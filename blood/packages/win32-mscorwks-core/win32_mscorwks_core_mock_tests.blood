@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Mock-host integration tests for `win32_mscorwks_core` (slot 0x80):
+// `axl`, `perm86`, `engine558`, `zap573`, `dfshim381`, `state381`, `store372`,
+// `legacy_clr`, `clr_metadata`, and `regasm372` (with synthetic PE32+/BSJB image).
+// Copyright 2008 James Hawkins and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+namespace win32_mscorwks_core
+
+// ---------------------------------------------------------------------------
+// Minimal valid PE32+ AMD64 + IMAGE_COR20_HEADER + BSJB metadata builder
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFFu16).to_u8())
+    v.push((x >> 8u16).to_u8())
+}
+
+priv fn tp_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut v: Vec<u8>, x: u64) {
+    tp_u32_le(mut v, (x & 0xFFFF_FFFFu64).to_u32())
+    tp_u32_le(mut v, (x >> 32u64).to_u32())
+}
+
+priv fn push_ascii_z(mut v: Vec<u8>, s: str) {
+    for i in 0u64..s.len() { v.push(s.byte(i)) }
+    v.push(0u8)
+}
+
+priv fn pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 { v.push(0u8) }
+}
+
+priv fn add_str_heap(mut heap: Vec<u8>, s: str) -> u16 {
+    let off = heap.len().to_u16()
+    push_ascii_z(mut heap, s)
+    off
+}
+
+priv fn add_blob_heap(mut heap: Vec<u8>, data: [u8]) -> u16 {
+    let off = heap.len().to_u16()
+    assert data.len() < 128u64
+    heap.push(data.len().to_u8())
+    for i in 0u64..data.len() { heap.push(data[i]) }
+    off
+}
+
+/// Build a synthetic PE32+ AMD64 CLR assembly with `Module`, `Assembly`, one
+/// `AssemblyRef` (`mscorlib`), and one public COM-visible `Demo.Widget` class
+/// extending `System.Object` with `.ctor()`, `[GuidAttribute]`, and optional
+/// `[ProgIdAttribute]`.
+priv fn build_synthetic_clr_pe(asm_name: str, with_com_class: bool, with_guid: bool) -> Vec<u8> {
+    let sh: Vec<u8> = [0u8]
+    let bh: Vec<u8> = [0u8]
+    let gh: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+
+    let s_mod = add_str_heap(mut sh, "Demo.dll")
+    let s_asm = add_str_heap(mut sh, asm_name)
+    let s_mscorlib = add_str_heap(mut sh, "mscorlib")
+    let s_module_td = add_str_heap(mut sh, "<Module>")
+    let s_sys = add_str_heap(mut sh, "System")
+    let s_obj = add_str_heap(mut sh, "Object")
+    let s_interop = add_str_heap(mut sh, "System.Runtime.InteropServices")
+    let s_guid_attr = add_str_heap(mut sh, "GuidAttribute")
+    let s_ctor = add_str_heap(mut sh, ".ctor")
+    let s_demo = add_str_heap(mut sh, "Demo")
+    let s_widget = add_str_heap(mut sh, "Widget")
+    pad4(mut sh)
+
+    let b_ctor_sig = add_blob_heap(mut bh, [0x20u8, 0x00u8, 0x01u8])
+    let guid_txt = "11223344-5566-7788-99AA-BBCCDDEEFF00"
+    let ca_bytes: Vec<u8> = [0x01u8, 0x00u8, guid_txt.len().to_u8()]
+    for i in 0u64..guid_txt.len() { ca_bytes.push(guid_txt.byte(i)) }
+    ca_bytes.push(0x00u8)
+    ca_bytes.push(0x00u8)
+    let b_guid_ca = add_blob_heap(mut bh, ca_bytes.view_of())
+    pad4(mut bh)
+
+    let tbl: Vec<u8> = []
+    tp_u32_le(mut tbl, 0u32)
+    tbl.push(2u8)
+    tbl.push(0u8)
+    tbl.push(0u8) // heap_sizes (all 2-byte)
+    tbl.push(1u8)
+    let valid: u64 = (1u64 << 0u64) | (1u64 << 2u64) | (1u64 << 0x20u64) | (1u64 << 0x23u64)
+        | if with_com_class { (1u64 << 1u64) | (1u64 << 6u64) | (1u64 << 0x0Au64) } else { 0u64 }
+        | if with_com_class && with_guid { 1u64 << 0x0Cu64 } else { 0u64 }
+    push_u64_le(mut tbl, valid)
+    push_u64_le(mut tbl, 0u64)
+    // Row counts in ascending table ID order:
+    tp_u32_le(mut tbl, 1u32) // Module (0)
+    if with_com_class { tp_u32_le(mut tbl, 2u32) } // TypeRef (1): System.Object, GuidAttribute
+    tp_u32_le(mut tbl, if with_com_class { 2u32 } else { 1u32 }) // TypeDef (2)
+    if with_com_class { tp_u32_le(mut tbl, 1u32) } // MethodDef (6)
+    if with_com_class { tp_u32_le(mut tbl, 1u32) } // MemberRef (10)
+    if with_com_class && with_guid { tp_u32_le(mut tbl, 1u32) } // CustomAttribute (12)
+    tp_u32_le(mut tbl, 1u32) // Assembly (0x20)
+    tp_u32_le(mut tbl, 1u32) // AssemblyRef (0x23)
+
+    // Module row 1 (gen=0, name, mvid=1, enc=0, encbase=0)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, s_mod)
+    push_u16_le(mut tbl, 1u16)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, 0u16)
+    // TypeRef rows (ResolutionScope: AssemblyRef tag = 2, rid = 1 -> (1<<2)|2 = 6)
+    if with_com_class {
+        push_u16_le(mut tbl, 6u16)
+        push_u16_le(mut tbl, s_obj)
+        push_u16_le(mut tbl, s_sys)
+        push_u16_le(mut tbl, 6u16)
+        push_u16_le(mut tbl, s_guid_attr)
+        push_u16_le(mut tbl, s_interop)
+    }
+    // TypeDef row 1: <Module>
+    tp_u32_le(mut tbl, 0u32)
+    push_u16_le(mut tbl, s_module_td)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, 1u16)
+    push_u16_le(mut tbl, 1u16)
+    if with_com_class {
+        // TypeDef row 2: public class Demo.Widget : System.Object (TypeDefOrRef: TypeRef tag=1, rid=1 -> (1<<2)|1 = 5)
+        tp_u32_le(mut tbl, 0x0010_0001u32)
+        push_u16_le(mut tbl, s_widget)
+        push_u16_le(mut tbl, s_demo)
+        push_u16_le(mut tbl, 5u16)
+        push_u16_le(mut tbl, 1u16)
+        push_u16_le(mut tbl, 1u16)
+        // MethodDef row 1: public specialname rtspecialname .ctor()
+        tp_u32_le(mut tbl, 0u32)
+        push_u16_le(mut tbl, 0u16)
+        push_u16_le(mut tbl, 0x1806u16)
+        push_u16_le(mut tbl, s_ctor)
+        push_u16_le(mut tbl, b_ctor_sig)
+        push_u16_le(mut tbl, 1u16)
+        // MemberRef row 1: GuidAttribute..ctor (MemberRefParent: TypeRef tag=1, rid=2 -> (2<<3)|1 = 17)
+        push_u16_le(mut tbl, 17u16)
+        push_u16_le(mut tbl, s_ctor)
+        push_u16_le(mut tbl, b_ctor_sig)
+        if with_guid {
+            // CustomAttribute row 1: parent=TypeDef rid 2 (HasCustomAttr tag=3 -> (2<<5)|3 = 67),
+            // ctor=MemberRef rid 1 (CustomAttrType tag=3 -> (1<<3)|3 = 11)
+            push_u16_le(mut tbl, 67u16)
+            push_u16_le(mut tbl, 11u16)
+            push_u16_le(mut tbl, b_guid_ca)
+        }
+    }
+    // Assembly row 1 (v1.2.3.4, no pk, culture=neutral)
+    tp_u32_le(mut tbl, 0x8004u32)
+    push_u16_le(mut tbl, 1u16)
+    push_u16_le(mut tbl, 2u16)
+    push_u16_le(mut tbl, 3u16)
+    push_u16_le(mut tbl, 4u16)
+    tp_u32_le(mut tbl, 0u32)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, s_asm)
+    push_u16_le(mut tbl, 0u16)
+    // AssemblyRef row 1 (mscorlib v2.0.0.0)
+    push_u16_le(mut tbl, 2u16)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, 0u16)
+    tp_u32_le(mut tbl, 0u32)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, s_mscorlib)
+    push_u16_le(mut tbl, 0u16)
+    push_u16_le(mut tbl, 0u16)
+    pad4(mut tbl)
+
+    // Build BSJB root with 4 streams: #~, #Strings, #GUID, #Blob.
+    let md: Vec<u8> = []
+    tp_u32_le(mut md, 0x424A_5342u32)
+    push_u16_le(mut md, 1u16)
+    push_u16_le(mut md, 1u16)
+    tp_u32_le(mut md, 0u32)
+    tp_u32_le(mut md, 12u32)
+    push_ascii_z(mut md, "v2.0.50727")
+    pad4(mut md)
+    push_u16_le(mut md, 0u16)
+    push_u16_le(mut md, 4u16)
+    let hdr_base = md.len()
+    // Stream header sizes: 8+4 (#~), 8+12 (#Strings), 8+8 (#GUID), 8+8 (#Blob) = 64 bytes.
+    let off_tbl = (hdr_base + 64u64).to_u32()
+    let off_str = off_tbl + tbl.len().to_u32()
+    let off_guid = off_str + sh.len().to_u32()
+    let off_blob = off_guid + gh.len().to_u32()
+    tp_u32_le(mut md, off_tbl)
+    tp_u32_le(mut md, tbl.len().to_u32())
+    push_ascii_z(mut md, "#~")
+    pad4(mut md)
+    tp_u32_le(mut md, off_str)
+    tp_u32_le(mut md, sh.len().to_u32())
+    push_ascii_z(mut md, "#Strings")
+    pad4(mut md)
+    tp_u32_le(mut md, off_guid)
+    tp_u32_le(mut md, gh.len().to_u32())
+    push_ascii_z(mut md, "#GUID")
+    pad4(mut md)
+    tp_u32_le(mut md, off_blob)
+    tp_u32_le(mut md, bh.len().to_u32())
+    push_ascii_z(mut md, "#Blob")
+    pad4(mut md)
+    for i in 0u64..tbl.len() { md.push(tbl[i]) }
+    for i in 0u64..sh.len() { md.push(sh[i]) }
+    for i in 0u64..gh.len() { md.push(gh[i]) }
+    for i in 0u64..bh.len() { md.push(bh[i]) }
+
+    // Wrap into flat PE32+ image (section .text at RVA 0x1000, raw_offset 0x1000 so file == mapped!).
+    let total: u64 = 0x2000u64
+    let pe: Vec<u8> = []
+    for _ in 0u64..total { pe.push(0u8) }
+    pe[0u64] = 77u8 // M
+    pe[1u64] = 90u8 // Z
+    pe[0x3Cu64] = 0x80u8 // e_lfanew = 0x80
+    pe[0x80u64] = 80u8
+    pe[0x81u64] = 69u8
+    // COFF: machine AMD64 (0x8664), 1 section, opt_size = 0xF0, chars = 0x2022 (exec+dll)
+    pe[0x84u64] = 0x64u8
+    pe[0x85u64] = 0x86u8
+    pe[0x86u64] = 1u8
+    pe[0x94u64] = 0xF0u8
+    pe[0x96u64] = 0x22u8
+    pe[0x97u64] = 0x20u8
+    // Optional header at 0x98: magic 0x020B, SizeOfImage = 0x2000 (+56), SizeOfHeaders = 0x400 (+60), NumberOfRva = 16 (+108)
+    pe[0x98u64] = 0x0Bu8
+    pe[0x99u64] = 0x02u8
+    pe[0x98u64 + 57u64] = 0x20u8
+    pe[0x98u64 + 61u64] = 0x04u8
+    pe[0x98u64 + 108u64] = 16u8
+    // COM descriptor DD[14] at 0x98 + 112 + 14*8 = 0x178: RVA 0x1000, size 72
+    pe[0x178u64 + 1u64] = 0x10u8
+    pe[0x178u64 + 4u64] = 72u8
+    // Section header 0 at 0x188: name ".text", VSize 0x1000, RVA 0x1000, RawSize 0x1000, RawOff 0x1000
+    pe[0x188u64 + 9u64] = 0x10u8
+    pe[0x188u64 + 13u64] = 0x10u8
+    pe[0x188u64 + 17u64] = 0x10u8
+    pe[0x188u64 + 21u64] = 0x10u8
+    // IMAGE_COR20_HEADER at 0x1000: cb=72, metadata RVA=0x1100, size=md.len(), flags=1 (ILONLY)
+    pe[0x1000u64] = 72u8
+    pe[0x1008u64 + 1u64] = 0x11u8
+    let mlen = md.len().to_u32()
+    pe[0x100Cu64] = (mlen & 0xFFu32).to_u8()
+    pe[0x100Du64] = ((mlen >> 8u32) & 0xFFu32).to_u8()
+    pe[0x1010u64] = 1u8
+    for i in 0u64..md.len() { pe[0x1100u64 + i] = md[i] }
+    pe
+}
+
+// ---------------------------------------------------------------------------
+// 3. AXL & perm86
+// ---------------------------------------------------------------------------
+
+test "AXL license token RSA key value and perm86 validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        provide { MockHost(sh.share()) } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+            // CryptoAPI PUBLICKEYBLOB (RSA1, 32-bit odd modulus, exp 65537) -> last 8 bytes of mock SHA-1 reversed.
+            let capi: [u8; 24] = [
+                0x06u8, 0x02u8, 0x00u8, 0x00u8,
+                0x00u8, 0x24u8, 0x00u8, 0x00u8,
+                82u8, 83u8, 65u8, 49u8,
+                32u8, 0u8, 0u8, 0u8,
+                0x01u8, 0x00u8, 0x01u8, 0x00u8,
+                0x05u8, 0x03u8, 0x02u8, 0x01u8,
+            ]
+            let capi_p = ts_bytes(mut sc, capi)
+            let blob = ts_alloc(mut sc, 16u64, 8u64)
+            assert guest_wr_u32(blob, 24u32)
+            assert guest_wr_u64(blob + 8u64, capi_p)
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            assert dispatch_by_name(mut st, "_AxlPublicKeyBlobToPublicKeyToken", Win64Args.from_host_call(blob, out_p, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let tok_va = guest_rd_u64(out_p) ?? 0u64
+            assert ts_read_wstr(tok_va) == "232221201f1e1d1c"
+            free_process_heap_ptr(mut st, tok_va)
+
+            // RSAKeyValueToPublicKeyToken takes CRYPT_DATA_BLOB base64 modulus (odd) + exponent ("AQAB").
+            let mod_b = std.bytes.of_str("AQIDBQ==")
+            let mod_bp = ts_bytes(mut sc, mod_b.view_of())
+            let mod_blob = ts_alloc(mut sc, 16u64, 8u64)
+            assert guest_wr_u32(mod_blob, mod_b.len().to_u32())
+            assert guest_wr_u64(mod_blob + 8u64, mod_bp)
+            let exp_b = std.bytes.of_str("AQAB")
+            let exp_bp = ts_bytes(mut sc, exp_b.view_of())
+            let exp_blob = ts_alloc(mut sc, 16u64, 8u64)
+            assert guest_wr_u32(exp_blob, exp_b.len().to_u32())
+            assert guest_wr_u64(exp_blob + 8u64, exp_bp)
+            assert dispatch_by_name(mut st, "_AxlRSAKeyValueToPublicKeyToken", Win64Args.from_host_call(mod_blob, exp_blob, out_p, 0u64, 0u64)) == .Some(0u64)
+            let rtok_va = guest_rd_u64(out_p) ?? 0u64
+            assert ts_read_wstr(rtok_va) == "232221201f1e1d1c"
+            free_process_heap_ptr(mut st, rtok_va)
+
+            // CertFreeAuthenticodeSignerInfo / TimestamperInfo on null return S_OK.
+            assert dispatch_by_name(mut st, "CertFreeAuthenticodeSignerInfo", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "CertFreeAuthenticodeTimestamperInfo", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            // _AxlGetIssuerPublicKeyHash with null out returns E_INVALIDARG; GetPermissionRequests null returns E_POINTER.
+            assert dispatch_by_name(mut st, "_AxlGetIssuerPublicKeyHash", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_INVALIDARG))
+            assert dispatch_by_name(mut st, "GetPermissionRequests", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_POINTER))
+            assert dispatch_by_name(mut st, "TranslateSecurityAttributes", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_POINTER))
+
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. IEE (IExecutionEngine + IEEMemoryManager), zap573, dfshim381
+// ---------------------------------------------------------------------------
+
+test "IEE TLS sync and memory manager plus zapper and dfshim" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        provide { MockHost(sh.share()) } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+            let .Some(ee) = dispatch_by_name(mut st, "IEE", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+            assert ee != 0u64
+            let .Some(ee2) = dispatch_by_name(mut st, "IEE", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+            assert ee == ee2
+
+            // QI to IEEMemoryManager.
+            let iid_mm = ts_guid(mut sc, IID_IEE_MEMORY_MANAGER)
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            assert ts_call_hr(mut st, ee, 0u32, [iid_mm, out_p]) == S_OK
+            let mm = guest_rd_u64(out_p) ?? 0u64
+            assert mm == ee + 8u64
+
+            // TLS: SetTlsValue (7) / GetTlsValue (5) / AssociateCallback (3) + retire_thread_tls.
+            let _ = ts_call(mut st, ee, 7u32, [0u64, 0xCAFEu64])
+            assert ts_call(mut st, ee, 5u32, [0u64]) == 0xCAFEu64
+            let _ = ts_call(mut st, ee, 3u32, [0u64, MOCK_FN_TLS_CB])
+            let rec_va = st.ee_tls_records.lookup(42u32) ?? 0u64
+            assert rec_va != 0u64
+            retire_thread_tls(mut st, 42u32, rec_va)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.tls_cb_calls } == 1u64
+
+            // Event create (13) / set (16) / wait (18) / reset (17) / close (15).
+            let ev = ts_call(mut st, ee, 13u32, [0u64])
+            assert ev != 0u64
+            assert (ev >> 56u64) == 0u64
+            assert ts_call(mut st, ee, 16u32, [ev]) == 1u64
+            assert ts_call(mut st, ee, 18u32, [ev, 0u64, 0u64]) == 0u64
+            assert ts_call(mut st, ee, 17u32, [ev]) == 1u64
+            let _ = ts_call(mut st, ee, 15u32, [ev])
+
+            // IEEMemoryManager rejects PAGE_EXECUTE_READWRITE (0x40), accepts PAGE_READWRITE (0x04).
+            assert ts_call(mut st, mm, 3u32, [0u64, 4096u64, 0x3000u64, 0x40u64]) == 0u64
+            let vm = ts_call(mut st, mm, 3u32, [0u64, 4096u64, 0x3000u64, 0x04u64])
+            assert vm != 0u64
+            assert ts_call(mut st, mm, 4u32, [vm, 0u64, 0x8000u64]) == 1u64
+            assert ts_call(mut st, mm, 7u32, []) == 0x0000_1111_0000u64
+
+            // Zapper lifecycle with mock metadata dispenser (slots 6=SetOption, 7=GetOption) and V2 options.
+            let disp_obj = make_dummy_com_obj(mut sc, [0u64, MOCK_FN_ADDREF, MOCK_FN_RELEASE, 0u64, 0u64, 0u64, MOCK_FN_DISP_SET_OPT, MOCK_FN_DISP_SET_OPT])
+            std.sync.Shared.with_mutex(sh) { mut m => { m.fake_disp_obj = disp_obj } }
+            let opts = ts_alloc(mut sc, 0x38u64, 8u64)
+            assert guest_wr_u32(opts, 0x38u32)
+            assert dispatch_by_name(mut st, "LegacyNGenCreateZapper", Win64Args.from_host_call(out_p, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_POINTER))
+            assert dispatch_by_name(mut st, "LegacyNGenCreateZapper", Win64Args.from_host_call(out_p, opts, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let zh = guest_rd_u64(out_p) ?? 0u64
+            assert zh != 0u64 && (zh >> 56u64) == 0u64
+            assert dispatch_by_name(mut st, "LegacyNGenFreeZapper", Win64Args.from_host_call(zh, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "LegacyNGenFreeZapper", Win64Args.from_host_call(zh, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_HANDLE))
+            assert zap_validate_simple_name("MyLib")
+            assert !zap_validate_simple_name("..\\bad")
+            assert zap_hash_simple_name("MyLib") == zap_hash_simple_name("mylib")
+
+            // dfshim forwarding fails closed when no dfshim.dll exists.
+            let iid_sm = ts_guid(mut sc, IID_ISTATE_MANAGER)
+            let .Some(df_hr) = dispatch_by_name(mut st, "GetUserStateManager", Win64Args.from_host_call(0u64, 0u64, iid_sm, out_p, 0u64)) else { assert false; return }
+            assert df_hr != 0u64
+
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. state381 & store372
+// ---------------------------------------------------------------------------
+
+test "GetUserStateManagerInternal and GetUserStoreInternal round trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        provide { MockHost(sh.share()) } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+
+            // Pure helpers.
+            let b32 = encode_retail_base32([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+            assert b32.len() == 24u64
+            let .Ok((p1, p2)) = format_random_path_elements(b32) else { assert false; return }
+            assert p1.len() == 12u64 && p2.len() == 12u64
+
+            // IStateManager.
+            let iid_sm = ts_guid(mut sc, IID_ISTATE_MANAGER)
+            assert dispatch_by_name(mut st, "GetUserStateManagerInternal", Win64Args.from_host_call(0u64, 0u64, iid_sm, out_p, 0u64)) == .Some(0u64)
+            let sm = guest_rd_u64(out_p) ?? 0u64
+            assert sm != 0u64
+            assert ts_call(mut st, sm, 2u32, []) == 0u64
+
+            // IStore: GetUserStoreInternal -> EnumAssemblies (empty).
+            let iid_st = ts_guid(mut sc, IID_ISTORE)
+            assert dispatch_by_name(mut st, "GetUserStoreInternal", Win64Args.from_host_call(0u64, 0u64, iid_st, out_p, 0u64)) == .Some(0u64)
+            let store = guest_rd_u64(out_p) ?? 0u64
+            let iid_ea = ts_guid(mut sc, IID_IENUM_STORE_ASSEMBLY)
+            assert ts_call_hr(mut st, store, 8u32, [0u64, 0u64, iid_ea, out_p]) == S_OK
+            let ea = guest_rd_u64(out_p) ?? 0u64
+            let fetched = ts_alloc(mut sc, 4u64, 4u64)
+            let elt = ts_alloc(mut sc, 40u64, 8u64)
+            assert ts_call_hr(mut st, ea, 3u32, [1u64, elt, fetched]) == S_FALSE
+            assert guest_rd_u32(fetched) == .Some(0u32)
+            assert ts_call(mut st, ea, 2u32, []) == 0u64
+            assert ts_call(mut st, store, 2u32, []) == 0u64
+
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. legacy_clr, clr_metadata, and regasm372 (synthetic PE32+ / BSJB)
+// ---------------------------------------------------------------------------
+
+test "legacy_clr PostErrorVA class factory history CopyPDBs PreBindAssembly" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        provide { MockHost(sh.share()) } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+
+            // PostErrorVA with LoadStringRC printf template.
+            let err_obj = make_dummy_com_obj(mut sc, [MOCK_FN_ERR_QI, MOCK_FN_ADDREF, MOCK_FN_RELEASE, 0u64, 0u64, MOCK_FN_ERR_DESC, MOCK_FN_ERR_HELP, MOCK_FN_ERR_CTX])
+            std.sync.Shared.with_mutex(sh) { mut m => { m.fake_err_obj = err_obj } }
+            let s_arg = ts_wstr(mut sc, "Widget")
+            let va_list = ts_alloc(mut sc, 24u64, 8u64)
+            assert guest_wr_u64(va_list, s_arg)
+            assert guest_wr_u64(va_list + 8u64, 77u64)
+            assert guest_wr_u64(va_list + 16u64, 0xABu64)
+            let hr_code = 0x8013_1234u32.cast_signed()
+            assert dispatch_by_name(mut st, "PostErrorVA", Win64Args.from_host_call(hr_to_rax(hr_code), va_list, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(hr_code))
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.err_info_set_calls } == 1u64
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_err_desc.clone() } == "Failed item Widget code 77 hex AB"
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_err_help.clone() } == "complib.hlp"
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_err_ctx } == 0x1234u32
+
+            // DllGetClassObjectInternal + IClassFactory::CreateInstance + LockServer.
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            let clsid_cor = ts_guid(mut sc, CLSID_COR_RUNTIME_HOST)
+            let iid_cf = ts_guid(mut sc, IID_ICLASS_FACTORY)
+            assert dispatch_by_name(mut st, "DllGetClassObjectInternal", Win64Args.from_host_call(clsid_cor, iid_cf, out_p, 0u64, 0u64)) == .Some(0u64)
+            let cf = guest_rd_u64(out_p) ?? 0u64
+            let iid_cor = ts_guid(mut sc, IID_ICOR_RUNTIME_HOST)
+            assert ts_call_hr(mut st, cf, 3u32, [0u64, iid_cor, out_p]) == S_OK
+            assert guest_rd_u64(out_p) == .Some(0x0000_C020_0000u64)
+            assert ts_call_hr(mut st, cf, 4u32, [1u64]) == S_OK
+            assert st.server_locks == 1u32
+            assert ts_call_hr(mut st, cf, 4u32, [0u64]) == S_OK
+            assert st.server_locks == 0u32
+            assert ts_call(mut st, cf, 2u32, []) == 0u64
+
+            // GetHistoryFileDirectory.
+            let buf = ts_alloc(mut sc, 512u64, 2u64)
+            let sz_p = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(sz_p, 256u32)
+            assert dispatch_by_name(mut st, "GetHistoryFileDirectory", Win64Args.from_host_call(buf, sz_p, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert ts_read_wstr(buf) == "C:\\Users\\Test\\AppData\\Local\\ApplicationHistory"
+
+            // CopyPDBs.
+            let name_obj = make_dummy_com_obj(mut sc, [0u64, MOCK_FN_ADDREF, MOCK_FN_RELEASE, 0u64, MOCK_FN_NAME_GETPROP, 0u64, 0u64, 0u64, MOCK_FN_NAME_GETNAME, MOCK_FN_NAME_GETVER, 0u64, MOCK_FN_NAME_CLONE])
+            let asm_obj = make_dummy_com_obj(mut sc, [0u64, MOCK_FN_ADDREF, MOCK_FN_RELEASE, MOCK_FN_ASM_DEF, 0u64, MOCK_FN_ASM_NEXT_MOD, 0u64, MOCK_FN_ASM_MAN, 0u64, MOCK_FN_ASM_LOC])
+            std.sync.Shared.with_mutex(sh) { mut m => {
+                m.guest_name_obj = name_obj
+                m.guest_asm_obj = asm_obj
+                m.guest_asm_codebase = "file:///C:/Src%20Dir/Foo.dll"
+                m.guest_asm_manifest = "C:\\Dst\\Foo.dll"
+                m.guest_name_simple = "Foo"
+                m.guest_name_strong = true
+                m.guest_name_pkt = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+                m.guest_name_ver_hi = 0x0001_0000u32
+                m.guest_name_ver_lo = 0u32
+                m.guest_name_clone = 0x0000_C100_0001u64
+                m.fake_asm_name = 0x0000_C100_0002u64
+            } }
+            assert dispatch_by_name(mut st, "CopyPDBs", Win64Args.from_host_call(asm_obj, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.copied_files.len() } == 1u64
+
+            // PreBindAssemblyEx with APP_CONFIG_BLOB redirecting 1.0.0.0 -> 2.0.0.0.
+            assert dispatch_by_name(mut st, "CreateApplicationContext", Win64Args.from_host_call(0u64, out_p, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let ctx = guest_rd_u64(out_p) ?? 0u64
+            let cfg_xml = "<configuration><runtime><assemblyBinding><dependentAssembly><assemblyIdentity name=\"Foo\" publicKeyToken=\"0102030405060708\" culture=\"neutral\"/><bindingRedirect oldVersion=\"1.0.0.0\" newVersion=\"2.0.0.0\"/></dependentAssembly></assemblyBinding></runtime></configuration>"
+            let cfg_bytes = std.bytes.of_str(cfg_xml)
+            let cfg_va = ts_bytes(mut sc, cfg_bytes.view_of())
+            let k_cfg = ts_wstr(mut sc, "APP_CONFIG_BLOB")
+            assert ts_call_hr(mut st, ctx, 5u32, [k_cfg, cfg_va, cfg_bytes.len(), 0u64]) == S_OK
+            let rsp = ts_stack(mut sc, [out_p, 0u64])
+            assert dispatch_by_name(mut st, "PreBindAssemblyEx", Win64Args.from_host_call(ctx, name_obj, 0u64, 0u64, rsp)) == .Some(hr_to_rax(FUSION_E_REF_DEF_MISMATCH))
+            assert guest_rd_u64(out_p) == .Some(0x0000_C100_0002u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_asm_name_disp.clone() } == "Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0102030405060708"
+
+            // Weak assembly clones and returns S_OK via PreBindAssembly.
+            std.sync.Shared.with_mutex(sh) { mut m => { m.guest_name_strong = false } }
+            let rsp2 = ts_stack(mut sc, [0u64])
+            assert dispatch_by_name(mut st, "PreBindAssembly", Win64Args.from_host_call(ctx, name_obj, 0u64, out_p, rsp2)) == .Some(0u64)
+            assert guest_rd_u64(out_p) == .Some(0x0000_C100_0001u64)
+            assert ts_call(mut st, ctx, 2u32, []) == 0u64
+
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+test "GetAssemblyIdentityFromFile and EEDllRegisterServer with synthetic PE32+" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        provide { MockHost(sh.share()) } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(6u64)
+            let pe = build_synthetic_clr_pe("DemoAsm", true, true)
+            let mod_va = ts_alloc(mut sc, pe.len(), 16u64)
+            assert guest_write_slice(mod_va, pe.view_of())
+
+            let pe_copy = pe.slice(0u64, pe.len())
+            let pe_noguid = build_synthetic_clr_pe("NoGuid", true, false)
+            let ng_va = ts_alloc(mut sc, pe_noguid.len(), 16u64)
+            assert guest_write_slice(ng_va, pe_noguid.view_of())
+            std.sync.Shared.with_mutex(sh) { mut m => {
+                m.has_loader = true
+                m.mod_base = mod_va
+                m.mod_size = pe.len()
+                m.mod_path = "C:\\Mods\\Demo.dll"
+                m.mod_dev = 7u64
+                m.mod_ino = 99u64
+                m.files.insert("c:\\mods\\demo.dll", move pe_copy)
+            } }
+
+            // GetAssemblyIdentityFromFile -> IDefinitionIdentity.
+            let p_w = ts_wstr(mut sc, "C:\\Mods\\Demo.dll")
+            let iid_def = ts_guid(mut sc, IID_IDEFINITION_IDENTITY)
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            assert dispatch_by_name(mut st, "GetAssemblyIdentityFromFile", Win64Args.from_host_call(p_w, iid_def, out_p, 0u64, 0u64)) == .Some(0u64)
+            let def_id = guest_rd_u64(out_p) ?? 0u64
+            let k_name = ts_wstr(mut sc, "Name")
+            assert ts_call_hr(mut st, def_id, 3u32, [0u64, k_name, out_p]) == S_OK
+            let nm_va = guest_rd_u64(out_p) ?? 0u64
+            assert ts_read_wstr(nm_va) == "DemoAsm"
+            free_cotask_ptr(mut st, nm_va)
+            assert ts_call(mut st, def_id, 2u32, []) == 0u64
+
+            // ICLRAssemblyIdentityManager::GetReferencedAssembliesFromFile -> mscorlib.
+            let iid_mgr = ts_guid(mut sc, IID_ICLR_ASSEMBLY_IDENTITY_MANAGER)
+            assert dispatch_by_name(mut st, "GetCLRIdentityManager", Win64Args.from_host_call(iid_mgr, out_p, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let mgr = guest_rd_u64(out_p) ?? 0u64
+            assert ts_call_hr(mut st, mgr, 6u32, [p_w, 0u64, 0u64, out_p]) == S_OK
+            let re = guest_rd_u64(out_p) ?? 0u64
+            let buf = ts_alloc(mut sc, 512u64, 2u64)
+            let cch = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(cch, 256u32)
+            assert ts_call_hr(mut st, re, 3u32, [0u64, buf, cch]) == S_OK
+            assert ts_read_wstr(buf) == "mscorlib, Version=2.0.0.0, Culture=neutral, PublicKeyToken=null"
+            assert ts_call(mut st, re, 2u32, []) == 0u64
+            assert ts_call(mut st, mgr, 2u32, []) == 0u64
+
+            // EEDllRegisterServer & EEDllUnregisterServer emit 8 keys for 1 class with default ProgId.
+            assert dispatch_by_name(mut st, "EEDllRegisterServer", Win64Args.from_host_call(mod_va, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.regasm_calls } == 1u64
+            assert !std.sync.Shared.with_mutex(sh) { mut m => m.regasm_last_remove }
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.regasm_last_key_count } == 8u64
+
+            assert dispatch_by_name(mut st, "EEDllUnregisterServer", Win64Args.from_host_call(mod_va, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.regasm_calls } == 2u64
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.regasm_last_remove }
+
+            // Tampering mapped metadata fails with COR_E_BADIMAGEFORMAT.
+            assert guest_wr_u8(mod_va + 0x1100u64, 0xFFu8)
+            assert dispatch_by_name(mut st, "EEDllRegisterServer", Win64Args.from_host_call(mod_va, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(COR_E_BADIMAGEFORMAT))
+
+            // Missing [GuidAttribute] returns COR_E_NOTSUPPORTED.
+            let ng_len = pe_noguid.len()
+            std.sync.Shared.with_mutex(sh) { mut m => {
+                m.mod_base = ng_va
+                m.mod_size = ng_len
+                m.mod_path = "C:\\Mods\\NoGuid.dll"
+                m.files.insert("c:\\mods\\noguid.dll", move pe_noguid)
+            } }
+            assert dispatch_by_name(mut st, "EEDllRegisterServer", Win64Args.from_host_call(ng_va, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(COR_E_NOTSUPPORTED))
+
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+}

@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/engine558.rs and
+// engine558/{memory,sync,tls}.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Workstation CLR 2.0 `IEE` singleton (`IExecutionEngine`, 31 slots;
+/// `IEEMemoryManager`, 14 slots). Private sync cookies use `0x00` top-byte
+/// generational encoding (`MAX_LIVE_COOKIES = 4096`) and are never placed in
+/// the Win32 handle table.
+namespace win32_mscorwks_core
+
+pub const EE_TLS_SLOTS: u64 = 18u64
+priv const EE_TLS_STRESS_LOG: u64 = 5u64
+priv const EE_TLS_DEBUG_STATE: u64 = 9u64
+priv const EE_TLS_RECORD_BYTES: u64 = 0x98u64
+
+priv const EE_MAX_LIVE_COOKIES: u64 = 4096u64
+priv const EE_COOKIE_PREFIX_SHIFT: u64 = 48u64
+priv const EE_COOKIE_PREFIX_VAL: u64 = 0xEEu64
+priv const EE_COOKIE_KIND_SHIFT: u64 = 44u64
+priv const EE_COOKIE_KIND_MASK: u64 = 0xFu64
+priv const EE_COOKIE_GEN_SHIFT: u64 = 16u64
+priv const EE_COOKIE_GEN_MASK: u64 = 0x0FFF_FFFFu64
+priv const EE_COOKIE_SLOT_MASK: u64 = 0xFFFFu64
+
+priv const EE_KIND_NONE: u32 = 0u32
+priv const EE_KIND_LOCK: u32 = 1u32
+priv const EE_KIND_EVENT: u32 = 2u32
+priv const EE_KIND_SEMAPHORE: u32 = 3u32
+priv const EE_KIND_MUTEX: u32 = 4u32
+
+priv const CRST_SUPPORTED_FLAGS: u32 = 0x01u32 // CRST_DEFAULT | CRST_REENTRANCY
+priv const CRST_UNSUPPORTED_RUNTIME_FLAGS: u32 = 0x02u32 | 0x04u32 | 0x08u32 | 0x10u32 | 0x20u32 | 0x40u32
+
+priv const PAGE_EXEC_MASK: u32 = 0x10u32 | 0x20u32 | 0x40u32 | 0x80u32
+priv const HEAP_NO_SERIALIZE: u32 = 0x0000_0001u32
+priv const HEAP_GROWABLE: u32 = 0x0000_0002u32
+priv const HEAP_GENERATE_EXCEPTIONS: u32 = 0x0000_0004u32
+priv const HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+priv const HEAP_CREATE_ALIGN_16: u32 = 0x0001_0000u32
+priv const HEAP_CREATE_ENABLE_EXECUTE: u32 = 0x0004_0000u32
+priv const SUPPORTED_HEAP_CREATE_FLAGS: u32 = HEAP_NO_SERIALIZE | HEAP_GROWABLE | HEAP_ZERO_MEMORY | HEAP_CREATE_ALIGN_16
+priv const SUPPORTED_HEAP_ALLOC_FLAGS: u32 = HEAP_NO_SERIALIZE | HEAP_ZERO_MEMORY
+
+@derive(Copy, Eq, Show)
+pub struct EeTlsCallback {
+    pub address: u64
+    pub has_gen: bool
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EeCookieSlot {
+    pub generation: u64
+    pub kind: u32
+    // Lock / Mutex
+    pub owner_tid: u32
+    pub recursion: u32
+    pub abandoned: bool
+    // Event
+    pub manual_reset: bool
+    pub signaled: bool
+    // Semaphore
+    pub sem_count: i32
+    pub sem_max: i32
+}
+
+priv fn ee_empty_slot() -> EeCookieSlot {
+    EeCookieSlot {
+        generation: 0u64
+        kind: EE_KIND_NONE
+        owner_tid: 0u32
+        recursion: 0u32
+        abandoned: false
+        manual_reset: false
+        signaled: false
+        sem_count: 0i32
+        sem_max: 0i32
+    }
+}
+
+pub struct EeCookieTable {
+    pub slots: Vec<EeCookieSlot>
+    pub free: Vec<u64>
+    pub next_gen: u64
+}
+
+pub fn EeCookieTable.new() -> EeCookieTable {
+    EeCookieTable { slots: [], free: [], next_gen: 1u64 }
+}
+
+pub fn EeCookieTable.clear(mut t: EeCookieTable) {
+    t.slots.clear()
+    t.free.clear()
+    t.next_gen = 1u64
+}
+
+priv fn ee_encode_cookie(kind: u32, gen: u64, slot: u64) -> u64 {
+    (EE_COOKIE_PREFIX_VAL << EE_COOKIE_PREFIX_SHIFT)
+        | ((kind.to_u64() & EE_COOKIE_KIND_MASK) << EE_COOKIE_KIND_SHIFT)
+        | ((gen & EE_COOKIE_GEN_MASK) << EE_COOKIE_GEN_SHIFT)
+        | (slot & EE_COOKIE_SLOT_MASK)
+}
+
+priv fn ee_decode_cookie(cookie: u64, expected_kind: u32) -> Option<(u64, u64)> {
+    if (cookie >> EE_COOKIE_PREFIX_SHIFT) != EE_COOKIE_PREFIX_VAL { return .None }
+    if ((cookie >> EE_COOKIE_KIND_SHIFT) & EE_COOKIE_KIND_MASK) != expected_kind.to_u64() {
+        return .None
+    }
+    let gen = (cookie >> EE_COOKIE_GEN_SHIFT) & EE_COOKIE_GEN_MASK
+    if gen == 0u64 { return .None }
+    .Some((cookie & EE_COOKIE_SLOT_MASK, gen))
+}
+
+priv fn ee_insert_slot(mut t: EeCookieTable, mut slot: EeCookieSlot) -> Option<u64> {
+    let gen = t.next_gen
+    if gen == 0u64 || gen > EE_COOKIE_GEN_MASK { return .None }
+    slot.generation = gen
+    let idx: u64 = 0u64
+    if (try t.free.pop()) is .Ok(fi) {
+        idx = fi
+        t.slots[idx] = slot
+    } else {
+        if t.slots.len() >= EE_MAX_LIVE_COOKIES { return .None }
+        idx = t.slots.len()
+        t.slots.push(slot)
+    }
+    t.next_gen = gen + 1u64
+    .Some(ee_encode_cookie(slot.kind, gen, idx))
+}
+
+priv fn ee_find_slot(t: EeCookieTable, cookie: u64, kind: u32) -> Option<u64> {
+    let .Some((idx, gen)) = ee_decode_cookie(cookie, kind) else { return .None }
+    if idx >= t.slots.len() { return .None }
+    if t.slots[idx].generation != gen || t.slots[idx].kind != kind { return .None }
+    .Some(idx)
+}
+
+priv fn ee_remove_slot(mut t: EeCookieTable, cookie: u64, kind: u32) -> bool {
+    let .Some(idx) = ee_find_slot(t, cookie, kind) else { return false }
+    t.slots[idx] = ee_empty_slot()
+    t.free.push(idx)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Export `IEE` & identity checks
+// ---------------------------------------------------------------------------
+
+priv fn valid_ee_engine(st: MscorwksCoreState, this_va: u64) -> bool {
+    st.ee_singleton_va != 0u64 && this_va == st.ee_singleton_va
+}
+
+priv fn valid_ee_memory(st: MscorwksCoreState, this_va: u64) -> bool {
+    st.ee_singleton_va != 0u64 && this_va == st.ee_singleton_va + 8u64
+}
+
+pub fn op_iee(mut st: MscorwksCoreState) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if MscorwksCoreHost.shadow_heap_on() || st.destroyed { return 0u64 }
+    if st.ee_singleton_va != 0u64 { return st.ee_singleton_va }
+    let .Some(id) = alloc_obj_id(mut st) else { return 0u64 }
+    let .Some(base) = alloc_com_header(
+        mut st,
+        KIND_EXECUTION_ENGINE,
+        id,
+        [VT_EXECUTION_ENGINE, VT_EE_MEMORY_MANAGER],
+    ) else { return 0u64 }
+    st.ee_singleton_va = base
+    base
+}
+
+priv fn ee_query_interface(
+    st: MscorwksCoreState,
+    this_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !valid_ee_engine(st, this_va) && !valid_ee_memory(st, this_va) {
+        return E_POINTER
+    }
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, out_va) { return E_POINTER }
+    let (res, hr): (u64, i32) = match iid_opt {
+        .Some(iid) => {
+            if iid == IID_IEXECUTION_ENGINE || iid == IID_IUNKNOWN {
+                (st.ee_singleton_va, S_OK)
+            } else if iid == IID_IEE_MEMORY_MANAGER {
+                (st.ee_singleton_va + 8u64, S_OK)
+            } else {
+                (0u64, E_NOINTERFACE)
+            }
+        }
+        .None => (0u64, E_POINTER)
+    }
+    if !guest_wr_u64(out_va, res) { E_POINTER } else { hr }
+}
+
+priv fn ee_singleton_ref(st: MscorwksCoreState, this_va: u64) -> u32 {
+    if valid_ee_engine(st, this_va) || valid_ee_memory(st, this_va) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// TLS slots 3..8 (`engine558/tls.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn ee_tls_indices(mut st: MscorwksCoreState) -> Option<(u32, u32)> needs { MscorwksCoreHost } {
+    let tid = MscorwksCoreHost.current_thread_id()
+    if tid == 0u32 { return .None }
+    let idx: u32 = match st.ee_master_tls {
+        .Some(v) => v
+        .None => {
+            let .Some(v) = MscorwksCoreHost.tls_alloc_runtime() else { return .None }
+            st.ee_master_tls = .Some(v)
+            v
+        }
+    }
+    let fiber: u32 = match st.ee_fiber_fls {
+        .Some(v) => v
+        .None => {
+            let .Some(v) = MscorwksCoreHost.fls_alloc_runtime() else { return .None }
+            st.ee_fiber_fls = .Some(v)
+            v
+        }
+    }
+    .Some((idx, fiber))
+}
+
+priv fn ee_tls_state(mut st: MscorwksCoreState, create: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some((index, fiber)) = ee_tls_indices(mut st) else { return .None }
+    let tid = MscorwksCoreHost.current_thread_id()
+    let is_fiber = MscorwksCoreHost.is_thread_a_fiber()
+    let cached = if is_fiber { 0u64 } else { MscorwksCoreHost.tls_get(index) }
+    let owned = st.ee_tls_records.lookup(tid) ?? 0u64
+    let draining = st.ee_tls_draining.contains(tid)
+    if (cached != 0u64 && cached != owned) || (!draining && MscorwksCoreHost.fls_get(fiber) != owned) {
+        return .None
+    }
+    let ptr = owned
+    if create && ptr == 0u64 {
+        let .Some(blk) = scratch_alloc(mut st, EE_TLS_RECORD_BYTES) else { return .None }
+        let _ = MscorwksCoreHost.fls_set(fiber, blk)
+        st.ee_tls_records.insert(tid, blk)
+        ptr = blk
+    }
+    if ptr == 0u64 { return .None }
+    if cached == 0u64 && !is_fiber {
+        let slot13 = guest_rd_u64(ptr + 13u64 * 8u64) ?? 0u64
+        if MscorwksCoreHost.runtime_started() || (slot13 & 15u64) != 0u64 {
+            let _ = MscorwksCoreHost.tls_set(index, ptr)
+        }
+    }
+    .Some(ptr)
+}
+
+/// Drain CLR TLS destructor callbacks for exiting thread `tid` (up to 32 passes).
+pub fn retire_thread_tls(mut st: MscorwksCoreState, tid: u32, fls_value: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if st.destroyed { return }
+    let .Some(ptr) = st.ee_tls_records.lookup(tid) else { return }
+    if ptr != fls_value || st.ee_tls_draining.contains(tid) { return }
+    let _ = st.ee_tls_draining.insert(tid)
+    for _pass in 0u64..32u64 {
+        let called = false
+        for i in 0u64..EE_TLS_SLOTS {
+            let cb_opt = st.ee_tls_callbacks[i]
+            let .Some(cb) = cb_opt else { continue }
+            let slot_va = ptr + i * 8u64
+            let arg = guest_rd_u64(slot_va) ?? 0u64
+            if arg == 0u64 { continue }
+            let _ = guest_wr_u64(slot_va, 0u64)
+            let gen_ok = match MscorwksCoreHost.callback_generation(cb.address) {
+                .Some(g) => cb.has_gen && g == cb.generation
+                .None => !cb.has_gen
+            }
+            if MscorwksCoreHost.is_callable(cb.address) && gen_ok {
+                let _ = call_fn_raw(mut st, cb.address, [arg])
+                called = true
+            }
+        }
+        if !called { break }
+    }
+    if st.ee_master_tls is .Some(index) {
+        if MscorwksCoreHost.tls_get(index) == ptr {
+            let _ = MscorwksCoreHost.tls_set(index, 0u64)
+        }
+    }
+    let _ = st.ee_tls_records.remove(tid)
+    let _ = st.ee_tls_draining.remove(tid)
+    scratch_free(mut st, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Sync slots 9..28 (`engine558/sync.rs`)
+// ---------------------------------------------------------------------------
+
+/// Abandon all private `IExecutionEngine` mutexes owned by exiting thread `tid`.
+pub fn abandon_mutexes(mut st: MscorwksCoreState, tid: u32) needs { MscorwksCoreHost } {
+    if tid == 0u32 || st.destroyed || MscorwksCoreHost.shadow_heap_on() { return }
+    let notify_list: Vec<u64> = []
+    for i in 0u64..st.ee_cookies.slots.len() {
+        let s = st.ee_cookies.slots[i]
+        if s.kind == EE_KIND_MUTEX && s.owner_tid == tid {
+            let next = s
+            next.owner_tid = 0u32
+            next.recursion = 0u32
+            next.abandoned = true
+            st.ee_cookies.slots[i] = next
+            notify_list.push(ee_encode_cookie(EE_KIND_MUTEX, s.generation, i))
+        }
+    }
+    for i in 0u64..notify_list.len() {
+        MscorwksCoreHost.notify_cookie(notify_list[i], 1u32)
+    }
+}
+
+priv fn ee_wait_blocking(cookie: u64, timeout_ms: u32, alertable: bool) -> u32 needs { MscorwksCoreHost } {
+    if timeout_ms == 0u32 { return WAIT_TIMEOUT }
+    match MscorwksCoreHost.wait_cookie(cookie, timeout_ms, alertable) {
+        .Object(i) => WAIT_OBJECT_0 + i
+        .Abandoned(i) => WAIT_ABANDONED_0 + i
+        .Timeout => WAIT_TIMEOUT
+        .IoCompletion => WAIT_IO_COMPLETION
+        .Failed(code) => {
+            MscorwksCoreHost.set_last_error(code)
+            WAIT_FAILED
+        }
+        .Unavailable => {
+            MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+            WAIT_FAILED
+        }
+    }
+}
+
+priv fn ee_close_cookie(mut st: MscorwksCoreState, cookie: u64, kind: u32) needs { MscorwksCoreHost } {
+    if cookie == 0u64 { return }
+    if !ee_remove_slot(mut st.ee_cookies, cookie, kind) {
+        MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn ee_insert_cookie(mut st: MscorwksCoreState, slot: EeCookieSlot) -> u64 needs { MscorwksCoreHost } {
+    let s = slot
+    let .Some(c) = ee_insert_slot(mut st.ee_cookies, mut s) else {
+        MscorwksCoreHost.set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    c
+}
+
+priv fn ee_acquire_mutex_like(
+    mut st: MscorwksCoreState,
+    cookie: u64,
+    kind: u32,
+    timeout_ms: u32,
+    alertable: bool,
+) -> u32 needs { MscorwksCoreHost } {
+    let .Some(idx) = ee_find_slot(st.ee_cookies, cookie, kind) else {
+        MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+        return WAIT_FAILED
+    }
+    let tid = MscorwksCoreHost.current_thread_id()
+    let eff_tid = if tid == 0u32 { 1u32 } else { tid }
+    let s = st.ee_cookies.slots[idx]
+    if s.owner_tid == 0u32 || s.owner_tid == eff_tid {
+        let was_abandoned = s.owner_tid == 0u32 && s.abandoned
+        s.owner_tid = eff_tid
+        if s.recursion < std.u32.MAX { s.recursion += 1u32 }
+        s.abandoned = false
+        st.ee_cookies.slots[idx] = s
+        return if was_abandoned { WAIT_ABANDONED_0 } else { WAIT_OBJECT_0 }
+    }
+    ee_wait_blocking(cookie, timeout_ms, alertable)
+}
+
+priv fn ee_release_mutex_like(mut st: MscorwksCoreState, cookie: u64, kind: u32) -> bool needs { MscorwksCoreHost } {
+    let .Some(idx) = ee_find_slot(st.ee_cookies, cookie, kind) else {
+        MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+        return false
+    }
+    let tid = MscorwksCoreHost.current_thread_id()
+    let eff_tid = if tid == 0u32 { 1u32 } else { tid }
+    let s = st.ee_cookies.slots[idx]
+    if s.owner_tid != eff_tid || s.recursion == 0u32 {
+        MscorwksCoreHost.set_last_error(ERROR_NOT_OWNER)
+        return false
+    }
+    s.recursion -= 1u32
+    let released = s.recursion == 0u32
+    if released { s.owner_tid = 0u32 }
+    st.ee_cookies.slots[idx] = s
+    if released { MscorwksCoreHost.notify_cookie(cookie, 1u32) }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `IExecutionEngine` vtable dispatcher (slots 0..30)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_execution_engine_slot(
+    mut st: MscorwksCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let this_va = a.rcx
+    match slot {
+        0u32 => hr_to_rax(ee_query_interface(st, this_va, a.rdx, a.r8))
+        1u32 | 2u32 => ee_singleton_ref(st, this_va).to_u64()
+        3u32 => {
+            // AssociateCallbackWithRuntimeThread(slot, callback)
+            let tls_slot = a.u32(1u64).to_u64()
+            let addr = a.r8
+            if !valid_ee_engine(st, this_va) || tls_slot >= EE_TLS_SLOTS { return 0u64 }
+            let cb_opt: Option<EeTlsCallback> = .None
+            if addr != 0u64 {
+                let gen_opt = MscorwksCoreHost.callback_generation(addr)
+                if !MscorwksCoreHost.is_callable(addr) || (gen_opt.is_none() && MscorwksCoreHost.has_guest_dispatcher()) {
+                    return 0u64
+                }
+                cb_opt = match gen_opt {
+                    .Some(g) => .Some(EeTlsCallback { address: addr, has_gen: true, generation: g })
+                    .None => .Some(EeTlsCallback { address: addr, has_gen: false, generation: 0u64 })
+                }
+            }
+            if ee_tls_state(mut st, true).is_some() && tls_slot != EE_TLS_STRESS_LOG && tls_slot != EE_TLS_DEBUG_STATE {
+                st.ee_tls_callbacks[tls_slot] = cb_opt
+            }
+            0u64
+        }
+        4u32 => {
+            // GetTlsIndex()
+            if !valid_ee_engine(st, this_va) { return TLS_OUT_OF_INDEXES.to_u64() }
+            let _ = ee_tls_state(mut st, false)
+            match ee_tls_indices(mut st) {
+                .Some((idx, _)) => idx.to_u64()
+                .None => TLS_OUT_OF_INDEXES.to_u64()
+            }
+        }
+        5u32 => {
+            // GetTlsValue(slot)
+            let tls_slot = a.u32(1u64).to_u64()
+            if !valid_ee_engine(st, this_va) || tls_slot >= EE_TLS_SLOTS { return 0u64 }
+            let .Some(ptr) = ee_tls_state(mut st, false) else { return 0u64 }
+            guest_rd_u64(ptr + tls_slot * 8u64) ?? 0u64
+        }
+        6u32 => {
+            // CheckValue(slot, out)
+            let tls_slot = a.u32(1u64).to_u64()
+            let out_va = a.r8
+            if !valid_ee_engine(st, this_va) || tls_slot >= EE_TLS_SLOTS { return 0u64 }
+            let .Some(ptr) = ee_tls_state(mut st, false) else { return 0u64 }
+            let v = guest_rd_u64(ptr + tls_slot * 8u64) ?? 0u64
+            if writable_out_ptr(st, out_va) && guest_wr_u64(out_va, v) { 1u64 } else { 0u64 }
+        }
+        7u32 => {
+            // SetTlsValue(slot, value)
+            let tls_slot = a.u32(1u64).to_u64()
+            if !valid_ee_engine(st, this_va) || tls_slot >= EE_TLS_SLOTS { return 0u64 }
+            if ee_tls_state(mut st, true) is .Some(ptr) {
+                let _ = guest_wr_u64(ptr + tls_slot * 8u64, a.r8)
+            }
+            0u64
+        }
+        8u32 => 0u64 // ThreadDetaching (no-op; retail passes NULL, FLS callback retires)
+        9u32 => {
+            // CreateLock(szTag, level, flags)
+            if !valid_ee_engine(st, this_va) {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+                return 0u64
+            }
+            let flags = a.u32(3u64)
+            let unsup = flags & (std.u32.MAX ^ CRST_SUPPORTED_FLAGS)
+            if unsup != 0u32 {
+                if (unsup & (std.u32.MAX ^ CRST_UNSUPPORTED_RUNTIME_FLAGS)) != 0u32 {
+                    MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER)
+                } else {
+                    MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+                }
+                return 0u64
+            }
+            let s = ee_empty_slot()
+            s.kind = EE_KIND_LOCK
+            ee_insert_cookie(mut st, s)
+        }
+        10u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            ee_close_cookie(mut st, a.rdx, EE_KIND_LOCK)
+            0u64
+        }
+        11u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let _ = ee_acquire_mutex_like(mut st, a.rdx, EE_KIND_LOCK, INFINITE_MS, false)
+            0u64
+        }
+        12u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let _ = ee_release_mutex_like(mut st, a.rdx, EE_KIND_LOCK)
+            0u64
+        }
+        13u32 | 14u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let s = ee_empty_slot()
+            s.kind = EE_KIND_EVENT
+            s.manual_reset = slot == 14u32
+            s.signaled = a.i32(1u64) != 0i32
+            ee_insert_cookie(mut st, s)
+        }
+        15u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            ee_close_cookie(mut st, a.rdx, EE_KIND_EVENT)
+            0u64
+        }
+        16u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let .Some(idx) = ee_find_slot(st.ee_cookies, a.rdx, EE_KIND_EVENT) else {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+                return 0u64
+            }
+            let s = st.ee_cookies.slots[idx]
+            s.signaled = true
+            st.ee_cookies.slots[idx] = s
+            MscorwksCoreHost.notify_cookie(a.rdx, if s.manual_reset { std.u32.MAX } else { 1u32 })
+            1u64
+        }
+        17u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let .Some(idx) = ee_find_slot(st.ee_cookies, a.rdx, EE_KIND_EVENT) else {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+                return 0u64
+            }
+            let s = st.ee_cookies.slots[idx]
+            s.signaled = false
+            st.ee_cookies.slots[idx] = s
+            1u64
+        }
+        18u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED.to_u64() }
+            let .Some(idx) = ee_find_slot(st.ee_cookies, a.rdx, EE_KIND_EVENT) else {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+                return WAIT_FAILED.to_u64()
+            }
+            let s = st.ee_cookies.slots[idx]
+            if s.signaled {
+                if !s.manual_reset {
+                    s.signaled = false
+                    st.ee_cookies.slots[idx] = s
+                }
+                return WAIT_OBJECT_0.to_u64()
+            }
+            ee_wait_blocking(a.rdx, a.u32(2u64), a.i32(3u64) != 0i32).to_u64()
+        }
+        19u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED.to_u64() }
+            match MscorwksCoreHost.wait_for_single_object(a.rdx, a.u32(2u64)) {
+                .Handled(r) => r.to_u64()
+                .Unavailable => {
+                    MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+                    WAIT_FAILED.to_u64()
+                }
+            }
+        }
+        20u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let init_i = a.i32(1u64)
+            let max_i = a.i32(2u64)
+            if max_i <= 0i32 || init_i < 0i32 || init_i > max_i {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            let s = ee_empty_slot()
+            s.kind = EE_KIND_SEMAPHORE
+            s.sem_count = init_i
+            s.sem_max = max_i
+            ee_insert_cookie(mut st, s)
+        }
+        21u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            ee_close_cookie(mut st, a.rdx, EE_KIND_SEMAPHORE)
+            0u64
+        }
+        22u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED.to_u64() }
+            let .Some(idx) = ee_find_slot(st.ee_cookies, a.rdx, EE_KIND_SEMAPHORE) else {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+                return WAIT_FAILED.to_u64()
+            }
+            let s = st.ee_cookies.slots[idx]
+            if s.sem_count > 0i32 {
+                s.sem_count -= 1i32
+                st.ee_cookies.slots[idx] = s
+                return WAIT_OBJECT_0.to_u64()
+            }
+            ee_wait_blocking(a.rdx, a.u32(2u64), a.i32(3u64) != 0i32).to_u64()
+        }
+        23u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            let .Some(idx) = ee_find_slot(st.ee_cookies, a.rdx, EE_KIND_SEMAPHORE) else {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+                return 0u64
+            }
+            let rel = a.i32(2u64)
+            let prev_va = a.r9
+            if rel <= 0i32 {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            if prev_va != 0u64 && !writable_guest(st, prev_va, 4u64) {
+                MscorwksCoreHost.set_last_error(ERROR_NOACCESS)
+                return 0u64
+            }
+            let s = st.ee_cookies.slots[idx]
+            if rel > s.sem_max - s.sem_count {
+                MscorwksCoreHost.set_last_error(ERROR_TOO_MANY_POSTS)
+                return 0u64
+            }
+            let old = s.sem_count
+            if prev_va != 0u64 && !guest_wr_u32(prev_va, old.cast_unsigned()) {
+                MscorwksCoreHost.set_last_error(ERROR_NOACCESS)
+                return 0u64
+            }
+            s.sem_count = old + rel
+            st.ee_cookies.slots[idx] = s
+            MscorwksCoreHost.notify_cookie(a.rdx, rel.cast_unsigned())
+            1u64
+        }
+        24u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            if a.rdx != 0u64 {
+                MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+                return 0u64
+            }
+            let name_va = a.r9
+            if name_va != 0u64 {
+                match read_guest_wide_lossy_checked(name_va, 260u64) {
+                    .Ok(s) => {
+                        if !s.is_empty() {
+                            MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+                            return 0u64
+                        }
+                    }
+                    .Err(_) => {
+                        MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER)
+                        return 0u64
+                    }
+                }
+            }
+            let s = ee_empty_slot()
+            s.kind = EE_KIND_MUTEX
+            if a.i32(2u64) != 0i32 {
+                let tid = MscorwksCoreHost.current_thread_id()
+                s.owner_tid = if tid == 0u32 { 1u32 } else { tid }
+                s.recursion = 1u32
+            }
+            ee_insert_cookie(mut st, s)
+        }
+        25u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED.to_u64() }
+            ee_acquire_mutex_like(mut st, a.rdx, EE_KIND_MUTEX, a.u32(2u64), a.i32(3u64) != 0i32).to_u64()
+        }
+        26u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            if ee_release_mutex_like(mut st, a.rdx, EE_KIND_MUTEX) { 1u64 } else { 0u64 }
+        }
+        27u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+            ee_close_cookie(mut st, a.rdx, EE_KIND_MUTEX)
+            0u64
+        }
+        28u32 => {
+            if !valid_ee_engine(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED.to_u64() }
+            match MscorwksCoreHost.sleep_ex(a.u32(1u64), a.i32(2u64) != 0i32) {
+                .Handled(r) => r.to_u64()
+                .Unavailable => {
+                    MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+                    WAIT_FAILED.to_u64()
+                }
+            }
+        }
+        29u32 => if valid_ee_engine(st, this_va) { 0u64 } else { 1u64 }
+        30u32 => {
+            if valid_ee_engine(st, this_va) && writable_out_ptr(st, a.rdx) {
+                let _ = guest_wr_u64(a.rdx, 0u64)
+            }
+            0u64
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IEEMemoryManager` vtable dispatcher (slots 0..13)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_ee_memory_slot(
+    st: MscorwksCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let this_va = a.rcx
+    match slot {
+        0u32 => hr_to_rax(ee_query_interface(st, this_va, a.rdx, a.r8))
+        1u32 | 2u32 => ee_singleton_ref(st, this_va).to_u64()
+        3u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            let prot = a.u32(4u64)
+            if (prot & PAGE_EXEC_MASK) != 0u32 { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); return 0u64 }
+            match MscorwksCoreHost.virtual_alloc_from_app(a.rdx, a.r8, a.u32(3u64), prot) {
+                .Handled(p) => p
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        4u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.virtual_free(a.rdx, a.r8, a.u32(3u64)) {
+                .Handled(ok) => if ok { 1u64 } else { 0u64 }
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        5u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.virtual_query(a.rdx, a.r8, a.r9) {
+                .Handled(n) => n
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        6u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            let np = a.u32(3u64)
+            if (np & PAGE_EXEC_MASK) != 0u32 { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); return 0u64 }
+            match MscorwksCoreHost.virtual_protect(a.rdx, a.r8, np, a.arg(4u64)) {
+                .Handled(ok) => if ok { 1u64 } else { 0u64 }
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        7u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.get_process_heap() {
+                .Handled(h) => h
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        8u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            let opts = a.u32(1u64)
+            let init_sz = a.r8
+            let max_sz = a.r9
+            if (opts & (HEAP_CREATE_ENABLE_EXECUTE | HEAP_GENERATE_EXCEPTIONS)) != 0u32 {
+                MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+                return 0u64
+            }
+            if (opts & (std.u32.MAX ^ SUPPORTED_HEAP_CREATE_FLAGS)) != 0u32
+                || (max_sz != 0u64 && (opts & HEAP_GROWABLE) == 0u32 && init_sz > max_sz)
+            {
+                MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            match MscorwksCoreHost.heap_create(opts, init_sz, max_sz) {
+                .Handled(h) => h
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        9u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.heap_destroy(a.rdx) {
+                .Handled(ok) => if ok { 1u64 } else { 0u64 }
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        10u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            let flags = a.u32(2u64)
+            if (flags & HEAP_GENERATE_EXCEPTIONS) != 0u32 { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); return 0u64 }
+            if (flags & (std.u32.MAX ^ SUPPORTED_HEAP_ALLOC_FLAGS)) != 0u32 { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.heap_alloc(a.rdx, flags, a.r9) {
+                .Handled(p) => p
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        11u32 | 12u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            let flags = a.u32(2u64)
+            if (flags & (std.u32.MAX ^ HEAP_NO_SERIALIZE)) != 0u32 { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.heap_is_live(a.rdx) {
+                .Handled(true) => ()
+                .Handled(false) => { MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); return 0u64 }
+            }
+            let res = if slot == 11u32 {
+                MscorwksCoreHost.heap_free(a.rdx, flags, a.r9)
+            } else {
+                MscorwksCoreHost.heap_validate(a.rdx, flags, a.r9)
+            }
+            match res {
+                .Handled(ok) => if ok { 1u64 } else { 0u64 }
+                .Unavailable => { MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED); 0u64 }
+            }
+        }
+        13u32 => {
+            if !valid_ee_memory(st, this_va) { MscorwksCoreHost.set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+            match MscorwksCoreHost.get_process_executable_heap() {
+                .Handled(h) => h
+                .Unavailable => 0u64
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

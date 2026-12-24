@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/fusion_ctx.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/fusion.spec,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Fusion `IApplicationContext` (`mscorwks.dll!CreateApplicationContext`,
+/// IID `{7c23ff90-33af-11d3-95da-00a024a85b51}`, vtable slots `0..9`).
+namespace win32_mscorwks_core
+
+priv const APP_CTX_FLAGS_INTERFACE: u32 = 0x1u32
+priv const MAX_CTX_VALUE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_CTX_KEYS: u64 = 1024u64
+priv const MAX_CTX_PATH_CHARS: u64 = 260u64
+priv const MAX_LIVE_APP_CONTEXTS: u64 = 4096u64
+
+priv const KEY_APP_CACHE_DIR: str = "__fusion_app_cache_directory__"
+priv const KEY_CACHE_BASE: str = "cache_base"
+priv const KEY_APP_NAME: str = "app_name"
+priv const KEY_DYNAMIC_BASE: str = "dynamic_base"
+
+pub struct AppContextProp {
+    pub is_iface: bool
+    pub iface_ptr: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct AppContextObj {
+    pub ref_count: u32
+    pub name_obj: u64
+    pub props: Map<str, AppContextProp>
+}
+
+priv fn retain_com_iface(mut st: MscorwksCoreState, ptr: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if ptr == 0u64 {
+        return .Err(E_POINTER)
+    }
+    let .Ok(add_ref) = validated_com_method(ptr, 1u32) else {
+        return .Err(E_POINTER)
+    }
+    let .Ok(_) = validated_com_method(ptr, 2u32) else {
+        return .Err(E_POINTER)
+    }
+    if call_fn_raw(mut st, add_ref, [ptr]).is_none() {
+        return .Err(E_POINTER)
+    }
+    .Ok(())
+}
+
+priv fn strip_single_trailing_backslash(p: str) -> str {
+    let n = p.len()
+    if n == 0u64 || p.byte(n - 1u64) != 92u8 {
+        return p.clone()
+    }
+    let is_root = n == 1u64 || (n == 3u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8)
+    if is_root {
+        return p.clone()
+    }
+    p[0u64..(n - 1u64)].clone()
+}
+
+priv fn trim_both_seps(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == 92u8 || s.byte(start) == 47u8) {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == 92u8 || s.byte(end - 1u64) == 47u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Pure combination matching `CApplicationContext::GetAppCacheDirectory`
+/// (`PathRemoveBackslashW` + `MAX_PATH` 260 UTF-16 code units incl. NUL).
+pub fn fusion_cache_directory(base: str, app: str) -> Result<str, i32> {
+    let trimmed = strip_single_trailing_backslash(base)
+    let u_base = win32_rt_base.utf16_code_unit_len(trimmed)
+    let u_app = win32_rt_base.utf16_code_unit_len(app)
+    let .Some(s1) = checked_add64(u_base, 1u64) else {
+        return .Err(E_INSUFFICIENT_BUFFER)
+    }
+    let .Some(combined) = checked_add64(s1, u_app) else {
+        return .Err(E_INSUFFICIENT_BUFFER)
+    }
+    if combined >= MAX_CTX_PATH_CHARS {
+        return .Err(E_INSUFFICIENT_BUFFER)
+    }
+    let out = trimmed.clone()
+    out.push("\\")
+    out.push(app)
+    .Ok(move out)
+}
+
+priv fn decode_ctx_wide_bytes(data: [u8]) -> Option<str> {
+    if data.len() < 2u64 || (data.len() % 2u64) != 0u64 {
+        return .None
+    }
+    decode_utf16le_z_bytes(data)
+}
+
+priv fn ctx_lookup_wide_prop(props: Map<str, AppContextProp>, key: str) -> Option<str> {
+    let .Some(pv) = props.get_view(key) else {
+        return .None
+    }
+    if pv.is_iface {
+        return .None
+    }
+    decode_ctx_wide_bytes(pv.bytes.view_of())
+}
+
+priv fn ctx_retained_bytes(props: Map<str, AppContextProp>, skip_key: str) -> u64 {
+    let keys = props.keys_view()
+    let total: u64 = 0u64
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k == skip_key {
+            continue
+        }
+        if props.get_view(k) is .Some(pv) {
+            if !pv.is_iface {
+                total += pv.bytes.len()
+            }
+        }
+    }
+    total
+}
+
+priv fn drop_app_context_refs(mut st: MscorwksCoreState, obj: AppContextObj) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if obj.name_obj != 0u64 {
+        com_release(mut st, obj.name_obj)
+    }
+    let keys = sorted_str_keys(obj.props.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let iface: u64 = match obj.props.get_view(k) {
+            .Some(pv) => if pv.is_iface { pv.iface_ptr } else { 0u64 }
+            .None => 0u64
+        }
+        if iface != 0u64 {
+            com_release(mut st, iface)
+        }
+    }
+}
+
+/// Release all COM interfaces retained by live `IApplicationContext` instances
+/// during `.destroy_with_host()`.
+pub fn release_all_app_contexts(mut st: MscorwksCoreState) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let keys_view = st.app_contexts.keys_view()
+    let ids: Vec<u32> = []
+    for i in 0u64..keys_view.len() {
+        ids.push(keys_view[i])
+    }
+    for i in 0u64..ids.len() {
+        if st.app_contexts.remove(ids[i]) is .Some(obj) {
+            drop_app_context_refs(mut st, obj)
+        }
+    }
+}
+
+priv fn ctx_qi(mut st: MscorwksCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, ppv_va) {
+        return E_POINTER
+    }
+    let iid_opt = read_guest_guid(riid_va)
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = iid_opt else {
+        return E_POINTER
+    }
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    if iid != IID_IUNKNOWN && iid != IID_IAPPLICATION_CONTEXT {
+        return E_NOINTERFACE
+    }
+    let .Some(obj) = st.app_contexts.remove(e.id) else {
+        return E_INVALIDARG
+    }
+    if obj.ref_count == std.u32.MAX {
+        st.app_contexts.insert(e.id, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.ref_count += 1u32
+    st.app_contexts.insert(e.id, move obj)
+    if !guest_wr_u64(ppv_va, e.base) {
+        let _ = ctx_release(mut st, this_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn ctx_add_ref(mut st: MscorwksCoreState, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return 0u32
+    }
+    let .Some(obj) = st.app_contexts.remove(e.id) else {
+        return 0u32
+    }
+    let next = if obj.ref_count == std.u32.MAX { 0u32 } else { obj.ref_count + 1u32 }
+    if next != 0u32 {
+        obj.ref_count = next
+    }
+    st.app_contexts.insert(e.id, move obj)
+    next
+}
+
+priv fn ctx_release(mut st: MscorwksCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return 0u32
+    }
+    let .Some(obj) = st.app_contexts.remove(e.id) else {
+        return 0u32
+    }
+    if obj.ref_count > 1u32 {
+        let next = obj.ref_count - 1u32
+        obj.ref_count = next
+        st.app_contexts.insert(e.id, move obj)
+        return next
+    }
+    free_com_header(mut st, e.base, e.num_views)
+    drop_app_context_refs(mut st, obj)
+    0u32
+}
+
+priv fn ctx_set_name_object(mut st: MscorwksCoreState, this_va: u64, p_name: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    if p_name != 0u64 {
+        if retain_com_iface(mut st, p_name) is .Err(hr) {
+            return hr
+        }
+    }
+    let .Some(obj) = st.app_contexts.remove(e.id) else {
+        if p_name != 0u64 {
+            com_release(mut st, p_name)
+        }
+        return E_INVALIDARG
+    }
+    let prev = obj.name_obj
+    obj.name_obj = p_name
+    st.app_contexts.insert(e.id, move obj)
+    if prev != 0u64 {
+        com_release(mut st, prev)
+    }
+    S_OK
+}
+
+priv fn ctx_get_name_object(mut st: MscorwksCoreState, this_va: u64, pp_name: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, pp_name) {
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(pp_name, 0u64)
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    let cur: u64 = match st.app_contexts.get_view(e.id) {
+        .Some(obj) => obj.name_obj
+        .None => return E_INVALIDARG
+    }
+    if cur == 0u64 {
+        return S_OK
+    }
+    if retain_com_iface(mut st, cur) is .Err(hr) {
+        return hr
+    }
+    if !writable_out_ptr(st, pp_name) || !guest_wr_u64(pp_name, cur) {
+        com_release(mut st, cur)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn ctx_set(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    sz_name: u64,
+    pv_value: u64,
+    cb_value: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    if sz_name == 0u64 || (dw_flags & (std.u32.MAX ^ APP_CTX_FLAGS_INTERFACE)) != 0u32 {
+        return E_INVALIDARG
+    }
+    let name = match read_guest_wide_lossy_checked(sz_name, 4096u64) {
+        .Ok(s) => move s
+        .Err(_) => return E_POINTER
+    }
+    if name.is_empty() {
+        return E_INVALIDARG
+    }
+    let key = ascii_lower(name)
+
+    let has_new = false
+    let new_is_iface = false
+    let new_iface: u64 = 0u64
+    let new_bytes: Vec<u8> = []
+    if (dw_flags & APP_CTX_FLAGS_INTERFACE) != 0u32 {
+        if pv_value != 0u64 {
+            if retain_com_iface(mut st, pv_value) is .Err(hr) {
+                return hr
+            }
+            has_new = true
+            new_is_iface = true
+            new_iface = pv_value
+        }
+    } else if cb_value == 0u32 {
+        if pv_value != 0u64 {
+            has_new = true
+        }
+    } else {
+        let len = cb_value.to_u64()
+        if len > MAX_CTX_VALUE_BYTES {
+            return E_OUTOFMEMORY
+        }
+        if pv_value == 0u64 {
+            return E_POINTER
+        }
+        let .Some(buf) = read_guest_bytes_checked(pv_value, len) else {
+            return E_POINTER
+        }
+        has_new = true
+        new_bytes = move buf
+    }
+
+    let .Some(obj) = st.app_contexts.remove(e.id) else {
+        if new_is_iface && new_iface != 0u64 {
+            com_release(mut st, new_iface)
+        }
+        return E_INVALIDARG
+    }
+    let prev_iface: u64 = 0u64
+    if has_new {
+        let retained = ctx_retained_bytes(obj.props, key)
+        let add_len = if new_is_iface { 0u64 } else { new_bytes.len() }
+        let is_new_key = !obj.props.contains(key)
+        if retained + add_len > MAX_CTX_VALUE_BYTES || (is_new_key && obj.props.len() >= MAX_CTX_KEYS) {
+            st.app_contexts.insert(e.id, move obj)
+            if new_is_iface && new_iface != 0u64 {
+                com_release(mut st, new_iface)
+            }
+            return E_OUTOFMEMORY
+        }
+        if obj.props.remove(key) is .Some(old) {
+            if old.is_iface {
+                prev_iface = old.iface_ptr
+            }
+        }
+        obj.props.insert(
+            move key,
+            AppContextProp { is_iface: new_is_iface, iface_ptr: new_iface, bytes: move new_bytes },
+        )
+    } else {
+        if obj.props.remove(key) is .Some(old) {
+            if old.is_iface {
+                prev_iface = old.iface_ptr
+            }
+        }
+    }
+    st.app_contexts.insert(e.id, move obj)
+    if prev_iface != 0u64 {
+        com_release(mut st, prev_iface)
+    }
+    S_OK
+}
+
+priv fn ctx_get(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    sz_name: u64,
+    pv_value: u64,
+    pcb_value: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pcb_value == 0u64 || !writable_guest(st, pcb_value, 4u64) {
+        return E_POINTER
+    }
+    let .Some(cap32) = guest_rd_u32(pcb_value) else {
+        return E_POINTER
+    }
+    let cap = cap32.to_u64()
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    if sz_name == 0u64 || (dw_flags & (std.u32.MAX ^ APP_CTX_FLAGS_INTERFACE)) != 0u32 {
+        return E_INVALIDARG
+    }
+    let name = match read_guest_wide_lossy_checked(sz_name, 4096u64) {
+        .Ok(s) => move s
+        .Err(_) => return E_POINTER
+    }
+    if name.is_empty() {
+        return E_INVALIDARG
+    }
+    let key = ascii_lower(name)
+
+    let found_kind: u32 = 0u32
+    let found_iface: u64 = 0u64
+    let found_bytes: Vec<u8> = []
+    match st.app_contexts.get_view(e.id) {
+        .Some(obj) => {
+            match obj.props.get_view(key) {
+                .None => {
+                    found_kind = 0u32
+                }
+                .Some(pv) => {
+                    if pv.is_iface {
+                        found_kind = 1u32
+                        found_iface = pv.iface_ptr
+                    } else {
+                        found_kind = 2u32
+                        found_bytes = pv.bytes.slice(0u64, pv.bytes.len())
+                    }
+                }
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+
+    if found_kind == 0u32 {
+        let _ = guest_wr_u32(pcb_value, 0u32)
+        return E_NOT_FOUND
+    }
+    if found_kind == 1u32 {
+        let needed: u64 = 8u64
+        if pv_value == 0u64 || cap < needed {
+            let _ = guest_wr_u32(pcb_value, needed.to_u32())
+            return E_INSUFFICIENT_BUFFER
+        }
+        if spans_overlap(pv_value, needed, pcb_value, 4u64) {
+            return E_POINTER
+        }
+        if !writable_guest(st, pv_value, needed) {
+            let _ = guest_wr_u32(pcb_value, needed.to_u32())
+            return E_POINTER
+        }
+        if retain_com_iface(mut st, found_iface) is .Err(hr) {
+            return hr
+        }
+        if !writable_guest(st, pv_value, needed) || !writable_guest(st, pcb_value, 4u64) {
+            com_release(mut st, found_iface)
+            return E_POINTER
+        }
+        let _ = guest_wr_u64(pv_value, found_iface)
+        let _ = guest_wr_u32(pcb_value, needed.to_u32())
+        return S_OK
+    }
+    let blen = found_bytes.len()
+    if pv_value == 0u64 || cap < blen {
+        let _ = guest_wr_u32(pcb_value, blen.to_u32())
+        return E_INSUFFICIENT_BUFFER
+    }
+    if blen == 0u64 {
+        let _ = guest_wr_u32(pcb_value, 0u32)
+        return S_OK
+    }
+    if spans_overlap(pv_value, blen, pcb_value, 4u64) {
+        return E_POINTER
+    }
+    if !writable_guest(st, pv_value, blen) {
+        let _ = guest_wr_u32(pcb_value, blen.to_u32())
+        return E_POINTER
+    }
+    if !guest_write_slice(pv_value, found_bytes.view_of()) {
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(pcb_value, blen.to_u32())
+    S_OK
+}
+
+priv fn ctx_get_dynamic_directory(
+    st: MscorwksCoreState,
+    this_va: u64,
+    wz_dir: u64,
+    pdw_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pdw_size == 0u64 || !writable_guest(st, pdw_size, 4u64) {
+        return E_POINTER
+    }
+    let .Some(cap32) = guest_rd_u32(pdw_size) else {
+        return E_POINTER
+    }
+    let cap = cap32.to_u64()
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    let dir_opt: Option<str> = match st.app_contexts.get_view(e.id) {
+        .Some(obj) => {
+            match ctx_lookup_wide_prop(obj.props, KEY_DYNAMIC_BASE) {
+                .Some(base) => {
+                    if base.is_empty() {
+                        .None
+                    } else {
+                        let out = trim_end_seps(base)
+                        if ctx_lookup_wide_prop(obj.props, KEY_APP_NAME) is .Some(app) {
+                            if !app.is_empty() {
+                                out.push("\\")
+                                out.push(trim_both_seps(app))
+                            }
+                        }
+                        .Some(move out)
+                    }
+                }
+                .None => .None
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+    let .Some(dir) = dir_opt else {
+        let _ = guest_wr_u32(pdw_size, 0u32)
+        return E_NOT_FOUND
+    }
+    let raw = win32_rt_base.utf8_to_utf16le_z(dir)
+    let needed = raw.len() / 2u64
+    if needed > std.u32.MAX.to_u64() {
+        return E_OUTOFMEMORY
+    }
+    if wz_dir == 0u64 || cap < needed {
+        let _ = guest_wr_u32(pdw_size, needed.to_u32())
+        return E_INSUFFICIENT_BUFFER
+    }
+    if spans_overlap(wz_dir, raw.len(), pdw_size, 4u64) {
+        return E_POINTER
+    }
+    if !writable_guest(st, wz_dir, raw.len()) {
+        let _ = guest_wr_u32(pdw_size, needed.to_u32())
+        return E_POINTER
+    }
+    if !guest_write_slice(wz_dir, raw.view_of()) {
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(pdw_size, needed.to_u32())
+    S_OK
+}
+
+priv fn ctx_get_app_cache_directory(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    wz_dir: u64,
+    pdw_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_APP_CONTEXT) else {
+        return E_INVALIDARG
+    }
+    if pdw_size == 0u64 {
+        return E_INVALIDARG
+    }
+    if !writable_guest(st, pdw_size, 4u64) {
+        return E_POINTER
+    }
+    let .Some(cap32) = guest_rd_u32(pdw_size) else {
+        return E_POINTER
+    }
+    let cap = cap32.to_u64()
+
+    let is_cached = false
+    let cached_dir = ""
+    let has_pair = false
+    let pair_base = ""
+    let pair_app = ""
+    match st.app_contexts.get_view(e.id) {
+        .Some(obj) => {
+            if ctx_lookup_wide_prop(obj.props, KEY_APP_CACHE_DIR) is .Some(c) {
+                is_cached = true
+                cached_dir = move c
+            } else {
+                let b_opt = ctx_lookup_wide_prop(obj.props, KEY_CACHE_BASE)
+                let a_opt = ctx_lookup_wide_prop(obj.props, KEY_APP_NAME)
+                if b_opt is .Some(b) {
+                    if a_opt is .Some(a) {
+                        has_pair = true
+                        pair_base = move b
+                        pair_app = move a
+                    }
+                }
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+
+    let dir = ""
+    if is_cached {
+        dir = move cached_dir
+    } else if has_pair {
+        match fusion_cache_directory(pair_base, pair_app) {
+            .Ok(d) => {
+                dir = move d
+            }
+            .Err(hr) => return hr
+        }
+    } else {
+        return E_NOT_FOUND
+    }
+
+    let raw = win32_rt_base.utf8_to_utf16le_z(dir)
+    let needed = raw.len() / 2u64
+    if needed > std.u32.MAX.to_u64() {
+        return E_OUTOFMEMORY
+    }
+    if wz_dir == 0u64 || cap < needed {
+        let _ = guest_wr_u32(pdw_size, needed.to_u32())
+        return E_INSUFFICIENT_BUFFER
+    }
+    if spans_overlap(wz_dir, raw.len(), pdw_size, 4u64) {
+        return E_POINTER
+    }
+    if !writable_guest(st, wz_dir, raw.len()) {
+        return E_POINTER
+    }
+    if !guest_write_slice(wz_dir, raw.view_of()) {
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(pdw_size, needed.to_u32())
+
+    if has_pair {
+        if st.app_contexts.remove(e.id) is .Some(obj) {
+            if !obj.props.contains(KEY_APP_CACHE_DIR) && obj.props.len() < MAX_CTX_KEYS {
+                obj.props.insert(
+                    KEY_APP_CACHE_DIR.clone(),
+                    AppContextProp { is_iface: false, iface_ptr: 0u64, bytes: move raw },
+                )
+            }
+            st.app_contexts.insert(e.id, move obj)
+        }
+    }
+    S_OK
+}
+
+/// `STDAPI CreateApplicationContext(IAssemblyName *pName, LPAPPLICATIONCONTEXT *ppCtx)`
+pub fn op_create_application_context(
+    mut st: MscorwksCoreState,
+    p_name: u64,
+    pp_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, pp_ctx) {
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(pp_ctx, 0u64)
+    if st.app_contexts.len() >= MAX_LIVE_APP_CONTEXTS {
+        return E_OUTOFMEMORY
+    }
+    if p_name != 0u64 {
+        if retain_com_iface(mut st, p_name) is .Err(hr) {
+            return hr
+        }
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        if p_name != 0u64 {
+            com_release(mut st, p_name)
+        }
+        return E_OUTOFMEMORY
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_APP_CONTEXT, id, [VT_APP_CONTEXT]) else {
+        if p_name != 0u64 {
+            com_release(mut st, p_name)
+        }
+        return E_OUTOFMEMORY
+    }
+    st.app_contexts.insert(id, AppContextObj { ref_count: 1u32, name_obj: p_name, props: Map.new() })
+    if !writable_out_ptr(st, pp_ctx) || !guest_wr_u64(pp_ctx, base) {
+        let _ = ctx_release(mut st, base)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dispatch_app_context_slot(
+    mut st: MscorwksCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    match slot {
+        0u32 => hr_to_rax(ctx_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => ctx_add_ref(mut st, a.rcx).to_u64()
+        2u32 => ctx_release(mut st, a.rcx).to_u64()
+        3u32 => hr_to_rax(ctx_set_name_object(mut st, a.rcx, a.rdx))
+        4u32 => hr_to_rax(ctx_get_name_object(mut st, a.rcx, a.rdx))
+        5u32 => hr_to_rax(ctx_set(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64)))
+        6u32 => hr_to_rax(ctx_get(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64)))
+        7u32 => hr_to_rax(ctx_get_dynamic_directory(st, a.rcx, a.rdx, a.r8))
+        8u32 => hr_to_rax(ctx_get_app_cache_directory(mut st, a.rcx, a.rdx, a.r8))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

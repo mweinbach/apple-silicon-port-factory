@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/{legacy_clr,identity}.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/fusion.spec,
+// dlls/fusion/assembly.c (Copyright 2008 James Hawkins), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy CLR error-posting, internal class factory, and Fusion helpers:
+/// `PostErrorVA`, `DllGetClassObjectInternal`, `GetHistoryFileDirectory`,
+/// `CopyPDBs`, `PreBindAssembly`, `PreBindAssemblyEx`, and
+/// `GetAssemblyIdentityFromFile`.
+namespace win32_mscorwks_core
+
+priv const MAX_POLICY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_URL_CHARS: u64 = 2084u64
+
+priv const CANOF_PARSE_DISPLAY_NAME: u32 = 0x1u32
+priv const ASM_NAME_PUBLIC_KEY_TOKEN: u64 = 1u64
+priv const ASM_NAME_CULTURE: u64 = 8u64
+priv const ASM_NAME_CODEBASE_URL: u64 = 13u64
+priv const ASM_NAME_ARCHITECTURE: u64 = 27u64
+
+priv const PE_MSIL: u32 = 1u32
+priv const PE_I386: u32 = 2u32
+priv const PE_IA64: u32 = 3u32
+priv const PE_AMD64: u32 = 4u32
+priv const PE_ARM: u32 = 5u32
+
+@derive(Copy, Eq, Show)
+pub struct ClassFactoryObj {
+    pub ref_count: u32
+    pub clsid: port_bytes.Guid
+}
+
+// ---------------------------------------------------------------------------
+// 1. PostErrorVA
+// ---------------------------------------------------------------------------
+
+priv fn is_fmt_flag_byte(b: u8) -> bool {
+    b == 45u8 || b == 43u8 || b == 32u8 || b == 35u8 || b == 46u8
+        || (b >= 48u8 && b <= 57u8)
+        || b == 108u8 || b == 104u8 || b == 119u8 || b == 73u8 || b == 122u8
+}
+
+priv fn format_u32_hex_case(v: u32, upper: bool) -> str {
+    if v == 0u32 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let cur = v
+    while cur > 0u32 {
+        let nib = (cur & 0x0Fu32).to_u8()
+        digits.push(if upper { hex_digit_upper(nib) } else { hex_digit_lower(nib) })
+        cur = cur >> 4u32
+    }
+    let out = std.text.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_byte(mut out, digits[i] & 127u8)
+    }
+    out
+}
+
+priv fn format_printf_template(tmpl: str, marker_va: u64) -> str needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !tmpl.contains("%") || marker_va == 0u64 || !readable(marker_va, 8u64) {
+        return tmpl.clone()
+    }
+    let va_ptr = marker_va
+    let out = ""
+    let i: u64 = 0u64
+    let n = tmpl.len()
+    while i < n {
+        if tmpl.byte(i) != 37u8 {
+            let start = i
+            while i < n && tmpl.byte(i) != 37u8 {
+                i += 1u64
+            }
+            out.push(tmpl[start..i].clone())
+            continue
+        }
+        i += 1u64
+        if i >= n {
+            out.push("%")
+            break
+        }
+        if tmpl.byte(i) == 37u8 {
+            out.push("%")
+            i += 1u64
+            continue
+        }
+        let is_long = false
+        while i < n && is_fmt_flag_byte(tmpl.byte(i)) {
+            let fb = tmpl.byte(i)
+            if fb == 108u8 || fb == 119u8 {
+                is_long = true
+            }
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let spec = tmpl.byte(i)
+        i += 1u64
+        if !readable(va_ptr, 8u64) {
+            break
+        }
+        let raw = guest_rd_u64(va_ptr) ?? 0u64
+        let .Some(next_va) = checked_add64(va_ptr, 8u64) else { break }
+        va_ptr = next_va
+        if spec == 115u8 || spec == 83u8 {
+            let wide = spec == 115u8 || is_long
+            let txt = if wide {
+                match read_guest_wide_lossy_checked(raw, 4096u64) { .Ok(s) => move s, .Err(_) => "" }
+            } else {
+                match read_guest_cstr_lossy_checked(raw, 4096u64) { .Ok(s) => move s, .Err(_) => "" }
+            }
+            out.push(txt)
+        } else if spec == 100u8 || spec == 105u8 {
+            let v = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            out.push(str_from_i64(v.to_i64()))
+        } else if spec == 117u8 {
+            let v = (raw & 0xFFFF_FFFFu64).to_u32()
+            out.push(str_from_u32(v))
+        } else if spec == 120u8 {
+            out.push(format_u32_hex_case((raw & 0xFFFF_FFFFu64).to_u32(), false))
+        } else if spec == 88u8 {
+            out.push(format_u32_hex_case((raw & 0xFFFF_FFFFu64).to_u32(), true))
+        } else if spec == 112u8 {
+            out.push(format_u64_hex_padded(raw, 16u64, true))
+        } else if spec == 99u8 || spec == 67u8 {
+            let cp = (raw & 0xFFFF_FFFFu64).to_u32()
+            if cp <= 0x10_FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                std.text.push_scalar(mut out, cp)
+            }
+        } else {
+            out.push("%")
+            if spec < 128u8 {
+                std.text.push_byte(mut out, spec)
+            }
+        }
+    }
+    out
+}
+
+priv fn fill_error_info(mut st: MscorwksCoreState, msg: str, help_ctx: u32) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let create_ptr: u64 = match MscorwksCoreHost.create_error_info() {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 || ptr == 0u64 { return }
+            ptr
+        }
+        .Unavailable => return
+    }
+    let .Some(desc_va) = scratch_wide_z(mut st, msg) else {
+        com_release(mut st, create_ptr)
+        return
+    }
+    let hr1 = com_call_hr(mut st, create_ptr, 5u32, [desc_va])
+    scratch_free(mut st, desc_va)
+    if hr1 < 0i32 {
+        com_release(mut st, create_ptr)
+        return
+    }
+    let .Some(help_va) = scratch_wide_z(mut st, "complib.hlp") else {
+        com_release(mut st, create_ptr)
+        return
+    }
+    let hr2 = com_call_hr(mut st, create_ptr, 6u32, [help_va])
+    scratch_free(mut st, help_va)
+    if hr2 < 0i32 {
+        com_release(mut st, create_ptr)
+        return
+    }
+    let hr3 = com_call_hr(mut st, create_ptr, 7u32, [help_ctx.to_u64()])
+    if hr3 < 0i32 {
+        com_release(mut st, create_ptr)
+        return
+    }
+    let err_info = match com_qi_checked(mut st, create_ptr, IID_IERROR_INFO) {
+        .Ok(p) => p
+        .Err(_) => {
+            com_release(mut st, create_ptr)
+            return
+        }
+    }
+    com_release(mut st, create_ptr)
+    let _ = MscorwksCoreHost.set_error_info(0u32, err_info)
+    com_release(mut st, err_info)
+}
+
+/// `HRESULT __cdecl PostErrorVA(HRESULT hrRpt, va_list marker)`
+pub fn op_post_error_va(mut st: MscorwksCoreState, hr_rpt: i32, marker_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if hr_rpt >= 0i32 || hr_rpt == E_OUTOFMEMORY || hr_rpt == COR_E_STACKOVERFLOW {
+        return hr_rpt
+    }
+    let code = hr_rpt.cast_unsigned()
+    let msg = ""
+    if MscorwksCoreHost.load_string_rc(code) is .Some(tmpl) {
+        msg = format_printf_template(tmpl, marker_va)
+    } else if MscorwksCoreHost.format_system_message(code) is .Some(sys_msg) {
+        let end = sys_msg.len()
+        while end > 0u64 && (sys_msg.byte(end - 1u64) == 10u8 || sys_msg.byte(end - 1u64) == 13u8) {
+            end -= 1u64
+        }
+        msg = sys_msg[0u64..end].clone()
+    }
+    if msg.is_empty() {
+        let fb = "Common Language Runtime Internal error: 0x"
+        fb.push(format_u32_hex_padded(code, 8u64, false))
+        msg = move fb
+    }
+    fill_error_info(mut st, msg, code & 0xFFFFu32)
+    hr_rpt
+}
+
+// ---------------------------------------------------------------------------
+// 2. DllGetClassObjectInternal (IClassFactory, 5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cf_create_instance(st: MscorwksCoreState, clsid: port_bytes.Guid, p_unk_outer: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if p_unk_outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if clsid == CLSID_COR_METADATA_DISPENSER || clsid == CLSID_COR_METADATA_DISPENSER_RUNTIME {
+        return match MscorwksCoreHost.metadata_get_dispenser(clsid, iid) {
+            .Handled { hr, ptr } => {
+                if hr >= 0i32 {
+                    let _ = guest_wr_u64(ppv_va, ptr)
+                }
+                hr
+            }
+            .Unavailable => E_NOTIMPL
+        }
+    }
+    if clsid == CLSID_COR_RUNTIME_HOST {
+        if iid != IID_ICOR_RUNTIME_HOST && iid != IID_IUNKNOWN { return E_NOINTERFACE }
+        if MscorwksCoreHost.legacy_bind() is .Handled(hr) {
+            if hr < 0i32 { return hr }
+        }
+        return match MscorwksCoreHost.get_cor_runtime_host() {
+            .Handled(ptr) => {
+                let _ = guest_wr_u64(ppv_va, ptr)
+                S_OK
+            }
+            .Unavailable => E_NOTIMPL
+        }
+    }
+    if clsid == CLSID_CLR_RUNTIME_HOST {
+        if iid != IID_ICLR_RUNTIME_HOST && iid != IID_IUNKNOWN { return E_NOINTERFACE }
+        if MscorwksCoreHost.legacy_bind() is .Handled(hr) {
+            if hr < 0i32 { return hr }
+        }
+        return match MscorwksCoreHost.get_clr_runtime_host() {
+            .Handled(ptr) => {
+                let _ = guest_wr_u64(ppv_va, ptr)
+                S_OK
+            }
+            .Unavailable => E_NOTIMPL
+        }
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn dispatch_class_factory_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if slot == 0u32 {
+        let iid_opt = read_guest_guid(a.rdx)
+        if !writable_out_ptr(st, a.r8) { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(e) = lookup_com(st, a.rcx, KIND_CLASS_FACTORY) else { return hr_to_rax(E_INVALIDARG) }
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return hr_to_rax(E_NOINTERFACE) }
+        let .Some(obj) = st.class_factories.lookup(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.ref_count += 1u32
+        st.class_factories.insert(e.id, obj)
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 4u32 {
+        let f_lock = a.i32(1u64)
+        if f_lock != WIN32_FALSE {
+            st.server_locks = wrap_add_u32(st.server_locks, 1u32)
+        } else if st.server_locks > 0u32 {
+            st.server_locks -= 1u32
+        }
+        return hr_to_rax(S_OK)
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_CLASS_FACTORY) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    let .Some(obj) = st.class_factories.lookup(e.id) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 1u32 {
+        obj.ref_count += 1u32
+        st.class_factories.insert(e.id, obj)
+        return obj.ref_count.to_u64()
+    }
+    if slot == 2u32 {
+        if obj.ref_count > 1u32 {
+            obj.ref_count -= 1u32
+            st.class_factories.insert(e.id, obj)
+            return obj.ref_count.to_u64()
+        }
+        let _ = st.class_factories.remove(e.id)
+        free_com_header(mut st, e.base, e.num_views)
+        return 0u64
+    }
+    if slot == 3u32 {
+        return hr_to_rax(cf_create_instance(st, obj.clsid, a.rdx, a.r8, a.r9))
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+/// `STDAPI DllGetClassObjectInternal(REFCLSID rclsid, REFIID riid, LPVOID *ppv)`
+pub fn op_dll_get_class_object_internal(mut st: MscorwksCoreState, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = read_guest_guid(rclsid_va) else { return E_POINTER }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let supported = clsid == CLSID_COR_METADATA_DISPENSER
+        || clsid == CLSID_COR_METADATA_DISPENSER_RUNTIME
+        || clsid == CLSID_COR_RUNTIME_HOST
+        || clsid == CLSID_CLR_RUNTIME_HOST
+    if !supported { return CLASS_E_CLASSNOTAVAILABLE }
+    if iid != IID_ICLASS_FACTORY && iid != IID_IUNKNOWN { return E_NOINTERFACE }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_CLASS_FACTORY, id, [VT_CLASS_FACTORY]) else { return E_OUTOFMEMORY }
+    st.class_factories.insert(id, ClassFactoryObj { ref_count: 1u32, clsid })
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. GetHistoryFileDirectory
+// ---------------------------------------------------------------------------
+
+/// `STDAPI GetHistoryFileDirectory(LPWSTR wzDir, DWORD *pdwSize)`
+pub fn op_get_history_file_directory(st: MscorwksCoreState, wz_dir: u64, pdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pdw_size == 0u64 { return E_INVALIDARG }
+    if !writable_guest(st, pdw_size, 4u64) { return E_POINTER }
+    let cap = (guest_rd_u32(pdw_size) ?? 0u32).to_u64()
+    if wz_dir == 0u64 && cap > 0u64 { return E_INVALIDARG }
+    let base = match MscorwksCoreHost.local_app_data() {
+        .Ok(s) => move s
+        .NotFound => return E_FAIL
+        .Err(hr) => return hr
+        .Unavailable => return E_NOTIMPL
+    }
+    let dir = trim_end_seps(base)
+    dir.push("\\ApplicationHistory")
+    write_wide_sized_u32(st, dir, wz_dir, pdw_size)
+}
+
+// ---------------------------------------------------------------------------
+// 4. CopyPDBs
+// ---------------------------------------------------------------------------
+
+priv fn parse_file_url_to_win_path(url: str) -> Option<str> {
+    let rest = if ascii_starts_with_ci(url, "file:///") {
+        url[8u64..url.len()].clone()
+    } else if ascii_starts_with_ci(url, "file://") {
+        url[7u64..url.len()].clone()
+    } else {
+        return .None
+    }
+    let decoded = Vec.with_capacity<u8>(rest.len())
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 37u8 && i + 2u64 < rest.len() {
+            let hi_o = hex_val(rest.byte(i + 1u64))
+            let lo_o = hex_val(rest.byte(i + 2u64))
+            if hi_o is .Some(hi) {
+                if lo_o is .Some(lo) {
+                    decoded.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        decoded.push(if b == 47u8 { 92u8 } else { b })
+        i += 1u64
+    }
+    for j in 0u64..decoded.len() {
+        if decoded[j] == 0u8 { return .None }
+    }
+    let .Ok(p) = try std.text.from_utf8(decoded) else { return .None }
+    if p.len() < 3u64 || !is_ascii_alpha(p.byte(0u64)) || p.byte(1u64) != 58u8 || p.byte(2u64) != 92u8 {
+        return .None
+    }
+    .Some(move p)
+}
+
+priv fn pdb_filename(module_name: str) -> str {
+    let i = module_name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if module_name.byte(i) == 46u8 {
+            if i > 0u64 {
+                let out = module_name[0u64..i].clone()
+                out.push(".PDB")
+                return out
+            }
+            break
+        }
+    }
+    let out = module_name.clone()
+    out.push(".PDB")
+    out
+}
+
+priv fn copy_pdb_if_missing(src_dir: str, dst_dir: str, module_name: str) needs { MscorwksCoreHost } {
+    let pdb = pdb_filename(module_name)
+    let src = src_dir.clone()
+    src.push(pdb)
+    let dst = dst_dir.clone()
+    dst.push(pdb)
+    if !ascii_eq_ci(src, dst) {
+        let _ = MscorwksCoreHost.copy_file_if_missing(src, dst)
+    }
+}
+
+priv fn split_dir_incl_sep(win_path: str) -> Option<(str, str)> {
+    let .Some(sep) = rfind_path_sep(win_path) else { return .None }
+    let name = win_path[(sep + 1u64)..win_path.len()].clone()
+    if name.is_empty() { return .None }
+    .Some((win_path[0u64..(sep + 1u64)].clone(), move name))
+}
+
+/// `STDAPI CopyPDBs(IAssembly *pAsm)`
+pub fn op_copy_pdbs(mut st: MscorwksCoreState, p_asm: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if p_asm == 0u64 { return E_INVALIDARG }
+    if validated_com_method(p_asm, 3u32).is_err()
+        || validated_com_method(p_asm, 5u32).is_err()
+        || validated_com_method(p_asm, 7u32).is_err()
+        || validated_com_method(p_asm, 9u32).is_err()
+    {
+        return E_POINTER
+    }
+    let loc_hr = com_call_hr(mut st, p_asm, 9u32, [0u64])
+    if loc_hr == E_NOTIMPL { return S_FALSE }
+
+    let .Some(out_va) = scratch_alloc(mut st, 8u64) else { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut st, p_asm, 3u32, [out_va])
+    let name_obj = guest_rd_u64(out_va) ?? 0u64
+    scratch_free(mut st, out_va)
+    if hr < 0i32 { return hr }
+    if name_obj == 0u64 { return E_FAIL }
+    if validated_com_method(name_obj, 4u32).is_err() {
+        com_release(mut st, name_obj)
+        return E_POINTER
+    }
+
+    let url_bytes = (MAX_URL_CHARS + 1u64) * 2u64
+    let .Some(url_va) = scratch_alloc(mut st, url_bytes + 8u64) else {
+        com_release(mut st, name_obj)
+        return E_OUTOFMEMORY
+    }
+    let cb_va = url_va + url_bytes
+    let _ = guest_wr_u32(cb_va, (MAX_URL_CHARS * 2u64).to_u32())
+    let hr_u = com_call_hr(mut st, name_obj, 4u32, [ASM_NAME_CODEBASE_URL, url_va, cb_va])
+    let url = read_guest_wide_buffer(url_va, MAX_URL_CHARS + 1u64)
+    scratch_free(mut st, url_va)
+    com_release(mut st, name_obj)
+    if hr_u < 0i32 { return hr_u }
+    let .Some(src_file) = parse_file_url_to_win_path(url) else { return E_INVALIDARG }
+    let .Some((src_dir, _)) = split_dir_incl_sep(src_file) else { return E_INVALIDARG }
+
+    let .Some(man_va) = scratch_alloc(mut st, 2048u64 + 8u64) else { return E_OUTOFMEMORY }
+    let cch_va = man_va + 2048u64
+    let _ = guest_wr_u32(cch_va, 1024u32)
+    let hr_m = com_call_hr(mut st, p_asm, 7u32, [man_va, cch_va])
+    let man_path = read_guest_wide_buffer(man_va, 1024u64)
+    if hr_m < 0i32 {
+        scratch_free(mut st, man_va)
+        return hr_m
+    }
+    let .Some((dst_dir, man_name)) = split_dir_incl_sep(man_path) else {
+        scratch_free(mut st, man_va)
+        return E_INVALIDARG
+    }
+    copy_pdb_if_missing(src_dir, dst_dir, man_name)
+
+    for idx in 0u64..65536u64 {
+        let _ = guest_wr_u64(cch_va, 0u64)
+        let hr_n = com_call_hr(mut st, p_asm, 5u32, [idx, cch_va])
+        if hr_n == E_NO_MORE_ITEMS || hr_n == S_FALSE {
+            scratch_free(mut st, man_va)
+            return S_OK
+        }
+        if hr_n < 0i32 {
+            scratch_free(mut st, man_va)
+            return hr_n
+        }
+        let mod_obj = guest_rd_u64(cch_va) ?? 0u64
+        if mod_obj == 0u64 {
+            scratch_free(mut st, man_va)
+            return E_FAIL
+        }
+        if validated_com_method(mod_obj, 19u32).is_err() {
+            com_release(mut st, mod_obj)
+            scratch_free(mut st, man_va)
+            return E_POINTER
+        }
+        let avail = com_call_hr(mut st, mod_obj, 19u32, [])
+        if avail != 0i32 {
+            if validated_com_method(mod_obj, 18u32).is_err() {
+                com_release(mut st, mod_obj)
+                scratch_free(mut st, man_va)
+                return E_POINTER
+            }
+            let _ = guest_wr_u32(cch_va, 1024u32)
+            let hr_mp = com_call_hr(mut st, mod_obj, 18u32, [man_va, cch_va])
+            let mp = read_guest_wide_buffer(man_va, 1024u64)
+            com_release(mut st, mod_obj)
+            if hr_mp < 0i32 {
+                scratch_free(mut st, man_va)
+                return hr_mp
+            }
+            let mn = path_basename(mp)
+            if !mn.is_empty() {
+                copy_pdb_if_missing(src_dir, dst_dir, mn)
+            }
+        } else {
+            com_release(mut st, mod_obj)
+        }
+    }
+    scratch_free(mut st, man_va)
+    E_FAIL
+}
+
+// ---------------------------------------------------------------------------
+// 5. PreBindAssembly & PreBindAssemblyEx
+// ---------------------------------------------------------------------------
+
+priv fn app_ctx_read_bytes(mut st: MscorwksCoreState, p_app_ctx: u64, key: str) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(key_va) = scratch_wide_z(mut st, key) else { return .None }
+    let .Some(cb_va) = scratch_alloc(mut st, 4u64) else {
+        scratch_free(mut st, key_va)
+        return .None
+    }
+    let hr1 = com_call_hr(mut st, p_app_ctx, 6u32, [key_va, 0u64, cb_va, 0u64])
+    let cb = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+    if (hr1 != S_OK && hr1 != E_INSUFFICIENT_BUFFER) || cb == 0u64 || cb > MAX_POLICY_BYTES {
+        scratch_free(mut st, cb_va)
+        scratch_free(mut st, key_va)
+        return .None
+    }
+    let .Some(buf_va) = scratch_alloc(mut st, cb) else {
+        scratch_free(mut st, cb_va)
+        scratch_free(mut st, key_va)
+        return .None
+    }
+    let hr2 = com_call_hr(mut st, p_app_ctx, 6u32, [key_va, buf_va, cb_va, 0u64])
+    let got = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+    let data = if hr2 == S_OK && got <= cb { guest_read_vec(buf_va, got) } else { .None }
+    scratch_free(mut st, buf_va)
+    scratch_free(mut st, cb_va)
+    scratch_free(mut st, key_va)
+    data
+}
+
+priv fn load_app_config_xml(mut st: MscorwksCoreState, p_app_ctx: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if app_ctx_read_bytes(mut st, p_app_ctx, "DISALLOW_APP_REDIRECTS") is .Some(dis) {
+        for i in 0u64..dis.len() {
+            if dis[i] != 0u8 { return .None }
+        }
+    }
+    if app_ctx_read_bytes(mut st, p_app_ctx, "APP_CONFIG_BLOB") is .Some(blob) {
+        return decode_xml_text_bytes(blob.view_of()).ok()
+    }
+    let cfg_bytes: Option<Vec<u8>> = match app_ctx_read_bytes(mut st, p_app_ctx, "APP_CFG_LOCAL_FILEPATH") {
+        .Some(b) => .Some(move b)
+        .None => app_ctx_read_bytes(mut st, p_app_ctx, "APP_CONFIG_FILE")
+    }
+    let .Some(cb) = cfg_bytes else { return .None }
+    if cb.len() < 2u64 { return .None }
+    let .Some(cfg_path) = decode_utf16le_z_bytes(cb.view_of()) else { return .None }
+    if cfg_path.is_empty() { return .None }
+    let resolved = if cfg_path.len() >= 2u64 && cfg_path.byte(1u64) == 58u8 {
+        cfg_path.clone()
+    } else if app_ctx_read_bytes(mut st, p_app_ctx, "APPBASE") is .Some(bb) {
+        let b_str = if bb.len() >= 2u64 { decode_utf16le_z_bytes(bb.view_of()) ?? "" } else { "" }
+        if b_str.is_empty() {
+            cfg_path.clone()
+        } else {
+            let r = trim_end_seps(b_str)
+            r.push("\\")
+            r.push(cfg_path)
+            r
+        }
+    } else {
+        cfg_path.clone()
+    }
+    let .Ok(file_bytes) = MscorwksCoreHost.read_guest_file(resolved, MAX_POLICY_BYTES, false) else {
+        return .None
+    }
+    decode_xml_text_bytes(file_bytes.view_of()).ok()
+}
+
+priv fn prebind_clone_name(mut st: MscorwksCoreState, p_name: u64, pp_post: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(out_va) = scratch_alloc(mut st, 8u64) else { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut st, p_name, 11u32, [out_va])
+    let cloned = guest_rd_u64(out_va) ?? 0u64
+    scratch_free(mut st, out_va)
+    if hr < 0i32 { return hr }
+    let _ = guest_wr_u64(pp_post, cloned)
+    S_OK
+}
+
+/// `STDAPI PreBindAssemblyEx(...)`
+pub fn op_pre_bind_assembly_ex(
+    mut st: MscorwksCoreState,
+    p_app_ctx: u64,
+    p_name: u64,
+    _p_asm_parent: u64,
+    pwz_rt_ver: u64,
+    pp_post: u64,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pp_post == 0u64 { return E_INVALIDARG }
+    if !writable_out_ptr(st, pp_post) { return E_POINTER }
+    let _ = guest_wr_u64(pp_post, 0u64)
+    if p_app_ctx == 0u64 || p_name == 0u64 || pv_reserved != 0u64 { return E_INVALIDARG }
+    if pwz_rt_ver != 0u64 && read_guest_wide_lossy_checked(pwz_rt_ver, 256u64).is_err() {
+        return E_POINTER
+    }
+    if validated_com_method(p_app_ctx, 6u32).is_err()
+        || validated_com_method(p_name, 4u32).is_err()
+        || validated_com_method(p_name, 8u32).is_err()
+        || validated_com_method(p_name, 9u32).is_err()
+        || validated_com_method(p_name, 11u32).is_err()
+    {
+        return E_POINTER
+    }
+
+    let .Some(sc) = scratch_alloc(mut st, 1024u64 + 32u64) else { return E_OUTOFMEMORY }
+    let aux = sc + 1024u64
+    let _ = guest_wr_u32(aux, 512u32)
+    let hr_n = com_call_hr(mut st, p_name, 8u32, [aux, sc])
+    let simple = read_guest_wide_buffer(sc, 512u64)
+    if hr_n < 0i32 || simple.is_empty() {
+        scratch_free(mut st, sc)
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(aux, 0u32)
+    let _ = guest_wr_u32(aux + 4u64, 0u32)
+    let hr_v = com_call_hr(mut st, p_name, 9u32, [aux, aux + 4u64])
+    let v_hi = guest_rd_u32(aux) ?? 0u32
+    let v_lo = guest_rd_u32(aux + 4u64) ?? 0u32
+    if hr_v < 0i32 {
+        scratch_free(mut st, sc)
+        return E_INVALIDARG
+    }
+    let ver: [u16; 4] = [
+        (v_hi >> 16u32).to_u16(),
+        (v_hi & 0xFFFFu32).to_u16(),
+        (v_lo >> 16u32).to_u16(),
+        (v_lo & 0xFFFFu32).to_u16(),
+    ]
+
+    let _ = guest_wr_u32(aux, 8u32)
+    let hr_pkt = com_call_hr(mut st, p_name, 4u32, [ASM_NAME_PUBLIC_KEY_TOKEN, sc, aux])
+    let pkt_cb = guest_rd_u32(aux) ?? 0u32
+    let is_strong = hr_pkt == S_OK && pkt_cb == 8u32
+    if !is_strong {
+        scratch_free(mut st, sc)
+        return prebind_clone_name(mut st, p_name, pp_post)
+    }
+    let pkt: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        pkt[i] = guest_rd_u8(sc + i) ?? 0u8
+    }
+
+    let _ = guest_wr_u32(aux, 256u32)
+    let hr_c = com_call_hr(mut st, p_name, 4u32, [ASM_NAME_CULTURE, sc, aux])
+    let cult_cb = guest_rd_u32(aux) ?? 0u32
+    let culture = if hr_c == S_OK && cult_cb >= 2u32 {
+        let cs = read_guest_wide_buffer(sc, 128u64)
+        if cs.is_empty() { "neutral" } else { move cs }
+    } else {
+        "neutral"
+    }
+
+    let _ = guest_wr_u32(aux, 4u32)
+    let _ = guest_wr_u32(sc, 0u32)
+    let hr_a = com_call_hr(mut st, p_name, 4u32, [ASM_NAME_ARCHITECTURE, sc, aux])
+    let arch_cb = guest_rd_u32(aux) ?? 0u32
+    let arch_val = if hr_a == S_OK && arch_cb == 4u32 { guest_rd_u32(sc) ?? 0u32 } else { 0u32 }
+    scratch_free(mut st, sc)
+
+    let redir = ver
+    if load_app_config_xml(mut st, p_app_ctx) is .Some(xml) {
+        let rules = match parse_policy_rules(xml) { .Ok(r) => move r, .Err(hr) => return hr }
+        for i in 0u64..rules.len() {
+            let .Some(r) = rules.get_view(i) else { continue }
+            if !ascii_eq_ci(r.name, simple) || !ascii_eq_ci(r.culture, culture) { continue }
+            if r.public_key_token is .Some(rt) {
+                let eq = true
+                for k in 0u64..8u64 {
+                    if rt[k] != pkt[k] { eq = false }
+                }
+                if !eq { continue }
+            }
+            if cmp_asm_version(ver, r.old_low) >= 0i32 && cmp_asm_version(ver, r.old_high) <= 0i32 {
+                redir = r.new_version
+                break
+            }
+        }
+    }
+
+    if cmp_asm_version(redir, ver) != 0i32 {
+        let disp = simple.clone()
+        disp.push(", Version=")
+        disp.push(format_asm_version(redir))
+        disp.push(", Culture=")
+        disp.push(culture)
+        disp.push(", PublicKeyToken=")
+        disp.push(format_hex_lower(pkt))
+        let arch_s: Option<str> = match arch_val {
+            PE_MSIL => .Some("MSIL")
+            PE_I386 => .Some("x86")
+            PE_IA64 => .Some("IA64")
+            PE_AMD64 => .Some("AMD64")
+            PE_ARM => .Some("ARM")
+            _ => .None
+        }
+        if arch_s is .Some(astr) {
+            disp.push(", processorArchitecture=")
+            disp.push(astr)
+        }
+        return match MscorwksCoreHost.create_assembly_name_object(disp, CANOF_PARSE_DISPLAY_NAME) {
+            .Handled { hr, ptr } => {
+                if hr < 0i32 { return hr }
+                let _ = guest_wr_u64(pp_post, ptr)
+                FUSION_E_REF_DEF_MISMATCH
+            }
+            .Unavailable => E_NOTIMPL
+        }
+    }
+    prebind_clone_name(mut st, p_name, pp_post)
+}
+
+/// `STDAPI PreBindAssembly(...)`
+pub fn op_pre_bind_assembly(
+    mut st: MscorwksCoreState,
+    p_app_ctx: u64,
+    p_name: u64,
+    p_asm_parent: u64,
+    pp_post: u64,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    op_pre_bind_assembly_ex(mut st, p_app_ctx, p_name, p_asm_parent, 0u64, pp_post, pv_reserved)
+}
+
+// ---------------------------------------------------------------------------
+// 6. GetAssemblyIdentityFromFile
+// ---------------------------------------------------------------------------
+
+/// `STDAPI GetAssemblyIdentityFromFile(LPCWSTR pwzFilePath, REFIID riid, IUnknown **ppIdentity)`
+pub fn op_get_assembly_identity_from_file(
+    mut st: MscorwksCoreState,
+    file_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, out_va) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if file_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_INVALIDARG }
+    let wants_ref = iid == IID_IREFERENCE_IDENTITY
+    let wants_def = iid == IID_IDEFINITION_IDENTITY
+    if iid != IID_IASSEMBLY_NAME && iid != IID_IUNKNOWN && !wants_ref && !wants_def {
+        return E_NOINTERFACE
+    }
+    let bytes = match md_read_local_image(file_va) { .Ok(b) => move b, .Err(hr) => return hr }
+    let img = match md_parse_pe_image(bytes.view_of()) { .Ok(i) => move i, .Err(_) => return COR_E_BADIMAGEFORMAT }
+    let display = match md_format_assembly_display_name(img) { .Ok(s) => move s, .Err(hr) => return hr }
+    if wants_ref || wants_def {
+        return match isolation_create_identity_from_display(mut st, display, wants_def) {
+            .Ok(ptr) => {
+                let _ = guest_wr_u64(out_va, ptr)
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+    }
+    match MscorwksCoreHost.create_assembly_name_object(display, CANOF_PARSE_DISPLAY_NAME) {
+        .Handled { hr, ptr } => {
+            if hr >= 0i32 {
+                let _ = guest_wr_u64(out_va, ptr)
+            }
+            hr
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}

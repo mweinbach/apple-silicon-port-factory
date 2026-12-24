@@ -1,0 +1,1291 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/perm86.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Declarative-security metadata and Authenticode issuer-key-hash exports:
+/// `_AxlGetIssuerPublicKeyHash`, `GetPermissionRequests`, and
+/// `TranslateSecurityAttributes`.
+namespace win32_mscorwks_core
+
+priv const CERT_TRUST_IS_SELF_SIGNED: u32 = 0x0000_0008u32
+priv const CERT_TRUST_IS_PARTIAL_CHAIN: u32 = 0x0001_0000u32
+priv const AXL_CHAIN_FLAGS: u32 = 0x0000_1000u32
+priv const CERT_INFO_SPKI_PUBKEY_CB_OFF: u64 = 0x78u64
+priv const CERT_INFO_SPKI_PUBKEY_PB_OFF: u64 = 0x80u64
+priv const CERT_INFO_MIN_SIZE: u64 = 0x90u64
+
+priv const DCL_DEMAND: u32 = 2u32
+priv const DCL_ASSERT: u32 = 3u32
+priv const DCL_DENY: u32 = 4u32
+priv const DCL_PERMIT_ONLY: u32 = 5u32
+priv const DCL_LINKTIME_CHECK: u32 = 6u32
+priv const DCL_INHERITANCE_CHECK: u32 = 7u32
+priv const DCL_REQUEST_MINIMUM: u32 = 8u32
+priv const DCL_REQUEST_OPTIONAL: u32 = 9u32
+priv const DCL_REQUEST_REFUSE: u32 = 10u32
+
+priv const SER_FIELD: u8 = 0x53u8
+priv const SER_PROPERTY: u8 = 0x54u8
+priv const ET_BOOLEAN: u8 = 0x02u8
+priv const ET_CHAR: u8 = 0x03u8
+priv const ET_I1: u8 = 0x04u8
+priv const ET_U1: u8 = 0x05u8
+priv const ET_I2: u8 = 0x06u8
+priv const ET_U2: u8 = 0x07u8
+priv const ET_I4: u8 = 0x08u8
+priv const ET_U4: u8 = 0x09u8
+priv const ET_I8: u8 = 0x0Au8
+priv const ET_U8: u8 = 0x0Bu8
+priv const ET_R4: u8 = 0x0Cu8
+priv const ET_R8: u8 = 0x0Du8
+priv const ET_STRING: u8 = 0x0Eu8
+priv const ET_SZARRAY: u8 = 0x1Du8
+priv const SER_TYPE: u8 = 0x50u8
+priv const SER_ENUM: u8 = 0x55u8
+
+priv const AF_PUBLIC_KEY: u32 = 0x0001u32
+priv const MSCORLIB_ASM_NAME: str = "mscorlib, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089"
+
+priv const PERM_MAX_STR_CHARS: u64 = 32_768u64
+priv const PERM_MAX_ATTR_COUNT: u32 = 4096u32
+priv const PERM_MAX_ATTR_BLOB_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const PERM_MAX_BLOB_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const PERM_MAX_ARRAY_ELEMS: u32 = 16_384u32
+
+priv fn spans_disjoint_writable(st: MscorwksCoreState, spans: [(u64, u64)]) -> bool needs { MscorwksCoreHost } {
+    for i in 0u64..spans.len() {
+        let (addr, len) = spans[i]
+        if len == 0u64 { continue }
+        if addr == 0u64 || !writable_guest(st, addr, len) { return false }
+        for j in 0u64..i {
+            let (oa, ol) = spans[j]
+            if spans_overlap(addr, len, oa, ol) { return false }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. `_AxlGetIssuerPublicKeyHash`
+// ---------------------------------------------------------------------------
+
+pub fn op_axl_get_issuer_public_key_hash(
+    mut st: MscorwksCoreState,
+    cert_ctx_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_out_ptr(st, out_va) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if cert_ctx_va == 0u64 { return E_INVALIDARG }
+    if !readable(cert_ctx_va, 0x28u64) { return E_POINTER }
+    let pb_encoded = guest_rd_u64(cert_ctx_va + 8u64) ?? 0u64
+    let cb_encoded = (guest_rd_u32(cert_ctx_va + 16u64) ?? 0u32).to_u64()
+    let h_store = guest_rd_u64(cert_ctx_va + 0x20u64) ?? 0u64
+    if pb_encoded == 0u64 || cb_encoded == 0u64 { return E_INVALIDARG }
+    if !readable(pb_encoded, cb_encoded) { return E_POINTER }
+
+    let .Some(para_va) = scratch_alloc(mut st, 0x20u64) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u32(para_va, 0x20u32)
+    let raw_chain: u64 = match MscorwksCoreHost.cert_get_chain(cert_ctx_va, h_store, para_va, AXL_CHAIN_FLAGS) {
+        .Handled(c) => c
+        .Unavailable => {
+            scratch_free(mut st, para_va)
+            return E_NOTIMPL
+        }
+    }
+    scratch_free(mut st, para_va)
+    if raw_chain == 0u64 {
+        let le = MscorwksCoreHost.last_error()
+        return if le != 0u32 { hresult_from_win32(le) } else { E_FAIL }
+    }
+    let hr = axl_issuer_hash_from_chain(mut st, raw_chain, out_va)
+    MscorwksCoreHost.cert_free_chain(raw_chain)
+    hr
+}
+
+priv fn axl_issuer_hash_from_chain(
+    mut st: MscorwksCoreState,
+    raw_chain: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !readable(raw_chain, 0x18u64) { return E_POINTER }
+    let chain_err = guest_rd_u32(raw_chain + 0x04u64) ?? 0u32
+    let c_chain = guest_rd_u32(raw_chain + 0x0Cu64) ?? 0u32
+    let rgp_chain = guest_rd_u64(raw_chain + 0x10u64) ?? 0u64
+    if c_chain == 0u32 || rgp_chain == 0u64 { return CERT_E_CHAINING }
+    if !readable(rgp_chain, 8u64) { return CERT_E_CHAINING }
+    let p_simple = guest_rd_u64(rgp_chain) ?? 0u64
+    if p_simple == 0u64 { return CERT_E_CHAINING }
+    if !readable(p_simple, 0x18u64) { return E_POINTER }
+    let c_elem = guest_rd_u32(p_simple + 0x0Cu64) ?? 0u32
+    let rgp_elem = guest_rd_u64(p_simple + 0x10u64) ?? 0u64
+    if c_elem == 0u32 || rgp_elem == 0u64 { return CERT_E_CHAINING }
+
+    let issuer_ctx_va: u64 = 0u64
+    if c_elem == 1u32 {
+        if (chain_err & CERT_TRUST_IS_PARTIAL_CHAIN) != 0u32 { return CERT_E_CHAINING }
+        if !readable(rgp_elem, 8u64) { return CERT_E_CHAINING }
+        let p_elem0 = guest_rd_u64(rgp_elem) ?? 0u64
+        if p_elem0 == 0u64 { return CERT_E_CHAINING }
+        if !readable(p_elem0, 0x18u64) { return E_POINTER }
+        let info_status = guest_rd_u32(p_elem0 + 0x14u64) ?? 0u32
+        if (info_status & CERT_TRUST_IS_SELF_SIGNED) == 0u32 { return CERT_E_CHAINING }
+        issuer_ctx_va = guest_rd_u64(p_elem0 + 0x08u64) ?? 0u64
+    } else {
+        if !readable(rgp_elem + 8u64, 8u64) { return CERT_E_CHAINING }
+        let p_elem1 = guest_rd_u64(rgp_elem + 8u64) ?? 0u64
+        if p_elem1 == 0u64 { return CERT_E_CHAINING }
+        if !readable(p_elem1, 0x18u64) { return E_POINTER }
+        issuer_ctx_va = guest_rd_u64(p_elem1 + 0x08u64) ?? 0u64
+    }
+    if issuer_ctx_va == 0u64 || !readable(issuer_ctx_va, 0x28u64) { return CERT_E_CHAINING }
+    let p_cert_info = guest_rd_u64(issuer_ctx_va + 0x18u64) ?? 0u64
+    if p_cert_info == 0u64 || !readable(p_cert_info, CERT_INFO_MIN_SIZE) { return CERT_E_CHAINING }
+    let cb_pub = (guest_rd_u32(p_cert_info + CERT_INFO_SPKI_PUBKEY_CB_OFF) ?? 0u32).to_u64()
+    let pb_pub = guest_rd_u64(p_cert_info + CERT_INFO_SPKI_PUBKEY_PB_OFF) ?? 0u64
+    if pb_pub == 0u64 || cb_pub == 0u64 || cb_pub > PERM_MAX_ATTR_BLOB_BYTES { return CERT_E_CHAINING }
+    let .Some(pub_bytes) = read_guest_bytes_checked(pb_pub, cb_pub) else { return E_POINTER }
+    let .Some(digest) = MscorwksCoreHost.sha1_digest(pub_bytes.view_of()) else { return E_NOTIMPL }
+    let wide_ptr = match alloc_lower_hex_wide_heap(mut st, digest) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !writable_out_ptr(st, out_va) || !guest_wr_u64(out_va, wide_ptr) {
+        free_process_heap_ptr(mut st, wide_ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 2. `GetPermissionRequests`
+// ---------------------------------------------------------------------------
+
+pub fn op_get_permission_requests(
+    mut st: MscorwksCoreState,
+    file_va: u64,
+    ppb_min: u64,
+    pcb_min: u64,
+    ppb_opt: u64,
+    pcb_opt: u64,
+    ppb_ref: u64,
+    pcb_ref: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let outs = [(ppb_min, 8u64), (pcb_min, 4u64), (ppb_opt, 8u64), (pcb_opt, 4u64), (ppb_ref, 8u64), (pcb_ref, 4u64)]
+    if !spans_disjoint_writable(st, outs) { return E_POINTER }
+    let _ = guest_wr_u64(ppb_min, 0u64)
+    let _ = guest_wr_u32(pcb_min, 0u32)
+    let _ = guest_wr_u64(ppb_opt, 0u64)
+    let _ = guest_wr_u32(pcb_opt, 0u32)
+    let _ = guest_wr_u64(ppb_ref, 0u64)
+    let _ = guest_wr_u32(pcb_ref, 0u32)
+    if file_va == 0u64 { return E_INVALIDARG }
+    let path = match read_guest_wide_lossy_checked(file_va, PERM_MAX_STR_CHARS) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if path.is_empty() { return E_INVALIDARG }
+    let disp = match MscorwksCoreHost.metadata_get_dispenser(CLSID_COR_METADATA_DISPENSER, IID_IMETADATA_DISPENSER_EX) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return hr }
+            if ptr == 0u64 { return E_FAIL }
+            ptr
+        }
+        .Unavailable => return E_NOTIMPL
+    }
+    let hr = perm_read_from_dispenser(mut st, disp, path, ppb_min, pcb_min, ppb_opt, pcb_opt, ppb_ref, pcb_ref)
+    com_release(mut st, disp)
+    hr
+}
+
+priv fn perm_read_from_dispenser(
+    mut st: MscorwksCoreState,
+    disp: u64,
+    path: str,
+    ppb_min: u64,
+    pcb_min: u64,
+    ppb_opt: u64,
+    pcb_opt: u64,
+    ppb_ref: u64,
+    pcb_ref: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Ok(open_scope) = validated_com_method(disp, 4u32) else { return E_POINTER }
+    let .Some(path_va) = scratch_wide_z(mut st, path) else { return E_OUTOFMEMORY }
+    let .Some(scratch) = scratch_alloc(mut st, 24u64) else {
+        scratch_free(mut st, path_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guid(scratch, IID_IMETADATA_ASSEMBLY_IMPORT)
+    let out_asm_va = scratch + 16u64
+    let open_res = call_fn_raw(mut st, open_scope, [disp, path_va, 0u64, scratch, out_asm_va])
+    let asm_import = guest_rd_u64(out_asm_va) ?? 0u64
+    scratch_free(mut st, path_va)
+    scratch_free(mut st, scratch)
+    let open_hr = match open_res {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => return E_POINTER
+    }
+    if open_hr < 0i32 { return open_hr }
+    if asm_import == 0u64 { return E_FAIL }
+    let imd = match MscorwksCoreHost.get_md_internal_from_public(asm_import, IID_IMD_INTERNAL_IMPORT) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { com_release(mut st, asm_import); return hr }
+            if ptr == 0u64 { com_release(mut st, asm_import); return E_FAIL }
+            ptr
+        }
+        .Unavailable => {
+            com_release(mut st, asm_import)
+            return E_NOTIMPL
+        }
+    }
+    let res = perm_enum_from_imd(mut st, imd, ppb_min, pcb_min, ppb_opt, pcb_opt, ppb_ref, pcb_ref)
+    com_release(mut st, imd)
+    com_release(mut st, asm_import)
+    res
+}
+
+priv fn perm_enum_from_imd(
+    mut st: MscorwksCoreState,
+    imd: u64,
+    ppb_min: u64,
+    pcb_min: u64,
+    ppb_opt: u64,
+    pcb_opt: u64,
+    ppb_ref: u64,
+    pcb_ref: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Ok(get_asm) = validated_com_method(imd, 83u32) else { return E_POINTER }
+    let .Ok(enum_init) = validated_com_method(imd, 22u32) else { return E_POINTER }
+    let .Ok(enum_next) = validated_com_method(imd, 18u32) else { return E_POINTER }
+    let .Ok(get_props) = validated_com_method(imd, 72u32) else { return E_POINTER }
+    // Scratch: 56B HENUMInternal + 8B tk_asm + 8B tk_perm + 8B action + 8B pv_perm + 8B cb_perm = 96B.
+    let .Some(sc) = scratch_alloc(mut st, 96u64) else { return E_OUTOFMEMORY }
+    let henum_va = sc
+    let tk_asm_va = sc + 56u64
+    let tk_perm_va = sc + 64u64
+    let action_va = sc + 72u64
+    let pv_va = sc + 80u64
+    let cb_va = sc + 88u64
+    let hr0 = match call_fn_raw(mut st, get_asm, [imd, tk_asm_va]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); return E_POINTER }
+    }
+    if hr0 < 0i32 { scratch_free(mut st, sc); return hr0 }
+    let tk_asm = guest_rd_u32(tk_asm_va) ?? 0u32
+    let hr1 = match call_fn_raw(mut st, enum_init, [imd, tk_asm.to_u64(), 0u64, henum_va]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); return E_POINTER }
+    }
+    if hr1 < 0i32 { scratch_free(mut st, sc); return hr1 }
+
+    let has_min = false
+    let min_bytes: Vec<u8> = []
+    let has_opt = false
+    let opt_bytes: Vec<u8> = []
+    let has_ref = false
+    let ref_bytes: Vec<u8> = []
+    let remaining = PERM_MAX_BLOB_BYTES
+    let err_hr = S_OK
+    for _iter in 0u64..65_536u64 {
+        let cont = match call_fn_raw(mut st, enum_next, [imd, henum_va, tk_perm_va]) {
+            .Some(r) => (r & 0xFFu64) != 0u64
+            .None => false
+        }
+        if !cont { break }
+        let tk_perm = guest_rd_u32(tk_perm_va) ?? 0u32
+        let _ = guest_wr_u32(action_va, 0u32)
+        let _ = guest_wr_u64(pv_va, 0u64)
+        let _ = guest_wr_u32(cb_va, 0u32)
+        let phr = match call_fn_raw(mut st, get_props, [imd, tk_perm.to_u64(), action_va, pv_va, cb_va]) {
+            .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .None => { err_hr = E_POINTER; break }
+        }
+        if phr < 0i32 { err_hr = phr; break }
+        let action = guest_rd_u32(action_va) ?? 0u32
+        let pv = guest_rd_u64(pv_va) ?? 0u64
+        let cb = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+        if (action != DCL_REQUEST_MINIMUM && action != DCL_REQUEST_OPTIONAL && action != DCL_REQUEST_REFUSE) || cb == 0u64 {
+            continue
+        }
+        if cb > remaining { err_hr = E_OUTOFMEMORY; break }
+        remaining -= cb
+        let .Some(blob) = read_guest_bytes_checked(pv, cb) else { err_hr = E_POINTER; break }
+        if action == DCL_REQUEST_MINIMUM { has_min = true; min_bytes = move blob }
+        else if action == DCL_REQUEST_OPTIONAL { has_opt = true; opt_bytes = move blob }
+        else { has_ref = true; ref_bytes = move blob }
+    }
+    if validated_com_method(imd, 21u32) is .Ok(close_fn) {
+        let _ = call_fn_raw(mut st, close_fn, [imd, henum_va])
+    }
+    scratch_free(mut st, sc)
+    if err_hr < 0i32 { return err_hr }
+
+    let outs = [(ppb_min, 8u64), (pcb_min, 4u64), (ppb_opt, 8u64), (pcb_opt, 4u64), (ppb_ref, 8u64), (pcb_ref, 4u64)]
+    if !spans_disjoint_writable(st, outs) { return E_POINTER }
+    let min_p: u64 = 0u64
+    let opt_p: u64 = 0u64
+    let ref_p: u64 = 0u64
+    if has_min {
+        match alloc_process_heap_bytes(mut st, min_bytes.view_of()) {
+            .Ok(p) => min_p = p
+            .Err(hr) => return hr
+        }
+    }
+    if has_opt {
+        match alloc_process_heap_bytes(mut st, opt_bytes.view_of()) {
+            .Ok(p) => opt_p = p
+            .Err(hr) => { free_process_heap_ptr(mut st, min_p); return hr }
+        }
+    }
+    if has_ref {
+        match alloc_process_heap_bytes(mut st, ref_bytes.view_of()) {
+            .Ok(p) => ref_p = p
+            .Err(hr) => { free_process_heap_ptr(mut st, opt_p); free_process_heap_ptr(mut st, min_p); return hr }
+        }
+    }
+    if has_min {
+        let _ = guest_wr_u64(ppb_min, min_p)
+        let _ = guest_wr_u32(pcb_min, min_bytes.len().to_u32())
+    }
+    if has_opt {
+        let _ = guest_wr_u64(ppb_opt, opt_p)
+        let _ = guest_wr_u32(pcb_opt, opt_bytes.len().to_u32())
+    }
+    if has_ref {
+        let _ = guest_wr_u64(ppb_ref, ref_p)
+        let _ = guest_wr_u32(pcb_ref, ref_bytes.len().to_u32())
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 3. `TranslateSecurityAttributes`
+// ---------------------------------------------------------------------------
+
+priv enum AttrVal {
+    Bool(bool)
+    Char(u16)
+    I64(i64)
+    U64(u64)
+    F32(f32)
+    F64(f64)
+    Str(Option<str>)
+    Enum(i64)
+    Array(Option<str>)
+}
+
+priv fn attr_as_bool(v: AttrVal) -> Option<bool> {
+    if v is .Bool(b) { .Some(b) } else { .None }
+}
+
+priv fn attr_as_i64(v: AttrVal) -> Option<i64> {
+    match v {
+        .I64(n) => .Some(n)
+        .U64(u) => if u <= 0x7FFF_FFFF_FFFF_FFFFu64 { .Some(u.cast_signed()) } else { .None }
+        .Enum(e) => .Some(e)
+        _ => .None
+    }
+}
+
+priv fn attr_as_str(v: AttrVal) -> Option<Option<str>> {
+    if v is .Str(opt) { .Some(opt.clone()) } else { .None }
+}
+
+priv fn attr_to_xml(v: AttrVal) -> Option<str> {
+    match v {
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Char(c) => {
+            if c >= 0xD800u16 && c <= 0xDFFFu16 { return .None }
+            let s = ""
+            std.text.push_scalar(mut s, c.to_u32())
+            .Some(move s)
+        }
+        .I64(n) => .Some(str_from_i64(n))
+        .U64(u) => .Some(str_from_u64(u))
+        .F32(f) => .Some(std.text.show(f))
+        .F64(f) => .Some(std.text.show(f))
+        .Str(opt) => opt.clone()
+        .Enum(e) => .Some(str_from_i64(e))
+        .Array(opt) => opt.clone()
+    }
+}
+
+priv struct NamedArg {
+    is_field: bool
+    name: str
+    value: AttrVal
+}
+
+priv struct CapturedAttr {
+    err_index: u32
+    tk_asm_ref: u32
+    class_name: str
+    named_args: Vec<NamedArg>
+}
+
+priv fn blob_rd_u8(buf: [u8], pos: u64) -> Result<(u8, u64), i32> {
+    if pos >= buf.len() { return .Err(CORSECATTR_E_TRUNCATED) }
+    .Ok((buf[pos], pos + 1u64))
+}
+
+priv fn blob_rd_ser_string(buf: [u8], pos: u64) -> Result<(Option<str>, u64), i32> {
+    if pos >= buf.len() { return .Err(CORSECATTR_E_TRUNCATED) }
+    if buf[pos] == 0xFFu8 { return .Ok((.None, pos + 1u64)) }
+    let .Some((len32, p1)) = read_compressed_uint(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+    let len = len32.to_u64()
+    if len > PERM_MAX_STR_CHARS * 4u64 { return .Err(CORSECATTR_E_TRUNCATED) }
+    let .Some(end) = checked_add64(p1, len) else { return .Err(CORSECATTR_E_TRUNCATED) }
+    if end > buf.len() { return .Err(CORSECATTR_E_TRUNCATED) }
+    let .Ok(s) = try std.text.from_utf8_slice(buf[p1..end]) else { return .Err(CORSECATTR_E_TRUNCATED) }
+    .Ok((.Some(move s), end))
+}
+
+priv fn blob_rd_scalar(buf: [u8], pos: u64, ty: u8, enum_name: str) -> Result<(AttrVal, u64), i32> {
+    match ty {
+        ET_BOOLEAN => {
+            if pos >= buf.len() { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.Bool(buf[pos] != 0u8), pos + 1u64))
+        }
+        ET_CHAR => {
+            let .Some(v) = rd_slice_u16_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.Char(v), pos + 2u64))
+        }
+        ET_I1 => {
+            if pos >= buf.len() { return .Err(CORSECATTR_E_TRUNCATED) }
+            let bv = buf[pos].to_i64()
+            .Ok((.I64(if bv >= 128i64 { bv - 256i64 } else { bv }), pos + 1u64))
+        }
+        ET_U1 => {
+            if pos >= buf.len() { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.U64(buf[pos].to_u64()), pos + 1u64))
+        }
+        ET_I2 => {
+            let .Some(v) = rd_slice_u16_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            let iv = v.to_i64()
+            .Ok((.I64(if iv >= 32768i64 { iv - 65536i64 } else { iv }), pos + 2u64))
+        }
+        ET_U2 => {
+            let .Some(v) = rd_slice_u16_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.U64(v.to_u64()), pos + 2u64))
+        }
+        ET_I4 => {
+            let .Some(v) = rd_slice_u32_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.I64(v.cast_signed().to_i64()), pos + 4u64))
+        }
+        ET_U4 => {
+            let .Some(v) = rd_slice_u32_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.U64(v.to_u64()), pos + 4u64))
+        }
+        ET_I8 => {
+            let .Some(v) = rd_slice_u64_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.I64(v.cast_signed()), pos + 8u64))
+        }
+        ET_U8 => {
+            let .Some(v) = rd_slice_u64_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.U64(v), pos + 8u64))
+        }
+        ET_R4 => {
+            let .Some(v) = rd_slice_u32_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.F32(std.f32.from_bits(v)), pos + 4u64))
+        }
+        ET_R8 => {
+            let .Some(v) = rd_slice_u64_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            .Ok((.F64(std.f64.from_bits(v)), pos + 8u64))
+        }
+        ET_STRING | SER_TYPE => {
+            let (s, p1) = match blob_rd_ser_string(buf, pos) {
+                .Ok(v) => move v
+                .Err(hr) => return .Err(hr)
+            }
+            .Ok((.Str(move s), p1))
+        }
+        SER_ENUM => {
+            if enum_name.ends_with("IsolatedStorageContainment") {
+                let .Some(v) = rd_slice_u64_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+                .Ok((.Enum(v.cast_signed()), pos + 8u64))
+            } else {
+                let .Some(v) = rd_slice_u32_le(buf, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+                .Ok((.Enum(v.cast_signed().to_i64()), pos + 4u64))
+            }
+        }
+        _ => .Err(CORSECATTR_E_TRUNCATED)
+    }
+}
+
+priv fn is_scalar_elem_type(ty: u8) -> bool {
+    (ty >= ET_BOOLEAN && ty <= ET_STRING) || ty == SER_TYPE || ty == SER_ENUM
+}
+
+priv fn parse_named_args(blob: [u8], count: u16) -> Result<Vec<NamedArg>, i32> {
+    let pos: u64 = 0u64
+    let out = Vec.with_capacity<NamedArg>(count.to_u64())
+    for _ in 0u64..count.to_u64() {
+        let (tag_b, p1) = match blob_rd_u8(blob, pos) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        pos = p1
+        let is_field = if tag_b == SER_FIELD { true } else if tag_b == SER_PROPERTY { false } else { return .Err(CORSECATTR_E_TRUNCATED) }
+        let (ty, p2) = match blob_rd_u8(blob, pos) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        pos = p2
+        let enum_name = ""
+        let elem_ty: u8 = 0u8
+        let elem_enum = ""
+        if ty == SER_ENUM {
+            let (opt_s, p3) = match blob_rd_ser_string(blob, pos) {
+                .Ok(v) => move v
+                .Err(hr) => return .Err(hr)
+            }
+            pos = p3
+            let .Some(s) = opt_s else { return .Err(CORSECATTR_E_TRUNCATED) }
+            if s.is_empty() { return .Err(CORSECATTR_E_TRUNCATED) }
+            enum_name = move s
+        } else if ty == ET_SZARRAY {
+            let (et, p3) = match blob_rd_u8(blob, pos) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            pos = p3
+            elem_ty = et
+            if et == SER_ENUM {
+                let (opt_s, p4) = match blob_rd_ser_string(blob, pos) {
+                    .Ok(v) => move v
+                    .Err(hr) => return .Err(hr)
+                }
+                pos = p4
+                let .Some(s) = opt_s else { return .Err(CORSECATTR_E_TRUNCATED) }
+                if s.is_empty() { return .Err(CORSECATTR_E_TRUNCATED) }
+                elem_enum = move s
+            }
+        } else if !is_scalar_elem_type(ty) {
+            return .Err(CORSECATTR_E_TRUNCATED)
+        }
+        let (name_opt, pn) = match blob_rd_ser_string(blob, pos) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        pos = pn
+        let .Some(name) = name_opt else { return .Err(CORSECATTR_E_TRUNCATED) }
+        if name.is_empty() { return .Err(CORSECATTR_E_TRUNCATED) }
+        let val: AttrVal = if ty == ET_SZARRAY {
+            if !is_scalar_elem_type(elem_ty) { return .Err(CORSECATTR_E_TRUNCATED) }
+            let .Some(cnt) = rd_slice_u32_le(blob, pos) else { return .Err(CORSECATTR_E_TRUNCATED) }
+            pos += 4u64
+            if cnt == 0xFFFF_FFFFu32 {
+                .Array(.None)
+            } else {
+                if cnt > PERM_MAX_ARRAY_ELEMS { return .Err(CORSECATTR_E_TRUNCATED) }
+                let joined = ""
+                let first = true
+                for _k in 0u64..cnt.to_u64() {
+                    let (ev, pe) = match blob_rd_scalar(blob, pos, elem_ty, elem_enum) {
+                        .Ok(v) => move v
+                        .Err(hr) => return .Err(hr)
+                    }
+                    pos = pe
+                    if attr_to_xml(ev) is .Some(xs) {
+                        if !first { joined.push(";") }
+                        first = false
+                        joined.push(xs)
+                    }
+                }
+                .Array(.Some(move joined))
+            }
+        } else {
+            let (sv, ps) = match blob_rd_scalar(blob, pos, ty, enum_name) {
+                .Ok(v) => move v
+                .Err(hr) => return .Err(hr)
+            }
+            pos = ps
+            move sv
+        }
+        out.push(NamedArg { is_field, name: move name, value: move val })
+    }
+    .Ok(move out)
+}
+
+priv fn format_bit_flags(flags: u32, labels: [(u32, str)], all_mask: u32, all_str: str, none_str: str) -> str {
+    if all_mask != 0u32 && flags == all_mask { return all_str.clone() }
+    let out = ""
+    let first = true
+    for i in 0u64..labels.len() {
+        let (bit, lbl) = labels[i]
+        if (flags & bit) != 0u32 {
+            if !first { out.push(", ") }
+            first = false
+            out.push(lbl)
+        }
+    }
+    if first { none_str.clone() } else { out }
+}
+
+priv fn build_ipermission_xml(class_name: str, asm_name: str, attrs: [(str, str)]) -> str {
+    let xml = "<IPermission class=\""
+    xml.push(xml_escape(class_name))
+    xml.push(", ")
+    xml.push(xml_escape(asm_name))
+    xml.push("\"\r\nversion=\"1\"")
+    for i in 0u64..attrs.len() {
+        xml.push("\r\n")
+        xml.push(xml_escape(attrs[i].0))
+        xml.push("=\"")
+        xml.push(xml_escape(attrs[i].1))
+        xml.push("\"")
+    }
+    xml.push("/>\r\n")
+    xml
+}
+
+priv enum TranslatedEntry {
+    CasPermission(str)
+    CasUnrestrictedSet
+    CasRawXml(str)
+    NonCasPermission(str)
+}
+
+priv fn translate_one_attr(class_name: str, asm_name: str, args: [NamedArg]) -> Result<TranslatedEntry, i32> {
+    if class_name == "System.Security.Permissions.SecurityAttribute"
+        || class_name == "System.Security.Permissions.CodeAccessSecurityAttribute"
+    {
+        return .Err(CORSECATTR_E_ABSTRACT)
+    }
+    match class_name {
+        "System.Security.Permissions.SecurityPermissionAttribute" => {
+            let unrestricted = false
+            let flags: u32 = 0u32
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Flags" {
+                    let .Some(v) = attr_as_i64(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    flags = v.cast_unsigned().to_u32()
+                } else {
+                    let bit = match nm {
+                        "Assertion" => 0x0001u32
+                        "UnmanagedCode" => 0x0002u32
+                        "SkipVerification" => 0x0004u32
+                        "Execution" => 0x0008u32
+                        "ControlThread" => 0x0010u32
+                        "ControlEvidence" => 0x0020u32
+                        "ControlPolicy" => 0x0040u32
+                        "SerializationFormatter" => 0x0080u32
+                        "ControlDomainPolicy" => 0x0100u32
+                        "ControlPrincipal" => 0x0200u32
+                        "ControlAppDomain" => 0x0400u32
+                        "RemotingConfiguration" => 0x0800u32
+                        "Infrastructure" => 0x1000u32
+                        "BindingRedirects" => 0x2000u32
+                        _ => return .Err(CORSECATTR_E_NO_PROPERTY)
+                    }
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if b { flags |= bit } else { flags &= (std.u32.MAX ^ bit) }
+                }
+            }
+            let attrs: Vec<(str, str)> = []
+            if unrestricted {
+                attrs.push(("Unrestricted", "true"))
+            } else if flags != 0u32 {
+                let lbls = [
+                    (0x0001u32, "Assertion"), (0x0002u32, "UnmanagedCode"), (0x0004u32, "SkipVerification"),
+                    (0x0008u32, "Execution"), (0x0010u32, "ControlThread"), (0x0020u32, "ControlEvidence"),
+                    (0x0040u32, "ControlPolicy"), (0x0080u32, "SerializationFormatter"),
+                    (0x0100u32, "ControlDomainPolicy"), (0x0200u32, "ControlPrincipal"),
+                    (0x0400u32, "ControlAppDomain"), (0x0800u32, "RemotingConfiguration"),
+                    (0x1000u32, "Infrastructure"), (0x2000u32, "BindingRedirects"),
+                ]
+                attrs.push(("Flags", format_bit_flags(flags, lbls, 0x3FFFu32, "AllFlags", "NoFlags")))
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.SecurityPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.FileIOPermissionAttribute" => {
+            let unrestricted = false
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Read" || nm == "Write" || nm == "Append" || nm == "PathDiscovery" || nm == "ChangeAccessControl" || nm == "ViewAccessControl" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push((nm.clone(), move s)) }
+                } else if nm == "All" || nm == "ViewAndModify" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) {
+                        attrs.push(("Read", s.clone()))
+                        attrs.push(("Write", s.clone()))
+                        attrs.push(("Append", s.clone()))
+                        attrs.push(("PathDiscovery", move s))
+                    }
+                } else {
+                    return .Err(CORSECATTR_E_NO_PROPERTY)
+                }
+            }
+            if unrestricted { attrs.clear(); attrs.push(("Unrestricted", "true")) }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.FileIOPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.EnvironmentPermissionAttribute" => {
+            let unrestricted = false
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Read" || nm == "Write" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push((nm.clone(), move s)) }
+                } else if nm == "All" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push(("Read", s.clone())); attrs.push(("Write", move s)) }
+                } else {
+                    return .Err(CORSECATTR_E_NO_PROPERTY)
+                }
+            }
+            if unrestricted { attrs.clear(); attrs.push(("Unrestricted", "true")) }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.EnvironmentPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.RegistryPermissionAttribute" => {
+            let unrestricted = false
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Read" || nm == "Write" || nm == "Create" || nm == "ChangeAccessControl" || nm == "ViewAccessControl" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push((nm.clone(), move s)) }
+                } else if nm == "All" || nm == "ViewAndModify" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) {
+                        attrs.push(("Read", s.clone()))
+                        attrs.push(("Write", s.clone()))
+                        attrs.push(("Create", move s))
+                    }
+                } else {
+                    return .Err(CORSECATTR_E_NO_PROPERTY)
+                }
+            }
+            if unrestricted { attrs.clear(); attrs.push(("Unrestricted", "true")) }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.RegistryPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.ReflectionPermissionAttribute" => {
+            let unrestricted = false
+            let flags: u32 = 0u32
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Flags" {
+                    let .Some(v) = attr_as_i64(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    flags = v.cast_unsigned().to_u32()
+                } else if nm == "TypeInformation" || nm == "MemberAccess" || nm == "ReflectionEmit" || nm == "RestrictedMemberAccess" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if b {
+                        if nm == "TypeInformation" { flags |= 0x01u32 }
+                        else if nm == "MemberAccess" { flags |= 0x02u32 }
+                        else if nm == "ReflectionEmit" { flags |= 0x04u32 }
+                        else { flags |= 0x08u32 }
+                    }
+                } else {
+                    return .Err(CORSECATTR_E_NO_PROPERTY)
+                }
+            }
+            let attrs: Vec<(str, str)> = []
+            if unrestricted { attrs.push(("Unrestricted", "true")) }
+            else if flags != 0u32 {
+                let lbls = [(0x01u32, "TypeInformation"), (0x02u32, "MemberAccess"), (0x04u32, "ReflectionEmit"), (0x08u32, "RestrictedMemberAccess")]
+                attrs.push(("Flags", format_bit_flags(flags, lbls, 0u32, "", "NoFlags")))
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.ReflectionPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.UIPermissionAttribute" => {
+            let unrestricted = false
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Window" {
+                    let .Some(v) = attr_as_i64(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    let s = match v { 1i64 => "SafeSubWindows", 2i64 => "SafeTopLevelWindows", 3i64 => "AllWindows", _ => "NoWindows" }
+                    attrs.push(("Window", s))
+                } else if nm == "Clipboard" {
+                    let .Some(v) = attr_as_i64(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    let s = match v { 1i64 => "OwnClipboard", 2i64 => "AllClipboard", _ => "NoClipboard" }
+                    attrs.push(("Clipboard", s))
+                } else {
+                    return .Err(CORSECATTR_E_NO_PROPERTY)
+                }
+            }
+            if unrestricted { attrs.clear(); attrs.push(("Unrestricted", "true")) }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.UIPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.PermissionSetAttribute" => {
+            let unrestricted = false
+            let name_opt: Option<str> = .None
+            let xml_opt: Option<str> = .None
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Name" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    name_opt = move so
+                } else if nm == "XML" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    xml_opt = move so
+                } else if nm == "UnicodeEncoded" || nm == "File" || nm == "Hex" {
+                    ()
+                } else {
+                    return .Err(CORSECATTR_E_NO_PROPERTY)
+                }
+            }
+            if unrestricted || name_opt == .Some("FullTrust") { return .Ok(.CasUnrestrictedSet) }
+            if xml_opt is .Some(raw_xml) {
+                let trimmed = raw_xml.trim()
+                if !trimmed.starts_with("<PermissionSet") { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                return .Ok(.CasRawXml(move trimmed))
+            }
+            if name_opt == .Some("Execution") {
+                return .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.SecurityPermission", asm_name, [("Flags", "Execution")])))
+            }
+            .Ok(.CasPermission(""))
+        }
+        "System.Security.Permissions.StrongNameIdentityPermissionAttribute" => {
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "PublicKey" || nm == "Name" || nm == "Version" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) {
+                        attrs.push((if nm == "PublicKey" { "PublicKeyBlob" } else { nm.clone() }, move s))
+                    }
+                } else if nm == "Unrestricted" { () }
+                else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.StrongNameIdentityPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.UrlIdentityPermissionAttribute" => {
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                if args[i].name == "Url" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push(("Url", move s)) }
+                } else if args[i].name == "Unrestricted" { () }
+                else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.UrlIdentityPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.ZoneIdentityPermissionAttribute" => {
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                if args[i].name == "Zone" {
+                    let .Some(v) = attr_as_i64(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    let s = match v { 0i64 => "MyComputer", 1i64 => "Intranet", 2i64 => "Trusted", 3i64 => "Internet", 4i64 => "Untrusted", _ => "NoZone" }
+                    attrs.push(("Zone", s))
+                } else if args[i].name == "Unrestricted" { () }
+                else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.ZoneIdentityPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.SiteIdentityPermissionAttribute" => {
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                if args[i].name == "Site" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push(("Site", move s)) }
+                } else if args[i].name == "Unrestricted" { () }
+                else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.SiteIdentityPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.PublisherIdentityPermissionAttribute" => {
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "X509Certificate" || nm == "SignedFile" || nm == "CertFile" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if so is .Some(s) { attrs.push((nm.clone(), move s)) }
+                } else if nm == "Unrestricted" { () }
+                else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.PublisherIdentityPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.IsolatedStorageFilePermissionAttribute" => {
+            let unrestricted = false
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "UsageAllowed" || nm == "UserQuota" {
+                    if attr_to_xml(args[i].value) is .Some(v) { attrs.push((nm.clone(), move v)) }
+                } else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            if unrestricted { attrs.clear(); attrs.push(("Unrestricted", "true")) }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.IsolatedStorageFilePermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.HostProtectionAttribute" => {
+            let flags: u32 = 0u32
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" { () }
+                else if nm == "Resources" {
+                    let .Some(v) = attr_as_i64(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    flags = v.cast_unsigned().to_u32()
+                } else {
+                    let bit = match nm {
+                        "Synchronization" => 0x001u32
+                        "SharedState" => 0x002u32
+                        "ExternalProcessMgmt" => 0x004u32
+                        "SelfAffectingProcessMgmt" => 0x008u32
+                        "ExternalThreading" => 0x010u32
+                        "SelfAffectingThreading" => 0x020u32
+                        "SecurityInfrastructure" => 0x040u32
+                        "UI" => 0x080u32
+                        "MayLeakOnAbort" => 0x100u32
+                        _ => return .Err(CORSECATTR_E_NO_PROPERTY)
+                    }
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    if b { flags |= bit } else { flags &= (std.u32.MAX ^ bit) }
+                }
+            }
+            let attrs: Vec<(str, str)> = []
+            if flags != 0u32 {
+                let lbls = [
+                    (0x001u32, "Synchronization"), (0x002u32, "SharedState"), (0x004u32, "ExternalProcessMgmt"),
+                    (0x008u32, "SelfAffectingProcessMgmt"), (0x010u32, "ExternalThreading"),
+                    (0x020u32, "SelfAffectingThreading"), (0x040u32, "SecurityInfrastructure"),
+                    (0x080u32, "UI"), (0x100u32, "MayLeakOnAbort"),
+                ]
+                attrs.push(("Resources", format_bit_flags(flags, lbls, 0x1FFu32, "All", "None")))
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.HostProtectionPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.KeyContainerPermissionAttribute" => {
+            let unrestricted = false
+            let attrs: Vec<(str, str)> = []
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Flags" || nm == "KeyStore" || nm == "ProviderName" || nm == "ProviderType" || nm == "KeyContainerName" || nm == "KeySpec" {
+                    if attr_to_xml(args[i].value) is .Some(v) { attrs.push((nm.clone(), move v)) }
+                } else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            if unrestricted { attrs.clear(); attrs.push(("Unrestricted", "true")) }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.KeyContainerPermission", asm_name, attrs.view_of())))
+        }
+        "System.Security.Permissions.GacIdentityPermissionAttribute" => {
+            for i in 0u64..args.len() {
+                if args[i].name != "Unrestricted" {
+                    return .Err(if args[i].is_field { CORSECATTR_E_NO_FIELD } else { CORSECATTR_E_NO_PROPERTY })
+                }
+            }
+            .Ok(.CasPermission(build_ipermission_xml("System.Security.Permissions.GacIdentityPermission", asm_name, [])))
+        }
+        "System.Security.Permissions.PrincipalPermissionAttribute" => {
+            let unrestricted = false
+            let authenticated = true
+            let name_val: Option<str> = .None
+            let role_val: Option<str> = .None
+            for i in 0u64..args.len() {
+                if args[i].is_field { return .Err(CORSECATTR_E_NO_FIELD) }
+                let nm = args[i].name
+                if nm == "Unrestricted" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    unrestricted = b
+                } else if nm == "Authenticated" {
+                    let .Some(b) = attr_as_bool(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    authenticated = b
+                } else if nm == "Name" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    name_val = move so
+                } else if nm == "Role" {
+                    let .Some(so) = attr_as_str(args[i].value) else { return .Err(CORSECATTR_E_BAD_ATTRIBUTE) }
+                    role_val = move so
+                } else { return .Err(CORSECATTR_E_NO_PROPERTY) }
+            }
+            if unrestricted {
+                return .Ok(.NonCasPermission(build_ipermission_xml("System.Security.Permissions.PrincipalPermission", asm_name, [("Unrestricted", "true")])))
+            }
+            let inner = "<Identity Authenticated=\""
+            inner.push(if authenticated { "true\"" } else { "false\"" })
+            if name_val is .Some(n) { inner.push(" ID=\""); inner.push(xml_escape(n)); inner.push("\"") }
+            if role_val is .Some(r) { inner.push(" Role=\""); inner.push(xml_escape(r)); inner.push("\"") }
+            inner.push("/>\r\n")
+            let xml = "<IPermission class=\"System.Security.Permissions.PrincipalPermission, "
+            xml.push(xml_escape(asm_name))
+            xml.push("\"\r\nversion=\"1\">\r\n")
+            xml.push(inner)
+            xml.push("</IPermission>\r\n")
+            .Ok(.NonCasPermission(move xml))
+        }
+        _ => .Err(CORSECATTR_E_BAD_NAME)
+    }
+}
+
+priv fn serialize_perm_set_xml(unrestricted: bool, entries: [str]) -> str {
+    if unrestricted {
+        return "<PermissionSet class=\"System.Security.PermissionSet\"\r\nversion=\"1\"\r\nUnrestricted=\"true\"/>\r\n"
+    }
+    let xml = "<PermissionSet class=\"System.Security.PermissionSet\"\r\nversion=\"1\">\r\n"
+    for i in 0u64..entries.len() { xml.push(entries[i]) }
+    xml.push("</PermissionSet>\r\n")
+    xml
+}
+
+priv fn resolve_asm_ref_name(mut st: MscorwksCoreState, p_asm_import: u64, tk: u32) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if (tk & 0xFF00_0000u32) != 0x2300_0000u32 || (tk & 0x00FF_FFFFu32) == 0u32 {
+        return .Err(CORSECATTR_E_BAD_ATTRIBUTE)
+    }
+    if p_asm_import == 0u64 { return .Err(E_INVALIDARG) }
+    let .Ok(get_props) = validated_com_method(p_asm_import, 4u32) else { return .Err(E_POINTER) }
+    // Scratch: 1024B name_buf + 256B locale_buf + 56B ASSEMBLYMETADATA + 32B scalars = 1368B.
+    let .Some(sc) = scratch_alloc(mut st, 1368u64) else { return .Err(E_OUTOFMEMORY) }
+    let name_va = sc
+    let loc_va = sc + 1024u64
+    let meta_va = sc + 1280u64
+    let pk_ptr_va = sc + 1336u64
+    let pk_len_va = sc + 1344u64
+    let cch_va = sc + 1352u64
+    let flags_va = sc + 1360u64
+    let _ = guest_wr_u64(meta_va + 8u64, loc_va)
+    let _ = guest_wr_u32(meta_va + 16u64, 128u32)
+    let res = call_fn_raw(mut st, get_props, [
+        p_asm_import, tk.to_u64(), pk_ptr_va, pk_len_va, name_va, 512u64, cch_va, meta_va, 0u64, 0u64, flags_va
+    ])
+    let hr = match res {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); return .Err(E_FAIL) }
+    }
+    if hr < 0i32 { scratch_free(mut st, sc); return .Err(hr) }
+    let name_cch = (guest_rd_u32(cch_va) ?? 0u32).to_u64()
+    let cb_loc = (guest_rd_u32(meta_va + 16u64) ?? 0u32).to_u64()
+    if name_cch > 512u64 || cb_loc > 128u64 { scratch_free(mut st, sc); return .Err(E_INVALIDARG) }
+    let asm_name = read_guest_wide_buffer(name_va, name_cch)
+    let loc_raw = read_guest_wide_buffer(loc_va, cb_loc)
+    let v0 = guest_rd_u16(meta_va) ?? 0u16
+    let v1 = guest_rd_u16(meta_va + 2u64) ?? 0u16
+    let v2 = guest_rd_u16(meta_va + 4u64) ?? 0u16
+    let v3 = guest_rd_u16(meta_va + 6u64) ?? 0u16
+    let pk_ptr = guest_rd_u64(pk_ptr_va) ?? 0u64
+    let pk_len = (guest_rd_u32(pk_len_va) ?? 0u32).to_u64()
+    let flags = guest_rd_u32(flags_va) ?? 0u32
+    scratch_free(mut st, sc)
+    if asm_name.is_empty() { return .Err(CLDB_E_RECORD_NOTFOUND) }
+    let culture = if loc_raw.is_empty() { "neutral" } else { move loc_raw }
+    let pkt_str = "null"
+    if pk_ptr != 0u64 && pk_len > 0u64 {
+        if pk_len > 65_536u64 { return .Err(E_POINTER) }
+        let .Some(pk) = read_guest_bytes_checked(pk_ptr, pk_len) else { return .Err(E_POINTER) }
+        if (flags & AF_PUBLIC_KEY) != 0u32 {
+            let .Some(digest) = MscorwksCoreHost.sha1_digest(pk.view_of()) else { return .Err(E_NOTIMPL) }
+            let tok: [u8; 8] = [0u8; 8]
+            for i in 0u64..8u64 { tok[i] = digest[19u64 - i] }
+            pkt_str = format_hex_lower(tok)
+        } else {
+            pkt_str = format_hex_lower(pk.view_of())
+        }
+    }
+    let out = asm_name
+    out.push(", Version=")
+    out.push(str_from_u32(v0.to_u32()))
+    out.push(".")
+    out.push(str_from_u32(v1.to_u32()))
+    out.push(".")
+    out.push(str_from_u32(v2.to_u32()))
+    out.push(".")
+    out.push(str_from_u32(v3.to_u32()))
+    out.push(", Culture=")
+    out.push(culture)
+    out.push(", PublicKeyToken=")
+    out.push(pkt_str)
+    .Ok(move out)
+}
+
+pub fn op_translate_security_attributes(
+    mut st: MscorwksCoreState,
+    pset_va: u64,
+    ppb_out: u64,
+    pcb_out: u64,
+    ppb_non_cas: u64,
+    pcb_non_cas: u64,
+    pdw_err_idx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let err_len = if pdw_err_idx == 0u64 { 0u64 } else { 4u64 }
+    let outs = [(ppb_out, 8u64), (pcb_out, 4u64), (ppb_non_cas, 8u64), (pcb_non_cas, 4u64), (pdw_err_idx, err_len)]
+    if !spans_disjoint_writable(st, outs) { return E_POINTER }
+    let _ = guest_wr_u64(ppb_out, 0u64)
+    let _ = guest_wr_u32(pcb_out, 0u32)
+    let _ = guest_wr_u64(ppb_non_cas, 0u64)
+    let _ = guest_wr_u32(pcb_non_cas, 0u32)
+    let has_orig_err = pdw_err_idx != 0u64
+    let orig_err = if has_orig_err { guest_rd_u32(pdw_err_idx) ?? 0u32 } else { 0u32 }
+    if pset_va == 0u64 { return E_INVALIDARG }
+    if !readable(pset_va, 0x30u64) { return E_POINTER }
+    let tk_obj = guest_rd_u32(pset_va) ?? 0u32
+    let dw_action = guest_rd_u32(pset_va + 4u64) ?? 0u32
+    let dw_count = guest_rd_u32(pset_va + 8u64) ?? 0u32
+    let p_attrs = guest_rd_u64(pset_va + 0x10u64) ?? 0u64
+    let p_asm_import = guest_rd_u64(pset_va + 0x20u64) ?? 0u64
+
+    let is_asm = dw_action == DCL_REQUEST_MINIMUM || dw_action == DCL_REQUEST_OPTIONAL || dw_action == DCL_REQUEST_REFUSE
+    let is_mem = dw_action >= DCL_DEMAND && dw_action <= DCL_INHERITANCE_CHECK
+    if !is_asm && !is_mem { return CORSECATTR_E_BAD_ACTION }
+    if tk_obj != 0u32 {
+        let hi = tk_obj & 0xFF00_0000u32
+        if hi == 0x2000_0000u32 {
+            if !is_asm { return CORSECATTR_E_BAD_ACTION_ASM }
+        } else if hi == 0x0200_0000u32 || hi == 0x0600_0000u32 {
+            if !is_mem { return CORSECATTR_E_BAD_ACTION_OTHER }
+        } else {
+            return CORSECATTR_E_BAD_PARENT
+        }
+    }
+    if dw_count == 0u32 { return S_OK }
+    if dw_count > PERM_MAX_ATTR_COUNT || p_attrs == 0u64 { return E_INVALIDARG }
+    let .Some(attrs_bytes) = checked_mul64(dw_count.to_u64(), 0x30u64) else { return E_INVALIDARG }
+    if !readable(p_attrs, attrs_bytes) { return E_POINTER }
+
+    let captured = Vec.with_capacity<CapturedAttr>(dw_count.to_u64())
+    let remaining = PERM_MAX_BLOB_BYTES
+    for i in 0u64..dw_count.to_u64() {
+        let av = p_attrs + i * 0x30u64
+        let err_idx = guest_rd_u32(av) ?? 0u32
+        let p_name = guest_rd_u64(av + 0x08u64) ?? 0u64
+        let tk_ref = guest_rd_u32(av + 0x18u64) ?? 0u32
+        let pb_val = guest_rd_u64(av + 0x20u64) ?? 0u64
+        let cb_val = (guest_rd_u32(av + 0x28u64) ?? 0u32).to_u64()
+        let w_val = guest_rd_u16(av + 0x2Cu64) ?? 0u16
+        if has_orig_err { let _ = guest_wr_u32(pdw_err_idx, err_idx) }
+        if p_name == 0u64 { return CORSECATTR_E_BAD_NAME }
+        let class_name = match read_guest_cstr_checked(p_name, PERM_MAX_STR_CHARS) {
+            .Ok(s) => move s
+            .Err(hr) => return if hr == E_INVALIDARG { CORSECATTR_E_BAD_NAME } else { E_POINTER }
+        }
+        if class_name.is_empty() { return CORSECATTR_E_BAD_NAME }
+        let .Some(cost) = checked_add64(class_name.len(), cb_val) else { return E_OUTOFMEMORY }
+        if cost > remaining { return E_OUTOFMEMORY }
+        remaining -= cost
+        let named: Vec<NamedArg> = []
+        if w_val > 0u16 {
+            if pb_val == 0u64 || cb_val == 0u64 { return CORSECATTR_E_TRUNCATED }
+            if cb_val > PERM_MAX_ATTR_BLOB_BYTES { return E_OUTOFMEMORY }
+            let .Some(vb) = read_guest_bytes_checked(pb_val, cb_val) else { return E_POINTER }
+            match parse_named_args(vb.view_of(), w_val) {
+                .Ok(v) => named = move v
+                .Err(hr) => return hr
+            }
+        }
+        captured.push(CapturedAttr { err_index: err_idx, tk_asm_ref: tk_ref, class_name: move class_name, named_args: move named })
+    }
+
+    let cas_unrestricted = false
+    let cas_raw: Option<str> = .None
+    let cas_entries: Vec<str> = []
+    let non_cas_entries: Vec<str> = []
+    let saw_cas = false
+    let out_budget = PERM_MAX_BLOB_BYTES / 2u64
+    for i in 0u64..captured.len() {
+        if has_orig_err { let _ = guest_wr_u32(pdw_err_idx, captured[i].err_index) }
+        if captured[i].tk_asm_ref != 0u32 {
+            let resolved = resolve_asm_ref_name(mut st, p_asm_import, captured[i].tk_asm_ref)
+            if !spans_disjoint_writable(st, outs) { return E_POINTER }
+            match resolved {
+                .Ok(nm) => {
+                    if !ascii_eq_ci(nm, MSCORLIB_ASM_NAME) { return CORSECATTR_E_BAD_NAME }
+                }
+                .Err(hr) => return hr
+            }
+        }
+        match translate_one_attr(captured[i].class_name, MSCORLIB_ASM_NAME, captured[i].named_args.view_of()) {
+            .Ok(.CasPermission(s)) => {
+                if s.len() > out_budget { return E_OUTOFMEMORY }
+                out_budget -= s.len()
+                saw_cas = true
+                if !s.is_empty() { cas_entries.push(move s) }
+            }
+            .Ok(.CasUnrestrictedSet) => { saw_cas = true; cas_unrestricted = true }
+            .Ok(.CasRawXml(s)) => {
+                if s.len() > out_budget { return E_OUTOFMEMORY }
+                out_budget -= s.len()
+                saw_cas = true
+                cas_raw = .Some(move s)
+            }
+            .Ok(.NonCasPermission(s)) => {
+                if s.len() > out_budget { return E_OUTOFMEMORY }
+                out_budget -= s.len()
+                non_cas_entries.push(move s)
+            }
+            .Err(hr) => return hr
+        }
+    }
+
+    let cas_p: u64 = 0u64
+    let cas_len: u32 = 0u32
+    let non_cas_p: u64 = 0u64
+    let non_cas_len: u32 = 0u32
+    if saw_cas {
+        let xml = if cas_unrestricted {
+            serialize_perm_set_xml(true, [])
+        } else if cas_raw is .Some(raw) {
+            move raw
+        } else {
+            serialize_perm_set_xml(false, cas_entries.view_of())
+        }
+        let raw_b = win32_rt_base.utf8_to_utf16le(xml)
+        cas_len = raw_b.len().to_u32()
+        match alloc_process_heap_bytes(mut st, raw_b.view_of()) {
+            .Ok(p) => cas_p = p
+            .Err(hr) => return hr
+        }
+    }
+    if !non_cas_entries.is_empty() {
+        let xml = serialize_perm_set_xml(false, non_cas_entries.view_of())
+        let raw_b = win32_rt_base.utf8_to_utf16le(xml)
+        non_cas_len = raw_b.len().to_u32()
+        match alloc_process_heap_bytes(mut st, raw_b.view_of()) {
+            .Ok(p) => non_cas_p = p
+            .Err(hr) => { free_process_heap_ptr(mut st, cas_p); return hr }
+        }
+    }
+    if saw_cas {
+        let _ = guest_wr_u64(ppb_out, cas_p)
+        let _ = guest_wr_u32(pcb_out, cas_len)
+    }
+    if !non_cas_entries.is_empty() {
+        let _ = guest_wr_u64(ppb_non_cas, non_cas_p)
+        let _ = guest_wr_u32(pcb_non_cas, non_cas_len)
+    }
+    if has_orig_err { let _ = guest_wr_u32(pdw_err_idx, orig_err) }
+    S_OK
+}

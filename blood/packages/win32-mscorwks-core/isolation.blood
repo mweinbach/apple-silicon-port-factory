@@ -1,0 +1,965 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/isolation.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// SxS / ClickOnce isolation identity authority (`mscorwks.dll!GetIdentityAuthority`):
+/// `IIdentityAuthority` (23 slots), `IDefinitionIdentity` (7), `IReferenceIdentity` (7),
+/// and `IEnumIDENTITY_ATTRIBUTE` (9).
+namespace win32_mscorwks_core
+
+priv const ISO_FLAG_MAKE_READONLY: u32 = 0x2u32
+priv const ISO_FLAG_CANONICAL: u32 = 0x1u32
+pub const ISO_FLAG_IGNORE_VERSION: u32 = 0x1u32
+pub const ISO_FLAG_EXACT_MATCH: u32 = 0x1u32
+priv const ISO_ATTR_SIZE: u64 = 24u64
+priv const ISO_ATTR_BLOB_SIZE: u64 = 12u64
+
+pub fn iso_fnv1a_64(s: str) -> u64 {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..s.len() {
+        hash = hash ^ s.byte(i).to_u64()
+        hash = wrap_mul_u64(hash, 0x0000_0100_0000_01B3u64)
+    }
+    hash
+}
+
+pub fn iso_read_wide_required(p: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if p == 0u64 { return .Err(E_INVALIDARG) }
+    match read_guest_wide_lossy_checked(p, 32768u64) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(E_POINTER)
+    }
+}
+
+pub fn iso_read_wide_optional(p: u64) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if p == 0u64 { return .Ok(.None) }
+    match read_guest_wide_lossy_checked(p, 32768u64) {
+        .Ok(s) => .Ok(.Some(move s))
+        .Err(_) => .Err(E_POINTER)
+    }
+}
+
+pub fn iso_write_out_ptr(st: MscorwksCoreState, out: u64, val: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, out) { return E_POINTER }
+    if !guest_wr_u64(out, val) { return E_POINTER }
+    S_OK
+}
+
+pub fn iso_write_out_bool(st: MscorwksCoreState, out: u64, val: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if out == 0u64 || !writable_guest(st, out, 4u64) { return E_POINTER }
+    if !guest_wr_u32(out, if val { 1u32 } else { 0u32 }) { return E_POINTER }
+    S_OK
+}
+
+pub struct IsoAttrVal {
+    pub ns_lower: str
+    pub name_lower: str
+    pub has_ns: bool
+    pub ns: str
+    pub name: str
+    pub value: str
+}
+
+/// Shared data model for `IDefinitionIdentity` and `IReferenceIdentity`.
+/// `attrs` is keyed by `ns_lower + "\0" + name_lower` (NUL-separated, strictly
+/// injective and lexicographically matching `(ns_lower, name_lower)`).
+pub struct IdentityData {
+    pub attrs: Map<str, IsoAttrVal>
+    pub read_only: bool
+}
+
+pub struct IsolationIdentityObj {
+    pub ref_count: u32
+    pub is_definition: bool
+    pub data: IdentityData
+}
+
+pub struct IsoEnumAttrEntry {
+    pub has_ns: bool
+    pub ns_va: u64
+    pub name_va: u64
+    pub value_va: u64
+    pub ns_bytes: Vec<u8>
+    pub name_bytes: Vec<u8>
+    pub value_bytes: Vec<u8>
+}
+
+pub struct EnumIdentityAttrObj {
+    pub ref_count: u32
+    pub entries: Vec<IsoEnumAttrEntry>
+    pub index: u64
+}
+
+pub fn identity_data_empty() -> IdentityData {
+    IdentityData { attrs: Map.new(), read_only: false }
+}
+
+pub fn identity_data_clone(d: IdentityData) -> IdentityData {
+    let out: Map<str, IsoAttrVal> = Map.new()
+    let keys = d.attrs.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if d.attrs.get_view(k) is .Some(v) {
+            out.insert(
+                k.clone(),
+                IsoAttrVal {
+                    ns_lower: v.ns_lower.clone()
+                    name_lower: v.name_lower.clone()
+                    has_ns: v.has_ns
+                    ns: v.ns.clone()
+                    name: v.name.clone()
+                    value: v.value.clone()
+                },
+            )
+        }
+    }
+    IdentityData { attrs: move out, read_only: d.read_only }
+}
+
+priv fn iso_attr_key(ns_l: str, name_l: str) -> str {
+    let k = ns_l.clone()
+    std.text.push_byte(mut k, 0u8)
+    k.push(name_l)
+    k
+}
+
+priv fn canonical_attr_name(has_ns: bool, name: str) -> str {
+    if !has_ns {
+        let low = ascii_lower(name)
+        if low == "name" { return "Name" }
+        if low == "version" { return "Version" }
+        if low == "culture" { return "Culture" }
+        if low == "publickeytoken" { return "PublicKeyToken" }
+        if low == "processorarchitecture" { return "ProcessorArchitecture" }
+        if low == "type" { return "Type" }
+        if low == "language" { return "Language" }
+    }
+    name.clone()
+}
+
+priv fn is_known_null_ns_attr(name_low: str) -> bool {
+    name_low == "name"
+        || name_low == "version"
+        || name_low == "culture"
+        || name_low == "publickeytoken"
+        || name_low == "processorarchitecture"
+        || name_low == "type"
+        || name_low == "language"
+        || name_low == "versionscope"
+        || name_low == "custom"
+        || name_low == "retargetable"
+        || name_low == "contenttype"
+}
+
+priv fn identity_set(mut d: IdentityData, ns_opt: Option<str>, name: str, val_opt: Option<str>) -> Result<(), i32> {
+    if d.read_only { return .Err(E_ACCESSDENIED) }
+    if name.is_empty() { return .Err(E_INVALIDARG) }
+    let has_ns = false
+    let ns_str = ""
+    if ns_opt is .Some(n) {
+        if !n.is_empty() {
+            has_ns = true
+            ns_str = n.clone()
+        }
+    }
+    let ns_l = ascii_lower(ns_str)
+    let name_l = ascii_lower(name)
+    let key = iso_attr_key(ns_l, name_l)
+    match val_opt {
+        .Some(v) => {
+            let disp = canonical_attr_name(has_ns, name)
+            d.attrs.insert(
+                move key,
+                IsoAttrVal {
+                    ns_lower: move ns_l
+                    name_lower: move name_l
+                    has_ns
+                    ns: move ns_str
+                    name: move disp
+                    value: v.clone()
+                },
+            )
+        }
+        .None => {
+            let _ = d.attrs.remove(key)
+        }
+    }
+    .Ok(())
+}
+
+priv fn identity_get(d: IdentityData, ns_opt: Option<str>, name: str) -> Option<str> {
+    let ns_str = match ns_opt {
+        .Some(n) => n.clone()
+        .None => ""
+    }
+    let key = iso_attr_key(ascii_lower(ns_str), ascii_lower(name))
+    match d.attrs.get_view(key) {
+        .Some(v) => .Some(v.value.clone())
+        .None => .None
+    }
+}
+
+pub fn identity_parse(text: str, flags: u32) -> Result<IdentityData, i32> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err(E_INVALIDARG) }
+    let data = identity_data_empty()
+    let allow_unknown = (flags & 0x1u32) != 0u32
+    let parts = trimmed.split(",")
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() { return .Err(E_INVALIDARG) }
+        if split_once_byte(part, 61u8) is .Some((lhs_r, rhs_r)) {
+            let lhs = lhs_r.trim()
+            let val = rhs_r.trim()
+            if val.len() >= 2u64 && val.byte(0u64) == 34u8 && val.byte(val.len() - 1u64) == 34u8 {
+                val = val[1u64..(val.len() - 1u64)].clone()
+            }
+            if lhs.is_empty() { return .Err(E_INVALIDARG) }
+            let ns_opt: Option<str> = .None
+            let name = ""
+            if split_once_byte(lhs, 58u8) is .Some((n_r, k_r)) {
+                if n_r.is_empty() || k_r.is_empty() { return .Err(E_INVALIDARG) }
+                ns_opt = .Some(n_r.trim())
+                name = k_r.trim()
+            } else {
+                name = lhs.clone()
+            }
+            let name_l = ascii_lower(name)
+            if ns_opt.is_none() && !allow_unknown && !is_known_null_ns_attr(name_l) {
+                return .Err(E_INVALIDARG)
+            }
+            let ns_l = match ns_opt { .Some(n) => ascii_lower(n), .None => "" }
+            if data.attrs.contains(iso_attr_key(ns_l, name_l)) {
+                return .Err(E_INVALIDARG)
+            }
+            if identity_set(mut data, ns_opt, name, .Some(val)) is .Err(hr) {
+                return .Err(hr)
+            }
+        } else if i == 0u64 {
+            if identity_set(mut data, .None, "Name", .Some(part)) is .Err(hr) {
+                return .Err(hr)
+            }
+        } else {
+            return .Err(E_INVALIDARG)
+        }
+    }
+    data.read_only = (flags & ISO_FLAG_MAKE_READONLY) != 0u32
+    .Ok(move data)
+}
+
+pub fn identity_format(d: IdentityData, flags: u32) -> str {
+    let keys = sorted_str_keys(d.attrs.keys_view())
+    if (flags & ISO_FLAG_CANONICAL) != 0u32 {
+        let parts: Vec<str> = []
+        for i in 0u64..keys.len() {
+            let .Some(v) = d.attrs.get_view(keys[i]) else { continue }
+            let item = ""
+            if !v.ns_lower.is_empty() {
+                item.push(v.ns_lower)
+                item.push(":")
+            }
+            item.push(v.name_lower)
+            item.push("=")
+            item.push(ascii_lower(v.value))
+            parts.push(move item)
+        }
+        return std.text.join(parts, ", ")
+    }
+    let parts: Vec<str> = []
+    let emitted: Set<str> = Set.new()
+    let name_k = iso_attr_key("", "name")
+    if d.attrs.get_view(name_k) is .Some(nv) {
+        parts.push(nv.value.clone())
+        let _ = emitted.insert(move name_k)
+    }
+    let well_known: [str; 6] = [
+        "version",
+        "culture",
+        "publickeytoken",
+        "processorarchitecture",
+        "type",
+        "language",
+    ]
+    for i in 0u64..6u64 {
+        let wk = iso_attr_key("", well_known[i])
+        if d.attrs.get_view(wk) is .Some(wv) {
+            let item = wv.name.clone()
+            item.push("=")
+            item.push(wv.value)
+            parts.push(move item)
+            let _ = emitted.insert(move wk)
+        }
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if emitted.contains(k) { continue }
+        let .Some(v) = d.attrs.get_view(k) else { continue }
+        let item = ""
+        if v.has_ns {
+            item.push(v.ns)
+            item.push(":")
+        }
+        item.push(v.name)
+        item.push("=")
+        item.push(v.value)
+        parts.push(move item)
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn identity_key_form(d: IdentityData, ignore_version: bool) -> str {
+    let keys = sorted_str_keys(d.attrs.keys_view())
+    let parts: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let .Some(v) = d.attrs.get_view(keys[i]) else { continue }
+        if ignore_version && v.ns_lower.is_empty() && v.name_lower == "version" {
+            continue
+        }
+        let item = ""
+        if !v.ns_lower.is_empty() {
+            item.push(v.ns_lower)
+            item.push(":")
+        }
+        item.push(v.name_lower)
+        item.push("=")
+        item.push(ascii_lower(v.value))
+        parts.push(move item)
+    }
+    std.text.join(parts, ",")
+}
+
+pub fn identity_equals(a: IdentityData, b: IdentityData, ignore_version: bool) -> bool {
+    identity_key_form(a, ignore_version) == identity_key_form(b, ignore_version)
+}
+
+pub fn identity_matches_ref(def_d: IdentityData, ref_d: IdentityData, exact: bool) -> bool {
+    if exact {
+        return identity_equals(def_d, ref_d, false)
+    }
+    let keys = ref_d.attrs.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(rv) = ref_d.attrs.get_view(k) else { continue }
+        match def_d.attrs.get_view(k) {
+            .Some(dv) => {
+                if !ascii_eq_ci(dv.value, rv.value) { return false }
+            }
+            .None => return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Allocation & lookup helpers (shared with `isolation_app.blood` & `store372.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn alloc_identity_obj(mut st: MscorwksCoreState, move data: IdentityData, is_def: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let vt = if is_def { VT_DEF_IDENTITY } else { VT_REF_IDENTITY }
+    let .Some(base) = alloc_com_header(mut st, KIND_IDENTITY, id, [vt]) else { return .None }
+    st.identities.insert(id, IsolationIdentityObj { ref_count: 1u32, is_definition: is_def, data: move data })
+    .Some(base)
+}
+
+pub fn extract_identity_data(st: MscorwksCoreState, ptr: u64, expect_def: bool) -> Result<IdentityData, i32> needs { MscorwksCoreHost } {
+    if ptr == 0u64 || !readable(ptr, 8u64) { return .Err(E_INVALIDARG) }
+    let .Some(e) = lookup_com(st, ptr, KIND_IDENTITY) else { return .Err(E_INVALIDARG) }
+    let .Some(obj) = st.identities.get_view(e.id) else { return .Err(E_INVALIDARG) }
+    if obj.is_definition != expect_def { return .Err(E_INVALIDARG) }
+    .Ok(identity_data_clone(obj.data))
+}
+
+/// Create a manifest-backed identity without reparsing display punctuation.
+pub fn isolation_create_manifest_identity(
+    mut st: MscorwksCoreState,
+    attrs: Map<str, str>,
+    is_def: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    match attrs.get_view("name") {
+        .Some(nv) => {
+            if nv.is_empty() { return .Err(E_INVALIDARG) }
+        }
+        .None => return .Err(E_INVALIDARG)
+    }
+    let data = identity_data_empty()
+    let keys = sorted_str_keys(attrs.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(v) = attrs.get_view(k) else { continue }
+        for b_i in 0u64..k.len() {
+            if k.byte(b_i) == 0u8 { return .Err(E_INVALIDARG) }
+        }
+        for b_i in 0u64..v.len() {
+            if v.byte(b_i) == 0u8 { return .Err(E_INVALIDARG) }
+        }
+        if identity_set(mut data, .None, k, .Some(v.to_owned())) is .Err(hr) {
+            return .Err(hr)
+        }
+    }
+    let .Some(ptr) = alloc_identity_obj(mut st, move data, is_def) else { return .Err(E_OUTOFMEMORY) }
+    .Ok(ptr)
+}
+
+pub fn isolation_create_identity_from_display(
+    mut st: MscorwksCoreState,
+    display: str,
+    is_def: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let data = match identity_parse(display, 0u32) {
+        .Ok(d) => move d
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(ptr) = alloc_identity_obj(mut st, move data, is_def) else { return .Err(E_OUTOFMEMORY) }
+    .Ok(ptr)
+}
+
+// ---------------------------------------------------------------------------
+// IEnumIDENTITY_ATTRIBUTE (9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn free_enum_attr_entries(mut st: MscorwksCoreState, entries: Vec<IsoEnumAttrEntry>) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..entries.len() {
+        let .Some(ev) = entries.get_view(i) else { continue }
+        scratch_free(mut st, ev.ns_va)
+        scratch_free(mut st, ev.name_va)
+        scratch_free(mut st, ev.value_va)
+    }
+}
+
+priv fn alloc_enum_attr_obj(mut st: MscorwksCoreState, d: IdentityData) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let keys = sorted_str_keys(d.attrs.keys_view())
+    let entries: Vec<IsoEnumAttrEntry> = []
+    for i in 0u64..keys.len() {
+        let .Some(v) = d.attrs.get_view(keys[i]) else { continue }
+        let ns_bytes: Vec<u8> = if v.has_ns { win32_rt_base.utf8_to_utf16le_z(v.ns) } else { [] }
+        let name_bytes = win32_rt_base.utf8_to_utf16le_z(v.name)
+        let value_bytes = win32_rt_base.utf8_to_utf16le_z(v.value)
+        let ns_va: u64 = if v.has_ns {
+            match scratch_wide_z(mut st, v.ns) {
+                .Some(p) => p
+                .None => {
+                    free_enum_attr_entries(mut st, entries)
+                    return .None
+                }
+            }
+        } else {
+            0u64
+        }
+        let .Some(name_va) = scratch_wide_z(mut st, v.name) else {
+            scratch_free(mut st, ns_va)
+            free_enum_attr_entries(mut st, entries)
+            return .None
+        }
+        let .Some(value_va) = scratch_wide_z(mut st, v.value) else {
+            scratch_free(mut st, ns_va)
+            scratch_free(mut st, name_va)
+            free_enum_attr_entries(mut st, entries)
+            return .None
+        }
+        entries.push(IsoEnumAttrEntry {
+            has_ns: v.has_ns
+            ns_va
+            name_va
+            value_va
+            ns_bytes: move ns_bytes
+            name_bytes: move name_bytes
+            value_bytes: move value_bytes
+        })
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        free_enum_attr_entries(mut st, entries)
+        return .None
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_ENUM_IDENTITY_ATTR, id, [VT_ENUM_IDENTITY_ATTR]) else {
+        free_enum_attr_entries(mut st, entries)
+        return .None
+    }
+    st.enum_id_attrs.insert(id, EnumIdentityAttrObj { ref_count: 1u32, entries: move entries, index: 0u64 })
+    .Some(base)
+}
+
+priv fn clone_enum_attr_obj(mut st: MscorwksCoreState, src_id: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw_ns: Vec<Vec<u8>> = []
+    let raw_has: Vec<bool> = []
+    let raw_nm: Vec<Vec<u8>> = []
+    let raw_vl: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    match st.enum_id_attrs.get_view(src_id) {
+        .Some(obj) => {
+            pos = obj.index
+            for i in 0u64..obj.entries.len() {
+                let .Some(ev) = obj.entries.get_view(i) else { continue }
+                raw_has.push(ev.has_ns)
+                raw_ns.push(ev.ns_bytes.slice(0u64, ev.ns_bytes.len()))
+                raw_nm.push(ev.name_bytes.slice(0u64, ev.name_bytes.len()))
+                raw_vl.push(ev.value_bytes.slice(0u64, ev.value_bytes.len()))
+            }
+        }
+        .None => return .None
+    }
+    let entries: Vec<IsoEnumAttrEntry> = []
+    for i in 0u64..raw_has.len() {
+        let has_ns = raw_has[i]
+        let .Some(nsb) = raw_ns.get_view(i) else { continue }
+        let .Some(nmb) = raw_nm.get_view(i) else { continue }
+        let .Some(vlb) = raw_vl.get_view(i) else { continue }
+        let ns_va: u64 = 0u64
+        if has_ns {
+            let .Some(p) = scratch_alloc(mut st, nsb.len()) else {
+                free_enum_attr_entries(mut st, entries)
+                return .None
+            }
+            let _ = guest_write_slice(p, nsb.view_of())
+            ns_va = p
+        }
+        let .Some(name_va) = scratch_alloc(mut st, nmb.len()) else {
+            scratch_free(mut st, ns_va)
+            free_enum_attr_entries(mut st, entries)
+            return .None
+        }
+        let _ = guest_write_slice(name_va, nmb.view_of())
+        let .Some(value_va) = scratch_alloc(mut st, vlb.len()) else {
+            scratch_free(mut st, ns_va)
+            scratch_free(mut st, name_va)
+            free_enum_attr_entries(mut st, entries)
+            return .None
+        }
+        let _ = guest_write_slice(value_va, vlb.view_of())
+        entries.push(IsoEnumAttrEntry {
+            has_ns
+            ns_va
+            name_va
+            value_va
+            ns_bytes: nsb.slice(0u64, nsb.len())
+            name_bytes: nmb.slice(0u64, nmb.len())
+            value_bytes: vlb.slice(0u64, vlb.len())
+        })
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        free_enum_attr_entries(mut st, entries)
+        return .None
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_ENUM_IDENTITY_ATTR, id, [VT_ENUM_IDENTITY_ATTR]) else {
+        free_enum_attr_entries(mut st, entries)
+        return .None
+    }
+    st.enum_id_attrs.insert(id, EnumIdentityAttrObj { ref_count: 1u32, entries: move entries, index: pos })
+    .Some(base)
+}
+
+pub fn dispatch_enum_identity_attr_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if slot == 0u32 {
+        let iid_opt = read_guest_guid(a.rdx)
+        if !writable_out_ptr(st, a.r8) { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(e) = lookup_com(st, a.rcx, KIND_ENUM_IDENTITY_ATTR) else { return hr_to_rax(E_INVALIDARG) }
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IENUM_IDENTITY_ATTRIBUTE { return hr_to_rax(E_NOINTERFACE) }
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.ref_count += 1u32
+        st.enum_id_attrs.insert(e.id, move obj)
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENUM_IDENTITY_ATTR) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 1u32 {
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return 0u64 }
+        let rc = obj.ref_count + 1u32
+        obj.ref_count = rc
+        st.enum_id_attrs.insert(e.id, move obj)
+        return rc.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return 0u64 }
+        if obj.ref_count > 1u32 {
+            let rc = obj.ref_count - 1u32
+            obj.ref_count = rc
+            st.enum_id_attrs.insert(e.id, move obj)
+            return rc.to_u64()
+        }
+        free_com_header(mut st, e.base, e.num_views)
+        free_enum_attr_entries(mut st, obj.entries)
+        return 0u64
+    }
+    if slot == 3u32 {
+        let celt = a.rdx
+        let rg = a.r8
+        let pcelt = a.r9
+        if celt > 1u64 && pcelt == 0u64 { return hr_to_rax(E_POINTER) }
+        if pcelt != 0u64 && !writable_guest(st, pcelt, 8u64) { return hr_to_rax(E_POINTER) }
+        if celt > 0u64 {
+            let .Some(total) = checked_mul64(celt, ISO_ATTR_SIZE) else { return hr_to_rax(E_INVALIDARG) }
+            if rg == 0u64 || !writable_guest(st, rg, total) { return hr_to_rax(E_POINTER) }
+        }
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        let written: u64 = 0u64
+        while written < celt && obj.index < obj.entries.len() {
+            let .Some(ev) = obj.entries.get_view(obj.index) else { break }
+            let dst = rg + written * ISO_ATTR_SIZE
+            let _ = guest_wr_u64(dst, if ev.has_ns { ev.ns_va } else { 0u64 })
+            let _ = guest_wr_u64(dst + 8u64, ev.name_va)
+            let _ = guest_wr_u64(dst + 16u64, ev.value_va)
+            obj.index += 1u64
+            written += 1u64
+        }
+        st.enum_id_attrs.insert(e.id, move obj)
+        if pcelt != 0u64 { let _ = guest_wr_u64(pcelt, written) }
+        return hr_to_rax(if written == celt { S_OK } else { S_FALSE })
+    }
+    if slot == 4u32 {
+        let cb_avail = a.rdx
+        let pb_data = a.r8
+        let pcb_used = a.r9
+        if pcb_used == 0u64 || !writable_guest(st, pcb_used, 8u64) { return hr_to_rax(E_POINTER) }
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        if obj.index >= obj.entries.len() {
+            st.enum_id_attrs.insert(e.id, move obj)
+            let _ = guest_wr_u64(pcb_used, 0u64)
+            return hr_to_rax(S_OK)
+        }
+        let .Some(ev) = obj.entries.get_view(obj.index) else {
+            st.enum_id_attrs.insert(e.id, move obj)
+            return hr_to_rax(E_INVALIDARG)
+        }
+        let ns_len = if ev.has_ns { ev.ns_bytes.len() } else { 0u64 }
+        let needed = ISO_ATTR_BLOB_SIZE + ns_len + ev.name_bytes.len() + ev.value_bytes.len()
+        let _ = guest_wr_u64(pcb_used, needed)
+        if cb_avail < needed {
+            st.enum_id_attrs.insert(e.id, move obj)
+            return hr_to_rax(E_INSUFFICIENT_BUFFER)
+        }
+        if pb_data == 0u64 || !writable_guest(st, pb_data, needed) {
+            st.enum_id_attrs.insert(e.id, move obj)
+            return hr_to_rax(E_POINTER)
+        }
+        let pos = ISO_ATTR_BLOB_SIZE
+        let ofs_ns: u32 = 0u32
+        if ev.has_ns {
+            ofs_ns = pos.to_u32()
+            let _ = guest_write_slice(pb_data + pos, ev.ns_bytes.view_of())
+            pos += ns_len
+        }
+        let ofs_name = pos.to_u32()
+        let _ = guest_write_slice(pb_data + pos, ev.name_bytes.view_of())
+        pos += ev.name_bytes.len()
+        let ofs_val = pos.to_u32()
+        let _ = guest_write_slice(pb_data + pos, ev.value_bytes.view_of())
+        let _ = guest_wr_u32(pb_data, ofs_ns)
+        let _ = guest_wr_u32(pb_data + 4u64, ofs_name)
+        let _ = guest_wr_u32(pb_data + 8u64, ofs_val)
+        obj.index += 1u64
+        st.enum_id_attrs.insert(e.id, move obj)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 5u32 {
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        let rem = obj.entries.len() - obj.index
+        let hr = if a.rdx <= rem {
+            obj.index += a.rdx
+            S_OK
+        } else {
+            obj.index = obj.entries.len()
+            S_FALSE
+        }
+        st.enum_id_attrs.insert(e.id, move obj)
+        return hr_to_rax(hr)
+    }
+    if slot == 6u32 {
+        let .Some(obj) = st.enum_id_attrs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.index = 0u64
+        st.enum_id_attrs.insert(e.id, move obj)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 7u32 {
+        if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let .Some(ptr) = clone_enum_attr_obj(mut st, e.id) else { return hr_to_rax(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(a.rdx, ptr)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 8u32 {
+        if a.rdx == 0u64 || !writable_guest(st, a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
+        let needed: u64 = match st.enum_id_attrs.get_view(e.id) {
+            .Some(obj) => {
+                if obj.index >= obj.entries.len() {
+                    0u64
+                } else {
+                    match obj.entries.get_view(obj.index) {
+                        .Some(ev) => ISO_ATTR_BLOB_SIZE + (if ev.has_ns { ev.ns_bytes.len() } else { 0u64 }) + ev.name_bytes.len() + ev.value_bytes.len()
+                        .None => 0u64
+                    }
+                }
+            }
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let _ = guest_wr_u64(a.rdx, needed)
+        return hr_to_rax(S_OK)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// IDefinitionIdentity & IReferenceIdentity (7 slots each)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_identity_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let expected_iid = if is_def { IID_IDEFINITION_IDENTITY } else { IID_IREFERENCE_IDENTITY }
+    if slot == 0u32 {
+        let iid_opt = read_guest_guid(a.rdx)
+        if !writable_out_ptr(st, a.r8) { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(e) = lookup_com(st, a.rcx, KIND_IDENTITY) else { return hr_to_rax(E_INVALIDARG) }
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != expected_iid { return hr_to_rax(E_NOINTERFACE) }
+        let .Some(obj) = st.identities.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.ref_count += 1u32
+        st.identities.insert(e.id, move obj)
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_IDENTITY) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 1u32 {
+        let .Some(obj) = st.identities.remove(e.id) else { return 0u64 }
+        let rc = obj.ref_count + 1u32
+        obj.ref_count = rc
+        st.identities.insert(e.id, move obj)
+        return rc.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.identities.remove(e.id) else { return 0u64 }
+        if obj.ref_count > 1u32 {
+            let rc = obj.ref_count - 1u32
+            obj.ref_count = rc
+            st.identities.insert(e.id, move obj)
+            return rc.to_u64()
+        }
+        free_com_header(mut st, e.base, e.num_views)
+        return 0u64
+    }
+    if slot == 3u32 {
+        if iso_write_out_ptr(st, a.r9, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let ns = match iso_read_wide_optional(a.rdx) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        let name = match iso_read_wide_required(a.r8) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        if name.is_empty() { return hr_to_rax(E_INVALIDARG) }
+        let val_opt: Option<str> = match st.identities.get_view(e.id) {
+            .Some(obj) => identity_get(obj.data, ns, name)
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let .Some(val) = val_opt else { return hr_to_rax(S_OK) }
+        return match alloc_cotask_wide(mut st, val) {
+            .Ok((ptr, _)) => {
+                let _ = guest_wr_u64(a.r9, ptr)
+                hr_to_rax(S_OK)
+            }
+            .Err(hr) => hr_to_rax(hr)
+        }
+    }
+    if slot == 4u32 {
+        let ns = match iso_read_wide_optional(a.rdx) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        let name = match iso_read_wide_required(a.r8) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        if name.is_empty() { return hr_to_rax(E_INVALIDARG) }
+        let val = match iso_read_wide_optional(a.r9) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        let .Some(obj) = st.identities.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        let res = identity_set(mut obj.data, ns, name, val)
+        st.identities.insert(e.id, move obj)
+        return match res { .Ok(_) => hr_to_rax(S_OK), .Err(hr) => hr_to_rax(hr) }
+    }
+    if slot == 5u32 {
+        if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let d_copy = match st.identities.get_view(e.id) {
+            .Some(obj) => identity_data_clone(obj.data)
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let .Some(ptr) = alloc_enum_attr_obj(mut st, d_copy) else { return hr_to_rax(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(a.rdx, ptr)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 6u32 {
+        if iso_write_out_ptr(st, a.r9, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let c_deltas = a.rdx
+        let rg = a.r8
+        if c_deltas > 0u64 {
+            let .Some(total) = checked_mul64(c_deltas, ISO_ATTR_SIZE) else { return hr_to_rax(E_INVALIDARG) }
+            if rg == 0u64 || !readable(rg, total) { return hr_to_rax(E_POINTER) }
+        }
+        let cloned = match st.identities.get_view(e.id) {
+            .Some(obj) => identity_data_clone(obj.data)
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        cloned.read_only = false
+        for i in 0u64..c_deltas {
+            let p = rg + i * ISO_ATTR_SIZE
+            let ns_p = guest_rd_u64(p) ?? 0u64
+            let nm_p = guest_rd_u64(p + 8u64) ?? 0u64
+            let vl_p = guest_rd_u64(p + 16u64) ?? 0u64
+            let ns = match iso_read_wide_optional(ns_p) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+            let nm = match iso_read_wide_required(nm_p) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+            if nm.is_empty() { return hr_to_rax(E_INVALIDARG) }
+            let vl = match iso_read_wide_optional(vl_p) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+            if identity_set(mut cloned, ns, nm, vl) is .Err(hr) { return hr_to_rax(hr) }
+        }
+        let .Some(ptr) = alloc_identity_obj(mut st, move cloned, is_def) else { return hr_to_rax(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(a.r9, ptr)
+        return hr_to_rax(S_OK)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// IIdentityAuthority (23 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ia_text_to_id(mut st: MscorwksCoreState, flags: u32, psz: u64, pp_out: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, pp_out, 0u64) != S_OK { return E_POINTER }
+    let text = match iso_read_wide_required(psz) { .Ok(s) => move s, .Err(hr) => return hr }
+    let data = match identity_parse(text, flags) { .Ok(d) => move d, .Err(hr) => return hr }
+    let .Some(ptr) = alloc_identity_obj(mut st, move data, is_def) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_out, ptr)
+    S_OK
+}
+
+priv fn ia_id_to_text(mut st: MscorwksCoreState, flags: u32, id_ptr: u64, ppsz: u64, expect_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, ppsz, 0u64) != S_OK { return E_POINTER }
+    let data = match extract_identity_data(st, id_ptr, expect_def) { .Ok(d) => move d, .Err(hr) => return hr }
+    match alloc_cotask_wide(mut st, identity_format(data, flags)) {
+        .Ok((p, _)) => {
+            let _ = guest_wr_u64(ppsz, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ia_id_to_text_buf(st: MscorwksCoreState, flags: u32, id_ptr: u64, cch: u64, buf: u64, pcch_w: u64, expect_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pcch_w == 0u64 || !writable_guest(st, pcch_w, 8u64) { return E_POINTER }
+    let data = match extract_identity_data(st, id_ptr, expect_def) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            let _ = guest_wr_u64(pcch_w, 0u64)
+            return hr
+        }
+    }
+    let raw = win32_rt_base.utf8_to_utf16le_z(identity_format(data, flags))
+    let needed = raw.len() / 2u64
+    let _ = guest_wr_u64(pcch_w, needed)
+    if cch < needed { return E_INSUFFICIENT_BUFFER }
+    if buf == 0u64 || !writable_guest(st, buf, raw.len()) { return E_POINTER }
+    if !guest_write_slice(buf, raw.view_of()) { return E_POINTER }
+    S_OK
+}
+
+priv fn ia_id_to_text_len(st: MscorwksCoreState, flags: u32, id_ptr: u64, pcch_r: u64, expect_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pcch_r == 0u64 || !writable_guest(st, pcch_r, 8u64) { return E_POINTER }
+    let data = match extract_identity_data(st, id_ptr, expect_def) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            let _ = guest_wr_u64(pcch_r, 0u64)
+            return hr
+        }
+    }
+    let raw = win32_rt_base.utf8_to_utf16le_z(identity_format(data, flags))
+    let _ = guest_wr_u64(pcch_r, raw.len() / 2u64)
+    S_OK
+}
+
+priv fn ia_are_equal(st: MscorwksCoreState, flags: u32, p1: u64, p2: u64, pf: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_bool(st, pf, false) != S_OK { return E_POINTER }
+    let .Ok(d1) = extract_identity_data(st, p1, is_def) else { return E_INVALIDARG }
+    let .Ok(d2) = extract_identity_data(st, p2, is_def) else { return E_INVALIDARG }
+    iso_write_out_bool(st, pf, identity_equals(d1, d2, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32))
+}
+
+priv fn ia_are_textual_equal(st: MscorwksCoreState, flags: u32, l: u64, r: u64, pf: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_bool(st, pf, false) != S_OK { return E_POINTER }
+    let .Ok(ls) = iso_read_wide_required(l) else { return E_INVALIDARG }
+    let .Ok(rs) = iso_read_wide_required(r) else { return E_INVALIDARG }
+    let .Ok(d1) = identity_parse(ls, 0u32) else { return E_INVALIDARG }
+    let .Ok(d2) = identity_parse(rs, 0u32) else { return E_INVALIDARG }
+    iso_write_out_bool(st, pf, identity_equals(d1, d2, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32))
+}
+
+priv fn ia_hash(st: MscorwksCoreState, flags: u32, ptr: u64, pull: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pull == 0u64 || !writable_guest(st, pull, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pull, 0u64)
+    let data = match extract_identity_data(st, ptr, is_def) { .Ok(d) => move d, .Err(hr) => return hr }
+    let _ = guest_wr_u64(pull, iso_fnv1a_64(identity_key_form(data, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32)))
+    S_OK
+}
+
+priv fn ia_gen_key(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, ppsz, 0u64) != S_OK { return E_POINTER }
+    let data = match extract_identity_data(st, ptr, is_def) { .Ok(d) => move d, .Err(hr) => return hr }
+    match alloc_cotask_wide(mut st, identity_key_form(data, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32)) {
+        .Ok((p, _)) => {
+            let _ = guest_wr_u64(ppsz, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn dispatch_identity_authority_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    match slot {
+        0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_IDENTITY_AUTHORITY, IID_IIDENTITY_AUTHORITY, a.rdx, a.r8))
+        1u32 => simple_ref_add(mut st, a.rcx, KIND_IDENTITY_AUTHORITY).to_u64()
+        2u32 => simple_ref_release(mut st, a.rcx, KIND_IDENTITY_AUTHORITY).to_u64()
+        3u32 => hr_to_rax(ia_text_to_id(mut st, a.u32(1u64), a.r8, a.r9, true))
+        4u32 => hr_to_rax(ia_text_to_id(mut st, a.u32(1u64), a.r8, a.r9, false))
+        5u32 => hr_to_rax(ia_id_to_text(mut st, a.u32(1u64), a.r8, a.r9, true))
+        6u32 => hr_to_rax(ia_id_to_text_buf(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), true))
+        7u32 => hr_to_rax(ia_id_to_text(mut st, a.u32(1u64), a.r8, a.r9, false))
+        8u32 => hr_to_rax(ia_id_to_text_buf(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), false))
+        9u32 => hr_to_rax(ia_are_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64), true))
+        10u32 => hr_to_rax(ia_are_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64), false))
+        11u32 => hr_to_rax(ia_are_textual_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        12u32 => hr_to_rax(ia_are_textual_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        13u32 => {
+            if iso_write_out_bool(st, a.arg(4u64), false) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Ok(d) = extract_identity_data(st, a.r8, true) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(r) = extract_identity_data(st, a.r9, false) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(iso_write_out_bool(st, a.arg(4u64), identity_matches_ref(d, r, (a.u32(1u64) & ISO_FLAG_EXACT_MATCH) != 0u32)))
+        }
+        14u32 => {
+            if iso_write_out_bool(st, a.arg(4u64), false) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Ok(sd) = iso_read_wide_required(a.r8) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(sr) = iso_read_wide_required(a.r9) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(d) = identity_parse(sd, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(r) = identity_parse(sr, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(iso_write_out_bool(st, a.arg(4u64), identity_matches_ref(d, r, (a.u32(1u64) & ISO_FLAG_EXACT_MATCH) != 0u32)))
+        }
+        15u32 => hr_to_rax(ia_hash(st, a.u32(1u64), a.r8, a.r9, false))
+        16u32 => hr_to_rax(ia_hash(st, a.u32(1u64), a.r8, a.r9, true))
+        17u32 => hr_to_rax(ia_gen_key(mut st, a.u32(1u64), a.r8, a.r9, true))
+        18u32 => hr_to_rax(ia_gen_key(mut st, a.u32(1u64), a.r8, a.r9, false))
+        19u32 => {
+            if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Some(p) = alloc_identity_obj(mut st, identity_data_empty(), true) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Some(p) = alloc_identity_obj(mut st, identity_data_empty(), false) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        21u32 => hr_to_rax(ia_id_to_text_len(st, a.u32(1u64), a.r8, a.r9, true))
+        22u32 => hr_to_rax(ia_id_to_text_len(st, a.u32(1u64), a.r8, a.r9, false))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `STDAPI GetIdentityAuthority(IIdentityAuthority **ppIdentityAuthority)`
+pub fn op_get_identity_authority(mut st: MscorwksCoreState, pp_auth: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, pp_auth, 0u64) != S_OK { return E_POINTER }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_IDENTITY_AUTHORITY, id, [VT_IDENTITY_AUTHORITY]) else { return E_OUTOFMEMORY }
+    st.identity_auths.insert(id, 1u32)
+    let _ = guest_wr_u64(pp_auth, base)
+    S_OK
+}

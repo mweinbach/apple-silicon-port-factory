@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks.rs, crates/win32-rt/src/misc/mscorwks/,
+// and crates/win32-rt/src/misc/mscoree/{axl,clr_identity,contexts369,fusion_ctx,identity,isolation,legacy_clr,regasm372,tokens}.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/assembly.c
+// (Copyright 2008 James Hawkins), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`MscorwksCoreState`), Wave W5 slot `0x80` dispatch band
+/// constants, `Win64Args`, `PROT_RW` COM vtable/header allocation with
+/// retired-VA quarantine, and idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_mscorwks_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const MSCORWKS_DLL: str = "mscorwks.dll"
+/// Forward target DLL for shared `mscoree.dll` exports.
+pub const MSCOREE_DLL: str = "mscoree.dll"
+/// Forward target DLL for shared `fusion.dll` exports.
+pub const FUSION_DLL: str = "fusion.dll"
+
+/// Built-in DLL names in this slice not yet listed in `port-runner`'s
+/// `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 1] = [
+    "mscorwks.dll"
+]
+
+/// Default synthetic dispatch base (Wave W5 slot `0x80`, exclusive 16 MiB band
+/// `[0xFFFF_4000_8000_0000, 0xFFFF_4000_8100_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_8100_0000u64
+/// Number of primary `mscorwks.dll` local `.FnPtr` exports (`0..30`).
+pub const EXPORT_COUNT: u64 = 30u64
+/// Number of `mscorwks.dll` `.Forward` exports (`43` `mscoree.dll` + `9` `fusion.dll`).
+pub const FORWARD_COUNT: u64 = 52u64
+/// Total `mscorwks.dll` entries registered by this slice (`30 + 52 = 82`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed-ordinal exports (`0`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Per-interface VA spacing (`256 * 16 = 0x1000` bytes).
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+/// Total COM vtable interfaces exposed by this package.
+pub const COM_VTABLE_IFACE_COUNT: u32 = 22u32
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+// COM vtable interface indices (`0..22`)
+pub const VT_EXECUTION_ENGINE: u32 = 0u32
+pub const VT_EE_MEMORY_MANAGER: u32 = 1u32
+pub const VT_STATE_MANAGER: u32 = 2u32
+pub const VT_STORE: u32 = 3u32
+pub const VT_ENUM_STORE_ASSEMBLY: u32 = 4u32
+pub const VT_ENUM_STORE_ASSEMBLY_FILE: u32 = 5u32
+pub const VT_APP_CONTEXT: u32 = 6u32
+pub const VT_CLASS_FACTORY: u32 = 7u32
+pub const VT_CLR_ASM_ID_MANAGER: u32 = 8u32
+pub const VT_CLR_ASM_REF_LIST: u32 = 9u32
+pub const VT_CLR_REF_ASM_ENUM: u32 = 10u32
+pub const VT_CLR_PROBING_ASM_ENUM: u32 = 11u32
+pub const VT_CLR_HOST_POLICY_MGR: u32 = 12u32
+pub const VT_IDENTITY_AUTHORITY: u32 = 13u32
+pub const VT_APPID_AUTHORITY: u32 = 14u32
+pub const VT_DEF_IDENTITY: u32 = 15u32
+pub const VT_REF_IDENTITY: u32 = 16u32
+pub const VT_ENUM_IDENTITY_ATTR: u32 = 17u32
+pub const VT_DEF_APPID: u32 = 18u32
+pub const VT_REF_APPID: u32 = 19u32
+pub const VT_ENUM_DEF_IDENTITY: u32 = 20u32
+pub const VT_ENUM_REF_IDENTITY: u32 = 21u32
+
+pub const VTABLE_SLOT_COUNTS: [u32; 22] = [
+    31u32, // 0: IExecutionEngine
+    14u32, // 1: IEEMemoryManager
+    7u32,  // 2: IStateManager
+    23u32, // 3: IStore
+    7u32,  // 4: IEnumSTORE_ASSEMBLY
+    7u32,  // 5: IEnumSTORE_ASSEMBLY_FILE
+    9u32,  // 6: IApplicationContext
+    5u32,  // 7: IClassFactory
+    10u32, // 8: ICLRAssemblyIdentityManager
+    5u32,  // 9: ICLRAssemblyReferenceList
+    4u32,  // 10: ICLRReferenceAssemblyEnum
+    4u32,  // 11: ICLRProbingAssemblyEnum
+    5u32,  // 12: ICLRHostBindingPolicyManager
+    23u32, // 13: IIdentityAuthority
+    19u32, // 14: IAppIdAuthority
+    7u32,  // 15: IDefinitionIdentity
+    7u32,  // 16: IReferenceIdentity
+    9u32,  // 17: IEnumIDENTITY_ATTRIBUTE
+    9u32,  // 18: IDefinitionAppId
+    8u32,  // 19: IReferenceAppId
+    7u32,  // 20: IEnumDefinitionIdentity
+    7u32,  // 21: IEnumReferenceIdentity
+]
+
+// Dense `u32` COM object owner kinds (zero top-byte tag constants).
+pub const KIND_EXECUTION_ENGINE: u32 = 1u32
+pub const KIND_STATE_MANAGER: u32 = 2u32
+pub const KIND_STORE: u32 = 3u32
+pub const KIND_ENUM_STORE_ASM: u32 = 4u32
+pub const KIND_ENUM_STORE_FILE: u32 = 5u32
+pub const KIND_APP_CONTEXT: u32 = 6u32
+pub const KIND_CLASS_FACTORY: u32 = 7u32
+pub const KIND_CLR_ASM_ID_MGR: u32 = 8u32
+pub const KIND_CLR_REF_LIST: u32 = 9u32
+pub const KIND_CLR_STRING_ENUM: u32 = 10u32
+pub const KIND_CLR_POLICY_MGR: u32 = 11u32
+pub const KIND_IDENTITY_AUTHORITY: u32 = 12u32
+pub const KIND_APPID_AUTHORITY: u32 = 13u32
+pub const KIND_IDENTITY: u32 = 14u32
+pub const KIND_ENUM_IDENTITY_ATTR: u32 = 15u32
+pub const KIND_APPID: u32 = 16u32
+pub const KIND_ENUM_IDENTITY_LIST: u32 = 17u32
+
+// ---------------------------------------------------------------------------
+// Public errors, stats, descriptors, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MscorwksCoreError {
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+/// Decoded COM vtable dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Return the synthetic thunk VA for interface `iface` vtable `slot`.
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic COM vtable thunk VA into `(iface, slot)`.
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+/// Map entry connecting any guest-visible view pointer VA to its owning COM object.
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub view: u32
+    pub id: u32
+    pub base: u64
+    pub size: u64
+    pub num_views: u32
+}
+
+/// Caller-owned runtime state for `win32_mscorwks_core` (slot `0x80`).
+/// Zero process globals, zero new TLS slots; call `.destroy()` on teardown.
+pub struct MscorwksCoreState {
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub vtbl_page_va: u64
+    pub vtbl_page_len: u64
+    pub vtbl_addrs: Vec<u64>
+    pub next_id: u32
+    pub com_map: Map<u64, ComEntry>
+    pub com_spans: Map<u64, u64>
+    pub retired_headers: Vec<u64>
+    /// Allocations served from local `st.heap` when host process-heap is `.Unavailable`.
+    pub local_heap_allocs: Map<u64, u64>
+    /// Allocations served from local `st.heap` when host `CoTaskMemAlloc` is `.Unavailable`.
+    pub local_cotask_allocs: Map<u64, u64>
+
+    // `contexts369` fallback 24-byte `Perf_Contexts` block (when host returns `.Unavailable`)
+    pub perf_block_va: u64
+    pub pending_contexts: i32
+
+    // `dfshim381` pinned `dfshim.dll` handle cache
+    pub dfshim: Option<PinnedDfshim>
+
+    // `engine558` singleton, TLS state, and private sync cookie table
+    pub ee_singleton_va: u64
+    pub ee_master_tls: Option<u32>
+    pub ee_fiber_fls: Option<u32>
+    pub ee_tls_callbacks: Vec<Option<EeTlsCallback>>
+    pub ee_tls_records: Map<u32, u64>
+    pub ee_tls_draining: Set<u32>
+    pub ee_cookies: EeCookieTable
+
+    // `zap573` private zapper handle table
+    pub zappers: ZapperTable
+
+    // `state381` live `IStateManager` handles (`id -> refcount`)
+    pub state_managers: Map<u32, u32>
+
+    // `store372` process-local component store and COM object tables
+    pub user_store: UserStoreData
+    pub stores: Map<u32, u32>
+    pub enum_store_asms: Map<u32, EnumStoreAsmObj>
+    pub enum_store_files: Map<u32, EnumStoreFileObj>
+
+    // `fusion_ctx` `IApplicationContext` COM objects
+    pub app_contexts: Map<u32, AppContextObj>
+
+    // `legacy_clr` `IClassFactory` objects & server lock counter
+    pub server_locks: u32
+    pub class_factories: Map<u32, ClassFactoryObj>
+
+    // `clr_identity` COM objects
+    pub clr_asm_mgrs: Map<u32, u32>
+    pub clr_ref_lists: Map<u32, ClrRefListObj>
+    pub clr_str_enums: Map<u32, ClrStringEnumObj>
+    pub clr_policy_mgrs: Map<u32, u32>
+
+    // `isolation` COM objects
+    pub identity_auths: Map<u32, u32>
+    pub appid_auths: Map<u32, u32>
+    pub identities: Map<u32, IsolationIdentityObj>
+    pub enum_id_attrs: Map<u32, EnumIdentityAttrObj>
+    pub appids: Map<u32, IsolationAppIdObj>
+    pub enum_id_lists: Map<u32, EnumIdentityListObj>
+}
+
+/// Allocate and initialize a fresh `MscorwksCoreState`.
+pub fn MscorwksCoreState.new() -> MscorwksCoreState needs { port_guest_mem.GuestMemSys } fails { MscorwksCoreError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    let cbs: Vec<Option<EeTlsCallback>> = []
+    for _ in 0u64..EE_TLS_SLOTS {
+        cbs.push(.None)
+    }
+    MscorwksCoreState {
+        destroyed: false
+        heap: move heap
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        next_id: 1u32
+        com_map: Map.new()
+        com_spans: Map.new()
+        retired_headers: []
+        local_heap_allocs: Map.new()
+        local_cotask_allocs: Map.new()
+        perf_block_va: 0u64
+        pending_contexts: 0i32
+        dfshim: .None
+        ee_singleton_va: 0u64
+        ee_master_tls: .None
+        ee_fiber_fls: .None
+        ee_tls_callbacks: move cbs
+        ee_tls_records: Map.new()
+        ee_tls_draining: Set.new()
+        ee_cookies: EeCookieTable.new()
+        zappers: ZapperTable.new()
+        state_managers: Map.new()
+        user_store: UserStoreData.new()
+        stores: Map.new()
+        enum_store_asms: Map.new()
+        enum_store_files: Map.new()
+        app_contexts: Map.new()
+        server_locks: 0u32
+        class_factories: Map.new()
+        clr_asm_mgrs: Map.new()
+        clr_ref_lists: Map.new()
+        clr_str_enums: Map.new()
+        clr_policy_mgrs: Map.new()
+        identity_auths: Map.new()
+        appid_auths: Map.new()
+        identities: Map.new()
+        enum_id_attrs: Map.new()
+        appids: Map.new()
+        enum_id_lists: Map.new()
+    }
+}
+
+/// Free-standing constructor matching the uniform leaf contract.
+pub fn new() -> MscorwksCoreState needs { port_guest_mem.GuestMemSys } fails { MscorwksCoreError } {
+    MscorwksCoreState.new()?
+}
+
+/// Return `true` iff `.destroy()` has already been called.
+pub fn MscorwksCoreState.is_destroyed(st: MscorwksCoreState) -> bool {
+    st.destroyed
+}
+
+/// Release owned `PROT_RW` vtable pages, `GuestHeap`, pinned `dfshim.dll`
+/// (via `MscorwksCoreHost`), zapper metadata dispensers, and all internal
+/// tables. Safe to call repeatedly.
+pub fn MscorwksCoreState.destroy_with_host(mut st: MscorwksCoreState) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if st.destroyed { return }
+    let pinned_dfshim = std.mem.take(mut st.dfshim)
+    if pinned_dfshim is .Some(p) {
+        if p.hmod != 0u64 && MscorwksCoreHost.has_loader() {
+            MscorwksCoreHost.loader_free_library(p.hmod)
+        }
+    }
+    let zapper_disps = st.zappers.drain_dispensers()
+    for i in 0u64..zapper_disps.len() {
+        let d = zapper_disps[i]
+        if d != 0u64 {
+            com_release(mut st, d)
+        }
+    }
+    release_all_app_contexts(mut st)
+    st.destroyed = true
+    st.com_map.clear()
+    st.com_spans.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.local_heap_allocs.clear()
+    st.local_cotask_allocs.clear()
+    st.perf_block_va = 0u64
+    st.pending_contexts = 0i32
+    st.ee_singleton_va = 0u64
+    st.ee_master_tls = .None
+    st.ee_fiber_fls = .None
+    st.ee_tls_callbacks.clear()
+    st.ee_tls_records.clear()
+    st.ee_tls_draining.clear()
+    st.ee_cookies.clear()
+    st.state_managers.clear()
+    st.user_store.clear()
+    st.stores.clear()
+    st.enum_store_asms.clear()
+    st.enum_store_files.clear()
+    st.app_contexts.clear()
+    st.server_locks = 0u32
+    st.class_factories.clear()
+    st.clr_asm_mgrs.clear()
+    st.clr_ref_lists.clear()
+    st.clr_str_enums.clear()
+    st.clr_policy_mgrs.clear()
+    st.identity_auths.clear()
+    st.appid_auths.clear()
+    st.identities.clear()
+    st.enum_id_attrs.clear()
+    st.appids.clear()
+    st.enum_id_lists.clear()
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Idempotent teardown using `MscorwksCoreHost.Unavailable`.
+pub fn MscorwksCoreState.destroy(mut st: MscorwksCoreState) needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksCoreHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable page & object header lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_obj_id(mut st: MscorwksCoreState) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+priv fn ensure_vtables(mut st: MscorwksCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+priv fn alloc_com_header(
+    mut st: MscorwksCoreState,
+    kind: u32,
+    id: u32,
+    views: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || views.len() == 0u64 { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let n = views.len()
+    let raw_size = n * 8u64
+    let size = if raw_size < 16u64 { 16u64 } else { raw_size }
+    let .Ok(base) = (try st.heap.alloc(0u32, size)) else { return .None }
+    for i in 0u64..n {
+        let iface = views[i].to_u64()
+        let vptr = st.vtbl_addrs[iface]
+        if (try port_guest_mem.wr_u64(base + i * 8u64, vptr)).is_err() {
+            let _ = (try st.heap.free(base)).is_ok()
+            return .None
+        }
+    }
+    for i in 0u64..n {
+        st.com_map.insert(
+            base + i * 8u64,
+            ComEntry { kind, view: i.to_u32(), id, base, size, num_views: n.to_u32() },
+        )
+    }
+    st.com_spans.insert(base, size)
+    .Some(base)
+}
+
+priv fn free_com_header(mut st: MscorwksCoreState, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..num_views.to_u64() {
+        let _ = st.com_map.remove(base + i * 8u64)
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, 0u64)).is_ok()
+    }
+    let _ = st.com_spans.remove(base)
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        let _ = (try st.heap.free(base)).is_ok()
+    }
+}
+
+priv fn lookup_com(st: MscorwksCoreState, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}
+
+priv fn overlaps_own_com_header(st: MscorwksCoreState, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    if st.vtbl_page_va != 0u64 && spans_overlap(addr, len, st.vtbl_page_va, st.vtbl_page_len) {
+        return true
+    }
+    let keys = st.com_spans.keys_view()
+    for i in 0u64..keys.len() {
+        let base = keys[i]
+        if st.com_spans.lookup(base) is .Some(sz) {
+            if spans_overlap(addr, len, base, sz) {
+                return true
+            }
+        }
+    }
+    false
+}

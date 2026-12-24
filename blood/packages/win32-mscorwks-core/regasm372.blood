@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/regasm372.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/assembly.c
+// (Copyright 2008 James Hawkins), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Workstation `EEDllRegisterServer` and `EEDllUnregisterServer`
+/// (`mscorwks.dll` direct entry points, skipping `mscoree.dll` shim binding).
+namespace win32_mscorwks_core
+
+priv const MAX_REGASM_CLASSES: u64 = 4096u64
+priv const MANAGED_CATEGORY_GUID: str = "{62C8FE65-4EBB-45e7-B440-6E39B2CDBF29}"
+priv const MANAGED_CATEGORY_DESC: str = ".NET Category"
+priv const INTEROP_NS: str = "System.Runtime.InteropServices"
+
+priv struct RegAsmClass {
+    clsid: str
+    class_name: str
+    prog_id: Option<str>
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn pe_headers_layout_eq(a: MdPeHeaders, b: MdPeHeaders) -> bool {
+    if a.size_of_headers != b.size_of_headers
+        || a.size_of_image != b.size_of_image
+        || a.cli_rva != b.cli_rva
+        || a.cli_size != b.cli_size
+        || a.sections.len() != b.sections.len()
+    {
+        return false
+    }
+    for i in 0u64..a.sections.len() {
+        if a.sections[i] != b.sections[i] { return false }
+    }
+    true
+}
+
+priv fn read_mapped_range(base: u64, image_size: u64, rva: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(end) = checked_add64(rva, len) else { return .Err(COR_E_BADIMAGEFORMAT) }
+    if end > image_size { return .Err(COR_E_BADIMAGEFORMAT) }
+    let .Some(addr) = checked_add64(base, rva) else { return .Err(COR_E_BADIMAGEFORMAT) }
+    if !readable(addr, len) { return .Err(COR_E_BADIMAGEFORMAT) }
+    let .Some(buf) = guest_read_vec(addr, len) else { return .Err(COR_E_BADIMAGEFORMAT) }
+    .Ok(move buf)
+}
+
+priv fn verify_clr_metadata(base: u64, image_size: u64, file: [u8]) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let pe = match md_parse_pe_headers(file, true) { .Ok(p) => move p, .Err(hr) => return .Err(hr) }
+    let soh = pe.size_of_headers.to_u64()
+    if soh < 64u64 || soh > 1048576u64 { return .Err(COR_E_BADIMAGEFORMAT) }
+    let hdr_bytes = match read_mapped_range(base, image_size, 0u64, soh) { .Ok(b) => move b, .Err(hr) => return .Err(hr) }
+    let mapped_pe = match md_parse_pe_headers(hdr_bytes.view_of(), true) { .Ok(p) => move p, .Err(hr) => return .Err(hr) }
+    if !pe_headers_layout_eq(mapped_pe, pe) || pe.size_of_image.to_u64() > image_size {
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    if md_rva_span_in_section(pe.sections.view_of(), pe.cli_rva, 72u64) is .Err(hr) { return .Err(hr) }
+    let cor_bytes = match read_mapped_range(base, image_size, pe.cli_rva.to_u64(), 72u64) { .Ok(b) => move b, .Err(hr) => return .Err(hr) }
+    let cor_foff = match md_file_offset_for_rva(file.len(), pe, pe.cli_rva, 72u64) { .Ok(o) => o, .Err(hr) => return .Err(hr) }
+    if !bytes_eq(cor_bytes.view_of(), file[cor_foff..(cor_foff + 72u64)]) {
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    let cor20 = match md_parse_cor20(cor_bytes.view_of(), pe.cli_size) { .Ok(c) => c, .Err(hr) => return .Err(hr) }
+    let md_len = cor20.metadata_size.to_u64()
+    if md_rva_span_in_section(pe.sections.view_of(), cor20.metadata_rva, md_len) is .Err(hr) { return .Err(hr) }
+    let md = match read_mapped_range(base, image_size, cor20.metadata_rva.to_u64(), md_len) { .Ok(b) => move b, .Err(hr) => return .Err(hr) }
+    let md_foff = match md_file_offset_for_rva(file.len(), pe, cor20.metadata_rva, md_len) { .Ok(o) => o, .Err(hr) => return .Err(hr) }
+    if !bytes_eq(md.view_of(), file[md_foff..(md_foff + md_len)]) {
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    .Ok(move md)
+}
+
+priv fn is_core_scope(md: MdParsed, rs: u32) -> Result<bool, i32> {
+    let tbl = (rs >> 24u32).to_u8()
+    let rid = (rs & 0x00FF_FFFFu32).to_u64()
+    if tbl != MD_TBL_ASSEMBLY_REF || rid == 0u64 { return .Ok(false) }
+    if rid > md.assembly_refs.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+    let name = match md_string(md, md.assembly_refs[rid - 1u64].name) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+    .Ok(
+        ascii_eq_ci(name, "mscorlib")
+            || ascii_eq_ci(name, "System.Runtime")
+            || ascii_eq_ci(name, "System.Runtime.InteropServices")
+            || ascii_eq_ci(name, "netstandard")
+            || ascii_eq_ci(name, "System.Private.CoreLib"),
+    )
+}
+
+priv fn type_ref_info(md: MdParsed, rid: u64) -> Result<(str, str, bool), i32> {
+    if rid == 0u64 || rid > md.type_refs.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+    let tr = md.type_refs[rid - 1u64]
+    let ns = match md_string(md, tr.ns) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+    let nm = match md_string(md, tr.name) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+    let core = match is_core_scope(md, tr.resolution_scope) { .Ok(b) => b, .Err(hr) => return .Err(hr) }
+    .Ok((move ns, move nm, core))
+}
+
+priv fn find_method_owner_td(md: MdParsed, method_rid: u64) -> Result<u64, i32> {
+    if method_rid == 0u64 || method_rid > md.method_defs.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+    let owner: u64 = 0u64
+    for i in 0u64..md.type_defs.len() {
+        if md.type_defs[i].method_list.to_u64() <= method_rid {
+            owner = i + 1u64
+        } else {
+            break
+        }
+    }
+    if owner == 0u64 { return .Err(COR_E_BADIMAGEFORMAT) }
+    .Ok(owner)
+}
+
+priv fn resolve_attr_type(md: MdParsed, ctor: u32) -> Result<(str, str, bool), i32> {
+    let tbl = (ctor >> 24u32).to_u8()
+    let rid = (ctor & 0x00FF_FFFFu32).to_u64()
+    if rid == 0u64 { return .Err(COR_E_BADIMAGEFORMAT) }
+    if tbl == MD_TBL_MEMBER_REF {
+        if rid > md.member_refs.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+        let mr = md.member_refs[rid - 1u64]
+        let mn = match md_string(md, mr.name) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        if mn != ".ctor" { return .Err(COR_E_BADIMAGEFORMAT) }
+        let ptbl = (mr.class >> 24u32).to_u8()
+        let prid = (mr.class & 0x00FF_FFFFu32).to_u64()
+        if ptbl == MD_TBL_TYPE_REF { return type_ref_info(md, prid) }
+        if ptbl == MD_TBL_TYPE_DEF {
+            if prid == 0u64 || prid > md.type_defs.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+            let td = md.type_defs[prid - 1u64]
+            let ns = match md_string(md, td.ns) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+            let nm = match md_string(md, td.name) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+            return .Ok((move ns, move nm, false))
+        }
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    if tbl == MD_TBL_METHOD_DEF {
+        if rid > md.method_defs.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+        let m = md.method_defs[rid - 1u64]
+        let mn = match md_string(md, m.name) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        if mn != ".ctor" { return .Err(COR_E_BADIMAGEFORMAT) }
+        let owner = match find_method_owner_td(md, rid) { .Ok(o) => o, .Err(hr) => return .Err(hr) }
+        let td = md.type_defs[owner - 1u64]
+        let ns = match md_string(md, td.ns) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        let nm = match md_string(md, td.name) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
+        return .Ok((move ns, move nm, false))
+    }
+    .Err(COR_E_BADIMAGEFORMAT)
+}
+
+priv fn td_method_range(md: MdParsed, td_idx: u64) -> Result<(u64, u64), i32> {
+    let total = md.method_defs.len()
+    let start = md.type_defs[td_idx].method_list.to_u64()
+    let end = if td_idx + 1u64 < md.type_defs.len() {
+        md.type_defs[td_idx + 1u64].method_list.to_u64()
+    } else {
+        total + 1u64
+    }
+    if start == 0u64 || start > end || end > total + 1u64 { return .Err(COR_E_BADIMAGEFORMAT) }
+    .Ok((start - 1u64, end - 1u64))
+}
+
+priv fn decode_ca_bool(blob: [u8]) -> Result<bool, i32> {
+    if blob.len() != 5u64 || blob[0u64] != 1u8 || blob[1u64] != 0u8 || blob[3u64] != 0u8 || blob[4u64] != 0u8 {
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    if blob[2u64] == 0u8 { return .Ok(false) }
+    if blob[2u64] == 1u8 { return .Ok(true) }
+    .Err(COR_E_BADIMAGEFORMAT)
+}
+
+priv fn decode_ca_ser_str(blob: [u8]) -> Result<Option<str>, i32> {
+    if blob.len() > 1032u64 || blob.len() < 5u64 || blob[0u64] != 1u8 || blob[1u64] != 0u8 {
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    let pos: u64 = 2u64
+    let val: Option<str> = .None
+    if blob[pos] == 0xFFu8 {
+        pos += 1u64
+    } else {
+        let .Some((len32, next)) = read_compressed_uint(blob, pos) else { return .Err(COR_E_BADIMAGEFORMAT) }
+        let .Some(end) = checked_add64(next, len32.to_u64()) else { return .Err(COR_E_BADIMAGEFORMAT) }
+        if end > blob.len() { return .Err(COR_E_BADIMAGEFORMAT) }
+        let .Ok(s) = try std.text.from_utf8_slice(blob[next..end]) else { return .Err(COR_E_BADIMAGEFORMAT) }
+        val = .Some(move s)
+        pos = end
+    }
+    if pos + 2u64 != blob.len() || blob[pos] != 0u8 || blob[pos + 1u64] != 0u8 {
+        return .Err(COR_E_BADIMAGEFORMAT)
+    }
+    .Ok(move val)
+}
+
+priv fn parse_hex_span(s: str, start: u64, end: u64) -> Option<u64> {
+    let acc: u64 = 0u64
+    for i in start..end {
+        let .Some(d) = hex_val(s.byte(i)) else { return .None }
+        acc = (acc << 4u64) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_guid_attr_text(raw: str) -> Result<str, i32> {
+    let t = raw.clone()
+    if t.len() >= 2u64 && t.byte(0u64) == 123u8 && t.byte(t.len() - 1u64) == 125u8 {
+        t = t[1u64..(t.len() - 1u64)].clone()
+    }
+    if t.len() != 36u64 || t.byte(8u64) != 45u8 || t.byte(13u64) != 45u8 || t.byte(18u64) != 45u8 || t.byte(23u64) != 45u8 {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(d1) = parse_hex_span(t, 0u64, 8u64) else { return .Err(E_INVALIDARG) }
+    let .Some(d2) = parse_hex_span(t, 9u64, 13u64) else { return .Err(E_INVALIDARG) }
+    let .Some(d3) = parse_hex_span(t, 14u64, 18u64) else { return .Err(E_INVALIDARG) }
+    let .Some(d4a) = parse_hex_span(t, 19u64, 23u64) else { return .Err(E_INVALIDARG) }
+    let .Some(d4b) = parse_hex_span(t, 24u64, 36u64) else { return .Err(E_INVALIDARG) }
+    if d1 == 0u64 && d2 == 0u64 && d3 == 0u64 && d4a == 0u64 && d4b == 0u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let out = "{"
+    out.push(format_u64_hex_padded(d1, 8u64, true))
+    out.push("-")
+    out.push(format_u64_hex_padded(d2, 4u64, true))
+    out.push("-")
+    out.push(format_u64_hex_padded(d3, 4u64, true))
+    out.push("-")
+    out.push(format_u64_hex_padded(d4a, 4u64, true))
+    out.push("-")
+    out.push(format_u64_hex_padded(d4b, 12u64, true))
+    out.push("}")
+    .Ok(move out)
+}
+
+priv fn has_bad_ident_char(s: str) -> bool {
+    if has_control_char(s) { return true }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 || b == 0u8 || b == 43u8 || b == 96u8 || b == 91u8 || b == 93u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn valid_reg_seg(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || has_control_char(s) { return false }
+    if win32_rt_base.utf16_code_unit_len(s) > 255u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 || b == 0u8 { return false }
+    }
+    true
+}
+
+priv fn is_reserved_hkcr(s: str) -> bool {
+    ascii_eq_ci(s, "CLSID")
+        || ascii_eq_ci(s, "Interface")
+        || ascii_eq_ci(s, "TypeLib")
+        || ascii_eq_ci(s, "AppID")
+        || ascii_eq_ci(s, "Record")
+        || ascii_eq_ci(s, "Component Categories")
+        || ascii_eq_ci(s, "Licenses")
+        || ascii_eq_ci(s, "DirectShow")
+        || ascii_eq_ci(s, "Media Type")
+        || ascii_eq_ci(s, "Installer")
+        || ascii_eq_ci(s, "Wow6432Node")
+        || s == "*"
+}
+
+/// `STDAPI EEDllRegisterServer(HMODULE)` (`unregister = false`) and
+/// `STDAPI EEDllUnregisterServer(HMODULE)` (`unregister = true`).
+pub fn op_ee_dll_register_server(hmod: u64, unregister: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if MscorwksCoreHost.regasm_run_override(hmod, unregister) is .Handled(hr) {
+        return hr
+    }
+    if hmod == 0u64 || (hmod & 3u64) != 0u64 { return E_HANDLE }
+    if !MscorwksCoreHost.has_loader() { return E_HANDLE }
+    if !MscorwksCoreHost.loader_is_module_live(hmod) { return E_HANDLE }
+    if MscorwksCoreHost.loader_is_builtin(hmod) { return COR_E_BADIMAGEFORMAT }
+    let .Some(image_size) = MscorwksCoreHost.loader_module_image_size(hmod) else { return E_HANDLE }
+    let .Some(win_path) = MscorwksCoreHost.loader_module_path(hmod) else { return E_HANDLE }
+    let .Some((exp_dev, exp_ino)) = MscorwksCoreHost.loader_mapped_identity(hmod) else { return COR_E_BADIMAGEFORMAT }
+    let pinned = match MscorwksCoreHost.pin_and_read_file(win_path, MD_MAX_IMAGE_BYTES) {
+        .Ok(p) => move p
+        .Err(_) => return COR_E_FILELOAD
+        .Unavailable => return E_NOTIMPL
+    }
+    if pinned.dev != exp_dev || pinned.ino != exp_ino { return COR_E_FILELOAD }
+    if pinned.bytes.is_empty() || pinned.bytes.len() > MD_MAX_IMAGE_BYTES { return COR_E_BADIMAGEFORMAT }
+    let md_bytes = match verify_clr_metadata(hmod, image_size, pinned.bytes.view_of()) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let md = match md_parse_tables(md_bytes.view_of()) { .Ok(m) => move m, .Err(hr) => return hr }
+    if md.has_files || md.has_exported_types { return COR_E_NOTSUPPORTED }
+    if md.modules.len() != 1u64 || md.assemblies.len() != 1u64 { return COR_E_BADIMAGEFORMAT }
+    let mvid = match md_guid(md, md.modules[0u64].mvid) { .Ok(g) => g, .Err(hr) => return hr }
+    let mvid_zero = true
+    for i in 0u64..16u64 {
+        if mvid[i] != 0u8 { mvid_zero = false }
+    }
+    if mvid_zero { return COR_E_BADIMAGEFORMAT }
+    let asm_row = md.assemblies[0u64]
+    let asm_name = match md_string(md, asm_row.name) { .Ok(s) => move s, .Err(hr) => return hr }
+    let asm_cult = match md_string(md, asm_row.culture) { .Ok(s) => move s, .Err(hr) => return hr }
+    if !md_valid_assembly_component(asm_name) || (!asm_cult.is_empty() && !md_valid_assembly_component(asm_cult)) {
+        return COR_E_BADIMAGEFORMAT
+    }
+    if md.version_string.is_empty() || md.version_string.len() > 64u64 || !is_ascii_str(md.version_string) || !md_parse_runtime_version(md.version_string) {
+        return COR_E_BADIMAGEFORMAT
+    }
+    let asm_ver = format_asm_version(asm_row.version)
+    let cult_txt = if asm_cult.is_empty() { "neutral" } else { asm_cult.clone() }
+    let pkt_txt = if asm_row.public_key == 0u32 {
+        "null"
+    } else {
+        let kb = match md_blob(md, asm_row.public_key) { .Ok(b) => move b, .Err(hr) => return hr }
+        let tok = match strong_name_public_key_token(kb.view_of()) { .Ok(t) => t, .Err(hr) => return hr }
+        format_hex_lower(tok)
+    }
+    let asm_full = asm_name.clone()
+    asm_full.push(", Version=")
+    asm_full.push(asm_ver)
+    asm_full.push(", Culture=")
+    asm_full.push(cult_txt)
+    asm_full.push(", PublicKeyToken=")
+    asm_full.push(pkt_txt)
+
+    for td_i in 0u64..md.type_defs.len() {
+        if td_method_range(md, td_i) is .Err(hr) { return hr }
+    }
+
+    let asm_tok = (MD_TBL_ASSEMBLY.to_u32() << 24u32) | 1u32
+    let asm_vis_set = false
+    let asm_vis = true
+    for i in 0u64..md.custom_attrs.len() {
+        let ca = md.custom_attrs[i]
+        if ca.parent != asm_tok { continue }
+        let (ans, anm, core) = match resolve_attr_type(md, ca.ctor) { .Ok(v) => move v, .Err(hr) => return hr }
+        if ans == INTEROP_NS {
+            if anm == "PrimaryInteropAssemblyAttribute" || anm == "ImportedFromTypeLibAttribute" {
+                return COR_E_NOTSUPPORTED
+            }
+            if anm == "ComVisibleAttribute" && core {
+                if asm_vis_set { return COR_E_BADIMAGEFORMAT }
+                let vb = match md_blob(md, ca.value) { .Ok(b) => move b, .Err(hr) => return hr }
+                asm_vis = match decode_ca_bool(vb.view_of()) { .Ok(b) => b, .Err(hr) => return hr }
+                asm_vis_set = true
+            }
+        }
+    }
+
+    let classes: Vec<RegAsmClass> = []
+    let seen_clsids: Set<str> = Set.new()
+    let seen_progids: Set<str> = Set.new()
+
+    for td_i in 0u64..md.type_defs.len() {
+        let td = md.type_defs[td_i]
+        let td_tok = (MD_TBL_TYPE_DEF.to_u32() << 24u32) | (td_i + 1u64).to_u32()
+        let name = match md_string(md, td.name) { .Ok(s) => move s, .Err(hr) => return hr }
+        let ns = match md_string(md, td.ns) { .Ok(s) => move s, .Err(hr) => return hr }
+        if td_i == 0u64 && name == "<Module>" && ns.is_empty() { continue }
+        let vis = td.flags & 0x7u32
+        let is_top_pub = vis == 1u32
+        let is_nested_pub = vis == 2u32
+        if !is_top_pub && !is_nested_pub { continue }
+        if (td.flags & 0x20u32) != 0u32 || (td.flags & 0x80u32) != 0u32 || md.generic_param_owners.contains(td_tok) {
+            continue
+        }
+        let tv_set = false
+        let tv = asm_vis
+        let exp_guid: Option<str> = .None
+        let exp_pid_set = false
+        let exp_pid: Option<str> = .None
+        let has_com_import = (td.flags & 0x1000u32) != 0u32
+        for i in 0u64..md.custom_attrs.len() {
+            let ca = md.custom_attrs[i]
+            if ca.parent != td_tok { continue }
+            let (ans, anm, core) = match resolve_attr_type(md, ca.ctor) { .Ok(v) => move v, .Err(hr) => return hr }
+            if ans != INTEROP_NS { continue }
+            if anm == "ComVisibleAttribute" && core {
+                if tv_set { return COR_E_BADIMAGEFORMAT }
+                let vb = match md_blob(md, ca.value) { .Ok(b) => move b, .Err(hr) => return hr }
+                tv = match decode_ca_bool(vb.view_of()) { .Ok(b) => b, .Err(hr) => return hr }
+                tv_set = true
+            } else if anm == "GuidAttribute" && core {
+                if exp_guid.is_some() { return COR_E_BADIMAGEFORMAT }
+                let vb = match md_blob(md, ca.value) { .Ok(b) => move b, .Err(hr) => return hr }
+                let raw_g = match decode_ca_ser_str(vb.view_of()) { .Ok(.Some(s)) => move s, .Ok(.None) => return E_INVALIDARG, .Err(hr) => return hr }
+                let fmt_g = match parse_guid_attr_text(raw_g) { .Ok(s) => move s, .Err(hr) => return hr }
+                exp_guid = .Some(move fmt_g)
+            } else if anm == "ProgIdAttribute" && core {
+                if exp_pid_set { return COR_E_BADIMAGEFORMAT }
+                let vb = match md_blob(md, ca.value) { .Ok(b) => move b, .Err(hr) => return hr }
+                let raw_p = match decode_ca_ser_str(vb.view_of()) { .Ok(o) => move o, .Err(hr) => return hr }
+                exp_pid_set = true
+                if raw_p is .Some(ps) {
+                    if !ps.is_empty() { exp_pid = .Some(move ps) }
+                }
+            } else if anm == "ComImportAttribute" {
+                has_com_import = true
+            }
+        }
+        if !tv { continue }
+
+        // Classify base type: 0 = other, 1 = System.Object, 2 = ValueType/Enum, 3 = Delegate
+        let base_kind: u32 = 0u32
+        if td.extends != 0u32 && (td.extends >> 24u32).to_u8() == MD_TBL_TYPE_REF {
+            let brid = (td.extends & 0x00FF_FFFFu32).to_u64()
+            if brid != 0u64 {
+                let (bns, bnm, bcore) = match type_ref_info(md, brid) { .Ok(v) => move v, .Err(hr) => return hr }
+                if bcore && bns == "System" {
+                    if bnm == "Object" { base_kind = 1u32 }
+                    else if bnm == "ValueType" || bnm == "Enum" { base_kind = 2u32 }
+                    else if bnm == "Delegate" || bnm == "MulticastDelegate" { base_kind = 3u32 }
+                }
+            }
+        }
+        if base_kind == 3u32 { continue }
+        if base_kind == 2u32 { return COR_E_NOTSUPPORTED }
+
+        let (m_start, m_end) = match td_method_range(md, td_i) { .Ok(r) => r, .Err(hr) => return hr }
+        let has_ctor = for mid in m_start..m_end {
+            let m = md.method_defs[mid]
+            if (m.flags & 0x0007u16) != 0x0006u16 || (m.flags & 0x0010u16) != 0u16 || (m.flags & 0x1800u16) != 0x1800u16 {
+                continue
+            }
+            let mn = match md_string(md, m.name) { .Ok(s) => move s, .Err(hr) => return hr }
+            if mn != ".ctor" { continue }
+            let sb = match md_blob(md, m.signature) { .Ok(b) => move b, .Err(hr) => return hr }
+            if sb.len() == 3u64 && sb[0u64] == 0x20u8 && sb[1u64] == 0x00u8 && sb[2u64] == 0x01u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_ctor { continue }
+        if is_nested_pub || has_com_import || base_kind != 1u32 { return COR_E_NOTSUPPORTED }
+
+        for mid in m_start..m_end {
+            let m_tok = (MD_TBL_METHOD_DEF.to_u32() << 24u32) | (mid + 1u64).to_u32()
+            for i in 0u64..md.custom_attrs.len() {
+                let ca = md.custom_attrs[i]
+                if ca.parent != m_tok { continue }
+                let (ans, anm, _) = match resolve_attr_type(md, ca.ctor) { .Ok(v) => move v, .Err(hr) => return hr }
+                if ans == INTEROP_NS && (anm == "ComRegisterFunctionAttribute" || anm == "ComUnregisterFunctionAttribute") {
+                    return COR_E_NOTSUPPORTED
+                }
+            }
+        }
+
+        let .Some(clsid) = exp_guid else { return COR_E_NOTSUPPORTED }
+        if name.is_empty() || has_bad_ident_char(name) || has_bad_ident_char(ns) { return E_INVALIDARG }
+        let class_name = if ns.is_empty() {
+            name.clone()
+        } else {
+            let cn = ns.clone()
+            cn.push(".")
+            cn.push(name)
+            cn
+        }
+        let prog_id: Option<str> = if exp_pid_set { move exp_pid } else { .Some(class_name.clone()) }
+        if prog_id is .Some(pv) {
+            if !valid_reg_seg(pv) || is_reserved_hkcr(pv) { return E_INVALIDARG }
+            if !seen_progids.insert(ascii_lower(pv)) { return COR_E_INVALIDOPERATION }
+        }
+        if !seen_clsids.insert(ascii_lower(clsid)) { return COR_E_INVALIDOPERATION }
+        if classes.len() >= MAX_REGASM_CLASSES { return E_OUTOFMEMORY }
+        classes.push(RegAsmClass { clsid: move clsid, class_name: move class_name, prog_id: move prog_id })
+    }
+
+    let .Some(digest) = MscorwksCoreHost.sha256_digest(md_bytes.view_of()) else { return E_NOTIMPL }
+    if classes.is_empty() { return S_OK }
+
+    let keys: Vec<HostRegKeySpec> = []
+    for i in 0u64..classes.len() {
+        let .Some(c) = classes.get_view(i) else { continue }
+        let clsid_k = "CLSID\\"
+        clsid_k.push(c.clsid)
+        let srv_k = clsid_k.clone()
+        srv_k.push("\\InprocServer32")
+        let ver_k = srv_k.clone()
+        ver_k.push("\\")
+        ver_k.push(asm_ver)
+        let cat_k = clsid_k.clone()
+        cat_k.push("\\Implemented Categories")
+        let cat_m = cat_k.clone()
+        cat_m.push("\\")
+        cat_m.push(MANAGED_CATEGORY_GUID)
+
+        keys.push(HostRegKeySpec {
+            path: move ver_k
+            value_names: ["Class", "Assembly", "RuntimeVersion"]
+            value_data: [c.class_name.clone(), asm_full.clone(), md.version_string.clone()]
+        })
+        keys.push(HostRegKeySpec {
+            path: move srv_k
+            value_names: ["Class", "Assembly", "RuntimeVersion", "", "ThreadingModel"]
+            value_data: [c.class_name.clone(), asm_full.clone(), md.version_string.clone(), "mscoree.dll", "Both"]
+        })
+        keys.push(HostRegKeySpec { path: move cat_m, value_names: [], value_data: [] })
+        keys.push(HostRegKeySpec { path: move cat_k, value_names: [], value_data: [] })
+        if c.prog_id is .Some(p) {
+            let p_clsid = p.clone()
+            p_clsid.push("\\CLSID")
+            let c_pid = clsid_k.clone()
+            c_pid.push("\\ProgId")
+            keys.push(HostRegKeySpec { path: p.clone(), value_names: [""], value_data: [c.class_name.clone()] })
+            keys.push(HostRegKeySpec { path: move p_clsid, value_names: [""], value_data: [c.clsid.clone()] })
+            keys.push(HostRegKeySpec { path: move c_pid, value_names: [""], value_data: [p.clone()] })
+        }
+        keys.push(HostRegKeySpec { path: move clsid_k, value_names: [""], value_data: [c.class_name.clone()] })
+    }
+    let cat_path = "Component Categories\\"
+    cat_path.push(MANAGED_CATEGORY_GUID)
+    let category = HostRegKeySpec { path: move cat_path, value_names: ["0"], value_data: [MANAGED_CATEGORY_DESC.clone()] }
+    let owner = HostRegAsmOwner { dev: exp_dev, ino: exp_ino, mvid, digest_sha256: digest }
+    match MscorwksCoreHost.reg_apply_com_classes(owner, keys.view_of(), category, unregister) {
+        .Handled(code) => {
+            if code == ERROR_SUCCESS { S_OK }
+            else if code == ERROR_ALREADY_EXISTS {
+                if unregister { E_ACCESSDENIED } else { COR_E_INVALIDOPERATION }
+            } else {
+                hresult_from_win32(code)
+            }
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}

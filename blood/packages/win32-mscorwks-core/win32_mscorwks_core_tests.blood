@@ -1,0 +1,1053 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_mscorwks_core` (slot 0x80):
+// shared scratch allocator, mock host layer, synthetic PE32+/BSJB builder,
+// ABI/registration contract, lifecycle, `fusion_ctx`, `isolation`,
+// `isolation_app`, and `clr_identity`.
+// Copyright 2008 James Hawkins and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+namespace win32_mscorwks_core
+
+@derive(Copy)
+priv struct TestScratch {
+    pub base: u64
+    pub len: u64
+    pub pos: u64
+}
+
+priv fn ts_new(pages: u64) -> TestScratch needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = pages * eff
+    let base = (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert base != 0u64
+    let _ = (try port_guest_mem.zero(base, len)).is_ok()
+    TestScratch { base, len, pos: 0u64 }
+}
+
+priv fn ts_free(mut s: TestScratch) needs { port_guest_mem.GuestMemSys } {
+    if s.base != 0u64 {
+        let _ = (try port_guest_mem.vm_free(s.base, s.len)).is_ok()
+        s.base = 0u64
+    }
+}
+
+priv fn ts_alloc(mut s: TestScratch, n: u64, align: u64) -> u64 {
+    let a = if align < 1u64 { 1u64 } else { align }
+    let off = (try port_bytes.align_up_u64(s.pos, a)).ok() ?? s.pos
+    let end = off + if n == 0u64 { 1u64 } else { n }
+    assert end <= s.len
+    s.pos = end
+    s.base + off
+}
+
+priv fn ts_alloc_unaligned(mut s: TestScratch, n: u64) -> u64 {
+    let p = ts_alloc(mut s, n + 1u64, 8u64)
+    p + 1u64
+}
+
+priv fn ts_wstr(mut s: TestScratch, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    let p = ts_alloc(mut s, enc.len(), 2u64)
+    assert guest_write_slice(p, enc.view_of())
+    p
+}
+
+priv fn ts_bytes(mut s: TestScratch, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = ts_alloc(mut s, data.len(), 1u64)
+    if !data.is_empty() {
+        assert guest_write_slice(p, data)
+    }
+    p
+}
+
+priv fn ts_guid(mut s: TestScratch, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = ts_alloc(mut s, 16u64, 1u64)
+    assert write_guid(p, g)
+    p
+}
+
+priv fn ts_stack(mut s: TestScratch, extras: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let total = 0x20u64 + extras.len() * 8u64 + 8u64
+    let rsp = ts_alloc(mut s, total, 16u64)
+    for i in 0u64..extras.len() {
+        assert guest_wr_u64(rsp + 0x20u64 + i * 8u64, extras[i])
+    }
+    rsp
+}
+
+priv fn ts_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_guest_wide_buffer(va, 4096u64)
+}
+
+priv fn ts_call(mut st: MscorwksCoreState, obj: u64, slot: u32, args: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    com_call_raw(mut st, obj, slot, args) ?? 0xDEAD_BEEFu64
+}
+
+priv fn ts_call_hr(mut st: MscorwksCoreState, obj: u64, slot: u32, args: [u64]) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    (ts_call(mut st, obj, slot, args) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv struct MockState {
+    pub last_err: u32
+    pub shadow_heap: bool
+    pub tid: u32
+    pub next_tls: u32
+    pub tls_vals: Map<u32, u64>
+    pub next_fls: u32
+    pub fls_vals: Map<u32, u64>
+    pub tls_cb_calls: u64
+    pub notified_cookies: u64
+    pub proc_heap_handle: u64
+    pub next_heap: u64
+    pub live_heaps: Set<u64>
+    pub free_lib_calls: u64
+    pub has_loader: bool
+    pub mod_base: u64
+    pub mod_size: u64
+    pub mod_path: str
+    pub mod_dev: u64
+    pub mod_ino: u64
+    pub mod_builtin: bool
+    pub files: Map<str, Vec<u8>>
+    pub local_app_data: str
+    pub windows_dir: str
+    pub system_dir: str
+    pub env: Map<str, str>
+    pub reg_commits: u64
+    pub regasm_calls: u64
+    pub regasm_last_remove: bool
+    pub regasm_last_key_count: u64
+    pub regasm_status: u32
+    pub regasm_override: Option<i32>
+    pub shared_perf: u64
+    pub err_info_set_calls: u64
+    pub last_err_desc: str
+    pub last_err_help: str
+    pub last_err_ctx: u32
+    pub fake_err_obj: u64
+    pub fake_disp_obj: u64
+    pub fake_cor_host: u64
+    pub fake_clr_host: u64
+    pub fake_asm_name: u64
+    pub last_asm_name_disp: str
+    pub copied_files: Vec<str>
+    pub cert_cn: str
+    pub guest_addref_calls: u64
+    pub guest_release_calls: u64
+    pub guest_com_obj: u64
+    pub guest_com_vtbl: u64
+    pub guest_asm_obj: u64
+    pub guest_asm_codebase: str
+    pub guest_asm_manifest: str
+    pub guest_name_obj: u64
+    pub guest_name_simple: str
+    pub guest_name_pkt: [u8; 8]
+    pub guest_name_strong: bool
+    pub guest_name_ver_hi: u32
+    pub guest_name_ver_lo: u32
+    pub guest_name_clone: u64
+    pub dfshim_hmod: u64
+    pub dfshim_state_fn: u64
+    pub dfshim_store_fn: u64
+    pub dfshim_calls: u64
+    pub sha1_byte: u8
+    pub sha256_byte: u8
+    pub enable_hashes: bool
+    pub enable_random: bool
+    pub reg_values: Map<str, HostRegValue>
+    pub reg_subkeys: Map<str, Vec<str>>
+    pub existing_paths: Set<str>
+}
+
+priv fn mock_new() -> MockState {
+    MockState {
+        last_err: 0u32
+        shadow_heap: false
+        tid: 42u32
+        next_tls: 10u32
+        tls_vals: Map.new()
+        next_fls: 20u32
+        fls_vals: Map.new()
+        tls_cb_calls: 0u64
+        notified_cookies: 0u64
+        proc_heap_handle: 0x0000_1111_0000u64
+        next_heap: 0x0000_2222_0000u64
+        live_heaps: Set.new()
+        free_lib_calls: 0u64
+        has_loader: false
+        mod_base: 0u64
+        mod_size: 0u64
+        mod_path: ""
+        mod_dev: 0u64
+        mod_ino: 0u64
+        mod_builtin: false
+        files: Map.new()
+        local_app_data: "C:\\Users\\Test\\AppData\\Local"
+        windows_dir: "C:\\Windows"
+        system_dir: "C:\\Windows\\System32"
+        env: Map.new()
+        reg_commits: 0u64
+        regasm_calls: 0u64
+        regasm_last_remove: false
+        regasm_last_key_count: 0u64
+        regasm_status: 0u32
+        regasm_override: .None
+        shared_perf: 0u64
+        err_info_set_calls: 0u64
+        last_err_desc: ""
+        last_err_help: ""
+        last_err_ctx: 0u32
+        fake_err_obj: 0u64
+        fake_disp_obj: 0u64
+        fake_cor_host: 0x0000_C020_0000u64
+        fake_clr_host: 0x0000_C120_0000u64
+        fake_asm_name: 0u64
+        last_asm_name_disp: ""
+        copied_files: []
+        cert_cn: "CN=Test Publisher"
+        guest_addref_calls: 0u64
+        guest_release_calls: 0u64
+        guest_com_obj: 0u64
+        guest_com_vtbl: 0u64
+        guest_asm_obj: 0u64
+        guest_asm_codebase: ""
+        guest_asm_manifest: ""
+        guest_name_obj: 0u64
+        guest_name_simple: ""
+        guest_name_pkt: [0u8; 8]
+        guest_name_strong: false
+        guest_name_ver_hi: 0x0001_0000u32
+        guest_name_ver_lo: 0x0000_0000u32
+        guest_name_clone: 0u64
+        dfshim_hmod: 0u64
+        dfshim_state_fn: 0u64
+        dfshim_store_fn: 0u64
+        dfshim_calls: 0u64
+        sha1_byte: 0x10u8
+        sha256_byte: 0xA5u8
+        enable_hashes: true
+        enable_random: true
+        reg_values: Map.new()
+        reg_subkeys: Map.new()
+        existing_paths: Set.new()
+    }
+}
+
+priv const MOCK_FN_ADDREF: u64 = 0x0000_7000_0001u64
+priv const MOCK_FN_RELEASE: u64 = 0x0000_7000_0002u64
+priv const MOCK_FN_TLS_CB: u64 = 0x0000_7000_0003u64
+priv const MOCK_FN_ERR_QI: u64 = 0x0000_7000_0010u64
+priv const MOCK_FN_ERR_DESC: u64 = 0x0000_7000_0015u64
+priv const MOCK_FN_ERR_HELP: u64 = 0x0000_7000_0016u64
+priv const MOCK_FN_ERR_CTX: u64 = 0x0000_7000_0017u64
+priv const MOCK_FN_ASM_DEF: u64 = 0x0000_7000_0023u64
+priv const MOCK_FN_ASM_NEXT_MOD: u64 = 0x0000_7000_0025u64
+priv const MOCK_FN_ASM_MAN: u64 = 0x0000_7000_0027u64
+priv const MOCK_FN_ASM_LOC: u64 = 0x0000_7000_0029u64
+priv const MOCK_FN_NAME_GETPROP: u64 = 0x0000_7000_0034u64
+priv const MOCK_FN_NAME_GETNAME: u64 = 0x0000_7000_0038u64
+priv const MOCK_FN_NAME_GETVER: u64 = 0x0000_7000_0039u64
+priv const MOCK_FN_NAME_CLONE: u64 = 0x0000_7000_003Bu64
+priv const MOCK_FN_DISP_SET_OPT: u64 = 0x0000_7000_0040u64
+priv const MOCK_FN_DFSHIM_STATE: u64 = 0x0000_7000_0050u64
+priv const MOCK_FN_DFSHIM_STORE: u64 = 0x0000_7000_0051u64
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): MscorwksCoreHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move sh)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn shadow_heap_on() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.shadow_heap } }
+    fn set_last_error(code: u32) { std.sync.Shared.with_mutex(sh) { mut m => { m.last_err = code } } }
+    fn last_error() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.last_err } }
+    fn alloc_process_heap(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn free_process_heap(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+
+    fn is_callable(fn_va: u64) -> bool { fn_va >= 0x0000_7000_0000u64 && fn_va < 0x0000_7000_1000u64 }
+    fn is_validated_guest_callback(fn_va: u64) -> bool { fn_va >= 0x0000_7000_0000u64 && fn_va < 0x0000_7000_1000u64 }
+    fn callback_generation(fn_va: u64) -> Option<u64> {
+        if fn_va >= 0x0000_7000_0000u64 && fn_va < 0x0000_7000_1000u64 { .Some(1u64) } else { .None }
+    }
+    fn has_guest_dispatcher() -> bool { true }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == MOCK_FN_ADDREF {
+            std.sync.Shared.with_mutex(sh) { mut m => { m.guest_addref_calls += 1u64 } }
+            return .Some(2u64)
+        }
+        if fn_va == MOCK_FN_RELEASE {
+            std.sync.Shared.with_mutex(sh) { mut m => { m.guest_release_calls += 1u64 } }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_TLS_CB {
+            std.sync.Shared.with_mutex(sh) { mut m => { m.tls_cb_calls += 1u64 } }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_ERR_QI && args.len() >= 3u64 {
+            let _ = guest_wr_u64(args[2u64], args[0u64])
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_ERR_DESC && args.len() >= 2u64 {
+            let s = read_guest_wide_buffer(args[1u64], 1024u64)
+            std.sync.Shared.with_mutex(sh) { mut m => { m.last_err_desc = move s } }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_ERR_HELP && args.len() >= 2u64 {
+            let s = read_guest_wide_buffer(args[1u64], 256u64)
+            std.sync.Shared.with_mutex(sh) { mut m => { m.last_err_help = move s } }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_ERR_CTX && args.len() >= 2u64 {
+            std.sync.Shared.with_mutex(sh) { mut m => { m.last_err_ctx = (args[1u64] & 0xFFFF_FFFFu64).to_u32() } }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_ASM_LOC { return .Some(0u64) }
+        if fn_va == MOCK_FN_ASM_DEF && args.len() >= 2u64 {
+            let no = std.sync.Shared.with_mutex(sh) { mut m => m.guest_name_obj }
+            let _ = guest_wr_u64(args[1u64], no)
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_ASM_NEXT_MOD { return .Some(hr_to_rax(E_NO_MORE_ITEMS)) }
+        if fn_va == MOCK_FN_ASM_MAN && args.len() >= 3u64 {
+            let mp = std.sync.Shared.with_mutex(sh) { mut m => m.guest_asm_manifest.clone() }
+            let raw = win32_rt_base.utf8_to_utf16le_z(mp)
+            let _ = guest_write_slice(args[1u64], raw.view_of())
+            let _ = guest_wr_u32(args[2u64], (raw.len() / 2u64).to_u32())
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_NAME_GETPROP && args.len() >= 4u64 {
+            let prop_id = args[1u64]
+            if prop_id == 13u64 {
+                let cb = std.sync.Shared.with_mutex(sh) { mut m => m.guest_asm_codebase.clone() }
+                let raw = win32_rt_base.utf8_to_utf16le_z(cb)
+                let _ = guest_write_slice(args[2u64], raw.view_of())
+                let _ = guest_wr_u32(args[3u64], raw.len().to_u32())
+                return .Some(0u64)
+            }
+            if prop_id == 1u64 {
+                let (strong, pkt) = std.sync.Shared.with_mutex(sh) { mut m => (m.guest_name_strong, m.guest_name_pkt) }
+                if !strong { return .Some(hr_to_rax(S_FALSE)) }
+                let _ = guest_write_slice(args[2u64], pkt)
+                let _ = guest_wr_u32(args[3u64], 8u32)
+                return .Some(0u64)
+            }
+            if prop_id == 8u64 {
+                let raw = win32_rt_base.utf8_to_utf16le_z("")
+                let _ = guest_write_slice(args[2u64], raw.view_of())
+                let _ = guest_wr_u32(args[3u64], raw.len().to_u32())
+                return .Some(0u64)
+            }
+            return .Some(hr_to_rax(S_FALSE))
+        }
+        if fn_va == MOCK_FN_NAME_GETNAME && args.len() >= 3u64 {
+            let nm = std.sync.Shared.with_mutex(sh) { mut m => m.guest_name_simple.clone() }
+            let raw = win32_rt_base.utf8_to_utf16le_z(nm)
+            let _ = guest_write_slice(args[2u64], raw.view_of())
+            let _ = guest_wr_u32(args[1u64], (raw.len() / 2u64).to_u32())
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_NAME_GETVER && args.len() >= 3u64 {
+            let (hi, lo) = std.sync.Shared.with_mutex(sh) { mut m => (m.guest_name_ver_hi, m.guest_name_ver_lo) }
+            let _ = guest_wr_u32(args[1u64], hi)
+            let _ = guest_wr_u32(args[2u64], lo)
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_NAME_CLONE && args.len() >= 2u64 {
+            let cl = std.sync.Shared.with_mutex(sh) { mut m => m.guest_name_clone }
+            let _ = guest_wr_u64(args[1u64], cl)
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_DISP_SET_OPT { return .Some(0u64) }
+        if fn_va == MOCK_FN_DFSHIM_STATE || fn_va == MOCK_FN_DFSHIM_STORE {
+            std.sync.Shared.with_mutex(sh) { mut m => { m.dfshim_calls += 1u64 } }
+            if args.len() >= 4u64 && args[3u64] != 0u64 {
+                let _ = guest_wr_u64(args[3u64], 0x0000_DF50_0000u64)
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn virtual_alloc_from_app(_a: u64, size: u64, _t: u32, _p: u32) -> HostPtrResult {
+        let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, if size == 0u64 { 4096u64 } else { size }, port_guest_mem.PROT_RW, false)) else {
+            return .Handled(0u64)
+        }
+        .Handled(va)
+    }
+    fn virtual_free(addr: u64, _s: u64, _t: u32) -> HostBoolResult {
+        let _ = (try port_guest_mem.vm_free(addr, 4096u64)).is_ok()
+        .Handled(true)
+    }
+    fn virtual_query(_a: u64, _b: u64, _l: u64) -> HostU64Result { .Handled(48u64) }
+    fn virtual_protect(_a: u64, _s: u64, _np: u32, op: u64) -> HostBoolResult {
+        if op != 0u64 { let _ = guest_wr_u32(op, 0x04u32) }
+        .Handled(true)
+    }
+    fn get_process_heap() -> HostPtrResult {
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => m.proc_heap_handle })
+    }
+    fn heap_create(_o: u32, _i: u64, _ms: u64) -> HostPtrResult {
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => {
+            let h = m.next_heap
+            m.next_heap += 0x100u64
+            let _ = m.live_heaps.insert(h)
+            h
+        } })
+    }
+    fn heap_destroy(h: u64) -> HostBoolResult {
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => m.live_heaps.remove(h) })
+    }
+    fn heap_alloc(_h: u64, _f: u32, _b: u64) -> HostPtrResult { .Handled(0x0000_5555_0000u64) }
+    fn heap_free(_h: u64, _f: u32, _mem: u64) -> HostBoolResult { .Handled(true) }
+    fn heap_validate(_h: u64, _f: u32, _mem: u64) -> HostBoolResult { .Handled(true) }
+    fn heap_is_live(h: u64) -> HostBoolResult {
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => m.live_heaps.contains(h) })
+    }
+    fn get_process_executable_heap() -> HostPtrResult { .Handled(0u64) }
+
+    fn current_thread_id() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.tid } }
+    fn is_thread_a_fiber() -> bool { false }
+    fn runtime_started() -> bool { true }
+    fn tls_alloc_runtime() -> Option<u32> {
+        .Some(std.sync.Shared.with_mutex(sh) { mut m => {
+            let idx = m.next_tls
+            m.next_tls += 1u32
+            idx
+        } })
+    }
+    fn tls_get(index: u32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.tls_vals.lookup(index) ?? 0u64 }
+    }
+    fn tls_set(index: u32, val: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.tls_vals.insert(index, val) } }
+        true
+    }
+    fn fls_alloc_runtime() -> Option<u32> {
+        .Some(std.sync.Shared.with_mutex(sh) { mut m => {
+            let idx = m.next_fls
+            m.next_fls += 1u32
+            idx
+        } })
+    }
+    fn fls_get(index: u32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.fls_vals.lookup(index) ?? 0u64 }
+    }
+    fn fls_set(index: u32, val: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.fls_vals.insert(index, val) } }
+        true
+    }
+    fn wait_for_single_object(_h: u64, _ms: u32) -> HostU32Result { .Handled(WAIT_OBJECT_0) }
+    fn sleep_ex(_ms: u32, _al: bool) -> HostU32Result { .Handled(0u32) }
+    fn wait_cookie(_c: u64, _ms: u32, _al: bool) -> HostWaitResult { .Timeout }
+    fn notify_cookie(_c: u64, _cnt: u32) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.notified_cookies += 1u64 } }
+    }
+    fn random_u8_15() -> Option<[u8; 15]> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !m.enable_random { .None } else {
+                .Some([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+            }
+        } }
+    }
+
+    fn get_env(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.env.get_view(ascii_lower(name)).map { move v => v.to_owned() } }
+    }
+    fn reg_query_value(hive: u32, sub: str, val: str) -> HostRegQueryResult {
+        let k = str_from_u32(hive)
+        k.push("|")
+        k.push(ascii_lower(sub))
+        k.push("|")
+        k.push(ascii_lower(val))
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            match m.reg_values.get_view(k) {
+                .Some(rv) => .Found(HostRegValue { reg_type: rv.reg_type, data: rv.data.slice(0u64, rv.data.len()) })
+                .None => .NotFound
+            }
+        } }
+    }
+    fn reg_enum_subkeys(hive: u32, sub: str, _lim: u64) -> HostRegListResult {
+        let k = str_from_u32(hive)
+        k.push("|")
+        k.push(ascii_lower(sub))
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            match m.reg_subkeys.get_view(k) {
+                .Some(list) => {
+                    let out: Vec<str> = []
+                    for i in 0u64..list.len() { out.push(list[i].clone()) }
+                    .Ok(move out)
+                }
+                .None => .Ok([])
+            }
+        } }
+    }
+    fn reg_commit_batch(_ops: [HostRegWriteOp]) -> HostU32Result {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.reg_commits += 1u64 } }
+        .Handled(0u32)
+    }
+    fn reg_apply_com_classes(_o: HostRegAsmOwner, keys: [HostRegKeySpec], _c: HostRegKeySpec, remove: bool) -> HostU32Result {
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => {
+            m.regasm_calls += 1u64
+            m.regasm_last_remove = remove
+            m.regasm_last_key_count = keys.len()
+            m.regasm_status
+        } })
+    }
+    fn local_app_data() -> HostStrResult {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.local_app_data.is_empty() { .NotFound } else { .Ok(m.local_app_data.clone()) }
+        } }
+    }
+    fn windows_dir() -> Option<str> { .Some(std.sync.Shared.with_mutex(sh) { mut m => m.windows_dir.clone() }) }
+    fn system_dir() -> Option<str> { .Some(std.sync.Shared.with_mutex(sh) { mut m => m.system_dir.clone() }) }
+    fn cwd() -> Option<str> { .Some("C:\\App") }
+
+    fn has_fixed_mount_root(p: str) -> bool { p.len() >= 3u64 && p.byte(1u64) == 58u8 }
+    fn resolve_dos_target(_p: str) -> Option<str> { .None }
+    fn read_guest_file(p: str, _max: u64, _rf: bool) -> HostBytesResult {
+        let k = ascii_lower(p)
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            match m.files.get_view(k) {
+                .Some(b) => .Ok(b.slice(0u64, b.len()))
+                .None => .Err(ERROR_FILE_NOT_FOUND)
+            }
+        } }
+    }
+    fn pin_and_read_file(p: str, _max: u64) -> HostPinnedFileResult {
+        let k = ascii_lower(p)
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            match m.files.get_view(k) {
+                .Some(b) => .Ok(HostPinnedFile {
+                    resolved_path: p.clone()
+                    dev: m.mod_dev
+                    ino: m.mod_ino
+                    bytes: b.slice(0u64, b.len())
+                })
+                .None => .Err(ERROR_FILE_NOT_FOUND)
+            }
+        } }
+    }
+    fn path_exists(p: str) -> HostBoolResult {
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => m.existing_paths.contains(ascii_lower(p)) })
+    }
+    fn regular_child_exists(d: str, c: str) -> HostBoolResult {
+        let full = d.clone()
+        full.push("\\")
+        full.push(c)
+        .Handled(std.sync.Shared.with_mutex(sh) { mut m => m.files.contains(ascii_lower(full)) })
+    }
+    fn lock_sentinel(_d: str, _c: str) -> HostU64Result { .Handled(1u64) }
+    fn verify_and_unlock_sentinel(_t: u64) -> HostU32Result { .Handled(0u32) }
+    fn copy_file_if_missing(src: str, dst: str) -> bool {
+        let entry = src.clone()
+        entry.push("->")
+        entry.push(dst)
+        std.sync.Shared.with_mutex(sh) { mut m => { m.copied_files.push(move entry) } }
+        true
+    }
+    fn dll_search_config() -> Option<HostDllSearchConfig> { .None }
+    fn has_loader() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.has_loader } }
+    fn loader_main_exe() -> Option<u64> { .None }
+    fn loader_module_handle(_n: str) -> Option<u64> { .None }
+    fn loader_module_path(h: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if h == m.mod_base && !m.mod_path.is_empty() { .Some(m.mod_path.clone()) } else { .None }
+        } }
+    }
+    fn loader_module_image_size(h: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if h == m.mod_base && m.mod_size > 0u64 { .Some(m.mod_size) } else { .None }
+        } }
+    }
+    fn loader_loaded_modules() -> Vec<HostLoadedModule> { [] }
+    fn loader_is_module_live(h: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => h != 0u64 && (h == m.mod_base || h == m.dfshim_hmod) }
+    }
+    fn loader_is_builtin(_h: u64) -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.mod_builtin } }
+    fn loader_mapped_identity(h: u64) -> Option<(u64, u64)> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if h == m.mod_base { .Some((m.mod_dev, m.mod_ino)) } else { .None }
+        } }
+    }
+    fn loader_load_verified_library(_p: str, _b: [u8]) -> HostU64Result {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.dfshim_hmod != 0u64 { .Handled(m.dfshim_hmod) } else { .Unavailable }
+        } }
+    }
+    fn loader_free_library(_h: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.free_lib_calls += 1u64 } }
+    }
+    fn loader_get_proc_address(h: u64, name: str) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if h != m.dfshim_hmod || h == 0u64 { return .None }
+            if name == "GetUserStateManager" { .Some(m.dfshim_state_fn) }
+            else if name == "GetUserStore" { .Some(m.dfshim_store_fn) }
+            else { .None }
+        } }
+    }
+    fn loader_is_guest_pe_code(_va: u64) -> bool { false }
+    fn loader_module_from_address(_va: u64) -> Option<u64> { .None }
+
+    fn sha1_digest(_data: [u8]) -> Option<[u8; 20]> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !m.enable_hashes { return .None }
+            let d: [u8; 20] = [0u8; 20]
+            for i in 0u64..20u64 {
+                d[i] = (m.sha1_byte.to_u64() + i).to_u8()
+            }
+            .Some(d)
+        } }
+    }
+    fn sha256_digest(_data: [u8]) -> Option<[u8; 32]> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !m.enable_hashes { return .None }
+            let d: [u8; 32] = [m.sha256_byte; 32]
+            .Some(d)
+        } }
+    }
+    fn registered_subject_cn(_cert: u64) -> HostStrResult {
+        .Ok(std.sync.Shared.with_mutex(sh) { mut m => m.cert_cn.clone() })
+    }
+    fn cert_get_chain(_c: u64, _s: u64, _p: u64, _f: u32) -> HostPtrResult { .Unavailable }
+    fn cert_free_chain(_c: u64) {}
+
+    fn metadata_get_dispenser(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => m.fake_disp_obj }
+        if p == 0u64 { .Unavailable } else { .Handled { hr: S_OK, ptr: p } }
+    }
+    fn initialize_fusion() -> HostI32Result { .Handled(S_OK) }
+    fn create_assembly_name_object(disp: str, _flags: u32) -> HostI32PtrResult {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => {
+            m.last_asm_name_disp = disp.clone()
+            m.fake_asm_name
+        } }
+        if p == 0u64 { .Unavailable } else { .Handled { hr: S_OK, ptr: p } }
+    }
+    fn get_md_internal_from_public(_p: u64, _r: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn create_cms_from_xml(_b: [u8], _r: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn parse_store_manifest(_b: [u8]) -> HostManifestResult { .Unavailable }
+    fn load_string_rc(res_id: u32) -> Option<str> {
+        if res_id == 0x8013_1234u32 { .Some("Failed item %s code %u hex %X") } else { .None }
+    }
+    fn format_system_message(code: u32) -> Option<str> {
+        if code == 0x8007_0005u32 { .Some("Access denied.\r\n") } else { .None }
+    }
+    fn create_error_info() -> HostI32PtrResult {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => m.fake_err_obj }
+        if p == 0u64 { .Unavailable } else { .Handled { hr: S_OK, ptr: p } }
+    }
+    fn set_error_info(_r: u32, _e: u64) -> HostI32Result {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.err_info_set_calls += 1u64 } }
+        .Handled(S_OK)
+    }
+    fn legacy_bind() -> HostI32Result { .Handled(S_OK) }
+    fn get_cor_runtime_host() -> HostPtrResult {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => m.fake_cor_host }
+        if p == 0u64 { .Unavailable } else { .Handled(p) }
+    }
+    fn get_clr_runtime_host() -> HostPtrResult {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => m.fake_clr_host }
+        if p == 0u64 { .Unavailable } else { .Handled(p) }
+    }
+    fn get_shared_perf_contexts() -> HostPtrResult {
+        let p = std.sync.Shared.with_mutex(sh) { mut m => m.shared_perf }
+        if p == 0u64 { .Unavailable } else { .Handled(p) }
+    }
+    fn regasm_run_override(_h: u64, _u: bool) -> HostI32Result {
+        let ov = std.sync.Shared.with_mutex(sh) { mut m => m.regasm_override }
+        match ov {
+            .Some(hr) => .Handled(hr)
+            .None => .Unavailable
+        }
+    }
+}
+
+priv fn make_dummy_com_obj(mut sc: TestScratch, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ts_alloc(mut sc, slots.len() * 8u64, 8u64)
+    for i in 0u64..slots.len() {
+        assert guest_wr_u64(vtbl + i * 8u64, slots[i])
+    }
+    let obj = ts_alloc(mut sc, 16u64, 8u64)
+    assert guest_wr_u64(obj, vtbl)
+    obj
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, registration, VA/vtable decode, and lifecycle
+// ---------------------------------------------------------------------------
+
+test "slot 0x80 contract and DllRegistry registration match 82 exports" {
+    assert DISPATCH_BASE == 0xFFFF_4000_8000_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_8100_0000u64
+    assert EXPORT_COUNT == 30u64
+    assert MSCOREE_FORWARD_COUNT == 43u64
+    assert FUSION_FORWARD_COUNT == 9u64
+    assert FORWARD_COUNT == 52u64
+    assert TOTAL_EXPORT_COUNT == 82u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 30u64 * 16u64
+    assert DISPATCH_END < COM_VTABLE_BASE
+    assert COM_VTABLE_END <= DISPATCH_BAND_END
+    assert NEW_BUILTIN_DLL_NAMES[0u64] == "mscorwks.dll"
+
+    // Strict ASCII ordering and uniqueness.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        if i > 0u64 { assert str_lt(EXPORT_NAMES[i - 1u64], EXPORT_NAMES[i]) }
+        assert seen.insert(EXPORT_NAMES[i].clone())
+        assert ordinal_for_id(i.to_u32()).is_none()
+        assert export_dll_by_id(i.to_u32()) == .Some("mscorwks.dll")
+        assert export_id_by_name(EXPORT_NAMES[i]) == .Some(i.to_u32())
+    }
+    assert export_name_by_id(30u32).is_none()
+    assert export_dll_by_id(30u32).is_none()
+    assert export_id_by_name("NotAnExport").is_none()
+    for i in 0u64..MSCOREE_FORWARD_COUNT {
+        if i > 0u64 { assert str_lt(MSCOREE_FORWARD_NAMES[i - 1u64], MSCOREE_FORWARD_NAMES[i]) }
+        assert seen.insert(MSCOREE_FORWARD_NAMES[i].clone())
+    }
+    for i in 0u64..FUSION_FORWARD_COUNT {
+        if i > 0u64 { assert str_lt(FUSION_FORWARD_NAMES[i - 1u64], FUSION_FORWARD_NAMES[i]) }
+        assert seen.insert(FUSION_FORWARD_NAMES[i].clone())
+    }
+    assert seen.len() == 82u64
+    let fwds = forward_exports()
+    assert fwds.len() == 52u64
+    assert forward_name_by_id(0u32) == .Some("ClrCreateManagedInstance")
+    assert forward_name_by_id(43u32) == .Some("ClearDownloadCache")
+    assert forward_name_by_id(52u32).is_none()
+
+    // Error paths on register_exports_at.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Register with one pre-existing WineStub (must upgrade) and one pre-existing concrete FnPtr (must preserve).
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("mscorwks.dll", .Name("IEE"), .WineStub { module: "mscorwks.dll", key: .Name("IEE"), syscall: false })
+    reg.register_export("mscorwks.dll", .Name("PostErrorVA"), .FnPtr(0x0000_1234_5678u64))
+    reg.register_export("mscorwks.dll", .Name("CorExitProcess"), .WineStub { module: "mscorwks.dll", key: .Name("CorExitProcess"), syscall: false })
+
+    let st1 = register_exports(mut reg)
+    assert st1.fn_added == 29u64
+    assert st1.fwd_added == 52u64
+    assert st1.skipped_existing == 1u64
+    assert (try reg.resolve_name("mscorwks.dll", "PostErrorVA")) == .Ok(.FnPtr(0x0000_1234_5678u64))
+    let .Some(iee_tok) = export_token(19u32) else { assert false; return }
+    assert (try reg.resolve_name("mscorwks.dll", "IEE")) == .Ok(.FnPtr(iee_tok))
+    assert is_export_va(iee_tok)
+    assert is_dispatch_va(iee_tok)
+    assert !is_dispatch_va(iee_tok + 1u64)
+
+    // Seed target DLLs and confirm forwards resolve.
+    reg.register_export("mscoree.dll", .Name("CorExitProcess"), .FnPtr(0x0000_9999_0001u64))
+    reg.register_export("fusion.dll", .Name("InitializeFusion"), .FnPtr(0x0000_9999_0002u64))
+    assert (try reg.resolve_name("mscorwks.dll", "CorExitProcess")) == .Ok(.FnPtr(0x0000_9999_0001u64))
+    assert (try reg.resolve_name("mscorwks.dll", "InitializeFusion")) == .Ok(.FnPtr(0x0000_9999_0002u64))
+
+    // Idempotent second registration.
+    let st2 = register_exports(mut reg)
+    assert st2.fn_added == 0u64
+    assert st2.fwd_added == 0u64
+    assert st2.skipped_existing == 82u64
+
+    // Vtable token round-trip for all 22 interfaces.
+    for iface in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        let cnt = VTABLE_SLOT_COUNTS[iface].to_u64()
+        let .Some(v0) = vtable_slot_va(iface.to_u32(), 0u32) else { assert false; return }
+        let .Some(t0) = decode_vtable_va(v0) else { assert false; return }
+        assert t0.iface == iface.to_u32() && t0.slot == 0u32
+        assert is_dispatch_va(v0)
+        assert vtable_slot_va(iface.to_u32(), cnt.to_u32()).is_none()
+    }
+    assert vtable_slot_va(22u32, 0u32).is_none()
+    assert decode_vtable_va(COM_VTABLE_BASE + 1u64).is_none()
+}
+
+test "lifecycle destroy idempotency and default Unavailable fail-closed" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else { assert false; return }
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+
+        let sc = ts_new(2u64)
+        let out_u = ts_alloc_unaligned(mut sc, 8u64)
+        let sz_u = ts_alloc_unaligned(mut sc, 4u64)
+        let _ = guest_wr_u32(sz_u, 0u32)
+
+        // Default `.Unavailable` fails closed on host-backed exports.
+        let .Some(hist_va) = export_token(11u32) else { assert false; return }
+        assert dispatch_va(mut st, hist_va, Win64Args.from_host_call(0u64, sz_u, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_NOTIMPL))
+
+        let .Some(reg_va) = export_token(6u32) else { assert false; return }
+        assert dispatch_va(mut st, reg_va, Win64Args.from_host_call(0x10000u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_HANDLE))
+
+        // PostErrorVA with S_OK returns S_OK; with failure returns failure safely without IErrorInfo.
+        let .Some(pe_va) = export_token(23u32) else { assert false; return }
+        assert dispatch_va(mut st, pe_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_va(mut st, pe_va, Win64Args.from_host_call(hr_to_rax(E_FAIL), 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(E_FAIL))
+
+        // GetPrivateContextsPerfCounters allocates local fallback block & reflects adjust_live_contexts.
+        adjust_live_contexts(mut st, 3i32)
+        let .Some(perf_va) = export_token(14u32) else { assert false; return }
+        let .Some(perf_ptr) = dispatch_va(mut st, perf_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert perf_ptr != 0u64
+        assert guest_rd_u32(perf_ptr + 20u64) == .Some(3u32)
+        adjust_live_contexts(mut st, -1i32)
+        assert guest_rd_u32(perf_ptr + 20u64) == .Some(2u32)
+
+        // CreateApplicationContext works on unaligned out-ptr and destroy is idempotent.
+        let .Some(ctx_va) = export_token(4u32) else { assert false; return }
+        assert dispatch_token(mut st, ctx_va, Win64Args.from_host_call(0u64, out_u, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert (guest_rd_u64(out_u) ?? 0u64) != 0u64
+
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, ctx_va, Win64Args.from_host_call(0u64, out_u, 0u64, 0u64, 0u64)).is_none()
+        ts_free(mut sc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fusion IApplicationContext, Isolation, and CLR Identity Manager
+// ---------------------------------------------------------------------------
+
+test "IApplicationContext properties interfaces dynamic and cached app dir" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        provide { MockHost(sh.share()) } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+            let dummy_com = make_dummy_com_obj(mut sc, [0u64, MOCK_FN_ADDREF, MOCK_FN_RELEASE])
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            let .Some(hr_c) = dispatch_by_name(mut st, "CreateApplicationContext", Win64Args.from_host_call(dummy_com, out_p, 0u64, 0u64, 0u64)) else { assert false; return }
+            assert hr_c == 0u64
+            let ctx = guest_rd_u64(out_p) ?? 0u64
+            assert ctx != 0u64
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.guest_addref_calls } == 1u64
+
+            // QI & AddRef & Release.
+            let iid_p = ts_guid(mut sc, IID_IAPPLICATION_CONTEXT)
+            let alias_p = ts_alloc(mut sc, 8u64, 8u64)
+            assert ts_call_hr(mut st, ctx, 0u32, [iid_p, alias_p]) == S_OK
+            assert ts_call(mut st, ctx, 2u32, []) == 1u64
+
+            // GetContextNameObject.
+            assert ts_call_hr(mut st, ctx, 4u32, [alias_p]) == S_OK
+            assert guest_rd_u64(alias_p) == .Some(dummy_com)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.guest_addref_calls } == 2u64
+
+            // Set / Get CACHE_BASE and APP_NAME -> GetAppCacheDirectory caches result.
+            let k_cb = ts_wstr(mut sc, "CACHE_BASE")
+            let v_cb = ts_wstr(mut sc, "C:\\Cache\\")
+            let k_an = ts_wstr(mut sc, "APP_NAME")
+            let v_an = ts_wstr(mut sc, "MyApp")
+            assert ts_call_hr(mut st, ctx, 5u32, [k_cb, v_cb, 20u64, 0u64]) == S_OK
+            assert ts_call_hr(mut st, ctx, 5u32, [k_an, v_an, 12u64, 0u64]) == S_OK
+            let buf = ts_alloc(mut sc, 512u64, 2u64)
+            let sz_p = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(sz_p, 0u32)
+            assert ts_call_hr(mut st, ctx, 8u32, [0u64, sz_p]) == E_INSUFFICIENT_BUFFER
+            assert guest_wr_u32(sz_p, 256u32)
+            assert ts_call_hr(mut st, ctx, 8u32, [buf, sz_p]) == S_OK
+            assert ts_read_wstr(buf) == "C:\\Cache\\MyApp"
+            // Changing APP_NAME still returns cached value.
+            let v_an2 = ts_wstr(mut sc, "Other")
+            assert ts_call_hr(mut st, ctx, 5u32, [k_an, v_an2, 12u64, 0u64]) == S_OK
+            assert guest_wr_u32(sz_p, 256u32)
+            assert ts_call_hr(mut st, ctx, 8u32, [buf, sz_p]) == S_OK
+            assert ts_read_wstr(buf) == "C:\\Cache\\MyApp"
+
+            // GetDynamicDirectory.
+            let k_db = ts_wstr(mut sc, "DYNAMIC_BASE")
+            let v_db = ts_wstr(mut sc, "C:\\Dyn\\")
+            assert ts_call_hr(mut st, ctx, 5u32, [k_db, v_db, 16u64, 0u64]) == S_OK
+            assert guest_wr_u32(sz_p, 256u32)
+            assert ts_call_hr(mut st, ctx, 7u32, [buf, sz_p]) == S_OK
+            assert ts_read_wstr(buf) == "C:\\Dyn\\Other"
+
+            // Interface property + Release drops both held COM refs.
+            let k_if = ts_wstr(mut sc, "MY_IFACE")
+            assert ts_call_hr(mut st, ctx, 5u32, [k_if, dummy_com, 0u64, 1u64]) == S_OK
+            assert ts_call(mut st, ctx, 2u32, []) == 0u64
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.guest_release_calls } == 2u64
+
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+test "GetIdentityAuthority and GetAppIdAuthority round trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MscorwksCoreHost.Unavailable } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            let out2 = ts_alloc(mut sc, 8u64, 8u64)
+            let flag_p = ts_alloc(mut sc, 4u64, 4u64)
+            let u64_p = ts_alloc(mut sc, 8u64, 8u64)
+
+            assert dispatch_by_name(mut st, "GetIdentityAuthority", Win64Args.from_host_call(out_p, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let ia = guest_rd_u64(out_p) ?? 0u64
+            let def_s = ts_wstr(mut sc, "Sample, Version=1.2.3.4, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+            let ref_s = ts_wstr(mut sc, "Sample, Version=1.2.3.4, Culture=neutral")
+            assert ts_call_hr(mut st, ia, 3u32, [2u64, def_s, out_p]) == S_OK
+            let def_id = guest_rd_u64(out_p) ?? 0u64
+            assert ts_call_hr(mut st, ia, 4u32, [0u64, ref_s, out2]) == S_OK
+            let ref_id = guest_rd_u64(out2) ?? 0u64
+
+            // Read-only rejection on def_id.
+            let k_ver = ts_wstr(mut sc, "Version")
+            let v_ver = ts_wstr(mut sc, "2.0.0.0")
+            assert ts_call_hr(mut st, def_id, 4u32, [0u64, k_ver, v_ver]) == E_ACCESSDENIED
+
+            // DoesDefinitionMatchReference (partial true, exact false).
+            assert ts_call_hr(mut st, ia, 13u32, [0u64, def_id, ref_id, flag_p]) == S_OK
+            assert guest_rd_u32(flag_p) == .Some(1u32)
+            assert ts_call_hr(mut st, ia, 13u32, [1u64, def_id, ref_id, flag_p]) == S_OK
+            assert guest_rd_u32(flag_p) == .Some(0u32)
+
+            // Hash & GenerateKey.
+            assert ts_call_hr(mut st, ia, 16u32, [1u64, def_id, u64_p]) == S_OK
+            assert (guest_rd_u64(u64_p) ?? 0u64) != 0u64
+            assert ts_call_hr(mut st, ia, 5u32, [0u64, def_id, out_p]) == S_OK
+            let txt_va = guest_rd_u64(out_p) ?? 0u64
+            assert ts_read_wstr(txt_va) == "Sample, Version=1.2.3.4, Culture=neutral, PublicKeyToken=b77a5c561934e089"
+            free_cotask_ptr(mut st, txt_va)
+
+            // EnumAttributes + Next + CurrentSize + CurrentIntoBuffer.
+            assert ts_call_hr(mut st, def_id, 5u32, [out_p]) == S_OK
+            let en = guest_rd_u64(out_p) ?? 0u64
+            let attr_buf = ts_alloc(mut sc, 24u64, 8u64)
+            let wr_p = ts_alloc(mut sc, 8u64, 8u64)
+            assert ts_call_hr(mut st, en, 3u32, [1u64, attr_buf, wr_p]) == S_OK
+            assert guest_rd_u64(wr_p) == .Some(1u64)
+            assert ts_call_hr(mut st, en, 8u32, [u64_p]) == S_OK
+            let need = guest_rd_u64(u64_p) ?? 0u64
+            assert need > 12u64
+            let blob_buf = ts_alloc(mut sc, need, 4u64)
+            assert ts_call_hr(mut st, en, 4u32, [need, blob_buf, u64_p]) == S_OK
+            assert ts_call(mut st, en, 2u32, []) == 0u64
+
+            // Clone with delta overrides Version.
+            let delta = ts_alloc(mut sc, 24u64, 8u64)
+            assert guest_wr_u64(delta, 0u64)
+            assert guest_wr_u64(delta + 8u64, k_ver)
+            assert guest_wr_u64(delta + 16u64, v_ver)
+            assert ts_call_hr(mut st, def_id, 6u32, [1u64, delta, out_p]) == S_OK
+            let def2 = guest_rd_u64(out_p) ?? 0u64
+            assert ts_call_hr(mut st, ia, 9u32, [0u64, def_id, def2, flag_p]) == S_OK
+            assert guest_rd_u32(flag_p) == .Some(0u32)
+            assert ts_call_hr(mut st, ia, 9u32, [1u64, def_id, def2, flag_p]) == S_OK
+            assert guest_rd_u32(flag_p) == .Some(1u32)
+
+            // GetAppIdAuthority.
+            assert dispatch_by_name(mut st, "GetAppIdAuthority", Win64Args.from_host_call(out_p, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let aa = guest_rd_u64(out_p) ?? 0u64
+            let app_s = ts_wstr(mut sc, "https://example.com/app#Dep, Version=1.0.0.0/App, Version=2.0.0.0")
+            assert ts_call_hr(mut st, aa, 3u32, [0u64, app_s, out_p]) == S_OK
+            let app_id = guest_rd_u64(out_p) ?? 0u64
+            let sub_s = ts_wstr(mut sc, "sub-1")
+            assert ts_call_hr(mut st, app_id, 4u32, [sub_s]) == S_OK
+            assert ts_call_hr(mut st, app_id, 3u32, [out_p]) == S_OK
+            let sub_va = guest_rd_u64(out_p) ?? 0u64
+            assert ts_read_wstr(sub_va) == "sub-1"
+            free_cotask_ptr(mut st, sub_va)
+            assert ts_call(mut st, app_id, 2u32, []) == 0u64
+            assert ts_call(mut st, aa, 2u32, []) == 0u64
+            assert ts_call(mut st, def2, 2u32, []) == 0u64
+            assert ts_call(mut st, def_id, 2u32, []) == 0u64
+            assert ts_call(mut st, ref_id, 2u32, []) == 0u64
+            assert ts_call(mut st, ia, 2u32, []) == 0u64
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+    }
+}
+
+test "GetCLRIdentityManager ref list probing and binding policy" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { MscorwksCoreHost.Unavailable } {
+            let .Ok(st) = try new() else { assert false; return }
+            let sc = ts_new(4u64)
+            let out_p = ts_alloc(mut sc, 8u64, 8u64)
+            let iid_asm = ts_guid(mut sc, IID_ICLR_ASSEMBLY_IDENTITY_MANAGER)
+            assert dispatch_by_name(mut st, "GetCLRIdentityManager", Win64Args.from_host_call(iid_asm, out_p, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let mgr = guest_rd_u64(out_p) ?? 0u64
+
+            // RefList.
+            let r0 = ts_wstr(mut sc, "Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef")
+            let arr = ts_alloc(mut sc, 8u64, 8u64)
+            assert guest_wr_u64(arr, r0)
+            assert ts_call_hr(mut st, mgr, 3u32, [arr, 1u64, out_p]) == S_OK
+            let rl = guest_rd_u64(out_p) ?? 0u64
+            let q_hit = ts_wstr(mut sc, "foo, Version=1.0.0.0")
+            let q_miss = ts_wstr(mut sc, "foo, Version=2.0.0.0")
+            assert ts_call_hr(mut st, rl, 3u32, [q_hit]) == S_OK
+            assert ts_call_hr(mut st, rl, 3u32, [q_miss]) == S_FALSE
+            assert ts_call(mut st, rl, 2u32, []) == 0u64
+
+            // Probing & IsStronglyNamed.
+            assert ts_call_hr(mut st, mgr, 8u32, [0x8664u64, 0u64, q_hit, out_p]) == S_OK
+            let pe = guest_rd_u64(out_p) ?? 0u64
+            let buf = ts_alloc(mut sc, 512u64, 2u64)
+            let cch = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(cch, 256u32)
+            assert ts_call_hr(mut st, pe, 3u32, [0u64, buf, cch]) == S_OK
+            assert ts_read_wstr(buf) == "foo, Version=1.0.0.0, processorArchitecture=AMD64"
+            assert guest_wr_u32(cch, 256u32)
+            assert ts_call_hr(mut st, pe, 3u32, [1u64, buf, cch]) == S_OK
+            assert ts_read_wstr(buf) == "foo, Version=1.0.0.0, processorArchitecture=MSIL"
+            assert ts_call_hr(mut st, pe, 3u32, [3u64, buf, cch]) == E_NO_MORE_ITEMS
+            assert ts_call(mut st, pe, 2u32, []) == 0u64
+
+            let strong_p = ts_alloc(mut sc, 4u64, 4u64)
+            assert ts_call_hr(mut st, mgr, 9u32, [r0, strong_p]) == S_OK
+            assert guest_rd_u32(strong_p) == .Some(1u32)
+            assert ts_call_hr(mut st, mgr, 9u32, [q_hit, strong_p]) == S_OK
+            assert guest_rd_u32(strong_p) == .Some(0u32)
+            assert ts_call(mut st, mgr, 2u32, []) == 0u64
+
+            // BindingPolicyManager: Modify (add + chain) and Evaluate.
+            let iid_pol = ts_guid(mut sc, IID_ICLR_HOST_BINDING_POLICY_MANAGER)
+            assert dispatch_by_name(mut st, "GetCLRIdentityManager", Win64Args.from_host_call(iid_pol, out_p, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let pm = guest_rd_u64(out_p) ?? 0u64
+            let r1 = ts_wstr(mut sc, "Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef")
+            let r2 = ts_wstr(mut sc, "Foo, Version=3.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef")
+            let pol_buf = ts_alloc(mut sc, 4096u64, 1u64)
+            let pol_cb = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(pol_cb, 4096u32)
+            assert ts_call_hr(mut st, pm, 3u32, [r0, r1, 0u64, 0u64, 0u64, pol_buf, pol_cb]) == S_OK
+            let len1 = (guest_rd_u32(pol_cb) ?? 0u32).to_u64()
+            let pol_buf2 = ts_alloc(mut sc, 4096u64, 1u64)
+            let pol_cb2 = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(pol_cb2, 4096u32)
+            assert ts_call_hr(mut st, pm, 3u32, [r1, r2, pol_buf, len1, 1u64, pol_buf2, pol_cb2]) == S_OK
+            let len2 = (guest_rd_u32(pol_cb2) ?? 0u32).to_u64()
+            let applied = ts_alloc(mut sc, 4u64, 4u64)
+            assert guest_wr_u32(cch, 256u32)
+            assert ts_call_hr(mut st, pm, 4u32, [r0, pol_buf2, len2, buf, cch, applied]) == S_OK
+            assert guest_rd_u32(applied) == .Some(4u32)
+            assert ts_read_wstr(buf) == "Foo, Version=3.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef"
+
+            // UTF-16BE and UTF-8 BOM decoding.
+            assert decode_xml_text_bytes([0xFEu8, 0xFFu8, 0x00u8, 65u8, 0x00u8, 66u8]) == .Ok("AB")
+            assert decode_xml_text_bytes([0xEFu8, 0xBBu8, 0xBFu8, 67u8]) == .Ok("C")
+            assert ts_call(mut st, pm, 2u32, []) == 0u64
+            ts_free(mut sc)
+            st.destroy_with_host()
+        }
+    }
+}

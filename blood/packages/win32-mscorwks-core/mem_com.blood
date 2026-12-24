@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks.rs, crates/win32-rt/src/misc/mscorwks/,
+// and crates/win32-rt/src/misc/mscoree/{axl,clr_identity,contexts369,fusion_ctx,identity,isolation,legacy_clr,regasm372,tokens}.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/assembly.c
+// (Copyright 2008 James Hawkins), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unaligned-safe (`align 1`) `port_guest_mem` helpers, checked math, ASCII and
+/// UTF-16 helpers, hex/base64/XML-escape, process-heap & `CoTaskMem` wrappers,
+/// scratch buffers, and validated Win64 COM call helpers.
+namespace win32_mscorwks_core
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & span overlap
+// ---------------------------------------------------------------------------
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn is_valid_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let a_end = checked_add64(a, a_len) ?? std.u64.MAX
+    let b_end = checked_add64(b, b_len) ?? std.u64.MAX
+    a < b_end && b < a_end
+}
+
+pub fn rd_slice_u16_le(buf: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16))
+}
+
+pub fn rd_slice_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > buf.len() { return .None }
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32() << 8u32
+    let b2 = buf[off + 2u64].to_u32() << 16u32
+    let b3 = buf[off + 3u64].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+pub fn rd_slice_u64_le(buf: [u8], off: u64) -> Option<u64> {
+    let .Some(lo) = rd_slice_u32_le(buf, off) else { return .None }
+    let .Some(hi) = rd_slice_u32_le(buf, off + 4u64) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+pub fn read_compressed_uint(buf: [u8], pos: u64) -> Option<(u32, u64)> {
+    if pos >= buf.len() { return .None }
+    let b0 = buf[pos]
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some((b0.to_u32(), pos + 1u64))
+    }
+    if (b0 & 0xC0u8) == 0x80u8 {
+        if pos + 2u64 > buf.len() { return .None }
+        let v = ((b0 & 0x3Fu8).to_u32() << 8u32) | buf[pos + 1u64].to_u32()
+        return .Some((v, pos + 2u64))
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 {
+        if pos + 4u64 > buf.len() { return .None }
+        let v = ((b0 & 0x1Fu8).to_u32() << 24u32)
+            | (buf[pos + 1u64].to_u32() << 16u32)
+            | (buf[pos + 2u64].to_u32() << 8u32)
+            | buf[pos + 3u64].to_u32()
+        return .Some((v, pos + 4u64))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` reads & writes
+// ---------------------------------------------------------------------------
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return .None }
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))).is_err() {
+        return .None
+    }
+    .Some(move out)
+}
+
+pub fn guest_write_slice(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.len() == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, data.len()).is_none() { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn readable(addr: u64, len: u64) -> bool needs { MscorwksCoreHost } {
+    if len == 0u64 { return true }
+    is_valid_span(addr, len) && MscorwksCoreHost.is_accessible(addr, len, false)
+}
+
+pub fn writable_guest(st: MscorwksCoreState, addr: u64, len: u64) -> bool needs { MscorwksCoreHost } {
+    if len == 0u64 { return true }
+    is_valid_span(addr, len)
+        && MscorwksCoreHost.is_accessible(addr, len, true)
+        && !overlaps_own_com_header(st, addr, len)
+}
+
+pub fn writable_out_ptr(st: MscorwksCoreState, addr: u64) -> bool needs { MscorwksCoreHost } {
+    addr != 0u64 && writable_guest(st, addr, 8u64)
+}
+
+pub fn read_guest_bytes_checked(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if len == 0u64 { return .Some([]) }
+    if addr == 0u64 || !readable(addr, len) { return .None }
+    guest_read_vec(addr, len)
+}
+
+pub fn read_guest_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if addr == 0u64 || !readable(addr, GUID_SIZE) { return .None }
+    let .Some(d1) = guest_rd_u32(addr) else { return .None }
+    let .Some(d2) = guest_rd_u16(addr + 4u64) else { return .None }
+    let .Some(d3) = guest_rd_u16(addr + 6u64) else { return .None }
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        let .Some(v) = guest_rd_u8(addr + 8u64 + i) else { return .None }
+        b[i] = v
+    }
+    .Some(port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: b })
+}
+
+pub fn write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    guest_write_slice(addr, raw)
+}
+
+pub fn read_guest_wide_strict(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if addr == 0u64 { return .Err(E_POINTER) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i <= max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(E_POINTER) }
+        let .Some(ptr) = checked_add64(addr, off) else { return .Err(E_POINTER) }
+        if !readable(ptr, 2u64) { return .Err(E_POINTER) }
+        let .Some(lo) = guest_rd_u8(ptr) else { return .Err(E_POINTER) }
+        let .Some(hi) = guest_rd_u8(ptr + 1u64) else { return .Err(E_POINTER) }
+        if lo == 0u8 && hi == 0u8 {
+            let .Ok(s) = try win32_rt_base.utf16le_to_utf8(bytes.view_of()) else {
+                return .Err(E_INVALIDARG)
+            }
+            return .Ok(move s)
+        }
+        if i == max_units { return .Err(E_INVALIDARG) }
+        bytes.push(lo)
+        bytes.push(hi)
+        i += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+pub fn read_guest_wide_lossy_checked(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if addr == 0u64 { return .Err(E_POINTER) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i <= max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(E_POINTER) }
+        let .Some(ptr) = checked_add64(addr, off) else { return .Err(E_POINTER) }
+        if !readable(ptr, 2u64) { return .Err(E_POINTER) }
+        let .Some(lo) = guest_rd_u8(ptr) else { return .Err(E_POINTER) }
+        let .Some(hi) = guest_rd_u8(ptr + 1u64) else { return .Err(E_POINTER) }
+        if lo == 0u8 && hi == 0u8 {
+            let s = (try win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of())).ok() ?? ""
+            return .Ok(move s)
+        }
+        if i == max_units { return .Err(E_INVALIDARG) }
+        bytes.push(lo)
+        bytes.push(hi)
+        i += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+pub fn read_guest_cstr_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if addr == 0u64 { return .Err(E_POINTER) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i <= max_bytes {
+        let .Some(ptr) = checked_add64(addr, i) else { return .Err(E_POINTER) }
+        if !readable(ptr, 1u64) { return .Err(E_POINTER) }
+        let .Some(b) = guest_rd_u8(ptr) else { return .Err(E_POINTER) }
+        if b == 0u8 {
+            let .Ok(s) = try std.text.from_utf8(bytes) else {
+                return .Err(E_INVALIDARG)
+            }
+            return .Ok(move s)
+        }
+        if i == max_bytes { return .Err(E_INVALIDARG) }
+        bytes.push(b)
+        i += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+pub fn read_guest_cstr_lossy_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if addr == 0u64 { return .Err(E_POINTER) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i <= max_bytes {
+        let .Some(ptr) = checked_add64(addr, i) else { return .Err(E_POINTER) }
+        if !readable(ptr, 1u64) { return .Err(E_POINTER) }
+        let .Some(b) = guest_rd_u8(ptr) else { return .Err(E_POINTER) }
+        if b == 0u8 {
+            return .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+        }
+        if i == max_bytes { return .Err(E_INVALIDARG) }
+        bytes.push(b)
+        i += 1u64
+    }
+    .Err(E_INVALIDARG)
+}
+
+pub fn read_guest_wide_buffer(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || max_units == 0u64 { return "" }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(lo) = guest_rd_u8(addr + i * 2u64) else { break }
+        let .Some(hi) = guest_rd_u8(addr + i * 2u64 + 1u64) else { break }
+        if lo == 0u8 && hi == 0u8 { break }
+        bytes.push(lo)
+        bytes.push(hi)
+        i += 1u64
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of())).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Process-heap and `CoTaskMem` allocation wrappers (host-first, local fallback)
+// ---------------------------------------------------------------------------
+
+pub fn alloc_process_heap_bytes(mut st: MscorwksCoreState, data: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let n = data.len()
+    let alloc_n = if n == 0u64 { 1u64 } else { n }
+    let ptr: u64 = match MscorwksCoreHost.alloc_process_heap(n) {
+        .Handled(p) => {
+            if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+            p
+        }
+        .Unavailable => {
+            if st.destroyed { return .Err(E_OUTOFMEMORY) }
+            let .Ok(p) = (try st.heap.alloc(0u32, alloc_n)) else { return .Err(E_OUTOFMEMORY) }
+            st.local_heap_allocs.insert(p, n)
+            p
+        }
+    }
+    if n > 0u64 && !guest_write_slice(ptr, data) {
+        free_process_heap_ptr(mut st, ptr)
+        return .Err(E_POINTER)
+    }
+    .Ok(ptr)
+}
+
+pub fn free_process_heap_ptr(mut st: MscorwksCoreState, ptr: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if ptr == 0u64 { return }
+    if MscorwksCoreHost.free_process_heap(ptr) { return }
+    if st.local_heap_allocs.remove(ptr).is_some() && !st.destroyed {
+        let _ = (try st.heap.free(ptr)).is_ok()
+    }
+}
+
+pub fn alloc_cotask_bytes(mut st: MscorwksCoreState, n: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let alloc_n = if n == 0u64 { 1u64 } else { n }
+    match MscorwksCoreHost.co_task_mem_alloc(n) {
+        .Handled(p) => {
+            if p == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(p) }
+        }
+        .Unavailable => {
+            if st.destroyed { return .Err(E_OUTOFMEMORY) }
+            let .Ok(p) = (try st.heap.alloc(0u32, alloc_n)) else { return .Err(E_OUTOFMEMORY) }
+            st.local_cotask_allocs.insert(p, n)
+            .Ok(p)
+        }
+    }
+}
+
+pub fn free_cotask_ptr(mut st: MscorwksCoreState, ptr: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if ptr == 0u64 { return }
+    if MscorwksCoreHost.co_task_mem_free(ptr) { return }
+    if st.local_cotask_allocs.remove(ptr).is_some() && !st.destroyed {
+        let _ = (try st.heap.free(ptr)).is_ok()
+    }
+}
+
+pub fn cotask_extent(st: MscorwksCoreState, ptr: u64) -> Option<u64> needs { MscorwksCoreHost } {
+    if ptr == 0u64 { return .None }
+    if MscorwksCoreHost.co_task_mem_extent(ptr) is .Some(n) {
+        return .Some(n)
+    }
+    st.local_cotask_allocs.lookup(ptr)
+}
+
+pub fn alloc_cotask_wide(mut st: MscorwksCoreState, text: str) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let len = raw.len()
+    let .Ok(ptr) = alloc_cotask_bytes(mut st, len) else { return .Err(E_OUTOFMEMORY) }
+    if !guest_write_slice(ptr, raw.view_of()) {
+        free_cotask_ptr(mut st, ptr)
+        return .Err(E_POINTER)
+    }
+    .Ok((ptr, len))
+}
+
+pub fn take_cotask_string(mut st: MscorwksCoreState, raw: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(ext) = cotask_extent(st, raw) else { return .Err(E_POINTER) }
+    let lim = std.num.min(max_units, ext / 2u64)
+    let res = read_guest_wide_lossy_checked(raw, lim)
+    free_cotask_ptr(mut st, raw)
+    match res {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(E_POINTER)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ASCII / UTF-16 / hex / base64 / XML / path helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+pub fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+pub fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+pub fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+pub fn hex_digit_lower(n: u8) -> u8 {
+    let d = n & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+pub fn hex_digit_upper(n: u8) -> u8 {
+    let d = n & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 55u8 + d }
+}
+
+pub fn format_hex_lower(data: [u8]) -> str {
+    let out = std.text.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        std.text.push_byte(mut out, hex_digit_lower(b >> 4u8) & 127u8)
+        std.text.push_byte(mut out, hex_digit_lower(b & 0x0Fu8) & 127u8)
+    }
+    out
+}
+
+pub fn format_u32_hex_lower(v: u32) -> str {
+    if v == 0u32 { return "0" }
+    let digits: Vec<u8> = []
+    let cur = v
+    while cur > 0u32 {
+        digits.push(hex_digit_lower((cur & 0x0Fu32).to_u8()))
+        cur = cur >> 4u32
+    }
+    let out = std.text.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_byte(mut out, digits[i] & 127u8)
+    }
+    out
+}
+
+pub fn format_u64_hex_padded(v: u64, width: u64, upper: bool) -> str {
+    let out = std.text.with_capacity(width)
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        let nib = ((v >> (i * 4u64)) & 0x0Fu64).to_u8()
+        std.text.push_byte(mut out, (if upper { hex_digit_upper(nib) } else { hex_digit_lower(nib) }) & 127u8)
+    }
+    out
+}
+
+pub fn format_u32_hex_padded(v: u32, width: u64, upper: bool) -> str {
+    format_u64_hex_padded(v.to_u64(), width, upper)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128u8 {
+            if b >= 65u8 && b <= 90u8 {
+                std.text.push_byte(mut out, b + 32u8)
+            } else {
+                std.text.push_byte(mut out, b)
+            }
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn ascii_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        let ca = s.byte(i)
+        let cb = prefix.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn ascii_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        let ca = s.byte(off + i)
+        let cb = suffix.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn is_ascii_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 128u8 { return false }
+    }
+    true
+}
+
+pub fn has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+pub fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == sep {
+            let lhs = s[0u64..i].clone()
+            let rhs = s[(i + 1u64)..s.len()].clone()
+            return .Some((move lhs, move rhs))
+        }
+    }
+    .None
+}
+
+pub fn split_once_str(s: str, needle: str) -> Option<(str, str)> {
+    let .Ok(idx) = try s.find(needle) else { return .None }
+    let lhs = s[0u64..idx].clone()
+    let rhs = s[(idx + needle.len())..s.len()].clone()
+    .Some((move lhs, move rhs))
+}
+
+pub fn rfind_path_sep(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn path_basename(s: str) -> str {
+    if rfind_path_sep(s) is .Some(idx) {
+        s[(idx + 1u64)..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn path_parent_dir(s: str) -> Option<str> {
+    let .Some(idx) = rfind_path_sep(s) else { return .None }
+    if idx == 0u64 { return .None }
+    .Some(s[0u64..idx].clone())
+}
+
+pub fn trim_end_seps(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 92u8 || b == 47u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+pub fn is_windows_device_name(component: str) -> bool {
+    let stem = match split_once_byte(component, 46u8) {
+        .Some((a, _)) => move a
+        .None => component.clone()
+    }
+    let n = stem.len()
+    if n == 3u64 {
+        return ascii_eq_ci(stem, "CON")
+            || ascii_eq_ci(stem, "PRN")
+            || ascii_eq_ci(stem, "AUX")
+            || ascii_eq_ci(stem, "NUL")
+    }
+    if n == 4u64 {
+        let d = stem.byte(3u64)
+        if d >= 49u8 && d <= 57u8 {
+            let pfx = stem[0u64..3u64].clone()
+            return ascii_eq_ci(pfx, "COM") || ascii_eq_ci(pfx, "LPT")
+        }
+    }
+    false
+}
+
+pub fn parse_u16_decimal(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        val = val * 10u32 + (b - 48u8).to_u32()
+        if val > 65535u32 { return .None }
+    }
+    .Some(val.to_u16())
+}
+
+pub fn parse_u32_hex(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8u64 { return .None }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let .Some(d) = hex_val(s.byte(i)) else { return .None }
+        val = (val << 4u32) | d.to_u32()
+    }
+    .Some(val)
+}
+
+pub fn xml_escape(input: str) -> str {
+    let out = std.text.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < input.len() {
+        let b = input.byte(i)
+        if b < 128u8 {
+            if b == 38u8 { out.push("&amp;") }
+            else if b == 60u8 { out.push("&lt;") }
+            else if b == 62u8 { out.push("&gt;") }
+            else if b == 34u8 { out.push("&quot;") }
+            else if b == 39u8 { out.push("&apos;") }
+            else { std.text.push_byte(mut out, b) }
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char(input, i)
+            std.text.push_scalar(mut out, dec.c)
+            i += dec.len
+        }
+    }
+    out
+}
+
+pub fn decode_base64_strict(input: [u8]) -> Result<Vec<u8>, i32> {
+    let cleaned = Vec.with_capacity<u8>(input.len())
+    for i in 0u64..input.len() {
+        let b = input[i]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 { continue }
+        cleaned.push(b)
+    }
+    if cleaned.is_empty() || (cleaned.len() % 4u64) != 0u64 { return .Err(E_INVALIDARG) }
+    let out = Vec.with_capacity<u8>((cleaned.len() / 4u64) * 3u64)
+    let chunks = cleaned.len() / 4u64
+    for idx in 0u64..chunks {
+        let base = idx * 4u64
+        let is_last = idx + 1u64 == chunks
+        let .Some(a) = b64_val(cleaned[base]) else { return .Err(E_INVALIDARG) }
+        let .Some(b) = b64_val(cleaned[base + 1u64]) else { return .Err(E_INVALIDARG) }
+        let c2 = cleaned[base + 2u64]
+        let c3 = cleaned[base + 3u64]
+        if c2 == 61u8 {
+            if !is_last || c3 != 61u8 || (b & 0x0Fu8) != 0u8 { return .Err(E_INVALIDARG) }
+            out.push((a << 2u8) | (b >> 4u8))
+        } else if c3 == 61u8 {
+            if !is_last { return .Err(E_INVALIDARG) }
+            let .Some(c) = b64_val(c2) else { return .Err(E_INVALIDARG) }
+            if (c & 0x03u8) != 0u8 { return .Err(E_INVALIDARG) }
+            out.push((a << 2u8) | (b >> 4u8))
+            out.push(((b & 0x0Fu8) << 4u8) | (c >> 2u8))
+        } else {
+            let .Some(c) = b64_val(c2) else { return .Err(E_INVALIDARG) }
+            let .Some(d) = b64_val(c3) else { return .Err(E_INVALIDARG) }
+            out.push((a << 2u8) | (b >> 4u8))
+            out.push(((b & 0x0Fu8) << 4u8) | (c >> 2u8))
+            out.push(((c & 0x03u8) << 6u8) | d)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn b64_val(c: u8) -> Option<u8> {
+    if c >= 65u8 && c <= 90u8 { return .Some(c - 65u8) }
+    if c >= 97u8 && c <= 122u8 { return .Some(c - 97u8 + 26u8) }
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8 + 52u8) }
+    if c == 43u8 { return .Some(62u8) }
+    if c == 47u8 { return .Some(63u8) }
+    .None
+}
+
+pub fn decode_utf16le_z_bytes(data: [u8]) -> Option<str> {
+    if (data.len() % 2u64) != 0u64 { return .None }
+    let end = data.len()
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 {
+            end = i
+            break
+        }
+        i += 2u64
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(data[0u64..end])).ok()
+}
+
+pub fn decode_utf16le_z_strict(data: [u8]) -> Option<str> {
+    if (data.len() % 2u64) != 0u64 { return .None }
+    let end = data.len()
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 {
+            end = i
+            break
+        }
+        i += 2u64
+    }
+    if end + 2u64 < data.len() { return .None }
+    (try win32_rt_base.utf16le_to_utf8(data[0u64..end])).ok()
+}
+
+pub fn alloc_lower_hex_wide_heap(mut st: MscorwksCoreState, data: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let hex = format_hex_lower(data)
+    let raw = win32_rt_base.utf8_to_utf16le_z(hex)
+    alloc_process_heap_bytes(mut st, raw.view_of())
+}
+
+pub fn str_from_u32(v: u32) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v.to_u64())
+    s
+}
+
+pub fn str_from_u64(v: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+pub fn str_from_i64(v: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, v)
+    s
+}
+
+pub fn sorted_str_keys(keys_view: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(keys_view.len())
+    for i in 0u64..keys_view.len() {
+        out.push(keys_view[i].clone())
+    }
+    // Insertion sort (small bounded attribute/component maps).
+    let i: u64 = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 && str_lt(out[j], out[j - 1u64]) {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1u64].clone()
+            out[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn str_lt(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca < cb }
+    }
+    a.len() < b.len()
+}
+
+// ---------------------------------------------------------------------------
+// GuestHeap scratch buffers & validated COM dispatch
+// ---------------------------------------------------------------------------
+
+pub fn scratch_alloc(mut st: MscorwksCoreState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let sz = if bytes == 0u64 { 8u64 } else { bytes }
+    let .Ok(va) = (try st.heap.alloc(0u32, sz)) else { return .None }
+    if (try port_guest_mem.zero(va, sz)).is_err() {
+        let _ = (try st.heap.free(va)).is_ok()
+        return .None
+    }
+    .Some(va)
+}
+
+pub fn scratch_free(mut st: MscorwksCoreState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && !st.destroyed {
+        let _ = (try st.heap.free(va)).is_ok()
+    }
+}
+
+pub fn scratch_guid(mut st: MscorwksCoreState, g: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = scratch_alloc(mut st, GUID_SIZE) else { return .None }
+    if !write_guid(va, g) {
+        scratch_free(mut st, va)
+        return .None
+    }
+    .Some(va)
+}
+
+pub fn scratch_wide_z(mut st: MscorwksCoreState, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let .Some(va) = scratch_alloc(mut st, raw.len()) else { return .None }
+    if !guest_write_slice(va, raw.view_of()) {
+        scratch_free(mut st, va)
+        return .None
+    }
+    .Some(va)
+}
+
+pub fn validated_com_method(obj: u64, slot: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if obj == 0u64 || !readable(obj, 8u64) { return .Err(E_POINTER) }
+    let .Some(vtbl) = guest_rd_u64(obj) else { return .Err(E_POINTER) }
+    if vtbl == 0u64 { return .Err(E_POINTER) }
+    let .Some(off) = checked_mul64(slot.to_u64(), 8u64) else { return .Err(E_POINTER) }
+    let .Some(entry) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
+    if !readable(entry, 8u64) { return .Err(E_POINTER) }
+    let .Some(fn_va) = guest_rd_u64(entry) else { return .Err(E_POINTER) }
+    if fn_va == 0u64 { return .Err(E_POINTER) }
+    if decode_vtable_va(fn_va).is_none() && !MscorwksCoreHost.is_callable(fn_va) {
+        return .Err(E_POINTER)
+    }
+    .Ok(fn_va)
+}
+
+pub fn call_fn_raw(
+    mut st: MscorwksCoreState,
+    fn_va: u64,
+    full_args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if decode_vtable_va(fn_va) is .Some(target) {
+        let a0 = if full_args.len() > 0u64 { full_args[0u64] } else { 0u64 }
+        let a1 = if full_args.len() > 1u64 { full_args[1u64] } else { 0u64 }
+        let a2 = if full_args.len() > 2u64 { full_args[2u64] } else { 0u64 }
+        let a3 = if full_args.len() > 3u64 { full_args[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if full_args.len() > 4u64 {
+            let extra = full_args.len() - 4u64
+            let .Some(sva) = scratch_alloc(mut st, extra * 8u64) else { return .None }
+            for i in 0u64..extra {
+                let _ = guest_wr_u64(sva + i * 8u64, full_args[4u64 + i])
+            }
+            stack_va = sva
+        }
+        let res = dispatch_com_vtable(mut st, target.iface, target.slot, Win64Args.from_regs(a0, a1, a2, a3, stack_va))
+        scratch_free(mut st, stack_va)
+        return .Some(res)
+    }
+    MscorwksCoreHost.call_guest(fn_va, full_args)
+}
+
+pub fn com_call_raw(
+    mut st: MscorwksCoreState,
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Ok(fn_va) = validated_com_method(obj, slot) else { return .None }
+    let full = Vec.with_capacity<u64>(args.len() + 1u64)
+    full.push(obj)
+    for i in 0u64..args.len() {
+        full.push(args[i])
+    }
+    call_fn_raw(mut st, fn_va, full.view_of())
+}
+
+pub fn com_call_hr(
+    mut st: MscorwksCoreState,
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(raw) = com_call_raw(mut st, obj, slot, args) else { return E_POINTER }
+    (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+pub fn com_release(mut st: MscorwksCoreState, obj: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if obj != 0u64 {
+        let _ = com_call_raw(mut st, obj, 2u32, [])
+    }
+}
+
+pub fn com_qi_checked(mut st: MscorwksCoreState, obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if obj == 0u64 { return .Err(E_POINTER) }
+    let .Ok(qi_va) = validated_com_method(obj, 0u32) else { return .Err(E_POINTER) }
+    let .Some(buf) = scratch_alloc(mut st, 24u64) else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid(buf, iid)
+    let _ = guest_wr_u64(buf + 16u64, 0u64)
+    let res = call_fn_raw(mut st, qi_va, [obj, buf, buf + 16u64])
+    let out = guest_rd_u64(buf + 16u64) ?? 0u64
+    scratch_free(mut st, buf)
+    let .Some(raw_hr) = res else { return .Err(E_POINTER) }
+    let hr = (raw_hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    if validated_com_method(out, 2u32).is_err() { return .Err(E_POINTER) }
+    .Ok(out)
+}
+
+pub fn write_wide_sized_u32(
+    st: MscorwksCoreState,
+    text: str,
+    buf_va: u64,
+    pcch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pcch_va == 0u64 || !writable_guest(st, pcch_va, 4u64) { return E_POINTER }
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let needed_units = raw.len() / 2u64
+    if needed_units > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let cap = (guest_rd_u32(pcch_va) ?? 0u32).to_u64()
+    if !guest_wr_u32(pcch_va, needed_units.to_u32()) { return E_POINTER }
+    if buf_va == 0u64 || cap < needed_units { return E_INSUFFICIENT_BUFFER }
+    if !writable_guest(st, buf_va, raw.len()) { return E_POINTER }
+    if !guest_write_slice(buf_va, raw.view_of()) { return E_POINTER }
+    S_OK
+}
+
+pub fn simple_ref_qi(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    kind: u32,
+    expected_iid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if lookup_com(st, this_va, kind).is_none() { return E_INVALIDARG }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != expected_iid { return E_NOINTERFACE }
+    let .Some(entry) = lookup_com(st, this_va, kind) else { return E_INVALIDARG }
+    if !simple_map_inc_ref(mut st, kind, entry.id) { return E_OUTOFMEMORY }
+    if !guest_wr_u64(ppv_va, entry.base) { return E_POINTER }
+    S_OK
+}
+
+priv fn simple_map_inc_ref(mut st: MscorwksCoreState, kind: u32, id: u32) -> bool {
+    if kind == KIND_STATE_MANAGER {
+        let .Some(rc) = st.state_managers.lookup(id) else { return false }
+        if rc == std.u32.MAX { return false }
+        st.state_managers.insert(id, rc + 1u32)
+        return true
+    }
+    if kind == KIND_STORE {
+        let .Some(rc) = st.stores.lookup(id) else { return false }
+        if rc == std.u32.MAX { return false }
+        st.stores.insert(id, rc + 1u32)
+        return true
+    }
+    if kind == KIND_CLR_ASM_ID_MGR {
+        let .Some(rc) = st.clr_asm_mgrs.lookup(id) else { return false }
+        if rc == std.u32.MAX { return false }
+        st.clr_asm_mgrs.insert(id, rc + 1u32)
+        return true
+    }
+    if kind == KIND_CLR_POLICY_MGR {
+        let .Some(rc) = st.clr_policy_mgrs.lookup(id) else { return false }
+        if rc == std.u32.MAX { return false }
+        st.clr_policy_mgrs.insert(id, rc + 1u32)
+        return true
+    }
+    if kind == KIND_IDENTITY_AUTHORITY {
+        let .Some(rc) = st.identity_auths.lookup(id) else { return false }
+        if rc == std.u32.MAX { return false }
+        st.identity_auths.insert(id, rc + 1u32)
+        return true
+    }
+    if kind == KIND_APPID_AUTHORITY {
+        let .Some(rc) = st.appid_auths.lookup(id) else { return false }
+        if rc == std.u32.MAX { return false }
+        st.appid_auths.insert(id, rc + 1u32)
+        return true
+    }
+    false
+}
+
+pub fn simple_ref_add(mut st: MscorwksCoreState, this_va: u64, kind: u32) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, kind) else { return 0u32 }
+    if kind == KIND_STATE_MANAGER {
+        let rc = (st.state_managers.lookup(e.id) ?? 0u32) + 1u32
+        st.state_managers.insert(e.id, rc)
+        return rc
+    }
+    if kind == KIND_STORE {
+        let rc = (st.stores.lookup(e.id) ?? 0u32) + 1u32
+        st.stores.insert(e.id, rc)
+        return rc
+    }
+    if kind == KIND_CLR_ASM_ID_MGR {
+        let rc = (st.clr_asm_mgrs.lookup(e.id) ?? 0u32) + 1u32
+        st.clr_asm_mgrs.insert(e.id, rc)
+        return rc
+    }
+    if kind == KIND_CLR_POLICY_MGR {
+        let rc = (st.clr_policy_mgrs.lookup(e.id) ?? 0u32) + 1u32
+        st.clr_policy_mgrs.insert(e.id, rc)
+        return rc
+    }
+    if kind == KIND_IDENTITY_AUTHORITY {
+        let rc = (st.identity_auths.lookup(e.id) ?? 0u32) + 1u32
+        st.identity_auths.insert(e.id, rc)
+        return rc
+    }
+    if kind == KIND_APPID_AUTHORITY {
+        let rc = (st.appid_auths.lookup(e.id) ?? 0u32) + 1u32
+        st.appid_auths.insert(e.id, rc)
+        return rc
+    }
+    0u32
+}
+
+pub fn simple_ref_release(mut st: MscorwksCoreState, this_va: u64, kind: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, kind) else { return 0u32 }
+    let rc: u32 = 0u32
+    if kind == KIND_STATE_MANAGER {
+        let cur = st.state_managers.lookup(e.id) ?? 0u32
+        if cur > 1u32 { rc = cur - 1u32; st.state_managers.insert(e.id, rc) }
+        else { let _ = st.state_managers.remove(e.id); free_com_header(mut st, e.base, e.num_views) }
+    } else if kind == KIND_STORE {
+        let cur = st.stores.lookup(e.id) ?? 0u32
+        if cur > 1u32 { rc = cur - 1u32; st.stores.insert(e.id, rc) }
+        else { let _ = st.stores.remove(e.id); free_com_header(mut st, e.base, e.num_views) }
+    } else if kind == KIND_CLR_ASM_ID_MGR {
+        let cur = st.clr_asm_mgrs.lookup(e.id) ?? 0u32
+        if cur > 1u32 { rc = cur - 1u32; st.clr_asm_mgrs.insert(e.id, rc) }
+        else { let _ = st.clr_asm_mgrs.remove(e.id); free_com_header(mut st, e.base, e.num_views) }
+    } else if kind == KIND_CLR_POLICY_MGR {
+        let cur = st.clr_policy_mgrs.lookup(e.id) ?? 0u32
+        if cur > 1u32 { rc = cur - 1u32; st.clr_policy_mgrs.insert(e.id, rc) }
+        else { let _ = st.clr_policy_mgrs.remove(e.id); free_com_header(mut st, e.base, e.num_views) }
+    } else if kind == KIND_IDENTITY_AUTHORITY {
+        let cur = st.identity_auths.lookup(e.id) ?? 0u32
+        if cur > 1u32 { rc = cur - 1u32; st.identity_auths.insert(e.id, rc) }
+        else { let _ = st.identity_auths.remove(e.id); free_com_header(mut st, e.base, e.num_views) }
+    } else if kind == KIND_APPID_AUTHORITY {
+        let cur = st.appid_auths.lookup(e.id) ?? 0u32
+        if cur > 1u32 { rc = cur - 1u32; st.appid_auths.insert(e.id, rc) }
+        else { let _ = st.appid_auths.remove(e.id); free_com_header(mut st, e.base, e.num_views) }
+    }
+    rc
+}

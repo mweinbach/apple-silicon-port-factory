@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks.rs, crates/win32-rt/src/misc/mscorwks/,
+// and crates/win32-rt/src/misc/mscoree/{axl,clr_identity,contexts369,fusion_ctx,identity,isolation,legacy_clr,regasm372,tokens}.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/assembly.c
+// (Copyright 2008 James Hawkins), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed host service (`MscorwksCoreHost`, default
+/// `.Unavailable`) bridging `win32_mscorwks_core` to guest memory/heap,
+/// validated callbacks, TLS/FLS, wait/sleep, virtual memory, registry, VFS,
+/// PE loader, crypto digest (SHA-1/SHA-256), Authenticode cert chains,
+/// metadata/CMS/Fusion sibling services, and `mscoree` shared runtime hooks.
+namespace win32_mscorwks_core
+
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostU32Result {
+    Handled(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostU64Result {
+    Handled(u64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI32Result {
+    Handled(i32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult {
+    Handled { pub hr: i32, pub ptr: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostFileId {
+    Id { pub dev: u64, pub ino: u64 }
+}
+
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct HostPinnedFile {
+    pub resolved_path: str
+    pub dev: u64
+    pub ino: u64
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum HostPinnedFileResult {
+    Ok(HostPinnedFile)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum HostRegQueryResult {
+    Found(HostRegValue)
+    NotFound
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum HostRegListResult {
+    Ok(Vec<str>)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum HostStrResult {
+    Ok(str)
+    NotFound
+    Err(i32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct HostDllSearchConfig {
+    pub has_default_mask: bool
+    pub default_mask: u32
+    pub added_dirs: Vec<str>
+    /// `0` = unset (use CWD), `1` = cleared (`SetDllDirectory(NULL)` / `""`), `2` = set.
+    pub legacy_mode: u32
+    pub legacy_dir: str
+}
+
+@derive(Eq, Show)
+pub struct HostLoadedModule {
+    pub base: u64
+    pub image_size: u64
+    pub win_path: str
+}
+
+@derive(Eq, Show)
+pub struct HostParsedManifest {
+    pub attrs: Map<str, str>
+    pub files: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum HostManifestResult {
+    Ok(HostParsedManifest)
+    Err(i32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct HostRegWriteOp {
+    pub hive: u32
+    pub subkey: str
+    pub value_name: str
+    pub reg_type: u32
+    pub data: Vec<u8>
+    pub create_if_missing_only: bool
+}
+
+@derive(Eq, Show)
+pub struct HostRegKeySpec {
+    pub path: str
+    pub value_names: Vec<str>
+    pub value_data: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HostRegAsmOwner {
+    pub dev: u64
+    pub ino: u64
+    pub mvid: [u8; 16]
+    pub digest_sha256: [u8; 32]
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostWaitResult {
+    Object(u32)
+    Abandoned(u32)
+    Timeout
+    IoCompletion
+    Failed(u32)
+    Unavailable
+}
+
+/// Decoupled host hook for `win32_mscorwks_core`. Default layer `.Unavailable`
+/// fails closed.
+pub service MscorwksCoreHost default MscorwksCoreHost.Unavailable {
+    // Guest memory, heap, TLS error slot, and shadow heap gate
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn shadow_heap_on() -> bool
+    fn set_last_error(code: u32)
+    fn last_error() -> u32
+    fn alloc_process_heap(bytes: u64) -> HostPtrResult
+    fn free_process_heap(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+
+    // Guest COM callback execution & validation
+    fn is_callable(fn_va: u64) -> bool
+    fn is_validated_guest_callback(fn_va: u64) -> bool
+    fn callback_generation(fn_va: u64) -> Option<u64>
+    fn has_guest_dispatcher() -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // `IEEMemoryManager` delegation (`kernel32` VM/heap)
+    fn virtual_alloc_from_app(addr: u64, size: u64, alloc_type: u32, protect: u32) -> HostPtrResult
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> HostBoolResult
+    fn virtual_query(addr: u64, buf: u64, len: u64) -> HostU64Result
+    fn virtual_protect(addr: u64, size: u64, new_protect: u32, old_protect_ptr: u64) -> HostBoolResult
+    fn get_process_heap() -> HostPtrResult
+    fn heap_create(options: u32, initial_size: u64, max_size: u64) -> HostPtrResult
+    fn heap_destroy(h_heap: u64) -> HostBoolResult
+    fn heap_alloc(h_heap: u64, flags: u32, bytes: u64) -> HostPtrResult
+    fn heap_free(h_heap: u64, flags: u32, mem: u64) -> HostBoolResult
+    fn heap_validate(h_heap: u64, flags: u32, mem: u64) -> HostBoolResult
+    fn heap_is_live(h_heap: u64) -> HostBoolResult
+    fn get_process_executable_heap() -> HostPtrResult
+
+    // `IExecutionEngine` TLS/FLS & sync/wait/sleep delegation
+    fn current_thread_id() -> u32
+    fn is_thread_a_fiber() -> bool
+    fn runtime_started() -> bool
+    fn tls_alloc_runtime() -> Option<u32>
+    fn tls_get(index: u32) -> u64
+    fn tls_set(index: u32, val: u64) -> bool
+    fn fls_alloc_runtime() -> Option<u32>
+    fn fls_get(index: u32) -> u64
+    fn fls_set(index: u32, val: u64) -> bool
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> HostU32Result
+    fn sleep_ex(timeout_ms: u32, alertable: bool) -> HostU32Result
+    fn wait_cookie(cookie: u64, timeout_ms: u32, alertable: bool) -> HostWaitResult
+    fn notify_cookie(cookie: u64, count: u32)
+    fn random_u8_15() -> Option<[u8; 15]>
+
+    // Environment, registry, and special directories
+    fn get_env(name: str) -> Option<str>
+    fn reg_query_value(hive: u32, subkey: str, value_name: str) -> HostRegQueryResult
+    fn reg_enum_subkeys(hive: u32, subkey: str, limit: u64) -> HostRegListResult
+    fn reg_commit_batch(ops: [HostRegWriteOp]) -> HostU32Result
+    fn reg_apply_com_classes(owner: HostRegAsmOwner, keys: [HostRegKeySpec], category: HostRegKeySpec, remove: bool) -> HostU32Result
+    fn local_app_data() -> HostStrResult
+    fn windows_dir() -> Option<str>
+    fn system_dir() -> Option<str>
+    fn cwd() -> Option<str>
+
+    // VFS, paths, and PE loader
+    fn has_fixed_mount_root(win_path: str) -> bool
+    fn resolve_dos_target(win_path: str) -> Option<str>
+    fn read_guest_file(win_path: str, max_bytes: u64, require_fixed_mount: bool) -> HostBytesResult
+    fn pin_and_read_file(win_path: str, max_bytes: u64) -> HostPinnedFileResult
+    fn path_exists(win_path: str) -> HostBoolResult
+    fn regular_child_exists(dir_path: str, child: str) -> HostBoolResult
+    fn lock_sentinel(dir_path: str, child: str) -> HostU64Result
+    fn verify_and_unlock_sentinel(token: u64) -> HostU32Result
+    fn copy_file_if_missing(src_path: str, dst_path: str) -> bool
+    fn dll_search_config() -> Option<HostDllSearchConfig>
+    fn has_loader() -> bool
+    fn loader_main_exe() -> Option<u64>
+    fn loader_module_handle(name: str) -> Option<u64>
+    fn loader_module_path(hmod: u64) -> Option<str>
+    fn loader_module_image_size(hmod: u64) -> Option<u64>
+    fn loader_loaded_modules() -> Vec<HostLoadedModule>
+    fn loader_is_module_live(hmod: u64) -> bool
+    fn loader_is_builtin(hmod: u64) -> bool
+    fn loader_mapped_identity(hmod: u64) -> Option<(u64, u64)>
+    fn loader_load_verified_library(win_path: str, bytes: [u8]) -> HostU64Result
+    fn loader_free_library(hmod: u64)
+    fn loader_get_proc_address(hmod: u64, name: str) -> Option<u64>
+    fn loader_is_guest_pe_code(va: u64) -> bool
+    fn loader_module_from_address(va: u64) -> Option<u64>
+
+    // Crypto digests & Authenticode / `crypt32` (delegated to host)
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]>
+    fn sha256_digest(data: [u8]) -> Option<[u8; 32]>
+    fn registered_subject_cn(cert_handle: u64) -> HostStrResult
+    fn cert_get_chain(cert_ctx: u64, store: u64, para: u64, flags: u32) -> HostPtrResult
+    fn cert_free_chain(chain_ctx: u64)
+
+    // Cross-DLL CLR / COM / sibling-slice services
+    fn metadata_get_dispenser(clsid: port_bytes.Guid, riid: port_bytes.Guid) -> HostI32PtrResult
+    fn initialize_fusion() -> HostI32Result
+    fn create_assembly_name_object(display: str, flags: u32) -> HostI32PtrResult
+    fn get_md_internal_from_public(pub_iface: u64, riid: port_bytes.Guid) -> HostI32PtrResult
+    fn create_cms_from_xml(bytes: [u8], riid: port_bytes.Guid) -> HostI32PtrResult
+    fn parse_store_manifest(bytes: [u8]) -> HostManifestResult
+    fn load_string_rc(res_id: u32) -> Option<str>
+    fn format_system_message(code: u32) -> Option<str>
+    fn create_error_info() -> HostI32PtrResult
+    fn set_error_info(reserved: u32, err_info: u64) -> HostI32Result
+    fn legacy_bind() -> HostI32Result
+    fn get_cor_runtime_host() -> HostPtrResult
+    fn get_clr_runtime_host() -> HostPtrResult
+    fn get_shared_perf_contexts() -> HostPtrResult
+    fn regasm_run_override(hmod: u64, unregister: bool) -> HostI32Result
+}
+
+pub layer MscorwksCoreHost.Unavailable: MscorwksCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn shadow_heap_on() -> bool { false }
+    fn set_last_error(_code: u32) {}
+    fn last_error() -> u32 { 0u32 }
+    fn alloc_process_heap(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn free_process_heap(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn is_validated_guest_callback(_fn_va: u64) -> bool { false }
+    fn callback_generation(_fn_va: u64) -> Option<u64> { .None }
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn virtual_alloc_from_app(_a: u64, _s: u64, _t: u32, _p: u32) -> HostPtrResult { .Unavailable }
+    fn virtual_free(_a: u64, _s: u64, _t: u32) -> HostBoolResult { .Unavailable }
+    fn virtual_query(_a: u64, _b: u64, _l: u64) -> HostU64Result { .Unavailable }
+    fn virtual_protect(_a: u64, _s: u64, _np: u32, _op: u64) -> HostBoolResult { .Unavailable }
+    fn get_process_heap() -> HostPtrResult { .Unavailable }
+    fn heap_create(_o: u32, _i: u64, _m: u64) -> HostPtrResult { .Unavailable }
+    fn heap_destroy(_h: u64) -> HostBoolResult { .Unavailable }
+    fn heap_alloc(_h: u64, _f: u32, _b: u64) -> HostPtrResult { .Unavailable }
+    fn heap_free(_h: u64, _f: u32, _m: u64) -> HostBoolResult { .Unavailable }
+    fn heap_validate(_h: u64, _f: u32, _m: u64) -> HostBoolResult { .Unavailable }
+    fn heap_is_live(_h: u64) -> HostBoolResult { .Unavailable }
+    fn get_process_executable_heap() -> HostPtrResult { .Unavailable }
+
+    fn current_thread_id() -> u32 { 0u32 }
+    fn is_thread_a_fiber() -> bool { false }
+    fn runtime_started() -> bool { false }
+    fn tls_alloc_runtime() -> Option<u32> { .None }
+    fn tls_get(_index: u32) -> u64 { 0u64 }
+    fn tls_set(_index: u32, _val: u64) -> bool { false }
+    fn fls_alloc_runtime() -> Option<u32> { .None }
+    fn fls_get(_index: u32) -> u64 { 0u64 }
+    fn fls_set(_index: u32, _val: u64) -> bool { false }
+    fn wait_for_single_object(_h: u64, _ms: u32) -> HostU32Result { .Unavailable }
+    fn sleep_ex(_ms: u32, _alertable: bool) -> HostU32Result { .Unavailable }
+    fn wait_cookie(_cookie: u64, _ms: u32, _alertable: bool) -> HostWaitResult { .Unavailable }
+    fn notify_cookie(_cookie: u64, _count: u32) {}
+    fn random_u8_15() -> Option<[u8; 15]> { .None }
+
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn reg_query_value(_hive: u32, _sub: str, _val: str) -> HostRegQueryResult { .Unavailable }
+    fn reg_enum_subkeys(_hive: u32, _sub: str, _lim: u64) -> HostRegListResult { .Unavailable }
+    fn reg_commit_batch(_ops: [HostRegWriteOp]) -> HostU32Result { .Unavailable }
+    fn reg_apply_com_classes(_o: HostRegAsmOwner, _k: [HostRegKeySpec], _c: HostRegKeySpec, _r: bool) -> HostU32Result { .Unavailable }
+    fn local_app_data() -> HostStrResult { .Unavailable }
+    fn windows_dir() -> Option<str> { .None }
+    fn system_dir() -> Option<str> { .None }
+    fn cwd() -> Option<str> { .None }
+
+    fn has_fixed_mount_root(_p: str) -> bool { false }
+    fn resolve_dos_target(_p: str) -> Option<str> { .None }
+    fn read_guest_file(_p: str, _m: u64, _rf: bool) -> HostBytesResult { .Unavailable }
+    fn pin_and_read_file(_p: str, _m: u64) -> HostPinnedFileResult { .Unavailable }
+    fn path_exists(_p: str) -> HostBoolResult { .Unavailable }
+    fn regular_child_exists(_d: str, _c: str) -> HostBoolResult { .Unavailable }
+    fn lock_sentinel(_d: str, _c: str) -> HostU64Result { .Unavailable }
+    fn verify_and_unlock_sentinel(_t: u64) -> HostU32Result { .Unavailable }
+    fn copy_file_if_missing(_s: str, _d: str) -> bool { false }
+    fn dll_search_config() -> Option<HostDllSearchConfig> { .None }
+    fn has_loader() -> bool { false }
+    fn loader_main_exe() -> Option<u64> { .None }
+    fn loader_module_handle(_n: str) -> Option<u64> { .None }
+    fn loader_module_path(_h: u64) -> Option<str> { .None }
+    fn loader_module_image_size(_h: u64) -> Option<u64> { .None }
+    fn loader_loaded_modules() -> Vec<HostLoadedModule> { [] }
+    fn loader_is_module_live(_h: u64) -> bool { false }
+    fn loader_is_builtin(_h: u64) -> bool { false }
+    fn loader_mapped_identity(_h: u64) -> Option<(u64, u64)> { .None }
+    fn loader_load_verified_library(_p: str, _b: [u8]) -> HostU64Result { .Unavailable }
+    fn loader_free_library(_h: u64) {}
+    fn loader_get_proc_address(_h: u64, _n: str) -> Option<u64> { .None }
+    fn loader_is_guest_pe_code(_va: u64) -> bool { false }
+    fn loader_module_from_address(_va: u64) -> Option<u64> { .None }
+
+    fn sha1_digest(_data: [u8]) -> Option<[u8; 20]> { .None }
+    fn sha256_digest(_data: [u8]) -> Option<[u8; 32]> { .None }
+    fn registered_subject_cn(_cert: u64) -> HostStrResult { .Unavailable }
+    fn cert_get_chain(_c: u64, _s: u64, _p: u64, _f: u32) -> HostPtrResult { .Unavailable }
+    fn cert_free_chain(_c: u64) {}
+
+    fn metadata_get_dispenser(_clsid: port_bytes.Guid, _riid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn initialize_fusion() -> HostI32Result { .Unavailable }
+    fn create_assembly_name_object(_d: str, _f: u32) -> HostI32PtrResult { .Unavailable }
+    fn get_md_internal_from_public(_p: u64, _r: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn create_cms_from_xml(_b: [u8], _r: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn parse_store_manifest(_b: [u8]) -> HostManifestResult { .Unavailable }
+    fn load_string_rc(_id: u32) -> Option<str> { .None }
+    fn format_system_message(_c: u32) -> Option<str> { .None }
+    fn create_error_info() -> HostI32PtrResult { .Unavailable }
+    fn set_error_info(_r: u32, _e: u64) -> HostI32Result { .Unavailable }
+    fn legacy_bind() -> HostI32Result { .Unavailable }
+    fn get_cor_runtime_host() -> HostPtrResult { .Unavailable }
+    fn get_clr_runtime_host() -> HostPtrResult { .Unavailable }
+    fn get_shared_perf_contexts() -> HostPtrResult { .Unavailable }
+    fn regasm_run_override(_h: u64, _u: bool) -> HostI32Result { .Unavailable }
+}

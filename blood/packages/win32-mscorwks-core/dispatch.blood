@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks.rs and
+// third_party/wine-12/dlls/mscorwks/mscorwks.spec, cross-checked against
+// db/win32_apis.tsv and db/wine12_exports.tsv.
+// Copyright 2008 James Hawkins and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Export catalog (`82` `mscorwks.dll` exports: `30` local `.FnPtr` + `43`
+/// `.Forward` -> `mscoree.dll` + `9` `.Forward` -> `fusion.dll`; `0` fixed
+/// ordinals; `0` `.DataPtr`), `DllRegistry` registration, VA/token helpers,
+/// and Win64 ABI dispatch for `win32_mscorwks_core` (slot `0x80`).
+namespace win32_mscorwks_core
+
+/// ASCII-sorted `mscorwks.dll` local `.FnPtr` exports (ids `0..30`).
+pub const EXPORT_NAMES: [str; 30] = [
+    "CertCreateAuthenticodeLicense",
+    "CertFreeAuthenticodeSignerInfo",
+    "CertFreeAuthenticodeTimestamperInfo",
+    "CopyPDBs",
+    "CreateApplicationContext",
+    "DllGetClassObjectInternal",
+    "EEDllRegisterServer",
+    "EEDllUnregisterServer",
+    "GetAppIdAuthority",
+    "GetAssemblyIdentityFromFile",
+    "GetCLRIdentityManager",
+    "GetHistoryFileDirectory",
+    "GetIdentityAuthority",
+    "GetPermissionRequests",
+    "GetPrivateContextsPerfCounters",
+    "GetUserStateManager",
+    "GetUserStateManagerInternal",
+    "GetUserStore",
+    "GetUserStoreInternal",
+    "IEE",
+    "LegacyNGenCreateZapper",
+    "LegacyNGenFreeZapper",
+    "LegacyNGenTryEnumerateFusionCache",
+    "PostErrorVA",
+    "PreBindAssembly",
+    "PreBindAssemblyEx",
+    "TranslateSecurityAttributes",
+    "_AxlGetIssuerPublicKeyHash",
+    "_AxlPublicKeyBlobToPublicKeyToken",
+    "_AxlRSAKeyValueToPublicKeyToken",
+]
+
+pub const MSCOREE_FORWARD_COUNT: u64 = 43u64
+pub const FUSION_FORWARD_COUNT: u64 = 9u64
+
+/// ASCII-sorted `mscorwks.dll` -> `mscoree.dll` `.Forward` exports (`43`).
+pub const MSCOREE_FORWARD_NAMES: [str; 43] = [
+    "ClrCreateManagedInstance",
+    "CoEEShutDownCOM",
+    "CoInitializeCor",
+    "CoInitializeEE",
+    "CoUninitializeCor",
+    "CoUninitializeEE",
+    "CorExitProcess",
+    "CorMarkThreadInThreadPool",
+    "GetAssemblyMDImport",
+    "GetHashFromAssemblyFile",
+    "GetHashFromAssemblyFileW",
+    "GetHashFromBlob",
+    "GetHashFromFile",
+    "GetHashFromFileW",
+    "GetHashFromHandle",
+    "LoadStringRC",
+    "LoadStringRCEx",
+    "MetaDataGetDispenser",
+    "ReOpenMetaDataWithMemory",
+    "ReOpenMetaDataWithMemoryEx",
+    "StrongNameCompareAssemblies",
+    "StrongNameErrorInfo",
+    "StrongNameFreeBuffer",
+    "StrongNameGetBlob",
+    "StrongNameGetBlobFromImage",
+    "StrongNameGetPublicKey",
+    "StrongNameHashSize",
+    "StrongNameKeyDelete",
+    "StrongNameKeyGen",
+    "StrongNameKeyGenEx",
+    "StrongNameKeyInstall",
+    "StrongNameSignatureGeneration",
+    "StrongNameSignatureGenerationEx",
+    "StrongNameSignatureSize",
+    "StrongNameSignatureVerification",
+    "StrongNameSignatureVerificationEx",
+    "StrongNameSignatureVerificationFromImage",
+    "StrongNameTokenFromAssembly",
+    "StrongNameTokenFromAssemblyEx",
+    "StrongNameTokenFromPublicKey",
+    "_CorDllMain",
+    "_CorExeMain",
+    "_CorExeMain2",
+]
+
+/// ASCII-sorted `mscorwks.dll` -> `fusion.dll` `.Forward` exports (`9`).
+pub const FUSION_FORWARD_NAMES: [str; 9] = [
+    "ClearDownloadCache",
+    "CompareAssemblyIdentity",
+    "CreateAssemblyCache",
+    "CreateAssemblyEnum",
+    "CreateAssemblyNameObject",
+    "CreateInstallReferenceEnum",
+    "GetCachePath",
+    "InitializeFusion",
+    "NukeDownloadedCache",
+]
+
+/// Return the owning lowercase DLL name (`"mscorwks.dll"`) for valid `id`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    if id.to_u64() < EXPORT_COUNT {
+        .Some(MSCORWKS_DLL.clone())
+    } else {
+        .None
+    }
+}
+
+/// Return the exact symbol name for local export slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < EXPORT_COUNT {
+        .Some(EXPORT_NAMES[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Look up the local export slot `id` (`0..EXPORT_COUNT`) for exact symbol `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the forwarder symbol name at index `id` (`0..FORWARD_COUNT`).
+pub fn forward_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < MSCOREE_FORWARD_COUNT {
+        return .Some(MSCOREE_FORWARD_NAMES[idx].clone())
+    }
+    let f_off = idx - MSCOREE_FORWARD_COUNT
+    if f_off < FUSION_FORWARD_COUNT {
+        return .Some(FUSION_FORWARD_NAMES[f_off].clone())
+    }
+    .None
+}
+
+/// Return the full list of `52` `.Forward` descriptors (`43` `mscoree.dll` + `9` `fusion.dll`).
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out = Vec.with_capacity<ForwardExport>(FORWARD_COUNT)
+    for i in 0u64..MSCOREE_FORWARD_COUNT {
+        let nm = MSCOREE_FORWARD_NAMES[i]
+        out.push(ForwardExport {
+            dll: MSCORWKS_DLL.clone()
+            name: nm.clone()
+            target_dll: MSCOREE_DLL.clone()
+            target_name: nm.clone()
+        })
+    }
+    for i in 0u64..FUSION_FORWARD_COUNT {
+        let nm = FUSION_FORWARD_NAMES[i]
+        out.push(ForwardExport {
+            dll: MSCORWKS_DLL.clone()
+            name: nm.clone()
+            target_dll: FUSION_DLL.clone()
+            target_name: nm.clone()
+        })
+    }
+    out
+}
+
+/// Return the fixed PE32+ ordinal for slot `id` (`mscorwks.spec` has none).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_st: MscorwksCoreState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for local export slot `id`.
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic export VA relative to `(base, stride)` back into slot `id`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || decode_vtable_va(va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration (preserves existing concrete / non-stub entries)
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Validate `(base, stride)` and register all `30` local `.FnPtr` exports and
+/// `52` `.Forward` exports (`43` `mscoree.dll` + `9` `fusion.dll`) on
+/// `mscorwks.dll`, preserving existing direct concrete (or non-stub for
+/// forwards) entries while upgrading `.WineStub` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, MSCORWKS_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(MSCORWKS_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    for i in 0u64..MSCOREE_FORWARD_COUNT {
+        let name = MSCOREE_FORWARD_NAMES[i]
+        if has_direct_non_stub(reg, MSCORWKS_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(MSCORWKS_DLL, .Name(name.clone()), MSCOREE_DLL, .Name(name.clone()))
+            stats.fwd_added += 1u64
+        }
+    }
+    for i in 0u64..FUSION_FORWARD_COUNT {
+        let name = FUSION_FORWARD_NAMES[i]
+        if has_direct_non_stub(reg, MSCORWKS_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(MSCORWKS_DLL, .Name(name.clone()), FUSION_DLL, .Name(name.clone()))
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `30` local `.FnPtr` exports and `52` `.Forward` exports at
+/// default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable dispatch (`22` interfaces)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_com_vtable(
+    mut st: MscorwksCoreState,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    match iface {
+        0u32 => dispatch_execution_engine_slot(mut st, slot, a)
+        1u32 => dispatch_ee_memory_slot(st, slot, a)
+        2u32 => dispatch_state_manager_slot(mut st, slot, a)
+        3u32 => dispatch_store_slot(mut st, slot, a)
+        4u32 => dispatch_enum_store_asm_slot(mut st, slot, a)
+        5u32 => dispatch_enum_store_file_slot(mut st, slot, a)
+        6u32 => dispatch_app_context_slot(mut st, slot, a)
+        7u32 => dispatch_class_factory_slot(mut st, slot, a)
+        8u32 => dispatch_clr_asm_id_mgr_slot(mut st, slot, a)
+        9u32 => dispatch_clr_ref_list_slot(mut st, slot, a)
+        10u32 => dispatch_clr_str_enum_slot(mut st, false, slot, a)
+        11u32 => dispatch_clr_str_enum_slot(mut st, true, slot, a)
+        12u32 => dispatch_clr_policy_mgr_slot(mut st, slot, a)
+        13u32 => dispatch_identity_authority_slot(mut st, slot, a)
+        14u32 => dispatch_appid_authority_slot(mut st, slot, a)
+        15u32 => dispatch_identity_slot(mut st, true, slot, a)
+        16u32 => dispatch_identity_slot(mut st, false, slot, a)
+        17u32 => dispatch_enum_identity_attr_slot(mut st, slot, a)
+        18u32 => dispatch_appid_slot(mut st, true, slot, a)
+        19u32 => dispatch_appid_slot(mut st, false, slot, a)
+        20u32 => dispatch_enum_identity_list_slot(mut st, true, slot, a)
+        21u32 => dispatch_enum_identity_list_slot(mut st, false, slot, a)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primary Win64 ABI dispatch (`30` exports)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_by_id_with_host(
+    mut st: MscorwksCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if st.destroyed { return .None }
+    match id {
+        0u32 => .Some(hr_to_rax(op_cert_create_authenticode_license(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64))))
+        1u32 => .Some(hr_to_rax(op_cert_free_authenticode_signer_info(mut st, a.rcx)))
+        2u32 => .Some(hr_to_rax(op_cert_free_authenticode_timestamper_info(st, a.rcx)))
+        3u32 => .Some(hr_to_rax(op_copy_pdbs(mut st, a.rcx)))
+        4u32 => .Some(hr_to_rax(op_create_application_context(mut st, a.rcx, a.rdx)))
+        5u32 => .Some(hr_to_rax(op_dll_get_class_object_internal(mut st, a.rcx, a.rdx, a.r8)))
+        6u32 => .Some(hr_to_rax(op_ee_dll_register_server(a.rcx, false)))
+        7u32 => .Some(hr_to_rax(op_ee_dll_register_server(a.rcx, true)))
+        8u32 => .Some(hr_to_rax(op_get_app_id_authority(mut st, a.rcx)))
+        9u32 => .Some(hr_to_rax(op_get_assembly_identity_from_file(mut st, a.rcx, a.rdx, a.r8)))
+        10u32 => .Some(hr_to_rax(op_get_clr_identity_manager(mut st, a.rcx, a.rdx)))
+        11u32 => .Some(hr_to_rax(op_get_history_file_directory(st, a.rcx, a.rdx)))
+        12u32 => .Some(hr_to_rax(op_get_identity_authority(mut st, a.rcx)))
+        13u32 => .Some(hr_to_rax(op_get_permission_requests(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))))
+        14u32 => .Some(op_get_private_contexts_perf_counters(mut st))
+        15u32 => .Some(hr_to_rax(op_dfshim_forward(mut st, true, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        16u32 => .Some(hr_to_rax(op_get_user_state_manager_internal(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        17u32 => .Some(hr_to_rax(op_dfshim_forward(mut st, false, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        18u32 => .Some(hr_to_rax(op_get_user_store_internal(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        19u32 => .Some(op_iee(mut st))
+        20u32 => .Some(hr_to_rax(op_legacy_ngen_create_zapper(mut st, a.rcx, a.rdx)))
+        21u32 => .Some(hr_to_rax(op_legacy_ngen_free_zapper(mut st, a.rcx)))
+        22u32 => .Some(hr_to_rax(op_legacy_ngen_try_enumerate_fusion_cache(st, a.rcx, a.rdx, a.u8(2u64), a.u8(3u64))))
+        23u32 => .Some(hr_to_rax(op_post_error_va(mut st, a.i32(0u64), a.rdx)))
+        24u32 => .Some(hr_to_rax(op_pre_bind_assembly(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        25u32 => .Some(hr_to_rax(op_pre_bind_assembly_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        26u32 => .Some(hr_to_rax(op_translate_security_attributes(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        27u32 => .Some(hr_to_rax(op_axl_get_issuer_public_key_hash(mut st, a.rcx, a.rdx)))
+        28u32 => .Some(hr_to_rax(op_axl_public_key_blob_to_token(mut st, a.rcx, a.rdx)))
+        29u32 => .Some(hr_to_rax(op_axl_rsa_key_value_to_token(mut st, a.rcx, a.rdx, a.r8)))
+        _ => .None
+    }
+}
+
+pub fn dispatch_by_id(
+    mut st: MscorwksCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksCoreHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: MscorwksCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: MscorwksCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksCoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: MscorwksCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: MscorwksCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksCoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: MscorwksCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: MscorwksCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksCoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    }
+}
+
+pub fn dispatch_by_name(
+    mut st: MscorwksCoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}

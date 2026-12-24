@@ -1,0 +1,919 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/state381.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local user state manager (`GetUserStateManagerInternal`,
+/// `IStateManager` 7 slots), including bit-exact `RtlHashLUnicodeString`,
+/// `RtlGenerateDefinitionAppIdUnicodeKeyForm`, family/group key-form helpers,
+/// and retail Base32 8.3 path formatting.
+namespace win32_mscorwks_core
+
+priv const SM_RUNNING_STATE_STARTING: u32 = 1u32
+priv const SM_RUNNING_STATE_RUNNING: u32 = 2u32
+priv const SM_DISP_STARTING: u32 = 0x0000_0001u32
+priv const SM_DISP_RUNNING: u32 = 0x0000_0002u32
+priv const SM_DISP_RUNNING_FIRST_TIME: u32 = 0x0002_0002u32
+
+priv const SM_REG_ROOT: str = "Software\\Classes\\Software\\Microsoft\\Windows\\CurrentVersion\\Deployment\\SideBySide\\2.0\\StateManager"
+priv const SM_SHELL_FOLDERS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders"
+priv const SM_BASE32_ALPHA: str = "0123456789ABCDEGHJKLMNOPQRTVWXYZ"
+
+priv const SM_MAX_LIVE: u64 = 128u64
+priv const SM_MAX_APP_PATH: u64 = 32u64
+priv const SM_MAX_ATTRS: u64 = 64u64
+priv const SM_MAX_STR_CHARS: u64 = 4096u64
+priv const SM_MAX_REG_BYTES: u64 = 16u64 * 1024u64
+priv const SM_MAX_INPUT_SIZE: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Identity / AppId snapshot & retail key-form hashing
+// ---------------------------------------------------------------------------
+
+pub struct SmAttr {
+    pub ns: str
+    pub name_lower: str
+    pub display_name: str
+    pub value: str
+}
+
+pub struct SmIdentity {
+    /// Sorted by `(ns != "", ns, name_lower)` matching `id_compare_attributes`.
+    pub attrs: Vec<SmAttr>
+}
+
+pub fn SmIdentity.new() -> SmIdentity { SmIdentity { attrs: [] } }
+
+priv fn sm_attr_key_lt(a: SmAttr, b: SmAttr) -> bool {
+    let ane = !a.ns.is_empty()
+    let bne = !b.ns.is_empty()
+    if ane != bne { return !ane }
+    if a.ns != b.ns { return str_lt(a.ns, b.ns) }
+    str_lt(a.name_lower, b.name_lower)
+}
+
+priv fn sm_attr_key_eq(a: SmAttr, ns: str, name_lower: str) -> bool {
+    a.ns == ns && a.name_lower == name_lower
+}
+
+priv fn sm_attr_clone(a: SmAttr) -> SmAttr {
+    SmAttr {
+        ns: a.ns.clone()
+        name_lower: a.name_lower.clone()
+        display_name: a.display_name.clone()
+        value: a.value.clone()
+    }
+}
+
+pub fn SmIdentity.insert(mut id: SmIdentity, ns: str, name: str, value: str) {
+    let nl = ascii_lower(name)
+    let item = SmAttr { ns: ns.clone(), name_lower: nl.clone(), display_name: name.clone(), value: value.clone() }
+    for i in 0u64..id.attrs.len() {
+        if sm_attr_key_eq(id.attrs[i], ns, nl) {
+            id.attrs[i] = move item
+            return
+        }
+        if sm_attr_key_lt(item, id.attrs[i]) {
+            id.attrs.push(move item)
+            let j = id.attrs.len() - 1u64
+            while j > i {
+                let tmp = sm_attr_clone(id.attrs[j])
+                let prev = sm_attr_clone(id.attrs[j - 1u64])
+                id.attrs[j] = move prev
+                id.attrs[j - 1u64] = move tmp
+                j -= 1u64
+            }
+            return
+        }
+    }
+    id.attrs.push(move item)
+}
+
+pub fn SmIdentity.contains(id: SmIdentity, ns: str, name_lower: str) -> bool {
+    for i in 0u64..id.attrs.len() {
+        if sm_attr_key_eq(id.attrs[i], ns, name_lower) { return true }
+    }
+    false
+}
+
+pub fn SmIdentity.get_null_ns(id: SmIdentity, name_lower: str) -> Option<str> {
+    for i in 0u64..id.attrs.len() {
+        if id.attrs[i].ns.is_empty() && id.attrs[i].name_lower == name_lower {
+            return .Some(id.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn SmIdentity.canonical_eq(a: SmIdentity, b: SmIdentity) -> bool {
+    if a.attrs.len() != b.attrs.len() { return false }
+    for i in 0u64..a.attrs.len() {
+        if a.attrs[i].ns != b.attrs[i].ns
+            || a.attrs[i].name_lower != b.attrs[i].name_lower
+            || !ascii_eq_ci(a.attrs[i].value, b.attrs[i].value)
+        {
+            return false
+        }
+    }
+    true
+}
+
+pub fn SmIdentity.clone_copy(id: SmIdentity) -> SmIdentity {
+    let out = Vec.with_capacity<SmAttr>(id.attrs.len())
+    for i in 0u64..id.attrs.len() {
+        out.push(SmAttr {
+            ns: id.attrs[i].ns.clone()
+            name_lower: id.attrs[i].name_lower.clone()
+            display_name: id.attrs[i].display_name.clone()
+            value: id.attrs[i].value.clone()
+        })
+    }
+    SmIdentity { attrs: move out }
+}
+
+pub struct SmAppId {
+    pub subscription_id: Option<str>
+    pub codebase: Option<str>
+    pub components: Vec<SmIdentity>
+}
+
+priv fn opt_str_eq_empty(a: Option<str>, b: Option<str>) -> bool {
+    let sa = a ?? ""
+    let sb = b ?? ""
+    sa == sb
+}
+
+pub fn SmAppId.canonical_eq(a: SmAppId, b: SmAppId) -> bool {
+    if !opt_str_eq_empty(a.subscription_id, b.subscription_id)
+        || !opt_str_eq_empty(a.codebase, b.codebase)
+        || a.components.len() != b.components.len()
+    {
+        return false
+    }
+    for i in 0u64..a.components.len() {
+        if !a.components[i].canonical_eq(b.components[i]) { return false }
+    }
+    true
+}
+
+/// Retail `RtlHashLUnicodeString` (`mscorwks.dll` RVA `0x2c1b60`).
+pub fn rtl_hash_lunicode(s: str, downcase: bool) -> u64 {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let h0: u64 = 0u64
+    let h1: u64 = 0u64
+    let h2: u64 = 0u64
+    let h3: u64 = 0u64
+    for idx in 0u64..units.len() {
+        let u = units[idx]
+        let c = if downcase && u >= 0x0041u16 && u <= 0x005Au16 {
+            (u + 0x0020u16).to_u64()
+        } else {
+            u.to_u64()
+        }
+        let lane = idx & 3u64
+        if lane == 0u64 { h0 = wrap_add_u64(wrap_mul_u64(h0, 0x1_003Fu64), c) }
+        else if lane == 1u64 { h1 = wrap_add_u64(wrap_mul_u64(h1, 0x1_003Fu64), c) }
+        else if lane == 2u64 { h2 = wrap_add_u64(wrap_mul_u64(h2, 0x1_003Fu64), c) }
+        else { h3 = wrap_add_u64(wrap_mul_u64(h3, 0x1_003Fu64), c) }
+    }
+    let res = wrap_mul_u64(h1, 0xFFFF_FFDC_0000_0051u64)
+    res = wrap_add_u64(res, h3)
+    res = wrap_add_u64(res, wrap_mul_u64(h0, 0x0000_01E5_FFFF_FD27u64))
+    res = wrap_add_u64(res, wrap_mul_u64(h2, 0x0000_0001_FFFF_FFF7u64))
+    res
+}
+
+pub fn rtl_hash_def_identity(id: SmIdentity, ignore_version: bool) -> u64 {
+    let mult = 0x0000_0001_FFFF_FFF7u64
+    let full: u64 = 0u64
+    let no_ver: u64 = 0u64
+    for i in 0u64..id.attrs.len() {
+        let a = id.attrs[i]
+        let ns_h = if !a.ns.is_empty() { rtl_hash_lunicode(a.ns, false) } else { 0u64 }
+        let nm_h = if !a.name_lower.is_empty() { rtl_hash_lunicode(a.name_lower, true) } else { 0u64 }
+        let nn_h = wrap_add_u64(wrap_mul_u64(ns_h, mult), nm_h)
+        let v_h = rtl_hash_lunicode(a.value, true)
+        let a_h = wrap_add_u64(wrap_mul_u64(nn_h, mult), v_h)
+        full = wrap_add_u64(wrap_mul_u64(full, mult), a_h)
+        if !(a.ns.is_empty() && a.name_lower == "version") {
+            no_ver = wrap_add_u64(wrap_mul_u64(no_ver, mult), a_h)
+        }
+    }
+    if full == 0u64 { full = 1u64 }
+    if no_ver == 0u64 { no_ver = 1u64 }
+    if ignore_version { no_ver } else { full }
+}
+
+pub fn rtl_hash_def_app_id(app: SmAppId, ignore_version: bool) -> u64 {
+    let h_cb = match app.codebase.clone() {
+        .Some(s) => if s.is_empty() { 0u64 } else { rtl_hash_lunicode(s, false) }
+        .None => 0u64
+    }
+    let h_sub = match app.subscription_id.clone() {
+        .Some(s) => if s.is_empty() { 0u64 } else { rtl_hash_lunicode(s, false) }
+        .None => 0u64
+    }
+    let h_list: u64 = 0u64
+    for i in 0u64..app.components.len() {
+        h_list = wrap_add_u64(wrap_mul_u64(h_list, 0x1_003Fu64), rtl_hash_def_identity(app.components[i], ignore_version))
+    }
+    if h_list == 0u64 { h_list = 1u64 }
+    let t = wrap_add_u64(wrap_mul_u64(h_cb, 0x1_003Fu64), h_list)
+    wrap_add_u64(wrap_mul_u64(t, 0x1_003Fu64), h_sub)
+}
+
+priv fn sanitize_and_append(mut out: str, sep: u8, raw: str, max_len: u64) {
+    if raw.is_empty() || max_len < 2u64 { return }
+    let san: Vec<u8> = []
+    for c in raw.chars() {
+        let cu: u32 = c
+        let folded: u32 = if cu >= 0x41u32 && cu <= 0x5Au32 { cu + 0x20u32 } else { cu }
+        if (folded >= 0x30u32 && folded <= 0x39u32)
+            || (folded >= 0x61u32 && folded <= 0x7Au32)
+            || folded == 0x2Du32
+            || folded == 0x2Eu32
+            || folded == 0x5Fu32
+        {
+            san.push(folded.to_u8())
+        }
+    }
+    if san.is_empty() { return }
+    if !out.is_empty() && sep != 0u8 && sep < 128u8 { std.text.push_byte(mut out, sep) }
+    if san.len() <= max_len {
+        for i in 0u64..san.len() { std.text.push_byte(mut out, san[i] & 127u8) }
+        return
+    }
+    let buf = Vec.with_capacity<u8>(max_len)
+    for _ in 0u64..max_len { buf.push(63u8) }
+    let front_i: u64 = 0u64
+    let back_i = san.len() - 1u64
+    let rsi: u64 = 0u64
+    let r13 = max_len - 1u64
+    let truncated = false
+    while front_i <= back_i {
+        let fc = san[front_i]
+        front_i += 1u64
+        let has_bc = front_i <= back_i
+        let bc: u8 = if has_bc {
+            let v = san[back_i]
+            back_i -= 1u64
+            v
+        } else { 0u8 }
+        buf[rsi] = fc
+        rsi += 1u64
+        if !has_bc { break }
+        if rsi > r13 { truncated = true; break }
+        buf[r13] = bc
+        if r13 == 0u64 { truncated = front_i <= back_i; break }
+        r13 -= 1u64
+        if r13 < rsi {
+            if front_i <= back_i { truncated = true }
+            break
+        }
+    }
+    if truncated && rsi >= 1u64 && rsi < max_len {
+        buf[rsi - 1u64] = 46u8
+        buf[rsi] = 46u8
+    }
+    for i in 0u64..max_len { std.text.push_byte(mut out, buf[i] & 127u8) }
+}
+
+priv fn parse_four_part_version(s: str) -> Option<(u16, u16, u64)> {
+    let parts = s.trim().split(".")
+    if parts.len() != 4u64 { return .None }
+    let .Some(v0) = parse_u16_decimal(parts[0u64]) else { return .None }
+    let .Some(v1) = parse_u16_decimal(parts[1u64]) else { return .None }
+    let .Some(v2) = parse_u16_decimal(parts[2u64]) else { return .None }
+    let .Some(v3) = parse_u16_decimal(parts[3u64]) else { return .None }
+    let packed = (v0.to_u64() << 48u64) | (v1.to_u64() << 32u64) | (v2.to_u64() << 16u64) | v3.to_u64()
+    .Some((v0, v1, packed))
+}
+
+pub fn generate_def_app_id_key_form(app: SmAppId) -> Result<str, i32> {
+    let out = ""
+    if !app.components.is_empty() {
+        let first = app.components[0u64]
+        let .Some(name) = first.get_null_ns("name") else { return .Err(E_INVALIDARG) }
+        if name.is_empty() { return .Err(E_INVALIDARG) }
+        sanitize_and_append(mut out, 95u8, name, 10u64)
+        if first.get_null_ns("publickeytoken") is .Some(pkt) {
+            if !pkt.is_empty() { sanitize_and_append(mut out, 95u8, pkt, 16u64) }
+        }
+        if first.get_null_ns("version") is .Some(ver) {
+            if !ver.is_empty() {
+                let .Some((maj, min, _)) = parse_four_part_version(ver) else { return .Err(E_INVALIDARG) }
+                out.push("_")
+                out.push(format_u32_hex_padded(maj.to_u32(), 4u64, false))
+                out.push(".")
+                out.push(format_u32_hex_padded(min.to_u32(), 4u64, false))
+            }
+        }
+    }
+    out.push("_")
+    out.push(format_u64_hex_padded(rtl_hash_def_app_id(app, false), 16u64, false))
+    .Ok(move out)
+}
+
+priv fn sm_prefix_components(app: SmAppId) -> Vec<SmIdentity> {
+    let n = if app.components.len() == 0u64 { 0u64 } else { app.components.len() - 1u64 }
+    let out = Vec.with_capacity<SmIdentity>(n)
+    for i in 0u64..n { out.push(app.components[i].clone_copy()) }
+    out
+}
+
+pub fn create_family_key_form(app: SmAppId) -> Result<str, i32> {
+    let sub = SmAppId { subscription_id: .None, codebase: app.codebase.clone(), components: sm_prefix_components(app) }
+    let out = "F"
+    if !sub.components.is_empty() {
+        let .Some(name) = sub.components[0u64].get_null_ns("name") else { return .Err(E_INVALIDARG) }
+        if name.is_empty() { return .Err(E_INVALIDARG) }
+        sanitize_and_append(mut out, 95u8, name, 10u64)
+        if sub.components[0u64].get_null_ns("publickeytoken") is .Some(pkt) {
+            if !pkt.is_empty() { sanitize_and_append(mut out, 95u8, pkt, 16u64) }
+        }
+    }
+    out.push("_")
+    out.push(format_u64_hex_padded(rtl_hash_def_app_id(sub, true), 16u64, false))
+    .Ok(move out)
+}
+
+pub fn create_location_group_key_form(app: SmAppId) -> Result<str, i32> {
+    let comps = sm_prefix_components(app)
+    if !comps.is_empty() {
+        let f = comps[0u64].clone_copy()
+        f.insert("", "publicKeyToken", "0000000000000000")
+        comps[0u64] = move f
+    }
+    let sub = SmAppId { subscription_id: .None, codebase: app.codebase.clone(), components: move comps }
+    let out = "Gc"
+    if !sub.components.is_empty() {
+        let .Some(name) = sub.components[0u64].get_null_ns("name") else { return .Err(E_INVALIDARG) }
+        if name.is_empty() { return .Err(E_INVALIDARG) }
+        sanitize_and_append(mut out, 95u8, name, 10u64)
+    }
+    out.push("_")
+    out.push(format_u64_hex_padded(rtl_hash_def_app_id(sub, true), 16u64, false))
+    .Ok(move out)
+}
+
+pub fn create_identity_group_key_form(app: SmAppId) -> Result<str, i32> {
+    let sub = SmAppId { subscription_id: .None, codebase: .None, components: sm_prefix_components(app) }
+    let out = "Gi"
+    if !sub.components.is_empty() {
+        let .Some(name) = sub.components[0u64].get_null_ns("name") else { return .Err(E_INVALIDARG) }
+        if name.is_empty() { return .Err(E_INVALIDARG) }
+        sanitize_and_append(mut out, 95u8, name, 10u64)
+        if sub.components[0u64].get_null_ns("publickeytoken") is .Some(pkt) {
+            if !pkt.is_empty() { sanitize_and_append(mut out, 95u8, pkt, 16u64) }
+        }
+    }
+    out.push("_")
+    out.push(format_u64_hex_padded(rtl_hash_def_app_id(sub, true), 16u64, false))
+    .Ok(move out)
+}
+
+priv fn format_sm_app_id_utf8(app: SmAppId) -> str {
+    let body = ""
+    for i in 0u64..app.components.len() {
+        if i > 0u64 { body.push("/") }
+        let id = app.components[i]
+        let first = true
+        if id.get_null_ns("name") is .Some(nm) {
+            body.push(nm)
+            first = false
+        }
+        for j in 0u64..id.attrs.len() {
+            let a = id.attrs[j]
+            if a.ns.is_empty() && a.name_lower == "name" { continue }
+            if !first { body.push(", ") }
+            first = false
+            if !a.ns.is_empty() { body.push(a.ns); body.push(":") }
+            body.push(a.display_name)
+            body.push("=")
+            body.push(a.value)
+        }
+    }
+    match app.codebase.clone() {
+        .Some(cb) => {
+            if cb.is_empty() { body }
+            else {
+                let s = cb
+                s.push("#")
+                s.push(body)
+                s
+            }
+        }
+        .None => body
+    }
+}
+
+pub fn parse_sm_app_id_utf8(raw: [u8]) -> Option<SmAppId> {
+    let .Ok(s0) = try std.text.from_utf8_slice(raw) else { return .None }
+    let end = s0.len()
+    while end > 0u64 && s0.byte(end - 1u64) == 0u8 { end -= 1u64 }
+    let text = s0[0u64..end].trim()
+    if text.is_empty() || text.len() > SM_MAX_REG_BYTES { return .None }
+    let (codebase, rest): (Option<str>, str) = match split_once_byte(text, 35u8) {
+        .Some((cb, r)) => {
+            let cbt = cb.trim()
+            (if cbt.is_empty() { .None } else { .Some(move cbt) }, r.trim())
+        }
+        .None => (.None, move text)
+    }
+    if rest.is_empty() { return .None }
+    let segs = rest.split("/")
+    if segs.len() > SM_MAX_APP_PATH { return .None }
+    let comps: Vec<SmIdentity> = []
+    for i in 0u64..segs.len() {
+        let seg = segs[i].trim()
+        if seg.is_empty() { return .None }
+        let parts = seg.split(",")
+        if parts.len() > SM_MAX_ATTRS { return .None }
+        let id = SmIdentity.new()
+        for j in 0u64..parts.len() {
+            let part = parts[j].trim()
+            if part.is_empty() { return .None }
+            if split_once_byte(part, 61u8) is .Some((lhs0, rhs0)) {
+                let lhs = lhs0.trim()
+                let val = rhs0.trim()
+                if val.len() >= 2u64 && val.byte(0u64) == 34u8 && val.byte(val.len() - 1u64) == 34u8 {
+                    val = val[1u64..(val.len() - 1u64)].clone()
+                }
+                if lhs.is_empty() { return .None }
+                let (ns, nm): (str, str) = match split_once_byte(lhs, 58u8) {
+                    .Some((n, k)) => {
+                        let nt = n.trim()
+                        let kt = k.trim()
+                        if nt.is_empty() || kt.is_empty() { return .None }
+                        (move nt, move kt)
+                    }
+                    .None => ("", move lhs)
+                }
+                id.insert(ns, nm, val)
+            } else if j == 0u64 {
+                id.insert("", "Name", part)
+            } else {
+                return .None
+            }
+        }
+        comps.push(move id)
+    }
+    .Some(SmAppId { subscription_id: .None, codebase: move codebase, components: move comps })
+}
+
+pub fn encode_retail_base32(bytes: [u8; 15]) -> str {
+    let out = std.text.with_capacity(24u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0u64..15u64 {
+        acc = (acc << 8u32) | bytes[i].to_u32()
+        bits += 8u32
+        while bits >= 5u32 {
+            bits -= 5u32
+            let idx = ((acc >> bits) & 0x1Fu32).to_u64()
+            std.text.push_byte(mut out, SM_BASE32_ALPHA.byte(idx) & 127u8)
+        }
+    }
+    if bits > 0u32 {
+        let idx = ((acc << (5u32 - bits)) & 0x1Fu32).to_u64()
+        std.text.push_byte(mut out, SM_BASE32_ALPHA.byte(idx) & 127u8)
+    }
+    out
+}
+
+pub fn format_random_path_elements(s: str) -> Result<(str, str), i32> {
+    if !is_ascii_str(s) || s.len() < 22u64 || s.len() > 64u64 { return .Err(E_INTERNAL_ERROR) }
+    for i in 0u64..22u64 {
+        if !is_ascii_alnum(s.byte(i)) { return .Err(E_INTERNAL_ERROR) }
+    }
+    let a = s[0u64..8u64].clone()
+    a.push(".")
+    a.push(s[8u64..11u64].clone())
+    let b = s[11u64..19u64].clone()
+    b.push(".")
+    b.push(s[19u64..22u64].clone())
+    .Ok((move a, move b))
+}
+
+// ---------------------------------------------------------------------------
+// Validated COM readers for `IActContext` / `IDefinitionAppId` / `IDefinitionIdentity`
+// ---------------------------------------------------------------------------
+
+priv fn sm_read_identity_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let iface = match com_qi_checked(mut st, obj, IID_IDEFINITION_IDENTITY) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let res = sm_read_identity_iface(mut st, iface)
+    com_release(mut st, iface)
+    res
+}
+
+priv fn sm_read_identity_iface(mut st: MscorwksCoreState, iface: u64) -> Result<SmIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Ok(enum_fn) = validated_com_method(iface, 5u32) else { return .Err(E_POINTER) }
+    let .Some(sc) = scratch_alloc(mut st, 40u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = match call_fn_raw(mut st, enum_fn, [iface, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); return .Err(E_POINTER) }
+    }
+    let enum_raw = guest_rd_u64(sc) ?? 0u64
+    if hr >= 0i32 {
+        if enum_raw == 0u64 { scratch_free(mut st, sc); return .Err(E_INVALIDARG) }
+        if validated_com_method(enum_raw, 2u32).is_err() { scratch_free(mut st, sc); return .Err(E_POINTER) }
+        let enum_if = match com_qi_checked(mut st, enum_raw, IID_IENUM_IDENTITY_ATTRIBUTE) {
+            .Ok(p) => p
+            .Err(h) => { com_release(mut st, enum_raw); scratch_free(mut st, sc); return .Err(h) }
+        }
+        let snap = SmIdentity.new()
+        let out_hr = S_OK
+        for i in 0u64..(SM_MAX_ATTRS + 1u64) {
+            let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
+            let _ = (try port_guest_mem.zero(sc, 32u64)).is_ok()
+            let nhr = match call_fn_raw(mut st, next_fn, [enum_if, 1u64, sc, sc + 24u64]) {
+                .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => { out_hr = E_POINTER; break }
+            }
+            if nhr < 0i32 { out_hr = nhr; break }
+            let fetched = guest_rd_u64(sc + 24u64) ?? 0u64
+            if fetched == 0u64 { break }
+            if i == SM_MAX_ATTRS || fetched != 1u64 { out_hr = E_INVALIDARG; break }
+            let p_ns = guest_rd_u64(sc) ?? 0u64
+            let p_nm = guest_rd_u64(sc + 8u64) ?? 0u64
+            let p_val = guest_rd_u64(sc + 16u64) ?? 0u64
+            let ns = if p_ns == 0u64 { "" } else {
+                match read_guest_wide_lossy_checked(p_ns, SM_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            }
+            if p_nm == 0u64 { out_hr = E_INVALIDARG; break }
+            let nm = match read_guest_wide_lossy_checked(p_nm, SM_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            let val = if p_val == 0u64 { "" } else {
+                match read_guest_wide_lossy_checked(p_val, SM_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            }
+            if nm.is_empty() || snap.contains(ns, ascii_lower(nm)) { out_hr = E_INVALIDARG; break }
+            snap.insert(ns, nm, val)
+            if nhr == S_FALSE { break }
+        }
+        com_release(mut st, enum_if)
+        com_release(mut st, enum_raw)
+        scratch_free(mut st, sc)
+        if out_hr < 0i32 { return .Err(out_hr) }
+        return .Ok(move snap)
+    }
+    if hr != E_NOTIMPL { scratch_free(mut st, sc); return .Err(hr) }
+    let snap = SmIdentity.new()
+    let known = ["Name", "Version", "Culture", "Language", "PublicKeyToken", "ProcessorArchitecture", "Type", "VersionScope"]
+    for i in 0u64..known.len() {
+        let .Ok(get_fn) = validated_com_method(iface, 3u32) else { scratch_free(mut st, sc); return .Err(E_POINTER) }
+        let .Some(nw) = scratch_wide_z(mut st, known[i]) else { scratch_free(mut st, sc); return .Err(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(sc, 0u64)
+        let ghr = match call_fn_raw(mut st, get_fn, [iface, 0u64, nw, sc]) {
+            .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .None => { scratch_free(mut st, nw); scratch_free(mut st, sc); return .Err(E_POINTER) }
+        }
+        let out_w = guest_rd_u64(sc) ?? 0u64
+        scratch_free(mut st, nw)
+        if ghr < 0i32 { scratch_free(mut st, sc); return .Err(ghr) }
+        if out_w != 0u64 {
+            match take_cotask_string(mut st, out_w, SM_MAX_STR_CHARS) {
+                .Ok(v) => { if !v.is_empty() { snap.insert("", known[i], v) } }
+                .Err(h) => { scratch_free(mut st, sc); return .Err(h) }
+            }
+        }
+    }
+    scratch_free(mut st, sc)
+    .Ok(move snap)
+}
+
+priv fn sm_read_opt_cotask(mut st: MscorwksCoreState, iface: u64, slot: u32) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Ok(getter) = validated_com_method(iface, slot) else { return .Err(E_POINTER) }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = match call_fn_raw(mut st, getter, [iface, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); return .Err(E_POINTER) }
+    }
+    let out_w = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut st, sc)
+    if hr < 0i32 { return if hr == E_NOTIMPL { .Ok(.None) } else { .Err(hr) } }
+    if out_w == 0u64 { return .Ok(.None) }
+    match take_cotask_string(mut st, out_w, SM_MAX_STR_CHARS) {
+        .Ok(v) => .Ok(if v.is_empty() { .None } else { .Some(move v) })
+        .Err(h) => .Err(h)
+    }
+}
+
+priv fn sm_read_def_app_id_com(mut st: MscorwksCoreState, obj: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let app = match com_qi_checked(mut st, obj, IID_IDEFINITION_APPID) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let res = sm_read_def_app_id_iface(mut st, app)
+    com_release(mut st, app)
+    res
+}
+
+priv fn sm_read_def_app_id_iface(mut st: MscorwksCoreState, app: u64) -> Result<SmAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let sub_id = match sm_read_opt_cotask(mut st, app, 3u32) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let codebase = match sm_read_opt_cotask(mut st, app, 5u32) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let .Ok(enum_fn) = validated_com_method(app, 7u32) else { return .Err(E_POINTER) }
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
+    let hr = match call_fn_raw(mut st, enum_fn, [app, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); return .Err(E_POINTER) }
+    }
+    let enum_raw = guest_rd_u64(sc) ?? 0u64
+    if hr < 0i32 { scratch_free(mut st, sc); return .Err(hr) }
+    let comps: Vec<SmIdentity> = []
+    if enum_raw != 0u64 {
+        if validated_com_method(enum_raw, 2u32).is_err() { scratch_free(mut st, sc); return .Err(E_POINTER) }
+        let enum_if = match com_qi_checked(mut st, enum_raw, IID_IENUM_DEFINITION_IDENTITY) {
+            .Ok(p) => p
+            .Err(h) => { com_release(mut st, enum_raw); scratch_free(mut st, sc); return .Err(h) }
+        }
+        let out_hr = S_OK
+        for i in 0u64..(SM_MAX_APP_PATH + 1u64) {
+            let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
+            let _ = guest_wr_u64(sc, 0u64)
+            let _ = guest_wr_u64(sc + 8u64, 0u64)
+            let nhr = match call_fn_raw(mut st, next_fn, [enum_if, 1u64, sc, sc + 8u64]) {
+                .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => { out_hr = E_POINTER; break }
+            }
+            if nhr < 0i32 { out_hr = nhr; break }
+            let item_raw = guest_rd_u64(sc) ?? 0u64
+            let fetched = guest_rd_u64(sc + 8u64) ?? 0u64
+            if nhr == S_FALSE && fetched == 0u64 && item_raw == 0u64 { break }
+            if item_raw == 0u64 { out_hr = E_INVALIDARG; break }
+            if validated_com_method(item_raw, 2u32).is_err() { out_hr = E_POINTER; break }
+            if i == SM_MAX_APP_PATH || fetched != 1u64 { com_release(mut st, item_raw); out_hr = E_INVALIDARG; break }
+            let id_res = sm_read_identity_com(mut st, item_raw)
+            com_release(mut st, item_raw)
+            match id_res {
+                .Ok(id) => comps.push(move id)
+                .Err(h) => { out_hr = h; break }
+            }
+            if nhr == S_FALSE { break }
+        }
+        com_release(mut st, enum_if)
+        com_release(mut st, enum_raw)
+        if out_hr < 0i32 { scratch_free(mut st, sc); return .Err(out_hr) }
+    }
+    scratch_free(mut st, sc)
+    let snap = SmAppId { subscription_id: move sub_id, codebase: move codebase, components: move comps }
+    if snap.components.is_empty() { return .Err(E_INVALIDARG) }
+    for i in 0u64..snap.components.len() {
+        let nm = snap.components[i].get_null_ns("name") ?? ""
+        if nm.is_empty() { return .Err(E_INVALIDARG) }
+    }
+    let formatted = format_sm_app_id_utf8(snap)
+    let raw_f = std.bytes.of_str(formatted)
+    let rt_ok = match parse_sm_app_id_utf8(raw_f.view_of()) {
+        .Some(p) => p.canonical_eq(snap)
+        .None => false
+    }
+    if !rt_ok { return .Err(E_NOTIMPL) }
+    .Ok(move snap)
+}
+
+// ---------------------------------------------------------------------------
+// `IStateManager` export & vtable slots 0..6
+// ---------------------------------------------------------------------------
+
+pub fn op_get_user_state_manager_internal(
+    mut st: MscorwksCoreState,
+    dw_flags: u32,
+    h_token: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if dw_flags != 0u32 { return E_INVALIDARG }
+    if h_token != 0u64 { return E_NOTIMPL }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ISTATE_MANAGER { return E_NOINTERFACE }
+    if st.state_managers.len() >= SM_MAX_LIVE { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(va) = alloc_com_header(mut st, KIND_STATE_MANAGER, id, [VT_STATE_MANAGER]) else { return E_OUTOFMEMORY }
+    st.state_managers.insert(id, 1u32)
+    let _ = guest_wr_u64(ppv_va, va)
+    S_OK
+}
+
+priv fn sm_set_running_state(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    dw_flags: u32,
+    p_context: u64,
+    ul_state: u32,
+    pul_disp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STATE_MANAGER) else { return E_INVALIDARG }
+    if pul_disp != 0u64 {
+        if !writable_guest(st, pul_disp, 4u64) { return E_POINTER }
+        let _ = guest_wr_u32(pul_disp, 0u32)
+    }
+    if dw_flags != 0u32 { return E_INVALIDARG }
+    if p_context == 0u64 { return E_POINTER }
+    if ul_state != SM_RUNNING_STATE_STARTING && ul_state != SM_RUNNING_STATE_RUNNING { return E_INVALIDARG }
+    let act = match com_qi_checked(mut st, p_context, IID_IACT_CONTEXT) { .Ok(p) => p, .Err(hr) => return hr }
+    let .Some(sc) = scratch_alloc(mut st, 8u64) else { com_release(mut st, act); return E_OUTOFMEMORY }
+    let ghr = com_call_hr(mut st, act, 3u32, [sc])
+    let app_raw = guest_rd_u64(sc) ?? 0u64
+    scratch_free(mut st, sc)
+    com_release(mut st, act)
+    if ghr < 0i32 { return ghr }
+    if app_raw == 0u64 { return E_INVALIDARG }
+    if validated_com_method(app_raw, 2u32).is_err() { return E_POINTER }
+    let app_res = sm_read_def_app_id_com(mut st, app_raw)
+    com_release(mut st, app_raw)
+    let app = match app_res { .Ok(a) => move a, .Err(hr) => return hr }
+    let app_key = match generate_def_app_id_key_form(app) { .Ok(k) => move k, .Err(hr) => return hr }
+    let fam_key = match create_family_key_form(app) { .Ok(k) => move k, .Err(hr) => return hr }
+    let loc_key = match create_location_group_key_form(app) { .Ok(k) => move k, .Err(hr) => return hr }
+    let idg_key = match create_identity_group_key_form(app) { .Ok(k) => move k, .Err(hr) => return hr }
+    let .Some(live) = lookup_com(st, this_va, KIND_STATE_MANAGER) else { return E_INVALIDARG }
+    if live.id != entry.id { return E_INVALIDARG }
+
+    let fam_paths = [
+        "$SM_REG_ROOT\\Families\\$fam_key",
+        "$SM_REG_ROOT\\Families\\$loc_key",
+        "$SM_REG_ROOT\\Families\\$idg_key",
+    ]
+    let app_path = "$SM_REG_ROOT\\Applications\\$app_key"
+    let running = ul_state == SM_RUNNING_STATE_RUNNING
+    for idx in 0u64..3u64 {
+        match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, fam_paths[idx], "LastRunVersion") {
+            .NotFound => ()
+            .Unavailable => return E_NOTIMPL
+            .Err(code) => return hresult_from_win32(code)
+            .Found(v) => {
+                if v.reg_type != REG_BINARY || v.data.len() > SM_MAX_REG_BYTES { return E_INTERNAL_ERROR }
+                let .Some(prev) = parse_sm_app_id_utf8(v.data.view_of()) else { return E_INTERNAL_ERROR }
+                if running || prev.canonical_eq(app) { continue }
+                if prev.components.len() != app.components.len() { return E_INTERNAL_ERROR }
+                let last_i = app.components.len() - 1u64
+                let cv_s = app.components[last_i].get_null_ns("version") ?? ""
+                let pv_s = prev.components[last_i].get_null_ns("version") ?? ""
+                if parse_four_part_version(cv_s) is .Some((_, _, cv)) {
+                    if parse_four_part_version(pv_s) is .Some((_, _, pv)) {
+                        if cv < pv { break }
+                        let has_cb = match app.codebase.clone() { .Some(s) => !s.is_empty(), .None => false }
+                        if idx != 2u64 || has_cb { return E_NOTIMPL }
+                        break
+                    }
+                }
+                break
+            }
+        }
+    }
+    let disp = SM_DISP_STARTING
+    if running {
+        match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, app_path, "HasRunBefore") {
+            .NotFound => disp = SM_DISP_RUNNING_FIRST_TIME
+            .Unavailable => return E_NOTIMPL
+            .Err(code) => return hresult_from_win32(code)
+            .Found(v) => {
+                if v.reg_type == REG_BINARY && v.data.len() == 1u64 && v.data[0u64] == 1u8 {
+                    disp = SM_DISP_RUNNING
+                } else {
+                    return E_INTERNAL_ERROR
+                }
+            }
+        }
+        let enc = std.bytes.of_str(format_sm_app_id_utf8(app))
+        let ops: Vec<HostRegWriteOp> = []
+        for idx in 0u64..3u64 {
+            ops.push(HostRegWriteOp { hive: HKEY_CURRENT_USER_ID, subkey: fam_paths[idx].clone(), value_name: "LastRunVersion", reg_type: REG_BINARY, data: enc.clone(), create_if_missing_only: false })
+        }
+        ops.push(HostRegWriteOp { hive: HKEY_CURRENT_USER_ID, subkey: app_path, value_name: "HasRunBefore", reg_type: REG_BINARY, data: [1u8], create_if_missing_only: false })
+        match MscorwksCoreHost.reg_commit_batch(ops.view_of()) {
+            .Handled(0u32) => ()
+            .Handled(code) => return hresult_from_win32(code)
+            .Unavailable => return E_NOTIMPL
+        }
+    }
+    if pul_disp != 0u64 {
+        if !writable_guest(st, pul_disp, 4u64) || !guest_wr_u32(pul_disp, disp) { return E_POINTER }
+    }
+    S_OK
+}
+
+priv fn sm_resolve_local_app_data() -> Result<str, i32> needs { MscorwksCoreHost } {
+    if MscorwksCoreHost.local_app_data() is .Ok(p) {
+        let t = trim_end_seps(p)
+        if !t.is_empty() { return .Ok(move t) }
+    }
+    match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, SM_SHELL_FOLDERS, "Local AppData") {
+        .Found(v) => {
+            if v.reg_type == REG_SZ {
+                if decode_utf16le_z_strict(v.data.view_of()) is .Some(s) {
+                    let t = trim_end_seps(s)
+                    if !t.is_empty() { return .Ok(move t) }
+                }
+            }
+            .Err(E_FAIL)
+        }
+        .Err(code) => .Err(hresult_from_win32(code))
+        .NotFound => .Err(E_FAIL)
+        .Unavailable => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn sm_get_fs_location(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    dw_flags: u32,
+    p_app_id: u64,
+    p_component: u64,
+    p_coords: u64,
+    ppsz_path: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STATE_MANAGER) else { return E_INVALIDARG }
+    if !writable_out_ptr(st, ppsz_path) { return E_POINTER }
+    let _ = guest_wr_u64(ppsz_path, 0u64)
+    if dw_flags != 0u32 { return E_INVALIDARG }
+    if p_app_id == 0u64 { return E_POINTER }
+    if p_coords != 0u64 { return E_NOTIMPL }
+    let app = match sm_read_def_app_id_com(mut st, p_app_id) { .Ok(a) => move a, .Err(hr) => return hr }
+    if p_component != 0u64 {
+        let comp = match com_qi_checked(mut st, p_component, IID_IDEFINITION_IDENTITY) { .Ok(p) => p, .Err(hr) => return hr }
+        com_release(mut st, comp)
+        return E_NOTIMPL
+    }
+    let key_form = match generate_def_app_id_key_form(app) { .Ok(k) => move k, .Err(hr) => return hr }
+    let .Some(live) = lookup_com(st, this_va, KIND_STATE_MANAGER) else { return E_INVALIDARG }
+    if live.id != entry.id { return E_INVALIDARG }
+    let local_app = match sm_resolve_local_app_data() { .Ok(p) => move p, .Err(hr) => return hr }
+    let rand_str = ""
+    let need_commit = false
+    match MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, SM_REG_ROOT, "StateStore_RandomString") {
+        .Found(v) => {
+            if v.reg_type != REG_SZ || v.data.len() > 130u64 { return E_INTERNAL_ERROR }
+            let .Some(s) = decode_utf16le_z_strict(v.data.view_of()) else { return E_INTERNAL_ERROR }
+            rand_str = move s
+        }
+        .NotFound => {
+            let .Some(bytes) = MscorwksCoreHost.random_u8_15() else { return E_NOTIMPL }
+            rand_str = encode_retail_base32(bytes)
+            need_commit = true
+        }
+        .Err(code) => return hresult_from_win32(code)
+        .Unavailable => return E_NOTIMPL
+    }
+    let (r1, r2) = match format_random_path_elements(rand_str) { .Ok(p) => move p, .Err(hr) => return hr }
+    if need_commit {
+        let raw_z = win32_rt_base.utf8_to_utf16le_z(rand_str)
+        let op = HostRegWriteOp { hive: HKEY_CURRENT_USER_ID, subkey: SM_REG_ROOT, value_name: "StateStore_RandomString", reg_type: REG_SZ, data: move raw_z, create_if_missing_only: true }
+        match MscorwksCoreHost.reg_commit_batch([move op]) {
+            .Handled(0u32) => ()
+            .Handled(code) => return hresult_from_win32(code)
+            .Unavailable => return E_NOTIMPL
+        }
+    }
+    let full = "$local_app\\Apps\\2.0\\Data\\$r1\\$r2\\$key_form\\Data"
+    let (ptr, byte_len) = match alloc_cotask_wide(mut st, full) { .Ok(v) => v, .Err(hr) => return hr }
+    if spans_overlap(ptr, byte_len, ppsz_path, 8u64) || !writable_out_ptr(st, ppsz_path) || !guest_wr_u64(ppsz_path, ptr) {
+        free_cotask_ptr(mut st, ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dispatch_state_manager_slot(
+    mut st: MscorwksCoreState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    match slot {
+        0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_STATE_MANAGER, IID_ISTATE_MANAGER, a.rdx, a.r8))
+        1u32 => simple_ref_add(mut st, a.rcx, KIND_STATE_MANAGER).to_u64()
+        2u32 => simple_ref_release(mut st, a.rcx, KIND_STATE_MANAGER).to_u64()
+        3u32 => {
+            if lookup_com(st, a.rcx, KIND_STATE_MANAGER).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let inp = a.rdx
+            let outp = a.r8
+            if inp == 0u64 || !readable(inp, 8u64) { return hr_to_rax(E_POINTER) }
+            let cb = (guest_rd_u32(inp) ?? 0u32).to_u64()
+            let flags = guest_rd_u32(inp + 4u64) ?? 0u32
+            if cb < 8u64 || cb > SM_MAX_INPUT_SIZE { return hr_to_rax(E_INVALIDARG) }
+            if !readable(inp, cb) { return hr_to_rax(E_POINTER) }
+            if (flags & 1u32) == 0u32 || cb < 16u64 { return hr_to_rax(E_INVALIDARG) }
+            if (guest_rd_u64(inp + 8u64) ?? 0u64) == 0u64 { return hr_to_rax(E_POINTER) }
+            if outp != 0u64 && !writable_guest(st, outp, 8u64) { return hr_to_rax(E_POINTER) }
+            hr_to_rax(E_NOTIMPL)
+        }
+        4u32 => hr_to_rax(sm_set_running_state(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64)))
+        5u32 => hr_to_rax(sm_get_fs_location(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        6u32 => {
+            if lookup_com(st, a.rcx, KIND_STATE_MANAGER).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let disp_va = a.r8
+            if disp_va != 0u64 {
+                if !writable_guest(st, disp_va, 4u64) { return hr_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(disp_va, 0u32)
+            }
+            if a.u32(1u64) != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(E_NOTIMPL)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

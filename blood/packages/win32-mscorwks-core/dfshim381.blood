@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/dfshim381.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// ClickOnce / `dfshim.dll` forwarding exports (`GetUserStore`,
+/// `GetUserStateManager`) with static PE32+ AMD64 export-directory validation
+/// via `pe_image` and single-winner pinned module caching inside
+/// `MscorwksCoreState`.
+namespace win32_mscorwks_core
+
+priv const DFSHIM_DLL: str = "dfshim.dll"
+priv const DFSHIM_MAX_PATH: u64 = 260u64
+priv const DFSHIM_MAX_PE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const DFSHIM_MAX_SECTIONS: u64 = 96u64
+priv const DFSHIM_MAX_EXPORTS: u32 = 65_536u32
+priv const DFSHIM_MAX_SEARCH_DIRS: u64 = 32u64
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+
+priv const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200u32
+priv const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400u32
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800u32
+priv const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct DfshimExports {
+    pub has_get_user_store: bool = false
+    pub get_user_store_rva: u32 = 0u32
+    pub has_get_user_state_manager: bool = false
+    pub get_user_state_manager_rva: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PinnedDfshim {
+    pub hmod: u64
+    pub exports: DfshimExports
+}
+
+priv fn dfshim_rva_for(ex: DfshimExports, is_state_mgr: bool) -> Option<u32> {
+    if is_state_mgr {
+        if ex.has_get_user_state_manager { .Some(ex.get_user_state_manager_rva) } else { .None }
+    } else {
+        if ex.has_get_user_store { .Some(ex.get_user_store_rva) } else { .None }
+    }
+}
+
+priv fn dfshim_export_name(is_state_mgr: bool) -> str {
+    if is_state_mgr { "GetUserStateManager" } else { "GetUserStore" }
+}
+
+pub fn is_forbidden_dfshim_path(p: str) -> bool {
+    let trimmed = p.trim()
+    if trimmed.is_empty() || trimmed.len() > DFSHIM_MAX_PATH { return true }
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) < 0x20u8 { return true }
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") { return true }
+    !ascii_eq_ci(path_basename(trimmed), DFSHIM_DLL)
+}
+
+priv fn pe_span_in_section(pe: pe_image.Pe, rva: u32, len: u32) -> bool {
+    let .Some(sec) = pe.section_for_rva(rva) else { return false }
+    let .Some(end) = checked_add64(rva.to_u64(), len.to_u64()) else { return false }
+    let raw_min = std.num.min(sec.raw_size.to_u64(), sec.mem_size().to_u64())
+    let .Some(sec_end) = checked_add64(sec.rva.to_u64(), raw_min) else { return false }
+    if end > sec_end || end > pe.headers.size_of_image.to_u64() { return false }
+    (try pe.bytes_at(rva, len.to_u64())).is_ok()
+}
+
+/// Static PE32+ AMD64 verification for candidate guest `dfshim.dll` images.
+pub fn inspect_dfshim_pe_bytes(bytes: [u8]) -> Option<DfshimExports> {
+    let .Ok(pe) = try pe_image.Pe.parse(bytes) else { return .None }
+    if pe.headers.machine != IMAGE_FILE_MACHINE_AMD64
+        || !pe.headers.is_dll()
+        || pe.sections.is_empty()
+        || pe.sections.len() > DFSHIM_MAX_SECTIONS
+    {
+        return .None
+    }
+    let dir = pe.headers.dir(0u64)
+    if dir.rva == 0u32 { return .Some(DfshimExports {}) }
+    if dir.size < 40u32 { return .None }
+    let .Some(dir_end) = checked_add64(dir.rva.to_u64(), dir.size.to_u64()) else { return .None }
+    if dir_end > pe.headers.size_of_image.to_u64() { return .None }
+    if !pe_span_in_section(pe, dir.rva, dir.size) { return .None }
+
+    // Reject renamed `mscorwks.dll` copies to prevent recursive forwarding.
+    let .Ok(dll_name_rva) = try pe.u32_at(dir.rva + 12u32) else { return .None }
+    if dll_name_rva != 0u32 {
+        let .Some(name_off) = pe.rva_to_offset(dll_name_rva) else { return .None }
+        if name_off >= bytes.len() { return .None }
+        let limit = std.num.min(bytes.len() - name_off, 256u64)
+        let nul = std.bytes.find_byte(bytes, name_off, name_off + limit, 0u8)
+        if nul == name_off + limit { return .None }
+        let name_len = nul - name_off
+        if !pe_span_in_section(pe, dll_name_rva, (name_len + 1u64).to_u32()) { return .None }
+        let .Ok(raw_name) = try pe.bytes_at(dll_name_rva, name_len) else { return .None }
+        if (try std.text.from_utf8_slice(raw_name)) is .Ok(dll_name) {
+            if ascii_eq_ci(path_basename(dll_name), "mscorwks.dll") { return .None }
+        }
+    }
+
+    let .Ok(n_funcs) = try pe.u32_at(dir.rva + 20u32) else { return .None }
+    let .Ok(n_names) = try pe.u32_at(dir.rva + 24u32) else { return .None }
+    if n_funcs > DFSHIM_MAX_EXPORTS || n_names > DFSHIM_MAX_EXPORTS { return .None }
+    if n_funcs == 0u32 || n_names == 0u32 { return .Some(DfshimExports {}) }
+    let .Ok(functions) = try pe.u32_at(dir.rva + 28u32) else { return .None }
+    let .Ok(names) = try pe.u32_at(dir.rva + 32u32) else { return .None }
+    let .Ok(ordinals) = try pe.u32_at(dir.rva + 36u32) else { return .None }
+    let .Some(fn_bytes) = checked_mul64(n_funcs.to_u64(), 4u64) else { return .None }
+    let .Some(nm_bytes) = checked_mul64(n_names.to_u64(), 4u64) else { return .None }
+    let .Some(or_bytes) = checked_mul64(n_names.to_u64(), 2u64) else { return .None }
+    if !pe_span_in_section(pe, functions, fn_bytes.to_u32())
+        || !pe_span_in_section(pe, names, nm_bytes.to_u32())
+        || !pe_span_in_section(pe, ordinals, or_bytes.to_u32())
+    {
+        return .None
+    }
+
+    let out = DfshimExports {}
+    for i in 0u64..n_names.to_u64() {
+        let .Ok(ord_idx16) = try pe.u16_at(ordinals + (i * 2u64).to_u32()) else { return .None }
+        let ord_idx = ord_idx16.to_u32()
+        if ord_idx >= n_funcs { return .None }
+        let .Ok(name_rva) = try pe.u32_at(names + (i * 4u64).to_u32()) else { return .None }
+        let .Some(name_off) = pe.rva_to_offset(name_rva) else { return .None }
+        if name_off >= bytes.len() { return .None }
+        let limit = std.num.min(bytes.len() - name_off, 256u64)
+        let nul = std.bytes.find_byte(bytes, name_off, name_off + limit, 0u8)
+        if nul == name_off + limit { return .None }
+        let name_len = nul - name_off
+        if !pe_span_in_section(pe, name_rva, (name_len + 1u64).to_u32()) { return .None }
+        let .Ok(name_slice) = try pe.bytes_at(name_rva, name_len) else { return .None }
+        let .Ok(nm) = try std.text.from_utf8_slice(name_slice) else { continue }
+        let is_store = nm == "GetUserStore"
+        let is_mgr = nm == "GetUserStateManager"
+        if !is_store && !is_mgr { continue }
+        if (is_store && out.has_get_user_store) || (is_mgr && out.has_get_user_state_manager) {
+            return .None
+        }
+        let .Ok(func_rva) = try pe.u32_at(functions + ord_idx * 4u32) else { return .None }
+        let in_dir = func_rva.to_u64() >= dir.rva.to_u64() && func_rva.to_u64() < dir_end
+        if func_rva != 0u32 && !in_dir && pe_span_in_section(pe, func_rva, 1u32) {
+            if pe.section_for_rva(func_rva) is .Some(sec) {
+                if sec.is_exec() {
+                    if is_store {
+                        out.has_get_user_store = true
+                        out.get_user_store_rva = func_rva
+                    } else {
+                        out.has_get_user_state_manager = true
+                        out.get_user_state_manager_rva = func_rva
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn push_search_dir(mut dirs: Vec<str>, dir: str) {
+    let trimmed = trim_end_seps(dir.trim())
+    if trimmed.is_empty()
+        || trimmed.len() > DFSHIM_MAX_PATH
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || dirs.len() >= DFSHIM_MAX_SEARCH_DIRS
+    {
+        return
+    }
+    for i in 0u64..dirs.len() {
+        if ascii_eq_ci(dirs[i], trimmed) { return }
+    }
+    dirs.push(move trimmed)
+}
+
+priv fn dfshim_search_dirs(app_dir: Option<str>) -> Vec<str> needs { MscorwksCoreHost } {
+    let dirs: Vec<str> = []
+    if MscorwksCoreHost.dll_search_config() is .Some(cfg) {
+        if cfg.has_default_mask {
+            let eff = if (cfg.default_mask & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) != 0u32 {
+                cfg.default_mask
+                    | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                    | LOAD_LIBRARY_SEARCH_USER_DIRS
+                    | LOAD_LIBRARY_SEARCH_SYSTEM32
+            } else {
+                cfg.default_mask
+            }
+            if (eff & LOAD_LIBRARY_SEARCH_APPLICATION_DIR) != 0u32 {
+                if app_dir is .Some(d) { push_search_dir(mut dirs, d) }
+            }
+            if (eff & LOAD_LIBRARY_SEARCH_USER_DIRS) != 0u32 {
+                let i = cfg.added_dirs.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    push_search_dir(mut dirs, cfg.added_dirs[i])
+                }
+                if cfg.legacy_mode == 2u32 {
+                    push_search_dir(mut dirs, cfg.legacy_dir)
+                }
+            }
+            if (eff & LOAD_LIBRARY_SEARCH_SYSTEM32) != 0u32 {
+                if MscorwksCoreHost.system_dir() is .Some(sys) { push_search_dir(mut dirs, sys) }
+            }
+            return dirs
+        }
+        if app_dir is .Some(d) { push_search_dir(mut dirs, d) }
+        if cfg.legacy_mode == 2u32 {
+            push_search_dir(mut dirs, cfg.legacy_dir)
+        } else if cfg.legacy_mode == 0u32 {
+            if MscorwksCoreHost.cwd() is .Some(c) { push_search_dir(mut dirs, c) }
+        }
+    } else {
+        if app_dir is .Some(d) { push_search_dir(mut dirs, d) }
+        if MscorwksCoreHost.cwd() is .Some(c) { push_search_dir(mut dirs, c) }
+    }
+    if MscorwksCoreHost.system_dir() is .Some(sys) { push_search_dir(mut dirs, sys) }
+    if MscorwksCoreHost.windows_dir() is .Some(win) { push_search_dir(mut dirs, win) }
+    dirs
+}
+
+priv fn dfshim_is_module_live(hmod: u64) -> bool needs { MscorwksCoreHost } {
+    if hmod == 0u64 || (hmod & 3u64) != 0u64 || !MscorwksCoreHost.has_loader() {
+        return false
+    }
+    if MscorwksCoreHost.loader_main_exe() is .Some(main) {
+        if main == hmod { return false }
+    }
+    MscorwksCoreHost.loader_is_module_live(hmod) && !MscorwksCoreHost.loader_is_builtin(hmod)
+}
+
+priv fn dfshim_is_valid_proc(hmod: u64, proc_va: u64, expected_rva: u32) -> bool needs { MscorwksCoreHost } {
+    if proc_va == 0u64
+        || !dfshim_is_module_live(hmod)
+        || !MscorwksCoreHost.is_callable(proc_va)
+        || !MscorwksCoreHost.has_guest_dispatcher()
+    {
+        return false
+    }
+    let .Some(exp) = checked_add64(hmod, expected_rva.to_u64()) else { return false }
+    if exp != proc_va { return false }
+    if !MscorwksCoreHost.loader_is_guest_pe_code(proc_va)
+        || !MscorwksCoreHost.is_validated_guest_callback(proc_va)
+    {
+        return false
+    }
+    if MscorwksCoreHost.loader_module_from_address(proc_va) is .Some(owner) {
+        return owner == hmod
+    }
+    false
+}
+
+priv fn acquire_dfshim(
+    mut st: MscorwksCoreState,
+    is_state_mgr: bool,
+) -> Result<PinnedDfshim, u32> needs { MscorwksCoreHost } {
+    if st.dfshim is .Some(existing) {
+        if dfshim_is_module_live(existing.hmod) {
+            return .Ok(existing)
+        }
+        st.dfshim = .None
+        if MscorwksCoreHost.has_loader() {
+            MscorwksCoreHost.loader_free_library(existing.hmod)
+        }
+    }
+    if !MscorwksCoreHost.has_loader() {
+        return .Err(ERROR_MOD_NOT_FOUND)
+    }
+    // Check already-loaded guest `dfshim.dll`.
+    let candidate: Option<u64> = .None
+    if MscorwksCoreHost.loader_module_handle(DFSHIM_DLL) is .Some(h) {
+        if dfshim_is_module_live(h) {
+            if MscorwksCoreHost.loader_module_path(h) is .Some(p) {
+                if ascii_eq_ci(path_basename(p), DFSHIM_DLL) { candidate = .Some(h) }
+            }
+        }
+    }
+    if candidate.is_none() {
+        let mods = MscorwksCoreHost.loader_loaded_modules()
+        let i = mods.len()
+        while i > 0u64 {
+            i -= 1u64
+            let b = mods[i].base
+            if ascii_eq_ci(path_basename(mods[i].win_path), DFSHIM_DLL) && dfshim_is_module_live(b) {
+                candidate = .Some(b)
+                break
+            }
+        }
+    }
+    if candidate is .Some(hmod) {
+        let .Some((exp_dev, exp_ino)) = MscorwksCoreHost.loader_mapped_identity(hmod) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        let .Some(win_path) = MscorwksCoreHost.loader_module_path(hmod) else {
+            return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if is_forbidden_dfshim_path(win_path) { return .Err(ERROR_MOD_NOT_FOUND) }
+        let file = match MscorwksCoreHost.pin_and_read_file(win_path, DFSHIM_MAX_PE_BYTES) {
+            .Ok(f) => move f
+            .Err(code) => return .Err(code)
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if file.dev != exp_dev || file.ino != exp_ino { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(exports) = inspect_dfshim_pe_bytes(file.bytes.view_of()) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        if dfshim_rva_for(exports, is_state_mgr).is_none() { return .Err(ERROR_PROC_NOT_FOUND) }
+        if !MscorwksCoreHost.has_guest_dispatcher() { return .Err(ERROR_NOT_SUPPORTED) }
+        let pinned_h = match MscorwksCoreHost.loader_load_verified_library(file.resolved_path, file.bytes.view_of()) {
+            .Handled(ph) => ph
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if pinned_h != hmod {
+            MscorwksCoreHost.loader_free_library(pinned_h)
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        let pinned = PinnedDfshim { hmod, exports }
+        st.dfshim = .Some(pinned)
+        return .Ok(pinned)
+    }
+
+    // Search guest DLL directories.
+    let app_dir: Option<str> = match MscorwksCoreHost.loader_module_path(0u64) {
+        .Some(ep) => path_parent_dir(ep)
+        .None => .None
+    }
+    let dirs = dfshim_search_dirs(app_dir)
+    for i in 0u64..dirs.len() {
+        let cand_path = dirs[i].clone()
+        cand_path.push("\\")
+        cand_path.push(DFSHIM_DLL)
+        let file = match MscorwksCoreHost.pin_and_read_file(cand_path, DFSHIM_MAX_PE_BYTES) {
+            .Ok(f) => move f
+            .Err(code) => {
+                if code == ERROR_MOD_NOT_FOUND || code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                    continue
+                }
+                return .Err(code)
+            }
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        if is_forbidden_dfshim_path(file.resolved_path) { continue }
+        let .Some(exports) = inspect_dfshim_pe_bytes(file.bytes.view_of()) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        if dfshim_rva_for(exports, is_state_mgr).is_none() { return .Err(ERROR_PROC_NOT_FOUND) }
+        if !MscorwksCoreHost.has_guest_dispatcher() { return .Err(ERROR_NOT_SUPPORTED) }
+        let hmod = match MscorwksCoreHost.loader_load_verified_library(file.resolved_path, file.bytes.view_of()) {
+            .Handled(h) => h
+            .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        let id_ok = match MscorwksCoreHost.loader_mapped_identity(hmod) {
+            .Some((d, n)) => d == file.dev && n == file.ino
+            .None => false
+        }
+        if !dfshim_is_module_live(hmod) || !id_ok {
+            MscorwksCoreHost.loader_free_library(hmod)
+            return .Err(ERROR_MOD_NOT_FOUND)
+        }
+        let pinned = PinnedDfshim { hmod, exports }
+        st.dfshim = .Some(pinned)
+        return .Ok(pinned)
+    }
+    .Err(ERROR_MOD_NOT_FOUND)
+}
+
+pub fn op_dfshim_forward(
+    mut st: MscorwksCoreState,
+    is_state_mgr: bool,
+    dw_flags: u32,
+    h_token: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let pinned = match acquire_dfshim(mut st, is_state_mgr) {
+        .Ok(p) => p
+        .Err(code) => {
+            MscorwksCoreHost.set_last_error(code)
+            return hresult_from_win32(code)
+        }
+    }
+    let .Some(expected_rva) = dfshim_rva_for(pinned.exports, is_state_mgr) else {
+        MscorwksCoreHost.set_last_error(ERROR_PROC_NOT_FOUND)
+        return hresult_from_win32(ERROR_PROC_NOT_FOUND)
+    }
+    let .Some(proc_va) = MscorwksCoreHost.loader_get_proc_address(pinned.hmod, dfshim_export_name(is_state_mgr)) else {
+        MscorwksCoreHost.set_last_error(ERROR_PROC_NOT_FOUND)
+        return hresult_from_win32(ERROR_PROC_NOT_FOUND)
+    }
+    if !dfshim_is_valid_proc(pinned.hmod, proc_va, expected_rva) {
+        MscorwksCoreHost.set_last_error(ERROR_PROC_NOT_FOUND)
+        return hresult_from_win32(ERROR_PROC_NOT_FOUND)
+    }
+    if (riid != 0u64 && !readable(riid, GUID_SIZE)) || (ppv != 0u64 && !writable_out_ptr(st, ppv)) {
+        return E_POINTER
+    }
+    let .Some(ret) = MscorwksCoreHost.call_guest(proc_va, [dw_flags.to_u64(), h_token, riid, ppv]) else {
+        MscorwksCoreHost.set_last_error(ERROR_NOT_SUPPORTED)
+        return hresult_from_win32(ERROR_NOT_SUPPORTED)
+    }
+    (ret & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}

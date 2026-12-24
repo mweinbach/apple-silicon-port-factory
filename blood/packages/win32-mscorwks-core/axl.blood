@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/axl608.rs and
+// crates/win32-rt/src/misc/mscoree/{axl,tokens,contexts369}.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec, dlls/fusion/assembly.c
+// (Copyright 2008 James Hawkins), and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Authenticode / AXL helpers (`CertCreateAuthenticodeLicense`,
+/// `_AxlPublicKeyBlobToPublicKeyToken`, `_AxlRSAKeyValueToPublicKeyToken`,
+/// `CertFreeAuthenticodeSignerInfo`, `CertFreeAuthenticodeTimestamperInfo`),
+/// shared strong-name public-key-token calculation, and workstation
+/// `GetPrivateContextsPerfCounters`.
+namespace win32_mscorwks_core
+
+priv const CALG_RSA_SIGN: u32 = 0x0000_2400u32
+priv const CALG_RSA_KEYX: u32 = 0x0000_A400u32
+priv const CALG_SHA1: u32 = 0x0000_8004u32
+priv const MAX_STRONG_KEY_BYTES: u64 = 2080u64 // 32 + 16384 / 8
+priv const MAX_B64_BYTES: u64 = 8192u64
+priv const MAX_RSA_MODULUS_BYTES: u64 = 2048u64
+priv const AXL_SIGNER_INFO_SIZE: u64 = 48u64
+priv const AXL_TIMESTAMPER_INFO_SIZE: u64 = 32u64
+priv const PERF_CONTEXTS_SIZE: u64 = 24u64
+priv const PERF_CONTEXTS_COUNT_OFF: u64 = 20u64
+
+priv const ECMA_KEY: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+// ---------------------------------------------------------------------------
+// Shared strong-name public-key validation & token computation (`mscoree/tokens.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn validate_strong_name_public_key(bytes: [u8]) -> Result<(), i32> {
+    if bytes.len() == 16u64 {
+        let is_ecma = true
+        for i in 0u64..16u64 {
+            if bytes[i] != ECMA_KEY[i] { is_ecma = false }
+        }
+        if is_ecma { return .Ok(()) }
+    }
+    if bytes.len() < 32u64 || bytes.len() > MAX_STRONG_KEY_BYTES {
+        return .Err(CORSEC_E_INVALID_PUBLICKEY)
+    }
+    let w0 = rd_slice_u32_le(bytes, 0u64) ?? 0u32
+    let w1 = rd_slice_u32_le(bytes, 4u64) ?? 0u32
+    let w2 = (rd_slice_u32_le(bytes, 8u64) ?? 0u32).to_u64()
+    if w2 != bytes.len() - 12u64
+        || bytes[12u64] != 6u8
+        || bytes[13u64] != 2u8
+        || bytes[14u64] != 0u8
+        || bytes[15u64] != 0u8
+        || bytes[20u64] != 82u8 // 'R'
+        || bytes[21u64] != 83u8 // 'S'
+        || bytes[22u64] != 65u8 // 'A'
+        || bytes[23u64] != 49u8 // '1'
+    {
+        return .Err(CORSEC_E_INVALID_PUBLICKEY)
+    }
+    let sig_ok = w0 == 0u32 || w0 == CALG_RSA_SIGN
+    let hash_ok = w1 == 0u32 || w1 == CALG_SHA1 || (w1 >= 0x800Cu32 && w1 <= 0x800Eu32)
+    let alg = rd_slice_u32_le(bytes, 16u64) ?? 0u32
+    if !sig_ok || !hash_ok || alg != CALG_RSA_SIGN {
+        return .Err(CORSEC_E_INVALID_PUBLICKEY)
+    }
+    let bits = (rd_slice_u32_le(bytes, 24u64) ?? 0u32).to_u64()
+    let exp = rd_slice_u32_le(bytes, 28u64) ?? 0u32
+    if bits == 0u64
+        || (bits % 8u64) != 0u64
+        || (bits / 8u64) != bytes.len() - 32u64
+        || exp < 3u32
+        || (exp % 2u32) == 0u32
+    {
+        return .Err(CORSEC_E_INVALID_PUBLICKEY)
+    }
+    .Ok(())
+}
+
+pub fn strong_name_public_key_token(bytes: [u8]) -> Result<[u8; 8], i32> needs { MscorwksCoreHost } {
+    let _ = match validate_strong_name_public_key(bytes) {
+        .Ok(()) => ()
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(digest) = MscorwksCoreHost.sha1_digest(bytes) else {
+        return .Err(E_NOTIMPL)
+    }
+    let tok: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        tok[i] = digest[19u64 - i]
+    }
+    .Ok(tok)
+}
+
+// ---------------------------------------------------------------------------
+// `CertCreateAuthenticodeLicense` (`axl608.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn axl_is_safe_literal(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 0x20u8 || b > 0x7Eu8 { return false }
+        if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 38u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn axl_optional_wide(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if ptr == 0u64 { return .Ok("") }
+    let value = match read_guest_wide_strict(ptr, 4096u64) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    if axl_is_safe_literal(value) { .Ok(move value) } else { .Err(E_NOTIMPL) }
+}
+
+priv fn axl_is_allowed_identity_attr(name: str) -> bool {
+    name == "name"
+        || name == "version"
+        || name == "processorArchitecture"
+        || name == "publicKeyToken"
+        || name == "language"
+        || name == "type"
+}
+
+pub fn axl_rewrite_assembly_identity(xml: str) -> Option<str> {
+    if !xml.starts_with("<assemblyIdentity") { return .None }
+    let rest = xml[17u64..xml.len()].clone()
+    let remaining: str = ""
+    if rest.ends_with("/>") {
+        remaining = rest[0u64..(rest.len() - 2u64)].clone()
+    } else if rest.ends_with("></assemblyIdentity>") {
+        remaining = rest[0u64..(rest.len() - 20u64)].clone()
+    } else {
+        return .None
+    }
+    let names: Vec<str> = []
+    let result = "<as:assemblyIdentity"
+    while !remaining.is_empty() {
+        if remaining.byte(0u64) != 32u8 { return .None }
+        let start: u64 = 0u64
+        while start < remaining.len() && remaining.byte(start) == 32u8 {
+            start += 1u64
+        }
+        if start == remaining.len() { break }
+        let attr = remaining[start..remaining.len()].clone()
+        let .Some((name, tail1)) = split_once_str(attr, "=\"") else { return .None }
+        let .Some((value, tail2)) = split_once_byte(tail1, 34u8) else { return .None }
+        if !axl_is_allowed_identity_attr(name) || !axl_is_safe_literal(value) {
+            return .None
+        }
+        for i in 0u64..names.len() {
+            if names[i] == name { return .None }
+        }
+        names.push(name.clone())
+        result.push(" ")
+        result.push(name)
+        result.push("=\"")
+        result.push(value)
+        result.push("\"")
+        remaining = move tail2
+    }
+    result.push("></as:assemblyIdentity>")
+    .Some(move result)
+}
+
+pub fn op_cert_create_authenticode_license(
+    mut st: MscorwksCoreState,
+    signer: u64,
+    manifest: u64,
+    hash: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if flags != 0u32 || signer == 0u64 || manifest == 0u64 || hash == 0u64 || out_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if !writable_out_ptr(st, out_va) { return E_POINTER }
+    let .Some(info) = read_guest_bytes_checked(signer, 0x38u64) else { return E_INVALIDARG }
+    let .Some(blob) = read_guest_bytes_checked(hash, 16u64) else { return E_INVALIDARG }
+    let cb_size = rd_slice_u32_le(info.view_of(), 0u64) ?? 0u32
+    let reserved_u32 = rd_slice_u32_le(info.view_of(), 8u64) ?? 1u32
+    if cb_size < 0x30u32 || reserved_u32 != 0u32 { return E_INVALIDARG }
+    let len = (rd_slice_u32_le(blob.view_of(), 0u64) ?? 0u32).to_u64()
+    let src = rd_slice_u64_le(blob.view_of(), 8u64) ?? 0u64
+    if src == 0u64 { return E_INVALIDARG }
+    if len > 0x1FFF_FFFFu64 { return HR_ARITHMETIC_OVERFLOW }
+    if len > 4096u64 { return E_NOTIMPL }
+    let manifest_text = match read_guest_wide_strict(manifest, 4096u64) {
+        .Ok(s) => move s
+        .Err(_) => return E_INVALIDARG
+    }
+    let .Some(id_xml) = axl_rewrite_assembly_identity(manifest_text) else {
+        return E_NOTIMPL
+    }
+    let hash_bytes: Vec<u8> = []
+    if len > 0u64 {
+        let .Some(b) = read_guest_bytes_checked(src, len) else { return E_INVALIDARG }
+        hash_bytes = move b
+    }
+    let hex = format_hex_lower(hash_bytes.view_of())
+    let desc_ptr = rd_slice_u64_le(info.view_of(), 0x28u64) ?? 0u64
+    let url_ptr = rd_slice_u64_le(info.view_of(), 0x30u64) ?? 0u64
+    let cert_handle = rd_slice_u64_le(info.view_of(), 0x10u64) ?? 0u64
+    let description = match axl_optional_wide(desc_ptr) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let url = match axl_optional_wide(url_ptr) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let subject = match MscorwksCoreHost.registered_subject_cn(cert_handle) {
+        .Ok(s) => move s
+        .NotFound => return E_INVALIDARG
+        .Err(hr) => return hr
+        .Unavailable => return E_NOTIMPL
+    }
+    let xml = "<r:license xmlns:r=\"urn:mpeg:mpeg21:2003:01-REL-R-NS\" xmlns:as=\"http://schemas.microsoft.com/windows/pki/2005/Authenticode\"><r:grant><as:ManifestInformation Hash=\""
+    xml.push(hex)
+    xml.push("\" Description=\"")
+    xml.push(description)
+    xml.push("\" Url=\"")
+    xml.push(url)
+    xml.push("\">")
+    xml.push(id_xml)
+    xml.push("</as:ManifestInformation><as:SignedBy></as:SignedBy><as:AuthenticodePublisher><as:X509SubjectName>")
+    xml.push(subject)
+    xml.push("</as:X509SubjectName></as:AuthenticodePublisher></r:grant><r:issuer></r:issuer></r:license>")
+    // Excludes trailing NUL, matching retail mscorwks RVA 0x2bc81c..0x2bc848.
+    let raw = win32_rt_base.utf8_to_utf16le(xml)
+    let block = match alloc_process_heap_bytes(mut st, raw.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !writable_out_ptr(st, out_va) || !guest_wr_u64(out_va, block) {
+        free_process_heap_ptr(mut st, block)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `_AxlPublicKeyBlobToPublicKeyToken` / `_AxlRSAKeyValueToPublicKeyToken`
+// ---------------------------------------------------------------------------
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_crypt_blob(blob_va: u64, max_len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(hdr) = read_guest_bytes_checked(blob_va, 16u64) else { return .Err(E_INVALIDARG) }
+    let len = (rd_slice_u32_le(hdr.view_of(), 0u64) ?? 0u32).to_u64()
+    let pb = rd_slice_u64_le(hdr.view_of(), 8u64) ?? 0u64
+    if len == 0u64 || len > max_len || pb == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(data) = read_guest_bytes_checked(pb, len) else { return .Err(E_POINTER) }
+    .Ok(move data)
+}
+
+priv fn capi_public_blob_to_token(capi: [u8]) -> Result<[u8; 8], i32> needs { MscorwksCoreHost } {
+    if capi.len() < 20u64 || capi.len() > MAX_STRONG_KEY_BYTES - 12u64 {
+        return .Err(E_INVALIDARG)
+    }
+    if capi[0u64] != 0x06u8
+        || capi[1u64] != 0x02u8
+        || capi[2u64] != 0u8
+        || capi[3u64] != 0u8
+        || capi[8u64] != 82u8
+        || capi[9u64] != 83u8
+        || capi[10u64] != 65u8
+        || capi[11u64] != 49u8
+    {
+        return .Err(E_INVALIDARG)
+    }
+    let alg = rd_slice_u32_le(capi, 4u64) ?? 0u32
+    if alg != CALG_RSA_SIGN && alg != CALG_RSA_KEYX { return .Err(E_INVALIDARG) }
+    let bits = (rd_slice_u32_le(capi, 12u64) ?? 0u32).to_u64()
+    let exp = rd_slice_u32_le(capi, 16u64) ?? 0u32
+    if bits == 0u64 || (bits % 8u64) != 0u64 || (bits / 8u64) != capi.len() - 20u64 || exp < 3u32 || (exp % 2u32) == 0u32 {
+        return .Err(E_INVALIDARG)
+    }
+    let sn = Vec.with_capacity<u8>(12u64 + capi.len())
+    push_u32_le(mut sn, CALG_RSA_SIGN)
+    push_u32_le(mut sn, CALG_SHA1)
+    push_u32_le(mut sn, capi.len().to_u32())
+    for i in 0u64..capi.len() {
+        sn.push(capi[i])
+    }
+    // Canonicalize aiKeyAlg to CALG_RSA_SIGN.
+    sn[16u64] = (CALG_RSA_SIGN & 0xFFu32).to_u8()
+    sn[17u64] = ((CALG_RSA_SIGN >> 8u32) & 0xFFu32).to_u8()
+    sn[18u64] = ((CALG_RSA_SIGN >> 16u32) & 0xFFu32).to_u8()
+    sn[19u64] = ((CALG_RSA_SIGN >> 24u32) & 0xFFu32).to_u8()
+    strong_name_public_key_token(sn.view_of())
+}
+
+pub fn op_axl_public_key_blob_to_token(
+    mut st: MscorwksCoreState,
+    blob_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, out_va) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let capi = match read_crypt_blob(blob_va, MAX_STRONG_KEY_BYTES - 12u64) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let tok = match capi_public_blob_to_token(capi.view_of()) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let ptr = match alloc_lower_hex_wide_heap(mut st, tok) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !writable_out_ptr(st, out_va) || !guest_wr_u64(out_va, ptr) {
+        free_process_heap_ptr(mut st, ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn op_axl_rsa_key_value_to_token(
+    mut st: MscorwksCoreState,
+    mod_va: u64,
+    exp_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if !writable_out_ptr(st, out_va) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let mod_b64 = match read_crypt_blob(mod_va, MAX_B64_BYTES) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let exp_b64 = match read_crypt_blob(exp_va, MAX_B64_BYTES) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let mod_raw = match decode_base64_strict(mod_b64.view_of()) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let exp_raw = match decode_base64_strict(exp_b64.view_of()) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let exp_start: u64 = 0u64
+    while exp_start < exp_raw.len() && exp_raw[exp_start] == 0u8 {
+        exp_start += 1u64
+    }
+    if exp_start == exp_raw.len() || (exp_raw.len() - exp_start) > 4u64 {
+        return E_INVALIDARG
+    }
+    let pubexp: u32 = 0u32
+    for i in exp_start..exp_raw.len() {
+        pubexp = (pubexp << 8u32) | exp_raw[i].to_u32()
+    }
+    if pubexp < 3u32 || (pubexp % 2u32) == 0u32 { return E_INVALIDARG }
+    let mod_start: u64 = if mod_raw.len() > 1u64 && mod_raw[0u64] == 0u8 { 1u64 } else { 0u64 }
+    let mod_len = mod_raw.len() - mod_start
+    if mod_len == 0u64 || mod_len > MAX_RSA_MODULUS_BYTES || (mod_raw[mod_raw.len() - 1u64] & 1u8) == 0u8 {
+        return E_INVALIDARG
+    }
+    let capi = Vec.with_capacity<u8>(20u64 + mod_len)
+    capi.push(0x06u8)
+    capi.push(0x02u8)
+    capi.push(0u8)
+    capi.push(0u8)
+    push_u32_le(mut capi, CALG_RSA_SIGN)
+    capi.push(82u8)
+    capi.push(83u8)
+    capi.push(65u8)
+    capi.push(49u8)
+    push_u32_le(mut capi, (mod_len * 8u64).to_u32())
+    push_u32_le(mut capi, pubexp)
+    let j = mod_raw.len()
+    while j > mod_start {
+        j -= 1u64
+        capi.push(mod_raw[j])
+    }
+    let tok = match capi_public_blob_to_token(capi.view_of()) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let ptr = match alloc_lower_hex_wide_heap(mut st, tok) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !writable_out_ptr(st, out_va) || !guest_wr_u64(out_va, ptr) {
+        free_process_heap_ptr(mut st, ptr)
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `CertFreeAuthenticodeSignerInfo` / `CertFreeAuthenticodeTimestamperInfo`
+// ---------------------------------------------------------------------------
+
+pub fn op_cert_free_authenticode_signer_info(
+    mut st: MscorwksCoreState,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if info_va == 0u64 { return S_OK }
+    if !writable_guest(st, info_va, AXL_SIGNER_INFO_SIZE) { return E_POINTER }
+    let cb_size = (guest_rd_u32(info_va) ?? 0u32).to_u64()
+    if cb_size < AXL_SIGNER_INFO_SIZE { return E_INVALIDARG }
+    let hash_p = guest_rd_u64(info_va + 16u64) ?? 0u64
+    let desc_p = guest_rd_u64(info_va + 24u64) ?? 0u64
+    let url_p = guest_rd_u64(info_va + 32u64) ?? 0u64
+    let chain_p = guest_rd_u64(info_va + 40u64) ?? 0u64
+    let _ = guest_wr_u64(info_va + 16u64, 0u64)
+    let _ = guest_wr_u64(info_va + 24u64, 0u64)
+    let _ = guest_wr_u64(info_va + 32u64, 0u64)
+    let _ = guest_wr_u64(info_va + 40u64, 0u64)
+    free_process_heap_ptr(mut st, hash_p)
+    free_process_heap_ptr(mut st, desc_p)
+    free_process_heap_ptr(mut st, url_p)
+    if chain_p != 0u64 {
+        MscorwksCoreHost.cert_free_chain(chain_p)
+    }
+    S_OK
+}
+
+pub fn op_cert_free_authenticode_timestamper_info(
+    st: MscorwksCoreState,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if info_va == 0u64 { return S_OK }
+    if !writable_guest(st, info_va, AXL_TIMESTAMPER_INFO_SIZE) { return E_POINTER }
+    let cb_size = (guest_rd_u32(info_va) ?? 0u32).to_u64()
+    if cb_size < AXL_TIMESTAMPER_INFO_SIZE { return E_INVALIDARG }
+    let chain_p = guest_rd_u64(info_va + 24u64) ?? 0u64
+    let _ = guest_wr_u64(info_va + 24u64, 0u64)
+    if chain_p != 0u64 {
+        MscorwksCoreHost.cert_free_chain(chain_p)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `GetPrivateContextsPerfCounters` (`mscoree/contexts369.rs` workstation entry)
+// ---------------------------------------------------------------------------
+
+pub fn adjust_live_contexts(mut st: MscorwksCoreState, delta: i32) needs { port_guest_mem.GuestMemSys } {
+    if delta == 0i32 || st.destroyed { return }
+    if st.perf_block_va != 0u64 {
+        let cur = guest_rd_u32(st.perf_block_va + PERF_CONTEXTS_COUNT_OFF) ?? 0u32
+        let next = wrap_add_u32(cur, delta.cast_unsigned())
+        let _ = guest_wr_u32(st.perf_block_va + PERF_CONTEXTS_COUNT_OFF, next)
+        return
+    }
+    st.pending_contexts = wrap_add_i32(st.pending_contexts, delta)
+}
+
+pub fn op_get_private_contexts_perf_counters(
+    mut st: MscorwksCoreState,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if MscorwksCoreHost.get_shared_perf_contexts() is .Handled(ptr) {
+        return ptr
+    }
+    if st.perf_block_va != 0u64 { return st.perf_block_va }
+    if st.destroyed { return 0u64 }
+    let .Some(va) = scratch_alloc(mut st, PERF_CONTEXTS_SIZE) else { return 0u64 }
+    if st.pending_contexts != 0i32 {
+        let _ = guest_wr_u32(va + PERF_CONTEXTS_COUNT_OFF, st.pending_contexts.cast_unsigned())
+        st.pending_contexts = 0i32
+    }
+    st.perf_block_va = va
+    va
+}

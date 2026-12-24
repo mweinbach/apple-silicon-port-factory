@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscoree/isolation.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// SxS / ClickOnce isolation AppId authority (`mscorwks.dll!GetAppIdAuthority`):
+/// `IAppIdAuthority` (19 slots), `IDefinitionAppId` (9), `IReferenceAppId` (8),
+/// `IEnumDefinitionIdentity` (7), and `IEnumReferenceIdentity` (7).
+namespace win32_mscorwks_core
+
+pub struct AppIdData {
+    pub subscription_id: Option<str>
+    pub codebase: Option<str>
+    pub segments: Vec<IdentityData>
+}
+
+pub struct IsolationAppIdObj {
+    pub ref_count: u32
+    pub is_definition: bool
+    pub data: AppIdData
+}
+
+pub struct EnumIdentityListObj {
+    pub ref_count: u32
+    pub is_definition: bool
+    pub items: Vec<IdentityData>
+    pub index: u64
+}
+
+priv fn appid_data_empty() -> AppIdData {
+    AppIdData { subscription_id: .None, codebase: .None, segments: [] }
+}
+
+priv fn clone_identity_vec(src: Vec<IdentityData>) -> Vec<IdentityData> {
+    let out: Vec<IdentityData> = []
+    for i in 0u64..src.len() {
+        if src.get_view(i) is .Some(d) {
+            out.push(identity_data_clone(d))
+        }
+    }
+    out
+}
+
+priv fn appid_data_clone(d: AppIdData) -> AppIdData {
+    AppIdData {
+        subscription_id: match d.subscription_id { .Some(s) => .Some(s.clone()), .None => .None }
+        codebase: match d.codebase { .Some(s) => .Some(s.clone()), .None => .None }
+        segments: clone_identity_vec(d.segments)
+    }
+}
+
+priv fn appid_parse(text: str, flags: u32) -> Result<AppIdData, i32> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err(E_INVALIDARG) }
+    let codebase: Option<str> = .None
+    let rest = ""
+    if split_once_byte(trimmed, 35u8) is .Some((cb_r, r_r)) {
+        let cb = cb_r.trim()
+        if !cb.is_empty() { codebase = .Some(move cb) }
+        rest = r_r.trim()
+    } else {
+        rest = trimmed.clone()
+    }
+    if rest.is_empty() { return .Err(E_INVALIDARG) }
+    let segs: Vec<IdentityData> = []
+    let parts = rest.split("/")
+    for i in 0u64..parts.len() {
+        let s = parts[i].trim()
+        if s.is_empty() { return .Err(E_INVALIDARG) }
+        match identity_parse(s, flags) {
+            .Ok(d) => segs.push(move d)
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    .Ok(AppIdData { subscription_id: .None, codebase: move codebase, segments: move segs })
+}
+
+priv fn appid_format(d: AppIdData, flags: u32) -> str {
+    let joined: Vec<str> = []
+    for i in 0u64..d.segments.len() {
+        if d.segments.get_view(i) is .Some(seg) {
+            joined.push(identity_format(seg, flags))
+        }
+    }
+    let body = std.text.join(joined, "/")
+    if d.codebase is .Some(cb) {
+        if !cb.is_empty() {
+            let out = cb.clone()
+            out.push("#")
+            out.push(body)
+            return out
+        }
+    }
+    body
+}
+
+priv fn appid_key_form(d: AppIdData, ignore_version: bool) -> str {
+    let joined: Vec<str> = []
+    for i in 0u64..d.segments.len() {
+        if d.segments.get_view(i) is .Some(seg) {
+            joined.push(identity_key_form(seg, ignore_version))
+        }
+    }
+    let body = std.text.join(joined, "/")
+    if d.codebase is .Some(cb) {
+        if !cb.is_empty() {
+            let out = ascii_lower(cb)
+            out.push("#")
+            out.push(body)
+            return out
+        }
+    }
+    body
+}
+
+priv fn appid_equals(a: AppIdData, b: AppIdData, ignore_version: bool) -> bool {
+    appid_key_form(a, ignore_version) == appid_key_form(b, ignore_version)
+}
+
+priv fn appid_matches_ref(def_d: AppIdData, ref_d: AppIdData, exact: bool) -> bool {
+    if ref_d.codebase is .Some(rcb) {
+        match def_d.codebase {
+            .Some(dcb) => {
+                if !ascii_eq_ci(dcb, rcb) { return false }
+            }
+            .None => return false
+        }
+    }
+    if def_d.segments.len() != ref_d.segments.len() { return false }
+    for i in 0u64..def_d.segments.len() {
+        let .Some(ds) = def_d.segments.get_view(i) else { return false }
+        let .Some(rs) = ref_d.segments.get_view(i) else { return false }
+        if !identity_matches_ref(ds, rs, exact) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// IEnumDefinitionIdentity & IEnumReferenceIdentity (7 slots each)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_enum_id_list(mut st: MscorwksCoreState, is_def: bool, move items: Vec<IdentityData>, pos: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let vt = if is_def { VT_ENUM_DEF_IDENTITY } else { VT_ENUM_REF_IDENTITY }
+    let .Some(base) = alloc_com_header(mut st, KIND_ENUM_IDENTITY_LIST, id, [vt]) else { return .None }
+    st.enum_id_lists.insert(id, EnumIdentityListObj { ref_count: 1u32, is_definition: is_def, items: move items, index: pos })
+    .Some(base)
+}
+
+pub fn dispatch_enum_identity_list_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let expected_iid = if is_def { IID_IENUM_DEFINITION_IDENTITY } else { IID_IENUM_REFERENCE_IDENTITY }
+    if slot == 0u32 {
+        let iid_opt = read_guest_guid(a.rdx)
+        if !writable_out_ptr(st, a.r8) { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(e) = lookup_com(st, a.rcx, KIND_ENUM_IDENTITY_LIST) else { return hr_to_rax(E_INVALIDARG) }
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != expected_iid { return hr_to_rax(E_NOINTERFACE) }
+        let .Some(obj) = st.enum_id_lists.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.ref_count += 1u32
+        st.enum_id_lists.insert(e.id, move obj)
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENUM_IDENTITY_LIST) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 1u32 {
+        let .Some(obj) = st.enum_id_lists.remove(e.id) else { return 0u64 }
+        let rc = obj.ref_count + 1u32
+        obj.ref_count = rc
+        st.enum_id_lists.insert(e.id, move obj)
+        return rc.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.enum_id_lists.remove(e.id) else { return 0u64 }
+        if obj.ref_count > 1u32 {
+            let rc = obj.ref_count - 1u32
+            obj.ref_count = rc
+            st.enum_id_lists.insert(e.id, move obj)
+            return rc.to_u64()
+        }
+        free_com_header(mut st, e.base, e.num_views)
+        return 0u64
+    }
+    if slot == 3u32 {
+        let celt = a.rdx
+        let rg = a.r8
+        let pcelt = a.r9
+        if celt > 1u64 && pcelt == 0u64 { return hr_to_rax(E_POINTER) }
+        if pcelt != 0u64 && !writable_guest(st, pcelt, 8u64) { return hr_to_rax(E_POINTER) }
+        if celt > 0u64 {
+            let .Some(total) = checked_mul64(celt, 8u64) else { return hr_to_rax(E_INVALIDARG) }
+            if rg == 0u64 || !writable_guest(st, rg, total) { return hr_to_rax(E_POINTER) }
+        }
+        let .Some(obj) = st.enum_id_lists.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        let written: u64 = 0u64
+        while written < celt && obj.index < obj.items.len() {
+            let .Some(iv) = obj.items.get_view(obj.index) else { break }
+            let .Some(ptr) = alloc_identity_obj(mut st, identity_data_clone(iv), obj.is_definition) else {
+                st.enum_id_lists.insert(e.id, move obj)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(rg + written * 8u64, ptr)
+            obj.index += 1u64
+            written += 1u64
+        }
+        st.enum_id_lists.insert(e.id, move obj)
+        if pcelt != 0u64 { let _ = guest_wr_u64(pcelt, written) }
+        return hr_to_rax(if written == celt { S_OK } else { S_FALSE })
+    }
+    if slot == 4u32 {
+        let .Some(obj) = st.enum_id_lists.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        let rem = obj.items.len() - obj.index
+        let hr = if a.rdx <= rem {
+            obj.index += a.rdx
+            S_OK
+        } else {
+            obj.index = obj.items.len()
+            S_FALSE
+        }
+        st.enum_id_lists.insert(e.id, move obj)
+        return hr_to_rax(hr)
+    }
+    if slot == 5u32 {
+        let .Some(obj) = st.enum_id_lists.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.index = 0u64
+        st.enum_id_lists.insert(e.id, move obj)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 6u32 {
+        if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let cloned_items: Vec<IdentityData> = []
+        let pos: u64 = 0u64
+        match st.enum_id_lists.get_view(e.id) {
+            .Some(obj) => {
+                pos = obj.index
+                cloned_items = clone_identity_vec(obj.items)
+            }
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let .Some(ptr) = alloc_enum_id_list(mut st, is_def, move cloned_items, pos) else { return hr_to_rax(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(a.rdx, ptr)
+        return hr_to_rax(S_OK)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// IDefinitionAppId (9 slots) & IReferenceAppId (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_appid_obj(mut st: MscorwksCoreState, move data: AppIdData, is_def: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let vt = if is_def { VT_DEF_APPID } else { VT_REF_APPID }
+    let .Some(base) = alloc_com_header(mut st, KIND_APPID, id, [vt]) else { return .None }
+    st.appids.insert(id, IsolationAppIdObj { ref_count: 1u32, is_definition: is_def, data: move data })
+    .Some(base)
+}
+
+priv fn extract_appid_data(st: MscorwksCoreState, ptr: u64, expect_def: bool) -> Result<AppIdData, i32> needs { MscorwksCoreHost } {
+    if ptr == 0u64 || !readable(ptr, 8u64) { return .Err(E_INVALIDARG) }
+    let .Some(e) = lookup_com(st, ptr, KIND_APPID) else { return .Err(E_INVALIDARG) }
+    let .Some(obj) = st.appids.get_view(e.id) else { return .Err(E_INVALIDARG) }
+    if obj.is_definition != expect_def { return .Err(E_INVALIDARG) }
+    .Ok(appid_data_clone(obj.data))
+}
+
+pub fn dispatch_appid_slot(mut st: MscorwksCoreState, is_def: bool, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let expected_iid = if is_def { IID_IDEFINITION_APPID } else { IID_IREFERENCE_APPID }
+    if slot == 0u32 {
+        let iid_opt = read_guest_guid(a.rdx)
+        if !writable_out_ptr(st, a.r8) { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_u64(a.r8, 0u64)
+        let .Some(e) = lookup_com(st, a.rcx, KIND_APPID) else { return hr_to_rax(E_INVALIDARG) }
+        let .Some(iid) = iid_opt else { return hr_to_rax(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != expected_iid { return hr_to_rax(E_NOINTERFACE) }
+        let .Some(obj) = st.appids.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.ref_count += 1u32
+        st.appids.insert(e.id, move obj)
+        let _ = guest_wr_u64(a.r8, e.base)
+        return hr_to_rax(S_OK)
+    }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_APPID) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 1u32 {
+        let .Some(obj) = st.appids.remove(e.id) else { return 0u64 }
+        let rc = obj.ref_count + 1u32
+        obj.ref_count = rc
+        st.appids.insert(e.id, move obj)
+        return rc.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.appids.remove(e.id) else { return 0u64 }
+        if obj.ref_count > 1u32 {
+            let rc = obj.ref_count - 1u32
+            obj.ref_count = rc
+            st.appids.insert(e.id, move obj)
+            return rc.to_u64()
+        }
+        free_com_header(mut st, e.base, e.num_views)
+        return 0u64
+    }
+    if slot == 3u32 {
+        if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let val_opt: Option<str> = match st.appids.get_view(e.id) {
+            .Some(obj) => match obj.data.subscription_id { .Some(s) => .Some(s.clone()), .None => .None }
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let .Some(s) = val_opt else { return hr_to_rax(S_OK) }
+        return match alloc_cotask_wide(mut st, s) {
+            .Ok((p, _)) => {
+                let _ = guest_wr_u64(a.rdx, p)
+                hr_to_rax(S_OK)
+            }
+            .Err(hr) => hr_to_rax(hr)
+        }
+    }
+    if slot == 4u32 {
+        let sub = match iso_read_wide_optional(a.rdx) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        let .Some(obj) = st.appids.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.data.subscription_id = move sub
+        st.appids.insert(e.id, move obj)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 5u32 {
+        if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let val_opt: Option<str> = match st.appids.get_view(e.id) {
+            .Some(obj) => match obj.data.codebase { .Some(s) => .Some(s.clone()), .None => .None }
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let .Some(s) = val_opt else { return hr_to_rax(S_OK) }
+        return match alloc_cotask_wide(mut st, s) {
+            .Ok((p, _)) => {
+                let _ = guest_wr_u64(a.rdx, p)
+                hr_to_rax(S_OK)
+            }
+            .Err(hr) => hr_to_rax(hr)
+        }
+    }
+    if slot == 6u32 {
+        let cb = match iso_read_wide_optional(a.rdx) { .Ok(s) => move s, .Err(hr) => return hr_to_rax(hr) }
+        let .Some(obj) = st.appids.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.data.codebase = move cb
+        st.appids.insert(e.id, move obj)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 7u32 {
+        if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+        let items = match st.appids.get_view(e.id) {
+            .Some(obj) => clone_identity_vec(obj.data.segments)
+            .None => return hr_to_rax(E_INVALIDARG)
+        }
+        let .Some(ptr) = alloc_enum_id_list(mut st, is_def, move items, 0u64) else { return hr_to_rax(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(a.rdx, ptr)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 8u32 && is_def {
+        let count = a.rdx
+        let rg = a.r8
+        if count > 0u64 {
+            let .Some(total) = checked_mul64(count, 8u64) else { return hr_to_rax(E_INVALIDARG) }
+            if rg == 0u64 || !readable(rg, total) { return hr_to_rax(E_POINTER) }
+        }
+        let new_segs: Vec<IdentityData> = []
+        for i in 0u64..count {
+            let id_ptr = guest_rd_u64(rg + i * 8u64) ?? 0u64
+            match extract_identity_data(st, id_ptr, true) {
+                .Ok(d) => new_segs.push(move d)
+                .Err(hr) => return hr_to_rax(hr)
+            }
+        }
+        let .Some(obj) = st.appids.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        obj.data.segments = move new_segs
+        st.appids.insert(e.id, move obj)
+        return hr_to_rax(S_OK)
+    }
+    hr_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// IAppIdAuthority (19 slots)
+// ---------------------------------------------------------------------------
+
+priv fn app_text_to_id(mut st: MscorwksCoreState, flags: u32, psz: u64, pp_out: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, pp_out, 0u64) != S_OK { return E_POINTER }
+    let text = match iso_read_wide_required(psz) { .Ok(s) => move s, .Err(hr) => return hr }
+    let data = match appid_parse(text, flags) { .Ok(d) => move d, .Err(hr) => return hr }
+    let .Some(ptr) = alloc_appid_obj(mut st, move data, is_def) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_out, ptr)
+    S_OK
+}
+
+priv fn app_id_to_text(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, expect_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, ppsz, 0u64) != S_OK { return E_POINTER }
+    let data = match extract_appid_data(st, ptr, expect_def) { .Ok(d) => move d, .Err(hr) => return hr }
+    match alloc_cotask_wide(mut st, appid_format(data, flags)) {
+        .Ok((p, _)) => {
+            let _ = guest_wr_u64(ppsz, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn app_are_equal(st: MscorwksCoreState, flags: u32, p1: u64, p2: u64, pf: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_bool(st, pf, false) != S_OK { return E_POINTER }
+    let .Ok(d1) = extract_appid_data(st, p1, is_def) else { return E_INVALIDARG }
+    let .Ok(d2) = extract_appid_data(st, p2, is_def) else { return E_INVALIDARG }
+    iso_write_out_bool(st, pf, appid_equals(d1, d2, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32))
+}
+
+priv fn app_are_textual_equal(st: MscorwksCoreState, flags: u32, l: u64, r: u64, pf: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_bool(st, pf, false) != S_OK { return E_POINTER }
+    let .Ok(ls) = iso_read_wide_required(l) else { return E_INVALIDARG }
+    let .Ok(rs) = iso_read_wide_required(r) else { return E_INVALIDARG }
+    let .Ok(d1) = appid_parse(ls, 0u32) else { return E_INVALIDARG }
+    let .Ok(d2) = appid_parse(rs, 0u32) else { return E_INVALIDARG }
+    iso_write_out_bool(st, pf, appid_equals(d1, d2, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32))
+}
+
+priv fn app_hash(st: MscorwksCoreState, flags: u32, ptr: u64, pull: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if pull == 0u64 || !writable_guest(st, pull, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pull, 0u64)
+    let data = match extract_appid_data(st, ptr, is_def) { .Ok(d) => move d, .Err(hr) => return hr }
+    let _ = guest_wr_u64(pull, iso_fnv1a_64(appid_key_form(data, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32)))
+    S_OK
+}
+
+priv fn app_gen_key(mut st: MscorwksCoreState, flags: u32, ptr: u64, ppsz: u64, is_def: bool) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, ppsz, 0u64) != S_OK { return E_POINTER }
+    let data = match extract_appid_data(st, ptr, is_def) { .Ok(d) => move d, .Err(hr) => return hr }
+    match alloc_cotask_wide(mut st, appid_key_form(data, (flags & ISO_FLAG_IGNORE_VERSION) != 0u32)) {
+        .Ok((p, _)) => {
+            let _ = guest_wr_u64(ppsz, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn dispatch_appid_authority_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    match slot {
+        0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_APPID_AUTHORITY, IID_IAPPID_AUTHORITY, a.rdx, a.r8))
+        1u32 => simple_ref_add(mut st, a.rcx, KIND_APPID_AUTHORITY).to_u64()
+        2u32 => simple_ref_release(mut st, a.rcx, KIND_APPID_AUTHORITY).to_u64()
+        3u32 => hr_to_rax(app_text_to_id(mut st, a.u32(1u64), a.r8, a.r9, true))
+        4u32 => hr_to_rax(app_text_to_id(mut st, a.u32(1u64), a.r8, a.r9, false))
+        5u32 => hr_to_rax(app_id_to_text(mut st, a.u32(1u64), a.r8, a.r9, true))
+        6u32 => hr_to_rax(app_id_to_text(mut st, a.u32(1u64), a.r8, a.r9, false))
+        7u32 => hr_to_rax(app_are_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64), true))
+        8u32 => hr_to_rax(app_are_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64), false))
+        9u32 => hr_to_rax(app_are_textual_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        10u32 => hr_to_rax(app_are_textual_equal(st, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        11u32 => {
+            if iso_write_out_bool(st, a.arg(4u64), false) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Ok(d) = extract_appid_data(st, a.r8, true) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(r) = extract_appid_data(st, a.r9, false) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(iso_write_out_bool(st, a.arg(4u64), appid_matches_ref(d, r, (a.u32(1u64) & ISO_FLAG_EXACT_MATCH) != 0u32)))
+        }
+        12u32 => {
+            if iso_write_out_bool(st, a.arg(4u64), false) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Ok(sd) = iso_read_wide_required(a.r8) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(sr) = iso_read_wide_required(a.r9) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(d) = appid_parse(sd, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            let .Ok(r) = appid_parse(sr, 0u32) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(iso_write_out_bool(st, a.arg(4u64), appid_matches_ref(d, r, (a.u32(1u64) & ISO_FLAG_EXACT_MATCH) != 0u32)))
+        }
+        13u32 => hr_to_rax(app_hash(st, a.u32(1u64), a.r8, a.r9, false))
+        14u32 => hr_to_rax(app_hash(st, a.u32(1u64), a.r8, a.r9, true))
+        15u32 => hr_to_rax(app_gen_key(mut st, a.u32(1u64), a.r8, a.r9, true))
+        16u32 => hr_to_rax(app_gen_key(mut st, a.u32(1u64), a.r8, a.r9, false))
+        17u32 => {
+            if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Some(p) = alloc_appid_obj(mut st, appid_data_empty(), true) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            if iso_write_out_ptr(st, a.rdx, 0u64) != S_OK { return hr_to_rax(E_POINTER) }
+            let .Some(p) = alloc_appid_obj(mut st, appid_data_empty(), false) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// `STDAPI GetAppIdAuthority(IAppIdAuthority **ppAppIdAuthority)`
+pub fn op_get_app_id_authority(mut st: MscorwksCoreState, pp_auth: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iso_write_out_ptr(st, pp_auth, 0u64) != S_OK { return E_POINTER }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_header(mut st, KIND_APPID_AUTHORITY, id, [VT_APPID_AUTHORITY]) else { return E_OUTOFMEMORY }
+    st.appid_auths.insert(id, 1u32)
+    let _ = guest_wr_u64(pp_auth, base)
+    S_OK
+}

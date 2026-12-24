@@ -1,0 +1,882 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/zap573.rs,
+// zap573/{index,lifetime}.rs, and shadow562{,/metadata}.rs helper validators.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy NGen Zapper lifetime and `CNgenIndex` Fusion cache enumeration
+/// (`LegacyNGenCreateZapper`, `LegacyNGenFreeZapper`,
+/// `LegacyNGenTryEnumerateFusionCache`). Uses `0x00` top-byte generational
+/// handles (`MAX_LIVE_ZAPPERS = 1024`).
+namespace win32_mscorwks_core
+
+priv const NGEN_OPTIONS_V1_SIZE: u64 = 0x10u64
+priv const NGEN_OPTIONS_V2_SIZE: u64 = 0x38u64
+priv const MAX_LIVE_ZAPPERS: u64 = 1024u64
+
+// `0x00` top-byte private generational handle encoding (no top-byte tag constants).
+priv const ZAPPER_PREFIX_SHIFT: u64 = 48u64
+priv const ZAPPER_PREFIX_VAL: u64 = 0x5Au64
+priv const ZAPPER_KIND_SHIFT: u64 = 44u64
+priv const ZAPPER_KIND_MASK: u64 = 0xFu64
+priv const ZAPPER_KIND_ZAPPER: u64 = 1u64
+priv const ZAPPER_GEN_SHIFT: u64 = 16u64
+priv const ZAPPER_GEN_MASK: u64 = 0x0FFF_FFFFu64
+priv const ZAPPER_SLOT_MASK: u64 = 0xFFFFu64
+
+priv const FRAMEWORK_SUBKEY: str = "Software\\Microsoft\\.NETFramework"
+priv const FUSION_ROOT: str = "Software\\Microsoft\\Fusion"
+priv const INDEX_ROOT: str = "Software\\Microsoft\\Fusion\\NativeImagesIndex\\v2.0.50727_64"
+priv const ZAP_HASH_MULT: u32 = 0x1003Fu32
+priv const ZAP_HASH_MODULO: u32 = 0x7FFF_FFFFu32
+priv const MD_DUP_MASK: u32 = 0x0001_8000u32
+priv const VT_UI4: u16 = 19u16
+
+priv const ZAP_MAX_USAGE_MASK_BYTES: u64 = 8192u64
+priv const ZAP_MAX_STRING_WCHARS: u64 = 4096u64
+priv const ZAP_MAX_HASH1_KEYS: u64 = 4096u64
+priv const ZAP_MAX_HASH2_KEYS: u64 = 256u64
+priv const ZAP_MAX_IDX_KEYS: u64 = 64u64
+priv const ZAP_MAX_TOTAL_ENUM_KEYS: u64 = 16_384u64
+priv const ZAP_MAX_ENTRIES: u64 = 4096u64
+priv const ZAP_MAX_TOTAL_STR_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_SIMPLE_NAME_LEN: u64 = 260u64
+priv const MAX_CULTURE_LEN: u64 = 85u64
+
+pub struct ZapperSlot {
+    pub generation: u64
+    pub live: bool
+    pub has_zap_set: bool
+    pub zap_set: str
+    pub dispenser_va: u64
+}
+
+pub struct ZapperTable {
+    pub slots: Vec<ZapperSlot>
+    pub free: Vec<u64>
+    pub next_gen: u64
+}
+
+pub fn ZapperTable.new() -> ZapperTable {
+    ZapperTable { slots: [], free: [], next_gen: 1u64 }
+}
+
+priv fn zapper_encode(generation: u64, slot: u64) -> u64 {
+    (ZAPPER_PREFIX_VAL << ZAPPER_PREFIX_SHIFT)
+        | (ZAPPER_KIND_ZAPPER << ZAPPER_KIND_SHIFT)
+        | ((generation & ZAPPER_GEN_MASK) << ZAPPER_GEN_SHIFT)
+        | (slot & ZAPPER_SLOT_MASK)
+}
+
+priv fn zapper_decode(raw: u64) -> Option<(u64, u64)> {
+    if (raw >> ZAPPER_PREFIX_SHIFT) != ZAPPER_PREFIX_VAL { return .None }
+    if ((raw >> ZAPPER_KIND_SHIFT) & ZAPPER_KIND_MASK) != ZAPPER_KIND_ZAPPER { return .None }
+    let gen = (raw >> ZAPPER_GEN_SHIFT) & ZAPPER_GEN_MASK
+    if gen == 0u64 { return .None }
+    .Some((raw & ZAPPER_SLOT_MASK, gen))
+}
+
+pub fn ZapperTable.insert(mut t: ZapperTable, zap_set: Option<str>, dispenser_va: u64) -> Option<u64> {
+    let gen = t.next_gen
+    if gen == 0u64 || gen > ZAPPER_GEN_MASK { return .None }
+    let (has_zs, zs_str) = match zap_set {
+        .Some(s) => (true, s.clone())
+        .None => (false, "")
+    }
+    let idx: u64 = 0u64
+    if (try t.free.pop()) is .Ok(fi) {
+        idx = fi
+        t.slots[idx] = ZapperSlot { generation: gen, live: true, has_zap_set: has_zs, zap_set: move zs_str, dispenser_va }
+    } else {
+        if t.slots.len() >= MAX_LIVE_ZAPPERS { return .None }
+        idx = t.slots.len()
+        t.slots.push(ZapperSlot { generation: gen, live: true, has_zap_set: has_zs, zap_set: move zs_str, dispenser_va })
+    }
+    t.next_gen = gen + 1u64
+    .Some(zapper_encode(gen, idx))
+}
+
+pub fn ZapperTable.get_zap_set(t: ZapperTable, raw: u64) -> Option<Option<str>> {
+    let .Some((idx, gen)) = zapper_decode(raw) else { return .None }
+    if idx >= t.slots.len() { return .None }
+    if !t.slots[idx].live || t.slots[idx].generation != gen { return .None }
+    if t.slots[idx].has_zap_set {
+        .Some(.Some(t.slots[idx].zap_set.clone()))
+    } else {
+        .Some(.None)
+    }
+}
+
+pub fn ZapperTable.remove(mut t: ZapperTable, raw: u64) -> Option<u64> {
+    let .Some((idx, gen)) = zapper_decode(raw) else { return .None }
+    if idx >= t.slots.len() { return .None }
+    if !t.slots[idx].live || t.slots[idx].generation != gen { return .None }
+    let disp = t.slots[idx].dispenser_va
+    t.slots[idx] = ZapperSlot { generation: 0u64, live: false, has_zap_set: false, zap_set: "", dispenser_va: 0u64 }
+    t.free.push(idx)
+    .Some(disp)
+}
+
+pub fn ZapperTable.drain_dispensers(mut t: ZapperTable) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].live && t.slots[i].dispenser_va != 0u64 {
+            out.push(t.slots[i].dispenser_va)
+        }
+    }
+    t.slots.clear()
+    t.free.clear()
+    t.next_gen = 1u64
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `REGUTIL` config readers & `ZapSet` validator
+// ---------------------------------------------------------------------------
+
+priv enum ZapRegString {
+    Value(str)
+    TooLong
+}
+
+priv fn zap_read_reg_sz(hive: u32, field: str) -> Option<ZapRegString> needs { MscorwksCoreHost } {
+    match MscorwksCoreHost.reg_query_value(hive, FRAMEWORK_SUBKEY, field) {
+        .Found(v) => {
+            if v.reg_type != REG_SZ { return .None }
+            if v.data.len() > 260u64 * 2u64 { return .Some(.TooLong) }
+            let s = decode_utf16le_z_bytes(v.data.view_of()) ?? ""
+            .Some(.Value(move s))
+        }
+        _ => .None
+    }
+}
+
+priv fn zap_read_config_string(field: str) -> Option<ZapRegString> needs { MscorwksCoreHost } {
+    let env_name = "COMPlus_"
+    env_name.push(field)
+    if MscorwksCoreHost.get_env(env_name) is .Some(raw) {
+        let trimmed = match split_once_byte(raw, 0u8) {
+            .Some((a, _)) => move a
+            .None => move raw
+        }
+        return .Some(.Value(move trimmed))
+    }
+    if zap_read_reg_sz(HKEY_CURRENT_USER_ID, field) is .Some(v) { return .Some(move v) }
+    zap_read_reg_sz(HKEY_LOCAL_MACHINE_ID, field)
+}
+
+pub fn zap_parse_config_dword_env(raw: str) -> Option<u32> {
+    let cut = match split_once_byte(raw, 0u8) {
+        .Some((a, _)) => move a
+        .None => raw.clone()
+    }
+    let i: u64 = 0u64
+    while i < cut.len() {
+        let b = cut.byte(i)
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) { i += 1u64 } else { break }
+    }
+    let neg = false
+    if i < cut.len() && cut.byte(i) == 45u8 {
+        neg = true
+        i += 1u64
+    } else if i < cut.len() && cut.byte(i) == 43u8 {
+        i += 1u64
+    }
+    if i + 2u64 < cut.len()
+        && cut.byte(i) == 48u8
+        && (cut.byte(i + 1u64) == 120u8 || cut.byte(i + 1u64) == 88u8)
+        && is_ascii_hex(cut.byte(i + 2u64))
+    {
+        i += 2u64
+    }
+    let acc: u32 = 0u32
+    let count: u64 = 0u64
+    while i < cut.len() {
+        let .Some(d) = hex_val(cut.byte(i)) else { break }
+        if acc > 0x0FFF_FFFFu32 {
+            acc = std.u32.MAX
+        } else {
+            let shifted = acc * 16u32
+            if shifted > std.u32.MAX - d.to_u32() { acc = std.u32.MAX } else { acc = shifted + d.to_u32() }
+        }
+        count += 1u64
+        i += 1u64
+    }
+    if count == 0u64 { return .None }
+    .Some(if neg { wrap_sub_u32(0u32, acc) } else { acc })
+}
+
+priv fn zap_read_config_dword(field: str, default_val: u32) -> u32 needs { MscorwksCoreHost } {
+    let env_name = "COMPlus_"
+    env_name.push(field)
+    if MscorwksCoreHost.get_env(env_name) is .Some(raw) {
+        if zap_parse_config_dword_env(raw) is .Some(v) { return v }
+    }
+    if MscorwksCoreHost.reg_query_value(HKEY_CURRENT_USER_ID, FRAMEWORK_SUBKEY, field) is .Found(v) {
+        if v.reg_type == REG_DWORD && v.data.len() == 4u64 {
+            return rd_slice_u32_le(v.data.view_of(), 0u64) ?? default_val
+        }
+    }
+    if MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, FRAMEWORK_SUBKEY, field) is .Found(v) {
+        if v.reg_type == REG_DWORD && v.data.len() == 4u64 {
+            return rd_slice_u32_le(v.data.view_of(), 0u64) ?? default_val
+        }
+    }
+    default_val
+}
+
+priv fn valid_zap_set(value: str) -> bool {
+    if value.is_empty() || value.len() > 3u64 { return false }
+    let first = value.byte(0u64)
+    let last = value.byte(value.len() - 1u64)
+    if first == 46u8 || first == 32u8 || last == 46u8 || last == 32u8 { return false }
+    if value.contains("..") { return false }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_alnum(b) && b != 95u8 && b != 45u8 && b != 46u8 { return false }
+    }
+    !is_windows_device_name(value)
+}
+
+priv fn zap_read_guest_config() -> Result<Option<str>, i32> needs { MscorwksCoreHost } {
+    if zap_read_config_string("RepositoryDir") is .Some(v) {
+        match v {
+            .TooLong => return .Err(E_NOTIMPL)
+            .Value(s) => {
+                if !s.is_empty() { return .Err(E_NOTIMPL) }
+            }
+        }
+    }
+    if zap_read_config_dword("RepositoryFlags", 0u32) != 0u32
+        || zap_read_config_dword("DisableIBC", 0u32) != 0u32
+        || zap_read_config_dword("NoProcedureSplitting", 0u32) != 0u32
+        || (zap_read_config_dword("UsePcRel32Calls", 1u32) & 1u32) == 0u32
+    {
+        return .Err(E_NOTIMPL)
+    }
+    match zap_read_config_string("ZapSet") {
+        .None => .Ok(.None)
+        .Some(.TooLong) => .Ok(.None)
+        .Some(.Value(s)) => {
+            let units = win32_rt_base.utf16_code_unit_len(s)
+            if units == 0u64 || units > 3u64 { return .Ok(.None) }
+            if !valid_zap_set(s) { return .Err(E_INVALIDARG) }
+            .Ok(.Some(move s))
+        }
+    }
+}
+
+priv fn zap_require_default_store() -> Result<(), i32> needs { MscorwksCoreHost } {
+    if MscorwksCoreHost.get_env("BindingConfiguration") is .Some(s) {
+        if !s.is_empty() { return .Err(E_NOTIMPL) }
+    }
+    let ifeo: Option<str> = .None
+    if MscorwksCoreHost.has_loader() {
+        let .Some(exe) = MscorwksCoreHost.loader_module_path(0u64) else { return .Err(E_NOTIMPL) }
+        let name = path_basename(exe)
+        if name.is_empty() { return .Err(E_NOTIMPL) }
+        let k = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+        k.push(name)
+        ifeo = .Some(move k)
+        let .Some(rt_h) = MscorwksCoreHost.loader_module_handle("mscorwks.dll") else { return .Err(E_NOTIMPL) }
+        let .Some(rt_p) = MscorwksCoreHost.loader_module_path(rt_h) else { return .Err(E_NOTIMPL) }
+        let .Some(parent) = path_parent_dir(rt_p) else { return .Err(E_NOTIMPL) }
+        if !MscorwksCoreHost.has_fixed_mount_root(parent) { return .Err(E_NOTIMPL) }
+        match MscorwksCoreHost.regular_child_exists(parent, "fusion.localgac") {
+            .Handled(true) => return .Err(E_NOTIMPL)
+            .Handled(false) => ()
+            .Unavailable => return .Err(E_NOTIMPL)
+        }
+    }
+    match MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, FUSION_ROOT, "CacheLocation") {
+        .Found(_) => return .Err(E_NOTIMPL)
+        .Err(code) => return .Err(hresult_from_win32(code))
+        .NotFound => ()
+        .Unavailable => ()
+    }
+    if ifeo is .Some(k) {
+        match MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, k, "BindingConfiguration") {
+            .Found(_) => return .Err(E_NOTIMPL)
+            .Err(code) => return .Err(hresult_from_win32(code))
+            .NotFound => ()
+            .Unavailable => ()
+        }
+    }
+    .Ok(())
+}
+
+priv fn zap_validate_options(options_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if options_va == 0u64 { return .Err(E_POINTER) }
+    let .Some(hdr) = read_guest_bytes_checked(options_va, 4u64) else { return .Err(E_POINTER) }
+    let dw_size = (rd_slice_u32_le(hdr.view_of(), 0u64) ?? 0u32).to_u64()
+    if dw_size != NGEN_OPTIONS_V1_SIZE && dw_size != NGEN_OPTIONS_V2_SIZE {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(raw) = read_guest_bytes_checked(options_va, dw_size) else { return .Err(E_POINTER) }
+    if (rd_slice_u32_le(raw.view_of(), 0u64) ?? 0u32).to_u64() != dw_size {
+        return .Err(E_INVALIDARG)
+    }
+    for i in 4u64..dw_size {
+        if raw[i] != 0u8 { return .Err(E_NOTIMPL) }
+    }
+    .Ok(())
+}
+
+priv fn zap_configure_dispenser(mut st: MscorwksCoreState, disp: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Ok(get_opt) = validated_com_method(disp, 7u32) else { return .Err(E_FAIL) }
+    let .Ok(set_opt) = validated_com_method(disp, 6u32) else { return .Err(E_FAIL) }
+    let .Some(buf) = scratch_alloc(mut st, 40u64) else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid(buf, META_DATA_CHECK_DUPLICATES_FOR)
+    let var_va = buf + 16u64
+    let get_res = call_fn_raw(mut st, get_opt, [disp, buf, var_va])
+    let get_hr = match get_res {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_FAIL
+    }
+    if get_hr < 0i32 {
+        let _ = (try port_guest_mem.zero(var_va, 24u64)).is_ok()
+    }
+    if (guest_rd_u16(var_va) ?? 0u16) == 0u16 {
+        let _ = guest_wr_u16(var_va, VT_UI4)
+    }
+    let cur = guest_rd_u32(var_va + 8u64) ?? 0u32
+    let _ = guest_wr_u32(var_va + 8u64, cur | MD_DUP_MASK)
+    let set_res = call_fn_raw(mut st, set_opt, [disp, buf, var_va])
+    scratch_free(mut st, buf)
+    let set_hr = match set_res {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_FAIL
+    }
+    if set_hr < 0i32 { return .Err(set_hr) }
+    .Ok(())
+}
+
+pub fn op_legacy_ngen_create_zapper(
+    mut st: MscorwksCoreState,
+    out_va: u64,
+    options_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if MscorwksCoreHost.shadow_heap_on() { return E_NOTIMPL }
+    if !writable_out_ptr(st, out_va) { return E_POINTER }
+    let _ = match zap_validate_options(options_va) {
+        .Ok(()) => ()
+        .Err(hr) => return hr
+    }
+    let zap_set = match zap_read_guest_config() {
+        .Ok(z) => move z
+        .Err(hr) => return hr
+    }
+    let _ = match zap_require_default_store() {
+        .Ok(()) => ()
+        .Err(hr) => return hr
+    }
+    let disp = match MscorwksCoreHost.metadata_get_dispenser(CLSID_COR_METADATA_DISPENSER, IID_IMETADATA_DISPENSER_EX) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return hr }
+            if ptr == 0u64 { return E_FAIL }
+            ptr
+        }
+        .Unavailable => return E_NOTIMPL
+    }
+    let _ = match zap_configure_dispenser(mut st, disp) {
+        .Ok(()) => ()
+        .Err(hr) => {
+            com_release(mut st, disp)
+            return hr
+        }
+    }
+    match MscorwksCoreHost.initialize_fusion() {
+        .Handled(hr) => {
+            if hr < 0i32 {
+                com_release(mut st, disp)
+                return hr
+            }
+        }
+        .Unavailable => {
+            com_release(mut st, disp)
+            return E_NOTIMPL
+        }
+    }
+    let .Some(handle) = st.zappers.insert(zap_set, disp) else {
+        com_release(mut st, disp)
+        return E_OUTOFMEMORY
+    }
+    if !writable_out_ptr(st, out_va) || !guest_wr_u64(out_va, handle) {
+        let _ = st.zappers.remove(handle)
+        com_release(mut st, disp)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn op_legacy_ngen_free_zapper(
+    mut st: MscorwksCoreState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if MscorwksCoreHost.shadow_heap_on() { return E_NOTIMPL }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return E_HANDLE }
+    let .Some(disp) = st.zappers.remove(handle) else { return E_HANDLE }
+    if disp != 0u64 {
+        com_release(mut st, disp)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `CNgenIndex` snapshot reader & `LegacyNGenTryEnumerateFusionCache`
+// ---------------------------------------------------------------------------
+
+pub fn zap_hash_simple_name(name: str) -> u32 {
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    let h: u32 = 0u32
+    for i in 0u64..units.len() {
+        let u = units[i]
+        let folded = if u >= 0x0041u16 && u <= 0x005Au16 { u + 0x0020u16 } else { u }
+        h = wrap_add_u32(wrap_mul_u32(h, ZAP_HASH_MULT), folded.to_u32())
+    }
+    h % ZAP_HASH_MODULO
+}
+
+pub fn zap_validate_simple_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_SIMPLE_NAME_LEN { return false }
+    if name.byte(0u64) == 46u8 || name.byte(name.len() - 1u64) == 46u8 || name.contains("..") {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != 46u8 && b != 95u8 && b != 45u8 { return false }
+    }
+    if is_windows_device_name(name) { return false }
+    !ascii_ends_with_ci(name, ".dll") && !ascii_ends_with_ci(name, ".exe")
+}
+
+priv fn zap_validate_version(ver: str) -> bool {
+    let parts = ver.split(".")
+    if parts.len() != 4u64 { return false }
+    for i in 0u64..4u64 {
+        if parse_u16_decimal(parts[i]).is_none() { return false }
+    }
+    true
+}
+
+priv fn zap_validate_culture(cult: str) -> bool {
+    if cult.is_empty() { return true }
+    if cult.len() > MAX_CULTURE_LEN { return false }
+    let parts = cult.split("-")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 8u64 { return false }
+        for j in 0u64..p.len() {
+            if !is_ascii_alnum(p.byte(j)) { return false }
+        }
+    }
+    true
+}
+
+priv fn zap_validate_pkt(tok: str) -> bool {
+    if tok.is_empty() { return true }
+    if tok.len() != 16u64 { return false }
+    for i in 0u64..16u64 {
+        if !is_ascii_hex(tok.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn zap_validate_arch(arch: str) -> bool {
+    ascii_eq_ci(arch, "MSIL") || ascii_eq_ci(arch, "x86") || ascii_eq_ci(arch, "IA64") || ascii_eq_ci(arch, "AMD64")
+}
+
+pub fn zap_parse_custom_display_name(display: str) -> Result<str, i32> {
+    let parts = display.split(",")
+    if parts.len() < 4u64 || parts.len() > 5u64 { return .Err(E_BAD_FORMAT) }
+    if !zap_validate_simple_name(parts[0u64])
+        || !zap_validate_version(parts[1u64])
+        || !zap_validate_culture(parts[2u64])
+        || !zap_validate_pkt(parts[3u64])
+    {
+        return .Err(E_BAD_FORMAT)
+    }
+    if parts.len() == 5u64 && !zap_validate_arch(parts[4u64]) { return .Err(E_BAD_FORMAT) }
+    .Ok(parts[0u64].clone())
+}
+
+priv struct ZapFilter {
+    name: str
+    has_identity: bool
+    identity: str
+}
+
+priv fn zap_parse_filter(text: str) -> Result<ZapFilter, i32> {
+    let parts = text.split(",")
+    let name = parts[0u64].trim()
+    if !zap_validate_simple_name(name) { return .Err(E_INVALIDARG) }
+    if parts.len() == 1u64 {
+        return .Ok(ZapFilter { name: move name, has_identity: false, identity: "" })
+    }
+    let has_v = false
+    let has_c = false
+    let has_t = false
+    let ver = ""
+    let cult = ""
+    let tok = ""
+    for i in 1u64..parts.len() {
+        let .Some((k, v)) = split_once_byte(parts[i].trim(), 61u8) else { return .Err(E_INVALIDARG) }
+        let kt = k.trim()
+        let vt = v.trim()
+        if ascii_eq_ci(kt, "Version") {
+            if has_v { return .Err(E_INVALIDARG) }
+            has_v = true
+            ver = move vt
+        } else if ascii_eq_ci(kt, "Culture") {
+            if has_c { return .Err(E_INVALIDARG) }
+            has_c = true
+            cult = move vt
+        } else if ascii_eq_ci(kt, "PublicKeyToken") {
+            if has_t { return .Err(E_INVALIDARG) }
+            has_t = true
+            tok = move vt
+        } else {
+            return .Err(E_NOTIMPL)
+        }
+    }
+    if !has_v || !has_c || !has_t { return .Err(E_NOTIMPL) }
+    if cult.is_empty() || tok.is_empty() { return .Err(E_INVALIDARG) }
+    let c_norm = if ascii_eq_ci(cult, "neutral") { "" } else { cult.clone() }
+    let t_norm = if ascii_eq_ci(tok, "null") { "" } else { tok.clone() }
+    let ident = name.clone()
+    ident.push(",")
+    ident.push(ver)
+    ident.push(",")
+    ident.push(c_norm)
+    ident.push(",")
+    ident.push(t_norm)
+    if zap_parse_custom_display_name(ident).is_err() { return .Err(E_INVALIDARG) }
+    .Ok(ZapFilter { name: move name, has_identity: true, identity: move ident })
+}
+
+priv fn zap_filter_matches(f: ZapFilter, name: str, display: str) -> bool {
+    if !ascii_eq_ci(f.name, name) { return false }
+    if !f.has_identity { return true }
+    let commas: u64 = 0u64
+    let end = display.len()
+    for i in 0u64..display.len() {
+        if display.byte(i) == 44u8 {
+            if commas == 3u64 {
+                end = i
+                break
+            }
+            commas += 1u64
+        }
+    }
+    ascii_eq_ci(f.identity, display[0u64..end].clone())
+}
+
+priv fn zap_usage_active(mask: [u8], idx: u32) -> bool {
+    if idx == 0u32 { return false }
+    let bit = (idx - 1u32).to_u64()
+    let byte_idx = bit >> 3u64
+    if byte_idx >= mask.len() { return false }
+    (mask[byte_idx] & (1u8 << (bit & 7u64).to_u8())) != 0u8
+}
+
+priv fn zap_parse_hex_id(name: str) -> Option<u32> {
+    if name.len() > 1u64 && name.byte(0u64) == 48u8 { return .None }
+    parse_u32_hex(name)
+}
+
+priv fn zap_read_dword(sub: str, field: str) -> Result<Option<u32>, i32> needs { MscorwksCoreHost } {
+    match MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, sub, field) {
+        .NotFound => .Ok(.None)
+        .Found(v) => {
+            if v.reg_type != REG_DWORD || v.data.len() != 4u64 {
+                return .Err(FUSION_E_INDEX_CORRUPTION)
+            }
+            .Ok(.Some(rd_slice_u32_le(v.data.view_of(), 0u64) ?? 0u32))
+        }
+        .Err(code) => {
+            if code == ERROR_INVALID_DATA { .Err(FUSION_E_INDEX_CORRUPTION) } else { .Err(hresult_from_win32(code)) }
+        }
+        .Unavailable => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn zap_read_sz(sub: str, field: str, allow_empty: bool) -> Result<str, i32> needs { MscorwksCoreHost } {
+    let v = match MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, sub, field) {
+        .Found(rv) => move rv
+        .NotFound => return .Err(FUSION_E_INDEX_CORRUPTION)
+        .Err(code) => return .Err(hresult_from_win32(code))
+        .Unavailable => return .Err(E_NOTIMPL)
+    }
+    if v.reg_type != REG_SZ { return .Err(FUSION_E_INDEX_CORRUPTION) }
+    if v.data.len() > (ZAP_MAX_STRING_WCHARS + 1u64) * 2u64 { return .Err(E_OUTOFMEMORY) }
+    if (v.data.len() & 1u64) != 0u64 || v.data.len() < 2u64 { return .Err(FUSION_E_INDEX_CORRUPTION) }
+    if v.data[v.data.len() - 2u64] != 0u8 || v.data[v.data.len() - 1u64] != 0u8 {
+        return .Err(FUSION_E_INDEX_CORRUPTION)
+    }
+    let .Some(text) = decode_utf16le_z_strict(v.data.view_of()) else {
+        return .Err(FUSION_E_INDEX_CORRUPTION)
+    }
+    if !allow_empty && text.is_empty() { return .Err(FUSION_E_INDEX_CORRUPTION) }
+    .Ok(move text)
+}
+
+priv struct ZapEntry {
+    display: str
+    config: str
+    mvid: [u8; 16]
+}
+
+priv fn zap_enum_hex_keys(sub: str, cap: u64, mut budget: u64) -> Result<Vec<u32>, i32> needs { MscorwksCoreHost } {
+    let lim = std.num.min(cap, budget)
+    let children = match MscorwksCoreHost.reg_enum_subkeys(HKEY_LOCAL_MACHINE_ID, sub, lim) {
+        .Ok(c) => move c
+        .Err(code) => {
+            if code == ERROR_NOT_ENOUGH_MEMORY || code == ERROR_OUTOFMEMORY {
+                return .Err(E_OUTOFMEMORY)
+            }
+            if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                return .Ok([])
+            }
+            return .Err(hresult_from_win32(code))
+        }
+        .Unavailable => return .Err(E_NOTIMPL)
+    }
+    budget -= children.len()
+    let out: Vec<u32> = []
+    for i in 0u64..children.len() {
+        if zap_parse_hex_id(children[i]) is .Some(v) { out.push(v) }
+    }
+    .Ok(move out)
+}
+
+priv fn zap_collect_bucket(
+    hash1: u32,
+    mask: [u8],
+    mut budget: u64,
+    mut str_bytes: u64,
+    mut out: Vec<ZapEntry>,
+) -> Result<(), i32> needs { MscorwksCoreHost } {
+    let h1_sub = INDEX_ROOT.clone()
+    h1_sub.push("\\NI\\")
+    h1_sub.push(format_u32_hex_lower(hash1))
+    let h2_list = match zap_enum_hex_keys(h1_sub, ZAP_MAX_HASH2_KEYS, mut budget) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    for i in 0u64..h2_list.len() {
+        let h2_sub = h1_sub.clone()
+        h2_sub.push("\\")
+        h2_sub.push(format_u32_hex_lower(h2_list[i]))
+        let idxs = match zap_enum_hex_keys(h2_sub, ZAP_MAX_IDX_KEYS, mut budget) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        for j in 0u64..idxs.len() {
+            let idx = idxs[j]
+            if !zap_usage_active(mask, idx) { continue }
+            if out.len() >= ZAP_MAX_ENTRIES { return .Err(E_OUTOFMEMORY) }
+            let esub = h2_sub.clone()
+            esub.push("\\")
+            esub.push(format_u32_hex_lower(idx))
+            let display = match zap_read_sz(esub, "DisplayName", false) {
+                .Ok(s) => move s
+                .Err(hr) => return .Err(hr)
+            }
+            let _ = match zap_read_dword(esub, "ConfigMask") {
+                .Ok(.Some(_)) => ()
+                .Ok(.None) => return .Err(FUSION_E_INDEX_CORRUPTION)
+                .Err(hr) => return .Err(hr)
+            }
+            let config = match zap_read_sz(esub, "ConfigString", true) {
+                .Ok(s) => move s
+                .Err(hr) => return .Err(hr)
+            }
+            let mv_val = match MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, esub, "MVID") {
+                .Found(rv) => move rv
+                _ => return .Err(FUSION_E_INDEX_CORRUPTION)
+            }
+            if mv_val.reg_type != REG_BINARY || mv_val.data.len() != 16u64 {
+                return .Err(FUSION_E_INDEX_CORRUPTION)
+            }
+            let mvid: [u8; 16] = [0u8; 16]
+            for k in 0u64..16u64 { mvid[k] = mv_val.data[k] }
+            let .Some(added) = checked_add64(display.len(), config.len()) else { return .Err(E_OUTOFMEMORY) }
+            let .Some(total) = checked_add64(str_bytes, added) else { return .Err(E_OUTOFMEMORY) }
+            if total > ZAP_MAX_TOTAL_STR_BYTES { return .Err(E_OUTOFMEMORY) }
+            str_bytes = total
+            out.push(ZapEntry { display: move display, config: move config, mvid })
+        }
+    }
+    .Ok(())
+}
+
+priv fn zap_probe_manifest(cache_dir: str, name: str, mvid: [u8; 16]) -> Result<(), i32> needs { MscorwksCoreHost } {
+    let leaf = if name.len() > 20u64 {
+        let s = name[0u64..19u64].clone()
+        s.push("#")
+        move s
+    } else {
+        name.clone()
+    }
+    let dir = cache_dir.clone()
+    dir.push("\\")
+    dir.push(leaf)
+    dir.push("\\")
+    dir.push(format_hex_lower(mvid))
+    let dll_name = name.clone()
+    dll_name.push(".ni.dll")
+    match MscorwksCoreHost.regular_child_exists(dir, dll_name) {
+        .Handled(true) => return .Ok(())
+        .Handled(false) => ()
+        .Unavailable => return .Err(E_NOTIMPL)
+    }
+    let exe_name = name.clone()
+    exe_name.push(".ni.exe")
+    match MscorwksCoreHost.regular_child_exists(dir, exe_name) {
+        .Handled(_) => .Ok(())
+        .Unavailable => .Err(E_NOTIMPL)
+    }
+}
+
+pub fn op_legacy_ngen_try_enumerate_fusion_cache(
+    st: MscorwksCoreState,
+    handle: u64,
+    name_va: u64,
+    print_flag: u8,
+    delete_flag: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if MscorwksCoreHost.shadow_heap_on() || handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return E_HANDLE
+    }
+    let .Some(zap_set) = st.zappers.get_zap_set(handle) else { return E_HANDLE }
+    if print_flag != 0u8 || delete_flag != 0u8 { return E_NOTIMPL }
+    let filter_opt: Option<ZapFilter> = .None
+    if name_va != 0u64 {
+        let text = match read_guest_wide_strict(name_va, 260u64) {
+            .Ok(s) => move s
+            .Err(hr) => {
+                if hr == E_INVALIDARG { return E_INSUFFICIENT_BUFFER }
+                return E_INVALIDARG
+            }
+        }
+        if text.is_empty() { return E_INVALIDARG }
+        let f = match zap_parse_filter(text) {
+            .Ok(pf) => move pf
+            .Err(hr) => return hr
+        }
+        filter_opt = .Some(move f)
+    }
+    let _ = match zap_require_default_store() {
+        .Ok(()) => ()
+        .Err(hr) => return hr
+    }
+    if name_va != 0u64 {
+        let raw_name = read_guest_wide_strict(name_va, 260u64).ok() ?? ""
+        if MscorwksCoreHost.path_exists(raw_name) is .Handled(true) {
+            return E_NOTIMPL
+        }
+    }
+    let index = match zap_read_dword(INDEX_ROOT, "LatestIndex") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return S_FALSE
+        .Err(hr) => return hr
+    }
+    let win_dir = MscorwksCoreHost.windows_dir() ?? "C:\\Windows"
+    let cache = win_dir
+    cache.push("\\assembly\\NativeImages_v2.0.50727_64")
+    if !MscorwksCoreHost.has_fixed_mount_root(cache) { return E_NOTIMPL }
+    let sentinel_name = "index"
+    sentinel_name.push(format_u32_hex_lower(index))
+    sentinel_name.push(".dat")
+    let pin = match MscorwksCoreHost.lock_sentinel(cache, sentinel_name) {
+        .Handled(tok) => {
+            if tok == 0u64 { return S_FALSE }
+            tok
+        }
+        .Unavailable => return S_FALSE
+    }
+    let cur_latest = match zap_read_dword(INDEX_ROOT, "LatestIndex") {
+        .Ok(v) => v
+        .Err(hr) => {
+            let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+            return hr
+        }
+    }
+    if cur_latest != .Some(index) {
+        let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+        return FUSION_E_INDEX_CORRUPTION
+    }
+    let mask_sub = INDEX_ROOT.clone()
+    mask_sub.push("\\index")
+    mask_sub.push(format_u32_hex_lower(index))
+    let mask = match MscorwksCoreHost.reg_query_value(HKEY_LOCAL_MACHINE_ID, mask_sub, "NIUsageMask") {
+        .Found(v) => {
+            if v.reg_type != REG_BINARY || v.data.is_empty() {
+                let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+                return FUSION_E_INDEX_CORRUPTION
+            }
+            if v.data.len() > ZAP_MAX_USAGE_MASK_BYTES {
+                let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+                return E_OUTOFMEMORY
+            }
+            move v.data
+        }
+        _ => {
+            let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+            return FUSION_E_INDEX_CORRUPTION
+        }
+    }
+    let budget = ZAP_MAX_TOTAL_ENUM_KEYS
+    let str_bytes: u64 = 0u64
+    let entries: Vec<ZapEntry> = []
+    if filter_opt is .Some(f) {
+        let h1 = zap_hash_simple_name(f.name)
+        if zap_collect_bucket(h1, mask.view_of(), mut budget, mut str_bytes, mut entries) is .Err(hr) {
+            let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+            return hr
+        }
+    } else {
+        let ni_root = INDEX_ROOT.clone()
+        ni_root.push("\\NI")
+        let h1s = match zap_enum_hex_keys(ni_root, ZAP_MAX_HASH1_KEYS, mut budget) {
+            .Ok(v) => move v
+            .Err(hr) => {
+                let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+                return hr
+            }
+        }
+        for i in 0u64..h1s.len() {
+            if zap_collect_bucket(h1s[i], mask.view_of(), mut budget, mut str_bytes, mut entries) is .Err(hr) {
+                let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+                return hr
+            }
+        }
+    }
+    let found = false
+    for i in 0u64..entries.len() {
+        let parsed_name = match zap_parse_custom_display_name(entries[i].display) {
+            .Ok(n) => move n
+            .Err(hr) => {
+                let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+                return hr
+            }
+        }
+        if filter_opt is .Some(f) {
+            if !zap_filter_matches(f, parsed_name, entries[i].display) { continue }
+        }
+        if zap_set is .Some(pfx) {
+            if !entries[i].config.starts_with(pfx) { continue }
+        }
+        found = true
+        if zap_probe_manifest(cache, parsed_name, entries[i].mvid) is .Err(hr) {
+            let _ = MscorwksCoreHost.verify_and_unlock_sentinel(pin)
+            return hr
+        }
+    }
+    match MscorwksCoreHost.verify_and_unlock_sentinel(pin) {
+        .Handled(0u32) => ()
+        .Handled(code) => return hresult_from_win32(code)
+        .Unavailable => return E_NOTIMPL
+    }
+    if found { S_OK } else { S_FALSE }
+}

@@ -1,0 +1,1091 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mscorwks/store372.rs.
+// Upstream Wine 12.0-rc2 dlls/mscorwks/mscorwks.spec and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local user component store (`GetUserStoreInternal`, `IStore` 23 slots,
+/// `IEnumSTORE_ASSEMBLY` 7 slots, `IEnumSTORE_ASSEMBLY_FILE` 7 slots).
+namespace win32_mscorwks_core
+
+priv const TXN_OP_STAGE_COMPONENT: u32 = 20u32
+priv const TXN_OP_PIN_DEPLOYMENT: u32 = 21u32
+priv const TXN_OP_UNPIN_DEPLOYMENT: u32 = 22u32
+priv const TXN_OP_STAGE_COMPONENT_FILE: u32 = 23u32
+priv const TXN_OP_INSTALL_DEPLOYMENT: u32 = 24u32
+priv const TXN_OP_UNINSTALL_DEPLOYMENT: u32 = 25u32
+priv const TXN_OP_SET_DEPLOYMENT_METADATA: u32 = 26u32
+priv const TXN_OP_SCAVENGE: u32 = 27u32
+
+priv const ST_DISP_FAILED: u32 = 0u32
+priv const ST_DISP_INSTALLED: u32 = 1u32
+priv const ST_DISP_REFRESHED: u32 = 2u32
+priv const ST_DISP_ALREADY_INSTALLED: u32 = 3u32
+
+priv const ST_ENUM_FILES_INSTALLED: u32 = 0x1u32
+priv const ST_ENUM_FILES_MISSING: u32 = 0x2u32
+priv const ST_FILE_STATUS_PRESENT: u32 = 0x1u32
+
+priv const ST_MAX_STORES: u64 = 128u64
+priv const ST_MAX_ENUMS: u64 = 256u64
+priv const ST_MAX_COMPONENTS: u64 = 64u64
+priv const ST_MAX_FILES_PER_COMP: u64 = 64u64
+priv const ST_MAX_MANIFEST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const ST_MAX_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const ST_MAX_TOTAL_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const ST_MAX_TXN_OPS: u64 = 64u64
+priv const ST_MAX_APP_PATH: u64 = 32u64
+priv const ST_MAX_ATTRS: u64 = 64u64
+priv const ST_MAX_STR_CHARS: u64 = 32_768u64
+
+pub struct StoreIdRecord {
+    pub attrs: Map<str, str>
+}
+
+pub fn StoreIdRecord.new() -> StoreIdRecord { StoreIdRecord { attrs: Map.new() } }
+
+pub fn StoreIdRecord.clone_copy(r: StoreIdRecord) -> StoreIdRecord {
+    let m: Map<str, str> = Map.new()
+    let ks = r.attrs.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if r.attrs.lookup(k) is .Some(v) { m.insert(k.clone(), v.clone()) }
+    }
+    StoreIdRecord { attrs: move m }
+}
+
+pub fn StoreIdRecord.name(r: StoreIdRecord) -> Option<str> {
+    if r.attrs.lookup("name") is .Some(v) {
+        if !v.is_empty() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn StoreIdRecord.canonical_key(r: StoreIdRecord) -> str {
+    let ks = sorted_str_keys(r.attrs.keys_view())
+    let out = ""
+    for i in 0u64..ks.len() {
+        if i > 0u64 { out.push(",") }
+        let k = ks[i]
+        let v = r.attrs.lookup(k) ?? ""
+        out.push(str_from_u64(k.len()))
+        out.push(":")
+        out.push(k)
+        out.push(str_from_u64(v.len()))
+        out.push(":")
+        out.push(ascii_lower(v))
+    }
+    out
+}
+
+pub fn StoreIdRecord.matches_ref(def_r: StoreIdRecord, ref_r: StoreIdRecord) -> bool {
+    if ref_r.attrs.len() == 0u64 { return false }
+    let ks = ref_r.attrs.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let rv = ref_r.attrs.lookup(k) ?? ""
+        let .Some(dv) = def_r.attrs.lookup(k) else { return false }
+        if !ascii_eq_ci(dv, rv) { return false }
+    }
+    true
+}
+
+pub struct StagedFile {
+    pub display_name: str
+    pub present: bool
+    pub bytes: Vec<u8>
+}
+
+pub struct StagedComponent {
+    pub identity: StoreIdRecord
+    pub manifest_bytes: Vec<u8>
+    pub files: Map<str, StagedFile>
+}
+
+pub fn StagedComponent.total_bytes(c: StagedComponent) -> u64 {
+    let sum = c.manifest_bytes.len()
+    let ks = c.files.keys_view()
+    for i in 0u64..ks.len() {
+        if c.files.get_view(ks[i]) is .Some(f) {
+            sum += f.bytes.len()
+        }
+    }
+    sum
+}
+
+pub fn StagedComponent.clone_copy(c: StagedComponent) -> StagedComponent {
+    let fm: Map<str, StagedFile> = Map.new()
+    let ks = c.files.keys_view()
+    for i in 0u64..ks.len() {
+        if c.files.get_view(ks[i]) is .Some(f) {
+            fm.insert(ks[i].clone(), StagedFile { display_name: f.display_name.clone(), present: f.present, bytes: f.bytes.clone() })
+        }
+    }
+    StagedComponent { identity: c.identity.clone_copy(), manifest_bytes: c.manifest_bytes.clone(), files: move fm }
+}
+
+pub struct UserStoreData {
+    pub components: Map<str, StagedComponent>
+    pub total_bytes: u64
+}
+
+pub fn UserStoreData.new() -> UserStoreData { UserStoreData { components: Map.new(), total_bytes: 0u64 } }
+
+pub fn UserStoreData.clear(mut s: UserStoreData) {
+    s.components.clear()
+    s.total_bytes = 0u64
+}
+
+pub struct EnumStoreAsmObj {
+    pub refs: u32
+    pub items: Vec<StoreIdRecord>
+    pub pos: u64
+}
+
+pub struct EnumStoreFileItem {
+    pub name: str
+    pub present: bool
+}
+
+pub struct EnumStoreFileObj {
+    pub refs: u32
+    pub items: Vec<EnumStoreFileItem>
+    pub pos: u64
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization, guest file read, manifest parsing, COM readers
+// ---------------------------------------------------------------------------
+
+priv fn store_normalize_rel_path(raw: str) -> Result<(str, str), i32> {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("\\") || t.starts_with("/") || t.contains(":") {
+        return .Err(E_INVALIDARG)
+    }
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= t.len() {
+        let is_sep = i == t.len() || t.byte(i) == 92u8 || t.byte(i) == 47u8
+        if is_sep {
+            let seg = t[start..i].clone()
+            if seg.is_empty() || seg == "." || seg == ".." { return .Err(E_INVALIDARG) }
+            segs.push(move seg)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if segs.is_empty() { return .Err(E_INVALIDARG) }
+    let disp = ""
+    for j in 0u64..segs.len() {
+        if j > 0u64 { disp.push("\\") }
+        disp.push(segs[j])
+    }
+    let key = ascii_lower(disp)
+    .Ok((move key, move disp))
+}
+
+priv fn store_read_file_bounded(win_path: str, max_bytes: u64, allow_empty: bool) -> Result<Vec<u8>, i32> needs { MscorwksCoreHost } {
+    if win_path.len() < 3u64 || !is_ascii_alpha(win_path.byte(0u64)) || win_path.byte(1u64) != 58u8 || win_path.byte(2u64) != 92u8 {
+        return .Err(E_INVALIDARG)
+    }
+    if win_path[3u64..win_path.len()].contains(":") { return .Err(E_INVALIDARG) }
+    let bytes = match MscorwksCoreHost.read_guest_file(win_path, max_bytes, true) {
+        .Ok(b) => move b
+        .Err(code) => return .Err(hresult_from_win32(code))
+        .Unavailable => return .Err(E_NOTIMPL)
+    }
+    if bytes.len() > max_bytes { return .Err(E_OUTOFMEMORY) }
+    if !allow_empty && bytes.is_empty() { return .Err(E_INVALIDARG) }
+    .Ok(move bytes)
+}
+
+priv fn parse_manifest_tag_attrs(tag: str) -> Result<Map<str, str>, i32> {
+    let m: Map<str, str> = Map.new()
+    let i: u64 = 0u64
+    while i < tag.len() {
+        while i < tag.len() && (tag.byte(i) == 32u8 || tag.byte(i) == 9u8 || tag.byte(i) == 13u8 || tag.byte(i) == 10u8) { i += 1u64 }
+        if i >= tag.len() || tag.byte(i) == 47u8 || tag.byte(i) == 62u8 { break }
+        let k_start = i
+        while i < tag.len() && tag.byte(i) != 61u8 && tag.byte(i) != 32u8 && tag.byte(i) != 62u8 { i += 1u64 }
+        let key = ascii_lower(tag[k_start..i].clone())
+        while i < tag.len() && (tag.byte(i) == 32u8 || tag.byte(i) == 9u8) { i += 1u64 }
+        if i >= tag.len() || tag.byte(i) != 61u8 { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        i += 1u64
+        while i < tag.len() && (tag.byte(i) == 32u8 || tag.byte(i) == 9u8) { i += 1u64 }
+        if i >= tag.len() { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        let q = tag.byte(i)
+        if q != 34u8 && q != 39u8 { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        i += 1u64
+        let v_start = i
+        while i < tag.len() && tag.byte(i) != q { i += 1u64 }
+        if i >= tag.len() { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        let val = tag[v_start..i].clone()
+        i += 1u64
+        if key.is_empty() || m.contains(key) { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        m.insert(move key, move val)
+    }
+    .Ok(move m)
+}
+
+priv fn store_parse_manifest_fallback(bytes: [u8]) -> Result<(StoreIdRecord, Vec<str>), i32> {
+    let text = match decode_xml_text_bytes(bytes) { .Ok(s) => move s, .Err(_) => return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+    let id_opt: Option<Map<str, str>> = .None
+    let files: Vec<str> = []
+    let i: u64 = 0u64
+    let depth: i32 = 0i32
+    let saw_assembly = false
+    while i < text.len() {
+        let .Ok(lt_rel) = try text.find_from("<", i) else { break }
+        let lt = lt_rel
+        if lt + 1u64 >= text.len() { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        if text[lt..text.len()].starts_with("<!--") {
+            let .Ok(ce) = try text.find_from("-->", lt + 4u64) else { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+            i = ce + 3u64
+            continue
+        }
+        if text[lt..text.len()].starts_with("<?") {
+            let .Ok(pe) = try text.find_from("?>", lt + 2u64) else { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+            i = pe + 2u64
+            continue
+        }
+        let .Ok(gt) = try text.find_from(">", lt + 1u64) else { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        let inner = text[(lt + 1u64)..gt].trim()
+        i = gt + 1u64
+        if inner.starts_with("/") {
+            depth -= 1i32
+            if depth < 0i32 { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+            continue
+        }
+        let self_close = inner.ends_with("/")
+        let n_end: u64 = 0u64
+        while n_end < inner.len() && inner.byte(n_end) != 32u8 && inner.byte(n_end) != 9u8 && inner.byte(n_end) != 13u8 && inner.byte(n_end) != 10u8 && inner.byte(n_end) != 47u8 {
+            n_end += 1u64
+        }
+        let raw_tag = inner[0u64..n_end].clone()
+        let local = match split_once_byte(raw_tag, 58u8) { .Some((_, r)) => move r, .None => move raw_tag }
+        let attr_str = inner[n_end..inner.len()].clone()
+        if depth == 0i32 {
+            if local != "assembly" { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+            saw_assembly = true
+        } else if depth == 1i32 {
+            if local == "assemblyIdentity" && id_opt.is_none() {
+                let am = match parse_manifest_tag_attrs(attr_str) { .Ok(m) => move m, .Err(hr) => return .Err(hr) }
+                id_opt = .Some(move am)
+            } else if local == "file" {
+                let am = match parse_manifest_tag_attrs(attr_str) { .Ok(m) => move m, .Err(hr) => return .Err(hr) }
+                if am.lookup("name") is .Some(fnm) { files.push(fnm.clone()) }
+            }
+        }
+        if !self_close { depth += 1i32 }
+    }
+    if !saw_assembly || depth != 0i32 { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+    let .Some(attrs) = id_opt else { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+    .Ok((StoreIdRecord { attrs: move attrs }, move files))
+}
+
+priv fn store_parse_manifest(bytes: [u8]) -> Result<(StoreIdRecord, Vec<(str, str)>), i32> needs { MscorwksCoreHost } {
+    let (id, names): (StoreIdRecord, Vec<str>) = match MscorwksCoreHost.parse_store_manifest(bytes) {
+        .Ok(pm) => (StoreIdRecord { attrs: move pm.attrs }, move pm.files)
+        .Err(hr) => return .Err(hr)
+        .Unavailable => {
+            match store_parse_manifest_fallback(bytes) {
+                .Ok(v) => move v
+                .Err(hr) => return .Err(hr)
+            }
+        }
+    }
+    if id.name().is_none() { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+    if names.len() > ST_MAX_FILES_PER_COMP { return .Err(E_OUTOFMEMORY) }
+    let seen: Set<str> = Set.new()
+    let files: Vec<(str, str)> = []
+    for i in 0u64..names.len() {
+        let (k, d) = match store_normalize_rel_path(names[i]) { .Ok(p) => move p, .Err(hr) => return .Err(hr) }
+        if !seen.insert(k.clone()) { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+        files.push((move k, move d))
+    }
+    .Ok((move id, move files))
+}
+
+priv fn store_read_identity_com(mut st: MscorwksCoreState, obj: u64, iid: port_bytes.Guid) -> Result<StoreIdRecord, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let iface = match com_qi_checked(mut st, obj, iid) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let .Some(sc) = scratch_alloc(mut st, 32u64) else { com_release(mut st, iface); return .Err(E_OUTOFMEMORY) }
+    let attrs: Map<str, str> = Map.new()
+    let .Ok(enum_fn) = validated_com_method(iface, 5u32) else { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(E_POINTER) }
+    let hr_e = match call_fn_raw(mut st, enum_fn, [iface, sc]) {
+        .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(E_POINTER) }
+    }
+    let enum_raw = guest_rd_u64(sc) ?? 0u64
+    if hr_e >= 0i32 {
+        if enum_raw == 0u64 { scratch_free(mut st, sc); com_release(mut st, iface); return .Ok(StoreIdRecord { attrs: move attrs }) }
+        if validated_com_method(enum_raw, 2u32).is_err() { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(E_POINTER) }
+        let enum_if = match com_qi_checked(mut st, enum_raw, IID_IENUM_IDENTITY_ATTRIBUTE) {
+            .Ok(p) => p
+            .Err(h) => { com_release(mut st, enum_raw); scratch_free(mut st, sc); com_release(mut st, iface); return .Err(h) }
+        }
+        let out_hr = S_OK
+        for i in 0u64..(ST_MAX_ATTRS + 1u64) {
+            let .Ok(next_fn) = validated_com_method(enum_if, 3u32) else { out_hr = E_POINTER; break }
+            let _ = (try port_guest_mem.zero(sc, 32u64)).is_ok()
+            let nhr = match call_fn_raw(mut st, next_fn, [enum_if, 1u64, sc, sc + 24u64]) {
+                .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => { out_hr = E_POINTER; break }
+            }
+            if nhr < 0i32 { out_hr = nhr; break }
+            let fetched = guest_rd_u64(sc + 24u64) ?? 0u64
+            if fetched == 0u64 { break }
+            if i == ST_MAX_ATTRS || fetched != 1u64 { out_hr = E_INVALIDARG; break }
+            let p_ns = guest_rd_u64(sc) ?? 0u64
+            let p_nm = guest_rd_u64(sc + 8u64) ?? 0u64
+            let p_val = guest_rd_u64(sc + 16u64) ?? 0u64
+            let ns = if p_ns == 0u64 { "" } else { match read_guest_wide_lossy_checked(p_ns, ST_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } } }
+            let nm = match read_guest_wide_lossy_checked(p_nm, ST_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+            if nm.is_empty() { out_hr = E_INVALIDARG; break }
+            let key = if ns.is_empty() { ascii_lower(nm) } else { let k = ascii_lower(ns); k.push(":"); k.push(ascii_lower(nm)); move k }
+            if p_val != 0u64 {
+                let val = match read_guest_wide_lossy_checked(p_val, ST_MAX_STR_CHARS) { .Ok(s) => move s, .Err(_) => { out_hr = E_POINTER; break } }
+                attrs.insert(move key, move val)
+            }
+            if nhr == S_FALSE { break }
+        }
+        com_release(mut st, enum_if)
+        com_release(mut st, enum_raw)
+        scratch_free(mut st, sc)
+        com_release(mut st, iface)
+        return if out_hr < 0i32 { .Err(out_hr) } else { .Ok(StoreIdRecord { attrs: move attrs }) }
+    }
+    if hr_e != E_NOTIMPL { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(hr_e) }
+    let known = ["Name", "Version", "Culture", "Language", "PublicKeyToken", "ProcessorArchitecture", "Type", "VersionScope"]
+    for i in 0u64..known.len() {
+        let .Some(nw) = scratch_wide_z(mut st, known[i]) else { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(sc, 0u64)
+        let ghr = com_call_hr(mut st, iface, 3u32, [0u64, nw, sc])
+        let out_w = guest_rd_u64(sc) ?? 0u64
+        scratch_free(mut st, nw)
+        if ghr < 0i32 { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(ghr) }
+        if out_w != 0u64 {
+            match take_cotask_string(mut st, out_w, ST_MAX_STR_CHARS) {
+                .Ok(v) => { if !v.is_empty() { attrs.insert(ascii_lower(known[i]), move v) } }
+                .Err(h) => { scratch_free(mut st, sc); com_release(mut st, iface); return .Err(h) }
+            }
+        }
+    }
+    scratch_free(mut st, sc)
+    com_release(mut st, iface)
+    .Ok(StoreIdRecord { attrs: move attrs })
+}
+
+priv fn store_read_app_id_com(mut st: MscorwksCoreState, obj: u64) -> Result<Vec<StoreIdRecord>, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let app = match com_qi_checked(mut st, obj, IID_IDEFINITION_APPID) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+    let .Some(sc) = scratch_alloc(mut st, 16u64) else { com_release(mut st, app); return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, app, 7u32, [sc])
+    let enum_raw = guest_rd_u64(sc) ?? 0u64
+    com_release(mut st, app)
+    if hr < 0i32 { scratch_free(mut st, sc); return .Err(hr) }
+    let out: Vec<StoreIdRecord> = []
+    if enum_raw != 0u64 {
+        if validated_com_method(enum_raw, 2u32).is_err() { scratch_free(mut st, sc); return .Err(E_POINTER) }
+        let enum_if = match com_qi_checked(mut st, enum_raw, IID_IENUM_DEFINITION_IDENTITY) {
+            .Ok(p) => p
+            .Err(h) => { com_release(mut st, enum_raw); scratch_free(mut st, sc); return .Err(h) }
+        }
+        let out_hr = S_OK
+        for i in 0u64..(ST_MAX_APP_PATH + 1u64) {
+            let _ = guest_wr_u64(sc, 0u64)
+            let _ = guest_wr_u64(sc + 8u64, 0u64)
+            let nhr = com_call_hr(mut st, enum_if, 3u32, [1u64, sc, sc + 8u64])
+            if nhr < 0i32 { out_hr = nhr; break }
+            let item_raw = guest_rd_u64(sc) ?? 0u64
+            let fetched = guest_rd_u64(sc + 8u64) ?? 0u64
+            if fetched == 0u64 || item_raw == 0u64 { break }
+            if validated_com_method(item_raw, 2u32).is_err() { out_hr = E_POINTER; break }
+            if i == ST_MAX_APP_PATH || fetched != 1u64 { com_release(mut st, item_raw); out_hr = E_INVALIDARG; break }
+            let id_res = store_read_identity_com(mut st, item_raw, IID_IDEFINITION_IDENTITY)
+            com_release(mut st, item_raw)
+            match id_res { .Ok(r) => out.push(move r), .Err(h) => { out_hr = h; break } }
+            if nhr == S_FALSE { break }
+        }
+        com_release(mut st, enum_if)
+        com_release(mut st, enum_raw)
+        if out_hr < 0i32 { scratch_free(mut st, sc); return .Err(out_hr) }
+    }
+    scratch_free(mut st, sc)
+    .Ok(move out)
+}
+
+priv fn store_materialize_iface(mut st: MscorwksCoreState, comp: StagedComponent, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if iid == IID_ICMS {
+        match MscorwksCoreHost.create_cms_from_xml(comp.manifest_bytes.view_of(), IID_ICMS) {
+            .Handled { hr, ptr } => {
+                if hr < 0i32 { return .Err(hr) }
+                if ptr == 0u64 { return .Err(E_FAIL) }
+                if validated_com_method(ptr, 2u32).is_err() { return .Err(E_POINTER) }
+                .Ok(ptr)
+            }
+            .Unavailable => .Err(E_NOTIMPL)
+        }
+    } else if iid == IID_IDEFINITION_IDENTITY {
+        isolation_create_manifest_identity(mut st, comp.identity.attrs, true)
+    } else {
+        .Err(E_NOINTERFACE)
+    }
+}
+
+priv fn zero_opt_u64(st: MscorwksCoreState, va: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if va != 0u64 && writable_guest(st, va, 8u64) { let _ = guest_wr_u64(va, 0u64) }
+}
+
+// ---------------------------------------------------------------------------
+// Export `GetUserStoreInternal` & `IStore` methods
+// ---------------------------------------------------------------------------
+
+pub fn op_get_user_store_internal(
+    mut st: MscorwksCoreState,
+    dw_flags: u32,
+    h_token: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if dw_flags != 0u32 { return E_INVALIDARG }
+    if h_token != 0u64 { return E_NOTIMPL }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ISTORE { return E_NOINTERFACE }
+    if st.stores.len() >= ST_MAX_STORES { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(va) = alloc_com_header(mut st, KIND_STORE, id, [VT_STORE]) else { return E_OUTOFMEMORY }
+    st.stores.insert(id, 1u32)
+    let _ = guest_wr_u64(ppv_va, va)
+    S_OK
+}
+
+priv struct CapturedStageOp {
+    is_file: bool
+    app_va: u64
+    comp_va: u64
+    path: str
+    rel_key: str
+    rel_display: str
+}
+
+priv enum PreparedTxnOp {
+    StageComp { key: str, identity: StoreIdRecord, manifest: Vec<u8>, files: Vec<(str, str)> }
+    StageFile { comp_key: str, rel_key: str, rel_display: str, bytes: Vec<u8> }
+}
+
+priv fn store_fill_txn_fail(st: MscorwksCoreState, c_op: u64, rg_disp: u64, rg_res: u64, fail_idx: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let bytes = c_op * 4u64
+    if !writable_guest(st, rg_disp, bytes) || !writable_guest(st, rg_res, bytes) { return E_POINTER }
+    for i in 0u64..c_op {
+        let _ = guest_wr_u32(rg_disp + i * 4u64, ST_DISP_FAILED)
+        let _ = guest_wr_u32(rg_res + i * 4u64, (if i == fail_idx { hr } else { S_FALSE }).cast_unsigned())
+    }
+    hr
+}
+
+priv fn store_transact(
+    mut st: MscorwksCoreState,
+    this_va: u64,
+    c_op: u64,
+    rg_ops: u64,
+    rg_disp: u64,
+    rg_res: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    if c_op == 0u64 { return E_INVALIDARG }
+    if c_op > ST_MAX_TXN_OPS { return E_OUTOFMEMORY }
+    let op_bytes = c_op * 16u64
+    let u32_bytes = c_op * 4u64
+    let overlap = rg_disp != 0u64 && rg_res != 0u64 && spans_overlap(rg_disp, u32_bytes, rg_res, u32_bytes)
+    if rg_ops == 0u64 || !readable(rg_ops, op_bytes) {
+        if !overlap {
+            if rg_disp != 0u64 && writable_guest(st, rg_disp, u32_bytes) {
+                for i in 0u64..c_op { let _ = guest_wr_u32(rg_disp + i * 4u64, ST_DISP_FAILED) }
+            }
+            if rg_res != 0u64 && writable_guest(st, rg_res, u32_bytes) {
+                for i in 0u64..c_op { let _ = guest_wr_u32(rg_res + i * 4u64, S_FALSE.cast_unsigned()) }
+            }
+        }
+        return E_POINTER
+    }
+    let raw_ops: Vec<(u32, u64)> = []
+    for i in 0u64..c_op {
+        raw_ops.push((guest_rd_u32(rg_ops + i * 16u64) ?? 0u32, guest_rd_u64(rg_ops + i * 16u64 + 8u64) ?? 0u64))
+    }
+    if overlap { return E_INVALIDARG }
+    if rg_disp == 0u64 || !writable_guest(st, rg_disp, u32_bytes) {
+        if rg_res != 0u64 && writable_guest(st, rg_res, u32_bytes) {
+            for i in 0u64..c_op { let _ = guest_wr_u32(rg_res + i * 4u64, S_FALSE.cast_unsigned()) }
+        }
+        return E_POINTER
+    }
+    if rg_res == 0u64 || !writable_guest(st, rg_res, u32_bytes) {
+        for i in 0u64..c_op { let _ = guest_wr_u32(rg_disp + i * 4u64, ST_DISP_FAILED) }
+        return E_POINTER
+    }
+    let captured: Vec<CapturedStageOp> = []
+    for i in 0u64..c_op {
+        let (op_code, data_va) = raw_ops[i]
+        if op_code == TXN_OP_STAGE_COMPONENT {
+            if !readable(data_va, 32u64) { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_POINTER) }
+            let cb = guest_rd_u32(data_va) ?? 0u32
+            let fl = guest_rd_u32(data_va + 4u64) ?? 0u32
+            if cb < 32u32 || fl != 0u32 { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_INVALIDARG) }
+            let app_va = guest_rd_u64(data_va + 8u64) ?? 0u64
+            let comp_va = guest_rd_u64(data_va + 16u64) ?? 0u64
+            let path_va = guest_rd_u64(data_va + 24u64) ?? 0u64
+            if app_va == 0u64 { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_POINTER) }
+            let path = match read_guest_wide_lossy_checked(path_va, ST_MAX_STR_CHARS) { .Ok(s) => move s, .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, hr) }
+            if path.is_empty() { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_INVALIDARG) }
+            captured.push(CapturedStageOp { is_file: false, app_va, comp_va, path: move path, rel_key: "", rel_display: "" })
+        } else if op_code == TXN_OP_STAGE_COMPONENT_FILE {
+            if !readable(data_va, 40u64) { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_POINTER) }
+            let cb = guest_rd_u32(data_va) ?? 0u32
+            let fl = guest_rd_u32(data_va + 4u64) ?? 0u32
+            if cb < 40u32 || fl != 0u32 { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_INVALIDARG) }
+            let app_va = guest_rd_u64(data_va + 8u64) ?? 0u64
+            let comp_va = guest_rd_u64(data_va + 16u64) ?? 0u64
+            let rel_va = guest_rd_u64(data_va + 24u64) ?? 0u64
+            let src_va = guest_rd_u64(data_va + 32u64) ?? 0u64
+            if app_va == 0u64 { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_POINTER) }
+            let rel_raw = match read_guest_wide_lossy_checked(rel_va, ST_MAX_STR_CHARS) { .Ok(s) => move s, .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, hr) }
+            let (rk, rd) = match store_normalize_rel_path(rel_raw) { .Ok(p) => move p, .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, hr) }
+            let path = match read_guest_wide_lossy_checked(src_va, ST_MAX_STR_CHARS) { .Ok(s) => move s, .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, hr) }
+            if path.is_empty() { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_INVALIDARG) }
+            captured.push(CapturedStageOp { is_file: true, app_va, comp_va, path: move path, rel_key: move rk, rel_display: move rd })
+        } else if op_code >= TXN_OP_PIN_DEPLOYMENT && op_code <= TXN_OP_SCAVENGE {
+            return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_NOTIMPL)
+        } else {
+            return store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, E_INTERNAL_ERROR)
+        }
+    }
+    if store_fill_txn_fail(st, c_op, rg_disp, rg_res, c_op, S_OK) != S_OK { return E_POINTER }
+
+    let budget = ST_MAX_TOTAL_BYTES
+    let prepared: Vec<PreparedTxnOp> = []
+    for idx in 0u64..captured.len() {
+        let app_ids = match store_read_app_id_com(mut st, captured[idx].app_va) {
+            .Ok(v) => move v
+            .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+        }
+        let target: StoreIdRecord = if captured[idx].comp_va != 0u64 {
+            match store_read_identity_com(mut st, captured[idx].comp_va, IID_IDEFINITION_IDENTITY) {
+                .Ok(r) => move r
+                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+            }
+        } else if !app_ids.is_empty() {
+            app_ids[app_ids.len() - 1u64].clone_copy()
+        } else {
+            return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG)
+        }
+        if target.name().is_none() { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG) }
+        if captured[idx].is_file {
+            let lim = std.num.min(budget, ST_MAX_FILE_BYTES)
+            let bytes = match store_read_file_bounded(captured[idx].path, lim, true) {
+                .Ok(b) => move b
+                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+            }
+            budget -= bytes.len()
+            prepared.push(.StageFile { comp_key: target.canonical_key(), rel_key: captured[idx].rel_key.clone(), rel_display: captured[idx].rel_display.clone(), bytes: move bytes })
+        } else {
+            let lim = std.num.min(budget, ST_MAX_MANIFEST_BYTES)
+            let mbytes = match store_read_file_bounded(captured[idx].path, lim, false) {
+                .Ok(b) => move b
+                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+            }
+            budget -= mbytes.len()
+            let (ident, files) = match store_parse_manifest(mbytes.view_of()) {
+                .Ok(p) => move p
+                .Err(hr) => return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, hr)
+            }
+            let key = ident.canonical_key()
+            if target.canonical_key() != key { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG) }
+            prepared.push(.StageComp { key: move key, identity: move ident, manifest: move mbytes, files: move files })
+        }
+    }
+    let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    if live.id != entry.id { return E_INVALIDARG }
+
+    let overlay: Map<str, StagedComponent> = Map.new()
+    let pending_total = st.user_store.total_bytes
+    let pending_count = st.user_store.components.len()
+    let disps: Vec<u32> = []
+    for idx in 0u64..prepared.len() {
+        match prepared[idx] {
+            .StageComp { key, identity, manifest, files } => {
+                let prev_opt: Option<StagedComponent> = if overlay.get_view(key) is .Some(c) {
+                    .Some(c.clone_copy())
+                } else if st.user_store.components.get_view(key) is .Some(c) {
+                    .Some(c.clone_copy())
+                } else { .None }
+                let (disp, comp, old_b): (u32, StagedComponent, u64) = match prev_opt {
+                    .Some(prev) => {
+                        let ob = prev.total_bytes()
+                        let d = if prev.manifest_bytes == manifest { ST_DISP_ALREADY_INSTALLED } else { ST_DISP_REFRESHED }
+                        (d, move prev, ob)
+                    }
+                    .None => {
+                        if pending_count >= ST_MAX_COMPONENTS { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_OUTOFMEMORY) }
+                        pending_count += 1u64
+                        (ST_DISP_INSTALLED, StagedComponent { identity: identity.clone_copy(), manifest_bytes: [], files: Map.new() }, 0u64)
+                    }
+                }
+                comp.identity = identity.clone_copy()
+                comp.manifest_bytes = manifest.clone()
+                let next_files: Map<str, StagedFile> = Map.new()
+                for j in 0u64..files.len() {
+                    let (fk, fd) = files[j]
+                    if comp.files.get_view(fk) is .Some(ef) {
+                        next_files.insert(fk.clone(), StagedFile { display_name: ef.display_name.clone(), present: ef.present, bytes: ef.bytes.clone() })
+                    } else if next_files.len() < ST_MAX_FILES_PER_COMP {
+                        next_files.insert(fk.clone(), StagedFile { display_name: fd.clone(), present: false, bytes: [] })
+                    }
+                }
+                comp.files = move next_files
+                let new_b = comp.total_bytes()
+                let updated = (if pending_total >= old_b { pending_total - old_b } else { 0u64 }) + new_b
+                if updated > ST_MAX_TOTAL_BYTES { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_OUTOFMEMORY) }
+                pending_total = updated
+                overlay.insert(key.clone(), move comp)
+                disps.push(disp)
+            }
+            .StageFile { comp_key, rel_key, rel_display, bytes } => {
+                let comp_opt: Option<StagedComponent> = if overlay.get_view(comp_key) is .Some(c) {
+                    .Some(c.clone_copy())
+                } else if st.user_store.components.get_view(comp_key) is .Some(c) {
+                    .Some(c.clone_copy())
+                } else { .None }
+                let .Some(comp) = comp_opt else { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_SXS_ASSEMBLY_NOT_FOUND) }
+                let old_b = comp.total_bytes()
+                let .Some(ef) = comp.files.remove(rel_key) else { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_INVALIDARG) }
+                let disp = if ef.present {
+                    if ef.bytes == bytes { ST_DISP_ALREADY_INSTALLED } else { ST_DISP_REFRESHED }
+                } else { ST_DISP_INSTALLED }
+                comp.files.insert(rel_key.clone(), StagedFile { display_name: rel_display.clone(), present: true, bytes: bytes.clone() })
+                let new_b = comp.total_bytes()
+                let updated = (if pending_total >= old_b { pending_total - old_b } else { 0u64 }) + new_b
+                if updated > ST_MAX_TOTAL_BYTES { return store_fill_txn_fail(st, c_op, rg_disp, rg_res, idx, E_OUTOFMEMORY) }
+                pending_total = updated
+                overlay.insert(comp_key.clone(), move comp)
+                disps.push(disp)
+            }
+        }
+    }
+    if !writable_guest(st, rg_disp, u32_bytes) || !writable_guest(st, rg_res, u32_bytes) { return E_POINTER }
+    for i in 0u64..disps.len() {
+        let _ = guest_wr_u32(rg_disp + i * 4u64, disps[i])
+        let _ = guest_wr_u32(rg_res + i * 4u64, S_OK.cast_unsigned())
+    }
+    let oks = overlay.keys_view()
+    for i in 0u64..oks.len() {
+        let k = oks[i]
+        if overlay.get_view(k) is .Some(c) {
+            st.user_store.components.insert(k.clone(), c.clone_copy())
+        }
+    }
+    st.user_store.total_bytes = pending_total
+    S_OK
+}
+
+priv fn store_bind_ref(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, p_ref: u64, c_slice: u32, rgp_slice: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if (dw_flags & (std.u32.MAX ^ 0x1u32)) != 0u32 { return E_INVALIDARG }
+    if p_ref == 0u64 { return E_POINTER }
+    if c_slice != 0u32 && rgp_slice == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    let ref_id = match store_read_identity_com(mut st, p_ref, IID_IREFERENCE_IDENTITY) { .Ok(r) => move r, .Err(hr) => return hr }
+    if c_slice != 0u32 {
+        let .Some(sb) = checked_mul64(c_slice.to_u64(), 8u64) else { return E_INVALIDARG }
+        if !readable(rgp_slice, sb) { return E_POINTER }
+        return E_NOTIMPL
+    }
+    let matched: Option<StagedComponent> = .None
+    let ks = sorted_str_keys(st.user_store.components.keys_view())
+    for i in 0u64..ks.len() {
+        if st.user_store.components.get_view(ks[i]) is .Some(c) {
+            if c.identity.matches_ref(ref_id) {
+                if matched.is_some() { return E_NOTIMPL }
+                matched = .Some(c.clone_copy())
+            }
+        }
+    }
+    let .Some(comp) = matched else { return E_INTERNAL_ERROR }
+    if iid == IID_ISTREAM { return E_NOTIMPL }
+    let obj = match store_materialize_iface(mut st, comp, iid) { .Ok(p) => p, .Err(hr) => return hr }
+    let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { com_release(mut st, obj); return E_INVALIDARG }
+    if live.id != entry.id || !writable_out_ptr(st, ppv_va) || !guest_wr_u64(ppv_va, obj) {
+        com_release(mut st, obj)
+        return if live.id != entry.id { E_INVALIDARG } else { E_POINTER }
+    }
+    S_OK
+}
+
+priv fn store_get_asm_info(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, p_def: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if dw_flags != 0u32 { return E_INVALIDARG }
+    if p_def == 0u64 { return E_POINTER }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if iid != IID_ICMS && iid != IID_IDEFINITION_IDENTITY { return E_INVALIDARG }
+    let def_id = match store_read_identity_com(mut st, p_def, IID_IDEFINITION_IDENTITY) { .Ok(r) => move r, .Err(hr) => return hr }
+    let key = def_id.canonical_key()
+    let comp_opt: Option<StagedComponent> = match st.user_store.components.get_view(key) { .Some(c) => .Some(c.clone_copy()), .None => .None }
+    let .Some(comp) = comp_opt else { return E_SXS_ASSEMBLY_NOT_FOUND }
+    let obj = match store_materialize_iface(mut st, comp, iid) { .Ok(p) => p, .Err(hr) => return hr }
+    let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { com_release(mut st, obj); return E_INVALIDARG }
+    if live.id != entry.id || !writable_out_ptr(st, ppv_va) || !guest_wr_u64(ppv_va, obj) {
+        com_release(mut st, obj)
+        return if live.id != entry.id { E_INVALIDARG } else { E_POINTER }
+    }
+    S_OK
+}
+
+priv fn store_enum_asms(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, p_ref: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if (dw_flags & (std.u32.MAX ^ 0x7u32)) != 0u32 { return E_INVALIDARG }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if iid != IID_IENUM_STORE_ASSEMBLY { return E_NOINTERFACE }
+    let filter: Option<StoreIdRecord> = if p_ref != 0u64 {
+        match store_read_identity_com(mut st, p_ref, IID_IREFERENCE_IDENTITY) { .Ok(r) => .Some(move r), .Err(hr) => return hr }
+    } else { .None }
+    if dw_flags != 0u32 { return E_INVALIDARG }
+    let items: Vec<StoreIdRecord> = []
+    let ks = sorted_str_keys(st.user_store.components.keys_view())
+    for i in 0u64..ks.len() {
+        if st.user_store.components.get_view(ks[i]) is .Some(c) {
+            let keep = match filter { .Some(r) => c.identity.matches_ref(r), .None => true }
+            if keep { items.push(c.identity.clone_copy()) }
+        }
+    }
+    let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    if live.id != entry.id { return E_INVALIDARG }
+    if st.enum_store_asms.len() >= ST_MAX_ENUMS { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(va) = alloc_com_header(mut st, KIND_ENUM_STORE_ASM, id, [VT_ENUM_STORE_ASSEMBLY]) else { return E_OUTOFMEMORY }
+    st.enum_store_asms.insert(id, EnumStoreAsmObj { refs: 1u32, items: move items, pos: 0u64 })
+    let _ = guest_wr_u64(ppv_va, va)
+    S_OK
+}
+
+priv fn store_enum_files(mut st: MscorwksCoreState, this_va: u64, dw_flags: u32, p_def: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(entry) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    let iid_opt = read_guest_guid(riid_va)
+    if !writable_out_ptr(st, ppv_va) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if (dw_flags & (std.u32.MAX ^ 0x3u32)) != 0u32 { return E_INVALIDARG }
+    if p_def == 0u64 { return E_POINTER }
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    if iid != IID_IENUM_STORE_ASSEMBLY_FILE { return E_NOINTERFACE }
+    let def_id = match store_read_identity_com(mut st, p_def, IID_IDEFINITION_IDENTITY) { .Ok(r) => move r, .Err(hr) => return hr }
+    let inc_inst = (dw_flags & ST_ENUM_FILES_INSTALLED) != 0u32
+    let inc_miss = (dw_flags & ST_ENUM_FILES_MISSING) != 0u32
+    let items: Vec<EnumStoreFileItem> = []
+    if st.user_store.components.get_view(def_id.canonical_key()) is .Some(comp) {
+        let fks = sorted_str_keys(comp.files.keys_view())
+        for i in 0u64..fks.len() {
+            if comp.files.get_view(fks[i]) is .Some(f) {
+                if inc_miss || (inc_inst && f.present) {
+                    items.push(EnumStoreFileItem { name: f.display_name.clone(), present: f.present })
+                }
+            }
+        }
+    }
+    let .Some(live) = lookup_com(st, this_va, KIND_STORE) else { return E_INVALIDARG }
+    if live.id != entry.id { return E_INVALIDARG }
+    if st.enum_store_files.len() >= ST_MAX_ENUMS { return E_OUTOFMEMORY }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(va) = alloc_com_header(mut st, KIND_ENUM_STORE_FILE, id, [VT_ENUM_STORE_ASSEMBLY_FILE]) else { return E_OUTOFMEMORY }
+    st.enum_store_files.insert(id, EnumStoreFileObj { refs: 1u32, items: move items, pos: 0u64 })
+    let _ = guest_wr_u64(ppv_va, va)
+    S_OK
+}
+
+pub fn dispatch_store_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    match slot {
+        0u32 => hr_to_rax(simple_ref_qi(mut st, a.rcx, KIND_STORE, IID_ISTORE, a.rdx, a.r8))
+        1u32 => simple_ref_add(mut st, a.rcx, KIND_STORE).to_u64()
+        2u32 => simple_ref_release(mut st, a.rcx, KIND_STORE).to_u64()
+        3u32 => hr_to_rax(store_transact(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        4u32 => hr_to_rax(store_bind_ref(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        5u32 => {
+            if lookup_com(st, a.rcx, KIND_STORE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            zero_opt_u64(st, a.arg(6u64))
+            zero_opt_u64(st, a.arg(7u64))
+            zero_opt_u64(st, a.arg(8u64))
+            hr_to_rax(E_NOTIMPL)
+        }
+        6u32 | 12u32 | 17u32 | 19u32 => {
+            if lookup_com(st, a.rcx, KIND_STORE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(E_NOTIMPL)
+        }
+        7u32 => hr_to_rax(store_get_asm_info(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        8u32 => hr_to_rax(store_enum_asms(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        9u32 => hr_to_rax(store_enum_files(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))
+        10u32 | 14u32 | 21u32 => {
+            if lookup_com(st, a.rcx, KIND_STORE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            zero_opt_u64(st, a.arg(4u64))
+            hr_to_rax(E_NOTIMPL)
+        }
+        11u32 | 18u32 => {
+            if lookup_com(st, a.rcx, KIND_STORE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            zero_opt_u64(st, a.r9)
+            zero_opt_u64(st, a.arg(4u64))
+            hr_to_rax(E_NOTIMPL)
+        }
+        13u32 => {
+            if lookup_com(st, a.rcx, KIND_STORE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            zero_opt_u64(st, a.r8)
+            hr_to_rax(E_NOTIMPL)
+        }
+        15u32 | 16u32 | 20u32 | 22u32 => {
+            if lookup_com(st, a.rcx, KIND_STORE).is_none() { return hr_to_rax(E_INVALIDARG) }
+            zero_opt_u64(st, a.arg(5u64))
+            hr_to_rax(E_NOTIMPL)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IEnumSTORE_ASSEMBLY` & `IEnumSTORE_ASSEMBLY_FILE` (7 slots each)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_enum_store_asm_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENUM_STORE_ASM) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    let .Some(obj) = st.enum_store_asms.remove(e.id) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            let iid_opt = read_guest_guid(a.rdx)
+            let hr = E_NOINTERFACE
+            if !writable_out_ptr(st, a.r8) { hr = E_POINTER }
+            else {
+                let _ = guest_wr_u64(a.r8, 0u64)
+                if iid_opt is .Some(iid) {
+                    if iid == IID_IUNKNOWN || iid == IID_IENUM_STORE_ASSEMBLY {
+                        obj.refs += 1u32
+                        let _ = guest_wr_u64(a.r8, e.base)
+                        hr = S_OK
+                    }
+                } else { hr = E_POINTER }
+            }
+            st.enum_store_asms.insert(e.id, move obj)
+            hr_to_rax(hr)
+        }
+        1u32 => {
+            obj.refs += 1u32
+            let rc = obj.refs
+            st.enum_store_asms.insert(e.id, move obj)
+            rc.to_u64()
+        }
+        2u32 => {
+            if obj.refs > 1u32 {
+                obj.refs -= 1u32
+                let rc = obj.refs
+                st.enum_store_asms.insert(e.id, move obj)
+                rc.to_u64()
+            } else {
+                free_com_header(mut st, e.base, e.num_views)
+                0u64
+            }
+        }
+        3u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rgelt = a.r8
+            let pfetched = a.r9
+            if pfetched == 0u64 || !writable_guest(st, pfetched, 4u64) {
+                st.enum_store_asms.insert(e.id, move obj)
+                return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(pfetched, 0u32)
+            if celt > 0u64 && rgelt == 0u64 { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let .Some(out_b) = checked_mul64(celt, 40u64) else { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_INVALIDARG) }
+            if celt == 0u64 { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(S_OK) }
+            if !writable_guest(st, rgelt, out_b) { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_POINTER) }
+            if spans_overlap(rgelt, out_b, pfetched, 4u64) { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let start = std.num.min(obj.pos, obj.items.len())
+            let take = std.num.min(celt, obj.items.len() - start)
+            let built: Vec<u64> = []
+            for i in 0u64..take {
+                match isolation_create_manifest_identity(mut st, obj.items[start + i].attrs, true) {
+                    .Ok(p) => built.push(p)
+                    .Err(hr) => {
+                        for j in 0u64..built.len() { com_release(mut st, built[j]) }
+                        st.enum_store_asms.insert(e.id, move obj)
+                        return hr_to_rax(hr)
+                    }
+                }
+            }
+            if !writable_guest(st, rgelt, out_b) || !writable_guest(st, pfetched, 4u64) {
+                for j in 0u64..built.len() { com_release(mut st, built[j]) }
+                st.enum_store_asms.insert(e.id, move obj)
+                return hr_to_rax(E_POINTER)
+            }
+            for i in 0u64..built.len() {
+                let dst = rgelt + i * 40u64
+                let _ = (try port_guest_mem.zero(dst, 40u64)).is_ok()
+                let _ = guest_wr_u64(dst + 8u64, built[i])
+            }
+            let _ = guest_wr_u32(pfetched, built.len().to_u32())
+            obj.pos = start + built.len()
+            let done_hr = if built.len() == celt { S_OK } else { S_FALSE }
+            st.enum_store_asms.insert(e.id, move obj)
+            hr_to_rax(done_hr)
+        }
+        4u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rem = if obj.items.len() >= obj.pos { obj.items.len() - obj.pos } else { 0u64 }
+            let hr = if celt <= rem { obj.pos += celt; S_OK } else { obj.pos = obj.items.len(); S_FALSE }
+            st.enum_store_asms.insert(e.id, move obj)
+            hr_to_rax(hr)
+        }
+        5u32 => {
+            obj.pos = 0u64
+            st.enum_store_asms.insert(e.id, move obj)
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            if !writable_out_ptr(st, a.rdx) { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            if st.enum_store_asms.len() + 1u64 >= ST_MAX_ENUMS { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(nid) = alloc_obj_id(mut st) else { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(nva) = alloc_com_header(mut st, KIND_ENUM_STORE_ASM, nid, [VT_ENUM_STORE_ASSEMBLY]) else { st.enum_store_asms.insert(e.id, move obj); return hr_to_rax(E_OUTOFMEMORY) }
+            let cloned: Vec<StoreIdRecord> = []
+            for i in 0u64..obj.items.len() { cloned.push(obj.items[i].clone_copy()) }
+            let cur_pos = obj.pos
+            st.enum_store_asms.insert(e.id, move obj)
+            st.enum_store_asms.insert(nid, EnumStoreAsmObj { refs: 1u32, items: move cloned, pos: cur_pos })
+            let _ = guest_wr_u64(a.rdx, nva)
+            hr_to_rax(S_OK)
+        }
+        _ => { st.enum_store_asms.insert(e.id, move obj); hr_to_rax(E_NOTIMPL) }
+    }
+}
+
+pub fn dispatch_enum_store_file_slot(mut st: MscorwksCoreState, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_ENUM_STORE_FILE) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    let .Some(obj) = st.enum_store_files.remove(e.id) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            let iid_opt = read_guest_guid(a.rdx)
+            let hr = E_NOINTERFACE
+            if !writable_out_ptr(st, a.r8) { hr = E_POINTER }
+            else {
+                let _ = guest_wr_u64(a.r8, 0u64)
+                if iid_opt is .Some(iid) {
+                    if iid == IID_IUNKNOWN || iid == IID_IENUM_STORE_ASSEMBLY_FILE {
+                        obj.refs += 1u32
+                        let _ = guest_wr_u64(a.r8, e.base)
+                        hr = S_OK
+                    }
+                } else { hr = E_POINTER }
+            }
+            st.enum_store_files.insert(e.id, move obj)
+            hr_to_rax(hr)
+        }
+        1u32 => {
+            obj.refs += 1u32
+            let rc = obj.refs
+            st.enum_store_files.insert(e.id, move obj)
+            rc.to_u64()
+        }
+        2u32 => {
+            if obj.refs > 1u32 {
+                obj.refs -= 1u32
+                let rc = obj.refs
+                st.enum_store_files.insert(e.id, move obj)
+                rc.to_u64()
+            } else {
+                free_com_header(mut st, e.base, e.num_views)
+                0u64
+            }
+        }
+        3u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rgelt = a.r8
+            let pfetched = a.r9
+            if pfetched == 0u64 || !writable_guest(st, pfetched, 4u64) { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(pfetched, 0u32)
+            if celt > 0u64 && rgelt == 0u64 { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let .Some(out_b) = checked_mul64(celt, 24u64) else { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_INVALIDARG) }
+            if celt == 0u64 { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(S_OK) }
+            if !writable_guest(st, rgelt, out_b) { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_POINTER) }
+            if spans_overlap(rgelt, out_b, pfetched, 4u64) { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_INVALIDARG) }
+            let start = std.num.min(obj.pos, obj.items.len())
+            let take = std.num.min(celt, obj.items.len() - start)
+            let allocs: Vec<(u64, u64, bool)> = []
+            for i in 0u64..take {
+                match alloc_cotask_wide(mut st, obj.items[start + i].name) {
+                    .Ok((w, bl)) => {
+                        let bad = spans_overlap(w, bl, rgelt, out_b) || spans_overlap(w, bl, pfetched, 4u64)
+                        if bad {
+                            free_cotask_ptr(mut st, w)
+                            for j in 0u64..allocs.len() { free_cotask_ptr(mut st, allocs[j].0) }
+                            st.enum_store_files.insert(e.id, move obj)
+                            return hr_to_rax(E_POINTER)
+                        }
+                        allocs.push((w, bl, obj.items[start + i].present))
+                    }
+                    .Err(hr) => {
+                        for j in 0u64..allocs.len() { free_cotask_ptr(mut st, allocs[j].0) }
+                        st.enum_store_files.insert(e.id, move obj)
+                        return hr_to_rax(hr)
+                    }
+                }
+            }
+            for i in 0u64..allocs.len() {
+                let dst = rgelt + i * 24u64
+                let _ = guest_wr_u32(dst, 24u32)
+                let _ = guest_wr_u32(dst + 4u64, 0u32)
+                let _ = guest_wr_u64(dst + 8u64, allocs[i].0)
+                let _ = guest_wr_u32(dst + 16u64, if allocs[i].2 { ST_FILE_STATUS_PRESENT } else { 0u32 })
+                let _ = guest_wr_u32(dst + 20u64, 0u32)
+            }
+            let _ = guest_wr_u32(pfetched, allocs.len().to_u32())
+            obj.pos = start + allocs.len()
+            let done_hr = if allocs.len() == celt { S_OK } else { S_FALSE }
+            st.enum_store_files.insert(e.id, move obj)
+            hr_to_rax(done_hr)
+        }
+        4u32 => {
+            let celt = a.u32(1u64).to_u64()
+            let rem = if obj.items.len() >= obj.pos { obj.items.len() - obj.pos } else { 0u64 }
+            let hr = if celt <= rem { obj.pos += celt; S_OK } else { obj.pos = obj.items.len(); S_FALSE }
+            st.enum_store_files.insert(e.id, move obj)
+            hr_to_rax(hr)
+        }
+        5u32 => { obj.pos = 0u64; st.enum_store_files.insert(e.id, move obj); hr_to_rax(S_OK) }
+        6u32 => {
+            if !writable_out_ptr(st, a.rdx) { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            if st.enum_store_files.len() + 1u64 >= ST_MAX_ENUMS { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(nid) = alloc_obj_id(mut st) else { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(nva) = alloc_com_header(mut st, KIND_ENUM_STORE_FILE, nid, [VT_ENUM_STORE_ASSEMBLY_FILE]) else { st.enum_store_files.insert(e.id, move obj); return hr_to_rax(E_OUTOFMEMORY) }
+            let cloned: Vec<EnumStoreFileItem> = []
+            for i in 0u64..obj.items.len() { cloned.push(EnumStoreFileItem { name: obj.items[i].name.clone(), present: obj.items[i].present }) }
+            let cur_pos = obj.pos
+            st.enum_store_files.insert(e.id, move obj)
+            st.enum_store_files.insert(nid, EnumStoreFileObj { refs: 1u32, items: move cloned, pos: cur_pos })
+            let _ = guest_wr_u64(a.rdx, nva)
+            hr_to_rax(S_OK)
+        }
+        _ => { st.enum_store_files.insert(e.id, move obj); hr_to_rax(E_NOTIMPL) }
+    }
+}
