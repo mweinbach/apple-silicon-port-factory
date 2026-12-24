@@ -1,0 +1,971 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/coml2.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/coml2/ and MS-CFB v3).
+// Copyright 1999 Francis Beaudet, Sylvain St-Germain, Thuy Nguyen,
+// 2005 Juan Lang, 2005 Mike McCormack, and the Wine project authors.
+
+/// Compound File Binary Format (MS-CFB v3) arena tree, serialization, bounded
+/// parsing, root flush/refcount helpers, `ILockBytes` bulk reader, and
+/// `FmtIdToPropStgName` / `PropStgNameToFmtId` for `coml2.dll`.
+namespace win32_t3_com_atl_1
+
+priv const FMT_MAP: [u8; 32] = [
+    97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8,
+    105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8,
+    113u8, 114u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8,
+    121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8,
+]
+
+// ---------------------------------------------------------------------------
+// Arena-backed `StorageNode` helpers
+// ---------------------------------------------------------------------------
+
+pub fn cfb_new_node(mut st: Win32T3ComAtl1State) -> u64 needs { Win32T3ComAtl1Host } {
+    let now = Win32T3ComAtl1Host.now_filetime()
+    let id = st.next_node_id
+    st.next_node_id = wrap_add64(id, 1u64)
+    st.cfb_nodes.insert(id, StorageNode {
+        clsid: GUID_ZERO
+        state_bits: 0u32
+        ctime: now
+        mtime: now
+        atime: now
+        streams: Vec.new()
+        substorages: Vec.new()
+    })
+    id
+}
+
+pub fn cfb_free_subtree(mut st: Win32T3ComAtl1State, node_id: u64) {
+    let stack: Vec<u64> = [node_id]
+    while stack.len() > 0u64 {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if st.cfb_nodes.remove(cur) is .Some(node) {
+            for i in 0u64..node.substorages.len() {
+                stack.push(node.substorages[i].node_id)
+            }
+        }
+    }
+}
+
+pub fn cfb_clone_stream(s: view StreamEntry) -> StreamEntry {
+    StreamEntry {
+        name: s.name.clone()
+        data: s.data.clone()
+        ctime: s.ctime
+        mtime: s.mtime
+        atime: s.atime
+    }
+}
+
+pub fn cfb_clone_subtree(mut st: Win32T3ComAtl1State, src_id: u64) -> Option<u64> {
+    let clsid = GUID_ZERO
+    let state_bits: u32 = 0u32
+    let ctime: u64 = 0u64
+    let mtime: u64 = 0u64
+    let atime: u64 = 0u64
+    let streams: Vec<StreamEntry> = Vec.new()
+    let sub_pairs: Vec<(str, u64)> = Vec.new()
+    match st.cfb_nodes.get_view(src_id) {
+        .Some(nv) => {
+            clsid = nv.clsid
+            state_bits = nv.state_bits
+            ctime = nv.ctime
+            mtime = nv.mtime
+            atime = nv.atime
+            for i in 0u64..nv.streams.len() {
+                if nv.streams.get_view(i) is .Some(sv) {
+                    streams.push(cfb_clone_stream(sv))
+                }
+            }
+            for i in 0u64..nv.substorages.len() {
+                if nv.substorages.get_view(i) is .Some(subv) {
+                    sub_pairs.push((subv.name.clone(), subv.node_id))
+                }
+            }
+        }
+        .None => { return .None }
+    }
+    let cloned_subs: Vec<NamedSubstorage> = Vec.with_capacity(sub_pairs.len())
+    for i in 0u64..sub_pairs.len() {
+        let sname = sub_pairs[i].0.clone()
+        let child_src = sub_pairs[i].1
+        if cfb_clone_subtree(mut st, child_src) is .Some(child_dst) {
+            cloned_subs.push(NamedSubstorage { name: move sname, node_id: child_dst })
+        }
+    }
+    let nid = st.next_node_id
+    st.next_node_id = wrap_add64(nid, 1u64)
+    st.cfb_nodes.insert(nid, StorageNode {
+        clsid
+        state_bits
+        ctime
+        mtime
+        atime
+        streams: move streams
+        substorages: move cloned_subs
+    })
+    .Some(nid)
+}
+
+pub fn cfb_find_stream_idx(streams: [StreamEntry], name: str) -> Option<u64> {
+    let lower = ascii_lower_str(name)
+    for i in 0u64..streams.len() {
+        if ascii_lower_str(streams[i].name) == lower { return .Some(i) }
+    }
+    .None
+}
+
+pub fn cfb_find_sub_idx(subs: [NamedSubstorage], name: str) -> Option<u64> {
+    let lower = ascii_lower_str(name)
+    for i in 0u64..subs.len() {
+        if ascii_lower_str(subs[i].name) == lower { return .Some(i) }
+    }
+    .None
+}
+
+pub fn cfb_find_node_by_path(st: Win32T3ComAtl1State, root_id: u64, path: [str]) -> Option<u64> {
+    let cur = match st.cfb_roots.get_view(root_id) {
+        .Some(rv) => rv.root_node
+        .None => { return .None }
+    }
+    for i in 0u64..path.len() {
+        let seg = path[i].clone()
+        let next: Option<u64> = match st.cfb_nodes.get_view(cur) {
+            .Some(nv) => {
+                if cfb_find_sub_idx(nv.substorages.view_of(), seg) is .Some(idx) {
+                    .Some(nv.substorages[idx].node_id)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        let .Some(nid) = next else { return .None }
+        cur = nid
+    }
+    .Some(cur)
+}
+
+pub fn cfb_clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].clone()) }
+    move out
+}
+
+pub fn cfb_add_ref_root(mut st: Win32T3ComAtl1State, root_id: u64) {
+    if st.cfb_roots.remove(root_id) is .Some(rec) {
+        rec.refs = sat_add_u32(rec.refs, 1u32)
+        st.cfb_roots.insert(root_id, move rec)
+    }
+}
+
+pub fn cfb_release_root(mut st: Win32T3ComAtl1State, root_id: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let .Some(rec) = st.cfb_roots.remove(root_id) else { return }
+    let rem = sat_sub_u32(rec.refs, 1u32)
+    if rem > 0u32 {
+        rec.refs = rem
+        st.cfb_roots.insert(root_id, move rec)
+        return
+    }
+    cfb_free_subtree(mut st, rec.root_node)
+    if rec.backing is .LockBytes(lb) {
+        if lb != 0u64 { let _ = com_release(mut st, lb) }
+    }
+}
+
+pub fn valid_element_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    if units.len() > 31u64 { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 33u8 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CFB v3 serialization
+// ---------------------------------------------------------------------------
+
+priv struct FlatDirEntry {
+    name: str
+    obj_type: u8
+    left: u32
+    right: u32
+    child: u32
+    clsid: port_bytes.Guid
+    state_bits: u32
+    ctime: u64
+    mtime: u64
+    start_sector: u32
+    size: u64
+}
+
+priv struct CfbBuild {
+    entries: Vec<FlatDirEntry>
+    mini_stream: Vec<u8>
+    mini_fat: Vec<u32>
+    reg_bytes: Vec<u8>
+    reg_count: u32
+    fat: Vec<u32>
+}
+
+priv fn cfb_name_lt(a: str, b: str) -> bool {
+    let au = win32_rt_base.utf8_to_utf16_units(a)
+    let bu = win32_rt_base.utf8_to_utf16_units(b)
+    if au.len() != bu.len() { return au.len() < bu.len() }
+    for i in 0u64..au.len() {
+        let ca = if au[i] >= 97u16 && au[i] <= 122u16 { au[i] - 32u16 } else { au[i] }
+        let cb = if bu[i] >= 97u16 && bu[i] <= 122u16 { bu[i] - 32u16 } else { bu[i] }
+        if ca != cb { return ca < cb }
+    }
+    false
+}
+
+priv fn sort_children(mut kids: Vec<(str, u32)>) {
+    let n = kids.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let a = kids[j].0.clone()
+            let b = kids[j - 1u64].0.clone()
+            if cfb_name_lt(a, b) {
+                let tmp_s = kids[j].0.clone()
+                let tmp_id = kids[j].1
+                kids[j] = (kids[j - 1u64].0.clone(), kids[j - 1u64].1)
+                kids[j - 1u64] = (move tmp_s, tmp_id)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn build_rbtree(kids: [(str, u32)], lo: u64, hi: u64, mut entries: Vec<FlatDirEntry>) -> u32 {
+    if lo >= hi { return CFB_NOSTREAM }
+    let mid = lo + (hi - lo) / 2u64
+    let id = kids[mid].1
+    let left = build_rbtree(kids, lo, mid, mut entries)
+    let right = build_rbtree(kids, mid + 1u64, hi, mut entries)
+    let idx = id.to_u64()
+    entries[idx].left = left
+    entries[idx].right = right
+    id
+}
+
+priv fn push_u16_vec(mut v: Vec<u8>, x: u16) {
+    v.push(low_u8(x.to_u64()))
+    v.push(low_u8((x >> 8u16).to_u64()))
+}
+
+priv fn push_u32_vec(mut v: Vec<u8>, x: u32) {
+    v.push(low_u8(x.to_u64()))
+    v.push(low_u8((x >> 8u32).to_u64()))
+    v.push(low_u8((x >> 16u32).to_u64()))
+    v.push(low_u8((x >> 24u32).to_u64()))
+}
+
+priv fn push_u64_vec(mut v: Vec<u8>, x: u64) {
+    push_u32_vec(mut v, low_u32(x))
+    push_u32_vec(mut v, low_u32(x >> 32u64))
+}
+
+priv fn set_u16_vec(mut v: Vec<u8>, off: u64, x: u16) {
+    v[off] = low_u8(x.to_u64())
+    v[off + 1u64] = low_u8((x >> 8u16).to_u64())
+}
+
+priv fn set_u32_vec(mut v: Vec<u8>, off: u64, x: u32) {
+    v[off] = low_u8(x.to_u64())
+    v[off + 1u64] = low_u8((x >> 8u32).to_u64())
+    v[off + 2u64] = low_u8((x >> 16u32).to_u64())
+    v[off + 3u64] = low_u8((x >> 24u32).to_u64())
+}
+
+priv fn get_u16_slice(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn get_u32_slice(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn get_u64_slice(b: [u8], off: u64) -> u64 {
+    get_u32_slice(b, off).to_u64() | (get_u32_slice(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn alloc_reg_chain(data: [u8], mut b: CfbBuild) -> u32 {
+    if data.is_empty() { return CFB_ENDOFCHAIN }
+    let first = b.reg_count
+    let count = (data.len() + CFB_SECTOR_SIZE - 1u64) / CFB_SECTOR_SIZE
+    for i in 0u64..count {
+        let start = i * CFB_SECTOR_SIZE
+        let end = min_u64(start + CFB_SECTOR_SIZE, data.len())
+        for j in start..end { b.reg_bytes.push(data[j]) }
+        let pad = CFB_SECTOR_SIZE - (end - start)
+        for _ in 0u64..pad { b.reg_bytes.push(0u8) }
+        let sid = first + low_u32(i)
+        b.fat.push(if i + 1u64 < count { sid + 1u32 } else { CFB_ENDOFCHAIN })
+    }
+    b.reg_count = first + low_u32(count)
+    first
+}
+
+priv fn alloc_mini_chain(data: [u8], mut b: CfbBuild) -> u32 {
+    if data.is_empty() { return CFB_ENDOFCHAIN }
+    let first = low_u32(b.mini_fat.len())
+    let count = (data.len() + CFB_MINI_SECTOR_SIZE - 1u64) / CFB_MINI_SECTOR_SIZE
+    for i in 0u64..count {
+        let start = i * CFB_MINI_SECTOR_SIZE
+        let end = min_u64(start + CFB_MINI_SECTOR_SIZE, data.len())
+        for j in start..end { b.mini_stream.push(data[j]) }
+        let pad = CFB_MINI_SECTOR_SIZE - (end - start)
+        for _ in 0u64..pad { b.mini_stream.push(0u8) }
+        let sid = first + low_u32(i)
+        b.mini_fat.push(if i + 1u64 < count { sid + 1u32 } else { CFB_ENDOFCHAIN })
+    }
+    first
+}
+
+priv fn emit_storage_node(
+    st: Win32T3ComAtl1State,
+    name: str,
+    obj_type: u8,
+    node_id: u64,
+    mut b: CfbBuild,
+) -> u32 {
+    let my_id = low_u32(b.entries.len())
+    let clsid = GUID_ZERO
+    let state_bits: u32 = 0u32
+    let ctime: u64 = 0u64
+    let mtime: u64 = 0u64
+    let stream_count: u64 = 0u64
+    let sub_pairs: Vec<(str, u64)> = Vec.new()
+    if st.cfb_nodes.get_view(node_id) is .Some(nv) {
+        clsid = nv.clsid
+        state_bits = nv.state_bits
+        ctime = nv.ctime
+        mtime = nv.mtime
+        stream_count = nv.streams.len()
+        for i in 0u64..nv.substorages.len() {
+            sub_pairs.push((nv.substorages[i].name.clone(), nv.substorages[i].node_id))
+        }
+    }
+    b.entries.push(FlatDirEntry {
+        name: name.clone()
+        obj_type
+        left: CFB_NOSTREAM
+        right: CFB_NOSTREAM
+        child: CFB_NOSTREAM
+        clsid
+        state_bits
+        ctime
+        mtime
+        start_sector: 0u32
+        size: 0u64
+    })
+    let kids: Vec<(str, u32)> = Vec.new()
+    for i in 0u64..stream_count {
+        if st.cfb_nodes.get_view(node_id) is .Some(nv) {
+            if nv.streams.get_view(i) is .Some(sv) {
+                let sname = sv.name.clone()
+                let sdata = sv.data.view_of()
+                let sz = sdata.len()
+                let start_sec = if sz == 0u64 {
+                    CFB_ENDOFCHAIN
+                } else if sz < CFB_MINI_CUTOFF {
+                    alloc_mini_chain(sdata, mut b)
+                } else {
+                    alloc_reg_chain(sdata, mut b)
+                }
+                let sid = low_u32(b.entries.len())
+                b.entries.push(FlatDirEntry {
+                    name: sname.clone()
+                    obj_type: 2u8
+                    left: CFB_NOSTREAM
+                    right: CFB_NOSTREAM
+                    child: CFB_NOSTREAM
+                    clsid: GUID_ZERO
+                    state_bits: 0u32
+                    ctime: sv.ctime
+                    mtime: sv.mtime
+                    start_sector: start_sec
+                    size: sz
+                })
+                kids.push((move sname, sid))
+            }
+        }
+    }
+    for i in 0u64..sub_pairs.len() {
+        let subname = sub_pairs[i].0.clone()
+        let cid = emit_storage_node(st, subname, 1u8, sub_pairs[i].1, mut b)
+        kids.push((move subname, cid))
+    }
+    sort_children(mut kids)
+    let root_child = build_rbtree(kids.view_of(), 0u64, kids.len(), mut b.entries)
+    b.entries[my_id.to_u64()].child = root_child
+    my_id
+}
+
+pub fn serialize_cfb(st: Win32T3ComAtl1State, root_node: u64) -> Vec<u8> {
+    let b = CfbBuild {
+        entries: Vec.new()
+        mini_stream: Vec.new()
+        mini_fat: Vec.new()
+        reg_bytes: Vec.new()
+        reg_count: 0u32
+        fat: Vec.new()
+    }
+    let _ = emit_storage_node(st, "Root Entry", 5u8, root_node, mut b)
+    if !b.mini_stream.is_empty() {
+        let ms_len = b.mini_stream.len()
+        let ms_copy = b.mini_stream.clone()
+        let mini_start = alloc_reg_chain(ms_copy.view_of(), mut b)
+        b.entries[0u64].start_sector = mini_start
+        b.entries[0u64].size = ms_len
+    } else {
+        b.entries[0u64].start_sector = CFB_ENDOFCHAIN
+        b.entries[0u64].size = 0u64
+    }
+    let first_minifat = CFB_ENDOFCHAIN
+    let num_minifat: u32 = 0u32
+    if !b.mini_fat.is_empty() {
+        let mf_bytes: Vec<u8> = Vec.with_capacity(b.mini_fat.len() * 4u64)
+        for i in 0u64..b.mini_fat.len() { push_u32_vec(mut mf_bytes, b.mini_fat[i]) }
+        let rem = mf_bytes.len() % CFB_SECTOR_SIZE
+        if rem != 0u64 {
+            let pad_ents = (CFB_SECTOR_SIZE - rem) / 4u64
+            for _ in 0u64..pad_ents { push_u32_vec(mut mf_bytes, CFB_FREESECT) }
+        }
+        num_minifat = low_u32(mf_bytes.len() / CFB_SECTOR_SIZE)
+        first_minifat = alloc_reg_chain(mf_bytes.view_of(), mut b)
+    }
+    let dir_bytes: Vec<u8> = Vec.with_capacity(b.entries.len() * 128u64)
+    for i in 0u64..b.entries.len() {
+        let rec = Vec.zeroed_u8(128u64)
+        if b.entries.get_view(i) is .Some(e) {
+            let units = win32_rt_base.utf8_to_utf16_units(e.name)
+            let n = min_u64(units.len(), 31u64)
+            for j in 0u64..n { set_u16_vec(mut rec, j * 2u64, units[j]) }
+            set_u16_vec(mut rec, 0x40u64, low_u16((n + 1u64) * 2u64))
+            rec[0x42u64] = e.obj_type
+            rec[0x43u64] = 1u8
+            set_u32_vec(mut rec, 0x44u64, e.left)
+            set_u32_vec(mut rec, 0x48u64, e.right)
+            set_u32_vec(mut rec, 0x4Cu64, e.child)
+            let gb = e.clsid.to_le_bytes()
+            for j in 0u64..16u64 { rec[0x50u64 + j] = gb[j] }
+            set_u32_vec(mut rec, 0x60u64, e.state_bits)
+            set_u32_vec(mut rec, 0x64u64, low_u32(e.ctime))
+            set_u32_vec(mut rec, 0x68u64, low_u32(e.ctime >> 32u64))
+            set_u32_vec(mut rec, 0x6Cu64, low_u32(e.mtime))
+            set_u32_vec(mut rec, 0x70u64, low_u32(e.mtime >> 32u64))
+            set_u32_vec(mut rec, 0x74u64, e.start_sector)
+            set_u32_vec(mut rec, 0x78u64, low_u32(e.size))
+            set_u32_vec(mut rec, 0x7Cu64, low_u32(e.size >> 32u64))
+        }
+        for j in 0u64..128u64 { dir_bytes.push(rec[j]) }
+    }
+    let drem = dir_bytes.len() % CFB_SECTOR_SIZE
+    if drem != 0u64 {
+        for _ in 0u64..(CFB_SECTOR_SIZE - drem) { dir_bytes.push(0u8) }
+    }
+    let first_dir = alloc_reg_chain(dir_bytes.view_of(), mut b)
+    let epf = CFB_SECTOR_SIZE / 4u64
+    let num_fat: u64 = 1u64
+    while true {
+        let tot = b.fat.len() + num_fat
+        let needed = max_u64((tot + epf - 1u64) / epf, 1u64)
+        if needed <= num_fat { break }
+        num_fat = needed
+    }
+    let first_fat = b.reg_count
+    let difat: Vec<u32> = Vec.with_capacity(num_fat)
+    for i in 0u64..num_fat {
+        difat.push(first_fat + low_u32(i))
+        b.fat.push(CFB_FATSECT)
+    }
+    while (b.fat.len() % epf) != 0u64 { b.fat.push(CFB_FREESECT) }
+    for i in 0u64..b.fat.len() { push_u32_vec(mut b.reg_bytes, b.fat[i]) }
+
+    let out = Vec.zeroed_u8(CFB_SECTOR_SIZE)
+    for i in 0u64..8u64 { out[i] = STORAGE_MAGIC[i] }
+    set_u16_vec(mut out, 0x18u64, 0x003Eu16)
+    set_u16_vec(mut out, 0x1Au64, 0x0003u16)
+    set_u16_vec(mut out, 0x1Cu64, 0xFFFEu16)
+    set_u16_vec(mut out, 0x1Eu64, 9u16)
+    set_u16_vec(mut out, 0x20u64, 6u16)
+    set_u32_vec(mut out, 0x2Cu64, low_u32(num_fat))
+    set_u32_vec(mut out, 0x30u64, first_dir)
+    set_u32_vec(mut out, 0x38u64, low_u32(CFB_MINI_CUTOFF))
+    set_u32_vec(mut out, 0x3Cu64, first_minifat)
+    set_u32_vec(mut out, 0x40u64, num_minifat)
+    set_u32_vec(mut out, 0x44u64, CFB_ENDOFCHAIN)
+    set_u32_vec(mut out, 0x48u64, 0u32)
+    for i in 0u64..109u64 {
+        let v = if i < difat.len() { difat[i] } else { CFB_FREESECT }
+        set_u32_vec(mut out, 0x4Cu64 + i * 4u64, v)
+    }
+    for i in 0u64..b.reg_bytes.len() { out.push(b.reg_bytes[i]) }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// CFB v3/v4 parsing (strictly bounded against corrupt headers/cycles)
+// ---------------------------------------------------------------------------
+
+priv fn sector_offset(data_len: u64, sector_size: u64, sid: u32) -> Option<u64> {
+    let idx = sid.to_u64() + 1u64
+    let start = checked_mul64(idx, sector_size)?
+    let end = checked_add64(start, sector_size)?
+    if end <= data_len { .Some(start) } else { .None }
+}
+
+priv fn read_fat_chain(
+    data: [u8],
+    sector_size: u64,
+    fat: [u32],
+    start_sid: u32,
+    max_bytes: Option<u64>,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let sid = start_sid
+    let visited: u64 = 0u64
+    let max_hops = min_u64(fat.len(), 65536u64)
+    while sid < CFB_DIFSECT && visited <= max_hops {
+        let .Some(start) = sector_offset(data.len(), sector_size, sid) else { break }
+        let take = match max_bytes {
+            .Some(lim) => {
+                if out.len() >= lim { break }
+                min_u64(sector_size, lim - out.len())
+            }
+            .None => sector_size
+        }
+        for i in 0u64..take { out.push(data[start + i]) }
+        if max_bytes is .Some(lim) {
+            if out.len() >= lim { break }
+        }
+        let sidx = sid.to_u64()
+        sid = if sidx < fat.len() { fat[sidx] } else { CFB_ENDOFCHAIN }
+        visited += 1u64
+    }
+    move out
+}
+
+priv fn read_mini_chain(
+    mini_stream: [u8],
+    mini_sz: u64,
+    mini_fat: [u32],
+    start_sid: u32,
+    size: u64,
+) -> Vec<u8> {
+    let capped = min_u64(size, mini_stream.len())
+    let out: Vec<u8> = Vec.with_capacity(min_u64(capped, 65536u64))
+    let sid = start_sid
+    let visited: u64 = 0u64
+    let max_hops = min_u64(mini_fat.len(), 65536u64)
+    while sid < CFB_DIFSECT && visited <= max_hops && out.len() < capped {
+        let .Some(off) = checked_mul64(sid.to_u64(), mini_sz) else { break }
+        let .Some(end) = checked_add64(off, mini_sz) else { break }
+        if end > mini_stream.len() { break }
+        let take = min_u64(mini_sz, capped - out.len())
+        for i in 0u64..take { out.push(mini_stream[off + i]) }
+        let sidx = sid.to_u64()
+        sid = if sidx < mini_fat.len() { mini_fat[sidx] } else { CFB_ENDOFCHAIN }
+        visited += 1u64
+    }
+    move out
+}
+
+priv fn collect_dir_tree(
+    entry_id: u32,
+    dirs: [FlatDirEntry],
+    mut visited: Vec<bool>,
+    mut out: Vec<u64>,
+) {
+    let idx = entry_id.to_u64()
+    if entry_id == CFB_NOSTREAM || idx >= dirs.len() || visited[idx] { return }
+    visited[idx] = true
+    collect_dir_tree(dirs[idx].left, dirs, mut visited, mut out)
+    out.push(idx)
+    collect_dir_tree(dirs[idx].right, dirs, mut visited, mut out)
+}
+
+priv struct ParseCtx {
+    sector_size: u64
+    mini_sz: u64
+    mini_cutoff: u64
+    fat: Vec<u32>
+    mini_stream: Vec<u8>
+    mini_fat: Vec<u32>
+    dirs: Vec<FlatDirEntry>
+}
+
+priv fn build_parsed_node(
+    mut st: Win32T3ComAtl1State,
+    data: [u8],
+    ctx: ParseCtx,
+    dir_idx: u64,
+    mut visited: Vec<bool>,
+) -> u64 {
+    let kids: Vec<u64> = Vec.new()
+    let clsid = ctx.dirs[dir_idx].clsid
+    let state_bits = ctx.dirs[dir_idx].state_bits
+    let ctime = ctx.dirs[dir_idx].ctime
+    let mtime = ctx.dirs[dir_idx].mtime
+    collect_dir_tree(ctx.dirs[dir_idx].child, ctx.dirs.view_of(), mut visited, mut kids)
+    let streams: Vec<StreamEntry> = Vec.new()
+    let subs: Vec<NamedSubstorage> = Vec.new()
+    for i in 0u64..kids.len() {
+        let cidx = kids[i]
+        let oty = ctx.dirs[cidx].obj_type
+        if oty == 1u8 {
+            let sub_id = build_parsed_node(mut st, data, ctx, cidx, mut visited)
+            subs.push(NamedSubstorage { name: ctx.dirs[cidx].name.clone(), node_id: sub_id })
+        } else if oty == 2u8 {
+            let sz = ctx.dirs[cidx].size
+            let ssec = ctx.dirs[cidx].start_sector
+            let bytes = if sz == 0u64 {
+                Vec.new()
+            } else if sz < ctx.mini_cutoff {
+                read_mini_chain(ctx.mini_stream.view_of(), ctx.mini_sz, ctx.mini_fat.view_of(), ssec, sz)
+            } else {
+                read_fat_chain(data, ctx.sector_size, ctx.fat.view_of(), ssec, .Some(sz))
+            }
+            streams.push(StreamEntry {
+                name: ctx.dirs[cidx].name.clone()
+                data: move bytes
+                ctime: ctx.dirs[cidx].ctime
+                mtime: ctx.dirs[cidx].mtime
+                atime: ctx.dirs[cidx].mtime
+            })
+        }
+    }
+    let nid = st.next_node_id
+    st.next_node_id = wrap_add64(nid, 1u64)
+    st.cfb_nodes.insert(nid, StorageNode {
+        clsid
+        state_bits
+        ctime
+        mtime
+        atime: mtime
+        streams: move streams
+        substorages: move subs
+    })
+    nid
+}
+
+pub fn parse_cfb(mut st: Win32T3ComAtl1State, data: [u8]) -> Result<u64, i32> {
+    if data.len() < CFB_SECTOR_SIZE { return .Err(STG_E_INVALIDHEADER) }
+    for i in 0u64..8u64 {
+        if data[i] != STORAGE_MAGIC[i] { return .Err(STG_E_INVALIDHEADER) }
+    }
+    let sector_shift = get_u16_slice(data, 0x1Eu64)
+    if sector_shift != 9u16 && sector_shift != 12u16 { return .Err(STG_E_INVALIDHEADER) }
+    let sector_size = 1u64 << sector_shift.to_u64()
+    let mini_shift = get_u16_slice(data, 0x20u64)
+    let mini_sz = if mini_shift > 0u16 && mini_shift < sector_shift {
+        1u64 << mini_shift.to_u64()
+    } else {
+        CFB_MINI_SECTOR_SIZE
+    }
+    let max_sectors = data.len() / sector_size
+    let num_fat_secs = min_u64(get_u32_slice(data, 0x2Cu64).to_u64(), max_sectors)
+    let first_dir_sec = get_u32_slice(data, 0x30u64)
+    let mini_cutoff = get_u32_slice(data, 0x38u64).to_u64()
+    let first_minifat = get_u32_slice(data, 0x3Cu64)
+    let first_difat = get_u32_slice(data, 0x44u64)
+    let num_difat = min_u64(get_u32_slice(data, 0x48u64).to_u64(), max_sectors)
+
+    let fat_sids: Vec<u32> = Vec.with_capacity(min_u64(num_fat_secs, 4096u64))
+    for i in 0u64..109u64 {
+        let sid = get_u32_slice(data, 0x4Cu64 + i * 4u64)
+        if sid < CFB_DIFSECT && fat_sids.len() < num_fat_secs { fat_sids.push(sid) }
+    }
+    let cur_difat = first_difat
+    let hops: u64 = 0u64
+    let max_hops = min_u64(num_difat, 1024u64)
+    while cur_difat < CFB_DIFSECT && hops < max_hops && fat_sids.len() < num_fat_secs {
+        let .Some(off) = sector_offset(data.len(), sector_size, cur_difat) else { break }
+        let cnt = sector_size / 4u64 - 1u64
+        for i in 0u64..cnt {
+            let sid = get_u32_slice(data, off + i * 4u64)
+            if sid < CFB_DIFSECT && fat_sids.len() < num_fat_secs { fat_sids.push(sid) }
+        }
+        cur_difat = get_u32_slice(data, off + cnt * 4u64)
+        hops += 1u64
+    }
+    let fat: Vec<u32> = Vec.new()
+    for i in 0u64..fat_sids.len() {
+        let .Some(off) = sector_offset(data.len(), sector_size, fat_sids[i]) else {
+            return .Err(STG_E_INVALIDHEADER)
+        }
+        let ents = sector_size / 4u64
+        for j in 0u64..ents { fat.push(get_u32_slice(data, off + j * 4u64)) }
+    }
+    let dir_bytes = read_fat_chain(data, sector_size, fat.view_of(), first_dir_sec, .None)
+    let dirs: Vec<FlatDirEntry> = Vec.new()
+    let dcount = dir_bytes.len() / 128u64
+    for i in 0u64..dcount {
+        let o = i * 128u64
+        let dv = dir_bytes.view_of()
+        let oty = dv[o + 0x42u64]
+        let nlen = get_u16_slice(dv, o + 0x40u64).to_u64()
+        let chars = min_u64(nlen / 2u64, 32u64)
+        let units: Vec<u16> = Vec.with_capacity(chars)
+        for j in 0u64..chars {
+            let u = get_u16_slice(dv, o + j * 2u64)
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        let name = decode_utf16_units_lossy(units.view_of())
+        let clsid = port_bytes.Guid.from_le_bytes([
+            dv[o + 0x50u64], dv[o + 0x51u64], dv[o + 0x52u64], dv[o + 0x53u64],
+            dv[o + 0x54u64], dv[o + 0x55u64], dv[o + 0x56u64], dv[o + 0x57u64],
+            dv[o + 0x58u64], dv[o + 0x59u64], dv[o + 0x5Au64], dv[o + 0x5Bu64],
+            dv[o + 0x5Cu64], dv[o + 0x5Du64], dv[o + 0x5Eu64], dv[o + 0x5Fu64],
+        ])
+        let raw_sz = get_u64_slice(dv, o + 0x78u64)
+        let sz = if sector_shift == 9u16 { raw_sz & 0xFFFF_FFFFu64 } else { raw_sz }
+        dirs.push(FlatDirEntry {
+            name: name.clone()
+            obj_type: oty
+            left: get_u32_slice(dv, o + 0x44u64)
+            right: get_u32_slice(dv, o + 0x48u64)
+            child: get_u32_slice(dv, o + 0x4Cu64)
+            clsid
+            state_bits: get_u32_slice(dv, o + 0x60u64)
+            ctime: get_u64_slice(dv, o + 0x64u64)
+            mtime: get_u64_slice(dv, o + 0x6Cu64)
+            start_sector: get_u32_slice(dv, o + 0x74u64)
+            size: sz
+        })
+    }
+    if dirs.is_empty() || dirs[0u64].obj_type != 5u8 { return .Err(STG_E_INVALIDHEADER) }
+    let mini_stream = if dirs[0u64].size > 0u64 && dirs[0u64].start_sector < CFB_DIFSECT {
+        read_fat_chain(data, sector_size, fat.view_of(), dirs[0u64].start_sector, .Some(dirs[0u64].size))
+    } else {
+        Vec.new()
+    }
+    let mini_fat: Vec<u32> = Vec.new()
+    if first_minifat < CFB_DIFSECT {
+        let mf_bytes = read_fat_chain(data, sector_size, fat.view_of(), first_minifat, .None)
+        let mcnt = mf_bytes.len() / 4u64
+        for i in 0u64..mcnt { mini_fat.push(get_u32_slice(mf_bytes.view_of(), i * 4u64)) }
+    }
+    let visited: Vec<bool> = Vec.with_capacity(dirs.len())
+    for _ in 0u64..dirs.len() { visited.push(false) }
+    visited[0u64] = true
+    let ctx = ParseCtx {
+        sector_size
+        mini_sz
+        mini_cutoff
+        fat: move fat
+        mini_stream: move mini_stream
+        mini_fat: move mini_fat
+        dirs: move dirs
+    }
+    .Ok(build_parsed_node(mut st, data, ctx, 0u64, mut visited))
+}
+
+// ---------------------------------------------------------------------------
+// Root flush & `ILockBytes` reader
+// ---------------------------------------------------------------------------
+
+pub fn cfb_flush_root(mut st: Win32T3ComAtl1State, root_id: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let root_node: u64 = 0u64
+    let is_mem = false
+    let file_path: Option<str> = .None
+    let lb_va: u64 = 0u64
+    match st.cfb_roots.get_view(root_id) {
+        .Some(rv) => {
+            root_node = rv.root_node
+            match rv.backing {
+                .Memory => { is_mem = true }
+                .File(p) => { file_path = .Some(p.clone()) }
+                .LockBytes(lb) => { lb_va = lb }
+            }
+        }
+        .None => { return STG_E_INVALIDHANDLE }
+    }
+    if is_mem { return S_OK }
+    let bytes = serialize_cfb(st, root_node)
+    if file_path is .Some(path) {
+        return match Win32T3ComAtl1Host.vfs_write_file(path, bytes.view_of()) {
+            .Ok => S_OK
+            _ => STG_E_WRITEFAULT
+        }
+    }
+    if lb_va == 0u64 { return STG_E_INVALIDPOINTER }
+    if bytes.len() > std.u32.MAX.to_u64() { return STG_E_MEDIUMFULL }
+    let tmp = state_heap_alloc(mut st, bytes.len() + 8u64, false)
+    if tmp == 0u64 { return STG_E_INSUFFICIENTMEMORY }
+    wr_bytes(tmp, bytes.view_of())
+    let written_va = tmp + bytes.len()
+    wr_u32(written_va, 0u32)
+    let hr = match com_call_raw(mut st, lb_va, 4u64, [0u64, tmp, bytes.len(), written_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let written = rd_u32(written_va).to_u64()
+    state_heap_free(mut st, tmp)
+    if hr < 0i32 { return hr }
+    if written != bytes.len() { return STG_E_WRITEFAULT }
+    let shr = com_call_hr(mut st, lb_va, 6u64, [bytes.len(), 0u64, 0u64])
+    if shr < 0i32 { return shr }
+    com_call_hr(mut st, lb_va, 5u64, [0u64, 0u64, 0u64])
+}
+
+pub fn read_all_lockbytes(mut st: Win32T3ComAtl1State, plkbyt: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if plkbyt == 0u64 { return .Err(STG_E_INVALIDPOINTER) }
+    let stat_va = state_heap_alloc(mut st, 80u64, true)
+    if stat_va == 0u64 { return .Err(STG_E_INSUFFICIENTMEMORY) }
+    let hr = com_call_hr(mut st, plkbyt, 9u64, [stat_va, STATFLAG_NONAME.to_u64(), 0u64])
+    let total = rd_u64(stat_va + 16u64)
+    state_heap_free(mut st, stat_va)
+    if hr < 0i32 { return .Err(hr) }
+    if total == 0u64 { return .Ok(Vec.new()) }
+    if total > MAX_PROP_BYTES { return .Err(STG_E_INVALIDHEADER) }
+    let chunk_cap = min_u64(total, 65536u64)
+    let scratch = state_heap_alloc(mut st, chunk_cap + 8u64, false)
+    if scratch == 0u64 { return .Err(STG_E_INSUFFICIENTMEMORY) }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let offset: u64 = 0u64
+    let read_va = scratch + chunk_cap
+    while offset < total {
+        let chunk = min_u64(total - offset, chunk_cap)
+        wr_u32(read_va, 0u32)
+        let rhr = match com_call_raw(mut st, plkbyt, 3u64, [offset, scratch, chunk, read_va]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+        if rhr < 0i32 {
+            state_heap_free(mut st, scratch)
+            return .Err(rhr)
+        }
+        let got = rd_u32(read_va).to_u64()
+        if got == 0u64 { break }
+        let slice = rd_bytes(scratch, got)
+        for i in 0u64..slice.len() { out.push(slice[i]) }
+        offset += got
+    }
+    state_heap_free(mut st, scratch)
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// FmtIdToPropStgName / PropStgNameToFmtId
+// ---------------------------------------------------------------------------
+
+pub fn coml2_fmtid_to_name_str(fmtid: port_bytes.Guid) -> str {
+    if fmtid == FMTID_SUMMARYINFORMATION { return "\x05SummaryInformation" }
+    if fmtid == FMTID_DOCSUMMARYINFORMATION || fmtid == FMTID_USERDEFINEDPROPERTIES {
+        return "\x05DocumentSummaryInformation"
+    }
+    let bytes = fmtid.to_le_bytes()
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_byte(5u8)
+    let idx: u64 = 0u64
+    let bits_rem: u32 = 8u32
+    while idx < 16u64 {
+        let shift = 8u32 - bits_rem
+        let val = (bytes[idx] >> low_u8(shift.to_u64())).to_u32()
+        if bits_rem >= 5u32 {
+            let ch = FMT_MAP[(val & 0x1Fu32).to_u64()]
+            if bits_rem == 8u32 && ch >= 97u8 && ch <= 122u8 { ch = ch - 32u8 }
+            out.push_byte(ch)
+            bits_rem -= 5u32
+            if bits_rem == 0u32 {
+                idx += 1u64
+                bits_rem = 8u32
+            }
+        } else {
+            idx += 1u64
+            if idx < 16u64 {
+                val = val | (bytes[idx].to_u32() << bits_rem)
+            }
+            out.push_byte(FMT_MAP[(val & 0x1Fu32).to_u64()])
+            bits_rem += 3u32
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn coml2_fmtid_to_prop_stg_name(rfmtid: u64, osz_name: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(fmtid) = rd_guid(rfmtid) else { return E_INVALIDARG }
+    if osz_name == 0u64 { return E_INVALIDARG }
+    let s = coml2_fmtid_to_name_str(fmtid)
+    write_wstr_z_cap(osz_name, 32u64, s)
+    S_OK
+}
+
+pub fn coml2_prop_stg_name_to_fmtid(osz_name: u64, rfmtid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if rfmtid == 0u64 { return E_INVALIDARG }
+    if osz_name == 0u64 { return STG_E_INVALIDNAME }
+    let s = read_wstr_lossy(osz_name, 64u64)
+    if ascii_eq_ci(s, "\x05DocumentSummaryInformation") {
+        wr_guid(rfmtid, FMTID_DOCSUMMARYINFORMATION)
+        return S_OK
+    }
+    if ascii_eq_ci(s, "\x05SummaryInformation") {
+        wr_guid(rfmtid, FMTID_SUMMARYINFORMATION)
+        return S_OK
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    if units.len() < 27u64 { return STG_E_INVALIDNAME }
+    let bytes: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let byte_idx: i64 = -1i64
+    let str_idx: u64 = 0u64
+    let bits: u32 = 0u32
+    while bits < 128u32 {
+        let bits_used = bits % 8u32
+        if bits_used == 0u32 { byte_idx += 1i64 }
+        str_idx += 1u64
+        if str_idx >= units.len() { return STG_E_INVALIDNAME }
+        let ch = units[str_idx]
+        let val: u32 = if ch >= 65u16 && ch <= 90u16 {
+            (ch - 65u16).to_u32()
+        } else if ch >= 97u16 && ch <= 122u16 {
+            (ch - 97u16).to_u32()
+        } else if ch >= 48u16 && ch <= 53u16 {
+            (ch - 48u16).to_u32() + 26u32
+        } else {
+            return STG_E_INVALIDNAME
+        }
+        let bi = byte_idx.cast_unsigned()
+        bytes[bi] = bytes[bi] | low_u8((val << bits_used).to_u64())
+        let bits_stored = min_u32(8u32 - bits_used, 5u32)
+        if bits_stored < 5u32 {
+            let rem = val >> (8u32 - bits_used)
+            if bits + bits_stored == 128u32 {
+                if rem != 0u32 { return STG_E_INVALIDNAME }
+                break
+            }
+            byte_idx += 1i64
+            let bi2 = byte_idx.cast_unsigned()
+            bytes[bi2] = bytes[bi2] | low_u8(rem.to_u64())
+        }
+        bits += 5u32
+    }
+    wr_guid(rfmtid, port_bytes.Guid.from_le_bytes(bytes))
+    S_OK
+}

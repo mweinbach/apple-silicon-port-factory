@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atl,atl80,atl100,atl110,atlthunk,
+// coml2,comsvcs,msdaps,msdasql,oledb32,oledlg,olethk32,xolehlp}.rs,
+// crates/win32-rt/src/misc/atl/persist.rs, and
+// crates/win32-rt/src/misc/coml2/retail.rs (adapted from Wine 11.23/12.0-rc2
+// include/*.{h,idl} and dlls/*/*.idl).
+// Copyright 1999 Francis Beaudet, 2004 Aric Stewart for CodeWeavers,
+// 2006 Andrey Turkin, 2009-2010 Huw Davies, 2011 Hans Leidekker for CodeWeavers,
+// 2012 Stefan Leichter, 2012 Jacek Caban for CodeWeavers,
+// 2012-2020 Alistair Leslie-Hughes, 2013-2019 Nikolay Sivov,
+// 2021 Jactry Zeng for CodeWeavers, and the Wine project authors.
+
+/// Dispatch band constants, canonical DLL catalog, HRESULTs, Win32/STG/DB/XACT
+/// error codes, verified COM CLSIDs/IIDs, `VARTYPE` / `DBTYPE` / CFB / ODBC /
+/// ATL constants, COM object kind IDs, vtable indices, and internal COM method
+/// slot indices for `win32_t3_com_atl_1` (Wave W5 slot `0xAC`).
+///
+/// Zero `*_TAG: u64` top-byte constants: all internal identifiers are dense
+/// `u32` values (`0x00` top byte).
+namespace win32_t3_com_atl_1
+
+// ---------------------------------------------------------------------------
+// ABI version, dispatch band (slot 0xAC, 16 MiB), and sub-bands
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_AC00_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_AD00_0000u64
+
+pub const EXPORT_COUNT: u64 = 273u64
+pub const NAMED_EXPORT_COUNT: u64 = 263u64
+pub const ORDINAL_ONLY_COUNT: u64 = 10u64
+pub const DUAL_ORDINAL_COUNT: u64 = 196u64
+pub const ORDINAL_COUNT: u64 = 206u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset for internal COM vtable method tokens.
+pub const COM_DISPATCH_OFFSET: u64 = 0x0001_0000u64
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + COM_DISPATCH_OFFSET
+pub const COM_METHOD_COUNT: u64 = 188u64
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset for internal ATL synthetic WndProc callback tokens.
+pub const CB_DISPATCH_OFFSET: u64 = 0x0002_0000u64
+pub const ATL_AX_WIN_WNDPROC_VA: u64 = DISPATCH_BASE + CB_DISPATCH_OFFSET
+pub const IOCS_WNDPROC_VA: u64 = DISPATCH_BASE + CB_DISPATCH_OFFSET + 16u64
+
+/// Byte offset for W^X-safe `atlthunk.dll` internal dispatch sub-band tokens
+/// (`[0xFFFF_4000_AC80_0000, 0xFFFF_4000_AD00_0000)`, 524,288 slots @ stride 16).
+/// Zero `PROT_EXEC` or `PROT_RWX` pages are ever mapped or modified.
+pub const ATLTHUNK_DISPATCH_OFFSET: u64 = 0x0080_0000u64
+pub const ATLTHUNK_DISPATCH_BASE: u64 = DISPATCH_BASE + ATLTHUNK_DISPATCH_OFFSET
+pub const ATLTHUNK_MAX_SLOTS: u64 = 524_288u64
+pub const ATLTHUNK_DISPATCH_END: u64 = ATLTHUNK_DISPATCH_BASE + (ATLTHUNK_MAX_SLOTS * DISPATCH_STRIDE)
+
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+pub const MAX_COM_DEPTH: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// Canonical DLL names (all 12 currently absent from port-runner BUILTIN_DLL_NAMES)
+// ---------------------------------------------------------------------------
+
+pub const DLL_ATL100: str = "atl100.dll"
+pub const DLL_ATL110: str = "atl110.dll"
+pub const DLL_ATL80: str = "atl80.dll"
+pub const DLL_ATLTHUNK: str = "atlthunk.dll"
+pub const DLL_COML2: str = "coml2.dll"
+pub const DLL_COMSVCS: str = "comsvcs.dll"
+pub const DLL_MSDAPS: str = "msdaps.dll"
+pub const DLL_MSDASQL: str = "msdasql.dll"
+pub const DLL_OLEDB32: str = "oledb32.dll"
+pub const DLL_OLEDLG: str = "oledlg.dll"
+pub const DLL_OLETHK32: str = "olethk32.dll"
+pub const DLL_XOLEHLP: str = "xolehlp.dll"
+
+pub const SLICE_DLL_NAMES: [str; 12] = [
+    "atl100.dll"
+    "atl110.dll"
+    "atl80.dll"
+    "atlthunk.dll"
+    "coml2.dll"
+    "comsvcs.dll"
+    "msdaps.dll"
+    "msdasql.dll"
+    "oledb32.dll"
+    "oledlg.dll"
+    "olethk32.dll"
+    "xolehlp.dll"
+]
+
+/// All 12 canonical DLLs covered by slot `0xAC` must be added to
+/// `port-runner/bands.blood` `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 12] = [
+    "atl100.dll"
+    "atl110.dll"
+    "atl80.dll"
+    "atlthunk.dll"
+    "coml2.dll"
+    "comsvcs.dll"
+    "msdaps.dll"
+    "msdasql.dll"
+    "oledb32.dll"
+    "oledlg.dll"
+    "olethk32.dll"
+    "xolehlp.dll"
+]
+
+// ---------------------------------------------------------------------------
+// Core Win32 / HRESULT / NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VAL: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const INFINITE_MS: u32 = win32_abi_core.INFINITE
+pub const WAIT_OBJECT_0: u32 = win32_abi_core.WAIT_OBJECT_0
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0Di32 // 0x8004_01F3
+pub const MK_E_SYNTAX: i32 = -0x7FFB_FE1Ci32 // 0x8004_01E4
+pub const CONTEXT_E_NOCONTEXT: i32 = -0x7FFB_1FFCi32 // 0x8004_E004
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFBi32 // 0x8002_0005
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8i32 // 0x8002_0008
+pub const DISP_E_EXCEPTION: i32 = -0x7FFD_FFF7i32 // 0x8002_0009
+pub const TYPE_E_CANTLOADLIBRARY: i32 = -0x7FFD_63B6i32 // 0x8002_9C4A
+
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFFi32 // 0x8003_0001
+pub const STG_E_FILENOTFOUND: i32 = -0x7FFC_FFFEi32 // 0x8003_0002
+pub const STG_E_PATHNOTFOUND: i32 = -0x7FFC_FFFDi32 // 0x8003_0003
+pub const STG_E_TOOMANYOPENFILES: i32 = -0x7FFC_FFFCi32 // 0x8003_0004
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFBi32 // 0x8003_0005
+pub const STG_E_INVALIDHANDLE: i32 = -0x7FFC_FFFAi32 // 0x8003_0006
+pub const STG_E_INSUFFICIENTMEMORY: i32 = -0x7FFC_FFF8i32 // 0x8003_0008
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7i32 // 0x8003_0009
+pub const STG_E_SEEKERROR: i32 = -0x7FFC_FFE7i32 // 0x8003_0019
+pub const STG_E_WRITEFAULT: i32 = -0x7FFC_FFE3i32 // 0x8003_001D
+pub const STG_E_READFAULT: i32 = -0x7FFC_FFE2i32 // 0x8003_001E
+pub const STG_E_SHAREVIOLATION: i32 = -0x7FFC_FFE0i32 // 0x8003_0020
+pub const STG_E_LOCKVIOLATION: i32 = -0x7FFC_FFDFi32 // 0x8003_0021
+pub const STG_E_FILEALREADYEXISTS: i32 = -0x7FFC_FFB0i32 // 0x8003_0050
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9i32 // 0x8003_0057
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90i32 // 0x8003_0070
+pub const STG_E_INVALIDHEADER: i32 = -0x7FFC_FF05i32 // 0x8003_00FB
+pub const STG_E_INVALIDNAME: i32 = -0x7FFC_FF04i32 // 0x8003_00FC
+pub const STG_E_INVALIDFLAG: i32 = -0x7FFC_FF01i32 // 0x8003_00FF
+pub const STG_E_DOCFILECORRUPT: i32 = -0x7FFC_FEF7i32 // 0x8003_0109
+
+pub const DB_E_BADACCESSORHANDLE: i32 = -0x7FFB_F200i32 // 0x8004_0E00
+pub const DB_E_BADROWHANDLE: i32 = -0x7FFB_F1FCi32 // 0x8004_0E04
+pub const DB_E_CANTCONVERTVALUE: i32 = -0x7FFB_F1F9i32 // 0x8004_0E07
+pub const DB_E_NOCOMMAND: i32 = -0x7FFB_F1F4i32 // 0x8004_0E0C
+pub const DB_E_UNSUPPORTEDCONVERSION: i32 = -0x7FFB_F1E3i32 // 0x8004_0E1D
+pub const DB_E_CANCELED: i32 = -0x7FFB_F1B2i32 // 0x8004_0E4E
+pub const DB_E_ALREADYINITIALIZED: i32 = -0x7FFB_F1AEi32 // 0x8004_0E52
+pub const DB_E_BADRECORDNUM: i32 = -0x7FFB_F19Di32 // 0x8004_0E63
+pub const DB_S_ENDOFROWSET: i32 = 0x0004_0EC6i32
+
+pub const XACT_E_NOTRANSACTION: i32 = -0x7FFB_2FF2i32 // 0x8004_D00E
+
+pub const STATUS_INVALID_PARAMETER_U32: u32 = 0xC000_000Du32
+pub const STATUS_NOT_SUPPORTED_U32: u32 = 0xC000_00BBu32
+pub const HRESULT_ERROR_INVALID_DATA_U32: u32 = 0x8007_000Du32
+
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+
+// ---------------------------------------------------------------------------
+// VARTYPE / DBTYPE / Storage / CFB / ATL / OLEDLG / ODBC constants
+// ---------------------------------------------------------------------------
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_CY: u16 = 6u16
+pub const VT_DATE: u16 = 7u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_ERROR: u16 = 10u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_DECIMAL: u16 = 14u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_RECORD: u16 = 36u16
+pub const VT_FILETIME: u16 = 64u16
+pub const VT_BLOB: u16 = 65u16
+pub const VT_BLOB_OBJECT: u16 = 70u16
+pub const VT_CF: u16 = 71u16
+pub const VT_CLSID: u16 = 72u16
+pub const VT_VECTOR: u16 = 0x1000u16
+pub const VT_ARRAY: u16 = 0x2000u16
+pub const VT_BYREF: u16 = 0x4000u16
+
+pub const DBTYPE_BYTES: u16 = 128u16
+pub const DBTYPE_STR: u16 = 129u16
+pub const DBTYPE_WSTR: u16 = 130u16
+pub const DBSTATUS_S_OK: u32 = 0u32
+pub const DBSTATUS_S_ISNULL: u32 = 3u32
+pub const DBSTATUS_S_TRUNCATED: u32 = 4u32
+pub const DBDATACONVERT_LENGTHFROMNTS: u32 = 2u32
+pub const DBPOSITION_OK: u32 = 0u32
+pub const DBPOSITION_NOROW: u32 = 1u32
+
+pub const ATL_VER_30: u32 = 0x0300u32
+pub const ATL_VER_80: u32 = 0x0800u32
+pub const ATL_VER_100: u32 = 0x0A00u32
+pub const ATL_VER_110: u32 = 0x0B00u32
+pub const ATL_MARSHAL_MAGIC: u32 = 0x4154_4C4Du32
+
+pub const CS_DBLCLKS: u32 = 0x0008u32
+pub const CS_GLOBALCLASS: u32 = 0x4000u32
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const GWLP_WNDPROC: i32 = -4i32
+pub const QS_ALLINPUT: u32 = 0x04FFu32
+pub const CLSCTX_ALL: u32 = 0x17u32
+pub const OLECLOSE_NOSAVE: u32 = 1u32
+pub const RT_DIALOG: u64 = 5u64
+pub const DS_SETFONT: u32 = 0x40u32
+pub const DS_SHELLFONT: u32 = 0x48u32
+pub const LOGPIXELSX: i32 = 88i32
+pub const LOGPIXELSY: i32 = 90i32
+pub const HIMETRIC_PER_INCH: i64 = 2540i64
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const HKEY_USERS: u64 = 0x8000_0003u64
+pub const HKEY_PERFORMANCE_DATA: u64 = 0x8000_0004u64
+pub const HKEY_CURRENT_CONFIG: u64 = 0x8000_0005u64
+pub const HKEY_DYN_DATA: u64 = 0x8000_0006u64
+
+pub const STGTY_STORAGE: u32 = 1u32
+pub const STGTY_STREAM: u32 = 2u32
+pub const STGTY_LOCKBYTES: u32 = 3u32
+pub const STATFLAG_DEFAULT: u32 = 0u32
+pub const STATFLAG_NONAME: u32 = 1u32
+pub const STGM_READWRITE: u32 = 0x0000_0002u32
+pub const STGM_SHARE_EXCLUSIVE: u32 = 0x0000_0010u32
+pub const STGM_CREATE: u32 = 0x0000_1000u32
+pub const STGM_CONVERT: u32 = 0x0002_0000u32
+pub const STGFMT_STORAGE: u32 = 0u32
+pub const STGFMT_FILE: u32 = 3u32
+pub const STGFMT_ANY: u32 = 4u32
+pub const STGFMT_DOCFILE: u32 = 5u32
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+pub const GMEM_ZEROINIT: u32 = 0x0040u32
+pub const STREAM_SEEK_SET: u32 = 0u32
+pub const STREAM_SEEK_CUR: u32 = 1u32
+pub const STREAM_SEEK_END: u32 = 2u32
+pub const OLE_STREAM_VERSION_MAGIC: u32 = 0x0200_0001u32
+pub const OLE_STREAM_CONVERT_FLAG: u32 = 0x0000_0004u32
+pub const OLE_DOCUMENT_BIT: u32 = 0x0000_0002u32
+pub const PRSPEC_LPWSTR: u32 = 0u32
+pub const PRSPEC_PROPID: u32 = 1u32
+
+pub const CFB_SECTOR_SIZE: u64 = 512u64
+pub const CFB_MINI_SECTOR_SIZE: u64 = 64u64
+pub const CFB_MINI_CUTOFF: u64 = 4096u64
+pub const CFB_FREESECT: u32 = 0xFFFF_FFFFu32
+pub const CFB_ENDOFCHAIN: u32 = 0xFFFF_FFFEu32
+pub const CFB_FATSECT: u32 = 0xFFFF_FFFDu32
+pub const CFB_DIFSECT: u32 = 0xFFFF_FFFCu32
+pub const CFB_NOSTREAM: u32 = 0xFFFF_FFFFu32
+pub const STORAGE_MAGIC: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+
+pub const CP_UNICODE: u16 = 1200u16
+pub const CP_UTF8_U32: u32 = 65001u32
+pub const MAX_STR_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_PROP_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+
+pub const OLEUI_FALSE: u32 = 0u32
+pub const OLEUI_CANCEL: u32 = 2u32
+pub const OLEUI_ERR_STRUCTURENULL: u32 = 101u32
+pub const OLEUI_ERR_CBSTRUCTINCORRECT: u32 = 103u32
+pub const MF_STRING: u32 = 0x0000u32
+pub const MF_GRAYED: u32 = 0x0001u32
+pub const MF_BYPOSITION: u32 = 0x0400u32
+
+pub const SQL_HANDLE_ENV: i16 = 1i16
+pub const SQL_HANDLE_DBC: i16 = 2i16
+pub const SQL_HANDLE_STMT: i16 = 3i16
+pub const SQL_ATTR_ODBC_VERSION: i32 = 200i32
+pub const SQL_OV_ODBC3: u64 = 3u64
+pub const SQL_SUCCESS: i16 = 0i16
+pub const SQL_SUCCESS_WITH_INFO: i16 = 1i16
+pub const SQL_NO_DATA: i16 = 100i16
+
+pub const DBPROP_AUTH_PASSWORD: u32 = 3u32
+pub const DBPROP_AUTH_USERID: u32 = 5u32
+pub const DBPROP_INIT_DATASOURCE: u32 = 59u32
+pub const DBPROP_INIT_PROVIDERSTRING: u32 = 160u32
+pub const DBPROP_INIT_CATALOG: u32 = 233u32
+
+pub const CREATE_NEW_DISP: u32 = 1u32
+pub const OPEN_EXISTING_DISP: u32 = 3u32
+
+pub const ATL_WIN_MODULE70_SIZE: u64 = 72u64
+pub const WNDCLASSEX_SIZE: u32 = 80u32
+pub const CRITSEC_SIZE: u64 = 40u64
+pub const ATL_OBJ_MAP_ENTRY_SIZE: u64 = 72u64
+
+// ---------------------------------------------------------------------------
+// Verified COM GUIDs / CLSIDs / IIDs (`port_bytes.Guid`)
+// ---------------------------------------------------------------------------
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000001u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IMARSHAL: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000003u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ILOCKBYTES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000000Au32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ISTORAGE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000000Bu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ISTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000000Cu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IENUMSTATSTG: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000000Du32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IMONIKER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000000Fu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000010Cu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSISTSTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000109u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLEOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000112u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLEWINDOW: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000114u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLEINPLACEUIWINDOW: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000115u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLEINPLACEFRAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000116u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLECLIENTSITE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000118u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLEINPLACESITE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000119u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPARSEDISPLAYNAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000011Au32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLECONTAINER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000011Bu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPROPERTYSTORAGE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00000138u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPROPERTYSETSTORAGE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000013Au32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x00020400u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ISEQUENTIALSTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A30u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ICONNECTIONPOINTCONTAINER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB196B284u32, data2: 0xBAB4u16, data3: 0x101Au16, data4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_IOLECONTROLSITE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB196B289u32, data2: 0xBAB4u16, data3: 0x101Au16, data4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_IOLEINPLACESITEEX: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9C2CAD80u32, data2: 0x3424u16, data3: 0x11CFu16, data4: [0xB6u8, 0x70u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Cu8, 0xD6u8, 0xD8u8]
+}
+pub const IID_IOLEINPLACESITEWINDOWLESS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x922EADA0u32, data2: 0x3424u16, data3: 0x11CFu16, data4: [0xB6u8, 0x70u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Cu8, 0xD6u8, 0xD8u8]
+}
+pub const IID_IPERSISTSTREAMINIT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7FD52380u32, data2: 0x4E07u16, data3: 0x101Bu16, data4: [0xAEu8, 0x2Du8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8]
+}
+pub const IID_IPROVIDECLASSINFO2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA6BC3AC0u32, data2: 0xDBAAu16, data3: 0x11CEu16, data4: [0x9Du8, 0xE3u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8]
+}
+pub const IID_IERRORINFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1CF2B120u32, data2: 0x547Du16, data3: 0x101Bu16, data4: [0x8Eu8, 0x65u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Bu8, 0xD1u8, 0x19u8]
+}
+pub const IID_IREGISTRARBASE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE21F8A85u32, data2: 0xB05Du16, data3: 0x4243u16, data4: [0x81u8, 0x83u8, 0xC7u8, 0xCBu8, 0x40u8, 0x55u8, 0x88u8, 0xF7u8]
+}
+pub const IID_IREGISTRAR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x44EC053Bu32, data2: 0x400Fu16, data3: 0x11D0u16, data4: [0x9Du8, 0xCDu8, 0x00u8, 0xA0u8, 0xC9u8, 0x03u8, 0x91u8, 0xD3u8]
+}
+pub const CLSID_WEBBROWSER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8856F961u32, data2: 0x340Au16, data3: 0x11D0u16, data4: [0xA9u8, 0x6Bu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0x05u8, 0xA2u8]
+}
+
+// coml2 FMTIDs
+pub const FMTID_SUMMARYINFORMATION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF29F85E0u32, data2: 0x4FF9u16, data3: 0x1068u16, data4: [0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8]
+}
+pub const FMTID_DOCSUMMARYINFORMATION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD5CDD502u32, data2: 0x2E9Cu16, data3: 0x101Bu16, data4: [0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8]
+}
+pub const FMTID_USERDEFINEDPROPERTIES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD5CDD505u32, data2: 0x2E9Cu16, data3: 0x101Bu16, data4: [0x93u8, 0x97u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Cu8, 0xF9u8, 0xAEu8]
+}
+
+// comsvcs
+pub const CLSID_DISPENSERMANAGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xECABB0C0u32, data2: 0x7F19u16, data3: 0x11D2u16, data4: [0x97u8, 0x8Eu8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0x7Eu8, 0x2Au8]
+}
+pub const CLSID_SHAREDPROPERTYGROUPMANAGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2A005C11u32, data2: 0xA5DEu16, data3: 0x11CFu16, data4: [0x9Eu8, 0x66u8, 0x00u8, 0xAAu8, 0x00u8, 0xA3u8, 0xF4u8, 0x64u8]
+}
+pub const CLSID_NEWMONIKER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xECABAFC6u32, data2: 0x7F19u16, data3: 0x11D2u16, data4: [0x97u8, 0x8Eu8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0x7Eu8, 0x2Au8]
+}
+pub const IID_IHOLDER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBF6A1850u32, data2: 0x2B45u16, data3: 0x11CFu16, data4: [0xBEu8, 0x10u8, 0x00u8, 0xAAu8, 0x00u8, 0xA2u8, 0xFAu8, 0x25u8]
+}
+pub const IID_IDISPENSERMANAGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5CB31E10u32, data2: 0x2B5Fu16, data3: 0x11CFu16, data4: [0xBEu8, 0x10u8, 0x00u8, 0xAAu8, 0x00u8, 0xA2u8, 0xFAu8, 0x25u8]
+}
+pub const IID_ISHAREDPROPERTY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2A005C01u32, data2: 0xA5DEu16, data3: 0x11CFu16, data4: [0x9Eu8, 0x66u8, 0x00u8, 0xAAu8, 0x00u8, 0xA3u8, 0xF4u8, 0x64u8]
+}
+pub const IID_ISHAREDPROPERTYGROUP: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2A005C07u32, data2: 0xA5DEu16, data3: 0x11CFu16, data4: [0x9Eu8, 0x66u8, 0x00u8, 0xAAu8, 0x00u8, 0xA3u8, 0xF4u8, 0x64u8]
+}
+pub const IID_ISHAREDPROPERTYGROUPMANAGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2A005C0Du32, data2: 0xA5DEu16, data3: 0x11CFu16, data4: [0x9Eu8, 0x66u8, 0x00u8, 0xAAu8, 0x00u8, 0xA3u8, 0xF4u8, 0x64u8]
+}
+
+// msdaps
+pub const CLSID_PSFACTORYBUFFER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x06210E88u32, data2: 0x01F5u16, data3: 0x11D1u16, data4: [0xB5u8, 0x12u8, 0x00u8, 0x80u8, 0xC7u8, 0x81u8, 0xC3u8, 0x84u8]
+}
+pub const CLSID_WINE_ROW_SERVER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x38248178u32, data2: 0xCF6Du16, data3: 0x11DEu16, data4: [0xABu8, 0xE5u8, 0x00u8, 0x0Cu8, 0x29u8, 0x16u8, 0xD8u8, 0x65u8]
+}
+pub const CLSID_WINE_ROW_PROXY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x38248179u32, data2: 0xCF6Du16, data3: 0x11DEu16, data4: [0xABu8, 0xE5u8, 0x00u8, 0x0Cu8, 0x29u8, 0x16u8, 0xD8u8, 0x65u8]
+}
+pub const CLSID_WINE_ROWSET_SERVER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3824817Au32, data2: 0xCF6Du16, data3: 0x11DEu16, data4: [0xABu8, 0xE5u8, 0x00u8, 0x0Cu8, 0x29u8, 0x16u8, 0xD8u8, 0x65u8]
+}
+pub const CLSID_WINE_ROWSET_PROXY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3824817Bu32, data2: 0xCF6Du16, data3: 0x11DEu16, data4: [0xABu8, 0xE5u8, 0x00u8, 0x0Cu8, 0x29u8, 0x16u8, 0xD8u8, 0x65u8]
+}
+pub const IID_IPSFACTORYBUFFER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD5F569D0u32, data2: 0x593Bu16, data3: 0x101Au16, data4: [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8]
+}
+pub const IID_IWINEROWSERVER: port_bytes.Guid = CLSID_WINE_ROW_SERVER
+
+// msdasql & oledb32
+pub const CLSID_MSDASQL: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8B522CBu32, data2: 0x5CF3u16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const CLSID_MSDASQL_ENUMERATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8B522CDu32, data2: 0x5CF3u16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const CLSID_MSDAINITIALIZE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2206CDB0u32, data2: 0x19C1u16, data3: 0x11D1u16, data4: [0x89u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0xA8u8, 0x29u8]
+}
+pub const CLSID_DATALINKS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2206CDB2u32, data2: 0x19C1u16, data3: 0x11D1u16, data4: [0x89u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0xA8u8, 0x29u8]
+}
+pub const CLSID_OLEDB_CONVERSIONLIBRARY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8B522D1u32, data2: 0x5CF3u16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const CLSID_EXTENDEDERRORINFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8B522CFu32, data2: 0x5CF3u16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const CLSID_OLEDB_ROWPOSITIONLIBRARY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2048EEE6u32, data2: 0x7FA2u16, data3: 0x11D0u16, data4: [0x9Eu8, 0x6Au8, 0x00u8, 0xA0u8, 0xC9u8, 0x13u8, 0x8Cu8, 0x29u8]
+}
+pub const DBGUID_DEFAULT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8B521FBu32, data2: 0x5CF3u16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const DBPROPSET_DBINIT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC8B522BCu32, data2: 0x5CF3u16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IDBINITIALIZE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A8Bu32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IDBPROPERTIES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A8Au32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IDBCREATESESSION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A5Du32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IOPENROWSET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A69u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IDBCREATECOMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A1Du32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ISESSIONPROPERTIES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A85u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IGETDATASOURCE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A75u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ICOMMAND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A63u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ICOMMANDTEXT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A27u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IROWSET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A7Cu32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ICOLUMNSINFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A11u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IACCESSOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A8Cu32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ISOURCESROWSET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A1Eu32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IDATAINITIALIZE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2206CCB1u32, data2: 0x19C1u16, data3: 0x11D1u16, data4: [0x89u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0xA8u8, 0x29u8]
+}
+pub const IID_IDBPROMPTINITIALIZE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2206CCB0u32, data2: 0x19C1u16, data3: 0x11D1u16, data4: [0x89u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0xA8u8, 0x29u8]
+}
+pub const IID_IDATASOURCELOCATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2206CCB2u32, data2: 0x19C1u16, data3: 0x11D1u16, data4: [0x89u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0xA8u8, 0x29u8]
+}
+pub const IID_IDATACONVERT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A8Du32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IDCINFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A9Cu32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IROWPOSITION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A94u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_IERRORRECORDS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C733A67u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+
+// xolehlp
+pub const IID_ITRANSACTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0FB15084u32, data2: 0xAF41u16, data3: 0x11CEu16, data4: [0xBDu8, 0x2Bu8, 0x20u8, 0x4Cu8, 0x4Fu8, 0x4Fu8, 0x50u8, 0x20u8]
+}
+pub const IID_ITRANSACTIONDISPENSER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3A6AD9E1u32, data2: 0x23B9u16, data3: 0x11CFu16, data4: [0xADu8, 0x60u8, 0x00u8, 0xAAu8, 0x00u8, 0xA7u8, 0x4Cu8, 0xCDu8]
+}
+pub const IID_ITRANSACTIONOPTIONS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3A6AD9E0u32, data2: 0x23B9u16, data3: 0x11CFu16, data4: [0xADu8, 0x60u8, 0x00u8, 0xAAu8, 0x00u8, 0xA7u8, 0x4Cu8, 0xCDu8]
+}
+pub const IID_ITRANSACTIONIMPORTWHEREABOUTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0141FDA4u32, data2: 0x8FC0u16, data3: 0x11CEu16, data4: [0xBDu8, 0x18u8, 0x20u8, 0x4Cu8, 0x4Fu8, 0x4Fu8, 0x50u8, 0x20u8]
+}
+pub const IID_ITRANSACTIONIMPORT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE1CF9B5Au32, data2: 0x8745u16, data3: 0x11CEu16, data4: [0xA9u8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x6Cu8, 0x37u8, 0x06u8]
+}
+pub const IID_IRESOURCEMANAGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x13741D21u32, data2: 0x87EBu16, data3: 0x11CEu16, data4: [0x80u8, 0x81u8, 0x00u8, 0x80u8, 0xC7u8, 0x58u8, 0x52u8, 0x7Eu8]
+}
+pub const IID_IRESOURCEMANAGERFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x13741D20u32, data2: 0x87EBu16, data3: 0x11CEu16, data4: [0x80u8, 0x81u8, 0x00u8, 0x80u8, 0xC7u8, 0x58u8, 0x52u8, 0x7Eu8]
+}
+pub const IID_IRESOURCEMANAGERFACTORY2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6B369C21u32, data2: 0xFBD2u16, data3: 0x11D1u16, data4: [0x8Fu8, 0x47u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE5u8, 0x7Du8]
+}
+
+// ---------------------------------------------------------------------------
+// COM object kind IDs (u8)
+// ---------------------------------------------------------------------------
+
+pub const OKIND_ATL_ERROR_INFO: u8 = 1u8
+pub const OKIND_ATL_REGISTRAR: u8 = 2u8
+pub const OKIND_ATL_IOCS: u8 = 3u8
+pub const OKIND_COML2_HGLOBAL_LB: u8 = 4u8
+pub const OKIND_COML2_HANDLE_LB: u8 = 5u8
+pub const OKIND_COML2_STREAM: u8 = 6u8
+pub const OKIND_COML2_ENUM_STATSTG: u8 = 7u8
+pub const OKIND_COML2_PROP_STG: u8 = 8u8
+pub const OKIND_COML2_PROPSET_STG: u8 = 9u8
+pub const OKIND_COML2_STORAGE: u8 = 10u8
+pub const OKIND_COMSVCS_HOLDER: u8 = 11u8
+pub const OKIND_COMSVCS_DISP_MGR: u8 = 12u8
+pub const OKIND_COMSVCS_SHARED_PROP: u8 = 13u8
+pub const OKIND_COMSVCS_SHARED_GROUP: u8 = 14u8
+pub const OKIND_COMSVCS_GROUP_MGR: u8 = 15u8
+pub const OKIND_COMSVCS_NEW_MONIKER: u8 = 16u8
+pub const OKIND_COMSVCS_NEW_MONIKER_PARSER: u8 = 17u8
+pub const OKIND_COMSVCS_CF: u8 = 18u8
+pub const OKIND_MSDAPS_PSF: u8 = 19u8
+pub const OKIND_MSDAPS_MARSHAL: u8 = 20u8
+pub const OKIND_MSDAPS_ROW_SERVER: u8 = 21u8
+pub const OKIND_MSDAPS_CF: u8 = 22u8
+pub const OKIND_MSDASQL_ROWSET: u8 = 23u8
+pub const OKIND_MSDASQL_COMMAND: u8 = 24u8
+pub const OKIND_MSDASQL_SESSION: u8 = 25u8
+pub const OKIND_MSDASQL_PROVIDER: u8 = 26u8
+pub const OKIND_MSDASQL_ENUM: u8 = 27u8
+pub const OKIND_MSDASQL_CF: u8 = 28u8
+pub const OKIND_OLEDB_DATA_INIT: u8 = 29u8
+pub const OKIND_OLEDB_DATALINKS: u8 = 30u8
+pub const OKIND_OLEDB_DATA_CONVERT: u8 = 31u8
+pub const OKIND_OLEDB_ROW_POS: u8 = 32u8
+pub const OKIND_OLEDB_ERR_RECORDS: u8 = 33u8
+pub const OKIND_OLEDB_CF: u8 = 34u8
+pub const OKIND_XOLEHLP_RM: u8 = 35u8
+pub const OKIND_XOLEHLP_TX_OPTS: u8 = 36u8
+pub const OKIND_XOLEHLP_TX: u8 = 37u8
+pub const OKIND_XOLEHLP_TX_MGR: u8 = 38u8
+
+// ---------------------------------------------------------------------------
+// Vtable table indices (u64)
+// ---------------------------------------------------------------------------
+
+pub const VTBL_IUNKNOWN: u64 = 0u64
+pub const VTBL_CF: u64 = 1u64
+pub const VTBL_ATL_ERROR_INFO: u64 = 2u64
+pub const VTBL_ATL_REGISTRAR: u64 = 3u64
+pub const VTBL_IOCS_CS: u64 = 4u64
+pub const VTBL_IOCS_CONT: u64 = 5u64
+pub const VTBL_IOCS_IPS: u64 = 6u64
+pub const VTBL_IOCS_IPF: u64 = 7u64
+pub const VTBL_IOCS_CTRL: u64 = 8u64
+pub const VTBL_COML2_HGLOBAL_LB: u64 = 9u64
+pub const VTBL_COML2_HANDLE_LB: u64 = 10u64
+pub const VTBL_COML2_STREAM: u64 = 11u64
+pub const VTBL_COML2_ENUM_STATSTG: u64 = 12u64
+pub const VTBL_COML2_PROP_STG: u64 = 13u64
+pub const VTBL_COML2_PROPSET_STG: u64 = 14u64
+pub const VTBL_COML2_STORAGE: u64 = 15u64
+pub const VTBL_COMSVCS_HOLDER: u64 = 16u64
+pub const VTBL_COMSVCS_DISP_MGR: u64 = 17u64
+pub const VTBL_COMSVCS_SHARED_PROP: u64 = 18u64
+pub const VTBL_COMSVCS_SHARED_GROUP: u64 = 19u64
+pub const VTBL_COMSVCS_GROUP_MGR: u64 = 20u64
+pub const VTBL_COMSVCS_NEW_MONIKER: u64 = 21u64
+pub const VTBL_COMSVCS_NEW_MONIKER_PARSER: u64 = 22u64
+pub const VTBL_MSDAPS_PSF: u64 = 23u64
+pub const VTBL_MSDAPS_MARSHAL: u64 = 24u64
+pub const VTBL_MSDAPS_ROW_SERVER: u64 = 25u64
+pub const VTBL_MSDASQL_ROWSET: u64 = 26u64
+pub const VTBL_MSDASQL_COLINFO: u64 = 27u64
+pub const VTBL_MSDASQL_ACCESSOR: u64 = 28u64
+pub const VTBL_MSDASQL_COMMAND: u64 = 29u64
+pub const VTBL_MSDASQL_OPEN_ROWSET: u64 = 30u64
+pub const VTBL_MSDASQL_CREATE_CMD: u64 = 31u64
+pub const VTBL_MSDASQL_SESS_PROPS: u64 = 32u64
+pub const VTBL_MSDASQL_GET_DS: u64 = 33u64
+pub const VTBL_MSDASQL_DBINIT: u64 = 34u64
+pub const VTBL_MSDASQL_DBPROPS: u64 = 35u64
+pub const VTBL_MSDASQL_DBSESS: u64 = 36u64
+pub const VTBL_MSDASQL_PERSIST: u64 = 37u64
+pub const VTBL_MSDASQL_ENUM: u64 = 38u64
+pub const VTBL_OLEDB_DATA_INIT: u64 = 39u64
+pub const VTBL_OLEDB_DSLOCATOR: u64 = 40u64
+pub const VTBL_OLEDB_DBPROMPT: u64 = 41u64
+pub const VTBL_OLEDB_DATA_CONVERT: u64 = 42u64
+pub const VTBL_OLEDB_DC_INFO: u64 = 43u64
+pub const VTBL_OLEDB_ROW_POS: u64 = 44u64
+pub const VTBL_OLEDB_ERR_RECORDS: u64 = 45u64
+pub const VTBL_OLEDB_ERR_INFO: u64 = 46u64
+pub const VTBL_XOLEHLP_RM: u64 = 47u64
+pub const VTBL_XOLEHLP_TX_OPTS: u64 = 48u64
+pub const VTBL_XOLEHLP_TX: u64 = 49u64
+pub const VTBL_XOLEHLP_DISP: u64 = 50u64
+pub const VTBL_XOLEHLP_RMF: u64 = 51u64
+pub const VTBL_XOLEHLP_WB: u64 = 52u64
+pub const VTBL_XOLEHLP_IMP: u64 = 53u64
+pub const VTBL_COUNT: u64 = 54u64
+
+// ---------------------------------------------------------------------------
+// Internal COM method token indices (0..128)
+// ---------------------------------------------------------------------------
+
+// Shared (0..16)
+pub const COM_QI: u32 = 0u32
+pub const COM_ADD_REF: u32 = 1u32
+pub const COM_RELEASE: u32 = 2u32
+pub const COM_RET_OK: u32 = 3u32
+pub const COM_RET_FALSE: u32 = 4u32
+pub const COM_RET_NOTIMPL: u32 = 5u32
+pub const COM_RET_STG_INVALIDFN: u32 = 6u32
+pub const COM_RET_NOTIMPL_OUT1: u32 = 7u32
+pub const COM_RET_NOTIMPL_OUT2: u32 = 8u32
+pub const COM_RET_NOTIMPL_OUT3: u32 = 9u32
+pub const COM_RET_NOTIMPL_OUT5: u32 = 10u32
+pub const COM_RET_NOTIMPL_OUT6: u32 = 11u32
+pub const COM_RET_ZERO_OUT1_OK: u32 = 12u32
+pub const COM_DISP_GET_TYPE_INFO_COUNT: u32 = 13u32
+pub const COM_CF_CREATE_INSTANCE: u32 = 14u32
+pub const COM_CF_LOCK_SERVER: u32 = 15u32
+
+// ATL ErrorInfo / Registrar / IOCS (16..34)
+pub const COM_ATLEI_GET_GUID: u32 = 16u32
+pub const COM_ATLEI_GET_STR: u32 = 17u32
+pub const COM_ATLEI_GET_DESC: u32 = 18u32
+pub const COM_ATLEI_GET_HELP_FILE: u32 = 19u32
+pub const COM_ATLEI_GET_HELP_CTX: u32 = 20u32
+pub const COM_REG_ADD_REP: u32 = 21u32
+pub const COM_REG_CLEAR_REP: u32 = 22u32
+pub const COM_REG_RES_REG_SZ: u32 = 23u32
+pub const COM_REG_RES_UNREG_SZ: u32 = 24u32
+pub const COM_REG_FILE_REG: u32 = 25u32
+pub const COM_REG_FILE_UNREG: u32 = 26u32
+pub const COM_REG_STR_REG: u32 = 27u32
+pub const COM_REG_STR_UNREG: u32 = 28u32
+pub const COM_REG_RES_REG: u32 = 29u32
+pub const COM_REG_RES_UNREG: u32 = 30u32
+pub const COM_IOCS_GET_CONTAINER: u32 = 31u32
+pub const COM_IOCS_CONT_PARSE: u32 = 32u32
+pub const COM_IOCS_GET_WINDOW: u32 = 33u32
+pub const COM_IOCS_GET_WND_CTX: u32 = 34u32
+pub const COM_IOCS_ON_ACTIVATE_EX: u32 = 35u32
+pub const COM_IOCS_ON_DEF_MSG: u32 = 36u32
+
+// coml2 (37..75)
+pub const COM_LB_READ_AT: u32 = 37u32
+pub const COM_LB_WRITE_AT: u32 = 38u32
+pub const COM_LB_FLUSH: u32 = 39u32
+pub const COM_LB_SET_SIZE: u32 = 40u32
+pub const COM_LB_STAT: u32 = 41u32
+pub const COM_HLB_LOCK_UNLOCK: u32 = 42u32
+pub const COM_STM_READ: u32 = 43u32
+pub const COM_STM_WRITE: u32 = 44u32
+pub const COM_STM_SEEK: u32 = 45u32
+pub const COM_STM_SET_SIZE: u32 = 46u32
+pub const COM_STM_COPY_TO: u32 = 47u32
+pub const COM_STM_COMMIT: u32 = 48u32
+pub const COM_STM_STAT: u32 = 49u32
+pub const COM_STM_CLONE: u32 = 50u32
+pub const COM_ESTAT_NEXT: u32 = 51u32
+pub const COM_ESTAT_SKIP: u32 = 52u32
+pub const COM_ESTAT_RESET: u32 = 53u32
+pub const COM_ESTAT_CLONE: u32 = 54u32
+pub const COM_PSTG_READ_MULT: u32 = 55u32
+pub const COM_PSTG_WRITE_MULT: u32 = 56u32
+pub const COM_PSTG_DEL_MULT: u32 = 57u32
+pub const COM_PSTG_READ_NAMES: u32 = 58u32
+pub const COM_PSTG_WRITE_NAMES: u32 = 59u32
+pub const COM_PSTG_DEL_NAMES: u32 = 60u32
+pub const COM_PSTG_SET_TIMES: u32 = 61u32
+pub const COM_PSTG_SET_CLASS: u32 = 62u32
+pub const COM_PSTG_STAT: u32 = 63u32
+pub const COM_PSSTG_CREATE: u32 = 64u32
+pub const COM_PSSTG_OPEN: u32 = 65u32
+pub const COM_PSSTG_DELETE: u32 = 66u32
+pub const COM_STG_CREATE_STM: u32 = 67u32
+pub const COM_STG_OPEN_STM: u32 = 68u32
+pub const COM_STG_CREATE_STG: u32 = 69u32
+pub const COM_STG_OPEN_STG: u32 = 70u32
+pub const COM_STG_COPY_TO: u32 = 71u32
+pub const COM_STG_MOVE_ELEM: u32 = 72u32
+pub const COM_STG_COMMIT: u32 = 73u32
+pub const COM_STG_ENUM: u32 = 74u32
+pub const COM_STG_DESTROY_ELEM: u32 = 75u32
+pub const COM_STG_RENAME_ELEM: u32 = 76u32
+pub const COM_STG_SET_TIMES: u32 = 77u32
+pub const COM_STG_SET_CLASS: u32 = 78u32
+pub const COM_STG_SET_STATE_BITS: u32 = 79u32
+pub const COM_STG_STAT: u32 = 80u32
+
+// comsvcs (81..95)
+pub const COM_HLD_ALLOC: u32 = 81u32
+pub const COM_HLD_FREE: u32 = 82u32
+pub const COM_HLD_TRACK: u32 = 83u32
+pub const COM_HLD_UNTRACK: u32 = 84u32
+pub const COM_HLD_UNTRACK_S: u32 = 85u32
+pub const COM_HLD_CLOSE: u32 = 86u32
+pub const COM_HLD_REQ_DESTROY: u32 = 87u32
+pub const COM_DM_REGISTER: u32 = 88u32
+pub const COM_DM_GET_CTX: u32 = 89u32
+pub const COM_SP_GET_VAL: u32 = 90u32
+pub const COM_SP_PUT_VAL: u32 = 91u32
+pub const COM_SG_CREATE_POS: u32 = 92u32
+pub const COM_SG_GET_POS: u32 = 93u32
+pub const COM_SG_CREATE_NAME: u32 = 94u32
+pub const COM_SG_GET_NAME: u32 = 95u32
+pub const COM_GM_CREATE: u32 = 96u32
+pub const COM_GM_GET: u32 = 97u32
+pub const COM_NM_GET_CLSID: u32 = 98u32
+pub const COM_NM_GET_SIZE_MAX: u32 = 99u32
+pub const COM_NM_BIND: u32 = 100u32
+pub const COM_NMP_PARSE: u32 = 101u32
+
+// msdaps (102..116)
+pub const COM_PSF_CREATE_PROXY: u32 = 102u32
+pub const COM_PSF_CREATE_STUB: u32 = 103u32
+pub const COM_MAR_GET_UNMARSHAL: u32 = 104u32
+pub const COM_MAR_GET_SIZE_MAX: u32 = 105u32
+pub const COM_MAR_MARSHAL: u32 = 106u32
+pub const COM_MAR_UNMARSHAL: u32 = 107u32
+pub const COM_MAR_RELEASE_DATA: u32 = 108u32
+pub const COM_RS_SET_INNER: u32 = 109u32
+pub const COM_RS_GET_MARSHAL: u32 = 110u32
+pub const COM_RS_NOTIMPL_GET_NEXT: u32 = 111u32
+pub const COM_RS_NOTIMPL_GET_AT: u32 = 112u32
+pub const COM_RS_NOTIMPL_GET_PROPS: u32 = 113u32
+pub const COM_ACC_ADD_REF: u32 = 114u32
+pub const COM_ACC_CREATE: u32 = 115u32
+pub const COM_ACC_GET_BINDINGS: u32 = 116u32
+pub const COM_ACC_RELEASE: u32 = 117u32
+
+// msdasql (118..134)
+pub const COM_ROW_ADD_REF_ROWS: u32 = 118u32
+pub const COM_ROW_GET_DATA: u32 = 119u32
+pub const COM_ROW_GET_NEXT_ROWS: u32 = 120u32
+pub const COM_ROW_RELEASE_ROWS: u32 = 121u32
+pub const COM_ROW_RESTART_POS: u32 = 122u32
+pub const COM_COL_GET_INFO: u32 = 123u32
+pub const COM_COL_MAP_IDS: u32 = 124u32
+pub const COM_CMD_EXECUTE: u32 = 125u32
+pub const COM_CMD_GET_SESSION: u32 = 126u32
+pub const COM_CMD_GET_TEXT: u32 = 127u32
+pub const COM_CMD_SET_TEXT: u32 = 128u32
+pub const COM_SESS_OPEN_ROWSET: u32 = 129u32
+pub const COM_SESS_CREATE_CMD: u32 = 130u32
+pub const COM_PROPS_GET_EMPTY: u32 = 131u32
+pub const COM_SESS_GET_DS: u32 = 132u32
+pub const COM_PROV_INIT: u32 = 133u32
+pub const COM_PROV_UNINIT: u32 = 134u32
+pub const COM_PROV_GET_PROP_INFO: u32 = 135u32
+pub const COM_PROV_SET_PROPS: u32 = 136u32
+pub const COM_PROV_CREATE_SESS: u32 = 137u32
+pub const COM_PROV_GET_CLSID: u32 = 138u32
+pub const COM_ENUM_GET_SOURCES: u32 = 139u32
+
+// oledb32 (140..165)
+pub const COM_DI_GET_DS: u32 = 140u32
+pub const COM_DI_GET_INIT_STR: u32 = 141u32
+pub const COM_DI_CREATE_INST: u32 = 142u32
+pub const COM_DI_CREATE_INST_EX: u32 = 143u32
+pub const COM_DI_LOAD_STR: u32 = 144u32
+pub const COM_DI_WRITE_STR: u32 = 145u32
+pub const COM_DL_GET_HWND: u32 = 146u32
+pub const COM_DL_PUT_HWND: u32 = 147u32
+pub const COM_DL_PROMPT_NEW: u32 = 148u32
+pub const COM_DL_PROMPT_EDIT: u32 = 149u32
+pub const COM_DBP_PROMPT_DS: u32 = 150u32
+pub const COM_DBP_PROMPT_FILE: u32 = 151u32
+pub const COM_DC_CONVERT: u32 = 152u32
+pub const COM_DC_CAN_CONVERT: u32 = 153u32
+pub const COM_DC_GET_SIZE: u32 = 154u32
+pub const COM_DCI_GET_INFO: u32 = 155u32
+pub const COM_DCI_SET_INFO: u32 = 156u32
+pub const COM_RP_CLEAR: u32 = 157u32
+pub const COM_RP_GET_POS: u32 = 158u32
+pub const COM_RP_GET_ROWSET: u32 = 159u32
+pub const COM_RP_INIT: u32 = 160u32
+pub const COM_RP_SET_POS: u32 = 161u32
+pub const COM_ER_ADD: u32 = 162u32
+pub const COM_ER_GET_BASIC: u32 = 163u32
+pub const COM_ER_GET_CUSTOM: u32 = 164u32
+pub const COM_ER_GET_INFO: u32 = 165u32
+pub const COM_ER_GET_PARAMS: u32 = 166u32
+pub const COM_ER_GET_COUNT: u32 = 167u32
+pub const COM_EI_GET_GUID: u32 = 168u32
+pub const COM_EI_GET_SOURCE: u32 = 169u32
+pub const COM_EI_GET_DESC: u32 = 170u32
+pub const COM_EI_GET_HELP_FILE: u32 = 171u32
+pub const COM_EI_GET_HELP_CTX: u32 = 172u32
+
+// xolehlp (173..186)
+pub const COM_RM_ENLIST: u32 = 173u32
+pub const COM_RM_GET_DTC: u32 = 174u32
+pub const COM_TXOPT_SET: u32 = 175u32
+pub const COM_TXOPT_GET: u32 = 176u32
+pub const COM_TX_COMMIT: u32 = 177u32
+pub const COM_TX_ABORT: u32 = 178u32
+pub const COM_TX_GET_INFO: u32 = 179u32
+pub const COM_DISP_GET_OPTS: u32 = 180u32
+pub const COM_DISP_BEGIN_TX: u32 = 181u32
+pub const COM_RMF_CREATE: u32 = 182u32
+pub const COM_RMF_CREATE_EX: u32 = 183u32
+pub const COM_WB_GET_SIZE: u32 = 184u32
+pub const COM_WB_GET_WB: u32 = 185u32
+pub const COM_IMP_IMPORT: u32 = 186u32
+

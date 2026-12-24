@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/atlthunk.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/atlthunk/).
+// Copyright 2014 Jacek Caban for CodeWeavers, and the Wine project authors.
+
+/// `atlthunk.dll` — W^X-safe ATL Window Procedure Thunk Pool.
+///
+/// Never allocates, writes, or modifies `PROT_EXEC` / `PROT_RWX` pages.
+/// Each `AtlThunkData` (24-byte RW record: `{ slot_token: u64, proc: u64, arg: u64 }`)
+/// lives strictly on the caller-owned RW `GuestHeap`, while `AtlThunk_DataToCode`
+/// returns a synthetic dispatch token in the internal sub-band
+/// `[DISPATCH_BASE + ATLTHUNK_DISPATCH_OFFSET, DISPATCH_BAND_END)` (524,288 slots,
+/// stride 16). Calling that token substitutes `rcx = slot.arg` and transfers control
+/// to `slot.proc` via `invoke_fn`.
+namespace win32_t3_com_atl_1
+
+priv const ATLTHUNK_DATA_SIZE: u64 = 24u64
+priv const ATLTHUNK_OFF_PROC: u64 = 8u64
+priv const ATLTHUNK_OFF_ARG: u64 = 16u64
+
+priv fn thunk_token_for_slot(st: Win32T3ComAtl1State, slot_idx: u32) -> u64 {
+    st.dispatch_base + ATLTHUNK_DISPATCH_OFFSET + slot_idx.to_u64() * st.dispatch_stride
+}
+
+/// `AtlThunkData_t* WINAPI AtlThunk_AllocateData(void)`
+pub fn atlthunk_allocate_data(mut st: Win32T3ComAtl1State) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if st.destroyed { return 0u64 }
+    let data_va = state_heap_alloc(mut st, ATLTHUNK_DATA_SIZE, true)
+    if data_va == 0u64 { return 0u64 }
+
+    let slot_idx: u32 = 0u32
+    if st.thunk_free_head < st.thunk_free.len() {
+        slot_idx = st.thunk_free[st.thunk_free_head]
+        st.thunk_free_head += 1u64
+        if st.thunk_free_head == st.thunk_free.len() {
+            st.thunk_free.clear()
+            st.thunk_free_head = 0u64
+        }
+        st.thunk_slots[slot_idx.to_u64()] = AtlThunkSlot {
+            data_va
+            proc: 0u64
+            arg: 0u64
+            alive: true
+        }
+    } else {
+        if st.thunk_slots.len() >= ATLTHUNK_MAX_SLOTS {
+            state_heap_free(mut st, data_va)
+            return 0u64
+        }
+        slot_idx = low_u32(st.thunk_slots.len())
+        st.thunk_slots.push(AtlThunkSlot {
+            data_va
+            proc: 0u64
+            arg: 0u64
+            alive: true
+        })
+    }
+
+    let tok = thunk_token_for_slot(st, slot_idx)
+    wr_u64(data_va, tok)
+    wr_u64(data_va + ATLTHUNK_OFF_PROC, 0u64)
+    wr_u64(data_va + ATLTHUNK_OFF_ARG, 0u64)
+    st.thunk_by_data.insert(data_va, slot_idx)
+    data_va
+}
+
+/// `void WINAPI AtlThunk_InitData(AtlThunkData_t *thunk, void *proc, SIZE_T arg)`
+pub fn atlthunk_init_data(
+    mut st: Win32T3ComAtl1State,
+    thunk_va: u64,
+    proc: u64,
+    arg: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if thunk_va == 0u64 || st.destroyed { return }
+    let .Some(slot_idx) = st.thunk_by_data.lookup(thunk_va) else { return }
+    let idx = slot_idx.to_u64()
+    if idx >= st.thunk_slots.len() { return }
+    let cur = st.thunk_slots[idx]
+    if !cur.alive || cur.data_va != thunk_va { return }
+    st.thunk_slots[idx] = AtlThunkSlot { data_va: thunk_va, proc, arg, alive: true }
+    wr_u64(thunk_va + ATLTHUNK_OFF_PROC, proc)
+    wr_u64(thunk_va + ATLTHUNK_OFF_ARG, arg)
+}
+
+/// `WNDPROC WINAPI AtlThunk_DataToCode(AtlThunkData_t *thunk)`
+pub fn atlthunk_data_to_code(st: Win32T3ComAtl1State, thunk_va: u64) -> u64 {
+    if thunk_va == 0u64 || st.destroyed { return 0u64 }
+    let .Some(slot_idx) = st.thunk_by_data.lookup(thunk_va) else { return 0u64 }
+    let idx = slot_idx.to_u64()
+    if idx >= st.thunk_slots.len() { return 0u64 }
+    let cur = st.thunk_slots[idx]
+    if !cur.alive || cur.data_va != thunk_va { return 0u64 }
+    thunk_token_for_slot(st, slot_idx)
+}
+
+/// `void WINAPI AtlThunk_FreeData(AtlThunkData_t *thunk)`
+pub fn atlthunk_free_data(mut st: Win32T3ComAtl1State, thunk_va: u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if thunk_va == 0u64 || st.destroyed { return }
+    let .Some(slot_idx) = st.thunk_by_data.remove(thunk_va) else { return }
+    let idx = slot_idx.to_u64()
+    if idx < st.thunk_slots.len() {
+        let cur = st.thunk_slots[idx]
+        if cur.alive && cur.data_va == thunk_va {
+            st.thunk_slots[idx] = AtlThunkSlot {
+                data_va: 0u64
+                proc: 0u64
+                arg: 0u64
+                alive: false
+            }
+            st.thunk_free.push(slot_idx)
+        }
+    }
+    wr_u64(thunk_va, 0u64)
+    wr_u64(thunk_va + ATLTHUNK_OFF_PROC, 0u64)
+    wr_u64(thunk_va + ATLTHUNK_OFF_ARG, 0u64)
+    state_heap_free(mut st, thunk_va)
+}
+
+/// Execute an `atlthunk.dll` synthetic dispatch token: replaces `rcx` with
+/// `slot.arg` (preserving `rdx`, `r8`, `r9`) and invokes `slot.proc`.
+pub fn dispatch_atlthunk_slot(
+    mut st: Win32T3ComAtl1State,
+    slot_idx: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if st.destroyed { return 0u64 }
+    let idx = slot_idx.to_u64()
+    if idx >= st.thunk_slots.len() { return 0u64 }
+    let cur = st.thunk_slots[idx]
+    if !cur.alive || cur.proc == 0u64 { return 0u64 }
+    let target_proc = cur.proc
+    let target_arg = cur.arg
+    invoke_fn(mut st, target_proc, [target_arg, a.rdx, a.r8, a.r9]) ?? 0u64
+}

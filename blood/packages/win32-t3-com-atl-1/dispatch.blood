@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atl,atl80,atl100,atl110,atlthunk,
+// coml2,comsvcs,msdaps,msdasql,oledb32,oledlg,olethk32,xolehlp}.rs and
+// db/win32_apis.tsv (Wave W5 slot 0xAC dispatch entry points).
+// Copyright 1999 Francis Beaudet, 2006 Andrey Turkin, 2012 Jacek Caban for
+// CodeWeavers, 2012-2020 Alistair Leslie-Hughes, and the Wine project authors.
+
+/// Range-split export and internal COM/callback/`atlthunk.dll` dispatchers
+/// (every `match` has `<= 64` arms) plus the uniform public dispatch surface
+/// for `win32_t3_com_atl_1` (slot `0xAC`).
+namespace win32_t3_com_atl_1
+
+priv fn dispatch_atl100(mut st: Win32T3ComAtl1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match id {
+        0u32 => i32_to_rax(atl_advise(mut st, a)) // atl100.dll!AtlAdvise
+        1u32 => i32_to_rax(atl_ax_attach_control(mut st, a.rcx, a.rdx, a.r8)) // atl100.dll!AtlAxAttachControl
+        2u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64)) // atl100.dll!AtlAxCreateControl
+        3u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // atl100.dll!AtlAxCreateControlEx
+        4u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64)) // atl100.dll!AtlAxCreateControlLic
+        5u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // atl100.dll!AtlAxCreateControlLicEx
+        6u32 => atl_ax_create_dialog_a(mut st, a) // atl100.dll!AtlAxCreateDialogA
+        7u32 => atl_ax_create_dialog_w(mut st, a) // atl100.dll!AtlAxCreateDialogW
+        8u32 => i64_to_rax(atl_ax_dialog_box_a(mut st, a)) // atl100.dll!AtlAxDialogBoxA
+        9u32 => i64_to_rax(atl_ax_dialog_box_w(mut st, a)) // atl100.dll!AtlAxDialogBoxW
+        10u32 => i32_to_rax(atl_ax_get_control(mut st, a.rcx, a.rdx)) // atl100.dll!AtlAxGetControl
+        11u32 => i32_to_rax(atl_ax_get_host(mut st, a.rcx, a.rdx)) // atl100.dll!AtlAxGetHost
+        12u32 => i32_to_rax(atl_ax_win_init_with_names(mut st, "AtlAxWin100", "AtlAxWinLic100", CS_GLOBALCLASS | CS_DBLCLKS)) // atl100.dll!AtlAxWinInit
+        13u32 => { // atl100.dll!AtlCallTermFunc
+            atl_call_term_func(mut st, a.rcx)
+            0u64
+        }
+        14u32 => i32_to_rax(atl_inline_get_class_object(mut st, a)) // atl100.dll!AtlComModuleGetClassObject
+        15u32 => i32_to_rax(atl_inline_reg_class_objects(mut st, a)) // atl100.dll!AtlComModuleRegisterClassObjects
+        16u32 => i32_to_rax(atl_inline_revoke_class_objects(a.rcx)) // atl100.dll!AtlComModuleRevokeClassObjects
+        17u32 => i32_to_rax(atl_inline_change_server(mut st, a, false)) // atl100.dll!AtlComModuleUnregisterServer
+        18u32 => atl_com_ptr_assign(mut st, a.rcx, a.rdx) // atl100.dll!AtlComPtrAssign
+        19u32 => atl_com_qi_ptr_assign(mut st, a.rcx, a.rdx, a.r8) // atl100.dll!AtlComQIPtrAssign
+        20u32 => i32_to_rax(atl_create_registrar(mut st, a.rcx)) // atl100.dll!AtlCreateRegistrar
+        21u32 => atl_create_target_dc(mut st, a.rcx, a.rdx) // atl100.dll!AtlCreateTargetDC
+        22u32 => atl_devmode_w2a(a.rcx, a.rdx) // atl100.dll!AtlDevModeW2A
+        23u32 => i32_to_rax(atl_free_marshal_stream(mut st, a.rcx)) // atl100.dll!AtlFreeMarshalStream
+        24u32 => i32_to_rax(atl_get_object_source_interface(mut st, a)) // atl100.dll!AtlGetObjectSourceInterface
+        25u32 => i32_to_rax(atl_get_per_user(st, false, a.rcx)) // atl100.dll!AtlGetPerUserRegistration
+        26u32 => ATL_VER_100.to_u64() // atl100.dll!AtlGetVersion
+        27u32 => { // atl100.dll!AtlHiMetricToPixel
+            atl_himetric_to_pixel(a.rcx, a.rdx)
+            0u64
+        }
+        28u32 => i32_to_rax(atl_persist_bag_load(mut st, ATL_VER_110, a)) // atl100.dll!AtlIPersistPropertyBag_Load
+        29u32 => i32_to_rax(atl_persist_bag_save(mut st, ATL_VER_110, a)) // atl100.dll!AtlIPersistPropertyBag_Save
+        30u32 => i32_to_rax(atl_persist_stream_load(st, ATL_VER_110, a)) // atl100.dll!AtlIPersistStreamInit_Load
+        31u32 => i32_to_rax(atl_persist_stream_save(st, ATL_VER_110, a)) // atl100.dll!AtlIPersistStreamInit_Save
+        32u32 => i32_to_rax(atl_internal_qi(mut st, a)) // atl100.dll!AtlInternalQueryInterface
+        33u32 => i32_to_rax(atl_load_typelib(mut st, a.rcx, a.rdx, a.r8, a.r9)) // atl100.dll!AtlLoadTypeLib
+        34u32 => i32_to_rax(atl_marshal_ptr_in_proc(mut st, a)) // atl100.dll!AtlMarshalPtrInProc
+        35u32 => i32_to_rax(atl_module_add_term_func(mut st, a)) // atl100.dll!AtlModuleAddTermFunc
+        36u32 => { // atl100.dll!AtlPixelToHiMetric
+            atl_pixel_to_himetric(a.rcx, a.rdx)
+            0u64
+        }
+        37u32 => i32_to_rax(atl_register_class_categories(a.rcx, a.rdx, a.i32(2u64))) // atl100.dll!AtlRegisterClassCategoriesHelper
+        38u32 => i32_to_rax(atl_set_error_info(mut st, a)) // atl100.dll!AtlSetErrorInfo
+        39u32 => i32_to_rax(atl_set_per_user(mut st, false, low_u8(a.rcx))) // atl100.dll!AtlSetPerUserRegistration
+        40u32 => i32_to_rax(atl_unadvise(mut st, a)) // atl100.dll!AtlUnadvise
+        41u32 => i32_to_rax(atl_unmarshal_ptr(mut st, a)) // atl100.dll!AtlUnmarshalPtr
+        42u32 => i32_to_rax(atl_update_registry_from_resource_d(mut st, a)) // atl100.dll!AtlUpdateRegistryFromResourceD
+        43u32 => i32_to_rax(atl_wait_with_message_loop(mut st, a.rcx)) // atl100.dll!AtlWaitWithMessageLoop
+        44u32 => { // atl100.dll!AtlWinModuleAddCreateWndData
+            atl_win_module_add_create_wnd_data(a.rcx, a.rdx, a.r8)
+            0u64
+        }
+        45u32 => atl_win_module_extract_create_wnd_data(a.rcx) // atl100.dll!AtlWinModuleExtractCreateWndData
+        46u32 => i32_to_rax(atl_win_module_init(a.rcx)) // atl100.dll!AtlWinModuleInit
+        47u32 => atl_win_module_reg_class_ex_a(mut st, a.rcx, a.rdx).to_u64() // atl100.dll!AtlWinModuleRegisterClassExA
+        48u32 => atl_win_module_reg_class_ex_w(mut st, a.rcx, a.rdx).to_u64() // atl100.dll!AtlWinModuleRegisterClassExW
+        49u32 => atl_win_module_reg_wci_a(mut st, a.rcx, a.r8, a.r9).to_u64() // atl100.dll!AtlWinModuleRegisterWndClassInfoA
+        50u32 => atl_win_module_reg_wci_w(mut st, a.rcx, a.r8, a.r9).to_u64() // atl100.dll!AtlWinModuleRegisterWndClassInfoW
+        51u32 => i32_to_rax(atl_win_module_term(mut st, a.rcx, a.rdx)) // atl100.dll!AtlWinModuleTerm
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_atl110(mut st: Win32T3ComAtl1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match id {
+        52u32 => i32_to_rax(atl_advise(mut st, a)) // atl110.dll!AtlAdvise
+        53u32 => i32_to_rax(atl_ax_attach_control(mut st, a.rcx, a.rdx, a.r8)) // atl110.dll!AtlAxAttachControl
+        54u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64)) // atl110.dll!AtlAxCreateControl
+        55u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // atl110.dll!AtlAxCreateControlEx
+        56u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64)) // atl110.dll!AtlAxCreateControlLic
+        57u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // atl110.dll!AtlAxCreateControlLicEx
+        58u32 => atl_ax_create_dialog_a(mut st, a) // atl110.dll!AtlAxCreateDialogA
+        59u32 => atl_ax_create_dialog_w(mut st, a) // atl110.dll!AtlAxCreateDialogW
+        60u32 => i64_to_rax(atl_ax_dialog_box_a(mut st, a)) // atl110.dll!AtlAxDialogBoxA
+        61u32 => i64_to_rax(atl_ax_dialog_box_w(mut st, a)) // atl110.dll!AtlAxDialogBoxW
+        62u32 => i32_to_rax(atl_ax_get_control(mut st, a.rcx, a.rdx)) // atl110.dll!AtlAxGetControl
+        63u32 => i32_to_rax(atl_ax_get_host(mut st, a.rcx, a.rdx)) // atl110.dll!AtlAxGetHost
+        64u32 => i32_to_rax(atl_ax_win_init_with_names(mut st, "AtlAxWin110", "AtlAxWinLic110", CS_GLOBALCLASS | CS_DBLCLKS)) // atl110.dll!AtlAxWinInit
+        65u32 => { // atl110.dll!AtlCallTermFunc
+            atl_call_term_func(mut st, a.rcx)
+            0u64
+        }
+        66u32 => i32_to_rax(atl110_get_class_object(mut st, a)) // atl110.dll!AtlComModuleGetClassObject
+        67u32 => i32_to_rax(atl110_reg_class_objects(mut st, a)) // atl110.dll!AtlComModuleRegisterClassObjects
+        68u32 => i32_to_rax(atl110_revoke_class_objects(a.rcx)) // atl110.dll!AtlComModuleRevokeClassObjects
+        69u32 => i32_to_rax(atl110_unregister_server(mut st, a)) // atl110.dll!AtlComModuleUnregisterServer
+        70u32 => atl_com_ptr_assign(mut st, a.rcx, a.rdx) // atl110.dll!AtlComPtrAssign
+        71u32 => atl_com_qi_ptr_assign(mut st, a.rcx, a.rdx, a.r8) // atl110.dll!AtlComQIPtrAssign
+        72u32 => i32_to_rax(atl_create_registrar(mut st, a.rcx)) // atl110.dll!AtlCreateRegistrar
+        73u32 => atl_create_target_dc(mut st, a.rcx, a.rdx) // atl110.dll!AtlCreateTargetDC
+        74u32 => atl_devmode_w2a(a.rcx, a.rdx) // atl110.dll!AtlDevModeW2A
+        75u32 => i32_to_rax(atl_free_marshal_stream(mut st, a.rcx)) // atl110.dll!AtlFreeMarshalStream
+        76u32 => i32_to_rax(atl_get_object_source_interface(mut st, a)) // atl110.dll!AtlGetObjectSourceInterface
+        77u32 => i32_to_rax(atl_get_per_user(st, true, a.rcx)) // atl110.dll!AtlGetPerUserRegistration
+        78u32 => ATL_VER_110.to_u64() // atl110.dll!AtlGetVersion
+        79u32 => { // atl110.dll!AtlHiMetricToPixel
+            atl_himetric_to_pixel(a.rcx, a.rdx)
+            0u64
+        }
+        80u32 => i32_to_rax(atl_persist_bag_load(mut st, ATL_VER_110, a)) // atl110.dll!AtlIPersistPropertyBag_Load
+        81u32 => i32_to_rax(atl_persist_bag_save(mut st, ATL_VER_110, a)) // atl110.dll!AtlIPersistPropertyBag_Save
+        82u32 => i32_to_rax(atl_persist_stream_load(st, ATL_VER_110, a)) // atl110.dll!AtlIPersistStreamInit_Load
+        83u32 => i32_to_rax(atl_persist_stream_save(st, ATL_VER_110, a)) // atl110.dll!AtlIPersistStreamInit_Save
+        84u32 => i32_to_rax(atl_internal_qi(mut st, a)) // atl110.dll!AtlInternalQueryInterface
+        85u32 => i32_to_rax(atl_load_typelib(mut st, a.rcx, a.rdx, a.r8, a.r9)) // atl110.dll!AtlLoadTypeLib
+        86u32 => i32_to_rax(atl_marshal_ptr_in_proc(mut st, a)) // atl110.dll!AtlMarshalPtrInProc
+        87u32 => i32_to_rax(atl_module_add_term_func(mut st, a)) // atl110.dll!AtlModuleAddTermFunc
+        88u32 => { // atl110.dll!AtlPixelToHiMetric
+            atl_pixel_to_himetric(a.rcx, a.rdx)
+            0u64
+        }
+        89u32 => i32_to_rax(atl_register_class_categories(a.rcx, a.rdx, a.i32(2u64))) // atl110.dll!AtlRegisterClassCategoriesHelper
+        90u32 => i32_to_rax(atl_register_typelib(mut st, a.rcx, a.rdx)) // atl110.dll!AtlRegisterTypeLib
+        91u32 => i32_to_rax(atl_set_error_info(mut st, a)) // atl110.dll!AtlSetErrorInfo
+        92u32 => i32_to_rax(atl_set_per_user(mut st, true, low_u8(a.rcx))) // atl110.dll!AtlSetPerUserRegistration
+        93u32 => i32_to_rax(atl_unadvise(mut st, a)) // atl110.dll!AtlUnadvise
+        94u32 => i32_to_rax(atl_unmarshal_ptr(mut st, a)) // atl110.dll!AtlUnmarshalPtr
+        95u32 => i32_to_rax(atl_update_registry_from_resource_d(mut st, a)) // atl110.dll!AtlUpdateRegistryFromResourceD
+        96u32 => i32_to_rax(atl_wait_with_message_loop(mut st, a.rcx)) // atl110.dll!AtlWaitWithMessageLoop
+        97u32 => { // atl110.dll!AtlWinModuleAddCreateWndData
+            atl_win_module_add_create_wnd_data(a.rcx, a.rdx, a.r8)
+            0u64
+        }
+        98u32 => atl_win_module_extract_create_wnd_data(a.rcx) // atl110.dll!AtlWinModuleExtractCreateWndData
+        99u32 => i32_to_rax(atl_win_module_init(a.rcx)) // atl110.dll!AtlWinModuleInit
+        100u32 => atl_win_module_reg_class_ex_a(mut st, a.rcx, a.rdx).to_u64() // atl110.dll!AtlWinModuleRegisterClassExA
+        101u32 => atl_win_module_reg_class_ex_w(mut st, a.rcx, a.rdx).to_u64() // atl110.dll!AtlWinModuleRegisterClassExW
+        102u32 => atl_win_module_reg_wci_a(mut st, a.rcx, a.r8, a.r9).to_u64() // atl110.dll!AtlWinModuleRegisterWndClassInfoA
+        103u32 => atl_win_module_reg_wci_w(mut st, a.rcx, a.r8, a.r9).to_u64() // atl110.dll!AtlWinModuleRegisterWndClassInfoW
+        104u32 => i32_to_rax(atl_win_module_term(mut st, a.rcx, a.rdx)) // atl110.dll!AtlWinModuleTerm
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_atl80(mut st: Win32T3ComAtl1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match id {
+        105u32 => i32_to_rax(atl_advise(mut st, a)) // atl80.dll!AtlAdvise
+        106u32 => i32_to_rax(atl_ax_attach_control(mut st, a.rcx, a.rdx, a.r8)) // atl80.dll!AtlAxAttachControl
+        107u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64)) // atl80.dll!AtlAxCreateControl
+        108u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // atl80.dll!AtlAxCreateControlEx
+        109u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64)) // atl80.dll!AtlAxCreateControlLic
+        110u32 => i32_to_rax(atl_ax_create_control_impl(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // atl80.dll!AtlAxCreateControlLicEx
+        111u32 => atl_ax_create_dialog_a(mut st, a) // atl80.dll!AtlAxCreateDialogA
+        112u32 => atl_ax_create_dialog_w(mut st, a) // atl80.dll!AtlAxCreateDialogW
+        113u32 => i64_to_rax(atl_ax_dialog_box_a(mut st, a)) // atl80.dll!AtlAxDialogBoxA
+        114u32 => i64_to_rax(atl_ax_dialog_box_w(mut st, a)) // atl80.dll!AtlAxDialogBoxW
+        115u32 => i32_to_rax(atl_ax_get_control(mut st, a.rcx, a.rdx)) // atl80.dll!AtlAxGetControl
+        116u32 => i32_to_rax(atl_ax_get_host(mut st, a.rcx, a.rdx)) // atl80.dll!AtlAxGetHost
+        117u32 => i32_to_rax(atl_ax_win_init_with_names(mut st, "AtlAxWin80", "AtlAxWinLic80", CS_GLOBALCLASS | CS_DBLCLKS)) // atl80.dll!AtlAxWinInit
+        118u32 => { // atl80.dll!AtlCallTermFunc
+            atl_call_term_func(mut st, a.rcx)
+            0u64
+        }
+        119u32 => i32_to_rax(atl_inline_get_class_object(mut st, a)) // atl80.dll!AtlComModuleGetClassObject
+        120u32 => i32_to_rax(atl_inline_reg_class_objects(mut st, a)) // atl80.dll!AtlComModuleRegisterClassObjects
+        121u32 => i32_to_rax(atl_inline_change_server(mut st, a, true)) // atl80.dll!AtlComModuleRegisterServer
+        122u32 => i32_to_rax(atl_inline_revoke_class_objects(a.rcx)) // atl80.dll!AtlComModuleRevokeClassObjects
+        123u32 => i32_to_rax(atl_inline_change_server(mut st, a, false)) // atl80.dll!AtlComModuleUnregisterServer
+        124u32 => atl_com_ptr_assign(mut st, a.rcx, a.rdx) // atl80.dll!AtlComPtrAssign
+        125u32 => atl_com_qi_ptr_assign(mut st, a.rcx, a.rdx, a.r8) // atl80.dll!AtlComQIPtrAssign
+        126u32 => i32_to_rax(atl_create_registrar(mut st, a.rcx)) // atl80.dll!AtlCreateRegistrar
+        127u32 => atl_create_target_dc(mut st, a.rcx, a.rdx) // atl80.dll!AtlCreateTargetDC
+        128u32 => atl_devmode_w2a(a.rcx, a.rdx) // atl80.dll!AtlDevModeW2A
+        129u32 => i32_to_rax(atl_free_marshal_stream(mut st, a.rcx)) // atl80.dll!AtlFreeMarshalStream
+        130u32 => i32_to_rax(atl_get_object_source_interface(mut st, a)) // atl80.dll!AtlGetObjectSourceInterface
+        131u32 => ATL_VER_80.to_u64() // atl80.dll!AtlGetVersion
+        132u32 => { // atl80.dll!AtlHiMetricToPixel
+            atl_himetric_to_pixel(a.rcx, a.rdx)
+            0u64
+        }
+        133u32 => i32_to_rax(atl_persist_bag_load(mut st, ATL_VER_30, a)) // atl80.dll!AtlIPersistPropertyBag_Load
+        134u32 => i32_to_rax(atl_persist_bag_save(mut st, ATL_VER_30, a)) // atl80.dll!AtlIPersistPropertyBag_Save
+        135u32 => i32_to_rax(atl_persist_stream_load(st, ATL_VER_30, a)) // atl80.dll!AtlIPersistStreamInit_Load
+        136u32 => i32_to_rax(atl_persist_stream_save(st, ATL_VER_30, a)) // atl80.dll!AtlIPersistStreamInit_Save
+        137u32 => i32_to_rax(atl_internal_qi(mut st, a)) // atl80.dll!AtlInternalQueryInterface
+        138u32 => i32_to_rax(atl_load_typelib(mut st, a.rcx, a.rdx, a.r8, a.r9)) // atl80.dll!AtlLoadTypeLib
+        139u32 => i32_to_rax(atl_marshal_ptr_in_proc(mut st, a)) // atl80.dll!AtlMarshalPtrInProc
+        140u32 => i32_to_rax(atl_module_add_term_func(mut st, a)) // atl80.dll!AtlModuleAddTermFunc
+        141u32 => { // atl80.dll!AtlPixelToHiMetric
+            atl_pixel_to_himetric(a.rcx, a.rdx)
+            0u64
+        }
+        142u32 => i32_to_rax(atl_register_class_categories(a.rcx, a.rdx, a.i32(2u64))) // atl80.dll!AtlRegisterClassCategoriesHelper
+        143u32 => i32_to_rax(atl_register_typelib(mut st, a.rcx, a.rdx)) // atl80.dll!AtlRegisterTypeLib
+        144u32 => i32_to_rax(atl_set_error_info(mut st, a)) // atl80.dll!AtlSetErrorInfo
+        145u32 => i32_to_rax(atl_unregister_typelib(mut st, a.rcx, a.rdx)) // atl80.dll!AtlUnRegisterTypeLib
+        146u32 => i32_to_rax(atl_unadvise(mut st, a)) // atl80.dll!AtlUnadvise
+        147u32 => i32_to_rax(atl_unmarshal_ptr(mut st, a)) // atl80.dll!AtlUnmarshalPtr
+        148u32 => i32_to_rax(atl_update_registry_from_resource_d(mut st, a)) // atl80.dll!AtlUpdateRegistryFromResourceD
+        149u32 => i32_to_rax(atl_wait_with_message_loop(mut st, a.rcx)) // atl80.dll!AtlWaitWithMessageLoop
+        150u32 => { // atl80.dll!AtlWinModuleAddCreateWndData
+            atl_win_module_add_create_wnd_data(a.rcx, a.rdx, a.r8)
+            0u64
+        }
+        151u32 => atl_win_module_extract_create_wnd_data(a.rcx) // atl80.dll!AtlWinModuleExtractCreateWndData
+        152u32 => i32_to_rax(atl_win_module_init(a.rcx)) // atl80.dll!AtlWinModuleInit
+        153u32 => atl_win_module_reg_class_ex_a(mut st, a.rcx, a.rdx).to_u64() // atl80.dll!AtlWinModuleRegisterClassExA
+        154u32 => atl_win_module_reg_class_ex_w(mut st, a.rcx, a.rdx).to_u64() // atl80.dll!AtlWinModuleRegisterClassExW
+        155u32 => atl_win_module_reg_wci_a(mut st, a.rcx, a.r8, a.r9).to_u64() // atl80.dll!AtlWinModuleRegisterWndClassInfoA
+        156u32 => atl_win_module_reg_wci_w(mut st, a.rcx, a.r8, a.r9).to_u64() // atl80.dll!AtlWinModuleRegisterWndClassInfoW
+        157u32 => i32_to_rax(atl_win_module_term(mut st, a.rcx, a.rdx)) // atl80.dll!AtlWinModuleTerm
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_mid(mut st: Win32T3ComAtl1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match id {
+        158u32 => atlthunk_allocate_data(mut st) // atlthunk.dll!AtlThunk_AllocateData
+        159u32 => atlthunk_data_to_code(st, a.rcx) // atlthunk.dll!AtlThunk_DataToCode
+        160u32 => { // atlthunk.dll!AtlThunk_FreeData
+            atlthunk_free_data(mut st, a.rcx)
+            0u64
+        }
+        161u32 => { // atlthunk.dll!AtlThunk_InitData
+            atlthunk_init_data(mut st, a.rcx, a.rdx, a.r8)
+            0u64
+        }
+        162u32 => i32_to_rax(coml2_ord1_open_async(a)) // coml2.dll!#1
+        163u32 => i32_to_rax(coml2_ord2_get_fill_lb(a)) // coml2.dll!#2
+        164u32 => i32_to_rax(coml2_ord3_get_fill_file(a)) // coml2.dll!#3
+        165u32 => coml2_ord4_var_to_prop(a) // coml2.dll!#4
+        166u32 => coml2_ord5_prop_to_var(a).to_u64() // coml2.dll!#5
+        167u32 => u32_to_rax(coml2_ord6_prop_len_as_variant(a)) // coml2.dll!#6
+        168u32 => i32_to_rax(coml2_ord7_open_on_handle(mut st, a)) // coml2.dll!#7
+        169u32 => i32_to_rax(coml2_ord8_pv_change_type(mut st, a)) // coml2.dll!#8
+        170u32 => i32_to_rax(coml2_ord11_df_get_class(mut st, a)) // coml2.dll!#11
+        171u32 => i32_to_rax(coml2_ord12_get_doc_bit(mut st, a.rcx)) // coml2.dll!#12
+        172u32 => i32_to_rax(coml2_dll_get_class_object(a.r8)) // coml2.dll!Coml2DllGetClassObject
+        173u32 => i32_to_rax(coml2_create_ilockbytes_on_hglobal(mut st, a)) // coml2.dll!CreateILockBytesOnHGlobal
+        174u32 => i32_to_rax(coml2_dll_get_class_object(a.r8)) // coml2.dll!DllGetClassObject
+        175u32 => i32_to_rax(coml2_fmtid_to_prop_stg_name(a.rcx, a.rdx)) // coml2.dll!FmtIdToPropStgName
+        176u32 => i32_to_rax(coml2_get_convert_stg(mut st, a.rcx)) // coml2.dll!GetConvertStg
+        177u32 => i32_to_rax(coml2_get_hglobal_from_ilockbytes(st, a)) // coml2.dll!GetHGlobalFromILockBytes
+        178u32 => i32_to_rax(coml2_prop_stg_name_to_fmtid(a.rcx, a.rdx)) // coml2.dll!PropStgNameToFmtId
+        179u32 => i32_to_rax(propvar_clear(mut st, a.rcx)) // coml2.dll!PropVariantClear
+        180u32 => i32_to_rax(propvar_copy(mut st, a.rcx, a.rdx)) // coml2.dll!PropVariantCopy
+        181u32 => i32_to_rax(coml2_read_class_stg(mut st, a.rcx, a.rdx)) // coml2.dll!ReadClassStg
+        182u32 => i32_to_rax(coml2_read_class_stm(mut st, a.rcx, a.rdx)) // coml2.dll!ReadClassStm
+        183u32 => i32_to_rax(coml2_stg_create_docfile(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9)) // coml2.dll!StgCreateDocfile
+        184u32 => i32_to_rax(coml2_stg_create_docfile_on_lb(mut st, a)) // coml2.dll!StgCreateDocfileOnILockBytes
+        185u32 => i32_to_rax(coml2_stg_create_propset_stg(mut st, a)) // coml2.dll!StgCreatePropSetStg
+        186u32 => i32_to_rax(coml2_stg_create_prop_stg(mut st, a)) // coml2.dll!StgCreatePropStg
+        187u32 => i32_to_rax(coml2_stg_create_storage_ex(mut st, a)) // coml2.dll!StgCreateStorageEx
+        188u32 => i32_to_rax(coml2_stg_is_storage_file(a.rcx)) // coml2.dll!StgIsStorageFile
+        189u32 => i32_to_rax(coml2_stg_is_storage_ilockbytes(mut st, a.rcx)) // coml2.dll!StgIsStorageILockBytes
+        190u32 => i32_to_rax(coml2_stg_open_prop_stg(mut st, a)) // coml2.dll!StgOpenPropStg
+        191u32 => i32_to_rax(coml2_stg_open_storage(mut st, a.rcx, a.u32(2u64), a.u32(4u64), a.arg(5u64))) // coml2.dll!StgOpenStorage
+        192u32 => i32_to_rax(coml2_stg_open_storage_ex(mut st, a)) // coml2.dll!StgOpenStorageEx
+        193u32 => i32_to_rax(coml2_stg_open_storage_on_lb(mut st, a.rcx, a.u32(2u64), a.u32(4u64), a.arg(5u64))) // coml2.dll!StgOpenStorageOnILockBytes
+        194u32 => i32_to_rax(coml2_stg_set_times_export(mut st, a)) // coml2.dll!StgSetTimes
+        195u32 => i32_to_rax(coml2_write_class_stg(mut st, a.rcx, a.rdx)) // coml2.dll!WriteClassStg
+        196u32 => i32_to_rax(coml2_write_class_stm(mut st, a.rcx, a.rdx)) // coml2.dll!WriteClassStm
+        197u32 => i32_to_rax(shared_ret_notimpl_out(a, 2u64)) // comsvcs.dll!CoCreateActivity
+        198u32 => i32_to_rax(E_NOTIMPL) // comsvcs.dll!CoEnterServiceDomain
+        199u32 => i32_to_rax(comsvcs_no_context(a.rdx)) // comsvcs.dll!CoGetObjectContext
+        200u32 => 0u64 // comsvcs.dll!CoLeaveServiceDomain
+        201u32 => i32_to_rax(shared_ret_notimpl_out(a, 2u64)) // comsvcs.dll!CoLoadServices
+        202u32 => 0u64 // comsvcs.dll!ComSvcsExceptionFilter
+        203u32 => i32_to_rax(S_OK) // comsvcs.dll!ComSvcsLogError
+        204u32 => i32_to_rax(comsvcs_no_context(a.rdx)) // comsvcs.dll!CosGetCallContext
+        205u32 => i32_to_rax(comsvcs_disp_man_get_context(mut st, a.rcx, a.rdx)) // comsvcs.dll!DispManGetContext
+        206u32 => i32_to_rax(comsvcs_dll_can_unload_now(st)) // comsvcs.dll!DllCanUnloadNow
+        207u32 => i32_to_rax(comsvcs_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // comsvcs.dll!DllGetClassObject
+        208u32 => i32_to_rax(S_OK) // comsvcs.dll!DllRegisterServer
+        209u32 => i32_to_rax(S_OK) // comsvcs.dll!DllUnregisterServer
+        210u32 => i32_to_rax(E_NOTIMPL) // comsvcs.dll!GetMTAThreadPoolMetrics
+        211u32 => i32_to_rax(comsvcs_get_managed_extensions(a.rcx)) // comsvcs.dll!GetManagedExtensions
+        212u32 => i32_to_rax(comsvcs_no_context(a.rcx)) // comsvcs.dll!GetObjectContext
+        213u32 => i32_to_rax(shared_ret_notimpl_out(a, 1u64)) // comsvcs.dll!GetTrkSvrObject
+        214u32 => i32_to_rax(shared_ret_notimpl_out(a, 1u64)) // comsvcs.dll!MTSCreateActivity
+        215u32 => 0u64 // comsvcs.dll!MiniDumpW
+        216u32 => i32_to_rax(E_NOTIMPL) // comsvcs.dll!RecycleSurrogate
+        217u32 => comsvcs_safe_ref(mut st, a.rcx, a.rdx) // comsvcs.dll!SafeRef
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_tail(mut st: Win32T3ComAtl1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match id {
+        218u32 => i32_to_rax(msdaps_dll_can_unload_now(st)) // msdaps.dll!DllCanUnloadNow
+        219u32 => i32_to_rax(msdaps_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // msdaps.dll!DllGetClassObject
+        220u32 => i32_to_rax(S_OK) // msdaps.dll!DllRegisterServer
+        221u32 => i32_to_rax(S_OK) // msdaps.dll!DllUnregisterServer
+        222u32 => i32_to_rax(msdasql_dll_can_unload_now(st)) // msdasql.dll!DllCanUnloadNow
+        223u32 => i32_to_rax(msdasql_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // msdasql.dll!DllGetClassObject
+        224u32 => i32_to_rax(S_OK) // msdasql.dll!DllRegisterServer
+        225u32 => i32_to_rax(S_OK) // msdasql.dll!DllUnregisterServer
+        226u32 => i32_to_rax(oledb_dll_can_unload_now(st)) // oledb32.dll!DllCanUnloadNow
+        227u32 => i32_to_rax(oledb_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // oledb32.dll!DllGetClassObject
+        228u32 => i32_to_rax(S_OK) // oledb32.dll!DllRegisterServer
+        229u32 => i32_to_rax(S_OK) // oledb32.dll!DllUnregisterServer
+        230u32 => i32_to_rax(oleui_add_verb_menu_a(a)) // oledlg.dll!OleUIAddVerbMenuA
+        231u32 => i32_to_rax(oleui_add_verb_menu_w(a)) // oledlg.dll!OleUIAddVerbMenuW
+        232u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIBusyA
+        233u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIBusyW
+        234u32 => i32_to_rax(oleui_can_convert_or_activate_as(a.rcx)) // oledlg.dll!OleUICanConvertOrActivateAs
+        235u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIChangeIconA
+        236u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIChangeIconW
+        237u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIChangeSourceA
+        238u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIChangeSourceW
+        239u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIConvertA
+        240u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIConvertW
+        241u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIEditLinksA
+        242u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIEditLinksW
+        243u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIInsertObjectA
+        244u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIInsertObjectW
+        245u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIObjectPropertiesA
+        246u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIObjectPropertiesW
+        247u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIPasteSpecialA
+        248u32 => u32_to_rax(oleui_dialog_cancel(a.rcx)) // oledlg.dll!OleUIPasteSpecialW
+        249u32 => i32_to_rax(oleui_prompt_user()) // oledlg.dll!OleUIPromptUserA
+        250u32 => i32_to_rax(oleui_prompt_user()) // oledlg.dll!OleUIPromptUserW
+        251u32 => i32_to_rax(oleui_update_links()) // oledlg.dll!OleUIUpdateLinksA
+        252u32 => i32_to_rax(oleui_update_links()) // oledlg.dll!OleUIUpdateLinksW
+        253u32 => 0u64 // olethk32.dll!CSm16ReleaseHandler_Release32
+        254u32 => i32_to_rax(E_NOTIMPL) // olethk32.dll!CallbackProcessing_3216
+        255u32 => i32_to_rax(olethk_hr_16_to_32(a.i32(0u64))) // olethk32.dll!ConvertHr1632Thunk
+        256u32 => i32_to_rax(olethk_hr_32_to_16(a.i32(0u64))) // olethk32.dll!ConvertHr3216Thunk
+        257u32 => i32_to_rax(E_NOTIMPL) // olethk32.dll!ConvertObjDescriptor
+        258u32 => i32_to_rax(E_NOTIMPL) // olethk32.dll!IUnknownObj32
+        259u32 => i32_to_rax(E_NOTIMPL) // olethk32.dll!IntOpInitialize
+        260u32 => i32_to_rax(S_OK) // olethk32.dll!IntOpUninitialize
+        261u32 => i32_to_rax(E_NOTIMPL) // olethk32.dll!InvokeOn32
+        262u32 => i32_to_rax(olethk_add_appcompat_flag(mut st, a.u32(0u64))) // olethk32.dll!ThkAddAppCompatFlag
+        263u32 => i32_to_rax(E_NOTIMPL) // olethk32.dll!ThkMgrInitialize
+        264u32 => i32_to_rax(S_OK) // olethk32.dll!ThkMgrUninitialize
+        265u32 => i32_to_rax(olethk_hr_16_to_32(a.i32(0u64))) // olethk32.dll!TransformHRESULT_1632
+        266u32 => i32_to_rax(olethk_hr_32_to_16(a.i32(0u64))) // olethk32.dll!TransformHRESULT_3216
+        267u32 => i32_to_rax(xole_dtc_get_tx_mgr_a(mut st, a.rcx, a.r8, a.arg(6u64))) // xolehlp.dll!DtcGetTransactionManager
+        268u32 => i32_to_rax(xole_dtc_get_tx_mgr_a(mut st, a.rcx, a.r8, a.arg(6u64))) // xolehlp.dll!DtcGetTransactionManagerC
+        269u32 => i32_to_rax(xole_dtc_get_tx_mgr_a(mut st, a.rcx, a.r8, a.arg(5u64))) // xolehlp.dll!DtcGetTransactionManagerEx
+        270u32 => i32_to_rax(xole_dtc_get_tx_mgr_a(mut st, a.rcx, a.r8, a.arg(5u64))) // xolehlp.dll!DtcGetTransactionManagerExA
+        271u32 => i32_to_rax(xole_dtc_get_tx_mgr_w(mut st, a.rcx, a.r8, a.arg(5u64))) // xolehlp.dll!DtcGetTransactionManagerExW
+        272u32 => 0u64 // xolehlp.dll!GetDtcLocaleResourceHandle
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_acc(mut st: Win32T3ComAtl1State, slot: u32, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let rs = resolve_obj_base(st, a.rcx, OKIND_MSDAPS_ROW_SERVER)
+    if rs != 0u64 {
+        return match slot {
+            COM_ACC_ADD_REF => msdaps_rs_acc_add_ref(mut st, rs, a)
+            COM_ACC_CREATE => msdaps_rs_acc_create(mut st, rs, a)
+            COM_ACC_GET_BINDINGS => msdaps_rs_acc_get_bindings(st, rs, a)
+            COM_ACC_RELEASE => msdaps_rs_acc_release(mut st, rs, a)
+            _ => E_POINTER
+        }
+    }
+    let ms = resolve_obj_base(st, a.rcx, OKIND_MSDASQL_ROWSET)
+    if ms != 0u64 {
+        return match slot {
+            COM_ACC_ADD_REF => msdasql_acc_add_ref(mut st, ms, a)
+            COM_ACC_CREATE => msdasql_acc_create(mut st, ms, a)
+            COM_ACC_GET_BINDINGS => msdasql_acc_get_bindings(st, ms, a)
+            COM_ACC_RELEASE => msdasql_acc_release(mut st, ms, a)
+            _ => E_INVALIDARG
+        }
+    }
+    E_POINTER
+}
+
+priv fn dispatch_com_0(mut st: Win32T3ComAtl1State, slot: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match slot {
+        COM_QI => i32_to_rax(shared_qi(mut st, a))
+        COM_ADD_REF => u32_to_rax(shared_add_ref(mut st, a))
+        COM_RELEASE => u32_to_rax(shared_release(mut st, a))
+        COM_RET_OK => i32_to_rax(S_OK)
+        COM_RET_FALSE => i32_to_rax(S_FALSE)
+        COM_RET_NOTIMPL => i32_to_rax(E_NOTIMPL)
+        COM_RET_STG_INVALIDFN => i32_to_rax(STG_E_INVALIDFUNCTION)
+        COM_RET_NOTIMPL_OUT1 => i32_to_rax(shared_ret_notimpl_out(a, 1u64))
+        COM_RET_NOTIMPL_OUT2 => i32_to_rax(shared_ret_notimpl_out(a, 2u64))
+        COM_RET_NOTIMPL_OUT3 => i32_to_rax(shared_ret_notimpl_out(a, 3u64))
+        COM_RET_NOTIMPL_OUT5 => i32_to_rax(shared_ret_notimpl_out(a, 5u64))
+        COM_RET_NOTIMPL_OUT6 => i32_to_rax(shared_ret_notimpl_out(a, 6u64))
+        COM_RET_ZERO_OUT1_OK => i32_to_rax(shared_ret_zero_out1_ok(a))
+        COM_DISP_GET_TYPE_INFO_COUNT => i32_to_rax(shared_disp_get_tic(a))
+        COM_CF_CREATE_INSTANCE => i32_to_rax(shared_cf_create_instance(mut st, a))
+        COM_CF_LOCK_SERVER => i32_to_rax(shared_cf_lock_server(mut st, a))
+        COM_ATLEI_GET_GUID => i32_to_rax(atl_ei_get_guid(st, a))
+        COM_ATLEI_GET_STR => i32_to_rax(atl_ei_get_source(mut st, a))
+        COM_ATLEI_GET_DESC => i32_to_rax(atl_ei_get_desc(mut st, a))
+        COM_ATLEI_GET_HELP_FILE => i32_to_rax(atl_ei_get_help_file(mut st, a))
+        COM_ATLEI_GET_HELP_CTX => i32_to_rax(atl_ei_get_help_ctx(st, a))
+        COM_REG_ADD_REP => i32_to_rax(atl_reg_add_rep(mut st, a))
+        COM_REG_CLEAR_REP => i32_to_rax(atl_reg_clear_rep(mut st, a))
+        COM_REG_RES_REG_SZ => i32_to_rax(atl_reg_res_reg_sz(st, a))
+        COM_REG_RES_UNREG_SZ => i32_to_rax(atl_reg_res_unreg_sz(st, a))
+        COM_REG_FILE_REG => i32_to_rax(atl_reg_file_reg(mut st, a))
+        COM_REG_FILE_UNREG => i32_to_rax(atl_reg_file_unreg(mut st, a))
+        COM_REG_STR_REG => i32_to_rax(atl_reg_str_reg(st, a))
+        COM_REG_STR_UNREG => i32_to_rax(atl_reg_str_unreg(st, a))
+        COM_REG_RES_REG => i32_to_rax(atl_reg_res_reg(st, a))
+        COM_REG_RES_UNREG => i32_to_rax(atl_reg_res_unreg(st, a))
+        COM_IOCS_GET_CONTAINER => i32_to_rax(atl_iocs_get_container(mut st, a))
+        COM_IOCS_CONT_PARSE => i32_to_rax(atl_iocs_cont_parse(a))
+        COM_IOCS_GET_WINDOW => i32_to_rax(atl_iocs_get_window(st, a))
+        COM_IOCS_GET_WND_CTX => i32_to_rax(atl_iocs_get_wnd_ctx(mut st, a))
+        COM_IOCS_ON_ACTIVATE_EX => i32_to_rax(atl_iocs_on_activate_ex(a))
+        COM_IOCS_ON_DEF_MSG => i32_to_rax(atl_iocs_on_def_msg(a))
+        COM_LB_READ_AT => i32_to_rax(coml2_lb_read_at(mut st, a))
+        COM_LB_WRITE_AT => i32_to_rax(coml2_lb_write_at(mut st, a))
+        COM_LB_FLUSH => i32_to_rax(coml2_lb_flush(st, a))
+        COM_LB_SET_SIZE => i32_to_rax(coml2_lb_set_size(mut st, a))
+        COM_LB_STAT => i32_to_rax(coml2_lb_stat(st, a))
+        COM_HLB_LOCK_UNLOCK => i32_to_rax(if a.rcx == 0u64 { STG_E_INVALIDPOINTER } else { S_OK })
+        COM_STM_READ => i32_to_rax(coml2_stm_read(mut st, a))
+        COM_STM_WRITE => i32_to_rax(coml2_stm_write(mut st, a))
+        COM_STM_SEEK => i32_to_rax(coml2_stm_seek(mut st, a))
+        COM_STM_SET_SIZE => i32_to_rax(coml2_stm_set_size(mut st, a))
+        COM_STM_COPY_TO => i32_to_rax(coml2_stm_copy_to(mut st, a))
+        COM_STM_COMMIT => i32_to_rax(coml2_stm_commit(mut st, a))
+        COM_STM_STAT => i32_to_rax(coml2_stm_stat(mut st, a))
+        COM_STM_CLONE => i32_to_rax(coml2_stm_clone(mut st, a))
+        COM_ESTAT_NEXT => i32_to_rax(coml2_estat_next(mut st, a))
+        COM_ESTAT_SKIP => i32_to_rax(coml2_estat_skip(mut st, a))
+        COM_ESTAT_RESET => i32_to_rax(coml2_estat_reset(mut st, a))
+        COM_ESTAT_CLONE => i32_to_rax(coml2_estat_clone(mut st, a))
+        COM_PSTG_READ_MULT => i32_to_rax(coml2_pstg_read_mult(mut st, a))
+        COM_PSTG_WRITE_MULT => i32_to_rax(coml2_pstg_write_mult(mut st, a))
+        COM_PSTG_DEL_MULT => i32_to_rax(coml2_pstg_del_mult(mut st, a))
+        COM_PSTG_READ_NAMES => i32_to_rax(coml2_pstg_read_names(mut st, a))
+        COM_PSTG_WRITE_NAMES => i32_to_rax(coml2_pstg_write_names(mut st, a))
+        COM_PSTG_DEL_NAMES => i32_to_rax(coml2_pstg_del_names(mut st, a))
+        COM_PSTG_SET_TIMES => i32_to_rax(coml2_pstg_set_times(mut st, a))
+        COM_PSTG_SET_CLASS => i32_to_rax(coml2_pstg_set_class(mut st, a))
+        COM_PSTG_STAT => i32_to_rax(coml2_pstg_stat(st, a))
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_com_1(mut st: Win32T3ComAtl1State, slot: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match slot {
+        COM_PSSTG_CREATE => i32_to_rax(coml2_psstg_create(mut st, a))
+        COM_PSSTG_OPEN => i32_to_rax(coml2_psstg_open(mut st, a))
+        COM_PSSTG_DELETE => i32_to_rax(coml2_psstg_delete(mut st, a))
+        COM_STG_CREATE_STM => i32_to_rax(coml2_stg_create_stm(mut st, a))
+        COM_STG_OPEN_STM => i32_to_rax(coml2_stg_open_stm(mut st, a))
+        COM_STG_CREATE_STG => i32_to_rax(coml2_stg_create_stg(mut st, a))
+        COM_STG_OPEN_STG => i32_to_rax(coml2_stg_open_stg(mut st, a))
+        COM_STG_COPY_TO => i32_to_rax(coml2_stg_copy_to(mut st, a))
+        COM_STG_MOVE_ELEM => i32_to_rax(coml2_stg_move_elem(mut st, a))
+        COM_STG_COMMIT => i32_to_rax(coml2_stg_commit(mut st, a))
+        COM_STG_ENUM => i32_to_rax(coml2_stg_enum(mut st, a))
+        COM_STG_DESTROY_ELEM => i32_to_rax(coml2_stg_destroy_elem(mut st, a))
+        COM_STG_RENAME_ELEM => i32_to_rax(coml2_stg_rename_elem(mut st, a))
+        COM_STG_SET_TIMES => i32_to_rax(coml2_stg_set_times(mut st, a))
+        COM_STG_SET_CLASS => i32_to_rax(coml2_stg_set_class(mut st, a))
+        COM_STG_SET_STATE_BITS => i32_to_rax(coml2_stg_set_state_bits(mut st, a))
+        COM_STG_STAT => i32_to_rax(coml2_stg_stat(mut st, a))
+        COM_HLD_ALLOC => i32_to_rax(comsvcs_holder_alloc(mut st, a))
+        COM_HLD_FREE => i32_to_rax(comsvcs_holder_free(mut st, a))
+        COM_HLD_TRACK => i32_to_rax(comsvcs_holder_track(mut st, a))
+        COM_HLD_UNTRACK => i32_to_rax(comsvcs_holder_untrack(mut st, a))
+        COM_HLD_UNTRACK_S => i32_to_rax(comsvcs_holder_untrack_s(mut st, a))
+        COM_HLD_CLOSE => i32_to_rax(comsvcs_holder_close(mut st, a))
+        COM_HLD_REQ_DESTROY => i32_to_rax(comsvcs_holder_req_destroy(mut st, a))
+        COM_DM_REGISTER => i32_to_rax(comsvcs_dm_register(mut st, a))
+        COM_DM_GET_CTX => i32_to_rax(comsvcs_disp_man_get_context(mut st, a.rdx, a.r8))
+        COM_SP_GET_VAL => i32_to_rax(comsvcs_sp_get_value(mut st, a))
+        COM_SP_PUT_VAL => i32_to_rax(comsvcs_sp_put_value(mut st, a))
+        COM_SG_CREATE_POS => i32_to_rax(comsvcs_sg_create_pos(mut st, a))
+        COM_SG_GET_POS => i32_to_rax(comsvcs_sg_get_pos(mut st, a))
+        COM_SG_CREATE_NAME => i32_to_rax(comsvcs_sg_create_name(mut st, a))
+        COM_SG_GET_NAME => i32_to_rax(comsvcs_sg_get_name(mut st, a))
+        COM_GM_CREATE => i32_to_rax(comsvcs_gm_create(mut st, a))
+        COM_GM_GET => i32_to_rax(comsvcs_gm_get(mut st, a))
+        COM_NM_GET_CLSID => i32_to_rax(comsvcs_nm_get_clsid(a))
+        COM_NM_GET_SIZE_MAX => i32_to_rax(comsvcs_nm_get_size_max(a))
+        COM_NM_BIND => i32_to_rax(comsvcs_nm_bind(mut st, a))
+        COM_NMP_PARSE => i32_to_rax(comsvcs_nmp_parse(mut st, a))
+        COM_PSF_CREATE_PROXY => i32_to_rax(msdaps_psf_create_proxy(a))
+        COM_PSF_CREATE_STUB => i32_to_rax(msdaps_psf_create_stub(a))
+        COM_MAR_GET_UNMARSHAL => i32_to_rax(msdaps_marshal_get_unmarshal(st, a))
+        COM_MAR_GET_SIZE_MAX => i32_to_rax(msdaps_marshal_get_size_max(a))
+        COM_MAR_MARSHAL => i32_to_rax(msdaps_marshal_interface(a))
+        COM_MAR_UNMARSHAL => i32_to_rax(msdaps_unmarshal_interface(a))
+        COM_MAR_RELEASE_DATA => i32_to_rax(msdaps_release_marshal_data(a))
+        COM_RS_SET_INNER => i32_to_rax(msdaps_rs_set_inner(mut st, a))
+        COM_RS_GET_MARSHAL => i32_to_rax(msdaps_rs_get_marshal(mut st, a))
+        COM_RS_NOTIMPL_GET_NEXT => i32_to_rax(msdaps_rs_notimpl_get_next(a))
+        COM_RS_NOTIMPL_GET_AT => i32_to_rax(msdaps_rs_notimpl_get_at(a))
+        COM_RS_NOTIMPL_GET_PROPS => i32_to_rax(msdaps_rs_notimpl_get_props(a))
+        COM_ACC_ADD_REF | COM_ACC_CREATE | COM_ACC_GET_BINDINGS | COM_ACC_RELEASE => {
+            i32_to_rax(dispatch_acc(mut st, slot, a))
+        }
+        COM_ROW_ADD_REF_ROWS => i32_to_rax(msdasql_row_add_ref_rows(mut st, a))
+        COM_ROW_GET_DATA => i32_to_rax(msdasql_row_get_data(st, a))
+        COM_ROW_GET_NEXT_ROWS => i32_to_rax(msdasql_row_get_next_rows(mut st, a))
+        COM_ROW_RELEASE_ROWS => i32_to_rax(msdasql_row_release_rows(mut st, a))
+        COM_ROW_RESTART_POS => i32_to_rax(msdasql_row_restart_pos(mut st, a))
+        COM_COL_GET_INFO => i32_to_rax(msdasql_col_get_info(mut st, a))
+        COM_COL_MAP_IDS => i32_to_rax(msdasql_col_map_ids(a))
+        COM_CMD_EXECUTE => i32_to_rax(msdasql_cmd_execute(mut st, a))
+        COM_CMD_GET_SESSION => i32_to_rax(msdasql_cmd_get_session(mut st, a))
+        COM_CMD_GET_TEXT => i32_to_rax(msdasql_cmd_get_text(mut st, a))
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+priv fn dispatch_com_2(mut st: Win32T3ComAtl1State, slot: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let res: u64 = match slot {
+        COM_CMD_SET_TEXT => i32_to_rax(msdasql_cmd_set_text(mut st, a))
+        COM_SESS_OPEN_ROWSET => i32_to_rax(msdasql_sess_open_rowset(mut st, a))
+        COM_SESS_CREATE_CMD => i32_to_rax(msdasql_sess_create_cmd(mut st, a))
+        COM_PROPS_GET_EMPTY => i32_to_rax(msdasql_props_get_empty(a))
+        COM_SESS_GET_DS => i32_to_rax(msdasql_sess_get_ds(mut st, a))
+        COM_PROV_INIT => i32_to_rax(msdasql_prov_init(mut st, a))
+        COM_PROV_UNINIT => i32_to_rax(msdasql_prov_uninit(mut st, a))
+        COM_PROV_GET_PROP_INFO => i32_to_rax(msdasql_prov_get_prop_info(a))
+        COM_PROV_SET_PROPS => i32_to_rax(msdasql_prov_set_props(mut st, a))
+        COM_PROV_CREATE_SESS => i32_to_rax(msdasql_prov_create_sess(mut st, a))
+        COM_PROV_GET_CLSID => i32_to_rax(msdasql_prov_get_clsid(a))
+        COM_ENUM_GET_SOURCES => i32_to_rax(msdasql_enum_get_sources(mut st, a))
+        COM_DI_GET_DS => i32_to_rax(oledb_di_get_ds(mut st, a))
+        COM_DI_GET_INIT_STR => i32_to_rax(oledb_di_get_init_str(mut st, a))
+        COM_DI_CREATE_INST => i32_to_rax(oledb_di_create_inst(mut st, a))
+        COM_DI_CREATE_INST_EX => i32_to_rax(oledb_di_create_inst_ex(mut st, a))
+        COM_DI_LOAD_STR => i32_to_rax(oledb_di_load_str(mut st, a))
+        COM_DI_WRITE_STR => i32_to_rax(oledb_di_write_str(a))
+        COM_DL_GET_HWND => i32_to_rax(oledb_dl_get_hwnd(st, a))
+        COM_DL_PUT_HWND => i32_to_rax(oledb_dl_put_hwnd(mut st, a))
+        COM_DL_PROMPT_NEW => i32_to_rax(oledb_dl_prompt_new(a))
+        COM_DL_PROMPT_EDIT => i32_to_rax(oledb_dl_prompt_edit(a))
+        COM_DBP_PROMPT_DS => i32_to_rax(oledb_dbp_prompt_ds(a))
+        COM_DBP_PROMPT_FILE => i32_to_rax(oledb_dbp_prompt_file(a))
+        COM_DC_CONVERT => i32_to_rax(oledb_dc_convert(a))
+        COM_DC_CAN_CONVERT => i32_to_rax(oledb_dc_can_convert(a))
+        COM_DC_GET_SIZE => i32_to_rax(oledb_dc_get_size(a))
+        COM_DCI_GET_INFO => i32_to_rax(oledb_dci_get_info(mut st, a))
+        COM_DCI_SET_INFO => i32_to_rax(oledb_dci_set_info(mut st, a))
+        COM_RP_CLEAR => i32_to_rax(oledb_rp_clear(mut st, a))
+        COM_RP_GET_POS => i32_to_rax(oledb_rp_get_pos(st, a))
+        COM_RP_GET_ROWSET => i32_to_rax(oledb_rp_get_rowset(mut st, a))
+        COM_RP_INIT => i32_to_rax(oledb_rp_init(mut st, a))
+        COM_RP_SET_POS => i32_to_rax(oledb_rp_set_pos(mut st, a))
+        COM_ER_ADD => i32_to_rax(oledb_er_add(mut st, a))
+        COM_ER_GET_BASIC => i32_to_rax(oledb_er_get_basic(st, a))
+        COM_ER_GET_CUSTOM => i32_to_rax(oledb_er_get_custom(mut st, a))
+        COM_ER_GET_INFO => i32_to_rax(oledb_er_get_info(mut st, a))
+        COM_ER_GET_PARAMS => i32_to_rax(oledb_er_get_params(st, a))
+        COM_ER_GET_COUNT => i32_to_rax(oledb_er_get_count(st, a))
+        COM_EI_GET_GUID => i32_to_rax(oledb_ei_get_guid(st, a))
+        COM_EI_GET_SOURCE => i32_to_rax(oledb_ei_get_source(mut st, a))
+        COM_EI_GET_DESC => i32_to_rax(oledb_ei_get_desc(mut st, a))
+        COM_EI_GET_HELP_FILE => i32_to_rax(oledb_ei_get_help_file(a))
+        COM_EI_GET_HELP_CTX => i32_to_rax(oledb_ei_get_help_ctx(a))
+        COM_RM_ENLIST => i32_to_rax(xole_rm_enlist(a))
+        COM_RM_GET_DTC => i32_to_rax(xole_rm_get_dtc(mut st, a))
+        COM_TXOPT_SET => i32_to_rax(xole_txopt_set(mut st, a))
+        COM_TXOPT_GET => i32_to_rax(xole_txopt_get(st, a))
+        COM_TX_COMMIT => i32_to_rax(xole_tx_commit(mut st, a))
+        COM_TX_ABORT => i32_to_rax(xole_tx_abort(mut st, a))
+        COM_TX_GET_INFO => i32_to_rax(xole_tx_get_info(st, a))
+        COM_DISP_GET_OPTS => i32_to_rax(xole_disp_get_opts(mut st, a))
+        COM_DISP_BEGIN_TX => i32_to_rax(xole_disp_begin_tx(mut st, a))
+        COM_RMF_CREATE => i32_to_rax(xole_rmf_create(mut st, a))
+        COM_RMF_CREATE_EX => i32_to_rax(xole_rmf_create_ex(mut st, a))
+        COM_WB_GET_SIZE => i32_to_rax(xole_wb_get_size(st, a))
+        COM_WB_GET_WB => i32_to_rax(xole_wb_get_whereabouts(st, a))
+        COM_IMP_IMPORT => i32_to_rax(xole_imp_import(a))
+        _ => { return .None }
+    }
+    .Some(res)
+}
+
+/// Dispatch a primary export dense slot `id` (`0..273`) using the ambient `Win32T3ComAtl1Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3ComAtl1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if st.destroyed { return .None }
+    let idx = id.to_u64()
+    if idx < RANGE_ATL100_END { return dispatch_atl100(mut st, id, a) }
+    if idx < RANGE_ATL110_END { return dispatch_atl110(mut st, id, a) }
+    if idx < RANGE_ATL80_END { return dispatch_atl80(mut st, id, a) }
+    if idx < 218u64 { return dispatch_mid(mut st, id, a) }
+    if idx < EXPORT_COUNT { return dispatch_tail(mut st, id, a) }
+    .None
+}
+
+/// Dispatch a primary export dense slot `id` (`0..273`) with fail-closed `.Unavailable` host.
+pub fn dispatch_by_id(mut st: Win32T3ComAtl1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch any VA in slot `0xAC` (primary export, COM vtable method, ATL
+/// WndProc callback, or W^X-safe `atlthunk.dll` sub-band token) relative to `(base, stride)`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3ComAtl1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if st.destroyed || base == 0u64 || stride == 0u64 { return .None }
+    let prev_base = st.dispatch_base
+    let prev_stride = st.dispatch_stride
+    if st.com_depth == 0u32 && !st.vtables_init {
+        st.dispatch_base = base
+        st.dispatch_stride = stride
+    }
+    let res: Option<u64> = if export_id_from_va(base, stride, va) is .Some(id) {
+        dispatch_by_id_with_host(mut st, id, a)
+    } else if com_slot_from_va(base, stride, va) is .Some(slot) {
+        if slot < 64u32 {
+            dispatch_com_0(mut st, slot, a)
+        } else if slot < 128u32 {
+            dispatch_com_1(mut st, slot, a)
+        } else if slot.to_u64() < COM_METHOD_COUNT {
+            dispatch_com_2(mut st, slot, a)
+        } else {
+            .None
+        }
+    } else if atlthunk_slot_from_va(base, stride, va) is .Some(tk) {
+        .Some(dispatch_atlthunk_slot(mut st, tk, a))
+    } else if checked_add64(base, CB_DISPATCH_OFFSET) == .Some(va) {
+        .Some(i64_to_rax(atl_ax_win_wndproc(mut st, a)))
+    } else if checked_add64(base, CB_DISPATCH_OFFSET + stride) == .Some(va) {
+        .Some(i64_to_rax(atl_iocs_wndproc(mut st, a)))
+    } else {
+        .None
+    }
+    let _ = prev_base
+    let _ = prev_stride
+    res
+}
+
+pub fn dispatch_va_at(
+    mut st: Win32T3ComAtl1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: Win32T3ComAtl1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(mut st: Win32T3ComAtl1State, va: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: Win32T3ComAtl1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+pub fn dispatch_token(mut st: Win32T3ComAtl1State, token: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_va(mut st, token, a)
+}
+
+pub fn dispatch_host_call_with_host(
+    mut st: Win32T3ComAtl1State,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_host_call(
+    mut st: Win32T3ComAtl1State,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_context_with_host(
+    mut st: Win32T3ComAtl1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+pub fn dispatch_context(
+    mut st: Win32T3ComAtl1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3ComAtl1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_name(
+    mut st: Win32T3ComAtl1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
+
+pub fn dispatch_by_ordinal_with_host(
+    mut st: Win32T3ComAtl1State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_ordinal(
+    mut st: Win32T3ComAtl1State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        dispatch_by_ordinal_with_host(mut st, dll, ordinal, a)
+    }
+}

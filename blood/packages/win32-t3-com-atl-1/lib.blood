@@ -1,0 +1,1107 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atl,atl80,atl100,atl110,atlthunk,
+// coml2,comsvcs,msdaps,msdasql,oledb32,oledlg,olethk32,xolehlp}.rs and
+// crates/win32-rt/src/misc/{atl/persist.rs,coml2/retail.rs}.
+// Copyright 1999 Francis Beaudet, 2006 Andrey Turkin, 2009-2010 Huw Davies,
+// 2012 Jacek Caban for CodeWeavers, 2012-2020 Alistair Leslie-Hughes,
+// and the Wine project authors.
+
+/// Public ABI descriptors, `Win64Args`, caller-owned `Win32T3ComAtl1State`
+/// (zero globals, zero new TLS slots, idempotent `.destroy()` /
+/// `destroy_with_host()`), host-first allocators with local `GuestHeap`
+/// fallback, synthetic COM vtable construction, and COM object allocation.
+namespace win32_t3_com_atl_1
+
+// ---------------------------------------------------------------------------
+// Public errors, descriptors, and Win64Args
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub label: str
+    pub ordinal_only: bool
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct from an `InterpStop.HostCall` frame (`[rsp + 0x20]` = 5th arg).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct from a raw callee-entry frame (`[rsp + 0x28]` = 5th arg).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct directly from registers and stack-argument base pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct from `win32_abi_core.Context` (`HostCall` layout).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Internal owned records stored inside `Win32T3ComAtl1State`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ObjHeader {
+    pub kind: u8
+    pub iface_count: u8
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct IfaceEntry {
+    pub base: u64
+    pub kind: u8
+}
+
+// ATL
+@derive(Copy, Eq)
+pub struct AtlErrorInfoData {
+    pub guid: port_bytes.Guid
+    pub source: u64
+    pub description: u64
+    pub help_file: u64
+    pub help_context: u32
+}
+
+pub struct AtlRegistrarData {
+    pub replacements: Vec<(str, str)>
+}
+
+@derive(Copy, Eq, Show)
+pub struct AtlIocsData {
+    pub hwnd: u64
+    pub control: u64
+    pub control_is_ole_object: bool
+    pub orig_wndproc: u64
+}
+
+// atlthunk (W^X-safe RW slot -> internal dispatch token)
+@derive(Copy, Eq, Show)
+pub struct AtlThunkSlot {
+    pub data_va: u64
+    pub proc: u64
+    pub arg: u64
+    pub alive: bool
+}
+
+// coml2
+@derive(Copy, Eq, Show)
+pub struct HGlobalLockBytesData {
+    pub handle: u64
+    pub delete_on_release: bool
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct HandleLockBytesData {
+    pub file_handle: u64
+    pub grf_mode: u32
+}
+
+pub struct StreamEntry {
+    pub name: str
+    pub data: Vec<u8>
+    pub ctime: u64
+    pub mtime: u64
+    pub atime: u64
+}
+
+pub struct NamedSubstorage {
+    pub name: str
+    pub node_id: u64
+}
+
+pub struct StorageNode {
+    pub clsid: port_bytes.Guid
+    pub state_bits: u32
+    pub ctime: u64
+    pub mtime: u64
+    pub atime: u64
+    pub streams: Vec<StreamEntry>
+    pub substorages: Vec<NamedSubstorage>
+}
+
+@derive(Eq, Show)
+pub enum StorageBacking {
+    Memory
+    File(str)
+    LockBytes(u64)
+}
+
+pub struct RootStorageRec {
+    pub refs: u32
+    pub root_node: u64
+    pub backing: StorageBacking
+}
+
+pub struct StorageObjData {
+    pub root_id: u64
+    pub path: Vec<str>
+    pub display_name: str
+    pub grf_mode: u32
+}
+
+pub struct StorageStreamObjData {
+    pub root_id: u64
+    pub storage_path: Vec<str>
+    pub stream_name: str
+    pub pos: u64
+    pub grf_mode: u32
+}
+
+pub struct StatItem {
+    pub name: str
+    pub ty: u32
+    pub cb_size: u64
+    pub mtime: u64
+    pub ctime: u64
+    pub atime: u64
+    pub clsid: port_bytes.Guid
+    pub state_bits: u32
+}
+
+pub struct EnumStatStgData {
+    pub items: Vec<StatItem>
+    pub index: u64
+}
+
+pub struct PropStorageData {
+    pub fmtid: port_bytes.Guid
+    pub clsid: port_bytes.Guid
+    pub grf_flags: u32
+    pub ctime: u64
+    pub mtime: u64
+    pub atime: u64
+    pub props: Map<u32, [u8; 24]>
+    pub names: Map<u32, str>
+}
+
+pub struct PropSetStorageData {
+    pub root_id: u64
+    pub path: Vec<str>
+    pub sets: Map<port_bytes.Guid, u64>
+}
+
+// comsvcs
+@derive(Copy, Eq, Show)
+pub struct PooledResource {
+    pub resid: u64
+    pub in_use: bool
+}
+
+pub struct HolderData {
+    pub driver: u64
+    pub pool: Vec<PooledResource>
+    pub closed: bool
+}
+
+@derive(Copy)
+pub struct SharedPropData {
+    pub value: [u8; 24]
+}
+
+pub struct SharedGroupData {
+    pub by_name: Map<str, u64>
+    pub by_pos: Map<i32, u64>
+}
+
+// msdaps & msdasql
+@derive(Copy, Eq, Show)
+pub struct AccessorRec {
+    pub handle: u64
+    pub flags: u32
+    pub refs: u32
+}
+
+pub struct RowServerData {
+    pub marshal_va: u64
+    pub inner_unk: u64
+    pub next_accessor: u64
+    pub accessors: Vec<AccessorRec>
+}
+
+pub struct RowsetData {
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<Option<str>>>
+    pub cursor: u64
+    pub row_refs: Vec<u32>
+    pub next_accessor: u64
+    pub accessors: Vec<AccessorRec>
+}
+
+pub struct CommandData {
+    pub session_va: u64
+    pub text: str
+    pub dialect: port_bytes.Guid
+}
+
+@derive(Copy, Eq, Show)
+pub struct SessionData {
+    pub provider_va: u64
+    pub hdbc: u64
+    pub connected: bool
+}
+
+pub struct ProviderData {
+    pub initialized: bool
+    pub henv: u64
+    pub dsn: str
+    pub provider_str: str
+    pub user: str
+    pub password: str
+    pub catalog: str
+}
+
+// oledb32
+@derive(Copy, Eq, Show)
+pub struct RowPosData {
+    pub rowset_va: u64
+    pub chapter: u64
+    pub hrow: u64
+    pub pos_flags: u32
+}
+
+@derive(Copy, Eq)
+pub struct StoredErrorRecord {
+    pub hr_error: i32
+    pub dw_minor: u32
+    pub clsid: port_bytes.Guid
+    pub iid: port_bytes.Guid
+    pub dispid: i32
+    pub custom_error_va: u64
+}
+
+pub struct ErrorRecordsData {
+    pub records: Vec<StoredErrorRecord>
+}
+
+// xolehlp
+@derive(Copy, Eq)
+pub struct TxOptionsData {
+    pub ul_timeout: u32
+    pub sz_description: [u8; 40]
+}
+
+@derive(Copy, Eq)
+pub struct TxData {
+    pub uow: [u8; 16]
+    pub iso_level: i32
+    pub iso_flags: u32
+    pub grf_tc_supported: u32
+    pub grf_rm_supported: u32
+    pub grf_tc_retaining: u32
+    pub grf_rm_retaining: u32
+    pub outcome: u8 // 0 = Active, 1 = Committed, 2 = Aborted
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned state struct
+// ---------------------------------------------------------------------------
+
+pub struct Win32T3ComAtl1State {
+    pub heap: win32_rt_base.GuestHeap
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub destroyed: bool
+    pub com_depth: u32
+
+    // Local allocator fallback tracking (when host allocator returns .Unavailable)
+    pub local_cotask: Set<u64>
+    pub local_crt: Set<u64>
+    pub local_bstr: Set<u64>
+    pub local_global_sizes: Map<u64, u64>
+
+    // Synthetic vtables & COM object registry
+    pub vtables: Vec<u64>
+    pub vtables_init: bool
+    pub objs: Map<u64, ObjHeader>
+    pub iface_to_obj: Map<u64, IfaceEntry>
+
+    // ATL per-DLL & shared state
+    pub atl100_per_user: bool
+    pub atl110_per_user: bool
+    pub wm_atl_get_control: u32
+    pub wm_atl_get_host: u32
+    pub atl_err_infos: Map<u64, AtlErrorInfoData>
+    pub atl_registrars: Map<u64, AtlRegistrarData>
+    pub atl_iocs: Map<u64, AtlIocsData>
+
+    // atlthunk state (W^X-safe)
+    pub thunk_slots: Vec<AtlThunkSlot>
+    pub thunk_free: Vec<u32>
+    pub thunk_free_head: u64
+    pub thunk_by_data: Map<u64, u32>
+
+    // coml2 state
+    pub next_root_id: u64
+    pub next_node_id: u64
+    pub cfb_roots: Map<u64, RootStorageRec>
+    pub cfb_nodes: Map<u64, StorageNode>
+    pub hglobal_lbs: Map<u64, HGlobalLockBytesData>
+    pub handle_lbs: Map<u64, HandleLockBytesData>
+    pub stg_objs: Map<u64, StorageObjData>
+    pub stg_streams: Map<u64, StorageStreamObjData>
+    pub enum_statstgs: Map<u64, EnumStatStgData>
+    pub prop_stgs: Map<u64, PropStorageData>
+    pub propset_stgs: Map<u64, PropSetStorageData>
+
+    // comsvcs state
+    pub comsvcs_active: u32
+    pub comsvcs_locks: u32
+    pub comsvcs_next_inst: u64
+    pub comsvcs_next_prop_id: u64
+    pub comsvcs_holders: Map<u64, HolderData>
+    pub comsvcs_props: Map<u64, SharedPropData>
+    pub comsvcs_groups: Map<str, SharedGroupData>
+    pub comsvcs_prop_objs: Map<u64, u64>
+    pub comsvcs_group_objs: Map<u64, str>
+    pub comsvcs_monikers: Map<u64, port_bytes.Guid>
+    pub cf_clsids: Map<u64, port_bytes.Guid>
+
+    // msdaps state
+    pub msdaps_active: u32
+    pub msdaps_locks: u32
+    pub msdaps_marshals: Map<u64, port_bytes.Guid>
+    pub msdaps_servers: Map<u64, RowServerData>
+
+    // msdasql state
+    pub msdasql_active: u32
+    pub msdasql_locks: u32
+    pub msdasql_rowsets: Map<u64, RowsetData>
+    pub msdasql_commands: Map<u64, CommandData>
+    pub msdasql_sessions: Map<u64, SessionData>
+    pub msdasql_providers: Map<u64, ProviderData>
+
+    // oledb32 state
+    pub oledb_active: u32
+    pub oledb_locks: u32
+    pub oledb_dl_hwnds: Map<u64, u64>
+    pub oledb_dc_versions: Map<u64, u32>
+    pub oledb_row_pos: Map<u64, RowPosData>
+    pub oledb_err_recs: Map<u64, ErrorRecordsData>
+
+    // olethk32 state
+    pub olethk_appcompat: u32
+
+    // xolehlp state
+    pub xole_tx_opts: Map<u64, TxOptionsData>
+    pub xole_txs: Map<u64, TxData>
+    pub xole_whereabouts: Map<u64, [u8; 16]>
+}
+
+pub fn Win32T3ComAtl1State.new() -> Win32T3ComAtl1State needs {
+    port_guest_mem.GuestMemSys
+} fails { StateError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    Win32T3ComAtl1State {
+        heap: move heap
+        dispatch_base: DISPATCH_BASE
+        dispatch_stride: DISPATCH_STRIDE
+        destroyed: false
+        com_depth: 0u32
+        local_cotask: Set.new()
+        local_crt: Set.new()
+        local_bstr: Set.new()
+        local_global_sizes: Map.new()
+        vtables: Vec.new()
+        vtables_init: false
+        objs: Map.new()
+        iface_to_obj: Map.new()
+        atl100_per_user: false
+        atl110_per_user: false
+        wm_atl_get_control: 0u32
+        wm_atl_get_host: 0u32
+        atl_err_infos: Map.new()
+        atl_registrars: Map.new()
+        atl_iocs: Map.new()
+        thunk_slots: Vec.new()
+        thunk_free: Vec.new()
+        thunk_free_head: 0u64
+        thunk_by_data: Map.new()
+        next_root_id: 1u64
+        next_node_id: 1u64
+        cfb_roots: Map.new()
+        cfb_nodes: Map.new()
+        hglobal_lbs: Map.new()
+        handle_lbs: Map.new()
+        stg_objs: Map.new()
+        stg_streams: Map.new()
+        enum_statstgs: Map.new()
+        prop_stgs: Map.new()
+        propset_stgs: Map.new()
+        comsvcs_active: 0u32
+        comsvcs_locks: 0u32
+        comsvcs_next_inst: 1u64
+        comsvcs_next_prop_id: 1u64
+        comsvcs_holders: Map.new()
+        comsvcs_props: Map.new()
+        comsvcs_groups: Map.new()
+        comsvcs_prop_objs: Map.new()
+        comsvcs_group_objs: Map.new()
+        comsvcs_monikers: Map.new()
+        cf_clsids: Map.new()
+        msdaps_active: 0u32
+        msdaps_locks: 0u32
+        msdaps_marshals: Map.new()
+        msdaps_servers: Map.new()
+        msdasql_active: 0u32
+        msdasql_locks: 0u32
+        msdasql_rowsets: Map.new()
+        msdasql_commands: Map.new()
+        msdasql_sessions: Map.new()
+        msdasql_providers: Map.new()
+        oledb_active: 0u32
+        oledb_locks: 0u32
+        oledb_dl_hwnds: Map.new()
+        oledb_dc_versions: Map.new()
+        oledb_row_pos: Map.new()
+        oledb_err_recs: Map.new()
+        olethk_appcompat: 0u32
+        xole_tx_opts: Map.new()
+        xole_txs: Map.new()
+        xole_whereabouts: Map.new()
+    }
+}
+
+pub fn new() -> Win32T3ComAtl1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3ComAtl1State.new()?
+}
+
+pub fn Win32T3ComAtl1State.is_destroyed(st: Win32T3ComAtl1State) -> bool {
+    st.destroyed
+}
+
+pub fn data_exports(_st: Win32T3ComAtl1State) -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Idempotent teardown using fail-closed `Win32T3ComAtl1Host.Unavailable`.
+pub fn Win32T3ComAtl1State.destroy(mut st: Win32T3ComAtl1State) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        destroy_with_host(mut st)
+    }
+}
+
+priv fn copy_u64_slice(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+/// Idempotent teardown releasing duplicated file handles, ODBC handles,
+/// all internal state maps, and the owned `GuestHeap`.
+pub fn destroy_with_host(mut st: Win32T3ComAtl1State) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if st.destroyed { return }
+    st.destroyed = true
+    let hlb_keys = copy_u64_slice(st.handle_lbs.keys_view())
+    for k in move hlb_keys {
+        if st.handle_lbs.remove(k) is .Some(d) {
+            if d.file_handle != 0u64 && d.file_handle != INVALID_HANDLE_VAL {
+                let _ = Win32T3ComAtl1Host.close_handle(d.file_handle)
+            }
+        }
+    }
+    let sess_keys = copy_u64_slice(st.msdasql_sessions.keys_view())
+    for k in move sess_keys {
+        if st.msdasql_sessions.remove(k) is .Some(s) {
+            if s.hdbc != 0u64 {
+                if s.connected { let _ = Win32T3ComAtl1Host.odbc_disconnect(s.hdbc) }
+                let _ = Win32T3ComAtl1Host.odbc_free_handle(SQL_HANDLE_DBC, s.hdbc)
+            }
+        }
+    }
+    let prov_keys = copy_u64_slice(st.msdasql_providers.keys_view())
+    for k in move prov_keys {
+        if st.msdasql_providers.remove(k) is .Some(p) {
+            if p.henv != 0u64 {
+                let _ = Win32T3ComAtl1Host.odbc_free_handle(SQL_HANDLE_ENV, p.henv)
+            }
+        }
+    }
+    let lb_keys = copy_u64_slice(st.hglobal_lbs.keys_view())
+    for k in move lb_keys {
+        if st.hglobal_lbs.remove(k) is .Some(d) {
+            if d.delete_on_release && d.handle != 0u64 && !st.local_global_sizes.contains(d.handle) {
+                let _ = Win32T3ComAtl1Host.global_free(d.handle)
+            }
+        }
+    }
+    st.local_cotask.clear()
+    st.local_crt.clear()
+    st.local_bstr.clear()
+    st.local_global_sizes.clear()
+    st.vtables.clear()
+    st.vtables_init = false
+    st.objs.clear()
+    st.iface_to_obj.clear()
+    st.atl_err_infos.clear()
+    st.atl_registrars.clear()
+    st.atl_iocs.clear()
+    st.thunk_slots.clear()
+    st.thunk_free.clear()
+    st.thunk_free_head = 0u64
+    st.thunk_by_data.clear()
+    st.cfb_roots.clear()
+    st.cfb_nodes.clear()
+    st.stg_objs.clear()
+    st.stg_streams.clear()
+    st.enum_statstgs.clear()
+    st.prop_stgs.clear()
+    st.propset_stgs.clear()
+    st.comsvcs_holders.clear()
+    st.comsvcs_props.clear()
+    st.comsvcs_groups.clear()
+    st.comsvcs_prop_objs.clear()
+    st.comsvcs_group_objs.clear()
+    st.comsvcs_monikers.clear()
+    st.cf_clsids.clear()
+    st.msdaps_marshals.clear()
+    st.msdaps_servers.clear()
+    st.msdasql_rowsets.clear()
+    st.msdasql_commands.clear()
+    st.oledb_dl_hwnds.clear()
+    st.oledb_dc_versions.clear()
+    st.oledb_row_pos.clear()
+    st.oledb_err_recs.clear()
+    st.xole_tx_opts.clear()
+    st.xole_txs.clear()
+    st.xole_whereabouts.clear()
+    st.comsvcs_active = 0u32
+    st.comsvcs_locks = 0u32
+    st.msdaps_active = 0u32
+    st.msdaps_locks = 0u32
+    st.msdasql_active = 0u32
+    st.msdasql_locks = 0u32
+    st.oledb_active = 0u32
+    st.oledb_locks = 0u32
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Owned `GuestHeap` & host-first allocator helpers
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(mut st: Win32T3ComAtl1State, n: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let sz = if n == 0u64 { 1u64 } else { n }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try st.heap.alloc(flags, sz)).ok() ?? 0u64
+}
+
+pub fn state_heap_free(mut st: Win32T3ComAtl1State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = (try st.heap.free(va)).is_ok() }
+}
+
+pub fn co_task_alloc(mut st: Win32T3ComAtl1State, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match Win32T3ComAtl1Host.co_task_mem_alloc(bytes) {
+        .Handled(va) => va
+        .Unavailable => {
+            let va = state_heap_alloc(mut st, bytes, false)
+            if va != 0u64 { let _ = st.local_cotask.insert(va) }
+            va
+        }
+    }
+}
+
+pub fn co_task_free(mut st: Win32T3ComAtl1State, va: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if va == 0u64 { return }
+    if st.local_cotask.remove(va) {
+        state_heap_free(mut st, va)
+        return
+    }
+    let _ = Win32T3ComAtl1Host.co_task_mem_free(va)
+}
+
+pub fn crt_alloc(mut st: Win32T3ComAtl1State, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match Win32T3ComAtl1Host.crt_malloc(bytes) {
+        .Handled(va) => va
+        .Unavailable => {
+            let va = state_heap_alloc(mut st, bytes, true)
+            if va != 0u64 { let _ = st.local_crt.insert(va) }
+            va
+        }
+    }
+}
+
+pub fn crt_realloc_mem(mut st: Win32T3ComAtl1State, ptr: u64, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if ptr == 0u64 { return crt_alloc(mut st, bytes) }
+    if st.local_crt.contains(ptr) {
+        let .Ok(np) = (try st.heap.realloc(0u32, ptr, if bytes == 0u64 { 1u64 } else { bytes })) else { return 0u64 }
+        let _ = st.local_crt.remove(ptr)
+        let _ = st.local_crt.insert(np)
+        return np
+    }
+    match Win32T3ComAtl1Host.crt_realloc(ptr, bytes) {
+        .Handled(va) => va
+        .Unavailable => 0u64
+    }
+}
+
+pub fn crt_free_mem(mut st: Win32T3ComAtl1State, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if ptr == 0u64 { return }
+    if st.local_crt.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    let _ = Win32T3ComAtl1Host.crt_free(ptr)
+}
+
+pub fn bstr_alloc(mut st: Win32T3ComAtl1State, wstr_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wstr_va == 0u64 { return 0u64 }
+    match Win32T3ComAtl1Host.sys_alloc_string(wstr_va) {
+        .Handled(va) => va
+        .Unavailable => {
+            let n = (try win32_rt_base.wstr_len_u16(wstr_va, DEFAULT_MAX_STR_LEN)).ok() ?? 0u64
+            bstr_alloc_len(mut st, wstr_va, low_u32(n))
+        }
+    }
+}
+
+pub fn bstr_alloc_len(mut st: Win32T3ComAtl1State, wstr_va: u64, cch: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match Win32T3ComAtl1Host.sys_alloc_string_len(wstr_va, cch) {
+        .Handled(va) => va
+        .Unavailable => {
+            let cb = cch.to_u64() * 2u64
+            let raw = state_heap_alloc(mut st, 4u64 + cb + 2u64, true)
+            if raw == 0u64 { return 0u64 }
+            wr_u32(raw, low_u32(cb))
+            let bstr = raw + 4u64
+            if wstr_va != 0u64 && cb > 0u64 { copy_guest(bstr, wstr_va, cb) }
+            wr_u16(bstr + cb, 0u16)
+            let _ = st.local_bstr.insert(bstr)
+            bstr
+        }
+    }
+}
+
+pub fn bstr_alloc_str(mut st: Win32T3ComAtl1State, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let tmp = state_heap_alloc(mut st, (units.len() + 1u64) * 2u64, false)
+    if tmp == 0u64 { return 0u64 }
+    for i in 0u64..units.len() { wr_u16(tmp + i * 2u64, units[i]) }
+    wr_u16(tmp + units.len() * 2u64, 0u16)
+    let b = bstr_alloc_len(mut st, tmp, low_u32(units.len()))
+    state_heap_free(mut st, tmp)
+    b
+}
+
+pub fn bstr_free(mut st: Win32T3ComAtl1State, bstr_va: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if bstr_va == 0u64 { return }
+    if st.local_bstr.remove(bstr_va) {
+        state_heap_free(mut st, bstr_va - 4u64)
+        return
+    }
+    let _ = Win32T3ComAtl1Host.sys_free_string(bstr_va)
+}
+
+pub fn global_alloc_mem(mut st: Win32T3ComAtl1State, flags: u32, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match Win32T3ComAtl1Host.global_alloc(flags, bytes) {
+        .Handled(h) => h
+        .Unavailable => {
+            let va = state_heap_alloc(mut st, bytes, (flags & GMEM_ZEROINIT) != 0u32)
+            if va != 0u64 { st.local_global_sizes.insert(va, bytes) }
+            va
+        }
+    }
+}
+
+pub fn global_realloc_mem(mut st: Win32T3ComAtl1State, h: u64, bytes: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if st.local_global_sizes.contains(h) {
+        let hflags = if (flags & GMEM_ZEROINIT) != 0u32 { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+        let .Ok(nh) = (try st.heap.realloc(hflags, h, if bytes == 0u64 { 1u64 } else { bytes })) else { return 0u64 }
+        let _ = st.local_global_sizes.remove(h)
+        st.local_global_sizes.insert(nh, bytes)
+        return nh
+    }
+    match Win32T3ComAtl1Host.global_realloc(h, bytes, flags) {
+        .Handled(nh) => nh
+        .Unavailable => 0u64
+    }
+}
+
+pub fn global_free_mem(mut st: Win32T3ComAtl1State, h: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if h == 0u64 { return }
+    if st.local_global_sizes.remove(h).is_some() {
+        state_heap_free(mut st, h)
+        return
+    }
+    let _ = Win32T3ComAtl1Host.global_free(h)
+}
+
+pub fn global_lock_mem(st: Win32T3ComAtl1State, h: u64) -> u64 needs { Win32T3ComAtl1Host } {
+    if st.local_global_sizes.contains(h) { return h }
+    match Win32T3ComAtl1Host.global_lock(h) {
+        .Handled(p) => p
+        .Unavailable => 0u64
+    }
+}
+
+pub fn global_unlock_mem(st: Win32T3ComAtl1State, h: u64) needs { Win32T3ComAtl1Host } {
+    if st.local_global_sizes.contains(h) { return }
+    let _ = Win32T3ComAtl1Host.global_unlock(h)
+}
+
+pub fn global_size_mem(st: Win32T3ComAtl1State, h: u64) -> u64 needs { Win32T3ComAtl1Host } {
+    if st.local_global_sizes.lookup(h) is .Some(sz) { return sz }
+    match Win32T3ComAtl1Host.global_size(h) {
+        .Handled(sz) => sz
+        .Unavailable => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic COM vtable & object allocation
+// ---------------------------------------------------------------------------
+
+pub fn com_token(st: Win32T3ComAtl1State, slot: u32) -> u64 {
+    st.dispatch_base + COM_DISPATCH_OFFSET + slot.to_u64() * st.dispatch_stride
+}
+
+priv fn write_iunk_vtbl(mut st: Win32T3ComAtl1State, extra: [u32]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let va = state_heap_alloc(mut st, (3u64 + extra.len()) * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va, com_token(st, COM_QI))
+    wr_u64(va + 8u64, com_token(st, COM_ADD_REF))
+    wr_u64(va + 16u64, com_token(st, COM_RELEASE))
+    for i in 0u64..extra.len() {
+        wr_u64(va + (3u64 + i) * 8u64, com_token(st, extra[i]))
+    }
+    va
+}
+
+priv fn write_disp_vtbl(mut st: Win32T3ComAtl1State, extra: [u32]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let va = state_heap_alloc(mut st, (7u64 + extra.len()) * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va, com_token(st, COM_QI))
+    wr_u64(va + 8u64, com_token(st, COM_ADD_REF))
+    wr_u64(va + 16u64, com_token(st, COM_RELEASE))
+    wr_u64(va + 24u64, com_token(st, COM_DISP_GET_TYPE_INFO_COUNT))
+    wr_u64(va + 32u64, com_token(st, COM_RET_NOTIMPL_OUT3))
+    wr_u64(va + 40u64, com_token(st, COM_RET_NOTIMPL))
+    wr_u64(va + 48u64, com_token(st, COM_RET_NOTIMPL))
+    for i in 0u64..extra.len() {
+        wr_u64(va + (7u64 + i) * 8u64, com_token(st, extra[i]))
+    }
+    va
+}
+
+pub fn ensure_vtables(mut st: Win32T3ComAtl1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables_init { return true }
+    if st.destroyed { return false }
+    let v: Vec<u64> = Vec.with_capacity(VTBL_COUNT)
+    for _ in 0u64..VTBL_COUNT { v.push(0u64) }
+    v[VTBL_IUNKNOWN] = write_iunk_vtbl(mut st, [])
+    v[VTBL_CF] = write_iunk_vtbl(mut st, [COM_CF_CREATE_INSTANCE, COM_CF_LOCK_SERVER])
+    v[VTBL_ATL_ERROR_INFO] = write_iunk_vtbl(mut st, [
+        COM_ATLEI_GET_GUID, COM_ATLEI_GET_STR, COM_ATLEI_GET_DESC,
+        COM_ATLEI_GET_HELP_FILE, COM_ATLEI_GET_HELP_CTX,
+    ])
+    v[VTBL_ATL_REGISTRAR] = write_iunk_vtbl(mut st, [
+        COM_REG_ADD_REP, COM_REG_CLEAR_REP, COM_REG_RES_REG_SZ, COM_REG_RES_UNREG_SZ,
+        COM_REG_FILE_REG, COM_REG_FILE_UNREG, COM_REG_STR_REG, COM_REG_STR_UNREG,
+        COM_REG_RES_REG, COM_REG_RES_UNREG,
+    ])
+    v[VTBL_IOCS_CS] = write_iunk_vtbl(mut st, [
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL_OUT3, COM_IOCS_GET_CONTAINER,
+        COM_RET_OK, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+    ])
+    v[VTBL_IOCS_CONT] = write_iunk_vtbl(mut st, [
+        COM_IOCS_CONT_PARSE, COM_RET_NOTIMPL_OUT2, COM_RET_OK,
+    ])
+    v[VTBL_IOCS_IPS] = write_iunk_vtbl(mut st, [
+        COM_IOCS_GET_WINDOW, COM_RET_NOTIMPL, COM_RET_OK, COM_RET_OK, COM_RET_OK,
+        COM_IOCS_GET_WND_CTX, COM_RET_NOTIMPL, COM_RET_OK, COM_RET_OK, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_OK, COM_IOCS_ON_ACTIVATE_EX, COM_RET_OK, COM_RET_OK,
+        COM_RET_FALSE, COM_RET_FALSE, COM_RET_NOTIMPL, COM_RET_FALSE, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL_OUT3, COM_RET_NOTIMPL, COM_RET_OK, COM_RET_OK, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_IOCS_ON_DEF_MSG,
+    ])
+    v[VTBL_IOCS_IPF] = write_iunk_vtbl(mut st, [
+        COM_IOCS_GET_WINDOW, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_OK, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_OK, COM_RET_OK, COM_RET_FALSE,
+    ])
+    v[VTBL_IOCS_CTRL] = write_iunk_vtbl(mut st, [
+        COM_RET_OK, COM_RET_OK, COM_RET_NOTIMPL_OUT1, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_OK, COM_RET_NOTIMPL,
+    ])
+    v[VTBL_COML2_HGLOBAL_LB] = write_iunk_vtbl(mut st, [
+        COM_LB_READ_AT, COM_LB_WRITE_AT, COM_LB_FLUSH, COM_LB_SET_SIZE,
+        COM_RET_STG_INVALIDFN, COM_RET_STG_INVALIDFN, COM_LB_STAT,
+    ])
+    v[VTBL_COML2_HANDLE_LB] = write_iunk_vtbl(mut st, [
+        COM_LB_READ_AT, COM_LB_WRITE_AT, COM_LB_FLUSH, COM_LB_SET_SIZE,
+        COM_HLB_LOCK_UNLOCK, COM_HLB_LOCK_UNLOCK, COM_LB_STAT,
+    ])
+    v[VTBL_COML2_STREAM] = write_iunk_vtbl(mut st, [
+        COM_STM_READ, COM_STM_WRITE, COM_STM_SEEK, COM_STM_SET_SIZE, COM_STM_COPY_TO,
+        COM_STM_COMMIT, COM_RET_OK, COM_RET_STG_INVALIDFN, COM_RET_STG_INVALIDFN,
+        COM_STM_STAT, COM_STM_CLONE,
+    ])
+    v[VTBL_COML2_ENUM_STATSTG] = write_iunk_vtbl(mut st, [
+        COM_ESTAT_NEXT, COM_ESTAT_SKIP, COM_ESTAT_RESET, COM_ESTAT_CLONE,
+    ])
+    v[VTBL_COML2_PROP_STG] = write_iunk_vtbl(mut st, [
+        COM_PSTG_READ_MULT, COM_PSTG_WRITE_MULT, COM_PSTG_DEL_MULT,
+        COM_PSTG_READ_NAMES, COM_PSTG_WRITE_NAMES, COM_PSTG_DEL_NAMES,
+        COM_RET_OK, COM_RET_OK, COM_RET_NOTIMPL_OUT1,
+        COM_PSTG_SET_TIMES, COM_PSTG_SET_CLASS, COM_PSTG_STAT,
+    ])
+    v[VTBL_COML2_PROPSET_STG] = write_iunk_vtbl(mut st, [
+        COM_PSSTG_CREATE, COM_PSSTG_OPEN, COM_PSSTG_DELETE, COM_RET_NOTIMPL_OUT1,
+    ])
+    v[VTBL_COML2_STORAGE] = write_iunk_vtbl(mut st, [
+        COM_STG_CREATE_STM, COM_STG_OPEN_STM, COM_STG_CREATE_STG, COM_STG_OPEN_STG,
+        COM_STG_COPY_TO, COM_STG_MOVE_ELEM, COM_STG_COMMIT, COM_RET_OK,
+        COM_STG_ENUM, COM_STG_DESTROY_ELEM, COM_STG_RENAME_ELEM,
+        COM_STG_SET_TIMES, COM_STG_SET_CLASS, COM_STG_SET_STATE_BITS, COM_STG_STAT,
+    ])
+    v[VTBL_COMSVCS_HOLDER] = write_iunk_vtbl(mut st, [
+        COM_HLD_ALLOC, COM_HLD_FREE, COM_HLD_TRACK, COM_HLD_TRACK,
+        COM_HLD_UNTRACK, COM_HLD_UNTRACK_S, COM_HLD_CLOSE, COM_HLD_REQ_DESTROY,
+    ])
+    v[VTBL_COMSVCS_DISP_MGR] = write_iunk_vtbl(mut st, [COM_DM_REGISTER, COM_DM_GET_CTX])
+    v[VTBL_COMSVCS_SHARED_PROP] = write_disp_vtbl(mut st, [COM_SP_GET_VAL, COM_SP_PUT_VAL])
+    v[VTBL_COMSVCS_SHARED_GROUP] = write_disp_vtbl(mut st, [
+        COM_SG_CREATE_POS, COM_SG_GET_POS, COM_SG_CREATE_NAME, COM_SG_GET_NAME,
+    ])
+    v[VTBL_COMSVCS_GROUP_MGR] = write_disp_vtbl(mut st, [
+        COM_GM_CREATE, COM_GM_GET, COM_RET_NOTIMPL_OUT1,
+    ])
+    v[VTBL_COMSVCS_NEW_MONIKER] = write_iunk_vtbl(mut st, [
+        COM_NM_GET_CLSID, COM_RET_FALSE, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_NM_GET_SIZE_MAX, COM_NM_BIND,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+    ])
+    v[VTBL_COMSVCS_NEW_MONIKER_PARSER] = write_iunk_vtbl(mut st, [COM_NMP_PARSE])
+    v[VTBL_MSDAPS_PSF] = write_iunk_vtbl(mut st, [COM_PSF_CREATE_PROXY, COM_PSF_CREATE_STUB])
+    v[VTBL_MSDAPS_MARSHAL] = write_iunk_vtbl(mut st, [
+        COM_MAR_GET_UNMARSHAL, COM_MAR_GET_SIZE_MAX, COM_MAR_MARSHAL,
+        COM_MAR_UNMARSHAL, COM_MAR_RELEASE_DATA, COM_RET_OK,
+    ])
+    v[VTBL_MSDAPS_ROW_SERVER] = write_iunk_vtbl(mut st, [
+        COM_RS_SET_INNER, COM_RS_GET_MARSHAL, COM_RET_NOTIMPL, COM_RET_NOTIMPL_OUT2,
+        COM_RET_NOTIMPL_OUT6, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RS_NOTIMPL_GET_NEXT, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RS_NOTIMPL_GET_AT, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RS_NOTIMPL_GET_PROPS,
+        COM_RET_NOTIMPL_OUT3, COM_RET_NOTIMPL_OUT2,
+        COM_ACC_ADD_REF, COM_ACC_CREATE, COM_ACC_GET_BINDINGS, COM_ACC_RELEASE,
+    ])
+    v[VTBL_MSDASQL_ROWSET] = write_iunk_vtbl(mut st, [
+        COM_ROW_ADD_REF_ROWS, COM_ROW_GET_DATA, COM_ROW_GET_NEXT_ROWS,
+        COM_ROW_RELEASE_ROWS, COM_ROW_RESTART_POS,
+    ])
+    v[VTBL_MSDASQL_COLINFO] = write_iunk_vtbl(mut st, [COM_COL_GET_INFO, COM_COL_MAP_IDS])
+    v[VTBL_MSDASQL_ACCESSOR] = write_iunk_vtbl(mut st, [
+        COM_ACC_ADD_REF, COM_ACC_CREATE, COM_ACC_GET_BINDINGS, COM_ACC_RELEASE,
+    ])
+    v[VTBL_MSDASQL_COMMAND] = write_iunk_vtbl(mut st, [
+        COM_RET_OK, COM_CMD_EXECUTE, COM_CMD_GET_SESSION, COM_CMD_GET_TEXT, COM_CMD_SET_TEXT,
+    ])
+    v[VTBL_MSDASQL_OPEN_ROWSET] = write_iunk_vtbl(mut st, [COM_SESS_OPEN_ROWSET])
+    v[VTBL_MSDASQL_CREATE_CMD] = write_iunk_vtbl(mut st, [COM_SESS_CREATE_CMD])
+    v[VTBL_MSDASQL_SESS_PROPS] = write_iunk_vtbl(mut st, [COM_PROPS_GET_EMPTY, COM_RET_OK])
+    v[VTBL_MSDASQL_GET_DS] = write_iunk_vtbl(mut st, [COM_SESS_GET_DS])
+    v[VTBL_MSDASQL_DBINIT] = write_iunk_vtbl(mut st, [COM_PROV_INIT, COM_PROV_UNINIT])
+    v[VTBL_MSDASQL_DBPROPS] = write_iunk_vtbl(mut st, [
+        COM_PROPS_GET_EMPTY, COM_PROV_GET_PROP_INFO, COM_PROV_SET_PROPS,
+    ])
+    v[VTBL_MSDASQL_DBSESS] = write_iunk_vtbl(mut st, [COM_PROV_CREATE_SESS])
+    v[VTBL_MSDASQL_PERSIST] = write_iunk_vtbl(mut st, [COM_PROV_GET_CLSID])
+    v[VTBL_MSDASQL_ENUM] = write_iunk_vtbl(mut st, [COM_ENUM_GET_SOURCES])
+    let di_va = write_iunk_vtbl(mut st, [
+        COM_DI_GET_DS, COM_DI_GET_INIT_STR, COM_DI_CREATE_INST, COM_DI_CREATE_INST_EX,
+        COM_DI_LOAD_STR, COM_DI_WRITE_STR, COM_RET_NOTIMPL,
+    ])
+    if di_va != 0u64 { wr_u64(di_va + 72u64, 0u64) }
+    v[VTBL_OLEDB_DATA_INIT] = di_va
+    v[VTBL_OLEDB_DSLOCATOR] = write_disp_vtbl(mut st, [
+        COM_DL_GET_HWND, COM_DL_PUT_HWND, COM_DL_PROMPT_NEW, COM_DL_PROMPT_EDIT,
+    ])
+    v[VTBL_OLEDB_DBPROMPT] = write_iunk_vtbl(mut st, [COM_DBP_PROMPT_DS, COM_DBP_PROMPT_FILE])
+    v[VTBL_OLEDB_DATA_CONVERT] = write_iunk_vtbl(mut st, [
+        COM_DC_CONVERT, COM_DC_CAN_CONVERT, COM_DC_GET_SIZE,
+    ])
+    v[VTBL_OLEDB_DC_INFO] = write_iunk_vtbl(mut st, [COM_DCI_GET_INFO, COM_DCI_SET_INFO])
+    v[VTBL_OLEDB_ROW_POS] = write_iunk_vtbl(mut st, [
+        COM_RP_CLEAR, COM_RP_GET_POS, COM_RP_GET_ROWSET, COM_RP_INIT, COM_RP_SET_POS,
+    ])
+    v[VTBL_OLEDB_ERR_RECORDS] = write_iunk_vtbl(mut st, [
+        COM_ER_ADD, COM_ER_GET_BASIC, COM_ER_GET_CUSTOM, COM_ER_GET_INFO,
+        COM_ER_GET_PARAMS, COM_ER_GET_COUNT,
+    ])
+    v[VTBL_OLEDB_ERR_INFO] = write_iunk_vtbl(mut st, [
+        COM_EI_GET_GUID, COM_EI_GET_SOURCE, COM_EI_GET_DESC,
+        COM_EI_GET_HELP_FILE, COM_EI_GET_HELP_CTX,
+    ])
+    v[VTBL_XOLEHLP_RM] = write_iunk_vtbl(mut st, [
+        COM_RM_ENLIST, COM_RET_NOTIMPL, COM_RET_OK, COM_RM_GET_DTC,
+    ])
+    v[VTBL_XOLEHLP_TX_OPTS] = write_iunk_vtbl(mut st, [COM_TXOPT_SET, COM_TXOPT_GET])
+    v[VTBL_XOLEHLP_TX] = write_iunk_vtbl(mut st, [COM_TX_COMMIT, COM_TX_ABORT, COM_TX_GET_INFO])
+    v[VTBL_XOLEHLP_DISP] = write_iunk_vtbl(mut st, [COM_DISP_GET_OPTS, COM_DISP_BEGIN_TX])
+    v[VTBL_XOLEHLP_RMF] = write_iunk_vtbl(mut st, [COM_RMF_CREATE, COM_RMF_CREATE_EX])
+    v[VTBL_XOLEHLP_WB] = write_iunk_vtbl(mut st, [COM_WB_GET_SIZE, COM_WB_GET_WB])
+    v[VTBL_XOLEHLP_IMP] = write_iunk_vtbl(mut st, [COM_IMP_IMPORT])
+    for i in 0u64..VTBL_COUNT {
+        if v[i] == 0u64 { return false }
+    }
+    st.vtables = move v
+    st.vtables_init = true
+    true
+}
+
+pub fn alloc_obj(mut st: Win32T3ComAtl1State, kind: u8, vt_ids: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let n = vt_ids.len()
+    let base = state_heap_alloc(mut st, n * 8u64, true)
+    if base == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        wr_u64(base + i * 8u64, st.vtables[vt_ids[i]])
+        st.iface_to_obj.insert(base + i * 8u64, IfaceEntry { base, kind })
+    }
+    st.objs.insert(base, ObjHeader { kind, iface_count: low_u8(n), refs: 1u32 })
+    bump_dll_active(mut st, kind, true)
+    base
+}
+
+pub fn resolve_obj_base(st: Win32T3ComAtl1State, iface: u64, expected_kind: u8) -> u64 {
+    if iface == 0u64 { return 0u64 }
+    let .Some(e) = st.iface_to_obj.lookup(iface) else { return 0u64 }
+    if e.kind == expected_kind { e.base } else { 0u64 }
+}
+
+pub fn add_ref_obj(mut st: Win32T3ComAtl1State, base: u64) -> u32 {
+    let .Some(hdr) = st.objs.lookup(base) else { return 0u32 }
+    let next = sat_add_u32(hdr.refs, 1u32)
+    st.objs.insert(base, ObjHeader { kind: hdr.kind, iface_count: hdr.iface_count, refs: next })
+    next
+}

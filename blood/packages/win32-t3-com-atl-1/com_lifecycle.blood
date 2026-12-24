@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atl,coml2,comsvcs,msdaps,msdasql,
+// oledb32,xolehlp}.rs (shared IUnknown / IClassFactory lifecycle dispatch).
+// Copyright 1999 Francis Beaudet, 2009-2010 Huw Davies, 2012 Jacek Caban for
+// CodeWeavers, 2012-2020 Alistair Leslie-Hughes, and the Wine project authors.
+
+/// Shared COM `IUnknown` (`QueryInterface`, `AddRef`, `Release`),
+/// `IClassFactory` (`CreateInstance`, `LockServer`), DLL active-object
+/// accounting, teardown cleanup per `OKIND_*`, and trivial COM method handlers.
+namespace win32_t3_com_atl_1
+
+pub fn bump_dll_active(mut st: Win32T3ComAtl1State, kind: u8, inc: bool) {
+    if kind >= OKIND_COMSVCS_HOLDER && kind <= OKIND_COMSVCS_CF {
+        st.comsvcs_active = if inc { sat_add_u32(st.comsvcs_active, 1u32) } else { sat_sub_u32(st.comsvcs_active, 1u32) }
+    } else if kind >= OKIND_MSDAPS_PSF && kind <= OKIND_MSDAPS_CF {
+        st.msdaps_active = if inc { sat_add_u32(st.msdaps_active, 1u32) } else { sat_sub_u32(st.msdaps_active, 1u32) }
+    } else if kind >= OKIND_MSDASQL_ROWSET && kind <= OKIND_MSDASQL_CF {
+        st.msdasql_active = if inc { sat_add_u32(st.msdasql_active, 1u32) } else { sat_sub_u32(st.msdasql_active, 1u32) }
+    } else if kind >= OKIND_OLEDB_DATA_INIT && kind <= OKIND_OLEDB_CF {
+        st.oledb_active = if inc { sat_add_u32(st.oledb_active, 1u32) } else { sat_sub_u32(st.oledb_active, 1u32) }
+    }
+}
+
+priv fn qi_match_offset(kind: u8, iid: port_bytes.Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN { return .Some(0u64) }
+    match kind {
+        OKIND_ATL_ERROR_INFO => if iid == IID_IERRORINFO { .Some(0u64) } else { .None }
+        OKIND_ATL_REGISTRAR => if iid == IID_IREGISTRAR || iid == IID_IREGISTRARBASE { .Some(0u64) } else { .None }
+        OKIND_ATL_IOCS => {
+            if iid == IID_IOLECLIENTSITE { .Some(0u64) }
+            else if iid == IID_IOLECONTAINER { .Some(8u64) }
+            else if iid == IID_IOLEWINDOW || iid == IID_IOLEINPLACESITE || iid == IID_IOLEINPLACESITEEX || iid == IID_IOLEINPLACESITEWINDOWLESS { .Some(16u64) }
+            else if iid == IID_IOLEINPLACEUIWINDOW || iid == IID_IOLEINPLACEFRAME { .Some(24u64) }
+            else if iid == IID_IOLECONTROLSITE { .Some(32u64) }
+            else { .None }
+        }
+        OKIND_COML2_HGLOBAL_LB | OKIND_COML2_HANDLE_LB => if iid == IID_ILOCKBYTES { .Some(0u64) } else { .None }
+        OKIND_COML2_STREAM => if iid == IID_ISEQUENTIALSTREAM || iid == IID_ISTREAM { .Some(0u64) } else { .None }
+        OKIND_COML2_ENUM_STATSTG => if iid == IID_IENUMSTATSTG { .Some(0u64) } else { .None }
+        OKIND_COML2_PROP_STG => if iid == IID_IPROPERTYSTORAGE { .Some(0u64) } else { .None }
+        OKIND_COML2_PROPSET_STG => if iid == IID_IPROPERTYSETSTORAGE { .Some(0u64) } else { .None }
+        OKIND_COML2_STORAGE => if iid == IID_ISTORAGE { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_HOLDER => if iid == IID_IHOLDER { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_DISP_MGR => if iid == IID_IDISPENSERMANAGER { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_SHARED_PROP => if iid == IID_IDISPATCH || iid == IID_ISHAREDPROPERTY { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_SHARED_GROUP => if iid == IID_IDISPATCH || iid == IID_ISHAREDPROPERTYGROUP { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_GROUP_MGR => if iid == IID_IDISPATCH || iid == IID_ISHAREDPROPERTYGROUPMANAGER { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_NEW_MONIKER => if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM || iid == IID_IMONIKER { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_NEW_MONIKER_PARSER => if iid == IID_IPARSEDISPLAYNAME { .Some(0u64) } else { .None }
+        OKIND_COMSVCS_CF | OKIND_MSDAPS_CF | OKIND_MSDASQL_CF | OKIND_OLEDB_CF => if iid == IID_ICLASSFACTORY { .Some(0u64) } else { .None }
+        OKIND_MSDAPS_PSF => if iid == IID_IPSFACTORYBUFFER { .Some(0u64) } else { .None }
+        OKIND_MSDAPS_MARSHAL => if iid == IID_IMARSHAL { .Some(0u64) } else { .None }
+        OKIND_MSDAPS_ROW_SERVER => if iid == IID_IWINEROWSERVER { .Some(0u64) } else { .None }
+        OKIND_MSDASQL_ROWSET => {
+            if iid == IID_IROWSET { .Some(0u64) }
+            else if iid == IID_ICOLUMNSINFO { .Some(8u64) }
+            else if iid == IID_IACCESSOR { .Some(16u64) }
+            else { .None }
+        }
+        OKIND_MSDASQL_COMMAND => if iid == IID_ICOMMAND || iid == IID_ICOMMANDTEXT { .Some(0u64) } else { .None }
+        OKIND_MSDASQL_SESSION => {
+            if iid == IID_IOPENROWSET { .Some(8u64) }
+            else if iid == IID_IDBCREATECOMMAND { .Some(16u64) }
+            else if iid == IID_ISESSIONPROPERTIES { .Some(24u64) }
+            else if iid == IID_IGETDATASOURCE { .Some(32u64) }
+            else { .None }
+        }
+        OKIND_MSDASQL_PROVIDER => {
+            if iid == CLSID_MSDASQL { .Some(0u64) }
+            else if iid == IID_IDBINITIALIZE { .Some(8u64) }
+            else if iid == IID_IDBPROPERTIES { .Some(16u64) }
+            else if iid == IID_IDBCREATESESSION { .Some(24u64) }
+            else if iid == IID_IPERSIST { .Some(32u64) }
+            else { .None }
+        }
+        OKIND_MSDASQL_ENUM => if iid == IID_ISOURCESROWSET { .Some(0u64) } else { .None }
+        OKIND_OLEDB_DATA_INIT => if iid == IID_IDATAINITIALIZE { .Some(0u64) } else { .None }
+        OKIND_OLEDB_DATALINKS => {
+            if iid == IID_IDISPATCH || iid == IID_IDATASOURCELOCATOR { .Some(0u64) }
+            else if iid == IID_IDBPROMPTINITIALIZE { .Some(8u64) }
+            else { .None }
+        }
+        OKIND_OLEDB_DATA_CONVERT => {
+            if iid == IID_IDATACONVERT { .Some(0u64) }
+            else if iid == IID_IDCINFO { .Some(8u64) }
+            else { .None }
+        }
+        OKIND_OLEDB_ROW_POS => if iid == IID_IROWPOSITION { .Some(0u64) } else { .None }
+        OKIND_OLEDB_ERR_RECORDS => {
+            if iid == IID_IERRORRECORDS { .Some(0u64) }
+            else if iid == IID_IERRORINFO { .Some(8u64) }
+            else { .None }
+        }
+        OKIND_XOLEHLP_RM => if iid == IID_IRESOURCEMANAGER { .Some(0u64) } else { .None }
+        OKIND_XOLEHLP_TX_OPTS => if iid == IID_ITRANSACTIONOPTIONS { .Some(0u64) } else { .None }
+        OKIND_XOLEHLP_TX => if iid == IID_ITRANSACTION { .Some(0u64) } else { .None }
+        OKIND_XOLEHLP_TX_MGR => {
+            if iid == IID_ITRANSACTIONDISPENSER { .Some(0u64) }
+            else if iid == IID_IRESOURCEMANAGERFACTORY || iid == IID_IRESOURCEMANAGERFACTORY2 { .Some(8u64) }
+            else if iid == IID_ITRANSACTIONIMPORTWHEREABOUTS { .Some(16u64) }
+            else if iid == IID_ITRANSACTIONIMPORT { .Some(24u64) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn qi_obj_guid(
+    mut st: Win32T3ComAtl1State,
+    base: u64,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(hdr) = st.objs.lookup(base) else { return E_INVALIDARG }
+    if qi_match_offset(hdr.kind, iid) is .Some(off) {
+        let _ = add_ref_obj(mut st, base)
+        wr_u64(ppv, base + off)
+        return S_OK
+    }
+    // Tear-off QI cases matching Rust exactly:
+    if hdr.kind == OKIND_COML2_STORAGE && iid == IID_IPROPERTYSETSTORAGE {
+        if st.stg_objs.get_view(base) is .Some(so) {
+            let rid = so.root_id
+            let path = cfb_clone_str_vec(so.path.view_of())
+            let pss = coml2_create_propset_stg_obj(mut st, rid, move path)
+            if pss == 0u64 { return E_OUTOFMEMORY }
+            wr_u64(ppv, pss)
+            return S_OK
+        }
+    }
+    if hdr.kind == OKIND_COMSVCS_CF && iid == IID_IPARSEDISPLAYNAME {
+        if st.cf_clsids.lookup(base) == .Some(CLSID_NEWMONIKER) {
+            let p = alloc_obj(mut st, OKIND_COMSVCS_NEW_MONIKER_PARSER, [VTBL_COMSVCS_NEW_MONIKER_PARSER])
+            if p == 0u64 { return E_OUTOFMEMORY }
+            wr_u64(ppv, p)
+            return S_OK
+        }
+    }
+    if hdr.kind == OKIND_OLEDB_DATALINKS && iid == IID_IDATAINITIALIZE {
+        let di = alloc_obj(mut st, OKIND_OLEDB_DATA_INIT, [VTBL_OLEDB_DATA_INIT])
+        if di == 0u64 { return E_OUTOFMEMORY }
+        wr_u64(ppv, di)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+pub fn shared_qi(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let ppv = a.r8
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return E_INVALIDARG }
+    let .Some(iid) = rd_guid(a.rdx) else { return E_POINTER }
+    qi_obj_guid(mut st, ent.base, iid, ppv)
+}
+
+pub fn shared_add_ref(mut st: Win32T3ComAtl1State, a: Win64Args) -> u32 {
+    let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return 0u32 }
+    add_ref_obj(mut st, ent.base)
+}
+
+priv fn destroy_obj_by_kind(mut st: Win32T3ComAtl1State, base: u64, kind: u8) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match kind {
+        OKIND_ATL_ERROR_INFO => {
+            if st.atl_err_infos.remove(base) is .Some(d) {
+                bstr_free(mut st, d.source)
+                bstr_free(mut st, d.description)
+                bstr_free(mut st, d.help_file)
+            }
+        }
+        OKIND_ATL_REGISTRAR => { let _ = st.atl_registrars.remove(base) }
+        OKIND_ATL_IOCS => {
+            iocs_detach_object(mut st, base)
+            let _ = st.atl_iocs.remove(base)
+        }
+        OKIND_COML2_HGLOBAL_LB => {
+            if st.hglobal_lbs.remove(base) is .Some(d) {
+                if d.delete_on_release && d.handle != 0u64 { global_free_mem(mut st, d.handle) }
+            }
+        }
+        OKIND_COML2_HANDLE_LB => {
+            if st.handle_lbs.remove(base) is .Some(d) {
+                if d.file_handle != 0u64 && d.file_handle != INVALID_HANDLE_VAL {
+                    let _ = Win32T3ComAtl1Host.close_handle(d.file_handle)
+                }
+            }
+        }
+        OKIND_COML2_STREAM => {
+            if st.stg_streams.remove(base) is .Some(d) { cfb_release_root(mut st, d.root_id) }
+        }
+        OKIND_COML2_ENUM_STATSTG => { let _ = st.enum_statstgs.remove(base) }
+        OKIND_COML2_PROP_STG => {
+            if st.prop_stgs.remove(base) is .Some(pd) {
+                let tmp = state_heap_alloc(mut st, 24u64, false)
+                if tmp != 0u64 {
+                    let ks = pd.props.keys_view()
+                    let vals: Vec<[u8; 24]> = Vec.with_capacity(ks.len())
+                    for i in 0u64..ks.len() {
+                        if pd.props.lookup(ks[i]) is .Some(v) { vals.push(v) }
+                    }
+                    for i in 0u64..vals.len() {
+                        wr_bytes(tmp, vals[i])
+                        let _ = propvar_clear(mut st, tmp)
+                    }
+                    state_heap_free(mut st, tmp)
+                }
+            }
+        }
+        OKIND_COML2_PROPSET_STG => {
+            if st.propset_stgs.remove(base) is .Some(psd) {
+                let ks = psd.sets.keys_view()
+                let ptrs: Vec<u64> = Vec.with_capacity(ks.len())
+                for i in 0u64..ks.len() {
+                    if psd.sets.lookup(ks[i]) is .Some(p) { ptrs.push(p) }
+                }
+                for i in 0u64..ptrs.len() { let _ = release_obj_by_base(mut st, ptrs[i]) }
+                cfb_release_root(mut st, psd.root_id)
+            }
+        }
+        OKIND_COML2_STORAGE => {
+            if st.stg_objs.remove(base) is .Some(d) { cfb_release_root(mut st, d.root_id) }
+        }
+        OKIND_COMSVCS_HOLDER => {
+            if st.comsvcs_holders.remove(base) is .Some(d) {
+                if d.driver != 0u64 { let _ = com_release(mut st, d.driver) }
+            }
+        }
+        OKIND_COMSVCS_SHARED_PROP => { let _ = st.comsvcs_prop_objs.remove(base) }
+        OKIND_COMSVCS_SHARED_GROUP => { let _ = st.comsvcs_group_objs.remove(base) }
+        OKIND_COMSVCS_NEW_MONIKER => { let _ = st.comsvcs_monikers.remove(base) }
+        OKIND_COMSVCS_CF | OKIND_MSDAPS_CF | OKIND_MSDASQL_CF | OKIND_OLEDB_CF => {
+            let _ = st.cf_clsids.remove(base)
+        }
+        OKIND_MSDAPS_MARSHAL => { let _ = st.msdaps_marshals.remove(base) }
+        OKIND_MSDAPS_ROW_SERVER => {
+            if st.msdaps_servers.remove(base) is .Some(d) {
+                if d.inner_unk != 0u64 { let _ = com_release(mut st, d.inner_unk) }
+                if d.marshal_va != 0u64 { let _ = release_obj_by_base(mut st, d.marshal_va) }
+            }
+        }
+        OKIND_MSDASQL_ROWSET => { let _ = st.msdasql_rowsets.remove(base) }
+        OKIND_MSDASQL_COMMAND => {
+            if st.msdasql_commands.remove(base) is .Some(d) {
+                if d.session_va != 0u64 { let _ = release_obj_by_base(mut st, d.session_va) }
+            }
+        }
+        OKIND_MSDASQL_SESSION => {
+            if st.msdasql_sessions.remove(base) is .Some(d) {
+                if d.hdbc != 0u64 {
+                    if d.connected { let _ = Win32T3ComAtl1Host.odbc_disconnect(d.hdbc) }
+                    let _ = Win32T3ComAtl1Host.odbc_free_handle(SQL_HANDLE_DBC, d.hdbc)
+                }
+                if d.provider_va != 0u64 { let _ = release_obj_by_base(mut st, d.provider_va) }
+            }
+        }
+        OKIND_MSDASQL_PROVIDER => {
+            if st.msdasql_providers.remove(base) is .Some(d) {
+                if d.henv != 0u64 { let _ = Win32T3ComAtl1Host.odbc_free_handle(SQL_HANDLE_ENV, d.henv) }
+            }
+        }
+        OKIND_OLEDB_DATALINKS => { let _ = st.oledb_dl_hwnds.remove(base) }
+        OKIND_OLEDB_DATA_CONVERT => { let _ = st.oledb_dc_versions.remove(base) }
+        OKIND_OLEDB_ROW_POS => {
+            if st.oledb_row_pos.remove(base) is .Some(d) {
+                if d.rowset_va != 0u64 { let _ = com_release(mut st, d.rowset_va) }
+            }
+        }
+        OKIND_OLEDB_ERR_RECORDS => {
+            if st.oledb_err_recs.remove(base) is .Some(ed) {
+                for i in 0u64..ed.records.len() {
+                    let c = ed.records[i].custom_error_va
+                    if c != 0u64 { let _ = com_release(mut st, c) }
+                }
+            }
+        }
+        OKIND_XOLEHLP_TX_OPTS => { let _ = st.xole_tx_opts.remove(base) }
+        OKIND_XOLEHLP_TX => { let _ = st.xole_txs.remove(base) }
+        OKIND_XOLEHLP_TX_MGR => { let _ = st.xole_whereabouts.remove(base) }
+        _ => {}
+    }
+}
+
+pub fn release_obj_by_base(mut st: Win32T3ComAtl1State, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if base == 0u64 { return 0u32 }
+    let .Some(hdr) = st.objs.lookup(base) else { return 0u32 }
+    if hdr.refs > 1u32 {
+        let next = hdr.refs - 1u32
+        st.objs.insert(base, ObjHeader { kind: hdr.kind, iface_count: hdr.iface_count, refs: next })
+        return next
+    }
+    let _ = st.objs.remove(base)
+    for i in 0u64..hdr.iface_count.to_u64() {
+        let _ = st.iface_to_obj.remove(base + i * 8u64)
+    }
+    destroy_obj_by_kind(mut st, base, hdr.kind)
+    bump_dll_active(mut st, hdr.kind, false)
+    state_heap_free(mut st, base)
+    0u32
+}
+
+pub fn shared_release(mut st: Win32T3ComAtl1State, a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return 0u32 }
+    release_obj_by_base(mut st, ent.base)
+}
+
+pub fn shared_cf_create_instance(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return E_POINTER }
+    let .Some(clsid) = st.cf_clsids.lookup(ent.base) else { return CLASS_E_CLASSNOTAVAILABLE }
+    if ent.kind == OKIND_COMSVCS_CF {
+        return comsvcs_cf_create_instance(mut st, clsid, a.rdx, a.r8, a.r9)
+    }
+    if ent.kind == OKIND_MSDAPS_CF {
+        return msdaps_cf_create_instance(mut st, clsid, a.rdx, a.r8, a.r9)
+    }
+    if ent.kind == OKIND_MSDASQL_CF {
+        return msdasql_cf_create_instance(mut st, clsid, a.rdx, a.r8, a.r9)
+    }
+    if ent.kind == OKIND_OLEDB_CF {
+        return oledb_cf_create_instance(mut st, clsid, a.rdx, a.r8, a.r9)
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn shared_cf_lock_server(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return E_POINTER }
+    let lock = a.i32(1u64) != 0i32
+    if ent.kind == OKIND_COMSVCS_CF {
+        st.comsvcs_locks = if lock { sat_add_u32(st.comsvcs_locks, 1u32) } else { sat_sub_u32(st.comsvcs_locks, 1u32) }
+    } else if ent.kind == OKIND_MSDAPS_CF {
+        st.msdaps_locks = if lock { sat_add_u32(st.msdaps_locks, 1u32) } else { sat_sub_u32(st.msdaps_locks, 1u32) }
+    } else if ent.kind == OKIND_MSDASQL_CF {
+        st.msdasql_locks = if lock { sat_add_u32(st.msdasql_locks, 1u32) } else { sat_sub_u32(st.msdasql_locks, 1u32) }
+    } else if ent.kind == OKIND_OLEDB_CF {
+        st.oledb_locks = if lock { sat_add_u32(st.oledb_locks, 1u32) } else { sat_sub_u32(st.oledb_locks, 1u32) }
+    }
+    S_OK
+}
+
+pub fn shared_ret_notimpl_out(a: Win64Args, idx: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.arg(idx))
+    E_NOTIMPL
+}
+
+pub fn shared_ret_zero_out1_ok(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.rdx != 0u64 { wr_u32(a.rdx, 0u32) }
+    S_OK
+}
+
+pub fn shared_disp_get_tic(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.rdx != 0u64 { wr_u32(a.rdx, 0u32) }
+    S_OK
+}

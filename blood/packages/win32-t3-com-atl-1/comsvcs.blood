@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/comsvcs.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/comsvcs/ and include/comsvcs.idl).
+// Copyright 2012-2020 Alistair Leslie-Hughes, and the Wine project authors.
+
+/// `comsvcs.dll`: COM+ Services (`DispenserManager` / `IDispenserManager` /
+/// `IHolder`, `SharedPropertyGroupManager` / `ISharedPropertyGroup` /
+/// `ISharedProperty`, `NewMoniker`, `CoGetObjectContext` / `GetObjectContext`,
+/// and COM+ service domain exports).
+namespace win32_t3_com_atl_1
+
+// ---------------------------------------------------------------------------
+// IHolder (11 slots)
+// ---------------------------------------------------------------------------
+
+pub fn comsvcs_holder_alloc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
+    let typeid = a.rdx
+    let presid = a.r8
+    if base == 0u64 || presid == 0u64 { return E_POINTER }
+    wr_u64(presid, 0u64)
+
+    let driver: u64 = 0u64
+    let candidates: Vec<u64> = Vec.new()
+    match st.comsvcs_holders.get_view(base) {
+        .Some(hv) => {
+            if hv.driver == 0u64 { return E_UNEXPECTED }
+            driver = hv.driver
+            for i in 0u64..hv.pool.len() {
+                let r = hv.pool[i]
+                if !r.in_use { candidates.push(r.resid) }
+            }
+        }
+        .None => { return E_UNEXPECTED }
+    }
+
+    let scratch = state_heap_alloc(mut st, 16u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+
+    // Rate pooled resources outside borrowed state.
+    let best_rating: u32 = 0u32
+    let best_resid: Option<u64> = .None
+    for i in 0u64..candidates.len() {
+        let resid = candidates[i]
+        wr_u32(scratch, 0u32)
+        let hr = match com_call_raw(mut st, driver, 4u64, [typeid, resid, 0u64, scratch]) {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_FAIL
+        }
+        let rating = rd_u32(scratch)
+        if hr >= 0i32 && rating > best_rating {
+            best_rating = rating
+            best_resid = .Some(resid)
+            if rating >= 100u32 { break }
+        }
+    }
+
+    if best_resid is .Some(chosen) {
+        if st.comsvcs_holders.remove(base) is .Some(hd) {
+            let claimed = for i in 0u64..hd.pool.len() {
+                let r = hd.pool[i]
+                if r.resid == chosen && !r.in_use {
+                    hd.pool[i] = PooledResource { resid: r.resid, in_use: true }
+                    break true
+                }
+            } else {
+                false
+            }
+            st.comsvcs_holders.insert(base, move hd)
+            if claimed {
+                state_heap_free(mut st, scratch)
+                wr_u64(presid, chosen)
+                return S_OK
+            }
+        }
+    }
+
+    // Create a new resource via IDispenserDriver::CreateResource (slot 3).
+    wr_u64(scratch, 0u64)
+    wr_i32(scratch + 8u64, 60i32)
+    let hr = com_call_hr(mut st, driver, 3u64, [typeid, scratch, scratch + 8u64])
+    let new_resid = rd_u64(scratch)
+    state_heap_free(mut st, scratch)
+    if hr < 0i32 { return hr }
+
+    if st.comsvcs_holders.remove(base) is .Some(hd) {
+        hd.pool.push(PooledResource { resid: new_resid, in_use: true })
+        st.comsvcs_holders.insert(base, move hd)
+    }
+    wr_u64(presid, new_resid)
+    S_OK
+}
+
+pub fn comsvcs_holder_free(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
+    if base == 0u64 { return E_POINTER }
+    let resid = a.rdx
+    let driver: u64 = 0u64
+    if st.comsvcs_holders.remove(base) is .Some(hd) {
+        for i in 0u64..hd.pool.len() {
+            let r = hd.pool[i]
+            if r.resid == resid {
+                hd.pool[i] = PooledResource { resid: r.resid, in_use: false }
+                break
+            }
+        }
+        driver = hd.driver
+        st.comsvcs_holders.insert(base, move hd)
+    }
+    if driver != 0u64 {
+        let _ = com_call_hr(mut st, driver, 6u64, [resid, 0u64, 0u64]) // ResetResource
+    }
+    S_OK
+}
+
+pub fn comsvcs_holder_track(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
+    if base == 0u64 { return E_POINTER }
+    let resid = a.rdx
+    if st.comsvcs_holders.remove(base) is .Some(hd) {
+        let found = for i in 0u64..hd.pool.len() {
+            if hd.pool[i].resid == resid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            hd.pool.push(PooledResource { resid, in_use: true })
+        }
+        st.comsvcs_holders.insert(base, move hd)
+    }
+    S_OK
+}
+
+priv fn holder_untrack_impl(
+    mut st: Win32T3ComAtl1State,
+    this_va: u64,
+    resid: u64,
+    destroy: i32,
+    slot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let base = resolve_obj_base(st, this_va, OKIND_COMSVCS_HOLDER)
+    if base == 0u64 { return E_POINTER }
+    let driver: u64 = 0u64
+    if st.comsvcs_holders.remove(base) is .Some(hd) {
+        let kept: Vec<PooledResource> = Vec.with_capacity(hd.pool.len())
+        for i in 0u64..hd.pool.len() {
+            let r = hd.pool[i]
+            if r.resid != resid { kept.push(r) }
+        }
+        hd.pool = move kept
+        if destroy != 0i32 { driver = hd.driver }
+        st.comsvcs_holders.insert(base, move hd)
+    }
+    if driver != 0u64 {
+        let _ = com_call_hr(mut st, driver, slot, [resid, 0u64, 0u64])
+    }
+    S_OK
+}
+
+pub fn comsvcs_holder_untrack(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    holder_untrack_impl(mut st, a.rcx, a.rdx, a.i32(2u64), 7u64) // DestroyResource
+}
+
+pub fn comsvcs_holder_untrack_s(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    holder_untrack_impl(mut st, a.rcx, a.rdx, a.i32(2u64), 8u64) // DestroyResourceS
+}
+
+pub fn comsvcs_holder_close(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
+    if base == 0u64 { return E_POINTER }
+    let driver: u64 = 0u64
+    let resids: Vec<u64> = Vec.new()
+    if st.comsvcs_holders.remove(base) is .Some(hd) {
+        hd.closed = true
+        driver = hd.driver
+        hd.driver = 0u64
+        for i in 0u64..hd.pool.len() { resids.push(hd.pool[i].resid) }
+        hd.pool.clear()
+        st.comsvcs_holders.insert(base, move hd)
+    }
+    if driver != 0u64 {
+        for i in 0u64..resids.len() {
+            let _ = com_call_hr(mut st, driver, 7u64, [resids[i], 0u64, 0u64])
+        }
+        let _ = com_release(mut st, driver)
+    }
+    S_OK
+}
+
+pub fn comsvcs_holder_req_destroy(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    holder_untrack_impl(mut st, a.rcx, a.rdx, WIN32_TRUE, 7u64)
+}
+
+// ---------------------------------------------------------------------------
+// IDispenserManager (5 slots)
+// ---------------------------------------------------------------------------
+
+pub fn comsvcs_dm_register(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let driver = a.rdx
+    let pp_holder = a.r9
+    if pp_holder == 0u64 { return E_POINTER }
+    write_null_out(pp_holder)
+    if driver == 0u64 { return E_INVALIDARG }
+    let _ = com_add_ref(mut st, driver)
+    let holder = alloc_obj(mut st, OKIND_COMSVCS_HOLDER, [VTBL_COMSVCS_HOLDER])
+    if holder == 0u64 {
+        let _ = com_release(mut st, driver)
+        return E_OUTOFMEMORY
+    }
+    st.comsvcs_holders.insert(holder, HolderData {
+        driver
+        pool: Vec.new()
+        closed: false
+    })
+    wr_u64(pp_holder, holder)
+    S_OK
+}
+
+pub fn comsvcs_disp_man_get_context(
+    mut st: Win32T3ComAtl1State,
+    inst_id: u64,
+    trans_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if inst_id != 0u64 {
+        let cur = st.comsvcs_next_inst
+        st.comsvcs_next_inst = wrap_add64(cur, 1u64)
+        wr_u64(inst_id, cur)
+    }
+    if trans_id != 0u64 { wr_u64(trans_id, 0u64) }
+    S_OK
+}
+
+pub fn comsvcs_create_dispenser_manager(
+    mut st: Win32T3ComAtl1State,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
+    let obj = alloc_obj(mut st, OKIND_COMSVCS_DISP_MGR, [VTBL_COMSVCS_DISP_MGR])
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = qi_obj_guid(mut st, obj, iid, ppv)
+    let _ = release_obj_by_base(mut st, obj)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// SharedProperty / SharedPropertyGroup / SharedPropertyGroupManager
+// ---------------------------------------------------------------------------
+
+priv fn alloc_shared_prop_wrapper(mut st: Win32T3ComAtl1State, prop_id: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let obj = alloc_obj(mut st, OKIND_COMSVCS_SHARED_PROP, [VTBL_COMSVCS_SHARED_PROP])
+    if obj != 0u64 { st.comsvcs_prop_objs.insert(obj, prop_id) }
+    obj
+}
+
+priv fn alloc_new_shared_prop_id(mut st: Win32T3ComAtl1State) -> u64 {
+    let id = st.comsvcs_next_prop_id
+    st.comsvcs_next_prop_id = wrap_add64(id, 1u64)
+    st.comsvcs_props.insert(id, SharedPropData { value: zero_var24() })
+    id
+}
+
+pub fn comsvcs_sp_get_value(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_SHARED_PROP)
+    let pval = a.rdx
+    if base == 0u64 || pval == 0u64 { return E_POINTER }
+    let .Some(pid) = st.comsvcs_prop_objs.lookup(base) else { return E_POINTER }
+    let .Some(dv) = st.comsvcs_props.get_view(pid) else { return E_POINTER }
+    let raw = dv.value
+    let tmp = state_heap_alloc(mut st, 24u64, false)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(tmp, raw)
+    let hr = var_copy(mut st, pval, tmp)
+    state_heap_free(mut st, tmp)
+    hr
+}
+
+pub fn comsvcs_sp_put_value(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_SHARED_PROP)
+    let val = a.rdx
+    if base == 0u64 || val == 0u64 { return E_POINTER }
+    let .Some(pid) = st.comsvcs_prop_objs.lookup(base) else { return E_POINTER }
+    let tmp = state_heap_alloc(mut st, 24u64, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let hr = var_copy(mut st, tmp, val)
+    if hr < 0i32 {
+        state_heap_free(mut st, tmp)
+        return hr
+    }
+    let copied = rd_var24(tmp)
+    let old = match st.comsvcs_props.remove(pid) {
+        .Some(prev) => prev.value
+        .None => zero_var24()
+    }
+    st.comsvcs_props.insert(pid, SharedPropData { value: copied })
+    wr_bytes(tmp, old)
+    let _ = var_clear(mut st, tmp)
+    state_heap_free(mut st, tmp)
+    S_OK
+}
+
+priv fn group_name_for_obj(st: Win32T3ComAtl1State, iface: u64) -> Option<str> {
+    let base = resolve_obj_base(st, iface, OKIND_COMSVCS_SHARED_GROUP)
+    if base == 0u64 { return .None }
+    match st.comsvcs_group_objs.get_view(base) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn comsvcs_sg_create_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let index = a.i32(1u64)
+    let f_exists = a.r8
+    let pp_prop = a.r9
+    if pp_prop == 0u64 { return E_POINTER }
+    write_null_out(pp_prop)
+    let .Some(gname) = group_name_for_obj(st, a.rcx) else { return E_POINTER }
+    let .Some(grp) = st.comsvcs_groups.remove(gname) else { return E_POINTER }
+    let prop_id: u64 = 0u64
+    let existed = false
+    if grp.by_pos.lookup(index) is .Some(existing) {
+        prop_id = existing
+        existed = true
+    } else {
+        prop_id = alloc_new_shared_prop_id(mut st)
+        grp.by_pos.insert(index, prop_id)
+    }
+    st.comsvcs_groups.insert(move gname, move grp)
+    if f_exists != 0u64 { wr_u16(f_exists, if existed { 0xFFFFu16 } else { 0u16 }) }
+    let obj = alloc_shared_prop_wrapper(mut st, prop_id)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_prop, obj)
+    S_OK
+}
+
+pub fn comsvcs_sg_get_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let index = a.i32(1u64)
+    let pp_prop = a.r8
+    if pp_prop == 0u64 { return E_POINTER }
+    write_null_out(pp_prop)
+    let .Some(gname) = group_name_for_obj(st, a.rcx) else { return E_POINTER }
+    let found: Option<u64> = match st.comsvcs_groups.get_view(gname) {
+        .Some(gv) => gv.by_pos.lookup(index)
+        .None => .None
+    }
+    let .Some(prop_id) = found else { return E_INVALIDARG }
+    let obj = alloc_shared_prop_wrapper(mut st, prop_id)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_prop, obj)
+    S_OK
+}
+
+pub fn comsvcs_sg_create_name(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let name_va = a.rdx
+    let f_exists = a.r8
+    let pp_prop = a.r9
+    if pp_prop == 0u64 { return E_POINTER }
+    write_null_out(pp_prop)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(gname) = group_name_for_obj(st, a.rcx) else { return E_INVALIDARG }
+    let key = read_wstr_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let .Some(grp) = st.comsvcs_groups.remove(gname) else { return E_POINTER }
+    let prop_id: u64 = 0u64
+    let existed = false
+    if grp.by_name.lookup(key) is .Some(existing) {
+        prop_id = existing
+        existed = true
+    } else {
+        prop_id = alloc_new_shared_prop_id(mut st)
+        grp.by_name.insert(move key, prop_id)
+    }
+    st.comsvcs_groups.insert(move gname, move grp)
+    if f_exists != 0u64 { wr_u16(f_exists, if existed { 0xFFFFu16 } else { 0u16 }) }
+    let obj = alloc_shared_prop_wrapper(mut st, prop_id)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_prop, obj)
+    S_OK
+}
+
+pub fn comsvcs_sg_get_name(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let name_va = a.rdx
+    let pp_prop = a.r8
+    if pp_prop == 0u64 { return E_POINTER }
+    write_null_out(pp_prop)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(gname) = group_name_for_obj(st, a.rcx) else { return E_INVALIDARG }
+    let key = read_wstr_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let found: Option<u64> = match st.comsvcs_groups.get_view(gname) {
+        .Some(gv) => gv.by_name.lookup(key)
+        .None => .None
+    }
+    let .Some(prop_id) = found else { return E_INVALIDARG }
+    let obj = alloc_shared_prop_wrapper(mut st, prop_id)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_prop, obj)
+    S_OK
+}
+
+pub fn comsvcs_gm_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let name_va = a.rdx
+    let f_exists = a.arg(4u64)
+    let pp_group = a.arg(5u64)
+    if pp_group == 0u64 { return E_POINTER }
+    write_null_out(pp_group)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let key = read_wstr_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let existed = st.comsvcs_groups.contains(key)
+    if !existed {
+        st.comsvcs_groups.insert(key.clone(), SharedGroupData {
+            by_name: Map.new()
+            by_pos: Map.new()
+        })
+    }
+    if f_exists != 0u64 { wr_u16(f_exists, if existed { 0xFFFFu16 } else { 0u16 }) }
+    let obj = alloc_obj(mut st, OKIND_COMSVCS_SHARED_GROUP, [VTBL_COMSVCS_SHARED_GROUP])
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.comsvcs_group_objs.insert(obj, move key)
+    wr_u64(pp_group, obj)
+    S_OK
+}
+
+pub fn comsvcs_gm_get(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let name_va = a.rdx
+    let pp_group = a.r8
+    if pp_group == 0u64 { return E_POINTER }
+    write_null_out(pp_group)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let key = read_wstr_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    if !st.comsvcs_groups.contains(key) { return E_INVALIDARG }
+    let obj = alloc_obj(mut st, OKIND_COMSVCS_SHARED_GROUP, [VTBL_COMSVCS_SHARED_GROUP])
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.comsvcs_group_objs.insert(obj, move key)
+    wr_u64(pp_group, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// NewMoniker & NewMonikerParser
+// ---------------------------------------------------------------------------
+
+pub fn comsvcs_nm_get_clsid(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.rdx == 0u64 { return E_POINTER }
+    wr_guid(a.rdx, CLSID_NEWMONIKER)
+    S_OK
+}
+
+pub fn comsvcs_nm_get_size_max(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.rdx != 0u64 { wr_u64(a.rdx, 16u64) }
+    S_OK
+}
+
+pub fn comsvcs_nm_bind(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_NEW_MONIKER)
+    let riid = a.r9
+    let ppv = a.arg(4u64)
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = st.comsvcs_monikers.lookup(base) else { return E_POINTER }
+    let scratch = state_heap_alloc(mut st, 16u64, false)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(scratch, clsid)
+    let hr = Win32T3ComAtl1Host.co_create_instance(scratch, 0u64, CLSCTX_ALL, riid, ppv)
+    state_heap_free(mut st, scratch)
+    hr
+}
+
+pub fn comsvcs_nmp_parse(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let psz_name = a.r8
+    let pch_eaten = a.r9
+    let ppmk_out = a.arg(4u64)
+    if ppmk_out == 0u64 { return E_POINTER }
+    write_null_out(ppmk_out)
+    let .Some(name) = read_wstr_opt(psz_name, DEFAULT_MAX_STR_LEN) else { return MK_E_SYNTAX }
+    if name.len() < 4u64 || !ascii_starts_with_ci(name, "new:") { return MK_E_SYNTAX }
+    let tail_str = name[4u64..name.len()].clone()
+    let wtail = alloc_temp_wstr(mut st, tail_str)
+    let clsid_buf = state_heap_alloc(mut st, 16u64, true)
+    if wtail == 0u64 || clsid_buf == 0u64 {
+        state_heap_free(mut st, wtail)
+        state_heap_free(mut st, clsid_buf)
+        return E_OUTOFMEMORY
+    }
+    let hr = clsid_from_str_helper(mut st, wtail, clsid_buf)
+    let ok = if hr == S_OK {
+        true
+    } else {
+        Win32T3ComAtl1Host.clsid_from_prog_id(wtail, clsid_buf) == S_OK
+    }
+    let parsed = rd_guid(clsid_buf)
+    state_heap_free(mut st, wtail)
+    state_heap_free(mut st, clsid_buf)
+    if !ok { return MK_E_SYNTAX }
+    let .Some(clsid) = parsed else { return MK_E_SYNTAX }
+    let mk = alloc_obj(mut st, OKIND_COMSVCS_NEW_MONIKER, [VTBL_COMSVCS_NEW_MONIKER])
+    if mk == 0u64 { return E_OUTOFMEMORY }
+    st.comsvcs_monikers.insert(mk, clsid)
+    wr_u64(ppmk_out, mk)
+    if pch_eaten != 0u64 {
+        let eaten = win32_rt_base.utf8_to_utf16_units(name).len()
+        wr_u32(pch_eaten, low_u32(eaten))
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// ClassFactory & DLL exports
+// ---------------------------------------------------------------------------
+
+pub fn comsvcs_cf_create_instance(
+    mut st: Win32T3ComAtl1State,
+    clsid: port_bytes.Guid,
+    outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if clsid == CLSID_DISPENSERMANAGER {
+        return comsvcs_create_dispenser_manager(mut st, riid, ppv)
+    }
+    let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
+    if clsid == CLSID_SHAREDPROPERTYGROUPMANAGER {
+        let obj = alloc_obj(mut st, OKIND_COMSVCS_GROUP_MGR, [VTBL_COMSVCS_GROUP_MGR])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    if clsid == CLSID_NEWMONIKER {
+        let obj = alloc_obj(mut st, OKIND_COMSVCS_NEW_MONIKER_PARSER, [VTBL_COMSVCS_NEW_MONIKER_PARSER])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn comsvcs_dll_get_class_object(
+    mut st: Win32T3ComAtl1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = rd_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_DISPENSERMANAGER
+        && clsid != CLSID_SHAREDPROPERTYGROUPMANAGER
+        && clsid != CLSID_NEWMONIKER
+    {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(iid) = rd_guid(riid) else { return E_POINTER }
+    let cf = alloc_obj(mut st, OKIND_COMSVCS_CF, [VTBL_CF])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.cf_clsids.insert(cf, clsid)
+    let hr = qi_obj_guid(mut st, cf, iid, ppv)
+    let _ = release_obj_by_base(mut st, cf)
+    hr
+}
+
+pub fn comsvcs_dll_can_unload_now(st: Win32T3ComAtl1State) -> i32 {
+    if st.comsvcs_active == 0u32 && st.comsvcs_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+pub fn comsvcs_no_context(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppv)
+    CONTEXT_E_NOCONTEXT
+}
+
+pub fn comsvcs_get_managed_extensions(dw_exts: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dw_exts != 0u64 { wr_u32(dw_exts, 0u32) }
+    S_OK
+}
+
+pub fn comsvcs_safe_ref(mut st: Win32T3ComAtl1State, rid: u64, p_unk: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if rid == 0u64 || p_unk == 0u64 { return 0u64 }
+    let out_va = state_heap_alloc(mut st, 8u64, true)
+    if out_va == 0u64 { return 0u64 }
+    let hr = com_qi_ptr(mut st, p_unk, rid, out_va)
+    let res = rd_u64(out_va)
+    state_heap_free(mut st, out_va)
+    if hr == S_OK { res } else { 0u64 }
+}

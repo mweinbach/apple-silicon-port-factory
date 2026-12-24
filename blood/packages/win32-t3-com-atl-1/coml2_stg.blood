@@ -1,0 +1,953 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/coml2.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/coml2/ and include/objidl.idl).
+// Copyright 1999 Francis Beaudet, Sylvain St-Germain, Thuy Nguyen,
+// 2005 Juan Lang, 2005 Mike McCormack, and the Wine project authors.
+
+/// `coml2.dll` COM storage objects (`HGlobalLockBytes`, `StorageStream`,
+/// `EnumStatStg`, `PropertyStorage`, and `PropertySetStorage`).
+namespace win32_t3_com_atl_1
+
+// ---------------------------------------------------------------------------
+// STATSTG helper
+// ---------------------------------------------------------------------------
+
+pub fn wr_statstg(
+    dst: u64,
+    pwcs_name: u64,
+    ty: u32,
+    cb_size: u64,
+    mtime: u64,
+    ctime: u64,
+    atime: u64,
+    grf_mode: u32,
+    clsid: port_bytes.Guid,
+    state_bits: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    zero_bytes(dst, 80u64)
+    wr_u64(dst, pwcs_name)
+    wr_u32(dst + 8u64, ty)
+    wr_u64(dst + 16u64, cb_size)
+    wr_u64(dst + 24u64, mtime)
+    wr_u64(dst + 32u64, ctime)
+    wr_u64(dst + 40u64, atime)
+    wr_u32(dst + 48u64, grf_mode)
+    wr_guid(dst + 56u64, clsid)
+    wr_u32(dst + 72u64, state_bits)
+}
+
+priv fn resize_u8_vec(mut v: Vec<u8>, new_len: u64) {
+    if new_len > v.len() {
+        let extra = new_len - v.len()
+        for _ in 0u64..extra { v.push(0u8) }
+    } else if new_len < v.len() {
+        let drop_n = v.len() - new_len
+        for _ in 0u64..drop_n { let _ = (try v.pop()).ok() }
+    }
+}
+
+priv fn clear_var24_list(mut st: Win32T3ComAtl1State, items: [[u8; 24]]) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if items.is_empty() { return }
+    let tmp = state_heap_alloc(mut st, 24u64, false)
+    if tmp == 0u64 { return }
+    for i in 0u64..items.len() {
+        wr_bytes(tmp, items[i])
+        let _ = propvar_clear(mut st, tmp)
+    }
+    state_heap_free(mut st, tmp)
+}
+
+// ---------------------------------------------------------------------------
+// ILockBytes dispatch (shared between HGlobalLockBytes and HandleLockBytes)
+// ---------------------------------------------------------------------------
+
+pub fn coml2_lb_read_at(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let this_va = a.rcx
+    let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
+    if hbase != 0u64 { return coml2_hlb_read_at(mut st, hbase, a) }
+    let ul_off = a.rdx
+    let pv = a.r8
+    let cb = a.u32(3u64)
+    let pcb_read = a.arg(4u64)
+    if pcb_read != 0u64 { wr_u32(pcb_read, 0u32) }
+    let base = resolve_obj_base(st, this_va, OKIND_COML2_HGLOBAL_LB)
+    if base == 0u64 || (cb > 0u32 && pv == 0u64) { return STG_E_INVALIDPOINTER }
+    let .Some(d) = st.hglobal_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    if cb == 0u32 || ul_off >= d.size { return S_OK }
+    let avail = min_u64(d.size - ul_off, cb.to_u64())
+    let buf = global_lock_mem(st, d.handle)
+    if buf == 0u64 { return STG_E_READFAULT }
+    copy_guest(pv, buf + ul_off, avail)
+    global_unlock_mem(st, d.handle)
+    if pcb_read != 0u64 { wr_u32(pcb_read, low_u32(avail)) }
+    S_OK
+}
+
+pub fn coml2_lb_write_at(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let this_va = a.rcx
+    let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
+    if hbase != 0u64 { return coml2_hlb_write_at(mut st, hbase, a) }
+    let ul_off = a.rdx
+    let pv = a.r8
+    let cb = a.u32(3u64)
+    let pcb_written = a.arg(4u64)
+    if pcb_written != 0u64 { wr_u32(pcb_written, 0u32) }
+    let base = resolve_obj_base(st, this_va, OKIND_COML2_HGLOBAL_LB)
+    if base == 0u64 || (cb > 0u32 && pv == 0u64) { return STG_E_INVALIDPOINTER }
+    if cb == 0u32 { return S_OK }
+    let .Some(end) = checked_add64(ul_off, cb.to_u64()) else { return STG_E_MEDIUMFULL }
+    if end > std.u32.MAX.to_u64() { return STG_E_MEDIUMFULL }
+    let .Some(d) = st.hglobal_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    let handle = d.handle
+    let size = d.size
+    if end > size {
+        let nh = global_realloc_mem(mut st, handle, end, GMEM_MOVEABLE | GMEM_ZEROINIT)
+        if nh == 0u64 { return STG_E_MEDIUMFULL }
+        handle = nh
+        size = end
+        st.hglobal_lbs.insert(base, HGlobalLockBytesData {
+            handle
+            delete_on_release: d.delete_on_release
+            size
+        })
+    }
+    let buf = global_lock_mem(st, handle)
+    if buf == 0u64 { return STG_E_WRITEFAULT }
+    copy_guest(buf + ul_off, pv, cb.to_u64())
+    global_unlock_mem(st, handle)
+    if pcb_written != 0u64 { wr_u32(pcb_written, cb) }
+    S_OK
+}
+
+pub fn coml2_lb_flush(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let hbase = resolve_obj_base(st, a.rcx, OKIND_COML2_HANDLE_LB)
+    if hbase != 0u64 { return coml2_hlb_flush(st, hbase) }
+    S_OK
+}
+
+pub fn coml2_lb_set_size(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let this_va = a.rcx
+    let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
+    if hbase != 0u64 { return coml2_hlb_set_size(st, hbase, a.rdx) }
+    let base = resolve_obj_base(st, this_va, OKIND_COML2_HGLOBAL_LB)
+    if base == 0u64 { return STG_E_INVALIDPOINTER }
+    let new_sz = a.rdx
+    if new_sz > std.u32.MAX.to_u64() { return STG_E_INVALIDFUNCTION }
+    let .Some(d) = st.hglobal_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    if d.size == new_sz { return S_OK }
+    let nh = global_realloc_mem(mut st, d.handle, new_sz, GMEM_MOVEABLE | GMEM_ZEROINIT)
+    if nh == 0u64 { return STG_E_MEDIUMFULL }
+    st.hglobal_lbs.insert(base, HGlobalLockBytesData {
+        handle: nh
+        delete_on_release: d.delete_on_release
+        size: new_sz
+    })
+    S_OK
+}
+
+pub fn coml2_lb_stat(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let this_va = a.rcx
+    let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
+    if hbase != 0u64 { return coml2_hlb_stat(st, hbase, a) }
+    let base = resolve_obj_base(st, this_va, OKIND_COML2_HGLOBAL_LB)
+    let pstat = a.rdx
+    if base == 0u64 || pstat == 0u64 { return STG_E_INVALIDPOINTER }
+    let .Some(d) = st.hglobal_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    wr_statstg(pstat, 0u64, STGTY_LOCKBYTES, d.size, 0u64, 0u64, 0u64, 0u32, GUID_ZERO, 0u32)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// StorageStream (`IStream`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_stg_stream(
+    mut st: Win32T3ComAtl1State,
+    root_id: u64,
+    move path: Vec<str>,
+    move name: str,
+    pos: u64,
+    grf_mode: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = alloc_obj(mut st, OKIND_COML2_STREAM, [VTBL_COML2_STREAM])
+    if obj == 0u64 { return 0u64 }
+    cfb_add_ref_root(mut st, root_id)
+    st.stg_streams.insert(obj, StorageStreamObjData {
+        root_id
+        storage_path: move path
+        stream_name: move name
+        pos
+        grf_mode
+    })
+    obj
+}
+
+pub fn coml2_stm_read(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let pv = a.rdx
+    let cb = a.u32(2u64)
+    let pcb_read = a.r9
+    if pcb_read != 0u64 { wr_u32(pcb_read, 0u32) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    if base == 0u64 || (cb > 0u32 && pv == 0u64) { return STG_E_INVALIDPOINTER }
+    let .Some(so) = st.stg_streams.remove(base) else { return STG_E_INVALIDPOINTER }
+    let .Some(nid) = cfb_find_node_by_path(st, so.root_id, so.storage_path.view_of()) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let chunk: Vec<u8> = Vec.new()
+    let found = false
+    if st.cfb_nodes.get_view(nid) is .Some(nv) {
+        if cfb_find_stream_idx(nv.streams.view_of(), so.stream_name) is .Some(idx) {
+            if nv.streams.get_view(idx) is .Some(sv) {
+                found = true
+                let dlen = sv.data.len()
+                let off = min_u64(so.pos, dlen)
+                let avail = min_u64(dlen - off, cb.to_u64())
+                for i in 0u64..avail { chunk.push(sv.data[off + i]) }
+                so.pos += avail
+            }
+        }
+    }
+    st.stg_streams.insert(base, move so)
+    if !found { return STG_E_FILENOTFOUND }
+    let avail = chunk.len()
+    if avail > 0u64 { wr_bytes(pv, chunk.view_of()) }
+    if pcb_read != 0u64 { wr_u32(pcb_read, low_u32(avail)) }
+    if avail < cb.to_u64() { S_FALSE } else { S_OK }
+}
+
+pub fn coml2_stm_write(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pv = a.rdx
+    let cb = a.u32(2u64)
+    let pcb_written = a.r9
+    if pcb_written != 0u64 { wr_u32(pcb_written, 0u32) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    if base == 0u64 || (cb > 0u32 && pv == 0u64) { return STG_E_INVALIDPOINTER }
+    let .Some(so) = st.stg_streams.remove(base) else { return STG_E_INVALIDPOINTER }
+    let .Some(nid) = cfb_find_node_by_path(st, so.root_id, so.storage_path.view_of()) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let .Some(end) = checked_add64(so.pos, cb.to_u64()) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_MEDIUMFULL
+    }
+    let .Some(node) = st.cfb_nodes.remove(nid) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let .Some(idx) = cfb_find_stream_idx(node.streams.view_of(), so.stream_name) else {
+        st.cfb_nodes.insert(nid, move node)
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let off = so.pos
+    if node.streams[idx].data.len() < end { resize_u8_vec(mut node.streams[idx].data, end) }
+    if cb > 0u32 {
+        let src = rd_bytes(pv, cb.to_u64())
+        for i in 0u64..src.len() { node.streams[idx].data[off + i] = src[i] }
+        so.pos += cb.to_u64()
+    }
+    node.streams[idx].mtime = Win32T3ComAtl1Host.now_filetime()
+    let root_id = so.root_id
+    st.cfb_nodes.insert(nid, move node)
+    st.stg_streams.insert(base, move so)
+    let hr = cfb_flush_root(mut st, root_id)
+    if hr < 0i32 { return hr }
+    if pcb_written != 0u64 { wr_u32(pcb_written, cb) }
+    S_OK
+}
+
+pub fn coml2_stm_seek(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    if base == 0u64 { return STG_E_INVALIDPOINTER }
+    let dmove = a.i64(1u64)
+    let origin = a.u32(2u64)
+    let plib_new = a.r9
+    let .Some(so) = st.stg_streams.remove(base) else { return STG_E_INVALIDPOINTER }
+    let slen: u64 = 0u64
+    if cfb_find_node_by_path(st, so.root_id, so.storage_path.view_of()) is .Some(nid) {
+        if st.cfb_nodes.get_view(nid) is .Some(nv) {
+            if cfb_find_stream_idx(nv.streams.view_of(), so.stream_name) is .Some(idx) {
+                if nv.streams.get_view(idx) is .Some(sv) { slen = sv.data.len() }
+            }
+        }
+    }
+    let anchor = match origin {
+        STREAM_SEEK_SET => 0u64
+        STREAM_SEEK_CUR => so.pos
+        STREAM_SEEK_END => slen
+        _ => {
+            st.stg_streams.insert(base, move so)
+            return STG_E_INVALIDFUNCTION
+        }
+    }
+    let .Some(target) = checked_add_u64_i64(anchor, dmove) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_SEEKERROR
+    }
+    so.pos = target
+    st.stg_streams.insert(base, move so)
+    if plib_new != 0u64 { wr_u64(plib_new, target) }
+    S_OK
+}
+
+pub fn coml2_stm_set_size(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    if base == 0u64 { return STG_E_INVALIDPOINTER }
+    let new_sz = a.rdx
+    let .Some(so) = st.stg_streams.remove(base) else { return STG_E_INVALIDPOINTER }
+    let root_id = so.root_id
+    let .Some(nid) = cfb_find_node_by_path(st, root_id, so.storage_path.view_of()) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let .Some(node) = st.cfb_nodes.remove(nid) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let .Some(idx) = cfb_find_stream_idx(node.streams.view_of(), so.stream_name) else {
+        st.cfb_nodes.insert(nid, move node)
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    resize_u8_vec(mut node.streams[idx].data, new_sz)
+    node.streams[idx].mtime = Win32T3ComAtl1Host.now_filetime()
+    st.cfb_nodes.insert(nid, move node)
+    st.stg_streams.insert(base, move so)
+    cfb_flush_root(mut st, root_id)
+}
+
+pub fn coml2_stm_copy_to(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pstm = a.rdx
+    let cb = a.r8
+    let pcb_read = a.r9
+    let pcb_written = a.arg(4u64)
+    if pcb_read != 0u64 { wr_u64(pcb_read, 0u64) }
+    if pcb_written != 0u64 { wr_u64(pcb_written, 0u64) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    if base == 0u64 || pstm == 0u64 { return STG_E_INVALIDPOINTER }
+    let .Some(so) = st.stg_streams.remove(base) else { return STG_E_INVALIDPOINTER }
+    let .Some(nid) = cfb_find_node_by_path(st, so.root_id, so.storage_path.view_of()) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let chunk: Vec<u8> = Vec.new()
+    let found = false
+    if st.cfb_nodes.get_view(nid) is .Some(nv) {
+        if cfb_find_stream_idx(nv.streams.view_of(), so.stream_name) is .Some(idx) {
+            if nv.streams.get_view(idx) is .Some(sv) {
+                found = true
+                let off = min_u64(so.pos, sv.data.len())
+                let n = min_u64(sv.data.len() - off, cb)
+                for i in 0u64..n { chunk.push(sv.data[off + i]) }
+                so.pos += n
+            }
+        }
+    }
+    st.stg_streams.insert(base, move so)
+    if !found { return STG_E_FILENOTFOUND }
+    let n = chunk.len()
+    let written: u32 = 0u32
+    let hr = S_OK
+    if n > 0u64 {
+        let tmp = state_heap_alloc(mut st, n + 8u64, false)
+        if tmp == 0u64 { return STG_E_INSUFFICIENTMEMORY }
+        wr_bytes(tmp, chunk.view_of())
+        let wva = tmp + n
+        wr_u32(wva, 0u32)
+        hr = com_call_hr(mut st, pstm, 4u64, [tmp, n, wva])
+        written = rd_u32(wva)
+        state_heap_free(mut st, tmp)
+    }
+    if pcb_read != 0u64 { wr_u64(pcb_read, n) }
+    if pcb_written != 0u64 { wr_u64(pcb_written, written.to_u64()) }
+    hr
+}
+
+pub fn coml2_stm_commit(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    let .Some(sv) = st.stg_streams.get_view(base) else { return STG_E_INVALIDPOINTER }
+    let rid = sv.root_id
+    cfb_flush_root(mut st, rid)
+}
+
+pub fn coml2_stm_stat(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    let pstat = a.rdx
+    let flag = a.u32(2u64)
+    if base == 0u64 || pstat == 0u64 { return STG_E_INVALIDPOINTER }
+    if flag != STATFLAG_DEFAULT && flag != STATFLAG_NONAME { return STG_E_INVALIDFLAG }
+    let .Some(so) = st.stg_streams.remove(base) else { return STG_E_INVALIDPOINTER }
+    let .Some(nid) = cfb_find_node_by_path(st, so.root_id, so.storage_path.view_of()) else {
+        st.stg_streams.insert(base, move so)
+        return STG_E_FILENOTFOUND
+    }
+    let found = false
+    let sname: str = ""
+    let slen: u64 = 0u64
+    let mtime: u64 = 0u64
+    let ctime: u64 = 0u64
+    let atime: u64 = 0u64
+    let mode = so.grf_mode
+    if st.cfb_nodes.get_view(nid) is .Some(nv) {
+        if cfb_find_stream_idx(nv.streams.view_of(), so.stream_name) is .Some(idx) {
+            if nv.streams.get_view(idx) is .Some(sv) {
+                found = true
+                sname = sv.name.clone()
+                slen = sv.data.len()
+                mtime = sv.mtime
+                ctime = sv.ctime
+                atime = sv.atime
+            }
+        }
+    }
+    st.stg_streams.insert(base, move so)
+    if !found { return STG_E_FILENOTFOUND }
+    let pname = if flag == STATFLAG_NONAME { 0u64 } else { alloc_cotask_wstr(mut st, sname) }
+    wr_statstg(pstat, pname, STGTY_STREAM, slen, mtime, ctime, atime, mode, GUID_ZERO, 0u32)
+    S_OK
+}
+
+pub fn coml2_stm_clone(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let ppstm = a.rdx
+    if ppstm == 0u64 { return STG_E_INVALIDPOINTER }
+    write_null_out(ppstm)
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
+    let .Some(sv) = st.stg_streams.get_view(base) else { return STG_E_INVALIDPOINTER }
+    let rid = sv.root_id
+    let path = cfb_clone_str_vec(sv.storage_path.view_of())
+    let name = sv.stream_name.clone()
+    let pos = sv.pos
+    let mode = sv.grf_mode
+    let obj = alloc_stg_stream(mut st, rid, move path, move name, pos, mode)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppstm, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IEnumSTATSTG
+// ---------------------------------------------------------------------------
+
+pub fn coml2_estat_next(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let celt = a.u32(1u64)
+    let rgelt = a.r8
+    let pc = a.r9
+    if pc != 0u64 { wr_u32(pc, 0u32) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_ENUM_STATSTG)
+    if base == 0u64 || (celt > 0u32 && rgelt == 0u64) { return STG_E_INVALIDPOINTER }
+    if celt > 1u32 && pc == 0u64 { return STG_E_INVALIDPARAMETER }
+    let .Some(ed) = st.enum_statstgs.remove(base) else { return STG_E_INVALIDPOINTER }
+    let fetched: u32 = 0u32
+    while fetched < celt && ed.index < ed.items.len() {
+        let name = ed.items[ed.index].name.clone()
+        let ty = ed.items[ed.index].ty
+        let cb_sz = ed.items[ed.index].cb_size
+        let mt = ed.items[ed.index].mtime
+        let ct = ed.items[ed.index].ctime
+        let at = ed.items[ed.index].atime
+        let clsid = ed.items[ed.index].clsid
+        let sb = ed.items[ed.index].state_bits
+        let pname = alloc_cotask_wstr(mut st, name)
+        wr_statstg(rgelt + fetched.to_u64() * 80u64, pname, ty, cb_sz, mt, ct, at, 0u32, clsid, sb)
+        ed.index += 1u64
+        fetched += 1u32
+    }
+    st.enum_statstgs.insert(base, move ed)
+    if pc != 0u64 { wr_u32(pc, fetched) }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+pub fn coml2_estat_skip(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_ENUM_STATSTG)
+    let .Some(ed) = st.enum_statstgs.remove(base) else { return STG_E_INVALIDPOINTER }
+    let celt = low_u32(a.rdx).to_u64()
+    let target = checked_add64(ed.index, celt) ?? std.u64.MAX
+    let hr = if target <= ed.items.len() {
+        ed.index = target
+        S_OK
+    } else {
+        ed.index = ed.items.len()
+        S_FALSE
+    }
+    st.enum_statstgs.insert(base, move ed)
+    hr
+}
+
+pub fn coml2_estat_reset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_ENUM_STATSTG)
+    let .Some(ed) = st.enum_statstgs.remove(base) else { return STG_E_INVALIDPOINTER }
+    ed.index = 0u64
+    st.enum_statstgs.insert(base, move ed)
+    S_OK
+}
+
+pub fn coml2_estat_clone(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let ppenum = a.rdx
+    if ppenum == 0u64 { return STG_E_INVALIDPOINTER }
+    write_null_out(ppenum)
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_ENUM_STATSTG)
+    let items: Vec<StatItem> = Vec.new()
+    let idx: u64 = 0u64
+    match st.enum_statstgs.get_view(base) {
+        .Some(ev) => {
+            idx = ev.index
+            for i in 0u64..ev.items.len() {
+                if ev.items.get_view(i) is .Some(it) {
+                    items.push(StatItem {
+                        name: it.name.clone()
+                        ty: it.ty
+                        cb_size: it.cb_size
+                        mtime: it.mtime
+                        ctime: it.ctime
+                        atime: it.atime
+                        clsid: it.clsid
+                        state_bits: it.state_bits
+                    })
+                }
+            }
+        }
+        .None => { return STG_E_INVALIDPOINTER }
+    }
+    let obj = alloc_obj(mut st, OKIND_COML2_ENUM_STATSTG, [VTBL_COML2_ENUM_STATSTG])
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.enum_statstgs.insert(obj, EnumStatStgData { items: move items, index: idx })
+    wr_u64(ppenum, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyStorage & IPropertySetStorage
+// ---------------------------------------------------------------------------
+
+priv enum ResolvedPropSpec {
+    PropId(u32)
+    Name(str)
+    Unknown
+}
+
+priv fn read_prop_specs(cpspec: u32, rgpspec: u64) -> Vec<ResolvedPropSpec> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let n = cpspec.to_u64()
+    let out: Vec<ResolvedPropSpec> = Vec.with_capacity(min_u64(n, 4096u64))
+    for i in 0u64..n {
+        let va = rgpspec + i * 16u64
+        let kind = rd_u32(va)
+        let uval = rd_u64(va + 8u64)
+        if kind == PRSPEC_PROPID {
+            out.push(.PropId(low_u32(uval)))
+        } else if kind == PRSPEC_LPWSTR && uval != 0u64 {
+            out.push(.Name(read_wstr_lossy(uval, DEFAULT_MAX_STR_LEN)))
+        } else {
+            out.push(.Unknown)
+        }
+    }
+    move out
+}
+
+priv fn find_prop_id_by_name(names: Map<u32, str>, name: str) -> Option<u32> {
+    let keys = names.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if names.get_view(k) is .Some(v) {
+            if ascii_eq_ci(v.clone(), name) { return .Some(k) }
+        }
+    }
+    .None
+}
+
+priv fn create_prop_stg_obj(
+    mut st: Win32T3ComAtl1State,
+    fmtid: port_bytes.Guid,
+    clsid: port_bytes.Guid,
+    grf_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let now = Win32T3ComAtl1Host.now_filetime()
+    let obj = alloc_obj(mut st, OKIND_COML2_PROP_STG, [VTBL_COML2_PROP_STG])
+    if obj == 0u64 { return 0u64 }
+    st.prop_stgs.insert(obj, PropStorageData {
+        fmtid
+        clsid
+        grf_flags
+        ctime: now
+        mtime: now
+        atime: now
+        props: Map.new()
+        names: Map.new()
+    })
+    obj
+}
+
+pub fn coml2_create_propset_stg_obj(
+    mut st: Win32T3ComAtl1State,
+    root_id: u64,
+    move path: Vec<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = alloc_obj(mut st, OKIND_COML2_PROPSET_STG, [VTBL_COML2_PROPSET_STG])
+    if obj == 0u64 { return 0u64 }
+    cfb_add_ref_root(mut st, root_id)
+    st.propset_stgs.insert(obj, PropSetStorageData {
+        root_id
+        path: move path
+        sets: Map.new()
+    })
+    obj
+}
+
+pub fn coml2_pstg_read_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    if base == 0u64 { return E_INVALIDARG }
+    let cpspec = a.u32(1u64)
+    if cpspec == 0u32 { return S_FALSE }
+    let rgpspec = a.r8
+    let rgpv = a.r9
+    if rgpspec == 0u64 || rgpv == 0u64 { return E_INVALIDARG }
+    let specs = read_prop_specs(cpspec, rgpspec)
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    let snaps: Vec<Option<[u8; 24]>> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        let pid: Option<u32> = match specs[i] {
+            .PropId(id) => .Some(id)
+            .Name(ref_n) => find_prop_id_by_name(pd.names, ref_n)
+            .Unknown => .None
+        }
+        match pid {
+            .Some(id) => { snaps.push(pd.props.lookup(id)) }
+            .None => { snaps.push(.None) }
+        }
+    }
+    st.prop_stgs.insert(base, move pd)
+    let tmp = state_heap_alloc(mut st, 24u64, false)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let found_any = false
+    for i in 0u64..snaps.len() {
+        let dst = rgpv + i * 24u64
+        zero_bytes(dst, 24u64)
+        if snaps[i] is .Some(raw) {
+            wr_bytes(tmp, raw)
+            let hr = propvar_copy(mut st, dst, tmp)
+            if hr < 0i32 {
+                for j in 0u64..i { let _ = propvar_clear(mut st, rgpv + j * 24u64) }
+                state_heap_free(mut st, tmp)
+                return hr
+            }
+            found_any = true
+        }
+    }
+    state_heap_free(mut st, tmp)
+    if found_any { S_OK } else { S_FALSE }
+}
+
+pub fn coml2_pstg_write_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    if base == 0u64 { return E_INVALIDARG }
+    let cpspec = a.u32(1u64)
+    if cpspec == 0u32 { return S_OK }
+    let rgpspec = a.r8
+    let rgpv = a.r9
+    let first_id = max_u32(a.u32(4u64), 2u32)
+    if rgpspec == 0u64 || rgpv == 0u64 { return E_INVALIDARG }
+    let specs = read_prop_specs(cpspec, rgpspec)
+    for i in 0u64..specs.len() {
+        if specs[i] is .Unknown { return STG_E_INVALIDPARAMETER }
+    }
+    let tmp = state_heap_alloc(mut st, 24u64, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let copies: Vec<[u8; 24]> = Vec.with_capacity(specs.len())
+    for i in 0u64..specs.len() {
+        zero_bytes(tmp, 24u64)
+        let hr = propvar_copy(mut st, tmp, rgpv + i * 24u64)
+        if hr < 0i32 {
+            state_heap_free(mut st, tmp)
+            clear_var24_list(mut st, copies.view_of())
+            return hr
+        }
+        copies.push(rd_var24(tmp))
+    }
+    state_heap_free(mut st, tmp)
+    let .Some(pd) = st.prop_stgs.remove(base) else {
+        clear_var24_list(mut st, copies.view_of())
+        return E_INVALIDARG
+    }
+    let displaced: Vec<[u8; 24]> = Vec.new()
+    let next_id = first_id
+    let status = S_OK
+    for i in 0u64..specs.len() {
+        let pid: u32 = 0u32
+        match specs[i] {
+            .PropId(id) => { pid = id }
+            .Name(ref_n) => {
+                let nm = ref_n.clone()
+                if find_prop_id_by_name(pd.names, nm) is .Some(k) {
+                    pid = k
+                } else {
+                    let found: Option<u32> = .None
+                    let cand = next_id
+                    while true {
+                        if !pd.names.contains(cand) && !pd.props.contains(cand) {
+                            found = .Some(cand)
+                            break
+                        }
+                        let .Some(nc) = checked_add32(cand, 1u32) else { break }
+                        cand = nc
+                    }
+                    let .Some(nid) = found else {
+                        status = STG_E_MEDIUMFULL
+                        break
+                    }
+                    pd.names.insert(nid, move nm)
+                    next_id = checked_add32(nid, 1u32) ?? std.u32.MAX
+                    pid = nid
+                }
+            }
+            .Unknown => {
+                status = STG_E_INVALIDPARAMETER
+                break
+            }
+        }
+        if pd.props.remove(pid) is .Some(old) { displaced.push(old) }
+        pd.props.insert(pid, copies[i])
+        copies[i] = zero_var24()
+    }
+    if status == S_OK { pd.mtime = Win32T3ComAtl1Host.now_filetime() }
+    st.prop_stgs.insert(base, move pd)
+    clear_var24_list(mut st, displaced.view_of())
+    clear_var24_list(mut st, copies.view_of())
+    status
+}
+
+pub fn coml2_pstg_del_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    if base == 0u64 { return E_INVALIDARG }
+    let cpspec = a.u32(1u64)
+    if cpspec == 0u32 { return S_OK }
+    if a.r8 == 0u64 { return E_INVALIDARG }
+    let specs = read_prop_specs(cpspec, a.r8)
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    let removed: Vec<[u8; 24]> = Vec.new()
+    for i in 0u64..specs.len() {
+        let pid: Option<u32> = match specs[i] {
+            .PropId(id) => .Some(id)
+            .Name(ref_n) => find_prop_id_by_name(pd.names, ref_n)
+            .Unknown => .None
+        }
+        if pid is .Some(id) {
+            if pd.props.remove(id) is .Some(old) { removed.push(old) }
+        }
+    }
+    pd.mtime = Win32T3ComAtl1Host.now_filetime()
+    st.prop_stgs.insert(base, move pd)
+    clear_var24_list(mut st, removed.view_of())
+    S_OK
+}
+
+pub fn coml2_pstg_read_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    let cnt = a.u32(1u64).to_u64()
+    if base == 0u64 || (cnt > 0u64 && (a.r8 == 0u64 || a.r9 == 0u64)) { return E_INVALIDARG }
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    let any = false
+    for i in 0u64..cnt {
+        let id = rd_u32(a.r8 + i * 4u64)
+        if pd.names.get_view(id) is .Some(nm) {
+            wr_u64(a.r9 + i * 8u64, alloc_cotask_wstr(mut st, nm.clone()))
+            any = true
+        } else {
+            wr_u64(a.r9 + i * 8u64, 0u64)
+        }
+    }
+    st.prop_stgs.insert(base, move pd)
+    if any { S_OK } else { S_FALSE }
+}
+
+pub fn coml2_pstg_write_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    let cnt = a.u32(1u64).to_u64()
+    if base == 0u64 || (cnt > 0u64 && (a.r8 == 0u64 || a.r9 == 0u64)) { return E_INVALIDARG }
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    for i in 0u64..cnt {
+        let id = rd_u32(a.r8 + i * 4u64)
+        let p = rd_u64(a.r9 + i * 8u64)
+        if p != 0u64 { pd.names.insert(id, read_wstr_lossy(p, DEFAULT_MAX_STR_LEN)) }
+    }
+    st.prop_stgs.insert(base, move pd)
+    S_OK
+}
+
+pub fn coml2_pstg_del_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    let cnt = a.u32(1u64).to_u64()
+    if base == 0u64 || (cnt > 0u64 && a.r8 == 0u64) { return E_INVALIDARG }
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    for i in 0u64..cnt { let _ = pd.names.remove(rd_u32(a.r8 + i * 4u64)) }
+    st.prop_stgs.insert(base, move pd)
+    S_OK
+}
+
+pub fn coml2_pstg_set_times(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    if base == 0u64 { return E_INVALIDARG }
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    if a.rdx != 0u64 { pd.ctime = rd_u64(a.rdx) }
+    if a.r8 != 0u64 { pd.atime = rd_u64(a.r8) }
+    if a.r9 != 0u64 { pd.mtime = rd_u64(a.r9) }
+    st.prop_stgs.insert(base, move pd)
+    S_OK
+}
+
+pub fn coml2_pstg_set_class(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    let .Some(g) = rd_guid(a.rdx) else { return E_INVALIDARG }
+    let .Some(pd) = st.prop_stgs.remove(base) else { return E_INVALIDARG }
+    pd.clsid = g
+    st.prop_stgs.insert(base, move pd)
+    S_OK
+}
+
+pub fn coml2_pstg_stat(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
+    let dst = a.rdx
+    if base == 0u64 || dst == 0u64 { return E_INVALIDARG }
+    let .Some(pv) = st.prop_stgs.get_view(base) else { return E_INVALIDARG }
+    wr_guid(dst, pv.fmtid)
+    wr_guid(dst + 16u64, pv.clsid)
+    wr_u32(dst + 32u64, pv.grf_flags)
+    wr_u64(dst + 36u64, pv.mtime)
+    wr_u64(dst + 44u64, pv.ctime)
+    wr_u64(dst + 52u64, pv.atime)
+    wr_u32(dst + 60u64, 0x0002_000Au32)
+    S_OK
+}
+
+pub fn coml2_psstg_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pp = a.arg(5u64)
+    if pp == 0u64 { return E_INVALIDARG }
+    write_null_out(pp)
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROPSET_STG)
+    let .Some(fmtid) = rd_guid(a.rdx) else { return E_INVALIDARG }
+    if base == 0u64 { return E_INVALIDARG }
+    let clsid = rd_guid(a.r8) ?? GUID_ZERO
+    let obj = create_prop_stg_obj(mut st, fmtid, clsid, a.u32(3u64))
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let .Some(psd) = st.propset_stgs.remove(base) else {
+        let _ = release_obj_by_base(mut st, obj)
+        return E_INVALIDARG
+    }
+    let _ = add_ref_obj(mut st, obj)
+    let prev = psd.sets.remove(fmtid)
+    psd.sets.insert(fmtid, obj)
+    let rid = psd.root_id
+    let path = cfb_clone_str_vec(psd.path.view_of())
+    st.propset_stgs.insert(base, move psd)
+    if prev is .Some(old) { let _ = release_obj_by_base(mut st, old) }
+    let need_flush = false
+    if cfb_find_node_by_path(st, rid, path.view_of()) is .Some(nid) {
+        let sname = coml2_fmtid_to_name_str(fmtid)
+        if st.cfb_nodes.remove(nid) is .Some(node) {
+            if cfb_find_stream_idx(node.streams.view_of(), sname).is_none() {
+                let now = Win32T3ComAtl1Host.now_filetime()
+                node.streams.push(StreamEntry {
+                    name: move sname
+                    data: Vec.new()
+                    ctime: now
+                    mtime: now
+                    atime: now
+                })
+                need_flush = true
+            }
+            st.cfb_nodes.insert(nid, move node)
+        }
+    }
+    if need_flush { let _ = cfb_flush_root(mut st, rid) }
+    wr_u64(pp, obj)
+    S_OK
+}
+
+pub fn coml2_psstg_open(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let pp = a.r9
+    if pp == 0u64 { return E_INVALIDARG }
+    write_null_out(pp)
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROPSET_STG)
+    let .Some(fmtid) = rd_guid(a.rdx) else { return E_INVALIDARG }
+    let found: Option<u64> = match st.propset_stgs.get_view(base) {
+        .Some(pv) => pv.sets.lookup(fmtid)
+        .None => .None
+    }
+    let .Some(obj) = found else { return STG_E_FILENOTFOUND }
+    let _ = add_ref_obj(mut st, obj)
+    wr_u64(pp, obj)
+    S_OK
+}
+
+pub fn coml2_psstg_delete(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROPSET_STG)
+    let .Some(fmtid) = rd_guid(a.rdx) else { return E_INVALIDARG }
+    let .Some(psd) = st.propset_stgs.remove(base) else { return E_INVALIDARG }
+    let old = psd.sets.remove(fmtid)
+    st.propset_stgs.insert(base, move psd)
+    if old is .Some(prev) {
+        let _ = release_obj_by_base(mut st, prev)
+        S_OK
+    } else {
+        STG_E_FILENOTFOUND
+    }
+}
+

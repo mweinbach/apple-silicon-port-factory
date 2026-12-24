@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/oledb32.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/oledb32/ and
+// include/{msdasc,msdadc,oledb}.idl).
+// Copyright 2012-2020 Alistair Leslie-Hughes, and the Wine project authors.
+
+/// `oledb32.dll`: OLE DB Core Services (`CLSID_MSDAINITIALIZE` /
+/// `IDataInitialize`, `CLSID_DataLinks` / `IDataSourceLocator` /
+/// `IDBPromptInitialize`, `CLSID_OLEDB_CONVERSIONLIBRARY` / `IDataConvert` /
+/// `IDCInfo`, `CLSID_OLEDB_ROWPOSITIONLIBRARY` / `IRowPosition`, and
+/// `CLSID_EXTENDEDERRORINFO` / `IErrorRecords` / `IErrorInfo`).
+namespace win32_t3_com_atl_1
+
+// ---------------------------------------------------------------------------
+// IDataInitialize (9 methods + slot 9 null)
+// ---------------------------------------------------------------------------
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    while t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            t = t[1u64..t.len() - 1u64].clone()
+        } else {
+            break
+        }
+    }
+    move t
+}
+
+priv fn parse_provider_from_init_str(init_str: str) -> Option<str> {
+    let parts = init_str.split(";")
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if (try part.find("=")) is .Ok(eq_pos) {
+            let k = part[0u64..eq_pos].clone().trim()
+            if ascii_eq_ci(k, "Provider") {
+                let v = strip_quotes(part[eq_pos + 1u64..part.len()].clone())
+                if !v.is_empty() { return .Some(move v) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn oledb_di_get_ds(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let outer = a.rdx
+    let cls_ctx = a.u32(2u64)
+    let pwsz_init = a.r9
+    let riid = a.arg(4u64)
+    let pp_ds = a.arg(5u64)
+    if pp_ds == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    let existing = rd_u64(pp_ds)
+    if existing != 0u64 { return com_qi_ptr(mut st, existing, riid, pp_ds) }
+    wr_u64(pp_ds, 0u64)
+    let init_str = read_wstr_opt(pwsz_init, DEFAULT_MAX_STR_LEN) ?? ""
+    let clsid = CLSID_MSDASQL
+    if parse_provider_from_init_str(init_str) is .Some(progid) {
+        let w = alloc_temp_wstr(mut st, progid)
+        let gbuf = state_heap_alloc(mut st, 16u64, true)
+        if w == 0u64 || gbuf == 0u64 {
+            state_heap_free(mut st, w)
+            state_heap_free(mut st, gbuf)
+            return E_OUTOFMEMORY
+        }
+        let ok = if Win32T3ComAtl1Host.clsid_from_prog_id(w, gbuf) == S_OK {
+            true
+        } else {
+            clsid_from_str_helper(mut st, w, gbuf) == S_OK
+        }
+        let parsed = rd_guid(gbuf)
+        state_heap_free(mut st, w)
+        state_heap_free(mut st, gbuf)
+        if !ok { return CLASS_E_CLASSNOTAVAILABLE }
+        clsid = parsed ?? CLSID_MSDASQL
+    }
+    let cbuf = state_heap_alloc(mut st, 16u64, false)
+    if cbuf == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(cbuf, clsid)
+    let hr = Win32T3ComAtl1Host.co_create_instance(cbuf, outer, cls_ctx, riid, pp_ds)
+    state_heap_free(mut st, cbuf)
+    hr
+}
+
+pub fn oledb_di_get_init_str(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let p_ds = a.rdx
+    let ppwsz = a.r9
+    if ppwsz == 0u64 { return E_INVALIDARG }
+    wr_u64(ppwsz, 0u64)
+    if p_ds == 0u64 { return E_INVALIDARG }
+    let s = alloc_cotask_wstr(mut st, "Provider=MSDASQL.1")
+    if s == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppwsz, s)
+    S_OK
+}
+
+pub fn oledb_di_create_inst(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let clsid_va = a.rdx
+    let outer = a.r8
+    let cls_ctx = a.u32(3u64)
+    let reserved = a.arg(4u64)
+    let riid = a.arg(5u64)
+    let pp_ds = a.arg(6u64)
+    if pp_ds == 0u64 { return E_INVALIDARG }
+    wr_u64(pp_ds, 0u64)
+    if reserved != 0u64 || clsid_va == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    let .Some(clsid) = rd_guid(clsid_va) else { return E_INVALIDARG }
+    let cbuf = state_heap_alloc(mut st, 16u64, false)
+    if cbuf == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(cbuf, clsid)
+    let hr = Win32T3ComAtl1Host.co_create_instance(cbuf, outer, cls_ctx, riid, pp_ds)
+    state_heap_free(mut st, cbuf)
+    hr
+}
+
+pub fn oledb_di_create_inst_ex(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let clsid_va = a.rdx
+    let outer = a.r8
+    let cls_ctx = a.u32(3u64)
+    let reserved = a.arg(4u64)
+    let srv = a.arg(5u64)
+    let cmq = a.u32(6u64)
+    let results = a.arg(7u64)
+    if reserved != 0u64 || clsid_va == 0u64 || (cmq > 0u32 && results == 0u64) { return E_INVALIDARG }
+    let .Some(clsid) = rd_guid(clsid_va) else { return E_INVALIDARG }
+    let cbuf = state_heap_alloc(mut st, 16u64, false)
+    if cbuf == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(cbuf, clsid)
+    let hr = Win32T3ComAtl1Host.co_create_instance_ex(cbuf, outer, cls_ctx, srv, cmq, results)
+    state_heap_free(mut st, cbuf)
+    hr
+}
+
+pub fn oledb_di_load_str(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pwsz_file = a.rdx
+    let ppwsz = a.r8
+    if ppwsz == 0u64 { return E_INVALIDARG }
+    wr_u64(ppwsz, 0u64)
+    let .Some(win_path) = read_wstr_opt(pwsz_file, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let bytes = match Win32T3ComAtl1Host.vfs_read_file(win_path) {
+        .Ok(b) => move b
+        .AccessDenied => { return STG_E_ACCESSDENIED }
+        _ => { return STG_E_FILENOTFOUND }
+    }
+    let text = if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+        let count = (bytes.len() - 2u64) / 2u64
+        let units: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let lo = bytes[2u64 + i * 2u64].to_u16()
+            let hi = bytes[2u64 + i * 2u64 + 1u64].to_u16()
+            units.push(lo | (hi << 8u16))
+        }
+        decode_utf16_units_lossy(units.view_of())
+    } else {
+        bytes_to_str_lossy(bytes.view_of())
+    }
+    let in_section = false
+    let result_line: str = ""
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with(";") { continue }
+        if ascii_eq_ci(line, "[oledb]") {
+            in_section = true
+            continue
+        }
+        if in_section {
+            result_line = move line
+            break
+        }
+    }
+    let out = alloc_cotask_wstr(mut st, result_line)
+    if out == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(ppwsz, out)
+    S_OK
+}
+
+pub fn oledb_di_write_str(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let .Some(win_path) = read_wstr_opt(a.rdx, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let init = read_wstr_opt(a.r8, DEFAULT_MAX_STR_LEN) ?? ""
+    let disp = a.u32(3u64)
+    if disp == CREATE_NEW_DISP && Win32T3ComAtl1Host.vfs_file_exists(win_path) {
+        return STG_E_FILEALREADYEXISTS
+    }
+    if disp == OPEN_EXISTING_DISP && !Win32T3ComAtl1Host.vfs_file_exists(win_path) {
+        return STG_E_FILENOTFOUND
+    }
+    let content = "[oledb]\r\n; Everything after this line is an OLE DB initstring\r\n${init}\r\n"
+    let units = win32_rt_base.utf8_to_utf16_units(content)
+    let out = std.bytes.Bytes.with_capacity(2u64 + units.len() * 2u64)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFEu8)
+    for i in 0u64..units.len() { out.push_u16_le(units[i]) }
+    match Win32T3ComAtl1Host.vfs_write_file(win_path, out.view_of()) {
+        .Ok => S_OK
+        _ => E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DataLinks (`IDataSourceLocator` + `IDBPromptInitialize`)
+// ---------------------------------------------------------------------------
+
+pub fn oledb_dl_get_hwnd(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_DATALINKS)
+    if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
+    wr_u64(a.rdx, st.oledb_dl_hwnds.lookup(base) ?? 0u64)
+    S_OK
+}
+
+pub fn oledb_dl_put_hwnd(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_DATALINKS)
+    if base == 0u64 { return E_INVALIDARG }
+    st.oledb_dl_hwnds.insert(base, a.rdx)
+    S_OK
+}
+
+pub fn oledb_dl_prompt_new(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.rdx)
+    S_OK
+}
+
+pub fn oledb_dl_prompt_edit(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.r8 != 0u64 { wr_u16(a.r8, 0u16) }
+    S_OK
+}
+
+pub fn oledb_dbp_prompt_ds(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.arg(8u64))
+    DB_E_CANCELED
+}
+
+pub fn oledb_dbp_prompt_file(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.arg(5u64))
+    DB_E_CANCELED
+}
+
+// ---------------------------------------------------------------------------
+// IDataConvert + IDCInfo
+// ---------------------------------------------------------------------------
+
+priv fn is_numeric_dbtype(t: u16) -> bool {
+    match t {
+        VT_I1 | VT_I2 | VT_I4 | VT_I8 | VT_UI1 | VT_UI2 | VT_UI4 | VT_UI8
+        | VT_R4 | VT_R8 | VT_BOOL => true
+        _ => false
+    }
+}
+
+priv fn fixed_dbtype_size(t: u16) -> Option<u64> {
+    match t {
+        VT_I1 | VT_UI1 => .Some(1u64)
+        VT_I2 | VT_UI2 | VT_BOOL => .Some(2u64)
+        VT_I4 | VT_UI4 | VT_R4 => .Some(4u64)
+        VT_I8 | VT_UI8 | VT_R8 => .Some(8u64)
+        VT_CLSID => .Some(16u64)
+        VT_EMPTY | VT_NULL => .Some(0u64)
+        _ => .None
+    }
+}
+
+priv fn can_convert_pair(src: u16, dst: u16) -> bool {
+    if src == dst { return true }
+    if src == VT_EMPTY || src == VT_NULL || dst == VT_EMPTY || dst == VT_NULL { return true }
+    let src_ns = is_numeric_dbtype(src) || src == DBTYPE_STR || src == DBTYPE_WSTR
+    let dst_ns = is_numeric_dbtype(dst) || dst == DBTYPE_STR || dst == DBTYPE_WSTR
+    if src_ns && dst_ns { return true }
+    if (src == DBTYPE_BYTES || src == VT_CLSID)
+        && (dst == DBTYPE_BYTES || dst == VT_CLSID || dst == DBTYPE_STR || dst == DBTYPE_WSTR)
+    {
+        return true
+    }
+    false
+}
+
+priv fn try_parse_i64(s: str) -> Option<i64> {
+    let r: Option<i64> = try std.num.parse_i64(s)
+    r
+}
+
+priv fn try_parse_u64(s: str) -> Option<u64> {
+    let r: Option<u64> = try std.num.parse_u64(s)
+    r
+}
+
+priv fn read_db_as_string(src_ty: u16, src: u64, src_len: u64, flags: u32) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match src_ty {
+        VT_I1 => {
+            let b = rd_u8(src)
+            let v = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+            .Ok(std.text.show(v))
+        }
+        VT_UI1 => .Ok(std.text.show(rd_u8(src)))
+        VT_I2 => {
+            let w = rd_u16(src)
+            let v = if w >= 32768u16 { w.to_i64() - 65536i64 } else { w.to_i64() }
+            .Ok(std.text.show(v))
+        }
+        VT_UI2 => .Ok(std.text.show(rd_u16(src)))
+        VT_I4 => .Ok(std.text.show(rd_i32(src)))
+        VT_UI4 => .Ok(std.text.show(rd_u32(src)))
+        VT_I8 => .Ok(std.text.show(rd_u64(src).cast_signed()))
+        VT_UI8 => .Ok(std.text.show(rd_u64(src)))
+        VT_R4 => .Ok(std.text.show(std.f32.from_bits(rd_u32(src))))
+        VT_R8 => .Ok(std.text.show(std.f64.from_bits(rd_u64(src))))
+        VT_BOOL => .Ok(if rd_u16(src) != 0u16 { "-1" } else { "0" })
+        DBTYPE_STR => {
+            if (flags & DBDATACONVERT_LENGTHFROMNTS) != 0u32 {
+                .Ok(read_cstr_lossy(src, DEFAULT_MAX_STR_LEN))
+            } else {
+                .Ok(read_cstr_len_lossy(src, src_len))
+            }
+        }
+        DBTYPE_WSTR => {
+            if (flags & DBDATACONVERT_LENGTHFROMNTS) != 0u32 {
+                .Ok(read_wstr_lossy(src, DEFAULT_MAX_STR_LEN))
+            } else {
+                .Ok(read_wstr_len_lossy(src, src_len / 2u64))
+            }
+        }
+        VT_CLSID => {
+            let .Some(g) = rd_guid(src) else { return .Err(E_INVALIDARG) }
+            .Ok(format_guid_braced(g))
+        }
+        _ => .Err(DB_E_UNSUPPORTEDCONVERSION)
+    }
+}
+
+priv fn dc_set_out(pcb_dst: u64, pdbs_dst: u64, len: u64, status: u32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pcb_dst != 0u64 { wr_u64(pcb_dst, len) }
+    if pdbs_dst != 0u64 { wr_u32(pdbs_dst, status) }
+}
+
+/// `IDataConvert::DataConvert` (13 Win64 args: `this` + 12 parameters).
+pub fn oledb_dc_convert(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let src_ty = a.u16(1u64)
+    let dst_ty = a.u16(2u64)
+    let src_len = a.arg(3u64)
+    let pcb_dst = a.arg(4u64)
+    let p_src = a.arg(5u64)
+    let p_dst = a.arg(6u64)
+    let dst_max = a.arg(7u64)
+    let src_status = a.u32(8u64)
+    let pdbs_dst = a.arg(9u64)
+    let flags = a.u32(12u64)
+
+    if src_status == DBSTATUS_S_ISNULL || src_ty == VT_NULL || src_ty == VT_EMPTY {
+        dc_set_out(pcb_dst, pdbs_dst, 0u64, DBSTATUS_S_ISNULL)
+        return S_OK
+    }
+    if p_src == 0u64 || p_dst == 0u64 { return E_INVALIDARG }
+    if !can_convert_pair(src_ty, dst_ty) { return DB_E_UNSUPPORTEDCONVERSION }
+
+    if src_ty == DBTYPE_BYTES && dst_ty == DBTYPE_BYTES {
+        let n = min_u64(src_len, dst_max)
+        if n > 0u64 { copy_guest(p_dst, p_src, n) }
+        dc_set_out(pcb_dst, pdbs_dst, n, if n < src_len { DBSTATUS_S_TRUNCATED } else { DBSTATUS_S_OK })
+        return S_OK
+    }
+    if src_ty == VT_CLSID && dst_ty == VT_CLSID {
+        if dst_max < 16u64 { return DB_E_CANTCONVERTVALUE }
+        copy_guest(p_dst, p_src, 16u64)
+        dc_set_out(pcb_dst, pdbs_dst, 16u64, DBSTATUS_S_OK)
+        return S_OK
+    }
+    let text = match read_db_as_string(src_ty, p_src, src_len, flags) {
+        .Ok(s) => move s
+        .Err(hr) => { return hr }
+    }
+    let trimmed = text.trim()
+    match dst_ty {
+        VT_I1 => {
+            let .Some(v) = try_parse_i64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            if v < -128i64 || v > 127i64 { return DB_E_CANTCONVERTVALUE }
+            wr_u8(p_dst, low_u8(v.cast_unsigned()))
+            dc_set_out(pcb_dst, pdbs_dst, 1u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_UI1 => {
+            let .Some(v) = try_parse_u64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            if v > 255u64 { return DB_E_CANTCONVERTVALUE }
+            wr_u8(p_dst, low_u8(v))
+            dc_set_out(pcb_dst, pdbs_dst, 1u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_I2 => {
+            let .Some(v) = try_parse_i64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            if v < -32768i64 || v > 32767i64 { return DB_E_CANTCONVERTVALUE }
+            wr_u16(p_dst, low_u16(v.cast_unsigned()))
+            dc_set_out(pcb_dst, pdbs_dst, 2u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_UI2 => {
+            let .Some(v) = try_parse_u64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            if v > 65535u64 { return DB_E_CANTCONVERTVALUE }
+            wr_u16(p_dst, low_u16(v))
+            dc_set_out(pcb_dst, pdbs_dst, 2u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_I4 => {
+            let .Some(v) = try_parse_i64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            if v < -2147483648i64 || v > 2147483647i64 { return DB_E_CANTCONVERTVALUE }
+            wr_u32(p_dst, low_u32(v.cast_unsigned()))
+            dc_set_out(pcb_dst, pdbs_dst, 4u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_UI4 => {
+            let .Some(v) = try_parse_u64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            if v > 4294967295u64 { return DB_E_CANTCONVERTVALUE }
+            wr_u32(p_dst, low_u32(v))
+            dc_set_out(pcb_dst, pdbs_dst, 4u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_I8 => {
+            let .Some(v) = try_parse_i64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            wr_u64(p_dst, v.cast_unsigned())
+            dc_set_out(pcb_dst, pdbs_dst, 8u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_UI8 => {
+            let .Some(v) = try_parse_u64(trimmed) else { return DB_E_CANTCONVERTVALUE }
+            wr_u64(p_dst, v)
+            dc_set_out(pcb_dst, pdbs_dst, 8u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_R4 => {
+            let .Ok(v) = (try std.num.parse_f64(trimmed)) else { return DB_E_CANTCONVERTVALUE }
+            wr_u32(p_dst, std.f32.to_bits(v.to_f32()))
+            dc_set_out(pcb_dst, pdbs_dst, 4u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_R8 => {
+            let .Ok(v) = (try std.num.parse_f64(trimmed)) else { return DB_E_CANTCONVERTVALUE }
+            wr_u64(p_dst, std.f64.to_bits(v))
+            dc_set_out(pcb_dst, pdbs_dst, 8u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        VT_BOOL => {
+            let b: u16 = if ascii_eq_ci(trimmed, "true") {
+                0xFFFFu16
+            } else if ascii_eq_ci(trimmed, "false") {
+                0u16
+            } else if try_parse_i64(trimmed) is .Some(v) {
+                if v != 0i64 { 0xFFFFu16 } else { 0u16 }
+            } else {
+                return DB_E_CANTCONVERTVALUE
+            }
+            wr_u16(p_dst, b)
+            dc_set_out(pcb_dst, pdbs_dst, 2u64, DBSTATUS_S_OK)
+            S_OK
+        }
+        DBTYPE_STR => {
+            if dst_max == 0u64 {
+                dc_set_out(pcb_dst, pdbs_dst, 0u64, DBSTATUS_S_TRUNCATED)
+                return S_OK
+            }
+            let raw = std.bytes.of_str(text)
+            let n = min_u64(raw.len(), dst_max - 1u64)
+            for i in 0u64..n { wr_u8(p_dst + i, raw[i]) }
+            wr_u8(p_dst + n, 0u8)
+            dc_set_out(pcb_dst, pdbs_dst, n, if n < raw.len() { DBSTATUS_S_TRUNCATED } else { DBSTATUS_S_OK })
+            S_OK
+        }
+        DBTYPE_WSTR => {
+            let max_chars = dst_max / 2u64
+            if max_chars == 0u64 {
+                dc_set_out(pcb_dst, pdbs_dst, 0u64, DBSTATUS_S_TRUNCATED)
+                return S_OK
+            }
+            let units = win32_rt_base.utf8_to_utf16_units(text)
+            let n = min_u64(units.len(), max_chars - 1u64)
+            for i in 0u64..n { wr_u16(p_dst + i * 2u64, units[i]) }
+            wr_u16(p_dst + n * 2u64, 0u16)
+            dc_set_out(pcb_dst, pdbs_dst, n * 2u64, if n < units.len() { DBSTATUS_S_TRUNCATED } else { DBSTATUS_S_OK })
+            S_OK
+        }
+        _ => DB_E_UNSUPPORTEDCONVERSION
+    }
+}
+
+pub fn oledb_dc_can_convert(a: Win64Args) -> i32 {
+    if can_convert_pair(low_u16(a.rdx), low_u16(a.r8)) { S_OK } else { S_FALSE }
+}
+
+pub fn oledb_dc_get_size(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let src_ty = a.u16(1u64)
+    let dst_ty = a.u16(2u64)
+    let pcb_src = a.arg(3u64)
+    let pcb_dst = a.arg(4u64)
+    let p_src = a.arg(5u64)
+    if pcb_dst == 0u64 { return E_INVALIDARG }
+    if !can_convert_pair(src_ty, dst_ty) { return DB_E_UNSUPPORTEDCONVERSION }
+    if fixed_dbtype_size(dst_ty) is .Some(sz) {
+        wr_u64(pcb_dst, sz)
+        return S_OK
+    }
+    let src_len = if pcb_src != 0u64 { rd_u64(pcb_src) } else { 0u64 }
+    let out_len = if p_src != 0u64 {
+        match read_db_as_string(src_ty, p_src, src_len, 0u32) {
+            .Ok(s) => match dst_ty {
+                DBTYPE_STR => s.len() + 1u64
+                DBTYPE_WSTR => (win32_rt_base.utf8_to_utf16_units(s).len() + 1u64) * 2u64
+                _ => src_len
+            }
+            .Err(_) => src_len
+        }
+    } else {
+        match dst_ty {
+            DBTYPE_STR => 64u64
+            DBTYPE_WSTR => 128u64
+            _ => src_len
+        }
+    }
+    wr_u64(pcb_dst, out_len)
+    S_OK
+}
+
+pub fn oledb_dci_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let c_info = a.u32(1u64).to_u64()
+    let prg_info = a.r9
+    if prg_info == 0u64 { return E_INVALIDARG }
+    wr_u64(prg_info, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_DATA_CONVERT)
+    if base == 0u64 || c_info == 0u64 { return E_INVALIDARG }
+    let ver = st.oledb_dc_versions.lookup(base) ?? 0x0200u32
+    let bytes = c_info * 32u64
+    let buf = co_task_alloc(mut st, bytes)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    zero_bytes(buf, bytes)
+    for i in 0u64..c_info {
+        let ent = buf + i * 32u64
+        wr_u32(ent, 1u32) // DCINFOTYPE_VERSION
+        wr_u16(ent + 8u64, VT_UI4)
+        wr_u32(ent + 16u64, ver)
+    }
+    wr_u64(prg_info, buf)
+    S_OK
+}
+
+pub fn oledb_dci_set_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_DATA_CONVERT)
+    let c_info = a.u32(1u64)
+    let rg_info = a.r8
+    if base == 0u64 || (c_info > 0u32 && rg_info == 0u64) { return E_INVALIDARG }
+    if c_info > 0u32 {
+        st.oledb_dc_versions.insert(base, rd_u32(rg_info + 16u64))
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IRowPosition
+// ---------------------------------------------------------------------------
+
+pub fn oledb_rp_clear(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
+    let .Some(rp) = st.oledb_row_pos.lookup(base) else { return E_INVALIDARG }
+    if rp.rowset_va == 0u64 { return E_UNEXPECTED }
+    st.oledb_row_pos.insert(base, RowPosData {
+        rowset_va: rp.rowset_va
+        chapter: 0u64
+        hrow: 0u64
+        pos_flags: DBPOSITION_NOROW
+    })
+    S_OK
+}
+
+pub fn oledb_rp_get_pos(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
+    if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
+    let .Some(rp) = st.oledb_row_pos.lookup(base) else { return E_INVALIDARG }
+    if rp.rowset_va == 0u64 { return E_UNEXPECTED }
+    wr_u64(a.rdx, rp.chapter)
+    wr_u64(a.r8, rp.hrow)
+    wr_u32(a.r9, rp.pos_flags)
+    S_OK
+}
+
+pub fn oledb_rp_get_rowset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let riid = a.rdx
+    let pp_rs = a.r8
+    if pp_rs == 0u64 { return E_INVALIDARG }
+    wr_u64(pp_rs, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
+    if base == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    let .Some(rp) = st.oledb_row_pos.lookup(base) else { return E_INVALIDARG }
+    if rp.rowset_va == 0u64 { return E_UNEXPECTED }
+    com_qi_ptr(mut st, rp.rowset_va, riid, pp_rs)
+}
+
+pub fn oledb_rp_init(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
+    let p_rs = a.rdx
+    if base == 0u64 || p_rs == 0u64 { return E_INVALIDARG }
+    let .Some(rp) = st.oledb_row_pos.lookup(base) else { return E_INVALIDARG }
+    if rp.rowset_va != 0u64 { return DB_E_ALREADYINITIALIZED }
+    let _ = com_add_ref(mut st, p_rs)
+    st.oledb_row_pos.insert(base, RowPosData {
+        rowset_va: p_rs
+        chapter: 0u64
+        hrow: 0u64
+        pos_flags: DBPOSITION_NOROW
+    })
+    S_OK
+}
+
+pub fn oledb_rp_set_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
+    let .Some(rp) = st.oledb_row_pos.lookup(base) else { return E_INVALIDARG }
+    if rp.rowset_va == 0u64 { return E_UNEXPECTED }
+    let hrow = a.r8
+    let flags = a.u32(3u64)
+    st.oledb_row_pos.insert(base, RowPosData {
+        rowset_va: rp.rowset_va
+        chapter: a.rdx
+        hrow
+        pos_flags: if hrow == 0u64 && flags == DBPOSITION_OK { DBPOSITION_NOROW } else { flags }
+    })
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IErrorRecords + IErrorInfo (stored oldest-first, indexed newest-first)
+// ---------------------------------------------------------------------------
+
+priv fn get_err_rec(st: Win32T3ComAtl1State, base: u64, num: u32) -> Option<StoredErrorRecord> {
+    let .Some(ev) = st.oledb_err_recs.get_view(base) else { return .None }
+    let n = num.to_u64()
+    if n >= ev.records.len() { return .None }
+    .Some(ev.records[ev.records.len() - 1u64 - n])
+}
+
+pub fn oledb_er_add(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    let pei = a.rdx
+    let custom = a.arg(4u64)
+    if base == 0u64 || pei == 0u64 { return E_INVALIDARG }
+    let rec = StoredErrorRecord {
+        hr_error: rd_i32(pei)
+        dw_minor: rd_u32(pei + 4u64)
+        clsid: rd_guid(pei + 8u64) ?? GUID_ZERO
+        iid: rd_guid(pei + 24u64) ?? GUID_ZERO
+        dispid: rd_i32(pei + 40u64)
+        custom_error_va: custom
+    }
+    if custom != 0u64 { let _ = com_add_ref(mut st, custom) }
+    let .Some(ed) = st.oledb_err_recs.remove(base) else {
+        if custom != 0u64 { let _ = com_release(mut st, custom) }
+        return E_INVALIDARG
+    }
+    ed.records.push(rec)
+    st.oledb_err_recs.insert(base, move ed)
+    S_OK
+}
+
+pub fn oledb_er_get_basic(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    let pei = a.r8
+    if base == 0u64 || pei == 0u64 { return E_INVALIDARG }
+    let .Some(rec) = get_err_rec(st, base, a.u32(1u64)) else { return DB_E_BADRECORDNUM }
+    wr_i32(pei, rec.hr_error)
+    wr_u32(pei + 4u64, rec.dw_minor)
+    wr_guid(pei + 8u64, rec.clsid)
+    wr_guid(pei + 24u64, rec.iid)
+    wr_i32(pei + 40u64, rec.dispid)
+    S_OK
+}
+
+pub fn oledb_er_get_custom(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let num = a.u32(1u64)
+    let riid = a.r8
+    let pp_obj = a.r9
+    if pp_obj == 0u64 { return E_INVALIDARG }
+    wr_u64(pp_obj, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    if base == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    let .Some(rec) = get_err_rec(st, base, num) else { return DB_E_BADRECORDNUM }
+    if rec.custom_error_va == 0u64 { return S_OK }
+    com_qi_ptr(mut st, rec.custom_error_va, riid, pp_obj)
+}
+
+pub fn oledb_er_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let num = a.u32(1u64)
+    let pp_ei = a.r9
+    if pp_ei == 0u64 { return E_INVALIDARG }
+    wr_u64(pp_ei, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    if base == 0u64 { return E_INVALIDARG }
+    if get_err_rec(st, base, num).is_none() { return DB_E_BADRECORDNUM }
+    qi_obj_guid(mut st, base, IID_IERRORINFO, pp_ei)
+}
+
+pub fn oledb_er_get_params(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    if base == 0u64 || a.r8 == 0u64 { return E_INVALIDARG }
+    if get_err_rec(st, base, a.u32(1u64)).is_none() { return DB_E_BADRECORDNUM }
+    zero_bytes(a.r8, 24u64)
+    S_OK
+}
+
+pub fn oledb_er_get_count(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
+    let .Some(ev) = st.oledb_err_recs.get_view(base) else { return E_INVALIDARG }
+    wr_u32(a.rdx, low_u32(ev.records.len()))
+    S_OK
+}
+
+pub fn oledb_ei_get_guid(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
+    let g = match get_err_rec(st, base, 0u32) {
+        .Some(r) => r.iid
+        .None => GUID_ZERO
+    }
+    wr_guid(a.rdx, g)
+    S_OK
+}
+
+pub fn oledb_ei_get_source(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if a.rdx == 0u64 { return E_INVALIDARG }
+    wr_u64(a.rdx, bstr_alloc_str(mut st, "OLE DB"))
+    S_OK
+}
+
+pub fn oledb_ei_get_desc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if a.rdx == 0u64 { return E_INVALIDARG }
+    let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
+    let hr = match get_err_rec(st, base, 0u32) {
+        .Some(r) => r.hr_error
+        .None => S_OK
+    }
+    let msg = "OLE DB Error ${format_hex_u32_0x(hr.cast_unsigned())}"
+    wr_u64(a.rdx, bstr_alloc_str(mut st, msg))
+    S_OK
+}
+
+pub fn oledb_ei_get_help_file(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.rdx == 0u64 { return E_INVALIDARG }
+    wr_u64(a.rdx, 0u64)
+    S_OK
+}
+
+pub fn oledb_ei_get_help_ctx(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a.rdx == 0u64 { return E_INVALIDARG }
+    wr_u32(a.rdx, 0u32)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// ClassFactory & DLL exports
+// ---------------------------------------------------------------------------
+
+pub fn oledb_cf_create_instance(
+    mut st: Win32T3ComAtl1State,
+    clsid: port_bytes.Guid,
+    outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
+    if clsid == CLSID_MSDAINITIALIZE {
+        let obj = alloc_obj(mut st, OKIND_OLEDB_DATA_INIT, [VTBL_OLEDB_DATA_INIT])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    if clsid == CLSID_DATALINKS {
+        if iid == IID_IDATAINITIALIZE {
+            let di = alloc_obj(mut st, OKIND_OLEDB_DATA_INIT, [VTBL_OLEDB_DATA_INIT])
+            if di == 0u64 { return E_OUTOFMEMORY }
+            wr_u64(ppv, di)
+            return S_OK
+        }
+        let obj = alloc_obj(mut st, OKIND_OLEDB_DATALINKS, [VTBL_OLEDB_DSLOCATOR, VTBL_OLEDB_DBPROMPT])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        st.oledb_dl_hwnds.insert(obj, 0u64)
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    if clsid == CLSID_OLEDB_CONVERSIONLIBRARY {
+        let obj = alloc_obj(mut st, OKIND_OLEDB_DATA_CONVERT, [VTBL_OLEDB_DATA_CONVERT, VTBL_OLEDB_DC_INFO])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        st.oledb_dc_versions.insert(obj, 0x0200u32)
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    if clsid == CLSID_OLEDB_ROWPOSITIONLIBRARY {
+        let obj = alloc_obj(mut st, OKIND_OLEDB_ROW_POS, [VTBL_OLEDB_ROW_POS])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        st.oledb_row_pos.insert(obj, RowPosData {
+            rowset_va: 0u64
+            chapter: 0u64
+            hrow: 0u64
+            pos_flags: DBPOSITION_NOROW
+        })
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    if clsid == CLSID_EXTENDEDERRORINFO {
+        let obj = alloc_obj(mut st, OKIND_OLEDB_ERR_RECORDS, [VTBL_OLEDB_ERR_RECORDS, VTBL_OLEDB_ERR_INFO])
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        st.oledb_err_recs.insert(obj, ErrorRecordsData { records: Vec.new() })
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn oledb_dll_get_class_object(
+    mut st: Win32T3ComAtl1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = rd_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_MSDAINITIALIZE
+        && clsid != CLSID_DATALINKS
+        && clsid != CLSID_OLEDB_CONVERSIONLIBRARY
+        && clsid != CLSID_OLEDB_ROWPOSITIONLIBRARY
+        && clsid != CLSID_EXTENDEDERRORINFO
+    {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
+    let cf = alloc_obj(mut st, OKIND_OLEDB_CF, [VTBL_CF])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.cf_clsids.insert(cf, clsid)
+    let hr = qi_obj_guid(mut st, cf, iid, ppv)
+    let _ = release_obj_by_base(mut st, cf)
+    hr
+}
+
+pub fn oledb_dll_can_unload_now(st: Win32T3ComAtl1State) -> i32 {
+    if st.oledb_active == 0u32 && st.oledb_locks == 0u32 { S_OK } else { S_FALSE }
+}

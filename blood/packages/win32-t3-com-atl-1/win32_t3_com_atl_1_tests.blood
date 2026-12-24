@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unit tests for win32_t3_com_atl_1 (Wave W5 slot 0xAC).
+
+namespace win32_t3_com_atl_1
+
+priv fn mk_args0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn mk_args1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn mk_args2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn mk_args3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn mk_args4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+
+priv fn call_with_extra(
+    mut st: Win32T3ComAtl1State,
+    va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    invoke_fn(mut st, va, args)
+}
+
+test "register exports counts ordinals preservation and upgrades" {
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-seed a concrete FnPtr, a concrete DataPtr, a WineStub, and a Forward
+    reg.register_export("xolehlp.dll", .Name("GetDtcLocaleResourceHandle"), .FnPtr(0x1111_2222u64))
+    reg.register_export("atl80.dll", .Name("AtlGetVersion"), .DataPtr(0x3333_4444u64))
+    reg.register_export("comsvcs.dll", .Name("DllRegisterServer"), .WineStub { module: "comsvcs.dll", key: .Name("DllRegisterServer"), syscall: false })
+    reg.register_export("oledlg.dll", .Name("OleUIBusyW"), .Forward { dll: "other.dll", key: .Name("Foo") })
+
+    let stats = register_exports(mut reg)
+    assert(stats.fn_added == 271u64)
+    assert(stats.data_added == 0u64)
+    assert(stats.fwd_added == 0u64)
+    assert(stats.ord_added == 206u64)
+    assert(stats.skipped_existing == 2u64)
+
+    // Concrete FnPtr & DataPtr preserved; WineStub & Forward upgraded
+    let r1 = (try reg.resolve_detailed("xolehlp.dll", .Name("GetDtcLocaleResourceHandle"))).ok()
+    assert(r1 is .Some(_))
+    if r1 is .Some(v) { assert(v.target == .FnPtr(0x1111_2222u64)) }
+    let r2 = (try reg.resolve_detailed("atl80.dll", .Name("AtlGetVersion"))).ok()
+    if r2 is .Some(v) { assert(v.target == .DataPtr(0x3333_4444u64)) }
+    let r3 = (try reg.resolve_detailed("comsvcs.dll", .Name("DllRegisterServer"))).ok()
+    if r3 is .Some(v) { assert(v.target is .FnPtr(_)) }
+    let r4 = (try reg.resolve_detailed("oledlg.dll", .Name("OleUIBusyW"))).ok()
+    if r4 is .Some(v) { assert(v.target is .FnPtr(_)) }
+
+    // Ordinal-only coml2.dll #1..#8, #11, #12 registered strictly via .Ordinal(N), NOT .Name("#N")
+    let ords: [u16; 10] = [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 11u16, 12u16]
+    let labels: [str; 10] = ["#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#11", "#12"]
+    for i in 0u64..10u64 {
+        assert(reg.contains_direct("coml2.dll", .Ordinal(ords[i])))
+        assert(!reg.contains_direct("coml2.dll", .Name(labels[i].clone())))
+        assert(export_id_by_name("coml2.dll", labels[i].clone()).is_none())
+        assert(export_id_by_ordinal("coml2.dll", ords[i]).is_some())
+    }
+
+    // Dual ordinal matches named export
+    let id_ver110 = export_id_by_name("atl110.dll", "AtlGetVersion") ?? 999u32
+    assert(ordinal_for_id(id_ver110) == .Some(34u16))
+    assert(export_id_by_ordinal("atl110.dll", 34u16) == .Some(id_ver110))
+    assert(export_id_by_ordinal("olethk32.dll", 18u16) == export_id_by_name("olethk32.dll", "ThkAddAppCompatFlag"))
+    assert(ordinal_exports().len() == 206u64)
+
+    // Idempotent second call
+    let stats2 = register_exports(mut reg)
+    assert(stats2.fn_added == 0u64)
+    assert(stats2.ord_added == 0u64)
+    assert(stats2.skipped_existing == 273u64)
+
+    // Error bounds on register_exports_at
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg2, 0u64, 16u64)).err() == .Some(.NullBase))
+    assert((try register_exports_at(mut reg2, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride))
+    assert((try register_exports_at(mut reg2, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow))
+
+    // is_dispatch_va checks
+    assert(is_dispatch_va(DISPATCH_BASE))
+    assert(is_dispatch_va(DISPATCH_END - DISPATCH_STRIDE))
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(is_dispatch_va(COM_DISPATCH_BASE))
+    assert(is_dispatch_va(ATL_AX_WIN_WNDPROC_VA))
+    assert(is_dispatch_va(IOCS_WNDPROC_VA))
+    assert(is_dispatch_va(ATLTHUNK_DISPATCH_BASE))
+    assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
+    assert(!is_dispatch_va(DISPATCH_BAND_END))
+}
+
+test "state lifecycle new and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else {
+            assert(false)
+            return
+        }
+        assert(!st.is_destroyed())
+        assert(data_exports(st).is_empty())
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(st.is_destroyed())
+        assert(dispatch_by_id(mut st, 0u32, mk_args0()).is_none())
+    }
+}
+
+test "atl versions per user isolation devmode and winmodule" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try new()) else {
+        assert(false)
+        return
+    }
+    assert(dispatch_by_name(mut st, "atl80.dll", "AtlGetVersion", mk_args0()) == .Some(0x0800u64))
+    assert(dispatch_by_name(mut st, "atl100.dll", "AtlGetVersion", mk_args0()) == .Some(0x0A00u64))
+    assert(dispatch_by_name(mut st, "atl110.dll", "AtlGetVersion", mk_args0()) == .Some(0x0B00u64))
+
+    // Separate per-user flags
+    let flag_va = state_heap_alloc(mut st, 4u64, true)
+    assert(dispatch_by_name(mut st, "atl100.dll", "AtlSetPerUserRegistration", mk_args1(1u64)) == .Some(0u64))
+    assert(dispatch_by_name(mut st, "atl100.dll", "AtlGetPerUserRegistration", mk_args1(flag_va)) == .Some(0u64))
+    assert(dispatch_by_name(mut st, "atl110.dll", "AtlGetPerUserRegistration", mk_args1(flag_va + 1u64)) == .Some(0u64))
+    assert(rd_u8(flag_va) == 1u8)
+    assert(rd_u8(flag_va + 1u64) == 0u8)
+    assert(dispatch_by_name(mut st, "atl100.dll", "AtlGetPerUserRegistration", mk_args1(0u64)) == .Some(i32_to_rax(E_POINTER)))
+
+    // HiMetric <-> Pixel (default 96 DPI)
+    let sz_va = state_heap_alloc(mut st, 16u64, true)
+    wr_i32(sz_va, 2540i32)
+    wr_i32(sz_va + 4u64, -5080i32)
+    let _ = dispatch_by_name(mut st, "atl110.dll", "AtlHiMetricToPixel", mk_args2(sz_va, sz_va + 8u64))
+    assert(rd_i32(sz_va + 8u64) == 96i32)
+    assert(rd_i32(sz_va + 12u64) == -192i32)
+    let _ = dispatch_by_name(mut st, "atl110.dll", "AtlPixelToHiMetric", mk_args2(sz_va + 8u64, sz_va))
+    assert(rd_i32(sz_va) == 2540i32)
+    assert(rd_i32(sz_va + 4u64) == -5080i32)
+
+    // AtlDevModeW2A
+    let dmw = state_heap_alloc(mut st, 224u64, true)
+    let dma = state_heap_alloc(mut st, 160u64, true)
+    wr_u16(dmw, 65u16)
+    wr_u16(dmw + 2u64, 66u16)
+    wr_u16(dmw + 68u64, 220u16)
+    wr_u16(dmw + 70u64, 2u16)
+    wr_u8(dmw + 220u64, 0xABu8)
+    wr_u8(dmw + 221u64, 0xCDu8)
+    assert(dispatch_by_name(mut st, "atl80.dll", "AtlDevModeW2A", mk_args2(dma, dmw)) == .Some(dma))
+    assert(rd_u8(dma) == 65u8 && rd_u8(dma + 1u64) == 66u8)
+    assert(rd_u16(dma + 36u64) == 156u16)
+    assert(rd_u8(dma + 156u64) == 0xABu8 && rd_u8(dma + 157u64) == 0xCDu8)
+
+    // AtlWinModule70 init + create-wnd-data + term
+    let wm = state_heap_alloc(mut st, 72u64, true)
+    wr_u32(wm, 72u32)
+    assert(dispatch_by_name(mut st, "atl110.dll", "AtlWinModuleInit", mk_args1(wm)) == .Some(0u64))
+    let cwd = state_heap_alloc(mut st, 24u64, true)
+    let _ = dispatch_by_name(mut st, "atl110.dll", "AtlWinModuleAddCreateWndData", mk_args3(wm, cwd, 0xDEAD_BEEFu64))
+    assert(dispatch_by_name(mut st, "atl110.dll", "AtlWinModuleExtractCreateWndData", mk_args1(wm)) == .Some(0xDEAD_BEEFu64))
+    assert(dispatch_by_name(mut st, "atl110.dll", "AtlWinModuleExtractCreateWndData", mk_args1(wm)) == .Some(0u64))
+    assert(dispatch_by_name(mut st, "atl110.dll", "AtlWinModuleTerm", mk_args2(wm, 0u64)) == .Some(0u64))
+
+    // AtlCreateRegistrar + AtlAxAttachControl 5-interface QI
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        let out_va = state_heap_alloc(mut st, 24u64, true)
+        assert(atl_create_registrar(mut st, out_va) == S_OK)
+        let reg_obj = rd_u64(out_va)
+        assert(reg_obj != 0u64)
+        assert(atl_ax_attach_control(mut st, reg_obj, 0u64, out_va + 8u64) == S_FALSE)
+        let cont = rd_u64(out_va + 8u64)
+        assert(cont != 0u64)
+        if com_qi_guid(mut st, cont, IID_IOLECLIENTSITE) is .Ok(p1) { let _ = com_release(mut st, p1) } else { assert(false) }
+        if com_qi_guid(mut st, cont, IID_IOLECONTAINER) is .Ok(p2) { let _ = com_release(mut st, p2) } else { assert(false) }
+        if com_qi_guid(mut st, cont, IID_IOLEINPLACESITEWINDOWLESS) is .Ok(p3) { let _ = com_release(mut st, p3) } else { assert(false) }
+        if com_qi_guid(mut st, cont, IID_IOLEINPLACEFRAME) is .Ok(p4) { let _ = com_release(mut st, p4) } else { assert(false) }
+        if com_qi_guid(mut st, cont, IID_IOLECONTROLSITE) is .Ok(p5) { let _ = com_release(mut st, p5) } else { assert(false) }
+        let _ = com_release(mut st, cont)
+        let _ = com_release(mut st, reg_obj)
+
+        // AtlIPersistStreamInit_Load returns E_NOTIMPL for valid empty map
+        let stm_out = state_heap_alloc(mut st, 8u64, true)
+        let _ = dispatch_by_name(mut st, "coml2.dll", "CreateILockBytesOnHGlobal", mk_args3(0u64, 1u64, stm_out))
+        let lb = rd_u64(stm_out)
+        let map_va = state_heap_alloc(mut st, 56u64, true)
+        assert(atl_persist_stream_load(st, ATL_VER_110, mk_args2(lb, map_va)) == E_NOTIMPL)
+        let _ = com_release(mut st, lb)
+    }
+
+    st.destroy()
+    }
+}
+
+test "atlthunk wx safe dispatch and lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try new()) else {
+        assert(false)
+        return
+    }
+    let t1 = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_AllocateData", mk_args0()) ?? 0u64
+    let t2 = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_AllocateData", mk_args0()) ?? 0u64
+    assert(t1 != 0u64 && t2 != 0u64 && t1 != t2)
+
+    // Use in-package TransformHRESULT_3216 as target proc to verify rcx substitution!
+    let xform_id = export_id_by_name("olethk32.dll", "TransformHRESULT_3216") ?? 0u32
+    let xform_va = export_token(xform_id) ?? 0u64
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_InitData", mk_args3(t1, xform_va, i32_to_rax(E_NOTIMPL)))
+    let code = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_DataToCode", mk_args1(t1)) ?? 0u64
+    assert(code >= ATLTHUNK_DISPATCH_BASE && code < ATLTHUNK_DISPATCH_END)
+    assert(t1 < DISPATCH_BASE || t1 >= DISPATCH_BAND_END)
+
+    // Calling code replaces rcx=0x9999 with E_NOTIMPL -> returns E_NOTIMPL_16 (0x8000_0001)
+    assert(dispatch_va(mut st, code, mk_args1(0x9999u64)) == .Some(0x8000_0001u64))
+
+    // Re-init with E_FAIL -> returns E_FAIL_16 (0x8000_0008)
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_InitData", mk_args3(t1, xform_va, i32_to_rax(E_FAIL)))
+    assert(dispatch_va(mut st, code, mk_args1(0u64)) == .Some(0x8000_0008u64))
+
+    // Free & null/double-free safety
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_FreeData", mk_args1(t1))
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_FreeData", mk_args1(t1))
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_FreeData", mk_args1(0u64))
+    assert(dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_DataToCode", mk_args1(0u64)) == .Some(0u64))
+    assert(dispatch_va(mut st, code, mk_args1(0u64)) == .Some(0u64))
+
+    // Reuse slot from freelist
+    let t3 = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_AllocateData", mk_args0()) ?? 0u64
+    assert(dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_DataToCode", mk_args1(t3)) == .Some(code))
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_FreeData", mk_args1(t2))
+    let _ = dispatch_by_name(mut st, "atlthunk.dll", "AtlThunk_FreeData", mk_args1(t3))
+    st.destroy()
+    }
+}
+
+test "coml2 cfb roundtrip fmtid props and retail ordinals" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try new()) else {
+        assert(false)
+        return
+    }
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        // FmtIdToPropStgName / PropStgNameToFmtId roundtrip
+        let sc = state_heap_alloc(mut st, 256u64, true)
+        wr_guid(sc, FMTID_SUMMARYINFORMATION)
+        assert(coml2_fmtid_to_prop_stg_name(sc, sc + 32u64) == S_OK)
+        assert(read_wstr_lossy(sc + 32u64, 64u64) == "\x05SummaryInformation")
+        assert(coml2_prop_stg_name_to_fmtid(sc + 32u64, sc + 16u64) == S_OK)
+        assert(rd_guid(sc + 16u64) == .Some(FMTID_SUMMARYINFORMATION))
+
+        let custom = CLSID_NEWMONIKER
+        wr_guid(sc, custom)
+        assert(coml2_fmtid_to_prop_stg_name(sc, sc + 32u64) == S_OK)
+        assert(rd_u16(sc + 32u64) == 5u16)
+        assert(coml2_prop_stg_name_to_fmtid(sc + 32u64, sc + 16u64) == S_OK)
+        assert(rd_guid(sc + 16u64) == .Some(custom))
+
+        // ILockBytes -> StgCreateDocfileOnILockBytes -> stream -> StgOpenStorageOnILockBytes
+        assert(coml2_create_ilockbytes_on_hglobal(mut st, mk_args3(0u64, 1u64, sc)) == S_OK)
+        let lb = rd_u64(sc)
+        assert(coml2_stg_create_docfile_on_lb(mut st, mk_args4(lb, (STGM_READWRITE | STGM_CREATE | STGM_SHARE_EXCLUSIVE).to_u64(), 0u64, sc + 8u64)) == S_OK)
+        let stg = rd_u64(sc + 8u64)
+        assert(coml2_stg_is_storage_ilockbytes(mut st, lb) == S_OK)
+        assert(coml2_ord12_get_doc_bit(mut st, stg) == STG_E_FILENOTFOUND)
+
+        let wole = alloc_temp_wstr(mut st, "\x01Ole")
+        let _ = com_call_raw(mut st, stg, 3u64, [wole, (STGM_READWRITE | STGM_CREATE | STGM_SHARE_EXCLUSIVE).to_u64(), 0u64, 0u64, sc + 16u64])
+        let stm = rd_u64(sc + 16u64)
+        wr_u32(sc + 128u64, OLE_STREAM_VERSION_MAGIC)
+        wr_u32(sc + 132u64, OLE_STREAM_CONVERT_FLAG | OLE_DOCUMENT_BIT)
+        assert(com_call_hr(mut st, stm, 4u64, [sc + 128u64, 8u64, sc + 136u64]) == S_OK)
+        let _ = com_release(mut st, stm)
+        state_heap_free(mut st, wole)
+        let _ = com_release(mut st, stg)
+
+        // Reopen from ILockBytes and inspect GetConvertStg + GetDocumentBitStg
+        assert(coml2_stg_open_storage_on_lb(mut st, lb, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0u32, sc + 8u64) == S_OK)
+        let stg2 = rd_u64(sc + 8u64)
+        assert(coml2_get_convert_stg(mut st, stg2) == S_OK)
+        assert(coml2_ord12_get_doc_bit(mut st, stg2) == S_OK)
+        let _ = com_release(mut st, stg2)
+        let _ = com_release(mut st, lb)
+
+        // #6 StgPropertyLengthAsVariant (VT_LPWSTR "Hi\0" -> 3*2=6 -> aligned 8)
+        wr_u32(sc, VT_LPWSTR.to_u32())
+        wr_u32(sc + 4u64, 3u32)
+        wr_u16(sc + 8u64, 72u16)
+        wr_u16(sc + 10u64, 105u16)
+        wr_u16(sc + 12u64, 0u16)
+        wr_u16(sc + 14u64, 0u16)
+        assert(coml2_ord6_prop_len_as_variant(mk_args4(sc, 16u64, 1252u64, 0u64)) == 8u32)
+
+        // #1..#3 fail closed when .Unavailable
+        assert(coml2_ord1_open_async(mk_args0()) == E_NOTIMPL)
+        assert(coml2_ord2_get_fill_lb(mk_args0()) == E_NOTIMPL)
+        assert(coml2_ord3_get_fill_file(mk_args0()) == E_NOTIMPL)
+
+        // #8 StgPropVariantChangeType: VT_CLSID -> VT_LPWSTR
+        wr_guid(sc + 64u64, custom)
+        zero_bytes(sc, 48u64)
+        wr_u16(sc, VT_CLSID)
+        wr_u64(sc + 8u64, sc + 64u64)
+        assert(call_with_extra(mut st, export_token(export_id_by_ordinal("coml2.dll", 8u16) ?? 0u32) ?? 0u64, [sc + 24u64, sc, 0u64, 0u64, VT_LPWSTR.to_u64()]) == .Some(0u64))
+        assert(rd_u16(sc + 24u64) == VT_LPWSTR)
+        assert(read_wstr_lossy(rd_u64(sc + 32u64), 64u64) == format_guid_braced(custom))
+        assert(propvar_clear(mut st, sc + 24u64) == S_OK)
+
+        // Malformed CFB rejected
+        let bad = Vec.zeroed_u8(512u64)
+        assert(parse_cfb(mut st, bad.view_of()).err() == .Some(STG_E_INVALIDHEADER))
+    }
+    st.destroy()
+    }
+}
+
+test "comsvcs msdaps msdasql oledb32 oledlg olethk32 xolehlp" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try new()) else {
+        assert(false)
+        return
+    }
+    provide { Win32T3ComAtl1Host.Unavailable } {
+        let sc = state_heap_alloc(mut st, 256u64, true)
+
+        // olethk32 16<->32 HRESULT roundtrip
+        let hrs: [i32; 5] = [S_OK, E_NOTIMPL, E_OUTOFMEMORY, E_HANDLE, E_ACCESSDENIED]
+        for i in 0u64..5u64 {
+            let h = hrs[i]
+            let h16 = olethk_hr_32_to_16(h)
+            assert(olethk_hr_16_to_32(h16) == h)
+        }
+        assert(olethk_add_appcompat_flag(mut st, 0x10u32) == S_OK)
+        assert((st.olethk_appcompat & 0x10u32) == 0x10u32)
+
+        // oledlg validation
+        assert(oleui_dialog_cancel(0u64) == OLEUI_ERR_STRUCTURENULL)
+        wr_u32(sc, 4u32)
+        assert(oleui_dialog_cancel(sc) == OLEUI_ERR_CBSTRUCTINCORRECT)
+        wr_u32(sc, 64u32)
+        assert(oleui_dialog_cancel(sc) == OLEUI_CANCEL)
+
+        // xolehlp lifecycle
+        wr_guid(sc, IID_ITRANSACTIONDISPENSER)
+        assert(xole_dtc_get_tx_mgr_a(mut st, 0u64, sc, sc + 16u64) == S_OK)
+        let disp = rd_u64(sc + 16u64)
+        assert(com_call_raw(mut st, disp, 4u64, [0u64, 4096u64, 0u64, 0u64, sc + 24u64]) == .Some(0u64))
+        let tx = rd_u64(sc + 24u64)
+        assert(com_call_hr(mut st, tx, 5u64, [sc + 64u64]) == S_OK)
+        assert(rd_i32(sc + 80u64) == 4096i32)
+        assert(com_call_hr(mut st, tx, 3u64, [0u64, 0u64, 0u64]) == S_OK)
+        assert(com_call_hr(mut st, tx, 3u64, [0u64, 0u64, 0u64]) == XACT_E_NOTRANSACTION)
+        let _ = com_release(mut st, tx)
+        let _ = com_release(mut st, disp)
+
+        // msdaps RowServer + accessor + DllCanUnloadNow
+        assert(msdaps_dll_can_unload_now(st) == S_OK)
+        wr_guid(sc, CLSID_WINE_ROW_SERVER)
+        wr_guid(sc + 16u64, IID_ICLASSFACTORY)
+        assert(msdaps_dll_get_class_object(mut st, sc, sc + 16u64, sc + 32u64) == S_OK)
+        assert(msdaps_dll_can_unload_now(st) == S_FALSE)
+        let cf = rd_u64(sc + 32u64)
+        wr_guid(sc + 16u64, IID_IWINEROWSERVER)
+        assert(com_call_hr(mut st, cf, 3u64, [0u64, sc + 16u64, sc + 40u64]) == S_OK)
+        let rs = rd_u64(sc + 40u64)
+        assert(com_call_raw(mut st, rs, 22u64, [1u64, 0u64, 0u64, 0u64, sc + 48u64, 0u64]) == .Some(0u64))
+        let hacc = rd_u64(sc + 48u64)
+        assert(hacc == 1u64)
+        assert(com_call_hr(mut st, rs, 24u64, [hacc, sc + 56u64]) == S_OK)
+        assert(rd_u32(sc + 56u64) == 0u32)
+        let _ = com_release(mut st, rs)
+        let _ = com_release(mut st, cf)
+        assert(msdaps_dll_can_unload_now(st) == S_OK)
+
+        // oledb32 IDataConvert (13 Win64 args: I4 -> WSTR)
+        wr_guid(sc, CLSID_OLEDB_CONVERSIONLIBRARY)
+        wr_guid(sc + 16u64, IID_ICLASSFACTORY)
+        assert(oledb_dll_get_class_object(mut st, sc, sc + 16u64, sc + 32u64) == S_OK)
+        let dcf = rd_u64(sc + 32u64)
+        wr_guid(sc + 16u64, IID_IDATACONVERT)
+        assert(com_call_hr(mut st, dcf, 3u64, [0u64, sc + 16u64, sc + 40u64]) == S_OK)
+        let dc = rd_u64(sc + 40u64)
+        wr_i32(sc + 64u64, -12345i32)
+        assert(com_call_raw(mut st, dc, 3u64, [
+            VT_I4.to_u64(), DBTYPE_WSTR.to_u64(), 4u64, sc + 72u64, sc + 64u64,
+            sc + 128u64, 64u64, 0u64, sc + 80u64, 0u64, 0u64, 0u64,
+        ]) == .Some(0u64))
+        assert(rd_u32(sc + 80u64) == DBSTATUS_S_OK)
+        assert(read_wstr_lossy(sc + 128u64, 32u64) == "-12345")
+        let _ = com_release(mut st, dc)
+        let _ = com_release(mut st, dcf)
+        assert(oledb_dll_can_unload_now(st) == S_OK)
+
+        // comsvcs SharedPropertyGroupManager + NewMoniker CF QI(IParseDisplayName)
+        wr_guid(sc, CLSID_SHAREDPROPERTYGROUPMANAGER)
+        wr_guid(sc + 16u64, IID_ICLASSFACTORY)
+        assert(comsvcs_dll_get_class_object(mut st, sc, sc + 16u64, sc + 32u64) == S_OK)
+        let gcf = rd_u64(sc + 32u64)
+        wr_guid(sc + 16u64, IID_ISHAREDPROPERTYGROUPMANAGER)
+        assert(com_call_hr(mut st, gcf, 3u64, [0u64, sc + 16u64, sc + 40u64]) == S_OK)
+        let gm = rd_u64(sc + 40u64)
+        let wg = alloc_temp_wstr(mut st, "Grp")
+        assert(com_call_raw(mut st, gm, 7u64, [wg, sc + 64u64, sc + 68u64, sc + 72u64, sc + 48u64]) == .Some(0u64))
+        let grp = rd_u64(sc + 48u64)
+        assert(rd_u16(sc + 72u64) == 0u16)
+        assert(com_call_hr(mut st, grp, 7u64, [1u64, sc + 72u64, sc + 56u64]) == S_OK)
+        let prop = rd_u64(sc + 56u64)
+        zero_bytes(sc + 128u64, 48u64)
+        wr_u16(sc + 128u64, VT_I4)
+        wr_i32(sc + 136u64, 777i32)
+        assert(com_call_hr(mut st, prop, 8u64, [sc + 128u64]) == S_OK)
+        assert(com_call_hr(mut st, prop, 7u64, [sc + 152u64]) == S_OK)
+        assert(rd_i32(sc + 160u64) == 777i32)
+        state_heap_free(mut st, wg)
+        let _ = com_release(mut st, prop)
+        let _ = com_release(mut st, grp)
+        let _ = com_release(mut st, gm)
+        let _ = com_release(mut st, gcf)
+        assert(comsvcs_dll_can_unload_now(st) == S_OK)
+
+        // msdasql enumerator empty rowset when ODBC unavailable
+        wr_guid(sc, CLSID_MSDASQL_ENUMERATOR)
+        wr_guid(sc + 16u64, IID_ICLASSFACTORY)
+        assert(msdasql_dll_get_class_object(mut st, sc, sc + 16u64, sc + 32u64) == S_OK)
+        let ecf = rd_u64(sc + 32u64)
+        wr_guid(sc + 16u64, IID_ISOURCESROWSET)
+        assert(com_call_hr(mut st, ecf, 3u64, [0u64, sc + 16u64, sc + 40u64]) == S_OK)
+        let en = rd_u64(sc + 40u64)
+        wr_guid(sc + 16u64, IID_IROWSET)
+        assert(com_call_raw(mut st, en, 3u64, [0u64, sc + 16u64, 0u64, 0u64, sc + 48u64]) == .Some(0u64))
+        let ers = rd_u64(sc + 48u64)
+        assert(ers != 0u64)
+        let _ = com_release(mut st, ers)
+        let _ = com_release(mut st, en)
+        let _ = com_release(mut st, ecf)
+        assert(msdasql_dll_can_unload_now(st) == S_OK)
+    }
+    st.destroy()
+    }
+}

@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msdaps.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/msdaps/{main.c,row_server.c,msdaps.idl}).
+// Copyright 2009-2010 Huw Davies, and the Wine project authors.
+
+/// `msdaps.dll`: OLE DB Proxy/Stub Factory and Row/Rowset Marshaling Server
+/// (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`,
+/// `DllUnregisterServer`, `IPSFactoryBuffer`, `IMarshal`, `IWineRowServer`).
+namespace win32_t3_com_atl_1
+
+priv fn msdaps_create_psf(mut st: Win32T3ComAtl1State) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    alloc_obj(mut st, OKIND_MSDAPS_PSF, [VTBL_MSDAPS_PSF])
+}
+
+pub fn msdaps_create_marshal(mut st: Win32T3ComAtl1State, clsid: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let base = alloc_obj(mut st, OKIND_MSDAPS_MARSHAL, [VTBL_MSDAPS_MARSHAL])
+    if base != 0u64 { st.msdaps_marshals.insert(base, clsid) }
+    base
+}
+
+pub fn msdaps_create_row_server(
+    mut st: Win32T3ComAtl1State,
+    proxy_clsid: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let marshal_va = msdaps_create_marshal(mut st, proxy_clsid)
+    if marshal_va == 0u64 { return 0u64 }
+    let base = alloc_obj(mut st, OKIND_MSDAPS_ROW_SERVER, [VTBL_MSDAPS_ROW_SERVER])
+    if base == 0u64 {
+        let _ = release_obj_by_base(mut st, marshal_va)
+        return 0u64
+    }
+    st.msdaps_servers.insert(base, RowServerData {
+        marshal_va
+        inner_unk: 0u64
+        next_accessor: 1u64
+        accessors: Vec.new()
+    })
+    base
+}
+
+pub fn msdaps_psf_create_proxy(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let riid = a.arg(2u64)
+    let pp_proxy = a.arg(3u64)
+    let ppv = a.arg(4u64)
+    write_null_out(pp_proxy)
+    write_null_out(ppv)
+    if riid == 0u64 || pp_proxy == 0u64 || ppv == 0u64 { return E_POINTER }
+    E_NOINTERFACE
+}
+
+pub fn msdaps_psf_create_stub(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let riid = a.arg(1u64)
+    let pp_stub = a.arg(3u64)
+    write_null_out(pp_stub)
+    if riid == 0u64 || pp_stub == 0u64 { return E_POINTER }
+    E_NOINTERFACE
+}
+
+pub fn msdaps_marshal_get_unmarshal(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p_cid = a.arg(6u64)
+    if p_cid == 0u64 { return E_POINTER }
+    let base = resolve_obj_base(st, a.arg(0u64), OKIND_MSDAPS_MARSHAL)
+    let .Some(cid) = st.msdaps_marshals.lookup(base) else { return E_POINTER }
+    wr_guid(p_cid, cid)
+    S_OK
+}
+
+pub fn msdaps_marshal_get_size_max(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let p_size = a.arg(6u64)
+    if p_size == 0u64 { return E_POINTER }
+    wr_u32(p_size, 16u32)
+    S_OK
+}
+
+pub fn msdaps_marshal_interface(a: Win64Args) -> i32 {
+    if a.rcx == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return E_POINTER }
+    E_NOTIMPL
+}
+
+pub fn msdaps_unmarshal_interface(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.r9)
+    if a.rcx == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_POINTER }
+    E_NOTIMPL
+}
+
+pub fn msdaps_release_marshal_data(a: Win64Args) -> i32 {
+    if a.rcx == 0u64 || a.rdx == 0u64 { return E_POINTER }
+    S_OK
+}
+
+pub fn msdaps_rs_set_inner(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_MSDAPS_ROW_SERVER)
+    if base == 0u64 { return E_POINTER }
+    let inner = a.rdx
+    if inner != 0u64 { let _ = com_add_ref(mut st, inner) }
+    let .Some(d) = st.msdaps_servers.remove(base) else { return E_POINTER }
+    let old = d.inner_unk
+    d.inner_unk = inner
+    st.msdaps_servers.insert(base, move d)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    S_OK
+}
+
+pub fn msdaps_rs_get_marshal(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let out = a.rdx
+    if out == 0u64 { return E_POINTER }
+    let base = resolve_obj_base(st, a.rcx, OKIND_MSDAPS_ROW_SERVER)
+    let .Some(dv) = st.msdaps_servers.get_view(base) else { return E_POINTER }
+    let m = dv.marshal_va
+    let _ = add_ref_obj(mut st, m)
+    wr_u64(out, m)
+    S_OK
+}
+
+pub fn msdaps_rs_notimpl_get_next(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.arg(4u64))
+    E_NOTIMPL
+}
+
+pub fn msdaps_rs_notimpl_get_at(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(a.arg(7u64))
+    E_NOTIMPL
+}
+
+pub fn msdaps_rs_notimpl_get_props(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pc = a.arg(3u64)
+    if pc != 0u64 { wr_u32(pc, 0u32) }
+    write_null_out(a.arg(4u64))
+    E_NOTIMPL
+}
+
+pub fn acc_add_ref_list(mut list: Vec<AccessorRec>, h: u64, pc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    for i in 0u64..list.len() {
+        let rec = list[i]
+        if rec.handle == h {
+            let next = sat_add_u32(rec.refs, 1u32)
+            list[i] = AccessorRec { handle: rec.handle, flags: rec.flags, refs: next }
+            if pc != 0u64 { wr_u32(pc, next) }
+            return S_OK
+        }
+    }
+    DB_E_BADACCESSORHANDLE
+}
+
+pub fn acc_create_list(
+    mut list: Vec<AccessorRec>,
+    mut next_h: u64,
+    dw_flags: u32,
+    ph: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph == 0u64 { return E_INVALIDARG }
+    let h = next_h
+    let inc = wrap_add64(next_h, 1u64)
+    next_h = if inc == 0u64 { 1u64 } else { inc }
+    list.push(AccessorRec { handle: h, flags: dw_flags, refs: 1u32 })
+    wr_u64(ph, h)
+    S_OK
+}
+
+pub fn acc_get_bindings_list(
+    list: [AccessorRec],
+    h: u64,
+    pdw_flags: u64,
+    pc_bindings: u64,
+    prg_bindings: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_flags == 0u64 || pc_bindings == 0u64 || prg_bindings == 0u64 { return E_INVALIDARG }
+    for i in 0u64..list.len() {
+        let rec = list[i]
+        if rec.handle == h {
+            wr_u32(pdw_flags, rec.flags)
+            wr_u64(pc_bindings, 0u64)
+            wr_u64(prg_bindings, 0u64)
+            return S_OK
+        }
+    }
+    DB_E_BADACCESSORHANDLE
+}
+
+pub fn acc_release_list(mut list: Vec<AccessorRec>, h: u64, pc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    for i in 0u64..list.len() {
+        let rec = list[i]
+        if rec.handle == h {
+            let rem = sat_sub_u32(rec.refs, 1u32)
+            if rem == 0u32 {
+                let last = list.len() - 1u64
+                if i != last { list[i] = list[last] }
+                let _ = (try list.pop()).ok()
+            } else {
+                list[i] = AccessorRec { handle: rec.handle, flags: rec.flags, refs: rem }
+            }
+            if pc != 0u64 { wr_u32(pc, rem) }
+            return S_OK
+        }
+    }
+    DB_E_BADACCESSORHANDLE
+}
+
+pub fn msdaps_rs_acc_add_ref(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(d) = st.msdaps_servers.remove(base) else { return E_POINTER }
+    let hr = acc_add_ref_list(mut d.accessors, a.rdx, a.r8)
+    st.msdaps_servers.insert(base, move d)
+    hr
+}
+
+pub fn msdaps_rs_acc_create(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(d) = st.msdaps_servers.remove(base) else { return E_POINTER }
+    let hr = acc_create_list(mut d.accessors, mut d.next_accessor, a.u32(1u64), a.arg(5u64))
+    st.msdaps_servers.insert(base, move d)
+    hr
+}
+
+pub fn msdaps_rs_acc_get_bindings(st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(dv) = st.msdaps_servers.get_view(base) else { return E_POINTER }
+    acc_get_bindings_list(dv.accessors.view_of(), a.rdx, a.r8, a.r9, a.arg(4u64))
+}
+
+pub fn msdaps_rs_acc_release(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(d) = st.msdaps_servers.remove(base) else { return E_POINTER }
+    let hr = acc_release_list(mut d.accessors, a.rdx, a.r8)
+    st.msdaps_servers.insert(base, move d)
+    hr
+}
+
+pub fn msdaps_cf_create_instance(
+    mut st: Win32T3ComAtl1State,
+    clsid: port_bytes.Guid,
+    outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    write_null_out(ppv)
+    if ppv == 0u64 || riid == 0u64 { return E_POINTER }
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(iid) = rd_guid(riid) else { return E_POINTER }
+    let obj = if clsid == CLSID_WINE_ROW_SERVER {
+        msdaps_create_row_server(mut st, CLSID_WINE_ROW_PROXY)
+    } else if clsid == CLSID_WINE_ROW_PROXY {
+        msdaps_create_marshal(mut st, CLSID_WINE_ROW_PROXY)
+    } else if clsid == CLSID_WINE_ROWSET_SERVER {
+        msdaps_create_row_server(mut st, CLSID_WINE_ROWSET_PROXY)
+    } else if clsid == CLSID_WINE_ROWSET_PROXY {
+        msdaps_create_marshal(mut st, CLSID_WINE_ROWSET_PROXY)
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let hr = qi_obj_guid(mut st, obj, iid, ppv)
+    let _ = release_obj_by_base(mut st, obj)
+    hr
+}
+
+pub fn msdaps_dll_get_class_object(
+    mut st: Win32T3ComAtl1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    write_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 || ppv == 0u64 { return E_POINTER }
+    let .Some(clsid) = rd_guid(rclsid) else { return E_POINTER }
+    let .Some(iid) = rd_guid(riid) else { return E_POINTER }
+    if clsid == CLSID_PSFACTORYBUFFER {
+        let obj = msdaps_create_psf(mut st)
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = qi_obj_guid(mut st, obj, iid, ppv)
+        let _ = release_obj_by_base(mut st, obj)
+        return hr
+    }
+    if clsid != CLSID_WINE_ROW_SERVER
+        && clsid != CLSID_WINE_ROW_PROXY
+        && clsid != CLSID_WINE_ROWSET_SERVER
+        && clsid != CLSID_WINE_ROWSET_PROXY
+    {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let cf = alloc_obj(mut st, OKIND_MSDAPS_CF, [VTBL_CF])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.cf_clsids.insert(cf, clsid)
+    let hr = qi_obj_guid(mut st, cf, iid, ppv)
+    let _ = release_obj_by_base(mut st, cf)
+    hr
+}
+
+pub fn msdaps_dll_can_unload_now(st: Win32T3ComAtl1State) -> i32 {
+    if st.msdaps_locks == 0u32 && st.msdaps_active == 0u32 { S_OK } else { S_FALSE }
+}

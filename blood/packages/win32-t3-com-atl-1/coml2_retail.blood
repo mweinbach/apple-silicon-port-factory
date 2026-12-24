@@ -1,0 +1,1104 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/coml2/retail.rs
+// (verified retail x64 coml2.dll ordinal-only exports #1..#8, #11, #12).
+// Copyright 1999 Francis Beaudet, 2005 Juan Lang, and the Wine project authors.
+
+/// `coml2.dll` ordinal-only (`-noname`) exports registered strictly via
+/// `ExportKey.Ordinal(N)`:
+/// - `#1` `StgOpenAsyncDocfileOnIFillLockBytes` (host-delegated)
+/// - `#2` `StgGetIFillLockBytesOnILockBytes` (host-delegated)
+/// - `#3` `StgGetIFillLockBytesOnFile` (host-delegated)
+/// - `#4` `StgConvertVariantToProperty` (host-delegated)
+/// - `#5` `StgConvertPropertyToVariant` (host-delegated)
+/// - `#6` `StgPropertyLengthAsVariant`
+/// - `#7` `StgOpenStorageOnHandle` + `HandleLockBytes`
+/// - `#8` `StgPropVariantChangeType`
+/// - `#11` `DfGetClass`
+/// - `#12` `GetDocumentBitStg`
+namespace win32_t3_com_atl_1
+
+priv const MAX_PROP_DEPTH: u32 = 16u32
+priv const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002u32
+priv const FILE_BEGIN: u32 = 0u32
+
+// ---------------------------------------------------------------------------
+// #1..#5: delegated to `Win32T3ComAtl1Host` (fail closed when .Unavailable)
+// ---------------------------------------------------------------------------
+
+pub fn coml2_ord1_open_async(a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    Win32T3ComAtl1Host.stg_open_async_docfile(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)
+}
+
+pub fn coml2_ord2_get_fill_lb(a: Win64Args) -> i32 needs { Win32T3ComAtl1Host } {
+    Win32T3ComAtl1Host.stg_get_fill_on_lockbytes(a.rcx, a.rdx)
+}
+
+pub fn coml2_ord3_get_fill_file(a: Win64Args) -> i32 needs { Win32T3ComAtl1Host } {
+    Win32T3ComAtl1Host.stg_get_fill_on_file(a.rcx, a.rdx)
+}
+
+pub fn coml2_ord4_var_to_prop(a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    Win32T3ComAtl1Host.stg_convert_var_to_prop(
+        a.rcx,
+        a.u16(1u64),
+        a.r8,
+        a.r9,
+        a.u32(4u64),
+        a.u8(5u64),
+        a.arg(6u64),
+    )
+}
+
+pub fn coml2_ord5_prop_to_var(a: Win64Args) -> u8 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    Win32T3ComAtl1Host.stg_convert_prop_to_var(a.rcx, a.u16(1u64), a.r8, a.r9)
+}
+
+// ---------------------------------------------------------------------------
+// #6: StgPropertyLengthAsVariant
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PropMeasure {
+    pos: u64
+    code_page: u16
+    aux_bytes: u32
+}
+
+priv fn pm_add_aux(mut m: PropMeasure, size: u32) -> Result<(), u32> {
+    if size == 0u32 { return .Ok(()) }
+    let .Some(plus) = checked_add32(size, 7u32) else { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let aligned = plus & 0xFFFF_FFF8u32
+    let .Some(tot) = checked_add32(m.aux_bytes, aligned) else { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    m.aux_bytes = tot
+    .Ok(())
+}
+
+priv fn pm_take_span(mut m: PropMeasure, len: u64, n: u64) -> Result<u64, u32> {
+    let .Some(end) = checked_add64(m.pos, n) else { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    if end > len { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let start = m.pos
+    m.pos = end
+    .Ok(start)
+}
+
+priv fn pm_take_u32(mut m: PropMeasure, buf: [u8]) -> Result<u32, u32> {
+    let start = match pm_take_span(mut m, buf.len(), 4u64) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    let v = buf[start].to_u32()
+        | (buf[start + 1u64].to_u32() << 8u32)
+        | (buf[start + 2u64].to_u32() << 16u32)
+        | (buf[start + 3u64].to_u32() << 24u32)
+    .Ok(v)
+}
+
+priv fn pm_align4(mut m: PropMeasure, len: u64) -> Result<(), u32> {
+    let pad = (4u64 - (m.pos & 3u64)) & 3u64
+    if pad == 0u64 { return .Ok(()) }
+    match pm_take_span(mut m, len, pad) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn pm_elem_variant_size(base: u16) -> Result<u32, u32> {
+    match base {
+        VT_I1 | VT_UI1 => .Ok(1u32)
+        VT_I2 | VT_UI2 | VT_BOOL => .Ok(2u32)
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => .Ok(4u32)
+        VT_R8 | VT_CY | VT_DATE | VT_I8 | VT_UI8 | VT_FILETIME
+        | VT_BSTR | VT_LPSTR | VT_LPWSTR => .Ok(8u32)
+        VT_CLSID | VT_CF => .Ok(16u32)
+        VT_VARIANT => .Ok(24u32)
+        _ => .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+}
+
+priv fn pm_scalar_width(base: u16) -> Result<u64, u32> {
+    match base {
+        VT_EMPTY | VT_NULL => .Ok(0u64)
+        VT_I1 | VT_UI1 => .Ok(1u64)
+        VT_I2 | VT_UI2 | VT_BOOL => .Ok(2u64)
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => .Ok(4u64)
+        VT_R8 | VT_CY | VT_DATE | VT_I8 | VT_UI8 | VT_FILETIME => .Ok(8u64)
+        VT_DECIMAL | VT_CLSID => .Ok(16u64)
+        _ => .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+}
+
+priv fn pm_has_nul_u8(buf: [u8], start: u64, cb: u64) -> bool {
+    for i in 0u64..cb {
+        if buf[start + i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn pm_has_nul_u16(buf: [u8], start: u64, cb: u64) -> bool {
+    let pairs = cb / 2u64
+    for i in 0u64..pairs {
+        let o = start + i * 2u64
+        if buf[o] == 0u8 && buf[o + 1u64] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn pm_ansi_to_utf16_bytes(cp_raw: u16, buf: [u8], start: u64, cb: u64) -> Result<u32, u32> needs {
+    Win32T3ComAtl1Host
+} {
+    if cb == 0u64 { return .Ok(0u32) }
+    if cp_raw == CP_UNICODE {
+        if (cb & 1u64) != 0u64 || cb > std.u32.MAX.to_u64() { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+        return .Ok(low_u32(cb))
+    }
+    let cp = if cp_raw == 0u16 { Win32T3ComAtl1Host.get_acp() } else { cp_raw.to_u32() }
+    let flags = if cp == CP_UTF8_U32 { 8u32 } else { 0u32 }
+    let sub: Vec<u8> = Vec.with_capacity(cb)
+    for i in 0u64..cb { sub.push(buf[start + i]) }
+    let .Some(units) = Win32T3ComAtl1Host.multi_byte_to_wide_char(cp, flags, sub.view_of()) else {
+        return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+    if units.is_empty() || units.len() > std.u32.MAX.to_u64() / 2u64 {
+        return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+    .Ok(low_u32(units.len() * 2u64))
+}
+
+priv fn pm_utf16_to_acp_bytes(buf: [u8], start: u64, cb: u64) -> Result<u32, u32> needs {
+    Win32T3ComAtl1Host
+} {
+    if cb == 0u64 { return .Ok(0u32) }
+    if (cb & 1u64) != 0u64 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let cnt = cb / 2u64
+    let units: Vec<u16> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        let o = start + i * 2u64
+        units.push(buf[o].to_u16() | (buf[o + 1u64].to_u16() << 8u16))
+    }
+    let .Some(bytes) = Win32T3ComAtl1Host.wide_char_to_multi_byte(Win32T3ComAtl1Host.get_acp(), units.view_of()) else {
+        return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+    if bytes.is_empty() || bytes.len() > std.u32.MAX.to_u64() {
+        return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+    .Ok(low_u32(bytes.len()))
+}
+
+priv fn pm_measure_lpstr(mut m: PropMeasure, buf: [u8]) -> Result<(), u32> needs {
+    Win32T3ComAtl1Host
+} {
+    let cb = match pm_take_u32(mut m, buf) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    if cb == 0u64 { return .Ok(()) }
+    if cb > MAX_STR_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let start = match pm_take_span(mut m, buf.len(), cb) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    if m.code_page == CP_UNICODE {
+        if (cb & 1u64) != 0u64 || !pm_has_nul_u16(buf, start, cb) {
+            return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+        }
+        let acp_cb = match pm_utf16_to_acp_bytes(buf, start, cb) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        return pm_add_aux(mut m, acp_cb)
+    }
+    if !pm_has_nul_u8(buf, start, cb) { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    pm_add_aux(mut m, low_u32(cb))
+}
+
+priv fn pm_measure_lpwstr(mut m: PropMeasure, buf: [u8]) -> Result<(), u32> {
+    let cch = match pm_take_u32(mut m, buf) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    if cch == 0u64 { return .Ok(()) }
+    let .Some(cb) = checked_mul64(cch, 2u64) else { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    if cb > MAX_STR_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let start = match pm_take_span(mut m, buf.len(), cb) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    if !pm_has_nul_u16(buf, start, cb) { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    pm_add_aux(mut m, low_u32(cb))
+}
+
+priv fn pm_measure_bstr(mut m: PropMeasure, buf: [u8]) -> Result<(), u32> needs {
+    Win32T3ComAtl1Host
+} {
+    let cb = match pm_take_u32(mut m, buf) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return .Err(e) }
+    }
+    if cb == 0u64 { return .Ok(()) }
+    if cb > MAX_STR_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let start = match pm_take_span(mut m, buf.len(), cb) {
+        .Ok(s) => s
+        .Err(e) => { return .Err(e) }
+    }
+    let u16_cb: u32 = if m.code_page == CP_UNICODE {
+        if (cb & 1u64) != 0u64 || buf[start + cb - 2u64] != 0u8 || buf[start + cb - 1u64] != 0u8 {
+            return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+        }
+        low_u32(cb)
+    } else {
+        if buf[start + cb - 1u64] != 0u8 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+        match pm_ansi_to_utf16_bytes(m.code_page, buf, start, cb) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let .Some(tot) = checked_add32(u16_cb, 4u32) else { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    pm_add_aux(mut m, tot)
+}
+
+priv fn pm_measure_cf(mut m: PropMeasure, buf: [u8]) -> Result<(), u32> {
+    let cb = match pm_take_u32(mut m, buf) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    if cb < 4u32 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    if pm_take_u32(mut m, buf) is .Err(e) { return .Err(e) }
+    let dlen = cb - 4u32
+    if dlen.to_u64() > MAX_PROP_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    if pm_take_span(mut m, buf.len(), dlen.to_u64()) is .Err(e) { return .Err(e) }
+    pm_add_aux(mut m, dlen)
+}
+
+priv fn pm_measure_value(mut m: PropMeasure, buf: [u8], depth: u32) -> Result<(), u32> needs {
+    Win32T3ComAtl1Host
+} {
+    if depth > MAX_PROP_DEPTH { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let raw_vt = match pm_take_u32(mut m, buf) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    if raw_vt > 0xFFFFu32 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let vt = low_u16(raw_vt.to_u64())
+    if (vt & VT_BYREF) != 0u16 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    if (vt & VT_ARRAY) != 0u16 { return .Err(STATUS_NOT_SUPPORTED_U32) }
+    if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & (VT_VECTOR ^ 0xFFFFu16)
+        if base == VT_EMPTY || base == VT_NULL || base == VT_BLOB || base == VT_BLOB_OBJECT {
+            return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+        }
+        let elem_sz = match pm_elem_variant_size(base) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let count = match pm_take_u32(mut m, buf) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let .Some(arr_b) = checked_mul32(count, elem_sz) else {
+            return .Err(HRESULT_ERROR_INVALID_DATA_U32)
+        }
+        if arr_b.to_u64() > MAX_PROP_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+        if pm_add_aux(mut m, arr_b) is .Err(e) { return .Err(e) }
+        let cnt = count.to_u64()
+        if base == VT_LPSTR {
+            for _ in 0u64..cnt {
+                if pm_measure_lpstr(mut m, buf) is .Err(e) { return .Err(e) }
+                if pm_align4(mut m, buf.len()) is .Err(e) { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        if base == VT_LPWSTR {
+            for _ in 0u64..cnt {
+                if pm_measure_lpwstr(mut m, buf) is .Err(e) { return .Err(e) }
+                if pm_align4(mut m, buf.len()) is .Err(e) { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        if base == VT_BSTR {
+            for _ in 0u64..cnt {
+                if pm_measure_bstr(mut m, buf) is .Err(e) { return .Err(e) }
+                if pm_align4(mut m, buf.len()) is .Err(e) { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        if base == VT_CF {
+            for _ in 0u64..cnt {
+                if pm_measure_cf(mut m, buf) is .Err(e) { return .Err(e) }
+                if pm_align4(mut m, buf.len()) is .Err(e) { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        if base == VT_VARIANT {
+            for _ in 0u64..cnt {
+                if pm_measure_value(mut m, buf, depth + 1u32) is .Err(e) { return .Err(e) }
+                if pm_align4(mut m, buf.len()) is .Err(e) { return .Err(e) }
+            }
+            return .Ok(())
+        }
+        let w = match pm_scalar_width(base) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let .Some(tot) = checked_mul64(cnt, w) else { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+        return match pm_take_span(mut m, buf.len(), tot) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+    }
+    match vt {
+        VT_EMPTY | VT_NULL => .Ok(())
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_BOOL | VT_I4 | VT_UI4 | VT_R4 | VT_ERROR
+        | VT_INT | VT_UINT | VT_R8 | VT_CY | VT_DATE | VT_I8 | VT_UI8 | VT_FILETIME
+        | VT_DECIMAL => {
+            let w = match pm_scalar_width(vt) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            match pm_take_span(mut m, buf.len(), w) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        VT_CLSID => {
+            if pm_add_aux(mut m, 16u32) is .Err(e) { return .Err(e) }
+            match pm_take_span(mut m, buf.len(), 16u64) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        VT_BLOB | VT_BLOB_OBJECT => {
+            let cb = match pm_take_u32(mut m, buf) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            if cb.to_u64() > MAX_PROP_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+            if pm_take_span(mut m, buf.len(), cb.to_u64()) is .Err(e) { return .Err(e) }
+            pm_add_aux(mut m, cb)
+        }
+        VT_CF => {
+            if pm_add_aux(mut m, 16u32) is .Err(e) { return .Err(e) }
+            pm_measure_cf(mut m, buf)
+        }
+        VT_LPSTR => pm_measure_lpstr(mut m, buf)
+        VT_LPWSTR => pm_measure_lpwstr(mut m, buf)
+        VT_BSTR => pm_measure_bstr(mut m, buf)
+        66u16 | 67u16 | 68u16 | 69u16 | 73u16 => .Err(STATUS_NOT_SUPPORTED_U32)
+        _ => .Err(HRESULT_ERROR_INVALID_DATA_U32)
+    }
+}
+
+priv fn measure_prop_len(pprop: u64, cb_prop: u32, code_page: u16) -> Result<u32, u32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if pprop == 0u64 { return .Err(STATUS_INVALID_PARAMETER_U32) }
+    if cb_prop < 4u32 || (cb_prop & 3u32) != 0u32 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    let len = cb_prop.to_u64()
+    if len > MAX_PROP_BYTES { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
+    if !readable(pprop, len) { return .Err(STATUS_INVALID_PARAMETER_U32) }
+    let snap = rd_bytes(pprop, len)
+    let m = PropMeasure { pos: 0u64, code_page, aux_bytes: 0u32 }
+    if pm_measure_value(mut m, snap.view_of(), 0u32) is .Err(e) { return .Err(e) }
+    .Ok(m.aux_bytes)
+}
+
+pub fn coml2_ord6_prop_len_as_variant(a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    match measure_prop_len(a.rcx, a.u32(1u64), a.u16(2u64)) {
+        .Ok(cb) => cb
+        .Err(code) => {
+            Win32T3ComAtl1Host.raise_exception(code, DLL_COML2, "StgPropertyLengthAsVariant")
+            0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #7: StgOpenStorageOnHandle + HandleLockBytes
+// ---------------------------------------------------------------------------
+
+pub fn coml2_hlb_read_at(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pcb_read = a.arg(4u64)
+    if pcb_read != 0u64 {
+        if !writable(pcb_read, 4u64) { return STG_E_INVALIDPOINTER }
+        wr_u32(pcb_read, 0u32)
+    }
+    let cb = a.u32(3u64)
+    if cb == 0u32 { return S_OK }
+    let pv = a.r8
+    if !writable(pv, cb.to_u64()) { return STG_E_INVALIDPOINTER }
+    let off = a.rdx
+    if off > std.i64.MAX.cast_unsigned() { return STG_E_SEEKERROR }
+    let .Some(d) = st.handle_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    if !Win32T3ComAtl1Host.set_file_pointer_ex(d.file_handle, off.cast_signed(), FILE_BEGIN) {
+        return win32_to_stg_hr(get_last_error())
+    }
+    let scratch = state_heap_alloc(mut st, cb.to_u64(), false)
+    if scratch == 0u64 { return STG_E_INSUFFICIENTMEMORY }
+    let total: u32 = 0u32
+    while total < cb {
+        let .Some(got) = Win32T3ComAtl1Host.read_file(d.file_handle, scratch + total.to_u64(), cb - total) else {
+            state_heap_free(mut st, scratch)
+            return win32_to_stg_hr(get_last_error())
+        }
+        if got == 0u32 { break }
+        total += got
+    }
+    if total > 0u32 { copy_guest(pv, scratch, total.to_u64()) }
+    state_heap_free(mut st, scratch)
+    if pcb_read != 0u64 { wr_u32(pcb_read, total) }
+    S_OK
+}
+
+pub fn coml2_hlb_write_at(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pcb_w = a.arg(4u64)
+    if pcb_w != 0u64 {
+        if !writable(pcb_w, 4u64) { return STG_E_INVALIDPOINTER }
+        wr_u32(pcb_w, 0u32)
+    }
+    let cb = a.u32(3u64)
+    if cb == 0u32 { return S_OK }
+    let pv = a.r8
+    if !readable(pv, cb.to_u64()) { return STG_E_INVALIDPOINTER }
+    let off = a.rdx
+    if off > std.i64.MAX.cast_unsigned() { return STG_E_SEEKERROR }
+    let .Some(d) = st.handle_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    let scratch = state_heap_alloc(mut st, cb.to_u64(), false)
+    if scratch == 0u64 { return STG_E_INSUFFICIENTMEMORY }
+    copy_guest(scratch, pv, cb.to_u64())
+    if !Win32T3ComAtl1Host.set_file_pointer_ex(d.file_handle, off.cast_signed(), FILE_BEGIN) {
+        state_heap_free(mut st, scratch)
+        return win32_to_stg_hr(get_last_error())
+    }
+    let total: u32 = 0u32
+    while total < cb {
+        let .Some(put) = Win32T3ComAtl1Host.write_file(d.file_handle, scratch + total.to_u64(), cb - total) else {
+            state_heap_free(mut st, scratch)
+            return win32_to_stg_hr(get_last_error())
+        }
+        if put == 0u32 {
+            state_heap_free(mut st, scratch)
+            return STG_E_WRITEFAULT
+        }
+        total += put
+    }
+    state_heap_free(mut st, scratch)
+    if pcb_w != 0u64 { wr_u32(pcb_w, total) }
+    S_OK
+}
+
+pub fn coml2_hlb_flush(st: Win32T3ComAtl1State, base: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let .Some(d) = st.handle_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    if Win32T3ComAtl1Host.flush_file_buffers(d.file_handle) { S_OK } else { win32_to_stg_hr(get_last_error()) }
+}
+
+pub fn coml2_hlb_set_size(st: Win32T3ComAtl1State, base: u64, cb: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if cb > std.i64.MAX.cast_unsigned() { return STG_E_MEDIUMFULL }
+    let .Some(d) = st.handle_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    if !Win32T3ComAtl1Host.set_file_pointer_ex(d.file_handle, cb.cast_signed(), FILE_BEGIN) {
+        return win32_to_stg_hr(get_last_error())
+    }
+    if Win32T3ComAtl1Host.set_end_of_file(d.file_handle) { S_OK } else { win32_to_stg_hr(get_last_error()) }
+}
+
+pub fn coml2_hlb_stat(st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pstat = a.rdx
+    let flag = a.u32(2u64)
+    if !writable(pstat, 80u64) { return STG_E_INVALIDPOINTER }
+    if flag != STATFLAG_DEFAULT && flag != STATFLAG_NONAME { return STG_E_INVALIDFLAG }
+    let .Some(d) = st.handle_lbs.lookup(base) else { return STG_E_INVALIDPOINTER }
+    let .Some(sz) = Win32T3ComAtl1Host.get_file_size_ex(d.file_handle) else {
+        return win32_to_stg_hr(get_last_error())
+    }
+    let ft = Win32T3ComAtl1Host.get_file_times(d.file_handle) ?? FileTimes {}
+    let usz = if sz > 0i64 { sz.cast_unsigned() } else { 0u64 }
+    wr_statstg(pstat, 0u64, STGTY_LOCKBYTES, usz, ft.mtime, ft.ctime, ft.atime, d.grf_mode, GUID_ZERO, 0u32)
+    S_OK
+}
+
+priv fn validate_open_handle_mode(mode: u32) -> i32 {
+    if (mode & 0x3u32) == 3u32 { return STG_E_INVALIDFLAG }
+    if (mode & 0x70u32) > 0x40u32 { return STG_E_INVALIDFLAG }
+    if (mode & 0xF388_EF8Cu32) != 0u32 { return STG_E_INVALIDFLAG }
+    if (mode & 0x0002_1000u32) == 0x0002_1000u32 { return STG_E_INVALIDFLAG }
+    S_OK
+}
+
+pub fn coml2_ord7_open_on_handle(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let h_stream = a.rcx
+    let mode = a.u32(1u64)
+    let riid = a.arg(4u64)
+    let pp = a.arg(5u64)
+    if !writable(pp, 8u64) { return STG_E_INVALIDPOINTER }
+    wr_u64(pp, 0u64)
+    let .Some(iid) = rd_guid_checked(riid) else { return STG_E_INVALIDPOINTER }
+    let mhr = validate_open_handle_mode(mode)
+    if mhr < 0i32 { return mhr }
+    let cur = Win32T3ComAtl1Host.current_process_handle()
+    let .Some(dup) = Win32T3ComAtl1Host.duplicate_handle(cur, h_stream, cur, 0u32, 0i32, DUPLICATE_SAME_ACCESS) else {
+        return hresult_from_win32_nonzero(get_last_error())
+    }
+    if !Win32T3ComAtl1Host.set_file_pointer_ex(dup, 0i64, FILE_BEGIN) {
+        let hr = hresult_from_win32_nonzero(get_last_error())
+        let _ = Win32T3ComAtl1Host.close_handle(dup)
+        return hr
+    }
+    let tmp = state_heap_alloc(mut st, 16u64, true)
+    if tmp == 0u64 {
+        let _ = Win32T3ComAtl1Host.close_handle(dup)
+        return E_OUTOFMEMORY
+    }
+    let .Some(got) = Win32T3ComAtl1Host.read_file(dup, tmp, 8u32) else {
+        let hr = hresult_from_win32_nonzero(get_last_error())
+        state_heap_free(mut st, tmp)
+        let _ = Win32T3ComAtl1Host.close_handle(dup)
+        return hr
+    }
+    let sig = rd_bytes(tmp, 8u64)
+    let ok_sig = got >= 8u32
+    if ok_sig {
+        for i in 0u64..8u64 {
+            if sig[i] != STORAGE_MAGIC[i] { ok_sig = false }
+        }
+    }
+    if !ok_sig {
+        state_heap_free(mut st, tmp)
+        let _ = Win32T3ComAtl1Host.close_handle(dup)
+        return STG_E_INVALIDHEADER
+    }
+    let lkbyt = alloc_obj(mut st, OKIND_COML2_HANDLE_LB, [VTBL_COML2_HANDLE_LB])
+    if lkbyt == 0u64 {
+        state_heap_free(mut st, tmp)
+        let _ = Win32T3ComAtl1Host.close_handle(dup)
+        return E_OUTOFMEMORY
+    }
+    st.handle_lbs.insert(lkbyt, HandleLockBytesData { file_handle: dup, grf_mode: mode })
+    wr_u64(tmp + 8u64, 0u64)
+    let hr = coml2_stg_open_storage_on_lb(mut st, lkbyt, mode, 0u32, tmp + 8u64)
+    let stg = rd_u64(tmp + 8u64)
+    state_heap_free(mut st, tmp)
+    let _ = release_obj_by_base(mut st, lkbyt)
+    if hr == STG_E_FILEALREADYEXISTS { return STG_E_INVALIDHEADER }
+    if hr < 0i32 || stg == 0u64 { return if hr < 0i32 { hr } else { E_FAIL } }
+    let qhr = qi_obj_guid(mut st, stg, iid, pp)
+    let _ = release_obj_by_base(mut st, stg)
+    qhr
+}
+
+// ---------------------------------------------------------------------------
+// #8: StgPropVariantChangeType
+// ---------------------------------------------------------------------------
+
+priv fn is_oleaut_type(vt: u16) -> bool {
+    let base = vt & 0x9FFFu16
+    match base {
+        VT_EMPTY | VT_NULL | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE
+        | VT_BSTR | VT_DISPATCH | VT_ERROR | VT_BOOL | VT_VARIANT | VT_UNKNOWN
+        | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4 | VT_INT | VT_UINT
+        | VT_RECORD => true
+        _ => false
+    }
+}
+
+priv fn pv_rd_u16(b: [u8; 24], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn pv_rd_u32(b: [u8; 24], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn pv_rd_u64(b: [u8; 24], off: u64) -> u64 {
+    pv_rd_u32(b, off).to_u64() | (pv_rd_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn pv_set_u16(mut b: [u8; 24], off: u64, v: u16) {
+    b[off] = low_u8(v.to_u64())
+    b[off + 1u64] = low_u8((v >> 8u16).to_u64())
+}
+
+priv fn pv_set_u32(mut b: [u8; 24], off: u64, v: u32) {
+    b[off] = low_u8(v.to_u64())
+    b[off + 1u64] = low_u8((v >> 8u32).to_u64())
+    b[off + 2u64] = low_u8((v >> 16u32).to_u64())
+    b[off + 3u64] = low_u8((v >> 24u32).to_u64())
+}
+
+priv fn pv_set_u64(mut b: [u8; 24], off: u64, v: u64) {
+    pv_set_u32(mut b, off, low_u32(v))
+    pv_set_u32(mut b, off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn deref_byref_pv(src: [u8; 24]) -> Result<[u8; 24], i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let raw_vt = pv_rd_u16(src, 0u64)
+    let base = raw_vt & (VT_BYREF ^ 0xFFFFu16)
+    let ptr = pv_rd_u64(src, 8u64)
+    let out = zero_var24()
+    pv_set_u16(mut out, 0u64, base)
+    let width: u64 = match base {
+        VT_I1 | VT_UI1 => 1u64
+        VT_I2 | VT_UI2 | VT_BOOL => 2u64
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4u64
+        VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_DISPATCH | VT_UNKNOWN => 8u64
+        VT_DECIMAL => 16u64
+        _ => { return .Err(DISP_E_TYPEMISMATCH) }
+    }
+    if !readable(ptr, width) { return .Err(E_INVALIDARG) }
+    let raw = rd_bytes(ptr, width)
+    if base == VT_DECIMAL {
+        for i in 0u64..16u64 { out[i] = raw[i] }
+        pv_set_u16(mut out, 0u64, VT_DECIMAL)
+    } else {
+        for i in 0u64..width { out[8u64 + i] = raw[i] }
+    }
+    .Ok(out)
+}
+
+priv fn make_byte_safearray(mut st: Win32T3ComAtl1State, data: [u8]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if data.len() > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+    let psa = Win32T3ComAtl1Host.safe_array_create_vector(VT_UI1, 0i32, low_u32(data.len()))
+    if psa == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if !data.is_empty() {
+        let tmp = state_heap_alloc(mut st, 8u64, true)
+        if tmp == 0u64 {
+            let _ = Win32T3ComAtl1Host.safe_array_destroy(psa)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let hr = Win32T3ComAtl1Host.safe_array_access_data(psa, tmp)
+        let raw_ptr = rd_u64(tmp)
+        state_heap_free(mut st, tmp)
+        if hr < 0i32 {
+            let _ = Win32T3ComAtl1Host.safe_array_destroy(psa)
+            return .Err(hr)
+        }
+        if raw_ptr != 0u64 { wr_bytes(raw_ptr, data) }
+        let _ = Win32T3ComAtl1Host.safe_array_unaccess_data(psa)
+    }
+    .Ok(psa)
+}
+
+priv fn alloc_bstr_from_units(mut st: Win32T3ComAtl1State, units: [u16]) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let tmp = state_heap_alloc(mut st, (units.len() + 1u64) * 2u64, false)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    for i in 0u64..units.len() { wr_u16(tmp + i * 2u64, units[i]) }
+    wr_u16(tmp + units.len() * 2u64, 0u16)
+    let b = bstr_alloc_len(mut st, tmp, low_u32(units.len()))
+    state_heap_free(mut st, tmp)
+    if b == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(b) }
+}
+
+priv fn convert_non_oleaut_pv(
+    mut st: Win32T3ComAtl1State,
+    src: [u8; 24],
+    dst_vt: u16,
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let src_vt = pv_rd_u16(src, 0u64)
+    let out = zero_var24()
+    if src_vt == VT_CLSID {
+        let pguid = pv_rd_u64(src, 8u64)
+        let .Some(g) = rd_guid_checked(pguid) else { return .Err(E_INVALIDARG) }
+        let text = format_guid_braced(g)
+        if dst_vt == VT_BSTR {
+            let units = win32_rt_base.utf8_to_utf16_units(text)
+            let b = match alloc_bstr_from_units(mut st, units.view_of()) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            pv_set_u16(mut out, 0u64, VT_BSTR)
+            pv_set_u64(mut out, 8u64, b)
+            return .Ok(out)
+        }
+        if dst_vt == VT_LPWSTR {
+            let units = win32_rt_base.utf8_to_utf16_units(text)
+            let w = alloc_cotask_wide_units(mut st, units.view_of())
+            if w == 0u64 { return .Err(E_OUTOFMEMORY) }
+            pv_set_u16(mut out, 0u64, VT_LPWSTR)
+            pv_set_u64(mut out, 8u64, w)
+            return .Ok(out)
+        }
+        if dst_vt == VT_LPSTR {
+            let raw = std.bytes.of_str(text)
+            let s = alloc_cotask_ansi_bytes(mut st, raw.view_of())
+            if s == 0u64 { return .Err(E_OUTOFMEMORY) }
+            pv_set_u16(mut out, 0u64, VT_LPSTR)
+            pv_set_u64(mut out, 8u64, s)
+            return .Ok(out)
+        }
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    if src_vt == VT_CF {
+        if dst_vt != (VT_ARRAY | VT_UI1) { return .Err(DISP_E_TYPEMISMATCH) }
+        let pclip = pv_rd_u64(src, 8u64)
+        if !readable(pclip, 16u64) { return .Err(E_INVALIDARG) }
+        let cb_sz = rd_u32(pclip)
+        if cb_sz < 4u32 || cb_sz.to_u64() > MAX_PROP_BYTES { return .Err(E_INVALIDARG) }
+        let fmt = rd_u32(pclip + 4u64)
+        let dptr = rd_u64(pclip + 8u64)
+        let plen = (cb_sz - 4u32).to_u64()
+        if plen > 0u64 && !readable(dptr, plen) { return .Err(E_INVALIDARG) }
+        let flat = std.bytes.Bytes.with_capacity(cb_sz.to_u64())
+        flat.push_u32_le(fmt)
+        if plen > 0u64 { flat.push_bytes(rd_bytes(dptr, plen).view_of()) }
+        let psa = match make_byte_safearray(mut st, flat.view_of()) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        pv_set_u16(mut out, 0u64, VT_ARRAY | VT_UI1)
+        pv_set_u64(mut out, 8u64, psa)
+        return .Ok(out)
+    }
+    if src_vt == VT_BLOB || src_vt == VT_BLOB_OBJECT {
+        let cb = pv_rd_u32(src, 8u64).to_u64()
+        let pdata = pv_rd_u64(src, 16u64)
+        if cb > MAX_PROP_BYTES || (cb > 0u64 && !readable(pdata, cb)) { return .Err(E_INVALIDARG) }
+        let bytes = if cb > 0u64 { rd_bytes(pdata, cb) } else { Vec.new() }
+        if dst_vt == (VT_ARRAY | VT_UI1) {
+            let psa = match make_byte_safearray(mut st, bytes.view_of()) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            pv_set_u16(mut out, 0u64, VT_ARRAY | VT_UI1)
+            pv_set_u64(mut out, 8u64, psa)
+            return .Ok(out)
+        }
+        if dst_vt == (VT_VECTOR | VT_UI1) {
+            let mem = if cb > 0u64 {
+                let m = co_task_alloc(mut st, cb)
+                if m == 0u64 { return .Err(E_OUTOFMEMORY) }
+                wr_bytes(m, bytes.view_of())
+                m
+            } else {
+                0u64
+            }
+            pv_set_u16(mut out, 0u64, VT_VECTOR | VT_UI1)
+            pv_set_u32(mut out, 8u64, low_u32(cb))
+            pv_set_u64(mut out, 16u64, mem)
+            return .Ok(out)
+        }
+        return .Err(DISP_E_TYPEMISMATCH)
+    }
+    let src_is_str = src_vt == VT_LPSTR || src_vt == VT_LPWSTR || src_vt == VT_BSTR
+    let dst_is_str = dst_vt == VT_LPSTR || dst_vt == VT_LPWSTR || dst_vt == VT_BSTR
+    if src_is_str && dst_is_str {
+        let p = pv_rd_u64(src, 8u64)
+        let units = if src_vt == VT_LPSTR {
+            let .Some(bs) = read_bounded_ansi(p) else { return .Err(E_INVALIDARG) }
+            if bs.is_empty() {
+                Vec.new()
+            } else {
+                let .Some(us) = Win32T3ComAtl1Host.multi_byte_to_wide_char(Win32T3ComAtl1Host.get_acp(), 0u32, bs.view_of()) else {
+                    return .Err(E_FAIL)
+                }
+                move us
+            }
+        } else {
+            let .Some(us) = read_bounded_wide_units(p) else { return .Err(E_INVALIDARG) }
+            move us
+        }
+        if dst_vt == VT_LPSTR {
+            let bs = if units.is_empty() {
+                Vec.new()
+            } else {
+                let .Some(b) = Win32T3ComAtl1Host.wide_char_to_multi_byte(Win32T3ComAtl1Host.get_acp(), units.view_of()) else {
+                    return .Err(E_FAIL)
+                }
+                move b
+            }
+            let a = alloc_cotask_ansi_bytes(mut st, bs.view_of())
+            if a == 0u64 { return .Err(E_OUTOFMEMORY) }
+            pv_set_u16(mut out, 0u64, VT_LPSTR)
+            pv_set_u64(mut out, 8u64, a)
+        } else if dst_vt == VT_LPWSTR {
+            let w = alloc_cotask_wide_units(mut st, units.view_of())
+            if w == 0u64 { return .Err(E_OUTOFMEMORY) }
+            pv_set_u16(mut out, 0u64, VT_LPWSTR)
+            pv_set_u64(mut out, 8u64, w)
+        } else {
+            let b = match alloc_bstr_from_units(mut st, units.view_of()) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            pv_set_u16(mut out, 0u64, VT_BSTR)
+            pv_set_u64(mut out, 8u64, b)
+        }
+        return .Ok(out)
+    }
+    if src_vt == VT_EMPTY {
+        if dst_vt != VT_EMPTY && dst_vt != VT_NULL && dst_vt != VT_ERROR && is_simple_scalar_vt(dst_vt) {
+            pv_set_u16(mut out, 0u64, dst_vt)
+            return .Ok(out)
+        }
+        if dst_vt == VT_LPSTR {
+            let a = alloc_cotask_ansi_bytes(mut st, [])
+            if a == 0u64 { return .Err(E_OUTOFMEMORY) }
+            pv_set_u16(mut out, 0u64, VT_LPSTR)
+            pv_set_u64(mut out, 8u64, a)
+            return .Ok(out)
+        }
+        if dst_vt == VT_LPWSTR {
+            let w = alloc_cotask_wide_units(mut st, [])
+            if w == 0u64 { return .Err(E_OUTOFMEMORY) }
+            pv_set_u16(mut out, 0u64, VT_LPWSTR)
+            pv_set_u64(mut out, 8u64, w)
+            return .Ok(out)
+        }
+        if dst_vt == VT_BSTR {
+            let b = match alloc_bstr_from_units(mut st, []) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            pv_set_u16(mut out, 0u64, VT_BSTR)
+            pv_set_u64(mut out, 8u64, b)
+            return .Ok(out)
+        }
+    }
+    let tmp = state_heap_alloc(mut st, 48u64, true)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_bytes(tmp, src)
+    let hr = Win32T3ComAtl1Host.prop_variant_change_type(tmp + 24u64, tmp, 0u16, dst_vt)
+    if hr < 0i32 {
+        let _ = propvar_clear(mut st, tmp + 24u64)
+        state_heap_free(mut st, tmp)
+        return .Err(if hr == E_INVALIDARG { DISP_E_TYPEMISMATCH } else { hr })
+    }
+    let res = rd_var24(tmp + 24u64)
+    state_heap_free(mut st, tmp)
+    .Ok(res)
+}
+
+priv fn is_allowed_src_scalar(vt: u16) -> bool {
+    (vt <= VT_BSTR)
+        || vt == VT_ERROR
+        || vt == VT_BOOL
+        || vt == VT_DECIMAL
+        || (vt >= VT_I1 && vt <= VT_UINT)
+        || vt == VT_FILETIME
+}
+
+pub fn coml2_ord8_pv_change_type(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let dst = a.rcx
+    let src = a.rdx
+    let lcid = a.u32(2u64)
+    let flags = a.u16(3u64)
+    let vt = a.u16(4u64)
+    if !writable(dst, 24u64) || !readable(src, 24u64) { return E_INVALIDARG }
+    if (vt & VT_BYREF) != 0u16 { return DISP_E_TYPEMISMATCH }
+    let src_copy = rd_var24(src)
+    if (pv_rd_u16(src_copy, 0u64) & VT_BYREF) != 0u16 {
+        src_copy = match deref_byref_pv(src_copy) {
+            .Ok(v) => v
+            .Err(hr) => { return hr }
+        }
+    }
+    let src_vt = pv_rd_u16(src_copy, 0u64)
+    let ptr = pv_rd_u64(src_copy, 8u64)
+    if src_vt == VT_BSTR && ptr != 0u64 {
+        if ptr < 4u64 || !readable(ptr - 4u64, 4u64) { return E_INVALIDARG }
+        let blen = rd_u32(ptr - 4u64).to_u64()
+        if blen > MAX_STR_BYTES || (blen % 2u64) != 0u64 || !readable(ptr, blen + 2u64) {
+            return E_INVALIDARG
+        }
+        if rd_u16(ptr + blen) != 0u16 { return E_INVALIDARG }
+    } else if src_vt == VT_LPSTR {
+        if read_bounded_ansi(ptr).is_none() { return E_INVALIDARG }
+    } else if src_vt == VT_LPWSTR {
+        if read_bounded_wide_units(ptr).is_none() { return E_INVALIDARG }
+    } else if src_vt == VT_CLSID {
+        if !readable(ptr, 16u64) { return E_INVALIDARG }
+    } else if (src_vt == VT_CF || src_vt == VT_BLOB || src_vt == VT_BLOB_OBJECT) && src_vt != vt {
+        let _ = 0u32
+    } else if !is_allowed_src_scalar(src_vt) {
+        return DISP_E_TYPEMISMATCH
+    }
+    if src_vt == vt {
+        if dst == src { return S_OK }
+        let tmp = state_heap_alloc(mut st, 24u64, false)
+        if tmp == 0u64 { return E_OUTOFMEMORY }
+        wr_bytes(tmp, src_copy)
+        let hr = propvar_copy(mut st, dst, tmp)
+        state_heap_free(mut st, tmp)
+        return hr
+    }
+    if is_oleaut_type(src_vt) && is_oleaut_type(vt) {
+        let tmp = state_heap_alloc(mut st, 48u64, true)
+        if tmp == 0u64 { return E_OUTOFMEMORY }
+        wr_bytes(tmp, src_copy)
+        let hr = match Win32T3ComAtl1Host.variant_change_type_ex(tmp + 24u64, tmp, lcid, flags, vt) {
+            .Handled(h) => h
+            .Unavailable => DISP_E_TYPEMISMATCH
+        }
+        if hr >= 0i32 {
+            let out = rd_var24(tmp + 24u64)
+            state_heap_free(mut st, tmp)
+            if dst == src { let _ = propvar_clear(mut st, dst) }
+            wr_bytes(dst, out)
+        } else {
+            state_heap_free(mut st, tmp)
+        }
+        return hr
+    }
+    if (src_vt & VT_ARRAY) != 0u16 { return DISP_E_TYPEMISMATCH }
+    if (vt & 0x0FFFu16) > 0x49u16 && vt != (VT_VECTOR | VT_VARIANT) { return DISP_E_BADVARTYPE }
+    let converted = match convert_non_oleaut_pv(mut st, src_copy, vt) {
+        .Ok(v) => v
+        .Err(hr) => { return hr }
+    }
+    if dst == src { let _ = propvar_clear(mut st, dst) }
+    wr_bytes(dst, converted)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// #11: DfGetClass
+// ---------------------------------------------------------------------------
+
+pub fn coml2_ord11_df_get_class(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let h_file = a.rcx
+    let pclsid = a.rdx
+    if !writable(pclsid, 16u64) { return STG_E_INVALIDPOINTER }
+    if h_file == 0u64 || h_file == INVALID_HANDLE_VAL { return STG_E_INVALIDHANDLE }
+    if !Win32T3ComAtl1Host.set_file_pointer_ex(h_file, 0i64, FILE_BEGIN) {
+        return win32_to_stg_hr(get_last_error())
+    }
+    let tmp = state_heap_alloc(mut st, 512u64, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let .Some(got) = Win32T3ComAtl1Host.read_file(h_file, tmp, 512u32) else {
+        state_heap_free(mut st, tmp)
+        return win32_to_stg_hr(get_last_error())
+    }
+    if got != 512u32 {
+        state_heap_free(mut st, tmp)
+        return STG_E_INVALIDHEADER
+    }
+    let hdr = rd_bytes(tmp, 512u64)
+    for i in 0u64..8u64 {
+        if hdr[i] != STORAGE_MAGIC[i] {
+            state_heap_free(mut st, tmp)
+            return STG_E_INVALIDHEADER
+        }
+    }
+    let major = hdr[0x1Au64].to_u16() | (hdr[0x1Bu64].to_u16() << 8u16)
+    let order = hdr[0x1Cu64].to_u16() | (hdr[0x1Du64].to_u16() << 8u16)
+    let sshift = hdr[0x1Eu64].to_u16() | (hdr[0x1Fu64].to_u16() << 8u16)
+    let mshift = hdr[0x20u64].to_u16() | (hdr[0x21u64].to_u16() << 8u16)
+    let fdir = hdr[0x30u64].to_u32()
+        | (hdr[0x31u64].to_u32() << 8u32)
+        | (hdr[0x32u64].to_u32() << 16u32)
+        | (hdr[0x33u64].to_u32() << 24u32)
+    let valid_ver = (major == 3u16 && sshift == 9u16) || (major == 4u16 && sshift == 12u16)
+    if !valid_ver || order != 0xFFFEu16 || mshift != 6u16 {
+        state_heap_free(mut st, tmp)
+        return STG_E_INVALIDHEADER
+    }
+    if fdir >= CFB_DIFSECT {
+        state_heap_free(mut st, tmp)
+        return STG_E_DOCFILECORRUPT
+    }
+    let dir_off = (fdir.to_u64() + 1u64) << sshift.to_u64()
+    if !Win32T3ComAtl1Host.set_file_pointer_ex(h_file, dir_off.cast_signed(), FILE_BEGIN) {
+        state_heap_free(mut st, tmp)
+        return win32_to_stg_hr(get_last_error())
+    }
+    let .Some(egot) = Win32T3ComAtl1Host.read_file(h_file, tmp, 128u32) else {
+        state_heap_free(mut st, tmp)
+        return win32_to_stg_hr(get_last_error())
+    }
+    if egot != 128u32 {
+        state_heap_free(mut st, tmp)
+        return STG_E_READFAULT
+    }
+    if rd_u8(tmp + 0x42u64) != 5u8 {
+        state_heap_free(mut st, tmp)
+        return STG_E_DOCFILECORRUPT
+    }
+    copy_guest(pclsid, tmp + 0x50u64, 16u64)
+    state_heap_free(mut st, tmp)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// #12: GetDocumentBitStg
+// ---------------------------------------------------------------------------
+
+pub fn coml2_ord12_get_doc_bit(mut st: Win32T3ComAtl1State, pstg: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if pstg == 0u64 || com_method_va(st, pstg, 4u64).is_err() { return E_INVALIDARG }
+    let tmp = state_heap_alloc(mut st, 32u64, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    wr_u16(tmp, 1u16)
+    wr_u16(tmp + 2u64, 79u16)
+    wr_u16(tmp + 4u64, 108u16)
+    wr_u16(tmp + 6u64, 101u16)
+    let hr = match com_call_raw(mut st, pstg, 4u64, [tmp, 0u64, STGM_SHARE_EXCLUSIVE.to_u64(), 0u64, tmp + 16u64]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    if hr < 0i32 {
+        state_heap_free(mut st, tmp)
+        return hr
+    }
+    let stm = rd_u64(tmp + 16u64)
+    if stm == 0u64
+        || com_method_va(st, stm, 2u64).is_err()
+        || com_method_va(st, stm, 3u64).is_err()
+        || com_method_va(st, stm, 5u64).is_err()
+    {
+        if stm != 0u64 && com_method_va(st, stm, 2u64).is_ok() { let _ = com_release(mut st, stm) }
+        state_heap_free(mut st, tmp)
+        return E_FAIL
+    }
+    let shr = com_call_hr(mut st, stm, 5u64, [4u64, STREAM_SEEK_SET.to_u64(), 0u64])
+    if com_method_va(st, stm, 2u64).is_err() {
+        state_heap_free(mut st, tmp)
+        return E_FAIL
+    }
+    if shr < 0i32 || com_method_va(st, stm, 3u64).is_err() {
+        let _ = com_release(mut st, stm)
+        state_heap_free(mut st, tmp)
+        return if shr < 0i32 { shr } else { E_FAIL }
+    }
+    let rhr = com_call_hr(mut st, stm, 3u64, [tmp, 4u64, tmp + 24u64])
+    if com_method_va(st, stm, 2u64).is_err() {
+        state_heap_free(mut st, tmp)
+        return E_FAIL
+    }
+    let _ = com_release(mut st, stm)
+    let got = rd_u32(tmp + 24u64)
+    let flags = rd_u32(tmp)
+    state_heap_free(mut st, tmp)
+    if rhr < 0i32 { return rhr }
+    if got != 4u32 { return STG_E_READFAULT }
+    if (flags & OLE_DOCUMENT_BIT) != 0u32 { S_OK } else { S_FALSE }
+}

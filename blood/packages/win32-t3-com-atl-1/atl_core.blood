@@ -1,0 +1,1279 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atl,atl80,atl100,atl110}.rs
+// (adapted from Wine 11.23/12.0-rc2 dlls/{atl,atl80,atl100,atl110}/ and
+// include/atlbase.h).
+// Copyright 2005-2014 Jacek Caban for CodeWeavers, 2006 Andrey Turkin,
+// 2012 Stefan Leichter, and the Wine project authors.
+
+/// Shared ATL 8.0 / 10.0 / 11.0 runtime helpers: COM advise/marshal/assign/QI,
+/// `AtlSetErrorInfo` + `AtlErrorInfo`, GDI/DEVMODE/message-loop helpers,
+/// categories, `AtlGetObjectSourceInterface`, TypeLib load/register/unregister,
+/// `AtlModuleAddTermFunc` / `AtlCallTermFunc`, `AtlWinModule*`,
+/// `AtlComModule*` (both ATL 8–10 inline cache and ATL 11 `p_cache`),
+/// and per-DLL per-user registration settings.
+namespace win32_t3_com_atl_1
+
+priv const ATL_CATMAP_ENTRY_END: i32 = 0i32
+priv const ATL_CATMAP_ENTRY_IMPLEMENTED: i32 = 1i32
+priv const ATL_MARSHAL_PKT_SIZE: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Core COM Helpers
+// ---------------------------------------------------------------------------
+
+pub fn atl_advise(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let p_unk_cp = a.rcx
+    let p_unk = a.rdx
+    let iid = a.r8
+    let pdw = a.r9
+    if p_unk_cp == 0u64 || iid == 0u64 { return E_INVALIDARG }
+    let cont = match com_qi_guid(mut st, p_unk_cp, IID_ICONNECTIONPOINTCONTAINER) {
+        .Ok(p) => p
+        .Err(hr) => { return hr }
+    }
+    let tmp = state_heap_alloc(mut st, 8u64, true)
+    if tmp == 0u64 {
+        let _ = com_release(mut st, cont)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_call_hr(mut st, cont, 4u64, [iid, tmp])
+    let cp = rd_u64(tmp)
+    state_heap_free(mut st, tmp)
+    let _ = com_release(mut st, cont)
+    if hr < 0i32 { return hr }
+    let ahr = com_call_hr(mut st, cp, 5u64, [p_unk, pdw])
+    let _ = com_release(mut st, cp)
+    ahr
+}
+
+pub fn atl_unadvise(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let p_unk_cp = a.rcx
+    let iid = a.rdx
+    let dw = a.u32(2u64)
+    if p_unk_cp == 0u64 || iid == 0u64 { return E_INVALIDARG }
+    let cont = match com_qi_guid(mut st, p_unk_cp, IID_ICONNECTIONPOINTCONTAINER) {
+        .Ok(p) => p
+        .Err(hr) => { return hr }
+    }
+    let tmp = state_heap_alloc(mut st, 8u64, true)
+    if tmp == 0u64 {
+        let _ = com_release(mut st, cont)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_call_hr(mut st, cont, 4u64, [iid, tmp])
+    let cp = rd_u64(tmp)
+    state_heap_free(mut st, tmp)
+    let _ = com_release(mut st, cont)
+    if hr < 0i32 { return hr }
+    let uhr = com_call_hr(mut st, cp, 6u64, [dw.to_u64()])
+    let _ = com_release(mut st, cp)
+    uhr
+}
+
+pub fn atl_marshal_ptr_in_proc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let p_unk = a.rcx
+    let iid = a.rdx
+    let pp_stm = a.r8
+    if pp_stm == 0u64 { return E_POINTER }
+    write_null_out(pp_stm)
+    if p_unk == 0u64 || iid == 0u64 { return E_INVALIDARG }
+    let .Some(g) = rd_guid(iid) else { return E_INVALIDARG }
+    let sc = state_heap_alloc(mut st, 48u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi_ptr(mut st, p_unk, iid, sc)
+    let iface = rd_u64(sc)
+    if hr < 0i32 {
+        state_heap_free(mut st, sc)
+        return hr
+    }
+    let shr = Win32T3ComAtl1Host.create_stream_on_hglobal(0u64, WIN32_TRUE, sc + 8u64)
+    let stm = rd_u64(sc + 8u64)
+    if shr < 0i32 || stm == 0u64 {
+        let _ = com_release(mut st, iface)
+        state_heap_free(mut st, sc)
+        return if shr < 0i32 { shr } else { E_FAIL }
+    }
+    wr_u32(sc, ATL_MARSHAL_MAGIC)
+    wr_u32(sc + 4u64, 0u32)
+    wr_guid(sc + 8u64, g)
+    wr_u64(sc + 24u64, iface)
+    wr_u32(sc + 32u64, 0u32)
+    let whr = com_call_hr(mut st, stm, 4u64, [sc, ATL_MARSHAL_PKT_SIZE, sc + 32u64])
+    let written = rd_u32(sc + 32u64).to_u64()
+    state_heap_free(mut st, sc)
+    if whr < 0i32 || written != ATL_MARSHAL_PKT_SIZE {
+        let _ = com_release(mut st, iface)
+        let _ = com_release(mut st, stm)
+        return if whr < 0i32 { whr } else { E_FAIL }
+    }
+    let _ = com_call_hr(mut st, stm, 5u64, [0u64, 0u64, 0u64])
+    wr_u64(pp_stm, stm)
+    S_OK
+}
+
+priv fn zero_marshal_stream(mut st: Win32T3ComAtl1State, stm: u64, sc: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    zero_bytes(sc, 36u64)
+    let _ = com_call_hr(mut st, stm, 5u64, [0u64, 0u64, 0u64])
+    let _ = com_call_hr(mut st, stm, 4u64, [sc, ATL_MARSHAL_PKT_SIZE, sc + 32u64])
+}
+
+pub fn atl_unmarshal_ptr(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let stm = a.rcx
+    let iid = a.rdx
+    let pp_unk = a.r8
+    if pp_unk == 0u64 { return E_POINTER }
+    write_null_out(pp_unk)
+    if stm == 0u64 || iid == 0u64 { return E_INVALIDARG }
+    let sc = state_heap_alloc(mut st, 40u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut st, stm, 3u64, [sc, ATL_MARSHAL_PKT_SIZE, sc + 32u64])
+    let got = rd_u32(sc + 32u64).to_u64()
+    let magic = rd_u32(sc)
+    let iface = rd_u64(sc + 24u64)
+    if hr < 0i32 || got != ATL_MARSHAL_PKT_SIZE || magic != ATL_MARSHAL_MAGIC || iface == 0u64 {
+        state_heap_free(mut st, sc)
+        return STG_E_INVALIDPOINTER
+    }
+    zero_marshal_stream(mut st, stm, sc)
+    state_heap_free(mut st, sc)
+    let qhr = com_qi_ptr(mut st, iface, iid, pp_unk)
+    let _ = com_release(mut st, iface)
+    qhr
+}
+
+pub fn atl_free_marshal_stream(mut st: Win32T3ComAtl1State, stm: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if stm == 0u64 { return S_OK }
+    let sc = state_heap_alloc(mut st, 40u64, true)
+    if sc != 0u64 {
+        let _ = com_call_hr(mut st, stm, 5u64, [0u64, 0u64, 0u64])
+        let hr = com_call_hr(mut st, stm, 3u64, [sc, ATL_MARSHAL_PKT_SIZE, sc + 32u64])
+        let got = rd_u32(sc + 32u64).to_u64()
+        let magic = rd_u32(sc)
+        let iface = rd_u64(sc + 24u64)
+        if hr >= 0i32 && got == ATL_MARSHAL_PKT_SIZE && magic == ATL_MARSHAL_MAGIC && iface != 0u64 {
+            zero_marshal_stream(mut st, stm, sc)
+            let _ = com_release(mut st, iface)
+        }
+        state_heap_free(mut st, sc)
+    }
+    let _ = com_release(mut st, stm)
+    S_OK
+}
+
+pub fn atl_com_ptr_assign(mut st: Win32T3ComAtl1State, pp: u64, p: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if pp == 0u64 { return 0u64 }
+    if p != 0u64 { let _ = com_add_ref(mut st, p) }
+    let old = rd_u64(pp)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    wr_u64(pp, p)
+    p
+}
+
+pub fn atl_com_qi_ptr_assign(
+    mut st: Win32T3ComAtl1State,
+    pp: u64,
+    p: u64,
+    riid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if pp == 0u64 { return 0u64 }
+    let new_p: u64 = 0u64
+    if p != 0u64 && riid != 0u64 {
+        let tmp = state_heap_alloc(mut st, 8u64, true)
+        if tmp != 0u64 {
+            let _ = com_qi_ptr(mut st, p, riid, tmp)
+            new_p = rd_u64(tmp)
+            state_heap_free(mut st, tmp)
+        }
+    }
+    let old = rd_u64(pp)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    wr_u64(pp, new_p)
+    new_p
+}
+
+pub fn atl_internal_qi(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let this_va = a.rcx
+    let entries = a.rdx
+    let iid_va = a.r8
+    let ppv = a.r9
+    if this_va == 0u64 || entries == 0u64 { return E_INVALIDARG }
+    if ppv == 0u64 || iid_va == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(target) = rd_guid(iid_va) else { return E_POINTER }
+    if target == IID_IUNKNOWN {
+        let dw = rd_u64(entries + 8u64)
+        let unk = wrap_add64(this_va, dw)
+        wr_u64(ppv, unk)
+        let _ = com_add_ref(mut st, unk)
+        return S_OK
+    }
+    let cur = entries
+    while true {
+        let piid = rd_u64(cur)
+        let dw = rd_u64(cur + 8u64)
+        let p_func = rd_u64(cur + 16u64)
+        if p_func == 0u64 { break }
+        let matched = if piid == 0u64 { true } else { rd_guid(piid) == .Some(target) }
+        if matched {
+            if p_func == 1u64 {
+                let iface = wrap_add64(this_va, dw)
+                wr_u64(ppv, iface)
+                let _ = com_add_ref(mut st, iface)
+                return S_OK
+            }
+            let rc = low_u32(invoke_fn(mut st, p_func, [this_va, iid_va, ppv, dw]) ?? 0u64).cast_signed()
+            if rc == S_OK || piid != 0u64 { return rc }
+        }
+        cur += 24u64
+    }
+    E_NOINTERFACE
+}
+
+// ---------------------------------------------------------------------------
+// AtlErrorInfo + AtlSetErrorInfo
+// ---------------------------------------------------------------------------
+
+pub fn atl_ei_get_guid(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if a.rdx == 0u64 { return E_POINTER }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ATL_ERROR_INFO)
+    let .Some(d) = st.atl_err_infos.lookup(base) else { return E_POINTER }
+    wr_guid(a.rdx, d.guid)
+    S_OK
+}
+
+priv fn atl_ei_copy_bstr(mut st: Win32T3ComAtl1State, src: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let copy = if src == 0u64 { 0u64 } else { bstr_alloc(mut st, src) }
+    wr_u64(out_va, copy)
+    S_OK
+}
+
+pub fn atl_ei_get_source(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ATL_ERROR_INFO)
+    let .Some(d) = st.atl_err_infos.lookup(base) else { return E_POINTER }
+    atl_ei_copy_bstr(mut st, d.source, a.rdx)
+}
+
+pub fn atl_ei_get_desc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ATL_ERROR_INFO)
+    let .Some(d) = st.atl_err_infos.lookup(base) else { return E_POINTER }
+    atl_ei_copy_bstr(mut st, d.description, a.rdx)
+}
+
+pub fn atl_ei_get_help_file(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ATL_ERROR_INFO)
+    let .Some(d) = st.atl_err_infos.lookup(base) else { return E_POINTER }
+    atl_ei_copy_bstr(mut st, d.help_file, a.rdx)
+}
+
+pub fn atl_ei_get_help_ctx(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if a.rdx == 0u64 { return E_POINTER }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ATL_ERROR_INFO)
+    let .Some(d) = st.atl_err_infos.lookup(base) else { return E_POINTER }
+    wr_u32(a.rdx, d.help_context)
+    S_OK
+}
+
+pub fn atl_set_error_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let lpsz_desc = a.rdx
+    let dw_help = a.u32(2u64)
+    let lpsz_help = a.r9
+    let iid_va = a.arg(4u64)
+    let h_res = a.i32(5u64)
+    let g = rd_guid(iid_va) ?? GUID_ZERO
+    let desc = if lpsz_desc != 0u64 && !is_intresource(lpsz_desc) { bstr_alloc(mut st, lpsz_desc) } else { 0u64 }
+    let help = if lpsz_help != 0u64 { bstr_alloc(mut st, lpsz_help) } else { 0u64 }
+    let obj = alloc_obj(mut st, OKIND_ATL_ERROR_INFO, [VTBL_ATL_ERROR_INFO])
+    if obj != 0u64 {
+        st.atl_err_infos.insert(obj, AtlErrorInfoData {
+            guid: g
+            source: 0u64
+            description: desc
+            help_file: help
+            help_context: dw_help
+        })
+        let _ = Win32T3ComAtl1Host.set_error_info(0u32, obj)
+        let _ = release_obj_by_base(mut st, obj)
+    } else {
+        bstr_free(mut st, desc)
+        bstr_free(mut st, help)
+    }
+    if h_res == 0i32 { DISP_E_EXCEPTION } else { h_res }
+}
+
+// ---------------------------------------------------------------------------
+// GDI, DEVMODE & Message Loop Helpers
+// ---------------------------------------------------------------------------
+
+pub fn atl_create_target_dc(mut st: Win32T3ComAtl1State, hdc: u64, dv: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if dv != 0u64 {
+        let doff = rd_u16(dv + 4u64).to_u64()
+        let devoff = rd_u16(dv + 6u64).to_u64()
+        let poff = rd_u16(dv + 8u64).to_u64()
+        let dmoff = rd_u16(dv + 10u64).to_u64()
+        let drv = if doff != 0u64 { dv + doff } else { 0u64 }
+        let dev = if devoff != 0u64 { dv + devoff } else { 0u64 }
+        let port = if poff != 0u64 { dv + poff } else { 0u64 }
+        let dm = if dmoff != 0u64 { dv + dmoff } else { 0u64 }
+        return Win32T3ComAtl1Host.create_dc_w(drv, dev, port, dm)
+    }
+    if hdc != 0u64 { return hdc }
+    let disp = alloc_temp_wstr(mut st, "display")
+    let res = Win32T3ComAtl1Host.create_dc_w(disp, 0u64, 0u64, 0u64)
+    state_heap_free(mut st, disp)
+    res
+}
+
+priv fn scale_round(val: i32, num: i64, den: i64) -> i32 {
+    let half = den / 2i64
+    let adj = if val >= 0i32 { half } else { 0i64 - half }
+    low_u32(((val.to_i64() * num + adj) / den).cast_unsigned()).cast_signed()
+}
+
+pub fn atl_himetric_to_pixel(hm_va: u64, pix_va: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if hm_va == 0u64 || pix_va == 0u64 { return }
+    let hx = rd_i32(hm_va)
+    let hy = rd_i32(hm_va + 4u64)
+    let dc = Win32T3ComAtl1Host.get_dc(0u64)
+    let dx = Win32T3ComAtl1Host.get_device_caps(dc, LOGPIXELSX)
+    let dy = Win32T3ComAtl1Host.get_device_caps(dc, LOGPIXELSY)
+    let _ = Win32T3ComAtl1Host.release_dc(0u64, dc)
+    let dxi = if dx > 1i32 { dx.to_i64() } else { 1i64 }
+    let dyi = if dy > 1i32 { dy.to_i64() } else { 1i64 }
+    wr_i32(pix_va, scale_round(hx, dxi, HIMETRIC_PER_INCH))
+    wr_i32(pix_va + 4u64, scale_round(hy, dyi, HIMETRIC_PER_INCH))
+}
+
+pub fn atl_pixel_to_himetric(pix_va: u64, hm_va: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if pix_va == 0u64 || hm_va == 0u64 { return }
+    let px = rd_i32(pix_va)
+    let py = rd_i32(pix_va + 4u64)
+    let dc = Win32T3ComAtl1Host.get_dc(0u64)
+    let dx = Win32T3ComAtl1Host.get_device_caps(dc, LOGPIXELSX)
+    let dy = Win32T3ComAtl1Host.get_device_caps(dc, LOGPIXELSY)
+    let _ = Win32T3ComAtl1Host.release_dc(0u64, dc)
+    let dxi = if dx > 1i32 { dx.to_i64() } else { 1i64 }
+    let dyi = if dy > 1i32 { dy.to_i64() } else { 1i64 }
+    wr_i32(hm_va, scale_round(px, HIMETRIC_PER_INCH, dxi))
+    wr_i32(hm_va + 4u64, scale_round(py, HIMETRIC_PER_INCH, dyi))
+}
+
+pub fn atl_devmode_w2a(dm_a: u64, dm_w: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dm_a == 0u64 || dm_w == 0u64 { return 0u64 }
+    for i in 0u64..32u64 {
+        let ch = rd_u16(dm_w + i * 2u64)
+        wr_u8(dm_a + i, if ch <= 0x7Fu16 { low_u8(ch.to_u64()) } else { 0x3Fu8 })
+    }
+    copy_guest(dm_a + 32u64, dm_w + 64u64, 38u64)
+    wr_u16(dm_a + 36u64, 156u16)
+    let extra = rd_u16(dm_w + 70u64).to_u64()
+    for i in 0u64..32u64 {
+        let ch = rd_u16(dm_w + 102u64 + i * 2u64)
+        wr_u8(dm_a + 70u64 + i, if ch <= 0x7Fu16 { low_u8(ch.to_u64()) } else { 0x3Fu8 })
+    }
+    copy_guest(dm_a + 102u64, dm_w + 166u64, 54u64)
+    if extra > 0u64 { copy_guest(dm_a + 156u64, dm_w + 220u64, extra) }
+    dm_a
+}
+
+pub fn atl_wait_with_message_loop(mut st: Win32T3ComAtl1State, handle: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let msg_va = state_heap_alloc(mut st, 48u64, true)
+    if msg_va == 0u64 { return WIN32_FALSE }
+    let ret = WIN32_FALSE
+    while true {
+        let res = Win32T3ComAtl1Host.msg_wait_for_multiple_objects(handle, QS_ALLINPUT)
+        if res == WAIT_OBJECT_0 {
+            ret = WIN32_TRUE
+            break
+        }
+        if res == WAIT_OBJECT_0 + 1u32 {
+            let gm = Win32T3ComAtl1Host.get_message_w(msg_va)
+            if gm <= 0i32 { break }
+            let _ = Win32T3ComAtl1Host.translate_message(msg_va)
+            let _ = Win32T3ComAtl1Host.dispatch_message_w(msg_va)
+        } else {
+            break
+        }
+    }
+    state_heap_free(mut st, msg_va)
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// Categories, Source Interface & TypeLib Helpers
+// ---------------------------------------------------------------------------
+
+pub fn atl_register_class_categories(clsid_va: u64, catmap: u64, reg: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if catmap == 0u64 { return S_OK }
+    let .Some(clsid) = rd_guid(clsid_va) else { return E_INVALIDARG }
+    let clsid_str = "CLSID\\${format_guid_braced(clsid)}"
+    let cur = catmap
+    while true {
+        let i_type = rd_i32(cur)
+        if i_type == ATL_CATMAP_ENTRY_END { break }
+        let pcatid = rd_u64(cur + 8u64)
+        if rd_guid(pcatid) is .Some(cat) {
+            let sub = if i_type == ATL_CATMAP_ENTRY_IMPLEMENTED {
+                "Implemented Categories"
+            } else {
+                "Required Categories"
+            }
+            let key_path = "${clsid_str}\\${sub}\\${format_guid_braced(cat)}"
+            if reg != 0i32 {
+                if Win32T3ComAtl1Host.reg_create_key_w(HKEY_CLASSES_ROOT, key_path) is .Ok(hk) {
+                    let _ = Win32T3ComAtl1Host.reg_close_key(hk)
+                }
+            } else {
+                let _ = Win32T3ComAtl1Host.reg_delete_key_w(HKEY_CLASSES_ROOT, key_path)
+            }
+        }
+        cur += 16u64
+    }
+    if reg == 0i32 {
+        let _ = Win32T3ComAtl1Host.reg_delete_key_w(HKEY_CLASSES_ROOT, "${clsid_str}\\Implemented Categories")
+        let _ = Win32T3ComAtl1Host.reg_delete_key_w(HKEY_CLASSES_ROOT, "${clsid_str}\\Required Categories")
+    }
+    S_OK
+}
+
+pub fn atl_get_object_source_interface(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let unk = a.rcx
+    let libid = a.rdx
+    let iid = a.r8
+    let major = a.r9
+    let minor = a.arg(4u64)
+    if unk == 0u64 { return E_INVALIDARG }
+    let disp = match com_qi_guid(mut st, unk, IID_IDISPATCH) {
+        .Ok(d) => d
+        .Err(hr) => { return hr }
+    }
+    let tmp = state_heap_alloc(mut st, 8u64, true)
+    if tmp == 0u64 {
+        let _ = com_release(mut st, disp)
+        return E_OUTOFMEMORY
+    }
+    let hr1 = com_call_hr(mut st, disp, 4u64, [0u64, 0u64, tmp])
+    let ti = rd_u64(tmp)
+    let _ = com_release(mut st, disp)
+    if hr1 < 0i32 || ti == 0u64 {
+        state_heap_free(mut st, tmp)
+        return if hr1 < 0i32 { hr1 } else { E_FAIL }
+    }
+    wr_u64(tmp, 0u64)
+    let hr2 = com_call_hr(mut st, ti, 18u64, [tmp, 0u64])
+    let tlib = rd_u64(tmp)
+    let _ = com_release(mut st, ti)
+    if hr2 < 0i32 || tlib == 0u64 {
+        state_heap_free(mut st, tmp)
+        return if hr2 < 0i32 { hr2 } else { E_FAIL }
+    }
+    wr_u64(tmp, 0u64)
+    let hr3 = com_call_hr(mut st, tlib, 7u64, [tmp])
+    let attr = rd_u64(tmp)
+    state_heap_free(mut st, tmp)
+    if hr3 < 0i32 || attr == 0u64 {
+        let _ = com_release(mut st, tlib)
+        return if hr3 < 0i32 { hr3 } else { E_FAIL }
+    }
+    if libid != 0u64 { copy_guest(libid, attr, 16u64) }
+    if major != 0u64 { wr_u16(major, rd_u16(attr + 24u64)) }
+    if minor != 0u64 { wr_u16(minor, rd_u16(attr + 26u64)) }
+    let _ = com_call_hr(mut st, tlib, 12u64, [attr])
+    if com_qi_guid(mut st, unk, IID_IPROVIDECLASSINFO2) is .Ok(pci2) {
+        let hr4 = com_call_hr(mut st, pci2, 4u64, [1u64, iid])
+        let _ = com_release(mut st, pci2)
+        let _ = com_release(mut st, tlib)
+        return hr4
+    }
+    let res = match com_qi_guid(mut st, unk, IID_IPERSIST) {
+        .Ok(pers) => {
+            if iid != 0u64 { wr_guid(iid, GUID_ZERO) }
+            let _ = com_release(mut st, pers)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+    let _ = com_release(mut st, tlib)
+    res
+}
+
+priv fn typelib_suffix(index: u64) -> Result<Vec<u16>, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let units: Vec<u16> = Vec.new()
+    if index == 0u64 { return .Ok(move units) }
+    let max_n = 32767u64
+    for n in 0u64..max_n {
+        let .Some(p) = checked_add64(index, n * 2u64) else { return .Err(E_POINTER) }
+        if !readable(p, 2u64) { return .Err(E_POINTER) }
+        let ch = rd_u16(p)
+        if ch == 0u16 {
+            if n == 1u64 { return .Err(E_INVALIDARG) }
+            return .Ok(move units)
+        }
+        if n == 0u64 && ch == 92u16 {
+            units.push(92u16)
+        } else if n >= 1u64 && ch >= 48u16 && ch <= 57u16 {
+            units.push(ch)
+        } else {
+            return .Err(E_INVALIDARG)
+        }
+    }
+    .Err(TYPE_E_CANTLOADLIBRARY)
+}
+
+pub fn atl_load_typelib(
+    mut st: Win32T3ComAtl1State,
+    inst: u64,
+    index_va: u64,
+    pbstr_path: u64,
+    pp_tlib: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if pbstr_path == 0u64 || pp_tlib == 0u64 || !writable(pbstr_path, 8u64) || !writable(pp_tlib, 8u64) {
+        return E_POINTER
+    }
+    write_null_out(pp_tlib)
+    write_null_out(pbstr_path)
+    let suffix = match typelib_suffix(index_va) {
+        .Ok(u) => move u
+        .Err(hr) => { return hr }
+    }
+    let cap = 32767u64
+    let buf = state_heap_alloc(mut st, cap * 2u64 + 8u64, true)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    let plen = Win32T3ComAtl1Host.get_module_file_name_w(inst, buf, low_u32(cap)).to_u64()
+    if plen == 0u64 {
+        state_heap_free(mut st, buf)
+        return hresult_from_win32_nonzero(get_last_error())
+    }
+    if plen >= cap || suffix.len() + plen >= cap {
+        state_heap_free(mut st, buf)
+        return TYPE_E_CANTLOADLIBRARY
+    }
+    for i in 0u64..suffix.len() { wr_u16(buf + (plen + i) * 2u64, suffix[i]) }
+    wr_u16(buf + (plen + suffix.len()) * 2u64, 0u16)
+    let out_va = buf + cap * 2u64
+    wr_u64(out_va, 0u64)
+    let hr = Win32T3ComAtl1Host.load_type_lib(buf, out_va)
+    if hr < 0i32 {
+        let base_len = plen
+        let i = plen
+        while i > 0u64 {
+            i -= 1u64
+            let ch = rd_u16(buf + i * 2u64)
+            if ch == 46u16 {
+                base_len = i
+                break
+            }
+            if ch == 47u16 || ch == 92u16 { break }
+        }
+        let ext: [u16; 5] = [46u16, 116u16, 108u16, 98u16, 0u16]
+        for j in 0u64..5u64 { wr_u16(buf + (base_len + j) * 2u64, ext[j]) }
+        hr = Win32T3ComAtl1Host.load_type_lib(buf, out_va)
+    }
+    let lib = rd_u64(out_va)
+    if hr < 0i32 {
+        state_heap_free(mut st, buf)
+        return hr
+    }
+    if lib == 0u64 {
+        state_heap_free(mut st, buf)
+        return TYPE_E_CANTLOADLIBRARY
+    }
+    let bpath = bstr_alloc(mut st, buf)
+    state_heap_free(mut st, buf)
+    if bpath == 0u64 {
+        let _ = com_release(mut st, lib)
+        return E_OUTOFMEMORY
+    }
+    wr_u64(pbstr_path, bpath)
+    wr_u64(pp_tlib, lib)
+    S_OK
+}
+
+pub fn atl_register_typelib(mut st: Win32T3ComAtl1State, inst: u64, index_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let sc = state_heap_alloc(mut st, 16u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = atl_load_typelib(mut st, inst, index_va, sc, sc + 8u64)
+    let path = rd_u64(sc)
+    let tlib = rd_u64(sc + 8u64)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 { return hr }
+    let rhr = Win32T3ComAtl1Host.register_type_lib(tlib, path, 0u64)
+    let _ = com_release(mut st, tlib)
+    bstr_free(mut st, path)
+    rhr
+}
+
+pub fn atl_unregister_typelib(mut st: Win32T3ComAtl1State, inst: u64, index_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let sc = state_heap_alloc(mut st, 16u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = atl_load_typelib(mut st, inst, index_va, sc, sc + 8u64)
+    let path = rd_u64(sc)
+    let lib = rd_u64(sc + 8u64)
+    if hr < 0i32 {
+        state_heap_free(mut st, sc)
+        return hr
+    }
+    bstr_free(mut st, path)
+    wr_u64(sc, 0u64)
+    let ahr = com_call_hr(mut st, lib, 7u64, [sc])
+    let attr = rd_u64(sc)
+    state_heap_free(mut st, sc)
+    let uhr = ahr
+    if ahr >= 0i32 {
+        if attr == 0u64 {
+            uhr = E_FAIL
+        } else {
+            let maj = rd_u16(attr + 24u64)
+            let min = rd_u16(attr + 26u64)
+            let lcid = rd_u32(attr + 16u64)
+            let syskind = rd_u32(attr + 20u64)
+            uhr = Win32T3ComAtl1Host.unregister_type_lib(attr, maj, min, lcid, syskind)
+            let _ = com_call_hr(mut st, lib, 12u64, [attr])
+        }
+    }
+    let _ = com_release(mut st, lib)
+    uhr
+}
+
+// ---------------------------------------------------------------------------
+// Termination Callbacks & WinModule70
+// ---------------------------------------------------------------------------
+
+pub fn atl_module_add_term_func(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pm = a.rcx
+    if pm == 0u64 { return E_INVALIDARG }
+    let node = crt_alloc(mut st, 24u64)
+    if node == 0u64 { return E_OUTOFMEMORY }
+    let head = rd_u64(pm + 8u64)
+    wr_u64(node, a.rdx)
+    wr_u64(node + 8u64, a.r8)
+    wr_u64(node + 16u64, head)
+    wr_u64(pm + 8u64, node)
+    S_OK
+}
+
+pub fn atl_call_term_func(mut st: Win32T3ComAtl1State, pm: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if pm == 0u64 { return }
+    let iter = rd_u64(pm + 8u64)
+    wr_u64(pm + 8u64, 0u64)
+    while iter != 0u64 {
+        let p_func = rd_u64(iter)
+        let dw = rd_u64(iter + 8u64)
+        let next = rd_u64(iter + 16u64)
+        if p_func != 0u64 { let _ = invoke_fn(mut st, p_func, [dw]) }
+        crt_free_mem(mut st, iter)
+        iter = next
+    }
+}
+
+priv fn cs_enter(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(cs_va)) is .Ok(cs) {
+        let _ = (try cs.enter()).is_ok()
+    }
+}
+
+priv fn cs_leave(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(cs_va)) is .Ok(cs) {
+        let _ = (try cs.leave()).is_ok()
+    }
+}
+
+pub fn atl_win_module_init(wm: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wm == 0u64 { return E_INVALIDARG }
+    if rd_u32(wm).to_u64() != ATL_WIN_MODULE70_SIZE { return E_INVALIDARG }
+    let _ = (try win32_rt_base.CritSec.init(wm + 8u64, 0u32)).is_ok()
+    wr_u64(wm + 48u64, 0u64)
+    S_OK
+}
+
+pub fn atl_win_module_term(mut st: Win32T3ComAtl1State, wm: u64, hinst: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wm == 0u64 { return E_INVALIDARG }
+    let aptr = rd_u64(wm + 56u64)
+    let asz = rd_i32(wm + 64u64)
+    if aptr != 0u64 && asz > 0i32 {
+        let n = asz.cast_unsigned().to_u64()
+        for i in 0u64..n {
+            let atom = rd_u16(aptr + i * 2u64)
+            if atom != 0u16 {
+                let _ = Win32T3ComAtl1Host.unregister_class_w(atom.to_u64(), hinst)
+            }
+        }
+        crt_free_mem(mut st, aptr)
+        wr_u64(wm + 56u64, 0u64)
+        wr_i32(wm + 64u64, 0i32)
+        wr_i32(wm + 68u64, 0i32)
+    }
+    if (try win32_rt_base.CritSec.from_addr(wm + 8u64)) is .Ok(cs) {
+        let _ = (try cs.delete()).is_ok()
+    }
+    S_OK
+}
+
+pub fn atl_win_module_add_create_wnd_data(wm: u64, pdata: u64, pv_obj: u64) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wm == 0u64 || pdata == 0u64 { return }
+    let tid = current_tid_u32()
+    wr_u64(pdata, pv_obj)
+    wr_u32(pdata + 8u64, tid)
+    cs_enter(wm + 8u64)
+    let head = rd_u64(wm + 48u64)
+    wr_u64(pdata + 16u64, head)
+    wr_u64(wm + 48u64, pdata)
+    cs_leave(wm + 8u64)
+}
+
+pub fn atl_win_module_extract_create_wnd_data(wm: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wm == 0u64 { return 0u64 }
+    let tid = current_tid_u32()
+    cs_enter(wm + 8u64)
+    let prev: u64 = 0u64
+    let iter = rd_u64(wm + 48u64)
+    let ret: u64 = 0u64
+    while iter != 0u64 {
+        let cthis = rd_u64(iter)
+        let ctid = rd_u32(iter + 8u64)
+        let cnext = rd_u64(iter + 16u64)
+        if ctid == tid {
+            if prev == 0u64 { wr_u64(wm + 48u64, cnext) } else { wr_u64(prev + 16u64, cnext) }
+            ret = cthis
+            break
+        }
+        prev = iter
+        iter = cnext
+    }
+    cs_leave(wm + 8u64)
+    ret
+}
+
+priv fn win_module_record_atom(mut st: Win32T3ComAtl1State, wm: u64, atom: u16) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wm == 0u64 || atom == 0u16 { return }
+    cs_enter(wm + 8u64)
+    let ptr = rd_u64(wm + 56u64)
+    let sz = rd_i32(wm + 64u64)
+    let alloc = rd_i32(wm + 68u64)
+    if sz >= alloc {
+        let nalloc = if alloc <= 0i32 { 8i32 } else { alloc * 2i32 }
+        let nptr = crt_realloc_mem(mut st, ptr, nalloc.cast_unsigned().to_u64() * 2u64)
+        if nptr != 0u64 {
+            ptr = nptr
+            alloc = nalloc
+            wr_u64(wm + 56u64, ptr)
+            wr_i32(wm + 68u64, alloc)
+        }
+    }
+    if ptr != 0u64 && sz < alloc {
+        wr_u16(ptr + sz.cast_unsigned().to_u64() * 2u64, atom)
+        wr_i32(wm + 64u64, sz + 1i32)
+    }
+    cs_leave(wm + 8u64)
+}
+
+pub fn atl_win_module_reg_class_ex_w(mut st: Win32T3ComAtl1State, wm: u64, wc: u64) -> u16 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wc == 0u64 { return 0u16 }
+    let atom = Win32T3ComAtl1Host.register_class_ex_w(wc)
+    if atom != 0u16 { win_module_record_atom(mut st, wm, atom) }
+    atom
+}
+
+pub fn atl_win_module_reg_class_ex_a(mut st: Win32T3ComAtl1State, wm: u64, wc: u64) -> u16 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if wc == 0u64 { return 0u16 }
+    let atom = Win32T3ComAtl1Host.register_class_ex_a(wc)
+    if atom != 0u16 { win_module_record_atom(mut st, wm, atom) }
+    atom
+}
+
+pub fn atl_win_module_reg_wci_w(
+    mut st: Win32T3ComAtl1State,
+    wm: u64,
+    wci: u64,
+    p_proc: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if wci == 0u64 { return 0u16 }
+    let hinst = Win32T3ComAtl1Host.get_module_handle_w(0u64)
+    let atom = rd_u16(wci + 108u64)
+    if atom == 0u16 {
+        let cname = rd_u64(wci + 64u64)
+        if cname == 0u64 {
+            let auto_s = "ATL:${format_hex_u64(wci)}"
+            let auto_va = wci + 110u64
+            write_wstr_z_cap(auto_va, 21u64, auto_s)
+            cname = auto_va
+            wr_u64(wci + 64u64, cname)
+        }
+        let ex = state_heap_alloc(mut st, 80u64, true)
+        if ex != 0u64 {
+            wr_u32(ex, WNDCLASSEX_SIZE)
+            atom = low_u16(Win32T3ComAtl1Host.get_class_info_ex_w(hinst, cname, ex).cast_unsigned().to_u64())
+            state_heap_free(mut st, ex)
+        }
+        let wp = rd_u64(wci + 8u64)
+        if atom == 0u16 {
+            wr_u32(wci, WNDCLASSEX_SIZE)
+            wr_u64(wci + 24u64, hinst)
+            let b_sys = rd_i32(wci + 104u64)
+            let cid = rd_u64(wci + 96u64)
+            let cur = Win32T3ComAtl1Host.load_cursor_w(if b_sys != 0i32 { 0u64 } else { hinst }, cid)
+            wr_u64(wci + 40u64, cur)
+            atom = Win32T3ComAtl1Host.register_class_ex_w(wci)
+        }
+        wr_u64(wci + 88u64, wp)
+        wr_u16(wci + 108u64, atom)
+    }
+    if rd_u64(wci + 80u64) != 0u64 && p_proc != 0u64 {
+        wr_u64(p_proc, rd_u64(wci + 88u64))
+    }
+    if atom != 0u16 { win_module_record_atom(mut st, wm, atom) }
+    atom
+}
+
+pub fn atl_win_module_reg_wci_a(
+    mut st: Win32T3ComAtl1State,
+    wm: u64,
+    wci: u64,
+    p_proc: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    if wci == 0u64 { return 0u16 }
+    let hinst = Win32T3ComAtl1Host.get_module_handle_w(0u64)
+    let atom = rd_u16(wci + 108u64)
+    if atom == 0u16 {
+        let cname = rd_u64(wci + 64u64)
+        if cname == 0u64 {
+            let auto_s = "ATL:${format_hex_u64(wci)}"
+            let auto_va = wci + 110u64
+            let raw = std.bytes.of_str(auto_s)
+            let n = min_u64(raw.len(), 20u64)
+            for i in 0u64..n { wr_u8(auto_va + i, raw[i]) }
+            wr_u8(auto_va + n, 0u8)
+            cname = auto_va
+            wr_u64(wci + 64u64, cname)
+        }
+        let ex = state_heap_alloc(mut st, 80u64, true)
+        if ex != 0u64 {
+            wr_u32(ex, WNDCLASSEX_SIZE)
+            atom = low_u16(Win32T3ComAtl1Host.get_class_info_ex_a(hinst, cname, ex).cast_unsigned().to_u64())
+            state_heap_free(mut st, ex)
+        }
+        let wp = rd_u64(wci + 8u64)
+        if atom == 0u16 {
+            wr_u32(wci, WNDCLASSEX_SIZE)
+            wr_u64(wci + 24u64, hinst)
+            let b_sys = rd_i32(wci + 104u64)
+            let cid = rd_u64(wci + 96u64)
+            let cur = Win32T3ComAtl1Host.load_cursor_a(if b_sys != 0i32 { 0u64 } else { hinst }, cid)
+            wr_u64(wci + 40u64, cur)
+            atom = Win32T3ComAtl1Host.register_class_ex_a(wci)
+        }
+        wr_u64(wci + 88u64, wp)
+        wr_u16(wci + 108u64, atom)
+    }
+    if rd_u64(wci + 80u64) != 0u64 && p_proc != 0u64 {
+        wr_u64(p_proc, rd_u64(wci + 88u64))
+    }
+    if atom != 0u16 { win_module_record_atom(mut st, wm, atom) }
+    atom
+}
+
+// ---------------------------------------------------------------------------
+// ATL 8–10 Inline ComModule Helpers (`atl80.dll`, `atl100.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn collect_inline_entries(module: u64) -> Result<Vec<u64>, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if module == 0u64 { return .Err(E_INVALIDARG) }
+    let first = rd_u64(module + 16u64)
+    let last = rd_u64(module + 24u64)
+    let .Some(bytes) = checked_sub64(last, first) else { return .Err(E_INVALIDARG) }
+    if (bytes % 8u64) != 0u64 || (bytes != 0u64 && first == 0u64) || !readable(first, bytes) {
+        return .Err(E_INVALIDARG)
+    }
+    let out: Vec<u64> = Vec.with_capacity(bytes / 8u64)
+    for i in 0u64..(bytes / 8u64) {
+        let ent = rd_u64(first + i * 8u64)
+        if ent == 0u64 { continue }
+        if !readable(ent, ATL_OBJ_MAP_ENTRY_SIZE) { return .Err(E_INVALIDARG) }
+        out.push(ent)
+    }
+    .Ok(move out)
+}
+
+priv fn make_objmap_factory(mut st: Win32T3ComAtl1State, entry: u64, get_fn: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let create_fn = rd_u64(entry + 24u64)
+    let sc = state_heap_alloc(mut st, 24u64, true)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_guid(sc, IID_IUNKNOWN)
+    let hr = low_u32(invoke_fn(mut st, get_fn, [create_fn, sc, sc + 16u64]) ?? 0u64).cast_signed()
+    let obj = rd_u64(sc + 16u64)
+    state_heap_free(mut st, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if obj == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(obj)
+}
+
+pub fn atl_inline_get_class_object(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let out = a.r9
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let .Some(target) = rd_guid(a.rdx) else { return E_INVALIDARG }
+    if a.r8 == 0u64 { return E_INVALIDARG }
+    let entries = match collect_inline_entries(a.rcx) {
+        .Ok(v) => move v
+        .Err(hr) => { return hr }
+    }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        let id = rd_u64(ent)
+        let get_fn = rd_u64(ent + 16u64)
+        if get_fn == 0u64 || rd_guid(id) != .Some(target) { continue }
+        let slot = ent + 32u64
+        let factory = rd_u64(slot)
+        if factory == 0u64 {
+            if !writable(slot, 8u64) { return E_INVALIDARG }
+            factory = match make_objmap_factory(mut st, ent, get_fn) {
+                .Ok(f) => f
+                .Err(hr) => { return hr }
+            }
+            let cur = rd_u64(slot)
+            if cur == 0u64 {
+                wr_u64(slot, factory)
+            } else {
+                let _ = com_release(mut st, factory)
+                factory = cur
+            }
+        }
+        return com_qi_ptr(mut st, factory, a.r8, out)
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn atl_inline_reg_class_objects(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let entries = match collect_inline_entries(a.rcx) {
+        .Ok(v) => move v
+        .Err(hr) => { return hr }
+    }
+    let ctx = a.u32(1u64)
+    let flags = a.u32(2u64)
+    let status = S_FALSE
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        let get_fn = rd_u64(ent + 16u64)
+        if get_fn == 0u64 { continue }
+        let id = rd_u64(ent)
+        let cookie = ent + 40u64
+        if id == 0u64 || !writable(cookie, 4u64) { return E_INVALIDARG }
+        let factory = match make_objmap_factory(mut st, ent, get_fn) {
+            .Ok(f) => f
+            .Err(hr) => { return hr }
+        }
+        let hr = Win32T3ComAtl1Host.co_register_class_object(id, factory, ctx, flags, cookie)
+        let _ = com_release(mut st, factory)
+        if hr < 0i32 { return hr }
+        status = hr
+    }
+    status
+}
+
+pub fn atl_inline_revoke_class_objects(module: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let entries = match collect_inline_entries(module) {
+        .Ok(v) => move v
+        .Err(hr) => { return hr }
+    }
+    for i in 0u64..entries.len() {
+        let slot = entries[i] + 40u64
+        let cookie = rd_u32(slot)
+        if cookie != 0u32 {
+            if !writable(slot, 4u64) { return E_INVALIDARG }
+            let hr = Win32T3ComAtl1Host.co_revoke_class_object(cookie)
+            if hr < 0i32 { return hr }
+            wr_u32(slot, 0u32)
+        }
+    }
+    S_OK
+}
+
+pub fn atl_inline_change_server(
+    mut st: Win32T3ComAtl1State,
+    a: Win64Args,
+    register: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    let module = a.rcx
+    let typelib = a.i32(1u64) != 0i32
+    let filter = rd_guid(a.r8)
+    let entries = match collect_inline_entries(module) {
+        .Ok(v) => move v
+        .Err(hr) => { return hr }
+    }
+    let reg_arg = if register { 1u64 } else { 0u64 }
+    let reg_i32 = bool_to_win32(register)
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        let id = rd_u64(ent)
+        if id == 0u64 { continue }
+        if filter.is_some() && filter != rd_guid(id) { continue }
+        let update = rd_u64(ent + 8u64)
+        let cats = rd_u64(ent + 56u64)
+        if update == 0u64 { return E_INVALIDARG }
+        if register {
+            let hr = low_u32(invoke_fn(mut st, update, [reg_arg]) ?? 0u64).cast_signed()
+            if hr < 0i32 { return hr }
+        }
+        if cats != 0u64 {
+            let cmap = invoke_fn(mut st, cats, []) ?? 0u64
+            let hr = atl_register_class_categories(id, cmap, reg_i32)
+            if hr < 0i32 { return hr }
+        }
+        if !register {
+            let hr = low_u32(invoke_fn(mut st, update, [reg_arg]) ?? 0u64).cast_signed()
+            if hr < 0i32 { return hr }
+        }
+    }
+    if !typelib { return S_OK }
+    let inst = rd_u64(module + 8u64)
+    if register {
+        atl_register_typelib(mut st, inst, 0u64)
+    } else {
+        atl_unregister_typelib(mut st, inst, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ATL 11.0 Cache-Pointer ComModule Helpers (`atl110.dll`)
+// ---------------------------------------------------------------------------
+
+pub fn atl110_get_class_object(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let pm = a.rcx
+    let rclsid = a.rdx
+    let riid = a.r8
+    let ppv = a.r9
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if pm == 0u64 || rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    let .Some(target) = rd_guid(rclsid) else { return E_INVALIDARG }
+    let iter = rd_u64(pm + 16u64)
+    let last = rd_u64(pm + 24u64)
+    while iter != 0u64 && iter < last {
+        let ent = rd_u64(iter)
+        if ent != 0u64 {
+            let pclsid = rd_u64(ent)
+            let get_fn = rd_u64(ent + 16u64)
+            let p_cache = rd_u64(ent + 32u64)
+            if pclsid != 0u64 && rd_guid(pclsid) == .Some(target) && get_fn != 0u64 && p_cache != 0u64 {
+                let p_cf = rd_u64(p_cache)
+                let hres = S_OK
+                if p_cf == 0u64 {
+                    let create_fn = rd_u64(ent + 24u64)
+                    let sc = state_heap_alloc(mut st, 24u64, true)
+                    if sc == 0u64 { return E_OUTOFMEMORY }
+                    wr_guid(sc, IID_IUNKNOWN)
+                    hres = low_u32(invoke_fn(mut st, get_fn, [create_fn, sc, sc + 16u64]) ?? 0u64).cast_signed()
+                    p_cf = rd_u64(sc + 16u64)
+                    state_heap_free(mut st, sc)
+                    wr_u64(p_cache, p_cf)
+                }
+                if p_cf != 0u64 { hres = com_qi_ptr(mut st, p_cf, riid, ppv) }
+                return hres
+            }
+        }
+        iter += 8u64
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub fn atl110_reg_class_objects(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let module = a.rcx
+    if module == 0u64 { return E_INVALIDARG }
+    let ctx = a.u32(1u64)
+    let flags = a.u32(2u64)
+    let iter = rd_u64(module + 16u64)
+    let last = rd_u64(module + 24u64)
+    let sc = state_heap_alloc(mut st, 32u64, true)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(sc, IID_IUNKNOWN)
+    while iter != 0u64 && iter < last {
+        let ent = rd_u64(iter)
+        if ent != 0u64 {
+            let pclsid = rd_u64(ent)
+            let get_fn = rd_u64(ent + 16u64)
+            let create_fn = rd_u64(ent + 24u64)
+            let p_cache = rd_u64(ent + 32u64)
+            if get_fn != 0u64 && pclsid != 0u64 && p_cache != 0u64 {
+                wr_u64(sc + 16u64, 0u64)
+                let hr = low_u32(invoke_fn(mut st, get_fn, [create_fn, sc, sc + 16u64]) ?? 0u64).cast_signed()
+                let unk = rd_u64(sc + 16u64)
+                if hr < 0i32 {
+                    state_heap_free(mut st, sc)
+                    return hr
+                }
+                wr_u32(sc + 24u64, 0u32)
+                let rhr = Win32T3ComAtl1Host.co_register_class_object(pclsid, unk, ctx, flags, sc + 24u64)
+                let reg_id = rd_u32(sc + 24u64)
+                if unk != 0u64 { let _ = com_release(mut st, unk) }
+                if rhr < 0i32 {
+                    state_heap_free(mut st, sc)
+                    return rhr
+                }
+                wr_u32(p_cache + 8u64, reg_id)
+            }
+        }
+        iter += 8u64
+    }
+    state_heap_free(mut st, sc)
+    S_OK
+}
+
+pub fn atl110_revoke_class_objects(module: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    if module == 0u64 { return E_INVALIDARG }
+    let iter = rd_u64(module + 16u64)
+    let last = rd_u64(module + 24u64)
+    while iter != 0u64 && iter < last {
+        let ent = rd_u64(iter)
+        if ent != 0u64 {
+            let p_cache = rd_u64(ent + 32u64)
+            if p_cache != 0u64 {
+                let reg_id = rd_u32(p_cache + 8u64)
+                if reg_id != 0u32 {
+                    let hr = Win32T3ComAtl1Host.co_revoke_class_object(reg_id)
+                    if hr < 0i32 { return hr }
+                    wr_u32(p_cache + 8u64, 0u32)
+                }
+            }
+        }
+        iter += 8u64
+    }
+    S_OK
+}
+
+pub fn atl110_unregister_server(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+} {
+    let module = a.rcx
+    if module == 0u64 { return E_INVALIDARG }
+    let reg_tlb = a.i32(1u64) != 0i32
+    let filter = rd_guid(a.r8)
+    let iter = rd_u64(module + 16u64)
+    let last = rd_u64(module + 24u64)
+    while iter != 0u64 && iter < last {
+        let ent = rd_u64(iter)
+        if ent != 0u64 {
+            let pclsid = rd_u64(ent)
+            if pclsid != 0u64 {
+                let matched = if filter.is_some() { rd_guid(pclsid) == filter } else { true }
+                if matched {
+                    let cats = rd_u64(ent + 48u64)
+                    if cats != 0u64 {
+                        let cmap = invoke_fn(mut st, cats, []) ?? 0u64
+                        if cmap != 0u64 {
+                            let hr = atl_register_class_categories(pclsid, cmap, WIN32_FALSE)
+                            if hr < 0i32 { return hr }
+                        }
+                    }
+                    let update = rd_u64(ent + 8u64)
+                    if update != 0u64 {
+                        let hr = low_u32(invoke_fn(mut st, update, [0u64]) ?? 0u64).cast_signed()
+                        if hr < 0i32 { return hr }
+                    }
+                }
+            }
+        }
+        iter += 8u64
+    }
+    if reg_tlb {
+        return atl_unregister_typelib(mut st, rd_u64(module + 8u64), 0u64)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Per-user registration (`atl100.dll` vs `atl110.dll` isolated)
+// ---------------------------------------------------------------------------
+
+pub fn atl_set_per_user(mut st: Win32T3ComAtl1State, is_110: bool, enable: u8) -> i32 {
+    if is_110 { st.atl110_per_user = enable != 0u8 } else { st.atl100_per_user = enable != 0u8 }
+    S_OK
+}
+
+pub fn atl_get_per_user(st: Win32T3ComAtl1State, is_110: bool, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let v = if is_110 { st.atl110_per_user } else { st.atl100_per_user }
+    wr_u8(out_va, if v { 1u8 } else { 0u8 })
+    S_OK
+}
