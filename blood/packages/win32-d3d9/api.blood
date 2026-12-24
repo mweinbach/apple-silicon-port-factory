@@ -18,11 +18,13 @@ priv fn is_valid_sdk_version(sdk_version: u32) -> bool {
     sdk_version == D3D_SDK_VERSION || sdk_version == (D3D_SDK_VERSION | D3D_SDK_VERSION_DEBUG_BIT)
 }
 
-priv fn d3d_warn(msg: str) {
-    let _ = dbg(msg.clone())
+priv fn d3d_warn(msg: str) needs { port_guest_mem.GuestMemSys } {
+    let line: str = "[d3d9] warn: $msg\n"
+    let raw: [u8] = line
+    port_guest_mem.write_stderr(raw)
 }
 
-priv fn map_sm13_err(e: sm13_metal.Sm13Error) -> u32 {
+priv fn map_sm13_err(e: sm13_metal.Sm13Error) -> u32 needs { port_guest_mem.GuestMemSys } {
     d3d_warn(e.message())
     match e {
         .Unavailable { .. } => D3DERR_NOTAVAILABLE
@@ -2712,7 +2714,7 @@ priv fn resolve_attributes(vs: native_sm13.Translation, elements: [D3dVertexElem
     .Ok(move attrs)
 }
 
-priv fn build_raster(dev: DeviceData) -> Result<sm13_metal.Raster, u32> {
+priv fn build_raster(dev: DeviceData) -> Result<sm13_metal.Raster, u32> needs { port_guest_mem.GuestMemSys } {
     if get_rs(dev, D3DRS_ZENABLE) != 0 {
         d3d_warn("depth testing is unsupported on the color-only native draw path (D3DRS_ZENABLE)")
         return .Err(D3DERR_INVALIDCALL)
@@ -2863,7 +2865,7 @@ priv fn read_guest_copy(addr: u64, offset: u64, len: u64) -> Result<Vec<u8>, u32
     .Ok(move out)
 }
 
-priv fn rebase_indices(raw: [u8], is_32: bool, base: i64, min_v: u32, num_v: u32) -> Result<(u32, u32, Vec<u32>), u32> {
+priv fn rebase_indices(raw: [u8], is_32: bool, base: i64, min_v: u32, num_v: u32) -> Result<(u32, u32, Vec<u32>), u32> needs { port_guest_mem.GuestMemSys } {
     let width: u64 = if is_32 { 4 } else { 2 }
     let count = raw.len() / width
     if count == 0 { return .Err(D3DERR_INVALIDCALL) }
@@ -3127,7 +3129,7 @@ priv fn execute_draw_ext_with_entries(
     }
 }
 
-priv fn parse_instance_spec(dev: DeviceData, src: DrawSource) -> Result<(sm13_metal.InstanceSpec, bool), u32> {
+priv fn parse_instance_spec(dev: DeviceData, src: DrawSource) -> Result<(sm13_metal.InstanceSpec, bool), u32> needs { port_guest_mem.GuestMemSys } {
     let is_up = (src is .Up { .. }) || (src is .IndexedUp { .. })
     if is_up {
         if dev.streams[0].freq != 1 {

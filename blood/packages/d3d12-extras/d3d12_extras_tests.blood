@@ -1894,6 +1894,17 @@ priv fn run_v4_extras_test_body() needs { port_metal4.Metal4Ffi, port_guest_mem.
         let gc = probe_gpu_device_caps(dev)?
         assert gc.apple_gpu_family >= 7u32
         assert gc.mesh_shaders_enabled
+        // Default runtime DeviceCaps keep raytracing_tier gated off while raw probe reflects hardware.
+        assert gc.to_d3d12_caps().raytracing_tier == d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        assert device_caps_from_core(dev).raytracing_tier == d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        let want_rt = if gc.supports_raytracing {
+            d3d12_types.RAYTRACING_TIER_1_1
+        } else {
+            d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        }
+        assert gc.to_d3d12_caps_with_dxr(true).raytracing_tier == want_rt
+        assert gc.to_d3d12_caps_with_dxr(false).raytracing_tier == d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        assert device_caps_from_core_with_dxr(dev, false).raytracing_tier == d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
         assert gc.argument_buffers_support == device_argument_buffers_support(dev)?
         assert gc.read_write_texture_support == device_read_write_texture_support(dev)?
         assert gc.max_arg_buffer_sampler_count == device_max_arg_buffer_sampler_count(dev)?

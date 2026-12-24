@@ -573,7 +573,7 @@ test "variant init clear copy and propvariant clear" {
         assert variant_clear(mut state, v2) == S_OK
         assert state.live_bstr_count() == 0
 
-        // VT_BYREF leaves target untouched; VT_ARRAY / non-null VT_UNKNOWN return E_NOTIMPL.
+        // VT_BYREF leaves target untouched; VT_ARRAY destroys owned SAFEARRAY; non-null VT_UNKNOWN returns E_NOTIMPL.
         let _ = guest_wr_u32(scratch + 256, 777)
         let _ = guest_wr_u16(v1, VT_BYREF | VT_I4)
         let _ = guest_wr_u64(v1 + 8, scratch + 256)
@@ -581,7 +581,8 @@ test "variant init clear copy and propvariant clear" {
         assert (guest_rd_u32(scratch + 256) ?? 0) == 777
 
         let _ = guest_wr_u16(v1, VT_ARRAY | VT_I4)
-        assert variant_clear(mut state, v1) == E_NOTIMPL
+        let _ = guest_wr_u64(v1 + 8, 0)
+        assert variant_clear(mut state, v1) == S_OK
         let _ = guest_wr_u16(v1, VT_UNKNOWN)
         let _ = guest_wr_u64(v1 + 8, 0x1000)
         assert variant_clear(mut state, v1) == E_NOTIMPL
@@ -1071,10 +1072,10 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         let stride: u64 = 16
         let total = register_exports_table(mut reg, base, stride)?
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
-        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 150
-        assert total == 170
-        assert reg.builtin_count() == 190
-        // Verify canonical oleaut32 ordinals (VariantInit = 8, VariantClear = 9).
+        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 154
+        assert total == 174
+        assert reg.builtin_count() == 198
+        // Verify canonical oleaut32 ordinals.
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(2u16))?
             == .FnPtr(base + EXP_SYS_ALLOC_STRING.to_u64() * stride)
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(6u16))?
@@ -1083,6 +1084,14 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
             == .FnPtr(base + EXP_VARIANT_INIT.to_u64() * stride)
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(9u16))?
             == .FnPtr(base + EXP_VARIANT_CLEAR.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(11u16))?
+            == .FnPtr(base + EXP_VARIANT_COPY_IND.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(12u16))?
+            == .FnPtr(base + EXP_VARIANT_CHANGE_TYPE.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(25u16))?
+            == .FnPtr(base + EXP_SAFE_ARRAY_GET_ELEMENT.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(26u16))?
+            == .FnPtr(base + EXP_SAFE_ARRAY_PUT_ELEMENT.to_u64() * stride)
         // bcryptprimitives.dll canonicalizes into bcrypt.dll (8 canonical DLLs, 9 source DLL names).
         assert reg.dll_count() == 8
 
@@ -1793,5 +1802,93 @@ test "combase WinRT HSTRING exports and fast-pass references" {
         assert windows_delete_string(mut state, hcat) == S_OK
         assert windows_delete_string(mut state, hnul) == S_OK
         assert state.live_hstring_count() == 0
+    }
+}
+
+test "oleaut32 VariantChangeType, VariantCopyInd, VT_ARRAY VariantCopy, and SafeArray element access" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+        let state = ComShellState.with_drive_c("/c")?
+        defer state.destroy()
+        let scratch = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 4096))?
+
+        let v1 = scratch + 0x00
+        let v2 = scratch + 0x20
+        variant_init(v1)
+        variant_init(v2)
+        let _ = guest_wr_u16(v1, VT_I4)
+        let _ = guest_wr_u32(v1 + 8, 123u32)
+        // VT_I4 -> VT_BSTR -> VT_R8 (in-place).
+        assert dispatch_com_shell(mut state, "VariantChangeType", Win64Args.from_host_call(v2, v1, 0, VT_BSTR.to_u64(), 0))
+            == .Return(0)
+        assert guest_rd_u16(v2) == .Some(VT_BSTR)
+        assert get_wstr(guest_rd_u64(v2 + 8) ?? 0) == "123"
+        assert variant_change_type(mut state, v2, v2, 0u16, VT_R8) == S_OK
+        assert guest_rd_u16(v2) == .Some(VT_R8)
+        assert std.f64.from_bits(guest_rd_u64(v2 + 8) ?? 0) == 123.0f64
+        assert state.live_bstr_count() == 0
+        // Overflow & type mismatch leave dest untouched and report exact HRESULT.
+        let _ = guest_wr_u16(v1, VT_I4)
+        let _ = guest_wr_u32(v1 + 8, 300u32)
+        assert variant_change_type(mut state, v2, v1, 0u16, VT_UI1) == DISP_E_OVERFLOW
+        assert guest_rd_u16(v2) == .Some(VT_R8)
+        let _ = guest_wr_u16(v1, VT_NULL)
+        assert variant_change_type(mut state, v2, v1, 0u16, VT_I4) == DISP_E_TYPEMISMATCH
+        let _ = guest_wr_u16(v1, VT_EMPTY)
+        assert variant_change_type(mut state, v2, v1, 0u16, VT_I4) == S_OK
+        assert guest_rd_u32(v2 + 8) == .Some(0u32)
+        assert variant_clear(mut state, v2) == S_OK
+
+        // SafeArrayPutElement / GetElement + VariantCopy / VariantClear deep copy (no aliasing).
+        let psa = safe_array_create_vector(mut state, VT_I4, -1, 2)
+        assert psa != 0
+        let idx_va = scratch + 0x100
+        let val_va = scratch + 0x108
+        let _ = guest_wr_u32(idx_va, (-1i32).cast_unsigned())
+        let _ = guest_wr_u32(val_va, 11u32)
+        assert dispatch_com_shell(mut state, "SafeArrayPutElement", Win64Args.from_host_call(psa, idx_va, val_va, 0, 0))
+            == .Return(0)
+        let _ = guest_wr_u32(idx_va, 0u32)
+        let _ = guest_wr_u32(val_va, 22u32)
+        assert safe_array_put_element(mut state, psa, idx_va, val_va) == S_OK
+        let _ = guest_wr_u32(idx_va, 1u32)
+        assert safe_array_put_element(mut state, psa, idx_va, val_va) == DISP_E_BADINDEX
+
+        let va1 = scratch + 0x40
+        let va2 = scratch + 0x60
+        variant_init(va1)
+        variant_init(va2)
+        let _ = guest_wr_u16(va1, VT_ARRAY | VT_I4)
+        let _ = guest_wr_u64(va1 + 8, psa)
+        assert variant_copy(mut state, va2, va1) == S_OK
+        let psa2 = guest_rd_u64(va2 + 8) ?? 0
+        assert psa2 != 0 && psa2 != psa
+        assert variant_clear(mut state, va1) == S_OK
+        let got_va = scratch + 0x110
+        let _ = guest_wr_u32(idx_va, 0u32)
+        assert dispatch_com_shell(mut state, "SafeArrayGetElement", Win64Args.from_host_call(psa2, idx_va, got_va, 0, 0))
+            == .Return(0)
+        assert guest_rd_u32(got_va) == .Some(22u32)
+        assert variant_clear(mut state, va2) == S_OK
+        assert state.live_safearray_count() == 0
+
+        // VariantCopyInd on VT_BYREF | VT_I4 and in-place.
+        let byref_va = scratch + 0x120
+        let _ = guest_wr_u32(byref_va, 555u32)
+        let vr = scratch + 0x80
+        let vind = scratch + 0xA0
+        variant_init(vr)
+        variant_init(vind)
+        let _ = guest_wr_u16(vr, VT_BYREF | VT_I4)
+        let _ = guest_wr_u64(vr + 8, byref_va)
+        assert dispatch_com_shell(mut state, "VariantCopyInd", Win64Args.from_host_call(vind, vr, 0, 0, 0))
+            == .Return(0)
+        assert guest_rd_u16(vind) == .Some(VT_I4)
+        assert guest_rd_u32(vind + 8) == .Some(555u32)
+        assert variant_copy_ind(mut state, vr, vr) == S_OK
+        assert guest_rd_u16(vr) == .Some(VT_I4)
+        assert guest_rd_u32(vr + 8) == .Some(555u32)
+        assert variant_clear(mut state, vr) == S_OK
+        assert variant_clear(mut state, vind) == S_OK
+        assert state.live_bstr_count() == 0 && state.live_safearray_count() == 0
     }
 }

@@ -178,6 +178,16 @@ priv fn map_uniform_meta_type(ty: str) -> Option<(shader_types.OpenGlUniformType
     .None
 }
 
+priv fn std430_type_align(ty: str) -> u32 {
+    if ty == "float" || ty == "int" || ty == "uint" || ty == "bool" {
+        4u32
+    } else if ty == "vec2" || ty == "ivec2" || ty == "uvec2" || ty == "bvec2" {
+        8u32
+    } else {
+        16u32
+    }
+}
+
 priv fn std430_type_size(ty: str, array_len: i32, structs: Vec<GlslStructDecl>) -> u32 {
     let base: u32 = if ty == "float" || ty == "int" || ty == "uint" || ty == "bool" {
         4u32
@@ -343,6 +353,7 @@ priv struct ResolvedBlock {
     min_bytes: u32
     /// True if block has a single trailing unsized array field (emitted as `device T *`).
     single_unsized: bool
+    unsized_offset: u32
     unsized_field: str
     unsized_elem_ty: str
     size_index: Option<u32>
@@ -1195,23 +1206,40 @@ priv fn EmitCtx.emit_expr(mut c: EmitCtx, eid: u32) fails { OpenGlError } {
                 fail .Unsupported { message: "GLSL line $ln: unsupported method '.$method()'" }
             }
             // Check fixed-size array length first, then unsized SSBO runtime array via `_gl_sizes`.
-            let recv_name: Option<str> = match c.unit.exprs[recv.to_u64()] {
-                .Ident(nm) => .Some(nm.clone())
-                .Field { name, .. } => .Some(name.clone())
-                _ => .None
+            let (recv_base, recv_name): (Option<str>, Option<str>) = match c.unit.exprs[recv.to_u64()] {
+                .Ident(nm) => (.None, .Some(nm.clone()))
+                .Field { base, name } => {
+                    let bn: Option<str> = match c.unit.exprs[base.to_u64()] {
+                        .Ident(b) => .Some(b.clone())
+                        _ => .None
+                    }
+                    (bn, .Some(name.clone()))
+                }
+                _ => (.None, .None)
             }
             if recv_name is .Some(rn) {
-                if c.arr_lens.lookup(rn) is .Some(al) && al > 0 {
-                    c.out.push_str("$al")
-                    return
+                if recv_base.is_none() {
+                    if c.arr_lens.lookup(rn) is .Some(al) && al > 0 {
+                        c.out.push_str("$al")
+                        return
+                    }
                 }
                 for bi in 0u64..c.blocks.len() {
                     let blk = c.blocks[bi]
-                    if blk.unsized_field == rn {
+                    let inst_ok = match recv_base {
+                        .Some(bn) => !blk.instance_name.is_empty() && blk.instance_name == bn
+                        .None => blk.instance_name.is_empty()
+                    }
+                    if inst_ok && blk.unsized_field == rn {
                         if blk.size_index is .Some(si) {
                             let esz = std430_type_size(blk.unsized_elem_ty, -1, c.unit.structs)
                             let sz_ref = if c.in_helper { "_g._gl_sizes" } else { "_gl_sizes" }
-                            c.out.push_str("int(${sz_ref}[$si] / ${esz}u)")
+                            if blk.unsized_offset > 0u32 {
+                                let off = blk.unsized_offset
+                                c.out.push_str("int((${sz_ref}[$si] > ${off}u ? (${sz_ref}[$si] - ${off}u) : 0u) / ${esz}u)")
+                            } else {
+                                c.out.push_str("int(${sz_ref}[$si] / ${esz}u)")
+                            }
                             return
                         }
                     }
@@ -2036,19 +2064,23 @@ pub fn translate_glsl_with_hints(
         }
         let min_bytes: u32 = 0u32
         let has_unsized = false
+        let unsized_offset: u32 = 0u32
         let unsized_field = ""
         let unsized_elem_ty = ""
         for fi in 0u64..b.fields.len() {
             let fd = b.fields[fi]
+            let align = std430_type_align(fd.ty.name)
+            let aligned_off = ((min_bytes + align - 1u32) / align) * align
             if fd.ty.array_len == 0 {
                 if !b.is_buffer || fi + 1u64 != b.fields.len() {
                     fail .InvalidInput { message: "GLSL line ${b.line}: unsized array '${fd.name}' is only allowed as last SSBO member" }
                 }
                 has_unsized = true
+                unsized_offset = aligned_off
                 unsized_field = fd.name.clone()
                 unsized_elem_ty = fd.ty.name.clone()
             }
-            min_bytes += std430_type_size(fd.ty.name, fd.ty.array_len, unit.structs)
+            min_bytes = aligned_off + std430_type_size(fd.ty.name, fd.ty.array_len, unit.structs)
             let fty = if fd.ty.array_len >= 0 { "${fd.ty.name}[]" } else { fd.ty.name.clone() }
             struct_field_types.insert("${b.block_name}.${fd.name}", fty.clone())
             if b.instance_name.is_empty() {
@@ -2079,6 +2111,7 @@ pub fn translate_glsl_with_hints(
             slot: next_buf_slot
             min_bytes
             single_unsized
+            unsized_offset
             unsized_field
             unsized_elem_ty
             size_index: size_idx

@@ -210,6 +210,14 @@ void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len) {
     memmove((void *)(uintptr_t)dst_addr, src, (size_t)len);
 }
 
+void aspf_mem_write_stderr(const uint8_t *src, uint64_t len) {
+    if (len == 0 || src == NULL) {
+        return;
+    }
+    (void)fwrite(src, 1, (size_t)len, stderr);
+    (void)fflush(stderr);
+}
+
 int32_t aspf_mem_last_errno(void) {
     return (int32_t)errno;
 }

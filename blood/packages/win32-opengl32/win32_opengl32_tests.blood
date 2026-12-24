@@ -1575,3 +1575,120 @@ test "legacy wglCreateContext vs programmable opt-in vs ARB 4.1 core" {
         assert wgl_get_proc_address(st, name_va) == 0u64
     }
 }
+
+test "programmable subset rejects glBegin, missing sampler, blend, and aliased compute blocks" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, WglPresentHook.Headless } {
+        let (mem, len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, len)
+        let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
+        defer st.destroy()
+        st.set_programmable(true)
+        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
+
+        let vs = "#version 450 core\nlayout(location=0) in vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); if (gl_VertexID < 1 || gl_VertexID > 3) gl_Position.w = 0.0; }\n"
+        let fs = "#version 450 core\nuniform sampler2D tex;\nout vec4 o;\nvoid main() { o = texture(tex, vec2(0.5)); }\n"
+        let (prog, _, _) = compile_link_glsl(mut st, mem, vs, fs)
+        gl_use_program(mut st, prog)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+
+        // glBegin fails while a program is active.
+        gl_begin(mut st, GL_TRIANGLES)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+
+        // Setup VAO/VBO with 4 vertices (dummy at 0, fullscreen tri at 1..3).
+        let ids_va = mem + 0x10u64
+        gl_gen_vertex_arrays(mut st, 1, ids_va)
+        let vao = guest_rd_u32(ids_va) ?? 0u32
+        gl_bind_vertex_array(mut st, vao)
+        gl_gen_buffers(mut st, 1, ids_va)
+        let vbo = guest_rd_u32(ids_va) ?? 0u32
+        let verts_va = mem + 0x100u64
+        write_f32s(verts_va, [9.0f32, 9.0f32, -1.0f32, -1.0f32, 3.0f32, -1.0f32, -1.0f32, 3.0f32])
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vbo)
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 32, verts_va, GL_STATIC_DRAW)
+        gl_vertex_attrib_pointer(mut st, 0u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 0u32)
+
+        // Missing sampler texture yields GL_INVALID_OPERATION (0x502).
+        gl_draw_arrays(mut st, GL_TRIANGLES, 1, 3)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+
+        // Bind 1x1 green texture.
+        gl_gen_textures(mut st, 1, ids_va)
+        let tex = guest_rd_u32(ids_va) ?? 0u32
+        gl_bind_texture(mut st, GL_TEXTURE_2D, tex)
+        let px_va = mem + 0x200u64
+        let _ = guest_wr_u32(px_va, 0xFF00_FF00u32)
+        gl_tex_image_2d(mut st, GL_TEXTURE_2D, 0, GL_RGBA8.cast_signed(), 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px_va)
+        gl_tex_parameteri(mut st, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.cast_signed())
+        gl_tex_parameteri(mut st, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.cast_signed())
+
+        // GL_BLEND is rejected on legacy programmable opt-in context draws.
+        gl_enable(mut st, GL_BLEND)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 1, 3)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        gl_disable(mut st, GL_BLEND)
+
+        // Non-zero first preserves gl_VertexID == 1..3 and renders green.
+        gl_clear_color(mut st, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        gl_clear(mut st, GL_COLOR_BUFFER_BIT)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 1, 3)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        let out_va = mem + 0x220u64
+        gl_read_pixels(mut st, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out_va)
+        let .Some(got) = guest_read_bytes(out_va, 4u64) else { assert false; return }
+        assert got[0] == 0u8 && got[1] == 255u8 && got[2] == 0u8 && got[3] == 255u8
+
+        // Failed relink of the currently active program keeps its prior executable and allows glUniform*.
+        let bad_fs = gl_create_shader(mut st, GL_FRAGMENT_SHADER)
+        let bad_va = mem + 0x500u64
+        let bad_ptr = mem + 0x390u64
+        let _ = write_cstr(bad_va, "#version 450 core\nlayout(location=1) in vec3 missing;\nout vec4 o;\nvoid main() { o = vec4(missing, 1.0); }\n")
+        port_guest_mem.GuestMemSys.wr_u64(bad_ptr, bad_va)
+        gl_shader_source(mut st, bad_fs, 1, bad_ptr, 0u64)
+        gl_compile_shader(mut st, bad_fs)
+        let u_va = mem + 0x3A0u64
+        let _ = write_cstr(u_va, "tex")
+        let tex_loc = gl_get_uniform_location(mut st, prog, u_va)
+        assert tex_loc >= 0
+        gl_attach_shader(mut st, prog, bad_fs)
+        gl_link_program(mut st, prog)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        gl_use_program(mut st, prog)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        gl_uniform1i(mut st, tex_loc, 0)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+
+        // Missing compute blocks and overlapping writable SSBO/UBO ranges yield GL_INVALID_OPERATION.
+        let cs_src = "#version 450 core\nlayout(local_size_x=4, local_size_y=2) in;\nlayout(std140,binding=0) uniform P { uvec4 m; } p;\nlayout(std430,binding=0) buffer B { uint bias; uint d[]; } b;\nvoid main() { uint i = gl_GlobalInvocationID.x; if (i < uint(b.d.length())) b.d[i] = p.m.x + b.bias + uint(b.d.length()); }\n"
+        let cs = gl_create_shader(mut st, GL_COMPUTE_SHADER)
+        let cs_va = mem + 0x400u64
+        let ptr_va = mem + 0x380u64
+        let _ = write_cstr(cs_va, cs_src)
+        port_guest_mem.GuestMemSys.wr_u64(ptr_va, cs_va)
+        gl_shader_source(mut st, cs, 1, ptr_va, 0u64)
+        gl_compile_shader(mut st, cs)
+        let cprog = gl_create_program(mut st)
+        gl_attach_shader(mut st, cprog, cs)
+        gl_link_program(mut st, cprog)
+        gl_use_program(mut st, cprog)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        let wg_va = mem + 0x3B0u64
+        gl_get_programiv(mut st, cprog, GL_COMPUTE_WORK_GROUP_SIZE, wg_va)
+        assert guest_rd_i32(wg_va) == .Some(4)
+            && guest_rd_i32(wg_va + 4u64) == .Some(2)
+            && guest_rd_i32(wg_va + 8u64) == .Some(1)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        gl_dispatch_compute(mut st, 1u32, 1u32, 1u32)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        gl_gen_buffers(mut st, 1, ids_va)
+        let shared_buf = guest_rd_u32(ids_va) ?? 0u32
+        gl_bind_buffer(mut st, GL_SHADER_STORAGE_BUFFER, shared_buf)
+        gl_buffer_data(mut st, GL_SHADER_STORAGE_BUFFER, 512, 0u64, GL_STATIC_DRAW)
+        gl_bind_buffer_range(mut st, GL_SHADER_STORAGE_BUFFER, 0u32, shared_buf, 256, 64)
+        gl_bind_buffer_range(mut st, GL_UNIFORM_BUFFER, 0u32, shared_buf, 256, 16)
+        gl_dispatch_compute(mut st, 1u32, 1u32, 1u32)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+    }
+}

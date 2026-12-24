@@ -3105,6 +3105,24 @@ pub fn gl_get_programiv(
                         }
                         let _ = guest_wr_i32(params_va, mx.to_i32())
                     }
+                    GL_COMPUTE_WORK_GROUP_SIZE => {
+                        let ls_opt: Option<[u32; 3]> = if prog.linked {
+                            match prog.executable {
+                                .Some(exe) => exe.local_size()
+                                .None => .None
+                            }
+                        } else {
+                            .None
+                        }
+                        match ls_opt {
+                            .Some(ls) => {
+                                let _ = guest_wr_i32(params_va, ls[0].cast_signed())
+                                let _ = guest_wr_i32(params_va + 4u64, ls[1].cast_signed())
+                                let _ = guest_wr_i32(params_va + 8u64, ls[2].cast_signed())
+                            }
+                            .None => ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+                        }
+                    }
                     _ => ctx_set_error(mut ctx, GL_INVALID_ENUM)
                 }
             }
@@ -3255,7 +3273,7 @@ priv fn set_current_uniform(
         ctx_set_error(mut ctx, GL_INVALID_OPERATION)
     } else if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
         if sg.programs.remove(ctx.current_program) is .Some(prog) {
-            if !prog.linked || location < -1 {
+            if prog.executable.is_none() || location < -1 {
                 ctx_set_error(mut ctx, GL_INVALID_OPERATION)
             } else {
                 match (prog.location_to_name.lookup(location), prog.location_to_type.lookup(location)) {
@@ -3822,6 +3840,93 @@ priv fn pack_vertex_attributes(
     .Ok(move out)
 }
 
+@derive(Copy, Eq)
+priv struct BoundBlockRange {
+    storage: bool
+    binding: u32
+    buf_id: u32
+    start: u64
+    end: u64
+    writable: bool
+}
+
+priv fn validate_program_resources(
+    ctx: GlContext,
+    sg: ShareGroup,
+    prog: GlProgram,
+    stages: [shader_types.OpenGlStageMetadata],
+) -> bool {
+    let active_blocks: Vec<BoundBlockRange> = []
+    for si in 0u64..stages.len() {
+        let stage = stages[si]
+        for ui in 0u64..stage.uniforms.len() {
+            let u = stage.uniforms[ui]
+            if u.sampler.is_some() {
+                let unit = match prog.uniform_values.lookup(u.uniform.name) {
+                    .Some(words) => words[0]
+                    .None => u.uniform.unit
+                }
+                if unit >= GL_TEXTURE_UNIT_COUNT { return false }
+                let tex_id = ctx.bound_textures_2d[unit.to_u64()]
+                if tex_id == 0u32 { return false }
+                let .Some(tex) = sg.textures.get_view(tex_id) else { return false }
+                if tex.width == 0u32 || tex.height == 0u32 { return false }
+            }
+        }
+        for bi in 0u64..stage.blocks.len() {
+            let b = stage.blocks[bi]
+            let bind_opt = if b.storage {
+                ctx.ssbo_bindings.lookup(b.binding)
+            } else {
+                ctx.ubo_bindings.lookup(b.binding)
+            }
+            let .Some(bb) = bind_opt else { return false }
+            if bb.buf_id == 0u32 { return false }
+            let .Some(buf) = sg.buffers.get_view(bb.buf_id) else { return false }
+            let (start, len): (u64, u64) = if bb.is_range {
+                if (try port_bytes.checked_range(bb.offset, bb.size, buf.data.len())).is_err() {
+                    return false
+                }
+                (bb.offset, bb.size)
+            } else {
+                (0u64, buf.data.len())
+            }
+            if len > std.u32.MAX.to_u64() || len < b.min_bytes.to_u64() || (len % 4u64) != 0u64 {
+                return false
+            }
+            let end = start + len
+            let merged = for ai in 0u64..active_blocks.len() {
+                if active_blocks[ai].storage == b.storage && active_blocks[ai].binding == b.binding {
+                    if b.writable {
+                        active_blocks[ai].writable = true
+                    }
+                    break true
+                }
+            } else { false }
+            if !merged {
+                active_blocks.push(BoundBlockRange {
+                    storage: b.storage
+                    binding: b.binding
+                    buf_id: bb.buf_id
+                    start
+                    end
+                    writable: b.writable
+                })
+            }
+        }
+    }
+    for i in 0u64..active_blocks.len() {
+        let a = active_blocks[i]
+        for j in (i + 1u64)..active_blocks.len() {
+            let b = active_blocks[j]
+            if a.buf_id == b.buf_id && (a.writable || b.writable) && a.start < b.end && b.start < a.end {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn build_resources(
     ctx: GlContext,
     sg: ShareGroup,
@@ -3968,7 +4073,7 @@ priv fn execute_draw(
         ctx_set_error(mut ctx, GL_INVALID_OPERATION)
         return
     }
-    if exe.is_compute() {
+    if exe.is_compute() || (!ctx.is_core_profile && ctx.programmable && ctx.blend) {
         prog.executable = .Some(move exe)
         sg.programs.insert(ctx.current_program, move prog)
         ctx_set_error(mut ctx, GL_INVALID_OPERATION)
@@ -3987,8 +4092,13 @@ priv fn execute_draw(
     }
     let layout = exe.layout()
     let stages = exe.stages()
-    let was_non_indexed = indices.is_none()
-    let draw_base: u32 = if was_non_indexed && layout.attributes.len() > 0u64 { 0u32 } else { first }
+    if !validate_program_resources(ctx, sg, prog, stages.view_of()) {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
+    let draw_base: u32 = first
     let (eff_mode, eff_count, eff_indices) = expand_topology_indices(mode, count, draw_base, move indices)
     if eff_count == 0u32 {
         prog.executable = .Some(move exe)
@@ -4085,7 +4195,7 @@ pub fn gl_draw_arrays_instanced(
         let total_v = f.to_u64() + c.to_u64()
         if std.mem.replace(mut st.share_groups[sg_idx], .None) is .Some(sg) {
             let no_ix: Option<Vec<u32>> = .None
-            execute_draw(mut ctx, mut sg, mode, f, c, move no_ix, total_v, f.to_u64(), ic)
+            execute_draw(mut ctx, mut sg, mode, f, c, move no_ix, total_v, 0u64, ic)
             st.share_groups[sg_idx] = .Some(move sg)
         }
     }
@@ -4271,6 +4381,12 @@ priv fn execute_compute(
         return
     }
     let stages = exe.stages()
+    if !validate_program_resources(ctx, sg, prog, stages.view_of()) {
+        prog.executable = .Some(move exe)
+        sg.programs.insert(ctx.current_program, move prog)
+        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+        return
+    }
     let resources = build_resources(ctx, sg, prog, stages.view_of())
     let .Some(pool) = ensure_ctx_pool(mut ctx) else {
         prog.executable = .Some(move exe)

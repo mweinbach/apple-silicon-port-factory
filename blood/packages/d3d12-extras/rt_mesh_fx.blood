@@ -2185,12 +2185,17 @@ pub struct GpuDeviceCaps {
     pub max_arg_buffer_sampler_count: u64
 }
 
-/// Convert `GpuDeviceCaps` into `d3d12_types.DeviceCaps`.
-pub fn GpuDeviceCaps.to_d3d12_caps(c: GpuDeviceCaps) -> d3d12_types.DeviceCaps {
+/// Convert `GpuDeviceCaps` into `d3d12_types.DeviceCaps`, gating
+/// `raytracing_tier` behind `dxr_enabled` (while `RS_LOCAL_ROOT_SIGNATURE` and
+/// DXIL raytracing libraries remain incomplete end-to-end).
+pub fn GpuDeviceCaps.to_d3d12_caps_with_dxr(
+    c: GpuDeviceCaps,
+    dxr_enabled: bool,
+) -> d3d12_types.DeviceCaps {
     d3d12_types.DeviceCaps {
         supports_raster_order_groups: c.supports_raster_order_groups
         supports_programmable_sample_positions: c.supports_programmable_sample_positions
-        raytracing_tier: if c.supports_raytracing {
+        raytracing_tier: if dxr_enabled && c.supports_raytracing {
             d3d12_types.RAYTRACING_TIER_1_1
         } else {
             d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
@@ -2199,14 +2204,22 @@ pub fn GpuDeviceCaps.to_d3d12_caps(c: GpuDeviceCaps) -> d3d12_types.DeviceCaps {
     }
 }
 
+/// Convert `GpuDeviceCaps` into `d3d12_types.DeviceCaps` with DXR gated off by default.
+pub fn GpuDeviceCaps.to_d3d12_caps(c: GpuDeviceCaps) -> d3d12_types.DeviceCaps {
+    c.to_d3d12_caps_with_dxr(false)
+}
+
 /// Derive `d3d12_types.DeviceCaps` from `dev`'s cached `metal_core` profile
-/// without requiring `Metal4Ffi`.
-pub fn device_caps_from_core(dev: d3d12_resources.D3d12Device) -> d3d12_types.DeviceCaps {
+/// without requiring `Metal4Ffi`, gating `raytracing_tier` behind `dxr_enabled`.
+pub fn device_caps_from_core_with_dxr(
+    dev: d3d12_resources.D3d12Device,
+    dxr_enabled: bool,
+) -> d3d12_types.DeviceCaps {
     match (try dev.core()) {
         .Ok(c) => d3d12_types.DeviceCaps {
             supports_raster_order_groups: c.raster_order_groups
             supports_programmable_sample_positions: false
-            raytracing_tier: if c.profile.hardware_ray_tracing {
+            raytracing_tier: if dxr_enabled && c.profile.hardware_ray_tracing {
                 d3d12_types.RAYTRACING_TIER_1_1
             } else {
                 d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
@@ -2220,6 +2233,12 @@ pub fn device_caps_from_core(dev: d3d12_resources.D3d12Device) -> d3d12_types.De
             mesh_shaders_enabled: false
         }
     }
+}
+
+/// Derive `d3d12_types.DeviceCaps` from `dev`'s cached `metal_core` profile
+/// without requiring `Metal4Ffi` (DXR gated off by default).
+pub fn device_caps_from_core(dev: d3d12_resources.D3d12Device) -> d3d12_types.DeviceCaps {
+    device_caps_from_core_with_dxr(dev, false)
 }
 
 /// Probe live `MTLDevice` capabilities (including `port_metal4` v4 tier queries).

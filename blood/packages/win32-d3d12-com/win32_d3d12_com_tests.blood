@@ -1358,7 +1358,21 @@ test "live gpu com real device caps clock calibration and higher iids" {
 
         let _ = zero_guest_range(feat_va, 16)
         assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS5.to_u64(), feat_va, 12, rsp) == S_OK.to_u64()
-        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 8) == d3d12_types.RAYTRACING_TIER_1_1
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 8) == d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        let hw_rt = match st.gpu_caps() {
+            .Some(gc) => gc.supports_raytracing
+            .None => false
+        }
+        st.set_dxr_enabled(true)
+        assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS5.to_u64(), feat_va, 12, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 8) == (if hw_rt {
+            d3d12_types.RAYTRACING_TIER_1_1
+        } else {
+            d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
+        })
+        st.set_dxr_enabled(false)
+        assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS5.to_u64(), feat_va, 12, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 8) == d3d12_types.RAYTRACING_TIER_NOT_SUPPORTED
 
         let _ = zero_guest_range(feat_va, 16)
         assert call_vtbl(mut st, dev, 13, d3d12_types.FEATURE_D3D12_OPTIONS7.to_u64(), feat_va, 8, rsp) == S_OK.to_u64()

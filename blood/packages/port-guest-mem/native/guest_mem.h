@@ -98,6 +98,9 @@ int32_t aspf_mem_cmp (uint64_t a, uint64_t b, uint64_t len);
 void aspf_mem_read_into (uint64_t src_addr, uint8_t *dst, uint64_t len);
 void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len);
 
+// Write raw diagnostic bytes directly to stderr and flush (survives release builds).
+void aspf_mem_write_stderr(const uint8_t *src, uint64_t len);
+
 // Returns the calling thread's current C errno value.
 int32_t aspf_mem_last_errno(void);
 

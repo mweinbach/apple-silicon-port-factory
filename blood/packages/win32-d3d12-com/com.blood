@@ -715,6 +715,7 @@ pub struct D3d12ComState {
     pub gpu_caps: Option<d3d12_extras.GpuDeviceCaps>
     pub caps_probed: bool
     pub caps_overridden: bool
+    pub dxr_enabled: bool = false
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
     pub backend: Option<D3d12Backend>
@@ -998,6 +999,7 @@ pub fn D3d12ComState.new_at(
         gpu_caps: .None
         caps_probed: false
         caps_overridden: false
+        dxr_enabled: false
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
         backend: .None
@@ -1036,10 +1038,25 @@ pub fn D3d12ComState.refresh_device_caps(
 ) needs { d3d12_resources.GpuSys } {
     if st.caps_overridden { return }
     let .Some(be) = take_backend(mut st) else { return }
-    if probe_device_caps(be.dev) is .Some((gc, dc)) {
-        be.caps = dc
+    if probe_device_caps(be.dev) is .Some((gc, _)) {
+        be.caps = gc.to_d3d12_caps_with_dxr(st.dxr_enabled)
         st.gpu_caps = .Some(gc)
         st.caps_probed = true
+    }
+    put_backend(mut st, move be)
+}
+
+/// Enable or disable advertising hardware DXR (`D3D12_RAYTRACING_TIER_1_1`)
+/// in `CheckFeatureSupport(D3D12_OPTIONS5)`. Disabled by default until local
+/// root signatures and DXIL raytracing libraries are wired end-to-end.
+pub fn D3d12ComState.set_dxr_enabled(mut st: D3d12ComState, enabled: bool) {
+    st.dxr_enabled = enabled
+    if st.caps_overridden { return }
+    let .Some(be) = take_backend(mut st) else { return }
+    if st.gpu_caps is .Some(gc) {
+        be.caps = gc.to_d3d12_caps_with_dxr(enabled)
+    } else {
+        be.caps.raytracing_tier = d3d12_extras.device_caps_from_core_with_dxr(be.dev, enabled).raytracing_tier
     }
     put_backend(mut st, move be)
 }

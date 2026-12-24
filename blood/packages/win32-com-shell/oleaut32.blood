@@ -232,10 +232,11 @@ pub fn variant_init(pvarg: u64) needs { port_guest_mem.GuestMemSys } {
 
 /// `VariantClear(pvarg)` — clears a Win64 24-byte `VARIANT`.
 ///
-/// Frees `VT_BSTR` via `SysFreeString`, zeroes scalars/empty/null/`VT_BYREF`
-/// (leaving the referenced value untouched for `VT_BYREF`), returns honest
-/// `E_NOTIMPL` for `VT_ARRAY` or non-null `VT_UNKNOWN`/`VT_DISPATCH`, and
-/// returns `DISP_E_BADVARTYPE` for unrecognized `vt` tags.
+/// Frees `VT_BSTR` via `SysFreeString` and non-byref `VT_ARRAY` via
+/// `SafeArrayDestroy`, zeroes scalars/empty/null/`VT_BYREF` (leaving the
+/// referenced value untouched for `VT_BYREF`), returns honest `E_NOTIMPL` for
+/// non-null `VT_UNKNOWN`/`VT_DISPATCH`, and returns `DISP_E_BADVARTYPE` for
+/// unrecognized `vt` tags.
 pub fn variant_clear(
     mut state: ComShellState,
     pvarg: u64,
@@ -249,13 +250,25 @@ pub fn variant_clear(
     if (vt & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != vt {
         return DISP_E_BADVARTYPE
     }
-    if (vt & VT_ARRAY) != 0 {
-        return E_NOTIMPL
-    }
     if (vt & VT_BYREF) != 0 {
         let base = vt & VT_TYPEMASK
         if !is_known_byref_base(base) {
             return DISP_E_BADVARTYPE
+        }
+        let _ = guest_zero(pvarg, VARIANT_SIZE)
+        return S_OK
+    }
+    if (vt & VT_ARRAY) != 0 {
+        let base = vt & VT_TYPEMASK
+        if !is_known_byref_base(base) {
+            return DISP_E_BADVARTYPE
+        }
+        let psa = guest_rd_u64(pvarg + VARIANT_OFF_DATA) ?? 0
+        if psa != 0 {
+            let hr = safe_array_destroy(mut state, psa)
+            if hr != S_OK {
+                return hr
+            }
         }
         let _ = guest_zero(pvarg, VARIANT_SIZE)
         return S_OK
@@ -306,10 +319,9 @@ pub fn variant_copy(
     if (src_vt & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != src_vt {
         return DISP_E_BADVARTYPE
     }
-    if (src_vt & VT_ARRAY) != 0 {
-        return E_NOTIMPL
-    }
     let valid_src = if (src_vt & VT_BYREF) != 0 {
+        is_known_byref_base(src_vt & VT_TYPEMASK)
+    } else if (src_vt & VT_ARRAY) != 0 {
         is_known_byref_base(src_vt & VT_TYPEMASK)
     } else if is_scalar_variant_vt(src_vt) || src_vt == VT_BSTR {
         true
@@ -325,8 +337,10 @@ pub fn variant_copy(
     if !valid_src {
         return DISP_E_BADVARTYPE
     }
-    // Duplicate source BSTR before clearing destination in case of OOM.
+    // Duplicate owned source BSTR or SAFEARRAY before clearing destination in case of OOM.
     let dup_bstr: u64 = 0
+    let dup_psa: u64 = 0
+    let is_owned_array = (src_vt & VT_ARRAY) != 0 && (src_vt & VT_BYREF) == 0
     if src_vt == VT_BSTR {
         let src_bstr = std.bytes.load_u64_le(src_buf, VARIANT_OFF_DATA)
         if src_bstr != 0 {
@@ -336,16 +350,29 @@ pub fn variant_copy(
                 return E_OUTOFMEMORY
             }
         }
+    } else if is_owned_array {
+        let src_psa = std.bytes.load_u64_le(src_buf, VARIANT_OFF_DATA)
+        if src_psa != 0 {
+            match safe_array_copy_ptr(mut state, src_psa) {
+                .Ok(p) => dup_psa = p
+                .Err(hr) => return hr
+            }
+        }
     }
     let clear_hr = variant_clear(mut state, pvarg_dest)
     if clear_hr != S_OK {
         if dup_bstr != 0 {
             sys_free_string(mut state, dup_bstr)
         }
+        if dup_psa != 0 {
+            let _ = safe_array_destroy(mut state, dup_psa)
+        }
         return clear_hr
     }
     if src_vt == VT_BSTR {
         std.bytes.store_u64_le_slice(mut src_buf, VARIANT_OFF_DATA, dup_bstr)
+    } else if is_owned_array {
+        std.bytes.store_u64_le_slice(mut src_buf, VARIANT_OFF_DATA, dup_psa)
     }
     let _ = guest_write_bytes(pvarg_dest, src_buf)
     S_OK
@@ -763,42 +790,36 @@ pub fn safe_array_get_vartype(
     S_OK
 }
 
-/// `SafeArrayCopy(psa, ppsaOut)` (ordinal `27`).
-pub fn safe_array_copy(
+priv fn safe_array_copy_ptr(
     mut state: ComShellState,
     psa: u64,
-    ppsa_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if ppsa_out == 0 || !is_valid_guest_span(ppsa_out, 8) {
-        return E_INVALIDARG
-    }
-    let _ = guest_wr_u64(ppsa_out, 0)
-    if psa == 0 { return S_OK }
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if psa == 0 { return .Ok(0) }
     if state.destroyed || !state.safearray_ptrs.contains(psa) {
-        return E_INVALIDARG
+        return .Err(E_INVALIDARG)
     }
     let cdims = (guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) ?? 0u16).to_u32()
     let features = guest_rd_u16(psa + SAFEARRAY_OFF_FEATURES) ?? 0u16
     let cb_elem = guest_rd_u32(psa + SAFEARRAY_OFF_CBELEMENTS) ?? 0u32
     let src_data = guest_rd_u64(psa + SAFEARRAY_OFF_PVDATA) ?? 0
-    if cdims == 0 || cdims > SAFEARRAY_MAX_DIMS { return E_INVALIDARG }
-    if (features & FADF_HAVEVARTYPE) == 0u16 { return E_INVALIDARG }
+    if cdims == 0 || cdims > SAFEARRAY_MAX_DIMS { return .Err(E_INVALIDARG) }
+    if (features & FADF_HAVEVARTYPE) == 0u16 { return .Err(E_INVALIDARG) }
     let vt = ((guest_rd_u32(psa - 4) ?? 0u32) & 0xFFFFu32).to_u16()
     let bounds: Vec<(u32, i32)> = Vec.with_capacity(cdims.to_u64())
     for dim in 1u32..=cdims {
-        let .Some(b) = safe_array_read_dim_bound(psa, dim) else { return E_INVALIDARG }
+        let .Some(b) = safe_array_read_dim_bound(psa, dim) else { return .Err(E_INVALIDARG) }
         bounds.push(b)
     }
-    let .Some(total) = safe_array_total_elements(psa) else { return E_INVALIDARG }
+    let .Some(total) = safe_array_total_elements(psa) else { return .Err(E_INVALIDARG) }
     if ((features & FADF_UNKNOWN) != 0u16 || (features & FADF_DISPATCH) != 0u16) && src_data != 0 {
         for i in 0u64..total {
             if (guest_rd_u64(src_data + i * 8) ?? 0) != 0 {
-                return E_NOTIMPL
+                return .Err(E_NOTIMPL)
             }
         }
     }
     let dst = safe_array_alloc_with_bounds(mut state, vt, bounds.view_of())
-    if dst == 0 { return E_OUTOFMEMORY }
+    if dst == 0 { return .Err(E_OUTOFMEMORY) }
     let dst_data = guest_rd_u64(dst + SAFEARRAY_OFF_PVDATA) ?? 0
     if total > 0 && src_data != 0 && dst_data != 0 {
         if (features & FADF_BSTR) != 0u16 {
@@ -809,7 +830,7 @@ pub fn safe_array_copy(
                     let db = sys_alloc_string_byte_len(mut state, sb, blen)
                     if db == 0 {
                         let _ = safe_array_destroy(mut state, dst)
-                        return E_OUTOFMEMORY
+                        return .Err(E_OUTOFMEMORY)
                     }
                     let _ = guest_wr_u64(dst_data + i * 8, db)
                 }
@@ -819,17 +840,708 @@ pub fn safe_array_copy(
                 let hr = variant_copy(mut state, dst_data + i * VARIANT_SIZE, src_data + i * VARIANT_SIZE)
                 if hr != S_OK {
                     let _ = safe_array_destroy(mut state, dst)
-                    return hr
+                    return .Err(hr)
                 }
             }
         } else {
             let .Some(nbytes) = checked_mul64(total, cb_elem.to_u64()) else {
                 let _ = safe_array_destroy(mut state, dst)
-                return E_INVALIDARG
+                return .Err(E_INVALIDARG)
             }
             let _ = guest_copy(dst_data, src_data, nbytes)
         }
     }
-    let _ = guest_wr_u64(ppsa_out, dst)
+    .Ok(dst)
+}
+
+/// `SafeArrayCopy(psa, ppsaOut)` (ordinal `27`).
+pub fn safe_array_copy(
+    mut state: ComShellState,
+    psa: u64,
+    ppsa_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppsa_out == 0 || !is_valid_guest_span(ppsa_out, 8) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(ppsa_out, 0)
+    match safe_array_copy_ptr(mut state, psa) {
+        .Ok(dst) => {
+            let _ = guest_wr_u64(ppsa_out, dst)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn safe_array_elem_va(
+    psa: u64,
+    rg_indices: u64,
+) -> Result<(u64, u16, u64), i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cdims_u16) = guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) else { return .Err(E_INVALIDARG) }
+    let .Some(features) = guest_rd_u16(psa + SAFEARRAY_OFF_FEATURES) else { return .Err(E_INVALIDARG) }
+    let .Some(cb_elem) = guest_rd_u32(psa + SAFEARRAY_OFF_CBELEMENTS) else { return .Err(E_INVALIDARG) }
+    let .Some(pv_data) = guest_rd_u64(psa + SAFEARRAY_OFF_PVDATA) else { return .Err(E_INVALIDARG) }
+    let cdims = cdims_u16.to_u32()
+    if cdims == 0u32 || cdims > SAFEARRAY_MAX_DIMS || cb_elem == 0u32 {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(idx_bytes) = checked_mul64(cdims.to_u64(), 4u64) else { return .Err(E_INVALIDARG) }
+    if !is_valid_guest_span(rg_indices, idx_bytes) {
+        return .Err(E_INVALIDARG)
+    }
+    // Column-major order: rgIndices[0] indexes dimension 1 (stored at rgsabound[cDims - 1]).
+    let flat: u64 = 0u64
+    let stride: u64 = 1u64
+    for d in 0u32..cdims {
+        let .Some((cnt, lb)) = safe_array_read_dim_bound(psa, d + 1u32) else {
+            return .Err(DISP_E_BADINDEX)
+        }
+        let .Some(raw_idx) = guest_rd_u32(rg_indices + d.to_u64() * 4u64) else {
+            return .Err(E_INVALIDARG)
+        }
+        let idx = raw_idx.cast_signed().to_i64()
+        let rel = idx - lb.to_i64()
+        if rel < 0i64 || rel.cast_unsigned() >= cnt.to_u64() {
+            return .Err(DISP_E_BADINDEX)
+        }
+        let .Some(term) = checked_mul64(rel.cast_unsigned(), stride) else {
+            return .Err(DISP_E_BADINDEX)
+        }
+        let .Some(next_flat) = checked_add64(flat, term) else {
+            return .Err(DISP_E_BADINDEX)
+        }
+        flat = next_flat
+        let .Some(next_stride) = checked_mul64(stride, cnt.to_u64()) else {
+            return .Err(DISP_E_BADINDEX)
+        }
+        stride = next_stride
+    }
+    if pv_data == 0u64 {
+        return .Err(DISP_E_BADINDEX)
+    }
+    let .Some(byte_off) = checked_mul64(flat, cb_elem.to_u64()) else { return .Err(E_INVALIDARG) }
+    let .Some(elem_va) = checked_add64(pv_data, byte_off) else { return .Err(E_INVALIDARG) }
+    .Ok((elem_va, features, cb_elem.to_u64()))
+}
+
+/// `SafeArrayPutElement(psa, rgIndices, pv)` (ordinal `26`).
+pub fn safe_array_put_element(
+    mut state: ComShellState,
+    psa: u64,
+    rg_indices: u64,
+    pv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psa == 0 || rg_indices == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
+        return E_INVALIDARG
+    }
+    let lock_hr = safe_array_lock(state, psa)
+    if lock_hr != S_OK { return lock_hr }
+    let hr: i32 = match safe_array_elem_va(psa, rg_indices) {
+        .Err(e) => e
+        .Ok((elem_va, features, cb_elem)) => {
+            if (features & FADF_BSTR) != 0u16 {
+                // Per Microsoft Learn, `pv` is the `BSTR` directly (may be NULL).
+                let dup: u64 = if pv != 0 {
+                    let blen = sys_string_byte_len(pv)
+                    let d = sys_alloc_string_byte_len(mut state, pv, blen)
+                    if d == 0 {
+                        0u64
+                    } else {
+                        d
+                    }
+                } else {
+                    0u64
+                }
+                if pv != 0 && dup == 0 {
+                    E_OUTOFMEMORY
+                } else {
+                    let old = guest_rd_u64(elem_va) ?? 0
+                    sys_free_string(mut state, old)
+                    let _ = guest_wr_u64(elem_va, dup)
+                    S_OK
+                }
+            } else if (features & FADF_VARIANT) != 0u16 {
+                variant_copy(mut state, elem_va, pv)
+            } else if (features & (FADF_UNKNOWN | FADF_DISPATCH)) != 0u16 {
+                let old = guest_rd_u64(elem_va) ?? 0
+                if pv == 0 && old == 0 { S_OK } else { E_NOTIMPL }
+            } else if pv == 0 || !is_valid_guest_span(pv, cb_elem) {
+                E_INVALIDARG
+            } else {
+                let _ = guest_copy(elem_va, pv, cb_elem)
+                S_OK
+            }
+        }
+    }
+    let _ = safe_array_unlock(state, psa)
+    hr
+}
+
+/// `SafeArrayGetElement(psa, rgIndices, pv)` (ordinal `25`).
+pub fn safe_array_get_element(
+    mut state: ComShellState,
+    psa: u64,
+    rg_indices: u64,
+    pv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psa == 0 || rg_indices == 0 || pv == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
+        return E_INVALIDARG
+    }
+    let lock_hr = safe_array_lock(state, psa)
+    if lock_hr != S_OK { return lock_hr }
+    let hr: i32 = match safe_array_elem_va(psa, rg_indices) {
+        .Err(e) => e
+        .Ok((elem_va, features, cb_elem)) => {
+            if (features & FADF_BSTR) != 0u16 {
+                if !is_valid_guest_span(pv, 8) {
+                    E_INVALIDARG
+                } else {
+                    let sb = guest_rd_u64(elem_va) ?? 0
+                    if sb == 0 {
+                        let _ = guest_wr_u64(pv, 0)
+                        S_OK
+                    } else {
+                        let blen = sys_string_byte_len(sb)
+                        let dup = sys_alloc_string_byte_len(mut state, sb, blen)
+                        if dup == 0 {
+                            E_OUTOFMEMORY
+                        } else {
+                            let _ = guest_wr_u64(pv, dup)
+                            S_OK
+                        }
+                    }
+                }
+            } else if (features & FADF_VARIANT) != 0u16 {
+                variant_copy(mut state, pv, elem_va)
+            } else if (features & (FADF_UNKNOWN | FADF_DISPATCH)) != 0u16 {
+                let p = guest_rd_u64(elem_va) ?? 0
+                if p == 0 && is_valid_guest_span(pv, 8) {
+                    let _ = guest_wr_u64(pv, 0)
+                    S_OK
+                } else {
+                    E_NOTIMPL
+                }
+            } else if !is_valid_guest_span(pv, cb_elem) {
+                E_INVALIDARG
+            } else {
+                let _ = guest_copy(pv, elem_va, cb_elem)
+                S_OK
+            }
+        }
+    }
+    let _ = safe_array_unlock(state, psa)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// `VariantCopyInd` and `VariantChangeType` (`oleauto.h`)
+// ---------------------------------------------------------------------------
+
+pub const VARIANT_ALPHABOOL: u16 = 0x0002
+
+priv fn scalar_vt_byte_size(base: u16) -> u64 {
+    match base {
+        VT_I1 | VT_UI1 => 1u64
+        VT_I2 | VT_UI2 | VT_BOOL => 2u64
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT | VT_HRESULT => 4u64
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_INT_PTR | VT_UINT_PTR => 8u64
+        _ => 0u64
+    }
+}
+
+priv fn make_variant_buf(vt: u16, payload: u64) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    out[0] = (vt & 0xFFu16).to_u8()
+    out[1] = ((vt >> 8) & 0xFFu16).to_u8()
+    std.bytes.store_u64_le_slice(mut out, VARIANT_OFF_DATA, payload)
+    out
+}
+
+priv fn variant_copy_ind_inner(
+    mut state: ComShellState,
+    pvarg_dest: u64,
+    pvarg_src: u64,
+    allow_byref_variant: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pvarg_dest == 0 || pvarg_src == 0
+        || !is_valid_guest_span(pvarg_dest, VARIANT_SIZE)
+        || !is_valid_guest_span(pvarg_src, VARIANT_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    let src_buf: [u8; 24] = [0u8; 24]
+    if !guest_read_bytes(pvarg_src, mut src_buf) { return E_INVALIDARG }
+    let src_vt = std.bytes.load_u16_le(src_buf, VARIANT_OFF_VT)
+    if (src_vt & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != src_vt {
+        return DISP_E_BADVARTYPE
+    }
+    if (src_vt & VT_BYREF) == 0 {
+        return variant_copy(mut state, pvarg_dest, pvarg_src)
+    }
+    let ptr = std.bytes.load_u64_le(src_buf, VARIANT_OFF_DATA)
+    if ptr == 0 { return E_INVALIDARG }
+    let base = src_vt & VT_TYPEMASK
+    if (src_vt & VT_ARRAY) != 0 {
+        if !is_known_byref_base(base) { return DISP_E_BADVARTYPE }
+        let .Some(psa) = guest_rd_u64(ptr) else { return E_INVALIDARG }
+        let dup_psa: u64 = if psa != 0 {
+            match safe_array_copy_ptr(mut state, psa) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+        } else {
+            0u64
+        }
+        let clear_hr = variant_clear(mut state, pvarg_dest)
+        if clear_hr != S_OK {
+            if dup_psa != 0 { let _ = safe_array_destroy(mut state, dup_psa) }
+            return clear_hr
+        }
+        let _ = guest_write_bytes(pvarg_dest, make_variant_buf(VT_ARRAY | base, dup_psa))
+        return S_OK
+    }
+    if base == VT_VARIANT {
+        if !allow_byref_variant || !is_valid_guest_span(ptr, VARIANT_SIZE) {
+            return E_INVALIDARG
+        }
+        let .Some(inner_vt) = guest_rd_u16(ptr + VARIANT_OFF_VT) else { return E_INVALIDARG }
+        if inner_vt == (VT_BYREF | VT_VARIANT) {
+            return E_INVALIDARG
+        }
+        return variant_copy_ind_inner(mut state, pvarg_dest, ptr, false)
+    }
+    if base == VT_BSTR {
+        let .Some(sb) = guest_rd_u64(ptr) else { return E_INVALIDARG }
+        let dup: u64 = if sb != 0 {
+            let d = sys_alloc_string_byte_len(mut state, sb, sys_string_byte_len(sb))
+            if d == 0 { return E_OUTOFMEMORY }
+            d
+        } else {
+            0u64
+        }
+        let clear_hr = variant_clear(mut state, pvarg_dest)
+        if clear_hr != S_OK {
+            if dup != 0 { sys_free_string(mut state, dup) }
+            return clear_hr
+        }
+        let _ = guest_write_bytes(pvarg_dest, make_variant_buf(VT_BSTR, dup))
+        return S_OK
+    }
+    if base == VT_UNKNOWN || base == VT_DISPATCH {
+        let .Some(p) = guest_rd_u64(ptr) else { return E_INVALIDARG }
+        if p != 0 { return E_NOTIMPL }
+        let clear_hr = variant_clear(mut state, pvarg_dest)
+        if clear_hr != S_OK { return clear_hr }
+        let _ = guest_write_bytes(pvarg_dest, make_variant_buf(base, 0u64))
+        return S_OK
+    }
+    if base == VT_DECIMAL {
+        let dec: [u8; 16] = [0u8; 16]
+        if !guest_read_bytes(ptr, mut dec) { return E_INVALIDARG }
+        let out: [u8; 24] = [0u8; 24]
+        for i in 2u64..16u64 { out[i] = dec[i] }
+        out[0] = (VT_DECIMAL & 0xFFu16).to_u8()
+        out[1] = 0u8
+        let clear_hr = variant_clear(mut state, pvarg_dest)
+        if clear_hr != S_OK { return clear_hr }
+        let _ = guest_write_bytes(pvarg_dest, out)
+        return S_OK
+    }
+    let sz = scalar_vt_byte_size(base)
+    if sz == 0u64 { return DISP_E_BADVARTYPE }
+    let payload: u64 = match sz {
+        1u64 => {
+            let .Some(v) = guest_rd_u8(ptr) else { return E_INVALIDARG }
+            v.to_u64()
+        }
+        2u64 => {
+            let .Some(v) = guest_rd_u16(ptr) else { return E_INVALIDARG }
+            v.to_u64()
+        }
+        4u64 => {
+            let .Some(v) = guest_rd_u32(ptr) else { return E_INVALIDARG }
+            v.to_u64()
+        }
+        _ => {
+            let .Some(v) = guest_rd_u64(ptr) else { return E_INVALIDARG }
+            v
+        }
+    }
+    let clear_hr = variant_clear(mut state, pvarg_dest)
+    if clear_hr != S_OK { return clear_hr }
+    let _ = guest_write_bytes(pvarg_dest, make_variant_buf(base, payload))
     S_OK
+}
+
+/// `VariantCopyInd(pvarDest, pvargSrc)` (ordinal `11`) — frees `pvarDest` and
+/// copies `pvargSrc`, dereferencing any `VT_BYREF` indirection (safe when
+/// `pvarDest == pvargSrc`).
+pub fn variant_copy_ind(
+    mut state: ComShellState,
+    pvarg_dest: u64,
+    pvarg_src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    variant_copy_ind_inner(mut state, pvarg_dest, pvarg_src, true)
+}
+
+priv enum VarVal {
+    Empty
+    Null
+    Signed(i64)
+    Unsigned(u64)
+    Float(f64)
+    Bool(bool)
+    Text(str)
+}
+
+priv fn alloc_bstr_from_str(
+    mut state: ComShellState,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units: Vec<u16> = []
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            units.push(cp.to_u16())
+        } else {
+            let v = cp - 0x1_0000u32
+            units.push((0xD800u32 + (v >> 10)).to_u16())
+            units.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    let byte_len = units.len() * 2u64
+    if byte_len > std.u32.MAX.to_u64() { return 0 }
+    let bstr = alloc_bstr_bytes(mut state, 0, byte_len.to_u32())
+    if bstr == 0 { return 0 }
+    for i in 0u64..units.len() {
+        let _ = guest_wr_u16(bstr + i * 2u64, units[i])
+    }
+    bstr
+}
+
+priv fn read_bstr_ascii(bstr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if bstr == 0 { return .Some("") }
+    let n = sys_string_len(bstr).to_u64()
+    if n > 65_536u64 { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(u) = guest_rd_u16(bstr + i * 2u64) else { return .None }
+        if u > 0x7Fu16 { return .None }
+        bytes.push_byte(u.to_u8())
+    }
+    (try bytes.to_str()).ok()
+}
+
+priv fn read_scalar_raw(vt: u16, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match scalar_vt_byte_size(vt) {
+        1u64 => .Some(guest_rd_u8(ptr)?.to_u64())
+        2u64 => .Some(guest_rd_u16(ptr)?.to_u64())
+        4u64 => .Some(guest_rd_u32(ptr)?.to_u64())
+        8u64 => guest_rd_u64(ptr)
+        _ => .None
+    }
+}
+
+priv fn decode_var_val(vt: u16, raw: u64) -> Result<VarVal, i32> needs { port_guest_mem.GuestMemSys } {
+    match vt {
+        VT_EMPTY => .Ok(.Empty)
+        VT_NULL => .Ok(.Null)
+        VT_I1 => {
+            let b = raw & 0xFFu64
+            .Ok(.Signed(if b >= 0x80u64 { b.to_i64() - 256i64 } else { b.to_i64() }))
+        }
+        VT_I2 => {
+            let w = raw & 0xFFFFu64
+            .Ok(.Signed(if w >= 0x8000u64 { w.to_i64() - 65536i64 } else { w.to_i64() }))
+        }
+        VT_I4 | VT_INT | VT_ERROR | VT_HRESULT => .Ok(.Signed((raw & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()))
+        VT_I8 | VT_INT_PTR => .Ok(.Signed(raw.cast_signed()))
+        VT_UI1 => .Ok(.Unsigned(raw & 0xFFu64))
+        VT_UI2 => .Ok(.Unsigned(raw & 0xFFFFu64))
+        VT_UI4 | VT_UINT => .Ok(.Unsigned(raw & 0xFFFF_FFFFu64))
+        VT_UI8 | VT_UINT_PTR => .Ok(.Unsigned(raw))
+        VT_R4 => .Ok(.Float(std.f32.from_bits((raw & 0xFFFF_FFFFu64).to_u32()).to_f64()))
+        VT_R8 | VT_DATE => .Ok(.Float(std.f64.from_bits(raw)))
+        VT_BOOL => .Ok(.Bool((raw & 0xFFFFu64) != 0u64))
+        VT_BSTR => match read_bstr_ascii(raw) {
+            .Some(s) => .Ok(.Text(s))
+            .None => .Err(DISP_E_TYPEMISMATCH)
+        }
+        _ => .Err(DISP_E_BADVARTYPE)
+    }
+}
+
+priv fn parse_text_f64(s: str) -> Result<f64, i32> {
+    let t = s.trim()
+    if t.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+    match (try std.num.parse_f64(t)) {
+        .Ok(v) => if v.is_nan() || !std.f64.is_finite(v) { .Err(DISP_E_OVERFLOW) } else { .Ok(v) }
+        .Err(_) => .Err(DISP_E_TYPEMISMATCH)
+    }
+}
+
+priv fn f64_to_i64_checked(v: f64) -> Result<i64, i32> {
+    if v.is_nan() || !std.f64.is_finite(v) { return .Err(DISP_E_OVERFLOW) }
+    let r = std.f64.round_ties_even(v)
+    if r.is_nan() || r < -9223372036854775808.0f64 || r >= 9223372036854775808.0f64 {
+        return .Err(DISP_E_OVERFLOW)
+    }
+    .Ok(r.to_i64())
+}
+
+priv fn f64_to_u64_checked(v: f64) -> Result<u64, i32> {
+    if v.is_nan() || !std.f64.is_finite(v) { return .Err(DISP_E_OVERFLOW) }
+    let r = std.f64.round_ties_even(v)
+    if r.is_nan() || r < 0.0f64 || r >= 18446744073709551616.0f64 {
+        return .Err(DISP_E_OVERFLOW)
+    }
+    .Ok(r.to_u64())
+}
+
+priv fn var_val_to_i64(val: VarVal) -> Result<i64, i32> {
+    match val {
+        .Empty => .Ok(0i64)
+        .Null => .Err(DISP_E_TYPEMISMATCH)
+        .Signed(n) => .Ok(n)
+        .Unsigned(u) => if u > std.i64.MAX.cast_unsigned() { .Err(DISP_E_OVERFLOW) } else { .Ok(u.cast_signed()) }
+        .Float(f) => f64_to_i64_checked(f)
+        .Bool(b) => .Ok(if b { -1i64 } else { 0i64 })
+        .Text(s) => {
+            let t = s.trim()
+            if t.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+            let parsed: Option<i64> = try std.num.parse_i64(t)
+            match parsed {
+                .Some(n) => .Ok(n)
+                .None => f64_to_i64_checked(parse_text_f64(t)?)
+            }
+        }
+    }
+}
+
+priv fn var_val_to_u64(val: VarVal) -> Result<u64, i32> {
+    match val {
+        .Empty => .Ok(0u64)
+        .Null => .Err(DISP_E_TYPEMISMATCH)
+        .Signed(n) => if n < 0i64 { .Err(DISP_E_OVERFLOW) } else { .Ok(n.cast_unsigned()) }
+        .Unsigned(u) => .Ok(u)
+        .Float(f) => f64_to_u64_checked(f)
+        .Bool(b) => if b { .Ok(0xFFFFu64) } else { .Ok(0u64) }
+        .Text(s) => {
+            let t = s.trim()
+            if t.is_empty() { return .Err(DISP_E_TYPEMISMATCH) }
+            let parsed: Option<u64> = try std.num.parse_u64(t)
+            match parsed {
+                .Some(u) => .Ok(u)
+                .None => f64_to_u64_checked(parse_text_f64(t)?)
+            }
+        }
+    }
+}
+
+priv fn var_val_to_f64(val: VarVal) -> Result<f64, i32> {
+    match val {
+        .Empty => .Ok(0.0f64)
+        .Null => .Err(DISP_E_TYPEMISMATCH)
+        .Signed(n) => .Ok(n.to_f64())
+        .Unsigned(u) => .Ok(u.to_f64())
+        .Float(f) => .Ok(f)
+        .Bool(b) => .Ok(if b { -1.0f64 } else { 0.0f64 })
+        .Text(s) => parse_text_f64(s)
+    }
+}
+
+priv fn var_val_to_bool(val: VarVal) -> Result<bool, i32> {
+    match val {
+        .Empty => .Ok(false)
+        .Null => .Err(DISP_E_TYPEMISMATCH)
+        .Signed(n) => .Ok(n != 0i64)
+        .Unsigned(u) => .Ok(u != 0u64)
+        .Float(f) => .Ok(f != 0.0f64)
+        .Bool(b) => .Ok(b)
+        .Text(s) => {
+            let t = s.trim()
+            if eq_ignore_ascii_case(t, "true") || eq_ignore_ascii_case(t, "#TRUE#") {
+                .Ok(true)
+            } else if eq_ignore_ascii_case(t, "false") || eq_ignore_ascii_case(t, "#FALSE#") {
+                .Ok(false)
+            } else {
+                .Ok(parse_text_f64(t)? != 0.0f64)
+            }
+        }
+    }
+}
+
+priv fn format_f64_invariant(f: f64) -> str {
+    if std.f64.is_finite(f) && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
+        let trunc = std.f64.trunc(f)
+        if f == trunc {
+            let n = trunc.to_i64()
+            return "$n"
+        }
+    }
+    std.text.show(f)
+}
+
+/// `VariantChangeType(pvargDest, pvarSrc, wFlags, vt)` (ordinal `12`) —
+/// converts a `VARIANT` to `vt` in the invariant locale; safe when
+/// `pvargDest == pvarSrc` (allocates destination storage before clearing).
+pub fn variant_change_type(
+    mut state: ComShellState,
+    pvarg_dest: u64,
+    pvarg_src: u64,
+    w_flags: u16,
+    vt_dest: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pvarg_dest == 0 || pvarg_src == 0
+        || !is_valid_guest_span(pvarg_dest, VARIANT_SIZE)
+        || !is_valid_guest_span(pvarg_src, VARIANT_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    if (vt_dest & VT_BYREF) != 0 || (vt_dest & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != vt_dest {
+        return DISP_E_BADVARTYPE
+    }
+    let .Some(raw_vt) = guest_rd_u16(pvarg_src + VARIANT_OFF_VT) else { return E_INVALIDARG }
+    if (raw_vt & (VT_ARRAY | VT_BYREF | VT_TYPEMASK)) != raw_vt {
+        return DISP_E_BADVARTYPE
+    }
+    let .Some(raw_data) = guest_rd_u64(pvarg_src + VARIANT_OFF_DATA) else { return E_INVALIDARG }
+    let src_vt = raw_vt
+    let src_data = raw_data
+    let was_byref = (src_vt & VT_BYREF) != 0
+    if src_vt == (VT_BYREF | VT_VARIANT) {
+        if src_data == 0 || !is_valid_guest_span(src_data, VARIANT_SIZE) { return E_INVALIDARG }
+        let .Some(ivt) = guest_rd_u16(src_data + VARIANT_OFF_VT) else { return E_INVALIDARG }
+        let .Some(idata) = guest_rd_u64(src_data + VARIANT_OFF_DATA) else { return E_INVALIDARG }
+        if ivt == (VT_BYREF | VT_VARIANT) { return E_INVALIDARG }
+        src_vt = ivt
+        src_data = idata
+    }
+    if (src_vt & VT_ARRAY) != 0 {
+        if (src_vt & ~VT_BYREF) == vt_dest {
+            return variant_copy_ind(mut state, pvarg_dest, pvarg_src)
+        }
+        return DISP_E_TYPEMISMATCH
+    }
+    if (vt_dest & VT_ARRAY) != 0 {
+        return DISP_E_TYPEMISMATCH
+    }
+    let eff_vt = src_vt & VT_TYPEMASK
+    if eff_vt == vt_dest {
+        if was_byref {
+            return variant_copy_ind(mut state, pvarg_dest, pvarg_src)
+        }
+        return variant_copy(mut state, pvarg_dest, pvarg_src)
+    }
+    let eff_raw: u64 = if (src_vt & VT_BYREF) != 0 {
+        if src_data == 0 { return E_INVALIDARG }
+        if eff_vt == VT_BSTR {
+            let .Some(p) = guest_rd_u64(src_data) else { return E_INVALIDARG }
+            p
+        } else {
+            let .Some(v) = read_scalar_raw(eff_vt, src_data) else { return DISP_E_TYPEMISMATCH }
+            v
+        }
+    } else {
+        src_data
+    }
+    if vt_dest == VT_EMPTY {
+        let clear_hr = variant_clear(mut state, pvarg_dest)
+        if clear_hr != S_OK { return clear_hr }
+        let _ = guest_write_bytes(pvarg_dest, make_variant_buf(VT_EMPTY, 0u64))
+        return S_OK
+    }
+    if vt_dest == VT_NULL {
+        return if eff_vt == VT_NULL { S_OK } else { DISP_E_TYPEMISMATCH }
+    }
+    let val = match decode_var_val(eff_vt, eff_raw) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if val is .Null {
+        return DISP_E_TYPEMISMATCH
+    }
+    if vt_dest == VT_BSTR {
+        let text: str = match val {
+            .Empty => ""
+            .Null => return DISP_E_TYPEMISMATCH
+            .Signed(n) => "$n"
+            .Unsigned(u) => "$u"
+            .Float(f) => format_f64_invariant(f)
+            .Bool(b) => if (w_flags & VARIANT_ALPHABOOL) != 0 {
+                if b { "True" } else { "False" }
+            } else {
+                if b { "-1" } else { "0" }
+            }
+            .Text(s) => s
+        }
+        let bstr = alloc_bstr_from_str(mut state, text)
+        if bstr == 0 { return E_OUTOFMEMORY }
+        let clear_hr = variant_clear(mut state, pvarg_dest)
+        if clear_hr != S_OK {
+            sys_free_string(mut state, bstr)
+            return clear_hr
+        }
+        let _ = guest_write_bytes(pvarg_dest, make_variant_buf(VT_BSTR, bstr))
+        return S_OK
+    }
+    let out_payload: Result<u64, i32> = match vt_dest {
+        VT_I1 => match var_val_to_i64(val) {
+            .Ok(n) => if n < -128i64 || n > 127i64 { .Err(DISP_E_OVERFLOW) } else { .Ok(n.cast_unsigned() & 0xFFu64) }
+            .Err(hr) => .Err(hr)
+        }
+        VT_I2 => match var_val_to_i64(val) {
+            .Ok(n) => if n < -32768i64 || n > 32767i64 { .Err(DISP_E_OVERFLOW) } else { .Ok(n.cast_unsigned() & 0xFFFFu64) }
+            .Err(hr) => .Err(hr)
+        }
+        VT_I4 | VT_INT | VT_ERROR | VT_HRESULT => match var_val_to_i64(val) {
+            .Ok(n) => if n < -2147483648i64 || n > 2147483647i64 { .Err(DISP_E_OVERFLOW) } else { .Ok(n.cast_unsigned() & 0xFFFF_FFFFu64) }
+            .Err(hr) => .Err(hr)
+        }
+        VT_I8 | VT_INT_PTR => match var_val_to_i64(val) {
+            .Ok(n) => .Ok(n.cast_unsigned())
+            .Err(hr) => .Err(hr)
+        }
+        VT_UI1 => match var_val_to_u64(val) {
+            .Ok(u) => if u > 255u64 { .Err(DISP_E_OVERFLOW) } else { .Ok(u) }
+            .Err(hr) => .Err(hr)
+        }
+        VT_UI2 => match var_val_to_u64(val) {
+            .Ok(u) => if u > 65535u64 { .Err(DISP_E_OVERFLOW) } else { .Ok(u) }
+            .Err(hr) => .Err(hr)
+        }
+        VT_UI4 | VT_UINT => match var_val_to_u64(val) {
+            .Ok(u) => if u > 4294967295u64 { .Err(DISP_E_OVERFLOW) } else { .Ok(u) }
+            .Err(hr) => .Err(hr)
+        }
+        VT_UI8 | VT_UINT_PTR => var_val_to_u64(val)
+        VT_R4 => match var_val_to_f64(val) {
+            .Ok(f) => {
+                let f32v = f.to_f32()
+                if std.f64.is_finite(f) && !std.f32.is_finite(f32v) {
+                    .Err(DISP_E_OVERFLOW)
+                } else {
+                    .Ok(std.f32.to_bits(f32v).to_u64())
+                }
+            }
+            .Err(hr) => .Err(hr)
+        }
+        VT_R8 | VT_DATE => match var_val_to_f64(val) {
+            .Ok(f) => .Ok(std.f64.to_bits(f))
+            .Err(hr) => .Err(hr)
+        }
+        VT_BOOL => match var_val_to_bool(val) {
+            .Ok(b) => .Ok(if b { 0xFFFFu64 } else { 0u64 })
+            .Err(hr) => .Err(hr)
+        }
+        _ => .Err(DISP_E_BADVARTYPE)
+    }
+    match out_payload {
+        .Err(hr) => hr
+        .Ok(payload) => {
+            let clear_hr = variant_clear(mut state, pvarg_dest)
+            if clear_hr != S_OK { return clear_hr }
+            let _ = guest_write_bytes(pvarg_dest, make_variant_buf(vt_dest, payload))
+            S_OK
+        }
+    }
 }
