@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/factory.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// `IWICBitmapEncoder` (13 slots), `IWICBitmapFrameEncode` (14 slots), and
+/// encoder pixel-format negotiation for BMP, PNG, and JPEG.
+namespace win32_wic_ext
+
+priv struct EncodedFrameData {
+    pub width: u32
+    pub height: u32
+    pub pixel_format: port_bytes.Guid
+    pub stride: u32
+    pub pixels: Vec<u8>
+    pub palette: Vec<u32>
+    pub dpi_x: f64
+    pub dpi_y: f64
+}
+
+priv struct EncoderRec {
+    pub container: port_bytes.Guid
+    pub stream: u64
+    pub palette: Vec<u32>
+    pub frames: Vec<EncodedFrameData>
+    pub committed: bool
+}
+
+priv struct FrameEncodeRec {
+    pub enc_id: u32
+    pub enc_va: u64
+    pub initialized: bool
+    pub width: u32
+    pub height: u32
+    pub pixel_format: Option<port_bytes.Guid>
+    pub dpi_x: f64
+    pub dpi_y: f64
+    pub palette: Vec<u32>
+    pub stride: u32
+    pub pixels: Vec<u8>
+    pub lines_written: u32
+    pub committed: bool
+}
+
+/// Negotiate the closest pixel format supported by the `container` encoder.
+priv fn negotiate_encoder_format(
+    container: port_bytes.Guid,
+    requested: port_bytes.Guid,
+) -> port_bytes.Guid {
+    if container == GUID_CONTAINERFORMATBMP {
+        if requested == GUID_WICPIXELFORMAT24BPPBGR
+            || requested == GUID_WICPIXELFORMAT32BPPBGR
+            || requested == GUID_WICPIXELFORMAT32BPPBGRA
+            || requested == GUID_WICPIXELFORMAT16BPPBGR555
+            || requested == GUID_WICPIXELFORMAT8BPPINDEXED
+            || requested == GUID_WICPIXELFORMAT4BPPINDEXED
+            || requested == GUID_WICPIXELFORMAT1BPPINDEXED
+        {
+            return requested
+        }
+        return GUID_WICPIXELFORMAT24BPPBGR
+    }
+    if container == GUID_CONTAINERFORMATPNG {
+        if requested == GUID_WICPIXELFORMAT32BPPBGRA
+            || requested == GUID_WICPIXELFORMAT32BPPRGBA
+            || requested == GUID_WICPIXELFORMAT24BPPBGR
+            || requested == GUID_WICPIXELFORMAT24BPPRGB
+            || requested == GUID_WICPIXELFORMAT8BPPGRAY
+            || requested == GUID_WICPIXELFORMAT1BPPINDEXED
+            || requested == GUID_WICPIXELFORMAT2BPPINDEXED
+            || requested == GUID_WICPIXELFORMAT4BPPINDEXED
+            || requested == GUID_WICPIXELFORMAT8BPPINDEXED
+            || requested == GUID_WICPIXELFORMAT48BPPRGB
+            || requested == GUID_WICPIXELFORMAT64BPPRGBA
+        {
+            return requested
+        }
+        return GUID_WICPIXELFORMAT32BPPBGRA
+    }
+    GUID_WICPIXELFORMAT24BPPBGR
+}
+
+// ---------------------------------------------------------------------------
+// IWICBitmapFrameEncode (14 slots)
+// ---------------------------------------------------------------------------
+
+priv fn fe_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    com_qi_1(mut s, this_va, riid_va, ppv, IID_IWICBITMAPFRAMEENCODE)
+}
+
+priv fn fe_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let enc_va = if s.frame_encodes.remove(id) is .Some(rec) { rec.enc_va } else { 0u64 }
+    finish_destroy_com(mut s, id, this_va)
+    if enc_va != 0u64 {
+        let _ = enc_release(mut s, enc_va)
+    }
+    0u32
+}
+
+priv fn fe_initialize(mut s: WicExtState, this_va: u64) -> i32 {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if rec.initialized {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    rec.initialized = true
+    s.frame_encodes.insert(id, move rec)
+    S_OK
+}
+
+priv fn fe_set_size(mut s: WicExtState, this_va: u64, w: u32, h: u32) -> i32 {
+    if this_va == 0u64 || w == 0u32 || h == 0u32 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized || !rec.pixels.is_empty() {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    rec.width = w
+    rec.height = h
+    s.frame_encodes.insert(id, move rec)
+    S_OK
+}
+
+priv fn fe_set_resolution(mut s: WicExtState, this_va: u64, dx_bits: u64, dy_bits: u64) -> i32 {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    rec.dpi_x = std.f64.from_bits(dx_bits)
+    rec.dpi_y = std.f64.from_bits(dy_bits)
+    s.frame_encodes.insert(id, move rec)
+    S_OK
+}
+
+priv fn fe_set_pixel_format(
+    mut s: WicExtState,
+    this_va: u64,
+    pfmt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || pfmt == 0u64 { return E_INVALIDARG }
+    let .Some(req) = guest_read_guid(pfmt) else { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized || !rec.pixels.is_empty() {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    let container = if s.encoders.get_view(rec.enc_id) is .Some(e) { e.container } else { GUID_CONTAINERFORMATBMP }
+    let chosen = negotiate_encoder_format(container, req)
+    rec.pixel_format = .Some(chosen)
+    s.frame_encodes.insert(id, move rec)
+    let _ = guest_write_guid(pfmt, chosen)
+    S_OK
+}
+
+priv fn fe_set_palette(
+    mut s: WicExtState,
+    this_va: u64,
+    p_pal: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if this_va == 0u64 || p_pal == 0u64 { return E_INVALIDARG }
+    let colors = read_palette_colors(mut s, p_pal)
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_NOTINITIALIZED
+    }
+    rec.palette = move colors
+    s.frame_encodes.insert(id, move rec)
+    S_OK
+}
+
+priv fn fe_write_pixels_common(
+    mut s: WicExtState,
+    this_va: u64,
+    line_count: u32,
+    cb_stride: u32,
+    cb_buf_size: u32,
+    guest_va: u64,
+    host_slice: [u8],
+    from_host: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || (line_count > 0u32 && !from_host && guest_va == 0u64) {
+        return E_INVALIDARG
+    }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized || rec.committed || rec.width == 0u32 || rec.height == 0u32 {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    let fmt = if rec.pixel_format is .Some(f) {
+        f
+    } else {
+        let container = if s.encoders.get_view(rec.enc_id) is .Some(e) { e.container } else { GUID_CONTAINERFORMATBMP }
+        let def = negotiate_encoder_format(container, GUID_WICPIXELFORMAT32BPPBGRA)
+        rec.pixel_format = .Some(def)
+        def
+    }
+    let .Some(bpp) = pixel_format_bpp(fmt) else {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT
+    }
+    let .Some(row_bytes) = packed_row_bytes(rec.width, bpp) else {
+        s.frame_encodes.insert(id, move rec)
+        return E_INVALIDARG
+    }
+    if cb_stride < row_bytes {
+        s.frame_encodes.insert(id, move rec)
+        return E_INVALIDARG
+    }
+    let end_line = rec.lines_written.to_u64() + line_count.to_u64()
+    if end_line > rec.height.to_u64() {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_CODECTOOMANYSCANLINES
+    }
+    if line_count == 0u32 {
+        s.frame_encodes.insert(id, move rec)
+        return S_OK
+    }
+    let min_in = cb_stride.to_u64() * (line_count - 1u32).to_u64() + row_bytes.to_u64()
+    if cb_buf_size.to_u64() < min_in || (from_host && host_slice.len() < min_in) {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_INSUFFICIENTBUFFER
+    }
+    if !from_host && !is_valid_guest_span(guest_va, min_in) {
+        s.frame_encodes.insert(id, move rec)
+        return E_INVALIDARG
+    }
+    if rec.pixels.is_empty() {
+        let stride = aligned_stride(rec.width, bpp) ?? row_bytes
+        let total = try {
+            checked_image_buf_len(stride.to_u64(), rec.height.to_u64())?
+        } catch { HrErr { code } => {
+            s.frame_encodes.insert(id, move rec)
+            return code
+        } }
+        rec.stride = stride
+        rec.pixels = Vec.zeroed_u8(total)
+    }
+    let dst_stride = rec.stride.to_u64()
+    let start_line = rec.lines_written.to_u64()
+    let rb = row_bytes.to_u64()
+    let cs = cb_stride.to_u64()
+    for i in 0u64..line_count.to_u64() {
+        let dst_off = (start_line + i) * dst_stride
+        if from_host {
+            let so = i * cs
+            for k in 0u64..rb {
+                rec.pixels[dst_off + k] = host_slice[so + k]
+            }
+        } else {
+            port_guest_mem.GuestMemSys.read_into(
+                guest_va + i * cs,
+                mut rec.pixels.items.slice_mut(dst_off, dst_off + rb),
+                rb,
+            )
+        }
+    }
+    rec.lines_written += line_count
+    s.frame_encodes.insert(id, move rec)
+    S_OK
+}
+
+priv fn fe_write_pixels(
+    mut s: WicExtState,
+    this_va: u64,
+    line_count: u32,
+    cb_stride: u32,
+    cb_buf_size: u32,
+    pb_pixels: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let empty: [u8; 0] = []
+    fe_write_pixels_common(mut s, this_va, line_count, cb_stride, cb_buf_size, pb_pixels, empty, false)
+}
+
+priv fn fe_write_source(
+    mut s: WicExtState,
+    this_va: u64,
+    p_src: u64,
+    prc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if this_va == 0u64 || p_src == 0u64 { return E_INVALIDARG }
+    let (src_w, src_h) = try { source_get_size(mut s, p_src)? } catch { HrErr { code } => return code }
+    let rc = if prc == 0u64 {
+        WicRect { x: 0i32, y: 0i32, width: src_w.cast_signed(), height: src_h.cast_signed() }
+    } else {
+        let .Some(r) = guest_read_rect(prc) else { return E_INVALIDARG }
+        if r.width <= 0i32 || r.height <= 0i32 {
+            WicRect { x: 0i32, y: 0i32, width: src_w.cast_signed(), height: src_h.cast_signed() }
+        } else {
+            r
+        }
+    }
+    if rc.x < 0i32 || rc.y < 0i32 { return E_INVALIDARG }
+    let src_fmt = try { source_get_pixel_format(mut s, p_src)? } catch { HrErr { code } => return code }
+    let src_res = (try source_get_resolution(mut s, p_src)).ok()
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized || rec.committed {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    let rw = rc.width.cast_unsigned()
+    let rh = rc.height.cast_unsigned()
+    if rec.width == 0u32 && rec.height == 0u32 {
+        rec.width = rw
+        rec.height = rh
+    }
+    let container = if s.encoders.get_view(rec.enc_id) is .Some(e) { e.container } else { GUID_CONTAINERFORMATBMP }
+    let dst_fmt = if rec.pixel_format is .Some(f) {
+        f
+    } else {
+        let c = negotiate_encoder_format(container, src_fmt)
+        rec.pixel_format = .Some(c)
+        c
+    }
+    if rec.dpi_x == 0.0f64 || rec.dpi_y == 0.0f64 {
+        if src_res is .Some((dx, dy)) {
+            rec.dpi_x = dx
+            rec.dpi_y = dy
+        }
+    }
+    let dst_w = rec.width
+    let dst_h = rec.height
+    s.frame_encodes.insert(id, move rec)
+    if rw != dst_w || rh > dst_h { return E_INVALIDARG }
+
+    let .Some(src_bpp) = pixel_format_bpp(src_fmt) else { return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
+    let .Some(src_stride) = packed_row_bytes(rw, src_bpp) else { return E_INVALIDARG }
+    let src_len = try {
+        checked_image_buf_len(src_stride.to_u64(), rh.to_u64())?
+    } catch { HrErr { code } => return code }
+    let src_buf = try {
+        source_copy_pixels_to_vec(mut s, p_src, .Some(rc), src_stride, src_len.to_u32())?
+    } catch { HrErr { code } => return code }
+    let src_pal = extract_palette_from_source(mut s, p_src)
+    if !src_pal.is_empty() {
+        if s.frame_encodes.remove(id) is .Some(rec2) {
+            if rec2.palette.is_empty() {
+                rec2.palette = clone_u32_vec(src_pal.view_of())
+            }
+            s.frame_encodes.insert(id, move rec2)
+        }
+    }
+    let .Some(dst_bpp) = pixel_format_bpp(dst_fmt) else { return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
+    let .Some(dst_stride) = packed_row_bytes(rw, dst_bpp) else { return E_INVALIDARG }
+    let dst_len = try {
+        checked_image_buf_len(dst_stride.to_u64(), rh.to_u64())?
+    } catch { HrErr { code } => return code }
+    let dst_buf = Vec.zeroed_u8(dst_len)
+    let dst_pal = if s.frame_encodes.get_view(id) is .Some(r) {
+        clone_u32_vec(r.palette.view_of())
+    } else {
+        Vec.new()
+    }
+    if (try convert_buffer(
+        src_fmt,
+        src_buf.view_of(),
+        src_stride,
+        src_pal.view_of(),
+        dst_fmt,
+        mut dst_buf.items.slice_mut(0u64, dst_len),
+        dst_stride,
+        dst_pal.view_of(),
+        rw,
+        rh,
+        0.0f64,
+    )) is .Err(HrErr { code }) {
+        return code
+    }
+    fe_write_pixels_common(mut s, this_va, rh, dst_stride, dst_len.to_u32(), 0u64, dst_buf.view_of(), true)
+}
+
+priv fn fe_commit(mut s: WicExtState, this_va: u64) -> i32 {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.frame_encodes.remove(id) else { return E_INVALIDARG }
+    if !rec.initialized || rec.committed || rec.width == 0u32 || rec.height == 0u32 || rec.pixels.is_empty() {
+        s.frame_encodes.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    let fmt = rec.pixel_format ?? GUID_WICPIXELFORMAT32BPPBGRA
+    let data = EncodedFrameData {
+        width: rec.width
+        height: rec.height
+        pixel_format: fmt
+        stride: rec.stride
+        pixels: std.mem.take(mut rec.pixels)
+        palette: clone_u32_vec(rec.palette.view_of())
+        dpi_x: if rec.dpi_x > 0.0f64 { rec.dpi_x } else { 96.0f64 }
+        dpi_y: if rec.dpi_y > 0.0f64 { rec.dpi_y } else { 96.0f64 }
+    }
+    let enc_id = rec.enc_id
+    rec.committed = true
+    s.frame_encodes.insert(id, move rec)
+    if s.encoders.remove(enc_id) is .Some(enc) {
+        enc.frames.push(move data)
+        s.encoders.insert(enc_id, move enc)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWICBitmapEncoder (13 slots)
+// ---------------------------------------------------------------------------
+
+priv fn new_wic_encoder(
+    mut s: WicExtState,
+    container: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { HrErr } {
+    if encoder_clsid_for_container(container).is_none() {
+        fail HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND }
+    }
+    let .Some((id, va)) = alloc_com_single(mut s, VB_ENCODER, VT_ENCODER, 13u32) else {
+        fail HrErr { code: E_OUTOFMEMORY }
+    }
+    s.encoders.insert(id, EncoderRec {
+        container
+        stream: 0u64
+        palette: Vec.new()
+        frames: Vec.new()
+        committed: false
+    })
+    va
+}
+
+priv fn enc_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    com_qi_1(mut s, this_va, riid_va, ppv, IID_IWICBITMAPENCODER)
+}
+
+priv fn enc_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let stm = if s.encoders.remove(id) is .Some(rec) { rec.stream } else { 0u64 }
+    finish_destroy_com(mut s, id, this_va)
+    if stm != 0u64 {
+        let _ = com_call_release(mut s, stm)
+    }
+    0u32
+}
+
+priv fn enc_initialize(
+    mut s: WicExtState,
+    this_va: u64,
+    p_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if this_va == 0u64 || p_stream == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.encoders.remove(id) else { return E_INVALIDARG }
+    if rec.stream != 0u64 {
+        s.encoders.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    rec.stream = p_stream
+    s.encoders.insert(id, move rec)
+    let _ = com_call_add_ref(mut s, p_stream)
+    S_OK
+}
+
+priv fn enc_get_container_format(s: WicExtState, this_va: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || pguid == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(r) = s.encoders.get_view(id) else { return E_INVALIDARG }
+    let _ = guest_write_guid(pguid, r.container)
+    S_OK
+}
+
+priv fn enc_get_encoder_info(
+    mut s: WicExtState,
+    this_va: u64,
+    pp_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_info)
+    if this_va == 0u64 || pp_info == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let container = if s.encoders.get_view(id) is .Some(r) { r.container } else { return E_INVALIDARG }
+    let .Some(clsid) = encoder_clsid_for_container(container) else { return WINCODEC_ERR_COMPONENTNOTFOUND }
+    create_component_info_by_clsid(mut s, clsid, pp_info)
+}
+
+priv fn enc_set_palette(
+    mut s: WicExtState,
+    this_va: u64,
+    p_pal: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if this_va == 0u64 || p_pal == 0u64 { return E_INVALIDARG }
+    let colors = read_palette_colors(mut s, p_pal)
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.encoders.remove(id) else { return E_INVALIDARG }
+    rec.palette = move colors
+    s.encoders.insert(id, move rec)
+    S_OK
+}
+
+priv fn enc_create_new_frame(
+    mut s: WicExtState,
+    this_va: u64,
+    pp_frame: u64,
+    pp_opts: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_frame)
+    write_null_out(pp_opts)
+    if this_va == 0u64 || pp_frame == 0u64 { return E_INVALIDARG }
+    let .Some(enc_id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    if s.encoders.get_view(enc_id) is .Some(r) {
+        if r.stream == 0u64 || r.committed { return WINCODEC_ERR_WRONGSTATE }
+    } else {
+        return E_INVALIDARG
+    }
+    let opts_va = if pp_opts != 0u64 {
+        let .Some(bag) = new_wic_property_bag(mut s) else { return E_OUTOFMEMORY }
+        bag
+    } else {
+        0u64
+    }
+    let .Some((fid, fva)) = alloc_com_single(mut s, VB_FRAME_ENCODE, VT_FRAME_ENCODE, 14u32) else {
+        if opts_va != 0u64 { let _ = pb_release(mut s, opts_va) }
+        return E_OUTOFMEMORY
+    }
+    let _ = obj_add_ref(mut s, enc_id)
+    s.frame_encodes.insert(fid, FrameEncodeRec {
+        enc_id
+        enc_va: this_va
+        initialized: false
+        width: 0u32
+        height: 0u32
+        pixel_format: .None
+        dpi_x: 0.0f64
+        dpi_y: 0.0f64
+        palette: Vec.new()
+        stride: 0u32
+        pixels: Vec.new()
+        lines_written: 0u32
+        committed: false
+    })
+    let _ = guest_wr_u64(pp_frame, fva)
+    if pp_opts != 0u64 {
+        let _ = guest_wr_u64(pp_opts, opts_va)
+    }
+    S_OK
+}
+
+priv fn enc_commit(mut s: WicExtState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.encoders.remove(id) else { return E_INVALIDARG }
+    if rec.committed {
+        s.encoders.insert(id, move rec)
+        return WINCODEC_ERR_WRONGSTATE
+    }
+    if rec.stream == 0u64 {
+        s.encoders.insert(id, move rec)
+        return WINCODEC_ERR_NOTINITIALIZED
+    }
+    if rec.frames.is_empty() {
+        s.encoders.insert(id, move rec)
+        return WINCODEC_ERR_FRAMEMISSING
+    }
+    let .Ok(frame) = try rec.frames.pop() else {
+        s.encoders.insert(id, move rec)
+        return WINCODEC_ERR_FRAMEMISSING
+    }
+    let stream = rec.stream
+    let container = rec.container
+    let enc_pal = clone_u32_vec(rec.palette.view_of())
+    rec.committed = true
+    s.encoders.insert(id, move rec)
+    let pal = if frame.palette.is_empty() { move enc_pal } else { move frame.palette }
+    let encoded_res: Result<Vec<u8>, HrErr> = if container == GUID_CONTAINERFORMATBMP {
+        try encode_bmp(
+            frame.width,
+            frame.height,
+            frame.pixel_format,
+            frame.stride,
+            frame.pixels.view_of(),
+            pal.view_of(),
+            frame.dpi_x,
+            frame.dpi_y,
+        )
+    } else if container == GUID_CONTAINERFORMATPNG {
+        try encode_png(
+            frame.width,
+            frame.height,
+            frame.pixel_format,
+            frame.stride,
+            frame.pixels.view_of(),
+            pal.view_of(),
+            frame.dpi_x,
+            frame.dpi_y,
+        )
+    } else if container == GUID_CONTAINERFORMATJPEG {
+        try WicExtHost.encode_jpeg(
+            frame.width,
+            frame.height,
+            frame.pixel_format,
+            frame.stride,
+            frame.pixels.view_of(),
+        )
+    } else {
+        .Err(HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND })
+    }
+    match encoded_res {
+        .Ok(bytes) => istream_write_all(mut s, stream, bytes.view_of())
+        .Err(HrErr { code }) => code
+    }
+}

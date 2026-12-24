@@ -1,0 +1,935 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_wic_ext (derived from crates/win32-rt/src/misc/windowscodecs.rs
+// and Wine 12.0-rc2 dlls/windowscodecs/ tests, LGPL-2.1-or-later).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Comprehensive unit and integration tests for `win32_wic_ext` (slot `0x3A`).
+namespace win32_wic_ext
+
+priv const D2D_OWNED_WIC: [str; 7] = [
+    "DllGetClassObject"
+    "WICConvertBitmapSource"
+    "WICCreateBitmapFromSection"
+    "WICCreateBitmapFromSectionEx"
+    "WICMapGuidToShortName"
+    "WICMapSchemaToName"
+    "WICMapShortNameToGuid"
+]
+
+priv const MOCK_VT_BASE: u64 = 0x0000_0000_5500_0000u64
+
+priv struct RecordedCall {
+    pub target: u64 = 0u64
+    pub a0: u64 = 0u64
+    pub a1: u64 = 0u64
+    pub a2: u64 = 0u64
+    pub a3: u64 = 0u64
+    pub a4: u64 = 0u64
+    pub a5: u64 = 0u64
+    pub a6: u64 = 0u64
+    pub a7: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub is_xmm: bool = false
+}
+
+priv struct MockWicState {
+    pub last_call: RecordedCall
+    pub call_count: u32 = 0u32
+    pub return_hr: i32 = 0i32
+    pub file_data: Vec<u8>
+    pub file_pos: u64 = 0u64
+    pub file_closed: u32 = 0u32
+    pub section_va: u64 = 0u64
+    pub unmap_count: u32 = 0u32
+    pub hbm_pixels: Vec<u8>
+    pub hbm_w: u32 = 0u32
+    pub hbm_h: u32 = 0u32
+}
+
+priv fn MockWicState.new() -> MockWicState {
+    MockWicState {
+        last_call: RecordedCall {}
+        file_data: []
+        hbm_pixels: []
+    }
+}
+
+priv fn release_mock_wic(move sh: std.sync.Shared<std.sync.Mutex<MockWicState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockWicHost(move sh: std.sync.Shared<std.sync.Mutex<MockWicState>>): WicExtHost {
+    defer release_mock_wic(move sh)
+
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(true) }
+
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let hr = std.sync.Shared.with_mutex(sh) { mut m => {
+            m.call_count += 1u32
+            m.last_call = RecordedCall { target, a0, a1, a2, a3, a4, a5, a6, a7, xmm1: 0u64, xmm2: 0u64, is_xmm: false }
+            m.return_hr
+        } }
+        .Some(hr_to_rax(hr))
+    }
+
+    fn call_guest_xmm(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        _xmm0: u64,
+        xmm1: u64,
+        xmm2: u64,
+        _xmm3: u64,
+    ) -> Option<u64> {
+        let hr = std.sync.Shared.with_mutex(sh) { mut m => {
+            m.call_count += 1u32
+            m.last_call = RecordedCall { target, a0, a1, a2, a3, a4, a5, a6, a7, xmm1, xmm2, is_xmm: true }
+            m.return_hr
+        } }
+        .Some(hr_to_rax(hr))
+    }
+
+    fn file_open(_win_path: str, _readable: bool, _writable: bool) -> u64 fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_pos = 0u64 }
+        1u64
+    }
+
+    fn file_read(_token: u64, max_bytes: u32) -> Vec<u8> fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let avail = if m.file_pos >= m.file_data.len() { 0u64 } else { m.file_data.len() - m.file_pos }
+            let n = std.num.min(avail, max_bytes.to_u64())
+            let out = clone_u8_vec(m.file_data.view_of()[m.file_pos..m.file_pos + n])
+            m.file_pos += n
+            move out
+        } }
+    }
+
+    fn file_write(_token: u64, data: [u8]) -> u32 fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let end = m.file_pos + data.len()
+            if end > m.file_data.len() { m.file_data.resize_u8(end, 0u8) }
+            for i in 0u64..data.len() { m.file_data[m.file_pos + i] = data[i] }
+            m.file_pos = end
+        } }
+        data.len().to_u32()
+    }
+
+    fn file_seek(_token: u64, offset: i64, origin: u32) -> u64 fails { HrErr } {
+        let res = std.sync.Shared.with_mutex(sh) { mut m => {
+            if seek_compute_u64(m.file_pos, m.file_data.len(), offset, origin) is .Some(np) {
+                m.file_pos = np
+                Option.Some(np)
+            } else {
+                Option.None
+            }
+        } }
+        match res {
+            .Some(v) => v
+            .None => fail HrErr { code: E_INVALIDARG }
+        }
+    }
+
+    fn file_set_len(_token: u64, new_size: u64) fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_data.resize_u8(new_size, 0u8) }
+    }
+
+    fn file_flush(_token: u64) fails { HrErr } {}
+
+    fn file_len(_token: u64) -> u64 fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_data.len() }
+    }
+
+    fn file_close(_token: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_closed += 1u32 }
+    }
+
+    fn read_file_by_path(_win_path: str, _max_bytes: u64) -> Vec<u8> fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_data.clone() }
+    }
+
+    fn read_win32_file_handle(_h_file: u64, _max_bytes: u64) -> Vec<u8> fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => m.file_data.clone() }
+    }
+
+    fn map_view_of_file(_h_section: u64, _access: u32, _offset_lo: u32, _view_size: u64) -> u64 fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => m.section_va }
+    }
+
+    fn unmap_view_of_file(_view_base: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.unmap_count += 1u32 }
+    }
+
+    fn read_hbitmap_bgra(_h_bitmap: u64) -> HostBitmapBits fails { HrErr } {
+        std.sync.Shared.with_mutex(sh) { mut m => HostBitmapBits { width: m.hbm_w, height: m.hbm_h, pixels: m.hbm_pixels.clone() } }
+    }
+
+    fn decode_platform_image(container: port_bytes.Guid, _data: [u8]) -> HostDecodedImage fails { HrErr } {
+        if container != GUID_CONTAINERFORMATJPEG { fail HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND } }
+        HostDecodedImage {
+            container_format: GUID_CONTAINERFORMATJPEG
+            decoder_clsid: CLSID_WICJPEGDECODER
+            frames: [HostDecodedFrame {
+                width: 1u32
+                height: 1u32
+                pixel_format: GUID_WICPIXELFORMAT24BPPBGR
+                bpp: 24u32
+                stride: 3u32
+                dpi_x: 72.0f64
+                dpi_y: 72.0f64
+                pixels: [0x10u8, 0x20u8, 0x30u8]
+                palette: []
+                icc_profile: .None
+            }]
+        }
+    }
+
+    fn encode_jpeg(
+        _width: u32,
+        _height: u32,
+        _pixel_format: port_bytes.Guid,
+        _stride: u32,
+        _pixels: [u8],
+    ) -> Vec<u8> fails { HrErr } {
+        [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8, 0xFFu8, 0xD9u8]
+    }
+}
+
+priv fn make_stack_args(mut s: WicExtState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sp = alloc_guest_obj(mut s, 0x20u64 + vals.len() * 8u64)
+    assert sp != 0u64
+    for i in 0u64..vals.len() {
+        let _ = guest_wr_u64(sp + 0x20u64 + i * 8u64, vals[i])
+    }
+    sp
+}
+
+priv fn alloc_mock_com_obj(mut s: WicExtState, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = alloc_guest_obj(mut s, slots * 8u64)
+    assert vtbl != 0u64
+    for i in 0u64..slots {
+        let _ = guest_wr_u64(vtbl + i * 8u64, MOCK_VT_BASE + i * 16u64)
+    }
+    let obj = alloc_guest_obj(mut s, 8u64)
+    assert obj != 0u64
+    let _ = guest_wr_u64(obj, vtbl)
+    obj
+}
+
+priv fn test_call_com(
+    mut s: WicExtState,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = guest_rd_u64(obj) ?? 0u64
+    let method = guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
+    let sp = make_stack_args(mut s, [a4, a5, a6, a7])
+    let r = dispatch_va(mut s, method, Win64Args.from_host_call(obj, a1, a2, a3, sp)) ?? hr_to_rax(E_FAIL)
+    free_guest_obj(mut s, sp)
+    low_i32(r)
+}
+
+priv fn test_write_wstr(mut s: WicExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text) + 1u64
+    let va = alloc_guest_obj(mut s, units * 2u64)
+    assert va != 0u64
+    let _ = try win32_rt_base.write_wstr_u16(va, units, text)
+    va
+}
+
+priv fn build_minimal_dds_bc1() -> Vec<u8> {
+    // 4x4 DX10 BC1_UNORM DDS: 4-byte magic + 124-byte header + 20-byte DX10 + 8-byte block.
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x44u8, 0x44u8, 0x53u8, 0x20u8]) // "DDS "
+    b.push_u32_le(124u32) // dwSize
+    b.push_u32_le(0x0008_1007u32) // dwFlags
+    b.push_u32_le(4u32) // height
+    b.push_u32_le(4u32) // width
+    b.push_u32_le(8u32) // pitchOrLinearSize
+    b.push_u32_le(1u32) // depth
+    b.push_u32_le(1u32) // mipMapCount
+    for _ in 0u64..11u64 { b.push_u32_le(0u32) } // dwReserved1
+    // DDS_PIXELFORMAT (32 bytes)
+    b.push_u32_le(32u32) // size
+    b.push_u32_le(0x4u32) // DDPF_FOURCC
+    b.push_bytes([0x44u8, 0x58u8, 0x31u8, 0x30u8]) // "DX10"
+    for _ in 0u64..5u64 { b.push_u32_le(0u32) }
+    for _ in 0u64..5u64 { b.push_u32_le(0u32) } // caps + reserved2
+    // DX10 header (20 bytes)
+    b.push_u32_le(DXGI_FORMAT_BC1_UNORM)
+    b.push_u32_le(3u32) // DIMENSION_TEXTURE2D
+    b.push_u32_le(0u32) // miscFlag
+    b.push_u32_le(1u32) // arraySize
+    b.push_u32_le(0u32) // alphaMode
+    // 1 BC1 block: c0 = 0xF800 (pure red RGB565), c1 = 0x001F (blue), all indices 0 (c0)
+    b.push_u16_le(0xF800u16)
+    b.push_u16_le(0x001Fu16)
+    b.push_u32_le(0x0000_0000u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "registration, band bounds, zero overlap with win32-d2d, and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_3A00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 111u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 111u64 * 16u64
+    assert DISPATCH_END < VTHUNK_BASE
+    assert VTHUNK_END < DISPATCH_BAND_LIMIT
+    assert export_name_by_id(0u32) == .Some("DllCanUnloadNow")
+    assert export_name_by_id(110u32) == .Some("WICSetEncoderFormat_Proxy")
+    assert export_name_by_id(111u32) == .None
+    assert ordinal_for_id(0u32) == .None
+    assert ordinal_for_id(110u32) == .None
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else { assert false; return }
+        assert export_id_by_name(name) == .Some(id)
+        let .Some(va) = export_token(id) else { assert false; return }
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        assert !is_export_va(va + 1u64)
+        assert !is_vthunk_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        if i + 1u64 < EXPORT_COUNT {
+            assert EXPORT_NAMES[i] < EXPORT_NAMES[i + 1u64]
+        }
+    }
+    for d in D2D_OWNED_WIC {
+        assert export_id_by_name(d) == .None
+    }
+    assert is_vthunk_va(VTHUNK_BASE)
+    assert is_dispatch_va(vthunk_va(VTHUNK_COUNT.to_u32() - 1u32))
+    assert !is_vthunk_va(VTHUNK_END)
+    assert !is_vthunk_va(VTHUNK_BASE + 8u64)
+
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    for d in D2D_OWNED_WIC {
+        reg.register_export(DLL_WINDOWSCODECS, .Name(d.clone()), .FnPtr(0xFFFF_4000_0D00_0000u64))
+    }
+    reg.register_export(DLL_WINDOWSCODECS, .Name("DllCanUnloadNow"), .FnPtr(0xDEAD_BEEFu64))
+    reg.register_export(DLL_WINDOWSCODECS, .Name("WICCreateImagingFactory_Proxy"), .WineStub {
+        module: DLL_WINDOWSCODECS, key: .Name("WICCreateImagingFactory_Proxy"), syscall: false
+    })
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 110u64
+    assert stats.fwd_added == 0u64
+    assert stats.ord_added == 0u64
+    assert stats.skipped_existing == 1u64
+    assert reg.resolve_name(DLL_WINDOWSCODECS, "DllCanUnloadNow")? == .FnPtr(0xDEAD_BEEFu64)
+    let .Some(fac_id) = export_id_by_name("WICCreateImagingFactory_Proxy") else { assert false; return }
+    assert reg.resolve_name(DLL_WINDOWSCODECS, "WICCreateImagingFactory_Proxy")? == .FnPtr(DISPATCH_BASE + fac_id.to_u64() * 16u64)
+    for d in D2D_OWNED_WIC {
+        assert reg.resolve_name(DLL_WINDOWSCODECS, d)? == .FnPtr(0xFFFF_4000_0D00_0000u64)
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()?
+        assert data_exports(s).is_empty()
+        assert !s.is_destroyed()
+        s.destroy()
+        assert s.is_destroyed()
+        s.destroy()
+        assert dispatch_va(mut s, DISPATCH_BASE, Win64Args.zero()).is_none()
+        assert dispatch_va(mut s, VTHUNK_BASE, Win64Args.zero()).is_none()
+    }
+}
+
+test "proxy forwarding, float-bridged XMM, 8-arg proxy, WriteSource rect normalization, and Dll entrypoints" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()?
+        assert dispatch_by_name(mut s, "DllCanUnloadNow", Win64Args.zero()) == .Some(hr_to_rax(S_FALSE))
+        assert dispatch_by_name(mut s, "DllRegisterServer", Win64Args.zero()) == .Some(hr_to_rax(S_OK))
+        assert dispatch_by_name(mut s, "DllUnregisterServer", Win64Args.zero()) == .Some(hr_to_rax(S_OK))
+        assert dispatch_by_name(mut s, "WICSerializeMetadataContent", Win64Args.from_host_call(1u64, 2u64, 0u64, 3u64, 0u64)) == .Some(hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION))
+        assert dispatch_by_name(mut s, "WICSerializeMetadataContent", Win64Args.zero()) == .Some(hr_to_rax(E_INVALIDARG))
+        let sz_out = alloc_guest_obj(mut s, 8u64)
+        let _ = guest_wr_u64(sz_out, 999u64)
+        assert dispatch_by_name(mut s, "WICGetMetadataContentSize", Win64Args.from_host_call(1u64, 2u64, sz_out, 0u64, 0u64)) == .Some(hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION))
+        assert guest_rd_u64(sz_out) == .Some(0u64)
+
+        // Fail-closed under Unavailable for foreign COM object.
+        let mock_obj = alloc_mock_com_obj(mut s, 36u64)
+        assert dispatch_by_name(mut s, "IWICBitmap_Lock_Proxy", Win64Args.from_host_call(mock_obj, 0u64, 1u64, sz_out, 0u64)) == .Some(hr_to_rax(E_NOTIMPL))
+        assert dispatch_by_name(mut s, "IWICBitmap_Lock_Proxy", Win64Args.zero()) == .Some(hr_to_rax(E_INVALIDARG))
+
+        let sh = std.sync.Shared.new_mutex(MockWicState.new())
+        defer release_mock_wic(move sh)
+        let sp = make_stack_args(mut s, [0x44u64, 0x55u64, 0x66u64, 0x77u64])
+        let zero_rc = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_rect(zero_rc, WicRect { x: 1i32, y: 2i32, width: 0i32, height: -4i32 })
+        let pos_rc = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_rect(pos_rc, WicRect { x: 1i32, y: 2i32, width: 3i32, height: 4i32 })
+        provide { MockWicHost(move sh.share()) } {
+            // 8-arg proxy: CreateBitmapFromMemory -> slot 20, args rdx,r8,r9,s0,s1,s2,s3
+            let .Some(r1) = dispatch_by_name_with_host(mut s, "IWICImagingFactory_CreateBitmapFromMemory_Proxy", Win64Args.from_host_call(mock_obj, 0x11u64, 0x22u64, 0x33u64, sp)) else { assert false; return }
+            assert r1 == hr_to_rax(S_OK)
+            let c1 = std.sync.Shared.with_mutex(sh) { mut m => m.last_call }
+            assert c1.target == MOCK_VT_BASE + 20u64 * 16u64
+            assert c1.a0 == mock_obj
+            assert c1.a1 == 0x11u64
+            assert c1.a2 == 0x22u64
+            assert c1.a3 == 0x33u64
+            assert c1.a4 == 0x44u64
+            assert c1.a5 == 0x55u64
+            assert c1.a6 == 0x66u64
+            assert c1.a7 == 0x77u64
+
+            // Float-bridged IWICBitmap_SetResolution_Proxy -> slot 10, xmm1/xmm2
+            let xb = std.f64.to_bits(144.5f64)
+            let yb = std.f64.to_bits(96.25f64)
+            let _ = dispatch_by_name_with_host(mut s, "IWICBitmap_SetResolution_Proxy", Win64Args.from_regs_xmm(mock_obj, 0u64, 0u64, 0u64, 0u64, 0u64, xb, yb, 0u64))
+            let c2 = std.sync.Shared.with_mutex(sh) { mut m => m.last_call }
+            assert c2.target == MOCK_VT_BASE + 10u64 * 16u64
+            assert c2.is_xmm
+            assert c2.xmm1 == xb
+            assert c2.xmm2 == yb
+
+            // Float-bridged IWICBitmapFrameEncode_SetResolution_Proxy -> slot 5
+            let _ = dispatch_by_name_with_host(mut s, "IWICBitmapFrameEncode_SetResolution_Proxy", Win64Args.from_regs_xmm(mock_obj, 0u64, 0u64, 0u64, 0u64, 0u64, yb, xb, 0u64))
+            let c3 = std.sync.Shared.with_mutex(sh) { mut m => m.last_call }
+            assert c3.target == MOCK_VT_BASE + 5u64 * 16u64
+            assert c3.is_xmm
+            assert c3.xmm1 == yb
+
+            // IWICFormatConverter_Initialize_Proxy -> slot 8, f64 on stack slot 1 (arg 5)
+            let ab = std.f64.to_bits(50.0f64)
+            let spc = make_stack_args(mut s, [0x99u64, ab, 2u64])
+            let _ = dispatch_by_name_with_host(mut s, "IWICFormatConverter_Initialize_Proxy", Win64Args.from_host_call(mock_obj, 0xAAu64, 0xBBu64, 1u64, spc))
+            let c4 = std.sync.Shared.with_mutex(sh) { mut m => m.last_call }
+            assert c4.target == MOCK_VT_BASE + 8u64 * 16u64
+            assert c4.a5 == ab
+            assert c4.a6 == 2u64
+
+            // IWICBitmapFrameEncode_WriteSource_Proxy zero/negative rect -> NULL
+            let _ = dispatch_by_name_with_host(mut s, "IWICBitmapFrameEncode_WriteSource_Proxy", Win64Args.from_host_call(mock_obj, 0x123u64, zero_rc, 0u64, 0u64))
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_call.a2 } == 0u64
+            let _ = dispatch_by_name_with_host(mut s, "IWICBitmapFrameEncode_WriteSource_Proxy", Win64Args.from_host_call(mock_obj, 0x123u64, pos_rc, 0u64, 0u64))
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_call.a2 } == pos_rc
+
+            // Verify high-slot proxies (31, 33)
+            let _ = dispatch_by_name_with_host(mut s, "IWICComponentFactory_CreateMetadataWriterFromReader_Proxy", Win64Args.from_host_call(mock_obj, 1u64, 2u64, 3u64, 0u64))
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_call.target } == MOCK_VT_BASE + 31u64 * 16u64
+            let _ = dispatch_by_name_with_host(mut s, "IWICComponentFactory_CreateQueryWriterFromBlockWriter_Proxy", Win64Args.from_host_call(mock_obj, 1u64, 2u64, 0u64, 0u64))
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_call.target } == MOCK_VT_BASE + 33u64 * 16u64
+        }
+        s.destroy()
+    }
+}
+
+test "BMP, PNG (RGBA, RGB48, RGBA64, indexed), and DDS BC1 codec round-trips" {
+    // 2x2 BGRA32 BMP round-trip
+    let bgra: [u8; 16] = [
+        10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 200u8,
+        70u8, 80u8, 90u8, 128u8, 100u8, 110u8, 120u8, 64u8,
+    ]
+    let bmp_bytes = encode_bmp(2u32, 2u32, GUID_WICPIXELFORMAT32BPPBGRA, 8u32, bgra, [], 96.0f64, 96.0f64)?
+    assert detect_container_format(bmp_bytes.view_of()) == .Some(GUID_CONTAINERFORMATBMP)
+    let bmp_img = decode_bmp(bmp_bytes.view_of())?
+    assert bmp_img.frames.len() == 1u64
+    assert bmp_img.frames[0u64].width == 2u32
+    assert bmp_img.frames[0u64].height == 2u32
+    assert bmp_img.frames[0u64].pixels[0u64] == 10u8
+    assert bmp_img.frames[0u64].pixels[6u64] == 60u8
+
+    // 2x2 BGRA32 PNG round-trip with DPI
+    let png_bytes = encode_png(2u32, 2u32, GUID_WICPIXELFORMAT32BPPBGRA, 8u32, bgra, [], 150.0f64, 150.0f64)?
+    assert detect_container_format(png_bytes.view_of()) == .Some(GUID_CONTAINERFORMATPNG)
+    let png_img = decode_png(png_bytes.view_of())?
+    assert png_img.frames[0u64].pixel_format == GUID_WICPIXELFORMAT32BPPBGRA
+    for i in 0u64..16u64 {
+        assert png_img.frames[0u64].pixels[i] == bgra[i]
+    }
+    assert png_img.frames[0u64].dpi_x > 149.0f64
+
+    // 1x1 48bppRGB and 64bppRGBA PNG round-trip
+    let rgb48: [u8; 6] = [0x34u8, 0x12u8, 0x78u8, 0x56u8, 0xBCu8, 0x9Au8]
+    let p48 = encode_png(1u32, 1u32, GUID_WICPIXELFORMAT48BPPRGB, 6u32, rgb48, [], 96.0f64, 96.0f64)?
+    let d48 = decode_png(p48.view_of())?
+    assert d48.frames[0u64].pixel_format == GUID_WICPIXELFORMAT48BPPRGB
+    for i in 0u64..6u64 { assert d48.frames[0u64].pixels[i] == rgb48[i] }
+
+    let rgba64: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let p64 = encode_png(1u32, 1u32, GUID_WICPIXELFORMAT64BPPRGBA, 8u32, rgba64, [], 96.0f64, 96.0f64)?
+    let d64 = decode_png(p64.view_of())?
+    assert d64.frames[0u64].pixel_format == GUID_WICPIXELFORMAT64BPPRGBA
+    for i in 0u64..8u64 { assert d64.frames[0u64].pixels[i] == rgba64[i] }
+
+    // 2x1 8bppIndexed PNG with tRNS
+    let pal: [u32; 2] = [0xFF_FF0000u32, 0x80_00FF00u32]
+    let idx_px: [u8; 2] = [0u8, 1u8]
+    let pi = encode_png(2u32, 1u32, GUID_WICPIXELFORMAT8BPPINDEXED, 2u32, idx_px, pal, 96.0f64, 96.0f64)?
+    let di = decode_png(pi.view_of())?
+    assert di.frames[0u64].pixel_format == GUID_WICPIXELFORMAT8BPPINDEXED
+    assert di.frames[0u64].palette.len() == 2u64
+    assert di.frames[0u64].palette[1u64] == 0x80_00FF00u32
+
+    // DDS BC1 DX10 decode
+    let dds = build_minimal_dds_bc1()
+    assert detect_container_format(dds.view_of()) == .Some(GUID_CONTAINERFORMATDDS)
+    let dds_img = decode_dds(dds.view_of())?
+    assert dds_img.frames.len() == 1u64
+    assert dds_img.frames[0u64].width == 4u32
+    assert dds_img.frames[0u64].dds_meta.is_some()
+    // Pure red RGB565 -> BGRA32: B=0, G=0, R=255
+    assert dds_img.frames[0u64].pixels[0u64] == 0u8
+    assert dds_img.frames[0u64].pixels[1u64] == 0u8
+    assert dds_img.frames[0u64].pixels[2u64] == 255u8
+}
+
+test "COM factory, dual-interface QI, encoder/decoder PNG pipeline, converter, scaler, flip-rotator, clipper, color transform" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()?
+        let out = alloc_guest_obj(mut s, 64u64)
+        let iid_buf = out + 32u64
+
+        // Create factory via WICCreateImagingFactory_Proxy
+        assert dispatch_by_name(mut s, "WICCreateImagingFactory_Proxy", Win64Args.from_host_call(0x236u64, out, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(S_OK))
+        let fac = guest_rd_u64(out) ?? 0u64
+        assert fac != 0u64
+
+        // Dual-interface QI: IWICComponentFactory -> canonical IUnknown == fac
+        let _ = guest_write_guid(iid_buf, IID_IWICCOMPONENTFACTORY)
+        assert test_call_com(mut s, fac, 0u64, iid_buf, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let cf = guest_rd_u64(out) ?? 0u64
+        assert cf == fac + 8u64
+        let _ = guest_write_guid(iid_buf, IID_IUNKNOWN)
+        assert test_call_com(mut s, cf, 0u64, iid_buf, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u64(out) == .Some(fac)
+        assert test_call_com(mut s, cf, 34u64, 0u64, 0u64, out, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let bag = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, bag, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0i32
+        let _ = test_call_com(mut s, fac, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, cf, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // Create 2x2 BGRA32 bitmap, lock for write, set pixels, verify concurrent lock rejection
+        let fmt_buf = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_guid(fmt_buf, GUID_WICPIXELFORMAT32BPPBGRA)
+        assert test_call_com(mut s, fac, 17u64, 2u64, 2u64, fmt_buf, WIC_BITMAP_CACHE_ON_LOAD.to_u64(), out, 0u64, 0u64) == S_OK
+        let bmp = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, bmp, 8u64, 0u64, WIC_BITMAP_LOCK_WRITE.to_u64(), out, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let lock = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, bmp, 8u64, 0u64, WIC_BITMAP_LOCK_READ.to_u64(), out + 8u64, 0u64, 0u64, 0u64, 0u64) == WINCODEC_ERR_ALREADYLOCKED
+        assert test_call_com(mut s, lock, 5u64, out + 8u64, out + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let ptr = guest_rd_u64(out + 16u64) ?? 0u64
+        let _ = guest_write_bytes(ptr, [
+            1u8, 2u8, 3u8, 255u8, 10u8, 20u8, 30u8, 255u8,
+            40u8, 50u8, 60u8, 255u8, 70u8, 80u8, 90u8, 255u8,
+        ])
+        assert test_call_com(mut s, lock, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0i32
+
+        // SetResolution via context dispatch
+        let xb = std.f64.to_bits(120.0f64)
+        let yb = std.f64.to_bits(240.0f64)
+        assert dispatch_by_name(mut s, "IWICBitmap_SetResolution_Proxy", Win64Args.from_regs_xmm(bmp, 0u64, 0u64, 0u64, 0u64, 0u64, xb, yb, 0u64)) == .Some(hr_to_rax(S_OK))
+        assert test_call_com(mut s, bmp, 5u64, out, out + 8u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u64(out) == .Some(xb)
+        assert guest_rd_u64(out + 8u64) == .Some(yb)
+
+        // FormatConverter BGRA32 -> RGBA32
+        assert test_call_com(mut s, fac, 10u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let conv = guest_rd_u64(out) ?? 0u64
+        let rgba_buf = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_guid(rgba_buf, GUID_WICPIXELFORMAT32BPPRGBA)
+        assert test_call_com(mut s, conv, 8u64, bmp, rgba_buf, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let px_out = alloc_guest_obj(mut s, 16u64)
+        assert test_call_com(mut s, conv, 7u64, 0u64, 8u64, 16u64, px_out, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u8(px_out) == .Some(3u8)
+        assert guest_rd_u8(px_out + 2u64) == .Some(1u8)
+
+        // Scaler 2x2 -> 4x4 (Nearest)
+        assert test_call_com(mut s, fac, 11u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let sc = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, sc, 8u64, bmp, 4u64, 4u64, WIC_INTERP_NEAREST.to_u64(), 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, sc, 3u64, out, out + 4u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(4u32)
+
+        // FlipRotator 90 deg on 2x2
+        assert test_call_com(mut s, fac, 13u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let fr = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, fr, 8u64, bmp, WIC_TRANSFORM_ROTATE90.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, fr, 7u64, 0u64, 8u64, 16u64, px_out, 0u64, 0u64, 0u64) == S_OK
+        // Top-left of Rotate90 CW is old bottom-left (40,50,60,255)
+        assert guest_rd_u8(px_out) == .Some(40u8)
+
+        // Clipper (1,1,1,1) -> (70,80,90,255)
+        assert test_call_com(mut s, fac, 12u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let cl = guest_rd_u64(out) ?? 0u64
+        let rc_buf = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_rect(rc_buf, WicRect { x: 1i32, y: 1i32, width: 1i32, height: 1i32 })
+        assert test_call_com(mut s, cl, 8u64, bmp, rc_buf, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, cl, 7u64, 0u64, 4u64, 4u64, px_out, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u8(px_out) == .Some(70u8)
+
+        // ColorTransform delegates to FormatConverter
+        assert test_call_com(mut s, fac, 16u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let ct = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, ct, 8u64, bmp, 0u64, 0u64, rgba_buf, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, ct, 7u64, 0u64, 8u64, 16u64, px_out, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u8(px_out) == .Some(3u8)
+
+        // Encode bitmap to writable IWICStream as PNG via IWICBitmapEncoder + WICSetEncoderFormat_Proxy, then decode
+        let .Some(stm) = new_wic_stream_from_vec(mut s, [], true) else { assert false; return }
+        let _ = guest_write_guid(iid_buf, GUID_CONTAINERFORMATPNG)
+        assert test_call_com(mut s, fac, 8u64, iid_buf, 0u64, out, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let enc = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, enc, 3u64, stm, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, enc, 10u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let fe = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, fe, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        // WICSetEncoderFormat_Proxy converts if needed; BGRA32 matches PNG directly
+        assert dispatch_by_name(mut s, "WICSetEncoderFormat_Proxy", Win64Args.from_host_call(bmp, 0u64, fe, out, 0u64)) == .Some(hr_to_rax(S_OK))
+        let enc_src = guest_rd_u64(out) ?? 0u64
+        assert enc_src == bmp
+        assert test_call_com(mut s, fe, 11u64, enc_src, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let _ = test_call_com(mut s, enc_src, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert test_call_com(mut s, fe, 12u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, enc, 11u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, fe, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0i32
+        assert test_call_com(mut s, enc, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0i32
+
+        // Decode back via CreateDecoderFromStream
+        assert test_call_com(mut s, fac, 4u64, stm, 0u64, 0u64, out, 0u64, 0u64, 0u64) == S_OK
+        let dec = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, dec, 12u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(1u32)
+        assert test_call_com(mut s, dec, 13u64, 0u64, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let frame = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, frame, 7u64, 0u64, 8u64, 16u64, px_out, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u8(px_out) == .Some(1u8)
+        assert guest_rd_u8(px_out + 12u64) == .Some(70u8)
+
+        let _ = test_call_com(mut s, frame, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, dec, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, stm, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, ct, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, cl, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, fr, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, sc, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, conv, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, bmp, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = test_call_com(mut s, fac, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        s.destroy()
+    }
+}
+
+test "palette, color context, component info, enumerator, metadata match, DDS QI, and host hooks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()?
+        let out = alloc_guest_obj(mut s, 64u64)
+        let gbuf = out + 32u64
+
+        // Palette predefined + custom + alpha
+        let .Some(pal) = new_wic_palette(mut s) else { assert false; return }
+        assert test_call_com(mut s, pal, 3u64, WIC_PAL_FIXED_BW.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, pal, 8u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(2u32)
+        assert test_call_com(mut s, pal, 10u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_i32(out) == .Some(WIN32_TRUE)
+
+        // ColorContext memory + EXIF
+        let .Some(cc) = new_wic_color_context(mut s) else { assert false; return }
+        let prof = alloc_guest_obj(mut s, 4u64)
+        let _ = guest_write_bytes(prof, [1u8, 2u8, 3u8, 4u8])
+        assert dispatch_by_name(mut s, "IWICColorContext_InitializeFromMemory_Proxy", Win64Args.from_host_call(cc, prof, 4u64, 0u64, 0u64)) == .Some(hr_to_rax(S_OK))
+        assert test_call_com(mut s, cc, 6u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(WIC_CC_PROFILE)
+
+        // Component info & enumerator (8 decoders + 3 encoders + 1 converter + 41 formats = 53)
+        assert create_component_info_by_clsid(mut s, GUID_WICPIXELFORMAT32BPPBGRA, out) == S_OK
+        let pfi = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, pfi, 13u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(32u32)
+        assert test_call_com(mut s, pfi, 14u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(4u32)
+
+        let .Some(enu) = new_component_enumerator(mut s, WIC_DECODER | WIC_ENCODER | WIC_PIXEL_FORMAT_CONVERTER) else { assert false; return }
+        assert test_call_com(mut s, enu, 4u64, 12u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, enu, 4u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_FALSE
+
+        // WICMatchMetadataContent preserves stream position
+        let .Some(mstm) = new_wic_stream_from_vec(mut s, [0x45u8, 0x78u8, 0x69u8, 0x66u8, 0x00u8, 0x00u8, 0x99u8], false) else { assert false; return }
+        assert dispatch_by_name(mut s, "WICMatchMetadataContent", Win64Args.from_host_call(gbuf, 0u64, mstm, gbuf, 0u64)) == .Some(hr_to_rax(S_OK))
+        assert guest_read_guid(gbuf) == .Some(GUID_METADATAFORMATAPP1)
+        assert test_call_com(mut s, mstm, 5u64, 0u64, STREAM_SEEK_CUR.to_u64(), out, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u64(out) == .Some(0u64)
+
+        // Unregistered helpers: short name & XMP schema maps + DllGetClassObject
+        let wpng = test_write_wstr(mut s, "PNG")
+        assert wic_map_short_name_to_guid(wpng, gbuf) == S_OK
+        assert guest_read_guid(gbuf) == .Some(GUID_CONTAINERFORMATPNG)
+        let _ = guest_write_guid(gbuf, GUID_METADATAFORMATXMP)
+        let wuri = test_write_wstr(mut s, "http://purl.org/dc/elements/1.1/")
+        let wout = alloc_guest_obj(mut s, 32u64)
+        assert wic_map_schema_to_name(gbuf, wuri, 16u32, wout, out) == S_OK
+        assert guest_read_wstr(wout) == .Some("dc")
+
+        assert wic_is_clsid(CLSID_WICIMAGINGFACTORY2)
+        let clsid_va = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_guid(clsid_va, CLSID_WICIMAGINGFACTORY)
+        let _ = guest_write_guid(gbuf, IID_ICLASSFACTORY)
+        assert wic_dll_get_class_object(mut s, clsid_va, gbuf, out) == S_OK
+        let icf = guest_rd_u64(out) ?? 0u64
+        let _ = guest_write_guid(gbuf, IID_IWICIMAGINGFACTORY2)
+        assert test_call_com(mut s, icf, 3u64, 0u64, gbuf, out, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u64(out) != .Some(0u64)
+
+        // Host-bridged section view + JPEG decode + HBITMAP + file_open fail-closed under Unavailable
+        provide { WicExtHost.Unavailable } {
+            assert (try decode_by_container(GUID_CONTAINERFORMATJPEG, [0xFFu8, 0xD8u8, 0xFFu8])).err() == .Some(HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND })
+        }
+        let sec_mem = alloc_guest_obj(mut s, 16u64)
+        let _ = guest_write_bytes(sec_mem, [9u8, 8u8, 7u8, 6u8])
+        let ms = MockWicState.new()
+        ms.section_va = sec_mem
+        ms.hbm_w = 1u32
+        ms.hbm_h = 1u32
+        ms.hbm_pixels = [11u8, 22u8, 33u8, 255u8]
+        let sh = std.sync.Shared.new_mutex(move ms)
+        defer release_mock_wic(move sh)
+        provide { MockWicHost(move sh.share()) } {
+            let j = decode_by_container(GUID_CONTAINERFORMATJPEG, [0xFFu8, 0xD8u8, 0xFFu8])?
+            assert j.frames[0u64].pixels[0u64] == 0x10u8
+            let _ = guest_write_guid(gbuf, GUID_WICPIXELFORMAT32BPPBGRA)
+            assert wic_create_bitmap_from_section(mut s, 1u32, 1u32, gbuf, 1u64, 4u32, 0u32, out) == S_OK
+            let sbmp = guest_rd_u64(out) ?? 0u64
+            let _ = bmp_release(mut s, sbmp)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.unmap_count } == 1u32
+            assert fac_create_bitmap_from_hbitmap(mut s, 1u64, WIC_BITMAP_USE_ALPHA, out) == S_OK
+            let hbmp = guest_rd_u64(out) ?? 0u64
+            assert hbmp != 0u64
+        }
+
+        // DDS decoder dual-interface QI
+        let .Some(dstm) = new_wic_stream_from_vec(mut s, build_minimal_dds_bc1(), false) else { assert false; return }
+        let .Some(ddec) = new_wic_decoder(mut s, .Some(GUID_CONTAINERFORMATDDS)) else { assert false; return }
+        assert test_call_com(mut s, ddec, 4u64, dstm, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let _ = guest_write_guid(gbuf, IID_IWICDDSDECODER)
+        assert test_call_com(mut s, ddec, 0u64, gbuf, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let dds_sec = guest_rd_u64(out) ?? 0u64
+        assert dds_sec == ddec + 8u64
+        assert test_call_com(mut s, dds_sec, 4u64, 0u64, 0u64, 0u64, out, 0u64, 0u64, 0u64) == S_OK
+        let dframe = guest_rd_u64(out) ?? 0u64
+        let _ = guest_write_guid(gbuf, IID_IWICDDSFRAMEDECODE)
+        assert test_call_com(mut s, dframe, 0u64, gbuf, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u64(out) == .Some(dframe + 8u64)
+
+        s.destroy()
+    }
+}
+
+test "ICO decode, RLE8 BMP, HDR f16/f32 conversion, and scaler interpolation modes" {
+    // 1x1 PNG wrapped in an ICO container (6-byte ICONDIR + 16-byte entry + PNG payload)
+    let png = encode_png(1u32, 1u32, GUID_WICPIXELFORMAT32BPPBGRA, 4u32, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8], [], 96.0f64, 96.0f64)?
+    let ico = std.bytes.Bytes.new()
+    ico.push_u16_le(0u16)
+    ico.push_u16_le(1u16)
+    ico.push_u16_le(1u16)
+    ico.push_byte(1u8)
+    ico.push_byte(1u8)
+    ico.push_byte(0u8)
+    ico.push_byte(0u8)
+    ico.push_u16_le(1u16)
+    ico.push_u16_le(32u16)
+    ico.push_u32_le(png.len().to_u32())
+    ico.push_u32_le(22u32)
+    ico.push_bytes(png.view_of())
+    let ico_vec = std.bytes.Bytes.into_vec(move ico)
+    assert detect_container_format(ico_vec.view_of()) == .Some(GUID_CONTAINERFORMATICO)
+    let ico_img = decode_ico(ico_vec.view_of())?
+    assert ico_img.frames.len() == 1u64
+    assert ico_img.frames[0u64].pixels[0u64] == 0xAAu8
+    assert ico_img.frames[0u64].pixels[3u64] == 0xDDu8
+
+    // f16 round-trip + 32bppBGRA <-> 128bppRGBAFloat <-> 64bppRGBAHalf
+    assert std.f32.abs(f16_to_f32(f32_to_f16(1.0f32)) - 1.0f32) < 0.001f32
+    assert std.f32.abs(f16_to_f32(f32_to_f16(0.5f32)) - 0.5f32) < 0.001f32
+    let src_px: [u8; 4] = [0u8, 128u8, 255u8, 255u8]
+    let f32_buf = Vec.zeroed_u8(16u64)
+    convert_buffer(GUID_WICPIXELFORMAT32BPPBGRA, src_px, 4u32, [], GUID_WICPIXELFORMAT128BPPRGBAFLOAT, mut f32_buf.items.slice_mut(0u64, 16u64), 16u32, [], 1u32, 1u32, 0.0f64)?
+    let f16_buf = Vec.zeroed_u8(8u64)
+    convert_buffer(GUID_WICPIXELFORMAT128BPPRGBAFLOAT, f32_buf.view_of(), 16u32, [], GUID_WICPIXELFORMAT64BPPRGBAHALF, mut f16_buf.items.slice_mut(0u64, 8u64), 8u32, [], 1u32, 1u32, 0.0f64)?
+    let back = Vec.zeroed_u8(4u64)
+    convert_buffer(GUID_WICPIXELFORMAT64BPPRGBAHALF, f16_buf.view_of(), 8u32, [], GUID_WICPIXELFORMAT32BPPBGRA, mut back.items.slice_mut(0u64, 4u64), 4u32, [], 1u32, 1u32, 0.0f64)?
+    assert back[0u64] == 0u8
+    assert back[2u64] == 255u8
+    assert back[3u64] == 255u8
+
+    // Encoder format negotiation checks
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATPNG, GUID_WICPIXELFORMAT48BPPRGB) == GUID_WICPIXELFORMAT48BPPRGB
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATPNG, GUID_WICPIXELFORMAT64BPPRGBA) == GUID_WICPIXELFORMAT64BPPRGBA
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATPNG, GUID_WICPIXELFORMAT1BPPINDEXED) == GUID_WICPIXELFORMAT1BPPINDEXED
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATPNG, GUID_WICPIXELFORMAT2BPPINDEXED) == GUID_WICPIXELFORMAT2BPPINDEXED
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATPNG, GUID_WICPIXELFORMAT4BPPINDEXED) == GUID_WICPIXELFORMAT4BPPINDEXED
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATPNG, GUID_WICPIXELFORMAT128BPPRGBAFLOAT) == GUID_WICPIXELFORMAT32BPPBGRA
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATBMP, GUID_WICPIXELFORMAT2BPPINDEXED) == GUID_WICPIXELFORMAT24BPPBGR
+    assert negotiate_encoder_format(GUID_CONTAINERFORMATJPEG, GUID_WICPIXELFORMAT32BPPBGRA) == GUID_WICPIXELFORMAT24BPPBGR
+
+    // Scaler Linear / Cubic / Fant on 2x2 solid color BGRA32 -> 3x3
+    let solid: [u8; 16] = [
+        50u8, 100u8, 150u8, 255u8, 50u8, 100u8, 150u8, 255u8,
+        50u8, 100u8, 150u8, 255u8, 50u8, 100u8, 150u8, 255u8,
+    ]
+    let modes: [u32; 4] = [WIC_INTERP_NEAREST, WIC_INTERP_LINEAR, WIC_INTERP_CUBIC, WIC_INTERP_FANT]
+    for mode in modes {
+        let dst = Vec.zeroed_u8(36u64)
+        let rc = WicRect { x: 0i32, y: 0i32, width: 3i32, height: 3i32 }
+        scale_image(GUID_WICPIXELFORMAT32BPPBGRA, solid, 2u32, 2u32, 8u32, [], 3u32, 3u32, rc, 12u32, mut dst.items.slice_mut(0u64, 36u64), mode)?
+        assert dst[16u64] == 50u8
+        assert dst[17u64] == 100u8
+        assert dst[18u64] == 150u8
+        assert dst[19u64] == 255u8
+    }
+
+    // Minimal 2x1 8bpp RLE8 BMP: 02 01 00 01 (2 copies of index 1, EOL/EOB)
+    let rle = std.bytes.Bytes.new()
+    rle.push_bytes([0x42u8, 0x4Du8])
+    rle.push_u32_le(14u32 + 40u32 + 8u32 + 4u32)
+    rle.push_u32_le(0u32)
+    rle.push_u32_le(14u32 + 40u32 + 8u32)
+    rle.push_u32_le(40u32)
+    rle.push_u32_le(2u32)
+    rle.push_u32_le(1u32)
+    rle.push_u16_le(1u16)
+    rle.push_u16_le(8u16)
+    rle.push_u32_le(1u32) // BI_RLE8
+    rle.push_u32_le(4u32)
+    rle.push_u32_le(0u32)
+    rle.push_u32_le(0u32)
+    rle.push_u32_le(2u32) // clrUsed
+    rle.push_u32_le(0u32)
+    rle.push_bytes([0u8, 0u8, 0u8, 0u8, 7u8, 8u8, 9u8, 0u8]) // palette[0], palette[1]
+    rle.push_bytes([2u8, 1u8, 0u8, 1u8]) // RLE8: 2x index 1, EOB
+    let rle_vec = std.bytes.Bytes.into_vec(move rle)
+    let rle_img = decode_bmp(rle_vec.view_of())?
+    assert rle_img.frames[0u64].pixels[0u64] == 1u8
+    assert rle_img.frames[0u64].pixels[1u64] == 1u8
+    assert rle_img.frames[0u64].palette[1u64] == 0xFF_090807u32
+}
+
+test "streams, substreams, encoder format conversion proxy, context dispatch, and destroy_with_host cleanup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()?
+        let out = alloc_guest_obj(mut s, 64u64)
+        let gbuf = out + 32u64
+
+        // Memory stream + substream region
+        let mem = alloc_guest_obj(mut s, 10u64)
+        let _ = guest_write_bytes(mem, [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8])
+        let .Some(stm) = new_wic_stream(mut s) else { assert false; return }
+        assert dispatch_by_name(mut s, "IWICStream_InitializeFromMemory_Proxy", Win64Args.from_host_call(stm, mem, 10u64, 0u64, 0u64)) == .Some(hr_to_rax(S_OK))
+        let .Some(sub) = new_wic_stream(mut s) else { assert false; return }
+        assert test_call_com(mut s, sub, 17u64, stm, 3u64, 4u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let rbuf = alloc_guest_obj(mut s, 8u64)
+        assert test_call_com(mut s, sub, 3u64, rbuf, 8u64, out, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(4u32)
+        assert guest_rd_u8(rbuf) == .Some(3u8)
+        assert guest_rd_u8(rbuf + 3u64) == .Some(6u8)
+        // Double-init rejected with WRONGSTATE
+        assert test_call_com(mut s, stm, 16u64, mem, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64) == WINCODEC_ERR_WRONGSTATE
+
+        // DecoderInfo MatchesMimeType & MatchesPattern
+        assert create_component_info_by_clsid(mut s, CLSID_WICPNGDECODER, out) == S_OK
+        let di = guest_rd_u64(out) ?? 0u64
+        let wmime = test_write_wstr(mut s, "IMAGE/PNG")
+        assert test_call_com(mut s, di, 22u64, wmime, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_i32(out) == .Some(WIN32_TRUE)
+        let png = encode_png(1u32, 1u32, GUID_WICPIXELFORMAT32BPPBGRA, 4u32, [1u8, 2u8, 3u8, 4u8], [], 96.0f64, 96.0f64)?
+        let .Some(pstm) = new_wic_stream_from_vec(mut s, move png, false) else { assert false; return }
+        assert test_call_com(mut s, di, 24u64, pstm, out, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_i32(out) == .Some(WIN32_TRUE)
+
+        // PixelFormatInfo::GetChannelMask for BGRA32 channel 2 (R = 0x00,0x00,0xFF,0x00)
+        assert create_component_info_by_clsid(mut s, GUID_WICPIXELFORMAT32BPPBGRA, out) == S_OK
+        let pfi = guest_rd_u64(out) ?? 0u64
+        let mbuf = alloc_guest_obj(mut s, 8u64)
+        assert test_call_com(mut s, pfi, 15u64, 2u64, 4u64, mbuf, out, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u32(out) == .Some(4u32)
+        assert guest_rd_u8(mbuf + 2u64) == .Some(0xFFu8)
+
+        // WICSetEncoderFormat_Proxy auto-converts 128bppRGBAFloat -> 32bppBGRA for PNG encoder
+        let fbmp = create_wic_bitmap(mut s, 1u32, 1u32, 0u32, 0u32, GUID_WICPIXELFORMAT128BPPRGBAFLOAT, 0u64, 0u64)?
+        let enc = new_wic_encoder(mut s, GUID_CONTAINERFORMATPNG)?
+        let .Some(ostm) = new_wic_stream_from_vec(mut s, [], true) else { assert false; return }
+        assert test_call_com(mut s, enc, 3u64, ostm, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert test_call_com(mut s, enc, 10u64, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        let fe = guest_rd_u64(out) ?? 0u64
+        assert test_call_com(mut s, fe, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert dispatch_by_name(mut s, "WICSetEncoderFormat_Proxy", Win64Args.from_host_call(fbmp, 0u64, fe, out, 0u64)) == .Some(hr_to_rax(S_OK))
+        let csrc = guest_rd_u64(out) ?? 0u64
+        assert csrc != fbmp
+        assert test_call_com(mut s, csrc, 4u64, gbuf, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_read_guid(gbuf) == .Some(GUID_WICPIXELFORMAT32BPPBGRA)
+
+        // dispatch_va_context preserves xmm1/xmm2 for SetResolution
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = fbmp
+        ctx.set_xmm(1u64, win32_abi_core.M128A { low: std.f64.to_bits(300.0f64), high: 0 })
+        ctx.set_xmm(2u64, win32_abi_core.M128A { low: std.f64.to_bits(600.0f64), high: 0 })
+        let .Some(sr_id) = export_id_by_name("IWICBitmap_SetResolution_Proxy") else { assert false; return }
+        let .Some(sr_va) = export_token(sr_id) else { assert false; return }
+        assert dispatch_va_context(mut s, sr_va, ctx) == .Some(hr_to_rax(S_OK))
+        assert test_call_com(mut s, fbmp, 5u64, out, out + 8u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+        assert guest_rd_u64(out) == .Some(std.f64.to_bits(300.0f64))
+        assert guest_rd_u64(out + 8u64) == .Some(std.f64.to_bits(600.0f64))
+
+        // wic_create_instance checks aggregation & unknown CLSID
+        provide { WicExtHost.Unavailable } {
+            assert wic_create_instance(mut s, CLSID_WICIMAGINGFACTORY, IID_IWICIMAGINGFACTORY, 1u64, out) == .Some(CLASS_E_NOAGGREGATION)
+            assert wic_create_instance(mut s, GUID_ZERO, IID_IUNKNOWN, 0u64, out) == .None
+            assert wic_create_instance(mut s, CLSID_WICPNGDECODER, IID_IWICBITMAPDECODER, 0u64, out) == .Some(S_OK)
+        }
+
+        // destroy_with_host closes live host file tokens and unmaps live section views
+        let ms = MockWicState.new()
+        ms.file_data = [0x41u8, 0x42u8, 0x43u8]
+        ms.section_va = alloc_guest_obj(mut s, 16u64)
+        let sh = std.sync.Shared.new_mutex(move ms)
+        defer release_mock_wic(move sh)
+        let wpath = test_write_wstr(mut s, "C:\\test.bin")
+        let _ = guest_write_guid(gbuf, GUID_WICPIXELFORMAT32BPPBGRA)
+        provide { MockWicHost(move sh.share()) } {
+            let .Some(fstm) = new_wic_stream(mut s) else { assert false; return }
+            assert stm_init_from_filename(mut s, fstm, wpath, GENERIC_READ) == S_OK
+            assert wic_create_bitmap_from_section(mut s, 1u32, 1u32, gbuf, 1u64, 4u32, 0u32, out) == S_OK
+            s.destroy_with_host()
+            s.destroy_with_host() // idempotent
+        }
+        let counts = std.sync.Shared.with_mutex(sh) { mut m => (m.file_closed, m.unmap_count) }
+        assert counts.0 == 1u32
+        assert counts.1 == 1u32
+    }
+}

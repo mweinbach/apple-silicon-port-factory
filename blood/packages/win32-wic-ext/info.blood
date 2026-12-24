@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/factory.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Built-in codec metadata registry (8 decoders, 3 encoders),
+/// `IWICPixelFormatInfo2` (18 slots), `IWICBitmapDecoderInfo` (26 slots),
+/// `IWICBitmapEncoderInfo` (24 slots), `IWICFormatConverterInfo` (13 slots),
+/// and `IEnumUnknown` (7 slots).
+namespace win32_wic_ext
+
+priv const DECODER_META_COUNT: u32 = 8u32
+priv const ENCODER_META_COUNT: u32 = 3u32
+
+priv struct CodecMeta {
+    pub clsid: port_bytes.Guid
+    pub container: port_bytes.Guid
+    pub is_decoder: bool
+    pub friendly_name: str
+    pub mime_types: str
+    pub extensions: str
+    pub supports_animation: bool
+    pub supports_chroma_key: bool
+    pub supports_lossless: bool
+    pub supports_multiframe: bool
+    pub format_group: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct CodecInfoRec {
+    pub is_decoder: bool
+    pub index: u32
+}
+
+priv struct EnumUnknownRec {
+    pub items: Vec<port_bytes.Guid>
+    pub idx: u64
+}
+
+priv fn codec_format_group(group: u32) -> Vec<port_bytes.Guid> {
+    match group {
+        0u32 => [
+            GUID_WICPIXELFORMAT1BPPINDEXED
+            GUID_WICPIXELFORMAT4BPPINDEXED
+            GUID_WICPIXELFORMAT8BPPINDEXED
+            GUID_WICPIXELFORMAT16BPPBGR555
+            GUID_WICPIXELFORMAT16BPPBGR565
+            GUID_WICPIXELFORMAT24BPPBGR
+            GUID_WICPIXELFORMAT32BPPBGR
+            GUID_WICPIXELFORMAT32BPPBGRA
+        ]
+        1u32 => [
+            GUID_WICPIXELFORMATBLACKWHITE
+            GUID_WICPIXELFORMAT2BPPGRAY
+            GUID_WICPIXELFORMAT4BPPGRAY
+            GUID_WICPIXELFORMAT8BPPGRAY
+            GUID_WICPIXELFORMAT16BPPGRAY
+            GUID_WICPIXELFORMAT1BPPINDEXED
+            GUID_WICPIXELFORMAT2BPPINDEXED
+            GUID_WICPIXELFORMAT4BPPINDEXED
+            GUID_WICPIXELFORMAT8BPPINDEXED
+            GUID_WICPIXELFORMAT24BPPBGR
+            GUID_WICPIXELFORMAT32BPPBGRA
+            GUID_WICPIXELFORMAT48BPPRGB
+            GUID_WICPIXELFORMAT64BPPRGBA
+        ]
+        2u32 => [GUID_WICPIXELFORMAT32BPPBGRA]
+        3u32 => [
+            GUID_WICPIXELFORMAT32BPPBGRA
+            GUID_WICPIXELFORMAT32BPPPBGRA
+            GUID_WICPIXELFORMAT32BPPRGBA
+            GUID_WICPIXELFORMAT32BPPBGR
+            GUID_WICPIXELFORMAT24BPPBGR
+            GUID_WICPIXELFORMAT16BPPBGR565
+            GUID_WICPIXELFORMAT8BPPGRAY
+            GUID_WICPIXELFORMAT64BPPRGBA
+            GUID_WICPIXELFORMAT128BPPRGBAFLOAT
+        ]
+        4u32 => [GUID_WICPIXELFORMAT24BPPBGR, GUID_WICPIXELFORMAT8BPPGRAY]
+        5u32 => [GUID_WICPIXELFORMAT8BPPINDEXED, GUID_WICPIXELFORMAT32BPPBGRA]
+        6u32 => [GUID_WICPIXELFORMAT24BPPBGR, GUID_WICPIXELFORMAT32BPPBGRA]
+        _ => Vec.new()
+    }
+}
+
+priv fn decoder_meta(idx: u32) -> Option<CodecMeta> {
+    match idx {
+        0u32 => .Some(CodecMeta {
+            clsid: CLSID_WICBMPDECODER, container: GUID_CONTAINERFORMATBMP, is_decoder: true,
+            friendly_name: "BMP Decoder", mime_types: "image/bmp", extensions: ".bmp,.dib,.rle",
+            supports_animation: false, supports_chroma_key: false, supports_lossless: true,
+            supports_multiframe: false, format_group: 0u32,
+        })
+        1u32 => .Some(CodecMeta {
+            clsid: CLSID_WICPNGDECODER, container: GUID_CONTAINERFORMATPNG, is_decoder: true,
+            friendly_name: "PNG Decoder", mime_types: "image/png", extensions: ".png",
+            supports_animation: false, supports_chroma_key: true, supports_lossless: true,
+            supports_multiframe: false, format_group: 1u32,
+        })
+        2u32 => .Some(CodecMeta {
+            clsid: CLSID_WICPNGDECODER2, container: GUID_CONTAINERFORMATPNG, is_decoder: true,
+            friendly_name: "PNG Decoder", mime_types: "image/png", extensions: ".png",
+            supports_animation: false, supports_chroma_key: true, supports_lossless: true,
+            supports_multiframe: false, format_group: 1u32,
+        })
+        3u32 => .Some(CodecMeta {
+            clsid: CLSID_WICICODECODER, container: GUID_CONTAINERFORMATICO, is_decoder: true,
+            friendly_name: "ICO Decoder", mime_types: "image/vnd.microsoft.icon,image/x-icon", extensions: ".ico,.icon",
+            supports_animation: false, supports_chroma_key: true, supports_lossless: true,
+            supports_multiframe: true, format_group: 2u32,
+        })
+        4u32 => .Some(CodecMeta {
+            clsid: CLSID_WICDDSDECODER, container: GUID_CONTAINERFORMATDDS, is_decoder: true,
+            friendly_name: "DDS Decoder", mime_types: "image/vnd.ms-dds", extensions: ".dds",
+            supports_animation: false, supports_chroma_key: false, supports_lossless: false,
+            supports_multiframe: true, format_group: 3u32,
+        })
+        5u32 => .Some(CodecMeta {
+            clsid: CLSID_WICJPEGDECODER, container: GUID_CONTAINERFORMATJPEG, is_decoder: true,
+            friendly_name: "JPEG Decoder", mime_types: "image/jpeg,image/jpe,image/jpg", extensions: ".jpeg,.jpe,.jpg,.jfif,.exif",
+            supports_animation: false, supports_chroma_key: false, supports_lossless: false,
+            supports_multiframe: false, format_group: 4u32,
+        })
+        6u32 => .Some(CodecMeta {
+            clsid: CLSID_WICGIFDECODER, container: GUID_CONTAINERFORMATGIF, is_decoder: true,
+            friendly_name: "GIF Decoder", mime_types: "image/gif", extensions: ".gif",
+            supports_animation: true, supports_chroma_key: true, supports_lossless: true,
+            supports_multiframe: true, format_group: 5u32,
+        })
+        7u32 => .Some(CodecMeta {
+            clsid: CLSID_WICTIFFDECODER, container: GUID_CONTAINERFORMATTIFF, is_decoder: true,
+            friendly_name: "TIFF Decoder", mime_types: "image/tiff,image/tif", extensions: ".tiff,.tif",
+            supports_animation: false, supports_chroma_key: false, supports_lossless: true,
+            supports_multiframe: true, format_group: 6u32,
+        })
+        _ => .None
+    }
+}
+
+priv fn encoder_meta(idx: u32) -> Option<CodecMeta> {
+    match idx {
+        0u32 => .Some(CodecMeta {
+            clsid: CLSID_WICBMPENCODER, container: GUID_CONTAINERFORMATBMP, is_decoder: false,
+            friendly_name: "BMP Encoder", mime_types: "image/bmp", extensions: ".bmp,.dib,.rle",
+            supports_animation: false, supports_chroma_key: false, supports_lossless: true,
+            supports_multiframe: false, format_group: 0u32,
+        })
+        1u32 => .Some(CodecMeta {
+            clsid: CLSID_WICPNGENCODER, container: GUID_CONTAINERFORMATPNG, is_decoder: false,
+            friendly_name: "PNG Encoder", mime_types: "image/png", extensions: ".png",
+            supports_animation: false, supports_chroma_key: true, supports_lossless: true,
+            supports_multiframe: false, format_group: 1u32,
+        })
+        2u32 => .Some(CodecMeta {
+            clsid: CLSID_WICJPEGENCODER, container: GUID_CONTAINERFORMATJPEG, is_decoder: false,
+            friendly_name: "JPEG Encoder", mime_types: "image/jpeg,image/jpe,image/jpg", extensions: ".jpeg,.jpe,.jpg,.jfif,.exif",
+            supports_animation: false, supports_chroma_key: false, supports_lossless: false,
+            supports_multiframe: false, format_group: 4u32,
+        })
+        _ => .None
+    }
+}
+
+priv fn decoder_clsid_for_container(container: port_bytes.Guid) -> Option<port_bytes.Guid> {
+    for i in 0u32..DECODER_META_COUNT {
+        if decoder_meta(i) is .Some(m) && m.container == container {
+            return .Some(m.clsid)
+        }
+    }
+    .None
+}
+
+priv fn encoder_clsid_for_container(container: port_bytes.Guid) -> Option<port_bytes.Guid> {
+    for i in 0u32..ENCODER_META_COUNT {
+        if encoder_meta(i) is .Some(m) && m.container == container {
+            return .Some(m.clsid)
+        }
+    }
+    .None
+}
+
+priv fn find_decoder_index_by_clsid(clsid: port_bytes.Guid) -> Option<u32> {
+    for i in 0u32..DECODER_META_COUNT {
+        if decoder_meta(i) is .Some(m) && m.clsid == clsid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_encoder_index_by_clsid(clsid: port_bytes.Guid) -> Option<u32> {
+    for i in 0u32..ENCODER_META_COUNT {
+        if encoder_meta(i) is .Some(m) && m.clsid == clsid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn codec_meta_for_rec(rec: CodecInfoRec) -> Option<CodecMeta> {
+    if rec.is_decoder { decoder_meta(rec.index) } else { encoder_meta(rec.index) }
+}
+
+// ---------------------------------------------------------------------------
+// IWICPixelFormatInfo2 (18 slots)
+// ---------------------------------------------------------------------------
+
+priv fn pfi_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    com_qi_3(mut s, this_va, riid_va, ppv, IID_IWICCOMPONENTINFO, IID_IWICPIXELFORMATINFO, IID_IWICPIXELFORMATINFO2)
+}
+
+priv fn pfi_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let _ = s.pfis.remove(id)
+    finish_destroy_com(mut s, id, this_va)
+    0u32
+}
+
+priv fn pfi_desc(s: WicExtState, this_va: u64) -> Option<PixelFormatDesc> {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return .None }
+    let .Some(idx) = s.pfis.lookup(id) else { return .None }
+    pixel_format_by_index(idx)
+}
+
+priv fn pfi_get_clsid(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_write_guid(p, d.guid)
+    S_OK
+}
+
+priv fn pfi_get_friendly_name(
+    s: WicExtState,
+    this_va: u64,
+    cch: u32,
+    buf: u64,
+    pcch: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    write_wic_string(d.friendly_name, cch, buf, pcch)
+}
+
+priv fn pfi_get_color_context(mut s: WicExtState, pp: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp == 0u64 { return E_INVALIDARG }
+    write_null_out(pp)
+    let .Some(cc) = new_wic_color_context(mut s) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp, cc)
+    S_OK
+}
+
+priv fn pfi_get_bpp(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(p, d.bpp)
+    S_OK
+}
+
+priv fn pfi_get_channel_count(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(p, d.channel_count)
+    S_OK
+}
+
+priv fn pfi_get_channel_mask(
+    s: WicExtState,
+    this_va: u64,
+    channel_idx: u32,
+    cb_buf: u32,
+    pb_buf: u64,
+    pcb_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || pcb_actual == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    let .Some(mask) = channel_mask_bytes(d.mask_kind, channel_idx) else { return E_INVALIDARG }
+    let len = mask.len().to_u32()
+    let _ = guest_wr_u32(pcb_actual, len)
+    if pb_buf == 0u64 || cb_buf == 0u32 { return S_OK }
+    if cb_buf < len { return WINCODEC_ERR_INSUFFICIENTBUFFER }
+    let _ = guest_write_bytes(pb_buf, mask.view_of())
+    S_OK
+}
+
+priv fn pfi_supports_transparency(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_i32(p, if d.supports_transparency { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn pfi_get_numeric_repr(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pfi_desc(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(p, d.numeric_repr)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWICBitmapDecoderInfo (26 slots) & IWICBitmapEncoderInfo (24 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ci_meta(s: WicExtState, this_va: u64) -> Option<CodecMeta> {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return .None }
+    let .Some(rec) = s.codec_infos.lookup(id) else { return .None }
+    codec_meta_for_rec(rec)
+}
+
+priv fn ci_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let leaf = if m.is_decoder { IID_IWICBITMAPDECODERINFO } else { IID_IWICBITMAPENCODERINFO }
+    com_qi_3(mut s, this_va, riid_va, ppv, IID_IWICCOMPONENTINFO, IID_IWICBITMAPCODECINFO, leaf)
+}
+
+priv fn ci_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let _ = s.codec_infos.remove(id)
+    finish_destroy_com(mut s, id, this_va)
+    0u32
+}
+
+priv fn ci_get_type(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(p, if m.is_decoder { WIC_DECODER } else { WIC_ENCODER })
+    S_OK
+}
+
+priv fn ci_get_clsid(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_write_guid(p, m.clsid)
+    S_OK
+}
+
+priv fn ci_get_friendly_name(s: WicExtState, this_va: u64, cch: u32, buf: u64, pcch: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    write_wic_string(m.friendly_name, cch, buf, pcch)
+}
+
+priv fn ci_get_container_format(s: WicExtState, this_va: u64, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let _ = guest_write_guid(p, m.container)
+    S_OK
+}
+
+priv fn ci_get_pixel_formats(
+    s: WicExtState,
+    this_va: u64,
+    c_formats: u32,
+    p_formats: u64,
+    pc_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || pc_actual == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let fmts = codec_format_group(m.format_group)
+    let _ = guest_wr_u32(pc_actual, fmts.len().to_u32())
+    if p_formats == 0u64 || c_formats == 0u32 { return S_OK }
+    let n = std.num.min(c_formats.to_u64(), fmts.len())
+    for i in 0u64..n {
+        let _ = guest_write_guid(p_formats + i * 16u64, fmts[i])
+    }
+    S_OK
+}
+
+priv fn ci_get_mime_types(s: WicExtState, this_va: u64, cch: u32, buf: u64, pcch: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    write_wic_string(m.mime_types, cch, buf, pcch)
+}
+
+priv fn ci_get_file_extensions(s: WicExtState, this_va: u64, cch: u32, buf: u64, pcch: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    write_wic_string(m.extensions, cch, buf, pcch)
+}
+
+priv fn ci_get_flag(s: WicExtState, this_va: u64, which: u32, p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || p == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let flag = match which {
+        0u32 => m.supports_animation
+        1u32 => m.supports_chroma_key
+        2u32 => m.supports_lossless
+        _ => m.supports_multiframe
+    }
+    let _ = guest_wr_i32(p, if flag { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn ci_matches_mime(
+    s: WicExtState,
+    this_va: u64,
+    wz_mime: u64,
+    pf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || wz_mime == 0u64 || pf == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let .Some(query) = guest_read_wstr(wz_mime) else { return E_INVALIDARG }
+    let parts = m.mime_types.split(",")
+    let matched = for part in parts {
+        if win32_rt_base.ascii_eq_ignore_case(part.trim(), query) {
+            break true
+        }
+    } else {
+        false
+    }
+    let _ = guest_wr_i32(pf, if matched { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn di_get_patterns(pc_patterns: u64, pcb_actual: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pc_patterns != 0u64 { let _ = guest_wr_u32(pc_patterns, 0u32) }
+    if pcb_actual != 0u64 { let _ = guest_wr_u32(pcb_actual, 0u32) }
+    S_OK
+}
+
+priv fn di_matches_pattern(
+    mut s: WicExtState,
+    this_va: u64,
+    p_stream: u64,
+    pf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if this_va == 0u64 || p_stream == 0u64 || pf == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_i32(pf, WIN32_FALSE)
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let target = m.container
+    if (try istream_seek(mut s, p_stream, 0i64, STREAM_SEEK_SET)) is .Err(HrErr { code }) {
+        return code
+    }
+    let header = try { istream_read_vec(mut s, p_stream, 16u32)? } catch { HrErr { code } => return code }
+    if detect_container_format(header.view_of()) == .Some(target) {
+        let _ = guest_wr_i32(pf, WIN32_TRUE)
+    }
+    S_OK
+}
+
+priv fn di_create_instance(
+    mut s: WicExtState,
+    this_va: u64,
+    pp_dec: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_dec)
+    if this_va == 0u64 || pp_dec == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    let .Some(dec) = new_wic_decoder(mut s, .Some(m.container)) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_dec, dec)
+    S_OK
+}
+
+priv fn ei_create_instance(
+    mut s: WicExtState,
+    this_va: u64,
+    pp_enc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_enc)
+    if this_va == 0u64 || pp_enc == 0u64 { return E_INVALIDARG }
+    let .Some(m) = ci_meta(s, this_va) else { return E_INVALIDARG }
+    match try new_wic_encoder(mut s, m.container) {
+        .Ok(enc) => {
+            let _ = guest_wr_u64(pp_enc, enc)
+            S_OK
+        }
+        .Err(HrErr { code }) => code
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWICFormatConverterInfo (13 slots)
+// ---------------------------------------------------------------------------
+
+priv fn fci_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    com_qi_2(mut s, this_va, riid_va, ppv, IID_IWICCOMPONENTINFO, IID_IWICFORMATCONVERTERINFO)
+}
+
+priv fn fci_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let _ = s.conv_infos.remove(id)
+    finish_destroy_com(mut s, id, this_va)
+    0u32
+}
+
+priv fn fci_get_pixel_formats(
+    c_formats: u32,
+    p_formats: u64,
+    pc_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pc_actual == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u32(pc_actual, PIXEL_FORMAT_COUNT)
+    if p_formats == 0u64 || c_formats == 0u32 { return S_OK }
+    let n = std.num.min(c_formats, PIXEL_FORMAT_COUNT)
+    for i in 0u32..n {
+        if pixel_format_by_index(i) is .Some(d) {
+            let _ = guest_write_guid(p_formats + i.to_u64() * 16u64, d.guid)
+        }
+    }
+    S_OK
+}
+
+priv fn fci_create_instance(mut s: WicExtState, pp: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp)
+    if pp == 0u64 { return E_INVALIDARG }
+    let .Some(conv) = new_wic_format_converter(mut s) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp, conv)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Component info lookup & IEnumUnknown (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_component_info_by_clsid(
+    mut s: WicExtState,
+    clsid: port_bytes.Guid,
+    pp_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_info)
+    if pp_info == 0u64 { return E_INVALIDARG }
+    if pixel_format_index(clsid) is .Some(idx) {
+        let .Some((id, va)) = alloc_com_single(mut s, VB_PFI, VT_PFI, 18u32) else { return E_OUTOFMEMORY }
+        s.pfis.insert(id, idx)
+        let _ = guest_wr_u64(pp_info, va)
+        return S_OK
+    }
+    if find_decoder_index_by_clsid(clsid) is .Some(idx) {
+        let .Some((id, va)) = alloc_com_single(mut s, VB_DECODER_INFO, VT_DECODER_INFO, 26u32) else { return E_OUTOFMEMORY }
+        s.codec_infos.insert(id, CodecInfoRec { is_decoder: true, index: idx })
+        let _ = guest_wr_u64(pp_info, va)
+        return S_OK
+    }
+    if find_encoder_index_by_clsid(clsid) is .Some(idx) {
+        let .Some((id, va)) = alloc_com_single(mut s, VB_ENCODER_INFO, VT_ENCODER_INFO, 24u32) else { return E_OUTOFMEMORY }
+        s.codec_infos.insert(id, CodecInfoRec { is_decoder: false, index: idx })
+        let _ = guest_wr_u64(pp_info, va)
+        return S_OK
+    }
+    if clsid == CLSID_WICDEFAULTFORMATCONVERTER {
+        let .Some((id, va)) = alloc_com_single(mut s, VB_CONVERTER_INFO, VT_CONVERTER_INFO, 13u32) else { return E_OUTOFMEMORY }
+        s.conv_infos.insert(id, 0u8)
+        let _ = guest_wr_u64(pp_info, va)
+        return S_OK
+    }
+    WINCODEC_ERR_COMPONENTNOTFOUND
+}
+
+priv fn eu_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    com_qi_1(mut s, this_va, riid_va, ppv, IID_IENUMUNKNOWN)
+}
+
+priv fn eu_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let _ = s.enum_unknowns.remove(id)
+    finish_destroy_com(mut s, id, this_va)
+    0u32
+}
+
+priv fn eu_next(
+    mut s: WicExtState,
+    this_va: u64,
+    celt: u32,
+    rgelt: u64,
+    pcelt_fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || (celt > 0u32 && rgelt == 0u64) { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_unknowns.remove(id) else { return E_INVALIDARG }
+    let fetched = 0u32
+    while fetched < celt && rec.idx < rec.items.len() {
+        let g = rec.items[rec.idx]
+        rec.idx += 1u64
+        let slot_va = rgelt + fetched.to_u64() * 8u64
+        if create_component_info_by_clsid(mut s, g, slot_va) >= 0i32 {
+            if (guest_rd_u64(slot_va) ?? 0u64) != 0u64 {
+                fetched += 1u32
+            }
+        }
+    }
+    s.enum_unknowns.insert(id, move rec)
+    if pcelt_fetched != 0u64 {
+        let _ = guest_wr_u32(pcelt_fetched, fetched)
+    }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+priv fn eu_skip(mut s: WicExtState, this_va: u64, celt: u32) -> i32 {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_unknowns.remove(id) else { return E_INVALIDARG }
+    let rem = if rec.idx < rec.items.len() { rec.items.len() - rec.idx } else { 0u64 }
+    let hr = if celt.to_u64() <= rem {
+        rec.idx += celt.to_u64()
+        S_OK
+    } else {
+        rec.idx = rec.items.len()
+        S_FALSE
+    }
+    s.enum_unknowns.insert(id, move rec)
+    hr
+}
+
+priv fn eu_reset(mut s: WicExtState, this_va: u64) -> i32 {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.enum_unknowns.remove(id) else { return E_INVALIDARG }
+    rec.idx = 0u64
+    s.enum_unknowns.insert(id, move rec)
+    S_OK
+}
+
+priv fn eu_clone(mut s: WicExtState, this_va: u64, pp: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp)
+    if this_va == 0u64 || pp == 0u64 { return E_INVALIDARG }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let items: Vec<port_bytes.Guid> = Vec.new()
+    let idx = 0u64
+    if s.enum_unknowns.get_view(id) is .Some(r) {
+        idx = r.idx
+        for i in 0u64..r.items.len() {
+            items.push(r.items[i])
+        }
+    } else {
+        return E_INVALIDARG
+    }
+    let .Some((nid, nva)) = alloc_com_single(mut s, VB_ENUM_UNKNOWN, VT_ENUM_UNKNOWN, 7u32) else { return E_OUTOFMEMORY }
+    s.enum_unknowns.insert(nid, EnumUnknownRec { items: move items, idx })
+    let _ = guest_wr_u64(pp, nva)
+    S_OK
+}
+
+priv fn new_component_enumerator(
+    mut s: WicExtState,
+    component_types: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let items: Vec<port_bytes.Guid> = Vec.new()
+    if (component_types & WIC_DECODER) != 0u32 {
+        for i in 0u32..DECODER_META_COUNT {
+            if decoder_meta(i) is .Some(m) { items.push(m.clsid) }
+        }
+    }
+    if (component_types & WIC_ENCODER) != 0u32 {
+        for i in 0u32..ENCODER_META_COUNT {
+            if encoder_meta(i) is .Some(m) { items.push(m.clsid) }
+        }
+    }
+    if (component_types & WIC_PIXEL_FORMAT_CONVERTER) != 0u32 {
+        items.push(CLSID_WICDEFAULTFORMATCONVERTER)
+    }
+    if (component_types & WIC_PIXEL_FORMAT) != 0u32 {
+        for i in 0u32..PIXEL_FORMAT_COUNT {
+            if pixel_format_by_index(i) is .Some(d) { items.push(d.guid) }
+        }
+    }
+    let .Some((id, va)) = alloc_com_single(mut s, VB_ENUM_UNKNOWN, VT_ENUM_UNKNOWN, 7u32) else { return .None }
+    s.enum_unknowns.insert(id, EnumUnknownRec { items: move items, idx: 0u64 })
+    .Some(va)
+}
+
+priv fn write_u32_out(p: u64, v: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u32(p, v)
+    S_OK
+}
+
+priv fn write_guid_out(p: u64, g: port_bytes.Guid) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p == 0u64 { return E_INVALIDARG }
+    let _ = guest_write_guid(p, g)
+    S_OK
+}

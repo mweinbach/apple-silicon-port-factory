@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/abi.rs and
+// crates/win32-rt/src/misc/windowscodecs.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// WIC ABI constants, HRESULT codes, IID/CLSID/container/metadata/pixel-format
+/// GUIDs, pixel-format descriptors, ABI value structs, and metadata mapping
+/// tables for `win32_wic_ext`.
+namespace win32_wic_ext
+
+/// Maximum decoded/staging image buffer size (256 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+/// Maximum input stream size (256 MiB).
+pub const MAX_STREAM_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+/// Maximum supported image dimension (pixels per axis).
+pub const MAX_IMAGE_DIM: u32 = 32768u32
+/// Maximum UTF-16 code units read from a guest path/name string.
+pub const MAX_WSTR_UNITS: u64 = 65536u64
+
+// Standard COM HRESULTs and Win32 codes.
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const FILE_MAP_WRITE: u32 = 0x2u32
+pub const FILE_MAP_READ: u32 = 0x4u32
+
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFCFFFFi32 // 0x8003_0001
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFCFFFBi32 // 0x8003_0005
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFCFF90i32 // 0x8003_0070
+pub const WINCODEC_ERR_WRONGSTATE: i32 = -0x7767D0FCi32 // 0x8898_2F04
+pub const WINCODEC_ERR_VALUEOUTOFRANGE: i32 = -0x7767D0FBi32 // 0x8898_2F05
+pub const WINCODEC_ERR_UNKNOWNIMAGEFORMAT: i32 = -0x7767D0F9i32 // 0x8898_2F07
+pub const WINCODEC_ERR_UNSUPPORTEDVERSION: i32 = -0x7767D0F5i32 // 0x8898_2F0B
+pub const WINCODEC_ERR_NOTINITIALIZED: i32 = -0x7767D0F4i32 // 0x8898_2F0C
+pub const WINCODEC_ERR_ALREADYLOCKED: i32 = -0x7767D0F3i32 // 0x8898_2F0D
+pub const WINCODEC_ERR_PROPERTYNOTFOUND: i32 = -0x7767D0C0i32 // 0x8898_2F40
+pub const WINCODEC_ERR_PROPERTYNOTSUPPORTED: i32 = -0x7767D0BFi32 // 0x8898_2F41
+pub const WINCODEC_ERR_PROPERTYSIZE: i32 = -0x7767D0BEi32 // 0x8898_2F42
+pub const WINCODEC_ERR_CODECPRESENT: i32 = -0x7767D0BDi32 // 0x8898_2F43
+pub const WINCODEC_ERR_CODECNOTHUMBNAIL: i32 = -0x7767D0BCi32 // 0x8898_2F44
+pub const WINCODEC_ERR_PALETTEUNAVAILABLE: i32 = -0x7767D0BBi32 // 0x8898_2F45
+pub const WINCODEC_ERR_CODECTOOMANYSCANLINES: i32 = -0x7767D0BAi32 // 0x8898_2F46
+pub const WINCODEC_ERR_INTERNALERROR: i32 = -0x7767D0B8i32 // 0x8898_2F48
+pub const WINCODEC_ERR_SOURCERECTDOESNOTMATCHDIMENSIONS: i32 = -0x7767D0B7i32 // 0x8898_2F49
+pub const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = -0x7767D0B0i32 // 0x8898_2F50
+pub const WINCODEC_ERR_IMAGESIZEOUTOFRANGE: i32 = -0x7767D0AFi32 // 0x8898_2F51
+pub const WINCODEC_ERR_TOOMUCHMETADATA: i32 = -0x7767D0AEi32 // 0x8898_2F52
+pub const WINCODEC_ERR_BADIMAGE: i32 = -0x7767D0A0i32 // 0x8898_2F60
+pub const WINCODEC_ERR_BADHEADER: i32 = -0x7767D09Fi32 // 0x8898_2F61
+pub const WINCODEC_ERR_FRAMEMISSING: i32 = -0x7767D09Ei32 // 0x8898_2F62
+pub const WINCODEC_ERR_BADMETADATAHEADER: i32 = -0x7767D09Di32 // 0x8898_2F63
+pub const WINCODEC_ERR_BADSTREAMDATA: i32 = -0x7767D090i32 // 0x8898_2F70
+pub const WINCODEC_ERR_STREAMWRITE: i32 = -0x7767D08Fi32 // 0x8898_2F71
+pub const WINCODEC_ERR_STREAMREAD: i32 = -0x7767D08Ei32 // 0x8898_2F72
+pub const WINCODEC_ERR_STREAMNOTAVAILABLE: i32 = -0x7767D08Di32 // 0x8898_2F73
+pub const WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT: i32 = -0x7767D080i32 // 0x8898_2F80
+pub const WINCODEC_ERR_UNSUPPORTEDOPERATION: i32 = -0x7767D07Fi32 // 0x8898_2F81
+pub const WINCODEC_ERR_INVALIDREGISTRATION: i32 = -0x7767D076i32 // 0x8898_2F8A
+pub const WINCODEC_ERR_COMPONENTINITIALIZEFAILURE: i32 = -0x7767D075i32 // 0x8898_2F8B
+pub const WINCODEC_ERR_INSUFFICIENTBUFFER: i32 = -0x7767D074i32 // 0x8898_2F8C
+pub const WINCODEC_ERR_DUPLICATEMETADATAPRESENT: i32 = -0x7767D073i32 // 0x8898_2F8D
+pub const WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE: i32 = -0x7767D072i32 // 0x8898_2F8E
+pub const WINCODEC_ERR_UNEXPECTEDSIZE: i32 = -0x7767D071i32 // 0x8898_2F8F
+pub const WINCODEC_ERR_INVALIDQUERYREQUEST: i32 = -0x7767D070i32 // 0x8898_2F90
+pub const WINCODEC_ERR_UNEXPECTEDMETADATATYPE: i32 = -0x7767D06Fi32 // 0x8898_2F91
+pub const WINCODEC_ERR_REQUESTONLYVALIDATMETADATAROOT: i32 = -0x7767D06Ei32 // 0x8898_2F92
+pub const WINCODEC_ERR_INVALIDQUERYCHARACTER: i32 = -0x7767D06Di32 // 0x8898_2F93
+pub const WINCODEC_ERR_WIN32ERROR: i32 = -0x7767D06Ci32 // 0x8898_2F94
+pub const WINCODEC_ERR_INVALIDPROGRESSIVELEVEL: i32 = -0x7767D06Bi32 // 0x8898_2F95
+pub const WINCODEC_ERR_INVALIDJPEGSCANINDEX: i32 = -0x7767D06Ai32 // 0x8898_2F96
+
+priv fn mk_guid(
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8,
+) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid.nil()
+
+pub const IID_IUNKNOWN: port_bytes.Guid = mk_guid(0x00000000u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_ICLASSFACTORY: port_bytes.Guid = mk_guid(0x00000001u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_ISEQUENTIALSTREAM: port_bytes.Guid = mk_guid(0x0C733A30u32, 0x2A1Cu16, 0x11CEu16, 0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8)
+pub const IID_ISTREAM: port_bytes.Guid = mk_guid(0x0000000Cu32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const CLSID_WICIMAGINGFACTORY: port_bytes.Guid = mk_guid(0xCACAF262u32, 0x9370u16, 0x4615u16, 0xA1u8, 0x3Bu8, 0x9Fu8, 0x55u8, 0x39u8, 0xDAu8, 0x4Cu8, 0x0Au8)
+pub const CLSID_WICIMAGINGFACTORY2: port_bytes.Guid = mk_guid(0x317D06E8u32, 0x5F24u16, 0x433Du16, 0xBDu8, 0xF7u8, 0x79u8, 0xCEu8, 0x68u8, 0xD8u8, 0xABu8, 0xC2u8)
+pub const IID_IWICIMAGINGFACTORY: port_bytes.Guid = mk_guid(0xEC5EC8A9u32, 0xC395u16, 0x4314u16, 0x9Cu8, 0x77u8, 0x54u8, 0xD7u8, 0xA9u8, 0x35u8, 0xFFu8, 0x70u8)
+pub const IID_IWICIMAGINGFACTORY2: port_bytes.Guid = mk_guid(0x7B816B45u32, 0x1996u16, 0x4476u16, 0xB1u8, 0x32u8, 0xDEu8, 0x9Eu8, 0x24u8, 0x7Cu8, 0x8Au8, 0xF0u8)
+
+pub const IID_IENUMUNKNOWN: port_bytes.Guid = mk_guid(0x00000100u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IENUMSTRING: port_bytes.Guid = mk_guid(0x00000101u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+pub const IID_IPROPERTYBAG2: port_bytes.Guid = mk_guid(0x22F55882u32, 0x280Bu16, 0x11D0u16, 0xA8u8, 0xA9u8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Cu8, 0x20u8, 0x04u8)
+pub const IID_IWICCOLORCONTEXT: port_bytes.Guid = mk_guid(0x3C613A02u32, 0x34B2u16, 0x44EAu16, 0x9Au8, 0x7Cu8, 0x45u8, 0xAEu8, 0xA9u8, 0xC6u8, 0xFDu8, 0x6Du8)
+pub const IID_IWICBITMAPSOURCE: port_bytes.Guid = mk_guid(0x00000120u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICBITMAPLOCK: port_bytes.Guid = mk_guid(0x00000123u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICBITMAPFLIPROTATOR: port_bytes.Guid = mk_guid(0x5009834Fu32, 0x2D6Au16, 0x41CEu16, 0x9Eu8, 0x1Bu8, 0x17u8, 0xC5u8, 0xAFu8, 0xF7u8, 0xA7u8, 0x82u8)
+pub const IID_IWICBITMAP: port_bytes.Guid = mk_guid(0x00000121u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICPALETTE: port_bytes.Guid = mk_guid(0x00000040u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICCOMPONENTINFO: port_bytes.Guid = mk_guid(0x23BC3F0Au32, 0x698Bu16, 0x4357u16, 0x88u8, 0x6Bu8, 0xF2u8, 0x4Du8, 0x50u8, 0x67u8, 0x13u8, 0x34u8)
+pub const IID_IWICMETADATAQUERYREADER: port_bytes.Guid = mk_guid(0x30989668u32, 0xE1C9u16, 0x4597u16, 0xB3u8, 0x95u8, 0x45u8, 0x8Eu8, 0xEDu8, 0xB8u8, 0x08u8, 0xDFu8)
+pub const IID_IWICMETADATAQUERYWRITER: port_bytes.Guid = mk_guid(0xA721791Au32, 0x0DEFu16, 0x4D06u16, 0xBDu8, 0x91u8, 0x21u8, 0x18u8, 0xBFu8, 0x1Du8, 0xB1u8, 0x0Bu8)
+pub const IID_IWICBITMAPFRAMEDECODE: port_bytes.Guid = mk_guid(0x3B16811Bu32, 0x6A43u16, 0x4EC9u16, 0xA8u8, 0x13u8, 0x3Du8, 0x93u8, 0x0Cu8, 0x13u8, 0xB9u8, 0x40u8)
+pub const IID_IWICPIXELFORMATINFO: port_bytes.Guid = mk_guid(0xE8EDA601u32, 0x3D48u16, 0x431Au16, 0xABu8, 0x44u8, 0x69u8, 0x05u8, 0x9Bu8, 0xE8u8, 0x8Bu8, 0xBEu8)
+pub const IID_IWICPIXELFORMATINFO2: port_bytes.Guid = mk_guid(0xA9DB33A2u32, 0xAF5Fu16, 0x43C7u16, 0xB6u8, 0x79u8, 0x74u8, 0xF5u8, 0x98u8, 0x4Bu8, 0x5Au8, 0xA4u8)
+pub const IID_IWICBITMAPCODECINFO: port_bytes.Guid = mk_guid(0xE87A44C4u32, 0xB76Eu16, 0x4C47u16, 0x8Bu8, 0x09u8, 0x29u8, 0x8Eu8, 0xB1u8, 0x2Au8, 0x27u8, 0x14u8)
+pub const IID_IWICBITMAPDECODERINFO: port_bytes.Guid = mk_guid(0xD8CD007Fu32, 0xD08Fu16, 0x4191u16, 0x9Bu8, 0xFCu8, 0x23u8, 0x6Eu8, 0xA7u8, 0xF0u8, 0xE4u8, 0xB5u8)
+pub const IID_IWICBITMAPDECODER: port_bytes.Guid = mk_guid(0x9EDDE9E7u32, 0x8DEEu16, 0x47EAu16, 0x99u8, 0xDFu8, 0xE6u8, 0xFAu8, 0xF2u8, 0xEDu8, 0x44u8, 0xBFu8)
+pub const IID_IWICBITMAPFRAMEENCODE: port_bytes.Guid = mk_guid(0x00000105u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICBITMAPENCODERINFO: port_bytes.Guid = mk_guid(0x94C9B4EEu32, 0xA09Fu16, 0x4F92u16, 0x8Au8, 0x1Eu8, 0x4Au8, 0x9Bu8, 0xCEu8, 0x7Eu8, 0x76u8, 0xFBu8)
+pub const IID_IWICBITMAPENCODER: port_bytes.Guid = mk_guid(0x00000103u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICFORMATCONVERTER: port_bytes.Guid = mk_guid(0x00000301u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICFORMATCONVERTERINFO: port_bytes.Guid = mk_guid(0x9F34FB65u32, 0x13F4u16, 0x4F15u16, 0xBCu8, 0x57u8, 0x37u8, 0x26u8, 0xB5u8, 0xE5u8, 0x3Du8, 0x9Fu8)
+pub const IID_IWICSTREAM: port_bytes.Guid = mk_guid(0x135FF860u32, 0x22B7u16, 0x4DDFu16, 0xB0u8, 0xF6u8, 0x21u8, 0x8Fu8, 0x4Fu8, 0x29u8, 0x9Au8, 0x43u8)
+pub const IID_IWICBITMAPSCALER: port_bytes.Guid = mk_guid(0x00000302u32, 0xA8F2u16, 0x4877u16, 0xBAu8, 0x0Au8, 0xFDu8, 0x2Bu8, 0x66u8, 0x45u8, 0xFBu8, 0x94u8)
+pub const IID_IWICBITMAPCLIPPER: port_bytes.Guid = mk_guid(0xE4FBCF03u32, 0x223Du16, 0x4E81u16, 0x93u8, 0x33u8, 0xD6u8, 0x35u8, 0x55u8, 0x6Du8, 0xD1u8, 0xB5u8)
+pub const IID_IWICCOLORTRANSFORM: port_bytes.Guid = mk_guid(0xB66F034Fu32, 0xD0E2u16, 0x40ABu16, 0xB4u8, 0x36u8, 0x6Du8, 0xE3u8, 0x9Eu8, 0x32u8, 0x1Au8, 0x94u8)
+pub const IID_IWICFASTMETADATAENCODER: port_bytes.Guid = mk_guid(0xB84E2C09u32, 0x78C9u16, 0x4AC4u16, 0x8Bu8, 0xD3u8, 0x52u8, 0x4Au8, 0xE1u8, 0x66u8, 0x3Au8, 0x2Fu8)
+pub const IID_IWICIMAGEENCODER: port_bytes.Guid = mk_guid(0x04C75BF8u32, 0x3CE1u16, 0x473Bu16, 0xACu8, 0xC5u8, 0x3Cu8, 0xC4u8, 0xF5u8, 0xE9u8, 0x49u8, 0x99u8)
+pub const IID_IWICCOMPONENTFACTORY: port_bytes.Guid = mk_guid(0x412D0C3Au32, 0x9650u16, 0x44FAu16, 0xAFu8, 0x5Bu8, 0xDDu8, 0x2Au8, 0x06u8, 0xC8u8, 0xE8u8, 0xFBu8)
+pub const IID_IWICDDSDECODER: port_bytes.Guid = mk_guid(0x409CD537u32, 0x8532u16, 0x40CBu16, 0x97u8, 0x74u8, 0xE2u8, 0xFEu8, 0xB2u8, 0xDFu8, 0x4Eu8, 0x9Cu8)
+pub const IID_IWICDDSENCODER: port_bytes.Guid = mk_guid(0x5CACDB4Cu32, 0x407Eu16, 0x41B3u16, 0xB9u8, 0x36u8, 0xD0u8, 0xF0u8, 0x10u8, 0xCDu8, 0x67u8, 0x32u8)
+pub const IID_IWICDDSFRAMEDECODE: port_bytes.Guid = mk_guid(0x3D4C0C61u32, 0x18A4u16, 0x41E4u16, 0xBDu8, 0x80u8, 0x48u8, 0x1Au8, 0x4Fu8, 0xC9u8, 0xF4u8, 0x64u8)
+pub const CLSID_WICBMPDECODER: port_bytes.Guid = mk_guid(0x6B462062u32, 0x7CBFu16, 0x400Du16, 0x9Fu8, 0xDBu8, 0x81u8, 0x3Du8, 0xD1u8, 0x0Fu8, 0x27u8, 0x78u8)
+pub const CLSID_WICPNGDECODER: port_bytes.Guid = mk_guid(0x389EA17Bu32, 0x5078u16, 0x4CDEu16, 0xB6u8, 0xEFu8, 0x25u8, 0xC1u8, 0x51u8, 0x75u8, 0xC7u8, 0x51u8)
+pub const CLSID_WICPNGDECODER2: port_bytes.Guid = mk_guid(0xE018945Bu32, 0xAA86u16, 0x4008u16, 0x9Bu8, 0xD4u8, 0x67u8, 0x77u8, 0xA1u8, 0xE4u8, 0x0Cu8, 0x11u8)
+pub const CLSID_WICICODECODER: port_bytes.Guid = mk_guid(0xC61BFCDFu32, 0x2E0Fu16, 0x4AADu16, 0xA8u8, 0xD7u8, 0xE0u8, 0x6Bu8, 0xAFu8, 0xEBu8, 0xCDu8, 0xFEu8)
+pub const CLSID_WICJPEGDECODER: port_bytes.Guid = mk_guid(0x9456A480u32, 0xE88Bu16, 0x43EAu16, 0x9Eu8, 0x73u8, 0x0Bu8, 0x2Du8, 0x9Bu8, 0x71u8, 0xB1u8, 0xCAu8)
+pub const CLSID_WICGIFDECODER: port_bytes.Guid = mk_guid(0x381DDA3Cu32, 0x9CE9u16, 0x4834u16, 0xA2u8, 0x3Eu8, 0x1Fu8, 0x98u8, 0xF8u8, 0xFCu8, 0x52u8, 0xBEu8)
+pub const CLSID_WICTIFFDECODER: port_bytes.Guid = mk_guid(0xB54E85D9u32, 0xFE23u16, 0x499Fu16, 0x8Bu8, 0x88u8, 0x6Au8, 0xCEu8, 0xA7u8, 0x13u8, 0x75u8, 0x2Bu8)
+pub const CLSID_WICWMPDECODER: port_bytes.Guid = mk_guid(0xA26CEC36u32, 0x234Cu16, 0x4950u16, 0xAEu8, 0x16u8, 0xE3u8, 0x4Au8, 0xACu8, 0xE7u8, 0x1Du8, 0x0Du8)
+pub const CLSID_WICDDSDECODER: port_bytes.Guid = mk_guid(0x9053699Fu32, 0xA341u16, 0x429Du16, 0x9Eu8, 0x90u8, 0xEEu8, 0x43u8, 0x7Cu8, 0xF8u8, 0x0Cu8, 0x73u8)
+pub const CLSID_WICBMPENCODER: port_bytes.Guid = mk_guid(0x69BE8BB4u32, 0xD66Du16, 0x47C8u16, 0x86u8, 0x5Au8, 0xEDu8, 0x15u8, 0x89u8, 0x43u8, 0x37u8, 0x82u8)
+pub const CLSID_WICPNGENCODER: port_bytes.Guid = mk_guid(0x27949969u32, 0x876Au16, 0x41D7u16, 0x94u8, 0x47u8, 0x56u8, 0x8Fu8, 0x6Au8, 0x35u8, 0xA4u8, 0xDCu8)
+pub const CLSID_WICJPEGENCODER: port_bytes.Guid = mk_guid(0x1A34F5C1u32, 0x4A5Au16, 0x46DCu16, 0xB6u8, 0x44u8, 0x1Fu8, 0x45u8, 0x67u8, 0xE7u8, 0xA6u8, 0x76u8)
+pub const CLSID_WICGIFENCODER: port_bytes.Guid = mk_guid(0x114F5598u32, 0x0B22u16, 0x40A0u16, 0x86u8, 0xA1u8, 0xC8u8, 0x3Eu8, 0xA4u8, 0x95u8, 0xADu8, 0xBDu8)
+pub const CLSID_WICTIFFENCODER: port_bytes.Guid = mk_guid(0x0131BE10u32, 0x2001u16, 0x4C5Fu16, 0xA9u8, 0xB0u8, 0xCCu8, 0x88u8, 0xFAu8, 0xB6u8, 0x4Cu8, 0xE8u8)
+pub const CLSID_WICDDSENCODER: port_bytes.Guid = mk_guid(0xA61DDE94u32, 0x66CEu16, 0x4AC1u16, 0x88u8, 0x1Bu8, 0x71u8, 0x68u8, 0x05u8, 0x88u8, 0x89u8, 0x5Eu8)
+pub const CLSID_WICDEFAULTFORMATCONVERTER: port_bytes.Guid = mk_guid(0x1A3F11DCu32, 0xB514u16, 0x4B17u16, 0x8Cu8, 0x5Fu8, 0x21u8, 0x54u8, 0x51u8, 0x38u8, 0x52u8, 0xF1u8)
+pub const GUID_CONTAINERFORMATBMP: port_bytes.Guid = mk_guid(0x0AF1D87Eu32, 0xFCFEu16, 0x4188u16, 0xBDu8, 0xEBu8, 0xA7u8, 0x90u8, 0x64u8, 0x71u8, 0xCBu8, 0xE3u8)
+pub const GUID_CONTAINERFORMATPNG: port_bytes.Guid = mk_guid(0x1B7CFAF4u32, 0x713Fu16, 0x473Cu16, 0xBBu8, 0xCDu8, 0x61u8, 0x37u8, 0x42u8, 0x5Fu8, 0xAEu8, 0xAFu8)
+pub const GUID_CONTAINERFORMATICO: port_bytes.Guid = mk_guid(0xA3A860C4u32, 0x338Fu16, 0x4C17u16, 0x91u8, 0x9Au8, 0xFBu8, 0xA4u8, 0xB5u8, 0x62u8, 0x8Fu8, 0x21u8)
+pub const GUID_CONTAINERFORMATJPEG: port_bytes.Guid = mk_guid(0x19E4A5AAu32, 0x5662u16, 0x4FC5u16, 0xA0u8, 0xC0u8, 0x17u8, 0x58u8, 0x02u8, 0x8Eu8, 0x10u8, 0x57u8)
+pub const GUID_CONTAINERFORMATTIFF: port_bytes.Guid = mk_guid(0x163BCC30u32, 0xE2E9u16, 0x4F0Bu16, 0x96u8, 0x1Du8, 0xA3u8, 0xE9u8, 0xFDu8, 0xB7u8, 0x88u8, 0xA3u8)
+pub const GUID_CONTAINERFORMATGIF: port_bytes.Guid = mk_guid(0x1F8A5601u32, 0x7D4Du16, 0x4CBDu16, 0x9Cu8, 0x82u8, 0x1Bu8, 0xC8u8, 0xD4u8, 0xEEu8, 0xB9u8, 0xA5u8)
+pub const GUID_CONTAINERFORMATWMP: port_bytes.Guid = mk_guid(0x57A37CAAu32, 0x367Au16, 0x4540u16, 0x91u8, 0x6Bu8, 0xF1u8, 0x83u8, 0xC5u8, 0x09u8, 0x3Au8, 0x4Bu8)
+pub const GUID_CONTAINERFORMATDDS: port_bytes.Guid = mk_guid(0x9967CB95u32, 0x2E85u16, 0x4AC8u16, 0x8Cu8, 0xA2u8, 0x83u8, 0xD7u8, 0xCCu8, 0xD4u8, 0x25u8, 0xC9u8)
+pub const GUID_VENDORMICROSOFT: port_bytes.Guid = mk_guid(0xF0E749CAu32, 0xEDEFu16, 0x4589u16, 0xA7u8, 0x3Au8, 0xEEu8, 0x0Eu8, 0x62u8, 0x6Au8, 0x2Au8, 0x2Bu8)
+pub const GUID_VENDORMICROSOFTBUILTIN: port_bytes.Guid = mk_guid(0x257A30FDu32, 0x06B6u16, 0x462Bu16, 0xAEu8, 0xA4u8, 0x63u8, 0xF7u8, 0x0Bu8, 0x86u8, 0xE5u8, 0x33u8)
+pub const GUID_METADATAFORMATUNKNOWN: port_bytes.Guid = mk_guid(0xA45E592Fu32, 0x9078u16, 0x4A7Cu16, 0xADu8, 0xB5u8, 0x4Eu8, 0xDCu8, 0x4Fu8, 0xD6u8, 0x1Bu8, 0x1Fu8)
+pub const GUID_METADATAFORMATIFD: port_bytes.Guid = mk_guid(0x537396C6u32, 0x2D8Au16, 0x4BB6u16, 0x9Bu8, 0xF8u8, 0x2Fu8, 0x0Au8, 0x8Eu8, 0x2Au8, 0x3Au8, 0xDFu8)
+pub const GUID_METADATAFORMATSUBIFD: port_bytes.Guid = mk_guid(0x58A2E128u32, 0x2DB9u16, 0x4E57u16, 0xBBu8, 0x14u8, 0x51u8, 0x77u8, 0x89u8, 0x1Eu8, 0xD3u8, 0x31u8)
+pub const GUID_METADATAFORMATEXIF: port_bytes.Guid = mk_guid(0x1C3C4F9Du32, 0xB84Au16, 0x467Du16, 0x94u8, 0x93u8, 0x36u8, 0xCFu8, 0xBDu8, 0x59u8, 0xEAu8, 0x57u8)
+pub const GUID_METADATAFORMATGPS: port_bytes.Guid = mk_guid(0x7134AB8Au32, 0x9351u16, 0x44ADu16, 0xAFu8, 0x62u8, 0x44u8, 0x8Du8, 0xB6u8, 0xB5u8, 0x02u8, 0xECu8)
+pub const GUID_METADATAFORMATINTEROP: port_bytes.Guid = mk_guid(0xED686F8Eu32, 0x681Fu16, 0x4C8Bu16, 0xBDu8, 0x41u8, 0xA8u8, 0xADu8, 0xDBu8, 0xF6u8, 0xB3u8, 0xFCu8)
+pub const GUID_METADATAFORMATAPP0: port_bytes.Guid = mk_guid(0x79007028u32, 0x268Du16, 0x45D6u16, 0xA3u8, 0xC2u8, 0x35u8, 0x4Eu8, 0x6Au8, 0x50u8, 0x4Bu8, 0xC9u8)
+pub const GUID_METADATAFORMATAPP1: port_bytes.Guid = mk_guid(0x8FD3DFC3u32, 0xF951u16, 0x492Bu16, 0x81u8, 0x7Fu8, 0x69u8, 0xC2u8, 0xE6u8, 0xD9u8, 0xA5u8, 0xB0u8)
+pub const GUID_METADATAFORMATAPP13: port_bytes.Guid = mk_guid(0x326556A2u32, 0xF502u16, 0x4354u16, 0x9Cu8, 0xC0u8, 0x8Eu8, 0x3Fu8, 0x48u8, 0xEAu8, 0xF6u8, 0xB5u8)
+pub const GUID_METADATAFORMATIPTC: port_bytes.Guid = mk_guid(0x4FAB0914u32, 0xE129u16, 0x4087u16, 0xA1u8, 0xD1u8, 0xBCu8, 0x81u8, 0x2Du8, 0x45u8, 0xA7u8, 0xB5u8)
+pub const GUID_METADATAFORMATIRB: port_bytes.Guid = mk_guid(0x16100D66u32, 0x8570u16, 0x4BB9u16, 0xB9u8, 0x2Du8, 0xFDu8, 0xA4u8, 0xB2u8, 0x3Eu8, 0xCEu8, 0x67u8)
+pub const GUID_METADATAFORMAT8BIMIPTC: port_bytes.Guid = mk_guid(0x0010568Cu32, 0x0852u16, 0x4E6Au16, 0xB1u8, 0x91u8, 0x5Cu8, 0x33u8, 0xACu8, 0x5Bu8, 0x04u8, 0x30u8)
+pub const GUID_METADATAFORMAT8BIMRESOLUTIONINFO: port_bytes.Guid = mk_guid(0x739F305Du32, 0x81DBu16, 0x43CBu16, 0xACu8, 0x5Eu8, 0x55u8, 0x01u8, 0x3Eu8, 0xF9u8, 0xF0u8, 0x03u8)
+pub const GUID_METADATAFORMAT8BIMIPTCDIGEST: port_bytes.Guid = mk_guid(0x1CA32285u32, 0x9CCDu16, 0x4786u16, 0x8Bu8, 0xD8u8, 0x79u8, 0x53u8, 0x9Du8, 0xB6u8, 0xA0u8, 0x06u8)
+pub const GUID_METADATAFORMATXMP: port_bytes.Guid = mk_guid(0xBB5ACC38u32, 0xF216u16, 0x4CECu16, 0xA6u8, 0xC5u8, 0x5Fu8, 0x6Eu8, 0x73u8, 0x97u8, 0x63u8, 0xA9u8)
+pub const GUID_METADATAFORMATTHUMBNAIL: port_bytes.Guid = mk_guid(0x243DCEE9u32, 0x8703u16, 0x40EEu16, 0x8Eu8, 0xF0u8, 0x22u8, 0xA6u8, 0x00u8, 0xB8u8, 0x05u8, 0x8Cu8)
+pub const GUID_METADATAFORMATCHUNKTEXT: port_bytes.Guid = mk_guid(0x568D8936u32, 0xC0A9u16, 0x4923u16, 0x90u8, 0x5Du8, 0xDFu8, 0x2Bu8, 0x38u8, 0x23u8, 0x8Fu8, 0xBCu8)
+pub const GUID_METADATAFORMATXMPSTRUCT: port_bytes.Guid = mk_guid(0x22383CF1u32, 0xED17u16, 0x4E2Eu16, 0xAFu8, 0x17u8, 0xD8u8, 0x5Bu8, 0x8Fu8, 0x6Bu8, 0x30u8, 0xD0u8)
+pub const GUID_METADATAFORMATXMPBAG: port_bytes.Guid = mk_guid(0x833CCA5Fu32, 0xDCB7u16, 0x4516u16, 0x80u8, 0x6Fu8, 0x65u8, 0x96u8, 0xABu8, 0x26u8, 0xDCu8, 0xE4u8)
+pub const GUID_METADATAFORMATXMPSEQ: port_bytes.Guid = mk_guid(0x63E8DF02u32, 0xEB6Cu16, 0x456Cu16, 0xA2u8, 0x24u8, 0xB2u8, 0x5Eu8, 0x79u8, 0x4Fu8, 0xD6u8, 0x48u8)
+pub const GUID_METADATAFORMATXMPALT: port_bytes.Guid = mk_guid(0x7B08A675u32, 0x91AAu16, 0x481Bu16, 0xA7u8, 0x98u8, 0x4Du8, 0xA9u8, 0x49u8, 0x08u8, 0x61u8, 0x3Bu8)
+pub const GUID_METADATAFORMATLSD: port_bytes.Guid = mk_guid(0xE256031Eu32, 0x6299u16, 0x4929u16, 0xB9u8, 0x8Du8, 0x5Au8, 0xC8u8, 0x84u8, 0xAFu8, 0xBAu8, 0x92u8)
+pub const GUID_METADATAFORMATIMD: port_bytes.Guid = mk_guid(0xBD2BB086u32, 0x4D52u16, 0x48DDu16, 0x96u8, 0x77u8, 0xDBu8, 0x48u8, 0x3Eu8, 0x85u8, 0xAEu8, 0x8Fu8)
+pub const GUID_METADATAFORMATGCE: port_bytes.Guid = mk_guid(0x2A25CAD8u32, 0xDEEBu16, 0x4C69u16, 0xA7u8, 0x88u8, 0x0Eu8, 0xC2u8, 0x26u8, 0x6Du8, 0xCAu8, 0xFDu8)
+pub const GUID_METADATAFORMATAPE: port_bytes.Guid = mk_guid(0x2E043DC2u32, 0xC967u16, 0x4E05u16, 0x87u8, 0x5Eu8, 0x61u8, 0x8Bu8, 0xF6u8, 0x7Eu8, 0x85u8, 0xC3u8)
+pub const GUID_METADATAFORMATJPEGCHROMINANCE: port_bytes.Guid = mk_guid(0xF73D0DCFu32, 0xCEC6u16, 0x4F85u16, 0x9Bu8, 0x0Eu8, 0x1Cu8, 0x39u8, 0x56u8, 0xB1u8, 0xBEu8, 0xF7u8)
+pub const GUID_METADATAFORMATJPEGLUMINANCE: port_bytes.Guid = mk_guid(0x86908007u32, 0xEDFCu16, 0x4860u16, 0x8Du8, 0x4Bu8, 0x4Eu8, 0xE6u8, 0xE8u8, 0x3Eu8, 0x60u8, 0x58u8)
+pub const GUID_METADATAFORMATJPEGCOMMENT: port_bytes.Guid = mk_guid(0x220E5F33u32, 0xAFD3u16, 0x474Eu16, 0x9Du8, 0x31u8, 0x7Du8, 0x4Fu8, 0xE7u8, 0x30u8, 0xF5u8, 0x57u8)
+pub const GUID_METADATAFORMATGIFCOMMENT: port_bytes.Guid = mk_guid(0xC4B6E0E0u32, 0xCFB4u16, 0x4AD3u16, 0xABu8, 0x33u8, 0x9Au8, 0xADu8, 0x23u8, 0x55u8, 0xA3u8, 0x4Au8)
+pub const GUID_METADATAFORMATCHUNKGAMA: port_bytes.Guid = mk_guid(0xF00935A5u32, 0x1D5Du16, 0x4CD1u16, 0x81u8, 0xB2u8, 0x93u8, 0x24u8, 0xD7u8, 0xECu8, 0xA7u8, 0x81u8)
+pub const GUID_METADATAFORMATCHUNKBKGD: port_bytes.Guid = mk_guid(0xE14D3571u32, 0x6B47u16, 0x4DEAu16, 0xB6u8, 0x0Au8, 0x87u8, 0xCEu8, 0x0Au8, 0x78u8, 0xDFu8, 0xB7u8)
+pub const GUID_METADATAFORMATCHUNKITXT: port_bytes.Guid = mk_guid(0xC2BEC729u32, 0x0B68u16, 0x4B77u16, 0xAAu8, 0x0Eu8, 0x62u8, 0x95u8, 0xA6u8, 0xACu8, 0x18u8, 0x14u8)
+pub const GUID_METADATAFORMATCHUNKCHRM: port_bytes.Guid = mk_guid(0x9DB3655Bu32, 0x2842u16, 0x44B3u16, 0x80u8, 0x67u8, 0x12u8, 0xE9u8, 0xB3u8, 0x75u8, 0x55u8, 0x6Au8)
+pub const GUID_METADATAFORMATCHUNKHIST: port_bytes.Guid = mk_guid(0xC59A82DAu32, 0xDB74u16, 0x48A4u16, 0xBDu8, 0x6Au8, 0xB6u8, 0x9Cu8, 0x49u8, 0x31u8, 0xEFu8, 0x95u8)
+pub const GUID_METADATAFORMATCHUNKICCP: port_bytes.Guid = mk_guid(0xEB4349ABu32, 0xB685u16, 0x450Fu16, 0x91u8, 0xB5u8, 0xE8u8, 0x02u8, 0xE8u8, 0x92u8, 0x53u8, 0x6Cu8)
+pub const GUID_METADATAFORMATCHUNKSRGB: port_bytes.Guid = mk_guid(0xC115FD36u32, 0xCC6Fu16, 0x4E3Fu16, 0x83u8, 0x63u8, 0x52u8, 0x4Bu8, 0x87u8, 0xC6u8, 0xB0u8, 0xD9u8)
+pub const GUID_METADATAFORMATCHUNKTIME: port_bytes.Guid = mk_guid(0x6B00AE2Du32, 0xE24Bu16, 0x460Au16, 0x98u8, 0xB6u8, 0x87u8, 0x8Bu8, 0xD0u8, 0x30u8, 0x72u8, 0xFDu8)
+pub const GUID_METADATAFORMATDDS: port_bytes.Guid = mk_guid(0x4A064603u32, 0x8C33u16, 0x4E60u16, 0x9Cu8, 0x29u8, 0x13u8, 0x62u8, 0x31u8, 0x70u8, 0x2Du8, 0x08u8)
+pub const GUID_WICPIXELFORMATDONTCARE: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x00u8)
+pub const GUID_WICPIXELFORMAT1BPPINDEXED: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x01u8)
+pub const GUID_WICPIXELFORMAT2BPPINDEXED: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x02u8)
+pub const GUID_WICPIXELFORMAT4BPPINDEXED: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x03u8)
+pub const GUID_WICPIXELFORMAT8BPPINDEXED: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x04u8)
+pub const GUID_WICPIXELFORMATBLACKWHITE: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x05u8)
+pub const GUID_WICPIXELFORMAT2BPPGRAY: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x06u8)
+pub const GUID_WICPIXELFORMAT4BPPGRAY: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x07u8)
+pub const GUID_WICPIXELFORMAT8BPPGRAY: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x08u8)
+pub const GUID_WICPIXELFORMAT16BPPBGR555: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x09u8)
+pub const GUID_WICPIXELFORMAT16BPPBGR565: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Au8)
+pub const GUID_WICPIXELFORMAT16BPPGRAY: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Bu8)
+pub const GUID_WICPIXELFORMAT24BPPBGR: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Cu8)
+pub const GUID_WICPIXELFORMAT24BPPRGB: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Du8)
+pub const GUID_WICPIXELFORMAT32BPPBGR: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Eu8)
+pub const GUID_WICPIXELFORMAT32BPPBGRA: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x0Fu8)
+pub const GUID_WICPIXELFORMAT32BPPPBGRA: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x10u8)
+pub const GUID_WICPIXELFORMAT32BPPGRAYFLOAT: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x11u8)
+pub const GUID_WICPIXELFORMAT32BPPBGR101010: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x14u8)
+pub const GUID_WICPIXELFORMAT48BPPRGB: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x15u8)
+pub const GUID_WICPIXELFORMAT64BPPRGBA: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x16u8)
+pub const GUID_WICPIXELFORMAT64BPPPRGBA: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x17u8)
+pub const GUID_WICPIXELFORMAT128BPPRGBAFLOAT: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x19u8)
+pub const GUID_WICPIXELFORMAT128BPPPRGBAFLOAT: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x1Au8)
+pub const GUID_WICPIXELFORMAT128BPPRGBFLOAT: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x1Bu8)
+pub const GUID_WICPIXELFORMAT32BPPCMYK: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x1Cu8)
+pub const GUID_WICPIXELFORMAT64BPPCMYK: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x1Fu8)
+pub const GUID_WICPIXELFORMAT64BPPRGBAHALF: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x3Au8)
+pub const GUID_WICPIXELFORMAT48BPPRGBHALF: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x3Bu8)
+pub const GUID_WICPIXELFORMAT16BPPGRAYHALF: port_bytes.Guid = mk_guid(0x6FDDC324u32, 0x4E03u16, 0x4BFEu16, 0xB1u8, 0x85u8, 0x3Du8, 0x77u8, 0x76u8, 0x8Du8, 0xC9u8, 0x3Eu8)
+pub const GUID_WICPIXELFORMAT8BPPALPHA: port_bytes.Guid = mk_guid(0xE6CD0116u32, 0xEEBAu16, 0x4161u16, 0xAAu8, 0x85u8, 0x27u8, 0xDDu8, 0x9Fu8, 0xB3u8, 0xA8u8, 0x95u8)
+pub const GUID_WICPIXELFORMAT16BPPBGRA5551: port_bytes.Guid = mk_guid(0x05EC7C2Bu32, 0xF1E6u16, 0x4961u16, 0xADu8, 0x46u8, 0xE1u8, 0xCCu8, 0x81u8, 0x0Au8, 0x87u8, 0xD2u8)
+pub const GUID_WICPIXELFORMAT32BPPRGB: port_bytes.Guid = mk_guid(0xD98C6B95u32, 0x3EFEu16, 0x47D6u16, 0xBBu8, 0x25u8, 0xEBu8, 0x17u8, 0x48u8, 0xABu8, 0x0Cu8, 0xF1u8)
+pub const GUID_WICPIXELFORMAT32BPPRGBA: port_bytes.Guid = mk_guid(0xF5C7AD2Du32, 0x6A8Du16, 0x43DDu16, 0xA7u8, 0xA8u8, 0xA2u8, 0x99u8, 0x35u8, 0x26u8, 0x1Au8, 0xE9u8)
+pub const GUID_WICPIXELFORMAT32BPPPRGBA: port_bytes.Guid = mk_guid(0x3CC4A650u32, 0xA527u16, 0x4D37u16, 0xA9u8, 0x16u8, 0x31u8, 0x42u8, 0xC7u8, 0xEBu8, 0xEDu8, 0xBAu8)
+pub const GUID_WICPIXELFORMAT48BPPBGR: port_bytes.Guid = mk_guid(0xE605A384u32, 0xB468u16, 0x46CEu16, 0xBBu8, 0x2Eu8, 0x36u8, 0xF1u8, 0x80u8, 0xE6u8, 0x43u8, 0x13u8)
+pub const GUID_WICPIXELFORMAT64BPPRGB: port_bytes.Guid = mk_guid(0xA1182111u32, 0x186Du16, 0x4D42u16, 0xBCu8, 0x6Au8, 0x9Cu8, 0x83u8, 0x03u8, 0xA8u8, 0xDFu8, 0xF9u8)
+pub const GUID_WICPIXELFORMAT64BPPBGRA: port_bytes.Guid = mk_guid(0x1562FF7Cu32, 0xD352u16, 0x46F9u16, 0x97u8, 0x9Eu8, 0x42u8, 0x97u8, 0x6Bu8, 0x79u8, 0x22u8, 0x46u8)
+pub const GUID_WICPIXELFORMAT64BPPPBGRA: port_bytes.Guid = mk_guid(0x8C518E8Eu32, 0xA4ECu16, 0x468Bu16, 0xAEu8, 0x70u8, 0xC9u8, 0xA3u8, 0x5Au8, 0x9Cu8, 0x55u8, 0x30u8)
+pub const GUID_WICPIXELFORMAT96BPPRGBFLOAT: port_bytes.Guid = mk_guid(0xE3FED78Fu32, 0xE8DBu16, 0x4ACFu16, 0x84u8, 0xC1u8, 0xE9u8, 0x7Fu8, 0x61u8, 0x36u8, 0xB3u8, 0x27u8)
+pub const GUID_WICPIXELFORMAT32BPPRGBA1010102: port_bytes.Guid = mk_guid(0x25238D72u32, 0xFCF9u16, 0x4522u16, 0xB5u8, 0x14u8, 0x55u8, 0x78u8, 0xE5u8, 0xADu8, 0x55u8, 0xE0u8)
+pub const GUID_WICPIXELFORMAT32BPPR10G10B10A2: port_bytes.Guid = mk_guid(0x604E1BB5u32, 0x8A3Cu16, 0x4B65u16, 0xB1u8, 0x1Cu8, 0xBCu8, 0x0Bu8, 0x8Du8, 0xD7u8, 0x5Bu8, 0x7Fu8)
+pub const GUID_WICPIXELFORMATUNDEFINED: port_bytes.Guid = GUID_WICPIXELFORMATDONTCARE
+
+// WIC enumerations & constants.
+pub const WIC_DECODE_METADATA_CACHE_ON_DEMAND: u32 = 0u32
+pub const WIC_DECODE_METADATA_CACHE_ON_LOAD: u32 = 1u32
+pub const WIC_BITMAP_NO_CACHE: u32 = 0u32
+pub const WIC_BITMAP_CACHE_ON_DEMAND: u32 = 1u32
+pub const WIC_BITMAP_CACHE_ON_LOAD: u32 = 2u32
+pub const WIC_BITMAP_USE_ALPHA: u32 = 0u32
+pub const WIC_BITMAP_USE_PREMULTIPLIED_ALPHA: u32 = 1u32
+pub const WIC_BITMAP_IGNORE_ALPHA: u32 = 2u32
+pub const WIC_DECODER_CAP_SAME_ENCODER: u32 = 0x01u32
+pub const WIC_DECODER_CAP_CAN_DECODE_ALL: u32 = 0x02u32
+pub const WIC_DECODER_CAP_CAN_DECODE_SOME: u32 = 0x04u32
+pub const WIC_INTERP_NEAREST: u32 = 0u32
+pub const WIC_INTERP_LINEAR: u32 = 1u32
+pub const WIC_INTERP_CUBIC: u32 = 2u32
+pub const WIC_INTERP_FANT: u32 = 3u32
+pub const WIC_BITMAP_LOCK_READ: u32 = 1u32
+pub const WIC_BITMAP_LOCK_WRITE: u32 = 2u32
+pub const WIC_PAL_CUSTOM: u32 = 0u32
+pub const WIC_PAL_MEDIAN_CUT: u32 = 1u32
+pub const WIC_PAL_FIXED_BW: u32 = 2u32
+pub const WIC_PAL_FIXED_HALFTONE8: u32 = 3u32
+pub const WIC_PAL_FIXED_HALFTONE27: u32 = 4u32
+pub const WIC_PAL_FIXED_HALFTONE64: u32 = 5u32
+pub const WIC_PAL_FIXED_HALFTONE125: u32 = 6u32
+pub const WIC_PAL_FIXED_HALFTONE216: u32 = 7u32
+pub const WIC_PAL_FIXED_HALFTONE252: u32 = 8u32
+pub const WIC_PAL_FIXED_HALFTONE256: u32 = 9u32
+pub const WIC_PAL_FIXED_GRAY4: u32 = 10u32
+pub const WIC_PAL_FIXED_GRAY16: u32 = 11u32
+pub const WIC_PAL_FIXED_GRAY256: u32 = 12u32
+pub const WIC_TRANSFORM_ROTATE0: u32 = 0x00u32
+pub const WIC_TRANSFORM_ROTATE90: u32 = 0x01u32
+pub const WIC_TRANSFORM_ROTATE180: u32 = 0x02u32
+pub const WIC_TRANSFORM_ROTATE270: u32 = 0x03u32
+pub const WIC_TRANSFORM_FLIP_H: u32 = 0x08u32
+pub const WIC_TRANSFORM_FLIP_V: u32 = 0x10u32
+pub const WIC_CC_UNINITIALIZED: u32 = 0u32
+pub const WIC_CC_PROFILE: u32 = 1u32
+pub const WIC_CC_EXIF_COLOR_SPACE: u32 = 2u32
+pub const WIC_DECODER: u32 = 0x01u32
+pub const WIC_ENCODER: u32 = 0x02u32
+pub const WIC_PIXEL_FORMAT_CONVERTER: u32 = 0x04u32
+pub const WIC_METADATA_READER: u32 = 0x08u32
+pub const WIC_METADATA_WRITER: u32 = 0x10u32
+pub const WIC_PIXEL_FORMAT: u32 = 0x20u32
+pub const WIC_COMPONENT_SIGNED: u32 = 0x01u32
+pub const WIC_COMPONENT_SAFE: u32 = 0x04u32
+pub const WIC_NUM_UNSPECIFIED: u32 = 0u32
+pub const WIC_NUM_INDEXED: u32 = 1u32
+pub const WIC_NUM_UINT: u32 = 2u32
+pub const WIC_NUM_SINT: u32 = 3u32
+pub const WIC_NUM_FIXED: u32 = 4u32
+pub const WIC_NUM_FLOAT: u32 = 5u32
+pub const WIC_SECTION_ACCESS_READ: u32 = 0x01u32
+pub const WIC_SECTION_ACCESS_RW: u32 = 0x03u32
+pub const WIC_DDS_TEX_1D: u32 = 0u32
+pub const WIC_DDS_TEX_2D: u32 = 1u32
+pub const WIC_DDS_TEX_3D: u32 = 2u32
+pub const WIC_DDS_TEX_CUBE: u32 = 3u32
+pub const WIC_DDS_ALPHA_UNKNOWN: u32 = 0u32
+pub const WIC_DDS_ALPHA_STRAIGHT: u32 = 1u32
+pub const WIC_DDS_ALPHA_PREMUL: u32 = 2u32
+pub const WIC_DDS_ALPHA_OPAQUE: u32 = 3u32
+pub const WIC_DDS_ALPHA_CUSTOM: u32 = 4u32
+pub const STREAM_SEEK_SET: u32 = 0u32
+pub const STREAM_SEEK_CUR: u32 = 1u32
+pub const STREAM_SEEK_END: u32 = 2u32
+pub const STGTY_STREAM: u32 = 2u32
+
+/// `WICRect` value copy (16-byte Win64 ABI layout).
+@derive(Copy, Default, Eq, Show)
+pub struct WicRect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+}
+
+/// `WICDdsParameters` value copy (32-byte Win64 ABI layout).
+@derive(Copy, Default, Eq, Show)
+pub struct WicDdsParameters {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub depth: u32 = 0u32
+    pub mip_levels: u32 = 0u32
+    pub array_size: u32 = 0u32
+    pub dxgi_format: u32 = 0u32
+    pub dimension: u32 = 0u32
+    pub alpha_mode: u32 = 0u32
+}
+
+/// `WICDdsFormatInfo` value copy (16-byte Win64 ABI layout).
+@derive(Copy, Default, Eq, Show)
+pub struct WicDdsFormatInfo {
+    pub dxgi_format: u32 = 0u32
+    pub bytes_per_block: u32 = 0u32
+    pub block_width: u32 = 0u32
+    pub block_height: u32 = 0u32
+}
+
+/// Descriptor for one of the 41 built-in WIC pixel formats.
+@derive(Eq, Show)
+pub struct PixelFormatDesc {
+    pub guid: port_bytes.Guid
+    pub bpp: u32
+    pub channel_count: u32
+    pub mask_kind: u32
+    pub numeric_repr: u32
+    pub supports_transparency: bool
+    pub is_indexed: bool
+    pub friendly_name: str
+}
+
+pub const PIXEL_FORMAT_COUNT: u32 = 41u32
+
+priv fn pixel_format_by_index(idx: u32) -> Option<PixelFormatDesc> {
+    match idx {
+        0u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT1BPPINDEXED, bpp: 1u32, channel_count: 1u32, mask_kind: 1u32, numeric_repr: WIC_NUM_INDEXED, supports_transparency: false, is_indexed: true, friendly_name: "1bpp Indexed" })
+        1u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT2BPPINDEXED, bpp: 2u32, channel_count: 1u32, mask_kind: 2u32, numeric_repr: WIC_NUM_INDEXED, supports_transparency: false, is_indexed: true, friendly_name: "2bpp Indexed" })
+        2u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT4BPPINDEXED, bpp: 4u32, channel_count: 1u32, mask_kind: 3u32, numeric_repr: WIC_NUM_INDEXED, supports_transparency: false, is_indexed: true, friendly_name: "4bpp Indexed" })
+        3u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT8BPPINDEXED, bpp: 8u32, channel_count: 1u32, mask_kind: 4u32, numeric_repr: WIC_NUM_INDEXED, supports_transparency: false, is_indexed: true, friendly_name: "8bpp Indexed" })
+        4u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMATBLACKWHITE, bpp: 1u32, channel_count: 1u32, mask_kind: 1u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "Black and White" })
+        5u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT2BPPGRAY, bpp: 2u32, channel_count: 1u32, mask_kind: 2u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "2bpp Grayscale" })
+        6u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT4BPPGRAY, bpp: 4u32, channel_count: 1u32, mask_kind: 3u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "4bpp Grayscale" })
+        7u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT8BPPGRAY, bpp: 8u32, channel_count: 1u32, mask_kind: 4u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "8bpp Grayscale" })
+        8u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT8BPPALPHA, bpp: 8u32, channel_count: 1u32, mask_kind: 4u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "8bpp Alpha" })
+        9u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT16BPPGRAY, bpp: 16u32, channel_count: 1u32, mask_kind: 5u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "16bpp Grayscale" })
+        10u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT16BPPGRAYHALF, bpp: 16u32, channel_count: 1u32, mask_kind: 5u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: false, is_indexed: false, friendly_name: "16bpp GrayHalf" })
+        11u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT16BPPBGR555, bpp: 16u32, channel_count: 3u32, mask_kind: 6u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "16bpp BGR555" })
+        12u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT16BPPBGR565, bpp: 16u32, channel_count: 3u32, mask_kind: 7u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "16bpp BGR565" })
+        13u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT16BPPBGRA5551, bpp: 16u32, channel_count: 4u32, mask_kind: 8u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "16bpp BGRA5551" })
+        14u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT24BPPBGR, bpp: 24u32, channel_count: 3u32, mask_kind: 9u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "24bpp BGR" })
+        15u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT24BPPRGB, bpp: 24u32, channel_count: 3u32, mask_kind: 9u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "24bpp RGB" })
+        16u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPBGR, bpp: 32u32, channel_count: 3u32, mask_kind: 10u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "32bpp BGR" })
+        17u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPRGB, bpp: 32u32, channel_count: 3u32, mask_kind: 10u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "32bpp RGB" })
+        18u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPBGRA, bpp: 32u32, channel_count: 4u32, mask_kind: 11u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "32bpp BGRA" })
+        19u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPRGBA, bpp: 32u32, channel_count: 4u32, mask_kind: 11u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "32bpp RGBA" })
+        20u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPPBGRA, bpp: 32u32, channel_count: 4u32, mask_kind: 11u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "32bpp PBGRA" })
+        21u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPPRGBA, bpp: 32u32, channel_count: 4u32, mask_kind: 11u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "32bpp PRGBA" })
+        22u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPGRAYFLOAT, bpp: 32u32, channel_count: 1u32, mask_kind: 12u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: false, is_indexed: false, friendly_name: "32bpp GrayFloat" })
+        23u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPBGR101010, bpp: 32u32, channel_count: 3u32, mask_kind: 13u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "32bpp BGR101010" })
+        24u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPRGBA1010102, bpp: 32u32, channel_count: 4u32, mask_kind: 14u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "32bpp RGBA1010102" })
+        25u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPR10G10B10A2, bpp: 32u32, channel_count: 4u32, mask_kind: 14u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "32bpp R10G10B10A2" })
+        26u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT32BPPCMYK, bpp: 32u32, channel_count: 4u32, mask_kind: 11u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "32bpp CMYK" })
+        27u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT48BPPRGB, bpp: 48u32, channel_count: 3u32, mask_kind: 15u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "48bpp RGB" })
+        28u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT48BPPBGR, bpp: 48u32, channel_count: 3u32, mask_kind: 15u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "48bpp BGR" })
+        29u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT48BPPRGBHALF, bpp: 48u32, channel_count: 3u32, mask_kind: 15u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: false, is_indexed: false, friendly_name: "48bpp RGBHalf" })
+        30u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPRGB, bpp: 64u32, channel_count: 3u32, mask_kind: 16u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "64bpp RGB" })
+        31u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPRGBA, bpp: 64u32, channel_count: 4u32, mask_kind: 17u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "64bpp RGBA" })
+        32u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPBGRA, bpp: 64u32, channel_count: 4u32, mask_kind: 17u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "64bpp BGRA" })
+        33u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPPRGBA, bpp: 64u32, channel_count: 4u32, mask_kind: 17u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "64bpp PRGBA" })
+        34u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPPBGRA, bpp: 64u32, channel_count: 4u32, mask_kind: 17u32, numeric_repr: WIC_NUM_UINT, supports_transparency: true, is_indexed: false, friendly_name: "64bpp PBGRA" })
+        35u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPRGBAHALF, bpp: 64u32, channel_count: 4u32, mask_kind: 17u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: true, is_indexed: false, friendly_name: "64bpp RGBAHalf" })
+        36u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT64BPPCMYK, bpp: 64u32, channel_count: 4u32, mask_kind: 17u32, numeric_repr: WIC_NUM_UINT, supports_transparency: false, is_indexed: false, friendly_name: "64bpp CMYK" })
+        37u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT96BPPRGBFLOAT, bpp: 96u32, channel_count: 3u32, mask_kind: 18u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: false, is_indexed: false, friendly_name: "96bpp RGBFloat" })
+        38u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT128BPPRGBAFLOAT, bpp: 128u32, channel_count: 4u32, mask_kind: 20u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: true, is_indexed: false, friendly_name: "128bpp RGBAFloat" })
+        39u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT128BPPPRGBAFLOAT, bpp: 128u32, channel_count: 4u32, mask_kind: 20u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: true, is_indexed: false, friendly_name: "128bpp PRGBAFloat" })
+        40u32 => .Some(PixelFormatDesc { guid: GUID_WICPIXELFORMAT128BPPRGBFLOAT, bpp: 128u32, channel_count: 3u32, mask_kind: 19u32, numeric_repr: WIC_NUM_FLOAT, supports_transparency: false, is_indexed: false, friendly_name: "128bpp RGBFloat" })
+        _ => .None
+    }
+}
+
+priv fn pixel_format_index(fmt: port_bytes.Guid) -> Option<u32> {
+    for i in 0u32..PIXEL_FORMAT_COUNT {
+        if pixel_format_by_index(i) is .Some(d) {
+            if d.guid == fmt { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn pixel_format_desc(fmt: port_bytes.Guid) -> Option<PixelFormatDesc> {
+    let .Some(idx) = pixel_format_index(fmt) else { return .None }
+    pixel_format_by_index(idx)
+}
+
+priv fn pixel_format_bpp(fmt: port_bytes.Guid) -> Option<u32> {
+    let .Some(d) = pixel_format_desc(fmt) else { return .None }
+    .Some(d.bpp)
+}
+
+priv fn channel_mask_bytes(mask_kind: u32, ch: u32) -> Option<Vec<u8>> {
+    match mask_kind {
+        1u32 if ch == 0u32 => .Some([0x01u8])
+        2u32 if ch == 0u32 => .Some([0x03u8])
+        3u32 if ch == 0u32 => .Some([0x0Fu8])
+        4u32 if ch == 0u32 => .Some([0xFFu8])
+        5u32 if ch == 0u32 => .Some([0xFFu8, 0xFFu8])
+        6u32 if ch == 0u32 => .Some([0x1Fu8, 0x00u8])
+        6u32 if ch == 1u32 => .Some([0xE0u8, 0x03u8])
+        6u32 if ch == 2u32 => .Some([0x00u8, 0x7Cu8])
+        7u32 if ch == 0u32 => .Some([0x1Fu8, 0x00u8])
+        7u32 if ch == 1u32 => .Some([0xE0u8, 0x07u8])
+        7u32 if ch == 2u32 => .Some([0x00u8, 0xF8u8])
+        8u32 if ch == 0u32 => .Some([0x1Fu8, 0x00u8])
+        8u32 if ch == 1u32 => .Some([0xE0u8, 0x03u8])
+        8u32 if ch == 2u32 => .Some([0x00u8, 0x7Cu8])
+        8u32 if ch == 3u32 => .Some([0x00u8, 0x80u8])
+        9u32 if ch < 3u32 => .Some(byte_lane_mask(3u64, ch.to_u64(), 1u64))
+        10u32 if ch < 3u32 => .Some(byte_lane_mask(4u64, ch.to_u64(), 1u64))
+        11u32 if ch < 4u32 => .Some(byte_lane_mask(4u64, ch.to_u64(), 1u64))
+        12u32 if ch == 0u32 => .Some([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        13u32 | 14u32 if ch < (if mask_kind == 13u32 { 3u32 } else { 4u32 }) => {
+            match ch {
+                0u32 => .Some([0xFFu8, 0x03u8, 0x00u8, 0x00u8])
+                1u32 => .Some([0x00u8, 0xFCu8, 0x0Fu8, 0x00u8])
+                2u32 => .Some([0x00u8, 0x00u8, 0xF0u8, 0x3Fu8])
+                _ => .Some([0x00u8, 0x00u8, 0x00u8, 0xC0u8])
+            }
+        }
+        15u32 if ch < 3u32 => .Some(byte_lane_mask(6u64, ch.to_u64() * 2u64, 2u64))
+        16u32 if ch < 3u32 => .Some(byte_lane_mask(8u64, ch.to_u64() * 2u64, 2u64))
+        17u32 if ch < 4u32 => .Some(byte_lane_mask(8u64, ch.to_u64() * 2u64, 2u64))
+        18u32 if ch < 3u32 => .Some(byte_lane_mask(12u64, ch.to_u64() * 4u64, 4u64))
+        19u32 if ch < 3u32 => .Some(byte_lane_mask(16u64, ch.to_u64() * 4u64, 4u64))
+        20u32 if ch < 4u32 => .Some(byte_lane_mask(16u64, ch.to_u64() * 4u64, 4u64))
+        _ => .None
+    }
+}
+
+priv fn byte_lane_mask(total: u64, start: u64, width: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(total)
+    for i in 0u64..width {
+        out[start + i] = 0xFFu8
+    }
+    move out
+}
+
+/// Checked `stride * height` capped at `MAX_IMAGE_BYTES` and `u32.MAX`.
+priv fn checked_image_buf_len(stride: u64, height: u64) -> u64 fails { HrErr } {
+    let .Some(total) = checked_mul64(stride, height) else {
+        fail HrErr { code: WINCODEC_ERR_IMAGESIZEOUTOFRANGE }
+    }
+    if total > MAX_IMAGE_BYTES || total > std.u32.MAX.to_u64() {
+        fail HrErr { code: WINCODEC_ERR_IMAGESIZEOUTOFRANGE }
+    }
+    total
+}
+
+/// Compute DWORD-aligned stride for `width` pixels at `bpp` bits per pixel.
+priv fn aligned_stride(width: u32, bpp: u32) -> Option<u32> {
+    let .Some(bits) = checked_mul64(width.to_u64(), bpp.to_u64()) else { return .None }
+    let .Some(up) = checked_add64(bits, 31u64) else { return .None }
+    let bytes = (up / 32u64) * 4u64
+    if bytes > std.u32.MAX.to_u64() { return .None }
+    .Some(bytes.to_u32())
+}
+
+/// Compute tight byte-aligned row size for `width` pixels at `bpp` bits per pixel.
+priv fn packed_row_bytes(width: u32, bpp: u32) -> Option<u32> {
+    let .Some(bits) = checked_mul64(width.to_u64(), bpp.to_u64()) else { return .None }
+    let .Some(up) = checked_add64(bits, 7u64) else { return .None }
+    let bytes = up / 8u64
+    if bytes > std.u32.MAX.to_u64() { return .None }
+    .Some(bytes.to_u32())
+}
+
+/// Integer ceiling division `ceil(n / d)` (`d > 0`).
+priv fn div_ceil64(n: u64, d: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { (n - 1u64) / d + 1u64 }
+}
+
+priv fn div_ceil32(n: u32, d: u32) -> u32 {
+    if n == 0u32 { 0u32 } else { (n - 1u32) / d + 1u32 }
+}
+
+priv const SHORT_NAME_COUNT: u32 = 46u32
+priv fn short_name_entry(idx: u32) -> Option<(port_bytes.Guid, str)> {
+    match idx {
+        0u32 => .Some((GUID_CONTAINERFORMATBMP, "bmp"))
+        1u32 => .Some((GUID_CONTAINERFORMATPNG, "png"))
+        2u32 => .Some((GUID_CONTAINERFORMATICO, "ico"))
+        3u32 => .Some((GUID_CONTAINERFORMATJPEG, "jpg"))
+        4u32 => .Some((GUID_CONTAINERFORMATTIFF, "tiff"))
+        5u32 => .Some((GUID_CONTAINERFORMATGIF, "gif"))
+        6u32 => .Some((GUID_CONTAINERFORMATWMP, "wmphoto"))
+        7u32 => .Some((GUID_CONTAINERFORMATDDS, "dds"))
+        8u32 => .Some((GUID_METADATAFORMATUNKNOWN, "unknown"))
+        9u32 => .Some((GUID_METADATAFORMATIFD, "ifd"))
+        10u32 => .Some((GUID_METADATAFORMATSUBIFD, "sub"))
+        11u32 => .Some((GUID_METADATAFORMATEXIF, "exif"))
+        12u32 => .Some((GUID_METADATAFORMATGPS, "gps"))
+        13u32 => .Some((GUID_METADATAFORMATINTEROP, "interop"))
+        14u32 => .Some((GUID_METADATAFORMATAPP0, "app0"))
+        15u32 => .Some((GUID_METADATAFORMATAPP1, "app1"))
+        16u32 => .Some((GUID_METADATAFORMATAPP13, "app13"))
+        17u32 => .Some((GUID_METADATAFORMATIPTC, "iptc"))
+        18u32 => .Some((GUID_METADATAFORMATIRB, "irb"))
+        19u32 => .Some((GUID_METADATAFORMAT8BIMIPTC, "8bimiptc"))
+        20u32 => .Some((GUID_METADATAFORMAT8BIMRESOLUTIONINFO, "8bimResInfo"))
+        21u32 => .Some((GUID_METADATAFORMAT8BIMIPTCDIGEST, "8bimiptcdigest"))
+        22u32 => .Some((GUID_METADATAFORMATXMP, "xmp"))
+        23u32 => .Some((GUID_METADATAFORMATTHUMBNAIL, "thumb"))
+        24u32 => .Some((GUID_METADATAFORMATCHUNKTEXT, "tEXt"))
+        25u32 => .Some((GUID_METADATAFORMATXMPSTRUCT, "xmpstruct"))
+        26u32 => .Some((GUID_METADATAFORMATXMPBAG, "xmpbag"))
+        27u32 => .Some((GUID_METADATAFORMATXMPSEQ, "xmpseq"))
+        28u32 => .Some((GUID_METADATAFORMATXMPALT, "xmpalt"))
+        29u32 => .Some((GUID_METADATAFORMATLSD, "logscrdesc"))
+        30u32 => .Some((GUID_METADATAFORMATIMD, "imgdesc"))
+        31u32 => .Some((GUID_METADATAFORMATGCE, "grctlext"))
+        32u32 => .Some((GUID_METADATAFORMATAPE, "appext"))
+        33u32 => .Some((GUID_METADATAFORMATJPEGCHROMINANCE, "chrominance"))
+        34u32 => .Some((GUID_METADATAFORMATJPEGLUMINANCE, "luminance"))
+        35u32 => .Some((GUID_METADATAFORMATJPEGCOMMENT, "com"))
+        36u32 => .Some((GUID_METADATAFORMATGIFCOMMENT, "commentext"))
+        37u32 => .Some((GUID_METADATAFORMATCHUNKGAMA, "gAMA"))
+        38u32 => .Some((GUID_METADATAFORMATCHUNKBKGD, "bKGD"))
+        39u32 => .Some((GUID_METADATAFORMATCHUNKITXT, "iTXt"))
+        40u32 => .Some((GUID_METADATAFORMATCHUNKCHRM, "cHRM"))
+        41u32 => .Some((GUID_METADATAFORMATCHUNKHIST, "hIST"))
+        42u32 => .Some((GUID_METADATAFORMATCHUNKICCP, "iCCP"))
+        43u32 => .Some((GUID_METADATAFORMATCHUNKSRGB, "sRGB"))
+        44u32 => .Some((GUID_METADATAFORMATCHUNKTIME, "tIME"))
+        45u32 => .Some((GUID_METADATAFORMATDDS, "dds"))
+        _ => .None
+    }
+}
+
+priv fn lookup_short_name_for_guid(g: port_bytes.Guid) -> Option<str> {
+    for i in 0u32..SHORT_NAME_COUNT {
+        if short_name_entry(i) is .Some((eg, name)) {
+            if eg == g { return .Some(name) }
+        }
+    }
+    .None
+}
+
+priv fn lookup_guid_for_short_name(query: str) -> Option<port_bytes.Guid> {
+    for i in 0u32..SHORT_NAME_COUNT {
+        if short_name_entry(i) is .Some((eg, name)) {
+            if win32_rt_base.ascii_eq_ignore_case(name, query) { return .Some(eg) }
+        }
+    }
+    .None
+}
+
+priv const XMP_SCHEMA_COUNT: u32 = 26u32
+priv fn xmp_schema_entry(idx: u32) -> Option<(str, str)> {
+    match idx {
+        0u32 => .Some(("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"))
+        1u32 => .Some(("dc", "http://purl.org/dc/elements/1.1/"))
+        2u32 => .Some(("xmp", "http://ns.adobe.com/xap/1.0/"))
+        3u32 => .Some(("xmpidq", "http://ns.adobe.com/xmp/Identifier/qual/1.0/"))
+        4u32 => .Some(("xmpRights", "http://ns.adobe.com/xap/1.0/rights/"))
+        5u32 => .Some(("xmpMM", "http://ns.adobe.com/xap/1.0/mm/"))
+        6u32 => .Some(("xmpBJ", "http://ns.adobe.com/xap/1.0/bj/"))
+        7u32 => .Some(("xmpTPg", "http://ns.adobe.com/xap/1.0/t/pg/"))
+        8u32 => .Some(("pdf", "http://ns.adobe.com/pdf/1.3/"))
+        9u32 => .Some(("photoshop", "http://ns.adobe.com/photoshop/1.0/"))
+        10u32 => .Some(("tiff", "http://ns.adobe.com/tiff/1.0/"))
+        11u32 => .Some(("exif", "http://ns.adobe.com/exif/1.0/"))
+        12u32 => .Some(("stDim", "http://ns.adobe.com/xap/1.0/sType/Dimensions#"))
+        13u32 => .Some(("xapGImg", "http://ns.adobe.com/xap/1.0/g/img/"))
+        14u32 => .Some(("stEvt", "http://ns.adobe.com/xap/1.0/sType/ResourceEvent#"))
+        15u32 => .Some(("stRef", "http://ns.adobe.com/xap/1.0/sType/ResourceRef#"))
+        16u32 => .Some(("stVer", "http://ns.adobe.com/xap/1.0/sType/Version#"))
+        17u32 => .Some(("stJob", "http://ns.adobe.com/xap/1.0/sType/Job#"))
+        18u32 => .Some(("aux", "http://ns.adobe.com/exif/1.0/aux/"))
+        19u32 => .Some(("crs", "http://ns.adobe.com/camera-raw-settings/1.0/"))
+        20u32 => .Some(("xmpDM", "http://ns.adobe.com/xmp/1.0/DynamicMedia/"))
+        21u32 => .Some(("Iptc4xmpCore", "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"))
+        22u32 => .Some(("MicrosoftPhoto", "http://ns.microsoft.com/photo/1.0/"))
+        23u32 => .Some(("MP", "http://ns.microsoft.com/photo/1.2/"))
+        24u32 => .Some(("MPRI", "http://ns.microsoft.com/photo/1.2/t/RegionInfo#"))
+        25u32 => .Some(("MPReg", "http://ns.microsoft.com/photo/1.2/t/Region#"))
+        _ => .None
+    }
+}
+
+priv fn lookup_xmp_schema_name(schema: str) -> Option<str> {
+    for i in 0u32..XMP_SCHEMA_COUNT {
+        if xmp_schema_entry(i) is .Some((name, uri)) {
+            if uri == schema { return .Some(name) }
+        }
+    }
+    .None
+}

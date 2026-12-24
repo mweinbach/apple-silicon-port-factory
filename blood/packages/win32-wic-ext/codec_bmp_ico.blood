@@ -1,0 +1,763 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/codecs.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2
+// dlls/windowscodecs/icoformat.c, bmpdecode.c, bmpencode.c).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Container signature detection, decoded image types, BMP decoder/encoder
+/// (OS/2 core, V1-V5, BI_BITFIELDS, BI_RLE8, BI_RLE4), and multi-frame ICO
+/// decoder (DIB + AND mask + embedded PNG) for `win32_wic_ext`.
+namespace win32_wic_ext
+
+/// Per-frame DDS block metadata for `IWICDdsFrameDecode`.
+@derive(Eq, Show)
+pub struct DdsFrameMeta {
+    pub format_info: WicDdsFormatInfo
+    pub width_in_blocks: u32
+    pub height_in_blocks: u32
+    pub block_data: Vec<u8>
+}
+
+/// Single decoded image frame produced by a WIC decoder.
+@derive(Eq, Show)
+pub struct DecodedFrame {
+    pub width: u32
+    pub height: u32
+    pub pixel_format: port_bytes.Guid
+    pub bpp: u32
+    pub stride: u32
+    pub dpi_x: f64
+    pub dpi_y: f64
+    pub pixels: Vec<u8>
+    pub palette: Vec<u32>
+    pub icc_profile: Option<Vec<u8>>
+    pub dds_meta: Option<DdsFrameMeta>
+}
+
+/// Decoded image container (one or more frames plus optional DDS parameters).
+@derive(Eq, Show)
+pub struct DecodedImage {
+    pub container_format: port_bytes.Guid
+    pub decoder_clsid: port_bytes.Guid
+    pub frames: Vec<DecodedFrame>
+    pub dds_params: Option<WicDdsParameters>
+}
+
+/// Standard 8-byte PNG file signature.
+pub const PNG_SIGNATURE: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+
+priv const BI_RGB: u32 = 0u32
+priv const BI_RLE8: u32 = 1u32
+priv const BI_RLE4: u32 = 2u32
+priv const BI_BITFIELDS: u32 = 3u32
+
+/// Identify the WIC container GUID from the leading bytes of `data`.
+pub fn detect_container_format(data: [u8]) -> Option<port_bytes.Guid> {
+    if bytes_eq_at(data, 0u64, PNG_SIGNATURE) {
+        return .Some(GUID_CONTAINERFORMATPNG)
+    }
+    if data.len() >= 2u64 && data[0u64] == 0x42u8 && data[1u64] == 0x4Du8 {
+        return .Some(GUID_CONTAINERFORMATBMP)
+    }
+    if data.len() >= 4u64 && data[0u64] == 0x44u8 && data[1u64] == 0x44u8 && data[2u64] == 0x53u8 && data[3u64] == 0x20u8 {
+        return .Some(GUID_CONTAINERFORMATDDS)
+    }
+    if data.len() >= 3u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8 && data[2u64] == 0xFFu8 {
+        return .Some(GUID_CONTAINERFORMATJPEG)
+    }
+    if data.len() >= 6u64
+        && data[0u64] == 0x47u8 && data[1u64] == 0x49u8 && data[2u64] == 0x46u8
+        && data[3u64] == 0x38u8 && (data[4u64] == 0x37u8 || data[4u64] == 0x39u8) && data[5u64] == 0x61u8
+    {
+        return .Some(GUID_CONTAINERFORMATGIF)
+    }
+    if data.len() >= 4u64
+        && ((data[0u64] == 0x49u8 && data[1u64] == 0x49u8 && data[2u64] == 42u8 && data[3u64] == 0u8)
+            || (data[0u64] == 0x4Du8 && data[1u64] == 0x4Du8 && data[2u64] == 0u8 && data[3u64] == 42u8))
+    {
+        return .Some(GUID_CONTAINERFORMATTIFF)
+    }
+    if data.len() >= 6u64
+        && data[0u64] == 0u8 && data[1u64] == 0u8
+        && (data[2u64] == 1u8 || data[2u64] == 2u8) && data[3u64] == 0u8
+        && (data[4u64] != 0u8 || data[5u64] != 0u8)
+    {
+        return .Some(GUID_CONTAINERFORMATICO)
+    }
+    .None
+}
+
+/// Decode `data` using the codec for `container` (delegating JPEG/GIF/TIFF to `WicExtHost`).
+pub fn decode_by_container(
+    container: port_bytes.Guid,
+    data: [u8],
+) -> DecodedImage needs { WicExtHost } fails { HrErr } {
+    if container == GUID_CONTAINERFORMATBMP {
+        return decode_bmp(data)?
+    }
+    if container == GUID_CONTAINERFORMATPNG {
+        return decode_png(data)?
+    }
+    if container == GUID_CONTAINERFORMATICO {
+        return decode_ico(data)?
+    }
+    if container == GUID_CONTAINERFORMATDDS {
+        return decode_dds(data)?
+    }
+    if container == GUID_CONTAINERFORMATJPEG
+        || container == GUID_CONTAINERFORMATGIF
+        || container == GUID_CONTAINERFORMATTIFF
+    {
+        let img = WicExtHost.decode_platform_image(container, data)?
+        let frames: Vec<DecodedFrame> = Vec.with_capacity(img.frames.len())
+        for f in img.frames {
+            frames.push(DecodedFrame {
+                width: f.width
+                height: f.height
+                pixel_format: f.pixel_format
+                bpp: f.bpp
+                stride: f.stride
+                dpi_x: f.dpi_x
+                dpi_y: f.dpi_y
+                pixels: move f.pixels
+                palette: move f.palette
+                icc_profile: move f.icc_profile
+                dds_meta: .None
+            })
+        }
+        return DecodedImage {
+            container_format: img.container_format
+            decoder_clsid: img.decoder_clsid
+            frames: move frames
+            dds_params: .None
+        }
+    }
+    fail HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND }
+}
+
+/// Auto-detect the container format of `data` and decode it.
+pub fn decode_auto(data: [u8]) -> DecodedImage needs { WicExtHost } fails { HrErr } {
+    let .Some(container) = detect_container_format(data) else {
+        fail HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND }
+    }
+    decode_by_container(container, data)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood BMP Decoder & Encoder
+// ---------------------------------------------------------------------------
+
+/// Decode a Windows BMP file (OS/2 core, V1-V5, BI_RGB, BI_BITFIELDS, BI_RLE8, BI_RLE4).
+pub fn decode_bmp(data: [u8]) -> DecodedImage fails { HrErr } {
+    if data.len() < 14u64 || data[0u64] != 0x42u8 || data[1u64] != 0x4Du8 {
+        fail HrErr { code: WINCODEC_ERR_BADHEADER }
+    }
+    let .Some(pix_off_u32) = rd_u32_le(data, 10u64) else {
+        fail HrErr { code: WINCODEC_ERR_BADHEADER }
+    }
+    let pix_off = pix_off_u32.to_u64()
+    let rel: Option<u64> = if pix_off >= 14u64 && pix_off <= data.len() {
+        .Some(pix_off - 14u64)
+    } else {
+        .None
+    }
+    let (frame, _, _) = decode_dib_internal(data[14u64..data.len()], rel, false)?
+    let frames: Vec<DecodedFrame> = Vec.with_capacity(1u64)
+    frames.push(move frame)
+    DecodedImage {
+        container_format: GUID_CONTAINERFORMATBMP
+        decoder_clsid: CLSID_WICBMPDECODER
+        frames: move frames
+        dds_params: .None
+    }
+}
+
+priv fn mask_shift_and_bits(mask: u32) -> (u32, u32) {
+    if mask == 0u32 { return (0u32, 0u32) }
+    let shift = trailing_zeros_u32(mask)
+    let bits = count_ones_u32(mask >> shift)
+    (shift, bits)
+}
+
+priv fn extract_channel_u8(px: u32, mask: u32, shift: u32, bits: u32) -> u8 {
+    if mask == 0u32 || bits == 0u32 { return 0u8 }
+    let v = ((px & mask) >> shift).to_u64()
+    let eff_bits = std.num.min(bits, 32u32).to_u64()
+    let max_v = (1u64 << eff_bits) - 1u64
+    let scaled = (v * 255u64 + max_v / 2u64) / max_v
+    std.num.min(scaled, 255u64).to_u8()
+}
+
+priv fn decode_dib_rle(
+    dib: [u8],
+    pixel_offset: u64,
+    compression: u32,
+    width: u32,
+    height: u32,
+    top_down: bool,
+    dpi_x: f64,
+    dpi_y: f64,
+    move palette: Vec<u32>,
+) -> (DecodedFrame, u64, bool) fails { HrErr } {
+    let out_fmt = if compression == BI_RLE8 { GUID_WICPIXELFORMAT8BPPINDEXED } else { GUID_WICPIXELFORMAT4BPPINDEXED }
+    let out_bpp = if compression == BI_RLE8 { 8u32 } else { 4u32 }
+    let .Some(ds32) = aligned_stride(width, out_bpp) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let dst_stride = ds32.to_u64()
+    let total = checked_image_buf_len(dst_stride, height.to_u64())?
+    let pixels = Vec.zeroed_u8(total)
+    let rle = dib[pixel_offset..dib.len()]
+    let idx = 0u64
+    let x = 0u64
+    let y = 0u64
+    let w = width.to_u64()
+    let h = height.to_u64()
+    while idx + 1u64 < rle.len() && y < h {
+        let count = rle[idx]
+        let val = rle[idx + 1u64]
+        idx += 2u64
+        if count > 0u8 {
+            let dst_row = if top_down { y } else { h - 1u64 - y }
+            if compression == BI_RLE8 {
+                for _ in 0u64..count.to_u64() {
+                    if x < w {
+                        pixels[dst_row * dst_stride + x] = val
+                        x += 1u64
+                    }
+                }
+            } else {
+                let hi = (val >> 4u8) & 0x0Fu8
+                let lo = val & 0x0Fu8
+                for i in 0u64..count.to_u64() {
+                    if x < w {
+                        let nib = if (i & 1u64) == 0u64 { hi } else { lo }
+                        let bo = dst_row * dst_stride + (x / 2u64)
+                        if (x & 1u64) == 0u64 {
+                            pixels[bo] = (pixels[bo] & 0x0Fu8) | (nib << 4u8)
+                        } else {
+                            pixels[bo] = (pixels[bo] & 0xF0u8) | nib
+                        }
+                        x += 1u64
+                    }
+                }
+            }
+        } else if val == 0u8 {
+            x = 0u64
+            y += 1u64
+        } else if val == 1u8 {
+            break
+        } else if val == 2u8 {
+            if idx + 1u64 >= rle.len() { break }
+            x += rle[idx].to_u64()
+            y += rle[idx + 1u64].to_u64()
+            idx += 2u64
+        } else {
+            let n = val.to_u64()
+            let dst_row = if top_down { y } else { h - 1u64 - y }
+            if compression == BI_RLE8 {
+                for _ in 0u64..n {
+                    if idx >= rle.len() { break }
+                    if x < w {
+                        pixels[dst_row * dst_stride + x] = rle[idx]
+                        x += 1u64
+                    }
+                    idx += 1u64
+                }
+                if (n & 1u64) != 0u64 && idx < rle.len() {
+                    idx += 1u64
+                }
+            } else {
+                let nbytes = div_ceil64(n, 2u64)
+                for i in 0u64..n {
+                    let b = if idx + i / 2u64 < rle.len() { rle[idx + i / 2u64] } else { 0u8 }
+                    let nib = if (i & 1u64) == 0u64 { (b >> 4u8) & 0x0Fu8 } else { b & 0x0Fu8 }
+                    if x < w {
+                        let bo = dst_row * dst_stride + (x / 2u64)
+                        if (x & 1u64) == 0u64 {
+                            pixels[bo] = (pixels[bo] & 0x0Fu8) | (nib << 4u8)
+                        } else {
+                            pixels[bo] = (pixels[bo] & 0xF0u8) | nib
+                        }
+                        x += 1u64
+                    }
+                }
+                let advance = (nbytes + 1u64) & (std.u64.MAX ^ 1u64)
+                idx = std.u64.saturating_add(idx, advance)
+            }
+        }
+    }
+    let frame = DecodedFrame {
+        width
+        height
+        pixel_format: out_fmt
+        bpp: out_bpp
+        stride: ds32
+        dpi_x
+        dpi_y
+        pixels: move pixels
+        palette: move palette
+        icc_profile: .None
+        dds_meta: .None
+    }
+    (move frame, std.u64.saturating_add(pixel_offset, idx), top_down)
+}
+
+priv fn decode_dib_internal(
+    dib: [u8],
+    explicit_pixel_offset: Option<u64>,
+    ico_mode: bool,
+) -> (DecodedFrame, u64, bool) fails { HrErr } {
+    let .Some(hs32) = rd_u32_le(dib, 0u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let header_size = hs32.to_u64()
+    if header_size < 12u64 || header_size > dib.len() {
+        fail HrErr { code: WINCODEC_ERR_BADHEADER }
+    }
+    let width = 0u32
+    let raw_height = 0i32
+    let bpp = 0u32
+    let compression = BI_RGB
+    let x_ppm = 0i32
+    let y_ppm = 0i32
+    let clr_used = 0u32
+    let is_core = false
+    if header_size == 12u64 {
+        let .Some(w16) = rd_u16_le(dib, 4u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        let .Some(h16) = rd_u16_le(dib, 6u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        let .Some(b16) = rd_u16_le(dib, 10u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        width = w16.to_u32()
+        raw_height = h16.to_i32()
+        bpp = b16.to_u32()
+        is_core = true
+    } else {
+        if header_size < 40u64 { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        let .Some(wi) = rd_i32_le(dib, 4u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        let .Some(hi) = rd_i32_le(dib, 8u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        if wi <= 0i32 { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        let .Some(b16) = rd_u16_le(dib, 14u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        let .Some(comp) = rd_u32_le(dib, 16u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+        width = wi.cast_unsigned()
+        raw_height = hi
+        bpp = b16.to_u32()
+        compression = comp
+        x_ppm = rd_i32_le(dib, 24u64) ?? 0i32
+        y_ppm = rd_i32_le(dib, 28u64) ?? 0i32
+        clr_used = rd_u32_le(dib, 32u64) ?? 0u32
+    }
+
+    let top_down = raw_height < 0i32
+    let abs_h = abs_i32_to_u32(raw_height)
+    let height = if ico_mode { abs_h / 2u32 } else { abs_h }
+    if width == 0u32 || height == 0u32 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        fail HrErr { code: WINCODEC_ERR_BADHEADER }
+    }
+
+    let r_mask = 0u32
+    let g_mask = 0u32
+    let b_mask = 0u32
+    let a_mask = 0u32
+    let palette_offset = header_size
+    if compression == BI_BITFIELDS {
+        if header_size >= 52u64 {
+            r_mask = rd_u32_le(dib, 40u64) ?? 0u32
+            g_mask = rd_u32_le(dib, 44u64) ?? 0u32
+            b_mask = rd_u32_le(dib, 48u64) ?? 0u32
+            if header_size >= 56u64 { a_mask = rd_u32_le(dib, 52u64) ?? 0u32 }
+        } else {
+            let .Some(rm) = rd_u32_le(dib, header_size) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+            let .Some(gm) = rd_u32_le(dib, header_size + 4u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+            let .Some(bm) = rd_u32_le(dib, header_size + 8u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+            r_mask = rm
+            g_mask = gm
+            b_mask = bm
+            palette_offset = header_size + 12u64
+        }
+    } else if header_size >= 108u64 {
+        r_mask = rd_u32_le(dib, 40u64) ?? 0u32
+        g_mask = rd_u32_le(dib, 44u64) ?? 0u32
+        b_mask = rd_u32_le(dib, 48u64) ?? 0u32
+        a_mask = rd_u32_le(dib, 52u64) ?? 0u32
+    }
+
+    let entry_size = if is_core { 3u64 } else { 4u64 }
+    let num_colors = if bpp <= 8u32 && bpp > 0u32 {
+        let max_c = 1u64 << bpp.to_u64()
+        if clr_used == 0u32 || clr_used.to_u64() > max_c { max_c } else { clr_used.to_u64() }
+    } else {
+        clr_used.to_u64()
+    }
+    let palette: Vec<u32> = Vec.new()
+    if bpp <= 8u32 && bpp > 0u32 {
+        for i in 0u64..num_colors {
+            let off = palette_offset + i * entry_size
+            if off + entry_size <= dib.len() {
+                let b = dib[off].to_u32()
+                let g = dib[off + 1u64].to_u32()
+                let r = dib[off + 2u64].to_u32()
+                palette.push(0xFF00_0000u32 | (r << 16u32) | (g << 8u32) | b)
+            } else {
+                palette.push(0xFF00_0000u32)
+            }
+        }
+    }
+
+    let pal_bytes = std.u64.saturating_mul(num_colors, entry_size)
+    let computed_off = std.u64.saturating_add(palette_offset, pal_bytes)
+    let pixel_offset = explicit_pixel_offset ?? computed_off
+    if pixel_offset > dib.len() { fail HrErr { code: WINCODEC_ERR_BADSTREAMDATA } }
+
+    let dpi_x = if x_ppm > 0i32 { x_ppm.to_f64() * 0.0254f64 } else { 96.0f64 }
+    let dpi_y = if y_ppm > 0i32 { y_ppm.to_f64() * 0.0254f64 } else { 96.0f64 }
+
+    let .Some(ss32) = aligned_stride(width, bpp) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let src_stride = ss32.to_u64()
+    let raw_image_bytes = checked_image_buf_len(src_stride, height.to_u64())?
+
+    if compression == BI_RLE8 || compression == BI_RLE4 {
+        return decode_dib_rle(dib, pixel_offset, compression, width, height, top_down, dpi_x, dpi_y, move palette)?
+    }
+    if compression != BI_RGB && compression != BI_BITFIELDS {
+        fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
+    }
+
+    let pixel_src = dib[pixel_offset..dib.len()]
+    let and_mask_offset = std.u64.saturating_add(pixel_offset, raw_image_bytes)
+    let out_fmt = GUID_WICPIXELFORMAT32BPPBGRA
+    let out_bpp = 32u32
+    let custom_bf = false
+    match bpp {
+        1u32 => { out_fmt = GUID_WICPIXELFORMAT1BPPINDEXED; out_bpp = 1u32 }
+        4u32 => { out_fmt = GUID_WICPIXELFORMAT4BPPINDEXED; out_bpp = 4u32 }
+        8u32 => { out_fmt = GUID_WICPIXELFORMAT8BPPINDEXED; out_bpp = 8u32 }
+        16u32 => {
+            if compression == BI_RGB {
+                out_fmt = GUID_WICPIXELFORMAT16BPPBGR555; out_bpp = 16u32
+            } else if r_mask == 0xF800u32 && g_mask == 0x07E0u32 && b_mask == 0x001Fu32 && a_mask == 0u32 {
+                out_fmt = GUID_WICPIXELFORMAT16BPPBGR565; out_bpp = 16u32
+            } else if r_mask == 0x7C00u32 && g_mask == 0x03E0u32 && b_mask == 0x001Fu32 && a_mask == 0u32 {
+                out_fmt = GUID_WICPIXELFORMAT16BPPBGR555; out_bpp = 16u32
+            } else if r_mask == 0x7C00u32 && g_mask == 0x03E0u32 && b_mask == 0x001Fu32 && a_mask == 0x8000u32 {
+                out_fmt = GUID_WICPIXELFORMAT16BPPBGRA5551; out_bpp = 16u32
+            } else {
+                out_fmt = GUID_WICPIXELFORMAT32BPPBGRA; out_bpp = 32u32; custom_bf = true
+            }
+        }
+        24u32 => { out_fmt = GUID_WICPIXELFORMAT24BPPBGR; out_bpp = 24u32 }
+        32u32 => {
+            let std_rgb = r_mask == 0x00FF_0000u32 && g_mask == 0x0000_FF00u32 && b_mask == 0x0000_00FFu32
+            if compression == BI_RGB {
+                if ico_mode || (std_rgb && a_mask == 0xFF00_0000u32) {
+                    out_fmt = GUID_WICPIXELFORMAT32BPPBGRA; out_bpp = 32u32
+                } else {
+                    out_fmt = GUID_WICPIXELFORMAT32BPPBGR; out_bpp = 32u32
+                }
+            } else if std_rgb && a_mask == 0xFF00_0000u32 {
+                out_fmt = GUID_WICPIXELFORMAT32BPPBGRA; out_bpp = 32u32
+            } else if std_rgb && a_mask == 0u32 {
+                out_fmt = GUID_WICPIXELFORMAT32BPPBGR; out_bpp = 32u32
+            } else {
+                out_fmt = GUID_WICPIXELFORMAT32BPPBGRA; out_bpp = 32u32; custom_bf = true
+            }
+        }
+        _ => fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
+    }
+
+    let .Some(ds32) = aligned_stride(width, out_bpp) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let dst_stride = ds32.to_u64()
+    let dst_total = checked_image_buf_len(dst_stride, height.to_u64())?
+    let pixels = Vec.zeroed_u8(dst_total)
+    let h64 = height.to_u64()
+    let w64 = width.to_u64()
+    if !custom_bf {
+        let copy_row_len = (packed_row_bytes(width, out_bpp) ?? 0u32).to_u64()
+        for y in 0u64..h64 {
+            let sy = if top_down { y } else { h64 - 1u64 - y }
+            let so = sy * src_stride
+            if so < pixel_src.len() {
+                let avail = std.num.min(pixel_src.len() - so, copy_row_len)
+                copy_slice_to_slice(mut pixels.items.slice_mut(0u64, dst_total), y * dst_stride, pixel_src, so, avail)
+            }
+        }
+    } else {
+        let (rs, rb) = mask_shift_and_bits(r_mask)
+        let (gs, gb) = mask_shift_and_bits(g_mask)
+        let (bs, bb) = mask_shift_and_bits(b_mask)
+        let (ash, ab) = mask_shift_and_bits(a_mask)
+        let bps = (bpp / 8u32).to_u64()
+        for y in 0u64..h64 {
+            let sy = if top_down { y } else { h64 - 1u64 - y }
+            let so = sy * src_stride
+            let doff = y * dst_stride
+            for x in 0u64..w64 {
+                let po = so + x * bps
+                let raw = if bps == 2u64 { (rd_u16_le(pixel_src, po) ?? 0u16).to_u32() } else { rd_u32_le(pixel_src, po) ?? 0u32 }
+                let o = doff + x * 4u64
+                pixels[o] = extract_channel_u8(raw, b_mask, bs, bb)
+                pixels[o + 1u64] = extract_channel_u8(raw, g_mask, gs, gb)
+                pixels[o + 2u64] = extract_channel_u8(raw, r_mask, rs, rb)
+                pixels[o + 3u64] = if a_mask != 0u32 { extract_channel_u8(raw, a_mask, ash, ab) } else { 0xFFu8 }
+            }
+        }
+    }
+    let frame = DecodedFrame {
+        width
+        height
+        pixel_format: out_fmt
+        bpp: out_bpp
+        stride: ds32
+        dpi_x
+        dpi_y
+        pixels: move pixels
+        palette: move palette
+        icc_profile: .None
+        dds_meta: .None
+    }
+    (move frame, and_mask_offset, top_down)
+}
+
+/// Encode a single frame as a Windows BMP file.
+pub fn encode_bmp(
+    width: u32,
+    height: u32,
+    pixel_format: port_bytes.Guid,
+    stride: u32,
+    pixels: [u8],
+    palette: [u32],
+    dpi_x: f64,
+    dpi_y: f64,
+) -> Vec<u8> fails { HrErr } {
+    if width == 0u32 || height == 0u32 { fail HrErr { code: E_INVALIDARG } }
+    let bpp = 0u16
+    let use_v4 = false
+    let has_pal = false
+    if pixel_format == GUID_WICPIXELFORMAT24BPPBGR { bpp = 24u16 }
+    else if pixel_format == GUID_WICPIXELFORMAT32BPPBGR { bpp = 32u16 }
+    else if pixel_format == GUID_WICPIXELFORMAT32BPPBGRA { bpp = 32u16; use_v4 = true }
+    else if pixel_format == GUID_WICPIXELFORMAT16BPPBGR555 { bpp = 16u16 }
+    else if pixel_format == GUID_WICPIXELFORMAT8BPPINDEXED { bpp = 8u16; has_pal = true }
+    else if pixel_format == GUID_WICPIXELFORMAT4BPPINDEXED { bpp = 4u16; has_pal = true }
+    else if pixel_format == GUID_WICPIXELFORMAT1BPPINDEXED || pixel_format == GUID_WICPIXELFORMATBLACKWHITE { bpp = 1u16; has_pal = true }
+    else { fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT } }
+
+    let .Some(ds32) = aligned_stride(width, bpp.to_u32()) else { fail HrErr { code: E_INVALIDARG } }
+    let .Some(rb32) = packed_row_bytes(width, bpp.to_u32()) else { fail HrErr { code: E_INVALIDARG } }
+    let dst_stride = ds32.to_u64()
+    let row_bytes = rb32.to_u64()
+    let .Some(img_bytes) = checked_mul64(dst_stride, height.to_u64()) else { fail HrErr { code: E_INVALIDARG } }
+    let info_size = if use_v4 { 108u32 } else { 40u32 }
+    let pal_entries = if has_pal {
+        let max_c = 1u64 << bpp.to_u64()
+        if palette.is_empty() { max_c } else { std.num.min(palette.len(), max_c) }
+    } else {
+        0u64
+    }
+    let off_bits = 14u64 + info_size.to_u64() + pal_entries * 4u64
+    let .Some(file_size) = checked_add64(off_bits, img_bytes) else { fail HrErr { code: E_INVALIDARG } }
+    if file_size > std.u32.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+
+    let out = std.bytes.Bytes.with_capacity(file_size)
+    out.push_byte(0x42u8)
+    out.push_byte(0x4Du8)
+    port_bytes.append_u32_le(mut out, file_size.to_u32())
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u32_le(mut out, off_bits.to_u32())
+
+    port_bytes.append_u32_le(mut out, info_size)
+    port_bytes.append_u32_le(mut out, width)
+    port_bytes.append_u32_le(mut out, height)
+    port_bytes.append_u16_le(mut out, 1u16)
+    port_bytes.append_u16_le(mut out, bpp)
+    port_bytes.append_u32_le(mut out, if use_v4 { BI_BITFIELDS } else { BI_RGB })
+    port_bytes.append_u32_le(mut out, img_bytes.to_u32())
+    let x_ppm = f64_to_i32_pos_round(dpi_x / 0.0254f64, 3780i32)
+    let y_ppm = f64_to_i32_pos_round(dpi_y / 0.0254f64, 3780i32)
+    port_bytes.append_u32_le(mut out, x_ppm.cast_unsigned())
+    port_bytes.append_u32_le(mut out, y_ppm.cast_unsigned())
+    port_bytes.append_u32_le(mut out, pal_entries.to_u32())
+    port_bytes.append_u32_le(mut out, 0u32)
+
+    if use_v4 {
+        port_bytes.append_u32_le(mut out, 0x00FF_0000u32)
+        port_bytes.append_u32_le(mut out, 0x0000_FF00u32)
+        port_bytes.append_u32_le(mut out, 0x0000_00FFu32)
+        port_bytes.append_u32_le(mut out, 0xFF00_0000u32)
+        port_bytes.append_u32_le(mut out, 0x7352_4742u32)
+        for _ in 0u64..48u64 { out.push_byte(0u8) }
+    }
+
+    for i in 0u64..pal_entries {
+        let c = if i < palette.len() {
+            palette[i]
+        } else {
+            let v = if pal_entries > 1u64 { ((i * 255u64) / (pal_entries - 1u64)).to_u32() } else { 0u32 }
+            0xFF00_0000u32 | (v << 16u32) | (v << 8u32) | v
+        }
+        out.push_byte((c & 0xFFu32).to_u8())
+        out.push_byte(((c >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte(((c >> 16u32) & 0xFFu32).to_u8())
+        out.push_byte(0u8)
+    }
+
+    let src_stride = stride.to_u64()
+    let h64 = height.to_u64()
+    for dr in 0u64..h64 {
+        let sr = h64 - 1u64 - dr
+        let so = sr * src_stride
+        if so + row_bytes > pixels.len() { fail HrErr { code: E_INVALIDARG } }
+        out.push_bytes(pixels[so..so + row_bytes])
+        for _ in row_bytes..dst_stride { out.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood ICO Decoder (Multi-Frame DIB + Embedded PNG)
+// ---------------------------------------------------------------------------
+
+priv fn icon_dir_count(data: [u8]) -> u64 fails { HrErr } {
+    let .Some(count) = rd_u16_le(data, 4u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let r0 = rd_u16_le(data, 0u64) ?? 1u16
+    let r2 = rd_u16_le(data, 2u64) ?? 0u16
+    if r0 != 0u16 || (r2 != 1u16 && r2 != 2u16) || count == 0u16 {
+        fail HrErr { code: WINCODEC_ERR_BADHEADER }
+    }
+    let dir_end = 6u64 + count.to_u64() * 16u64
+    if dir_end > data.len() { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    count.to_u64()
+}
+
+priv fn icon_payload_span(data: [u8], count: u64, index: u64) -> (u64, u64) fails { HrErr } {
+    if index >= count { fail HrErr { code: WINCODEC_ERR_FRAMEMISSING } }
+    let eoff = 6u64 + index * 16u64
+    let .Some(len32) = rd_u32_le(data, eoff + 8u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let .Some(start32) = rd_u32_le(data, eoff + 12u64) else { fail HrErr { code: WINCODEC_ERR_BADHEADER } }
+    let len = len32.to_u64()
+    let start = start32.to_u64()
+    if start < 6u64 + count * 16u64 || len == 0u64 || len > MAX_STREAM_BYTES {
+        fail HrErr { code: WINCODEC_ERR_BADSTREAMDATA }
+    }
+    let .Some(end) = checked_add64(start, len) else { fail HrErr { code: WINCODEC_ERR_BADSTREAMDATA } }
+    if end > data.len() { fail HrErr { code: WINCODEC_ERR_BADSTREAMDATA } }
+    (start, end)
+}
+
+/// Decode a single ICO frame by `index`, returning `(frame, total_frame_count)`.
+pub fn decode_ico_frame(data: [u8], index: u32) -> (DecodedFrame, u32) fails { HrErr } {
+    let count = icon_dir_count(data)?
+    let (start, end) = icon_payload_span(data, count, index.to_u64())?
+    let frame = decode_icon_payload(data[start..end])?
+    (move frame, count.to_u32())
+}
+
+/// Decode all frames of a multi-frame ICO/CUR container.
+pub fn decode_ico(data: [u8]) -> DecodedImage fails { HrErr } {
+    let count = icon_dir_count(data)?
+    let frames: Vec<DecodedFrame> = Vec.with_capacity(count)
+    let remaining = MAX_IMAGE_BYTES
+    for i in 0u64..count {
+        let (start, end) = icon_payload_span(data, count, i)?
+        let frame = decode_icon_payload(data[start..end])?
+        let icc_len = if frame.icc_profile is .Some(p) { p.len() } else { 0u64 }
+        if frame.pixels.len() > remaining || icc_len > remaining - frame.pixels.len() {
+            fail HrErr { code: WINCODEC_ERR_IMAGESIZEOUTOFRANGE }
+        }
+        remaining -= frame.pixels.len() + icc_len
+        frames.push(move frame)
+    }
+    DecodedImage {
+        container_format: GUID_CONTAINERFORMATICO
+        decoder_clsid: CLSID_WICICODECODER
+        frames: move frames
+        dds_params: .None
+    }
+}
+
+priv fn decode_icon_payload(data: [u8]) -> DecodedFrame fails { HrErr } {
+    if bytes_eq_at(data, 0u64, PNG_SIGNATURE) {
+        let img = decode_png(data)?
+        if img.frames.is_empty() { fail HrErr { code: WINCODEC_ERR_BADIMAGE } }
+        let .Ok(f) = try img.frames.remove(0u64) else { fail HrErr { code: WINCODEC_ERR_BADIMAGE } }
+        return frame_to_bgra32(move f)?
+    }
+    let (dib, and_off, top_down) = decode_dib_internal(data, .None, true)?
+    let alpha_plane = dib.bpp == 32u32
+    let bgra = frame_to_bgra32(move dib)?
+    if alpha_plane {
+        let has_nonzero = false
+        let i = 3u64
+        while i < bgra.pixels.len() {
+            if bgra.pixels[i] != 0u8 { has_nonzero = true; break }
+            i += 4u64
+        }
+        if has_nonzero { return move bgra }
+        let j = 3u64
+        while j < bgra.pixels.len() {
+            bgra.pixels[j] = 0xFFu8
+            j += 4u64
+        }
+    }
+    let .Some(row32) = aligned_stride(bgra.width, 1u32) else { fail HrErr { code: WINCODEC_ERR_BADIMAGE } }
+    let row = row32.to_u64()
+    let h = bgra.height.to_u64()
+    let w = bgra.width.to_u64()
+    let mask_len = checked_image_buf_len(row, h)?
+    if and_off > data.len() || data.len() - and_off < mask_len {
+        return move bgra
+    }
+    let stride = bgra.stride.to_u64()
+    for y in 0u64..h {
+        let my = if top_down { y } else { h - 1u64 - y }
+        let mrow = and_off + my * row
+        let prow = y * stride
+        for x in 0u64..w {
+            let bit = 0x80u8 >> (x % 8u64).to_u8()
+            let po = prow + x * 4u64
+            if (data[mrow + x / 8u64] & bit) != 0u8 {
+                bgra.pixels[po] = 0u8
+                bgra.pixels[po + 1u64] = 0u8
+                bgra.pixels[po + 2u64] = 0u8
+                bgra.pixels[po + 3u64] = 0u8
+            } else {
+                bgra.pixels[po + 3u64] = 0xFFu8
+            }
+        }
+    }
+    move bgra
+}
+
+priv fn frame_to_bgra32(move frame: DecodedFrame) -> DecodedFrame fails { HrErr } {
+    if frame.pixel_format == GUID_WICPIXELFORMAT32BPPBGRA { return move frame }
+    let w = frame.width
+    let h = frame.height
+    let .Some(dst_stride) = checked_mul32(w, 4u32) else { fail HrErr { code: E_INVALIDARG } }
+    let total = checked_image_buf_len(dst_stride.to_u64(), h.to_u64())?
+    let dst = Vec.zeroed_u8(total)
+    let empty_pal: [u32; 0] = []
+    convert_buffer(
+        frame.pixel_format,
+        frame.pixels.view_of(),
+        frame.stride,
+        frame.palette.view_of(),
+        GUID_WICPIXELFORMAT32BPPBGRA,
+        mut dst.items.slice_mut(0u64, total),
+        dst_stride,
+        empty_pal,
+        w,
+        h,
+        0.0f64,
+    )?
+    DecodedFrame {
+        width: w
+        height: h
+        pixel_format: GUID_WICPIXELFORMAT32BPPBGRA
+        bpp: 32u32
+        stride: dst_stride
+        dpi_x: frame.dpi_x
+        dpi_y: frame.dpi_y
+        pixels: move dst
+        palette: Vec.new()
+        icc_profile: move frame.icc_profile
+        dds_meta: .None
+    }
+}

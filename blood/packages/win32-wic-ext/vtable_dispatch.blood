@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/objects.rs and factory.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Internal COM vtable thunk dispatcher covering all 346 `VT_*` slots across
+/// all 27 WIC COM interface vtables (`VTHUNK_BASE..VTHUNK_END`).
+namespace win32_wic_ext
+
+priv fn dispatch_vt_imaging_factory(
+    mut s: WicExtState,
+    slot: u32,
+    pva: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    match slot {
+        0u32 => hr_to_rax(fac_qi(mut s, pva, a1, a2))
+        1u32 => com_generic_add_ref(mut s, pva).to_u64()
+        2u32 => fac_release(mut s, pva).to_u64()
+        3u32 => hr_to_rax(fac_create_decoder_from_filename(mut s, pva, a1, low_u32(a3), a5))
+        4u32 => hr_to_rax(fac_create_decoder_from_stream(mut s, a1, a4))
+        5u32 => hr_to_rax(fac_create_decoder_from_file_handle(mut s, pva, a1, a4))
+        6u32 => hr_to_rax(fac_create_component_info(mut s, a1, a2))
+        7u32 => hr_to_rax(fac_create_decoder(mut s, a1, a3))
+        8u32 => hr_to_rax(fac_create_encoder(mut s, a1, a3))
+        9u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_palette(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        10u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_format_converter(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        11u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_bitmap_scaler(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        12u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_bitmap_clipper(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        13u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_bitmap_flip_rotator(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        14u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_stream(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        15u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_color_context(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        16u32 => {
+            if a1 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let obj = new_wic_color_transform(mut s)
+            hr_to_rax(fac_out_opt(a1, obj))
+        }
+        17u32 => hr_to_rax(fac_create_bitmap(mut s, low_u32(a1), low_u32(a2), a3, a5))
+        18u32 => hr_to_rax(create_bitmap_from_source_rect_impl(mut s, a1, .None, low_u32(a2), a3))
+        19u32 => {
+            let rc = WicRect { x: low_i32(a2), y: low_i32(a3), width: low_i32(a4), height: low_i32(a5) }
+            hr_to_rax(create_bitmap_from_source_rect_impl(mut s, a1, .Some(rc), WIC_BITMAP_CACHE_ON_LOAD, a6))
+        }
+        20u32 => hr_to_rax(fac_create_bitmap_from_memory(mut s, low_u32(a1), low_u32(a2), a3, low_u32(a4), low_u32(a5), a6, a7))
+        21u32 => hr_to_rax(fac_create_bitmap_from_hbitmap(mut s, a1, low_u32(a3), a4))
+        22u32 => {
+            write_null_out(a2)
+            hr_to_rax(E_NOTIMPL)
+        }
+        23u32 => hr_to_rax(fac_create_component_enumerator(mut s, low_u32(a1), a3))
+        24u32 => {
+            write_null_out(a2)
+            hr_to_rax(E_NOTIMPL)
+        }
+        25u32 => {
+            write_null_out(a2)
+            hr_to_rax(E_NOTIMPL)
+        }
+        26u32 => {
+            write_null_out(a3)
+            hr_to_rax(E_NOTIMPL)
+        }
+        27u32 => {
+            write_null_out(a3)
+            hr_to_rax(E_NOTIMPL)
+        }
+        28u32 => {
+            write_null_out(a2)
+            hr_to_rax(E_NOTIMPL)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vt_codec_info(
+    mut s: WicExtState,
+    slot: u32,
+    is_decoder: bool,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    match slot {
+        0u32 => hr_to_rax(ci_qi(mut s, a0, a1, a2))
+        1u32 => com_generic_add_ref(mut s, a0).to_u64()
+        2u32 => ci_release(mut s, a0).to_u64()
+        3u32 => hr_to_rax(ci_get_type(s, a0, a1))
+        4u32 => hr_to_rax(ci_get_clsid(s, a0, a1))
+        5u32 => hr_to_rax(write_u32_out(a1, WIC_COMPONENT_SIGNED | WIC_COMPONENT_SAFE))
+        6u32 => hr_to_rax(write_wic_string("Microsoft Corporation", low_u32(a1), a2, a3))
+        7u32 => hr_to_rax(write_guid_out(a1, GUID_VENDORMICROSOFT))
+        8u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+        9u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+        10u32 => hr_to_rax(ci_get_friendly_name(s, a0, low_u32(a1), a2, a3))
+        11u32 => hr_to_rax(ci_get_container_format(s, a0, a1))
+        12u32 => hr_to_rax(ci_get_pixel_formats(s, a0, low_u32(a1), a2, a3))
+        13u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+        14u32 => hr_to_rax(write_wic_string("", low_u32(a1), a2, a3))
+        15u32 => hr_to_rax(write_wic_string("", low_u32(a1), a2, a3))
+        16u32 => hr_to_rax(ci_get_mime_types(s, a0, low_u32(a1), a2, a3))
+        17u32 => hr_to_rax(ci_get_file_extensions(s, a0, low_u32(a1), a2, a3))
+        18u32 => hr_to_rax(ci_get_flag(s, a0, 0u32, a1))
+        19u32 => hr_to_rax(ci_get_flag(s, a0, 1u32, a1))
+        20u32 => hr_to_rax(ci_get_flag(s, a0, 2u32, a1))
+        21u32 => hr_to_rax(ci_get_flag(s, a0, 3u32, a1))
+        22u32 => hr_to_rax(ci_matches_mime(s, a0, a1, a2))
+        23u32 => if is_decoder {
+            hr_to_rax(di_get_patterns(a3, a4))
+        } else {
+            hr_to_rax(ei_create_instance(mut s, a0, a1))
+        }
+        24u32 if is_decoder => hr_to_rax(di_matches_pattern(mut s, a0, a1, a2))
+        25u32 if is_decoder => hr_to_rax(di_create_instance(mut s, a0, a1))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vt_stream(
+    mut s: WicExtState,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    match slot {
+        0u32 => hr_to_rax(stm_qi(mut s, a0, a1, a2))
+        1u32 => com_generic_add_ref(mut s, a0).to_u64()
+        2u32 => stm_release(mut s, a0).to_u64()
+        3u32 => hr_to_rax(stm_read(mut s, a0, a1, low_u32(a2), a3))
+        4u32 => hr_to_rax(stm_write(mut s, a0, a1, low_u32(a2), a3))
+        5u32 => hr_to_rax(stm_seek(mut s, a0, a1.cast_signed(), low_u32(a2), a3))
+        6u32 => hr_to_rax(stm_set_size(mut s, a0, a1))
+        7u32 => hr_to_rax(E_NOTIMPL)
+        8u32 => hr_to_rax(stm_commit(s, a0))
+        9u32 => hr_to_rax(E_NOTIMPL)
+        10u32 => hr_to_rax(E_NOTIMPL)
+        11u32 => hr_to_rax(E_NOTIMPL)
+        12u32 => hr_to_rax(stm_stat(s, a0, a1))
+        13u32 => {
+            write_null_out(a1)
+            hr_to_rax(E_NOTIMPL)
+        }
+        14u32 => hr_to_rax(stm_init_from_istream(mut s, a0, a1))
+        15u32 => hr_to_rax(stm_init_from_filename(mut s, a0, a1, low_u32(a2)))
+        16u32 => hr_to_rax(stm_init_from_memory(mut s, a0, a1, low_u32(a2)))
+        17u32 => hr_to_rax(stm_init_from_istream_region(mut s, a0, a1, a2, a3))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vt_pfi(
+    mut s: WicExtState,
+    slot: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u32 => hr_to_rax(pfi_qi(mut s, a0, a1, a2))
+        1u32 => com_generic_add_ref(mut s, a0).to_u64()
+        2u32 => pfi_release(mut s, a0).to_u64()
+        3u32 => hr_to_rax(write_u32_out(a1, WIC_PIXEL_FORMAT))
+        4u32 => hr_to_rax(pfi_get_clsid(s, a0, a1))
+        5u32 => hr_to_rax(write_u32_out(a1, WIC_COMPONENT_SIGNED | WIC_COMPONENT_SAFE))
+        6u32 => hr_to_rax(write_wic_string("Microsoft Corporation", low_u32(a1), a2, a3))
+        7u32 => hr_to_rax(write_guid_out(a1, GUID_VENDORMICROSOFT))
+        8u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+        9u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+        10u32 => hr_to_rax(pfi_get_friendly_name(s, a0, low_u32(a1), a2, a3))
+        11u32 => hr_to_rax(pfi_get_clsid(s, a0, a1))
+        12u32 => hr_to_rax(pfi_get_color_context(mut s, a1))
+        13u32 => hr_to_rax(pfi_get_bpp(s, a0, a1))
+        14u32 => hr_to_rax(pfi_get_channel_count(s, a0, a1))
+        15u32 => hr_to_rax(pfi_get_channel_mask(s, a0, low_u32(a1), low_u32(a2), a3, a4))
+        16u32 => hr_to_rax(pfi_supports_transparency(s, a0, a1))
+        17u32 => hr_to_rax(pfi_get_numeric_repr(s, a0, a1))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vt_decoder_and_frame(
+    mut s: WicExtState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if tid < VT_DDS_DECODER {
+        match tid - VT_DECODER {
+            0u32 => hr_to_rax(dec_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => dec_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(dec_query_capability(mut s, a0, a1, a2))
+            4u32 => hr_to_rax(dec_initialize(mut s, a0, a1))
+            5u32 => hr_to_rax(dec_get_container_format(s, a0, a1))
+            6u32 => hr_to_rax(dec_get_decoder_info(mut s, a0, a1))
+            7u32 => hr_to_rax(dec_copy_palette(mut s, a0, a1))
+            8u32 => hr_to_rax(dec_get_metadata_reader(mut s, a0, a1))
+            9u32 => {
+                write_null_out(a1)
+                hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            }
+            10u32 => hr_to_rax(dec_get_color_contexts(a3))
+            11u32 => {
+                write_null_out(a1)
+                hr_to_rax(WINCODEC_ERR_CODECNOTHUMBNAIL)
+            }
+            12u32 => hr_to_rax(dec_get_frame_count(s, a0, a1))
+            13u32 => hr_to_rax(dec_get_frame(mut s, a0, low_u32(a1), a2))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_FRAME_DECODE {
+        let pva = resolve_secondary(a0) ?? 0u64
+        match tid - VT_DDS_DECODER {
+            0u32 => hr_to_rax(dec_qi(mut s, pva, a1, a2))
+            1u32 => com_generic_add_ref(mut s, pva).to_u64()
+            2u32 => dec_release(mut s, pva).to_u64()
+            3u32 => hr_to_rax(dds_dec_get_parameters(s, a0, a1))
+            4u32 => hr_to_rax(dds_dec_get_frame(mut s, a0, low_u32(a1), low_u32(a2), low_u32(a3), a4))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_DDS_FRAME_DECODE {
+        match tid - VT_FRAME_DECODE {
+            0u32 => hr_to_rax(frame_dec_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => frame_dec_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(frame_dec_get_size(s, a0, a1, a2))
+            4u32 => hr_to_rax(frame_dec_get_pixel_format(s, a0, a1))
+            5u32 => hr_to_rax(frame_dec_get_resolution(s, a0, a1, a2))
+            6u32 => hr_to_rax(frame_dec_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(frame_dec_copy_pixels(s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(frame_dec_get_metadata_reader(mut s, a0, a1))
+            9u32 => hr_to_rax(frame_dec_get_color_contexts(mut s, a0, low_u32(a1), a2, a3))
+            10u32 => hr_to_rax(frame_dec_get_thumbnail(mut s, a0, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else {
+        let pva = resolve_secondary(a0) ?? 0u64
+        match tid - VT_DDS_FRAME_DECODE {
+            0u32 => hr_to_rax(frame_dec_qi(mut s, pva, a1, a2))
+            1u32 => com_generic_add_ref(mut s, pva).to_u64()
+            2u32 => frame_dec_release(mut s, pva).to_u64()
+            3u32 => hr_to_rax(dds_frame_get_size_in_blocks(s, a0, a1, a2))
+            4u32 => hr_to_rax(dds_frame_get_format_info(s, a0, a1))
+            5u32 => hr_to_rax(dds_frame_copy_blocks(s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dispatch_vt_encoder(
+    mut s: WicExtState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    xmm1: u64,
+    xmm2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if tid < VT_FRAME_ENCODE {
+        match tid - VT_ENCODER {
+            0u32 => hr_to_rax(enc_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => enc_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(enc_initialize(mut s, a0, a1))
+            4u32 => hr_to_rax(enc_get_container_format(s, a0, a1))
+            5u32 => hr_to_rax(enc_get_encoder_info(mut s, a0, a1))
+            6u32 => hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            7u32 => hr_to_rax(enc_set_palette(mut s, a0, a1))
+            8u32 => hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            9u32 => hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            10u32 => hr_to_rax(enc_create_new_frame(mut s, a0, a1, a2))
+            11u32 => hr_to_rax(enc_commit(mut s, a0))
+            12u32 => {
+                write_null_out(a1)
+                hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            }
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else {
+        match tid - VT_FRAME_ENCODE {
+            0u32 => hr_to_rax(fe_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => fe_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(fe_initialize(mut s, a0))
+            4u32 => hr_to_rax(fe_set_size(mut s, a0, low_u32(a1), low_u32(a2)))
+            5u32 => hr_to_rax(fe_set_resolution(mut s, a0, xmm1, xmm2))
+            6u32 => hr_to_rax(fe_set_pixel_format(mut s, a0, a1))
+            7u32 => hr_to_rax(S_OK)
+            8u32 => hr_to_rax(fe_set_palette(mut s, a0, a1))
+            9u32 => hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            10u32 => hr_to_rax(fe_write_pixels(mut s, a0, low_u32(a1), low_u32(a2), low_u32(a3), a4))
+            11u32 => hr_to_rax(fe_write_source(mut s, a0, a1, a2))
+            12u32 => hr_to_rax(fe_commit(mut s, a0))
+            13u32 => {
+                write_null_out(a1)
+                hr_to_rax(WINCODEC_ERR_UNSUPPORTEDOPERATION)
+            }
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dispatch_vt_pal_cc_bmp(
+    mut s: WicExtState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    xmm1: u64,
+    xmm2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if tid < VT_COLOR_CTX {
+        match tid - VT_PALETTE {
+            0u32 => hr_to_rax(pal_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => pal_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(pal_init_predefined(mut s, a0, low_u32(a1), low_i32(a2)))
+            4u32 => hr_to_rax(pal_init_custom(mut s, a0, a1, low_u32(a2)))
+            5u32 => hr_to_rax(pal_init_from_bitmap(mut s, a0, a1, low_u32(a2), low_i32(a3)))
+            6u32 => hr_to_rax(pal_init_from_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(pal_get_type(s, a0, a1))
+            8u32 => hr_to_rax(pal_get_color_count(s, a0, a1))
+            9u32 => hr_to_rax(pal_get_colors(s, a0, low_u32(a1), a2, a3))
+            10u32 => hr_to_rax(pal_is_bw(s, a0, a1))
+            11u32 => hr_to_rax(pal_is_gray(s, a0, a1))
+            12u32 => hr_to_rax(pal_has_alpha(s, a0, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_BITMAP {
+        match tid - VT_COLOR_CTX {
+            0u32 => hr_to_rax(cc_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => cc_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(cc_init_from_filename(mut s, a0, a1))
+            4u32 => hr_to_rax(cc_init_from_memory(mut s, a0, a1, low_u32(a2)))
+            5u32 => hr_to_rax(cc_init_from_exif(mut s, a0, low_u32(a1)))
+            6u32 => hr_to_rax(cc_get_type(s, a0, a1))
+            7u32 => hr_to_rax(cc_get_profile_bytes(s, a0, low_u32(a1), a2, a3))
+            8u32 => hr_to_rax(cc_get_exif_color_space(s, a0, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_BITMAP_LOCK {
+        match tid - VT_BITMAP {
+            0u32 => hr_to_rax(bmp_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => bmp_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(bmp_get_size(s, a0, a1, a2))
+            4u32 => hr_to_rax(bmp_get_pixel_format(s, a0, a1))
+            5u32 => hr_to_rax(bmp_get_resolution(s, a0, a1, a2))
+            6u32 => hr_to_rax(bmp_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(bmp_copy_pixels(s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(bmp_lock(mut s, a0, a1, low_u32(a2), a3))
+            9u32 => hr_to_rax(bmp_set_palette(mut s, a0, a1))
+            10u32 => hr_to_rax(bmp_set_resolution(mut s, a0, xmm1, xmm2))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else {
+        match tid - VT_BITMAP_LOCK {
+            0u32 => hr_to_rax(lock_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => lock_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(lock_get_size(s, a0, a1, a2))
+            4u32 => hr_to_rax(lock_get_stride(s, a0, a1))
+            5u32 => hr_to_rax(lock_get_data_pointer(s, a0, a1, a2))
+            6u32 => hr_to_rax(lock_get_pixel_format(s, a0, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dispatch_vt_transforms(
+    mut s: WicExtState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if tid < VT_SCALER {
+        match tid - VT_CONVERTER {
+            0u32 => hr_to_rax(conv_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => conv_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(conv_get_size(mut s, a0, a1, a2))
+            4u32 => hr_to_rax(conv_get_pixel_format(s, a0, a1))
+            5u32 => hr_to_rax(conv_get_resolution(mut s, a0, a1, a2))
+            6u32 => hr_to_rax(conv_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(conv_copy_pixels(mut s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(conv_initialize(mut s, a0, a1, a2, low_u32(a3), a4, a5, low_u32(a6)))
+            9u32 => hr_to_rax(conv_can_convert(a0, a1, a2, a3))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_FLIP_ROTATOR {
+        match tid - VT_SCALER {
+            0u32 => hr_to_rax(scaler_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => scaler_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(scaler_get_size(s, a0, a1, a2))
+            4u32 => hr_to_rax(scaler_get_pixel_format(s, a0, a1))
+            5u32 => hr_to_rax(scaler_get_resolution(mut s, a0, a1, a2))
+            6u32 => hr_to_rax(scaler_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(scaler_copy_pixels(mut s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(scaler_initialize(mut s, a0, a1, low_u32(a2), low_u32(a3), low_u32(a4)))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_CLIPPER {
+        match tid - VT_FLIP_ROTATOR {
+            0u32 => hr_to_rax(fr_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => fr_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(fr_get_size(mut s, a0, a1, a2))
+            4u32 => hr_to_rax(fr_get_pixel_format(mut s, a0, a1))
+            5u32 => hr_to_rax(fr_get_resolution(mut s, a0, a1, a2))
+            6u32 => hr_to_rax(fr_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(fr_copy_pixels(mut s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(fr_initialize(mut s, a0, a1, low_u32(a2)))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_COLOR_TRANSFORM {
+        match tid - VT_CLIPPER {
+            0u32 => hr_to_rax(clip_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => clip_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(clip_get_size(s, a0, a1, a2))
+            4u32 => hr_to_rax(clip_get_pixel_format(mut s, a0, a1))
+            5u32 => hr_to_rax(clip_get_resolution(mut s, a0, a1, a2))
+            6u32 => hr_to_rax(clip_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(clip_copy_pixels(mut s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(clip_initialize(mut s, a0, a1, a2))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else {
+        match tid - VT_COLOR_TRANSFORM {
+            0u32 => hr_to_rax(ct_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => ct_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(ct_get_size(mut s, a0, a1, a2))
+            4u32 => hr_to_rax(ct_get_pixel_format(mut s, a0, a1))
+            5u32 => hr_to_rax(ct_get_resolution(mut s, a0, a1, a2))
+            6u32 => hr_to_rax(ct_copy_palette(mut s, a0, a1))
+            7u32 => hr_to_rax(ct_copy_pixels(mut s, a0, a1, low_u32(a2), low_u32(a3), a4))
+            8u32 => hr_to_rax(ct_initialize(mut s, a0, a1, a4))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dispatch_vt_misc(
+    mut s: WicExtState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if tid < VT_ENUM_STRING {
+        match tid - VT_PROP_BAG {
+            0u32 => hr_to_rax(pb_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => pb_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(pb_read(low_u32(a1), a5))
+            4u32 => hr_to_rax(S_OK)
+            5u32 => hr_to_rax(pb_count(a1))
+            6u32 => hr_to_rax(pb_get_info(a4))
+            7u32 => hr_to_rax(E_NOTIMPL)
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_MQR {
+        match tid - VT_ENUM_STRING {
+            0u32 => hr_to_rax(es_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => es_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(es_next(a3))
+            4u32 => hr_to_rax(if low_u32(a1) == 0u32 { S_OK } else { S_FALSE })
+            5u32 => hr_to_rax(S_OK)
+            6u32 => hr_to_rax(es_clone(mut s, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_PFI {
+        match tid - VT_MQR {
+            0u32 => hr_to_rax(mqr_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => mqr_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(mqr_get_container(s, a0, a1))
+            4u32 => hr_to_rax(mqr_get_location(a0, low_u32(a1), a2, a3))
+            5u32 => hr_to_rax(mqr_get_metadata_by_name(a1))
+            6u32 => hr_to_rax(mqr_get_enumerator(mut s, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_DECODER_INFO {
+        dispatch_vt_pfi(mut s, tid - VT_PFI, a0, a1, a2, a3, a4)
+    } else if tid < VT_ENCODER_INFO {
+        dispatch_vt_codec_info(mut s, tid - VT_DECODER_INFO, true, a0, a1, a2, a3, a4)
+    } else if tid < VT_CONVERTER_INFO {
+        dispatch_vt_codec_info(mut s, tid - VT_ENCODER_INFO, false, a0, a1, a2, a3, a4)
+    } else if tid < VT_ENUM_UNKNOWN {
+        match tid - VT_CONVERTER_INFO {
+            0u32 => hr_to_rax(fci_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => fci_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(write_u32_out(a1, WIC_PIXEL_FORMAT_CONVERTER))
+            4u32 => hr_to_rax(write_guid_out(a1, CLSID_WICDEFAULTFORMATCONVERTER))
+            5u32 => hr_to_rax(write_u32_out(a1, WIC_COMPONENT_SIGNED | WIC_COMPONENT_SAFE))
+            6u32 => hr_to_rax(write_wic_string("Microsoft Corporation", low_u32(a1), a2, a3))
+            7u32 => hr_to_rax(write_guid_out(a1, GUID_VENDORMICROSOFT))
+            8u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+            9u32 => hr_to_rax(write_wic_string("1.0.0.0", low_u32(a1), a2, a3))
+            10u32 => hr_to_rax(write_wic_string("Default Pixel Format Converter", low_u32(a1), a2, a3))
+            11u32 => hr_to_rax(fci_get_pixel_formats(low_u32(a1), a2, a3))
+            12u32 => hr_to_rax(fci_create_instance(mut s, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else {
+        match tid - VT_ENUM_UNKNOWN {
+            0u32 => hr_to_rax(eu_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => eu_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(eu_next(mut s, a0, low_u32(a1), a2, a3))
+            4u32 => hr_to_rax(eu_skip(mut s, a0, low_u32(a1)))
+            5u32 => hr_to_rax(eu_reset(mut s, a0))
+            6u32 => hr_to_rax(eu_clone(mut s, a0, a1))
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn dispatch_vthunk_raw(
+    mut s: WicExtState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    xmm1: u64,
+    xmm2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if tid < VT_IMAGING_FACTORY {
+        match tid - VT_CLASS_FACTORY {
+            0u32 => hr_to_rax(clf_qi(mut s, a0, a1, a2))
+            1u32 => com_generic_add_ref(mut s, a0).to_u64()
+            2u32 => clf_release(mut s, a0).to_u64()
+            3u32 => hr_to_rax(clf_create_instance(mut s, a0, a1, a2, a3))
+            4u32 => hr_to_rax(S_OK)
+            _ => hr_to_rax(E_NOTIMPL)
+        }
+    } else if tid < VT_COMPONENT_FACTORY {
+        dispatch_vt_imaging_factory(mut s, tid - VT_IMAGING_FACTORY, a0, a1, a2, a3, a4, a5, a6, a7)
+    } else if tid < VT_DECODER {
+        let slot = tid - VT_COMPONENT_FACTORY
+        if slot <= 27u32 {
+            let pva = resolve_secondary(a0) ?? 0u64
+            dispatch_vt_imaging_factory(mut s, slot, pva, a1, a2, a3, a4, a5, a6, a7)
+        } else if slot <= 29u32 {
+            write_null_out(a5)
+            hr_to_rax(E_NOTIMPL)
+        } else if slot == 30u32 {
+            write_null_out(a4)
+            hr_to_rax(E_NOTIMPL)
+        } else if slot == 31u32 {
+            write_null_out(a3)
+            hr_to_rax(E_NOTIMPL)
+        } else if slot <= 33u32 {
+            write_null_out(a2)
+            hr_to_rax(E_NOTIMPL)
+        } else {
+            if a3 == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let bag = new_wic_property_bag(mut s)
+            hr_to_rax(fac_out_opt(a3, bag))
+        }
+    } else if tid < VT_ENCODER {
+        dispatch_vt_decoder_and_frame(mut s, tid, a0, a1, a2, a3, a4)
+    } else if tid < VT_STREAM {
+        dispatch_vt_encoder(mut s, tid, a0, a1, a2, a3, a4, xmm1, xmm2)
+    } else if tid < VT_PALETTE {
+        dispatch_vt_stream(mut s, tid - VT_STREAM, a0, a1, a2, a3)
+    } else if tid < VT_CONVERTER {
+        dispatch_vt_pal_cc_bmp(mut s, tid, a0, a1, a2, a3, a4, xmm1, xmm2)
+    } else if tid < VT_PROP_BAG {
+        dispatch_vt_transforms(mut s, tid, a0, a1, a2, a3, a4, a5, a6)
+    } else {
+        dispatch_vt_misc(mut s, tid, a0, a1, a2, a3, a4, a5)
+    }
+}

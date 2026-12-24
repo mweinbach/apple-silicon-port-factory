@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs.rs and submodules
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Package ABI constants (slot `0x3A`, `0xFFFF_4000_3A00_0000`), `Win64Args`
+/// (with `xmm0..xmm3` for Win64 `f64` parameters), `WicExtState` with
+/// idempotent `.destroy()` / `.destroy_with_host()`, guest `PROT_RW` arena and
+/// buffer helpers, and internal COM vtable thunk ranges for `win32_wic_ext`.
+namespace win32_wic_ext
+
+/// Package ABI contract version for `win32_wic_ext`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DLL_WINDOWSCODECS: str = "windowscodecs.dll"
+
+/// Reserved 16 MiB synthetic dispatch base for Wave W3 slice `0x3A`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3A00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of locally dispatched `.FnPtr` exports (`0..111`).
+pub const EXPORT_COUNT: u64 = 111u64
+/// Exclusive upper bound of the exported-function dispatch sub-band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `.DataPtr` exports (`0` for `win32_wic_ext`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0` for `win32_wic_ext`).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Base VA for internal COM vtable thunks (strictly inside slot `0x3A`).
+pub const VTHUNK_BASE: u64 = 0xFFFF_4000_3A10_0000u64
+/// Total internal COM vtable thunk slots across all 27 interface vtables.
+pub const VTHUNK_COUNT: u64 = 346u64
+/// Exclusive upper bound of the internal COM vtable thunk sub-band.
+pub const VTHUNK_END: u64 = VTHUNK_BASE + (VTHUNK_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the 16 MiB slot `0x3A` band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_3B00_0000u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+/// Maximum nested in-process COM self-call depth (guards cyclic wrappers).
+priv const MAX_COM_CALL_DEPTH: u32 = 64u32
+/// Heap vs. `vm_alloc` threshold for guest-visible pixel/staging buffers.
+priv const VM_BUF_THRESHOLD: u64 = 32u64 * 1024u64
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 8u64 * 1024u64
+
+// Contiguous internal vtable thunk ranges (index offsets from `VTHUNK_BASE`).
+pub const VT_CLASS_FACTORY: u32 = 0u32       // 5 slots (0..5)
+pub const VT_IMAGING_FACTORY: u32 = 5u32     // 29 slots (5..34)
+pub const VT_COMPONENT_FACTORY: u32 = 34u32  // 35 slots (34..69)
+pub const VT_DECODER: u32 = 69u32            // 14 slots (69..83)
+pub const VT_DDS_DECODER: u32 = 83u32        // 5 slots (83..88)
+pub const VT_FRAME_DECODE: u32 = 88u32       // 11 slots (88..99)
+pub const VT_DDS_FRAME_DECODE: u32 = 99u32   // 6 slots (99..105)
+pub const VT_ENCODER: u32 = 105u32           // 13 slots (105..118)
+pub const VT_FRAME_ENCODE: u32 = 118u32      // 14 slots (118..132)
+pub const VT_STREAM: u32 = 132u32            // 18 slots (132..150)
+pub const VT_PALETTE: u32 = 150u32           // 13 slots (150..163)
+pub const VT_COLOR_CTX: u32 = 163u32         // 9 slots (163..172)
+pub const VT_BITMAP: u32 = 172u32            // 11 slots (172..183)
+pub const VT_BITMAP_LOCK: u32 = 183u32       // 7 slots (183..190)
+pub const VT_CONVERTER: u32 = 190u32         // 10 slots (190..200)
+pub const VT_SCALER: u32 = 200u32            // 9 slots (200..209)
+pub const VT_FLIP_ROTATOR: u32 = 209u32      // 9 slots (209..218)
+pub const VT_CLIPPER: u32 = 218u32           // 9 slots (218..227)
+pub const VT_COLOR_TRANSFORM: u32 = 227u32   // 9 slots (227..236)
+pub const VT_PROP_BAG: u32 = 236u32          // 8 slots (236..244)
+pub const VT_ENUM_STRING: u32 = 244u32       // 7 slots (244..251)
+pub const VT_MQR: u32 = 251u32               // 7 slots (251..258)
+pub const VT_PFI: u32 = 258u32               // 18 slots (258..276)
+pub const VT_DECODER_INFO: u32 = 276u32      // 26 slots (276..302)
+pub const VT_ENCODER_INFO: u32 = 302u32      // 24 slots (302..326)
+pub const VT_CONVERTER_INFO: u32 = 326u32    // 13 slots (326..339)
+pub const VT_ENUM_UNKNOWN: u32 = 339u32      // 7 slots (339..346)
+
+// Vtable bank slot indices (0..27).
+priv const VB_CLASS_FACTORY: u64 = 0u64
+priv const VB_IMAGING_FACTORY: u64 = 1u64
+priv const VB_COMPONENT_FACTORY: u64 = 2u64
+priv const VB_DECODER: u64 = 3u64
+priv const VB_DDS_DECODER: u64 = 4u64
+priv const VB_FRAME_DECODE: u64 = 5u64
+priv const VB_DDS_FRAME_DECODE: u64 = 6u64
+priv const VB_ENCODER: u64 = 7u64
+priv const VB_FRAME_ENCODE: u64 = 8u64
+priv const VB_STREAM: u64 = 9u64
+priv const VB_PALETTE: u64 = 10u64
+priv const VB_COLOR_CTX: u64 = 11u64
+priv const VB_BITMAP: u64 = 12u64
+priv const VB_BITMAP_LOCK: u64 = 13u64
+priv const VB_CONVERTER: u64 = 14u64
+priv const VB_SCALER: u64 = 15u64
+priv const VB_FLIP_ROTATOR: u64 = 16u64
+priv const VB_CLIPPER: u64 = 17u64
+priv const VB_COLOR_TRANSFORM: u64 = 18u64
+priv const VB_PROP_BAG: u64 = 19u64
+priv const VB_ENUM_STRING: u64 = 20u64
+priv const VB_MQR: u64 = 21u64
+priv const VB_PFI: u64 = 22u64
+priv const VB_DECODER_INFO: u64 = 23u64
+priv const VB_ENCODER_INFO: u64 = 24u64
+priv const VB_CONVERTER_INFO: u64 = 25u64
+priv const VB_ENUM_UNKNOWN: u64 = 26u64
+
+/// Return the synthetic VA for internal COM vtable thunk `id` (`0..VTHUNK_COUNT`).
+pub fn vthunk_va(id: u32) -> u64 {
+    VTHUNK_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (always empty for `win32_wic_ext`).
+@derive(Eq, Show)
+pub struct WicDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `WicExtState.new`.
+@derive(Copy, Eq, Show)
+pub enum WicExtError {
+    OutOfMemory
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Win64 call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`) plus the low 64
+/// IEEE-754 bits of `xmm0..xmm3` for `f64` parameters (`SetResolution`).
+/// `rsp` points at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+/// Construct zeroed `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` from integer `HostCall` registers (XMM lanes zeroed).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+/// Construct `Win64Args` from a raw callee entry frame (`[rsp + 0x28 + k*8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+/// Construct `Win64Args` including low-64 XMM lanes (`xmm0..xmm3`).
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0).low
+        xmm1: ctx.xmm(1).low
+        xmm2: ctx.xmm(2).low
+        xmm3: ctx.xmm(3).low
+    }
+}
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(va) = checked_add64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(va) ?? 0u64
+}
+
+/// Read Win64 argument `index` (`0..=3` from registers, `>= 4` from stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+/// Read the raw 64-bit IEEE-754 bits for floating-point parameter `index`.
+pub fn Win64Args.f64_bits_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `PROT_RW` guest arena (for immutable COM vtables)
+// ---------------------------------------------------------------------------
+
+priv struct WicArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+}
+
+priv fn WicArena.new() -> WicArena {
+    WicArena { slabs: Vec.new(), cursor: 0u64, mapped_bytes: 0u64 }
+}
+
+priv fn WicArena.alloc(
+    mut a: WicArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+priv fn WicArena.destroy(mut a: WicArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Owned, global-free runtime state for `win32_wic_ext`.
+/// Call `.destroy()` (or `.destroy_with_host()`) to release all mapped guest
+/// memory and tracked COM objects (idempotent).
+pub struct WicExtState {
+    priv arena: WicArena
+    priv heap: win32_rt_base.GuestHeap
+    priv vtables: Vec<u64>
+    pub destroyed: bool
+    priv next_obj_id: u32
+    priv call_depth: u32
+    priv vm_buffers: Map<u64, u64>
+    priv va_to_id: Map<u64, u32>
+    priv refs: Map<u32, u32>
+
+    // Per-interface COM state tables (dense u32 IDs, zero top-byte tags).
+    priv class_factories: Map<u32, ClassFactoryRec>
+    priv imaging_factories: Map<u32, ImagingFactoryRec>
+    priv decoders: Map<u32, DecoderRec>
+    priv frame_decodes: Map<u32, FrameDecodeRec>
+    priv encoders: Map<u32, EncoderRec>
+    priv frame_encodes: Map<u32, FrameEncodeRec>
+    priv streams: Map<u32, StreamRec>
+    priv palettes: Map<u32, PaletteRec>
+    priv color_ctxs: Map<u32, ColorCtxRec>
+    priv bitmaps: Map<u32, BitmapRec>
+    priv bitmap_locks: Map<u32, BitmapLockRec>
+    priv converters: Map<u32, ConverterRec>
+    priv scalers: Map<u32, ScalerRec>
+    priv flip_rotators: Map<u32, FlipRotatorRec>
+    priv clippers: Map<u32, ClipperRec>
+    priv color_transforms: Map<u32, ColorTransformRec>
+    priv prop_bags: Map<u32, u8>
+    priv enum_strings: Map<u32, u8>
+    priv mqrs: Map<u32, port_bytes.Guid>
+    priv pfis: Map<u32, u32>
+    priv codec_infos: Map<u32, CodecInfoRec>
+    priv conv_infos: Map<u32, u8>
+    priv enum_unknowns: Map<u32, EnumUnknownRec>
+}
+
+/// Construct a fresh `WicExtState`.
+pub fn WicExtState.new() -> WicExtState needs { port_guest_mem.GuestMemSys } fails { WicExtError } {
+    let arena = WicArena.new()
+    let heap = try { win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)? } catch { e => {
+        arena.destroy()
+        fail .Heap(e)
+    } }
+    let vtables: Vec<u64> = Vec.with_capacity(27u64)
+    for _ in 0u64..27u64 {
+        vtables.push(0u64)
+    }
+    WicExtState {
+        arena: move arena
+        heap: move heap
+        vtables: move vtables
+        destroyed: false
+        next_obj_id: 1u32
+        call_depth: 0u32
+        vm_buffers: Map.new()
+        va_to_id: Map.new()
+        refs: Map.new()
+        class_factories: Map.new()
+        imaging_factories: Map.new()
+        decoders: Map.new()
+        frame_decodes: Map.new()
+        encoders: Map.new()
+        frame_encodes: Map.new()
+        streams: Map.new()
+        palettes: Map.new()
+        color_ctxs: Map.new()
+        bitmaps: Map.new()
+        bitmap_locks: Map.new()
+        converters: Map.new()
+        scalers: Map.new()
+        flip_rotators: Map.new()
+        clippers: Map.new()
+        color_transforms: Map.new()
+        prop_bags: Map.new()
+        enum_strings: Map.new()
+        mqrs: Map.new()
+        pfis: Map.new()
+        codec_infos: Map.new()
+        conv_infos: Map.new()
+        enum_unknowns: Map.new()
+    }
+}
+
+/// Package-level constructor alias matching uniform wiring contract.
+pub fn new() -> WicExtState needs { port_guest_mem.GuestMemSys } fails { WicExtError } {
+    WicExtState.new()?
+}
+
+/// True once `.destroy()` / `.destroy_with_host()` has run.
+pub fn WicExtState.is_destroyed(s: WicExtState) -> bool { s.destroyed }
+
+/// Total live `PROT_RW` bytes mapped in the vtable arena.
+pub fn WicExtState.arena_mapped_bytes(s: WicExtState) -> u64 { s.arena.mapped_bytes }
+
+/// Release all mapped guest memory, close live host file tokens, unmap live
+/// section views, and clear all COM object tables. Idempotent.
+pub fn WicExtState.destroy_with_host(mut s: WicExtState) needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if s.destroyed { return }
+    s.destroyed = true
+    let stm_keys: Vec<u32> = Vec.new()
+    for k in s.streams.keys_view() { stm_keys.push(k) }
+    for k in stm_keys {
+        if s.streams.remove(k) is .Some(rec) {
+            if rec.backing is .HostFile { token, .. } {
+                WicExtHost.file_close(token)
+            }
+        }
+    }
+    let bmp_keys: Vec<u32> = Vec.new()
+    for k in s.bitmaps.keys_view() { bmp_keys.push(k) }
+    for k in bmp_keys {
+        if s.bitmaps.remove(k) is .Some(rec) {
+            if rec.section_view_base != 0u64 {
+                WicExtHost.unmap_view_of_file(rec.section_view_base)
+            }
+        }
+    }
+    let vm_keys: Vec<u64> = Vec.new()
+    for k in s.vm_buffers.keys_view() { vm_keys.push(k) }
+    for va in vm_keys {
+        if s.vm_buffers.remove(va) is .Some(len) {
+            if va != 0u64 && len != 0u64 {
+                let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+            }
+        }
+    }
+    s.vtables.clear()
+    s.va_to_id = Map.new()
+    s.refs = Map.new()
+    s.class_factories = Map.new()
+    s.imaging_factories = Map.new()
+    s.decoders = Map.new()
+    s.frame_decodes = Map.new()
+    s.encoders = Map.new()
+    s.frame_encodes = Map.new()
+    s.streams = Map.new()
+    s.palettes = Map.new()
+    s.color_ctxs = Map.new()
+    s.bitmaps = Map.new()
+    s.bitmap_locks = Map.new()
+    s.converters = Map.new()
+    s.scalers = Map.new()
+    s.flip_rotators = Map.new()
+    s.clippers = Map.new()
+    s.color_transforms = Map.new()
+    s.prop_bags = Map.new()
+    s.enum_strings = Map.new()
+    s.mqrs = Map.new()
+    s.pfis = Map.new()
+    s.codec_infos = Map.new()
+    s.conv_infos = Map.new()
+    s.enum_unknowns = Map.new()
+    s.arena.destroy()
+    let _ = (try s.heap.destroy()).is_ok()
+}
+
+/// Release all mapped guest memory and clear all COM object tables. Idempotent.
+/// Callers with open host files or section views should call `.destroy_with_host()`.
+pub fn WicExtState.destroy(mut s: WicExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { WicExtHost.Unavailable } {
+        s.destroy_with_host()
+    }
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_s: WicExtState) -> Vec<WicDataExport> {
+    Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// Dense u32 ID, vtable, COM header, and guest RW buffer helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn alloc_obj_id(mut s: WicExtState) -> u32 {
+    let id = if s.next_obj_id == 0u32 { 1u32 } else { s.next_obj_id }
+    let next = id + 1u32
+    s.next_obj_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+priv fn ensure_vtable(
+    mut s: WicExtState,
+    bank_idx: u64,
+    vt_base: u32,
+    slots: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed || bank_idx >= s.vtables.len() { return 0u64 }
+    let existing = s.vtables[bank_idx]
+    if existing != 0u64 { return existing }
+    let bytes = slots.to_u64() * 8u64
+    let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
+    for i in 0u32..slots {
+        let _ = guest_wr_u64(va + i.to_u64() * 8u64, vthunk_va(vt_base + i))
+    }
+    s.vtables[bank_idx] = va
+    va
+}
+
+priv fn alloc_com_single(
+    mut s: WicExtState,
+    bank_idx: u64,
+    vt_base: u32,
+    slots: u32,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_vtable(mut s, bank_idx, vt_base, slots)
+    if vtbl == 0u64 { return .None }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return .None }
+    let _ = guest_wr_u64(va, vtbl)
+    let id = alloc_obj_id(mut s)
+    s.va_to_id.insert(va, id)
+    s.refs.insert(id, 1u32)
+    .Some((id, va))
+}
+
+priv fn alloc_com_dual(
+    mut s: WicExtState,
+    pri_bank: u64,
+    pri_base: u32,
+    pri_slots: u32,
+    sec_bank: u64,
+    sec_base: u32,
+    sec_slots: u32,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let pvt = ensure_vtable(mut s, pri_bank, pri_base, pri_slots)
+    let svt = ensure_vtable(mut s, sec_bank, sec_base, sec_slots)
+    if pvt == 0u64 || svt == 0u64 { return .None }
+    let va = alloc_guest_obj(mut s, 16u64)
+    if va == 0u64 { return .None }
+    let _ = guest_wr_u64(va, pvt)
+    let _ = guest_wr_u64(va + 8u64, svt)
+    let id = alloc_obj_id(mut s)
+    s.va_to_id.insert(va, id)
+    s.refs.insert(id, 1u32)
+    .Some((id, va))
+}
+
+priv fn alloc_guest_obj(
+    mut s: WicExtState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 8u64 } else { bytes }
+    let va = (try s.heap.alloc(0u32, sz)).ok() ?? 0u64
+    if va != 0u64 {
+        let _ = guest_zero(va, sz)
+    }
+    va
+}
+
+priv fn free_guest_obj(mut s: WicExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || s.destroyed { return }
+    let _ = (try s.heap.free(va)).is_ok()
+}
+
+/// Allocate a zeroed guest-accessible `PROT_RW` buffer (heap for small sizes,
+/// `vm_alloc` tracked in `s.vm_buffers` for large sizes).
+priv fn alloc_guest_buf(
+    mut s: WicExtState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    if sz <= VM_BUF_THRESHOLD {
+        return alloc_guest_obj(mut s, sz)
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(len) = align_up64(sz, eff_ps) else { return 0u64 }
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if va == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.zero(va, len)
+    s.vm_buffers.insert(va, len)
+    va
+}
+
+/// Free a buffer previously returned by `alloc_guest_buf`.
+priv fn free_guest_buf(mut s: WicExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || s.destroyed { return }
+    if s.vm_buffers.remove(va) is .Some(len) {
+        if len != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+        }
+        return
+    }
+    free_guest_obj(mut s, va)
+}
+
+/// Unregister `primary_va` / `id` and free the COM header (called when `refs` hits 0).
+priv fn finish_destroy_com(mut s: WicExtState, id: u32, primary_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = s.va_to_id.remove(primary_va)
+    let _ = s.refs.remove(id)
+    free_guest_obj(mut s, primary_va)
+}
+
+priv fn obj_add_ref(mut s: WicExtState, id: u32) -> u32 {
+    let cur = s.refs.lookup(id) ?? 0u32
+    if cur == 0u32 { return 0u32 }
+    let next = if cur == std.u32.MAX { cur } else { cur + 1u32 }
+    s.refs.insert(id, next)
+    next
+}
+
+/// Decrement `refs[id]`. Returns the new count (0 means the caller must drop payload).
+priv fn obj_dec_ref(mut s: WicExtState, id: u32) -> u32 {
+    let cur = s.refs.lookup(id) ?? 0u32
+    if cur <= 1u32 {
+        let _ = s.refs.remove(id)
+        return 0u32
+    }
+    let next = cur - 1u32
+    s.refs.insert(id, next)
+    next
+}
+
+/// Resolve secondary COM interface pointer (`primary_va + 8`) back to `primary_va`.
+priv fn resolve_secondary(this_va: u64) -> Option<u64> {
+    if this_va < 8u64 { return .None }
+    .Some(this_va - 8u64)
+}

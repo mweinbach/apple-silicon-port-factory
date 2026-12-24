@@ -1,0 +1,796 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/convert.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2
+// dlls/windowscodecs/converter.c).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// 41-format WIC pixel conversion engine (IEEE-754 binary16 helpers, fast 8-bit
+/// paths, and canonical straight-RGBA `f32` row unpack/pack) for `win32_wic_ext`.
+namespace win32_wic_ext
+
+@derive(Copy, Default)
+priv struct RgbaF {
+    pub r: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+    pub a: f32 = 0.0f32
+}
+
+/// Convert IEEE-754 binary16 (`f16`) bit pattern to `f32`.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15u16) & 1u16).to_u32()
+    let exp = ((h >> 10u16) & 0x1Fu16).to_u32()
+    let mant = (h & 0x03FFu16).to_u32()
+    let bits = if exp == 0u32 {
+        if mant == 0u32 {
+            sign << 31u32
+        } else {
+            let m = mant
+            let e = -14i32
+            while (m & 0x0400u32) == 0u32 {
+                m = m << 1u32
+                e -= 1i32
+            }
+            m = m & 0x03FFu32
+            let fexp = ((e + 127i32).cast_unsigned()) << 23u32
+            (sign << 31u32) | fexp | (m << 13u32)
+        }
+    } else if exp == 0x1Fu32 {
+        (sign << 31u32) | (0xFFu32 << 23u32) | (mant << 13u32)
+    } else {
+        (sign << 31u32) | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    }
+    std.f32.from_bits(bits)
+}
+
+/// Convert `f32` to IEEE-754 binary16 (`f16`) bit pattern.
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = std.f32.to_bits(v)
+    let sign = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32()
+    let mant = bits & 0x007F_FFFFu32
+    if exp == 0xFFi32 {
+        if mant != 0u32 {
+            return sign | 0x7E00u16 | std.num.max((mant >> 13u32).to_u16(), 1u16)
+        }
+        return sign | 0x7C00u16
+    }
+    let half_exp = exp - 112i32
+    if half_exp >= 31i32 { return sign | 0x7C00u16 }
+    if half_exp <= 0i32 {
+        if half_exp < -10i32 { return sign }
+        let sh = (14i32 - half_exp).cast_unsigned()
+        return sign | ((mant | 0x0080_0000u32) >> sh).to_u16()
+    }
+    sign | (half_exp.cast_unsigned().to_u16() << 10u16) | (mant >> 13u32).to_u16()
+}
+
+@derive(Copy, Eq)
+priv enum KnownFormat {
+    Indexed1
+    Indexed2
+    Indexed4
+    Indexed8
+    BlackWhite
+    Gray2
+    Gray4
+    Gray8
+    Alpha8
+    Gray16
+    Gray16Half
+    Gray32Float
+    Bgr555
+    Bgr565
+    Bgra5551
+    Bgr24
+    Rgb24
+    Bgr32
+    Rgb32
+    Bgra32
+    Rgba32
+    Pbgra32
+    Prgba32
+    Bgr101010
+    Rgba1010102
+    R10G10B10A2
+    Cmyk32
+    Rgb48
+    Bgr48
+    Rgb48Half
+    Rgb64
+    Rgba64
+    Bgra64
+    Prgba64
+    Pbgra64
+    Rgba64Half
+    Cmyk64
+    Rgb96Float
+    Rgba128Float
+    Prgba128Float
+    Rgb128Float
+}
+
+priv fn known_format_from_guid(g: port_bytes.Guid) -> Option<KnownFormat> {
+    if g == GUID_WICPIXELFORMAT1BPPINDEXED { return .Some(.Indexed1) }
+    if g == GUID_WICPIXELFORMAT2BPPINDEXED { return .Some(.Indexed2) }
+    if g == GUID_WICPIXELFORMAT4BPPINDEXED { return .Some(.Indexed4) }
+    if g == GUID_WICPIXELFORMAT8BPPINDEXED { return .Some(.Indexed8) }
+    if g == GUID_WICPIXELFORMATBLACKWHITE { return .Some(.BlackWhite) }
+    if g == GUID_WICPIXELFORMAT2BPPGRAY { return .Some(.Gray2) }
+    if g == GUID_WICPIXELFORMAT4BPPGRAY { return .Some(.Gray4) }
+    if g == GUID_WICPIXELFORMAT8BPPGRAY { return .Some(.Gray8) }
+    if g == GUID_WICPIXELFORMAT8BPPALPHA { return .Some(.Alpha8) }
+    if g == GUID_WICPIXELFORMAT16BPPGRAY { return .Some(.Gray16) }
+    if g == GUID_WICPIXELFORMAT16BPPGRAYHALF { return .Some(.Gray16Half) }
+    if g == GUID_WICPIXELFORMAT32BPPGRAYFLOAT { return .Some(.Gray32Float) }
+    if g == GUID_WICPIXELFORMAT16BPPBGR555 { return .Some(.Bgr555) }
+    if g == GUID_WICPIXELFORMAT16BPPBGR565 { return .Some(.Bgr565) }
+    if g == GUID_WICPIXELFORMAT16BPPBGRA5551 { return .Some(.Bgra5551) }
+    if g == GUID_WICPIXELFORMAT24BPPBGR { return .Some(.Bgr24) }
+    if g == GUID_WICPIXELFORMAT24BPPRGB { return .Some(.Rgb24) }
+    if g == GUID_WICPIXELFORMAT32BPPBGR { return .Some(.Bgr32) }
+    if g == GUID_WICPIXELFORMAT32BPPRGB { return .Some(.Rgb32) }
+    if g == GUID_WICPIXELFORMAT32BPPBGRA { return .Some(.Bgra32) }
+    if g == GUID_WICPIXELFORMAT32BPPRGBA { return .Some(.Rgba32) }
+    if g == GUID_WICPIXELFORMAT32BPPPBGRA { return .Some(.Pbgra32) }
+    if g == GUID_WICPIXELFORMAT32BPPPRGBA { return .Some(.Prgba32) }
+    if g == GUID_WICPIXELFORMAT32BPPBGR101010 { return .Some(.Bgr101010) }
+    if g == GUID_WICPIXELFORMAT32BPPRGBA1010102 { return .Some(.Rgba1010102) }
+    if g == GUID_WICPIXELFORMAT32BPPR10G10B10A2 { return .Some(.R10G10B10A2) }
+    if g == GUID_WICPIXELFORMAT32BPPCMYK { return .Some(.Cmyk32) }
+    if g == GUID_WICPIXELFORMAT48BPPRGB { return .Some(.Rgb48) }
+    if g == GUID_WICPIXELFORMAT48BPPBGR { return .Some(.Bgr48) }
+    if g == GUID_WICPIXELFORMAT48BPPRGBHALF { return .Some(.Rgb48Half) }
+    if g == GUID_WICPIXELFORMAT64BPPRGB { return .Some(.Rgb64) }
+    if g == GUID_WICPIXELFORMAT64BPPRGBA { return .Some(.Rgba64) }
+    if g == GUID_WICPIXELFORMAT64BPPBGRA { return .Some(.Bgra64) }
+    if g == GUID_WICPIXELFORMAT64BPPPRGBA { return .Some(.Prgba64) }
+    if g == GUID_WICPIXELFORMAT64BPPPBGRA { return .Some(.Pbgra64) }
+    if g == GUID_WICPIXELFORMAT64BPPRGBAHALF { return .Some(.Rgba64Half) }
+    if g == GUID_WICPIXELFORMAT64BPPCMYK { return .Some(.Cmyk64) }
+    if g == GUID_WICPIXELFORMAT96BPPRGBFLOAT { return .Some(.Rgb96Float) }
+    if g == GUID_WICPIXELFORMAT128BPPRGBAFLOAT { return .Some(.Rgba128Float) }
+    if g == GUID_WICPIXELFORMAT128BPPPRGBAFLOAT { return .Some(.Prgba128Float) }
+    if g == GUID_WICPIXELFORMAT128BPPRGBFLOAT { return .Some(.Rgb128Float) }
+    .None
+}
+
+priv fn known_format_is_indexed(f: KnownFormat) -> bool {
+    f is .Indexed1 | .Indexed2 | .Indexed4 | .Indexed8
+}
+
+priv fn known_format_bpp(f: KnownFormat) -> u32 {
+    match f {
+        .Indexed1 | .BlackWhite => 1u32
+        .Indexed2 | .Gray2 => 2u32
+        .Indexed4 | .Gray4 => 4u32
+        .Indexed8 | .Gray8 | .Alpha8 => 8u32
+        .Gray16 | .Gray16Half | .Bgr555 | .Bgr565 | .Bgra5551 => 16u32
+        .Bgr24 | .Rgb24 => 24u32
+        .Gray32Float | .Bgr32 | .Rgb32 | .Bgra32 | .Rgba32 | .Pbgra32 | .Prgba32
+        | .Bgr101010 | .Rgba1010102 | .R10G10B10A2 | .Cmyk32 => 32u32
+        .Rgb48 | .Bgr48 | .Rgb48Half => 48u32
+        .Rgb64 | .Rgba64 | .Bgra64 | .Prgba64 | .Pbgra64 | .Rgba64Half | .Cmyk64 => 64u32
+        .Rgb96Float => 96u32
+        .Rgba128Float | .Prgba128Float | .Rgb128Float => 128u32
+    }
+}
+
+/// True when both `src` and `dst` are supported WIC pixel formats.
+pub fn can_convert_formats(src: port_bytes.Guid, dst: port_bytes.Guid) -> bool {
+    known_format_from_guid(src).is_some() && known_format_from_guid(dst).is_some()
+}
+
+priv fn u8f(v: u8) -> f32 { v.to_f32() / 255.0f32 }
+
+priv fn u16_le_at(src: [u8], off: u64) -> u16 {
+    src[off].to_u16() | (src[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn u32_le_at(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn palette_entry_to_rgba(palette: [u32], idx: u64) -> RgbaF {
+    let c = if idx < palette.len() { palette[idx] } else { 0xFF00_0000u32 }
+    RgbaF {
+        r: u8f(((c >> 16u32) & 0xFFu32).to_u8())
+        g: u8f(((c >> 8u32) & 0xFFu32).to_u8())
+        b: u8f((c & 0xFFu32).to_u8())
+        a: u8f(((c >> 24u32) & 0xFFu32).to_u8())
+    }
+}
+
+priv fn unpremul(r: f32, g: f32, b: f32, a: f32) -> RgbaF {
+    if a <= 0.0f32 {
+        return RgbaF.default()
+    }
+    let inv = 1.0f32 / a
+    RgbaF { r: min_f32(r * inv, 1.0f32), g: min_f32(g * inv, 1.0f32), b: min_f32(b * inv, 1.0f32), a }
+}
+
+priv fn unpack_pixel(fmt: KnownFormat, src: [u8], palette: [u32], x: u64) -> RgbaF {
+    match fmt {
+        .Indexed1 => palette_entry_to_rgba(palette, ((src[x / 8u64] >> (7u64 - (x % 8u64)).to_u8()) & 1u8).to_u64())
+        .Indexed2 => palette_entry_to_rgba(palette, ((src[x / 4u64] >> (6u64 - (x % 4u64) * 2u64).to_u8()) & 3u8).to_u64())
+        .Indexed4 => palette_entry_to_rgba(palette, ((src[x / 2u64] >> (4u64 - (x % 2u64) * 4u64).to_u8()) & 0xFu8).to_u64())
+        .Indexed8 => palette_entry_to_rgba(palette, src[x].to_u64())
+        .BlackWhite => {
+            let v = if ((src[x / 8u64] >> (7u64 - (x % 8u64)).to_u8()) & 1u8) != 0u8 { 1.0f32 } else { 0.0f32 }
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Gray2 => {
+            let v = ((src[x / 4u64] >> (6u64 - (x % 4u64) * 2u64).to_u8()) & 3u8).to_f32() / 3.0f32
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Gray4 => {
+            let v = ((src[x / 2u64] >> (4u64 - (x % 2u64) * 4u64).to_u8()) & 0xFu8).to_f32() / 15.0f32
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Gray8 => {
+            let v = u8f(src[x])
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Alpha8 => RgbaF { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: u8f(src[x]) }
+        .Gray16 => {
+            let v = u16_le_at(src, x * 2u64).to_f32() / 65535.0f32
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Gray16Half => {
+            let v = f16_to_f32(u16_le_at(src, x * 2u64))
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Gray32Float => {
+            let v = rd_f32_le(src, x * 4u64)
+            RgbaF { r: v, g: v, b: v, a: 1.0f32 }
+        }
+        .Bgr555 => {
+            let p = u16_le_at(src, x * 2u64)
+            RgbaF {
+                r: ((p >> 10u16) & 0x1Fu16).to_f32() / 31.0f32
+                g: ((p >> 5u16) & 0x1Fu16).to_f32() / 31.0f32
+                b: (p & 0x1Fu16).to_f32() / 31.0f32
+                a: 1.0f32
+            }
+        }
+        .Bgr565 => {
+            let p = u16_le_at(src, x * 2u64)
+            RgbaF {
+                r: ((p >> 11u16) & 0x1Fu16).to_f32() / 31.0f32
+                g: ((p >> 5u16) & 0x3Fu16).to_f32() / 63.0f32
+                b: (p & 0x1Fu16).to_f32() / 31.0f32
+                a: 1.0f32
+            }
+        }
+        .Bgra5551 => {
+            let p = u16_le_at(src, x * 2u64)
+            RgbaF {
+                r: ((p >> 10u16) & 0x1Fu16).to_f32() / 31.0f32
+                g: ((p >> 5u16) & 0x1Fu16).to_f32() / 31.0f32
+                b: (p & 0x1Fu16).to_f32() / 31.0f32
+                a: if (p & 0x8000u16) != 0u16 { 1.0f32 } else { 0.0f32 }
+            }
+        }
+        .Bgr24 => RgbaF { r: u8f(src[x * 3u64 + 2u64]), g: u8f(src[x * 3u64 + 1u64]), b: u8f(src[x * 3u64]), a: 1.0f32 }
+        .Rgb24 => RgbaF { r: u8f(src[x * 3u64]), g: u8f(src[x * 3u64 + 1u64]), b: u8f(src[x * 3u64 + 2u64]), a: 1.0f32 }
+        .Bgr32 => RgbaF { r: u8f(src[x * 4u64 + 2u64]), g: u8f(src[x * 4u64 + 1u64]), b: u8f(src[x * 4u64]), a: 1.0f32 }
+        .Rgb32 => RgbaF { r: u8f(src[x * 4u64]), g: u8f(src[x * 4u64 + 1u64]), b: u8f(src[x * 4u64 + 2u64]), a: 1.0f32 }
+        .Bgra32 => RgbaF { r: u8f(src[x * 4u64 + 2u64]), g: u8f(src[x * 4u64 + 1u64]), b: u8f(src[x * 4u64]), a: u8f(src[x * 4u64 + 3u64]) }
+        .Rgba32 => RgbaF { r: u8f(src[x * 4u64]), g: u8f(src[x * 4u64 + 1u64]), b: u8f(src[x * 4u64 + 2u64]), a: u8f(src[x * 4u64 + 3u64]) }
+        .Pbgra32 => unpremul(u8f(src[x * 4u64 + 2u64]), u8f(src[x * 4u64 + 1u64]), u8f(src[x * 4u64]), u8f(src[x * 4u64 + 3u64]))
+        .Prgba32 => unpremul(u8f(src[x * 4u64]), u8f(src[x * 4u64 + 1u64]), u8f(src[x * 4u64 + 2u64]), u8f(src[x * 4u64 + 3u64]))
+        .Bgr101010 => {
+            let p = u32_le_at(src, x * 4u64)
+            RgbaF {
+                r: ((p >> 20u32) & 0x3FFu32).to_f32() / 1023.0f32
+                g: ((p >> 10u32) & 0x3FFu32).to_f32() / 1023.0f32
+                b: (p & 0x3FFu32).to_f32() / 1023.0f32
+                a: 1.0f32
+            }
+        }
+        .Rgba1010102 | .R10G10B10A2 => {
+            let p = u32_le_at(src, x * 4u64)
+            RgbaF {
+                r: (p & 0x3FFu32).to_f32() / 1023.0f32
+                g: ((p >> 10u32) & 0x3FFu32).to_f32() / 1023.0f32
+                b: ((p >> 20u32) & 0x3FFu32).to_f32() / 1023.0f32
+                a: ((p >> 30u32) & 3u32).to_f32() / 3.0f32
+            }
+        }
+        .Cmyk32 => {
+            let o = x * 4u64
+            let ik = 1.0f32 - u8f(src[o + 3u64])
+            RgbaF { r: (1.0f32 - u8f(src[o])) * ik, g: (1.0f32 - u8f(src[o + 1u64])) * ik, b: (1.0f32 - u8f(src[o + 2u64])) * ik, a: 1.0f32 }
+        }
+        .Rgb48 => {
+            let o = x * 6u64
+            RgbaF { r: u16_le_at(src, o).to_f32() / 65535.0f32, g: u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, b: u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, a: 1.0f32 }
+        }
+        .Bgr48 => {
+            let o = x * 6u64
+            RgbaF { r: u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, g: u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, b: u16_le_at(src, o).to_f32() / 65535.0f32, a: 1.0f32 }
+        }
+        .Rgb48Half => {
+            let o = x * 6u64
+            RgbaF { r: f16_to_f32(u16_le_at(src, o)), g: f16_to_f32(u16_le_at(src, o + 2u64)), b: f16_to_f32(u16_le_at(src, o + 4u64)), a: 1.0f32 }
+        }
+        .Rgb64 => {
+            let o = x * 8u64
+            RgbaF { r: u16_le_at(src, o).to_f32() / 65535.0f32, g: u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, b: u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, a: 1.0f32 }
+        }
+        .Rgba64 => {
+            let o = x * 8u64
+            RgbaF { r: u16_le_at(src, o).to_f32() / 65535.0f32, g: u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, b: u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, a: u16_le_at(src, o + 6u64).to_f32() / 65535.0f32 }
+        }
+        .Bgra64 => {
+            let o = x * 8u64
+            RgbaF { r: u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, g: u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, b: u16_le_at(src, o).to_f32() / 65535.0f32, a: u16_le_at(src, o + 6u64).to_f32() / 65535.0f32 }
+        }
+        .Prgba64 => {
+            let o = x * 8u64
+            unpremul(u16_le_at(src, o).to_f32() / 65535.0f32, u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, u16_le_at(src, o + 6u64).to_f32() / 65535.0f32)
+        }
+        .Pbgra64 => {
+            let o = x * 8u64
+            unpremul(u16_le_at(src, o + 4u64).to_f32() / 65535.0f32, u16_le_at(src, o + 2u64).to_f32() / 65535.0f32, u16_le_at(src, o).to_f32() / 65535.0f32, u16_le_at(src, o + 6u64).to_f32() / 65535.0f32)
+        }
+        .Rgba64Half => {
+            let o = x * 8u64
+            RgbaF { r: f16_to_f32(u16_le_at(src, o)), g: f16_to_f32(u16_le_at(src, o + 2u64)), b: f16_to_f32(u16_le_at(src, o + 4u64)), a: f16_to_f32(u16_le_at(src, o + 6u64)) }
+        }
+        .Cmyk64 => {
+            let o = x * 8u64
+            let ik = 1.0f32 - u16_le_at(src, o + 6u64).to_f32() / 65535.0f32
+            RgbaF { r: (1.0f32 - u16_le_at(src, o).to_f32() / 65535.0f32) * ik, g: (1.0f32 - u16_le_at(src, o + 2u64).to_f32() / 65535.0f32) * ik, b: (1.0f32 - u16_le_at(src, o + 4u64).to_f32() / 65535.0f32) * ik, a: 1.0f32 }
+        }
+        .Rgb96Float => {
+            let o = x * 12u64
+            RgbaF { r: rd_f32_le(src, o), g: rd_f32_le(src, o + 4u64), b: rd_f32_le(src, o + 8u64), a: 1.0f32 }
+        }
+        .Rgba128Float => {
+            let o = x * 16u64
+            RgbaF { r: rd_f32_le(src, o), g: rd_f32_le(src, o + 4u64), b: rd_f32_le(src, o + 8u64), a: rd_f32_le(src, o + 12u64) }
+        }
+        .Prgba128Float => {
+            let o = x * 16u64
+            unpremul(rd_f32_le(src, o), rd_f32_le(src, o + 4u64), rd_f32_le(src, o + 8u64), rd_f32_le(src, o + 12u64))
+        }
+        .Rgb128Float => {
+            let o = x * 16u64
+            RgbaF { r: rd_f32_le(src, o), g: rd_f32_le(src, o + 4u64), b: rd_f32_le(src, o + 8u64), a: 1.0f32 }
+        }
+    }
+}
+
+priv fn unpack_row(fmt: KnownFormat, src: [u8], palette: [u32], width: u64, mut out: [RgbaF]) {
+    for x in 0u64..width {
+        out[x] = unpack_pixel(fmt, src, palette, x)
+    }
+}
+
+priv fn luminance(c: RgbaF) -> f32 {
+    clamp_f32(0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b, 0.0f32, 1.0f32)
+}
+
+priv fn nearest_palette_index(c: RgbaF, palette: [u32], alpha_threshold: f64) -> u64 {
+    if palette.is_empty() { return 0u64 }
+    let a_pct = clamp_f32(c.a, 0.0f32, 1.0f32).to_f64() * 100.0f64
+    if alpha_threshold > 0.0f64 && a_pct < alpha_threshold {
+        for i in 0u64..palette.len() {
+            if (palette[i] >> 24u32) == 0u32 { return i }
+        }
+    }
+    let r = f32_to_u8_clamped(c.r).to_i64()
+    let g = f32_to_u8_clamped(c.g).to_i64()
+    let b = f32_to_u8_clamped(c.b).to_i64()
+    let best_idx = 0u64
+    let best_dist = std.i64.MAX
+    for i in 0u64..palette.len() {
+        let col = palette[i]
+        if (col >> 24u32) == 0u32 && alpha_threshold > 0.0f64 { continue }
+        let dr = r - ((col >> 16u32) & 0xFFu32).to_i64()
+        let dg = g - ((col >> 8u32) & 0xFFu32).to_i64()
+        let db = b - (col & 0xFFu32).to_i64()
+        let dist = dr * dr + dg * dg + db * db
+        if dist < best_dist {
+            best_dist = dist
+            best_idx = i
+            if dist == 0i64 { break }
+        }
+    }
+    best_idx
+}
+
+priv fn pack_row(fmt: KnownFormat, rgba: [RgbaF], width: u64, dst_palette: [u32], alpha_threshold: f64, mut dst: [u8]) {
+    let bpp = known_format_bpp(fmt)
+    if bpp < 8u32 {
+        let rb = div_ceil64(width * bpp.to_u64(), 8u64)
+        for i in 0u64..rb { dst[i] = 0u8 }
+    }
+    for x in 0u64..width {
+        let c = rgba[x]
+        match fmt {
+            .Indexed1 => {
+                let idx = (nearest_palette_index(c, dst_palette, alpha_threshold) & 1u64).to_u8()
+                dst[x / 8u64] = dst[x / 8u64] | (idx << (7u64 - (x % 8u64)).to_u8())
+            }
+            .Indexed2 => {
+                let idx = (nearest_palette_index(c, dst_palette, alpha_threshold) & 3u64).to_u8()
+                dst[x / 4u64] = dst[x / 4u64] | (idx << (6u64 - (x % 4u64) * 2u64).to_u8())
+            }
+            .Indexed4 => {
+                let idx = (nearest_palette_index(c, dst_palette, alpha_threshold) & 0xFu64).to_u8()
+                dst[x / 2u64] = dst[x / 2u64] | (idx << (4u64 - (x % 2u64) * 4u64).to_u8())
+            }
+            .Indexed8 => dst[x] = std.num.min(nearest_palette_index(c, dst_palette, alpha_threshold), 255u64).to_u8()
+            .BlackWhite => {
+                if luminance(c) >= 0.5f32 {
+                    dst[x / 8u64] = dst[x / 8u64] | (1u8 << (7u64 - (x % 8u64)).to_u8())
+                }
+            }
+            .Gray2 => {
+                let v = std.num.min((luminance(c) * 3.0f32 + 0.5f32).to_u8(), 3u8)
+                dst[x / 4u64] = dst[x / 4u64] | (v << (6u64 - (x % 4u64) * 2u64).to_u8())
+            }
+            .Gray4 => {
+                let v = std.num.min((luminance(c) * 15.0f32 + 0.5f32).to_u8(), 15u8)
+                dst[x / 2u64] = dst[x / 2u64] | (v << (4u64 - (x % 2u64) * 4u64).to_u8())
+            }
+            .Gray8 => dst[x] = f32_to_u8_clamped(luminance(c))
+            .Alpha8 => dst[x] = f32_to_u8_clamped(c.a)
+            .Gray16 => wr_u16_le(mut dst, x * 2u64, f32_to_u16_clamped(luminance(c)))
+            .Gray16Half => wr_u16_le(mut dst, x * 2u64, f32_to_f16(luminance(c)))
+            .Gray32Float => wr_f32_le(mut dst, x * 4u64, luminance(c))
+            .Bgr555 => {
+                let r = (clamp_f32(c.r, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                let g = (clamp_f32(c.g, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                let b = (clamp_f32(c.b, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                wr_u16_le(mut dst, x * 2u64, (r << 10u16) | (g << 5u16) | b)
+            }
+            .Bgr565 => {
+                let r = (clamp_f32(c.r, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                let g = (clamp_f32(c.g, 0.0f32, 1.0f32) * 63.0f32 + 0.5f32).to_u16() & 0x3Fu16
+                let b = (clamp_f32(c.b, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                wr_u16_le(mut dst, x * 2u64, (r << 11u16) | (g << 5u16) | b)
+            }
+            .Bgra5551 => {
+                let a = if c.a >= 0.5f32 { 0x8000u16 } else { 0u16 }
+                let r = (clamp_f32(c.r, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                let g = (clamp_f32(c.g, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                let b = (clamp_f32(c.b, 0.0f32, 1.0f32) * 31.0f32 + 0.5f32).to_u16() & 0x1Fu16
+                wr_u16_le(mut dst, x * 2u64, a | (r << 10u16) | (g << 5u16) | b)
+            }
+            .Bgr24 => {
+                dst[x * 3u64] = f32_to_u8_clamped(c.b)
+                dst[x * 3u64 + 1u64] = f32_to_u8_clamped(c.g)
+                dst[x * 3u64 + 2u64] = f32_to_u8_clamped(c.r)
+            }
+            .Rgb24 => {
+                dst[x * 3u64] = f32_to_u8_clamped(c.r)
+                dst[x * 3u64 + 1u64] = f32_to_u8_clamped(c.g)
+                dst[x * 3u64 + 2u64] = f32_to_u8_clamped(c.b)
+            }
+            .Bgr32 => {
+                dst[x * 4u64] = f32_to_u8_clamped(c.b)
+                dst[x * 4u64 + 1u64] = f32_to_u8_clamped(c.g)
+                dst[x * 4u64 + 2u64] = f32_to_u8_clamped(c.r)
+                dst[x * 4u64 + 3u64] = 0xFFu8
+            }
+            .Rgb32 => {
+                dst[x * 4u64] = f32_to_u8_clamped(c.r)
+                dst[x * 4u64 + 1u64] = f32_to_u8_clamped(c.g)
+                dst[x * 4u64 + 2u64] = f32_to_u8_clamped(c.b)
+                dst[x * 4u64 + 3u64] = 0xFFu8
+            }
+            .Bgra32 => {
+                dst[x * 4u64] = f32_to_u8_clamped(c.b)
+                dst[x * 4u64 + 1u64] = f32_to_u8_clamped(c.g)
+                dst[x * 4u64 + 2u64] = f32_to_u8_clamped(c.r)
+                dst[x * 4u64 + 3u64] = f32_to_u8_clamped(c.a)
+            }
+            .Rgba32 => {
+                dst[x * 4u64] = f32_to_u8_clamped(c.r)
+                dst[x * 4u64 + 1u64] = f32_to_u8_clamped(c.g)
+                dst[x * 4u64 + 2u64] = f32_to_u8_clamped(c.b)
+                dst[x * 4u64 + 3u64] = f32_to_u8_clamped(c.a)
+            }
+            .Pbgra32 => {
+                let a = clamp_f32(c.a, 0.0f32, 1.0f32)
+                dst[x * 4u64] = f32_to_u8_clamped(c.b * a)
+                dst[x * 4u64 + 1u64] = f32_to_u8_clamped(c.g * a)
+                dst[x * 4u64 + 2u64] = f32_to_u8_clamped(c.r * a)
+                dst[x * 4u64 + 3u64] = f32_to_u8_clamped(a)
+            }
+            .Prgba32 => {
+                let a = clamp_f32(c.a, 0.0f32, 1.0f32)
+                dst[x * 4u64] = f32_to_u8_clamped(c.r * a)
+                dst[x * 4u64 + 1u64] = f32_to_u8_clamped(c.g * a)
+                dst[x * 4u64 + 2u64] = f32_to_u8_clamped(c.b * a)
+                dst[x * 4u64 + 3u64] = f32_to_u8_clamped(a)
+            }
+            .Bgr101010 => {
+                let r = (clamp_f32(c.r, 0.0f32, 1.0f32) * 1023.0f32 + 0.5f32).to_u32() & 0x3FFu32
+                let g = (clamp_f32(c.g, 0.0f32, 1.0f32) * 1023.0f32 + 0.5f32).to_u32() & 0x3FFu32
+                let b = (clamp_f32(c.b, 0.0f32, 1.0f32) * 1023.0f32 + 0.5f32).to_u32() & 0x3FFu32
+                wr_u32_le(mut dst, x * 4u64, b | (g << 10u32) | (r << 20u32))
+            }
+            .Rgba1010102 | .R10G10B10A2 => {
+                let r = (clamp_f32(c.r, 0.0f32, 1.0f32) * 1023.0f32 + 0.5f32).to_u32() & 0x3FFu32
+                let g = (clamp_f32(c.g, 0.0f32, 1.0f32) * 1023.0f32 + 0.5f32).to_u32() & 0x3FFu32
+                let b = (clamp_f32(c.b, 0.0f32, 1.0f32) * 1023.0f32 + 0.5f32).to_u32() & 0x3FFu32
+                let a = (clamp_f32(c.a, 0.0f32, 1.0f32) * 3.0f32 + 0.5f32).to_u32() & 3u32
+                wr_u32_le(mut dst, x * 4u64, r | (g << 10u32) | (b << 20u32) | (a << 30u32))
+            }
+            .Cmyk32 => {
+                let r = clamp_f32(c.r, 0.0f32, 1.0f32)
+                let g = clamp_f32(c.g, 0.0f32, 1.0f32)
+                let b = clamp_f32(c.b, 0.0f32, 1.0f32)
+                let k = 1.0f32 - max_f32(r, max_f32(g, b))
+                let denom = 1.0f32 - k
+                dst[x * 4u64] = if k >= 1.0f32 { 0u8 } else { f32_to_u8_clamped((1.0f32 - r - k) / denom) }
+                dst[x * 4u64 + 1u64] = if k >= 1.0f32 { 0u8 } else { f32_to_u8_clamped((1.0f32 - g - k) / denom) }
+                dst[x * 4u64 + 2u64] = if k >= 1.0f32 { 0u8 } else { f32_to_u8_clamped((1.0f32 - b - k) / denom) }
+                dst[x * 4u64 + 3u64] = f32_to_u8_clamped(k)
+            }
+            .Rgb48 => {
+                let o = x * 6u64
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.r))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.b))
+            }
+            .Bgr48 => {
+                let o = x * 6u64
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.b))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.r))
+            }
+            .Rgb48Half => {
+                let o = x * 6u64
+                wr_u16_le(mut dst, o, f32_to_f16(c.r))
+                wr_u16_le(mut dst, o + 2u64, f32_to_f16(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_f16(c.b))
+            }
+            .Rgb64 => {
+                let o = x * 8u64
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.r))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.b))
+                wr_u16_le(mut dst, o + 6u64, 0xFFFFu16)
+            }
+            .Rgba64 => {
+                let o = x * 8u64
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.r))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.b))
+                wr_u16_le(mut dst, o + 6u64, f32_to_u16_clamped(c.a))
+            }
+            .Bgra64 => {
+                let o = x * 8u64
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.b))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.r))
+                wr_u16_le(mut dst, o + 6u64, f32_to_u16_clamped(c.a))
+            }
+            .Prgba64 => {
+                let o = x * 8u64
+                let a = clamp_f32(c.a, 0.0f32, 1.0f32)
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.r * a))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g * a))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.b * a))
+                wr_u16_le(mut dst, o + 6u64, f32_to_u16_clamped(a))
+            }
+            .Pbgra64 => {
+                let o = x * 8u64
+                let a = clamp_f32(c.a, 0.0f32, 1.0f32)
+                wr_u16_le(mut dst, o, f32_to_u16_clamped(c.b * a))
+                wr_u16_le(mut dst, o + 2u64, f32_to_u16_clamped(c.g * a))
+                wr_u16_le(mut dst, o + 4u64, f32_to_u16_clamped(c.r * a))
+                wr_u16_le(mut dst, o + 6u64, f32_to_u16_clamped(a))
+            }
+            .Rgba64Half => {
+                let o = x * 8u64
+                wr_u16_le(mut dst, o, f32_to_f16(c.r))
+                wr_u16_le(mut dst, o + 2u64, f32_to_f16(c.g))
+                wr_u16_le(mut dst, o + 4u64, f32_to_f16(c.b))
+                wr_u16_le(mut dst, o + 6u64, f32_to_f16(c.a))
+            }
+            .Cmyk64 => {
+                let o = x * 8u64
+                let r = clamp_f32(c.r, 0.0f32, 1.0f32)
+                let g = clamp_f32(c.g, 0.0f32, 1.0f32)
+                let b = clamp_f32(c.b, 0.0f32, 1.0f32)
+                let k = 1.0f32 - max_f32(r, max_f32(g, b))
+                let denom = 1.0f32 - k
+                wr_u16_le(mut dst, o, if k >= 1.0f32 { 0u16 } else { f32_to_u16_clamped((1.0f32 - r - k) / denom) })
+                wr_u16_le(mut dst, o + 2u64, if k >= 1.0f32 { 0u16 } else { f32_to_u16_clamped((1.0f32 - g - k) / denom) })
+                wr_u16_le(mut dst, o + 4u64, if k >= 1.0f32 { 0u16 } else { f32_to_u16_clamped((1.0f32 - b - k) / denom) })
+                wr_u16_le(mut dst, o + 6u64, f32_to_u16_clamped(k))
+            }
+            .Rgb96Float => {
+                let o = x * 12u64
+                wr_f32_le(mut dst, o, c.r)
+                wr_f32_le(mut dst, o + 4u64, c.g)
+                wr_f32_le(mut dst, o + 8u64, c.b)
+            }
+            .Rgba128Float => {
+                let o = x * 16u64
+                wr_f32_le(mut dst, o, c.r)
+                wr_f32_le(mut dst, o + 4u64, c.g)
+                wr_f32_le(mut dst, o + 8u64, c.b)
+                wr_f32_le(mut dst, o + 12u64, c.a)
+            }
+            .Prgba128Float => {
+                let o = x * 16u64
+                wr_f32_le(mut dst, o, c.r * c.a)
+                wr_f32_le(mut dst, o + 4u64, c.g * c.a)
+                wr_f32_le(mut dst, o + 8u64, c.b * c.a)
+                wr_f32_le(mut dst, o + 12u64, c.a)
+            }
+            .Rgb128Float => {
+                let o = x * 16u64
+                wr_f32_le(mut dst, o, c.r)
+                wr_f32_le(mut dst, o + 4u64, c.g)
+                wr_f32_le(mut dst, o + 8u64, c.b)
+                wr_f32_le(mut dst, o + 12u64, 1.0f32)
+            }
+        }
+    }
+}
+
+priv fn convert_fast_8bit(
+    sf: KnownFormat,
+    df: KnownFormat,
+    src: [u8],
+    ss: u64,
+    mut dst: [u8],
+    ds: u64,
+    w: u64,
+    h: u64,
+) -> bool {
+    if (sf == .Bgra32 && df == .Rgba32) || (sf == .Rgba32 && df == .Bgra32) {
+        for y in 0u64..h {
+            let so = y * ss
+            let doff = y * ds
+            for x in 0u64..w {
+                let s = so + x * 4u64
+                let d = doff + x * 4u64
+                dst[d] = src[s + 2u64]
+                dst[d + 1u64] = src[s + 1u64]
+                dst[d + 2u64] = src[s]
+                dst[d + 3u64] = src[s + 3u64]
+            }
+        }
+        return true
+    }
+    if (sf == .Bgra32 && df == .Pbgra32) || (sf == .Rgba32 && df == .Prgba32) {
+        for y in 0u64..h {
+            let so = y * ss
+            let doff = y * ds
+            for x in 0u64..w {
+                let s = so + x * 4u64
+                let d = doff + x * 4u64
+                let a = src[s + 3u64].to_u32()
+                dst[d] = ((src[s].to_u32() * a + 127u32) / 255u32).to_u8()
+                dst[d + 1u64] = ((src[s + 1u64].to_u32() * a + 127u32) / 255u32).to_u8()
+                dst[d + 2u64] = ((src[s + 2u64].to_u32() * a + 127u32) / 255u32).to_u8()
+                dst[d + 3u64] = a.to_u8()
+            }
+        }
+        return true
+    }
+    if (sf == .Bgra32 && df == .Prgba32) || (sf == .Rgba32 && df == .Pbgra32) {
+        for y in 0u64..h {
+            let so = y * ss
+            let doff = y * ds
+            for x in 0u64..w {
+                let s = so + x * 4u64
+                let d = doff + x * 4u64
+                let a = src[s + 3u64].to_u32()
+                dst[d] = ((src[s + 2u64].to_u32() * a + 127u32) / 255u32).to_u8()
+                dst[d + 1u64] = ((src[s + 1u64].to_u32() * a + 127u32) / 255u32).to_u8()
+                dst[d + 2u64] = ((src[s].to_u32() * a + 127u32) / 255u32).to_u8()
+                dst[d + 3u64] = a.to_u8()
+            }
+        }
+        return true
+    }
+    if sf == .Bgr24 && df == .Bgra32 {
+        for y in 0u64..h {
+            let so = y * ss
+            let doff = y * ds
+            for x in 0u64..w {
+                let s = so + x * 3u64
+                let d = doff + x * 4u64
+                dst[d] = src[s]
+                dst[d + 1u64] = src[s + 1u64]
+                dst[d + 2u64] = src[s + 2u64]
+                dst[d + 3u64] = 0xFFu8
+            }
+        }
+        return true
+    }
+    if (sf == .Bgr24 && df == .Rgba32) || (sf == .Rgb24 && df == .Bgra32) {
+        for y in 0u64..h {
+            let so = y * ss
+            let doff = y * ds
+            for x in 0u64..w {
+                let s = so + x * 3u64
+                let d = doff + x * 4u64
+                dst[d] = src[s + 2u64]
+                dst[d + 1u64] = src[s + 1u64]
+                dst[d + 2u64] = src[s]
+                dst[d + 3u64] = 0xFFu8
+            }
+        }
+        return true
+    }
+    if (sf == .Bgra32 || sf == .Bgr32) && df == .Bgr24 {
+        for y in 0u64..h {
+            let so = y * ss
+            let doff = y * ds
+            for x in 0u64..w {
+                let s = so + x * 4u64
+                let d = doff + x * 3u64
+                dst[d] = src[s]
+                dst[d + 1u64] = src[s + 1u64]
+                dst[d + 2u64] = src[s + 2u64]
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Convert a pixel buffer between any two of the 41 supported WIC pixel formats.
+pub fn convert_buffer(
+    src_guid: port_bytes.Guid,
+    src: [u8],
+    src_stride: u32,
+    src_palette: [u32],
+    dst_guid: port_bytes.Guid,
+    mut dst: [u8],
+    dst_stride: u32,
+    dst_palette: [u32],
+    width: u32,
+    height: u32,
+    alpha_threshold: f64,
+) fails { HrErr } {
+    let .Some(sf) = known_format_from_guid(src_guid) else { fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT } }
+    let .Some(df) = known_format_from_guid(dst_guid) else { fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT } }
+    if width == 0u32 || height == 0u32 { return }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let ss = src_stride.to_u64()
+    let ds = dst_stride.to_u64()
+    let .Some(srb32) = packed_row_bytes(width, known_format_bpp(sf)) else { fail HrErr { code: E_INVALIDARG } }
+    let .Some(drb32) = packed_row_bytes(width, known_format_bpp(df)) else { fail HrErr { code: E_INVALIDARG } }
+    let srb = srb32.to_u64()
+    let drb = drb32.to_u64()
+    check_packed_src(src.len(), ss, srb, h)?
+    check_packed_src(dst.len(), ds, drb, h)?
+
+    if sf == df && !known_format_is_indexed(df) {
+        for y in 0u64..h {
+            copy_slice_to_slice(mut dst, y * ds, src, y * ss, srb)
+        }
+        return
+    }
+    if convert_fast_8bit(sf, df, src, ss, mut dst, ds, w, h) {
+        return
+    }
+    let tmp: Vec<RgbaF> = Vec.with_capacity(w)
+    for _ in 0u64..w { tmp.push(RgbaF.default()) }
+    let dst_row = Vec.zeroed_u8(drb)
+    for y in 0u64..h {
+        let sr = src[y * ss..y * ss + srb]
+        unpack_row(sf, sr, src_palette, w, mut tmp.items.slice_mut(0u64, w))
+        pack_row(df, tmp.view_of(), w, dst_palette, alpha_threshold, mut dst_row.items.slice_mut(0u64, drb))
+        copy_slice_to_slice(mut dst, y * ds, dst_row.view_of(), 0u64, drb)
+    }
+}

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs.rs and submodules
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Decoupled host hook service (`WicExtHost`) and DTOs for `win32_wic_ext`.
+/// Defaults to `WicExtHost.Unavailable` (strictly fail-closed, never fakes success).
+namespace win32_wic_ext
+
+/// Nominal HRESULT error wrapper for `fails { HrErr }`.
+@derive(Copy, Eq, Show)
+pub struct HrErr {
+    pub code: i32
+}
+
+/// Top-down 32bpp BGRA pixel snapshot read from a GDI `HBITMAP` by the host.
+@derive(Eq, Show)
+pub struct HostBitmapBits {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// Single decoded image frame returned by `WicExtHost.decode_platform_image`.
+@derive(Eq, Show)
+pub struct HostDecodedFrame {
+    pub width: u32
+    pub height: u32
+    pub pixel_format: port_bytes.Guid
+    pub bpp: u32
+    pub stride: u32
+    pub dpi_x: f64
+    pub dpi_y: f64
+    pub pixels: Vec<u8>
+    pub palette: Vec<u32>
+    pub icc_profile: Option<Vec<u8>>
+}
+
+/// Decoded image returned by `WicExtHost.decode_platform_image` (JPEG/GIF/TIFF).
+@derive(Eq, Show)
+pub struct HostDecodedImage {
+    pub container_format: port_bytes.Guid
+    pub decoder_clsid: port_bytes.Guid
+    pub frames: Vec<HostDecodedFrame>
+}
+
+/// Decoupled host hook service connecting `win32_wic_ext` to `port-runner`
+/// (guest/foreign COM calls, VFS-sandboxed file I/O, `MapViewOfFile`,
+/// `GetDIBits`, and platform JPEG/GIF/TIFF image codecs) without FFI,
+/// filesystem capabilities, or cross-package dependency cycles.
+///
+/// The default `WicExtHost.Unavailable` layer fails closed for every external
+/// operation (never faking success or forging handles).
+pub service WicExtHost default WicExtHost.Unavailable {
+    /// Optional guest address-range readability/writability check.
+    /// Return `.None` when the host performs no extra pre-check beyond span math.
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Invoke a Win64 callable target (guest PE code or another synthetic DLL/COM
+    /// vtable thunk) with up to 8 integer/pointer arguments. Returns `.None` if
+    /// guest re-entry is unavailable or the target is invalid.
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    /// Invoke a Win64 callable target with 8 integer/pointer slots plus the low
+    /// 64 IEEE-754 bits of `xmm0..xmm3` (used for `SetResolution(this, f64, f64)`).
+    fn call_guest_xmm(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        xmm0: u64,
+        xmm1: u64,
+        xmm2: u64,
+        xmm3: u64,
+    ) -> Option<u64>
+
+    /// Open a Windows-path file for `IWICStream::InitializeFromFilename`.
+    /// Returns a non-zero host-managed file token on success.
+    fn file_open(win_path: str, readable: bool, writable: bool) -> u64 fails { HrErr }
+    /// Read up to `max_bytes` from an open host file token (empty = EOF).
+    fn file_read(token: u64, max_bytes: u32) -> Vec<u8> fails { HrErr }
+    /// Write `data` to an open host file token, returning bytes written.
+    fn file_write(token: u64, data: [u8]) -> u32 fails { HrErr }
+    /// Seek an open host file token (`origin`: 0=SET, 1=CUR, 2=END).
+    fn file_seek(token: u64, offset: i64, origin: u32) -> u64 fails { HrErr }
+    /// Resize an open host file token.
+    fn file_set_len(token: u64, new_size: u64) fails { HrErr }
+    /// Flush buffered writes on an open host file token.
+    fn file_flush(token: u64) fails { HrErr }
+    /// Query current byte length of an open host file token.
+    fn file_len(token: u64) -> u64 fails { HrErr }
+    /// Close an open host file token (idempotent/no-op on invalid token).
+    fn file_close(token: u64)
+
+    /// Read an entire file (up to `max_bytes`) by Windows path (for `IWICColorContext`).
+    fn read_file_by_path(win_path: str, max_bytes: u64) -> Vec<u8> fails { HrErr }
+
+    /// Read all bytes (up to `max_bytes`) from a Win32 `HANDLE` (for
+    /// `IWICImagingFactory::CreateDecoderFromFileHandle`).
+    fn read_win32_file_handle(h_file: u64, max_bytes: u64) -> Vec<u8> fails { HrErr }
+
+    /// Map a Win32 section handle (`MapViewOfFile`) for `WICCreateBitmapFromSectionEx`.
+    fn map_view_of_file(h_section: u64, access: u32, offset_lo: u32, view_size: u64) -> u64 fails { HrErr }
+    /// Unmap a view previously returned by `map_view_of_file`.
+    fn unmap_view_of_file(view_base: u64)
+
+    /// Read top-down 32bpp BGRA pixel data from a GDI `HBITMAP`.
+    fn read_hbitmap_bgra(h_bitmap: u64) -> HostBitmapBits fails { HrErr }
+
+    /// Decode a JPEG, GIF, or TIFF container via the host platform codec.
+    fn decode_platform_image(container: port_bytes.Guid, data: [u8]) -> HostDecodedImage fails { HrErr }
+
+    /// Encode a single frame as JPEG via the host platform codec.
+    fn encode_jpeg(
+        width: u32,
+        height: u32,
+        pixel_format: port_bytes.Guid,
+        stride: u32,
+        pixels: [u8],
+    ) -> Vec<u8> fails { HrErr }
+}
+
+/// Honest fail-closed default `WicExtHost` layer when no runner layer is wired.
+pub layer WicExtHost.Unavailable: WicExtHost {
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+
+    fn call_guest(
+        _target: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+
+    fn call_guest_xmm(
+        _target: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+        _xmm0: u64,
+        _xmm1: u64,
+        _xmm2: u64,
+        _xmm3: u64,
+    ) -> Option<u64> {
+        .None
+    }
+
+    fn file_open(_win_path: str, _readable: bool, _writable: bool) -> u64 fails { HrErr } {
+        fail HrErr { code: win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    }
+    fn file_read(_token: u64, _max_bytes: u32) -> Vec<u8> fails { HrErr } {
+        fail HrErr { code: WINCODEC_ERR_STREAMREAD }
+    }
+    fn file_write(_token: u64, _data: [u8]) -> u32 fails { HrErr } {
+        fail HrErr { code: WINCODEC_ERR_STREAMWRITE }
+    }
+    fn file_seek(_token: u64, _offset: i64, _origin: u32) -> u64 fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+    fn file_set_len(_token: u64, _new_size: u64) fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+    fn file_flush(_token: u64) fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+    fn file_len(_token: u64) -> u64 fails { HrErr } {
+        fail HrErr { code: E_FAIL }
+    }
+    fn file_close(_token: u64) {}
+
+    fn read_file_by_path(_win_path: str, _max_bytes: u64) -> Vec<u8> fails { HrErr } {
+        fail HrErr { code: win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    }
+
+    fn read_win32_file_handle(_h_file: u64, _max_bytes: u64) -> Vec<u8> fails { HrErr } {
+        fail HrErr { code: win32_abi_core.hresult_from_win32(win32_abi_core.ERROR_NOT_SUPPORTED) }
+    }
+
+    fn map_view_of_file(_h_section: u64, _access: u32, _offset_lo: u32, _view_size: u64) -> u64 fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+    fn unmap_view_of_file(_view_base: u64) {}
+
+    fn read_hbitmap_bgra(_h_bitmap: u64) -> HostBitmapBits fails { HrErr } {
+        fail HrErr { code: WINCODEC_ERR_WIN32ERROR }
+    }
+
+    fn decode_platform_image(_container: port_bytes.Guid, _data: [u8]) -> HostDecodedImage fails { HrErr } {
+        fail HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND }
+    }
+
+    fn encode_jpeg(
+        _width: u32,
+        _height: u32,
+        _pixel_format: port_bytes.Guid,
+        _stride: u32,
+        _pixels: [u8],
+    ) -> Vec<u8> fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+}

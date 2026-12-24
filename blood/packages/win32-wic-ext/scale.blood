@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs/convert.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2
+// dlls/windowscodecs/scaler.c).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// Image resampling engine supporting WIC NearestNeighbor, Linear (bilinear),
+/// Cubic (Catmull-Rom), and Fant (area-box downscale / bilinear upscale) modes.
+namespace win32_wic_ext
+
+priv fn cubic_weight(t: f32) -> f32 {
+    let x = std.f32.abs(t)
+    if x < 1.0f32 {
+        1.5f32 * x * x * x - 2.5f32 * x * x + 1.0f32
+    } else if x < 2.0f32 {
+        -0.5f32 * x * x * x + 2.5f32 * x * x - 4.0f32 * x + 2.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn sample_bilinear_row(
+    src_f: [RgbaF],
+    sw: u64,
+    sh: u64,
+    dy: u64,
+    rx: u64,
+    rw: u64,
+    scale_x: f32,
+    scale_y: f32,
+    mut out_row: [RgbaF],
+) {
+    let max_y = (sh - 1u64).to_f32()
+    let max_x = (sw - 1u64).to_f32()
+    let fy = clamp_f32((dy.to_f32() + 0.5f32) * scale_y - 0.5f32, 0.0f32, max_y)
+    let y0 = std.num.min(std.f32.floor(fy).to_u64(), sh - 1u64)
+    let y1 = std.num.min(y0 + 1u64, sh - 1u64)
+    let ty = fy - y0.to_f32()
+    for x in 0u64..rw {
+        let dx = rx + x
+        let fx = clamp_f32((dx.to_f32() + 0.5f32) * scale_x - 0.5f32, 0.0f32, max_x)
+        let x0 = std.num.min(std.f32.floor(fx).to_u64(), sw - 1u64)
+        let x1 = std.num.min(x0 + 1u64, sw - 1u64)
+        let tx = fx - x0.to_f32()
+        let p00 = src_f[y0 * sw + x0]
+        let p10 = src_f[y0 * sw + x1]
+        let p01 = src_f[y1 * sw + x0]
+        let p11 = src_f[y1 * sw + x1]
+        let rt = p00.r + (p10.r - p00.r) * tx
+        let rb = p01.r + (p11.r - p01.r) * tx
+        let gt = p00.g + (p10.g - p00.g) * tx
+        let gb = p01.g + (p11.g - p01.g) * tx
+        let bt = p00.b + (p10.b - p00.b) * tx
+        let bb = p01.b + (p11.b - p01.b) * tx
+        let at = p00.a + (p10.a - p00.a) * tx
+        let ab = p01.a + (p11.a - p01.a) * tx
+        out_row[x] = RgbaF {
+            r: rt + (rb - rt) * ty
+            g: gt + (gb - gt) * ty
+            b: bt + (bb - bt) * ty
+            a: at + (ab - at) * ty
+        }
+    }
+}
+
+priv fn scale_image(
+    fmt_guid: port_bytes.Guid,
+    src_pixels: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: u32,
+    src_palette: [u32],
+    dst_w: u32,
+    dst_h: u32,
+    dst_rect: WicRect,
+    dst_stride: u32,
+    mut dst_pixels: [u8],
+    mode: u32,
+) fails { HrErr } {
+    let .Some(fmt) = known_format_from_guid(fmt_guid) else { fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT } }
+    let bpp = known_format_bpp(fmt)
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let rx = dst_rect.x.cast_unsigned().to_u64()
+    let ry = dst_rect.y.cast_unsigned().to_u64()
+    let rw = dst_rect.width.cast_unsigned().to_u64()
+    let rh = dst_rect.height.cast_unsigned().to_u64()
+    if rw == 0u64 || rh == 0u64 || sw == 0u64 || sh == 0u64 || dw == 0u64 || dh == 0u64 { return }
+
+    let ss = src_stride.to_u64()
+    let ds = dst_stride.to_u64()
+    if mode == WIC_INTERP_NEAREST && (bpp % 8u32) == 0u32 {
+        let bpb = (bpp / 8u32).to_u64()
+        for y in 0u64..rh {
+            let dy = ry + y
+            let sy = std.num.min((dy * sh) / dh, sh - 1u64)
+            let sr = sy * ss
+            let dr = y * ds
+            for x in 0u64..rw {
+                let dx = rx + x
+                let sx = std.num.min((dx * sw) / dw, sw - 1u64)
+                copy_slice_to_slice(mut dst_pixels, dr + x * bpb, src_pixels, sr + sx * bpb, bpb)
+            }
+        }
+        return
+    }
+
+    let .Some(srb32) = packed_row_bytes(src_w, bpp) else { fail HrErr { code: E_INVALIDARG } }
+    let srb = srb32.to_u64()
+    let .Some(npix) = checked_mul64(sw, sh) else { fail HrErr { code: WINCODEC_ERR_IMAGESIZEOUTOFRANGE } }
+    let src_f: Vec<RgbaF> = Vec.with_capacity(npix)
+    for _ in 0u64..npix { src_f.push(RgbaF.default()) }
+    for y in 0u64..sh {
+        let sr = src_pixels[y * ss..y * ss + srb]
+        unpack_row(fmt, sr, src_palette, sw, mut src_f.items.slice_mut(y * sw, (y + 1u64) * sw))
+    }
+
+    let .Some(drb32) = packed_row_bytes(rw.to_u32(), bpp) else { fail HrErr { code: E_INVALIDARG } }
+    let drb = drb32.to_u64()
+    let out_row: Vec<RgbaF> = Vec.with_capacity(rw)
+    for _ in 0u64..rw { out_row.push(RgbaF.default()) }
+    let scale_x = sw.to_f32() / dw.to_f32()
+    let scale_y = sh.to_f32() / dh.to_f32()
+    let sw_i = sw.to_i64()
+    let sh_i = sh.to_i64()
+
+    for y in 0u64..rh {
+        let dy = ry + y
+        if mode == WIC_INTERP_NEAREST {
+            let sy = std.num.min((dy * sh) / dh, sh - 1u64)
+            for x in 0u64..rw {
+                let dx = rx + x
+                let sx = std.num.min((dx * sw) / dw, sw - 1u64)
+                out_row[x] = src_f[sy * sw + sx]
+            }
+        } else if mode == WIC_INTERP_LINEAR {
+            sample_bilinear_row(src_f.view_of(), sw, sh, dy, rx, rw, scale_x, scale_y, mut out_row.items.slice_mut(0u64, rw))
+        } else if mode == WIC_INTERP_CUBIC {
+            let fy = (dy.to_f32() + 0.5f32) * scale_y - 0.5f32
+            let iy = std.f32.floor(fy).to_i64()
+            for x in 0u64..rw {
+                let dx = rx + x
+                let fx = (dx.to_f32() + 0.5f32) * scale_x - 0.5f32
+                let ix = std.f32.floor(fx).to_i64()
+                let ar = 0.0f32
+                let ag = 0.0f32
+                let ab = 0.0f32
+                let aa = 0.0f32
+                let wsum = 0.0f32
+                for ky in -1i64..=2i64 {
+                    let wy = cubic_weight(fy - (iy + ky).to_f32())
+                    let sy = std.num.clamp(iy + ky, 0i64, sh_i - 1i64).to_u64()
+                    for kx in -1i64..=2i64 {
+                        let wx = cubic_weight(fx - (ix + kx).to_f32())
+                        let sx = std.num.clamp(ix + kx, 0i64, sw_i - 1i64).to_u64()
+                        let wgt = wx * wy
+                        let p = src_f[sy * sw + sx]
+                        ar += p.r * wgt
+                        ag += p.g * wgt
+                        ab += p.b * wgt
+                        aa += p.a * wgt
+                        wsum += wgt
+                    }
+                }
+                if std.f32.abs(wsum) > 1.0e-6f32 {
+                    ar = clamp_f32(ar / wsum, 0.0f32, 1.0f32)
+                    ag = clamp_f32(ag / wsum, 0.0f32, 1.0f32)
+                    ab = clamp_f32(ab / wsum, 0.0f32, 1.0f32)
+                    aa = clamp_f32(aa / wsum, 0.0f32, 1.0f32)
+                }
+                out_row[x] = RgbaF { r: ar, g: ag, b: ab, a: aa }
+            }
+        } else if scale_x > 1.0f32 || scale_y > 1.0f32 {
+            let y_start = dy.to_f32() * scale_y
+            let y_end = min_f32((dy + 1u64).to_f32() * scale_y, sh.to_f32())
+            let iy0 = std.num.min(std.f32.floor(max_f32(y_start, 0.0f32)).to_u64(), sh - 1u64)
+            let iy1 = std.num.clamp(std.f32.ceil(y_end).to_u64(), iy0 + 1u64, sh)
+            for x in 0u64..rw {
+                let dx = rx + x
+                let x_start = dx.to_f32() * scale_x
+                let x_end = min_f32((dx + 1u64).to_f32() * scale_x, sw.to_f32())
+                let ix0 = std.num.min(std.f32.floor(max_f32(x_start, 0.0f32)).to_u64(), sw - 1u64)
+                let ix1 = std.num.clamp(std.f32.ceil(x_end).to_u64(), ix0 + 1u64, sw)
+                let ar = 0.0f32
+                let ag = 0.0f32
+                let ab = 0.0f32
+                let aa = 0.0f32
+                let area = 0.0f32
+                for sy in iy0..iy1 {
+                    let ov_y = min_f32((sy + 1u64).to_f32(), y_end) - max_f32(sy.to_f32(), y_start)
+                    if ov_y <= 0.0f32 { continue }
+                    for sx in ix0..ix1 {
+                        let ov_x = min_f32((sx + 1u64).to_f32(), x_end) - max_f32(sx.to_f32(), x_start)
+                        if ov_x <= 0.0f32 { continue }
+                        let a = ov_x * ov_y
+                        let p = src_f[sy * sw + sx]
+                        ar += p.r * a
+                        ag += p.g * a
+                        ab += p.b * a
+                        aa += p.a * a
+                        area += a
+                    }
+                }
+                if area > 0.0f32 {
+                    ar /= area
+                    ag /= area
+                    ab /= area
+                    aa /= area
+                }
+                out_row[x] = RgbaF { r: ar, g: ag, b: ab, a: aa }
+            }
+        } else {
+            sample_bilinear_row(src_f.view_of(), sw, sh, dy, rx, rw, scale_x, scale_y, mut out_row.items.slice_mut(0u64, rw))
+        }
+        let dst_row = Vec.zeroed_u8(drb)
+        pack_row(fmt, out_row.view_of(), rw, src_palette, 0.0f64, mut dst_row.items.slice_mut(0u64, drb))
+        copy_slice_to_slice(mut dst_pixels, y * ds, dst_row.view_of(), 0u64, drb)
+    }
+}

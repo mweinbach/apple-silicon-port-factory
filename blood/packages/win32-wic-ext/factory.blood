@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windowscodecs.rs and
+// crates/win32-rt/src/misc/windowscodecs/factory.rs
+// (ported from Wine 11.23 dlls/windowscodecs/, cross-checked against Wine 12.0-rc2).
+// Copyright 2009, 2010, 2012 Vincent Povirk for CodeWeavers, 2009 Tony Wasserka,
+// 2010 Damjan Jovanovic, 2012, 2016, 2017, 2024 Dmitry Timoshkov,
+// 2013 Nikolay Sivov for CodeWeavers, 2016 Andrew Eikum for CodeWeavers,
+// 2020 Esme Povirk, and the Wine project authors.
+
+/// `IWICImagingFactory` / `IWICImagingFactory2` (29 slots) + secondary
+/// `IWICComponentFactory` (35 slots), `IClassFactory` (5 slots), non-proxy
+/// `windowscodecs.dll` exports, special proxies, and the 7 public *unregistered*
+/// helpers whose export names remain owned by `win32-d2d` (zero overlap in
+/// `register_exports`).
+namespace win32_wic_ext
+
+// ---------------------------------------------------------------------------
+// IWICImagingFactory / 2 (29 slots) + Secondary IWICComponentFactory (35 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ImagingFactoryRec {
+    pub tag: u8
+}
+
+priv fn fac_qi(
+    mut s: WicExtState,
+    primary_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if primary_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let .Some(id) = s.va_to_id.lookup(primary_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IWICIMAGINGFACTORY || iid == IID_IWICIMAGINGFACTORY2 {
+        let _ = obj_add_ref(mut s, id)
+        let _ = guest_wr_u64(ppv, primary_va)
+        return S_OK
+    }
+    if iid == IID_IWICCOMPONENTFACTORY {
+        let _ = obj_add_ref(mut s, id)
+        let _ = guest_wr_u64(ppv, primary_va + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn fac_release(mut s: WicExtState, primary_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.va_to_id.lookup(primary_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let _ = s.imaging_factories.remove(id)
+    finish_destroy_com(mut s, id, primary_va)
+    0u32
+}
+
+priv fn fac_create_decoder_from_filename(
+    mut s: WicExtState,
+    this_va: u64,
+    wz_filename: u64,
+    dw_desired_access: u32,
+    pp_decoder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_decoder)
+    if this_va == 0u64 || wz_filename == 0u64 || pp_decoder == 0u64 { return E_INVALIDARG }
+    let .Some(stream) = new_wic_stream(mut s) else { return E_OUTOFMEMORY }
+    let hr = stm_init_from_filename(mut s, stream, wz_filename, dw_desired_access)
+    if hr < 0i32 {
+        let _ = stm_release(mut s, stream)
+        return hr
+    }
+    let hr2 = fac_create_decoder_from_stream(mut s, stream, pp_decoder)
+    let _ = stm_release(mut s, stream)
+    hr2
+}
+
+priv fn fac_create_decoder_from_stream(
+    mut s: WicExtState,
+    p_stream: u64,
+    pp_decoder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_decoder)
+    if p_stream == 0u64 || pp_decoder == 0u64 { return E_INVALIDARG }
+    let .Some(dec) = new_wic_decoder(mut s, .None) else { return E_OUTOFMEMORY }
+    let hr = dec_initialize(mut s, dec, p_stream)
+    if hr < 0i32 {
+        let _ = dec_release(mut s, dec)
+        return hr
+    }
+    let _ = guest_wr_u64(pp_decoder, dec)
+    S_OK
+}
+
+priv fn fac_create_decoder_from_file_handle(
+    mut s: WicExtState,
+    this_va: u64,
+    h_file: u64,
+    pp_decoder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_decoder)
+    if this_va == 0u64 || h_file == 0u64 || h_file == std.u64.MAX || pp_decoder == 0u64 {
+        return E_INVALIDARG
+    }
+    let data = try {
+        WicExtHost.read_win32_file_handle(h_file, MAX_STREAM_BYTES)?
+    } catch { HrErr { code } => return code }
+    if data.len() > MAX_STREAM_BYTES { return WINCODEC_ERR_IMAGESIZEOUTOFRANGE }
+    let .Some(stream) = new_wic_stream_from_vec(mut s, move data, false) else { return E_OUTOFMEMORY }
+    let hr = fac_create_decoder_from_stream(mut s, stream, pp_decoder)
+    let _ = stm_release(mut s, stream)
+    hr
+}
+
+priv fn fac_create_component_info(
+    mut s: WicExtState,
+    clsid_va: u64,
+    pp_info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(g) = guest_read_guid(clsid_va) else {
+        write_null_out(pp_info)
+        return E_INVALIDARG
+    }
+    create_component_info_by_clsid(mut s, g, pp_info)
+}
+
+priv fn fac_create_decoder(
+    mut s: WicExtState,
+    guid_container_va: u64,
+    pp_decoder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_decoder)
+    let .Some(container) = guest_read_guid(guid_container_va) else { return E_INVALIDARG }
+    if pp_decoder == 0u64 { return E_INVALIDARG }
+    if decoder_clsid_for_container(container).is_none() { return WINCODEC_ERR_COMPONENTNOTFOUND }
+    let .Some(dec) = new_wic_decoder(mut s, .Some(container)) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_decoder, dec)
+    S_OK
+}
+
+priv fn fac_create_encoder(
+    mut s: WicExtState,
+    guid_container_va: u64,
+    pp_encoder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_encoder)
+    let .Some(container) = guest_read_guid(guid_container_va) else { return E_INVALIDARG }
+    if pp_encoder == 0u64 { return E_INVALIDARG }
+    match try new_wic_encoder(mut s, container) {
+        .Ok(enc) => {
+            let _ = guest_wr_u64(pp_encoder, enc)
+            S_OK
+        }
+        .Err(HrErr { code }) => code
+    }
+}
+
+priv fn fac_create_bitmap(
+    mut s: WicExtState,
+    width: u32,
+    height: u32,
+    pixel_format_va: u64,
+    pp_bitmap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_bitmap)
+    let .Some(fmt) = guest_read_guid(pixel_format_va) else { return E_INVALIDARG }
+    if pp_bitmap == 0u64 { return E_INVALIDARG }
+    match try create_wic_bitmap(mut s, width, height, 0u32, 0u32, fmt, 0u64, 0u64) {
+        .Ok(bmp) => {
+            let _ = guest_wr_u64(pp_bitmap, bmp)
+            S_OK
+        }
+        .Err(HrErr { code }) => code
+    }
+}
+
+priv fn create_bitmap_from_source_rect_impl(
+    mut s: WicExtState,
+    src_va: u64,
+    rect_opt: Option<WicRect>,
+    option: u32,
+    pp_bitmap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_bitmap)
+    if src_va == 0u64 || pp_bitmap == 0u64 { return E_INVALIDARG }
+    if rect_opt.is_none() && option == WIC_BITMAP_NO_CACHE {
+        if com_call_qi_guid(mut s, src_va, IID_IWICBITMAP) is .Some(existing) {
+            let _ = guest_wr_u64(pp_bitmap, existing)
+            return S_OK
+        }
+    }
+    let (src_w, src_h) = try { source_get_size(mut s, src_va)? } catch { HrErr { code } => return code }
+    let rc = if rect_opt is .Some(r) {
+        if r.x < 0i32 || r.y < 0i32 || r.width <= 0i32 || r.height <= 0i32 { return E_INVALIDARG }
+        let x = r.x.cast_unsigned()
+        let y = r.y.cast_unsigned()
+        if x >= src_w || y >= src_h { return E_INVALIDARG }
+        let w = std.num.min(src_w - x, r.width.cast_unsigned())
+        let h = std.num.min(src_h - y, r.height.cast_unsigned())
+        WicRect { x: r.x, y: r.y, width: w.cast_signed(), height: h.cast_signed() }
+    } else {
+        WicRect { x: 0i32, y: 0i32, width: src_w.cast_signed(), height: src_h.cast_signed() }
+    }
+    let fmt = try { source_get_pixel_format(mut s, src_va)? } catch { HrErr { code } => return code }
+    let bmp = try {
+        create_wic_bitmap(mut s, rc.width.cast_unsigned(), rc.height.cast_unsigned(), 0u32, 0u32, fmt, 0u64, 0u64)?
+    } catch { HrErr { code } => return code }
+
+    let tmp = alloc_guest_obj(mut s, 40u64)
+    if tmp == 0u64 {
+        let _ = bmp_release(mut s, bmp)
+        return E_OUTOFMEMORY
+    }
+    let hr = bmp_lock(mut s, bmp, 0u64, WIC_BITMAP_LOCK_WRITE, tmp)
+    let lock = guest_rd_u64(tmp) ?? 0u64
+    if hr < 0i32 || lock == 0u64 {
+        free_guest_obj(mut s, tmp)
+        let _ = bmp_release(mut s, bmp)
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    let _ = lock_get_stride(s, lock, tmp + 8u64)
+    let _ = lock_get_data_pointer(s, lock, tmp + 12u64, tmp + 16u64)
+    let stride = guest_rd_u32(tmp + 8u64) ?? 0u32
+    let buf_size = guest_rd_u32(tmp + 12u64) ?? 0u32
+    let data_ptr = guest_rd_u64(tmp + 16u64) ?? 0u64
+    let _ = guest_write_rect(tmp + 24u64, rc)
+    let copy_hr = source_copy_pixels_guest(mut s, src_va, tmp + 24u64, stride, buf_size, data_ptr)
+    let _ = lock_release(mut s, lock)
+    free_guest_obj(mut s, tmp)
+    if copy_hr < 0i32 {
+        let _ = bmp_release(mut s, bmp)
+        return copy_hr
+    }
+    let pal = extract_palette_from_source(mut s, src_va)
+    if !pal.is_empty() {
+        if new_wic_palette(mut s) is .Some(p) {
+            if write_palette_custom(mut s, p, pal.view_of()) >= 0i32 {
+                let _ = bmp_set_palette(mut s, bmp, p)
+            }
+            let _ = pal_release(mut s, p)
+        }
+    }
+    if (try source_get_resolution(mut s, src_va)) is .Ok((dx, dy)) {
+        let _ = bmp_set_resolution(mut s, bmp, std.f64.to_bits(dx), std.f64.to_bits(dy))
+    }
+    let _ = guest_wr_u64(pp_bitmap, bmp)
+    S_OK
+}
+
+priv fn fac_create_bitmap_from_memory(
+    mut s: WicExtState,
+    width: u32,
+    height: u32,
+    pixel_format_va: u64,
+    cb_stride: u32,
+    cb_buf_size: u32,
+    pb_buffer: u64,
+    pp_bitmap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_bitmap)
+    if cb_stride == 0u32 || cb_buf_size == 0u32 || pb_buffer == 0u64 || pp_bitmap == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(fmt) = guest_read_guid(pixel_format_va) else { return E_INVALIDARG }
+    match try create_wic_bitmap(mut s, width, height, cb_stride, cb_buf_size, fmt, pb_buffer, cb_buf_size.to_u64()) {
+        .Ok(bmp) => {
+            let _ = guest_wr_u64(pp_bitmap, bmp)
+            S_OK
+        }
+        .Err(HrErr { code }) => code
+    }
+}
+
+priv fn fac_create_bitmap_from_hbitmap(
+    mut s: WicExtState,
+    h_bitmap: u64,
+    options: u32,
+    pp_bitmap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_bitmap)
+    if h_bitmap == 0u64 || pp_bitmap == 0u64 { return E_INVALIDARG }
+    let fmt = match options {
+        0u32 => GUID_WICPIXELFORMAT32BPPBGRA
+        1u32 => GUID_WICPIXELFORMAT32BPPPBGRA
+        2u32 => GUID_WICPIXELFORMAT32BPPBGR
+        _ => return E_INVALIDARG
+    }
+    let bits = try { WicExtHost.read_hbitmap_bgra(h_bitmap)? } catch { HrErr { code } => return code }
+    if bits.width == 0u32 || bits.height == 0u32 { return E_INVALIDARG }
+    let .Some(stride) = checked_mul32(bits.width, 4u32) else { return WINCODEC_ERR_IMAGESIZEOUTOFRANGE }
+    let total = try {
+        checked_image_buf_len(stride.to_u64(), bits.height.to_u64())?
+    } catch { HrErr { code } => return code }
+    if bits.pixels.len() < total { return WINCODEC_ERR_WIN32ERROR }
+    let tmp = alloc_guest_buf(mut s, total)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_bytes(tmp, bits.pixels.view_of()[0u64..total])
+    let res = try create_wic_bitmap(mut s, bits.width, bits.height, stride, total.to_u32(), fmt, tmp, total)
+    free_guest_buf(mut s, tmp)
+    match res {
+        .Ok(bmp) => {
+            let _ = guest_wr_u64(pp_bitmap, bmp)
+            S_OK
+        }
+        .Err(HrErr { code }) => code
+    }
+}
+
+priv fn fac_create_component_enumerator(
+    mut s: WicExtState,
+    component_types: u32,
+    pp_enum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_enum)
+    if pp_enum == 0u64 { return E_INVALIDARG }
+    let .Some(obj) = new_component_enumerator(mut s, component_types) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_enum, obj)
+    S_OK
+}
+
+priv fn fac_out_opt(pp: u64, obj_opt: Option<u64>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp)
+    if pp == 0u64 { return E_INVALIDARG }
+    let .Some(obj) = obj_opt else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp, obj)
+    S_OK
+}
+
+priv fn create_imaging_factory_guid_val(
+    mut s: WicExtState,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some((id, fac)) = alloc_com_dual(
+        mut s,
+        VB_IMAGING_FACTORY,
+        VT_IMAGING_FACTORY,
+        29u32,
+        VB_COMPONENT_FACTORY,
+        VT_COMPONENT_FACTORY,
+        35u32,
+    ) else { return E_OUTOFMEMORY }
+    s.imaging_factories.insert(id, ImagingFactoryRec { tag: 0u8 })
+    let tmp = alloc_guest_obj(mut s, 16u64)
+    if tmp == 0u64 {
+        let _ = fac_release(mut s, fac)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_guid(tmp, iid)
+    let hr = fac_qi(mut s, fac, tmp, ppv)
+    free_guest_obj(mut s, tmp)
+    let _ = fac_release(mut s, fac)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory (5 slots) & built-in CLSID routing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WicClassKind {
+    ImagingFactory
+    Decoder(port_bytes.Guid)
+    Encoder(port_bytes.Guid)
+    FormatConverter
+}
+
+@derive(Copy, Eq, Show)
+priv struct ClassFactoryRec {
+    pub kind: WicClassKind
+}
+
+/// Map a built-in WIC CLSID to its `WicClassKind`, or `.None`.
+pub fn class_kind_for_clsid(clsid: port_bytes.Guid) -> Option<WicClassKind> {
+    if clsid == CLSID_WICIMAGINGFACTORY || clsid == CLSID_WICIMAGINGFACTORY2 {
+        return .Some(.ImagingFactory)
+    }
+    if clsid == CLSID_WICDEFAULTFORMATCONVERTER {
+        return .Some(.FormatConverter)
+    }
+    if find_decoder_index_by_clsid(clsid) is .Some(i) {
+        if decoder_meta(i) is .Some(m) { return .Some(.Decoder(m.container)) }
+    }
+    if find_encoder_index_by_clsid(clsid) is .Some(i) {
+        if encoder_meta(i) is .Some(m) { return .Some(.Encoder(m.container)) }
+    }
+    .None
+}
+
+/// True iff `clsid` is a built-in WIC COM class.
+pub fn wic_is_clsid(clsid: port_bytes.Guid) -> bool {
+    class_kind_for_clsid(clsid).is_some()
+}
+
+/// Create an instance of a built-in WIC class for `CoCreateInstance` / `IClassFactory`.
+pub fn create_instance_for_kind(
+    mut s: WicExtState,
+    kind: WicClassKind,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    match kind {
+        .ImagingFactory => create_imaging_factory_guid_val(mut s, iid, ppv)
+        .Decoder(container) => {
+            let .Some(dec) = new_wic_decoder(mut s, .Some(container)) else { return E_OUTOFMEMORY }
+            let hr = qi_and_release(mut s, dec, iid, ppv)
+            hr
+        }
+        .Encoder(container) => match try new_wic_encoder(mut s, container) {
+            .Ok(enc) => qi_and_release(mut s, enc, iid, ppv)
+            .Err(HrErr { code }) => code
+        }
+        .FormatConverter => {
+            let .Some(conv) = new_wic_format_converter(mut s) else { return E_OUTOFMEMORY }
+            qi_and_release(mut s, conv, iid, ppv)
+        }
+    }
+}
+
+priv fn qi_and_release(
+    mut s: WicExtState,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    let tmp = alloc_guest_obj(mut s, 16u64)
+    if tmp == 0u64 {
+        let _ = com_call_release(mut s, obj_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_guid(tmp, iid)
+    let hr = com_call_slot(mut s, obj_va, 0u64, tmp, ppv, 0u64)
+    free_guest_obj(mut s, tmp)
+    let _ = com_call_release(mut s, obj_va)
+    hr
+}
+
+/// Optional `ole32!CoCreateInstance` helper for all built-in WIC classes.
+pub fn wic_create_instance(
+    mut s: WicExtState,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    outer_va: u64,
+    ppv: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    let .Some(kind) = class_kind_for_clsid(clsid) else { return .None }
+    if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    .Some(create_instance_for_kind(mut s, kind, iid, ppv))
+}
+
+priv fn clf_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    com_qi_1(mut s, this_va, riid_va, ppv, IID_ICLASSFACTORY)
+}
+
+priv fn clf_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
+    let rem = obj_dec_ref(mut s, id)
+    if rem != 0u32 { return rem }
+    let _ = s.class_factories.remove(id)
+    finish_destroy_com(mut s, id, this_va)
+    0u32
+}
+
+priv fn clf_create_instance(
+    mut s: WicExtState,
+    this_va: u64,
+    p_outer: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(ppv)
+    if this_va == 0u64 || ppv == 0u64 { return E_POINTER }
+    if p_outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.class_factories.lookup(id) else { return E_INVALIDARG }
+    create_instance_for_kind(mut s, rec.kind, iid, ppv)
+}
+
+// ---------------------------------------------------------------------------
+// Public unregistered helpers (7 export names owned by `win32-d2d`)
+// ---------------------------------------------------------------------------
+
+/// `windowscodecs!DllGetClassObject` (not registered by `register_exports`).
+pub fn wic_dll_get_class_object(
+    mut s: WicExtState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    let .Some(kind) = class_kind_for_clsid(clsid) else { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some((id, cf)) = alloc_com_single(mut s, VB_CLASS_FACTORY, VT_CLASS_FACTORY, 5u32) else { return E_OUTOFMEMORY }
+    s.class_factories.insert(id, ClassFactoryRec { kind })
+    let hr = clf_qi(mut s, cf, riid_va, ppv)
+    let _ = clf_release(mut s, cf)
+    hr
+}
+
+priv fn wic_convert_bitmap_source_guid(
+    mut s: WicExtState,
+    dst_guid: port_bytes.Guid,
+    p_src: u64,
+    pp_dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_dst)
+    if p_src == 0u64 || pp_dst == 0u64 { return E_INVALIDARG }
+    let src_guid = try { source_get_pixel_format(mut s, p_src)? } catch { HrErr { code } => return code }
+    if src_guid == dst_guid {
+        let _ = com_call_add_ref(mut s, p_src)
+        let _ = guest_wr_u64(pp_dst, p_src)
+        return S_OK
+    }
+    if pixel_format_desc(dst_guid).is_none() || pixel_format_desc(src_guid).is_none() {
+        return WINCODEC_ERR_COMPONENTNOTFOUND
+    }
+    let .Some(conv) = new_wic_format_converter(mut s) else { return E_OUTOFMEMORY }
+    let tmp = alloc_guest_obj(mut s, 16u64)
+    if tmp == 0u64 {
+        let _ = conv_release(mut s, conv)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_guid(tmp, dst_guid)
+    let hr = conv_initialize(mut s, conv, p_src, tmp, 0u32, 0u64, 0u64, WIC_PAL_MEDIAN_CUT)
+    free_guest_obj(mut s, tmp)
+    if hr < 0i32 {
+        let _ = conv_release(mut s, conv)
+        return hr
+    }
+    let _ = guest_wr_u64(pp_dst, conv)
+    S_OK
+}
+
+/// `windowscodecs!WICConvertBitmapSource` (not registered by `register_exports`).
+pub fn wic_convert_bitmap_source(
+    mut s: WicExtState,
+    dst_format_va: u64,
+    p_src: u64,
+    pp_dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_dst)
+    if dst_format_va == 0u64 || p_src == 0u64 || pp_dst == 0u64 { return E_INVALIDARG }
+    let .Some(dst_guid) = guest_read_guid(dst_format_va) else { return E_INVALIDARG }
+    wic_convert_bitmap_source_guid(mut s, dst_guid, p_src, pp_dst)
+}
+
+/// `windowscodecs!WICCreateBitmapFromSectionEx` (not registered by `register_exports`).
+pub fn wic_create_bitmap_from_section_ex(
+    mut s: WicExtState,
+    width: u32,
+    height: u32,
+    pixel_format_va: u64,
+    section: u64,
+    stride: u32,
+    offset: u32,
+    access_level: u32,
+    pp_bitmap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_bitmap)
+    if width == 0u32 || height == 0u32 || section == 0u64 || pp_bitmap == 0u64 { return E_INVALIDARG }
+    let .Some(fmt) = guest_read_guid(pixel_format_va) else { return E_INVALIDARG }
+    let .Some(bpp) = pixel_format_bpp(fmt) else { return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
+    let map_access = if access_level == WIC_SECTION_ACCESS_READ {
+        FILE_MAP_READ
+    } else if access_level == WIC_SECTION_ACCESS_RW {
+        FILE_MAP_READ | FILE_MAP_WRITE
+    } else {
+        return E_INVALIDARG
+    }
+    let .Some(min_stride) = packed_row_bytes(width, bpp) else { return E_INVALIDARG }
+    let eff_stride = if stride == 0u32 {
+        let .Some(al) = aligned_stride(width, bpp) else { return E_INVALIDARG }
+        al
+    } else {
+        if stride < min_stride { return E_INVALIDARG }
+        stride
+    }
+    let .Some(size) = checked_mul32(eff_stride, height) else { return E_INVALIDARG }
+    let gran = 65536u32
+    let view_offset = offset - (offset % gran)
+    let delta = (offset - view_offset).to_u64()
+    let .Some(view_size) = checked_add64(size.to_u64(), delta) else { return E_INVALIDARG }
+    let view = try {
+        WicExtHost.map_view_of_file(section, map_access, view_offset, view_size)?
+    } catch { HrErr { code } => return code }
+    if view == 0u64 { return E_FAIL }
+    match try create_wic_bitmap_from_section_view(mut s, width, height, eff_stride, fmt, view, delta, size.to_u64()) {
+        .Ok(bmp) => {
+            let _ = guest_wr_u64(pp_bitmap, bmp)
+            S_OK
+        }
+        .Err(HrErr { code }) => {
+            WicExtHost.unmap_view_of_file(view)
+            code
+        }
+    }
+}
+
+/// `windowscodecs!WICCreateBitmapFromSection` (not registered by `register_exports`).
+pub fn wic_create_bitmap_from_section(
+    mut s: WicExtState,
+    width: u32,
+    height: u32,
+    pixel_format_va: u64,
+    section: u64,
+    stride: u32,
+    offset: u32,
+    pp_bitmap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    wic_create_bitmap_from_section_ex(mut s, width, height, pixel_format_va, section, stride, offset, WIC_SECTION_ACCESS_READ, pp_bitmap)
+}
+
+/// `windowscodecs!WICMapGuidToShortName` (not registered by `register_exports`).
+pub fn wic_map_guid_to_short_name(
+    p_guid: u64,
+    cch_name: u32,
+    wz_name: u64,
+    pcch_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(g) = guest_read_guid(p_guid) else { return E_INVALIDARG }
+    let .Some(short_name) = lookup_short_name_for_guid(g) else { return WINCODEC_ERR_PROPERTYNOTFOUND }
+    write_wic_map_string(short_name, cch_name, wz_name, pcch_actual)
+}
+
+/// `windowscodecs!WICMapShortNameToGuid` (not registered by `register_exports`).
+pub fn wic_map_short_name_to_guid(
+    wz_name: u64,
+    p_guid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wz_name == 0u64 || p_guid == 0u64 { return E_INVALIDARG }
+    let .Some(query) = guest_read_wstr(wz_name) else { return E_INVALIDARG }
+    let .Some(g) = lookup_guid_for_short_name(query) else { return WINCODEC_ERR_PROPERTYNOTFOUND }
+    let _ = guest_write_guid(p_guid, g)
+    S_OK
+}
+
+/// `windowscodecs!WICMapSchemaToName` (not registered by `register_exports`).
+pub fn wic_map_schema_to_name(
+    guid_metadata_format: u64,
+    pwz_schema: u64,
+    cch_name: u32,
+    wz_name: u64,
+    pcch_actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if guid_metadata_format == 0u64 || pwz_schema == 0u64 || pcch_actual == 0u64 { return E_INVALIDARG }
+    let .Some(fmt) = guest_read_guid(guid_metadata_format) else { return E_INVALIDARG }
+    if fmt != GUID_METADATAFORMATXMP && fmt != GUID_METADATAFORMATXMPSTRUCT {
+        return WINCODEC_ERR_PROPERTYNOTFOUND
+    }
+    let .Some(schema) = guest_read_wstr(pwz_schema) else { return E_INVALIDARG }
+    let .Some(name) = lookup_xmp_schema_name(schema) else { return WINCODEC_ERR_PROPERTYNOTFOUND }
+    write_wic_map_string(name, cch_name, wz_name, pcch_actual)
+}
+
+// ---------------------------------------------------------------------------
+// Registered non-proxy exports & special proxies
+// ---------------------------------------------------------------------------
+
+priv const META_EXIF: [u8; 6] = [0x45u8, 0x78u8, 0x69u8, 0x66u8, 0x00u8, 0x00u8]
+priv const META_JFIF: [u8; 5] = [0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8]
+priv const META_PS3: [u8; 14] = [0x50u8, 0x68u8, 0x6Fu8, 0x74u8, 0x6Fu8, 0x73u8, 0x68u8, 0x6Fu8, 0x70u8, 0x20u8, 0x33u8, 0x2Eu8, 0x30u8, 0x00u8]
+priv const META_8BIM: [u8; 4] = [0x38u8, 0x42u8, 0x49u8, 0x4Du8]
+priv const META_XMP_HDR: [u8; 29] = [
+    0x68u8, 0x74u8, 0x74u8, 0x70u8, 0x3Au8, 0x2Fu8, 0x2Fu8, 0x6Eu8,
+    0x73u8, 0x2Eu8, 0x61u8, 0x64u8, 0x6Fu8, 0x62u8, 0x65u8, 0x2Eu8,
+    0x63u8, 0x6Fu8, 0x6Du8, 0x2Fu8, 0x78u8, 0x61u8, 0x70u8, 0x2Fu8,
+    0x31u8, 0x2Eu8, 0x30u8, 0x2Fu8, 0x00u8,
+]
+priv const META_XPACKET: [u8; 9] = [0x3Cu8, 0x3Fu8, 0x78u8, 0x70u8, 0x61u8, 0x63u8, 0x6Bu8, 0x65u8, 0x74u8]
+priv const META_II: [u8; 4] = [0x49u8, 0x49u8, 0x2Au8, 0x00u8]
+priv const META_MM: [u8; 4] = [0x4Du8, 0x4Du8, 0x00u8, 0x2Au8]
+priv const META_TEXT: [u8; 4] = [0x74u8, 0x45u8, 0x58u8, 0x74u8]
+priv const META_ITXT: [u8; 4] = [0x69u8, 0x54u8, 0x58u8, 0x74u8]
+priv const META_GAMA: [u8; 4] = [0x67u8, 0x41u8, 0x4Du8, 0x41u8]
+priv const META_CHRM: [u8; 4] = [0x63u8, 0x48u8, 0x52u8, 0x4Du8]
+priv const META_BKGD: [u8; 4] = [0x62u8, 0x4Bu8, 0x47u8, 0x44u8]
+priv const META_HIST: [u8; 4] = [0x68u8, 0x49u8, 0x53u8, 0x54u8]
+priv const META_SRGB: [u8; 4] = [0x73u8, 0x52u8, 0x47u8, 0x42u8]
+priv const META_TIME: [u8; 4] = [0x74u8, 0x49u8, 0x4Du8, 0x45u8]
+
+priv fn op_wic_match_metadata_content(
+    mut s: WicExtState,
+    guid_container_format: u64,
+    p_stream: u64,
+    pguid_metadata_format: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    if guid_container_format == 0u64 || p_stream == 0u64 || pguid_metadata_format == 0u64 {
+        return E_INVALIDARG
+    }
+    let saved_pos = (try istream_seek(mut s, p_stream, 0i64, STREAM_SEEK_CUR)).ok() ?? 0u64
+    let probe = try { istream_read_vec(mut s, p_stream, 64u32)? } catch { HrErr { code } => return code }
+    let _ = (try istream_seek(mut s, p_stream, saved_pos.cast_signed(), STREAM_SEEK_SET)).is_ok()
+    let head = probe.view_of()
+    if head.is_empty() { return WINCODEC_ERR_BADMETADATAHEADER }
+    let matched = if bytes_eq_at(head, 0u64, META_EXIF) {
+        GUID_METADATAFORMATAPP1
+    } else if bytes_eq_at(head, 0u64, META_JFIF) {
+        GUID_METADATAFORMATAPP0
+    } else if bytes_eq_at(head, 0u64, META_PS3) {
+        GUID_METADATAFORMATAPP13
+    } else if bytes_eq_at(head, 0u64, META_8BIM) {
+        GUID_METADATAFORMATIRB
+    } else if bytes_eq_at(head, 0u64, META_XMP_HDR) || bytes_eq_at(head, 0u64, META_XPACKET) {
+        GUID_METADATAFORMATXMP
+    } else if bytes_eq_at(head, 0u64, META_II) || bytes_eq_at(head, 0u64, META_MM) {
+        GUID_METADATAFORMATIFD
+    } else if bytes_eq_at(head, 0u64, META_TEXT) {
+        GUID_METADATAFORMATCHUNKTEXT
+    } else if bytes_eq_at(head, 0u64, META_ITXT) {
+        GUID_METADATAFORMATCHUNKITXT
+    } else if bytes_eq_at(head, 0u64, META_GAMA) {
+        GUID_METADATAFORMATCHUNKGAMA
+    } else if bytes_eq_at(head, 0u64, META_CHRM) {
+        GUID_METADATAFORMATCHUNKCHRM
+    } else if bytes_eq_at(head, 0u64, META_BKGD) {
+        GUID_METADATAFORMATCHUNKBKGD
+    } else if bytes_eq_at(head, 0u64, META_HIST) {
+        GUID_METADATAFORMATCHUNKHIST
+    } else if bytes_eq_at(head, 0u64, CHUNK_ICCP) {
+        GUID_METADATAFORMATCHUNKICCP
+    } else if bytes_eq_at(head, 0u64, META_SRGB) {
+        GUID_METADATAFORMATCHUNKSRGB
+    } else if bytes_eq_at(head, 0u64, META_TIME) {
+        GUID_METADATAFORMATCHUNKTIME
+    } else {
+        GUID_METADATAFORMATUNKNOWN
+    }
+    let _ = guest_write_guid(pguid_metadata_format, matched)
+    S_OK
+}
+
+priv fn op_wic_serialize_metadata_content(
+    guid_container_format: u64,
+    p_writer: u64,
+    p_stream: u64,
+) -> i32 {
+    if guid_container_format == 0u64 || p_writer == 0u64 || p_stream == 0u64 { return E_INVALIDARG }
+    WINCODEC_ERR_UNSUPPORTEDOPERATION
+}
+
+priv fn op_wic_get_metadata_content_size(
+    guid_container_format: u64,
+    p_writer: u64,
+    pcb_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if guid_container_format == 0u64 || p_writer == 0u64 || pcb_size == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u64(pcb_size, 0u64)
+    WINCODEC_ERR_UNSUPPORTEDOPERATION
+}
+
+priv fn op_wic_set_encoder_format_proxy(
+    mut s: WicExtState,
+    p_src_in: u64,
+    p_frame_encode: u64,
+    pp_src_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    write_null_out(pp_src_out)
+    if p_src_in == 0u64 || p_frame_encode == 0u64 || pp_src_out == 0u64 { return E_INVALIDARG }
+    let src_fmt = try { source_get_pixel_format(mut s, p_src_in)? } catch { HrErr { code } => return code }
+    let tmp = alloc_guest_obj(mut s, 16u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_guid(tmp, src_fmt)
+    let hr = call_slot_n(mut s, p_frame_encode, 6u64, tmp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let frame_fmt = guest_read_guid(tmp) ?? src_fmt
+    free_guest_obj(mut s, tmp)
+    if hr < 0i32 { return hr }
+    if src_fmt == frame_fmt {
+        let _ = com_call_add_ref(mut s, p_src_in)
+        let _ = guest_wr_u64(pp_src_out, p_src_in)
+        return S_OK
+    }
+    wic_convert_bitmap_source_guid(mut s, frame_fmt, p_src_in, pp_src_out)
+}
+
+priv fn op_fe_write_source_proxy(
+    mut s: WicExtState,
+    iface: u64,
+    p_src: u64,
+    prc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    let eff_prc = if prc != 0u64 {
+        if guest_read_rect(prc) is .Some(rc) {
+            if rc.width <= 0i32 || rc.height <= 0i32 { 0u64 } else { prc }
+        } else {
+            prc
+        }
+    } else {
+        0u64
+    }
+    call_slot_n(mut s, iface, 11u64, p_src, eff_prc, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
