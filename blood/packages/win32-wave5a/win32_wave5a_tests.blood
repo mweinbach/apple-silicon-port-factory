@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace win32_wave5a
+
+priv fn all_21_lazy_empty(st: Wave5aState) -> bool {
+    st.g0.winstorage_a.is_empty()
+        && st.g0.winstorage_b.is_empty()
+        && st.g0.winstorage_c.is_empty()
+        && st.g0.winstorage_d.is_empty()
+        && st.g0.winstorage_e.is_empty()
+        && st.g0.winstorage_f.is_empty()
+        && st.g0.inetcomm_core.is_empty()
+        && st.g0.inetcomm_ext.is_empty()
+        && st.g0.mapi32_core.is_empty()
+        && st.g0.mapi32_ext.is_empty()
+        && st.g0.shdocvw_core.is_empty()
+        && st.g1.shdocvw_ext.is_empty()
+        && st.g1.wined3d_core.is_empty()
+        && st.g1.wined3d_ext.is_empty()
+        && st.g1.mscorwks_core.is_empty()
+        && st.g1.mscorwks_ext.is_empty()
+        && st.g1.mscoree_core.is_empty()
+        && st.g1.mscoree_clr.is_empty()
+        && st.g1.apphelp_ext.is_empty()
+        && st.g1.esent_ext.is_empty()
+        && st.g1.msctf_ext.is_empty()
+}
+
+priv fn run_dispatch(
+    h: u64,
+    req_va: u64,
+    rep_va: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> (i32, port_wave_abi.WaveCallReply) needs { port_guest_mem.GuestMemSys } {
+    assert port_wave_abi.write_call_req(req_va, req)
+    assert port_wave_abi.write_call_reply(rep_va, port_wave_abi.WaveCallReply.unhandled())
+    let rc = dispatch_raw(h, req_va, rep_va)
+    let rep = port_wave_abi.read_call_reply(rep_va) ?? port_wave_abi.WaveCallReply.unhandled()
+    (rc, move rep)
+}
+
+test "FlatExportTable 1:1 round-trip matches direct registration across all 22 packages" {
+    provide { port_guest_mem.GuestMemSys } {
+        let direct_odbc = win32_odbc_ext.OdbcExtState.new()
+        assert direct_odbc.init_data()
+        defer direct_odbc.destroy()
+
+        let direct = win32_abi_core.DllRegistry.new()
+        let _ = win32_winstorage_a.register_exports(mut direct)
+        let _ = win32_winstorage_b.register_exports(mut direct)
+        let _ = win32_winstorage_c.register_exports(mut direct)
+        let _ = win32_winstorage_d.register_exports(mut direct)
+        let _ = win32_winstorage_e.register_exports(mut direct)
+        let _ = win32_winstorage_f.register_exports(mut direct)
+        let _ = win32_inetcomm_core.register_exports(mut direct)
+        let _ = win32_inetcomm_ext.register_exports(mut direct)
+        let _ = win32_mapi32_core.register_exports(mut direct)
+        let _ = win32_mapi32_ext.register_exports(mut direct)
+        let _ = win32_shdocvw_core.register_exports(mut direct)
+        let _ = win32_shdocvw_ext.register_exports(mut direct)
+        let _ = win32_wined3d_core.register_exports(mut direct)
+        let _ = win32_wined3d_ext.register_exports(mut direct)
+        let _ = win32_mscorwks_core.register_exports(mut direct)
+        let _ = win32_mscorwks_ext.register_exports(mut direct)
+        let _ = win32_mscoree_core.register_exports(mut direct)
+        let _ = win32_mscoree_clr.register_exports(mut direct)
+        let _ = win32_apphelp_ext.register_exports(mut direct)
+        let _ = win32_esent_ext.register_exports(mut direct)
+        let _ = win32_odbc_ext.register_exports_with_state(mut direct_odbc, mut direct)
+        let _ = win32_msctf_ext.register_exports(mut direct)
+
+        let h = wave5a_create()
+        assert h != 0u64
+        defer wave5a_destroy(h)
+
+        let flat_count = wave5a_export_count(h)
+        assert flat_count > 0u32
+
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let rec_va = page
+        let str_va = page + 0x100u64
+
+        let rt = win32_abi_core.DllRegistry.new()
+        let rec_fn: u64 = 0u64
+        let rec_data: u64 = 0u64
+        let rec_fwd: u64 = 0u64
+        let rec_ord_only: u64 = 0u64
+        let rec_coalesced: u64 = 0u64
+        let saw_odbc_data = false
+        let odbc_data_va: u64 = 0u64
+        let odbc_data_size: u64 = 0u64
+
+        for idx in 0u32..flat_count {
+            let probe_rc = wave5a_get_export(h, idx, rec_va, 0u64, 0u32)
+            assert probe_rc <= -2i32
+            let need = (0i32 - probe_rc).to_u32()
+            assert need.to_u64() + 0x100u64 <= ps
+            assert wave5a_get_export(h, idx, rec_va, 0u64, need) == -1i32
+            assert wave5a_get_export(h, idx, rec_va, str_va, need - 1u32) == probe_rc
+            assert wave5a_get_export(h, idx, rec_va, str_va, need) == 0i32
+
+            let .Some(rec) = port_wave_abi.read_export_rec(rec_va) else {
+                assert false
+                return
+            }
+            let buf: Vec<u8> = Vec.with_capacity(need.to_u64())
+            for _ in 0u32..need { buf.push(0u8) }
+            port_guest_mem.read_into(str_va, mut buf)?
+            let .Some(dec) = port_wave_abi.decode_export_rec(rec, buf.view_of()) else {
+                assert false
+                return
+            }
+            if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR {
+                rec_fn += 1u64
+            } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_DATA_PTR {
+                rec_data += 1u64
+                if dec.dll == "odbc32.dll" && dec.name == .Some("ODBCSharedTraceFlag") {
+                    assert dec.ordinal == .Some(300u16)
+                    assert dec.va != 0u64
+                    assert dec.data_size == 4u64
+                    saw_odbc_data = true
+                    odbc_data_va = dec.va
+                    odbc_data_size = dec.data_size
+                }
+            } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FORWARD {
+                rec_fwd += 1u64
+            } else {
+                assert false
+            }
+            if dec.name.is_none() {
+                rec_ord_only += 1u64
+            } else if dec.ordinal.is_some() {
+                rec_coalesced += 1u64
+            }
+            assert port_wave_abi.apply_export_rec(mut rt, rec, buf.view_of())
+        }
+
+        assert saw_odbc_data
+        assert rec_data == 1u64
+        assert odbc_data_va != 0u64
+        assert odbc_data_size == 4u64
+
+        // Confirm both `Name` and `Ordinal(300)` map to the shard's `.DataPtr` VA.
+        assert rt.lookup_direct("odbc32.dll", .Name("ODBCSharedTraceFlag")) == .Some(.DataPtr(odbc_data_va))
+        assert rt.lookup_direct("odbc32.dll", .Ordinal(300u16)) == .Some(.DataPtr(odbc_data_va))
+        assert port_guest_mem.GuestMemSys.rd_u32(odbc_data_va) == 0u32
+
+        // Exact bidirectional `(dll, ExportKey)` equality between `direct` and `rt`.
+        let direct_total: u64 = 0u64
+        let direct_fn: u64 = 0u64
+        let direct_data: u64 = 0u64
+        let direct_fwd: u64 = 0u64
+        let direct_names: u64 = 0u64
+        let direct_ords: u64 = 0u64
+        let ws_keys: u64 = 0u64
+        direct.for_each_builtin { dll, key, target =>
+            direct_total += 1u64
+            if dll == "windows_storage.dll" { ws_keys += 1u64 }
+            match key {
+                .Name(_) => direct_names += 1u64
+                .Ordinal(_) => direct_ords += 1u64
+            }
+            let got = rt.lookup_direct(dll, key)
+            match target {
+                .FnPtr(va) => {
+                    direct_fn += 1u64
+                    assert got == .Some(.FnPtr(va))
+                }
+                .DataPtr(va) => {
+                    direct_data += 1u64
+                    assert va != 0u64
+                    assert got == .Some(.DataPtr(odbc_data_va))
+                }
+                .Forward { dll: td, key: tk } => {
+                    direct_fwd += 1u64
+                    assert got == .Some(.Forward { dll: td.clone(), key: tk.clone() })
+                }
+                .WineStub { .. } => assert false
+            }
+        }
+
+        let rt_total: u64 = 0u64
+        rt.for_each_builtin { dll, key, _target =>
+            rt_total += 1u64
+            assert direct.lookup_direct(dll, key).is_some()
+        }
+        assert rt_total == direct_total
+        assert direct_data == 2u64
+        assert direct_total == flat_count.to_u64() + rec_coalesced
+
+        let _ = dbg("WAVE5A_COUNTS flat=$flat_count keys=$direct_total names=$direct_names ords=$direct_ords fn=$direct_fn data=$direct_data fwd=$direct_fwd rec_fn=$rec_fn rec_data=$rec_data rec_fwd=$rec_fwd ord_only=$rec_ord_only coalesced=$rec_coalesced ws_keys=$ws_keys odbc_size=$odbc_data_size")
+    }
+}
+
+test "eager init is limited to odbc and invalid VA never triggers lazy init" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = create_wave5a_state() else {
+            assert false
+            return
+        }
+        defer destroy_wave5a_state(mut st)
+
+        assert st.g1.odbc_ext.len() == 1u64
+        assert all_21_lazy_empty(st)
+        assert win32_winstorage_c.DATA_EXPORT_COUNT == 0u64
+        assert win32_apphelp_ext.DATA_EXPORT_COUNT == 0u64
+
+        // Dispatching an unmapped VA inside slot 0x72 must stay unhandled and lazy.
+        let req = port_wave_abi.WaveCallReq { va: 0xFFFF_4000_72FF_FF00u64 }
+        let rep = dispatch_inner(mut st, req)
+        assert rep.status == port_wave_abi.WAVE_STATUS_UNHANDLED
+        assert all_21_lazy_empty(st)
+    }
+}
+
+test "contains_va covers all 22 slots internal tokens and rejects neighbors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = wave5a_create()
+        assert h != 0u64
+        defer wave5a_destroy(h)
+
+        let bases: [u64; 22] = [
+            win32_winstorage_a.DISPATCH_BASE,
+            win32_winstorage_b.DISPATCH_BASE,
+            win32_winstorage_c.DISPATCH_BASE,
+            win32_winstorage_d.DISPATCH_BASE,
+            win32_winstorage_e.DISPATCH_BASE,
+            win32_winstorage_f.DISPATCH_BASE,
+            win32_inetcomm_core.DISPATCH_BASE,
+            win32_inetcomm_ext.DISPATCH_BASE,
+            win32_mapi32_core.DISPATCH_BASE,
+            win32_mapi32_ext.DISPATCH_BASE,
+            win32_shdocvw_core.DISPATCH_BASE,
+            win32_shdocvw_ext.DISPATCH_BASE,
+            win32_wined3d_core.DISPATCH_BASE,
+            win32_wined3d_ext.DISPATCH_BASE,
+            win32_mscorwks_core.DISPATCH_BASE,
+            win32_mscorwks_ext.DISPATCH_BASE,
+            win32_mscoree_core.DISPATCH_BASE,
+            win32_mscoree_clr.DISPATCH_BASE,
+            win32_apphelp_ext.DISPATCH_BASE,
+            win32_esent_ext.DISPATCH_BASE,
+            win32_odbc_ext.DISPATCH_BASE,
+            win32_msctf_ext.DISPATCH_BASE,
+        ]
+        for i in 0u64..22u64 {
+            let b = bases[i]
+            assert wave5a_contains_va(h, b) == 1u32
+            assert wave5a_contains_va(h, b + 1u64) == 0u32
+        }
+
+        // Critical: 0x87 `is_dispatch_va` rejects COM vthunks and marshal wndproc,
+        // while `wave5a_contains_va` uses `is_any_token`.
+        assert !win32_msctf_ext.is_dispatch_va(win32_msctf_ext.VTHUNK_BASE)
+        assert win32_msctf_ext.is_any_token(win32_msctf_ext.VTHUNK_BASE)
+        assert wave5a_contains_va(h, win32_msctf_ext.VTHUNK_BASE) == 1u32
+        assert !win32_msctf_ext.is_dispatch_va(win32_msctf_ext.MARSHAL_WNDPROC_VA)
+        assert wave5a_contains_va(h, win32_msctf_ext.MARSHAL_WNDPROC_VA) == 1u32
+
+        // Representative internal COM / callback / thunk sub-bands across W5a.
+        assert wave5a_contains_va(h, win32_winstorage_a.COM_VTABLE_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_winstorage_b.COM_VTABLE_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_winstorage_b.SCN_WNDPROC_VA) == 1u32
+        assert wave5a_contains_va(h, win32_winstorage_c.CB_CONFIRM_DLG_PROC_VA) == 1u32
+        assert wave5a_contains_va(h, win32_shdocvw_ext.INTERNAL_CB_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_wined3d_core.INCLUDE_CB_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_wined3d_core.FOCUS_PROC_VA) == 1u32
+        assert wave5a_contains_va(h, win32_mscorwks_ext.THUNK_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_mscorwks_ext.VTABLE_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_mscoree_core.INTERNAL_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_mscoree_clr.COM_VTABLE_BASE) == 1u32
+        assert wave5a_contains_va(h, win32_mscoree_clr.DELEGATE_TRAMPOLINE_BASE) == 1u32
+
+        // Reject out-of-range neighbors, null, and wrong high-32 prefix.
+        assert wave5a_contains_va(h, 0u64) == 0u32
+        assert wave5a_contains_va(h, 0xFFFF_4000_7100_0000u64) == 0u32
+        assert wave5a_contains_va(h, 0xFFFF_4000_71FF_FFF0u64) == 0u32
+        assert wave5a_contains_va(h, 0xFFFF_4000_8800_0000u64) == 0u32
+        assert wave5a_contains_va(h, 0x0000_0000_7200_0000u64) == 0u32
+        assert wave5a_contains_va(h, 0xFFFF_4001_7200_0000u64) == 0u32
+        assert wave5a_contains_va(0u64, win32_winstorage_a.DISPATCH_BASE) == 0u32
+        assert wave5a_contains_va(0xDEAD_BEEFu64, win32_winstorage_a.DISPATCH_BASE) == 0u32
+    }
+}
+
+test "probe bounds null OOB invalid handle real dispatch XMM TLS and post-destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let orig = port_wave_abi.SavedTls {
+            tls0: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+            tls1: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CUR_CPU)
+            tls2: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CALL_CTX)
+            tls3: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        }
+        defer port_wave_abi.restore_tls(orig)
+
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let b_va = page
+        let e_va = page + 8u64
+        let rec_va = page + 0x20u64
+        let req_va = page + 0x80u64
+        let rep_va = page + 0x180u64
+        let str_va = page + 0x280u64
+
+        wave5a_probe_bounds(0u64, 0u64)
+        wave5a_probe_bounds(b_va, e_va)
+        let pb = port_guest_mem.probe_bounds()
+        assert port_guest_mem.GuestMemSys.rd_u64(b_va) == pb.begin
+        assert port_guest_mem.GuestMemSys.rd_u64(e_va) == pb.end
+        assert pb.begin < pb.end
+
+        // Invalid handles before creation.
+        assert wave5a_export_count(0u64) == 0u32
+        assert wave5a_export_count(0x1234_5678u64) == 0u32
+        assert wave5a_get_export(0u64, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert wave5a_get_export(0x1234_5678u64, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert wave5a_dispatch(0u64, req_va, rep_va) == -1i32
+        assert wave5a_dispatch(0x1234_5678u64, req_va, rep_va) == -1i32
+        wave5a_destroy(0u64)
+        wave5a_destroy(0x1234_5678u64)
+
+        let h = wave5a_create()
+        assert h != 0u64
+        let n = wave5a_export_count(h)
+        assert n > 0u32
+
+        // Null / OOB arguments on live handle.
+        assert wave5a_get_export(h, n, rec_va, str_va, 256u32) == -1i32
+        assert wave5a_get_export(h, n + 100u32, rec_va, str_va, 256u32) == -1i32
+        assert wave5a_get_export(h, 0u32, 0u64, str_va, 256u32) == -1i32
+        assert wave5a_get_export(h, 0u32, rec_va, 0u64, 256u32) == -1i32
+        assert wave5a_dispatch(h, 0u64, rep_va) == -1i32
+        assert wave5a_dispatch(h, req_va, 0u64) == -1i32
+
+        // Real dispatch: 0x7E `wined3d_device_get_npatch_mode` (id 96) returns f32 in XMM0.
+        port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, 77u64)
+        let xmm_req = port_wave_abi.WaveCallReq {
+            va: win32_wined3d_core.DISPATCH_BASE + (96u64 * win32_wined3d_core.DISPATCH_STRIDE)
+            tls3: 1234u64
+        }
+        let (rc_xmm, rep_xmm) = run_dispatch(h, req_va, rep_va, xmm_req)
+        assert rc_xmm == 0i32
+        assert rep_xmm.status == port_wave_abi.WAVE_STATUS_CONTINUE_XMM
+        assert rep_xmm.xmm0_lo == 0u64
+        assert rep_xmm.xmm0_hi == 0u64
+        assert rep_xmm.tls3 == 1234u64
+        // Caller's TLS slot must be restored after dispatch.
+        assert port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR) == 77u64
+
+        // Real dispatch: 0x7E `wined3d_device_set_npatch_mode` (id 113) takes f32 in XMM1.
+        let set_req = port_wave_abi.WaveCallReq {
+            va: win32_wined3d_core.DISPATCH_BASE + (113u64 * win32_wined3d_core.DISPATCH_STRIDE)
+            xmm1_lo: std.f32.to_bits(1.5f32).to_u64()
+        }
+        let (rc_set, rep_set) = run_dispatch(h, req_va, rep_va, set_req)
+        assert rc_set == 0i32
+        assert rep_set.status == port_wave_abi.WAVE_STATUS_CONTINUE
+
+        // Real dispatch: 0x72, 0x84, 0x86 primary exports with null/zero args,
+        // plus 0x87 `MARSHAL_WNDPROC_VA` and `VTHUNK_BASE` internal tokens.
+        let probes: [u64; 5] = [
+            win32_winstorage_a.DISPATCH_BASE,
+            win32_apphelp_ext.DISPATCH_BASE,
+            win32_odbc_ext.DISPATCH_BASE,
+            win32_msctf_ext.VTHUNK_BASE,
+            win32_msctf_ext.MARSHAL_WNDPROC_VA,
+        ]
+        for i in 0u64..5u64 {
+            let (rc_p, rep_p) = run_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: probes[i] })
+            assert rc_p == 0i32
+            assert rep_p.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        }
+
+        // Unhandled out-of-band VA succeeds with status UNHANDLED.
+        let (rc_u, rep_u) = run_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: 0xFFFF_4000_8800_0000u64 })
+        assert rc_u == 0i32
+        assert rep_u.status == port_wave_abi.WAVE_STATUS_UNHANDLED
+
+        // Destroy and confirm clean post-destroy invalidation + double-destroy safety.
+        wave5a_destroy(h)
+        wave5a_destroy(h)
+        assert wave5a_export_count(h) == 0u32
+        assert wave5a_get_export(h, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert wave5a_contains_va(h, win32_winstorage_a.DISPATCH_BASE) == 0u32
+        assert wave5a_dispatch(h, req_va, rep_va) == -1i32
+    }
+}
