@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/sync_objects.rs
+// (Wine 12.0-rc2 dlls/ntdll/unix/{sync,file}.c, server/handle.c,
+// tests/{sync,om}.c, and include/winternl.h, Copyright 1993 Erik Bos,
+// 1996-1998 Marcus Meissner, 1996, 1997-1999, 2004 Alexandre Julliard,
+// 1999-2000 Juergen Schmied, 2003 Eric Pouech and the Wine contributors).
+
+/// Process-local synchronization object queries, opens, and handle flag
+/// updates, plus shared `OBJECT_ATTRIBUTES` parsing (11 exports).
+namespace win32_ntdll_d
+
+priv const GENERIC_ALL_MASK: u32 = 0x1000_0000u32
+
+@derive(Eq, Show)
+pub struct SyncAttributes {
+    pub flags: u32
+    pub has_name: bool
+    pub name: str
+}
+
+priv fn sync_read(
+    addr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !guest_readable(addr, len) {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    let .Some(v) = safe_read_vec(addr, len) else {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    v
+}
+
+priv fn strip_base_named_prefix(full: str, ci: bool) -> Option<str> {
+    let p0 = "\\BaseNamedObjects\\"
+    let p1 = "\\Sessions\\1\\BaseNamedObjects\\"
+    if full.starts_with(p0) {
+        return .Some(str_slice_copy(full, p0.len(), full.len()))
+    }
+    if ci {
+        if str_strip_prefix_ascii_ci(full, p0) is .Some(rest) {
+            return .Some(rest)
+        }
+    }
+    if full.starts_with(p1) {
+        return .Some(str_slice_copy(full, p1.len(), full.len()))
+    }
+    if ci {
+        if str_strip_prefix_ascii_ci(full, p1) is .Some(rest) {
+            return .Some(rest)
+        }
+    }
+    .None
+}
+
+/// Parse bounded Win64 `OBJECT_ATTRIBUTES` for sync objects and keyed events.
+pub fn parse_sync_object_attributes(
+    attr: u64,
+    create: bool,
+) -> SyncAttributes needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if attr == 0u64 {
+        return SyncAttributes { flags: 0u32, has_name: false, name: "" }
+    }
+    let raw = sync_read(attr, 48u64)?
+    if le_u32(raw.view_of(), 0u64) != 48u32 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    let root = le_u64(raw.view_of(), 8u64)
+    let name_ptr = le_u64(raw.view_of(), 16u64)
+    let flags = le_u32(raw.view_of(), 24u64)
+    let allowed = OBJ_INHERIT | OBJ_CASE_INSENSITIVE | OBJ_OPENIF
+    if (flags & not_u32(allowed)) != 0u32 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    for i in 32u64..48u64 {
+        if raw[i] != 0u8 { fail .Code(STATUS_NOT_SUPPORTED) }
+    }
+    if root != 0u64 {
+        if name_ptr == 0u64 { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+        let rs = NtdllDHost.check_base_dir_root(root, create)
+        if rs < 0i32 { fail .Code(rs) }
+    }
+    if name_ptr == 0u64 {
+        return SyncAttributes { flags, has_name: false, name: "" }
+    }
+    let ustr = sync_read(name_ptr, 16u64)?
+    let len = le_u16(ustr.view_of(), 0u64).to_u64()
+    if len == 0u64 {
+        return SyncAttributes { flags, has_name: false, name: "" }
+    }
+    if (len & 1u64) != 0u64 || len > 65532u64 {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    let buf_va = le_u64(ustr.view_of(), 8u64)
+    let wbytes = sync_read(buf_va, len)?
+    let .Some(full) = utf16le_decode_strict(wbytes.view_of()) else {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    if root != 0u64 {
+        if full.starts_with("\\") { fail .Code(STATUS_OBJECT_PATH_SYNTAX_BAD) }
+        if str_contains_byte(full, 0u8) { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+        if str_contains_byte(full, 92u8) { fail .Code(STATUS_OBJECT_PATH_NOT_FOUND) }
+        return SyncAttributes { flags, has_name: true, name: move full }
+    }
+    let ci = (flags & OBJ_CASE_INSENSITIVE) != 0u32
+    let .Some(local) = strip_base_named_prefix(full, ci) else {
+        if full.starts_with("\\") {
+            fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+        } else {
+            fail .Code(STATUS_OBJECT_PATH_SYNTAX_BAD)
+        }
+    }
+    if local.len() == 0u64 || str_contains_byte(local, 0u8) {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    if str_contains_byte(local, 92u8) {
+        fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+    }
+    SyncAttributes { flags, has_name: true, name: move local }
+}
+
+/// Parse bounded `OBJECT_ATTRIBUTES` for data sections (exact spelling only).
+pub fn parse_section_attributes(
+    attr: u64,
+) -> SyncAttributes needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let parsed = parse_sync_object_attributes(attr, true)?
+    if parsed.has_name && (parsed.flags & OBJ_CASE_INSENSITIVE) != 0u32 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    parsed
+}
+
+priv fn sync_query_basic(
+    handle: u64,
+    kind: u32,
+    class: u32,
+    out: u64,
+    len: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if class != 0u32 { return STATUS_INVALID_INFO_CLASS }
+    if len != 8u32 { return STATUS_INFO_LENGTH_MISMATCH }
+    if out == 0u64 || !guest_writable(out, 8u64)
+        || (returned != 0u64 && !guest_writable(returned, 4u64))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if handle == CURRENT_THREAD_HANDLE || handle == CURRENT_PROCESS_HANDLE {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    match NtdllDHost.handle_query_sync(handle, kind) {
+        .Err(code) => code
+        .Pair { first, second, width } => {
+            port_guest_mem.GuestMemSys.wr_u32(out, first.cast_unsigned())
+            if width == 2u32 {
+                port_guest_mem.GuestMemSys.wr_u16(out + 4u64, u32_low_u16(second.cast_unsigned()))
+            } else {
+                port_guest_mem.GuestMemSys.wr_u32(out + 4u64, second.cast_unsigned())
+            }
+            if returned != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(returned, 8u32)
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_OBJECT_TYPE_MISMATCH
+    }
+}
+
+pub fn nt_query_event(
+    handle: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_query_basic(handle, SYNC_KIND_EVENT, class, info, len, returned)
+}
+
+pub fn nt_query_semaphore(
+    handle: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_query_basic(handle, SYNC_KIND_SEMAPHORE, class, info, len, returned)
+}
+
+pub fn nt_query_mutant(
+    handle: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_query_basic(handle, SYNC_KIND_MUTANT, class, info, len, returned)
+}
+
+priv fn sync_kind_accepts(kind: u32, access: u32) -> bool {
+    if kind == SYNC_KIND_EVENT {
+        return (access & not_u32(0xF21F_0003u32)) == 0u32
+    }
+    let all = if kind == SYNC_KIND_MUTANT { 0x001F_0001u32 } else { 0x001F_0003u32 }
+    access == GENERIC_ALL_MASK || access == all
+}
+
+priv fn sync_open(
+    kind: u32,
+    output: u64,
+    access: u32,
+    attrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if output == 0u64 || !guest_writable(output, 8u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    port_guest_mem.GuestMemSys.wr_u64(output, 0u64)
+    if !sync_kind_accepts(kind, access) {
+        return STATUS_NOT_SUPPORTED
+    }
+    if attrs_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let attrs = match try parse_sync_object_attributes(attrs_va, false) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if !attrs.has_name {
+        return STATUS_OBJECT_PATH_SYNTAX_BAD
+    }
+    match NtdllDHost.handle_open_sync(kind, access, attrs.name, attrs.flags) {
+        .Err(code) => code
+        .Ok { handle, status } => {
+            port_guest_mem.GuestMemSys.wr_u64(output, handle)
+            status
+        }
+    }
+}
+
+pub fn nt_open_event(
+    handle: u64,
+    access: u32,
+    attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_open(SYNC_KIND_EVENT, handle, access, attrs)
+}
+
+pub fn nt_open_mutant(
+    handle: u64,
+    access: u32,
+    attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_open(SYNC_KIND_MUTANT, handle, access, attrs)
+}
+
+pub fn nt_open_semaphore(
+    handle: u64,
+    access: u32,
+    attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_open(SYNC_KIND_SEMAPHORE, handle, access, attrs)
+}
+
+pub fn nt_open_timer(
+    handle: u64,
+    access: u32,
+    attrs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    sync_open(SYNC_KIND_TIMER, handle, access, attrs)
+}
+
+pub fn nt_query_timer(
+    handle: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if class != 0u32 { return STATUS_INVALID_INFO_CLASS }
+    if len < 16u32 { return STATUS_INFO_LENGTH_MISMATCH }
+    if info == 0u64 || !guest_writable(info, 16u64)
+        || (returned != 0u64 && !guest_writable(returned, 4u64))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if handle == CURRENT_THREAD_HANDLE || handle == CURRENT_PROCESS_HANDLE {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    match NtdllDHost.handle_query_sync(handle, SYNC_KIND_TIMER) {
+        .Err(code) => code
+        .Timer { remaining, signaled } => {
+            port_guest_mem.GuestMemSys.wr_u64(info, remaining.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u8(info + 8u64, if signaled { 1u8 } else { 0u8 })
+            if returned != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(returned, 16u32)
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_OBJECT_TYPE_MISMATCH
+    }
+}
+
+pub fn nt_query_io_completion(
+    handle: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if class != 0u32 || info == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if returned != 0u64 {
+        if !guest_writable(returned, 4u64) { return STATUS_ACCESS_VIOLATION }
+        port_guest_mem.GuestMemSys.wr_u32(returned, 4u32)
+    }
+    if len != 4u32 { return STATUS_INFO_LENGTH_MISMATCH }
+    if !guest_writable(info, 4u64) { return STATUS_ACCESS_VIOLATION }
+    if handle == CURRENT_THREAD_HANDLE || handle == CURRENT_PROCESS_HANDLE {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    match NtdllDHost.handle_query_io_completion_depth(handle) {
+        .Err(code) => code
+        .Ok(depth) => {
+            port_guest_mem.GuestMemSys.wr_u32(info, depth)
+            STATUS_SUCCESS
+        }
+    }
+}
+
+pub fn nt_set_event_boost_priority(handle: u64) -> i32 needs { NtdllDHost } {
+    if handle == CURRENT_THREAD_HANDLE || handle == CURRENT_PROCESS_HANDLE {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    NtdllDHost.handle_set_event(handle, 0u64)
+}
+
+pub fn nt_set_information_object(
+    handle: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if class != 4u32 { return STATUS_INVALID_INFO_CLASS }
+    if len != 2u32 { return STATUS_INVALID_BUFFER_SIZE }
+    let bytes = match try sync_read(info, 2u64) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
+        return STATUS_ACCESS_DENIED
+    }
+    let flags: u32 = 0u32
+    if bytes[0u64] != 0u8 { flags = flags | HANDLE_FLAG_INHERIT }
+    if bytes[1u64] != 0u8 { flags = flags | HANDLE_FLAG_PROTECT_FROM_CLOSE }
+    let mask = HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE
+    if NtdllDHost.handle_set_flags(handle, mask, flags) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_HANDLE
+    }
+}

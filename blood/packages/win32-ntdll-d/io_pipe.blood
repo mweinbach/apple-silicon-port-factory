@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/io_pipe.rs
+// (Wine 12.0-rc2 dlls/ntdll/unix/file.c, server/{named_pipe,mailslot}.c,
+// dlls/kernelbase/sync.c, dlls/ntdll/tests/{file,pipe}.c, and
+// include/{ntstatus,winioctl,winternl}.h, Copyright 1993 Erik Bos,
+// 1996, 1998, 2004 Alexandre Julliard, 2003 Eric Pouech,
+// 2003, 2005 Mike McCormack and Wine contributors).
+
+/// Native named pipe creation, mailslot creation, and file-system control
+/// entry points (3 exports).
+namespace win32_ntdll_d
+
+priv const FILE_OPEN: u32 = 1u32
+priv const FILE_CREATE: u32 = 2u32
+priv const FILE_OPEN_IF: u32 = 3u32
+priv const FILE_OPENED: u64 = 1u64
+priv const FILE_CREATED: u64 = 2u64
+
+priv const FILE_DIRECTORY_FILE: u32 = 0x0000_0001u32
+priv const FILE_WRITE_THROUGH: u32 = 0x0000_0002u32
+priv const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x0000_0010u32
+priv const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020u32
+priv const FILE_SHARE_READ: u32 = 1u32
+priv const FILE_SHARE_WRITE: u32 = 2u32
+priv const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+priv const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000u32
+
+priv const PIPE_ACCESS_INBOUND: u32 = 1u32
+priv const PIPE_ACCESS_OUTBOUND: u32 = 2u32
+priv const PIPE_ACCESS_DUPLEX: u32 = 3u32
+priv const PIPE_UNLIMITED_INSTANCES: u32 = 255u32
+
+priv const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018u32
+priv const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001Cu32
+priv const FSCTL_IS_VOLUME_MOUNTED: u32 = 0x0009_0028u32
+priv const FSCTL_GET_COMPRESSION: u32 = 0x0009_003Cu32
+priv const FSCTL_SET_COMPRESSION: u32 = 0x0009_C040u32
+priv const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064u32
+priv const FSCTL_GET_OBJECT_ID: u32 = 0x0009_009Cu32
+priv const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8u32
+priv const FSCTL_SET_SPARSE: u32 = 0x0009_00C4u32
+priv const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8u32
+priv const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CFu32
+
+priv const FSCTL_PIPE_DISCONNECT: u32 = 0x0011_0004u32
+priv const FSCTL_PIPE_LISTEN: u32 = 0x0011_0008u32
+priv const FSCTL_PIPE_PEEK: u32 = 0x0011_400Cu32
+priv const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017u32
+priv const FSCTL_PIPE_WAIT: u32 = 0x0011_0018u32
+priv const FSCTL_PIPE_IMPERSONATE: u32 = 0x0011_001Cu32
+priv const FSCTL_PIPE_QUERY_CLIENT_PROCESS: u32 = 0x0011_0024u32
+priv const FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: u32 = 0x0011_0030u32
+
+priv struct PipeOa {
+    root: u64
+    has_name: bool
+    name: str
+    flags: u32
+}
+
+priv fn pipe_parse_oa(
+    attr: u64,
+) -> PipeOa needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if attr == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let raw = checked_read(attr, 48u64)?
+    if le_u32(raw.view_of(), 0u64) != 48u32 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let root = le_u64(raw.view_of(), 8u64)
+    let name_ptr = le_u64(raw.view_of(), 16u64)
+    let flags = le_u32(raw.view_of(), 24u64)
+    if (flags & not_u32(OBJ_INHERIT | OBJ_CASE_INSENSITIVE | OBJ_OPENIF)) != 0u32 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    for i in 32u64..48u64 {
+        if raw[i] != 0u8 { fail .Code(STATUS_NOT_SUPPORTED) }
+    }
+    if name_ptr == 0u64 {
+        PipeOa { root, has_name: false, name: "", flags }
+    } else {
+        let name = read_unicode_counted(name_ptr, false)?
+        PipeOa { root, has_name: true, name, flags }
+    }
+}
+
+priv fn resolve_pipe_or_mailslot_path(
+    oa: PipeOa,
+    mailslot: bool,
+) -> str needs { NtdllDHost } fails { NtErr } {
+    let win_prefix = if mailslot { "\\\\.\\mailslot\\" } else { "\\\\.\\pipe\\" }
+    if oa.root != 0u64 {
+        let .Some(fi) = NtdllDHost.file_info(oa.root) else {
+            if oa.root == CURRENT_PROCESS_HANDLE
+                || oa.root == CURRENT_THREAD_HANDLE
+                || NtdllDHost.handle_exists(oa.root)
+            {
+                fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+            }
+            fail .Code(STATUS_INVALID_HANDLE)
+        }
+        let ok_root = if mailslot { is_mailslot_root_path(fi.win_path) } else { is_pipe_dir_path(fi.win_path) }
+        if !ok_root || !oa.has_name || oa.name.len() == 0u64
+            || oa.name.starts_with("\\") || str_contains_byte(oa.name, 0u8)
+        {
+            fail .Code(STATUS_OBJECT_NAME_INVALID)
+        }
+        return str_concat(win_prefix, oa.name)
+    }
+    if !oa.has_name || oa.name.len() == 0u64 || !oa.name.starts_with("\\") {
+        fail .Code(STATUS_OBJECT_PATH_SYNTAX_BAD)
+    }
+    if str_contains_byte(oa.name, 0u8) { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    let p0 = if mailslot { "\\Device\\Mailslot\\" } else { "\\Device\\NamedPipe\\" }
+    let p1 = if mailslot { "\\??\\mailslot\\" } else { "\\??\\pipe\\" }
+    let p2 = if mailslot { "\\DosDevices\\mailslot\\" } else { "\\DosDevices\\pipe\\" }
+    let tail_opt = str_strip_prefix_ascii_ci(oa.name, p0)
+    if tail_opt is .None { tail_opt = str_strip_prefix_ascii_ci(oa.name, p1) }
+    if tail_opt is .None { tail_opt = str_strip_prefix_ascii_ci(oa.name, p2) }
+    let .Some(rest) = tail_opt else { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    if rest.len() == 0u64 { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    str_concat(win_prefix, rest)
+}
+
+priv fn create_pipe_err(code: u32) -> i32 {
+    if code == ERROR_PIPE_BUSY { STATUS_INSTANCE_NOT_AVAILABLE } else { pipe_map_win32_error(code) }
+}
+
+priv fn nt_create_named_pipe_inner(
+    file_handle: u64,
+    desired_access: u32,
+    object_attributes: u64,
+    io_status_block: u64,
+    share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    named_pipe_type: u32,
+    read_mode: u32,
+    completion_mode: u32,
+    max_instances: u32,
+    inbound_quota: u32,
+    outbound_quota: u32,
+    default_timeout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !guest_writable(file_handle, 8u64) || !guest_writable(io_status_block, 16u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    port_guest_mem.GuestMemSys.wr_u64(file_handle, 0u64)
+    let oa = match try pipe_parse_oa(object_attributes) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let sync_both = FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT
+    let bad_disp = create_disposition != FILE_OPEN
+        && create_disposition != FILE_CREATE
+        && create_disposition != FILE_OPEN_IF
+    if share_access == 0u32
+        || (share_access & not_u32(FILE_SHARE_READ | FILE_SHARE_WRITE)) != 0u32
+        || named_pipe_type > 1u32
+        || read_mode > 1u32
+        || completion_mode > 1u32
+        || (named_pipe_type == 0u32 && read_mode != 0u32)
+        || max_instances == 0u32
+        || bad_disp
+        || (create_options & FILE_DIRECTORY_FILE) != 0u32
+        || (create_options & sync_both) == sync_both
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let timeout_ms = match try pipe_timeout_ms(default_timeout) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if desired_access == 0u32 { return STATUS_ACCESS_DENIED }
+    let inherit = (oa.flags & OBJ_INHERIT) != 0u32
+    let win_path = match try resolve_pipe_or_mailslot_path(oa, false) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let open_mode = if share_access == FILE_SHARE_WRITE {
+        PIPE_ACCESS_INBOUND
+    } else if share_access == FILE_SHARE_READ {
+        PIPE_ACCESS_OUTBOUND
+    } else {
+        PIPE_ACCESS_DUPLEX
+    }
+    if (create_options & FILE_WRITE_THROUGH) != 0u32 {
+        open_mode = open_mode | FILE_FLAG_WRITE_THROUGH
+    }
+    if (create_options & sync_both) == 0u32 {
+        open_mode = open_mode | FILE_FLAG_OVERLAPPED
+    }
+    let pipe_mode: u32 = 0u32
+    if named_pipe_type != 0u32 { pipe_mode = pipe_mode | PIPE_TYPE_MESSAGE }
+    if read_mode != 0u32 { pipe_mode = pipe_mode | PIPE_READMODE_MESSAGE }
+    if completion_mode != 0u32 { pipe_mode = pipe_mode | PIPE_NOWAIT }
+    let win_max = if max_instances >= PIPE_UNLIMITED_INSTANCES { PIPE_UNLIMITED_INSTANCES } else { max_instances }
+    let handle: u64 = 0u64
+    let info: u64 = FILE_CREATED
+    if create_disposition == FILE_CREATE {
+        match NtdllDHost.pipe_create_w(
+            win_path, open_mode | FILE_FLAG_FIRST_PIPE_INSTANCE, pipe_mode,
+            win_max, outbound_quota, inbound_quota, timeout_ms, inherit,
+        ) {
+            .Err(code) => {
+                let st = create_pipe_err(code)
+                write_iosb_status(io_status_block, st)
+                return st
+            }
+            .Ok { handle: h, .. } => {
+                handle = h
+                info = FILE_CREATED
+            }
+        }
+    } else if create_disposition == FILE_OPEN {
+        match NtdllDHost.pipe_create_w(
+            win_path, open_mode | FILE_FLAG_FIRST_PIPE_INSTANCE, pipe_mode,
+            win_max, outbound_quota, inbound_quota, timeout_ms, inherit,
+        ) {
+            .Ok { handle: probe, .. } => {
+                let _ = NtdllDHost.handle_close(probe)
+                write_iosb_status(io_status_block, STATUS_OBJECT_NAME_NOT_FOUND)
+                return STATUS_OBJECT_NAME_NOT_FOUND
+            }
+            .Err(code) => {
+                if code != ERROR_ACCESS_DENIED {
+                    let st = pipe_map_win32_error(code)
+                    write_iosb_status(io_status_block, st)
+                    return st
+                }
+            }
+        }
+        match NtdllDHost.pipe_create_w(
+            win_path, open_mode, pipe_mode,
+            win_max, outbound_quota, inbound_quota, timeout_ms, inherit,
+        ) {
+            .Err(code) => {
+                let st = create_pipe_err(code)
+                write_iosb_status(io_status_block, st)
+                return st
+            }
+            .Ok { handle: h, last_error } => {
+                if last_error != ERROR_ALREADY_EXISTS {
+                    let _ = NtdllDHost.handle_close(h)
+                    write_iosb_status(io_status_block, STATUS_OBJECT_NAME_NOT_FOUND)
+                    return STATUS_OBJECT_NAME_NOT_FOUND
+                }
+                handle = h
+                info = FILE_OPENED
+            }
+        }
+    } else {
+        match NtdllDHost.pipe_create_w(
+            win_path, open_mode, pipe_mode,
+            win_max, outbound_quota, inbound_quota, timeout_ms, inherit,
+        ) {
+            .Err(code) => {
+                let st = create_pipe_err(code)
+                write_iosb_status(io_status_block, st)
+                return st
+            }
+            .Ok { handle: h, last_error } => {
+                handle = h
+                info = if last_error == ERROR_ALREADY_EXISTS { FILE_OPENED } else { FILE_CREATED }
+            }
+        }
+    }
+    if !checked_wr_u64(file_handle, handle) {
+        let _ = NtdllDHost.handle_close(handle)
+        return STATUS_ACCESS_VIOLATION
+    }
+    write_iosb_full(io_status_block, STATUS_SUCCESS, info)
+    STATUS_SUCCESS
+}
+
+pub fn nt_create_named_pipe_file(
+    file_handle: u64,
+    desired_access: u32,
+    object_attributes: u64,
+    io_status_block: u64,
+    share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    named_pipe_type: u32,
+    read_mode: u64,
+    completion_mode: u64,
+    max_instances: u64,
+    inbound_quota: u64,
+    outbound_quota: u64,
+    default_timeout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let st = nt_create_named_pipe_inner(
+        file_handle, desired_access, object_attributes, io_status_block,
+        share_access, create_disposition, create_options, named_pipe_type,
+        low_u32(read_mode), low_u32(completion_mode), low_u32(max_instances),
+        low_u32(inbound_quota), low_u32(outbound_quota), default_timeout,
+    )
+    set_last_error(saved)
+    st
+}
+
+priv fn nt_create_mailslot_inner(
+    file_handle: u64,
+    desired_access: u32,
+    object_attributes: u64,
+    io_status_block: u64,
+    create_options: u32,
+    max_message_size: u32,
+    read_timeout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !guest_writable(file_handle, 8u64) || !guest_writable(io_status_block, 16u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    port_guest_mem.GuestMemSys.wr_u64(file_handle, 0u64)
+    let oa = match try pipe_parse_oa(object_attributes) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let sync_both = FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT
+    if (create_options & FILE_DIRECTORY_FILE) != 0u32 || (create_options & sync_both) == sync_both {
+        return STATUS_INVALID_PARAMETER
+    }
+    let timeout_ms = match try mailslot_timeout_ms(read_timeout) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if desired_access == 0u32 { return STATUS_ACCESS_DENIED }
+    let inherit = (oa.flags & OBJ_INHERIT) != 0u32
+    let win_path = match try resolve_pipe_or_mailslot_path(oa, true) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let h = match NtdllDHost.mailslot_create_w(win_path, max_message_size, timeout_ms, inherit) {
+        .Ok { handle, .. } => handle
+        .Err(code) => return pipe_map_win32_error(code)
+    }
+    if !checked_wr_u64(file_handle, h) {
+        let _ = NtdllDHost.handle_close(h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    write_iosb_full(io_status_block, STATUS_SUCCESS, FILE_CREATED)
+    STATUS_SUCCESS
+}
+
+pub fn nt_create_mailslot_file(
+    file_handle: u64,
+    desired_access: u32,
+    object_attributes: u64,
+    io_status_block: u64,
+    create_options: u32,
+    _mailslot_quota: u32,
+    max_message_size: u32,
+    read_timeout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let st = nt_create_mailslot_inner(
+        file_handle, desired_access, object_attributes, io_status_block,
+        create_options, max_message_size, read_timeout,
+    )
+    set_last_error(saved)
+    st
+}
+
+priv fn validate_fsctl_event(event: u64) -> u64 needs { NtdllDHost } fails { NtErr } {
+    if event == 0u64 { return 0u64 }
+    if NtdllDHost.handle_is_event(event) { return event }
+    if (event & 1u64) != 0u64 && event > 1u64 {
+        let cleared = event & not_u64(1u64)
+        if NtdllDHost.handle_is_event(cleared) { return cleared }
+    }
+    if event == CURRENT_PROCESS_HANDLE
+        || event == CURRENT_THREAD_HANDLE
+        || NtdllDHost.handle_exists(event)
+    {
+        fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    fail .Code(STATUS_INVALID_HANDLE)
+}
+
+priv fn nt_fs_control_inner(
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_ctx: u64,
+    iosb: u64,
+    code: u32,
+    in_buf: u64,
+    in_len: u32,
+    out_buf: u64,
+    out_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if iosb == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !guest_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let fi_opt = NtdllDHost.file_info(file_handle)
+    let is_non_fileobj_file = false
+    if fi_opt is .None {
+        if NtdllDHost.handle_type_name(file_handle) is .Some(kind) {
+            if kind == "File" {
+                is_non_fileobj_file = true
+            } else {
+                return STATUS_OBJECT_TYPE_MISMATCH
+            }
+        } else if file_handle == CURRENT_PROCESS_HANDLE || file_handle == CURRENT_THREAD_HANDLE {
+            return STATUS_OBJECT_TYPE_MISMATCH
+        } else {
+            return STATUS_INVALID_HANDLE
+        }
+    }
+    let ev = match try validate_fsctl_event(event) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if apc_routine != 0u64 { return STATUS_NOT_SUPPORTED }
+    if (in_len != 0u32 && !guest_readable(in_buf, in_len.to_u64()))
+        || (out_len != 0u32 && !guest_writable(out_buf, out_len.to_u64()))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if ev != 0u64 {
+        let _ = NtdllDHost.handle_reset_event(ev)
+    }
+    if is_non_fileobj_file { return STATUS_INVALID_DEVICE_REQUEST }
+    let .Some(fi) = fi_opt else { return STATUS_INVALID_HANDLE }
+    if fi.kind == FILE_KIND_DEVICE {
+        if is_pipe_dir_path(fi.win_path) {
+            return match code {
+                FSCTL_PIPE_WAIT => fsctl_pipe_wait(file_handle, ev, iosb, apc_ctx, in_buf, in_len)
+                FSCTL_PIPE_LISTEN | FSCTL_PIPE_IMPERSONATE => STATUS_ILLEGAL_FUNCTION
+                FSCTL_PIPE_DISCONNECT | FSCTL_PIPE_TRANSCEIVE => STATUS_PIPE_DISCONNECTED
+                FSCTL_PIPE_QUERY_CLIENT_PROCESS => STATUS_INVALID_PARAMETER
+                _ => STATUS_INVALID_DEVICE_REQUEST
+            }
+        }
+        if is_pipe_device_path(fi.win_path) {
+            return match code {
+                FSCTL_PIPE_WAIT | FSCTL_PIPE_LISTEN | FSCTL_PIPE_IMPERSONATE => STATUS_ILLEGAL_FUNCTION
+                FSCTL_PIPE_DISCONNECT | FSCTL_PIPE_TRANSCEIVE => STATUS_PIPE_DISCONNECTED
+                FSCTL_PIPE_QUERY_CLIENT_PROCESS => STATUS_INVALID_PARAMETER
+                _ => STATUS_INVALID_DEVICE_REQUEST
+            }
+        }
+    }
+    match code {
+        FSCTL_PIPE_LISTEN => {
+            if fi.kind != FILE_KIND_PIPE { return STATUS_INVALID_DEVICE_REQUEST }
+            fsctl_pipe_listen(file_handle, fi.flags, ev, iosb, apc_ctx)
+        }
+        FSCTL_PIPE_DISCONNECT => {
+            if fi.kind != FILE_KIND_PIPE { return STATUS_INVALID_DEVICE_REQUEST }
+            fsctl_pipe_disconnect(file_handle, ev, iosb, apc_ctx)
+        }
+        FSCTL_PIPE_PEEK => {
+            if fi.kind != FILE_KIND_PIPE { return STATUS_INVALID_DEVICE_REQUEST }
+            fsctl_pipe_peek(file_handle, fi.access, ev, iosb, apc_ctx, out_buf, out_len)
+        }
+        FSCTL_PIPE_TRANSCEIVE => {
+            if fi.kind != FILE_KIND_PIPE { return STATUS_INVALID_DEVICE_REQUEST }
+            fsctl_pipe_transceive(file_handle, fi.access, fi.flags, ev, iosb, apc_ctx, in_buf, in_len, out_buf, out_len)
+        }
+        FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE => {
+            if fi.kind != FILE_KIND_PIPE { return STATUS_INVALID_DEVICE_REQUEST }
+            fsctl_pipe_get_conn_attr(file_handle, ev, iosb, apc_ctx, in_buf, in_len, out_buf, out_len)
+        }
+        FSCTL_PIPE_IMPERSONATE => {
+            if fi.kind != FILE_KIND_PIPE { return STATUS_INVALID_DEVICE_REQUEST }
+            fsctl_pipe_impersonate(file_handle, ev, iosb, apc_ctx)
+        }
+        FSCTL_PIPE_WAIT => STATUS_INVALID_DEVICE_REQUEST
+        FSCTL_GET_OBJECT_ID => {
+            fsctl_get_object_id(file_handle, fi.kind, fi.has_host_path, ev, iosb, apc_ctx, out_buf, out_len)
+        }
+        FSCTL_GET_REPARSE_POINT
+        | FSCTL_SET_SPARSE
+        | FSCTL_QUERY_ALLOCATED_RANGES
+        | FSCTL_SET_ZERO_DATA
+        | FSCTL_GET_COMPRESSION
+        | FSCTL_SET_COMPRESSION
+        | FSCTL_IS_VOLUME_MOUNTED
+        | FSCTL_LOCK_VOLUME
+        | FSCTL_UNLOCK_VOLUME
+        | FSCTL_GET_NTFS_VOLUME_DATA => {
+            fsctl_via_ioctl(file_handle, fi.kind, ev, iosb, apc_ctx, code, in_buf, in_len, out_buf, out_len)
+        }
+        _ => STATUS_INVALID_DEVICE_REQUEST
+    }
+}
+
+pub fn nt_fs_control_file(
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    io_status_block: u64,
+    fs_control_code: u32,
+    input_buffer: u64,
+    input_buffer_length: u32,
+    output_buffer: u64,
+    output_buffer_length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let st = nt_fs_control_inner(
+        file_handle, event, apc_routine, apc_context, io_status_block,
+        fs_control_code, input_buffer, input_buffer_length, output_buffer, low_u32(output_buffer_length),
+    )
+    set_last_error(saved)
+    st
+}

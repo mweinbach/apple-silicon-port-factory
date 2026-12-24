@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/bitmap.rs
+// (Wine 12.0-rc2 dlls/ntdll/rtlbitmap.c and dlls/ntdll/tests/rtlbitmap.c,
+// Copyright 2002 Jon Griffiths).
+
+/// Win64 `RTL_BITMAP` operations (19 exports not already in `win32-ntdll`).
+/// Bit positions are little-endian within `ULONG`s. Full-buffer operations
+/// round up to whole `ULONG`s, while all searches and counts stop at the
+/// logical `SizeOfBitMap`.
+namespace win32_ntdll_d
+
+priv const U32_MAX: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+priv struct RtlBitmap {
+    size: u32
+    buffer: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct RtlBitmapRun {
+    start: u32
+    len: u32
+}
+
+priv fn load_bitmap(header: u64) -> Option<RtlBitmap> needs { port_guest_mem.GuestMemSys } {
+    if header == 0u64 { return .None }
+    let .Some(buf_va_off) = checked_add64(header, 8u64) else { return .None }
+    if checked_add64(buf_va_off, 8u64).is_none() { return .None }
+    let size = port_guest_mem.GuestMemSys.rd_u32(header)
+    let buffer = port_guest_mem.GuestMemSys.rd_u64(buf_va_off)
+    if buffer == 0u64 { return .None }
+    .Some(RtlBitmap { size, buffer })
+}
+
+priv fn bm_fill(bm: RtlBitmap, value: u8) needs { port_guest_mem.GuestMemSys } {
+    let words = div_ceil64(bm.size.to_u64(), 32u64)
+    let total = words * 4u64
+    if total == 0u64 { return }
+    port_guest_mem.GuestMemSys.fill(bm.buffer, value, total)
+}
+
+priv fn bm_contains(bm: RtlBitmap, start: u32, count: u32) -> bool {
+    count != 0u32 && start < bm.size && count <= (bm.size - start)
+}
+
+priv fn bm_change(bm: RtlBitmap, start: u32, count: u32, set: bool) needs { port_guest_mem.GuestMemSys } {
+    if !bm_contains(bm, start, count) { return }
+    let last = start + (count - 1u32)
+    let first_w = start / 32u32
+    let last_w = last / 32u32
+    let i = first_w
+    while true {
+        let p = wrapping_add_u64(bm.buffer, i.to_u64() * 4u64)
+        let lo = if i == first_w { start % 32u32 } else { 0u32 }
+        let hi = if i == last_w { last % 32u32 } else { 31u32 }
+        let mask = shl_u32_wrap(U32_MAX, lo) & (U32_MAX >> (31u32 - hi))
+        let old = if mask == U32_MAX { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(p) }
+        let next = if set { old | mask } else { old & not_u32(mask) }
+        port_guest_mem.GuestMemSys.wr_u32(p, next)
+        if i == last_w { break }
+        i += 1u32
+    }
+}
+
+priv fn bm_matching_word(bm: RtlBitmap, word: u32, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let bits = port_guest_mem.GuestMemSys.rd_u32(wrapping_add_u64(bm.buffer, word.to_u64() * 4u64))
+    if set { bits } else { not_u32(bits) }
+}
+
+priv fn bm_count(bm: RtlBitmap, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let full = bm.size / 32u32
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    while i < full {
+        total += popcnt32(bm_matching_word(bm, i, set))
+        i += 1u32
+    }
+    let tail = bm.size % 32u32
+    if tail != 0u32 {
+        total += popcnt32(bm_matching_word(bm, full, set) & (U32_MAX >> (32u32 - tail)))
+    }
+    total
+}
+
+priv fn bm_first(bm: RtlBitmap, from: u32, end: u32, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if from >= end { return end }
+    let first_w = from / 32u32
+    let last_w = (end - 1u32) / 32u32
+    let i = first_w
+    while true {
+        let word = bm_matching_word(bm, i, set)
+        if i == first_w {
+            word = word & shl_u32_wrap(U32_MAX, from % 32u32)
+        }
+        if word != 0u32 {
+            let pos = i.to_u64() * 32u64 + ctz32(word).to_u64()
+            let end64 = end.to_u64()
+            return if pos < end64 { pos.to_u32() } else { end }
+        }
+        if i == last_w { break }
+        i += 1u32
+    }
+    end
+}
+
+priv fn bm_last_end(bm: RtlBitmap, end_in: u32, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let end = end_in
+    while end > 0u32 {
+        let i = (end - 1u32) / 32u32
+        let word = bm_matching_word(bm, i, set) & (U32_MAX >> (31u32 - ((end - 1u32) % 32u32)))
+        if word != 0u32 {
+            return (i.to_u64() * 32u64 + (32u32 - clz32(word)).to_u64()).to_u32()
+        }
+        end = i * 32u32
+    }
+    0u32
+}
+
+priv fn bm_next_run(bm: RtlBitmap, from: u32, set: bool) -> Option<RtlBitmapRun> needs { port_guest_mem.GuestMemSys } {
+    let start = bm_first(bm, from, bm.size, set)
+    if start >= bm.size { return .None }
+    let stop = bm_first(bm, start, bm.size, !set)
+    .Some(RtlBitmapRun { start, len: stop - start })
+}
+
+priv fn bm_find_range(
+    bm: RtlBitmap,
+    start_pos: u32,
+    end: u32,
+    count: u32,
+    set: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let pos = start_pos
+    while end >= pos && (end - pos) >= count {
+        pos = bm_first(bm, pos, end, set)
+        if end < pos || (end - pos) < count { break }
+        let target = (pos.to_u64() + count.to_u64()).to_u32()
+        let stop = bm_first(bm, pos, target, !set)
+        if stop == target { return pos }
+        if stop == U32_MAX { break }
+        pos = stop + 1u32
+    }
+    U32_MAX
+}
+
+priv fn bm_find(bm: RtlBitmap, count: u32, hint_in: u32, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0u32 || count > bm.size { return U32_MAX }
+    let hint = if hint_in > (bm.size - count) { 0u32 } else { hint_in }
+    let r0 = bm_find_range(bm, hint, bm.size, count, set)
+    if r0 != U32_MAX { return r0 }
+    if hint == 0u32 { return U32_MAX }
+    bm_find_range(bm, 0u32, hint + (count - 1u32), count, set)
+}
+
+pub fn rtl_set_all_bits(header: u64) needs { port_guest_mem.GuestMemSys } {
+    if load_bitmap(header) is .Some(bm) { bm_fill(bm, 0xFFu8) }
+}
+
+pub fn rtl_clear_all_bits(header: u64) needs { port_guest_mem.GuestMemSys } {
+    if load_bitmap(header) is .Some(bm) { bm_fill(bm, 0u8) }
+}
+
+pub fn rtl_set_bits(header: u64, start: u32, count: u32) needs { port_guest_mem.GuestMemSys } {
+    if load_bitmap(header) is .Some(bm) { bm_change(bm, start, count, true) }
+}
+
+pub fn rtl_clear_bits(header: u64, start: u32, count: u32) needs { port_guest_mem.GuestMemSys } {
+    if load_bitmap(header) is .Some(bm) { bm_change(bm, start, count, false) }
+}
+
+pub fn rtl_are_bits_set(header: u64, start: u32, count: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return 0u8 }
+    if bm_contains(bm, start, count) && bm_first(bm, start, start + count, false) == (start + count) {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_are_bits_clear(header: u64, start: u32, count: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return 0u8 }
+    if bm_contains(bm, start, count) && bm_first(bm, start, start + count, true) == (start + count) {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_number_of_clear_bits(header: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return 0u32 }
+    bm_count(bm, false)
+}
+
+pub fn rtl_find_least_significant_bit(n: u64) -> i8 {
+    if n == 0u64 { -1i8 } else { u8_to_i8(ctz64(n).to_u8()) }
+}
+
+pub fn rtl_find_most_significant_bit(n: u64) -> i8 {
+    let lz = clz64(n).to_i32()
+    (63i32 - lz).to_i8()
+}
+
+pub fn rtl_find_set_bits(header: u64, count: u32, hint: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return U32_MAX }
+    bm_find(bm, count, hint, true)
+}
+
+pub fn rtl_find_clear_bits(header: u64, count: u32, hint: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return U32_MAX }
+    bm_find(bm, count, hint, false)
+}
+
+priv fn bm_forward(header: u64, from: u32, out_va: u64, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return 0u32 }
+    if from >= bm.size || out_va == 0u64 { return 0u32 }
+    if bm_next_run(bm, from, set) is .Some(run) {
+        port_guest_mem.GuestMemSys.wr_u32(out_va, run.start)
+        run.len
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(out_va, U32_MAX)
+        0u32
+    }
+}
+
+pub fn rtl_find_next_forward_run_set(header: u64, from: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_forward(header, from, out_va, true)
+}
+
+pub fn rtl_find_next_forward_run_clear(header: u64, from: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_forward(header, from, out_va, false)
+}
+
+priv fn bm_backward(header: u64, from: u32, out_va: u64, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return 0u32 }
+    if out_va == 0u64 { return 0u32 }
+    let limit = saturating_add32(from, 1u32)
+    let clamped = if limit < bm.size { limit } else { bm.size }
+    let end = bm_last_end(bm, clamped, set)
+    if end == 0u32 { return 0u32 }
+    let start = bm_last_end(bm, end, !set)
+    port_guest_mem.GuestMemSys.wr_u32(out_va, start)
+    end - start
+}
+
+pub fn rtl_find_last_backward_run_set(header: u64, from: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_backward(header, from, out_va, true)
+}
+
+pub fn rtl_find_last_backward_run_clear(header: u64, from: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_backward(header, from, out_va, false)
+}
+
+// Smaller rank = worse run (shorter, or equal length starting later).
+priv fn run_rank_lt(a: RtlBitmapRun, b: RtlBitmapRun) -> bool {
+    if a.len != b.len { a.len < b.len } else { a.start > b.start }
+}
+
+priv fn rd_run(out_va: u64, idx: u64) -> RtlBitmapRun needs { port_guest_mem.GuestMemSys } {
+    let p = wrapping_add_u64(out_va, idx * 8u64)
+    RtlBitmapRun {
+        start: port_guest_mem.GuestMemSys.rd_u32(p)
+        len: port_guest_mem.GuestMemSys.rd_u32(wrapping_add_u64(p, 4u64))
+    }
+}
+
+priv fn wr_run(out_va: u64, idx: u64, r: RtlBitmapRun) needs { port_guest_mem.GuestMemSys } {
+    let p = wrapping_add_u64(out_va, idx * 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(p, r.start)
+    port_guest_mem.GuestMemSys.wr_u32(wrapping_add_u64(p, 4u64), r.len)
+}
+
+priv fn sift_down_guest(out_va: u64, heap_len: u64, start_i: u64) needs { port_guest_mem.GuestMemSys } {
+    let i = start_i
+    while (2u64 * i + 1u64) < heap_len {
+        let child = 2u64 * i + 1u64
+        let c_val = rd_run(out_va, child)
+        if child + 1u64 < heap_len {
+            let r_val = rd_run(out_va, child + 1u64)
+            if run_rank_lt(r_val, c_val) {
+                child += 1u64
+                c_val = r_val
+            }
+        }
+        let i_val = rd_run(out_va, i)
+        if !run_rank_lt(c_val, i_val) { break }
+        wr_run(out_va, i, c_val)
+        wr_run(out_va, child, i_val)
+        i = child
+    }
+}
+
+priv fn bm_runs(
+    header: u64,
+    out_va: u64,
+    capacity: u32,
+    longest: bool,
+    set: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if capacity == 0u32 { return U32_MAX }
+    let .Some(bm) = load_bitmap(header) else { return 0u32 }
+    if out_va == 0u64 { return 0u32 }
+    let next: u32 = 0u32
+    let n: u64 = 0u64
+    let cap64 = capacity.to_u64()
+    while n < cap64 {
+        let .Some(run) = bm_next_run(bm, next, set) else { break }
+        wr_run(out_va, n, run)
+        n += 1u64
+        if run.start.to_u64() + run.len.to_u64() >= bm.size.to_u64() {
+            next = bm.size
+            break
+        }
+        next = run.start + run.len
+    }
+    if longest && n != 0u64 {
+        let hi = n / 2u64
+        while hi > 0u64 {
+            hi -= 1u64
+            sift_down_guest(out_va, n, hi)
+        }
+        while next < bm.size {
+            let .Some(run) = bm_next_run(bm, next, set) else { break }
+            let top = rd_run(out_va, 0u64)
+            if run_rank_lt(top, run) {
+                wr_run(out_va, 0u64, run)
+                sift_down_guest(out_va, n, 0u64)
+            }
+            if run.start.to_u64() + run.len.to_u64() >= bm.size.to_u64() { break }
+            next = run.start + run.len
+        }
+        let last = n
+        while last > 1u64 {
+            last -= 1u64
+            let a = rd_run(out_va, 0u64)
+            let b = rd_run(out_va, last)
+            wr_run(out_va, 0u64, b)
+            wr_run(out_va, last, a)
+            sift_down_guest(out_va, last, 0u64)
+        }
+    }
+    n.to_u32()
+}
+
+pub fn rtl_find_set_runs(header: u64, out_va: u64, capacity: u32, longest: u8) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_runs(header, out_va, capacity, longest != 0u8, true)
+}
+
+pub fn rtl_find_clear_runs(header: u64, out_va: u64, capacity: u32, longest: u8) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_runs(header, out_va, capacity, longest != 0u8, false)
+}
+
+priv fn bm_longest_run(header: u64, out_va: u64, set: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bm) = load_bitmap(header) else { return 0u32 }
+    let best = RtlBitmapRun { start: 0u32, len: 0u32 }
+    let found = false
+    let next: u32 = 0u32
+    while next < bm.size {
+        let .Some(run) = bm_next_run(bm, next, set) else { break }
+        if !found || run_rank_lt(best, run) {
+            best = run
+            found = true
+        }
+        if run.start.to_u64() + run.len.to_u64() >= bm.size.to_u64() { break }
+        next = run.start + run.len
+    }
+    if found && out_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(out_va, best.start)
+    }
+    best.len
+}
+
+pub fn rtl_find_longest_run_set(header: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_longest_run(header, out_va, true)
+}
+
+pub fn rtl_find_longest_run_clear(header: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bm_longest_run(header, out_va, false)
+}

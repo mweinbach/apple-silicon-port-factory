@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/crt_number.rs
+// (Wine 12.0-rc2 dlls/ntdll/{string,wcstring,thread,math}.c, ntdll.spec, and
+// tests/string.c, Copyright 1996, 2000, 2003, 2021 Alexandre Julliard,
+// 2000 Jon Griffiths, 2003 Thomas Mertes).
+
+/// NTDLL numeric CRT exports (46 symbols: `_errno`, integer parsers,
+/// integer-to-string formatters + `_s` + `_l*` aliases, `abs`/`labs`, and
+/// the 11 IEEE-754 `f64` math exports `atan`, `atan2`, `ceil`, `cos`, `fabs`,
+/// `floor`, `log`, `pow`, `sin`, `sqrt`, `tan`).
+namespace win32_ntdll_d
+
+priv const UNICODE_DIGIT_ZEROS: [u16; 17] = [
+    0x0660u16, 0x06F0u16, 0x0966u16, 0x09E6u16, 0x0A66u16, 0x0AE6u16,
+    0x0B66u16, 0x0BE6u16, 0x0C66u16, 0x0CE6u16, 0x0D66u16, 0x0E50u16,
+    0x0ED0u16, 0x0F20u16, 0x1040u16, 0x17E0u16, 0x1810u16,
+]
+
+priv const F64_QNAN_BIT: u64 = 0x0008_0000_0000_0000u64
+
+/// Return the per-thread NTDLL-private `i32` errno cell VA (separate from
+/// UCRT errno and TEB TLS slots, keyed by `current_thread_id()` inside
+/// `NtdllDState` so zero new `port_guest_mem` TLS slots are consumed).
+pub fn crt_errno(
+    mut st: NtdllDState,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let tid = NtdllDHost.current_thread_id()
+    if st.errno_cells.lookup(tid) is .Some(va) {
+        return va
+    }
+    let cell = st.alloc_local(4u64, true)
+    if cell != 0u64 {
+        st.errno_cells.insert(tid, cell)
+    }
+    cell
+}
+
+priv fn rd_unit(addr: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        port_guest_mem.GuestMemSys.rd_u16(addr)
+    } else {
+        port_guest_mem.GuestMemSys.rd_u8(addr).to_u16()
+    }
+}
+
+priv fn step_unit(addr: u64, count: u64, wide: bool) -> u64 {
+    let stride = if wide { 2u64 } else { 1u64 }
+    wrapping_add_u64(addr, count * stride)
+}
+
+@derive(Copy, Eq, Show)
+priv struct SkipSign {
+    ptr: u64
+    negative: bool
+}
+
+priv fn skip_sign(s_in: u64, wide: bool) -> SkipSign needs { port_guest_mem.GuestMemSys } {
+    let p = s_in
+    while true {
+        let c = rd_unit(p, wide)
+        if (c >= 9u16 && c <= 13u16) || c == 0x20u16 || (wide && c == 0xA0u16) {
+            p = step_unit(p, 1u64, wide)
+        } else if c == 0x2Bu16 {
+            return SkipSign { ptr: step_unit(p, 1u64, wide), negative: false }
+        } else if c == 0x2Du16 {
+            return SkipSign { ptr: step_unit(p, 1u64, wide), negative: true }
+        } else {
+            return SkipSign { ptr: p, negative: false }
+        }
+    }
+    SkipSign { ptr: p, negative: false }
+}
+
+priv fn crt_decimal(s: u64, wide: bool) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0i64 }
+    let sk = skip_sign(s, wide)
+    let p = sk.ptr
+    let value: i64 = 0i64
+    while true {
+        let c = rd_unit(p, wide)
+        if c < 0x30u16 || c > 0x39u16 { break }
+        value = wrapping_add_i64(wrapping_mul_i64(value, 10i64), (c - 0x30u16).to_u64().cast_signed())
+        p = step_unit(p, 1u64, wide)
+    }
+    if sk.negative { wrapping_neg_i64(value) } else { value }
+}
+
+pub fn crt_atoi64(s: u64) -> i64 needs { port_guest_mem.GuestMemSys } { crt_decimal(s, false) }
+pub fn crt_atoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } { low_u32(crt_decimal(s, false).cast_unsigned()).cast_signed() }
+pub fn crt_wtoi64(s: u64) -> i64 needs { port_guest_mem.GuestMemSys } { crt_decimal(s, true) }
+pub fn crt_wtoi(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } { low_u32(crt_decimal(s, true).cast_unsigned()).cast_signed() }
+
+pub fn crt_abs(x: i32) -> i32 {
+    if x < 0i32 { wrapping_neg_i32(x) } else { x }
+}
+
+priv fn crt_digit(c: u16) -> Option<u16> {
+    if c >= 0x30u16 && c <= 0x39u16 { return .Some(c - 0x30u16) }
+    if c >= 0x41u16 && c <= 0x5Au16 { return .Some(c - 0x41u16 + 10u16) }
+    if c >= 0x61u16 && c <= 0x7Au16 { return .Some(c - 0x61u16 + 10u16) }
+    if c >= 0xFF10u16 {
+        let d = c - 0xFF10u16
+        return if d < 10u16 { .Some(d) } else { .None }
+    }
+    if c >= 0x0660u16 {
+        // Match Wine wctoint decimal digit blocks (excluding 0x0BE6 Tamil,
+        // matching Rust crt_number.rs ZEROS array).
+        let idx: u64 = 0u64
+        while idx < 17u64 && UNICODE_DIGIT_ZEROS[idx] <= c {
+            idx += 1u64
+        }
+        if idx > 0u64 {
+            let z = UNICODE_DIGIT_ZEROS[idx - 1u64]
+            if z != 0x0BE6u16 {
+                let d = c - z
+                if d < 10u16 { return .Some(d) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn crt_parse(
+    s: u64,
+    end_va: u64,
+    base_in: i32,
+    max_val: u64,
+    signed: bool,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if base_in != 0i32 && (base_in < 2i32 || base_in > 36i32) {
+        return 0u64
+    }
+    if end_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(end_va, s)
+    }
+    if s == 0u64 { return 0u64 }
+    let sk = skip_sign(s, wide)
+    let p = sk.ptr
+    let base = base_in
+    if base == 0i32 || base == 16i32 {
+        if crt_digit(rd_unit(p, wide)) is .Some(d0) {
+            if d0 == 0u16 {
+                let next_c = rd_unit(step_unit(p, 1u64, wide), wide)
+                if next_c == 0x58u16 || next_c == 0x78u16 {
+                    base = 16i32
+                    p = step_unit(p, 2u64, wide)
+                } else if base == 0i32 {
+                    base = 8i32
+                }
+            }
+        }
+    }
+    if base == 0i32 { base = 10i32 }
+
+    let limit = max_val + if signed && sk.negative { 1u64 } else { 0u64 }
+    let base64 = base.cast_unsigned().to_u64()
+    let start = p
+    let value: u64 = 0u64
+    while true {
+        let .Some(d) = crt_digit(rd_unit(p, wide)) else { break }
+        if d.to_i32() >= base { break }
+        let next = saturating_add64(saturating_mul64(value, base64), d.to_u64())
+        value = if next > limit { limit } else { next }
+        p = step_unit(p, 1u64, wide)
+    }
+    if end_va != 0u64 && p != start {
+        port_guest_mem.GuestMemSys.wr_u64(end_va, p)
+    }
+    if sk.negative { wrapping_neg_u64(value) } else { value }
+}
+
+pub fn crt_strtol(s: u64, end_va: u64, base: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(crt_parse(s, end_va, base, 0x7FFF_FFFFu64, true, false)).cast_signed()
+}
+
+pub fn crt_strtoul(s: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(crt_parse(s, end_va, base, 0xFFFF_FFFFu64, false, false))
+}
+
+pub fn crt_wcstol(s: u64, end_va: u64, base: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(crt_parse(s, end_va, base, 0x7FFF_FFFFu64, true, true)).cast_signed()
+}
+
+pub fn crt_wcstoul(s: u64, end_va: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(crt_parse(s, end_va, base, 0xFFFF_FFFFu64, false, true))
+}
+
+pub fn crt_wcstoi64(s: u64, end_va: u64, base: i32) -> i64 needs { port_guest_mem.GuestMemSys } {
+    crt_parse(s, end_va, base, 0x7FFF_FFFF_FFFF_FFFFu64, true, true).cast_signed()
+}
+
+pub fn crt_wcstoui64(s: u64, end_va: u64, base: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    crt_parse(s, end_va, base, std.u64.MAX, false, true)
+}
+
+/// Write a formatted integer (narrow or wide) for `_itoa`/`_itoa_s` family.
+/// When `has_cap == false`, unsized APIs accept `radix > 36` (matching Wine tests).
+priv fn write_number(
+    value_in: u64,
+    negative: bool,
+    out_va: u64,
+    has_cap: bool,
+    capacity: u64,
+    radix: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || (has_cap && capacity == 0u64) {
+        return EINVAL
+    }
+    if radix < 2i32 || (has_cap && radix > 36i32) {
+        if wide { port_guest_mem.GuestMemSys.wr_u16(out_va, 0u16) }
+        else { port_guest_mem.GuestMemSys.wr_u8(out_va, 0u8) }
+        return EINVAL
+    }
+    let buf: [u32; 65] = [0u32; 65]
+    let pos: u64 = 64u64
+    let value = value_in
+    let r64 = radix.cast_unsigned().to_u64()
+    while true {
+        let d = (value % r64).to_u32()
+        if wide { d = (d & 0xFFFFu32) }
+        pos -= 1u64
+        buf[pos] = wrapping_add_u32(d, if d < 10u32 { 48u32 } else { 87u32 })
+        value /= r64
+        if value == 0u64 { break }
+    }
+    if negative {
+        pos -= 1u64
+        buf[pos] = 45u32
+    }
+    let text_len = 65u64 - pos
+    if has_cap && text_len > capacity {
+        if wide { port_guest_mem.GuestMemSys.wr_u16(out_va, 0u16) }
+        else { port_guest_mem.GuestMemSys.wr_u8(out_va, 0u8) }
+        return ERANGE
+    }
+    for i in 0u64..text_len {
+        let ch = buf[pos + i]
+        let dst = step_unit(out_va, i, wide)
+        if wide { port_guest_mem.GuestMemSys.wr_u16(dst, u32_low_u16(ch)) }
+        else { port_guest_mem.GuestMemSys.wr_u8(dst, u32_low_u8(ch)) }
+    }
+    0i32
+}
+
+priv fn fmt_plain(mag: u64, neg: bool, out_va: u64, radix: i32, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if write_number(mag, neg, out_va, false, 0u64, radix, wide) == 0i32 { out_va } else { 0u64 }
+}
+
+priv fn i32_parts(v: i32, radix: i32) -> (u64, bool) {
+    if radix == 10i32 && v < 0i32 {
+        (u64_abs_i64(v.to_i64()), true)
+    } else {
+        (v.cast_unsigned().to_u64(), false)
+    }
+}
+
+priv fn i64_parts(v: i64, radix: i32) -> (u64, bool) {
+    if radix == 10i32 && v < 0i64 {
+        (u64_abs_i64(v), true)
+    } else {
+        (v.cast_unsigned(), false)
+    }
+}
+
+pub fn crt_itoa(v: i32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = i32_parts(v, r)
+    fmt_plain(p.0, p.1, out_va, r, false)
+}
+pub fn crt_itoa_s(v: i32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let p = i32_parts(v, r)
+    write_number(p.0, p.1, out_va, true, cap, r, false)
+}
+pub fn crt_itow(v: i32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = i32_parts(v, r)
+    fmt_plain(p.0, p.1, out_va, r, true)
+}
+pub fn crt_itow_s(v: i32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let p = i32_parts(v, r)
+    write_number(p.0, p.1, out_va, true, cap, r, true)
+}
+pub fn crt_ultoa(v: u32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    fmt_plain(v.to_u64(), false, out_va, r, false)
+}
+pub fn crt_ultoa_s(v: u32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_number(v.to_u64(), false, out_va, true, cap, r, false)
+}
+pub fn crt_ultow(v: u32, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    fmt_plain(v.to_u64(), false, out_va, r, true)
+}
+pub fn crt_ultow_s(v: u32, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_number(v.to_u64(), false, out_va, true, cap, r, true)
+}
+pub fn crt_i64toa(v: i64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = i64_parts(v, r)
+    fmt_plain(p.0, p.1, out_va, r, false)
+}
+pub fn crt_i64toa_s(v: i64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let p = i64_parts(v, r)
+    write_number(p.0, p.1, out_va, true, cap, r, false)
+}
+pub fn crt_i64tow(v: i64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = i64_parts(v, r)
+    fmt_plain(p.0, p.1, out_va, r, true)
+}
+pub fn crt_i64tow_s(v: i64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let p = i64_parts(v, r)
+    write_number(p.0, p.1, out_va, true, cap, r, true)
+}
+pub fn crt_ui64toa(v: u64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    fmt_plain(v, false, out_va, r, false)
+}
+pub fn crt_ui64toa_s(v: u64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_number(v, false, out_va, true, cap, r, false)
+}
+pub fn crt_ui64tow(v: u64, out_va: u64, r: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    fmt_plain(v, false, out_va, r, true)
+}
+pub fn crt_ui64tow_s(v: u64, out_va: u64, cap: u64, r: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_number(v, false, out_va, true, cap, r, true)
+}
+
+/// Internal UTF-16LE `wcstoul` helper on a slice of `u16` (used by IFEO query).
+pub fn parse_wcstoul_slice(units: [u16], base_in: i32) -> u32 {
+    if base_in != 0i32 && (base_in < 2i32 || base_in > 36i32) { return 0u32 }
+    let n = units.len()
+    let i: u64 = 0u64
+    let neg = false
+    while i < n {
+        let c = units[i]
+        if (c >= 9u16 && c <= 13u16) || c == 0x20u16 || c == 0xA0u16 {
+            i += 1u64
+        } else if c == 0x2Bu16 {
+            i += 1u64
+            break
+        } else if c == 0x2Du16 {
+            neg = true
+            i += 1u64
+            break
+        } else {
+            break
+        }
+    }
+    let base = base_in
+    if (base == 0i32 || base == 16i32) && i < n {
+        if crt_digit(units[i]) is .Some(d0) {
+            if d0 == 0u16 {
+                if i + 1u64 < n && (units[i + 1u64] == 0x58u16 || units[i + 1u64] == 0x78u16) {
+                    base = 16i32
+                    i += 2u64
+                } else if base == 0i32 {
+                    base = 8i32
+                }
+            }
+        }
+    }
+    if base == 0i32 { base = 10i32 }
+    let base64 = base.cast_unsigned().to_u64()
+    let val: u64 = 0u64
+    while i < n {
+        let .Some(d) = crt_digit(units[i]) else { break }
+        if d.to_i32() >= base { break }
+        let next = saturating_add64(saturating_mul64(val, base64), d.to_u64())
+        val = if next > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { next }
+        i += 1u64
+    }
+    if neg { wrapping_neg_u32(low_u32(val)) } else { low_u32(val) }
+}
+
+// ---------------------------------------------------------------------------
+// 11 IEEE-754 f64 math exports (matching win32-crt/math.blood + ucrt errno)
+// ---------------------------------------------------------------------------
+
+priv fn qnan(x: f64) -> f64 { std.f64.from_bits(x.to_bits() | F64_QNAN_BIT) }
+
+pub fn math_atan(x: f64) -> f64 { std.f64.atan(x) }
+pub fn math_atan2(y: f64, x: f64) -> f64 { std.f64.atan2(y, x) }
+pub fn math_ceil(x: f64) -> f64 { std.f64.ceil(x) }
+pub fn math_fabs(x: f64) -> f64 { std.f64.abs(x) }
+pub fn math_floor(x: f64) -> f64 { std.f64.floor(x) }
+
+pub fn math_sqrt(x: f64) -> f64 needs { NtdllDHost } {
+    if std.f64.is_nan(x) { return qnan(x) }
+    if x == 0.0 { return x }
+    if x < 0.0 {
+        NtdllDHost.set_ucrt_errno(EDOM)
+        return std.f64.NAN
+    }
+    std.f64.sqrt(x)
+}
+
+pub fn math_sin(x: f64) -> f64 needs { NtdllDHost } {
+    if std.f64.is_nan(x) { return qnan(x) }
+    if std.f64.is_infinite(x) {
+        NtdllDHost.set_ucrt_errno(EDOM)
+        return std.f64.NAN
+    }
+    std.f64.sin(x)
+}
+
+pub fn math_cos(x: f64) -> f64 needs { NtdllDHost } {
+    if std.f64.is_nan(x) { return qnan(x) }
+    if std.f64.is_infinite(x) {
+        NtdllDHost.set_ucrt_errno(EDOM)
+        return std.f64.NAN
+    }
+    std.f64.cos(x)
+}
+
+pub fn math_tan(x: f64) -> f64 needs { NtdllDHost } {
+    if std.f64.is_nan(x) { return qnan(x) }
+    if std.f64.is_infinite(x) {
+        NtdllDHost.set_ucrt_errno(EDOM)
+        return std.f64.NAN
+    }
+    let r = std.f64.tan(x)
+    if std.f64.is_infinite(r) { NtdllDHost.set_ucrt_errno(ERANGE) }
+    r
+}
+
+pub fn math_log(x: f64) -> f64 needs { NtdllDHost } {
+    if std.f64.is_nan(x) { return qnan(x) }
+    if x == 0.0 {
+        NtdllDHost.set_ucrt_errno(ERANGE)
+        return std.f64.NEG_INFINITY
+    }
+    if x < 0.0 {
+        NtdllDHost.set_ucrt_errno(EDOM)
+        return std.f64.NAN
+    }
+    if x == std.f64.INFINITY { return std.f64.INFINITY }
+    std.f64.ln(x)
+}
+
+pub fn math_pow(x: f64, y: f64) -> f64 needs { NtdllDHost } {
+    let r = std.f64.pow(x, y)
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return r }
+    if std.f64.is_finite(x) && std.f64.is_finite(y) {
+        if x < 0.0 && std.f64.is_nan(r) {
+            NtdllDHost.set_ucrt_errno(EDOM)
+        } else if (x == 0.0 && y < 0.0 && std.f64.is_infinite(r))
+            || (x != 0.0 && (std.f64.is_infinite(r) || r == 0.0))
+        {
+            NtdllDHost.set_ucrt_errno(ERANGE)
+        }
+    }
+    r
+}

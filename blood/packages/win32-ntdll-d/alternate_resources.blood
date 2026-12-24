@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/alternate_resources.rs
+// (clean-room Win64 phnt/ntldr.h alternate resource module API).
+
+/// Alternate (MUI satellite) resource module tracking (3 exports).
+namespace win32_ntdll_d
+
+priv const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002u32
+priv const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020u32
+
+/// Return the mapped byte size of a tracked satellite resource base, if live.
+pub fn pin_alternate_resource(st: NtdllDState, base: u64) -> Option<u64> {
+    for i in 0u64..st.satellites.len() {
+        if st.satellites[i].base == base {
+            return .Some(st.satellites[i].size)
+        }
+    }
+    .None
+}
+
+/// Retire all alternate resource modules owned by `owner`, releasing host pins.
+pub fn release_alternate_resources(
+    mut st: NtdllDState,
+    owner: u64,
+) needs { NtdllDHost } {
+    let kept: Vec<SatelliteEntry> = Vec.with_capacity(st.satellites.len())
+    let old = std.mem.take(mut st.satellites)
+    for i in 0u64..old.len() {
+        if old[i].owner == owner {
+            if old[i].pin_id != 0u64 {
+                NtdllDHost.loader_release_pin(old[i].pin_id)
+            }
+        } else {
+            kept.push(SatelliteEntry {
+                owner: old[i].owner
+                language: old[i].language.clone()
+                base: old[i].base
+                size: old[i].size
+                pin_id: old[i].pin_id
+            })
+        }
+    }
+    st.satellites = move kept
+}
+
+priv fn publish_satellite(
+    address: u64,
+    size_va: u64,
+    base: u64,
+    length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if size_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(size_va, length)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(address, base)
+    STATUS_SUCCESS
+}
+
+pub fn ldr_load_alternate_resource_module(
+    mut st: NtdllDState,
+    module: u64,
+    address: u64,
+    size_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 || address == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if flags != 0u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if !guest_writable(address, 8u64) || (size_va != 0u64 && !guest_writable(size_va, 8u64)) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if !NtdllDHost.has_loader() {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(path) = NtdllDHost.loader_module_path(module) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if !NtdllDHost.loader_is_module_live(module) {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(alt) = NtdllDHost.loader_alternate_path(path) else {
+        return STATUS_MUI_FILE_NOT_FOUND
+    }
+    for i in 0u64..st.satellites.len() {
+        if st.satellites[i].owner == module && st.satellites[i].language == alt.language {
+            return publish_satellite(address, size_va, st.satellites[i].base, st.satellites[i].size)
+        }
+    }
+    let .Ok(src_img) = try open_resource_image(st, module) else {
+        return STATUS_MUI_INVALID_FILE
+    }
+    release_resource_image(src_img)
+    let load_flags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+    let .Some(handle) = NtdllDHost.loader_load_library_flags(alt.path, load_flags) else {
+        return STATUS_MUI_INVALID_FILE
+    }
+    let mapping_opt = NtdllDHost.loader_datafile_mapping(handle)
+    let matched = false
+    if mapping_opt is .Some(_) {
+        if (try open_resource_image(st, handle)) is .Ok(alt_img) {
+            release_resource_image(alt_img)
+            matched = NtdllDHost.loader_matching_satellite(module, handle, alt.language)
+        }
+    }
+    let _ = NtdllDHost.loader_free_library(handle)
+    let .Some(mapping) = mapping_opt else {
+        return STATUS_MUI_INVALID_FILE
+    }
+    if !matched {
+        if mapping.pin_id != 0u64 {
+            NtdllDHost.loader_release_pin(mapping.pin_id)
+        }
+        return STATUS_MUI_INVALID_FILE
+    }
+    if !NtdllDHost.loader_add_ref_module(module, false) {
+        if mapping.pin_id != 0u64 {
+            NtdllDHost.loader_release_pin(mapping.pin_id)
+        }
+        return STATUS_INVALID_HANDLE
+    }
+    let found = for i in 0u64..st.satellites.len() {
+        if st.satellites[i].owner == module && st.satellites[i].language == alt.language {
+            let _ = publish_satellite(address, size_va, st.satellites[i].base, st.satellites[i].size)
+            break true
+        }
+    } else {
+        false
+    }
+    if found {
+        if mapping.pin_id != 0u64 {
+            NtdllDHost.loader_release_pin(mapping.pin_id)
+        }
+    } else {
+        let base = mapping.base
+        let length = mapping.size
+        st.satellites.push(SatelliteEntry {
+            owner: module
+            language: alt.language.clone()
+            base
+            size: length
+            pin_id: mapping.pin_id
+        })
+        let _ = publish_satellite(address, size_va, base, length)
+    }
+    let _ = NtdllDHost.loader_free_library(module)
+    STATUS_SUCCESS
+}
+
+pub fn ldr_unload_alternate_resource_module(
+    mut st: NtdllDState,
+    module: u64,
+) -> u8 needs { NtdllDHost } {
+    if module == 0u64 { return 0u8 }
+    release_alternate_resources(mut st, module)
+    1u8
+}
+
+pub fn ldr_flush_alternate_resource_modules(
+    mut st: NtdllDState,
+) -> u8 needs { NtdllDHost } {
+    let old = std.mem.take(mut st.satellites)
+    for i in 0u64..old.len() {
+        if old[i].pin_id != 0u64 {
+            NtdllDHost.loader_release_pin(old[i].pin_id)
+        }
+    }
+    1u8
+}

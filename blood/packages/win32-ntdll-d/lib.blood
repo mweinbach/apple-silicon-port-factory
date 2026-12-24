@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and slice 0x1F submodules
+// (Wine 12.0-rc2 dlls/ntdll/ and include/winternl.h, Copyright 1993-2026
+// the Wine project authors).
+
+/// Core band constants, Win64 ABI argument/result structs, fail-closed
+/// `NtdllDHost` service and `NtdllDHost.Unavailable` layer, host DTOs, and
+/// owned `NtdllDState` lifetime (with idempotent `.destroy()`) for
+/// `win32_ntdll_d` (`ntdll.dll` part D, Wave W2 slot `0x1F`).
+namespace win32_ntdll_d
+
+pub const ABI_VERSION: u32 = 1u32
+pub const NTDLL_DLL: str = "ntdll.dll"
+
+/// Wave W2 slot `0x1F` synthetic `FnPtr` dispatch band (16 MiB).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1F00_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const BAND_END: u64 = 0xFFFF_4000_2000_0000u64
+
+/// Canonical distinct TSV export slots (`0..225`; `207 real` + `18 partial`).
+pub const EXPORT_COUNT: u64 = 225u64
+/// Paired `Zw*` alias count sharing the exact `FnPtr` VA of each `Nt[A-Z]*` slot.
+pub const ZW_ALIAS_COUNT: u64 = 66u64
+/// Total names inserted into `DllRegistry` (`225 + 66 = 291`).
+pub const TOTAL_REGISTERED_NAMES: u64 = 291u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+
+/// Exclusive upper bound of active default dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+/// Low 64 bits of Win64 `XMM0`..`XMM1` for the 11 CRT `f64` math exports.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.f64_0(x: Win64XmmArgs) -> f64 { std.f64.from_bits(x.xmm0) }
+pub fn Win64XmmArgs.f64_1(x: Win64XmmArgs) -> f64 { std.f64.from_bits(x.xmm1) }
+
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Host service DTOs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HandleStatus {
+    Ok { pub handle: u64, pub status: i32 }
+    Err(i32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandleErr {
+    Ok { pub handle: u64, pub last_error: u32 }
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum U64Status {
+    Ok(u64)
+    Err(i32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum U32Status {
+    Ok(u32)
+    Err(i32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum U32Err {
+    Ok(u32)
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum U16Err {
+    Ok(u16)
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SecGetRes {
+    pub error: u32
+    pub length: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoolErr {
+    Ok(bool)
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyncQueryRes {
+    /// Event/Semaphore/Mutant/Timer snapshot.
+    /// Event: (first=1 if auto-reset else 0, second=1 if signaled else 0, width=4).
+    /// Semaphore: (first=current, second=max, width=4).
+    /// Mutant: (first=1-depth, second=owned | (abandoned<<8), width=2).
+    /// Timer: uses `Timer`.
+    Pair { pub first: i32, pub second: i32, pub width: u32 }
+    Timer { pub remaining: i64, pub signaled: bool }
+    Err(i32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApcStageRes {
+    Ok { pub cb: u64, pub a: u64, pub b: u64, pub c: u64 }
+    Err(i32)
+}
+
+@derive(Eq, Show)
+pub struct AtomInfo {
+    pub name: Vec<u16>
+    pub refs: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModuleImageInfo {
+    pub size: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DatafileMapping {
+    pub base: u64
+    pub size: u64
+    pub pin_id: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoadedModuleEntry {
+    pub base: u64
+    pub ldr_entry_va: u64
+    pub load_count: u16
+}
+
+@derive(Eq, Show)
+pub struct LoadedModuleInfo {
+    pub base: u64
+    pub size: u32
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct AlternatePath {
+    pub language: str
+    pub path: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct RuntimeFunctionHit {
+    pub image_base: u64
+    pub begin_rva: u32
+    pub end_rva: u32
+    pub unwind_rva: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegCreateRes {
+    Ok { pub handle: u64, pub disposition: u32 }
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub struct RegKeyInfo {
+    pub path: str
+    pub class_name: str
+    pub modified: u64
+    pub subkeys: u32
+    pub max_name: u32
+    pub max_class: u32
+    pub values: u32
+    pub max_value_name: u32
+    pub max_value_data: u32
+}
+
+@derive(Eq, Show)
+pub enum RegKeyInfoRes {
+    Ok(RegKeyInfo)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum RegValueRes {
+    Ok { pub ty: u32, pub data: Vec<u8> }
+    Err(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccessCheckRes {
+    Ok { pub granted: u32, pub allowed: bool, pub deny_error: u32 }
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub struct PeFileProbe {
+    pub file_size: u64
+    pub dos: Vec<u8>
+    pub nt_hdr: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum PeFileProbeRes {
+    Ok(PeFileProbe)
+    Err(i32)
+}
+
+@derive(Eq, Show)
+pub struct ChildSpawnReq {
+    pub exe_win: str
+    pub cmdline: str
+    pub cwd_win: str
+    pub has_env: bool
+    pub env_keys: Vec<str>
+    pub env_vals: Vec<str>
+    pub inherit_handles: bool
+    pub breakaway_from_job: bool
+    pub initial_suspend_count: u32
+    pub use_std_handles: bool
+    pub h_stdin: u64
+    pub h_stdout: u64
+    pub h_stderr: u64
+    pub has_handle_list: bool
+    pub handle_list: Vec<u64>
+    pub process_handle_flags: u32
+    pub thread_handle_flags: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChildSpawnRes {
+    Ok { pub process_handle: u64, pub thread_handle: u64, pub pid: u32, pub tid: u32 }
+    Err(i32)
+}
+
+pub const FILE_KIND_DISK: u32 = 0u32
+pub const FILE_KIND_DIR: u32 = 1u32
+pub const FILE_KIND_DEVICE: u32 = 2u32
+pub const FILE_KIND_PIPE: u32 = 3u32
+pub const FILE_KIND_OTHER: u32 = 4u32
+
+@derive(Eq, Show)
+pub struct FileHandleInfo {
+    pub kind: u32
+    pub access: u32
+    pub flags: u32
+    pub win_path: str
+    pub has_host_path: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct DevIno {
+    pub dev: u64
+    pub ino: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum PipeOpRes {
+    Done(u64)
+    MoreData(u64)
+    Pending
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum PipePeekRes {
+    Ok { pub data: Vec<u8>, pub avail: u32, pub left: u32 }
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum WideErr {
+    Ok(Vec<u16>)
+    Err(u32)
+}
+
+@derive(Eq, Show)
+pub enum BytesErr {
+    Ok { pub data: Vec<u8>, pub last_error: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Host service & fail-closed default layer
+// ---------------------------------------------------------------------------
+
+pub const SYNC_KIND_EVENT: u32 = 0u32
+pub const SYNC_KIND_MUTANT: u32 = 1u32
+pub const SYNC_KIND_SEMAPHORE: u32 = 2u32
+pub const SYNC_KIND_TIMER: u32 = 3u32
+
+pub const PIPE_ATTR_CLIENT_PID: u32 = 0u32
+pub const PIPE_ATTR_SERVER_PID: u32 = 1u32
+pub const PIPE_ATTR_CLIENT_SID: u32 = 2u32
+pub const PIPE_ATTR_SERVER_SID: u32 = 3u32
+
+/// Host service connecting `win32_ntdll_d` to `port-runner` kernel objects,
+/// loader, registry, tokens, threads, pipes, and VFS. Defaults to the
+/// fail-closed `NtdllDHost.Unavailable` layer.
+pub service NtdllDHost default NtdllDHost.Unavailable {
+    // Memory, thread, clock, heap, callbacks, NLS, CRT formatting
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_safe_readable(addr: u64, len: u64) -> bool
+    fn is_private_rw(addr: u64, len: u64) -> bool
+    fn is_unregistered_host_text(addr: u64) -> bool
+    fn has_guest_dispatcher() -> bool
+    fn current_thread_id() -> u32
+    fn thread_id_from_handle(h: u64) -> u32
+    fn now_filetime() -> u64
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn set_ucrt_errno(code: i32)
+    fn call_guest3(fn_va: u64, a0: u64, a1: u64, a2: u64) -> Option<u64>
+    fn upcase_unit(unit: u16) -> u16
+    fn vsnwprintf_s(dst_va: u64, room: u64, max_count: u64, fmt_w: [u16], slots: [u64]) -> Option<i32>
+
+    // Generic kernel handles & sync
+    fn handle_exists(h: u64) -> bool
+    fn handle_type_name(h: u64) -> Option<str>
+    fn handle_close(h: u64) -> bool
+    fn handle_set_flags(h: u64, mask: u32, flags: u32) -> bool
+    fn check_base_dir_root(h: u64, create: bool) -> i32
+    fn handle_event_access(h: u64, access: u32) -> u32
+    fn handle_is_event(h: u64) -> bool
+    fn handle_reset_event(h: u64) -> bool
+    fn handle_set_event(h: u64, prev_va: u64) -> i32
+    fn handle_query_sync(h: u64, kind: u32) -> SyncQueryRes
+    fn handle_open_sync(kind: u32, access: u32, name: str, obj_flags: u32) -> HandleStatus
+    fn handle_query_io_completion_depth(h: u64) -> U32Status
+    fn event_create_temp_auto() -> Option<u64>
+    fn event_wait_infinite(h: u64) -> i32
+
+    // Alerts & user APCs
+    fn alert_validate_tid(tid: u32) -> i32
+    fn alert_signal_tids(tids: [u32]) -> i32
+    fn alert_wait_by_tid(has_timeout: bool, timeout_ns: u64) -> i32
+    fn thread_validate_live(h: u64) -> i32
+    fn thread_queue_native_apc(h: u64, has_cb: bool, cb: u64, a: u64, b: u64, c: u64) -> i32
+    fn thread_resume(h: u64, prev_va: u64) -> i32
+    fn thread_take_alert_delivery() -> bool
+    fn reserve_stage_apc(reserve: u64, kind: u32, cb: u64, a: u64, b: u64, c: u64) -> ApcStageRes
+    fn signal_and_wait_single(signal: u64, wait: u64, alertable: bool, has_timeout: bool, timeout_ns: u64) -> i32
+
+    // Keyed events
+    fn keyed_event_acquire(access: u32, has_name: bool, name: str, obj_flags: u32, create: bool) -> HandleStatus
+    fn keyed_event_pair(h: u64, key: u64, release: bool, has_timeout: bool, timeout_ns: u64) -> i32
+
+    // Global atoms
+    fn global_atom_lookup(units: [u16], add: bool) -> U16Err
+    fn global_atom_delete(atom: u16) -> u16
+    fn global_atom_info(atom: u16) -> Option<AtomInfo>
+
+    // Loader, alternate resources, locale, unwind table
+    fn has_loader() -> bool
+    fn loader_is_module_live(base: u64) -> bool
+    fn loader_disable_thread_calls(base: u64) -> bool
+    fn loader_module_path(base: u64) -> Option<str>
+    fn loader_main_module_handle() -> Option<u64>
+    fn loader_module_image_info(base: u64) -> Option<ModuleImageInfo>
+    fn loader_module_from_address(addr: u64) -> Option<u64>
+    fn loader_datafile_mapping(h: u64) -> Option<DatafileMapping>
+    fn loader_loaded_module_entries() -> Vec<LoadedModuleEntry>
+    fn loader_loaded_modules() -> Vec<LoadedModuleInfo>
+    fn loader_load_dll_ascii(name: [u8]) -> HandleStatus
+    fn loader_unload_dll(h: u64) -> i32
+    fn loader_get_proc_address(h: u64, by_name: bool, name: [u8], ordinal: u32) -> U64Status
+    fn loader_load_library_flags(path: str, flags: u32) -> Option<u64>
+    fn loader_free_library(h: u64) -> bool
+    fn loader_add_ref_module(base: u64, pin: bool) -> bool
+    fn loader_alternate_path(path: str) -> Option<AlternatePath>
+    fn loader_matching_satellite(src_base: u64, alt_handle: u64, lang: str) -> bool
+    fn loader_release_pin(pin_id: u64)
+    fn resource_language_order(lcid: u32) -> Option<Vec<u16>>
+    fn lookup_function_entry_no_callbacks(pc: u64) -> Option<RuntimeFunctionHit>
+
+    // Legacy threadpool
+    fn tp_queue_work_item(cb: u64, ctx: u64, flags: u32) -> u32
+    fn tp_create_timer_queue() -> u64
+    fn tp_create_timer(out_va: u64, queue: u64, cb: u64, ctx: u64, due: u32, period: u32, flags: u32) -> u32
+    fn tp_change_timer(queue: u64, timer: u64, due: u32, period: u32) -> u32
+    fn tp_delete_timer(queue: u64, timer: u64, completion: u64) -> u32
+    fn tp_delete_timer_queue_ex(queue: u64, completion: u64) -> u32
+    fn tp_register_wait(out_va: u64, obj: u64, cb: u64, ctx: u64, timeout: u32, flags: u32) -> u32
+    fn tp_unregister_wait_ex(h: u64, completion: u64) -> u32
+
+    // Sections & VM
+    fn vm_check_process_handle(h: u64) -> i32
+    fn vm_registered_mapped_view_base(addr: u64) -> Option<u64>
+    fn section_file_disk_len(file_h: u64) -> U64Status
+    fn section_create_mapping(file_h: u64, prot_flags: u32, size: u64, has_name: bool, name: str, access: u32, handle_flags: u32) -> HandleErr
+    fn section_mapping_total_size(sec_h: u64) -> Option<u64>
+    fn section_map_view3(sec_h: u64, proc_h: u64, base: u64, offset: u64, bytes: u64, alloc_type: u32, protect: u32, params_va: u64, count: u32) -> HandleErr
+    fn section_unmap_view_ex(base: u64, flags: u32) -> bool
+
+    // Registry & KTM
+    fn reg_token_user_sid() -> Option<Vec<u8>>
+    fn reg_native_open(root: u64, sub: str, access: u32, inherit: bool) -> HandleErr
+    fn reg_native_create(root: u64, sub: str, access: u32, inherit: bool, has_create: bool, class_name: str, is_volatile: bool) -> RegCreateRes
+    fn reg_native_access(key: u64, rights: u32) -> u32
+    fn reg_key_info(key: u64, has_index: bool, index: u32, required: u32) -> RegKeyInfoRes
+    fn reg_value_info(key: u64, name: str) -> RegValueRes
+    fn reg_set_value(key: u64, name: str, ty: u32, data: [u8]) -> u32
+    fn reg_delete_value(key: u64, name: str) -> u32
+    fn reg_delete_self(key: u64) -> u32
+    fn reg_rename_key(key: u64, new_name: str) -> u32
+    fn reg_set_write_time(key: u64, ticks: u64) -> u32
+    fn reg_native_watch(key: u64, has_other: bool, other_h: u64, other_borrowed: bool, subtree: bool, filter: u32, event_h: u64, sync: bool) -> u32
+    fn ktm_rollback_transaction(tx_h: u64, wait: bool) -> i32
+
+    // Tokens & security
+    fn token_open_process(proc_h: u64, access: u32) -> HandleErr
+    fn token_open_thread(thread_h: u64, access: u32, open_as_self: bool) -> HandleErr
+    fn token_get_info(tok: u64, class: u32, out_va: u64, size: u32, ret_va: u64) -> u32
+    fn token_set_info(tok: u64, class: u32, data_va: u64, size: u32) -> u32
+    fn token_adjust_privileges(tok: u64, disable_all: bool, new_state_va: u64, size: u32, prev_va: u64, ret_va: u64) -> u32
+    fn token_adjust_groups(tok: u64, reset: bool, new_state_va: u64, size: u32, prev_va: u64, ret_va: u64) -> u32
+    fn token_create_restricted(tok: u64, flags: u32, disabled: u32, groups_va: u64, deleted: u32, privs_va: u64, restricted: u32, limits_va: u64) -> HandleErr
+    fn token_impersonate_anonymous(thread_h: u64) -> u32
+    fn token_impersonate_self(level: u32) -> u32
+    fn token_prepare_duplicate(tok: u64, access: u32, has_level: bool, level: u32, effective_only: bool, token_type: u32) -> HandleErr
+    fn token_compare(first: u64, second: u64) -> BoolErr
+    fn token_privilege_check(tok: u64, privilege: u32) -> BoolErr
+    fn sec_valid_descriptor(sd_va: u64) -> bool
+    fn sec_read_validate(sd_va: u64, info: u32) -> u32
+    fn sec_user_object_access(info: u32, write: bool) -> u32
+    fn sec_reg_get_key_security(h: u64, info: u32, sd_va: u64, cap: u32) -> SecGetRes
+    fn sec_reg_set_key_security(h: u64, info: u32, sd_va: u64) -> u32
+    fn sec_get_kernel_object_security(h: u64, info: u32, sd_va: u64, cap: u32) -> SecGetRes
+    fn sec_set_kernel_object_security(h: u64, info: u32, sd_va: u64) -> u32
+    fn sec_access_check_by_type(sd_va: u64, principal_va: u64, tok: u64, desired: u32, objects_va: u64, count: u32, mapping_va: u64) -> AccessCheckRes
+
+    // User process & VFS probe
+    fn proc_child_pid(h: u64) -> Option<u32>
+    fn proc_suspend_child(h: u64) -> i32
+    fn proc_resume_child(h: u64) -> i32
+    fn proc_resume_current_threads() -> i32
+    fn proc_snapshot_live_child_pids() -> Vec<u32>
+    fn proc_open_current_handle(handle_flags: u32) -> u64
+    fn proc_open_child_handle(pid: u32, handle_flags: u32) -> u64
+    fn proc_terminate(h: u64, code: u32) -> bool
+    fn proc_nt_device_to_win32(nt: str) -> Option<str>
+    fn proc_path_absolute(p: str) -> str
+    fn proc_path_cwd() -> str
+    fn proc_host_dir_status(win_path: str) -> u32 // 0=ok dir, 1=not found, 2=not a dir
+    fn proc_read_pe_headers(win_path: str) -> PeFileProbeRes
+    fn proc_spawn_native_child(req: ChildSpawnReq) -> ChildSpawnRes
+
+    // Named pipes, mailslots & FSCTL
+    fn file_info(h: u64) -> Option<FileHandleInfo>
+    fn file_stat_dev_ino(h: u64) -> Option<DevIno>
+    fn file_complete_native_io(file_h: u64, event_h: u64, iosb_va: u64, apc_ctx: u64, status: u32, info: u64, sync: bool)
+    fn pipe_create_w(win_path: str, open_mode: u32, pipe_mode: u32, max_inst: u32, out_quota: u32, in_quota: u32, timeout_ms: u32, inherit: bool) -> HandleErr
+    fn mailslot_create_w(win_path: str, max_msg: u32, timeout_ms: u32, inherit: bool) -> HandleErr
+    fn pipe_get_info_flags(h: u64) -> U32Err
+    fn pipe_get_handle_state(h: u64) -> U32Err
+    fn pipe_connect(h: u64, overlapped: bool, event_h: u64, iosb_va: u64, apc_ctx: u64) -> PipeOpRes
+    fn pipe_disconnect(h: u64) -> u32
+    fn pipe_peek(h: u64, cap: u32) -> PipePeekRes
+    fn pipe_transact(h: u64, overlapped: bool, event_h: u64, iosb_va: u64, apc_ctx: u64, in_va: u64, in_len: u32, out_va: u64, out_len: u32) -> PipeOpRes
+    fn pipe_get_u32_attr(h: u64, attr_kind: u32) -> U32Err
+    fn pipe_get_client_computer_name(h: u64) -> WideErr
+    fn pipe_wait_w(win_path: str, timeout_ms: u32) -> u32
+    fn file_device_io_control(h: u64, code: u32, in_bytes: [u8], out_len: u32) -> BytesErr
+}
+
+/// Fail-closed default layer when no host is wired.
+pub layer NtdllDHost.Unavailable: NtdllDHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_safe_readable(addr: u64, len: u64) -> bool { is_valid_guest_span(addr, len) }
+    fn is_private_rw(_addr: u64, _len: u64) -> bool { false }
+    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn current_thread_id() -> u32 { 0u32 }
+    fn thread_id_from_handle(_h: u64) -> u32 { 0u32 }
+    fn now_filetime() -> u64 { 0u64 }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn set_ucrt_errno(_code: i32) {}
+    fn call_guest3(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64) -> Option<u64> { .None }
+    fn upcase_unit(unit: u16) -> u16 { wupper(unit) }
+    fn vsnwprintf_s(_dst_va: u64, _room: u64, _max_count: u64, _fmt_w: [u16], _slots: [u64]) -> Option<i32> { .None }
+
+    fn handle_exists(_h: u64) -> bool { false }
+    fn handle_type_name(_h: u64) -> Option<str> { .None }
+    fn handle_close(_h: u64) -> bool { false }
+    fn handle_set_flags(_h: u64, _mask: u32, _flags: u32) -> bool { false }
+    fn check_base_dir_root(_h: u64, _create: bool) -> i32 { STATUS_NOT_SUPPORTED }
+    fn handle_event_access(_h: u64, _access: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn handle_is_event(_h: u64) -> bool { false }
+    fn handle_reset_event(_h: u64) -> bool { false }
+    fn handle_set_event(_h: u64, _prev_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn handle_query_sync(_h: u64, _kind: u32) -> SyncQueryRes { .Err(STATUS_NOT_SUPPORTED) }
+    fn handle_open_sync(_kind: u32, _access: u32, _name: str, _obj_flags: u32) -> HandleStatus { .Err(STATUS_NOT_SUPPORTED) }
+    fn handle_query_io_completion_depth(_h: u64) -> U32Status { .Err(STATUS_NOT_SUPPORTED) }
+    fn event_create_temp_auto() -> Option<u64> { .None }
+    fn event_wait_infinite(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn alert_validate_tid(_tid: u32) -> i32 { STATUS_NOT_SUPPORTED }
+    fn alert_signal_tids(_tids: [u32]) -> i32 { STATUS_NOT_SUPPORTED }
+    fn alert_wait_by_tid(_has_timeout: bool, _timeout_ns: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn thread_validate_live(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn thread_queue_native_apc(_h: u64, _has_cb: bool, _cb: u64, _a: u64, _b: u64, _c: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn thread_resume(_h: u64, _prev_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn thread_take_alert_delivery() -> bool { false }
+    fn reserve_stage_apc(_reserve: u64, _kind: u32, _cb: u64, _a: u64, _b: u64, _c: u64) -> ApcStageRes { .Err(STATUS_NOT_SUPPORTED) }
+    fn signal_and_wait_single(_signal: u64, _wait: u64, _alertable: bool, _has_timeout: bool, _timeout_ns: u64) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn keyed_event_acquire(_access: u32, _has_name: bool, _name: str, _obj_flags: u32, _create: bool) -> HandleStatus { .Err(STATUS_NOT_SUPPORTED) }
+    fn keyed_event_pair(_h: u64, _key: u64, _release: bool, _has_timeout: bool, _timeout_ns: u64) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn global_atom_lookup(_units: [u16], _add: bool) -> U16Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn global_atom_delete(atom: u16) -> u16 { atom }
+    fn global_atom_info(_atom: u16) -> Option<AtomInfo> { .None }
+
+    fn has_loader() -> bool { false }
+    fn loader_is_module_live(_base: u64) -> bool { false }
+    fn loader_disable_thread_calls(_base: u64) -> bool { false }
+    fn loader_module_path(_base: u64) -> Option<str> { .None }
+    fn loader_main_module_handle() -> Option<u64> { .None }
+    fn loader_module_image_info(_base: u64) -> Option<ModuleImageInfo> { .None }
+    fn loader_module_from_address(_addr: u64) -> Option<u64> { .None }
+    fn loader_datafile_mapping(_h: u64) -> Option<DatafileMapping> { .None }
+    fn loader_loaded_module_entries() -> Vec<LoadedModuleEntry> { [] }
+    fn loader_loaded_modules() -> Vec<LoadedModuleInfo> { [] }
+    fn loader_load_dll_ascii(_name: [u8]) -> HandleStatus { .Err(STATUS_NOT_SUPPORTED) }
+    fn loader_unload_dll(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn loader_get_proc_address(_h: u64, _by_name: bool, _name: [u8], _ordinal: u32) -> U64Status { .Err(STATUS_NOT_SUPPORTED) }
+    fn loader_load_library_flags(_path: str, _flags: u32) -> Option<u64> { .None }
+    fn loader_free_library(_h: u64) -> bool { false }
+    fn loader_add_ref_module(_base: u64, _pin: bool) -> bool { false }
+    fn loader_alternate_path(_path: str) -> Option<AlternatePath> { .None }
+    fn loader_matching_satellite(_src_base: u64, _alt_handle: u64, _lang: str) -> bool { false }
+    fn loader_release_pin(_pin_id: u64) {}
+    fn resource_language_order(_lcid: u32) -> Option<Vec<u16>> { .None }
+    fn lookup_function_entry_no_callbacks(_pc: u64) -> Option<RuntimeFunctionHit> { .None }
+
+    fn tp_queue_work_item(_cb: u64, _ctx: u64, _flags: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn tp_create_timer_queue() -> u64 { 0u64 }
+    fn tp_create_timer(_out_va: u64, _queue: u64, _cb: u64, _ctx: u64, _due: u32, _period: u32, _flags: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn tp_change_timer(_queue: u64, _timer: u64, _due: u32, _period: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn tp_delete_timer(_queue: u64, _timer: u64, _completion: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn tp_delete_timer_queue_ex(_queue: u64, _completion: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn tp_register_wait(_out_va: u64, _obj: u64, _cb: u64, _ctx: u64, _timeout: u32, _flags: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn tp_unregister_wait_ex(_h: u64, _completion: u64) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn vm_check_process_handle(h: u64) -> i32 {
+        if h == CURRENT_PROCESS_HANDLE { STATUS_SUCCESS } else { STATUS_NOT_SUPPORTED }
+    }
+    fn vm_registered_mapped_view_base(_addr: u64) -> Option<u64> { .None }
+    fn section_file_disk_len(_file_h: u64) -> U64Status { .Err(STATUS_NOT_SUPPORTED) }
+    fn section_create_mapping(_file_h: u64, _prot_flags: u32, _size: u64, _has_name: bool, _name: str, _access: u32, _handle_flags: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn section_mapping_total_size(_sec_h: u64) -> Option<u64> { .None }
+    fn section_map_view3(_sec_h: u64, _proc_h: u64, _base: u64, _offset: u64, _bytes: u64, _alloc_type: u32, _protect: u32, _params_va: u64, _count: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn section_unmap_view_ex(_base: u64, _flags: u32) -> bool { false }
+
+    fn reg_token_user_sid() -> Option<Vec<u8>> { .None }
+    fn reg_native_open(_root: u64, _sub: str, _access: u32, _inherit: bool) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_native_create(_root: u64, _sub: str, _access: u32, _inherit: bool, _has_create: bool, _class_name: str, _is_volatile: bool) -> RegCreateRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_native_access(_key: u64, _rights: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_key_info(_key: u64, _has_index: bool, _index: u32, _required: u32) -> RegKeyInfoRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_value_info(_key: u64, _name: str) -> RegValueRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_set_value(_key: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value(_key: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_self(_key: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_rename_key(_key: u64, _new_name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_set_write_time(_key: u64, _ticks: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_native_watch(_key: u64, _has_other: bool, _other_h: u64, _other_borrowed: bool, _subtree: bool, _filter: u32, _event_h: u64, _sync: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn ktm_rollback_transaction(_tx_h: u64, _wait: bool) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn token_open_process(_proc_h: u64, _access: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_open_thread(_thread_h: u64, _access: u32, _open_as_self: bool) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_get_info(_tok: u64, _class: u32, _out_va: u64, _size: u32, _ret_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn token_set_info(_tok: u64, _class: u32, _data_va: u64, _size: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn token_adjust_privileges(_tok: u64, _disable_all: bool, _new_state_va: u64, _size: u32, _prev_va: u64, _ret_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn token_adjust_groups(_tok: u64, _reset: bool, _new_state_va: u64, _size: u32, _prev_va: u64, _ret_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn token_create_restricted(_tok: u64, _flags: u32, _disabled: u32, _groups_va: u64, _deleted: u32, _privs_va: u64, _restricted: u32, _limits_va: u64) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_impersonate_anonymous(_thread_h: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn token_impersonate_self(_level: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn token_prepare_duplicate(_tok: u64, _access: u32, _has_level: bool, _level: u32, _effective_only: bool, _token_type: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_compare(_first: u64, _second: u64) -> BoolErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_privilege_check(_tok: u64, _privilege: u32) -> BoolErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn sec_valid_descriptor(_sd_va: u64) -> bool { false }
+    fn sec_read_validate(_sd_va: u64, _info: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn sec_user_object_access(_info: u32, _write: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn sec_reg_get_key_security(_h: u64, _info: u32, _sd_va: u64, cap: u32) -> SecGetRes { SecGetRes { error: ERROR_NOT_SUPPORTED, length: cap } }
+    fn sec_reg_set_key_security(_h: u64, _info: u32, _sd_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn sec_get_kernel_object_security(_h: u64, _info: u32, _sd_va: u64, cap: u32) -> SecGetRes { SecGetRes { error: ERROR_NOT_SUPPORTED, length: cap } }
+    fn sec_set_kernel_object_security(_h: u64, _info: u32, _sd_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn sec_access_check_by_type(_sd_va: u64, _principal_va: u64, _tok: u64, _desired: u32, _objects_va: u64, _count: u32, _mapping_va: u64) -> AccessCheckRes { .Err(ERROR_NOT_SUPPORTED) }
+
+    fn proc_child_pid(_h: u64) -> Option<u32> { .None }
+    fn proc_suspend_child(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn proc_resume_child(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn proc_resume_current_threads() -> i32 { STATUS_NOT_SUPPORTED }
+    fn proc_snapshot_live_child_pids() -> Vec<u32> { [] }
+    fn proc_open_current_handle(_handle_flags: u32) -> u64 { 0u64 }
+    fn proc_open_child_handle(_pid: u32, _handle_flags: u32) -> u64 { 0u64 }
+    fn proc_terminate(_h: u64, _code: u32) -> bool { false }
+    fn proc_nt_device_to_win32(_nt: str) -> Option<str> { .None }
+    fn proc_path_absolute(p: str) -> str { p.clone() }
+    fn proc_path_cwd() -> str { "C:\\" }
+    fn proc_host_dir_status(_win_path: str) -> u32 { 1u32 }
+    fn proc_read_pe_headers(_win_path: str) -> PeFileProbeRes { .Err(STATUS_NOT_SUPPORTED) }
+    fn proc_spawn_native_child(_req: ChildSpawnReq) -> ChildSpawnRes { .Err(STATUS_NOT_SUPPORTED) }
+
+    fn file_info(_h: u64) -> Option<FileHandleInfo> { .None }
+    fn file_stat_dev_ino(_h: u64) -> Option<DevIno> { .None }
+    fn file_complete_native_io(_file_h: u64, _event_h: u64, _iosb_va: u64, _apc_ctx: u64, _status: u32, _info: u64, _sync: bool) {}
+    fn pipe_create_w(_win_path: str, _open_mode: u32, _pipe_mode: u32, _max_inst: u32, _out_quota: u32, _in_quota: u32, _timeout_ms: u32, _inherit: bool) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn mailslot_create_w(_win_path: str, _max_msg: u32, _timeout_ms: u32, _inherit: bool) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_info_flags(_h: u64) -> U32Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_handle_state(_h: u64) -> U32Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_connect(_h: u64, _overlapped: bool, _event_h: u64, _iosb_va: u64, _apc_ctx: u64) -> PipeOpRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_disconnect(_h: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pipe_peek(_h: u64, _cap: u32) -> PipePeekRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_transact(_h: u64, _overlapped: bool, _event_h: u64, _iosb_va: u64, _apc_ctx: u64, _in_va: u64, _in_len: u32, _out_va: u64, _out_len: u32) -> PipeOpRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_u32_attr(_h: u64, _attr_kind: u32) -> U32Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_client_computer_name(_h: u64) -> WideErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_wait_w(_win_path: str, _timeout_ms: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn file_device_io_control(_h: u64, _code: u32, _in_bytes: [u8], _out_len: u32) -> BytesErr {
+        BytesErr.Ok { data: [], last_error: ERROR_NOT_SUPPORTED }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned process-local state (zero new TLS or global slots)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SatelliteEntry {
+    pub owner: u64
+    pub language: str
+    pub base: u64
+    pub size: u64
+    pub pin_id: u64
+}
+
+/// Owned, global-free `ntdll.dll` part D runtime state for one guest process.
+/// Call `.destroy()` (idempotent) or `.destroy_with_host()` on teardown.
+pub struct NtdllDState {
+    pub destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_allocs: Set<u64>
+    pub errno_cells: Map<u32, u64>
+    pub satellites: Vec<SatelliteEntry>
+    pub handle_grants: Map<u64, u32>
+}
+
+pub fn NtdllDState.new() -> NtdllDState {
+    NtdllDState {
+        destroyed: false
+        heap: .None
+        local_allocs: Set.new()
+        errno_cells: Map.new()
+        satellites: []
+        handle_grants: Map.new()
+    }
+}
+
+pub fn NtdllDState.is_destroyed(st: NtdllDState) -> bool {
+    st.destroyed
+}
+
+pub fn NtdllDState.alloc_local(
+    mut st: NtdllDState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x0000_0008u32 } else { 0u32 }
+    if st.heap is .None {
+        let init_sz = if need + 4096u64 > INITIAL_HEAP_BYTES { need + 4096u64 } else { INITIAL_HEAP_BYTES }
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, init_sz, 0u64) else { return 0u64 }
+        st.heap = .Some(move h)
+    }
+    let ptr: u64 = 0u64
+    if std.mem.take(mut st.heap) is .Some(h0) {
+        let h = move h0
+        ptr = (try h.alloc(flags, need)).ok() ?? 0u64
+        st.heap = .Some(move h)
+    }
+    if ptr != 0u64 {
+        let _ = st.local_allocs.insert(ptr)
+    }
+    ptr
+}
+
+pub fn NtdllDState.try_free_alloc(
+    mut st: NtdllDState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || !st.local_allocs.remove(ptr) { return false }
+    let freed = false
+    if std.mem.take(mut st.heap) is .Some(h0) {
+        let h = move h0
+        freed = (try h.free(ptr)).is_ok()
+        st.heap = .Some(move h)
+    }
+    freed
+}
+
+/// Allocate from `NtdllDHost.heap_alloc`, falling back to the owned `GuestHeap`
+/// when the host heap is unwired (returns `0`).
+pub fn NtdllDState.alloc_process_or_local(
+    mut st: NtdllDState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let p = NtdllDHost.heap_alloc(bytes, zero)
+    if p != 0u64 { return p }
+    st.alloc_local(bytes, zero)
+}
+
+pub fn NtdllDState.free_process_or_local(
+    mut st: NtdllDState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if ptr == 0u64 { return }
+    if st.try_free_alloc(ptr) { return }
+    let _ = NtdllDHost.heap_free(ptr)
+}
+
+/// Idempotently destroy `st`, releasing pinned alternate resource modules via
+/// `NtdllDHost` and unmapping the owned `GuestHeap`.
+pub fn NtdllDState.destroy_with_host(
+    mut st: NtdllDState,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if st.destroyed { return }
+    let sats = std.mem.take(mut st.satellites)
+    for i in 0u64..sats.len() {
+        let pin = sats[i].pin_id
+        if pin != 0u64 {
+            NtdllDHost.loader_release_pin(pin)
+        }
+    }
+    st.errno_cells = Map.new()
+    st.handle_grants = Map.new()
+    st.local_allocs = Set.new()
+    if std.mem.take(mut st.heap) is .Some(h0) {
+        let h = move h0
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `NtdllDHost.Unavailable`.
+pub fn NtdllDState.destroy(mut st: NtdllDState) needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllDHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}

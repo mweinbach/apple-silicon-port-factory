@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/user_process.rs and parameters.rs
+// (Wine 12.0-rc2 include/{winternl,winnt}.h, dlls/ntdll/{env,process,
+// unix/process}.c, server/{process,thread,handle}.c, and dlls/ntdll/tests/
+// {thread,om,exception}.c, Copyright 1996-1998 Marcus Meissner,
+// 1996, 1998, 2002 Alexandre Julliard, 2003 Eric Pouech and Wine contributors).
+
+/// Native guest user-process creation, enumeration, suspend/resume, and
+/// per-handle access grant helpers stored in `NtdllDState` (5 exports).
+namespace win32_ntdll_d
+
+priv const STD_RIGHTS_RWX: u32 = 0x0002_0000u32
+priv const UP_SYNCHRONIZE: u32 = 0x0010_0000u32
+priv const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000u32
+priv const MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+priv const UP_GENERIC_ALL: u32 = 0x1000_0000u32
+priv const UP_GENERIC_EXECUTE: u32 = 0x2000_0000u32
+priv const UP_GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const UP_GENERIC_READ: u32 = 0x8000_0000u32
+
+priv const PROCESS_TERMINATE: u32 = 0x0001u32
+priv const PROCESS_CREATE_THREAD: u32 = 0x0002u32
+priv const PROCESS_VM_OPERATION: u32 = 0x0008u32
+priv const PROCESS_VM_READ: u32 = 0x0010u32
+priv const PROCESS_VM_WRITE: u32 = 0x0020u32
+priv const PROCESS_DUP_HANDLE: u32 = 0x0040u32
+priv const PROCESS_CREATE_PROCESS: u32 = 0x0080u32
+priv const PROCESS_SET_QUOTA: u32 = 0x0100u32
+priv const PROCESS_SET_INFORMATION: u32 = 0x0200u32
+priv const PROCESS_QUERY_INFORMATION: u32 = 0x0400u32
+priv const PROCESS_SUSPEND_RESUME: u32 = 0x0800u32
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const PROCESS_SET_LIMITED_INFORMATION: u32 = 0x2000u32
+pub const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFFu32
+
+priv const THREAD_TERMINATE: u32 = 0x0001u32
+priv const THREAD_SUSPEND_RESUME: u32 = 0x0002u32
+priv const THREAD_ALERT: u32 = 0x0004u32
+priv const THREAD_GET_CONTEXT: u32 = 0x0008u32
+priv const THREAD_SET_CONTEXT: u32 = 0x0010u32
+priv const THREAD_SET_INFORMATION: u32 = 0x0020u32
+priv const THREAD_QUERY_INFORMATION: u32 = 0x0040u32
+priv const THREAD_SET_THREAD_TOKEN: u32 = 0x0080u32
+priv const THREAD_IMPERSONATE: u32 = 0x0100u32
+priv const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200u32
+priv const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400u32
+priv const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800u32
+pub const THREAD_ALL_ACCESS: u32 = 0x001F_FFFFu32
+
+priv const PCF_BREAKAWAY: u32 = 0x0000_0001u32
+priv const PCF_NO_DEBUG_INHERIT: u32 = 0x0000_0002u32
+priv const PCF_INHERIT_HANDLES: u32 = 0x0000_0004u32
+priv const PCF_SUSPENDED: u32 = 0x0000_0200u32
+priv const PCF_SUPPORTED: u32 = 0x0000_0207u32
+priv const PCF_KNOWN: u32 = 0x0000_07FFu32
+
+priv const TCF_CREATE_SUSPENDED: u32 = 0x0000_0001u32
+priv const TCF_HIDE_FROM_DEBUGGER: u32 = 0x0000_0004u32
+priv const TCF_KNOWN: u32 = 0x0000_00F7u32
+
+priv const PS_ATTR_PARENT_PROCESS: u64 = 0x0006_0000u64
+priv const PS_ATTR_DEBUG_PORT: u64 = 0x0006_0001u64
+priv const PS_ATTR_TOKEN: u64 = 0x0006_0002u64
+priv const PS_ATTR_CLIENT_ID: u64 = 0x0001_0003u64
+priv const PS_ATTR_TEB_ADDRESS: u64 = 0x0001_0004u64
+priv const PS_ATTR_IMAGE_NAME: u64 = 0x0002_0005u64
+priv const PS_ATTR_IMAGE_INFO: u64 = 0x0000_0006u64
+priv const PS_ATTR_HANDLE_LIST: u64 = 0x0002_000Bu64
+priv const PS_ATTR_JOB_LIST: u64 = 0x0002_0013u64
+priv const PS_ATTR_MACHINE_TYPE: u64 = 0x0006_001Cu64
+priv const MAX_ATTR_LIST_BYTES: u64 = 65536u64
+priv const MAX_HANDLE_LIST_BYTES: u64 = 4096u64
+
+/// Record the granted access mask for a newly opened process/thread handle.
+pub fn record_handle_access(
+    mut st: NtdllDState,
+    handle: u64,
+    access: u32,
+) needs { NtdllDHost } {
+    if handle == 0u64 || handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
+        return
+    }
+    if st.handle_grants.len() >= 128u64 {
+        let keys = st.handle_grants.keys_view()
+        let dead: Vec<u64> = []
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if !NtdllDHost.handle_exists(k) { dead.push(k) }
+        }
+        for i in 0u64..dead.len() {
+            let _ = st.handle_grants.remove(dead[i])
+        }
+    }
+    st.handle_grants.insert(handle, access)
+}
+
+pub fn remove_handle_access(mut st: NtdllDState, handle: u64) {
+    if handle != 0u64 {
+        let _ = st.handle_grants.remove(handle)
+    }
+}
+
+pub fn granted_access_for_handle(
+    st: NtdllDState,
+    handle: u64,
+) -> Option<u32> needs { NtdllDHost } {
+    if handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
+        return .Some(PROCESS_ALL_ACCESS)
+    }
+    if !NtdllDHost.handle_exists(handle) { return .None }
+    st.handle_grants.lookup(handle)
+}
+
+pub fn map_process_access(desired: u32) -> u32 fails { NtErr } {
+    if (desired & ACCESS_SYSTEM_SECURITY) != 0u32 { fail .Code(STATUS_PRIVILEGE_NOT_HELD) }
+    let valid = UP_GENERIC_READ | UP_GENERIC_WRITE | UP_GENERIC_EXECUTE | UP_GENERIC_ALL
+        | MAXIMUM_ALLOWED | PROCESS_ALL_ACCESS
+    if (desired & not_u32(valid)) != 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    let mapped = desired & PROCESS_ALL_ACCESS
+    if (desired & (UP_GENERIC_ALL | MAXIMUM_ALLOWED)) != 0u32 {
+        mapped = PROCESS_ALL_ACCESS
+    } else {
+        if (desired & UP_GENERIC_READ) != 0u32 {
+            mapped = mapped | STD_RIGHTS_RWX | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION
+        }
+        if (desired & UP_GENERIC_WRITE) != 0u32 {
+            mapped = mapped | STD_RIGHTS_RWX | PROCESS_SUSPEND_RESUME | PROCESS_SET_INFORMATION
+                | PROCESS_SET_QUOTA | PROCESS_CREATE_PROCESS | PROCESS_DUP_HANDLE
+                | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD
+        }
+        if (desired & UP_GENERIC_EXECUTE) != 0u32 {
+            mapped = mapped | STD_RIGHTS_RWX | UP_SYNCHRONIZE
+                | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        }
+    }
+    if (mapped & PROCESS_QUERY_INFORMATION) != 0u32 {
+        mapped = mapped | PROCESS_QUERY_LIMITED_INFORMATION
+    }
+    if (mapped & PROCESS_SET_INFORMATION) != 0u32 {
+        mapped = mapped | PROCESS_SET_LIMITED_INFORMATION
+    }
+    let vm_rw = PROCESS_VM_OPERATION | PROCESS_VM_WRITE
+    if (mapped & vm_rw) == vm_rw {
+        mapped = mapped | PROCESS_QUERY_LIMITED_INFORMATION
+    }
+    if mapped == 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    mapped
+}
+
+pub fn map_thread_access(desired: u32) -> u32 fails { NtErr } {
+    if (desired & ACCESS_SYSTEM_SECURITY) != 0u32 { fail .Code(STATUS_PRIVILEGE_NOT_HELD) }
+    let valid = UP_GENERIC_READ | UP_GENERIC_WRITE | UP_GENERIC_EXECUTE | UP_GENERIC_ALL
+        | MAXIMUM_ALLOWED | THREAD_ALL_ACCESS
+    if (desired & not_u32(valid)) != 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    let mapped = desired & THREAD_ALL_ACCESS
+    if (desired & (UP_GENERIC_ALL | MAXIMUM_ALLOWED)) != 0u32 {
+        mapped = THREAD_ALL_ACCESS
+    } else {
+        if (desired & UP_GENERIC_READ) != 0u32 {
+            mapped = mapped | STD_RIGHTS_RWX | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
+        }
+        if (desired & UP_GENERIC_WRITE) != 0u32 {
+            mapped = mapped | STD_RIGHTS_RWX | THREAD_TERMINATE | THREAD_SUSPEND_RESUME
+                | THREAD_ALERT | THREAD_SET_CONTEXT | THREAD_SET_INFORMATION
+                | THREAD_SET_THREAD_TOKEN | THREAD_IMPERSONATE | THREAD_DIRECT_IMPERSONATION
+        }
+        if (desired & UP_GENERIC_EXECUTE) != 0u32 {
+            mapped = mapped | STD_RIGHTS_RWX | UP_SYNCHRONIZE
+        }
+    }
+    if (mapped & THREAD_QUERY_INFORMATION) != 0u32 {
+        mapped = mapped | THREAD_QUERY_LIMITED_INFORMATION
+    }
+    if (mapped & THREAD_SET_INFORMATION) != 0u32 {
+        mapped = mapped | THREAD_SET_LIMITED_INFORMATION
+    }
+    if mapped == 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    mapped
+}
+
+/// Options controlling `duplicate_grant` target object kind and access inheritance.
+@derive(Copy, Eq, Show)
+pub struct DuplicateGrantOpts {
+    pub is_thread: bool
+    pub same_access: bool
+}
+
+/// Compute the duplicated access grant for a tracked process or child-thread handle.
+pub fn duplicate_grant(
+    st: NtdllDState,
+    src: u64,
+    desired: u32,
+    opts: DuplicateGrantOpts,
+) -> Option<u32> needs { NtdllDHost } {
+    let old = granted_access_for_handle(st, src) ?? PROCESS_ALL_ACCESS
+    if opts.same_access || desired == MAXIMUM_ALLOWED { return .Some(old) }
+    let requested: u32 = if desired == 0u32 {
+        0u32
+    } else if opts.is_thread {
+        let .Ok(v) = try map_thread_access(desired) else { return .None }
+        v
+    } else {
+        let .Ok(v) = try map_process_access(desired) else { return .None }
+        v
+    }
+    if (requested & not_u32(old)) != 0u32 { .None } else { .Some(requested) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResolvedProc {
+    Current
+    Child(u32)
+}
+
+priv fn resolve_proc_handle(
+    st: NtdllDState,
+    handle: u64,
+    required_access: u32,
+) -> ResolvedProc needs { NtdllDHost } fails { NtErr } {
+    if handle == CURRENT_PROCESS_HANDLE { return .Current }
+    if handle == CURRENT_THREAD_HANDLE { fail .Code(STATUS_OBJECT_TYPE_MISMATCH) }
+    let resolved = if NtdllDHost.proc_child_pid(handle) is .Some(pid) {
+        ResolvedProc.Child(pid)
+    } else {
+        let .Some(kind) = NtdllDHost.handle_type_name(handle) else {
+            fail .Code(STATUS_INVALID_HANDLE)
+        }
+        if kind != "Process" { fail .Code(STATUS_OBJECT_TYPE_MISMATCH) }
+        ResolvedProc.Current
+    }
+    if required_access != 0u32 {
+        let granted = granted_access_for_handle(st, handle) ?? PROCESS_ALL_ACCESS
+        if (granted & required_access) != required_access {
+            fail .Code(STATUS_ACCESS_DENIED)
+        }
+    }
+    resolved
+}
+
+/// Require an explicit `PROCESS_SET_INFORMATION` grant on real handles.
+pub fn can_set_current_process_info(
+    st: NtdllDState,
+    handle: u64,
+) -> bool needs { NtdllDHost } fails { NtErr } {
+    let target = resolve_proc_handle(st, handle, 0u32)?
+    let .Some(grant) = granted_access_for_handle(st, handle) else {
+        fail .Code(STATUS_ACCESS_DENIED)
+    }
+    if (grant & PROCESS_SET_INFORMATION) == 0u32 { fail .Code(STATUS_ACCESS_DENIED) }
+    target == .Current
+}
+
+priv fn normalize_process_params(
+    params: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let prefix: u64 = 0xF0u64
+    if params == 0u64 || !guest_readable(params, prefix) { return false }
+    let old = port_guest_mem.GuestMemSys.rd_u32(params + 8u64)
+    if (old & 1u32) != 0u32 { return true }
+    if !guest_writable(params, prefix) { return false }
+    let offsets: [u64; 8] = [0x38u64, 0x50u64, 0x60u64, 0x70u64, 0xB0u64, 0xC0u64, 0xD0u64, 0xE0u64]
+    for i in 0u64..8u64 {
+        let slot = params + offsets[i] + 8u64
+        let v = port_guest_mem.GuestMemSys.rd_u64(slot)
+        if v != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(slot, wrapping_add_u64(v, params))
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(params + 8u64, old ^ 1u32)
+    true
+}
+
+priv fn validate_explicit_token(
+    mut st: NtdllDState,
+    token: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if token == 0u64 { return }
+    if token == CURRENT_PROCESS_HANDLE || token == CURRENT_THREAD_HANDLE {
+        fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    let scratch = st.alloc_local(8u64, true)
+    if scratch == 0u64 { fail .Code(STATUS_NO_MEMORY) }
+    let saved = get_last_error()
+    let err = NtdllDHost.token_get_info(token, 8u32, scratch, 4u32, scratch + 4u64)
+    let kind = port_guest_mem.GuestMemSys.rd_u32(scratch)
+    set_last_error(saved)
+    let _ = st.try_free_alloc(scratch)
+    if err == ERROR_INVALID_HANDLE {
+        if NtdllDHost.handle_exists(token) {
+            fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+        }
+        fail .Code(STATUS_INVALID_HANDLE)
+    }
+    if err != 0u32 { fail .Code(ntstatus_from_win32(err)) }
+    if kind == 1u32 { fail .Code(STATUS_PRIVILEGE_NOT_HELD) }
+    fail .Code(STATUS_BAD_TOKEN_TYPE)
+}
+
+priv fn validate_explicit_debug_port(debug: u64) needs { NtdllDHost } fails { NtErr } {
+    if debug == 0u64 { return }
+    if debug == CURRENT_PROCESS_HANDLE || debug == CURRENT_THREAD_HANDLE {
+        fail .Code(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    let .Some(kind) = NtdllDHost.handle_type_name(debug) else {
+        fail .Code(STATUS_INVALID_HANDLE)
+    }
+    if kind != "DebugObject" { fail .Code(STATUS_OBJECT_TYPE_MISMATCH) }
+    fail .Code(STATUS_NOT_SUPPORTED)
+}
+
+priv fn validate_explicit_parent(
+    st: NtdllDState,
+    parent: u64,
+) needs { NtdllDHost } fails { NtErr } {
+    if parent == 0u64 { return }
+    match resolve_proc_handle(st, parent, PROCESS_CREATE_PROCESS)? {
+        .Current => {}
+        .Child(_) => fail .Code(STATUS_NOT_SUPPORTED)
+    }
+}
+
+priv struct ParsedPsAttrs {
+    image_name: str
+    has_cid: bool
+    cid_ptr: u64
+    cid_ret: u64
+    has_img: bool
+    img_ptr: u64
+    img_ret: u64
+    has_handles: bool
+    handle_list: Vec<u64>
+    has_machine: bool
+    machine: u16
+    parent: u64
+    debug_port: u64
+    token: u64
+}
+
+priv fn parse_ps_attr_list(
+    attr_list: u64,
+    process_flags: u32,
+) -> ParsedPsAttrs needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if attr_list == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let tb = checked_read(attr_list, 8u64)?
+    let total_len = le_u64(tb.view_of(), 0u64)
+    if total_len < 8u64 || total_len > MAX_ATTR_LIST_BYTES || ((total_len - 8u64) % PS_ATTRIBUTE_SIZE) != 0u64 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    let count = (total_len - 8u64) / PS_ATTRIBUTE_SIZE
+    let has_name = false
+    let image_name: str = ""
+    let has_cid = false
+    let cid_ptr: u64 = 0u64
+    let cid_ret: u64 = 0u64
+    let has_img = false
+    let img_ptr: u64 = 0u64
+    let img_ret: u64 = 0u64
+    let has_handles = false
+    let handle_list: Vec<u64> = []
+    let has_machine = false
+    let machine: u16 = 0u16
+    let parent: u64 = 0u64
+    let debug_port: u64 = 0u64
+    let token: u64 = 0u64
+    for i in 0u64..count {
+        let ep = wrapping_add_u64(attr_list, 8u64 + i * PS_ATTRIBUTE_SIZE)
+        let ent = checked_read(ep, PS_ATTRIBUTE_SIZE)?
+        let attr = le_u64(ent.view_of(), 0u64)
+        let size = le_u64(ent.view_of(), 8u64)
+        let value = le_u64(ent.view_of(), 16u64)
+        let ret_len = le_u64(ent.view_of(), 24u64)
+        if attr == PS_ATTR_IMAGE_NAME {
+            if has_name { fail .Code(STATUS_INVALID_PARAMETER) }
+            if size == 0u64 || (size & 1u64) != 0u64 || size > 65534u64 {
+                fail .Code(STATUS_OBJECT_NAME_INVALID)
+            }
+            let decoded = up_decode_utf16_guest(value, size, true)?
+            if decoded.len() == 0u64 { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+            has_name = true
+            image_name = move decoded
+        } else if attr == PS_ATTR_CLIENT_ID {
+            if size < CLIENT_ID_SIZE { fail .Code(STATUS_INFO_LENGTH_MISMATCH) }
+            if !guest_writable(value, CLIENT_ID_SIZE) { fail .Code(STATUS_ACCESS_VIOLATION) }
+            if ret_len != 0u64 && !guest_writable(ret_len, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+            has_cid = true
+            cid_ptr = value
+            cid_ret = ret_len
+        } else if attr == PS_ATTR_IMAGE_INFO {
+            if size < SECTION_IMAGE_INFORMATION_SIZE { fail .Code(STATUS_INFO_LENGTH_MISMATCH) }
+            if !guest_writable(value, SECTION_IMAGE_INFORMATION_SIZE) { fail .Code(STATUS_ACCESS_VIOLATION) }
+            if ret_len != 0u64 && !guest_writable(ret_len, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+            has_img = true
+            img_ptr = value
+            img_ret = ret_len
+        } else if attr == PS_ATTR_PARENT_PROCESS {
+            if size != 8u64 { fail .Code(STATUS_INFO_LENGTH_MISMATCH) }
+            parent = value
+        } else if attr == PS_ATTR_DEBUG_PORT {
+            if size != 8u64 { fail .Code(STATUS_INFO_LENGTH_MISMATCH) }
+            debug_port = value
+        } else if attr == PS_ATTR_TOKEN {
+            if size != 8u64 { fail .Code(STATUS_INFO_LENGTH_MISMATCH) }
+            token = value
+        } else if attr == PS_ATTR_HANDLE_LIST {
+            if (process_flags & PCF_INHERIT_HANDLES) == 0u32 { fail .Code(STATUS_INVALID_PARAMETER) }
+            if size == 0u64 || (size % 8u64) != 0u64 || size > MAX_HANDLE_LIST_BYTES || value == 0u64 {
+                fail .Code(STATUS_INVALID_PARAMETER)
+            }
+            let raw = checked_read(value, size)?
+            let hc = size / 8u64
+            let vec: Vec<u64> = Vec.with_capacity(hc)
+            for j in 0u64..hc {
+                vec.push(le_u64(raw.view_of(), j * 8u64))
+            }
+            has_handles = true
+            handle_list = move vec
+        } else if attr == PS_ATTR_MACHINE_TYPE {
+            if size != 2u64 && size != 8u64 { fail .Code(STATUS_INFO_LENGTH_MISMATCH) }
+            has_machine = true
+            machine = low_u16(value)
+        } else if attr == PS_ATTR_TEB_ADDRESS || attr == PS_ATTR_JOB_LIST {
+            fail .Code(STATUS_NOT_SUPPORTED)
+        } else {
+            let num = attr & 0xFFFFu64
+            if num >= 33u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+            fail .Code(STATUS_NOT_SUPPORTED)
+        }
+    }
+    if !has_name { fail .Code(STATUS_INVALID_PARAMETER) }
+    ParsedPsAttrs {
+        image_name
+        has_cid
+        cid_ptr
+        cid_ret
+        has_img
+        img_ptr
+        img_ret
+        has_handles
+        handle_list
+        has_machine
+        machine
+        parent
+        debug_port
+        token
+    }
+}
+
+priv struct CreatedProc {
+    process_handle: u64
+    thread_handle: u64
+    pid: u32
+    tid: u32
+    img_bytes: Vec<u8>
+}
+
+priv fn cleanup_created(
+    mut st: NtdllDState,
+    proc_h: u64,
+    thr_h: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let _ = NtdllDHost.proc_terminate(proc_h, 1u32)
+    set_last_error(saved)
+    remove_handle_access(mut st, thr_h)
+    remove_handle_access(mut st, proc_h)
+    let _ = NtdllDHost.handle_close(thr_h)
+    let _ = NtdllDHost.handle_close(proc_h)
+}
+
+priv fn create_user_proc_inner(
+    mut st: NtdllDState,
+    image_nt_path: str,
+    process_access: u32,
+    thread_access: u32,
+    proc_hf: u32,
+    thr_hf: u32,
+    process_flags: u32,
+    thread_flags: u32,
+    prohibited_chars: u16,
+    has_machine: bool,
+    machine: u16,
+    parent: u64,
+    debug_port: u64,
+    token: u64,
+    has_handles: bool,
+    move handle_list: Vec<u64>,
+    params: u64,
+) -> CreatedProc needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if (thread_flags & TCF_HIDE_FROM_DEBUGGER) != 0u32 || (thread_flags & not_u32(TCF_KNOWN)) != 0u32 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if (thread_flags & not_u32(TCF_CREATE_SUSPENDED)) != 0u32 { fail .Code(STATUS_NOT_SUPPORTED) }
+    if (process_flags & not_u32(PCF_KNOWN)) != 0u32 { fail .Code(STATUS_INVALID_PARAMETER) }
+    if (process_flags & not_u32(PCF_SUPPORTED)) != 0u32 { fail .Code(STATUS_NOT_SUPPORTED) }
+    let proc_grant = map_process_access(process_access)?
+    let thr_grant = map_thread_access(thread_access)?
+    validate_explicit_parent(st, parent)?
+    validate_explicit_debug_port(debug_port)?
+    validate_explicit_token(mut st, token)?
+    if has_machine && machine != 0u16 && machine != IMAGE_FILE_MACHINE_AMD64 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    let pp = up_parse_process_parameters(params)?
+    let win_raw = up_nt_image_path_to_win32(image_nt_path)?
+    let exe_win = NtdllDHost.proc_path_absolute(win_raw)
+    let img_info = up_inspect_pe_image(exe_win, prohibited_chars)?
+    if has_machine && machine != 0u16 && machine != img_info.machine {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let cwd_win = if pp.has_cwd {
+        let abs = NtdllDHost.proc_path_absolute(pp.cwd)
+        let ds = NtdllDHost.proc_host_dir_status(abs)
+        if ds == 1u32 { fail .Code(STATUS_OBJECT_PATH_NOT_FOUND) }
+        if ds != 0u32 { fail .Code(STATUS_NOT_A_DIRECTORY) }
+        abs
+    } else {
+        NtdllDHost.proc_path_cwd()
+    }
+    let cmdline = if pp.has_cmdline {
+        pp.command_line.clone()
+    } else if pp.has_image {
+        pp.image_path.clone()
+    } else {
+        exe_win.clone()
+    }
+    let susp = (if (process_flags & PCF_SUSPENDED) != 0u32 { 1u32 } else { 0u32 })
+        + (if (thread_flags & TCF_CREATE_SUSPENDED) != 0u32 { 1u32 } else { 0u32 })
+    let req = ChildSpawnReq {
+        exe_win
+        cmdline
+        cwd_win
+        has_env: pp.has_env
+        env_keys: move pp.env_keys
+        env_vals: move pp.env_vals
+        inherit_handles: (process_flags & PCF_INHERIT_HANDLES) != 0u32
+        breakaway_from_job: (process_flags & PCF_BREAKAWAY) != 0u32
+        initial_suspend_count: susp
+        use_std_handles: pp.use_std_handles
+        h_stdin: pp.h_stdin
+        h_stdout: pp.h_stdout
+        h_stderr: pp.h_stderr
+        has_handle_list: has_handles
+        handle_list: move handle_list
+        process_handle_flags: proc_hf
+        thread_handle_flags: thr_hf
+    }
+    match NtdllDHost.proc_spawn_native_child(req) {
+        .Err(code) => fail .Code(code)
+        .Ok { process_handle, thread_handle, pid, tid } => {
+            record_handle_access(mut st, process_handle, proc_grant)
+            record_handle_access(mut st, thread_handle, thr_grant)
+            CreatedProc { process_handle, thread_handle, pid, tid, img_bytes: move img_info.bytes }
+        }
+    }
+}
+
+pub fn nt_suspend_process(st: NtdllDState, process_handle: u64) -> i32 needs { NtdllDHost } {
+    match try resolve_proc_handle(st, process_handle, PROCESS_SUSPEND_RESUME) {
+        .Err(NtErr.Code(c)) => c
+        .Ok(.Child(_)) => NtdllDHost.proc_suspend_child(process_handle)
+        .Ok(.Current) => STATUS_NOT_SUPPORTED
+    }
+}
+
+pub fn nt_resume_process(st: NtdllDState, process_handle: u64) -> i32 needs { NtdllDHost } {
+    match try resolve_proc_handle(st, process_handle, PROCESS_SUSPEND_RESUME) {
+        .Err(NtErr.Code(c)) => c
+        .Ok(.Child(_)) => NtdllDHost.proc_resume_child(process_handle)
+        .Ok(.Current) => NtdllDHost.proc_resume_current_threads()
+    }
+}
+
+pub fn nt_get_next_process(
+    mut st: NtdllDState,
+    process_handle: u64,
+    access: u32,
+    attributes: u32,
+    flags: u32,
+    out_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !checked_wr_u64(out_handle, 0u64) { return STATUS_ACCESS_VIOLATION }
+    if flags > 1u32 || (attributes & not_u32(OBJ_INHERIT)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let grant = match try map_process_access(access) {
+        .Ok(g) => g
+        .Err(NtErr.Code(c)) => return c
+    }
+    let has_prev = false
+    let prev_is_child = false
+    let prev_pid: u32 = 0u32
+    if process_handle != 0u64 {
+        has_prev = true
+        match try resolve_proc_handle(st, process_handle, 0u32) {
+            .Err(NtErr.Code(c)) => return c
+            .Ok(.Current) => {}
+            .Ok(.Child(pid)) => {
+                prev_is_child = true
+                prev_pid = pid
+            }
+        }
+    }
+    let reverse = flags == 1u32
+    let children = NtdllDHost.proc_snapshot_live_child_pids()
+    let found = false
+    let next_is_child = false
+    let next_pid: u32 = 0u32
+    if !has_prev && !reverse {
+        found = true
+    } else if !has_prev && reverse {
+        found = true
+        if children.len() > 0u64 {
+            next_is_child = true
+            next_pid = children[children.len() - 1u64]
+        }
+    } else if !prev_is_child && !reverse {
+        if children.len() > 0u64 {
+            found = true
+            next_is_child = true
+            next_pid = children[0u64]
+        }
+    } else if !prev_is_child && reverse {
+        found = false
+    } else if prev_is_child && !reverse {
+        for i in 0u64..children.len() {
+            if children[i] > prev_pid {
+                found = true
+                next_is_child = true
+                next_pid = children[i]
+                break
+            }
+        }
+    } else {
+        let i = children.len()
+        while i > 0u64 {
+            i -= 1u64
+            if children[i] < prev_pid {
+                found = true
+                next_is_child = true
+                next_pid = children[i]
+                break
+            }
+        }
+        if !found {
+            found = true
+            next_is_child = false
+        }
+    }
+    if !found { return STATUS_NO_MORE_ENTRIES }
+    let hf = if (attributes & OBJ_INHERIT) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+    let new_h = if next_is_child {
+        NtdllDHost.proc_open_child_handle(next_pid, hf)
+    } else {
+        NtdllDHost.proc_open_current_handle(hf)
+    }
+    if new_h == 0u64 { return STATUS_NOT_SUPPORTED }
+    record_handle_access(mut st, new_h, grant)
+    if !checked_wr_u64(out_handle, new_h) {
+        remove_handle_access(mut st, new_h)
+        let _ = NtdllDHost.handle_close(new_h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn nt_create_user_process(
+    mut st: NtdllDState,
+    process_handle: u64,
+    thread_handle: u64,
+    process_access: u32,
+    thread_access: u32,
+    process_attr: u64,
+    thread_attr: u64,
+    process_flags: u32,
+    thread_flags: u32,
+    params: u64,
+    create_info: u64,
+    attribute_list: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !guest_writable(process_handle, 8u64)
+        || !guest_writable(thread_handle, 8u64)
+        || !guest_writable(create_info, PS_CREATE_INFO_SIZE)
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let ci_raw = match try checked_read(create_info, PS_CREATE_INFO_SIZE) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let ci_size = le_u64(ci_raw.view_of(), 0u64)
+    let ci_state = le_u32(ci_raw.view_of(), 8u64)
+    if ci_size != PS_CREATE_INFO_SIZE || ci_state != PS_CREATE_INITIAL_STATE {
+        return STATUS_INVALID_PARAMETER
+    }
+    let init_flags = le_u32(ci_raw.view_of(), 16u64)
+    if (init_flags & 0x0000_FFF0u32) != 0u32 { return STATUS_INVALID_PARAMETER }
+    if (init_flags & 1u32) != 0u32 { return STATUS_NOT_SUPPORTED }
+    let prohibited = u32_low_u16(init_flags >> 16u32)
+    let proc_hf = match try up_parse_object_attributes(process_attr) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let thr_hf = match try up_parse_object_attributes(thread_attr) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let pa = match try parse_ps_attr_list(attribute_list, process_flags) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let has_cid = pa.has_cid
+    let cid_ptr = pa.cid_ptr
+    let cid_ret = pa.cid_ret
+    let has_img = pa.has_img
+    let img_ptr = pa.img_ptr
+    let img_ret = pa.img_ret
+    let created = match try create_user_proc_inner(
+        mut st,
+        pa.image_name,
+        process_access,
+        thread_access,
+        proc_hf,
+        thr_hf,
+        process_flags,
+        thread_flags,
+        prohibited,
+        pa.has_machine,
+        pa.machine,
+        pa.parent,
+        pa.debug_port,
+        pa.token,
+        pa.has_handles,
+        move pa.handle_list,
+        params,
+    ) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let ok = true
+    let fail_code: i32 = STATUS_ACCESS_VIOLATION
+    if (try up_write_create_info_success(create_info)) is .Err(NtErr.Code(c)) {
+        ok = false
+        fail_code = c
+    }
+    if ok && has_cid {
+        if (try up_write_client_id(cid_ptr, cid_ret, created.pid, created.tid)) is .Err(NtErr.Code(c)) {
+            ok = false
+            fail_code = c
+        }
+    }
+    if ok && has_img {
+        if (try up_write_image_info(img_ptr, img_ret, created.img_bytes.view_of())) is .Err(NtErr.Code(c)) {
+            ok = false
+            fail_code = c
+        }
+    }
+    if ok && !checked_wr_u64(process_handle, created.process_handle) {
+        ok = false
+        fail_code = STATUS_ACCESS_VIOLATION
+    }
+    if ok && !checked_wr_u64(thread_handle, created.thread_handle) {
+        ok = false
+        fail_code = STATUS_ACCESS_VIOLATION
+    }
+    if !ok {
+        cleanup_created(mut st, created.process_handle, created.thread_handle)
+        return fail_code
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_create_user_process(
+    mut st: NtdllDState,
+    image_path: u64,
+    attributes: u32,
+    params: u64,
+    process_descr: u64,
+    thread_descr: u64,
+    parent: u64,
+    inherit: u8,
+    debug_port: u64,
+    token: u64,
+    info: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !guest_writable(info, RTL_USER_PROCESS_INFORMATION_SIZE) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if (attributes & not_u32(OBJ_CASE_INSENSITIVE | OBJ_INHERIT)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let image_nt_path = match try up_read_unicode_string(image_path, false) {
+        .Ok(s) => s
+        .Err(NtErr.Code(c)) => return c
+    }
+    if params == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !normalize_process_params(params) { return STATUS_ACCESS_VIOLATION }
+    if process_descr != 0u64 || thread_descr != 0u64 { return STATUS_NOT_SUPPORTED }
+    let pflags = if inherit != 0u8 { PCF_INHERIT_HANDLES } else { 0u32 }
+    let empty_handles: Vec<u64> = []
+    let created = match try create_user_proc_inner(
+        mut st,
+        image_nt_path,
+        PROCESS_ALL_ACCESS,
+        THREAD_ALL_ACCESS,
+        0u32,
+        0u32,
+        pflags,
+        TCF_CREATE_SUSPENDED,
+        0u16,
+        false,
+        0u16,
+        parent,
+        debug_port,
+        token,
+        false,
+        move empty_handles,
+        params,
+    ) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if (try up_write_rtl_process_info(
+        info,
+        created.process_handle,
+        created.thread_handle,
+        created.pid,
+        created.tid,
+        created.img_bytes.view_of(),
+    )) is .Err(NtErr.Code(c)) {
+        cleanup_created(mut st, created.process_handle, created.thread_handle)
+        return c
+    }
+    STATUS_SUCCESS
+}

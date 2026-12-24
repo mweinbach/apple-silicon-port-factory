@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/images.rs and
+// crates/win32-rt/src/misc/dbghelp{,/images}.rs (Wine 12.0-rc2
+// dlls/ntdll/loader.c and dlls/dbghelp/{dbghelp,image}.c,
+// Copyright 1995, 2003 Alexandre Julliard, 1996 Eric Youngdale,
+// 1999-2000 Ulrich Weigand, 2002 Dmitry Timoshkov for CodeWeavers,
+// 2004-2007 Eric Pouech).
+
+/// PE image header/section/directory lookups (`RtlImageNtHeader`,
+/// `RtlAddressInSectionTable`, `RtlImageDirectoryEntryToData`,
+/// `RtlImageRvaToSection`, `RtlImageRvaToVa`). Preserves TEB `LastError`.
+namespace win32_ntdll_d
+
+priv const IMAGE_DOS_MAGIC: u16 = 0x5A4Du16
+priv const IMAGE_NT_SIG: u32 = 0x0000_4550u32
+priv const MAX_LFANEW: u64 = 0x1000_0000u64
+
+@derive(Copy, Eq, Show)
+priv struct PeSection {
+    address: u64
+    virtual_start: u32
+    size: u32
+    raw_offset: u32
+}
+
+priv fn pe_fetch(base: u64, offset: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let .Some(start) = checked_add64(base, offset) else { return .None }
+    safe_read_vec(start, len)
+}
+
+priv fn pe_section_read(address: u64) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let .Some(data) = pe_fetch(address, 12u64, 12u64) else { return .None }
+    .Some(PeSection {
+        address
+        virtual_start: le_u32(data.view_of(), 0u64)
+        size: le_u32(data.view_of(), 4u64)
+        raw_offset: le_u32(data.view_of(), 8u64)
+    })
+}
+
+priv fn pe_section_contains(s: PeSection, rva: u32) -> bool {
+    rva >= s.virtual_start && (rva - s.virtual_start) < s.size
+}
+
+priv fn pe_section_find(nt: u64, rva: u32) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if nt == 0u64 { return .None }
+    let .Some(header) = pe_fetch(nt, 0u64, 24u64) else { return .None }
+    if le_u32(header.view_of(), 0u64) != IMAGE_NT_SIG { return .None }
+    let count = le_u16(header.view_of(), 6u64).to_u64()
+    let opt_sz = le_u16(header.view_of(), 20u64).to_u64()
+    let .Some(first) = checked_add64(nt, 24u64 + opt_sz) else { return .None }
+    for i in 0u64..count {
+        let .Some(at) = checked_add64(first, i * 40u64) else { return .None }
+        let .Some(sec) = pe_section_read(at) else { return .None }
+        if pe_section_contains(sec, rva) { return .Some(sec) }
+    }
+    .None
+}
+
+pub fn rtl_image_nt_header(base: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if base == 0u64 { return 0u64 }
+    let .Some(dos) = safe_read_vec(base, 0x40u64) else { return 0u64 }
+    if le_u16(dos.view_of(), 0u64) != IMAGE_DOS_MAGIC { return 0u64 }
+    let lfanew = le_u32(dos.view_of(), 0x3Cu64).cast_signed()
+    if lfanew <= 0i32 || lfanew.cast_unsigned().to_u64() > MAX_LFANEW { return 0u64 }
+    let .Some(nt_addr) = checked_add64(base, lfanew.cast_unsigned().to_u64()) else { return 0u64 }
+    let .Some(nt_hdr) = safe_read_vec(nt_addr, 24u64) else { return 0u64 }
+    if le_u32(nt_hdr.view_of(), 0u64) != IMAGE_NT_SIG { return 0u64 }
+    nt_addr
+}
+
+pub fn rtl_image_rva_to_section(
+    nt: u64,
+    _base: u64,
+    rva: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match pe_section_find(nt, rva) {
+        .Some(s) => s.address
+        .None => 0u64
+    }
+}
+
+pub fn rtl_image_rva_to_va(
+    nt: u64,
+    base: u64,
+    rva: u32,
+    cache_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let found: Option<PeSection> = .None
+    if cache_va != 0u64 {
+        let cached = port_guest_mem.GuestMemSys.rd_u64(cache_va)
+        if cached != 0u64 {
+            if pe_section_read(cached) is .Some(sec) {
+                if pe_section_contains(sec, rva) { found = .Some(sec) }
+            }
+        }
+    }
+    if found.is_none() {
+        found = pe_section_find(nt, rva)
+    }
+    let .Some(sec) = found else { return 0u64 }
+    let .Some(offset) = checked_add32(sec.raw_offset, rva - sec.virtual_start) else { return 0u64 }
+    let .Some(address) = checked_add64(base, offset.to_u64()) else { return 0u64 }
+    if cache_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(cache_va, sec.address)
+    }
+    address
+}
+
+pub fn rtl_address_in_section_table(
+    nt: u64,
+    base: u64,
+    rva: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    rtl_image_rva_to_va(nt, base, rva, 0u64)
+}
+
+pub fn rtl_image_directory_entry_to_data(
+    module: u64,
+    image: i32,
+    directory: u16,
+    size_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if size_va == 0u64 { return 0u64 }
+    // Tagged data-file handle (bit 0) overrides mapped-as-image; strip low 2 tag bits.
+    let mapped = image != 0i32 && (module & 1u64) == 0u64
+    let base = module & not_u64(3u64)
+    let nt = rtl_image_nt_header(base)
+    if nt == 0u64 { return 0u64 }
+    let .Some(prefix) = pe_fetch(nt, 0u64, 26u64) else { return 0u64 }
+    let magic = le_u16(prefix.view_of(), 24u64)
+    let dir_table: u64 = if magic == 0x10Bu16 {
+        96u64
+    } else if magic == 0x20Bu16 {
+        112u64
+    } else {
+        return 0u64
+    }
+    let offset = dir_table + 8u64 * directory.to_u64()
+    if offset + 8u64 > le_u16(prefix.view_of(), 20u64).to_u64() { return 0u64 }
+    let .Some(cnt_bytes) = pe_fetch(nt, 24u64 + dir_table - 4u64, 4u64) else { return 0u64 }
+    if directory.to_u32() >= le_u32(cnt_bytes.view_of(), 0u64) { return 0u64 }
+    let .Some(entry) = pe_fetch(nt, 24u64 + offset, 8u64) else { return 0u64 }
+    let rva = le_u32(entry.view_of(), 0u64)
+    if rva == 0u32 { return 0u64 }
+    let .Some(hdr_bytes) = pe_fetch(nt, 24u64 + 60u64, 4u64) else { return 0u64 }
+    let dir_size = le_u32(entry.view_of(), 4u64)
+    port_guest_mem.GuestMemSys.wr_u32(size_va, dir_size)
+    if mapped || rva < le_u32(hdr_bytes.view_of(), 0u64) {
+        return checked_add64(base, rva.to_u64()) ?? 0u64
+    }
+    rtl_image_rva_to_va(nt, base, rva, 0u64)
+}

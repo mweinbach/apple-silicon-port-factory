@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and the authoritative 4-way
+// ntdll.dll split (Wine 12.0-rc2 dlls/ntdll/ntdll.spec,
+// Copyright 1993-2026 the Wine project authors).
+
+/// Canonical export tables, `Zw*` alias mapping, XMM math classification,
+/// and `DllRegistry` registration for `win32_ntdll_d` (slot `0x1F`).
+namespace win32_ntdll_d
+
+/// Sorted canonical `db/win32_apis.tsv` `impl` export names (`0..225`).
+pub const EXPORT_NAMES: [str; 225] = [
+    "AlpcGetHeaderSize"
+    "AlpcGetMessageAttribute"
+    "AlpcInitializeMessageAttribute"
+    "LdrAccessResource"
+    "LdrDisableThreadCalloutsForDll"
+    "LdrEnumResources"
+    "LdrEnumerateLoadedModules"
+    "LdrFindResourceDirectory_U"
+    "LdrFindResource_U"
+    "LdrFlushAlternateResourceModules"
+    "LdrLoadAlternateResourceModule"
+    "LdrProcessRelocationBlock"
+    "LdrQueryImageFileExecutionOptions"
+    "LdrQueryProcessModuleInformation"
+    "LdrResolveDelayLoadedAPI"
+    "LdrUnloadAlternateResourceModule"
+    "NtAccessCheckByTypeAndAuditAlarm"
+    "NtAddAtom"
+    "NtAdjustGroupsToken"
+    "NtAdjustPrivilegesToken"
+    "NtAlertMultipleThreadByThreadId"
+    "NtAlertResumeThread"
+    "NtAlertThread"
+    "NtAlertThreadByThreadId"
+    "NtCompareTokens"
+    "NtCreateKey"
+    "NtCreateKeyedEvent"
+    "NtCreateMailslotFile"
+    "NtCreateNamedPipeFile"
+    "NtCreateSectionEx"
+    "NtCreateUserProcess"
+    "NtDeleteAtom"
+    "NtDeleteKey"
+    "NtDeleteValueKey"
+    "NtDuplicateToken"
+    "NtEnumerateKey"
+    "NtFilterToken"
+    "NtFindAtom"
+    "NtFlushKey"
+    "NtFsControlFile"
+    "NtGetNextProcess"
+    "NtImpersonateAnonymousToken"
+    "NtMapViewOfSectionEx"
+    "NtNotifyChangeKey"
+    "NtNotifyChangeMultipleKeys"
+    "NtOpenEvent"
+    "NtOpenKeyEx"
+    "NtOpenKeyedEvent"
+    "NtOpenMutant"
+    "NtOpenProcessTokenEx"
+    "NtOpenSemaphore"
+    "NtOpenThreadToken"
+    "NtOpenThreadTokenEx"
+    "NtOpenTimer"
+    "NtQueryEvent"
+    "NtQueryInformationAtom"
+    "NtQueryInformationToken"
+    "NtQueryIoCompletion"
+    "NtQueryKey"
+    "NtQueryLicenseValue"
+    "NtQueryMutant"
+    "NtQuerySecurityObject"
+    "NtQuerySemaphore"
+    "NtQueryTimer"
+    "NtQueueApcThread"
+    "NtQueueApcThreadEx"
+    "NtQueueApcThreadEx2"
+    "NtReleaseKeyedEvent"
+    "NtRenameKey"
+    "NtResumeProcess"
+    "NtRollbackTransaction"
+    "NtSetEventBoostPriority"
+    "NtSetInformationKey"
+    "NtSetInformationObject"
+    "NtSetInformationToken"
+    "NtSetSecurityObject"
+    "NtSetValueKey"
+    "NtSignalAndWaitForSingleObject"
+    "NtSuspendProcess"
+    "NtUnmapViewOfSectionEx"
+    "NtWaitForAlertByThreadId"
+    "NtWaitForKeyedEvent"
+    "PfxFindPrefix"
+    "PfxInitialize"
+    "PfxInsertPrefix"
+    "PfxRemovePrefix"
+    "RtlAddressInSectionTable"
+    "RtlAdjustPrivilege"
+    "RtlAreAllAccessesGranted"
+    "RtlAreAnyAccessesGranted"
+    "RtlAreBitsClear"
+    "RtlAreBitsSet"
+    "RtlCharToInteger"
+    "RtlCheckRegistryKey"
+    "RtlClearAllBits"
+    "RtlClearBits"
+    "RtlComputeCrc32"
+    "RtlConvertSidToUnicodeString"
+    "RtlCopyLuid"
+    "RtlCopyLuidAndAttributesArray"
+    "RtlCopySid"
+    "RtlCreateRegistryKey"
+    "RtlCreateTimer"
+    "RtlCreateTimerQueue"
+    "RtlCreateUserProcess"
+    "RtlDefaultNpAcl"
+    "RtlDeleteRegistryValue"
+    "RtlDeleteTimer"
+    "RtlDeleteTimerQueueEx"
+    "RtlDeregisterWait"
+    "RtlDeregisterWaitEx"
+    "RtlEqualLuid"
+    "RtlEqualPrefixSid"
+    "RtlEqualSid"
+    "RtlFindClearBits"
+    "RtlFindClearRuns"
+    "RtlFindExportedRoutineByName"
+    "RtlFindLastBackwardRunClear"
+    "RtlFindLastBackwardRunSet"
+    "RtlFindLeastSignificantBit"
+    "RtlFindLongestRunClear"
+    "RtlFindLongestRunSet"
+    "RtlFindMessage"
+    "RtlFindMostSignificantBit"
+    "RtlFindNextForwardRunClear"
+    "RtlFindNextForwardRunSet"
+    "RtlFindSetBits"
+    "RtlFindSetRuns"
+    "RtlFormatMessage"
+    "RtlFormatMessageEx"
+    "RtlIdentifierAuthoritySid"
+    "RtlImageDirectoryEntryToData"
+    "RtlImageNtHeader"
+    "RtlImageRvaToSection"
+    "RtlImageRvaToVa"
+    "RtlImpersonateSelf"
+    "RtlInitializeSid"
+    "RtlInt64ToUnicodeString"
+    "RtlIntegerToChar"
+    "RtlIntegerToUnicodeString"
+    "RtlIpv4AddressToStringA"
+    "RtlIpv4AddressToStringExA"
+    "RtlIpv4AddressToStringExW"
+    "RtlIpv4AddressToStringW"
+    "RtlIpv4StringToAddressA"
+    "RtlIpv4StringToAddressExA"
+    "RtlIpv4StringToAddressExW"
+    "RtlIpv4StringToAddressW"
+    "RtlIpv6AddressToStringA"
+    "RtlIpv6AddressToStringExA"
+    "RtlIpv6AddressToStringExW"
+    "RtlIpv6AddressToStringW"
+    "RtlIpv6StringToAddressA"
+    "RtlIpv6StringToAddressExA"
+    "RtlIpv6StringToAddressExW"
+    "RtlIpv6StringToAddressW"
+    "RtlLargeIntegerToChar"
+    "RtlLengthRequiredSid"
+    "RtlLengthSid"
+    "RtlLookupFunctionTable"
+    "RtlMapGenericMask"
+    "RtlNumberOfClearBits"
+    "RtlQueueWorkItem"
+    "RtlRegisterWait"
+    "RtlSetAllBits"
+    "RtlSetBits"
+    "RtlSubAuthorityCountSid"
+    "RtlSubAuthoritySid"
+    "RtlUnicodeStringToInteger"
+    "RtlUniform"
+    "RtlUpdateTimer"
+    "RtlValidSid"
+    "RtlVirtualUnwind2"
+    "RtlWriteRegistryValue"
+    "RtlpNtCreateKey"
+    "RtlpNtEnumerateSubKey"
+    "RtlpNtMakeTemporaryKey"
+    "RtlpNtOpenKey"
+    "RtlpNtSetValueKey"
+    "_atoi64"
+    "_errno"
+    "_i64toa"
+    "_i64toa_s"
+    "_i64tow"
+    "_i64tow_s"
+    "_itoa"
+    "_itoa_s"
+    "_itow"
+    "_itow_s"
+    "_ltoa"
+    "_ltoa_s"
+    "_ltow"
+    "_ltow_s"
+    "_ui64toa"
+    "_ui64toa_s"
+    "_ui64tow"
+    "_ui64tow_s"
+    "_ultoa"
+    "_ultoa_s"
+    "_ultow"
+    "_ultow_s"
+    "_wcstoi64"
+    "_wcstoui64"
+    "_wtoi"
+    "_wtoi64"
+    "_wtol"
+    "abs"
+    "atan"
+    "atan2"
+    "atoi"
+    "atol"
+    "ceil"
+    "cos"
+    "fabs"
+    "floor"
+    "labs"
+    "log"
+    "pow"
+    "sin"
+    "sqrt"
+    "strtol"
+    "strtoul"
+    "tan"
+    "wcstol"
+    "wcstoul"
+]
+
+/// Return the canonical export name for slot `id` (`0..225`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[i].clone())
+}
+
+/// Return the paired `Zw*` syscall alias for an `Nt[A-Z]*` export name.
+pub fn zw_alias_for_name(name: str) -> Option<str> {
+    if name.len() > 2u64
+        && name.byte(0u64) == 78u8
+        && name.byte(1u64) == 116u8
+        && name.byte(2u64) >= 65u8
+        && name.byte(2u64) <= 90u8
+    {
+        return .Some(str_concat("Zw", str_slice_copy(name, 2u64, name.len())))
+    }
+    .None
+}
+
+/// Return `true` when `id` is one of the 11 CRT `f64` math exports expecting
+/// `XMM0`/`XMM1` arguments and returning in `XMM0`.
+pub fn is_xmm_export_id(id: u32) -> bool {
+    match id {
+        207u32 | 208u32 | 211u32 | 212u32 | 213u32 | 214u32 | 216u32 | 217u32 | 218u32 | 219u32 | 222u32 => true
+        _ => false
+    }
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i32 }
+        if ab > bb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn find_canonical_id(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let ord = cmp_str_bytes(EXPORT_NAMES[mid], name)
+        if ord < 0i32 {
+            lo = mid + 1u64
+        } else if ord > 0i32 {
+            hi = mid
+        } else {
+            return .Some(low_u32(mid))
+        }
+    }
+    .None
+}
+
+/// Look up the canonical slot ID for either a canonical export name or its
+/// paired `Zw[A-Z]*` syscall alias.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    if find_canonical_id(name) is .Some(id) {
+        return .Some(id)
+    }
+    if name.len() > 2u64
+        && name.byte(0u64) == 90u8
+        && name.byte(1u64) == 119u8
+        && name.byte(2u64) >= 65u8
+        && name.byte(2u64) <= 90u8
+    {
+        let nt = str_concat("Nt", str_slice_copy(name, 2u64, name.len()))
+        return find_canonical_id(nt)
+    }
+    .None
+}
+
+/// `win32_ntdll_d` exports zero `.DataPtr` symbols.
+pub fn data_exports() -> Vec<DataExport> {
+    []
+}
+
+priv fn register_fn_entry(
+    mut reg: win32_abi_core.DllRegistry,
+    move name: str,
+    va: u64,
+) -> bool {
+    let key: win32_abi_core.ExportKey = .Name(name)
+    if reg.contains_direct(NTDLL_DLL, key) {
+        if (try reg.resolve_detailed(NTDLL_DLL, key)) is .Ok(res) {
+            if res.hops == 0u64 {
+                match res.target {
+                    .FnPtr(_) | .DataPtr(_) => return false
+                    _ => {}
+                }
+            }
+        }
+    }
+    reg.register_export(NTDLL_DLL, move key, .FnPtr(va))
+    true
+}
+
+/// Register all 225 canonical `ntdll.dll` exports and 66 paired `Zw*` aliases
+/// (sharing each `Nt[A-Z]*` export's exact `FnPtr` token VA) at `(base, stride)`.
+/// Preserves existing direct `.FnPtr`/`.DataPtr` entries while upgrading
+/// `.WineStub`/`.Forward` placeholders. Returns the count of names registered.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let inserted: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        let name = EXPORT_NAMES[i]
+        if register_fn_entry(mut reg, name.clone(), va) {
+            inserted += 1u64
+        }
+        if zw_alias_for_name(name) is .Some(zw) {
+            if register_fn_entry(mut reg, move zw, va) {
+                inserted += 1u64
+            }
+        }
+    }
+    inserted
+}
+
+/// Register all `win32_ntdll_d` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}

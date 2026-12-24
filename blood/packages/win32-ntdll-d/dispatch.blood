@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and slice 0x1F submodules
+// (Wine 12.0-rc2 dlls/ntdll/ntdll.spec, Copyright 1993-2026 the Wine project authors).
+
+/// Token decoding and Win64 dispatch tables for all 225 canonical `ntdll.dll`
+/// part D exports (slot `0x1F`; split across 4 `match` functions, max 57 arms).
+namespace win32_ntdll_d
+
+pub fn dispatch_token(id: u32) -> Option<u64> {
+    let i = id.to_u64()
+    if i >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + i * DISPATCH_STRIDE)
+}
+
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(low_u32(idx))
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn ok_rax(rax: u64) -> Option<DispatchResult> {
+    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
+priv fn ok_xmm(v: f64) -> Option<DispatchResult> {
+    .Some(DispatchResult { rax: 0u64, xmm0: v.to_bits(), returns_xmm0: true })
+}
+
+priv fn dispatch_range_0(
+    mut st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match id {
+        0u32 => ok_rax(alpc_get_header_size(a.u32(0u64)))
+        1u32 => ok_rax(alpc_get_message_attribute(a.arg(0u64), a.u32(1u64)))
+        2u32 => ok_rax(ret_i32(alpc_initialize_message_attribute(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))))
+        3u32 => ok_rax(ret_i32(ldr_access_resource(st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))))
+        4u32 => ok_rax(ret_i32(ldr_disable_thread_callouts_for_dll(a.arg(0u64))))
+        5u32 => ok_rax(ret_i32(ldr_enum_resources(st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))))
+        6u32 => ok_rax(ret_i32(ldr_enumerate_loaded_modules(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        7u32 => ok_rax(ret_i32(ldr_find_resource_directory_u(st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64))))
+        8u32 => ok_rax(ret_i32(ldr_find_resource_u(st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64))))
+        9u32 => ok_rax(ret_u8(ldr_flush_alternate_resource_modules(mut st)))
+        10u32 => ok_rax(ret_i32(ldr_load_alternate_resource_module(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64))))
+        11u32 => ok_rax(ldr_process_relocation_block(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64)))
+        12u32 => ok_rax(ret_i32(ldr_query_image_file_execution_options(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64))))
+        13u32 => ok_rax(ret_i32(ldr_query_process_module_information(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        14u32 => ok_rax(ldr_resolve_delay_loaded_api(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.u32(5u64)))
+        15u32 => ok_rax(ret_u8(ldr_unload_alternate_resource_module(mut st, a.arg(0u64))))
+        16u32 => ok_rax(ret_i32(nt_access_check_by_type_and_audit_alarm(
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64),
+            a.u32(6u64), a.u32(7u64), a.u32(8u64), a.arg(9u64), a.u32(10u64), a.arg(11u64),
+            a.u8(12u64), a.arg(13u64), a.arg(14u64), a.arg(15u64),
+        )))
+        17u32 => ok_rax(ret_i32(nt_add_atom(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        18u32 => ok_rax(ret_i32(nt_adjust_groups_token(a.arg(0u64), a.u8(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        19u32 => ok_rax(ret_i32(nt_adjust_privileges_token(a.arg(0u64), a.u8(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        20u32 => ok_rax(ret_i32(nt_alert_multiple_thread_by_thread_id(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        21u32 => ok_rax(ret_i32(nt_alert_resume_thread(a.arg(0u64), a.arg(1u64))))
+        22u32 => ok_rax(ret_i32(nt_alert_thread(a.arg(0u64))))
+        23u32 => ok_rax(ret_i32(nt_alert_thread_by_thread_id(a.arg(0u64))))
+        24u32 => ok_rax(ret_i32(nt_compare_tokens(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        25u32 => ok_rax(ret_i32(nt_create_key(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64))))
+        26u32 => ok_rax(ret_i32(nt_create_keyed_event(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64))))
+        27u32 => ok_rax(ret_i32(nt_create_mailslot_file(
+            a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64),
+            a.u32(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64),
+        )))
+        28u32 => ok_rax(ret_i32(nt_create_named_pipe_file(
+            a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64),
+            a.u32(4u64), a.u32(5u64), a.u32(6u64), a.u32(7u64),
+            a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64), a.arg(12u64), a.arg(13u64),
+        )))
+        29u32 => ok_rax(ret_i32(nt_create_section_ex(
+            a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64),
+            a.u32(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        30u32 => ok_rax(ret_i32(nt_create_user_process(
+            mut st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.u32(3u64),
+            a.arg(4u64), a.arg(5u64), a.u32(6u64), a.u32(7u64),
+            a.arg(8u64), a.arg(9u64), a.arg(10u64),
+        )))
+        31u32 => ok_rax(ret_i32(nt_delete_atom(a.u32(0u64))))
+        32u32 => ok_rax(ret_i32(nt_delete_key(a.arg(0u64))))
+        33u32 => ok_rax(ret_i32(nt_delete_value_key(a.arg(0u64), a.arg(1u64))))
+        34u32 => ok_rax(ret_i32(nt_duplicate_token(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u8(3u64), a.u32(4u64), a.arg(5u64))))
+        35u32 => ok_rax(ret_i32(nt_enumerate_key(a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64))))
+        36u32 => ok_rax(ret_i32(nt_filter_token(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))))
+        37u32 => ok_rax(ret_i32(nt_find_atom(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        38u32 => ok_rax(ret_i32(nt_flush_key(a.arg(0u64))))
+        39u32 => ok_rax(ret_i32(nt_fs_control_file(
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64),
+            a.u32(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64), a.arg(9u64),
+        )))
+        40u32 => ok_rax(ret_i32(nt_get_next_process(mut st, a.arg(0u64), a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))))
+        41u32 => ok_rax(ret_i32(nt_impersonate_anonymous_token(a.arg(0u64))))
+        42u32 => ok_rax(ret_i32(nt_map_view_of_section_ex(
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64),
+            a.u32(5u64), a.u32(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        43u32 => ok_rax(ret_i32(nt_notify_change_key(
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64),
+            a.u32(5u64), a.u8(6u64), a.arg(7u64), a.arg(8u64), a.u8(9u64),
+        )))
+        44u32 => ok_rax(ret_i32(nt_notify_change_multiple_keys(
+            a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64),
+            a.arg(6u64), a.u32(7u64), a.u8(8u64), a.arg(9u64), a.arg(10u64), a.u8(11u64),
+        )))
+        45u32 => ok_rax(ret_i32(nt_open_event(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        46u32 => ok_rax(ret_i32(nt_open_key_ex(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64))))
+        47u32 => ok_rax(ret_i32(nt_open_keyed_event(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        48u32 => ok_rax(ret_i32(nt_open_mutant(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        49u32 => ok_rax(ret_i32(nt_open_process_token_ex(a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64))))
+        50u32 => ok_rax(ret_i32(nt_open_semaphore(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        51u32 => ok_rax(ret_i32(nt_open_thread_token(mut st, a.arg(0u64), a.u32(1u64), a.u8(2u64), a.arg(3u64))))
+        52u32 => ok_rax(ret_i32(nt_open_thread_token_ex(mut st, a.arg(0u64), a.u32(1u64), a.u8(2u64), a.u32(3u64), a.arg(4u64))))
+        53u32 => ok_rax(ret_i32(nt_open_timer(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        54u32 => ok_rax(ret_i32(nt_query_event(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        55u32 => ok_rax(ret_i32(nt_query_information_atom(a.u32(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        56u32 => ok_rax(ret_i32(nt_query_information_token(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_1(
+    mut st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match id {
+        57u32 => ok_rax(ret_i32(nt_query_io_completion(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        58u32 => ok_rax(ret_i32(nt_query_key(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        59u32 => ok_rax(ret_i32(nt_query_license_value(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        60u32 => ok_rax(ret_i32(nt_query_mutant(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        61u32 => ok_rax(ret_i32(nt_query_security_object(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        62u32 => ok_rax(ret_i32(nt_query_semaphore(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        63u32 => ok_rax(ret_i32(nt_query_timer(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))))
+        64u32 => ok_rax(ret_i32(nt_queue_apc_thread(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))))
+        65u32 => ok_rax(ret_i32(nt_queue_apc_thread_ex(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64))))
+        66u32 => ok_rax(ret_i32(nt_queue_apc_thread_ex2(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64))))
+        67u32 => ok_rax(ret_i32(nt_release_keyed_event(a.arg(0u64), a.arg(1u64), a.u8(2u64), a.arg(3u64))))
+        68u32 => ok_rax(ret_i32(nt_rename_key(a.arg(0u64), a.arg(1u64))))
+        69u32 => ok_rax(ret_i32(nt_resume_process(st, a.arg(0u64))))
+        70u32 => ok_rax(ret_i32(nt_rollback_transaction(a.arg(0u64), a.u8(1u64))))
+        71u32 => ok_rax(ret_i32(nt_set_event_boost_priority(a.arg(0u64))))
+        72u32 => ok_rax(ret_i32(nt_set_information_key(a.arg(0u64), a.i32(1u64), a.arg(2u64), a.u32(3u64))))
+        73u32 => ok_rax(ret_i32(nt_set_information_object(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64))))
+        74u32 => ok_rax(ret_i32(nt_set_information_token(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64))))
+        75u32 => ok_rax(ret_i32(nt_set_security_object(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        76u32 => ok_rax(ret_i32(nt_set_value_key(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64))))
+        77u32 => ok_rax(ret_i32(nt_signal_and_wait_for_single_object(a.arg(0u64), a.arg(1u64), a.u8(2u64), a.arg(3u64))))
+        78u32 => ok_rax(ret_i32(nt_suspend_process(st, a.arg(0u64))))
+        79u32 => ok_rax(ret_i32(nt_unmap_view_of_section_ex(a.arg(0u64), a.arg(1u64), a.u32(2u64))))
+        80u32 => ok_rax(ret_i32(nt_wait_for_alert_by_thread_id(a.arg(0u64), a.arg(1u64))))
+        81u32 => ok_rax(ret_i32(nt_wait_for_keyed_event(a.arg(0u64), a.arg(1u64), a.u8(2u64), a.arg(3u64))))
+        82u32 => ok_rax(pfx_find_prefix(a.arg(0u64), a.arg(1u64)))
+        83u32 => {
+            pfx_initialize(a.arg(0u64))
+            ok_rax(0u64)
+        }
+        84u32 => ok_rax(ret_u8(pfx_insert_prefix(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        85u32 => {
+            pfx_remove_prefix(a.arg(0u64), a.arg(1u64))
+            ok_rax(0u64)
+        }
+        86u32 => ok_rax(rtl_address_in_section_table(a.arg(0u64), a.arg(1u64), a.u32(2u64)))
+        87u32 => ok_rax(ret_i32(rtl_adjust_privilege(mut st, a.u32(0u64), a.u8(1u64), a.u8(2u64), a.arg(3u64))))
+        88u32 => ok_rax(ret_u8(rtl_are_all_accesses_granted(a.u32(0u64), a.u32(1u64))))
+        89u32 => ok_rax(ret_u8(rtl_are_any_accesses_granted(a.u32(0u64), a.u32(1u64))))
+        90u32 => ok_rax(ret_u8(rtl_are_bits_clear(a.arg(0u64), a.u32(1u64), a.u32(2u64))))
+        91u32 => ok_rax(ret_u8(rtl_are_bits_set(a.arg(0u64), a.u32(1u64), a.u32(2u64))))
+        92u32 => ok_rax(ret_i32(rtl_char_to_integer(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        93u32 => ok_rax(ret_i32(rtl_check_registry_key(a.u32(0u64), a.arg(1u64))))
+        94u32 => {
+            rtl_clear_all_bits(a.arg(0u64))
+            ok_rax(0u64)
+        }
+        95u32 => {
+            rtl_clear_bits(a.arg(0u64), a.u32(1u64), a.u32(2u64))
+            ok_rax(0u64)
+        }
+        96u32 => ok_rax(ret_u32(rtl_compute_crc32(a.u32(0u64), a.arg(1u64), a.i32(2u64))))
+        97u32 => ok_rax(ret_i32(rtl_convert_sid_to_unicode_string(mut st, a.arg(0u64), a.arg(1u64), a.u8(2u64))))
+        98u32 => {
+            rtl_copy_luid(a.arg(0u64), a.arg(1u64))
+            ok_rax(0u64)
+        }
+        99u32 => {
+            rtl_copy_luid_and_attributes_array(a.u32(0u64), a.arg(1u64), a.arg(2u64))
+            ok_rax(0u64)
+        }
+        100u32 => ok_rax(ret_i32(rtl_copy_sid(a.u32(0u64), a.arg(1u64), a.arg(2u64))))
+        101u32 => ok_rax(ret_i32(rtl_create_registry_key(a.u32(0u64), a.arg(1u64))))
+        102u32 => ok_rax(ret_i32(rtl_create_timer(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.u32(4u64), a.u32(5u64), a.u32(6u64))))
+        103u32 => ok_rax(ret_i32(rtl_create_timer_queue(a.arg(0u64))))
+        104u32 => ok_rax(ret_i32(rtl_create_user_process(
+            mut st, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64),
+            a.arg(5u64), a.u8(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        )))
+        105u32 => ok_rax(ret_i32(rtl_default_np_acl(mut st, a.arg(0u64))))
+        106u32 => ok_rax(ret_i32(rtl_delete_registry_value(a.u32(0u64), a.arg(1u64), a.arg(2u64))))
+        107u32 => ok_rax(ret_i32(rtl_delete_timer(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        108u32 => ok_rax(ret_i32(rtl_delete_timer_queue_ex(a.arg(0u64), a.arg(1u64))))
+        109u32 => ok_rax(ret_i32(rtl_deregister_wait(a.arg(0u64))))
+        110u32 => ok_rax(ret_i32(rtl_deregister_wait_ex(a.arg(0u64), a.arg(1u64))))
+        111u32 => ok_rax(ret_u8(rtl_equal_luid(a.arg(0u64), a.arg(1u64))))
+        112u32 => ok_rax(ret_i32(rtl_equal_prefix_sid(a.arg(0u64), a.arg(1u64))))
+        113u32 => ok_rax(ret_i32(rtl_equal_sid(a.arg(0u64), a.arg(1u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_2(
+    st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match id {
+        114u32 => ok_rax(ret_u32(rtl_find_clear_bits(a.arg(0u64), a.u32(1u64), a.u32(2u64))))
+        115u32 => ok_rax(ret_u32(rtl_find_clear_runs(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.u8(3u64))))
+        116u32 => ok_rax(rtl_find_exported_routine_by_name(a.arg(0u64), a.arg(1u64)))
+        117u32 => ok_rax(ret_u32(rtl_find_last_backward_run_clear(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        118u32 => ok_rax(ret_u32(rtl_find_last_backward_run_set(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        119u32 => ok_rax(ret_i8(rtl_find_least_significant_bit(a.arg(0u64))))
+        120u32 => ok_rax(ret_u32(rtl_find_longest_run_clear(a.arg(0u64), a.arg(1u64))))
+        121u32 => ok_rax(ret_u32(rtl_find_longest_run_set(a.arg(0u64), a.arg(1u64))))
+        122u32 => ok_rax(ret_i32(rtl_find_message(st, a.arg(0u64), a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64))))
+        123u32 => ok_rax(ret_i8(rtl_find_most_significant_bit(a.arg(0u64))))
+        124u32 => ok_rax(ret_u32(rtl_find_next_forward_run_clear(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        125u32 => ok_rax(ret_u32(rtl_find_next_forward_run_set(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        126u32 => ok_rax(ret_u32(rtl_find_set_bits(a.arg(0u64), a.u32(1u64), a.u32(2u64))))
+        127u32 => ok_rax(ret_u32(rtl_find_set_runs(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.u8(3u64))))
+        128u32 => ok_rax(ret_i32(rtl_format_message(
+            a.arg(0u64), a.u32(1u64), a.u8(2u64), a.u8(3u64), a.u8(4u64),
+            a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64),
+        )))
+        129u32 => ok_rax(ret_i32(rtl_format_message_ex(
+            a.arg(0u64), a.u32(1u64), a.u8(2u64), a.u8(3u64), a.u8(4u64),
+            a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64), a.u32(9u64),
+        )))
+        130u32 => ok_rax(rtl_identifier_authority_sid(a.arg(0u64)))
+        131u32 => ok_rax(rtl_image_directory_entry_to_data(a.arg(0u64), a.i32(1u64), a.u16(2u64), a.arg(3u64)))
+        132u32 => ok_rax(rtl_image_nt_header(a.arg(0u64)))
+        133u32 => ok_rax(rtl_image_rva_to_section(a.arg(0u64), a.arg(1u64), a.u32(2u64)))
+        134u32 => ok_rax(rtl_image_rva_to_va(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64)))
+        135u32 => ok_rax(ret_i32(rtl_impersonate_self(a.u32(0u64))))
+        136u32 => ok_rax(ret_i32(rtl_initialize_sid(a.arg(0u64), a.arg(1u64), a.u8(2u64))))
+        137u32 => ok_rax(ret_i32(rtl_int64_to_unicode_string(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        138u32 => ok_rax(ret_i32(rtl_integer_to_char(a.u32(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64))))
+        139u32 => ok_rax(ret_i32(rtl_integer_to_unicode_string(a.u32(0u64), a.u32(1u64), a.arg(2u64))))
+        140u32 => ok_rax(rtl_ipv4_address_to_string_a(a.arg(0u64), a.arg(1u64)))
+        141u32 => ok_rax(ret_i32(rtl_ipv4_address_to_string_ex_a(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        142u32 => ok_rax(ret_i32(rtl_ipv4_address_to_string_ex_w(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        143u32 => ok_rax(rtl_ipv4_address_to_string_w(a.arg(0u64), a.arg(1u64)))
+        144u32 => ok_rax(ret_i32(rtl_ipv4_string_to_address_a(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        145u32 => ok_rax(ret_i32(rtl_ipv4_string_to_address_ex_a(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        146u32 => ok_rax(ret_i32(rtl_ipv4_string_to_address_ex_w(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        147u32 => ok_rax(ret_i32(rtl_ipv4_string_to_address_w(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))))
+        148u32 => ok_rax(rtl_ipv6_address_to_string_a(a.arg(0u64), a.arg(1u64)))
+        149u32 => ok_rax(ret_i32(rtl_ipv6_address_to_string_ex_a(a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))))
+        150u32 => ok_rax(ret_i32(rtl_ipv6_address_to_string_ex_w(a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))))
+        151u32 => ok_rax(rtl_ipv6_address_to_string_w(a.arg(0u64), a.arg(1u64)))
+        152u32 => ok_rax(ret_i32(rtl_ipv6_string_to_address_a(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        153u32 => ok_rax(ret_i32(rtl_ipv6_string_to_address_ex_a(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))))
+        154u32 => ok_rax(ret_i32(rtl_ipv6_string_to_address_ex_w(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))))
+        155u32 => ok_rax(ret_i32(rtl_ipv6_string_to_address_w(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        156u32 => ok_rax(ret_i32(rtl_large_integer_to_char(a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64))))
+        157u32 => ok_rax(ret_u32(rtl_length_required_sid(a.u32(0u64))))
+        158u32 => ok_rax(ret_u32(rtl_length_sid(a.arg(0u64))))
+        159u32 => ok_rax(rtl_lookup_function_table(a.arg(0u64), a.arg(1u64), a.arg(2u64)))
+        160u32 => {
+            rtl_map_generic_mask(a.arg(0u64), a.arg(1u64))
+            ok_rax(0u64)
+        }
+        161u32 => ok_rax(ret_u32(rtl_number_of_clear_bits(a.arg(0u64))))
+        162u32 => ok_rax(ret_i32(rtl_queue_work_item(a.arg(0u64), a.arg(1u64), a.u32(2u64))))
+        163u32 => ok_rax(ret_i32(rtl_register_wait(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.u32(4u64), a.u32(5u64))))
+        164u32 => {
+            rtl_set_all_bits(a.arg(0u64))
+            ok_rax(0u64)
+        }
+        165u32 => {
+            rtl_set_bits(a.arg(0u64), a.u32(1u64), a.u32(2u64))
+            ok_rax(0u64)
+        }
+        166u32 => ok_rax(rtl_sub_authority_count_sid(a.arg(0u64)))
+        167u32 => ok_rax(rtl_sub_authority_sid(a.arg(0u64), a.u32(1u64)))
+        168u32 => ok_rax(ret_i32(rtl_unicode_string_to_integer(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        169u32 => ok_rax(ret_u32(rtl_uniform(a.arg(0u64))))
+        170u32 => ok_rax(ret_i32(rtl_update_timer(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.u32(3u64))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_3(
+    mut st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match id {
+        171u32 => ok_rax(ret_u8(rtl_valid_sid(a.arg(0u64))))
+        172u32 => ok_rax(ret_i32(rtl_virtual_unwind2(
+            a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64), a.u32(12u64),
+        )))
+        173u32 => ok_rax(ret_i32(rtl_write_registry_value(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64))))
+        174u32 => ok_rax(ret_i32(rtlp_nt_create_key(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64))))
+        175u32 => ok_rax(ret_i32(rtlp_nt_enumerate_sub_key(a.arg(0u64), a.arg(1u64), a.u32(2u64))))
+        176u32 => ok_rax(ret_i32(rtlp_nt_make_temporary_key(a.arg(0u64))))
+        177u32 => ok_rax(ret_i32(rtlp_nt_open_key(a.arg(0u64), a.u32(1u64), a.arg(2u64))))
+        178u32 => ok_rax(ret_i32(rtlp_nt_set_value_key(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64))))
+        179u32 => ok_rax(ret_i64(crt_atoi64(a.arg(0u64))))
+        180u32 => ok_rax(crt_errno(mut st))
+        181u32 => ok_rax(crt_i64toa(a.i64(0u64), a.arg(1u64), a.i32(2u64)))
+        182u32 => ok_rax(ret_i32(crt_i64toa_s(a.i64(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        183u32 => ok_rax(crt_i64tow(a.i64(0u64), a.arg(1u64), a.i32(2u64)))
+        184u32 => ok_rax(ret_i32(crt_i64tow_s(a.i64(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        185u32 => ok_rax(crt_itoa(a.i32(0u64), a.arg(1u64), a.i32(2u64)))
+        186u32 => ok_rax(ret_i32(crt_itoa_s(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        187u32 => ok_rax(crt_itow(a.i32(0u64), a.arg(1u64), a.i32(2u64)))
+        188u32 => ok_rax(ret_i32(crt_itow_s(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        189u32 => ok_rax(crt_itoa(a.i32(0u64), a.arg(1u64), a.i32(2u64)))
+        190u32 => ok_rax(ret_i32(crt_itoa_s(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        191u32 => ok_rax(crt_itow(a.i32(0u64), a.arg(1u64), a.i32(2u64)))
+        192u32 => ok_rax(ret_i32(crt_itow_s(a.i32(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        193u32 => ok_rax(crt_ui64toa(a.arg(0u64), a.arg(1u64), a.i32(2u64)))
+        194u32 => ok_rax(ret_i32(crt_ui64toa_s(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        195u32 => ok_rax(crt_ui64tow(a.arg(0u64), a.arg(1u64), a.i32(2u64)))
+        196u32 => ok_rax(ret_i32(crt_ui64tow_s(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        197u32 => ok_rax(crt_ultoa(a.u32(0u64), a.arg(1u64), a.i32(2u64)))
+        198u32 => ok_rax(ret_i32(crt_ultoa_s(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        199u32 => ok_rax(crt_ultow(a.u32(0u64), a.arg(1u64), a.i32(2u64)))
+        200u32 => ok_rax(ret_i32(crt_ultow_s(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64))))
+        201u32 => ok_rax(ret_i64(crt_wcstoi64(a.arg(0u64), a.arg(1u64), a.i32(2u64))))
+        202u32 => ok_rax(crt_wcstoui64(a.arg(0u64), a.arg(1u64), a.i32(2u64)))
+        203u32 => ok_rax(ret_i32(crt_wtoi(a.arg(0u64))))
+        204u32 => ok_rax(ret_i64(crt_wtoi64(a.arg(0u64))))
+        205u32 => ok_rax(ret_i32(crt_wtoi(a.arg(0u64))))
+        206u32 => ok_rax(ret_i32(crt_abs(a.i32(0u64))))
+        207u32 => ok_xmm(math_atan(xmm.f64_0()))
+        208u32 => ok_xmm(math_atan2(xmm.f64_0(), xmm.f64_1()))
+        209u32 => ok_rax(ret_i32(crt_atoi(a.arg(0u64))))
+        210u32 => ok_rax(ret_i32(crt_atoi(a.arg(0u64))))
+        211u32 => ok_xmm(math_ceil(xmm.f64_0()))
+        212u32 => ok_xmm(math_cos(xmm.f64_0()))
+        213u32 => ok_xmm(math_fabs(xmm.f64_0()))
+        214u32 => ok_xmm(math_floor(xmm.f64_0()))
+        215u32 => ok_rax(ret_i32(crt_abs(a.i32(0u64))))
+        216u32 => ok_xmm(math_log(xmm.f64_0()))
+        217u32 => ok_xmm(math_pow(xmm.f64_0(), xmm.f64_1()))
+        218u32 => ok_xmm(math_sin(xmm.f64_0()))
+        219u32 => ok_xmm(math_sqrt(xmm.f64_0()))
+        220u32 => ok_rax(ret_i32(crt_strtol(a.arg(0u64), a.arg(1u64), a.i32(2u64))))
+        221u32 => ok_rax(ret_u32(crt_strtoul(a.arg(0u64), a.arg(1u64), a.i32(2u64))))
+        222u32 => ok_xmm(math_tan(xmm.f64_0()))
+        223u32 => ok_rax(ret_i32(crt_wcstol(a.arg(0u64), a.arg(1u64), a.i32(2u64))))
+        224u32 => ok_rax(ret_u32(crt_wcstoul(a.arg(0u64), a.arg(1u64), a.i32(2u64))))
+        _ => .None
+    }
+}
+
+pub fn dispatch_by_id_xmm(
+    mut st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if st.destroyed { return .None }
+    if id < 57u32 {
+        dispatch_range_0(mut st, id, a)
+    } else if id < 114u32 {
+        dispatch_range_1(mut st, id, a)
+    } else if id < 171u32 {
+        dispatch_range_2(st, id, a)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_range_3(mut st, id, a, xmm)
+    } else {
+        .None
+    }
+}
+
+pub fn dispatch_by_id(
+    mut st: NtdllDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let z = Win64XmmArgs { xmm0: 0u64, xmm1: 0u64 }
+    match dispatch_by_id_xmm(mut st, id, a, z) {
+        .Some(r) => .Some(r.rax)
+        .None => .None
+    }
+}
+
+pub fn dispatch_va_xmm_at_with_host(
+    mut st: NtdllDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_xmm(mut st, id, a, xmm)
+}
+
+pub fn dispatch_va_xmm_with_host(
+    mut st: NtdllDState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    dispatch_va_xmm_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a, xmm)
+}
+
+pub fn dispatch_va_xmm(
+    mut st: NtdllDState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllDHost.Unavailable } {
+        dispatch_va_xmm_with_host(mut st, va, a, xmm)
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: NtdllDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+pub fn dispatch_va_with_host(
+    mut st: NtdllDState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va_at(
+    mut st: NtdllDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllDHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va(
+    mut st: NtdllDState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllDHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}

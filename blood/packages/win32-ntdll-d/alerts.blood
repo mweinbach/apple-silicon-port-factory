@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/alerts.rs
+// (Wine 12.0-rc2 dlls/ntdll/unix/{thread,sync}.c, tests/sync.c, and
+// server/thread.c, Copyright 1996-1998 Marcus Meissner, 1997, 1999 Alexandre
+// Julliard, 1999-2000 Juergen Schmied, 2003 Eric Pouech and Wine contributors).
+
+/// Managed guest thread alerts and user APCs (9 exports).
+namespace win32_ntdll_d
+
+/// Distinguish an alert delivery from a user APC after an alertable wait wakeup.
+pub fn interruption_status() -> i32 needs { NtdllDHost } {
+    if NtdllDHost.thread_take_alert_delivery() {
+        STATUS_ALERTED
+    } else {
+        STATUS_USER_APC
+    }
+}
+
+priv fn parse_tid(id: u64) -> Option<u32> {
+    if id == 0u64 || id > 0xFFFF_FFFFu64 { .None } else { .Some(low_u32(id)) }
+}
+
+pub fn nt_alert_thread_by_thread_id(id: u64) -> i32 needs { NtdllDHost } {
+    let .Some(tid) = parse_tid(id) else { return STATUS_INVALID_CID }
+    let v = NtdllDHost.alert_validate_tid(tid)
+    if v < 0i32 { return v }
+    let list: [u32; 1] = [tid]
+    NtdllDHost.alert_signal_tids(list)
+}
+
+pub fn nt_alert_multiple_thread_by_thread_id(
+    ids: u64,
+    count: u32,
+    reserved: u64,
+    reserved2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if reserved != 0u64 || reserved2 != 0u64 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if count == 0u32 {
+        return STATUS_SUCCESS
+    }
+    let n = count.to_u64()
+    let .Some(nbytes) = checked_mul64(n, 8u64) else { return STATUS_ACCESS_VIOLATION }
+    if !guest_readable(ids, nbytes) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let seen: Set<u32> = Set.new()
+    let tids: Vec<u32> = []
+    for i in 0u64..n {
+        let .Some(raw) = checked_rd_u64(ids + i * 8u64) else { return STATUS_ACCESS_VIOLATION }
+        let .Some(tid) = parse_tid(raw) else { return STATUS_INVALID_CID }
+        if seen.insert(tid) {
+            let v = NtdllDHost.alert_validate_tid(tid)
+            if v < 0i32 { return v }
+            tids.push(tid)
+        }
+    }
+    NtdllDHost.alert_signal_tids(tids.view_of())
+}
+
+pub fn nt_wait_for_alert_by_thread_id(
+    _address: u64,
+    timeout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try checked_wait_timeout(timeout) {
+        .Err(NtErr.Code(c)) => c
+        .Ok(.Infinite) => NtdllDHost.alert_wait_by_tid(false, 0u64)
+        .Ok(.Nanos(ns)) => NtdllDHost.alert_wait_by_tid(true, ns)
+    }
+}
+
+pub fn nt_alert_thread(handle: u64) -> i32 needs { NtdllDHost } {
+    let v = NtdllDHost.thread_validate_live(handle)
+    if v < 0i32 { return v }
+    NtdllDHost.thread_queue_native_apc(handle, false, 0u64, 0u64, 0u64, 0u64)
+}
+
+pub fn nt_alert_resume_thread(
+    handle: u64,
+    previous: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if previous != 0u64 && !guest_writable(previous, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let status = nt_alert_thread(handle)
+    if status < 0i32 { return status }
+    NtdllDHost.thread_resume(handle, previous)
+}
+
+pub fn nt_queue_apc_thread_ex2(
+    handle: u64,
+    reserve: u64,
+    flags: u32,
+    routine: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let v = NtdllDHost.thread_validate_live(handle)
+    if v < 0i32 { return v }
+    if (flags & not_u32(0x0001_0001u32)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if flags != 0u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if routine != 0u64 {
+        if !NtdllDHost.has_guest_dispatcher() {
+            return STATUS_NOT_SUPPORTED
+        }
+        if NtdllDHost.is_unregistered_host_text(routine) || !guest_readable(routine, 1u64) {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let cb = routine
+    let na = a
+    let nb = b
+    let nc = c
+    if reserve != 0u64 {
+        match NtdllDHost.reserve_stage_apc(reserve, 0u32, routine, a, b, c) {
+            .Err(code) => return code
+            .Ok { cb: scb, a: sa, b: sb, c: sc } => {
+                cb = scb
+                na = sa
+                nb = sb
+                nc = sc
+            }
+        }
+    }
+    NtdllDHost.thread_queue_native_apc(handle, true, cb, na, nb, nc)
+}
+
+pub fn nt_queue_apc_thread_ex(
+    handle: u64,
+    reserve: u64,
+    routine: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    nt_queue_apc_thread_ex2(
+        handle,
+        reserve & not_u64(3u64),
+        low_u32(reserve & 3u64),
+        routine,
+        a,
+        b,
+        c,
+    )
+}
+
+pub fn nt_queue_apc_thread(
+    handle: u64,
+    routine: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    nt_queue_apc_thread_ex2(handle, 0u64, 0u32, routine, a, b, c)
+}
+
+pub fn nt_signal_and_wait_for_single_object(
+    signal: u64,
+    wait: u64,
+    alertable: u8,
+    timeout: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try checked_wait_timeout(timeout) {
+        .Err(NtErr.Code(c)) => c
+        .Ok(.Infinite) => NtdllDHost.signal_and_wait_single(signal, wait, alertable != 0u8, false, 0u64)
+        .Ok(.Nanos(ns)) => NtdllDHost.signal_and_wait_single(signal, wait, alertable != 0u8, true, ns)
+    }
+}

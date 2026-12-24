@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/integer.rs
+// (Wine 12.0-rc2 dlls/ntdll/{rtlstr.c,large_int.c,rtl.c},
+// Copyright 1996-1998 Marcus Meissner, 1999 Alex Korobka,
+// 2000 Alexandre Julliard, 2003 Thomas Mertes, 2025 Zhiyi Zhang for CodeWeavers).
+
+/// NT integer conversions, IEEE 802.3 CRC32 (`RtlComputeCrc32`), and the
+/// seeded `RtlUniform` sequence (8 exports).
+namespace win32_ntdll_d
+
+priv const HEX_UPPER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+priv fn nt_radix(base: u32) -> Option<u32> {
+    match base {
+        0u32 => .Some(10u32)
+        2u32 | 8u32 | 10u32 | 16u32 => .Some(base)
+        _ => .None
+    }
+}
+
+priv fn ascii_digit_radix(ch: i32, radix: u32) -> Option<u32> {
+    let d: u32 = if ch >= 48i32 && ch <= 57i32 {
+        (ch - 48i32).cast_unsigned()
+    } else if ch >= 65i32 && ch <= 90i32 {
+        (ch - 65i32 + 10i32).cast_unsigned()
+    } else if ch >= 97i32 && ch <= 122i32 {
+        (ch - 97i32 + 10i32).cast_unsigned()
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d) } else { .None }
+}
+
+priv fn read_char_at(
+    addr: u64,
+    idx: u64,
+    wide: bool,
+    limit: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        if idx >= limit { return .None }
+        let u = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(addr, idx * 2u64))
+        .Some(u.to_u32().cast_signed())
+    } else {
+        let b = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(addr, idx))
+        if b == 0u8 { return .None }
+        // Match Rust `b as i8 as i32` (sign-extended).
+        .Some(u8_to_i32(b))
+    }
+}
+
+priv fn parse_nt_int(
+    addr: u64,
+    wide: bool,
+    limit: u64,
+    base: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r0) = nt_radix(base) else { return STATUS_INVALID_PARAMETER }
+    let radix = r0
+    if out_va == 0u64 { return STATUS_ACCESS_VIOLATION }
+    let idx: u64 = 0u64
+    while true {
+        let .Some(c) = read_char_at(addr, idx, wide, limit) else { break }
+        if c <= 0x20i32 {
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    let negative = false
+    if read_char_at(addr, idx, wide, limit) is .Some(sc) {
+        if sc == 43i32 {
+            idx += 1u64
+        } else if sc == 45i32 {
+            negative = true
+            idx += 1u64
+        }
+    }
+    // Only base == 0 enables lowercase 0b/0o/0x prefixes.
+    if base == 0u32 {
+        if read_char_at(addr, idx, wide, limit) is .Some(z) {
+            if z == 48i32 {
+                idx += 1u64
+                if read_char_at(addr, idx, wide, limit) is .Some(p) {
+                    if p == 98i32 { radix = 2u32 }
+                    else if p == 111i32 { radix = 8u32 }
+                    else if p == 120i32 { radix = 16u32 }
+                    if radix != 10u32 { idx += 1u64 }
+                }
+            }
+        }
+    }
+    let value: u32 = 0u32
+    while true {
+        let .Some(c) = read_char_at(addr, idx, wide, limit) else { break }
+        let .Some(d) = ascii_digit_radix(c, radix) else { break }
+        value = wrapping_add_u32(wrapping_mul_u32(value, radix), d)
+        idx += 1u64
+    }
+    let final_val = if negative { wrapping_neg_u32(value) } else { value }
+    port_guest_mem.GuestMemSys.wr_u32(out_va, final_val)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_char_to_integer(input: u64, base: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if input == 0u64 { return STATUS_ACCESS_VIOLATION }
+    parse_nt_int(input, false, 0u64, base, out_va)
+}
+
+pub fn rtl_unicode_string_to_integer(
+    input: u64,
+    base: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if input == 0u64 { return STATUS_ACCESS_VIOLATION }
+    let len = port_guest_mem.GuestMemSys.rd_u16(input).to_u64()
+    let buf = port_guest_mem.GuestMemSys.rd_u64(wrapping_add_u64(input, 8u64))
+    let count = len / 2u64
+    if count != 0u64 && buf == 0u64 { return STATUS_ACCESS_VIOLATION }
+    parse_nt_int(buf, true, count, base, out_va)
+}
+
+priv fn format_digits(value_in: u64, base: u32) -> Option<Vec<u8>> {
+    let .Some(r32) = nt_radix(base) else { return .None }
+    let radix = r32.to_u64()
+    let buf: [u8; 64] = [0u8; 64]
+    let start: u64 = 64u64
+    let value = value_in
+    while true {
+        start -= 1u64
+        buf[start] = HEX_UPPER[value % radix]
+        value /= radix
+        if value == 0u64 { break }
+    }
+    let out: Vec<u8> = Vec.with_capacity(64u64 - start)
+    for i in start..64u64 {
+        out.push(buf[i])
+    }
+    .Some(move out)
+}
+
+priv fn int_to_char(value: u64, base: u32, size: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(text) = format_digits(value, base) else { return STATUS_INVALID_PARAMETER }
+    let n = text.len()
+    let cap = size.to_u64()
+    if n > cap { return STATUS_BUFFER_OVERFLOW }
+    if out_va == 0u64 { return STATUS_ACCESS_VIOLATION }
+    guest_write_slice(out_va, text.view_of())
+    if n < cap {
+        port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(out_va, n), 0u8)
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_integer_to_char(value: u32, base: u32, size: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    int_to_char(value.to_u64(), base, size, out_va)
+}
+
+pub fn rtl_large_integer_to_char(
+    value_va: u64,
+    base: u32,
+    size: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if value_va == 0u64 { return STATUS_ACCESS_VIOLATION }
+    int_to_char(port_guest_mem.GuestMemSys.rd_u64(value_va), base, size, out_va)
+}
+
+pub fn rtl_int64_to_unicode_string(
+    value: u64,
+    base: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(text) = format_digits(value, base) else { return STATUS_INVALID_PARAMETER }
+    if out_va == 0u64 { return STATUS_ACCESS_VIOLATION }
+    let n = text.len()
+    let byte_len = (n * 2u64).to_u16()
+    port_guest_mem.GuestMemSys.wr_u16(out_va, byte_len)
+    let max_len = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(out_va, 2u64))
+    if max_len < byte_len + 2u16 { return STATUS_BUFFER_OVERFLOW }
+    let dst = port_guest_mem.GuestMemSys.rd_u64(wrapping_add_u64(out_va, 8u64))
+    if dst == 0u64 { return STATUS_ACCESS_VIOLATION }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, i * 2u64), text[i].to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, n * 2u64), 0u16)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_integer_to_unicode_string(
+    value: u32,
+    base: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    rtl_int64_to_unicode_string(value.to_u64(), base, out_va)
+}
+
+pub fn rtl_compute_crc32(
+    initial: u32,
+    data_va: u64,
+    len: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    // Wine delegates to zlib, where a null-buffer probe returns 0.
+    if data_va == 0u64 { return 0u32 }
+    if len <= 0i32 { return initial }
+    let count = len.cast_unsigned().to_u64()
+    let c = not_u32(initial)
+    for i in 0u64..count {
+        let b = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(data_va, i)).to_u32()
+        c = c ^ b
+        for _ in 0u32..8u32 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB8_8320u32 ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+    }
+    not_u32(c)
+}
+
+pub fn rtl_uniform(seed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if seed_va == 0u64 { return 0u32 }
+    let cur = port_guest_mem.GuestMemSys.rd_u32(seed_va).to_u64()
+    let next = ((cur * 0x7FFF_FFEDu64 + 0x7FFF_FFC3u64) % 0x7FFF_FFFFu64).to_u32()
+    port_guest_mem.GuestMemSys.wr_u32(seed_va, next)
+    next
+}

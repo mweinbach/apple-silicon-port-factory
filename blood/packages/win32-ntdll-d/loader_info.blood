@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/loader_info.rs
+// (Wine 12.0-rc2 dlls/ntdll/{loader,unwind}.c, dlls/ntdll/tests/{rtl,unwind}.c,
+// and include/{winternl,winnt}.h, Copyright the Wine project,
+// Copyright 1995, 1996, 1999, 2003, 2005, 2009, 2019, 2024 Alexandre Julliard,
+// Copyright 2020, 2021 Martin Storsjö,
+// Copyright 2002 Dmitry Timoshkov for CodeWeavers,
+// Copyright 2003 Thomas Mertes,
+// Copyright 2025 Zhiyi Zhang for CodeWeavers).
+
+/// Guest loader snapshots, bounded PE header reader (`GuestImage`/`PeHeaders`),
+/// direct PE export lookup, and static `.pdata` lookup (5 exports).
+namespace win32_ntdll_d
+
+priv const MOD_ARRAY_OFFSET: u64 = 8u64
+priv const MOD_RECORD_SIZE: u64 = 0x128u64
+priv const LDR_ENTRY_FLAGS_OFF: u64 = 0x68u64
+
+@derive(Copy, Eq, Show)
+pub struct GuestImage {
+    pub base: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PeHeaders {
+    pub image: GuestImage
+    pub directories: u64
+    pub count: u32
+}
+
+pub fn gi_range(img: GuestImage, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0u64 { return .None }
+    let .Some(end_off) = checked_add64(offset, bytes) else { return .None }
+    if end_off > img.size { return .None }
+    let .Some(start) = checked_add64(img.base, offset) else { return .None }
+    if checked_add64(start, bytes).is_none() { return .None }
+    .Some(start)
+}
+
+priv fn gi_address(img: GuestImage, rva: u64, bytes: u64) -> Option<u64> {
+    if rva == 0u64 { return .None }
+    gi_range(img, rva, bytes)
+}
+
+priv fn gi_header_bytes(
+    img: GuestImage,
+    offset: u64,
+    n: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let .Some(start) = gi_range(img, offset, n) else { fail .Code(STATUS_INVALID_IMAGE_FORMAT) }
+    if !guest_readable(start, n) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    let .Some(data) = safe_read_vec(start, n) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+    data
+}
+
+pub fn gi_headers(
+    img: GuestImage,
+) -> PeHeaders needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let dos = gi_header_bytes(img, 0u64, 64u64)?
+    let nt = le_u32(dos.view_of(), 60u64).to_u64()
+    if dos[0u64] != 77u8 || dos[1u64] != 90u8 || nt < 64u64 {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let header = gi_header_bytes(img, nt, 84u64)?
+    let opt_size = le_u16(header.view_of(), 20u64).to_u64()
+    let magic = le_u16(header.view_of(), 24u64)
+    let table: u64 = if magic == 0x10Bu16 {
+        96u64
+    } else if magic == 0x20Bu16 {
+        112u64
+    } else {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let size = le_u32(header.view_of(), 80u64).to_u64()
+    if le_u32(header.view_of(), 0u64) != 0x0000_4550u32 || opt_size < table || size > img.size {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let narrowed = GuestImage { base: img.base, size }
+    if gi_range(narrowed, nt + 24u64, opt_size).is_none() {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let directories = nt + 24u64 + table
+    let cnt_b = gi_header_bytes(narrowed, directories - 4u64, 4u64)?
+    let count = le_u32(cnt_b.view_of(), 0u64)
+    if count.to_u64() > (opt_size - table) / 8u64 {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    PeHeaders { image: narrowed, directories, count }
+}
+
+pub fn pe_directory(
+    hdr: PeHeaders,
+    index: u16,
+) -> Option<GuestImage> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if index.to_u32() >= hdr.count { return .None }
+    let slot = gi_header_bytes(hdr.image, hdr.directories + index.to_u64() * 8u64, 8u64)?
+    let rva = le_u32(slot.view_of(), 0u64).to_u64()
+    if rva == 0u64 { return .None }
+    let size = le_u32(slot.view_of(), 4u64).to_u64()
+    let .Some(base) = gi_range(hdr.image, rva, size) else {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    .Some(GuestImage { base, size })
+}
+
+priv fn gi_read_rva(
+    img: GuestImage,
+    rva: u64,
+    n: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let .Some(start) = gi_address(img, rva, n) else { return .None }
+    if !guest_readable(start, n) { return .None }
+    safe_read_vec(start, n)
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn gi_find_export(
+    img: GuestImage,
+    directory: u64,
+    length: u64,
+    target: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if length < 40u64 || target.len() == 0u64 { return .None }
+    if gi_address(img, directory, length).is_none() { return .None }
+    let .Some(header) = gi_read_rva(img, directory, 40u64) else { return .None }
+    let functions = le_u32(header.view_of(), 20u64).to_u64()
+    let names = le_u32(header.view_of(), 24u64).to_u64()
+    let addresses = le_u32(header.view_of(), 28u64).to_u64()
+    let name_rvas = le_u32(header.view_of(), 32u64).to_u64()
+    let ordinals = le_u32(header.view_of(), 36u64).to_u64()
+    let .Some(f_bytes) = checked_mul64(functions, 4u64) else { return .None }
+    let .Some(n_bytes) = checked_mul64(names, 4u64) else { return .None }
+    let .Some(o_bytes) = checked_mul64(names, 2u64) else { return .None }
+    if gi_address(img, addresses, f_bytes).is_none()
+        || gi_address(img, name_rvas, n_bytes).is_none()
+        || gi_address(img, ordinals, o_bytes).is_none()
+    {
+        return .None
+    }
+    let low: u64 = 0u64
+    let high = names
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        let .Some(rb) = gi_read_rva(img, name_rvas + mid * 4u64, 4u64) else { return .None }
+        let rva = le_u32(rb.view_of(), 0u64).to_u64()
+        let .Some(name_addr) = gi_address(img, rva, 1u64) else { return .None }
+        let .Some(candidate) = nul_terminated_bytes(name_addr, 1u64, img.size - rva) else { return .None }
+        let ord = cmp_bytes(candidate.view_of(), target)
+        if ord < 0i32 {
+            low = mid + 1u64
+        } else if ord > 0i32 {
+            high = mid
+        } else {
+            let .Some(ob) = gi_read_rva(img, ordinals + mid * 2u64, 2u64) else { return .None }
+            let idx = le_u16(ob.view_of(), 0u64).to_u64()
+            if idx >= functions { return .None }
+            let .Some(ab) = gi_read_rva(img, addresses + idx * 4u64, 4u64) else { return .None }
+            let result = le_u32(ab.view_of(), 0u64).to_u64()
+            // Forwarders point inside the export directory; return NULL.
+            if result >= directory && result < (directory + length) { return .None }
+            return gi_address(img, result, 1u64)
+        }
+    }
+    .None
+}
+
+pub fn ldr_disable_thread_callouts_for_dll(
+    module: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 || (module & 3u64) != 0u64 { return STATUS_DLL_NOT_FOUND }
+    if !NtdllDHost.has_loader() { return STATUS_NOT_SUPPORTED }
+    if !NtdllDHost.loader_is_module_live(module) { return STATUS_DLL_NOT_FOUND }
+    let saved = get_last_error()
+    let disabled = NtdllDHost.loader_disable_thread_calls(module)
+    set_last_error(saved)
+    if disabled { STATUS_SUCCESS } else { STATUS_DLL_NOT_FOUND }
+}
+
+pub fn ldr_enumerate_loaded_modules(
+    mut st: NtdllDState,
+    reserved: u64,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if reserved != 0u64
+        || callback == 0u64
+        || NtdllDHost.is_unregistered_host_text(callback)
+        || !guest_readable(callback, 1u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !NtdllDHost.has_loader() { return STATUS_NOT_SUPPORTED }
+    let entries = NtdllDHost.loader_loaded_module_entries()
+    if entries.len() == 0u64 { return STATUS_NOT_SUPPORTED }
+    let stop_va = st.alloc_local(4u64, true)
+    if stop_va == 0u64 { return STATUS_NO_MEMORY }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !NtdllDHost.loader_is_module_live(e.base) { continue }
+        let _ = NtdllDHost.call_guest3(callback, e.ldr_entry_va, context, stop_va)
+        if port_guest_mem.GuestMemSys.rd_u8(stop_va) != 0u8 { break }
+    }
+    let _ = st.try_free_alloc(stop_va)
+    STATUS_SUCCESS
+}
+
+priv fn write_proc_module_row(
+    dst: u64,
+    base: u64,
+    size: u32,
+    flags: u32,
+    index: u16,
+    load_count: u16,
+    path: str,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(dst, MOD_RECORD_SIZE)
+    port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, base)
+    port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, base)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 24u64, size)
+    port_guest_mem.GuestMemSys.wr_u32(dst + 28u64, flags)
+    port_guest_mem.GuestMemSys.wr_u16(dst + 32u64, index)
+    port_guest_mem.GuestMemSys.wr_u16(dst + 36u64, load_count)
+    let raw_end = if path.len() < 255u64 { path.len() } else { 255u64 }
+    let end = path.floor_char_boundary(raw_end)
+    let name_offset: u16 = 0u16
+    for i in 0u64..end {
+        let b = path.byte(i)
+        port_guest_mem.GuestMemSys.wr_u8(dst + 0x28u64 + i, b)
+        if b == 92u8 || b == 47u8 { name_offset = (i + 1u64).to_u16() }
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst + 38u64, name_offset)
+}
+
+@derive(Eq, Show)
+priv struct CapturedMod {
+    base: u64
+    size: u32
+    flags: u32
+    load_count: u16
+    path: str
+}
+
+pub fn ldr_query_process_module_information(
+    output: u64,
+    bytes: u32,
+    required: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !NtdllDHost.has_loader() { return STATUS_NOT_SUPPORTED }
+    let entries = NtdllDHost.loader_loaded_module_entries()
+    if entries.len() == 0u64 { return STATUS_NOT_SUPPORTED }
+    let infos = NtdllDHost.loader_loaded_modules()
+    let modules: Vec<CapturedMod> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let found_idx: Option<u64> = .None
+        for j in 0u64..infos.len() {
+            if infos[j].base == e.base {
+                found_idx = .Some(j)
+                break
+            }
+        }
+        let .Some(j) = found_idx else { return STATUS_UNSUCCESSFUL }
+        let .Some(flag_addr) = checked_add64(e.ldr_entry_va, LDR_ENTRY_FLAGS_OFF) else {
+            return STATUS_UNSUCCESSFUL
+        }
+        let .Some(fb) = safe_read_vec(flag_addr, 4u64) else { return STATUS_UNSUCCESSFUL }
+        modules.push(CapturedMod {
+            base: e.base
+            size: infos[j].size
+            flags: le_u32(fb.view_of(), 0u64)
+            load_count: e.load_count
+            path: infos[j].path.clone()
+        })
+    }
+    let total64 = MOD_ARRAY_OFFSET + modules.len() * MOD_RECORD_SIZE
+    if total64 > 0xFFFF_FFFFu64 { return STATUS_INFO_LENGTH_MISMATCH }
+    let total = total64.to_u32()
+    if required != 0u64 {
+        if !checked_wr_u32(required, total) { return STATUS_ACCESS_VIOLATION }
+    }
+    if output == 0u64 && bytes != 0u32 { return STATUS_INVALID_PARAMETER }
+    let b64 = bytes.to_u64()
+    if b64 >= 4u64 {
+        let cap = saturating_sub64(b64, MOD_ARRAY_OFFSET) / MOD_RECORD_SIZE
+        let count = if cap < modules.len() { cap } else { modules.len() }
+        let written = if count == 0u64 { 4u64 } else { MOD_ARRAY_OFFSET + count * MOD_RECORD_SIZE }
+        if !guest_writable(output, written) { return STATUS_ACCESS_VIOLATION }
+        port_guest_mem.GuestMemSys.wr_u32(output, count.to_u32())
+        for i in 0u64..count {
+            write_proc_module_row(
+                output + MOD_ARRAY_OFFSET + i * MOD_RECORD_SIZE,
+                modules[i].base,
+                modules[i].size,
+                modules[i].flags,
+                i.to_u16(),
+                modules[i].load_count,
+                modules[i].path.clone(),
+            )
+        }
+    }
+    if bytes < total { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_SUCCESS }
+}
+
+pub fn rtl_find_exported_routine_by_name(
+    module: u64,
+    name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 || (module & 3u64) != 0u64 || name < 0x10000u64 { return 0u64 }
+    let .Some(info) = NtdllDHost.loader_module_image_info(module) else { return 0u64 }
+    let img = GuestImage { base: module, size: info.size.to_u64() }
+    let .Ok(hdr) = try gi_headers(img) else { return 0u64 }
+    let .Ok(dir_opt) = try pe_directory(hdr, 0u16) else { return 0u64 }
+    let .Some(dir) = dir_opt else { return 0u64 }
+    let .Some(target) = nul_terminated_bytes(name, 1u64, DEFAULT_MAX_STR_LEN) else { return 0u64 }
+    gi_find_export(hdr.image, dir.base - module, dir.size, target.view_of()) ?? 0u64
+}
+
+pub fn rtl_lookup_function_table(
+    pc: u64,
+    base_out: u64,
+    length_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !NtdllDHost.has_loader() { return 0u64 }
+    let .Some(module) = NtdllDHost.loader_module_from_address(pc) else { return 0u64 }
+    let .Some(info) = NtdllDHost.loader_module_image_info(module) else { return 0u64 }
+    let img = GuestImage { base: module, size: info.size.to_u64() }
+    let .Ok(hdr) = try gi_headers(img) else { return 0u64 }
+    if pc < module || (pc - module) >= hdr.image.size { return 0u64 }
+    if base_out == 0u64 || length_out == 0u64 { return 0u64 }
+    if !guest_writable(base_out, 8u64) || !guest_writable(length_out, 4u64) { return 0u64 }
+    if spans_overlap(base_out, 8u64, length_out, 4u64) { return 0u64 }
+    // Publish image base even when no exception directory exists.
+    port_guest_mem.GuestMemSys.wr_u64(base_out, module)
+    let .Ok(tbl_opt) = try pe_directory(hdr, 3u16) else { return 0u64 }
+    let .Some(tbl) = tbl_opt else { return 0u64 }
+    if !guest_readable(tbl.base, tbl.size) { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(length_out, tbl.size.to_u32())
+    tbl.base
+}

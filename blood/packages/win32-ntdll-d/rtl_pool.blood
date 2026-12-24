@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/rtl_pool.rs
+// (Wine 12.0-rc2 dlls/ntdll/threadpool.c, Copyright 2006 Robert Shearman,
+// 2014-2016 Sebastian Lackner).
+
+/// Legacy native thread pool wrappers (9 exports).
+namespace win32_ntdll_d
+
+priv fn tp_err_to_status(code: u32) -> i32 {
+    match code {
+        0u32 => STATUS_SUCCESS
+        ERROR_IO_PENDING => STATUS_PENDING
+        ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE
+        ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER
+        ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY
+        ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED
+        ERROR_NOACCESS => STATUS_ACCESS_VIOLATION
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+pub fn rtl_queue_work_item(
+    callback: u64,
+    context: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_queue_work_item(callback, context, flags)
+    set_last_error(saved)
+    tp_err_to_status(err)
+}
+
+pub fn rtl_create_timer_queue(
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if out == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !guest_writable(out, 8u64) { return STATUS_ACCESS_VIOLATION }
+    let queue = NtdllDHost.tp_create_timer_queue()
+    if queue == 0u64 { return STATUS_NO_MEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(out, queue)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_create_timer(
+    queue: u64,
+    out: u64,
+    callback: u64,
+    context: u64,
+    due: u32,
+    period: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_create_timer(out, queue, callback, context, due, period, flags)
+    set_last_error(saved)
+    tp_err_to_status(err)
+}
+
+pub fn rtl_update_timer(
+    queue: u64,
+    timer: u64,
+    due: u32,
+    period: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_change_timer(queue, timer, due, period)
+    set_last_error(saved)
+    tp_err_to_status(err)
+}
+
+pub fn rtl_delete_timer(
+    queue: u64,
+    timer: u64,
+    completion: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if timer == 0u64 { return STATUS_INVALID_PARAMETER_1 }
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_delete_timer(queue, timer, completion)
+    set_last_error(saved)
+    tp_err_to_status(err)
+}
+
+pub fn rtl_delete_timer_queue_ex(
+    queue: u64,
+    completion: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_delete_timer_queue_ex(queue, completion)
+    set_last_error(saved)
+    let status = tp_err_to_status(err)
+    if status == STATUS_SUCCESS && completion != INVALID_HANDLE_VALUE {
+        STATUS_PENDING
+    } else {
+        status
+    }
+}
+
+pub fn rtl_register_wait(
+    out: u64,
+    object: u64,
+    callback: u64,
+    context: u64,
+    timeout: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_register_wait(out, object, callback, context, timeout, flags)
+    set_last_error(saved)
+    tp_err_to_status(err)
+}
+
+pub fn rtl_deregister_wait_ex(
+    handle: u64,
+    completion: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let saved = get_last_error()
+    let err = NtdllDHost.tp_unregister_wait_ex(handle, completion)
+    set_last_error(saved)
+    tp_err_to_status(err)
+}
+
+pub fn rtl_deregister_wait(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    rtl_deregister_wait_ex(handle, 0u64)
+}

@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/global_atoms.rs
+// (Wine 12.0-rc2 dlls/ntdll/unix/sync.c, server/atom.c, include/winternl.h,
+// and dlls/ntdll/tests/atom.c, Copyright 1996-1998 Marcus Meissner,
+// 1997, 1999, 2000 Alexandre Julliard, 1999, 2000 Juergen Schmied,
+// 2000 Turchanov Sergei, 2003 Eric Pouech, 2003 Gyorgy 'Nog' Jeney).
+
+/// Native process-scoped global atom table calls (4 exports).
+namespace win32_ntdll_d
+
+priv const ATOM_FIRST_STRING: u16 = 0xC000u16
+priv const ATOM_NAME_UNITS: u64 = 255u64
+priv const ATOM_BASIC_SIZE: u64 = 8u64
+
+priv fn atom_lookup(
+    name: u64,
+    length: u32,
+    atom_out: u64,
+    add: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !guest_writable(atom_out, 2u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let value: u16 = 0u16
+    let status: i32 = STATUS_SUCCESS
+    if name <= 0xFFFFu64 {
+        let v = low_u16(name)
+        if v == 0u16 || v >= ATOM_FIRST_STRING {
+            return STATUS_INVALID_PARAMETER
+        }
+        value = v
+    } else {
+        let units = (length / 2u32).to_u64()
+        if units == 0u64 {
+            return STATUS_OBJECT_NAME_INVALID
+        }
+        if units > ATOM_NAME_UNITS {
+            return STATUS_INVALID_PARAMETER
+        }
+        let nbytes = units * 2u64
+        if !guest_readable(name, nbytes) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let raw = guest_read_vec(name, nbytes)
+        let storage: Vec<u16> = Vec.with_capacity(units)
+        for i in 0u64..units {
+            storage.push(le_u16(raw.view_of(), i * 2u64))
+        }
+        match NtdllDHost.global_atom_lookup(storage.view_of(), add) {
+            .Ok(v) => {
+                value = v
+                status = STATUS_SUCCESS
+            }
+            .Err(ERROR_FILE_NOT_FOUND) => {
+                value = 0u16
+                status = STATUS_OBJECT_NAME_NOT_FOUND
+            }
+            .Err(ERROR_NOT_ENOUGH_MEMORY) => {
+                value = 0u16
+                status = STATUS_NO_MEMORY
+            }
+            .Err(ERROR_NOT_SUPPORTED) => {
+                value = 0u16
+                status = STATUS_NOT_SUPPORTED
+            }
+            .Err(_) => {
+                value = 0u16
+                status = STATUS_INVALID_PARAMETER
+            }
+        }
+    }
+    if !checked_wr_u16(atom_out, value) {
+        if add && value >= ATOM_FIRST_STRING {
+            let _ = nt_delete_atom(value.to_u32())
+        }
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+pub fn nt_add_atom(
+    name: u64,
+    length: u32,
+    atom_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    atom_lookup(name, length, atom_out, true)
+}
+
+pub fn nt_find_atom(
+    name: u64,
+    length: u32,
+    atom_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    atom_lookup(name, length, atom_out, false)
+}
+
+pub fn nt_delete_atom(
+    raw_atom: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let value = u32_low_u16(raw_atom)
+    if value == 0u16 { return STATUS_INVALID_HANDLE }
+    if value < ATOM_FIRST_STRING { return STATUS_SUCCESS }
+    let saved = get_last_error()
+    let failed = NtdllDHost.global_atom_delete(value) != 0u16
+    set_last_error(saved)
+    if failed { STATUS_INVALID_HANDLE } else { STATUS_SUCCESS }
+}
+
+priv fn format_int_atom_units(atom: u16) -> Vec<u16> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(35u8)
+    b.push_u64(atom.to_u64())
+    let s = (try b.to_str()).ok() ?? "#"
+    str_to_utf16_units(s)
+}
+
+pub fn nt_query_information_atom(
+    raw_atom: u32,
+    class: u32,
+    info: u64,
+    size: u32,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if class != 0u32 { return STATUS_INVALID_INFO_CLASS }
+    if size.to_u64() < ATOM_BASIC_SIZE { return STATUS_INVALID_PARAMETER }
+    if !guest_writable(info, ATOM_BASIC_SIZE)
+        || (returned != 0u64 && !guest_writable(returned, 4u64))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let atom = u32_low_u16(raw_atom)
+    if atom == 0u16 { return STATUS_INVALID_PARAMETER }
+    let capacity = size.to_u64() - ATOM_BASIC_SIZE
+    let integral = atom < ATOM_FIRST_STRING
+    let name: Vec<u16> = []
+    let refs: u16 = 1u16
+    if integral {
+        name = format_int_atom_units(atom)
+    } else if NtdllDHost.global_atom_info(atom) is .Some(entry) {
+        name = entry.name
+        refs = entry.refs
+    } else {
+        if returned != 0u64 && !checked_wr_u32(returned, ATOM_BASIC_SIZE.to_u32()) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        return STATUS_INVALID_HANDLE
+    }
+    let chars = if capacity == 0u64 {
+        name.len()
+    } else if integral {
+        let cap_c = saturating_sub64(capacity / 2u64, 1u64)
+        if name.len() < cap_c { name.len() } else { cap_c }
+    } else {
+        let cap_c = capacity / 2u64
+        if name.len() < cap_c { name.len() } else { cap_c }
+    }
+    let name_bytes = chars * 2u64
+    let write_len = if capacity < 2u64 { 6u64 } else { ATOM_BASIC_SIZE + name_bytes }
+    let record: Vec<u8> = Vec.with_capacity(write_len)
+    for _ in 0u64..write_len {
+        record.push(0u8)
+    }
+    record[0u64] = u16_low_u8(refs)
+    record[1u64] = u16_low_u8(refs >> 8u16)
+    record[2u64] = if integral { 1u8 } else { 0u8 }
+    record[3u64] = 0u8
+    let nb16 = low_u16(name_bytes)
+    record[4u64] = u16_low_u8(nb16)
+    record[5u64] = u16_low_u8(nb16 >> 8u16)
+    if capacity >= 2u64 {
+        for i in 0u64..chars {
+            let u = name[i]
+            record[6u64 + i * 2u64] = u16_low_u8(u)
+            record[7u64 + i * 2u64] = u16_low_u8(u >> 8u16)
+        }
+    }
+    if !guest_writable(info, write_len) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    guest_write_slice(info, record.view_of())
+    let needed = ATOM_BASIC_SIZE + (if integral { capacity } else { name_bytes })
+    if returned != 0u64 && !checked_wr_u32(returned, low_u32(needed)) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if capacity == 0u64 { STATUS_BUFFER_TOO_SMALL } else { STATUS_SUCCESS }
+}

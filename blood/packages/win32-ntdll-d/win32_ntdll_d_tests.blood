@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll/*.rs unit tests for win32_ntdll_d
+// (Wave W2 slice 0x1F, ntdll.dll part D; Copyright 1993-2026 the Wine project
+// authors and Apple Silicon Port Factory contributors).
+
+/// Registration, band-decoding, pure-module parity, fail-closed host, mock-host,
+/// and state-teardown tests for `win32_ntdll_d`.
+namespace win32_ntdll_d
+
+priv fn test_write_ascii_z(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(addr + s.len(), 0u8)
+}
+
+priv fn test_read_ascii_z(addr: u64, limit: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..limit {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn test_write_wide_z(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_utf16_units(s)
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(addr + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(addr + units.len() * 2u64, 0u16)
+}
+
+priv fn test_read_wide_z(addr: u64, limit: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let raw: Vec<u8> = []
+    for i in 0u64..limit {
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+        if u == 0u16 { break }
+        push_le_u16(mut raw, u)
+    }
+    utf16le_decode_lossy(raw.view_of())
+}
+
+priv fn test_write_ustr(desc_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_utf16_units(s)
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(buf_va + i * 2u64, units[i])
+    }
+    let blen = low_u16(units.len() * 2u64)
+    port_guest_mem.GuestMemSys.wr_u16(desc_va, blen)
+    port_guest_mem.GuestMemSys.wr_u16(desc_va + 2u64, blen)
+    port_guest_mem.GuestMemSys.wr_u32(desc_va + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(desc_va + 8u64, buf_va)
+}
+
+priv fn test_write_stack_args(rsp: u64, extra: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
+    }
+}
+
+priv layer MockNtdllDHost: NtdllDHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_safe_readable(addr: u64, len: u64) -> bool { is_valid_guest_span(addr, len) }
+    fn is_private_rw(addr: u64, len: u64) -> bool { is_valid_guest_span(addr, len) }
+    fn is_unregistered_host_text(_addr: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn current_thread_id() -> u32 { 42u32 }
+    fn thread_id_from_handle(h: u64) -> u32 { if h == CURRENT_THREAD_HANDLE { 42u32 } else { 0u32 } }
+    fn now_filetime() -> u64 { 1_000_000u64 }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn set_ucrt_errno(_code: i32) {}
+    fn call_guest3(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64) -> Option<u64> { .None }
+    fn upcase_unit(unit: u16) -> u16 { wupper(unit) }
+    fn vsnwprintf_s(_dst_va: u64, _room: u64, _max_count: u64, _fmt_w: [u16], _slots: [u64]) -> Option<i32> { .None }
+
+    fn handle_exists(h: u64) -> bool { h == 0x100u64 || h == 0x200u64 || h == 0x300u64 }
+    fn handle_type_name(h: u64) -> Option<str> {
+        if h == 0x100u64 { return .Some("RegKey") }
+        if h == 0x200u64 { return .Some("Process") }
+        if h == 0x300u64 { return .Some("Token") }
+        .None
+    }
+    fn handle_close(_h: u64) -> bool { true }
+    fn handle_set_flags(_h: u64, _mask: u32, _flags: u32) -> bool { true }
+    fn check_base_dir_root(_h: u64, _create: bool) -> i32 { STATUS_OBJECT_TYPE_MISMATCH }
+    fn handle_event_access(_h: u64, _access: u32) -> u32 { 0u32 }
+    fn handle_is_event(_h: u64) -> bool { false }
+    fn handle_reset_event(_h: u64) -> bool { false }
+    fn handle_set_event(_h: u64, _prev_va: u64) -> i32 { STATUS_SUCCESS }
+    fn handle_query_sync(h: u64, kind: u32) -> SyncQueryRes {
+        if h == 0x100u64 && kind == SYNC_KIND_EVENT {
+            return SyncQueryRes.Pair { first: 1i32, second: 1i32, width: 4u32 }
+        }
+        .Err(STATUS_INVALID_HANDLE)
+    }
+    fn handle_open_sync(_kind: u32, _access: u32, _name: str, _obj_flags: u32) -> HandleStatus { .Err(STATUS_OBJECT_NAME_NOT_FOUND) }
+    fn handle_query_io_completion_depth(_h: u64) -> U32Status { .Err(STATUS_INVALID_HANDLE) }
+    fn event_create_temp_auto() -> Option<u64> { .None }
+    fn event_wait_infinite(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn alert_validate_tid(tid: u32) -> i32 {
+        if tid == 42u32 || tid == 43u32 { STATUS_SUCCESS } else { STATUS_INVALID_CID }
+    }
+    fn alert_signal_tids(tids: [u32]) -> i32 {
+        if tids.len() == 2u64 { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+    }
+    fn alert_wait_by_tid(_has_timeout: bool, _timeout_ns: u64) -> i32 { STATUS_TIMEOUT }
+    fn thread_validate_live(h: u64) -> i32 { if h == CURRENT_THREAD_HANDLE { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE } }
+    fn thread_queue_native_apc(_h: u64, _has_cb: bool, _cb: u64, _a: u64, _b: u64, _c: u64) -> i32 { STATUS_SUCCESS }
+    fn thread_resume(_h: u64, _prev_va: u64) -> i32 { STATUS_SUCCESS }
+    fn thread_take_alert_delivery() -> bool { true }
+    fn reserve_stage_apc(_reserve: u64, _kind: u32, cb: u64, a: u64, b: u64, c: u64) -> ApcStageRes {
+        ApcStageRes.Ok { cb, a, b, c }
+    }
+    fn signal_and_wait_single(_signal: u64, _wait: u64, _alertable: bool, _has_timeout: bool, _timeout_ns: u64) -> i32 { STATUS_NOT_SUPPORTED }
+
+    fn keyed_event_acquire(_access: u32, _has_name: bool, _name: str, _obj_flags: u32, _create: bool) -> HandleStatus { .Err(STATUS_NOT_SUPPORTED) }
+    fn keyed_event_pair(_h: u64, _key: u64, _release: bool, _has_timeout: bool, _timeout_ns: u64) -> i32 { STATUS_TIMEOUT }
+
+    fn global_atom_lookup(units: [u16], add: bool) -> U16Err {
+        if units.len() == 2u64 && units[0u64] == 79u16 && units[1u64] == 75u16 {
+            return .Ok(0xC001u16)
+        }
+        if add { .Ok(0xC002u16) } else { .Err(ERROR_FILE_NOT_FOUND) }
+    }
+    fn global_atom_delete(atom: u16) -> u16 { if atom == 0xC001u16 { 0u16 } else { atom } }
+    fn global_atom_info(atom: u16) -> Option<AtomInfo> {
+        if atom == 0xC001u16 {
+            return .Some(AtomInfo { name: [79u16, 75u16], refs: 3u16 })
+        }
+        .None
+    }
+
+    fn has_loader() -> bool { true }
+    fn loader_is_module_live(base: u64) -> bool { base == 0x400000u64 }
+    fn loader_disable_thread_calls(base: u64) -> bool { base == 0x400000u64 }
+    fn loader_module_path(_base: u64) -> Option<str> { .None }
+    fn loader_main_module_handle() -> Option<u64> { .None }
+    fn loader_module_image_info(_base: u64) -> Option<ModuleImageInfo> { .None }
+    fn loader_module_from_address(_addr: u64) -> Option<u64> { .None }
+    fn loader_datafile_mapping(_h: u64) -> Option<DatafileMapping> { .None }
+    fn loader_loaded_module_entries() -> Vec<LoadedModuleEntry> { [] }
+    fn loader_loaded_modules() -> Vec<LoadedModuleInfo> { [] }
+    fn loader_load_dll_ascii(_name: [u8]) -> HandleStatus { .Err(STATUS_DLL_NOT_FOUND) }
+    fn loader_unload_dll(_h: u64) -> i32 { STATUS_SUCCESS }
+    fn loader_get_proc_address(_h: u64, _by_name: bool, _name: [u8], _ordinal: u32) -> U64Status { .Err(STATUS_NOT_FOUND) }
+    fn loader_load_library_flags(_path: str, _flags: u32) -> Option<u64> { .None }
+    fn loader_free_library(_h: u64) -> bool { true }
+    fn loader_add_ref_module(_base: u64, _pin: bool) -> bool { false }
+    fn loader_alternate_path(_path: str) -> Option<AlternatePath> { .None }
+    fn loader_matching_satellite(_src_base: u64, _alt_handle: u64, _lang: str) -> bool { false }
+    fn loader_release_pin(_pin_id: u64) {}
+    fn resource_language_order(_lcid: u32) -> Option<Vec<u16>> { .None }
+    fn lookup_function_entry_no_callbacks(_pc: u64) -> Option<RuntimeFunctionHit> { .None }
+
+    fn tp_queue_work_item(_cb: u64, _ctx: u64, _flags: u32) -> u32 { 0u32 }
+    fn tp_create_timer_queue() -> u64 { 0x555u64 }
+    fn tp_create_timer(_out_va: u64, _queue: u64, _cb: u64, _ctx: u64, _due: u32, _period: u32, _flags: u32) -> u32 { 0u32 }
+    fn tp_change_timer(_queue: u64, _timer: u64, _due: u32, _period: u32) -> u32 { 0u32 }
+    fn tp_delete_timer(_queue: u64, _timer: u64, _completion: u64) -> u32 { 0u32 }
+    fn tp_delete_timer_queue_ex(_queue: u64, _completion: u64) -> u32 { 0u32 }
+    fn tp_register_wait(_out_va: u64, _obj: u64, _cb: u64, _ctx: u64, _timeout: u32, _flags: u32) -> u32 { 0u32 }
+    fn tp_unregister_wait_ex(_h: u64, _completion: u64) -> u32 { 0u32 }
+
+    fn vm_check_process_handle(h: u64) -> i32 { if h == CURRENT_PROCESS_HANDLE { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE } }
+    fn vm_registered_mapped_view_base(_addr: u64) -> Option<u64> { .None }
+    fn section_file_disk_len(_file_h: u64) -> U64Status { .Err(STATUS_INVALID_HANDLE) }
+    fn section_create_mapping(_file_h: u64, _prot_flags: u32, _size: u64, _has_name: bool, _name: str, _access: u32, _handle_flags: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn section_mapping_total_size(_sec_h: u64) -> Option<u64> { .None }
+    fn section_map_view3(_sec_h: u64, _proc_h: u64, _base: u64, _offset: u64, _bytes: u64, _alloc_type: u32, _protect: u32, _params_va: u64, _count: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn section_unmap_view_ex(_base: u64, _flags: u32) -> bool { false }
+
+    fn reg_token_user_sid() -> Option<Vec<u8>> { .Some([1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]) }
+    fn reg_native_open(_root: u64, _sub: str, _access: u32, _inherit: bool) -> HandleErr {
+        HandleErr.Ok { handle: 0x100u64, last_error: 0u32 }
+    }
+    fn reg_native_create(_root: u64, _sub: str, _access: u32, _inherit: bool, _has_create: bool, _class_name: str, _is_volatile: bool) -> RegCreateRes {
+        RegCreateRes.Ok { handle: 0x100u64, disposition: 1u32 }
+    }
+    fn reg_native_access(key: u64, _rights: u32) -> u32 { if key == 0x100u64 { 0u32 } else { 6u32 } }
+    fn reg_key_info(key: u64, _has_index: bool, _index: u32, _required: u32) -> RegKeyInfoRes {
+        if key != 0x100u64 { return .Err(6u32) }
+        .Ok(RegKeyInfo {
+            path: "HKLM\\Software\\Demo"
+            class_name: ""
+            modified: 12345u64
+            subkeys: 1u32
+            max_name: 4u32
+            max_class: 0u32
+            values: 2u32
+            max_value_name: 8u32
+            max_value_data: 16u32
+        })
+    }
+    fn reg_value_info(_key: u64, _name: str) -> RegValueRes { .Err(2u32) }
+    fn reg_set_value(key: u64, _name: str, _ty: u32, _data: [u8]) -> u32 { if key == 0x100u64 { 0u32 } else { 6u32 } }
+    fn reg_delete_value(_key: u64, _name: str) -> u32 { 2u32 }
+    fn reg_delete_self(_key: u64) -> u32 { 0u32 }
+    fn reg_rename_key(_key: u64, _new_name: str) -> u32 { 0u32 }
+    fn reg_set_write_time(_key: u64, _ticks: u64) -> u32 { 0u32 }
+    fn reg_native_watch(_key: u64, _has_other: bool, _other_h: u64, _other_borrowed: bool, _subtree: bool, _filter: u32, _event_h: u64, _sync: bool) -> u32 { 0u32 }
+    fn ktm_rollback_transaction(_tx_h: u64, _wait: bool) -> i32 { STATUS_INVALID_HANDLE }
+
+    fn token_open_process(_proc_h: u64, _access: u32) -> HandleErr { HandleErr.Ok { handle: 0x300u64, last_error: 0u32 } }
+    fn token_open_thread(_thread_h: u64, _access: u32, _open_as_self: bool) -> HandleErr { .Err(1008u32) }
+    fn token_get_info(_tok: u64, _class: u32, _out_va: u64, _size: u32, _ret_va: u64) -> u32 { 1008u32 }
+    fn token_set_info(_tok: u64, _class: u32, _data_va: u64, _size: u32) -> u32 { 0u32 }
+    fn token_adjust_privileges(_tok: u64, _disable_all: bool, _new_state_va: u64, _size: u32, _prev_va: u64, _ret_va: u64) -> u32 { 0u32 }
+    fn token_adjust_groups(_tok: u64, _reset: bool, _new_state_va: u64, _size: u32, _prev_va: u64, _ret_va: u64) -> u32 { 0u32 }
+    fn token_create_restricted(_tok: u64, _flags: u32, _disabled: u32, _groups_va: u64, _deleted: u32, _privs_va: u64, _restricted: u32, _limits_va: u64) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_impersonate_anonymous(_thread_h: u64) -> u32 { 0u32 }
+    fn token_impersonate_self(_level: u32) -> u32 { 0u32 }
+    fn token_prepare_duplicate(_tok: u64, _access: u32, _has_level: bool, _level: u32, _effective_only: bool, _token_type: u32) -> HandleErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn token_compare(_first: u64, _second: u64) -> BoolErr { .Ok(true) }
+    fn token_privilege_check(_tok: u64, _privilege: u32) -> BoolErr { .Ok(false) }
+    fn sec_valid_descriptor(_sd_va: u64) -> bool { false }
+    fn sec_read_validate(_sd_va: u64, _info: u32) -> u32 { 0u32 }
+    fn sec_user_object_access(_info: u32, _write: bool) -> u32 { 0u32 }
+    fn sec_reg_get_key_security(_h: u64, _info: u32, _sd_va: u64, _cap: u32) -> SecGetRes { SecGetRes { error: 122u32, length: 64u32 } }
+    fn sec_reg_set_key_security(_h: u64, _info: u32, _sd_va: u64) -> u32 { 0u32 }
+    fn sec_get_kernel_object_security(_h: u64, _info: u32, _sd_va: u64, cap: u32) -> SecGetRes { SecGetRes { error: 0u32, length: cap } }
+    fn sec_set_kernel_object_security(_h: u64, _info: u32, _sd_va: u64) -> u32 { 0u32 }
+    fn sec_access_check_by_type(_sd_va: u64, _principal_va: u64, _tok: u64, _desired: u32, _objects_va: u64, _count: u32, _mapping_va: u64) -> AccessCheckRes {
+        AccessCheckRes.Ok { granted: 3u32, allowed: true, deny_error: 0u32 }
+    }
+
+    fn proc_child_pid(_h: u64) -> Option<u32> { .None }
+    fn proc_suspend_child(_h: u64) -> i32 { STATUS_INVALID_HANDLE }
+    fn proc_resume_child(_h: u64) -> i32 { STATUS_INVALID_HANDLE }
+    fn proc_resume_current_threads() -> i32 { STATUS_SUCCESS }
+    fn proc_snapshot_live_child_pids() -> Vec<u32> { [100u32, 200u32] }
+    fn proc_open_current_handle(_handle_flags: u32) -> u64 { 0x200u64 }
+    fn proc_open_child_handle(pid: u32, _handle_flags: u32) -> u64 { 0x1000u64 + pid.to_u64() }
+    fn proc_terminate(_h: u64, _code: u32) -> bool { true }
+    fn proc_nt_device_to_win32(_nt: str) -> Option<str> { .None }
+    fn proc_path_absolute(p: str) -> str { p.clone() }
+    fn proc_path_cwd() -> str { "C:\\" }
+    fn proc_host_dir_status(_win_path: str) -> u32 { 0u32 }
+    fn proc_read_pe_headers(_win_path: str) -> PeFileProbeRes { .Err(STATUS_OBJECT_NAME_NOT_FOUND) }
+    fn proc_spawn_native_child(_req: ChildSpawnReq) -> ChildSpawnRes { .Err(STATUS_NOT_SUPPORTED) }
+
+    fn file_info(_h: u64) -> Option<FileHandleInfo> { .None }
+    fn file_stat_dev_ino(_h: u64) -> Option<DevIno> { .None }
+    fn file_complete_native_io(_file_h: u64, _event_h: u64, _iosb_va: u64, _apc_ctx: u64, _status: u32, _info: u64, _sync: bool) {}
+    fn pipe_create_w(_win_path: str, _open_mode: u32, _pipe_mode: u32, _max_inst: u32, _out_quota: u32, _in_quota: u32, _timeout_ms: u32, _inherit: bool) -> HandleErr {
+        HandleErr.Ok { handle: 0x700u64, last_error: 0u32 }
+    }
+    fn mailslot_create_w(_win_path: str, _max_msg: u32, _timeout_ms: u32, _inherit: bool) -> HandleErr {
+        HandleErr.Ok { handle: 0x701u64, last_error: 0u32 }
+    }
+    fn pipe_get_info_flags(_h: u64) -> U32Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_handle_state(_h: u64) -> U32Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_connect(_h: u64, _overlapped: bool, _event_h: u64, _iosb_va: u64, _apc_ctx: u64) -> PipeOpRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_disconnect(_h: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pipe_peek(_h: u64, _cap: u32) -> PipePeekRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_transact(_h: u64, _overlapped: bool, _event_h: u64, _iosb_va: u64, _apc_ctx: u64, _in_va: u64, _in_len: u32, _out_va: u64, _out_len: u32) -> PipeOpRes { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_u32_attr(_h: u64, _attr_kind: u32) -> U32Err { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_get_client_computer_name(_h: u64) -> WideErr { .Err(ERROR_NOT_SUPPORTED) }
+    fn pipe_wait_w(_win_path: str, _timeout_ms: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn file_device_io_control(_h: u64, _code: u32, _in_bytes: [u8], _out_len: u32) -> BytesErr {
+        BytesErr.Ok { data: [], last_error: ERROR_NOT_SUPPORTED }
+    }
+}
+
+test "register exports covers all 225 canonical and 66 Zw aliases" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_1F00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(EXPORT_COUNT == 225u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 225u64 * 16u64)
+    assert(DISPATCH_END <= BAND_END)
+    assert(data_exports().len() == 0u64)
+    assert(is_dispatch_va(DISPATCH_BASE))
+    assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(export_name_by_id(225u32).is_none())
+
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-existing WineStub gets upgraded; pre-existing FnPtr is preserved.
+    reg.register_export(NTDLL_DLL, .Name("NtAddAtom"), .WineStub { module: "ntdll.dll", key: .Name("NtAddAtom"), syscall: true })
+    let reg_preserve = win32_abi_core.DllRegistry.new()
+    reg_preserve.register_export(NTDLL_DLL, .Name("NtAddAtom"), .FnPtr(0x1234_5670u64))
+    assert(register_exports(mut reg_preserve) == TOTAL_REGISTERED_NAMES - 1u64)
+    assert((try reg_preserve.resolve_name(NTDLL_DLL, "NtAddAtom")) == .Ok(.FnPtr(0x1234_5670u64)))
+    let count = register_exports(mut reg)
+    assert(count == TOTAL_REGISTERED_NAMES)
+
+    let zw_seen: u64 = 0u64
+    let xmm_seen: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else {
+            assert(false)
+            return
+        }
+        if i > 0u64 {
+            assert(EXPORT_NAMES[i - 1u64] != name)
+        }
+        assert(export_id_by_name(name) == .Some(id))
+        let expected_va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert(dispatch_token(id) == .Some(expected_va))
+        assert((try reg.resolve_name(NTDLL_DLL, name)) == .Ok(.FnPtr(expected_va)))
+        if zw_alias_for_name(name) is .Some(zw) {
+            zw_seen += 1u64
+            assert(export_id_by_name(zw) == .Some(id))
+            assert((try reg.resolve_name(NTDLL_DLL, zw)) == .Ok(.FnPtr(expected_va)))
+        }
+        if is_xmm_export_id(id) { xmm_seen += 1u64 }
+    }
+    assert(zw_seen == ZW_ALIAS_COUNT)
+    assert(xmm_seen == 11u64)
+}
+
+test "pure bitmap integer alpc and prefix modules on unaligned memory" {
+  provide { port_guest_mem.GuestMemSys } {
+    let st = NtdllDState.new()
+    let raw = st.alloc_local(4096u64, true)
+    assert(raw != 0u64)
+    let p = raw + 1u64 // unaligned
+
+    // ALPC header & attribute initialization
+    assert(alpc_get_header_size(0u32) == 8u64)
+    assert(alpc_get_header_size(0x8000_0000u32) > 8u64)
+    let req_va = p
+    let attr_va = p + 16u64
+    let alpc_st = provide { NtdllDHost.Unavailable } {
+        alpc_initialize_message_attribute(0x8000_0000u32, attr_va, 256u64, req_va)
+    }
+    assert(alpc_st == STATUS_SUCCESS)
+    assert(provide { NtdllDHost.Unavailable } { alpc_get_message_attribute(attr_va, 0x8000_0000u32) } == attr_va + 8u64)
+    assert(provide { NtdllDHost.Unavailable } { alpc_get_message_attribute(attr_va, 0x4000_0000u32) } == 0u64)
+
+    // Bitmap on unaligned header
+    let hdr = p + 320u64
+    let bits = p + 352u64
+    port_guest_mem.GuestMemSys.wr_u32(hdr, 32u32)
+    port_guest_mem.GuestMemSys.wr_u64(hdr + 8u64, bits)
+    rtl_clear_all_bits(hdr)
+    assert(rtl_number_of_clear_bits(hdr) == 32u32)
+    rtl_set_bits(hdr, 5u32, 4u32)
+    assert(rtl_are_bits_set(hdr, 5u32, 4u32) == 1u8)
+    assert(rtl_are_bits_clear(hdr, 0u32, 5u32) == 1u8)
+    assert(rtl_number_of_clear_bits(hdr) == 28u32)
+    let idx_va = p + 400u64
+    assert(rtl_find_longest_run_set(hdr, idx_va) == 4u32)
+    assert(port_guest_mem.GuestMemSys.rd_u32(idx_va) == 5u32)
+    assert(rtl_find_least_significant_bit(0x10u64) == 4i8)
+    assert(rtl_find_most_significant_bit(0x10u64) == 4i8)
+    assert(rtl_find_least_significant_bit(0u64) == -1i8)
+
+    // Integer CRC32 & uniform & char conversions
+    let crc_buf = p + 500u64
+    test_write_ascii_z(crc_buf, "123456789")
+    assert(rtl_compute_crc32(0u32, crc_buf, 9i32) == 0xCBF4_3926u32)
+    let seed_va = p + 520u64
+    port_guest_mem.GuestMemSys.wr_u32(seed_va, 12345u32)
+    let u0 = rtl_uniform(seed_va)
+    assert(u0 != 0u32 && u0 != 12345u32)
+    let out_i = p + 540u64
+    let in_s = p + 560u64
+    test_write_ascii_z(in_s, "  0x1A")
+    let ci_st = provide { NtdllDHost.Unavailable } { rtl_char_to_integer(in_s, 0u32, out_i) }
+    assert(ci_st == STATUS_SUCCESS)
+    assert(port_guest_mem.GuestMemSys.rd_u32(out_i) == 26u32)
+    let fmt_out = p + 600u64
+    let fi_st = provide { NtdllDHost.Unavailable } { rtl_integer_to_char(255u32, 16u32, 8u32, fmt_out) }
+    assert(fi_st == STATUS_SUCCESS)
+    assert(test_read_ascii_z(fmt_out, 8u64) == "FF")
+
+    st.destroy()
+    st.destroy()
+    assert(st.is_destroyed())
+    assert(dispatch_va(mut st, DISPATCH_BASE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none())
+  }
+}
+
+test "crt number parsers formatters errno and xmm math" {
+  provide { port_guest_mem.GuestMemSys } {
+    let st = NtdllDState.new()
+    let buf = st.alloc_local(2048u64, true) + 1u64
+    let e0 = provide { NtdllDHost.Unavailable } { crt_errno(mut st) }
+    let e1 = provide { NtdllDHost.Unavailable } { crt_errno(mut st) }
+    assert(e0 != 0u64 && e0 == e1)
+    assert(crt_abs(-42i32) == 42i32)
+    test_write_ascii_z(buf, " -12345abc")
+    let end_va = buf + 64u64
+    assert(provide { NtdllDHost.Unavailable } { crt_atoi(buf) } == -12345i32)
+    assert(provide { NtdllDHost.Unavailable } { crt_strtol(buf, end_va, 10i32) } == -12345i32)
+    assert(port_guest_mem.GuestMemSys.rd_u64(end_va) == buf + 7u64)
+    let out_va = buf + 128u64
+    assert(provide { NtdllDHost.Unavailable } { crt_itoa_s(-255i32, out_va, 16u64, 16i32) } == 0i32)
+    assert(provide { NtdllDHost.Unavailable } { crt_itoa_s(10i32, out_va, 16u64, 37i32) } == EINVAL)
+    assert(provide { NtdllDHost.Unavailable } { crt_itoa_s(42i32, out_va, 8u64, 10i32) } == 0i32)
+    assert(test_read_ascii_z(out_va, 8u64) == "42")
+
+    let .Some(sqrt_id) = export_id_by_name("sqrt") else {
+        assert(false)
+        return
+    }
+    let .Some(sqrt_va) = dispatch_token(sqrt_id) else {
+        assert(false)
+        return
+    }
+    let xmm = Win64XmmArgs { xmm0: (9.0f64).to_bits(), xmm1: 0u64 }
+    let .Some(res) = dispatch_va_xmm(mut st, sqrt_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64), xmm) else {
+        assert(false)
+        return
+    }
+    assert(res.returns_xmm0)
+    assert(std.f64.from_bits(res.xmm0) == 3.0f64)
+
+    let .Some(fabs_id) = export_id_by_name("fabs") else {
+        assert(false)
+        return
+    }
+    let .Some(fabs_va) = dispatch_token(fabs_id) else {
+        assert(false)
+        return
+    }
+    let .Some(fres) = dispatch_va_xmm(mut st, fabs_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64), Win64XmmArgs { xmm0: (-7.5f64).to_bits(), xmm1: 0u64 }) else {
+        assert(false)
+        return
+    }
+    assert(std.f64.from_bits(fres.xmm0) == 7.5f64)
+    st.destroy()
+  }
+}
+
+test "sid ip format message and images modules" {
+  provide { port_guest_mem.GuestMemSys } {
+    let st = NtdllDState.new()
+    let p = st.alloc_local(4096u64, true) + 1u64
+    let auth = p
+    port_guest_mem.GuestMemSys.wr_u8(auth + 5u64, 5u8)
+    let sid = p + 16u64
+    provide { NtdllDHost.Unavailable } {
+        assert(rtl_initialize_sid(sid, auth, 1u8) == STATUS_SUCCESS)
+        let sub = rtl_sub_authority_sid(sid, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sub, 18u32)
+        assert(rtl_valid_sid(sid) == 1u8)
+        assert(rtl_length_sid(sid) == 12u32)
+        let ustr = p + 64u64
+        port_guest_mem.GuestMemSys.zero(ustr, 16u64)
+        assert(rtl_convert_sid_to_unicode_string(mut st, ustr, sid, 1u8) == STATUS_SUCCESS)
+        let sbuf = port_guest_mem.GuestMemSys.rd_u64(ustr + 8u64)
+        assert(test_read_wide_z(sbuf, 32u64) == "S-1-5-18")
+        assert(st.try_free_alloc(sbuf))
+
+        // IPv4 round-trip
+        let ip_s = p + 128u64
+        test_write_ascii_z(ip_s, "192.168.1.42")
+        let term = p + 192u64
+        let addr4 = p + 200u64
+        assert(rtl_ipv4_string_to_address_a(ip_s, 1u32, term, addr4) == STATUS_SUCCESS)
+        let out4 = p + 220u64
+        let end4 = rtl_ipv4_address_to_string_a(addr4, out4)
+        assert(end4 == out4 + 12u64)
+        assert(test_read_ascii_z(out4, 32u64) == "192.168.1.42")
+
+        // FormatMessage with %1!04X!
+        let fm_src = p + 300u64
+        test_write_wide_z(fm_src, "val=%1!04X!")
+        let fm_args = p + 400u64
+        port_guest_mem.GuestMemSys.wr_u64(fm_args, 0x2Au64)
+        let fm_out = p + 460u64
+        let fm_ret = p + 600u64
+        assert(rtl_format_message(fm_src, 0u32, 0u8, 0u8, 1u8, fm_args, fm_out, 64u32, fm_ret) == STATUS_SUCCESS)
+        assert(test_read_wide_z(fm_out, 32u64) == "val=002A")
+
+        // RtlDefaultNpAcl creates a valid 112-byte 5-ACE ACL
+        let acl_out = p + 640u64
+        assert(rtl_default_np_acl(mut st, acl_out) == STATUS_SUCCESS)
+        let acl = port_guest_mem.GuestMemSys.rd_u64(acl_out)
+        assert(port_guest_mem.GuestMemSys.rd_u8(acl) == 2u8)
+        assert(port_guest_mem.GuestMemSys.rd_u16(acl + 2u64) == 112u16)
+        assert(port_guest_mem.GuestMemSys.rd_u16(acl + 4u64) == 5u16)
+        assert(st.try_free_alloc(acl))
+
+        // Invalid PE returns 0
+        let bad_pe = p + 700u64
+        port_guest_mem.GuestMemSys.zero(bad_pe, 64u64)
+        assert(rtl_image_nt_header(bad_pe) == 0u64)
+    }
+    st.destroy()
+  }
+}
+
+test "fail closed host and mock host behaviors" {
+  provide { port_guest_mem.GuestMemSys } {
+    let st = NtdllDState.new()
+    let p = st.alloc_local(4096u64, true) + 1u64
+    // Fail-closed under NtdllDHost.Unavailable
+    provide { NtdllDHost.Unavailable } {
+        assert(ldr_process_relocation_block(p, 1u32, p + 16u64, 0i64) == 0u64)
+        assert(ldr_disable_thread_callouts_for_dll(0x400000u64) == STATUS_NOT_SUPPORTED)
+        assert(nt_alert_thread_by_thread_id(42u64) == STATUS_NOT_SUPPORTED)
+        assert(nt_flush_key(0x100u64) == STATUS_INVALID_HANDLE || nt_flush_key(0x100u64) == STATUS_NOT_SUPPORTED)
+        assert(nt_suspend_process(st, CURRENT_PROCESS_HANDLE) == STATUS_NOT_SUPPORTED)
+        assert(nt_resume_process(st, CURRENT_PROCESS_HANDLE) == STATUS_NOT_SUPPORTED)
+        let out_h = p + 64u64
+        assert(nt_create_keyed_event(out_h, 0x1000_0000u32, 0u64, 0u32) == STATUS_NOT_SUPPORTED)
+        assert(nt_get_next_process(mut st, 0u64, PROCESS_ALL_ACCESS, 0u32, 0u32, out_h) == STATUS_NOT_SUPPORTED)
+    }
+
+    // MockNtdllDHost exercises atomicity, atoms, registry, security, and process grants
+    provide { MockNtdllDHost } {
+        assert(ldr_disable_thread_callouts_for_dll(0x400000u64) == STATUS_SUCCESS)
+        assert(interruption_status() == STATUS_ALERTED)
+
+        // AlertMultiple deduplicates and validates all TIDs before signaling
+        let tids = p + 100u64
+        port_guest_mem.GuestMemSys.wr_u64(tids, 42u64)
+        port_guest_mem.GuestMemSys.wr_u64(tids + 8u64, 42u64)
+        port_guest_mem.GuestMemSys.wr_u64(tids + 16u64, 43u64)
+        assert(nt_alert_multiple_thread_by_thread_id(tids, 3u32, 0u64, 0u64) == STATUS_SUCCESS)
+        port_guest_mem.GuestMemSys.wr_u64(tids + 16u64, 999u64)
+        assert(nt_alert_multiple_thread_by_thread_id(tids, 3u32, 0u64, 0u64) == STATUS_INVALID_CID)
+
+        // Global atom add/query/delete
+        let atom_name = p + 160u64
+        test_write_wide_z(atom_name, "OK")
+        let atom_out = p + 192u64
+        assert(nt_add_atom(atom_name, 4u32, atom_out) == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u16(atom_out) == 0xC001u16)
+        let atom_info = p + 200u64
+        let atom_ret = p + 260u64
+        assert(nt_query_information_atom(0xC001u32, 0u32, atom_info, 32u32, atom_ret) == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u16(atom_info) == 3u16)
+        assert(nt_delete_atom(0xC001u32) == STATUS_SUCCESS)
+
+        // Registry path resolution & NtQueryKey
+        let reg_out = p + 300u64
+        let reg_ret = p + 420u64
+        assert(nt_query_key(0x100u64, 3u32, reg_out, 120u32, reg_ret) == STATUS_SUCCESS)
+        assert(nt_flush_key(0x100u64) == STATUS_SUCCESS)
+
+        // NtQuerySecurityObject propagates needed length on STATUS_BUFFER_TOO_SMALL
+        let sec_ret = p + 440u64
+        assert(nt_query_security_object(0x100u64, 1u32, 0u64, 0u32, sec_ret) == STATUS_BUFFER_TOO_SMALL)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sec_ret) == 64u32)
+
+        // NtGetNextProcess records handle grant
+        let next_h = p + 460u64
+        assert(nt_get_next_process(mut st, 0u64, PROCESS_ALL_ACCESS, 0u32, 0u32, next_h) == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u64(next_h) == 0x200u64)
+        assert(granted_access_for_handle(st, 0x200u64) == .Some(PROCESS_ALL_ACCESS))
+
+        // NtAccessCheckByTypeAndAuditAlarm with 16 Win64 args via stack
+        let rsp = p + 600u64
+        let us = p + 800u64
+        let ub = p + 832u64
+        test_write_ustr(us, ub, "sub")
+        let granted_va = p + 900u64
+        let dec_va = p + 908u64
+        let on_close_va = p + 916u64
+        test_write_stack_args(rsp, [
+            0u64, 0u64, 3u64, 0u64, 1u64, 0u64, 0u64, 0u64, 0u64, granted_va, dec_va, on_close_va,
+        ])
+        let .Some(ac_id) = export_id_by_name("ZwAccessCheckByTypeAndAuditAlarm") else { return }
+        let .Some(ac_va) = dispatch_token(ac_id) else { return }
+        let ac_ret = dispatch_va_with_host(mut st, ac_va, Win64Args.from_host_call(us, 0u64, us, us, rsp))
+        assert(ac_ret == .Some(ret_i32(STATUS_SUCCESS)))
+        assert(port_guest_mem.GuestMemSys.rd_u32(granted_va) == 3u32)
+        assert(port_guest_mem.GuestMemSys.rd_u8(on_close_va) == 0u8)
+
+        // LdrProcessRelocationBlock DIR64
+        let page = p + 1024u64
+        port_guest_mem.GuestMemSys.wr_u64(page + 8u64, 0x1000u64)
+        let ent = p + 1080u64
+        port_guest_mem.GuestMemSys.wr_u16(ent, 0xA008u16)
+        assert(ldr_process_relocation_block(page, 1u32, ent, 0x2000i64) == ent + 2u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(page + 8u64) == 0x3000u64)
+
+        // RtlVirtualUnwind2 leaf function (entry == 0)
+        let ctx = p + 1200u64
+        port_guest_mem.GuestMemSys.zero(ctx, 0x4D0u64)
+        let stk = p + 2600u64
+        port_guest_mem.GuestMemSys.wr_u64(stk, 0x14000_1234u64)
+        port_guest_mem.GuestMemSys.wr_u64(ctx + 0x98u64, stk)
+        let frame_out = p + 2700u64
+        let vu_st = rtl_virtual_unwind2(0u32, 0u64, 0u64, 0u64, ctx, 0u64, 0u64, frame_out, 0u64, 0u64, 0u64, 0u64, 0u32)
+        assert(vu_st == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u64(ctx + 0xF8u64) == 0x14000_1234u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(ctx + 0x98u64) == stk + 8u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(frame_out) == stk)
+
+        // RtlVirtualUnwind2 with RUNTIME_FUNCTION (ALLOC_SMALL 0x20 + PUSH_NONVOL rbx)
+        let img = p + 2800u64
+        let rt_fn = p + 2800u64 + 0x10u64
+        // UNWIND_INFO must be 4-byte aligned relative to image_base (rva = 0x20)
+        port_guest_mem.GuestMemSys.wr_u32(rt_fn, 0x40u32) // begin_rva
+        port_guest_mem.GuestMemSys.wr_u32(rt_fn + 4u64, 0x80u32) // end_rva
+        port_guest_mem.GuestMemSys.wr_u32(rt_fn + 8u64, 0x20u32) // unwind_rva
+        let ui = img + 0x20u64
+        port_guest_mem.GuestMemSys.wr_u8(ui, 1u8) // ver=1, flags=0
+        port_guest_mem.GuestMemSys.wr_u8(ui + 1u64, 6u8) // prolog size
+        port_guest_mem.GuestMemSys.wr_u8(ui + 2u64, 2u8) // 2 unwind codes
+        port_guest_mem.GuestMemSys.wr_u8(ui + 3u64, 0u8) // no frame reg
+        // code 0: offset 6, ALLOC_SMALL (2), info 3 -> (3+1)*8 = 32
+        port_guest_mem.GuestMemSys.wr_u8(ui + 4u64, 6u8)
+        port_guest_mem.GuestMemSys.wr_u8(ui + 5u64, (3u8 << 4u8) | 2u8)
+        // code 1: offset 2, PUSH_NONVOL (0), info 3 (rbx)
+        port_guest_mem.GuestMemSys.wr_u8(ui + 6u64, 2u8)
+        port_guest_mem.GuestMemSys.wr_u8(ui + 7u64, (3u8 << 4u8) | 0u8)
+        // code byte at pc = 0x50 is NOP (0x90), not an epilogue
+        port_guest_mem.GuestMemSys.wr_u8(img + 0x50u64, 0x90u8)
+        let stk2 = p + 3000u64
+        port_guest_mem.GuestMemSys.wr_u64(stk2 + 32u64, 0xDEAD_BEEFu64) // saved rbx
+        port_guest_mem.GuestMemSys.wr_u64(stk2 + 40u64, 0x14000_9999u64) // return rip
+        port_guest_mem.GuestMemSys.zero(ctx, 0x4D0u64)
+        port_guest_mem.GuestMemSys.wr_u64(ctx + 0x98u64, stk2)
+        let nv_ptrs = p + 3200u64
+        port_guest_mem.GuestMemSys.zero(nv_ptrs, 256u64)
+        assert(rtl_virtual_unwind2(0u32, img, img + 0x50u64, rt_fn, ctx, 0u64, 0u64, frame_out, nv_ptrs, 0u64, 0u64, 0u64, 0u32) == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u64(ctx + 0x78u64 + 3u64 * 8u64) == 0xDEAD_BEEFu64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(ctx + 0xF8u64) == 0x14000_9999u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(ctx + 0x98u64) == stk2 + 48u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(nv_ptrs + (16u64 + 3u64) * 8u64) == stk2 + 32u64)
+
+        // Sync event query + section protection validation + named pipe create
+        let ev_info = p + 3500u64
+        let ev_ret = p + 3516u64
+        assert(nt_query_event(0x100u64, 0u32, ev_info, 8u32, ev_ret) == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u32(ev_info) == 1u32)
+        assert(port_guest_mem.GuestMemSys.rd_u32(ev_info + 4u64) == 1u32)
+        assert(nt_create_section_ex(p + 3520u64, 0u32, 0u64, 0u64, 0x20u32, 0x0800_0000u32, 0u64, 0u64, 0u32) == STATUS_NOT_SUPPORTED)
+
+        let pipe_h = p + 3540u64
+        let pipe_iosb = p + 3550u64
+        let pipe_oa = p + 3580u64
+        let pipe_us = p + 3640u64
+        let pipe_ub = p + 3660u64
+        test_write_ustr(pipe_us, pipe_ub, "\\Device\\NamedPipe\\demo")
+        port_guest_mem.GuestMemSys.zero(pipe_oa, 48u64)
+        port_guest_mem.GuestMemSys.wr_u32(pipe_oa, 48u32)
+        port_guest_mem.GuestMemSys.wr_u64(pipe_oa + 16u64, pipe_us)
+        assert(nt_create_named_pipe_file(pipe_h, 0x8000_0000u32, pipe_oa, pipe_iosb, 3u32, 2u32, 0u32, 0u32, 0u64, 0u64, 1u64, 4096u64, 4096u64, 0u64) == STATUS_SUCCESS)
+        assert(port_guest_mem.GuestMemSys.rd_u64(pipe_h) == 0x700u64)
+        assert(nt_fs_control_file(0x9999u64, 0u64, 0u64, 0u64, pipe_iosb, 0x0011_0008u32, 0u64, 0u32, 0u64, 0u64) == STATUS_INVALID_HANDLE)
+
+        // Prefix table insert/find/remove (using a second buffer)
+        let pb = st.alloc_local(512u64, true)
+        let pfx_tbl = pb
+        let s_root = pb + 64u64
+        let b_root = pb + 96u64
+        let e_root = pb + 128u64
+        let s_sub = pb + 200u64
+        let b_sub = pb + 232u64
+        test_write_ascii_z(b_root, "\\Device")
+        port_guest_mem.GuestMemSys.wr_u16(s_root, 7u16)
+        port_guest_mem.GuestMemSys.wr_u16(s_root + 2u64, 8u16)
+        port_guest_mem.GuestMemSys.wr_u64(s_root + 8u64, b_root)
+        test_write_ascii_z(b_sub, "\\Device\\Foo")
+        port_guest_mem.GuestMemSys.wr_u16(s_sub, 11u16)
+        port_guest_mem.GuestMemSys.wr_u16(s_sub + 2u64, 12u16)
+        port_guest_mem.GuestMemSys.wr_u64(s_sub + 8u64, b_sub)
+        pfx_initialize(pfx_tbl)
+        assert(pfx_insert_prefix(pfx_tbl, s_root, e_root) == 1u8)
+        assert(pfx_find_prefix(pfx_tbl, s_sub) == e_root)
+        pfx_remove_prefix(pfx_tbl, e_root)
+        assert(pfx_find_prefix(pfx_tbl, s_sub) == 0u64)
+
+        // RtlIpv6StringToAddressA + RtlIpv6AddressToStringA round-trip
+        let v6_s = pb + 280u64
+        let v6_term = pb + 320u64
+        let v6_addr = pb + 336u64
+        let v6_out = pb + 360u64
+        test_write_ascii_z(v6_s, "2001:db8::1")
+        assert(rtl_ipv6_string_to_address_a(v6_s, v6_term, v6_addr) == STATUS_SUCCESS)
+        let _ = rtl_ipv6_address_to_string_a(v6_addr, v6_out)
+        assert(test_read_ascii_z(v6_out, 64u64) == "2001:db8::1")
+
+        // duplicate_grant narrowing & rejection
+        assert(duplicate_grant(st, 0x200u64, 0x0400u32, DuplicateGrantOpts { is_thread: false, same_access: false }) == .Some(0x1400u32))
+
+        st.destroy_with_host()
+    }
+  }
+}

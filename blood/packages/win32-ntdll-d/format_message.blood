@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/format_message.rs
+// (Wine 12.0-rc2 dlls/ntdll/rtlstr.c and dlls/ntdll/tests/rtlstr.c,
+// Copyright (C) 1996-1998 Marcus Meissner,
+// Copyright (C) 2000 Alexandre Julliard,
+// Copyright (C) 2002 Robert Shearman,
+// Copyright (C) 2003 Thomas Mertes).
+
+/// `RtlFormatMessage` and `RtlFormatMessageEx` (message inserts `%1`..`%99`
+/// with optional `!printf!` specifiers and line wrapping). Delegates insert
+/// formatting to `NtdllDHost.vsnwprintf_s` when wired, with a native wide
+/// integer/char/string/pointer formatter fallback (failing closed on float
+/// specs when unwired).
+namespace win32_ntdll_d
+
+priv const FM_CR: u16 = 13u16
+priv const FM_LF: u16 = 10u16
+priv const FM_SPACE: u16 = 32u16
+priv const FM_TAB: u16 = 9u16
+priv const FM_PERCENT: u16 = 37u16
+priv const FM_BANG: u16 = 33u16
+priv const FM_FORMAT_SIZE: u64 = 32u64
+
+priv fn fm_ascii(unit: u16) -> u8 {
+    if unit <= 0xFFu16 { u16_low_u8(unit) } else { 0xFFu8 }
+}
+
+priv struct FmArgs {
+    args: u64
+    is_array: bool
+    last: u64
+    cache: [u64; 99]
+}
+
+priv fn fm_args_get(
+    mut a: FmArgs,
+    number: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+    if a.args == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    if a.is_array {
+        if number > a.last { a.last = number }
+        return port_guest_mem.GuestMemSys.rd_u64(wrapping_add_u64(a.args, (number - 1u64) * 8u64))
+    }
+    if number <= a.last {
+        if number == 0u64 || number > 99u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+        return a.cache[number - 1u64]
+    }
+    let list_ptr = port_guest_mem.GuestMemSys.rd_u64(a.args)
+    if list_ptr == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let value: u64 = 0u64
+    while a.last < number {
+        value = port_guest_mem.GuestMemSys.rd_u64(list_ptr)
+        list_ptr = wrapping_add_u64(list_ptr, 8u64)
+        if a.last < 99u64 { a.cache[a.last] = value }
+        a.last += 1u64
+    }
+    port_guest_mem.GuestMemSys.wr_u64(a.args, list_ptr)
+    value
+}
+
+priv fn fm_args_insert(
+    mut a: FmArgs,
+    number: u64,
+    stars: u64,
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+    let slots: Vec<u64> = Vec.with_capacity(stars + 1u64)
+    slots.push(fm_args_get(mut a, number)?)
+    for i in 1u64..=stars {
+        if !a.is_array && i == stars { a.last -= 1u64 }
+        slots.push(fm_args_get(mut a, a.last + 1u64)?)
+    }
+    slots
+}
+
+@derive(Copy)
+priv struct FmBuf {
+    dst: u64
+    capacity: u64
+    used: u64
+    line: u64
+    has_space: bool
+    space: u64
+}
+
+priv fn fm_append_one(mut m: FmBuf, unit: u16) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+    if m.used >= m.capacity { fail .Code(STATUS_BUFFER_OVERFLOW) }
+    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(m.dst, m.used * 2u64), unit)
+    m.used += 1u64
+}
+
+priv fn fm_newline_crlf(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+    if (m.capacity - m.used) < 2u64 { fail .Code(STATUS_BUFFER_OVERFLOW) }
+    fm_append_one(mut m, FM_CR)?
+    fm_append_one(mut m, FM_LF)?
+    m.line = m.used
+    m.has_space = false
+}
+
+priv fn fm_newline_cr(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+    fm_append_one(mut m, FM_CR)?
+    m.line = m.used
+    m.has_space = false
+}
+
+priv fn fm_wrap(mut m: FmBuf) needs { port_guest_mem.GuestMemSys } fails { NtErr } {
+    if !m.has_space {
+        fm_newline_crlf(mut m)?
+        return
+    }
+    let split = m.space
+    let next = split + 1u64
+    while split > m.line {
+        let prev = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(m.dst, (split - 1u64) * 2u64))
+        if prev == FM_SPACE || prev == FM_TAB {
+            split -= 1u64
+        } else {
+            break
+        }
+    }
+    let tail = m.used - next
+    if split + 2u64 + tail > m.capacity { fail .Code(STATUS_BUFFER_OVERFLOW) }
+    if tail != 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(
+            wrapping_add_u64(m.dst, (split + 2u64) * 2u64),
+            wrapping_add_u64(m.dst, next * 2u64),
+            tail * 2u64,
+        )
+    }
+    m.used = split
+    fm_newline_crlf(mut m)?
+    m.used += tail
+}
+
+priv fn is_fmt_prefix_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8)
+        || c == 32u8 || c == 43u8 || c == 45u8 || c == 42u8 || c == 35u8 || c == 46u8
+}
+
+priv fn fmt_uint_units(val_in: u64, base: u64, upper: bool) -> Vec<u16> {
+    let digits: [u16; 64] = [0u16; 64]
+    let pos: u64 = 64u64
+    let v = val_in
+    while true {
+        pos -= 1u64
+        let d = (v % base).to_u16()
+        digits[pos] = if d < 10u16 {
+            48u16 + d
+        } else if upper {
+            55u16 + d
+        } else {
+            87u16 + d
+        }
+        v /= base
+        if v == 0u64 { break }
+    }
+    let out: Vec<u16> = Vec.with_capacity(64u64 - pos)
+    for i in pos..64u64 { out.push(digits[i]) }
+    out
+}
+
+/// Native single-specifier wide printf fallback used when `NtdllDHost.vsnwprintf_s`
+/// is unwired. Returns units written (excluding NUL), or `.None` on overflow/invalid.
+priv fn native_format_single(
+    fmt: [u16],
+    slots: [u64],
+    dst_va: u64,
+    room: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = fmt.len()
+    if n < 2u64 || fmt[0u64] != FM_PERCENT { return .None }
+    let i: u64 = 1u64
+    let flag_minus = false
+    let flag_plus = false
+    let flag_space = false
+    let flag_zero = false
+    let flag_alt = false
+    while i < n {
+        let c = fm_ascii(fmt[i])
+        if c == 45u8 { flag_minus = true }
+        else if c == 43u8 { flag_plus = true }
+        else if c == 32u8 { flag_space = true }
+        else if c == 48u8 { flag_zero = true }
+        else if c == 35u8 { flag_alt = true }
+        else { break }
+        i += 1u64
+    }
+    let slot_idx: u64 = 0u64
+    let width: i64 = 0i64
+    if i < n && fm_ascii(fmt[i]) == 42u8 {
+        if slot_idx >= slots.len() { return .None }
+        let w = low_u32(slots[slot_idx]).cast_signed().to_i64()
+        slot_idx += 1u64
+        if w < 0i64 {
+            flag_minus = true
+            width = 0i64 - w
+        } else {
+            width = w
+        }
+        i += 1u64
+    } else {
+        while i < n && fm_ascii(fmt[i]) >= 48u8 && fm_ascii(fmt[i]) <= 57u8 {
+            width = width * 10i64 + (fm_ascii(fmt[i]) - 48u8).to_i64()
+            i += 1u64
+        }
+    }
+    let has_prec = false
+    let prec: i64 = 0i64
+    if i < n && fm_ascii(fmt[i]) == 46u8 {
+        i += 1u64
+        if i < n && fm_ascii(fmt[i]) == 42u8 {
+            if slot_idx >= slots.len() { return .None }
+            let pv = low_u32(slots[slot_idx]).cast_signed().to_i64()
+            slot_idx += 1u64
+            if pv >= 0i64 {
+                has_prec = true
+                prec = pv
+            }
+            i += 1u64
+        } else {
+            has_prec = true
+            while i < n && fm_ascii(fmt[i]) >= 48u8 && fm_ascii(fmt[i]) <= 57u8 {
+                prec = prec * 10i64 + (fm_ascii(fmt[i]) - 48u8).to_i64()
+                i += 1u64
+            }
+        }
+    }
+    // Length modifiers: 0=default, 1=h, 2=l, 3=ll/I64/z/I, 4=w
+    let len_mod: u32 = 0u32
+    if i < n {
+        let c = fm_ascii(fmt[i])
+        if c == 104u8 {
+            len_mod = 1u32
+            i += 1u64
+            if i < n && fm_ascii(fmt[i]) == 104u8 { i += 1u64 }
+        } else if c == 108u8 {
+            i += 1u64
+            if i < n && fm_ascii(fmt[i]) == 108u8 {
+                len_mod = 3u32
+                i += 1u64
+            }
+            else { len_mod = 2u32 }
+        } else if c == 119u8 {
+            len_mod = 4u32
+            i += 1u64
+        } else if c == 122u8 {
+            len_mod = 3u32
+            i += 1u64
+        } else if c == 73u8 {
+            if i + 2u64 < n && fm_ascii(fmt[i + 1u64]) == 54u8 && fm_ascii(fmt[i + 2u64]) == 52u8 {
+                len_mod = 3u32
+                i += 3u64
+            } else if i + 2u64 < n && fm_ascii(fmt[i + 1u64]) == 51u8 && fm_ascii(fmt[i + 2u64]) == 50u8 {
+                len_mod = 0u32
+                i += 3u64
+            } else {
+                len_mod = 3u32
+                i += 1u64
+            }
+        }
+    }
+    if i >= n { return .None }
+    let spec = fm_ascii(fmt[i])
+    i += 1u64
+    let arg: u64 = if slot_idx < slots.len() { slots[slot_idx] } else { 0u64 }
+    let prefix: Vec<u16> = []
+    let body: Vec<u16> = []
+    let is_num = false
+    if spec == 37u8 {
+        body.push(FM_PERCENT)
+    } else if spec == 115u8 || spec == 83u8 {
+        let is_wide = if len_mod == 1u32 {
+            false
+        } else if len_mod == 2u32 || len_mod == 4u32 {
+            true
+        } else {
+            spec == 115u8
+        }
+        let max_chars = if has_prec { prec.cast_unsigned() } else { room }
+        if arg == 0u64 {
+            let nul_s: [u16; 6] = [40u16, 110u16, 117u16, 108u16, 108u16, 41u16]
+            let take = if max_chars < 6u64 { max_chars } else { 6u64 }
+            for k in 0u64..take { body.push(nul_s[k]) }
+        } else if is_wide {
+            let k: u64 = 0u64
+            while k < max_chars {
+                let u = port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(arg, k * 2u64))
+                if u == 0u16 { break }
+                body.push(u)
+                k += 1u64
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < max_chars {
+                let b = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(arg, k))
+                if b == 0u8 { break }
+                body.push(b.to_u16())
+                k += 1u64
+            }
+        }
+    } else if spec == 99u8 || spec == 67u8 {
+        let is_wide = if len_mod == 1u32 { false } else if len_mod == 2u32 || len_mod == 4u32 { true } else { spec == 99u8 }
+        body.push(if is_wide { low_u16(arg) } else { low_u8(arg).to_u16() })
+    } else if spec == 100u8 || spec == 105u8 {
+        is_num = true
+        let sv: i64 = if len_mod == 3u32 {
+            arg.cast_signed()
+        } else if len_mod == 1u32 {
+            u16_to_i64(low_u16(arg))
+        } else {
+            low_u32(arg).cast_signed().to_i64()
+        }
+        let mag = if sv < 0i64 {
+            prefix.push(45u16)
+            u64_abs_i64(sv)
+        } else {
+            if flag_plus { prefix.push(43u16) }
+            else if flag_space { prefix.push(32u16) }
+            sv.cast_unsigned()
+        }
+        if !(has_prec && prec == 0i64 && mag == 0u64) {
+            let digs = fmt_uint_units(mag, 10u64, false)
+            for k in 0u64..digs.len() { body.push(digs[k]) }
+        }
+    } else if spec == 117u8 || spec == 120u8 || spec == 88u8 || spec == 111u8 || spec == 112u8 {
+        is_num = true
+        let uv: u64 = if spec == 112u8 || len_mod == 3u32 {
+            arg
+        } else if len_mod == 1u32 {
+            low_u16(arg).to_u64()
+        } else {
+            low_u32(arg).to_u64()
+        }
+        let base: u64 = if spec == 117u8 { 10u64 } else if spec == 111u8 { 8u64 } else { 16u64 }
+        let upper = spec == 88u8 || spec == 112u8
+        if spec == 112u8 && !has_prec {
+            has_prec = true
+            prec = 16i64
+        }
+        if !(has_prec && prec == 0i64 && uv == 0u64) {
+            let digs = fmt_uint_units(uv, base, upper)
+            for k in 0u64..digs.len() { body.push(digs[k]) }
+        }
+        if flag_alt && uv != 0u64 {
+            if spec == 120u8 {
+                prefix.push(48u16)
+                prefix.push(120u16)
+            } else if spec == 88u8 {
+                prefix.push(48u16)
+                prefix.push(88u16)
+            }
+            else if spec == 111u8 { prefix.push(48u16) }
+        } else if flag_alt && spec == 111u8 && body.len() == 0u64 {
+            prefix.push(48u16)
+        }
+    } else {
+        // Unsupported specifier (e.g. float); fail closed when host hook is absent.
+        return .None
+    }
+
+    let zpad: u64 = if is_num && has_prec && prec.cast_unsigned() > body.len() {
+        prec.cast_unsigned() - body.len()
+    } else {
+        0u64
+    }
+    let content_len = prefix.len() + zpad + body.len()
+    let w64 = width.cast_unsigned()
+    let spad: u64 = if w64 > content_len { w64 - content_len } else { 0u64 }
+    let use_zero = flag_zero && !flag_minus && (!is_num || !has_prec)
+    let out: Vec<u16> = Vec.with_capacity(content_len + spad + (n - i))
+    if !flag_minus && !use_zero {
+        for _ in 0u64..spad { out.push(FM_SPACE) }
+    }
+    for k in 0u64..prefix.len() { out.push(prefix[k]) }
+    if !flag_minus && use_zero {
+        for _ in 0u64..spad { out.push(48u16) }
+    }
+    for _ in 0u64..zpad { out.push(48u16) }
+    for k in 0u64..body.len() { out.push(body[k]) }
+    if flag_minus {
+        for _ in 0u64..spad { out.push(FM_SPACE) }
+    }
+    while i < n {
+        out.push(fmt[i])
+        i += 1u64
+    }
+    if out.len() + 1u64 > room { return .None }
+    for k in 0u64..out.len() {
+        port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst_va, k * 2u64), out[k])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst_va, out.len() * 2u64), 0u16)
+    .Some(out.len())
+}
+
+priv fn fm_insert(
+    mut m: FmBuf,
+    num_in: u64,
+    mut src: u64,
+    ansi: bool,
+    mut args: FmArgs,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let number = num_in
+    let d0 = fm_ascii(port_guest_mem.GuestMemSys.rd_u16(src))
+    if d0 >= 48u8 && d0 <= 57u8 {
+        number = number * 10u64 + (d0 - 48u8).to_u64()
+        src = wrapping_add_u64(src, 2u64)
+    }
+    let fmt: Vec<u16> = Vec.with_capacity(FM_FORMAT_SIZE)
+    fmt.push(FM_PERCENT)
+    let stars: u64 = 0u64
+    if port_guest_mem.GuestMemSys.rd_u16(src) == FM_BANG {
+        src = wrapping_add_u64(src, 2u64)
+        let prefix = true
+        while true {
+            let unit = port_guest_mem.GuestMemSys.rd_u16(src)
+            if unit == 0u16 { fail .Code(STATUS_INVALID_PARAMETER) }
+            src = wrapping_add_u64(src, 2u64)
+            if unit == FM_BANG { break }
+            if fmt.len() == FM_FORMAT_SIZE - 1u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+            let code = fm_ascii(unit)
+            if prefix && is_fmt_prefix_char(code) {
+                if code == 42u8 {
+                    stars += 1u64
+                    if stars > 2u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+                }
+            } else if prefix {
+                if ansi && (code == 99u8 || code == 67u8 || code == 115u8 || code == 83u8) {
+                    unit = unit ^ 0x20u16
+                }
+                prefix = false
+            }
+            fmt.push(unit)
+        }
+    } else {
+        fmt.push(if ansi { 83u16 } else { 115u16 })
+    }
+    let slots = fm_args_insert(mut args, number, stars)?
+    let room = m.capacity - m.used
+    if room == 0u64 { fail .Code(STATUS_BUFFER_OVERFLOW) }
+    let target = wrapping_add_u64(m.dst, m.used * 2u64)
+    let written: i32 = match NtdllDHost.vsnwprintf_s(target, room, room - 1u64, fmt.view_of(), slots.view_of()) {
+        .Some(w) => w
+        .None => match native_format_single(fmt.view_of(), slots.view_of(), target, room) {
+            .Some(w) => w.to_u32().cast_signed()
+            .None => -1i32
+        }
+    }
+    if written < 0i32 { fail .Code(STATUS_BUFFER_OVERFLOW) }
+    m.used += written.cast_unsigned().to_u64()
+}
+
+priv fn fm_format(
+    mut m: FmBuf,
+    src_in: u64,
+    width: u64,
+    ignore: bool,
+    ansi: bool,
+    mut args: FmArgs,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let src = src_in
+    while true {
+        let unit = port_guest_mem.GuestMemSys.rd_u16(src)
+        if unit == 0u16 { break }
+        src = wrapping_add_u64(src, 2u64)
+        let stop = false
+        if unit == FM_CR || unit == FM_LF || unit == FM_SPACE {
+            if unit == FM_CR && port_guest_mem.GuestMemSys.rd_u16(src) == FM_LF {
+                src = wrapping_add_u64(src, 2u64)
+            }
+            if unit != FM_SPACE && width == 0u64 {
+                fm_newline_crlf(mut m)?
+            } else {
+                m.has_space = true
+                m.space = m.used
+                fm_append_one(mut m, FM_SPACE)?
+            }
+        } else if unit == FM_TAB {
+            if m.has_space && m.space + 1u64 == m.used {
+                m.space = m.used
+            }
+            fm_append_one(mut m, FM_TAB)?
+        } else if unit == FM_PERCENT {
+            let escaped = port_guest_mem.GuestMemSys.rd_u16(src)
+            src = wrapping_add_u64(src, 2u64)
+            let code = fm_ascii(escaped)
+            if code == 0u8 {
+                fail .Code(STATUS_INVALID_PARAMETER)
+            } else if code == 48u8 {
+                stop = true
+            } else if code == 116u8 && width == 0u64 {
+                fm_append_one(mut m, FM_TAB)?
+            } else if code == 116u8 || code == 110u8 {
+                fm_newline_crlf(mut m)?
+            } else if code == 114u8 {
+                fm_newline_cr(mut m)?
+            } else if code >= 49u8 && code <= 57u8 && !ignore {
+                fm_insert(mut m, (code - 48u8).to_u64(), mut src, ansi, mut args)?
+            } else if ignore {
+                fm_append_one(mut m, FM_PERCENT)?
+                fm_append_one(mut m, escaped)?
+            } else {
+                fm_append_one(mut m, escaped)?
+            }
+        } else {
+            fm_append_one(mut m, unit)?
+        }
+        if width != 0u64 && (m.used - m.line) >= width {
+            fm_wrap(mut m)?
+        }
+        if stop { break }
+    }
+    fm_append_one(mut m, 0u16)?
+}
+
+pub fn rtl_format_message_ex(
+    src: u64,
+    width: u32,
+    ignore_inserts: u8,
+    ansi: u8,
+    is_array: u8,
+    args_va: u64,
+    buffer: u64,
+    size: u32,
+    retsize: u64,
+    _flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if src == 0u64 || (buffer == 0u64 && size >= 2u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let arguments = FmArgs {
+        args: args_va
+        is_array: is_array != 0u8
+        last: 0u64
+        cache: [0u64; 99]
+    }
+    let message = FmBuf {
+        dst: buffer
+        capacity: (size / 2u32).to_u64()
+        used: 0u64
+        line: 0u64
+        has_space: false
+        space: 0u64
+    }
+    try {
+        fm_format(mut message, src, width.to_u64(), ignore_inserts != 0u8, ansi != 0u8, mut arguments)?
+        if retsize != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(retsize, (message.used * 2u64).to_u32())
+        }
+        STATUS_SUCCESS
+    } catch {
+        NtErr.Code(s) => s
+    }
+}
+
+pub fn rtl_format_message(
+    src: u64,
+    width: u32,
+    ignore_inserts: u8,
+    ansi: u8,
+    is_array: u8,
+    args_va: u64,
+    buffer: u64,
+    size: u32,
+    retsize: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    rtl_format_message_ex(src, width, ignore_inserts, ansi, is_array, args_va, buffer, size, retsize, 0u32)
+}

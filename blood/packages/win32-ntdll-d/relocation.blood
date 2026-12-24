@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/relocation.rs
+// (Wine 12.0-rc2 dlls/ntdll/{loader.c,tests/rtl.c} and include/winternl.h,
+// Copyright 1995, 2003 Alexandre Julliard,
+// Copyright 2002 Dmitry Timoshkov for CodeWeavers,
+// Copyright 2003 Thomas Mertes,
+// Copyright 2025 Zhiyi Zhang for CodeWeavers).
+
+/// Data-only, single-page PE base relocation (`LdrProcessRelocationBlock`).
+/// Accepts only ordinary private RW guest buffers verified via
+/// `NtdllDHost.is_private_rw` (fails closed when unwired).
+namespace win32_ntdll_d
+
+priv const RELOC_PAGE_BYTES: u64 = 4096u64
+priv const RELOC_MAX_ENTRIES: u64 = 4096u64
+
+priv const IMAGE_REL_BASED_ABSOLUTE: u16 = 0u16
+priv const IMAGE_REL_BASED_HIGH: u16 = 1u16
+priv const IMAGE_REL_BASED_LOW: u16 = 2u16
+priv const IMAGE_REL_BASED_HIGHLOW: u16 = 3u16
+priv const IMAGE_REL_BASED_DIR64: u16 = 10u16
+
+@derive(Copy, Eq, Show)
+priv struct RelocSlot {
+    offset: u64
+    width: u64
+    kind: u16
+}
+
+pub fn ldr_process_relocation_block(
+    page: u64,
+    count_u32: u32,
+    entries: u64,
+    delta: i64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if count_u32 == 0u32 { return entries }
+    let count = count_u32.to_u64()
+    if count > RELOC_MAX_ENTRIES { return 0u64 }
+    let len = count * 2u64
+    if checked_add64(entries, len).is_none() { return 0u64 }
+    if !NtdllDHost.is_private_rw(entries, len) { return 0u64 }
+    let descriptors = guest_read_vec(entries, len)
+
+    let slots: Vec<RelocSlot> = Vec.with_capacity(count)
+    let extent: u64 = 1u64
+    for i in 0u64..count {
+        let word = le_u16(descriptors.view_of(), i * 2u64)
+        let kind = word >> 12u16
+        let width: u64 = match kind {
+            0u16 => continue
+            1u16 | 2u16 => 2u64
+            3u16 => 4u64
+            10u16 => 8u64
+            _ => return 0u64
+        }
+        let offset = (word & 0x0FFFu16).to_u64()
+        let end = offset + width
+        if end > RELOC_PAGE_BYTES { return 0u64 }
+        if end > extent { extent = end }
+        slots.push(RelocSlot { offset, width, kind })
+    }
+    if checked_add64(page, extent).is_none() { return 0u64 }
+    if spans_overlap(page, extent, entries, len) { return 0u64 }
+    if !NtdllDHost.is_private_rw(page, extent) { return 0u64 }
+
+    let before: Vec<u8> = Vec.with_capacity(extent)
+    let after: Vec<u8> = Vec.with_capacity(extent)
+    for _ in 0u64..extent {
+        before.push(0u8)
+        after.push(0u8)
+    }
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        for k in 0u64..s.width {
+            let b = port_guest_mem.GuestMemSys.rd_u8(page + s.offset + k)
+            before[s.offset + k] = b
+            after[s.offset + k] = b
+        }
+    }
+    let delta_u = delta.cast_unsigned()
+    let delta_lo32 = low_u32(delta_u)
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        let off = s.offset
+        if s.kind == IMAGE_REL_BASED_HIGH {
+            let cur = le_u16(after.view_of(), off)
+            let add = low_u16(delta_u >> 16u64)
+            let next = wrapping_add_u16(cur, add)
+            after[off] = u16_low_u8(next)
+            after[off + 1u64] = u16_low_u8(next >> 8u16)
+        } else if s.kind == IMAGE_REL_BASED_LOW {
+            let cur = le_u16(after.view_of(), off)
+            let add = low_u16(delta_u)
+            let next = wrapping_add_u16(cur, add)
+            after[off] = u16_low_u8(next)
+            after[off + 1u64] = u16_low_u8(next >> 8u16)
+        } else if s.kind == IMAGE_REL_BASED_HIGHLOW {
+            let cur = le_u32(after.view_of(), off)
+            let next = wrapping_add_u32(cur, delta_lo32)
+            after[off] = u32_low_u8(next)
+            after[off + 1u64] = u32_low_u8(next >> 8u32)
+            after[off + 2u64] = u32_low_u8(next >> 16u32)
+            after[off + 3u64] = u32_low_u8(next >> 24u32)
+        } else if s.kind == IMAGE_REL_BASED_DIR64 {
+            let cur = le_u64(after.view_of(), off)
+            let next = wrapping_add_u64(cur, delta_u)
+            for k in 0u64..8u64 {
+                after[off + k] = low_u8(next >> (k * 8u64))
+            }
+        }
+    }
+
+    // Re-verify descriptors and targeted bytes unchanged before publishing.
+    if !NtdllDHost.is_private_rw(entries, len) || !NtdllDHost.is_private_rw(page, extent) {
+        return 0u64
+    }
+    for i in 0u64..len {
+        if port_guest_mem.GuestMemSys.rd_u8(entries + i) != descriptors[i] { return 0u64 }
+    }
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        for k in 0u64..s.width {
+            if port_guest_mem.GuestMemSys.rd_u8(page + s.offset + k) != before[s.offset + k] {
+                return 0u64
+            }
+        }
+    }
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        for k in 0u64..s.width {
+            port_guest_mem.GuestMemSys.wr_u8(page + s.offset + k, after[s.offset + k])
+        }
+    }
+    wrapping_add_u64(entries, len)
+}

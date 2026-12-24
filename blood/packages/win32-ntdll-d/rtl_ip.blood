@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/rtl_ip.rs
+// (Wine 12.0-rc2 dlls/ntdll/rtlstr.c and dlls/ntdll/tests/rtl.c,
+// Copyright 1996-1998 Marcus Meissner, 2000 Alexandre Julliard,
+// 2003 Thomas Mertes).
+
+/// Text and binary IPv4/IPv6 address conversions (16 exports; zero socket or
+/// network access).
+namespace win32_ntdll_d
+
+priv struct IpCursor {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn ip_cursor_new(
+    src: u64,
+    wide: bool,
+    ansi_limit: u64,
+) -> IpCursor needs { port_guest_mem.GuestMemSys } {
+    let data: Vec<u8> = []
+    while wide || data.len() + 1u64 < ansi_limit {
+        let c: u32 = if wide {
+            port_guest_mem.GuestMemSys.rd_u16(wrapping_add_u64(src, data.len() * 2u64)).to_u32()
+        } else {
+            port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(src, data.len())).to_u32()
+        }
+        if c == 0u32 { break }
+        data.push(if c <= 0xFFu32 { u32_low_u8(c) } else { 0xFFu8 })
+    }
+    IpCursor { data: move data, pos: 0u64 }
+}
+
+priv fn ip_at(c: IpCursor, offset: u64) -> u8 {
+    let idx = c.pos + offset
+    if idx < c.data.len() { c.data[idx] } else { 0u8 }
+}
+
+priv fn ip_eat(mut c: IpCursor, ch: u8) -> bool {
+    if ip_at(c, 0u64) != ch { return false }
+    c.pos += 1u64
+    true
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn ip_to_digit(b: u8, radix: u32) -> Option<u32> {
+    let d: u32 = if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 65u8 && b <= 90u8 {
+        (b - 65u8 + 10u8).to_u32()
+    } else if b >= 97u8 && b <= 122u8 {
+        (b - 97u8 + 10u8).to_u32()
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d) } else { .None }
+}
+
+priv fn ip_hex_prefix(c: IpCursor) -> bool {
+    ip_at(c, 0u64) == 48u8 && (ip_at(c, 1u64) == 88u8 || ip_at(c, 1u64) == 120u8)
+}
+
+priv fn ip_component(mut c: IpCursor, strict: bool) -> Option<u32> {
+    if ip_eat(mut c, 46u8) { return .None }
+    let base: u32 = if ip_hex_prefix(c) {
+        c.pos += 2u64
+        if strict { return .None }
+        16u32
+    } else if ip_at(c, 0u64) == 48u8 && is_ascii_digit(ip_at(c, 1u64)) {
+        c.pos += 1u64
+        if strict { return .None }
+        8u32
+    } else {
+        10u32
+    }
+    let value: u32 = 0u32
+    let start = c.pos
+    while true {
+        let .Some(d) = ip_to_digit(ip_at(c, 0u64), base) else { break }
+        let next = wrapping_add_u32(wrapping_mul_u32(value, base), d)
+        if next < value { return .None }
+        value = next
+        c.pos += 1u64
+    }
+    if c.pos != start { .Some(value) } else { .None }
+}
+
+priv fn ip_port(mut c: IpCursor) -> Option<u16> {
+    let .Some(value) = ip_component(mut c, false) else { return .None }
+    if value != 0u32 && value <= 0xFFFFu32 && ip_at(c, 0u64) == 0u8 {
+        .Some(swap_u16(u32_low_u16(value)))
+    } else {
+        .None
+    }
+}
+
+priv fn ip_parse_v4_bytes(mut c: IpCursor, strict: bool) -> Option<[u8; 4]> {
+    let octets: [u8; 4] = [0u8; 4]
+    let field: u64 = 0u64
+    let invalid_octet = false
+    let value: u32 = 0u32
+    while true {
+        let .Some(v) = ip_component(mut c, strict) else { return .None }
+        if ip_at(c, 0u64) != 46u8 {
+            value = v
+            break
+        }
+        if field == 3u64 { return .None }
+        octets[field] = u32_low_u8(v)
+        if v > 255u32 { invalid_octet = true }
+        c.pos += 1u64
+        field += 1u64
+    }
+    if (strict && field != 3u64)
+        || invalid_octet
+        || (field != 0u64 && (value >> ((4u64 - field) * 8u64).to_u32()) != 0u32)
+    {
+        return .None
+    }
+    let be: [u8; 4] = [
+        u32_low_u8(value >> 24u32),
+        u32_low_u8(value >> 16u32),
+        u32_low_u8(value >> 8u32),
+        u32_low_u8(value),
+    ]
+    for i in field..4u64 {
+        octets[i] = be[i]
+    }
+    .Some(octets)
+}
+
+priv fn ip_word(mut c: IpCursor, radix: u32) -> Option<u32> {
+    if ip_to_digit(ip_at(c, 0u64), radix).is_none() { return .None }
+    if radix == 16u32 && ip_hex_prefix(c) && is_ascii_hex(ip_at(c, 2u64)) {
+        c.pos += 2u64
+    }
+    let value: u32 = 0u32
+    while true {
+        let .Some(d) = ip_to_digit(ip_at(c, 0u64), radix) else { break }
+        let next = saturating_add32(saturating_mul32(value, radix), d)
+        value = if next > 0x7FFF_FFFFu32 { 0x7FFF_FFFFu32 } else { next }
+        c.pos += 1u64
+    }
+    .Some(value)
+}
+
+priv fn ip_ptr_at(src: u64, pos: u64, wide: bool) -> u64 {
+    wrapping_add_u64(src, if wide { pos * 2u64 } else { pos })
+}
+
+priv fn parse4(
+    src: u64,
+    strict: u32,
+    term_va: u64,
+    addr_va: u64,
+    port_va: u64,
+    ex: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || addr_va == 0u64 || (ex && port_va == 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let s = ip_cursor_new(src, wide, 32u64)
+    let result = ip_parse_v4_bytes(mut s, u32_low_u8(strict) != 0u8)
+    if term_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(term_va, ip_ptr_at(src, s.pos, wide))
+    }
+    let .Some(ip) = result else { return STATUS_INVALID_PARAMETER }
+    for i in 0u64..4u64 {
+        port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(addr_va, i), ip[i])
+    }
+    if ip_eat(mut s, 58u8) {
+        let .Some(number) = ip_port(mut s) else {
+            if term_va != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(term_va, ip_ptr_at(src, s.pos, wide))
+            }
+            return STATUS_INVALID_PARAMETER
+        }
+        if ex {
+            port_guest_mem.GuestMemSys.wr_u16(port_va, number)
+        }
+    }
+    if term_va == 0u64 && ip_at(s, 0u64) != 0u8 {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+priv fn set_term(term_va: u64, src: u64, pos: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if term_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(term_va, ip_ptr_at(src, pos, wide))
+    }
+}
+
+priv fn parse6(
+    src: u64,
+    term_va: u64,
+    addr_va: u64,
+    scope_va: u64,
+    port_va: u64,
+    ex: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || addr_va == 0u64 || (ex && (scope_va == 0u64 || port_va == 0u64)) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let s = ip_cursor_new(src, wide, 128u64)
+    let used: u64 = 0u64
+    let ipv4: u32 = 0u32
+    let has_gap = false
+    let gap_start: u64 = 0u64
+    let too_big = false
+    let hex_tail = false
+    let bracket = ex && ip_eat(mut s, 91u8)
+    if ip_at(s, 0u64) == 58u8 {
+        if ip_at(s, 1u64) != 58u8 {
+            set_term(term_va, src, s.pos, wide)
+            return STATUS_INVALID_PARAMETER
+        }
+        s.pos += 1u64
+        port_guest_mem.GuestMemSys.wr_u16(addr_va, 0u16)
+    }
+    while true {
+        if ipv4 == 0u32 && ip_at(s, 0u64) == 58u8 {
+            if has_gap {
+                set_term(term_va, src, s.pos, wide)
+                return STATUS_INVALID_PARAMETER
+            }
+            s.pos += 1u64
+            has_gap = true
+            gap_start = used
+            if used == 14u64 || !is_ascii_hex(ip_at(s, 0u64)) { break }
+        }
+        let start = s.pos
+        let v4_limit = if has_gap { 10u64 } else { 12u64 }
+        if ipv4 == 0u32 && used <= v4_limit {
+            if ip_word(mut s, 10u32).is_some() && ip_at(s, 0u64) == 46u8 {
+                ipv4 = 1u32
+            }
+            s.pos = start
+        }
+        if ipv4 != 0u32 {
+            let .Some(value) = ip_word(mut s, 10u32) else {
+                set_term(term_va, src, s.pos, wide)
+                return STATUS_INVALID_PARAMETER
+            }
+            if (s.pos - start) > 3u64 || value > 255u32 {
+                too_big = true
+            } else {
+                if ip_at(s, 0u64) != 46u8 && (ipv4 < 4u32 || (used < 15u64 && !has_gap)) {
+                    set_term(term_va, src, s.pos, wide)
+                    return STATUS_INVALID_PARAMETER
+                }
+                port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(addr_va, used), u32_low_u8(value))
+                used += 1u64
+            }
+            if ipv4 == 4u32 || ip_at(s, 0u64) != 46u8 { break }
+            ipv4 += 1u32
+        } else {
+            let prefixed = ip_hex_prefix(s)
+            let .Some(value) = ip_word(mut s, 16u32) else {
+                set_term(term_va, src, s.pos, wide)
+                return STATUS_INVALID_PARAMETER
+            }
+            if prefixed {
+                set_term(term_va, src, start + 1u64, wide)
+                if used < 14u64 && !has_gap { return STATUS_INVALID_PARAMETER }
+                port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(addr_va, used), swap_u16(u32_low_u16(value)))
+                used += 2u64
+                hex_tail = true
+                break
+            }
+            if ip_at(s, 0u64) != 58u8 && used < 14u64 && !has_gap {
+                set_term(term_va, src, s.pos, wide)
+                return STATUS_INVALID_PARAMETER
+            }
+            if (s.pos - start) > 4u64 {
+                too_big = true
+            } else {
+                port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(addr_va, used), swap_u16(u32_low_u16(value)))
+            }
+            used += 2u64
+            if ip_at(s, 0u64) != 58u8 || (has_gap && ip_at(s, 1u64) == 58u8) { break }
+        }
+        let max_used = if has_gap { 14u64 } else { 16u64 }
+        if used == max_used { break }
+        if too_big { return STATUS_INVALID_PARAMETER }
+        s.pos += 1u64
+    }
+    if !hex_tail { set_term(term_va, src, s.pos, wide) }
+    if too_big { return STATUS_INVALID_PARAMETER }
+    if has_gap {
+        let tail = used - gap_start
+        if tail > 0u64 {
+            port_guest_mem.GuestMemSys.move_bytes(
+                wrapping_add_u64(addr_va, 16u64 - tail),
+                wrapping_add_u64(addr_va, gap_start),
+                tail,
+            )
+        }
+        let zeros = 16u64 - used
+        if zeros > 0u64 {
+            port_guest_mem.GuestMemSys.zero(wrapping_add_u64(addr_va, gap_start), zeros)
+        }
+    } else if used < 16u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let scope_id: u32 = 0u32
+    let number: u16 = 0u16
+    if ex {
+        if hex_tail { return STATUS_INVALID_PARAMETER }
+        if ip_eat(mut s, 37u8) {
+            let .Some(id) = ip_component(mut s, true) else { return STATUS_INVALID_PARAMETER }
+            scope_id = id
+        }
+        if bracket {
+            if !ip_eat(mut s, 93u8) { return STATUS_INVALID_PARAMETER }
+            if ip_eat(mut s, 58u8) {
+                let .Some(v) = ip_port(mut s) else { return STATUS_INVALID_PARAMETER }
+                number = v
+            }
+        }
+    }
+    if term_va == 0u64 && ip_at(s, 0u64) != 0u8 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if ex {
+        port_guest_mem.GuestMemSys.wr_u32(scope_va, scope_id)
+        port_guest_mem.GuestMemSys.wr_u16(port_va, number)
+    }
+    STATUS_SUCCESS
+}
+
+priv fn format6_str(ip: [u8; 16], scope: u32, port: u16) -> str {
+    let words: [u16; 8] = [0u16; 8]
+    for k in 0u64..8u64 {
+        words[k] = (ip[k * 2u64].to_u16() << 8u16) | ip[k * 2u64 + 1u64].to_u16()
+    }
+    let z4 = words[0u64] == 0u16 && words[1u64] == 0u16 && words[2u64] == 0u16 && words[3u64] == 0u16
+    let w45_ok = (words[4u64] == 0u16 && (words[5u64] == 0u16 || words[5u64] == 0xFFFFu16))
+        || (words[4u64] == 0xFFFFu16 && words[5u64] == 0u16)
+    let dotted = (words[5u64] == 0x5EFEu16 && (words[4u64] & not_u16(0x0200u16)) == 0u16)
+        || (z4 && words[6u64] != 0u16 && w45_ok)
+    let end: u64 = if dotted { 6u64 } else { 8u64 }
+    let gap = end
+    let best_len: u64 = 1u64
+    let i: u64 = 0u64
+    while i < end {
+        let start = i
+        while i < end && words[i] == 0u16 { i += 1u64 }
+        if (i - start) > best_len {
+            gap = start
+            best_len = i - start
+        }
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if port != 0u16 { out.push_byte(91u8) }
+    i = 0u64
+    let last_byte: u8 = 0u8
+    while i < end {
+        if i == gap {
+            out.push_byte(58u8)
+            last_byte = 58u8
+            i += best_len
+            if i == end {
+                out.push_byte(58u8)
+                last_byte = 58u8
+            }
+        } else {
+            if i != 0u64 { out.push_byte(58u8) }
+            push_u32_hex_lower(mut out, words[i].to_u32())
+            last_byte = 48u8
+            i += 1u64
+        }
+    }
+    if dotted {
+        if last_byte != 58u8 { out.push_byte(58u8) }
+        out.push_u64(ip[12u64].to_u64())
+        out.push_byte(46u8)
+        out.push_u64(ip[13u64].to_u64())
+        out.push_byte(46u8)
+        out.push_u64(ip[14u64].to_u64())
+        out.push_byte(46u8)
+        out.push_u64(ip[15u64].to_u64())
+    }
+    if scope != 0u32 {
+        out.push_byte(37u8)
+        out.push_u64(scope.to_u64())
+    }
+    if port != 0u16 {
+        out.push_byte(93u8)
+        out.push_byte(58u8)
+        out.push_u64(swap_u16(port).to_u64())
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn write_ip_text(
+    text: str,
+    dst: u64,
+    cap: u32,
+    wide: bool,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys } {
+    let n = text.len()
+    let need = (n + 1u64).to_u32()
+    if cap < need { return (STATUS_INVALID_PARAMETER, need) }
+    for i in 0u64..n {
+        let ch = text.byte(i)
+        if wide { port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, i * 2u64), ch.to_u16()) }
+        else { port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(dst, i), ch) }
+    }
+    if wide { port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, n * 2u64), 0u16) }
+    else { port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(dst, n), 0u8) }
+    (STATUS_SUCCESS, need)
+}
+
+priv fn format4_str(addr_va: u64, port: u32) -> str needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    for i in 0u64..4u64 {
+        if i != 0u64 { out.push_byte(46u8) }
+        out.push_u64(port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(addr_va, i)).to_u64())
+    }
+    let p16 = u32_low_u16(port)
+    if p16 != 0u16 {
+        out.push_byte(58u8)
+        out.push_u64(swap_u16(p16).to_u64())
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn read_ip6(addr_va: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
+    let ip: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        ip[i] = port_guest_mem.GuestMemSys.rd_u8(wrapping_add_u64(addr_va, i))
+    }
+    ip
+}
+
+priv fn format4_ex(addr: u64, port: u32, dst: u64, size_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || dst == 0u64 || size_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+    let text = format4_str(addr, port)
+    let res = write_ip_text(text, dst, cap, wide)
+    port_guest_mem.GuestMemSys.wr_u32(size_va, res.1)
+    res.0
+}
+
+priv fn format6_ex(addr: u64, scope: u32, port: u32, dst: u64, size_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || dst == 0u64 || size_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+    let text = format6_str(read_ip6(addr), scope, u32_low_u16(port))
+    let res = write_ip_text(text, dst, cap, wide)
+    port_guest_mem.GuestMemSys.wr_u32(size_va, res.1)
+    res.0
+}
+
+pub fn rtl_ipv4_string_to_address_a(src: u64, strict: u32, term: u64, addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse4(src, strict, term, addr, 0u64, false, false)
+}
+pub fn rtl_ipv4_string_to_address_ex_a(src: u64, strict: u32, addr: u64, port: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse4(src, strict, 0u64, addr, port, true, false)
+}
+pub fn rtl_ipv4_address_to_string_a(addr: u64, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || dst == 0u64 { return wrapping_sub_u64(dst, 1u64) }
+    let res = write_ip_text(format4_str(addr, 0u32), dst, 16u32, false)
+    if res.0 == STATUS_SUCCESS { wrapping_add_u64(dst, res.1.to_u64() - 1u64) } else { wrapping_sub_u64(dst, 1u64) }
+}
+pub fn rtl_ipv4_address_to_string_ex_a(addr: u64, port: u32, dst: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format4_ex(addr, port, dst, size, false)
+}
+pub fn rtl_ipv6_string_to_address_a(src: u64, term: u64, addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse6(src, term, addr, 0u64, 0u64, false, false)
+}
+pub fn rtl_ipv6_string_to_address_ex_a(src: u64, addr: u64, scope: u64, port: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse6(src, 0u64, addr, scope, port, true, false)
+}
+pub fn rtl_ipv6_address_to_string_a(addr: u64, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || dst == 0u64 { return wrapping_sub_u64(dst, 1u64) }
+    port_guest_mem.GuestMemSys.wr_u8(wrapping_add_u64(dst, 45u64), 0u8)
+    let res = write_ip_text(format6_str(read_ip6(addr), 0u32, 0u16), dst, 46u32, false)
+    if res.0 == STATUS_SUCCESS { wrapping_add_u64(dst, res.1.to_u64() - 1u64) } else { wrapping_sub_u64(dst, 1u64) }
+}
+pub fn rtl_ipv6_address_to_string_ex_a(addr: u64, scope: u32, port: u32, dst: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format6_ex(addr, scope, port, dst, size, false)
+}
+pub fn rtl_ipv4_string_to_address_w(src: u64, strict: u32, term: u64, addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse4(src, strict, term, addr, 0u64, false, true)
+}
+pub fn rtl_ipv4_string_to_address_ex_w(src: u64, strict: u32, addr: u64, port: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse4(src, strict, 0u64, addr, port, true, true)
+}
+pub fn rtl_ipv4_address_to_string_w(addr: u64, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || dst == 0u64 { return wrapping_sub_u64(dst, 2u64) }
+    let res = write_ip_text(format4_str(addr, 0u32), dst, 16u32, true)
+    if res.0 == STATUS_SUCCESS { wrapping_add_u64(dst, (res.1.to_u64() - 1u64) * 2u64) } else { wrapping_sub_u64(dst, 2u64) }
+}
+pub fn rtl_ipv4_address_to_string_ex_w(addr: u64, port: u32, dst: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format4_ex(addr, port, dst, size, true)
+}
+pub fn rtl_ipv6_string_to_address_w(src: u64, term: u64, addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse6(src, term, addr, 0u64, 0u64, false, true)
+}
+pub fn rtl_ipv6_string_to_address_ex_w(src: u64, addr: u64, scope: u64, port: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    parse6(src, 0u64, addr, scope, port, true, true)
+}
+pub fn rtl_ipv6_address_to_string_w(addr: u64, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    // Matches Rust rtl_ip.rs: RtlIpv6AddressToStringW returns `dst` (not dst-1) on failure.
+    if addr == 0u64 || dst == 0u64 { return dst }
+    port_guest_mem.GuestMemSys.wr_u16(wrapping_add_u64(dst, 90u64), 0u16)
+    let res = write_ip_text(format6_str(read_ip6(addr), 0u32, 0u16), dst, 46u32, true)
+    if res.0 == STATUS_SUCCESS { wrapping_add_u64(dst, (res.1.to_u64() - 1u64) * 2u64) } else { dst }
+}
+pub fn rtl_ipv6_address_to_string_ex_w(addr: u64, scope: u32, port: u32, dst: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format6_ex(addr, scope, port, dst, size, true)
+}

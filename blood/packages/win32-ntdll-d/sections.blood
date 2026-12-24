@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/sections.rs and system.rs
+// (Wine 12.0-rc2 dlls/ntdll/unix/{sync,virtual}.c, server/mapping.c, and
+// include/winternl.h, Copyright 1996-1998 Marcus Meissner, 1997, 1999, 2002,
+// 2020 Alexandre Julliard, 1999-2000 Juergen Schmied, 2003 Eric Pouech).
+
+/// Process-local data section creation and view mapping (3 exports).
+namespace win32_ntdll_d
+
+priv const SEC_COMMIT: u32 = 0x0800_0000u32
+priv const SEC_RESERVE: u32 = 0x0400_0000u32
+priv const PAGE_READONLY: u32 = 0x02u32
+priv const PAGE_READWRITE: u32 = 0x04u32
+priv const PAGE_WRITECOPY: u32 = 0x08u32
+priv const PAGE_EXECUTE_READ: u32 = 0x20u32
+priv const PAGE_EXECUTE_READWRITE: u32 = 0x40u32
+priv const PAGE_EXECUTE_WRITECOPY: u32 = 0x80u32
+priv const MEM_UNMAP_TRANSIENT_BOOST: u32 = 0x0000_0001u32
+priv const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002u32
+
+priv fn check_creation_params(params: u64, count: u32) -> i32 {
+    if count == 0u32 {
+        STATUS_SUCCESS
+    } else if params == 0u64 || count > 6u32 {
+        STATUS_INVALID_PARAMETER
+    } else {
+        STATUS_NOT_SUPPORTED
+    }
+}
+
+priv fn check_data_protection(protect: u32) -> i32 {
+    match protect {
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY => STATUS_SUCCESS
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => STATUS_NOT_SUPPORTED
+        _ => STATUS_INVALID_PAGE_PROTECTION
+    }
+}
+
+priv fn sec_optional_size(
+    field: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if field == 0u64 { return 0u64 }
+    let .Some(raw) = checked_rd_u64(field) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+    let v = raw.cast_signed()
+    if v < 0i64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    v.cast_unsigned()
+}
+
+pub fn nt_create_section_ex(
+    out: u64,
+    access: u32,
+    attributes: u64,
+    maximum_size: u64,
+    protect: u32,
+    flags: u32,
+    file_handle: u64,
+    parameters: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !guest_writable(out, 8u64) { return STATUS_ACCESS_VIOLATION }
+    let ps = check_creation_params(parameters, count)
+    if ps != STATUS_SUCCESS { return ps }
+    let ds = check_data_protection(protect)
+    if ds != STATUS_SUCCESS { return ds }
+    if flags == SEC_COMMIT {
+        // allowed
+    } else if flags == SEC_RESERVE && file_handle != 0u64 {
+        // allowed
+    } else if flags == 0u32 {
+        return STATUS_INVALID_PARAMETER
+    } else {
+        return STATUS_NOT_SUPPORTED
+    }
+    let size = match try sec_optional_size(maximum_size) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if file_handle == 0u64 && size == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if file_handle != 0u64 {
+        match NtdllDHost.section_file_disk_len(file_handle) {
+            .Err(code) => return code
+            .Ok(flen) => {
+                if size > flen { return STATUS_NOT_SUPPORTED }
+                if flen == 0u64 { return STATUS_MAPPED_FILE_SIZE_ZERO }
+            }
+        }
+    }
+    let attrs = match try parse_section_attributes(attributes) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let handle_flags = if (attrs.flags & OBJ_INHERIT) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+    let saved = get_last_error()
+    let res = NtdllDHost.section_create_mapping(
+        file_handle,
+        protect | flags,
+        size,
+        attrs.has_name,
+        attrs.name,
+        access,
+        handle_flags,
+    )
+    set_last_error(saved)
+    let h: u64 = 0u64
+    let last_err: u32 = 0u32
+    match res {
+        .Err(code) => {
+            return match code {
+                ERROR_INVALID_HANDLE => STATUS_OBJECT_TYPE_MISMATCH
+                ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED
+                ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY
+                ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED
+                1006u32 => STATUS_MAPPED_FILE_SIZE_ZERO
+                _ => STATUS_INVALID_PARAMETER
+            }
+        }
+        .Ok { handle, last_error } => {
+            h = handle
+            last_err = last_error
+        }
+    }
+    let status = if last_err == ERROR_ALREADY_EXISTS {
+        if (attrs.flags & OBJ_OPENIF) == 0u32 {
+            let _ = NtdllDHost.handle_close(h)
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    }
+    if !checked_wr_u64(out, h) {
+        let _ = NtdllDHost.handle_close(h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+pub fn nt_map_view_of_section_ex(
+    section: u64,
+    process: u64,
+    address: u64,
+    section_offset: u64,
+    view_size: u64,
+    allocation_type: u32,
+    protect: u32,
+    parameters: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let ps = NtdllDHost.vm_check_process_handle(process)
+    if ps != STATUS_SUCCESS { return ps }
+    let ds = check_data_protection(protect)
+    if ds != STATUS_SUCCESS { return ds }
+    let offset = match try sec_optional_size(section_offset) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if address == 0u64 || view_size == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_readable(address, 8u64) || !guest_readable(view_size, 8u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let req_addr = port_guest_mem.GuestMemSys.rd_u64(address)
+    let req_size = port_guest_mem.GuestMemSys.rd_u64(view_size)
+    if !guest_writable(address, 8u64) || !guest_writable(view_size, 8u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if (req_addr & 0xFFFFu64) != 0u64 || (offset & 0xFFFFu64) != 0u64 {
+        return STATUS_MAPPED_ALIGNMENT
+    }
+    let .Some(total) = NtdllDHost.section_mapping_total_size(section) else {
+        if NtdllDHost.handle_exists(section) {
+            return STATUS_OBJECT_TYPE_MISMATCH
+        }
+        return STATUS_INVALID_HANDLE
+    }
+    if offset >= total || req_size > (total - offset) {
+        return STATUS_INVALID_VIEW_SIZE
+    }
+    let bytes = if req_size == 0u64 { total - offset } else { req_size }
+    let .Some(sum) = checked_add64(bytes, 4095u64) else { return STATUS_INVALID_VIEW_SIZE }
+    let rounded = sum & not_u64(4095u64)
+    let saved = get_last_error()
+    let res = NtdllDHost.section_map_view3(
+        section,
+        process,
+        req_addr,
+        offset,
+        bytes,
+        allocation_type,
+        protect,
+        parameters,
+        count,
+    )
+    set_last_error(saved)
+    let view = match res {
+        .Ok { handle, .. } => handle
+        .Err(code) => {
+            return match code {
+                ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED
+                ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE
+                ERROR_NOACCESS => STATUS_ACCESS_VIOLATION
+                1132u32 => STATUS_MAPPED_ALIGNMENT
+                ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED
+                ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY
+                ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER
+                _ => STATUS_CONFLICTING_ADDRESSES
+            }
+        }
+    }
+    if !checked_wr_u64(address, view) || !checked_wr_u64(view_size, rounded) {
+        let _ = NtdllDHost.section_unmap_view_ex(view, 0u32)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn nt_unmap_view_of_section_ex(
+    process: u64,
+    address: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if (flags & not_u32(MEM_UNMAP_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (flags & MEM_PRESERVE_PLACEHOLDER) != 0u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let ps = NtdllDHost.vm_check_process_handle(process)
+    if ps != STATUS_SUCCESS { return ps }
+    let .Some(base) = NtdllDHost.vm_registered_mapped_view_base(address) else {
+        return STATUS_NOT_MAPPED_VIEW
+    }
+    let saved = get_last_error()
+    let ok = NtdllDHost.section_unmap_view_ex(base, flags)
+    set_last_error(saved)
+    if ok { STATUS_SUCCESS } else { STATUS_NOT_MAPPED_VIEW }
+}

@@ -1,0 +1,897 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll.rs and crates/win32-rt/src/ntdll/
+// {registry,user_security}.rs (Wine 12.0-rc2 include/{ntstatus,winternl}.h,
+// Copyright 1996-1998 Marcus Meissner, 1999 Juergen Schmied,
+// 1999-2000 Alexandre Julliard, and the Wine project authors).
+
+/// Shared NTSTATUS/Win32/OBJECT_ATTRIBUTES constants, overflow-safe and
+/// wrapping arithmetic, bit helpers, unaligned-safe guest-memory accessors,
+/// strict/lossy UTF-16LE codecs, string utilities, and NT timeout conversion
+/// for `win32_ntdll_d`.
+namespace win32_ntdll_d
+
+// ---------------------------------------------------------------------------
+// NTSTATUS constants (signed 32-bit; non-negative => NT_SUCCESS)
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = 0 // 0x00000000
+pub const STATUS_ABANDONED_WAIT_0: i32 = 128 // 0x00000080
+pub const STATUS_USER_APC: i32 = 192 // 0x000000C0
+pub const STATUS_ALERTED: i32 = 257 // 0x00000101
+pub const STATUS_TIMEOUT: i32 = 258 // 0x00000102
+pub const STATUS_PENDING: i32 = 259 // 0x00000103
+pub const STATUS_NOT_ALL_ASSIGNED: i32 = 262 // 0x00000106
+pub const STATUS_OBJECT_NAME_EXISTS: i32 = 1073741824 // 0x40000000
+pub const STATUS_BUFFER_OVERFLOW: i32 = -2147483643 // 0x80000005
+pub const STATUS_NO_MORE_ENTRIES: i32 = -2147483622 // 0x8000001A
+pub const STATUS_UNSUCCESSFUL: i32 = -1073741823 // 0xC0000001
+pub const STATUS_NOT_IMPLEMENTED: i32 = -1073741822 // 0xC0000002
+pub const STATUS_INVALID_INFO_CLASS: i32 = -1073741821 // 0xC0000003
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820 // 0xC0000004
+pub const STATUS_ACCESS_VIOLATION: i32 = -1073741819 // 0xC0000005
+pub const STATUS_INVALID_HANDLE: i32 = -1073741816 // 0xC0000008
+pub const STATUS_INVALID_CID: i32 = -1073741813 // 0xC000000B
+pub const STATUS_INVALID_PARAMETER: i32 = -1073741811 // 0xC000000D
+pub const STATUS_NO_SUCH_FILE: i32 = -1073741809 // 0xC000000F
+pub const STATUS_INVALID_DEVICE_REQUEST: i32 = -1073741808 // 0xC0000010
+pub const STATUS_NO_MEMORY: i32 = -1073741801 // 0xC0000017
+pub const STATUS_CONFLICTING_ADDRESSES: i32 = -1073741800 // 0xC0000018
+pub const STATUS_NOT_MAPPED_VIEW: i32 = -1073741799 // 0xC0000019
+pub const STATUS_INVALID_VIEW_SIZE: i32 = -1073741793 // 0xC000001F
+pub const STATUS_ACCESS_DENIED: i32 = -1073741790 // 0xC0000022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789 // 0xC0000023
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = -1073741788 // 0xC0000024
+pub const STATUS_BAD_STACK: i32 = -1073741784 // 0xC0000028
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -1073741773 // 0xC0000033
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1073741772 // 0xC0000034
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = -1073741771 // 0xC0000035
+pub const STATUS_OBJECT_PATH_INVALID: i32 = -1073741767 // 0xC0000039
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1073741766 // 0xC000003A
+pub const STATUS_OBJECT_PATH_SYNTAX_BAD: i32 = -1073741765 // 0xC000003B
+pub const STATUS_SHARING_VIOLATION: i32 = -1073741757 // 0xC0000043
+pub const STATUS_INVALID_PAGE_PROTECTION: i32 = -1073741755 // 0xC0000045
+pub const STATUS_MUTANT_NOT_OWNED: i32 = -1073741754 // 0xC0000046
+pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: i32 = -1073741753 // 0xC0000047
+pub const STATUS_THREAD_IS_TERMINATING: i32 = -1073741749 // 0xC000004B
+pub const STATUS_UNKNOWN_REVISION: i32 = -1073741736 // 0xC0000058
+pub const STATUS_REVISION_MISMATCH: i32 = -1073741735 // 0xC0000059
+pub const STATUS_INVALID_OWNER: i32 = -1073741734 // 0xC000005A
+pub const STATUS_INVALID_PRIMARY_GROUP: i32 = -1073741733 // 0xC000005B
+pub const STATUS_NO_IMPERSONATION_TOKEN: i32 = -1073741732 // 0xC000005C
+pub const STATUS_CANT_DISABLE_MANDATORY: i32 = -1073741731 // 0xC000005D
+pub const STATUS_NO_SUCH_LOGON_SESSION: i32 = -1073741729 // 0xC000005F
+pub const STATUS_PRIVILEGE_NOT_HELD: i32 = -1073741727 // 0xC0000061
+pub const STATUS_INVALID_ACL: i32 = -1073741705 // 0xC0000077
+pub const STATUS_INVALID_SID: i32 = -1073741704 // 0xC0000078
+pub const STATUS_INVALID_SECURITY_DESCR: i32 = -1073741703 // 0xC0000079
+pub const STATUS_INVALID_IMAGE_FORMAT: i32 = -1073741701 // 0xC000007B
+pub const STATUS_NO_TOKEN: i32 = -1073741700 // 0xC000007C
+pub const STATUS_RESOURCE_DATA_NOT_FOUND: i32 = -1073741687 // 0xC0000089
+pub const STATUS_RESOURCE_TYPE_NOT_FOUND: i32 = -1073741686 // 0xC000008A
+pub const STATUS_RESOURCE_NAME_NOT_FOUND: i32 = -1073741685 // 0xC000008B
+pub const STATUS_INTEGER_OVERFLOW: i32 = -1073741675 // 0xC0000095
+pub const STATUS_ALLOTTED_SPACE_EXCEEDED: i32 = -1073741671 // 0xC0000099
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = -1073741670 // 0xC000009A
+pub const STATUS_MEDIA_WRITE_PROTECTED: i32 = -1073741662 // 0xC00000A2
+pub const STATUS_BAD_IMPERSONATION_LEVEL: i32 = -1073741659 // 0xC00000A5
+pub const STATUS_CANT_OPEN_ANONYMOUS: i32 = -1073741658 // 0xC00000A6
+pub const STATUS_BAD_TOKEN_TYPE: i32 = -1073741656 // 0xC00000A8
+pub const STATUS_INSTANCE_NOT_AVAILABLE: i32 = -1073741653 // 0xC00000AB
+pub const STATUS_INVALID_PIPE_STATE: i32 = -1073741651 // 0xC00000AD
+pub const STATUS_PIPE_BUSY: i32 = -1073741650 // 0xC00000AE
+pub const STATUS_ILLEGAL_FUNCTION: i32 = -1073741649 // 0xC00000AF
+pub const STATUS_PIPE_DISCONNECTED: i32 = -1073741648 // 0xC00000B0
+pub const STATUS_PIPE_CLOSING: i32 = -1073741647 // 0xC00000B1
+pub const STATUS_PIPE_CONNECTED: i32 = -1073741646 // 0xC00000B2
+pub const STATUS_PIPE_LISTENING: i32 = -1073741645 // 0xC00000B3
+pub const STATUS_INVALID_READ_MODE: i32 = -1073741644 // 0xC00000B4
+pub const STATUS_IO_TIMEOUT: i32 = -1073741643 // 0xC00000B5
+pub const STATUS_FILE_IS_A_DIRECTORY: i32 = -1073741638 // 0xC00000BA
+pub const STATUS_NOT_SUPPORTED: i32 = -1073741637 // 0xC00000BB
+pub const STATUS_BAD_NETWORK_PATH: i32 = -1073741634 // 0xC00000BE
+pub const STATUS_GENERIC_NOT_MAPPED: i32 = -1073741594 // 0xC00000E6
+pub const STATUS_BAD_DESCRIPTOR_FORMAT: i32 = -1073741593 // 0xC00000E7
+pub const STATUS_INVALID_PARAMETER_1: i32 = -1073741585 // 0xC00000EF
+pub const STATUS_BAD_FUNCTION_TABLE: i32 = -1073741569 // 0xC00000FF
+pub const STATUS_NOT_A_DIRECTORY: i32 = -1073741565 // 0xC0000103
+pub const STATUS_NAME_TOO_LONG: i32 = -1073741562 // 0xC0000106
+pub const STATUS_MESSAGE_NOT_FOUND: i32 = -1073741559 // 0xC0000109
+pub const STATUS_MAPPED_FILE_SIZE_ZERO: i32 = -1073741538 // 0xC000011E
+pub const STATUS_CANCELLED: i32 = -1073741536 // 0xC0000120
+pub const STATUS_CANNOT_DELETE: i32 = -1073741535 // 0xC0000121
+pub const STATUS_INVALID_IMAGE_NOT_MZ: i32 = -1073741521 // 0xC000012F
+pub const STATUS_DLL_NOT_FOUND: i32 = -1073741515 // 0xC0000135
+pub const STATUS_PIPE_BROKEN: i32 = -1073741493 // 0xC000014B
+pub const STATUS_KEY_DELETED: i32 = -1073741444 // 0xC000017C
+pub const STATUS_CHILD_MUST_BE_VOLATILE: i32 = -1073741439 // 0xC0000181
+pub const STATUS_RESOURCE_LANG_NOT_FOUND: i32 = -1073741308 // 0xC0000204
+pub const STATUS_INVALID_BUFFER_SIZE: i32 = -1073741306 // 0xC0000206
+pub const STATUS_MAPPED_ALIGNMENT: i32 = -1073741280 // 0xC0000220
+pub const STATUS_NOT_FOUND: i32 = -1073741275 // 0xC0000225
+pub const STATUS_NOT_A_REPARSE_POINT: i32 = -1073741195 // 0xC0000275
+pub const STATUS_IO_REPARSE_DATA_INVALID: i32 = -1073741192 // 0xC0000278
+pub const STATUS_CANT_ENABLE_DENY_ONLY: i32 = -1073741133 // 0xC00002B3
+pub const STATUS_MUI_FILE_NOT_FOUND: i32 = -1073020927 // 0xC00B0001
+pub const STATUS_MUI_INVALID_FILE: i32 = -1073020926 // 0xC00B0002
+pub const STATUS_TRANSACTION_REQUEST_NOT_VALID: i32 = -1072103405 // 0xC0190013
+pub const STATUS_TRANSACTION_ALREADY_COMMITTED: i32 = -1072103402 // 0xC0190016
+
+// Win32 / NT shared error & object constants
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_WRITE_PROTECT: u32 = 19u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+pub const ERROR_SEM_TIMEOUT: u32 = 121u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_BAD_PIPE: u32 = 230u32
+pub const ERROR_PIPE_BUSY: u32 = 231u32
+pub const ERROR_NO_DATA: u32 = 232u32
+pub const ERROR_PIPE_NOT_CONNECTED: u32 = 233u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_PIPE_CONNECTED: u32 = 535u32
+pub const ERROR_PIPE_LISTENING: u32 = 536u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_NOT_A_REPARSE_POINT: u32 = 4390u32
+pub const ERROR_INVALID_REPARSE_DATA: u32 = 4392u32
+
+pub const OBJ_INHERIT: u32 = 0x0000_0002u32
+pub const OBJ_PERMANENT: u32 = 0x0000_0010u32
+pub const OBJ_EXCLUSIVE: u32 = 0x0000_0020u32
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32
+pub const OBJ_OPENIF: u32 = 0x0000_0080u32
+
+pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32
+pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x0000_0002u32
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const PROCESS_TOKEN_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFCu64
+pub const THREAD_TOKEN_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFBu64
+pub const EFFECTIVE_TOKEN_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFAu64
+
+pub const HKCU: u64 = 0x8000_0001u64
+pub const HKLM: u64 = 0x8000_0002u64
+pub const HKU: u64 = 0x8000_0003u64
+
+pub const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+
+pub const EINVAL: i32 = 22i32
+pub const EDOM: i32 = 33i32
+pub const ERANGE: i32 = 34i32
+
+/// Internal NTSTATUS error carrier for `fails { NtErr }`.
+@derive(Copy, Eq, Show)
+pub enum NtErr {
+    Code(i32)
+}
+
+// ---------------------------------------------------------------------------
+// Narrowing, widening, bit ops, checked & wrapping arithmetic
+// ---------------------------------------------------------------------------
+
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+pub fn u32_low_u8(v: u32) -> u8 { (v & 0xFFu32).to_u8() }
+pub fn u32_low_u16(v: u32) -> u16 { (v & 0xFFFFu32).to_u16() }
+pub fn u16_low_u8(v: u16) -> u8 { (v & 0xFFu16).to_u8() }
+
+pub fn ret_i32(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn ret_u32(v: u32) -> u64 { v.to_u64() }
+pub fn ret_u8(v: u8) -> u64 { v.to_u64() }
+pub fn u8_to_i32(v: u8) -> i32 { if v < 128u8 { v.to_i32() } else { v.to_i32() - 256i32 } }
+pub fn u8_to_i8(v: u8) -> i8 { u8_to_i32(v).to_i8() }
+pub fn i8_to_u8(v: i8) -> u8 { if v >= 0i8 { v.to_u8() } else { (v.to_i32() + 256i32).to_u8() } }
+pub fn u16_to_i16(v: u16) -> i16 { if v < 32768u16 { v.to_i16() } else { (v.to_i32() - 65536i32).to_i16() } }
+pub fn i16_to_u16(v: i16) -> u16 { if v >= 0i16 { v.to_u16() } else { (v.to_i32() + 65536i32).to_u16() } }
+pub fn u16_to_i64(v: u16) -> i64 { if v < 32768u16 { v.to_i64() } else { v.to_i64() - 65536i64 } }
+
+pub fn ret_i8(v: i8) -> u64 { i8_to_u8(v).to_u64() }
+pub fn ret_i64(v: i64) -> u64 { v.cast_unsigned() }
+
+pub fn not_u8(v: u8) -> u8 { v ^ 0xFFu8 }
+pub fn not_u16(v: u16) -> u16 { v ^ 0xFFFFu16 }
+pub fn not_u32(v: u32) -> u32 { v ^ 0xFFFF_FFFFu32 }
+pub fn not_u64(v: u64) -> u64 { v ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+
+@overflow(wrap)
+pub fn shl_u32_wrap(v: u32, s: u32) -> u32 { v << s }
+
+@overflow(wrap)
+pub fn wrapping_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+pub fn wrapping_mul_u32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+pub fn wrapping_neg_u32(a: u32) -> u32 { 0u32 - a }
+
+@overflow(wrap)
+pub fn wrapping_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+pub fn wrapping_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+@overflow(wrap)
+pub fn wrapping_neg_u64(a: u64) -> u64 { 0u64 - a }
+
+@overflow(wrap)
+pub fn wrapping_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+pub fn wrapping_neg_i32(a: i32) -> i32 { 0i32 - a }
+
+@overflow(wrap)
+pub fn wrapping_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+pub fn wrapping_neg_i64(a: i64) -> i64 { 0i64 - a }
+
+@overflow(wrap)
+pub fn wrapping_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+pub fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    if a > 0xFFFF_FFFFu32 - b { .None } else { .Some(a + b) }
+}
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn checked_add_signed64(a: u64, d: i64) -> Option<u64> {
+    if d >= 0i64 {
+        checked_add64(a, d.cast_unsigned())
+    } else {
+        checked_sub64(a, u64_abs_i64(d))
+    }
+}
+
+pub fn u64_abs_i64(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.cast_unsigned()
+    } else {
+        wrapping_neg_u64(v.cast_unsigned())
+    }
+}
+
+pub fn saturating_add32(a: u32, b: u32) -> u32 {
+    if a > 0xFFFF_FFFFu32 - b { 0xFFFF_FFFFu32 } else { a + b }
+}
+
+pub fn saturating_mul32(a: u32, b: u32) -> u32 {
+    if a == 0u32 || b == 0u32 { return 0u32 }
+    if a > 0xFFFF_FFFFu32 / b { 0xFFFF_FFFFu32 } else { a * b }
+}
+
+pub fn saturating_add64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn saturating_sub64(a: u64, b: u64) -> u64 {
+    if a <= b { 0u64 } else { a - b }
+}
+
+pub fn saturating_mul64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn abs_diff64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn div_ceil64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { return 0u64 }
+    ((a - 1u64) / b) + 1u64
+}
+
+pub fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+pub fn popcnt32(v_in: u32) -> u32 {
+    let v = v_in
+    let c: u32 = 0u32
+    while v != 0u32 {
+        v = v & (v - 1u32)
+        c += 1u32
+    }
+    c
+}
+
+pub fn ctz32(v_in: u32) -> u32 {
+    if v_in == 0u32 { return 32u32 }
+    let v = v_in
+    let c: u32 = 0u32
+    while (v & 1u32) == 0u32 {
+        v = v >> 1u32
+        c += 1u32
+    }
+    c
+}
+
+pub fn clz32(v_in: u32) -> u32 {
+    if v_in == 0u32 { return 32u32 }
+    let v = v_in
+    let c: u32 = 0u32
+    while (v & 0x8000_0000u32) == 0u32 {
+        v = v << 1u32
+        c += 1u32
+    }
+    c
+}
+
+pub fn ctz64(v_in: u64) -> u32 {
+    if v_in == 0u64 { return 64u32 }
+    let v = v_in
+    let c: u32 = 0u32
+    while (v & 1u64) == 0u64 {
+        v = v >> 1u64
+        c += 1u32
+    }
+    c
+}
+
+pub fn clz64(v_in: u64) -> u32 {
+    if v_in == 0u64 { return 64u32 }
+    let v = v_in
+    let c: u32 = 0u32
+    while (v & 0x8000_0000_0000_0000u64) == 0u64 {
+        v = v << 1u64
+        c += 1u32
+    }
+    c
+}
+
+pub fn swap_u16(v: u16) -> u16 {
+    ((v & 0xFFu16) << 8u16) | (v >> 8u16)
+}
+
+pub fn le_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn le_u64(b: [u8], off: u64) -> u64 {
+    le_u32(b, off).to_u64() | (le_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+pub fn be_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+pub fn push_le_u16(mut out: Vec<u8>, v: u16) {
+    out.push(u16_low_u8(v))
+    out.push(u16_low_u8(v >> 8u16))
+}
+
+pub fn push_le_u32(mut out: Vec<u8>, v: u32) {
+    out.push(u32_low_u8(v))
+    out.push(u32_low_u8(v >> 8u32))
+    out.push(u32_low_u8(v >> 16u32))
+    out.push(u32_low_u8(v >> 24u32))
+}
+
+pub fn push_le_u64(mut out: Vec<u8>, v: u64) {
+    push_le_u32(mut out, low_u32(v))
+    push_le_u32(mut out, low_u32(v >> 32u64))
+}
+
+pub fn spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    if a <= b { (b - a) < alen } else { (a - b) < blen }
+}
+
+// ---------------------------------------------------------------------------
+// TEB LastError preservation (reuses TLS slot 3 via win32_rt_base)
+// ---------------------------------------------------------------------------
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return addr != 0u64 }
+    if addr < 0x1000u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn guest_writable(addr: u64, len: u64) -> bool needs { NtdllDHost } {
+    NtdllDHost.is_accessible(addr, len, true)
+}
+
+pub fn guest_readable(addr: u64, len: u64) -> bool needs { NtdllDHost } {
+    NtdllDHost.is_accessible(addr, len, false)
+}
+
+pub fn guest_read_vec(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if len == 0u64 { return out }
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut out, len)
+    out
+}
+
+pub fn guest_write_slice(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n == 0u64 { return }
+    port_guest_mem.GuestMemSys.write_from(addr, data, n)
+}
+
+pub fn checked_read(
+    addr: u64,
+    len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if len == 0u64 { return [] }
+    if !guest_readable(addr, len) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    guest_read_vec(addr, len)
+}
+
+pub fn checked_write(
+    addr: u64,
+    data: [u8],
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let n = data.len()
+    if n == 0u64 { return }
+    if !guest_writable(addr, n) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    guest_write_slice(addr, data)
+}
+
+pub fn checked_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 || !guest_readable(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn checked_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 || !guest_readable(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn checked_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 || !guest_writable(addr, 1u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn checked_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 || !guest_writable(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn checked_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 || !guest_writable(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn checked_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 || !guest_writable(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn safe_read_vec(
+    addr: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if len == 0u64 { return .Some([]) }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return .None }
+    if !NtdllDHost.is_safe_readable(addr, len) { return .None }
+    .Some(guest_read_vec(addr, len))
+}
+
+@derive(Eq, Show)
+pub enum ReadTermResult {
+    Ok(Vec<u8>)
+    TooLong
+    BadAddr
+}
+
+/// Page-aware bounded NUL-terminated byte string reader (excludes NUL).
+/// `max_units` includes the terminating NUL (matches Rust `read_terminated_bytes::<1>`).
+pub fn read_terminated_u8(
+    addr: u64,
+    max_units: u64,
+) -> ReadTermResult needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 { return .BadAddr }
+    if max_units == 0u64 { return .TooLong }
+    let out: Vec<u8> = []
+    let last_page: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(at) = checked_add64(addr, i) else { return .BadAddr }
+        let page = at >> 12u64
+        if page != last_page {
+            if !guest_readable(at, 1u64) { return .BadAddr }
+            last_page = page
+        }
+        let b = port_guest_mem.GuestMemSys.rd_u8(at)
+        if b == 0u8 { return .Ok(move out) }
+        out.push(b)
+        i += 1u64
+    }
+    .TooLong
+}
+
+/// Page-aware bounded NUL-terminated UTF-16LE reader returning raw LE bytes (excludes NUL).
+/// `max_units` is in `u16` code units including the terminator.
+pub fn read_terminated_u16_bytes(
+    addr: u64,
+    max_units: u64,
+) -> ReadTermResult needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if addr == 0u64 { return .BadAddr }
+    if max_units == 0u64 { return .TooLong }
+    let out: Vec<u8> = []
+    let last_page: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .BadAddr }
+        let .Some(at) = checked_add64(addr, off) else { return .BadAddr }
+        let .Some(last_b) = checked_add64(at, 1u64) else { return .BadAddr }
+        let p0 = at >> 12u64
+        let p1 = last_b >> 12u64
+        if p0 != last_page || p1 != last_page {
+            if !guest_readable(at, 2u64) { return .BadAddr }
+            last_page = p1
+        }
+        let u = port_guest_mem.GuestMemSys.rd_u16(at)
+        if u == 0u16 { return .Ok(move out) }
+        push_le_u16(mut out, u)
+        i += 1u64
+    }
+    .TooLong
+}
+
+pub fn nul_terminated_bytes(
+    addr: u64,
+    width: u64,
+    byte_limit: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let clamped = if byte_limit < DEFAULT_MAX_STR_LEN { byte_limit } else { DEFAULT_MAX_STR_LEN }
+    let units = clamped / width
+    let res = if width == 1u64 {
+        read_terminated_u8(addr, units)
+    } else if width == 2u64 {
+        read_terminated_u16_bytes(addr, units)
+    } else {
+        return .None
+    }
+    match res {
+        .Ok(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict & lossy UTF-16LE <-> UTF-8 codecs and string utilities
+// ---------------------------------------------------------------------------
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(u32_low_u8(cp))
+    } else if cp < 0x800u32 {
+        b.push_byte(u32_low_u8(0xC0u32 | (cp >> 6u32)))
+        b.push_byte(u32_low_u8(0x80u32 | (cp & 0x3Fu32)))
+    } else if cp < 0x10000u32 {
+        b.push_byte(u32_low_u8(0xE0u32 | (cp >> 12u32)))
+        b.push_byte(u32_low_u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32)))
+        b.push_byte(u32_low_u8(0x80u32 | (cp & 0x3Fu32)))
+    } else {
+        b.push_byte(u32_low_u8(0xF0u32 | (cp >> 18u32)))
+        b.push_byte(u32_low_u8(0x80u32 | ((cp >> 12u32) & 0x3Fu32)))
+        b.push_byte(u32_low_u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32)))
+        b.push_byte(u32_low_u8(0x80u32 | (cp & 0x3Fu32)))
+    }
+}
+
+pub fn utf16le_decode_strict(bytes: [u8]) -> Option<str> {
+    if (bytes.len() & 1u64) != 0u64 { return .None }
+    let n = bytes.len() / 2u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let u = le_u16(bytes, i * 2u64).to_u32()
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1u64 >= n { return .None }
+            let lo = le_u16(bytes, (i + 1u64) * 2u64).to_u32()
+            if lo < 0xDC00u32 || lo > 0xDFFFu32 { return .None }
+            let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            push_utf8_cp(mut out, cp)
+            i += 2u64
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            return .None
+        } else {
+            push_utf8_cp(mut out, u)
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+pub fn utf16le_decode_lossy(bytes: [u8]) -> str {
+    let n = bytes.len() / 2u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let u = le_u16(bytes, i * 2u64).to_u32()
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = le_u16(bytes, (i + 1u64) * 2u64).to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                push_utf8_cp(mut out, cp)
+                i += 2u64
+                continue
+            }
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            push_utf8_cp(mut out, u)
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn str_to_utf16_units(s: str) -> Vec<u16> {
+    win32_rt_base.utf8_to_utf16_units(s)
+}
+
+pub fn str_to_utf16le_bytes(s: str) -> Vec<u8> {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        push_le_u16(mut out, units[i])
+    }
+    out
+}
+
+pub fn utf16_units_len(s: str) -> u64 {
+    win32_rt_base.utf8_to_utf16_units(s).len()
+}
+
+pub fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_u8(a.byte(i)) != ascii_lower_u8(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn str_slice_copy(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn str_strip_prefix_ascii_ci(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_u8(s.byte(i)) != ascii_lower_u8(prefix.byte(i)) { return .None }
+    }
+    .Some(str_slice_copy(s, prefix.len(), s.len()))
+}
+
+pub fn str_contains_byte(s: str, needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+pub fn str_find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_concat(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn str_concat3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn str_trim_end_byte(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == ch {
+        end -= 1u64
+    }
+    str_slice_copy(s, 0u64, end)
+}
+
+pub fn wupper(u: u16) -> u16 {
+    if u >= 0x61u16 && u <= 0x7Au16 { return u - 32u16 }
+    if u >= 0xE0u16 && u <= 0xFEu16 && u != 0xF7u16 { return u - 32u16 }
+    if u == 0xFFu16 { return 0x0178u16 }
+    if u >= 0xFF41u16 && u <= 0xFF5Au16 { return u - 32u16 }
+    u
+}
+
+pub fn push_u64_dec(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64(v)
+}
+
+pub fn push_u32_hex_lower(mut b: std.bytes.Bytes, v_in: u32) {
+    let digits: [u8; 8] = [0u8; 8]
+    let pos: u64 = 8u64
+    let v = v_in
+    while true {
+        pos -= 1u64
+        let d = (v & 0xFu32).to_u8()
+        digits[pos] = if d < 10u8 { 48u8 + d } else { 87u8 + d }
+        v = v >> 4u32
+        if v == 0u32 { break }
+    }
+    for i in pos..8u64 {
+        b.push_byte(digits[i])
+    }
+}
+
+/// Read a guest Win64 `UNICODE_STRING` matching `registry::counted`.
+pub fn read_unicode_counted(
+    input_va: u64,
+    is_value: bool,
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if input_va == 0u64 { fail .Code(STATUS_ACCESS_VIOLATION) }
+    let desc = checked_read(input_va, 16u64)?
+    let len = le_u16(desc.view_of(), 0u64).to_u64()
+    if (len & 1u64) != 0u64 { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    if is_value && len > 16383u64 * 2u64 { fail .Code(STATUS_OBJECT_NAME_NOT_FOUND) }
+    if len == 0u64 { return "" }
+    let source = le_u64(desc.view_of(), 8u64)
+    let bytes = checked_read(source, len)?
+    let .Some(decoded) = utf16le_decode_strict(bytes.view_of()) else {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    let text = if is_value { str_trim_end_byte(decoded, 0u8) } else { move decoded }
+    if str_contains_byte(text, 0u8) { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    text
+}
+
+/// Map a Win32 error code to `NTSTATUS` (matches `user_security::ntstatus`).
+pub fn ntstatus_from_win32(code: u32) -> i32 {
+    match code {
+        0u32 => STATUS_SUCCESS
+        2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+        5u32 => STATUS_ACCESS_DENIED
+        6u32 => STATUS_INVALID_HANDLE
+        8u32 | 14u32 => STATUS_NO_MEMORY
+        50u32 => STATUS_NOT_SUPPORTED
+        87u32 => STATUS_INVALID_PARAMETER
+        122u32 => STATUS_BUFFER_TOO_SMALL
+        998u32 => STATUS_ACCESS_VIOLATION
+        1008u32 => STATUS_NO_TOKEN
+        1305u32 => STATUS_UNKNOWN_REVISION
+        1306u32 => STATUS_REVISION_MISMATCH
+        1307u32 => STATUS_INVALID_OWNER
+        1308u32 => STATUS_INVALID_PRIMARY_GROUP
+        1309u32 => STATUS_NO_IMPERSONATION_TOKEN
+        1314u32 => STATUS_PRIVILEGE_NOT_HELD
+        1336u32 => STATUS_INVALID_ACL
+        1337u32 => STATUS_INVALID_SID
+        1338u32 => STATUS_INVALID_SECURITY_DESCR
+        1344u32 => STATUS_ALLOTTED_SPACE_EXCEEDED
+        1346u32 => STATUS_BAD_IMPERSONATION_LEVEL
+        1360u32 => STATUS_GENERIC_NOT_MAPPED
+        1361u32 => STATUS_BAD_DESCRIPTOR_FORMAT
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+/// Parsed NT wait timeout (relative or absolute `LARGE_INTEGER`).
+@derive(Copy, Eq, Show)
+pub enum WaitTimeout {
+    Infinite
+    Nanos(u64)
+}
+
+pub fn checked_wait_timeout(
+    timeout_va: u64,
+) -> WaitTimeout needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if timeout_va == 0u64 { return .Infinite }
+    let .Some(raw_u) = checked_rd_u64(timeout_va) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+    let v = raw_u.cast_signed()
+    if v == 0i64 { return .Nanos(0u64) }
+    if v < 0i64 {
+        let ticks = u64_abs_i64(v)
+        let nanos = saturating_mul64(ticks, 100u64)
+        return .Nanos(if nanos < 1000u64 { 1000u64 } else { nanos })
+    }
+    let now = NtdllDHost.now_filetime().cast_signed()
+    if v <= now {
+        .Nanos(0u64)
+    } else {
+        let delta = (v - now).cast_unsigned()
+        let nanos = saturating_mul64(delta, 100u64)
+        .Nanos(if nanos < 1000u64 { 1000u64 } else { nanos })
+    }
+}

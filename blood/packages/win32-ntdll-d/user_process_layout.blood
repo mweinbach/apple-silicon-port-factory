@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/user_process/layout.rs
+// (Wine 12.0-rc2 include/winternl.h, dlls/ntdll/unix/{process,virtual}.c,
+// and server/mapping.c, Copyright 1996-1998 Marcus Meissner, 1996, 1998,
+// 2002 Alexandre Julliard, and Wine contributors).
+
+/// Win64 ABI structures, unaligned guest probes, NT image path normalization,
+/// and read-only PE32+ header inspection for user-process creation.
+namespace win32_ntdll_d
+
+pub const PS_CREATE_INFO_SIZE: u64 = 0x58u64
+pub const PS_ATTRIBUTE_SIZE: u64 = 0x20u64
+pub const RTL_USER_PROCESS_INFORMATION_SIZE: u64 = 0x68u64
+pub const SECTION_IMAGE_INFORMATION_SIZE: u64 = 0x40u64
+pub const CLIENT_ID_SIZE: u64 = 0x10u64
+pub const PS_CREATE_INITIAL_STATE: u32 = 0u32
+pub const PS_CREATE_SUCCESS: u32 = 6u32
+
+priv const PROCESS_PARAMS_MIN_LEN: u64 = 0xF0u64
+priv const PROCESS_PARAMS_FLAGS_OFF: u64 = 0x08u64
+priv const PROCESS_PARAMS_STDIN_OFF: u64 = 0x20u64
+priv const PROCESS_PARAMS_STDOUT_OFF: u64 = 0x28u64
+priv const PROCESS_PARAMS_STDERR_OFF: u64 = 0x30u64
+priv const PROCESS_PARAMS_CURDIR_OFF: u64 = 0x38u64
+priv const PROCESS_PARAMS_IMAGE_OFF: u64 = 0x60u64
+priv const PROCESS_PARAMS_CMDLINE_OFF: u64 = 0x70u64
+priv const PROCESS_PARAMS_ENV_OFF: u64 = 0x80u64
+priv const PROCESS_PARAMS_DWFLAGS_OFF: u64 = 0xA4u64
+priv const PROCESS_PARAMS_FLAG_NORMALIZED: u32 = 1u32
+priv const STARTF_USESTDHANDLES: u32 = 0x0000_0100u32
+
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const IMAGE_FILE_DLL: u16 = 0x2000u16
+priv const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020Bu16
+priv const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040u16
+priv const RTL_IMAGE_MAX_DOS_HEADER: u64 = 256u64 * 1024u64 * 1024u64
+priv const IMAGE_FLAGS_DYNAMICALLY_RELOCATED: u8 = 0x04u8
+
+pub fn up_parse_object_attributes(
+    ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if ptr == 0u64 { return 0u32 }
+    let bytes = checked_read(ptr, 48u64)?
+    if le_u32(bytes.view_of(), 0u64) != 48u32 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let root = le_u64(bytes.view_of(), 8u64)
+    let name = le_u64(bytes.view_of(), 16u64)
+    let attrs = le_u32(bytes.view_of(), 24u64)
+    let sec_desc = le_u64(bytes.view_of(), 32u64)
+    let sec_qos = le_u64(bytes.view_of(), 40u64)
+    if (attrs & (OBJ_PERMANENT | OBJ_EXCLUSIVE | OBJ_OPENIF)) != 0u32 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    if (attrs & not_u32(OBJ_INHERIT | OBJ_CASE_INSENSITIVE)) != 0u32 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if root != 0u64 && name == 0u64 { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    if root != 0u64 || name != 0u64 || sec_desc != 0u64 || sec_qos != 0u64 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    if (attrs & OBJ_INHERIT) != 0u32 { HANDLE_FLAG_INHERIT } else { 0u32 }
+}
+
+pub fn up_decode_utf16_guest(
+    addr: u64,
+    byte_len: u64,
+    allow_trailing_nul: bool,
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if byte_len == 0u64 { return "" }
+    if (byte_len & 1u64) != 0u64 || byte_len > 65534u64 {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    if addr == 0u64 { fail .Code(STATUS_ACCESS_VIOLATION) }
+    let raw = checked_read(addr, byte_len)?
+    let .Some(decoded) = utf16le_decode_strict(raw.view_of()) else {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    let text = if allow_trailing_nul && decoded.len() > 0u64 && decoded.byte(decoded.len() - 1u64) == 0u8 {
+        str_slice_copy(decoded, 0u64, decoded.len() - 1u64)
+    } else {
+        move decoded
+    }
+    if str_contains_byte(text, 0u8) { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    text
+}
+
+pub fn up_read_unicode_string(
+    ptr: u64,
+    allow_empty: bool,
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if ptr == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let desc = checked_read(ptr, 16u64)?
+    let len = le_u16(desc.view_of(), 0u64).to_u64()
+    let max_b = le_u16(desc.view_of(), 2u64).to_u64()
+    let buf = le_u64(desc.view_of(), 8u64)
+    if len > max_b || (len != 0u64 && buf == 0u64) { fail .Code(STATUS_INVALID_PARAMETER) }
+    if len == 0u64 {
+        if allow_empty { return "" }
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    up_decode_utf16_guest(buf, len, false)?
+}
+
+priv fn read_param_ustr(
+    base: u64,
+    raw: [u8],
+    offset: u64,
+    normalized: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let len = le_u16(raw, offset).to_u64()
+    let max_b = le_u16(raw, offset + 2u64).to_u64()
+    let raw_buf = le_u64(raw, offset + 8u64)
+    if len > max_b { fail .Code(STATUS_INVALID_PARAMETER) }
+    if len == 0u64 { return .None }
+    if raw_buf == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let addr = if normalized { raw_buf } else { wrapping_add_u64(base, raw_buf) }
+    let s = up_decode_utf16_guest(addr, len, true)?
+    if s.len() > 0u64 { .Some(move s) } else { .None }
+}
+
+pub struct ParsedProcParams {
+    pub has_cwd: bool
+    pub cwd: str
+    pub has_image: bool
+    pub image_path: str
+    pub has_cmdline: bool
+    pub command_line: str
+    pub has_env: bool
+    pub env_keys: Vec<str>
+    pub env_vals: Vec<str>
+    pub use_std_handles: bool
+    pub h_stdin: u64
+    pub h_stdout: u64
+    pub h_stderr: u64
+}
+
+pub fn up_parse_process_parameters(
+    params: u64,
+) -> ParsedProcParams needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if params == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let raw = checked_read(params, PROCESS_PARAMS_MIN_LEN)?
+    let flags = le_u32(raw.view_of(), PROCESS_PARAMS_FLAGS_OFF)
+    let normalized = (flags & PROCESS_PARAMS_FLAG_NORMALIZED) != 0u32
+    let cwd_opt = read_param_ustr(params, raw.view_of(), PROCESS_PARAMS_CURDIR_OFF, normalized)?
+    let img_opt = read_param_ustr(params, raw.view_of(), PROCESS_PARAMS_IMAGE_OFF, normalized)?
+    let cmd_opt = read_param_ustr(params, raw.view_of(), PROCESS_PARAMS_CMDLINE_OFF, normalized)?
+    let env_ptr = le_u64(raw.view_of(), PROCESS_PARAMS_ENV_OFF)
+    let has_env = false
+    let env_keys: Vec<str> = []
+    let env_vals: Vec<str> = []
+    if env_ptr != 0u64 {
+        has_env = true
+        let addr = env_ptr
+        let remaining = DEFAULT_MAX_STR_LEN
+        while true {
+            if remaining == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+            let line_raw = match read_terminated_u16_bytes(addr, remaining) {
+                .Ok(v) => v
+                .TooLong => fail .Code(STATUS_INVALID_PARAMETER)
+                .BadAddr => fail .Code(STATUS_ACCESS_VIOLATION)
+            }
+            if line_raw.len() == 0u64 { break }
+            remaining -= line_raw.len() / 2u64 + 1u64
+            let .Some(next) = checked_add64(addr, line_raw.len() + 2u64) else {
+                fail .Code(STATUS_ACCESS_VIOLATION)
+            }
+            addr = next
+            let text = utf16le_decode_lossy(line_raw.view_of())
+            if str_find_byte(text, 61u8) is .Some(eq_pos) {
+                if eq_pos > 0u64 {
+                    env_keys.push(str_slice_copy(text, 0u64, eq_pos))
+                    env_vals.push(str_slice_copy(text, eq_pos + 1u64, text.len()))
+                }
+            }
+        }
+    }
+    let dw_flags = le_u32(raw.view_of(), PROCESS_PARAMS_DWFLAGS_OFF)
+    let h_stdin = le_u64(raw.view_of(), PROCESS_PARAMS_STDIN_OFF)
+    let h_stdout = le_u64(raw.view_of(), PROCESS_PARAMS_STDOUT_OFF)
+    let h_stderr = le_u64(raw.view_of(), PROCESS_PARAMS_STDERR_OFF)
+    let use_std = (dw_flags & STARTF_USESTDHANDLES) != 0u32
+        || h_stdin != 0u64
+        || h_stdout != 0u64
+        || h_stderr != 0u64
+    let has_cwd = false
+    let cwd: str = ""
+    if cwd_opt is .Some(s) {
+        has_cwd = true
+        cwd = s
+    }
+    let has_image = false
+    let image_path: str = ""
+    if img_opt is .Some(s) {
+        has_image = true
+        image_path = s
+    }
+    let has_cmdline = false
+    let command_line: str = ""
+    if cmd_opt is .Some(s) {
+        has_cmdline = true
+        command_line = s
+    }
+    ParsedProcParams {
+        has_cwd
+        cwd
+        has_image
+        image_path
+        has_cmdline
+        command_line
+        has_env
+        env_keys
+        env_vals
+        use_std_handles: use_std
+        h_stdin
+        h_stdout
+        h_stderr
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn up_nt_image_path_to_win32(nt: str) -> str needs { NtdllDHost } fails { NtErr } {
+    if !nt.starts_with("\\") { fail .Code(STATUS_OBJECT_PATH_SYNTAX_BAD) }
+    if NtdllDHost.proc_nt_device_to_win32(nt) is .Some(win) { return win }
+    let stripped: str = if nt.starts_with("\\??\\") {
+        str_slice_copy(nt, 4u64, nt.len())
+    } else if nt.starts_with("\\\\?\\") {
+        str_slice_copy(nt, 4u64, nt.len())
+    } else if str_strip_prefix_ascii_ci(nt, "\\DosDevices\\") is .Some(rest) {
+        rest
+    } else {
+        fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+    }
+    if stripped.len() == 0u64 { fail .Code(STATUS_OBJECT_NAME_INVALID) }
+    if NtdllDHost.proc_nt_device_to_win32(stripped) is .Some(win) { return win }
+    if str_strip_prefix_ascii_ci(stripped, "UNC\\") is .Some(rest) {
+        return str_concat("\\\\", rest)
+    }
+    if stripped.len() >= 2u64 && is_ascii_alpha(stripped.byte(0u64)) && stripped.byte(1u64) == 58u8 {
+        return stripped
+    }
+    fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+}
+
+pub struct SectionImageInfo {
+    pub machine: u16
+    pub bytes: Vec<u8>
+}
+
+pub fn up_inspect_pe_image(
+    win_path: str,
+    prohibited_chars: u16,
+) -> SectionImageInfo needs { NtdllDHost } fails { NtErr } {
+    let probe = match NtdllDHost.proc_read_pe_headers(win_path) {
+        .Ok(p) => p
+        .Err(code) => fail .Code(code)
+    }
+    if probe.file_size < 64u64 || probe.dos.len() < 64u64 {
+        fail .Code(STATUS_INVALID_IMAGE_NOT_MZ)
+    }
+    if probe.dos[0u64] != 77u8 || probe.dos[1u64] != 90u8 {
+        fail .Code(STATUS_INVALID_IMAGE_NOT_MZ)
+    }
+    let lfanew = le_u32(probe.dos.view_of(), 60u64).to_u64()
+    if lfanew >= RTL_IMAGE_MAX_DOS_HEADER
+        || saturating_sub64(probe.file_size, lfanew) < 136u64
+        || probe.nt_hdr.len() < 136u64
+    {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let hdr = probe.nt_hdr.view_of()
+    if le_u32(hdr, 0u64) != 0x0000_4550u32 { fail .Code(STATUS_INVALID_IMAGE_FORMAT) }
+    let machine = le_u16(hdr, 4u64)
+    let opt_size = le_u16(hdr, 20u64).to_u64()
+    let chars = le_u16(hdr, 22u64)
+    if (chars & IMAGE_FILE_DLL) != 0u16
+        || (chars & prohibited_chars) != 0u16
+        || opt_size < 112u64
+    {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let opt_magic = le_u16(hdr, 24u64)
+    if machine != IMAGE_FILE_MACHINE_AMD64 || opt_magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let size_of_code = le_u32(hdr, 28u64)
+    let entry_rva = le_u32(hdr, 40u64)
+    let image_base = le_u64(hdr, 48u64)
+    let major_os = le_u16(hdr, 64u64)
+    let minor_os = le_u16(hdr, 66u64)
+    let major_sub = le_u16(hdr, 72u64)
+    let minor_sub = le_u16(hdr, 74u64)
+    let checksum = le_u32(hdr, 88u64)
+    let subsystem = le_u16(hdr, 92u64).to_u32()
+    let dll_chars = le_u16(hdr, 94u64)
+    let stack_res = le_u64(hdr, 96u64)
+    let stack_com = le_u64(hdr, 104u64)
+    let loader_flags = le_u32(hdr, 128u64)
+    let transfer = if entry_rva != 0u32 {
+        wrapping_add_u64(image_base, entry_rva.to_u64())
+    } else {
+        0u64
+    }
+    let contains_code: u8 = if size_of_code != 0u32 || entry_rva != 0u32 { 1u8 } else { 0u8 }
+    let img_flags: u8 = if (dll_chars & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0u16 {
+        IMAGE_FLAGS_DYNAMICALLY_RELOCATED
+    } else {
+        0u8
+    }
+    let fsize32 = if probe.file_size > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { probe.file_size.to_u32() }
+    let out: Vec<u8> = Vec.with_capacity(SECTION_IMAGE_INFORMATION_SIZE)
+    push_le_u64(mut out, transfer)
+    push_le_u64(mut out, 0u64)
+    push_le_u64(mut out, stack_res)
+    push_le_u64(mut out, stack_com)
+    push_le_u32(mut out, subsystem)
+    push_le_u16(mut out, minor_sub)
+    push_le_u16(mut out, major_sub)
+    push_le_u16(mut out, major_os)
+    push_le_u16(mut out, minor_os)
+    push_le_u16(mut out, chars)
+    push_le_u16(mut out, dll_chars)
+    push_le_u16(mut out, machine)
+    out.push(contains_code)
+    out.push(img_flags)
+    push_le_u32(mut out, loader_flags)
+    push_le_u32(mut out, fsize32)
+    push_le_u32(mut out, checksum)
+    SectionImageInfo { machine, bytes: move out }
+}
+
+pub fn up_write_create_info_success(
+    create_info: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !guest_writable(create_info, PS_CREATE_INFO_SIZE) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    port_guest_mem.GuestMemSys.zero(create_info, PS_CREATE_INFO_SIZE)
+    port_guest_mem.GuestMemSys.wr_u64(create_info, PS_CREATE_INFO_SIZE)
+    port_guest_mem.GuestMemSys.wr_u32(create_info + 8u64, PS_CREATE_SUCCESS)
+}
+
+pub fn up_write_client_id(
+    dest: u64,
+    ret_len: u64,
+    pid: u32,
+    tid: u32,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !guest_writable(dest, CLIENT_ID_SIZE) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    port_guest_mem.GuestMemSys.wr_u64(dest, pid.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(dest + 8u64, tid.to_u64())
+    if ret_len != 0u64 && !checked_wr_u64(ret_len, CLIENT_ID_SIZE) {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+}
+
+pub fn up_write_image_info(
+    dest: u64,
+    ret_len: u64,
+    info_bytes: [u8],
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    checked_write(dest, info_bytes)?
+    if ret_len != 0u64 && !checked_wr_u64(ret_len, SECTION_IMAGE_INFORMATION_SIZE) {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+}
+
+pub fn up_write_rtl_process_info(
+    dest: u64,
+    process: u64,
+    thread: u64,
+    pid: u32,
+    tid: u32,
+    info_bytes: [u8],
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !guest_writable(dest, RTL_USER_PROCESS_INFORMATION_SIZE) {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    port_guest_mem.GuestMemSys.zero(dest, 0x28u64)
+    port_guest_mem.GuestMemSys.wr_u32(dest, RTL_USER_PROCESS_INFORMATION_SIZE.to_u32())
+    port_guest_mem.GuestMemSys.wr_u64(dest + 0x08u64, process)
+    port_guest_mem.GuestMemSys.wr_u64(dest + 0x10u64, thread)
+    port_guest_mem.GuestMemSys.wr_u64(dest + 0x18u64, pid.to_u64())
+    port_guest_mem.GuestMemSys.wr_u64(dest + 0x20u64, tid.to_u64())
+    guest_write_slice(dest + 0x28u64, info_bytes)
+}

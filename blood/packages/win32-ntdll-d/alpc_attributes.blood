@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/alpc_attributes.rs
+// (Wine 12.0-rc2 dlls/ntdll/alpc.c and include/winternl.h,
+// Copyright 2026 Zhiyi Zhang for CodeWeavers).
+
+/// Win64 ALPC message attribute layout (`AlpcGetHeaderSize`,
+/// `AlpcGetMessageAttribute`, `AlpcInitializeMessageAttribute`).
+namespace win32_ntdll_d
+
+// Security, view, context, handle, token, direct, work-on-behalf.
+// Win64 reserves natural pointer alignment even for an unaligned caller.
+priv const ALPC_ATTR_SIZES: [u64; 7] = [24u64, 32u64, 32u64, 24u64, 24u64, 8u64, 8u64]
+priv const ALPC_ATTR_ALL: u32 = 0xFE00_0000u32
+
+pub fn alpc_get_header_size(flags: u32) -> u64 {
+    let size: u64 = 8u64
+    for i in 0u64..7u64 {
+        let bit = 0x8000_0000u32 >> i.to_u32()
+        if (flags & bit) != 0u32 {
+            size += ALPC_ATTR_SIZES[i]
+        }
+    }
+    size
+}
+
+pub fn alpc_get_message_attribute(
+    buffer: u64,
+    flag: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if !is_pow2_u32(flag) || (flag & ALPC_ATTR_ALL) == 0u32 {
+        return 0u64
+    }
+    let .Some(flags) = checked_rd_u32(buffer) else { return 0u64 }
+    if (flag & flags) == 0u32 {
+        return 0u64
+    }
+    let prior_mask = not_u32(flag | (flag - 1u32))
+    let offset = alpc_get_header_size(flags & prior_mask)
+    wrapping_add_u64(buffer, offset)
+}
+
+pub fn alpc_initialize_message_attribute(
+    flags: u32,
+    buffer: u64,
+    bytes: u64,
+    required: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let size = alpc_get_header_size(flags)
+    if !checked_wr_u64(required, size) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if bytes < size {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    // Only the allocated and valid masks are initialized (zero-extended flags).
+    if buffer != 0u64 && !checked_wr_u64(buffer, flags.to_u64()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}

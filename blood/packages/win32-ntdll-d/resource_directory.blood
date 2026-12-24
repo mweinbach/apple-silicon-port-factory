@@ -1,0 +1,881 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/resource_directory.rs
+// (Wine 12.0-rc2 dlls/ntdll/resource.c and include/winternl.h,
+// Copyright the Wine project, Copyright 1993 Robert J. Amstadt,
+// Copyright 1995 Thomas Sandford, Copyright 1995, 2003 Alexandre Julliard,
+// Copyright 1996 Martin von Loewis, Copyright 1997 Marcus Meissner).
+
+/// Read-only PE `.rsrc` directory lookup, message table lookup, and DAG-safe
+/// resource enumeration in live guest images (5 exports).
+namespace win32_ntdll_d
+
+priv const RES_DIRECTORY_BIT: u32 = 0x8000_0000u32
+priv const RES_NAME_STRING_BIT: u32 = 0x8000_0000u32
+priv const RES_RECORD_SIZE: u64 = 40u64
+
+@derive(Eq, Show)
+priv enum ResourceKey {
+    Id(u16)
+    Name(Vec<u16>)
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResTarget {
+    Directory
+    Data
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResourceImage {
+    pub image: GuestImage
+    pub tree: GuestImage
+    pub pin_id: u64
+    pub owns_pin: bool
+}
+
+priv struct ResEntries {
+    tree: GuestImage
+    named: u64
+    data: Vec<u8>
+}
+
+priv fn res_read(
+    addr: u64,
+    n: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let .Some(v) = safe_read_vec(addr, n) else {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    v
+}
+
+priv fn res_filter_field(
+    at: u64,
+    n: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !guest_readable(at, n) {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    res_read(at, n)?
+}
+
+priv fn res_address(tree: GuestImage, offset: u64, bytes: u64) -> u64 fails { NtErr } {
+    let .Some(at) = gi_range(tree, offset, bytes) else {
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    at
+}
+
+priv fn res_bytes(
+    tree: GuestImage,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if length == 0u64 { return [] }
+    let at = res_address(tree, offset, length)?
+    res_read(at, length)?
+}
+
+priv fn res_wide(data: [u8]) -> Vec<u16> {
+    let n = data.len() / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(le_u16(data, i * 2u64))
+    }
+    out
+}
+
+priv fn cmp_u16_slice(a: [u16], b: [u16]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn res_key_from_value(
+    value: u64,
+) -> ResourceKey needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if value < 0x10000u64 {
+        return .Id(low_u16(value))
+    }
+    let .Some(name) = nul_terminated_bytes(value, 2u64, 2u64 * 0x10000u64) else {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    .Name(res_wide(name.view_of()))
+}
+
+priv fn res_key_from_info(
+    field: u64,
+) -> ResourceKey needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let raw = res_filter_field(field, 8u64)?
+    res_key_from_value(le_u64(raw.view_of(), 0u64))?
+}
+
+priv fn res_entries_at(
+    tree: GuestImage,
+    offset: u64,
+) -> ResEntries needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let hdr_at = res_address(tree, offset, 16u64)?
+    let header = res_read(hdr_at, 16u64)?
+    let named = le_u16(header.view_of(), 12u64).to_u64()
+    let ids = le_u16(header.view_of(), 14u64).to_u64()
+    let data = res_bytes(tree, offset + 16u64, (named + ids) * 8u64)?
+    ResEntries { tree, named, data }
+}
+
+priv fn res_entries_child(
+    ent: ResEntries,
+    item_off: u64,
+    kind: ResTarget,
+) -> Option<u64> fails { NtErr } {
+    let target = le_u32(ent.data.view_of(), item_off + 4u64)
+    let is_dir = (target & RES_DIRECTORY_BIT) != 0u32
+    let want_dir = kind == .Directory
+    if is_dir != want_dir {
+        return .None
+    }
+    let offset = (target & not_u32(RES_DIRECTORY_BIT)).to_u64()
+    let _ = res_address(ent.tree, offset, 16u64)?
+    .Some(offset)
+}
+
+@derive(Copy, Eq, Show)
+priv struct ResNameSpan {
+    at: u64
+    units: u64
+}
+
+priv fn res_entries_name(
+    ent: ResEntries,
+    field: u32,
+) -> ResNameSpan needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if (field & RES_NAME_STRING_BIT) == 0u32 {
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    let at = (field & not_u32(RES_NAME_STRING_BIT)).to_u64()
+    let len_at = res_address(ent.tree, at, 2u64)?
+    let len_b = res_read(len_at, 2u64)?
+    let units = le_u16(len_b.view_of(), 0u64).to_u64()
+    let _ = res_address(ent.tree, at, 2u64 + units * 2u64)?
+    ResNameSpan { at, units }
+}
+
+priv fn res_entries_find_id(
+    ent: ResEntries,
+    id: u16,
+    kind: ResTarget,
+) -> Option<u64> fails { NtErr } {
+    let lo = ent.named
+    let hi = ent.data.len() / 8u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let item_off = mid * 8u64
+        let field = le_u32(ent.data.view_of(), item_off)
+        if field > 0xFFFFu32 {
+            fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+        }
+        let fid = u32_low_u16(field)
+        if fid < id {
+            lo = mid + 1u64
+        } else if fid > id {
+            hi = mid
+        } else {
+            return res_entries_child(ent, item_off, kind)?
+        }
+    }
+    .None
+}
+
+priv fn res_entries_find_name(
+    ent: ResEntries,
+    name: [u16],
+    kind: ResTarget,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let lo: u64 = 0u64
+    let hi = ent.named
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let item_off = mid * 8u64
+        let field = le_u32(ent.data.view_of(), item_off)
+        let span = res_entries_name(ent, field)?
+        let stored_b = res_bytes(ent.tree, span.at + 2u64, span.units * 2u64)?
+        let stored = res_wide(stored_b.view_of())
+        let ord = cmp_u16_slice(stored.view_of(), name)
+        if ord < 0i32 {
+            lo = mid + 1u64
+        } else if ord > 0i32 {
+            hi = mid
+        } else {
+            return res_entries_child(ent, item_off, kind)?
+        }
+    }
+    .None
+}
+
+priv fn res_entries_find(
+    ent: ResEntries,
+    key: ResourceKey,
+    kind: ResTarget,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    match key {
+        .Id(id) => res_entries_find_id(ent, id, kind)?
+        .Name(name) => res_entries_find_name(ent, name.view_of(), kind)?
+    }
+}
+
+priv fn res_language_order(lcid: u32) -> Vec<u16> needs { NtdllDHost } {
+    if NtdllDHost.resource_language_order(lcid) is .Some(order) {
+        return order
+    }
+    let lang = u32_low_u16(lcid)
+    let primary = lang & 0x03FFu16
+    let out: Vec<u16> = []
+    if primary != 0u16 {
+        out.push(lang)
+        if primary != lang {
+            out.push(primary)
+        }
+        out.push(0u16)
+    } else {
+        out.push(0u16)
+        out.push(0x0409u16)
+    }
+    out
+}
+
+priv fn res_entries_language(
+    ent: ResEntries,
+    lcid: u32,
+    kind: ResTarget,
+) -> u64 needs { NtdllDHost } fails { NtErr } {
+    let order = res_language_order(lcid)
+    for i in 0u64..order.len() {
+        if res_entries_find_id(ent, order[i], kind)? is .Some(offset) {
+            return offset
+        }
+    }
+    if (lcid & 0x03FFu32) == 0u32 {
+        let count = ent.data.len() / 8u64
+        for i in 0u64..count {
+            if res_entries_child(ent, i * 8u64, kind)? is .Some(offset) {
+                return offset
+            }
+        }
+    }
+    fail .Code(STATUS_RESOURCE_LANG_NOT_FOUND)
+}
+
+priv fn res_find_entry(
+    tree: GuestImage,
+    info: u64,
+    level: u32,
+    target: ResTarget,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let offset: u64 = 0u64
+    if level > 0u32 {
+        let ent = res_entries_at(tree, offset)?
+        let k0 = res_key_from_info(info)?
+        let t0 = if level == 1u32 { target } else { ResTarget.Directory }
+        let .Some(next) = res_entries_find(ent, k0, t0)? else {
+            fail .Code(STATUS_RESOURCE_TYPE_NOT_FOUND)
+        }
+        offset = next
+    }
+    if level > 1u32 {
+        let .Some(f1) = checked_add64(info, 8u64) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+        let ent = res_entries_at(tree, offset)?
+        let k1 = res_key_from_info(f1)?
+        let t1 = if level == 2u32 { target } else { ResTarget.Directory }
+        let .Some(next) = res_entries_find(ent, k1, t1)? else {
+            fail .Code(STATUS_RESOURCE_NAME_NOT_FOUND)
+        }
+        offset = next
+    }
+    if level > 3u32 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if level == 3u32 {
+        let .Some(f2) = checked_add64(info, 16u64) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+        let lb = res_filter_field(f2, 4u64)?
+        let lcid = le_u32(lb.view_of(), 0u64)
+        let ent = res_entries_at(tree, offset)?
+        offset = res_entries_language(ent, lcid, target)?
+    }
+    let result = res_address(tree, offset, 16u64)?
+    let _ = res_read(result, 16u64)?
+    result
+}
+
+/// Release any datafile pin owned by `img`.
+pub fn release_resource_image(img: ResourceImage) needs { NtdllDHost } {
+    if img.owns_pin && img.pin_id != 0u64 {
+        NtdllDHost.loader_release_pin(img.pin_id)
+    }
+}
+
+priv fn map_res_img_err(code: i32) -> i32 {
+    if code == STATUS_INVALID_IMAGE_FORMAT { STATUS_RESOURCE_DATA_NOT_FOUND } else { code }
+}
+
+/// Open a bounded view of `module`'s `.rsrc` tree. Call `release_resource_image`
+/// when finished reading.
+pub fn open_resource_image(
+    st: NtdllDState,
+    module: u64,
+) -> ResourceImage needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !NtdllDHost.has_loader() {
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    let handle = if module == 0u64 {
+        let .Some(main_h) = NtdllDHost.loader_main_module_handle() else {
+            fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+        }
+        main_h
+    } else {
+        module
+    }
+    let base: u64 = 0u64
+    let size: u64 = 0u64
+    let pin_id: u64 = 0u64
+    let owns_pin = false
+    if (handle & 3u64) != 0u64 {
+        let .Some(m) = NtdllDHost.loader_datafile_mapping(handle) else {
+            fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+        }
+        base = m.base
+        size = m.size
+        pin_id = m.pin_id
+        owns_pin = true
+    } else if NtdllDHost.loader_module_image_info(handle) is .Some(info) {
+        base = handle
+        size = info.size.to_u64()
+    } else if pin_alternate_resource(st, handle) is .Some(sz) {
+        base = handle
+        size = sz
+    } else {
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    let img = GuestImage { base, size }
+    let hdr_res = try gi_headers(img)
+    let hdr = match hdr_res {
+        .Ok(h) => h
+        .Err(NtErr.Code(c)) => {
+            if owns_pin && pin_id != 0u64 { NtdllDHost.loader_release_pin(pin_id) }
+            fail .Code(map_res_img_err(c))
+        }
+    }
+    let dir_res = try pe_directory(hdr, 2u16)
+    let tree_opt = match dir_res {
+        .Ok(d) => d
+        .Err(NtErr.Code(c)) => {
+            if owns_pin && pin_id != 0u64 { NtdllDHost.loader_release_pin(pin_id) }
+            fail .Code(map_res_img_err(c))
+        }
+    }
+    let .Some(tree) = tree_opt else {
+        if owns_pin && pin_id != 0u64 { NtdllDHost.loader_release_pin(pin_id) }
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    if gi_range(tree, 0u64, 16u64).is_none() {
+        if owns_pin && pin_id != 0u64 { NtdllDHost.loader_release_pin(pin_id) }
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    if !guest_readable(tree.base, tree.size) {
+        if owns_pin && pin_id != 0u64 { NtdllDHost.loader_release_pin(pin_id) }
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    ResourceImage { image: hdr.image, tree, pin_id, owns_pin }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ResPayload {
+    start: u64
+    length: u64
+}
+
+priv fn res_image_payload(
+    img: ResourceImage,
+    entry: u64,
+) -> ResPayload needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let .Some(offset) = checked_sub64(entry, img.tree.base) else {
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    let at = res_address(img.tree, offset, 16u64)?
+    let data = res_read(at, 16u64)?
+    let rva = le_u32(data.view_of(), 0u64).to_u64()
+    let length = le_u32(data.view_of(), 4u64).to_u64()
+    if rva == 0u64 {
+        fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+    }
+    let check_len = if length == 0u64 { 1u64 } else { length }
+    let start = res_address(img.image, rva, check_len)?
+    if !guest_readable(start, check_len) {
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+    ResPayload { start, length }
+}
+
+pub fn ldr_find_resource_directory_u(
+    st: NtdllDState,
+    module: u64,
+    info: u64,
+    level: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
+    let img = match try open_resource_image(st, module) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let res = try res_find_entry(img.tree, info, level, .Directory)
+    release_resource_image(img)
+    match res {
+        .Err(NtErr.Code(c)) => c
+        .Ok(dir) => {
+            if !checked_wr_u64(out, dir) { STATUS_ACCESS_VIOLATION } else { STATUS_SUCCESS }
+        }
+    }
+}
+
+pub fn ldr_find_resource_u(
+    st: NtdllDState,
+    module: u64,
+    info: u64,
+    level: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
+    let img = match try open_resource_image(st, module) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let res = try res_find_entry(img.tree, info, level, .Data)
+    release_resource_image(img)
+    match res {
+        .Err(NtErr.Code(c)) => c
+        .Ok(leaf) => {
+            if !checked_wr_u64(out, leaf) { STATUS_ACCESS_VIOLATION } else { STATUS_SUCCESS }
+        }
+    }
+}
+
+pub fn ldr_access_resource(
+    st: NtdllDState,
+    module: u64,
+    entry: u64,
+    data_out: u64,
+    size_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
+    let img = match try open_resource_image(st, module) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let res = try res_image_payload(img, entry)
+    release_resource_image(img)
+    let p = match res {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    if size_out != 0u64 && !guest_writable(size_out, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if data_out != 0u64 && !checked_wr_u64(data_out, p.start) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if size_out != 0u64 && !checked_wr_u32(size_out, low_u32(p.length)) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+priv fn res_message_entry(
+    data: GuestImage,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let cnt_at = res_address(data, 0u64, 4u64)?
+    let cnt_b = res_read(cnt_at, 4u64)?
+    let count = le_u32(cnt_b.view_of(), 0u64).to_u64()
+    let header_len = 4u64 + count * 12u64
+    let _ = res_address(data, 0u64, header_len)?
+    for i in 0u64..count {
+        let blk_at = res_address(data, 4u64 + i * 12u64, 12u64)?
+        let blk = res_read(blk_at, 12u64)?
+        let low = le_u32(blk.view_of(), 0u64)
+        let high = le_u32(blk.view_of(), 4u64)
+        if id < low || id > high { continue }
+        let offset = le_u32(blk.view_of(), 8u64).to_u64()
+        let delta = (id - low).to_u64()
+        if offset < header_len || delta >= saturating_sub64(data.size, offset) / 4u64 {
+            fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+        }
+        let step: u64 = 0u64
+        while step <= delta {
+            let start = res_address(data, offset, 4u64)?
+            let lb = res_read(start, 2u64)?
+            let len = le_u16(lb.view_of(), 0u64).to_u64()
+            if len < 4u64 {
+                fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+            }
+            let _ = res_address(data, offset, len)?
+            if step == delta {
+                return start
+            }
+            offset += len
+            step += 1u64
+        }
+    }
+    fail .Code(STATUS_MESSAGE_NOT_FOUND)
+}
+
+priv fn find_message_inner(
+    img: ResourceImage,
+    resource_type: u32,
+    language: u32,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let e0 = res_entries_at(img.tree, 0u64)?
+    let k0 = res_key_from_value(resource_type.to_u64())?
+    let .Some(o1) = res_entries_find(e0, k0, .Directory)? else {
+        fail .Code(STATUS_RESOURCE_TYPE_NOT_FOUND)
+    }
+    let e1 = res_entries_at(img.tree, o1)?
+    let .Some(o2) = res_entries_find_id(e1, 1u16, .Directory)? else {
+        fail .Code(STATUS_RESOURCE_NAME_NOT_FOUND)
+    }
+    let e2 = res_entries_at(img.tree, o2)?
+    let o3 = res_entries_language(e2, language, .Data)?
+    let leaf = res_address(img.tree, o3, 16u64)?
+    let _ = res_read(leaf, 16u64)?
+    let p = res_image_payload(img, leaf)?
+    res_message_entry(GuestImage { base: p.start, size: p.length }, id)?
+}
+
+pub fn rtl_find_message(
+    st: NtdllDState,
+    module: u64,
+    resource_type: u32,
+    language: u32,
+    id: u32,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
+    let img = match try open_resource_image(st, module) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let res = try find_message_inner(img, resource_type, language, id)
+    release_resource_image(img)
+    match res {
+        .Err(NtErr.Code(c)) => c
+        .Ok(entry) => {
+            if !checked_wr_u64(output, entry) { STATUS_ACCESS_VIOLATION } else { STATUS_SUCCESS }
+        }
+    }
+}
+
+// DAG-safe resource enumeration (indexed arena replacing Rc<RecordList>).
+@derive(Copy, Eq, Show)
+priv struct RecordItem {
+    key: u64
+    is_branch: bool
+    branch_idx: u64
+    data: u64
+    size: u32
+}
+
+priv struct RecordList {
+    count: u32
+    items: Vec<RecordItem>
+}
+
+priv struct ResourceQuery {
+    img: ResourceImage
+    f0: Option<ResourceKey>
+    f1: Option<ResourceKey>
+    f2_has: bool
+    f2_id: u16
+    lists: Vec<RecordList>
+    directories: Map<u64, u64>
+    names: Map<u64, u8>
+    remaining: u64
+}
+
+priv fn rq_filter_matches_id(f: Option<ResourceKey>, id: u16) -> bool {
+    match f {
+        .None => true
+        .Some(.Id(v)) => v == id
+        .Some(.Name(_)) => false
+    }
+}
+
+priv fn rq_filter_name_len(f: Option<ResourceKey>) -> Option<u64> {
+    match f {
+        .Some(.Name(v)) => .Some(v.len())
+        _ => .None
+    }
+}
+
+priv fn rq_filter_eq_name(f: Option<ResourceKey>, stored: [u16]) -> bool {
+    match f {
+        .Some(.Name(v)) => cmp_u16_slice(v.view_of(), stored) == 0i32
+        _ => false
+    }
+}
+
+priv fn rq_new(
+    img: ResourceImage,
+    info: u64,
+    level: u32,
+) -> ResourceQuery needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let f0: Option<ResourceKey> = .None
+    let f1: Option<ResourceKey> = .None
+    let f2_has = false
+    let f2_id: u16 = 0u16
+    if level > 0u32 {
+        f0 = .Some(res_key_from_info(info)?)
+    }
+    if level > 1u32 {
+        let .Some(at1) = checked_add64(info, 8u64) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+        f1 = .Some(res_key_from_info(at1)?)
+    }
+    if level > 2u32 {
+        let .Some(at2) = checked_add64(info, 16u64) else { fail .Code(STATUS_ACCESS_VIOLATION) }
+        let b2 = res_filter_field(at2, 2u64)?
+        f2_has = true
+        f2_id = le_u16(b2.view_of(), 0u64)
+    }
+    ResourceQuery {
+        img
+        f0
+        f1
+        f2_has
+        f2_id
+        lists: []
+        directories: Map.new()
+        names: Map.new()
+        remaining: img.tree.size
+    }
+}
+
+priv fn rq_selected(
+    mut q: ResourceQuery,
+    ent: ResEntries,
+    depth: u64,
+    index: u64,
+    item_off: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let field = le_u32(ent.data.view_of(), item_off)
+    if index >= ent.named {
+        if field > 0xFFFFu32 {
+            fail .Code(STATUS_RESOURCE_DATA_NOT_FOUND)
+        }
+        let id = u32_low_u16(field)
+        let ok = if depth == 0u64 {
+            rq_filter_matches_id(q.f0, id)
+        } else if depth == 1u64 {
+            rq_filter_matches_id(q.f1, id)
+        } else {
+            !q.f2_has || q.f2_id == id
+        }
+        return if ok { .Some(id.to_u64()) } else { .None }
+    }
+    let span = res_entries_name(ent, field)?
+    let has_filter = if depth == 0u64 { q.f0.is_some() } else { q.f1.is_some() }
+    if has_filter {
+        let want_len_opt = if depth == 0u64 { rq_filter_name_len(q.f0) } else { rq_filter_name_len(q.f1) }
+        let .Some(want_len) = want_len_opt else { return .None }
+        if want_len != span.units { return .None }
+        let mask: u8 = if q.names.lookup(span.at) is .Some(m) {
+            m
+        } else {
+            let cost = 2u64 + span.units * 2u64
+            let .Some(rem) = checked_sub64(q.remaining, cost) else {
+                fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+            }
+            q.remaining = rem
+            let sb = res_bytes(ent.tree, span.at + 2u64, span.units * 2u64)?
+            let sw = res_wide(sb.view_of())
+            let m0: u8 = if rq_filter_eq_name(q.f0, sw.view_of()) { 1u8 } else { 0u8 }
+            let m1: u8 = if rq_filter_eq_name(q.f1, sw.view_of()) { 2u8 } else { 0u8 }
+            let combined = m0 | m1
+            q.names.insert(span.at, combined)
+            combined
+        }
+        let bit: u8 = if depth == 0u64 { 1u8 } else { 2u8 }
+        if (mask & bit) == 0u8 { return .None }
+    }
+    .Some(ent.tree.base + span.at)
+}
+
+priv fn rq_scan(
+    mut q: ResourceQuery,
+    depth: u64,
+    offset: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let cache_key = (depth << 48u64) | (offset & 0x0000_FFFF_FFFF_FFFFu64)
+    if q.directories.lookup(cache_key) is .Some(idx) {
+        return idx
+    }
+    let ent = res_entries_at(q.img.tree, offset)?
+    let cost = 16u64 + ent.data.len()
+    let .Some(rem) = checked_sub64(q.remaining, cost) else {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    q.remaining = rem
+    if depth == 2u64 && ent.named != 0u64 {
+        fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+    }
+    let total: u32 = 0u32
+    let items: Vec<RecordItem> = []
+    let n = ent.data.len() / 8u64
+    for index in 0u64..n {
+        let item_off = index * 8u64
+        let .Some(key) = rq_selected(mut q, ent, depth, index, item_off)? else { continue }
+        let kind = if depth == 2u64 { ResTarget.Data } else { ResTarget.Directory }
+        let .Some(next) = res_entries_child(ent, item_off, kind)? else {
+            fail .Code(STATUS_INVALID_IMAGE_FORMAT)
+        }
+        if depth == 2u64 {
+            let entry = res_address(q.img.tree, next, 16u64)?
+            let p = res_image_payload(q.img, entry)?
+            let .Some(nt) = checked_add32(total, 1u32) else { fail .Code(STATUS_INTEGER_OVERFLOW) }
+            total = nt
+            items.push(RecordItem {
+                key
+                is_branch: false
+                branch_idx: 0u64
+                data: p.start
+                size: low_u32(p.length)
+            })
+        } else {
+            let branch_idx = rq_scan(mut q, depth + 1u64, next)?
+            let bc = q.lists[branch_idx].count
+            if bc == 0u32 { continue }
+            let .Some(nt) = checked_add32(total, bc) else { fail .Code(STATUS_INTEGER_OVERFLOW) }
+            total = nt
+            items.push(RecordItem {
+                key
+                is_branch: true
+                branch_idx
+                data: 0u64
+                size: 0u32
+            })
+        }
+    }
+    let idx = q.lists.len()
+    q.lists.push(RecordList { count: total, items: move items })
+    q.directories.insert(cache_key, idx)
+    idx
+}
+
+priv fn rq_write(
+    lists: [RecordList],
+    list_idx: u64,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    depth: u64,
+    out: u64,
+    capacity: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let used: u64 = 0u64
+    let n = lists[list_idx].items.len()
+    for i in 0u64..n {
+        if used == capacity { break }
+        let it = lists[list_idx].items[i]
+        let np0 = if depth == 0u64 { it.key } else { p0 }
+        let np1 = if depth == 1u64 { it.key } else { p1 }
+        let np2 = if depth == 2u64 { it.key } else { p2 }
+        if it.is_branch {
+            used += rq_write(
+                lists,
+                it.branch_idx,
+                np0,
+                np1,
+                np2,
+                depth + 1u64,
+                out + used * RES_RECORD_SIZE,
+                capacity - used,
+            )
+        } else {
+            let dst = out + used * RES_RECORD_SIZE
+            port_guest_mem.GuestMemSys.wr_u64(dst, np0)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, np1)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 16u64, np2)
+            port_guest_mem.GuestMemSys.wr_u64(dst + 24u64, it.data)
+            port_guest_mem.GuestMemSys.wr_u32(dst + 32u64, it.size)
+            port_guest_mem.GuestMemSys.wr_u32(dst + 36u64, 0u32)
+            used += 1u64
+        }
+    }
+    used
+}
+
+priv fn enumerate_resources_inner(
+    img: ResourceImage,
+    info: u64,
+    level: u32,
+    count_va: u64,
+    capacity: u32,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    let q = match try rq_new(img, info, level) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let root_idx = match try rq_scan(mut q, 0u64, 0u64) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => {
+            return if c == STATUS_RESOURCE_DATA_NOT_FOUND {
+                STATUS_INVALID_IMAGE_FORMAT
+            } else {
+                c
+            }
+        }
+    }
+    let total = q.lists[root_idx].count
+    let take = if output == 0u64 {
+        0u32
+    } else if capacity < total {
+        capacity
+    } else {
+        total
+    }
+    if take != 0u32 {
+        let .Some(nbytes) = checked_mul64(take.to_u64(), RES_RECORD_SIZE) else {
+            return STATUS_INTEGER_OVERFLOW
+        }
+        if !guest_writable(output, nbytes) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let _ = rq_write(q.lists.view_of(), root_idx, 0u64, 0u64, 0u64, 0u64, output, take.to_u64())
+    }
+    port_guest_mem.GuestMemSys.wr_u32(count_va, total)
+    if take < total { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_SUCCESS }
+}
+
+pub fn ldr_enum_resources(
+    st: NtdllDState,
+    module: u64,
+    info: u64,
+    level: u32,
+    count_va: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if count_va == 0u64 || !guest_writable(count_va, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let capacity = port_guest_mem.GuestMemSys.rd_u32(count_va)
+    port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+    if module == 0u64 { return STATUS_RESOURCE_DATA_NOT_FOUND }
+    let img = match try open_resource_image(st, module) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let status = enumerate_resources_inner(img, info, level, count_va, capacity, output)
+    release_resource_image(img)
+    status
+}

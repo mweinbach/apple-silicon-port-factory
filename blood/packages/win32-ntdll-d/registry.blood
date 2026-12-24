@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/ntdll/registry.rs
+// (Wine 12.0-rc2 dlls/ntdll/{reg,unix/registry}.c, server/registry.c,
+// dlls/ntdll/tests/reg.c, and include/winternl.h, Copyright 1999 Juergen Schmied,
+// 1999, 2000 Alexandre Julliard, 2005 Ivan Leo Puoti and Laurent Pinchart).
+
+/// Read-only access to the in-process guest registry and shared path/record
+/// helpers for `registry_write.blood` (6 exports).
+namespace win32_ntdll_d
+
+pub const KEY_QUERY_VALUE: u32 = 1u32
+pub const KEY_SET_VALUE: u32 = 2u32
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 8u32
+pub const KEY_NOTIFY: u32 = 16u32
+pub const KEY_READ_MASK: u32 = 0xA002_0119u32
+pub const RTL_REGISTRY_HANDLE: u32 = 0x4000_0000u32
+pub const RTL_REGISTRY_OPTIONAL: u32 = 0x8000_0000u32
+
+priv const BASE_MACHINE: str = "\\Registry\\Machine"
+priv const BASE_USER: str = "\\Registry\\User"
+
+@derive(Eq, Show)
+pub struct RegSplit {
+    pub root: u64
+    pub sub: str
+}
+
+/// Map a Win32 registry error code to `NTSTATUS`, distinguishing wrong-type handles.
+pub fn reg_error(key: u64, code: u32) -> i32 needs { NtdllDHost } {
+    match code {
+        3u32 => STATUS_OBJECT_PATH_NOT_FOUND
+        6u32 => {
+            if key == CURRENT_PROCESS_HANDLE
+                || key == CURRENT_THREAD_HANDLE
+                || NtdllDHost.handle_exists(key)
+            {
+                STATUS_OBJECT_TYPE_MISMATCH
+            } else {
+                STATUS_INVALID_HANDLE
+            }
+        }
+        259u32 => STATUS_NO_MORE_ENTRIES
+        1018u32 => STATUS_KEY_DELETED
+        1021u32 => STATUS_CHILD_MUST_BE_VOLATILE
+        _ => ntstatus_from_win32(code)
+    }
+}
+
+/// Publish a 2-part record prefix with an exact byte-count output.
+pub fn reg_publish_2(
+    out: u64,
+    len: u32,
+    result_va: u64,
+    minimum: u64,
+    p0: [u8],
+    p1: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let .Some(needed64) = checked_add64(p0.len(), p1.len()) else {
+        fail .Code(STATUS_INSUFFICIENT_RESOURCES)
+    }
+    if needed64 > 0xFFFF_FFFFu64 { fail .Code(STATUS_INSUFFICIENT_RESOURCES) }
+    let needed = needed64.to_u32()
+    let len64 = len.to_u64()
+    let status: i32 = STATUS_SUCCESS
+    let amount: u64 = needed64
+    if len64 < minimum {
+        status = STATUS_BUFFER_TOO_SMALL
+        amount = 0u64
+    } else if len < needed {
+        status = STATUS_BUFFER_OVERFLOW
+        amount = len64
+    }
+    if !guest_writable(result_va, 4u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if amount > 0u64 && !guest_writable(out, amount) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    let offset: u64 = 0u64
+    if amount > 0u64 && p0.len() > 0u64 {
+        let n0 = if amount < p0.len() { amount } else { p0.len() }
+        checked_write(out + offset, p0[0u64..n0])?
+        offset += n0
+        amount -= n0
+    }
+    if amount > 0u64 && p1.len() > 0u64 {
+        let n1 = if amount < p1.len() { amount } else { p1.len() }
+        checked_write(out + offset, p1[0u64..n1])?
+    }
+    if !checked_wr_u32(result_va, needed) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    status
+}
+
+pub fn reg_current_user() -> str needs { NtdllDHost } fails { NtErr } {
+    let .Some(sid) = NtdllDHost.reg_token_user_sid() else {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    let .Some(text) = format_sid_bytes(sid.view_of()) else {
+        fail .Code(STATUS_INVALID_SID)
+    }
+    text
+}
+
+pub fn reg_native_path(path: str) -> str needs { NtdllDHost } fails { NtErr } {
+    let split = str_find_byte(path, 92u8) ?? path.len()
+    let hive = str_slice_copy(path, 0u64, split)
+    let suffix = str_slice_copy(path, split, path.len())
+    let base = if hive == "HKLM" {
+        BASE_MACHINE
+    } else if hive == "HKU" {
+        BASE_USER
+    } else if hive == "HKCU" {
+        let cu = reg_current_user()?
+        str_concat3(BASE_USER, "\\", cu)
+    } else if hive == "HKCR" {
+        str_concat(BASE_MACHINE, "\\Software\\Classes")
+    } else if hive == "HKCC" {
+        str_concat(BASE_MACHINE, "\\System\\CurrentControlSet\\Hardware Profiles\\Current")
+    } else {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    str_concat(base, suffix)
+}
+
+pub fn reg_split_path(path: str) -> RegSplit needs { NtdllDHost } fails { NtErr } {
+    if !path.starts_with("\\") {
+        fail .Code(STATUS_OBJECT_PATH_SYNTAX_BAD)
+    }
+    let rest0 = str_slice_copy(path, 1u64, path.len())
+    let .Some(s1) = str_find_byte(rest0, 92u8) else {
+        fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+    }
+    let registry = str_slice_copy(rest0, 0u64, s1)
+    let rest = str_slice_copy(rest0, s1 + 1u64, rest0.len())
+    if !ascii_eq_ci(registry, "Registry") {
+        fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+    }
+    let hive: str = rest.clone()
+    let tail: str = ""
+    if str_find_byte(rest, 92u8) is .Some(s2) {
+        hive = str_slice_copy(rest, 0u64, s2)
+        tail = str_slice_copy(rest, s2 + 1u64, rest.len())
+    }
+    if ascii_eq_ci(hive, "Machine") {
+        return RegSplit { root: HKLM, sub: move tail }
+    }
+    if !ascii_eq_ci(hive, "User") {
+        fail .Code(STATUS_OBJECT_PATH_NOT_FOUND)
+    }
+    let user: str = tail.clone()
+    let sub: str = ""
+    if str_find_byte(tail, 92u8) is .Some(s3) {
+        user = str_slice_copy(tail, 0u64, s3)
+        sub = str_slice_copy(tail, s3 + 1u64, tail.len())
+    }
+    if user.len() > 0u64 {
+        let cu = reg_current_user()?
+        if ascii_eq_ci(user, cu) {
+            return RegSplit { root: HKCU, sub: move sub }
+        }
+    }
+    RegSplit { root: HKU, sub: move tail }
+}
+
+pub fn reg_checked_subkey(sub_in: str) -> str fails { NtErr } {
+    if str_contains_byte(sub_in, 47u8) || sub_in.starts_with("\\") || sub_in.contains("\\\\") {
+        fail .Code(STATUS_OBJECT_NAME_INVALID)
+    }
+    let sub = if sub_in.ends_with("\\") {
+        str_slice_copy(sub_in, 0u64, sub_in.len() - 1u64)
+    } else {
+        sub_in.clone()
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= sub.len() {
+        if i == sub.len() || sub.byte(i) == 92u8 {
+            let part = str_slice_copy(sub, start, i)
+            if utf16_units_len(part) > 255u64 {
+                fail .Code(STATUS_NAME_TOO_LONG)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    sub
+}
+
+pub fn reg_open_read_key(
+    root: u64,
+    sub_in: str,
+    access: u32,
+    inherit: bool,
+) -> u64 needs { NtdllDHost } fails { NtErr } {
+    if (access & 0x300u32) == 0x300u32 || (access & not_u32(0x300u32)) == 0u32 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if (access & 0x200u32) != 0u32 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    if (access & not_u32(KEY_READ_MASK)) != 0u32 {
+        fail .Code(STATUS_ACCESS_DENIED)
+    }
+    let sub = reg_checked_subkey(sub_in)?
+    match NtdllDHost.reg_native_open(root, sub, access, inherit) {
+        .Ok { handle, .. } => handle
+        .Err(code) => fail .Code(reg_error(root, code))
+    }
+}
+
+priv fn reg_open_key_inner(
+    output: u64,
+    access: u32,
+    attributes: u64,
+    options: u32,
+    rtl: bool,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if !guest_writable(output, 8u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if attributes == 0u64 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let bytes = checked_read(attributes, 48u64)?
+    let root = le_u64(bytes.view_of(), 8u64)
+    let name_ptr = le_u64(bytes.view_of(), 16u64)
+    let flags = le_u32(bytes.view_of(), 24u64)
+    if rtl {
+        flags = flags & not_u32(OBJ_PERMANENT | OBJ_EXCLUSIVE)
+        if !checked_wr_u32(attributes + 24u64, flags) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    }
+    if !checked_wr_u64(output, 0u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if le_u32(bytes.view_of(), 0u64) != 48u32 || name_ptr == 0u64 {
+        fail .Code(STATUS_INVALID_PARAMETER)
+    }
+    if options != 0u32 || (flags & not_u32(OBJ_INHERIT | OBJ_CASE_INSENSITIVE)) != 0u32 {
+        fail .Code(STATUS_NOT_SUPPORTED)
+    }
+    for i in 32u64..48u64 {
+        if bytes[i] != 0u8 { fail .Code(STATUS_NOT_SUPPORTED) }
+    }
+    let path = read_unicode_counted(name_ptr, false)?
+    let base: u64 = 0u64
+    let sub: str = ""
+    if root == 0u64 {
+        let sp = reg_split_path(path)?
+        base = sp.root
+        sub = move sp.sub
+    } else {
+        if !NtdllDHost.handle_exists(root) { fail .Code(STATUS_INVALID_HANDLE) }
+        base = root
+        sub = move path
+    }
+    let h = reg_open_read_key(base, sub, access, (flags & OBJ_INHERIT) != 0u32)?
+    if !checked_wr_u64(output, h) {
+        let _ = NtdllDHost.handle_close(h)
+        fail .Code(STATUS_ACCESS_VIOLATION)
+    }
+}
+
+pub fn nt_open_key_ex(
+    output: u64,
+    access: u32,
+    attributes: u64,
+    options: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try reg_open_key_inner(output, access, attributes, options, false) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(NtErr.Code(c)) => c
+    }
+}
+
+pub fn rtlp_nt_open_key(
+    output: u64,
+    access: u32,
+    attributes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try reg_open_key_inner(output, access, attributes, 0u32, true) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(NtErr.Code(c)) => c
+    }
+}
+
+pub fn reg_query_subkey(root: u64, sub: str) -> u64 needs { NtdllDHost } fails { NtErr } {
+    reg_open_read_key(root, sub, KEY_QUERY_VALUE, false)?
+}
+
+pub fn reg_relative_target(
+    relative: u32,
+    path_va: u64,
+) -> str needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let text: str = if path_va == 0u64 {
+        ""
+    } else {
+        let raw = match read_terminated_u16_bytes(path_va, 32768u64) {
+            .Ok(v) => v
+            .TooLong => fail .Code(STATUS_NAME_TOO_LONG)
+            .BadAddr => fail .Code(STATUS_ACCESS_VIOLATION)
+        }
+        let .Some(s) = utf16le_decode_strict(raw.view_of()) else {
+            fail .Code(STATUS_OBJECT_NAME_INVALID)
+        }
+        s
+    }
+    let loc = relative & not_u32(RTL_REGISTRY_OPTIONAL)
+    match loc {
+        0u32 => text
+        1u32 => str_concat3(BASE_MACHINE, "\\System\\CurrentControlSet\\Services\\", text)
+        2u32 => str_concat3(BASE_MACHINE, "\\System\\CurrentControlSet\\Control\\", text)
+        3u32 => str_concat3(BASE_MACHINE, "\\Software\\Microsoft\\Windows NT\\CurrentVersion\\", text)
+        4u32 => str_concat3(BASE_MACHINE, "\\Hardware\\DeviceMap\\", text)
+        5u32 => {
+            let cu = reg_current_user()?
+            str_concat(str_concat3(BASE_USER, "\\", cu), str_concat("\\", text))
+        }
+        _ => fail .Code(STATUS_INVALID_PARAMETER)
+    }
+}
+
+pub fn rtl_check_registry_key(
+    relative: u32,
+    path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    if (relative & RTL_REGISTRY_HANDLE) != 0u32 {
+        match NtdllDHost.reg_key_info(path_va, false, 0u32, 0u32) {
+            .Ok(_) => return STATUS_SUCCESS
+            .Err(code) => return reg_error(path_va, code)
+        }
+    }
+    let target = match try reg_relative_target(relative, path_va) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    let sp = match try reg_split_path(target) {
+        .Ok(v) => v
+        .Err(NtErr.Code(c)) => return c
+    }
+    match try reg_query_subkey(sp.root, sp.sub) {
+        .Ok(h) => {
+            let _ = NtdllDHost.handle_close(h)
+            STATUS_SUCCESS
+        }
+        .Err(NtErr.Code(c)) => c
+    }
+}
+
+priv fn reg_describe(
+    key: u64,
+    has_index: bool,
+    index: u32,
+    class: u32,
+) -> RegKeyInfo needs { NtdllDHost } fails { NtErr } {
+    let required = if has_index {
+        KEY_ENUMERATE_SUB_KEYS
+    } else if class == 3u32 {
+        0u32
+    } else {
+        KEY_QUERY_VALUE
+    }
+    match NtdllDHost.reg_key_info(key, has_index, index, required) {
+        .Ok(info) => info
+        .Err(code) => fail .Code(reg_error(key, code))
+    }
+}
+
+priv fn str_leaf_after_backslash(s: str) -> str {
+    match str_rfind_byte(s, 92u8) {
+        .Some(pos) => str_slice_copy(s, pos + 1u64, s.len())
+        .None => s.clone()
+    }
+}
+
+priv fn reg_key_info_inner(
+    key: u64,
+    has_index: bool,
+    index: u32,
+    class: u32,
+    out: u64,
+    len: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    if has_index && index == 0xFFFF_FFFFu32 { fail .Code(STATUS_NO_MORE_ENTRIES) }
+    if class > 4u32 { fail .Code(STATUS_INVALID_PARAMETER) }
+    let record = reg_describe(key, has_index, index, class)?
+    let path = reg_native_path(record.path)?
+    let name = str_to_utf16le_bytes(str_leaf_after_backslash(path))
+    let n = low_u32(name.len())
+    let c = str_to_utf16le_bytes(record.class_name)
+    if c.len() > 0xFFFF_FFFFu64 { fail .Code(STATUS_INSUFFICIENT_RESOURCES) }
+    let cls = c.len().to_u32()
+    let header: Vec<u8> = []
+    let tail: Vec<u8> = []
+    if class == 0u32 {
+        push_le_u64(mut header, record.modified)
+        push_le_u32(mut header, 0u32)
+        push_le_u32(mut header, n)
+        tail = move name
+    } else if class == 1u32 {
+        let offset = if cls == 0u32 { 0xFFFF_FFFFu32 } else { 24u32 + n }
+        push_le_u64(mut header, record.modified)
+        push_le_u32(mut header, 0u32)
+        push_le_u32(mut header, offset)
+        push_le_u32(mut header, cls)
+        push_le_u32(mut header, n)
+        tail = move name
+        for i in 0u64..c.len() { tail.push(c[i]) }
+    } else if class == 2u32 {
+        let offset = if cls == 0u32 { 0xFFFF_FFFFu32 } else { 44u32 }
+        push_le_u64(mut header, record.modified)
+        push_le_u32(mut header, 0u32)
+        push_le_u32(mut header, offset)
+        push_le_u32(mut header, cls)
+        push_le_u32(mut header, record.subkeys)
+        push_le_u32(mut header, record.max_name)
+        push_le_u32(mut header, record.max_class)
+        push_le_u32(mut header, record.values)
+        push_le_u32(mut header, record.max_value_name)
+        push_le_u32(mut header, record.max_value_data)
+        tail = move c
+    } else if class == 3u32 {
+        tail = str_to_utf16le_bytes(path)
+        push_le_u32(mut header, low_u32(tail.len()))
+    } else {
+        push_le_u64(mut header, record.modified)
+        push_le_u32(mut header, 0u32)
+        push_le_u32(mut header, record.subkeys)
+        push_le_u32(mut header, record.max_name)
+        push_le_u32(mut header, record.values)
+        push_le_u32(mut header, record.max_value_name)
+        push_le_u32(mut header, record.max_value_data)
+        push_le_u32(mut header, n)
+        push_le_u32(mut header, 0u32)
+    }
+    reg_publish_2(out, len, result_va, header.len(), header.view_of(), tail.view_of())?
+}
+
+pub fn nt_query_key(
+    key: u64,
+    class: u32,
+    info: u64,
+    len: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try reg_key_info_inner(key, false, 0u32, class, info, len, result_va) {
+        .Ok(s) => s
+        .Err(NtErr.Code(c)) => c
+    }
+}
+
+pub fn nt_enumerate_key(
+    key: u64,
+    index: u32,
+    class: u32,
+    info: u64,
+    len: u32,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try reg_key_info_inner(key, true, index, class, info, len, result_va) {
+        .Ok(s) => s
+        .Err(NtErr.Code(c)) => c
+    }
+}
+
+priv fn reg_subkey_inner(
+    handle: u64,
+    output: u64,
+    index: u32,
+) needs { port_guest_mem.GuestMemSys, NtdllDHost } fails { NtErr } {
+    let desc = checked_read(output, 16u64)?
+    let max_b = le_u16(desc.view_of(), 2u64).to_u64()
+    let buffer = le_u64(desc.view_of(), 8u64)
+    let record = reg_describe(handle, true, index, 0u32)?
+    let name = str_to_utf16le_bytes(str_leaf_after_backslash(record.path))
+    if name.len() > 0xFFFFu64 { fail .Code(STATUS_NAME_TOO_LONG) }
+    let required = low_u16(name.len())
+    if max_b == 0u64 { fail .Code(STATUS_BUFFER_TOO_SMALL) }
+    if !guest_writable(output, 2u64) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if max_b >= name.len() {
+        checked_write(buffer, name.view_of())?
+    }
+    if !checked_wr_u16(output, required) { fail .Code(STATUS_ACCESS_VIOLATION) }
+    if max_b < name.len() { fail .Code(STATUS_BUFFER_OVERFLOW) }
+}
+
+pub fn rtlp_nt_enumerate_sub_key(
+    handle: u64,
+    output: u64,
+    index: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllDHost } {
+    match try reg_subkey_inner(handle, output, index) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(NtErr.Code(c)) => c
+    }
+}
