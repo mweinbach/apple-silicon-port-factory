@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/tiptsf.rs, Wine 11.23/12.0-rc2
+// dlls/tiptsf/ and include/peninputpanel.idl.
+// Copyright 2025 Alistair Leslie-Hughes; and the Wine project authors.
+
+/// `tiptsf.dll`: Tablet PC Input Panel (`CLSID_TextInputPanel`, `ITextInputPanel`
+/// [28 slots], `IClassFactory`) and caret-tracking / hook exports (11 exports).
+namespace win32_msctf_ext
+
+priv const INTERACTION_MODE_IN_PLACE: i32 = 0i32
+priv const INPLACE_STATE_AUTO: i32 = 0i32
+priv const INPLACE_STATE_EXPANDED: i32 = 2i32
+priv const INPLACE_DIR_AUTO: i32 = 0i32
+priv const INPLACE_DIR_TOP: i32 = 2i32
+priv const PANEL_AREA_AUTO: i32 = 0i32
+priv const PANEL_AREA_KEYBOARD: i32 = 1i32
+priv const PANEL_AREA_CHAR_PAD: i32 = 3i32
+priv const CORR_MODE_NOT_VISIBLE: i32 = 0i32
+priv const CORR_POS_AUTO: i32 = 0i32
+priv const CORR_POS_TOP: i32 = 2i32
+
+priv fn new_tip_panel(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_vtbl_tip_panel(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_TEXT_INPUT_PANEL, id, vtbl)
+    if va == 0u64 { return 0u64 }
+    s.tiptsf_active = u32_sat_add(s.tiptsf_active, 1u32)
+    s.tip_panels.insert(id, TipPanelRec {
+        va
+        refs: 1u32
+        attached_wnd: 0u64
+        interaction_mode: INTERACTION_MODE_IN_PLACE
+        def_inplace_state: INPLACE_STATE_AUTO
+        cur_inplace_state: INPLACE_STATE_AUTO
+        def_input_area: PANEL_AREA_AUTO
+        cur_input_area: PANEL_AREA_KEYBOARD
+        corr_mode: CORR_MODE_NOT_VISIBLE
+        pref_dir: INPLACE_DIR_AUTO
+        expand_corr: false
+        vis_on_focus: true
+        visible: false
+        rect: TipRect.default()
+        hover_x: 0i32
+        hover_y: 0i32
+        sinks: Vec.new()
+    })
+    va
+}
+
+priv fn tip_panel_id(s: MsctfExtState, this_va: u64) -> Option<u32> {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return .None }
+    if slot.kind == CK_TEXT_INPUT_PANEL { .Some(slot.id) } else { .None }
+}
+
+priv fn tip_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tid == VT_TIP_GET_POPUP_HEIGHT || tid == VT_TIP_GET_POPDOWN_HEIGHT {
+        if a1 == 0u64 { return E_POINTER }
+        let _ = guest_wr_i32(a1, 0i32)
+        return S_OK
+    }
+    if tid == VT_TIP_COMMIT_PENDING { return S_OK }
+    if tid == VT_TIP_ADVISE {
+        if this_va == 0u64 || a1 == 0u64 { return E_INVALIDARG }
+        let mask = low_u32(a2)
+        let .Some(id) = tip_panel_id(s, this_va) else { return E_INVALIDARG }
+        let .Some(rec) = s.tip_panels.remove(id) else { return E_INVALIDARG }
+        let updated = false
+        let next_sinks: Vec<(u64, u32)> = Vec.with_capacity(rec.sinks.len() + 1u64)
+        for pair in rec.sinks {
+            if pair.0 == a1 { next_sinks.push((pair.0, mask)); updated = true }
+            else { next_sinks.push(pair) }
+        }
+        rec.sinks = move next_sinks
+        s.tip_panels.insert(id, move rec)
+        if updated { return S_OK }
+        com_call_add_ref(mut s, a1)
+        let .Some(rec2) = s.tip_panels.remove(id) else {
+            com_call_release(mut s, a1)
+            return S_OK
+        }
+        let dup = false
+        let next2: Vec<(u64, u32)> = Vec.with_capacity(rec2.sinks.len() + 1u64)
+        for pair in rec2.sinks {
+            if pair.0 == a1 { next2.push((pair.0, mask)); dup = true }
+            else { next2.push(pair) }
+        }
+        if !dup { next2.push((a1, mask)) }
+        rec2.sinks = move next2
+        s.tip_panels.insert(id, move rec2)
+        if dup { com_call_release(mut s, a1) }
+        return S_OK
+    }
+    if tid == VT_TIP_UNADVISE {
+        if this_va == 0u64 || a1 == 0u64 { return E_INVALIDARG }
+        let .Some(id) = tip_panel_id(s, this_va) else { return E_INVALIDARG }
+        let .Some(rec) = s.tip_panels.remove(id) else { return E_INVALIDARG }
+        let removed = false
+        let next_sinks: Vec<(u64, u32)> = Vec.with_capacity(rec.sinks.len())
+        for pair in rec.sinks {
+            if !removed && pair.0 == a1 { removed = true }
+            else { next_sinks.push(pair) }
+        }
+        rec.sinks = move next_sinks
+        s.tip_panels.insert(id, move rec)
+        if removed { com_call_release(mut s, a1); return S_OK }
+        return E_INVALIDARG
+    }
+
+    let is_getter = tid == VT_TIP_GET_ATTACHED_WND
+        || tid == VT_TIP_GET_INTERACTION_MODE
+        || tid == VT_TIP_GET_DEF_INPLACE_STATE
+        || tid == VT_TIP_GET_CUR_INPLACE_STATE
+        || tid == VT_TIP_GET_DEF_INPUT_AREA
+        || tid == VT_TIP_GET_CUR_INPUT_AREA
+        || tid == VT_TIP_GET_CUR_CORR_MODE
+        || tid == VT_TIP_GET_PREF_DIR
+        || tid == VT_TIP_GET_EXPAND_CORR
+        || tid == VT_TIP_GET_VIS_ON_FOCUS
+        || tid == VT_TIP_GET_BOUNDING_RECT
+    if is_getter && a1 == 0u64 { return E_POINTER }
+    let .Some(id) = tip_panel_id(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.tip_panels.remove(id) else { return E_INVALIDARG }
+    let hr = match tid {
+        VT_TIP_GET_ATTACHED_WND => { let _ = guest_wr_u64(a1, rec.attached_wnd); S_OK }
+        VT_TIP_PUT_ATTACHED_WND => { rec.attached_wnd = a1; S_OK }
+        VT_TIP_GET_INTERACTION_MODE => { let _ = guest_wr_i32(a1, rec.interaction_mode); S_OK }
+        VT_TIP_GET_DEF_INPLACE_STATE => { let _ = guest_wr_i32(a1, rec.def_inplace_state); S_OK }
+        VT_TIP_PUT_DEF_INPLACE_STATE => {
+            let v = low_i32(a1)
+            if v < INPLACE_STATE_AUTO || v > INPLACE_STATE_EXPANDED { E_INVALIDARG }
+            else { rec.def_inplace_state = v; rec.cur_inplace_state = v; S_OK }
+        }
+        VT_TIP_GET_CUR_INPLACE_STATE => { let _ = guest_wr_i32(a1, rec.cur_inplace_state); S_OK }
+        VT_TIP_GET_DEF_INPUT_AREA => { let _ = guest_wr_i32(a1, rec.def_input_area); S_OK }
+        VT_TIP_PUT_DEF_INPUT_AREA => {
+            let v = low_i32(a1)
+            if v < PANEL_AREA_AUTO || v > PANEL_AREA_CHAR_PAD { E_INVALIDARG }
+            else {
+                rec.def_input_area = v
+                if v != PANEL_AREA_AUTO { rec.cur_input_area = v }
+                S_OK
+            }
+        }
+        VT_TIP_GET_CUR_INPUT_AREA => { let _ = guest_wr_i32(a1, rec.cur_input_area); S_OK }
+        VT_TIP_GET_CUR_CORR_MODE => { let _ = guest_wr_i32(a1, rec.corr_mode); S_OK }
+        VT_TIP_GET_PREF_DIR => { let _ = guest_wr_i32(a1, rec.pref_dir); S_OK }
+        VT_TIP_PUT_PREF_DIR => {
+            let v = low_i32(a1)
+            if v < INPLACE_DIR_AUTO || v > INPLACE_DIR_TOP { E_INVALIDARG }
+            else { rec.pref_dir = v; S_OK }
+        }
+        VT_TIP_GET_EXPAND_CORR => {
+            let _ = guest_wr_i32(a1, if rec.expand_corr { TRUE_BOOL } else { FALSE_BOOL })
+            S_OK
+        }
+        VT_TIP_PUT_EXPAND_CORR => { rec.expand_corr = low_i32(a1) != 0i32; S_OK }
+        VT_TIP_GET_VIS_ON_FOCUS => {
+            let _ = guest_wr_i32(a1, if rec.vis_on_focus { TRUE_BOOL } else { FALSE_BOOL })
+            S_OK
+        }
+        VT_TIP_PUT_VIS_ON_FOCUS => { rec.vis_on_focus = low_i32(a1) != 0i32; S_OK }
+        VT_TIP_GET_BOUNDING_RECT => {
+            let _ = guest_wr_i32(a1, rec.rect.left)
+            let _ = guest_wr_i32(a1 + 4u64, rec.rect.top)
+            let _ = guest_wr_i32(a1 + 8u64, rec.rect.right)
+            let _ = guest_wr_i32(a1 + 12u64, rec.rect.bottom)
+            S_OK
+        }
+        VT_TIP_SET_VISIBILITY => { rec.visible = low_i32(a1) != 0i32; S_OK }
+        VT_TIP_SET_POSITION => {
+            let x = low_i32(a1)
+            let y = low_i32(a2)
+            let pos = low_i32(a3)
+            if pos < CORR_POS_AUTO || pos > CORR_POS_TOP { E_INVALIDARG }
+            else {
+                let w = i32_sat_sub(rec.rect.right, rec.rect.left)
+                let h = i32_sat_sub(rec.rect.bottom, rec.rect.top)
+                rec.rect = TipRect { left: x, top: y, right: i32_sat_add(x, w), bottom: i32_sat_add(y, h) }
+                S_OK
+            }
+        }
+        VT_TIP_SET_HOVER_POS => { rec.hover_x = low_i32(a1); rec.hover_y = low_i32(a2); S_OK }
+        _ => E_NOTIMPL
+    }
+    s.tip_panels.insert(id, move rec)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// tiptsf.dll exports
+// ---------------------------------------------------------------------------
+
+priv fn tiptsf_start_caret(mut s: MsctfExtState, hwnd: u64) -> i32 {
+    if hwnd == 0u64 { return E_INVALIDARG }
+    let _ = s.tracked_caret_hwnds.insert(hwnd)
+    S_OK
+}
+
+priv fn tiptsf_end_caret(mut s: MsctfExtState, hwnd: u64) -> i32 {
+    if hwnd == 0u64 { return E_INVALIDARG }
+    let _ = s.tracked_caret_hwnds.remove(hwnd)
+    S_OK
+}
+
+priv fn tiptsf_can_unload(s: MsctfExtState) -> i32 {
+    if s.tiptsf_active == 0u32 && s.tiptsf_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+/// `tiptsf.dll!DllGetClassObject` (exported and exposed for `ole32` wiring).
+pub fn tiptsf_dll_get_class_object(
+    mut s: MsctfExtState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
+    if clsid != CLSID_TEXT_INPUT_PANEL { return CLASS_E_CLASSNOTAVAILABLE }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    let fac = new_class_factory(mut s, CF_DLL_TIPTSF)
+    if fac == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi_dispatch(mut s, fac, riid_va, ppv_va)
+    let _ = com_release_dispatch(mut s, fac)
+    hr
+}

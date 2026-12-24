@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `msctf.dll` subsystem and COM unit tests (`InputScope`, `mlng`, `system`,
+/// `retail`, `cuas376`, `lang447`, `idle439`, `ThreadMgr`, `DocumentMgr`,
+/// `Context`, `Range`, `Property`, `Compartment`, `LangBarItemMgr`,
+/// `InputProcessorProfiles`, 13-arg `RegisterProfile`, `CategoryMgr`,
+/// `DisplayAttributeMgr`, `LangBarMgr`, and bridge hooks) for `win32_msctf_ext`.
+namespace win32_msctf_ext
+
+test "msctf_ext input scope generation and unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (heap, hlen) = t_vm_alloc(65536u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        th_add_win(mh, 0x2000u64, 100u32, 1u64)
+        th_add_win(mh, 0x3000u64, 200u32, 1u64)
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s = new()
+            defer s.destroy_with_host()
+            let out = th_alloc(mh, 16u64)
+            let cnt = th_alloc(mh, 8u64)
+
+            // Default IS_DEFAULT before SetInputScope.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetInputScope", 0x2000u64, out + 1u64, 0u64, 0u64)) == S_OK
+            let is0 = guest_rd_u64(out + 1u64) ?? 0u64
+            assert t_hr(t_call_slot(mut s, is0, 3u64, out, cnt, 0u64)) == S_OK
+            assert (guest_rd_u32(cnt) ?? 0u32) == 1u32
+            assert (guest_rd_u32(guest_rd_u64(out) ?? 0u64) ?? 99u32) == 0u32
+            let _ = t_call_slot(mut s, is0, 2u64, 0u64, 0u64, 0u64)
+
+            // Wrong-thread SetInputScope rejected.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "SetInputScope", 0x3000u64, 5u64, 0u64, 0u64)) == E_INVALIDARG
+
+            // 7-arg SetInputScopes with phrase + regex + srgs.
+            let ids = th_alloc(mh, 4u64)
+            let _ = guest_wr_i32(ids, 29i32)
+            let p_str = th_wstr(mh, "hello")
+            let p_arr = th_alloc(mh, 8u64)
+            let _ = guest_wr_u64(p_arr, p_str)
+            let rx = th_wstr(mh, "[a-z]+")
+            let srgs = th_wstr(mh, "<grammar/>")
+            let rsp = th_alloc(mh, 0x40u64)
+            let _ = guest_wr_u64(rsp + 0x20u64, 1u64)
+            let _ = guest_wr_u64(rsp + 0x28u64, rx)
+            let _ = guest_wr_u64(rsp + 0x30u64, srgs)
+            let .Some(va) = export_va(2u32) else { assert false; return }
+            assert t_hr((dispatch_va_with_host(mut s, va, Win64Args.from_host_call(0x2000u64, ids, 1u64, p_arr, rsp)) ?? DispatchResult.default()).rax) == S_OK
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetInputScope", 0x2000u64, out, 0u64, 0u64)) == S_OK
+            let is1 = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, is1, 3u64, out, cnt, 0u64)) == S_OK
+            assert (guest_rd_u32(cnt) ?? 0u32) == 4u32 // 29 + PHRASELIST + REGEX + SRGS
+            assert t_hr(t_call_slot(mut s, is1, 5u64, out, 0u64, 0u64)) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "[a-z]+"
+            let _ = t_call_slot(mut s, is1, 2u64, 0u64, 0u64, 0u64)
+
+            // SetInputScopeXML & HWND reuse with new generation.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "SetInputScopeXML", 0x2000u64, th_wstr(mh, "<x/>"), 0u64, 0u64)) == S_OK
+            th_add_win(mh, 0x2000u64, 100u32, 2u64) // new generation
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetInputScope", 0x2000u64, out, 0u64, 0u64)) == S_OK
+            let is2 = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, is2, 7u64, out, 0u64, 0u64)) == S_FALSE
+            let _ = t_call_slot(mut s, is2, 2u64, 0u64, 0u64, 0u64)
+
+            // retire_thread_state clears scopes for tid 100.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "SetInputScope", 0x2000u64, 7u64, 0u64, 0u64)) == S_OK
+            retire_thread_state(mut s, 100u32)
+            assert !input_scope_has_scope(mut s, 0x2000u64)
+        }
+    }
+}
+
+test "msctf_ext mlng system retail cuas376 lang447 and idle439" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (heap, hlen) = t_vm_alloc(65536u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        std.sync.Shared.with_mutex(mh.inner) { mut d =>
+            d.has_hkls = true
+            d.hkls.push(HKL_EN_US)
+            d.hkls.push(0x0411_0411u64)
+            d.locales.insert((0x0409u32, 2u32), "English (US)")
+            d.locales.insert((0x0409u32, 0x8000_0003u32), "ENU")
+            d.gdi_enabled = true
+            d.alive_threads.insert(100u32, true)
+            d.alive_threads.insert(200u32, true)
+            let _ = d.owned_queues.insert(100u32)
+            let _ = d.owned_queues.insert(200u32)
+        }
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s = new()
+            defer s.destroy_with_host()
+
+            // mlng
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_InitMlngInfo", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_exp(mut s, "msctf.dll", "TF_MlngInfoCount", 0u64, 0u64, 0u64, 0u64) == 2u64
+            let hkl_out = th_alloc(mh, 8u64)
+            let lbl_out = th_alloc(mh, 64u64)
+            assert t_call_exp(mut s, "msctf.dll", "TF_GetMlngHKL", 0u64, hkl_out, lbl_out, 32u64) == 1u64
+            assert (guest_rd_u64(hkl_out) ?? 0u64) == HKL_EN_US
+            let idx = t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetMlngIconIndex", 0u64, 0u64, 0u64, 0u64))
+            assert idx >= 0i32
+            assert t_call_exp(mut s, "msctf.dll", "TF_InatExtractIcon", idx.cast_unsigned().to_u64(), 0u64, 0u64, 0u64) != 0u64
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_InvalidAssemblyListCache", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_InvalidAssemblyListCacheIfExist", 0u64, 0u64, 0u64, 0u64)) == S_OK
+
+            // system & retail
+            let wl = th_alloc(mh, 4u64)
+            let _ = guest_wr_u32(wl, 1u32)
+            assert t_call_exp(mut s, "msctf.dll", "TF_CreateCicLoadMutex", wl, 0u64, 0u64, 0u64) != 0u64
+            assert (guest_rd_u32(wl) ?? 1u32) == 0u32
+            assert t_call_exp(mut s, "msctf.dll", "TF_IsCtfmonRunning", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_exp(mut s, "msctf.dll", "TF_InitSystem", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_exp(mut s, "msctf.dll", "TF_IsCtfmonRunning", 0u64, 0u64, 0u64, 0u64) == 1u64
+            let f1 = th_alloc(mh, 4u64)
+            let f2 = th_alloc(mh, 4u64)
+            let f3 = th_alloc(mh, 4u64)
+            assert t_call_exp(mut s, "msctf.dll", "TF_GetThreadFlags", 100u64, f1, f2, f3) == 1u64
+            assert (guest_rd_u32(f2) ?? 0u32) == 4242u32
+
+            // cuas376 (incl. exact retail typo and atomic E_NOTIMPL)
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CUASAppFix", 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CUASAppFix", th_astr(mh, "BogusFlag"), 0u64, 0u64, 0u64)) == E_INVALIDARG
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CUASAppFix", th_astr(mh, "RecoverCoInitiailizeRefCountInImm32"), 0u64, 0u64, 0u64)) == E_NOTIMPL
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CUASAppFix", th_astr(mh, "RecoverCoInitializeRefCountInImm32"), 0u64, 0u64, 0u64)) == E_INVALIDARG
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CUASAppFix", th_astr(mh, "EnableIMEonProtectedCode COMLessCUAS"), 0u64, 0u64, 0u64)) == E_NOTIMPL
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.cuas_host_calls } == 0u32
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.cuas_host_ok = true }
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CUASAppFix", th_astr(mh, "enableimeonprotectedcode"), 0u64, 0u64, 0u64)) == S_OK
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.cuas_host_calls } == 1u32
+
+            // lang447 (unaligned + truncation + leak-free GDI)
+            let ua_name = th_alloc(mh, 32u64) + 1u64
+            let ico = t_call_exp(mut s, "msctf.dll", "TF_GetLangIcon", 0x0409u64, ua_name, 4u64, 0u64)
+            assert ico == 0x9999u64
+            assert t_get_w(ua_name) == "Eng"
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.gdi_live_dcs == 0i32 && d.gdi_live_objs == 0i32 }
+
+            // idle439 (nibble-'A' encoding + marshal window + cross-thread idle)
+            assert format_marshal_wnd_title(0x1234u32) == "CicMarshalWndEDCB"
+            assert format_idle_event_name(0x1u32, 0xAu32) == "MSCTF.CheckThreadInptIdle.Event.B.K"
+            assert t_u32(t_call_exp(mut s, "msctf.dll", "TF_CheckThreadInputIdle", 100u64, 50u64, 0u64, 0u64)) == WAIT_OBJECT_0
+            assert t_u32(t_call_exp(mut s, "msctf.dll", "TF_CheckThreadInputIdle", 200u64, 50u64, 0u64, 0u64)) == WAIT_FAILED
+
+            // Activate ThreadMgr on tid 200 -> creates marshal window.
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.cur_tid = 200u32 }
+            let tm_out = th_alloc(mh, 8u64)
+            let cid_out = th_alloc(mh, 4u64)
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateThreadMgr", tm_out, 0u64, 0u64, 0u64)) == S_OK
+            let tm200 = guest_rd_u64(tm_out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, tm200, 3u64, cid_out, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(cid_out) ?? 0u32) != 0u32
+
+            // From tid 100, check tid 200 idle (auto-signal simulates WndProc handling).
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.cur_tid = 100u32; d.auto_signal_idle = true }
+            assert t_u32(t_call_exp(mut s, "msctf.dll", "TF_CheckThreadInputIdle", 200u64, 50u64, 0u64, 0u64)) == WAIT_OBJECT_0
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.auto_signal_idle = false }
+            assert t_u32(t_call_exp(mut s, "msctf.dll", "TF_CheckThreadInputIdle", 200u64, 10u64, 0u64, 0u64)) == WAIT_TIMEOUT
+            let last_msg = std.sync.Shared.with_mutex(mh.inner) { d => d.posted[d.posted.len() - 1u64] }
+            assert dispatch_va_with_host(mut s, MARSHAL_WNDPROC_VA, Win64Args.from_regs(last_msg.hwnd, last_msg.msg.to_u64(), last_msg.wp, last_msg.lp, 0u64)).is_some()
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.cur_tid = 200u32 }
+            assert t_u32(t_call_slot(mut s, tm200, 2u64, 0u64, 0u64, 0u64)) == 0u32
+        }
+    }
+}
+
+test "msctf_ext thread mgr document context range property and langbar" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (heap, hlen) = t_vm_alloc(131072u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        th_add_win(mh, 0x4000u64, 100u32, 1u64)
+        std.sync.Shared.with_mutex(mh.inner) { mut d => d.focus_hwnd = 0x4000u64 }
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s = new()
+            defer s.destroy_with_host()
+            let out = th_alloc(mh, 8u64)
+            let tmp4 = th_alloc(mh, 4u64)
+
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetThreadMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u64(out) ?? 1u64) == 0u64
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateThreadMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            let tm = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetThreadMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u64(out) ?? 0u64) == tm
+            let _ = t_call_slot(mut s, tm, 2u64, 0u64, 0u64, 0u64)
+
+            // ActivateEx & TSF awareness 0x1200 + ITfThreadMgr2 Suspend/Resume.
+            assert t_hr(t_call_slot(mut s, tm, 14u64, tmp4, 4u64, 0u64)) == S_OK
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.tsf_aware.lookup(100u32) ?? 0u32 } == TSF_THREAD_MGR_ACTIVE_MASK
+            assert t_hr(t_call_slot(mut s, tm, 0u64, th_guid(mh, IID_ITFTHREADMGR2), out, 0u64)) == S_OK
+            let tm2 = guest_rd_u64(out) ?? 0u64
+            assert tm2 == tm + 8u64
+            assert t_hr(t_call_slot(mut s, tm2, 16u64, 0u64, 0u64, 0u64)) == E_UNEXPECTED
+            assert t_hr(t_call_slot(mut s, tm2, 15u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, tm2, 16u64, 0u64, 0u64, 0u64)) == S_OK
+            let _ = t_call_slot(mut s, tm2, 2u64, 0u64, 0u64, 0u64)
+
+            // DocumentMgr + Context + RequestEditSession + Range + Property + GUID_PROP_INPUTSCOPE.
+            assert t_hr(t_call_slot(mut s, tm, 5u64, out, 0u64, 0u64)) == S_OK
+            let dm = guest_rd_u64(out) ?? 0u64
+            let prev_dm = th_alloc(mh, 8u64)
+            assert t_hr(t_call_slot(mut s, tm, 9u64, 0x4000u64, dm, prev_dm)) == S_OK
+            assert (guest_rd_u64(prev_dm) ?? 1u64) == 0u64
+            assert t_hr(t_call_slot(mut s, tm, 7u64, out, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u64(out) ?? 0u64) == dm
+            let _ = t_call_slot(mut s, dm, 2u64, 0u64, 0u64, 0u64)
+
+            let ctx_out = th_alloc(mh, 8u64)
+            let ec_out = th_alloc(mh, 4u64)
+            assert t_hr(t_call_slot_s(mut s, mh, dm, 3u64, 1u64, 0u64, 0u64, [ctx_out, ec_out])) == S_OK
+            let ctx = guest_rd_u64(ctx_out) ?? 0u64
+            let ec = guest_rd_u32(ec_out) ?? 0u32
+            assert t_hr(t_call_slot(mut s, dm, 4u64, ctx, 0u64, 0u64)) == S_OK
+            let es = th_make_mock(mh, MockComObj {
+                kind: MK_EDIT_SESSION, refs: 1u32, item_guid: GUID_NULL, item_status: 0u32
+                sink_iid: IID_MOCK_EDIT_SESSION, accept_all_qi: false, veto_ui: false
+                advise_count: 0u32, unadvise_count: 0u32, next_cookie: 0u32
+                last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+            })
+            assert t_hr(t_call_slot_s(mut s, mh, ctx, 3u64, 1u64, es, (TF_ES_SYNC | TF_ES_READWRITE).to_u64(), [tmp4])) == S_OK
+            assert th_mock_get(mh, es).call_count == 1u32
+
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "SetInputScope", 0x4000u64, 12u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, ctx, 13u64, th_guid(mh, GUID_PROP_INPUTSCOPE), out, 0u64)) == S_OK
+            let prop = guest_rd_u64(out) ?? 0u64
+            let var_buf = th_alloc(mh, 24u64)
+            assert t_hr(t_call_slot(mut s, prop, 5u64, ec.to_u64(), 0u64, var_buf)) == S_OK
+            assert (guest_rd_u16(var_buf) ?? 0u16) == VT_UNKNOWN
+            let is_unk = guest_rd_u64(var_buf + 8u64) ?? 0u64
+            assert is_unk != 0u64
+            let _ = t_call_slot(mut s, is_unk, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_slot(mut s, prop, 2u64, 0u64, 0u64, 0u64)
+
+            // Range gravity & GetContext.
+            assert t_hr(t_call_slot(mut s, ctx, 7u64, ec.to_u64(), out, 0u64)) == S_OK
+            let rng = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, rng, 22u64, ec.to_u64(), 1u64, 0u64)) == S_OK
+            let _ = t_call_slot(mut s, rng, 2u64, 0u64, 0u64, 0u64)
+
+            // Global compartment & UIElementMgr veto & KeystrokeMgr preserved key.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_GetGlobalCompartment", out, 0u64, 0u64, 0u64)) == S_OK
+            let gcm = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, gcm, 3u64, th_guid(mh, TEST_GUID_A), out, 0u64)) == S_OK
+            let comp = guest_rd_u64(out) ?? 0u64
+            let _ = guest_zero(var_buf, 24u64)
+            let _ = guest_wr_u16(var_buf, 3u16) // VT_I4
+            let _ = guest_wr_u32(var_buf + 8u64, 0xCAFEu32)
+            assert t_hr(t_call_slot(mut s, comp, 3u64, 1u64, var_buf, 0u64)) == S_OK
+            let vout = th_alloc(mh, 24u64)
+            assert t_hr(t_call_slot(mut s, comp, 4u64, vout, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(vout + 8u64) ?? 0u32) == 0xCAFEu32
+            let _ = t_call_slot(mut s, comp, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_slot(mut s, gcm, 2u64, 0u64, 0u64, 0u64)
+
+            let ui_sink = th_make_mock(mh, MockComObj {
+                kind: MK_SINK, refs: 1u32, item_guid: GUID_NULL, item_status: 0u32
+                sink_iid: IID_ITFUIELEMENTSINK, accept_all_qi: false, veto_ui: true
+                advise_count: 0u32, unadvise_count: 0u32, next_cookie: 0u32
+                last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+            })
+            assert t_hr(t_call_slot(mut s, tm, 0u64, th_guid(mh, IID_ITFSOURCE), out, 0u64)) == S_OK
+            let tsrc = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, tsrc, 3u64, th_guid(mh, IID_ITFUIELEMENTSINK), ui_sink, tmp4)) == S_OK
+            assert t_hr(t_call_slot(mut s, tm, 0u64, th_guid(mh, IID_ITFUIELEMENTMGR), out, 0u64)) == S_OK
+            let uim = guest_rd_u64(out) ?? 0u64
+            let ui_el = th_make_mock(mh, MockComObj {
+                kind: MK_SINK, refs: 1u32, item_guid: GUID_NULL, item_status: 0u32
+                sink_iid: IID_IUNKNOWN, accept_all_qi: true, veto_ui: false
+                advise_count: 0u32, unadvise_count: 0u32, next_cookie: 0u32
+                last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+            })
+            let show_va = th_alloc(mh, 4u64)
+            let uid_va = th_alloc(mh, 4u64)
+            assert t_hr(t_call_slot(mut s, uim, 3u64, ui_el, show_va, uid_va)) == S_OK
+            assert (guest_rd_u32(show_va) ?? 1u32) == 0u32 // vetoed
+            assert t_hr(t_call_slot(mut s, uim, 5u64, (guest_rd_u32(uid_va) ?? 0u32).to_u64(), 0u64, 0u64)) == S_OK
+            let _ = t_call_slot(mut s, uim, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_slot(mut s, tsrc, 2u64, 0u64, 0u64, 0u64)
+
+            assert t_hr(t_call_slot(mut s, tm, 0u64, th_guid(mh, IID_ITFKEYSTROKEMGR), out, 0u64)) == S_OK
+            let ksm = guest_rd_u64(out) ?? 0u64
+            let pk = th_alloc(mh, 8u64)
+            let _ = guest_wr_u32(pk, 0x20u32)
+            let _ = guest_wr_u32(pk + 4u64, 2u32)
+            let gd = th_wstr(mh, "Toggle")
+            assert t_hr(t_call_slot_s(mut s, mh, ksm, 12u64, 1u64, th_guid(mh, TEST_GUID_B), pk, [gd, 6u64])) == S_OK
+            assert t_hr(t_call_slot(mut s, ksm, 11u64, th_guid(mh, TEST_GUID_B), pk, tmp4)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) == 1u32
+            assert t_hr(t_call_slot(mut s, ksm, 15u64, th_guid(mh, TEST_GUID_B), out, 0u64)) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "Toggle"
+            assert t_hr(t_call_slot(mut s, ksm, 13u64, th_guid(mh, TEST_GUID_B), pk, 0u64)) == S_OK
+            let _ = t_call_slot(mut s, ksm, 2u64, 0u64, 0u64, 0u64)
+
+            // ITfLangBarItemMgr
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateLangBarItemMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            let lbi = guest_rd_u64(out) ?? 0u64
+            assert lbi == tm + 56u64
+            let it1 = th_make_mock(mh, MockComObj {
+                kind: MK_ITEM, refs: 1u32, item_guid: TEST_GUID_C, item_status: 5u32
+                sink_iid: GUID_NULL, accept_all_qi: false, veto_ui: false
+                advise_count: 0u32, unadvise_count: 0u32, next_cookie: 0u32
+                last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+            })
+            assert t_hr(t_call_slot(mut s, lbi, 5u64, it1, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, lbi, 5u64, it1, 0u64, 0u64)) == TF_E_ALREADY_EXISTS
+            assert t_hr(t_call_slot(mut s, lbi, 11u64, tmp4, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) == 1u32
+            // AdviseItemsSink batch rollback when 2nd item is missing.
+            let s_arr = th_alloc(mh, 16u64)
+            let _ = guest_wr_u64(s_arr, ui_sink)
+            let _ = guest_wr_u64(s_arr + 8u64, ui_sink)
+            let g_arr = th_alloc(mh, 32u64)
+            guest_wr_guid(g_arr, TEST_GUID_C)
+            guest_wr_guid(g_arr + 16u64, TEST_GUID_D)
+            let c_arr = th_alloc(mh, 8u64)
+            assert t_hr(t_call_slot_s(mut s, mh, lbi, 13u64, 2u64, s_arr, g_arr, [c_arr])) == E_FAIL
+            let im = th_mock_get(mh, it1)
+            assert im.advise_count == 1u32 && im.unadvise_count == 1u32
+            // Single advise + duplicate unadvise rejected + RemoveItem disconnects.
+            assert t_hr(t_call_slot(mut s, lbi, 7u64, ui_sink, tmp4, th_guid(mh, TEST_GUID_C))) == S_OK
+            let ck = guest_rd_u32(tmp4) ?? 0u32
+            let _ = guest_wr_u32(c_arr, ck)
+            let _ = guest_wr_u32(c_arr + 4u64, ck)
+            assert t_hr(t_call_slot(mut s, lbi, 14u64, 2u64, c_arr, 0u64)) == CONNECT_E_NOCONNECTION
+            // GetItemFloatingRect leaves RECT untouched and returns E_FAIL.
+            let rc = th_alloc(mh, 16u64)
+            let _ = guest_wr_u32(rc, 0xABAB_ABABu32)
+            assert t_hr(t_call_slot(mut s, lbi, 9u64, 0u64, th_guid(mh, TEST_GUID_C), rc)) == E_FAIL
+            assert (guest_rd_u32(rc) ?? 0u32) == 0xABAB_ABABu32
+            // Wrong thread -> RPC_E_WRONG_THREAD.
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.cur_tid = 999u32 }
+            assert t_hr(t_call_slot(mut s, lbi, 11u64, tmp4, 0u64, 0u64)) == RPC_E_WRONG_THREAD
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.cur_tid = 100u32 }
+            assert t_hr(t_call_slot(mut s, lbi, 6u64, it1, 0u64, 0u64)) == S_OK
+            assert th_mock_get(mh, it1).refs == 1u32
+            let _ = t_call_slot(mut s, lbi, 2u64, 0u64, 0u64, 0u64)
+
+            // apply_tsf_focus_event lost clears focus; cleanup.
+            apply_tsf_focus_event(mut s, 0x4000u64, false)
+            assert t_hr(t_call_slot(mut s, tm, 7u64, out, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u64(out) ?? 1u64) == 0u64
+            let _ = t_call_slot(mut s, ctx, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_slot(mut s, dm, 2u64, 0u64, 0u64, 0u64)
+            assert t_hr(t_call_slot(mut s, tm, 4u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_u32(t_call_slot(mut s, tm, 2u64, 0u64, 0u64, 0u64)) == 0u32
+        }
+    }
+}
+
+test "msctf_ext profiles 13-arg register category display attr and bridges" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (heap, hlen) = t_vm_alloc(65536u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s = new()
+            defer s.destroy_with_host()
+            let out = th_alloc(mh, 8u64)
+            let tmp4 = th_alloc(mh, 4u64)
+
+            // ITfInputProcessorProfiles + 13-arg ITfInputProcessorProfileMgr::RegisterProfile.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateInputProcessorProfiles", out, 0u64, 0u64, 0u64)) == S_OK
+            let ipp = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, ipp, 0u64, th_guid(mh, IID_ITFINPUTPROCESSORPROFILEMGR), out, 0u64)) == S_OK
+            let ippm = guest_rd_u64(out) ?? 0u64
+            assert ippm == ipp + 8u64
+            let desc = th_wstr(mh, "MyJP")
+            // args: 0=this, 1=clsid, 2=langid, 3=gp, 4=desc, 5=4, 6=0, 7=0, 8=0, 9=hkl_sub, 10=0, 11=bEnabledByDefault, 12=0
+            assert t_hr(t_call_slot_s(
+                mut s, mh, ippm, 8u64,
+                th_guid(mh, TEST_GUID_A), 0x0411u64, th_guid(mh, TEST_GUID_B),
+                [desc, 4u64, 0u64, 0u64, 0u64, 0xE001_0411u64, 0u64, 1u64, 0u64],
+            )) == S_OK
+            assert t_hr(t_call_slot(mut s, ipp, 10u64, th_guid(mh, TEST_GUID_A), 0x0411u64, th_guid(mh, TEST_GUID_B))) == S_OK
+            let tip = active_keyboard_tip(mut s, 0x0411u16)
+            assert tip is .Some(kt) && kt.clsid == TEST_GUID_A && kt.profile == TEST_GUID_B && kt.substitute == 0xE001_0411u64
+            assert t_hr(t_call_slot_s(mut s, mh, ipp, 12u64, th_guid(mh, TEST_GUID_A), 0x0411u64, th_guid(mh, TEST_GUID_B), [out])) == S_OK
+            assert t_get_w(guest_rd_u64(out) ?? 0u64) == "MyJP"
+            assert t_hr(t_call_slot(mut s, ipp, 15u64, out, tmp4, 0u64)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) >= 2u32
+            let _ = t_call_slot(mut s, ippm, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_slot(mut s, ipp, 2u64, 0u64, 0u64, 0u64)
+
+            // ITfCategoryMgr + IEnumGUID Next/Skip/Reset/Clone order.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateCategoryMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            let cat = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, cat, 3u64, th_guid(mh, TEST_GUID_A), th_guid(mh, TEST_GUID_C), th_guid(mh, TEST_GUID_D))) == S_OK
+            assert t_hr(t_call_slot(mut s, cat, 5u64, th_guid(mh, TEST_GUID_D), out, 0u64)) == S_OK
+            let eg = guest_rd_u64(out) ?? 0u64
+            let gout = th_alloc(mh, 16u64)
+            // IEnumGUID slot 3 is Next!
+            assert t_hr(t_call_slot(mut s, eg, 3u64, 1u64, gout, tmp4)) == S_OK
+            assert guest_rd_guid(gout) == .Some(TEST_GUID_C)
+            let _ = t_call_slot(mut s, eg, 2u64, 0u64, 0u64, 0u64)
+            assert t_hr(t_call_slot(mut s, cat, 14u64, th_guid(mh, TEST_GUID_D), tmp4, 0u64)) == S_OK
+            let atom = guest_rd_u32(tmp4) ?? 0u32
+            assert atom != 0u32
+            assert t_hr(t_call_slot(mut s, cat, 16u64, atom.to_u64(), th_guid(mh, TEST_GUID_D), tmp4)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) == 1u32
+            let _ = t_call_slot(mut s, cat, 2u64, 0u64, 0u64, 0u64)
+
+            // ITfDisplayAttributeMgr / Info.
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateDisplayAttributeMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            let dam = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, dam, 5u64, th_guid(mh, GUID_DA_INPUT), out, gout)) == S_OK
+            let dai = guest_rd_u64(out) ?? 0u64
+            let da_buf = th_alloc(mh, 36u64)
+            assert t_hr(t_call_slot(mut s, dai, 5u64, da_buf, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(da_buf + 16u64) ?? 0u32) == TF_LS_DOT.cast_unsigned()
+            let _ = guest_wr_i32(da_buf + 16u64, TF_LS_SOLID)
+            assert t_hr(t_call_slot(mut s, dai, 6u64, da_buf, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, dai, 7u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, dai, 5u64, da_buf, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(da_buf + 16u64) ?? 0u32) == TF_LS_DOT.cast_unsigned()
+            let _ = t_call_slot(mut s, dai, 2u64, 0u64, 0u64, 0u64)
+            let _ = t_call_slot(mut s, dam, 2u64, 0u64, 0u64, 0u64)
+
+            // ITfLangBarMgr & hide/restore_language_bar (incl. 0x800 lock bit).
+            assert t_hr(t_call_exp(mut s, "msctf.dll", "TF_CreateLangBarMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            let lbm = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_slot(mut s, lbm, 6u64, 999u64, out, tmp4)) == E_NOTIMPL
+            assert t_hr(t_call_slot(mut s, lbm, 6u64, 0u64, out, tmp4)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) == 100u32
+            let _ = t_call_slot(mut s, guest_rd_u64(out) ?? 0u64, 2u64, 0u64, 0u64, 0u64)
+            assert t_hr(t_call_slot(mut s, lbm, 10u64, 1u64, 0u64, 0u64)) == S_OK
+            let prev = hide_language_bar(mut s)
+            assert prev == 1u32
+            assert t_hr(t_call_slot(mut s, lbm, 11u64, tmp4, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) == TF_SFT_HIDDEN
+            restore_language_bar(mut s, 0x801u32)
+            assert hide_language_bar(mut s) == 1u32
+            assert t_hr(t_call_slot(mut s, lbm, 11u64, tmp4, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(tmp4) ?? 0u32) == 0x801u32
+            let _ = t_call_slot(mut s, lbm, 2u64, 0u64, 0u64, 0u64)
+
+            // msctf_create_instance & activate/deactivate_text_services.
+            assert msctf_create_instance(mut s, th_guid(mh, IID_MOCK_BOGUS), th_guid(mh, IID_IUNKNOWN), 0u64, out).is_none()
+            assert msctf_create_instance(mut s, th_guid(mh, CLSID_TF_THREADMGR), th_guid(mh, IID_IUNKNOWN), 1u64, out) == .Some(CLASS_E_NOAGGREGATION)
+            assert msctf_create_instance(mut s, th_guid(mh, CLSID_TF_LANGBARITEMMGR), th_guid(mh, IID_ITFTHREADMGR), 0u64, out) == .Some(E_NOINTERFACE)
+            assert msctf_create_instance(mut s, th_guid(mh, CLSID_TF_LANGBARITEMMGR), th_guid(mh, IID_ITFLANGBARITEMMGR), 0u64, out) == .Some(S_OK)
+            let _ = t_call_slot(mut s, guest_rd_u64(out) ?? 0u64, 2u64, 0u64, 0u64, 0u64)
+            assert !text_services_started(mut s)
+            assert activate_text_services(mut s, 0u32) == S_OK
+            assert text_services_started(mut s)
+            assert deactivate_text_services(mut s) == S_OK
+            assert !text_services_started(mut s)
+        }
+    }
+}

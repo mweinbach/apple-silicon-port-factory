@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core state (`MsctfExtState`), dispatch band constants (slot `0x87`),
+/// Win64 integer/pointer ABI argument envelope, dispatch result type, owned
+/// bump arena / lazy `GuestHeap`, and idempotent `.destroy()` /
+/// `.destroy_with_host()` teardown for `win32_msctf_ext`.
+///
+/// Zero new TLS or process-global slots; zero top-byte handle tag constants.
+namespace win32_msctf_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names covered by slice `0x87`.
+pub const MSCTF_DLL: str = "msctf.dll"
+pub const MSCTFMONITOR_DLL: str = "msctfmonitor.dll"
+pub const MSCTFP_DLL: str = "msctfp.dll"
+pub const MSIMTF_DLL: str = "msimtf.dll"
+pub const TIPTSF_DLL: str = "tiptsf.dll"
+pub const WINNLS32_DLL: str = "winnls32.dll"
+
+/// Reserved 16 MiB synthetic dispatch band for slice `0x87`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total concrete `.FnPtr` export slots across all 6 DLLs (`0..75`).
+pub const EXPORT_COUNT: u64 = 75u64
+/// Exclusive upper bound of the default exported-function dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of fixed dual-key named ordinals (`7` on `winnls32.dll`).
+pub const ORDINAL_COUNT: u64 = 7u64
+
+/// Base VA for internal COM vtable method thunks (`0..277`).
+pub const VTHUNK_BASE: u64 = 0xFFFF_4000_8710_0000u64
+/// Total internal COM vtable method thunk slots (`0..277`).
+pub const VTHUNK_COUNT: u64 = 277u64
+/// Exclusive upper bound of the internal COM vtable thunk sub-band.
+pub const VTHUNK_END: u64 = VTHUNK_BASE + (VTHUNK_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic WndProc VA for `CicMarshalWndClass` (`CicMarshalWndProc`).
+pub const MARSHAL_WNDPROC_VA: u64 = 0xFFFF_4000_8720_0000u64
+/// Exclusive upper limit of the 16 MiB `0x87` dispatch band.
+pub const BAND_LIMIT: u64 = 0xFFFF_4000_8800_0000u64
+
+/// Return the synthetic VA for internal COM vtable thunk `id` (`0..VTHUNK_COUNT`).
+pub fn vthunk_va(id: u32) -> u64 {
+    VTHUNK_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelope & dispatch result
+// ---------------------------------------------------------------------------
+
+/// Offset from `RSP` to the 5th Win64 argument at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Win64 integer/pointer argument reader (`rcx`, `rdx`, `r8`, `r9`, stack args).
+/// Supports arbitrary arity (up to 13 args for `ITfInputProcessorProfileMgr::RegisterProfile`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument index 4 (first stack slot past the 32-byte shadow space).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+
+/// Dispatch result returned by `win32_msctf_ext` dispatch entry points.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+}
+
+pub fn res_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: hr.cast_unsigned().to_u64() }
+}
+
+pub fn res_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64() }
+}
+
+pub fn res_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned().to_u64() }
+}
+
+pub fn res_i64(v: i64) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned() }
+}
+
+pub fn res_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v }
+}
+
+/// Descriptor for `.DataPtr` exports (always empty for `win32_msctf_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+/// Descriptor for a fixed PE32+ ordinal export owned by `win32_msctf_ext`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub slot_id: u32
+    pub name: str
+    pub ordinal_only: bool
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Owned bump arena (for immutable COM vtables and msctfp static metadata)
+// ---------------------------------------------------------------------------
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 8u64 * 1024u64
+
+pub struct MsctfArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+}
+
+priv fn MsctfArena.new() -> MsctfArena {
+    MsctfArena { slabs: Vec.new(), cursor: 0u64, mapped_bytes: 0u64 }
+}
+
+priv fn MsctfArena.alloc(
+    mut a: MsctfArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+priv fn MsctfArena.destroy(mut a: MsctfArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Cached RW guest addresses of our immutable COM vtables (`0` = unallocated).
+@derive(Default, Eq, Show)
+pub struct VtableBank {
+    pub class_factory: u64 = 0u64
+    pub ps_factory: u64 = 0u64
+    pub enum_tf: u64 = 0u64
+    pub enum_guid: u64 = 0u64
+    pub tip_panel: u64 = 0u64
+    pub active_imm_app: u64 = 0u64
+    pub active_imm_pump: u64 = 0u64
+    pub input_scope: u64 = 0u64
+    pub tf_source: u64 = 0u64
+    pub tf_source_single: u64 = 0u64
+    pub tf_comp_mgr: u64 = 0u64
+    pub tf_comp: u64 = 0u64
+    pub tf_range: u64 = 0u64
+    pub tf_prop: u64 = 0u64
+    pub tf_context: u64 = 0u64
+    pub tf_doc_mgr: u64 = 0u64
+    pub tf_tm_ex: u64 = 0u64
+    pub tf_tm2: u64 = 0u64
+    pub tf_ui_elem: u64 = 0u64
+    pub tf_keystroke: u64 = 0u64
+    pub tf_langbar_item_mgr: u64 = 0u64
+    pub tf_ipp: u64 = 0u64
+    pub tf_ippm: u64 = 0u64
+    pub tf_cat_mgr: u64 = 0u64
+    pub tf_da_info: u64 = 0u64
+    pub tf_da_mgr: u64 = 0u64
+    pub tf_langbar_mgr: u64 = 0u64
+}
+
+/// Owned, global-free runtime state for `win32_msctf_ext`.
+/// Call `.destroy()` or `.destroy_with_host()` on teardown (idempotent).
+pub struct MsctfExtState {
+    pub arena: MsctfArena
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub vtables: VtableBank
+    pub destroyed: bool
+    pub next_id: u32
+    pub next_uid: u64
+    pub call_depth: u32
+
+    // Unified COM interface-pointer index (every primary/secondary VA -> ComSlot)
+    pub com_by_va: Map<u64, ComSlot>
+
+    // msctfmonitor.dll
+    pub monitor_init_count: u32
+    pub monitor_flags: u32
+
+    // msctfp.dll
+    pub msctfp_active: u32
+    pub msctfp_locks: u32
+    pub msctfp_proxy_list_va: u64
+    pub msctfp_clsid_va: u64
+
+    // tiptsf.dll
+    pub tiptsf_active: u32
+    pub tiptsf_locks: u32
+    pub tracked_caret_hwnds: Set<u64>
+
+    // msimtf.dll
+    pub msimtf_active: u32
+    pub msimtf_locks: u32
+    pub aimm_font_a: Map<u64, Font60>
+    pub aimm_font_w: Map<u64, Font92>
+    pub aimm_status_pos: Map<u64, (i32, i32)>
+    pub aimm_filtered_atoms: Vec<u16>
+
+    // winnls32.dll
+    pub winnls_enabled: Map<u64, bool>
+    pub winnls_conv_mode: Map<u64, u64>
+    pub winnls_profile: Option<StoredImeProfile>
+
+    // Shared small-DLL & enumerator COM object tables
+    pub class_factories: Map<u32, ClassFactoryRec>
+    pub ps_factories: Map<u32, SimpleObjRec>
+    pub tip_panels: Map<u32, TipPanelRec>
+    pub active_imms: Map<u32, ActiveImmRec>
+    pub enum_coms: Map<u32, EnumComRec>
+    pub enum_guids: Map<u32, EnumGuidRec>
+    pub enum_prop_vals: Map<u32, EnumPropValRec>
+    pub enum_lang_profs: Map<u32, EnumLangProfRec>
+    pub enum_ipps: Map<u32, EnumIppRec>
+
+    // msctf sinks & compartments
+    pub sink_tables: Map<u32, SinkTableRec>
+    pub comp_cells: Map<u32, CompCellRec>
+    pub comp_stores: Map<u32, CompStoreRec>
+    pub global_comp_store_id: u32
+    pub comp_objs: Map<u32, CompObjRec>
+    pub comp_mgr_objs: Map<u32, CompMgrObjRec>
+
+    // msctf input scopes
+    pub scope_datas: Map<u32, ScopeDataRec>
+    pub scope_objs: Map<u32, ScopeObjRec>
+    /// Per-thread `HWND -> ScopeAssoc` (matches Rust's `thread_local! SCOPES`).
+    pub scopes_by_tid: Map<u32, Map<u64, ScopeAssoc>>
+
+    // msctf range / property / context / document mgr / thread mgr
+    pub prop_datas: Map<u32, PropDataRec>
+    pub range_objs: Map<u32, RangeObjRec>
+    pub prop_objs: Map<u32, PropObjRec>
+    pub tracked_prop_objs: Map<u32, TrackedPropObjRec>
+    pub contexts: Map<u32, ContextRec>
+    pub doc_mgrs: Map<u32, DocMgrRec>
+    pub langbar_states: Map<u32, LangBarStateRec>
+    pub thread_mgrs: Map<u32, ThreadMgrRec>
+    pub tm_by_tid: Map<u32, u32>
+    pub next_client_id: u32
+    pub next_activation_id: u64
+    /// Owned `ThreadMgr` VAs created via `activate_text_services` (per TID lease stack).
+    pub tim_leases: Map<u32, Vec<u64>>
+
+    // msctf profiles / categories / display attrs / langbar mgr
+    pub profiles_inited: bool
+    pub current_langid: u16
+    pub registered_tips: Vec<port_bytes.Guid>
+    pub profiles: Vec<LangProfileRec>
+    pub default_profiles: Map<DefaultProfKey, (port_bytes.Guid, port_bytes.Guid)>
+    pub ipp_objs: Map<u32, IppObjRec>
+
+    pub cat_inited: bool
+    pub cat_next_atom: u32
+    pub cat_guid_to_atom: Map<port_bytes.Guid, u32>
+    pub cat_atom_to_guid: Map<u32, port_bytes.Guid>
+    pub cat_triples: Vec<CatTriple>
+    pub cat_descs: Map<port_bytes.Guid, str>
+    pub cat_dwords: Map<port_bytes.Guid, u32>
+    pub cat_mgr_objs: Map<u32, SimpleObjRec>
+
+    pub da_inited: bool
+    pub da_entries: Vec<DisplayAttrEntry>
+    pub da_mgr_objs: Map<u32, SimpleObjRec>
+    pub da_info_objs: Map<u32, DisplayAttrInfoObjRec>
+
+    pub floating_flags: u32
+    pub lbm_objs: Map<u32, LangBarMgrObjRec>
+
+    // msctf mlng / system / retail / cuas376 / idle439
+    pub mlng_gen: u64
+    pub mlng_inited: bool
+    pub mlng_layouts: Vec<MlngLayoutRec>
+    pub mlng_icons: Vec<u64>
+    pub tsf_system_inited: bool
+    pub thread_tls: Map<u32, ThreadTlsRec>
+    pub cuas_flags: u32
+
+    pub marshal_class_atom: u16
+    pub check_idle_msg: u32
+    pub last_idle_token: u32
+    pub marshal_active: Map<u32, MarshalWndRec>
+    pub marshal_retired: Map<u32, Vec<RetiredMarshalWnd>>
+    pub idle_calls: Map<IdleCallKey, u64>
+    pub creating_marshal_tids: Set<u32>
+    pub pending_ensure_by_tid: Map<u32, (u64, u64)>
+}
+
+/// Construct a fresh, lazily initialized `MsctfExtState` (infallible, zero VM mapped until used).
+pub fn MsctfExtState.new() -> MsctfExtState {
+    MsctfExtState {
+        arena: MsctfArena.new()
+        heap: .None
+        vtables: VtableBank.default()
+        destroyed: false
+        next_id: 1u32
+        next_uid: 1u64
+        call_depth: 0u32
+        com_by_va: Map.new()
+        monitor_init_count: 0u32
+        monitor_flags: 0u32
+        msctfp_active: 0u32
+        msctfp_locks: 0u32
+        msctfp_proxy_list_va: 0u64
+        msctfp_clsid_va: 0u64
+        tiptsf_active: 0u32
+        tiptsf_locks: 0u32
+        tracked_caret_hwnds: Set.new()
+        msimtf_active: 0u32
+        msimtf_locks: 0u32
+        aimm_font_a: Map.new()
+        aimm_font_w: Map.new()
+        aimm_status_pos: Map.new()
+        aimm_filtered_atoms: Vec.new()
+        winnls_enabled: Map.new()
+        winnls_conv_mode: Map.new()
+        winnls_profile: .None
+        class_factories: Map.new()
+        ps_factories: Map.new()
+        tip_panels: Map.new()
+        active_imms: Map.new()
+        enum_coms: Map.new()
+        enum_guids: Map.new()
+        enum_prop_vals: Map.new()
+        enum_lang_profs: Map.new()
+        enum_ipps: Map.new()
+        sink_tables: Map.new()
+        comp_cells: Map.new()
+        comp_stores: Map.new()
+        global_comp_store_id: 0u32
+        comp_objs: Map.new()
+        comp_mgr_objs: Map.new()
+        scope_datas: Map.new()
+        scope_objs: Map.new()
+        scopes_by_tid: Map.new()
+        prop_datas: Map.new()
+        range_objs: Map.new()
+        prop_objs: Map.new()
+        tracked_prop_objs: Map.new()
+        contexts: Map.new()
+        doc_mgrs: Map.new()
+        langbar_states: Map.new()
+        thread_mgrs: Map.new()
+        tm_by_tid: Map.new()
+        next_client_id: 1u32
+        next_activation_id: 1u64
+        tim_leases: Map.new()
+        profiles_inited: false
+        current_langid: LANGID_EN_US
+        registered_tips: Vec.new()
+        profiles: Vec.new()
+        default_profiles: Map.new()
+        ipp_objs: Map.new()
+        cat_inited: false
+        cat_next_atom: 1u32
+        cat_guid_to_atom: Map.new()
+        cat_atom_to_guid: Map.new()
+        cat_triples: Vec.new()
+        cat_descs: Map.new()
+        cat_dwords: Map.new()
+        cat_mgr_objs: Map.new()
+        da_inited: false
+        da_entries: Vec.new()
+        da_mgr_objs: Map.new()
+        da_info_objs: Map.new()
+        floating_flags: TF_SFT_HIDDEN
+        lbm_objs: Map.new()
+        mlng_gen: 0u64
+        mlng_inited: false
+        mlng_layouts: Vec.new()
+        mlng_icons: Vec.new()
+        tsf_system_inited: false
+        thread_tls: Map.new()
+        cuas_flags: 0u32
+        marshal_class_atom: 0u16
+        check_idle_msg: 0u32
+        last_idle_token: 0u32
+        marshal_active: Map.new()
+        marshal_retired: Map.new()
+        idle_calls: Map.new()
+        creating_marshal_tids: Set.new()
+        pending_ensure_by_tid: Map.new()
+    }
+}
+
+/// Package-level constructor matching the uniform `win32-*` contract.
+pub fn new() -> MsctfExtState {
+    MsctfExtState.new()
+}
+
+pub fn MsctfExtState.is_destroyed(s: MsctfExtState) -> bool { s.destroyed }
+
+pub fn MsctfExtState.arena_mapped_bytes(s: MsctfExtState) -> u64 { s.arena.mapped_bytes }
+
+/// Return the global `.DataPtr` exports owned by `win32_msctf_ext` (always empty).
+pub fn data_exports() -> Vec<DataExport> {
+    Vec.new()
+}
+
+priv fn copy_u32_keys(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn copy_u64_keys(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn release_ext_ptr(owned: Set<u64>, ptr: u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if ptr == 0u64 || owned.contains(ptr) { return }
+    let m = read_raw_vtbl_slot(ptr, 2u64)
+    if m != 0u64 && !is_vthunk_va(m) && MsctfExtHost.is_valid_callback(m) {
+        let _ = MsctfExtHost.call_guest(m, ptr, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn release_ext_variant(owned: Set<u64>, v: RawVariant) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let vt = rd_le_u16(v.bytes, 0u64)
+    if vt == VT_BSTR {
+        let b = rd_le_u64(v.bytes, 8u64)
+        if b != 0u64 { MsctfExtHost.bstr_free(b) }
+    } else if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        release_ext_ptr(owned, rd_le_u64(v.bytes, 8u64))
+    }
+}
+
+/// Release all held external COM pointers, BSTRs, and cached `HICON` handles
+/// via `MsctfExtHost`, then destroy mapped guest slabs and clear all maps. Idempotent.
+pub fn MsctfExtState.destroy_with_host(mut s: MsctfExtState) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed { return }
+    s.destroyed = true
+
+    let owned: Set<u64> = Set.new()
+    for va in copy_u64_keys(s.com_by_va.keys_view()) {
+        let _ = owned.insert(va)
+    }
+
+    let old_icons = std.mem.replace(mut s.mlng_icons, Vec.new())
+    for hicon in old_icons {
+        if hicon != 0u64 { let _ = MsctfExtHost.destroy_icon(hicon) }
+    }
+    let old_panels = std.mem.replace(mut s.tip_panels, Map.new())
+    for k in copy_u32_keys(old_panels.keys_view()) {
+        if old_panels.remove(k) is .Some(rec) {
+            for pair in rec.sinks { release_ext_ptr(owned, pair.0) }
+        }
+    }
+    let old_sinks = std.mem.replace(mut s.sink_tables, Map.new())
+    for k in copy_u32_keys(old_sinks.keys_view()) {
+        if old_sinks.remove(k) is .Some(rec) {
+            for ck in copy_u32_keys(rec.entries.keys_view()) {
+                if rec.entries.lookup(ck) is .Some(e) { release_ext_ptr(owned, e.punk) }
+            }
+        }
+    }
+    let old_cells = std.mem.replace(mut s.comp_cells, Map.new())
+    for k in copy_u32_keys(old_cells.keys_view()) {
+        if old_cells.remove(k) is .Some(rec) { release_ext_variant(owned, rec.value) }
+    }
+    let old_pdatas = std.mem.replace(mut s.prop_datas, Map.new())
+    for k in copy_u32_keys(old_pdatas.keys_view()) {
+        if old_pdatas.remove(k) is .Some(rec) { release_ext_variant(owned, rec.value) }
+    }
+    let old_epvs = std.mem.replace(mut s.enum_prop_vals, Map.new())
+    for k in copy_u32_keys(old_epvs.keys_view()) {
+        if old_epvs.remove(k) is .Some(rec) {
+            for pair in rec.items { release_ext_variant(owned, pair.1) }
+        }
+    }
+    let old_ecoms = std.mem.replace(mut s.enum_coms, Map.new())
+    for k in copy_u32_keys(old_ecoms.keys_view()) {
+        if old_ecoms.remove(k) is .Some(rec) {
+            for p in rec.items { release_ext_ptr(owned, p) }
+        }
+    }
+    let old_ctxs = std.mem.replace(mut s.contexts, Map.new())
+    for k in copy_u32_keys(old_ctxs.keys_view()) {
+        if old_ctxs.remove(k) is .Some(rec) {
+            release_ext_ptr(owned, rec.text_store_unk)
+            for sel in rec.selections { release_ext_ptr(owned, sel.range_va) }
+            let sks = rec.single_sinks.keys_view()
+            for i in 0u64..sks.len() {
+                if rec.single_sinks.lookup(sks[i]) is .Some(p) { release_ext_ptr(owned, p) }
+            }
+        }
+    }
+    let old_dms = std.mem.replace(mut s.doc_mgrs, Map.new())
+    for k in copy_u32_keys(old_dms.keys_view()) {
+        if old_dms.remove(k) is .Some(rec) {
+            for p in rec.contexts { release_ext_ptr(owned, p) }
+        }
+    }
+    let old_lbs = std.mem.replace(mut s.langbar_states, Map.new())
+    for k in copy_u32_keys(old_lbs.keys_view()) {
+        if old_lbs.remove(k) is .Some(rec) {
+            for ck in copy_u32_keys(rec.conns.keys_view()) {
+                if rec.conns.lookup(ck) is .Some(c) {
+                    if c.source_cookie is .Some(sc) && !owned.contains(c.source_va) {
+                        let m = read_raw_vtbl_slot(c.source_va, 4u64)
+                        if m != 0u64 && !is_vthunk_va(m) && MsctfExtHost.is_valid_callback(m) {
+                            let _ = MsctfExtHost.call_guest(m, c.source_va, sc.to_u64(), 0u64, 0u64)
+                        }
+                    }
+                    release_ext_ptr(owned, c.source_va)
+                }
+            }
+            for item in rec.items { release_ext_ptr(owned, item.raw_va) }
+        }
+    }
+    let old_tms = std.mem.replace(mut s.thread_mgrs, Map.new())
+    for k in copy_u32_keys(old_tms.keys_view()) {
+        if old_tms.remove(k) is .Some(rec) {
+            release_ext_ptr(owned, rec.focus_dm)
+            for hw in copy_u64_keys(rec.hwnd_focus.keys_view()) {
+                if rec.hwnd_focus.lookup(hw) is .Some(p) { release_ext_ptr(owned, p) }
+            }
+            for uk in copy_u32_keys(rec.ui_elements.keys_view()) {
+                if rec.ui_elements.lookup(uk) is .Some(p) { release_ext_ptr(owned, p) }
+            }
+            let sks = rec.single_sinks.keys_view()
+            for i in 0u64..sks.len() {
+                if rec.single_sinks.lookup(sks[i]) is .Some(p) { release_ext_ptr(owned, p) }
+            }
+            for kk in copy_u32_keys(rec.key_sinks.keys_view()) {
+                if rec.key_sinks.lookup(kk) is .Some(p) { release_ext_ptr(owned, p) }
+            }
+        }
+    }
+    let old_lbms = std.mem.replace(mut s.lbm_objs, Map.new())
+    for k in copy_u32_keys(old_lbms.keys_view()) {
+        if old_lbms.remove(k) is .Some(rec) {
+            for ck in copy_u32_keys(rec.sinks.keys_view()) {
+                if rec.sinks.lookup(ck) is .Some(p) { release_ext_ptr(owned, p) }
+            }
+        }
+    }
+
+    s.vtables = VtableBank.default()
+    s.com_by_va = Map.new()
+    s.monitor_init_count = 0u32
+    s.monitor_flags = 0u32
+    s.msctfp_active = 0u32
+    s.msctfp_locks = 0u32
+    s.msctfp_proxy_list_va = 0u64
+    s.msctfp_clsid_va = 0u64
+    s.tiptsf_active = 0u32
+    s.tiptsf_locks = 0u32
+    s.tracked_caret_hwnds = Set.new()
+    s.msimtf_active = 0u32
+    s.msimtf_locks = 0u32
+    s.aimm_font_a = Map.new()
+    s.aimm_font_w = Map.new()
+    s.aimm_status_pos = Map.new()
+    s.aimm_filtered_atoms = Vec.new()
+    s.winnls_enabled = Map.new()
+    s.winnls_conv_mode = Map.new()
+    s.winnls_profile = .None
+    s.class_factories = Map.new()
+    s.ps_factories = Map.new()
+    s.active_imms = Map.new()
+    s.enum_guids = Map.new()
+    s.enum_lang_profs = Map.new()
+    s.enum_ipps = Map.new()
+    s.comp_stores = Map.new()
+    s.global_comp_store_id = 0u32
+    s.comp_objs = Map.new()
+    s.comp_mgr_objs = Map.new()
+    s.scope_datas = Map.new()
+    s.scope_objs = Map.new()
+    s.scopes_by_tid = Map.new()
+    s.range_objs = Map.new()
+    s.prop_objs = Map.new()
+    s.tracked_prop_objs = Map.new()
+    s.tm_by_tid = Map.new()
+    s.tim_leases = Map.new()
+    s.profiles_inited = false
+    s.registered_tips = Vec.new()
+    s.profiles = Vec.new()
+    s.default_profiles = Map.new()
+    s.ipp_objs = Map.new()
+    s.cat_inited = false
+    s.cat_guid_to_atom = Map.new()
+    s.cat_atom_to_guid = Map.new()
+    s.cat_triples = Vec.new()
+    s.cat_descs = Map.new()
+    s.cat_dwords = Map.new()
+    s.cat_mgr_objs = Map.new()
+    s.da_inited = false
+    s.da_entries = Vec.new()
+    s.da_mgr_objs = Map.new()
+    s.da_info_objs = Map.new()
+    s.floating_flags = TF_SFT_HIDDEN
+    s.mlng_inited = false
+    s.mlng_layouts = Vec.new()
+    s.tsf_system_inited = false
+    s.thread_tls = Map.new()
+    s.cuas_flags = 0u32
+    s.marshal_class_atom = 0u16
+    s.check_idle_msg = 0u32
+    s.marshal_active = Map.new()
+    s.marshal_retired = Map.new()
+    s.idle_calls = Map.new()
+    s.creating_marshal_tids = Set.new()
+    s.pending_ensure_by_tid = Map.new()
+
+    if std.mem.take(mut s.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    s.arena.destroy()
+}
+
+/// Release all mapped guest memory and clear tracked maps (fail-closed host). Idempotent.
+pub fn MsctfExtState.destroy(mut s: MsctfExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { MsctfExtHost.Unavailable } {
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dense ID & guest-memory allocation helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn alloc_id(mut s: MsctfExtState) -> u32 {
+    let id = if s.next_id == 0u32 { 1u32 } else { s.next_id }
+    let next = id + 1u32
+    s.next_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+@overflow(wrap)
+priv fn alloc_uid(mut s: MsctfExtState) -> u64 {
+    let id = if s.next_uid == 0u64 { 1u64 } else { s.next_uid }
+    let next = id + 1u64
+    s.next_uid = if next == 0u64 { 1u64 } else { next }
+    id
+}
+
+@overflow(wrap)
+priv fn alloc_client_id(mut s: MsctfExtState) -> u32 {
+    let id = if s.next_client_id == 0u32 { 1u32 } else { s.next_client_id }
+    let next = id + 1u32
+    s.next_client_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+@overflow(wrap)
+priv fn alloc_activation_id(mut s: MsctfExtState) -> u64 {
+    let id = if s.next_activation_id == 0u64 { 1u64 } else { s.next_activation_id }
+    let next = id + 1u64
+    s.next_activation_id = if next == 0u64 { 1u64 } else { next }
+    id
+}
+
+priv fn arena_alloc(
+    mut s: MsctfExtState,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    s.arena.alloc(bytes, align)
+}
+
+priv fn alloc_vtable(mut s: MsctfExtState, slots: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let bytes = slots.len() * 8u64
+    let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
+    for i in 0u64..slots.len() {
+        let _ = guest_wr_u64(va + i * 8u64, vthunk_va(slots[i]))
+    }
+    va
+}
+
+priv fn ensure_heap_alloc(mut s: MsctfExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    if s.heap.is_none() {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return 0u64 }
+        s.heap = .Some(move h)
+    }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let va = if std.mem.take(mut s.heap) is .Some(h) {
+        let p = (try h.alloc(0u32, need)).ok() ?? 0u64
+        s.heap = .Some(move h)
+        p
+    } else {
+        0u64
+    }
+    if va != 0u64 {
+        let _ = guest_zero(va, need)
+    }
+    va
+}
+
+priv fn alloc_guest_obj(mut s: MsctfExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_heap_alloc(mut s, bytes)
+}
+
+priv fn free_guest_obj(mut s: MsctfExtState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || s.destroyed { return }
+    if std.mem.take(mut s.heap) is .Some(h) {
+        let _ = (try h.free(va)).is_ok()
+        s.heap = .Some(move h)
+    }
+}
+
+priv fn alloc_single_com(
+    mut s: MsctfExtState,
+    kind: u8,
+    id: u32,
+    vtbl_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if vtbl_va == 0u64 { return 0u64 }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, vtbl_va)
+    s.com_by_va.insert(va, ComSlot { kind, id, iface: 0u8 })
+    va
+}
+
+priv fn alloc_multi_com(
+    mut s: MsctfExtState,
+    kind: u8,
+    id: u32,
+    vtbls: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = vtbls.len()
+    if n == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        if vtbls[i] == 0u64 { return 0u64 }
+    }
+    let base = alloc_guest_obj(mut s, n * 8u64)
+    if base == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        let iv = base + i * 8u64
+        let _ = guest_wr_u64(iv, vtbls[i])
+        s.com_by_va.insert(iv, ComSlot { kind, id, iface: i.to_u8() })
+    }
+    base
+}
+
+priv fn unregister_multi_com(mut s: MsctfExtState, base_va: u64, count: u64) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    for i in 0u64..count {
+        let _ = s.com_by_va.remove(base_va + i * 8u64)
+    }
+    free_guest_obj(mut s, base_va)
+}

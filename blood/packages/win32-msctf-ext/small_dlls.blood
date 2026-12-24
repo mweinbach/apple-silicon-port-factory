@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{msctfmonitor.rs,msctfp.rs,winnls32.rs},
+// Wine 11.23/12.0-rc2 dlls/{msctfmonitor,msctfp,winnls32}/ and
+// include/{winnls32.h,ime.h}.
+// Copyright 2001 Andreas Mohr; Copyright (C) 2005 Diego Petteno;
+// Copyright 2015 Nikolay Sivov for CodeWeavers; Copyright 2021 Louis Lenders;
+// and the Wine project authors.
+
+/// Implementations for `msctfmonitor.dll` (8 exports), `msctfp.dll` (5 exports
+/// + `IPSFactoryBuffer` + `IClassFactory`), shared `IClassFactory` dispatch,
+/// and `winnls32.dll` (18 exports + `IMEPRO{A,W}` / `IMESTRUCT` helpers).
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// msctfmonitor.dll (8 exports)
+// ---------------------------------------------------------------------------
+
+priv fn mon_init_local(mut s: MsctfExtState, flags: u32) -> i32 {
+    s.monitor_flags = flags
+    s.monitor_init_count = u32_sat_add(s.monitor_init_count, 1u32)
+    S_OK
+}
+
+priv fn mon_uninit_local(mut s: MsctfExtState) -> i32 {
+    s.monitor_init_count = u32_sat_sub(s.monitor_init_count, 1u32)
+    if s.monitor_init_count == 0u32 { s.monitor_flags = 0u32 }
+    S_OK
+}
+
+priv fn mon_do_monitor(mut s: MsctfExtState, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags == 0u32 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    s.monitor_flags = flags
+    TRUE_BOOL
+}
+
+priv fn mon_can_unload(s: MsctfExtState) -> i32 {
+    if s.monitor_init_count == 0u32 { S_OK } else { S_FALSE }
+}
+
+/// `msctfmonitor.dll!DllGetClassObject` (exported and exposed for COM wiring).
+pub fn msctfmonitor_dll_get_class_object(
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if rclsid_va == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ---------------------------------------------------------------------------
+// Shared `IClassFactory` (used by msctfp, msimtf, tiptsf)
+// ---------------------------------------------------------------------------
+
+priv fn new_class_factory(mut s: MsctfExtState, dll_kind: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_vtbl_class_factory(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_CLASS_FACTORY, id, vtbl)
+    if va == 0u64 { return 0u64 }
+    if dll_kind == CF_DLL_MSCTFP { s.msctfp_active = u32_sat_add(s.msctfp_active, 1u32) }
+    else if dll_kind == CF_DLL_MSIMTF { s.msimtf_active = u32_sat_add(s.msimtf_active, 1u32) }
+    else if dll_kind == CF_DLL_TIPTSF { s.tiptsf_active = u32_sat_add(s.tiptsf_active, 1u32) }
+    s.class_factories.insert(id, ClassFactoryRec { va, refs: 1u32, dll_kind })
+    va
+}
+
+priv fn cf_create_instance(
+    mut s: MsctfExtState,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
+    if slot.kind != CK_CLASS_FACTORY { return E_INVALIDARG }
+    let .Some(rec) = s.class_factories.lookup(slot.id) else { return E_INVALIDARG }
+    if rec.dll_kind == CF_DLL_MSCTFP {
+        let obj = new_ps_factory(mut s)
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_qi_dispatch(mut s, obj, riid_va, ppv_va)
+        let _ = com_release_dispatch(mut s, obj)
+        return hr
+    }
+    if rec.dll_kind == CF_DLL_MSIMTF {
+        let obj = new_active_imm(mut s)
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_qi_dispatch(mut s, obj, riid_va, ppv_va)
+        let _ = com_release_dispatch(mut s, obj)
+        return hr
+    }
+    if rec.dll_kind == CF_DLL_TIPTSF {
+        let obj = new_tip_panel(mut s)
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_qi_dispatch(mut s, obj, riid_va, ppv_va)
+        let _ = com_release_dispatch(mut s, obj)
+        return hr
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn cf_lock_server(mut s: MsctfExtState, this_va: u64, lock: i32) -> i32 {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
+    if slot.kind != CK_CLASS_FACTORY { return E_INVALIDARG }
+    let .Some(rec) = s.class_factories.lookup(slot.id) else { return E_INVALIDARG }
+    if rec.dll_kind == CF_DLL_MSCTFP {
+        s.msctfp_locks = if lock != 0i32 { u32_sat_add(s.msctfp_locks, 1u32) } else { u32_sat_sub(s.msctfp_locks, 1u32) }
+    } else if rec.dll_kind == CF_DLL_MSIMTF {
+        s.msimtf_locks = if lock != 0i32 { u32_sat_add(s.msimtf_locks, 1u32) } else { u32_sat_sub(s.msimtf_locks, 1u32) }
+    } else if rec.dll_kind == CF_DLL_TIPTSF {
+        s.tiptsf_locks = if lock != 0i32 { u32_sat_add(s.tiptsf_locks, 1u32) } else { u32_sat_sub(s.tiptsf_locks, 1u32) }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// msctfp.dll (5 exports + IPSFactoryBuffer)
+// ---------------------------------------------------------------------------
+
+priv fn new_ps_factory(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_vtbl_ps_factory(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_PS_FACTORY, id, vtbl)
+    if va == 0u64 { return 0u64 }
+    s.msctfp_active = u32_sat_add(s.msctfp_active, 1u32)
+    s.ps_factories.insert(id, SimpleObjRec { va, refs: 1u32 })
+    va
+}
+
+priv fn msctfp_get_proxy_dll_info(
+    mut s: MsctfExtState,
+    pp_list_va: u64,
+    pp_clsid_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pp_list_va != 0u64 {
+        if s.msctfp_proxy_list_va == 0u64 {
+            if arena_alloc(mut s, 8u64, 8u64) is .Some(va) {
+                let _ = guest_wr_u64(va, 0u64)
+                s.msctfp_proxy_list_va = va
+            }
+        }
+        let _ = guest_wr_u64(pp_list_va, s.msctfp_proxy_list_va)
+    }
+    if pp_clsid_va != 0u64 {
+        if s.msctfp_clsid_va == 0u64 {
+            if arena_alloc(mut s, GUID_SIZE, 8u64) is .Some(va) {
+                guest_wr_guid(va, CLSID_PS_FACTORY_BUFFER)
+                s.msctfp_clsid_va = va
+            }
+        }
+        let _ = guest_wr_u64(pp_clsid_va, s.msctfp_clsid_va)
+    }
+}
+
+priv fn msctfp_can_unload(s: MsctfExtState) -> i32 {
+    if s.msctfp_active == 0u32 && s.msctfp_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+/// `msctfp.dll!DllGetClassObject` (exported and exposed for `ole32` wiring).
+pub fn msctfp_dll_get_class_object(
+    mut s: MsctfExtState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
+    if clsid != CLSID_PS_FACTORY_BUFFER { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IPSFACTORYBUFFER {
+        let obj = new_ps_factory(mut s)
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(ppv_va, obj)
+        return S_OK
+    }
+    let fac = new_class_factory(mut s, CF_DLL_MSCTFP)
+    if fac == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi_dispatch(mut s, fac, riid_va, ppv_va)
+    let _ = com_release_dispatch(mut s, fac)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// winnls32.dll (18 exports, 7 fixed ordinals from winnls32.spec)
+// ---------------------------------------------------------------------------
+
+priv const IME_GETIMECAPS: u32 = 0x03u32
+priv const IME_SETOPEN: u32 = 0x04u32
+priv const IME_GETOPEN: u32 = 0x05u32
+priv const IME_GETVERSION: u32 = 0x07u32
+priv const IME_SETCONVERSIONWINDOW: u32 = 0x08u32
+priv const IME_SETCONVERSIONMODE: u32 = 0x10u32
+priv const IME_GETCONVERSIONMODE: u32 = 0x11u32
+priv const IME_SET_MODE: u32 = 0x12u32
+priv const IME_VERSION_310: u64 = 0x0003_000Au64
+priv const IMEPROA_SIZE: u64 = 184u64
+priv const IMEPROW_SIZE: u64 = 344u64
+priv const IMESTRUCT_SIZE: u64 = 56u64
+
+priv fn winnls_get_enable_status(s: MsctfExtState, hwnd: u64) -> i32 {
+    let en = match s.winnls_enabled.lookup(hwnd) {
+        .Some(v) => v
+        .None => s.winnls_enabled.lookup(0u64) ?? false
+    }
+    if en { TRUE_BOOL } else { FALSE_BOOL }
+}
+
+priv fn winnls_enable_ime(mut s: MsctfExtState, hwnd: u64, enable: i32) -> i32 {
+    let prev = winnls_get_enable_status(s, hwnd)
+    s.winnls_enabled.insert(hwnd, enable != 0i32)
+    prev
+}
+
+priv fn clone_ime_profile(p: StoredImeProfile) -> StoredImeProfile {
+    StoredImeProfile {
+        hwnd: p.hwnd
+        inst_date: p.inst_date
+        version: p.version
+        description: p.description.clone()
+        name: p.name.clone()
+        options: p.options.clone()
+    }
+}
+
+priv fn write_ime_pro_a(dst: u64, p: StoredImeProfile) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let _ = guest_zero(dst, IMEPROA_SIZE)
+    let _ = guest_wr_u64(dst, p.hwnd)
+    for i in 0u64..6u64 { let _ = guest_wr_u16(dst + 8u64 + i * 2u64, p.inst_date[i]) }
+    let _ = guest_wr_u32(dst + 20u64, p.version)
+    write_ansi_fixed(dst + 24u64, 50u64, p.description)
+    write_ansi_fixed(dst + 74u64, 80u64, p.name)
+    write_ansi_fixed(dst + 154u64, 30u64, p.options)
+}
+
+priv fn write_ime_pro_w(dst: u64, p: StoredImeProfile) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(dst, IMEPROW_SIZE)
+    let _ = guest_wr_u64(dst, p.hwnd)
+    for i in 0u64..6u64 { let _ = guest_wr_u16(dst + 8u64 + i * 2u64, p.inst_date[i]) }
+    let _ = guest_wr_u32(dst + 20u64, p.version)
+    write_wide_fixed(dst + 24u64, 50u64, p.description)
+    write_wide_fixed(dst + 124u64, 80u64, p.name)
+    write_wide_fixed(dst + 284u64, 30u64, p.options)
+}
+
+/// Bridge helper for `win32_imm32_ext` (`ImmIMPGetIME{A,W}`).
+pub fn winnls_get_profile(s: MsctfExtState) -> Option<StoredImeProfile> {
+    match s.winnls_profile {
+        .Some(p) => .Some(clone_ime_profile(p))
+        .None => .None
+    }
+}
+
+/// Bridge helper for `win32_imm32_ext` (`ImmIMPQueryIME{A,W}`).
+pub fn winnls_query_profile(s: MsctfExtState, wanted_name: str) -> Option<StoredImeProfile> {
+    let .Some(p) = s.winnls_profile else { return .None }
+    if wanted_name.is_empty() || eq_ascii_ci_str(p.name, wanted_name) {
+        .Some(clone_ime_profile(p))
+    } else {
+        .None
+    }
+}
+
+/// Bridge helper for `win32_imm32_ext` (`ImmIMPSetIME{A,W}`).
+pub fn winnls_set_profile(mut s: MsctfExtState, move profile: Option<StoredImeProfile>) {
+    s.winnls_profile = move profile
+}
+
+priv fn winnls_imp_get_a(s: MsctfExtState, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if dst == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    if s.winnls_profile is .Some(p) {
+        write_ime_pro_a(dst, p)
+        TRUE_BOOL
+    } else {
+        let _ = guest_zero(dst, IMEPROA_SIZE)
+        FALSE_BOOL
+    }
+}
+
+priv fn winnls_imp_get_w(s: MsctfExtState, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    if s.winnls_profile is .Some(p) {
+        write_ime_pro_w(dst, p)
+        TRUE_BOOL
+    } else {
+        let _ = guest_zero(dst, IMEPROW_SIZE)
+        FALSE_BOOL
+    }
+}
+
+priv fn winnls_imp_query_a(s: MsctfExtState, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if dst == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    let wanted = read_ansi_len(dst + 74u64, 80u64)
+    if s.winnls_profile is .Some(p) {
+        if wanted.is_empty() || eq_ascii_ci_str(p.name, wanted) {
+            write_ime_pro_a(dst, p)
+            return TRUE_BOOL
+        }
+    }
+    FALSE_BOOL
+}
+
+priv fn winnls_imp_query_w(s: MsctfExtState, dst: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    let wanted = read_wide_len(dst + 124u64, 80u64)
+    if s.winnls_profile is .Some(p) {
+        if wanted.is_empty() || eq_ascii_ci_str(p.name, wanted) {
+            write_ime_pro_w(dst, p)
+            return TRUE_BOOL
+        }
+    }
+    FALSE_BOOL
+}
+
+priv fn read_inst_date(src: u64) -> [u16; 6] needs { port_guest_mem.GuestMemSys } {
+    let d: [u16; 6] = [0u16; 6]
+    for i in 0u64..6u64 { d[i] = guest_rd_u16(src + i * 2u64) ?? 0u16 }
+    d
+}
+
+priv fn winnls_imp_set_a(mut s: MsctfExtState, hwnd: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if src == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    let name = read_ansi_len(src + 74u64, 80u64)
+    let desc = read_ansi_len(src + 24u64, 50u64)
+    let opts = read_ansi_len(src + 154u64, 30u64)
+    if name.is_empty() && desc.is_empty() {
+        s.winnls_profile = .None
+    } else {
+        let raw_hwnd = guest_rd_u64(src) ?? 0u64
+        s.winnls_profile = .Some(StoredImeProfile {
+            hwnd: if raw_hwnd == 0u64 { hwnd } else { raw_hwnd }
+            inst_date: read_inst_date(src + 8u64)
+            version: guest_rd_u32(src + 20u64) ?? 0u32
+            description: desc
+            name
+            options: opts
+        })
+    }
+    TRUE_BOOL
+}
+
+priv fn winnls_imp_set_w(mut s: MsctfExtState, hwnd: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_BOOL
+    }
+    let name = read_wide_len(src + 124u64, 80u64)
+    let desc = read_wide_len(src + 24u64, 50u64)
+    let opts = read_wide_len(src + 284u64, 30u64)
+    if name.is_empty() && desc.is_empty() {
+        s.winnls_profile = .None
+    } else {
+        let raw_hwnd = guest_rd_u64(src) ?? 0u64
+        s.winnls_profile = .Some(StoredImeProfile {
+            hwnd: if raw_hwnd == 0u64 { hwnd } else { raw_hwnd }
+            inst_date: read_inst_date(src + 8u64)
+            version: guest_rd_u32(src + 20u64) ?? 0u32
+            description: desc
+            name
+            options: opts
+        })
+    }
+    TRUE_BOOL
+}
+
+priv fn winnls_send_ime_message_ex(
+    mut s: MsctfExtState,
+    hwnd: u64,
+    lparam: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if lparam == 0u64 || MsctfExtHost.global_size(lparam) < IMESTRUCT_SIZE {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i64
+    }
+    let ptr = MsctfExtHost.global_lock(lparam)
+    if ptr == 0u64 {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i64
+    }
+    let fnc = guest_rd_u32(ptr) ?? 0u32
+    let wp = guest_rd_u64(ptr + 8u64) ?? 0u64
+    let new_wp = wp
+    let ret: i64 = match fnc {
+        IME_GETVERSION => { new_wp = IME_VERSION_310; 1i64 }
+        IME_GETOPEN => {
+            new_wp = if winnls_get_enable_status(s, hwnd) != 0i32 { 1u64 } else { 0u64 }
+            1i64
+        }
+        IME_SETOPEN => winnls_enable_ime(mut s, hwnd, if wp != 0u64 { TRUE_BOOL } else { FALSE_BOOL }).to_i64()
+        IME_GETIMECAPS => { new_wp = 0u64; 1i64 }
+        IME_GETCONVERSIONMODE => {
+            let mode = s.winnls_conv_mode.lookup(hwnd) ?? 0u64
+            new_wp = mode
+            mode.cast_signed()
+        }
+        IME_SETCONVERSIONMODE | IME_SET_MODE => {
+            let prev = s.winnls_conv_mode.lookup(hwnd) ?? 0u64
+            s.winnls_conv_mode.insert(hwnd, wp)
+            prev.cast_signed()
+        }
+        IME_SETCONVERSIONWINDOW => 1i64
+        _ => {
+            let _ = MsctfExtHost.global_unlock(lparam)
+            win32_rt_base.tls_set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+            return 0i64
+        }
+    }
+    let _ = guest_wr_u64(ptr + 8u64, new_wp)
+    let _ = MsctfExtHost.global_unlock(lparam)
+    ret
+}

@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msimtf.rs, Wine 11.23/12.0-rc2
+// dlls/msimtf/ and include/dimm.idl.
+// Copyright 2007 Jacek Caban for CodeWeavers;
+// Copyright 2008 CodeWeavers, Aric Stewart; Copyright 2010 Alexandre Julliard;
+// and the Wine project authors.
+
+/// `msimtf.dll`: Active Input Method Manager (`CActiveIMM` / `CActiveIMMAppEx` /
+/// `CActiveIMMAppEx_Trident` exposing `IActiveIMMApp` [71 slots] at offset 0 and
+/// `IActiveIMMMessagePumpOwner` [8 slots] at offset 8, plus `IEnumInputContext`
+/// [7 slots] and `IClassFactory` [5 slots]) and 6 DLL exports.
+namespace win32_msctf_ext
+
+priv fn new_active_imm(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v_app = ensure_vtbl_active_imm_app(mut s)
+    let v_pump = ensure_vtbl_active_imm_pump(mut s)
+    let id = alloc_id(mut s)
+    let base = alloc_multi_com(mut s, CK_ACTIVE_IMM, id, [v_app, v_pump])
+    if base == 0u64 { return 0u64 }
+    s.msimtf_active = u32_sat_add(s.msimtf_active, 1u32)
+    s.active_imms.insert(id, ActiveImmRec {
+        base_va: base
+        refs: 1u32
+        active: false
+        pump_started: false
+        next_pause_cookie: 0u32
+        pause_cookies: Vec.new()
+    })
+    base
+}
+
+priv fn active_imm_id(s: MsctfExtState, this_va: u64) -> Option<u32> {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return .None }
+    if slot.kind == CK_ACTIVE_IMM { .Some(slot.id) } else { .None }
+}
+
+priv fn aimm_dispatch_lo(
+    mut s: MsctfExtState,
+    slot: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let a1 = a.rdx
+    let a2 = a.r8
+    let a3 = a.r9
+    match slot {
+        3u32 => { // AssociateContext(hwnd, hime, phPrev)
+            if a3 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(a3, MsctfExtHost.imm_associate_context(a1, a2))
+            S_OK
+        }
+        4u32 | 5u32 => E_FAIL // ConfigureIMEA/W
+        6u32 => { // CreateContext(phIMC)
+            if a1 == 0u64 { return E_POINTER }
+            let himc = MsctfExtHost.imm_create_context()
+            let _ = guest_wr_u64(a1, himc)
+            if himc != 0u64 { S_OK } else { E_FAIL }
+        }
+        7u32 => { // DestroyContext(hIMC)
+            if MsctfExtHost.imm_destroy_context(a1) {
+                let _ = s.aimm_font_a.remove(a1)
+                let _ = s.aimm_font_w.remove(a1)
+                let _ = s.aimm_status_pos.remove(a1)
+                S_OK
+            } else { E_FAIL }
+        }
+        8u32 | 9u32 => { write_null_out(a.arg(6u64)); E_NOTIMPL } // EnumRegisterWordA/W
+        10u32 | 11u32 => { // EscapeA/W
+            let out = a.arg(5u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(out, 0u64)
+            S_OK
+        }
+        12u32 => { // GetCandidateListA(himc, idx, bufLen, candList, puCopied)
+            let out = a.arg(5u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, MsctfExtHost.imm_get_candidate_list_a(a1, low_u32(a2), a.arg(4u64), low_u32(a3)))
+            S_OK
+        }
+        13u32 => { // GetCandidateListW
+            let out = a.arg(5u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, MsctfExtHost.imm_get_candidate_list_w(a1, low_u32(a2), a.arg(4u64), low_u32(a3)))
+            S_OK
+        }
+        14u32 => { // GetCandidateListCountA
+            if a3 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(a3, MsctfExtHost.imm_get_candidate_list_count_a(a1, a2))
+            S_OK
+        }
+        15u32 => { // GetCandidateListCountW
+            if a3 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(a3, MsctfExtHost.imm_get_candidate_list_count_w(a1, a2))
+            S_OK
+        }
+        16u32 => if MsctfExtHost.imm_get_candidate_window(a1, low_u32(a2), a3) { S_OK } else { E_FAIL }
+        17u32 => { // GetCompositionFontA (60 bytes)
+            if a1 == 0u64 || a2 == 0u64 { return E_FAIL }
+            let .Some(f) = s.aimm_font_a.get_view(a1) else { return E_FAIL }
+            for i in 0u64..60u64 { let _ = guest_wr_u8(a2 + i, f.bytes[i]) }
+            S_OK
+        }
+        18u32 => { // GetCompositionFontW (92 bytes)
+            if a1 == 0u64 || a2 == 0u64 { return E_FAIL }
+            let .Some(f) = s.aimm_font_w.get_view(a1) else { return E_FAIL }
+            for i in 0u64..92u64 { let _ = guest_wr_u8(a2 + i, f.bytes[i]) }
+            S_OK
+        }
+        19u32 => { // GetCompositionStringA(himc, idx, bufLen, plCopied, pBuf)
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_i32(out, MsctfExtHost.imm_get_composition_string_a(a1, low_u32(a2), a.arg(5u64), low_u32(a3)))
+            S_OK
+        }
+        20u32 => { // GetCompositionStringW
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_i32(out, MsctfExtHost.imm_get_composition_string_w(a1, low_u32(a2), a.arg(5u64), low_u32(a3)))
+            S_OK
+        }
+        21u32 => if MsctfExtHost.imm_get_composition_window(a1, a2) { S_OK } else { E_FAIL }
+        22u32 => { // GetContext
+            if a2 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(a2, MsctfExtHost.imm_get_context(a1))
+            S_OK
+        }
+        23u32 | 24u32 => { // GetConversionListA/W (8 args; puCopied = arg 7)
+            let out = a.arg(7u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, 0u32)
+            S_OK
+        }
+        25u32 => if MsctfExtHost.imm_get_conversion_status(a1, a2, a3) { S_OK } else { E_FAIL }
+        26u32 => { // GetDefaultIMEWnd
+            if a2 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(a2, MsctfExtHost.imm_get_default_ime_wnd(a1))
+            S_OK
+        }
+        27u32 => { // GetDescriptionA(hkl, bufLen, desc, puCopied)
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, MsctfExtHost.imm_get_description_a(a1, a3, low_u32(a2)))
+            S_OK
+        }
+        28u32 => { // GetDescriptionW
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, MsctfExtHost.imm_get_description_w(a1, a3, low_u32(a2)))
+            S_OK
+        }
+        29u32 | 30u32 => { // GetGuideLineA/W
+            let out = a.arg(5u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, 0u32)
+            S_OK
+        }
+        31u32 => { // GetIMEFileNameA
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, MsctfExtHost.imm_get_ime_file_name_a(a1, a3, low_u32(a2)))
+            S_OK
+        }
+        32u32 => { // GetIMEFileNameW
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, MsctfExtHost.imm_get_ime_file_name_w(a1, a3, low_u32(a2)))
+            S_OK
+        }
+        33u32 => if MsctfExtHost.imm_get_open_status(a1) { S_OK } else { S_FALSE }
+        34u32 => { // GetProperty
+            if a3 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(a3, MsctfExtHost.imm_get_property(a1, low_u32(a2)))
+            S_OK
+        }
+        35u32 | 36u32 => { // GetRegisterWordStyleA/W
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, 0u32)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn aimm_dispatch_hi(
+    mut s: MsctfExtState,
+    slot: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let this_va = a.rcx
+    let a1 = a.rdx
+    let a2 = a.r8
+    let a3 = a.r9
+    match slot {
+        37u32 => { // GetStatusWindowPos
+            if a1 == 0u64 || a2 == 0u64 { return E_FAIL }
+            let pos = s.aimm_status_pos.lookup(a1) ?? (0i32, 0i32)
+            let _ = guest_wr_i32(a2, pos.0)
+            let _ = guest_wr_i32(a2 + 4u64, pos.1)
+            S_OK
+        }
+        38u32 => { // GetVirtualKey
+            if a2 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(a2, MsctfExtHost.imm_get_virtual_key(a1))
+            S_OK
+        }
+        39u32 | 40u32 => { // InstallIMEA/W
+            if a3 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(a3, 0u64)
+            S_OK
+        }
+        41u32 => if MsctfExtHost.imm_is_ime(a1) { S_OK } else { S_FALSE }
+        42u32 | 43u32 => S_FALSE // IsUIMessageA/W
+        44u32 => if MsctfExtHost.imm_notify_ime(a1, low_u32(a2), low_u32(a3), low_u32(a.arg(4u64))) { S_OK } else { E_FAIL }
+        45u32 | 46u32 => E_FAIL // RegisterWordA/W
+        47u32 => if MsctfExtHost.imm_release_context(a1, a2) { S_OK } else { E_FAIL }
+        48u32 => if MsctfExtHost.imm_set_candidate_window(a1, a2) { S_OK } else { E_FAIL }
+        49u32 => { // SetCompositionFontA
+            if a2 == 0u64 || !MsctfExtHost.imm_set_composition_font_a(a1, a2) { return E_FAIL }
+            let buf: [u8; 60] = [0u8; 60]
+            for i in 0u64..60u64 { buf[i] = guest_rd_u8(a2 + i) ?? 0u8 }
+            s.aimm_font_a.insert(a1, Font60 { bytes: buf })
+            S_OK
+        }
+        50u32 => { // SetCompositionFontW
+            if a2 == 0u64 || !MsctfExtHost.imm_set_composition_font_w(a1, a2) { return E_FAIL }
+            let buf: [u8; 92] = [0u8; 92]
+            for i in 0u64..92u64 { buf[i] = guest_rd_u8(a2 + i) ?? 0u8 }
+            s.aimm_font_w.insert(a1, Font92 { bytes: buf })
+            S_OK
+        }
+        51u32 => if MsctfExtHost.imm_set_composition_string_a(a1, low_u32(a2), a3, low_u32(a.arg(4u64)), a.arg(5u64), low_u32(a.arg(6u64))) { S_OK } else { E_FAIL }
+        52u32 => if MsctfExtHost.imm_set_composition_string_w(a1, low_u32(a2), a3, low_u32(a.arg(4u64)), a.arg(5u64), low_u32(a.arg(6u64))) { S_OK } else { E_FAIL }
+        53u32 => if MsctfExtHost.imm_set_composition_window(a1, a2) { S_OK } else { E_FAIL }
+        54u32 => if MsctfExtHost.imm_set_conversion_status(a1, low_u32(a2), low_u32(a3)) { S_OK } else { E_FAIL }
+        55u32 => if MsctfExtHost.imm_set_open_status(a1, low_i32(a2) != 0i32) { S_OK } else { E_FAIL }
+        56u32 => { // SetStatusWindowPos
+            if a1 == 0u64 || a2 == 0u64 { return E_FAIL }
+            let x = (guest_rd_u32(a2) ?? 0u32).cast_signed()
+            let y = (guest_rd_u32(a2 + 4u64) ?? 0u32).cast_signed()
+            s.aimm_status_pos.insert(a1, (x, y))
+            S_OK
+        }
+        57u32 => S_OK // SimulateHotKey
+        58u32 | 59u32 => E_FAIL // UnregisterWordA/W
+        60u32 => { // Activate
+            let .Some(id) = active_imm_id(s, this_va) else { return E_INVALIDARG }
+            let .Some(rec) = s.active_imms.remove(id) else { return E_INVALIDARG }
+            rec.active = true
+            s.active_imms.insert(id, move rec)
+            S_OK
+        }
+        61u32 => { // Deactivate
+            let .Some(id) = active_imm_id(s, this_va) else { return E_INVALIDARG }
+            let .Some(rec) = s.active_imms.remove(id) else { return E_INVALIDARG }
+            rec.active = false
+            s.active_imms.insert(id, move rec)
+            S_OK
+        }
+        62u32 => { // OnDefWindowProc(hwnd, msg, wp, lp, plResult)
+            let out = a.arg(5u64)
+            if out != 0u64 { let _ = guest_wr_u64(out, 0u64) }
+            S_FALSE
+        }
+        63u32 => { // FilterClientWindows(aaClassList, uSize)
+            let cnt = low_u32(a2)
+            if !valid_array(a1, 2u64, cnt, false) { return E_INVALIDARG }
+            let cap = std.num.min(cnt.to_u64(), 1024u64)
+            let atoms: Vec<u16> = Vec.with_capacity(cap)
+            for i in 0u64..cnt.to_u64() {
+                atoms.push(guest_rd_u16(a1 + i * 2u64) ?? 0u16)
+            }
+            s.aimm_filtered_atoms = move atoms
+            S_OK
+        }
+        64u32 => { // GetCodePageA(hkl, uCodePage)
+            if a2 == 0u64 { return E_POINTER }
+            let lang_id = if a1 == 0u64 { LANGID_EN_US } else { low_u16(a1) }
+            let cp = match lang_id {
+                0x0411u16 => 932u32
+                0x0412u16 => 949u32
+                0x0804u16 => 936u32
+                0x0404u16 => 950u32
+                _ => 1252u32
+            }
+            let _ = guest_wr_u32(a2, cp)
+            S_OK
+        }
+        65u32 => { // GetLangId(hkl, plid)
+            if a2 == 0u64 { return E_POINTER }
+            let lang_id = if a1 == 0u64 { LANGID_EN_US } else { low_u16(a1) }
+            let _ = guest_wr_u16(a2, lang_id)
+            S_OK
+        }
+        66u32 => if MsctfExtHost.imm_associate_context_ex(a1, a2, low_u32(a3)) { S_OK } else { E_FAIL }
+        67u32 => if MsctfExtHost.imm_disable_ime(low_u32(a1)) { S_OK } else { E_FAIL }
+        68u32 | 69u32 => { // GetImeMenuItemsA/W (8 args; pdwResult = arg 7)
+            let out = a.arg(7u64)
+            if out == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(out, 0u32)
+            S_OK
+        }
+        70u32 => { // EnumInputContext(idThread, ppEnum)
+            if a2 == 0u64 { return E_POINTER }
+            let empty: Vec<u64> = Vec.new()
+            let va = new_enum_com(mut s, IID_IENUMINPUTCONTEXT, move empty, 0u64)
+            if va == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a2, va)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn aimm_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let slot = 3u32 + (tid - VT_AIMM_BASE)
+    if slot < 37u32 { aimm_dispatch_lo(mut s, slot, a) } else { aimm_dispatch_hi(mut s, slot, a) }
+}
+
+priv fn pump_dispatch(mut s: MsctfExtState, tid: u32, this_va: u64, a1: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if tid == VT_PUMP_ON_TRANSLATE {
+        return if a1 == 0u64 { E_INVALIDARG } else { S_FALSE }
+    }
+    if tid == VT_PUMP_PAUSE && a1 == 0u64 { return E_POINTER }
+    let .Some(id) = active_imm_id(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.active_imms.remove(id) else { return E_INVALIDARG }
+    let hr = match tid {
+        VT_PUMP_START => { rec.pump_started = true; S_OK }
+        VT_PUMP_END => { rec.pump_started = false; S_OK }
+        VT_PUMP_PAUSE => {
+            let nxt = u32_wrap_add(rec.next_pause_cookie, 1u32)
+            let c = if nxt == 0u32 { 1u32 } else { nxt }
+            rec.next_pause_cookie = c
+            rec.pause_cookies.push(c)
+            let _ = guest_wr_u32(a1, c)
+            S_OK
+        }
+        VT_PUMP_RESUME => {
+            let target = low_u32(a1)
+            let found = false
+            let keep: Vec<u32> = Vec.with_capacity(rec.pause_cookies.len())
+            for c in rec.pause_cookies {
+                if !found && c == target { found = true }
+                else { keep.push(c) }
+            }
+            rec.pause_cookies = move keep
+            if found { S_OK } else { E_INVALIDARG }
+        }
+        _ => E_NOTIMPL
+    }
+    s.active_imms.insert(id, move rec)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// msimtf.dll exports
+// ---------------------------------------------------------------------------
+
+priv fn msimtf_is_guid_map_enable(pb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pb_va != 0u64 { let _ = guest_wr_i32(pb_va, FALSE_BOOL) }
+    FALSE_BOOL
+}
+
+priv fn msimtf_can_unload(s: MsctfExtState) -> i32 {
+    if s.msimtf_active == 0u32 && s.msimtf_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+/// `msimtf.dll!DllGetClassObject` (exported and exposed for `ole32` wiring).
+pub fn msimtf_dll_get_class_object(
+    mut s: MsctfExtState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
+    if clsid != CLSID_CACTIVE_IMM && clsid != CLSID_CACTIVE_IMM_APP_EX && clsid != CLSID_CACTIVE_IMM_APP_EX_TRIDENT {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    let fac = new_class_factory(mut s, CF_DLL_MSIMTF)
+    if fac == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi_dispatch(mut s, fac, riid_va, ppv_va)
+    let _ = com_release_dispatch(mut s, fac)
+    hr
+}

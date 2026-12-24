@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msctf/idle439.rs and Wine 12.0-rc2
+// dlls/msctf/msctf.c (WS03 x64 msctf.dll TF_CheckThreadInputIdle /
+// CicMarshalWndClass ABI).
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// and the Wine project authors.
+
+/// `TF_CheckThreadInputIdle` and per-thread `CicMarshalWndClass` message-pump
+/// marshaling window (`MARSHAL_WNDPROC_VA = 0xFFFF_4000_8720_0000`).
+namespace win32_msctf_ext
+
+priv const WM_DESTROY: u32 = 0x0002u32
+priv const WM_CLOSE: u32 = 0x0010u32
+priv const WM_QUERYENDSESSION: u32 = 0x0011u32
+priv const CS_VREDRAW_HREDRAW: u32 = 0x0003u32
+priv const WS_POPUP_DISABLED: u32 = 0x8800_0000u32
+priv const EVENT_ALL_ACCESS: u32 = 0x001F_0003u32
+priv const MAX_TOKEN_RETRIES: u32 = 256u32
+priv const MAX_ENSURE_RETRIES: u32 = 8u32
+priv const MAX_DRAIN_PASSES: u32 = 8u32
+
+priv const CIC_MARSHAL_CLASS_NAME: str = "CicMarshalWndClass"
+priv const CHECK_IDLE_MSG_NAME: str = "MSUIM.Msg.CheckThreadInputIdel"
+priv const CHECK_IDLE_EVENT_PREFIX: str = "MSCTF.CheckThreadInptIdle.Event."
+
+priv fn push_nibbles_a(mut b: std.bytes.Bytes, value: u32) {
+    let v = value
+    while v != 0u32 {
+        b.push_byte(65u8 + (v & 0x0Fu32).to_u8())
+        v = v >> 4
+    }
+}
+
+/// Format WS03 `CicMarshalWnd` + LSB-first nibble-`'A'` encoding of `tid`.
+pub fn format_marshal_wnd_title(tid: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_str("CicMarshalWnd")
+    push_nibbles_a(mut b, tid)
+    (try b.to_str()).ok() ?? "CicMarshalWnd"
+}
+
+/// Format WS03 `MSCTF.CheckThreadInptIdle.Event.<tid>.<token>` (nibble-`'A'`).
+pub fn format_idle_event_name(tid: u32, token: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str(CHECK_IDLE_EVENT_PREFIX)
+    push_nibbles_a(mut b, tid)
+    b.push_byte(46u8)
+    push_nibbles_a(mut b, token)
+    (try b.to_str()).ok() ?? CHECK_IDLE_EVENT_PREFIX
+}
+
+priv fn marshal_rec_live(s: MsctfExtState, rec: MarshalWndRec, tid: u32) -> bool needs { MsctfExtHost } {
+    if s.marshal_class_atom == 0u16 || rec.hwnd == 0u64 { return false }
+    let .Some(info) = MsctfExtHost.window_info(rec.hwnd) else { return false }
+    info.generation == rec.hwnd_gen && info.tid == tid && info.class_atom == s.marshal_class_atom && !info.destroying
+}
+
+priv fn check_idle_msg(mut s: MsctfExtState) -> u32 needs { MsctfExtHost } {
+    if s.check_idle_msg != 0u32 { return s.check_idle_msg }
+    let msg = MsctfExtHost.register_window_message_a(CHECK_IDLE_MSG_NAME)
+    if msg != 0u32 { s.check_idle_msg = msg }
+    msg
+}
+
+priv fn ensure_marshal_class_atom(mut s: MsctfExtState) -> u16 needs { MsctfExtHost } {
+    if MsctfExtHost.find_class_info(CIC_MARSHAL_CLASS_NAME) is .Some(ci) {
+        if ci.wndproc == MARSHAL_WNDPROC_VA && ci.atom != 0u16 {
+            s.marshal_class_atom = ci.atom
+            return ci.atom
+        }
+        return 0u16
+    }
+    let inst = MsctfExtHost.get_module_handle_a(MSCTF_DLL)
+    let atom = MsctfExtHost.register_marshal_class(CIC_MARSHAL_CLASS_NAME, CS_VREDRAW_HREDRAW, MARSHAL_WNDPROC_VA, inst)
+    if atom != 0u16 {
+        s.marshal_class_atom = atom
+        return atom
+    }
+    if MsctfExtHost.find_class_info(CIC_MARSHAL_CLASS_NAME) is .Some(ci2) {
+        if ci2.wndproc == MARSHAL_WNDPROC_VA && ci2.atom != 0u16 {
+            s.marshal_class_atom = ci2.atom
+            return ci2.atom
+        }
+    }
+    0u16
+}
+
+priv fn clear_marshal_if_hwnd(mut s: MsctfExtState, tid: u32, hwnd: u64) needs { MsctfExtHost } {
+    let live_gen: Option<u64> = match MsctfExtHost.window_info(hwnd) {
+        .Some(info) => .Some(info.generation)
+        .None => .None
+    }
+    if s.marshal_active.lookup(tid) is .Some(rec) {
+        let gen_ok = match live_gen { .Some(g) => rec.hwnd_gen == g, .None => true }
+        if rec.hwnd == hwnd && gen_ok { let _ = s.marshal_active.remove(tid) }
+    }
+    if s.marshal_retired.remove(tid) is .Some(list) {
+        let keep: Vec<RetiredMarshalWnd> = Vec.with_capacity(list.len())
+        for e in list {
+            let gen_ok = match live_gen { .Some(g) => e.hwnd_gen == g, .None => true }
+            if !(e.hwnd == hwnd && gen_ok) { keep.push(e) }
+        }
+        if !keep.is_empty() { s.marshal_retired.insert(tid, move keep) }
+    }
+}
+
+priv fn destroy_marshal_wnd_on_owner(tid: u32, hwnd: u64, expected_gen: u64) needs { MsctfExtHost } {
+    if tid == 0u32 || hwnd == 0u64 || MsctfExtHost.current_tid() != tid { return }
+    if MsctfExtHost.window_info(hwnd) is .Some(info) {
+        if info.generation == expected_gen && info.tid == tid && !info.destroying {
+            let _ = MsctfExtHost.destroy_window(hwnd)
+        }
+    }
+}
+
+/// Drain and destroy retired `CicMarshalWndClass` windows belonging to `tid`
+/// (must be called on `tid`; no-op otherwise). Preserves `LastError`.
+pub fn drain_retired_marshal_wnds_for_current_thread(
+    mut s: MsctfExtState,
+    tid: u32,
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed || tid == 0u32 || MsctfExtHost.current_tid() != tid { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    for _pass in 0u32..MAX_DRAIN_PASSES {
+        let .Some(list) = s.marshal_retired.remove(tid) else { break }
+        for e in list { destroy_marshal_wnd_on_owner(tid, e.hwnd, e.hwnd_gen) }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn schedule_foreign_destroy(mut s: MsctfExtState, tid: u32, hwnd: u64, hwnd_gen: u64) needs { MsctfExtHost } {
+    let alive = match MsctfExtHost.window_info(hwnd) {
+        .Some(info) => info.generation == hwnd_gen && info.tid == tid && !info.destroying
+        .None => false
+    }
+    if alive && MsctfExtHost.queue_has_owner(tid) {
+        if MsctfExtHost.schedule_foreign_marshal_drain(tid) { return }
+    }
+    if s.marshal_retired.remove(tid) is .Some(list) {
+        let keep: Vec<RetiredMarshalWnd> = Vec.with_capacity(list.len())
+        for e in list {
+            if !(e.hwnd == hwnd && e.hwnd_gen == hwnd_gen) { keep.push(e) }
+        }
+        if !keep.is_empty() { s.marshal_retired.insert(tid, move keep) }
+    }
+}
+
+priv fn push_retired(mut s: MsctfExtState, tid: u32, entry: RetiredMarshalWnd) {
+    let list = s.marshal_retired.remove(tid) ?? Vec.new()
+    list.push(entry)
+    s.marshal_retired.insert(tid, move list)
+}
+
+priv fn retire_marshal_if_gen(mut s: MsctfExtState, tid: u32, generation: u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(rec) = s.marshal_active.lookup(tid) else { return }
+    if rec.generation != generation { return }
+    let _ = s.marshal_active.remove(tid)
+    let on_owner = tid != 0u32 && MsctfExtHost.current_tid() == tid
+    if on_owner {
+        let saved = win32_rt_base.tls_get_last_error()
+        destroy_marshal_wnd_on_owner(tid, rec.hwnd, rec.hwnd_gen)
+        drain_retired_marshal_wnds_for_current_thread(mut s, tid)
+        win32_rt_base.tls_set_last_error(saved)
+    } else {
+        push_retired(mut s, tid, RetiredMarshalWnd { hwnd: rec.hwnd, hwnd_gen: rec.hwnd_gen })
+        schedule_foreign_destroy(mut s, tid, rec.hwnd, rec.hwnd_gen)
+    }
+}
+
+priv fn retire_thread_marshal_state(mut s: MsctfExtState, tid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tid == 0u32 { return }
+    tm_retire_on_exit(mut s, tid)
+    retire_thread_tls(mut s, tid)
+    retire_scopes_for_tid(mut s, tid)
+    let on_owner = MsctfExtHost.current_tid() == tid
+    let saved = if on_owner { win32_rt_base.tls_get_last_error() } else { 0u32 }
+    let list = s.marshal_retired.remove(tid) ?? Vec.new()
+    if s.marshal_active.remove(tid) is .Some(rec) {
+        list.push(RetiredMarshalWnd { hwnd: rec.hwnd, hwnd_gen: rec.hwnd_gen })
+    }
+    let _ = s.pending_ensure_by_tid.remove(tid)
+    let _ = s.creating_marshal_tids.remove(tid)
+    if on_owner {
+        for e in list { destroy_marshal_wnd_on_owner(tid, e.hwnd, e.hwnd_gen) }
+        drain_retired_marshal_wnds_for_current_thread(mut s, tid)
+        win32_rt_base.tls_set_last_error(saved)
+    }
+}
+
+priv fn ensure_marshal_window_once(mut s: MsctfExtState, mgr_uid: u64, act_id: u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let tid = MsctfExtHost.current_tid()
+    if tid == 0u32 { win32_rt_base.tls_set_last_error(saved); return }
+    drain_retired_marshal_wnds_for_current_thread(mut s, tid)
+    if !tm_is_activation_current(s, tid, mgr_uid, act_id) { win32_rt_base.tls_set_last_error(saved); return }
+    if s.marshal_active.lookup(tid) is .Some(rec) {
+        if rec.owner_mgr == mgr_uid && rec.owner_activation == act_id && marshal_rec_live(s, rec, tid) {
+            win32_rt_base.tls_set_last_error(saved)
+            return
+        }
+        retire_marshal_if_gen(mut s, tid, rec.generation)
+        if !tm_is_activation_current(s, tid, mgr_uid, act_id) { win32_rt_base.tls_set_last_error(saved); return }
+    }
+    let atom = ensure_marshal_class_atom(mut s)
+    if atom == 0u16 { win32_rt_base.tls_set_last_error(saved); return }
+    let _ = check_idle_msg(mut s)
+    let title = format_marshal_wnd_title(tid)
+    let inst = MsctfExtHost.get_module_handle_a(MSCTF_DLL)
+    let hwnd = MsctfExtHost.create_message_window_a(CIC_MARSHAL_CLASS_NAME, title, WS_POPUP_DISABLED, inst)
+    if hwnd == 0u64 { win32_rt_base.tls_set_last_error(saved); return }
+    let .Some(info) = MsctfExtHost.window_info(hwnd) else { win32_rt_base.tls_set_last_error(saved); return }
+    let valid = info.tid == tid && info.class_atom == atom && !info.destroying
+    if !valid || !tm_is_activation_current(s, tid, mgr_uid, act_id) {
+        let _ = MsctfExtHost.destroy_window(hwnd)
+        win32_rt_base.tls_set_last_error(saved)
+        return
+    }
+    let gen = alloc_uid(mut s)
+    let rec = MarshalWndRec {
+        hwnd
+        hwnd_gen: info.generation
+        generation: gen
+        owner_mgr: mgr_uid
+        owner_activation: act_id
+        tracked: MsctfExtHost.is_thread_alive(tid).is_some()
+    }
+    let displaced = s.marshal_retired.remove(tid) ?? Vec.new()
+    if s.marshal_active.remove(tid) is .Some(prev) {
+        if prev.hwnd != hwnd || prev.hwnd_gen != info.generation {
+            displaced.push(RetiredMarshalWnd { hwnd: prev.hwnd, hwnd_gen: prev.hwnd_gen })
+        }
+    }
+    s.marshal_active.insert(tid, rec)
+    for e in displaced { destroy_marshal_wnd_on_owner(tid, e.hwnd, e.hwnd_gen) }
+    if !tm_is_activation_current(s, tid, mgr_uid, act_id) {
+        retire_marshal_if_gen(mut s, tid, gen)
+        drain_retired_marshal_wnds_for_current_thread(mut s, tid)
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn ensure_marshal_wnd_for_current_thread(mut s: MsctfExtState, mgr_uid: u64, act_id: u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if mgr_uid == 0u64 || act_id == 0u64 { return }
+    let tid = MsctfExtHost.current_tid()
+    if tid == 0u32 { return }
+    if s.creating_marshal_tids.contains(tid) {
+        s.pending_ensure_by_tid.insert(tid, (mgr_uid, act_id))
+        return
+    }
+    let _ = s.creating_marshal_tids.insert(tid)
+    let cur_mgr = mgr_uid
+    let cur_act = act_id
+    for _i in 0u32..MAX_ENSURE_RETRIES {
+        ensure_marshal_window_once(mut s, cur_mgr, cur_act)
+        if s.pending_ensure_by_tid.remove(tid) is .Some(pair) {
+            cur_mgr = pair.0
+            cur_act = pair.1
+        } else {
+            break
+        }
+    }
+    let _ = s.pending_ensure_by_tid.remove(tid)
+    let _ = s.creating_marshal_tids.remove(tid)
+}
+
+priv fn teardown_marshal_wnd_for_activation(mut s: MsctfExtState, tid: u32, mgr_uid: u64, act_id: u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tid == 0u32 || mgr_uid == 0u64 || act_id == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let on_owner = MsctfExtHost.current_tid() == tid
+    if s.marshal_active.lookup(tid) is .Some(rec) {
+        if rec.owner_mgr == mgr_uid && rec.owner_activation == act_id {
+            let _ = s.marshal_active.remove(tid)
+            if on_owner {
+                destroy_marshal_wnd_on_owner(tid, rec.hwnd, rec.hwnd_gen)
+                drain_retired_marshal_wnds_for_current_thread(mut s, tid)
+            } else {
+                push_retired(mut s, tid, RetiredMarshalWnd { hwnd: rec.hwnd, hwnd_gen: rec.hwnd_gen })
+                schedule_foreign_destroy(mut s, tid, rec.hwnd, rec.hwnd_gen)
+            }
+            win32_rt_base.tls_set_last_error(saved)
+            return
+        }
+    }
+    if on_owner { drain_retired_marshal_wnds_for_current_thread(mut s, tid) }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+/// Dispatch `CicMarshalWndProc(hwnd, msg, wparam, lparam)` (also reachable via
+/// `dispatch_va_with_host` at `MARSHAL_WNDPROC_VA`).
+pub fn dispatch_marshal_wndproc(
+    mut s: MsctfExtState,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed { return 0i64 }
+    if msg == WM_DESTROY {
+        clear_marshal_if_hwnd(mut s, MsctfExtHost.current_tid(), hwnd)
+        return MsctfExtHost.def_window_proc_a(hwnd, msg, wparam, lparam)
+    }
+    if msg == WM_CLOSE || msg == WM_QUERYENDSESSION {
+        let _ = MsctfExtHost.destroy_window(hwnd)
+        return MsctfExtHost.def_window_proc_a(hwnd, msg, wparam, lparam)
+    }
+    if s.check_idle_msg != 0u32 && msg == s.check_idle_msg {
+        let tid = MsctfExtHost.current_tid()
+        let token = low_u32(lparam)
+        if wparam == 0u64 && s.marshal_active.lookup(tid) is .Some(rec) {
+            if rec.hwnd == hwnd && marshal_rec_live(s, rec, tid) && tm_is_activation_current(s, tid, rec.owner_mgr, rec.owner_activation) {
+                if s.idle_calls.lookup(IdleCallKey { tid, token }) == .Some(rec.generation) {
+                    let name = format_idle_event_name(tid, token)
+                    let ev = MsctfExtHost.open_event_a(EVENT_ALL_ACCESS, name)
+                    if ev != 0u64 {
+                        let _ = MsctfExtHost.set_event(ev)
+                        let _ = MsctfExtHost.close_handle(ev)
+                    }
+                }
+            }
+        }
+        return MsctfExtHost.def_window_proc_a(hwnd, msg, wparam, lparam)
+    }
+    MsctfExtHost.def_window_proc_a(hwnd, msg, wparam, lparam)
+}
+
+priv fn next_idle_token(mut s: MsctfExtState, tick: u32) -> u32 {
+    let prev = s.last_idle_token
+    let diff = u32_wrap_sub(tick, prev).cast_signed()
+    let next = if diff > 0i32 { tick } else { u32_wrap_add(prev, 1u32) }
+    s.last_idle_token = next
+    next
+}
+
+priv fn tf_check_thread_input_idle(
+    mut s: MsctfExtState,
+    dw_tid: u32,
+    dw_timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let cur = MsctfExtHost.current_tid()
+    if cur == 0u32 { return WAIT_FAILED }
+    if dw_tid == cur { return WAIT_OBJECT_0 }
+    if dw_tid == 0u32 { return WAIT_FAILED }
+    let .Some(rec) = s.marshal_active.lookup(dw_tid) else { return WAIT_FAILED }
+    let alive = MsctfExtHost.queue_has_owner(dw_tid)
+        && (!rec.tracked || MsctfExtHost.is_thread_alive(dw_tid) == .Some(true))
+    if !alive || !marshal_rec_live(s, rec, dw_tid) || !tm_is_activation_current(s, dw_tid, rec.owner_mgr, rec.owner_activation) {
+        retire_marshal_if_gen(mut s, dw_tid, rec.generation)
+        return WAIT_FAILED
+    }
+    let msg = check_idle_msg(mut s)
+    if msg == 0u32 { return WAIT_FAILED }
+    let ev = 0u64
+    let token = 0u32
+    for _r in 0u32..MAX_TOKEN_RETRIES {
+        let tok = next_idle_token(mut s, MsctfExtHost.get_tick_count())
+        let name = format_idle_event_name(dw_tid, tok)
+        let cr = MsctfExtHost.create_event_a(false, false, name)
+        if cr.handle != 0u64 {
+            if cr.already_exists {
+                let _ = MsctfExtHost.close_handle(cr.handle)
+                continue
+            }
+            ev = cr.handle
+            token = tok
+            break
+        }
+        if cr.invalid_handle { continue }
+        return WAIT_FAILED
+    }
+    if ev == 0u64 { return WAIT_FAILED }
+    let key = IdleCallKey { tid: dw_tid, token }
+    s.idle_calls.insert(key, rec.generation)
+    let result = if !MsctfExtHost.post_message_a(rec.hwnd, msg, 0u64, token.to_u64()) {
+        if !marshal_rec_live(s, rec, dw_tid) { retire_marshal_if_gen(mut s, dw_tid, rec.generation) }
+        WAIT_FAILED
+    } else {
+        MsctfExtHost.wait_for_single_object(ev, dw_timeout)
+    }
+    let _ = s.idle_calls.remove(key)
+    let _ = MsctfExtHost.close_handle(ev)
+    result
+}

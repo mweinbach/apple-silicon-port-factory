@@ -1,0 +1,1068 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Contract, registration, lifecycle, fail-closed `.Unavailable` sweep,
+/// `msctfmonitor`, `msctfp`, `winnls32`, `tiptsf`, and `msimtf` unit tests
+/// (plus shared `TestHost` harness) for `win32_msctf_ext` (slot `0x87`).
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// Shared mock COM callback ranges (0x00 top byte, zero top-byte tag constants)
+// ---------------------------------------------------------------------------
+
+priv const MOCK_CB_BASE: u64 = 0x0000_0000_4E00_0000u64
+priv const MOCK_CB_END: u64 = 0x0000_0000_4E00_0100u64
+
+priv const MK_SINK: u8 = 1u8
+priv const MK_ITEM: u8 = 2u8
+priv const MK_EDIT_SESSION: u8 = 3u8
+priv const MK_NO_SOURCE_ITEM: u8 = 4u8
+
+priv const IID_MOCK_EDIT_SESSION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAA80_E803u32
+    data2: 0x2021u16
+    data3: 0x11D2u16
+    data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8]
+}
+
+priv const IID_MOCK_BOGUS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEAD_BEEFu32
+    data2: 0x1234u16
+    data3: 0x5678u16
+    data4: [0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+}
+
+priv const TEST_GUID_A: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1111_2222u32
+    data2: 0x3333u16
+    data3: 0x4444u16
+    data4: [0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8]
+}
+
+priv const TEST_GUID_B: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2222_3333u32
+    data2: 0x4444u16
+    data3: 0x5555u16
+    data4: [0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+}
+
+priv const TEST_GUID_C: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3333_4444u32
+    data2: 0x5555u16
+    data3: 0x6666u16
+    data4: [0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8]
+}
+
+priv const TEST_GUID_D: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4444_5555u32
+    data2: 0x6666u16
+    data3: 0x7777u16
+    data4: [0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8]
+}
+
+@derive(Eq, Show)
+priv struct MockComObj {
+    pub kind: u8
+    pub refs: u32
+    pub item_guid: port_bytes.Guid
+    pub item_status: u32
+    pub sink_iid: port_bytes.Guid
+    pub accept_all_qi: bool
+    pub veto_ui: bool
+    pub advise_count: u32
+    pub unadvise_count: u32
+    pub next_cookie: u32
+    pub last_slot: u64
+    pub last_a1: u64
+    pub last_a2: u64
+    pub call_count: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PostedMsg {
+    pub hwnd: u64 = 0u64
+    pub msg: u32 = 0u32
+    pub wp: u64 = 0u64
+    pub lp: u64 = 0u64
+}
+
+priv struct TestHostData {
+    pub heap_base: u64
+    pub heap_len: u64
+    pub heap_cur: u64
+    pub mock_vtbl: u64
+    pub bstr_allocs: u32
+    pub bstr_frees: u32
+    pub task_allocs: u32
+    pub cur_tid: u32
+    pub cur_pid: u32
+    pub tick: u32
+    pub next_handle: u64
+    pub next_hwnd: u64
+    pub next_gen: u64
+    pub next_atom: u16
+    pub next_msg: u32
+    pub focus_hwnd: u64
+    pub windows: Map<u64, HostWindowInfo>
+    pub alive_threads: Map<u32, bool>
+    pub owned_queues: Set<u32>
+    pub classes: Map<str, HostClassInfo>
+    pub reg_msgs: Map<str, u32>
+    pub events_by_name: Map<str, u64>
+    pub event_signaled: Map<u64, bool>
+    pub auto_signal_idle: bool
+    pub last_event_name: str
+    pub posted: Vec<PostedMsg>
+    pub tsf_aware: Map<u32, u32>
+    pub hkls: Vec<u64>
+    pub has_hkls: bool
+    pub locales: Map<(u32, u32), str>
+    pub destroyed_icons: u32
+    pub gdi_enabled: bool
+    pub gdi_live_dcs: i32
+    pub gdi_live_objs: i32
+    pub cuas_host_ok: bool
+    pub cuas_host_calls: u32
+    pub run_cpl_hr: i32
+    pub globals: Map<u64, (u64, u64)>
+    pub mocks: Map<u64, MockComObj>
+    pub imm_himc: u64
+    pub imm_open: bool
+    pub imm_conv: u32
+    pub imm_sent: u32
+    pub imm_calls: u32
+    pub deny_va: u64
+}
+
+priv fn th_data_new(heap_base: u64, heap_len: u64) -> TestHostData {
+    TestHostData {
+        heap_base
+        heap_len
+        heap_cur: 0u64
+        mock_vtbl: 0u64
+        bstr_allocs: 0u32
+        bstr_frees: 0u32
+        task_allocs: 0u32
+        cur_tid: 100u32
+        cur_pid: 4242u32
+        tick: 1000u32
+        next_handle: 0x100u64
+        next_hwnd: 0x1000u64
+        next_gen: 1u64
+        next_atom: 0xC001u16
+        next_msg: 0xC100u32
+        focus_hwnd: 0u64
+        windows: Map.new()
+        alive_threads: Map.new()
+        owned_queues: Set.new()
+        classes: Map.new()
+        reg_msgs: Map.new()
+        events_by_name: Map.new()
+        event_signaled: Map.new()
+        auto_signal_idle: false
+        last_event_name: ""
+        posted: Vec.new()
+        tsf_aware: Map.new()
+        hkls: Vec.new()
+        has_hkls: false
+        locales: Map.new()
+        destroyed_icons: 0u32
+        gdi_enabled: false
+        gdi_live_dcs: 0i32
+        gdi_live_objs: 0i32
+        cuas_host_ok: false
+        cuas_host_calls: 0u32
+        run_cpl_hr: E_FAIL
+        globals: Map.new()
+        mocks: Map.new()
+        imm_himc: 0x7700u64
+        imm_open: false
+        imm_conv: 0u32
+        imm_sent: 0u32
+        imm_calls: 0u32
+        deny_va: 0u64
+    }
+}
+
+priv fn th_bump(mut d: TestHostData, bytes: u64, align: u64) -> u64 {
+    let eff = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let rem = d.heap_cur % eff
+    let off = if rem == 0u64 { d.heap_cur } else { d.heap_cur + (eff - rem) }
+    if off > d.heap_len || need > d.heap_len - off { return 0u64 }
+    d.heap_cur = off + need
+    d.heap_base + off
+}
+
+priv linear struct TestHostHandle {
+    pub inner: std.sync.Shared<std.sync.Mutex<TestHostData>>
+}
+
+priv fn th_new(heap_base: u64, heap_len: u64) -> TestHostHandle needs { port_guest_mem.GuestMemSys } {
+    let h = TestHostHandle { inner: std.sync.Shared.new_mutex(th_data_new(heap_base, heap_len)) }
+    let vt = th_alloc(h, 8u64 * 8u64)
+    for i in 0u64..8u64 {
+        let _ = guest_wr_u64(vt + i * 8u64, MOCK_CB_BASE + i)
+    }
+    std.sync.Shared.with_mutex(h.inner) { mut d => d.mock_vtbl = vt }
+    h
+}
+
+priv fn th_share(h: TestHostHandle) -> TestHostHandle {
+    TestHostHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn th_drop(move h: TestHostHandle) {
+    let TestHostHandle { inner } = h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn t_vm_alloc(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = align_up64(bytes, eff) ?? eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    (base, len)
+}
+
+priv fn t_vm_free(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base != 0u64 && len != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+    }
+}
+
+priv fn th_alloc(h: TestHostHandle, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = std.sync.Shared.with_mutex(h.inner) { mut d => th_bump(mut d, bytes, 8u64) }
+    if p != 0u64 && bytes > 0u64 { let _ = guest_zero(p, bytes) }
+    p
+}
+
+priv fn t_put_a(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let b: [u8] = text
+    for i in 0u64..b.len() { let _ = guest_wr_u8(va + i, b[i]) }
+    let _ = guest_wr_u8(va + b.len(), 0u8)
+}
+
+priv fn t_put_w(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_utf16_units(text)
+    for i in 0u64..u.len() { let _ = guest_wr_u16(va + i * 2u64, u[i]) }
+    let _ = guest_wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_get_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wide_len(va, 4096u64)
+}
+
+priv fn th_guid(h: TestHostHandle, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = th_alloc(h, 16u64)
+    guest_wr_guid(p, g)
+    p
+}
+
+priv fn th_wstr(h: TestHostHandle, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_utf16_units(text)
+    let p = th_alloc(h, (u.len() + 1u64) * 2u64)
+    t_put_w(p, text)
+    p
+}
+
+priv fn th_astr(h: TestHostHandle, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = th_alloc(h, text.len() + 1u64)
+    t_put_a(p, text)
+    p
+}
+
+priv fn clone_mock(m: MockComObj) -> MockComObj {
+    MockComObj {
+        kind: m.kind, refs: m.refs, item_guid: m.item_guid, item_status: m.item_status
+        sink_iid: m.sink_iid, accept_all_qi: m.accept_all_qi, veto_ui: m.veto_ui
+        advise_count: m.advise_count, unadvise_count: m.unadvise_count
+        next_cookie: m.next_cookie, last_slot: m.last_slot, last_a1: m.last_a1
+        last_a2: m.last_a2, call_count: m.call_count
+    }
+}
+
+priv fn th_make_mock(h: TestHostHandle, obj: MockComObj) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = th_alloc(h, 8u64)
+    let vt = std.sync.Shared.with_mutex(h.inner) { d => d.mock_vtbl }
+    let _ = guest_wr_u64(p, vt)
+    std.sync.Shared.with_mutex(h.inner) { mut d => d.mocks.insert(p, clone_mock(obj)) }
+    p
+}
+
+priv fn th_mock_get(h: TestHostHandle, p: u64) -> MockComObj {
+    std.sync.Shared.with_mutex(h.inner) { d => match d.mocks.get_view(p) {
+        .Some(m) => clone_mock(m)
+        .None => MockComObj {
+            kind: 0u8, refs: 0u32, item_guid: GUID_NULL, item_status: 0u32, sink_iid: GUID_NULL
+            accept_all_qi: false, veto_ui: false, advise_count: 0u32, unadvise_count: 0u32
+            next_cookie: 0u32, last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+        }
+    } }
+}
+
+priv fn th_add_win(h: TestHostHandle, hwnd: u64, tid: u32, gen: u64) {
+    std.sync.Shared.with_mutex(h.inner) { mut d =>
+        d.windows.insert(hwnd, HostWindowInfo { tid, generation: gen, class_atom: 1u16, destroying: false })
+    }
+}
+
+priv fn t_call_exp(
+    mut s: MsctfExtState,
+    dll: str,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(id) = export_id_by_name(dll, name) else { assert false; return 0u64 }
+    let .Some(va) = export_va(id) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_va_with_host(mut s, va, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r.rax
+}
+
+priv fn t_call_slot(
+    mut s: MsctfExtState,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let target = read_raw_vtbl_slot(obj, slot)
+    assert is_vthunk_va(target)
+    let .Some(r) = dispatch_va_with_host(mut s, target, Win64Args.from_regs(obj, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r.rax
+}
+
+priv fn t_call_slot_s(
+    mut s: MsctfExtState,
+    h: TestHostHandle,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let target = read_raw_vtbl_slot(obj, slot)
+    assert is_vthunk_va(target)
+    let rsp = th_alloc(h, 0x20u64 + std.num.max(extra.len(), 1u64) * 8u64)
+    for i in 0u64..extra.len() {
+        let _ = guest_wr_u64(rsp + 0x20u64 + i * 8u64, extra[i])
+    }
+    let .Some(r) = dispatch_va_with_host(mut s, target, Win64Args.from_host_call(obj, a1, a2, a3, rsp)) else {
+        assert false
+        return 0u64
+    }
+    r.rax
+}
+
+priv fn t_hr(v: u64) -> i32 { low_i32(v) }
+priv fn t_u32(v: u64) -> u32 { low_u32(v) }
+
+priv fn th_dispatch_mock(
+    mut d: TestHostData,
+    slot: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(m) = d.mocks.remove(a0) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+    if slot == 0u64 {
+        let _ = guest_wr_u64(a2, 0u64)
+        let .Some(iid) = guest_rd_guid(a1) else { d.mocks.insert(a0, move m); return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+        let ok = iid == IID_IUNKNOWN
+            || m.accept_all_qi
+            || (m.sink_iid != GUID_NULL && iid == m.sink_iid)
+            || (m.kind == MK_ITEM && iid == IID_ITFSOURCE)
+            || (m.kind == MK_EDIT_SESSION && iid == IID_MOCK_EDIT_SESSION)
+        if !ok { d.mocks.insert(a0, move m); return .Some(E_NOINTERFACE.cast_unsigned().to_u64()) }
+        m.refs += 1u32
+        d.mocks.insert(a0, move m)
+        let _ = guest_wr_u64(a2, a0)
+        return .Some(0u64)
+    }
+    if slot == 1u64 {
+        m.refs += 1u32
+        let r = m.refs
+        d.mocks.insert(a0, move m)
+        return .Some(r.to_u64())
+    }
+    if slot == 2u64 {
+        if m.refs > 0u32 { m.refs -= 1u32 }
+        let r = m.refs
+        d.mocks.insert(a0, move m)
+        return .Some(r.to_u64())
+    }
+    m.last_slot = slot
+    m.last_a1 = a1
+    m.last_a2 = a2
+    m.call_count += 1u32
+    if m.kind == MK_ITEM && slot == 3u64 && a2 == 0u64 && a3 == 0u64 {
+        // ITfLangBarItem::GetInfo(pInfo)
+        let _ = guest_zero(a1, 104u64)
+        guest_wr_guid(a1 + 16u64, m.item_guid)
+        d.mocks.insert(a0, move m)
+        return .Some(0u64)
+    }
+    if m.kind == MK_ITEM && slot == 3u64 && a3 != 0u64 {
+        // ITfSource::AdviseSink(riid, punk, pdwCookie)
+        m.advise_count += 1u32
+        m.next_cookie += 1u32
+        let ck = m.next_cookie
+        d.mocks.insert(a0, move m)
+        let _ = guest_wr_u32(a3, ck)
+        return .Some(0u64)
+    }
+    if m.kind == MK_ITEM && slot == 4u64 {
+        // GetStatus(pdw) if a1 >= 0x10000 else ITfSource::UnadviseSink(cookie)
+        if a1 >= 0x10000u64 {
+            let _ = guest_wr_u32(a1, m.item_status)
+        } else {
+            m.unadvise_count += 1u32
+        }
+        d.mocks.insert(a0, move m)
+        return .Some(0u64)
+    }
+    if m.kind == MK_NO_SOURCE_ITEM && slot == 3u64 {
+        let _ = guest_zero(a1, 104u64)
+        guest_wr_guid(a1 + 16u64, m.item_guid)
+        d.mocks.insert(a0, move m)
+        return .Some(0u64)
+    }
+    if m.kind == MK_NO_SOURCE_ITEM && slot == 4u64 {
+        let _ = guest_wr_u32(a1, m.item_status)
+        d.mocks.insert(a0, move m)
+        return .Some(0u64)
+    }
+    if m.kind == MK_SINK && slot == 3u64 && m.veto_ui && a2 != 0u64 {
+        let _ = guest_wr_i32(a2, FALSE_BOOL)
+    }
+    d.mocks.insert(a0, move m)
+    .Some(0u64)
+}
+
+priv layer TestHost(move h: TestHostHandle): MsctfExtHost needs { port_guest_mem.GuestMemSys } {
+    defer th_drop(move h)
+
+    fn check_guest_range(addr: u64, _len: u64, _write: bool) -> Option<bool> {
+        let deny = std.sync.Shared.with_mutex(h.inner) { d => d.deny_va }
+        if deny != 0u64 && addr == deny { .Some(false) } else { .Some(true) }
+    }
+    fn is_valid_callback(target: u64) -> bool {
+        target >= MOCK_CB_BASE && target < MOCK_CB_END
+    }
+    fn call_guest(target: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        if target < MOCK_CB_BASE || target >= MOCK_CB_END { return .None }
+        let slot = target - MOCK_CB_BASE
+        std.sync.Shared.with_mutex(h.inner) { mut d => th_dispatch_mock(mut d, slot, a0, a1, a2, a3) }
+    }
+
+    fn task_mem_alloc(bytes: u64) -> u64 {
+        let p = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.task_allocs += 1u32
+            th_bump(mut d, bytes, 8u64)
+        }
+        if p != 0u64 && bytes > 0u64 { let _ = guest_zero(p, bytes) }
+        p
+    }
+    fn task_mem_free(_ptr: u64) {}
+    fn bstr_alloc_len(src_va: u64, cch: u32) -> u64 {
+        let nbytes = cch.to_u64() * 2u64
+        let raw = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.bstr_allocs += 1u32
+            th_bump(mut d, 4u64 + nbytes + 2u64, 8u64)
+        }
+        if raw == 0u64 { return 0u64 }
+        let _ = guest_wr_u32(raw, low_u32(nbytes))
+        for i in 0u64..cch.to_u64() {
+            let u = if src_va == 0u64 { 0u16 } else { guest_rd_u16(src_va + i * 2u64) ?? 0u16 }
+            let _ = guest_wr_u16(raw + 4u64 + i * 2u64, u)
+        }
+        let _ = guest_wr_u16(raw + 4u64 + nbytes, 0u16)
+        raw + 4u64
+    }
+    fn bstr_free(_bstr_va: u64) {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.bstr_frees += 1u32 }
+    }
+    fn bstr_len(bstr_va: u64) -> u32 {
+        if bstr_va < 4u64 { 0u32 } else { (guest_rd_u32(bstr_va - 4u64) ?? 0u32) / 2u32 }
+    }
+
+    fn current_tid() -> u32 { std.sync.Shared.with_mutex(h.inner) { d => d.cur_tid } }
+    fn current_pid() -> u32 { std.sync.Shared.with_mutex(h.inner) { d => d.cur_pid } }
+    fn get_tick_count() -> u32 { std.sync.Shared.with_mutex(h.inner) { d => d.tick } }
+    fn is_thread_alive(tid: u32) -> Option<bool> {
+        std.sync.Shared.with_mutex(h.inner) { d => d.alive_threads.lookup(tid) }
+    }
+    fn queue_has_owner(tid: u32) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { d => d.owned_queues.contains(tid) }
+    }
+    fn create_mutex_w(_name: str) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.next_handle += 1u64; d.next_handle }
+    }
+    fn create_event_a(_mr: bool, init: bool, name: str) -> HostCreateEventResult {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.last_event_name = name.clone()
+            if d.events_by_name.lookup(name) is .Some(ex) {
+                return HostCreateEventResult { handle: ex, already_exists: true, invalid_handle: false }
+            }
+            d.next_handle += 1u64
+            let ev = d.next_handle
+            d.events_by_name.insert(name.clone(), ev)
+            d.event_signaled.insert(ev, init)
+            HostCreateEventResult { handle: ev, already_exists: false, invalid_handle: false }
+        }
+    }
+    fn open_event_a(_acc: u32, name: str) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { d => d.events_by_name.lookup(name) ?? 0u64 }
+    }
+    fn set_event(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.event_signaled.insert(handle, true); true }
+    }
+    fn wait_for_single_object(handle: u64, _to: u32) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            if d.event_signaled.lookup(handle) == .Some(true) { WAIT_OBJECT_0 } else { WAIT_TIMEOUT }
+        }
+    }
+    fn close_handle(_handle: u64) -> bool { true }
+    fn get_module_handle_a(_name: str) -> u64 { 0x1000_0000u64 }
+    fn global_size(hmem: u64) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { d => match d.globals.lookup(hmem) { .Some(p) => p.1, .None => 0u64 } }
+    }
+    fn global_lock(hmem: u64) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { d => match d.globals.lookup(hmem) { .Some(p) => p.0, .None => 0u64 } }
+    }
+    fn global_unlock(_hmem: u64) -> bool { true }
+
+    fn window_info(hwnd: u64) -> Option<HostWindowInfo> {
+        std.sync.Shared.with_mutex(h.inner) { d => d.windows.lookup(hwnd) }
+    }
+    fn get_focus() -> u64 { std.sync.Shared.with_mutex(h.inner) { d => d.focus_hwnd } }
+    fn get_keyboard_layout_list() -> Option<Vec<u64>> {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            if !d.has_hkls { return .None }
+            let out: Vec<u64> = Vec.with_capacity(d.hkls.len())
+            for i in 0u64..d.hkls.len() { out.push(d.hkls[i]) }
+            .Some(move out)
+        }
+    }
+    fn register_window_message_a(name: str) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.reg_msgs.lookup(name) is .Some(m) { return m }
+            d.next_msg += 1u32
+            let m = d.next_msg
+            d.reg_msgs.insert(name.clone(), m)
+            m
+        }
+    }
+    fn find_class_info(name: str) -> Option<HostClassInfo> {
+        std.sync.Shared.with_mutex(h.inner) { d => d.classes.lookup(name) }
+    }
+    fn register_marshal_class(name: str, _style: u32, wndproc: u64, _inst: u64) -> u16 {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.classes.lookup(name) is .Some(ci) { return ci.atom }
+            d.next_atom += 1u16
+            let atom = d.next_atom
+            d.classes.insert(name.clone(), HostClassInfo { atom, wndproc })
+            atom
+        }
+    }
+    fn create_message_window_a(cls: str, _title: str, _style: u32, _inst: u64) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let atom = match d.classes.lookup(cls) { .Some(ci) => ci.atom, .None => 0u16 }
+            if atom == 0u16 { return 0u64 }
+            d.next_hwnd += 4u64
+            d.next_gen += 1u64
+            let hw = d.next_hwnd
+            let gen = d.next_gen
+            let tid = d.cur_tid
+            d.windows.insert(hw, HostWindowInfo { tid, generation: gen, class_atom: atom, destroying: false })
+            hw
+        }
+    }
+    fn destroy_window(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.windows.remove(hwnd).is_some() }
+    }
+    fn post_message_a(hwnd: u64, msg: u32, wp: u64, lp: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.posted.push(PostedMsg { hwnd, msg, wp, lp })
+            if d.auto_signal_idle {
+                let nm = d.last_event_name.clone()
+                if d.events_by_name.lookup(nm) is .Some(ev) { d.event_signaled.insert(ev, true) }
+            }
+            true
+        }
+    }
+    fn def_window_proc_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn schedule_foreign_marshal_drain(_tid: u32) -> bool { true }
+    fn make_thread_tsf_event_aware(bits: u32) {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let cur = d.tsf_aware.lookup(d.cur_tid) ?? 0u32
+            d.tsf_aware.insert(d.cur_tid, cur | bits)
+        }
+    }
+    fn remove_thread_tsf_event_awareness_for(tid: u32, bits: u32) {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let cur = d.tsf_aware.lookup(tid) ?? 0u32
+            d.tsf_aware.insert(tid, cur & ~bits)
+        }
+    }
+
+    fn get_locale_info_w(lcid: u32, lctype: u32) -> Option<Vec<u16>> {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            if d.locales.get_cloned((lcid, lctype)) is .Some(txt) {
+                .Some(str_to_utf16_units(txt))
+            } else { .None }
+        }
+    }
+    fn encode_ansi(units: [u16]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() { out.push(if units[i] <= 0xFFu16 { units[i].to_u8() } else { 63u8 }) }
+        .Some(move out)
+    }
+    fn decode_ansi(bytes: [u8]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        .Some(move out)
+    }
+    fn create_icon_32bpp(_w: i32, _h: i32, _and: [u8], _xor: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.next_handle += 1u64; d.next_handle }
+    }
+    fn copy_icon(hicon: u64) -> u64 { if hicon == 0u64 { 0u64 } else { hicon + 0x10000u64 } }
+    fn destroy_icon(hicon: u64) -> bool {
+        if hicon == 0u64 { return false }
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.destroyed_icons += 1u32; true }
+    }
+    fn get_system_metrics(_idx: i32) -> i32 { 16i32 }
+    fn get_icon_title_logfont_a() -> Option<[u8; 60]> {
+        std.sync.Shared.with_mutex(h.inner) { d =>
+            if !d.gdi_enabled { .None } else { .Some([0u8; 60]) }
+        }
+    }
+    fn get_sys_color(_idx: i32) -> u32 { 0x00FF_FFFFu32 }
+    fn get_dc(_hwnd: u64) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_dcs += 1i32; 0x2001u64 }
+    }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_dcs -= 1i32; 1i32 }
+    }
+    fn create_compatible_dc(_hdc: u64) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_dcs += 1i32; 0x2002u64 }
+    }
+    fn delete_dc(_hdc: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_dcs -= 1i32; true }
+    }
+    fn create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_objs += 1i32; 0x3001u64 }
+    }
+    fn create_mono_bitmap(_cx: i32, _cy: i32) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_objs += 1i32; 0x3002u64 }
+    }
+    fn create_font_indirect_a(_lf: [u8; 60]) -> u64 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_objs += 1i32; 0x3003u64 }
+    }
+    fn get_text_metrics_total_height_a(_hdc: u64) -> Option<i32> { .Some(20i32) }
+    fn select_object(_hdc: u64, _obj: u64) -> u64 { 0x3000u64 }
+    fn delete_object(_obj: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.gdi_live_objs -= 1i32; true }
+    }
+    fn set_bk_color(_hdc: u64, c: u32) -> u32 { c }
+    fn set_text_color(_hdc: u64, c: u32) -> u32 { c }
+    fn fill_opaque_rect(_hdc: u64, _cx: i32, _cy: i32) -> bool { true }
+    fn draw_centered_text_a(_hdc: u64, _t: [u8], _cx: i32, _cy: i32, _f: u32) -> i32 { 1i32 }
+    fn pat_blt_black(_hdc: u64, _cx: i32, _cy: i32) -> bool { true }
+    fn create_icon_indirect(_m: u64, _c: u64) -> u64 { 0x9999u64 }
+
+    fn run_input_cpl() -> i32 { std.sync.Shared.with_mutex(h.inner) { d => d.run_cpl_hr } }
+    fn ctf_imm_enable_protected_code() -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.cuas_host_calls += 1u32; d.cuas_host_ok }
+    }
+
+    fn imm_associate_context(_hw: u64, hi: u64) -> u64 { hi }
+    fn imm_associate_context_ex(_hw: u64, _hi: u64, _f: u32) -> bool { true }
+    fn imm_create_context() -> u64 { std.sync.Shared.with_mutex(h.inner) { mut d => d.imm_calls += 1u32; d.imm_himc } }
+    fn imm_destroy_context(_hi: u64) -> bool { true }
+    fn imm_disable_ime(_tid: u32) -> bool { true }
+    fn imm_get_candidate_list_a(_hi: u64, _i: u32, _b: u64, _l: u32) -> u32 { 0u32 }
+    fn imm_get_candidate_list_w(_hi: u64, _i: u32, _b: u64, _l: u32) -> u32 { 0u32 }
+    fn imm_get_candidate_list_count_a(_hi: u64, _o: u64) -> u32 { 0u32 }
+    fn imm_get_candidate_list_count_w(_hi: u64, _o: u64) -> u32 { 0u32 }
+    fn imm_get_candidate_window(_hi: u64, _i: u32, _b: u64) -> bool { false }
+    fn imm_get_composition_string_a(_hi: u64, _i: u32, _b: u64, _l: u32) -> i32 { 0i32 }
+    fn imm_get_composition_string_w(_hi: u64, _i: u32, _b: u64, _l: u32) -> i32 { 0i32 }
+    fn imm_get_composition_window(_hi: u64, _b: u64) -> bool { false }
+    fn imm_get_context(_hw: u64) -> u64 { std.sync.Shared.with_mutex(h.inner) { d => d.imm_himc } }
+    fn imm_get_conversion_status(_hi: u64, cv: u64, sv: u64) -> bool {
+        let pair = std.sync.Shared.with_mutex(h.inner) { d => (d.imm_conv, d.imm_sent) }
+        if cv != 0u64 { let _ = guest_wr_u32(cv, pair.0) }
+        if sv != 0u64 { let _ = guest_wr_u32(sv, pair.1) }
+        true
+    }
+    fn imm_get_default_ime_wnd(_hw: u64) -> u64 { 0x5500u64 }
+    fn imm_get_description_a(_hkl: u64, _b: u64, _l: u32) -> u32 { 0u32 }
+    fn imm_get_description_w(_hkl: u64, _b: u64, _l: u32) -> u32 { 0u32 }
+    fn imm_get_ime_file_name_a(_hkl: u64, _b: u64, _l: u32) -> u32 { 0u32 }
+    fn imm_get_ime_file_name_w(_hkl: u64, _b: u64, _l: u32) -> u32 { 0u32 }
+    fn imm_get_open_status(_hi: u64) -> bool { std.sync.Shared.with_mutex(h.inner) { d => d.imm_open } }
+    fn imm_get_property(_hkl: u64, _i: u32) -> u32 { 0u32 }
+    fn imm_get_virtual_key(_hw: u64) -> u32 { 0x41u32 }
+    fn imm_is_ime(hkl: u64) -> bool { low_u16(hkl) == 0x0411u16 }
+    fn imm_notify_ime(_hi: u64, _a: u32, _i: u32, _v: u32) -> bool { true }
+    fn imm_release_context(_hw: u64, _hi: u64) -> bool { true }
+    fn imm_set_candidate_window(_hi: u64, _b: u64) -> bool { true }
+    fn imm_set_composition_font_a(_hi: u64, _b: u64) -> bool { true }
+    fn imm_set_composition_font_w(_hi: u64, _b: u64) -> bool { true }
+    fn imm_set_composition_string_a(_hi: u64, _i: u32, _c: u64, _cl: u32, _r: u64, _rl: u32) -> bool { true }
+    fn imm_set_composition_string_w(_hi: u64, _i: u32, _c: u64, _cl: u32, _r: u64, _rl: u32) -> bool { true }
+    fn imm_set_composition_window(_hi: u64, _b: u64) -> bool { true }
+    fn imm_set_conversion_status(_hi: u64, c: u32, sv: u32) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.imm_conv = c; d.imm_sent = sv; true }
+    }
+    fn imm_set_open_status(_hi: u64, o: bool) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.imm_open = o; true }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests 1..4: registration, lifecycle, small DLLs, tiptsf, msimtf
+// ---------------------------------------------------------------------------
+
+test "msctf_ext registration contract ordinals and band bounds" {
+    assert DISPATCH_BASE == 0xFFFF_4000_8700_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 75u64
+    assert DISPATCH_END == 0xFFFF_4000_8700_04B0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 7u64
+    assert VTHUNK_BASE == 0xFFFF_4000_8710_0000u64
+    assert VTHUNK_COUNT == 277u64
+    assert VTHUNK_END == 0xFFFF_4000_8710_1150u64
+    assert MARSHAL_WNDPROC_VA == 0xFFFF_4000_8720_0000u64
+    assert BAND_LIMIT == 0xFFFF_4000_8800_0000u64
+    assert DISPATCH_END < VTHUNK_BASE && VTHUNK_END < MARSHAL_WNDPROC_VA && MARSHAL_WNDPROC_VA < BAND_LIMIT
+    assert data_exports().is_empty()
+    assert SLICE_DLL_NAMES.len() == 6u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 6u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FF00u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Existing direct concrete .FnPtr / .DataPtr preserved; .WineStub / .Forward upgraded.
+    let sentinel_fn = 0x0000_0000_1234_5678u64
+    let sentinel_data = 0x0000_0000_8765_4321u64
+    reg.register_export("msctf.dll", .Name("TF_InitSystem"), .FnPtr(sentinel_fn))
+    reg.register_export("tiptsf.dll", .Name("AdviseHook"), .DataPtr(sentinel_data))
+    reg.register_export("msctfp.dll", .Name("GetProxyDllInfo"), .WineStub { module: "msctfp.dll", key: .Name("GetProxyDllInfo"), syscall: false })
+    reg.register_export("msimtf.dll", .Name("DllCanUnloadNow"), .Forward { dll: "other.dll", key: .Name("X") })
+
+    let wrote = register_exports(mut reg)
+    assert wrote == 73u64
+    assert register_exports(mut reg) == 0u64
+
+    let r_fn = (try reg.resolve_detailed("msctf.dll", .Name("TF_InitSystem"))).ok()
+    assert r_fn is .Some(rf) && rf.target == .FnPtr(sentinel_fn)
+    let r_data = (try reg.resolve_detailed("tiptsf.dll", .Name("AdviseHook"))).ok()
+    assert r_data is .Some(rd) && rd.target == .DataPtr(sentinel_data)
+    let r_up1 = (try reg.resolve_detailed("msctfp.dll", .Name("GetProxyDllInfo"))).ok()
+    assert r_up1 is .Some(ru1) && ru1.target == .FnPtr(DISPATCH_BASE + 39u64 * 16u64)
+    let r_up2 = (try reg.resolve_detailed("msimtf.dll", .Name("DllCanUnloadNow"))).ok()
+    assert r_up2 is .Some(ru2) && ru2.target == .FnPtr(DISPATCH_BASE + 40u64 * 16u64)
+
+    // Fresh registry gets all 75 exports + 7 fixed winnls32 ordinals = 82 keys.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg2) == 75u64
+    let ords = ordinal_exports()
+    assert ords.len() == 7u64
+    for i in 0u64..ords.len() {
+        let o = ords[i]
+        assert !o.ordinal_only
+        assert o.dll == "winnls32.dll"
+        assert export_id_by_ordinal("WINNLS32.DLL", o.ordinal) == .Some(o.slot_id)
+        let ro = (try reg2.resolve_detailed("winnls32.dll", .Ordinal(o.ordinal))).ok()
+        let rn = (try reg2.resolve_detailed("winnls32.dll", .Name(o.name.clone()))).ok()
+        assert ro is .Some(a) && rn is .Some(b) && a.target == b.target
+    }
+    assert export_id_by_ordinal("msctf.dll", 1u16).is_none()
+    assert export_id_by_ordinal("winnls32.dll", 0u16).is_none()
+    assert export_id_by_ordinal("winnls32.dll", 99u16).is_none()
+    assert export_id_by_name("MSCTF.DLL", "SetInputScope") == .Some(0u32)
+    assert export_name_by_id(0u32) == .Some("SetInputScope")
+    assert export_dll_by_id(74u32) == .Some("winnls32.dll")
+    assert export_name_by_id(75u32).is_none()
+    assert export_token(0u32) == .Some(DISPATCH_BASE)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_vthunk_va(VTHUNK_BASE)
+    assert !is_vthunk_va(VTHUNK_END)
+    assert is_marshal_wndproc_va(MARSHAL_WNDPROC_VA)
+    assert is_any_token(MARSHAL_WNDPROC_VA)
+}
+
+test "msctf_ext lifecycle idempotent destroy and unavailable host sweep" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert !st.is_destroyed()
+        assert st.arena_mapped_bytes() == 0u64
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(va) = export_va(low_u32(i)) else { assert false; break }
+            let r = dispatch_va(mut st, va, Win64Args.default())
+            assert r.is_some()
+        }
+        assert dispatch_va(mut st, 0u64, Win64Args.default()).is_none()
+        assert t_hr((dispatch_va(mut st, DISPATCH_BASE + 26u64 * 16u64, Win64Args.default()) ?? DispatchResult.default()).rax) == E_FAIL
+        assert (dispatch_va(mut st, DISPATCH_BASE + 6u64 * 16u64, Win64Args.default()) ?? DispatchResult.default()).rax == 0u64
+        assert t_u32((dispatch_va(mut st, DISPATCH_BASE + 4u64 * 16u64, Win64Args.default()) ?? DispatchResult.default()).rax) == WAIT_FAILED
+        assert t_hr((dispatch_va(mut st, DISPATCH_BASE + 3u64 * 16u64, Win64Args.default()) ?? DispatchResult.default()).rax) == E_INVALIDARG
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.arena_mapped_bytes() == 0u64
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+
+        // Verify destroy_with_host releases external sinks and cached icons.
+        let (heap, hlen) = t_vm_alloc(65536u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        std.sync.Shared.with_mutex(mh.inner) { mut d =>
+            d.has_hkls = true
+            d.hkls.push(HKL_EN_US)
+        }
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s2 = new()
+            let sink = th_make_mock(mh, MockComObj {
+                kind: MK_SINK, refs: 1u32, item_guid: GUID_NULL, item_status: 0u32
+                sink_iid: IID_ITEXTINPUTPANELEVENTSINK, accept_all_qi: true, veto_ui: false
+                advise_count: 0u32, unadvise_count: 0u32, next_cookie: 0u32
+                last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+            })
+            let out = th_alloc(mh, 8u64)
+            assert t_hr(t_call_exp(mut s2, "msctf.dll", "TF_CreateLangBarMgr", out, 0u64, 0u64, 0u64)) == S_OK
+            let lbm = guest_rd_u64(out) ?? 0u64
+            let ck = th_alloc(mh, 4u64)
+            assert t_hr(t_call_slot_s(mut s2, mh, lbm, 3u64, sink, 0u64, 0u64, [ck])) == S_OK
+            assert th_mock_get(mh, sink).refs == 2u32
+            assert t_hr(t_call_exp(mut s2, "msctf.dll", "TF_InitMlngInfo", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            let _ = t_call_exp(mut s2, "msctf.dll", "TF_GetMlngIconIndex", 0u64, 0u64, 0u64, 0u64)
+            s2.destroy_with_host()
+            assert th_mock_get(mh, sink).refs == 1u32
+            assert std.sync.Shared.with_mutex(mh.inner) { d => d.destroyed_icons } >= 1u32
+            s2.destroy_with_host()
+            assert msctf_create_instance(mut s2, th_guid(mh, CLSID_TF_THREADMGR), th_guid(mh, IID_IUNKNOWN), 0u64, out).is_none()
+        }
+    }
+}
+
+test "msctf_ext msctfmonitor msctfp and winnls32 behavior" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (heap, hlen) = t_vm_alloc(65536u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s = new()
+            defer s.destroy_with_host()
+            let out = th_alloc(mh, 24u64)
+            let g_ps = th_guid(mh, CLSID_PS_FACTORY_BUFFER)
+            let g_ipsf = th_guid(mh, IID_IPSFACTORYBUFFER)
+            let g_cf = th_guid(mh, IID_ICLASSFACTORY)
+            let g_unk = th_guid(mh, IID_IUNKNOWN)
+
+            // msctfmonitor
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "InitLocalMsCtfMonitor", 7u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "UnInitLocalMsCtfMonitor", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "UninitLocalMsCtfMonitor", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_exp(mut s, "msctfmonitor.dll", "DoMsCtfMonitor", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_exp(mut s, "msctfmonitor.dll", "DoMsCtfMonitor", 3u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "DllGetClassObject", g_ps, g_cf, 0u64, 0u64)) == E_POINTER
+            assert t_hr(t_call_exp(mut s, "msctfmonitor.dll", "DllGetClassObject", g_ps, g_cf, out, 0u64)) == CLASS_E_CLASSNOTAVAILABLE
+
+            // msctfp (unaligned GetProxyDllInfo + IClassFactory + IPSFactoryBuffer)
+            let ua_list = out + 1u64
+            let ua_clsid = out + 9u64
+            let _ = t_call_exp(mut s, "msctfp.dll", "GetProxyDllInfo", ua_list, ua_clsid, 0u64, 0u64)
+            let list_ptr = guest_rd_u64(ua_list) ?? 0u64
+            let clsid_ptr = guest_rd_u64(ua_clsid) ?? 0u64
+            assert list_ptr != 0u64 && (guest_rd_u64(list_ptr) ?? 1u64) == 0u64
+            assert guest_rd_guid(clsid_ptr) == .Some(CLSID_PS_FACTORY_BUFFER)
+            assert t_hr(t_call_exp(mut s, "msctfp.dll", "DllGetClassObject", g_ps, g_cf, out, 0u64)) == S_OK
+            let cf = guest_rd_u64(out) ?? 0u64
+            assert t_hr(t_call_exp(mut s, "msctfp.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            let ps_out = th_alloc(mh, 8u64)
+            assert t_hr(t_call_slot(mut s, cf, 3u64, 1u64, g_ipsf, ps_out)) == CLASS_E_NOAGGREGATION
+            assert t_hr(t_call_slot(mut s, cf, 3u64, 0u64, g_ipsf, ps_out)) == S_OK
+            let ps = guest_rd_u64(ps_out) ?? 0u64
+            let p1 = th_alloc(mh, 8u64)
+            let p2 = th_alloc(mh, 8u64)
+            let _ = guest_wr_u64(p1, 0x99u64)
+            let _ = guest_wr_u64(p2, 0x88u64)
+            assert t_hr(t_call_slot_s(mut s, mh, ps, 3u64, 0u64, g_unk, p1, [p2])) == E_NOTIMPL
+            assert (guest_rd_u64(p1) ?? 1u64) == 0u64 && (guest_rd_u64(p2) ?? 1u64) == 0u64
+            let _ = guest_wr_u64(p1, 0x77u64)
+            assert t_hr(t_call_slot(mut s, ps, 4u64, g_unk, 0u64, p1)) == E_NOTIMPL
+            assert (guest_rd_u64(p1) ?? 1u64) == 0u64
+            assert t_hr(t_call_slot(mut s, cf, 4u64, 1u64, 0u64, 0u64)) == S_OK
+            assert t_u32(t_call_slot(mut s, ps, 2u64, 0u64, 0u64, 0u64)) == 0u32
+            assert t_hr(t_call_exp(mut s, "msctfp.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            assert t_hr(t_call_slot(mut s, cf, 4u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_u32(t_call_slot(mut s, cf, 2u64, 0u64, 0u64, 0u64)) == 0u32
+            assert t_hr(t_call_exp(mut s, "msctfp.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+
+            // winnls32 (enable/status, unaligned IMEPROA/W, ordinal dispatch, SendIMEMessageEx)
+            assert t_call_exp(mut s, "winnls32.dll", "WINNLSGetEnableStatus", 0x10u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_exp(mut s, "winnls32.dll", "WINNLSEnableIME", 0u64, 1u64, 0u64, 0u64) == 0u64
+            assert t_call_exp(mut s, "winnls32.dll", "WINNLS32GetEnableStatus", 0x10u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_exp(mut s, "winnls32.dll", "WINNLS32EnableIME", 0x10u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_exp(mut s, "winnls32.dll", "WINNLSGetIMEHotkey", 0x10u64, 0u64, 0u64, 0u64) == 0u64
+
+            let pro_a = th_alloc(mh, 200u64) + 1u64
+            assert t_call_exp(mut s, "winnls32.dll", "IMPGetIMEA", 0u64, pro_a, 0u64, 0u64) == 0u64
+            let _ = guest_wr_u32(pro_a + 20u64, 0x0003_000Au32)
+            t_put_a(pro_a + 24u64, "Test Desc")
+            t_put_a(pro_a + 74u64, "TESTIME.IME")
+            t_put_a(pro_a + 154u64, "opt=1")
+            let .Some(ord_set) = export_id_by_ordinal("winnls32.dll", 23u16) else { assert false; return }
+            assert (dispatch_by_id_with_host(mut s, ord_set, Win64Args.from_regs(0x20u64, pro_a, 0u64, 0u64, 0u64)) ?? DispatchResult.default()).rax == 1u64
+            let pro_w = th_alloc(mh, 360u64) + 1u64
+            assert t_call_exp(mut s, "winnls32.dll", "IMPGetIMEW", 0u64, pro_w, 0u64, 0u64) == 1u64
+            assert (guest_rd_u64(pro_w) ?? 0u64) == 0x20u64
+            assert t_get_w(pro_w + 124u64) == "TESTIME.IME"
+            t_put_w(pro_w + 124u64, "testime.ime")
+            assert t_call_exp(mut s, "winnls32.dll", "IMPQueryIMEW", pro_w, 0u64, 0u64, 0u64) == 1u64
+            t_put_w(pro_w + 124u64, "other.ime")
+            assert t_call_exp(mut s, "winnls32.dll", "IMPQueryIMEW", pro_w, 0u64, 0u64, 0u64) == 0u64
+            assert winnls_get_profile(s).is_some()
+            assert winnls_query_profile(s, "TESTIME.IME").is_some()
+            winnls_set_profile(mut s, .None)
+            assert winnls_get_profile(s).is_none()
+
+            let imes = th_alloc(mh, 64u64)
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.globals.insert(0xBEEFu64, (imes, 56u64)) }
+            let _ = guest_wr_u32(imes, 0x07u32) // IME_GETVERSION
+            assert t_call_exp(mut s, "winnls32.dll", "SendIMEMessageExA", 0x10u64, 0xBEEFu64, 0u64, 0u64) == 1u64
+            assert (guest_rd_u64(imes + 8u64) ?? 0u64) == 0x0003_000Au64
+            let _ = guest_wr_u32(imes, 0x10u32) // IME_SETCONVERSIONMODE
+            let _ = guest_wr_u64(imes + 8u64, 0x42u64)
+            let _ = t_call_exp(mut s, "winnls32.dll", "IME32SendIMEMessageEx", 0x10u64, 0xBEEFu64, 0u64, 0u64)
+            let _ = guest_wr_u32(imes, 0x11u32) // IME_GETCONVERSIONMODE
+            assert t_call_exp(mut s, "winnls32.dll", "SendIMEMessageExW", 0x10u64, 0xBEEFu64, 0u64, 0u64) == 0x42u64
+            assert t_call_exp(mut s, "winnls32.dll", "SendIMEMessageExA", 0x10u64, 0u64, 0u64, 0u64) == 0u64
+        }
+    }
+}
+
+test "msctf_ext tiptsf panel and msimtf active imm" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (heap, hlen) = t_vm_alloc(65536u64)
+        defer t_vm_free(heap, hlen)
+        let mh = th_new(heap, hlen)
+        defer th_drop(move mh)
+        let mref = th_share(mh)
+        provide { TestHost(move mref) } {
+            let s = new()
+            defer s.destroy_with_host()
+            let out = th_alloc(mh, 8u64)
+            let g_cf = th_guid(mh, IID_ICLASSFACTORY)
+            let g_unk = th_guid(mh, IID_IUNKNOWN)
+
+            // tiptsf
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "StartCaretTracking", 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "StartCaretTracking", 0x55u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "EndCaretTracking", 0x55u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "AdviseHook", 0u64, 0u64, 0u64, 0u64)) == E_NOTIMPL
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "UnadviseHook", 0u64, 0u64, 0u64, 0u64)) == E_NOTIMPL
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "ProcessCaretEvents", 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_exp(mut s, "tiptsf.dll", "RestrictedModeMsgWndProc", 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "DllGetClassObject", th_guid(mh, CLSID_TEXT_INPUT_PANEL), g_cf, out, 0u64)) == S_OK
+            let tcf = guest_rd_u64(out) ?? 0u64
+            let tip_out = th_alloc(mh, 8u64)
+            assert t_hr(t_call_slot(mut s, tcf, 3u64, 0u64, th_guid(mh, IID_ITEXTINPUTPANEL), tip_out)) == S_OK
+            let tip = guest_rd_u64(tip_out) ?? 0u64
+            assert t_u32(t_call_slot(mut s, tcf, 2u64, 0u64, 0u64, 0u64)) == 0u32
+            assert t_hr(t_call_slot(mut s, tip, 4u64, 0x123u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, tip, 3u64, out, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u64(out) ?? 0u64) == 0x123u64
+            assert t_hr(t_call_slot(mut s, tip, 7u64, 99u64, 0u64, 0u64)) == E_INVALIDARG
+            assert t_hr(t_call_slot(mut s, tip, 7u64, 2u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, tip, 24u64, 10u64, 20u64, 0u64)) == S_OK
+            let rc = th_alloc(mh, 16u64)
+            assert t_hr(t_call_slot(mut s, tip, 19u64, rc, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u32(rc) ?? 0u32) == 10u32 && (guest_rd_u32(rc + 4u64) ?? 0u32) == 20u32
+            let sink = th_make_mock(mh, MockComObj {
+                kind: MK_SINK, refs: 1u32, item_guid: GUID_NULL, item_status: 0u32
+                sink_iid: IID_ITEXTINPUTPANELEVENTSINK, accept_all_qi: true, veto_ui: false
+                advise_count: 0u32, unadvise_count: 0u32, next_cookie: 0u32
+                last_slot: 0u64, last_a1: 0u64, last_a2: 0u64, call_count: 0u32
+            })
+            assert t_hr(t_call_slot(mut s, tip, 26u64, sink, 1u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, tip, 26u64, sink, 3u64, 0u64)) == S_OK
+            assert th_mock_get(mh, sink).refs == 2u32
+            assert t_hr(t_call_slot(mut s, tip, 27u64, sink, 0u64, 0u64)) == S_OK
+            assert th_mock_get(mh, sink).refs == 1u32
+            assert t_u32(t_call_slot(mut s, tip, 2u64, 0u64, 0u64, 0u64)) == 0u32
+            assert t_hr(t_call_exp(mut s, "tiptsf.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+
+            // msimtf (canonical IUnknown across IActiveIMMApp + MessagePumpOwner)
+            let flag_va = th_alloc(mh, 4u64)
+            let _ = guest_wr_u32(flag_va, 1u32)
+            assert t_call_exp(mut s, "msimtf.dll", "MsimtfIsGuidMapEnable", 0u64, flag_va, 0u64, 0u64) == 0u64
+            assert (guest_rd_u32(flag_va) ?? 1u32) == 0u32
+            assert t_call_exp(mut s, "msimtf.dll", "MsimtfIsWindowFiltered", 0x10u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_hr(t_call_exp(mut s, "msimtf.dll", "DllGetClassObject", th_guid(mh, CLSID_CACTIVE_IMM_APP_EX), g_cf, out, 0u64)) == S_OK
+            let acf = guest_rd_u64(out) ?? 0u64
+            let app_out = th_alloc(mh, 8u64)
+            assert t_hr(t_call_slot(mut s, acf, 3u64, 0u64, th_guid(mh, IID_IACTIVEIMMAPP), app_out)) == S_OK
+            let app = guest_rd_u64(app_out) ?? 0u64
+            assert t_u32(t_call_slot(mut s, acf, 2u64, 0u64, 0u64, 0u64)) == 0u32
+            assert t_hr(t_call_slot(mut s, app, 0u64, 0u64, out, 0u64)) == E_POINTER
+            assert t_hr(t_call_slot(mut s, app, 0u64, th_guid(mh, IID_IACTIVEIMMMESSAGEPUMPOWNER), out, 0u64)) == S_OK
+            let pump = guest_rd_u64(out) ?? 0u64
+            assert pump == app + 8u64
+            assert t_hr(t_call_slot(mut s, pump, 0u64, g_unk, out, 0u64)) == S_OK
+            assert (guest_rd_u64(out) ?? 0u64) == app
+            assert t_u32(t_call_slot(mut s, app, 2u64, 0u64, 0u64, 0u64)) == 2u32
+            // Pump Start/Pause/Resume/End
+            assert t_hr(t_call_slot(mut s, pump, 3u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, pump, 6u64, flag_va, 0u64, 0u64)) == S_OK
+            let pck = guest_rd_u32(flag_va) ?? 0u32
+            assert t_hr(t_call_slot(mut s, pump, 7u64, pck.to_u64(), 0u64, 0u64)) == S_OK
+            assert t_hr(t_call_slot(mut s, pump, 4u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_u32(t_call_slot(mut s, pump, 2u64, 0u64, 0u64, 0u64)) == 1u32
+            // GetCodePageA (slot 64), GetLangId (slot 65), FilterClientWindows (slot 63), EnumInputContext (slot 70)
+            assert t_hr(t_call_slot(mut s, app, 64u64, 0x0411u64, flag_va, 0u64)) == S_OK
+            assert (guest_rd_u32(flag_va) ?? 0u32) == 932u32
+            assert t_hr(t_call_slot(mut s, app, 65u64, 0x0409_0409u64, flag_va, 0u64)) == S_OK
+            assert (guest_rd_u16(flag_va) ?? 0u16) == 0x0409u16
+            assert t_hr(t_call_slot(mut s, app, 63u64, 0u64, 2u64, 0u64)) == E_INVALIDARG
+            assert t_hr(t_call_slot_s(mut s, mh, app, 68u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, flag_va])) == S_OK
+            assert t_hr(t_call_slot(mut s, app, 70u64, 0u64, out, 0u64)) == S_OK
+            let en = guest_rd_u64(out) ?? 0u64
+            let _ = t_call_slot(mut s, app, 2u64, 0u64, 0u64, 0u64)
+            // EnumInputContext still keeps msimtf_active == 1 until released!
+            assert t_hr(t_call_exp(mut s, "msimtf.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            assert t_hr(t_call_slot(mut s, en, 4u64, 1u64, out, flag_va)) == S_FALSE
+            assert t_u32(t_call_slot(mut s, en, 2u64, 0u64, 0u64, 0u64)) == 0u32
+            assert t_hr(t_call_exp(mut s, "msimtf.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+        }
+    }
+}

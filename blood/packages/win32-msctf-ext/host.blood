@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Decoupled host hook service (`MsctfExtHost`) and DTOs for
+/// `win32_msctf_ext`. Defaults to `MsctfExtHost.Unavailable` (strictly
+/// fail-closed; never fakes success).
+namespace win32_msctf_ext
+
+/// Metadata for a live guest `HWND` returned by `MsctfExtHost.window_info`.
+/// `generation` uniquely identifies the underlying window instance so a reused
+/// numeric `HWND` never aliases a destroyed window's `InputScope` or marshal entry.
+@derive(Copy, Default, Eq, Show)
+pub struct HostWindowInfo {
+    pub tid: u32 = 0u32
+    pub generation: u64 = 0u64
+    pub class_atom: u16 = 0u16
+    pub destroying: bool = false
+}
+
+/// Result of `CreateEventA` for `TF_CheckThreadInputIdle`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostCreateEventResult {
+    pub handle: u64 = 0u64
+    pub already_exists: bool = false
+    pub invalid_handle: bool = false
+}
+
+/// Registered window-class lookup result (`atom`, `wndproc` VA).
+@derive(Copy, Default, Eq, Show)
+pub struct HostClassInfo {
+    pub atom: u16 = 0u16
+    pub wndproc: u64 = 0u64
+}
+
+/// External runtime service contract required by `win32_msctf_ext`.
+pub service MsctfExtHost default MsctfExtHost.Unavailable {
+    // -----------------------------------------------------------------------
+    // Guest memory probing & COM callback invocation
+    // -----------------------------------------------------------------------
+
+    /// Return `.Some(true)` if `[addr, addr + len)` is mapped and accessible
+    /// (`write == true` requires writable), `.Some(false)` if inaccessible, or
+    /// `.None` if no page-table probe is wired (callers still check non-null
+    /// and address wraparound).
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Return `true` iff `target` is a valid executable guest or host callback VA.
+    fn is_valid_callback(target: u64) -> bool
+
+    /// Invoke an external Win64 COM method or callback at `target` with up to 4
+    /// integer/pointer arguments (`a0..a3`), returning `RAX` or `.None` on failure.
+    fn call_guest(target: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // COM task allocator & BSTR (`ole32` / `oleaut32`)
+    // -----------------------------------------------------------------------
+
+    fn task_mem_alloc(bytes: u64) -> u64
+    fn task_mem_free(ptr: u64)
+    fn bstr_alloc_len(src_va: u64, cch: u32) -> u64
+    fn bstr_free(bstr_va: u64)
+    fn bstr_len(bstr_va: u64) -> u32
+
+    // -----------------------------------------------------------------------
+    // Thread, process, clock, sync, and global memory (`kernel32`)
+    // -----------------------------------------------------------------------
+
+    /// Calling Win32 thread ID (`0` when unavailable).
+    fn current_tid() -> u32
+    /// Calling Win32 process ID (`0` when unavailable).
+    fn current_pid() -> u32
+    /// Monotonic millisecond tick count (`GetTickCount`).
+    fn get_tick_count() -> u32
+    /// `.Some(true)` if `tid` is in the Win32 thread table and running,
+    /// `.Some(false)` if tracked and exited, `.None` if untracked.
+    fn is_thread_alive(tid: u32) -> Option<bool>
+    /// `true` iff `tid` currently has a Win32 message queue with an owner.
+    fn queue_has_owner(tid: u32) -> bool
+    /// `CreateMutexW(NULL, FALSE, name)` -> handle VA or `0`.
+    fn create_mutex_w(name: str) -> u64
+    /// `CreateEventA(NULL, manual_reset, initial_state, name)`.
+    fn create_event_a(manual_reset: bool, initial_state: bool, name: str) -> HostCreateEventResult
+    /// `OpenEventA(access, FALSE, name)` -> handle VA or `0`.
+    fn open_event_a(access: u32, name: str) -> u64
+    /// `SetEvent(handle)`.
+    fn set_event(handle: u64) -> bool
+    /// `WaitForSingleObject(handle, timeout_ms)`.
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    /// `CloseHandle(handle)`.
+    fn close_handle(handle: u64) -> bool
+    /// `GetModuleHandleA(name)` -> `HMODULE` VA or `0`.
+    fn get_module_handle_a(name: str) -> u64
+    /// `GlobalSize(hmem)` (used by `winnls32!SendIMEMessageEx*`).
+    fn global_size(hmem: u64) -> u64
+    /// `GlobalLock(hmem)` (used by `winnls32!SendIMEMessageEx*`).
+    fn global_lock(hmem: u64) -> u64
+    /// `GlobalUnlock(hmem)` (used by `winnls32!SendIMEMessageEx*`).
+    fn global_unlock(hmem: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // Windowing, messaging, keyboard layouts, and TSF awareness (`user32` / `win32u`)
+    // -----------------------------------------------------------------------
+
+    fn window_info(hwnd: u64) -> Option<HostWindowInfo>
+    fn get_focus() -> u64
+    fn get_keyboard_layout_list() -> Option<Vec<u64>>
+    fn register_window_message_a(name: str) -> u32
+    fn find_class_info(name: str) -> Option<HostClassInfo>
+    /// Register `"CicMarshalWndClass"` with `style`, `wndproc` (`MARSHAL_WNDPROC_VA`),
+    /// `instance`, and `IDC_ARROW` cursor; returns class atom or `0`.
+    fn register_marshal_class(name: str, style: u32, wndproc: u64, instance: u64) -> u16
+    /// `CreateWindowExA(0, class_name, title, style, 0,0,0,0, HWND_MESSAGE, 0, instance, NULL)`.
+    fn create_message_window_a(class_name: str, title: str, style: u32, instance: u64) -> u64
+    fn destroy_window(hwnd: u64) -> bool
+    fn post_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool
+    fn def_window_proc_a(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> i64
+    /// Schedule `drain_retired_marshal_wnds_for_current_thread(tid)` on `tid`'s queue.
+    fn schedule_foreign_marshal_drain(tid: u32) -> bool
+    /// `win32u` `make_thread_tsf_event_aware(bits)` (`TSF_THREAD_MGR_ACTIVE_MASK = 0x1200`).
+    fn make_thread_tsf_event_aware(bits: u32)
+    /// `win32u` `remove_thread_tsf_event_awareness_for(tid, bits)`.
+    fn remove_thread_tsf_event_awareness_for(tid: u32, bits: u32)
+
+    // -----------------------------------------------------------------------
+    // NLS / locale / codepage & GDI / icon helpers (`kernel32` / `user32` / `gdi32`)
+    // -----------------------------------------------------------------------
+
+    /// `GetLocaleInfoW(lcid, lctype)` -> UTF-16 units without trailing NUL.
+    fn get_locale_info_w(lcid: u32, lctype: u32) -> Option<Vec<u16>>
+    /// `WideCharToMultiByte(CP_ACP, ...)` -> ANSI bytes without trailing NUL.
+    fn encode_ansi(units: [u16]) -> Option<Vec<u8>>
+    /// `MultiByteToWideChar(CP_ACP, ...)` -> UTF-16 units without trailing NUL.
+    fn decode_ansi(bytes: [u8]) -> Option<Vec<u16>>
+    /// `CreateIcon(NULL, w, h, 1, 32, and_mask, xor_bgra)` -> `HICON` or `0`.
+    fn create_icon_32bpp(width: i32, height: i32, and_mask: [u8], xor_bgra: [u8]) -> u64
+    fn copy_icon(hicon: u64) -> u64
+    fn destroy_icon(hicon: u64) -> bool
+    fn get_system_metrics(index: i32) -> i32
+    /// `SystemParametersInfoA(SPI_GETICONTITLELOGFONT, 60, out, 0)` -> 60-byte `LOGFONTA`.
+    fn get_icon_title_logfont_a() -> Option<[u8; 60]>
+    fn get_sys_color(index: i32) -> u32
+    fn get_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64) -> i32
+    fn create_compatible_dc(hdc: u64) -> u64
+    fn delete_dc(hdc: u64) -> bool
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64
+    fn create_mono_bitmap(cx: i32, cy: i32) -> u64
+    fn create_font_indirect_a(logfont_a: [u8; 60]) -> u64
+    /// `GetTextMetricsA(hdc)` -> `.Some(tmHeight.wrapping_add(tmExternalLeading))`.
+    fn get_text_metrics_total_height_a(hdc: u64) -> Option<i32>
+    fn select_object(hdc: u64, obj: u64) -> u64
+    fn delete_object(obj: u64) -> bool
+    fn set_bk_color(hdc: u64, color: u32) -> u32
+    fn set_text_color(hdc: u64, color: u32) -> u32
+    fn fill_opaque_rect(hdc: u64, cx: i32, cy: i32) -> bool
+    fn draw_centered_text_a(hdc: u64, text: [u8], cx: i32, cy: i32, flags: u32) -> i32
+    fn pat_blt_black(hdc: u64, cx: i32, cy: i32) -> bool
+    fn create_icon_indirect(hbm_mask: u64, hbm_color: u64) -> u64
+
+    // -----------------------------------------------------------------------
+    // System applet & CUAS / IMM32 delegation (`shell32` / `kernel32` / `imm32`)
+    // -----------------------------------------------------------------------
+
+    /// Execute `TF_RunInputCPL` (verify interactive token + staged `Rundll32.exe`
+    /// and `input.dll` + launch guest process). Returns `E_FAIL` when unsupported.
+    fn run_input_cpl() -> i32
+    /// `imm32!CtfImmAppCompatEnableIMEonProtectedCode`. Returns `true` if handled
+    /// by the host; `false` triggers the `TEB + 0x800` fallback (or `E_NOTIMPL`).
+    fn ctf_imm_enable_protected_code() -> bool
+
+    // `imm32.dll` delegation for `msimtf!IActiveIMMApp` and `msctf!TF_InitMlngInfo`
+    fn imm_associate_context(hwnd: u64, hime: u64) -> u64
+    fn imm_associate_context_ex(hwnd: u64, himc: u64, flags: u32) -> bool
+    fn imm_create_context() -> u64
+    fn imm_destroy_context(himc: u64) -> bool
+    fn imm_disable_ime(tid: u32) -> bool
+    fn imm_get_candidate_list_a(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> u32
+    fn imm_get_candidate_list_w(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> u32
+    fn imm_get_candidate_list_count_a(himc: u64, out_size_va: u64) -> u32
+    fn imm_get_candidate_list_count_w(himc: u64, out_size_va: u64) -> u32
+    fn imm_get_candidate_window(himc: u64, index: u32, buf_va: u64) -> bool
+    fn imm_get_composition_string_a(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> i32
+    fn imm_get_composition_string_w(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> i32
+    fn imm_get_composition_window(himc: u64, buf_va: u64) -> bool
+    fn imm_get_context(hwnd: u64) -> u64
+    fn imm_get_conversion_status(himc: u64, conv_va: u64, sent_va: u64) -> bool
+    fn imm_get_default_ime_wnd(hwnd: u64) -> u64
+    fn imm_get_description_a(hkl: u64, buf_va: u64, buf_len: u32) -> u32
+    fn imm_get_description_w(hkl: u64, buf_va: u64, buf_len: u32) -> u32
+    fn imm_get_ime_file_name_a(hkl: u64, buf_va: u64, buf_len: u32) -> u32
+    fn imm_get_ime_file_name_w(hkl: u64, buf_va: u64, buf_len: u32) -> u32
+    fn imm_get_open_status(himc: u64) -> bool
+    fn imm_get_property(hkl: u64, index: u32) -> u32
+    fn imm_get_virtual_key(hwnd: u64) -> u32
+    fn imm_is_ime(hkl: u64) -> bool
+    fn imm_notify_ime(himc: u64, action: u32, index: u32, value: u32) -> bool
+    fn imm_release_context(hwnd: u64, himc: u64) -> bool
+    fn imm_set_candidate_window(himc: u64, buf_va: u64) -> bool
+    fn imm_set_composition_font_a(himc: u64, buf_va: u64) -> bool
+    fn imm_set_composition_font_w(himc: u64, buf_va: u64) -> bool
+    fn imm_set_composition_string_a(himc: u64, index: u32, comp_va: u64, comp_len: u32, read_va: u64, read_len: u32) -> bool
+    fn imm_set_composition_string_w(himc: u64, index: u32, comp_va: u64, comp_len: u32, read_va: u64, read_len: u32) -> bool
+    fn imm_set_composition_window(himc: u64, buf_va: u64) -> bool
+    fn imm_set_conversion_status(himc: u64, conv: u32, sent: u32) -> bool
+    fn imm_set_open_status(himc: u64, open: bool) -> bool
+}
+
+/// Default strictly fail-closed `MsctfExtHost` layer.
+pub layer MsctfExtHost.Unavailable: MsctfExtHost {
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_valid_callback(_target: u64) -> bool { false }
+    fn call_guest(_target: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> { .None }
+
+    fn task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn task_mem_free(_ptr: u64) {}
+    fn bstr_alloc_len(_src_va: u64, _cch: u32) -> u64 { 0u64 }
+    fn bstr_free(_bstr_va: u64) {}
+    fn bstr_len(_bstr_va: u64) -> u32 { 0u32 }
+
+    fn current_tid() -> u32 { 0u32 }
+    fn current_pid() -> u32 { 0u32 }
+    fn get_tick_count() -> u32 { 0u32 }
+    fn is_thread_alive(_tid: u32) -> Option<bool> { .None }
+    fn queue_has_owner(_tid: u32) -> bool { false }
+    fn create_mutex_w(_name: str) -> u64 { 0u64 }
+    fn create_event_a(_manual_reset: bool, _initial_state: bool, _name: str) -> HostCreateEventResult {
+        HostCreateEventResult.default()
+    }
+    fn open_event_a(_access: u32, _name: str) -> u64 { 0u64 }
+    fn set_event(_handle: u64) -> bool { false }
+    fn wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn get_module_handle_a(_name: str) -> u64 { 0u64 }
+    fn global_size(_hmem: u64) -> u64 { 0u64 }
+    fn global_lock(_hmem: u64) -> u64 { 0u64 }
+    fn global_unlock(_hmem: u64) -> bool { false }
+
+    fn window_info(_hwnd: u64) -> Option<HostWindowInfo> { .None }
+    fn get_focus() -> u64 { 0u64 }
+    fn get_keyboard_layout_list() -> Option<Vec<u64>> { .None }
+    fn register_window_message_a(_name: str) -> u32 { 0u32 }
+    fn find_class_info(_name: str) -> Option<HostClassInfo> { .None }
+    fn register_marshal_class(_name: str, _style: u32, _wndproc: u64, _instance: u64) -> u16 { 0u16 }
+    fn create_message_window_a(_class_name: str, _title: str, _style: u32, _instance: u64) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> bool { false }
+    fn post_message_a(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> bool { false }
+    fn def_window_proc_a(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> i64 { 0i64 }
+    fn schedule_foreign_marshal_drain(_tid: u32) -> bool { false }
+    fn make_thread_tsf_event_aware(_bits: u32) {}
+    fn remove_thread_tsf_event_awareness_for(_tid: u32, _bits: u32) {}
+
+    fn get_locale_info_w(_lcid: u32, _lctype: u32) -> Option<Vec<u16>> { .None }
+    fn encode_ansi(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn decode_ansi(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn create_icon_32bpp(_width: i32, _height: i32, _and_mask: [u8], _xor_bgra: [u8]) -> u64 { 0u64 }
+    fn copy_icon(_hicon: u64) -> u64 { 0u64 }
+    fn destroy_icon(_hicon: u64) -> bool { false }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_icon_title_logfont_a() -> Option<[u8; 60]> { .None }
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0i32 }
+    fn create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn delete_dc(_hdc: u64) -> bool { false }
+    fn create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 { 0u64 }
+    fn create_mono_bitmap(_cx: i32, _cy: i32) -> u64 { 0u64 }
+    fn create_font_indirect_a(_logfont_a: [u8; 60]) -> u64 { 0u64 }
+    fn get_text_metrics_total_height_a(_hdc: u64) -> Option<i32> { .None }
+    fn select_object(_hdc: u64, _obj: u64) -> u64 { 0u64 }
+    fn delete_object(_obj: u64) -> bool { false }
+    fn set_bk_color(_hdc: u64, _color: u32) -> u32 { 0u32 }
+    fn set_text_color(_hdc: u64, _color: u32) -> u32 { 0u32 }
+    fn fill_opaque_rect(_hdc: u64, _cx: i32, _cy: i32) -> bool { false }
+    fn draw_centered_text_a(_hdc: u64, _text: [u8], _cx: i32, _cy: i32, _flags: u32) -> i32 { 0i32 }
+    fn pat_blt_black(_hdc: u64, _cx: i32, _cy: i32) -> bool { false }
+    fn create_icon_indirect(_hbm_mask: u64, _hbm_color: u64) -> u64 { 0u64 }
+
+    fn run_input_cpl() -> i32 { E_FAIL }
+    fn ctf_imm_enable_protected_code() -> bool { false }
+
+    fn imm_associate_context(_hwnd: u64, _hime: u64) -> u64 { 0u64 }
+    fn imm_associate_context_ex(_hwnd: u64, _himc: u64, _flags: u32) -> bool { false }
+    fn imm_create_context() -> u64 { 0u64 }
+    fn imm_destroy_context(_himc: u64) -> bool { false }
+    fn imm_disable_ime(_tid: u32) -> bool { false }
+    fn imm_get_candidate_list_a(_himc: u64, _index: u32, _buf_va: u64, _buf_len: u32) -> u32 { 0u32 }
+    fn imm_get_candidate_list_w(_himc: u64, _index: u32, _buf_va: u64, _buf_len: u32) -> u32 { 0u32 }
+    fn imm_get_candidate_list_count_a(_himc: u64, _out_size_va: u64) -> u32 { 0u32 }
+    fn imm_get_candidate_list_count_w(_himc: u64, _out_size_va: u64) -> u32 { 0u32 }
+    fn imm_get_candidate_window(_himc: u64, _index: u32, _buf_va: u64) -> bool { false }
+    fn imm_get_composition_string_a(_himc: u64, _index: u32, _buf_va: u64, _buf_len: u32) -> i32 { 0i32 }
+    fn imm_get_composition_string_w(_himc: u64, _index: u32, _buf_va: u64, _buf_len: u32) -> i32 { 0i32 }
+    fn imm_get_composition_window(_himc: u64, _buf_va: u64) -> bool { false }
+    fn imm_get_context(_hwnd: u64) -> u64 { 0u64 }
+    fn imm_get_conversion_status(_himc: u64, _conv_va: u64, _sent_va: u64) -> bool { false }
+    fn imm_get_default_ime_wnd(_hwnd: u64) -> u64 { 0u64 }
+    fn imm_get_description_a(_hkl: u64, _buf_va: u64, _buf_len: u32) -> u32 { 0u32 }
+    fn imm_get_description_w(_hkl: u64, _buf_va: u64, _buf_len: u32) -> u32 { 0u32 }
+    fn imm_get_ime_file_name_a(_hkl: u64, _buf_va: u64, _buf_len: u32) -> u32 { 0u32 }
+    fn imm_get_ime_file_name_w(_hkl: u64, _buf_va: u64, _buf_len: u32) -> u32 { 0u32 }
+    fn imm_get_open_status(_himc: u64) -> bool { false }
+    fn imm_get_property(_hkl: u64, _index: u32) -> u32 { 0u32 }
+    fn imm_get_virtual_key(_hwnd: u64) -> u32 { 0u32 }
+    fn imm_is_ime(_hkl: u64) -> bool { false }
+    fn imm_notify_ime(_himc: u64, _action: u32, _index: u32, _value: u32) -> bool { false }
+    fn imm_release_context(_hwnd: u64, _himc: u64) -> bool { false }
+    fn imm_set_candidate_window(_himc: u64, _buf_va: u64) -> bool { false }
+    fn imm_set_composition_font_a(_himc: u64, _buf_va: u64) -> bool { false }
+    fn imm_set_composition_font_w(_himc: u64, _buf_va: u64) -> bool { false }
+    fn imm_set_composition_string_a(_himc: u64, _index: u32, _comp_va: u64, _comp_len: u32, _read_va: u64, _read_len: u32) -> bool { false }
+    fn imm_set_composition_string_w(_himc: u64, _index: u32, _comp_va: u64, _comp_len: u32, _read_va: u64, _read_len: u32) -> bool { false }
+    fn imm_set_composition_window(_himc: u64, _buf_va: u64) -> bool { false }
+    fn imm_set_conversion_status(_himc: u64, _conv: u32, _sent: u32) -> bool { false }
+    fn imm_set_open_status(_himc: u64, _open: bool) -> bool { false }
+}

@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msctf/input_scope.rs and Wine 12.0-rc2
+// include/inputscope.idl (mingw-w64, public domain) and dlls/msctf/.
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// and the Wine project authors.
+
+/// Window input hints (`SetInputScope`, `SetInputScopes`, `SetInputScopeXML`,
+/// `TF_GetInputScope`) and `ITfInputScope` (8 slots), exposed via
+/// `ITfContext::GetAppProperty(GUID_PROP_INPUTSCOPE)`.
+namespace win32_msctf_ext
+
+priv const IS_DEFAULT: i32 = 0i32
+priv const IS_PHRASELIST: i32 = -1i32
+priv const IS_REGULAREXPRESSION: i32 = -2i32
+priv const IS_SRGS: i32 = -3i32
+priv const IS_XML: i32 = -4i32
+
+priv fn scope_data_addref(mut s: MsctfExtState, id: u32) {
+    if s.scope_datas.remove(id) is .Some(rec) {
+        rec.refs = u32_sat_add(rec.refs, 1u32)
+        s.scope_datas.insert(id, move rec)
+    }
+}
+
+priv fn scope_data_release(mut s: MsctfExtState, id: u32) {
+    let .Some(rec) = s.scope_datas.remove(id) else { return }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        s.scope_datas.insert(id, move rec)
+    }
+}
+
+priv fn new_scope_data(mut s: MsctfExtState, move rec: ScopeDataRec) -> u32 {
+    let id = alloc_id(mut s)
+    s.scope_datas.insert(id, move rec)
+    id
+}
+
+priv fn new_scope_obj(mut s: MsctfExtState, data_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_vtbl_input_scope(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_INPUT_SCOPE, id, vtbl)
+    if va == 0u64 {
+        scope_data_release(mut s, data_id)
+        return 0u64
+    }
+    s.scope_objs.insert(id, ScopeObjRec { va, refs: 1u32, data_id })
+    va
+}
+
+priv fn owned_window_info(hwnd: u64) -> Option<HostWindowInfo> needs { MsctfExtHost } {
+    if hwnd == 0u64 { return .None }
+    let tid = MsctfExtHost.current_tid()
+    if tid == 0u32 { return .None }
+    let .Some(info) = MsctfExtHost.window_info(hwnd) else { return .None }
+    if info.tid == tid { .Some(info) } else { .None }
+}
+
+/// Return an incremented `ScopeDataRec` ID if `hwnd` currently belongs to the
+/// calling thread with a live matching window generation.
+priv fn live_scope_data_id(mut s: MsctfExtState, hwnd: u64) -> Option<u32> needs { MsctfExtHost } {
+    let tid = MsctfExtHost.current_tid()
+    if tid == 0u32 || hwnd == 0u64 { return .None }
+    let owner = owned_window_info(hwnd)
+    let .Some(tbl) = s.scopes_by_tid.remove(tid) else { return .None }
+    let .Some(assoc) = tbl.lookup(hwnd) else {
+        s.scopes_by_tid.insert(tid, move tbl)
+        return .None
+    }
+    if owner is .Some(info) && info.generation == assoc.hwnd_gen {
+        s.scopes_by_tid.insert(tid, move tbl)
+        scope_data_addref(mut s, assoc.data_id)
+        .Some(assoc.data_id)
+    } else {
+        let _ = tbl.remove(hwnd)
+        if tbl.len() > 0u64 { s.scopes_by_tid.insert(tid, move tbl) }
+        scope_data_release(mut s, assoc.data_id)
+        .None
+    }
+}
+
+priv fn publish_scope(mut s: MsctfExtState, hwnd: u64, move scope: ScopeDataRec) -> i32 needs { MsctfExtHost } {
+    let .Some(info) = owned_window_info(hwnd) else { return E_INVALIDARG }
+    let tid = info.tid
+    let is_default = scope.ids.is_empty() || (scope.ids.len() == 1u64 && scope.ids[0] == IS_DEFAULT)
+    let old_tbl = s.scopes_by_tid.remove(tid) ?? Map.new()
+    let next_tbl: Map<u64, ScopeAssoc> = Map.new()
+    let to_release: Vec<u32> = Vec.new()
+    for hw in copy_u64_keys(old_tbl.keys_view()) {
+        if old_tbl.lookup(hw) is .Some(a) {
+            if hw == hwnd {
+                to_release.push(a.data_id)
+            } else if MsctfExtHost.window_info(hw) is .Some(wi) && wi.generation == a.hwnd_gen {
+                next_tbl.insert(hw, a)
+            } else {
+                to_release.push(a.data_id)
+            }
+        }
+    }
+    if !is_default {
+        let did = new_scope_data(mut s, move scope)
+        next_tbl.insert(hwnd, ScopeAssoc { hwnd_gen: info.generation, data_id: did })
+    }
+    if next_tbl.len() > 0u64 { s.scopes_by_tid.insert(tid, move next_tbl) }
+    for did in to_release { scope_data_release(mut s, did) }
+    S_OK
+}
+
+priv fn input_scope_set(mut s: MsctfExtState, hwnd: u64, id: i32) -> i32 needs { MsctfExtHost } {
+    let ids: Vec<i32> = Vec.with_capacity(1u64)
+    ids.push(id)
+    publish_scope(mut s, hwnd, ScopeDataRec {
+        refs: 1u32, ids, phrases: Vec.new(), regex: .None, srgs: .None, xml: .None,
+    })
+}
+
+priv fn input_scope_set_xml(mut s: MsctfExtState, hwnd: u64, xml_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if owned_window_info(hwnd).is_none() { return E_INVALIDARG }
+    let .Some(units) = read_terminated_u16(xml_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    if units.is_empty() { return E_INVALIDARG }
+    let ids: Vec<i32> = Vec.with_capacity(1u64)
+    ids.push(IS_XML)
+    publish_scope(mut s, hwnd, ScopeDataRec {
+        refs: 1u32, ids, phrases: Vec.new(), regex: .None, srgs: .None, xml: .Some(move units),
+    })
+}
+
+priv fn vec_contains_i32(xs: [i32], needle: i32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn input_scope_set_many(
+    mut s: MsctfExtState,
+    hwnd: u64,
+    ids_va: u64,
+    count: u32,
+    phrases_va: u64,
+    n_phrases: u32,
+    regex_va: u64,
+    srgs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if owned_window_info(hwnd).is_none() { return E_INVALIDARG }
+    if !valid_array(ids_va, 4u64, count, false) || !valid_array(phrases_va, 8u64, n_phrases, false) {
+        return E_INVALIDARG
+    }
+    let c = count.to_u64()
+    let np = n_phrases.to_u64()
+    let ids: Vec<i32> = Vec.with_capacity(c + 3u64)
+    for i in 0u64..c {
+        ids.push((guest_rd_u32(ids_va + i * 4u64) ?? 0u32).cast_signed())
+    }
+    let phrases: Vec<Vec<u16>> = Vec.with_capacity(np)
+    for i in 0u64..np {
+        let p = guest_rd_u64(phrases_va + i * 8u64) ?? 0u64
+        let .Some(u) = read_terminated_u16(p, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+        phrases.push(move u)
+    }
+    let regex: Option<Vec<u16>> = if regex_va != 0u64 {
+        let .Some(u) = read_terminated_u16(regex_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+        .Some(move u)
+    } else { .None }
+    let srgs: Option<Vec<u16>> = if srgs_va != 0u64 {
+        let .Some(u) = read_terminated_u16(srgs_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+        .Some(move u)
+    } else { .None }
+    if !phrases.is_empty() && !vec_contains_i32(ids, IS_PHRASELIST) { ids.push(IS_PHRASELIST) }
+    if regex.is_some() && !vec_contains_i32(ids, IS_REGULAREXPRESSION) { ids.push(IS_REGULAREXPRESSION) }
+    if srgs.is_some() && !vec_contains_i32(ids, IS_SRGS) { ids.push(IS_SRGS) }
+    if ids.len() > 0xFFFF_FFFFu64 { return E_OUTOFMEMORY }
+    publish_scope(mut s, hwnd, ScopeDataRec {
+        refs: 1u32, ids, phrases, regex, srgs, xml: .None,
+    })
+}
+
+priv fn input_scope_has_scope(mut s: MsctfExtState, hwnd: u64) -> bool needs { MsctfExtHost } {
+    if live_scope_data_id(mut s, hwnd) is .Some(did) {
+        scope_data_release(mut s, did)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn input_scope_snapshot(mut s: MsctfExtState, hwnd: u64) -> Option<RawVariant> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(did) = live_scope_data_id(mut s, hwnd) else { return .None }
+    let va = new_scope_obj(mut s, did)
+    if va == 0u64 { return .None }
+    .Some(var_adopt_unknown(va))
+}
+
+priv fn input_scope_get_interface(
+    mut s: MsctfExtState,
+    hwnd: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if !valid_output(out_va, 8u64) { return E_INVALIDARG }
+    write_null_out(out_va)
+    if hwnd == 0u64 || MsctfExtHost.window_info(hwnd).is_none() { return E_INVALIDARG }
+    let did = match live_scope_data_id(mut s, hwnd) {
+        .Some(id) => id
+        .None => {
+            let ids: Vec<i32> = Vec.with_capacity(1u64)
+            ids.push(IS_DEFAULT)
+            new_scope_data(mut s, ScopeDataRec {
+                refs: 1u32, ids, phrases: Vec.new(), regex: .None, srgs: .None, xml: .None,
+            })
+        }
+    }
+    let va = new_scope_obj(mut s, did)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn retire_scopes_for_tid(mut s: MsctfExtState, tid: u32) {
+    let .Some(tbl) = s.scopes_by_tid.remove(tid) else { return }
+    for hw in copy_u64_keys(tbl.keys_view()) {
+        if tbl.lookup(hw) is .Some(a) { scope_data_release(mut s, a.data_id) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfInputScope` vtable dispatch (slots 3..7)
+// ---------------------------------------------------------------------------
+
+priv fn is_data_id(s: MsctfExtState, this_va: u64) -> Option<u32> {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return .None }
+    if slot.kind != CK_INPUT_SCOPE { return .None }
+    if s.scope_objs.lookup(slot.id) is .Some(r) { .Some(r.data_id) } else { .None }
+}
+
+priv fn is_get_text_field(
+    mut s: MsctfExtState,
+    this_va: u64,
+    field: u8,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if !valid_output(out_va, 8u64) { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(did) = is_data_id(s, this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.scope_datas.remove(did) else { return E_INVALIDARG }
+    let maybe_units: Option<Vec<u16>> = if field == 0u8 {
+        match rec.regex { .Some(u) => .Some(clone_u16_vec(u)), .None => .None }
+    } else if field == 1u8 {
+        match rec.srgs { .Some(u) => .Some(clone_u16_vec(u)), .None => .None }
+    } else {
+        match rec.xml { .Some(u) => .Some(clone_u16_vec(u)), .None => .None }
+    }
+    s.scope_datas.insert(did, move rec)
+    let .Some(units) = maybe_units else { return S_FALSE }
+    let bstr = alloc_bstr_units(mut s, units)
+    if bstr == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, bstr)
+    S_OK
+}
+
+priv fn input_scope_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tid == VT_IS_GET_SCOPES {
+        if !valid_output(a1, 8u64) || !valid_output(a2, 4u64) { return E_INVALIDARG }
+        write_null_out(a1)
+        let _ = guest_wr_u32(a2, 0u32)
+        let .Some(did) = is_data_id(s, this_va) else { return E_INVALIDARG }
+        let .Some(rec) = s.scope_datas.remove(did) else { return E_INVALIDARG }
+        let ids = clone_i32_vec(rec.ids)
+        s.scope_datas.insert(did, move rec)
+        let bytes = ids.len() * 4u64
+        let buf = MsctfExtHost.task_mem_alloc(bytes)
+        if buf == 0u64 { return E_OUTOFMEMORY }
+        for i in 0u64..ids.len() { let _ = guest_wr_i32(buf + i * 4u64, ids[i]) }
+        let _ = guest_wr_u64(a1, buf)
+        let _ = guest_wr_u32(a2, low_u32(ids.len()))
+        return S_OK
+    }
+    if tid == VT_IS_GET_PHRASE {
+        if !valid_output(a1, 8u64) || !valid_output(a2, 4u64) { return E_INVALIDARG }
+        write_null_out(a1)
+        let _ = guest_wr_u32(a2, 0u32)
+        let .Some(did) = is_data_id(s, this_va) else { return E_INVALIDARG }
+        let .Some(rec) = s.scope_datas.remove(did) else { return E_INVALIDARG }
+        let phrases: Vec<Vec<u16>> = Vec.with_capacity(rec.phrases.len())
+        for i in 0u64..rec.phrases.len() { phrases.push(clone_u16_vec(rec.phrases[i])) }
+        s.scope_datas.insert(did, move rec)
+        if phrases.is_empty() { return S_FALSE }
+        let arr = MsctfExtHost.task_mem_alloc(phrases.len() * 8u64)
+        if arr == 0u64 { return E_OUTOFMEMORY }
+        let allocated: Vec<u64> = Vec.with_capacity(phrases.len())
+        for i in 0u64..phrases.len() {
+            let bstr = alloc_bstr_units(mut s, phrases[i])
+            if bstr == 0u64 {
+                for prev in allocated { MsctfExtHost.bstr_free(prev) }
+                MsctfExtHost.task_mem_free(arr)
+                return E_OUTOFMEMORY
+            }
+            allocated.push(bstr)
+            let _ = guest_wr_u64(arr + i * 8u64, bstr)
+        }
+        let _ = guest_wr_u64(a1, arr)
+        let _ = guest_wr_u32(a2, low_u32(phrases.len()))
+        return S_OK
+    }
+    if tid == VT_IS_GET_REGEX { return is_get_text_field(mut s, this_va, 0u8, a1) }
+    if tid == VT_IS_GET_SRGS { return is_get_text_field(mut s, this_va, 1u8, a1) }
+    if tid == VT_IS_GET_XML { return is_get_text_field(mut s, this_va, 2u8, a1) }
+    E_NOTIMPL
+}

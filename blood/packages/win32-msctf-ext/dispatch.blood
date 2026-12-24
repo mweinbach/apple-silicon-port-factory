@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unified COM `IUnknown` dispatch (23 object kinds), internal vtable thunk
+/// dispatch (`0..277`), and 75-export + `CicMarshalWndProc` Win64 dispatch
+/// entry points for `win32_msctf_ext` (slot `0x87`).
+/// Every `match` stays well below 128 arms.
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// Unified COM `IUnknown` (`QueryInterface`, `AddRef`, `Release`)
+// ---------------------------------------------------------------------------
+
+priv fn com_resolve_iface_va(
+    s: MsctfExtState,
+    slot: ComSlot,
+    iid: port_bytes.Guid,
+) -> Option<u64> {
+    let id = slot.id
+    if slot.kind == CK_CLASS_FACTORY {
+        let .Some(r) = s.class_factories.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_PS_FACTORY {
+        let .Some(r) = s.ps_factories.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_IPSFACTORYBUFFER { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_TEXT_INPUT_PANEL {
+        let .Some(r) = s.tip_panels.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITEXTINPUTPANEL { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_ACTIVE_IMM {
+        let .Some(r) = s.active_imms.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_IACTIVEIMMAPP { return .Some(r.base_va) }
+        if iid == IID_IACTIVEIMMMESSAGEPUMPOWNER { return .Some(r.base_va + 8u64) }
+        return .None
+    }
+    if slot.kind == CK_ENUM_COM {
+        let .Some(r) = s.enum_coms.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == r.iid { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_ENUM_GUID {
+        let .Some(r) = s.enum_guids.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_IENUMGUID { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_ENUM_PROP_VAL {
+        let .Some(r) = s.enum_prop_vals.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_IENUMTFPROPERTYVALUE { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_ENUM_LANG_PROF {
+        let .Some(r) = s.enum_lang_profs.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_IENUMTFLANGUAGEPROFILES { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_ENUM_IPP {
+        let .Some(r) = s.enum_ipps.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_IENUMTFINPUTPROCESSORPROFILES { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_INPUT_SCOPE {
+        let .Some(r) = s.scope_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFINPUTSCOPE { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_COMPARTMENT {
+        let .Some(r) = s.comp_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFCOMPARTMENT { return .Some(r.base_va) }
+        if iid == IID_ITFSOURCE { return .Some(r.base_va + 8u64) }
+        return .None
+    }
+    if slot.kind == CK_COMPARTMENT_MGR {
+        let .Some(r) = s.comp_mgr_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFCOMPARTMENTMGR { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_RANGE {
+        let .Some(r) = s.range_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFRANGE { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_PROPERTY {
+        let .Some(r) = s.prop_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFREADONLYPROPERTY || (!r.read_only && iid == IID_ITFPROPERTY) {
+            return .Some(r.va)
+        }
+        return .None
+    }
+    if slot.kind == CK_TRACKED_PROPERTY {
+        let .Some(r) = s.tracked_prop_objs.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFREADONLYPROPERTY { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_CONTEXT {
+        let .Some(r) = s.contexts.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFCONTEXT { return .Some(r.base_va) }
+        if iid == IID_ITFSOURCE { return .Some(r.base_va + 8u64) }
+        if iid == IID_ITFSOURCESINGLE { return .Some(r.base_va + 16u64) }
+        if iid == IID_ITFCOMPARTMENTMGR { return .Some(r.base_va + 24u64) }
+        return .None
+    }
+    if slot.kind == CK_DOC_MGR {
+        let .Some(r) = s.doc_mgrs.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFDOCUMENTMGR { return .Some(r.base_va) }
+        if iid == IID_ITFCOMPARTMENTMGR { return .Some(r.base_va + 8u64) }
+        if iid == IID_ITFSOURCE { return .Some(r.base_va + 16u64) }
+        return .None
+    }
+    if slot.kind == CK_THREAD_MGR {
+        let .Some(r) = s.thread_mgrs.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFTHREADMGR || iid == IID_ITFTHREADMGREX { return .Some(r.base_va) }
+        if iid == IID_ITFTHREADMGR2 { return .Some(r.base_va + 8u64) }
+        if iid == IID_ITFSOURCE { return .Some(r.base_va + 16u64) }
+        if iid == IID_ITFSOURCESINGLE { return .Some(r.base_va + 24u64) }
+        if iid == IID_ITFUIELEMENTMGR { return .Some(r.base_va + 32u64) }
+        if iid == IID_ITFCOMPARTMENTMGR { return .Some(r.base_va + 40u64) }
+        if iid == IID_ITFKEYSTROKEMGR { return .Some(r.base_va + 48u64) }
+        if iid == IID_ITFLANGBARITEMMGR { return .Some(r.base_va + 56u64) }
+        return .None
+    }
+    if slot.kind == CK_IPP {
+        let .Some(r) = s.ipp_objs.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFINPUTPROCESSORPROFILES { return .Some(r.base_va) }
+        if iid == IID_ITFINPUTPROCESSORPROFILEMGR { return .Some(r.base_va + 8u64) }
+        if iid == IID_ITFSOURCE { return .Some(r.base_va + 16u64) }
+        return .None
+    }
+    if slot.kind == CK_CATEGORY_MGR {
+        let .Some(r) = s.cat_mgr_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFCATEGORYMGR { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_DISPLAY_ATTR_MGR {
+        let .Some(r) = s.da_mgr_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFDISPLAYATTRIBUTEMGR { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_DISPLAY_ATTR_INFO {
+        let .Some(r) = s.da_info_objs.lookup(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFDISPLAYATTRIBUTEINFO { return .Some(r.va) }
+        return .None
+    }
+    if slot.kind == CK_LANG_BAR_MGR {
+        let .Some(r) = s.lbm_objs.get_view(id) else { return .None }
+        if iid == IID_IUNKNOWN || iid == IID_ITFLANGBARMGR { return .Some(r.va) }
+        return .None
+    }
+    .None
+}
+
+priv fn com_qi_dispatch(
+    mut s: MsctfExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let null_iid_hr = match s.com_by_va.lookup(this_va) {
+        .Some(slot) if slot.kind == CK_ACTIVE_IMM => E_POINTER
+        _ => E_INVALIDARG
+    }
+    let iid = match qi_validate_and_read(this_va, riid_va, ppv_va, null_iid_hr) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(target_va) = com_resolve_iface_va(s, slot, iid) else { return E_NOINTERFACE }
+    if target_va == 0u64 { return E_NOINTERFACE }
+    let _ = com_add_ref_dispatch(mut s, this_va)
+    let _ = guest_wr_u64(ppv_va, target_va)
+    S_OK
+}
+
+priv fn com_add_ref_dispatch(mut s: MsctfExtState, this_va: u64) -> u32 {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return 0u32 }
+    let id = slot.id
+    match slot.kind {
+        CK_CLASS_FACTORY => {
+            let .Some(r) = s.class_factories.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.class_factories.insert(id, ClassFactoryRec { va: r.va, refs: n, dll_kind: r.dll_kind })
+            n
+        }
+        CK_PS_FACTORY => {
+            let .Some(r) = s.ps_factories.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.ps_factories.insert(id, SimpleObjRec { va: r.va, refs: n })
+            n
+        }
+        CK_TEXT_INPUT_PANEL => {
+            let .Some(r) = s.tip_panels.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.tip_panels.insert(id, move r)
+            n
+        }
+        CK_ACTIVE_IMM => {
+            let .Some(r) = s.active_imms.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.active_imms.insert(id, move r)
+            n
+        }
+        CK_ENUM_COM => {
+            let .Some(r) = s.enum_coms.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.enum_coms.insert(id, move r)
+            n
+        }
+        CK_ENUM_GUID => {
+            let .Some(r) = s.enum_guids.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.enum_guids.insert(id, move r)
+            n
+        }
+        CK_ENUM_PROP_VAL => {
+            let .Some(r) = s.enum_prop_vals.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.enum_prop_vals.insert(id, move r)
+            n
+        }
+        CK_ENUM_LANG_PROF => {
+            let .Some(r) = s.enum_lang_profs.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.enum_lang_profs.insert(id, move r)
+            n
+        }
+        CK_ENUM_IPP => {
+            let .Some(r) = s.enum_ipps.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.enum_ipps.insert(id, move r)
+            n
+        }
+        CK_INPUT_SCOPE => {
+            let .Some(r) = s.scope_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.scope_objs.insert(id, ScopeObjRec { va: r.va, refs: n, data_id: r.data_id })
+            n
+        }
+        CK_COMPARTMENT => {
+            let .Some(r) = s.comp_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.comp_objs.insert(id, CompObjRec { base_va: r.base_va, refs: n, cell_id: r.cell_id })
+            n
+        }
+        CK_COMPARTMENT_MGR => {
+            let .Some(r) = s.comp_mgr_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.comp_mgr_objs.insert(id, CompMgrObjRec { va: r.va, refs: n, store_id: r.store_id })
+            n
+        }
+        CK_RANGE => {
+            let .Some(r) = s.range_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.range_objs.insert(id, RangeObjRec { va: r.va, refs: n, ctx_id: r.ctx_id, g_start: r.g_start, g_end: r.g_end })
+            n
+        }
+        CK_PROPERTY => {
+            let .Some(r) = s.prop_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.prop_objs.insert(id, PropObjRec { va: r.va, refs: n, read_only: r.read_only, data_id: r.data_id, ctx_id: r.ctx_id })
+            n
+        }
+        CK_TRACKED_PROPERTY => {
+            let .Some(r) = s.tracked_prop_objs.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.tracked_prop_objs.insert(id, move r)
+            n
+        }
+        CK_CONTEXT => ctx_com_addref(mut s, id)
+        CK_DOC_MGR => dm_com_addref(mut s, id)
+        CK_THREAD_MGR => tm_com_addref(mut s, id)
+        CK_IPP => {
+            let .Some(r) = s.ipp_objs.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.ipp_objs.insert(id, move r)
+            n
+        }
+        CK_CATEGORY_MGR => {
+            let .Some(r) = s.cat_mgr_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.cat_mgr_objs.insert(id, SimpleObjRec { va: r.va, refs: n })
+            n
+        }
+        CK_DISPLAY_ATTR_MGR => {
+            let .Some(r) = s.da_mgr_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.da_mgr_objs.insert(id, SimpleObjRec { va: r.va, refs: n })
+            n
+        }
+        CK_DISPLAY_ATTR_INFO => {
+            let .Some(r) = s.da_info_objs.lookup(id) else { return 0u32 }
+            let n = u32_sat_add(r.refs, 1u32)
+            s.da_info_objs.insert(id, DisplayAttrInfoObjRec { va: r.va, refs: n, guid: r.guid })
+            n
+        }
+        CK_LANG_BAR_MGR => {
+            let .Some(r) = s.lbm_objs.remove(id) else { return 0u32 }
+            r.refs = u32_sat_add(r.refs, 1u32)
+            let n = r.refs
+            s.lbm_objs.insert(id, move r)
+            n
+        }
+        _ => 0u32
+    }
+}
+
+priv fn com_release_dispatch(
+    mut s: MsctfExtState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return 0u32 }
+    let id = slot.id
+    match slot.kind {
+        CK_CLASS_FACTORY => {
+            let .Some(r) = s.class_factories.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.class_factories.insert(id, ClassFactoryRec { va: r.va, refs: n, dll_kind: r.dll_kind })
+                return n
+            }
+            if r.dll_kind == CF_DLL_MSCTFP { s.msctfp_active = u32_sat_sub(s.msctfp_active, 1u32) }
+            else if r.dll_kind == CF_DLL_MSIMTF { s.msimtf_active = u32_sat_sub(s.msimtf_active, 1u32) }
+            else if r.dll_kind == CF_DLL_TIPTSF { s.tiptsf_active = u32_sat_sub(s.tiptsf_active, 1u32) }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_PS_FACTORY => {
+            let .Some(r) = s.ps_factories.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.ps_factories.insert(id, SimpleObjRec { va: r.va, refs: n })
+                return n
+            }
+            s.msctfp_active = u32_sat_sub(s.msctfp_active, 1u32)
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_TEXT_INPUT_PANEL => {
+            let .Some(r) = s.tip_panels.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.tip_panels.insert(id, move r)
+                return n
+            }
+            s.tiptsf_active = u32_sat_sub(s.tiptsf_active, 1u32)
+            unregister_multi_com(mut s, r.va, 1u64)
+            let ptrs: Vec<u64> = Vec.with_capacity(r.sinks.len())
+            for pair in r.sinks { ptrs.push(pair.0) }
+            release_all_ptrs(mut s, ptrs)
+            0u32
+        }
+        CK_ACTIVE_IMM => {
+            let .Some(r) = s.active_imms.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.active_imms.insert(id, move r)
+                return n
+            }
+            s.msimtf_active = u32_sat_sub(s.msimtf_active, 1u32)
+            unregister_multi_com(mut s, r.base_va, 2u64)
+            0u32
+        }
+        CK_ENUM_COM => {
+            let .Some(r) = s.enum_coms.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.enum_coms.insert(id, move r)
+                return n
+            }
+            if r.iid == IID_IENUMINPUTCONTEXT {
+                s.msimtf_active = u32_sat_sub(s.msimtf_active, 1u32)
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            release_all_ptrs(mut s, r.items)
+            0u32
+        }
+        CK_ENUM_GUID => {
+            let .Some(r) = s.enum_guids.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.enum_guids.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_ENUM_PROP_VAL => {
+            let .Some(r) = s.enum_prop_vals.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.enum_prop_vals.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            for pair in r.items { var_release(mut s, pair.1) }
+            0u32
+        }
+        CK_ENUM_LANG_PROF => {
+            let .Some(r) = s.enum_lang_profs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.enum_lang_profs.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_ENUM_IPP => {
+            let .Some(r) = s.enum_ipps.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.enum_ipps.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_INPUT_SCOPE => {
+            let .Some(r) = s.scope_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.scope_objs.insert(id, ScopeObjRec { va: r.va, refs: n, data_id: r.data_id })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            scope_data_release(mut s, r.data_id)
+            0u32
+        }
+        CK_COMPARTMENT => {
+            let .Some(r) = s.comp_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.comp_objs.insert(id, CompObjRec { base_va: r.base_va, refs: n, cell_id: r.cell_id })
+                return n
+            }
+            unregister_multi_com(mut s, r.base_va, 2u64)
+            comp_cell_release(mut s, r.cell_id)
+            0u32
+        }
+        CK_COMPARTMENT_MGR => {
+            let .Some(r) = s.comp_mgr_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.comp_mgr_objs.insert(id, CompMgrObjRec { va: r.va, refs: n, store_id: r.store_id })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            comp_store_release(mut s, r.store_id)
+            0u32
+        }
+        CK_RANGE => {
+            let .Some(r) = s.range_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.range_objs.insert(id, RangeObjRec { va: r.va, refs: n, ctx_id: r.ctx_id, g_start: r.g_start, g_end: r.g_end })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            ctx_inner_release(mut s, r.ctx_id)
+            0u32
+        }
+        CK_PROPERTY => {
+            let .Some(r) = s.prop_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.prop_objs.insert(id, PropObjRec { va: r.va, refs: n, read_only: r.read_only, data_id: r.data_id, ctx_id: r.ctx_id })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            prop_data_release(mut s, r.data_id)
+            ctx_inner_release(mut s, r.ctx_id)
+            0u32
+        }
+        CK_TRACKED_PROPERTY => {
+            let .Some(r) = s.tracked_prop_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.tracked_prop_objs.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            for pid in r.prop_ids { prop_data_release(mut s, pid) }
+            ctx_inner_release(mut s, r.ctx_id)
+            0u32
+        }
+        CK_CONTEXT => ctx_com_release(mut s, id)
+        CK_DOC_MGR => dm_com_release(mut s, id)
+        CK_THREAD_MGR => tm_com_release(mut s, id)
+        CK_IPP => {
+            let .Some(r) = s.ipp_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.ipp_objs.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.base_va, 3u64)
+            if r.sink_id != 0u32 { sink_table_release(mut s, r.sink_id) }
+            0u32
+        }
+        CK_CATEGORY_MGR => {
+            let .Some(r) = s.cat_mgr_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.cat_mgr_objs.insert(id, SimpleObjRec { va: r.va, refs: n })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_DISPLAY_ATTR_MGR => {
+            let .Some(r) = s.da_mgr_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.da_mgr_objs.insert(id, SimpleObjRec { va: r.va, refs: n })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_DISPLAY_ATTR_INFO => {
+            let .Some(r) = s.da_info_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                let n = r.refs - 1u32
+                s.da_info_objs.insert(id, DisplayAttrInfoObjRec { va: r.va, refs: n, guid: r.guid })
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            0u32
+        }
+        CK_LANG_BAR_MGR => {
+            let .Some(r) = s.lbm_objs.remove(id) else { return 0u32 }
+            if r.refs > 1u32 {
+                r.refs -= 1u32
+                let n = r.refs
+                s.lbm_objs.insert(id, move r)
+                return n
+            }
+            unregister_multi_com(mut s, r.va, 1u64)
+            let ptrs: Vec<u64> = Vec.new()
+            for ck in copy_u32_keys(r.sinks.keys_view()) {
+                if r.sinks.lookup(ck) is .Some(p) { ptrs.push(p) }
+            }
+            release_all_ptrs(mut s, ptrs)
+            0u32
+        }
+        _ => 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable thunk dispatcher (`0..277`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_vthunk_args(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed { return res_hr(E_UNEXPECTED) }
+    if tid < 11u32 {
+        return match tid {
+            VT_UNK_QI => res_hr(com_qi_dispatch(mut s, a.rcx, a.rdx, a.r8))
+            VT_UNK_ADDREF => res_u32(com_add_ref_dispatch(mut s, a.rcx))
+            VT_UNK_RELEASE => res_u32(com_release_dispatch(mut s, a.rcx))
+            VT_CF_CREATE_INSTANCE => res_hr(cf_create_instance(mut s, a.rcx, a.rdx, a.r8, a.r9))
+            VT_CF_LOCK_SERVER => res_hr(cf_lock_server(mut s, a.rcx, low_i32(a.rdx)))
+            VT_PSF_CREATE_PROXY => {
+                write_null_out(a.r9)
+                write_null_out(a.arg(4u64))
+                res_hr(E_NOTIMPL)
+            }
+            VT_PSF_CREATE_STUB => {
+                write_null_out(a.r9)
+                res_hr(E_NOTIMPL)
+            }
+            VT_ENUM_CLONE => res_hr(enum_clone(mut s, a.rcx, a.rdx))
+            VT_ENUM_NEXT => res_hr(enum_next(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+            VT_ENUM_RESET => res_hr(enum_reset(mut s, a.rcx))
+            VT_ENUM_SKIP => res_hr(enum_skip(mut s, a.rcx, low_u32(a.rdx)))
+            _ => res_hr(E_NOTIMPL)
+        }
+    }
+    if tid < VT_PUMP_START {
+        return res_hr(tip_dispatch(mut s, tid, a.rcx, a.rdx, a.r8, a.r9))
+    }
+    if tid < VT_AIMM_BASE {
+        return res_hr(pump_dispatch(mut s, tid, a.rcx, a.rdx))
+    }
+    if tid < VT_AIMM_END {
+        return res_hr(aimm_dispatch(mut s, tid, a))
+    }
+    if tid < VT_SRC_ADVISE {
+        return res_hr(input_scope_dispatch(mut s, tid, a.rcx, a.rdx, a.r8))
+    }
+    if tid < VT_SS_ADVISE_SINGLE {
+        return res_hr(src_dispatch(mut s, tid, a))
+    }
+    if tid < VT_CM_GET {
+        return res_hr(ss_dispatch(mut s, tid, a))
+    }
+    if tid < VT_COMP_SET_VALUE {
+        return res_hr(cm_dispatch(mut s, tid, a))
+    }
+    if tid == VT_COMP_SET_VALUE {
+        return res_hr(comp_set_value(mut s, a.rcx, a.r8))
+    }
+    if tid == VT_COMP_GET_VALUE {
+        return res_hr(comp_get_value(mut s, a.rcx, a.rdx))
+    }
+    if tid < VT_PROP_GET_TYPE {
+        return res_hr(range_dispatch(mut s, tid, a))
+    }
+    if tid < VT_CTX_REQ_EDIT {
+        return res_hr(prop_dispatch(mut s, tid, a))
+    }
+    if tid < VT_DM_CREATE_CTX {
+        return res_hr(ctx_dispatch(mut s, tid, a))
+    }
+    if tid < VT_TM_ACTIVATE {
+        return res_hr(dm_dispatch(mut s, tid, a))
+    }
+    if tid < VT_UI_BEGIN {
+        return res_hr(tm_dispatch(mut s, tid, a))
+    }
+    if tid < VT_KS_ADVISE {
+        return res_hr(ui_elem_dispatch(mut s, tid, a))
+    }
+    if tid < VT_LBI_ENUM {
+        return res_hr(ks_dispatch(mut s, tid, a))
+    }
+    if tid < VT_IPP_REGISTER {
+        return res_hr(lbi_dispatch(mut s, tid, a))
+    }
+    if tid < VT_IPPM_ACTIVATE {
+        return res_hr(ipp_dispatch(mut s, tid, a))
+    }
+    if tid < VT_CAT_REG {
+        return res_hr(ippm_dispatch(mut s, tid, a))
+    }
+    if tid < VT_DAI_GET_GUID {
+        return res_hr(cat_dispatch(mut s, tid, a))
+    }
+    if tid < VT_DAM_ON_UPDATE {
+        return res_hr(dai_dispatch(mut s, tid, a.rcx, a.rdx))
+    }
+    if tid < VT_LBM_ADVISE {
+        return res_hr(dam_dispatch(mut s, tid, a))
+    }
+    if tid < VTHUNK_COUNT.to_u32() {
+        return res_hr(lbm_dispatch(mut s, tid, a))
+    }
+    res_hr(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// Export dispatch (`0..75`, split into 0..40 and 40..75)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_export_lo(
+    mut s: MsctfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    match id {
+        // msctf.dll (0..27)
+        0u32 => .Some(res_hr(input_scope_set(mut s, a.rcx, low_i32(a.rdx))))
+        1u32 => .Some(res_hr(input_scope_set_xml(mut s, a.rcx, a.rdx)))
+        2u32 => .Some(res_hr(input_scope_set_many(
+            mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64),
+        )))
+        3u32 => .Some(res_hr(tf_cuas_app_fix(mut s, a.rcx)))
+        4u32 => .Some(res_u32(tf_check_thread_input_idle(mut s, low_u32(a.rcx), low_u32(a.rdx))))
+        5u32 => .Some(res_hr(tf_create_cat_mgr(mut s, a.rcx)))
+        6u32 => .Some(res_u64(tf_create_cic_load_mutex(a.rcx)))
+        7u32 => .Some(res_hr(tf_create_da_mgr(mut s, a.rcx)))
+        8u32 => .Some(res_hr(tf_create_ipp(mut s, a.rcx)))
+        9u32 => .Some(res_hr(tf_create_langbar_item_mgr(mut s, a.rcx)))
+        10u32 => .Some(res_hr(tf_create_lbm(mut s, a.rcx)))
+        11u32 => .Some(res_hr(tf_create_thread_mgr(mut s, a.rcx)))
+        12u32 => .Some(res_hr(global_compartment_mgr(mut s, a.rcx)))
+        13u32 => .Some(res_hr(input_scope_get_interface(mut s, a.rcx, a.rdx)))
+        14u32 => .Some(res_u64(tf_get_lang_icon(mut s, low_u16(a.rcx), a.rdx, low_u32(a.r8))))
+        15u32 => .Some(res_i32(tf_get_mlng_hkl(s, low_i32(a.rcx), a.rdx, a.r8, low_i32(a.r9))))
+        16u32 => .Some(res_i32(tf_get_mlng_icon_index(mut s, low_i32(a.rcx))))
+        17u32 => .Some(res_i32(tf_get_thread_flags(mut s, low_u32(a.rcx), a.rdx, a.r8, a.r9)))
+        18u32 => .Some(res_hr(tf_get_thread_mgr(mut s, a.rcx)))
+        19u32 => .Some(res_u64(tf_inat_extract_icon(s, low_i32(a.rcx))))
+        20u32 => .Some(res_hr(tf_init_mlng_info(mut s)))
+        21u32 => .Some(res_i32(tf_init_system(mut s)))
+        22u32 => {
+            mlng_invalidate_cache(mut s)
+            .Some(res_hr(S_OK))
+        }
+        23u32 => .Some(res_hr(S_OK)) // TF_InvalidAssemblyListCacheIfExist
+        24u32 => .Some(res_i32(tf_is_ctfmon_running(s)))
+        25u32 => .Some(res_i32(tf_mlng_info_count(s)))
+        26u32 => .Some(res_hr(MsctfExtHost.run_input_cpl()))
+        // msctfmonitor.dll (27..35)
+        27u32 => .Some(res_hr(mon_can_unload(s)))
+        28u32 => .Some(res_hr(msctfmonitor_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        29u32 | 30u32 => .Some(res_hr(S_OK)) // DllRegisterServer / DllUnregisterServer
+        31u32 => .Some(res_i32(mon_do_monitor(mut s, low_u32(a.rcx))))
+        32u32 => .Some(res_hr(mon_init_local(mut s, low_u32(a.rcx))))
+        33u32 | 34u32 => .Some(res_hr(mon_uninit_local(mut s)))
+        // msctfp.dll (35..40)
+        35u32 => .Some(res_hr(msctfp_can_unload(s)))
+        36u32 => .Some(res_hr(msctfp_dll_get_class_object(mut s, a.rcx, a.rdx, a.r8)))
+        37u32 | 38u32 => .Some(res_hr(S_OK))
+        39u32 => {
+            msctfp_get_proxy_dll_info(mut s, a.rcx, a.rdx)
+            .Some(res_u64(0u64))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_export_hi(
+    mut s: MsctfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    match id {
+        // msimtf.dll (40..46)
+        40u32 => .Some(res_hr(msimtf_can_unload(s)))
+        41u32 => .Some(res_hr(msimtf_dll_get_class_object(mut s, a.rcx, a.rdx, a.r8)))
+        42u32 | 43u32 => .Some(res_hr(S_OK))
+        44u32 => .Some(res_i32(msimtf_is_guid_map_enable(a.rdx)))
+        45u32 => .Some(res_i32(FALSE_BOOL)) // MsimtfIsWindowFiltered
+        // tiptsf.dll (46..57)
+        46u32 => .Some(res_hr(E_NOTIMPL)) // AdviseHook
+        47u32 => .Some(res_hr(tiptsf_can_unload(s)))
+        48u32 => .Some(res_hr(tiptsf_dll_get_class_object(mut s, a.rcx, a.rdx, a.r8)))
+        49u32 | 50u32 => .Some(res_hr(S_OK))
+        51u32 => .Some(res_hr(tiptsf_end_caret(mut s, a.rcx)))
+        52u32 | 53u32 => .Some(res_hr(S_OK)) // ProcessCaretEvents / ProcessCiceroCaretEvent
+        54u32 => .Some(res_i64(0i64)) // RestrictedModeMsgWndProc
+        55u32 => .Some(res_hr(tiptsf_start_caret(mut s, a.rcx)))
+        56u32 => .Some(res_hr(E_NOTIMPL)) // UnadviseHook
+        // winnls32.dll (57..75)
+        57u32 | 67u32 | 68u32 => .Some(res_i64(winnls_send_ime_message_ex(mut s, a.rcx, a.rdx)))
+        58u32 | 61u32 => .Some(res_i32(winnls_imp_get_a(s, a.rdx)))
+        59u32 | 63u32 => .Some(res_i32(winnls_imp_query_a(s, a.rcx)))
+        60u32 | 65u32 => .Some(res_i32(winnls_imp_set_a(mut s, a.rcx, a.rdx)))
+        62u32 => .Some(res_i32(winnls_imp_get_w(s, a.rdx)))
+        64u32 => .Some(res_i32(winnls_imp_query_w(s, a.rcx)))
+        66u32 => .Some(res_i32(winnls_imp_set_w(mut s, a.rcx, a.rdx)))
+        69u32 | 72u32 => .Some(res_i32(winnls_enable_ime(mut s, a.rcx, low_i32(a.rdx))))
+        70u32 | 73u32 => .Some(res_i32(winnls_get_enable_status(s, a.rcx)))
+        71u32 | 74u32 => .Some(res_u32(0u32)) // WINNLS32GetIMEHotKey / WINNLSGetIMEHotkey
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense export slot `id` (`0..EXPORT_COUNT`) with the ambient `MsctfExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut s: MsctfExtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 40u32 { dispatch_export_lo(mut s, id, args) }
+    else { dispatch_export_hi(mut s, id, args) }
+}
+
+/// Dispatch any synthetic VA owned by `win32_msctf_ext` (exports, COM vtable
+/// thunks in `[VTHUNK_BASE, VTHUNK_END)`, and `MARSHAL_WNDPROC_VA`).
+pub fn dispatch_va_with_host(
+    mut s: MsctfExtState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed { return .None }
+    if export_id_from_va(va) is .Some(id) {
+        return dispatch_by_id_with_host(mut s, id, args)
+    }
+    if is_vthunk_va(va) {
+        let tid = low_u32((va - VTHUNK_BASE) / DISPATCH_STRIDE)
+        return .Some(dispatch_vthunk_args(mut s, tid, args))
+    }
+    if is_marshal_wndproc_va(va) {
+        let r = dispatch_marshal_wndproc(mut s, args.rcx, low_u32(args.rdx), args.r8, args.r9)
+        return .Some(res_i64(r))
+    }
+    .None
+}
+
+/// Dispatch any synthetic VA owned by `win32_msctf_ext` using the fail-closed
+/// `MsctfExtHost.Unavailable` layer.
+pub fn dispatch_va(
+    mut s: MsctfExtState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { MsctfExtHost.Unavailable } {
+        dispatch_va_with_host(mut s, va, args)
+    }
+}
+
+/// Alias for `dispatch_va_with_host` matching sibling `win32-*` packages.
+pub fn dispatch_token_with_host(
+    mut s: MsctfExtState,
+    token: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    dispatch_va_with_host(mut s, token, args)
+}
+
+/// Alias for `dispatch_va` matching sibling `win32-*` packages.
+pub fn dispatch_token(
+    mut s: MsctfExtState,
+    token: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut s, token, args)
+}
+
+/// Dispatch `(dll, name)` using the ambient `MsctfExtHost`.
+pub fn dispatch_by_name(
+    mut s: MsctfExtState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut s, id, args)
+}

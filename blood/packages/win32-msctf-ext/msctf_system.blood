@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msctf/{mlng,system,retail,cuas376,
+// lang447}.rs and Wine 12.0-rc2 dlls/msctf/msctf.c.
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// and the Wine project authors.
+
+/// `msctf.dll` system, multilingual layout, thread-flags, CUAS app-fix, and
+/// language-icon exports (`TF_InitMlngInfo`, `TF_MlngInfoCount`, `TF_GetMlngHKL`,
+/// `TF_GetMlngIconIndex`, `TF_InatExtractIcon`, `TF_GetGlobalCompartment`,
+/// `TF_InvalidAssemblyListCache`, `TF_CreateCicLoadMutex`, `TF_InitSystem`,
+/// `TF_IsCtfmonRunning`, `TF_RunInputCPL`, `TF_GetThreadFlags`, `TF_CUASAppFix`,
+/// and `TF_GetLangIcon`).
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// mlng.rs: multilingual layout snapshot & indicator icons
+// ---------------------------------------------------------------------------
+
+priv fn destroy_mlng_icons(icons: [u64]) needs { MsctfExtHost } {
+    for i in 0u64..icons.len() {
+        if icons[i] != 0u64 { let _ = MsctfExtHost.destroy_icon(icons[i]) }
+    }
+}
+
+@overflow(wrap)
+priv fn u8_wrap_mul_add(a: u8, m: u8, add: u8) -> u8 { a * m + add }
+
+priv fn create_mlng_lang_icon(lang_id: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let and_mask: [u8; 32] = [0u8; 32]
+    let xor = std.bytes.Bytes.with_capacity(16u64 * 16u64 * 4u64)
+    let r = u8_wrap_mul_add((lang_id & 0xFFu16).to_u8(), 37u8, 48u8)
+    let g = u8_wrap_mul_add(((lang_id >> 8) & 0xFFu16).to_u8(), 53u8, 96u8)
+    let b = 0xCCu8
+    let lid = lang_id.to_u64()
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let border = x == 0u64 || y == 0u64 || x == 15u64 || y == 15u64
+            let sh = (x + y) & 15u64
+            let glyph = x >= 4u64 && x <= 11u64 && y >= 4u64 && y <= 11u64 && (((lid >> sh) & 1u64) != 0u64)
+            if border {
+                xor.push_byte(0x40u8); xor.push_byte(0x20u8); xor.push_byte(0x10u8); xor.push_byte(0xFFu8)
+            } else if glyph {
+                xor.push_byte(0xFFu8); xor.push_byte(0xFFu8); xor.push_byte(0xFFu8); xor.push_byte(0xFFu8)
+            } else {
+                xor.push_byte(b); xor.push_byte(g); xor.push_byte(r); xor.push_byte(0xFFu8)
+            }
+        }
+    }
+    let xor_vec = std.bytes.Bytes.into_vec(move xor)
+    let saved = win32_rt_base.tls_get_last_error()
+    let hicon = MsctfExtHost.create_icon_32bpp(16i32, 16i32, and_mask, xor_vec)
+    win32_rt_base.tls_set_last_error(saved)
+    hicon
+}
+
+priv fn mlng_capture(mut s: MsctfExtState) -> Result<Vec<MlngLayoutRec>, i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(handles) = MsctfExtHost.get_keyboard_layout_list() else { return .Err(E_FAIL) }
+    if handles.is_empty() { return .Err(E_FAIL) }
+    let tmp = alloc_guest_obj(mut s, 260u64 * 2u64)
+    let items: Vec<MlngLayoutRec> = Vec.with_capacity(handles.len())
+    for i in 0u64..handles.len() {
+        let h = handles[i]
+        let label: Vec<u16> = Vec.new()
+        let got_size = if tmp != 0u64 { MsctfExtHost.imm_get_description_w(h, tmp, 260u32) } else { 0u32 }
+        if got_size == 0u32 {
+            let txt = profiles_layout_label(mut s, h) ?? ""
+            label = str_to_utf16_units(txt)
+        } else {
+            let n = std.num.min(got_size.to_u64(), 260u64)
+            for j in 0u64..n { label.push(guest_rd_u16(tmp + j * 2u64) ?? 0u16) }
+        }
+        items.push(MlngLayoutRec { handle: h, label, icon_index: .None })
+    }
+    if tmp != 0u64 { free_guest_obj(mut s, tmp) }
+    .Ok(move items)
+}
+
+priv fn mlng_invalidate_cache(mut s: MsctfExtState) needs { MsctfExtHost } {
+    s.mlng_gen = u64_wrap_add(s.mlng_gen, 1u64)
+    s.mlng_inited = false
+    s.mlng_layouts = Vec.new()
+    let old = std.mem.replace(mut s.mlng_icons, Vec.new())
+    destroy_mlng_icons(old)
+}
+
+priv fn tf_init_mlng_info(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let res = mlng_capture(mut s)
+    win32_rt_base.tls_set_last_error(saved)
+    match res {
+        .Ok(list) => {
+            s.mlng_gen = u64_wrap_add(s.mlng_gen, 1u64)
+            s.mlng_inited = true
+            s.mlng_layouts = move list
+            let old = std.mem.replace(mut s.mlng_icons, Vec.new())
+            destroy_mlng_icons(old)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn tf_mlng_info_count(s: MsctfExtState) -> i32 {
+    if s.mlng_inited { low_i32(s.mlng_layouts.len()) } else { 0i32 }
+}
+
+priv fn tf_get_mlng_hkl(
+    s: MsctfExtState,
+    index: i32,
+    hkl_va: u64,
+    label_va: u64,
+    capacity: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if index < 0i32 || !s.mlng_inited { return FALSE_BOOL }
+    let idx = index.to_u64()
+    if idx >= s.mlng_layouts.len() { return FALSE_BOOL }
+    let handle = s.mlng_layouts[idx].handle
+    let text = clone_u16_vec(s.mlng_layouts[idx].label)
+    if hkl_va != 0u64 && !mem_writable(hkl_va, 8u64) { return FALSE_BOOL }
+    let count: u64 = 0u64
+    if label_va != 0u64 {
+        if capacity <= 0i32 { return FALSE_BOOL }
+        count = std.num.min(text.len(), capacity.to_u64() - 1u64)
+        if count != 0u64 && count < text.len() && text[count - 1u64] >= 0xD800u16 && text[count - 1u64] <= 0xDBFFu16 {
+            count -= 1u64
+        }
+        if !mem_writable(label_va, 2u64 * (count + 1u64)) { return FALSE_BOOL }
+    }
+    if hkl_va != 0u64 { let _ = guest_wr_u64(hkl_va, handle) }
+    if label_va != 0u64 {
+        for i in 0u64..count { let _ = guest_wr_u16(label_va + i * 2u64, text[i]) }
+        let _ = guest_wr_u16(label_va + count * 2u64, 0u16)
+    }
+    TRUE_BOOL
+}
+
+priv fn tf_get_mlng_icon_index(mut s: MsctfExtState, index: i32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if index < 0i32 || !s.mlng_inited { return -1i32 }
+    let idx = index.to_u64()
+    if idx >= s.mlng_layouts.len() { return -1i32 }
+    if s.mlng_layouts[idx].icon_index is .Some(existing) { return existing }
+    let lang_id = low_u16(s.mlng_layouts[idx].handle)
+    let gen = s.mlng_gen
+    let hicon = create_mlng_lang_icon(lang_id)
+    if hicon == 0u64 { return -1i32 }
+    if s.mlng_gen != gen || !s.mlng_inited || idx >= s.mlng_layouts.len() {
+        let _ = MsctfExtHost.destroy_icon(hicon)
+        return -1i32
+    }
+    if s.mlng_layouts[idx].icon_index is .Some(existing) {
+        let _ = MsctfExtHost.destroy_icon(hicon)
+        return existing
+    }
+    let icon_idx = low_i32(s.mlng_icons.len())
+    s.mlng_icons.push(hicon)
+    s.mlng_layouts[idx].icon_index = .Some(icon_idx)
+    icon_idx
+}
+
+priv fn tf_inat_extract_icon(s: MsctfExtState, index: i32) -> u64 needs { MsctfExtHost } {
+    if index < 0i32 { return 0u64 }
+    let idx = index.to_u64()
+    if idx >= s.mlng_icons.len() { return 0u64 }
+    let hicon = s.mlng_icons[idx]
+    if hicon == 0u64 { return 0u64 }
+    MsctfExtHost.copy_icon(hicon)
+}
+
+// ---------------------------------------------------------------------------
+// system.rs: TF_GetGlobalCompartment, CicLoadMutex, InitSystem, IsCtfmonRunning
+// ---------------------------------------------------------------------------
+
+priv fn tf_create_cic_load_mutex(pf_winlogon: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if pf_winlogon != 0u64 {
+        if !mem_writable(pf_winlogon, 4u64) {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let _ = guest_wr_i32(pf_winlogon, FALSE_BOOL)
+    }
+    MsctfExtHost.create_mutex_w(r"Local\MSCTF.CicLoadMutex")
+}
+
+priv fn tf_init_system(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tf_init_mlng_info(mut s) < 0i32 { return FALSE_BOOL }
+    s.tsf_system_inited = true
+    TRUE_BOOL
+}
+
+priv fn tf_is_ctfmon_running(s: MsctfExtState) -> i32 {
+    if s.tsf_system_inited { TRUE_BOOL } else { FALSE_BOOL }
+}
+
+// ---------------------------------------------------------------------------
+// retail.rs: TF_GetThreadFlags
+// ---------------------------------------------------------------------------
+
+priv const TF_TFLAG_LANGBAR_HIDDEN: u32 = 0x0000_0001u32
+priv const TF_TFLAG_IMMERSIVEMODE: u32 = 0x0000_0004u32
+priv const TF_TFLAG_UIELEMENTENABLEDONLY: u32 = 0x1000_0000u32
+
+priv fn ensure_current_thread_tls(mut s: MsctfExtState, tid: u32) -> ThreadTlsRec needs { MsctfExtHost } {
+    if s.thread_tls.lookup(tid) is .Some(rec) { return rec }
+    let rec = ThreadTlsRec {
+        pid: MsctfExtHost.current_pid()
+        init_tick: MsctfExtHost.get_tick_count()
+        tracked: MsctfExtHost.is_thread_alive(tid).is_some()
+    }
+    if tid != 0u32 { s.thread_tls.insert(tid, rec) }
+    rec
+}
+
+priv fn retire_thread_tls(mut s: MsctfExtState, tid: u32) {
+    let _ = s.thread_tls.remove(tid)
+}
+
+priv fn compute_thread_flags(s: MsctfExtState, tid: u32) -> u32 {
+    let af = tm_active_flags_for_tid(s, tid)
+    let ff = s.floating_flags
+    let f1 = 0u32
+    if (ff & TF_SFT_HIDDEN) != 0u32 { f1 |= TF_TFLAG_LANGBAR_HIDDEN }
+    if (af & TF_TMF_IMMERSIVEMODE) != 0u32 { f1 |= TF_TFLAG_IMMERSIVEMODE }
+    if (af & TF_TMAE_UIELEMENTENABLEDONLY) != 0u32 { f1 |= TF_TFLAG_UIELEMENTENABLEDONLY }
+    f1
+}
+
+priv fn write_tf_outputs(p1: u64, p2: u64, p3: u64, f1: u32, f2: u32, f3: u32) needs { port_guest_mem.GuestMemSys } {
+    if p2 != 0u64 { let _ = guest_wr_u32(p2, f2) }
+    if p1 != 0u64 { let _ = guest_wr_u32(p1, f1) }
+    if p3 != 0u64 { let _ = guest_wr_u32(p3, f3) }
+}
+
+priv fn tf_get_thread_flags(
+    mut s: MsctfExtState,
+    dw_tid: u32,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if (p1 != 0u64 && !mem_writable(p1, 4u64))
+        || (p2 != 0u64 && !mem_writable(p2, 4u64))
+        || (p3 != 0u64 && !mem_writable(p3, 4u64))
+    {
+        return FALSE_BOOL
+    }
+    let cur_tid = MsctfExtHost.current_tid()
+    if cur_tid == 0u32 {
+        write_tf_outputs(p1, p2, p3, 0u32, 0u32, 0u32)
+        return FALSE_BOOL
+    }
+    let cur_rec = ensure_current_thread_tls(mut s, cur_tid)
+    if dw_tid == cur_tid {
+        write_tf_outputs(p1, p2, p3, compute_thread_flags(s, cur_tid), cur_rec.pid, cur_rec.init_tick)
+        return TRUE_BOOL
+    }
+    if dw_tid != 0u32 && s.thread_tls.lookup(dw_tid) is .Some(rec) {
+        let alive = !rec.tracked || MsctfExtHost.is_thread_alive(dw_tid) == .Some(true)
+        if alive {
+            write_tf_outputs(p1, p2, p3, compute_thread_flags(s, dw_tid), rec.pid, rec.init_tick)
+            return TRUE_BOOL
+        }
+        let _ = s.thread_tls.remove(dw_tid)
+    }
+    write_tf_outputs(p1, p2, p3, 0u32, 0u32, 0u32)
+    FALSE_BOOL
+}
+
+// ---------------------------------------------------------------------------
+// cuas376.rs: TF_CUASAppFix (exact 21-entry retail table)
+// ---------------------------------------------------------------------------
+
+priv const MAX_APP_FIX_BYTES: u64 = 4096u64
+priv const CUAS_ENABLE_IME_ON_PROTECTED_CODE: u32 = 0x0000_0200u32
+priv const CI_APPCOMPAT_PROTECTED_IME: u64 = 0x4000u64
+
+priv const CUAS_FLAG_TABLE: [(str, u32); 21] = [
+    ("DelayFirstActivateKeyboardLayout", 0x0000_0002u32)
+    ("COMLessCUAS", 0x0000_0004u32)
+    ("ConvertReadingString", 0x0000_0008u32)
+    ("ReverseIMEMessageForKorean", 0x0000_0010u32)
+    ("DisableFallbackDocumentMgr", 0x0000_0020u32)
+    ("RecoverCoInitiailizeRefCountInImm32", 0x0000_0040u32) // exact retail spelling
+    ("IgnoreSetContextLPARAM", 0x0000_0080u32)
+    ("NoResetStartCompositionForKorean", 0x0000_0100u32)
+    ("EnableIMEonProtectedCode", 0x0000_0200u32)
+    ("AppendStringForSetComposition", 0x0000_0400u32)
+    ("DisableDocFeedOnFallbackContext", 0x0000_0800u32)
+    ("EnableCtfAssociateFocusAlways", 0x0000_1000u32)
+    ("UseWMCHARForProgrammaticTextInsertion", 0x0000_2000u32)
+    ("AllowContextToFocusIndirectRelation", 0x0000_4000u32)
+    ("RetainCompositionOnFocusChange", 0x0000_8000u32)
+    ("ModernChromeITextStoreACP", 0x0001_0000u32)
+    ("MsctfApiCallLog", 0x8000_0000u32)
+    ("Imm32ApiCallLog", 0x4000_0000u32)
+    ("User32ApiCallLog", 0x2000_0000u32)
+    ("CheckImmInputContext", 0x0004_0000u32)
+    ("FallBackToTSF1IME", 0x0002_0000u32)
+]
+
+priv fn parse_cuas_app_fix(input: [u8]) -> Option<u32> {
+    if input.is_empty() { return .None }
+    let flags = 0u32
+    let pos = 0u64
+    while pos < input.len() {
+        let matched = for i in 0u64..21u64 {
+            let e = CUAS_FLAG_TABLE[i]
+            if eq_ascii_ci_prefix(input, pos, e.0) {
+                flags |= e.1
+                pos += e.0.len()
+                break true
+            }
+        } else { false }
+        if !matched { return .None }
+        while pos < input.len() && input[pos] == 32u8 { pos += 1u64 }
+    }
+    .Some(flags)
+}
+
+priv fn tf_cuas_app_fix(mut s: MsctfExtState, psz_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if psz_va == 0u64 { return E_INVALIDARG }
+    let .Some(bytes) = read_terminated_u8(psz_va, MAX_APP_FIX_BYTES) else { return E_INVALIDARG }
+    let .Some(flags) = parse_cuas_app_fix(bytes) else { return E_INVALIDARG }
+    if (flags & ~CUAS_ENABLE_IME_ON_PROTECTED_CODE) != 0u32 { return E_NOTIMPL }
+    let next = s.cuas_flags | flags
+    if (next & CUAS_ENABLE_IME_ON_PROTECTED_CODE) != 0u32 {
+        if !MsctfExtHost.ctf_imm_enable_protected_code() {
+            let teb = win32_rt_base.tls_get_teb()
+            if teb == 0u64 { return E_NOTIMPL }
+            let .Some(ci_va) = checked_add64(teb, win32_abi_core.TEB_WIN32_CLIENT_INFO) else { return E_NOTIMPL }
+            let cur = guest_rd_u64(ci_va) ?? 0u64
+            let _ = guest_wr_u64(ci_va, cur | CI_APPCOMPAT_PROTECTED_IME)
+        }
+    }
+    s.cuas_flags = next
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// lang447.rs: TF_GetLangIcon
+// ---------------------------------------------------------------------------
+
+priv const LOCALE_SLANGUAGE: u32 = 0x0000_0002u32
+priv const LOCALE_SABBREVLANGNAME: u32 = 0x0000_0003u32
+priv const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000u32
+priv const STRSAFE_MAX_CCH: u32 = 0x7FFF_FFFFu32
+priv const SM_CXSMICON: i32 = 49i32
+priv const SM_CYSMICON: i32 = 50i32
+priv const COLOR_HIGHLIGHT: i32 = 13i32
+priv const COLOR_HIGHLIGHTTEXT: i32 = 14i32
+priv const DT_LANG_ICON: u32 = 0x25u32
+
+priv fn has_assembly_lang(mut s: MsctfExtState, langid: u16) -> bool needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tf_mlng_info_count(s) <= 0i32 { let _ = tf_init_mlng_info(mut s) }
+    if langid == 0u16 { return false }
+    if s.mlng_inited {
+        for i in 0u64..s.mlng_layouts.len() {
+            if low_u16(s.mlng_layouts[i].handle) == langid { return true }
+        }
+    }
+    if MsctfExtHost.get_keyboard_layout_list() is .Some(hkls) {
+        for i in 0u64..hkls.len() {
+            if low_u16(hkls[i]) == langid { return true }
+        }
+    }
+    profiles_has_language(mut s, langid)
+}
+
+priv fn resolve_assembly_name(langid: u16) -> Vec<u16> needs { MsctfExtHost } {
+    if MsctfExtHost.get_locale_info_w(langid.to_u32(), LOCALE_SLANGUAGE) is .Some(u) {
+        if !u.is_empty() { return u }
+    }
+    str_to_utf16_units("Unknown Language")
+}
+
+priv fn resolve_lang_abbrev(langid: u16) -> Vec<u8> needs { MsctfExtHost } {
+    if MsctfExtHost.get_locale_info_w(langid.to_u32(), LOCALE_NOUSEROVERRIDE | LOCALE_SABBREVLANGNAME) is .Some(wu) {
+        if !wu.is_empty() {
+            if MsctfExtHost.encode_ansi(wu) is .Some(ab) {
+                if !ab.is_empty() {
+                    let take = std.num.min(ab.len(), 2u64)
+                    let out: Vec<u8> = Vec.with_capacity(take)
+                    for i in 0u64..take { out.push(ab[i]) }
+                    return out
+                }
+            }
+        }
+    }
+    let fb: Vec<u8> = Vec.with_capacity(2u64)
+    fb.push(63u8); fb.push(63u8)
+    fb
+}
+
+priv fn inat_create_icon_by_size(langid: u16, cx: i32, cy: i32, lf: [u8; 60]) -> u64 needs { MsctfExtHost } {
+    let abbrev = resolve_lang_abbrev(langid)
+    let hfont = MsctfExtHost.create_font_indirect_a(lf)
+    if hfont == 0u64 { return 0u64 }
+    let hdc_screen = MsctfExtHost.get_dc(0u64)
+    if hdc_screen == 0u64 { let _ = MsctfExtHost.delete_object(hfont); return 0u64 }
+    let hdc_mem = MsctfExtHost.create_compatible_dc(hdc_screen)
+    let hbm_color = MsctfExtHost.create_compatible_bitmap(hdc_screen, cx, cy)
+    let _ = MsctfExtHost.release_dc(0u64, hdc_screen)
+    let hicon = 0u64
+    if hbm_color != 0u64 && hdc_mem != 0u64 {
+        let hbm_mask = MsctfExtHost.create_mono_bitmap(cx, cy)
+        if hbm_mask != 0u64 {
+            let old_bm = MsctfExtHost.select_object(hdc_mem, hbm_color)
+            if old_bm != 0u64 {
+                let _ = MsctfExtHost.set_bk_color(hdc_mem, MsctfExtHost.get_sys_color(COLOR_HIGHLIGHT))
+                let _ = MsctfExtHost.set_text_color(hdc_mem, MsctfExtHost.get_sys_color(COLOR_HIGHLIGHTTEXT))
+                let _ = MsctfExtHost.fill_opaque_rect(hdc_mem, cx, cy)
+                let old_font = MsctfExtHost.select_object(hdc_mem, hfont)
+                let _ = MsctfExtHost.draw_centered_text_a(hdc_mem, abbrev, cx, cy, DT_LANG_ICON)
+                if MsctfExtHost.select_object(hdc_mem, hbm_mask) != 0u64 {
+                    let _ = MsctfExtHost.pat_blt_black(hdc_mem, cx, cy)
+                    let _ = MsctfExtHost.select_object(hdc_mem, old_bm)
+                    if old_font != 0u64 { let _ = MsctfExtHost.select_object(hdc_mem, old_font) }
+                    hicon = MsctfExtHost.create_icon_indirect(hbm_mask, hbm_color)
+                } else {
+                    let _ = MsctfExtHost.select_object(hdc_mem, old_bm)
+                    if old_font != 0u64 { let _ = MsctfExtHost.select_object(hdc_mem, old_font) }
+                }
+            }
+            let _ = MsctfExtHost.delete_object(hbm_mask)
+        }
+    }
+    if hbm_color != 0u64 { let _ = MsctfExtHost.delete_object(hbm_color) }
+    if hdc_mem != 0u64 { let _ = MsctfExtHost.delete_dc(hdc_mem) }
+    let _ = MsctfExtHost.delete_object(hfont)
+    hicon
+}
+
+priv fn inat_create_icon(langid: u16) -> u64 needs { MsctfExtHost } {
+    let raw_cx = MsctfExtHost.get_system_metrics(SM_CXSMICON)
+    let raw_cy = MsctfExtHost.get_system_metrics(SM_CYSMICON)
+    let cx = if raw_cx < 1i32 { 1i32 } else { raw_cx }
+    let cy = if raw_cy < 1i32 { 1i32 } else { raw_cy }
+    let .Some(lf) = MsctfExtHost.get_icon_title_logfont_a() else { return 0u64 }
+    let tm_total = 0i32
+    let hdc = MsctfExtHost.get_dc(0u64)
+    if hdc != 0u64 {
+        let hfont = MsctfExtHost.create_font_indirect_a(lf)
+        if hfont != 0u64 {
+            let old = MsctfExtHost.select_object(hdc, hfont)
+            if MsctfExtHost.get_text_metrics_total_height_a(hdc) is .Some(tot) { tm_total = tot }
+            if old != 0u64 { let _ = MsctfExtHost.select_object(hdc, old) }
+            let _ = MsctfExtHost.delete_object(hfont)
+        }
+        let _ = MsctfExtHost.release_dc(0u64, hdc)
+    }
+    if cy.cast_unsigned() < tm_total.cast_unsigned() {
+        let h_val = ((cy.to_i64() * -7i64) / 10i64).to_i32().cast_unsigned()
+        lf[0] = (h_val & 0xFFu32).to_u8()
+        lf[1] = ((h_val >> 8) & 0xFFu32).to_u8()
+        lf[2] = ((h_val >> 16) & 0xFFu32).to_u8()
+        lf[3] = ((h_val >> 24) & 0xFFu32).to_u8()
+        lf[4] = 0u8; lf[5] = 0u8; lf[6] = 0u8; lf[7] = 0u8
+    }
+    inat_create_icon_by_size(langid, cx, cy, lf)
+}
+
+priv fn prepare_lang_name_units(name: [u16], cch_max: u32) -> Vec<u16> {
+    let max_chars = if cch_max > 0u32 { cch_max.to_u64() - 1u64 } else { 0u64 }
+    let copy_len = std.num.min(name.len(), max_chars)
+    if copy_len != 0u64 && copy_len < name.len() && name[copy_len - 1u64] >= 0xD800u16 && name[copy_len - 1u64] <= 0xDBFFu16 {
+        copy_len -= 1u64
+    }
+    let out: Vec<u16> = Vec.with_capacity(copy_len + 1u64)
+    for i in 0u64..copy_len { out.push(name[i]) }
+    out.push(0u16)
+    out
+}
+
+priv fn tf_get_lang_icon(
+    mut s: MsctfExtState,
+    langid: u16,
+    psz_va: u64,
+    cch_max: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let has_out = false
+    let units: Vec<u16> = Vec.new()
+    if psz_va != 0u64 {
+        has_out = true
+        if has_assembly_lang(mut s, langid) && cch_max > 0u32 && cch_max <= STRSAFE_MAX_CCH {
+            let name = resolve_assembly_name(langid)
+            units = prepare_lang_name_units(name, cch_max)
+        } else {
+            units.push(0u16)
+        }
+        let .Some(byte_len) = checked_mul64(units.len(), 2u64) else {
+            win32_rt_base.tls_set_last_error(saved_err)
+            return 0u64
+        }
+        if !mem_writable(psz_va, byte_len) {
+            win32_rt_base.tls_set_last_error(saved_err)
+            return 0u64
+        }
+    }
+    let hicon = inat_create_icon(langid)
+    if hicon == 0u64 {
+        win32_rt_base.tls_set_last_error(saved_err)
+        return 0u64
+    }
+    if has_out {
+        let byte_len = units.len() * 2u64
+        if !mem_writable(psz_va, byte_len) {
+            let _ = MsctfExtHost.destroy_icon(hicon)
+            win32_rt_base.tls_set_last_error(saved_err)
+            return 0u64
+        }
+        for i in 0u64..units.len() { let _ = guest_wr_u16(psz_va + i * 2u64, units[i]) }
+    }
+    win32_rt_base.tls_set_last_error(saved_err)
+    hicon
+}

@@ -1,0 +1,951 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{msctf/abi.rs,msctf/input_scope.rs,
+// msctf/thread_mgr/langbar.rs,msctfmonitor.rs,msctfp.rs,msimtf.rs,tiptsf.rs,
+// winnls32.rs} and Wine 12.0-rc2 include/{msctf.idl,ctfutb.idl,dimm.idl,
+// peninputpanel.idl,inputscope.idl,winnls32.h,ime.h} and dlls/{msctf,
+// msctfmonitor,msctfp,msimtf,tiptsf,winnls32}/.
+// Copyright 2001 Andreas Mohr; Copyright (C) 2005 Diego Petteno;
+// Copyright 2007 Jacek Caban for CodeWeavers;
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// Copyright 2010 Alexandre Julliard; Copyright 2010 Justin Chevrier;
+// Copyright 2015 Nikolay Sivov for CodeWeavers; Copyright 2021 Louis Lenders;
+// Copyright 2025 Alistair Leslie-Hughes; and the Wine project authors.
+
+/// Shared HRESULTs, Win32/TSF constants, COM IIDs/CLSIDs, vtable thunk IDs
+/// (`0..277`), and internal ref-counted COM/data record structs for `win32_msctf_ext`.
+/// Zero top-byte handle tag constants (dense `u32` IDs only).
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// HRESULTs & Win32 error/boolean constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+pub const RPC_E_WRONG_THREAD: i32 = -0x7FFE_FEF2 // 0x8001_010E
+pub const CONNECT_E_NOCONNECTION: i32 = -0x7FFB_FE00 // 0x8004_0200
+pub const CONNECT_E_ADVISELIMIT: i32 = -0x7FFB_FDFF // 0x8004_0201
+pub const CONNECT_E_CANNOTCONNECT: i32 = -0x7FFB_FDFE // 0x8004_0202
+pub const TF_E_NOLOCK: i32 = -0x7FFB_FDFF // 0x8004_0201
+pub const TF_E_NOSELECTION: i32 = -0x7FFB_FDFB // 0x8004_0205
+pub const TF_E_SYNCHRONOUS: i32 = -0x7FFB_FDF8 // 0x8004_0208
+pub const TF_E_STACKFULL: i32 = -0x7FFB_FAFF // 0x8004_0501
+pub const TF_E_NOPROVIDER: i32 = -0x7FFB_FAFD // 0x8004_0503
+pub const TF_E_DISCONNECTED: i32 = -0x7FFB_FAFC // 0x8004_0504
+pub const TF_E_INVALIDVIEW: i32 = -0x7FFB_FAFB // 0x8004_0505
+pub const TF_E_ALREADY_EXISTS: i32 = -0x7FFB_FAFA // 0x8004_0506
+
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const WAIT_OBJECT_0: u32 = 0x0000_0000u32
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102u32
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+
+pub const TRUE_BOOL: i32 = 1i32
+pub const FALSE_BOOL: i32 = 0i32
+
+// ---------------------------------------------------------------------------
+// TSF / VARIANT / winnls32 / tiptsf flags & constants
+// ---------------------------------------------------------------------------
+
+pub const TF_INVALID_COOKIE: u32 = 0xFFFF_FFFFu32
+pub const TF_INVALID_EDIT_COOKIE: u32 = 0u32
+pub const TF_INVALID_GUIDATOM: u32 = 0u32
+pub const TF_TMF_ACTIVATED: u32 = 0x8000_0000u32
+pub const TF_TMF_IMMERSIVEMODE: u32 = 0x4000_0000u32
+pub const TF_TMAE_UIELEMENTENABLEDONLY: u32 = 0x0000_0002u32
+pub const TF_POPF_ALL: u32 = 0x0000_0001u32
+pub const TF_ES_SYNC: u32 = 0x0000_0001u32
+pub const TF_ES_READ: u32 = 0x0000_0002u32
+pub const TF_ES_READWRITE: u32 = 0x0000_0006u32
+pub const TF_ES_ASYNC: u32 = 0x0000_0008u32
+pub const TF_PROFILETYPE_INPUTPROCESSOR: u32 = 0x0001u32
+pub const TF_PROFILETYPE_KEYBOARDLAYOUT: u32 = 0x0002u32
+pub const TF_IPP_FLAG_ACTIVE: u32 = 0x0001u32
+pub const TF_IPP_FLAG_ENABLED: u32 = 0x0002u32
+pub const TF_SFT_HIDDEN: u32 = 0x0000_0008u32
+pub const TSF_THREAD_MGR_ACTIVE_MASK: u32 = 0x1200u32
+pub const LANGID_EN_US: u16 = 0x0409u16
+pub const HKL_EN_US: u64 = 0x0409_0409u64
+
+pub const TF_CT_NONE: i32 = 0i32
+pub const TF_CT_SYSCOLOR: i32 = 1i32
+pub const TF_LS_NONE: i32 = 0i32
+pub const TF_LS_SOLID: i32 = 1i32
+pub const TF_LS_DOT: i32 = 2i32
+pub const TF_ATTR_INPUT: i32 = 0i32
+pub const TF_ATTR_TARGET_CONVERTED: i32 = 1i32
+pub const TF_ATTR_CONVERTED: i32 = 2i32
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VARIANT_SIZE: u64 = 24u64
+pub const GUID_SIZE: u64 = 16u64
+pub const TF_SELECTION_SIZE: u64 = 16u64
+pub const TF_PROPERTYVAL_SIZE: u64 = 40u64
+pub const TF_LANGUAGEPROFILE_SIZE: u64 = 56u64
+pub const TF_INPUTPROCESSORPROFILE_SIZE: u64 = 88u64
+pub const TF_DISPLAYATTRIBUTE_SIZE: u64 = 36u64
+pub const TF_LANGBARITEMINFO_SIZE: u64 = 104u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Standard & TSF COM GUIDs (exact mixed-endian fields)
+// ---------------------------------------------------------------------------
+
+pub const GUID_NULL: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8] }
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IENUMGUID: port_bytes.Guid = port_bytes.Guid { data1: 0x0002_E000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+
+// msctfp
+pub const CLSID_PS_FACTORY_BUFFER: port_bytes.Guid = port_bytes.Guid { data1: 0xB5F8_FB3Bu32, data2: 0x393Fu16, data3: 0x4F7Cu16, data4: [0x84u8, 0xCBu8, 0x50u8, 0x49u8, 0x24u8, 0xC2u8, 0x70u8, 0x5Au8] }
+pub const IID_IPSFACTORYBUFFER: port_bytes.Guid = port_bytes.Guid { data1: 0xD5F5_69D0u32, data2: 0x593Bu16, data3: 0x101Au16, data4: [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8] }
+
+// tiptsf
+pub const CLSID_TEXT_INPUT_PANEL: port_bytes.Guid = port_bytes.Guid { data1: 0xF9B1_89D7u32, data2: 0x228Bu16, data3: 0x4F2Bu16, data4: [0x86u8, 0x50u8, 0xB9u8, 0x7Fu8, 0x59u8, 0xE0u8, 0x2Cu8, 0x8Cu8] }
+pub const IID_ITEXTINPUTPANEL: port_bytes.Guid = port_bytes.Guid { data1: 0x6B6A_65A5u32, data2: 0x6AF3u16, data3: 0x46C2u16, data4: [0xB6u8, 0xEAu8, 0x56u8, 0xCDu8, 0x1Fu8, 0x80u8, 0xDFu8, 0x71u8] }
+pub const IID_ITEXTINPUTPANELEVENTSINK: port_bytes.Guid = port_bytes.Guid { data1: 0x2756_0408u32, data2: 0x8E64u16, data3: 0x4FE1u16, data4: [0x80u8, 0x4Eu8, 0x42u8, 0x12u8, 0x01u8, 0x58u8, 0x4Bu8, 0x31u8] }
+
+// msimtf
+pub const CLSID_CACTIVE_IMM: port_bytes.Guid = port_bytes.Guid { data1: 0x4955_DD33u32, data2: 0xB159u16, data3: 0x11D0u16, data4: [0x8Fu8, 0xCFu8, 0x00u8, 0xAAu8, 0x00u8, 0x6Bu8, 0xCCu8, 0x59u8] }
+pub const CLSID_CACTIVE_IMM_APP_EX: port_bytes.Guid = port_bytes.Guid { data1: 0xC1EE_01F2u32, data2: 0xB3B6u16, data3: 0x4A6Au16, data4: [0x9Du8, 0xDDu8, 0xE9u8, 0x88u8, 0xC0u8, 0x88u8, 0xECu8, 0x82u8] }
+pub const CLSID_CACTIVE_IMM_APP_EX_TRIDENT: port_bytes.Guid = port_bytes.Guid { data1: 0x50D5_107Au32, data2: 0xD278u16, data3: 0x4871u16, data4: [0x89u8, 0x89u8, 0xF4u8, 0xCEu8, 0xAAu8, 0xF5u8, 0x9Cu8, 0xFCu8] }
+pub const IID_IACTIVEIMMAPP: port_bytes.Guid = port_bytes.Guid { data1: 0x08C0_E040u32, data2: 0x62D1u16, data3: 0x11D1u16, data4: [0x93u8, 0x26u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_IACTIVEIMMMESSAGEPUMPOWNER: port_bytes.Guid = port_bytes.Guid { data1: 0xB5CF_2CFAu32, data2: 0x8AEBu16, data3: 0x11D1u16, data4: [0x93u8, 0x64u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_IENUMINPUTCONTEXT: port_bytes.Guid = port_bytes.Guid { data1: 0x09B5_EAB0u32, data2: 0xF997u16, data3: 0x11D1u16, data4: [0x93u8, 0xD4u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+
+// msctf CLSIDs & category/profile/display GUIDs
+pub const CLSID_TF_THREADMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x529A_9E6Bu32, data2: 0x6587u16, data3: 0x4F23u16, data4: [0xABu8, 0x9Eu8, 0x9Cu8, 0x7Du8, 0x68u8, 0x3Eu8, 0x3Cu8, 0x50u8] }
+pub const CLSID_TF_INPUTPROCESSORPROFILES: port_bytes.Guid = port_bytes.Guid { data1: 0x33C5_3A50u32, data2: 0xF456u16, data3: 0x4884u16, data4: [0xB0u8, 0x49u8, 0x85u8, 0xFDu8, 0x64u8, 0x3Eu8, 0xCFu8, 0xEDu8] }
+pub const CLSID_TF_CATEGORYMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xA4B5_44A1u32, data2: 0x438Du16, data3: 0x4B41u16, data4: [0x93u8, 0x25u8, 0x86u8, 0x95u8, 0x23u8, 0xE2u8, 0xD6u8, 0xC7u8] }
+pub const CLSID_TF_DISPLAYATTRIBUTEMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x3CE7_4DE4u32, data2: 0x53D3u16, data3: 0x4D74u16, data4: [0x8Bu8, 0x83u8, 0x43u8, 0x1Bu8, 0x38u8, 0x28u8, 0xBAu8, 0x53u8] }
+pub const CLSID_TF_LANGBARMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xEBB0_8C45u32, data2: 0x6C4Au16, data3: 0x4FDCu16, data4: [0xAEu8, 0x53u8, 0x4Eu8, 0xB8u8, 0xC4u8, 0xC7u8, 0xDBu8, 0x8Eu8] }
+pub const CLSID_TF_LANGBARITEMMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xB993_1692u32, data2: 0xA2B3u16, data3: 0x4FABu16, data4: [0xBFu8, 0x33u8, 0x9Eu8, 0xC6u8, 0xF9u8, 0xFBu8, 0x96u8, 0xACu8] }
+pub const GUID_TFCAT_TIP_KEYBOARD: port_bytes.Guid = port_bytes.Guid { data1: 0x3474_5C63u32, data2: 0xB2F0u16, data3: 0x4784u16, data4: [0x8Bu8, 0x67u8, 0x5Eu8, 0x12u8, 0xC8u8, 0x70u8, 0x1Au8, 0x31u8] }
+pub const CLSID_EN_US_KEYBOARD_TIP: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_897Bu32, data2: 0x83DFu16, data3: 0x4B96u16, data4: [0xBEu8, 0x07u8, 0x0Fu8, 0xB5u8, 0x8Bu8, 0x01u8, 0xC4u8, 0xA4u8] }
+pub const GUID_EN_US_KEYBOARD_PROFILE: port_bytes.Guid = port_bytes.Guid { data1: 0x09EA_4E4Bu32, data2: 0x46CEu16, data3: 0x4469u16, data4: [0xB4u8, 0x50u8, 0x0Du8, 0x3Au8, 0x2Fu8, 0x04u8, 0x09u8, 0x01u8] }
+pub const GUID_DA_INPUT: port_bytes.Guid = port_bytes.Guid { data1: 0x9C75_5F70u32, data2: 0x2E38u16, data3: 0x48E3u16, data4: [0x9Fu8, 0x3Cu8, 0x4Fu8, 0x1Bu8, 0x7Au8, 0x22u8, 0x00u8, 0x01u8] }
+pub const GUID_DA_TARGET_CONVERTED: port_bytes.Guid = port_bytes.Guid { data1: 0x9C75_5F70u32, data2: 0x2E38u16, data3: 0x48E3u16, data4: [0x9Fu8, 0x3Cu8, 0x4Fu8, 0x1Bu8, 0x7Au8, 0x22u8, 0x00u8, 0x02u8] }
+pub const GUID_DA_CONVERTED: port_bytes.Guid = port_bytes.Guid { data1: 0x9C75_5F70u32, data2: 0x2E38u16, data3: 0x48E3u16, data4: [0x9Fu8, 0x3Cu8, 0x4Fu8, 0x1Bu8, 0x7Au8, 0x22u8, 0x00u8, 0x03u8] }
+pub const GUID_PROP_INPUTSCOPE: port_bytes.Guid = port_bytes.Guid { data1: 0x1713_DD5Au32, data2: 0x68E7u16, data3: 0x4A5Bu16, data4: [0x9Au8, 0xF6u8, 0x59u8, 0x2Au8, 0x59u8, 0x5Cu8, 0x77u8, 0x8Du8] }
+
+// msctf IIDs
+pub const IID_ITFTHREADMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E801u32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_ITFTHREADMGREX: port_bytes.Guid = port_bytes.Guid { data1: 0x3E90_ADE3u32, data2: 0x7594u16, data3: 0x4CB0u16, data4: [0xBBu8, 0x58u8, 0x69u8, 0x62u8, 0x8Fu8, 0x5Fu8, 0x45u8, 0x8Cu8] }
+pub const IID_ITFTHREADMGR2: port_bytes.Guid = port_bytes.Guid { data1: 0x0AB1_98EFu32, data2: 0x6477u16, data3: 0x4EE8u16, data4: [0x88u8, 0x12u8, 0x67u8, 0x80u8, 0xEDu8, 0xB8u8, 0x2Du8, 0x5Eu8] }
+pub const IID_ITFSOURCE: port_bytes.Guid = port_bytes.Guid { data1: 0x4EA4_8A35u32, data2: 0x60AEu16, data3: 0x446Fu16, data4: [0x8Fu8, 0xD6u8, 0xE6u8, 0xA8u8, 0xD8u8, 0x24u8, 0x59u8, 0xF7u8] }
+pub const IID_ITFSOURCESINGLE: port_bytes.Guid = port_bytes.Guid { data1: 0x7313_1F9Cu32, data2: 0x56A9u16, data3: 0x49DDu16, data4: [0xB0u8, 0xEEu8, 0xD0u8, 0x46u8, 0x63u8, 0x3Fu8, 0x75u8, 0x28u8] }
+pub const IID_ITFUIELEMENTMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xEA1E_A135u32, data2: 0x19DFu16, data3: 0x11D7u16, data4: [0xA6u8, 0xD2u8, 0x00u8, 0x06u8, 0x5Bu8, 0x84u8, 0x43u8, 0x5Cu8] }
+pub const IID_ITFUIELEMENTSINK: port_bytes.Guid = port_bytes.Guid { data1: 0xEA1E_A136u32, data2: 0x19DFu16, data3: 0x11D7u16, data4: [0xA6u8, 0xD2u8, 0x00u8, 0x06u8, 0x5Bu8, 0x84u8, 0x43u8, 0x5Cu8] }
+pub const IID_IENUMTFUIELEMENTS: port_bytes.Guid = port_bytes.Guid { data1: 0x887A_A91Eu32, data2: 0xACBAu16, data3: 0x4931u16, data4: [0x84u8, 0xDAu8, 0x3Cu8, 0x52u8, 0x08u8, 0xCFu8, 0x54u8, 0x3Fu8] }
+pub const IID_ITFCOMPARTMENTMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x7DCF_57ACu32, data2: 0x18ADu16, data3: 0x438Bu16, data4: [0x82u8, 0x4Du8, 0x97u8, 0x9Bu8, 0xFFu8, 0xB7u8, 0x4Bu8, 0x7Cu8] }
+pub const IID_ITFCOMPARTMENT: port_bytes.Guid = port_bytes.Guid { data1: 0xBB08_F7A9u32, data2: 0x607Au16, data3: 0x4384u16, data4: [0x86u8, 0x23u8, 0x05u8, 0x68u8, 0x92u8, 0xB6u8, 0x43u8, 0x71u8] }
+pub const IID_ITFCOMPARTMENTEVENTSINK: port_bytes.Guid = port_bytes.Guid { data1: 0x743A_BD5Fu32, data2: 0xF26Du16, data3: 0x48DFu16, data4: [0x8Cu8, 0xC5u8, 0x23u8, 0x84u8, 0x92u8, 0x41u8, 0x9Bu8, 0x64u8] }
+pub const IID_ITFKEYSTROKEMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E7F0u32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_ITFDOCUMENTMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E7F4u32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_IENUMTFDOCUMENTMGRS: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E808u32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_ITFCONTEXT: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E7FDu32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_IENUMTFCONTEXTS: port_bytes.Guid = port_bytes.Guid { data1: 0x8F1A_7EA6u32, data2: 0x1654u16, data3: 0x4502u16, data4: [0xA8u8, 0x6Eu8, 0xB2u8, 0x90u8, 0x23u8, 0x44u8, 0xD5u8, 0x07u8] }
+pub const IID_IENUMTFCONTEXTVIEWS: port_bytes.Guid = port_bytes.Guid { data1: 0xF0C0_F8DDu32, data2: 0xCF38u16, data3: 0x44E1u16, data4: [0xBBu8, 0x0Fu8, 0x68u8, 0xCFu8, 0x0Du8, 0x55u8, 0x1Cu8, 0x78u8] }
+pub const IID_ITFPROPERTY: port_bytes.Guid = port_bytes.Guid { data1: 0xE244_9660u32, data2: 0x9542u16, data3: 0x11D2u16, data4: [0xBFu8, 0x46u8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_ITFREADONLYPROPERTY: port_bytes.Guid = port_bytes.Guid { data1: 0x17D4_9A3Du32, data2: 0xF8B8u16, data3: 0x4B2Fu16, data4: [0xB2u8, 0x54u8, 0x52u8, 0x31u8, 0x9Du8, 0xD6u8, 0x4Cu8, 0x53u8] }
+pub const IID_IENUMTFPROPERTIES: port_bytes.Guid = port_bytes.Guid { data1: 0x1918_8CB0u32, data2: 0xACA9u16, data3: 0x11D2u16, data4: [0xAFu8, 0xC5u8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_IENUMTFPROPERTYVALUE: port_bytes.Guid = port_bytes.Guid { data1: 0x8ED8_981Bu32, data2: 0x7C10u16, data3: 0x4D7Du16, data4: [0x9Fu8, 0xB3u8, 0xABu8, 0x72u8, 0xE9u8, 0xC7u8, 0x5Fu8, 0x72u8] }
+pub const IID_ITFRANGE: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E7FFu32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_IENUMTFRANGES: port_bytes.Guid = port_bytes.Guid { data1: 0xF99D_3F40u32, data2: 0x8E32u16, data3: 0x11D2u16, data4: [0xBFu8, 0x46u8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_ITFTHREADMGREVENTSINK: port_bytes.Guid = port_bytes.Guid { data1: 0xAA80_E80Eu32, data2: 0x2021u16, data3: 0x11D2u16, data4: [0x93u8, 0xE0u8, 0x00u8, 0x60u8, 0xB0u8, 0x67u8, 0xB8u8, 0x6Eu8] }
+pub const IID_IENUMTFFUNCTIONPROVIDERS: port_bytes.Guid = port_bytes.Guid { data1: 0xE4B2_4DB0u32, data2: 0x0990u16, data3: 0x11D3u16, data4: [0x8Du8, 0xF0u8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_ITFINPUTPROCESSORPROFILES: port_bytes.Guid = port_bytes.Guid { data1: 0x1F02_B6C5u32, data2: 0x7842u16, data3: 0x4EE6u16, data4: [0x8Au8, 0x0Bu8, 0x9Au8, 0x24u8, 0x18u8, 0x3Au8, 0x95u8, 0xCAu8] }
+pub const IID_ITFINPUTPROCESSORPROFILEMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x71C6_E74Cu32, data2: 0x0F28u16, data3: 0x11D8u16, data4: [0xA8u8, 0x2Au8, 0x00u8, 0x06u8, 0x5Bu8, 0x84u8, 0x43u8, 0x5Cu8] }
+pub const IID_IENUMTFLANGUAGEPROFILES: port_bytes.Guid = port_bytes.Guid { data1: 0x3D61_BF11u32, data2: 0xAC5Fu16, data3: 0x42C8u16, data4: [0xA4u8, 0xCBu8, 0x93u8, 0x1Bu8, 0xCCu8, 0x28u8, 0xC7u8, 0x44u8] }
+pub const IID_IENUMTFINPUTPROCESSORPROFILES: port_bytes.Guid = port_bytes.Guid { data1: 0x71C6_E74Du32, data2: 0x0F28u16, data3: 0x11D8u16, data4: [0xA8u8, 0x2Au8, 0x00u8, 0x06u8, 0x5Bu8, 0x84u8, 0x43u8, 0x5Cu8] }
+pub const IID_ITFCATEGORYMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xC3AC_EFB5u32, data2: 0xF69Du16, data3: 0x4905u16, data4: [0x93u8, 0x8Fu8, 0xFCu8, 0xADu8, 0xCFu8, 0x4Bu8, 0xE8u8, 0x30u8] }
+pub const IID_ITFDISPLAYATTRIBUTEMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x8DED_7393u32, data2: 0x5DB1u16, data3: 0x475Cu16, data4: [0x9Eu8, 0x71u8, 0xA3u8, 0x91u8, 0x11u8, 0xB0u8, 0xFFu8, 0x67u8] }
+pub const IID_ITFDISPLAYATTRIBUTEINFO: port_bytes.Guid = port_bytes.Guid { data1: 0x7052_8852u32, data2: 0x2F26u16, data3: 0x4AEAu16, data4: [0x8Cu8, 0x96u8, 0x21u8, 0x51u8, 0x50u8, 0x57u8, 0x89u8, 0x32u8] }
+pub const IID_IENUMTFDISPLAYATTRIBUTEINFO: port_bytes.Guid = port_bytes.Guid { data1: 0x7CEF_04D7u32, data2: 0xCB75u16, data3: 0x4E80u16, data4: [0xA7u8, 0xABu8, 0x5Fu8, 0x5Bu8, 0xC7u8, 0xD3u8, 0x32u8, 0xDEu8] }
+pub const IID_ITFLANGBARMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x8795_5690u32, data2: 0xE627u16, data3: 0x11D2u16, data4: [0x8Du8, 0xDBu8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_ITFLANGBARITEMMGR: port_bytes.Guid = port_bytes.Guid { data1: 0xBA46_8C55u32, data2: 0x9956u16, data3: 0x4FB1u16, data4: [0xA5u8, 0x9Du8, 0x52u8, 0xA7u8, 0xDDu8, 0x7Cu8, 0xC6u8, 0xAAu8] }
+pub const IID_IENUMTFLANGBARITEMS: port_bytes.Guid = port_bytes.Guid { data1: 0x583F_34D0u32, data2: 0xDE25u16, data3: 0x11D2u16, data4: [0xAFu8, 0xDDu8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_ITFLANGBARITEMSINK: port_bytes.Guid = port_bytes.Guid { data1: 0x57DB_E1A0u32, data2: 0xDE25u16, data3: 0x11D2u16, data4: [0xAFu8, 0xDDu8, 0x00u8, 0x10u8, 0x5Au8, 0x27u8, 0x99u8, 0xB5u8] }
+pub const IID_ITFINPUTSCOPE: port_bytes.Guid = port_bytes.Guid { data1: 0xFDE1_EAEEu32, data2: 0x6924u16, data3: 0x4CDFu16, data4: [0x91u8, 0xE7u8, 0xDAu8, 0x38u8, 0xCFu8, 0xF5u8, 0x55u8, 0x9Du8] }
+
+// ---------------------------------------------------------------------------
+// Internal COM object kinds & slot handle
+// ---------------------------------------------------------------------------
+
+pub const CK_CLASS_FACTORY: u8 = 1u8
+pub const CK_PS_FACTORY: u8 = 2u8
+pub const CK_TEXT_INPUT_PANEL: u8 = 3u8
+pub const CK_ACTIVE_IMM: u8 = 4u8
+pub const CK_ENUM_COM: u8 = 5u8
+pub const CK_ENUM_GUID: u8 = 6u8
+pub const CK_ENUM_PROP_VAL: u8 = 7u8
+pub const CK_ENUM_LANG_PROF: u8 = 8u8
+pub const CK_ENUM_IPP: u8 = 9u8
+pub const CK_INPUT_SCOPE: u8 = 10u8
+pub const CK_COMPARTMENT: u8 = 11u8
+pub const CK_COMPARTMENT_MGR: u8 = 12u8
+pub const CK_RANGE: u8 = 13u8
+pub const CK_PROPERTY: u8 = 14u8
+pub const CK_TRACKED_PROPERTY: u8 = 15u8
+pub const CK_CONTEXT: u8 = 16u8
+pub const CK_DOC_MGR: u8 = 17u8
+pub const CK_THREAD_MGR: u8 = 18u8
+pub const CK_IPP: u8 = 19u8
+pub const CK_CATEGORY_MGR: u8 = 20u8
+pub const CK_DISPLAY_ATTR_MGR: u8 = 21u8
+pub const CK_DISPLAY_ATTR_INFO: u8 = 22u8
+pub const CK_LANG_BAR_MGR: u8 = 23u8
+
+pub const CF_DLL_MSCTFP: u8 = 1u8
+pub const CF_DLL_MSIMTF: u8 = 2u8
+pub const CF_DLL_TIPTSF: u8 = 3u8
+
+@derive(Copy, Default, Eq, Show)
+pub struct ComSlot {
+    pub kind: u8 = 0u8
+    pub id: u32 = 0u32
+    pub iface: u8 = 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable thunk IDs (0..277)
+// ---------------------------------------------------------------------------
+
+// Shared IUnknown (0..3)
+pub const VT_UNK_QI: u32 = 0u32
+pub const VT_UNK_ADDREF: u32 = 1u32
+pub const VT_UNK_RELEASE: u32 = 2u32
+
+// Shared IClassFactory (3..5)
+pub const VT_CF_CREATE_INSTANCE: u32 = 3u32
+pub const VT_CF_LOCK_SERVER: u32 = 4u32
+
+// IPSFactoryBuffer (5..7)
+pub const VT_PSF_CREATE_PROXY: u32 = 5u32
+pub const VT_PSF_CREATE_STUB: u32 = 6u32
+
+// Shared enumerator methods (7..11)
+pub const VT_ENUM_CLONE: u32 = 7u32
+pub const VT_ENUM_NEXT: u32 = 8u32
+pub const VT_ENUM_RESET: u32 = 9u32
+pub const VT_ENUM_SKIP: u32 = 10u32
+
+// ITextInputPanel (11..36)
+pub const VT_TIP_GET_ATTACHED_WND: u32 = 11u32
+pub const VT_TIP_PUT_ATTACHED_WND: u32 = 12u32
+pub const VT_TIP_GET_INTERACTION_MODE: u32 = 13u32
+pub const VT_TIP_GET_DEF_INPLACE_STATE: u32 = 14u32
+pub const VT_TIP_PUT_DEF_INPLACE_STATE: u32 = 15u32
+pub const VT_TIP_GET_CUR_INPLACE_STATE: u32 = 16u32
+pub const VT_TIP_GET_DEF_INPUT_AREA: u32 = 17u32
+pub const VT_TIP_PUT_DEF_INPUT_AREA: u32 = 18u32
+pub const VT_TIP_GET_CUR_INPUT_AREA: u32 = 19u32
+pub const VT_TIP_GET_CUR_CORR_MODE: u32 = 20u32
+pub const VT_TIP_GET_PREF_DIR: u32 = 21u32
+pub const VT_TIP_PUT_PREF_DIR: u32 = 22u32
+pub const VT_TIP_GET_EXPAND_CORR: u32 = 23u32
+pub const VT_TIP_PUT_EXPAND_CORR: u32 = 24u32
+pub const VT_TIP_GET_VIS_ON_FOCUS: u32 = 25u32
+pub const VT_TIP_PUT_VIS_ON_FOCUS: u32 = 26u32
+pub const VT_TIP_GET_BOUNDING_RECT: u32 = 27u32
+pub const VT_TIP_GET_POPUP_HEIGHT: u32 = 28u32
+pub const VT_TIP_GET_POPDOWN_HEIGHT: u32 = 29u32
+pub const VT_TIP_COMMIT_PENDING: u32 = 30u32
+pub const VT_TIP_SET_VISIBILITY: u32 = 31u32
+pub const VT_TIP_SET_POSITION: u32 = 32u32
+pub const VT_TIP_SET_HOVER_POS: u32 = 33u32
+pub const VT_TIP_ADVISE: u32 = 34u32
+pub const VT_TIP_UNADVISE: u32 = 35u32
+
+// IActiveIMMMessagePumpOwner (36..41)
+pub const VT_PUMP_START: u32 = 36u32
+pub const VT_PUMP_END: u32 = 37u32
+pub const VT_PUMP_ON_TRANSLATE: u32 = 38u32
+pub const VT_PUMP_PAUSE: u32 = 39u32
+pub const VT_PUMP_RESUME: u32 = 40u32
+
+// IActiveIMMApp (41..109) — slots 3..70 mapped sequentially as 41 + (slot - 3)
+pub const VT_AIMM_BASE: u32 = 41u32
+pub const VT_AIMM_END: u32 = 109u32
+
+// ITfInputScope (109..114)
+pub const VT_IS_GET_SCOPES: u32 = 109u32
+pub const VT_IS_GET_PHRASE: u32 = 110u32
+pub const VT_IS_GET_REGEX: u32 = 111u32
+pub const VT_IS_GET_SRGS: u32 = 112u32
+pub const VT_IS_GET_XML: u32 = 113u32
+
+// Shared ITfSource (114..116)
+pub const VT_SRC_ADVISE: u32 = 114u32
+pub const VT_SRC_UNADVISE: u32 = 115u32
+
+// Shared ITfSourceSingle (116..118)
+pub const VT_SS_ADVISE_SINGLE: u32 = 116u32
+pub const VT_SS_UNADVISE_SINGLE: u32 = 117u32
+
+// Shared ITfCompartmentMgr (118..121)
+pub const VT_CM_GET: u32 = 118u32
+pub const VT_CM_CLEAR: u32 = 119u32
+pub const VT_CM_ENUM: u32 = 120u32
+
+// ITfCompartment (121..123)
+pub const VT_COMP_SET_VALUE: u32 = 121u32
+pub const VT_COMP_GET_VALUE: u32 = 122u32
+
+// ITfRange (123..145)
+pub const VT_RNG_GET_TEXT: u32 = 123u32
+pub const VT_RNG_SET_TEXT: u32 = 124u32
+pub const VT_RNG_GET_FMT_TEXT: u32 = 125u32
+pub const VT_RNG_GET_EMBEDDED: u32 = 126u32
+pub const VT_RNG_INS_EMBEDDED: u32 = 127u32
+pub const VT_RNG_SHIFT_START: u32 = 128u32
+pub const VT_RNG_SHIFT_END: u32 = 129u32
+pub const VT_RNG_SHIFT_START_TO: u32 = 130u32
+pub const VT_RNG_SHIFT_END_TO: u32 = 131u32
+pub const VT_RNG_SHIFT_START_REG: u32 = 132u32
+pub const VT_RNG_SHIFT_END_REG: u32 = 133u32
+pub const VT_RNG_IS_EMPTY: u32 = 134u32
+pub const VT_RNG_COLLAPSE: u32 = 135u32
+pub const VT_RNG_IS_EQ_START: u32 = 136u32
+pub const VT_RNG_IS_EQ_END: u32 = 137u32
+pub const VT_RNG_CMP_START: u32 = 138u32
+pub const VT_RNG_CMP_END: u32 = 139u32
+pub const VT_RNG_ADJUST_INS: u32 = 140u32
+pub const VT_RNG_GET_GRAVITY: u32 = 141u32
+pub const VT_RNG_SET_GRAVITY: u32 = 142u32
+pub const VT_RNG_CLONE: u32 = 143u32
+pub const VT_RNG_GET_CONTEXT: u32 = 144u32
+
+// ITfProperty / ITfReadOnlyProperty (145..153)
+pub const VT_PROP_GET_TYPE: u32 = 145u32
+pub const VT_PROP_ENUM_RANGES: u32 = 146u32
+pub const VT_PROP_GET_VALUE: u32 = 147u32
+pub const VT_PROP_GET_CONTEXT: u32 = 148u32
+pub const VT_PROP_FIND_RANGE: u32 = 149u32
+pub const VT_PROP_SET_VALUE_STORE: u32 = 150u32
+pub const VT_PROP_SET_VALUE: u32 = 151u32
+pub const VT_PROP_CLEAR: u32 = 152u32
+
+// ITfContext (153..168)
+pub const VT_CTX_REQ_EDIT: u32 = 153u32
+pub const VT_CTX_IN_WRITE: u32 = 154u32
+pub const VT_CTX_GET_SEL: u32 = 155u32
+pub const VT_CTX_SET_SEL: u32 = 156u32
+pub const VT_CTX_GET_START: u32 = 157u32
+pub const VT_CTX_GET_END: u32 = 158u32
+pub const VT_CTX_GET_ACTIVE_VIEW: u32 = 159u32
+pub const VT_CTX_ENUM_VIEWS: u32 = 160u32
+pub const VT_CTX_GET_STATUS: u32 = 161u32
+pub const VT_CTX_GET_PROP: u32 = 162u32
+pub const VT_CTX_GET_APP_PROP: u32 = 163u32
+pub const VT_CTX_TRACK_PROPS: u32 = 164u32
+pub const VT_CTX_ENUM_PROPS: u32 = 165u32
+pub const VT_CTX_GET_DOC_MGR: u32 = 166u32
+pub const VT_CTX_CREATE_BACKUP: u32 = 167u32
+
+// ITfDocumentMgr (168..174)
+pub const VT_DM_CREATE_CTX: u32 = 168u32
+pub const VT_DM_PUSH: u32 = 169u32
+pub const VT_DM_POP: u32 = 170u32
+pub const VT_DM_GET_TOP: u32 = 171u32
+pub const VT_DM_GET_BASE: u32 = 172u32
+pub const VT_DM_ENUM_CTXS: u32 = 173u32
+
+// ITfThreadMgr / Ex / 2 (174..189)
+pub const VT_TM_ACTIVATE: u32 = 174u32
+pub const VT_TM_DEACTIVATE: u32 = 175u32
+pub const VT_TM_CREATE_DM: u32 = 176u32
+pub const VT_TM_ENUM_DMS: u32 = 177u32
+pub const VT_TM_GET_FOCUS: u32 = 178u32
+pub const VT_TM_SET_FOCUS: u32 = 179u32
+pub const VT_TM_ASSOC_FOCUS: u32 = 180u32
+pub const VT_TM_IS_THREAD_FOCUS: u32 = 181u32
+pub const VT_TM_GET_FUNC_PROV: u32 = 182u32
+pub const VT_TM_ENUM_FUNC_PROVS: u32 = 183u32
+pub const VT_TM_GET_GLOBAL_COMP: u32 = 184u32
+pub const VT_TM_ACTIVATE_EX: u32 = 185u32
+pub const VT_TM_GET_ACTIVE_FLAGS: u32 = 186u32
+pub const VT_TM_SUSPEND_KEYS: u32 = 187u32
+pub const VT_TM_RESUME_KEYS: u32 = 188u32
+
+// ITfUIElementMgr (189..194)
+pub const VT_UI_BEGIN: u32 = 189u32
+pub const VT_UI_UPDATE: u32 = 190u32
+pub const VT_UI_END: u32 = 191u32
+pub const VT_UI_GET: u32 = 192u32
+pub const VT_UI_ENUM: u32 = 193u32
+
+// ITfKeystrokeMgr (194..208)
+pub const VT_KS_ADVISE: u32 = 194u32
+pub const VT_KS_UNADVISE: u32 = 195u32
+pub const VT_KS_GET_FG: u32 = 196u32
+pub const VT_KS_TEST_DOWN: u32 = 197u32
+pub const VT_KS_TEST_UP: u32 = 198u32
+pub const VT_KS_KEY_DOWN: u32 = 199u32
+pub const VT_KS_KEY_UP: u32 = 200u32
+pub const VT_KS_GET_PREKEY: u32 = 201u32
+pub const VT_KS_IS_PREKEY: u32 = 202u32
+pub const VT_KS_PRESERVE: u32 = 203u32
+pub const VT_KS_UNPRESERVE: u32 = 204u32
+pub const VT_KS_SET_DESC: u32 = 205u32
+pub const VT_KS_GET_DESC: u32 = 206u32
+pub const VT_KS_SIMULATE: u32 = 207u32
+
+// ITfLangBarItemMgr (208..220)
+pub const VT_LBI_ENUM: u32 = 208u32
+pub const VT_LBI_GET: u32 = 209u32
+pub const VT_LBI_ADD: u32 = 210u32
+pub const VT_LBI_REMOVE: u32 = 211u32
+pub const VT_LBI_ADVISE: u32 = 212u32
+pub const VT_LBI_UNADVISE: u32 = 213u32
+pub const VT_LBI_GET_RECT: u32 = 214u32
+pub const VT_LBI_GET_STATUS: u32 = 215u32
+pub const VT_LBI_GET_NUM: u32 = 216u32
+pub const VT_LBI_GET_ITEMS: u32 = 217u32
+pub const VT_LBI_ADVISE_ITEMS: u32 = 218u32
+pub const VT_LBI_UNADVISE_ITEMS: u32 = 219u32
+
+// ITfInputProcessorProfiles (220..238)
+pub const VT_IPP_REGISTER: u32 = 220u32
+pub const VT_IPP_UNREGISTER: u32 = 221u32
+pub const VT_IPP_ADD_PROF: u32 = 222u32
+pub const VT_IPP_REM_PROF: u32 = 223u32
+pub const VT_IPP_ENUM_INFO: u32 = 224u32
+pub const VT_IPP_GET_DEF: u32 = 225u32
+pub const VT_IPP_SET_DEF: u32 = 226u32
+pub const VT_IPP_ACTIVATE: u32 = 227u32
+pub const VT_IPP_GET_ACTIVE: u32 = 228u32
+pub const VT_IPP_GET_DESC: u32 = 229u32
+pub const VT_IPP_GET_CUR_LANG: u32 = 230u32
+pub const VT_IPP_CHG_CUR_LANG: u32 = 231u32
+pub const VT_IPP_GET_LANG_LIST: u32 = 232u32
+pub const VT_IPP_ENUM_PROFS: u32 = 233u32
+pub const VT_IPP_ENABLE: u32 = 234u32
+pub const VT_IPP_IS_ENABLED: u32 = 235u32
+pub const VT_IPP_ENABLE_DEF: u32 = 236u32
+pub const VT_IPP_SUBST_HKL: u32 = 237u32
+
+// ITfInputProcessorProfileMgr (238..246)
+pub const VT_IPPM_ACTIVATE: u32 = 238u32
+pub const VT_IPPM_DEACTIVATE: u32 = 239u32
+pub const VT_IPPM_GET_PROF: u32 = 240u32
+pub const VT_IPPM_ENUM_PROFS: u32 = 241u32
+pub const VT_IPPM_RELEASE_IP: u32 = 242u32
+pub const VT_IPPM_REG_PROF: u32 = 243u32
+pub const VT_IPPM_UNREG_PROF: u32 = 244u32
+pub const VT_IPPM_GET_ACTIVE: u32 = 245u32
+
+// ITfCategoryMgr (246..260)
+pub const VT_CAT_REG: u32 = 246u32
+pub const VT_CAT_UNREG: u32 = 247u32
+pub const VT_CAT_ENUM_CATS: u32 = 248u32
+pub const VT_CAT_ENUM_ITEMS: u32 = 249u32
+pub const VT_CAT_FIND_CLOSEST: u32 = 250u32
+pub const VT_CAT_REG_DESC: u32 = 251u32
+pub const VT_CAT_UNREG_DESC: u32 = 252u32
+pub const VT_CAT_GET_DESC: u32 = 253u32
+pub const VT_CAT_REG_DWORD: u32 = 254u32
+pub const VT_CAT_UNREG_DWORD: u32 = 255u32
+pub const VT_CAT_GET_DWORD: u32 = 256u32
+pub const VT_CAT_REG_GUID: u32 = 257u32
+pub const VT_CAT_GET_GUID: u32 = 258u32
+pub const VT_CAT_IS_EQ_ATOM: u32 = 259u32
+
+// ITfDisplayAttributeInfo (260..265)
+pub const VT_DAI_GET_GUID: u32 = 260u32
+pub const VT_DAI_GET_DESC: u32 = 261u32
+pub const VT_DAI_GET_ATTR: u32 = 262u32
+pub const VT_DAI_SET_ATTR: u32 = 263u32
+pub const VT_DAI_RESET: u32 = 264u32
+
+// ITfDisplayAttributeMgr (265..268)
+pub const VT_DAM_ON_UPDATE: u32 = 265u32
+pub const VT_DAM_ENUM_INFO: u32 = 266u32
+pub const VT_DAM_GET_INFO: u32 = 267u32
+
+// ITfLangBarMgr (268..277)
+pub const VT_LBM_ADVISE: u32 = 268u32
+pub const VT_LBM_UNADVISE: u32 = 269u32
+pub const VT_LBM_GET_MARSHAL: u32 = 270u32
+pub const VT_LBM_GET_ITEM_MGR: u32 = 271u32
+pub const VT_LBM_GET_PROFILES: u32 = 272u32
+pub const VT_LBM_RESTORE_FOCUS: u32 = 273u32
+pub const VT_LBM_SET_MODAL: u32 = 274u32
+pub const VT_LBM_SHOW_FLOATING: u32 = 275u32
+pub const VT_LBM_GET_FLOATING: u32 = 276u32
+
+// ---------------------------------------------------------------------------
+// ABI value structs & ref-counted internal record structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RawVariant {
+    pub bytes: [u8; 24]
+}
+
+pub fn RawVariant.empty() -> RawVariant {
+    RawVariant {
+        bytes: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+        ]
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TipRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TfDisplayAttr {
+    pub text_ty: i32 = 0i32
+    pub text_val: u32 = 0u32
+    pub bk_ty: i32 = 0i32
+    pub bk_val: u32 = 0u32
+    pub ls_style: i32 = 0i32
+    pub bold_line: i32 = 0i32
+    pub line_ty: i32 = 0i32
+    pub line_val: u32 = 0u32
+    pub attr: i32 = 0i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TfLangProfileItem {
+    pub clsid: port_bytes.Guid
+    pub langid: u16
+    pub catid: port_bytes.Guid
+    pub active: i32
+    pub guid_profile: port_bytes.Guid
+}
+
+@derive(Eq, Show)
+pub struct TfIppItem {
+    pub profile_type: u32
+    pub langid: u16
+    pub clsid: port_bytes.Guid
+    pub guid_profile: port_bytes.Guid
+    pub catid: port_bytes.Guid
+    pub hkl_substitute: u64
+    pub caps: u32
+    pub hkl: u64
+    pub flags: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct TfSelection {
+    pub range_va: u64 = 0u64
+    pub ase: i32 = 0i32
+    pub interim: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct TfPreservedKey {
+    pub vkey: u32 = 0u32
+    pub modifiers: u32 = 0u32
+}
+
+pub struct PreservedKeyEntry {
+    pub tid: u32
+    pub prekey: TfPreservedKey
+    pub desc: str
+}
+
+/// Active enabled keyboard TIP profile descriptor (matches `win32_imm32_ext`).
+@derive(Copy, Eq, Show)
+pub struct ActiveKeyboardTip {
+    pub clsid: port_bytes.Guid
+    pub profile: port_bytes.Guid
+    pub substitute: u64
+}
+
+/// Legacy Win3.1/95 `IMEPRO{A,W}` profile record (`winnls32`).
+@derive(Eq, Show)
+pub struct StoredImeProfile {
+    pub hwnd: u64
+    pub inst_date: [u16; 6]
+    pub version: u32
+    pub description: str
+    pub name: str
+    pub options: str
+}
+
+// Small DLL COM records
+@derive(Copy, Eq, Show)
+pub struct ClassFactoryRec {
+    pub va: u64
+    pub refs: u32
+    pub dll_kind: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimpleObjRec {
+    pub va: u64
+    pub refs: u32
+}
+
+pub struct TipPanelRec {
+    pub va: u64
+    pub refs: u32
+    pub attached_wnd: u64
+    pub interaction_mode: i32
+    pub def_inplace_state: i32
+    pub cur_inplace_state: i32
+    pub def_input_area: i32
+    pub cur_input_area: i32
+    pub corr_mode: i32
+    pub pref_dir: i32
+    pub expand_corr: bool
+    pub vis_on_focus: bool
+    pub visible: bool
+    pub rect: TipRect
+    pub hover_x: i32
+    pub hover_y: i32
+    pub sinks: Vec<(u64, u32)>
+}
+
+pub struct ActiveImmRec {
+    pub base_va: u64
+    pub refs: u32
+    pub active: bool
+    pub pump_started: bool
+    pub next_pause_cookie: u32
+    pub pause_cookies: Vec<u32>
+}
+
+@derive(Copy)
+pub struct Font60 {
+    pub bytes: [u8; 60]
+}
+
+pub struct Font92 {
+    pub bytes: [u8; 92]
+}
+
+// Enumerator records
+pub struct EnumComRec {
+    pub va: u64
+    pub refs: u32
+    pub iid: port_bytes.Guid
+    pub items: Vec<u64>
+    pub pos: u64
+}
+
+pub struct EnumGuidRec {
+    pub va: u64
+    pub refs: u32
+    pub items: Vec<port_bytes.Guid>
+    pub pos: u64
+}
+
+pub struct EnumPropValRec {
+    pub va: u64
+    pub refs: u32
+    pub items: Vec<(port_bytes.Guid, RawVariant)>
+    pub pos: u64
+}
+
+pub struct EnumLangProfRec {
+    pub va: u64
+    pub refs: u32
+    pub items: Vec<TfLangProfileItem>
+    pub pos: u64
+}
+
+pub struct EnumIppRec {
+    pub va: u64
+    pub refs: u32
+    pub items: Vec<TfIppItem>
+    pub pos: u64
+}
+
+// Sink tables (ref-counted for safe reentrancy and shared lifetime)
+@derive(Copy, Eq, Show)
+pub struct SinkEntry {
+    pub iid: port_bytes.Guid
+    pub punk: u64
+}
+
+pub struct SinkTableRec {
+    pub refs: u32
+    pub next_cookie: u32
+    pub entries: Map<u32, SinkEntry>
+}
+
+// Compartments
+@derive(Copy)
+pub struct CompCellRec {
+    pub refs: u32
+    pub guid: port_bytes.Guid
+    pub value: RawVariant
+    pub sink_id: u32
+}
+
+pub struct CompStoreRec {
+    pub refs: u32
+    pub entries: Map<port_bytes.Guid, u32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompObjRec {
+    pub base_va: u64
+    pub refs: u32
+    pub cell_id: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompMgrObjRec {
+    pub va: u64
+    pub refs: u32
+    pub store_id: u32
+}
+
+// InputScope
+pub struct ScopeDataRec {
+    pub refs: u32
+    pub ids: Vec<i32>
+    pub phrases: Vec<Vec<u16>>
+    pub regex: Option<Vec<u16>>
+    pub srgs: Option<Vec<u16>>
+    pub xml: Option<Vec<u16>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScopeAssoc {
+    pub hwnd_gen: u64
+    pub data_id: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScopeObjRec {
+    pub va: u64
+    pub refs: u32
+    pub data_id: u32
+}
+
+// Range / Property / Context / DocumentMgr / ThreadMgr
+@derive(Copy, Eq, Show)
+pub struct PropDataRec {
+    pub refs: u32
+    pub guid_type: port_bytes.Guid
+    pub value: RawVariant
+}
+
+@derive(Copy, Eq, Show)
+pub struct RangeObjRec {
+    pub va: u64
+    pub refs: u32
+    pub ctx_id: u32
+    pub g_start: i32
+    pub g_end: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PropObjRec {
+    pub va: u64
+    pub refs: u32
+    pub read_only: bool
+    pub data_id: u32
+    pub ctx_id: u32
+}
+
+pub struct TrackedPropObjRec {
+    pub va: u64
+    pub refs: u32
+    pub prop_ids: Vec<u32>
+    pub first_app: u64
+    pub ctx_id: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SingleSinkKey {
+    pub tid: u32
+    pub iid: port_bytes.Guid
+}
+
+pub struct ContextRec {
+    pub inner_refs: u32
+    pub com_refs: u32
+    pub base_va: u64
+    pub dm_id: u32
+    pub owner_tid: u32
+    pub text_store_unk: u64
+    pub text_store_cookie: u32
+    pub active_edit_cookie: u32
+    pub in_write_tid: Option<u32>
+    pub next_edit_cookie: u32
+    pub selections: Vec<TfSelection>
+    pub props: Map<port_bytes.Guid, u32>
+    pub single_sinks: Map<SingleSinkKey, u64>
+    pub sink_id: u32
+    pub comp_store_id: u32
+}
+
+pub struct DocMgrRec {
+    pub inner_refs: u32
+    pub com_refs: u32
+    pub base_va: u64
+    pub tm_id: u32
+    pub contexts: Vec<u64>
+    pub next_ts_cookie: u32
+    pub sink_id: u32
+    pub comp_store_id: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LangBarItemRec {
+    pub item_id: u32
+    pub raw_va: u64
+    pub guid: port_bytes.Guid
+}
+
+@derive(Copy, Eq, Show)
+pub struct LangBarConnRec {
+    pub item_id: u32
+    pub source_va: u64
+    pub source_cookie: Option<u32>
+}
+
+pub struct LangBarStateRec {
+    pub refs: u32
+    pub next_cookie: u32
+    pub next_item_id: u32
+    pub items: Vec<LangBarItemRec>
+    pub conns: Map<u32, LangBarConnRec>
+}
+
+pub struct ThreadMgrRec {
+    pub inner_refs: u32
+    pub com_refs: u32
+    pub base_va: u64
+    pub tid: u32
+    pub mgr_uid: u64
+    pub activation_count: u32
+    pub activation_id: u64
+    pub active_flags: u32
+    pub client_id: u32
+    pub keystroke_suspend: u32
+    pub focus_dm: u64
+    pub hwnd_focus: Map<u64, u64>
+    pub doc_mgr_vas: Vec<u64>
+    pub next_ui_id: u32
+    pub ui_elements: Map<u32, u64>
+    pub single_sinks: Map<SingleSinkKey, u64>
+    pub key_sinks: Map<u32, u64>
+    pub fg_key_tid: Option<u32>
+    pub preserved_keys: Map<port_bytes.Guid, PreservedKeyEntry>
+    pub sink_id: u32
+    pub comp_store_id: u32
+    pub langbar_id: u32
+}
+
+// Profiles / Category / DisplayAttr / LangBarMgr
+pub struct LangProfileRec {
+    pub clsid: port_bytes.Guid
+    pub langid: u16
+    pub catid: port_bytes.Guid
+    pub guid_profile: port_bytes.Guid
+    pub desc: str
+    pub enabled: bool
+    pub enabled_by_default: bool
+    pub active: bool
+    pub hkl: u64
+    pub hkl_substitute: u64
+    pub profile_type: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DefaultProfKey {
+    pub langid: u16
+    pub catid: port_bytes.Guid
+}
+
+@derive(Copy, Eq, Show)
+pub struct CatTriple {
+    pub clsid: port_bytes.Guid
+    pub catid: port_bytes.Guid
+    pub item: port_bytes.Guid
+}
+
+pub struct DisplayAttrEntry {
+    pub guid: port_bytes.Guid
+    pub owner_clsid: port_bytes.Guid
+    pub desc: str
+    pub default_attr: TfDisplayAttr
+    pub current_attr: TfDisplayAttr
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayAttrInfoObjRec {
+    pub va: u64
+    pub refs: u32
+    pub guid: port_bytes.Guid
+}
+
+@derive(Copy)
+pub struct IppObjRec {
+    pub base_va: u64
+    pub refs: u32
+    pub sink_id: u32
+}
+
+pub struct LangBarMgrObjRec {
+    pub va: u64
+    pub refs: u32
+    pub next_cookie: u32
+    pub sinks: Map<u32, u64>
+}
+
+// mlng / retail / idle439
+pub struct MlngLayoutRec {
+    pub handle: u64
+    pub label: Vec<u16>
+    pub icon_index: Option<i32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThreadTlsRec {
+    pub pid: u32
+    pub init_tick: u32
+    pub tracked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct MarshalWndRec {
+    pub hwnd: u64
+    pub hwnd_gen: u64
+    pub generation: u64
+    pub owner_mgr: u64
+    pub owner_activation: u64
+    pub tracked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct RetiredMarshalWnd {
+    pub hwnd: u64
+    pub hwnd_gen: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct IdleCallKey {
+    pub tid: u32
+    pub token: u32
+}

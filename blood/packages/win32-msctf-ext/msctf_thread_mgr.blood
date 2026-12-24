@@ -1,0 +1,1181 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{msctf/thread_mgr.rs,msctf.rs} and
+// Wine 12.0-rc2 include/{msctf.idl,ctfutb.idl} and dlls/msctf/.
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// Copyright 2010 Alexandre Julliard; Copyright 2010 Justin Chevrier;
+// and the Wine project authors.
+
+/// `ThreadMgrRec` (8 COM interfaces: `ITfThreadMgr`/`Ex`, `ITfThreadMgr2`,
+/// `ITfSource`, `ITfSourceSingle`, `ITfUIElementMgr`, `ITfCompartmentMgr`,
+/// `ITfKeystrokeMgr`, `ITfLangBarItemMgr`), shared `ITfSource` /
+/// `ITfSourceSingle` / `ITfCompartmentMgr` dispatchers, `msctf.dll` factory
+/// exports, and `ole32` / `win32u` / `imm32` / thread-exit bridge helpers.
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// ThreadMgr lifecycle & cross-module query helpers
+// ---------------------------------------------------------------------------
+
+priv fn tm_supports_iid(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUNKNOWN
+        || iid == IID_ITFTHREADMGR
+        || iid == IID_ITFTHREADMGREX
+        || iid == IID_ITFTHREADMGR2
+        || iid == IID_ITFSOURCE
+        || iid == IID_ITFSOURCESINGLE
+        || iid == IID_ITFUIELEMENTMGR
+        || iid == IID_ITFCOMPARTMENTMGR
+        || iid == IID_ITFKEYSTROKEMGR
+        || iid == IID_ITFLANGBARITEMMGR
+}
+
+priv fn tm_id_for_va(s: MsctfExtState, this_va: u64) -> Option<u32> {
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return .None }
+    if slot.kind == CK_THREAD_MGR { .Some(slot.id) } else { .None }
+}
+
+priv fn tm_inner_addref(mut s: MsctfExtState, tm_id: u32) {
+    if s.thread_mgrs.remove(tm_id) is .Some(rec) {
+        rec.inner_refs = u32_sat_add(rec.inner_refs, 1u32)
+        s.thread_mgrs.insert(tm_id, move rec)
+    }
+}
+
+priv fn tm_inner_release(mut s: MsctfExtState, tm_id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return }
+    if rec.inner_refs > 1u32 {
+        rec.inner_refs -= 1u32
+        s.thread_mgrs.insert(tm_id, move rec)
+        return
+    }
+    let sid = rec.sink_id
+    let csid = rec.comp_store_id
+    let lbid = rec.langbar_id
+    if sid != 0u32 { sink_table_release(mut s, sid) }
+    if csid != 0u32 { comp_store_release(mut s, csid) }
+    if lbid != 0u32 { langbar_state_release(mut s, lbid) }
+}
+
+priv fn tm_com_addref(mut s: MsctfExtState, tm_id: u32) -> u32 {
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return 0u32 }
+    rec.com_refs = u32_sat_add(rec.com_refs, 1u32)
+    let out = rec.com_refs
+    s.thread_mgrs.insert(tm_id, move rec)
+    out
+}
+
+priv fn is_thread_activated(s: MsctfExtState, tid: u32) -> bool {
+    let .Some(tm_id) = s.tm_by_tid.lookup(tid) else { return false }
+    let .Some(rec) = s.thread_mgrs.get_view(tm_id) else { return false }
+    rec.com_refs > 0u32 && rec.activation_count > 0u32
+}
+
+priv fn sync_thread_tsf_awareness(
+    s: MsctfExtState,
+    tid: u32,
+    add_if_active: bool,
+) needs { MsctfExtHost } {
+    if tid == 0u32 { return }
+    if is_thread_activated(s, tid) {
+        if add_if_active && MsctfExtHost.current_tid() == tid {
+            MsctfExtHost.make_thread_tsf_event_aware(TSF_THREAD_MGR_ACTIVE_MASK)
+        }
+    } else {
+        MsctfExtHost.remove_thread_tsf_event_awareness_for(tid, TSF_THREAD_MGR_ACTIVE_MASK)
+    }
+}
+
+priv fn tm_com_release(mut s: MsctfExtState, tm_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return 0u32 }
+    if rec.com_refs > 1u32 {
+        rec.com_refs -= 1u32
+        let out = rec.com_refs
+        s.thread_mgrs.insert(tm_id, move rec)
+        return out
+    }
+    let tid = rec.tid
+    let mgr_uid = rec.mgr_uid
+    let base = rec.base_va
+    let old_act_id = if rec.activation_count > 0u32 { rec.activation_id } else { 0u64 }
+    rec.com_refs = 0u32
+    rec.base_va = 0u64
+    rec.activation_count = 0u32
+    rec.activation_id = 0u64
+    rec.active_flags = 0u32
+
+    let to_rel: Vec<u64> = Vec.new()
+    if rec.focus_dm != 0u64 {
+        to_rel.push(rec.focus_dm)
+        rec.focus_dm = 0u64
+    }
+    let old_hw = std.mem.replace(mut rec.hwnd_focus, Map.new())
+    for hw in copy_u64_keys(old_hw.keys_view()) {
+        if old_hw.lookup(hw) is .Some(p) && p != 0u64 { to_rel.push(p) }
+    }
+    let old_ui = std.mem.replace(mut rec.ui_elements, Map.new())
+    for k in copy_u32_keys(old_ui.keys_view()) {
+        if old_ui.lookup(k) is .Some(p) && p != 0u64 { to_rel.push(p) }
+    }
+    let old_ss = std.mem.replace(mut rec.single_sinks, Map.new())
+    let ssk = old_ss.keys_view()
+    for i in 0u64..ssk.len() {
+        if old_ss.lookup(ssk[i]) is .Some(p) && p != 0u64 { to_rel.push(p) }
+    }
+    let old_ks = std.mem.replace(mut rec.key_sinks, Map.new())
+    for k in copy_u32_keys(old_ks.keys_view()) {
+        if old_ks.lookup(k) is .Some(p) && p != 0u64 { to_rel.push(p) }
+    }
+    rec.fg_key_tid = .None
+    rec.preserved_keys = Map.new()
+
+    let old_sid = rec.sink_id
+    rec.sink_id = 0u32
+    let old_csid = rec.comp_store_id
+    rec.comp_store_id = 0u32
+    let old_lbid = rec.langbar_id
+    rec.langbar_id = 0u32
+
+    if s.tm_by_tid.lookup(tid) == .Some(tm_id) {
+        let _ = s.tm_by_tid.remove(tid)
+    }
+    s.thread_mgrs.insert(tm_id, move rec)
+
+    unregister_multi_com(mut s, base, 8u64)
+    if old_act_id != 0u64 {
+        sync_thread_tsf_awareness(s, tid, false)
+        teardown_marshal_wnd_for_activation(mut s, tid, mgr_uid, old_act_id)
+    } else if tid != 0u32 && MsctfExtHost.current_tid() == tid {
+        drain_retired_marshal_wnds_for_current_thread(mut s, tid)
+    }
+    if old_lbid != 0u32 { langbar_state_release(mut s, old_lbid) }
+    if old_csid != 0u32 { comp_store_release(mut s, old_csid) }
+    release_all_ptrs(mut s, to_rel)
+    if old_sid != 0u32 { sink_table_release(mut s, old_sid) }
+    tm_inner_release(mut s, tm_id)
+    0u32
+}
+
+priv fn get_existing_thread_mgr_id(mut s: MsctfExtState) -> Option<(u32, u64)> needs { MsctfExtHost } {
+    let tid = MsctfExtHost.current_tid()
+    let .Some(tm_id) = s.tm_by_tid.lookup(tid) else { return .None }
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return .None }
+    if rec.com_refs == 0u32 || rec.base_va == 0u64 {
+        s.thread_mgrs.insert(tm_id, move rec)
+        return .None
+    }
+    rec.com_refs = u32_sat_add(rec.com_refs, 1u32)
+    let base = rec.base_va
+    s.thread_mgrs.insert(tm_id, move rec)
+    .Some((tm_id, base))
+}
+
+priv fn get_or_create_thread_mgr(mut s: MsctfExtState) -> (u32, u64) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let tid = MsctfExtHost.current_tid()
+    let _ = ensure_current_thread_tls(mut s, tid)
+    if get_existing_thread_mgr_id(mut s) is .Some(pair) {
+        return pair
+    }
+    let v0 = ensure_vtbl_tf_tm_ex(mut s)
+    let v1 = ensure_vtbl_tf_tm2(mut s)
+    let v2 = ensure_vtbl_tf_source(mut s)
+    let v3 = ensure_vtbl_tf_source_single(mut s)
+    let v4 = ensure_vtbl_tf_ui_elem(mut s)
+    let v5 = ensure_vtbl_tf_comp_mgr(mut s)
+    let v6 = ensure_vtbl_tf_keystroke(mut s)
+    let v7 = ensure_vtbl_tf_langbar_item_mgr(mut s)
+    let id = alloc_id(mut s)
+    let base = alloc_multi_com(mut s, CK_THREAD_MGR, id, [v0, v1, v2, v3, v4, v5, v6, v7])
+    if base == 0u64 { return (0u32, 0u64) }
+    let uid = alloc_uid(mut s)
+    let sid = sink_table_new(mut s)
+    let csid = comp_store_new(mut s)
+    let lbid = langbar_state_new(mut s)
+    s.thread_mgrs.insert(id, ThreadMgrRec {
+        inner_refs: 1u32
+        com_refs: 1u32
+        base_va: base
+        tid
+        mgr_uid: uid
+        activation_count: 0u32
+        activation_id: 0u64
+        active_flags: 0u32
+        client_id: 0u32
+        keystroke_suspend: 0u32
+        focus_dm: 0u64
+        hwnd_focus: Map.new()
+        doc_mgr_vas: Vec.new()
+        next_ui_id: 1u32
+        ui_elements: Map.new()
+        single_sinks: Map.new()
+        key_sinks: Map.new()
+        fg_key_tid: .None
+        preserved_keys: Map.new()
+        sink_id: sid
+        comp_store_id: csid
+        langbar_id: lbid
+    })
+    s.tm_by_tid.insert(tid, id)
+    (id, base)
+}
+
+priv fn tm_active_flags_for_tid(s: MsctfExtState, tid: u32) -> u32 {
+    let .Some(tm_id) = s.tm_by_tid.lookup(tid) else { return 0u32 }
+    let .Some(rec) = s.thread_mgrs.get_view(tm_id) else { return 0u32 }
+    if rec.com_refs == 0u32 { 0u32 } else { rec.active_flags }
+}
+
+priv fn tm_is_activation_current(s: MsctfExtState, tid: u32, mgr_uid: u64, act_id: u64) -> bool {
+    if tid == 0u32 || mgr_uid == 0u64 || act_id == 0u64 { return false }
+    let .Some(tm_id) = s.tm_by_tid.lookup(tid) else { return false }
+    let .Some(rec) = s.thread_mgrs.get_view(tm_id) else { return false }
+    rec.com_refs > 0u32 && rec.mgr_uid == mgr_uid && rec.activation_count > 0u32 && rec.activation_id == act_id
+}
+
+priv fn tm_retire_on_exit(mut s: MsctfExtState, tid: u32) needs { MsctfExtHost } {
+    if tid == 0u32 { return }
+    if s.tm_by_tid.remove(tid).is_some() {
+        sync_thread_tsf_awareness(s, tid, false)
+    }
+}
+
+priv fn tm_associated_window(s: MsctfExtState, tm_id: u32, doc_va: u64, focus_hwnd: u64) -> Option<u64> {
+    let .Some(rec) = s.thread_mgrs.get_view(tm_id) else { return .None }
+    if rec.hwnd_focus.lookup(focus_hwnd) == .Some(doc_va) {
+        return .Some(focus_hwnd)
+    }
+    let first: Option<u64> = .None
+    let ks = rec.hwnd_focus.keys_view()
+    for i in 0u64..ks.len() {
+        let hw = ks[i]
+        if rec.hwnd_focus.lookup(hw) == .Some(doc_va) {
+            if first.is_some() { return .None }
+            first = .Some(hw)
+        }
+    }
+    first
+}
+
+priv fn tm_notify_ctx_event(
+    mut s: MsctfExtState,
+    tm_id: u32,
+    slot: u64,
+    obj_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let sid = match s.thread_mgrs.get_view(tm_id) {
+        .Some(rec) => rec.sink_id
+        .None => 0u32
+    }
+    if sid == 0u32 { return }
+    let sinks = snapshot_sinks_addref(mut s, sid, IID_ITFTHREADMGREVENTSINK)
+    for sink in sinks {
+        let _ = com_call_slot(mut s, sink, slot, obj_va, 0u64, 0u64)
+        com_call_release(mut s, sink)
+    }
+}
+
+priv fn tm_remove_doc_mgr_va(
+    mut s: MsctfExtState,
+    tm_id: u32,
+    dm_va: u64,
+) {
+    if s.thread_mgrs.remove(tm_id) is .Some(rec) {
+        let old = std.mem.replace(mut rec.doc_mgr_vas, Vec.new())
+        for v in old {
+            if v != dm_va { rec.doc_mgr_vas.push(v) }
+        }
+        s.thread_mgrs.insert(tm_id, move rec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ThreadMgr method implementations
+// ---------------------------------------------------------------------------
+
+// Caller passes 1 owned COM ref for `focus_va` (if non-zero) and 1 for `prev_va`.
+priv fn notify_focus_sinks(
+    mut s: MsctfExtState,
+    sink_id: u32,
+    focus_va: u64,
+    prev_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if sink_id != 0u32 {
+        let sinks = snapshot_sinks_addref(mut s, sink_id, IID_ITFTHREADMGREVENTSINK)
+        for sink in sinks {
+            let _ = com_call_slot(mut s, sink, 5u64, focus_va, prev_va, 0u64) // OnSetFocus
+            com_call_release(mut s, sink)
+        }
+    }
+    if focus_va != 0u64 { com_call_release(mut s, focus_va) }
+    if prev_va != 0u64 { com_call_release(mut s, prev_va) }
+}
+
+priv fn tm_activate_core(
+    mut s: MsctfExtState,
+    tm_id: u32,
+    ptid_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+    let mgr_tid = rec.tid
+    let mgr_uid = rec.mgr_uid
+    if rec.activation_count == 0u32 {
+        rec.active_flags = flags | TF_TMF_ACTIVATED
+        rec.activation_id = alloc_activation_id(mut s)
+        if rec.client_id == 0u32 {
+            rec.client_id = alloc_client_id(mut s)
+        }
+    } else {
+        rec.active_flags |= flags | TF_TMF_ACTIVATED
+        if rec.activation_id == 0u64 {
+            rec.activation_id = alloc_activation_id(mut s)
+        }
+    }
+    rec.activation_count = u32_sat_add(rec.activation_count, 1u32)
+    let cid = rec.client_id
+    let act_id = rec.activation_id
+    s.thread_mgrs.insert(tm_id, move rec)
+    // Write `cid` before creating the marshal window (guest hooks may release `tm`).
+    if ptid_va != 0u64 { let _ = guest_wr_u32(ptid_va, cid) }
+    if mgr_tid == MsctfExtHost.current_tid() {
+        sync_thread_tsf_awareness(s, mgr_tid, true)
+        ensure_marshal_wnd_for_current_thread(mut s, mgr_uid, act_id)
+    }
+    S_OK
+}
+
+priv fn tm_deactivate_impl(mut s: MsctfExtState, tm_id: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+    if rec.activation_count == 0u32 {
+        s.thread_mgrs.insert(tm_id, move rec)
+        return E_UNEXPECTED
+    }
+    let tid = rec.tid
+    let mgr_uid = rec.mgr_uid
+    let sink_id = rec.sink_id
+    rec.activation_count -= 1u32
+    let deact_act_id = 0u64
+    let old_focus = 0u64
+    if rec.activation_count == 0u32 {
+        rec.active_flags = 0u32
+        deact_act_id = rec.activation_id
+        rec.activation_id = 0u64
+        old_focus = rec.focus_dm
+        rec.focus_dm = 0u64
+    }
+    s.thread_mgrs.insert(tm_id, move rec)
+    if old_focus != 0u64 && sink_id != 0u32 {
+        sink_table_addref(mut s, sink_id)
+    }
+    if deact_act_id != 0u64 {
+        sync_thread_tsf_awareness(s, tid, false)
+        teardown_marshal_wnd_for_activation(mut s, tid, mgr_uid, deact_act_id)
+    }
+    if old_focus != 0u64 {
+        notify_focus_sinks(mut s, sink_id, 0u64, old_focus)
+        if sink_id != 0u32 { sink_table_release(mut s, sink_id) }
+    }
+    S_OK
+}
+
+priv fn tm_set_focus_impl(
+    mut s: MsctfExtState,
+    tm_id: u32,
+    pdim_focus: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let _ = tm_com_addref(mut s, tm_id)
+    if pdim_focus != 0u64 {
+        com_call_add_ref(mut s, pdim_focus)
+        com_call_add_ref(mut s, pdim_focus)
+    }
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else {
+        if pdim_focus != 0u64 {
+            com_call_release(mut s, pdim_focus)
+            com_call_release(mut s, pdim_focus)
+        }
+        let _ = tm_com_release(mut s, tm_id)
+        return E_INVALIDARG
+    }
+    if rec.focus_dm == pdim_focus {
+        s.thread_mgrs.insert(tm_id, move rec)
+        if pdim_focus != 0u64 {
+            com_call_release(mut s, pdim_focus)
+            com_call_release(mut s, pdim_focus)
+        }
+        let _ = tm_com_release(mut s, tm_id)
+        return S_OK
+    }
+    let prev = rec.focus_dm
+    rec.focus_dm = pdim_focus
+    let sink_id = rec.sink_id
+    s.thread_mgrs.insert(tm_id, move rec)
+    if sink_id != 0u32 { sink_table_addref(mut s, sink_id) }
+    notify_focus_sinks(mut s, sink_id, pdim_focus, prev)
+    if sink_id != 0u32 { sink_table_release(mut s, sink_id) }
+    let _ = tm_com_release(mut s, tm_id)
+    S_OK
+}
+
+priv fn tm_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(tm_id) = tm_id_for_va(s, a.rcx) else { return E_INVALIDARG }
+    match tid {
+        VT_TM_ACTIVATE => {
+            if !valid_output(a.rdx, 4u64) { return E_INVALIDARG }
+            tm_activate_core(mut s, tm_id, a.rdx, 0u32)
+        }
+        VT_TM_ACTIVATE_EX => {
+            if !valid_output(a.rdx, 4u64) { return E_INVALIDARG }
+            tm_activate_core(mut s, tm_id, a.rdx, low_u32(a.r8))
+        }
+        VT_TM_DEACTIVATE => tm_deactivate_impl(mut s, tm_id)
+        VT_TM_CREATE_DM => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let dm = new_document_mgr_obj(mut s, tm_id)
+            if dm == 0u64 { return E_OUTOFMEMORY }
+            let sid = 0u32
+            if s.thread_mgrs.remove(tm_id) is .Some(rec) {
+                rec.doc_mgr_vas.push(dm)
+                sid = rec.sink_id
+                s.thread_mgrs.insert(tm_id, move rec)
+            }
+            if sid != 0u32 {
+                let sinks = snapshot_sinks_addref(mut s, sid, IID_ITFTHREADMGREVENTSINK)
+                for sink in sinks {
+                    let _ = com_call_slot(mut s, sink, 3u64, dm, 0u64, 0u64) // OnInitDocumentMgr
+                    com_call_release(mut s, sink)
+                }
+            }
+            let _ = guest_wr_u64(a.rdx, dm)
+            S_OK
+        }
+        VT_TM_ENUM_DMS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let raws: Vec<u64> = Vec.new()
+            if s.thread_mgrs.remove(tm_id) is .Some(rec) {
+                for i in 0u64..rec.doc_mgr_vas.len() { raws.push(rec.doc_mgr_vas[i]) }
+                s.thread_mgrs.insert(tm_id, move rec)
+            }
+            let live: Vec<u64> = Vec.with_capacity(raws.len())
+            for i in 0u64..raws.len() {
+                if s.com_by_va.lookup(raws[i]) is .Some(slot) && slot.kind == CK_DOC_MGR {
+                    if try_add_ref_doc_mgr_by_id(mut s, slot.id) is .Some(va) {
+                        live.push(va)
+                    }
+                }
+            }
+            let en = new_enum_com(mut s, IID_IENUMTFDOCUMENTMGRS, move live, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_TM_GET_FOCUS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let f = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => rec.focus_dm
+                .None => 0u64
+            }
+            if f != 0u64 {
+                com_call_add_ref(mut s, f)
+                let _ = guest_wr_u64(a.rdx, f)
+            }
+            S_OK
+        }
+        VT_TM_SET_FOCUS => tm_set_focus_impl(mut s, tm_id, a.rdx)
+        VT_TM_ASSOC_FOCUS => {
+            let hwnd = a.rdx
+            let pdim_new = a.r8
+            let ppdim_prev = a.r9
+            write_null_out(ppdim_prev)
+            if hwnd == 0u64 || ppdim_prev == 0u64 { return E_INVALIDARG }
+            if pdim_new != 0u64 {
+                com_call_add_ref(mut s, pdim_new)
+                com_call_add_ref(mut s, pdim_new)
+            }
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else {
+                if pdim_new != 0u64 {
+                    com_call_release(mut s, pdim_new)
+                    com_call_release(mut s, pdim_new)
+                }
+                return E_INVALIDARG
+            }
+            let prev = rec.hwnd_focus.remove(hwnd) ?? 0u64
+            if pdim_new != 0u64 {
+                rec.hwnd_focus.insert(hwnd, pdim_new)
+            }
+            s.thread_mgrs.insert(tm_id, move rec)
+            // Transfer `prev`'s owned reference directly to `*ppdim_prev`.
+            let _ = guest_wr_u64(ppdim_prev, prev)
+            if MsctfExtHost.get_focus() == hwnd {
+                let _ = tm_set_focus_impl(mut s, tm_id, pdim_new)
+            }
+            if pdim_new != 0u64 { com_call_release(mut s, pdim_new) }
+            S_OK
+        }
+        VT_TM_IS_THREAD_FOCUS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let focused = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => rec.activation_count > 0u32 || rec.focus_dm != 0u64
+                .None => false
+            }
+            let _ = guest_wr_i32(a.rdx, if focused { TRUE_BOOL } else { FALSE_BOOL })
+            S_OK
+        }
+        VT_TM_GET_FUNC_PROV => {
+            write_null_out(a.r8)
+            if a.rdx == 0u64 || a.r8 == 0u64 { return E_INVALIDARG }
+            TF_E_NOPROVIDER
+        }
+        VT_TM_ENUM_FUNC_PROVS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let empty: Vec<u64> = Vec.new()
+            let en = new_enum_com(mut s, IID_IENUMTFFUNCTIONPROVIDERS, move empty, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_TM_GET_GLOBAL_COMP => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let gsid = ensure_global_comp_store(mut s)
+            let mgr = new_comp_mgr_obj(mut s, gsid)
+            if mgr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, mgr)
+            S_OK
+        }
+        VT_TM_GET_ACTIVE_FLAGS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let fl = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => rec.active_flags
+                .None => 0u32
+            }
+            let _ = guest_wr_u32(a.rdx, fl)
+            S_OK
+        }
+        VT_TM_SUSPEND_KEYS => {
+            if s.thread_mgrs.remove(tm_id) is .Some(rec) {
+                rec.keystroke_suspend = u32_sat_add(rec.keystroke_suspend, 1u32)
+                s.thread_mgrs.insert(tm_id, move rec)
+            }
+            S_OK
+        }
+        VT_TM_RESUME_KEYS => {
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            if rec.keystroke_suspend == 0u32 {
+                s.thread_mgrs.insert(tm_id, move rec)
+                return E_UNEXPECTED
+            }
+            rec.keystroke_suspend -= 1u32
+            s.thread_mgrs.insert(tm_id, move rec)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfUIElementMgr` & `ITfKeystrokeMgr` on ThreadMgrRec
+// ---------------------------------------------------------------------------
+
+priv fn ui_elem_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(tm_id) = tm_id_for_va(s, a.rcx) else { return E_INVALIDARG }
+    match tid {
+        VT_UI_BEGIN => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
+            com_call_add_ref(mut s, a.rdx)
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else {
+                com_call_release(mut s, a.rdx)
+                return E_INVALIDARG
+            }
+            let id = rec.next_ui_id
+            while id == 0u32 || id == TF_INVALID_COOKIE || rec.ui_elements.contains(id) {
+                id = u32_wrap_add(id, 1u32)
+            }
+            rec.next_ui_id = u32_wrap_add(id, 1u32)
+            rec.ui_elements.insert(id, a.rdx)
+            let sid = rec.sink_id
+            s.thread_mgrs.insert(tm_id, move rec)
+            let show = TRUE_BOOL
+            if sid != 0u32 {
+                let sinks = snapshot_sinks_addref(mut s, sid, IID_ITFUIELEMENTSINK)
+                if !sinks.is_empty() {
+                    let tmp = alloc_guest_obj(mut s, 4u64)
+                    for sink in sinks {
+                        if tmp != 0u64 {
+                            let _ = guest_wr_i32(tmp, TRUE_BOOL)
+                            let _ = com_call_slot(mut s, sink, 3u64, id.to_u64(), tmp, 0u64)
+                            if (guest_rd_u32(tmp) ?? 1u32) == 0u32 { show = FALSE_BOOL }
+                        }
+                        com_call_release(mut s, sink)
+                    }
+                    free_guest_obj(mut s, tmp)
+                }
+            }
+            let _ = guest_wr_i32(a.r8, show)
+            let _ = guest_wr_u32(a.r9, id)
+            S_OK
+        }
+        VT_UI_UPDATE => {
+            let id = low_u32(a.rdx)
+            let .Some(rec) = s.thread_mgrs.get_view(tm_id) else { return E_INVALIDARG }
+            if !rec.ui_elements.contains(id) { return E_INVALIDARG }
+            let sid = rec.sink_id
+            if sid != 0u32 {
+                let sinks = snapshot_sinks_addref(mut s, sid, IID_ITFUIELEMENTSINK)
+                for sink in sinks {
+                    let _ = com_call_slot(mut s, sink, 4u64, id.to_u64(), 0u64, 0u64)
+                    com_call_release(mut s, sink)
+                }
+            }
+            S_OK
+        }
+        VT_UI_END => {
+            let id = low_u32(a.rdx)
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            let rem = rec.ui_elements.remove(id)
+            let sid = rec.sink_id
+            s.thread_mgrs.insert(tm_id, move rec)
+            let .Some(elem) = rem else { return E_INVALIDARG }
+            if sid != 0u32 {
+                let sinks = snapshot_sinks_addref(mut s, sid, IID_ITFUIELEMENTSINK)
+                for sink in sinks {
+                    let _ = com_call_slot(mut s, sink, 5u64, id.to_u64(), 0u64, 0u64)
+                    com_call_release(mut s, sink)
+                }
+            }
+            com_call_release(mut s, elem)
+            S_OK
+        }
+        VT_UI_GET => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            write_null_out(a.r8)
+            let found: Option<u64> = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => rec.ui_elements.lookup(low_u32(a.rdx))
+                .None => .None
+            }
+            let .Some(elem) = found else { return E_INVALIDARG }
+            com_call_add_ref(mut s, elem)
+            let _ = guest_wr_u64(a.r8, elem)
+            S_OK
+        }
+        VT_UI_ENUM => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let items: Vec<u64> = Vec.new()
+            if s.thread_mgrs.remove(tm_id) is .Some(rec) {
+                for k in copy_u32_keys(rec.ui_elements.keys_view()) {
+                    if rec.ui_elements.lookup(k) is .Some(p) { items.push(p) }
+                }
+                s.thread_mgrs.insert(tm_id, move rec)
+            }
+            for i in 0u64..items.len() { com_call_add_ref(mut s, items[i]) }
+            let en = new_enum_com(mut s, IID_IENUMTFUIELEMENTS, move items, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn read_prekey(addr: u64) -> TfPreservedKey needs { port_guest_mem.GuestMemSys } {
+    TfPreservedKey {
+        vkey: guest_rd_u32(addr) ?? 0u32
+        modifiers: guest_rd_u32(addr + 4u64) ?? 0u32
+    }
+}
+
+priv fn ks_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if tid == VT_KS_TEST_DOWN || tid == VT_KS_TEST_UP || tid == VT_KS_KEY_DOWN || tid == VT_KS_KEY_UP || tid == VT_KS_SIMULATE {
+        if a.r9 == 0u64 { return E_INVALIDARG }
+        let _ = guest_wr_i32(a.r9, FALSE_BOOL)
+        return S_OK
+    }
+    let .Some(tm_id) = tm_id_for_va(s, a.rcx) else { return E_INVALIDARG }
+    match tid {
+        VT_KS_ADVISE => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let cid = low_u32(a.rdx)
+            let fg = low_i32(a.r9) != 0i32
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            if rec.key_sinks.contains(cid) {
+                s.thread_mgrs.insert(tm_id, move rec)
+                return CONNECT_E_ADVISELIMIT
+            }
+            rec.key_sinks.insert(cid, a.r8)
+            if fg { rec.fg_key_tid = .Some(cid) }
+            s.thread_mgrs.insert(tm_id, move rec)
+            com_call_add_ref(mut s, a.r8)
+            S_OK
+        }
+        VT_KS_UNADVISE => {
+            let cid = low_u32(a.rdx)
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            if rec.fg_key_tid == .Some(cid) { rec.fg_key_tid = .None }
+            let rem = rec.key_sinks.remove(cid)
+            s.thread_mgrs.insert(tm_id, move rec)
+            if rem is .Some(p) {
+                com_call_release(mut s, p)
+                S_OK
+            } else {
+                CONNECT_E_NOCONNECTION
+            }
+        }
+        VT_KS_GET_FG => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            guest_wr_guid(a.rdx, GUID_NULL)
+            let has = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => rec.fg_key_tid.is_some()
+                .None => false
+            }
+            if has { S_OK } else { S_FALSE }
+        }
+        VT_KS_GET_PREKEY => {
+            if a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
+            guest_wr_guid(a.r9, GUID_NULL)
+            let pk = read_prekey(a.r8)
+            let .Some(rec) = s.thread_mgrs.get_view(tm_id) else { return E_INVALIDARG }
+            let ks = rec.preserved_keys.keys_view()
+            for i in 0u64..ks.len() {
+                let g = ks[i]
+                if rec.preserved_keys.get_view(g) is .Some(e) && e.prekey == pk {
+                    guest_wr_guid(a.r9, g)
+                    return S_OK
+                }
+            }
+            S_FALSE
+        }
+        VT_KS_IS_PREKEY => {
+            if a.r9 == 0u64 { return E_INVALIDARG }
+            let _ = guest_wr_i32(a.r9, FALSE_BOOL)
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let pk = read_prekey(a.r8)
+            let found: bool = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => match rec.preserved_keys.get_view(g) {
+                    .Some(e) => e.prekey == pk
+                    .None => false
+                }
+                .None => false
+            }
+            let _ = guest_wr_i32(a.r9, if found { TRUE_BOOL } else { FALSE_BOOL })
+            if found { S_OK } else { S_FALSE }
+        }
+        VT_KS_PRESERVE => {
+            let cid = low_u32(a.rdx)
+            let .Some(g) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            if a.r9 == 0u64 { return E_INVALIDARG }
+            let pk = read_prekey(a.r9)
+            let desc = read_wide_len(a.arg(4u64), low_u32(a.arg(5u64)).to_u64())
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            if rec.preserved_keys.contains(g) {
+                s.thread_mgrs.insert(tm_id, move rec)
+                return TF_E_ALREADY_EXISTS
+            }
+            rec.preserved_keys.insert(g, PreservedKeyEntry { tid: cid, prekey: pk, desc })
+            s.thread_mgrs.insert(tm_id, move rec)
+            S_OK
+        }
+        VT_KS_UNPRESERVE => {
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            let had = rec.preserved_keys.remove(g).is_some()
+            s.thread_mgrs.insert(tm_id, move rec)
+            if had { S_OK } else { CONNECT_E_NOCONNECTION }
+        }
+        VT_KS_SET_DESC => {
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let desc = read_wide_len(a.r8, low_u32(a.r9).to_u64())
+            let .Some(rec) = s.thread_mgrs.remove(tm_id) else { return E_INVALIDARG }
+            let ok = if rec.preserved_keys.remove(g) is .Some(e) {
+                rec.preserved_keys.insert(g, PreservedKeyEntry { tid: e.tid, prekey: e.prekey, desc })
+                true
+            } else { false }
+            s.thread_mgrs.insert(tm_id, move rec)
+            if ok { S_OK } else { E_FAIL }
+        }
+        VT_KS_GET_DESC => {
+            write_null_out(a.r8)
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let found: Option<str> = match s.thread_mgrs.get_view(tm_id) {
+                .Some(rec) => match rec.preserved_keys.get_view(g) {
+                    .Some(e) => .Some(e.desc.clone())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let .Some(desc) = found else { return E_FAIL }
+            let bstr = alloc_bstr_str(mut s, desc)
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, bstr)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared `ITfSource`, `ITfSourceSingle`, and `ITfCompartmentMgr` dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn src_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+    let sid = match slot.kind {
+        CK_COMPARTMENT => match s.comp_objs.lookup(slot.id) {
+            .Some(co) => match s.comp_cells.get_view(co.cell_id) {
+                .Some(cell) => cell.sink_id
+                .None => 0u32
+            }
+            .None => 0u32
+        }
+        CK_CONTEXT => match s.contexts.get_view(slot.id) {
+            .Some(r) => r.sink_id
+            .None => 0u32
+        }
+        CK_DOC_MGR => match s.doc_mgrs.get_view(slot.id) {
+            .Some(r) => r.sink_id
+            .None => 0u32
+        }
+        CK_THREAD_MGR => match s.thread_mgrs.get_view(slot.id) {
+            .Some(r) => r.sink_id
+            .None => 0u32
+        }
+        CK_IPP => match s.ipp_objs.get_view(slot.id) {
+            .Some(r) => r.sink_id
+            .None => 0u32
+        }
+        _ => 0u32
+    }
+    if sid == 0u32 { return E_INVALIDARG }
+    if tid == VT_SRC_ADVISE {
+        sink_advise(mut s, sid, a.rdx, a.r8, a.r9)
+    } else if tid == VT_SRC_UNADVISE {
+        sink_unadvise(mut s, sid, low_u32(a.rdx))
+    } else {
+        E_NOTIMPL
+    }
+}
+
+priv fn ss_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+    let cid = low_u32(a.rdx)
+    let .Some(iid) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+    let key = SingleSinkKey { tid: cid, iid }
+    if tid == VT_SS_ADVISE_SINGLE {
+        if a.r9 == 0u64 { return E_INVALIDARG }
+        if slot.kind != CK_CONTEXT && slot.kind != CK_THREAD_MGR { return E_INVALIDARG }
+        let qr = com_call_qi(mut s, a.r9, iid)
+        if qr.0 < 0i32 || qr.1 == 0u64 { return CONNECT_E_CANNOTCONNECT }
+        let iface = qr.1
+        if slot.kind == CK_CONTEXT {
+            let .Some(rec) = s.contexts.remove(slot.id) else {
+                com_call_release(mut s, iface)
+                return E_INVALIDARG
+            }
+            if rec.single_sinks.contains(key) {
+                s.contexts.insert(slot.id, move rec)
+                com_call_release(mut s, iface)
+                return CONNECT_E_ADVISELIMIT
+            }
+            rec.single_sinks.insert(key, iface)
+            s.contexts.insert(slot.id, move rec)
+            return S_OK
+        }
+        let .Some(rec) = s.thread_mgrs.remove(slot.id) else {
+            com_call_release(mut s, iface)
+            return E_INVALIDARG
+        }
+        if rec.single_sinks.contains(key) {
+            s.thread_mgrs.insert(slot.id, move rec)
+            com_call_release(mut s, iface)
+            return CONNECT_E_ADVISELIMIT
+        }
+        rec.single_sinks.insert(key, iface)
+        s.thread_mgrs.insert(slot.id, move rec)
+        return S_OK
+    }
+    if tid == VT_SS_UNADVISE_SINGLE {
+        if slot.kind == CK_CONTEXT {
+            let .Some(rec) = s.contexts.remove(slot.id) else { return E_INVALIDARG }
+            let rem = rec.single_sinks.remove(key)
+            s.contexts.insert(slot.id, move rec)
+            if rem is .Some(p) { com_call_release(mut s, p); return S_OK }
+            return CONNECT_E_NOCONNECTION
+        }
+        if slot.kind == CK_THREAD_MGR {
+            let .Some(rec) = s.thread_mgrs.remove(slot.id) else { return E_INVALIDARG }
+            let rem = rec.single_sinks.remove(key)
+            s.thread_mgrs.insert(slot.id, move rec)
+            if rem is .Some(p) { com_call_release(mut s, p); return S_OK }
+            return CONNECT_E_NOCONNECTION
+        }
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+priv fn cm_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+    let csid = match slot.kind {
+        CK_COMPARTMENT_MGR => match s.comp_mgr_objs.lookup(slot.id) {
+            .Some(r) => r.store_id
+            .None => 0u32
+        }
+        CK_CONTEXT => match s.contexts.get_view(slot.id) {
+            .Some(r) => r.comp_store_id
+            .None => 0u32
+        }
+        CK_DOC_MGR => match s.doc_mgrs.get_view(slot.id) {
+            .Some(r) => r.comp_store_id
+            .None => 0u32
+        }
+        CK_THREAD_MGR => match s.thread_mgrs.get_view(slot.id) {
+            .Some(r) => r.comp_store_id
+            .None => 0u32
+        }
+        _ => 0u32
+    }
+    if csid == 0u32 { return E_INVALIDARG }
+    match tid {
+        VT_CM_GET => comp_mgr_get(mut s, csid, a.rdx, a.r8)
+        VT_CM_CLEAR => comp_mgr_clear(mut s, csid, a.r8)
+        VT_CM_ENUM => comp_mgr_enum(mut s, csid, a.rdx)
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `msctf.dll` factory exports & public cross-module wiring hooks
+// ---------------------------------------------------------------------------
+
+priv fn tf_create_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let pair = get_or_create_thread_mgr(mut s)
+    if pair.1 == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, pair.1)
+    S_OK
+}
+
+priv fn tf_get_thread_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    if get_existing_thread_mgr_id(mut s) is .Some(pair) {
+        let _ = guest_wr_u64(out_va, pair.1)
+    }
+    S_OK
+}
+
+priv fn tf_create_ipp(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let obj = new_ipp_obj(mut s)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+priv fn tf_create_da_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let obj = new_da_mgr_obj(mut s)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+priv fn tf_create_cat_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let obj = new_cat_mgr_obj(mut s)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+priv fn tf_create_lbm(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let obj = new_lang_bar_mgr_obj(mut s)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+priv fn tf_create_langbar_item_mgr(mut s: MsctfExtState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if !valid_output(out_va, 8u64) { return E_INVALIDARG }
+    let pair = get_or_create_thread_mgr(mut s)
+    if pair.1 == 0u64 { return E_OUTOFMEMORY }
+    // Interface 7 is ITfLangBarItemMgr (`base + 56`). Transfer ref directly.
+    let _ = guest_wr_u64(out_va, pair.1 + 56u64)
+    S_OK
+}
+
+/// `CoCreateInstance` hook for TSF coclasses (for `ole32` wiring).
+/// Returns `.None` if `clsid_va` is null or not one of the 6 `msctf.dll` CLSIDs.
+pub fn msctf_create_instance(
+    mut s: MsctfExtState,
+    clsid_va: u64,
+    iid_va: u64,
+    outer_va: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed { return .None }
+    let .Some(cls) = guest_rd_guid(clsid_va) else { return .None }
+    let is_tsf = cls == CLSID_TF_THREADMGR
+        || cls == CLSID_TF_INPUTPROCESSORPROFILES
+        || cls == CLSID_TF_CATEGORYMGR
+        || cls == CLSID_TF_DISPLAYATTRIBUTEMGR
+        || cls == CLSID_TF_LANGBARMGR
+        || cls == CLSID_TF_LANGBARITEMMGR
+    if !is_tsf { return .None }
+    if !valid_output(out_va, 8u64) { return .Some(E_POINTER) }
+    write_null_out(out_va)
+    if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    let .Some(want) = guest_rd_guid(iid_va) else { return .Some(E_INVALIDARG) }
+
+    if cls == CLSID_TF_THREADMGR || cls == CLSID_TF_LANGBARITEMMGR {
+        if cls == CLSID_TF_LANGBARITEMMGR && want != IID_ITFLANGBARITEMMGR && want != IID_IUNKNOWN {
+            return .Some(E_NOINTERFACE)
+        }
+        if !tm_supports_iid(want) { return .Some(E_NOINTERFACE) }
+        let pair = get_or_create_thread_mgr(mut s)
+        if pair.1 == 0u64 { return .Some(E_OUTOFMEMORY) }
+        let hr = com_qi_dispatch(mut s, pair.1, iid_va, out_va)
+        let _ = tm_com_release(mut s, pair.0)
+        return .Some(hr)
+    }
+    if cls == CLSID_TF_INPUTPROCESSORPROFILES {
+        if !ipp_supports_iid(want) { return .Some(E_NOINTERFACE) }
+        let base = new_ipp_obj(mut s)
+        if base == 0u64 { return .Some(E_OUTOFMEMORY) }
+        let hr = com_qi_dispatch(mut s, base, iid_va, out_va)
+        let _ = com_release_dispatch(mut s, base)
+        return .Some(hr)
+    }
+    if cls == CLSID_TF_CATEGORYMGR {
+        if want != IID_IUNKNOWN && want != IID_ITFCATEGORYMGR { return .Some(E_NOINTERFACE) }
+        let obj = new_cat_mgr_obj(mut s)
+        if obj == 0u64 { return .Some(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(out_va, obj)
+        return .Some(S_OK)
+    }
+    if cls == CLSID_TF_DISPLAYATTRIBUTEMGR {
+        if want != IID_IUNKNOWN && want != IID_ITFDISPLAYATTRIBUTEMGR { return .Some(E_NOINTERFACE) }
+        let obj = new_da_mgr_obj(mut s)
+        if obj == 0u64 { return .Some(E_OUTOFMEMORY) }
+        let _ = guest_wr_u64(out_va, obj)
+        return .Some(S_OK)
+    }
+    if want != IID_IUNKNOWN && want != IID_ITFLANGBARMGR { return .Some(E_NOINTERFACE) }
+    let obj = new_lang_bar_mgr_obj(mut s)
+    if obj == 0u64 { return .Some(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(out_va, obj)
+    .Some(S_OK)
+}
+
+/// Retire per-thread TSF marshal/TLS/InputScope state on thread exit or queue detach.
+pub fn retire_thread_state(mut s: MsctfExtState, tid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed || tid == 0u32 { return }
+    retire_thread_marshal_state(mut s, tid)
+    retire_scopes_for_tid(mut s, tid)
+}
+
+/// Return `true` iff the calling thread has an active `ITfThreadMgr` (for `win32_imm32_ext`).
+pub fn text_services_started(mut s: MsctfExtState) -> bool needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(pair) = get_existing_thread_mgr_id(mut s) else { return false }
+    let started = match s.thread_mgrs.get_view(pair.0) {
+        .Some(rec) => rec.activation_count != 0u32
+        .None => false
+    }
+    let _ = tm_com_release(mut s, pair.0)
+    started
+}
+
+/// Acquire one `ITfThreadMgr` activation lease on the calling thread (for `win32_imm32_ext`).
+pub fn activate_text_services(mut s: MsctfExtState, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let pair = get_or_create_thread_mgr(mut s)
+    if pair.1 == 0u64 { return E_OUTOFMEMORY }
+    let hr = tm_activate_core(mut s, pair.0, 0u64, flags)
+    if hr < 0i32 {
+        let _ = tm_com_release(mut s, pair.0)
+        return hr
+    }
+    let tid = MsctfExtHost.current_tid()
+    let stack = s.tim_leases.remove(tid) ?? Vec.new()
+    stack.push(pair.1)
+    s.tim_leases.insert(tid, move stack)
+    S_OK
+}
+
+/// Release the most recent `activate_text_services` lease on the calling thread.
+pub fn deactivate_text_services(mut s: MsctfExtState) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let tid = MsctfExtHost.current_tid()
+    let .Some(stack) = s.tim_leases.remove(tid) else { return E_UNEXPECTED }
+    let .Ok(va) = (try stack.pop()) else { return E_UNEXPECTED }
+    if !stack.is_empty() { s.tim_leases.insert(tid, move stack) }
+    let .Some(tm_id) = tm_id_for_va(s, va) else { return E_UNEXPECTED }
+    let hr = tm_deactivate_impl(mut s, tm_id)
+    let _ = tm_com_release(mut s, tm_id)
+    hr
+}
+
+/// Apply a current-thread TSF focus WinEvent (`0x80000002` / `0x80000003`) to the
+/// calling thread's activated `ITfThreadMgr` without creating or activating one.
+pub fn apply_tsf_focus_event(
+    mut s: MsctfExtState,
+    hwnd: u64,
+    focus_received: bool,
+) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if s.destroyed { return }
+    let .Some(pair) = get_existing_thread_mgr_id(mut s) else { return }
+    let tm_id = pair.0
+    let .Some(rec) = s.thread_mgrs.remove(tm_id) else {
+        let _ = tm_com_release(mut s, tm_id)
+        return
+    }
+    if rec.activation_count == 0u32 {
+        s.thread_mgrs.insert(tm_id, move rec)
+        let _ = tm_com_release(mut s, tm_id)
+        return
+    }
+    let target = if focus_received && hwnd != 0u64 { rec.hwnd_focus.lookup(hwnd) ?? 0u64 } else { 0u64 }
+    if rec.focus_dm == target {
+        s.thread_mgrs.insert(tm_id, move rec)
+        let _ = tm_com_release(mut s, tm_id)
+        return
+    }
+    let prev = rec.focus_dm
+    rec.focus_dm = target
+    let sink_id = rec.sink_id
+    s.thread_mgrs.insert(tm_id, move rec)
+    if target != 0u64 {
+        com_call_add_ref(mut s, target)
+        com_call_add_ref(mut s, target)
+    }
+    if sink_id != 0u32 { sink_table_addref(mut s, sink_id) }
+    notify_focus_sinks(mut s, sink_id, target, prev)
+    if sink_id != 0u32 { sink_table_release(mut s, sink_id) }
+    let _ = tm_com_release(mut s, tm_id)
+}

@@ -1,0 +1,1103 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msctf/profiles.rs and Wine 12.0-rc2
+// include/{msctf.idl,ctfutb.idl} and dlls/msctf/.
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// Copyright 2010 Justin Chevrier; and the Wine project authors.
+
+/// `ITfInputProcessorProfiles` (21 slots), `ITfInputProcessorProfileMgr` (11 slots),
+/// `ITfCategoryMgr` (17 slots), `ITfDisplayAttributeMgr` (6 slots),
+/// `ITfDisplayAttributeInfo` (8 slots), `ITfLangBarMgr` (12 slots), and
+/// `win32_imm32_ext` bridge helpers.
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// Lazy default initialization
+// ---------------------------------------------------------------------------
+
+priv fn ensure_profiles_inited(mut s: MsctfExtState) {
+    if s.profiles_inited { return }
+    s.profiles_inited = true
+    s.current_langid = LANGID_EN_US
+    s.registered_tips.push(CLSID_EN_US_KEYBOARD_TIP)
+    s.profiles.push(LangProfileRec {
+        clsid: CLSID_EN_US_KEYBOARD_TIP
+        langid: LANGID_EN_US
+        catid: GUID_TFCAT_TIP_KEYBOARD
+        guid_profile: GUID_EN_US_KEYBOARD_PROFILE
+        desc: "English (United States)"
+        enabled: true
+        enabled_by_default: true
+        active: true
+        hkl: HKL_EN_US
+        hkl_substitute: HKL_EN_US
+        profile_type: TF_PROFILETYPE_KEYBOARDLAYOUT
+    })
+    s.default_profiles.insert(
+        DefaultProfKey { langid: LANGID_EN_US, catid: GUID_TFCAT_TIP_KEYBOARD },
+        (CLSID_EN_US_KEYBOARD_TIP, GUID_EN_US_KEYBOARD_PROFILE),
+    )
+}
+
+priv fn ensure_cat_inited(mut s: MsctfExtState) {
+    if s.cat_inited { return }
+    s.cat_inited = true
+    s.cat_triples.push(CatTriple {
+        clsid: CLSID_EN_US_KEYBOARD_TIP
+        catid: GUID_TFCAT_TIP_KEYBOARD
+        item: CLSID_EN_US_KEYBOARD_TIP
+    })
+}
+
+priv fn ensure_da_inited(mut s: MsctfExtState) {
+    if s.da_inited { return }
+    s.da_inited = true
+    let input = TfDisplayAttr {
+        text_ty: TF_CT_NONE
+        text_val: 0u32
+        bk_ty: TF_CT_NONE
+        bk_val: 0u32
+        ls_style: TF_LS_DOT
+        bold_line: FALSE_BOOL
+        line_ty: TF_CT_NONE
+        line_val: 0u32
+        attr: TF_ATTR_INPUT
+    }
+    let target_conv = TfDisplayAttr {
+        text_ty: TF_CT_SYSCOLOR
+        text_val: 14u32 // COLOR_HIGHLIGHTTEXT
+        bk_ty: TF_CT_SYSCOLOR
+        bk_val: 13u32 // COLOR_HIGHLIGHT
+        ls_style: TF_LS_NONE
+        bold_line: FALSE_BOOL
+        line_ty: TF_CT_NONE
+        line_val: 0u32
+        attr: TF_ATTR_TARGET_CONVERTED
+    }
+    let converted = TfDisplayAttr {
+        text_ty: TF_CT_NONE
+        text_val: 0u32
+        bk_ty: TF_CT_NONE
+        bk_val: 0u32
+        ls_style: TF_LS_SOLID
+        bold_line: FALSE_BOOL
+        line_ty: TF_CT_NONE
+        line_val: 0u32
+        attr: TF_ATTR_CONVERTED
+    }
+    s.da_entries.push(DisplayAttrEntry {
+        guid: GUID_DA_INPUT
+        owner_clsid: CLSID_EN_US_KEYBOARD_TIP
+        desc: "Input"
+        default_attr: input
+        current_attr: input
+    })
+    s.da_entries.push(DisplayAttrEntry {
+        guid: GUID_DA_TARGET_CONVERTED
+        owner_clsid: CLSID_EN_US_KEYBOARD_TIP
+        desc: "Target Converted"
+        default_attr: target_conv
+        current_attr: target_conv
+    })
+    s.da_entries.push(DisplayAttrEntry {
+        guid: GUID_DA_CONVERTED
+        owner_clsid: CLSID_EN_US_KEYBOARD_TIP
+        desc: "Converted"
+        default_attr: converted
+        current_attr: converted
+    })
+}
+
+priv fn vec_contains_guid(xs: [port_bytes.Guid], needle: port_bytes.Guid) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn vec_contains_u16(xs: [u16], needle: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn clone_lang_prof(p: LangProfileRec) -> LangProfileRec {
+    LangProfileRec {
+        clsid: p.clsid
+        langid: p.langid
+        catid: p.catid
+        guid_profile: p.guid_profile
+        desc: p.desc.clone()
+        enabled: p.enabled
+        enabled_by_default: p.enabled_by_default
+        active: p.active
+        hkl: p.hkl
+        hkl_substitute: p.hkl_substitute
+        profile_type: p.profile_type
+    }
+}
+
+priv fn to_tf_ipp(r: LangProfileRec) -> TfIppItem {
+    let flags = 0u32
+    if r.active { flags |= TF_IPP_FLAG_ACTIVE }
+    if r.enabled { flags |= TF_IPP_FLAG_ENABLED }
+    TfIppItem {
+        profile_type: r.profile_type
+        langid: r.langid
+        clsid: r.clsid
+        guid_profile: r.guid_profile
+        catid: r.catid
+        hkl_substitute: r.hkl_substitute
+        caps: 0u32
+        hkl: r.hkl
+        flags
+    }
+}
+
+priv fn default_hkl_for_lang(langid: u16) -> u64 {
+    let v = langid.to_u64()
+    (v << 16) | v
+}
+
+priv fn profiles_has_language(mut s: MsctfExtState, langid: u16) -> bool {
+    ensure_profiles_inited(mut s)
+    if s.current_langid == langid { return true }
+    for i in 0u64..s.profiles.len() {
+        if s.profiles[i].langid == langid { return true }
+    }
+    false
+}
+
+priv fn profiles_layout_label(mut s: MsctfExtState, hkl: u64) -> Option<str> {
+    ensure_profiles_inited(mut s)
+    for i in 0u64..s.profiles.len() {
+        if s.profiles[i].hkl == hkl { return .Some(s.profiles[i].desc.clone()) }
+    }
+    .None
+}
+
+/// Snapshot the active enabled keyboard TIP for `langid` (for `win32_imm32_ext`).
+pub fn active_keyboard_tip(mut s: MsctfExtState, langid: u16) -> Option<ActiveKeyboardTip> {
+    ensure_profiles_inited(mut s)
+    if langid == 0u16 { return .None }
+    for i in 0u64..s.profiles.len() {
+        let p = s.profiles[i]
+        if p.langid == langid
+            && p.active
+            && p.enabled
+            && p.profile_type == TF_PROFILETYPE_INPUTPROCESSOR
+            && p.catid == GUID_TFCAT_TIP_KEYBOARD
+            && p.clsid != GUID_NULL
+        {
+            return .Some(ActiveKeyboardTip {
+                clsid: p.clsid
+                profile: p.guid_profile
+                substitute: p.hkl_substitute
+            })
+        }
+    }
+    .None
+}
+
+/// Hide the desktop language bar unless locked (`0x800`), returning previous low nibble.
+pub fn hide_language_bar(mut s: MsctfExtState) -> u32 {
+    let prev = s.floating_flags
+    if (prev & 0x800u32) == 0u32 {
+        s.floating_flags = TF_SFT_HIDDEN
+    }
+    prev & 0xFu32
+}
+
+/// Restore the desktop language bar floating flags if non-zero.
+pub fn restore_language_bar(mut s: MsctfExtState, flags: u32) {
+    if flags != 0u32 { s.floating_flags = flags }
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors & IID helpers
+// ---------------------------------------------------------------------------
+
+priv fn ipp_supports_iid(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUNKNOWN
+        || iid == IID_ITFINPUTPROCESSORPROFILES
+        || iid == IID_ITFINPUTPROCESSORPROFILEMGR
+        || iid == IID_ITFSOURCE
+}
+
+priv fn new_ipp_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_profiles_inited(mut s)
+    let v0 = ensure_vtbl_tf_ipp(mut s)
+    let v1 = ensure_vtbl_tf_ippm(mut s)
+    let v2 = ensure_vtbl_tf_source(mut s)
+    let id = alloc_id(mut s)
+    let base = alloc_multi_com(mut s, CK_IPP, id, [v0, v1, v2])
+    if base == 0u64 { return 0u64 }
+    let sid = sink_table_new(mut s)
+    s.ipp_objs.insert(id, IppObjRec { base_va: base, refs: 1u32, sink_id: sid })
+    base
+}
+
+priv fn new_cat_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_cat_inited(mut s)
+    let v = ensure_vtbl_tf_cat_mgr(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_CATEGORY_MGR, id, v)
+    if va == 0u64 { return 0u64 }
+    s.cat_mgr_objs.insert(id, SimpleObjRec { va, refs: 1u32 })
+    va
+}
+
+priv fn new_da_info_obj(mut s: MsctfExtState, guid: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = ensure_vtbl_tf_da_info(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_DISPLAY_ATTR_INFO, id, v)
+    if va == 0u64 { return 0u64 }
+    s.da_info_objs.insert(id, DisplayAttrInfoObjRec { va, refs: 1u32, guid })
+    va
+}
+
+priv fn new_da_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ensure_da_inited(mut s)
+    let v = ensure_vtbl_tf_da_mgr(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_DISPLAY_ATTR_MGR, id, v)
+    if va == 0u64 { return 0u64 }
+    s.da_mgr_objs.insert(id, SimpleObjRec { va, refs: 1u32 })
+    va
+}
+
+priv fn new_lang_bar_mgr_obj(mut s: MsctfExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = ensure_vtbl_tf_langbar_mgr(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_LANG_BAR_MGR, id, v)
+    if va == 0u64 { return 0u64 }
+    s.lbm_objs.insert(id, LangBarMgrObjRec { va, refs: 1u32, next_cookie: 1u32, sinks: Map.new() })
+    va
+}
+
+priv fn write_display_attr(addr: u64, da: TfDisplayAttr) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_i32(addr, da.text_ty)
+    let _ = guest_wr_u32(addr + 4u64, da.text_val)
+    let _ = guest_wr_i32(addr + 8u64, da.bk_ty)
+    let _ = guest_wr_u32(addr + 12u64, da.bk_val)
+    let _ = guest_wr_i32(addr + 16u64, da.ls_style)
+    let _ = guest_wr_i32(addr + 20u64, da.bold_line)
+    let _ = guest_wr_i32(addr + 24u64, da.line_ty)
+    let _ = guest_wr_u32(addr + 28u64, da.line_val)
+    let _ = guest_wr_i32(addr + 32u64, da.attr)
+}
+
+priv fn read_display_attr(addr: u64) -> TfDisplayAttr needs { port_guest_mem.GuestMemSys } {
+    TfDisplayAttr {
+        text_ty: (guest_rd_u32(addr) ?? 0u32).cast_signed()
+        text_val: guest_rd_u32(addr + 4u64) ?? 0u32
+        bk_ty: (guest_rd_u32(addr + 8u64) ?? 0u32).cast_signed()
+        bk_val: guest_rd_u32(addr + 12u64) ?? 0u32
+        ls_style: (guest_rd_u32(addr + 16u64) ?? 0u32).cast_signed()
+        bold_line: (guest_rd_u32(addr + 20u64) ?? 0u32).cast_signed()
+        line_ty: (guest_rd_u32(addr + 24u64) ?? 0u32).cast_signed()
+        line_val: guest_rd_u32(addr + 28u64) ?? 0u32
+        attr: (guest_rd_u32(addr + 32u64) ?? 0u32).cast_signed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfInputProcessorProfiles` dispatch (VT_IPP_*)
+// ---------------------------------------------------------------------------
+
+priv fn ipp_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    ensure_profiles_inited(mut s)
+    match tid {
+        VT_IPP_REGISTER => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if !vec_contains_guid(s.registered_tips, clsid) {
+                s.registered_tips.push(clsid)
+            }
+            S_OK
+        }
+        VT_IPP_UNREGISTER => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let tips = std.mem.replace(mut s.registered_tips, Vec.new())
+            for g in tips {
+                if g != clsid { s.registered_tips.push(g) }
+            }
+            let profs = std.mem.replace(mut s.profiles, Vec.new())
+            for p in profs {
+                if p.clsid != clsid { s.profiles.push(clone_lang_prof(p)) }
+            }
+            S_OK
+        }
+        VT_IPP_ADD_PROF => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let desc = read_wide_len(a.arg(4u64), low_u32(a.arg(5u64)).to_u64())
+            if !vec_contains_guid(s.registered_tips, clsid) {
+                s.registered_tips.push(clsid)
+            }
+            let updated = false
+            for p in mut s.profiles {
+                if !updated && p.clsid == clsid && p.langid == langid && p.guid_profile == gp {
+                    p.desc = desc.clone()
+                    updated = true
+                }
+            }
+            if !updated {
+                s.profiles.push(LangProfileRec {
+                    clsid
+                    langid
+                    catid: GUID_TFCAT_TIP_KEYBOARD
+                    guid_profile: gp
+                    desc
+                    enabled: true
+                    enabled_by_default: true
+                    active: false
+                    hkl: default_hkl_for_lang(langid)
+                    hkl_substitute: 0u64
+                    profile_type: TF_PROFILETYPE_INPUTPROCESSOR
+                })
+            }
+            S_OK
+        }
+        VT_IPP_REM_PROF => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let old = std.mem.replace(mut s.profiles, Vec.new())
+            for p in old {
+                if !(p.clsid == clsid && p.langid == langid && p.guid_profile == gp) {
+                    s.profiles.push(clone_lang_prof(p))
+                }
+            }
+            S_OK
+        }
+        VT_IPP_ENUM_INFO => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let copy: Vec<port_bytes.Guid> = Vec.with_capacity(s.registered_tips.len())
+            for i in 0u64..s.registered_tips.len() { copy.push(s.registered_tips[i]) }
+            let en = new_enum_guid(mut s, move copy, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_IPP_GET_DEF => {
+            let pclsid = a.r9
+            let pgp = a.arg(4u64)
+            guest_wr_guid(pclsid, GUID_NULL)
+            guest_wr_guid(pgp, GUID_NULL)
+            let .Some(cat) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            if pclsid == 0u64 || pgp == 0u64 { return E_INVALIDARG }
+            let req = low_u16(a.rdx)
+            let target = if req == 0u16 { s.current_langid } else { req }
+            if s.default_profiles.lookup(DefaultProfKey { langid: target, catid: cat }) is .Some(pair) {
+                guest_wr_guid(pclsid, pair.0)
+                guest_wr_guid(pgp, pair.1)
+                S_OK
+            } else {
+                S_FALSE
+            }
+        }
+        VT_IPP_SET_DEF => {
+            let langid = low_u16(a.rdx)
+            let .Some(clsid) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            s.default_profiles.insert(
+                DefaultProfKey { langid, catid: GUID_TFCAT_TIP_KEYBOARD },
+                (clsid, gp),
+            )
+            S_OK
+        }
+        VT_IPP_ACTIVATE => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let found = false
+            for p in mut s.profiles {
+                if p.clsid == clsid && p.langid == langid && p.guid_profile == gp {
+                    p.active = true
+                    found = true
+                } else if p.langid == langid {
+                    p.active = false
+                }
+            }
+            if found {
+                s.current_langid = langid
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
+        VT_IPP_GET_ACTIVE => {
+            let plang = a.r8
+            let pgp = a.r9
+            if plang != 0u64 { let _ = guest_wr_u16(plang, 0u16) }
+            guest_wr_guid(pgp, GUID_NULL)
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if plang == 0u64 || pgp == 0u64 { return E_INVALIDARG }
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if p.clsid == clsid && p.active {
+                    let _ = guest_wr_u16(plang, p.langid)
+                    guest_wr_guid(pgp, p.guid_profile)
+                    return S_OK
+                }
+            }
+            S_FALSE
+        }
+        VT_IPP_GET_DESC => {
+            let pbstr = a.arg(4u64)
+            write_null_out(pbstr)
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            if pbstr == 0u64 { return E_INVALIDARG }
+            let found: Option<str> = .None
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if p.clsid == clsid && p.langid == langid && p.guid_profile == gp {
+                    found = .Some(p.desc.clone())
+                    break
+                }
+            }
+            let .Some(desc) = found else { return E_FAIL }
+            let bstr = alloc_bstr_str(mut s, desc)
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pbstr, bstr)
+            S_OK
+        }
+        VT_IPP_GET_CUR_LANG => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let _ = guest_wr_u16(a.rdx, s.current_langid)
+            S_OK
+        }
+        VT_IPP_CHG_CUR_LANG => {
+            s.current_langid = low_u16(a.rdx)
+            S_OK
+        }
+        VT_IPP_GET_LANG_LIST => {
+            let ppl = a.rdx
+            let pc = a.r8
+            write_null_out(ppl)
+            if pc != 0u64 { let _ = guest_wr_u32(pc, 0u32) }
+            if ppl == 0u64 || pc == 0u64 { return E_INVALIDARG }
+            let langs: Vec<u16> = Vec.new()
+            langs.push(s.current_langid)
+            for i in 0u64..s.profiles.len() {
+                let lid = s.profiles[i].langid
+                if !vec_contains_u16(langs, lid) { langs.push(lid) }
+            }
+            let bytes = std.num.max(langs.len() * 2u64, 2u64)
+            let buf = MsctfExtHost.task_mem_alloc(bytes)
+            if buf == 0u64 { return E_OUTOFMEMORY }
+            for i in 0u64..langs.len() {
+                let _ = guest_wr_u16(buf + i * 2u64, langs[i])
+            }
+            let _ = guest_wr_u64(ppl, buf)
+            let _ = guest_wr_u32(pc, low_u32(langs.len()))
+            S_OK
+        }
+        VT_IPP_ENUM_PROFS => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let langid = low_u16(a.rdx)
+            let items: Vec<TfLangProfileItem> = Vec.new()
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if langid == 0u16 || p.langid == langid {
+                    items.push(TfLangProfileItem {
+                        clsid: p.clsid
+                        langid: p.langid
+                        catid: p.catid
+                        active: if p.active { TRUE_BOOL } else { FALSE_BOOL }
+                        guid_profile: p.guid_profile
+                    })
+                }
+            }
+            let en = new_enum_lang_prof(mut s, move items, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, en)
+            S_OK
+        }
+        VT_IPP_ENABLE | VT_IPP_ENABLE_DEF => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let flag = low_i32(a.arg(4u64)) != 0i32
+            let found = false
+            for p in mut s.profiles {
+                if !found && p.clsid == clsid && p.langid == langid && p.guid_profile == gp {
+                    if tid == VT_IPP_ENABLE { p.enabled = flag }
+                    else { p.enabled_by_default = flag }
+                    found = true
+                }
+            }
+            if found { S_OK } else { E_INVALIDARG }
+        }
+        VT_IPP_IS_ENABLED => {
+            let pf = a.arg(4u64)
+            if pf != 0u64 { let _ = guest_wr_i32(pf, FALSE_BOOL) }
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            if pf == 0u64 { return E_INVALIDARG }
+            let en = false
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if p.clsid == clsid && p.langid == langid && p.guid_profile == gp {
+                    en = p.enabled
+                    break
+                }
+            }
+            let _ = guest_wr_i32(pf, if en { TRUE_BOOL } else { FALSE_BOOL })
+            S_OK
+        }
+        VT_IPP_SUBST_HKL => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let hkl = a.arg(4u64)
+            let found = false
+            for p in mut s.profiles {
+                if !found && p.clsid == clsid && p.langid == langid && p.guid_profile == gp {
+                    p.hkl_substitute = hkl
+                    found = true
+                }
+            }
+            if found { S_OK } else { E_INVALIDARG }
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfInputProcessorProfileMgr` dispatch (VT_IPPM_*)
+// ---------------------------------------------------------------------------
+
+priv fn ippm_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ensure_profiles_inited(mut s)
+    match tid {
+        VT_IPPM_ACTIVATE => {
+            let langid = low_u16(a.r8)
+            let .Some(c) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let .Some(gp) = guest_rd_guid(a.arg(4u64)) else { return E_INVALIDARG }
+            for p in mut s.profiles {
+                p.active = p.langid == langid && p.clsid == c && p.guid_profile == gp
+            }
+            s.current_langid = langid
+            S_OK
+        }
+        VT_IPPM_DEACTIVATE => {
+            let langid = low_u16(a.r8)
+            let .Some(c) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let .Some(gp) = guest_rd_guid(a.arg(4u64)) else { return E_INVALIDARG }
+            for p in mut s.profiles {
+                if p.langid == langid && p.clsid == c && p.guid_profile == gp {
+                    p.active = false
+                }
+            }
+            S_OK
+        }
+        VT_IPPM_GET_PROF => {
+            let out_va = a.arg(6u64)
+            if out_va == 0u64 { return E_INVALIDARG }
+            let ptype = low_u32(a.rdx)
+            let langid = low_u16(a.r8)
+            let c = guest_rd_guid(a.r9) ?? GUID_NULL
+            let gp = guest_rd_guid(a.arg(4u64)) ?? GUID_NULL
+            let hkl = a.arg(5u64)
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if (ptype == 0u32 || p.profile_type == ptype)
+                    && (langid == 0u16 || p.langid == langid)
+                    && (c == GUID_NULL || p.clsid == c)
+                    && (gp == GUID_NULL || p.guid_profile == gp)
+                    && (hkl == 0u64 || p.hkl == hkl)
+                {
+                    write_tf_ipp(out_va, to_tf_ipp(p))
+                    return S_OK
+                }
+            }
+            E_FAIL
+        }
+        VT_IPPM_ENUM_PROFS => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let langid = low_u16(a.rdx)
+            let items: Vec<TfIppItem> = Vec.new()
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if langid == 0u16 || p.langid == langid {
+                    items.push(to_tf_ipp(p))
+                }
+            }
+            let en = new_enum_ipp(mut s, move items, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, en)
+            S_OK
+        }
+        VT_IPPM_RELEASE_IP => S_OK
+        VT_IPPM_REG_PROF => {
+            // 13-arg Win64 COM method; stack slots 4..12 at 8-byte intervals.
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let desc = read_wide_len(a.arg(4u64), low_u32(a.arg(5u64)).to_u64())
+            let hkl_sub = a.arg(9u64)
+            let en_def = low_i32(a.arg(11u64)) != 0i32
+            if !vec_contains_guid(s.registered_tips, clsid) {
+                s.registered_tips.push(clsid)
+            }
+            s.profiles.push(LangProfileRec {
+                clsid
+                langid
+                catid: GUID_TFCAT_TIP_KEYBOARD
+                guid_profile: gp
+                desc
+                enabled: en_def
+                enabled_by_default: en_def
+                active: false
+                hkl: default_hkl_for_lang(langid)
+                hkl_substitute: hkl_sub
+                profile_type: TF_PROFILETYPE_INPUTPROCESSOR
+            })
+            S_OK
+        }
+        VT_IPPM_UNREG_PROF => {
+            let .Some(clsid) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let langid = low_u16(a.r8)
+            let .Some(gp) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let old = std.mem.replace(mut s.profiles, Vec.new())
+            for p in old {
+                if !(p.clsid == clsid && p.langid == langid && p.guid_profile == gp) {
+                    s.profiles.push(clone_lang_prof(p))
+                }
+            }
+            S_OK
+        }
+        VT_IPPM_GET_ACTIVE => {
+            let .Some(cat) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let fallback: Option<TfIppItem> = .None
+            for i in 0u64..s.profiles.len() {
+                let p = s.profiles[i]
+                if p.catid == cat {
+                    if p.active {
+                        write_tf_ipp(a.r8, to_tf_ipp(p))
+                        return S_OK
+                    }
+                    if fallback.is_none() {
+                        fallback = .Some(to_tf_ipp(p))
+                    }
+                }
+            }
+            if fallback is .Some(it) {
+                write_tf_ipp(a.r8, it)
+                S_OK
+            } else {
+                S_FALSE
+            }
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfCategoryMgr` dispatch (VT_CAT_*)
+// ---------------------------------------------------------------------------
+
+priv fn cat_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    ensure_cat_inited(mut s)
+    match tid {
+        VT_CAT_REG => {
+            let .Some(c) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let .Some(cat) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            let .Some(g) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let t = CatTriple { clsid: c, catid: cat, item: g }
+            for i in 0u64..s.cat_triples.len() {
+                if s.cat_triples[i] == t { return S_OK }
+            }
+            s.cat_triples.push(t)
+            S_OK
+        }
+        VT_CAT_UNREG => {
+            let .Some(c) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let .Some(cat) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            let .Some(g) = guest_rd_guid(a.r9) else { return E_INVALIDARG }
+            let t = CatTriple { clsid: c, catid: cat, item: g }
+            let old = std.mem.replace(mut s.cat_triples, Vec.new())
+            for e in old {
+                if e != t { s.cat_triples.push(e) }
+            }
+            S_OK
+        }
+        VT_CAT_ENUM_CATS => {
+            write_null_out(a.r8)
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let cats: Vec<port_bytes.Guid> = Vec.new()
+            for i in 0u64..s.cat_triples.len() {
+                let e = s.cat_triples[i]
+                if e.item == g && !vec_contains_guid(cats, e.catid) {
+                    cats.push(e.catid)
+                }
+            }
+            let en = new_enum_guid(mut s, move cats, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, en)
+            S_OK
+        }
+        VT_CAT_ENUM_ITEMS => {
+            write_null_out(a.r8)
+            let .Some(cat) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let items: Vec<port_bytes.Guid> = Vec.new()
+            for i in 0u64..s.cat_triples.len() {
+                let e = s.cat_triples[i]
+                if e.catid == cat && !vec_contains_guid(items, e.item) {
+                    items.push(e.item)
+                }
+            }
+            let en = new_enum_guid(mut s, move items, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, en)
+            S_OK
+        }
+        VT_CAT_FIND_CLOSEST => {
+            guest_wr_guid(a.r8, GUID_NULL)
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            let count = low_u32(a.arg(4u64))
+            if a.r8 == 0u64 || (count > 0u32 && a.r9 == 0u64) { return E_INVALIDARG }
+            if count == 0u32 {
+                for i in 0u64..s.cat_triples.len() {
+                    let e = s.cat_triples[i]
+                    if e.item == g {
+                        guest_wr_guid(a.r8, e.catid)
+                        return S_OK
+                    }
+                }
+                return S_FALSE
+            }
+            for i in 0u64..count.to_u64() {
+                let cand_ptr = guest_rd_u64(a.r9 + i * 8u64) ?? 0u64
+                if guest_rd_guid(cand_ptr) is .Some(cand) {
+                    for j in 0u64..s.cat_triples.len() {
+                        let e = s.cat_triples[j]
+                        if e.item == g && e.catid == cand {
+                            guest_wr_guid(a.r8, cand)
+                            return S_OK
+                        }
+                    }
+                }
+            }
+            S_FALSE
+        }
+        VT_CAT_REG_DESC => {
+            let .Some(g) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            let desc = read_wide_len(a.r9, low_u32(a.arg(4u64)).to_u64())
+            s.cat_descs.insert(g, desc)
+            S_OK
+        }
+        VT_CAT_UNREG_DESC => {
+            let .Some(g) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            let _ = s.cat_descs.remove(g)
+            S_OK
+        }
+        VT_CAT_GET_DESC => {
+            write_null_out(a.r8)
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let .Some(desc) = s.cat_descs.get_cloned(g) else { return E_FAIL }
+            let bstr = alloc_bstr_str(mut s, desc)
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, bstr)
+            S_OK
+        }
+        VT_CAT_REG_DWORD => {
+            let .Some(g) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            s.cat_dwords.insert(g, low_u32(a.r9))
+            S_OK
+        }
+        VT_CAT_UNREG_DWORD => {
+            let .Some(g) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            let _ = s.cat_dwords.remove(g)
+            S_OK
+        }
+        VT_CAT_GET_DWORD => {
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, 0u32) }
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            if s.cat_dwords.lookup(g) is .Some(v) {
+                let _ = guest_wr_u32(a.r8, v)
+                S_OK
+            } else {
+                S_FALSE
+            }
+        }
+        VT_CAT_REG_GUID => {
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, TF_INVALID_GUIDATOM) }
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let atom = if s.cat_guid_to_atom.lookup(g) is .Some(existing) {
+                existing
+            } else {
+                let cand = s.cat_next_atom
+                while cand == TF_INVALID_GUIDATOM || s.cat_atom_to_guid.contains(cand) {
+                    cand = u32_wrap_add(cand, 1u32)
+                }
+                s.cat_next_atom = u32_wrap_add(cand, 1u32)
+                s.cat_guid_to_atom.insert(g, cand)
+                s.cat_atom_to_guid.insert(cand, g)
+                cand
+            }
+            let _ = guest_wr_u32(a.r8, atom)
+            S_OK
+        }
+        VT_CAT_GET_GUID => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            guest_wr_guid(a.r8, GUID_NULL)
+            if s.cat_atom_to_guid.lookup(low_u32(a.rdx)) is .Some(g) {
+                guest_wr_guid(a.r8, g)
+                S_OK
+            } else {
+                S_FALSE
+            }
+        }
+        VT_CAT_IS_EQ_ATOM => {
+            if a.r9 != 0u64 { let _ = guest_wr_i32(a.r9, FALSE_BOOL) }
+            let .Some(g) = guest_rd_guid(a.r8) else { return E_INVALIDARG }
+            if a.r9 == 0u64 { return E_INVALIDARG }
+            let eq = s.cat_atom_to_guid.lookup(low_u32(a.rdx)) == .Some(g)
+            let _ = guest_wr_i32(a.r9, if eq { TRUE_BOOL } else { FALSE_BOOL })
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfDisplayAttributeInfo` (VT_DAI_*) & `ITfDisplayAttributeMgr` (VT_DAM_*)
+// ---------------------------------------------------------------------------
+
+priv fn dai_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    this_va: u64,
+    a1: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    ensure_da_inited(mut s)
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
+    if slot.kind != CK_DISPLAY_ATTR_INFO { return E_INVALIDARG }
+    let .Some(rec) = s.da_info_objs.lookup(slot.id) else { return E_INVALIDARG }
+    let guid = rec.guid
+    match tid {
+        VT_DAI_GET_GUID => {
+            if a1 == 0u64 { return E_INVALIDARG }
+            guest_wr_guid(a1, guid)
+            S_OK
+        }
+        VT_DAI_GET_DESC => {
+            if a1 == 0u64 { return E_INVALIDARG }
+            write_null_out(a1)
+            let found: Option<str> = .None
+            for i in 0u64..s.da_entries.len() {
+                if s.da_entries[i].guid == guid {
+                    found = .Some(s.da_entries[i].desc.clone())
+                    break
+                }
+            }
+            let .Some(desc) = found else { return E_FAIL }
+            let bstr = alloc_bstr_str(mut s, desc)
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a1, bstr)
+            S_OK
+        }
+        VT_DAI_GET_ATTR => {
+            if a1 == 0u64 { return E_INVALIDARG }
+            for i in 0u64..s.da_entries.len() {
+                if s.da_entries[i].guid == guid {
+                    write_display_attr(a1, s.da_entries[i].current_attr)
+                    return S_OK
+                }
+            }
+            E_FAIL
+        }
+        VT_DAI_SET_ATTR => {
+            if a1 == 0u64 { return E_INVALIDARG }
+            let na = read_display_attr(a1)
+            let found = false
+            for e in mut s.da_entries {
+                if !found && e.guid == guid {
+                    e.current_attr = na
+                    found = true
+                }
+            }
+            if found { S_OK } else { E_FAIL }
+        }
+        VT_DAI_RESET => {
+            let found = false
+            for e in mut s.da_entries {
+                if !found && e.guid == guid {
+                    e.current_attr = e.default_attr
+                    found = true
+                }
+            }
+            if found { S_OK } else { E_FAIL }
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn dam_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    ensure_da_inited(mut s)
+    match tid {
+        VT_DAM_ON_UPDATE => S_OK
+        VT_DAM_ENUM_INFO => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let guids: Vec<port_bytes.Guid> = Vec.with_capacity(s.da_entries.len())
+            for i in 0u64..s.da_entries.len() { guids.push(s.da_entries[i].guid) }
+            let ptrs: Vec<u64> = Vec.with_capacity(guids.len())
+            for i in 0u64..guids.len() {
+                let obj = new_da_info_obj(mut s, guids[i])
+                if obj == 0u64 {
+                    release_all_ptrs(mut s, ptrs)
+                    return E_OUTOFMEMORY
+                }
+                ptrs.push(obj)
+            }
+            let en = new_enum_com(mut s, IID_IENUMTFDISPLAYATTRIBUTEINFO, move ptrs, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_DAM_GET_INFO => {
+            write_null_out(a.r8)
+            guest_wr_guid(a.r9, GUID_NULL)
+            let .Some(g) = guest_rd_guid(a.rdx) else { return E_INVALIDARG }
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let owner: Option<port_bytes.Guid> = .None
+            for i in 0u64..s.da_entries.len() {
+                if s.da_entries[i].guid == g {
+                    owner = .Some(s.da_entries[i].owner_clsid)
+                    break
+                }
+            }
+            let .Some(clsid) = owner else { return E_INVALIDARG }
+            let info = new_da_info_obj(mut s, g)
+            if info == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, info)
+            guest_wr_guid(a.r9, clsid)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfLangBarMgr` dispatch (VT_LBM_*)
+// ---------------------------------------------------------------------------
+
+priv fn lbm_dispatch(
+    mut s: MsctfExtState,
+    tid: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    match tid {
+        VT_LBM_ADVISE => {
+            let pdw = a.arg(4u64)
+            if pdw != 0u64 { let _ = guest_wr_u32(pdw, TF_INVALID_COOKIE) }
+            if a.rdx == 0u64 || pdw == 0u64 { return E_INVALIDARG }
+            let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+            if slot.kind != CK_LANG_BAR_MGR { return E_INVALIDARG }
+            com_call_add_ref(mut s, a.rdx)
+            let .Some(rec) = s.lbm_objs.remove(slot.id) else {
+                com_call_release(mut s, a.rdx)
+                return E_INVALIDARG
+            }
+            let c = rec.next_cookie
+            while c == 0u32 || c == TF_INVALID_COOKIE || rec.sinks.contains(c) {
+                c = u32_wrap_add(c, 1u32)
+            }
+            rec.next_cookie = u32_wrap_add(c, 1u32)
+            rec.sinks.insert(c, a.rdx)
+            s.lbm_objs.insert(slot.id, move rec)
+            let _ = guest_wr_u32(pdw, c)
+            S_OK
+        }
+        VT_LBM_UNADVISE => {
+            let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+            if slot.kind != CK_LANG_BAR_MGR { return E_INVALIDARG }
+            let .Some(rec) = s.lbm_objs.remove(slot.id) else { return E_INVALIDARG }
+            let rem = rec.sinks.remove(low_u32(a.rdx))
+            s.lbm_objs.insert(slot.id, move rec)
+            if rem is .Some(p) {
+                com_call_release(mut s, p)
+                S_OK
+            } else {
+                CONNECT_E_NOCONNECTION
+            }
+        }
+        VT_LBM_GET_MARSHAL => {
+            write_null_out(a.arg(4u64))
+            E_NOTIMPL
+        }
+        VT_LBM_GET_ITEM_MGR => {
+            let dw_tid = low_u32(a.rdx)
+            let pplbie = a.r8
+            let pdw_tid = a.r9
+            if !valid_output(pplbie, 8u64) || (pdw_tid != 0u64 && !valid_output(pdw_tid, 4u64)) {
+                return E_INVALIDARG
+            }
+            write_null_out(pplbie)
+            let cur = MsctfExtHost.current_tid()
+            if dw_tid != 0u32 && dw_tid != cur {
+                return E_NOTIMPL
+            }
+            let hr = tf_create_langbar_item_mgr(mut s, pplbie)
+            if hr >= 0i32 && pdw_tid != 0u64 {
+                let _ = guest_wr_u32(pdw_tid, cur)
+            }
+            hr
+        }
+        VT_LBM_GET_PROFILES => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let prof = new_ipp_obj(mut s)
+            if prof == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, prof)
+            if a.r9 != 0u64 {
+                let req = low_u32(a.rdx)
+                let cur = if req == 0u32 { MsctfExtHost.current_tid() } else { req }
+                let _ = guest_wr_u32(a.r9, cur)
+            }
+            S_OK
+        }
+        VT_LBM_RESTORE_FOCUS => {
+            if a.rdx != 0u64 { let _ = guest_wr_u32(a.rdx, MsctfExtHost.current_tid()) }
+            S_OK
+        }
+        VT_LBM_SET_MODAL => S_OK
+        VT_LBM_SHOW_FLOATING => {
+            s.floating_flags = low_u32(a.rdx)
+            S_OK
+        }
+        VT_LBM_GET_FLOATING => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let _ = guest_wr_u32(a.rdx, s.floating_flags)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}

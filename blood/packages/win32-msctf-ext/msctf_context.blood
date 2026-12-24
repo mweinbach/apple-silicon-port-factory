@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msctf/context.rs and Wine 12.0-rc2
+// dlls/msctf/{compartmentmgr.c,context.c,documentmgr.c} and include/msctf.idl.
+// Copyright 2008, 2009, 2010 Aric Stewart, CodeWeavers;
+// and the Wine project authors.
+
+/// TSF compartments (`ITfCompartmentMgr`, `ITfCompartment` + `ITfSource`),
+/// `ITfContext` (18 slots + `ITfSource` + `ITfSourceSingle` + `ITfCompartmentMgr`),
+/// and `ITfDocumentMgr` (9 slots + `ITfCompartmentMgr` + `ITfSource`).
+namespace win32_msctf_ext
+
+// ---------------------------------------------------------------------------
+// Compartments (ref-counted `CompCellRec` & `CompStoreRec`)
+// ---------------------------------------------------------------------------
+
+priv fn comp_cell_addref(mut s: MsctfExtState, cid: u32) {
+    if s.comp_cells.remove(cid) is .Some(r) {
+        let next = r
+        next.refs = u32_sat_add(next.refs, 1u32)
+        s.comp_cells.insert(cid, next)
+    }
+}
+
+priv fn comp_cell_release(mut s: MsctfExtState, cid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(r) = s.comp_cells.remove(cid) else { return }
+    if r.refs > 1u32 {
+        r.refs -= 1u32
+        s.comp_cells.insert(cid, move r)
+        return
+    }
+    let val = r.value
+    let sid = r.sink_id
+    var_release(mut s, val)
+    sink_table_release(mut s, sid)
+}
+
+priv fn comp_store_new(mut s: MsctfExtState) -> u32 {
+    let id = alloc_id(mut s)
+    s.comp_stores.insert(id, CompStoreRec { refs: 1u32, entries: Map.new() })
+    id
+}
+
+priv fn comp_store_addref(mut s: MsctfExtState, sid: u32) {
+    if s.comp_stores.remove(sid) is .Some(r) {
+        r.refs = u32_sat_add(r.refs, 1u32)
+        s.comp_stores.insert(sid, move r)
+    }
+}
+
+priv fn comp_store_release(mut s: MsctfExtState, sid: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(r) = s.comp_stores.remove(sid) else { return }
+    if r.refs > 1u32 {
+        r.refs -= 1u32
+        s.comp_stores.insert(sid, move r)
+        return
+    }
+    let cids: Vec<u32> = Vec.new()
+    let ks = r.entries.keys_view()
+    for i in 0u64..ks.len() {
+        if r.entries.lookup(ks[i]) is .Some(c) { cids.push(c) }
+    }
+    for c in cids { comp_cell_release(mut s, c) }
+}
+
+priv fn ensure_global_comp_store(mut s: MsctfExtState) -> u32 {
+    if s.global_comp_store_id == 0u32 { s.global_comp_store_id = comp_store_new(mut s) }
+    s.global_comp_store_id
+}
+
+priv fn new_comp_obj(mut s: MsctfExtState, cell_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vc = ensure_vtbl_tf_comp(mut s)
+    let vs = ensure_vtbl_tf_source(mut s)
+    let id = alloc_id(mut s)
+    let base = alloc_multi_com(mut s, CK_COMPARTMENT, id, [vc, vs])
+    if base == 0u64 { return 0u64 }
+    comp_cell_addref(mut s, cell_id)
+    s.comp_objs.insert(id, CompObjRec { base_va: base, refs: 1u32, cell_id })
+    base
+}
+
+priv fn new_comp_mgr_obj(mut s: MsctfExtState, store_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vm = ensure_vtbl_tf_comp_mgr(mut s)
+    let id = alloc_id(mut s)
+    let va = alloc_single_com(mut s, CK_COMPARTMENT_MGR, id, vm)
+    if va == 0u64 { return 0u64 }
+    comp_store_addref(mut s, store_id)
+    s.comp_mgr_objs.insert(id, CompMgrObjRec { va, refs: 1u32, store_id })
+    va
+}
+
+priv fn notify_comp_sinks(mut s: MsctfExtState, sink_id: u32, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let sinks = snapshot_sinks_addref(mut s, sink_id, IID_ITFCOMPARTMENTEVENTSINK)
+    if sinks.is_empty() { return }
+    let tmp = alloc_guest_obj(mut s, GUID_SIZE)
+    if tmp != 0u64 {
+        guest_wr_guid(tmp, g)
+        for p in sinks {
+            let _ = com_call_slot(mut s, p, 3u64, tmp, 0u64, 0u64)
+            com_call_release(mut s, p)
+        }
+        free_guest_obj(mut s, tmp)
+    } else {
+        release_all_ptrs(mut s, sinks)
+    }
+}
+
+priv fn comp_set_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if pvar_va == 0u64 { return E_INVALIDARG }
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
+    if slot.kind != CK_COMPARTMENT { return E_INVALIDARG }
+    let .Some(obj) = s.comp_objs.lookup(slot.id) else { return E_INVALIDARG }
+    comp_cell_addref(mut s, obj.cell_id)
+    let new_val = var_from_raw(mut s, pvar_va)
+    let .Some(cell) = s.comp_cells.remove(obj.cell_id) else {
+        var_release(mut s, new_val)
+        comp_cell_release(mut s, obj.cell_id)
+        return E_FAIL
+    }
+    let old_val = cell.value
+    let g = cell.guid
+    let sid = cell.sink_id
+    cell.value = new_val
+    s.comp_cells.insert(obj.cell_id, move cell)
+    var_release(mut s, old_val)
+    notify_comp_sinks(mut s, sid, g)
+    comp_cell_release(mut s, obj.cell_id)
+    S_OK
+}
+
+priv fn comp_get_value(mut s: MsctfExtState, this_va: u64, pvar_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if pvar_va == 0u64 { return E_INVALIDARG }
+    let _ = guest_zero(pvar_va, VARIANT_SIZE)
+    let .Some(slot) = s.com_by_va.lookup(this_va) else { return E_INVALIDARG }
+    if slot.kind != CK_COMPARTMENT { return E_INVALIDARG }
+    let .Some(obj) = s.comp_objs.lookup(slot.id) else { return E_INVALIDARG }
+    let .Some(cell) = s.comp_cells.remove(obj.cell_id) else { return E_FAIL }
+    let val = cell.value
+    s.comp_cells.insert(obj.cell_id, move cell)
+    if var_is_empty(val) { return S_FALSE }
+    var_write_copy_to(mut s, val, pvar_va)
+    S_OK
+}
+
+priv fn comp_mgr_get(mut s: MsctfExtState, store_id: u32, rguid_va: u64, ppcomp: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppcomp)
+    let .Some(g) = guest_rd_guid(rguid_va) else { return E_INVALIDARG }
+    if ppcomp == 0u64 { return E_INVALIDARG }
+    let .Some(st) = s.comp_stores.remove(store_id) else { return E_FAIL }
+    let cid = if st.entries.lookup(g) is .Some(existing) {
+        existing
+    } else {
+        let new_cid = alloc_id(mut s)
+        let sid = sink_table_new(mut s)
+        s.comp_cells.insert(new_cid, CompCellRec { refs: 1u32, guid: g, value: RawVariant.empty(), sink_id: sid })
+        st.entries.insert(g, new_cid)
+        new_cid
+    }
+    s.comp_stores.insert(store_id, move st)
+    let va = new_comp_obj(mut s, cid)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ppcomp, va)
+    S_OK
+}
+
+priv fn comp_mgr_clear(mut s: MsctfExtState, store_id: u32, rguid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(g) = guest_rd_guid(rguid_va) else { return E_INVALIDARG }
+    let .Some(st) = s.comp_stores.remove(store_id) else { return E_FAIL }
+    let maybe_cid = st.entries.lookup(g)
+    s.comp_stores.insert(store_id, move st)
+    if maybe_cid is .Some(cid) {
+        if s.comp_cells.remove(cid) is .Some(cell) {
+            let next = cell
+            let old = next.value
+            let sid = next.sink_id
+            next.value = RawVariant.empty()
+            s.comp_cells.insert(cid, next)
+            var_release(mut s, old)
+            notify_comp_sinks(mut s, sid, g)
+        }
+    }
+    S_OK
+}
+
+priv fn comp_mgr_enum(mut s: MsctfExtState, store_id: u32, pp_enum: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_enum == 0u64 { return E_INVALIDARG }
+    write_null_out(pp_enum)
+    let .Some(st) = s.comp_stores.remove(store_id) else { return E_FAIL }
+    let guids: Vec<port_bytes.Guid> = Vec.new()
+    let ks = st.entries.keys_view()
+    for i in 0u64..ks.len() {
+        let g = ks[i]
+        if st.entries.lookup(g) is .Some(cid) {
+            if s.comp_cells.get_view(cid) is .Some(cell) && !var_is_empty(cell.value) {
+                guids.push(g)
+            }
+        }
+    }
+    s.comp_stores.insert(store_id, move st)
+    let en = new_enum_guid(mut s, move guids, 0u64)
+    if en == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_enum, en)
+    S_OK
+}
+
+priv fn global_compartment_mgr(mut s: MsctfExtState, pp_comp_mgr: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if !valid_output(pp_comp_mgr, 8u64) { return E_INVALIDARG }
+    write_null_out(pp_comp_mgr)
+    let gid = ensure_global_comp_store(mut s)
+    let va = new_comp_mgr_obj(mut s, gid)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_comp_mgr, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `ITfContext` (18 slots + ITfSource + ITfSourceSingle + ITfCompartmentMgr)
+// ---------------------------------------------------------------------------
+
+priv fn ctx_inner_addref(mut s: MsctfExtState, id: u32) {
+    if s.contexts.remove(id) is .Some(r) {
+        r.inner_refs = u32_sat_add(r.inner_refs, 1u32)
+        s.contexts.insert(id, move r)
+    }
+}
+
+priv fn ctx_inner_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(r) = s.contexts.remove(id) else { return }
+    if r.inner_refs > 1u32 {
+        r.inner_refs -= 1u32
+        s.contexts.insert(id, move r)
+        return
+    }
+    let dm_id = r.dm_id
+    let sid = r.sink_id
+    let csid = r.comp_store_id
+    let pids: Vec<u32> = Vec.new()
+    let ks = r.props.keys_view()
+    for i in 0u64..ks.len() {
+        if r.props.lookup(ks[i]) is .Some(p) { pids.push(p) }
+    }
+    for p in pids { prop_data_release(mut s, p) }
+    sink_table_release(mut s, sid)
+    comp_store_release(mut s, csid)
+    dm_inner_release(mut s, dm_id)
+}
+
+priv fn ctx_com_addref(mut s: MsctfExtState, id: u32) -> u32 {
+    let .Some(r) = s.contexts.remove(id) else { return 0u32 }
+    r.com_refs = u32_sat_add(r.com_refs, 1u32)
+    let out = r.com_refs
+    s.contexts.insert(id, move r)
+    out
+}
+
+priv fn try_add_ref_context_by_id(mut s: MsctfExtState, id: u32) -> Option<u64> {
+    let .Some(r) = s.contexts.remove(id) else { return .None }
+    if r.com_refs == 0u32 || r.base_va == 0u64 {
+        s.contexts.insert(id, move r)
+        return .None
+    }
+    r.com_refs = u32_sat_add(r.com_refs, 1u32)
+    let va = r.base_va
+    s.contexts.insert(id, move r)
+    .Some(va)
+}
+
+priv fn ctx_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(r) = s.contexts.remove(id) else { return 0u32 }
+    if r.com_refs > 1u32 {
+        r.com_refs -= 1u32
+        let out = r.com_refs
+        s.contexts.insert(id, move r)
+        return out
+    }
+    r.com_refs = 0u32
+    let base = r.base_va
+    r.base_va = 0u64
+    let to_rel: Vec<u64> = Vec.new()
+    if r.text_store_unk != 0u64 { to_rel.push(r.text_store_unk); r.text_store_unk = 0u64 }
+    let sels = std.mem.replace(mut r.selections, Vec.new())
+    for sel in sels { if sel.range_va != 0u64 { to_rel.push(sel.range_va) } }
+    let ss = std.mem.replace(mut r.single_sinks, Map.new())
+    let sks = ss.keys_view()
+    for i in 0u64..sks.len() {
+        if ss.lookup(sks[i]) is .Some(p) { to_rel.push(p) }
+    }
+    let old_sid = r.sink_id
+    r.sink_id = 0u32
+    s.contexts.insert(id, move r)
+    unregister_multi_com(mut s, base, 4u64)
+    if old_sid != 0u32 { sink_table_release(mut s, old_sid) }
+    release_all_ptrs(mut s, to_rel)
+    ctx_inner_release(mut s, id)
+    0u32
+}
+
+priv fn new_context_obj(
+    mut s: MsctfExtState,
+    dm_id: u32,
+    owner_tid: u32,
+    ts_unk: u64,
+    ts_cookie: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vc = ensure_vtbl_tf_context(mut s)
+    let vs = ensure_vtbl_tf_source(mut s)
+    let vss = ensure_vtbl_tf_source_single(mut s)
+    let vcm = ensure_vtbl_tf_comp_mgr(mut s)
+    let id = alloc_id(mut s)
+    let base = alloc_multi_com(mut s, CK_CONTEXT, id, [vc, vs, vss, vcm])
+    if base == 0u64 { return 0u64 }
+    let sid = sink_table_new(mut s)
+    let csid = comp_store_new(mut s)
+    dm_inner_addref(mut s, dm_id)
+    let nxt = u32_wrap_add(ts_cookie, 1u32)
+    let next_ec = if nxt < 2u32 { 2u32 } else { nxt }
+    s.contexts.insert(id, ContextRec {
+        inner_refs: 1u32
+        com_refs: 1u32
+        base_va: base
+        dm_id
+        owner_tid
+        text_store_unk: ts_unk
+        text_store_cookie: ts_cookie
+        active_edit_cookie: TF_INVALID_EDIT_COOKIE
+        in_write_tid: .None
+        next_edit_cookie: next_ec
+        selections: Vec.new()
+        props: Map.new()
+        single_sinks: Map.new()
+        sink_id: sid
+        comp_store_id: csid
+    })
+    base
+}
+
+priv fn ctx_attached_document(s: MsctfExtState, ctx_id: u32) -> Option<(u32, u64)> {
+    let .Some(ctx) = s.contexts.get_view(ctx_id) else { return .None }
+    if ctx.com_refs == 0u32 || ctx.base_va == 0u64 { return .None }
+    let ctx_va = ctx.base_va
+    let dm_id = ctx.dm_id
+    let .Some(dm) = s.doc_mgrs.get_view(dm_id) else { return .None }
+    if dm.com_refs == 0u32 || dm.base_va == 0u64 { return .None }
+    let on_stack = for i in 0u64..dm.contexts.len() {
+        if dm.contexts[i] == ctx_va { break true }
+    } else { false }
+    if on_stack { .Some((dm.tm_id, dm.base_va)) } else { .None }
+}
+
+priv fn ctx_input_scope_window(s: MsctfExtState, ctx_id: u32) -> Option<u64> needs { MsctfExtHost } {
+    let .Some(pair) = ctx_attached_document(s, ctx_id) else { return .None }
+    let focus = MsctfExtHost.get_focus()
+    tm_associated_window(s, pair.0, pair.1, focus)
+}
+
+priv fn ctx_get_property_impl(
+    mut s: MsctfExtState,
+    ctx_id: u32,
+    guid_va: u64,
+    pp_prop: u64,
+    application: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    if !valid_output(pp_prop, 8u64) { return E_INVALIDARG }
+    write_null_out(pp_prop)
+    if !valid_array(guid_va, GUID_SIZE, 1u32, false) { return E_INVALIDARG }
+    let .Some(g) = guest_rd_guid(guid_va) else { return E_INVALIDARG }
+    if ctx_attached_document(s, ctx_id).is_none() { return TF_E_DISCONNECTED }
+    let .Some(ctx) = s.contexts.remove(ctx_id) else { return TF_E_DISCONNECTED }
+    let pd_id = if ctx.props.lookup(g) is .Some(existing) {
+        existing
+    } else {
+        let nid = prop_data_new(mut s, g)
+        ctx.props.insert(g, nid)
+        nid
+    }
+    s.contexts.insert(ctx_id, move ctx)
+    let va = new_property_obj(mut s, pd_id, ctx_id, application)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_prop, va)
+    S_OK
+}
+
+priv fn ctx_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+    if slot.kind != CK_CONTEXT { return E_INVALIDARG }
+    let cid = slot.id
+    match tid {
+        VT_CTX_REQ_EDIT => {
+            let client_tid = low_u32(a.rdx)
+            let pes = a.r8
+            let flags = low_u32(a.r9)
+            let phr = a.arg(4u64)
+            if phr != 0u64 { let _ = guest_wr_i32(phr, E_FAIL) }
+            if pes == 0u64 || phr == 0u64 { return E_INVALIDARG }
+            if (flags & (TF_ES_SYNC | TF_ES_ASYNC)) == (TF_ES_SYNC | TF_ES_ASYNC) { return E_INVALIDARG }
+            if (flags & TF_ES_READ) == 0u32 { return E_INVALIDARG }
+            let is_write = (flags & TF_ES_READWRITE) == TF_ES_READWRITE
+            let .Some(ctx) = s.contexts.remove(cid) else { return E_INVALIDARG }
+            if ctx.active_edit_cookie != TF_INVALID_EDIT_COOKIE {
+                s.contexts.insert(cid, move ctx)
+                if (flags & TF_ES_SYNC) != 0u32 { let _ = guest_wr_i32(phr, TF_E_SYNCHRONOUS); return S_OK }
+                return TF_E_SYNCHRONOUS
+            }
+            let ec = ctx.next_edit_cookie
+            let nxt = u32_wrap_add(ec, 1u32)
+            ctx.next_edit_cookie = if nxt == 0u32 { 1u32 } else { nxt }
+            ctx.active_edit_cookie = ec
+            ctx.in_write_tid = if is_write { .Some(client_tid) } else { .None }
+            s.contexts.insert(cid, move ctx)
+            com_call_add_ref(mut s, pes)
+            let session_hr = com_call_slot(mut s, pes, 3u64, ec.to_u64(), 0u64, 0u64)
+            com_call_release(mut s, pes)
+            if s.contexts.remove(cid) is .Some(ctx2) {
+                ctx2.active_edit_cookie = TF_INVALID_EDIT_COOKIE
+                ctx2.in_write_tid = .None
+                s.contexts.insert(cid, move ctx2)
+            }
+            let _ = guest_wr_i32(phr, session_hr)
+            S_OK
+        }
+        VT_CTX_IN_WRITE => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            let .Some(ctx) = s.contexts.get_view(cid) else { return E_INVALIDARG }
+            let yes = ctx.in_write_tid == .Some(low_u32(a.rdx))
+            let _ = guest_wr_i32(a.r8, if yes { TRUE_BOOL } else { FALSE_BOOL })
+            S_OK
+        }
+        VT_CTX_GET_SEL => {
+            let ec = low_u32(a.rdx)
+            let ul_idx = low_u32(a.r8)
+            let ul_cnt = low_u32(a.r9)
+            let p_sel = a.arg(4u64)
+            let pc_fetched = a.arg(5u64)
+            if pc_fetched != 0u64 { let _ = guest_wr_u32(pc_fetched, 0u32) }
+            if p_sel == 0u64 || pc_fetched == 0u64 { return E_INVALIDARG }
+            let .Some(ctx) = s.contexts.remove(cid) else { return E_INVALIDARG }
+            let ok_ec = ec != TF_INVALID_EDIT_COOKIE && (ec == ctx.text_store_cookie || ec == ctx.active_edit_cookie)
+            if !ok_ec { s.contexts.insert(cid, move ctx); return TF_E_NOLOCK }
+            let start = if ul_idx == 0xFFFF_FFFFu32 { 0u64 } else { ul_idx.to_u64() }
+            if ctx.selections.is_empty() || start >= ctx.selections.len() {
+                s.contexts.insert(cid, move ctx)
+                return TF_E_NOSELECTION
+            }
+            let n = std.num.min(ul_cnt.to_u64(), ctx.selections.len() - start)
+            let snap: Vec<TfSelection> = Vec.with_capacity(n)
+            for i in 0u64..n { snap.push(ctx.selections[start + i]) }
+            s.contexts.insert(cid, move ctx)
+            for i in 0u64..n {
+                let sel = snap[i]
+                if sel.range_va != 0u64 { com_call_add_ref(mut s, sel.range_va) }
+                let dst = p_sel + i * TF_SELECTION_SIZE
+                let _ = guest_wr_u64(dst, sel.range_va)
+                let _ = guest_wr_i32(dst + 8u64, sel.ase)
+                let _ = guest_wr_i32(dst + 12u64, sel.interim)
+            }
+            let _ = guest_wr_u32(pc_fetched, low_u32(n))
+            S_OK
+        }
+        VT_CTX_SET_SEL => {
+            let ec = low_u32(a.rdx)
+            let cnt = low_u32(a.r8)
+            let p_sel = a.r9
+            if cnt > 0u32 && !valid_array(p_sel, TF_SELECTION_SIZE, cnt, false) { return E_INVALIDARG }
+            let next_sels: Vec<TfSelection> = Vec.with_capacity(cnt.to_u64())
+            for i in 0u64..cnt.to_u64() {
+                let src = p_sel + i * TF_SELECTION_SIZE
+                let rva = guest_rd_u64(src) ?? 0u64
+                let ase = (guest_rd_u32(src + 8u64) ?? 0u32).cast_signed()
+                let interim = (guest_rd_u32(src + 12u64) ?? 0u32).cast_signed()
+                if rva != 0u64 { com_call_add_ref(mut s, rva) }
+                next_sels.push(TfSelection { range_va: rva, ase, interim })
+            }
+            let .Some(ctx) = s.contexts.remove(cid) else {
+                for sel in next_sels { if sel.range_va != 0u64 { com_call_release(mut s, sel.range_va) } }
+                return E_INVALIDARG
+            }
+            let ok_ec = ec != TF_INVALID_EDIT_COOKIE && (ec == ctx.text_store_cookie || ec == ctx.active_edit_cookie)
+            if !ok_ec {
+                s.contexts.insert(cid, move ctx)
+                for sel in next_sels { if sel.range_va != 0u64 { com_call_release(mut s, sel.range_va) } }
+                return TF_E_NOLOCK
+            }
+            let old = std.mem.replace(mut ctx.selections, move next_sels)
+            s.contexts.insert(cid, move ctx)
+            for sel in old { if sel.range_va != 0u64 { com_call_release(mut s, sel.range_va) } }
+            S_OK
+        }
+        VT_CTX_GET_START | VT_CTX_GET_END => {
+            if a.r8 == 0u64 { return E_INVALIDARG }
+            write_null_out(a.r8)
+            let ec = low_u32(a.rdx)
+            let .Some(ctx) = s.contexts.get_view(cid) else { return E_INVALIDARG }
+            let ok_ec = ec != TF_INVALID_EDIT_COOKIE && (ec == ctx.text_store_cookie || ec == ctx.active_edit_cookie)
+            if !ok_ec { return TF_E_NOLOCK }
+            let r = new_range_obj(mut s, cid, 0i32, 0i32)
+            if r == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, r)
+            S_OK
+        }
+        VT_CTX_GET_ACTIVE_VIEW => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            TF_E_INVALIDVIEW
+        }
+        VT_CTX_ENUM_VIEWS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let empty: Vec<u64> = Vec.new()
+            let en = new_enum_com(mut s, IID_IENUMTFCONTEXTVIEWS, move empty, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_CTX_GET_STATUS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let _ = guest_zero(a.rdx, 8u64)
+            S_OK
+        }
+        VT_CTX_GET_PROP => ctx_get_property_impl(mut s, cid, a.rdx, a.r8, false)
+        VT_CTX_GET_APP_PROP => ctx_get_property_impl(mut s, cid, a.rdx, a.r8, true)
+        VT_CTX_TRACK_PROPS => {
+            let prg_p = a.rdx
+            let c_p = low_u32(a.r8)
+            let prg_a = a.r9
+            let c_a = low_u32(a.arg(4u64))
+            let pp = a.arg(5u64)
+            if !valid_output(pp, 8u64) { return E_INVALIDARG }
+            write_null_out(pp)
+            if (c_p == 0u32 && c_a == 0u32)
+                || !valid_array(prg_p, 8u64, c_p, false)
+                || !valid_array(prg_a, 8u64, c_a, false)
+            {
+                return E_INVALIDARG
+            }
+            let guids: Vec<port_bytes.Guid> = Vec.with_capacity(c_p.to_u64() + c_a.to_u64())
+            for i in 0u64..c_p.to_u64() {
+                let ptr = guest_rd_u64(prg_p + i * 8u64) ?? 0u64
+                if !valid_array(ptr, GUID_SIZE, 1u32, false) { return E_INVALIDARG }
+                let .Some(g) = guest_rd_guid(ptr) else { return E_INVALIDARG }
+                guids.push(g)
+            }
+            for i in 0u64..c_a.to_u64() {
+                let ptr = guest_rd_u64(prg_a + i * 8u64) ?? 0u64
+                if !valid_array(ptr, GUID_SIZE, 1u32, false) { return E_INVALIDARG }
+                let .Some(g) = guest_rd_guid(ptr) else { return E_INVALIDARG }
+                guids.push(g)
+            }
+            if ctx_attached_document(s, cid).is_none() { return TF_E_DISCONNECTED }
+            let .Some(ctx) = s.contexts.remove(cid) else { return TF_E_DISCONNECTED }
+            let pids: Vec<u32> = Vec.with_capacity(guids.len())
+            for g in guids {
+                let pd_id = if ctx.props.lookup(g) is .Some(ex) { ex } else {
+                    let nid = prop_data_new(mut s, g)
+                    ctx.props.insert(g, nid)
+                    nid
+                }
+                pids.push(pd_id)
+            }
+            s.contexts.insert(cid, move ctx)
+            let va = new_tracked_property_obj(mut s, move pids, c_p.to_u64(), cid)
+            if va == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pp, va)
+            S_OK
+        }
+        VT_CTX_ENUM_PROPS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let .Some(ctx) = s.contexts.remove(cid) else { return E_INVALIDARG }
+            let pids: Vec<u32> = Vec.new()
+            let ks = ctx.props.keys_view()
+            for i in 0u64..ks.len() {
+                if ctx.props.lookup(ks[i]) is .Some(p) { pids.push(p) }
+            }
+            s.contexts.insert(cid, move ctx)
+            let ptrs: Vec<u64> = Vec.with_capacity(pids.len())
+            for p in pids {
+                let va = new_property_obj(mut s, p, cid, false)
+                if va != 0u64 { ptrs.push(va) }
+            }
+            let en = new_enum_com(mut s, IID_IENUMTFPROPERTIES, move ptrs, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_CTX_GET_DOC_MGR => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let .Some(ctx) = s.contexts.get_view(cid) else { return E_INVALIDARG }
+            let dm_id = ctx.dm_id
+            if try_add_ref_doc_mgr_by_id(mut s, dm_id) is .Some(va) {
+                let _ = guest_wr_u64(a.rdx, va)
+                S_OK
+            } else { TF_E_DISCONNECTED }
+        }
+        VT_CTX_CREATE_BACKUP => { write_null_out(a.r9); E_NOTIMPL }
+        _ => E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ITfDocumentMgr` (9 slots + ITfCompartmentMgr + ITfSource)
+// ---------------------------------------------------------------------------
+
+priv fn dm_inner_addref(mut s: MsctfExtState, id: u32) {
+    if s.doc_mgrs.remove(id) is .Some(r) {
+        r.inner_refs = u32_sat_add(r.inner_refs, 1u32)
+        s.doc_mgrs.insert(id, move r)
+    }
+}
+
+priv fn dm_inner_release(mut s: MsctfExtState, id: u32) needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(r) = s.doc_mgrs.remove(id) else { return }
+    if r.inner_refs > 1u32 {
+        r.inner_refs -= 1u32
+        s.doc_mgrs.insert(id, move r)
+        return
+    }
+    let tm_id = r.tm_id
+    let sid = r.sink_id
+    let csid = r.comp_store_id
+    if sid != 0u32 { sink_table_release(mut s, sid) }
+    comp_store_release(mut s, csid)
+    tm_inner_release(mut s, tm_id)
+}
+
+priv fn dm_com_addref(mut s: MsctfExtState, id: u32) -> u32 {
+    let .Some(r) = s.doc_mgrs.remove(id) else { return 0u32 }
+    r.com_refs = u32_sat_add(r.com_refs, 1u32)
+    let out = r.com_refs
+    s.doc_mgrs.insert(id, move r)
+    out
+}
+
+priv fn try_add_ref_doc_mgr_by_id(mut s: MsctfExtState, id: u32) -> Option<u64> {
+    let .Some(r) = s.doc_mgrs.remove(id) else { return .None }
+    if r.com_refs == 0u32 || r.base_va == 0u64 {
+        s.doc_mgrs.insert(id, move r)
+        return .None
+    }
+    r.com_refs = u32_sat_add(r.com_refs, 1u32)
+    let va = r.base_va
+    s.doc_mgrs.insert(id, move r)
+    .Some(va)
+}
+
+priv fn dm_com_release(mut s: MsctfExtState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(r) = s.doc_mgrs.remove(id) else { return 0u32 }
+    if r.com_refs > 1u32 {
+        r.com_refs -= 1u32
+        let out = r.com_refs
+        s.doc_mgrs.insert(id, move r)
+        return out
+    }
+    r.com_refs = 0u32
+    let base = r.base_va
+    r.base_va = 0u64
+    let tm_id = r.tm_id
+    let ctxs = std.mem.replace(mut r.contexts, Vec.new())
+    let old_sid = r.sink_id
+    r.sink_id = 0u32
+    s.doc_mgrs.insert(id, move r)
+    tm_remove_doc_mgr_va(mut s, tm_id, base)
+    unregister_multi_com(mut s, base, 3u64)
+    release_all_ptrs(mut s, ctxs)
+    if old_sid != 0u32 { sink_table_release(mut s, old_sid) }
+    dm_inner_release(mut s, id)
+    0u32
+}
+
+priv fn new_document_mgr_obj(mut s: MsctfExtState, tm_id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vd = ensure_vtbl_tf_doc_mgr(mut s)
+    let vcm = ensure_vtbl_tf_comp_mgr(mut s)
+    let vs = ensure_vtbl_tf_source(mut s)
+    let id = alloc_id(mut s)
+    let base = alloc_multi_com(mut s, CK_DOC_MGR, id, [vd, vcm, vs])
+    if base == 0u64 { return 0u64 }
+    let sid = sink_table_new(mut s)
+    let csid = comp_store_new(mut s)
+    tm_inner_addref(mut s, tm_id)
+    s.doc_mgrs.insert(id, DocMgrRec {
+        inner_refs: 1u32
+        com_refs: 1u32
+        base_va: base
+        tm_id
+        contexts: Vec.new()
+        next_ts_cookie: 1u32
+        sink_id: sid
+        comp_store_id: csid
+    })
+    base
+}
+
+priv fn dm_dispatch(mut s: MsctfExtState, tid: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, MsctfExtHost } {
+    let .Some(slot) = s.com_by_va.lookup(a.rcx) else { return E_INVALIDARG }
+    if slot.kind != CK_DOC_MGR { return E_INVALIDARG }
+    let did = slot.id
+    match tid {
+        VT_DM_CREATE_CTX => {
+            let owner = low_u32(a.rdx)
+            let flags = low_u32(a.r8)
+            let punk = a.r9
+            let ppic = a.arg(4u64)
+            let pec = a.arg(5u64)
+            write_null_out(ppic)
+            if pec != 0u64 { let _ = guest_wr_u32(pec, TF_INVALID_EDIT_COOKIE) }
+            if flags != 0u32 || ppic == 0u64 || pec == 0u64 { return E_INVALIDARG }
+            let .Some(dm) = s.doc_mgrs.remove(did) else { return E_INVALIDARG }
+            let cookie = dm.next_ts_cookie
+            let nxt = u32_wrap_add(cookie, 1u32)
+            dm.next_ts_cookie = if nxt == 0u32 { 1u32 } else { nxt }
+            s.doc_mgrs.insert(did, move dm)
+            if punk != 0u64 { com_call_add_ref(mut s, punk) }
+            let ctx = new_context_obj(mut s, did, owner, punk, cookie)
+            if ctx == 0u64 {
+                if punk != 0u64 { com_call_release(mut s, punk) }
+                return E_OUTOFMEMORY
+            }
+            let _ = guest_wr_u64(ppic, ctx)
+            let _ = guest_wr_u32(pec, cookie)
+            S_OK
+        }
+        VT_DM_PUSH => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let .Some(dm) = s.doc_mgrs.remove(did) else { return E_INVALIDARG }
+            if dm.contexts.len() >= 16u64 { s.doc_mgrs.insert(did, move dm); return TF_E_STACKFULL }
+            dm.contexts.push(a.rdx)
+            let tm_id = dm.tm_id
+            s.doc_mgrs.insert(did, move dm)
+            com_call_add_ref(mut s, a.rdx)
+            tm_notify_ctx_event(mut s, tm_id, 6u64, a.rdx) // OnPushContext
+            S_OK
+        }
+        VT_DM_POP => {
+            let flags = low_u32(a.rdx)
+            if (flags & ~TF_POPF_ALL) != 0u32 { return E_INVALIDARG }
+            let .Some(dm) = s.doc_mgrs.remove(did) else { return E_INVALIDARG }
+            let tm_id = dm.tm_id
+            let popped: Vec<u64> = Vec.new()
+            if (flags & TF_POPF_ALL) != 0u32 {
+                let all = std.mem.replace(mut dm.contexts, Vec.new())
+                let i = all.len()
+                while i > 0u64 { i -= 1u64; popped.push(all[i]) }
+            } else {
+                if (try dm.contexts.pop()).ok() is .Some(top) {
+                    popped.push(top)
+                } else {
+                    s.doc_mgrs.insert(did, move dm)
+                    return E_FAIL
+                }
+            }
+            s.doc_mgrs.insert(did, move dm)
+            for ctx_va in popped {
+                tm_notify_ctx_event(mut s, tm_id, 7u64, ctx_va) // OnPopContext
+                com_call_release(mut s, ctx_va)
+            }
+            S_OK
+        }
+        VT_DM_GET_TOP => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let .Some(dm) = s.doc_mgrs.remove(did) else { return E_INVALIDARG }
+            let n = dm.contexts.len()
+            let top = if n > 0u64 { dm.contexts[n - 1u64] } else { 0u64 }
+            s.doc_mgrs.insert(did, move dm)
+            if top != 0u64 { com_call_add_ref(mut s, top); let _ = guest_wr_u64(a.rdx, top) }
+            S_OK
+        }
+        VT_DM_GET_BASE => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let .Some(dm) = s.doc_mgrs.remove(did) else { return E_INVALIDARG }
+            let base = if dm.contexts.len() > 0u64 { dm.contexts[0] } else { 0u64 }
+            s.doc_mgrs.insert(did, move dm)
+            if base != 0u64 { com_call_add_ref(mut s, base); let _ = guest_wr_u64(a.rdx, base) }
+            S_OK
+        }
+        VT_DM_ENUM_CTXS => {
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            write_null_out(a.rdx)
+            let .Some(dm) = s.doc_mgrs.remove(did) else { return E_INVALIDARG }
+            let items: Vec<u64> = Vec.with_capacity(dm.contexts.len())
+            let i = dm.contexts.len()
+            while i > 0u64 { i -= 1u64; items.push(dm.contexts[i]) }
+            s.doc_mgrs.insert(did, move dm)
+            for j in 0u64..items.len() { com_call_add_ref(mut s, items[j]) }
+            let en = new_enum_com(mut s, IID_IENUMTFCONTEXTS, move items, 0u64)
+            if en == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
