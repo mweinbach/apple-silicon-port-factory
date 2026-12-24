@@ -1,0 +1,1105 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/activeds.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/activeds/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `activeds.dll` implementation: ADSI memory/string allocators, per-thread
+/// `ADsSetLastError`/`ADsGetLastError`, RFC 2254 binary escaping, `VARIANT`/
+/// `SAFEARRAY` builders, enumerator helpers, `ADsGetObject`/`ADsOpenObject`,
+/// `PropVariantToAdsType`/`AdsTypeToPropVariant`, and `CLSID_Pathname`,
+/// `CLSID_DNWithBinary`, `CLSID_DNWithString` COM classes.
+namespace win32_t3_ad_clus
+
+priv fn alloc_ads_mem(mut st: AdClusState, cb: u32) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if cb == 0u32 { return 0u64 }
+    mem_alloc(mut st, cb.to_u64(), true)
+}
+
+priv fn free_ads_mem(mut st: AdClusState, p_mem: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if p_mem != 0u64 { mem_free(mut st, p_mem) }
+    WIN32_TRUE
+}
+
+priv fn realloc_ads_mem(
+    mut st: AdClusState,
+    p_old: u64,
+    cb_old: u32,
+    cb_new: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if cb_new == 0u32 {
+        if p_old != 0u64 { mem_free(mut st, p_old) }
+        return 0u64
+    }
+    let new_mem = mem_alloc(mut st, cb_new.to_u64(), true)
+    if new_mem == 0u64 { return 0u64 }
+    if p_old != 0u64 {
+        let copy_len = min64(cb_old.to_u64(), cb_new.to_u64())
+        if copy_len > 0u64 {
+            let _ = guest_copy(new_mem, p_old, copy_len)
+        }
+        mem_free(mut st, p_old)
+    }
+    new_mem
+}
+
+priv fn alloc_ads_str(mut st: AdClusState, p_str: u64) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if p_str == 0u64 { return 0u64 }
+    let units = read_wide_units_z(p_str, DEFAULT_MAX_STR_LEN)
+    let bytes = (units.len() + 1u64) * 2u64
+    let dst = mem_alloc(mut st, bytes, false)
+    if dst == 0u64 { return 0u64 }
+    for i in 0u64..units.len() {
+        let _ = guest_wr_u16(dst + i * 2u64, units[i])
+    }
+    let _ = guest_wr_u16(dst + units.len() * 2u64, 0u16)
+    dst
+}
+
+priv fn alloc_ads_from_str(mut st: AdClusState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    alloc_wide_on_heap(mut st, s)
+}
+
+priv fn free_ads_str(mut st: AdClusState, p_str: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    free_ads_mem(mut st, p_str)
+}
+
+priv fn realloc_ads_str(
+    mut st: AdClusState,
+    pp_str: u64,
+    p_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if pp_str == 0u64 { return WIN32_FALSE }
+    let replacement = if p_str == 0u64 {
+        0u64
+    } else {
+        let copy = alloc_ads_str(mut st, p_str)
+        if copy == 0u64 { return WIN32_FALSE }
+        copy
+    }
+    let old = guest_rd_u64(pp_str) ?? 0u64
+    if old != 0u64 { let _ = free_ads_str(mut st, old) }
+    let _ = guest_wr_u64(pp_str, replacement)
+    WIN32_TRUE
+}
+
+priv fn ads_set_last_error(
+    mut st: AdClusState,
+    dw_err: u32,
+    psz_error: u64,
+    psz_provider: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let err_s = read_wide_z_opt(psz_error, DEFAULT_MAX_STR_LEN) ?? ""
+    let prov_s = read_wide_z_opt(psz_provider, DEFAULT_MAX_STR_LEN) ?? ""
+    let tid = port_guest_mem.thr_self_id()
+    st.ads_last_error.insert(tid, AdsLastErrorState {
+        code: dw_err
+        error_text: move err_s
+        provider_text: move prov_s
+    })
+}
+
+priv fn ads_get_last_error(
+    st: AdClusState,
+    lp_error: u64,
+    lp_error_buf: u64,
+    dw_error_buf_len: u32,
+    lp_name_buf: u64,
+    dw_name_buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_error == 0u64 { return E_ADS_BAD_PARAMETER }
+    let tid = port_guest_mem.thr_self_id()
+    let code: u32 = 0u32
+    let err_text: str = ""
+    let prov_text: str = ""
+    if st.ads_last_error.get_view(tid) is .Some(rec) {
+        code = rec.code
+        err_text = rec.error_text.clone()
+        prov_text = rec.provider_text.clone()
+    }
+    let _ = guest_wr_u32(lp_error, code)
+    if lp_error_buf != 0u64 && dw_error_buf_len > 0u32 {
+        write_wide_z_trunc(lp_error_buf, dw_error_buf_len.to_u64(), err_text)
+    }
+    if lp_name_buf != 0u64 && dw_name_buf_len > 0u32 {
+        write_wide_z_trunc(lp_name_buf, dw_name_buf_len.to_u64(), prov_text)
+    }
+    S_OK
+}
+
+priv fn hex_upper_u16(nib: u8) -> u16 {
+    if nib < 10u8 { (0x30u8 + nib).to_u16() } else { (0x41u8 + (nib - 10u8)).to_u16() }
+}
+
+priv fn hex_nibble_u16(u: u16) -> Option<u8> {
+    if u >= 0x30u16 && u <= 0x39u16 {
+        .Some((u - 0x30u16).to_u8())
+    } else if u >= 0x41u16 && u <= 0x46u16 {
+        .Some((u - 0x41u16 + 10u16).to_u8())
+    } else if u >= 0x61u16 && u <= 0x66u16 {
+        .Some((u - 0x61u16 + 10u16).to_u8())
+    } else {
+        .None
+    }
+}
+
+priv fn ads_encode_binary_data(
+    mut st: AdClusState,
+    pb_src: u64,
+    dw_src_len: u32,
+    ppsz_dest: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if ppsz_dest == 0u64 || (dw_src_len > 0u32 && pb_src == 0u64) {
+        return E_ADS_BAD_PARAMETER
+    }
+    write_null_out(ppsz_dest)
+    let len = dw_src_len.to_u64()
+    if len > (0xFFFF_FFFFu64 - 1u64) / 3u64 { return E_OUTOFMEMORY }
+    let out_units = len * 3u64 + 1u64
+    let dst = mem_alloc(mut st, out_units * 2u64, false)
+    if dst == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..len {
+        let b = guest_rd_u8(pb_src + i) ?? 0u8
+        let base = dst + i * 6u64
+        let _ = guest_wr_u16(base, 0x5Cu16)
+        let _ = guest_wr_u16(base + 2u64, hex_upper_u16(b >> 4u8))
+        let _ = guest_wr_u16(base + 4u64, hex_upper_u16(b & 0x0Fu8))
+    }
+    let _ = guest_wr_u16(dst + len * 6u64, 0u16)
+    let _ = guest_wr_u64(ppsz_dest, dst)
+    S_OK
+}
+
+priv fn ads_decode_binary_data(
+    mut st: AdClusState,
+    psz_src: u64,
+    ppb_dest: u64,
+    pdw_dest_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if psz_src == 0u64 || ppb_dest == 0u64 || pdw_dest_len == 0u64 {
+        return E_ADS_BAD_PARAMETER
+    }
+    write_null_out(ppb_dest)
+    let _ = guest_wr_u32(pdw_dest_len, 0u32)
+    let units = read_wide_units_z(psz_src, DEFAULT_MAX_STR_LEN)
+    let out = std.bytes.Bytes.with_capacity(units.len() / 3u64 + 1u64)
+    let i: u64 = 0u64
+    while i < units.len() {
+        if units[i] == 0x5Cu16 {
+            if i + 2u64 >= units.len() { return E_ADS_BAD_PARAMETER }
+            let .Some(hi) = hex_nibble_u16(units[i + 1u64]) else { return E_ADS_BAD_PARAMETER }
+            let .Some(lo) = hex_nibble_u16(units[i + 2u64]) else { return E_ADS_BAD_PARAMETER }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte((units[i] & 0xFFu16).to_u8())
+            i += 1u64
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    if raw.is_empty() { return S_OK }
+    let dst = mem_alloc(mut st, raw.len(), false)
+    if dst == 0u64 { return E_OUTOFMEMORY }
+    if !guest_write_bytes(dst, raw.view_of()) {
+        mem_free(mut st, dst)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(ppb_dest, dst)
+    let _ = guest_wr_u32(pdw_dest_len, raw.len().to_u32())
+    S_OK
+}
+
+priv fn ads_build_var_array_str(
+    mut st: AdClusState,
+    str_array: u64,
+    count: u32,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if var_va == 0u64 || (count > 0u32 && str_array == 0u64) {
+        return E_ADS_BAD_PARAMETER
+    }
+    let psa = sa_create_vector(mut st, VAR_VARIANT, 0i32, count)
+    if psa == 0u64 { return E_OUTOFMEMORY }
+    variant_init(var_va)
+    for i in 0u64..count.to_u64() {
+        let src_ptr = guest_rd_u64(str_array + i * 8u64) ?? 0u64
+        let bstr = if src_ptr == 0u64 {
+            let empty: [u16; 0] = []
+            bstr_alloc_units(mut st, empty)
+        } else {
+            bstr_from_guest_wstr(mut st, src_ptr)
+        }
+        if bstr == 0u64 {
+            let _ = sa_destroy(mut st, psa)
+            return E_OUTOFMEMORY
+        }
+        let hr = sa_put_variant(mut st, psa, low_u32(i).cast_signed(), VAR_BSTR, bstr, 0u64)
+        bstr_free(mut st, bstr)
+        if hr != S_OK {
+            let _ = sa_destroy(mut st, psa)
+            return hr
+        }
+    }
+    variant_write(var_va, VAR_ARRAY | VAR_VARIANT, psa, 0u64)
+    S_OK
+}
+
+priv fn ads_build_var_array_int(
+    mut st: AdClusState,
+    values: u64,
+    count: u32,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if var_va == 0u64 || (count > 0u32 && values == 0u64) {
+        return E_ADS_BAD_PARAMETER
+    }
+    let psa = sa_create_vector(mut st, VAR_VARIANT, 0i32, count)
+    if psa == 0u64 { return E_OUTOFMEMORY }
+    variant_init(var_va)
+    for i in 0u64..count.to_u64() {
+        let v = guest_rd_u32(values + i * 4u64) ?? 0u32
+        let hr = sa_put_variant(mut st, psa, low_u32(i).cast_signed(), VAR_I4, v.to_u64(), 0u64)
+        if hr != S_OK {
+            let _ = sa_destroy(mut st, psa)
+            return hr
+        }
+    }
+    variant_write(var_va, VAR_ARRAY | VAR_VARIANT, psa, 0u64)
+    S_OK
+}
+
+priv fn ads_build_enumerator(
+    mut st: AdClusState,
+    container: u64,
+    out_enum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if container == 0u64 || out_enum == 0u64 { return E_ADS_BAD_PARAMETER }
+    write_null_out(out_enum)
+    let punk_slot = st_heap_alloc(mut st, 8u64, true)
+    if punk_slot == 0u64 { return E_OUTOFMEMORY }
+    let res = com_call_slot_va(mut st, container, 8u64, punk_slot, 0u64, 0u64, 0u64, 0u64)
+    let punk = guest_rd_u64(punk_slot) ?? 0u64
+    st_heap_free(mut st, punk_slot)
+    let hr = match res {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+    if hr < 0i32 || punk == 0u64 {
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    let hr_qi = com_call_qi(mut st, punk, iid_ienum_variant(), out_enum)
+    com_call_release(mut st, punk)
+    hr_qi
+}
+
+priv fn ads_free_enumerator(mut st: AdClusState, enum_variant: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if enum_variant == 0u64 { return E_ADS_BAD_PARAMETER }
+    com_call_release(mut st, enum_variant)
+    S_OK
+}
+
+priv fn ads_enumerate_next(
+    mut st: AdClusState,
+    enum_variant: u64,
+    c_elements: u32,
+    pvar: u64,
+    pc_fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if enum_variant == 0u64 || pvar == 0u64 || pc_fetched == 0u64 {
+        return E_ADS_BAD_PARAMETER
+    }
+    let _ = guest_wr_u32(pc_fetched, 0u32)
+    match com_call_slot_va(mut st, enum_variant, 3u64, c_elements.to_u64(), pvar, pc_fetched, 0u64, 0u64) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn ads_get_object(
+    mut st: AdClusState,
+    path: u64,
+    riid: u64,
+    obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let hr = ads_open_object(mut st, path, 0u64, 0u64, ADS_SECURE_AUTHENTICATION, riid, obj)
+    if hr != S_OK && hr != E_ADS_BAD_PATHNAME {
+        return ads_open_object(mut st, path, 0u64, 0u64, 0u32, riid, obj)
+    }
+    hr
+}
+
+priv fn ads_open_object(
+    mut st: AdClusState,
+    path: u64,
+    user: u64,
+    password: u64,
+    reserved: u32,
+    riid: u64,
+    obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if path == 0u64 || riid == 0u64 || obj == 0u64 { return E_INVALIDARG }
+    write_null_out(obj)
+    let .Some(iid) = read_guid_guest(riid) else { return E_INVALIDARG }
+    let path_str = read_wide_z(path, DEFAULT_MAX_STR_LEN)
+    if str_starts_with_ci(path_str, "LDAP:") {
+        return open_ldap_object_guid(mut st, path, user, password, reserved.cast_signed(), iid, obj)
+    }
+    let .Some((provider, _)) = str_split_once_byte(path_str, ':') else {
+        return E_ADS_BAD_PATHNAME
+    }
+    if provider.is_empty() { return E_ADS_BAD_PATHNAME }
+    let subkey = "Software\\Microsoft\\ADs\\Providers\\$provider"
+    let opened = AdClusHost.reg_open_key_ex_w(HKEY_LOCAL_MACHINE, subkey, KEY_READ)
+    if opened.0 != ERROR_SUCCESS || opened.1 == 0u64 { return E_FAIL }
+    let q = AdClusHost.reg_query_value_ex_w(opened.1, .None)
+    let _ = AdClusHost.reg_close_key(opened.1)
+    if q.status != ERROR_SUCCESS { return E_FAIL }
+    let progid = decode_utf16le_z(q.data.view_of())
+    let clsid_res = AdClusHost.clsid_from_progid(progid)
+    if clsid_res.0 != S_OK { return E_FAIL }
+    let co_res = AdClusHost.co_create_instance(clsid_res.1, 0u64, CLSCTX_INPROC_SERVER, iid_iads_open_ds_object())
+    if co_res.0 != S_OK || co_res.1 == 0u64 { return E_FAIL }
+    let ads_open = co_res.1
+    let bpath = bstr_from_guest_wstr(mut st, path)
+    let buser = bstr_from_guest_wstr(mut st, user)
+    let bpass = bstr_from_guest_wstr(mut st, password)
+    let disp_slot = st_heap_alloc(mut st, 8u64, true)
+    let hr = if disp_slot == 0u64 {
+        E_OUTOFMEMORY
+    } else {
+        let call_res = com_call_slot_va(
+            mut st,
+            ads_open,
+            7u64,
+            bpath,
+            buser,
+            bpass,
+            reserved.to_u64(),
+            disp_slot,
+        )
+        let disp = guest_rd_u64(disp_slot) ?? 0u64
+        st_heap_free(mut st, disp_slot)
+        let inner_hr = match call_res {
+            .Some(v) => low_u32(v).cast_signed()
+            .None => E_NOTIMPL
+        }
+        if inner_hr == S_OK && disp != 0u64 {
+            let qi_hr = com_call_qi(mut st, disp, iid, obj)
+            com_call_release(mut st, disp)
+            qi_hr
+        } else {
+            inner_hr
+        }
+    }
+    bstr_free(mut st, bpath)
+    bstr_free(mut st, buser)
+    bstr_free(mut st, bpass)
+    com_call_release(mut st, ads_open)
+    hr
+}
+
+priv fn ads_free_ads_values(
+    mut st: AdClusState,
+    p_values: u64,
+    dw_num_values: u32,
+) needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if p_values == 0u64 { return }
+    for i in 0u64..dw_num_values.to_u64() {
+        let base = p_values + i * 24u64
+        let ty = guest_rd_u32(base) ?? 0u32
+        match ty {
+            ADSTYPE_DN_STRING
+            | ADSTYPE_CASE_EXACT_STRING
+            | ADSTYPE_CASE_IGNORE_STRING
+            | ADSTYPE_PRINTABLE_STRING
+            | ADSTYPE_NUMERIC_STRING => {
+                let d1 = guest_rd_u64(base + 8u64) ?? 0u64
+                if d1 != 0u64 { let _ = free_ads_mem(mut st, d1) }
+            }
+            ADSTYPE_OCTET_STRING | ADSTYPE_NT_SECURITY_DESCRIPTOR => {
+                let d2 = guest_rd_u64(base + 16u64) ?? 0u64
+                if d2 != 0u64 { let _ = free_ads_mem(mut st, d2) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn prop_variant_to_ads_type(
+    mut st: AdClusState,
+    p_variant: u64,
+    dw_num_variant: u32,
+    pp_ads_values: u64,
+    pdw_num_values: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if p_variant == 0u64 || pp_ads_values == 0u64 || pdw_num_values == 0u64 {
+        return E_ADS_BAD_PARAMETER
+    }
+    write_null_out(pp_ads_values)
+    let _ = guest_wr_u32(pdw_num_values, 0u32)
+    if dw_num_variant == 0u32 { return S_OK }
+    if dw_num_variant.to_u64() > 0xFFFF_FFFFu64 / 24u64 { return E_OUTOFMEMORY }
+    let alloc_bytes = dw_num_variant * 24u32
+    let arr = alloc_ads_mem(mut st, alloc_bytes)
+    if arr == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..dw_num_variant.to_u64() {
+        let pv = p_variant + i * 24u64
+        let vt = guest_rd_u16(pv) ?? 0u16
+        let val1 = guest_rd_u64(pv + 8u64) ?? 0u64
+        let val2 = guest_rd_u64(pv + 16u64) ?? 0u64
+        let dst = arr + i * 24u64
+        match vt {
+            VAR_BSTR | VAR_LPWSTR => {
+                let s = if val1 == 0u64 {
+                    0u64
+                } else {
+                    let p = alloc_ads_str(mut st, val1)
+                    if p == 0u64 {
+                        ads_free_ads_values(mut st, arr, low_u32(i))
+                        let _ = free_ads_mem(mut st, arr)
+                        return E_OUTOFMEMORY
+                    }
+                    p
+                }
+                let _ = guest_wr_u32(dst, ADSTYPE_CASE_IGNORE_STRING)
+                let _ = guest_wr_u64(dst + 8u64, s)
+            }
+            VAR_I4 => {
+                let _ = guest_wr_u32(dst, ADSTYPE_INTEGER)
+                let _ = guest_wr_u64(dst + 8u64, val1 & 0xFFFF_FFFFu64)
+            }
+            VAR_BOOL => {
+                let _ = guest_wr_u32(dst, ADSTYPE_BOOLEAN)
+                let _ = guest_wr_u64(dst + 8u64, if (val1 & 0xFFFFu64) != 0u64 { 1u64 } else { 0u64 })
+            }
+            VAR_I8 => {
+                let _ = guest_wr_u32(dst, ADSTYPE_LARGE_INTEGER)
+                let _ = guest_wr_u64(dst + 8u64, val1)
+            }
+            VAR_BLOB => {
+                let len = low_u32(val1)
+                let (out_len, dst_buf) = if len > 0u32 && val2 != 0u64 {
+                    let p = alloc_ads_mem(mut st, len)
+                    if p == 0u64 {
+                        ads_free_ads_values(mut st, arr, low_u32(i))
+                        let _ = free_ads_mem(mut st, arr)
+                        return E_OUTOFMEMORY
+                    }
+                    let _ = guest_copy(p, val2, len.to_u64())
+                    (len.to_u64(), p)
+                } else {
+                    (0u64, 0u64)
+                }
+                let _ = guest_wr_u32(dst, ADSTYPE_OCTET_STRING)
+                let _ = guest_wr_u64(dst + 8u64, out_len)
+                let _ = guest_wr_u64(dst + 16u64, dst_buf)
+            }
+            _ => {
+                ads_free_ads_values(mut st, arr, low_u32(i))
+                let _ = free_ads_mem(mut st, arr)
+                return E_ADS_CANT_CONVERT_DATATYPE
+            }
+        }
+    }
+    let _ = guest_wr_u64(pp_ads_values, arr)
+    let _ = guest_wr_u32(pdw_num_values, dw_num_variant)
+    S_OK
+}
+
+priv fn ads_type_to_prop_variant(
+    mut st: AdClusState,
+    p_ads_values: u64,
+    dw_num_values: u32,
+    p_variant: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if p_ads_values == 0u64 || p_variant == 0u64 || dw_num_values == 0u32 {
+        return E_ADS_BAD_PARAMETER
+    }
+    variant_init(p_variant)
+    let ty = guest_rd_u32(p_ads_values) ?? 0u32
+    let d1 = guest_rd_u64(p_ads_values + 8u64) ?? 0u64
+    match ty {
+        ADSTYPE_DN_STRING
+        | ADSTYPE_CASE_EXACT_STRING
+        | ADSTYPE_CASE_IGNORE_STRING
+        | ADSTYPE_PRINTABLE_STRING
+        | ADSTYPE_NUMERIC_STRING => {
+            let b = bstr_from_guest_wstr(mut st, d1)
+            variant_write(p_variant, VAR_BSTR, b, 0u64)
+            S_OK
+        }
+        ADSTYPE_INTEGER => {
+            variant_write(p_variant, VAR_I4, d1 & 0xFFFF_FFFFu64, 0u64)
+            S_OK
+        }
+        ADSTYPE_BOOLEAN => {
+            variant_write(p_variant, VAR_BOOL, if (d1 & 0xFFFF_FFFFu64) != 0u64 { 0xFFFFu64 } else { 0u64 }, 0u64)
+            S_OK
+        }
+        ADSTYPE_LARGE_INTEGER => {
+            variant_write(p_variant, VAR_I8, d1, 0u64)
+            S_OK
+        }
+        _ => E_ADS_CANT_CONVERT_DATATYPE
+    }
+}
+
+priv fn convert_sec_desc_to_variant(out_var: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_var != 0u64 { variant_init(out_var) }
+    E_NOTIMPL
+}
+
+priv fn convert_sec_desc_to_secdes(out_sd: u64, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_sd)
+    if out_len != 0u64 { let _ = guest_wr_u32(out_len, 0u32) }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// IADsPathname COM class (CLSID_Pathname)
+// ---------------------------------------------------------------------------
+
+priv fn parse_ldap_pathname(adspath: str) -> Result<(str, Option<str>, Option<str>), i32> {
+    if adspath.len() < 5u64 || !str_starts_with_ci(adspath, "LDAP:") {
+        return .Err(E_ADS_BAD_PATHNAME)
+    }
+    let provider: str = adspath[0u64..4u64].clone()
+    let rest: str = adspath[5u64..adspath.len()].clone()
+    if rest.is_empty() { return .Ok((move provider, .None, .None)) }
+    if !rest.starts_with("//") { return .Err(E_ADS_BAD_PATHNAME) }
+    let after: str = rest[2u64..rest.len()].clone()
+    if after.is_empty() { return .Err(E_ADS_BAD_PATHNAME) }
+    match str_split_once_byte(after, '/') {
+        .None => .Ok((move provider, .Some(move after), .None))
+        .Some((srv, dn)) => {
+            if srv.is_empty() || dn.is_empty() { return .Err(E_ADS_BAD_PATHNAME) }
+            .Ok((move provider, .Some(move srv), .Some(move dn)))
+        }
+    }
+}
+
+priv fn pathname_data_idx(st: AdClusState, this_va: u64) -> Option<u64> {
+    let .Some(r) = lookup_obj(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .Pathname { return .None }
+    let d = slot.data_id.to_u64()
+    if d < st.pathnames.len() && st.pathnames[d].live { .Some(d) } else { .None }
+}
+
+priv fn path_set(
+    mut st: AdClusState,
+    this_va: u64,
+    adspath_va: u64,
+    set_type: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || adspath_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let s = read_wide_z(adspath_va, DEFAULT_MAX_STR_LEN)
+    match set_type {
+        ADS_SETTYPE_PROVIDER => {
+            st.pathnames[d].provider = move s
+            S_OK
+        }
+        ADS_SETTYPE_SERVER => {
+            st.pathnames[d].server = if s.is_empty() { .None } else { .Some(move s) }
+            S_OK
+        }
+        ADS_SETTYPE_DN => {
+            st.pathnames[d].dn = if s.is_empty() { .None } else { .Some(move s) }
+            S_OK
+        }
+        ADS_SETTYPE_FULL => match parse_ldap_pathname(s) {
+            .Ok(parsed) => {
+                st.pathnames[d].provider = parsed.0
+                st.pathnames[d].server = parsed.1
+                st.pathnames[d].dn = parsed.2
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn path_set_display_type(mut st: AdClusState, this_va: u64, display_type: i32) -> i32 {
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    st.pathnames[d].display_type = display_type
+    S_OK
+}
+
+priv fn reverse_join_slash(dn: str, drop_first: bool) -> str {
+    let parts = dn.split(",")
+    let rev: Vec<str> = []
+    let start: u64 = if drop_first && parts.len() > 0u64 { 1u64 } else { 0u64 }
+    let i = parts.len()
+    while i > start {
+        i -= 1u64
+        rev.push(parts[i].clone())
+    }
+    std.text.join(rev, "/")
+}
+
+priv fn path_retrieve(
+    mut st: AdClusState,
+    this_va: u64,
+    format_type: i32,
+    adspath_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || adspath_out == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let provider = st.pathnames[d].provider.clone()
+    let has_srv = st.pathnames[d].server.is_some()
+    let srv: str = match st.pathnames[d].server { .Some(v) => v.clone(), .None => "" }
+    let has_dn = st.pathnames[d].dn.is_some()
+    let dn: str = match st.pathnames[d].dn { .Some(v) => v.clone(), .None => "" }
+
+    let result: str = match format_type {
+        ADS_FORMAT_PROVIDER => provider
+        ADS_FORMAT_SERVER => srv
+        ADS_FORMAT_X500_DN => dn
+        ADS_FORMAT_X500_NO_SERVER => if has_dn { "$provider://$dn" } else { "$provider://" }
+        ADS_FORMAT_X500_PARENT => {
+            if has_dn {
+                match str_split_once_byte(dn, ',') { .Some((_, p)) => move p, .None => "" }
+            } else { "" }
+        }
+        ADS_FORMAT_LEAF => {
+            if has_dn {
+                match str_split_once_byte(dn, ',') { .Some((l, _)) => move l, .None => dn }
+            } else { "" }
+        }
+        ADS_FORMAT_WINDOWS_DN => if has_dn { reverse_join_slash(dn, false) } else { "" }
+        ADS_FORMAT_WINDOWS | ADS_FORMAT_WINDOWS_NO_SERVER | ADS_FORMAT_WINDOWS_PARENT => {
+            let s = "$provider://"
+            if format_type == ADS_FORMAT_WINDOWS && has_srv {
+                s.push(srv)
+                if has_dn { s.push("/") }
+            }
+            if has_dn {
+                s.push(reverse_join_slash(dn, format_type == ADS_FORMAT_WINDOWS_PARENT))
+            }
+            move s
+        }
+        _ => {
+            let s = "$provider://"
+            if has_srv {
+                s.push(srv)
+                s.push("/")
+            }
+            if has_dn { s.push(dn) }
+            move s
+        }
+    }
+    let bstr = bstr_from_str(mut st, result)
+    let _ = guest_wr_u64(adspath_out, bstr)
+    if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn path_get_num_elements(
+    st: AdClusState,
+    this_va: u64,
+    count_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || count_out == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let n: i32 = match st.pathnames[d].dn {
+        .Some(dn) => if dn.is_empty() { 0i32 } else { dn.split(",").len().to_i32() }
+        .None => 0i32
+    }
+    let _ = guest_wr_i32(count_out, n)
+    S_OK
+}
+
+priv fn path_get_element(
+    mut st: AdClusState,
+    this_va: u64,
+    index: i32,
+    elem_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || elem_out == 0u64 { return E_INVALIDARG }
+    write_null_out(elem_out)
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    if index < 0i32 { return hresult_from_win32(ERROR_INVALID_INDEX) }
+    let dn: str = match st.pathnames[d].dn { .Some(v) => v.clone(), .None => "" }
+    if dn.is_empty() { return hresult_from_win32(ERROR_INVALID_INDEX) }
+    let parts = dn.split(",")
+    let idx = index.cast_unsigned().to_u64()
+    if idx >= parts.len() { return hresult_from_win32(ERROR_INVALID_INDEX) }
+    let bstr = bstr_from_str(mut st, parts[idx])
+    let _ = guest_wr_u64(elem_out, bstr)
+    if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn path_add_leaf_element(
+    mut st: AdClusState,
+    this_va: u64,
+    elem_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || elem_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let elem = read_wide_z(elem_va, DEFAULT_MAX_STR_LEN)
+    if elem.is_empty() { return E_INVALIDARG }
+    let cur: str = match st.pathnames[d].dn { .Some(v) => v.clone(), .None => "" }
+    let next = if cur.is_empty() { elem } else { "$elem,$cur" }
+    st.pathnames[d].dn = .Some(move next)
+    S_OK
+}
+
+priv fn path_remove_leaf_element(mut st: AdClusState, this_va: u64) -> i32 {
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let cur: str = match st.pathnames[d].dn { .Some(v) => v.clone(), .None => "" }
+    st.pathnames[d].dn = match str_split_once_byte(cur, ',') {
+        .Some((_, rest)) => if rest.is_empty() { .None } else { .Some(move rest) }
+        .None => .None
+    }
+    S_OK
+}
+
+priv fn path_copy_path(
+    mut st: AdClusState,
+    this_va: u64,
+    out_path: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || out_path == 0u64 { return E_INVALIDARG }
+    write_null_out(out_path)
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let new_id = st.pathnames.len().to_u32()
+    let prov = st.pathnames[d].provider.clone()
+    let srv: Option<str> = match st.pathnames[d].server { .Some(v) => .Some(v.clone()), .None => .None }
+    let dn: Option<str> = match st.pathnames[d].dn { .Some(v) => .Some(v.clone()), .None => .None }
+    let em = st.pathnames[d].escaped_mode
+    let dt = st.pathnames[d].display_type
+    st.pathnames.push(PathnameData { live: true, provider: move prov, server: move srv, dn: move dn, escaped_mode: em, display_type: dt })
+    let .Some(va) = spawn_com_obj(mut st, .Pathname, new_id, [IFACE_PATHNAME]) else {
+        st.pathnames[new_id.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_path, va)
+    S_OK
+}
+
+priv fn path_get_escaped_element(
+    mut st: AdClusState,
+    this_va: u64,
+    elem_va: u64,
+    out_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || elem_va == 0u64 || out_str == 0u64 { return E_INVALIDARG }
+    let s = read_wide_z(elem_va, DEFAULT_MAX_STR_LEN)
+    let raw: [u8] = s
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == ',' || c == '+' || c == '"' || c == '\\' || c == '<' || c == '>' || c == ';' || c == '/' {
+            b.push_byte('\\')
+        }
+        b.push_byte(c)
+    }
+    let escaped = (try b.to_str()).ok() ?? s
+    let bstr = bstr_from_str(mut st, escaped)
+    let _ = guest_wr_u64(out_str, bstr)
+    if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn path_get_escaped_mode(
+    st: AdClusState,
+    this_va: u64,
+    mode_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || mode_out == 0u64 { return E_INVALIDARG }
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_i32(mode_out, st.pathnames[d].escaped_mode)
+    S_OK
+}
+
+priv fn path_put_escaped_mode(mut st: AdClusState, this_va: u64, mode: i32) -> i32 {
+    let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
+    if mode != ADS_ESCAPEDMODE_DEFAULT
+        && mode != ADS_ESCAPEDMODE_ON
+        && mode != ADS_ESCAPEDMODE_OFF
+        && mode != ADS_ESCAPEDMODE_OFF_EX
+    {
+        return E_INVALIDARG
+    }
+    st.pathnames[d].escaped_mode = mode
+    S_OK
+}
+
+priv fn create_pathname(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let id = st.pathnames.len().to_u32()
+    st.pathnames.push(PathnameData {
+        live: true
+        provider: "LDAP"
+        server: .None
+        dn: .None
+        escaped_mode: ADS_ESCAPEDMODE_DEFAULT
+        display_type: 0i32
+    })
+    let .Some(va) = spawn_com_obj(mut st, .Pathname, id, [IFACE_PATHNAME]) else {
+        st.pathnames[id.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// IADsDNWithBinary COM class (CLSID_DNWithBinary)
+// ---------------------------------------------------------------------------
+
+priv fn dnb_data_idx(st: AdClusState, this_va: u64) -> Option<u64> {
+    let .Some(r) = lookup_obj(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .DnWithBinary { return .None }
+    let d = slot.data_id.to_u64()
+    if d < st.dn_bins.len() && st.dn_bins[d].live { .Some(d) } else { .None }
+}
+
+priv fn dnb_get_binary_value(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
+    variant_init(value_va)
+    match st.dn_bins[d].bin {
+        .Empty => S_OK
+        .ByteArray(bytes) => {
+            if bytes.len() > 0xFFFF_FFFFu64 { return E_OUTOFMEMORY }
+            let raw = bytes.clone()
+            let psa = sa_create_vector(mut st, VAR_UI1, 0i32, raw.len().to_u32())
+            if psa == 0u64 { return E_OUTOFMEMORY }
+            if !raw.is_empty() {
+                let acc = sa_access_data(st, psa)
+                if acc.0 != S_OK {
+                    let _ = sa_destroy(mut st, psa)
+                    return acc.0
+                }
+                if acc.1 != 0u64 {
+                    let _ = guest_write_bytes(acc.1, raw.view_of())
+                }
+                let _ = sa_unaccess_data(st, psa)
+            }
+            variant_write(value_va, VAR_ARRAY | VAR_UI1, psa, 0u64)
+            S_OK
+        }
+        .Bstr(s) => {
+            let b = bstr_from_str(mut st, s.clone())
+            if b == 0u64 { return E_OUTOFMEMORY }
+            variant_write(value_va, VAR_BSTR, b, 0u64)
+            S_OK
+        }
+        .Scalar { vt, r1, r2, r3, val1, val2 } => {
+            let _ = guest_wr_u16(value_va, vt)
+            let _ = guest_wr_u16(value_va + 2u64, r1)
+            let _ = guest_wr_u16(value_va + 4u64, r2)
+            let _ = guest_wr_u16(value_va + 6u64, r3)
+            let _ = guest_wr_u64(value_va + 8u64, val1)
+            let _ = guest_wr_u64(value_va + 16u64, val2)
+            S_OK
+        }
+    }
+}
+
+priv fn dnb_put_binary_value(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
+    let vt = guest_rd_u16(value_va) ?? 0u16
+    let r1 = guest_rd_u16(value_va + 2u64) ?? 0u16
+    let r2 = guest_rd_u16(value_va + 4u64) ?? 0u16
+    let r3 = guest_rd_u16(value_va + 6u64) ?? 0u16
+    let val1 = guest_rd_u64(value_va + 8u64) ?? 0u64
+    let val2 = guest_rd_u64(value_va + 16u64) ?? 0u64
+
+    let owned: OwnedBinaryValue = if vt == VAR_EMPTY {
+        .Empty
+    } else if vt == (VAR_ARRAY | VAR_UI1) {
+        if val1 == 0u64 { return E_INVALIDARG }
+        if sa_get_dim(st, val1) != 1u32 { return DISP_E_TYPEMISMATCH }
+        let lb = sa_get_lbound(st, val1, 1u32)
+        let ub = sa_get_ubound(st, val1, 1u32)
+        if lb.0 != S_OK || ub.0 != S_OK { return E_INVALIDARG }
+        let len: u64 = if ub.1 < lb.1 {
+            0u64
+        } else {
+            (ub.1.to_i64() - lb.1.to_i64() + 1i64).cast_unsigned()
+        }
+        let bytes: Vec<u8> = if len == 0u64 {
+            []
+        } else {
+            let acc = sa_access_data(st, val1)
+            if acc.0 != S_OK { return acc.0 }
+            let read_v = if acc.1 != 0u64 {
+                guest_read_vec(acc.1, len) ?? alloc_zero_vec_u8(len)
+            } else {
+                []
+            }
+            let _ = sa_unaccess_data(st, val1)
+            move read_v
+        }
+        .ByteArray(move bytes)
+    } else if vt == VAR_BSTR {
+        .Bstr(read_wide_z_opt(val1, DEFAULT_MAX_STR_LEN) ?? "")
+    } else if vt == VAR_NULL || vt == VAR_I2 || vt == VAR_I4 || vt == VAR_R4 || vt == VAR_R8
+        || vt == VAR_CY || vt == VAR_DATE || vt == VAR_ERROR || vt == VAR_BOOL
+        || vt == VAR_DECIMAL || vt == VAR_I1 || vt == VAR_UI1 || vt == VAR_UI2
+        || vt == VAR_UI4 || vt == VAR_I8 || vt == VAR_UI8 || vt == VAR_INT || vt == VAR_UINT
+    {
+        .Scalar { vt, r1, r2, r3, val1, val2 }
+    } else {
+        return DISP_E_TYPEMISMATCH
+    }
+    st.dn_bins[d].bin = move owned
+    S_OK
+}
+
+priv fn write_opt_bstr_out(
+    mut st: AdClusState,
+    opt: Option<str>,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match opt {
+        .Some(s) => {
+            let b = bstr_from_str(mut st, s)
+            let _ = guest_wr_u64(out_va, b)
+            if b == 0u64 { E_OUTOFMEMORY } else { S_OK }
+        }
+        .None => {
+            let _ = guest_wr_u64(out_va, 0u64)
+            S_OK
+        }
+    }
+}
+
+priv fn dnb_get_dn_string(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
+    let dn: Option<str> = match st.dn_bins[d].dn { .Some(v) => .Some(v.clone()), .None => .None }
+    write_opt_bstr_out(mut st, dn, value_va)
+}
+
+priv fn dnb_put_dn_string(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
+    st.dn_bins[d].dn = read_wide_z_opt(value_va, DEFAULT_MAX_STR_LEN)
+    S_OK
+}
+
+priv fn create_dn_with_binary(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let id = st.dn_bins.len().to_u32()
+    st.dn_bins.push(DnWithBinaryData { live: true, dn: .None, bin: .Empty })
+    let .Some(va) = spawn_com_obj(mut st, .DnWithBinary, id, [IFACE_DNB]) else {
+        st.dn_bins[id.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// IADsDNWithString COM class (CLSID_DNWithString)
+// ---------------------------------------------------------------------------
+
+priv fn dns_data_idx(st: AdClusState, this_va: u64) -> Option<u64> {
+    let .Some(r) = lookup_obj(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .DnWithString { return .None }
+    let d = slot.data_id.to_u64()
+    if d < st.dn_strs.len() && st.dn_strs[d].live { .Some(d) } else { .None }
+}
+
+priv fn dns_get_string_value(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let val: Option<str> = match st.dn_strs[d].str_val { .Some(v) => .Some(v.clone()), .None => .None }
+    write_opt_bstr_out(mut st, val, value_va)
+}
+
+priv fn dns_put_string_value(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
+    st.dn_strs[d].str_val = read_wide_z_opt(value_va, DEFAULT_MAX_STR_LEN)
+    S_OK
+}
+
+priv fn dns_get_dn_string(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let val: Option<str> = match st.dn_strs[d].dn { .Some(v) => .Some(v.clone()), .None => .None }
+    write_opt_bstr_out(mut st, val, value_va)
+}
+
+priv fn dns_put_dn_string(
+    mut st: AdClusState,
+    this_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
+    st.dn_strs[d].dn = read_wide_z_opt(value_va, DEFAULT_MAX_STR_LEN)
+    S_OK
+}
+
+priv fn create_dn_with_string(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let id = st.dn_strs.len().to_u32()
+    st.dn_strs.push(DnWithStringData { live: true, dn: .None, str_val: .None })
+    let .Some(va) = spawn_com_obj(mut st, .DnWithString, id, [IFACE_DNS]) else {
+        st.dn_strs[id.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+priv fn activeds_dll_get_class_object(
+    mut st: AdClusState,
+    clsid_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
+    let kind = if c == clsid_pathname() {
+        ObjKind.CfActiveDsPathname
+    } else if c == clsid_dn_with_binary() {
+        ObjKind.CfActiveDsDnWithBinary
+    } else if c == clsid_dn_with_string() {
+        ObjKind.CfActiveDsDnWithString
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(fac) = spawn_com_obj(mut st, kind, 0u32, [IFACE_CF]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, fac, riid_va, out_va)
+}

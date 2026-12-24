@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dsrole,dsquery,dsuiext,objsel}.rs
+// (verbatim upstream notices: "Ported from Wine 11.23 dlls/dsrole/ (LGPL-2.1-or-later)",
+// "Ported from Wine 11.23 dlls/dsquery/ (LGPL-2.1-or-later)",
+// "Ported from Wine 11.23 dlls/dsuiext/ (LGPL-2.1-or-later)",
+// "Ported from Wine 11.23 dlls/objsel/ and include/objsel.h (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `dsrole.dll`, `dsquery.dll`, `dsuiext.dll`, and `objsel.dll` implementations.
+namespace win32_t3_ad_clus
+
+// ---------------------------------------------------------------------------
+// dsrole.dll
+// ---------------------------------------------------------------------------
+
+priv fn is_local_server(server_va: u64) -> bool needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if server_va == 0u64 { return true }
+    let raw = read_wide_z(server_va, DEFAULT_MAX_STR_LEN)
+    let trimmed = str_trim_start_byte(raw, '\\')
+    if trimmed.is_empty()
+        || str_eq_ci(trimmed, "localhost")
+        || trimmed == "."
+        || trimmed == "127.0.0.1"
+    {
+        return true
+    }
+    str_eq_ci(trimmed, get_computer_name())
+}
+
+priv fn dsrole_free_memory(mut st: AdClusState, buffer: u64) needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if buffer != 0u64 { mem_free(mut st, buffer) }
+}
+
+priv fn dsrole_get_primary_domain_info(
+    mut st: AdClusState,
+    server_va: u64,
+    info_level: u32,
+    buffer_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if buffer_out == 0u64 { return ERROR_INVALID_PARAMETER }
+    write_null_out(buffer_out)
+    if info_level < DSROLE_PRIMARY_DOMAIN_INFO_BASIC || info_level > DSROLE_OPERATION_STATE {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !is_local_server(server_va) { return ERROR_BAD_NETPATH }
+    if info_level == DSROLE_PRIMARY_DOMAIN_INFO_BASIC {
+        let hdr: u64 = 48u64
+        let wg_bytes = win32_rt_base.utf8_to_utf16le_z(get_workgroup())
+        let total = hdr + wg_bytes.len()
+        let raw = mem_alloc(mut st, total, true)
+        if raw == 0u64 { return ERROR_OUTOFMEMORY }
+        let flat_ptr = raw + hdr
+        let _ = guest_write_bytes(flat_ptr, wg_bytes.view_of())
+        let _ = guest_wr_u32(raw, DSROLE_ROLE_STANDALONE_WORKSTATION)
+        let _ = guest_wr_u32(raw + 4u64, 0u32)
+        let _ = guest_wr_u64(raw + 8u64, flat_ptr)
+        let _ = guest_wr_u64(buffer_out, raw)
+        ERROR_SUCCESS
+    } else if info_level == DSROLE_UPGRADE_STATUS {
+        let raw = mem_alloc(mut st, 8u64, true)
+        if raw == 0u64 { return ERROR_OUTOFMEMORY }
+        let _ = guest_wr_u32(raw, 0u32)
+        let _ = guest_wr_u32(raw + 4u64, DSROLE_SERVER_UNKNOWN)
+        let _ = guest_wr_u64(buffer_out, raw)
+        ERROR_SUCCESS
+    } else {
+        let raw = mem_alloc(mut st, 4u64, true)
+        if raw == 0u64 { return ERROR_OUTOFMEMORY }
+        let _ = guest_wr_u32(raw, DSROLE_OPERATION_IDLE)
+        let _ = guest_wr_u64(buffer_out, raw)
+        ERROR_SUCCESS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dsquery.dll
+// ---------------------------------------------------------------------------
+
+priv const OPEN_QUERY_WINDOW_PARAMS_SIZE: u32 = 64u32
+
+priv fn cq_open_query_window(params_va: u64, data_obj_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(data_obj_out)
+    if params_va == 0u64 { return E_INVALIDARG }
+    let cb = guest_rd_u32(params_va) ?? 0u32
+    if cb < OPEN_QUERY_WINDOW_PARAMS_SIZE { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+priv fn create_common_query(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(va) = spawn_com_obj(mut st, .CommonQuery, 0u32, [IFACE_COMMONQUERY]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+priv fn dsquery_dll_get_class_object(
+    mut st: AdClusState,
+    clsid_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
+    if c != clsid_common_query() { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(fac) = spawn_com_obj(mut st, .CfDsQuery, 0u32, [IFACE_CF]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, fac, riid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// dsuiext.dll
+// ---------------------------------------------------------------------------
+
+priv fn friendly_class_name_for(class_name: str) -> str {
+    match str_to_ascii_lower(class_name) {
+        "user" => "User"
+        "group" => "Group"
+        "computer" => "Computer"
+        "organizationalunit" => "Organizational Unit"
+        "domaindns" | "domain" => "Domain"
+        "container" => "Container"
+        "contact" => "Contact"
+        "printqueue" => "Printer"
+        "volume" => "Shared Folder"
+        "builtindomain" => "Built-in Domain"
+        "site" => "Site"
+        "subnet" => "Subnet"
+        "trusteddomain" => "Trusted Domain"
+        _ => class_name.clone()
+    }
+}
+
+priv fn friendly_attr_name_for(attr: str) -> str {
+    match str_to_ascii_lower(attr) {
+        "cn" => "Common Name"
+        "samaccountname" => "Logon Name (pre-Windows 2000)"
+        "userprincipalname" => "User Logon Name"
+        "distinguishedname" => "Distinguished Name"
+        "displayname" => "Display Name"
+        "givenname" => "First Name"
+        "sn" => "Last Name"
+        "mail" => "E-mail Address"
+        "description" => "Description"
+        "member" => "Members"
+        "memberof" => "Member Of"
+        "objectclass" => "Object Class"
+        "objectguid" => "Object GUID"
+        "objectsid" => "Object SID"
+        _ => attr.clone()
+    }
+}
+
+priv fn is_container_class(class_name: str) -> bool {
+    match str_to_ascii_lower(class_name) {
+        "organizationalunit"
+        | "container"
+        | "domaindns"
+        | "domain"
+        | "builtindomain"
+        | "organization"
+        | "locality"
+        | "country"
+        | "configuration"
+        | "sitescontainer"
+        | "site" => true
+        _ => false
+    }
+}
+
+priv fn attribute_adstype_for(attr: str) -> u32 {
+    match str_to_ascii_lower(attr) {
+        "cn" | "name" | "samaccountname" | "userprincipalname" | "displayname" | "description"
+        | "mail" | "givenname" | "sn" | "objectclass" => ADSTYPE_CASE_IGNORE_STRING
+        "distinguishedname" | "member" | "memberof" | "manager" | "managedby" => ADSTYPE_DN_STRING
+        "objectsid" | "objectguid" | "usercertificate" => ADSTYPE_OCTET_STRING
+        "useraccountcontrol" | "primarygroupid" | "grouptype" | "samaccounttype"
+        | "badpwdcount" | "logoncount" => ADSTYPE_INTEGER
+        "accountexpires" | "pwdlastset" | "lastlogon" | "lastlogontimestamp" | "usncreated"
+        | "usnchanged" => ADSTYPE_LARGE_INTEGER
+        "whencreated" | "whenchanged" => ADSTYPE_UTC_TIME
+        "isdeleted" | "iscriticalsystemobject" => ADSTYPE_BOOLEAN
+        _ => ADSTYPE_INVALID
+    }
+}
+
+priv fn dispspec_data_idx(st: AdClusState, this_va: u64) -> Option<u64> {
+    let .Some(r) = lookup_obj(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .DisplaySpecifier { return .None }
+    let d = slot.data_id.to_u64()
+    if d < st.disp_specs.len() && st.disp_specs[d].live { .Some(d) } else { .None }
+}
+
+priv fn dispspec_set_server(
+    mut st: AdClusState,
+    this_va: u64,
+    server_va: u64,
+    user_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = dispspec_data_idx(st, this_va) else { return E_INVALIDARG }
+    st.disp_specs[d].server = read_wide_z_opt(server_va, DEFAULT_MAX_STR_LEN)
+    st.disp_specs[d].user = read_wide_z_opt(user_va, DEFAULT_MAX_STR_LEN)
+    st.disp_specs[d].flags = flags
+    S_OK
+}
+
+priv fn dispspec_set_language_id(mut st: AdClusState, this_va: u64, lang: u16) -> i32 {
+    let .Some(d) = dispspec_data_idx(st, this_va) else { return E_INVALIDARG }
+    st.disp_specs[d].lang_id = lang
+    S_OK
+}
+
+priv fn write_friendly_hr(buffer: u64, cap: u64, friendly: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let needed = win32_rt_base.utf16_code_unit_len(friendly) + 1u64
+    if cap < needed {
+        let _ = guest_wr_u16(buffer, 0u16)
+        return hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    write_wide_z_trunc(buffer, cap, friendly)
+    S_OK
+}
+
+priv fn dispspec_get_friendly_class_name(
+    object_va: u64,
+    buffer: u64,
+    size: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if object_va == 0u64 || buffer == 0u64 || size <= 0i32 { return E_INVALIDARG }
+    let cls = read_wide_z(object_va, DEFAULT_MAX_STR_LEN)
+    if cls.is_empty() { return E_INVALIDARG }
+    write_friendly_hr(buffer, size.cast_unsigned().to_u64(), friendly_class_name_for(cls))
+}
+
+priv fn dispspec_get_friendly_attribute_name(
+    name_va: u64,
+    buffer: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || buffer == 0u64 || size == 0u32 { return E_INVALIDARG }
+    let attr = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
+    if attr.is_empty() { return E_INVALIDARG }
+    write_friendly_hr(buffer, size.to_u64(), friendly_attr_name_for(attr))
+}
+
+priv fn dispspec_is_class_container(object_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cls) = read_wide_z_opt(object_va, DEFAULT_MAX_STR_LEN) else { return WIN32_FALSE }
+    if is_container_class(cls) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn dispspec_get_attribute_ads_type(name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(attr) = read_wide_z_opt(name_va, DEFAULT_MAX_STR_LEN) else { return ADSTYPE_INVALID }
+    attribute_adstype_for(attr)
+}
+
+priv fn create_display_specifier(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let id = st.disp_specs.len().to_u32()
+    st.disp_specs.push(DisplaySpecData { live: true, server: .None, user: .None, lang_id: 0x0409u16, flags: 0u32 })
+    let .Some(va) = spawn_com_obj(mut st, .DisplaySpecifier, id, [IFACE_DISPSPEC]) else {
+        st.disp_specs[id.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+priv fn dsuiext_dll_get_class_object(
+    mut st: AdClusState,
+    clsid_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
+    if c != clsid_ds_display_specifier() { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(fac) = spawn_com_obj(mut st, .CfDsUiExt, 0u32, [IFACE_CF]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, fac, riid_va, out_va)
+}
+
+priv fn dsuiext_get_friendly_class_name(
+    object_va: u64,
+    buffer: u64,
+    cch_buffer: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if object_va == 0u64 || buffer == 0u64 || cch_buffer == 0u32 { return E_POINTER }
+    let cls = read_wide_z(object_va, DEFAULT_MAX_STR_LEN)
+    write_friendly_hr(buffer, cch_buffer.to_u64(), friendly_class_name_for(cls))
+}
+
+// ---------------------------------------------------------------------------
+// objsel.dll
+// ---------------------------------------------------------------------------
+
+priv const DSOP_SCOPE_INIT_INFO_SIZE: u32 = 56u32
+priv const DSOP_INIT_INFO_SIZE: u32 = 48u32
+
+priv fn picker_data_idx(st: AdClusState, this_va: u64) -> Option<u64> {
+    let .Some(r) = lookup_obj(st, this_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .ObjectPicker { return .None }
+    let d = slot.data_id.to_u64()
+    if d < st.pickers.len() && st.pickers[d].live { .Some(d) } else { .None }
+}
+
+priv fn picker_initialize(
+    mut st: AdClusState,
+    this_va: u64,
+    init_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || init_va == 0u64 { return E_INVALIDARG }
+    let .Some(d) = picker_data_idx(st, this_va) else { return E_INVALIDARG }
+    let cb = guest_rd_u32(init_va) ?? 0u32
+    if cb != DSOP_INIT_INFO_SIZE { return E_INVALIDARG }
+    let target_ptr = guest_rd_u64(init_va + 8u64) ?? 0u64
+    let c_scopes = guest_rd_u32(init_va + 16u64) ?? 0u32
+    let a_scopes = guest_rd_u64(init_va + 24u64) ?? 0u64
+    let fl_options = guest_rd_u32(init_va + 32u64) ?? 0u32
+    let c_attrs = guest_rd_u32(init_va + 36u64) ?? 0u32
+    let a_attrs = guest_rd_u64(init_va + 40u64) ?? 0u64
+    if c_scopes == 0u32 || c_scopes > 1024u32 || a_scopes == 0u64 { return E_INVALIDARG }
+    if c_attrs > 1024u32 || (c_attrs > 0u32 && a_attrs == 0u64) { return E_INVALIDARG }
+
+    // Validate every scope struct before mutating caller memory (`scope.hr`).
+    for i in 0u64..c_scopes.to_u64() {
+        let sc_cb = guest_rd_u32(a_scopes + i * 56u64) ?? 0u32
+        if sc_cb != DSOP_SCOPE_INIT_INFO_SIZE { return E_INVALIDARG }
+    }
+    let scopes: Vec<StoredScope> = Vec.with_capacity(c_scopes.to_u64())
+    for i in 0u64..c_scopes.to_u64() {
+        let sp = a_scopes + i * 56u64
+        let fl_type = guest_rd_u32(sp + 4u64) ?? 0u32
+        let fl_scope = guest_rd_u32(sp + 8u64) ?? 0u32
+        let dc_ptr = guest_rd_u64(sp + 32u64) ?? 0u64
+        let ads_ptr = guest_rd_u64(sp + 40u64) ?? 0u64
+        let _ = guest_wr_i32(sp + 48u64, S_OK)
+        scopes.push(StoredScope {
+            fl_type
+            fl_scope
+            dc_name: read_wide_z_opt(dc_ptr, DEFAULT_MAX_STR_LEN)
+            ads_path: read_wide_z_opt(ads_ptr, DEFAULT_MAX_STR_LEN)
+        })
+    }
+    let attributes: Vec<str> = Vec.with_capacity(c_attrs.to_u64())
+    for i in 0u64..c_attrs.to_u64() {
+        let ap = guest_rd_u64(a_attrs + i * 8u64) ?? 0u64
+        if read_wide_z_opt(ap, DEFAULT_MAX_STR_LEN) is .Some(attr) {
+            attributes.push(move attr)
+        }
+    }
+    st.pickers[d].initialized = true
+    st.pickers[d].target_computer = read_wide_z_opt(target_ptr, DEFAULT_MAX_STR_LEN)
+    st.pickers[d].options = fl_options
+    st.pickers[d].scopes = move scopes
+    st.pickers[d].attributes = move attributes
+    S_OK
+}
+
+priv fn picker_invoke_dialog(
+    st: AdClusState,
+    this_va: u64,
+    ppdo_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppdo_out == 0u64 { return E_POINTER }
+    write_null_out(ppdo_out)
+    let .Some(d) = picker_data_idx(st, this_va) else { return E_INVALIDARG }
+    if !st.pickers[d].initialized { return E_UNEXPECTED }
+    S_FALSE
+}
+
+priv fn create_object_picker(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let id = st.pickers.len().to_u32()
+    st.pickers.push(ObjectPickerData {
+        live: true
+        initialized: false
+        target_computer: .None
+        options: 0u32
+        scopes: []
+        attributes: []
+    })
+    st.objsel_active_objects += 1u32
+    let .Some(va) = spawn_com_obj(mut st, .ObjectPicker, id, [IFACE_OBJPICKER]) else {
+        st.pickers[id.to_u64()].live = false
+        if st.objsel_active_objects > 0u32 { st.objsel_active_objects -= 1u32 }
+        return E_OUTOFMEMORY
+    }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+priv fn objsel_dll_can_unload_now(st: AdClusState) -> i32 {
+    if st.objsel_active_objects == 0u32 && st.objsel_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn objsel_dll_get_class_object(
+    mut st: AdClusState,
+    clsid_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
+    if c != clsid_ds_object_picker() { return CLASS_E_CLASSNOTAVAILABLE }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    st.objsel_active_objects += 1u32
+    let .Some(fac) = spawn_com_obj(mut st, .CfObjSel, 0u32, [IFACE_CF]) else {
+        if st.objsel_active_objects > 0u32 { st.objsel_active_objects -= 1u32 }
+        return E_OUTOFMEMORY
+    }
+    finalize_created(mut st, fac, riid_va, out_va)
+}

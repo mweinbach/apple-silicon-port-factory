@@ -1,0 +1,1029 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/adsldp.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/adsldp/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `adsldp.dll` implementation: LDAP error code mapping, RFC 4517 schema
+/// attribute parser, LDAP URL parser, `CLSID_ADSystemInfo`, multi-interface
+/// `CLSID_LDAPNamespace` (`IADs`, `IADsOpenDSObject`, `IDirectorySearch`,
+/// `IDirectoryObject`, `IADsObjectOptions`), and `CLSID_LDAP` (`IParseDisplayName`).
+namespace win32_t3_ad_clus
+
+// ADS_SEARCHPREF_ENUM / ADS_STATUSENUM / ADS_SCOPEENUM / ADS_OPTION_ENUM
+priv const ADS_SEARCHPREF_SIZE_LIMIT: u32 = 2u32
+priv const ADS_SEARCHPREF_ATTRIBTYPES_ONLY: u32 = 4u32
+priv const ADS_SEARCHPREF_SEARCH_SCOPE: u32 = 5u32
+priv const ADS_SEARCHPREF_PAGESIZE: u32 = 7u32
+priv const ADS_SEARCHPREF_CHASE_REFERRALS: u32 = 9u32
+priv const ADS_SEARCHPREF_CACHE_RESULTS: u32 = 11u32
+priv const ADS_SEARCHPREF_TOMBSTONE: u32 = 13u32
+priv const ADS_SEARCHPREF_SECURITY_MASK: u32 = 16u32
+
+priv const ADS_STATUS_S_OK: u32 = 0u32
+priv const ADS_STATUS_INVALID_SEARCHPREF: u32 = 1u32
+priv const ADS_STATUS_INVALID_SEARCHPREFVALUE: u32 = 2u32
+
+priv const ADS_SCOPE_BASE: u32 = 0u32
+priv const ADS_SCOPE_ONELEVEL: u32 = 1u32
+priv const ADS_SCOPE_SUBTREE: u32 = 2u32
+
+priv const ADS_OPTION_SERVERNAME: i32 = 0i32
+priv const ADS_OPTION_REFERRALS: i32 = 1i32
+priv const ADS_OPTION_ACCUMULATIVE_MODIFICATION: i32 = 8i32
+priv const ADS_CHASE_REFERRALS_ALWAYS: i32 = 0x60i32
+
+/// Map an RFC 4511 / WinLDAP status code to its Win32 `ERROR_DS_*` code.
+pub fn map_ldap_error(err: u32) -> u32 {
+    match err {
+        0x00u32 => ERROR_SUCCESS
+        0x01u32 => 8224u32
+        0x02u32 => 8225u32
+        0x03u32 => 8226u32
+        0x04u32 => 8227u32
+        0x05u32 => 8229u32
+        0x06u32 => 8230u32
+        0x07u32 => 8231u32
+        0x08u32 => 8232u32
+        0x09u32 | 0x0Au32 => 8235u32
+        0x0Bu32 => 8228u32
+        0x0Cu32 => 8236u32
+        0x0Du32 => 8237u32
+        0x10u32 => 8202u32
+        0x11u32 => 8204u32
+        0x12u32 => 8238u32
+        0x13u32 => 8239u32
+        0x14u32 => 8205u32
+        0x15u32 => 8203u32
+        0x20u32 => 8240u32
+        0x21u32 => 8241u32
+        0x22u32 => 8242u32
+        0x23u32 => 8243u32
+        0x24u32 => 8244u32
+        0x30u32 => 8233u32
+        0x31u32 => ERROR_LOGON_FAILURE
+        0x32u32 => 8344u32
+        0x33u32 => 8206u32
+        0x34u32 => 8207u32
+        0x35u32 => 8245u32
+        0x36u32 => 8246u32
+        0x3Cu32 => 8261u32
+        0x3Du32 => 8262u32
+        0x40u32 => 8247u32
+        0x41u32 => 8212u32
+        0x42u32 => 8213u32
+        0x43u32 => 8214u32
+        0x44u32 => ERROR_ALREADY_EXISTS
+        0x45u32 => 8215u32
+        0x46u32 => 8248u32
+        0x47u32 => 8249u32
+        0x51u32 => 8250u32
+        0x52u32 => 8251u32
+        0x53u32 => 8252u32
+        0x54u32 => 8253u32
+        0x55u32 => ERROR_TIMEOUT
+        0x56u32 => 8234u32
+        0x57u32 => 8254u32
+        0x58u32 => ERROR_CANCELLED
+        0x59u32 => 8255u32
+        0x5Au32 => ERROR_NOT_ENOUGH_MEMORY
+        0x5Bu32 => ERROR_CONNECTION_UNAVAIL
+        0x5Cu32 => 8256u32
+        0x5Du32 => 8258u32
+        0x5Eu32 => 8257u32
+        0x5Fu32 => ERROR_MORE_DATA
+        0x60u32 => 8259u32
+        0x61u32 => 8260u32
+        other => other
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4517 schema parser & syntax OID mapper
+// ---------------------------------------------------------------------------
+
+priv fn find_ws_byte(s: str) -> u64 {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return i }
+    }
+    raw.len()
+}
+
+priv fn next_word_or_quoted(mut rest: str) -> Option<str> {
+    let s = str_trim_start_ws(rest)
+    if s.is_empty() {
+        rest = ""
+        return .None
+    }
+    if s.starts_with("'") {
+        let after: str = s[1u64..s.len()].clone()
+        let .Some((val, tail)) = str_split_once_byte(after, '\'') else { return .None }
+        rest = move tail
+        .Some(move val)
+    } else {
+        let end = find_ws_byte(s)
+        let val: str = s[0u64..end].clone()
+        rest = s[end..s.len()].clone()
+        .Some(move val)
+    }
+}
+
+/// Parse an RFC 4517 `AttributeTypeDescription` (`( oid NAME ... SYNTAX ... )`).
+pub fn parse_attribute_type(input: str) -> Option<AttributeTypeDef> {
+    let s = input.trim()
+    if !s.starts_with("(") || !s.ends_with(")") || s.len() < 2u64 { return .None }
+    let inner = s[1u64..(s.len() - 1u64)].trim()
+    let rest = inner.clone()
+    let .Some(oid) = next_word_or_quoted(mut rest) else { return .None }
+    let names: Vec<str> = []
+    let syntax: Option<str> = .None
+    let single_value = false
+
+    while !rest.is_empty() {
+        rest = str_trim_start_ws(rest)
+        if rest.is_empty() { break }
+        let kw_end = find_ws_byte(rest)
+        let kw: str = rest[0u64..kw_end].clone()
+        rest = str_trim_start_ws(rest[kw_end..rest.len()].clone())
+        if str_eq_ci(kw, "NAME") {
+            if rest.starts_with("(") {
+                let after: str = rest[1u64..rest.len()].clone()
+                let .Some((inside, tail)) = str_split_once_byte(after, ')') else { return .None }
+                let list = inside.trim()
+                while !list.is_empty() {
+                    let .Some(n) = next_word_or_quoted(mut list) else { break }
+                    names.push(move n)
+                    list = str_trim_start_ws(list)
+                }
+                rest = move tail
+            } else if next_word_or_quoted(mut rest) is .Some(n) {
+                names.push(move n)
+            }
+        } else if str_eq_ci(kw, "SYNTAX") {
+            syntax = next_word_or_quoted(mut rest)
+        } else if str_eq_ci(kw, "SINGLE-VALUE") {
+            single_value = true
+        } else if str_eq_ci(kw, "NO-USER-MODIFICATION")
+            || str_eq_ci(kw, "OBSOLETE")
+            || str_eq_ci(kw, "COLLECTIVE")
+        {
+            // Flag keyword with no argument.
+        } else {
+            let _ = next_word_or_quoted(mut rest)
+        }
+    }
+    .Some(AttributeTypeDef { oid: move oid, names: move names, syntax: move syntax, single_value })
+}
+
+/// Map an RFC 4517 LDAP syntax OID (with optional `{len}` suffix) to `ADSTYPE_*`.
+pub fn syntax_oid_to_adstype(oid: str) -> u32 {
+    let base: str = match str_split_once_byte(oid, '{') {
+        .Some((b, _)) => move b
+        .None => oid.clone()
+    }
+    match base {
+        "1.3.6.1.4.1.1466.115.121.1.7" => ADSTYPE_BOOLEAN
+        "1.3.6.1.4.1.1466.115.121.1.12" => ADSTYPE_DN_STRING
+        "1.3.6.1.4.1.1466.115.121.1.15"
+        | "1.3.6.1.4.1.1466.115.121.1.26"
+        | "1.3.6.1.4.1.1466.115.121.1.38" => ADSTYPE_CASE_IGNORE_STRING
+        "1.3.6.1.4.1.1466.115.121.1.24" => ADSTYPE_UTC_TIME
+        "1.3.6.1.4.1.1466.115.121.1.27" => ADSTYPE_INTEGER
+        "1.3.6.1.4.1.1466.115.121.1.40" => ADSTYPE_OCTET_STRING
+        "1.2.840.113556.1.4.903" => ADSTYPE_DN_WITH_BINARY
+        "1.2.840.113556.1.4.906" => ADSTYPE_LARGE_INTEGER
+        "1.2.840.113556.1.4.907" => ADSTYPE_NT_SECURITY_DESCRIPTOR
+        _ => ADSTYPE_CASE_IGNORE_STRING
+    }
+}
+
+priv fn get_schema_type(name: str, defs: [AttributeTypeDef]) -> u32 {
+    for i in 0u64..defs.len() {
+        let def_names = defs[i].names.view_of()
+        for j in 0u64..def_names.len() {
+            if str_eq_ci(def_names[j], name) {
+                return match defs[i].syntax {
+                    .Some(syn) => syntax_oid_to_adstype(syn)
+                    .None => ADSTYPE_CASE_IGNORE_STRING
+                }
+            }
+        }
+    }
+    ADSTYPE_CASE_IGNORE_STRING
+}
+
+// ---------------------------------------------------------------------------
+// LDAP URL parser (`LDAP:[//host[:port][/object]]`)
+// ---------------------------------------------------------------------------
+
+pub struct ParsedLdapPath {
+    pub host: Option<str>
+    pub port: u32
+    pub object: Option<str>
+}
+
+pub fn parse_ldap_path(path: str) -> Result<ParsedLdapPath, i32> {
+    if path.len() < 5u64 || !str_starts_with_ci(path, "LDAP:") {
+        return .Err(E_ADS_BAD_PATHNAME)
+    }
+    let rest: str = path[5u64..path.len()].clone()
+    if rest.is_empty() {
+        return .Ok(ParsedLdapPath { host: .None, port: 0u32, object: .None })
+    }
+    if !rest.starts_with("//") { return .Err(E_ADS_BAD_PATHNAME) }
+    let after: str = rest[2u64..rest.len()].clone()
+    if after.is_empty() { return .Err(E_ADS_BAD_PATHNAME) }
+    let (host_port, obj_opt): (str, Option<str>) = match str_split_once_byte(after, '/') {
+        .None => (move after, .None)
+        .Some((hp, obj)) => {
+            if obj.is_empty() { return .Err(E_ADS_BAD_PATHNAME) }
+            (move hp, .Some(move obj))
+        }
+    }
+    if host_port.is_empty() { return .Err(E_ADS_BAD_PATHNAME) }
+    let (host, port): (str, u32) = match str_split_once_byte(host_port, ':') {
+        .None => (move host_port, 0u32)
+        .Some((h, p_str)) => {
+            if h.is_empty() || p_str.is_empty() { return .Err(E_ADS_BAD_PATHNAME) }
+            let .Some(p) = parse_u32_digits(p_str) else { return .Err(E_ADS_BAD_PATHNAME) }
+            (move h, p)
+        }
+    }
+    .Ok(ParsedLdapPath { host: .Some(move host), port, object: move obj_opt })
+}
+
+// ---------------------------------------------------------------------------
+// CLSID_ADSystemInfo -> IADsADSystemInfo
+// ---------------------------------------------------------------------------
+
+priv fn sysinfo_bstr_err(retval: u64, win32_code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if retval == 0u64 { return E_INVALIDARG }
+    write_null_out(retval)
+    hresult_from_win32(win32_code)
+}
+
+priv fn sysinfo_get_is_native_mode(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if retval == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u16(retval, 0u16)
+    hresult_from_win32(ERROR_CANT_ACCESS_DOMAIN_INFO)
+}
+
+priv fn sysinfo_get_trees(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if retval == 0u64 { return E_INVALIDARG }
+    variant_init(retval)
+    hresult_from_win32(ERROR_CANT_ACCESS_DOMAIN_INFO)
+}
+
+priv fn create_ad_sysinfo(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(va) = spawn_com_obj(mut st, .AdSysInfo, 0u32, [IFACE_ADSYSINFO]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// CLSID_LDAPNamespace -> multi-interface COM object
+// ---------------------------------------------------------------------------
+
+priv fn ldapns_data_idx(st: AdClusState, iface_va: u64) -> Option<u64> {
+    let .Some(r) = lookup_obj(st, iface_va) else { return .None }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if slot.kind != .LdapNamespace { return .None }
+    let d = slot.data_id.to_u64()
+    if d < st.ldap_nss.len() && st.ldap_nss[d].live { .Some(d) } else { .None }
+}
+
+priv fn write_bstr_out(mut st: AdClusState, s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let b = bstr_from_str(mut st, s)
+    let _ = guest_wr_u64(out_va, b)
+    if b == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn ldapns_get_name(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let name: str = match st.ldap_nss[d].object {
+        .Some(obj) => match str_split_once_byte(obj, ',') { .Some((l, _)) => move l, .None => obj.clone() }
+        .None => "LDAP:"
+    }
+    write_bstr_out(mut st, name, retval)
+}
+
+priv fn ldapns_get_class(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let cls: str = match st.ldap_nss[d].schema_class {
+        .Some(c) => c.clone()
+        .None => if st.ldap_nss[d].object.is_none() { "Namespace" } else { "Top" }
+    }
+    write_bstr_out(mut st, cls, retval)
+}
+
+priv fn ldapns_get_guid(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(retval)
+    E_NOTIMPL
+}
+
+priv fn ldapns_get_adspath(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let port = st.ldap_nss[d].port
+    let has_h = st.ldap_nss[d].host.is_some()
+    let hp: str = match st.ldap_nss[d].host {
+        .Some(h) => {
+            if port != 0u32 && port != 389u32 {
+                let ps = u32_to_str(port)
+                "$h:$ps"
+            } else {
+                h.clone()
+            }
+        }
+        .None => ""
+    }
+    let has_o = st.ldap_nss[d].object.is_some()
+    let obj: str = match st.ldap_nss[d].object { .Some(o) => o.clone(), .None => "" }
+    let path = if !has_h && !has_o {
+        "LDAP:"
+    } else if has_h && !has_o {
+        "LDAP://$hp"
+    } else if !has_h && has_o {
+        "LDAP://$obj"
+    } else {
+        "LDAP://$hp/$obj"
+    }
+    write_bstr_out(mut st, path, retval)
+}
+
+priv fn ldapns_get_parent(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let has_h = st.ldap_nss[d].host.is_some()
+    let h: str = match st.ldap_nss[d].host { .Some(v) => v.clone(), .None => "" }
+    let parent: str = match st.ldap_nss[d].object {
+        .None => "ADs:"
+        .Some(o) => match str_split_once_byte(o, ',') {
+            .Some((_, p)) => if has_h { "LDAP://$h/$p" } else { "LDAP://$p" }
+            .None => if has_h { "LDAP://$h" } else { "LDAP:" }
+        }
+    }
+    write_bstr_out(mut st, parent, retval)
+}
+
+priv fn ldapns_get_schema(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
+    let .Some(sc) = st.ldap_nss[d].schema_class else { return E_ADS_PROPERTY_NOT_SUPPORTED }
+    let full = "LDAP://schema/$sc"
+    write_bstr_out(mut st, full, retval)
+}
+
+priv fn ldapns_get_info(st: AdClusState, this_va: u64) -> i32 {
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
+    if st.ldap_nss[d].ld == 0u64 { E_NOTIMPL } else { S_OK }
+}
+
+priv fn attr_to_variant(
+    mut st: AdClusState,
+    ads_type: u32,
+    values: Vec<str>,
+    force_array: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    variant_init(out_va)
+    if values.is_empty() {
+        variant_write(out_va, VAR_BSTR, 0u64, 0u64)
+        return S_OK
+    }
+    if !force_array && values.len() == 1u64 {
+        let v = values[0u64].clone()
+        if ads_type == ADSTYPE_BOOLEAN {
+            variant_write(out_va, VAR_BOOL, if str_eq_ci(v, "TRUE") { 0xFFFFu64 } else { 0u64 }, 0u64)
+        } else if ads_type == ADSTYPE_INTEGER {
+            let n = parse_i32_ascii(v) ?? 0i32
+            variant_write(out_va, VAR_I4, n.cast_unsigned().to_u64(), 0u64)
+        } else if ads_type == ADSTYPE_LARGE_INTEGER {
+            let n = parse_i64_ascii(v) ?? 0i64
+            variant_write(out_va, VAR_I8, n.cast_unsigned(), 0u64)
+        } else if ads_type == ADSTYPE_OCTET_STRING || ads_type == ADSTYPE_NT_SECURITY_DESCRIPTOR {
+            let raw: [u8] = v
+            let psa = sa_create_vector(mut st, VAR_UI1, 0i32, raw.len().to_u32())
+            if psa == 0u64 { return E_OUTOFMEMORY }
+            if raw.len() > 0u64 {
+                let acc = sa_access_data(st, psa)
+                if acc.0 != S_OK {
+                    let _ = sa_destroy(mut st, psa)
+                    return acc.0
+                }
+                if acc.1 != 0u64 { let _ = guest_write_bytes(acc.1, raw) }
+                let _ = sa_unaccess_data(st, psa)
+            }
+            variant_write(out_va, VAR_ARRAY | VAR_UI1, psa, 0u64)
+        } else {
+            let b = bstr_from_str(mut st, v)
+            if b == 0u64 { return E_OUTOFMEMORY }
+            variant_write(out_va, VAR_BSTR, b, 0u64)
+        }
+        return S_OK
+    }
+    let psa = sa_create_vector(mut st, VAR_VARIANT, 0i32, values.len().to_u32())
+    if psa == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..values.len() {
+        let b = bstr_from_str(mut st, values[i])
+        let hr = sa_put_variant(mut st, psa, low_u32(i).cast_signed(), VAR_BSTR, b, 0u64)
+        bstr_free(mut st, b)
+        if hr != S_OK {
+            let _ = sa_destroy(mut st, psa)
+            return hr
+        }
+    }
+    variant_write(out_va, VAR_ARRAY | VAR_VARIANT, psa, 0u64)
+    S_OK
+}
+
+priv fn ldapns_get(
+    mut st: AdClusState,
+    this_va: u64,
+    name_va: u64,
+    prop_va: u64,
+    force_array: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if this_va == 0u64 || name_va == 0u64 || prop_va == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_ADS_BAD_PARAMETER }
+    let key = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
+    let found = false
+    let ads_type: u32 = 0u32
+    let vals: Vec<str> = []
+    for i in 0u64..st.ldap_nss[d].attrs.len() {
+        if str_eq_ci(st.ldap_nss[d].attrs[i].name, key) {
+            found = true
+            ads_type = st.ldap_nss[d].attrs[i].ads_type
+            for j in 0u64..st.ldap_nss[d].attrs[i].values.len() {
+                vals.push(st.ldap_nss[d].attrs[i].values[j].clone())
+            }
+            break
+        }
+    }
+    if !found { return E_ADS_PROPERTY_NOT_FOUND }
+    attr_to_variant(mut st, ads_type, vals, force_array, prop_va)
+}
+
+priv fn ldapns_get_info_ex(st: AdClusState, this_va: u64, prop_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || prop_va == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(d) = ldapns_data_idx(st, this_va) else { return E_ADS_BAD_PARAMETER }
+    if st.ldap_nss[d].ld == 0u64 { return E_NOTIMPL }
+    let vt = guest_rd_u16(prop_va) ?? 0u16
+    if vt != (VAR_ARRAY | VAR_VARIANT) { return E_ADS_BAD_PARAMETER }
+    S_OK
+}
+
+priv fn bind_ldap_host(
+    host: Option<str>,
+    port: u32,
+    user: Option<str>,
+    password: Option<str>,
+) -> Result<u64, i32> needs { AdClusHost } {
+    let .Some(h) = host else { return .Err(hresult_from_win32(8250u32)) }
+    let eff_port = if port == 0u32 { 389u32 } else { port }
+    let ld = AdClusHost.ldap_init_a(h, eff_port)
+    if ld == 0u64 { return .Err(hresult_from_win32(8250u32)) }
+    let _ = AdClusHost.ldap_set_option_i32(ld, LDAP_OPT_PROTOCOL_VERSION, 3i32)
+    let err = AdClusHost.ldap_simple_bind_s_a(ld, user, password)
+    if err != 0u32 {
+        let _ = AdClusHost.ldap_unbind_s(ld)
+        return .Err(hresult_from_win32(map_ldap_error(err)))
+    }
+    .Ok(ld)
+}
+
+priv fn openobj_open_ds_object(
+    mut st: AdClusState,
+    path: u64,
+    user: u64,
+    password: u64,
+    flags: i32,
+    obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    open_ldap_object_guid(mut st, path, user, password, flags, iid_idispatch(), obj)
+}
+
+priv fn open_ldap_object_guid(
+    mut st: AdClusState,
+    path: u64,
+    user: u64,
+    password: u64,
+    _flags: i32,
+    iid: port_bytes.Guid,
+    obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if path == 0u64 || obj == 0u64 { return E_INVALIDARG }
+    write_null_out(obj)
+    let path_str = read_wide_z(path, DEFAULT_MAX_STR_LEN)
+    let parsed = match parse_ldap_path(path_str) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let host = parsed.host
+    let port = parsed.port
+    let object = parsed.object
+    let ld: u64 = 0u64
+
+    if host.is_some() {
+        let is_root = match host { .Some(h) => str_eq_ci(h, "rootDSE"), .None => false }
+        if is_root {
+            if object.is_some() { return E_ADS_BAD_PATHNAME }
+            object = std.mem.replace(mut host, .None)
+        }
+        let user_opt = read_wide_z_opt(user, DEFAULT_MAX_STR_LEN)
+        let pass_opt = read_wide_z_opt(password, DEFAULT_MAX_STR_LEN)
+        let host_copy: Option<str> = match host { .Some(h) => .Some(h.clone()), .None => .None }
+        match bind_ldap_host(host_copy, port, user_opt, pass_opt) {
+            .Ok(conn) => ld = conn
+            .Err(hr) => {
+                if host.is_some() && hr == hresult_from_win32(8250u32) && object.is_some() {
+                    host = .None
+                    object = if path_str.len() >= 7u64 {
+                        .Some(path_str[7u64..path_str.len()].clone())
+                    } else { .None }
+                } else {
+                    return hr
+                }
+            }
+        }
+    }
+    let .Some(ns) = new_ldap_namespace_obj(mut st, ld, move host, move object, port) else {
+        if ld != 0u64 { let _ = AdClusHost.ldap_unbind_s(ld) }
+        return E_OUTOFMEMORY
+    }
+    finalize_created_guid(mut st, ns, iid, obj)
+}
+
+// ---------------------------------------------------------------------------
+// IDirectorySearch & IADsObjectOptions
+// ---------------------------------------------------------------------------
+
+priv fn search_set_pref(
+    mut st: AdClusState,
+    iface_va: u64,
+    prefs_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count > 0u32 && prefs_va == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    for i in 0u64..count.to_u64() {
+        let base = prefs_va + i * 40u64
+        let pref = guest_rd_u32(base) ?? 0u32
+        let vtype = guest_rd_u32(base + 8u64) ?? 0u32
+        let d1 = guest_rd_u64(base + 16u64) ?? 0u64
+        let d1_u32 = low_u32(d1)
+        let d1_i32 = d1_u32.cast_signed()
+        let status: u32 = match pref {
+            ADS_SEARCHPREF_SEARCH_SCOPE => {
+                if vtype == ADSTYPE_INTEGER && (d1_u32 == ADS_SCOPE_BASE || d1_u32 == ADS_SCOPE_ONELEVEL || d1_u32 == ADS_SCOPE_SUBTREE) {
+                    st.ldap_nss[d].search.scope = d1_u32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_PAGESIZE => {
+                if vtype == ADSTYPE_INTEGER {
+                    st.ldap_nss[d].search.pagesize = d1_i32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_SIZE_LIMIT => {
+                if vtype == ADSTYPE_INTEGER {
+                    st.ldap_nss[d].search.size_limit = d1_i32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_CACHE_RESULTS => {
+                if vtype == ADSTYPE_BOOLEAN {
+                    st.ldap_nss[d].search.cache_results = d1_u32 != 0u32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_ATTRIBTYPES_ONLY => {
+                if vtype == ADSTYPE_BOOLEAN {
+                    st.ldap_nss[d].search.attribtypes_only = d1_u32 != 0u32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_TOMBSTONE => {
+                if vtype == ADSTYPE_BOOLEAN {
+                    st.ldap_nss[d].search.tombstone = d1_u32 != 0u32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_CHASE_REFERRALS => {
+                if vtype == ADSTYPE_INTEGER && (d1_i32 & (ADS_CHASE_REFERRALS_ALWAYS ^ -1i32)) == 0i32 {
+                    st.ldap_nss[d].search.referrals = d1_i32
+                    ADS_STATUS_S_OK
+                } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            ADS_SEARCHPREF_SECURITY_MASK => {
+                if vtype == ADSTYPE_INTEGER { ADS_STATUS_S_OK } else { ADS_STATUS_INVALID_SEARCHPREFVALUE }
+            }
+            _ => ADS_STATUS_INVALID_SEARCHPREF
+        }
+        let _ = guest_wr_u32(base + 32u64, status)
+    }
+    S_OK
+}
+
+priv fn search_execute(
+    mut st: AdClusState,
+    iface_va: u64,
+    filter_va: u64,
+    names_va: u64,
+    count: u32,
+    res_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if res_out == 0u64 { return E_ADS_BAD_PARAMETER }
+    write_null_out(res_out)
+    if count != 0xFFFF_FFFFu32 && count > 0u32 && names_va == 0u64 {
+        return E_ADS_BAD_PARAMETER
+    }
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    let ld = st.ldap_nss[d].ld
+    if ld == 0u64 { return hresult_from_win32(8250u32) }
+    let base_dn: Option<str> = match st.ldap_nss[d].object {
+        .Some(o) => if str_eq_ci(o, "rootDSE") { .None } else { .Some(o.clone()) }
+        .None => .None
+    }
+    let scope = st.ldap_nss[d].search.scope
+    let attrsonly = st.ldap_nss[d].search.attribtypes_only
+    let filter = read_wide_z_opt(filter_va, DEFAULT_MAX_STR_LEN) ?? "(objectClass=*)"
+    let attrs: Vec<str> = []
+    if count != 0xFFFF_FFFFu32 && count > 0u32 {
+        for i in 0u64..count.to_u64() {
+            let p_name = guest_rd_u64(names_va + i * 8u64) ?? 0u64
+            attrs.push(read_wide_z(p_name, DEFAULT_MAX_STR_LEN))
+        }
+    }
+    let sr = AdClusHost.ldap_search_s_a(ld, base_dn, scope, filter, attrs, attrsonly)
+    if sr.0 != 0u32 {
+        if sr.1 != 0u64 { let _ = AdClusHost.ldap_msgfree(sr.1) }
+        return hresult_from_win32(map_ldap_error(sr.0))
+    }
+    let h = st.next_search_handle
+    st.next_search_handle += 1u64
+    st.search_ctxs.insert(h, SearchCtx { res: sr.1, entry: 0u64, ber: 0u64, add_adspath: false, started: false })
+    let _ = guest_wr_u64(res_out, h)
+    S_OK
+}
+
+priv fn search_get_first_row(
+    mut st: AdClusState,
+    iface_va: u64,
+    handle: u64,
+) -> i32 needs { AdClusHost } {
+    if handle == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(ctx) = st.search_ctxs.get_cloned(handle) else { return E_ADS_BAD_PARAMETER }
+    let mut_ctx = ctx
+    mut_ctx.started = false
+    mut_ctx.entry = 0u64
+    st.search_ctxs.insert(handle, mut_ctx)
+    search_get_next_row(mut st, iface_va, handle)
+}
+
+priv fn search_get_next_row(
+    mut st: AdClusState,
+    iface_va: u64,
+    handle: u64,
+) -> i32 needs { AdClusHost } {
+    if handle == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    let .Some(ctx) = st.search_ctxs.get_cloned(handle) else { return E_ADS_BAD_PARAMETER }
+    let ld = st.ldap_nss[d].ld
+    if !ctx.started {
+        ctx.started = true
+        ctx.entry = AdClusHost.ldap_first_entry(ld, ctx.res)
+    } else if ctx.entry != 0u64 {
+        ctx.entry = AdClusHost.ldap_next_entry(ld, ctx.entry)
+    }
+    if ctx.ber != 0u64 {
+        AdClusHost.ber_free(ctx.ber, 0i32)
+        ctx.ber = 0u64
+    }
+    let has_entry = ctx.entry != 0u64
+    st.search_ctxs.insert(handle, ctx)
+    if has_entry { S_OK } else { S_ADS_NOMORE_ROWS }
+}
+
+priv fn search_get_next_col_name(
+    mut st: AdClusState,
+    iface_va: u64,
+    handle: u64,
+    name_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if handle == 0u64 || name_out == 0u64 { return E_ADS_BAD_PARAMETER }
+    write_null_out(name_out)
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    let .Some(ctx) = st.search_ctxs.get_cloned(handle) else { return E_ADS_BAD_PARAMETER }
+    if ctx.entry == 0u64 { return E_ADS_BAD_PARAMETER }
+    let ld = st.ldap_nss[d].ld
+    let attr_opt: Option<str> = if ctx.ber == 0u64 {
+        ctx.add_adspath = true
+        let first = AdClusHost.ldap_first_attribute_a(ld, ctx.entry)
+        ctx.ber = first.1
+        first.0
+    } else {
+        AdClusHost.ldap_next_attribute_a(ld, ctx.entry, ctx.ber)
+    }
+    if move attr_opt is .Some(attr) {
+        st.search_ctxs.insert(handle, ctx)
+        let alloc = alloc_ads_from_str(mut st, attr)
+        let _ = guest_wr_u64(name_out, alloc)
+        return if alloc == 0u64 { E_OUTOFMEMORY } else { S_OK }
+    }
+    if ctx.add_adspath {
+        ctx.add_adspath = false
+        st.search_ctxs.insert(handle, ctx)
+        let alloc = alloc_ads_from_str(mut st, "ADsPath")
+        let _ = guest_wr_u64(name_out, alloc)
+        return if alloc == 0u64 { E_OUTOFMEMORY } else { S_OK }
+    }
+    st.search_ctxs.insert(handle, ctx)
+    S_ADS_NOMORE_COLUMNS
+}
+
+priv fn search_get_column(
+    mut st: AdClusState,
+    iface_va: u64,
+    handle: u64,
+    name_va: u64,
+    col_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if handle == 0u64 || name_va == 0u64 || col_out == 0u64 { return E_ADS_BAD_PARAMETER }
+    let _ = guest_zero(col_out, 40u64)
+    let .Some(ctx) = st.search_ctxs.get_cloned(handle) else { return E_ADS_BAD_PARAMETER }
+    if ctx.entry == 0u64 { return E_ADS_BAD_PARAMETER }
+    let col_name = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    let ld = st.ldap_nss[d].ld
+    let has_h = st.ldap_nss[d].host.is_some()
+    let h_str: str = match st.ldap_nss[d].host { .Some(v) => v.clone(), .None => "" }
+    let ads_type = get_schema_type(col_name, st.ldap_nss[d].schema_defs.view_of())
+
+    if str_eq_ci(col_name, "ADsPath") {
+        let dn = AdClusHost.ldap_get_dn_a(ld, ctx.entry) ?? ""
+        let adspath = if has_h { "LDAP://$h_str/$dn" } else { "LDAP://$dn" }
+        let val_ptr = alloc_ads_from_str(mut st, adspath)
+        let arr = mem_alloc(mut st, 24u64, true)
+        if val_ptr == 0u64 || arr == 0u64 {
+            let _ = free_ads_mem(mut st, val_ptr)
+            mem_free(mut st, arr)
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u32(arr, ADSTYPE_CASE_IGNORE_STRING)
+        let _ = guest_wr_u64(arr + 8u64, val_ptr)
+        let nm_ptr = alloc_ads_from_str(mut st, col_name)
+        let _ = guest_wr_u64(col_out, nm_ptr)
+        let _ = guest_wr_u32(col_out + 8u64, ADSTYPE_CASE_IGNORE_STRING)
+        let _ = guest_wr_u64(col_out + 16u64, arr)
+        let _ = guest_wr_u32(col_out + 24u64, 1u32)
+        return S_OK
+    }
+
+    let bvals = AdClusHost.ldap_get_values_len_a(ld, ctx.entry, col_name)
+    if bvals == 0u64 { return E_ADS_COLUMN_NOT_SET }
+    let count: u64 = 0u64
+    while (guest_rd_u64(bvals + count * 8u64) ?? 0u64) != 0u64 {
+        count += 1u64
+        if count >= 65536u64 { break }
+    }
+    if count == 0u64 {
+        let _ = AdClusHost.ldap_value_free_len(bvals)
+        return E_ADS_COLUMN_NOT_SET
+    }
+    let arr = mem_alloc(mut st, count * 24u64, true)
+    if arr == 0u64 {
+        let _ = AdClusHost.ldap_value_free_len(bvals)
+        return E_OUTOFMEMORY
+    }
+    for i in 0u64..count {
+        let bv_ptr = guest_rd_u64(bvals + i * 8u64) ?? 0u64
+        let bv_len = (guest_rd_u32(bv_ptr) ?? 0u32).to_u64()
+        let bv_val = guest_rd_u64(bv_ptr + 8u64) ?? 0u64
+        let raw: Vec<u8> = if bv_val == 0u64 || bv_len == 0u64 {
+            []
+        } else {
+            guest_read_vec(bv_val, bv_len) ?? []
+        }
+        let s = std.text.from_utf8_lossy(raw.view_of())
+        let dst = arr + i * 24u64
+        if ads_type == ADSTYPE_BOOLEAN {
+            let _ = guest_wr_u32(dst, ads_type)
+            let _ = guest_wr_u64(dst + 8u64, if str_eq_ci(s, "TRUE") { 1u64 } else { 0u64 })
+        } else if ads_type == ADSTYPE_INTEGER {
+            let n = parse_i32_ascii(s) ?? 0i32
+            let _ = guest_wr_u32(dst, ads_type)
+            let _ = guest_wr_u64(dst + 8u64, n.cast_unsigned().to_u64())
+        } else if ads_type == ADSTYPE_LARGE_INTEGER {
+            let n = parse_i64_ascii(s) ?? 0i64
+            let _ = guest_wr_u32(dst, ads_type)
+            let _ = guest_wr_u64(dst + 8u64, n.cast_unsigned())
+        } else if ads_type == ADSTYPE_OCTET_STRING || ads_type == ADSTYPE_NT_SECURITY_DESCRIPTOR {
+            let buf = if raw.is_empty() {
+                0u64
+            } else {
+                let p = mem_alloc(mut st, raw.len(), false)
+                if p != 0u64 { let _ = guest_write_bytes(p, raw.view_of()) }
+                p
+            }
+            let _ = guest_wr_u32(dst, ads_type)
+            let _ = guest_wr_u64(dst + 8u64, raw.len())
+            let _ = guest_wr_u64(dst + 16u64, buf)
+        } else {
+            let p = alloc_ads_from_str(mut st, s)
+            let _ = guest_wr_u32(dst, ADSTYPE_CASE_IGNORE_STRING)
+            let _ = guest_wr_u64(dst + 8u64, p)
+        }
+    }
+    let _ = AdClusHost.ldap_value_free_len(bvals)
+    let nm_ptr = alloc_ads_from_str(mut st, col_name)
+    let _ = guest_wr_u64(col_out, nm_ptr)
+    let _ = guest_wr_u32(col_out + 8u64, ads_type)
+    let _ = guest_wr_u64(col_out + 16u64, arr)
+    let _ = guest_wr_u32(col_out + 24u64, low_u32(count))
+    S_OK
+}
+
+priv fn search_free_column(mut st: AdClusState, col_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if col_va == 0u64 { return E_ADS_BAD_PARAMETER }
+    let nm = guest_rd_u64(col_va) ?? 0u64
+    let vals = guest_rd_u64(col_va + 16u64) ?? 0u64
+    let cnt = guest_rd_u32(col_va + 24u64) ?? 0u32
+    if vals != 0u64 {
+        ads_free_ads_values(mut st, vals, cnt)
+        mem_free(mut st, vals)
+    }
+    if nm != 0u64 { let _ = free_ads_mem(mut st, nm) }
+    S_OK
+}
+
+priv fn search_close_handle(mut st: AdClusState, handle: u64) -> i32 needs { AdClusHost } {
+    if handle == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(ctx) = st.search_ctxs.remove(handle) else { return E_ADS_BAD_PARAMETER }
+    if ctx.ber != 0u64 { AdClusHost.ber_free(ctx.ber, 0i32) }
+    if ctx.res != 0u64 { let _ = AdClusHost.ldap_msgfree(ctx.res) }
+    S_OK
+}
+
+priv fn options_get_option(
+    mut st: AdClusState,
+    iface_va: u64,
+    option: i32,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if var_va == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    if st.ldap_nss[d].ld == 0u64 { return E_NOTIMPL }
+    match option {
+        ADS_OPTION_SERVERNAME => {
+            let h: str = match st.ldap_nss[d].host { .Some(v) => v.clone(), .None => "" }
+            let b = bstr_from_str(mut st, h)
+            if b == 0u64 { return E_OUTOFMEMORY }
+            variant_write(var_va, VAR_BSTR, b, 0u64)
+            S_OK
+        }
+        ADS_OPTION_REFERRALS => {
+            variant_write(var_va, VAR_I4, st.ldap_nss[d].search.referrals.cast_unsigned().to_u64(), 0u64)
+            S_OK
+        }
+        ADS_OPTION_ACCUMULATIVE_MODIFICATION => {
+            variant_write(var_va, VAR_BOOL, 0u64, 0u64)
+            S_OK
+        }
+        _ => E_ADS_BAD_PARAMETER
+    }
+}
+
+priv fn options_set_option(
+    mut st: AdClusState,
+    iface_va: u64,
+    option: i32,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if var_va == 0u64 { return E_ADS_BAD_PARAMETER }
+    let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
+    if st.ldap_nss[d].ld == 0u64 { return E_NOTIMPL }
+    let vt = guest_rd_u16(var_va) ?? 0u16
+    let val = low_u32(guest_rd_u64(var_va + 8u64) ?? 0u64).cast_signed()
+    match option {
+        ADS_OPTION_REFERRALS => {
+            if vt != VAR_I4 || (val & (ADS_CHASE_REFERRALS_ALWAYS ^ -1i32)) != 0i32 {
+                return E_ADS_BAD_PARAMETER
+            }
+            st.ldap_nss[d].search.referrals = val
+            S_OK
+        }
+        ADS_OPTION_ACCUMULATIVE_MODIFICATION => S_OK
+        _ => E_ADS_BAD_PARAMETER
+    }
+}
+
+priv fn new_ldap_namespace_obj(
+    mut st: AdClusState,
+    ld: u64,
+    move host: Option<str>,
+    move object: Option<str>,
+    port: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = st.ldap_nss.len().to_u32()
+    st.ldap_nss.push(LdapNsData {
+        live: true
+        ld
+        host: move host
+        object: move object
+        schema_class: .None
+        port
+        attrs: []
+        schema_defs: []
+        search: LdapSearchPrefs {
+            scope: ADS_SCOPE_SUBTREE
+            pagesize: 0i32
+            size_limit: 0i32
+            cache_results: true
+            attribtypes_only: false
+            tombstone: false
+            referrals: 0i32
+        }
+    })
+    let res = spawn_com_obj(
+        mut st,
+        .LdapNamespace,
+        id,
+        [IFACE_IADS, IFACE_OPENDS, IFACE_DIRSEARCH, IFACE_DIROBJ, IFACE_OBJOPTS],
+    )
+    if res.is_none() { st.ldap_nss[id.to_u64()].live = false }
+    res
+}
+
+priv fn create_ldap_namespace(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(ns) = new_ldap_namespace_obj(mut st, 0u64, .None, .None, 0u32) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, ns, riid_va, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// CLSID_LDAP -> IParseDisplayName
+// ---------------------------------------------------------------------------
+
+priv fn parse_display_name(
+    mut st: AdClusState,
+    name_va: u64,
+    eaten_va: u64,
+    mk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if eaten_va != 0u64 { let _ = guest_wr_u32(eaten_va, 0u32) }
+    write_null_out(mk_va)
+    if name_va == 0u64 || mk_va == 0u64 { return E_INVALIDARG }
+    let s = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
+    if parse_ldap_path(s) is .Err(hr) { return hr }
+    let disp_slot = st_heap_alloc(mut st, 8u64, true)
+    if disp_slot == 0u64 { return E_OUTOFMEMORY }
+    let hr = open_ldap_object_guid(mut st, name_va, 0u64, 0u64, 0i32, iid_idispatch(), disp_slot)
+    let disp = guest_rd_u64(disp_slot) ?? 0u64
+    st_heap_free(mut st, disp_slot)
+    if hr != S_OK { return hr }
+    if disp != 0u64 { com_call_release(mut st, disp) }
+    E_NOTIMPL
+}
+
+priv fn create_ldap_parse(
+    mut st: AdClusState,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(va) = spawn_com_obj(mut st, .LdapParse, 0u32, [IFACE_PARSE]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, va, riid_va, out_va)
+}
+
+priv fn adsldp_dll_get_class_object(
+    mut st: AdClusState,
+    clsid_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
+    let kind = if c == clsid_ad_system_info() {
+        ObjKind.CfAdsLdpSysInfo
+    } else if c == clsid_ldap() {
+        ObjKind.CfAdsLdpLdap
+    } else if c == clsid_ldap_namespace() {
+        ObjKind.CfAdsLdpNamespace
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(fac) = spawn_com_obj(mut st, kind, 0u32, [IFACE_CF]) else { return E_OUTOFMEMORY }
+    finalize_created(mut st, fac, riid_va, out_va)
+}

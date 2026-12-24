@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_t3_ad_clus` (Wave W5 slot `0xA9`).
+// Derived from crates/win32-rt/src/misc/{activeds,adsldp,adsldpc,clusapi,
+// dsquery,dsrole,dsuiext,ntdsapi,objsel,resutils}.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/<name>/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_t3_ad_clus
+
+// Scratch control-page offsets for `MockAdClusHost`.
+priv const M_DIR_COUNT: u64 = 0x08u64
+priv const M_WAIT_COUNT: u64 = 0x0Cu64
+priv const M_CLOSE_COUNT: u64 = 0x10u64
+priv const M_REL_COUNT: u64 = 0x14u64
+priv const M_UNBIND_COUNT: u64 = 0x18u64
+priv const M_MSGFREE_COUNT: u64 = 0x1Cu64
+priv const M_BERFREE_COUNT: u64 = 0x20u64
+priv const M_FAKE_ENUM: u64 = 0x28u64
+priv const M_ATTR_STEP: u64 = 0x30u64
+priv const M_BVALS_VA: u64 = 0x38u64
+priv const M_REG_BASE: u64 = 0x100u64
+priv const M_REG_STRIDE: u64 = 128u64
+priv const M_REG_SLOTS: u64 = 12u64
+
+priv fn m_r32(cfg: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u32(cfg + off) ?? 0u32
+}
+
+priv fn m_w32(cfg: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(cfg + off, v)
+}
+
+priv fn m_r64(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(cfg + off) ?? 0u64
+}
+
+priv fn m_w64(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(cfg + off, v)
+}
+
+priv fn m_inc(cfg: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    m_w32(cfg, off, m_r32(cfg, off) + 1u32)
+}
+
+priv layer MockAdClusHost(cfg: u64): AdClusHost needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .Some(.None) }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
+    fn call_guest8(
+        fn_va: u64,
+        _a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == 0x20080u64 {
+            let _ = guest_wr_u64(a1, m_r64(cfg, M_FAKE_ENUM))
+            return .Some(0u64)
+        }
+        if fn_va == 0x20100u64 {
+            let _ = guest_wr_u64(a2, m_r64(cfg, M_FAKE_ENUM))
+            return .Some(0u64)
+        }
+        if fn_va == 0x20120u64 {
+            m_inc(cfg, M_REL_COUNT)
+            return .Some(0u64)
+        }
+        if fn_va == 0x20130u64 {
+            let _ = guest_wr_u32(a3, 1u32)
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn workgroup() -> Option<str> { .Some("CORPWG") }
+
+    fn reg_open_key_ex_w(_hkey: u64, subkey: str, _sam: u32) -> (u32, u64) {
+        if str_eq_ci(subkey, "Software\\Microsoft\\ADs\\Providers\\MockProv") {
+            return (ERROR_SUCCESS, 0x5555u64)
+        }
+        (ERROR_FILE_NOT_FOUND, 0u64)
+    }
+    fn reg_query_value_ex_w(hkey: u64, value_name: Option<str>) -> HostRegQueryResult {
+        if hkey == 0x5555u64 {
+            let raw = win32_rt_base.utf8_to_utf16le_z("Mock.ProgId")
+            return HostRegQueryResult { status: ERROR_SUCCESS, reg_type: REG_SZ, data: move raw }
+        }
+        let target = value_name ?? ""
+        for i in 0u64..M_REG_SLOTS {
+            let base = cfg + M_REG_BASE + i * M_REG_STRIDE
+            if (guest_rd_u32(base) ?? 0u32) == 0u32 { continue }
+            let nlen = (guest_rd_u32(base + 12u64) ?? 0u32).to_u64()
+            let nm = read_ansi_len(base + 16u64, nlen)
+            if str_eq_ci(nm, target) {
+                let ty = guest_rd_u32(base + 4u64) ?? 0u32
+                let dlen = (guest_rd_u32(base + 8u64) ?? 0u32).to_u64()
+                let data = guest_read_vec(base + 64u64, dlen) ?? []
+                return HostRegQueryResult { status: ERROR_SUCCESS, reg_type: ty, data: move data }
+            }
+        }
+        HostRegQueryResult { status: ERROR_FILE_NOT_FOUND, reg_type: 0u32, data: [] }
+    }
+    fn reg_set_value_ex_w(_hkey: u64, value_name: Option<str>, reg_type: u32, data: [u8]) -> u32 {
+        let target = value_name ?? ""
+        let nb: [u8] = target
+        if nb.len() > 48u64 || data.len() > 64u64 { return ERROR_NOT_ENOUGH_MEMORY }
+        let slot: u64 = M_REG_SLOTS
+        for i in 0u64..M_REG_SLOTS {
+            let base = cfg + M_REG_BASE + i * M_REG_STRIDE
+            if (guest_rd_u32(base) ?? 0u32) == 0u32 {
+                if slot == M_REG_SLOTS { slot = i }
+                continue
+            }
+            let nlen = (guest_rd_u32(base + 12u64) ?? 0u32).to_u64()
+            if str_eq_ci(read_ansi_len(base + 16u64, nlen), target) {
+                slot = i
+                break
+            }
+        }
+        if slot == M_REG_SLOTS { return ERROR_NOT_ENOUGH_MEMORY }
+        let base = cfg + M_REG_BASE + slot * M_REG_STRIDE
+        let _ = guest_wr_u32(base, 1u32)
+        let _ = guest_wr_u32(base + 4u64, reg_type)
+        let _ = guest_wr_u32(base + 8u64, data.len().to_u32())
+        let _ = guest_wr_u32(base + 12u64, nb.len().to_u32())
+        let _ = guest_write_bytes(base + 16u64, nb)
+        let _ = guest_write_bytes(base + 64u64, data)
+        ERROR_SUCCESS
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_SUCCESS }
+
+    fn clsid_from_progid(_progid: str) -> (i32, port_bytes.Guid) { (E_NOTIMPL, port_bytes.Guid.nil()) }
+    fn co_create_instance(_c: port_bytes.Guid, _o: u64, _x: u32, _r: port_bytes.Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn expand_environment_strings(src: str) -> Option<str> { .Some(src.replace("%MOCK%", "C:\\Mock")) }
+    fn create_directory(path: str) -> u32 {
+        m_inc(cfg, M_DIR_COUNT)
+        if str_eq_ci(path, "C:\\Existing") { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS }
+    }
+    fn wait_for_single_object(_h: u64, _t: u32) -> u32 {
+        m_inc(cfg, M_WAIT_COUNT)
+        0u32
+    }
+    fn close_handle(_h: u64) -> bool {
+        m_inc(cfg, M_CLOSE_COUNT)
+        true
+    }
+
+    fn sys_alloc_string_len(_u: [u16]) -> Option<u64> { .None }
+    fn sys_free_string(_b: u64) -> bool { false }
+    fn safe_array_create_vector(_vt: u16, _lb: i32, _c: u32) -> Option<u64> { .None }
+    fn safe_array_destroy(_p: u64) -> Option<i32> { .None }
+    fn safe_array_get_dim(_p: u64) -> Option<u32> { .None }
+    fn safe_array_get_lbound(_p: u64, _d: u32) -> Option<(i32, i32)> { .None }
+    fn safe_array_get_ubound(_p: u64, _d: u32) -> Option<(i32, i32)> { .None }
+    fn safe_array_access_data(_p: u64) -> Option<(i32, u64)> { .None }
+    fn safe_array_unaccess_data(_p: u64) -> Option<i32> { .None }
+    fn safe_array_put_element(_p: u64, _i: i32, _e: u64) -> Option<i32> { .None }
+    fn variant_clear(_v: u64) -> Option<i32> { .None }
+
+    fn ldap_init_a(host: str, _port: u32) -> u64 {
+        if str_eq_ci(host, "mockdc") { 0x7001u64 } else { 0u64 }
+    }
+    fn ldap_set_option_i32(_ld: u64, _opt: u32, _val: i32) -> u32 { 0u32 }
+    fn ldap_simple_bind_s_a(ld: u64, _dn: Option<str>, _pw: Option<str>) -> u32 {
+        if ld == 0x7001u64 { 0u32 } else { LDAP_SERVER_DOWN }
+    }
+    fn ldap_unbind_s(_ld: u64) -> u32 {
+        m_inc(cfg, M_UNBIND_COUNT)
+        0u32
+    }
+    fn ldap_search_s_a(
+        ld: u64,
+        _base: Option<str>,
+        _scope: u32,
+        _filter: str,
+        _attrs: Vec<str>,
+        _attrsonly: bool,
+    ) -> (u32, u64) {
+        if ld == 0x7001u64 { (0u32, 0x7020u64) } else { (LDAP_SERVER_DOWN, 0u64) }
+    }
+    fn ldap_msgfree(_msg: u64) -> u32 {
+        m_inc(cfg, M_MSGFREE_COUNT)
+        0u32
+    }
+    fn ldap_first_entry(_ld: u64, res: u64) -> u64 {
+        m_w32(cfg, M_ATTR_STEP, 0u32)
+        if res == 0x7020u64 { 0x7010u64 } else { 0u64 }
+    }
+    fn ldap_next_entry(_ld: u64, _entry: u64) -> u64 { 0u64 }
+    fn ber_free(_ber: u64, _fb: i32) { m_inc(cfg, M_BERFREE_COUNT) }
+    fn ldap_first_attribute_a(_ld: u64, entry: u64) -> (Option<str>, u64) {
+        if entry == 0x7010u64 {
+            m_w32(cfg, M_ATTR_STEP, 1u32)
+            (.Some("cn"), 0x7030u64)
+        } else { (.None, 0u64) }
+    }
+    fn ldap_next_attribute_a(_ld: u64, _entry: u64, _ber: u64) -> Option<str> { .None }
+    fn ldap_get_dn_a(_ld: u64, entry: u64) -> Option<str> {
+        if entry == 0x7010u64 { .Some("CN=Alice,DC=mock") } else { .None }
+    }
+    fn ldap_get_values_len_a(_ld: u64, entry: u64, attr: str) -> u64 {
+        if entry == 0x7010u64 && str_eq_ci(attr, "cn") { m_r64(cfg, M_BVALS_VA) } else { 0u64 }
+    }
+    fn ldap_value_free_len(_vals: u64) -> u32 { 0u32 }
+}
+
+@derive(Copy)
+priv struct Scratch {
+    base: u64
+    len: u64
+    bump: u64
+}
+
+priv fn scratch_new(pages: u64) -> Scratch needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_size()
+    let len = ps * pages
+    let .Ok(base) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        assert false
+        return Scratch { base: 0u64, len: 0u64, bump: 0u64 }
+    }
+    let _ = guest_zero(base, len)
+    Scratch { base, len, bump: 0u64 }
+}
+
+priv fn scratch_free(sc: Scratch) needs { port_guest_mem.GuestMemSys } {
+    free_vm_region(sc.base, sc.len)
+}
+
+priv fn s_alloc(mut sc: Scratch, n: u64) -> u64 {
+    let p = sc.base + sc.bump
+    let aligned = (n + 7u64) & (7u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    sc.bump += if aligned == 0u64 { 8u64 } else { aligned }
+    assert sc.bump <= sc.len
+    p
+}
+
+priv fn s_wstr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = s_alloc(mut sc, raw.len())
+    let _ = guest_write_bytes(p, raw.view_of())
+    p
+}
+
+priv fn s_astr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = s
+    let p = s_alloc(mut sc, raw.len() + 1u64)
+    let _ = guest_write_bytes(p, raw)
+    let _ = guest_wr_u8(p + raw.len(), 0u8)
+    p
+}
+
+priv fn s_guid(mut sc: Scratch, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = s_alloc(mut sc, 16u64)
+    let _ = guest_write_bytes(p, g.to_le_bytes())
+    p
+}
+
+priv fn s_args(mut sc: Scratch, rcx: u64, rdx: u64, r8: u64, r9: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    if extra.len() == 0u64 {
+        return Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    }
+    let rsp = s_alloc(mut sc, 0x20u64 + extra.len() * 8u64)
+    for i in 0u64..extra.len() {
+        let _ = guest_wr_u64(rsp + 0x20u64 + i * 8u64, extra[i])
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+priv fn call_exp(mut st: AdClusState, dll: str, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(v) = dispatch_by_name(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    v
+}
+
+priv fn call_vt(mut st: AdClusState, obj: u64, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let vtbl = guest_rd_u64(obj) ?? 0u64
+    assert vtbl != 0u64
+    let fn_va = guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
+    assert fn_va != 0u64
+    let .Some(v) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return 0u64
+    }
+    v
+}
+
+test "contract constants, 523 exports, 37 ordinals, registry preserve/upgrade, destroy" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_A900_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_AA00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 523u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 37u64
+    assert TOTAL_REGISTRY_BINDINGS == 560u64
+    assert EXPORT_DISPATCH_END == DISPATCH_BASE + 523u64 * 16u64
+    assert VTABLE_BASE == DISPATCH_BASE + 1024u64 * 16u64
+    assert DISPATCH_END == VTABLE_END
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert SLICE_DLL_NAMES.len() == 10u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 10u64
+    assert data_exports().is_empty()
+    assert ordinal_exports().len() == 37u64
+    assert all_internal_dispatch_vas(DISPATCH_BASE, DISPATCH_STRIDE).len() == VTABLE_SLOT_COUNT
+
+    // Every single ID 0..523 is named, has canonical DLL, never starts with '#'.
+    let seen_activeds: u64 = 0u64
+    let seen_dsquery_ord: u64 = 0u64
+    let seen_activeds_ord: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(nm) = export_name_by_id(id) else { assert false; return }
+        let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+        assert !nm.is_empty() && !nm.starts_with("#")
+        assert !is_ordinal_only(id)
+        if dll == DLL_ACTIVEDS {
+            seen_activeds += 1u64
+            if ordinal_for_id(id).is_some() { seen_activeds_ord += 1u64 }
+        }
+        if dll == DLL_DSQUERY && ordinal_for_id(id).is_some() { seen_dsquery_ord += 1u64 }
+        let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_va_by_id(id) == .Some(va)
+        assert export_id_from_va(va) == .Some(id)
+        assert is_dispatch_va(va)
+    }
+    assert seen_activeds == 28u64
+    assert seen_activeds_ord == 24u64
+    assert seen_dsquery_ord == 13u64
+    assert export_name_by_id(523u32).is_none()
+    assert export_id_from_va(EXPORT_DISPATCH_END).is_none()
+    assert !is_dispatch_va(EXPORT_DISPATCH_END)
+    assert is_dispatch_va(VTABLE_BASE)
+    assert !is_dispatch_va(VTABLE_END)
+    assert export_id_by_ordinal(DLL_ACTIVEDS, 3u16) == export_id_by_name(DLL_ACTIVEDS, "ADsGetObject")
+    assert export_id_by_ordinal(DLL_DSQUERY, 258u16) == export_id_by_name(DLL_DSQUERY, "OpenQueryWindow")
+    assert export_id_by_ordinal(DLL_DSQUERY, 512u16) == export_id_by_name(DLL_DSQUERY, "DsQueryOrd512")
+
+    // Atomic validation on register_exports_at.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg.builtin_count() == 0u64
+
+    assert register_exports(mut reg) == 560u64
+    assert register_exports(mut reg) == 0u64
+    assert !reg.contains_direct(DLL_DSQUERY, .Name("#512"))
+    assert reg.contains_direct(DLL_DSQUERY, .Ordinal(512u16))
+    assert reg.contains_direct(DLL_ACTIVEDS, .Ordinal(3u16))
+    assert reg.contains_direct(DLL_ADSLDPC, .Name("??0CLexer@@QEAA@XZ"))
+    assert (try reg.resolve_ordinal(DLL_ACTIVEDS, 3u16)) == (try reg.resolve_name(DLL_ACTIVEDS, "ADsGetObject"))
+
+    // Preserve .FnPtr and .DataPtr; upgrade .WineStub and .Forward.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(DLL_DSROLE, .Name("DsRoleFreeMemory"), .FnPtr(0x1111u64))
+    reg2.register_export(DLL_ACTIVEDS, .Ordinal(14u16), .DataPtr(0x2222u64))
+    reg2.register_export(DLL_CLUSAPI, .Name("OpenCluster"), .WineStub { module: DLL_CLUSAPI, key: .Name("OpenCluster"), syscall: false })
+    reg2.register_forward(DLL_NTDSAPI, .Name("DsMakeSpnW"), "other.dll", .Name("DsMakeSpnW"))
+    assert register_exports(mut reg2) == 558u64
+    assert (try reg2.resolve_name(DLL_DSROLE, "DsRoleFreeMemory")) == .Ok(.FnPtr(0x1111u64))
+    assert (try reg2.resolve_ordinal(DLL_ACTIVEDS, 14u16)) == .Ok(.DataPtr(0x2222u64))
+    let oc_va = DISPATCH_BASE + (export_id_by_name(DLL_CLUSAPI, "OpenCluster") ?? 0u32).to_u64() * 16u64
+    assert (try reg2.resolve_name(DLL_CLUSAPI, "OpenCluster")) == .Ok(.FnPtr(oc_va))
+    let spn_va = DISPATCH_BASE + (export_id_by_name(DLL_NTDSAPI, "DsMakeSpnW") ?? 0u32).to_u64() * 16u64
+    assert (try reg2.resolve_name(DLL_NTDSAPI, "DsMakeSpnW")) == .Ok(.FnPtr(spn_va))
+
+    // All 523 exports respond cleanly to zero args under `.Unavailable` and return `.None` after destroy.
+    provide { port_guest_mem.GuestMemSys } {
+        let st = AdClusState.new()
+        assert !st.is_destroyed()
+        for i in 0u64..EXPORT_COUNT {
+            let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+            assert dispatch_va(mut st, va, Win64Args.zero()).is_some()
+        }
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.zero()).is_none()
+    }
+}
+
+test "activeds memory, binary codec, last error, var arrays, propvariant, COM, and enumerator" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(4u64)
+        let cfg = s_alloc(mut sc, 2048u64)
+        let fake_cont_vtbl = s_alloc(mut sc, 80u64)
+        let fake_cont = s_alloc(mut sc, 16u64)
+        let fake_enum_vtbl = s_alloc(mut sc, 64u64)
+        let fake_enum = s_alloc(mut sc, 16u64)
+        let _ = guest_wr_u64(fake_cont_vtbl + 8u64 * 8u64, 0x20080u64)
+        let _ = guest_wr_u64(fake_cont, fake_cont_vtbl)
+        let _ = guest_wr_u64(fake_enum_vtbl + 0u64, 0x20100u64)
+        let _ = guest_wr_u64(fake_enum_vtbl + 16u64, 0x20120u64)
+        let _ = guest_wr_u64(fake_enum_vtbl + 24u64, 0x20130u64)
+        let _ = guest_wr_u64(fake_enum, fake_enum_vtbl)
+        m_w64(cfg, M_FAKE_ENUM, fake_enum)
+
+        let st = AdClusState.new()
+        provide { MockAdClusHost(cfg) } {
+            // Alloc/Realloc/Free ADsMem & ADsStr
+            assert call_exp(mut st, DLL_ACTIVEDS, "AllocADsMem", Win64Args.zero()) == 0u64
+            let p = call_exp(mut st, DLL_ACTIVEDS, "AllocADsMem", Win64Args.from_host_call(8u64, 0u64, 0u64, 0u64, 0u64))
+            assert p != 0u64
+            let _ = guest_wr_u32(p, 0x4443_4241u32)
+            let p2 = call_exp(mut st, DLL_ACTIVEDS, "ReallocADsMem", Win64Args.from_host_call(p, 8u64, 16u64, 0u64, 0u64))
+            assert p2 != 0u64 && (guest_rd_u32(p2) ?? 0u32) == 0x4443_4241u32
+            assert (guest_rd_u64(p2 + 8u64) ?? 1u64) == 0u64
+            assert call_exp(mut st, DLL_ACTIVEDS, "FreeADsMem", Win64Args.from_host_call(p2, 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+            let ws1 = s_wstr(mut sc, "hello")
+            let ws2 = s_wstr(mut sc, "world!")
+            let ps = call_exp(mut st, DLL_ACTIVEDS, "AllocADsStr", Win64Args.from_host_call(ws1, 0u64, 0u64, 0u64, 0u64))
+            assert read_wide_z(ps, 32u64) == "hello"
+            let pps = s_alloc(mut sc, 8u64)
+            let _ = guest_wr_u64(pps, ps)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ReallocADsStr", Win64Args.from_host_call(pps, ws2, 0u64, 0u64, 0u64)) == 1u64
+            let ps2 = guest_rd_u64(pps) ?? 0u64
+            assert read_wide_z(ps2, 32u64) == "world!"
+            assert call_exp(mut st, DLL_ACTIVEDS, "FreeADsStr", Win64Args.from_host_call(ps2, 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+            // Encode / Decode binary data
+            let raw_in = s_alloc(mut sc, 8u64)
+            let _ = guest_write_bytes(raw_in, [0x00u8, 0x0Au8, 0xABu8, 0xFFu8])
+            let enc_pp = s_alloc(mut sc, 8u64)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsEncodeBinaryData", Win64Args.from_host_call(raw_in, 4u64, enc_pp, 0u64, 0u64)) == 0u64
+            let enc_p = guest_rd_u64(enc_pp) ?? 0u64
+            assert read_wide_z(enc_p, 64u64) == "\\00\\0A\\AB\\FF"
+            let dec_pp = s_alloc(mut sc, 8u64)
+            let dec_len = s_alloc(mut sc, 4u64)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsDecodeBinaryData", Win64Args.from_host_call(enc_p, dec_pp, dec_len, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u32(dec_len) ?? 0u32) == 4u32
+            let dec_p = guest_rd_u64(dec_pp) ?? 0u64
+            assert (guest_rd_u8(dec_p + 2u64) ?? 0u8) == 0xABu8
+            let _ = call_exp(mut st, DLL_ACTIVEDS, "FreeADsMem", Win64Args.from_host_call(enc_p, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_exp(mut st, DLL_ACTIVEDS, "FreeADsMem", Win64Args.from_host_call(dec_p, 0u64, 0u64, 0u64, 0u64))
+
+            // ADsSetLastError / ADsGetLastError
+            let emsg = s_wstr(mut sc, "Invalid DN")
+            let eprov = s_wstr(mut sc, "LDAP")
+            let _ = call_exp(mut st, DLL_ACTIVEDS, "ADsSetLastError", Win64Args.from_host_call(0x8007_0057u64, emsg, eprov, 0u64, 0u64))
+            let ec = s_alloc(mut sc, 4u64)
+            let eb = s_alloc(mut sc, 64u64)
+            let pb = s_alloc(mut sc, 64u64)
+            let ga = s_args(mut sc, ec, eb, 32u64, pb, [32u64])
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsGetLastError", ga) == 0u64
+            assert (guest_rd_u32(ec) ?? 0u32) == 0x8007_0057u32
+            assert read_wide_z(eb, 32u64) == "Invalid DN"
+            assert read_wide_z(pb, 32u64) == "LDAP"
+
+            // ADsBuildVarArrayStr / Int & PropVariantToAdsType overflow guard
+            let arr_s = s_alloc(mut sc, 16u64)
+            let _ = guest_wr_u64(arr_s, s_wstr(mut sc, "prop1"))
+            let _ = guest_wr_u64(arr_s + 8u64, s_wstr(mut sc, "prop2"))
+            let var_s = s_alloc(mut sc, 24u64)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsBuildVarArrayStr", Win64Args.from_host_call(arr_s, 2u64, var_s, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u16(var_s) ?? 0u16) == (VAR_ARRAY | VAR_VARIANT)
+            let psa = guest_rd_u64(var_s + 8u64) ?? 0u64
+            assert sa_get_ubound(st, psa, 1u32).1 == 1i32
+            let pv_data = sa_access_data(st, psa).1
+            assert read_wide_z(guest_rd_u64(pv_data + 8u64) ?? 0u64, 32u64) == "prop1"
+            let _ = sa_unaccess_data(st, psa)
+            let _ = variant_clear_va(mut st, var_s)
+
+            let ints = s_alloc(mut sc, 16u64)
+            let _ = guest_wr_u32(ints, 10u32)
+            let _ = guest_wr_u32(ints + 4u64, 20u32)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsBuildVarArrayInt", Win64Args.from_host_call(ints, 2u64, var_s, 0u64, 0u64)) == 0u64
+            let _ = variant_clear_va(mut st, var_s)
+
+            let ovf_out = s_alloc(mut sc, 8u64)
+            let ovf_cnt = s_alloc(mut sc, 4u64)
+            let _ = guest_wr_u64(ovf_out, 0xDEADu64)
+            let _ = guest_wr_u32(ovf_cnt, 99u32)
+            assert call_exp(mut st, DLL_ACTIVEDS, "PropVariantToAdsType", Win64Args.from_host_call(var_s, 0xFFFF_FFFFu64, ovf_out, ovf_cnt, 0u64)) == i32_to_rax(E_OUTOFMEMORY)
+            assert (guest_rd_u64(ovf_out) ?? 1u64) == 0u64 && (guest_rd_u32(ovf_cnt) ?? 1u32) == 0u32
+
+            // Enumerator helpers via mock guest callbacks
+            let enum_out = s_alloc(mut sc, 8u64)
+            let fetched = s_alloc(mut sc, 4u64)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsBuildEnumerator", Win64Args.from_host_call(fake_cont, enum_out, 0u64, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u64(enum_out) ?? 0u64) == fake_enum
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsEnumerateNext", Win64Args.from_host_call(fake_enum, 1u64, var_s, fetched, 0u64)) == 0u64
+            assert (guest_rd_u32(fetched) ?? 0u32) == 1u32
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsFreeEnumerator", Win64Args.from_host_call(fake_enum, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert m_r32(cfg, M_REL_COUNT) == 2u32
+
+            // CLSID_Pathname
+            let g_cf = s_guid(mut sc, iid_iclass_factory())
+            let g_pn_clsid = s_guid(mut sc, clsid_pathname())
+            let g_pn_iid = s_guid(mut sc, iid_iads_pathname())
+            let cf_out = s_alloc(mut sc, 8u64)
+            assert call_exp(mut st, DLL_ACTIVEDS, "DllGetClassObject", Win64Args.from_host_call(g_pn_clsid, g_cf, cf_out, 0u64, 0u64)) == 0u64
+            let cf = guest_rd_u64(cf_out) ?? 0u64
+            let pn_out = s_alloc(mut sc, 8u64)
+            assert call_vt(mut st, cf, 3u64, Win64Args.from_host_call(cf, 0u64, g_pn_iid, pn_out, 0u64)) == 0u64
+            let _ = call_vt(mut st, cf, 2u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))
+            let pn = guest_rd_u64(pn_out) ?? 0u64
+            let full = s_wstr(mut sc, "LDAP://sample:123/a=b,c=d,e=f")
+            assert call_vt(mut st, pn, 7u64, Win64Args.from_host_call(pn, full, ADS_SETTYPE_FULL.cast_unsigned().to_u64(), 0u64, 0u64)) == 0u64
+            let cnt_p = s_alloc(mut sc, 4u64)
+            assert call_vt(mut st, pn, 10u64, Win64Args.from_host_call(pn, cnt_p, 0u64, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u32(cnt_p) ?? 0u32) == 3u32
+            let bs_out = s_alloc(mut sc, 8u64)
+            assert call_vt(mut st, pn, 9u64, Win64Args.from_host_call(pn, ADS_FORMAT_LEAF.cast_unsigned().to_u64(), bs_out, 0u64, 0u64)) == 0u64
+            let bs = guest_rd_u64(bs_out) ?? 0u64
+            assert read_wide_z(bs, 32u64) == "a=b"
+            bstr_free(mut st, bs)
+            let _ = call_vt(mut st, pn, 2u64, Win64Args.from_host_call(pn, 0u64, 0u64, 0u64, 0u64))
+
+            // ADsGetObject("LDAP:") -> IADs
+            let ldap_root = s_wstr(mut sc, "LDAP:")
+            let g_iads = s_guid(mut sc, iid_iads())
+            let bound_out = s_alloc(mut sc, 8u64)
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsGetObject", Win64Args.from_host_call(ldap_root, g_iads, bound_out, 0u64, 0u64)) == 0u64
+            let bound = guest_rd_u64(bound_out) ?? 0u64
+            assert bound != 0u64
+            let _ = call_vt(mut st, bound, 2u64, Win64Args.from_host_call(bound, 0u64, 0u64, 0u64, 0u64))
+
+            // CLSID_DNWithBinary owned byte-array copy + DISP_E_TYPEMISMATCH
+            let g_dnb_c = s_guid(mut sc, clsid_dn_with_binary())
+            let g_dnb_i = s_guid(mut sc, iid_iads_dn_with_binary())
+            assert call_exp(mut st, DLL_ACTIVEDS, "DllGetClassObject", Win64Args.from_host_call(g_dnb_c, g_cf, cf_out, 0u64, 0u64)) == 0u64
+            let cf_b = guest_rd_u64(cf_out) ?? 0u64
+            assert call_vt(mut st, cf_b, 3u64, Win64Args.from_host_call(cf_b, 0u64, g_dnb_i, pn_out, 0u64)) == 0u64
+            let _ = call_vt(mut st, cf_b, 2u64, Win64Args.from_host_call(cf_b, 0u64, 0u64, 0u64, 0u64))
+            let dnb = guest_rd_u64(pn_out) ?? 0u64
+            let sa_in = sa_create_vector(mut st, VAR_UI1, 0i32, 4u32)
+            let dp = sa_access_data(st, sa_in).1
+            let _ = guest_write_bytes(dp, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+            let _ = sa_unaccess_data(st, sa_in)
+            variant_write(var_s, VAR_ARRAY | VAR_UI1, sa_in, 0u64)
+            assert call_vt(mut st, dnb, 8u64, Win64Args.from_host_call(dnb, var_s, 0u64, 0u64, 0u64)) == 0u64
+            let _ = variant_clear_va(mut st, var_s)
+            assert call_vt(mut st, dnb, 7u64, Win64Args.from_host_call(dnb, var_s, 0u64, 0u64, 0u64)) == 0u64
+            let sa_out = guest_rd_u64(var_s + 8u64) ?? 0u64
+            let dp2 = sa_access_data(st, sa_out).1
+            assert (guest_rd_u8(dp2) ?? 0u8) == 0xDEu8 && (guest_rd_u8(dp2 + 3u64) ?? 0u8) == 0xEFu8
+            let _ = sa_unaccess_data(st, sa_out)
+            let _ = variant_clear_va(mut st, var_s)
+            variant_write(var_s, 13u16, 0u64, 0u64)
+            assert call_vt(mut st, dnb, 8u64, Win64Args.from_host_call(dnb, var_s, 0u64, 0u64, 0u64)) == i32_to_rax(DISP_E_TYPEMISMATCH)
+            let _ = call_vt(mut st, dnb, 2u64, Win64Args.from_host_call(dnb, 0u64, 0u64, 0u64, 0u64))
+
+            st.destroy_with_host()
+        }
+        scratch_free(sc)
+    }
+}
+
+test "adsldp, adsldpc, clusapi, dsrole, dsquery, dsuiext, and objsel" {
+    assert map_ldap_error(0x00u32) == ERROR_SUCCESS
+    assert map_ldap_error(0x31u32) == ERROR_LOGON_FAILURE
+    assert map_ldap_error(0x51u32) == 8250u32
+    assert syntax_oid_to_adstype("1.3.6.1.4.1.1466.115.121.1.7") == ADSTYPE_BOOLEAN
+    assert syntax_oid_to_adstype("1.2.840.113556.1.4.906") == ADSTYPE_LARGE_INTEGER
+    let .Some(def) = parse_attribute_type("( 1.2.840.113556.1.4.221 NAME ( 'sAMAccountName' 'sam' ) SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )") else {
+        assert false
+        return
+    }
+    assert def.single_value && def.names.len() == 2u64
+    assert parse_ldap_path("LDAP://").is_err()
+    assert parse_ldap_path("LDAP://host/").is_err()
+
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(4u64)
+        let cfg = s_alloc(mut sc, 2048u64)
+        let alice_bytes = s_astr(mut sc, "Alice")
+        let bv = s_alloc(mut sc, 16u64)
+        let _ = guest_wr_u32(bv, 5u32)
+        let _ = guest_wr_u64(bv + 8u64, alice_bytes)
+        let bvals = s_alloc(mut sc, 16u64)
+        let _ = guest_wr_u64(bvals, bv)
+        m_w64(cfg, M_BVALS_VA, bvals)
+
+        let st = AdClusState.new()
+        provide { MockAdClusHost(cfg) } {
+            // adsldp multi-interface COM identity + IDirectorySearch on mockdc
+            let g_iads = s_guid(mut sc, iid_iads())
+            let g_open = s_guid(mut sc, iid_iads_open_ds_object())
+            let g_srch = s_guid(mut sc, iid_idirectory_search())
+            let g_unk = s_guid(mut sc, iid_iunknown())
+            let out = s_alloc(mut sc, 8u64)
+            let url = s_wstr(mut sc, "LDAP://mockdc/DC=mock")
+            assert call_exp(mut st, DLL_ACTIVEDS, "ADsGetObject", Win64Args.from_host_call(url, g_iads, out, 0u64, 0u64)) == 0u64
+            let ns = guest_rd_u64(out) ?? 0u64
+            assert call_vt(mut st, ns, 0u64, Win64Args.from_host_call(ns, g_open, out, 0u64, 0u64)) == 0u64
+            let open_if = guest_rd_u64(out) ?? 0u64
+            assert open_if == ns + 8u64
+            assert call_vt(mut st, open_if, 0u64, Win64Args.from_host_call(open_if, g_unk, out, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u64(out) ?? 0u64) == ns
+            let _ = call_vt(mut st, ns, 2u64, Win64Args.from_host_call(ns, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, open_if, 2u64, Win64Args.from_host_call(open_if, 0u64, 0u64, 0u64, 0u64))
+
+            assert call_vt(mut st, ns, 0u64, Win64Args.from_host_call(ns, g_srch, out, 0u64, 0u64)) == 0u64
+            let srch = guest_rd_u64(out) ?? 0u64
+            let sh_out = s_alloc(mut sc, 8u64)
+            let ea = s_args(mut sc, srch, 0u64, 0u64, 0xFFFF_FFFFu64, [sh_out])
+            assert call_vt(mut st, srch, 4u64, ea) == 0u64
+            let sh = guest_rd_u64(sh_out) ?? 0u64
+            assert call_vt(mut st, srch, 6u64, Win64Args.from_host_call(srch, sh, 0u64, 0u64, 0u64)) == 0u64
+            assert call_vt(mut st, srch, 9u64, Win64Args.from_host_call(srch, sh, out, 0u64, 0u64)) == 0u64
+            let col_nm = guest_rd_u64(out) ?? 0u64
+            assert read_wide_z(col_nm, 32u64) == "cn"
+            let col = s_alloc(mut sc, 40u64)
+            assert call_vt(mut st, srch, 10u64, Win64Args.from_host_call(srch, sh, col_nm, col, 0u64)) == 0u64
+            let vals_va = guest_rd_u64(col + 16u64) ?? 0u64
+            assert read_wide_z(guest_rd_u64(vals_va + 8u64) ?? 0u64, 32u64) == "Alice"
+            assert call_vt(mut st, srch, 11u64, Win64Args.from_host_call(srch, col, 0u64, 0u64, 0u64)) == 0u64
+            let _ = free_ads_mem(mut st, col_nm)
+            assert call_vt(mut st, srch, 9u64, Win64Args.from_host_call(srch, sh, out, 0u64, 0u64)) == 0u64
+            let ap_nm = guest_rd_u64(out) ?? 0u64
+            assert read_wide_z(ap_nm, 32u64) == "ADsPath"
+            let _ = free_ads_mem(mut st, ap_nm)
+            assert call_vt(mut st, srch, 12u64, Win64Args.from_host_call(srch, sh, 0u64, 0u64, 0u64)) == 0u64
+            let _ = call_vt(mut st, srch, 2u64, Win64Args.from_host_call(srch, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, ns, 2u64, Win64Args.from_host_call(ns, 0u64, 0u64, 0u64, 0u64))
+            assert m_r32(cfg, M_UNBIND_COUNT) == 1u32
+
+            // adsldpc CLexer + ConvertSidToString + BuildADsPathFromLDAPPath + SortAndRemoveDuplicateOIDs
+            let lex = s_alloc(mut sc, 32u64)
+            assert call_exp(mut st, DLL_ADSLDPC, "??0CLexer@@QEAA@XZ", Win64Args.from_host_call(lex, 0u64, 0u64, 0u64, 0u64)) == lex
+            let sample = s_wstr(mut sc, "CN=Alice")
+            assert call_exp(mut st, DLL_ADSLDPC, "?InitializePath@CLexer@@QEAAJPEAG@Z", Win64Args.from_host_call(lex, sample, 0u64, 0u64, 0u64)) == 0u64
+            let tok = s_alloc(mut sc, 64u64)
+            let tty = s_alloc(mut sc, 4u64)
+            assert call_exp(mut st, DLL_ADSLDPC, "?GetNextToken@CLexer@@QEAAJPEAGPEAK@Z", Win64Args.from_host_call(lex, tok, tty, 0u64, 0u64)) == 0u64
+            assert read_wide_z(tok, 32u64) == "CN" && (guest_rd_u32(tty) ?? 0u32) == 1u32
+            assert call_exp(mut st, DLL_ADSLDPC, "?GetNextToken@CLexer@@QEAAJPEAGPEAK@Z", Win64Args.from_host_call(lex, tok, tty, 0u64, 0u64)) == 0u64
+            assert read_wide_z(tok, 32u64) == "="
+            let _ = call_exp(mut st, DLL_ADSLDPC, "??1CLexer@@QEAA@XZ", Win64Args.from_host_call(lex, 0u64, 0u64, 0u64, 0u64))
+
+            let sid = s_alloc(mut sc, 16u64)
+            let _ = guest_write_bytes(sid, [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0x20u8, 0x02u8, 0u8, 0u8])
+            let sbuf = s_alloc(mut sc, 128u64)
+            let slen = s_alloc(mut sc, 4u64)
+            let _ = guest_wr_u32(slen, 64u32)
+            assert call_exp(mut st, DLL_ADSLDPC, "ConvertSidToString", Win64Args.from_host_call(sid, sbuf, slen, 0u64, 0u64)) == 0u64
+            assert read_wide_z(sbuf, 64u64) == "S-1-5-32-544"
+            assert call_exp(mut st, DLL_ADSLDPC, "IsGCNamespace", Win64Args.from_host_call(s_wstr(mut sc, "GC://dc01"), 0u64, 0u64, 0u64, 0u64)) == 1u64
+            assert call_exp(mut st, DLL_ADSLDPC, "PathName", Win64Args.zero()) == i32_to_rax(E_ADS_BAD_PATHNAME)
+
+            let oids = s_alloc(mut sc, 24u64)
+            let _ = guest_wr_u64(oids, s_wstr(mut sc, "1.3.6"))
+            let _ = guest_wr_u64(oids + 8u64, s_wstr(mut sc, "1.2.3"))
+            let _ = guest_wr_u64(oids + 16u64, s_wstr(mut sc, "1.2.3"))
+            let ocnt = s_alloc(mut sc, 4u64)
+            let _ = guest_wr_u32(ocnt, 3u32)
+            assert call_exp(mut st, DLL_ADSLDPC, "SortAndRemoveDuplicateOIDs", Win64Args.from_host_call(oids, ocnt, 0u64, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u32(ocnt) ?? 0u32) == 2u32
+            assert read_wide_z(guest_rd_u64(oids) ?? 0u64, 16u64) == "1.2.3"
+
+            // clusapi
+            let cstate = s_alloc(mut sc, 4u64)
+            assert call_exp(mut st, DLL_CLUSAPI, "GetNodeClusterState", Win64Args.from_host_call(0u64, cstate, 0u64, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u32(cstate) ?? 99u32) == 0u32
+            let hc = call_exp(mut st, DLL_CLUSAPI, "OpenCluster", Win64Args.zero())
+            assert hc != 0u64
+            let cch = s_alloc(mut sc, 4u64)
+            let _ = guest_wr_u32(cch, 32u32)
+            let cinfo = s_alloc(mut sc, 288u64)
+            let _ = guest_wr_u32(cinfo, 284u32)
+            assert call_exp(mut st, DLL_CLUSAPI, "GetClusterInformation", Win64Args.from_host_call(hc, sbuf, cch, cinfo, 0u64)) == 0u64
+            assert (guest_rd_u16(cinfo + 8u64) ?? 0u16) == 19041u16
+            assert (guest_rd_u32(cinfo + 268u64) ?? 0u32) == 0x000A_0000u32
+            assert call_exp(mut st, DLL_CLUSAPI, "CloseCluster", Win64Args.from_host_call(hc, 0u64, 0u64, 0u64, 0u64)) == 1u64
+            assert call_exp(mut st, DLL_CLUSAPI, "GetClusterNodeState", Win64Args.zero()) == 0xFFFF_FFFFu64
+
+            // dsrole (unaligned out slot + remote host)
+            let raw_slot = s_alloc(mut sc, 16u64) + 1u64
+            assert call_exp(mut st, DLL_DSROLE, "DsRoleGetPrimaryDomainInformation", Win64Args.from_host_call(0u64, 1u64, raw_slot, 0u64, 0u64)) == 0u64
+            let info_p = guest_rd_u64(raw_slot) ?? 0u64
+            assert info_p != 0u64
+            assert read_wide_z(guest_rd_u64(info_p + 8u64) ?? 0u64, 32u64) == "CORPWG"
+            let _ = call_exp(mut st, DLL_DSROLE, "DsRoleFreeMemory", Win64Args.from_host_call(info_p, 0u64, 0u64, 0u64, 0u64))
+            assert call_exp(mut st, DLL_DSROLE, "DsRoleGetPrimaryDomainInformation", Win64Args.from_host_call(s_wstr(mut sc, "\\\\REMOTE"), 1u64, raw_slot, 0u64, 0u64)) == 53u64
+
+            // dsquery / dsuiext / objsel
+            let qparams = s_alloc(mut sc, 64u64)
+            let _ = guest_wr_u32(qparams, 64u32)
+            assert call_exp(mut st, DLL_DSQUERY, "OpenQueryWindow", Win64Args.from_host_call(0u64, qparams, out, 0u64, 0u64)) == i32_to_rax(E_NOTIMPL)
+            assert call_exp(mut st, DLL_DSUIEXT, "DsGetFriendlyClassName", Win64Args.from_host_call(s_wstr(mut sc, "organizationalUnit"), sbuf, 64u64, 0u64, 0u64)) == 0u64
+            assert read_wide_z(sbuf, 64u64) == "Organizational Unit"
+            assert call_exp(mut st, DLL_DSUIEXT, "DsBrowseForContainerW", Win64Args.zero()) == 0xFFFF_FFFFu64
+
+            assert call_exp(mut st, DLL_OBJSEL, "DllCanUnloadNow", Win64Args.zero()) == 0u64
+            let g_cf = s_guid(mut sc, iid_iclass_factory())
+            let g_op_c = s_guid(mut sc, clsid_ds_object_picker())
+            let g_op_i = s_guid(mut sc, iid_ids_object_picker())
+            assert call_exp(mut st, DLL_OBJSEL, "DllGetClassObject", Win64Args.from_host_call(g_op_c, g_cf, out, 0u64, 0u64)) == 0u64
+            let cf_op = guest_rd_u64(out) ?? 0u64
+            assert call_exp(mut st, DLL_OBJSEL, "DllCanUnloadNow", Win64Args.zero()) == 1u64
+            assert call_vt(mut st, cf_op, 3u64, Win64Args.from_host_call(cf_op, 0u64, g_op_i, out, 0u64)) == 0u64
+            let op = guest_rd_u64(out) ?? 0u64
+            let sel = s_alloc(mut sc, 8u64)
+            assert call_vt(mut st, op, 4u64, Win64Args.from_host_call(op, 0u64, sel, 0u64, 0u64)) == i32_to_rax(E_UNEXPECTED)
+            let scope = s_alloc(mut sc, 64u64) + 1u64
+            let _ = guest_wr_u32(scope, 56u32)
+            let _ = guest_wr_i32(scope + 48u64, E_INVALIDARG)
+            let init = s_alloc(mut sc, 56u64) + 3u64
+            let _ = guest_wr_u32(init, 48u32)
+            let _ = guest_wr_u32(init + 16u64, 1u32)
+            let _ = guest_wr_u64(init + 24u64, scope)
+            assert call_vt(mut st, op, 3u64, Win64Args.from_host_call(op, init, 0u64, 0u64, 0u64)) == 0u64
+            assert (guest_rd_u32(scope + 48u64) ?? 1u32) == 0u32
+            assert call_vt(mut st, op, 4u64, Win64Args.from_host_call(op, 0u64, sel, 0u64, 0u64)) == 1u64
+            let _ = call_vt(mut st, op, 2u64, Win64Args.from_host_call(op, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, cf_op, 2u64, Win64Args.from_host_call(cf_op, 0u64, 0u64, 0u64, 0u64))
+            assert call_exp(mut st, DLL_OBJSEL, "DllCanUnloadNow", Win64Args.zero()) == 0u64
+
+            st.destroy_with_host()
+        }
+        scratch_free(sc)
+    }
+}
+
+test "ntdsapi SPN, IPv4/IPv6, DsCrackSpn3W, DsGetSpn, DsCrackNames, RDN, and resutils" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sc = scratch_new(4u64)
+        let cfg = s_alloc(mut sc, 2048u64)
+        let st = AdClusState.new()
+        provide { MockAdClusHost(cfg) } {
+            // DsMakeSpnW with IPv4:port, garbage, and IPv6%scope
+            let spn_buf = s_alloc(mut sc, 512u64)
+            let spn_len = s_alloc(mut sc, 4u64)
+            let _ = guest_wr_u32(spn_len, 256u32)
+            let a1 = s_args(mut sc, s_wstr(mut sc, "class"), s_wstr(mut sc, "127.0.0.1:22"), 0u64, 555u64, [s_wstr(mut sc, "referrer"), spn_len, spn_buf])
+            assert call_exp(mut st, DLL_NTDSAPI, "DsMakeSpnW", a1) == 0u64
+            assert read_wide_z(spn_buf, 256u64) == "class/127.0.0.1:22:555/referrer"
+
+            let _ = guest_wr_u32(spn_len, 256u32)
+            let a2 = s_args(mut sc, s_wstr(mut sc, "class"), s_wstr(mut sc, "127.0.0.1garbage"), 0u64, 555u64, [s_wstr(mut sc, "referrer"), spn_len, spn_buf])
+            assert call_exp(mut st, DLL_NTDSAPI, "DsMakeSpnW", a2) == 0u64
+            assert read_wide_z(spn_buf, 256u64) == "class/127.0.0.1garbage:555"
+
+            let _ = guest_wr_u32(spn_len, 256u32)
+            let a3 = s_args(mut sc, s_wstr(mut sc, "class"), s_wstr(mut sc, "21DA:00D3:0000:2F3B:02AA:00FF:FE28:9C5A%2"), 0u64, 555u64, [s_wstr(mut sc, "referrer"), spn_len, spn_buf])
+            assert call_exp(mut st, DLL_NTDSAPI, "DsMakeSpnW", a3) == 0u64
+            assert read_wide_z(spn_buf, 256u64) == "class/21DA:00D3:0000:2F3B:02AA:00FF:FE28:9C5A%2:555/referrer"
+
+            // DsCrackSpn3W (11 Win64 args)
+            let full_spn = s_wstr(mut sc, "HTTP/web01:8443/corp.local")
+            let ch = s_alloc(mut sc, 4u64)
+            let bh = s_alloc(mut sc, 64u64)
+            let ci = s_alloc(mut sc, 4u64)
+            let bi = s_alloc(mut sc, 64u64)
+            let pp = s_alloc(mut sc, 2u64)
+            let cd = s_alloc(mut sc, 4u64)
+            let bd = s_alloc(mut sc, 64u64)
+            let cr = s_alloc(mut sc, 4u64)
+            let br = s_alloc(mut sc, 64u64)
+            let _ = guest_wr_u32(ch, 32u32)
+            let _ = guest_wr_u32(ci, 32u32)
+            let _ = guest_wr_u32(cd, 32u32)
+            let _ = guest_wr_u32(cr, 32u32)
+            let ac3 = s_args(mut sc, full_spn, 26u64, ch, bh, [ci, bi, pp, cd, bd, cr, br])
+            assert call_exp(mut st, DLL_NTDSAPI, "DsCrackSpn3W", ac3) == 0u64
+            assert read_wide_z(bh, 32u64) == "web01"
+            assert read_wide_z(bi, 32u64) == "HTTP"
+            assert read_wide_z(bd, 32u64) == "corp.local"
+            assert (guest_rd_u16(pp) ?? 0u16) == 8443u16
+
+            // DsCrackNamesW syntactical DN -> Canonical Name
+            let dn_arr = s_alloc(mut sc, 8u64)
+            let _ = guest_wr_u64(dn_arr, s_wstr(mut sc, "CN=Alice,OU=Eng,DC=example,DC=com"))
+            let res_out = s_alloc(mut sc, 8u64)
+            let acn = s_args(mut sc, 0u64, DS_NAME_FLAG_SYNTACTICAL_ONLY.to_u64(), DS_FQDN_1779_NAME.to_u64(), DS_CANONICAL_NAME.to_u64(), [1u64, dn_arr, res_out])
+            assert call_exp(mut st, DLL_NTDSAPI, "DsCrackNamesW", acn) == 0u64
+            let res_p = guest_rd_u64(res_out) ?? 0u64
+            let items_p = guest_rd_u64(res_p + 8u64) ?? 0u64
+            assert (guest_rd_u32(items_p) ?? 1u32) == 0u32
+            assert read_wide_z(guest_rd_u64(items_p + 8u64) ?? 0u64, 64u64) == "example.com"
+            assert read_wide_z(guest_rd_u64(items_p + 16u64) ?? 0u64, 64u64) == "example.com/Eng/Alice"
+            let _ = call_exp(mut st, DLL_NTDSAPI, "DsFreeNameResultW", Win64Args.from_host_call(res_p, 0u64, 0u64, 0u64, 0u64))
+
+            // DsQuoteRdnValueA / DsUnquoteRdnValueA / DsIsMangledDnW
+            let raw_rdn = s_astr(mut sc, " a,b ")
+            let qlen = s_alloc(mut sc, 4u64)
+            let qbuf = s_alloc(mut sc, 32u64)
+            let _ = guest_wr_u32(qlen, 32u32)
+            assert call_exp(mut st, DLL_NTDSAPI, "DsQuoteRdnValueA", Win64Args.from_host_call(5u64, raw_rdn, qlen, qbuf, 0u64)) == 0u64
+            assert read_ansi_len(qbuf, (guest_rd_u32(qlen) ?? 0u32).to_u64()) == "\\ a\\,b\\ "
+            let ulen = s_alloc(mut sc, 4u64)
+            let ubuf = s_alloc(mut sc, 32u64)
+            let _ = guest_wr_u32(ulen, 32u32)
+            assert call_exp(mut st, DLL_NTDSAPI, "DsUnquoteRdnValueA", Win64Args.from_host_call((guest_rd_u32(qlen) ?? 0u32).to_u64(), qbuf, ulen, ubuf, 0u64)) == 0u64
+            assert read_ansi_len(ubuf, (guest_rd_u32(ulen) ?? 0u32).to_u64()) == " a,b "
+            assert call_exp(mut st, DLL_NTDSAPI, "DsIsMangledDnW", Win64Args.from_host_call(s_wstr(mut sc, "CN=foo\nDEL:123"), 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+            // resutils registry values, CLUSPROP_LIST, paths, env, worker
+            let hkey: u64 = 0x100u64
+            let n_dw = s_wstr(mut sc, "MaxRetries")
+            let n_sz = s_wstr(mut sc, "ServiceLabel")
+            let out_dw = s_alloc(mut sc, 4u64)
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilGetDwordValue", Win64Args.from_host_call(hkey, n_dw, out_dw, 77u64, 0u64)) == 0u64
+            assert (guest_rd_u32(out_dw) ?? 0u32) == 77u32
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilSetDwordValue", Win64Args.from_host_call(hkey, n_dw, 42u64, out_dw, 0u64)) == 0u64
+            assert (guest_rd_u32(out_dw) ?? 0u32) == 42u32
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilSetSzValue", Win64Args.from_host_call(hkey, n_sz, s_wstr(mut sc, "NodeA"), 0u64, 0u64)) == 0u64
+            let got_sz = call_exp(mut st, DLL_RESUTILS, "ResUtilGetSzValue", Win64Args.from_host_call(hkey, n_sz, 0u64, 0u64, 0u64))
+            assert read_wide_z(got_sz, 32u64) == "NodeA"
+            let _ = call_exp(mut st, DLL_RESUTILS, "ResUtilFreeEnvironment", Win64Args.from_host_call(got_sz, 0u64, 0u64, 0u64, 0u64))
+
+            let tbl = s_alloc(mut sc, 48u64 * 3u64)
+            let _ = guest_wr_u64(tbl, n_dw)
+            let _ = guest_wr_u32(tbl + 16u64, CLUSPROP_FORMAT_DWORD)
+            let _ = guest_wr_u64(tbl + 24u64, 1u64)
+            let _ = guest_wr_u64(tbl + 48u64, n_sz)
+            let _ = guest_wr_u32(tbl + 64u64, CLUSPROP_FORMAT_SZ)
+            let _ = guest_wr_u32(tbl + 92u64, 8u32)
+            let ret_p = s_alloc(mut sc, 4u64)
+            let req_p = s_alloc(mut sc, 4u64)
+            let agp0 = s_args(mut sc, hkey, tbl, 0u64, 0u64, [ret_p, req_p])
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilGetProperties", agp0) == ERROR_MORE_DATA.to_u64()
+            let req = (guest_rd_u32(req_p) ?? 0u32).to_u64()
+            let plist = s_alloc(mut sc, req)
+            let agp1 = s_args(mut sc, hkey, tbl, plist, req, [ret_p, req_p])
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilGetProperties", agp1) == 0u64
+            let ret_n = (guest_rd_u32(ret_p) ?? 0u32).to_u64()
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilVerifyPrivatePropertyList", Win64Args.from_host_call(plist, ret_n, 0u64, 0u64, 0u64)) == 0u64
+            let f_dw = s_alloc(mut sc, 4u64)
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilFindDwordProperty", Win64Args.from_host_call(plist, ret_n, n_dw, f_dw, 0u64)) == 0u64
+            assert (guest_rd_u32(f_dw) ?? 0u32) == 42u32
+            let f_sz_p = s_alloc(mut sc, 8u64)
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilFindSzProperty", Win64Args.from_host_call(plist, ret_n, n_sz, f_sz_p, 0u64)) == 0u64
+            assert read_wide_z(guest_rd_u64(f_sz_p) ?? 0u64, 32u64) == "NodeA"
+            local_free_ptr(mut st, guest_rd_u64(f_sz_p) ?? 0u64)
+
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilIsPathValid", Win64Args.from_host_call(s_wstr(mut sc, "C:\\Windows"), 0u64, 0u64, 0u64, 0u64)) == 1u64
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilIsPathValid", Win64Args.from_host_call(s_wstr(mut sc, "C:\\Bad|?"), 0u64, 0u64, 0u64, 0u64)) == 0u64
+            let exp_p = call_exp(mut st, DLL_RESUTILS, "ResUtilExpandEnvironmentStrings", Win64Args.from_host_call(s_wstr(mut sc, "%MOCK%\\sub"), 0u64, 0u64, 0u64, 0u64))
+            assert read_wide_z(exp_p, 64u64) == "C:\\Mock\\sub"
+            local_free_ptr(mut st, exp_p)
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilCreateDirectoryTree", Win64Args.from_host_call(s_wstr(mut sc, "C:\\Existing\\Sub"), 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert m_r32(cfg, M_DIR_COUNT) == 2u32
+
+            let worker = s_alloc(mut sc, 16u64)
+            let _ = guest_wr_u64(worker, 0x99u64)
+            assert call_exp(mut st, DLL_RESUTILS, "ClusWorkerCheckTerminate", Win64Args.from_host_call(worker, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            let _ = call_exp(mut st, DLL_RESUTILS, "ClusWorkerTerminate", Win64Args.from_host_call(worker, 0u64, 0u64, 0u64, 0u64))
+            assert call_exp(mut st, DLL_RESUTILS, "ClusWorkerCheckTerminate", Win64Args.from_host_call(worker, 0u64, 0u64, 0u64, 0u64)) == 1u64
+            assert m_r32(cfg, M_WAIT_COUNT) == 1u32 && m_r32(cfg, M_CLOSE_COUNT) == 1u32
+            assert call_exp(mut st, DLL_RESUTILS, "ResUtilFindDependentDiskResourceDriveLetter", Win64Args.zero()) == ERROR_FILE_NOT_FOUND.to_u64()
+
+            st.destroy_with_host()
+        }
+        scratch_free(sc)
+    }
+}

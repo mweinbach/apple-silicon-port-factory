@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ntdsapi.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/ntdsapi/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `ntdsapi.dll` implementation: RFC-compliant SPN formatting and parsing,
+/// IPv4/IPv6 detection, `DsGetSpn`/`DsFreeSpnArray`, syntactical
+/// `DsCrackNames`/`DsFreeNameResult`, RDN quoting/unquoting, mangled RDN/DN
+/// detection, bind/unbind, and free helpers.
+namespace win32_t3_ad_clus
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return false }
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 { return false }
+        if p.len() > 1u64 && p.starts_with("0") { return false }
+        let .Some(v) = parse_u64_digits(p) else { return false }
+        if v > 255u64 { return false }
+    }
+    true
+}
+
+priv fn is_ipv4_with_optional_port(s: str) -> bool {
+    let host: str = match str_split_once_byte(s, ':') {
+        .Some((h, port_str)) => {
+            if parse_u16_digits(port_str).is_none() { return false }
+            move h
+        }
+        .None => s.clone()
+    }
+    is_valid_ipv4(host)
+}
+
+priv fn is_valid_ipv6_group(g: str) -> bool {
+    if g.is_empty() || g.len() > 4u64 { return false }
+    let raw: [u8] = g
+    for i in 0u64..raw.len() {
+        if !is_ascii_hex_byte(raw[i]) { return false }
+    }
+    true
+}
+
+priv fn count_ipv6_groups(seg: str, allow_v4_tail: bool) -> Option<u64> {
+    if seg.is_empty() { return .Some(0u64) }
+    let parts = seg.split(":")
+    let total: u64 = 0u64
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if allow_v4_tail && i + 1u64 == parts.len() && p.contains(".") {
+            if !is_valid_ipv4(p) { return .None }
+            total += 2u64
+        } else {
+            if !is_valid_ipv6_group(p) { return .None }
+            total += 1u64
+        }
+    }
+    .Some(total)
+}
+
+priv fn is_valid_ipv6(s: str) -> bool {
+    if s.is_empty() { return false }
+    match try s.find("::") {
+        .Ok(pos) => {
+            let left: str = s[0u64..pos].clone()
+            let right: str = s[(pos + 2u64)..s.len()].clone()
+            if right.contains("::") { return false }
+            let .Some(lc) = count_ipv6_groups(left, false) else { return false }
+            let .Some(rc) = count_ipv6_groups(right, true) else { return false }
+            lc + rc < 8u64
+        }
+        .Err(_) => {
+            let .Some(c) = count_ipv6_groups(s, true) else { return false }
+            c == 8u64
+        }
+    }
+}
+
+priv fn is_ipv6_with_optional_scope_or_port(s: str) -> bool {
+    let trimmed: str = if s.starts_with("[") {
+        let rest: str = s[1u64..s.len()].clone()
+        let .Some((inside, after)) = str_split_once_byte(rest, ']') else { return false }
+        if !after.is_empty() {
+            if !after.starts_with(":") { return false }
+            let port_s: str = after[1u64..after.len()].clone()
+            if parse_u16_digits(port_s).is_none() { return false }
+        }
+        move inside
+    } else {
+        s.clone()
+    }
+    let addr: str = match str_split_once_byte(trimmed, '%') {
+        .Some((a, scope)) => {
+            if parse_u32_digits(scope).is_none() { return false }
+            move a
+        }
+        .None => move trimmed
+    }
+    is_valid_ipv6(addr)
+}
+
+priv fn is_ip_address(s: str) -> bool {
+    is_ipv4_with_optional_port(s) || is_ipv6_with_optional_scope_or_port(s)
+}
+
+priv fn format_spn(
+    svc_class: str,
+    svc_name: str,
+    inst_name: Option<str>,
+    inst_port: u16,
+    referrer: Option<str>,
+) -> str {
+    let out = "$svc_class/"
+    let has_inst = inst_name.is_some()
+    match inst_name {
+        .Some(inst) => out.push(inst)
+        .None => out.push(svc_name)
+    }
+    if inst_port != 0u16 {
+        out.push(":")
+        std.text.push_u64(mut out, inst_port.to_u64())
+    }
+    if has_inst {
+        out.push("/")
+        out.push(svc_name)
+    }
+    if referrer is .Some(ref_s) && is_ip_address(svc_name) {
+        out.push("/")
+        out.push(ref_s)
+    }
+    move out
+}
+
+priv struct CrackedSpn {
+    service_class: str
+    instance_name: str
+    service_name: str
+    instance_port: u16
+}
+
+priv fn parse_spn(spn: str) -> Option<CrackedSpn> {
+    let .Some((svc_class, rest)) = str_split_once_byte(spn, '/') else { return .None }
+    if svc_class.is_empty() || rest.is_empty() { return .None }
+    let (inst_part, explicit_svc): (str, Option<str>) = match str_split_once_byte(rest, '/') {
+        .Some((i, s)) => (move i, .Some(move s))
+        .None => (move rest, .None)
+    }
+    if inst_part.is_empty() { return .None }
+    let (inst_host, port): (str, u16) = if inst_part.starts_with("[") {
+        let after_lb: str = inst_part[1u64..inst_part.len()].clone()
+        let .Some((inside, after)) = str_split_once_byte(after_lb, ']') else { return .None }
+        if after.starts_with(":") {
+            let ps: str = after[1u64..after.len()].clone()
+            let .Some(p) = parse_u16_digits(ps) else { return .None }
+            ("[$inside]", p)
+        } else if after.is_empty() {
+            (move inst_part, 0u16)
+        } else {
+            return .None
+        }
+    } else if str_rsplit_once_byte(inst_part, ':') is .Some((h, p_str)) {
+        if !h.is_empty() && is_ascii_digits(p_str) {
+            let .Some(p) = parse_u16_digits(p_str) else { return .None }
+            (move h, p)
+        } else {
+            (move inst_part, 0u16)
+        }
+    } else {
+        (move inst_part, 0u16)
+    }
+    let service_name: str = match explicit_svc {
+        .Some(s) => {
+            if s.is_empty() { return .None }
+            move s
+        }
+        .None => inst_host.clone()
+    }
+    .Some(CrackedSpn {
+        service_class: move svc_class
+        instance_name: move inst_host
+        service_name: move service_name
+        instance_port: port
+    })
+}
+
+priv fn crack_name_syntactical(name: str, offered: u32, desired: u32) -> (u32, Option<str>, Option<str>) {
+    if offered == DS_FQDN_1779_NAME
+        && (desired == DS_CANONICAL_NAME || desired == DS_CANONICAL_NAME_EX || desired == DS_DNS_DOMAIN_NAME)
+    {
+        let dcs: Vec<str> = []
+        let rdns: Vec<str> = []
+        let parts = name.split(",")
+        for i in 0u64..parts.len() {
+            let trimmed = parts[i].trim()
+            let .Some((k_raw, v_raw)) = str_split_once_byte(trimmed, '=') else {
+                return (DS_NAME_ERROR_NO_SYNTACTICAL_MAPPING, .None, .None)
+            }
+            let k = k_raw.trim()
+            let v = v_raw.trim()
+            if str_eq_ci(k, "DC") { dcs.push(move v) } else { rdns.push(move v) }
+        }
+        if dcs.is_empty() { return (DS_NAME_ERROR_NO_SYNTACTICAL_MAPPING, .None, .None) }
+        let domain = std.text.join(dcs, ".")
+        if desired == DS_DNS_DOMAIN_NAME {
+            let d2 = domain.clone()
+            return (DS_NAME_NO_ERROR, .Some(move domain), .Some(move d2))
+        }
+        let rev: Vec<str> = []
+        let j = rdns.len()
+        while j > 0u64 {
+            j -= 1u64
+            rev.push(rdns[j].clone())
+        }
+        let canon: str = if rev.is_empty() {
+            "$domain/"
+        } else if desired == DS_CANONICAL_NAME_EX {
+            let last = (try rev.pop()).ok() ?? ""
+            if rev.is_empty() {
+                "$domain\n$last"
+            } else {
+                let mid = std.text.join(rev, "/")
+                "$domain/$mid\n$last"
+            }
+        } else {
+            let joined = std.text.join(rev, "/")
+            "$domain/$joined"
+        }
+        return (DS_NAME_NO_ERROR, .Some(move domain), .Some(move canon))
+    }
+    if offered == DS_NT4_ACCOUNT_NAME && desired == DS_NT4_ACCOUNT_NAME {
+        if str_split_once_byte(name, '\\') is .Some((dom, _)) {
+            return (DS_NAME_NO_ERROR, .Some(move dom), .Some(name.clone()))
+        }
+    }
+    if offered == DS_USER_PRINCIPAL_NAME && desired == DS_USER_PRINCIPAL_NAME {
+        if str_split_once_byte(name, '@') is .Some((_, dom)) {
+            return (DS_NAME_NO_ERROR, .Some(move dom), .Some(name.clone()))
+        }
+    }
+    (DS_NAME_ERROR_NO_SYNTACTICAL_MAPPING, .None, .None)
+}
+
+// ---------------------------------------------------------------------------
+// SPN exports
+// ---------------------------------------------------------------------------
+
+priv fn finish_spn_w(formatted: str, len_va: u64, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let needed = (win32_rt_base.utf16_code_unit_len(formatted) + 1u64).to_u32()
+    let avail = guest_rd_u32(len_va) ?? 0u32
+    let _ = guest_wr_u32(len_va, needed)
+    if avail < needed || buf_va == 0u64 { return ERROR_BUFFER_OVERFLOW }
+    write_wide_z_trunc(buf_va, avail.to_u64(), formatted)
+    ERROR_SUCCESS
+}
+
+priv fn finish_spn_a(formatted: str, len_va: u64, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let needed = (formatted.len() + 1u64).to_u32()
+    let avail = guest_rd_u32(len_va) ?? 0u32
+    let _ = guest_wr_u32(len_va, needed)
+    if avail < needed || buf_va == 0u64 { return ERROR_BUFFER_OVERFLOW }
+    write_ansi_z_trunc(buf_va, avail.to_u64(), formatted)
+    ERROR_SUCCESS
+}
+
+priv fn ds_make_spn_w(
+    cls_va: u64,
+    name_va: u64,
+    inst_va: u64,
+    port: u16,
+    ref_va: u64,
+    len_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cls_va == 0u64 || name_va == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cls = read_wide_z(cls_va, DEFAULT_MAX_STR_LEN)
+    let name = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
+    let inst = read_wide_z_opt(inst_va, DEFAULT_MAX_STR_LEN)
+    let refr = read_wide_z_opt(ref_va, DEFAULT_MAX_STR_LEN)
+    finish_spn_w(format_spn(cls, name, inst, port, refr), len_va, buf_va)
+}
+
+priv fn ds_make_spn_a(
+    cls_va: u64,
+    name_va: u64,
+    inst_va: u64,
+    port: u16,
+    ref_va: u64,
+    len_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cls_va == 0u64 || name_va == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cls = read_ansi_z(cls_va, DEFAULT_MAX_STR_LEN)
+    let name = read_ansi_z(name_va, DEFAULT_MAX_STR_LEN)
+    let inst = read_ansi_z_opt(inst_va, DEFAULT_MAX_STR_LEN)
+    let refr = read_ansi_z_opt(ref_va, DEFAULT_MAX_STR_LEN)
+    finish_spn_a(format_spn(cls, name, inst, port, refr), len_va, buf_va)
+}
+
+priv fn ds_client_make_spn_w(cls_va: u64, name_va: u64, len_va: u64, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cls_va == 0u64 || name_va == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cls = read_wide_z(cls_va, DEFAULT_MAX_STR_LEN)
+    let target = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
+    finish_spn_w("$cls/$target", len_va, buf_va)
+}
+
+priv fn ds_client_make_spn_a(cls_va: u64, name_va: u64, len_va: u64, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cls_va == 0u64 || name_va == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cls = read_ansi_z(cls_va, DEFAULT_MAX_STR_LEN)
+    let target = read_ansi_z(name_va, DEFAULT_MAX_STR_LEN)
+    finish_spn_a("$cls/$target", len_va, buf_va)
+}
+
+priv fn write_cracked_w(val: str, pc_len: u64, out_buf: u64, mut overflow: bool) needs { port_guest_mem.GuestMemSys } {
+    if pc_len == 0u64 { return }
+    let needed = (win32_rt_base.utf16_code_unit_len(val) + 1u64).to_u32()
+    let avail = guest_rd_u32(pc_len) ?? 0u32
+    let _ = guest_wr_u32(pc_len, needed)
+    if out_buf == 0u64 { return }
+    if avail < needed { overflow = true } else { write_wide_z_trunc(out_buf, avail.to_u64(), val) }
+}
+
+priv fn write_cracked_a(val: str, pc_len: u64, out_buf: u64, mut overflow: bool) needs { port_guest_mem.GuestMemSys } {
+    if pc_len == 0u64 { return }
+    let needed = (val.len() + 1u64).to_u32()
+    let avail = guest_rd_u32(pc_len) ?? 0u32
+    let _ = guest_wr_u32(pc_len, needed)
+    if out_buf == 0u64 { return }
+    if avail < needed { overflow = true } else { write_ansi_z_trunc(out_buf, avail.to_u64(), val) }
+}
+
+priv fn ds_crack_spn_common(
+    spn: str,
+    wide: bool,
+    pc_cls: u64,
+    b_cls: u64,
+    pc_svc: u64,
+    b_svc: u64,
+    pc_inst: u64,
+    b_inst: u64,
+    p_port: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cr) = parse_spn(spn) else { return ERROR_INVALID_PARAMETER }
+    let ovf = false
+    if wide {
+        write_cracked_w(cr.service_class, pc_cls, b_cls, mut ovf)
+        write_cracked_w(cr.service_name, pc_svc, b_svc, mut ovf)
+        write_cracked_w(cr.instance_name, pc_inst, b_inst, mut ovf)
+    } else {
+        write_cracked_a(cr.service_class, pc_cls, b_cls, mut ovf)
+        write_cracked_a(cr.service_name, pc_svc, b_svc, mut ovf)
+        write_cracked_a(cr.instance_name, pc_inst, b_inst, mut ovf)
+    }
+    if p_port != 0u64 { let _ = guest_wr_u16(p_port, cr.instance_port) }
+    if ovf { ERROR_BUFFER_OVERFLOW } else { ERROR_SUCCESS }
+}
+
+priv fn ds_crack_spn_w(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if a.rcx == 0u64 { return ERROR_INVALID_PARAMETER }
+    ds_crack_spn_common(
+        read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN),
+        true,
+        a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+    )
+}
+
+priv fn ds_crack_spn_a(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if a.rcx == 0u64 { return ERROR_INVALID_PARAMETER }
+    ds_crack_spn_common(
+        read_ansi_z(a.rcx, DEFAULT_MAX_STR_LEN),
+        false,
+        a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+    )
+}
+
+priv fn ds_crack_spn2_w(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let c_spn = a.u32_arg(1u64)
+    if a.rcx == 0u64 || c_spn == 0u32 { return ERROR_INVALID_PARAMETER }
+    ds_crack_spn_common(
+        read_wide_len(a.rcx, c_spn.to_u64()),
+        true,
+        a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+    )
+}
+
+priv fn ds_crack_spn2_a(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let c_spn = a.u32_arg(1u64)
+    if a.rcx == 0u64 || c_spn == 0u32 { return ERROR_INVALID_PARAMETER }
+    ds_crack_spn_common(
+        read_ansi_len(a.rcx, c_spn.to_u64()),
+        false,
+        a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+    )
+}
+
+priv fn ds_crack_spn3_w(a: Win64Args) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let c_spn = a.u32_arg(1u64)
+    if a.rcx == 0u64 || c_spn == 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(cr) = parse_spn(read_wide_len(a.rcx, c_spn.to_u64())) else { return ERROR_INVALID_PARAMETER }
+    let ovf = false
+    write_cracked_w(cr.instance_name, a.r8, a.r9, mut ovf)
+    write_cracked_w(cr.service_class, a.arg(4u64), a.arg(5u64), mut ovf)
+    write_cracked_w(cr.service_name, a.arg(7u64), a.arg(8u64), mut ovf)
+    write_cracked_w("", a.arg(9u64), a.arg(10u64), mut ovf)
+    let p_port = a.arg(6u64)
+    if p_port != 0u64 { let _ = guest_wr_u16(p_port, cr.instance_port) }
+    if ovf { ERROR_BUFFER_OVERFLOW } else { ERROR_SUCCESS }
+}
+
+priv fn build_spn_list(
+    service_type: u32,
+    service_class: str,
+    service_name: Option<str>,
+    instance_port: u16,
+    instances: Vec<str>,
+    ports: Vec<u16>,
+    has_ports: bool,
+) -> Result<Vec<str>, u32> needs { AdClusHost } {
+    if service_class.is_empty() || service_type > DS_SPN_SERVICE { return .Err(ERROR_INVALID_PARAMETER) }
+    let svc_name = match service_name {
+        .Some(s) => if s.is_empty() { get_computer_name() } else { s.clone() }
+        .None => get_computer_name()
+    }
+    if instances.is_empty() {
+        let out: Vec<str> = []
+        out.push(format_spn(service_class, svc_name, .None, instance_port, .None))
+        return .Ok(move out)
+    }
+    let out: Vec<str> = Vec.with_capacity(instances.len())
+    for i in 0u64..instances.len() {
+        let port = if has_ports && i < ports.len() { ports[i] } else { instance_port }
+        let spn = if service_type == DS_SPN_DNS_HOST || service_type == DS_SPN_NB_HOST {
+            format_spn(service_class, instances[i], .None, port, .None)
+        } else {
+            format_spn(service_class, svc_name, .Some(instances[i].clone()), port, .None)
+        }
+        out.push(move spn)
+    }
+    .Ok(move out)
+}
+
+priv fn ds_get_spn_common(mut st: AdClusState, a: Win64Args, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let svc_type = a.u32_arg(0u64)
+    let cls_va = a.rdx
+    let sname_va = a.r8
+    let inst_port = a.u16_arg(3u64)
+    let c_inst = a.u16_arg(4u64).to_u64()
+    let p_inst = a.arg(5u64)
+    let p_ports = a.arg(6u64)
+    let pc_spn = a.arg(7u64)
+    let prpsz = a.arg(8u64)
+    if cls_va == 0u64 || pc_spn == 0u64 || prpsz == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(pc_spn, 0u32)
+    write_null_out(prpsz)
+    if c_inst > 0u64 && p_inst == 0u64 { return ERROR_INVALID_PARAMETER }
+
+    let cls = if wide { read_wide_z(cls_va, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(cls_va, DEFAULT_MAX_STR_LEN) }
+    let sname = if wide { read_wide_z_opt(sname_va, DEFAULT_MAX_STR_LEN) } else { read_ansi_z_opt(sname_va, DEFAULT_MAX_STR_LEN) }
+    let insts: Vec<str> = Vec.with_capacity(c_inst)
+    for i in 0u64..c_inst {
+        let p = guest_rd_u64(p_inst + i * 8u64) ?? 0u64
+        insts.push(if wide { read_wide_z(p, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(p, DEFAULT_MAX_STR_LEN) })
+    }
+    let ports: Vec<u16> = []
+    let has_ports = p_ports != 0u64 && c_inst > 0u64
+    if has_ports {
+        for i in 0u64..c_inst {
+            ports.push(guest_rd_u16(p_ports + i * 2u64) ?? 0u16)
+        }
+    }
+    let list = match build_spn_list(svc_type, cls, sname, inst_port, insts, ports, has_ports) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let arr = mem_alloc(mut st, list.len() * 8u64, true)
+    if arr == 0u64 { return ERROR_OUTOFMEMORY }
+    for i in 0u64..list.len() {
+        let sp = if wide { alloc_wide_on_heap(mut st, list[i]) } else { alloc_ansi_on_heap(mut st, list[i]) }
+        if sp == 0u64 {
+            ds_free_spn_array(mut st, low_u32(i), arr)
+            return ERROR_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(arr + i * 8u64, sp)
+    }
+    let _ = guest_wr_u32(pc_spn, low_u32(list.len()))
+    let _ = guest_wr_u64(prpsz, arr)
+    ERROR_SUCCESS
+}
+
+priv fn ds_free_spn_array(mut st: AdClusState, c_spn: u32, rpsz: u64) needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if rpsz == 0u64 { return }
+    for i in 0u64..c_spn.to_u64() {
+        let s = guest_rd_u64(rpsz + i * 8u64) ?? 0u64
+        if s != 0u64 { mem_free(mut st, s) }
+    }
+    mem_free(mut st, rpsz)
+}
+
+// ---------------------------------------------------------------------------
+// DsBind / DsUnBind / DsCrackNames / DsFreeNameResult
+// ---------------------------------------------------------------------------
+
+priv fn ds_bind_null(handle_out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if handle_out == 0u64 { return ERROR_INVALID_PARAMETER }
+    write_null_out(handle_out)
+    ERROR_NO_SUCH_DOMAIN
+}
+
+priv fn ds_unbind(ph_ds: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ph_ds == 0u64 { return ERROR_INVALID_PARAMETER }
+    write_null_out(ph_ds)
+    ERROR_SUCCESS
+}
+
+priv fn ds_crack_names_common(mut st: AdClusState, a: Win64Args, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let handle = a.rcx
+    let flags = a.u32_arg(1u64)
+    let offered = a.u32_arg(2u64)
+    let desired = a.u32_arg(3u64)
+    let num = a.u32_arg(4u64)
+    let names_va = a.arg(5u64)
+    let result_out = a.arg(6u64)
+    if result_out == 0u64 || (num > 0u32 && names_va == 0u64) { return ERROR_INVALID_PARAMETER }
+    write_null_out(result_out)
+    let syntactical = (flags & DS_NAME_FLAG_SYNTACTICAL_ONLY) != 0u32
+    if !syntactical && handle == 0u64 { return ERROR_INVALID_HANDLE }
+    if !syntactical { return ERROR_NO_SUCH_DOMAIN }
+    let res = mem_alloc(mut st, 16u64, true)
+    if res == 0u64 { return ERROR_OUTOFMEMORY }
+    let items = if num > 0u32 {
+        let p = mem_alloc(mut st, num.to_u64() * 24u64, true)
+        if p == 0u64 {
+            mem_free(mut st, res)
+            return ERROR_OUTOFMEMORY
+        }
+        p
+    } else { 0u64 }
+    for i in 0u64..num.to_u64() {
+        let raw_ptr = guest_rd_u64(names_va + i * 8u64) ?? 0u64
+        let input = if wide { read_wide_z(raw_ptr, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(raw_ptr, DEFAULT_MAX_STR_LEN) }
+        let cracked = crack_name_syntactical(input, offered, desired)
+        let base = items + i * 24u64
+        let _ = guest_wr_u32(base, cracked.0)
+        if cracked.1 is .Some(dom) {
+            let p = if wide { alloc_wide_on_heap(mut st, dom) } else { alloc_ansi_on_heap(mut st, dom) }
+            let _ = guest_wr_u64(base + 8u64, p)
+        }
+        if cracked.2 is .Some(mapped) {
+            let p = if wide { alloc_wide_on_heap(mut st, mapped) } else { alloc_ansi_on_heap(mut st, mapped) }
+            let _ = guest_wr_u64(base + 16u64, p)
+        }
+    }
+    let _ = guest_wr_u32(res, num)
+    let _ = guest_wr_u64(res + 8u64, items)
+    let _ = guest_wr_u64(result_out, res)
+    ERROR_SUCCESS
+}
+
+priv fn ds_free_name_result(mut st: AdClusState, p_result: u64) needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if p_result == 0u64 { return }
+    let c_items = guest_rd_u32(p_result) ?? 0u32
+    let r_items = guest_rd_u64(p_result + 8u64) ?? 0u64
+    if r_items != 0u64 {
+        for i in 0u64..c_items.to_u64() {
+            let base = r_items + i * 24u64
+            let dom = guest_rd_u64(base + 8u64) ?? 0u64
+            let nm = guest_rd_u64(base + 16u64) ?? 0u64
+            if dom != 0u64 { mem_free(mut st, dom) }
+            if nm != 0u64 { mem_free(mut st, nm) }
+        }
+        mem_free(mut st, r_items)
+    }
+    mem_free(mut st, p_result)
+}
+
+// ---------------------------------------------------------------------------
+// RDN quoting / unquoting & mangled DN helpers
+// ---------------------------------------------------------------------------
+
+priv fn quote_rdn_str(input: str) -> str {
+    let raw: [u8] = input
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 4u64)
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        let esc = c == ',' || c == '+' || c == '"' || c == '\\' || c == '<' || c == '>' || c == ';'
+            || (i == 0u64 && (c == ' ' || c == '#'))
+            || (i + 1u64 == raw.len() && c == ' ')
+        if esc { b.push_byte('\\') }
+        b.push_byte(c)
+    }
+    (try b.to_str()).ok() ?? input.clone()
+}
+
+priv fn unquote_rdn_str(input: str) -> str {
+    let raw: [u8] = input
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '\\' {
+            if i + 1u64 < raw.len() {
+                b.push_byte(raw[i + 1u64])
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            b.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    (try b.to_str()).ok() ?? input.clone()
+}
+
+priv fn ds_quote_or_unquote_rdn(
+    in_len: u32,
+    in_va: u64,
+    out_len_va: u64,
+    out_va: u64,
+    wide: bool,
+    quote: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_len_va == 0u64 || (in_len > 0u32 && in_va == 0u64) { return ERROR_INVALID_PARAMETER }
+    let src = if wide { read_wide_len(in_va, in_len.to_u64()) } else { read_ansi_len(in_va, in_len.to_u64()) }
+    let res = if quote { quote_rdn_str(src) } else { unquote_rdn_str(src) }
+    let avail = (guest_rd_u32(out_len_va) ?? 0u32).to_u64()
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(res)
+        let _ = guest_wr_u32(out_len_va, low_u32(units.len()))
+        if avail < units.len() || out_va == 0u64 { return ERROR_BUFFER_OVERFLOW }
+        for i in 0u64..units.len() { let _ = guest_wr_u16(out_va + i * 2u64, units[i]) }
+    } else {
+        let bytes: [u8] = res
+        let _ = guest_wr_u32(out_len_va, low_u32(bytes.len()))
+        if avail < bytes.len() || out_va == 0u64 { return ERROR_BUFFER_OVERFLOW }
+        let _ = guest_write_bytes(out_va, bytes)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn is_mangled_str(s: str) -> i32 {
+    if s.contains("\nDEL:") || s.contains("\nCNF:") { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn ds_get_dc_info_fail(c_out: u64, info_out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if c_out != 0u64 { let _ = guest_wr_u32(c_out, 0u32) }
+    write_null_out(info_out)
+    ERROR_NO_SUCH_DOMAIN
+}
+
+priv fn ds_null_ret(out_va: u64, code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out_va)
+    code
+}

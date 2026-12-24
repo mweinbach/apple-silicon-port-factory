@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{activeds,adsldp,adsldpc,clusapi,
+// dsquery,dsrole,dsuiext,ntdsapi,objsel,resutils}.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/<name>/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Public ABI constants, slot `0xA9` dispatch-band bounds, canonical DLL keys,
+/// `HRESULT`/Win32/ADSI/LDAP/CLUSPROP/DSOP/NTDS codes, GUIDs, `Win64Args`,
+/// internal COM interface/vtable indices, and descriptor records for
+/// `win32_t3_ad_clus`.
+///
+/// Defines zero `*_TAG: u64` top-byte handle constants; all opaque handle bases
+/// use the `0x00` top byte and dense `u32` / `u64` IDs.
+namespace win32_t3_ad_clus
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Dispatch-band reservation (Wave W5 slot 0xA9, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+/// Reserved Wave W5 slot `0xA9` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A900_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0xA9` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_AA00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `.FnPtr` primary exports across all 10 DLLs.
+pub const EXPORT_COUNT: u64 = 523u64
+/// Number of exported global data symbols (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Total fixed-ordinal named exports (`24` in `activeds.dll` + `13` in `dsquery.dll`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 37u64
+/// Total `(dll, ExportKey)` bindings registered on an empty `DllRegistry` (`523 + 37`).
+pub const TOTAL_REGISTRY_BINDINGS: u64 = 560u64
+/// Exclusive upper bound of primary export dispatch tokens (`0xFFFF_4000_A900_20B0`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First dense slot index reserved for internal COM vtable method tokens.
+pub const VTABLE_BASE_INDEX: u64 = 1024u64
+/// Number of unique internal COM vtable method dispatch tokens (`0..81`).
+pub const VTABLE_SLOT_COUNT: u64 = 81u64
+/// Exclusive upper slot index of internal COM vtable method tokens.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Base VA of the internal COM vtable method sub-band (`0xFFFF_4000_A900_4000`).
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper VA of the internal COM vtable method sub-band (`0xFFFF_4000_A900_4510`).
+pub const VTABLE_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound covering both primary exports and internal COM vtable tokens.
+pub const DISPATCH_END: u64 = VTABLE_END
+
+/// Maximum Win64 argument arity (`ntdsapi.dll!DsCrackSpn3W` = 11 args).
+pub const MAX_ARITY: u64 = 11u64
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+/// Default bounded guest string scan length (matches Rust `DEFAULT_MAX_STR_LEN`).
+pub const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+
+// Opaque handle bases (`0x00` top byte, never `*_TAG`).
+priv const CLUSTER_HANDLE_BASE: u64 = 0x0000_0000_C100_0001u64
+priv const CLUSTER_ENUM_HANDLE_BASE: u64 = 0x0000_0000_C1E0_0001u64
+priv const LDAP_SEARCH_HANDLE_BASE: u64 = 0x0000_0000_0AD5_0001u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `db/win32_apis.tsv` and `port_manifest.dll_map`)
+// ---------------------------------------------------------------------------
+
+pub const DLL_ACTIVEDS: str = "activeds.dll"
+pub const DLL_ADSLDP: str = "adsldp.dll"
+pub const DLL_ADSLDPC: str = "adsldpc.dll"
+pub const DLL_CLUSAPI: str = "clusapi.dll"
+pub const DLL_DSQUERY: str = "dsquery.dll"
+pub const DLL_DSROLE: str = "dsrole.dll"
+pub const DLL_DSUIEXT: str = "dsuiext.dll"
+pub const DLL_NTDSAPI: str = "ntdsapi.dll"
+pub const DLL_OBJSEL: str = "objsel.dll"
+pub const DLL_RESUTILS: str = "resutils.dll"
+
+/// All 10 canonical lowercase DLL keys owned by slot `0xA9`.
+pub const SLICE_DLL_NAMES: [str; 10] = [
+    DLL_ACTIVEDS
+    DLL_ADSLDP
+    DLL_ADSLDPC
+    DLL_CLUSAPI
+    DLL_DSQUERY
+    DLL_DSROLE
+    DLL_DSUIEXT
+    DLL_NTDSAPI
+    DLL_OBJSEL
+    DLL_RESUTILS
+]
+
+/// All 10 canonical DLL keys newly required in `port_runner`'s `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 10] = [
+    DLL_ACTIVEDS
+    DLL_ADSLDP
+    DLL_ADSLDPC
+    DLL_CLUSAPI
+    DLL_DSQUERY
+    DLL_DSROLE
+    DLL_DSUIEXT
+    DLL_NTDSAPI
+    DLL_OBJSEL
+    DLL_RESUTILS
+]
+
+// ---------------------------------------------------------------------------
+// Public ABI records & Win64Args
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for an exported global data symbol (`data_exports` returns empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a fixed-ordinal export binding.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: Option<str>
+    pub ordinal_only: bool
+    pub id: u32
+}
+
+/// Win64 integer/pointer call frame (`rcx..r9` plus `HostCall` `rsp`).
+/// All 523 exports and all 81 COM vtable tokens use GPRs/stack only (zero XMM
+/// `f32`/`f64` arguments or returns).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct an all-zero `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` from a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a raw callee-entry frame (`[rsp]` is return VA).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+/// Construct `Win64Args` from `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read Win64 stack argument `4 + k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+/// Read 0-based Win64 argument `index` (`0..3` from `rcx..r9`, `>=4` from stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / ADSI / DS / LDAP error constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const DISP_E_TYPEMISMATCH: i32 = 0x8002_0005u32.cast_signed()
+
+pub const E_ADS_BAD_PATHNAME: i32 = 0x8000_5000u32.cast_signed()
+pub const E_ADS_PROPERTY_NOT_SUPPORTED: i32 = 0x8000_5006u32.cast_signed()
+pub const E_ADS_BAD_PARAMETER: i32 = 0x8000_5008u32.cast_signed()
+pub const E_ADS_CANT_CONVERT_DATATYPE: i32 = 0x8000_500Cu32.cast_signed()
+pub const E_ADS_PROPERTY_NOT_FOUND: i32 = 0x8000_500Du32.cast_signed()
+pub const E_ADS_COLUMN_NOT_SET: i32 = 0x8000_5010u32.cast_signed()
+pub const S_ADS_ERRORSOCCURRED: i32 = 0x0000_5011i32
+pub const S_ADS_NOMORE_ROWS: i32 = 0x0000_5012i32
+pub const S_ADS_NOMORE_COLUMNS: i32 = 0x0000_5013i32
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_CONNECTION_UNAVAIL: u32 = 1201u32
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_LOGON_FAILURE: u32 = 1326u32
+pub const ERROR_NONE_MAPPED: u32 = 1332u32
+pub const ERROR_CANT_ACCESS_DOMAIN_INFO: u32 = 1351u32
+pub const ERROR_NO_SUCH_DOMAIN: u32 = 1355u32
+pub const ERROR_INVALID_INDEX: u32 = 1413u32
+pub const ERROR_TIMEOUT: u32 = win32_abi_core.ERROR_TIMEOUT
+pub const INFINITE_MS: u32 = win32_abi_core.INFINITE
+pub const WAIT_FAILED: u32 = win32_abi_core.WAIT_FAILED
+
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_READ: u32 = 0x20019u32
+pub const CLSCTX_INPROC_SERVER: u32 = 1u32
+pub const LDAP_OPT_PROTOCOL_VERSION: u32 = 0x0011u32
+pub const LDAP_SERVER_DOWN: u32 = 0x51u32
+pub const LDAP_NOT_SUPPORTED: u32 = 0x5Cu32
+
+pub const ADS_SECURE_AUTHENTICATION: u32 = 0x1u32
+
+// ADS_SETTYPE_ENUM
+pub const ADS_SETTYPE_FULL: i32 = 1i32
+pub const ADS_SETTYPE_PROVIDER: i32 = 2i32
+pub const ADS_SETTYPE_SERVER: i32 = 3i32
+pub const ADS_SETTYPE_DN: i32 = 4i32
+
+// ADS_FORMAT_ENUM
+pub const ADS_FORMAT_WINDOWS: i32 = 1i32
+pub const ADS_FORMAT_WINDOWS_NO_SERVER: i32 = 2i32
+pub const ADS_FORMAT_WINDOWS_DN: i32 = 3i32
+pub const ADS_FORMAT_WINDOWS_PARENT: i32 = 4i32
+pub const ADS_FORMAT_X500: i32 = 5i32
+pub const ADS_FORMAT_X500_NO_SERVER: i32 = 6i32
+pub const ADS_FORMAT_X500_DN: i32 = 7i32
+pub const ADS_FORMAT_X500_PARENT: i32 = 8i32
+pub const ADS_FORMAT_SERVER: i32 = 9i32
+pub const ADS_FORMAT_PROVIDER: i32 = 10i32
+pub const ADS_FORMAT_LEAF: i32 = 11i32
+
+// ADS_ESCAPEDMODE_ENUM
+pub const ADS_ESCAPEDMODE_DEFAULT: i32 = 1i32
+pub const ADS_ESCAPEDMODE_ON: i32 = 2i32
+pub const ADS_ESCAPEDMODE_OFF: i32 = 3i32
+pub const ADS_ESCAPEDMODE_OFF_EX: i32 = 4i32
+
+// ADSTYPEENUM
+pub const ADSTYPE_INVALID: u32 = 0u32
+pub const ADSTYPE_DN_STRING: u32 = 1u32
+pub const ADSTYPE_CASE_EXACT_STRING: u32 = 2u32
+pub const ADSTYPE_CASE_IGNORE_STRING: u32 = 3u32
+pub const ADSTYPE_PRINTABLE_STRING: u32 = 4u32
+pub const ADSTYPE_NUMERIC_STRING: u32 = 5u32
+pub const ADSTYPE_BOOLEAN: u32 = 6u32
+pub const ADSTYPE_INTEGER: u32 = 7u32
+pub const ADSTYPE_OCTET_STRING: u32 = 8u32
+pub const ADSTYPE_UTC_TIME: u32 = 9u32
+pub const ADSTYPE_LARGE_INTEGER: u32 = 10u32
+pub const ADSTYPE_NT_SECURITY_DESCRIPTOR: u32 = 25u32
+pub const ADSTYPE_DN_WITH_BINARY: u32 = 27u32
+pub const ADSTYPE_DN_WITH_STRING: u32 = 28u32
+
+// VARTYPE constants
+pub const VAR_EMPTY: u16 = 0u16
+pub const VAR_NULL: u16 = 1u16
+pub const VAR_I2: u16 = 2u16
+pub const VAR_I4: u16 = 3u16
+pub const VAR_R4: u16 = 4u16
+pub const VAR_R8: u16 = 5u16
+pub const VAR_CY: u16 = 6u16
+pub const VAR_DATE: u16 = 7u16
+pub const VAR_BSTR: u16 = 8u16
+pub const VAR_ERROR: u16 = 10u16
+pub const VAR_BOOL: u16 = 11u16
+pub const VAR_VARIANT: u16 = 12u16
+pub const VAR_DECIMAL: u16 = 14u16
+pub const VAR_I1: u16 = 16u16
+pub const VAR_UI1: u16 = 17u16
+pub const VAR_UI2: u16 = 18u16
+pub const VAR_UI4: u16 = 19u16
+pub const VAR_I8: u16 = 20u16
+pub const VAR_UI8: u16 = 21u16
+pub const VAR_INT: u16 = 22u16
+pub const VAR_UINT: u16 = 23u16
+pub const VAR_LPWSTR: u16 = 31u16
+pub const VAR_BLOB: u16 = 65u16
+pub const VAR_ARRAY: u16 = 0x2000u16
+
+// Win32 Registry types
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+
+// CLUSPROP_FORMAT_*
+pub const CLUSPROP_FORMAT_UNKNOWN: u32 = 0u32
+pub const CLUSPROP_FORMAT_BINARY: u32 = 1u32
+pub const CLUSPROP_FORMAT_DWORD: u32 = 2u32
+pub const CLUSPROP_FORMAT_SZ: u32 = 3u32
+pub const CLUSPROP_FORMAT_EXPAND_SZ: u32 = 4u32
+pub const CLUSPROP_FORMAT_MULTI_SZ: u32 = 5u32
+pub const CLUSPROP_FORMAT_ULARGE_INTEGER: u32 = 6u32
+pub const CLUSPROP_FORMAT_LONG: u32 = 7u32
+pub const CLUSPROP_FORMAT_EXPANDED_SZ: u32 = 8u32
+pub const CLUSPROP_FORMAT_SECURITY_DESCRIPTOR: u32 = 9u32
+pub const CLUSPROP_FORMAT_LARGE_INTEGER: u32 = 10u32
+pub const CLUSPROP_FORMAT_WORD: u32 = 11u32
+pub const CLUSPROP_FORMAT_FILETIME: u32 = 12u32
+
+// CLUSPROP_SYNTAX_*
+pub const CLUSPROP_SYNTAX_ENDMARK: u32 = 0x0000_0000u32
+pub const CLUSPROP_SYNTAX_NAME: u32 = 0x0004_0003u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_BINARY: u32 = 0x0001_0001u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_DWORD: u32 = 0x0001_0002u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_SZ: u32 = 0x0001_0003u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_EXPAND_SZ: u32 = 0x0001_0004u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_MULTI_SZ: u32 = 0x0001_0005u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_ULARGE_INTEGER: u32 = 0x0001_0006u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_LONG: u32 = 0x0001_0007u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_EXPANDED_SZ: u32 = 0x0001_0008u32
+pub const CLUSPROP_SYNTAX_LIST_VALUE_LARGE_INTEGER: u32 = 0x0001_000Au32
+
+// RESUTIL_PROPITEM_*
+pub const RESUTIL_PROPITEM_READ_ONLY: u32 = 0x0000_0001u32
+pub const RESUTIL_PROPITEM_REQUIRED: u32 = 0x0000_0002u32
+pub const RESUTIL_PROPITEM_SIGNED: u32 = 0x0000_0004u32
+
+// Cluster & DSROLE constants
+pub const CLUSTER_STATE_NOT_INSTALLED: u32 = 0x00u32
+pub const DSROLE_PRIMARY_DOMAIN_INFO_BASIC: u32 = 1u32
+pub const DSROLE_UPGRADE_STATUS: u32 = 2u32
+pub const DSROLE_OPERATION_STATE: u32 = 3u32
+pub const DSROLE_ROLE_STANDALONE_WORKSTATION: u32 = 0u32
+pub const DSROLE_SERVER_UNKNOWN: u32 = 0u32
+pub const DSROLE_OPERATION_IDLE: u32 = 0u32
+
+// ntdsapi constants
+pub const DS_NAME_FLAG_SYNTACTICAL_ONLY: u32 = 0x1u32
+pub const DS_FQDN_1779_NAME: u32 = 1u32
+pub const DS_NT4_ACCOUNT_NAME: u32 = 2u32
+pub const DS_CANONICAL_NAME: u32 = 7u32
+pub const DS_USER_PRINCIPAL_NAME: u32 = 8u32
+pub const DS_CANONICAL_NAME_EX: u32 = 9u32
+pub const DS_DNS_DOMAIN_NAME: u32 = 12u32
+pub const DS_NAME_NO_ERROR: u32 = 0u32
+pub const DS_NAME_ERROR_NO_SYNTACTICAL_MAPPING: u32 = 6u32
+pub const DS_SPN_DNS_HOST: u32 = 0u32
+pub const DS_SPN_NB_HOST: u32 = 2u32
+pub const DS_SPN_SERVICE: u32 = 5u32
+
+// ---------------------------------------------------------------------------
+// GUIDs (COM CLSIDs and IIDs)
+// ---------------------------------------------------------------------------
+
+priv fn mk_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+pub fn iid_iunknown() -> port_bytes.Guid {
+    mk_guid(0x0000_0000u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+pub fn iid_iclass_factory() -> port_bytes.Guid {
+    mk_guid(0x0000_0001u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+pub fn iid_idispatch() -> port_bytes.Guid {
+    mk_guid(0x0002_0400u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+pub fn iid_ienum_variant() -> port_bytes.Guid {
+    mk_guid(0x0002_0404u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+pub fn iid_iparse_display_name() -> port_bytes.Guid {
+    mk_guid(0x0000_011Au32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+// activeds
+pub fn clsid_pathname() -> port_bytes.Guid {
+    mk_guid(0x080D_0D78u32, 0xF421u16, 0x11D0u16, [0xA3u8, 0x6Eu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB9u8, 0x50u8, 0xDCu8])
+}
+pub fn clsid_dn_with_string() -> port_bytes.Guid {
+    mk_guid(0x3348_57CCu32, 0xF934u16, 0x11D2u16, [0xBAu8, 0x96u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0xD0u8, 0xD1u8])
+}
+pub fn clsid_dn_with_binary() -> port_bytes.Guid {
+    mk_guid(0x7E99_C0A3u32, 0xF935u16, 0x11D2u16, [0xBAu8, 0x96u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0xD0u8, 0xD1u8])
+}
+pub fn iid_iads_pathname() -> port_bytes.Guid {
+    mk_guid(0xD592_AED4u32, 0xF420u16, 0x11D0u16, [0xA3u8, 0x6Eu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB9u8, 0x50u8, 0xDCu8])
+}
+pub fn iid_iads_dn_with_binary() -> port_bytes.Guid {
+    mk_guid(0x7E99_C0A2u32, 0xF935u16, 0x11D2u16, [0xBAu8, 0x96u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0xD0u8, 0xD1u8])
+}
+pub fn iid_iads_dn_with_string() -> port_bytes.Guid {
+    mk_guid(0x370D_F02Eu32, 0xF934u16, 0x11D2u16, [0xBAu8, 0x96u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0xD0u8, 0xD1u8])
+}
+pub fn iid_iads_open_ds_object() -> port_bytes.Guid {
+    mk_guid(0xDDF2_891Eu32, 0x0F9Cu16, 0x11D0u16, [0x8Au8, 0xD4u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xD5u8, 0x03u8])
+}
+
+// adsldp
+pub fn clsid_ldap() -> port_bytes.Guid {
+    mk_guid(0x228D_9A81u32, 0xC302u16, 0x11CFu16, [0x9Au8, 0xA4u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Au8, 0x56u8, 0x91u8])
+}
+pub fn clsid_ldap_namespace() -> port_bytes.Guid {
+    mk_guid(0x228D_9A82u32, 0xC302u16, 0x11CFu16, [0x9Au8, 0xA4u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Au8, 0x56u8, 0x91u8])
+}
+pub fn clsid_ad_system_info() -> port_bytes.Guid {
+    mk_guid(0x50B6_327Fu32, 0xAFD1u16, 0x11D2u16, [0x9Cu8, 0xB9u8, 0x00u8, 0x00u8, 0xF8u8, 0x7Au8, 0x36u8, 0x9Eu8])
+}
+pub fn iid_iads() -> port_bytes.Guid {
+    mk_guid(0xFD82_56D0u32, 0xFD15u16, 0x11CEu16, [0xABu8, 0xC4u8, 0x02u8, 0x60u8, 0x8Cu8, 0x9Eu8, 0x75u8, 0x53u8])
+}
+pub fn iid_iads_object_options() -> port_bytes.Guid {
+    mk_guid(0x46F1_4FDAu32, 0x232Bu16, 0x11D1u16, [0xA8u8, 0x08u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xD5u8, 0xA8u8])
+}
+pub fn iid_idirectory_search() -> port_bytes.Guid {
+    mk_guid(0x109B_A8ECu32, 0x92F0u16, 0x11D0u16, [0xA7u8, 0x90u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xD5u8, 0xA8u8])
+}
+pub fn iid_idirectory_object() -> port_bytes.Guid {
+    mk_guid(0xE798_DE2Cu32, 0x22E4u16, 0x11D0u16, [0x84u8, 0xFEu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xD5u8, 0x03u8])
+}
+pub fn iid_iads_ad_system_info() -> port_bytes.Guid {
+    mk_guid(0x5BB1_1929u32, 0xAFD1u16, 0x11D2u16, [0x9Cu8, 0xB9u8, 0x00u8, 0x00u8, 0xF8u8, 0x7Au8, 0x36u8, 0x9Eu8])
+}
+
+// dsquery / dsuiext / objsel
+pub fn clsid_common_query() -> port_bytes.Guid {
+    mk_guid(0x83BC_5EC0u32, 0x6F2Au16, 0x11D0u16, [0xA1u8, 0xC4u8, 0x00u8, 0xAAu8, 0x00u8, 0xC1u8, 0x6Eu8, 0x65u8])
+}
+pub fn iid_icommon_query() -> port_bytes.Guid {
+    mk_guid(0xAB50_DEC0u32, 0x6F1Du16, 0x11D0u16, [0xA1u8, 0xC4u8, 0x00u8, 0xAAu8, 0x00u8, 0xC1u8, 0x6Eu8, 0x65u8])
+}
+pub fn clsid_ds_display_specifier() -> port_bytes.Guid {
+    mk_guid(0x1AB4_A8C0u32, 0x6A0Bu16, 0x11D2u16, [0xADu8, 0x49u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x1Au8, 0x86u8])
+}
+pub fn clsid_ds_object_picker() -> port_bytes.Guid {
+    mk_guid(0x17D6_CCD8u32, 0x3B7Bu16, 0x11D2u16, [0xB9u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xDBu8, 0xF7u8])
+}
+pub fn iid_ids_object_picker() -> port_bytes.Guid {
+    mk_guid(0x0C87_E64Eu32, 0x3B7Au16, 0x11D2u16, [0xB9u8, 0xE0u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xDBu8, 0xF7u8])
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM interface table indices (0..14) & vtable dispatch tokens (0..81)
+// ---------------------------------------------------------------------------
+
+priv const IFACE_CF: u64 = 0u64
+priv const IFACE_PATHNAME: u64 = 1u64
+priv const IFACE_DNB: u64 = 2u64
+priv const IFACE_DNS: u64 = 3u64
+priv const IFACE_ADSYSINFO: u64 = 4u64
+priv const IFACE_IADS: u64 = 5u64
+priv const IFACE_OPENDS: u64 = 6u64
+priv const IFACE_DIRSEARCH: u64 = 7u64
+priv const IFACE_DIROBJ: u64 = 8u64
+priv const IFACE_OBJOPTS: u64 = 9u64
+priv const IFACE_PARSE: u64 = 10u64
+priv const IFACE_COMMONQUERY: u64 = 11u64
+priv const IFACE_DISPSPEC: u64 = 12u64
+priv const IFACE_OBJPICKER: u64 = 13u64
+
+priv const VTOK_QI: u32 = 0u32
+priv const VTOK_ADDREF: u32 = 1u32
+priv const VTOK_RELEASE: u32 = 2u32
+priv const VTOK_DISP_GTIC: u32 = 3u32
+priv const VTOK_DISP_GTI: u32 = 4u32
+priv const VTOK_DISP_GION: u32 = 5u32
+priv const VTOK_DISP_INVOKE: u32 = 6u32
+priv const VTOK_CF_CREATE: u32 = 7u32
+priv const VTOK_CF_LOCK: u32 = 8u32
+priv const VTOK_PATH_SET: u32 = 9u32
+priv const VTOK_PATH_SET_DISP: u32 = 10u32
+priv const VTOK_PATH_RETRIEVE: u32 = 11u32
+priv const VTOK_PATH_NUM_ELEMS: u32 = 12u32
+priv const VTOK_PATH_GET_ELEM: u32 = 13u32
+priv const VTOK_PATH_ADD_LEAF: u32 = 14u32
+priv const VTOK_PATH_REM_LEAF: u32 = 15u32
+priv const VTOK_PATH_COPY: u32 = 16u32
+priv const VTOK_PATH_GET_ESC: u32 = 17u32
+priv const VTOK_PATH_GET_MODE: u32 = 18u32
+priv const VTOK_PATH_PUT_MODE: u32 = 19u32
+priv const VTOK_DNB_GET_BIN: u32 = 20u32
+priv const VTOK_DNB_PUT_BIN: u32 = 21u32
+priv const VTOK_DNB_GET_DN: u32 = 22u32
+priv const VTOK_DNB_PUT_DN: u32 = 23u32
+priv const VTOK_DNS_GET_STR: u32 = 24u32
+priv const VTOK_DNS_PUT_STR: u32 = 25u32
+priv const VTOK_DNS_GET_DN: u32 = 26u32
+priv const VTOK_DNS_PUT_DN: u32 = 27u32
+priv const VTOK_SI_USER: u32 = 28u32
+priv const VTOK_SI_COMPUTER: u32 = 29u32
+priv const VTOK_SI_DOMAIN_BSTR: u32 = 30u32
+priv const VTOK_SI_NATIVE: u32 = 31u32
+priv const VTOK_SI_DC_SITE: u32 = 32u32
+priv const VTOK_SI_REFRESH: u32 = 33u32
+priv const VTOK_SI_TREES: u32 = 34u32
+priv const VTOK_IADS_NAME: u32 = 35u32
+priv const VTOK_IADS_CLASS: u32 = 36u32
+priv const VTOK_IADS_GUID: u32 = 37u32
+priv const VTOK_IADS_PATH: u32 = 38u32
+priv const VTOK_IADS_PARENT: u32 = 39u32
+priv const VTOK_IADS_SCHEMA: u32 = 40u32
+priv const VTOK_IADS_GET_INFO: u32 = 41u32
+priv const VTOK_IADS_SET_INFO: u32 = 42u32
+priv const VTOK_IADS_GET: u32 = 43u32
+priv const VTOK_IADS_PUT: u32 = 44u32
+priv const VTOK_IADS_GET_EX: u32 = 45u32
+priv const VTOK_IADS_PUT_EX: u32 = 46u32
+priv const VTOK_IADS_GET_INFO_EX: u32 = 47u32
+priv const VTOK_OPENDS_OPEN: u32 = 48u32
+priv const VTOK_DS_SET_PREF: u32 = 49u32
+priv const VTOK_DS_EXECUTE: u32 = 50u32
+priv const VTOK_DS_ABANDON: u32 = 51u32
+priv const VTOK_DS_FIRST_ROW: u32 = 52u32
+priv const VTOK_DS_NEXT_ROW: u32 = 53u32
+priv const VTOK_DS_PREV_ROW: u32 = 54u32
+priv const VTOK_DS_NEXT_COL: u32 = 55u32
+priv const VTOK_DS_GET_COL: u32 = 56u32
+priv const VTOK_DS_FREE_COL: u32 = 57u32
+priv const VTOK_DS_CLOSE: u32 = 58u32
+priv const VTOK_DO_GET_INFO: u32 = 59u32
+priv const VTOK_DO_GET_ATTRS: u32 = 60u32
+priv const VTOK_DO_SET_ATTRS: u32 = 61u32
+priv const VTOK_DO_CREATE: u32 = 62u32
+priv const VTOK_DO_DELETE: u32 = 63u32
+priv const VTOK_OPT_GET: u32 = 64u32
+priv const VTOK_OPT_SET: u32 = 65u32
+priv const VTOK_PARSE_NAME: u32 = 66u32
+priv const VTOK_CQ_OPEN_WIN: u32 = 67u32
+priv const VTOK_DSPEC_SET_SRV: u32 = 68u32
+priv const VTOK_DSPEC_SET_LANG: u32 = 69u32
+priv const VTOK_DSPEC_GET_SPEC: u32 = 70u32
+priv const VTOK_DSPEC_ICON_LOC: u32 = 71u32
+priv const VTOK_DSPEC_ICON: u32 = 72u32
+priv const VTOK_DSPEC_CLS_NAME: u32 = 73u32
+priv const VTOK_DSPEC_ATTR_NAME: u32 = 74u32
+priv const VTOK_DSPEC_IS_CONT: u32 = 75u32
+priv const VTOK_DSPEC_CREATE_INFO: u32 = 76u32
+priv const VTOK_DSPEC_ENUM_ATTRS: u32 = 77u32
+priv const VTOK_DSPEC_ADS_TYPE: u32 = 78u32
+priv const VTOK_PICK_INIT: u32 = 79u32
+priv const VTOK_PICK_INVOKE: u32 = 80u32

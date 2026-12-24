@@ -1,0 +1,822 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{activeds,adsldp,dsquery,dsuiext,objsel}.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/<name>/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free runtime state (`AdClusState`), lazy sealed `PROT_READ`
+/// COM vtable page (14 interfaces, 150 entries), 64-byte COM object slab
+/// allocator (supporting the 5-vtable `LdapNamespaceObj` multi-interface layout),
+/// unified `IUnknown`/`IClassFactory`/`IDispatch` dispatch, and idempotent
+/// `.destroy_with_host()` / `.destroy()`.
+namespace win32_t3_ad_clus
+
+priv const COM_SLOT_BYTES: u64 = 64u64
+priv const TOTAL_VTBL_ENTRIES: u64 = 150u64
+priv const IFACE_COUNT: u64 = 14u64
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+/// Return exported global data symbols owned by `win32_t3_ad_clus` (empty).
+pub fn data_exports() -> Vec<DataExport> { [] }
+
+// ---------------------------------------------------------------------------
+// Internal COM object & per-DLL state records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ObjKind {
+    Dead
+    CfActiveDsPathname
+    CfActiveDsDnWithBinary
+    CfActiveDsDnWithString
+    CfAdsLdpSysInfo
+    CfAdsLdpLdap
+    CfAdsLdpNamespace
+    CfDsQuery
+    CfDsUiExt
+    CfObjSel
+    Pathname
+    DnWithBinary
+    DnWithString
+    AdSysInfo
+    LdapNamespace
+    LdapParse
+    CommonQuery
+    DisplaySpecifier
+    ObjectPicker
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjRef {
+    obj_id: u32
+    iface_id: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjSlot {
+    live: bool
+    refs: u32
+    kind: ObjKind
+    data_id: u32
+    base_va: u64
+    iface_count: u8
+}
+
+priv struct AdsLastErrorState {
+    code: u32
+    error_text: str
+    provider_text: str
+}
+
+priv struct PathnameData {
+    live: bool
+    provider: str
+    server: Option<str>
+    dn: Option<str>
+    escaped_mode: i32
+    display_type: i32
+}
+
+priv enum OwnedBinaryValue {
+    Empty
+    ByteArray(Vec<u8>)
+    Bstr(str)
+    Scalar { vt: u16, r1: u16, r2: u16, r3: u16, val1: u64, val2: u64 }
+}
+
+priv struct DnWithBinaryData {
+    live: bool
+    dn: Option<str>
+    bin: OwnedBinaryValue
+}
+
+priv struct DnWithStringData {
+    live: bool
+    dn: Option<str>
+    str_val: Option<str>
+}
+
+pub struct AttributeTypeDef {
+    pub oid: str
+    pub names: Vec<str>
+    pub syntax: Option<str>
+    pub single_value: bool
+}
+
+priv struct CachedAttr {
+    name: str
+    ads_type: u32
+    values: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv struct LdapSearchPrefs {
+    scope: u32
+    pagesize: i32
+    size_limit: i32
+    cache_results: bool
+    attribtypes_only: bool
+    tombstone: bool
+    referrals: i32
+}
+
+priv struct LdapNsData {
+    live: bool
+    ld: u64
+    host: Option<str>
+    object: Option<str>
+    schema_class: Option<str>
+    port: u32
+    attrs: Vec<CachedAttr>
+    schema_defs: Vec<AttributeTypeDef>
+    search: LdapSearchPrefs
+}
+
+@derive(Copy, Eq, Show)
+priv struct SearchCtx {
+    res: u64
+    entry: u64
+    ber: u64
+    add_adspath: bool
+    started: bool
+}
+
+priv struct DisplaySpecData {
+    live: bool
+    server: Option<str>
+    user: Option<str>
+    lang_id: u16
+    flags: u32
+}
+
+priv struct StoredScope {
+    fl_type: u32
+    fl_scope: u32
+    dc_name: Option<str>
+    ads_path: Option<str>
+}
+
+priv struct ObjectPickerData {
+    live: bool
+    initialized: bool
+    target_computer: Option<str>
+    options: u32
+    scopes: Vec<StoredScope>
+    attributes: Vec<str>
+}
+
+/// Caller-owned runtime container holding all mutable state for `win32_t3_ad_clus`.
+/// Zero process-global or new TLS slots are used.
+pub struct AdClusState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv heap_ptrs: Set<u64>
+    priv local_ptrs: Set<u64>
+    priv owned_bstrs: Set<u64>
+    priv owned_safearrays: Set<u64>
+
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv vtbl_addrs: Vec<u64>
+    priv com_pages: Vec<(u64, u64)>
+    priv com_free_vas: Vec<u64>
+    priv objs: Vec<ObjSlot>
+    priv iface_map: Map<u64, ObjRef>
+
+    priv ads_last_error: Map<u64, AdsLastErrorState>
+    priv pathnames: Vec<PathnameData>
+    priv dn_bins: Vec<DnWithBinaryData>
+    priv dn_strs: Vec<DnWithStringData>
+    priv ldap_nss: Vec<LdapNsData>
+    priv next_search_handle: u64
+    priv search_ctxs: Map<u64, SearchCtx>
+    priv disp_specs: Vec<DisplaySpecData>
+    priv pickers: Vec<ObjectPickerData>
+    priv objsel_active_objects: u32
+    priv objsel_server_locks: u32
+
+    priv next_cluster_handle: u64
+    priv next_enum_handle: u64
+    priv clusters: Map<u64, str>
+    priv cluster_enums: Map<u64, u32>
+}
+
+/// Construct a new `AdClusState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Does not map any VM pages until a heap allocation or COM object is created.
+pub fn AdClusState.new() -> AdClusState {
+    AdClusState.new_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a new `AdClusState` bound to a custom `(base, stride)`.
+pub fn AdClusState.new_at(base: u64, stride: u64) -> AdClusState {
+    AdClusState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        heap_ptrs: Set.new()
+        local_ptrs: Set.new()
+        owned_bstrs: Set.new()
+        owned_safearrays: Set.new()
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        com_pages: []
+        com_free_vas: []
+        objs: []
+        iface_map: Map.new()
+        ads_last_error: Map.new()
+        pathnames: []
+        dn_bins: []
+        dn_strs: []
+        ldap_nss: []
+        next_search_handle: LDAP_SEARCH_HANDLE_BASE
+        search_ctxs: Map.new()
+        disp_specs: []
+        pickers: []
+        objsel_active_objects: 0u32
+        objsel_server_locks: 0u32
+        next_cluster_handle: CLUSTER_HANDLE_BASE
+        next_enum_handle: CLUSTER_ENUM_HANDLE_BASE
+        clusters: Map.new()
+        cluster_enums: Map.new()
+    }
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has run.
+pub fn AdClusState.is_destroyed(st: AdClusState) -> bool { st.destroyed }
+
+/// Idempotently destroy `st`, closing live LDAP connections/search contexts via
+/// `AdClusHost`, unmapping owned VM pages, and releasing the lazy `GuestHeap`.
+pub fn AdClusState.destroy_with_host(
+    mut st: AdClusState,
+) needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if st.destroyed { return }
+    // Release open search contexts before unbinding LDAP connections.
+    let skeys: Vec<u64> = []
+    for k in st.search_ctxs.keys_view() {
+        skeys.push(k)
+    }
+    for k in skeys {
+        if st.search_ctxs.remove(k) is .Some(ctx) {
+            if ctx.ber != 0u64 { AdClusHost.ber_free(ctx.ber, 0i32) }
+            if ctx.res != 0u64 { let _ = AdClusHost.ldap_msgfree(ctx.res) }
+        }
+    }
+    for i in 0u64..st.ldap_nss.len() {
+        if st.ldap_nss[i].live && st.ldap_nss[i].ld != 0u64 {
+            let ld = st.ldap_nss[i].ld
+            st.ldap_nss[i].ld = 0u64
+            let _ = AdClusHost.ldap_unbind_s(ld)
+        }
+    }
+    st.destroy()
+}
+
+/// Idempotently destroy `st` under fail-closed `AdClusHost.Unavailable`.
+pub fn AdClusState.destroy(mut st: AdClusState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    free_vm_region(st.vtbl_page_va, st.vtbl_page_len)
+    st.vtbl_page_va = 0u64
+    st.vtbl_page_len = 0u64
+    st.vtbl_addrs = []
+    for i in 0u64..st.com_pages.len() {
+        let p = st.com_pages[i]
+        free_vm_region(p.0, p.1)
+    }
+    st.com_pages = []
+    st.com_free_vas = []
+    st.objs = []
+    st.iface_map = Map.new()
+    let prev = std.mem.replace(mut st.heap, .None)
+    if move prev is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.heap_ptrs = Set.new()
+    st.local_ptrs = Set.new()
+    st.owned_bstrs = Set.new()
+    st.owned_safearrays = Set.new()
+    st.ads_last_error = Map.new()
+    st.pathnames = []
+    st.dn_bins = []
+    st.dn_strs = []
+    st.ldap_nss = []
+    st.search_ctxs = Map.new()
+    st.disp_specs = []
+    st.pickers = []
+    st.objsel_active_objects = 0u32
+    st.objsel_server_locks = 0u32
+    st.clusters = Map.new()
+    st.cluster_enums = Map.new()
+}
+
+// ---------------------------------------------------------------------------
+// Sealed `PROT_READ` static COM vtable page & 64-byte object slab allocator
+// ---------------------------------------------------------------------------
+
+priv fn vtok_va(st: AdClusState, tok: u32) -> u64 {
+    st.dispatch_base + (VTABLE_BASE_INDEX + tok.to_u64()) * st.dispatch_stride
+}
+
+priv fn push_vtbl(
+    mut entries: Vec<u32>,
+    mut offsets: Vec<u64>,
+    slots: [u32],
+) {
+    offsets.push(entries.len())
+    for i in 0u64..slots.len() {
+        entries.push(slots[i])
+    }
+}
+
+priv fn ensure_vtbl_page(mut st: AdClusState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.vtbl_page_va != 0u64 { return true }
+    let entries: Vec<u32> = Vec.with_capacity(TOTAL_VTBL_ENTRIES)
+    let offsets: Vec<u64> = Vec.with_capacity(IFACE_COUNT)
+
+    // 0: IFACE_CF (5)
+    push_vtbl(mut entries, mut offsets, [VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_CF_CREATE, VTOK_CF_LOCK])
+    // 1: IFACE_PATHNAME (18)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_PATH_SET, VTOK_PATH_SET_DISP, VTOK_PATH_RETRIEVE, VTOK_PATH_NUM_ELEMS, VTOK_PATH_GET_ELEM,
+        VTOK_PATH_ADD_LEAF, VTOK_PATH_REM_LEAF, VTOK_PATH_COPY, VTOK_PATH_GET_ESC, VTOK_PATH_GET_MODE, VTOK_PATH_PUT_MODE,
+    ])
+    // 2: IFACE_DNB (11)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_DNB_GET_BIN, VTOK_DNB_PUT_BIN, VTOK_DNB_GET_DN, VTOK_DNB_PUT_DN,
+    ])
+    // 3: IFACE_DNS (11)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_DNS_GET_STR, VTOK_DNS_PUT_STR, VTOK_DNS_GET_DN, VTOK_DNS_PUT_DN,
+    ])
+    // 4: IFACE_ADSYSINFO (20)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_SI_USER, VTOK_SI_COMPUTER, VTOK_SI_DOMAIN_BSTR, VTOK_SI_DOMAIN_BSTR, VTOK_SI_DOMAIN_BSTR,
+        VTOK_SI_DOMAIN_BSTR, VTOK_SI_DOMAIN_BSTR, VTOK_SI_DOMAIN_BSTR, VTOK_SI_NATIVE,
+        VTOK_SI_DOMAIN_BSTR, VTOK_SI_DC_SITE, VTOK_SI_REFRESH, VTOK_SI_TREES,
+    ])
+    // 5: IFACE_IADS (20)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_IADS_NAME, VTOK_IADS_CLASS, VTOK_IADS_GUID, VTOK_IADS_PATH, VTOK_IADS_PARENT, VTOK_IADS_SCHEMA,
+        VTOK_IADS_GET_INFO, VTOK_IADS_SET_INFO, VTOK_IADS_GET, VTOK_IADS_PUT, VTOK_IADS_GET_EX, VTOK_IADS_PUT_EX,
+        VTOK_IADS_GET_INFO_EX,
+    ])
+    // 6: IFACE_OPENDS (8)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_OPENDS_OPEN,
+    ])
+    // 7: IFACE_DIRSEARCH (13)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE,
+        VTOK_DS_SET_PREF, VTOK_DS_EXECUTE, VTOK_DS_ABANDON, VTOK_DS_FIRST_ROW, VTOK_DS_NEXT_ROW,
+        VTOK_DS_PREV_ROW, VTOK_DS_NEXT_COL, VTOK_DS_GET_COL, VTOK_DS_FREE_COL, VTOK_DS_CLOSE,
+    ])
+    // 8: IFACE_DIROBJ (8)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE,
+        VTOK_DO_GET_INFO, VTOK_DO_GET_ATTRS, VTOK_DO_SET_ATTRS, VTOK_DO_CREATE, VTOK_DO_DELETE,
+    ])
+    // 9: IFACE_OBJOPTS (9)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_DISP_GTIC, VTOK_DISP_GTI, VTOK_DISP_GION, VTOK_DISP_INVOKE,
+        VTOK_OPT_GET, VTOK_OPT_SET,
+    ])
+    // 10: IFACE_PARSE (4)
+    push_vtbl(mut entries, mut offsets, [VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_PARSE_NAME])
+    // 11: IFACE_COMMONQUERY (4)
+    push_vtbl(mut entries, mut offsets, [VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_CQ_OPEN_WIN])
+    // 12: IFACE_DISPSPEC (14)
+    push_vtbl(mut entries, mut offsets, [
+        VTOK_QI, VTOK_ADDREF, VTOK_RELEASE,
+        VTOK_DSPEC_SET_SRV, VTOK_DSPEC_SET_LANG, VTOK_DSPEC_GET_SPEC, VTOK_DSPEC_ICON_LOC, VTOK_DSPEC_ICON,
+        VTOK_DSPEC_CLS_NAME, VTOK_DSPEC_ATTR_NAME, VTOK_DSPEC_IS_CONT, VTOK_DSPEC_CREATE_INFO,
+        VTOK_DSPEC_ENUM_ATTRS, VTOK_DSPEC_ADS_TYPE,
+    ])
+    // 13: IFACE_OBJPICKER (5)
+    push_vtbl(mut entries, mut offsets, [VTOK_QI, VTOK_ADDREF, VTOK_RELEASE, VTOK_PICK_INIT, VTOK_PICK_INVOKE])
+
+    let raw_bytes = entries.len() * 8u64
+    let ps = host_page_size()
+    let .Ok(page_len) = try port_bytes.align_up_u64(raw_bytes, ps) else { return false }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false) else {
+        return false
+    }
+    let _ = guest_zero(va, page_len)
+    for i in 0u64..entries.len() {
+        if !guest_wr_u64(va + i * 8u64, vtok_va(st, entries[i])) {
+            free_vm_region(va, page_len)
+            return false
+        }
+    }
+    if (try port_guest_mem.vm_protect(va, page_len, port_guest_mem.PROT_READ)).is_err() {
+        free_vm_region(va, page_len)
+        return false
+    }
+    let addrs: Vec<u64> = Vec.with_capacity(offsets.len())
+    for i in 0u64..offsets.len() {
+        addrs.push(va + offsets[i] * 8u64)
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = page_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+priv fn alloc_com_slot(mut st: AdClusState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !st.com_free_vas.is_empty() {
+        if (try st.com_free_vas.pop()) is .Ok(va) {
+            let _ = guest_zero(va, COM_SLOT_BYTES)
+            return .Some(va)
+        }
+    }
+    let ps = host_page_size()
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    let _ = guest_zero(page, ps)
+    st.com_pages.push((page, ps))
+    let count = ps / COM_SLOT_BYTES
+    let i = count
+    while i > 1u64 {
+        i -= 1u64
+        st.com_free_vas.push(page + i * COM_SLOT_BYTES)
+    }
+    .Some(page)
+}
+
+priv fn spawn_com_obj(
+    mut st: AdClusState,
+    kind: ObjKind,
+    data_id: u32,
+    ifaces: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtbl_page(mut st) { return .None }
+    let .Some(base_va) = alloc_com_slot(mut st) else { return .None }
+    let obj_id = st.objs.len().to_u32()
+    for i in 0u64..ifaces.len() {
+        let iface_id = ifaces[i]
+        let _ = guest_wr_u64(base_va + i * 8u64, st.vtbl_addrs[iface_id])
+        st.iface_map.insert(base_va + i * 8u64, ObjRef { obj_id, iface_id: iface_id.to_u16() })
+    }
+    st.objs.push(ObjSlot {
+        live: true
+        refs: 1u32
+        kind
+        data_id
+        base_va
+        iface_count: ifaces.len().to_u8()
+    })
+    .Some(base_va)
+}
+
+priv fn lookup_obj(st: AdClusState, iface_va: u64) -> Option<ObjRef> {
+    if iface_va == 0u64 { return .None }
+    let .Some(r) = st.iface_map.get_view(iface_va) else { return .None }
+    let idx = r.obj_id.to_u64()
+    if idx >= st.objs.len() || !st.objs[idx].live { return .None }
+    .Some(ObjRef { obj_id: r.obj_id, iface_id: r.iface_id })
+}
+
+priv fn com_add_ref(mut st: AdClusState, iface_va: u64) -> u32 {
+    let .Some(r) = lookup_obj(st, iface_va) else { return 0u32 }
+    let idx = r.obj_id.to_u64()
+    let cur = st.objs[idx].refs
+    let next = if cur == 0xFFFF_FFFFu32 { cur } else { cur + 1u32 }
+    st.objs[idx].refs = next
+    next
+}
+
+priv fn com_release(mut st: AdClusState, iface_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(r) = lookup_obj(st, iface_va) else { return 0u32 }
+    let idx = r.obj_id.to_u64()
+    let cur = st.objs[idx].refs
+    if cur > 1u32 {
+        st.objs[idx].refs = cur - 1u32
+        return cur - 1u32
+    }
+    let slot = st.objs[idx]
+    st.objs[idx].live = false
+    st.objs[idx].refs = 0u32
+    for i in 0u64..slot.iface_count.to_u64() {
+        let _ = st.iface_map.remove(slot.base_va + i * 8u64)
+    }
+    st.com_free_vas.push(slot.base_va)
+    match slot.kind {
+        .CfObjSel | .ObjectPicker => {
+            if st.objsel_active_objects > 0u32 {
+                st.objsel_active_objects -= 1u32
+            }
+            if slot.kind == .ObjectPicker {
+                let d = slot.data_id.to_u64()
+                if d < st.pickers.len() {
+                    st.pickers[d].live = false
+                    st.pickers[d].scopes = []
+                    st.pickers[d].attributes = []
+                }
+            }
+        }
+        .Pathname => {
+            let d = slot.data_id.to_u64()
+            if d < st.pathnames.len() { st.pathnames[d].live = false }
+        }
+        .DnWithBinary => {
+            let d = slot.data_id.to_u64()
+            if d < st.dn_bins.len() {
+                st.dn_bins[d].live = false
+                st.dn_bins[d].bin = .Empty
+            }
+        }
+        .DnWithString => {
+            let d = slot.data_id.to_u64()
+            if d < st.dn_strs.len() { st.dn_strs[d].live = false }
+        }
+        .DisplaySpecifier => {
+            let d = slot.data_id.to_u64()
+            if d < st.disp_specs.len() { st.disp_specs[d].live = false }
+        }
+        .LdapNamespace => {
+            let d = slot.data_id.to_u64()
+            if d < st.ldap_nss.len() && st.ldap_nss[d].live {
+                st.ldap_nss[d].live = false
+                let ld = st.ldap_nss[d].ld
+                st.ldap_nss[d].ld = 0u64
+                st.ldap_nss[d].attrs = []
+                st.ldap_nss[d].schema_defs = []
+                if ld != 0u64 {
+                    let _ = AdClusHost.ldap_unbind_s(ld)
+                }
+            }
+        }
+        _ => {}
+    }
+    0u32
+}
+
+priv fn qi_null_err_for_kind(kind: ObjKind) -> i32 {
+    match kind {
+        .CfDsQuery | .CommonQuery | .CfObjSel | .ObjectPicker => E_POINTER
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn com_query_interface(
+    mut st: AdClusState,
+    iface_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(r) = lookup_obj(st, iface_va) else {
+        write_null_out(ppv_va)
+        return E_INVALIDARG
+    }
+    let slot = st.objs[r.obj_id.to_u64()]
+    if ppv_va == 0u64 {
+        return qi_null_err_for_kind(slot.kind)
+    }
+    write_null_out(ppv_va)
+    if riid_va == 0u64 {
+        return qi_null_err_for_kind(slot.kind)
+    }
+    let .Some(iid) = read_guid_guest(riid_va) else { return E_INVALIDARG }
+    if iid == iid_iunknown() {
+        let _ = com_add_ref(mut st, slot.base_va)
+        let _ = guest_wr_u64(ppv_va, slot.base_va)
+        return S_OK
+    }
+    let matched_va: u64 = match slot.kind {
+        .CfActiveDsPathname
+        | .CfActiveDsDnWithBinary
+        | .CfActiveDsDnWithString
+        | .CfAdsLdpSysInfo
+        | .CfAdsLdpLdap
+        | .CfAdsLdpNamespace
+        | .CfDsQuery
+        | .CfDsUiExt
+        | .CfObjSel => if iid == iid_iclass_factory() { slot.base_va } else { 0u64 }
+        .Pathname => if iid == iid_idispatch() || iid == iid_iads_pathname() { slot.base_va } else { 0u64 }
+        .DnWithBinary => if iid == iid_idispatch() || iid == iid_iads_dn_with_binary() { slot.base_va } else { 0u64 }
+        .DnWithString => if iid == iid_idispatch() || iid == iid_iads_dn_with_string() { slot.base_va } else { 0u64 }
+        .AdSysInfo => if iid == iid_idispatch() || iid == iid_iads_ad_system_info() { slot.base_va } else { 0u64 }
+        .LdapParse => if iid == iid_iparse_display_name() { slot.base_va } else { 0u64 }
+        .CommonQuery => if iid == iid_icommon_query() { slot.base_va } else { 0u64 }
+        .DisplaySpecifier => if iid == clsid_ds_display_specifier() { slot.base_va } else { 0u64 }
+        .ObjectPicker => if iid == iid_ids_object_picker() { slot.base_va } else { 0u64 }
+        .LdapNamespace => {
+            if iid == iid_idispatch() || iid == iid_iads() {
+                slot.base_va
+            } else if iid == iid_iads_open_ds_object() {
+                slot.base_va + 8u64
+            } else if iid == iid_idirectory_object() {
+                slot.base_va + 24u64
+            } else if iid == iid_idirectory_search() {
+                let d = slot.data_id.to_u64()
+                let is_root = match st.ldap_nss[d].object {
+                    .Some(o) => str_eq_ci(o, "rootDSE")
+                    .None => false
+                }
+                if st.ldap_nss[d].ld != 0u64 && !is_root { slot.base_va + 16u64 } else { 0u64 }
+            } else if iid == iid_iads_object_options() {
+                let d = slot.data_id.to_u64()
+                let is_root_or_none = match st.ldap_nss[d].object {
+                    .Some(o) => str_eq_ci(o, "rootDSE")
+                    .None => true
+                }
+                if st.ldap_nss[d].ld != 0u64 && is_root_or_none { slot.base_va + 32u64 } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        .Dead => 0u64
+    }
+    if matched_va == 0u64 { return E_NOINTERFACE }
+    let _ = com_add_ref(mut st, slot.base_va)
+    let _ = guest_wr_u64(ppv_va, matched_va)
+    S_OK
+}
+
+priv fn finalize_created(
+    mut st: AdClusState,
+    base_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let hr = com_query_interface(mut st, base_va, riid_va, ppv_va)
+    let _ = com_release(mut st, base_va)
+    hr
+}
+
+priv fn finalize_created_guid(
+    mut st: AdClusState,
+    base_va: u64,
+    iid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let g_va = st_heap_alloc(mut st, 16u64, false)
+    if g_va == 0u64 {
+        let _ = com_release(mut st, base_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_write_bytes(g_va, iid.to_le_bytes())
+    let hr = com_query_interface(mut st, base_va, g_va, ppv_va)
+    st_heap_free(mut st, g_va)
+    let _ = com_release(mut st, base_va)
+    hr
+}
+
+priv fn cf_create_instance(
+    mut st: AdClusState,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let .Some(r) = lookup_obj(st, this_va) else { return E_INVALIDARG }
+    let kind = st.objs[r.obj_id.to_u64()].kind
+    if kind == .CfObjSel {
+        if ppv_va == 0u64 { return E_POINTER }
+        write_null_out(ppv_va)
+        if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+        if riid_va == 0u64 { return E_INVALIDARG }
+        return create_object_picker(mut st, riid_va, ppv_va)
+    }
+    if riid_va == 0u64 || ppv_va == 0u64 {
+        return if kind == .CfDsQuery { E_POINTER } else { E_INVALIDARG }
+    }
+    write_null_out(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    match kind {
+        .CfActiveDsPathname => create_pathname(mut st, riid_va, ppv_va)
+        .CfActiveDsDnWithBinary => create_dn_with_binary(mut st, riid_va, ppv_va)
+        .CfActiveDsDnWithString => create_dn_with_string(mut st, riid_va, ppv_va)
+        .CfAdsLdpSysInfo => create_ad_sysinfo(mut st, riid_va, ppv_va)
+        .CfAdsLdpLdap => create_ldap_parse(mut st, riid_va, ppv_va)
+        .CfAdsLdpNamespace => create_ldap_namespace(mut st, riid_va, ppv_va)
+        .CfDsQuery => create_common_query(mut st, riid_va, ppv_va)
+        .CfDsUiExt => create_display_specifier(mut st, riid_va, ppv_va)
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn cf_lock_server(mut st: AdClusState, this_va: u64, lock: i32) -> i32 {
+    if lookup_obj(st, this_va) is .Some(r) && st.objs[r.obj_id.to_u64()].kind == .CfObjSel {
+        if lock != 0i32 {
+            st.objsel_server_locks += 1u32
+        } else if st.objsel_server_locks > 0u32 {
+            st.objsel_server_locks -= 1u32
+        }
+    }
+    S_OK
+}
+
+priv fn disp_get_type_info_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count_va != 0u64 { let _ = guest_wr_u32(count_va, 0u32) }
+    E_NOTIMPL
+}
+
+priv fn disp_get_type_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(info_va)
+    E_NOTIMPL
+}
+
+/// Dispatch an internal COM vtable token (`0..VTABLE_SLOT_COUNT`) with active `AdClusHost`.
+pub fn dispatch_vtable_slot_with_host(
+    mut st: AdClusState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if st.destroyed { return .None }
+    match slot {
+        0u32 => hr_some(com_query_interface(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => u32_some(com_add_ref(mut st, a.rcx))
+        2u32 => u32_some(com_release(mut st, a.rcx))
+        3u32 => hr_some(disp_get_type_info_count(a.rdx))
+        4u32 => hr_some(disp_get_type_info(a.r9))
+        5u32 | 6u32 => hr_some(E_NOTIMPL)
+        7u32 => hr_some(cf_create_instance(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        8u32 => hr_some(cf_lock_server(mut st, a.rcx, a.i32_arg(1u64)))
+        9u32 => hr_some(path_set(mut st, a.rcx, a.rdx, a.i32_arg(2u64)))
+        10u32 => hr_some(path_set_display_type(mut st, a.rcx, a.i32_arg(1u64)))
+        11u32 => hr_some(path_retrieve(mut st, a.rcx, a.i32_arg(1u64), a.r8))
+        12u32 => hr_some(path_get_num_elements(st, a.rcx, a.rdx))
+        13u32 => hr_some(path_get_element(mut st, a.rcx, a.i32_arg(1u64), a.r8))
+        14u32 => hr_some(path_add_leaf_element(mut st, a.rcx, a.rdx))
+        15u32 => hr_some(path_remove_leaf_element(mut st, a.rcx))
+        16u32 => hr_some(path_copy_path(mut st, a.rcx, a.rdx))
+        17u32 => hr_some(path_get_escaped_element(mut st, a.rcx, a.r8, a.r9))
+        18u32 => hr_some(path_get_escaped_mode(st, a.rcx, a.rdx))
+        19u32 => hr_some(path_put_escaped_mode(mut st, a.rcx, a.i32_arg(1u64)))
+        20u32 => hr_some(dnb_get_binary_value(mut st, a.rcx, a.rdx))
+        21u32 => hr_some(dnb_put_binary_value(mut st, a.rcx, a.rdx))
+        22u32 => hr_some(dnb_get_dn_string(mut st, a.rcx, a.rdx))
+        23u32 => hr_some(dnb_put_dn_string(mut st, a.rcx, a.rdx))
+        24u32 => hr_some(dns_get_string_value(mut st, a.rcx, a.rdx))
+        25u32 => hr_some(dns_put_string_value(mut st, a.rcx, a.rdx))
+        26u32 => hr_some(dns_get_dn_string(mut st, a.rcx, a.rdx))
+        27u32 => hr_some(dns_put_dn_string(mut st, a.rcx, a.rdx))
+        28u32 => hr_some(sysinfo_bstr_err(a.rdx, ERROR_NONE_MAPPED))
+        29u32 | 30u32 => hr_some(sysinfo_bstr_err(a.rdx, ERROR_CANT_ACCESS_DOMAIN_INFO))
+        31u32 => hr_some(sysinfo_get_is_native_mode(a.rdx))
+        32u32 => hr_some(sysinfo_bstr_err(a.r8, ERROR_CANT_ACCESS_DOMAIN_INFO))
+        33u32 => hr_some(hresult_from_win32(ERROR_CANT_ACCESS_DOMAIN_INFO))
+        34u32 => hr_some(sysinfo_get_trees(a.rdx))
+        35u32 => hr_some(ldapns_get_name(mut st, a.rcx, a.rdx))
+        36u32 => hr_some(ldapns_get_class(mut st, a.rcx, a.rdx))
+        37u32 => hr_some(ldapns_get_guid(a.rdx))
+        38u32 => hr_some(ldapns_get_adspath(mut st, a.rcx, a.rdx))
+        39u32 => hr_some(ldapns_get_parent(mut st, a.rcx, a.rdx))
+        40u32 => hr_some(ldapns_get_schema(mut st, a.rcx, a.rdx))
+        41u32 => hr_some(ldapns_get_info(st, a.rcx))
+        42u32 => hr_some(E_NOTIMPL)
+        43u32 => hr_some(ldapns_get(mut st, a.rcx, a.rdx, a.r8, false))
+        44u32 => hr_some(E_NOTIMPL)
+        45u32 => hr_some(ldapns_get(mut st, a.rcx, a.rdx, a.r8, true))
+        46u32 => hr_some(E_NOTIMPL)
+        47u32 => hr_some(ldapns_get_info_ex(st, a.rcx, a.rdx))
+        48u32 => hr_some(openobj_open_ds_object(mut st, a.rdx, a.r8, a.r9, a.i32_arg(4u64), a.arg(5u64)))
+        49u32 => hr_some(search_set_pref(mut st, a.rcx, a.rdx, a.u32_arg(2u64)))
+        50u32 => hr_some(search_execute(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64)))
+        51u32 | 54u32 => hr_some(E_NOTIMPL)
+        52u32 => hr_some(search_get_first_row(mut st, a.rcx, a.rdx))
+        53u32 => hr_some(search_get_next_row(mut st, a.rcx, a.rdx))
+        55u32 => hr_some(search_get_next_col_name(mut st, a.rcx, a.rdx, a.r8))
+        56u32 => hr_some(search_get_column(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        57u32 => hr_some(search_free_column(mut st, a.rdx))
+        58u32 => hr_some(search_close_handle(mut st, a.rdx))
+        59u32 => { write_null_out(a.rdx); hr_some(E_NOTIMPL) }
+        60u32 => { write_null_out(a.r9); let ret = a.arg(4u64); if ret != 0u64 { let _ = guest_wr_u32(ret, 0u32) }; hr_some(E_NOTIMPL) }
+        61u32 => { if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, 0u32) }; hr_some(E_NOTIMPL) }
+        62u32 => { write_null_out(a.arg(4u64)); hr_some(E_NOTIMPL) }
+        63u32 => hr_some(E_NOTIMPL)
+        64u32 => hr_some(options_get_option(mut st, a.rcx, a.i32_arg(1u64), a.r8))
+        65u32 => hr_some(options_set_option(mut st, a.rcx, a.i32_arg(1u64), a.r8))
+        66u32 => hr_some(parse_display_name(mut st, a.r8, a.r9, a.arg(4u64)))
+        67u32 => hr_some(cq_open_query_window(a.r8, a.r9))
+        68u32 => hr_some(dispspec_set_server(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(4u64)))
+        69u32 => hr_some(dispspec_set_language_id(mut st, a.rcx, a.u16_arg(1u64)))
+        70u32 => { write_null_out(a.r9); hr_some(E_NOTIMPL) }
+        71u32 => { let id = a.arg(5u64); if id != 0u64 { let _ = guest_wr_i32(id, 0i32) }; hr_some(E_NOTIMPL) }
+        72u32 => .Some(0u64)
+        73u32 => hr_some(dispspec_get_friendly_class_name(a.rdx, a.r8, a.i32_arg(3u64)))
+        74u32 => hr_some(dispspec_get_friendly_attribute_name(a.r8, a.r9, a.u32_arg(4u64)))
+        75u32 => hr_some(dispspec_is_class_container(a.rdx))
+        76u32 => { write_null_out(a.r8); hr_some(E_NOTIMPL) }
+        77u32 => hr_some(E_NOTIMPL)
+        78u32 => u32_some(dispspec_get_attribute_ads_type(a.rdx))
+        79u32 => hr_some(picker_initialize(mut st, a.rcx, a.rdx))
+        80u32 => hr_some(picker_invoke_dialog(st, a.rcx, a.r8))
+        _ => .None
+    }
+}

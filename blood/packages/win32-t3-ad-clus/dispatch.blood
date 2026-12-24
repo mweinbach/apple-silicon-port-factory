@@ -1,0 +1,748 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{activeds,adsldp,adsldpc,clusapi,
+// dsquery,dsrole,dsuiext,ntdsapi,objsel,resutils}.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/<name>/ (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Primary export dispatcher (`0..EXPORT_COUNT`, split into 64-arm buckets)
+/// and public `dispatch_va*` / `dispatch_by_*` entry points for `win32_t3_ad_clus`.
+/// Every `match` has strictly `<= 65` arms.
+namespace win32_t3_ad_clus
+
+priv fn dispatch_bucket_0(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        0u32 => hr_some(ads_build_enumerator(mut st, a.rcx, a.rdx)) // activeds.dll!ADsBuildEnumerator
+        1u32 => hr_some(ads_build_var_array_int(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // activeds.dll!ADsBuildVarArrayInt
+        2u32 => hr_some(ads_build_var_array_str(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // activeds.dll!ADsBuildVarArrayStr
+        3u32 => hr_some(ads_decode_binary_data(mut st, a.rcx, a.rdx, a.r8)) // activeds.dll!ADsDecodeBinaryData
+        4u32 => hr_some(ads_encode_binary_data(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // activeds.dll!ADsEncodeBinaryData
+        5u32 => hr_some(ads_enumerate_next(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9)) // activeds.dll!ADsEnumerateNext
+        6u32 => hr_some(ads_free_enumerator(mut st, a.rcx)) // activeds.dll!ADsFreeEnumerator
+        7u32 => hr_some(ads_get_last_error(st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.u32_arg(4u64))) // activeds.dll!ADsGetLastError
+        8u32 => hr_some(ads_get_object(mut st, a.rcx, a.rdx, a.r8)) // activeds.dll!ADsGetObject
+        9u32 => hr_some(ads_open_object(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64), a.arg(5u64))) // activeds.dll!ADsOpenObject
+        10u32 => { ads_set_last_error(mut st, a.u32_arg(0u64), a.rdx, a.r8); .Some(0u64) } // activeds.dll!ADsSetLastError
+        11u32 => { ads_free_ads_values(mut st, a.rcx, a.u32_arg(1u64)); .Some(0u64) } // activeds.dll!AdsFreeAdsValues
+        12u32 => hr_some(ads_type_to_prop_variant(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // activeds.dll!AdsTypeToPropVariant
+        13u32 => hr_some(ads_type_to_prop_variant(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // activeds.dll!AdsTypeToPropVariant2
+        14u32 => .Some(alloc_ads_mem(mut st, a.u32_arg(0u64))) // activeds.dll!AllocADsMem
+        15u32 => .Some(alloc_ads_str(mut st, a.rcx)) // activeds.dll!AllocADsStr
+        16u32 => hr_some(convert_sec_desc_to_variant(a.arg(5u64))) // activeds.dll!ConvertSecDescriptorToVariant
+        17u32 => hr_some(convert_sec_desc_to_secdes(a.arg(4u64), a.arg(5u64))) // activeds.dll!ConvertSecurityDescriptorToSecDes
+        18u32 => hr_some(S_FALSE) // activeds.dll!DllCanUnloadNow
+        19u32 => hr_some(activeds_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // activeds.dll!DllGetClassObject
+        20u32 => hr_some(S_OK) // activeds.dll!DllRegisterServer
+        21u32 => hr_some(S_OK) // activeds.dll!DllUnregisterServer
+        22u32 => hr_some(free_ads_mem(mut st, a.rcx)) // activeds.dll!FreeADsMem
+        23u32 => hr_some(free_ads_str(mut st, a.rcx)) // activeds.dll!FreeADsStr
+        24u32 => hr_some(prop_variant_to_ads_type(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9)) // activeds.dll!PropVariantToAdsType
+        25u32 => hr_some(prop_variant_to_ads_type(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9)) // activeds.dll!PropVariantToAdsType2
+        26u32 => .Some(realloc_ads_mem(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64))) // activeds.dll!ReallocADsMem
+        27u32 => hr_some(realloc_ads_str(mut st, a.rcx, a.rdx)) // activeds.dll!ReallocADsStr
+        28u32 => hr_some(S_FALSE) // adsldp.dll!DllCanUnloadNow
+        29u32 => hr_some(adsldp_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // adsldp.dll!DllGetClassObject
+        30u32 => hr_some(S_OK) // adsldp.dll!DllRegisterServer
+        31u32 => hr_some(S_OK) // adsldp.dll!DllUnregisterServer
+        32u32 => .Some(clexer_ctor(a.rcx)) // adsldpc.dll!??0CLexer@@QEAA@XZ
+        33u32 => { clexer_dtor(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!??1CLexer@@QEAA@XZ
+        34u32 => hr_some(clexer_get_next_token(a.rcx, a.rdx, a.r8)) // adsldpc.dll!?GetNextToken@CLexer@@QEAAJPEAGPEAK@Z
+        35u32 => hr_some(clexer_initialize_path(mut st, a.rcx, a.rdx)) // adsldpc.dll!?InitializePath@CLexer@@QEAAJPEAG@Z
+        36u32 => { clexer_set_disabler(a.rcx, 16u64, a.i32_arg(1u64)); .Some(0u64) } // adsldpc.dll!?SetAtDisabler@CLexer@@QEAAXH@Z
+        37u32 => { clexer_set_disabler(a.rcx, 20u64, a.i32_arg(1u64)); .Some(0u64) } // adsldpc.dll!?SetExclaimnationDisabler@CLexer@@QEAAXH@Z
+        38u32 => { clexer_set_disabler(a.rcx, 24u64, a.i32_arg(1u64)); .Some(0u64) } // adsldpc.dll!?SetFSlashDisabler@CLexer@@QEAAXH@Z
+        39u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIAbandonSearch
+        40u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSICloseDSObject
+        41u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSICloseSearchHandle
+        42u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSICreateDSObject
+        43u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIDeleteDSObject
+        44u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIExecuteSearch
+        45u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIFreeColumn
+        46u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIGetColumn
+        47u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIGetFirstRow
+        48u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIGetNextColumnName
+        49u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIGetNextRow
+        50u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIGetObjectAttributes
+        51u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIGetPreviousRow
+        52u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIModifyRdn
+        53u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSIOpenDSObject
+        54u32 => .Some(0u64) // adsldpc.dll!ADSIPrint
+        55u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSISetObjectAttributes
+        56u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADSISetSearchPreference
+        57u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsAbandonSearch
+        58u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsCloseSearchHandle
+        59u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsCreateAttributeDefinition
+        60u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsCreateClassDefinition
+        61u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsCreateDSObject
+        62u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsCreateDSObjectExt
+        63u32 => hr_some(ads_decode_binary_data(mut st, a.rcx, a.rdx, a.r8)) // adsldpc.dll!ADsDecodeBinaryData
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_1(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        64u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsDeleteAttributeDefinition
+        65u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsDeleteClassDefinition
+        66u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsDeleteDSObject
+        67u32 => hr_some(ads_encode_binary_data(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // adsldpc.dll!ADsEncodeBinaryData
+        68u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsEnumAttributes
+        69u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsEnumClasses
+        70u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsExecuteSearch
+        71u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsFreeColumn
+        72u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsGetColumn
+        73u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsGetFirstRow
+        74u32 => hr_some(ads_get_last_error(st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.u32_arg(4u64))) // adsldpc.dll!ADsGetLastError
+        75u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsGetNextColumnName
+        76u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsGetNextRow
+        77u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsGetObjectAttributes
+        78u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsGetPreviousRow
+        79u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsHelperGetCurrentRowMessage
+        80u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsObject
+        81u32 => { ads_set_last_error(mut st, a.u32_arg(0u64), a.rdx, a.r8); .Some(0u64) } // adsldpc.dll!ADsSetLastError
+        82u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsSetObjectAttributes
+        83u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsSetSearchPreference
+        84u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsWriteAttributeDefinition
+        85u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ADsWriteClassDefinition
+        86u32 => { ads_type_free_ads_objects(mut st, a.rcx, a.u32_arg(1u64)); .Some(0u64) } // adsldpc.dll!AdsTypeFreeAdsObjects
+        87u32 => hr_some(E_NOTIMPL) // adsldpc.dll!AdsTypeToLdapTypeCopyConstruct
+        88u32 => hr_some(E_NOTIMPL) // adsldpc.dll!AdsTypeToLdapTypeCopyDNWithBinary
+        89u32 => hr_some(E_NOTIMPL) // adsldpc.dll!AdsTypeToLdapTypeCopyDNWithString
+        90u32 => hr_some(E_NOTIMPL) // adsldpc.dll!AdsTypeToLdapTypeCopyGeneralizedTime
+        91u32 => hr_some(E_NOTIMPL) // adsldpc.dll!AdsTypeToLdapTypeCopyTime
+        92u32 => .Some(alloc_ads_mem(mut st, a.u32_arg(0u64))) // adsldpc.dll!AllocADsMem
+        93u32 => .Some(alloc_ads_str(mut st, a.rcx)) // adsldpc.dll!AllocADsStr
+        94u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!BerBvFree
+        95u32 => hr_some(E_NOTIMPL) // adsldpc.dll!BerEncodingQuotaControl
+        96u32 => hr_some(build_ads_parent_path(mut st, a.rcx, a.rdx, a.r8)) // adsldpc.dll!BuildADsParentPath
+        97u32 => hr_some(E_NOTIMPL) // adsldpc.dll!BuildADsParentPathFromObjectInfo
+        98u32 => hr_some(E_NOTIMPL) // adsldpc.dll!BuildADsParentPathFromObjectInfo2
+        99u32 => hr_some(build_adspath_from_ldap(mut st, a.rcx, a.rdx, a.r8)) // adsldpc.dll!BuildADsPathFromLDAPPath
+        100u32 => hr_some(build_adspath_from_ldap2(mut st, a.rdx, a.r8, a.arg(4u64), a.arg(5u64))) // adsldpc.dll!BuildADsPathFromLDAPPath2
+        101u32 => hr_some(build_adspath_from_parent(mut st, a.rcx, a.rdx, a.r8)) // adsldpc.dll!BuildADsPathFromParent
+        102u32 => hr_some(build_ldap_from_adspath(mut st, a.rcx, a.rdx)) // adsldpc.dll!BuildLDAPPathFromADsPath
+        103u32 => hr_some(build_ldap_from_adspath2(mut st, a.rcx, a.rdx, a.r8, a.r9)) // adsldpc.dll!BuildLDAPPathFromADsPath2
+        104u32 => hr_some(change_separator(a.rcx)) // adsldpc.dll!ChangeSeparator
+        105u32 => hr_some(E_NOTIMPL) // adsldpc.dll!Component
+        106u32 => hr_some(convert_sid_to_string(a.rcx, a.rdx, a.r8)) // adsldpc.dll!ConvertSidToString
+        107u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ConvertSidToU2Trustee
+        108u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ConvertU2TrusteeToSid
+        109u32 => hr_some(-1i32) // adsldpc.dll!FindEntryInSearchTable
+        110u32 => hr_some(-1i32) // adsldpc.dll!FindSearchTableIndex
+        111u32 => hr_some(free_ads_mem(mut st, a.rcx)) // adsldpc.dll!FreeADsMem
+        112u32 => hr_some(free_ads_str(mut st, a.rcx)) // adsldpc.dll!FreeADsStr
+        113u32 => .Some(0u64) // adsldpc.dll!FreeObjectInfo
+        114u32 => hr_some(E_NOTIMPL) // adsldpc.dll!GetDefaultServer
+        115u32 => hr_some(E_NOTIMPL) // adsldpc.dll!GetDisplayName
+        116u32 => hr_some(E_NOTIMPL) // adsldpc.dll!GetDomainDNSNameForDomain
+        117u32 => hr_some(E_NOTIMPL) // adsldpc.dll!GetLDAPTypeName
+        118u32 => hr_some(get_server_and_port(mut st, a.rcx, a.rdx, a.r8)) // adsldpc.dll!GetServerAndPort
+        119u32 => hr_some(E_NOTIMPL) // adsldpc.dll!GetSyntaxOfAttribute
+        120u32 => hr_some(E_NOTIMPL) // adsldpc.dll!InitObjectInfo
+        121u32 => hr_some(is_gc_namespace(a.rcx)) // adsldpc.dll!IsGCNamespace
+        122u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapAddExtS
+        123u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapAddS
+        124u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapAttributeFree
+        125u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapCacheAddRef
+        126u32 => .Some(0u64) // adsldpc.dll!LdapCloseObject
+        127u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapCompareExt
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_2(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        128u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapControlFree
+        129u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapControlsFree
+        130u32 => .Some(0u64) // adsldpc.dll!LdapCountEntries
+        131u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapCrackUserDNtoNTLMUser2
+        132u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapCreatePageControl
+        133u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapDeleteExtS
+        134u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapDeleteS
+        135u32 => .Some(0u64) // adsldpc.dll!LdapFirstAttribute
+        136u32 => .Some(0u64) // adsldpc.dll!LdapFirstEntry
+        137u32 => .Some(0u64) // adsldpc.dll!LdapGetDn
+        138u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetNextPageS
+        139u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetSchemaObjectCount
+        140u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetSubSchemaSubEntryPath
+        141u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetSyntaxIdOfAttribute
+        142u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetSyntaxOfAttributeOnServer
+        143u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetValues
+        144u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapGetValuesLen
+        145u32 => .Some(0u64) // adsldpc.dll!LdapInitializeSearchPreferences
+        146u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapIsClassNameValidOnServer
+        147u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapMakeSchemaCacheObsolete
+        148u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapMemFree
+        149u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapModDnS
+        150u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapModifyExtS
+        151u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapModifyS
+        152u32 => u32_some(AdClusHost.ldap_msgfree(a.rcx)) // adsldpc.dll!LdapMsgFree
+        153u32 => .Some(0u64) // adsldpc.dll!LdapNextAttribute
+        154u32 => .Some(0u64) // adsldpc.dll!LdapNextEntry
+        155u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapOpenObject
+        156u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapOpenObject2
+        157u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapParsePageControl
+        158u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapParseResult
+        159u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapReadAttribute
+        160u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapReadAttribute2
+        161u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapReadAttributeFast
+        162u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapRenameExtS
+        163u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapResult
+        164u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapSearch
+        165u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapSearchAbandonPage
+        166u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapSearchExtS
+        167u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapSearchInitPage
+        168u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapSearchS
+        169u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapSearchST
+        170u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeBinaryToString
+        171u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeCopyConstruct
+        172u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapTypeFreeLdapModList
+        173u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapTypeFreeLdapModObject
+        174u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapTypeFreeLdapObjects
+        175u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeToAdsTypeCopyConstruct
+        176u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeToAdsTypeDNWithBinary
+        177u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeToAdsTypeDNWithString
+        178u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeToAdsTypeGeneralizedTime
+        179u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapTypeToAdsTypeUTCTime
+        180u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // adsldpc.dll!LdapValueFree
+        181u32 => u32_some(AdClusHost.ldap_value_free_len(a.rcx)) // adsldpc.dll!LdapValueFreeLen
+        182u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapcKeepHandleAround
+        183u32 => hr_some(E_NOTIMPL) // adsldpc.dll!LdapcSetStickyServer
+        184u32 => u32_some(a.u32_arg(0u64)) // adsldpc.dll!MapADSTypeToLDAPType
+        185u32 => u32_some(map_ldap_type_to_ads_type(a.u32_arg(0u64))) // adsldpc.dll!MapLDAPTypeToADSType
+        186u32 => hr_some(E_ADS_BAD_PATHNAME) // adsldpc.dll!PathName
+        187u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ReadPagingSupportedAttr
+        188u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ReadSecurityDescriptorControlType
+        189u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ReadServerSupportsIsADAMControl
+        190u32 => hr_some(E_NOTIMPL) // adsldpc.dll!ReadServerSupportsIsADControl
+        191u32 => .Some(realloc_ads_mem(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64))) // adsldpc.dll!ReallocADsMem
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_3(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        192u32 => hr_some(realloc_ads_str(mut st, a.rcx, a.rdx)) // adsldpc.dll!ReallocADsStr
+        193u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaAddRef
+        194u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaClose
+        195u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetClassInfo
+        196u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetClassInfoByIndex
+        197u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetObjectCount
+        198u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetPropertyInfo
+        199u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetPropertyInfoByIndex
+        200u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetStringsFromStringTable
+        201u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaGetSyntaxOfAttribute
+        202u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaIsClassAContainer
+        203u32 => hr_some(E_NOTIMPL) // adsldpc.dll!SchemaOpen
+        204u32 => hr_some(sort_and_remove_dup_oids(a.rcx, a.rdx)) // adsldpc.dll!SortAndRemoveDuplicateOIDs
+        205u32 => u32_some(unmarshall_ldap_to_syn_id(a.rcx)) // adsldpc.dll!UnMarshallLDAPToLDAPSynID
+        206u32 => hr_some(adsldpc_intcmp(a.rcx, a.rdx)) // adsldpc.dll!intcmp
+        207u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!AddClusterResourceDependency
+        208u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!AddClusterResourceNode
+        209u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!BackupClusterDatabase
+        210u32 => clus_set_notimpl_zero() // clusapi.dll!CanResourceBeDependent
+        211u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ChangeClusterResourceGroup
+        212u32 => hr_some(clus_close_cluster(mut st, a.rcx)) // clusapi.dll!CloseCluster
+        213u32 => clus_set_notimpl_zero() // clusapi.dll!CloseClusterGroup
+        214u32 => clus_set_notimpl_zero() // clusapi.dll!CloseClusterNetInterface
+        215u32 => clus_set_notimpl_zero() // clusapi.dll!CloseClusterNetwork
+        216u32 => clus_set_notimpl_zero() // clusapi.dll!CloseClusterNode
+        217u32 => clus_set_notimpl_zero() // clusapi.dll!CloseClusterNotifyPort
+        218u32 => clus_set_notimpl_zero() // clusapi.dll!CloseClusterResource
+        219u32 => u32_some(clus_close_enum(mut st, a.rcx)) // clusapi.dll!ClusterCloseEnum
+        220u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterControl
+        221u32 => u32_some(clus_enum(st, a.rcx, a.r8, a.arg(4u64))) // clusapi.dll!ClusterEnum
+        222u32 => u32_some(clus_get_enum_count(st, a.rcx)) // clusapi.dll!ClusterGetEnumCount
+        223u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterGroupCloseEnum
+        224u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterGroupControl
+        225u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterGroupEnum
+        226u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterGroupGetEnumCount
+        227u32 => clus_set_notimpl_zero() // clusapi.dll!ClusterGroupOpenEnum
+        228u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNetInterfaceControl
+        229u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNetworkCloseEnum
+        230u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNetworkControl
+        231u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNetworkEnum
+        232u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNetworkGetEnumCount
+        233u32 => clus_set_notimpl_zero() // clusapi.dll!ClusterNetworkOpenEnum
+        234u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNodeCloseEnum
+        235u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNodeControl
+        236u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNodeEnum
+        237u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterNodeGetEnumCount
+        238u32 => clus_set_notimpl_zero() // clusapi.dll!ClusterNodeOpenEnum
+        239u32 => .Some(clus_open_enum(mut st, a.rcx, a.u32_arg(1u64))) // clusapi.dll!ClusterOpenEnum
+        240u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegCloseKey
+        241u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegCreateKey
+        242u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegDeleteKey
+        243u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegDeleteValue
+        244u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegEnumKey
+        245u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegEnumValue
+        246u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegGetKeySecurity
+        247u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegOpenKey
+        248u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegQueryInfoKey
+        249u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegQueryValue
+        250u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegSetKeySecurity
+        251u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterRegSetValue
+        252u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceCloseEnum
+        253u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceControl
+        254u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceEnum
+        255u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceGetEnumCount
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_4(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        256u32 => clus_set_notimpl_zero() // clusapi.dll!ClusterResourceOpenEnum
+        257u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceTypeCloseEnum
+        258u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceTypeControl
+        259u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceTypeEnum
+        260u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ClusterResourceTypeGetEnumCount
+        261u32 => clus_set_notimpl_zero() // clusapi.dll!ClusterResourceTypeOpenEnum
+        262u32 => clus_set_notimpl_zero() // clusapi.dll!CreateClusterGroup
+        263u32 => clus_set_notimpl_zero() // clusapi.dll!CreateClusterNotifyPort
+        264u32 => clus_set_notimpl_zero() // clusapi.dll!CreateClusterResource
+        265u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!CreateClusterResourceType
+        266u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!DeleteClusterGroup
+        267u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!DeleteClusterResource
+        268u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!DeleteClusterResourceType
+        269u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!EvictClusterNode
+        270u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!EvictClusterNodeEx
+        271u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!FailClusterResource
+        272u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterFromGroup
+        273u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterFromNetInterface
+        274u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterFromNetwork
+        275u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterFromNode
+        276u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterFromResource
+        277u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterGroupKey
+        278u32 => clus_set_notimpl_neg1() // clusapi.dll!GetClusterGroupState
+        279u32 => u32_some(clus_get_cluster_information(st, a.rcx, a.rdx, a.r8, a.r9)) // clusapi.dll!GetClusterInformation
+        280u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterKey
+        281u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!GetClusterNetInterface
+        282u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterNetInterfaceKey
+        283u32 => clus_set_notimpl_neg1() // clusapi.dll!GetClusterNetInterfaceState
+        284u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!GetClusterNetworkId
+        285u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterNetworkKey
+        286u32 => clus_set_notimpl_neg1() // clusapi.dll!GetClusterNetworkState
+        287u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!GetClusterNodeId
+        288u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterNodeKey
+        289u32 => clus_set_notimpl_neg1() // clusapi.dll!GetClusterNodeState
+        290u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!GetClusterNotify
+        291u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!GetClusterQuorumResource
+        292u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterResourceKey
+        293u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!GetClusterResourceNetworkName
+        294u32 => clus_set_notimpl_neg1() // clusapi.dll!GetClusterResourceState
+        295u32 => clus_set_notimpl_zero() // clusapi.dll!GetClusterResourceTypeKey
+        296u32 => u32_some(clus_get_node_cluster_state(a.rdx)) // clusapi.dll!GetNodeClusterState
+        297u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!MoveClusterGroup
+        298u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!OfflineClusterGroup
+        299u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!OfflineClusterResource
+        300u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!OnlineClusterGroup
+        301u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!OnlineClusterResource
+        302u32 => .Some(clus_open_cluster(mut st, a.rcx)) // clusapi.dll!OpenCluster
+        303u32 => clus_set_notimpl_zero() // clusapi.dll!OpenClusterGroup
+        304u32 => clus_set_notimpl_zero() // clusapi.dll!OpenClusterNetInterface
+        305u32 => clus_set_notimpl_zero() // clusapi.dll!OpenClusterNetwork
+        306u32 => clus_set_notimpl_zero() // clusapi.dll!OpenClusterNode
+        307u32 => clus_set_notimpl_zero() // clusapi.dll!OpenClusterResource
+        308u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!PauseClusterNode
+        309u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!RegisterClusterNotify
+        310u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!RemoveClusterResourceDependency
+        311u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!RemoveClusterResourceNode
+        312u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!RestoreClusterDatabase
+        313u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!ResumeClusterNode
+        314u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterGroupName
+        315u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterGroupNodeList
+        316u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterName
+        317u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterNetworkName
+        318u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterNetworkPriorityOrder
+        319u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterQuorumResource
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_5(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        320u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterResourceName
+        321u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // clusapi.dll!SetClusterServiceAccountPassword
+        322u32 => hr_some(S_FALSE) // dsquery.dll!DllCanUnloadNow
+        323u32 => hr_some(dsquery_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // dsquery.dll!DllGetClassObject
+        324u32 => hr_some(S_OK) // dsquery.dll!DllInstall
+        325u32 => hr_some(S_OK) // dsquery.dll!DllRegisterServer
+        326u32 => hr_some(S_OK) // dsquery.dll!DllUnregisterServer
+        327u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd512
+        328u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd513
+        329u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd514
+        330u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd515
+        331u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd516
+        332u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd517
+        333u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd518
+        334u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd519
+        335u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd520
+        336u32 => hr_some(E_NOTIMPL) // dsquery.dll!DsQueryOrd521
+        337u32 => hr_some(cq_open_query_window(a.rdx, a.r8)) // dsquery.dll!OpenQueryWindow
+        338u32 => .Some(0u64) // dsquery.dll!OpenSavedDsQuery
+        339u32 => .Some(0u64) // dsquery.dll!OpenSavedDsQueryW
+        340u32 => { dsrole_free_memory(mut st, a.rcx); .Some(0u64) } // dsrole.dll!DsRoleFreeMemory
+        341u32 => u32_some(dsrole_get_primary_domain_info(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // dsrole.dll!DsRoleGetPrimaryDomainInformation
+        342u32 => hr_some(S_FALSE) // dsuiext.dll!DllCanUnloadNow
+        343u32 => hr_some(dsuiext_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // dsuiext.dll!DllGetClassObject
+        344u32 => hr_some(S_OK) // dsuiext.dll!DllInstall
+        345u32 => hr_some(S_OK) // dsuiext.dll!DllRegisterServer
+        346u32 => hr_some(S_OK) // dsuiext.dll!DllUnregisterServer
+        347u32 => hr_some(-1i32) // dsuiext.dll!DsBrowseForContainerA
+        348u32 => hr_some(-1i32) // dsuiext.dll!DsBrowseForContainerW
+        349u32 => hr_some(dsuiext_get_friendly_class_name(a.rcx, a.rdx, a.u32_arg(2u64))) // dsuiext.dll!DsGetFriendlyClassName
+        350u32 => .Some(0u64) // dsuiext.dll!DsGetIcon
+        351u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsAddSidHistoryA
+        352u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsAddSidHistoryW
+        353u32 => u32_some(ds_bind_null(a.r8)) // ntdsapi.dll!DsBindA
+        354u32 => u32_some(ds_bind_null(a.r8)) // ntdsapi.dll!DsBindW
+        355u32 => u32_some(ds_bind_null(a.r9)) // ntdsapi.dll!DsBindWithCredA
+        356u32 => u32_some(ds_bind_null(a.r9)) // ntdsapi.dll!DsBindWithCredW
+        357u32 => u32_some(ds_bind_null(a.arg(4u64))) // ntdsapi.dll!DsBindWithSpnA
+        358u32 => u32_some(ds_bind_null(a.arg(4u64))) // ntdsapi.dll!DsBindWithSpnW
+        359u32 => u32_some(ds_client_make_spn_a(a.rcx, a.rdx, a.r8, a.r9)) // ntdsapi.dll!DsClientMakeSpnForTargetServerA
+        360u32 => u32_some(ds_client_make_spn_w(a.rcx, a.rdx, a.r8, a.r9)) // ntdsapi.dll!DsClientMakeSpnForTargetServerW
+        361u32 => u32_some(ds_crack_names_common(mut st, a, false)) // ntdsapi.dll!DsCrackNamesA
+        362u32 => u32_some(ds_crack_names_common(mut st, a, true)) // ntdsapi.dll!DsCrackNamesW
+        363u32 => u32_some(ds_crack_spn2_a(a)) // ntdsapi.dll!DsCrackSpn2A
+        364u32 => u32_some(ds_crack_spn2_w(a)) // ntdsapi.dll!DsCrackSpn2W
+        365u32 => u32_some(ds_crack_spn3_w(a)) // ntdsapi.dll!DsCrackSpn3W
+        366u32 => u32_some(ds_crack_spn_a(a)) // ntdsapi.dll!DsCrackSpnA
+        367u32 => u32_some(ds_crack_spn_w(a)) // ntdsapi.dll!DsCrackSpnW
+        368u32 => .Some(0u64) // ntdsapi.dll!DsCrackUnquotedMangledRdnA
+        369u32 => .Some(0u64) // ntdsapi.dll!DsCrackUnquotedMangledRdnW
+        370u32 => { mem_free(mut st, a.r8); .Some(0u64) } // ntdsapi.dll!DsFreeDomainControllerInfoA
+        371u32 => { mem_free(mut st, a.r8); .Some(0u64) } // ntdsapi.dll!DsFreeDomainControllerInfoW
+        372u32 => { ds_free_name_result(mut st, a.rcx); .Some(0u64) } // ntdsapi.dll!DsFreeNameResultA
+        373u32 => { ds_free_name_result(mut st, a.rcx); .Some(0u64) } // ntdsapi.dll!DsFreeNameResultW
+        374u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // ntdsapi.dll!DsFreePasswordCredentials
+        375u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // ntdsapi.dll!DsFreeSchemaGuidMapA
+        376u32 => { mem_free(mut st, a.rcx); .Some(0u64) } // ntdsapi.dll!DsFreeSchemaGuidMapW
+        377u32 => { ds_free_spn_array(mut st, a.u32_arg(0u64), a.rdx); .Some(0u64) } // ntdsapi.dll!DsFreeSpnArrayA
+        378u32 => { ds_free_spn_array(mut st, a.u32_arg(0u64), a.rdx); .Some(0u64) } // ntdsapi.dll!DsFreeSpnArrayW
+        379u32 => u32_some(ds_get_dc_info_fail(a.r9, a.arg(4u64))) // ntdsapi.dll!DsGetDomainControllerInfoA
+        380u32 => u32_some(ds_get_dc_info_fail(a.r9, a.arg(4u64))) // ntdsapi.dll!DsGetDomainControllerInfoW
+        381u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsGetRdnW
+        382u32 => u32_some(ds_get_spn_common(mut st, a, false)) // ntdsapi.dll!DsGetSpnA
+        383u32 => u32_some(ds_get_spn_common(mut st, a, true)) // ntdsapi.dll!DsGetSpnW
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_6(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        384u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsInheritSecurityIdentityA
+        385u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsInheritSecurityIdentityW
+        386u32 => hr_some(is_mangled_str(read_ansi_z(a.rcx, DEFAULT_MAX_STR_LEN))) // ntdsapi.dll!DsIsMangledDnA
+        387u32 => hr_some(is_mangled_str(read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN))) // ntdsapi.dll!DsIsMangledDnW
+        388u32 => hr_some(is_mangled_str(read_ansi_len(a.rcx, a.u32_arg(1u64).to_u64()))) // ntdsapi.dll!DsIsMangledRdnValueA
+        389u32 => hr_some(is_mangled_str(read_wide_len(a.rcx, a.u32_arg(1u64).to_u64()))) // ntdsapi.dll!DsIsMangledRdnValueW
+        390u32 => u32_some(ds_null_ret(a.r8, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListDomainsInSiteA
+        391u32 => u32_some(ds_null_ret(a.r8, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListDomainsInSiteW
+        392u32 => u32_some(ds_null_ret(a.r8, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListInfoForServerA
+        393u32 => u32_some(ds_null_ret(a.r8, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListInfoForServerW
+        394u32 => u32_some(ds_null_ret(a.rdx, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListRolesA
+        395u32 => u32_some(ds_null_ret(a.rdx, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListRolesW
+        396u32 => u32_some(ds_null_ret(a.r9, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListServersForDomainInSiteA
+        397u32 => u32_some(ds_null_ret(a.r9, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListServersForDomainInSiteW
+        398u32 => u32_some(ds_null_ret(a.r8, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListServersInSiteA
+        399u32 => u32_some(ds_null_ret(a.r8, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListServersInSiteW
+        400u32 => u32_some(ds_null_ret(a.rdx, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListSitesA
+        401u32 => u32_some(ds_null_ret(a.rdx, ERROR_NO_SUCH_DOMAIN)) // ntdsapi.dll!DsListSitesW
+        402u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsLogEntry
+        403u32 => u32_some(ds_null_ret(a.r9, ERROR_CALL_NOT_IMPLEMENTED)) // ntdsapi.dll!DsMakePasswordCredentialsA
+        404u32 => u32_some(ds_null_ret(a.r9, ERROR_CALL_NOT_IMPLEMENTED)) // ntdsapi.dll!DsMakePasswordCredentialsW
+        405u32 => u32_some(ds_make_spn_a(a.rcx, a.rdx, a.r8, a.u16_arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64))) // ntdsapi.dll!DsMakeSpnA
+        406u32 => u32_some(ds_make_spn_w(a.rcx, a.rdx, a.r8, a.u16_arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64))) // ntdsapi.dll!DsMakeSpnW
+        407u32 => u32_some(ds_null_ret(a.r9, ERROR_CALL_NOT_IMPLEMENTED)) // ntdsapi.dll!DsMapSchemaGuidsA
+        408u32 => u32_some(ds_null_ret(a.r9, ERROR_CALL_NOT_IMPLEMENTED)) // ntdsapi.dll!DsMapSchemaGuidsW
+        409u32 => u32_some(ds_quote_or_unquote_rdn(a.u32_arg(0u64), a.rdx, a.r8, a.r9, false, true)) // ntdsapi.dll!DsQuoteRdnValueA
+        410u32 => u32_some(ds_quote_or_unquote_rdn(a.u32_arg(0u64), a.rdx, a.r8, a.r9, true, true)) // ntdsapi.dll!DsQuoteRdnValueW
+        411u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsRemoveDsDomainA
+        412u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsRemoveDsDomainW
+        413u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsRemoveDsServerA
+        414u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsRemoveDsServerW
+        415u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaAddA
+        416u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaAddW
+        417u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaConsistencyCheck
+        418u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaDelA
+        419u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaDelW
+        420u32 => { mem_free(mut st, a.rdx); .Some(0u64) } // ntdsapi.dll!DsReplicaFreeInfo
+        421u32 => u32_some(ds_null_ret(a.arg(8u64), ERROR_CALL_NOT_IMPLEMENTED)) // ntdsapi.dll!DsReplicaGetInfo2W
+        422u32 => u32_some(ds_null_ret(a.arg(4u64), ERROR_CALL_NOT_IMPLEMENTED)) // ntdsapi.dll!DsReplicaGetInfoW
+        423u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaModifyA
+        424u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaModifyW
+        425u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaSyncA
+        426u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaSyncAllA
+        427u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaSyncAllW
+        428u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaSyncW
+        429u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaUpdateRefsA
+        430u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaUpdateRefsW
+        431u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaVerifyObjectsA
+        432u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsReplicaVerifyObjectsW
+        433u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsServerRegisterSpnA
+        434u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsServerRegisterSpnW
+        435u32 => u32_some(ds_unbind(a.rcx)) // ntdsapi.dll!DsUnBindA
+        436u32 => u32_some(ds_unbind(a.rcx)) // ntdsapi.dll!DsUnBindW
+        437u32 => u32_some(ds_quote_or_unquote_rdn(a.u32_arg(0u64), a.rdx, a.r8, a.r9, false, false)) // ntdsapi.dll!DsUnquoteRdnValueA
+        438u32 => u32_some(ds_quote_or_unquote_rdn(a.u32_arg(0u64), a.rdx, a.r8, a.r9, true, false)) // ntdsapi.dll!DsUnquoteRdnValueW
+        439u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsWriteAccountSpnA
+        440u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsWriteAccountSpnW
+        441u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsaopBind
+        442u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsaopBindWithCred
+        443u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsaopBindWithSpn
+        444u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsaopExecuteScript
+        445u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // ntdsapi.dll!DsaopPrepareScript
+        446u32 => u32_some(ds_unbind(a.rcx)) // ntdsapi.dll!DsaopUnBind
+        447u32 => hr_some(objsel_dll_can_unload_now(st)) // objsel.dll!DllCanUnloadNow
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_7(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        448u32 => hr_some(objsel_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // objsel.dll!DllGetClassObject
+        449u32 => hr_some(S_OK) // objsel.dll!DllRegisterServer
+        450u32 => hr_some(S_OK) // objsel.dll!DllUnregisterServer
+        451u32 => hr_some(clus_worker_check_terminate(a.rcx)) // resutils.dll!ClusWorkerCheckTerminate
+        452u32 => u32_some(clus_worker_create(a.rcx, a.rdx)) // resutils.dll!ClusWorkerCreate
+        453u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ClusWorkerStart
+        454u32 => { clus_worker_terminate(a.rcx); .Some(0u64) } // resutils.dll!ClusWorkerTerminate
+        455u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilAddUnknownProperties
+        456u32 => u32_some(resutil_create_dir_tree(a.rcx)) // resutils.dll!ResUtilCreateDirectoryTree
+        457u32 => u32_some(resutil_dup_param_block(mut st, a.rcx, a.rdx, a.r8)) // resutils.dll!ResUtilDupParameterBlock
+        458u32 => .Some(resutil_dup_string(mut st, a.rcx)) // resutils.dll!ResUtilDupString
+        459u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilEnumPrivateProperties
+        460u32 => u32_some(resutil_enum_properties(a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.arg(4u64))) // resutils.dll!ResUtilEnumProperties
+        461u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilEnumResources
+        462u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilEnumResourcesEx
+        463u32 => .Some(resutil_expand_env(mut st, a.rcx)) // resutils.dll!ResUtilExpandEnvironmentStrings
+        464u32 => u32_some(resutil_find_raw_prop(mut st, a.rcx, a.u32_arg(1u64), a.r8, CLUSPROP_FORMAT_BINARY, a.r9, a.arg(4u64))) // resutils.dll!ResUtilFindBinaryProperty
+        465u32 => clus_set_err_ret(ERROR_FILE_NOT_FOUND) // resutils.dll!ResUtilFindDependentDiskResourceDriveLetter
+        466u32 => u32_some(resutil_find_dword_prop(a.rcx, a.u32_arg(1u64), a.r8, a.r9, false)) // resutils.dll!ResUtilFindDwordProperty
+        467u32 => u32_some(resutil_find_sz_prop(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9, false)) // resutils.dll!ResUtilFindExpandSzProperty
+        468u32 => u32_some(resutil_find_sz_prop(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9, true)) // resutils.dll!ResUtilFindExpandedSzProperty
+        469u32 => u32_some(resutil_find_dword_prop(a.rcx, a.u32_arg(1u64), a.r8, a.r9, true)) // resutils.dll!ResUtilFindLongProperty
+        470u32 => u32_some(resutil_find_raw_prop(mut st, a.rcx, a.u32_arg(1u64), a.r8, CLUSPROP_FORMAT_MULTI_SZ, a.r9, a.arg(4u64))) // resutils.dll!ResUtilFindMultiSzProperty
+        471u32 => u32_some(resutil_find_sz_prop(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9, false)) // resutils.dll!ResUtilFindSzProperty
+        472u32 => { local_free_ptr(mut st, a.rcx); u32_some(ERROR_SUCCESS) } // resutils.dll!ResUtilFreeEnvironment
+        473u32 => { resutil_free_param_block(mut st, a.rcx, a.rdx, a.r8); .Some(0u64) } // resutils.dll!ResUtilFreeParameterBlock
+        474u32 => u32_some(resutil_get_properties(a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64), a.arg(5u64))) // resutils.dll!ResUtilGetAllProperties
+        475u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetBinaryProperty
+        476u32 => u32_some(resutil_get_typed_blob(mut st, a.rcx, a.rdx, REG_BINARY, a.r8, a.r9)) // resutils.dll!ResUtilGetBinaryValue
+        477u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetCoreClusterResources
+        478u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetDwordProperty
+        479u32 => u32_some(resutil_get_dword_value(a.rcx, a.rdx, a.r8, a.u32_arg(3u64))) // resutils.dll!ResUtilGetDwordValue
+        480u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilGetEnvironmentWithNetName
+        481u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetMultiSzProperty
+        482u32 => u32_some(resutil_get_typed_blob(mut st, a.rcx, a.rdx, REG_MULTI_SZ, a.r8, a.r9)) // resutils.dll!ResUtilGetMultiSzValue
+        483u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetPrivateProperties
+        484u32 => u32_some(resutil_get_properties(a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64), a.arg(5u64))) // resutils.dll!ResUtilGetProperties
+        485u32 => u32_some(resutil_get_props_to_param_block(mut st, a.rcx, a.rdx, a.r8, a.i32_arg(3u64), a.arg(4u64))) // resutils.dll!ResUtilGetPropertiesToParameterBlock
+        486u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetProperty
+        487u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetPropertyFormats
+        488u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetPropertySize
+        489u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilGetResourceDependency
+        490u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilGetResourceDependencyByClass
+        491u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilGetResourceDependencyByName
+        492u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetResourceDependentIPAddressProps
+        493u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetResourceName
+        494u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilGetResourceNameDependency
+        495u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilGetSzProperty
+        496u32 => .Some(resutil_get_sz_value(mut st, a.rcx, a.rdx)) // resutils.dll!ResUtilGetSzValue
+        497u32 => hr_some(resutil_is_path_valid(a.rcx)) // resutils.dll!ResUtilIsPathValid
+        498u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilIsResourceClassEqual
+        499u32 => u32_some(resutil_proplist_from_param_block(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))) // resutils.dll!ResUtilPropertyListFromParameterBlock
+        500u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilResourceTypesEqual
+        501u32 => clus_set_notimpl_zero() // resutils.dll!ResUtilResourcesEqual
+        502u32 => u32_some(resutil_set_blob_kind(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), REG_BINARY, a.arg(4u64), a.arg(5u64))) // resutils.dll!ResUtilSetBinaryValue
+        503u32 => u32_some(resutil_set_dword_value(a.rcx, a.rdx, a.u32_arg(2u64), a.r9)) // resutils.dll!ResUtilSetDwordValue
+        504u32 => u32_some(resutil_set_sz_kind(mut st, a.rcx, a.rdx, a.r8, REG_EXPAND_SZ, a.r9)) // resutils.dll!ResUtilSetExpandSzValue
+        505u32 => u32_some(resutil_set_blob_kind(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), REG_MULTI_SZ, a.arg(4u64), a.arg(5u64))) // resutils.dll!ResUtilSetMultiSzValue
+        506u32 => u32_some(resutil_set_private_proplist(a.rcx, a.rdx, a.u32_arg(2u64))) // resutils.dll!ResUtilSetPrivatePropertyList
+        507u32 => u32_some(resutil_set_prop_param_block(mut st, a.rcx, a.rdx, a.r9)) // resutils.dll!ResUtilSetPropertyParameterBlock
+        508u32 => u32_some(resutil_set_prop_param_block(mut st, a.rcx, a.rdx, a.r9)) // resutils.dll!ResUtilSetPropertyParameterBlockEx
+        509u32 => u32_some(resutil_set_prop_table(a.rcx, a.rdx, a.i32_arg(3u64), a.arg(4u64), a.u32_arg(5u64))) // resutils.dll!ResUtilSetPropertyTable
+        510u32 => u32_some(resutil_set_prop_table(a.rcx, a.rdx, a.i32_arg(3u64), a.arg(4u64), a.u32_arg(5u64))) // resutils.dll!ResUtilSetPropertyTableEx
+        511u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilSetResourceServiceEnvironment
+        _ => .None
+    }
+}
+
+priv fn dispatch_bucket_8(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    match id {
+        512u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilSetResourceServiceStartParameters
+        513u32 => u32_some(resutil_set_sz_kind(mut st, a.rcx, a.rdx, a.r8, REG_SZ, a.r9)) // resutils.dll!ResUtilSetSzValue
+        514u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilSetUnknownProperties
+        515u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilStartResourceService
+        516u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilStopResourceService
+        517u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilStopService
+        518u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilTerminateServiceProcessFromResDll
+        519u32 => u32_some(resutil_verify_private_proplist(a.rcx, a.u32_arg(1u64))) // resutils.dll!ResUtilVerifyPrivatePropertyList
+        520u32 => u32_some(resutil_verify_prop_table(a.rcx, a.i32_arg(2u64), a.r9, a.u32_arg(4u64))) // resutils.dll!ResUtilVerifyPropertyTable
+        521u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilVerifyResourceService
+        522u32 => clus_set_err_ret(ERROR_CALL_NOT_IMPLEMENTED) // resutils.dll!ResUtilVerifyService
+        _ => .None
+    }
+}
+
+/// Dispatch one of the 523 primary DLL export IDs with active `AdClusHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if st.destroyed { return .None }
+    if id < 64u32 {
+        dispatch_bucket_0(mut st, id, a)
+    } else if id < 128u32 {
+        dispatch_bucket_1(mut st, id, a)
+    } else if id < 192u32 {
+        dispatch_bucket_2(mut st, id, a)
+    } else if id < 256u32 {
+        dispatch_bucket_3(mut st, id, a)
+    } else if id < 320u32 {
+        dispatch_bucket_4(mut st, id, a)
+    } else if id < 384u32 {
+        dispatch_bucket_5(mut st, id, a)
+    } else if id < 448u32 {
+        dispatch_bucket_6(mut st, id, a)
+    } else if id < 512u32 {
+        dispatch_bucket_7(mut st, id, a)
+    } else if id < 523u32 {
+        dispatch_bucket_8(mut st, id, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch one of the 523 primary DLL export IDs under fail-closed `AdClusHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: AdClusState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AdClusHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a primary export or internal COM vtable VA relative to `(base, stride)` with `AdClusHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: AdClusState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a primary export or internal COM vtable VA relative to `(base, stride)` under `.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: AdClusState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AdClusHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a primary export or internal COM vtable VA using `st`'s `(dispatch_base, dispatch_stride)`.
+pub fn dispatch_va_with_host(
+    mut st: AdClusState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host(mut st, base, stride, va, a)
+}
+
+/// Dispatch a primary export or internal COM vtable VA using `st`'s band under `.Unavailable`.
+pub fn dispatch_va(
+    mut st: AdClusState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AdClusHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: AdClusState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: AdClusState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an exact named export `(dll, name)` with active `AdClusHost`.
+pub fn dispatch_by_name(
+    mut st: AdClusState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}

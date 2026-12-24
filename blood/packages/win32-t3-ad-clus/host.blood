@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled host service hook (`AdClusHost`) and fail-closed default layer
+// (`AdClusHost.Unavailable`) for `win32_t3_ad_clus` (slot 0xA9).
+
+/// Optional host service bridge for `win32_t3_ad_clus`.
+/// Keeps the package a strict `caps: []` leaf with zero circular dependencies
+/// on sibling `win32-*` packages. Every operation defaults to fail-closed
+/// behavior under `AdClusHost.Unavailable`.
+namespace win32_t3_ad_clus
+
+/// Result of `AdClusHost.reg_query_value_ex_w`.
+@derive(Default, Eq, Show)
+pub struct HostRegQueryResult {
+    pub status: u32 = ERROR_CALL_NOT_IMPLEMENTED
+    pub reg_type: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Optional host hooks wired by `port_runner` (or unit-test layers).
+/// Default `AdClusHost.Unavailable` is strictly fail-closed.
+pub service AdClusHost default AdClusHost.Unavailable {
+    // Guest memory probing & external Win64 COM callback dispatch.
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>>
+    fn is_unregistered_host_text(addr: u64) -> Option<bool>
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // Process heap & kernel32 `LocalAlloc`/`LocalFree` (falls back to owned `GuestHeap` when `.None`).
+    fn heap_alloc(size: u64, zero: bool) -> Option<u64>
+    fn heap_free(ptr: u64) -> bool
+    fn local_alloc(size: u64, zero: bool) -> Option<u64>
+    fn local_free(ptr: u64) -> bool
+
+    // Host identity (`dsrole`, `ntdsapi`).
+    fn computer_name() -> Option<str>
+    fn workgroup() -> Option<str>
+
+    // Registry (`advapi32` / cluster key registry).
+    fn reg_open_key_ex_w(hkey: u64, subkey: str, sam: u32) -> (u32, u64)
+    fn reg_query_value_ex_w(hkey: u64, value_name: Option<str>) -> HostRegQueryResult
+    fn reg_set_value_ex_w(hkey: u64, value_name: Option<str>, reg_type: u32, data: [u8]) -> u32
+    fn reg_close_key(hkey: u64) -> u32
+
+    // OLE32 COM activation (`activeds!ADsOpenObject` custom provider lookup).
+    fn clsid_from_progid(progid: str) -> (i32, port_bytes.Guid)
+    fn co_create_instance(
+        clsid: port_bytes.Guid,
+        outer: u64,
+        clsctx: u32,
+        riid: port_bytes.Guid,
+    ) -> (i32, u64)
+
+    // Kernel32 helpers (`resutils`).
+    fn expand_environment_strings(src: str) -> Option<str>
+    fn create_directory(path: str) -> u32
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn close_handle(handle: u64) -> bool
+
+    // OLEAUT32 BSTR / SAFEARRAY / VARIANT (falls back to owned `GuestHeap` wire structs when `.None`).
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64>
+    fn sys_free_string(bstr: u64) -> bool
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> Option<u64>
+    fn safe_array_destroy(psa: u64) -> Option<i32>
+    fn safe_array_get_dim(psa: u64) -> Option<u32>
+    fn safe_array_get_lbound(psa: u64, dim: u32) -> Option<(i32, i32)>
+    fn safe_array_get_ubound(psa: u64, dim: u32) -> Option<(i32, i32)>
+    fn safe_array_access_data(psa: u64) -> Option<(i32, u64)>
+    fn safe_array_unaccess_data(psa: u64) -> Option<i32>
+    fn safe_array_put_element(psa: u64, index: i32, elem_va: u64) -> Option<i32>
+    fn variant_clear(var_va: u64) -> Option<i32>
+
+    // WinLDAP (`adsldp`, `adsldpc`).
+    fn ldap_init_a(host: str, port: u32) -> u64
+    fn ldap_set_option_i32(ld: u64, option: u32, value: i32) -> u32
+    fn ldap_simple_bind_s_a(ld: u64, dn: Option<str>, passwd: Option<str>) -> u32
+    fn ldap_unbind_s(ld: u64) -> u32
+    fn ldap_search_s_a(
+        ld: u64,
+        base: Option<str>,
+        scope: u32,
+        filter: str,
+        attrs: Vec<str>,
+        attrsonly: bool,
+    ) -> (u32, u64)
+    fn ldap_msgfree(msg: u64) -> u32
+    fn ldap_first_entry(ld: u64, res: u64) -> u64
+    fn ldap_next_entry(ld: u64, entry: u64) -> u64
+    fn ber_free(ber: u64, freebuf: i32)
+    fn ldap_first_attribute_a(ld: u64, entry: u64) -> (Option<str>, u64)
+    fn ldap_next_attribute_a(ld: u64, entry: u64, ber: u64) -> Option<str>
+    fn ldap_get_dn_a(ld: u64, entry: u64) -> Option<str>
+    fn ldap_get_values_len_a(ld: u64, entry: u64, attr: str) -> u64
+    fn ldap_value_free_len(vals: u64) -> u32
+}
+
+/// Fail-closed default layer for `AdClusHost`.
+pub layer AdClusHost.Unavailable: AdClusHost {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn computer_name() -> Option<str> { .None }
+    fn workgroup() -> Option<str> { .None }
+
+    fn reg_open_key_ex_w(_hkey: u64, _subkey: str, _sam: u32) -> (u32, u64) {
+        (ERROR_CALL_NOT_IMPLEMENTED, 0u64)
+    }
+    fn reg_query_value_ex_w(_hkey: u64, _value_name: Option<str>) -> HostRegQueryResult {
+        HostRegQueryResult.default()
+    }
+    fn reg_set_value_ex_w(_hkey: u64, _value_name: Option<str>, _reg_type: u32, _data: [u8]) -> u32 {
+        ERROR_CALL_NOT_IMPLEMENTED
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+
+    fn clsid_from_progid(_progid: str) -> (i32, port_bytes.Guid) {
+        (E_NOTIMPL, port_bytes.Guid.nil())
+    }
+    fn co_create_instance(
+        _clsid: port_bytes.Guid,
+        _outer: u64,
+        _clsctx: u32,
+        _riid: port_bytes.Guid,
+    ) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn expand_environment_strings(_src: str) -> Option<str> { .None }
+    fn create_directory(_path: str) -> u32 { ERROR_CALL_NOT_IMPLEMENTED }
+    fn wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn close_handle(_handle: u64) -> bool { false }
+
+    fn sys_alloc_string_len(_units: [u16]) -> Option<u64> { .None }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn safe_array_create_vector(_vt: u16, _lbound: i32, _count: u32) -> Option<u64> { .None }
+    fn safe_array_destroy(_psa: u64) -> Option<i32> { .None }
+    fn safe_array_get_dim(_psa: u64) -> Option<u32> { .None }
+    fn safe_array_get_lbound(_psa: u64, _dim: u32) -> Option<(i32, i32)> { .None }
+    fn safe_array_get_ubound(_psa: u64, _dim: u32) -> Option<(i32, i32)> { .None }
+    fn safe_array_access_data(_psa: u64) -> Option<(i32, u64)> { .None }
+    fn safe_array_unaccess_data(_psa: u64) -> Option<i32> { .None }
+    fn safe_array_put_element(_psa: u64, _index: i32, _elem_va: u64) -> Option<i32> { .None }
+    fn variant_clear(_var_va: u64) -> Option<i32> { .None }
+
+    fn ldap_init_a(_host: str, _port: u32) -> u64 { 0u64 }
+    fn ldap_set_option_i32(_ld: u64, _option: u32, _value: i32) -> u32 { LDAP_NOT_SUPPORTED }
+    fn ldap_simple_bind_s_a(_ld: u64, _dn: Option<str>, _passwd: Option<str>) -> u32 { LDAP_SERVER_DOWN }
+    fn ldap_unbind_s(_ld: u64) -> u32 { LDAP_NOT_SUPPORTED }
+    fn ldap_search_s_a(
+        _ld: u64,
+        _base: Option<str>,
+        _scope: u32,
+        _filter: str,
+        _attrs: Vec<str>,
+        _attrsonly: bool,
+    ) -> (u32, u64) { (LDAP_SERVER_DOWN, 0u64) }
+    fn ldap_msgfree(_msg: u64) -> u32 { 0u32 }
+    fn ldap_first_entry(_ld: u64, _res: u64) -> u64 { 0u64 }
+    fn ldap_next_entry(_ld: u64, _entry: u64) -> u64 { 0u64 }
+    fn ber_free(_ber: u64, _freebuf: i32) {}
+    fn ldap_first_attribute_a(_ld: u64, _entry: u64) -> (Option<str>, u64) { (.None, 0u64) }
+    fn ldap_next_attribute_a(_ld: u64, _entry: u64, _ber: u64) -> Option<str> { .None }
+    fn ldap_get_dn_a(_ld: u64, _entry: u64) -> Option<str> { .None }
+    fn ldap_get_values_len_a(_ld: u64, _entry: u64, _attr: str) -> u64 { 0u64 }
+    fn ldap_value_free_len(_vals: u64) -> u32 { 0u32 }
+}

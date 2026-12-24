@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/clusapi.rs
+// (verbatim upstream notice: "Ported from Wine 11.23 dlls/clusapi/ and include/clusapi.h (LGPL-2.1-or-later)").
+// Copyright (c) 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `clusapi.dll` implementation: `GetNodeClusterState`, tracked cluster and
+/// enumerator handles, `GetClusterInformation` (284-byte `CLUSTERVERSIONINFO`),
+/// and honest `ERROR_CALL_NOT_IMPLEMENTED` / `NULL` / `FALSE` / `-1` helpers.
+namespace win32_t3_ad_clus
+
+priv const CLUSTERVERSIONINFO_SIZE: u32 = 284u32
+
+priv fn clus_get_node_cluster_state(state_out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state_out == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(state_out, CLUSTER_STATE_NOT_INSTALLED)
+    ERROR_SUCCESS
+}
+
+priv fn clus_open_cluster(mut st: AdClusState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let name = read_wide_z_opt(name_va, DEFAULT_MAX_STR_LEN) ?? ""
+    let h = st.next_cluster_handle
+    st.next_cluster_handle += 1u64
+    st.clusters.insert(h, move name)
+    h
+}
+
+priv fn clus_close_cluster(mut st: AdClusState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || st.clusters.remove(h).is_none() {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn write_fixed_wide_guest(addr: u64, cap_units: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(addr, cap_units * 2u64)
+    if cap_units > 1u64 {
+        write_wide_z_trunc(addr, cap_units, s)
+    }
+}
+
+priv fn clus_get_cluster_information(
+    st: AdClusState,
+    h: u64,
+    name_buf: u64,
+    cch_name_va: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || !st.clusters.contains(h) { return ERROR_INVALID_HANDLE }
+    if cch_name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cap = guest_rd_u32(cch_name_va) ?? 0u32
+    if name_buf != 0u64 && cap > 0u32 {
+        let _ = guest_wr_u16(name_buf, 0u16)
+    }
+    let _ = guest_wr_u32(cch_name_va, 0u32)
+
+    if info_va != 0u64 {
+        let sz = guest_rd_u32(info_va) ?? 0u32
+        if sz < CLUSTERVERSIONINFO_SIZE { return ERROR_INVALID_PARAMETER }
+        // CLUSTERVERSIONINFO: dwVersionInfoSize@0, Major@4, Minor@6, Build@8,
+        // szVendorId[64]@10, szCSDVersion[64]@138, 2B pad@266, Highest@268, Lowest@272, Flags@276, Reserved@280.
+        let _ = guest_wr_u16(info_va + 4u64, 10u16)
+        let _ = guest_wr_u16(info_va + 6u64, 0u16)
+        let _ = guest_wr_u16(info_va + 8u64, 19041u16)
+        write_fixed_wide_guest(info_va + 10u64, 64u64, "Microsoft")
+        write_fixed_wide_guest(info_va + 138u64, 64u64, "")
+        let _ = guest_wr_u16(info_va + 266u64, 0u16)
+        let _ = guest_wr_u32(info_va + 268u64, 0x000A_0000u32)
+        let _ = guest_wr_u32(info_va + 272u64, 0x000A_0000u32)
+        let _ = guest_wr_u32(info_va + 276u64, 0u32)
+        let _ = guest_wr_u32(info_va + 280u64, 0u32)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn clus_open_enum(mut st: AdClusState, h: u64, dw_type: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || !st.clusters.contains(h) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let he = st.next_enum_handle
+    st.next_enum_handle += 1u64
+    st.cluster_enums.insert(he, dw_type)
+    he
+}
+
+priv fn clus_close_enum(mut st: AdClusState, h_enum: u64) -> u32 {
+    if h_enum == 0u64 || st.cluster_enums.remove(h_enum).is_none() {
+        return ERROR_INVALID_HANDLE
+    }
+    ERROR_SUCCESS
+}
+
+priv fn clus_enum(st: AdClusState, h_enum: u64, type_out: u64, cch_out: u64) -> u32 {
+    if h_enum == 0u64 || !st.cluster_enums.contains(h_enum) { return ERROR_INVALID_HANDLE }
+    if type_out == 0u64 || cch_out == 0u64 { return ERROR_INVALID_PARAMETER }
+    ERROR_NO_MORE_ITEMS
+}
+
+priv fn clus_get_enum_count(st: AdClusState, h_enum: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_enum == 0u64 || !st.cluster_enums.contains(h_enum) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+    }
+    0u32
+}
+
+priv fn clus_set_err_ret(code: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+    u32_some(code)
+}
+
+priv fn clus_set_notimpl_zero() -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    .Some(0u64)
+}
+
+priv fn clus_set_notimpl_neg1() -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    hr_some(-1i32)
+}
