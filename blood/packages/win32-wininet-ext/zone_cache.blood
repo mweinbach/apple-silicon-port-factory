@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/zone_cache356.rs (retail x64
+// wininet.dll 11.00.14393.479 UrlZonesDetach / lazy URLMON zone manager cache;
+// ABI from Wine 12.0-rc2 dlls/wininet/wininet.spec and include/urlmon.h).
+// Copyright 1993-2026 the Wine project authors.
+
+/// Process-local lazy URLMON `IInternetSecurityManager` / `IInternetZoneManager`
+/// cache and `UrlZonesDetach`. Fails closed (`ZoneCookiePolicy.Disallow`) when
+/// the managers cannot be initialized or return unexpected policies.
+namespace win32_wininet_ext
+
+priv const URLACTION_COOKIES_ENABLED: u32 = 0x1A10u32
+priv const URLZONEREG_DEFAULT: u32 = 0u32
+
+priv const SLOT_QUERY_INTERFACE: u64 = 0u64
+priv const SLOT_ADD_REF: u64 = 1u64
+priv const SLOT_RELEASE: u64 = 2u64
+priv const SLOT_MAP_URL_TO_ZONE: u64 = 5u64
+priv const SLOT_GET_ZONE_ACTION_POLICY: u64 = 7u64
+
+@derive(Copy, Eq, Show)
+priv enum ZoneCookiePolicy {
+    Allow
+    Query
+    Disallow
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZoneCacheState {
+    initialized: bool
+    generation: u64
+    security_mgr: u64
+    zone_mgr: u64
+}
+
+priv fn zone_cache_state_new() -> ZoneCacheState {
+    ZoneCacheState { initialized: false, generation: 0u64, security_mgr: 0u64, zone_mgr: 0u64 }
+}
+
+priv fn release_com_manager(obj_va: u64) needs { WininetExtHost } {
+    if obj_va == 0u64 { return }
+    if WininetExtHost.read_com_vtable_slot(obj_va, SLOT_RELEASE) is .Some(rel) {
+        if rel != 0u64 {
+            let _ = WininetExtHost.call_guest8(rel, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn check_com_slot(obj_va: u64, slot: u64) -> bool needs { WininetExtHost } {
+    match WininetExtHost.read_com_vtable_slot(obj_va, slot) {
+        .Some(v) => v != 0u64
+        .None => false
+    }
+}
+
+priv fn validate_created_manager(res: HostComCreateResult, extra_slot: u64) -> u64 needs { WininetExtHost } {
+    let .Ok { hr, obj_va } = res else { return 0u64 }
+    if hr < 0i32 || obj_va == 0u64 { return 0u64 }
+    if !check_com_slot(obj_va, SLOT_RELEASE) { return 0u64 }
+    if hr != S_OK
+        || !check_com_slot(obj_va, SLOT_QUERY_INTERFACE)
+        || !check_com_slot(obj_va, SLOT_ADD_REF)
+        || !check_com_slot(obj_va, extra_slot)
+    {
+        release_com_manager(obj_va)
+        return 0u64
+    }
+    obj_va
+}
+
+priv fn zone_cache_detach_inner(
+    mut st: WininetExtState,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let sec = st.zone_cache.security_mgr
+    let zone = st.zone_cache.zone_mgr
+    st.zone_cache.initialized = false
+    st.zone_cache.generation = wrap_add64(st.zone_cache.generation, 1u64)
+    st.zone_cache.security_mgr = 0u64
+    st.zone_cache.zone_mgr = 0u64
+    // Release in retail order: security manager then zone manager.
+    release_com_manager(sec)
+    release_com_manager(zone)
+    set_last_error(saved)
+}
+
+priv fn url_zones_detach(
+    mut st: WininetExtState,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    zone_cache_detach_inner(mut st)
+}
+
+/// Ensure both managers are cached; returns `(sec, zone, is_ephemeral)`.
+priv fn ensure_zone_managers(mut st: WininetExtState) -> (u64, u64, bool) needs { WininetExtHost } {
+    if st.zone_cache.initialized {
+        return (st.zone_cache.security_mgr, st.zone_cache.zone_mgr, false)
+    }
+    let epoch = st.zone_cache.generation
+    let created_sec = validate_created_manager(WininetExtHost.co_create_security_manager(), SLOT_MAP_URL_TO_ZONE)
+    let created_zone = if created_sec != 0u64 {
+        validate_created_manager(WininetExtHost.co_create_zone_manager(), SLOT_GET_ZONE_ACTION_POLICY)
+    } else {
+        0u64
+    }
+    let pair_sec = if created_sec != 0u64 && created_zone != 0u64 {
+        created_sec
+    } else {
+        release_com_manager(created_sec)
+        release_com_manager(created_zone)
+        0u64
+    }
+    let pair_zone = if pair_sec != 0u64 { created_zone } else { 0u64 }
+    if st.zone_cache.generation != epoch {
+        return (pair_sec, pair_zone, true)
+    }
+    if st.zone_cache.initialized {
+        release_com_manager(pair_sec)
+        release_com_manager(pair_zone)
+        return (st.zone_cache.security_mgr, st.zone_cache.zone_mgr, false)
+    }
+    st.zone_cache.initialized = true
+    st.zone_cache.security_mgr = pair_sec
+    st.zone_cache.zone_mgr = pair_zone
+    (pair_sec, pair_zone, false)
+}
+
+priv fn zone_cache_map_url(
+    mut st: WininetExtState,
+    url: str,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let (sec, zone, ephem) = ensure_zone_managers(mut st)
+    let result: Result<u32, i32> = if sec == 0u64 {
+        .Err(E_FAIL)
+    } else {
+        let wide = win32_rt_base.utf8_to_utf16le_z(url)
+        let url_va = heap_alloc_zero(mut st, wide.len())
+        let out_va = heap_alloc_zero(mut st, 4u64)
+        let res = match (url_va, out_va) {
+            (.Some(uva), .Some(ova)) => {
+                let _ = guest_write_slice(uva, wide.view_of())
+                let _ = guest_wr_u32(ova, URLZONE_UNTRUSTED)
+                match WininetExtHost.read_com_vtable_slot(sec, SLOT_MAP_URL_TO_ZONE) {
+                    .Some(method) if method != 0u64 => {
+                        let raw = WininetExtHost.call_guest8(method, sec, uva, ova, 0u64, 0u64, 0u64, 0u64, 0u64)
+                        match raw {
+                            .Some(rv) => {
+                                let hr = (rv & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                                let z = guest_rd_u32(ova) ?? URLZONE_INVALID
+                                if hr >= 0i32 && z != URLZONE_INVALID { .Ok(z) }
+                                else if hr < 0i32 { .Err(hr) }
+                                else { .Err(E_FAIL) }
+                            }
+                            .None => .Err(E_FAIL)
+                        }
+                    }
+                    _ => .Err(E_POINTER)
+                }
+            }
+            _ => .Err(E_FAIL)
+        }
+        if url_va is .Some(uva) { heap_free(mut st, uva) }
+        if out_va is .Some(ova) { heap_free(mut st, ova) }
+        res
+    }
+    if ephem {
+        release_com_manager(sec)
+        release_com_manager(zone)
+    }
+    set_last_error(saved)
+    result
+}
+
+priv fn zone_cache_cookie_policy(
+    mut st: WininetExtState,
+    zone_id: u32,
+) -> ZoneCookiePolicy needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let (sec, zone, ephem) = ensure_zone_managers(mut st)
+    let result = if zone == 0u64 {
+        ZoneCookiePolicy.Disallow
+    } else {
+        let out_va = heap_alloc_zero(mut st, 4u64)
+        let pol = if out_va is .Some(ova) {
+            let _ = guest_wr_u32(ova, URLPOLICY_DISALLOW)
+            let p = match WininetExtHost.read_com_vtable_slot(zone, SLOT_GET_ZONE_ACTION_POLICY) {
+                .Some(method) if method != 0u64 => {
+                    match WininetExtHost.call_guest8(
+                        method, zone, zone_id.to_u64(), URLACTION_COOKIES_ENABLED.to_u64(),
+                        ova, 4u64, URLZONEREG_DEFAULT.to_u64(), 0u64, 0u64,
+                    ) {
+                        .Some(rv) => {
+                            let hr = (rv & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                            if hr >= 0i32 {
+                                let v = guest_rd_u32(ova) ?? URLPOLICY_DISALLOW
+                                if v == URLPOLICY_ALLOW { ZoneCookiePolicy.Allow }
+                                else if v == URLPOLICY_QUERY { ZoneCookiePolicy.Query }
+                                else { ZoneCookiePolicy.Disallow }
+                            } else if hr == E_FAIL && WininetExtHost.urlmon_cookie_policy_absent(zone_id) {
+                                ZoneCookiePolicy.Query
+                            } else {
+                                ZoneCookiePolicy.Disallow
+                            }
+                        }
+                        .None => ZoneCookiePolicy.Disallow
+                    }
+                }
+                _ => ZoneCookiePolicy.Disallow
+            }
+            heap_free(mut st, ova)
+            p
+        } else {
+            ZoneCookiePolicy.Disallow
+        }
+        pol
+    }
+    if ephem {
+        release_com_manager(sec)
+        release_com_manager(zone)
+    }
+    set_last_error(saved)
+    result
+}
+
+priv fn is_zone_cookies_blocked(
+    mut st: WininetExtState,
+    zone_id: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    zone_cache_cookie_policy(mut st, zone_id) == .Disallow
+}

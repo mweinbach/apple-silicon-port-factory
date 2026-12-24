@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/cache_groups.rs and
+// crates/win32-rt/src/misc/wininet/cache_config.rs (adapted from Wine 12.0-rc2
+// dlls/wininet/{urlcache.c,wininet.spec} and include/{wininet,winineti}.h).
+// Copyright 2000 Ulrich Czekalla, 2001, 2002 CodeWeavers (Eric Kohl and
+// Aric Stewart), 2003-2008 Robert Shearman, and the Wine project authors.
+
+/// WinINet URL cache groups (membership, quotas, enumeration, attributes),
+/// cache configuration (`Get/SetUrlCacheConfigInfo{A,W}`), and explicit
+/// space reclamation (`FreeUrlCacheSpace{A,W}`).
+namespace win32_wininet_ext
+
+priv const CACHEGROUP_FLAG_NONPURGEABLE: u32 = 1u32
+priv const CACHEGROUP_FLAG_FLUSHURL_ONDELETE: u32 = 2u32
+priv const CACHEGROUP_FLAG_GIDONLY: u32 = 4u32
+priv const CACHEGROUP_TYPE_INVALID: u32 = 1u32
+priv const CACHEGROUP_ATTRIBUTE_BASIC: u32 = 1u32
+priv const CACHEGROUP_ATTRIBUTE_FLAG: u32 = 2u32
+priv const CACHEGROUP_ATTRIBUTE_TYPE: u32 = 4u32
+priv const CACHEGROUP_ATTRIBUTE_QUOTA: u32 = 8u32
+priv const CACHEGROUP_ATTRIBUTE_GROUPNAME: u32 = 16u32
+priv const CACHEGROUP_ATTRIBUTE_STORAGE: u32 = 32u32
+priv const CACHEGROUP_ATTRIBUTE_GET_ALL: u32 = 0xFFFF_FFFFu32
+priv const CACHEGROUP_WRITE_FIELDS: u32 = CACHEGROUP_ATTRIBUTE_FLAG
+    | CACHEGROUP_ATTRIBUTE_TYPE
+    | CACHEGROUP_ATTRIBUTE_QUOTA
+    | CACHEGROUP_ATTRIBUTE_GROUPNAME
+    | CACHEGROUP_ATTRIBUTE_STORAGE
+priv const CACHEGROUP_READ_FIELDS: u32 = CACHEGROUP_WRITE_FIELDS | CACHEGROUP_ATTRIBUTE_BASIC
+priv const GROUPNAME_MAX_LENGTH: u64 = 120u64
+priv const GROUP_NAME_OFFSET: u64 = 36u64
+priv const GROUP_INFO_SIZE_A: u64 = 156u64
+priv const GROUP_INFO_SIZE_W: u64 = 276u64
+priv const GROUP_COST: u64 = 64u64 + 8u64 + GROUPNAME_MAX_LENGTH * 3u64
+priv const INTERNET_CACHE_GROUP_ADD: u32 = 0u32
+priv const INTERNET_CACHE_GROUP_REMOVE: u32 = 1u32
+
+priv const DEFAULT_CACHE_LIMIT: u64 = 0x07FF_5400u64
+priv const CACHE_CONFIG_CONTENT_PATHS_FC: u32 = 0x100u32
+priv const CACHE_CONFIG_COOKIES_PATHS_FC: u32 = 0x200u32
+priv const CACHE_CONFIG_HISTORY_PATHS_FC: u32 = 0x400u32
+priv const CACHE_CONFIG_QUOTA_FC: u32 = 0x800u32
+priv const CACHE_CONFIG_CONTENT_USAGE_FC: u32 = 0x2000u32
+priv const CACHE_CONFIG_STICKY_CONTENT_USAGE_FC: u32 = 0x4000u32
+priv const CACHE_CONFIG_PATH_FIELDS: u32 =
+    CACHE_CONFIG_CONTENT_PATHS_FC | CACHE_CONFIG_COOKIES_PATHS_FC | CACHE_CONFIG_HISTORY_PATHS_FC
+priv const CACHE_CONFIG_SIZE_FIELDS: u32 =
+    CACHE_CONFIG_QUOTA_FC | CACHE_CONFIG_CONTENT_USAGE_FC | CACHE_CONFIG_STICKY_CONTENT_USAGE_FC
+priv const CACHE_CONFIG_PATH_OFFSET: u64 = 28u64
+priv const CACHE_CONFIG_SIZE_A: u32 = 300u32
+priv const CACHE_CONFIG_SIZE_W: u32 = 560u32
+
+priv struct CacheGroup {
+    flags: u32
+    kind: u32
+    usage: u64
+    quota: u32
+    owner: [u32; 4]
+    name: str
+}
+
+priv fn cache_group_nonpurgeable(g: CacheGroup) -> bool {
+    (g.flags & CACHEGROUP_FLAG_NONPURGEABLE) != 0u32
+}
+
+priv fn group_checked_usage(g: CacheGroup, before: u64, after: u64) -> Result<u64, u32> {
+    let .Some(sub) = checked_sub64(g.usage, before) else { return .Err(ERROR_DISK_FULL) }
+    let .Some(usage) = checked_add64(sub, after) else { return .Err(ERROR_DISK_FULL) }
+    if g.quota != 0u32 && usage > g.quota.to_u64() * 1024u64 {
+        return .Err(ERROR_DISK_FULL)
+    }
+    .Ok(usage)
+}
+
+priv fn groups_resize(
+    mut groups: Map<i64, CacheGroup>,
+    memberships: Set<i64>,
+    before: u64,
+    after: u64,
+) -> Result<(), u32> {
+    if before == after { return .Ok(()) }
+    for id in memberships.items_view() {
+        let .Some(g) = groups.get_view(id) else { return .Err(ERROR_INVALID_DATA) }
+        match group_checked_usage(g, before, after) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    for id in memberships.items_view() {
+        if groups.remove(id) is .Some(g) {
+            g.usage = g.usage - before + after
+            groups.insert(id, move g)
+        }
+    }
+    .Ok(())
+}
+
+priv fn create_url_cache_group(
+    mut st: WininetExtState,
+    flags: u32,
+    reserved: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0u64 || (flags != 0u32 && flags != CACHEGROUP_FLAG_GIDONLY) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i64
+    }
+    if st.cache.next_group_id == std.i64.MAX {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0i64
+    }
+    let id = st.cache.next_group_id
+    st.cache.next_group_id += 1i64
+    if flags == CACHEGROUP_FLAG_GIDONLY { return id }
+    if st.cache.bytes > MAX_CACHE_INDEX_BYTES - GROUP_COST {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0i64
+    }
+    st.cache.groups.insert(
+        id,
+        CacheGroup {
+            flags: 0u32
+            kind: CACHEGROUP_TYPE_INVALID
+            usage: 0u64
+            quota: 0u32
+            owner: [0u32, 0u32, 0u32, 0u32]
+            name: ""
+        },
+    )
+    st.cache.bytes += GROUP_COST
+    id
+}
+
+priv fn delete_url_cache_group(
+    mut st: WininetExtState,
+    id: i64,
+    flags: u32,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if reserved != 0u64 || (flags & (0xFFFF_FFFFu32 ^ CACHEGROUP_FLAG_FLUSHURL_ONDELETE)) != 0u32 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let flush = flags != 0u32
+    if st.cache.groups.remove(id).is_none() {
+        return fail_err(ERROR_FILE_NOT_FOUND)
+    }
+    st.cache.bytes = sat_sub64(st.cache.bytes, GROUP_COST)
+    let keys: Vec<str> = Vec.new()
+    for k in st.cache.entries.keys_view() { keys.push(k.clone()) }
+    let purge: Vec<str> = Vec.new()
+    for k in keys {
+        if st.cache.entries.remove(k) is .Some(entry) {
+            if entry.groups.contains(id) {
+                let _ = entry.groups.remove(id)
+                st.cache.bytes = sat_sub64(st.cache.bytes, CACHE_MEMBER_COST)
+                if flush && entry.groups.is_empty() {
+                    purge.push(k.clone())
+                }
+            }
+            st.cache.entries.insert(k.clone(), move entry)
+        }
+    }
+    for pk in purge {
+        match cache_delete_inner(mut st.cache, pk) {
+            .Ok(_) => {}
+            .Err(e) => {
+                if e != ERROR_SHARING_VIOLATION { return fail_err(e) }
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn set_url_cache_entry_group(
+    mut st: WininetExtState,
+    url_va: u64,
+    action: u32,
+    id: i64,
+    attrs_va: u64,
+    length: u32,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if attrs_va != 0u64
+        || length != 0u32
+        || reserved != 0u64
+        || (action != INTERNET_CACHE_GROUP_ADD && action != INTERNET_CACHE_GROUP_REMOVE)
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let key = match cache_key(url_va, wide) {
+        .Ok(k) => move k
+        .Err(e) => return fail_err(e)
+    }
+    let .Some(group) = st.cache.groups.remove(id) else {
+        return fail_err(ERROR_FILE_NOT_FOUND)
+    }
+    let .Some(entry) = st.cache.entries.remove(key) else {
+        st.cache.groups.insert(id, move group)
+        return fail_err(ERROR_FILE_NOT_FOUND)
+    }
+    let elen = entry_file_size(entry)
+    let err_code = 0u32
+    if action == INTERNET_CACHE_GROUP_ADD {
+        if entry.pending_delete {
+            err_code = ERROR_SHARING_VIOLATION
+        } else if entry.groups.contains(id) {
+            err_code = ERROR_ALREADY_EXISTS
+        } else if st.cache.bytes > MAX_CACHE_INDEX_BYTES - CACHE_MEMBER_COST {
+            err_code = ERROR_NOT_ENOUGH_MEMORY
+        } else {
+            match group_checked_usage(group, 0u64, elen) {
+                .Ok(u) => {
+                    group.usage = u
+                    let _ = entry.groups.insert(id)
+                    st.cache.bytes += CACHE_MEMBER_COST
+                }
+                .Err(e) => { err_code = e }
+            }
+        }
+    } else {
+        if !entry.groups.contains(id) {
+            err_code = ERROR_FILE_NOT_FOUND
+        } else {
+            match group_checked_usage(group, elen, 0u64) {
+                .Ok(u) => {
+                    group.usage = u
+                    let _ = entry.groups.remove(id)
+                    st.cache.bytes = sat_sub64(st.cache.bytes, CACHE_MEMBER_COST)
+                }
+                .Err(e) => { err_code = e }
+            }
+        }
+    }
+    st.cache.entries.insert(move key, move entry)
+    st.cache.groups.insert(id, move group)
+    if err_code == 0u32 { WIN32_TRUE } else { fail_err(err_code) }
+}
+
+priv fn group_next_after(groups: Map<i64, CacheGroup>, last: i64) -> Option<i64> {
+    let has_best = false
+    let best = 0i64
+    for id in groups.keys_view() {
+        if id <= last { continue }
+        if !has_best || id < best {
+            has_best = true
+            best = id
+        }
+    }
+    if has_best { .Some(best) } else { .None }
+}
+
+priv fn find_first_url_cache_group(
+    mut st: WininetExtState,
+    flags: u32,
+    filter: u32,
+    condition: u64,
+    length: u32,
+    id_va: u64,
+    reserved: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 || condition != 0u64 || length != 0u32 || id_va == 0u64 || reserved != 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if filter != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let .Some(found) = group_next_after(st.cache.groups, 0i64) else {
+        set_last_error(ERROR_NO_MORE_FILES)
+        return 0u64
+    }
+    let _ = guest_wr_u64(id_va, found.cast_unsigned())
+    let h = cache_alloc_handle(mut st.cache.next_group_enum_seq, CACHE_GROUP_ENUM_HANDLE_BASE)
+    st.cache.group_enums.insert(h, found)
+    h
+}
+
+priv fn find_next_url_cache_group(
+    mut st: WininetExtState,
+    handle: u64,
+    id_va: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if id_va == 0u64 || reserved != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let .Some(last) = st.cache.group_enums.lookup(handle) else {
+        return fail_err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(found) = group_next_after(st.cache.groups, last) else {
+        return fail_err(ERROR_NO_MORE_FILES)
+    }
+    let _ = guest_wr_u64(id_va, found.cast_unsigned())
+    st.cache.group_enums.insert(handle, found)
+    WIN32_TRUE
+}
+
+priv fn groups_close(mut st: WininetExtState, handle: u64) -> bool {
+    st.cache.group_enums.remove(handle).is_some()
+}
+
+priv fn get_url_cache_group_attribute(
+    st: WininetExtState,
+    id: i64,
+    flags: u32,
+    fields: u32,
+    out_va: u64,
+    size_va: u64,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32
+        || fields == 0u32
+        || reserved != 0u64
+        || size_va == 0u64
+        || (fields != CACHEGROUP_ATTRIBUTE_GET_ALL && (fields & (0xFFFF_FFFFu32 ^ CACHEGROUP_READ_FIELDS)) != 0u32)
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(group) = st.cache.groups.get_view(id) else {
+        return fail_err(ERROR_FILE_NOT_FOUND)
+    }
+    let needed = if wide { GROUP_INFO_SIZE_W } else { GROUP_INFO_SIZE_A }
+    let cap = (guest_rd_u32(size_va) ?? 0u32).to_u64()
+    if out_va == 0u64 || cap < needed {
+        let _ = guest_wr_u32(size_va, needed.to_u32())
+        return fail_err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let buf = vec_zeros(needed)
+    vec_put_u32(mut buf, 0u64, needed.to_u32())
+    if (fields & (CACHEGROUP_ATTRIBUTE_BASIC | CACHEGROUP_ATTRIBUTE_FLAG)) != 0u32 {
+        vec_put_u32(mut buf, 4u64, group.flags)
+    }
+    if (fields & (CACHEGROUP_ATTRIBUTE_BASIC | CACHEGROUP_ATTRIBUTE_TYPE)) != 0u32 {
+        vec_put_u32(mut buf, 8u64, group.kind)
+    }
+    if (fields & (CACHEGROUP_ATTRIBUTE_BASIC | CACHEGROUP_ATTRIBUTE_QUOTA)) != 0u32 {
+        let usage_kib = std.num.min(div_ceil64(group.usage, 1024u64), std.u32.MAX.to_u64()).to_u32()
+        vec_put_u32(mut buf, 12u64, usage_kib)
+        vec_put_u32(mut buf, 16u64, group.quota)
+    }
+    if (fields & CACHEGROUP_ATTRIBUTE_STORAGE) != 0u32 {
+        for i in 0u64..4u64 {
+            vec_put_u32(mut buf, 20u64 + i * 4u64, group.owner[i])
+        }
+    }
+    if (fields & CACHEGROUP_ATTRIBUTE_GROUPNAME) != 0u32 {
+        let gname = group.name.clone()
+        if wide {
+            let enc = win32_rt_base.utf8_to_utf16le(gname)
+            let max_bytes = (GROUPNAME_MAX_LENGTH - 1u64) * 2u64
+            let copy_n = std.num.min(enc.len(), max_bytes)
+            for i in 0u64..copy_n { buf[GROUP_NAME_OFFSET + i] = enc[i] }
+        } else {
+            if gname.len() >= GROUPNAME_MAX_LENGTH {
+                return fail_err(ERROR_INSUFFICIENT_BUFFER)
+            }
+            let raw = std.bytes.of_str(gname)
+            vec_copy_into(mut buf, GROUP_NAME_OFFSET, raw.view_of())
+        }
+    }
+    let _ = guest_write_slice(out_va, buf.view_of())
+    let _ = guest_wr_u32(size_va, needed.to_u32())
+    WIN32_TRUE
+}
+
+priv fn set_url_cache_group_attribute(
+    mut st: WininetExtState,
+    id: i64,
+    flags: u32,
+    fields: u32,
+    info_va: u64,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32
+        || fields == 0u32
+        || (fields & (0xFFFF_FFFFu32 ^ CACHEGROUP_WRITE_FIELDS)) != 0u32
+        || reserved != 0u64
+        || info_va == 0u64
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let expected = if wide { GROUP_INFO_SIZE_W } else { GROUP_INFO_SIZE_A }
+    if (guest_rd_u32(info_va) ?? 0u32).to_u64() != expected {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(group) = st.cache.groups.remove(id) else {
+        return fail_err(ERROR_FILE_NOT_FOUND)
+    }
+    let new_flags = if (fields & CACHEGROUP_ATTRIBUTE_FLAG) != 0u32 {
+        let f = guest_rd_u32(info_va + 4u64) ?? 0u32
+        if (f & (0xFFFF_FFFFu32 ^ CACHEGROUP_FLAG_NONPURGEABLE)) != 0u32 {
+            st.cache.groups.insert(id, move group)
+            return fail_err(ERROR_NOT_SUPPORTED)
+        }
+        f
+    } else {
+        group.flags
+    }
+    let new_quota = if (fields & CACHEGROUP_ATTRIBUTE_QUOTA) != 0u32 {
+        let q = guest_rd_u32(info_va + 16u64) ?? 0u32
+        if q != 0u32 && q.to_u64() * 1024u64 < group.usage {
+            st.cache.groups.insert(id, move group)
+            return fail_err(ERROR_DISK_FULL)
+        }
+        q
+    } else {
+        group.quota
+    }
+    if (fields & CACHEGROUP_ATTRIBUTE_GROUPNAME) != 0u32 {
+        let parsed = match guest_text_bounded(info_va + GROUP_NAME_OFFSET, wide, GROUPNAME_MAX_LENGTH) {
+            .Ok(s) => move s
+            .Err(e) => {
+                st.cache.groups.insert(id, move group)
+                return fail_err(e)
+            }
+        }
+        group.name = move parsed
+    }
+    if (fields & CACHEGROUP_ATTRIBUTE_TYPE) != 0u32 {
+        group.kind = guest_rd_u32(info_va + 8u64) ?? 0u32
+    }
+    if (fields & CACHEGROUP_ATTRIBUTE_STORAGE) != 0u32 {
+        for i in 0u64..4u64 {
+            group.owner[i] = guest_rd_u32(info_va + 20u64 + i * 4u64) ?? 0u32
+        }
+    }
+    group.flags = new_flags
+    group.quota = new_quota
+    st.cache.groups.insert(id, move group)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Cache configuration & FreeUrlCacheSpace (cache_config.rs)
+// ---------------------------------------------------------------------------
+
+priv fn cache_folder_csidl(kind: u32) -> i32 {
+    if kind == COOKIE_CACHE_ENTRY { 0x21i32 }
+    else if kind == URLHISTORY_CACHE_ENTRY { 0x22i32 }
+    else { 0x20i32 }
+}
+
+priv fn config_selected_kind(flags: u32) -> Result<u32, u32> {
+    if (flags & (0xFFFF_FFFFu32 ^ (CACHE_CONFIG_PATH_FIELDS | CACHE_CONFIG_SIZE_FIELDS))) != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let pf = flags & CACHE_CONFIG_PATH_FIELDS
+    let kind = if pf == 0u32 || pf == CACHE_CONFIG_CONTENT_PATHS_FC {
+        NORMAL_CACHE_ENTRY
+    } else if pf == CACHE_CONFIG_COOKIES_PATHS_FC {
+        COOKIE_CACHE_ENTRY
+    } else if pf == CACHE_CONFIG_HISTORY_PATHS_FC {
+        URLHISTORY_CACHE_ENTRY
+    } else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if kind != NORMAL_CACHE_ENTRY && (flags & CACHE_CONFIG_STICKY_CONTENT_USAGE_FC) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(kind)
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CacheUsage {
+    index: u64 = 0u64
+    ordinary: u64 = 0u64
+    exempt: u64 = 0u64
+}
+
+priv fn cache_limit_for(c: CacheState, kind: u32) -> u64 {
+    if kind == NORMAL_CACHE_ENTRY { c.content_limit } else { DEFAULT_CACHE_LIMIT }
+}
+
+priv fn cache_usage_for(c: CacheState, kind: u32) -> Result<CacheUsage, u32> {
+    let u = CacheUsage {}
+    for k in c.entries.keys_view() {
+        if cache_container_kind(k) != kind { continue }
+        if c.entries.get_view(k) is .Some(e) {
+            u.index += entry_storage(e, k)
+            let fsz = entry_file_size(e)
+            if (e.kind & STICKY_CACHE_ENTRY) != 0u32 {
+                let .Some(nv) = checked_add64(u.exempt, fsz) else { return .Err(ERROR_ARITHMETIC_OVERFLOW) }
+                u.exempt = nv
+            } else {
+                let .Some(nv) = checked_add64(u.ordinary, fsz) else { return .Err(ERROR_ARITHMETIC_OVERFLOW) }
+                u.ordinary = nv
+            }
+        }
+    }
+    for pending in c.retired {
+        if pending.container != kind { continue }
+        u.index += retired_cost(pending.file)
+        if pending.sticky {
+            let .Some(nv) = checked_add64(u.exempt, pending.file.stamp.size) else { return .Err(ERROR_ARITHMETIC_OVERFLOW) }
+            u.exempt = nv
+        } else {
+            let .Some(nv) = checked_add64(u.ordinary, pending.file.stamp.size) else { return .Err(ERROR_ARITHMETIC_OVERFLOW) }
+            u.ordinary = nv
+        }
+    }
+    for rk in c.reservations.keys_view() {
+        if c.reservations.get_view(rk) is .Some(r) {
+            if cache_container_kind(r.key) == kind {
+                u.index += reservation_storage(r)
+            }
+        }
+    }
+    .Ok(u)
+}
+
+priv fn bytes_to_kib_u32(bytes: u64) -> Result<u32, u32> {
+    let k = div_ceil64(bytes, 1024u64)
+    if k > std.u32.MAX.to_u64() { .Err(ERROR_ARITHMETIC_OVERFLOW) } else { .Ok(k.to_u32()) }
+}
+
+priv fn get_url_cache_config_info(
+    mut st: WininetExtState,
+    out_va: u64,
+    reserved_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if out_va == 0u64 || reserved_va != 0u64 {
+        return response_failure(mut st, ERROR_INVALID_PARAMETER)
+    }
+    let kind = match config_selected_kind(flags) {
+        .Ok(k) => k
+        .Err(e) => return response_failure(mut st, e)
+    }
+    let tail = CACHE_CONFIG_PATH_OFFSET + MAX_PATH * (if wide { 2u64 } else { 1u64 })
+    let raw_sz = (guest_rd_u32(out_va) ?? 0u32).to_u64()
+    let capacity = if raw_sz == 0u64 { tail + 12u64 } else { raw_sz }
+    let required = if (flags & CACHE_CONFIG_STICKY_CONTENT_USAGE_FC) != 0u32 {
+        tail + 12u64
+    } else if (flags & CACHE_CONFIG_CONTENT_USAGE_FC) != 0u32 {
+        tail + 8u64
+    } else {
+        tail
+    }
+    if capacity < required {
+        return response_failure(mut st, ERROR_INSUFFICIENT_BUFFER)
+    }
+    if (flags & CACHE_CONFIG_SIZE_FIELDS) != 0u32 && (guest_rd_u32(out_va + 4u64) ?? 0u32) != 0u32 {
+        return response_failure(mut st, ERROR_NOT_SUPPORTED)
+    }
+    let dir = match cache_directory(cache_folder_csidl(kind)) {
+        .Ok(d) => move d
+        .Err(e) => return response_failure(mut st, e)
+    }
+    dir.push("\\")
+    let limit = cache_limit_for(st.cache, kind)
+    let usage = match cache_usage_for(st.cache, kind) {
+        .Ok(u) => u
+        .Err(e) => return response_failure(mut st, e)
+    }
+    let lim_k = match bytes_to_kib_u32(limit) {
+        .Ok(v) => v
+        .Err(e) => return response_failure(mut st, e)
+    }
+    let idx_k = match bytes_to_kib_u32(usage.index) {
+        .Ok(v) => v
+        .Err(e) => return response_failure(mut st, e)
+    }
+    let ord_k = match bytes_to_kib_u32(usage.ordinary) {
+        .Ok(v) => v
+        .Err(e) => return response_failure(mut st, e)
+    }
+    let exm_k = match bytes_to_kib_u32(usage.exempt) {
+        .Ok(v) => v
+        .Err(e) => return response_failure(mut st, e)
+    }
+    let _ = guest_wr_u32(out_va + 4u64, 0u32)
+    let _ = guest_wr_u32(out_va + 8u64, lim_k)
+    let _ = guest_wr_u32(out_va + 12u64, 0u32)
+    let _ = guest_wr_u32(out_va + 16u64, 1u32)
+    let _ = guest_wr_u32(out_va + 20u64, 0u32)
+    let _ = guest_wr_u32(out_va + 24u64, 1u32)
+    write_guest_text_z(out_va + CACHE_CONFIG_PATH_OFFSET, MAX_PATH, dir, wide)
+    let suffix: [u32; 3] = [idx_k, ord_k, exm_k]
+    for i in 0u64..3u64 {
+        if tail + (i + 1u64) * 4u64 <= capacity {
+            let _ = guest_wr_u32(out_va + tail + i * 4u64, suffix[i])
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn set_url_cache_config_info(
+    mut st: WininetExtState,
+    info_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let expected = if wide { CACHE_CONFIG_SIZE_W } else { CACHE_CONFIG_SIZE_A }
+    if info_va == 0u64 || (guest_rd_u32(info_va) ?? 0u32) != expected || flags == 0u32 {
+        return response_failure(mut st, ERROR_INVALID_PARAMETER)
+    }
+    if flags != CACHE_CONFIG_QUOTA_FC || (guest_rd_u32(info_va + 4u64) ?? 0u32) != 0u32 {
+        return response_failure(mut st, ERROR_NOT_SUPPORTED)
+    }
+    let quota = guest_rd_u32(info_va + 8u64) ?? 0u32
+    if quota == 0u32 {
+        return response_failure(mut st, ERROR_INVALID_PARAMETER)
+    }
+    st.cache.content_limit = quota.to_u64() * 1024u64
+    WIN32_TRUE
+}
+
+priv fn free_space_target(path_va: u64, wide: bool) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if path_va == 0u64 { return .Ok(NORMAL_CACHE_ENTRY) }
+    let raw = match guest_text(path_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let norm = str_trim_end_byte(str_replace_byte(raw, 47u8, 92u8), 92u8)
+    let kinds: [u32; 3] = [NORMAL_CACHE_ENTRY, COOKIE_CACHE_ENTRY, URLHISTORY_CACHE_ENTRY]
+    for kind in kinds {
+        let dir = match cache_directory(cache_folder_csidl(kind)) {
+            .Ok(d) => move d
+            .Err(e) => return .Err(e)
+        }
+        if str_eq_ignore_ascii_case(norm, dir) { return .Ok(kind) }
+    }
+    .Err(ERROR_PATH_NOT_FOUND)
+}
+
+priv fn entry_purge_rating(e: CacheEntry, now: u64) -> Option<u64> {
+    let .Some(diff) = checked_sub64(now, e.accessed) else { return .None }
+    let age = diff / TICKS_PER_SEC
+    if age < 600u64 || ((e.kind & STICKY_CACHE_ENTRY) != 0u32 && age < e.exempt_delta.to_u64()) {
+        return .None
+    }
+    let hits = std.num.min(e.hits, 100u32).to_u64()
+    .Some((400u64 * 86400u64) / (86400u64 + age) + hits)
+}
+
+priv struct PurgeCand {
+    score: u64
+    key: str
+    bytes: u64
+}
+
+priv fn sort_purge_candidates(mut items: Vec<PurgeCand>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let i = 1u64
+    while i < n {
+        let ks = items[i].score
+        let kk = items[i].key.clone()
+        let kb = items[i].bytes
+        let j = i
+        while j > 0u64 {
+            let ps = items[j - 1u64].score
+            let pk = items[j - 1u64].key.clone()
+            let pb = items[j - 1u64].bytes
+            let greater = ps > ks || (ps == ks && str_cmp_bytes(pk, kk) > 0i32)
+            if !greater { break }
+            items[j] = PurgeCand { score: ps, key: move pk, bytes: pb }
+            j -= 1u64
+        }
+        items[j] = PurgeCand { score: ks, key: move kk, bytes: kb }
+        i += 1u64
+    }
+}
+
+priv fn free_url_cache_space(
+    mut st: WininetExtState,
+    path_va: u64,
+    percent: u32,
+    filter: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if percent < 1u32 || percent > 100u32 || filter != 0u32 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let kind = match free_space_target(path_va, wide) {
+        .Ok(k) => k
+        .Err(e) => return fail_err(e)
+    }
+    let full = percent == 100u32
+    let desired = (cache_limit_for(st.cache, kind) * (100u32 - percent).to_u64()) / 100u64
+    cache_retry_retired(mut st.cache, kind)
+    let usage = match cache_usage_for(st.cache, kind) {
+        .Ok(u) => u
+        .Err(e) => return fail_err(e)
+    }
+    let .Some(total) = checked_add64(usage.ordinary, usage.exempt) else {
+        return fail_err(ERROR_ARITHMETIC_OVERFLOW)
+    }
+    if !full && total <= desired { return WIN32_TRUE }
+    let now = WininetExtHost.now_filetime()
+    let eligible: Vec<PurgeCand> = Vec.new()
+    let locked = false
+    for k in st.cache.entries.keys_view() {
+        if cache_container_kind(k) != kind { continue }
+        let .Some(e) = st.cache.entries.get_view(k) else { continue }
+        if (e.kind & EDITED_CACHE_ENTRY) != 0u32 { continue }
+        let nonpurge = for gid in e.groups.items_view() {
+            if st.cache.groups.get_view(gid) is .Some(g) {
+                if cache_group_nonpurgeable(g) { break true }
+            }
+        } else {
+            false
+        }
+        if nonpurge { continue }
+        if entry_uses(e) != 0u32 {
+            locked = true
+            continue
+        }
+        let score = if full {
+            0u64
+        } else {
+            let .Some(sc) = entry_purge_rating(e, now) else { continue }
+            sc
+        }
+        eligible.push(PurgeCand { score, key: k.clone(), bytes: entry_file_size(e) })
+    }
+    sort_purge_candidates(mut eligible)
+    for cand in eligible {
+        let ek = cand.key.clone()
+        let ebytes = cand.bytes
+        let pending_before = st.cache.retired.len()
+        match cache_delete_inner(mut st.cache, ek) {
+            .Ok(_) => {}
+            .Err(e) => return fail_err(e)
+        }
+        if pending_before == st.cache.retired.len() {
+            total = sat_sub64(total, ebytes)
+        }
+        if !full && total <= desired { return WIN32_TRUE }
+    }
+    if full || total > desired {
+        for rf in st.cache.retired {
+            if rf.container == kind { return fail_err(rf.error) }
+        }
+    }
+    if full && locked { return fail_err(ERROR_SHARING_VIOLATION) }
+    if total > desired { return fail_err(ERROR_DISK_FULL) }
+    WIN32_TRUE
+}

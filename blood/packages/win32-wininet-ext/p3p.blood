@@ -1,0 +1,1298 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/inet132.rs (WinSDK v7.1A
+// Winineti.h and Wine 12.0-rc2 dlls/wininet/wininet.spec ordinals #120..#123).
+// Copyright 1999 Corel Corporation, 2002 CodeWeavers Inc., 2002 Jaco Greeff,
+// 2002 TransGaming Technologies Inc., 2004 Mike McCormack for CodeWeavers,
+// and the Wine project authors.
+
+/// Guest-local W3C P3P 1.0 streaming consumers (PRF, Policy, XSL) and
+/// ordinal-only (`-noname`) Win64 entry points `#120`..`#123`:
+/// `MapResourceToPolicy`, `GetP3PPolicy`, `FreeP3PObject`, `GetP3PRequestStatus`.
+namespace win32_wininet_ext
+
+priv const P3P_RESOURCE_SIZE: u64 = 40u64
+priv const P3P_SIGNAL_SIZE: u64 = 40u64
+
+priv struct P3pTable {
+    next_seq: u32
+    objects: Map<u64, i32>
+}
+
+priv fn p3p_table_new() -> P3pTable {
+    P3pTable { next_seq: 1u32, objects: Map.new() }
+}
+
+priv fn P3pTable.insert(mut t: P3pTable, status: i32) -> Option<u64> {
+    if t.objects.len() >= P3P_MAX_OBJECTS { return .None }
+    loop {
+        let seq = t.next_seq
+        t.next_seq = wrap_add32(t.next_seq, HANDLE_STRIDE)
+        if t.next_seq == 0u32 { t.next_seq = 1u32 }
+        let h = P3P_OBJ_HANDLE_BASE | seq.to_u64()
+        if !t.objects.contains(h) {
+            t.objects.insert(h, status)
+            return .Some(h)
+        }
+    }
+}
+
+priv fn p3p_read_cstr_checked(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if addr == 0u64 { return .Err(P3P_ERROR) }
+    let raw: Vec<u8> = Vec.new()
+    let idx = 0u64
+    while idx < max_bytes {
+        let .Some(cur) = checked_add64(addr, idx) else { return .Err(P3P_ERROR) }
+        if !is_accessible(cur, 1u64, false) { return .Err(P3P_ERROR) }
+        let .Some(b) = guest_rd_u8(cur) else { return .Err(P3P_ERROR) }
+        if b == 0u8 {
+            let .Ok(s) = (try std.text.from_utf8(raw)) else { return .Err(P3P_FORMAT_ERR) }
+            return .Ok(move s)
+        }
+        raw.push(b)
+        idx += 1u64
+    }
+    .Err(P3P_ERROR)
+}
+
+priv fn p3p_read_opt_cstr(addr: u64, max_bytes: u64) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if addr == 0u64 { return .Ok(.None) }
+    match p3p_read_cstr_checked(addr, max_bytes) {
+        .Ok(s) => .Ok(.Some(move s))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn p3p_read_opt_wstr(addr: u64, max_chars: u64) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if addr == 0u64 { return .Ok(.None) }
+    let raw: Vec<u8> = Vec.new()
+    let idx = 0u64
+    while idx < max_chars {
+        let .Some(off) = checked_mul64(idx, 2u64) else { return .Err(P3P_ERROR) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(P3P_ERROR) }
+        if !is_accessible(cur, 2u64, false) { return .Err(P3P_ERROR) }
+        let .Some(u) = guest_rd_u16(cur) else { return .Err(P3P_ERROR) }
+        if u == 0u16 {
+            let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else { return .Err(P3P_FORMAT_ERR) }
+            return .Ok(.Some(move s))
+        }
+        vec_push_u16(mut raw, u)
+        idx += 1u64
+    }
+    .Err(P3P_ERROR)
+}
+
+priv fn p3p_write_cstr(dst: u64, cap: u64, value: str) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(needed) = checked_add64(value.len(), 1u64) else { return .Err(P3P_ERROR) }
+    if needed > cap || !is_accessible(dst, needed, true) { return .Err(P3P_ERROR) }
+    let raw = std.bytes.of_str(value)
+    raw.push(0u8)
+    if !guest_write_slice(dst, raw.view_of()) { return .Err(P3P_ERROR) }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+priv struct ParsedSignal {
+    ptr: u64
+    hwnd: u64
+    message: u32
+    h_event: u64
+    p_context: u64
+}
+
+priv fn validate_p3p_signal(sig_va: u64) -> Result<Option<ParsedSignal>, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if sig_va == 0u64 { return .Ok(.None) }
+    if !is_accessible(sig_va, P3P_SIGNAL_SIZE, true) { return .Err(P3P_ERROR) }
+    let hwnd = guest_rd_u64(sig_va) ?? 0u64
+    let message = guest_rd_u32(sig_va + 8u64) ?? 0u32
+    let h_event = guest_rd_u64(sig_va + 16u64) ?? 0u64
+    let p_context = guest_rd_u64(sig_va + 24u64) ?? 0u64
+    let _ = guest_wr_u64(sig_va + 32u64, 0u64)
+    .Ok(.Some(ParsedSignal { ptr: sig_va, hwnd, message, h_event, p_context }))
+}
+
+priv fn finish_p3p_signal(
+    mut st: WininetExtState,
+    sig_opt: Option<ParsedSignal>,
+    final_status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sig) = sig_opt else { return final_status }
+    if !is_accessible(sig.ptr, P3P_SIGNAL_SIZE, true) { return P3P_ERROR }
+    let .Some(handle) = st.p3p.insert(final_status) else { return P3P_ERROR }
+    let _ = guest_wr_u64(sig.ptr + 32u64, handle)
+    if sig.h_event != 0u64 && sig.h_event != INVALID_HANDLE_VALUE {
+        let _ = WininetExtHost.set_event(sig.h_event)
+    }
+    if sig.hwnd != 0u64 && sig.message != 0u32 && WininetExtHost.is_window(sig.hwnd) {
+        let _ = WininetExtHost.post_message_w(
+            sig.hwnd,
+            sig.message,
+            final_status.cast_unsigned().to_u64(),
+            sig.p_context.cast_signed(),
+        )
+    }
+    P3P_IN_PROGRESS
+}
+
+// ---------------------------------------------------------------------------
+// Guest-local chunked byte stream (URL cache stream or VFS file://)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum LocalDocStream {
+    Cache { handle: u64, modified: u64 }
+    Vfs { handle: u64 }
+}
+
+priv fn local_doc_open(
+    mut st: WininetExtState,
+    doc_url: P3pUrl,
+) -> Result<LocalDocStream, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let canonical = p3p_url_without_fragment(doc_url)
+    if cache_open_internal_stream(mut st, canonical) is .Some((h, mod_ft)) {
+        if mod_ft == std.u64.MAX {
+            cache_close_internal_stream(mut st, h)
+            return .Err(P3P_EXPIRED)
+        }
+        return .Ok(.Cache { handle: h, modified: mod_ft })
+    }
+    if file_url_to_guest_win_path(doc_url) is .Some(win_path) {
+        match WininetExtHost.vfs_open_file(win_path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, 0u32) {
+            .Ok(h) => {
+                if h != 0u64 && h != INVALID_HANDLE_VALUE {
+                    return .Ok(.Vfs { handle: h })
+                }
+            }
+            _ => {}
+        }
+    }
+    .Err(P3P_NOT_FOUND)
+}
+
+priv fn local_doc_modified(s: LocalDocStream) -> u64 {
+    match s {
+        .Cache { handle: _, modified } => modified
+        .Vfs { handle: _ } => 0u64
+    }
+}
+
+priv fn local_doc_read(
+    st: WininetExtState,
+    s: LocalDocStream,
+) -> Result<Vec<u8>, i32> needs { WininetExtHost } {
+    match s {
+        .Cache { handle, modified: _ } => match cache_read_internal_stream(st, handle, P3P_STREAM_CHUNK_BYTES) {
+            .Ok(v) => .Ok(move v)
+            .Err(_) => .Err(P3P_FAILED)
+        }
+        .Vfs { handle } => match WininetExtHost.vfs_read_file(handle, P3P_STREAM_CHUNK_BYTES) {
+            .Ok(v) => .Ok(move v)
+            _ => .Err(P3P_FAILED)
+        }
+    }
+}
+
+priv fn local_doc_close(
+    mut st: WininetExtState,
+    s: LocalDocStream,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match s {
+        .Cache { handle, modified: _ } => cache_close_internal_stream(mut st, handle)
+        .Vfs { handle } => WininetExtHost.vfs_close_file(handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming XML consumers (PRF, Policy, XSL)
+// ---------------------------------------------------------------------------
+
+priv fn find_attr_ci(attrs: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in attrs {
+        if str_eq_ignore_ascii_case(k, key) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn clone_attrs(attrs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(attrs.len())
+    for (k, v) in attrs { out.push((k.clone(), v.clone())) }
+    move out
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(x.clone()) }
+    move out
+}
+
+priv fn join_str_vec(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(xs[i])
+    }
+    move out
+}
+
+priv struct P3pPolicyRef {
+    about: str
+    includes: Vec<str>
+    excludes: Vec<str>
+    methods: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv enum PrfField {
+    Include
+    Exclude
+    Method
+}
+
+priv struct PrfConsumer {
+    base_modified_ft: u64
+    depth: u64
+    saw_meta: bool
+    saw_policy_refs: bool
+    in_policy_refs: bool
+    expired: bool
+    current_ref: Option<P3pPolicyRef>
+    capture_field: Option<PrfField>
+    capture_buf: str
+    refs: Vec<P3pPolicyRef>
+}
+
+priv fn PrfConsumer.new(base_modified_ft: u64) -> PrfConsumer {
+    PrfConsumer {
+        base_modified_ft
+        depth: 0u64
+        saw_meta: false
+        saw_policy_refs: false
+        in_policy_refs: false
+        expired: false
+        current_ref: .None
+        capture_field: .None
+        capture_buf: ""
+        refs: Vec.new()
+    }
+}
+
+priv fn prf_start(mut c: PrfConsumer, name: str, attrs: [(str, str)]) -> Result<(), i32> needs { WininetExtHost } {
+    let lname = xml_local_name(name)
+    if c.depth == 0u64 {
+        if !str_eq_ignore_ascii_case(lname, "META") { return .Err(P3P_FORMAT_ERR) }
+        c.saw_meta = true
+    } else if c.depth == 1u64 && str_eq_ignore_ascii_case(lname, "POLICY-REFERENCES") {
+        c.saw_policy_refs = true
+        c.in_policy_refs = true
+    } else if c.in_policy_refs && c.depth == 2u64 {
+        if str_eq_ignore_ascii_case(lname, "EXPIRY") {
+            let exp = match evaluate_p3p_expiry(attrs, c.base_modified_ft) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            if exp { c.expired = true }
+        } else if str_eq_ignore_ascii_case(lname, "POLICY-REF") {
+            if c.refs.len() >= P3P_MAX_POLICY_REFS { return .Err(P3P_FORMAT_ERR) }
+            let .Some(about_raw) = find_attr_ci(attrs, "about") else { return .Err(P3P_FORMAT_ERR) }
+            let about = about_raw.trim()
+            if about.is_empty() { return .Err(P3P_FORMAT_ERR) }
+            c.current_ref = .Some(P3pPolicyRef {
+                about: move about
+                includes: Vec.new()
+                excludes: Vec.new()
+                methods: Vec.new()
+            })
+        }
+    } else if c.current_ref.is_some() && c.depth == 3u64 {
+        c.capture_buf = ""
+        if str_eq_ignore_ascii_case(lname, "INCLUDE") { c.capture_field = .Some(.Include) }
+        else if str_eq_ignore_ascii_case(lname, "EXCLUDE") { c.capture_field = .Some(.Exclude) }
+        else if str_eq_ignore_ascii_case(lname, "METHOD") { c.capture_field = .Some(.Method) }
+    }
+    c.depth += 1u64
+    .Ok(())
+}
+
+priv fn prf_text(mut c: PrfConsumer, text: str) -> Result<(), i32> {
+    if c.capture_field.is_some() {
+        if c.capture_buf.len() + text.len() > P3P_MAX_TOKEN_BYTES { return .Err(P3P_FORMAT_ERR) }
+        c.capture_buf.push(text)
+    }
+    .Ok(())
+}
+
+priv fn prf_end(mut c: PrfConsumer, name: str) -> Result<(), i32> {
+    c.depth = sat_sub64(c.depth, 1u64)
+    let lname = xml_local_name(name)
+    if c.depth == 3u64 && c.capture_field.is_some() {
+        let field = c.capture_field
+        c.capture_field = .None
+        let val = c.capture_buf.trim()
+        c.capture_buf = ""
+        if field is .Some(f) {
+            if !val.is_empty() {
+                if std.mem.replace(mut c.current_ref, .None) is .Some(pref) {
+                    match f {
+                        .Include => {
+                            if pref.includes.len() >= P3P_MAX_RULES_PER_REF { return .Err(P3P_FORMAT_ERR) }
+                            pref.includes.push(move val)
+                        }
+                        .Exclude => {
+                            if pref.excludes.len() >= P3P_MAX_RULES_PER_REF { return .Err(P3P_FORMAT_ERR) }
+                            pref.excludes.push(move val)
+                        }
+                        .Method => {
+                            if pref.methods.len() >= P3P_MAX_RULES_PER_REF { return .Err(P3P_FORMAT_ERR) }
+                            pref.methods.push(move val)
+                        }
+                    }
+                    c.current_ref = .Some(move pref)
+                }
+            }
+        }
+    } else if c.depth == 2u64 && str_eq_ignore_ascii_case(lname, "POLICY-REF") {
+        if std.mem.replace(mut c.current_ref, .None) is .Some(pref) {
+            c.refs.push(move pref)
+        }
+    } else if c.depth == 1u64 && str_eq_ignore_ascii_case(lname, "POLICY-REFERENCES") {
+        c.in_policy_refs = false
+    }
+    .Ok(())
+}
+
+priv fn prf_evaluate(c: PrfConsumer, resource: P3pUrl, verb: str, prf_url: P3pUrl) -> Result<str, i32> {
+    if !c.saw_meta || !c.saw_policy_refs { return .Err(P3P_FORMAT_ERR) }
+    if c.expired { return .Err(P3P_EXPIRED) }
+    for pref in c.refs {
+        let method_ok = pref.methods.is_empty()
+        if !method_ok {
+            for m in pref.methods {
+                if str_eq_ignore_ascii_case(m, verb) {
+                    method_ok = true
+                    break
+                }
+            }
+        }
+        if !method_ok { continue }
+        let included = for pat in pref.includes {
+            if match_p3p_uri_pattern(pat, resource) { break true }
+        } else {
+            false
+        }
+        if !included { continue }
+        let excluded = for pat in pref.excludes {
+            if match_p3p_uri_pattern(pat, resource) { break true }
+        } else {
+            false
+        }
+        if excluded { continue }
+        let .Some(resolved) = resolve_relative_url(prf_url, pref.about) else { return .Err(P3P_FORMAT_ERR) }
+        return .Ok(move resolved)
+    }
+    .Err(P3P_NO_POLICY)
+}
+
+priv struct ParsedStatement {
+    consequence: str
+    purposes: Vec<str>
+    recipients: Vec<str>
+    retentions: Vec<str>
+    data_refs: Vec<str>
+}
+
+priv fn ParsedStatement.new() -> ParsedStatement {
+    ParsedStatement {
+        consequence: ""
+        purposes: Vec.new()
+        recipients: Vec.new()
+        retentions: Vec.new()
+        data_refs: Vec.new()
+    }
+}
+
+priv fn ParsedStatement.duplicate(s: ParsedStatement) -> ParsedStatement {
+    ParsedStatement {
+        consequence: s.consequence.clone()
+        purposes: clone_str_vec(s.purposes)
+        recipients: clone_str_vec(s.recipients)
+        retentions: clone_str_vec(s.retentions)
+        data_refs: clone_str_vec(s.data_refs)
+    }
+}
+
+priv struct ParsedPolicy {
+    name: str
+    discuri: str
+    opturi: str
+    business_name: str
+    access: Vec<str>
+    statements: Vec<ParsedStatement>
+    serialized_xml: str
+}
+
+priv fn ParsedPolicy.duplicate(p: ParsedPolicy) -> ParsedPolicy {
+    let stmts: Vec<ParsedStatement> = Vec.with_capacity(p.statements.len())
+    for s in p.statements { stmts.push(ParsedStatement.duplicate(s)) }
+    ParsedPolicy {
+        name: p.name.clone()
+        discuri: p.discuri.clone()
+        opturi: p.opturi.clone()
+        business_name: p.business_name.clone()
+        access: clone_str_vec(p.access)
+        statements: move stmts
+        serialized_xml: p.serialized_xml.clone()
+    }
+}
+
+priv struct PolicyConsumer {
+    base_modified_ft: u64
+    depth: u64
+    root_is_policies: bool
+    root_is_policy: bool
+    expired: bool
+    policies: Vec<ParsedPolicy>
+    current_policy: Option<ParsedPolicy>
+    policy_start_depth: u64
+    in_entity: bool
+    in_business_name: bool
+    in_access: bool
+    in_statement: bool
+    in_consequence: bool
+    in_purpose: bool
+    in_recipient: bool
+    in_retention: bool
+    current_stmt: Option<ParsedStatement>
+    text_buf: str
+}
+
+priv fn PolicyConsumer.new(base_modified_ft: u64) -> PolicyConsumer {
+    PolicyConsumer {
+        base_modified_ft
+        depth: 0u64
+        root_is_policies: false
+        root_is_policy: false
+        expired: false
+        policies: Vec.new()
+        current_policy: .None
+        policy_start_depth: 0u64
+        in_entity: false
+        in_business_name: false
+        in_access: false
+        in_statement: false
+        in_consequence: false
+        in_purpose: false
+        in_recipient: false
+        in_retention: false
+        current_stmt: .None
+        text_buf: ""
+    }
+}
+
+priv fn policy_start(mut c: PolicyConsumer, name: str, attrs: [(str, str)]) -> Result<(), i32> needs { WininetExtHost } {
+    let lname = xml_local_name(name)
+    if c.depth == 0u64 {
+        if str_eq_ignore_ascii_case(lname, "POLICIES") { c.root_is_policies = true }
+        else if str_eq_ignore_ascii_case(lname, "POLICY") { c.root_is_policy = true }
+    }
+    if c.root_is_policies && c.depth == 1u64 && str_eq_ignore_ascii_case(lname, "EXPIRY") {
+        let exp = match evaluate_p3p_expiry(attrs, c.base_modified_ft) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if exp { c.expired = true }
+    }
+    let is_pol = (c.root_is_policy && c.depth == 0u64)
+        || (c.root_is_policies && c.depth == 1u64 && str_eq_ignore_ascii_case(lname, "POLICY"))
+    if is_pol {
+        if c.policies.len() >= P3P_MAX_POLICIES { return .Err(P3P_FORMAT_ERR) }
+        c.policy_start_depth = c.depth
+        c.current_policy = .Some(ParsedPolicy {
+            name: find_attr_ci(attrs, "name") ?? ""
+            discuri: find_attr_ci(attrs, "discuri") ?? ""
+            opturi: find_attr_ci(attrs, "opturi") ?? ""
+            business_name: ""
+            access: Vec.new()
+            statements: Vec.new()
+            serialized_xml: ""
+        })
+    }
+    if std.mem.replace(mut c.current_policy, .None) is .Some(pol) {
+        if pol.serialized_xml.len() < P3P_MAX_DOC_BYTES {
+            pol.serialized_xml.push("<")
+            pol.serialized_xml.push(name)
+            for (k, v) in attrs {
+                pol.serialized_xml.push(" ")
+                pol.serialized_xml.push(k)
+                pol.serialized_xml.push("=\"")
+                pol.serialized_xml.push(escape_xml_attr(v))
+                pol.serialized_xml.push("\"")
+            }
+            pol.serialized_xml.push(">")
+        }
+        let rel = sat_sub64(c.depth, c.policy_start_depth)
+        if rel == 1u64 {
+            if str_eq_ignore_ascii_case(lname, "ENTITY") {
+                c.in_entity = true
+            } else if str_eq_ignore_ascii_case(lname, "ACCESS") {
+                c.in_access = true
+            } else if str_eq_ignore_ascii_case(lname, "STATEMENT") {
+                if pol.statements.len() < P3P_MAX_STATEMENTS_PER_POLICY {
+                    c.in_statement = true
+                    c.current_stmt = .Some(ParsedStatement.new())
+                }
+            }
+        } else if c.in_entity && str_eq_ignore_ascii_case(lname, "DATA") {
+            if find_attr_ci(attrs, "ref") is .Some(rv) {
+                if str_eq_ignore_ascii_case(rv, "#business.name") {
+                    c.in_business_name = true
+                    c.text_buf = ""
+                }
+            }
+        } else if c.in_access && rel == 2u64 {
+            pol.access.push(str_to_ascii_lower(lname))
+        } else if c.in_statement {
+            if rel == 2u64 {
+                if str_eq_ignore_ascii_case(lname, "CONSEQUENCE") {
+                    c.in_consequence = true
+                    c.text_buf = ""
+                } else if str_eq_ignore_ascii_case(lname, "PURPOSE") {
+                    c.in_purpose = true
+                } else if str_eq_ignore_ascii_case(lname, "RECIPIENT") {
+                    c.in_recipient = true
+                } else if str_eq_ignore_ascii_case(lname, "RETENTION") {
+                    c.in_retention = true
+                }
+            } else if rel == 3u64 {
+                if std.mem.replace(mut c.current_stmt, .None) is .Some(stmt) {
+                    if c.in_purpose { stmt.purposes.push(str_to_ascii_lower(lname)) }
+                    else if c.in_recipient { stmt.recipients.push(str_to_ascii_lower(lname)) }
+                    else if c.in_retention { stmt.retentions.push(str_to_ascii_lower(lname)) }
+                    else if str_eq_ignore_ascii_case(lname, "DATA") {
+                        if find_attr_ci(attrs, "ref") is .Some(rv) { stmt.data_refs.push(move rv) }
+                    }
+                    c.current_stmt = .Some(move stmt)
+                }
+            }
+        }
+        c.current_policy = .Some(move pol)
+    }
+    c.depth += 1u64
+    .Ok(())
+}
+
+priv fn policy_text(mut c: PolicyConsumer, text: str) -> Result<(), i32> {
+    if std.mem.replace(mut c.current_policy, .None) is .Some(pol) {
+        if pol.serialized_xml.len() + text.len() <= P3P_MAX_DOC_BYTES {
+            pol.serialized_xml.push(escape_xml_text(text))
+        }
+        if c.in_business_name || c.in_consequence {
+            if c.text_buf.len() + text.len() <= P3P_MAX_TOKEN_BYTES {
+                c.text_buf.push(text)
+            }
+        }
+        c.current_policy = .Some(move pol)
+    }
+    .Ok(())
+}
+
+priv fn policy_end(mut c: PolicyConsumer, name: str) -> Result<(), i32> {
+    c.depth = sat_sub64(c.depth, 1u64)
+    let lname = xml_local_name(name)
+    if std.mem.replace(mut c.current_policy, .None) is .Some(pol) {
+        if pol.serialized_xml.len() + name.len() + 3u64 <= P3P_MAX_DOC_BYTES {
+            pol.serialized_xml.push("</")
+            pol.serialized_xml.push(name)
+            pol.serialized_xml.push(">")
+        }
+        let rel = sat_sub64(c.depth, c.policy_start_depth)
+        if c.in_business_name && str_eq_ignore_ascii_case(lname, "DATA") {
+            pol.business_name = c.text_buf.trim()
+            c.text_buf = ""
+            c.in_business_name = false
+        } else if c.in_consequence && str_eq_ignore_ascii_case(lname, "CONSEQUENCE") {
+            if std.mem.replace(mut c.current_stmt, .None) is .Some(stmt) {
+                stmt.consequence = c.text_buf.trim()
+                c.current_stmt = .Some(move stmt)
+            }
+            c.text_buf = ""
+            c.in_consequence = false
+        } else if rel == 2u64 && c.in_statement {
+            if str_eq_ignore_ascii_case(lname, "PURPOSE") { c.in_purpose = false }
+            else if str_eq_ignore_ascii_case(lname, "RECIPIENT") { c.in_recipient = false }
+            else if str_eq_ignore_ascii_case(lname, "RETENTION") { c.in_retention = false }
+        } else if rel == 1u64 {
+            if str_eq_ignore_ascii_case(lname, "ENTITY") { c.in_entity = false }
+            else if str_eq_ignore_ascii_case(lname, "ACCESS") { c.in_access = false }
+            else if str_eq_ignore_ascii_case(lname, "STATEMENT") {
+                c.in_statement = false
+                if std.mem.replace(mut c.current_stmt, .None) is .Some(stmt) {
+                    pol.statements.push(move stmt)
+                }
+            }
+        }
+        if c.depth == c.policy_start_depth && str_eq_ignore_ascii_case(lname, "POLICY") {
+            c.policies.push(move pol)
+        } else {
+            c.current_policy = .Some(move pol)
+        }
+    }
+    .Ok(())
+}
+
+priv fn policy_select(c: PolicyConsumer, frag: Option<str>) -> Result<ParsedPolicy, i32> {
+    if !c.root_is_policies && !c.root_is_policy { return .Err(P3P_FORMAT_ERR) }
+    if c.expired { return .Err(P3P_EXPIRED) }
+    if c.policies.is_empty() { return .Err(P3P_FORMAT_ERR) }
+    if frag is .Some(f) {
+        if !f.is_empty() {
+            for p in c.policies {
+                if p.name == f { return .Ok(ParsedPolicy.duplicate(p)) }
+            }
+            return .Err(P3P_NOT_FOUND)
+        }
+    }
+    .Ok(ParsedPolicy.duplicate(c.policies[0]))
+}
+
+priv enum XslOp {
+    Start(str, Vec<(str, str)>)
+    End(str)
+    Text(str)
+    ValueOf(str)
+}
+
+priv struct XslConsumer {
+    policy: ParsedPolicy
+    depth: u64
+    saw_stylesheet: bool
+    has_template: bool
+    template_depth: u64
+    has_for_each: bool
+    for_each_depth: u64
+    for_each_select: str
+    for_each_ops: Vec<XslOp>
+    output: str
+}
+
+priv fn XslConsumer.new(move policy: ParsedPolicy) -> XslConsumer {
+    XslConsumer {
+        policy: move policy
+        depth: 0u64
+        saw_stylesheet: false
+        has_template: false
+        template_depth: 0u64
+        has_for_each: false
+        for_each_depth: 0u64
+        for_each_select: ""
+        for_each_ops: Vec.new()
+        output: ""
+    }
+}
+
+priv fn xsl_eval_select(policy: ParsedPolicy, expr: str, stmt_idx: Option<u64>) -> str {
+    let e = expr.trim()
+    if e == "@name" || e == "POLICY/@name" || e == "//POLICY/@name" { return policy.name.clone() }
+    if e == "@discuri" || e == "POLICY/@discuri" || e == "//POLICY/@discuri" { return policy.discuri.clone() }
+    if e == "@opturi" || e == "POLICY/@opturi" || e == "//POLICY/@opturi" { return policy.opturi.clone() }
+    if e == "ENTITY/DATA-GROUP/DATA[@ref='#business.name']"
+        || e == "//DATA[@ref='#business.name']"
+        || e == "business.name"
+    {
+        return policy.business_name.clone()
+    }
+    if e == "ACCESS" || e == "//ACCESS" { return join_str_vec(policy.access, ", ") }
+    if e == "CONSEQUENCE" {
+        if stmt_idx is .Some(i) { return policy.statements[i].consequence.clone() }
+        if !policy.statements.is_empty() { return policy.statements[0].consequence.clone() }
+        return ""
+    }
+    if stmt_idx is .Some(i) {
+        if e == "PURPOSE" { return join_str_vec(policy.statements[i].purposes, ", ") }
+        if e == "RECIPIENT" { return join_str_vec(policy.statements[i].recipients, ", ") }
+        if e == "RETENTION" { return join_str_vec(policy.statements[i].retentions, ", ") }
+        if e == "DATA-GROUP" { return join_str_vec(policy.statements[i].data_refs, ", ") }
+    }
+    ""
+}
+
+priv fn xsl_append(mut c: XslConsumer, s: str) -> Result<(), i32> {
+    if c.output.len() + s.len() > P3P_MAX_XSL_OUTPUT_BYTES { return .Err(P3P_FAILED) }
+    c.output.push(s)
+    .Ok(())
+}
+
+priv fn xsl_emit_op(mut c: XslConsumer, move op: XslOp, stmt_idx: Option<u64>) -> Result<(), i32> {
+    match op {
+        .Start(name, attrs) => {
+            if xsl_append(mut c, "<").is_err() { return .Err(P3P_FAILED) }
+            if xsl_append(mut c, name).is_err() { return .Err(P3P_FAILED) }
+            for (k, v) in attrs {
+                if xsl_append(mut c, " ").is_err() { return .Err(P3P_FAILED) }
+                if xsl_append(mut c, k).is_err() { return .Err(P3P_FAILED) }
+                if xsl_append(mut c, "=\"").is_err() { return .Err(P3P_FAILED) }
+                if xsl_append(mut c, escape_xml_attr(v)).is_err() { return .Err(P3P_FAILED) }
+                if xsl_append(mut c, "\"").is_err() { return .Err(P3P_FAILED) }
+            }
+            xsl_append(mut c, ">")
+        }
+        .End(name) => {
+            if xsl_append(mut c, "</").is_err() { return .Err(P3P_FAILED) }
+            if xsl_append(mut c, name).is_err() { return .Err(P3P_FAILED) }
+            xsl_append(mut c, ">")
+        }
+        .Text(t) => xsl_append(mut c, escape_xml_text(t))
+        .ValueOf(sel) => {
+            let val = xsl_eval_select(c.policy, sel, stmt_idx)
+            xsl_append(mut c, escape_xml_text(val))
+        }
+    }
+}
+
+priv fn xsl_start(mut c: XslConsumer, name: str, attrs: [(str, str)]) -> Result<(), i32> {
+    let lname = xml_local_name(name)
+    let is_xsl = name.starts_with("xsl:") || c.depth == 0u64
+    if c.depth == 0u64 {
+        if !str_eq_ignore_ascii_case(lname, "stylesheet") && !str_eq_ignore_ascii_case(lname, "transform") {
+            return .Err(P3P_FORMAT_ERR)
+        }
+        c.saw_stylesheet = true
+        c.depth += 1u64
+        return .Ok(())
+    }
+    if !c.has_template {
+        if is_xsl && str_eq_ignore_ascii_case(lname, "template") {
+            c.has_template = true
+            c.template_depth = c.depth
+        }
+        c.depth += 1u64
+        return .Ok(())
+    }
+    if is_xsl && str_eq_ignore_ascii_case(lname, "for-each") && !c.has_for_each {
+        let sel = ""
+        for (k, v) in attrs {
+            if k == "select" {
+                sel = v.clone()
+                break
+            }
+        }
+        c.has_for_each = true
+        c.for_each_depth = c.depth
+        c.for_each_select = move sel
+        c.for_each_ops.clear()
+    } else if is_xsl && str_eq_ignore_ascii_case(lname, "value-of") {
+        let sel = ""
+        for (k, v) in attrs {
+            if k == "select" {
+                sel = v.clone()
+                break
+            }
+        }
+        let op = XslOp.ValueOf(move sel)
+        if c.has_for_each { c.for_each_ops.push(move op) }
+        else {
+            match xsl_emit_op(mut c, move op, .None) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    } else if !is_xsl {
+        let op = XslOp.Start(name.clone(), clone_attrs(attrs))
+        if c.has_for_each { c.for_each_ops.push(move op) }
+        else {
+            match xsl_emit_op(mut c, move op, .None) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    c.depth += 1u64
+    .Ok(())
+}
+
+priv fn xsl_text(mut c: XslConsumer, text: str) -> Result<(), i32> {
+    if !c.has_template { return .Ok(()) }
+    if c.has_for_each {
+        c.for_each_ops.push(XslOp.Text(text.clone()))
+        return .Ok(())
+    }
+    let txt_op = XslOp.Text(text.clone())
+    xsl_emit_op(mut c, move txt_op, .None)
+}
+
+priv fn xsl_clone_op(op: XslOp) -> XslOp {
+    match op {
+        .Start(n, a) => XslOp.Start(n.clone(), clone_attrs(a.view_of()))
+        .End(n) => XslOp.End(n.clone())
+        .Text(t) => XslOp.Text(t.clone())
+        .ValueOf(s) => XslOp.ValueOf(s.clone())
+    }
+}
+
+priv fn xsl_end(mut c: XslConsumer, name: str) -> Result<(), i32> {
+    c.depth = sat_sub64(c.depth, 1u64)
+    let is_xsl = name.starts_with("xsl:")
+    if c.has_for_each && c.for_each_depth == c.depth {
+        c.has_for_each = false
+        let ops = std.mem.take(mut c.for_each_ops)
+        let sel = c.for_each_select.clone()
+        c.for_each_select = ""
+        if sel.contains("STATEMENT") {
+            let n_stmts = c.policy.statements.len()
+            for si in 0u64..n_stmts {
+                for oi in 0u64..ops.len() {
+                    let op_copy = xsl_clone_op(ops[oi])
+                    match xsl_emit_op(mut c, move op_copy, .Some(si)) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+    } else if c.has_template && c.template_depth == c.depth {
+        c.has_template = false
+    } else if c.has_template && !is_xsl {
+        let op = XslOp.End(name.clone())
+        if c.has_for_each { c.for_each_ops.push(move op) }
+        else { return xsl_emit_op(mut c, move op, .None) }
+    }
+    .Ok(())
+}
+
+priv enum XmlConsumer {
+    Prf(PrfConsumer)
+    Policy(PolicyConsumer)
+    Xsl(XslConsumer)
+}
+
+priv fn xml_consumer_start(
+    mut sink: XmlConsumer,
+    name: str,
+    attrs: [(str, str)],
+) -> Result<(), i32> needs { WininetExtHost } {
+    let owned = std.mem.replace(mut sink, XmlConsumer.Prf(PrfConsumer.new(0u64)))
+    match move owned {
+        .Prf(c) => {
+            let r = prf_start(mut c, name, attrs)
+            sink = XmlConsumer.Prf(move c)
+            r
+        }
+        .Policy(c) => {
+            let r = policy_start(mut c, name, attrs)
+            sink = XmlConsumer.Policy(move c)
+            r
+        }
+        .Xsl(c) => {
+            let r = xsl_start(mut c, name, attrs)
+            sink = XmlConsumer.Xsl(move c)
+            r
+        }
+    }
+}
+
+priv fn xml_consumer_text(mut sink: XmlConsumer, text: str) -> Result<(), i32> {
+    let owned = std.mem.replace(mut sink, XmlConsumer.Prf(PrfConsumer.new(0u64)))
+    match move owned {
+        .Prf(c) => {
+            let r = prf_text(mut c, text)
+            sink = XmlConsumer.Prf(move c)
+            r
+        }
+        .Policy(c) => {
+            let r = policy_text(mut c, text)
+            sink = XmlConsumer.Policy(move c)
+            r
+        }
+        .Xsl(c) => {
+            let r = xsl_text(mut c, text)
+            sink = XmlConsumer.Xsl(move c)
+            r
+        }
+    }
+}
+
+priv fn xml_consumer_end(mut sink: XmlConsumer, name: str) -> Result<(), i32> {
+    let owned = std.mem.replace(mut sink, XmlConsumer.Prf(PrfConsumer.new(0u64)))
+    match move owned {
+        .Prf(c) => {
+            let r = prf_end(mut c, name)
+            sink = XmlConsumer.Prf(move c)
+            r
+        }
+        .Policy(c) => {
+            let r = policy_end(mut c, name)
+            sink = XmlConsumer.Policy(move c)
+            r
+        }
+        .Xsl(c) => {
+            let r = xsl_end(mut c, name)
+            sink = XmlConsumer.Xsl(move c)
+            r
+        }
+    }
+}
+
+priv fn p3p_parse_doc_stream(
+    st: WininetExtState,
+    stream: LocalDocStream,
+    mut sink: XmlConsumer,
+) -> Result<(), i32> needs { WininetExtHost } {
+    let parser = xml_parser_new()
+    loop {
+        let chunk = match local_doc_read(st, stream) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if chunk.is_empty() { break }
+        match xml_feed(mut parser, chunk.view_of(), mut sink) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    xml_finish(mut parser, mut sink)
+}
+
+// ---------------------------------------------------------------------------
+// Core logic & ordinal-only entry points (#120..#123)
+// ---------------------------------------------------------------------------
+
+priv struct ResourceNode {
+    location: P3pUrl
+    verb: str
+    header_ref: Option<str>
+    link_ref: Option<str>
+}
+
+priv fn read_resource_chain(start: u64) -> Result<Vec<ResourceNode>, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let nodes: Vec<ResourceNode> = Vec.new()
+    let visited: Set<u64> = Set.new()
+    let cur = start
+    while cur != 0u64 {
+        if nodes.len() >= P3P_MAX_CONTAINER_DEPTH || !visited.insert(cur) {
+            return .Err(P3P_ERROR)
+        }
+        if !is_accessible(cur, P3P_RESOURCE_SIZE, false) { return .Err(P3P_ERROR) }
+        let p_loc = guest_rd_u64(cur) ?? 0u64
+        let p_verb = guest_rd_u64(cur + 8u64) ?? 0u64
+        let p_hdr = guest_rd_u64(cur + 16u64) ?? 0u64
+        let p_lnk = guest_rd_u64(cur + 24u64) ?? 0u64
+        let p_cont = guest_rd_u64(cur + 32u64) ?? 0u64
+        let loc_str = match p3p_read_cstr_checked(p_loc, P3P_URL_LIMIT) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        let .Some(location) = p3p_url_parse(loc_str) else { return .Err(P3P_FORMAT_ERR) }
+        let verb_opt = match p3p_read_opt_cstr(p_verb, P3P_MAX_VERB_BYTES) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let verb = if verb_opt is .Some(v) {
+            let t = v.trim()
+            if t.is_empty() {
+                "GET"
+            } else {
+                for i in 0u64..t.len() {
+                    if !is_ascii_graphic(t.byte(i)) { return .Err(P3P_FORMAT_ERR) }
+                }
+                move t
+            }
+        } else {
+            "GET"
+        }
+        let hdr_opt = match p3p_read_opt_cstr(p_hdr, P3P_MAX_HEADER_BYTES) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let header_ref: Option<str> = if hdr_opt is .Some(s) { extract_header_policyref(s) } else { .None }
+        let lnk_opt = match p3p_read_opt_cstr(p_lnk, P3P_URL_LIMIT) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let link_ref: Option<str> = if lnk_opt is .Some(s) {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        } else {
+            .None
+        }
+        nodes.push(ResourceNode { location: move location, verb: move verb, header_ref: move header_ref, link_ref: move link_ref })
+        cur = p_cont
+    }
+    if nodes.is_empty() { return .Err(P3P_ERROR) }
+    .Ok(move nodes)
+}
+
+priv fn map_resource_core(
+    mut st: WininetExtState,
+    nodes: [ResourceNode],
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let target_loc = p3p_url_dup(nodes[0].location)
+    let target_verb = nodes[0].verb.clone()
+    let has_last_err = false
+    let last_err = 0i32
+    for node in nodes {
+        let candidates: Vec<(str, bool)> = Vec.new()
+        if node.header_ref is .Some(href) {
+            let .Some(res) = resolve_relative_url(node.location, href) else { return .Err(P3P_FORMAT_ERR) }
+            candidates.push((move res, true))
+        }
+        if node.link_ref is .Some(lref) {
+            let .Some(res) = resolve_relative_url(node.location, lref) else { return .Err(P3P_FORMAT_ERR) }
+            candidates.push((move res, true))
+        }
+        if p3p_url_well_known_prf(node.location) is .Some(wk) {
+            let dup = for (u, _) in candidates {
+                if u == wk { break true }
+            } else {
+                false
+            }
+            if !dup { candidates.push((move wk, false)) }
+        }
+        for (cand_str, is_explicit) in candidates {
+            let .Some(cand_url) = p3p_url_parse(cand_str) else {
+                if is_explicit { return .Err(P3P_FORMAT_ERR) }
+                continue
+            }
+            let stream = match local_doc_open(mut st, cand_url) {
+                .Ok(s) => s
+                .Err(e) => {
+                    if e == P3P_EXPIRED {
+                        if is_explicit { return .Err(P3P_EXPIRED) }
+                        if !has_last_err {
+                            has_last_err = true
+                            last_err = P3P_EXPIRED
+                        }
+                        continue
+                    } else if e == P3P_NOT_FOUND {
+                        if is_explicit && !has_last_err {
+                            has_last_err = true
+                            last_err = P3P_NOT_FOUND
+                        }
+                        continue
+                    } else {
+                        return .Err(e)
+                    }
+                }
+            }
+            let sink = XmlConsumer.Prf(PrfConsumer.new(local_doc_modified(stream)))
+            let parse_res = p3p_parse_doc_stream(st, stream, mut sink)
+            local_doc_close(mut st, stream)
+            match parse_res {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+            let eval_res: Result<str, i32> = match sink {
+                .Prf(consumer) => prf_evaluate(consumer, target_loc, target_verb, cand_url)
+                _ => .Err(P3P_ERROR)
+            }
+            match eval_res {
+                .Ok(policy_url) => return .Ok(move policy_url)
+                .Err(e) => {
+                    if e == P3P_NO_POLICY {
+                        has_last_err = true
+                        last_err = P3P_NO_POLICY
+                    } else {
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    .Err(if has_last_err { last_err } else { P3P_NO_POLICY })
+}
+
+priv fn get_policy_core(
+    mut st: WininetExtState,
+    policy_url: P3pUrl,
+    destination: u64,
+    xsl_opt: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let stream = match local_doc_open(mut st, policy_url) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    let sink = XmlConsumer.Policy(PolicyConsumer.new(local_doc_modified(stream)))
+    let parse_res = p3p_parse_doc_stream(st, stream, mut sink)
+    local_doc_close(mut st, stream)
+    match parse_res {
+        .Ok(_) => {}
+        .Err(e) => return e
+    }
+    let selected = match sink {
+        .Policy(consumer) => match policy_select(consumer, clone_opt_str(policy_url.fragment)) {
+            .Ok(p) => move p
+            .Err(e) => return e
+        }
+        _ => return P3P_ERROR
+    }
+    let output_bytes: Vec<u8> = if xsl_opt is .Some(xsl_raw) {
+        let trimmed = xsl_raw.trim()
+        if trimmed.is_empty() { return P3P_FORMAT_ERR }
+        let xsink = XmlConsumer.Xsl(XslConsumer.new(move selected))
+        if p3p_url_parse(trimmed) is .Some(xsl_url) {
+            let xstream = match local_doc_open(mut st, xsl_url) {
+                .Ok(s) => s
+                .Err(e) => return e
+            }
+            let xr = p3p_parse_doc_stream(st, xstream, mut xsink)
+            local_doc_close(mut st, xstream)
+            match xr {
+                .Ok(_) => {}
+                .Err(e) => return e
+            }
+        } else {
+            let parser = xml_parser_new()
+            let raw_b = std.bytes.of_str(trimmed)
+            match xml_feed(mut parser, raw_b.view_of(), mut xsink) {
+                .Ok(_) => {}
+                .Err(e) => return e
+            }
+            match xml_finish(mut parser, mut xsink) {
+                .Ok(_) => {}
+                .Err(e) => return e
+            }
+        }
+        match xsink {
+            .Xsl(xc) => {
+                if !xc.saw_stylesheet { return P3P_FORMAT_ERR }
+                std.bytes.of_str(xc.output)
+            }
+            _ => return P3P_ERROR
+        }
+    } else {
+        let doc = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        doc.push(selected.serialized_xml)
+        std.bytes.of_str(doc)
+    }
+    let offset = 0u64
+    let n = output_bytes.len()
+    while offset < n {
+        let end = std.num.min(offset + P3P_STREAM_CHUNK_BYTES.to_u64(), n)
+        let part = output_bytes.slice(offset, end)
+        match WininetExtHost.vfs_write_file(destination, part.view_of()) {
+            .Ok(w) => {
+                if w == 0u32 { return P3P_FAILED }
+                offset += w.to_u64()
+            }
+            _ => return P3P_FAILED
+        }
+    }
+    P3P_SUCCESS
+}
+
+/// Ordinal `#120` (`-noname`): `MapResourceToPolicy`.
+priv fn map_resource_to_policy(
+    mut st: WininetExtState,
+    resource_va: u64,
+    policy_va: u64,
+    size: u32,
+    signal_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let cap = size.to_u64()
+    if resource_va == 0u64 || policy_va == 0u64 || cap == 0u64 {
+        set_last_error(saved)
+        return P3P_ERROR
+    }
+    let probe = std.num.min(cap, P3P_MAX_OUTPUT_PROBE_BYTES)
+    if !is_accessible(policy_va, probe, true) {
+        set_last_error(saved)
+        return P3P_ERROR
+    }
+    let sig = match validate_p3p_signal(signal_va) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_last_error(saved)
+            return e
+        }
+    }
+    let nodes = match read_resource_chain(resource_va) {
+        .Ok(ns) => move ns
+        .Err(e) => {
+            set_last_error(saved)
+            return e
+        }
+    }
+    let final_status = match map_resource_core(mut st, nodes.view_of()) {
+        .Ok(url) => match p3p_write_cstr(policy_va, cap, url) {
+            .Ok(_) => P3P_SUCCESS
+            .Err(e) => e
+        }
+        .Err(e) => {
+            let _ = guest_wr_u8(policy_va, 0u8)
+            e
+        }
+    }
+    let out = finish_p3p_signal(mut st, sig, final_status)
+    set_last_error(saved)
+    out
+}
+
+/// Ordinal `#121` (`-noname`): `GetP3PPolicy`.
+priv fn get_p3p_policy(
+    mut st: WininetExtState,
+    url_va: u64,
+    destination: u64,
+    xsl_va: u64,
+    signal_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    if url_va == 0u64
+        || destination == 0u64
+        || destination == INVALID_HANDLE_VALUE
+        || !WininetExtHost.vfs_is_valid_file_handle(destination)
+    {
+        set_last_error(saved)
+        return P3P_ERROR
+    }
+    let sig = match validate_p3p_signal(signal_va) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_last_error(saved)
+            return e
+        }
+    }
+    let url_str = match p3p_read_cstr_checked(url_va, P3P_URL_LIMIT) {
+        .Ok(s) => move s
+        .Err(e) => {
+            set_last_error(saved)
+            return e
+        }
+    }
+    let .Some(policy_url) = p3p_url_parse(url_str) else {
+        set_last_error(saved)
+        return P3P_FORMAT_ERR
+    }
+    let xsl_opt = match p3p_read_opt_wstr(xsl_va, P3P_MAX_XSL_CHARS) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(saved)
+            return e
+        }
+    }
+    let final_status = get_policy_core(mut st, policy_url, destination, xsl_opt)
+    let out = finish_p3p_signal(mut st, sig, final_status)
+    set_last_error(saved)
+    out
+}
+
+/// Ordinal `#122` (`-noname`): `FreeP3PObject`.
+priv fn free_p3p_object(mut st: WininetExtState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let saved = get_last_error()
+    let res = if handle != 0u64 && st.p3p.objects.remove(handle).is_some() {
+        P3P_SUCCESS
+    } else {
+        P3P_ERROR
+    }
+    set_last_error(saved)
+    res
+}
+
+/// Ordinal `#123` (`-noname`): `GetP3PRequestStatus`.
+priv fn get_p3p_request_status(st: WininetExtState, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let saved = get_last_error()
+    let res = if handle != 0u64 {
+        st.p3p.objects.lookup(handle) ?? P3P_ERROR
+    } else {
+        P3P_ERROR
+    }
+    set_last_error(saved)
+    res
+}

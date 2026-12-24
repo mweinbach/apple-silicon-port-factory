@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/service/ftp.rs and
+// crates/win32-rt/src/misc/winhttp/service/ftp/local.rs (adapted from
+// Wine 12.0-rc2 dlls/wininet/ftp.c and include/wininet.h).
+// Copyright 1999 Corel Corporation, 2000 Andreas Mohr, 2000 Ulrich Czekalla,
+// 2002 Jaco Greeff, 2004 Mike McCormack for CodeWeavers, 2004 Kevin Koltzau,
+// 2007 Hans Leidekker, Noureddine Jemmali, and the Wine project authors.
+
+/// Synchronous anonymous loopback FTP protocol and WinINet `Ftp*` command /
+/// open / size / transfer exports (RFC 959, RFC 2428, RFC 3659).
+namespace win32_wininet_ext
+
+// ---------------------------------------------------------------------------
+// FTP protocol (service/ftp.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ftp_transfer_type(flags: u32) -> Result<str, u32> {
+    if (flags & (0xFFFF_FFFFu32 ^ 0x8400_0003u32)) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    match flags & 3u32 {
+        0u32 | 2u32 => .Ok("TYPE I")
+        1u32 => .Ok("TYPE A")
+        _ => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn ftp_argument(input_va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    let val = match guest_text(input_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if val.is_empty() || val.len() > 2048u64 || str_has_ctrl(val) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if !str_is_ascii(val) { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(move val)
+}
+
+priv struct FtpReply {
+    code: u16
+    text: str
+}
+
+priv fn ftp_read_reply(mut bt: BufTcp) -> Result<FtpReply, u32> needs { WininetExtHost } {
+    let text = match buf_tcp_read_line(mut bt, FTP_BAD_REPLY) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if text.len() < 3u64 { return .Err(FTP_BAD_REPLY) }
+    let tag = str_slice_owned(text, 0u64, 3u64)
+    let .Some(code) = parse_ascii_u16(tag) else { return .Err(FTP_BAD_REPLY) }
+    if code < 100u16 || code > 599u16 { return .Err(FTP_BAD_REPLY) }
+    if text.len() == 3u64 || text.byte(3u64) == 32u8 {
+        return .Ok(FtpReply { code, text: move text })
+    }
+    if text.byte(3u64) != 45u8 { return .Err(FTP_BAD_REPLY) }
+    let end_tag = tag.clone()
+    end_tag.push(" ")
+    loop {
+        let part = match buf_tcp_read_line(mut bt, FTP_BAD_REPLY) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if text.len() + part.len() + 2u64 > 65536u64 { return .Err(FTP_BAD_REPLY) }
+        text.push("\r\n")
+        text.push(part)
+        if part.starts_with(end_tag) { break }
+    }
+    .Ok(FtpReply { code, text: move text })
+}
+
+priv fn ftp_expect(
+    mut st: WininetExtState,
+    move reply: FtpReply,
+    c1: u16,
+    c2: u16,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if reply.code == c1 || (c2 != 0u16 && reply.code == c2) {
+        return .Ok(move reply.text)
+    }
+    let code = if reply.code == 425u16 { ERROR_INTERNET_CANNOT_CONNECT }
+        else if reply.code == 426u16 { ERROR_INTERNET_CONNECTION_ABORTED }
+        else if reply.code == 530u16 { ERROR_INTERNET_LOGIN_FAILURE }
+        else { ERROR_INTERNET_EXTENDED_ERROR }
+    if code == ERROR_INTERNET_EXTENDED_ERROR {
+        set_server_response(mut st, code, reply.text)
+    }
+    .Err(code)
+}
+
+priv fn ftp_sess_command(mut sess: FtpSession, text: str) -> Result<FtpReply, u32> needs { WininetExtHost } {
+    if WininetExtHost.is_offline() { return .Err(ERROR_INTERNET_DISCONNECTED) }
+    if text.len() > MAX_SERVICE_LINE - 2u64 || str_has_ctrl(text) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let res = match tcp_send_line(sess.control.sock, text) {
+        .Ok(_) => ftp_read_reply(mut sess.control)
+        .Err(e) => .Err(e)
+    }
+    if res.is_err() { buf_tcp_close(mut sess.control) }
+    res
+}
+
+priv fn ftp_connect(
+    mut st: WininetExtState,
+    move peer: ServiceEndpoint,
+) -> Result<FtpSession, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let sock = match endpoint_open(peer) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let sess = FtpSession { peer: move peer, control: buf_tcp_new(sock), busy: false }
+    let greeting = match ftp_read_reply(mut sess.control) {
+        .Ok(r) => move r
+        .Err(e) => {
+            buf_tcp_close(mut sess.control)
+            return .Err(e)
+        }
+    }
+    let g_ok: Result<str, u32> = if greeting.code == 120u16 {
+        match ftp_read_reply(mut sess.control) {
+            .Ok(r2) => ftp_expect(mut st, move r2, 220u16, 0u16)
+            .Err(e) => .Err(e)
+        }
+    } else {
+        ftp_expect(mut st, move greeting, 220u16, 0u16)
+    }
+    match g_ok {
+        .Ok(_) => {}
+        .Err(e) => {
+            buf_tcp_close(mut sess.control)
+            return .Err(e)
+        }
+    }
+    let login = match ftp_sess_command(mut sess, "USER anonymous") {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let l_ok: Result<str, u32> = if login.code == 331u16 {
+        match ftp_sess_command(mut sess, "PASS anonymous@") {
+            .Ok(r2) => ftp_expect(mut st, move r2, 230u16, 0u16)
+            .Err(e) => .Err(e)
+        }
+    } else {
+        ftp_expect(mut st, move login, 230u16, 0u16)
+    }
+    match l_ok {
+        .Ok(_) => .Ok(move sess)
+        .Err(e) => {
+            buf_tcp_close(mut sess.control)
+            .Err(e)
+        }
+    }
+}
+
+priv fn ftp_run_cmd(mut st: WininetExtState, h: u64, text: str) -> Result<FtpReply, u32> needs { WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(h) else { return .Err(ERROR_INTERNET_CONNECTION_ABORTED) }
+    let res: Result<FtpReply, u32> = .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    let updated = match move sh.obj {
+        .FtpSession(sess) => {
+            res = ftp_sess_command(mut sess, text)
+            ServiceObject.FtpSession(move sess)
+        }
+        other => move other
+    }
+    st.services.handles.insert(
+        h,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+    res
+}
+
+priv fn ftp_finish_reply(
+    mut st: WininetExtState,
+    h: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(h) else { return .Err(ERROR_INTERNET_CONNECTION_ABORTED) }
+    let reply_res: Result<FtpReply, u32> = .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    let updated = match move sh.obj {
+        .FtpSession(sess) => {
+            reply_res = ftp_read_reply(mut sess.control)
+            ServiceObject.FtpSession(move sess)
+        }
+        other => move other
+    }
+    st.services.handles.insert(
+        h,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+    let out = match reply_res {
+        .Ok(r) => match ftp_expect(mut st, move r, 226u16, 250u16) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    if out.is_err() { ftp_abort_handle(mut st, h) }
+    out
+}
+
+priv fn ftp_tuple(reply: str) -> Result<str, u32> {
+    let .Some((_, after)) = str_rsplit_once_byte(reply, 40u8) else { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    let .Some((inner, _)) = str_split_once_byte(after, 41u8) else { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    .Ok(move inner)
+}
+
+priv fn ftp_epsv_port(reply: str) -> Result<u16, u32> {
+    let target = match ftp_tuple(reply) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if target.is_empty() || !is_ascii_graphic(target.byte(0u64)) { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    let sep = target.byte(0u64)
+    if target.len() < 5u64
+        || target.byte(1u64) != sep
+        || target.byte(2u64) != sep
+        || target.byte(target.len() - 1u64) != sep
+    {
+        return .Err(ERROR_FTP_NO_PASSIVE_MODE)
+    }
+    let mid = str_slice_owned(target, 3u64, target.len() - 1u64)
+    if str_contains_byte(mid, sep) { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    let .Some(port) = parse_ascii_u16(mid) else { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    if port == 0u16 { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    .Ok(port)
+}
+
+priv fn ftp_pasv_port(reply: str, peer_ip: str) -> Result<u16, u32> {
+    let target = match ftp_tuple(reply) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let parts = target.split(",")
+    if parts.len() != 6u64 { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+    let vals: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..6u64 {
+        let .Some(v) = parse_ascii_u64(parts[i].trim()) else { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+        if v > 255u64 { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+        vals[i] = v.to_u8()
+    }
+    let ip = ipv4_to_str(Ipv4Addr { a: vals[0], b: vals[1], c: vals[2], d: vals[3] })
+    let port = (vals[4].to_u16() << 8u16) | vals[5].to_u16()
+    if port == 0u16 || vals[0] != 127u8 || ip != peer_ip {
+        return .Err(ERROR_FTP_NO_PASSIVE_MODE)
+    }
+    .Ok(port)
+}
+
+priv fn ftp_peer_clone(st: WininetExtState, h: u64) -> Result<ServiceEndpoint, u32> {
+    let .Some(sh) = st.services.handles.get_view(h) else { return .Err(ERROR_INVALID_HANDLE) }
+    match sh.obj {
+        .FtpSession(sess) => .Ok(service_endpoint_dup(sess.peer))
+        _ => .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    }
+}
+
+priv fn ftp_open_passive(mut st: WininetExtState, h: u64) -> Result<u64, u32> needs { WininetExtHost } {
+    let peer = match ftp_peer_clone(st, h) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    let reply = match ftp_run_cmd(mut st, h, "EPSV") {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let port = if reply.code == 229u16 {
+        match ftp_epsv_port(reply.text) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+    } else if (reply.code == 500u16 || reply.code == 501u16 || reply.code == 502u16 || reply.code == 504u16 || reply.code == 522u16)
+        && peer.is_ipv4
+    {
+        let ans = match ftp_run_cmd(mut st, h, "PASV") {
+            .Ok(r) => move r
+            .Err(e) => return .Err(e)
+        }
+        if ans.code != 227u16 { return .Err(ERROR_FTP_NO_PASSIVE_MODE) }
+        match ftp_pasv_port(ans.text, peer.ip) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        return .Err(ERROR_FTP_NO_PASSIVE_MODE)
+    }
+    peer.port = port
+    endpoint_open(peer)
+}
+
+priv fn ftp_start_data(
+    mut st: WininetExtState,
+    h: u64,
+    verb: str,
+    flags: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let tcmd = match ftp_transfer_type(flags) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let tr = match ftp_run_cmd(mut st, h, tcmd) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    match ftp_expect(mut st, move tr, 200u16, 0u16) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let data_sock = match ftp_open_passive(mut st, h) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let vr = match ftp_run_cmd(mut st, h, verb) {
+        .Ok(r) => move r
+        .Err(e) => {
+            WininetExtHost.tcp_close(data_sock)
+            return .Err(e)
+        }
+    }
+    match ftp_expect(mut st, move vr, 125u16, 150u16) {
+        .Ok(_) => .Ok(data_sock)
+        .Err(e) => {
+            WininetExtHost.tcp_close(data_sock)
+            .Err(e)
+        }
+    }
+}
+
+priv fn ftp_download(
+    mut st: WininetExtState,
+    h: u64,
+    verb: str,
+    flags: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let sock = match ftp_start_data(mut st, h, verb, flags) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let bt = buf_tcp_new(sock)
+    let body_res = buf_tcp_read_body(mut bt)
+    buf_tcp_close(mut bt)
+    let body = match body_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            ftp_abort_handle(mut st, h)
+            return .Err(e)
+        }
+    }
+    match ftp_finish_reply(mut st, h) {
+        .Ok(_) => .Ok(move body)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FTP exports
+// ---------------------------------------------------------------------------
+
+priv fn ftp_simple_cmd(
+    mut st: WininetExtState,
+    h: u64,
+    path_va: u64,
+    wide: bool,
+    verb: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let c1 = if verb == "MKD" { 257u16 } else { 250u16 }
+    let c2 = if verb == "MKD" { 250u16 } else { 0u16 }
+    let res: Result<(), u32> = match ftp_argument(path_va, wide) {
+        .Ok(path) => {
+            let cmd = verb.clone()
+            cmd.push(" ")
+            cmd.push(path)
+            match ftp_run_cmd(mut st, h, cmd) {
+                .Ok(r) => match ftp_expect(mut st, move r, c1, c2) {
+                    .Ok(_) => .Ok(())
+                    .Err(e) => .Err(e)
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+    ftp_set_busy(mut st, h, false)
+    service_bool(mut st, res)
+}
+
+priv fn ftp_rename_file(
+    mut st: WininetExtState,
+    h: u64,
+    old_va: u64,
+    new_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let res: Result<(), u32> = match ftp_argument(old_va, wide) {
+        .Ok(from) => match ftp_argument(new_va, wide) {
+            .Ok(to) => {
+                let c1 = "RNFR "
+                c1.push(from)
+                match ftp_run_cmd(mut st, h, c1) {
+                    .Ok(r1) => match ftp_expect(mut st, move r1, 350u16, 0u16) {
+                        .Ok(_) => {
+                            let c2 = "RNTO "
+                            c2.push(to)
+                            match ftp_run_cmd(mut st, h, c2) {
+                                .Ok(r2) => match ftp_expect(mut st, move r2, 250u16, 0u16) {
+                                    .Ok(_) => .Ok(())
+                                    .Err(e) => .Err(e)
+                                }
+                                .Err(e) => .Err(e)
+                            }
+                        }
+                        .Err(e) => .Err(e)
+                    }
+                    .Err(e) => .Err(e)
+                }
+            }
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+    }
+    ftp_set_busy(mut st, h, false)
+    service_bool(mut st, res)
+}
+
+priv fn ftp_parse_pwd(response: str) -> Result<str, u32> {
+    let .Some((_, tail)) = str_split_once_byte(response, 34u8) else { return .Err(FTP_BAD_REPLY) }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = tail.len()
+    while i < n {
+        let b = tail.byte(i)
+        if b == 34u8 {
+            if i + 1u64 >= n || tail.byte(i + 1u64) != 34u8 {
+                let .Ok(s) = (try std.text.from_utf8(out)) else { return .Err(FTP_BAD_REPLY) }
+                return .Ok(move s)
+            }
+            i += 1u64
+        }
+        if is_ascii_ctrl(b) { return .Err(FTP_BAD_REPLY) }
+        out.push(b)
+        i += 1u64
+    }
+    .Err(FTP_BAD_REPLY)
+}
+
+priv fn ftp_get_current_directory(
+    mut st: WininetExtState,
+    h: u64,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let res: Result<(), u32> = if len_va == 0u64 {
+        .Err(ERROR_INVALID_PARAMETER)
+    } else {
+        match ftp_run_cmd(mut st, h, "PWD") {
+            .Ok(r) => match ftp_expect(mut st, move r, 257u16, 0u16) {
+                .Ok(txt) => match ftp_parse_pwd(txt) {
+                    .Ok(path) => {
+                        let count = text_unit_len(path, wide)
+                        let cap = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+                        if out_va == 0u64 || cap <= count {
+                            let _ = guest_wr_u32(len_va, (count + 1u64).to_u32())
+                            .Err(ERROR_INSUFFICIENT_BUFFER)
+                        } else {
+                            write_guest_text_z(out_va, cap, path, wide)
+                            let _ = guest_wr_u32(len_va, count.to_u32())
+                            .Ok(())
+                        }
+                    }
+                    .Err(e) => .Err(e)
+                }
+                .Err(e) => .Err(e)
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    ftp_set_busy(mut st, h, false)
+    service_bool(mut st, res)
+}
+
+priv fn ftp_open_file(
+    mut st: WininetExtState,
+    h: u64,
+    name_va: u64,
+    access: u32,
+    flags: u32,
+    context: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let path = match ftp_argument(name_va, wide) {
+        .Ok(p) => move p
+        .Err(e) => {
+            ftp_set_busy(mut st, h, false)
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let body_res: Result<ServiceBody, u32> = if access == GENERIC_READ {
+        let cmd = "RETR "
+        cmd.push(path)
+        match ftp_download(mut st, h, cmd, flags) {
+            .Ok(data) => .Ok(ServiceBody.Bytes { data: move data, pos: 0u64, lease_ftp_handle: h })
+            .Err(e) => .Err(e)
+        }
+    } else if access == GENERIC_WRITE {
+        let cmd = "STOR "
+        cmd.push(path)
+        match ftp_start_data(mut st, h, cmd, flags) {
+            .Ok(sock) => .Ok(ServiceBody.Upload { ftp_handle: h, data_sock: sock, count: 0u64 })
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Err(ERROR_INVALID_PARAMETER)
+    }
+    match body_res {
+        .Ok(body) => {
+            let fh = service_insert(mut st, h, context, ServiceObject.File { proto: .Ftp, body: move body })
+            set_last_error(0u32)
+            fh
+        }
+        .Err(e) => {
+            ftp_set_busy(mut st, h, false)
+            let _ = service_fail(mut st, e)
+            0u64
+        }
+    }
+}
+
+priv fn ftp_get_file_size(
+    mut st: WininetExtState,
+    id: u64,
+    high_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let sz_res: Result<u64, u32> = match st.services.handles.get_view(id) {
+        .Some(sh) => match sh.obj {
+            .File { proto, body } => {
+                if proto is .Ftp {
+                    match body {
+                        .Bytes { data, pos: _, lease_ftp_handle: _ } => .Ok(data.len())
+                        .Upload { ftp_handle: _, data_sock: _, count } => .Ok(count)
+                    }
+                } else {
+                    .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+                }
+            }
+            _ => .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+        }
+        .None => .Err(ERROR_INVALID_HANDLE)
+    }
+    match sz_res {
+        .Ok(n) => {
+            if high_va != 0u64 {
+                let _ = guest_wr_u32(high_va, ((n >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+            }
+            set_last_error(0u32)
+            (n & 0xFFFF_FFFFu64).to_u32()
+        }
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            std.u32.MAX
+        }
+    }
+}
+
+priv fn ftp_command(
+    mut st: WininetExtState,
+    h: u64,
+    expect_data: i32,
+    flags: u32,
+    text_va: u64,
+    context: u64,
+    output_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let cmd = match ftp_argument(text_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let want_data = expect_data != WIN32_FALSE
+    if output_va == 0u64 && want_data {
+        return service_fail(mut st, ERROR_INVALID_PARAMETER)
+    }
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => return service_fail(mut st, e)
+    }
+    if ftp_transfer_type(flags).is_err() {
+        let code = match ftp_transfer_type(flags) {
+            .Err(e) => e
+            .Ok(_) => 0u32
+        }
+        ftp_set_busy(mut st, h, false)
+        return service_fail(mut st, code)
+    }
+    let (vname, varg) = if str_split_once_byte(cmd, 32u8) is .Some((a, b)) {
+        (move a, move b)
+    } else {
+        (cmd.clone(), "")
+    }
+    let verb = str_to_ascii_upper(vname)
+    let is_data = verb == "LIST" || verb == "NLST" || verb == "MLSD"
+    if is_data != want_data {
+        ftp_set_busy(mut st, h, false)
+        return service_fail(mut st, ERROR_INVALID_PARAMETER)
+    }
+    if is_data {
+        match ftp_download(mut st, h, cmd, flags) {
+            .Ok(bytes) => {
+                let body = ServiceBody.Bytes { data: move bytes, pos: 0u64, lease_ftp_handle: h }
+                let fh = service_insert(mut st, h, context, ServiceObject.File { proto: .Ftp, body: move body })
+                let _ = guest_wr_u64(output_va, fh)
+                set_last_error(0u32)
+                WIN32_TRUE
+            }
+            .Err(e) => {
+                ftp_set_busy(mut st, h, false)
+                service_fail(mut st, e)
+            }
+        }
+    } else {
+        let expected: u16 = if verb == "NOOP" && varg.is_empty() { 200u16 }
+            else if verb == "SYST" && varg.is_empty() { 215u16 }
+            else if verb == "PWD" && varg.is_empty() { 257u16 }
+            else if verb == "FEAT" && varg.is_empty() { 211u16 }
+            else if (verb == "SIZE" || verb == "MDTM") && !varg.is_empty() { 213u16 }
+            else { 0u16 }
+        if expected == 0u16 {
+            ftp_set_busy(mut st, h, false)
+            return service_fail(mut st, ERROR_NOT_SUPPORTED)
+        }
+        let res: Result<(), u32> = match ftp_run_cmd(mut st, h, cmd) {
+            .Ok(r) => match ftp_expect(mut st, move r, expected, 0u16) {
+                .Ok(reply_txt) => {
+                    set_server_response(mut st, 0u32, reply_txt)
+                    .Ok(())
+                }
+                .Err(e) => .Err(e)
+            }
+            .Err(e) => .Err(e)
+        }
+        ftp_set_busy(mut st, h, false)
+        service_bool(mut st, res)
+    }
+}
+
+priv fn ftp_get_file(
+    mut st: WininetExtState,
+    h: u64,
+    remote_va: u64,
+    local_va: u64,
+    fail_if_exists: i32,
+    attrs: u32,
+    flags: u32,
+    encoding: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let remote_wide = encoding == 1u8
+    let local_wide = encoding != 0u8
+    let res: Result<(), u32> = match ftp_transfer_type(flags) {
+        .Err(e) => .Err(e)
+        .Ok(_) => if attrs != 0u32 && attrs != FILE_ATTRIBUTE_NORMAL {
+            .Err(ERROR_NOT_SUPPORTED)
+        } else {
+            match ftp_argument(remote_va, remote_wide) {
+                .Err(e) => .Err(e)
+                .Ok(rname) => match guest_text(local_va, local_wide) {
+                    .Err(e) => .Err(e)
+                    .Ok(lname) => match temp_file_new(lname) {
+                        .Err(e) => .Err(e)
+                        .Ok(tf) => match temp_file_check_new(tf, fail_if_exists != WIN32_FALSE) {
+                            .Err(e) => .Err(e)
+                            .Ok(_) => {
+                                let cmd = "RETR "
+                                cmd.push(rname)
+                                match ftp_download(mut st, h, cmd, flags) {
+                                    .Ok(body) => temp_file_save(mut st, tf, body.view_of())
+                                    .Err(e) => .Err(e)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ftp_set_busy(mut st, h, false)
+    service_bool(mut st, res)
+}
+
+priv fn ftp_put_file(
+    mut st: WininetExtState,
+    h: u64,
+    local_va: u64,
+    remote_va: u64,
+    flags: u32,
+    encoding: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let remote_wide = encoding == 1u8
+    let local_wide = encoding != 0u8
+    let res: Result<(), u32> = match ftp_transfer_type(flags) {
+        .Err(e) => .Err(e)
+        .Ok(_) => match ftp_argument(remote_va, remote_wide) {
+            .Err(e) => .Err(e)
+            .Ok(rname) => match guest_text(local_va, local_wide) {
+                .Err(e) => .Err(e)
+                .Ok(lname) => match temp_file_new(lname) {
+                    .Err(e) => .Err(e)
+                    .Ok(tf) => match temp_file_read(st, tf) {
+                        .Err(e) => .Err(e)
+                        .Ok(bytes) => {
+                            let cmd = "STOR "
+                            cmd.push(rname)
+                            match ftp_start_data(mut st, h, cmd, flags) {
+                                .Err(e) => .Err(e)
+                                .Ok(sock) => {
+                                    let wr = WininetExtHost.tcp_write_all(sock, bytes.view_of())
+                                    match wr {
+                                        .Ok => {
+                                            WininetExtHost.tcp_shutdown_write(sock)
+                                            WininetExtHost.tcp_close(sock)
+                                            ftp_finish_reply(mut st, h)
+                                        }
+                                        .Err(e) => {
+                                            WininetExtHost.tcp_close(sock)
+                                            ftp_abort_handle(mut st, h)
+                                            .Err(e)
+                                        }
+                                        .Unavailable => {
+                                            WininetExtHost.tcp_close(sock)
+                                            ftp_abort_handle(mut st, h)
+                                            .Err(ERROR_INTERNET_CONNECTION_ABORTED)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ftp_set_busy(mut st, h, false)
+    service_bool(mut st, res)
+}

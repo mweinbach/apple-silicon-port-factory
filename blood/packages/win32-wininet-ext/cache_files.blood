@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/cache_files.rs and
+// crates/win32-rt/src/misc/wininet/cache_files/transfer.rs (adapted from
+// Wine 12.0-rc2 dlls/wininet/urlcache.c and include/wininet.h).
+// Copyright 2000 Ulrich Czekalla, 2001, 2002 CodeWeavers (Eric Kohl and
+// Aric Stewart), 2003-2008 Robert Shearman, and the Wine project authors.
+
+/// Explicit WinINet cache file validation/identity stamps, ordinal `#102`
+/// (`GetDiskInfoA`), special cache folder resolution, and process-tracked
+/// guest `TEMP` files for `FtpGetFile` / `FtpPutFile`.
+namespace win32_wininet_ext
+
+priv const MAX_TRACKED_DOWNLOADS: u64 = 4096u64
+
+@derive(Eq, Show)
+priv struct CacheFile {
+    name: str
+    stamp: FileStamp
+}
+
+priv fn cache_file_dup(f: CacheFile) -> CacheFile {
+    CacheFile { name: f.name.clone(), stamp: f.stamp }
+}
+
+@derive(Eq, Show)
+priv struct TrackedDownload {
+    file: CacheFile
+    hash_lo: u64
+    hash_hi: u64
+}
+
+@derive(Eq, Show)
+priv struct TempFile {
+    name: str
+}
+
+/// Ordinal `#102` (`-noname`): `GetDiskInfoA`.
+/// Reports volume byte counts (`unit = 1`). Validates `path` even when all
+/// output pointers are null, and writes nothing on failure.
+priv fn get_disk_info_a(
+    path_va: u64,
+    unit_va: u64,
+    free_va: u64,
+    total_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if path_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let path = match guest_text(path_va, false) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    match WininetExtHost.get_disk_free_space(path) {
+        .Ok { total_bytes, free_bytes } => {
+            if unit_va != 0u64 { let _ = guest_wr_u32(unit_va, 1u32) }
+            if free_va != 0u64 { let _ = guest_wr_u64(free_va, free_bytes) }
+            if total_va != 0u64 { let _ = guest_wr_u64(total_va, total_bytes) }
+            WIN32_TRUE
+        }
+        .Err(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_PATH_NOT_FOUND)
+    }
+}
+
+priv fn cache_directory(csidl: i32) -> Result<str, u32> needs { WininetExtHost } {
+    let suffix = match csidl {
+        0x20i32 => "\\IE"
+        0x21i32 => ""
+        0x22i32 => "\\History.IE5"
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let root = match WininetExtHost.get_special_folder_path(csidl) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(ERROR_PATH_NOT_FOUND)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    let dir = root
+    dir.push(suffix)
+    if dir.len() + 1u64 >= MAX_PATH {
+        return .Err(ERROR_FILENAME_EXCED_RANGE)
+    }
+    .Ok(move dir)
+}
+
+priv fn stamp_same_identity(a: FileStamp, b: FileStamp) -> bool {
+    a.device == b.device
+        && a.inode == b.inode
+        && a.has_created == b.has_created
+        && (!a.has_created || a.created_ns == b.created_ns)
+}
+
+priv fn validate_file_stamp(stamp: FileStamp) -> Result<FileStamp, u32> {
+    if !stamp.is_regular || stamp.nlink != 1u64 {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    .Ok(stamp)
+}
+
+priv fn stamp_from_handle(handle: u64) -> Result<FileStamp, u32> needs { WininetExtHost } {
+    match WininetExtHost.vfs_stat_handle(handle) {
+        .Ok(st) => validate_file_stamp(st)
+        .Err(e) => .Err(e)
+        .Unavailable => .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn stamp_at_path(name: str) -> Result<FileStamp, u32> needs { WininetExtHost } {
+    let .Some((dir, _)) = str_rsplit_once_byte(name, 92u8) else {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    match WininetExtHost.vfs_parent_matches(name, dir) {
+        .Handled(true) => {}
+        .Handled(false) => return .Err(ERROR_ACCESS_DENIED)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    match WininetExtHost.vfs_validate_dir(dir) {
+        .Ok => {}
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    match WininetExtHost.vfs_stat_path(name) {
+        .Ok(st) => validate_file_stamp(st)
+        .Err(e) => .Err(e)
+        .Unavailable => .Err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+priv fn open_vfs_file(name: str, create: bool, random: bool) -> Result<u64, u32> needs { WininetExtHost } {
+    let share = if create { 0u32 } else { FILE_SHARE_READ }
+    let disp = if create { CREATE_NEW } else { OPEN_EXISTING }
+    let flags = if random { FILE_FLAG_RANDOM_ACCESS } else { 0u32 }
+    match WininetExtHost.vfs_open_file(name, GENERIC_READ, share, disp, flags) {
+        .Ok(h) => {
+            if h == 0u64 || h == INVALID_HANDLE_VALUE { .Err(ERROR_GEN_FAILURE) } else { .Ok(h) }
+        }
+        .Err(e) => .Err(e)
+        .Unavailable => .Err(ERROR_PATH_NOT_FOUND)
+    }
+}
+
+priv fn sanitize_cache_extension(extension: str) -> Result<str, u32> {
+    if str_contains_byte(extension, 47u8)
+        || str_contains_byte(extension, 92u8)
+        || str_contains_byte(extension, 58u8)
+        || str_has_ctrl(extension)
+    {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    if extension.is_empty() { return .Ok("") }
+    let b = std.bytes.Bytes.with_capacity(extension.len() + 1u64)
+    b.push_byte(46u8)
+    let n = extension.len()
+    for i in 0u64..n {
+        let ch = extension.byte(i)
+        let bad = ch == 60u8 || ch == 62u8 || ch == 34u8 || ch == 124u8 || ch == 63u8 || ch == 42u8
+        let trailing = i + 1u64 == n && (ch == 32u8 || ch == 46u8)
+        b.push_byte(if bad || trailing { 95u8 } else { ch })
+    }
+    let .Ok(s) = (try b.to_str()) else { return .Err(ERROR_INVALID_NAME) }
+    .Ok(move s)
+}
+
+priv fn cache_file_create(
+    mut st: WininetExtState,
+    csidl: i32,
+    extension: str,
+    wide: bool,
+) -> Result<CacheFile, u32> needs { WininetExtHost } {
+    let suffix = match sanitize_cache_extension(extension) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let root = match cache_directory(csidl) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    match WininetExtHost.vfs_validate_dir(root) {
+        .Ok => {}
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    let create_parent = csidl == 0x20i32 || csidl == 0x22i32
+    match WininetExtHost.vfs_ensure_dir(root, create_parent) {
+        .Ok => {}
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    let pid_hex = fmt_u64_hex_upper(WininetExtHost.current_process_id().to_u64())
+    for _ in 0u32..255u32 {
+        let serial = st.next_file_serial
+        st.next_file_serial = wrap_add64(st.next_file_serial, 1u64)
+        let name = root.clone()
+        name.push("\\INet")
+        name.push(pid_hex)
+        name.push("-")
+        name.push(fmt_u64_hex_upper(serial))
+        name.push(suffix)
+        let length = text_unit_len(name, wide)
+        if length >= MAX_PATH {
+            return .Err(ERROR_FILENAME_EXCED_RANGE)
+        }
+        match WininetExtHost.vfs_parent_matches(name, root) {
+            .Handled(true) => {}
+            .Handled(false) => return .Err(ERROR_ACCESS_DENIED)
+            .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+        }
+        let opened = match open_vfs_file(name, true, false) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS { continue }
+                return .Err(e)
+            }
+        }
+        let stamp = match stamp_from_handle(opened) {
+            .Ok(s) => s
+            .Err(e) => {
+                WininetExtHost.vfs_close_file(opened)
+                return .Err(e)
+            }
+        }
+        let cf = CacheFile { name: move name, stamp }
+        match cache_file_verify_open(cf, opened) {
+            .Ok(_) => {
+                WininetExtHost.vfs_close_file(opened)
+                return .Ok(move cf)
+            }
+            .Err(e) => {
+                WininetExtHost.vfs_close_file(opened)
+                return .Err(e)
+            }
+        }
+    }
+    .Err(ERROR_FILE_EXISTS)
+}
+
+priv fn cache_file_verify(cf: CacheFile) -> Result<(), u32> needs { WininetExtHost } {
+    let cur = match stamp_at_path(cf.name) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if cur != cf.stamp { return .Err(ERROR_INVALID_DATA) }
+    .Ok(())
+}
+
+priv fn cache_file_verify_open(cf: CacheFile, handle: u64) -> Result<(), u32> needs { WininetExtHost } {
+    match cache_file_verify(cf) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let cur = match stamp_from_handle(handle) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if cur != cf.stamp { return .Err(ERROR_INVALID_DATA) }
+    .Ok(())
+}
+
+priv fn cache_file_committed(cf: CacheFile) -> Result<CacheFile, u32> needs { WininetExtHost } {
+    let stamp = match stamp_at_path(cf.name) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if !stamp_same_identity(stamp, cf.stamp) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    .Ok(CacheFile { name: cf.name.clone(), stamp })
+}
+
+priv fn cache_file_matches_handle(cf: CacheFile, handle: u64) -> bool needs { WininetExtHost } {
+    match stamp_from_handle(handle) {
+        .Ok(s) => s == cf.stamp && cache_file_verify(cf).is_ok()
+        .Err(_) => false
+    }
+}
+
+priv fn cache_file_record_write(mut cf: CacheFile, handle: u64, total: u64) -> bool needs { WininetExtHost } {
+    let stamp = match stamp_from_handle(handle) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    if !stamp_same_identity(stamp, cf.stamp)
+        || stamp.size != total
+        || total < cf.stamp.size
+        || (total == cf.stamp.size && stamp != cf.stamp)
+    {
+        return false
+    }
+    cf.stamp = stamp
+    true
+}
+
+priv fn cache_file_open(cf: CacheFile, random: bool) -> Result<u64, u32> needs { WininetExtHost } {
+    match cache_file_verify(cf) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let opened = match open_vfs_file(cf.name, false, random) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    match cache_file_verify_open(cf, opened) {
+        .Ok(_) => .Ok(opened)
+        .Err(e) => {
+            WininetExtHost.vfs_close_file(opened)
+            .Err(e)
+        }
+    }
+}
+
+priv fn cache_file_retire(cf: CacheFile) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if cache_file_verify(cf).is_err() {
+        return .Ok(())
+    }
+    let saved = get_last_error()
+    let err_code = match WininetExtHost.vfs_delete_file(cf.name) {
+        .Ok => 0u32
+        .Err(e) => e
+        .Unavailable => ERROR_ACCESS_DENIED
+    }
+    set_last_error(saved)
+    if err_code == 0u32 || err_code == ERROR_FILE_NOT_FOUND || err_code == ERROR_PATH_NOT_FOUND {
+        .Ok(())
+    } else {
+        .Err(err_code)
+    }
+}
+
+priv fn open_file_read_into_guest(
+    handle: u64,
+    skip: u32,
+    out_va: u64,
+    size_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(requested) = guest_rd_u32(size_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if requested != 0u32 && out_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if requested != 0u32 && !is_accessible(out_va, requested.to_u64(), true) {
+        return .Err(ERROR_NOACCESS)
+    }
+    match WininetExtHost.vfs_seek_file(handle, skip.cast_signed().to_i64(), FILE_CURRENT) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_INVALID_HANDLE)
+    }
+    let data = match WininetExtHost.vfs_read_file(handle, requested) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_INVALID_HANDLE)
+    }
+    let n = std.num.min(data.len(), requested.to_u64())
+    if n > 0u64 {
+        if !guest_write_slice(out_va, data.slice(0u64, n).view_of()) {
+            return .Err(ERROR_NOACCESS)
+        }
+    }
+    let _ = guest_wr_u32(size_va, n.to_u32())
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Process-tracked FTP local temporary files (cache_files/transfer.rs)
+// ---------------------------------------------------------------------------
+
+priv fn host_temp_dir() -> str needs { WininetExtHost } {
+    let raw = match WininetExtHost.get_temp_dir() {
+        .Ok(s) => move s
+        _ => "C:\\Windows\\Temp"
+    }
+    str_trim_end_byte(raw, 92u8)
+}
+
+priv fn temp_file_new(name: str) -> Result<TempFile, u32> needs { WininetExtHost } {
+    if name.is_empty()
+        || text_unit_len(name, true) >= MAX_PATH
+        || str_contains_byte(name, 47u8)
+        || str_has_ctrl(name)
+    {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let parts = name.split("\\")
+    for p in parts {
+        if p == "." || p == ".." { return .Err(ERROR_INVALID_NAME) }
+    }
+    let .Some((parent, leaf)) = str_rsplit_once_byte(name, 92u8) else {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let tmp = host_temp_dir()
+    if !str_eq_ignore_ascii_case(parent, tmp)
+        || parent.len() < 3u64
+        || !str_starts_with_ci(parent, "C:\\")
+        || leaf.is_empty()
+    {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let last_b = leaf.byte(leaf.len() - 1u64)
+    if last_b == 46u8 || last_b == 32u8 { return .Err(ERROR_ACCESS_DENIED) }
+    for i in 0u64..leaf.len() {
+        let ch = leaf.byte(i)
+        if ch == 58u8 || ch == 42u8 || ch == 63u8 || ch == 34u8 || ch == 124u8 || ch == 60u8 || ch == 62u8 {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+    }
+    let lower = str_to_ascii_lower(parent)
+    let profile_ok = if str_strip_prefix(lower, "c:\\users\\") is .Some(after_u) {
+        if str_strip_suffix(after_u, "\\appdata\\local\\temp") is .Some(uname) {
+            !uname.is_empty() && !str_contains_byte(uname, 92u8) && !str_contains_byte(uname, 58u8)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !profile_ok && lower != "c:\\windows\\temp" && lower != "c:\\temp" {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    match WininetExtHost.vfs_validate_dir(parent) {
+        .Ok => {}
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    match WininetExtHost.vfs_parent_matches(name, parent) {
+        .Handled(true) => {}
+        .Handled(false) => return .Err(ERROR_ACCESS_DENIED)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    .Ok(TempFile { name: name.clone() })
+}
+
+priv fn temp_file_check_new(tf: TempFile, fail_if_exists: bool) -> Result<(), u32> needs { WininetExtHost } {
+    match WininetExtHost.vfs_stat_path(tf.name) {
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND { .Ok(()) } else { .Err(e) }
+        }
+        .Ok(_) => if fail_if_exists { .Err(ERROR_FILE_EXISTS) } else { .Err(ERROR_ACCESS_DENIED) }
+        .Unavailable => .Err(ERROR_PATH_NOT_FOUND)
+    }
+}
+
+priv fn temp_file_save(
+    mut st: WininetExtState,
+    tf: TempFile,
+    data: [u8],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match temp_file_new(tf.name) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if data.len() > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let key = str_to_ascii_lower(tf.name)
+    if st.ftp_downloads.len() >= MAX_TRACKED_DOWNLOADS && !st.ftp_downloads.contains(key) {
+        let stale: Vec<str> = Vec.new()
+        let keys = st.ftp_downloads.keys_view()
+        for k in keys {
+            if st.ftp_downloads.get_view(k) is .Some(td) {
+                let copy_cf = cache_file_dup(td.file)
+                if cache_file_verify(copy_cf).is_err() {
+                    stale.push(k.clone())
+                }
+            }
+        }
+        for sk in stale { let _ = st.ftp_downloads.remove(sk) }
+        if st.ftp_downloads.len() >= MAX_TRACKED_DOWNLOADS {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    }
+    let raw = match WininetExtHost.vfs_open_file(
+        tf.name,
+        GENERIC_READ | GENERIC_WRITE,
+        0u32,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+    ) {
+        .Ok(h) => {
+            if h == 0u64 || h == INVALID_HANDLE_VALUE { return .Err(ERROR_GEN_FAILURE) }
+            h
+        }
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_PATH_NOT_FOUND)
+    }
+    let init_stamp = match stamp_from_handle(raw) {
+        .Ok(s) => s
+        .Err(e) => {
+            WininetExtHost.vfs_close_file(raw)
+            return .Err(e)
+        }
+    }
+    let target = CacheFile { name: tf.name.clone(), stamp: init_stamp }
+    match cache_file_verify_open(target, raw) {
+        .Ok(_) => {}
+        .Err(e) => {
+            WininetExtHost.vfs_close_file(raw)
+            return .Err(e)
+        }
+    }
+    let write_res = WininetExtHost.vfs_write_file(raw, data)
+    let (write_ok, written, write_err) = match write_res {
+        .Ok(n) => (true, n, 0u32)
+        .Err(e) => (false, 0u32, e)
+        .Unavailable => (false, 0u32, ERROR_GEN_FAILURE)
+    }
+    if !cache_file_record_write(mut target, raw, written.to_u64()) {
+        WininetExtHost.vfs_close_file(raw)
+        return .Err(ERROR_INVALID_DATA)
+    }
+    match cache_file_verify_open(target, raw) {
+        .Ok(_) => {}
+        .Err(e) => {
+            WininetExtHost.vfs_close_file(raw)
+            return .Err(e)
+        }
+    }
+    WininetExtHost.vfs_close_file(raw)
+    if !write_ok || written.to_u64() != data.len() {
+        let _ = cache_file_retire(target)
+        return .Err(if !write_ok { write_err } else { ERROR_WRITE_FAULT })
+    }
+    let (h_lo, h_hi) = seeded_fnv1a_pair(st.temp_hash_seed, data)
+    st.ftp_downloads.insert(move key, TrackedDownload { file: move target, hash_lo: h_lo, hash_hi: h_hi })
+    .Ok(())
+}
+
+priv fn temp_file_read(
+    st: WininetExtState,
+    tf: TempFile,
+) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let key = str_to_ascii_lower(tf.name)
+    let (file, hash_lo, hash_hi) = match st.ftp_downloads.get_view(key) {
+        .Some(td) => (cache_file_dup(td.file), td.hash_lo, td.hash_hi)
+        .None => return .Err(ERROR_ACCESS_DENIED)
+    }
+    let expected = file.stamp.size
+    if expected > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_DATA) }
+    let opened = match cache_file_open(file, false) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let data = match WininetExtHost.vfs_read_file(opened, expected.to_u32()) {
+        .Ok(v) => move v
+        .Err(e) => {
+            WininetExtHost.vfs_close_file(opened)
+            return .Err(e)
+        }
+        .Unavailable => {
+            WininetExtHost.vfs_close_file(opened)
+            return .Err(ERROR_INVALID_HANDLE)
+        }
+    }
+    match cache_file_verify_open(file, opened) {
+        .Ok(_) => WininetExtHost.vfs_close_file(opened)
+        .Err(e) => {
+            WininetExtHost.vfs_close_file(opened)
+            return .Err(e)
+        }
+    }
+    let (got_lo, got_hi) = seeded_fnv1a_pair(st.temp_hash_seed, data.view_of())
+    if data.len() != expected || got_lo != hash_lo || got_hi != hash_hi {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    .Ok(move data)
+}

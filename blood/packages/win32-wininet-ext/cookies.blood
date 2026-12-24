@@ -1,0 +1,847 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/{cookies,cookies_file}.rs
+// (adapted from Wine 12.0-rc2 dlls/wininet/{cookie.c,wininet.spec} and
+// include/{wininet,winineti}.h).
+// Copyright 2000 Ulrich Czekalla, 2002 TransGaming Technologies Inc.
+// (David Hammerton), 2005 Vijay Kiran Kamuju, and the Wine project authors.
+
+/// Process-local WinINet cookie store, per-site cookie decisions,
+/// `#116`/`#117` `IsDomainLegalCookieDomain{A,W}`, and `#108`..`#111`
+/// Netscape `cookies.txt` import/export through the guest VFS host hook.
+namespace win32_wininet_ext
+
+priv const INTERNET_COOKIE_THIRD_PARTY: u32 = 0x10u32
+priv const INTERNET_COOKIE_EVALUATE_P3P: u32 = 0x40u32
+priv const INTERNET_COOKIE_HTTPONLY: u32 = 0x2000u32
+priv const INTERNET_FLAG_RESTRICTED_ZONE: u32 = 0x0002_0000u32
+priv const COOKIE_READ_FLAGS: u32 =
+    INTERNET_COOKIE_HTTPONLY | INTERNET_COOKIE_THIRD_PARTY | INTERNET_FLAG_RESTRICTED_ZONE
+
+priv const COOKIE_STATE_UNKNOWN: u32 = 0u32
+priv const COOKIE_STATE_ACCEPT: u32 = 1u32
+priv const COOKIE_STATE_PROMPT: u32 = 2u32
+priv const COOKIE_STATE_LEASH: u32 = 3u32
+priv const COOKIE_STATE_DOWNGRADE: u32 = 4u32
+priv const COOKIE_STATE_REJECT: u32 = 5u32
+
+priv struct Cookie {
+    domain: str
+    host_only: bool
+    path: str
+    name: str
+    value: str
+    secure: bool
+    http_only: bool
+    third_party: bool
+    restricted: bool
+    policy: Option<CompactPolicy>
+    expires: Option<u64>
+}
+
+priv fn Cookie.storage(c: Cookie) -> u64 {
+    128u64 + c.domain.len() + c.path.len() + c.name.len() + c.value.len()
+}
+
+priv fn Cookie.clone_val(c: Cookie) -> Cookie {
+    Cookie {
+        domain: c.domain.clone()
+        host_only: c.host_only
+        path: c.path.clone()
+        name: c.name.clone()
+        value: c.value.clone()
+        secure: c.secure
+        http_only: c.http_only
+        third_party: c.third_party
+        restricted: c.restricted
+        policy: c.policy
+        expires: c.expires
+    }
+}
+
+priv struct CookieProfile {
+    preferences: Map<u64, PrivacyPreference>
+    cookies: Vec<Cookie>
+    decisions: Map<str, u32>
+    decision_bytes: u64
+}
+
+priv fn cookie_profile_new() -> CookieProfile {
+    CookieProfile {
+        preferences: Map.new()
+        cookies: Vec.new()
+        decisions: Map.new()
+        decision_bytes: 0u64
+    }
+}
+
+priv fn retain_live_cookies(mut profile: CookieProfile, now: u64) {
+    let kept: Vec<Cookie> = Vec.with_capacity(profile.cookies.len())
+    let old = std.mem.take(mut profile.cookies)
+    for c in move old {
+        let keep = match c.expires {
+            .Some(d) => d > now
+            .None => true
+        }
+        if keep { kept.push(move c) }
+    }
+    profile.cookies = move kept
+}
+
+/// Remove all session cookies (and expired persistent cookies). Invoke when
+/// `win32_net` processes `INTERNET_OPTION_END_BROWSER_SESSION` (`42`).
+pub fn end_browser_session(mut st: WininetExtState) needs { WininetExtHost } {
+    let now = WininetExtHost.now_filetime()
+    let kept: Vec<Cookie> = Vec.with_capacity(st.cookies.cookies.len())
+    let old = std.mem.take(mut st.cookies.cookies)
+    for c in move old {
+        let keep = match c.expires {
+            .Some(d) => d > now
+            .None => false
+        }
+        if keep { kept.push(move c) }
+    }
+    st.cookies.cookies = move kept
+}
+
+priv fn cookie_site_key(host: str) -> str {
+    extract_domain_name(host) ?? host.clone()
+}
+
+priv fn cookie_is_subdomain(host: str, domain: str) -> bool {
+    if is_ip_literal(host) { return false }
+    let .Some(pfx) = str_strip_suffix(host, domain) else { return false }
+    pfx.ends_with(".")
+}
+
+priv fn cookie_legal_domain(domain: str, host: str) -> bool {
+    str_contains_byte(domain, 46u8)
+        && str_contains_byte(host, 46u8)
+        && (host == domain || cookie_is_subdomain(host, domain))
+        && cookie_site_key(domain) == cookie_site_key(host)
+}
+
+/// Ordinals `#116` (`A`) / `#117` (`W`) (`-noname`): `IsDomainLegalCookieDomain`.
+priv fn is_domain_legal_cookie_domain(
+    domain_va: u64,
+    full_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if domain_va == 0u64 || full_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let ds = match guest_text(domain_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let domain = match canonical_host(ds) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let fs = match guest_text(full_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let full = match canonical_host(fs) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    if domain.len() > full.len() || !str_contains_byte(domain, 46u8) || !str_contains_byte(full, 46u8) {
+        return WIN32_FALSE
+    }
+    if cookie_legal_domain(domain, full) { WIN32_TRUE } else { fail_err(ERROR_INVALID_PARAMETER) }
+}
+
+priv fn cookie_store_used_bytes(profile: CookieProfile) -> u64 {
+    let sum = profile.decision_bytes
+    for c in profile.cookies { sum += c.storage() }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// Per-site cookie decisions
+// ---------------------------------------------------------------------------
+
+priv fn internet_set_per_site_cookie_decision(
+    mut st: WininetExtState,
+    host_va: u64,
+    value: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if value == COOKIE_STATE_PROMPT { return fail_err(ERROR_NOT_SUPPORTED) }
+    if value != COOKIE_STATE_ACCEPT
+        && value != COOKIE_STATE_LEASH
+        && value != COOKIE_STATE_DOWNGRADE
+        && value != COOKIE_STATE_REJECT
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let raw = match guest_text(host_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let canon = match canonical_host(raw) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let key = cookie_site_key(canon)
+    if !st.cookies.decisions.contains(key) {
+        let cost = 32u64 + key.len()
+        if cookie_store_used_bytes(st.cookies) + cost > MAX_COOKIE_STORE_BYTES {
+            return fail_err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        st.cookies.decision_bytes += cost
+    }
+    st.cookies.decisions.insert(move key, value)
+    WIN32_TRUE
+}
+
+priv fn internet_get_per_site_cookie_decision(
+    st: WininetExtState,
+    host_va: u64,
+    decision_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if decision_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let raw = match guest_text(host_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let canon = match canonical_host(raw) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let key = cookie_site_key(canon)
+    if st.cookies.decisions.get_cloned(key) is .Some(val) {
+        let _ = guest_wr_u32(decision_va, val)
+        WIN32_TRUE
+    } else {
+        fail_err(ERROR_FILE_NOT_FOUND)
+    }
+}
+
+priv fn internet_enum_per_site_cookie_decision(
+    st: WininetExtState,
+    out_va: u64,
+    size_va: u64,
+    decision_va: u64,
+    index: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if size_va == 0u64 || decision_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let keys: Vec<str> = Vec.with_capacity(st.cookies.decisions.len())
+    for k in st.cookies.decisions.keys_view() { keys.push(k.clone()) }
+    sort_strs(mut keys)
+    if index.to_u64() >= keys.len() { return fail_err(ERROR_NO_MORE_ITEMS) }
+    let key = keys[index.to_u64()].clone()
+    let val = st.cookies.decisions.get_cloned(key) ?? 0u32
+    let length = key.len().to_u32()
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    if out_va == 0u64 || cap <= length {
+        let _ = guest_wr_u32(size_va, length + 1u32)
+        return fail_err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    write_guest_text_z(out_va, (length + 1u32).to_u64(), key, wide)
+    let _ = guest_wr_u32(decision_va, val)
+    let _ = guest_wr_u32(size_va, length)
+    WIN32_TRUE
+}
+
+priv fn internet_clear_all_per_site_cookie_decisions(mut st: WininetExtState) -> i32 {
+    st.cookies.decisions.clear()
+    st.cookies.decision_bytes = 0u64
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Cookie parsing, storage, retrieval
+// ---------------------------------------------------------------------------
+
+priv struct CookieSite {
+    url: str
+    host: str
+    directory: str
+    https: bool
+}
+
+priv fn parse_cookie_site(
+    url_va: u64,
+    wide: bool,
+) -> Result<CookieSite, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let raw = match guest_text(url_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let parts = match parse_http_url_parts(raw) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let raw_host = str_slice_owned(raw, parts.host_start, parts.host_end)
+    let .Ok(host) = canonical_host(raw_host) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let tail = str_slice_owned(raw, parts.path_start, raw.len())
+    let path_end = tail.len()
+    for i in 0u64..tail.len() {
+        if tail.byte(i) == 63u8 || tail.byte(i) == 35u8 {
+            path_end = i
+            break
+        }
+    }
+    let path = str_slice_owned(tail, 0u64, path_end)
+    let dir = match str_rfind_byte(path, 47u8) {
+        .Some(n) => str_to_ascii_lower(str_slice_owned(path, 0u64, n + 1u64))
+        .None => "/"
+    }
+    .Ok(CookieSite { url: move raw, host: move host, directory: move dir, https: parts.is_https })
+}
+
+priv fn parse_cookie_expiry(date: str) -> Option<u64> {
+    let colons = 0u64
+    for i in 0u64..date.len() {
+        if date.byte(i) == 58u8 { colons += 1u64 }
+    }
+    if colons < 2u64 || win32_rt_base.utf16_code_unit_len(date) >= 127u64 { return .None }
+    let .Some(st) = parse_wininet_date_strict(date) else { return .None }
+    systemtime_to_filetime(st)
+}
+
+priv fn parse_cookie(
+    site: CookieSite,
+    opt_name: Option<str>,
+    data: str,
+    flags: u32,
+) -> Result<Cookie, u32> needs { WininetExtHost } {
+    let (name, rest_data) = match opt_name {
+        .Some(n) => (n.clone(), data.clone())
+        .None => match str_split_once_byte(data, 61u8) {
+            .Some(pair) => pair
+            .None => (data.clone(), "")
+        }
+    }
+    let fields = rest_data.split(";")
+    let value = if !fields.is_empty() { fields[0].clone() } else { "" }
+    let cookie = Cookie {
+        domain: site.host.clone()
+        host_only: true
+        path: site.directory.clone()
+        name: move name
+        value: move value
+        http_only: false
+        third_party: (flags & INTERNET_COOKIE_THIRD_PARTY) != 0u32
+        restricted: (flags & INTERNET_FLAG_RESTRICTED_ZONE) != 0u32
+        policy: .None
+        secure: false
+        expires: .None
+    }
+    for fi in 1u64..fields.len() {
+        let field = str_trim_start_ws(fields[fi])
+        let (attr, aval) = match str_split_once_byte(field, 61u8) {
+            .Some(pair) => pair
+            .None => (move field, "")
+        }
+        if str_eq_ignore_ascii_case(attr, "domain") {
+            let trimmed = if aval.starts_with(".") { str_slice_owned(aval, 1u64, aval.len()) } else { move aval }
+            let dom = match canonical_host(trimmed) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !cookie_legal_domain(dom, cookie.domain) { return .Err(ERROR_INVALID_PARAMETER) }
+            cookie.host_only = is_ip_literal(dom)
+            cookie.domain = move dom
+        } else if str_eq_ignore_ascii_case(attr, "path") {
+            cookie.path = str_to_ascii_lower(aval)
+        } else if str_eq_ignore_ascii_case(attr, "expires") {
+            cookie.expires = parse_cookie_expiry(aval)
+        } else if str_eq_ignore_ascii_case(str_trim_end_ws(attr), "secure") {
+            cookie.secure = true
+        } else if str_eq_ignore_ascii_case(str_trim_end_ws(attr), "httponly") {
+            if (flags & INTERNET_COOKIE_HTTPONLY) == 0u32 { return .Err(ERROR_INVALID_OPERATION) }
+            cookie.http_only = true
+        }
+    }
+    .Ok(move cookie)
+}
+
+priv fn upsert_cookie(mut profile: CookieProfile, move cookie: Cookie, flags: u32, now: u64, allow_httponly_replace: bool, skip_httponly: bool, delete_if_expired: bool) -> Result<bool, u32> {
+    let old_idx = profile.cookies.len()
+    for i in 0u64..profile.cookies.len() {
+        if profile.cookies[i].domain == cookie.domain
+            && profile.cookies[i].path == cookie.path
+            && str_eq_ignore_ascii_case(profile.cookies[i].name, cookie.name)
+        {
+            old_idx = i
+            break
+        }
+    }
+    let has_old = old_idx < profile.cookies.len()
+    if has_old && profile.cookies[old_idx].http_only {
+        if skip_httponly { return .Ok(false) }
+        if !allow_httponly_replace && (flags & INTERNET_COOKIE_HTTPONLY) == 0u32 {
+            return .Err(ERROR_INVALID_OPERATION)
+        }
+    }
+    let expired = delete_if_expired && match cookie.expires {
+        .Some(d) => d <= now
+        .None => false
+    }
+    if !expired {
+        let used = cookie_store_used_bytes(profile)
+        let replaced = if has_old { profile.cookies[old_idx].storage() } else { 0u64 }
+        if used - replaced + cookie.storage() > MAX_COOKIE_STORE_BYTES {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    }
+    if has_old {
+        let kept: Vec<Cookie> = Vec.with_capacity(profile.cookies.len())
+        let old = std.mem.take(mut profile.cookies)
+        let idx = 0u64
+        for item in move old {
+            if idx != old_idx { kept.push(move item) }
+            idx += 1u64
+        }
+        profile.cookies = move kept
+    }
+    if !expired {
+        profile.cookies.push(move cookie)
+    }
+    .Ok(has_old || !expired)
+}
+
+priv fn internet_set_cookie_inner(
+    mut st: WininetExtState,
+    url_va: u64,
+    name_va: u64,
+    data_va: u64,
+    flags: u32,
+    reserved: u64,
+    wide: bool,
+    legacy: bool,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if url_va == 0u64 || data_va == 0u64 || (reserved != 0u64 && (flags & INTERNET_COOKIE_EVALUATE_P3P) == 0u32) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ (COOKIE_READ_FLAGS | INTERNET_COOKIE_EVALUATE_P3P))) != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let site = match parse_cookie_site(url_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let opt_name = match guest_text_opt(name_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let data = match guest_text(data_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cookie = match parse_cookie(site, opt_name, data, flags) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if reserved != 0u64 {
+        let ptxt = match guest_text(reserved, wide) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let cp = match compact_policy_parse(ptxt) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        cookie.policy = .Some(cp)
+    }
+    let resolved = resolve_zone_policy(mut st, site.url, site.host, (flags & INTERNET_FLAG_RESTRICTED_ZONE) != 0u32)
+    let rule = cookie_profile_rule(st.cookies, cookie.domain, flags, resolved, legacy)
+    let state = match privacy_rule_eval(rule, cookie.expires.is_none(), cookie.policy) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if state == COOKIE_STATE_REJECT || (cookie.third_party && state == COOKIE_STATE_LEASH) {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let now = WininetExtHost.now_filetime()
+    retain_live_cookies(mut st.cookies, now)
+    let is_delete = match cookie.expires {
+        .Some(d) => d <= now
+        .None => false
+    }
+    if !is_delete && state == COOKIE_STATE_DOWNGRADE { cookie.expires = .None }
+    let changed = match upsert_cookie(mut st.cookies, move cookie, flags, now, false, false, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if changed { cache_note_cookie_changed(mut st) }
+    .Ok(state)
+}
+
+priv fn internet_set_cookie_ex_core(
+    mut st: WininetExtState,
+    url_va: u64,
+    name_va: u64,
+    data_va: u64,
+    flags: u32,
+    reserved: u64,
+    wide: bool,
+    legacy: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match internet_set_cookie_inner(mut st, url_va, name_va, data_va, flags, reserved, wide, legacy) {
+        .Ok(s) => s
+        .Err(code) => {
+            set_last_error(code)
+            if code == ERROR_INVALID_OPERATION || code == ERROR_ACCESS_DENIED {
+                COOKIE_STATE_REJECT
+            } else {
+                COOKIE_STATE_UNKNOWN
+            }
+        }
+    }
+}
+
+priv fn internet_set_cookie_ex(
+    mut st: WininetExtState,
+    url_va: u64,
+    name_va: u64,
+    data_va: u64,
+    flags: u32,
+    reserved: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    internet_set_cookie_ex_core(mut st, url_va, name_va, data_va, flags, reserved, wide, false)
+}
+
+priv fn internet_set_cookie_legacy(
+    mut st: WininetExtState,
+    url_va: u64,
+    name_va: u64,
+    data_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let s = internet_set_cookie_ex_core(mut st, url_va, name_va, data_va, 0u32, 0u64, wide, true)
+    bool_to_win32(s == COOKIE_STATE_ACCEPT || s == COOKIE_STATE_LEASH || s == COOKIE_STATE_DOWNGRADE)
+}
+
+priv fn cookie_visible(c: Cookie, site: CookieSite, flags: u32) -> bool {
+    (!c.http_only || (flags & INTERNET_COOKIE_HTTPONLY) != 0u32)
+        && (!c.secure || site.https)
+        && (c.domain == site.host || (!c.host_only && cookie_is_subdomain(site.host, c.domain)))
+        && site.directory.starts_with(c.path)
+}
+
+priv fn rule_allows_cookie(rule: PrivacyRule, c: Cookie) -> bool {
+    match privacy_rule_eval(rule, c.expires.is_none(), c.policy) {
+        .Ok(s) => s != COOKIE_STATE_REJECT && (!c.third_party || s != COOKIE_STATE_LEASH)
+        .Err(_) => false
+    }
+}
+
+priv fn get_cookies_str(
+    mut st: WininetExtState,
+    site: CookieSite,
+    flags: u32,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let restricted = (flags & INTERNET_FLAG_RESTRICTED_ZONE) != 0u32
+    let normal_pol = resolve_zone_policy(mut st, site.url, site.host, restricted)
+    let untrusted_pol = if restricted || normal_pol.zone == URLZONE_UNTRUSTED {
+        normal_pol
+    } else {
+        resolve_zone_policy(mut st, site.url, site.host, true)
+    }
+    let now = WininetExtHost.now_filetime()
+    retain_live_cookies(mut st.cookies, now)
+    let third_party = (flags & INTERNET_COOKIE_THIRD_PARTY) != 0u32
+    let indices: Vec<u64> = Vec.new()
+    for i in 0u64..st.cookies.cookies.len() {
+        let c = st.cookies.cookies[i].clone_val()
+        if (third_party && !c.third_party) || !cookie_visible(c, site, flags) { continue }
+        let kflag = if c.third_party { INTERNET_COOKIE_THIRD_PARTY } else { 0u32 }
+        let r_norm = cookie_profile_rule(st.cookies, site.host, if restricted { INTERNET_FLAG_RESTRICTED_ZONE | kflag } else { kflag }, if restricted { untrusted_pol } else { normal_pol }, false)
+        if !rule_allows_cookie(r_norm, c) { continue }
+        if !restricted && c.restricted {
+            let r_un = cookie_profile_rule(st.cookies, site.host, INTERNET_FLAG_RESTRICTED_ZONE | kflag, untrusted_pol, false)
+            if !rule_allows_cookie(r_un, c) { continue }
+        }
+        indices.push(i)
+    }
+    if indices.is_empty() { return .Err(ERROR_NO_MORE_ITEMS) }
+    // Stable insertion sort: descending (domain.len, path.len), preserving insertion order.
+    let n = indices.len()
+    let i = 1u64
+    while i < n {
+        let cur = indices[i]
+        let cd = st.cookies.cookies[cur].domain.len()
+        let cp = st.cookies.cookies[cur].path.len()
+        let j = i
+        while j > 0u64 {
+            let prev = indices[j - 1u64]
+            let pd = st.cookies.cookies[prev].domain.len()
+            let pp = st.cookies.cookies[prev].path.len()
+            if pd < cd || (pd == cd && pp < cp) {
+                indices[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        indices[j] = cur
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    for k in 0u64..n {
+        if k != 0u64 { out.push_str("; ") }
+        let idx = indices[k]
+        out.push_str(st.cookies.cookies[idx].name)
+        if !st.cookies.cookies[idx].value.is_empty() {
+            out.push_byte(61u8)
+            out.push_str(st.cookies.cookies[idx].value)
+        }
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn internet_get_cookie_ex(
+    mut st: WininetExtState,
+    url_va: u64,
+    out_va: u64,
+    size_va: u64,
+    flags: u32,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if size_va == 0u64 || reserved != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    if (flags & (0xFFFF_FFFFu32 ^ COOKIE_READ_FLAGS)) != 0u32 { return fail_err(ERROR_NOT_SUPPORTED) }
+    let value = match parse_cookie_site(url_va, wide) {
+        .Ok(site) => match get_cookies_str(mut st, site, flags) {
+            .Ok(s) => move s
+            .Err(code) => {
+                if !wide { let _ = guest_wr_u32(size_va, 0u32) }
+                return fail_err(code)
+            }
+        }
+        .Err(_) => {
+            if !wide { let _ = guest_wr_u32(size_va, 0u32) }
+            return fail_err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let units = text_unit_len(value, wide) + 1u64
+    let cap = (guest_rd_u32(size_va) ?? 0u32).to_u64()
+    if out_va == 0u64 || cap < units {
+        let mult = if wide { 2u64 } else { 1u64 }
+        let _ = guest_wr_u32(size_va, (units * mult).to_u32())
+        return if out_va == 0u64 { WIN32_TRUE } else { fail_err(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    write_guest_text_z(out_va, units, value, wide)
+    let _ = guest_wr_u32(size_va, units.to_u32())
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Netscape cookies.txt import/export (#108..#111, cookies_file.rs)
+// ---------------------------------------------------------------------------
+
+priv fn parse_bool_field(text: str) -> Option<bool> {
+    if str_eq_ignore_ascii_case(text, "TRUE") { .Some(true) }
+    else if str_eq_ignore_ascii_case(text, "FALSE") { .Some(false) }
+    else { .None }
+}
+
+priv fn parse_netscape_line(line: str, now: u64) -> Result<Option<(Cookie, bool)>, u32> needs { WininetExtHost } {
+    let trimmed = str_trim_end_crlf(line)
+    let check = str_trim_start_sp_tab(trimmed)
+    if check.is_empty() || check.starts_with("#") { return .Ok(.None) }
+    let parts = trimmed.split("\t")
+    if parts.len() != 7u64 { return .Err(ERROR_INVALID_DATA) }
+    let .Some(tail_match) = parse_bool_field(parts[1]) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(secure) = parse_bool_field(parts[3]) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(exp_secs) = parse_ascii_u64(parts[4]) else { return .Err(ERROR_INVALID_DATA) }
+    if parts[2].is_empty() || !parts[2].starts_with("/") || parts[5].is_empty() {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let dom_in = if parts[0].starts_with(".") { str_slice_owned(parts[0], 1u64, parts[0].len()) } else { parts[0].clone() }
+    let domain = match canonical_host(dom_in) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let is_ip = is_ip_literal(domain)
+    if !str_contains_byte(domain, 46u8) && !is_ip { return .Err(ERROR_INVALID_NAME) }
+    let expires: Option<u64> = if exp_secs == 0u64 {
+        .None
+    } else {
+        let .Some(t) = checked_mul64(exp_secs, TICKS_PER_SEC) else { return .Err(ERROR_INVALID_DATA) }
+        let .Some(ft) = checked_add64(t, UNIX_EPOCH_FILETIME) else { return .Err(ERROR_INVALID_DATA) }
+        .Some(ft)
+    }
+    let expired = match expires {
+        .Some(ft) => ft <= now
+        .None => false
+    }
+    let cookie = Cookie {
+        domain: move domain
+        host_only: is_ip || !tail_match
+        path: str_to_ascii_lower(parts[2])
+        name: parts[5].clone()
+        value: parts[6].clone()
+        secure
+        http_only: false
+        third_party: false
+        restricted: false
+        policy: .None
+        expires
+    }
+    .Ok(.Some((move cookie, expired)))
+}
+
+priv fn read_whole_vfs_file(path: str, limit: u64) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let h = match WininetExtHost.vfs_open_file(path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL) {
+        .Ok(hv) => hv
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let out: Vec<u8> = Vec.new()
+    loop {
+        match WininetExtHost.vfs_read_file(h, 4096u32) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                if sat_add64(out.len(), chunk.len()) > limit {
+                    WininetExtHost.vfs_close_file(h)
+                    return .Err(ERROR_NOT_ENOUGH_MEMORY)
+                }
+                vec_append_bytes(mut out, chunk.view_of())
+            }
+            .Err(e) => {
+                WininetExtHost.vfs_close_file(h)
+                return .Err(e)
+            }
+            .Unavailable => {
+                WininetExtHost.vfs_close_file(h)
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+        }
+    }
+    WininetExtHost.vfs_close_file(h)
+    .Ok(move out)
+}
+
+priv fn write_whole_vfs_file(path: str, append: bool, payload: [u8]) -> Result<(), u32> needs { WininetExtHost } {
+    let disp = if append { OPEN_ALWAYS } else { CREATE_ALWAYS }
+    let h = match WininetExtHost.vfs_open_file(path, GENERIC_WRITE, FILE_SHARE_READ, disp, FILE_ATTRIBUTE_NORMAL) {
+        .Ok(hv) => hv
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if append {
+        match WininetExtHost.vfs_seek_file(h, 0i64, FILE_END) {
+            .Ok(_) => {}
+            .Err(e) => {
+                WininetExtHost.vfs_close_file(h)
+                return .Err(e)
+            }
+            .Unavailable => {
+                WininetExtHost.vfs_close_file(h)
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+        }
+    }
+    let off = 0u64
+    while off < payload.len() {
+        let take = std.num.min(payload.len() - off, 65536u64)
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        vec_append_sub(mut chunk, payload, off, take)
+        match WininetExtHost.vfs_write_file(h, chunk.view_of()) {
+            .Ok(w) => {
+                if w == 0u32 {
+                    WininetExtHost.vfs_close_file(h)
+                    return .Err(ERROR_WRITE_FAULT)
+                }
+                off += w.to_u64()
+            }
+            .Err(e) => {
+                WininetExtHost.vfs_close_file(h)
+                return .Err(e)
+            }
+            .Unavailable => {
+                WininetExtHost.vfs_close_file(h)
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+        }
+    }
+    WininetExtHost.vfs_close_file(h)
+    .Ok(())
+}
+
+priv fn import_cookie_file(
+    mut st: WininetExtState,
+    filename_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let path = match guest_text(filename_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    if path.is_empty() { return fail_err(ERROR_INVALID_PARAMETER) }
+    let bytes = match read_whole_vfs_file(path, MAX_COOKIE_STORE_BYTES) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    let .Ok(text) = (try std.text.from_utf8(bytes)) else { return fail_err(ERROR_INVALID_DATA) }
+    let now = WininetExtHost.now_filetime()
+    let parsed: Vec<(Cookie, bool)> = Vec.new()
+    for line in text.split("\n") {
+        match parse_netscape_line(line, now) {
+            .Ok(.Some(item)) => parsed.push(move item)
+            .Ok(.None) => {}
+            .Err(code) => return fail_err(code)
+        }
+    }
+    let changed = false
+    retain_live_cookies(mut st.cookies, now)
+    for (cookie, _) in move parsed {
+        match upsert_cookie(mut st.cookies, move cookie, 0u32, now, false, true, true) {
+            .Ok(c) => if c { changed = true }
+            .Err(code) => return fail_err(code)
+        }
+    }
+    if changed { cache_note_cookie_changed(mut st) }
+    WIN32_TRUE
+}
+
+priv fn export_cookie_file(
+    mut st: WininetExtState,
+    filename_va: u64,
+    append: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let path = match guest_text(filename_va, wide) {
+        .Ok(v) => v
+        .Err(e) => return fail_err(e)
+    }
+    if path.is_empty() { return fail_err(ERROR_INVALID_PARAMETER) }
+    let now = WininetExtHost.now_filetime()
+    retain_live_cookies(mut st.cookies, now)
+    let out = std.bytes.Bytes.new()
+    if append == WIN32_FALSE {
+        out.push_str("# Netscape HTTP Cookie File\r\n# Exported by WinINet\r\n\r\n")
+    }
+    for c in st.cookies.cookies {
+        if c.http_only { continue }
+        let .Some(exp) = c.expires else { continue }
+        if exp <= now { continue }
+        let .Some(delta) = checked_sub64(exp, UNIX_EPOCH_FILETIME) else { continue }
+        let secs = delta / TICKS_PER_SEC
+        if c.host_only {
+            out.push_str(c.domain)
+            out.push_str("\tFALSE\t")
+        } else {
+            out.push_byte(46u8)
+            out.push_str(c.domain)
+            out.push_str("\tTRUE\t")
+        }
+        out.push_str(c.path)
+        out.push_str(if c.secure { "\tTRUE\t" } else { "\tFALSE\t" })
+        out.push_u64(secs)
+        out.push_byte(9u8)
+        out.push_str(c.name)
+        out.push_byte(9u8)
+        out.push_str(c.value)
+        out.push_str("\r\n")
+    }
+    match write_whole_vfs_file(path, append != WIN32_FALSE, out.view_of()) {
+        .Ok(()) => WIN32_TRUE
+        .Err(code) => fail_err(code)
+    }
+}

@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet.rs,
+// crates/win32-rt/src/misc/wininet/{autodial638,callbacks,connect,proxy,zones}.rs,
+// and crates/win32-rt/src/misc/winhttp/dates.rs (adapted from Wine 12.0-rc2
+// dlls/wininet/{internet,http}.c, dlls/winhttp/session.c, and
+// include/{wininet,winineti,raserror}.h).
+// Copyright 1999 Corel Corporation, 2002 CodeWeavers Inc., 2002 Jaco Greeff,
+// 2002 TransGaming Technologies Inc., 2004 Mike McCormack for CodeWeavers,
+// 2005 Aric Stewart, 2006 Robert Shearman, 2008 Hans Leidekker for CodeWeavers,
+// 2011 Jacek Caban for CodeWeavers, and the Wine project authors.
+
+/// Core WinINet helpers & exports: URL canonicalization/combine, connected state,
+/// extended options/reads/file pointer, status callbacks, autodial/dial-up/WPAD,
+/// proxy bypass list, zone-crossing confirmation, and HTTP/WinINet date math.
+namespace win32_wininet_ext
+
+priv const ICU_NO_ENCODE: u32 = 0x2000_0000u32
+priv const ICU_DECODE: u32 = 0x1000_0000u32
+priv const ICU_NO_META: u32 = 0x0800_0000u32
+priv const ICU_ENCODE_SPACES_ONLY: u32 = 0x0400_0000u32
+priv const ICU_BROWSER_MODE: u32 = 0x0200_0000u32
+priv const ICU_ENCODE_PERCENT: u32 = 0x0000_1000u32
+priv const URL_WININET_COMPATIBILITY: u32 = 0x8000_0000u32
+
+priv const IRF_ASYNC: u32 = 1u32
+priv const IRF_SYNC: u32 = 4u32
+priv const IRF_NO_WAIT: u32 = 8u32
+priv const INTERNET_MAX_HOST_NAME_LENGTH: u32 = 256u32
+priv const INTERNET_OPTION_END_BROWSER_SESSION: u32 = 42u32
+
+// ---------------------------------------------------------------------------
+// URL canonicalization / combine (wininet.rs)
+// ---------------------------------------------------------------------------
+
+priv fn canonical_flags(flags: u32) -> u32 {
+    let translated = flags
+        & (ICU_BROWSER_MODE | ICU_DECODE | ICU_ENCODE_PERCENT | ICU_ENCODE_SPACES_ONLY | ICU_NO_ENCODE | ICU_NO_META)
+    URL_WININET_COMPATIBILITY | (translated ^ ICU_NO_ENCODE)
+}
+
+priv fn map_url_hr(hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hr == S_OK { WIN32_TRUE }
+    else if hr == E_POINTER { fail_err(ERROR_INSUFFICIENT_BUFFER) }
+    else if hr == E_INVALIDARG { fail_err(ERROR_INVALID_PARAMETER) }
+    else { fail_err(ERROR_INTERNET_INVALID_URL) }
+}
+
+priv fn internet_canonicalize_url(
+    url: u64,
+    out: u64,
+    len: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match WininetExtHost.url_canonicalize(url, out, len, canonical_flags(flags), wide) {
+        .Handled(hr) => map_url_hr(hr)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn internet_combine_url(
+    base: u64,
+    relative: u64,
+    out: u64,
+    len: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match WininetExtHost.url_combine(base, relative, out, len, flags ^ ICU_NO_ENCODE, wide) {
+        .Handled(hr) => map_url_hr(hr)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connected state, SetOptionEx, ReadFileEx, SetFilePointer (wininet.rs)
+// ---------------------------------------------------------------------------
+
+priv fn internet_get_connected_state_ex(
+    status: u64,
+    name: u64,
+    len: u32,
+    reserved: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let (connected, flags) = match WininetExtHost.get_connected_state() {
+        .Connected(f) => (true, f)
+        .Disconnected(f) => (false, f)
+        .Unavailable => return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    if status != 0u64 {
+        let _ = guest_wr_u32(status, flags)
+    }
+    if name != 0u64 && len != 0u32 {
+        let text = if connected { "LAN Connection" } else { "" }
+        write_guest_text_z(name, len.to_u64(), text, wide)
+    }
+    bool_to_win32(connected)
+}
+
+priv fn internet_set_option_ex(
+    mut st: WininetExtState,
+    handle: u64,
+    option: u32,
+    buf: u64,
+    len: u32,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    if flags != 0u32 { return fail_err(ERROR_NOT_SUPPORTED) }
+    if handle == 0u64 && option == INTERNET_OPTION_END_BROWSER_SESSION {
+        end_browser_session(mut st)
+        return WIN32_TRUE
+    }
+    match WininetExtHost.set_internet_option(handle, option, buf, len, wide) {
+        .Ok => WIN32_TRUE
+        .Err(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn internet_read_file_ex(
+    mut st: WininetExtState,
+    request: u64,
+    buffers: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let allowed = IRF_ASYNC | IRF_SYNC | IRF_NO_WAIT
+    if buffers == 0u64
+        || (guest_rd_u32(buffers) ?? 0u32) != 56u32
+        || (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32
+        || (flags & (IRF_ASYNC | IRF_SYNC)) == (IRF_ASYNC | IRF_SYNC)
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let buf_ptr = guest_rd_u64(buffers + 32u64) ?? 0u64
+    let len_ptr = buffers + 40u64
+    let want = guest_rd_u32(len_ptr) ?? 0u32
+    if service_read(mut st, request, buf_ptr, want, len_ptr) is .Some(res) {
+        return res
+    }
+    match WininetExtHost.read_internet_file(request, buf_ptr, want, len_ptr) {
+        .Ok => WIN32_TRUE
+        .Err(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn internet_set_file_pointer(
+    request: u64,
+    distance: i32,
+    high: u64,
+    method: u32,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if context != 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return std.u32.MAX
+    }
+    let has_high = high != 0u64
+    let dist_hi = if has_high { (guest_rd_u32(high) ?? 0u32).cast_signed() } else { 0i32 }
+    match WininetExtHost.seek_internet_response(request, distance, has_high, dist_hi, method) {
+        .Ok(pos) => {
+            if has_high {
+                let _ = guest_wr_u32(high, ((pos >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+            }
+            set_last_error(ERROR_SUCCESS)
+            (pos & 0xFFFF_FFFFu64).to_u32()
+        }
+        .Err(code) => {
+            set_last_error(code)
+            std.u32.MAX
+        }
+        .Unavailable => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            std.u32.MAX
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Callbacks & Autodial WPP callback (callbacks.rs, autodial638.rs)
+// ---------------------------------------------------------------------------
+
+priv fn internet_set_status_callback(
+    mut st: WininetExtState,
+    handle: u64,
+    callback: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if handle == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INTERNET_INVALID_STATUS_CALLBACK
+    }
+    if service_set_callback(mut st, handle, callback, wide) is .Some(prev) {
+        return prev
+    }
+    match WininetExtHost.set_wininet_callback(handle, callback, wide) {
+        .Ok(prev) => prev
+        .Err(code) => {
+            set_last_error(code)
+            INTERNET_INVALID_STATUS_CALLBACK
+        }
+        .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            INTERNET_INVALID_STATUS_CALLBACK
+        }
+    }
+}
+
+priv fn internet_autodial_callback(
+    opcode: u32,
+    param: u64,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    WininetExtHost.wpp_autodial_callback(opcode, param)
+    set_last_error(saved)
+}
+
+// ---------------------------------------------------------------------------
+// Reachability, dial-up, RAS/profile ordinals, WPAD, local time (connect.rs)
+// ---------------------------------------------------------------------------
+
+priv fn host_attempt_connect_ok() -> bool needs { WininetExtHost } {
+    match WininetExtHost.attempt_connect() {
+        .Handled(0u32) => true
+        .Handled(_) => false
+        .Unavailable => match WininetExtHost.get_connected_state() {
+            .Connected(_) => true
+            _ => false
+        }
+    }
+}
+
+priv fn internet_autodial(flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 0x0Fu32)) != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    if (flags & 8u32) == 0u32 && host_attempt_connect_ok() { return WIN32_TRUE }
+    fail_err(ERROR_NO_CONNECTION)
+}
+
+priv fn internet_autodial_hangup(reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    WIN32_TRUE
+}
+
+priv fn internet_dial(
+    name: u64,
+    flags: u32,
+    connection: u64,
+    reserved: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if connection == 0u64
+        || reserved != 0u32
+        || (flags & (0xFFFF_FFFFu32 ^ 0xE003u32)) != 0u32
+        || ((flags & 0x2000u32) != 0u32 && (flags & 0x8002u32) != 0u32)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if name != 0u64 {
+        if guest_text(name, wide).is_err() { return ERROR_INVALID_PARAMETER }
+    }
+    ERROR_NO_CONNECTION
+}
+
+priv fn internet_hang_up(connection: u64, reserved: u32) -> u32 {
+    if connection == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    ERROR_NO_CONNECTION
+}
+
+priv fn internet_go_online(
+    url: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || url == 0u64 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(u) = guest_text(url, wide) else { return fail_err(ERROR_INVALID_PARAMETER) }
+    let .Ok(parts) = parse_http_url_parts(u) else { return fail_err(ERROR_INTERNET_INVALID_URL) }
+    let host = str_slice_owned(u, parts.host_start, parts.host_end)
+    if !WininetExtHost.is_offline() && (loopback_address(host).is_some() || host_attempt_connect_ok()) {
+        return WIN32_TRUE
+    }
+    fail_err(ERROR_NOT_CONNECTED)
+}
+
+priv fn internet_set_dial_state(
+    name: u64,
+    state: u32,
+    reserved: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state != 1u32 || reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    if name != 0u64 {
+        if guest_text(name, wide).is_err() { return fail_err(ERROR_INVALID_PARAMETER) }
+    }
+    fail_err(ERROR_NOT_SUPPORTED)
+}
+
+/// Ordinal `#101` (`-noname`): `DoConnectoidsExist`. Preserves `LastError`.
+priv fn do_connectoids_exist() -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let has = match WininetExtHost.ras_has_connectoids() {
+        .Handled(v) => v
+        .Unavailable => false
+    }
+    set_last_error(saved)
+    bool_to_win32(has)
+}
+
+/// Ordinal `#112` (`-noname`): `IsProfilesEnabled`. Preserves `LastError`.
+priv fn profiles_enabled() -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let enabled = match WininetExtHost.userenv_profiles_enabled() {
+        .Handled(v) => v
+        .Unavailable => false
+    }
+    set_last_error(saved)
+    bool_to_win32(enabled)
+}
+
+priv fn internet_initialize_auto_proxy_dll(
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    match WininetExtHost.refresh_wininet_settings() {
+        .Ok => WIN32_TRUE
+        .Err(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn detect_auto_proxy_url(
+    out: u64,
+    capacity: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if out == 0u64 || capacity == 0u32 || flags == 0u32 || (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    match WininetExtHost.discover_proxy(flags) {
+        .Ok(url) => {
+            if capacity.to_u64() <= url.len() { return fail_err(ERROR_INSUFFICIENT_BUFFER) }
+            write_guest_text_z(out, capacity.to_u64(), url, false)
+            WIN32_TRUE
+        }
+        .Err(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_WINHTTP_AUTODETECTION_FAILED)
+    }
+}
+
+priv fn resume_suspended_download(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match WininetExtHost.request_status(handle) {
+        .Request(_) => fail_err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+        .NonRequest => fail_err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+        .Err(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn internet_debug_get_local_time(
+    local: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if local == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let .Some(now) = WininetExtHost.get_local_time() else {
+        return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    guest_wr_systemtime(local, now)
+    if reserved != 0u64 { let _ = guest_wr_u32(reserved, 0u32) }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Proxy bypass list (proxy.rs)
+// ---------------------------------------------------------------------------
+
+priv fn matches_host_pattern(host: str, pattern: str) -> bool {
+    let h = 0u64
+    let p = 0u64
+    let has_star = false
+    let star_p = 0u64
+    let star_h = 0u64
+    while h < host.len() {
+        if p < pattern.len() && pattern.byte(p) == 42u8 {
+            p += 1u64
+            has_star = true
+            star_p = p
+            star_h = h
+        } else if p < pattern.len() && ascii_lower_byte(pattern.byte(p)) == ascii_lower_byte(host.byte(h)) {
+            h += 1u64
+            p += 1u64
+        } else if has_star {
+            h = star_h + 1u64
+            p = star_p
+            star_h = h
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() {
+        if pattern.byte(p) != 42u8 { return false }
+        p += 1u64
+    }
+    true
+}
+
+priv fn host_in_bypass_rules(host: str, rules: str) -> bool {
+    let implicit = str_eq_ignore_ascii_case(host, "localhost")
+        || str_eq_ignore_ascii_case(host, "loopback")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+    let i = 0u64
+    let n = rules.len()
+    while i < n {
+        while i < n && (rules.byte(i) == 59u8 || is_ascii_ws(rules.byte(i))) { i += 1u64 }
+        let start = i
+        while i < n && rules.byte(i) != 59u8 && !is_ascii_ws(rules.byte(i)) { i += 1u64 }
+        if i > start {
+            let rule = str_slice_owned(rules, start, i)
+            if str_eq_ignore_ascii_case(rule, "<-loopback>") {
+                implicit = false
+            } else if str_eq_ignore_ascii_case(rule, "<local>") {
+                if !str_contains_byte(host, 46u8) { return true }
+            } else if matches_host_pattern(host, rule) {
+                return true
+            }
+        }
+    }
+    implicit
+}
+
+priv fn is_host_in_proxy_bypass_list(
+    scheme: i32,
+    host_va: u64,
+    length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if host_va == 0u64 || length == 0u32 || length > INTERNET_MAX_HOST_NAME_LENGTH {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    if !(scheme >= 0i32 && scheme <= 4i32) && scheme != 8i32 {
+        return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(raw) = guest_read_vec(host_va, length.to_u64()) else {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let end = raw.len()
+    if end > 0u64 && raw[end - 1u64] == 0u8 { end -= 1u64 }
+    if end == 0u64 { return fail_err(ERROR_INVALID_NAME) }
+    for i in 0u64..end {
+        let b = raw[i]
+        if is_ascii_ctrl(b) || is_ascii_ws(b)
+            || b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8
+            || b == 64u8 || b == 42u8 || b == 59u8
+        {
+            return fail_err(ERROR_INVALID_NAME)
+        }
+    }
+    for i in 0u64..end {
+        if raw[i] >= 0x80u8 { return fail_err(ERROR_NOT_SUPPORTED) }
+    }
+    let host_bytes = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end { host_bytes.push_byte(raw[i]) }
+    let .Ok(host) = (try host_bytes.to_str()) else { return fail_err(ERROR_INVALID_NAME) }
+    let previous = get_last_error()
+    let rules = match WininetExtHost.get_proxy_bypass() {
+        .Some(s) => s
+        .None => ""
+        .Err(code) => return fail_err(code)
+        .Unavailable => return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    set_last_error(previous)
+    bool_to_win32(host_in_bypass_rules(host, rules))
+}
+
+// ---------------------------------------------------------------------------
+// Zone crossing (zones.rs)
+// ---------------------------------------------------------------------------
+
+priv fn valid_port_str(port: str) -> bool {
+    let .Some(p) = parse_ascii_u16(port) else { return false }
+    p != 0u16
+}
+
+priv fn valid_zone_authority(authority: str) -> bool needs { WininetExtHost } {
+    if authority.is_empty() || str_contains_byte(authority, 64u8) || str_contains_byte(authority, 37u8) {
+        return false
+    }
+    if authority.starts_with("[") {
+        let inner = str_slice_owned(authority, 1u64, authority.len())
+        let .Some((addr, tail)) = str_split_once_byte(inner, 93u8) else { return false }
+        if parse_ipv6_groups(addr).is_none() { return false }
+        if tail.is_empty() { return true }
+        if str_strip_prefix(tail, ":") is .Some(ps) { return valid_port_str(ps) }
+        return false
+    }
+    let host = if str_split_once_byte(authority, 58u8) is .Some((h, p)) {
+        if !valid_port_str(p) { return false }
+        h
+    } else {
+        authority.clone()
+    }
+    if str_contains_byte(host, 91u8) || str_contains_byte(host, 93u8) { return false }
+    let .Ok(canon) = canonical_host(host) else { return false }
+    let all_num_dot = for i in 0u64..canon.len() {
+        let b = canon.byte(i)
+        if !is_ascii_digit(b) && b != 46u8 { break false }
+    } else {
+        true
+    }
+    !all_num_dot || parse_ipv4(canon).is_some()
+}
+
+priv fn zone_is_https(url: str) -> Result<bool, u32> needs { WininetExtHost } {
+    let .Some((scheme, rest)) = str_split_once(url, "://") else {
+        return .Err(ERROR_INTERNET_INVALID_URL)
+    }
+    let secure = str_eq_ignore_ascii_case(scheme, "https")
+    if !secure && !str_eq_ignore_ascii_case(scheme, "http") {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = str_slice_owned(rest, 0u64, auth_end)
+    if !valid_zone_authority(authority) || str_contains_byte(rest, 92u8) || str_has_ctrl(rest) || str_has_ws(rest) {
+        return .Err(ERROR_INTERNET_INVALID_URL)
+    }
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 37u8 {
+            if i + 2u64 >= rest.len() || !is_ascii_hex(rest.byte(i + 1u64)) || !is_ascii_hex(rest.byte(i + 2u64)) {
+                return .Err(ERROR_INTERNET_INVALID_URL)
+            }
+        }
+    }
+    .Ok(secure)
+}
+
+priv fn internet_confirm_zone_crossing(
+    previous: u64,
+    next: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let r1: Result<bool, u32> = match guest_text(previous, wide) {
+        .Ok(s) => zone_is_https(s)
+        .Err(e) => .Err(e)
+    }
+    let r2: Result<bool, u32> = match guest_text(next, wide) {
+        .Ok(s) => zone_is_https(s)
+        .Err(e) => .Err(e)
+    }
+    match (r1, r2) {
+        (.Ok(a), .Ok(b)) => if a == b { ERROR_SUCCESS } else { ERROR_CANCELLED }
+        (.Err(e), _) if e == ERROR_NOT_ENOUGH_MEMORY => ERROR_NOT_ENOUGH_MEMORY
+        (_, .Err(e)) if e == ERROR_NOT_ENOUGH_MEMORY => ERROR_NOT_ENOUGH_MEMORY
+        _ => ERROR_CANCELLED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP / WinINet date formatting & parsing (winhttp/dates.rs)
+// ---------------------------------------------------------------------------
+
+priv const DATE_DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const DATE_MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+priv fn internet_time_from_system_time(
+    time_va: u64,
+    format: u32,
+    dst: u64,
+    bytes: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if time_va == 0u64 || dst == 0u64 || format != 0u32 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let capacity = bytes.to_u64() / (if wide { 2u64 } else { 1u64 })
+    if capacity < 30u64 { return fail_err(ERROR_INSUFFICIENT_BUFFER) }
+    let .Some(st) = guest_rd_systemtime(time_va) else { return fail_err(ERROR_INVALID_PARAMETER) }
+    if st.day_of_week > 6u16 || st.month < 1u16 || st.month > 12u16 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str(DATE_DAYS[st.day_of_week.to_u64()])
+    out.push_str(", ")
+    push_dec_pad2(mut out, st.day)
+    out.push_byte(32u8)
+    out.push_str(DATE_MONTHS[(st.month - 1u16).to_u64()])
+    out.push_byte(32u8)
+    push_dec_space4(mut out, st.year)
+    out.push_byte(32u8)
+    push_dec_pad2(mut out, st.hour)
+    out.push_byte(58u8)
+    push_dec_pad2(mut out, st.minute)
+    out.push_byte(58u8)
+    push_dec_pad2(mut out, st.second)
+    out.push_str(" GMT")
+    let .Ok(text) = (try out.to_str()) else { return fail_err(ERROR_INVALID_PARAMETER) }
+    if text.len() >= capacity { return fail_err(ERROR_INSUFFICIENT_BUFFER) }
+    write_guest_text_z(dst, capacity, text, wide)
+    WIN32_TRUE
+}
+
+priv struct DateCursor {
+    src: str
+    pos: u64
+}
+
+priv fn DateCursor.advance_alnum(mut c: DateCursor) -> Option<u8> {
+    while c.pos < c.src.len() && !is_ascii_alnum(c.src.byte(c.pos)) { c.pos += 1u64 }
+    if c.pos < c.src.len() { .Some(c.src.byte(c.pos)) } else { .None }
+}
+
+priv fn DateCursor.advance_digit(mut c: DateCursor) -> Option<u8> {
+    while c.pos < c.src.len() && !is_ascii_digit(c.src.byte(c.pos)) { c.pos += 1u64 }
+    if c.pos < c.src.len() { .Some(c.src.byte(c.pos)) } else { .None }
+}
+
+priv fn DateCursor.number(mut c: DateCursor) -> Option<u16> {
+    if c.advance_digit().is_none() { return .None }
+    let val = 0u32
+    while c.pos < c.src.len() && is_ascii_digit(c.src.byte(c.pos)) {
+        let d = (c.src.byte(c.pos) - 48u8).to_u32()
+        if val > 214_748_364u32 {
+            val = 2_147_483_647u32
+        } else {
+            val = val * 10u32 + d
+            if val > 2_147_483_647u32 { val = 2_147_483_647u32 }
+        }
+        c.pos += 1u64
+    }
+    .Some((val & 0xFFFFu32).to_u16())
+}
+
+priv fn DateCursor.day_label(mut c: DateCursor) -> Option<u16> {
+    if c.pos + 3u64 > c.src.len() { return .None }
+    let pfx = str_slice_owned(c.src, c.pos, c.pos + 3u64)
+    for i in 0u64..7u64 {
+        if str_eq_ignore_ascii_case(DATE_DAYS[i], pfx) {
+            c.pos += 3u64
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn DateCursor.month_label(mut c: DateCursor) -> Option<u16> {
+    if c.pos + 3u64 > c.src.len() { return .None }
+    let pfx = str_slice_owned(c.src, c.pos, c.pos + 3u64)
+    for i in 0u64..12u64 {
+        if str_eq_ignore_ascii_case(DATE_MONTHS[i], pfx) {
+            c.pos += 3u64
+            return .Some((i + 1u64).to_u16())
+        }
+    }
+    .None
+}
+
+priv fn DateCursor.parse_hms(mut c: DateCursor, mut st: SystemTime) -> bool {
+    let .Some(h) = c.number() else { return false }
+    let .Some(m) = c.number() else { return false }
+    let .Some(s) = c.number() else { return false }
+    st.hour = h
+    st.minute = m
+    st.second = s
+    st.milliseconds = 0u16
+    true
+}
+
+priv fn parse_wininet_date_into(text: str, mut st: SystemTime) -> bool {
+    let c = DateCursor { src: text.clone(), pos: 0u64 }
+    let .Some(first) = c.advance_alnum() else { return false }
+    st.day_of_week = 7u16
+    let dow = if is_ascii_digit(first) { c.number() } else { c.day_label() }
+    let .Some(d0) = dow else { return false }
+    st.day_of_week = d0
+    if st.day_of_week > 6u16 { return false }
+    let .Some(second) = c.advance_alnum() else { return false }
+    let day_first = is_ascii_digit(second)
+    if day_first {
+        let .Some(dv) = c.number() else { return false }
+        st.day = dv
+    }
+    st.month = 0u16
+    let .Some(third) = c.advance_alnum() else { return false }
+    let mv_opt = if is_ascii_digit(third) { c.number() } else { c.month_label() }
+    let .Some(mv) = mv_opt else { return false }
+    st.month = mv
+    if st.month == 0u16 { return false }
+    if !day_first {
+        let .Some(dv) = c.number() else { return false }
+        st.day = dv
+    }
+    if c.advance_digit().is_none() { return false }
+    let time_first = (c.pos + 1u64 < c.src.len() && c.src.byte(c.pos + 1u64) == 58u8)
+        || (c.pos + 2u64 < c.src.len() && c.src.byte(c.pos + 2u64) == 58u8)
+    if time_first {
+        if !c.parse_hms(mut st) { return false }
+    }
+    let .Some(yv) = c.number() else { return false }
+    st.year = if yv <= 79u16 { yv + 2000u16 } else if yv <= 99u16 { yv + 1900u16 } else { yv }
+    if !time_first {
+        if !c.parse_hms(mut st) { return false }
+    }
+    true
+}
+
+priv fn parse_wininet_date_strict(text: str) -> Option<SystemTime> {
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        while i < n && !is_ascii_digit(text.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && is_ascii_digit(text.byte(i)) { i += 1u64 }
+        if i > start {
+            if parse_ascii_u16(str_slice_owned(text, start, i)).is_none() { return .None }
+        }
+    }
+    let st = SystemTime {}
+    if parse_wininet_date_into(text, mut st) { .Some(st) } else { .None }
+}
+
+priv fn parse_wininet_date_permissive(text: str) -> SystemTime needs { WininetExtHost } {
+    let st = WininetExtHost.get_system_time() ?? SystemTime {}
+    let _ = parse_wininet_date_into(text, mut st)
+    st
+}
+
+priv fn internet_time_to_system_time(
+    src: u64,
+    time_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if src == 0u64 || time_va == 0u64 { return WIN32_FALSE }
+    let text = if wide {
+        (try win32_rt_base.read_wstr_u16_lossy(src, DEFAULT_MAX_STR_LEN)).ok() ?? ""
+    } else {
+        (try win32_rt_base.read_cstr_u8_lossy(src, DEFAULT_MAX_STR_LEN)).ok() ?? ""
+    }
+    let st = parse_wininet_date_permissive(text)
+    guest_wr_systemtime(time_va, st)
+    WIN32_TRUE
+}

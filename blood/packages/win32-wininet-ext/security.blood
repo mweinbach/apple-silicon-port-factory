@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/security.rs (adapted from
+// Wine 12.0-rc2 dlls/wininet/{dialogs,internet}.c and include/{wininet,schannel}.h).
+// Copyright 1999 Corel Corporation, 2002 CodeWeavers Inc., Jaco Greeff and
+// TransGaming Technologies Inc., 2003-2004 Mike McCormack for CodeWeavers,
+// and the Wine project authors.
+
+/// WinINet security metadata, certificate viewing/parsing delegation,
+/// noninteractive error dialog filtering, Fortezza queries, `CreateMD5SSOHash`
+/// (honest `ERROR_NOT_SUPPORTED` — no Passport provider, zero crypto deps),
+/// and algorithm/protocol string formatters.
+namespace win32_wininet_ext
+
+priv fn internet_error_dlg(
+    parent: u64,
+    handle: u64,
+    error: u32,
+    flags: u32,
+) -> u32 needs { WininetExtHost } {
+    let no_ui = (flags & 8u32) != 0u32
+    let filter = (flags & 1u32) != 0u32
+    if parent == 0u64 && !no_ui { return ERROR_INVALID_HANDLE }
+    let has_status = false
+    let status = 0u32
+    if handle != 0u64 {
+        match WininetExtHost.request_status(handle) {
+            .Request(s) => {
+                has_status = true
+                status = s
+            }
+            .NonRequest => return ERROR_SUCCESS
+            .Err(code) => return code
+            .Unavailable => return ERROR_INVALID_HANDLE
+        }
+    }
+    if error == 0u32 && !filter { return ERROR_SUCCESS }
+    if error == 0u32 || error == 12014u32 {
+        if !has_status { return ERROR_INVALID_PARAMETER }
+        if status == 401u32 || status == 407u32 { return ERROR_CANCELLED }
+        return ERROR_SUCCESS
+    }
+    if (error == 12044u32 || error == 12053u32) && !has_status {
+        return ERROR_INVALID_PARAMETER
+    }
+    match error {
+        12037u32 | 12038u32 | 12041u32 | 12044u32 | 12045u32 | 12052u32 | 12053u32
+        | 12055u32 | 12057u32 | 12062u32 | 12166u32 | 12167u32 | 12168u32 | 12170u32 => ERROR_CANCELLED
+        12161u32 => if no_ui { ERROR_HTTP_COOKIE_DECLINED } else { ERROR_CANCELLED }
+        12040u32 | 12042u32 => if no_ui { ERROR_SUCCESS } else { ERROR_CANCELLED }
+        12039u32 | 12043u32 => ERROR_SUCCESS
+        _ => if filter { ERROR_SUCCESS } else { ERROR_CANCELLED }
+    }
+}
+
+priv fn internet_get_security_info_by_url(
+    url_va: u64,
+    out_va: u64,
+    flags_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if url_va == 0u64 || (out_va == 0u64 && flags_va == 0u64) {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(url) = guest_text(url_va, wide) else { return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND) }
+    let certs = match WininetExtHost.peer_certificates(url) {
+        .Ok(c) => move c
+        .NotFound | .Unavailable => return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND)
+    }
+    if out_va != 0u64 {
+        match WininetExtHost.crypt_build_peer_chain(certs.view_of()) {
+            .Ok(chain_va) => {
+                if chain_va == 0u64 { return fail_err(ERROR_INVALID_DATA) }
+                let _ = guest_wr_u64(out_va, chain_va)
+            }
+            .Err(code) => return fail_err(if code == 0u32 { ERROR_INVALID_DATA } else { code })
+            .Unavailable => return fail_err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    if flags_va != 0u64 { let _ = guest_wr_u32(flags_va, 0u32) }
+    WIN32_TRUE
+}
+
+priv fn format_filetime_utc(ft: u64) -> str {
+    let .Some(st) = filetime_to_systemtime(ft) else { return "(unknown)" }
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    push_dec_pad4(mut b, st.year)
+    b.push_byte(45u8)
+    push_dec_pad2(mut b, st.month)
+    b.push_byte(45u8)
+    push_dec_pad2(mut b, st.day)
+    b.push_byte(32u8)
+    push_dec_pad2(mut b, st.hour)
+    b.push_byte(58u8)
+    push_dec_pad2(mut b, st.minute)
+    b.push_byte(58u8)
+    push_dec_pad2(mut b, st.second)
+    b.push_str(" UTC")
+    (try b.to_str()).ok() ?? "(unknown)"
+}
+
+priv fn format_cert_summary(s: CertInfoSummary) -> str {
+    let eff = if s.has_dates { format_filetime_utc(s.not_before_ft) } else { "(unknown)" }
+    let exp = if s.has_dates { format_filetime_utc(s.not_after_ft) } else { "(unknown)" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("Subject:\r\n")
+    b.push_str(s.subject)
+    b.push_str("\r\nIssuer:\r\n")
+    b.push_str(s.issuer)
+    b.push_str("\r\nEffective Date:\t")
+    b.push_str(eff)
+    b.push_str("\r\nExpiration Date:\t")
+    b.push_str(exp)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn internet_get_cert_by_url_a(
+    url_va: u64,
+    out_va: u64,
+    capacity: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if url_va == 0u64
+        || out_va == 0u64
+        || capacity == 0u32
+        || !is_accessible(url_va, 1u64, false)
+        || !is_accessible(out_va, capacity.to_u64(), true)
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(url) = guest_text(url_va, false) else { return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND) }
+    let certs = match WininetExtHost.peer_certificates(url) {
+        .Ok(c) => move c
+        .NotFound | .Unavailable => return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND)
+    }
+    if certs.is_empty() { return fail_err(ERROR_INVALID_DATA) }
+    let summary = match WininetExtHost.crypt_parse_cert_summary(certs[0].view_of()) {
+        .Ok(s) => move s
+        .Err(code) => return fail_err(code)
+        .Unavailable => return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    let text = format_cert_summary(summary)
+    if capacity.to_u64() < text.len() + 1u64 { return fail_err(ERROR_INSUFFICIENT_BUFFER) }
+    write_guest_text_z(out_va, capacity.to_u64(), text, false)
+    WIN32_TRUE
+}
+
+priv fn show_x509_encoded_certificate(
+    parent: u64,
+    data_va: u64,
+    length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if data_va == 0u64 || length == 0u32 || !is_accessible(data_va, length.to_u64(), false) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(der) = guest_read_vec(data_va, length.to_u64()) else { return ERROR_INVALID_PARAMETER }
+    match WininetExtHost.crypt_view_x509_der(parent, der.view_of()) {
+        .Handled(code) => code
+        .Unavailable => ERROR_CANCELLED
+    }
+}
+
+priv fn show_security_info(
+    parent: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if info_va == 0u64 || (guest_rd_u32(info_va) ?? 0u32) < 16u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let leaf = guest_rd_u64(info_va + 8u64) ?? 0u64
+    if leaf == 0u64 { return ERROR_INVALID_PARAMETER }
+    match WininetExtHost.crypt_view_cert_context(parent, leaf) {
+        .Handled(code) => code
+        .Unavailable => ERROR_CANCELLED
+    }
+}
+
+priv fn internet_show_security_info_by_url(
+    url_va: u64,
+    parent: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if url_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let .Ok(url) = guest_text(url_va, wide) else { return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND) }
+    let certs = match WininetExtHost.peer_certificates(url) {
+        .Ok(c) => move c
+        .NotFound | .Unavailable => return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND)
+    }
+    if certs.is_empty() { return fail_err(ERROR_INVALID_DATA) }
+    let code = match WininetExtHost.crypt_view_x509_der(parent, certs[0].view_of()) {
+        .Handled(c) => c
+        .Unavailable => ERROR_CANCELLED
+    }
+    if code == ERROR_SUCCESS { WIN32_TRUE } else { fail_err(code) }
+}
+
+priv fn parse_x509_for_listbox(
+    data_va: u64,
+    length: u32,
+    display_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if count_va == 0u64 || data_va == 0u64 || length == 0u32 || !is_accessible(data_va, length.to_u64(), false) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(der) = guest_read_vec(data_va, length.to_u64()) else { return ERROR_INVALID_PARAMETER }
+    let name = match WininetExtHost.crypt_parse_cert_display_name(der.view_of()) {
+        .Ok(s) => move s
+        .Err(code) => return code
+        .Unavailable => return ERROR_NOT_SUPPORTED
+    }
+    if name.is_empty() { return ERROR_INVALID_DATA }
+    let required = (name.len() + 1u64).to_u32()
+    let capacity = guest_rd_u32(count_va) ?? 0u32
+    let _ = guest_wr_u32(count_va, required)
+    if display_va == 0u64 || capacity < required { return ERROR_INSUFFICIENT_BUFFER }
+    write_guest_text_z(display_va, required.to_u64(), name, false)
+    ERROR_SUCCESS
+}
+
+priv fn show_client_auth_certs(parent: u64) -> u32 needs { WininetExtHost } {
+    if parent != 0u64 && !WininetExtHost.is_window(parent) {
+        return ERROR_INVALID_WINDOW_HANDLE
+    }
+    match WininetExtHost.crypt_select_client_auth_cert(parent) {
+        .Handled(code) => code
+        .Unavailable => ERROR_CANCELLED
+    }
+}
+
+priv fn internet_query_fortezza_status(
+    status_va: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if status_va == 0u64 || reserved != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u32(status_va, 0u32)
+    WIN32_TRUE
+}
+
+priv fn internet_fortezza_command(
+    command: u32,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if command < 1u32 || command > 3u32 || reserved != 0u64 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    fail_err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn create_md5_sso_hash(
+    challenge: u64,
+    _realm: u64,
+    _target: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if challenge == 0u64 || output == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    fail_err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn write_security_label(
+    text: str,
+    data_va: u64,
+    length_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let count = text_unit_len(text, wide)
+    let capacity = (guest_rd_u32(length_va) ?? 0u32).to_u64()
+    let _ = guest_wr_u32(length_va, (count + 1u64).to_u32())
+    if data_va == 0u64 || capacity <= count { return fail_err(ERROR_INSUFFICIENT_BUFFER) }
+    write_guest_text_z(data_va, capacity, text, wide)
+    WIN32_TRUE
+}
+
+priv fn internet_alg_id_to_string(
+    alg: u32,
+    data_va: u64,
+    length_va: u64,
+    reserved: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if alg == 0u32 || reserved != 0u32 || length_va == 0u64 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let label = match WininetExtHost.crypt_find_oid_alg_name(alg) {
+        .Ok(s) => move s
+        .Err(_) | .Unavailable => return fail_err(ERROR_NOT_FOUND)
+    }
+    write_security_label(label, data_va, length_va, wide)
+}
+
+priv fn internet_security_protocol_to_string(
+    value: u32,
+    data_va: u64,
+    length_va: u64,
+    reserved: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if length_va == 0u64 || reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let label = match value {
+        0x0001u32 | 0x0002u32 | 0x0003u32 => "PCT 1.0"
+        0x0004u32 | 0x0008u32 | 0x000Cu32 => "SSL 2.0"
+        0x0010u32 | 0x0020u32 | 0x0030u32 => "SSL 3.0"
+        0x0040u32 | 0x0080u32 | 0x00C0u32 => "TLS 1.0"
+        0x0100u32 | 0x0200u32 | 0x0300u32 => "TLS 1.1"
+        0x0400u32 | 0x0800u32 | 0x0C00u32 => "TLS 1.2"
+        0x1000u32 | 0x2000u32 | 0x3000u32 => "TLS 1.3"
+        _ => return fail_err(ERROR_NOT_FOUND)
+    }
+    write_security_label(label, data_va, length_va, wide)
+}

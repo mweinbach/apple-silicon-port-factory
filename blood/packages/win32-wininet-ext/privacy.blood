@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/privacy.rs (ABI from Wine
+// 12.0-rc2 include/wininet.h, dlls/wininet/{internet.c,wininet.spec}, and
+// W3C P3P 1.0 sections 4.1-4.2).
+// Copyright 1993-2026 the Wine project authors.
+
+/// Process-local WinINet privacy preferences, W3C P3P 1.0 compact-policy
+/// token bitset (two `u64` words covering all `100` tokens), ordinal `#118`
+/// `FindP3PPolicySymbol`, `PrivacySetZonePreferenceW`, and
+/// `PrivacyGetZonePreferenceW`.
+namespace win32_wininet_ext
+
+priv const PRIVACY_TEMPLATE_NO_COOKIES: u32 = 0u32
+priv const PRIVACY_TEMPLATE_HIGH: u32 = 1u32
+priv const PRIVACY_TEMPLATE_MEDIUM_HIGH: u32 = 2u32
+priv const PRIVACY_TEMPLATE_MEDIUM: u32 = 3u32
+priv const PRIVACY_TEMPLATE_MEDIUM_LOW: u32 = 4u32
+priv const PRIVACY_TEMPLATE_LOW: u32 = 5u32
+priv const PRIVACY_TEMPLATE_CUSTOM: u32 = 100u32
+priv const PRIVACY_TEMPLATE_ADVANCED: u32 = 101u32
+priv const PRIVACY_TYPE_THIRD_PARTY: u32 = 1u32
+
+priv const P3P_BASIC: [str; 36] = [
+    "NOI", "ALL", "CAO", "IDC", "OTI", "NON", "DSP", "COR", "MON", "LAW", "NID", "CUR",
+    "OUR", "NOR", "STP", "LEG", "BUS", "IND", "PHY", "ONL", "UNI", "PUR", "FIN", "COM",
+    "NAV", "INT", "DEM", "CNT", "STA", "POL", "HEA", "PRE", "LOC", "GOV", "OTC", "TST",
+]
+
+priv const P3P_QUALIFIED: [str; 16] = [
+    "ADM", "DEV", "TAI", "PSA", "PSD", "IVA", "IVD", "CON",
+    "HIS", "TEL", "OTP", "DEL", "SAM", "UNR", "PUB", "OTR",
+]
+
+priv fn p3p_token_index(token: str) -> Option<u32> {
+    if token.len() < 3u64 || token.len() > 4u64 { return .None }
+    if token.len() == 3u64 {
+        for i in 0u64..36u64 {
+            if P3P_BASIC[i] == token { return .Some(i.to_u32()) }
+        }
+    }
+    let base = str_slice_owned(token, 0u64, 3u64)
+    let q_idx = 16u64
+    for i in 0u64..16u64 {
+        if P3P_QUALIFIED[i] == base {
+            q_idx = i
+            break
+        }
+    }
+    if q_idx == 16u64 { return .None }
+    let qual = if token.len() == 3u64 {
+        0u64
+    } else {
+        match token.byte(3u64) {
+            97u8 => 1u64 // 'a'
+            105u8 => 2u64 // 'i'
+            111u8 => 3u64 // 'o'
+            _ => return .None
+        }
+    }
+    .Some((36u64 + q_idx * 4u64 + qual).to_u32())
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CompactPolicy {
+    lo: u64 = 0u64
+    hi: u64 = 0u64
+}
+
+priv fn CompactPolicy.is_empty(c: CompactPolicy) -> bool { c.lo == 0u64 && c.hi == 0u64 }
+
+priv fn CompactPolicy.set_bit(mut c: CompactPolicy, idx: u32) {
+    if idx < 64u32 {
+        c.lo |= 1u64 << idx.to_u64()
+    } else if idx < 128u32 {
+        c.hi |= 1u64 << (idx - 64u32).to_u64()
+    }
+}
+
+priv fn compact_policy_parse(raw: str) -> Result<CompactPolicy, u32> {
+    if str_contains_byte(raw, 13u8) || str_contains_byte(raw, 10u8) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let text = str_trim_sp_tab(raw)
+    let field = if text.len() >= 4u64 && str_starts_with_ci(text, "P3P:") {
+        str_trim_start_sp_tab(str_slice_owned(text, 4u64, text.len()))
+    } else {
+        move text
+    }
+    let .Some(after_cp) = str_strip_prefix(field, "CP=\"") else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(value) = str_strip_suffix(after_cp, "\"") else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let bits = CompactPolicy {}
+    let parts = value.split(" ")
+    for tok in parts {
+        if tok.is_empty() { return .Err(ERROR_INVALID_DATA) }
+        for i in 0u64..tok.len() {
+            if !is_ascii_alnum(tok.byte(i)) { return .Err(ERROR_INVALID_DATA) }
+        }
+        if p3p_token_index(tok) is .Some(idx) {
+            bits.set_bit(idx)
+        }
+    }
+    if bits.is_empty() { return .Err(ERROR_INVALID_DATA) }
+    .Ok(bits)
+}
+
+/// Ordinal `#118` (`-noname`): `FindP3PPolicySymbol`. Returns `0..100` or `-1`.
+priv fn find_p3p_policy_symbol(symbol: u64) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if symbol == 0u64 { return -1i32 }
+    let buf: Vec<u8> = Vec.with_capacity(8u64)
+    let len = 0u64
+    while len < 8u64 {
+        let .Some(addr) = checked_add64(symbol, len) else { return -1i32 }
+        if !is_accessible(addr, 1u64, false) { return -1i32 }
+        let .Some(b) = guest_rd_u8(addr) else { return -1i32 }
+        if b == 0u8 { break }
+        buf.push(b)
+        len += 1u64
+    }
+    if len == 8u64 { return -1i32 }
+    let .Ok(text) = (try std.text.from_utf8(buf)) else { return -1i32 }
+    match p3p_token_index(text) {
+        .Some(idx) => idx.cast_signed()
+        .None => -1i32
+    }
+}
+
+priv fn privacy_action(text: str) -> Result<u32, u32> {
+    match text {
+        "a" => .Ok(COOKIE_STATE_ACCEPT)
+        "d" => .Ok(COOKIE_STATE_DOWNGRADE)
+        "l" => .Ok(COOKIE_STATE_LEASH)
+        "r" => .Ok(COOKIE_STATE_REJECT)
+        "p" => .Err(ERROR_NOT_SUPPORTED)
+        _ => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PrivacyClause {
+    required: CompactPolicy = CompactPolicy {}
+    excluded: CompactPolicy = CompactPolicy {}
+    action: u32 = 0u32
+}
+
+priv fn PrivacyClause.parse(expr: str, decision: str) -> Result<PrivacyClause, u32> {
+    let act = match privacy_action(decision) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cl = PrivacyClause { required: CompactPolicy {}, excluded: CompactPolicy {}, action: act }
+    if expr.is_empty() { return .Ok(cl) }
+    let terms = expr.split("&")
+    for term in terms {
+        if str_strip_prefix(term, "!") is .Some(tok) {
+            let .Some(idx) = p3p_token_index(tok) else { return .Err(ERROR_INVALID_DATA) }
+            cl.excluded.set_bit(idx)
+        } else {
+            let .Some(idx) = p3p_token_index(term) else { return .Err(ERROR_INVALID_DATA) }
+            cl.required.set_bit(idx)
+        }
+    }
+    .Ok(cl)
+}
+
+priv fn PrivacyClause.matches(cl: PrivacyClause, p: CompactPolicy) -> bool {
+    (p.lo & cl.required.lo) == cl.required.lo
+        && (p.hi & cl.required.hi) == cl.required.hi
+        && (p.lo & cl.excluded.lo) == 0u64
+        && (p.hi & cl.excluded.hi) == 0u64
+}
+
+priv struct CustomPrivacy {
+    clauses: Vec<PrivacyClause>
+    no_policy: Option<u32>
+    accept_session: bool
+}
+
+priv fn CustomPrivacy.clone_val(c: CustomPrivacy) -> CustomPrivacy {
+    let out: Vec<PrivacyClause> = Vec.with_capacity(c.clauses.len())
+    for cl in c.clauses { out.push(cl) }
+    CustomPrivacy { clauses: move out, no_policy: c.no_policy, accept_session: c.accept_session }
+}
+
+priv fn CustomPrivacy.parse(text: str) -> Result<CustomPrivacy, u32> {
+    if text.len() > 64u64 * 1024u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let words: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        while i < n && is_ascii_ws(text.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(text.byte(i)) { i += 1u64 }
+        if i > start { words.push(str_slice_owned(text, start, i)) }
+    }
+    if words.is_empty() || words[0] != "IE6-P3PSettings/V1:" {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let rules = CustomPrivacy { clauses: Vec.new(), no_policy: .None, accept_session: false }
+    for wi in 1u64..words.len() {
+        let word = words[wi]
+        if word == "session=a" && !rules.accept_session {
+            rules.accept_session = true
+        } else if str_strip_prefix(word, "nopolicy=") is .Some(code) {
+            if rules.no_policy.is_some() { return .Err(ERROR_INVALID_DATA) }
+            let act = match privacy_action(code) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            rules.no_policy = .Some(act)
+        } else {
+            let (expr, code) = if str_strip_prefix(word, "always=") is .Some(c) {
+                ("", c)
+            } else {
+                let .Some(s1) = str_strip_prefix(word, "/") else { return .Err(ERROR_INVALID_DATA) }
+                let .Some(s2) = str_strip_suffix(s1, "/") else { return .Err(ERROR_INVALID_DATA) }
+                let .Some(pair) = str_split_once_byte(s2, 61u8) else { return .Err(ERROR_INVALID_DATA) }
+                pair
+            }
+            if rules.clauses.len() >= 256u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            let cl = match PrivacyClause.parse(expr, code) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            rules.clauses.push(cl)
+        }
+    }
+    if !rules.accept_session && rules.clauses.is_empty() && rules.no_policy.is_none() {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    .Ok(move rules)
+}
+
+priv fn CustomPrivacy.evaluate(c: CustomPrivacy, session: bool, policy: Option<CompactPolicy>) -> Result<u32, u32> {
+    if c.accept_session && session { return .Ok(COOKIE_STATE_ACCEPT) }
+    if policy is .Some(p) {
+        let pv = p
+        for cl in c.clauses {
+            if cl.matches(pv) { return .Ok(cl.action) }
+        }
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if c.no_policy is .Some(np) { return .Ok(np) }
+    for cl in c.clauses {
+        if cl.required.is_empty() && cl.excluded.is_empty() { return .Ok(cl.action) }
+    }
+    .Err(ERROR_NOT_SUPPORTED)
+}
+
+priv struct PrivacyPreference {
+    template: u32
+    text: str
+    custom: Option<CustomPrivacy>
+}
+
+priv enum PrivacyRule {
+    All(u32)
+    WithoutPolicy(u32)
+    Custom(CustomPrivacy)
+}
+
+priv fn privacy_rule_eval(rule: PrivacyRule, session: bool, policy: Option<CompactPolicy>) -> Result<u32, u32> {
+    match rule {
+        .All(s) => .Ok(s)
+        .Custom(c) => c.evaluate(session, policy)
+        .WithoutPolicy(s) => if policy.is_none() { .Ok(s) } else { .Err(ERROR_NOT_SUPPORTED) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ResolvedZonePolicy {
+    zone: u32
+    policy: ZoneCookiePolicy
+}
+
+priv fn privacy_key(zone: u32, kind: u32) -> u64 {
+    (zone.to_u64() << 32u64) | kind.to_u64()
+}
+
+priv fn default_privacy_template(zone: u32) -> u32 {
+    if zone == URLZONE_INTERNET { PRIVACY_TEMPLATE_MEDIUM }
+    else if zone == URLZONE_LOCAL_MACHINE || zone == URLZONE_INTRANET || zone == URLZONE_TRUSTED { PRIVACY_TEMPLATE_LOW }
+    else { PRIVACY_TEMPLATE_NO_COOKIES }
+}
+
+priv fn host_default_zone(host: str) -> u32 {
+    if parse_ipv4(host) is .Some(v4) {
+        return if v4.a == 127u8 { URLZONE_INTRANET } else { URLZONE_INTERNET }
+    }
+    if parse_ipv6_groups(host) is .Some(v6) {
+        return if is_ipv6_loopback(v6) { URLZONE_INTRANET } else { URLZONE_INTERNET }
+    }
+    if !str_contains_byte(host, 46u8) { URLZONE_INTRANET } else { URLZONE_INTERNET }
+}
+
+priv fn resolve_zone_policy(
+    mut st: WininetExtState,
+    url: str,
+    host: str,
+    restricted: bool,
+) -> ResolvedZonePolicy needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let zone = if restricted {
+        URLZONE_UNTRUSTED
+    } else {
+        match zone_cache_map_url(mut st, url) {
+            .Ok(z) => if z == URLZONE_INTERNET && host_default_zone(host) == URLZONE_INTRANET { URLZONE_INTRANET } else { z }
+            .Err(_) => return ResolvedZonePolicy { zone: URLZONE_UNTRUSTED, policy: .Disallow }
+        }
+    }
+    let pol = zone_cache_cookie_policy(mut st, zone)
+    ResolvedZonePolicy { zone, policy: pol }
+}
+
+priv fn cookie_profile_rule(
+    profile: CookieProfile,
+    host: str,
+    flags: u32,
+    resolved: ResolvedZonePolicy,
+    legacy_set: bool,
+) -> PrivacyRule {
+    match resolved.policy {
+        .Allow => return .All(COOKIE_STATE_ACCEPT)
+        .Disallow => return .All(COOKIE_STATE_REJECT)
+        .Query => {}
+    }
+    let third = (flags & INTERNET_COOKIE_THIRD_PARTY) != 0u32
+    let kind = if third { 1u32 } else { 0u32 }
+    let pk = privacy_key(resolved.zone, kind)
+    let pref_view = profile.preferences.get_view(pk)
+    let template = match pref_view {
+        .Some(p) => p.template
+        .None => default_privacy_template(resolved.zone)
+    }
+    if template == PRIVACY_TEMPLATE_NO_COOKIES {
+        return .All(if legacy_set { COOKIE_STATE_ACCEPT } else { COOKIE_STATE_REJECT })
+    }
+    if template == PRIVACY_TEMPLATE_LOW {
+        return .All(COOKIE_STATE_ACCEPT)
+    }
+    if profile.decisions.get_cloned(cookie_site_key(host)) is .Some(d) {
+        return .All(d)
+    }
+    if pref_view is .Some(p) {
+        if p.custom is .Some(c) {
+            return .Custom(c.clone_val())
+        }
+    }
+    let state = if template == PRIVACY_TEMPLATE_HIGH {
+        COOKIE_STATE_REJECT
+    } else if (template == PRIVACY_TEMPLATE_MEDIUM_HIGH || template == PRIVACY_TEMPLATE_MEDIUM) && third {
+        COOKIE_STATE_REJECT
+    } else if template == PRIVACY_TEMPLATE_MEDIUM_LOW && third {
+        COOKIE_STATE_DOWNGRADE
+    } else {
+        COOKIE_STATE_ACCEPT
+    }
+    .WithoutPolicy(state)
+}
+
+priv fn privacy_set_zone_preference_w(
+    mut st: WininetExtState,
+    zone: u32,
+    kind: u32,
+    template: u32,
+    preference_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if zone > URLZONE_UNTRUSTED || kind > PRIVACY_TYPE_THIRD_PARTY {
+        return ERROR_INVALID_PARAMETER
+    }
+    let pref = if template <= PRIVACY_TEMPLATE_LOW && preference_va == 0u64 {
+        PrivacyPreference { template, text: std.text.show(template.to_u64()), custom: .None }
+    } else if template == PRIVACY_TEMPLATE_CUSTOM {
+        let text = match guest_text(preference_va, true) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let custom = match CustomPrivacy.parse(text) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        PrivacyPreference { template, text: move text, custom: .Some(move custom) }
+    } else if template == PRIVACY_TEMPLATE_ADVANCED {
+        return ERROR_NOT_SUPPORTED
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    st.cookies.preferences.insert(privacy_key(zone, kind), move pref)
+    ERROR_SUCCESS
+}
+
+priv fn privacy_get_zone_preference_w(
+    mut st: WininetExtState,
+    zone: u32,
+    kind: u32,
+    template_va: u64,
+    out_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if zone > URLZONE_UNTRUSTED || kind > PRIVACY_TYPE_THIRD_PARTY {
+        return ERROR_INVALID_PARAMETER
+    }
+    if out_va != 0u64 && length_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let blocked = is_zone_cookies_blocked(mut st, zone)
+    let pk = privacy_key(zone, kind)
+    let current = if blocked {
+        PRIVACY_TEMPLATE_NO_COOKIES
+    } else {
+        match st.cookies.preferences.get_view(pk) {
+            .Some(p) => p.template
+            .None => default_privacy_template(zone)
+        }
+    }
+    if template_va != 0u64 { let _ = guest_wr_u32(template_va, current) }
+    if length_va == 0u64 { return ERROR_SUCCESS }
+    let text = if !blocked {
+        match st.cookies.preferences.get_view(pk) {
+            .Some(p) => p.text.clone()
+            .None => std.text.show(current.to_u64())
+        }
+    } else {
+        std.text.show(current.to_u64())
+    }
+    let count = win32_rt_base.utf16_code_unit_len(text).to_u32()
+    let cap = guest_rd_u32(length_va) ?? 0u32
+    if out_va == 0u64 || cap <= count {
+        let _ = guest_wr_u32(length_va, count + 1u32)
+        return ERROR_MORE_DATA
+    }
+    write_guest_text_z(out_va, (count + 1u32).to_u64(), text, true)
+    let _ = guest_wr_u32(length_va, count)
+    ERROR_SUCCESS
+}

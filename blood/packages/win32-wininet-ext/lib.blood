@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet.rs and submodules (adapted
+// from Wine 12.0-rc2 dlls/wininet/{wininet.spec,internet.c} and
+// include/{wininet,winineti}.h).
+// Copyright 1999 Corel Corporation, 2002 CodeWeavers Inc., 2002 Jaco Greeff,
+// 2002 TransGaming Technologies Inc., 2004 Mike McCormack for CodeWeavers,
+// and the Wine project authors.
+
+/// Core state (`WininetExtState`), dispatch band constants (slot `0x66`,
+/// `0xFFFF_4000_6600_0000`, stride `16`), `WininetExtHost` fail-closed host
+/// service (default `.Unavailable`), `Win64Args`, Win32/WinINet constants, and
+/// uniform lifecycle entry points (`new()`, `destroy()`, `destroy_with_host()`).
+namespace win32_wininet_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WININET_DLL: str = "wininet.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_6600_0000, 0xFFFF_4000_6700_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6600_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x66` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_6700_0000u64
+
+/// Number of primary named local `.FnPtr` dispatch slots (`0..180`).
+pub const NAMED_EXPORT_COUNT: u64 = 180u64
+/// Number of ordinal-only (`-noname`) `.FnPtr` dispatch slots (`180..197`).
+pub const ORDINAL_ONLY_COUNT: u64 = 17u64
+/// Total number of primary dispatch slots (`180 + 17 = 197`).
+pub const EXPORT_COUNT: u64 = NAMED_EXPORT_COUNT + ORDINAL_ONLY_COUNT
+/// Number of in-DLL `.FnPtr` alias names sharing a primary slot's VA (`15`).
+pub const ALIAS_COUNT: u64 = 15u64
+/// Number of `.Forward` exports (`0`; all in-DLL aliases are 0-hop `.FnPtr`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of fixed PE32+ ordinals (`17`, all `-noname` ordinal-only).
+pub const ORDINAL_COUNT: u64 = ORDINAL_ONLY_COUNT
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Total `wininet.dll` direct `DllRegistry` keys registered (`180 + 15 + 17 = 212`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + ALIAS_COUNT
+/// Exclusive upper bound of primary export dispatch tokens (`DISPATCH_BASE + 197 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Invalid `INTERNET_STATUS_CALLBACK` sentinel (`(INTERNET_STATUS_CALLBACK)-1`).
+pub const INTERNET_INVALID_STATUS_CALLBACK: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Dense 0x00-top-byte local handle bases (zero top-byte tag constants).
+priv const CACHE_ENUM_HANDLE_BASE: u64 = 0x0000_0066_0100_0000u64
+priv const CACHE_STREAM_HANDLE_BASE: u64 = 0x0000_0066_0200_0000u64
+priv const CACHE_GROUP_ENUM_HANDLE_BASE: u64 = 0x0000_0066_0300_0000u64
+priv const CACHE_CONT_ENUM_HANDLE_BASE: u64 = 0x0000_0066_0400_0000u64
+priv const CACHE_LOCK_HANDLE_BASE: u64 = 0x0000_0066_0500_0000u64
+priv const P3P_OBJ_HANDLE_BASE: u64 = 0x0000_0066_0600_0000u64
+priv const SERVICE_HANDLE_BASE: u64 = 0x0000_0066_0700_0000u64
+priv const HANDLE_STRIDE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / WinINet error and flag constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_TOO_MANY_OPEN_FILES: u32 = win32_abi_core.ERROR_TOO_MANY_OPEN_FILES
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_WRITE_FAULT: u32 = 29u32
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_SHARING_VIOLATION: u32 = win32_abi_core.ERROR_SHARING_VIOLATION
+pub const ERROR_HANDLE_EOF: u32 = win32_abi_core.ERROR_HANDLE_EOF
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_DISK_FULL: u32 = win32_abi_core.ERROR_DISK_FULL
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_NEGATIVE_SEEK: u32 = win32_abi_core.ERROR_NEGATIVE_SEEK
+pub const ERROR_DIR_NOT_EMPTY: u32 = win32_abi_core.ERROR_DIR_NOT_EMPTY
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_NO_CONNECTION: u32 = 668u32
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERROR_NOT_CONNECTED: u32 = 2250u32
+pub const ERROR_INVALID_OPERATION: u32 = 4317u32
+
+pub const ERROR_INTERNET_TIMEOUT: u32 = 12002u32
+pub const ERROR_INTERNET_EXTENDED_ERROR: u32 = 12003u32
+pub const ERROR_INTERNET_INVALID_URL: u32 = 12005u32
+pub const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006u32
+pub const ERROR_INTERNET_LOGIN_FAILURE: u32 = 12015u32
+pub const ERROR_INTERNET_INVALID_OPERATION: u32 = 12016u32
+pub const ERROR_INTERNET_OPERATION_CANCELLED: u32 = 12017u32
+pub const ERROR_INTERNET_INCORRECT_HANDLE_TYPE: u32 = 12018u32
+pub const ERROR_INTERNET_INCORRECT_HANDLE_STATE: u32 = 12019u32
+pub const ERROR_INTERNET_ITEM_NOT_FOUND: u32 = 12028u32
+pub const ERROR_INTERNET_CANNOT_CONNECT: u32 = 12029u32
+pub const ERROR_INTERNET_CONNECTION_ABORTED: u32 = 12030u32
+pub const ERROR_INTERNET_NO_NEW_CONTAINERS: u32 = 12051u32
+pub const ERROR_FTP_TRANSFER_IN_PROGRESS: u32 = 12110u32
+pub const ERROR_FTP_NO_PASSIVE_MODE: u32 = 12112u32
+pub const ERROR_GOPHER_PROTOCOL_ERROR: u32 = 12130u32
+pub const ERROR_GOPHER_NOT_FILE: u32 = 12131u32
+pub const ERROR_GOPHER_DATA_ERROR: u32 = 12132u32
+pub const ERROR_GOPHER_INVALID_LOCATOR: u32 = 12134u32
+pub const ERROR_GOPHER_INCORRECT_LOCATOR_TYPE: u32 = 12135u32
+pub const ERROR_GOPHER_NOT_GOPHER_PLUS: u32 = 12136u32
+pub const ERROR_GOPHER_ATTRIBUTE_NOT_FOUND: u32 = 12137u32
+pub const ERROR_GOPHER_UNKNOWN_LOCATOR: u32 = 12138u32
+pub const ERROR_HTTP_INVALID_SERVER_RESPONSE: u32 = 12152u32
+pub const ERROR_HTTP_INVALID_HEADER: u32 = 12153u32
+pub const ERROR_HTTP_COOKIE_DECLINED: u32 = 12162u32
+pub const ERROR_INTERNET_DISCONNECTED: u32 = 12163u32
+pub const ERROR_INTERNET_UNABLE_TO_DOWNLOAD_SCRIPT: u32 = 12167u32
+pub const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180u32
+
+pub const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+pub const MAX_PATH: u64 = 260u64
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const CREATE_NEW: u32 = 1u32
+pub const CREATE_ALWAYS: u32 = 2u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const OPEN_ALWAYS: u32 = 4u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80u32
+pub const FILE_BEGIN: u32 = 0u32
+pub const FILE_CURRENT: u32 = 1u32
+pub const FILE_END: u32 = 2u32
+pub const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000u32
+
+pub const MAX_HEADER_BYTES: u64 = 64u64 * 1024u64
+pub const MAX_UPLOAD_BYTES: u32 = 64u32 * 1024u32 * 1024u32
+pub const MAX_CACHE_INDEX_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_COOKIE_STORE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_SERVICE_DATA: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_SERVICE_ITEMS: u64 = 32_768u64
+pub const MAX_SERVICE_LINE: u64 = 8_192u64
+pub const TICKS_PER_SEC: u64 = 10_000_000u64
+pub const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000u64
+
+pub const URLZONE_LOCAL_MACHINE: u32 = 0u32
+pub const URLZONE_INTRANET: u32 = 1u32
+pub const URLZONE_TRUSTED: u32 = 2u32
+pub const URLZONE_INTERNET: u32 = 3u32
+pub const URLZONE_UNTRUSTED: u32 = 4u32
+pub const URLZONE_INVALID: u32 = 0xFFFF_FFFFu32
+pub const URLPOLICY_ALLOW: u32 = 0u32
+pub const URLPOLICY_QUERY: u32 = 1u32
+pub const URLPOLICY_DISALLOW: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// ABI types, errors, registration stats, and host-service result types
+// ---------------------------------------------------------------------------
+
+/// Initialization error for `WininetExtState.new()`.
+@derive(Copy, Eq, Show)
+pub enum WininetExtError {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    /// Total direct `.FnPtr` keys added (`fn_named_added + fn_alias_added + ord_only_added`).
+    pub fn_added: u64 = 0u64
+    /// Primary named `.Name` `.FnPtr` keys added (`180` fresh).
+    pub fn_named_added: u64 = 0u64
+    /// In-DLL `.Name` `.FnPtr` alias keys sharing a primary VA (`15` fresh).
+    pub fn_alias_added: u64 = 0u64
+    /// Ordinal-only `.Ordinal(N)` `.FnPtr` keys added (`17` fresh).
+    pub ord_only_added: u64 = 0u64
+    /// `.Forward` keys added (`0`).
+    pub fwd_added: u64 = 0u64
+    /// Keys skipped because a direct concrete `.FnPtr`/`.DataPtr` already existed.
+    pub skipped_existing: u64 = 0u64
+}
+
+/// In-DLL alias entry sharing `target_id`'s exact synthetic dispatch VA.
+@derive(Eq, Show)
+pub struct AliasExport {
+    pub name: str
+    pub target_id: u32
+}
+
+/// Fixed PE32+ ordinal export descriptor.
+@derive(Copy, Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    pub id: u32
+    pub ordinal_only: bool
+}
+
+/// Descriptor for a global `DataPtr` export (none in `win32_wininet_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win32 `SYSTEMTIME` value (16 bytes LE).
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from register values and stack-argument VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (`HostCall` RSP offset).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Host service result enums & records (`WininetExtHost`, default `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HostI32Result {
+    Handled(i32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostU32Result {
+    Handled(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostCountResult {
+    Ok(u32)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostConnectedResult {
+    Connected(u32)
+    Disconnected(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostRequestStatus {
+    /// Request handle with HTTP status code (`0` if not yet received).
+    Request(u32)
+    /// Valid WinINet session or connection handle (no HTTP response).
+    NonRequest
+    /// Invalid/unknown handle or Win32 error code.
+    Err(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostCallbackResult {
+    Ok(u64)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum HostStrResult {
+    Ok(str)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum HostOptStrResult {
+    Some(str)
+    None
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostU64Result {
+    Ok(u64)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostUnitResult {
+    Ok
+    Err(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostDiskSpaceResult {
+    Ok { pub total_bytes: u64, pub free_bytes: u64 }
+    Err(u32)
+    Unavailable
+}
+
+/// Verified regular-file metadata stamp (mirrors Rust `cache_files::Stamp`).
+@derive(Copy, Default, Eq, Show)
+pub struct FileStamp {
+    pub is_regular: bool = false
+    pub is_dir: bool = false
+    pub nlink: u64 = 0u64
+    pub device: u64 = 0u64
+    pub inode: u64 = 0u64
+    pub has_created: bool = false
+    pub created_ns: u64 = 0u64
+    pub size: u64 = 0u64
+    pub modified_ns: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostStampResult {
+    Ok(FileStamp)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostSessionPolicy {
+    Ok { pub direct: bool, pub is_async: bool, pub connect_ms: u32, pub send_ms: u32, pub receive_ms: u32 }
+    WrongType
+    InvalidHandle
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct CertInfoSummary {
+    pub subject: str
+    pub issuer: str
+    pub has_dates: bool
+    pub not_before_ft: u64
+    pub not_after_ft: u64
+}
+
+@derive(Eq, Show)
+pub enum HostCertChainResult {
+    Ok(Vec<Vec<u8>>)
+    NotFound
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum HostCertSummaryResult {
+    Ok(CertInfoSummary)
+    Err(u32)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct NexusRegWrite {
+    pub name: str
+    pub utf16le_data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostComCreateResult {
+    Ok { pub hr: i32, pub obj_va: u64 }
+    Unavailable
+}
+
+/// Decoupled fail-closed host service for `win32_wininet_ext`.
+///
+/// The default `WininetExtHost.Unavailable` layer fails closed without making
+/// network, filesystem, registry, windowing, or guest-code calls.
+pub service WininetExtHost default WininetExtHost.Unavailable {
+    // Memory accessibility, process/thread identity, clock, and guest callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn current_thread_id() -> Option<u32>
+    fn current_process_id() -> u32
+    fn now_filetime() -> u64
+    fn get_system_time() -> Option<SystemTime>
+    fn get_local_time() -> Option<SystemTime>
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Windowing & synchronization notifications
+    fn is_window(hwnd: u64) -> bool
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn set_event(handle: u64) -> bool
+
+    // Last-response synchronization with win32-net (InternetGetLastResponseInfo)
+    fn set_last_response_info(code: u32, text: Option<str>)
+
+    // WPP / ETW classic trace hook for InternetAutodialCallback
+    fn wpp_autodial_callback(opcode: u32, param: u64)
+
+    // shlwapi URL helpers & normaliz IDNA helpers
+    fn url_canonicalize(url_va: u64, out_va: u64, len_va: u64, flags: u32, wide: bool) -> HostI32Result
+    fn url_combine(base_va: u64, rel_va: u64, out_va: u64, len_va: u64, flags: u32, wide: bool) -> HostI32Result
+    fn idn_to_ascii(flags: u32, host: str) -> HostStrResult
+    fn idn_to_unicode(flags: u32, host: str) -> HostStrResult
+
+    // win32-net / winhttp bridge
+    fn is_offline() -> bool
+    fn get_connected_state() -> HostConnectedResult
+    fn attempt_connect() -> HostU32Result
+    fn set_internet_option(handle: u64, option: u32, buf_va: u64, len: u32, wide: bool) -> HostUnitResult
+    fn read_internet_file(request: u64, buf_va: u64, len: u32, out_len_va: u64) -> HostUnitResult
+    fn write_internet_file(request: u64, buf_va: u64, len: u32) -> HostU32Result
+    fn seek_internet_response(request: u64, dist_lo: i32, has_high: bool, dist_hi: i32, method: u32) -> HostU64Result
+    fn set_wininet_callback(handle: u64, callback: u64, wide: bool) -> HostCallbackResult
+    fn request_status(handle: u64) -> HostRequestStatus
+    fn session_policy(session: u64) -> HostSessionPolicy
+    fn request_cache_lease_id(request: u64) -> HostU64Result
+    fn stage_request(
+        request: u64, has_headers: bool, headers: str,
+        body_va: u64, body_len: u32, total_len: u32, context: u64,
+    ) -> HostUnitResult
+    fn end_request(request: u64) -> HostUnitResult
+    fn get_proxy_bypass() -> HostOptStrResult
+    fn require_direct_wininet() -> HostUnitResult
+    fn refresh_wininet_settings() -> HostUnitResult
+    fn discover_proxy(flags: u32) -> HostStrResult
+
+    // RAS & userenv queries (#101, #112)
+    fn ras_has_connectoids() -> HostBoolResult
+    fn userenv_profiles_enabled() -> HostBoolResult
+
+    // Crypt32 & CryptUI security hooks
+    fn peer_certificates(url: str) -> HostCertChainResult
+    fn crypt_build_peer_chain(certs: [Vec<u8>]) -> HostU64Result
+    fn crypt_parse_cert_summary(der: [u8]) -> HostCertSummaryResult
+    fn crypt_parse_cert_display_name(der: [u8]) -> HostStrResult
+    fn crypt_view_x509_der(parent: u64, der: [u8]) -> HostU32Result
+    fn crypt_view_cert_context(parent: u64, cert_ctx: u64) -> HostU32Result
+    fn crypt_select_client_auth_cert(parent: u64) -> HostU32Result
+    fn crypt_find_oid_alg_name(alg_id: u32) -> HostStrResult
+
+    // URLMON zone/security COM managers (zone_cache356)
+    fn co_create_security_manager() -> HostComCreateResult
+    fn co_create_zone_manager() -> HostComCreateResult
+    fn read_com_vtable_slot(obj_va: u64, slot: u64) -> Option<u64>
+    fn urlmon_cookie_policy_absent(zone: u32) -> bool
+
+    // Registry HKLM Passport transaction (ForceNexusLookupExW)
+    fn nexus_commit_passport(writes: [NexusRegWrite]) -> HostUnitResult
+
+    // Guest VFS & filesystem hooks (cache files, cookies.txt, P3P, FTP temp files, #102)
+    fn get_disk_free_space(path: str) -> HostDiskSpaceResult
+    fn get_special_folder_path(csidl: i32) -> HostStrResult
+    fn get_temp_dir() -> HostStrResult
+    fn vfs_validate_dir(win_dir: str) -> HostUnitResult
+    fn vfs_ensure_dir(win_dir: str, create_parent: bool) -> HostUnitResult
+    fn vfs_parent_matches(win_path: str, win_dir: str) -> HostBoolResult
+    fn vfs_open_file(win_path: str, access: u32, share: u32, disposition: u32, flags: u32) -> HostU64Result
+    fn vfs_close_file(handle: u64)
+    fn vfs_is_valid_file_handle(handle: u64) -> bool
+    fn vfs_read_file(handle: u64, max_len: u32) -> HostBytesResult
+    fn vfs_seek_file(handle: u64, offset: i64, method: u32) -> HostU64Result
+    fn vfs_write_file(handle: u64, data: [u8]) -> HostCountResult
+    fn vfs_stat_handle(handle: u64) -> HostStampResult
+    fn vfs_stat_path(win_path: str) -> HostStampResult
+    fn vfs_delete_file(win_path: str) -> HostUnitResult
+
+    // Loopback-only synchronous TCP transport (FTP, Gopher, WebDAV #104/#105)
+    fn tcp_connect_loopback(
+        ip: str, port: u16, connect_ms: u32, read_ms: u32, write_ms: u32, tls: bool,
+    ) -> HostU64Result
+    fn tcp_write_all(sock: u64, data: [u8]) -> HostUnitResult
+    fn tcp_read_chunk(sock: u64, max_len: u32) -> HostBytesResult
+    fn tcp_shutdown_write(sock: u64)
+    fn tcp_close(sock: u64)
+}
+
+/// Default fail-closed `WininetExtHost` implementation.
+pub layer WininetExtHost.Unavailable: WininetExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn current_thread_id() -> Option<u32> { .None }
+    fn current_process_id() -> u32 { 1u32 }
+    fn now_filetime() -> u64 { 0u64 }
+    fn get_system_time() -> Option<SystemTime> { .None }
+    fn get_local_time() -> Option<SystemTime> { .None }
+    fn call_guest8(
+        _entry: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+
+    fn set_last_response_info(_code: u32, _text: Option<str>) {}
+    fn wpp_autodial_callback(_opcode: u32, _param: u64) {}
+
+    fn url_canonicalize(_u: u64, _o: u64, _l: u64, _f: u32, _w: bool) -> HostI32Result { .Unavailable }
+    fn url_combine(_b: u64, _r: u64, _o: u64, _l: u64, _f: u32, _w: bool) -> HostI32Result { .Unavailable }
+    fn idn_to_ascii(_flags: u32, _host: str) -> HostStrResult { .Unavailable }
+    fn idn_to_unicode(_flags: u32, _host: str) -> HostStrResult { .Unavailable }
+
+    fn is_offline() -> bool { true }
+    fn get_connected_state() -> HostConnectedResult { .Unavailable }
+    fn attempt_connect() -> HostU32Result { .Unavailable }
+    fn set_internet_option(_h: u64, _o: u32, _b: u64, _l: u32, _w: bool) -> HostUnitResult { .Unavailable }
+    fn read_internet_file(_r: u64, _b: u64, _l: u32, _ol: u64) -> HostUnitResult { .Unavailable }
+    fn write_internet_file(_r: u64, _b: u64, _l: u32) -> HostU32Result { .Unavailable }
+    fn seek_internet_response(_r: u64, _dl: i32, _hh: bool, _dh: i32, _m: u32) -> HostU64Result { .Unavailable }
+    fn set_wininet_callback(_h: u64, _cb: u64, _w: bool) -> HostCallbackResult { .Unavailable }
+    fn request_status(_h: u64) -> HostRequestStatus { .Unavailable }
+    fn session_policy(_s: u64) -> HostSessionPolicy { .Unavailable }
+    fn request_cache_lease_id(_r: u64) -> HostU64Result { .Unavailable }
+    fn stage_request(_r: u64, _hh: bool, _hdr: str, _b: u64, _bl: u32, _tl: u32, _c: u64) -> HostUnitResult { .Unavailable }
+    fn end_request(_r: u64) -> HostUnitResult { .Unavailable }
+    fn get_proxy_bypass() -> HostOptStrResult { .Unavailable }
+    fn require_direct_wininet() -> HostUnitResult { .Unavailable }
+    fn refresh_wininet_settings() -> HostUnitResult { .Unavailable }
+    fn discover_proxy(_flags: u32) -> HostStrResult { .Unavailable }
+
+    fn ras_has_connectoids() -> HostBoolResult { .Unavailable }
+    fn userenv_profiles_enabled() -> HostBoolResult { .Unavailable }
+
+    fn peer_certificates(_url: str) -> HostCertChainResult { .Unavailable }
+    fn crypt_build_peer_chain(_certs: [Vec<u8>]) -> HostU64Result { .Unavailable }
+    fn crypt_parse_cert_summary(_der: [u8]) -> HostCertSummaryResult { .Unavailable }
+    fn crypt_parse_cert_display_name(_der: [u8]) -> HostStrResult { .Unavailable }
+    fn crypt_view_x509_der(_parent: u64, _der: [u8]) -> HostU32Result { .Unavailable }
+    fn crypt_view_cert_context(_parent: u64, _cert_ctx: u64) -> HostU32Result { .Unavailable }
+    fn crypt_select_client_auth_cert(_parent: u64) -> HostU32Result { .Unavailable }
+    fn crypt_find_oid_alg_name(_alg_id: u32) -> HostStrResult { .Unavailable }
+
+    fn co_create_security_manager() -> HostComCreateResult { .Unavailable }
+    fn co_create_zone_manager() -> HostComCreateResult { .Unavailable }
+    fn read_com_vtable_slot(_obj_va: u64, _slot: u64) -> Option<u64> { .None }
+    fn urlmon_cookie_policy_absent(_zone: u32) -> bool { false }
+
+    fn nexus_commit_passport(_writes: [NexusRegWrite]) -> HostUnitResult { .Unavailable }
+
+    fn get_disk_free_space(_path: str) -> HostDiskSpaceResult { .Unavailable }
+    fn get_special_folder_path(_csidl: i32) -> HostStrResult { .Unavailable }
+    fn get_temp_dir() -> HostStrResult { .Unavailable }
+    fn vfs_validate_dir(_win_dir: str) -> HostUnitResult { .Unavailable }
+    fn vfs_ensure_dir(_win_dir: str, _cp: bool) -> HostUnitResult { .Unavailable }
+    fn vfs_parent_matches(_wp: str, _wd: str) -> HostBoolResult { .Unavailable }
+    fn vfs_open_file(_wp: str, _acc: u32, _sh: u32, _disp: u32, _fl: u32) -> HostU64Result { .Unavailable }
+    fn vfs_close_file(_h: u64) {}
+    fn vfs_is_valid_file_handle(_h: u64) -> bool { false }
+    fn vfs_read_file(_h: u64, _max: u32) -> HostBytesResult { .Unavailable }
+    fn vfs_seek_file(_h: u64, _off: i64, _m: u32) -> HostU64Result { .Unavailable }
+    fn vfs_write_file(_h: u64, _data: [u8]) -> HostCountResult { .Unavailable }
+    fn vfs_stat_handle(_h: u64) -> HostStampResult { .Unavailable }
+    fn vfs_stat_path(_wp: str) -> HostStampResult { .Unavailable }
+    fn vfs_delete_file(_wp: str) -> HostUnitResult { .Unavailable }
+
+    fn tcp_connect_loopback(_ip: str, _p: u16, _cm: u32, _rm: u32, _wm: u32, _tls: bool) -> HostU64Result { .Unavailable }
+    fn tcp_write_all(_sock: u64, _data: [u8]) -> HostUnitResult { .Unavailable }
+    fn tcp_read_chunk(_sock: u64, _max: u32) -> HostBytesResult { .Unavailable }
+    fn tcp_shutdown_write(_sock: u64) {}
+    fn tcp_close(_sock: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-thread last-response record and owned `WininetExtState`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ResponseSlot {
+    pub code: u32
+    pub text: Option<str>
+}
+
+/// Owned, global-free runtime state for `win32_wininet_ext` (one guest process).
+pub struct WininetExtState {
+    /// Owned 16-byte-aligned guest heap for callback staging buffers (e.g. `#103`,
+    /// URLMON `MapUrlToZone` / `GetZoneActionPolicy` out-params).
+    pub heap: win32_rt_base.GuestHeap
+    priv responses: Map<u64, ResponseSlot>
+    priv zone_cache: ZoneCacheState
+    priv cookies: CookieProfile
+    priv cache: CacheState
+    priv next_file_serial: u64
+    priv temp_hash_seed: u64
+    priv ftp_downloads: Map<str, TrackedDownload>
+    priv p3p: P3pTable
+    priv services: ServiceTable
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `WininetExtState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn WininetExtState.new() -> WininetExtState needs { port_guest_mem.GuestMemSys } fails { WininetExtError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    let seed = port_guest_mem.random_u64()
+    WininetExtState {
+        heap: move heap
+        responses: Map.new()
+        zone_cache: zone_cache_state_new()
+        cookies: cookie_profile_new()
+        cache: cache_state_new()
+        next_file_serial: 1u64
+        temp_hash_seed: seed
+        ftp_downloads: Map.new()
+        p3p: p3p_table_new()
+        services: service_table_new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> WininetExtState needs { port_guest_mem.GuestMemSys } fails { WininetExtError } {
+    WininetExtState.new()?
+}
+
+/// Return `true` after `destroy()` or `destroy_with_host()` has run.
+pub fn WininetExtState.is_destroyed(st: WininetExtState) -> bool {
+    st.destroyed
+}
+
+/// Read the last response error slot recorded for thread `tid` (if any).
+pub fn WininetExtState.last_response_for_thread(st: WininetExtState, tid: u64) -> Option<ResponseSlot> {
+    st.responses.get_cloned(tid)
+}
+
+/// Release cached URLMON COM managers, close open cache streams / request leases
+/// and FTP/Gopher service sockets via `WininetExtHost`, clear all tables, and
+/// destroy the owned `GuestHeap`. Idempotent.
+pub fn WininetExtState.destroy_with_host(
+    mut st: WininetExtState,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if st.destroyed { return }
+    zone_cache_detach_inner(mut st)
+    cache_close_all_handles(mut st)
+    service_close_all(mut st)
+    st.destroyed = true
+    st.responses.clear()
+    st.cookies = cookie_profile_new()
+    st.cache = cache_state_new()
+    st.ftp_downloads.clear()
+    st.p3p = p3p_table_new()
+    st.services = service_table_new()
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Idempotent destructor using `WininetExtHost.Unavailable` (clears all state
+/// and unmaps the owned `GuestHeap`).
+pub fn WininetExtState.destroy(mut st: WininetExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { WininetExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Return global `DataPtr` exports (`wininet.dll` has none in this slice).
+pub fn data_exports(_st: WininetExtState) -> Vec<DataExport> {
+    Vec.new()
+}

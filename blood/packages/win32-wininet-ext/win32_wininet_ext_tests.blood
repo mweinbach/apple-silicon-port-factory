@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/wininet.rs
+// (Wine 12.0-rc2 dlls/wininet/{wininet.spec,internet.c,urlcache.c,ftp.c,gopher.c}).
+// Copyright 1999 Corel Corporation, 2000 Ulrich Czekalla, 2002 CodeWeavers Inc.,
+// 2004 Mike McCormack for CodeWeavers, and the Wine project authors.
+
+/// Comprehensive unit tests for `win32_wininet_ext` (slot `0x66`).
+namespace win32_wininet_ext
+
+priv const WIN32_NET_EXPORTS: [str; 32] = [
+    "InternetCrackUrlA", "InternetCrackUrlW", "InternetCreateUrlA", "InternetCreateUrlW",
+    "InternetGetConnectedState", "InternetAttemptConnect", "InternetCheckConnectionA", "InternetCheckConnectionW",
+    "InternetOpenA", "InternetOpenW", "InternetConnectA", "InternetConnectW",
+    "InternetOpenUrlA", "InternetOpenUrlW", "HttpOpenRequestA", "HttpOpenRequestW",
+    "HttpAddRequestHeadersA", "HttpAddRequestHeadersW", "HttpSendRequestA", "HttpSendRequestW",
+    "HttpQueryInfoA", "HttpQueryInfoW", "InternetQueryDataAvailable", "InternetReadFile",
+    "InternetWriteFile", "InternetSetOptionA", "InternetSetOptionW", "InternetQueryOptionA",
+    "InternetQueryOptionW", "InternetCloseHandle", "InternetGetLastResponseInfoA", "InternetGetLastResponseInfoW",
+]
+
+priv const EXPECTED_ORDS: [u16; 17] = [
+    101u16, 102u16, 103u16, 104u16, 105u16, 108u16, 109u16, 110u16,
+    111u16, 112u16, 116u16, 117u16, 118u16, 120u16, 121u16, 122u16, 123u16,
+]
+
+test "catalog integrity zero overlap ordinals aliases and registry rules" {
+    assert DISPATCH_BASE == 0xFFFF_4000_6600_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert NAMED_EXPORT_COUNT == 180u64
+    assert ORDINAL_ONLY_COUNT == 17u64
+    assert EXPORT_COUNT == 197u64
+    assert ALIAS_COUNT == 15u64
+    assert FORWARD_COUNT == 0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert TOTAL_EXPORT_COUNT == 212u64
+    assert DISPATCH_END == DISPATCH_BASE + 197u64 * 16u64
+    assert DISPATCH_END == 0xFFFF_4000_6600_0C50u64
+    assert DISPATCH_END < DISPATCH_BAND_END
+
+    // Primary named exports sorted & unique.
+    for i in 1u64..NAMED_EXPORT_COUNT {
+        assert str_cmp_bytes(EXPORT_NAMES[i - 1u64], EXPORT_NAMES[i]) < 0i32
+    }
+    // Zero overlap with all 32 win32-net exports.
+    for existing in WIN32_NET_EXPORTS {
+        assert export_id_by_name(existing).is_none()
+    }
+    // Invalid (base, stride) rejected.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 10u64, 16u64)).is_err()
+
+    // Preserve concrete 0-hop FnPtr/DataPtr, upgrade WineStub.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(WININET_DLL, .Name("DeleteUrlCacheEntryA"), .FnPtr(0x1111u64))
+    reg.register_export(WININET_DLL, .Ordinal(101u16), .DataPtr(0x2222u64))
+    reg.register_export(WININET_DLL, .Name("InternetAutodial"), .WineStub {
+        module: "wininet.dll"
+        key: .Name("InternetAutodial")
+        syscall: false
+    })
+    let st1 = register_exports(mut reg)
+    assert st1.fn_added == 210u64
+    assert st1.fn_named_added == 179u64
+    assert st1.fn_alias_added == 15u64
+    assert st1.ord_only_added == 16u64
+    assert st1.fwd_added == 0u64
+    assert st1.skipped_existing == 2u64
+    assert (try reg.resolve_detailed(WININET_DLL, .Name("DeleteUrlCacheEntryA"))).ok().is_some()
+    let .Ok(r_keep) = try reg.resolve_detailed(WININET_DLL, .Name("DeleteUrlCacheEntryA")) else { assert false; return }
+    assert r_keep.target == .FnPtr(0x1111u64)
+    let .Ok(r_ord) = try reg.resolve_detailed(WININET_DLL, .Ordinal(101u16)) else { assert false; return }
+    assert r_ord.target == .DataPtr(0x2222u64)
+    let .Ok(r_upg) = try reg.resolve_detailed(WININET_DLL, .Name("InternetAutodial")) else { assert false; return }
+    let ad_id = export_id_by_name("InternetAutodial") ?? 9999u32
+    assert r_upg.target == .FnPtr(DISPATCH_BASE + ad_id.to_u64() * 16u64)
+
+    // Fresh registration + ordinal-only strictly .Ordinal (never .Name("#N")) + alias VA equality.
+    let fresh = win32_abi_core.DllRegistry.new()
+    let st2 = register_exports(mut fresh)
+    assert st2.fn_added == 212u64 && st2.fn_named_added == 180u64 && st2.fn_alias_added == 15u64 && st2.ord_only_added == 17u64
+    assert st2.skipped_existing == 0u64
+    let st3 = register_exports(mut fresh)
+    assert st3.fn_added == 0u64 && st3.skipped_existing == 212u64
+
+    let ords = ordinal_exports()
+    assert ords.len() == 17u64
+    for i in 0u64..17u64 {
+        let ord = EXPECTED_ORDS[i]
+        assert ords[i].ordinal == ord && ords[i].ordinal_only
+        assert fresh.contains_direct(WININET_DLL, .Ordinal(ord))
+        assert !fresh.contains_direct(WININET_DLL, .Name("#${ord}"))
+        assert export_id_by_name("#${ord}").is_none()
+        let oid = export_id_by_ordinal(ord) ?? 9999u32
+        assert ordinal_for_id(oid) == .Some(ord)
+        assert export_name_by_id(oid) == .Some("#${ord}")
+    }
+    let aliases = alias_exports()
+    assert aliases.len() == 15u64
+    for al in aliases {
+        let .Ok(ra) = try fresh.resolve_detailed(WININET_DLL, .Name(al.name.clone())) else { assert false; return }
+        let want_va = export_va_by_id(al.target_id) ?? 0u64
+        assert ra.target == .FnPtr(want_va)
+        assert export_id_by_name(al.name) == .Some(al.target_id)
+    }
+    // HttpCheckDavCompliance aliases ordinal #104.
+    assert export_id_by_name("HttpCheckDavCompliance") == export_id_by_ordinal(104u16)
+}
+
+test "lifecycle idempotent destroy post-destroy none and zone cache release order" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st_plain) = try new() else { assert false; return }
+        assert data_exports(st_plain).is_empty()
+        assert !st_plain.is_destroyed()
+        assert is_dispatch_va(DISPATCH_BASE)
+        assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+        assert !is_dispatch_va(DISPATCH_END)
+        st_plain.destroy()
+        assert st_plain.is_destroyed()
+        st_plain.destroy()
+        assert dispatch_va(mut st_plain, DISPATCH_BASE, t_a0()).is_none()
+        assert dispatch_by_name(mut st_plain, "InternetAutodial", t_a0()).is_none()
+        assert dispatch_by_ordinal(mut st_plain, 101u16, t_a0()).is_none()
+
+        let mock = std.sync.Shared.new_mutex(MockWininetState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWininetHost(move mref) } {
+            let .Ok(st) = try WininetExtState.new() else { assert false; return }
+            set_last_error(0x1234u32)
+            assert zone_cache_map_url(mut st, "https://example.invalid/") == .Ok(URLZONE_INTERNET)
+            assert get_last_error() == 0x1234u32
+            assert zone_cache_cookie_policy(mut st, URLZONE_INTERNET) == .Allow
+            assert t_call(mut st, "UrlZonesDetach", t_a0()) == 0u64
+            assert get_last_error() == 0x1234u32
+            let rels = std.sync.Shared.with_mutex(mock) { s => s.urlmon_releases.clone() }
+            assert rels.len() == 2u64 && rels[0] == MOCK_SEC_MGR && rels[1] == MOCK_ZONE_MGR
+            st.destroy_with_host()
+            st.destroy_with_host()
+            assert st.is_destroyed()
+            assert dispatch_va_with_host(mut st, DISPATCH_BASE, t_a0()).is_none()
+        }
+    }
+}
+
+test "core ops dates gopher locators proxy bypass zone crossing and security" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockWininetState {
+            has_connectoids: true
+            profiles_on: false
+            pac_url: "http://127.0.0.1/wpad.dat"
+            peer_cert_url: "https://cert.invalid/"
+            peer_cert_der: [0x30u8, 0x82u8, 0x01u8]
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            let _ = s.windows.insert(0x888u64)
+            s.req_statuses.insert(0x500u64, 401u32)
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWininetHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // Connected state, autodial, WPP callback, #101, #112, WPAD, local time.
+            let st_va = buf + 1u64
+            let name_va = buf + 16u64
+            assert t_call(mut st, "InternetGetConnectedStateEx", t_a4(st_va, name_va, 64u64, 0u64)) == 1u64
+            assert (guest_rd_u32(st_va) ?? 0u32) == 2u32
+            assert t_rd_a(name_va) == "LAN Connection"
+            assert t_call(mut st, "InternetAutodial", t_a1(0u64)) == 1u64
+            assert t_call(mut st, "InternetAutodialHangup", t_a1(0u64)) == 1u64
+            set_last_error(77u32)
+            assert t_call(mut st, "InternetAutodialCallback", t_a2(3u64, 0u64)) == 0u64
+            assert get_last_error() == 77u32
+            assert t_ord(mut st, 101u16, t_a0()) == 1u64
+            assert t_ord(mut st, 112u16, t_a0()) == 0u64
+            assert get_last_error() == 77u32
+            assert t_call(mut st, "InternetInitializeAutoProxyDll", t_a1(0u64)) == 1u64
+            assert t_call(mut st, "DetectAutoProxyUrl", t_a3(name_va, 64u64, 1u64)) == 1u64
+            assert t_rd_a(name_va) == "http://127.0.0.1/wpad.dat"
+            assert t_call(mut st, "InternetDialA", t_a4(0u64, 0u64, 0u64, st_va)) == ERROR_NO_CONNECTION.to_u64()
+            assert t_call(mut st, "InternetHangUp", t_a2(1u64, 0u64)) == ERROR_NO_CONNECTION.to_u64()
+            let url_va = buf + 256u64
+            t_wr_a(url_va, "http://127.0.0.1:8080/")
+            assert t_call(mut st, "InternetGoOnlineA", t_a3(url_va, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, "InternetSetDialStateA", t_a3(0u64, 1u64, 0u64)) == 0u64
+            assert t_call(mut st, "ResumeSuspendedDownload", t_a1(0x500u64)) == 0u64
+            assert get_last_error() == ERROR_INTERNET_INCORRECT_HANDLE_STATE
+            assert t_call(mut st, "InternetDebugGetLocalTime", t_a2(buf + 512u64, st_va)) == 1u64
+            assert (guest_rd_u16(buf + 512u64) ?? 0u16) == 2025u16
+
+            // Canonicalize, combine, status callback, SetFilePointer, ReadFileEx.
+            let len_va = buf + 600u64
+            let _ = guest_wr_u32(len_va, 128u32)
+            let sargs = t_stack(buf + 700u64, [0u64])
+            assert t_call(mut st, "InternetCanonicalizeUrlA", t_a4(url_va, name_va, len_va, 0u64)) == 1u64
+            let rel_va = buf + 320u64
+            t_wr_a(rel_va, "x")
+            let _ = guest_wr_u32(len_va, 128u32)
+            assert t_call(mut st, "InternetCombineUrlA", Win64Args.from_regs(url_va, rel_va, name_va, len_va, sargs)) == 1u64
+            assert t_rd_a(name_va) == "http://127.0.0.1:8080/x"
+            assert t_call(mut st, "InternetSetStatusCallbackA", t_a2(0x500u64, 0xCAFEu64)) == 0u64
+            assert t_call(mut st, "InternetSetStatusCallbackW", t_a2(0x500u64, 0xBEEFu64)) == 0xCAFEu64
+            let _ = guest_wr_u32(st_va, 1u32)
+            assert t_call(mut st, "InternetSetFilePointer", Win64Args.from_regs(0x500u64, 0x20u64, st_va, 0u64, sargs)) == 0x20u64
+            let ib = buf + 801u64
+            let _ = guest_wr_u32(ib, 56u32)
+            let _ = guest_wr_u64(ib + 32u64, buf + 900u64)
+            let _ = guest_wr_u32(ib + 40u64, 4u32)
+            assert t_call(mut st, "InternetReadFileExA", t_a4(0x500u64, ib, 0u64, 0u64)) == 1u64
+            assert (guest_rd_u32(ib + 40u64) ?? 0u32) == 4u32
+
+            // Proxy bypass & zone crossing.
+            t_wr_a(url_va, "app.local")
+            assert t_call(mut st, "IsHostInProxyBypassList", t_a3(3u64, url_va, 9u64)) == 1u64
+            t_wr_a(url_va, "example.invalid")
+            assert t_call(mut st, "IsHostInProxyBypassList", t_a3(3u64, url_va, 15u64)) == 0u64
+            t_wr_a(url_va, "https://a.invalid/")
+            t_wr_a(rel_va, "https://b.invalid/")
+            assert t_call(mut st, "InternetConfirmZoneCrossingA", t_a4(0u64, url_va, rel_va, 0u64)) == 0u64
+            t_wr_a(rel_va, "http://b.invalid/")
+            assert t_call(mut st, "InternetConfirmZoneCrossing", t_a4(0u64, url_va, rel_va, 0u64)) == ERROR_CANCELLED.to_u64()
+
+            // Dates round-trip (unaligned).
+            let dt = buf + 1001u64
+            let _ = guest_wr_u16(dt, 2024u16)
+            let _ = guest_wr_u16(dt + 2u64, 2u16)
+            let _ = guest_wr_u16(dt + 4u64, 4u16)
+            let _ = guest_wr_u16(dt + 6u64, 29u16)
+            let _ = guest_wr_u16(dt + 8u64, 12u16)
+            let _ = guest_wr_u16(dt + 10u64, 34u16)
+            let _ = guest_wr_u16(dt + 12u64, 56u16)
+            assert t_call(mut st, "InternetTimeFromSystemTimeA", t_a4(dt, 0u64, name_va, 64u64)) == 1u64
+            assert t_rd_a(name_va) == "Thu, 29 Feb 2024 12:34:56 GMT"
+            let dt2 = buf + 1031u64
+            assert t_call(mut st, "InternetTimeToSystemTimeA", t_a3(name_va, dt2, 0u64)) == 1u64
+            assert (guest_rd_u16(dt2) ?? 0u16) == 2024u16 && (guest_rd_u16(dt2 + 6u64) ?? 0u16) == 29u16
+
+            // Gopher offline locator create/parse (unaligned + guard bytes).
+            let gh = buf + 1100u64
+            let gd = buf + 1140u64
+            let gs = buf + 1180u64
+            t_wr_w(gh, "127.0.0.1")
+            t_wr_w(gd, "Doc")
+            t_wr_w(gs, "/doc.txt")
+            let gl = buf + 1301u64
+            let go = buf + 1401u64
+            t_fill(buf + 1400u64, 200u64, 0x5Au8)
+            let gsa = t_stack(buf + 1700u64, [0x8000_0001u64, go, gl])
+            let _ = guest_wr_u32(gl, 80u32)
+            assert t_call(mut st, "GopherCreateLocatorW", Win64Args.from_regs(gh, 70u64, gd, gs, gsa)) == 1u64
+            assert (guest_rd_u8(buf + 1400u64) ?? 0u8) == 0x5Au8
+            assert t_rd_w(go) == "0Doc\t/doc.txt\t127.0.0.1\t70\t+\r\n"
+            assert t_call(mut st, "GopherGetLocatorTypeW", t_a2(go, st_va)) == 1u64
+            assert (guest_rd_u32(st_va) ?? 0u32) == 0x8000_0001u32
+
+            // Security.
+            assert t_call(mut st, "InternetErrorDlg", t_a4(0u64, 0x500u64, 12014u64, 8u64)) == ERROR_CANCELLED.to_u64()
+            let _ = guest_wr_u32(len_va, 64u32)
+            assert t_call(mut st, "InternetSecurityProtocolToStringA", t_a4(0x0400u64, name_va, len_va, 0u64)) == 1u64
+            assert t_rd_a(name_va) == "TLS 1.2"
+            let _ = guest_wr_u32(len_va, 64u32)
+            assert t_call(mut st, "InternetAlgIdToStringW", t_a4(0x6610u64, go, len_va, 0u64)) == 1u64
+            assert t_rd_w(go) == "AES 256"
+            assert t_call(mut st, "InternetQueryFortezzaStatus", t_a2(st_va, 0u64)) == 1u64
+            assert (guest_rd_u32(st_va) ?? 9u32) == 0u32
+            assert t_call(mut st, "InternetFortezzaCommand", t_a3(1u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "CreateMD5SSOHash", t_a4(url_va, 0u64, 0u64, name_va)) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            t_wr_a(url_va, "https://cert.invalid/")
+            assert t_call(mut st, "InternetGetSecurityInfoByURL", t_a3(url_va, buf + 1801u64, st_va)) == 1u64
+            assert (guest_rd_u64(buf + 1801u64) ?? 0u64) == 0x0000_0001_7000_0000u64
+            assert t_call(mut st, "InternetGetCertByURLA", t_a3(url_va, name_va, 256u64)) == 1u64
+            assert t_rd_a(name_va).contains("CN=example.invalid")
+            assert t_call(mut st, "ShowClientAuthCerts", t_a1(0x888u64)) == ERROR_CANCELLED.to_u64()
+        }
+    }
+}
+
+test "cookies privacy decisions netscape import export and p3p ordinals" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockWininetState { urlmon_policy: URLPOLICY_QUERY })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWininetHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // #118 FindP3PPolicySymbol
+            let sym_va = buf + 10u64
+            t_wr_a(sym_va, "NOI")
+            assert t_ord(mut st, 118u16, t_a1(sym_va)) != (-1i32).cast_unsigned().to_u64()
+            t_wr_a(sym_va, "BOGUS_XYZ")
+            assert t_ord(mut st, 118u16, t_a1(sym_va)) == (-1i32).cast_unsigned().to_u64()
+
+            // #116/#117 IsDomainLegalCookieDomain
+            let d1 = buf + 64u64
+            let d2 = buf + 128u64
+            t_wr_a(d1, "example.com")
+            t_wr_a(d2, "sub.example.com")
+            assert t_ord(mut st, 116u16, t_a2(d1, d2)) == 1u64
+            t_wr_a(d1, "co.uk")
+            t_wr_a(d2, "shop.co.uk")
+            assert t_ord(mut st, 116u16, t_a2(d1, d2)) == 0u64
+
+            // Per-site decisions (DOWNGRADE + expired deletion regression test).
+            t_wr_a(d1, "shop.example.com")
+            assert t_call(mut st, "InternetSetPerSiteCookieDecisionA", t_a2(d1, 4u64)) == 1u64
+            let dec_va = buf + 201u64
+            assert t_call(mut st, "InternetGetPerSiteCookieDecisionA", t_a2(d1, dec_va)) == 1u64
+            assert (guest_rd_u32(dec_va) ?? 0u32) == 4u32
+            let u_va = buf + 300u64
+            let v_va = buf + 400u64
+            let out_va = buf + 601u64
+            let len_va = buf + 501u64
+            t_wr_a(u_va, "https://shop.example.com/cart")
+            t_wr_a(v_va, "sid=abc; expires=Thu, 01 Jan 2099 00:00:00 GMT")
+            assert t_call(mut st, "InternetSetCookieExA", Win64Args.from_regs(u_va, 0u64, v_va, 0u64, t_stack(buf + 900u64, [0u64]))) == 4u64
+            // Deleting an expired cookie on a DOWNGRADE site must delete, not keep as session.
+            t_wr_a(v_va, "sid=; expires=Thu, 01 Jan 1970 00:00:00 GMT")
+            assert t_call(mut st, "InternetSetCookieExA", Win64Args.from_regs(u_va, 0u64, v_va, 0u64, t_stack(buf + 900u64, [0u64]))) == 4u64
+            let _ = guest_wr_u32(len_va, 256u32)
+            assert t_call(mut st, "InternetGetCookieA", t_a4(u_va, 0u64, out_va, len_va)) == 0u64
+            assert get_last_error() == ERROR_NO_MORE_ITEMS
+
+            // Accept site, set session + persistent, export/import (#109/#108), end browser session.
+            assert t_call(mut st, "InternetSetPerSiteCookieDecisionA", t_a2(d1, 1u64)) == 1u64
+            t_wr_a(v_va, "keep=1; expires=Thu, 01 Jan 2099 00:00:00 GMT")
+            assert t_call(mut st, "InternetSetCookieA", t_a3(u_va, 0u64, v_va)) == 1u64
+            t_wr_a(v_va, "sess=2")
+            assert t_call(mut st, "InternetSetCookieA", t_a3(u_va, 0u64, v_va)) == 1u64
+            let cpath = buf + 1000u64
+            t_wr_a(cpath, "C:\\Windows\\Temp\\cookies.txt")
+            assert t_ord(mut st, 109u16, t_a2(cpath, 0u64)) == 1u64
+            end_browser_session(mut st)
+            let _ = guest_wr_u32(len_va, 256u32)
+            assert t_call(mut st, "InternetGetCookieA", t_a4(u_va, 0u64, out_va, len_va)) == 1u64
+            assert t_rd_a(out_va) == "keep=1"
+            assert t_ord(mut st, 108u16, t_a1(cpath)) == 1u64
+
+            // Enum & clear decisions + PrivacySet/GetZonePreferenceW.
+            let _ = guest_wr_u32(len_va, 64u32)
+            assert t_call(mut st, "InternetEnumPerSiteCookieDecisionA", t_a4(out_va, len_va, dec_va, 0u64)) == 1u64
+            assert t_rd_a(out_va) == "example.com"
+            assert t_call(mut st, "InternetClearAllPerSiteCookieDecisions", t_a0()) == 1u64
+            assert t_call(mut st, "PrivacySetZonePreferenceW", t_a4(URLZONE_INTERNET.to_u64(), 0u64, 4u64, 0u64)) == 0u64
+            let tmpl_va = buf + 1201u64
+            assert t_call(mut st, "PrivacyGetZonePreferenceW", Win64Args.from_regs(URLZONE_INTERNET.to_u64(), 0u64, tmpl_va, 0u64, t_stack(buf + 900u64, [0u64]))) == 0u64
+            assert (guest_rd_u32(tmpl_va) ?? 0u32) == 4u32
+
+            // P3P #120..#123 via guest VFS file:// PRF + Policy + fragment + XSL + signal.
+            let prf_xml = "<META><POLICY-REFERENCES><POLICY-REF about=\"pol.xml#main\"><INCLUDE>/C:/p3p/*</INCLUDE></POLICY-REF></POLICY-REFERENCES></META>"
+            let pol_xml = "<POLICIES><POLICY name=\"main\" discuri=\"https://example.invalid/p\"><ENTITY><DATA-GROUP><DATA ref=\"#business.name\">Acme</DATA></DATA-GROUP></ENTITY><STATEMENT><CONSEQUENCE>Hi</CONSEQUENCE></STATEMENT></POLICY></POLICIES>"
+            let xsl_str = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template><p><xsl:value-of select=\"@name\"/>:<xsl:value-of select=\"business.name\"/></p></xsl:template></xsl:stylesheet>"
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                mock_stage_file(mut s, "C:\\p3p\\prf.xml", std.bytes.of_str(prf_xml).view_of())
+                mock_stage_file(mut s, "C:\\p3p\\pol.xml", std.bytes.of_str(pol_xml).view_of())
+            }
+            let loc_va = buf + 2000u64
+            let href_va = buf + 2100u64
+            let res_va = buf + 2201u64
+            let sig_va = buf + 2301u64
+            let pol_out = buf + 2401u64
+            t_wr_a(loc_va, "file:///C:/p3p/page.html")
+            t_wr_a(href_va, "P3P: policyref=\"prf.xml\"")
+            let _ = guest_wr_u64(res_va, loc_va)
+            let _ = guest_wr_u64(res_va + 8u64, 0u64)
+            let _ = guest_wr_u64(res_va + 16u64, href_va)
+            let _ = guest_wr_u64(res_va + 24u64, 0u64)
+            let _ = guest_wr_u64(res_va + 32u64, 0u64)
+            let _ = guest_wr_u64(sig_va + 16u64, 0x777u64)
+            assert t_ord(mut st, 120u16, t_a4(res_va, pol_out, 512u64, sig_va)) == P3P_IN_PROGRESS.to_u64()
+            let p3p_h = guest_rd_u64(sig_va + 32u64) ?? 0u64
+            assert p3p_h != 0u64
+            assert t_ord(mut st, 123u16, t_a1(p3p_h)) == P3P_SUCCESS.to_u64()
+            assert t_rd_a(pol_out) == "file:///C:/p3p/pol.xml#main"
+            assert t_ord(mut st, 122u16, t_a1(p3p_h)) == P3P_SUCCESS.to_u64()
+            assert t_ord(mut st, 123u16, t_a1(p3p_h)) == P3P_ERROR.to_u64()
+            let dest_fd = match WininetExtHost.vfs_open_file("C:\\Windows\\Temp\\p3p_out.xml", GENERIC_WRITE, 0u32, CREATE_ALWAYS, 0u32) {
+                .Ok(fd) => fd
+                _ => { assert false; return }
+            }
+            let xsl_va = buf + 3000u64
+            t_wr_w(xsl_va, xsl_str)
+            assert t_ord(mut st, 121u16, t_a4(pol_out, dest_fd, xsl_va, 0u64)) == P3P_SUCCESS.to_u64()
+            WininetExtHost.vfs_close_file(dest_fd)
+            let out_bytes = std.sync.Shared.with_mutex(mock) { s =>
+                if s.files.get_view("c:\\windows\\temp\\p3p_out.xml") is .Some(f) { f.data.clone() } else { Vec.new() }
+            }
+            assert (try std.text.from_utf8(out_bytes)).ok() == .Some("<p>main:Acme</p>")
+        }
+    }
+}
+
+test "url cache groups config containers leases nexus and ordinals 102 103" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockWininetState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWininetHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // #102 GetDiskInfoA
+            let dp = buf + 16u64
+            t_wr_a(dp, "C:\\")
+            let u_va = buf + 65u64
+            let f_va = buf + 73u64
+            let t_va = buf + 85u64
+            assert t_ord(mut st, 102u16, t_a4(dp, u_va, f_va, t_va)) == 1u64
+            assert (guest_rd_u32(u_va) ?? 0u32) == 1u32
+            assert (guest_rd_u64(f_va) ?? 0u64) == 4_000_000u64
+            assert (guest_rd_u64(t_va) ?? 0u64) == 10_000_000u64
+
+            // CreateUrlCacheEntryA -> write -> CommitUrlCacheEntryA -> Retrieve/Stream/Unlock -> #103.
+            let url_va = buf + 200u64
+            let path_va = buf + 400u64
+            let hdr_va = buf + 800u64
+            let url = "https://nexus.passport.com/rdr/pprdr.asp"
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nPassportURLs: DALogin=login.example.invalid/pp,DAReg=https://reg.example.invalid/,DARealm=Realm1\r\n\r\n"
+            t_wr_a(url_va, url)
+            t_wr_a(hdr_va, hdr)
+            let csa = t_stack(buf + 1200u64, [0u64])
+            assert t_call(mut st, "CreateUrlCacheEntryA", Win64Args.from_regs(url_va, 4u64, 0u64, path_va, csa)) == 1u64
+            let cache_path = t_rd_a(path_va)
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                let k = mock_norm_path(cache_path)
+                if s.files.remove(k) is .Some(vf) {
+                    mock_append_str(mut vf.data, "body")
+                    vf.modified_ns += 1u64
+                    s.files.insert(move k, move vf)
+                }
+            }
+            let future = 133_900_000_000_000_000u64
+            let cmsa = t_stack(buf + 1300u64, [NORMAL_CACHE_ENTRY.to_u64(), hdr_va, hdr.len(), 0u64, 0u64])
+            assert t_call(mut st, "CommitUrlCacheEntryA", Win64Args.from_regs(url_va, path_va, future, 0u64, cmsa)) == 1u64
+            assert t_call(mut st, "GetUrlCacheEntryInfoA", t_a3(url_va, 0u64, 0u64)) == 1u64
+            let exp_va = buf + 1401u64
+            assert t_call(mut st, "IsUrlCacheEntryExpiredA", t_a3(url_va, 0u64, exp_va)) == 0u64
+
+            // Stream read & unlock.
+            let info_va = buf + 2001u64
+            let sz_va = buf + 1501u64
+            let _ = guest_wr_u32(sz_va, 1024u32)
+            let sh = t_call(mut st, "RetrieveUrlCacheEntryStreamA", Win64Args.from_regs(url_va, info_va, sz_va, 0u64, csa))
+            assert sh != 0u64
+            let sbuf = buf + 3201u64
+            let slen = buf + 3301u64
+            let _ = guest_wr_u32(slen, 4u32)
+            assert t_call(mut st, "ReadUrlCacheEntryStream", Win64Args.from_regs(sh, 0u64, sbuf, slen, csa)) == 1u64
+            assert (guest_rd_u32(slen) ?? 0u32) == 4u32
+            assert t_rd_a(sbuf) == "body"
+            assert t_call(mut st, "UnlockUrlCacheEntryStream", t_a2(sh, 0u64)) == 1u64
+
+            // Cache snapshot + request lease + InternetLock/UnlockRequestFile.
+            let snap = cache_snapshot(mut st, url, 16u64)
+            assert snap.is_ok()
+            let .Ok(cr) = cached_response_open(mut st, url) else { assert false; return }
+            assert lease_commit(mut st, cr.lease_id, false, cr.header_gen).is_ok()
+            std.sync.Shared.with_mutex(mock) { mut s => s.req_leases.insert(0x600u64, cr.lease_id) }
+            let lh1_va = buf + 3401u64
+            let lh2_va = buf + 3421u64
+            assert t_call(mut st, "InternetLockRequestFile", t_a2(0x600u64, lh1_va)) == 1u64
+            assert t_call(mut st, "InternetLockRequestFile", t_a2(0x600u64, lh2_va)) == 1u64
+            let lh1 = guest_rd_u64(lh1_va) ?? 0u64
+            assert lh1 != 0u64 && lh1 == (guest_rd_u64(lh2_va) ?? 0u64)
+            lease_release(mut st, cr.lease_id)
+            assert t_call(mut st, "InternetUnlockRequestFile", t_a1(lh1)) == 1u64
+            assert t_call(mut st, "InternetUnlockRequestFile", t_a1(lh1)) == 1u64
+
+            // ForceNexusLookupExW.
+            let reg_va = buf + 4001u64
+            let nr_va = buf + 4501u64
+            let rlm_va = buf + 4601u64
+            let nc_va = buf + 4901u64
+            let _ = guest_wr_u32(nr_va, 128u32)
+            let _ = guest_wr_u32(nc_va, 128u32)
+            assert t_call(mut st, "ForceNexusLookupExW", Win64Args.from_regs(0u64, reg_va, nr_va, rlm_va, t_stack(buf + 5000u64, [nc_va]))) == 1u64
+            assert t_rd_w(reg_va) == "https://reg.example.invalid/"
+            assert t_rd_w(rlm_va) == "Realm1"
+
+            // Groups + quota + #103 + config + containers + header data.
+            let gid = t_call(mut st, "CreateUrlCacheGroup", t_a2(0u64, 0u64))
+            assert gid > 0u64
+            assert t_call(mut st, "SetUrlCacheEntryGroupA", Win64Args.from_regs(url_va, 0u64, gid, 0u64, t_stack(buf + 5100u64, [0u64, 0u64]))) == 1u64
+            let op_sa = t_stack(buf + 5200u64, [0u64, 0u64, 0u64, MOCK_CB_CACHE_OP, 0u64])
+            assert t_ord(mut st, 103u16, Win64Args.from_regs(0u64, 0u64, NORMAL_CACHE_ENTRY.to_u64(), gid, op_sa)) == 1u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.cache_op_urls.len() } == 1u64
+            let cfg_va = buf + 6001u64
+            let _ = guest_wr_u32(cfg_va, CACHE_CONFIG_SIZE_A)
+            assert t_call(mut st, "GetUrlCacheConfigInfoA", t_a3(cfg_va, 0u64, 0x100u64)) == 1u64
+            assert t_rd_a(cfg_va + 28u64).ends_with("\\IE\\")
+            let _ = guest_wr_u32(cfg_va + 4u64, 0u32)
+            let _ = guest_wr_u32(cfg_va + 8u64, 1024u32)
+            assert t_call(mut st, "SetUrlCacheConfigInfoA", t_a2(cfg_va, 0x800u64)) == 1u64
+            assert t_call(mut st, "SetUrlCacheHeaderData", t_a2(5u64, 99u64)) == 1u64
+            assert t_call(mut st, "IncrementUrlCacheHeaderData", t_a2(5u64, sz_va)) == 1u64
+            assert (guest_rd_u32(sz_va) ?? 0u32) == 100u32
+            let cn = buf + 7000u64
+            let cp = buf + 7100u64
+            t_wr_a(cn, "Custom")
+            t_wr_a(cp, "Custom:")
+            assert t_call(mut st, "CreateUrlCacheContainerA", Win64Args.from_regs(cn, cp, 0u64, 16u64, t_stack(buf + 7200u64, [0u64, 0u64, 0u64, 0u64]))) == 1u64
+            assert t_call(mut st, "DeleteUrlCacheContainerA", t_a2(cn, 0u64)) == 1u64
+            assert t_call(mut st, "DeleteUrlCacheGroup", t_a3(gid, 2u64, 0u64)) == 1u64
+            assert t_call(mut st, "GetUrlCacheEntryInfoA", t_a3(url_va, 0u64, 0u64)) == 0u64
+        }
+    }
+}
+
+test "upload webdav ftp and gopher plus loopback transport" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockWininetState {
+            tcp_ftp_port: 2121u16
+            tcp_ftp_data_port: 2122u16
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.tcp_scripts.insert("127.0.0.1:2122", std.bytes.of_str("type=file;size=5; hello.txt\r\ntype=dir; sub\r\n"))
+            s.tcp_scripts.insert("127.0.0.1:8070", std.bytes.of_str("0Readme\t/r\t127.0.0.1\t8070\t+\r\n.\r\n"))
+            s.tcp_scripts.insert("127.0.0.1:8071", std.bytes.of_str("+3\r\nabc"))
+            s.tcp_scripts.insert("127.0.0.1:8072", std.bytes.of_str("+-1\r\n+ADMIN:\r\n TTL: 42\r\n.\r\n"))
+            s.tcp_scripts.insert("127.0.0.1:8088", std.bytes.of_str("HTTP/1.1 200 OK\r\nDAV: 1, 2, <https://dav.invalid/a,b>\r\n\r\n"))
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWininetHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // Staged HTTP upload.
+            let hdr_va = buf + 16u64
+            let body_va = buf + 128u64
+            t_wr_w(hdr_va, "X-Test: 1\r\n")
+            t_wr_a(body_va, "hi")
+            let ib = buf + 201u64
+            let _ = guest_wr_u32(ib, 56u32)
+            let _ = guest_wr_u64(ib + 16u64, hdr_va)
+            let _ = guest_wr_u32(ib + 24u64, 0u32)
+            let _ = guest_wr_u64(ib + 32u64, body_va)
+            let _ = guest_wr_u32(ib + 40u64, 2u32)
+            let _ = guest_wr_u32(ib + 44u64, 4u32)
+            assert t_call(mut st, "HttpSendRequestExW", Win64Args.from_regs(0x500u64, ib, 0u64, 0u64, t_stack(buf + 300u64, [0u64]))) == 1u64
+            let wb = buf + 361u64
+            let _ = guest_wr_u32(wb, 56u32)
+            let _ = guest_wr_u64(wb + 32u64, body_va)
+            let _ = guest_wr_u32(wb + 40u64, 2u32)
+            assert t_call(mut st, "InternetWriteFileExA", t_a4(0x500u64, wb, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, "HttpEndRequestA", t_a4(0x500u64, 0u64, 0u64, 0u64)) == 1u64
+
+            // WebDAV #104 & #105.
+            let du = buf + 500u64
+            let dt = buf + 600u64
+            let df = buf + 701u64
+            t_wr_a(du, "http://127.0.0.1:8088/dav")
+            t_wr_a(dt, "<https://dav.invalid/a,b>")
+            assert t_ord(mut st, 104u16, Win64Args.from_regs(du, dt, df, 0u64, t_stack(buf + 740u64, [0u64]))) == 1u64
+            assert (guest_rd_u32(df) ?? 0u32) == 1u32
+            t_wr_w(du, "http://127.0.0.1:8088/dav")
+            t_wr_w(dt, "3")
+            assert t_ord(mut st, 105u16, Win64Args.from_regs(du, dt, df, 0u64, t_stack(buf + 740u64, [0u64]))) == 1u64
+            assert (guest_rd_u32(df) ?? 9u32) == 0u32
+
+            // FTP session, PWD, CWD, MLSD find, NOOP, close.
+            let host_va = buf + 1000u64
+            t_wr_a(host_va, "127.0.0.1")
+            let ftp = service_connect(mut st, 0x100u64, host_va, 2121u16, 1u32, 0x0800_0000u32, 0u64, ServiceConnectOpts {})
+            assert ftp != 0u64 && service_handle_kind(st, ftp) == .Some(2u32)
+            let pwd_va = buf + 1101u64
+            let plen = buf + 1301u64
+            let _ = guest_wr_u32(plen, 128u32)
+            assert t_call(mut st, "FtpGetCurrentDirectoryA", t_a3(ftp, pwd_va, plen)) == 1u64
+            assert t_rd_a(pwd_va) == "/pub/a\"b"
+            t_wr_a(pwd_va, "/pub")
+            assert t_call(mut st, "FtpSetCurrentDirectoryA", t_a2(ftp, pwd_va)) == 1u64
+            t_wr_a(pwd_va, "NOOP")
+            assert t_call(mut st, "FtpCommandA", Win64Args.from_regs(ftp, 0u64, 2u64, pwd_va, t_stack(buf + 1400u64, [0u64, 0u64]))) == 1u64
+            let fd_va = buf + 1501u64
+            let fh = t_call(mut st, "FtpFindFirstFileA", Win64Args.from_regs(ftp, 0u64, fd_va, 0u64, t_stack(buf + 1400u64, [0u64])))
+            assert fh != 0u64 && t_rd_a(fd_va + 44u64) == "hello.txt"
+            assert t_call(mut st, "InternetFindNextFileA", t_a2(fh, fd_va)) == 1u64
+            assert t_rd_a(fd_va + 44u64) == "sub"
+            assert (guest_rd_u8(fd_va) ?? 0u8) == 0x10u8
+            assert t_call(mut st, "InternetFindNextFileA", t_a2(fh, fd_va)) == 0u64
+            assert service_close(mut st, fh) == .Some(1i32)
+
+            // FTP FtpOpenFile + FtpGetFileSize + service_read + FtpGetFile/FtpPutFile temp file.
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.tcp_scripts.insert("127.0.0.1:2122", std.bytes.of_str("hello"))
+            }
+            t_wr_a(pwd_va, "a.bin")
+            let rf = t_call(mut st, "FtpOpenFileA", Win64Args.from_regs(ftp, pwd_va, GENERIC_READ.to_u64(), 2u64, t_stack(buf + 1400u64, [0u64])))
+            assert rf != 0u64
+            assert t_call(mut st, "FtpGetFileSize", t_a2(rf, 0u64)) == 5u64
+            assert service_read(mut st, rf, buf + 2201u64, 5u32, plen) == .Some(1i32)
+            assert (guest_rd_u32(plen) ?? 0u32) == 5u32
+            assert service_close(mut st, rf) == .Some(1i32)
+            let local_va = buf + 2300u64
+            t_wr_a(local_va, "C:\\Windows\\Temp\\dl.bin")
+            assert t_call(mut st, "FtpGetFileA", Win64Args.from_regs(ftp, pwd_va, local_va, 1u64, t_stack(buf + 1400u64, [0x80u64, 2u64, 0u64]))) == 1u64
+            assert t_call(mut st, "FtpPutFileA", Win64Args.from_regs(ftp, local_va, pwd_va, 2u64, t_stack(buf + 1400u64, [0u64]))) == 1u64
+            assert service_close(mut st, ftp) == .Some(1i32)
+
+            // Gopher menu, Gopher+ open, and GopherGetAttribute enumeration.
+            let g0 = service_connect(mut st, 0x100u64, host_va, 8070u16, 2u32, 0u32, 0u64, ServiceConnectOpts {})
+            assert g0 != 0u64
+            let gf = t_call(mut st, "GopherFindFirstFileA", Win64Args.from_regs(g0, 0u64, 0u64, buf + 3001u64, t_stack(buf + 1400u64, [0u64, 0u64])))
+            assert gf != 0u64 && t_rd_a(buf + 3001u64) == "Readme"
+            assert service_close(mut st, gf) == .Some(1i32)
+            assert service_close(mut st, g0) == .Some(1i32)
+
+            let g1 = service_connect(mut st, 0x100u64, host_va, 8071u16, 2u32, 0u32, 0u64, ServiceConnectOpts {})
+            let gloc = buf + 4000u64
+            let gview = buf + 4100u64
+            t_wr_a(gloc, "0Readme\t/r\t127.0.0.1\t8071\t+\r\n")
+            t_wr_a(gview, "text/plain")
+            let gof = t_call(mut st, "GopherOpenFileA", Win64Args.from_regs(g1, gloc, gview, 0u64, t_stack(buf + 1400u64, [0u64])))
+            assert gof != 0u64
+            assert service_available(mut st, gof, plen, 0u32, 0u64) == .Some(1i32)
+            assert (guest_rd_u32(plen) ?? 0u32) == 3u32
+            assert service_close(mut st, g1) == .Some(1i32)
+
+            let g2 = service_connect(mut st, 0x100u64, host_va, 8072u16, 2u32, 0u32, 0u64, ServiceConnectOpts {})
+            t_wr_a(gloc, "0Readme\t/r\t127.0.0.1\t8072\t+\r\n")
+            t_wr_a(gview, "+ADMIN")
+            let asa = t_stack(buf + 1400u64, [512u64, plen, MOCK_CB_GOPHER_ATTR, 0u64])
+            assert t_call(mut st, "GopherGetAttributeA", Win64Args.from_regs(g2, gloc, gview, buf + 4201u64, asa)) == 1u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.gopher_attr_ids.len() } == 1u64
+            assert service_close(mut st, g2) == .Some(1i32)
+        }
+    }
+}

@@ -1,0 +1,1330 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/{cache_containers,cache_request,nexus597}.rs
+// and crates/win32-rt/src/misc/winhttp/{cache,http}.rs (adapted from Wine 12.0-rc2
+// dlls/wininet/{urlcache,internet,http}.c and include/{wininet,winineti}.h).
+// Copyright 1999 Corel Corporation, 2000 Ulrich Czekalla, 2001, 2002 CodeWeavers
+// (Eric Kohl and Aric Stewart), 2002 Jaco Greeff, 2002 TransGaming Technologies Inc.,
+// 2003-2008 Robert Shearman, 2004 Mike McCormack, 2011 Jacek Caban,
+// and the Wine project authors.
+
+/// WinINet cache containers, 32-word header data, cache notifications, legacy
+/// maintenance entry points, explicit `FROM_CACHE` request leases & locks,
+/// HTTP response-header validation (`parse_http_response_headers` /
+/// `fresh_cached_header`), and `ForceNexusLookup{,ExW}`.
+namespace win32_wininet_ext
+
+priv const HDR_IDX_CONTAINER_VER: u64 = 1u64
+priv const HDR_IDX_COOKIE_VER: u64 = 2u64
+priv const HDR_IDX_TARGET: u64 = 3u64
+priv const HDR_IDX_MESSAGE: u64 = 4u64
+priv const HDR_IDX_READS: u64 = 9u64
+priv const HDR_IDX_WRITES: u64 = 10u64
+priv const HDR_IDX_FILTER: u64 = 21u64
+
+priv const CACHE_NOTIFY_ADD: u32 = 1u32
+priv const CACHE_NOTIFY_DELETE: u32 = 2u32
+priv const CACHE_NOTIFY_UPDATE: u32 = 4u32
+priv const CACHE_NOTIFY_STICKY: u32 = 16u32
+priv const CACHE_NOTIFY_UNSTICKY: u32 = 32u32
+priv const CACHE_NOTIFY_ALL: u32 = 1u32 | 2u32 | 4u32 | 16u32 | 32u32
+
+priv const CONTAINER_INFO_SIZE: u64 = 40u64
+priv const CONTAINER_FIXED_COST: u64 = 56u64
+priv const MAX_LEASE_BODY: u64 = 64u64 * 1024u64 * 1024u64
+priv const HTTP_MAX_HEADER_BYTES: u64 = 512u64 * 1024u64
+
+priv const COMPLETE_CACHE_FLAGS: u32 = NORMAL_CACHE_ENTRY
+    | STICKY_CACHE_ENTRY
+    | EDITED_CACHE_ENTRY
+    | TRACK_OFFLINE_CACHE_ENTRY
+    | TRACK_ONLINE_CACHE_ENTRY
+    | INSTALLED_CACHE_ENTRY
+
+priv const NEXUS_URL: str = "https://nexus.passport.com/rdr/pprdr.asp"
+
+priv struct CacheContainer {
+    name: str
+    prefix: str
+    limit: u64
+}
+
+priv fn cache_container_dup(c: CacheContainer) -> CacheContainer {
+    CacheContainer { name: c.name.clone(), prefix: c.prefix.clone(), limit: c.limit }
+}
+
+priv fn container_cost(c: CacheContainer) -> u64 {
+    CONTAINER_FIXED_COST + c.name.len() + c.prefix.len()
+}
+
+@derive(Copy, Eq, Show)
+priv struct CacheNotice {
+    hwnd: u64
+    message: u32
+    group: i64
+    events: u32
+}
+
+priv struct ContainerCursor {
+    entries: Vec<CacheContainer>
+    next: u64
+}
+
+priv struct ContainerRegistry {
+    custom: Vec<CacheContainer>
+    data: [u32; 32]
+    notify: Option<CacheNotice>
+}
+
+priv fn container_registry_new() -> ContainerRegistry {
+    let data: [u32; 32] = [
+        0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    ContainerRegistry { custom: Vec.new(), data, notify: .None }
+}
+
+priv fn ContainerRegistry.increment(mut r: ContainerRegistry, idx: u64) -> u32 {
+    r.data[idx] = wrap_add32(r.data[idx], 1u32)
+    r.data[idx]
+}
+
+priv fn container_note_read(mut r: ContainerRegistry) {
+    let _ = r.increment(HDR_IDX_READS)
+}
+
+priv fn container_find_prefix_ci(r: ContainerRegistry, prefix: str) -> Option<str> {
+    for c in r.custom {
+        if str_eq_ignore_ascii_case(c.prefix, prefix) { return .Some(c.prefix.clone()) }
+    }
+    .None
+}
+
+priv fn ContainerRegistry.snapshot(r: ContainerRegistry) -> ContainerCursor {
+    let entries: Vec<CacheContainer> = Vec.new()
+    entries.push(CacheContainer { name: "Content", prefix: "", limit: 0u64 })
+    entries.push(CacheContainer { name: "History", prefix: "Visited:", limit: 0u64 })
+    entries.push(CacheContainer { name: "Cookies", prefix: "Cookie:", limit: 0u64 })
+    for c in r.custom { entries.push(cache_container_dup(c)) }
+    ContainerCursor { entries: move entries, next: 0u64 }
+}
+
+priv fn ContainerRegistry.take_notice(
+    mut r: ContainerRegistry,
+    op: u32,
+    groups_opt: Option<Set<i64>>,
+) -> Option<CacheNotice> {
+    let _ = r.increment(HDR_IDX_WRITES)
+    let .Some(notice) = r.notify else { return .None }
+    notice.events &= op
+    if notice.events == 0u32 { return .None }
+    if notice.group != 0i64 {
+        let .Some(gs) = groups_opt else { return .None }
+        if !gs.contains(notice.group) { return .None }
+    }
+    .Some(notice)
+}
+
+priv fn is_builtin_container_name(name: str) -> bool {
+    str_eq_ignore_ascii_case(name, "Content")
+        || str_eq_ignore_ascii_case(name, "History")
+        || str_eq_ignore_ascii_case(name, "Cookies")
+}
+
+priv fn cache_note_cookie_changed(mut st: WininetExtState) {
+    let _ = st.cache.containers.increment(HDR_IDX_COOKIE_VER)
+}
+
+priv fn cache_check_container(c: CacheState, key: str, bytes: u64) -> Result<(), u32> {
+    let matched_idx = c.containers.custom.len()
+    for i in 0u64..c.containers.custom.len() {
+        if key.starts_with(c.containers.custom[i].prefix) {
+            matched_idx = i
+            break
+        }
+    }
+    if matched_idx >= c.containers.custom.len() { return .Ok(()) }
+    let rule_prefix = c.containers.custom[matched_idx].prefix.clone()
+    let rule_limit = c.containers.custom[matched_idx].limit
+    let .Some(left) = checked_sub64(rule_limit, bytes) else { return .Err(ERROR_DISK_FULL) }
+    for k in c.entries.keys_view() {
+        if k != key && k.starts_with(rule_prefix) {
+            if c.entries.get_view(k) is .Some(e) {
+                let .Some(nl) = checked_sub64(left, entry_file_size(e)) else { return .Err(ERROR_DISK_FULL) }
+                left = nl
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cache_default_content_path(path: str) -> Result<(), u32> needs { WininetExtHost } {
+    let current = match cache_directory(0x20i32) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    if str_eq_ignore_ascii_case(current, str_trim_end_byte(path, 92u8)) {
+        .Ok(())
+    } else {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn create_url_cache_container(
+    mut st: WininetExtState,
+    name_va: u64,
+    prefix_va: u64,
+    path_va: u64,
+    kb: u32,
+    kind: u32,
+    options: u32,
+    buf_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if options != 0u32 || buf_va != 0u64 || size_va != 0u64 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let name = match guest_text(name_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    let prefix = match guest_text(prefix_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    if name.is_empty()
+        || prefix.is_empty()
+        || name.len() >= 260u64
+        || prefix.len() > 2084u64
+        || str_has_ctrl(name)
+        || str_has_ctrl(prefix)
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    if kind != 0u32 && kind != NORMAL_CACHE_ENTRY {
+        return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    if path_va != 0u64 {
+        let p = match guest_text(path_va, wide) {
+            .Ok(s) => move s
+            .Err(e) => return fail_err(e)
+        }
+        match cache_default_content_path(p) {
+            .Ok(_) => {}
+            .Err(e) => return fail_err(e)
+        }
+    }
+    if is_builtin_container_name(name)
+        || prefix.starts_with("Visited:")
+        || prefix.starts_with("Cookie:")
+    {
+        return fail_err(ERROR_ALREADY_EXISTS)
+    }
+    for c in st.cache.containers.custom {
+        if str_eq_ignore_ascii_case(c.name, name)
+            || str_eq_ignore_ascii_case(c.prefix, prefix)
+            || c.prefix.starts_with(prefix)
+            || prefix.starts_with(c.prefix)
+        {
+            return fail_err(ERROR_ALREADY_EXISTS)
+        }
+    }
+    for k in st.cache.entries.keys_view() {
+        if k.starts_with(prefix) { return fail_err(ERROR_SHARING_VIOLATION) }
+    }
+    for rk in st.cache.reservations.keys_view() {
+        if st.cache.reservations.get_view(rk) is .Some(r) {
+            if r.key.starts_with(prefix) { return fail_err(ERROR_SHARING_VIOLATION) }
+        }
+    }
+    let limit = if kb == 0u32 { st.cache.content_limit } else { 1024u64 * kb.to_u64() }
+    let value = CacheContainer { name: move name, prefix: move prefix, limit }
+    let cost = container_cost(value)
+    if sat_add64(st.cache.bytes, cost) > MAX_CACHE_INDEX_BYTES {
+        return fail_err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    st.cache.bytes += cost
+    st.cache.containers.custom.push(move value)
+    let _ = st.cache.containers.increment(HDR_IDX_CONTAINER_VER)
+    WIN32_TRUE
+}
+
+priv fn delete_url_cache_container(
+    mut st: WininetExtState,
+    name_va: u64,
+    options: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let name = match guest_text(name_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    if options != 0u32 || name.is_empty() { return fail_err(ERROR_INVALID_PARAMETER) }
+    if is_builtin_container_name(name) { return fail_err(ERROR_ACCESS_DENIED) }
+    let found_idx = st.cache.containers.custom.len()
+    for i in 0u64..st.cache.containers.custom.len() {
+        if str_eq_ignore_ascii_case(st.cache.containers.custom[i].name, name) {
+            found_idx = i
+            break
+        }
+    }
+    if found_idx >= st.cache.containers.custom.len() { return fail_err(ERROR_FILE_NOT_FOUND) }
+    let prefix = st.cache.containers.custom[found_idx].prefix.clone()
+    for k in st.cache.entries.keys_view() {
+        if k.starts_with(prefix) { return fail_err(ERROR_DIR_NOT_EMPTY) }
+    }
+    for rk in st.cache.reservations.keys_view() {
+        if st.cache.reservations.get_view(rk) is .Some(r) {
+            if r.key.starts_with(prefix) { return fail_err(ERROR_DIR_NOT_EMPTY) }
+        }
+    }
+    let removed_cost = container_cost(st.cache.containers.custom[found_idx])
+    let old = std.mem.take(mut st.cache.containers.custom)
+    let kept: Vec<CacheContainer> = Vec.new()
+    let idx = 0u64
+    for item in old {
+        if idx != found_idx { kept.push(cache_container_dup(item)) }
+        idx += 1u64
+    }
+    st.cache.containers.custom = move kept
+    st.cache.bytes = sat_sub64(st.cache.bytes, removed_cost)
+    let _ = st.cache.containers.increment(HDR_IDX_CONTAINER_VER)
+    WIN32_TRUE
+}
+
+priv fn encode_z_bytes(s: str, wide: bool) -> Vec<u8> {
+    if wide {
+        let out = win32_rt_base.utf8_to_utf16le(s)
+        vec_push_u16(mut out, 0u16)
+        move out
+    } else {
+        let out = std.bytes.of_str(s)
+        out.push(0u8)
+        move out
+    }
+}
+
+priv fn cont_cursor_next(
+    mut cur: ContainerCursor,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    if size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if cur.next >= cur.entries.len() { return .Err(ERROR_NO_MORE_ITEMS) }
+    let item = cache_container_dup(cur.entries[cur.next])
+    let name_b = encode_z_bytes(item.name, wide)
+    let pfx_b = encode_z_bytes(item.prefix, wide)
+    let total = CONTAINER_INFO_SIZE + name_b.len() + pfx_b.len()
+    let needed = total.to_u32()
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    let _ = guest_wr_u32(size_va, needed)
+    if out_va == 0u64 || cap < needed { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    let name_ptr = out_va + CONTAINER_INFO_SIZE
+    let pfx_ptr = name_ptr + name_b.len()
+    let hdr = vec_zeros(CONTAINER_INFO_SIZE)
+    vec_put_u64(mut hdr, 8u64, name_ptr)
+    vec_put_u64(mut hdr, 16u64, pfx_ptr)
+    let _ = guest_write_slice(out_va, hdr.view_of())
+    let _ = guest_write_slice(name_ptr, name_b.view_of())
+    let _ = guest_write_slice(pfx_ptr, pfx_b.view_of())
+    cur.next += 1u64
+    .Ok(())
+}
+
+priv fn find_first_url_cache_container(
+    mut st: WininetExtState,
+    modified_va: u64,
+    out_va: u64,
+    size_va: u64,
+    options: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if modified_va == 0u64 || size_va == 0u64 || (options & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let version = st.cache.containers.data[HDR_IDX_CONTAINER_VER]
+    if (options & 1u32) != 0u32 && (guest_rd_u32(modified_va) ?? 0u32) == version {
+        set_last_error(ERROR_INTERNET_NO_NEW_CONTAINERS)
+        return 0u64
+    }
+    let view = st.cache.containers.snapshot()
+    match cont_cursor_next(mut view, out_va, size_va, wide) {
+        .Ok(_) => {
+            let _ = guest_wr_u32(modified_va, version)
+            let h = cache_alloc_handle(mut st.cache.next_cont_enum_seq, CACHE_CONT_ENUM_HANDLE_BASE)
+            st.cache.cont_enums.insert(h, move view)
+            h
+        }
+        .Err(code) => {
+            set_last_error(code)
+            0u64
+        }
+    }
+}
+
+priv fn find_next_url_cache_container(
+    mut st: WininetExtState,
+    handle: u64,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cur) = st.cache.cont_enums.remove(handle) else {
+        return fail_err(ERROR_INVALID_HANDLE)
+    }
+    let res = cont_cursor_next(mut cur, out_va, size_va, wide)
+    st.cache.cont_enums.insert(handle, move cur)
+    cache_result(res)
+}
+
+priv fn containers_close(mut st: WininetExtState, handle: u64) -> bool {
+    st.cache.cont_enums.remove(handle).is_some()
+}
+
+priv fn get_url_cache_header_data(
+    st: WininetExtState,
+    index: u32,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index >= 32u32 || value_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u32(value_va, st.cache.containers.data[index.to_u64()])
+    WIN32_TRUE
+}
+
+priv fn set_url_cache_header_data(
+    mut st: WininetExtState,
+    index: u32,
+    value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index >= 32u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let idx = index.to_u64()
+    st.cache.containers.data[idx] = value
+    if idx == HDR_IDX_TARGET || idx == HDR_IDX_MESSAGE || idx == HDR_IDX_FILTER {
+        st.cache.containers.notify = .None
+    }
+    WIN32_TRUE
+}
+
+priv fn increment_url_cache_header_data(
+    mut st: WininetExtState,
+    index: u32,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if index >= 32u32 || value_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let idx = index.to_u64()
+    if idx == HDR_IDX_TARGET || idx == HDR_IDX_MESSAGE || idx == HDR_IDX_FILTER {
+        st.cache.containers.notify = .None
+    }
+    let next_val = st.cache.containers.increment(idx)
+    let _ = guest_wr_u32(value_va, next_val)
+    WIN32_TRUE
+}
+
+priv fn register_url_cache_notification(
+    mut st: WininetExtState,
+    hwnd: u64,
+    message: u32,
+    group: i64,
+    events: u32,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let notice: Option<CacheNotice> = if hwnd == 0u64 {
+        .None
+    } else {
+        if message < 0x400u32 || message > 0xFFFFu32 || events == 0u32 {
+            return fail_err(ERROR_INVALID_PARAMETER)
+        }
+        if (events & (0xFFFF_FFFFu32 ^ CACHE_NOTIFY_ALL)) != 0u32 {
+            return fail_err(ERROR_NOT_SUPPORTED)
+        }
+        if !WininetExtHost.is_window(hwnd) {
+            return fail_err(ERROR_INVALID_WINDOW_HANDLE)
+        }
+        .Some(CacheNotice { hwnd, message, group, events })
+    }
+    if notice.is_some() && group != 0i64 && !st.cache.groups.contains(group) {
+        return fail_err(ERROR_FILE_NOT_FOUND)
+    }
+    st.cache.containers.notify = notice
+    if notice is .Some(n) {
+        st.cache.containers.data[HDR_IDX_TARGET] = (n.hwnd & 0xFFFF_FFFFu64).to_u32()
+        st.cache.containers.data[HDR_IDX_MESSAGE] = n.message
+        st.cache.containers.data[HDR_IDX_FILTER] = n.events
+    } else {
+        st.cache.containers.data[HDR_IDX_TARGET] = 0u32
+        st.cache.containers.data[HDR_IDX_MESSAGE] = 0u32
+        st.cache.containers.data[HDR_IDX_FILTER] = 0u32
+    }
+    WIN32_TRUE
+}
+
+priv fn post_cache_notice(
+    notice: Option<CacheNotice>,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if notice is .Some(ev) {
+        let saved = get_last_error()
+        let _ = WininetExtHost.post_message_w(ev.hwnd, ev.message, ev.events.to_u64(), ev.group)
+        set_last_error(saved)
+    }
+}
+
+priv fn containers_commit(
+    mut st: WininetExtState,
+    move key: str,
+    move entry: CacheEntry,
+    name_opt: Option<str>,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let existed = false
+    let groups_opt: Option<Set<i64>> = .None
+    if st.cache.entries.get_view(key) is .Some(old) {
+        existed = true
+        groups_opt = .Some(clone_i64_set(old.groups))
+    }
+    let event = if existed { CACHE_NOTIFY_UPDATE } else { CACHE_NOTIFY_ADD }
+    match cache_commit_inner(mut st.cache, move key, move entry, name_opt) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let notice = st.cache.containers.take_notice(event, groups_opt)
+    post_cache_notice(notice)
+    .Ok(())
+}
+
+priv fn containers_remove(
+    mut st: WininetExtState,
+    key: str,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let groups_opt: Option<Set<i64>> = if st.cache.entries.get_view(key) is .Some(old) {
+        .Some(clone_i64_set(old.groups))
+    } else {
+        .None
+    }
+    match cache_delete_inner(mut st.cache, key) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let notice = st.cache.containers.take_notice(CACHE_NOTIFY_DELETE, groups_opt)
+    post_cache_notice(notice)
+    .Ok(())
+}
+
+priv fn containers_updated(
+    mut st: WininetExtState,
+    move groups: Set<i64>,
+    old_kind: u32,
+    new_kind: u32,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let changed = if ((old_kind ^ new_kind) & STICKY_CACHE_ENTRY) == 0u32 {
+        0u32
+    } else if (new_kind & STICKY_CACHE_ENTRY) != 0u32 {
+        CACHE_NOTIFY_STICKY
+    } else {
+        CACHE_NOTIFY_UNSTICKY
+    }
+    let notice = st.cache.containers.take_notice(CACHE_NOTIFY_UPDATE | changed, .Some(move groups))
+    post_cache_notice(notice)
+}
+
+priv fn cache_load_inner(mut st: WininetExtState) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let kinds: [u32; 3] = [NORMAL_CACHE_ENTRY, COOKIE_CACHE_ENTRY, URLHISTORY_CACHE_ENTRY]
+    for kind in kinds {
+        match cache_directory(cache_folder_csidl(kind)) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    for kind in kinds {
+        cache_retry_retired(mut st.cache, kind)
+    }
+    .Ok(())
+}
+
+priv fn load_url_cache_content(mut st: WininetExtState) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    cache_result(cache_load_inner(mut st))
+}
+
+priv fn run_once_url_cache(mut st: WininetExtState, cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if cmd_va != 0u64 && (guest_rd_u8(cmd_va) ?? 0u8) != 0u8 {
+        return ERROR_NOT_SUPPORTED
+    }
+    match cache_load_inner(mut st) {
+        .Ok(_) => 0u32
+        .Err(e) => e
+    }
+}
+
+priv fn update_url_cache_content_path(
+    mut st: WininetExtState,
+    path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let path = match guest_text(path_va, false) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    match cache_default_content_path(path) {
+        .Ok(_) => {}
+        .Err(e) => return fail_err(e)
+    }
+    cache_result(cache_load_inner(mut st))
+}
+
+priv fn delete_ie3_cache(cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if cmd_va != 0u64 && (guest_rd_u8(cmd_va) ?? 0u8) != 0u8 {
+        return ERROR_NOT_SUPPORTED
+    }
+    match cache_directory(0x20i32) {
+        .Ok(_) => ERROR_FILE_NOT_FOUND
+        .Err(e) => e
+    }
+}
+
+priv fn delete_wpad_cache_for_networks(reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    fail_err(ERROR_NOT_FOUND)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit FROM_CACHE request leases & Internet{Lock,Unlock}RequestFile
+// ---------------------------------------------------------------------------
+
+priv struct RequestLease {
+    id: u64
+    key: str
+    file: CacheFile
+    fd: u64
+    accepted: bool
+    host_held: bool
+    lock_count: u32
+}
+
+/// Snapshot returned by `cached_response_open` for HTTP / Nexus callers.
+@derive(Eq, Show)
+pub struct CachedResponseData {
+    pub lease_id: u64
+    pub path: str
+    pub header: Vec<u8>
+    pub header_gen: u64
+    pub body: Vec<u8>
+}
+
+priv fn lease_entry_eligible(entry: CacheEntry, existing: bool) -> Result<(), u32> needs { WininetExtHost } {
+    let exp = entry.expires
+    if (entry.pending_delete && !existing)
+        || (exp != 0u64 && exp <= WininetExtHost.now_filetime())
+        || entry.file.is_none()
+    {
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    if (entry.kind & NORMAL_CACHE_ENTRY) == 0u32
+        || (entry.kind & (0xFFFF_FFFFu32 ^ COMPLETE_CACHE_FLAGS)) != 0u32
+    {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if entry.header.is_empty() {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    .Ok(())
+}
+
+priv fn read_whole_open_file(fd: u64, expected_len: u64) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let out: Vec<u8> = Vec.with_capacity(expected_len)
+    let offset = 0u64
+    while offset < expected_len {
+        let want = std.num.min(expected_len - offset, std.u32.MAX.to_u64()).to_u32()
+        let chunk = match WininetExtHost.vfs_read_file(fd, want) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+            .Unavailable => return .Err(ERROR_INVALID_HANDLE)
+        }
+        if chunk.is_empty() || chunk.len() > expected_len - offset {
+            return .Err(ERROR_HANDLE_EOF)
+        }
+        vec_append_bytes(mut out, chunk.view_of())
+        offset += chunk.len()
+    }
+    .Ok(move out)
+}
+
+priv fn lease_drop_if_unused(
+    mut st: WininetExtState,
+    lease_id: u64,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(lease) = st.cache.leases.remove(lease_id) else { return }
+    if lease.host_held || lease.lock_count > 0u32 {
+        st.cache.leases.insert(lease_id, move lease)
+        return
+    }
+    let saved = get_last_error()
+    if lease.fd != 0u64 { WininetExtHost.vfs_close_file(lease.fd) }
+    let _ = cache_unlock_inner(mut st.cache, lease.key, true)
+    set_last_error(saved)
+}
+
+/// Read a verified snapshot of a committed `NORMAL_CACHE_ENTRY` (no HTTP headers required).
+/// Passing `max == 0` returns only the verified backing file path.
+pub fn cache_snapshot(
+    mut st: WininetExtState,
+    url: str,
+    max: u64,
+) -> Result<(str, Vec<u8>), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let key = match cache_convert_host(url, true) {
+        .Ok(k) => move k
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = st.cache.entries.remove(key) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    if entry.pending_delete || (entry.kind & NORMAL_CACHE_ENTRY) == 0u32 {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    let .Some(file) = clone_opt_cache_file(entry.file) else {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    if max != 0u64 && file.stamp.size > std.num.min(max, MAX_LEASE_BODY) {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if entry_uses(entry) == std.u32.MAX {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_TOO_MANY_OPEN_FILES)
+    }
+    let fd = match cache_file_open(file, false) {
+        .Ok(h) => h
+        .Err(e) => {
+            st.cache.entries.insert(move key, move entry)
+            return .Err(e)
+        }
+    }
+    entry.stream_uses += 1u32
+    st.cache.entries.insert(key.clone(), move entry)
+    let read_res: Result<Vec<u8>, u32> = if max == 0u64 {
+        .Ok(Vec.new())
+    } else {
+        read_whole_open_file(fd, file.stamp.size)
+    }
+    let verify_res = cache_file_verify_open(file, fd)
+    let saved = get_last_error()
+    WininetExtHost.vfs_close_file(fd)
+    let _ = cache_unlock_inner(mut st.cache, key, true)
+    set_last_error(saved)
+    let bytes = match read_res {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    match verify_res {
+        .Ok(_) => .Ok((file.name.clone(), move bytes))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Open an explicit `FROM_CACHE` lease for `url`. Caller owns `host_held` until `lease_release`.
+pub fn cached_response_open(
+    mut st: WininetExtState,
+    url: str,
+) -> Result<CachedResponseData, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match zone_is_https(url) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let key = match cache_convert_host(url, true) {
+        .Ok(k) => move k
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = st.cache.entries.remove(key) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    match lease_entry_eligible(entry, false) {
+        .Ok(_) => {}
+        .Err(e) => {
+            st.cache.entries.insert(move key, move entry)
+            return .Err(e)
+        }
+    }
+    if entry.header.contains(0u8) {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    let .Some(file) = clone_opt_cache_file(entry.file) else {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    if file.stamp.size > MAX_LEASE_BODY {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if entry_uses(entry) == std.u32.MAX {
+        st.cache.entries.insert(move key, move entry)
+        return .Err(ERROR_TOO_MANY_OPEN_FILES)
+    }
+    let fd = match cache_file_open(file, false) {
+        .Ok(h) => h
+        .Err(e) => {
+            st.cache.entries.insert(move key, move entry)
+            return .Err(e)
+        }
+    }
+    let lease_id = cache_alloc_handle(mut st.cache.next_lock_seq, CACHE_LOCK_HANDLE_BASE)
+    let header = entry.header.clone()
+    let header_gen = entry.header_gen
+    entry.stream_uses += 1u32
+    st.cache.entries.insert(key.clone(), move entry)
+    let path = file.name.clone()
+    let body_res = read_whole_open_file(fd, file.stamp.size)
+    let ver_res = cache_file_verify_open(file, fd)
+    match body_res {
+        .Ok(body) => match ver_res {
+            .Ok(_) => {
+                st.cache.leases.insert(
+                    lease_id,
+                    RequestLease {
+                        id: lease_id
+                        key: move key
+                        file: move file
+                        fd
+                        accepted: false
+                        host_held: true
+                        lock_count: 0u32
+                    },
+                )
+                .Ok(CachedResponseData { lease_id, path: move path, header: move header, header_gen, body: move body })
+            }
+            .Err(e) => {
+                let saved = get_last_error()
+                WininetExtHost.vfs_close_file(fd)
+                let _ = cache_unlock_inner(mut st.cache, key, true)
+                set_last_error(saved)
+                .Err(e)
+            }
+        }
+        .Err(e) => {
+            let saved = get_last_error()
+            WininetExtHost.vfs_close_file(fd)
+            let _ = cache_unlock_inner(mut st.cache, key, true)
+            set_last_error(saved)
+            .Err(e)
+        }
+    }
+}
+
+/// Validate and commit (accept) a `FROM_CACHE` lease, recording a single cache hit.
+pub fn lease_commit(
+    mut st: WininetExtState,
+    lease_id: u64,
+    implicit: bool,
+    expected_header_gen: u64,
+) -> Result<(), u32> needs { WininetExtHost } {
+    let .Some(lease) = st.cache.leases.remove(lease_id) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(entry) = st.cache.entries.remove(lease.key) else {
+        st.cache.leases.insert(lease_id, move lease)
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    let err_code = match cache_file_verify_open(lease.file, lease.fd) {
+        .Ok(_) => match lease_entry_eligible(entry, false) {
+            .Ok(_) => {
+                if implicit && (entry.expires == 0u64 || entry.header_gen != expected_header_gen) {
+                    ERROR_FILE_NOT_FOUND
+                } else {
+                    0u32
+                }
+            }
+            .Err(e) => e
+        }
+        .Err(e) => e
+    }
+    if err_code == 0u32 && !lease.accepted {
+        lease.accepted = true
+        entry.hits = wrap_add32(entry.hits, 1u32)
+        entry.accessed = WininetExtHost.now_filetime()
+    }
+    let k = lease.key.clone()
+    st.cache.entries.insert(move k, move entry)
+    st.cache.leases.insert(lease_id, move lease)
+    if err_code == 0u32 { .Ok(()) } else { .Err(err_code) }
+}
+
+/// Verify that an already-accepted lease and its backing file remain valid.
+pub fn lease_verify(st: WininetExtState, lease_id: u64) -> Result<(), u32> needs { WininetExtHost } {
+    let .Some(lease) = st.cache.leases.get_view(lease_id) else { return .Err(ERROR_INVALID_HANDLE) }
+    if !lease.accepted { return .Err(ERROR_INVALID_HANDLE) }
+    let file = cache_file_dup(lease.file)
+    let fd = lease.fd
+    let key = lease.key.clone()
+    match cache_file_verify_open(file, fd) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = st.cache.entries.get_view(key) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    lease_entry_eligible(entry, true)
+}
+
+/// Return the backing cache filename for an active lease (for `INTERNET_OPTION_DATAFILE_NAME`).
+pub fn lease_path(st: WininetExtState, lease_id: u64) -> Option<str> {
+    if st.cache.leases.get_view(lease_id) is .Some(lease) {
+        .Some(lease.file.name.clone())
+    } else {
+        .None
+    }
+}
+
+/// Release the caller's ownership reference on `lease_id` (retires when `lock_count == 0`).
+pub fn lease_release(
+    mut st: WininetExtState,
+    lease_id: u64,
+) needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(lease) = st.cache.leases.remove(lease_id) else { return }
+    lease.host_held = false
+    st.cache.leases.insert(lease_id, move lease)
+    lease_drop_if_unused(mut st, lease_id)
+}
+
+priv fn internet_lock_request_file(
+    mut st: WininetExtState,
+    request: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if out_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    if !is_accessible(out_va, 8u64, true) { return fail_err(ERROR_NOACCESS) }
+    let lease_res: Result<u64, u32> = match WininetExtHost.request_cache_lease_id(request) {
+        .Ok(lid) => match lease_verify(st, lid) {
+            .Ok(_) => {
+                let .Some(lease) = st.cache.leases.remove(lid) else {
+                    let _ = guest_wr_u64(out_va, 0u64)
+                    return fail_err(ERROR_INVALID_HANDLE)
+                }
+                if lease.lock_count == std.u32.MAX {
+                    st.cache.leases.insert(lid, move lease)
+                    .Err(ERROR_TOO_MANY_OPEN_FILES)
+                } else {
+                    lease.lock_count += 1u32
+                    let h = lease.id
+                    st.cache.leases.insert(lid, move lease)
+                    .Ok(h)
+                }
+            }
+            .Err(e) => .Err(e)
+        }
+        .Err(e) => .Err(e)
+        .Unavailable => .Err(ERROR_INVALID_HANDLE)
+    }
+    match lease_res {
+        .Ok(handle) => {
+            if !guest_wr_u64(out_va, handle) {
+                let _ = internet_unlock_request_file(mut st, handle)
+                return fail_err(ERROR_NOACCESS)
+            }
+            WIN32_TRUE
+        }
+        .Err(code) => {
+            if code != ERROR_INVALID_HANDLE && !guest_wr_u64(out_va, 0u64) {
+                return fail_err(ERROR_NOACCESS)
+            }
+            fail_err(code)
+        }
+    }
+}
+
+priv fn internet_unlock_request_file(
+    mut st: WininetExtState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(lease) = st.cache.leases.remove(handle) else {
+        return fail_err(ERROR_INVALID_HANDLE)
+    }
+    if lease.lock_count == 0u32 {
+        st.cache.leases.insert(handle, move lease)
+        return fail_err(ERROR_INVALID_HANDLE)
+    }
+    lease.lock_count -= 1u32
+    st.cache.leases.insert(handle, move lease)
+    lease_drop_if_unused(mut st, handle)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// HTTP response-header parser & fresh-cached-header (winhttp/{http,cache}.rs)
+// ---------------------------------------------------------------------------
+
+priv fn is_http_tchar(b: u8) -> bool {
+    is_ascii_alnum(b)
+        || b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8
+        || b == 39u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8
+        || b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn is_http_field_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        if !is_http_tchar(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_http_valid_value(value: str) -> bool {
+    for c in value.chars() {
+        if (c < 0x20u32 && c != 0x09u32) || (c >= 0x7Fu32 && c <= 0x9Fu32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_http_response_headers(block: [u8]) -> Result<(u16, Vec<(str, str)>), u32> {
+    let text = match (try std.text.from_utf8_slice(block)) {
+        .Ok(s) => move s
+        .Err(_) => {
+            let b = std.bytes.Bytes.with_capacity(block.len())
+            for x in block { b.push_byte(if x < 0x80u8 { x } else { 63u8 }) }
+            let .Ok(s2) = (try b.to_str()) else { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            move s2
+        }
+    }
+    let lines = text.split("\n")
+    if lines.is_empty() { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let first = str_trim_end_byte(lines[0], 13u8)
+    let .Some((ver, after_ver)) = str_split_once_byte(first, 32u8) else {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    if !ver.trim().starts_with("HTTP/") { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let code_str = if str_split_once_byte(after_ver, 32u8) is .Some((c, _)) {
+        c.trim()
+    } else {
+        after_ver.trim()
+    }
+    let .Some(status) = parse_ascii_u16(code_str) else {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    if status < 100u16 || status > 599u16 { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let headers: Vec<(str, str)> = Vec.new()
+    for i in 1u64..lines.len() {
+        let ln = str_trim_end_byte(lines[i], 13u8)
+        if ln.is_empty() { continue }
+        if ln.starts_with(" ") || ln.starts_with("\t") {
+            if !headers.is_empty() {
+                let last_idx = headers.len() - 1u64
+                let prev_v = headers[last_idx].1.clone()
+                prev_v.push(" ")
+                prev_v.push(ln.trim())
+                headers[last_idx] = (headers[last_idx].0.clone(), move prev_v)
+            }
+            continue
+        }
+        if str_split_once_byte(ln, 58u8) is .Some((nm, vl)) {
+            let n = nm.trim()
+            if !n.is_empty() {
+                headers.push((move n, vl.trim()))
+            }
+        }
+    }
+    .Ok((status, move headers))
+}
+
+priv fn parse_cached_http_response(header: [u8], body_len: u64) -> Result<(u16, Vec<(str, str)>), u32> {
+    if header.len() > HTTP_MAX_HEADER_BYTES { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let .Ok(text) = (try std.text.from_utf8_slice(header)) else {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    let .Some(trimmed) = str_strip_suffix(text, "\r\n\r\n") else {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    let lines = trimmed.split("\r\n")
+    if lines.is_empty() { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let status_line = lines[0]
+    if !is_http_valid_value(status_line) { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let .Some((ver, after_ver)) = str_split_once_byte(status_line, 32u8) else {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    let code_str = if str_split_once_byte(after_ver, 32u8) is .Some((c, _)) { c } else { after_ver.clone() }
+    if (ver != "HTTP/1.0" && ver != "HTTP/1.1") || code_str.len() != 3u64 {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    for i in 0u64..3u64 {
+        if !is_ascii_digit(code_str.byte(i)) { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    }
+    let seen_len = false
+    for i in 1u64..lines.len() {
+        let .Some((name, raw)) = str_split_once_byte(lines[i], 58u8) else {
+            return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+        }
+        if !is_http_field_name(name) || !is_http_valid_value(raw) {
+            return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+        }
+        let val = str_trim_sp_tab(raw)
+        if str_eq_ignore_ascii_case(name, "Content-Length") {
+            let .Some(cl) = parse_ascii_u64(val) else { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            if seen_len || cl != body_len { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            seen_len = true
+        } else if str_eq_ignore_ascii_case(name, "Transfer-Encoding")
+            || str_eq_ignore_ascii_case(name, "Trailer")
+            || str_eq_ignore_ascii_case(name, "Content-Range")
+            || (str_eq_ignore_ascii_case(name, "Content-Encoding") && !str_eq_ignore_ascii_case(val, "identity"))
+            || (str_eq_ignore_ascii_case(name, "Vary") && !val.is_empty())
+        {
+            return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+        }
+    }
+    let (status, headers) = match parse_http_response_headers(header) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if status < 200u16 || status == 206u16 || status == 304u16
+        || ((status == 204u16 || status == 205u16) && body_len != 0u64)
+    {
+        return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+    if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok((status, move headers))
+}
+
+priv fn is_cache_directive_header(name: str) -> bool {
+    str_eq_ignore_ascii_case(name, "Cache-Control")
+        || str_eq_ignore_ascii_case(name, "Pragma")
+        || str_eq_ignore_ascii_case(name, "Age")
+        || str_eq_ignore_ascii_case(name, "Warning")
+        || str_eq_ignore_ascii_case(name, "Expires")
+        || str_eq_ignore_ascii_case(name, "ETag")
+        || str_eq_ignore_ascii_case(name, "Last-Modified")
+        || str_eq_ignore_ascii_case(name, "Vary")
+}
+
+priv fn fresh_cached_header(cached: CachedResponseData, field: str) -> Result<str, u32> {
+    for b in cached.header {
+        if b >= 0x80u8 { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    }
+    let (status, headers) = match parse_cached_http_response(cached.header.view_of(), cached.body.len()) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if status != 200u16 { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+    let found: Option<str> = .None
+    for (name, val) in headers {
+        if str_eq_ignore_ascii_case(name, field) {
+            if found.is_some() { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            found = .Some(val.clone())
+        } else if is_cache_directive_header(name) {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    match found {
+        .Some(v) => .Ok(move v)
+        .None => .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ForceNexusLookupExW (nexus597.rs)
+// ---------------------------------------------------------------------------
+
+priv fn str_trim_start_space(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && s.byte(i) == 32u8 { i += 1u64 }
+    str_slice_owned(s, i, s.len())
+}
+
+priv fn parse_nexus_header(header: str) -> Result<Vec<NexusRegWrite>, u32> needs { WininetExtHost } {
+    if header.len() > 4096u64 || !str_is_ascii(header) { return .Err(ERROR_INVALID_DATA) }
+    let fields: Vec<NexusRegWrite> = Vec.new()
+    let has_login = false
+    let parts = header.split(",")
+    for part in parts {
+        let .Some((tag, raw_val)) = str_split_once_byte(str_trim_start_space(part), 61u8) else {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let value = str_trim_start_space(raw_val)
+        if value.is_empty() { return .Err(ERROR_INVALID_DATA) }
+        for i in 0u64..value.len() {
+            if !is_ascii_graphic(value.byte(i)) { return .Err(ERROR_INVALID_DATA) }
+        }
+        let (name, prefix) = if str_eq_ignore_ascii_case(tag, "DALogin") {
+            let probe = "https://"
+            probe.push(value)
+            let ok_https = match zone_is_https(probe) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            if value.contains("://") || str_contains_byte(value, 64u8) || !ok_https {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            has_login = true
+            ("LoginServerUrl", "https://")
+        } else if str_eq_ignore_ascii_case(tag, "DARealm") {
+            ("LoginServerRealm", "")
+        } else if str_eq_ignore_ascii_case(tag, "DAReg") {
+            let ok_https = match zone_is_https(value) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            if str_contains_byte(value, 64u8) || !ok_https {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            ("RegistrationUrl", "")
+        } else {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        if prefix.len() + value.len() > 1024u64 { return .Err(ERROR_INVALID_DATA) }
+        for f in fields {
+            if f.name == name { return .Err(ERROR_INVALID_DATA) }
+        }
+        let full = prefix.clone()
+        full.push(value)
+        fields.push(NexusRegWrite { name, utf16le_data: encode_z_bytes(full, true) })
+    }
+    if !has_login { return .Err(ERROR_INVALID_DATA) }
+    .Ok(move fields)
+}
+
+priv fn spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    let a_end = a + (alen - 1u64)
+    let b_end = b + (blen - 1u64)
+    a <= b_end && b <= a_end
+}
+
+priv fn force_nexus_lookup_inner(
+    mut st: WininetExtState,
+    reg_va: u64,
+    nr_va: u64,
+    realm_va: u64,
+    nc_va: u64,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let cached = match cached_response_open(mut st, NEXUS_URL) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e)
+    }
+    let lease_id = cached.lease_id
+    let header_gen = cached.header_gen
+    let val_res = fresh_cached_header(cached, "PassportURLs")
+    let value = match val_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            lease_release(mut st, lease_id)
+            return .Err(e)
+        }
+    }
+    let fields = match parse_nexus_header(value) {
+        .Ok(fs) => move fs
+        .Err(e) => {
+            lease_release(mut st, lease_id)
+            return .Err(e)
+        }
+    }
+    let has_reg = false
+    let has_realm = false
+    for f in fields {
+        if f.name == "RegistrationUrl" { has_reg = true }
+        if f.name == "LoginServerRealm" { has_realm = true }
+    }
+    if (reg_va != 0u64 && !has_reg) || (realm_va != 0u64 && !has_realm) {
+        lease_release(mut st, lease_id)
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let reg_writes: Vec<NexusRegWrite> = Vec.new()
+    let out_pins: Vec<(u64, Vec<u8>)> = Vec.new()
+    let success = for f in fields {
+        let data_copy = f.utf16le_data.clone()
+        reg_writes.push(NexusRegWrite { name: f.name.clone(), utf16le_data: f.utf16le_data.clone() })
+        let (dst, cnt) = if f.name == "RegistrationUrl" {
+            (reg_va, nr_va)
+        } else if f.name == "LoginServerRealm" {
+            (realm_va, nc_va)
+        } else {
+            (0u64, 0u64)
+        }
+        if dst == 0u64 { continue }
+        if cnt == 0u64 || !is_accessible(cnt, 4u64, true) {
+            lease_release(mut st, lease_id)
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let capacity = guest_rd_u32(cnt) ?? 0u32
+        let required = (data_copy.len() / 2u64).to_u32()
+        let req_bytes = vec_zeros(4u64)
+        vec_put_u32(mut req_bytes, 0u64, required)
+        out_pins.push((cnt, move req_bytes))
+        if capacity < required { break false }
+        if !is_accessible(dst, data_copy.len(), true) {
+            lease_release(mut st, lease_id)
+            return .Err(ERROR_INVALID_DATA)
+        }
+        out_pins.push((dst, move data_copy))
+    } else {
+        true
+    }
+    for i in 0u64..out_pins.len() {
+        for j in (i + 1u64)..out_pins.len() {
+            if spans_overlap(out_pins[i].0, out_pins[i].1.len(), out_pins[j].0, out_pins[j].1.len()) {
+                lease_release(mut st, lease_id)
+                return .Err(ERROR_INVALID_DATA)
+            }
+        }
+    }
+    let .Some(chk_lease) = st.cache.leases.get_view(lease_id) else {
+        lease_release(mut st, lease_id)
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let chk_key = chk_lease.key.clone()
+    let chk_file = cache_file_dup(chk_lease.file)
+    let chk_fd = chk_lease.fd
+    let pre_err = match cache_file_verify_open(chk_file, chk_fd) {
+        .Ok(_) => match st.cache.entries.get_view(chk_key) {
+            .Some(e) => match lease_entry_eligible(e, false) {
+                .Ok(_) => if e.expires == 0u64 || e.header_gen != header_gen { ERROR_FILE_NOT_FOUND } else { 0u32 }
+                .Err(code) => code
+            }
+            .None => ERROR_FILE_NOT_FOUND
+        }
+        .Err(code) => code
+    }
+    if pre_err != 0u32 {
+        lease_release(mut st, lease_id)
+        return .Err(pre_err)
+    }
+    match WininetExtHost.nexus_commit_passport(reg_writes.view_of()) {
+        .Ok => {}
+        .Err(e) => {
+            lease_release(mut st, lease_id)
+            return .Err(e)
+        }
+        .Unavailable => {
+            lease_release(mut st, lease_id)
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    match lease_commit(mut st, lease_id, true, header_gen) {
+        .Ok(_) => {}
+        .Err(e) => {
+            lease_release(mut st, lease_id)
+            return .Err(e)
+        }
+    }
+    for (addr, bytes) in out_pins {
+        if !guest_write_slice(addr, bytes.view_of()) {
+            lease_release(mut st, lease_id)
+            return .Err(ERROR_INVALID_DATA)
+        }
+    }
+    lease_release(mut st, lease_id)
+    .Ok(bool_to_win32(success))
+}
+
+priv fn force_nexus_lookup_ex_w(
+    mut st: WininetExtState,
+    _flags: u32,
+    reg_va: u64,
+    nr_va: u64,
+    realm_va: u64,
+    nc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let saved = get_last_error()
+    let res = force_nexus_lookup_inner(mut st, reg_va, nr_va, realm_va, nc_va)
+    set_last_error(saved)
+    match res {
+        .Ok(v) => v
+        .Err(_) => WIN32_FALSE
+    }
+}

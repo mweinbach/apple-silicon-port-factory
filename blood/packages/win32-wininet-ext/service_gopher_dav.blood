@@ -1,0 +1,1226 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/gopher.rs,
+// crates/win32-rt/src/misc/winhttp/service/{gopher,gopher/attributes}.rs,
+// crates/win32-rt/src/misc/winhttp/http/dav.rs, and
+// crates/win32-rt/src/misc/winhttp/upload.rs (adapted from Wine 12.0-rc2
+// dlls/wininet/{wininet.spec,gopher.c,http.c} and include/{wininet,winineti}.h).
+// Copyright 1999 Corel Corporation, 2000 Ulrich Czekalla, 2002 CodeWeavers Inc.,
+// 2002 TransGaming Technologies Inc., 2003 Kirill Smelkov, 2004 Mike McCormack,
+// 2005 Aric Stewart, 2006 Robert Shearman, 2011 Jacek Caban,
+// and the Wine project authors.
+
+/// Offline Gopher locator parsing/creation (`Gopher{CreateLocator,GetLocatorType}{A,W}`),
+/// loopback Gopher/Gopher+ transport (`Gopher{FindFirstFile,OpenFile,GetAttribute}{A,W}`),
+/// WebDAV `OPTIONS` compliance (`#104`/`#105` + `HttpCheckDavCompliance`), and
+/// staged HTTP uploads (`Http{Send,End}Request*{A,W}`, `InternetWriteFileEx{A,W}`).
+namespace win32_wininet_ext
+
+priv const GOPHER_MAX_DISPLAY: u64 = 128u64
+priv const GOPHER_MAX_SELECTOR: u64 = 256u64
+priv const GOPHER_MAX_HOST: u64 = 256u64
+priv const GOPHER_MAX_LOCATOR: u64 = 1u64 + 128u64 + 1u64 + 256u64 + 1u64 + 256u64 + 1u64 + 5u64 + 2u64 + 2u64
+priv const GOPHER_TYPES: str = "0123456789+TgI:;<"
+priv const GOPHER_DIRECTORY: u32 = 2u32
+priv const GOPHER_INDEX: u32 = 0x80u32
+priv const GOPHER_ASK: u32 = 0x4000_0000u32
+priv const GOPHER_PLUS: u32 = 0x8000_0000u32
+priv const GOPHER_PLUS_MASK: u32 = GOPHER_PLUS | GOPHER_ASK
+priv const GOPHER_ATTR_BASE: u32 = 0xABCC_CC00u32
+priv const GOPHER_ATTR_HEADER: u64 = 32u64
+
+priv const INTERNET_BUFFERS_SIZE: u64 = 56u64
+
+// ---------------------------------------------------------------------------
+// Offline Gopher locator creation & parsing (wininet/gopher.rs)
+// ---------------------------------------------------------------------------
+
+priv fn gopher_read_ascii_opt(addr: u64, wide: bool, max_len: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .Ok("") }
+    let value = if wide {
+        let raw: Vec<u8> = Vec.new()
+        let count = 0u64
+        while count < max_len + 1u64 {
+            let .Some(u) = guest_rd_u16(addr + count * 2u64) else { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+            if u == 0u16 { break }
+            vec_push_u16(mut raw, u)
+            count += 1u64
+        }
+        let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else {
+            return .Err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+        move s
+    } else {
+        let raw: Vec<u8> = Vec.new()
+        let count = 0u64
+        while count < max_len + 1u64 {
+            let .Some(b) = guest_rd_u8(addr + count) else { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+            if b == 0u8 { break }
+            raw.push(b)
+            count += 1u64
+        }
+        let .Ok(s) = (try std.text.from_utf8(raw)) else {
+            return .Err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+        move s
+    }
+    if !str_is_ascii(value) { return .Err(ERROR_NOT_SUPPORTED) }
+    if value.len() > max_len { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    .Ok(move value)
+}
+
+priv fn gopher_valid_fields(display: str, selector: str, host: str) -> bool {
+    if display.len() > GOPHER_MAX_DISPLAY
+        || selector.len() > GOPHER_MAX_SELECTOR
+        || host.len() > GOPHER_MAX_HOST
+        || str_contains_byte(display, 13u8) || str_contains_byte(display, 10u8) || str_contains_byte(display, 9u8)
+        || str_contains_byte(selector, 13u8) || str_contains_byte(selector, 10u8) || str_contains_byte(selector, 9u8)
+    {
+        return false
+    }
+    let h = str_strip_suffix(host, ".") ?? host.clone()
+    if h.is_empty() { return false }
+    for lbl in h.split(".") {
+        if lbl.is_empty() || lbl.len() > 63u64 { return false }
+        if lbl.byte(0u64) == 45u8 || lbl.byte(lbl.len() - 1u64) == 45u8 { return false }
+        for i in 0u64..lbl.len() {
+            let b = lbl.byte(i)
+            if !is_ascii_alnum(b) && b != 45u8 { return false }
+        }
+    }
+    true
+}
+
+priv fn gopher_parse_locator(record: str) -> Result<u32, u32> {
+    let .Some(body) = str_strip_suffix(record, "\r\n") else { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let fields = body.split("\t")
+    if fields.len() < 4u64 || fields.len() > 5u64 { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let first = fields[0]
+    if first.is_empty() { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let marker = first.byte(0u64)
+    let .Some(idx) = str_find_byte(GOPHER_TYPES, marker) else { return .Err(ERROR_GOPHER_UNKNOWN_LOCATOR) }
+    let display = str_slice_owned(first, 1u64, first.len())
+    let selector = fields[1]
+    let host = fields[2]
+    let port_s = fields[3]
+    if !gopher_valid_fields(display, selector, host) || port_s.len() > 5u64 || parse_ascii_u16(port_s).is_none() {
+        return .Err(ERROR_GOPHER_INVALID_LOCATOR)
+    }
+    let attrs = if fields.len() == 4u64 {
+        0u32
+    } else if fields[4] == "+" {
+        GOPHER_PLUS
+    } else if fields[4] == "?" {
+        GOPHER_PLUS_MASK
+    } else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok((1u32 << idx.to_u32()) | attrs)
+}
+
+priv fn gopher_create_locator(
+    host_va: u64,
+    port_in: u16,
+    display_va: u64,
+    selector_va: u64,
+    kind: u32,
+    out_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if host_va == 0u64 || len_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let host = match gopher_read_ascii_opt(host_va, wide, GOPHER_MAX_HOST) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    let sel = match gopher_read_ascii_opt(selector_va, wide, GOPHER_MAX_SELECTOR) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    let masked = kind & (0xFFFF_FFFFu32 ^ GOPHER_PLUS_MASK)
+    if display_va == 0u64 && (!sel.is_empty() || (masked != 0u32 && masked != GOPHER_DIRECTORY)) {
+        return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    let display = match gopher_read_ascii_opt(display_va, wide, GOPHER_MAX_DISPLAY) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    if !gopher_valid_fields(display, sel, host) { return fail_err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let port = if port_in == 0u16 { 70u16 } else { port_in }
+    let base = if kind == 0u32 { GOPHER_DIRECTORY } else { masked }
+    if base == 0u32 || (base & (base - 1u32)) != 0u32 {
+        return fail_err(ERROR_GOPHER_INCORRECT_LOCATOR_TYPE)
+    }
+    let bit = 0u64
+    let tmp = base
+    while (tmp & 1u32) == 0u32 {
+        tmp >>= 1u32
+        bit += 1u64
+    }
+    if bit >= GOPHER_TYPES.len() { return fail_err(ERROR_NOT_SUPPORTED) }
+    let inter = kind & GOPHER_PLUS_MASK
+    let suffix = if inter == 0u32 { "" }
+        else if inter == GOPHER_PLUS { "\t+" }
+        else if inter == GOPHER_PLUS_MASK { "\t?" }
+        else { return fail_err(ERROR_GOPHER_INCORRECT_LOCATOR_TYPE) }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(GOPHER_TYPES.byte(bit))
+    b.push_str(display)
+    b.push_byte(9u8)
+    b.push_str(sel)
+    b.push_byte(9u8)
+    b.push_str(host)
+    b.push_byte(9u8)
+    b.push_u64(port.to_u64())
+    b.push_str(suffix)
+    b.push_str("\r\n")
+    let .Ok(value) = (try b.to_str()) else { return fail_err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let required = (value.len() + 1u64).to_u32()
+    if out_va == 0u64 {
+        let _ = guest_wr_u32(len_va, required)
+        return WIN32_TRUE
+    }
+    let cap = guest_rd_u32(len_va) ?? 0u32
+    if cap < required {
+        let _ = guest_wr_u32(len_va, required)
+        return fail_err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    write_guest_text_z(out_va, cap.to_u64(), value, wide)
+    let _ = guest_wr_u32(len_va, required - 1u32)
+    WIN32_TRUE
+}
+
+priv fn gopher_get_locator_type(
+    locator_va: u64,
+    kind_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if locator_va == 0u64 || kind_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let value = match gopher_read_ascii_opt(locator_va, wide, GOPHER_MAX_LOCATOR) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    match gopher_parse_locator(value) {
+        .Ok(v) => {
+            let _ = guest_wr_u32(kind_va, v)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gopher / Gopher+ transport (service/gopher.rs & attributes.rs)
+// ---------------------------------------------------------------------------
+
+priv struct GopherEntry {
+    record: str
+    kind: u32
+}
+
+priv fn gopher_entry_new(move record: str) -> Result<GopherEntry, u32> {
+    if !str_is_ascii(record) { return .Err(ERROR_NOT_SUPPORTED) }
+    let kind = match gopher_parse_locator(record) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    if record.len() > 653u64 { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    .Ok(GopherEntry { record: move record, kind })
+}
+
+priv fn gopher_entry_selector(e: GopherEntry, peer: ServiceEndpoint) -> Result<str, u32> {
+    let body = str_trim_end_crlf(e.record)
+    let fields = body.split("\t")
+    if fields.len() < 4u64 { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let sel = fields[1].clone()
+    let host = fields[2].clone()
+    let .Some(port) = parse_ascii_u16(fields[3]) else { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    if str_has_ctrl(sel) { return .Err(ERROR_GOPHER_INVALID_LOCATOR) }
+    let .Some(ip) = loopback_address(host) else { return .Err(ERROR_NOT_SUPPORTED) }
+    if ip != peer.ip || port != peer.port { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(move sel)
+}
+
+priv fn gopher_entry_copy(e: GopherEntry, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some((display, _)) = str_split_once_byte(str_slice_owned(e.record, 1u64, e.record.len()), 9u8) else {
+        return .Err(ERROR_GOPHER_INVALID_LOCATOR)
+    }
+    let kind_off = if wide { 260u64 } else { 132u64 }
+    let loc_off = if wide { 280u64 } else { 152u64 }
+    let size = if wide { 1588u64 } else { 808u64 }
+    let buf = vec_zeros(size)
+    vec_put_u32(mut buf, kind_off, e.kind)
+    if wide {
+        let d_enc = win32_rt_base.utf8_to_utf16le(display)
+        let l_enc = win32_rt_base.utf8_to_utf16le(e.record)
+        vec_copy_into(mut buf, 0u64, d_enc.view_of())
+        vec_copy_into(mut buf, loc_off, l_enc.view_of())
+    } else {
+        let d_raw = std.bytes.of_str(display)
+        let l_raw = std.bytes.of_str(e.record)
+        vec_copy_into(mut buf, 0u64, d_raw.view_of())
+        vec_copy_into(mut buf, loc_off, l_raw.view_of())
+    }
+    let _ = guest_write_slice(out_va, buf.view_of())
+    .Ok(())
+}
+
+priv fn gopher_session_peer(st: WininetExtState, id: u64, flags: u32) -> Result<ServiceEndpoint, u32> {
+    let .Some(sh) = st.services.handles.get_view(id) else { return .Err(ERROR_INVALID_HANDLE) }
+    let peer = match sh.obj {
+        .GopherSession(p) => service_endpoint_dup(p)
+        _ => return .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ 0x8400_0C00u32)) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(move peer)
+}
+
+priv fn gopher_field(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    let val = match guest_text(addr, wide) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if !str_is_ascii(val) { return .Err(ERROR_NOT_SUPPORTED) }
+    if val.len() > 2048u64 || str_has_ctrl(val) { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(move val)
+}
+
+priv fn gopher_request(peer: ServiceEndpoint, selector: str) -> Result<BufTcp, u32> needs { WininetExtHost } {
+    if selector.len() > MAX_SERVICE_LINE - 2u64
+        || str_contains_byte(selector, 13u8)
+        || str_contains_byte(selector, 10u8)
+        || str_contains_byte(selector, 0u8)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let sock = match endpoint_open(peer) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match tcp_send_line(sock, selector) {
+        .Ok(_) => .Ok(buf_tcp_new(sock))
+        .Err(e) => {
+            WininetExtHost.tcp_close(sock)
+            .Err(e)
+        }
+    }
+}
+
+priv fn gopher_dot_block(mut bt: BufTcp) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let data: Vec<u8> = Vec.new()
+    loop {
+        let raw = match buf_tcp_read_raw_line(mut bt, MAX_SERVICE_LINE) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let n = raw.len()
+        if n > MAX_SERVICE_LINE || n < 2u64 || raw[n - 2u64] != 13u8 || raw[n - 1u64] != 10u8 {
+            return .Err(ERROR_GOPHER_DATA_ERROR)
+        }
+        if n == 3u64 && raw[0] == 46u8 { break }
+        if data.len() + n > MAX_SERVICE_DATA { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if n >= 2u64 && raw[0] == 46u8 && raw[1] == 46u8 {
+            vec_append_sub(mut data, raw.view_of(), 1u64, n - 1u64)
+        } else {
+            vec_append_bytes(mut data, raw.view_of())
+        }
+    }
+    .Ok(move data)
+}
+
+priv fn gopher_plus_block(mut bt: BufTcp) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let status = match buf_tcp_read_line(mut bt, ERROR_GOPHER_PROTOCOL_ERROR) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if status == "+-1" { return gopher_dot_block(mut bt) }
+    if status == "+-2" { return buf_tcp_read_body(mut bt) }
+    let .Some(num) = str_strip_prefix(status, "+") else { return .Err(ERROR_GOPHER_PROTOCOL_ERROR) }
+    let .Some(len) = parse_ascii_u64(num) else { return .Err(ERROR_GOPHER_PROTOCOL_ERROR) }
+    if len > MAX_SERVICE_DATA { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    buf_tcp_read_exact(mut bt, len, ERROR_GOPHER_DATA_ERROR)
+}
+
+priv fn gopher_read_menu(mut bt: BufTcp) -> Result<Vec<ServiceItem>, u32> needs { WininetExtHost } {
+    let items: Vec<ServiceItem> = Vec.new()
+    let total = 0u64
+    for _ in 0u64..(MAX_SERVICE_ITEMS + 1u64) {
+        let record = match buf_tcp_read_line(mut bt, ERROR_GOPHER_DATA_ERROR) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if record == "." { return .Ok(move items) }
+        total += record.len() + 2u64
+        if total > MAX_SERVICE_DATA { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if record.starts_with("i") { continue }
+        record.push("\r\n")
+        let entry = match gopher_entry_new(move record) {
+            .Ok(e) => move e
+            .Err(e) => return .Err(e)
+        }
+        items.push(ServiceItem.Gopher(move entry))
+    }
+    .Err(ERROR_NOT_ENOUGH_MEMORY)
+}
+
+priv fn gopher_find_first_file(
+    mut st: WininetExtState,
+    id: u64,
+    locator_va: u64,
+    search_va: u64,
+    out_va: u64,
+    flags: u32,
+    context: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let peer = match gopher_session_peer(st, id, flags) {
+        .Ok(p) => move p
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let record = if locator_va == 0u64 {
+        ""
+    } else {
+        match guest_text(locator_va, wide) {
+            .Ok(s) => move s
+            .Err(e) => {
+                let _ = service_fail(mut st, e)
+                return 0u64
+            }
+        }
+    }
+    let selector = ""
+    if record.is_empty() {
+        if search_va != 0u64 {
+            let _ = service_fail(mut st, ERROR_GOPHER_INCORRECT_LOCATOR_TYPE)
+            return 0u64
+        }
+    } else {
+        let entry = match gopher_entry_new(move record) {
+            .Ok(e) => move e
+            .Err(e) => {
+                let _ = service_fail(mut st, e)
+                return 0u64
+            }
+        }
+        selector = match gopher_entry_selector(entry, peer) {
+            .Ok(s) => move s
+            .Err(e) => {
+                let _ = service_fail(mut st, e)
+                return 0u64
+            }
+        }
+        if (entry.kind & GOPHER_ASK) != 0u32 {
+            let _ = service_fail(mut st, ERROR_NOT_SUPPORTED)
+            return 0u64
+        }
+        let base = entry.kind & (0xFFFF_FFFFu32 ^ GOPHER_PLUS_MASK)
+        if base == GOPHER_DIRECTORY && search_va == 0u64 {
+        } else if base == GOPHER_INDEX && search_va != 0u64 {
+            let words = match gopher_field(search_va, wide) {
+                .Ok(w) => move w
+                .Err(e) => {
+                    let _ = service_fail(mut st, e)
+                    return 0u64
+                }
+            }
+            if words.is_empty() {
+                let _ = service_fail(mut st, ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            selector.push("\t")
+            selector.push(words)
+        } else {
+            let _ = service_fail(mut st, ERROR_GOPHER_INCORRECT_LOCATOR_TYPE)
+            return 0u64
+        }
+    }
+    let bt = match gopher_request(peer, selector) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let items_res = gopher_read_menu(mut bt)
+    buf_tcp_close(mut bt)
+    match items_res {
+        .Ok(items) => service_handle_res(mut st, service_listing_open(mut st, id, context, .Gopher, move items, out_va, wide))
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            0u64
+        }
+    }
+}
+
+priv fn gopher_open_file(
+    mut st: WininetExtState,
+    h: u64,
+    locator_va: u64,
+    view_va: u64,
+    flags: u32,
+    context: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let peer = match gopher_session_peer(st, h, flags) {
+        .Ok(p) => move p
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let loc_s = match guest_text(locator_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let entry = match gopher_entry_new(move loc_s) {
+        .Ok(e) => move e
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let selector = match gopher_entry_selector(entry, peer) {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    if (entry.kind & GOPHER_ASK) != 0u32 {
+        let _ = service_fail(mut st, ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let lead = entry.record.byte(0u64)
+    let is_text = lead == 48u8 || lead == 52u8 || lead == 54u8
+    let is_bin = lead == 53u8 || lead == 57u8 || lead == 103u8 || lead == 73u8
+        || lead == 58u8 || lead == 59u8 || lead == 60u8
+    if !is_text && !is_bin {
+        let _ = service_fail(mut st, ERROR_GOPHER_NOT_FILE)
+        return 0u64
+    }
+    let data_res: Result<Vec<u8>, u32> = if view_va == 0u64 {
+        match gopher_request(peer, selector) {
+            .Ok(bt) => {
+                let r = if is_text { gopher_dot_block(mut bt) } else { buf_tcp_read_body(mut bt) }
+                buf_tcp_close(mut bt)
+                r
+            }
+            .Err(e) => .Err(e)
+        }
+    } else {
+        if (entry.kind & GOPHER_PLUS) == 0u32 {
+            let _ = service_fail(mut st, ERROR_GOPHER_NOT_GOPHER_PLUS)
+            return 0u64
+        }
+        let view = match gopher_field(view_va, wide) {
+            .Ok(v) => move v
+            .Err(e) => {
+                let _ = service_fail(mut st, e)
+                return 0u64
+            }
+        }
+        let q = selector.clone()
+        q.push("\t+")
+        q.push(view)
+        match gopher_request(peer, q) {
+            .Ok(bt) => {
+                let r = gopher_plus_block(mut bt)
+                buf_tcp_close(mut bt)
+                r
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    match data_res {
+        .Ok(data) => {
+            let fh = service_insert(
+                mut st,
+                h,
+                context,
+                ServiceObject.File { proto: .Gopher, body: ServiceBody.Bytes { data: move data, pos: 0u64, lease_ftp_handle: 0u64 } },
+            )
+            set_last_error(0u32)
+            fh
+        }
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            0u64
+        }
+    }
+}
+
+priv fn gopher_attr_names(text: str) -> Result<Vec<str>, u32> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        while i < n && is_ascii_ws(text.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(text.byte(i)) { i += 1u64 }
+        if i > start {
+            let s = str_slice_owned(text, start, i)
+            let a = 0u64
+            while a < s.len() && s.byte(a) == 43u8 { a += 1u64 }
+            let e = s.len()
+            while e > a && s.byte(e - 1u64) == 58u8 { e -= 1u64 }
+            let name = str_slice_owned(s, a, e)
+            if name.is_empty() || name.len() > 128u64 { return .Err(ERROR_INVALID_PARAMETER) }
+            for k in 0u64..name.len() {
+                let b = name.byte(k)
+                if !is_ascii_alnum(b) && b != 45u8 { return .Err(ERROR_INVALID_PARAMETER) }
+            }
+            out.push(str_to_ascii_upper(name))
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn gopher_attr_blocks(raw: str, filters: [str]) -> Result<Vec<(str, str)>, u32> {
+    let blocks: Vec<(str, str)> = Vec.new()
+    let pos = 0u64
+    let count = 0u64
+    while pos < raw.len() {
+        count += 1u64
+        if count > MAX_SERVICE_ITEMS { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let left = str_slice_owned(raw, pos, raw.len())
+        let .Some(after_plus) = str_strip_prefix(left, "+") else { return .Err(ERROR_GOPHER_DATA_ERROR) }
+        let .Some((tag, _)) = str_split_once_byte(after_plus, 58u8) else { return .Err(ERROR_GOPHER_DATA_ERROR) }
+        if tag.is_empty() || tag.len() > 128u64 { return .Err(ERROR_GOPHER_DATA_ERROR) }
+        for k in 0u64..tag.len() {
+            let b = tag.byte(k)
+            if !is_ascii_alnum(b) && b != 45u8 { return .Err(ERROR_GOPHER_DATA_ERROR) }
+        }
+        let end = match (try left.find("\r\n+")) {
+            .Ok(idx) => idx + 2u64
+            .Err(_) => left.len()
+        }
+        let chunk = str_slice_owned(left, 0u64, end)
+        if !chunk.ends_with("\r\n") { return .Err(ERROR_GOPHER_DATA_ERROR) }
+        let body = str_slice_owned(chunk, 0u64, chunk.len() - 2u64)
+        let lines = body.split("\r\n")
+        for li in 0u64..lines.len() {
+            let ln = lines[li]
+            if ln.len() > MAX_SERVICE_LINE
+                || str_contains_byte(ln, 13u8)
+                || str_contains_byte(ln, 10u8)
+                || str_contains_byte(ln, 0u8)
+                || (li > 0u64 && !ln.starts_with(" "))
+            {
+                return .Err(ERROR_GOPHER_DATA_ERROR)
+            }
+        }
+        let name = str_to_ascii_upper(tag)
+        let keep = filters.is_empty()
+        if !keep {
+            for f in filters {
+                if f == name {
+                    keep = true
+                    break
+                }
+            }
+        }
+        if keep { blocks.push((move name, move chunk)) }
+        pos += end
+    }
+    if blocks.is_empty() { return .Err(ERROR_GOPHER_ATTRIBUTE_NOT_FOUND) }
+    .Ok(move blocks)
+}
+
+priv enum GopherAttrVal {
+    Text(str, Option<str>)
+    Word(u32)
+}
+
+priv fn gopher_classify_attr(category: str, line: str) -> (u32, GopherAttrVal) {
+    let (aname, text) = if str_split_once_byte(line, 58u8) is .Some((a, b)) {
+        (move a, b.trim())
+    } else {
+        ("", line.clone())
+    }
+    if category == "ADMIN" {
+        let low = str_to_ascii_lower(aname)
+        if low == "admin" {
+            if str_strip_suffix(text, ">") is .Some(no_gt) {
+                if str_rsplit_once_byte(no_gt, 60u8) is .Some((comment, addr)) {
+                    return (10u32, GopherAttrVal.Text(str_trim_end_ws(comment), .Some(move addr)))
+                }
+            }
+        } else if low == "ttl" {
+            if parse_ascii_u32(text) is .Some(ttl) { return (12u32, GopherAttrVal.Word(ttl)) }
+        } else if low == "score" {
+            if parse_ascii_i64(text) is .Some(sc) {
+                if sc >= -2_147_483_648i64 && sc <= 2_147_483_647i64 {
+                    return (13u32, GopherAttrVal.Word(sc.to_i32().cast_unsigned()))
+                }
+            }
+        } else if low == "site" { return (15u32, GopherAttrVal.Text(move text, .None)) }
+        else if low == "org" { return (16u32, GopherAttrVal.Text(move text, .None)) }
+        else if low == "loc" { return (17u32, GopherAttrVal.Text(move text, .None)) }
+        else if low == "provider" { return (20u32, GopherAttrVal.Text(move text, .None)) }
+        else if low == "version" { return (21u32, GopherAttrVal.Text(move text, .None)) }
+    } else if category == "ABSTRACT" {
+        return (22u32, GopherAttrVal.Text(line.clone(), .None))
+    } else if category == "VERONICA" && str_eq_ignore_ascii_case(aname, "treewalk") {
+        if str_eq_ignore_ascii_case(text, "yes") || str_eq_ignore_ascii_case(text, "true") {
+            return (24u32, GopherAttrVal.Word(1u32))
+        } else if str_eq_ignore_ascii_case(text, "no") || str_eq_ignore_ascii_case(text, "false") {
+            return (24u32, GopherAttrVal.Word(0u32))
+        }
+    }
+    (25u32, GopherAttrVal.Text(line.clone(), .None))
+}
+
+priv fn gopher_enumerate_attrs(
+    blocks: [(str, str)],
+    buf_va: u64,
+    cap: u64,
+    wide: bool,
+    callback: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let width = if wide { 2u64 } else { 1u64 }
+    let last = 0u64
+    for (bname, braw) in blocks {
+        let cat: u32 = if bname == "INFO" { 2u32 }
+            else if bname == "ADMIN" { 3u32 }
+            else if bname == "VIEWS" { 4u32 }
+            else if bname == "ABSTRACT" { 5u32 }
+            else if bname == "VERONICA" { 6u32 }
+            else if bname == "ASK" { 7u32 }
+            else { 8u32 }
+        let .Some((_, tail)) = str_split_once_byte(braw, 58u8) else { return .Err(ERROR_GOPHER_DATA_ERROR) }
+        let body = str_strip_suffix(tail, "\r\n") ?? tail.clone()
+        for raw_ln in body.split("\r\n") {
+            let ln = raw_ln.trim()
+            if ln.is_empty() { continue }
+            let (id, val) = gopher_classify_attr(bname, ln)
+            let hdr = vec_zeros(GOPHER_ATTR_HEADER)
+            vec_put_u32(mut hdr, 0u64, GOPHER_ATTR_BASE + cat)
+            vec_put_u32(mut hdr, 4u64, GOPHER_ATTR_BASE + id)
+            last = GOPHER_ATTR_HEADER / width
+            match val {
+                .Word(n) => { vec_put_u32(mut hdr, 8u64, n) }
+                .Text(first, second_opt) => {
+                    let sec_len = if second_opt is .Some(s) { s.len() + 1u64 } else { 0u64 }
+                    let need = last + first.len() + 1u64 + sec_len
+                    if need > cap { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+                    let d0 = buf_va + last * width
+                    write_guest_text_z(d0, first.len() + 1u64, first, wide)
+                    last += first.len() + 1u64
+                    vec_put_u64(mut hdr, 8u64, d0)
+                    if second_opt is .Some(sec) {
+                        let d1 = buf_va + last * width
+                        write_guest_text_z(d1, sec.len() + 1u64, sec, wide)
+                        last += sec.len() + 1u64
+                        vec_put_u64(mut hdr, 16u64, d1)
+                    }
+                }
+            }
+            let _ = guest_write_slice(buf_va, hdr.view_of())
+            let cb = WininetExtHost.call_guest8(callback, buf_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let keep = match cb {
+                .Some(v) => (v & 0xFFFF_FFFFu64).to_u32() != 0u32
+                .None => false
+            }
+            if !keep { return .Ok(last) }
+        }
+    }
+    .Ok(last)
+}
+
+priv fn gopher_get_attribute(
+    mut st: WininetExtState,
+    h: u64,
+    locator_va: u64,
+    name_va: u64,
+    out_va: u64,
+    size: u32,
+    count_va: u64,
+    enumerator: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let peer = match gopher_session_peer(st, h, 0u32) {
+        .Ok(p) => move p
+        .Err(e) => return service_fail(mut st, e)
+    }
+    if count_va == 0u64 || out_va == 0u64 { return service_fail(mut st, ERROR_INVALID_PARAMETER) }
+    if size < 256u32 { return service_fail(mut st, ERROR_INSUFFICIENT_BUFFER) }
+    let loc_s = match guest_text(locator_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let entry = match gopher_entry_new(move loc_s) {
+        .Ok(e) => move e
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let selector = match gopher_entry_selector(entry, peer) {
+        .Ok(s) => move s
+        .Err(e) => return service_fail(mut st, e)
+    }
+    if (entry.kind & GOPHER_PLUS) == 0u32 { return service_fail(mut st, ERROR_GOPHER_NOT_GOPHER_PLUS) }
+    let filters: Vec<str> = if name_va == 0u64 {
+        Vec.new()
+    } else {
+        match gopher_field(name_va, wide) {
+            .Ok(ns) => match gopher_attr_names(ns) {
+                .Ok(v) => move v
+                .Err(e) => return service_fail(mut st, e)
+            }
+            .Err(e) => return service_fail(mut st, e)
+        }
+    }
+    let query = selector.clone()
+    if (entry.kind & GOPHER_INDEX) != 0u32 { query.push("\t") }
+    query.push("\t!")
+    for f in filters {
+        query.push("+")
+        query.push(f)
+    }
+    let bt = match gopher_request(peer, query) {
+        .Ok(b) => move b
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let data_res = gopher_plus_block(mut bt)
+    buf_tcp_close(mut bt)
+    let data = match data_res {
+        .Ok(d) => move d
+        .Err(e) => return service_fail(mut st, e)
+    }
+    for b in data {
+        if b >= 0x80u8 { return service_fail(mut st, ERROR_NOT_SUPPORTED) }
+    }
+    let .Ok(raw) = (try std.text.from_utf8(data)) else {
+        return service_fail(mut st, ERROR_GOPHER_DATA_ERROR)
+    }
+    let blocks = match gopher_attr_blocks(raw, filters.view_of()) {
+        .Ok(bs) => move bs
+        .Err(e) => return service_fail(mut st, e)
+    }
+    let cap = size.to_u64()
+    if enumerator == 0u64 {
+        let text = ""
+        for (_, braw) in blocks { text.push(braw) }
+        if text.len() >= cap {
+            let _ = guest_wr_u32(count_va, (text.len() + 1u64).to_u32())
+            return service_fail(mut st, ERROR_INSUFFICIENT_BUFFER)
+        }
+        write_guest_text_z(out_va, cap, text, wide)
+        let _ = guest_wr_u32(count_va, text.len().to_u32())
+        set_last_error(0u32)
+        WIN32_TRUE
+    } else {
+        match gopher_enumerate_attrs(blocks.view_of(), out_va, cap, wide, enumerator) {
+            .Ok(chars) => {
+                let _ = guest_wr_u32(count_va, chars.to_u32())
+                set_last_error(0u32)
+                WIN32_TRUE
+            }
+            .Err(e) => service_fail(mut st, e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebDAV compliance (#104 / #105 / HttpCheckDavCompliance) (winhttp/http/dav.rs)
+// ---------------------------------------------------------------------------
+
+priv fn dav_class_token(value: str) -> bool {
+    if str_strip_prefix(value, "<") is .Some(after_lt) {
+        if str_strip_suffix(after_lt, ">") is .Some(uri) {
+            let .Some((scheme, rest)) = str_split_once_byte(uri, 58u8) else { return false }
+            if scheme.is_empty() || !is_ascii_alpha(scheme.byte(0u64)) { return false }
+            for i in 0u64..scheme.len() {
+                let b = scheme.byte(i)
+                if !is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 { return false }
+            }
+            if rest.is_empty() { return false }
+            for i in 0u64..rest.len() {
+                let b = rest.byte(i)
+                if !is_ascii_graphic(b)
+                    || b == 60u8 || b == 62u8 || b == 34u8 || b == 35u8
+                    || b == 92u8 || b == 94u8 || b == 96u8 || b == 123u8
+                    || b == 124u8 || b == 125u8
+                {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    if value.is_empty() { return false }
+    for i in 0u64..value.len() {
+        if !is_http_tchar(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn dav_contains_class(values_in: str, token: str) -> Result<bool, u32> {
+    let found = false
+    let values = values_in.clone()
+    while !values.is_empty() {
+        values = str_trim_start_sp_tab(values)
+        let end = if values.starts_with("<") {
+            let .Some(gt) = str_find_byte(values, 62u8) else { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            gt + 1u64
+        } else {
+            str_find_byte(values, 44u8) ?? values.len()
+        }
+        let cls = str_trim_end_sp_tab(str_slice_owned(values, 0u64, end))
+        if !cls.is_empty() {
+            if !dav_class_token(cls) { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            if cls == token { found = true }
+        }
+        values = str_trim_start_sp_tab(str_slice_owned(values, end, values.len()))
+        if !values.is_empty() {
+            let .Some(rest) = str_strip_prefix(values, ",") else { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            values = move rest
+        }
+    }
+    .Ok(found)
+}
+
+priv fn read_http_header_block(mut bt: BufTcp) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let block: Vec<u8> = Vec.new()
+    loop {
+        let line = match buf_tcp_read_raw_line(mut bt, HTTP_MAX_HEADER_BYTES) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let n = line.len()
+        if n == 0u64 || n > HTTP_MAX_HEADER_BYTES { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+        let tlen = if n >= 2u64 && line[n - 2u64] == 13u8 && line[n - 1u64] == 10u8 {
+            n - 2u64
+        } else if line[n - 1u64] == 10u8 {
+            n - 1u64
+        } else {
+            n
+        }
+        if tlen == 0u64 {
+            if block.is_empty() { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+            return .Ok(move block)
+        }
+        if block.len() + n > HTTP_MAX_HEADER_BYTES { return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE) }
+        vec_append_bytes(mut block, line.view_of())
+    }
+}
+
+priv fn check_dav_query(url: str, token: str) -> Result<bool, u32> needs { WininetExtHost } {
+    if !dav_class_token(token) { return .Err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if !is_ascii_graphic(b) || b == 92u8 { return .Err(ERROR_INTERNET_INVALID_URL) }
+    }
+    let parts = match parse_http_url_parts(url) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if parts.host_start != parts.scheme_end + 3u64 || parts.port == 0u16 {
+        return .Err(ERROR_INTERNET_INVALID_URL)
+    }
+    let host = str_slice_owned(url, parts.host_start, parts.host_end)
+    let .Some(address) = loopback_address(host) else { return .Err(ERROR_NOT_SUPPORTED) }
+    if parts.is_https && str_eq_ignore_ascii_case(host, "localhost") {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if WininetExtHost.is_offline() { return .Err(ERROR_INTERNET_CANNOT_CONNECT) }
+    match WininetExtHost.require_direct_wininet() {
+        .Ok => {}
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let tail_raw = str_slice_owned(url, parts.path_start, url.len())
+    let tail = if str_split_once_byte(tail_raw, 35u8) is .Some((a, _)) { move a } else { move tail_raw }
+    let authority = str_slice_owned(url, parts.host_start, parts.path_start)
+    let sock = match WininetExtHost.tcp_connect_loopback(address, parts.port, 5000u32, 5000u32, 5000u32, parts.is_https) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_INTERNET_CANNOT_CONNECT)
+    }
+    let req = "OPTIONS "
+    if !tail.starts_with("/") { req.push("/") }
+    req.push(tail)
+    req.push(" HTTP/1.1\r\nHost: ")
+    req.push(authority)
+    req.push("\r\nConnection: close\r\n\r\n")
+    match tcp_send_str(sock, req) {
+        .Ok(_) => {}
+        .Err(e) => {
+            WininetExtHost.tcp_close(sock)
+            return .Err(e)
+        }
+    }
+    let bt = buf_tcp_new(sock)
+    for _ in 0u32..16u32 {
+        let block = match read_http_header_block(mut bt) {
+            .Ok(b) => move b
+            .Err(e) => {
+                buf_tcp_close(mut bt)
+                return .Err(e)
+            }
+        }
+        let (status, headers) = match parse_http_response_headers(block.view_of()) {
+            .Ok(r) => move r
+            .Err(e) => {
+                buf_tcp_close(mut bt)
+                return .Err(e)
+            }
+        }
+        if status >= 100u16 && status < 200u16 && status != 101u16 { continue }
+        buf_tcp_close(mut bt)
+        if status >= 200u16 && status <= 299u16 {
+        } else if status == 401u16 || status == 403u16 || status == 407u16 {
+            return .Err(ERROR_ACCESS_DENIED)
+        } else if status == 404u16 || status == 410u16 {
+            return .Err(ERROR_INTERNET_ITEM_NOT_FOUND)
+        } else if status == 405u16 || status == 501u16 {
+            return .Err(ERROR_NOT_SUPPORTED)
+        } else {
+            return .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+        }
+        let found = false
+        for (name, val) in headers {
+            if str_eq_ignore_ascii_case(name, "DAV") {
+                match dav_contains_class(val, token) {
+                    .Ok(b) => { if b { found = true } }
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        return .Ok(found)
+    }
+    buf_tcp_close(mut bt)
+    .Err(ERROR_HTTP_INVALID_SERVER_RESPONSE)
+}
+
+/// Ordinals `#104` (`HttpCheckDavComplianceA` / `HttpCheckDavCompliance`) & `#105` (`W`).
+priv fn check_dav(
+    url_va: u64,
+    token_va: u64,
+    found_va: u64,
+    reserved_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if found_va == 0u64 || reserved_va != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
+    let url = match guest_text(url_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    let token = match guest_text(token_va, wide) {
+        .Ok(s) => move s
+        .Err(e) => return fail_err(e)
+    }
+    match check_dav_query(url, token) {
+        .Ok(v) => {
+            let _ = guest_wr_u32(found_va, bool_to_win32(v).cast_unsigned())
+            WIN32_TRUE
+        }
+        .Err(e) => fail_err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged HTTP upload (winhttp/upload.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct InternetBuffers {
+    size: u32 = 0u32
+    next: u64 = 0u64
+    headers: u64 = 0u64
+    header_len: u32 = 0u32
+    header_total: u32 = 0u32
+    body: u64 = 0u64
+    length: u32 = 0u32
+    total: u32 = 0u32
+    offset_low: u32 = 0u32
+    offset_high: u32 = 0u32
+}
+
+priv fn read_internet_buffers(addr: u64) -> Option<InternetBuffers> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if addr == 0u64 || !is_accessible(addr, INTERNET_BUFFERS_SIZE, false) { return .None }
+    .Some(InternetBuffers {
+        size: guest_rd_u32(addr) ?? 0u32
+        next: guest_rd_u64(addr + 8u64) ?? 0u64
+        headers: guest_rd_u64(addr + 16u64) ?? 0u64
+        header_len: guest_rd_u32(addr + 24u64) ?? 0u32
+        header_total: guest_rd_u32(addr + 28u64) ?? 0u32
+        body: guest_rd_u64(addr + 32u64) ?? 0u64
+        length: guest_rd_u32(addr + 40u64) ?? 0u32
+        total: guest_rd_u32(addr + 44u64) ?? 0u32
+        offset_low: guest_rd_u32(addr + 48u64) ?? 0u32
+        offset_high: guest_rd_u32(addr + 52u64) ?? 0u32
+    })
+}
+
+priv fn upload_readable(addr: u64, len: u64) -> bool needs { WininetExtHost } {
+    len == 0u64 || (addr != 0u64 && is_accessible(addr, len, false))
+}
+
+priv fn upload_header_text(
+    b: InternetBuffers,
+    wide: bool,
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if b.headers == 0u64 {
+        return if b.header_len == 0u32 { .Ok(.None) } else { .Err(ERROR_INVALID_PARAMETER) }
+    }
+    let width = if wide { 2u64 } else { 1u64 }
+    let n = b.header_len.to_u64()
+    let out: Vec<u8> = Vec.new()
+    if b.header_len == std.u32.MAX || n == 0u64 {
+        let limit = if wide { HTTP_MAX_HEADER_BYTES + 1u64 }
+            else if n == 0u64 { 1u64 }
+            else { HTTP_MAX_HEADER_BYTES + 1u64 }
+        let idx = 0u64
+        let saw_nul = false
+        while idx < limit {
+            let cur = b.headers + idx * width
+            if !is_accessible(cur, width, false) { return .Err(ERROR_INVALID_PARAMETER) }
+            if wide {
+                let .Some(u) = guest_rd_u16(cur) else { return .Err(ERROR_INVALID_PARAMETER) }
+                if u == 0u16 {
+                    saw_nul = true
+                    break
+                }
+                if u >= 0x80u16 { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+                out.push(u.to_u8())
+            } else {
+                let .Some(ch) = guest_rd_u8(cur) else { return .Err(ERROR_INVALID_PARAMETER) }
+                if ch == 0u8 {
+                    saw_nul = true
+                    break
+                }
+                if ch >= 0x80u8 { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+                out.push(ch)
+            }
+            idx += 1u64
+        }
+        if !saw_nul { return .Err(ERROR_INVALID_PARAMETER) }
+    } else {
+        if n > HTTP_MAX_HEADER_BYTES { return .Err(ERROR_HTTP_INVALID_HEADER) }
+        if !upload_readable(b.headers, n * width) { return .Err(ERROR_INVALID_PARAMETER) }
+        for idx in 0u64..n {
+            let cur = b.headers + idx * width
+            if wide {
+                let u = guest_rd_u16(cur) ?? 0u16
+                if u >= 0x80u16 { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+                out.push(u.to_u8())
+            } else {
+                let ch = guest_rd_u8(cur) ?? 0u8
+                if ch >= 0x80u8 { return .Err(ERROR_NO_UNICODE_TRANSLATION) }
+                out.push(ch)
+            }
+        }
+        if !out.is_empty() && out[out.len() - 1u64] == 0u8 {
+            let _ = (try out.pop()).is_ok()
+        }
+        if out.contains(0u8) { return .Err(ERROR_HTTP_INVALID_HEADER) }
+    }
+    let .Ok(s) = (try std.text.from_utf8(out)) else { return .Err(ERROR_HTTP_INVALID_HEADER) }
+    .Ok(.Some(move s))
+}
+
+priv fn internet_write_file_ex(
+    mut st: WininetExtState,
+    request: u64,
+    input_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(b) = read_internet_buffers(input_va) else { return fail_err(ERROR_INVALID_PARAMETER) }
+    if b.size.to_u64() != INTERNET_BUFFERS_SIZE
+        || (flags & (0xFFFF_FFFFu32 ^ 0x0Du32)) != 0u32
+        || (flags & 5u32) == 5u32
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & 1u32) != 0u32
+        || b.next != 0u64
+        || b.headers != 0u64
+        || b.header_len != 0u32
+        || b.header_total != 0u32
+        || b.offset_low != 0u32
+        || b.offset_high != 0u32
+    {
+        return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    if b.length > MAX_UPLOAD_BYTES || !upload_readable(b.body, b.length.to_u64()) {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    if service_write_inner(mut st, request, b.body, b.length) is .Some(sres) {
+        return match sres {
+            .Ok(_) => {
+                set_last_error(0u32)
+                WIN32_TRUE
+            }
+            .Err(e) => service_fail(mut st, e)
+        }
+    }
+    match WininetExtHost.write_internet_file(request, b.body, b.length) {
+        .Handled(0u32) => WIN32_TRUE
+        .Handled(code) => fail_err(code)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn http_send_request_ex(
+    request: u64,
+    input_va: u64,
+    output_va: u64,
+    flags: u32,
+    context: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if output_va != 0u64 || flags != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
+    if input_va == 0u64 {
+        return match WininetExtHost.stage_request(request, false, "", 0u64, 0u32, 0u32, context) {
+            .Ok => WIN32_TRUE
+            .Err(e) => fail_err(e)
+            .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    let .Some(b) = read_internet_buffers(input_va) else { return fail_err(ERROR_INVALID_PARAMETER) }
+    if b.size.to_u64() != INTERNET_BUFFERS_SIZE
+        || b.length > b.total
+        || b.offset_low != 0u32
+        || b.offset_high != 0u32
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    if b.next != 0u64 || b.header_total > b.header_len {
+        return fail_err(ERROR_NOT_SUPPORTED)
+    }
+    if b.total > MAX_UPLOAD_BYTES { return fail_err(ERROR_NOT_ENOUGH_MEMORY) }
+    if !upload_readable(b.body, b.length.to_u64()) { return fail_err(ERROR_INVALID_PARAMETER) }
+    let hdr_opt = match upload_header_text(b, wide) {
+        .Ok(o) => move o
+        .Err(e) => return fail_err(e)
+    }
+    let (has_headers, headers) = match hdr_opt {
+        .Some(s) => (true, move s)
+        .None => (false, "")
+    }
+    match WininetExtHost.stage_request(request, has_headers, headers, b.body, b.length, b.total, context) {
+        .Ok => WIN32_TRUE
+        .Err(e) => fail_err(e)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn http_end_request(
+    request: u64,
+    output_va: u64,
+    flags: u32,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if output_va != 0u64 || flags != 0u32 || context != 0u64 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    match WininetExtHost.end_request(request) {
+        .Ok => WIN32_TRUE
+        .Err(e) => fail_err(e)
+        .Unavailable => fail_err(ERROR_NOT_SUPPORTED)
+    }
+}

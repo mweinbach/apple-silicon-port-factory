@@ -1,0 +1,786 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/service.rs and
+// crates/win32-rt/src/misc/winhttp/service/{ftp,ftp/directory,ftp/local}.rs
+// (adapted from Wine 12.0-rc2 include/wininet.h and
+// dlls/wininet/{internet,ftp,gopher}.c).
+// Copyright 1999 Corel Corporation, 2000 Andreas Mohr, 2000 Ulrich Czekalla,
+// 2002 CodeWeavers Inc., 2002 Jaco Greeff, 2002 TransGaming Technologies Inc.,
+// 2003 Kirill Smelkov, 2004 Mike McCormack for CodeWeavers, 2004 Kevin Koltzau,
+// 2007 Hans Leidekker, Noureddine Jemmali, and the Wine project authors.
+
+/// WinINet non-HTTP service handles (FTP & Gopher), buffered TCP reader over
+/// `WininetExtHost.tcp_*`, `InternetFindNextFile{A,W}`, public bridge hooks
+/// (`service_connect`/`read`/`write`/`available`/`close`/`handle_kind`), and
+/// all 22 `Ftp*` exports (passive loopback RFC 959/2428/3659 + MLSD/Unix/NT LIST).
+namespace win32_wininet_ext
+
+priv const FTP_BAD_REPLY: u32 = ERROR_HTTP_INVALID_SERVER_RESPONSE
+priv const INTERNET_SERVICE_FTP: u32 = 1u32
+priv const INTERNET_SERVICE_GOPHER: u32 = 2u32
+priv const INTERNET_FLAG_PASSIVE: u32 = 0x0800_0000u32
+
+// ---------------------------------------------------------------------------
+// Endpoint & buffered loopback TCP reader
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct ServiceEndpoint {
+    ip: str
+    is_ipv4: bool
+    port: u16
+    connect_ms: u32
+    send_ms: u32
+    receive_ms: u32
+}
+
+priv fn service_endpoint_dup(e: ServiceEndpoint) -> ServiceEndpoint {
+    ServiceEndpoint {
+        ip: e.ip.clone()
+        is_ipv4: e.is_ipv4
+        port: e.port
+        connect_ms: e.connect_ms
+        send_ms: e.send_ms
+        receive_ms: e.receive_ms
+    }
+}
+
+priv fn clamp_timeout_ms(n: u32) -> u32 {
+    let s = n.cast_signed()
+    if s > 0i32 { std.num.min(n, 30_000u32) } else { 30_000u32 }
+}
+
+priv fn endpoint_open(e: ServiceEndpoint) -> Result<u64, u32> needs { WininetExtHost } {
+    if WininetExtHost.is_offline() { return .Err(ERROR_INTERNET_DISCONNECTED) }
+    if loopback_address(e.ip).is_none() { return .Err(ERROR_NOT_SUPPORTED) }
+    match WininetExtHost.tcp_connect_loopback(
+        e.ip,
+        e.port,
+        clamp_timeout_ms(e.connect_ms),
+        clamp_timeout_ms(e.receive_ms),
+        clamp_timeout_ms(e.send_ms),
+        false,
+    ) {
+        .Ok(sock) => .Ok(sock)
+        .Err(code) => .Err(code)
+        .Unavailable => .Err(ERROR_INTERNET_CANNOT_CONNECT)
+    }
+}
+
+priv struct BufTcp {
+    sock: u64
+    buf: Vec<u8>
+    pos: u64
+}
+
+priv fn buf_tcp_new(sock: u64) -> BufTcp {
+    BufTcp { sock, buf: Vec.new(), pos: 0u64 }
+}
+
+priv fn buf_tcp_close(mut bt: BufTcp) needs { WininetExtHost } {
+    if bt.sock != 0u64 {
+        WininetExtHost.tcp_close(bt.sock)
+        bt.sock = 0u64
+    }
+    bt.buf.clear()
+    bt.pos = 0u64
+}
+
+priv fn buf_tcp_read_byte(mut bt: BufTcp) -> Result<Option<u8>, u32> needs { WininetExtHost } {
+    if bt.pos < bt.buf.len() {
+        let b = bt.buf[bt.pos]
+        bt.pos += 1u64
+        return .Ok(.Some(b))
+    }
+    bt.buf.clear()
+    bt.pos = 0u64
+    if bt.sock == 0u64 { return .Ok(.None) }
+    match WininetExtHost.tcp_read_chunk(bt.sock, 4096u32) {
+        .Ok(chunk) => {
+            if chunk.is_empty() { return .Ok(.None) }
+            bt.buf = move chunk
+            let b = bt.buf[0]
+            bt.pos = 1u64
+            .Ok(.Some(b))
+        }
+        .Err(code) => .Err(code)
+        .Unavailable => .Err(ERROR_INTERNET_CONNECTION_ABORTED)
+    }
+}
+
+priv fn buf_tcp_read_raw_line(mut bt: BufTcp, max_len: u64) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let out: Vec<u8> = Vec.new()
+    let limit = max_len + 1u64
+    while out.len() < limit {
+        let b_opt = match buf_tcp_read_byte(mut bt) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        let .Some(b) = b_opt else { break }
+        out.push(b)
+        if b == 10u8 { break }
+    }
+    .Ok(move out)
+}
+
+priv fn buf_tcp_read_line(mut bt: BufTcp, invalid: u32) -> Result<str, u32> needs { WininetExtHost } {
+    let bytes = match buf_tcp_read_raw_line(mut bt, MAX_SERVICE_LINE) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let n = bytes.len()
+    if n == 0u64 { return .Err(ERROR_INTERNET_CONNECTION_ABORTED) }
+    if n > MAX_SERVICE_LINE || n < 2u64 || bytes[n - 2u64] != 13u8 || bytes[n - 1u64] != 10u8 {
+        return .Err(invalid)
+    }
+    let trimmed = bytes.slice(0u64, n - 2u64)
+    for b in trimmed {
+        if b == 13u8 || b == 0u8 { return .Err(invalid) }
+    }
+    let .Ok(s) = (try std.text.from_utf8(trimmed)) else { return .Err(invalid) }
+    .Ok(move s)
+}
+
+priv fn buf_tcp_read_body(mut bt: BufTcp) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let out: Vec<u8> = Vec.new()
+    if bt.pos < bt.buf.len() {
+        let rem = bt.buf.len() - bt.pos
+        if rem > MAX_SERVICE_DATA { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        vec_append_sub(mut out, bt.buf.view_of(), bt.pos, rem)
+        bt.pos = bt.buf.len()
+    }
+    loop {
+        if bt.sock == 0u64 { break }
+        match WininetExtHost.tcp_read_chunk(bt.sock, 8192u32) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                if out.len() + chunk.len() > MAX_SERVICE_DATA { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                vec_append_bytes(mut out, chunk.view_of())
+            }
+            .Err(e) => return .Err(e)
+            .Unavailable => return .Err(ERROR_INTERNET_CONNECTION_ABORTED)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn buf_tcp_read_exact(mut bt: BufTcp, len: u64, eof_err: u32) -> Result<Vec<u8>, u32> needs { WininetExtHost } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    while out.len() < len {
+        let b_opt = match buf_tcp_read_byte(mut bt) {
+            .Ok(o) => o
+            .Err(_) => return .Err(eof_err)
+        }
+        let .Some(b) = b_opt else { return .Err(eof_err) }
+        out.push(b)
+    }
+    .Ok(move out)
+}
+
+priv fn tcp_send_str(sock: u64, text: str) -> Result<(), u32> needs { WininetExtHost } {
+    let raw = std.bytes.of_str(text)
+    match WininetExtHost.tcp_write_all(sock, raw.view_of()) {
+        .Ok => .Ok(())
+        .Err(e) => .Err(e)
+        .Unavailable => .Err(ERROR_INTERNET_CONNECTION_ABORTED)
+    }
+}
+
+priv fn tcp_send_line(sock: u64, text: str) -> Result<(), u32> needs { WininetExtHost } {
+    let full = text.clone()
+    full.push("\r\n")
+    tcp_send_str(sock, full)
+}
+
+// ---------------------------------------------------------------------------
+// Service handle table (FTP/Gopher sessions, listings, files)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ServiceProto {
+    Ftp
+    Gopher
+}
+
+priv struct FtpSession {
+    peer: ServiceEndpoint
+    control: BufTcp
+    busy: bool
+}
+
+priv struct FtpEntry {
+    name: str
+    directory: bool
+    size: u64
+    modified: u64
+}
+
+priv enum ServiceItem {
+    Ftp(FtpEntry)
+    Gopher(GopherEntry)
+}
+
+priv enum ServiceBody {
+    Bytes { data: Vec<u8>, pos: u64, lease_ftp_handle: u64 }
+    Upload { ftp_handle: u64, data_sock: u64, count: u64 }
+}
+
+priv enum ServiceObject {
+    FtpSession(FtpSession)
+    GopherSession(ServiceEndpoint)
+    Listing { proto: ServiceProto, items: Vec<ServiceItem>, pos: u64 }
+    File { proto: ServiceProto, body: ServiceBody }
+}
+
+priv struct ServiceHandle {
+    parent: u64
+    context: u64
+    callback: u64
+    callback_wide: bool
+    obj: ServiceObject
+}
+
+priv struct ServiceTable {
+    next_seq: u32
+    handles: Map<u64, ServiceHandle>
+}
+
+priv fn service_table_new() -> ServiceTable {
+    ServiceTable { next_seq: 1u32, handles: Map.new() }
+}
+
+priv fn service_insert(
+    mut st: WininetExtState,
+    parent: u64,
+    context: u64,
+    move obj: ServiceObject,
+) -> u64 {
+    let seq = st.services.next_seq
+    st.services.next_seq = wrap_add32(st.services.next_seq, HANDLE_STRIDE)
+    if st.services.next_seq == 0u32 { st.services.next_seq = 1u32 }
+    let h = SERVICE_HANDLE_BASE | seq.to_u64()
+    st.services.handles.insert(
+        h,
+        ServiceHandle { parent, context, callback: 0u64, callback_wide: false, obj: move obj },
+    )
+    h
+}
+
+priv fn service_fail(
+    mut st: WininetExtState,
+    code: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if code == ERROR_INTERNET_EXTENDED_ERROR {
+        set_last_error(code)
+    } else {
+        set_response_error(mut st, code)
+    }
+    WIN32_FALSE
+}
+
+priv fn service_bool(
+    mut st: WininetExtState,
+    res: Result<(), u32>,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match res {
+        .Ok(_) => {
+            set_last_error(0u32)
+            WIN32_TRUE
+        }
+        .Err(code) => service_fail(mut st, code)
+    }
+}
+
+priv fn service_handle_res(
+    mut st: WininetExtState,
+    res: Result<u64, u32>,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match res {
+        .Ok(h) => {
+            set_last_error(0u32)
+            h
+        }
+        .Err(code) => {
+            let _ = service_fail(mut st, code)
+            0u64
+        }
+    }
+}
+
+priv fn ftp_abort_handle(mut st: WininetExtState, h: u64) needs { WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(h) else { return }
+    let updated = match move sh.obj {
+        .FtpSession(sess) => {
+            buf_tcp_close(mut sess.control)
+            ServiceObject.FtpSession(move sess)
+        }
+        other => move other
+    }
+    st.services.handles.insert(
+        h,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+}
+
+priv fn ftp_set_busy(mut st: WininetExtState, h: u64, busy: bool) {
+    let .Some(sh) = st.services.handles.remove(h) else { return }
+    let updated = match move sh.obj {
+        .FtpSession(sess) => {
+            sess.busy = busy
+            ServiceObject.FtpSession(move sess)
+        }
+        other => move other
+    }
+    st.services.handles.insert(
+        h,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+}
+
+priv fn ftp_acquire_busy(mut st: WininetExtState, h: u64) -> Result<(), u32> {
+    let .Some(sh) = st.services.handles.remove(h) else { return .Err(ERROR_INVALID_HANDLE) }
+    let err_code = 0u32
+    let updated = match move sh.obj {
+        .FtpSession(sess) => {
+            if sess.busy {
+                err_code = ERROR_FTP_TRANSFER_IN_PROGRESS
+            } else {
+                sess.busy = true
+            }
+            ServiceObject.FtpSession(move sess)
+        }
+        other => {
+            err_code = ERROR_INTERNET_INCORRECT_HANDLE_TYPE
+            move other
+        }
+    }
+    st.services.handles.insert(
+        h,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+    if err_code == 0u32 { .Ok(()) } else { .Err(err_code) }
+}
+
+priv fn service_close_one(mut st: WininetExtState, h: u64, finalize_upload: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(h) else { return .Err(ERROR_INVALID_HANDLE) }
+    let finish_res: Result<(), u32> = .Ok(())
+    match move sh.obj {
+        .FtpSession(sess) => { buf_tcp_close(mut sess.control) }
+        .GopherSession(_) => {}
+        .Listing { proto: _, items: _, pos: _ } => {}
+        .File { proto: _, body } => match body {
+            .Bytes { data: _, pos: _, lease_ftp_handle } => {
+                if lease_ftp_handle != 0u64 { ftp_set_busy(mut st, lease_ftp_handle, false) }
+            }
+            .Upload { ftp_handle, data_sock, count: _ } => {
+                if data_sock != 0u64 {
+                    if finalize_upload {
+                        WininetExtHost.tcp_shutdown_write(data_sock)
+                        WininetExtHost.tcp_close(data_sock)
+                        finish_res = ftp_finish_reply(mut st, ftp_handle)
+                    } else {
+                        WininetExtHost.tcp_close(data_sock)
+                        ftp_abort_handle(mut st, ftp_handle)
+                    }
+                }
+                if ftp_handle != 0u64 { ftp_set_busy(mut st, ftp_handle, false) }
+            }
+        }
+    }
+    finish_res
+}
+
+priv fn service_close_all(mut st: WininetExtState) needs { WininetExtHost } {
+    let keys: Vec<u64> = Vec.new()
+    for k in st.services.handles.keys_view() { keys.push(k) }
+    for k in keys {
+        if st.services.handles.remove(k) is .Some(sh) {
+            match move sh.obj {
+                .FtpSession(sess) => { buf_tcp_close(mut sess.control) }
+                .File { proto: _, body } => match body {
+                    .Upload { ftp_handle: _, data_sock, count: _ } => {
+                        if data_sock != 0u64 { WininetExtHost.tcp_close(data_sock) }
+                    }
+                    _ => {}
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Options for `service_connect` (avoids transposable boolean arguments).
+@derive(Copy, Default, Eq, Show)
+pub struct ServiceConnectOpts {
+    pub named: bool = false
+    pub wide: bool = false
+}
+
+/// Public bridge for `InternetConnect{A,W}` when `service` is FTP (`1`) or Gopher (`2`).
+pub fn service_connect(
+    mut st: WininetExtState,
+    session: u64,
+    host_va: u64,
+    port: u16,
+    service: u32,
+    flags: u32,
+    context: u64,
+    opts: ServiceConnectOpts,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if service != INTERNET_SERVICE_FTP && service != INTERNET_SERVICE_GOPHER {
+        let _ = service_fail(mut st, ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let host = match guest_text(host_va, opts.wide) {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    if host.is_empty() {
+        let _ = service_fail(mut st, ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(ip) = loopback_address(host) else {
+        let _ = service_fail(mut st, ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if opts.named
+        || (service == INTERNET_SERVICE_FTP && flags != INTERNET_FLAG_PASSIVE)
+        || (service == INTERNET_SERVICE_GOPHER && flags != 0u32)
+    {
+        let _ = service_fail(mut st, ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let (connect_ms, send_ms, receive_ms) = match WininetExtHost.session_policy(session) {
+        .Ok { direct, is_async, connect_ms, send_ms, receive_ms } => {
+            if !direct || is_async {
+                let _ = service_fail(mut st, ERROR_NOT_SUPPORTED)
+                return 0u64
+            }
+            (connect_ms, send_ms, receive_ms)
+        }
+        .WrongType => {
+            let _ = service_fail(mut st, ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+            return 0u64
+        }
+        .InvalidHandle | .Unavailable => {
+            let _ = service_fail(mut st, ERROR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    if WininetExtHost.is_offline() {
+        let _ = service_fail(mut st, ERROR_INTERNET_DISCONNECTED)
+        return 0u64
+    }
+    let actual_port = if port == 0u16 {
+        if service == INTERNET_SERVICE_FTP { 21u16 } else { 70u16 }
+    } else {
+        port
+    }
+    let is_v4 = parse_ipv4(ip).is_some()
+    let peer = ServiceEndpoint { ip: move ip, is_ipv4: is_v4, port: actual_port, connect_ms, send_ms, receive_ms }
+    let obj = if service == INTERNET_SERVICE_FTP {
+        match ftp_connect(mut st, move peer) {
+            .Ok(sess) => ServiceObject.FtpSession(move sess)
+            .Err(e) => {
+                let _ = service_fail(mut st, e)
+                return 0u64
+            }
+        }
+    } else {
+        ServiceObject.GopherSession(move peer)
+    }
+    let h = service_insert(mut st, session, context, move obj)
+    set_last_error(0u32)
+    h
+}
+
+/// Public bridge for `InternetReadFile` / `InternetReadFileEx` on FTP/Gopher file handles.
+pub fn service_read(
+    mut st: WininetExtState,
+    id: u64,
+    out_va: u64,
+    len: u32,
+    count_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(id) else { return .None }
+    let err_code = 0u32
+    let updated = match sh.obj {
+        .File { proto, body } => match body {
+            .Bytes { data, pos, lease_ftp_handle } => {
+                if out_va == 0u64 || count_va == 0u64 {
+                    err_code = ERROR_INVALID_PARAMETER
+                    ServiceObject.File { proto, body: ServiceBody.Bytes { data: move data, pos, lease_ftp_handle } }
+                } else {
+                    let take = std.num.min(sat_sub64(data.len(), pos), len.to_u64())
+                    if take > 0u64 {
+                        let slice = data.slice(pos, pos + take)
+                        let _ = guest_write_slice(out_va, slice.view_of())
+                    }
+                    let _ = guest_wr_u32(count_va, take.to_u32())
+                    ServiceObject.File { proto, body: ServiceBody.Bytes { data: move data, pos: pos + take, lease_ftp_handle } }
+                }
+            }
+            .Upload { ftp_handle, data_sock, count } => {
+                err_code = ERROR_INTERNET_INCORRECT_HANDLE_STATE
+                ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count } }
+            }
+        }
+        other => {
+            err_code = ERROR_INTERNET_INCORRECT_HANDLE_TYPE
+            move other
+        }
+    }
+    st.services.handles.insert(
+        id,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+    if err_code == 0u32 {
+        set_last_error(0u32)
+        .Some(WIN32_TRUE)
+    } else {
+        .Some(service_fail(mut st, err_code))
+    }
+}
+
+priv fn service_write_inner(
+    mut st: WininetExtState,
+    id: u64,
+    data_va: u64,
+    len: u32,
+) -> Option<Result<u32, u32>> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(id) else { return .None }
+    let res: Result<u32, u32> = .Ok(0u32)
+    let abort_ftp = 0u64
+    let updated = match sh.obj {
+        .File { proto, body } => match body {
+            .Upload { ftp_handle, data_sock, count } => {
+                if len != 0u32 && data_va == 0u64 {
+                    res = .Err(ERROR_INVALID_PARAMETER)
+                    ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count } }
+                } else if len.to_u64() > MAX_SERVICE_DATA {
+                    res = .Err(ERROR_NOT_ENOUGH_MEMORY)
+                    ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count } }
+                } else if WininetExtHost.is_offline() {
+                    res = .Err(ERROR_INTERNET_DISCONNECTED)
+                    ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count } }
+                } else if data_sock == 0u64 {
+                    res = .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+                    ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count } }
+                } else {
+                    let payload = if len == 0u32 {
+                        Vec.new()
+                    } else {
+                        match guest_read_vec(data_va, len.to_u64()) {
+                            .Some(v) => move v
+                            .None => {
+                                res = .Err(ERROR_INVALID_PARAMETER)
+                                Vec.new()
+                            }
+                        }
+                    }
+                    if res.is_ok() {
+                        match WininetExtHost.tcp_write_all(data_sock, payload.view_of()) {
+                            .Ok => {
+                                res = .Ok(len)
+                                ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count: count + len.to_u64() } }
+                            }
+                            .Err(e) => {
+                                WininetExtHost.tcp_close(data_sock)
+                                abort_ftp = ftp_handle
+                                res = .Err(e)
+                                ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock: 0u64, count } }
+                            }
+                            .Unavailable => {
+                                WininetExtHost.tcp_close(data_sock)
+                                abort_ftp = ftp_handle
+                                res = .Err(ERROR_INTERNET_CONNECTION_ABORTED)
+                                ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock: 0u64, count } }
+                            }
+                        }
+                    } else {
+                        ServiceObject.File { proto, body: ServiceBody.Upload { ftp_handle, data_sock, count } }
+                    }
+                }
+            }
+            .Bytes { data, pos, lease_ftp_handle } => {
+                res = .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+                ServiceObject.File { proto, body: ServiceBody.Bytes { data: move data, pos, lease_ftp_handle } }
+            }
+        }
+        other => {
+            res = .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+            move other
+        }
+    }
+    st.services.handles.insert(
+        id,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+    if abort_ftp != 0u64 { ftp_abort_handle(mut st, abort_ftp) }
+    .Some(res)
+}
+
+/// Public bridge for `InternetWriteFile` on FTP upload handles.
+pub fn service_write(
+    mut st: WininetExtState,
+    id: u64,
+    data_va: u64,
+    len: u32,
+    count_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if !st.services.handles.contains(id) { return .None }
+    if count_va == 0u64 { return .Some(service_fail(mut st, ERROR_INVALID_PARAMETER)) }
+    let .Some(res) = service_write_inner(mut st, id, data_va, len) else { return .None }
+    match res {
+        .Ok(n) => {
+            let _ = guest_wr_u32(count_va, n)
+            set_last_error(0u32)
+            .Some(WIN32_TRUE)
+        }
+        .Err(e) => .Some(service_fail(mut st, e))
+    }
+}
+
+/// Public bridge for `InternetQueryDataAvailable` on FTP/Gopher file handles.
+pub fn service_available(
+    mut st: WininetExtState,
+    id: u64,
+    out_va: u64,
+    flags: u32,
+    context: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sh) = st.services.handles.get_view(id) else { return .None }
+    let res: Result<u32, u32> = match sh.obj {
+        .File { proto: _, body } => {
+            if out_va == 0u64 || flags != 0u32 || context != 0u64 {
+                .Err(ERROR_INVALID_PARAMETER)
+            } else {
+                match body {
+                    .Bytes { data, pos, lease_ftp_handle: _ } => .Ok(sat_sub64(data.len(), pos).to_u32())
+                    .Upload { ftp_handle: _, data_sock: _, count: _ } => .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+                }
+            }
+        }
+        _ => .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    }
+    match res {
+        .Ok(avail) => {
+            let _ = guest_wr_u32(out_va, avail)
+            set_last_error(0u32)
+            .Some(WIN32_TRUE)
+        }
+        .Err(e) => .Some(service_fail(mut st, e))
+    }
+}
+
+/// Public bridge for `InternetCloseHandle` on FTP/Gopher handles (finalizes uploads).
+pub fn service_close(
+    mut st: WininetExtState,
+    id: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if !st.services.handles.contains(id) { return .None }
+    // Close any child handles whose parent is `id`.
+    let children: Vec<u64> = Vec.new()
+    for k in st.services.handles.keys_view() {
+        if st.services.handles.get_view(k) is .Some(sh) {
+            if sh.parent == id { children.push(k) }
+        }
+    }
+    for ch in children { let _ = service_close_one(mut st, ch, true) }
+    .Some(service_bool(mut st, service_close_one(mut st, id, true)))
+}
+
+/// Return WinINet `INTERNET_HANDLE_TYPE_*` for an FTP/Gopher service handle.
+pub fn service_handle_kind(st: WininetExtState, id: u64) -> Option<u32> {
+    let .Some(sh) = st.services.handles.get_view(id) else { return .None }
+    let kind = match sh.obj {
+        .FtpSession(_) => 2u32
+        .GopherSession(_) => 3u32
+        .Listing { proto, items: _, pos: _ } => if proto is .Ftp { 5u32 } else { 9u32 }
+        .File { proto, body: _ } => if proto is .Ftp { 7u32 } else { 11u32 }
+    }
+    .Some(kind)
+}
+
+priv fn service_set_callback(mut st: WininetExtState, id: u64, callback: u64, wide: bool) -> Option<u64> {
+    let .Some(sh) = st.services.handles.remove(id) else { return .None }
+    let prev = sh.callback
+    st.services.handles.insert(
+        id,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback, callback_wide: wide, obj: move sh.obj },
+    )
+    .Some(prev)
+}
+
+priv fn service_item_copy(item: ServiceItem, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    match item {
+        .Ftp(e) => ftp_entry_copy(e, out_va, wide)
+        .Gopher(e) => gopher_entry_copy(e, out_va, wide)
+    }
+}
+
+priv fn service_listing_open(
+    mut st: WininetExtState,
+    parent: u64,
+    context: u64,
+    proto: ServiceProto,
+    move items: Vec<ServiceItem>,
+    out_va: u64,
+    wide: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+    if items.is_empty() { return .Err(ERROR_NO_MORE_FILES) }
+    if out_va != 0u64 {
+        match service_item_copy(items[0], out_va, wide) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(service_insert(mut st, parent, context, ServiceObject.Listing { proto, items: move items, pos: 1u64 }))
+}
+
+priv fn internet_find_next_file(
+    mut st: WininetExtState,
+    id: u64,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(id) else {
+        return service_fail(mut st, ERROR_INVALID_HANDLE)
+    }
+    let err_code = 0u32
+    let updated = match sh.obj {
+        .Listing { proto, items, pos } => {
+            if out_va == 0u64 {
+                err_code = ERROR_INVALID_PARAMETER
+                ServiceObject.Listing { proto, items: move items, pos }
+            } else if pos >= items.len() {
+                err_code = ERROR_NO_MORE_FILES
+                ServiceObject.Listing { proto, items: move items, pos }
+            } else {
+                match service_item_copy(items[pos], out_va, wide) {
+                    .Ok(_) => ServiceObject.Listing { proto, items: move items, pos: pos + 1u64 }
+                    .Err(e) => {
+                        err_code = e
+                        ServiceObject.Listing { proto, items: move items, pos }
+                    }
+                }
+            }
+        }
+        other => {
+            err_code = ERROR_INTERNET_INCORRECT_HANDLE_TYPE
+            move other
+        }
+    }
+    st.services.handles.insert(
+        id,
+        ServiceHandle { parent: sh.parent, context: sh.context, callback: sh.callback, callback_wide: sh.callback_wide, obj: move updated },
+    )
+    if err_code == 0u32 {
+        set_last_error(0u32)
+        WIN32_TRUE
+    } else {
+        service_fail(mut st, err_code)
+    }
+}

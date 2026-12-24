@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/cache.rs (adapted from
+// Wine 12.0-rc2 dlls/wininet/{urlcache.c,wininet.spec} and
+// include/{wininet,winineti}.h).
+// Copyright 2000 Ulrich Czekalla, 2001, 2002 CodeWeavers (Eric Kohl and
+// Aric Stewart), 2003-2008 Robert Shearman, and the Wine project authors.
+
+/// Legacy and extended URL cache cursors (`FindFirst/NextUrlCacheEntry*`,
+/// `FindCloseUrlCache`) and ordinal `#103` (`PerformOperationOverUrlCacheA`).
+namespace win32_wininet_ext
+
+// ---------------------------------------------------------------------------
+// Legacy & extended URL cache cursors + ordinal #103
+// ---------------------------------------------------------------------------
+
+priv fn cursor_new(
+    st: WininetExtState,
+    pattern_va: u64,
+    wide: bool,
+    extended: Option<CacheExtended>,
+) -> Result<CacheCursor, u32> needs { port_guest_mem.GuestMemSys } {
+    let prefix: Option<str> = .None
+    let filter: Option<u32> = if pattern_va == 0u64 {
+        .None
+    } else {
+        let raw = match guest_text(pattern_va, wide) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        let low = str_to_ascii_lower(raw)
+        if low == "cookie:" {
+            .Some(COOKIE_CACHE_ENTRY)
+        } else if low == "visited:" {
+            .Some(URLHISTORY_CACHE_ENTRY)
+        } else if low.is_empty() && extended.is_none() {
+            .Some(NORMAL_CACHE_ENTRY)
+        } else {
+            let .Some(pfx) = container_find_prefix_ci(st.cache.containers, low) else {
+                return .Err(if extended.is_some() { ERROR_INVALID_PARAMETER } else { ERROR_NO_MORE_ITEMS })
+            }
+            prefix = .Some(move pfx)
+            .None
+        }
+    }
+    .Ok(CacheCursor { extended, filter, prefix: move prefix, last: .None })
+}
+
+priv fn extended_matches(ext: CacheExtended, entry: CacheEntry) -> bool {
+    let member = if ext.group == 0i64 { entry.groups.is_empty() } else { entry.groups.contains(ext.group) }
+    member && (ext.mask == 0u32 || (entry.kind & ext.mask) != 0u32)
+}
+
+priv fn cursor_matches(cursor: CacheCursor, key: str, entry: CacheEntry) -> bool {
+    if cursor.filter is .Some(f) {
+        if cache_container_kind(key) != f { return false }
+    }
+    if cursor.prefix is .Some(p) {
+        if !key.starts_with(p) { return false }
+    }
+    if cursor.extended is .Some(ext) {
+        if !extended_matches(ext, entry) { return false }
+    }
+    true
+}
+
+priv fn cursor_next_match(st: WininetExtState, cursor: CacheCursor) -> Option<str> {
+    let has_best = false
+    let best = ""
+    for k in st.cache.entries.keys_view() {
+        if cursor.last is .Some(prev) {
+            if str_cmp_bytes(k, prev) <= 0i32 { continue }
+        }
+        if has_best && str_cmp_bytes(k, best) >= 0i32 { continue }
+        if st.cache.entries.get_view(k) is .Some(e) {
+            if cursor_matches(cursor, k, e) {
+                has_best = true
+                best = k.clone()
+            }
+        }
+    }
+    if has_best { .Some(move best) } else { .None }
+}
+
+priv fn cursor_advance(
+    st: WininetExtState,
+    mut cursor: CacheCursor,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(next_key) = cursor_next_match(st, cursor) else {
+        return .Err(if cursor.extended.is_some() && cursor.last.is_none() {
+            ERROR_NO_MORE_FILES
+        } else {
+            ERROR_NO_MORE_ITEMS
+        })
+    }
+    let entry = match st.cache.entries.get_view(next_key) {
+        .Some(e) => cache_entry_dup(e)
+        .None => return .Err(ERROR_NO_MORE_ITEMS)
+    }
+    match cache_copy_entry(next_key, entry, out_va, size_va, wide) {
+        .Ok(_) => {
+            cursor.last = .Some(move next_key)
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn find_first_impl(
+    mut st: WininetExtState,
+    pattern_va: u64,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+    extended: Option<CacheExtended>,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let cursor = match cursor_new(st, pattern_va, wide, extended) {
+        .Ok(c) => move c
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    match cursor_advance(st, mut cursor, out_va, size_va, wide) {
+        .Ok(_) => {
+            let h = cache_alloc_handle(mut st.cache.next_enum_seq, CACHE_ENUM_HANDLE_BASE)
+            st.cache.enums.insert(h, move cursor)
+            h
+        }
+        .Err(e) => {
+            set_last_error(e)
+            0u64
+        }
+    }
+}
+
+priv fn find_first_url_cache_entry(
+    mut st: WininetExtState,
+    pattern_va: u64,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    find_first_impl(mut st, pattern_va, out_va, size_va, wide, .None)
+}
+
+priv fn find_first_url_cache_entry_ex(
+    mut st: WininetExtState,
+    pattern_va: u64,
+    flags: u32,
+    mask: u32,
+    group: i64,
+    out_va: u64,
+    size_va: u64,
+    attrs_va: u64,
+    len_va: u64,
+    reserved_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if flags != 0u32
+        || attrs_va != 0u64
+        || len_va != 0u64
+        || reserved_va != 0u64
+        || size_va == 0u64
+        || (mask & (0xFFFF_FFFFu32 ^ CACHE_FILTER_MASK)) != 0u32
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    find_first_impl(mut st, pattern_va, out_va, size_va, wide, .Some(CacheExtended { mask, group }))
+}
+
+priv fn find_next_impl(
+    mut st: WininetExtState,
+    handle: u64,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let .Some(cursor) = st.cache.enums.remove(handle) else {
+        return fail_err(ERROR_INVALID_HANDLE)
+    }
+    if cursor.extended.is_some() != extended {
+        st.cache.enums.insert(handle, move cursor)
+        return fail_err(ERROR_INVALID_HANDLE)
+    }
+    let res = cursor_advance(st, mut cursor, out_va, size_va, wide)
+    st.cache.enums.insert(handle, move cursor)
+    cache_result(res)
+}
+
+priv fn find_next_url_cache_entry(
+    mut st: WininetExtState,
+    handle: u64,
+    out_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    find_next_impl(mut st, handle, out_va, size_va, wide, false)
+}
+
+priv fn find_next_url_cache_entry_ex(
+    mut st: WininetExtState,
+    handle: u64,
+    out_va: u64,
+    size_va: u64,
+    attrs_va: u64,
+    len_va: u64,
+    reserved_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if attrs_va != 0u64 || len_va != 0u64 || reserved_va != 0u64 {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    find_next_impl(mut st, handle, out_va, size_va, wide, true)
+}
+
+priv fn find_close_url_cache(
+    mut st: WininetExtState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.cache.enums.remove(handle).is_some()
+        || groups_close(mut st, handle)
+        || containers_close(mut st, handle)
+    {
+        WIN32_TRUE
+    } else {
+        fail_err(ERROR_INVALID_HANDLE)
+    }
+}
+
+/// Ordinal `#103` (`-noname`): `PerformOperationOverUrlCacheA`.
+/// Takes a finite sorted snapshot before calling `operation` on the guest heap.
+priv fn perform_operation_over_url_cache_a(
+    mut st: WininetExtState,
+    pattern_va: u64,
+    flags: u32,
+    mask: u32,
+    group: i64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    operation: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if flags != 0u32
+        || (mask & (0xFFFF_FFFFu32 ^ CACHE_FILTER_MASK)) != 0u32
+        || r1 != 0u64
+        || r2 != 0u64
+        || r3 != 0u64
+        || operation == 0u64
+    {
+        return fail_err(ERROR_INVALID_PARAMETER)
+    }
+    let filter = match cursor_new(st, pattern_va, false, .Some(CacheExtended { mask, group })) {
+        .Ok(f) => move f
+        .Err(e) => return fail_err(e)
+    }
+    let matched_keys: Vec<str> = Vec.new()
+    for k in st.cache.entries.keys_view() {
+        if st.cache.entries.get_view(k) is .Some(e) {
+            if cursor_matches(filter, k, e) { matched_keys.push(k.clone()) }
+        }
+    }
+    if matched_keys.is_empty() { return fail_err(ERROR_NO_MORE_FILES) }
+    sort_strs(mut matched_keys)
+    let snap: Vec<(str, CacheEntry)> = Vec.new()
+    for k in matched_keys {
+        if st.cache.entries.get_view(k) is .Some(e) {
+            snap.push((k.clone(), cache_entry_dup(e)))
+        }
+    }
+    let .Some(len_va) = heap_alloc_zero(mut st, 4u64) else {
+        return fail_err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let buf_va = 0u64
+    let buf_cap = 0u64
+    for (k, entry) in snap {
+        let _ = guest_wr_u32(len_va, 0u32)
+        match cache_copy_entry(k, entry, 0u64, len_va, false) {
+            .Ok(_) => {}
+            .Err(status) => {
+                if status != ERROR_INSUFFICIENT_BUFFER {
+                    heap_free(mut st, buf_va)
+                    heap_free(mut st, len_va)
+                    return fail_err(status)
+                }
+            }
+        }
+        let needed = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+        if needed > buf_cap {
+            heap_free(mut st, buf_va)
+            let .Some(new_buf) = heap_alloc_zero(mut st, needed) else {
+                heap_free(mut st, len_va)
+                return fail_err(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            buf_va = new_buf
+            buf_cap = needed
+        }
+        match cache_copy_entry(k, entry, buf_va, len_va, false) {
+            .Ok(_) => {}
+            .Err(status) => {
+                heap_free(mut st, buf_va)
+                heap_free(mut st, len_va)
+                return fail_err(status)
+            }
+        }
+        let cb_res = WininetExtHost.call_guest8(operation, buf_va, len_va, data, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let keep_going = match cb_res {
+            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32() != 0u32
+            .None => false
+        }
+        if !keep_going {
+            heap_free(mut st, buf_va)
+            heap_free(mut st, len_va)
+            return WIN32_FALSE
+        }
+    }
+    heap_free(mut st, buf_va)
+    heap_free(mut st, len_va)
+    WIN32_TRUE
+}

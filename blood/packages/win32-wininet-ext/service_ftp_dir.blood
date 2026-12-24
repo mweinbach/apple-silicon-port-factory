@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/service/ftp/directory.rs
+// (adapted from Wine 12.0-rc2 dlls/wininet/ftp.c and include/wininet.h).
+// Copyright 1999 Corel Corporation, 2000 Andreas Mohr, 2000 Ulrich Czekalla,
+// 2002 Jaco Greeff, 2004 Mike McCormack for CodeWeavers, 2004 Kevin Koltzau,
+// 2007 Hans Leidekker, Noureddine Jemmali, and the Wine project authors.
+
+/// FTP directory listing parsers (RFC 3659 MLSD, Unix and NT LIST),
+/// `WIN32_FIND_DATA{A,W}` serialization, and `FtpFindFirstFile{A,W}`.
+namespace win32_wininet_ext
+
+// ---------------------------------------------------------------------------
+// FTP directory parsing (MLSD / Unix / NT LIST) & WIN32_FIND_DATA copy
+// ---------------------------------------------------------------------------
+
+priv fn ftp_entry_copy(e: FtpEntry, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let chars = text_unit_len(e.name, wide)
+    if chars >= 260u64 { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+    let total = if wide { 592u64 } else { 320u64 }
+    let buf = vec_zeros(total)
+    if e.directory { buf[0] = 0x10u8 }
+    vec_put_u64(mut buf, 4u64, e.modified)
+    vec_put_u64(mut buf, 12u64, e.modified)
+    vec_put_u64(mut buf, 20u64, e.modified)
+    vec_put_u32(mut buf, 28u64, ((e.size >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    vec_put_u32(mut buf, 32u64, (e.size & 0xFFFF_FFFFu64).to_u32())
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le(e.name)
+        vec_copy_into(mut buf, 44u64, enc.view_of())
+    } else {
+        let raw = std.bytes.of_str(e.name)
+        vec_copy_into(mut buf, 44u64, raw.view_of())
+    }
+    let _ = guest_write_slice(out_va, buf.view_of())
+    .Ok(())
+}
+
+priv fn ftp_timestamp(y: u16, m: u16, d: u16, h: u16, min: u16, s: u16) -> Result<u64, u32> {
+    let .Some(ft) = systemtime_to_filetime(SystemTime {
+        year: y, month: m, day_of_week: 0u16, day: d, hour: h, minute: min, second: s, milliseconds: 0u16,
+    }) else { return .Err(FTP_BAD_REPLY) }
+    .Ok(ft)
+}
+
+priv fn ftp_u16(s: str) -> Result<u16, u32> {
+    let .Some(v) = parse_ascii_u16(s) else { return .Err(FTP_BAD_REPLY) }
+    .Ok(v)
+}
+
+priv fn ftp_u64(s: str) -> Result<u64, u32> {
+    let .Some(v) = parse_ascii_u64(s) else { return .Err(FTP_BAD_REPLY) }
+    .Ok(v)
+}
+
+priv fn ftp_machine_date(time: str) -> Result<u64, u32> {
+    let (main, frac) = if str_split_once_byte(time, 46u8) is .Some((a, b)) {
+        (move a, move b)
+    } else {
+        (time.clone(), "")
+    }
+    if main.len() != 14u64 || !str_is_ascii(main) { return .Err(FTP_BAD_REPLY) }
+    for i in 0u64..frac.len() {
+        if !is_ascii_digit(frac.byte(i)) { return .Err(FTP_BAD_REPLY) }
+    }
+    let y = match ftp_u16(str_slice_owned(main, 0u64, 4u64)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mo = match ftp_u16(str_slice_owned(main, 4u64, 6u64)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let d = match ftp_u16(str_slice_owned(main, 6u64, 8u64)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let h = match ftp_u16(str_slice_owned(main, 8u64, 10u64)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mi = match ftp_u16(str_slice_owned(main, 10u64, 12u64)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let s = match ftp_u16(str_slice_owned(main, 12u64, 14u64)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let secs = match ftp_timestamp(y, mo, d, h, mi, s) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ticks = 0u64
+    let pow = 1_000_000u64
+    let fn_len = std.num.min(frac.len(), 7u64)
+    for i in 0u64..fn_len {
+        ticks += (frac.byte(i) - 48u8).to_u64() * pow
+        pow /= 10u64
+    }
+    let .Some(out) = checked_add64(secs, ticks) else { return .Err(FTP_BAD_REPLY) }
+    .Ok(out)
+}
+
+priv fn ftp_parse_mlsd(record: str) -> Result<Option<FtpEntry>, u32> {
+    let .Some((facts, name)) = str_split_once_byte(record, 32u8) else { return .Err(FTP_BAD_REPLY) }
+    let .Some(facts_body) = str_strip_suffix(facts, ";") else { return .Err(FTP_BAD_REPLY) }
+    let kind_opt: Option<str> = .None
+    let size = 0u64
+    let modified = 0u64
+    for fact in facts_body.split(";") {
+        let .Some((k, v)) = str_split_once_byte(fact, 61u8) else { return .Err(FTP_BAD_REPLY) }
+        if str_eq_ignore_ascii_case(k, "type") {
+            kind_opt = .Some(str_to_ascii_lower(v))
+        } else if str_eq_ignore_ascii_case(k, "size") {
+            size = match ftp_u64(v) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        } else if str_eq_ignore_ascii_case(k, "modify") {
+            modified = match ftp_machine_date(v) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        }
+    }
+    let .Some(kind) = kind_opt else { return .Err(FTP_BAD_REPLY) }
+    let dir = if kind == "file" { false }
+        else if kind == "dir" { true }
+        else { return .Ok(.None) }
+    .Ok(.Some(FtpEntry { name: move name, directory: dir, size, modified }))
+}
+
+priv fn ftp_next_word(rest: str, mut pos: u64) -> Result<str, u32> {
+    let n = rest.len()
+    while pos < n && is_ascii_ws(rest.byte(pos)) { pos += 1u64 }
+    let start = pos
+    while pos < n && !is_ascii_ws(rest.byte(pos)) { pos += 1u64 }
+    if pos == start || pos >= n { return .Err(FTP_BAD_REPLY) }
+    let w = str_slice_owned(rest, start, pos)
+    pos += 1u64
+    .Ok(move w)
+}
+
+priv fn ftp_parse_legacy(record: str) -> Result<Option<FtpEntry>, u32> needs { WininetExtHost } {
+    if record.starts_with("total ") { return .Ok(.None) }
+    let pos = 0u64
+    let first = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+    let f0 = first.byte(0u64)
+    if (f0 == 100u8 || f0 == 45u8 || f0 == 108u8) && first.len() >= 10u64 {
+        if f0 == 108u8 { return .Ok(.None) }
+        for _ in 0u32..3u32 {
+            match ftp_next_word(record, mut pos) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        }
+        let sz_s = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+        let size = match ftp_u64(sz_s) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let mo_s = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+        let month = 0u16
+        for i in 0u64..12u64 {
+            if str_eq_ignore_ascii_case(DATE_MONTHS[i], mo_s) {
+                month = (i + 1u64).to_u16()
+                break
+            }
+        }
+        if month == 0u16 { return .Err(FTP_BAD_REPLY) }
+        let day_s = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+        let day = match ftp_u16(day_s) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let stamp = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+        let (year, hour, minute) = if str_split_once_byte(stamp, 58u8) is .Some((hs, ms)) {
+            let now = WininetExtHost.get_local_time() ?? SystemTime {}
+            let hv = match ftp_u16(hs) { .Ok(n) => n, .Err(e) => return .Err(e) }
+            let mv = match ftp_u16(ms) { .Ok(n) => n, .Err(e) => return .Err(e) }
+            (now.year, hv, mv)
+        } else {
+            let yv = match ftp_u16(stamp) { .Ok(n) => n, .Err(e) => return .Err(e) }
+            (yv, 12u16, 0u16)
+        }
+        let modified = match ftp_timestamp(year, month, day, hour, minute, 0u16) {
+            .Ok(ft) => ft
+            .Err(e) => return .Err(e)
+        }
+        let name = str_trim_start_ws(str_slice_owned(record, pos, record.len()))
+        .Ok(.Some(FtpEntry { name: move name, directory: f0 == 100u8, size, modified }))
+    } else {
+        let .Some((mo_s, rest_d)) = str_split_once_byte(first, 45u8) else { return .Err(FTP_BAD_REPLY) }
+        let .Some((dy_s, yr_s)) = str_split_once_byte(rest_d, 45u8) else { return .Err(FTP_BAD_REPLY) }
+        let yr_raw = match ftp_u16(yr_s) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let year = if yr_raw <= 69u16 { yr_raw + 2000u16 }
+            else if yr_raw <= 99u16 { yr_raw + 1900u16 }
+            else { yr_raw }
+        let clock = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+        let (tpart, delta) = if str_strip_suffix(clock, "PM") is .Some(t) {
+            (move t, 12u16)
+        } else if str_strip_suffix(clock, "AM") is .Some(t) {
+            (move t, 0u16)
+        } else {
+            return .Err(FTP_BAD_REPLY)
+        }
+        let .Some((hs, ms)) = str_split_once_byte(tpart, 58u8) else { return .Err(FTP_BAD_REPLY) }
+        let h = match ftp_u16(hs) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        if h < 1u16 || h > 12u16 { return .Err(FTP_BAD_REPLY) }
+        let mi = match ftp_u16(ms) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let mo = match ftp_u16(mo_s) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let dy = match ftp_u16(dy_s) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let sz_s = match ftp_next_word(record, mut pos) { .Ok(w) => move w, .Err(e) => return .Err(e) }
+        let dir = str_eq_ignore_ascii_case(sz_s, "<DIR>")
+        let size = if dir { 0u64 } else { match ftp_u64(sz_s) { .Ok(n) => n, .Err(e) => return .Err(e) } }
+        let modified = match ftp_timestamp(year, mo, dy, (h % 12u16) + delta, mi, 0u16) {
+            .Ok(ft) => ft
+            .Err(e) => return .Err(e)
+        }
+        let name = str_trim_start_ws(str_slice_owned(record, pos, record.len()))
+        .Ok(.Some(FtpEntry { name: move name, directory: dir, size, modified }))
+    }
+}
+
+priv fn ftp_parse_listing(bytes: [u8], machine: bool, mask: str) -> Result<Vec<ServiceItem>, u32> needs { WininetExtHost } {
+    let items: Vec<ServiceItem> = Vec.new()
+    let pos = 0u64
+    let n = bytes.len()
+    let records = 0u64
+    while pos < n {
+        records += 1u64
+        if records > MAX_SERVICE_ITEMS { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let start = pos
+        let found_lf = false
+        while pos < n && (pos - start) <= MAX_SERVICE_LINE {
+            let b = bytes[pos]
+            pos += 1u64
+            if b == 10u8 {
+                found_lf = true
+                break
+            }
+        }
+        let rlen = pos - start
+        if !found_lf || rlen > MAX_SERVICE_LINE || rlen < 2u64 || bytes[pos - 2u64] != 13u8 {
+            return .Err(FTP_BAD_REPLY)
+        }
+        let line_b: Vec<u8> = Vec.with_capacity(rlen - 2u64)
+        for i in start..(pos - 2u64) {
+            let b = bytes[i]
+            if b == 13u8 || b == 0u8 { return .Err(FTP_BAD_REPLY) }
+            line_b.push(b)
+        }
+        let .Ok(text) = (try std.text.from_utf8(line_b)) else { return .Err(FTP_BAD_REPLY) }
+        let entry_opt = if machine {
+            match ftp_parse_mlsd(text) { .Ok(o) => move o, .Err(e) => return .Err(e) }
+        } else {
+            match ftp_parse_legacy(text) { .Ok(o) => move o, .Err(e) => return .Err(e) }
+        }
+        let .Some(entry) = entry_opt else { continue }
+        if entry.name.is_empty()
+            || str_contains_byte(entry.name, 47u8)
+            || str_contains_byte(entry.name, 92u8)
+            || str_has_ctrl(entry.name)
+        {
+            return .Err(FTP_BAD_REPLY)
+        }
+        if entry.name != "." && entry.name != ".." && wildcard_match_ci(mask, entry.name) {
+            items.push(ServiceItem.Ftp(move entry))
+        }
+    }
+    .Ok(move items)
+}
+
+priv fn ftp_fetch_dir(
+    mut st: WininetExtState,
+    h: u64,
+    dir: str,
+) -> Result<(Vec<u8>, bool), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    let suffix = if dir.is_empty() {
+        ""
+    } else {
+        let s = " "
+        s.push(dir)
+        move s
+    }
+    let tr = match ftp_run_cmd(mut st, h, "TYPE A") { .Ok(r) => move r, .Err(e) => return .Err(e) }
+    match ftp_expect(mut st, move tr, 200u16, 0u16) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let data_sock = match ftp_open_passive(mut st, h) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let mcmd = "MLSD"
+    mcmd.push(suffix)
+    let resp = match ftp_run_cmd(mut st, h, mcmd) {
+        .Ok(r) => move r
+        .Err(e) => {
+            WininetExtHost.tcp_close(data_sock)
+            return .Err(e)
+        }
+    }
+    if resp.code == 500u16 || resp.code == 501u16 || resp.code == 502u16 || resp.code == 504u16 {
+        WininetExtHost.tcp_close(data_sock)
+        let lcmd = "LIST"
+        lcmd.push(suffix)
+        match ftp_download(mut st, h, lcmd, 1u32) {
+            .Ok(b) => return .Ok((move b, false))
+            .Err(e) => return .Err(e)
+        }
+    }
+    match ftp_expect(mut st, move resp, 125u16, 150u16) {
+        .Ok(_) => {}
+        .Err(e) => {
+            WininetExtHost.tcp_close(data_sock)
+            return .Err(e)
+        }
+    }
+    let bt = buf_tcp_new(data_sock)
+    let body_res = buf_tcp_read_body(mut bt)
+    buf_tcp_close(mut bt)
+    let bytes = match body_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            ftp_abort_handle(mut st, h)
+            return .Err(e)
+        }
+    }
+    match ftp_finish_reply(mut st, h) {
+        .Ok(_) => .Ok((move bytes, true))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn ftp_find_first_file(
+    mut st: WininetExtState,
+    h: u64,
+    pattern_va: u64,
+    out_va: u64,
+    flags: u32,
+    context: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    match ftp_acquire_busy(mut st, h) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            return 0u64
+        }
+    }
+    let list_res: Result<Vec<ServiceItem>, u32> = if (flags & (0xFFFF_FFFFu32 ^ 0x8400_0000u32)) != 0u32 {
+        .Err(ERROR_NOT_SUPPORTED)
+    } else {
+        let path_res: Result<str, u32> = if pattern_va == 0u64 { .Ok("") } else { guest_text(pattern_va, wide) }
+        match path_res {
+            .Err(e) => .Err(e)
+            .Ok(raw) => if raw.len() > 2048u64 || str_has_ctrl(raw) {
+                .Err(ERROR_INVALID_PARAMETER)
+            } else {
+                let norm = str_replace_byte(raw, 92u8, 47u8)
+                let split = if str_rfind_byte(norm, 47u8) is .Some(i) { i + 1u64 } else { 0u64 }
+                let dir = str_slice_owned(norm, 0u64, split)
+                let mask_raw = str_slice_owned(norm, split, norm.len())
+                if !str_is_ascii(dir) || str_contains_byte(dir, 63u8) || str_contains_byte(dir, 42u8) {
+                    .Err(ERROR_NOT_SUPPORTED)
+                } else {
+                    match ftp_fetch_dir(mut st, h, dir) {
+                        .Ok((bytes, is_mlsd)) => ftp_parse_listing(
+                            bytes.view_of(),
+                            is_mlsd,
+                            if mask_raw.is_empty() { "*" } else { mask_raw },
+                        )
+                        .Err(e) => .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    ftp_set_busy(mut st, h, false)
+    match list_res {
+        .Ok(items) => service_handle_res(mut st, service_listing_open(mut st, h, context, .Ftp, move items, out_va, wide))
+        .Err(e) => {
+            let _ = service_fail(mut st, e)
+            0u64
+        }
+    }
+}
