@@ -1174,6 +1174,19 @@ test "device enum hotplug poll session endpoint volume channel volume capture lo
         assert av_st.leave_thread_ordering_group(hc) == win32_abi_core.TRUE
         assert av_st.delete_thread_ordering_group(hp) == win32_abi_core.TRUE
         assert av_st.active_group_count() == 0u64
+        // `THREAD_ORDER_GROUP_INFINITE_TIMEOUT` (`(LARGE_INTEGER*)-1`) must not be dereferenced.
+        assert (try write_guid_guest(guid_va, nil)) is .Ok(())
+        assert (try port_guest_mem.wr_u64(ctx_p, 0u64)) is .Ok(())
+        assert av_st.create_thread_ordering_group(ctx_p, period_va, guid_va, THREAD_ORDER_GROUP_INFINITE_TIMEOUT) == win32_abi_core.TRUE
+        let h_inf = (try port_guest_mem.rd_u64(ctx_p)).ok() ?? 0u64
+        assert h_inf != 0u64 && av_st.active_group_count() == 1u64
+        assert av_st.delete_thread_ordering_group(h_inf) == win32_abi_core.TRUE
+        assert (try write_guid_guest(guid_va, nil)) is .Ok(())
+        assert (try port_guest_mem.write_from(t1_va, b"Audio\0")) is .Ok(())
+        assert av_st.create_thread_ordering_group_ex_a(ctx_p, period_va, guid_va, THREAD_ORDER_GROUP_INFINITE_TIMEOUT, t1_va) == win32_abi_core.TRUE
+        let h_inf_a = (try port_guest_mem.rd_u64(ctx_p)).ok() ?? 0u64
+        assert h_inf_a != 0u64 && av_st.delete_thread_ordering_group(h_inf_a) == win32_abi_core.TRUE
+        assert av_st.active_group_count() == 0u64
         assert (try port_guest_mem.write_from(t1_va, b"Audio\0")) is .Ok(())
         assert (try port_guest_mem.write_from(t2_va, b"Pro Audio\0")) is .Ok(())
         assert (try port_guest_mem.wr_u32(tidx_va, 0u32)) is .Ok(())

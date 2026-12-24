@@ -29,6 +29,10 @@ pub const AVRT_RT_CONSTRAINT_NS: u64 = 10_000_000
 
 priv const AVRT_MAX_TASK_NAME_LEN: u64 = 256
 
+/// `THREAD_ORDER_GROUP_INFINITE_TIMEOUT` (`(PLARGE_INTEGER)-1`, `avrt.h`): pointer sentinel,
+/// not a readable `LARGE_INTEGER` address.
+pub const THREAD_ORDER_GROUP_INFINITE_TIMEOUT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
 /// Scheduling class mapped from a registered Windows MMCSS task name.
 @derive(Copy, Eq, Show)
 pub enum AvrtClass {
@@ -652,11 +656,13 @@ priv fn create_ordering_group_inner(
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return win32_abi_core.FALSE
     }
-    let timeout_hns = if timeout_va != 0 {
+    let timeout_hns = if timeout_va == 0u64 {
+        period_hns
+    } else if timeout_va == THREAD_ORDER_GROUP_INFINITE_TIMEOUT {
+        std.i64.MAX
+    } else {
         let t = port_guest_mem.GuestMemSys.rd_u64(timeout_va).cast_signed()
         if t < period_hns { period_hns } else { t }
-    } else {
-        period_hns
     }
 
     let .Ok(req_guid) = (try read_guid_guest(guid_va)) else {

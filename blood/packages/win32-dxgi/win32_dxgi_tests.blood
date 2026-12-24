@@ -1000,12 +1000,15 @@ test "dxgi waitable handle get device get buffer riid resize target outputs and 
         let desc_va = mem + 0x80
         let rsp = mem + 0x800
 
-        // DXGID3D10CreateDevice & DXGID3D10RegisterLayers.
+        // DXGID3D10CreateDevice (7 args: ppDevice is arg 6, not arg 5 FeatureLevels) & DXGID3D10RegisterLayers.
         assert write_guest_u64(out_va, 0x9999u64)
-        make_stack_args(rsp, [0u64, out_va])
+        make_stack_args(rsp, [iid_va, 0x1_0000_0001u64, out_va])
         assert dispatch_va(mut st, mut dev, export_va(5u64), Win64Args.from_host_call(0, 0, 0, 0, rsp)) == .Some(E_NOTIMPL.to_u64())
         assert read_guest_u64(out_va) == .Some(0u64)
-        assert dxgi_d3d10_create_device(0, 0, 0, 0, 0, 0) == E_INVALIDARG
+        assert write_guest_u64(out_va, 0x7777u64)
+        assert dxgi_d3d10_create_device(0, 0, 0, 0, iid_va, 1u32, out_va) == E_NOTIMPL
+        assert read_guest_u64(out_va) == .Some(0u64)
+        assert dxgi_d3d10_create_device(0, 0, 0, 0, 0, 1u32, 0) == E_INVALIDARG
         assert dxgi_d3d10_register_layers(0, 0) == S_OK
         assert dxgi_d3d10_register_layers(0, 1) == E_INVALIDARG
         assert dispatch_va(mut st, mut dev, export_va(6u64), Win64Args.from_host_call(mem, 1, 0, 0, rsp)) == .Some(E_NOTIMPL.to_u64())
