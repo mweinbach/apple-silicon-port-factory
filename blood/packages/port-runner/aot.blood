@@ -94,28 +94,15 @@ priv fn should_skip_aot_module(skip_stems: Set<str>, mod_name_norm: str) -> bool
     skip_stems.contains(mod_name_norm) || skip_stems.contains(module_stem_lower(mod_name_norm))
 }
 
-/// Return `true` iff a DLL is routed to a builtin implementation (or disabled)
-/// by the manifest/override `DllRoutingTable`, so offline prewarm skips it.
-priv fn is_builtin_routed_dll(
-    routing: port_manifest.dll_map.DllRoutingTable,
-    is_dll: bool,
-    mod_name_norm: str,
-) -> bool {
-    if !is_dll || routing.disable_all_builtin_overrides() {
-        return false
-    }
-    if routing.is_builtin_override(mod_name_norm) || routing.is_disabled(mod_name_norm) {
-        return true
-    }
-    let resolved = routing.resolve_target_dll(mod_name_norm)
-    resolved != mod_name_norm && (routing.is_builtin_override(resolved) || routing.is_disabled(resolved))
-}
-
 /// Return `true` iff offline AOT prewarm / `.aot.o` emission should skip a module.
+///
+/// Only skips a module as builtin when `is_builtin == true` (i.e. `ImageMapper`
+/// actually satisfied it with a synthetic builtin PE), matching runtime
+/// `load_aot_for_runner_modules`. Real shipped guest DLLs mapped from disk
+/// (`is_builtin == false`) are prewarmed even if listed in default middleware
+/// routing overrides.
 priv fn should_skip_aot_prewarm_module(
-    routing: port_manifest.dll_map.DllRoutingTable,
     skip_stems: Set<str>,
-    is_dll: bool,
     is_builtin: bool,
     force_empty: bool,
     has_exec: bool,
@@ -125,10 +112,7 @@ priv fn should_skip_aot_prewarm_module(
         return true
     }
     let mod_name = x86_aot_cache.normalize_module_name(mod_name_raw)
-    if should_skip_aot_module(skip_stems, mod_name) {
-        return true
-    }
-    is_builtin_routed_dll(routing, is_dll, mod_name)
+    should_skip_aot_module(skip_stems, mod_name)
 }
 
 /// Build `x86_aot_cache.PrewarmOptions` tuned for `port-runner`.
@@ -162,6 +146,7 @@ priv struct AotLoadPolicy {
     jit_lse2: bool = false
     aot_lse2: bool = false
     aot_opt: bool = false
+    pin_ymm_hi: bool = false
 }
 
 /// Build the deduplicated, preference-ordered `RunnerAotFlags` list to probe when
@@ -345,15 +330,15 @@ priv fn prewarm_mapped_modules(
     for i in 0u64..mods.len() {
         let lm = mods[i]
         if lm.is_builtin || lm.force_empty || lm.exec_rva_ranges().is_empty() {
+            if lm.is_builtin {
+                let bname = x86_aot_cache.normalize_module_name(lm.name)
+                log_verbose(verbose, "[aot] skip $bname (mode=builtin)")
+            }
             continue
         }
         let mod_name = x86_aot_cache.normalize_module_name(lm.name)
-        if should_skip_aot_prewarm_module(mapper.routing, skip_stems, lm.is_dll, lm.is_builtin, lm.force_empty, true, lm.name) {
-            if is_builtin_routed_dll(mapper.routing, lm.is_dll, mod_name) {
-                log_verbose(verbose, "[aot] skip $mod_name (mode=builtin)")
-            } else {
-                log_verbose(verbose, "[aot] skip $mod_name (PORT_AOT_SKIP)")
-            }
+        if should_skip_aot_prewarm_module(skip_stems, lm.is_builtin, lm.force_empty, true, lm.name) {
+            log_verbose(verbose, "[aot] skip $mod_name (PORT_AOT_SKIP)")
             continue
         }
         let mod_base = lm.mapped_base()
@@ -487,15 +472,15 @@ priv fn emit_static_o_mapped_modules(
     for i in 0u64..mods.len() {
         let lm = mods[i]
         if lm.is_builtin || lm.force_empty || lm.exec_rva_ranges().is_empty() {
+            if lm.is_builtin {
+                let bname = x86_aot_cache.normalize_module_name(lm.name)
+                log_verbose(verbose, "[aot] skip $bname (mode=builtin)")
+            }
             continue
         }
         let mod_name = x86_aot_cache.normalize_module_name(lm.name)
-        if should_skip_aot_prewarm_module(mapper.routing, skip_stems, lm.is_dll, lm.is_builtin, lm.force_empty, true, lm.name) {
-            if is_builtin_routed_dll(mapper.routing, lm.is_dll, mod_name) {
-                log_verbose(verbose, "[aot] skip $mod_name (mode=builtin)")
-            } else {
-                log_verbose(verbose, "[aot] skip $mod_name (PORT_AOT_SKIP)")
-            }
+        if should_skip_aot_prewarm_module(skip_stems, lm.is_builtin, lm.force_empty, true, lm.name) {
+            log_verbose(verbose, "[aot] skip $mod_name (PORT_AOT_SKIP)")
             continue
         }
         let mod_base = lm.mapped_base()
@@ -731,6 +716,8 @@ priv fn range_hits_hook(sorted_hooks: [u64], rip: u64, guest_bytes: u32) -> bool
 
 priv struct StaticAotDescBlocks {
     items: Vec<(u64, x86_jit_exec.AotBlockEntry)>
+    code_base: u64
+    code_len: u64
     fast_thunk_code_base: u64
 }
 
@@ -968,6 +955,8 @@ priv fn try_read_static_aot_desc_blocks_ex(
     .Some(StaticAotDescParsed {
         blocks: StaticAotDescBlocks {
             items: move items
+            code_base: eff_code_base
+            code_len
             fast_thunk_code_base
         }
         clone: move clone_opt
@@ -1133,7 +1122,7 @@ priv fn load_aot_for_runner_modules(
         }
         (rt.enabled, rt.disk_enabled, rt.no_link, rt.verify, rt.load_policy, rt.skip_stems.clone(), rt.aot_dir.clone(), rt.aot_fallback_dir.clone(), rt.bundle_contents.clone(), nd)
     }
-    if !enabled {
+    if !enabled || load_policy.pin_ymm_hi {
         return
     }
     if need_dlopen {
@@ -1228,9 +1217,11 @@ priv fn load_aot_for_runner_modules(
                 if is_pinned_batch {
                     with_aot_table(h) { mut tbl => tbl.set_pinned(true) }
                 }
+                let cb_hex = win32_abi_core.format_hex_u64(parsed.code_base)
+                let cl_hex = win32_abi_core.format_hex_u64(parsed.code_len)
                 if record_static_fast_thunk_code_base(h, parsed.fast_thunk_code_base, added) {
                     let ft_hex = win32_abi_core.format_hex_u64(parsed.fast_thunk_code_base)
-                    log_verbose(verbose, "[aot] captured static fast-thunk bank 0 from $mod_name at $ft_hex")
+                    log_verbose(verbose, "[aot] captured static fast-thunk bank 0 from $mod_name at $ft_hex (code_base=$cb_hex size=$cl_hex)")
                 }
                 let clone_box = std.sync.Mutex.new(move clone_opt)
                 with_aot_rt(h) { mut rt =>
@@ -1241,7 +1232,7 @@ priv fn load_aot_for_runner_modules(
                     rt.total_blocks += added
                 }
                 let _ = std.sync.Mutex.into_inner(move clone_box)
-                log_verbose(verbose, "[aot] attached static $mod_name blocks=$added")
+                log_verbose(verbose, "[aot] attached static $mod_name blocks=$added code_base=$cb_hex size=$cl_hex fast_thunk_base=${win32_abi_core.format_hex_u64(parsed.fast_thunk_code_base)}")
                 continue
             } else if move clone_opt is .Some(cl) {
                 let _ = (try cl.destroy()).is_ok()
@@ -1285,6 +1276,8 @@ priv fn load_aot_for_runner_modules(
         if loaded_opt is .Some(loaded) {
             let loaded_pinned = loaded.is_pinned()
             let loaded_enter: u64 = if loaded_pinned { loaded.enter_addr() } else { 0u64 }
+            let loaded_reg_base = loaded.region_base()
+            let loaded_reg_size = loaded.region_size()
             let loaded_ft_base = loaded.fast_thunk_code_base()
             let loaded_ext_base = loaded.ext_stub_bank_base()
             let bc = loaded.block_count()
@@ -1316,9 +1309,11 @@ priv fn load_aot_for_runner_modules(
                 if loaded_pinned {
                     with_aot_table(h) { mut tbl => tbl.set_pinned(true) }
                 }
+                let reg_hex = win32_abi_core.format_hex_u64(loaded_reg_base)
+                let size_hex = win32_abi_core.format_hex_u64(loaded_reg_size)
+                let ft_hex = win32_abi_core.format_hex_u64(loaded_ft_base)
                 if record_static_fast_thunk_code_base(h, loaded_ft_base, added) {
-                    let ft_hex = win32_abi_core.format_hex_u64(loaded_ft_base)
-                    log_verbose(verbose, "[aot] captured disk fast-thunk bank 0 from $mod_name at $ft_hex")
+                    log_verbose(verbose, "[aot] captured disk fast-thunk bank 0 from $mod_name at $ft_hex (code_base=$reg_hex size=$size_hex)")
                 }
                 if loaded_ext_base != 0u64 {
                     with_aot_rt(h) { mut rt =>
@@ -1328,6 +1323,7 @@ priv fn load_aot_for_runner_modules(
                     }
                     log_verbose(verbose, "[aot] captured ext stub bank from $mod_name at ${win32_abi_core.format_hex_u64(loaded_ext_base)}")
                 }
+                let banks_note = format_loaded_aot_bank_bases(loaded, loaded_reg_base, loaded_enter)
                 let _ = (try loaded.snapshot_guest_hashes()).is_ok()
                 let vgen = loaded.va_gen()
                 with_aot_table(h) { mut tbl => tbl.set_module_va_gen(mod_base, vgen) }
@@ -1347,7 +1343,7 @@ priv fn load_aot_for_runner_modules(
                 let _ = std.sync.Mutex.into_inner(move loaded_box)
                 attached = true
                 any_disk_added = true
-                log_verbose(verbose, "[aot] attached disk $mod_name blocks=$added")
+                log_verbose(verbose, "[aot] attached disk $mod_name blocks=$added code_base=$reg_hex size=$size_hex fast_thunk_base=$ft_hex$banks_note")
             } else {
                 let _ = (try loaded.destroy()).is_ok()
             }
@@ -1372,6 +1368,37 @@ priv fn load_aot_for_runner_modules(
         }
         emit_stderr_line("[aot] loaded modules=${sm + dm} (static=$sm disk=$dm) blocks=$tb")
     }
+}
+
+priv fn format_loaded_aot_bank_bases(
+    loaded: x86_aot_cache.LoadedAot,
+    region_base: u64,
+    enter_addr: u64,
+) -> str {
+    let b1 = loaded.pinned_stub_bank(1u64)
+    if !b1.is_valid() || region_base == 0u64 || enter_addr < region_base {
+        return ""
+    }
+    let enter_off = enter_addr - region_base
+    let out: str = " banks="
+    let bi: u64 = 0u64
+    while bi < 64u64 {
+        let bank = loaded.pinned_stub_bank(bi)
+        if !bank.is_valid() {
+            break
+        }
+        let ent = bank.enter()
+        let bbase = if ent >= enter_off { ent - enter_off } else { ent }
+        if bi > 0u64 {
+            out.push(",")
+        }
+        out.push("b")
+        std.text.push_u64(mut out, bi)
+        out.push(":")
+        out.push(win32_abi_core.format_hex_u64(bbase))
+        bi += 1u64
+    }
+    out
 }
 
 priv fn aot_ranges_overlap(a_base: u64, a_len: u64, b_base: u64, b_len: u64) -> bool {

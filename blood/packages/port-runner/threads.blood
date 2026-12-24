@@ -132,6 +132,7 @@ priv struct RunnerAtomics {
     gpu_pso_err: std.sync.Atomic<u64>
     gpu_presents: std.sync.Atomic<u64>
     sync_multi_waiters: std.sync.Atomic<u32>
+    lock_waiters: std.sync.Atomic<u32>
     wait_scratch_va: std.sync.Atomic<u64>
     fast_k32_counts: [[std.sync.Atomic<u64>; 8]; 3]
     fast_crt_counts: [[std.sync.Atomic<u64>; 8]; 8]
@@ -239,6 +240,7 @@ priv fn new_runner_atomics(
         gpu_pso_err: std.sync.Atomic.new(meta.gpu_pso_err)
         gpu_presents: std.sync.Atomic.new(meta.gpu_presents)
         sync_multi_waiters: std.sync.Atomic.new(0u32)
+        lock_waiters: std.sync.Atomic.new(0u32)
         wait_scratch_va: std.sync.Atomic.new(0u64)
         fast_k32_counts: new_atomic_u64_24()
         fast_crt_counts: new_atomic_u64_64()
@@ -735,6 +737,50 @@ priv fn notify_cv_all(h: RunnerHandle, cv_va: u64) {
     std.sync.Shared.with(h.inner) { ri => wake_table_notify_all_key(ri.cv_wakes, idx, cv_va) }
 }
 
+priv fn try_acquire_guest_lock_once(kind: u8, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    match kind {
+        0u8 => win32_kernel32.try_enter_critical_section(va) != 0u32
+        1u8 => win32_kernel32.try_acquire_srw_lock_exclusive(va) != 0u32
+        _ => win32_kernel32.try_acquire_srw_lock_shared(va) != 0u32
+    }
+}
+
+/// Park once on `va`'s wake bucket (reusing `cv_wakes` so no per-wait `WaitFlag`
+/// is allocated) with a `SeqCst` `lock_waiters` bracket so uncontended host lock
+/// releases stay read-only and never dirty a shared cache line. Returns `true`
+/// if the lock was acquired during the pre-park recheck.
+priv fn wait_guest_lock_once(
+    h: RunnerHandle,
+    kind: u8,
+    va: u64,
+    timeout_ns: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let seen_epoch = load_cv_epoch(h, va)
+    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.lock_waiters.fetch_add(1u32, .SeqCst) }
+    let acquired = try_acquire_guest_lock_once(kind, va)
+    if !acquired && check_wait_abort(h) is .None {
+        wait_cv_bucket(h, va, seen_epoch, timeout_ns)
+    }
+    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.lock_waiters.fetch_sub(1u32, .SeqCst) }
+    acquired
+}
+
+priv fn notify_lock_one(h: RunnerHandle, lock_va: u64) {
+    if lock_va == 0u64 { return }
+    let has_waiters = std.sync.Shared.with(h.inner) { ri => ri.atomics.lock_waiters.load(.SeqCst) != 0u32 }
+    if has_waiters {
+        notify_cv_one(h, lock_va)
+    }
+}
+
+priv fn notify_lock_all(h: RunnerHandle, lock_va: u64) {
+    if lock_va == 0u64 { return }
+    let has_waiters = std.sync.Shared.with(h.inner) { ri => ri.atomics.lock_waiters.load(.SeqCst) != 0u32 }
+    if has_waiters {
+        notify_cv_all(h, lock_va)
+    }
+}
+
 priv fn load_sync_handle_epoch(h: RunnerHandle, handle: u64) -> u64 {
     let idx = sync_bucket_idx(handle)
     std.sync.Shared.with(h.inner) { ri => wake_table_load_epoch(ri.sync_wakes, idx) }
@@ -1112,7 +1158,7 @@ priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock } {
             ri.atomics.process_exiting.load(.Acquire) != 0u64,
         )
     }
-    if steps >= max_steps || (has_dl && std.sys.Clock.now() >= dl_ns) {
+    if (max_steps != UNLIMITED_MAX_STEPS && steps >= max_steps) || (has_dl && std.sys.Clock.now() >= dl_ns) {
         mark_process_exiting(h)
         return .Timeout
     }
@@ -1736,21 +1782,18 @@ priv fn sleep_cv_srw_unlocked(
     } else {
         win32_kernel32.release_srw_lock_exclusive(srw_va)
     }
+    notify_lock_all(h, srw_va)
     let .Some(woke) = wait_cv_seq(h, cv_va, seq, timeout_ms) else {
         return wait_abort_result(check_wait_abort(h))
     }
+    let lock_kind: u8 = if shared { 2u8 } else { 1u8 }
     loop {
-        let got = if shared {
-            win32_kernel32.try_acquire_srw_lock_shared(srw_va) != 0u32
-        } else {
-            win32_kernel32.try_acquire_srw_lock_exclusive(srw_va) != 0u32
-        }
-        if got { break }
+        if try_acquire_guest_lock_once(lock_kind, srw_va) { break }
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
-        sleep_brief_ns(100_000u64)
+        if wait_guest_lock_once(h, lock_kind, srw_va, 100_000u64) { break }
     }
     if !woke {
         win32_rt_base.tls_set_last_error(ERROR_TIMEOUT_U32)
@@ -1774,6 +1817,7 @@ priv fn sleep_cv_cs_unlocked(
         return .Done(0u32)
     }
     win32_kernel32.leave_critical_section(cs_va)
+    notify_lock_one(h, cs_va)
     let .Some(woke) = wait_cv_seq(h, cv_va, seq, timeout_ms) else {
         return wait_abort_result(check_wait_abort(h))
     }
@@ -1783,7 +1827,7 @@ priv fn sleep_cv_cs_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
-        sleep_brief_ns(100_000u64)
+        if wait_guest_lock_once(h, 0u8, cs_va, 100_000u64) { break }
     }
     if !woke {
         win32_rt_base.tls_set_last_error(ERROR_TIMEOUT_U32)
@@ -2325,14 +2369,15 @@ priv fn run_worker_task(
                 .Thread { .. } => (2048u32, 32768u64)
                 _ => (1024u32, 4096u64)
             }
+            let pin_ymm_hi_eff = pin_ymm_hi && !aot_only
             let w_jit = make_runner_jit_state(aot_only, ic_cap, use_lse2)
-            if pin_ymm_hi {
+            if pin_ymm_hi_eff {
                 w_jit.set_pin_ymm_hi(true)
             }
             if aot_only {
                 w_jit.set_aot_only(true)
             }
-            if aot_enabled {
+            if aot_enabled && !pin_ymm_hi_eff {
                 w_jit.set_aot_table(with_aot_table(h) { mut tbl => tbl.share() })
             }
             let ft_cfg = configure_runner_jit_fast_thunks(h, w_jit, aot_only)

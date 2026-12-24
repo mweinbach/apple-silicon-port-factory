@@ -14,20 +14,31 @@ priv const SECS_PER_DAY: u64 = 24u64 * 3600u64
 priv const DEFAULT_AOT_SWEEP_MAX_GB: u64 = 4u64
 priv const DEFAULT_AOT_SWEEP_MAX_DAYS: u64 = 30u64
 
-priv fn resolve_env_aot_flag(name: str) -> bool needs { std.sys.Env } {
+priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
+    let feats = port_guest_mem.cpu_features()
+    (feats & port_guest_mem.CPU_FEAT_LSE2) != 0u32
+        && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
+}
+
+priv fn resolve_opt_env_aot_flag(name: str) -> Option<bool> needs { std.sys.Env } {
     let .Some(raw) = std.sys.Env.var_non_empty(name) else {
-        return false
+        return .None
     }
     match port_manifest.to_ascii_lower(raw.trim()) {
-        "1" | "true" | "yes" | "on" => true
-        _ => false
+        "1" | "true" | "yes" | "on" => .Some(true)
+        "0" | "false" | "no" | "off" => .Some(false)
+        _ => .None
     }
 }
 
-priv fn resolve_runner_aot_flags(explicit: x86_aot_cache.RunnerAotFlags) -> x86_aot_cache.RunnerAotFlags needs { std.sys.Env } {
+priv fn resolve_runner_aot_flags_with_default(
+    explicit_opt: bool,
+    explicit_lse2: Option<bool>,
+    default_lse2: bool,
+) -> x86_aot_cache.RunnerAotFlags needs { std.sys.Env } {
     x86_aot_cache.RunnerAotFlags {
-        lse2_tso: explicit.lse2_tso || resolve_env_aot_flag(ENV_AOT_LSE2)
-        opt_region: explicit.opt_region || resolve_env_aot_flag(ENV_AOT_OPT)
+        lse2_tso: explicit_lse2 ?? (resolve_opt_env_aot_flag(ENV_AOT_LSE2) ?? default_lse2)
+        opt_region: explicit_opt || (resolve_opt_env_aot_flag(ENV_AOT_OPT) ?? false)
     }
 }
 
@@ -131,6 +142,7 @@ priv struct AotPrewarmArgs {
     aot_threads: Option<u32>
     aot_opt: bool
     aot_lse2: bool
+    no_aot_lse2: bool = false
     profile_path: Option<str>
     no_schedule: bool
 }
@@ -373,13 +385,17 @@ priv fn prewarm_single_pe_file(
 priv fn cmd_aot_prewarm(
     opts: GlobalOptions,
     a: AotPrewarmArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
     let env_threads = resolve_env_aot_threads()?
     let threads = resolve_prewarm_aot_threads(a.aot_threads, env_threads)
-    let aot_flags = resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags {
-        lse2_tso: a.aot_lse2
-        opt_region: a.aot_opt
-    })
+    let explicit_lse2: Option<bool> = if a.aot_lse2 {
+        .Some(true)
+    } else if a.no_aot_lse2 {
+        .Some(false)
+    } else {
+        .None
+    }
+    let aot_flags = resolve_runner_aot_flags_with_default(a.aot_opt, explicit_lse2, host_has_lse2_tso())
 
     if a.pe_path.is_none() {
         let targets = discover_manifest_prewarm_targets(opts, a.manifest, a.game_dir)?
@@ -816,6 +832,163 @@ priv struct PcMapArgs {
     offsets: Vec<u64>
     sample_file: Option<str>
     module_filter: Option<str>
+    base_overrides: Vec<(str, u64)> = []
+}
+
+priv fn pcmap_module_matches_spec(pm_module: str, spec_lower: str) -> bool {
+    let mod_l = port_manifest.to_ascii_lower(pm_module)
+    if mod_l == spec_lower {
+        return true
+    }
+    let n = mod_l.len()
+    let i = n
+    while i > 0u64 {
+        let b = mod_l.byte(i - 1u64)
+        if b == '.' {
+            return mod_l[0u64..i - 1u64] == spec_lower
+        }
+        i -= 1u64
+    }
+    false
+}
+
+priv fn is_pcmap_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn parse_pcmap_hex_at(raw: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    if i >= raw.len() || !is_pcmap_hex_byte(raw[i]) {
+        return .None
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < raw.len() && is_pcmap_hex_byte(raw[i]) {
+        digits += 1u64
+        if digits > 16u64 {
+            return .None
+        }
+        let b = raw[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else {
+            (b - 'A').to_u64() + 10u64
+        }
+        val = (val << 4u64) | d
+        i += 1u64
+    }
+    .Some((val, i))
+}
+
+priv fn lookup_addr_with_bases(
+    loaded: [(str, x86_aot_cache.PcMap)],
+    base_overrides: [(str, u64)],
+    addr: u64,
+) -> Option<(str, u64, u8)> {
+    let best_found = false
+    let best_base: u64 = 0u64
+    let best_mod: str = ""
+    let best_rva: u64 = 0u64
+    let best_len: u8 = 0u8
+    for ov in base_overrides {
+        let base = ov.1
+        if addr < base {
+            continue
+        }
+        let off = addr - base
+        if off > std.u32.MAX.to_u64() {
+            continue
+        }
+        if best_found && base < best_base {
+            continue
+        }
+        for pair in loaded {
+            if !pcmap_module_matches_spec(pair.1.module, ov.0) {
+                continue
+            }
+            if x86_aot_cache.lookup_guest_rva(pair.1, off) is .Some((rva, ilen)) {
+                best_found = true
+                best_base = base
+                best_mod = pair.1.module.clone()
+                best_rva = rva
+                best_len = ilen
+                break
+            }
+        }
+    }
+    if best_found {
+        .Some((move best_mod, best_rva, best_len))
+    } else {
+        .None
+    }
+}
+
+priv fn resolve_sample_line_with_bases(
+    loaded: [(str, x86_aot_cache.PcMap)],
+    base_overrides: [(str, u64)],
+    line: str,
+) -> Option<(str, u64, u8)> {
+    let raw: [u8] = line
+    let i: u64 = 0u64
+    while i + 2u64 <= raw.len() {
+        let is_rel = i > 0u64 && raw[i - 1u64] == '+'
+        if !is_rel && raw[i] == '0' && (raw[i + 1u64] == 'x' || raw[i + 1u64] == 'X') {
+            if parse_pcmap_hex_at(raw, i + 2u64) is .Some((addr, next_i)) {
+                if lookup_addr_with_bases(loaded, base_overrides, addr) is .Some(hit) {
+                    return .Some(move hit)
+                }
+                i = next_i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn resolve_sample_with_bases(
+    loaded: [(str, x86_aot_cache.PcMap)],
+    base_overrides: [(str, u64)],
+    sample_text: str,
+) -> str {
+    if sample_text.is_empty() {
+        return ""
+    }
+    if base_overrides.is_empty() {
+        let annotated = sample_text.clone()
+        for pair in loaded {
+            annotated = x86_aot_cache.resolve_sample_text(pair.1, annotated)
+        }
+        return annotated
+    }
+    let out = std.text.Builder.with_capacity(sample_text.len() + 256u64)
+    let lines = sample_text.lines()
+    let ends_nl = sample_text.ends_with("\n")
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if resolve_sample_line_with_bases(loaded, base_overrides, line) is .Some((mod_name, rva, ilen)) {
+            out.push_str(line)
+            out.push_str(" [")
+            out.push_str(mod_name)
+            out.push_str("+0x")
+            let rva_s: str = ""
+            std.text.push_hex_u64(mut rva_s, rva, 1u64)
+            out.push_str(rva_s)
+            out.push_str(" len=$ilen]")
+        } else {
+            let cur = line.clone()
+            for pair in loaded {
+                cur = x86_aot_cache.resolve_sample_text(pair.1, cur)
+            }
+            out.push_str(cur)
+        }
+        if li + 1u64 < lines.len() || ends_nl {
+            out.push_byte('\n')
+        }
+    }
+    out.finish()
 }
 
 priv fn load_pcmaps_from_target(
@@ -885,10 +1058,7 @@ priv fn cmd_pc_map(opts: GlobalOptions, a: PcMapArgs) -> CliOutput needs { std.s
         } catch {
             e => fail map_report(e)
         }
-        let annotated = text
-        for pair in loaded {
-            annotated = x86_aot_cache.resolve_sample_text(pair.1, annotated)
-        }
+        let annotated = resolve_sample_with_bases(loaded.view_of(), a.base_overrides.view_of(), text)
         if opts.json {
             let mods: Vec<str> = []
             for pair in loaded { mods.push(pair.1.module.clone()) }

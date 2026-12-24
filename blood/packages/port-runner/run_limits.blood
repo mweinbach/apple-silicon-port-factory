@@ -10,8 +10,12 @@ pub const EXIT_TIMEOUT: u8 = 124u8
 pub const EXIT_FAULT: u8 = 125u8
 pub const EXIT_UNIMPL: u8 = 126u8
 
-/// Default total guest instruction budget when `--max-steps` is omitted.
+/// Default total guest instruction budget for bare headless `--pe` invocations
+/// when `--max-steps`, `--manifest`, `--window`, `--timeout-secs`, and `.app`
+/// bundle launch are all absent.
 pub const DEFAULT_MAX_STEPS: u64 = 500_000_000u64
+/// Unlimited guest instruction budget sentinel (`u64::MAX`).
+pub const UNLIMITED_MAX_STEPS: u64 = std.u64.MAX
 /// Default per-burst instruction slice between wall-clock deadline checks.
 pub const DEFAULT_BURST_STEPS: u64 = 4_096u64
 /// Larger per-burst slice used by `run_guest_call_jit` so chained ARM64 native
@@ -85,14 +89,43 @@ pub fn RunLimits.new(
     }
 }
 
+/// Resolve the effective guest instruction limit for an invocation.
+///
+/// - An explicit `--max-steps N` is always honored verbatim.
+/// - Standalone `.app` bundles, manifest runs (`--manifest` / `PORT_MANIFEST`),
+///   windowed launches (`--window` / `PORT_HEADLESS=0`), and wall-clock bounded
+///   runs (`--timeout-secs`) default to `UNLIMITED_MAX_STEPS` (`u64::MAX`) so
+///   Finder/game launches never exit `rc=124 STEP_LIMIT` after a few seconds.
+/// - Bare headless `--pe` invocations retain `DEFAULT_MAX_STEPS` (`500_000_000`)
+///   as a runaway-loop safeguard.
+priv fn resolve_effective_max_steps(
+    explicit_max_steps: Option<u64>,
+    timeout_secs: Option<u64>,
+    in_bundle: bool,
+    has_manifest: bool,
+    windowed: bool,
+) -> u64 {
+    if explicit_max_steps is .Some(n) {
+        return n
+    }
+    if in_bundle || has_manifest || windowed || timeout_secs.is_some() {
+        UNLIMITED_MAX_STEPS
+    } else {
+        DEFAULT_MAX_STEPS
+    }
+}
+
 /// Return how many instructions remain in the total budget.
 pub fn RunLimits.remaining_steps(l: RunLimits) -> u64 {
+    if l.max_steps == UNLIMITED_MAX_STEPS {
+        return UNLIMITED_MAX_STEPS
+    }
     if l.steps_used >= l.max_steps { 0u64 } else { l.max_steps - l.steps_used }
 }
 
 /// Check whether the step limit or wall-clock deadline has tripped at `now_ns`.
 pub fn RunLimits.check(l: RunLimits, now_ns: u64) -> LimitTripped {
-    if l.steps_used >= l.max_steps {
+    if l.max_steps != UNLIMITED_MAX_STEPS && l.steps_used >= l.max_steps {
         return .StepLimit
     }
     if l.deadline_ns is .Some(dl) && now_ns >= dl {

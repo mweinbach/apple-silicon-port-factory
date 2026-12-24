@@ -248,6 +248,15 @@ test "env drive-c precedence, mount parsing, and run limits" {
     assert lim.check(1000u64 + 2_000_000_000u64) is .Timeout
     lim.record_steps(100u64)
     assert lim.check(1000u64) is .StepLimit
+    assert resolve_effective_max_steps(.Some(123u64), .Some(10u64), true, true, true) == 123u64
+    assert resolve_effective_max_steps(.None, .None, true, false, false) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .None, false, true, false) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .None, false, false, true) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .Some(5u64), false, false, false) == UNLIMITED_MAX_STEPS
+    assert resolve_effective_max_steps(.None, .None, false, false, false) == DEFAULT_MAX_STEPS
+    let unlim = RunLimits.new(.Some(UNLIMITED_MAX_STEPS), .None, 0u64)
+    unlim.record_steps(UNLIMITED_MAX_STEPS)
+    assert unlim.check(0u64) is .None && unlim.remaining_steps() == UNLIMITED_MAX_STEPS
     assert win32_exit_to_u8(0u32) == 0u8
     assert win32_exit_to_u8(42u32) == 42u8
     assert win32_exit_to_u8(0x100u32) == EXIT_ERROR
@@ -2384,9 +2393,9 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         bink2_vt.VideoToolbox,
         OutputSink.Discard,
     } {
-        // `PORT_JIT_LSE2` defaults to `false` (opt-in until `port-guest-mem` adds
-        // `MAP_JIT` in-place LSE2 self-patching); explicit `Some(true)` requires HW + signal handler.
-        assert !resolve_runner_lse2(.None)
+        // `PORT_JIT_LSE2` defaults to `true` when host supports LSE2+LRCPC2 and
+        // `port_signals` is installed; explicit `Some(false)` disables it.
+        assert resolve_runner_lse2(.None) == (host_has_lse2_tso() && port_signals.is_installed())
         assert !resolve_runner_lse2(.Some(false))
         if host_has_lse2_tso() {
             assert resolve_runner_lse2(.Some(true)) == port_signals.is_installed()
@@ -2408,15 +2417,15 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         assert out.exit_code == EXIT_FAULT
         assert out.stderr.contains("FAULT ")
 
-        // Prewarming with `PORT_JIT_LSE2=0` (`lse2_tso=false`) still loads when running with
-        // explicit `PORT_JIT_LSE2=1` (strictly-stronger `dmb` AOT compatibility fallback).
+        // Prewarming with `PORT_AOT_LSE2=0` / `PORT_JIT_LSE2=0` (`lse2_tso=false`) still loads
+        // when running with explicit `PORT_JIT_LSE2=1` (strictly-stronger `dmb` AOT compatibility fallback).
         let (ret_pe, _) = build_synthetic_pe([0xB8u8, 7u8, 0u8, 0u8, 0u8, 0xC3u8], [], [])
         let ret_path = std.path.join(tmp.path(), "ret7.exe")
         let aot_dir = std.path.join(tmp.path(), "aot")
         std.sys.Fs.write(ret_path, ret_pe)?
         let pre = run_args(
-            ["--pe", ret_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()],
-            RunnerEnv { jit_lse2: .Some(false) },
+            ["--pe", ret_path.clone(), "--prewarm-aot", "--no-aot-lse2", "--aot-dir", aot_dir.clone()],
+            RunnerEnv { jit_lse2: .Some(false), aot_lse2: .Some(false) },
         )
         assert pre.exit_code == EXIT_OK
         let run_fb = run_args(
@@ -2469,37 +2478,51 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
     assert cfg_opt.aot_opt == .Some(true) && cfg_opt.aot_lse2.is_none()
     let .Run(cfg_lse2) = parse_args(["--pe", "a.exe", "--aot-lse2"])? else { assert false; return }
     assert cfg_lse2.aot_opt.is_none() && cfg_lse2.aot_lse2 == .Some(true)
+    let .Run(cfg_no_lse2) = parse_args(["--pe", "a.exe", "--aot-lse2", "--no-aot-lse2"])? else { assert false; return }
+    assert cfg_no_lse2.aot_opt.is_none() && cfg_no_lse2.aot_lse2 == .Some(false)
     let .Run(cfg_both) = parse_args(["--pe", "a.exe", "--aot-opt", "--aot-lse2"])? else { assert false; return }
     assert cfg_both.aot_opt == .Some(true) && cfg_both.aot_lse2 == .Some(true)
 
     let help = format_help()
     assert help.contains("--aot-opt")
     assert help.contains("--aot-lse2")
+    assert help.contains("--no-aot-lse2")
     assert help.contains("PORT_AOT_OPT")
     assert help.contains("PORT_AOT_LSE2")
 
-    // 2. Env parsing (matching port-factory truthy 1/true/yes/on, default false) and CLI override.
-    provide { std.sys.Env.Test } {
+    // 2. Env parsing and CLI override (both `default_lse2 = false` and `true`).
+    provide { std.sys.Env.Test, port_guest_mem.GuestMemSys } {
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
         let e_empty = RunnerEnv.from_host()
         assert e_empty.aot_opt.is_none() && e_empty.aot_lse2.is_none() && e_empty.jit_lse2.is_none()
-        assert resolve_aot_flags(cfg_def, e_empty) == f_none
+        assert resolve_aot_flags_with_default(cfg_def, e_empty, false) == f_none
+        assert resolve_aot_flags_with_default(cfg_def, e_empty, true) == f_lse2
+        assert resolve_aot_flags(cfg_def, e_empty).lse2_tso == host_has_lse2_tso()
+        let cfg_static = RunnerConfig { emit_static_o: .Some("/tmp/out") }
+        assert !resolve_aot_flags(cfg_static, e_empty).lse2_tso
+        assert resolve_aot_flags(RunnerConfig { emit_static_o: .Some("/tmp/out"), aot_lse2: .Some(true) }, e_empty).lse2_tso
 
         let truthy: [str; 5] = ["1", "true", "TRUE", "yes", " on "]
         for v in truthy {
             std.sys.Env.Test.set("PORT_AOT_OPT", v)
             std.sys.Env.Test.set("PORT_AOT_LSE2", v)
             let e_on = RunnerEnv.from_host()
-            assert resolve_aot_flags(cfg_def, e_on) == f_both
+            assert resolve_aot_flags_with_default(cfg_def, e_on, false) == f_both
+            assert resolve_aot_flags(cfg_static, e_on) == f_both
         }
-        let falsy: [str; 5] = ["0", "false", "no", "off", "bogus"]
+        let falsy: [str; 4] = ["0", "false", "no", "off"]
         for v in falsy {
             std.sys.Env.Test.set("PORT_AOT_OPT", v)
             std.sys.Env.Test.set("PORT_AOT_LSE2", v)
             let e_off = RunnerEnv.from_host()
-            assert resolve_aot_flags(cfg_def, e_off) == f_none
+            assert resolve_aot_flags_with_default(cfg_def, e_off, true) == f_none
         }
+        std.sys.Env.Test.set("PORT_AOT_OPT", "bogus")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "bogus")
+        let e_bogus = RunnerEnv.from_host()
+        assert resolve_aot_flags_with_default(cfg_def, e_bogus, false) == f_none
+        assert resolve_aot_flags_with_default(cfg_def, e_bogus, true) == f_lse2
         // CLI overrides explicit PORT_AOT_OPT=0 / PORT_AOT_LSE2=0.
         std.sys.Env.Test.set("PORT_AOT_OPT", "0")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "0")
@@ -2511,6 +2534,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         std.sys.Env.Test.set("PORT_AOT_LSE2", "1")
         let e_one = RunnerEnv.from_host()
         assert resolve_aot_flags(RunnerConfig { aot_opt: .Some(false), aot_lse2: .Some(false) }, e_one) == f_none
+        assert !resolve_aot_flags(cfg_no_lse2, e_one).lse2_tso
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
     }
@@ -2701,7 +2725,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         std.sys.Fs.write(pe_path, ret_pe)?
 
         let pre_opt = run_args(
-            ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-opt", "--aot-dir", opt_dir.clone()],
+            ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-opt", "--no-aot-lse2", "--aot-dir", opt_dir.clone()],
             RunnerEnv { aot_opt: .Some(false) },
         )
         assert pre_opt.exit_code == EXIT_OK
@@ -2732,18 +2756,36 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         )?
         assert pre_lse.stderr.contains(x86_aot_cache.key_id_hex(lse_key))
 
-        // Unrequested `lse2_tso=true` `.aot` is skipped when neither `PORT_JIT_LSE2` nor `--aot-lse2` is set.
+        // Explicit `--no-aot-lse2` or `PORT_AOT_LSE2=0` skips `lse2_tso=true` `.aot`.
         let run_lse_skip = run_args(
-            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
-            RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()) },
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "--no-aot-lse2", "-v"],
+            RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()), jit_lse2: .Some(true) },
         )
         assert run_lse_skip.exit_code == 13u8
         assert run_lse_skip.stderr.contains("[aot] loaded modules=0 (static=0 disk=0)")
 
+        let run_lse_env_skip = run_args(
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
+            RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()), aot_lse2: .Some(false) },
+        )
+        assert run_lse_env_skip.exit_code == 13u8
+        assert run_lse_env_skip.stderr.contains("[aot] loaded modules=0 (static=0 disk=0)")
+
         if host_has_lse2_tso() {
+            // Default on LSE2+LRCPC2 hosts loads `lse2_tso=true` `.aot` automatically.
+            let run_lse_def = run_args(
+                ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
+                RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()) },
+            )
+            assert run_lse_def.exit_code == 13u8
+            assert run_lse_def.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
+            assert run_lse_def.stderr.contains("code_base=0x")
+            assert run_lse_def.stderr.contains("fast_thunk_base=0x")
+            assert run_lse_def.stderr.contains("aot_hits=1")
+
             let run_lse_ok = run_args(
                 ["--pe", pe_path.clone(), "--drive-c", dc, "--aot-only", "--aot-lse2", "-v"],
-                RunnerEnv { aot_fallback_dir: .Some(lse_dir) },
+                RunnerEnv { aot_fallback_dir: .Some(lse_dir), aot_lse2: .Some(false) },
             )
             assert run_lse_ok.exit_code == 13u8
             assert run_lse_ok.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
@@ -4088,33 +4130,34 @@ test "ops-report filters .text scan to sorted non-overlapping .pdata ranges clam
     assert rep_clamped.contains("decode_errors=0")
 }
 
-test "AOT prewarm filter skips mode=builtin, disabled, and aliased-to-builtin DLLs" {
-    let manifest_toml = """
-        name = "test-app"
-        exe = "test.exe"
-        builtin_overrides = "legacy_mw.dll=builtin,guest_mw.dll=guest,dead_mw.dll=disabled"
-        [dlls]
-        "custom_mw.dll" = "builtin"
-        "alias_mw.dll" = "alias:custom_mw.dll"
-        "strict_mw.dll" = "guest-only"
-    """
-    let manifest = port_manifest.manifest.GameManifest.parse(manifest_toml)
-    let routing = manifest.routing_table([], .None)
+test "AOT prewarm filter skips only actual builtins, force_empty, non-exec, and PORT_AOT_SKIP" {
     let empty_skip: Set<str> = Set.new()
+    let skip_set = parse_aot_skip_stems(.Some("skip_me, OtherMod.dll"))
 
-    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "custom_mw.dll")
-    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "CUSTOM_MW.DLL")
-    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "legacy_mw.dll")
-    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "alias_mw.dll")
-    assert should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "dead_mw.dll")
-    assert !should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "guest_mw.dll")
-    assert !should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "strict_mw.dll")
-    assert !should_skip_aot_prewarm_module(routing, empty_skip, true, false, false, true, "plain_app.dll")
-    // Main executable (`is_dll = false`) is never skipped as a builtin DLL override.
-    assert !should_skip_aot_prewarm_module(routing, empty_skip, false, false, false, true, "custom_mw.dll")
-    // When builtin overrides are globally disabled (`"0"`), guest DLL is prewarmed.
-    let routing_off = manifest.routing_table([], .Some("0"))
-    assert !should_skip_aot_prewarm_module(routing_off, empty_skip, true, false, false, true, "custom_mw.dll")
+    // Actual mapped builtins (`is_builtin == true`) are skipped.
+    assert should_skip_aot_prewarm_module(empty_skip, true, false, true, "eossdk-win64-shipping.dll")
+    assert should_skip_aot_prewarm_module(empty_skip, true, false, true, "ntdll.dll")
+    // Real shipped guest DLLs (`is_builtin == false`) are NEVER skipped even if listed
+    // in default middleware builtin overrides (e.g. when no builtin implementation loaded).
+    let guest_mw: [str; 6] = [
+        "cohtml_icuuc.dll",
+        "libcurl.dll",
+        "zlib1.dll",
+        "v8_zlib.dll",
+        "nvcloth_x64.dll",
+        "libprotobuf.dll",
+    ]
+    for dll in guest_mw {
+        assert !should_skip_aot_prewarm_module(empty_skip, false, false, true, dll)
+    }
+    assert !should_skip_aot_prewarm_module(empty_skip, false, false, true, "plain_app.dll")
+    // `force_empty` and `!has_exec` are always skipped.
+    assert should_skip_aot_prewarm_module(empty_skip, false, true, true, "empty.dll")
+    assert should_skip_aot_prewarm_module(empty_skip, false, false, false, "res_only.dll")
+    // Explicit `PORT_AOT_SKIP` matches stem or full name case-insensitively.
+    assert should_skip_aot_prewarm_module(skip_set, false, false, true, "SKIP_ME.DLL")
+    assert should_skip_aot_prewarm_module(skip_set, false, false, true, "othermod.dll")
+    assert !should_skip_aot_prewarm_module(skip_set, false, false, true, "keep_me.dll")
 }
 
 test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXCore, 23 fast thunks, pcmap, strict" {
@@ -4334,4 +4377,261 @@ test "crypt32 dpapi forwarding eat extras dxgi output trap label and formatting"
     assert capitalize_ascii("rdpkru") == "Rdpkru"
     assert capitalize_ascii("") == ""
     assert format_hex4_lower(0x0FFEu32) == "0x0ffe"
+}
+
+test "PORT_PIN_YMM_HI defaults false and bypasses unpinned disk AOT cache" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PORT_PIN_YMM_HI", "")
+        assert !RunnerEnv.from_host().pin_ymm_hi
+        std.sys.Env.Test.set("PORT_PIN_YMM_HI", "1")
+        assert RunnerEnv.from_host().pin_ymm_hi
+        std.sys.Env.Test.set("PORT_PIN_YMM_HI", "")
+    }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("pr-pinymm-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (ret_pe, _) = build_synthetic_pe([0xB8u8, 19u8, 0u8, 0u8, 0u8, 0xC3u8], [], [])
+        let pe_path = std.path.join(tmp.path(), "ret19.exe")
+        let dc = std.path.join(tmp.path(), "dc")
+        let aot_dir = std.path.join(tmp.path(), "aot")
+        std.sys.Fs.write(pe_path, ret_pe)?
+        assert run_args(["--pe", pe_path.clone(), "--prewarm-aot", "--aot-dir", aot_dir.clone()], RunnerEnv {}).exit_code == EXIT_OK
+
+        let run_norm = run_args(["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-dir", aot_dir.clone(), "-v"], RunnerEnv {})
+        assert run_norm.exit_code == 19u8
+        assert run_norm.stderr.contains("aot_hits=1")
+
+        let run_pin = run_args(
+            ["--pe", pe_path, "--drive-c", dc, "--aot-dir", aot_dir, "-v"],
+            RunnerEnv { pin_ymm_hi: true },
+        )
+        assert run_pin.exit_code == 19u8
+        assert run_pin.stderr.contains("PORT_PIN_YMM_HI=1 enabled: bypassing AOT cache")
+        assert run_pin.stderr.contains("aot_hits=0")
+    }
+}
+
+test "code_inv ring replays range invalidations and falls back to clear on untracked bump or overflow" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let saved_cg = win32_ntdll.code_gen()
+        defer port_guest_mem.GuestMemSys.global_store(win32_ntdll.GLOBAL_SLOT_CODE_GEN, saved_cg)
+
+        // Wrap-around check on `advance_cgen_by` (skips 0 matching `bump_code_gen`).
+        assert advance_cgen_by(std.u64.MAX, 1u64) == 1u64
+        assert advance_cgen_by(std.u64.MAX, 2u64) == 2u64
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-codeinv-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.Some(100_000u64), .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        let ps = host_page_bytes()
+        let page_a = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page_a, ps * 2u64)).is_ok() }
+        let page_b = page_a + ps
+        let stk = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(stk, ps)).is_ok() }
+        // `mov eax, 11; ret` at page_a; `mov eax, 22; ret` at page_b.
+        let code_a: [u8; 6] = [0xB8u8, 11u8, 0u8, 0u8, 0u8, 0xC3u8]
+        let code_b: [u8; 6] = [0xB8u8, 22u8, 0u8, 0u8, 0u8, 0xC3u8]
+        for i in 0u64..6u64 {
+            port_guest_mem.GuestMemSys.wr_u8(page_a + i, code_a[i])
+            port_guest_mem.GuestMemSys.wr_u8(page_b + i, code_b[i])
+        }
+
+        let jst = x86_jit_exec.JitExecState.new_tuned(0u32, 64u32)
+        let obs = jst.share()
+        defer obs.release()
+        defer obs.restore_host_fpcr()
+        let (c0, s0) = load_code_inv_cursor(h)
+        provide { x86_jit_exec.JitRunnerLive(move jst) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            let jslot = RunnerJitSlot {
+                eng: move eng
+                leaf_k32: Map.new()
+                leaf_crt: Map.new()
+                d3d12_thunks: Set.new()
+                leaf_synced: 0u64
+                leaf_crt_synced: 0u64
+                d3d12_synced: 0u64
+                last_decode_code_gen: c0
+                seen_inv_seq: s0
+                teb_tls_registered: 0u64
+                ft: RunnerFastThunkCfg {}
+                fast_thunk_tls_mask_synced: 0u64
+            }
+            defer { let _ = (try jslot.eng.destroy_jit()).is_ok() }
+
+            let cpu_a = x86_cpu.Cpu.new()
+            cpu_a.write_gpr(.RSP, stk + ps - 16u64)
+            assert jslot.eng.call_guest_jit(mut cpu_a, page_a, x86_exec.GuestArgs.empty(), 100u64) { _, mut _c => .Exit { code: 0u32 } }? is .Returned { rax: 11u64, .. }
+            let cpu_b = x86_cpu.Cpu.new()
+            cpu_b.write_gpr(.RSP, stk + ps - 16u64)
+            assert jslot.eng.call_guest_jit(mut cpu_b, page_b, x86_exec.GuestArgs.empty(), 100u64) { _, mut _c => .Exit { code: 0u32 } }? is .Returned { rax: 22u64, .. }
+            assert obs.contains_block(page_a) && obs.contains_block(page_b)
+
+            // Targeted invalidation of `page_b` evicts `page_b` and keeps `page_a` cached.
+            with_nt_slot(h) { mut slot =>
+                if std.mem.take(mut slot) is .Some(nt) {
+                    nt.record_code_invalidation(page_b, ps)
+                    slot = .Some(move nt)
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u8(page_b + 1u64, 33u8)
+            sync_thread_code_invalidations(h, mut jslot)
+            assert obs.contains_block(page_a)
+            assert !obs.contains_block(page_b)
+            let cpu_b2 = x86_cpu.Cpu.new()
+            cpu_b2.write_gpr(.RSP, stk + ps - 16u64)
+            assert jslot.eng.call_guest_jit(mut cpu_b2, page_b, x86_exec.GuestArgs.empty(), 100u64) { _, mut _c => .Exit { code: 0u32 } }? is .Returned { rax: 33u64, .. }
+            assert obs.contains_block(page_a) && obs.contains_block(page_b)
+
+            // Untracked `bump_code_gen()` (no range recorded) triggers full local clear.
+            let _ = win32_ntdll.bump_code_gen()
+            sync_thread_code_invalidations(h, mut jslot)
+            assert !obs.contains_block(page_a) && !obs.contains_block(page_b)
+
+            // Ring overflow (> CODE_INV_RING_CAP pushes) triggers full local clear.
+            let cpu_a2 = x86_cpu.Cpu.new()
+            cpu_a2.write_gpr(.RSP, stk + ps - 16u64)
+            assert jslot.eng.call_guest_jit(mut cpu_a2, page_a, x86_exec.GuestArgs.empty(), 100u64) { _, mut _c => .Exit { code: 0u32 } }? is .Returned { rax: 11u64, .. }
+            assert obs.contains_block(page_a)
+            for k in 0u64..(CODE_INV_RING_CAP + 4u64) {
+                push_code_invalidation_range(h, 0x7000_0000u64 + k * 0x1000u64, 0x1000u64)
+            }
+            sync_thread_code_invalidations(h, mut jslot)
+            assert !obs.contains_block(page_a)
+        }
+    }
+}
+
+priv fn release_lock_worker_helper(
+    move h: RunnerHandle,
+    srw_va: u64,
+    move ready: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+    defer std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.with(ready) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+    while std.sync.Shared.with(h.inner, { ri => ri.atomics.lock_waiters.load(.SeqCst) }) == 0u32 {
+        sleep_brief_ns(20_000u64)
+    }
+    win32_kernel32.release_srw_lock_exclusive(srw_va)
+    notify_lock_all(h, srw_va)
+}
+
+test "acquire_guest_lock_unlocked wakes via wake bucket on host lock release" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-lockwake-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.Some(100_000u64), .Some(5u64), std.sys.Clock.now()))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(page, ps)
+        let srw_va = page
+        win32_kernel32.initialize_srw_lock(srw_va)
+        assert win32_kernel32.try_acquire_srw_lock_exclusive(srw_va) != 0u32
+        let ready = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ready)
+        let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+        defer close_runner_handle_mutex(move h_mu)
+        let r_mu = std.sync.Mutex.new(std.sync.Shared.share(ready))
+        defer {
+            let rr = std.sync.Mutex.into_inner(move r_mu)
+            std.sync.Shared.release_atomic(move rr)
+        }
+        scope {
+            let t = fork {
+                let wh = h_mu.with { inner => share_runner_handle(inner) }
+                let wr = r_mu.with { inner => std.sync.Shared.share(inner) }
+                release_lock_worker_helper(move wh, srw_va, move wr)
+            }
+            while std.sync.Shared.with(ready, { a => a.load(.SeqCst) }) == 0u64 {
+                sleep_brief_ns(20_000u64)
+            }
+            assert acquire_guest_lock_unlocked(h, 1u8, srw_va, "AcquireSRWLockExclusive") is .Continue { rax: 0u64 }
+            win32_kernel32.release_srw_lock_exclusive(srw_va)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert std.sync.Shared.with(h.inner, { ri => ri.atomics.lock_waiters.load(.SeqCst) }) == 0u32
+    }
 }

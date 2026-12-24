@@ -1040,6 +1040,7 @@ priv struct RunnerJitSlot {
     leaf_crt_synced: u64
     d3d12_synced: u64
     last_decode_code_gen: u64
+    seen_inv_seq: u64 = 0u64
     teb_tls_registered: u64
     ft: RunnerFastThunkCfg
     fast_thunk_tls_mask_synced: u64
@@ -1069,6 +1070,8 @@ priv struct RunnerInner {
     exit_wake: WakeBucket
     slot_wakes: WakeBucket9
     last_code_gen: std.sync.Atomic<u64>
+    code_inv: std.sync.Mutex<CodeInvRing>
+    code_inv_seq: std.sync.Atomic<u64>
     tls_alloc_mask_lo: std.sync.Atomic<u64>
     spawn_tx: std.sync.Sink<SpawnMsg>
 }
@@ -1097,6 +1100,7 @@ priv fn new_runner_handle(
     move spawn_tx: std.sync.Sink<SpawnMsg>,
 ) -> RunnerHandle needs { port_guest_mem.GuestMemSys } {
     let atomics = new_runner_atomics(cpu_count, interp_loops, limits, meta)
+    let init_code_gen = win32_ntdll.code_gen()
     let inner = RunnerInner {
         nt: std.sync.Mutex.new(move nt)
         k32: std.sync.Mutex.new(move k32)
@@ -1120,7 +1124,9 @@ priv fn new_runner_handle(
         sync_global_wake: new_wake_bucket()
         exit_wake: new_wake_bucket()
         slot_wakes: new_slot_wakes()
-        last_code_gen: std.sync.Atomic.new(win32_ntdll.code_gen())
+        last_code_gen: std.sync.Atomic.new(init_code_gen)
+        code_inv: std.sync.Mutex.new(new_code_inv_ring(init_code_gen))
+        code_inv_seq: std.sync.Atomic.new(0u64)
         tls_alloc_mask_lo: std.sync.Atomic.new(0u64)
         spawn_tx: move spawn_tx
     }
@@ -1136,8 +1142,9 @@ priv fn close_runner_inner(move r: RunnerInner) {
         nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
         jit_engines, aot_table, aot_rt, mapper, meta, call_counts, atomics: _,
         cv_wakes, sync_wakes, sync_global_wake, exit_wake, slot_wakes,
-        last_code_gen: _, tls_alloc_mask_lo: _, spawn_tx,
+        last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, spawn_tx,
     } = r
+    let _ = std.sync.Mutex.into_inner(move code_inv)
     std.sync.Sink.release(move spawn_tx)
     close_slot_wakes(move slot_wakes)
     close_wake_bucket(move exit_wake)
@@ -1771,49 +1778,210 @@ priv fn maybe_refresh_kuser_throttled(
     maybe_refresh_kuser_at(h, std.sys.Clock.now())
 }
 
+priv const CODE_INV_RING_CAP: u64 = 256u64
+priv const CODE_INV_RING_MASK: u64 = 255u64
+priv const CODE_INV_SYNC_MAX_ITERS: u32 = 8u32
+
+/// One recorded guest code-invalidation range `(base, len)` (`(0, 0)` = full flush).
+@derive(Copy, Default, Eq, Show)
+priv struct CodeInvEntry {
+    base: u64 = 0u64
+    len: u64 = 0u64
+    cgen: u64 = 0u64
+}
+
+/// Bounded shared invalidation ring so lagging threads replay targeted
+/// `invalidate_range(base, len)` on their `JitCache` and `DecodeCache` instead
+/// of wiping their entire cache on every `win32_ntdll.code_gen()` bump.
+priv struct CodeInvRing {
+    seq: u64
+    last_cgen: u64
+    full_clear_seq: u64
+    entries: Vec<CodeInvEntry>
+}
+
+priv fn new_code_inv_ring(init_cgen: u64) -> CodeInvRing {
+    CodeInvRing {
+        seq: 0u64
+        last_cgen: init_cgen
+        full_clear_seq: 0u64
+        entries: Vec.filled(CODE_INV_RING_CAP, CodeInvEntry {})
+    }
+}
+
+priv fn advance_cgen_by(start: u64, count: u64) -> u64 {
+    let cur = start
+    let i: u64 = 0u64
+    while i < count {
+        let next = std.u64.wrapping_add(cur, 1u64)
+        cur = if next == 0u64 { 1u64 } else { next }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn code_inv_ring_push(mut ring: CodeInvRing, base: u64, len: u64, cgen: u64) {
+    let slot = ring.seq & CODE_INV_RING_MASK
+    ring.seq += 1u64
+    ring.entries[slot] = CodeInvEntry { base, len, cgen }
+    if base == 0u64 && len == 0u64 {
+        ring.full_clear_seq = ring.seq
+    }
+}
+
+priv fn code_inv_ring_snapshot(
+    ring: CodeInvRing,
+    seen_seq: u64,
+) -> (u64, u64, bool, Vec<(u64, u64)>) {
+    if seen_seq == ring.seq {
+        return (ring.seq, ring.last_cgen, false, [])
+    }
+    if seen_seq > ring.seq
+        || (ring.seq - seen_seq) > CODE_INV_RING_CAP
+        || ring.full_clear_seq > seen_seq
+    {
+        return (ring.seq, ring.last_cgen, true, [])
+    }
+    let count = ring.seq - seen_seq
+    let out: Vec<(u64, u64)> = Vec.with_capacity(count)
+    let s = seen_seq
+    while s < ring.seq {
+        let e = ring.entries[s & CODE_INV_RING_MASK]
+        out.push((e.base, e.len))
+        s += 1u64
+    }
+    (ring.seq, ring.last_cgen, false, move out)
+}
+
+priv fn with_code_inv<R: ?Discard>(h: RunnerHandle, f: |mut CodeInvRing| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.code_inv.with(f) }
+}
+
+priv fn load_code_inv_seq(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri => ri.code_inv_seq.load(.Acquire) }
+}
+
+priv fn store_code_inv_seq(h: RunnerHandle, seq: u64) {
+    std.sync.Shared.with(h.inner) { ri => ri.code_inv_seq.store(seq, .Release) }
+}
+
+priv fn store_last_code_gen(h: RunnerHandle, cgen: u64) {
+    std.sync.Shared.with(h.inner) { ri => ri.last_code_gen.store(cgen, .Release) }
+}
+
+priv fn load_code_inv_cursor(h: RunnerHandle) -> (u64, u64) {
+    with_code_inv(h) { mut ring => (ring.last_cgen, ring.seq) }
+}
+
+/// Record a range invalidation triggered outside `NtdllState.vm` (e.g. `LdrUnloadDll`).
+priv fn push_code_invalidation_range(h: RunnerHandle, base: u64, len: u64) {
+    if len == 0u64 && base != 0u64 {
+        return
+    }
+    with_code_inv(h) { mut ring =>
+        let cg = ring.last_cgen
+        code_inv_ring_push(mut ring, base, len, cg)
+        store_code_inv_seq(h, ring.seq)
+    }
+}
+
+priv fn record_drained_code_invalidations(
+    h: RunnerHandle,
+    inv: [(u64, u64)],
+    after_cgen: u64,
+) -> bool {
+    with_code_inv(h) { mut ring =>
+        if inv.is_empty() && after_cgen == ring.last_cgen {
+            return false
+        }
+        let untracked = advance_cgen_by(ring.last_cgen, inv.len()) != after_cgen
+        let full = untracked
+        if untracked {
+            code_inv_ring_push(mut ring, 0u64, 0u64, after_cgen)
+        } else {
+            for r in inv {
+                if r.0 == 0u64 && r.1 == 0u64 {
+                    full = true
+                }
+                code_inv_ring_push(mut ring, r.0, r.1, after_cgen)
+            }
+        }
+        ring.last_cgen = after_cgen
+        store_last_code_gen(h, after_cgen)
+        store_code_inv_seq(h, ring.seq)
+        full
+    }
+}
+
 priv fn drain_smc_invalidations(
     h: RunnerHandle,
-) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } {
+) needs { port_guest_mem.GuestMemSys } {
     let cgen = win32_ntdll.code_gen()
     let prev = std.sync.Shared.with(h.inner) { ri => ri.last_code_gen.load(.Acquire) }
     if cgen == prev {
         return
     }
-    let drained_opt: Option<(Vec<(u64, u64)>, u64)> = with_nt_slot(h) { mut slot =>
-        if std.mem.take(mut slot) is .Some(nt) {
-            let inv = nt.take_code_invalidations()
-            let after = win32_ntdll.code_gen()
-            slot = .Some(move nt)
-            .Some((move inv, after))
-        } else {
-            .None
-        }
+    let .Some(nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+        return
     }
-    let .Some((inv, after_cgen)) = move drained_opt else { return }
-    if !inv.is_empty() {
+    let inv = nt.take_code_invalidations()
+    let after_cgen = win32_ntdll.code_gen()
+    let has_full = record_drained_code_invalidations(h, inv.view_of(), after_cgen)
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if has_full {
+        with_aot_table(h) { mut tbl => let _ = tbl.invalidate_range(0u64, 0u64) }
+    } else {
         for r in inv {
             invalidate_aot_range(h, r.0, r.1, false)
-            if x86_exec.JitRunner.is_enabled() {
-                let _ = (try x86_exec.JitRunner.invalidate_range(r.0, r.1)).is_ok()
-            }
-        }
-        with_jit_engines(h) { mut tbl =>
-            let keys: Vec<u64> = []
-            for k in tbl.keys_view() {
-                keys.push(k)
-            }
-            for k in keys {
-                if tbl.remove(k) is .Some(slot) {
-                    for r in inv {
-                        let _ = slot.eng.cache.invalidate_range(r.0, r.1)
-                    }
-                    slot.last_decode_code_gen = after_cgen
-                    tbl.insert(k, move slot)
-                }
-            }
         }
     }
-    std.sync.Shared.with(h.inner) { ri => ri.last_code_gen.store(after_cgen, .Release) }
+}
+
+/// Catch the calling thread's `DecodeCache` and `JitExecState` up with `code_inv`
+/// using targeted `invalidate_range`, falling back to a local full clear only when
+/// the ring overflowed, an explicit `(0, 0)` flush occurred, or `code_gen` moved
+/// without a matching recorded range (preserving `AotCodeTable`).
+priv fn sync_thread_code_invalidations(
+    h: RunnerHandle,
+    mut jslot: RunnerJitSlot,
+) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } {
+    let jit_on = x86_exec.JitRunner.is_enabled()
+    for _ in 0u32..CODE_INV_SYNC_MAX_ITERS {
+        drain_smc_invalidations(h)
+        let seen = jslot.seen_inv_seq
+        let (ring_seq, ring_cgen, full_clear, ranges) = with_code_inv(h) { mut ring =>
+            code_inv_ring_snapshot(ring, seen)
+        }
+        let now_cgen = win32_ntdll.code_gen()
+        if full_clear {
+            jslot.eng.cache.clear()
+            if jit_on {
+                x86_exec.JitRunner.clear_cache()
+                let _ = (try x86_exec.JitRunner.invalidate_range(1u64, 0u64)).is_ok()
+            }
+        } else if !ranges.is_empty() {
+            for r in ranges {
+                let _ = jslot.eng.cache.invalidate_range(r.0, r.1)
+                if jit_on {
+                    let _ = (try x86_exec.JitRunner.invalidate_range(r.0, r.1)).is_ok()
+                }
+            }
+        } else if jslot.last_decode_code_gen != ring_cgen && jit_on {
+            let _ = (try x86_exec.JitRunner.invalidate_range(1u64, 0u64)).is_ok()
+        }
+        jslot.seen_inv_seq = ring_seq
+        jslot.last_decode_code_gen = ring_cgen
+        if now_cgen == ring_cgen
+            && win32_ntdll.code_gen() == ring_cgen
+            && load_code_inv_seq(h) == ring_seq
+        {
+            return
+        }
+    }
+    jslot.eng.cache.clear()
+    if jit_on {
+        x86_exec.JitRunner.clear_cache()
+    }
 }
 
 priv struct PendingVmImage {
@@ -3303,6 +3471,7 @@ priv layer RunnerLoaderHooks(
                 put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
             }
             invalidate_aot_range(h, info.0, info.1.to_u64(), true)
+            push_code_invalidation_range(h, info.0, info.1.to_u64())
             fire_dll_notifications(
                 h,
                 win32_ntdll.LDR_DLL_NOTIFICATION_REASON_UNLOADED,
@@ -3554,6 +3723,13 @@ priv fn dispatch_ntdll_call(
                 }
             }
         }
+    }
+    if id == win32_ntdll.EXP_RTL_LEAVE_CRITSEC {
+        notify_lock_one(h, args.arg(0u64))
+    } else if id == win32_ntdll.EXP_RTL_RELEASE_SRW_EXCL
+        || id == win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED
+    {
+        notify_lock_all(h, args.arg(0u64))
     }
     if id == win32_ntdll.EXP_NT_SET_EVENT
         || id == win32_ntdll.EXP_NT_RESET_EVENT
@@ -4157,7 +4333,9 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: win32_kernel32.try_enter_critical_section(args.arg(0u64)).to_u64() }
     }
     if id == win32_kernel32.EXP_LEAVE_CRITSEC {
-        win32_kernel32.leave_critical_section(args.arg(0u64))
+        let cs_va = args.arg(0u64)
+        win32_kernel32.leave_critical_section(cs_va)
+        notify_lock_one(h, cs_va)
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_QUERY_PERF_COUNTER {
@@ -4213,11 +4391,15 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: win32_kernel32.try_acquire_srw_lock_shared(args.arg(0u64)).to_u64() }
     }
     if id == win32_kernel32.EXP_RELEASE_SRW_EXCL {
-        win32_kernel32.release_srw_lock_exclusive(args.arg(0u64))
+        let srw_va = args.arg(0u64)
+        win32_kernel32.release_srw_lock_exclusive(srw_va)
+        notify_lock_all(h, srw_va)
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_RELEASE_SRW_SHARED {
-        win32_kernel32.release_srw_lock_shared(args.arg(0u64))
+        let srw_va = args.arg(0u64)
+        win32_kernel32.release_srw_lock_shared(srw_va)
+        notify_lock_all(h, srw_va)
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_INIT_CONDITION_VARIABLE {
@@ -4573,13 +4755,9 @@ priv fn acquire_guest_lock_unlocked(
 ) -> DispatchAction needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
     if va == 0u64 { return .Continue { rax: 0u64 } }
     let spins: u32 = 0u32
+    let waits: u32 = 0u32
     loop {
-        let got = match kind {
-            0u8 => win32_kernel32.try_enter_critical_section(va) != 0u32
-            1u8 => win32_kernel32.try_acquire_srw_lock_exclusive(va) != 0u32
-            _ => win32_kernel32.try_acquire_srw_lock_shared(va) != 0u32
-        }
-        if got { return .Continue { rax: 0u64 } }
+        if try_acquire_guest_lock_once(kind, va) { return .Continue { rax: 0u64 } }
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return match wait_abort_result(abort) {
@@ -4592,7 +4770,20 @@ priv fn acquire_guest_lock_unlocked(
             port_guest_mem.fence(.SeqCst)
             spins += 1u32
         } else {
-            sleep_brief_ns(100_000u64)
+            // Short bounded fallback keeps inline ARM64 fast-thunk releases
+            // (which unlock directly in guest memory without calling the host)
+            // responsive while avoiding per-wait `WaitFlag` allocations.
+            let slice_ns: u64 = if waits < 4u32 {
+                100_000u64
+            } else if waits < 16u32 {
+                500_000u64
+            } else {
+                1_000_000u64
+            }
+            if waits < 16u32 { waits += 1u32 }
+            if wait_guest_lock_once(h, kind, va, slice_ns) {
+                return .Continue { rax: 0u64 }
+            }
         }
     }
 }
@@ -6010,6 +6201,7 @@ priv fn put_jit_engine(
 ) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
     let tid = current_jit_tid()
     let synced = with_meta(h) { mut m => m.jit_synced_hooks.lookup(tid) ?? 0u64 }
+    let (init_cgen, init_iseq) = load_code_inv_cursor(h)
     put_jit_slot(h, RunnerJitSlot {
         eng: move eng
         leaf_k32: Map.new()
@@ -6019,7 +6211,8 @@ priv fn put_jit_engine(
         leaf_synced: 0u64
         leaf_crt_synced: 0u64
         d3d12_synced: 0u64
-        last_decode_code_gen: win32_ntdll.code_gen()
+        last_decode_code_gen: init_cgen
+        seen_inv_seq: init_iseq
         teb_tls_registered: 0u64
         ft: move ft
         fast_thunk_tls_mask_synced: 0u64
@@ -6032,23 +6225,41 @@ priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
         && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
 }
 
-/// Resolve opt-in `RunnerAotFlags` with explicit CLI precedence over
-/// `PORT_AOT_OPT` / `PORT_AOT_LSE2` (both default to `false`).
-priv fn resolve_aot_flags(cfg: RunnerConfig, env: RunnerEnv) -> x86_aot_cache.RunnerAotFlags {
+/// Resolve `RunnerAotFlags` with explicit CLI precedence over
+/// `PORT_AOT_OPT` / `PORT_AOT_LSE2`, falling back to `default_lse2` for
+/// `lse2_tso` and `false` for `opt_region`.
+priv fn resolve_aot_flags_with_default(
+    cfg: RunnerConfig,
+    env: RunnerEnv,
+    default_lse2: bool,
+) -> x86_aot_cache.RunnerAotFlags {
     x86_aot_cache.RunnerAotFlags {
-        lse2_tso: cfg.aot_lse2 ?? (env.aot_lse2 ?? false)
+        lse2_tso: cfg.aot_lse2 ?? (env.aot_lse2 ?? default_lse2)
         opt_region: cfg.aot_opt ?? (env.aot_opt ?? false)
     }
 }
 
-/// Resolve whether runtime JIT enables `lse2_tso`. Stays opt-in
-/// (`PORT_JIT_LSE2=1`, default `false`) until `port-guest-mem` adds `MAP_JIT`
-/// in-place LSE2 self-patching, and always requires `LSE2 + LRCPC2` plus an
-/// installed `port_signals` handler.
+/// Resolve `RunnerAotFlags` for the current host.
+///
+/// Defaults `lse2_tso = true` when the host advertises `FEAT_LSE2 + FEAT_LRCPC2`
+/// (matching Rust `port-runner`), except for `--emit-static-o` which defaults to
+/// `false` because hardened-runtime static signed `__TEXT` without `allow-jit`
+/// cannot patch `STATIC_AOT_MOD_HAS_LSE2_RELOCS` / repeat `SIGBUS` traps in place.
+priv fn resolve_aot_flags(
+    cfg: RunnerConfig,
+    env: RunnerEnv,
+) -> x86_aot_cache.RunnerAotFlags needs { port_guest_mem.GuestMemSys } {
+    let default_lse2 = cfg.emit_static_o.is_none() && host_has_lse2_tso()
+    resolve_aot_flags_with_default(cfg, env, default_lse2)
+}
+
+/// Resolve whether runtime JIT enables `lse2_tso`. Defaults to `true` when the
+/// host supports `FEAT_LSE2 + FEAT_LRCPC2` and `port_signals` is installed;
+/// explicit `PORT_JIT_LSE2=0` disables it.
 priv fn resolve_runner_lse2(env_override: Option<bool>) -> bool needs { port_guest_mem.GuestMemSys } {
     match env_override {
-        .Some(true) => host_has_lse2_tso() && port_signals.is_installed()
-        _ => false
+        .Some(false) => false
+        .Some(true) | .None => host_has_lse2_tso() && port_signals.is_installed()
     }
 }
 
@@ -7535,7 +7746,8 @@ priv fn run_guest_call_jit(
     let init_tf = get_thread_frame(h)
     let prev_rsp = init_tf.active_rsp
     let is_worker = init_tf.is_worker
-    let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
+    let init_max_steps = std.sync.Shared.with(h.inner) { ri => ri.atomics.max_steps }
+    let call_ctx = x86_exec.CallCtx.new(teb, sentinel, init_max_steps, entry_rip)
     let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
     let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
     defer {
@@ -7606,7 +7818,7 @@ priv fn run_guest_call_jit(
         if kuser_va != 0u64 {
             maybe_refresh_kuser_at(h, now_ns)
         }
-        let tripped: LimitTripped = if steps_now >= max_steps {
+        let tripped: LimitTripped = if max_steps != UNLIMITED_MAX_STEPS && steps_now >= max_steps {
             .StepLimit
         } else if has_dl && now_ns >= dl_ns {
             .Timeout
@@ -7670,9 +7882,9 @@ priv fn run_guest_call_jit(
             jslot.teb_tls_registered = tls_reg_now
         }
         let cur_cgen = win32_ntdll.code_gen()
-        if jslot.last_decode_code_gen != cur_cgen {
-            jslot.eng.cache.clear()
-            jslot.last_decode_code_gen = cur_cgen
+        let cur_iseq = load_code_inv_seq(h)
+        if jslot.last_decode_code_gen != cur_cgen || jslot.seen_inv_seq != cur_iseq {
+            sync_thread_code_invalidations(h, mut jslot)
         }
         if !verbose_mode
             && (jslot.leaf_synced < k32_total
@@ -7917,6 +8129,11 @@ priv fn run_guest_call_jit(
                                 0u64
                             }
                             if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX], cpu.gpr[x86_cpu.GPR_RDX], tls_mask, jslot.teb_tls_registered == teb) is .Some(rax) {
+                                if kid32 == win32_kernel32.EXP_LEAVE_CRITSEC {
+                                    notify_lock_one(h, cpu.gpr[x86_cpu.GPR_RCX])
+                                } else if kid32 == win32_kernel32.EXP_RELEASE_SRW_EXCL || kid32 == win32_kernel32.EXP_RELEASE_SRW_SHARED {
+                                    notify_lock_all(h, cpu.gpr[x86_cpu.GPR_RCX])
+                                }
                                 cpu.write_gpr(.RAX, rax)
                                 record_fast_leaf_k32(h, kid32)
                                 true
@@ -8652,7 +8869,8 @@ priv fn run_guest_call(
     let prev_rsp = tf.active_rsp
     let is_worker = tf.is_worker
     let ps = host_page_bytes()
-    let call_ctx = x86_exec.CallCtx.new(teb, sentinel, DEFAULT_MAX_STEPS, entry_rip)
+    let init_max_steps = std.sync.Shared.with(h.inner) { ri => ri.atomics.max_steps }
+    let call_ctx = x86_exec.CallCtx.new(teb, sentinel, init_max_steps, entry_rip)
     let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
     let _ = (try call_ctx.enter_tls(ctx_addr, cpu_addr)).is_ok()
     let pending_steps: u64 = 0u64
@@ -9072,14 +9290,15 @@ priv fn run_main_guest_body(
     } {
         if jit_enabled || aot_only {
             let (use_lse2, pin_ymm_hi) = with_meta(handle) { mut m => (m.jit_lse2, m.pin_ymm_hi) }
+            let pin_ymm_hi_eff = pin_ymm_hi && !aot_only
             let jit_state = make_runner_jit_state(aot_only, 2048u32, use_lse2)
-            if pin_ymm_hi {
+            if pin_ymm_hi_eff {
                 jit_state.set_pin_ymm_hi(true)
             }
             if aot_only {
                 jit_state.set_aot_only(true)
             }
-            if aot_enabled {
+            if aot_enabled && !pin_ymm_hi_eff {
                 jit_state.set_aot_table(with_aot_table(handle) { mut tbl => tbl.share() })
             }
             let ft_cfg = configure_runner_jit_fast_thunks(handle, jit_state, aot_only)
@@ -9404,6 +9623,13 @@ pub fn run_config(
     }
     let aot_disk_enabled = !env.child_process
     let offline_aot_mode = cfg.prewarm_aot || cfg.emit_static_o.is_some()
+    let pin_ymm_hi_active = env.pin_ymm_hi && !aot_only
+    if pin_ymm_hi_active && aot_enabled && !offline_aot_mode {
+        emit_stderr_line("[aot] PORT_PIN_YMM_HI=1 enabled: bypassing AOT cache (disk/static .aot images are compiled without pin_ymm_hi)")
+        aot_enabled = false
+    } else if env.pin_ymm_hi && aot_only && !offline_aot_mode {
+        log_verbose(verbose, "[aot] PORT_PIN_YMM_HI=1 ignored under --aot-only (AOT images are compiled without pin_ymm_hi)")
+    }
     let static_platform = match parse_static_platform(cfg.static_platform) {
         .Ok(p) => p
         .Err(msg) => {
@@ -9986,7 +10212,14 @@ pub fn run_config(
     let main_pid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)).ok() ?? 1u64).to_u32()
     win32_kernel32.register_snapshot_thread(mut k32_state, if main_tid == 0u32 { 1u32 } else { main_tid }, if main_pid == 0u32 { 1u32 } else { main_pid }, 8i32)
 
-    let limits = RunLimits.new(cfg.max_steps, cfg.timeout_secs, boot_ns)
+    let eff_max_steps = resolve_effective_max_steps(
+        cfg.max_steps,
+        cfg.timeout_secs,
+        in_bundle,
+        manifest_path.is_some(),
+        windowed,
+    )
+    let limits = RunLimits.new(.Some(eff_max_steps), cfg.timeout_secs, boot_ns)
     let meta = make_empty_meta(
         teb_va,
         stack_limit,
@@ -10199,11 +10432,13 @@ pub fn run_config(
 
     let can_use_lse2 = host_has_lse2_tso() && port_signals.is_installed()
     let use_lse2 = resolve_runner_lse2(env.jit_lse2)
+    let aot_lse2_explicit_off = cfg.aot_lse2 == .Some(false) || (cfg.aot_lse2.is_none() && env.aot_lse2 == .Some(false))
     let load_policy = AotLoadPolicy {
         can_use_lse2
-        jit_lse2: env.jit_lse2 == .Some(true)
+        jit_lse2: env.jit_lse2 == .Some(true) && !aot_lse2_explicit_off
         aot_lse2: aot_flags.lse2_tso
         aot_opt: aot_flags.opt_region
+        pin_ymm_hi: pin_ymm_hi_active
     }
     with_meta(handle) { mut m => m.jit_lse2 = use_lse2 }
     with_aot_rt(handle) { mut rt => rt.load_policy = load_policy }

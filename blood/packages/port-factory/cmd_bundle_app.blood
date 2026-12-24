@@ -29,6 +29,7 @@ priv struct BundleAppArgs {
     aot_threads: Option<u32>
     aot_opt: bool
     aot_lse2: bool
+    no_aot_lse2: bool = false
     static_exe_base: Option<str>
     precompiled_shaders: Option<str> = .None
     symlink_game: bool
@@ -380,7 +381,8 @@ priv fn resolve_bundle_static_exe_base(
 }
 
 /// Build the `port-runner` CLI arguments for offline bundle AOT prewarm / static-o emission.
-/// Forwards `--aot-opt` and `--aot-lse2` only when opted in so default portable bundles stay unchanged.
+/// Forwards `--aot-opt` when opted in and explicitly forwards `--aot-lse2` or `--no-aot-lse2`
+/// so the spawned `port-runner` matches `port-factory`'s resolved LSE2 decision regardless of env.
 priv fn build_bundle_prewarm_args(
     manifest_dst: str,
     game_dst: str,
@@ -421,6 +423,8 @@ priv fn build_bundle_prewarm_args(
     }
     if aot_flags.lse2_tso {
         rargs.push("--aot-lse2")
+    } else {
+        rargs.push("--no-aot-lse2")
     }
     rargs
 }
@@ -604,6 +608,11 @@ priv fn cmd_bundle_app(
     try { std.sys.write_text(manifest_dst, manifest.to_toml())? } catch {
         err => fail runtime_error("$cmd_label: write game.toml failed: ${err.kind}")
     }
+    let _ = run_tool_checked(
+        "/bin/chmod",
+        ["0644", pkg_path.clone(), plist_path.clone(), manifest_dst.clone()],
+        "chmod bundle metadata",
+    )?
 
     // Bundle Win32 forward/export catalog TSVs when a repo root is discoverable
     // so launching the `.app` outside the repository (e.g. from Finder or `/`)
@@ -667,10 +676,18 @@ priv fn cmd_bundle_app(
     if a.prewarm_aot {
         let env_threads = resolve_env_aot_threads()?
         resolved_aot_threads = effective_bundle_aot_threads(a.aot_threads, env_threads)
-        resolved_aot_flags = resolve_runner_aot_flags(x86_aot_cache.RunnerAotFlags {
-            lse2_tso: a.aot_lse2
-            opt_region: a.aot_opt
-        })
+        let explicit_lse2: Option<bool> = if a.aot_lse2 {
+            .Some(true)
+        } else if a.no_aot_lse2 {
+            .Some(false)
+        } else {
+            .None
+        }
+        // Keep `--static-aot` default `lse2 = false` because hardened-runtime signed
+        // `__TEXT` without `allow-jit` cannot patch `STATIC_AOT_MOD_HAS_LSE2_RELOCS`
+        // or repeat `SIGBUS` traps in place (matching Rust `force_emit_static_o_env`).
+        let default_lse2 = if a.static_aot { false } else { host_has_lse2_tso() }
+        resolved_aot_flags = resolve_runner_aot_flags_with_default(a.aot_opt, explicit_lse2, default_lse2)
         let primary_exe_path = if src_is_dir {
             std.path.join(src_canon, exe_rel.replace("\\", "/"))
         } else {
@@ -742,6 +759,7 @@ priv fn cmd_bundle_app(
             try { std.sys.write_text(plist_path, updated_plist)? } catch {
                 err => fail runtime_error("$cmd_label: update Info.plist with PortStaticAOTModules failed: ${err.kind}")
             }
+            let _ = run_tool_checked("/bin/chmod", ["0644", plist_path.clone()], "chmod Info.plist")?
         } else {
             for fname in names {
                 if !fname.ends_with(".aot") { continue }

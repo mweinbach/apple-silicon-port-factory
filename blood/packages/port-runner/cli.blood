@@ -102,7 +102,7 @@ pub fn format_help() -> str {
           --report-json <path>    Write a JSON run summary to <path>
           --ops-report            Audit PE32+ executable instructions and imports
           --no-run                Load/audit only without executing guest code
-          --max-steps <n>         Maximum guest x86-64 instructions to execute
+          --max-steps <n>         Maximum guest x86-64 instructions (default: unlimited for .app/--manifest/--window/--timeout-secs; 500M for bare --pe)
           --timeout-secs <n>      Wall-clock timeout in whole seconds (positive)
           --fail-on-unimpl-op     Abort on the first unsupported x86-64 opcode (default)
           --no-fail-on-unimpl-op  Record unsupported opcodes before stopping
@@ -120,7 +120,8 @@ pub fn format_help() -> str {
           --static-exe-base <hex> Preferred mapping base address for the main .exe (hex)
           --aot-pcmap             Opt-in .pcmap sidecar emission flag
           --aot-opt               Enable opt-in optimizing region/loop AOT codegen (default off)
-          --aot-lse2              Enable opt-in LSE2 TSO AOT codegen (default off)
+          --aot-lse2              Enable LSE2 TSO AOT codegen (default on when host has LSE2+LRCPC2; off for --emit-static-o)
+          --no-aot-lse2           Disable LSE2 TSO AOT codegen (overrides PORT_AOT_LSE2 and host default)
           --window                Enable AppKit/CAMetalLayer windowing (default headless)
           --headless              Force headless mode (no AppKit calls; default)
           -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
@@ -160,7 +161,8 @@ pub fn format_help() -> str {
           PORT_AOT_VERIFY                 1/true to enable verbose AOT verification logging
           PORT_AOT_PCMAP                  1/true opt-in .pcmap sidecar flag
           PORT_AOT_OPT                    1/true/yes/on to enable optimizing region/loop AOT codegen
-          PORT_AOT_LSE2                   1/true/yes/on to enable LSE2 TSO AOT codegen
+          PORT_AOT_LSE2                   1/0 to enable or disable LSE2 TSO AOT codegen (default on on LSE2+LRCPC2; off for --emit-static-o)
+          PORT_JIT_LSE2                   1/0 to enable or disable LSE2 TSO runtime JIT codegen (default on on LSE2+LRCPC2)
           PORT_NUM_CPUS                   Explicit guest logical CPU count (1..=64)
           PORT_CPU_MODE                   Guest CPU topology mode (all|p_cores|cap)
           PORT_CPU_MAX_CORES              Cap on guest logical CPUs when mode=cap
@@ -377,6 +379,10 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
             }
             "--aot-lse2" => {
                 cfg.aot_lse2 = .Some(true)
+                i += 1u64
+            }
+            "--no-aot-lse2" => {
+                cfg.aot_lse2 = .Some(false)
                 i += 1u64
             }
             "--window" => {
