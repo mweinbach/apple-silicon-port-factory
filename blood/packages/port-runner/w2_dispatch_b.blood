@@ -315,11 +315,16 @@ priv fn dispatch_w2_states(
 priv fn run_w2_server(
     move w2_init: W2InitBundle,
     rx: std.sync.Channel<W2CallReq>,
-) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
-    let w2 = new_w2_states(move w2_init)
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib } {
+    let init_b = move w2_init
+    let direct_c2 = std.mem.take(mut init_b.crypto_sec_2)
+    let direct_c3 = std.mem.take(mut init_b.crypto_sec_3)
+    let w2 = new_w2_states(move init_b)
     defer destroy_w2_states(mut w2)
     let w3 = new_w3_states()
     defer destroy_w3_states(mut w3)
+    let wd = new_w_direct_states(move direct_c2, move direct_c3)
+    defer destroy_w_direct_states(mut wd)
     loop {
         let req = match (try rx.recv()) {
             .Ok(r) => move r
@@ -340,6 +345,8 @@ priv fn run_w2_server(
         win32_rt_base.tls_set_last_error(last_err)
         let out = if slot >= 0x30u64 && slot <= 0x3Cu64 {
             dispatch_w3_states(mut w3, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        } else if is_w_direct_slot(slot) {
+            dispatch_w_direct_states(mut wd, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
         } else {
             dispatch_w2_states(mut w2, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit)
         }

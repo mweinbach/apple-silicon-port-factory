@@ -28,7 +28,10 @@ priv struct W2InitBundle {
     rpcrt4_b: Option<win32_rpcrt4_b.Rpcrt4BState>
     ntdll_core: Option<win32_ntdll_core.NtdllCoreState>
     crt_residual: Option<win32_crt_residual_ext.CrtResidualState>
+    crypto_sec_2: Option<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>
+    crypto_sec_3: Option<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>
     data_entries: Vec<W2DataEntry>
+    direct_data_entries: Vec<W2DataEntry>
 }
 
 priv fn empty_w2_init_bundle() -> W2InitBundle {
@@ -38,20 +41,26 @@ priv fn empty_w2_init_bundle() -> W2InitBundle {
         rpcrt4_b: .None
         ntdll_core: .None
         crt_residual: .None
+        crypto_sec_2: .None
+        crypto_sec_3: .None
         data_entries: []
+        direct_data_entries: []
     }
 }
 
-priv fn destroy_w2_init_bundle(mut b: W2InitBundle) needs { port_guest_mem.GuestMemSys } {
+priv fn destroy_w2_init_bundle(mut b: W2InitBundle) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    if std.mem.take(mut b.crypto_sec_3) is .Some(st) { st.destroy() }
+    if std.mem.take(mut b.crypto_sec_2) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.crt_residual) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.ntdll_core) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.rpcrt4_b) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.rpcrt4_core) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.gdi32_a) is .Some(st) { st.destroy() }
+    b.direct_data_entries.clear()
     b.data_entries.clear()
 }
 
-priv fn close_w2_init_mutex(move m: std.sync.Mutex<W2InitBundle>) needs { port_guest_mem.GuestMemSys } {
+priv fn close_w2_init_mutex(move m: std.sync.Mutex<W2InitBundle>) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
     let b = std.sync.Mutex.into_inner(move m)
     destroy_w2_init_bundle(mut b)
 }
@@ -123,7 +132,8 @@ priv struct W2States {
 
 priv fn new_w2_states(move b: W2InitBundle) -> W2States {
     let W2InitBundle {
-        gdi32_a, rpcrt4_core, rpcrt4_b, ntdll_core, crt_residual: _, data_entries: _,
+        gdi32_a, rpcrt4_core, rpcrt4_b, ntdll_core, crt_residual: _,
+        crypto_sec_2: _, crypto_sec_3: _, data_entries: _, direct_data_entries: _,
     } = b
     let v_gdi32_a: Vec<win32_gdi32_a.Gdi32AState> = []
     if move gdi32_a is .Some(s) { v_gdi32_a.push(move s) }

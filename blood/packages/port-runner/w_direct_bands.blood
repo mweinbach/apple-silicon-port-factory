@@ -1,0 +1,191 @@
+/// Direct-linked Wave W4/W5 packages (`0x6B..0x6C`, `0x9E`, `0xA1..0xA3`) that
+/// carry transitive `libs`/`frameworks` (`win32_bcrypt` and `port_zlib`) and
+/// stay directly in `port-runner` to share its single native handle tables.
+///
+/// Handles dispatch band resolution, labeling, full sub-band VA enumeration,
+/// eager `DataPtr` initialization above `PlacementArena` for `0xA2` (3 PCI
+/// globals) and `0xA3` (1 `IID_ISecurityInformation` global), and ordered
+/// `DllRegistry` population. The remaining 4 packages stay lazy 0-or-1 `Vec`s.
+namespace port_runner
+
+/// True iff `slot` (`(va >> 24) & 0xFF`) belongs to one of the 6 direct-linked
+/// bcrypt/zlib Wave W4/W5 packages.
+priv fn is_w_direct_slot(slot: u64) -> bool {
+    slot == 0x6Bu64 || slot == 0x6Cu64 || slot == 0x9Eu64 || (slot >= 0xA1u64 && slot <= 0xA3u64)
+}
+
+/// Resolve a synthetic dispatch VA inside `0xFFFF_4000_XX00_0000` across the 6
+/// direct-linked W4/W5 packages (including internal thunk/vtable/COM sub-bands).
+priv fn resolve_w_direct_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    if (va & W2_PREFIX_MASK) != W2_PREFIX_VAL {
+        return .None
+    }
+    let ok = match (va & EXT_BAND_MASK) {
+        0xFFFF_4000_6B00_0000u64 => win32_ncrypt_ext.is_dispatch_va(va)
+        0xFFFF_4000_6C00_0000u64 => win32_bcrypt_sspi_ext.is_dispatch_va(va)
+        0xFFFF_4000_9E00_0000u64 => win32_t3_middleware_1.is_dispatch_va(va)
+        0xFFFF_4000_A100_0000u64 => win32_t3_crypto_sec_1.is_dispatch_va(va)
+        0xFFFF_4000_A200_0000u64 => win32_t3_crypto_sec_2.is_dispatch_va(va)
+        0xFFFF_4000_A300_0000u64 => win32_t3_crypto_sec_3.is_dispatch_va(va)
+        _ => false
+    }
+    if ok { .Some(.WDirect(va)) } else { .None }
+}
+
+priv fn w_direct_dispatch_target_label(va: u64) -> str {
+    let slot = w2_slot_of(va)
+    let s = BAND_STRIDE
+    match slot {
+        0x6Bu64 => fmt_w2_opt(
+            win32_ncrypt_ext.NCRYPT_DLL,
+            va,
+            if win32_ncrypt_ext.export_id_from_va(win32_ncrypt_ext.DISPATCH_BASE, s, va) is .Some(id) {
+                win32_ncrypt_ext.export_name_by_id(id)
+            } else {
+                .None
+            },
+        )
+        0x6Cu64 => {
+            if win32_bcrypt_sspi_ext.export_id_from_va(win32_bcrypt_sspi_ext.DISPATCH_BASE, s, va) is .Some(id) {
+                let dll = win32_bcrypt_sspi_ext.export_dll_by_id(id) ?? "bcrypt.dll"
+                fmt_w2_opt(dll, va, win32_bcrypt_sspi_ext.export_name_by_id(id))
+            } else {
+                fmt_pkg_va("bcrypt_sspi", va)
+            }
+        }
+        0x9Eu64 => win32_t3_middleware_1.format_dispatch_va(va) ?? fmt_pkg_va("middleware_1", va)
+        0xA1u64 => {
+            if win32_t3_crypto_sec_1.export_id_from_va(va) is .Some(id) {
+                let dll = win32_t3_crypto_sec_1.export_dll_by_id(id) ?? "crypto_sec_1"
+                fmt_w2_opt(dll, va, win32_t3_crypto_sec_1.export_name_by_id(id))
+            } else {
+                fmt_pkg_va("crypto_sec_1", va)
+            }
+        }
+        0xA2u64 => {
+            if win32_t3_crypto_sec_2.export_id_from_va_at(win32_t3_crypto_sec_2.DISPATCH_BASE, s, va) is .Some(id) {
+                let dll = win32_t3_crypto_sec_2.export_dll_by_id(id) ?? "crypto_sec_2"
+                fmt_w2_opt(dll, va, win32_t3_crypto_sec_2.export_name_by_id(id))
+            } else {
+                fmt_pkg_va("crypto_sec_2", va)
+            }
+        }
+        0xA3u64 => {
+            if win32_t3_crypto_sec_3.export_id_from_va(va) is .Some(id) {
+                let dll = win32_t3_crypto_sec_3.export_dll_by_id(id) ?? "crypto_sec_3"
+                fmt_w2_opt(dll, va, win32_t3_crypto_sec_3.export_name_by_id(id))
+            } else {
+                fmt_pkg_va("crypto_sec_3", va)
+            }
+        }
+        _ => fmt_pkg_va("w_direct", va)
+    }
+}
+
+priv fn push_w_direct_dispatch_vas(mut out: Vec<u64>) {
+    let s = BAND_STRIDE
+    // 0x6B win32_ncrypt_ext (76 primary + 2 internal alloc/free thunks)
+    push_aligned_range(mut out, win32_ncrypt_ext.DISPATCH_BASE, win32_ncrypt_ext.DISPATCH_END, s)
+    out.push(win32_ncrypt_ext.DEFAULT_ALLOC_THUNK_VA)
+    out.push(win32_ncrypt_ext.DEFAULT_FREE_THUNK_VA)
+    // 0x6C win32_bcrypt_sspi_ext (106 primary + 6 internal SPI open thunks)
+    push_aligned_range(mut out, win32_bcrypt_sspi_ext.DISPATCH_BASE, win32_bcrypt_sspi_ext.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_bcrypt_sspi_ext.SPI_THUNK_BASE, win32_bcrypt_sspi_ext.SPI_THUNK_END, s)
+    // 0x9E win32_t3_middleware_1 (116 primary + 44 vtable slots; skip gap)
+    push_aligned_range(mut out, win32_t3_middleware_1.DISPATCH_BASE, win32_t3_middleware_1.EXPORT_DISPATCH_END, s)
+    push_aligned_range(mut out, win32_t3_middleware_1.VTABLE_BASE, win32_t3_middleware_1.VTABLE_END, s)
+    // 0xA1 win32_t3_crypto_sec_1 (224 primary + 48 internal COM/dialog slots)
+    push_aligned_range(mut out, win32_t3_crypto_sec_1.DISPATCH_BASE, win32_t3_crypto_sec_1.DISPATCH_END, s)
+    push_band_slots(
+        mut out,
+        win32_t3_crypto_sec_1.DISPATCH_BASE + win32_t3_crypto_sec_1.INTERNAL_BASE_INDEX * s,
+        win32_t3_crypto_sec_1.INTERNAL_COUNT,
+        s,
+    )
+    // 0xA2 win32_t3_crypto_sec_2 (349 primary + 83 internal callback slots; skip gap)
+    push_aligned_range(mut out, win32_t3_crypto_sec_2.DISPATCH_BASE, win32_t3_crypto_sec_2.EXPORT_DISPATCH_END, s)
+    push_aligned_range(mut out, win32_t3_crypto_sec_2.INTERNAL_DISPATCH_BASE, win32_t3_crypto_sec_2.DISPATCH_END, s)
+    // 0xA3 win32_t3_crypto_sec_3 (465 primary + 47 internal COM/WinRT slots; skip gap)
+    push_aligned_range(mut out, win32_t3_crypto_sec_3.DISPATCH_BASE, win32_t3_crypto_sec_3.EXPORT_DISPATCH_END, s)
+    push_aligned_range(mut out, win32_t3_crypto_sec_3.COM_DISPATCH_BASE, win32_t3_crypto_sec_3.COM_DISPATCH_END, s)
+}
+
+priv fn init_w_direct_eager_states(
+    pa_range: Option<(u64, u64)>,
+    mut plugged: bool,
+    mut plugs: Vec<(u64, u64)>,
+    mut b: W2InitBundle,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, OutputSink } {
+    // 0xA2 win32_t3_crypto_sec_2 (3 winscard.dll SCARD_IO_REQUEST DataPtrs)
+    if (try win32_t3_crypto_sec_2.Win32T3CryptoSec2State.new()) is .Ok(st) {
+        let ok = true
+        for d in win32_t3_crypto_sec_2.data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if ok {
+            b.crypto_sec_2 = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.crypto_sec_2 = (try win32_t3_crypto_sec_2.Win32T3CryptoSec2State.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize Win32T3CryptoSec2State")
+    }
+    // 0xA3 win32_t3_crypto_sec_3 (1 aclui.dll IID_ISecurityInformation DataPtr)
+    if (try win32_t3_crypto_sec_3.Win32T3CryptoSec3State.new()) is .Ok(st) {
+        let ok = true
+        for d in win32_t3_crypto_sec_3.data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if ok {
+            b.crypto_sec_3 = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.crypto_sec_3 = (try win32_t3_crypto_sec_3.Win32T3CryptoSec3State.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize Win32T3CryptoSec3State")
+    }
+}
+
+/// Eagerly initialize ONLY the 2 `DataPtr`-exporting direct packages (`0xA2`
+/// and `0xA3`) into `b` above `pa_range`, then register all 6 direct-linked
+/// W4/W5 packages into `reg` strictly after W3 and strictly before
+/// `load_registry_tsv_tables`.
+priv fn init_and_register_w_direct(
+    pa_range: Option<(u64, u64)>,
+    mut reg: win32_abi_core.DllRegistry,
+    mut b: W2InitBundle,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, OutputSink } {
+    let plugged = false
+    let plugs: Vec<(u64, u64)> = []
+    defer release_vm_plugs(mut plugs)
+
+    init_w_direct_eager_states(pa_range, mut plugged, mut plugs, mut b)
+
+    // Register forward targets before dependents: 0x6C -> 0x6B, 0x9E, 0xA1 -> 0xA2 -> 0xA3.
+    let _ = win32_bcrypt_sspi_ext.register_exports(mut reg)
+    let _ = win32_ncrypt_ext.register_exports(mut reg)
+    let _ = win32_t3_middleware_1.register_exports(mut reg)
+    let _ = win32_t3_crypto_sec_1.register_exports(mut reg)
+    if std.mem.take(mut b.crypto_sec_2) is .Some(st) {
+        let _ = (try win32_t3_crypto_sec_2.register_exports_with_state(mut reg, st)).is_ok()
+        for d in win32_t3_crypto_sec_2.data_exports(st) {
+            push_w2_data(mut b.direct_data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.crypto_sec_2 = .Some(move st)
+    } else {
+        let _ = win32_t3_crypto_sec_2.register_exports(mut reg)
+    }
+    if std.mem.take(mut b.crypto_sec_3) is .Some(st) {
+        let _ = win32_t3_crypto_sec_3.register_all_exports(mut reg, st)
+        for d in win32_t3_crypto_sec_3.data_exports(st) {
+            push_w2_data(mut b.direct_data_entries, d.dll, d.name, d.va, d.size)
+        }
+        b.crypto_sec_3 = .Some(move st)
+    } else {
+        let _ = win32_t3_crypto_sec_3.register_exports(mut reg)
+    }
+}

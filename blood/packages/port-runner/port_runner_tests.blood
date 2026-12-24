@@ -4342,7 +4342,7 @@ test "wave G3 wiring: 170 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32
         port_guest_mem.GuestMemSys,
         OutputSink.Discard,
     } {
-        assert BUILTIN_DLL_NAMES.len() == 200u64
+        assert BUILTIN_DLL_NAMES.len() == 245u64
         let reg = win32_abi_core.DllRegistry.new()
         let (_sum, _) = populate_dll_registry_with_tsv(mut reg, 0u64, 0u64, .None, false)?
         assert reg.resolve_name("xapofx1_5.dll", "CreateFX")? == .FnPtr(win32_xaudio2.Export.CreateFX.va())
@@ -5212,6 +5212,7 @@ test "wave W2, 0x70, and 0x71 wiring: 43 packages, ordering, DataPtrs, sub-bands
     provide {
         std.sys.Host,
         port_guest_mem.GuestMemSys,
+        win32_bcrypt.BcryptAppleFfi,
         OutputSink.Discard,
     } {
         for req in [
@@ -5306,6 +5307,7 @@ test "wave W3 wiring: 13 packages (0x30..0x3C), 30 D3DX DLLs, sub-bands, sret/XM
     provide {
         std.sys.Host,
         port_guest_mem.GuestMemSys,
+        win32_bcrypt.BcryptAppleFfi,
         OutputSink.Discard,
     } {
         assert win32_d3dx_d3dkmt_ext.NEW_BUILTIN_DLL_NAMES.len() == 30u64
@@ -5427,6 +5429,157 @@ test "wave W3 wiring: 13 packages (0x30..0x3C), 30 D3DX DLLs, sub-bands, sret/XM
             assert mapper.modules()[idx].base != 0u64
         }
         for dll in win32_d3dx_d3dkmt_ext.NEW_BUILTIN_DLL_NAMES {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+    }
+}
+
+test "direct W4-W5 wiring: 6 bcrypt/zlib packages (0x6B-0x6C, 0x9E, 0xA1-0xA3), DataPtrs, sub-bands, and EAT" {
+    provide {
+        std.sys.Host,
+        port_guest_mem.GuestMemSys,
+        win32_bcrypt.BcryptAppleFfi,
+        port_zlib.Zlib,
+        OutputSink.Discard,
+    } {
+        assert BUILTIN_DLL_NAMES.len() == 245u64
+        assert is_wired_builtin_dll("ncrypt.dll")
+        for dll in win32_t3_middleware_1.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
+        for dll in win32_t3_crypto_sec_1.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
+        for dll in win32_t3_crypto_sec_2.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
+        for dll in win32_t3_crypto_sec_3.NEW_BUILTIN_DLL_NAMES { assert is_wired_builtin_dll(dll) }
+
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        mcfg.strict_builtin_data_rva = true
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let pa_range = mapper.placement_arena_range()
+        let crt_init = create_crt_state_above_arena(pa_range, ["t.exe"], [])?
+        let fmode_va = crt_init.fmode_va()
+        let crt_data = win32_crt.crt_data_exports(crt_init)
+        let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_init)
+        defer {
+            if std.mem.take(mut crt_opt) is .Some(cs) { cs.destroy() }
+        }
+        let msvcp = win32_msvcp.MsvcpState.default_new()?
+        defer msvcp.destroy()
+        let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let _ = register_builtin_bands_full(mut mapper.registry, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), 0u64)?
+        let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut msvcp)
+        let w1 = create_and_register_w1(pa_range, mut mapper.registry, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
+        defer destroy_w1_init_bundle(mut w1)
+        let w2 = create_and_register_w2(pa_range, mut mapper.registry)
+        defer destroy_w2_init_bundle(mut w2)
+        register_w3_exports(mut mapper.registry)
+        init_and_register_w_direct(pa_range, mut mapper.registry, mut w2)
+        let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
+
+        // 4 eager DataPtrs: 3 winscard.dll SCARD_IO_REQUEST (0xA2) + 1 aclui.dll IID (0xA3).
+        assert w2.direct_data_entries.len() == 4u64
+        assert mapper.registry.resolve_name("winscard.dll", "g_rgSCardRawPci")? is .DataPtr(p_raw) && port_guest_mem.rd_u32(p_raw)? == 0x0001_0000u32 && port_guest_mem.rd_u32(p_raw + 4u64)? == 8u32
+        assert mapper.registry.resolve_name("winscard.dll", "g_rgSCardT0Pci")? is .DataPtr(p_t0) && port_guest_mem.rd_u32(p_t0)? == 0x0000_0001u32
+        assert mapper.registry.resolve_name("winscard.dll", "g_rgSCardT1Pci")? is .DataPtr(p_t1) && port_guest_mem.rd_u32(p_t1)? == 0x0000_0002u32
+        assert mapper.registry.resolve_name("aclui.dll", "IID_ISecurityInformation")? is .DataPtr(p_iid) && p_iid != 0u64
+
+        // Cross-package concrete & forward registrations.
+        for nm in win32_ncrypt_ext.FORWARD_NAMES {
+            assert mapper.registry.resolve_name("ncrypt.dll", nm)? is .FnPtr(_)
+        }
+        for nm in win32_bcrypt_sspi_ext.SSPICLI_FORWARD_NAMES {
+            assert mapper.registry.resolve_name("sspicli.dll", nm)? is .FnPtr(_)
+        }
+        assert mapper.registry.resolve_name("lz4.dll", "LZ4_versionNumber")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("zlib1.dll", "zlibVersion")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("rsaenh.dll", "CPAcquireContext")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("sccbase.dll", "CPAcquireContext")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("gpkcsp.dll", "CPAcquireContext")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("cryptsp.dll", "SystemFunction006")? is .FnPtr(_)
+        assert mapper.registry.resolve_name("cryptdll.dll", "CDLocateCSystem")? is .FnPtr(_)
+        assert mapper.registry.resolve_ordinal("cabinet.dll", 30u16)? == mapper.registry.resolve_name("cabinet.dll", "CreateCompressor")?
+        assert mapper.registry.resolve_ordinal("slc.dll", 34u16)? == mapper.registry.resolve_name("slc.dll", "SLRegisterWindowsEvent")?
+        assert mapper.registry.resolve_ordinal("kerberos.dll", 32u16)? == mapper.registry.resolve_name("kerberos.dll", "SpInstanceInit")?
+        for i in 0u64..win32_t3_crypto_sec_3.FWD_ORDINAL_COUNT {
+            let fo = win32_t3_crypto_sec_3.FWD_ORDINAL_ENTRIES[i]
+            let fe = win32_t3_crypto_sec_3.FORWARD_ENTRIES[fo.0.to_u64()]
+            assert mapper.registry.contains_direct(fe.0, .Name(fe.1.clone()))
+            assert mapper.registry.contains_direct(fe.0, .Ordinal(fo.1))
+        }
+
+        // Primary + internal/COM/vtable sub-bands resolve to .WDirect; gaps stay unclaimed.
+        assert resolve_dispatch_va(win32_ncrypt_ext.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_ncrypt_ext.DEFAULT_ALLOC_THUNK_VA) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_ncrypt_ext.DEFAULT_FREE_THUNK_VA) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_ncrypt_ext.DISPATCH_END).is_none()
+        assert resolve_dispatch_va(win32_bcrypt_sspi_ext.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_bcrypt_sspi_ext.SPI_THUNK_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_bcrypt_sspi_ext.SPI_THUNK_END).is_none()
+        assert resolve_dispatch_va(win32_t3_middleware_1.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_middleware_1.VTABLE_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_middleware_1.EXPORT_DISPATCH_END).is_none()
+        assert resolve_dispatch_va(win32_t3_crypto_sec_1.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_crypto_sec_1.DISPATCH_BASE + win32_t3_crypto_sec_1.INTERNAL_BASE_INDEX * BAND_STRIDE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_crypto_sec_1.DISPATCH_END).is_none()
+        assert resolve_dispatch_va(win32_t3_crypto_sec_2.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_crypto_sec_2.INTERNAL_DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_crypto_sec_2.EXPORT_DISPATCH_END).is_none()
+        assert resolve_dispatch_va(win32_t3_crypto_sec_3.DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_crypto_sec_3.COM_DISPATCH_BASE) is .Some(.WDirect(_))
+        assert resolve_dispatch_va(win32_t3_crypto_sec_3.EXPORT_DISPATCH_END).is_none()
+        assert resolve_dispatch_va(0xFFFF_4000_6D00_0000u64).is_none()
+        assert dispatch_target_label(.WDirect(win32_ncrypt_ext.DISPATCH_BASE)).starts_with("ncrypt.dll!")
+
+        // Only 0xA2 and 0xA3 are eager; 0x6B, 0x6C, 0x9E, 0xA1 stay lazy until called.
+        let c2 = std.mem.take(mut w2.crypto_sec_2)
+        let c3 = std.mem.take(mut w2.crypto_sec_3)
+        let wd = new_w_direct_states(move c2, move c3)
+        defer destroy_w_direct_states(mut wd)
+        assert wd.ncrypt_ext.is_empty() && wd.bcrypt_sspi_ext.is_empty()
+        assert wd.middleware_1.is_empty() && wd.crypto_sec_1.is_empty()
+        assert wd.crypto_sec_2.len() == 1u64 && wd.crypto_sec_3.len() == 1u64
+        let .FnPtr(lz4_ver_va) = mapper.registry.resolve_name("lz4.dll", "LZ4_versionNumber")? else {
+            assert false
+            return
+        }
+        let lz4_out = dispatch_w_direct_states(mut wd, 0x9Eu64, lz4_ver_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert lz4_out is .Continue(v) && v > 0u64
+        assert wd.middleware_1.len() == 1u64
+
+        // Synthetic PE EAT synthesis succeeds across all touched + 45 new DLLs with zero `#` names.
+        let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), 0u64, true)
+        append_w1_mapper_exports(mut lists, mapper.registry, w1.data_entries.view_of(), pa_range)
+        append_w2_mapper_exports(mut lists, mapper.registry, w2.data_entries.view_of(), pa_range)
+        append_w3_mapper_exports(mut lists, mapper.registry, pa_range)
+        append_w_direct_mapper_exports(mut lists, mapper.registry, w2.direct_data_entries.view_of(), pa_range)
+        lists.for_each { _k, exps =>
+            for e in exps {
+                if e.name is .Some(nm) {
+                    assert !nm.starts_with("#")
+                }
+            }
+        }
+        flush_builtin_export_lists(mut mapper, mut lists)
+        for dll in [
+            "bcrypt.dll", "secur32.dll", "sspicli.dll", "ncrypt.dll",
+            "cabinet.dll", "cryptbase.dll", "cryptsp.dll", "msasn1.dll",
+        ] {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+        for dll in win32_t3_middleware_1.NEW_BUILTIN_DLL_NAMES {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+        for dll in win32_t3_crypto_sec_1.NEW_BUILTIN_DLL_NAMES {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+        for dll in win32_t3_crypto_sec_2.NEW_BUILTIN_DLL_NAMES {
+            let idx = mapper.load_builtin(dll)?
+            assert mapper.modules()[idx].base != 0u64
+        }
+        for dll in win32_t3_crypto_sec_3.NEW_BUILTIN_DLL_NAMES {
             let idx = mapper.load_builtin(dll)?
             assert mapper.modules()[idx].base != 0u64
         }
