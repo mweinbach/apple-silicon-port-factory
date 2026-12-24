@@ -1,0 +1,822 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wbemdisp.rs.
+// Ported from Wine 11.23 dlls/wbemdisp/ (LGPL-2.1-or-later).
+// Copyright 2013 Hans Leidekker for CodeWeavers.
+
+/// `wbemdisp.dll` services, locator, named-value collections, `winmgmts:`
+/// `IParseDisplayName` / `IMoniker` pointer moniker, `IClassFactory`, and the
+/// 4 `wbemdisp.dll` exports.
+namespace win32_t3_diag_wmi_3
+
+priv const WBEMPATH_GET_RELATIVE_ONLY: u64 = 0x02u64
+priv const WBEMPATH_GET_NAMESPACE_ONLY: u64 = 0x10u64
+
+// ---------------------------------------------------------------------------
+// ISWbemServices (VT_WD_SVC..+26)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_services(mut state: DiagWmi3State, wbem_svc: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    com_call_add_ref(mut state, wbem_svc)
+    let p = alloc_com_obj(mut state, VT_WD_SVC)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.services.insert(p, WdWrap { refs: 1u32, inner: wbem_svc })
+    } else {
+        com_call_release(mut state, wbem_svc)
+    }
+    p
+}
+
+priv fn wd_sws_get(mut state: DiagWmi3State, this: u64, path_va: u64, flags: u32, pp_obj: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    guest_wr_null_out(pp_obj)
+    if this == 0u64 || pp_obj == 0u64 { return E_POINTER }
+    let .Some(w) = state.wbemdisp.services.lookup(this) else { return E_POINTER }
+    let tmp = priv_alloc_zero(mut state, 8u64)
+    let args: [u64; 5] = [path_va, flags.to_u64(), 0u64, tmp, 0u64]
+    let hr = com_call_hr(mut state, w.inner, 6u64, args)
+    let raw = guest_rd_u64(tmp) ?? 0u64
+    priv_free(mut state, tmp)
+    if hr == S_OK && raw != 0u64 {
+        let _ = guest_wr_u64(pp_obj, wd_create_object(mut state, raw))
+        com_call_release(mut state, raw)
+    }
+    hr
+}
+
+priv fn wd_dispatch_svc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMSERVICES]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(w) = state.wbemdisp.services.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.services.insert(this, WdWrap { refs: w.refs + 1u32, inner: w.inner })
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(w) = state.wbemdisp.services.lookup(this) else { return 0u64 }
+            let nr = w.refs + 1u32
+            state.wbemdisp.services.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(w) = state.wbemdisp.services.lookup(this) else { return 0u64 }
+            if w.refs <= 1u32 {
+                let _ = state.wbemdisp.services.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                com_call_release(mut state, w.inner)
+                return 0u64
+            }
+            let nr = w.refs - 1u32
+            state.wbemdisp.services.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        7u64 => hresult_to_rax(wd_sws_get(mut state, this, a.rdx, a.u32(2u64), a.arg(4u64)))
+        11u64 => { // InstancesOf(cls, flags, nvs, pp_set)
+            let pps = a.arg(4u64)
+            guest_wr_null_out(pps)
+            if this == 0u64 || a.rdx == 0u64 || pps == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(w) = state.wbemdisp.services.lookup(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let args: [u64; 4] = [a.rdx, a.u32(2u64).to_u64(), 0u64, tmp]
+            let hr = com_call_hr(mut state, w.inner, 18u64, args)
+            let enm = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && enm != 0u64 {
+                let set = wd_drain_enum_to_oset(mut state, enm)
+                com_call_release(mut state, enm)
+                let _ = guest_wr_u64(pps, set)
+            }
+            hresult_to_rax(hr)
+        }
+        13u64 => { // SubclassesOf(superclass, flags, nvs, pp_set)
+            let pps = a.arg(4u64)
+            guest_wr_null_out(pps)
+            if this == 0u64 || pps == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(w) = state.wbemdisp.services.lookup(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let args: [u64; 4] = [a.rdx, a.u32(2u64).to_u64(), 0u64, tmp]
+            let hr = com_call_hr(mut state, w.inner, 12u64, args)
+            let enm = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && enm != 0u64 {
+                let set = wd_drain_enum_to_oset(mut state, enm)
+                com_call_release(mut state, enm)
+                let _ = guest_wr_u64(pps, set)
+            }
+            hresult_to_rax(hr)
+        }
+        15u64 => { // ExecQuery(query, lang, flags, nvs, pp_set)
+            let pps = a.arg(5u64)
+            guest_wr_null_out(pps)
+            if this == 0u64 || a.rdx == 0u64 || pps == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(w) = state.wbemdisp.services.lookup(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let need_def = a.r8 == 0u64 || (guest_rd_u16(a.r8) ?? 0u16) == 0u16
+            let def_b = if need_def { bstr_alloc(mut state, "WQL") } else { 0u64 }
+            let lang_ptr = if need_def { def_b } else { a.r8 }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let args: [u64; 5] = [lang_ptr, a.rdx, a.u32(3u64).to_u64(), 0u64, tmp]
+            let hr = com_call_hr(mut state, w.inner, 20u64, args)
+            let enm = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if def_b != 0u64 { bstr_free(mut state, def_b) }
+            if hr == S_OK && enm != 0u64 {
+                let set = wd_drain_enum_to_oset(mut state, enm)
+                com_call_release(mut state, enm)
+                let _ = guest_wr_u64(pps, set)
+            }
+            hresult_to_rax(hr)
+        }
+        25u64 => { // get_Security_
+            guest_wr_null_out(a.rdx)
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, wd_create_security(mut state))
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(WBEM_E_NOT_SUPPORTED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISWbemLocator (VT_WD_LOC..+9)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_locator(mut state: DiagWmi3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_com_obj(mut state, VT_WD_LOC)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.locators.insert(p, 1u32)
+    }
+    p
+}
+
+priv fn wd_swl_connect(
+    mut state: DiagWmi3State,
+    srv_va: u64,
+    ns_va: u64,
+    user_va: u64,
+    pwd_va: u64,
+    loc_va: u64,
+    auth_va: u64,
+    sec_flags: u32,
+    pp_svc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    guest_wr_null_out(pp_svc)
+    if pp_svc == 0u64 { return E_POINTER }
+    let srv = if srv_va == 0u64 {
+        "."
+    } else {
+        let s = read_wide_z(srv_va)
+        if s.trim().is_empty() { "." } else { move s }
+    }
+    let ns = if ns_va == 0u64 {
+        "root\\cimv2"
+    } else {
+        let s = read_wide_z(ns_va)
+        if s.trim().is_empty() { "root\\cimv2" } else { move s }
+    }
+    let full: str = "\\\\"
+    full.push(srv)
+    full.push("\\")
+    full.push(str_trim_start_bytes(ns, 0x5Cu8, 0x2Fu8))
+    let full_b = bstr_alloc(mut state, full)
+    if full_b == 0u64 { return E_OUTOFMEMORY }
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    let loc_va_out = scratch
+    let svc_va_out = scratch + 8u64
+    let hr = wp_create_wbem_locator(mut state, IID_IWBEMLOCATOR, loc_va_out)
+    let loc = guest_rd_u64(loc_va_out) ?? 0u64
+    if hr != S_OK || loc == 0u64 {
+        priv_free(mut state, scratch)
+        bstr_free(mut state, full_b)
+        return hr
+    }
+    let args: [u64; 8] = [full_b, user_va, pwd_va, loc_va, sec_flags.to_u64(), auth_va, 0u64, svc_va_out]
+    let call_hr = com_call_hr(mut state, loc, 3u64, args)
+    let svc = guest_rd_u64(svc_va_out) ?? 0u64
+    priv_free(mut state, scratch)
+    bstr_free(mut state, full_b)
+    com_call_release(mut state, loc)
+    if call_hr == S_OK && svc != 0u64 {
+        let _ = guest_wr_u64(pp_svc, wd_create_services(mut state, svc))
+        com_call_release(mut state, svc)
+    }
+    call_hr
+}
+
+priv fn wd_dispatch_loc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMLOCATOR]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(r) = state.wbemdisp.locators.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.locators.insert(this, r + 1u32)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(r) = state.wbemdisp.locators.lookup(this) else { return 0u64 }
+            let nr = r + 1u32
+            state.wbemdisp.locators.insert(this, nr)
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(r) = state.wbemdisp.locators.lookup(this) else { return 0u64 }
+            if r <= 1u32 {
+                let _ = state.wbemdisp.locators.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                return 0u64
+            }
+            let nr = r - 1u32
+            state.wbemdisp.locators.insert(this, nr)
+            nr.to_u64()
+        }
+        7u64 => hresult_to_rax(wd_swl_connect(
+            mut state, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(9u64),
+        ))
+        8u64 => {
+            guest_wr_null_out(a.rdx)
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, wd_create_security(mut state))
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISWbemNamedValue (VT_WD_NV..+10) & ISWbemNamedValueSet (VT_WD_NVS..+14)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_named_value(mut state: DiagWmi3State, name: str, src_var: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let val_va = priv_alloc_zero(mut state, 24u64)
+    if val_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    variant_init(val_va)
+    if src_var != 0u64 {
+        let hr = variant_copy(mut state, val_va, src_var)
+        if hr != S_OK {
+            priv_free(mut state, val_va)
+            return .Err(hr)
+        }
+    }
+    let p = alloc_com_obj(mut state, VT_WD_NV)
+    if p == 0u64 {
+        let _ = variant_clear(mut state, val_va)
+        priv_free(mut state, val_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    wd_inc_active(mut state)
+    state.wbemdisp.named_vals.insert(p, WdNamedValue { refs: 1u32, name: name.clone(), val_va })
+    .Ok(p)
+}
+
+priv fn wd_nv_get_val(mut state: DiagWmi3State, this: u64, pvar: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if this == 0u64 || pvar == 0u64 { return E_POINTER }
+    let .Some(nv) = state.wbemdisp.named_vals.get_view(this) else { return E_POINTER }
+    let src = nv.val_va
+    variant_init(pvar)
+    variant_copy(mut state, pvar, src)
+}
+
+priv fn wd_dispatch_nv(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMNAMEDVALUE]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(nv) = state.wbemdisp.named_vals.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            nv.refs += 1u32
+            state.wbemdisp.named_vals.insert(this, move nv)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(nv) = state.wbemdisp.named_vals.remove(this) else { return 0u64 }
+            nv.refs += 1u32
+            let r = nv.refs
+            state.wbemdisp.named_vals.insert(this, move nv)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(nv) = state.wbemdisp.named_vals.remove(this) else { return 0u64 }
+            if nv.refs <= 1u32 {
+                let vv = nv.val_va
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                let _ = variant_clear(mut state, vv)
+                priv_free(mut state, vv)
+                return 0u64
+            }
+            nv.refs -= 1u32
+            let r = nv.refs
+            state.wbemdisp.named_vals.insert(this, move nv)
+            r.to_u64()
+        }
+        7u64 => hresult_to_rax(wd_nv_get_val(mut state, this, a.rdx))
+        8u64 => { // put_Value
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let fresh = priv_alloc_zero(mut state, 24u64)
+            if fresh == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            variant_init(fresh)
+            let hr = variant_copy(mut state, fresh, a.rdx)
+            if hr != S_OK { priv_free(mut state, fresh); return hresult_to_rax(hr) }
+            let .Some(nv) = state.wbemdisp.named_vals.remove(this) else {
+                let _ = variant_clear(mut state, fresh)
+                priv_free(mut state, fresh)
+                return hresult_to_rax(E_POINTER)
+            }
+            let old = nv.val_va
+            nv.val_va = fresh
+            state.wbemdisp.named_vals.insert(this, move nv)
+            let _ = variant_clear(mut state, old)
+            priv_free(mut state, old)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => { // get_Name
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(nv) = state.wbemdisp.named_vals.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, bstr_alloc(mut state, nv.name))
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wd_create_nvs(mut state: DiagWmi3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_com_obj(mut state, VT_WD_NVS)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.named_val_sets.insert(p, WdNamedValueSet { refs: 1u32, items: [] })
+    }
+    p
+}
+
+priv fn wd_nvs_add(mut state: DiagWmi3State, this: u64, key: str, pvar: u64, pp_nv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let nv = match wd_create_named_value(mut state, key.clone(), pvar) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if pp_nv != 0u64 { com_call_add_ref(mut state, nv) }
+    let .Some(nvs) = state.wbemdisp.named_val_sets.remove(this) else {
+        com_call_release(mut state, nv)
+        if pp_nv != 0u64 { com_call_release(mut state, nv) }
+        return WBEM_E_INVALID_PARAMETER
+    }
+    let old_ptr: u64 = 0u64
+    let kept: Vec<(str, u64)> = []
+    for i in 0u64..nvs.items.len() {
+        if eq_ci(nvs.items[i].0, key) {
+            old_ptr = nvs.items[i].1
+        } else {
+            kept.push(nvs.items[i].clone())
+        }
+    }
+    kept.push((key.clone(), nv))
+    nvs.items = move kept
+    state.wbemdisp.named_val_sets.insert(this, move nvs)
+    if old_ptr != 0u64 { com_call_release(mut state, old_ptr) }
+    if pp_nv != 0u64 { let _ = guest_wr_u64(pp_nv, nv) }
+    S_OK
+}
+
+priv fn wd_dispatch_nvs(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMNAMEDVALUESET]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(nvs) = state.wbemdisp.named_val_sets.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            nvs.refs += 1u32
+            state.wbemdisp.named_val_sets.insert(this, move nvs)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(nvs) = state.wbemdisp.named_val_sets.remove(this) else { return 0u64 }
+            nvs.refs += 1u32
+            let r = nvs.refs
+            state.wbemdisp.named_val_sets.insert(this, move nvs)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(nvs) = state.wbemdisp.named_val_sets.remove(this) else { return 0u64 }
+            if nvs.refs <= 1u32 {
+                let items = nvs.items
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                for i in 0u64..items.len() { com_call_release(mut state, items[i].1) }
+                return 0u64
+            }
+            nvs.refs -= 1u32
+            let r = nvs.refs
+            state.wbemdisp.named_val_sets.insert(this, move nvs)
+            r.to_u64()
+        }
+        7u64 => { // get__NewEnum
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(nvs) = state.wbemdisp.named_val_sets.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let ptrs: Vec<u64> = Vec.with_capacity(nvs.items.len())
+            for i in 0u64..nvs.items.len() {
+                com_call_add_ref(mut state, nvs.items[i].1)
+                ptrs.push(nvs.items[i].1)
+            }
+            let _ = guest_wr_u64(a.rdx, wd_create_enum_var(mut state, move ptrs))
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // Item(name, flags, pp_nv)
+            guest_wr_null_out(a.r9)
+            if this == 0u64 || a.rdx == 0u64 || a.r9 == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = read_wide_z(a.rdx)
+            let found: u64 = 0u64
+            if state.wbemdisp.named_val_sets.get_view(this) is .Some(nvs) {
+                for i in 0u64..nvs.items.len() {
+                    if eq_ci(nvs.items[i].0, key) { found = nvs.items[i].1; break }
+                }
+            }
+            if found == 0u64 { return hresult_to_rax(WBEM_E_NOT_FOUND) }
+            com_call_add_ref(mut state, found)
+            let _ = guest_wr_u64(a.r9, found)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => { // get_Count
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(nvs) = state.wbemdisp.named_val_sets.get_view(this) else { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, nvs.items.len().to_u32())
+            hresult_to_rax(S_OK)
+        }
+        10u64 => { // Add(name, pvar, flags, pp_nv)
+            let pp_nv = a.arg(4u64)
+            guest_wr_null_out(pp_nv)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = read_wide_z(a.rdx)
+            hresult_to_rax(wd_nvs_add(mut state, this, key, a.r8, pp_nv))
+        }
+        11u64 => { // Remove(name, flags)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = read_wide_z(a.rdx)
+            let .Some(nvs) = state.wbemdisp.named_val_sets.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let rem_ptr: u64 = 0u64
+            let kept: Vec<(str, u64)> = []
+            for i in 0u64..nvs.items.len() {
+                if rem_ptr == 0u64 && eq_ci(nvs.items[i].0, key) {
+                    rem_ptr = nvs.items[i].1
+                } else {
+                    kept.push(nvs.items[i].clone())
+                }
+            }
+            nvs.items = move kept
+            state.wbemdisp.named_val_sets.insert(this, move nvs)
+            if rem_ptr == 0u64 { return hresult_to_rax(WBEM_E_NOT_FOUND) }
+            com_call_release(mut state, rem_ptr)
+            hresult_to_rax(S_OK)
+        }
+        12u64 => { // Clone
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(nvs) = state.wbemdisp.named_val_sets.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let cloned = wd_create_nvs(mut state)
+            let tmp = priv_alloc_zero(mut state, 24u64)
+            for i in 0u64..nvs.items.len() {
+                let k = nvs.items[i].0
+                let nv = nvs.items[i].1
+                if wd_nv_get_val(mut state, nv, tmp) == S_OK {
+                    let _ = wd_nvs_add(mut state, cloned, k, tmp, 0u64)
+                    let _ = variant_clear(mut state, tmp)
+                }
+            }
+            priv_free(mut state, tmp)
+            let _ = guest_wr_u64(a.rdx, cloned)
+            hresult_to_rax(S_OK)
+        }
+        13u64 => { // DeleteAll
+            let .Some(nvs) = state.wbemdisp.named_val_sets.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let old = nvs.items
+            nvs.items = []
+            state.wbemdisp.named_val_sets.insert(this, move nvs)
+            for i in 0u64..old.len() { com_call_release(mut state, old[i].1) }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WinMGMTS (IParseDisplayName, VT_WD_WINMGMTS..+4) & PtrMoniker (VT_WD_PMK..+23)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_ptr_moniker(mut state: DiagWmi3State, target: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    com_call_add_ref(mut state, target)
+    let p = alloc_com_obj(mut state, VT_WD_PMK)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.monikers.insert(p, WdWrap { refs: 1u32, inner: target })
+    } else {
+        com_call_release(mut state, target)
+    }
+    p
+}
+
+priv fn wd_dispatch_pmk(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_IMONIKER]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(w) = state.wbemdisp.monikers.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.monikers.insert(this, WdWrap { refs: w.refs + 1u32, inner: w.inner })
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(w) = state.wbemdisp.monikers.lookup(this) else { return 0u64 }
+            let nr = w.refs + 1u32
+            state.wbemdisp.monikers.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(w) = state.wbemdisp.monikers.lookup(this) else { return 0u64 }
+            if w.refs <= 1u32 {
+                let _ = state.wbemdisp.monikers.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                com_call_release(mut state, w.inner)
+                return 0u64
+            }
+            let nr = w.refs - 1u32
+            state.wbemdisp.monikers.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        8u64 => { // IMoniker::BindToObject(pbc, pmk_left, riid, ppv)
+            let ppv = a.arg(4u64)
+            if this == 0u64 || ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.monikers.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            hresult_to_rax(com_call_qi(mut state, w.inner, a.r9, ppv))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wd_parse_display_name(mut state: DiagWmi3State, disp_va: u64, pch_eaten: u64, ppmk: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    guest_wr_null_out(ppmk)
+    if disp_va == 0u64 || ppmk == 0u64 { return E_INVALIDARG }
+    let full = read_wide_z(disp_va)
+    if !starts_with_ci(full, "winmgmts:") { return MK_E_SYNTAX }
+    let rest = full[9u64..full.len()].clone()
+    if rest.starts_with("{") {
+        if str_find_byte(rest, 0x7Du8) is .Some(close) {
+            rest = rest[close + 1u64..rest.len()].clone()
+            if rest.starts_with("!") { rest = rest[1u64..rest.len()].clone() }
+        }
+    }
+    let scratch = priv_alloc_zero(mut state, 1080u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let iid_va = scratch
+    let path_out_va = scratch + 16u64
+    let ns_len_va = scratch + 24u64
+    let rel_len_va = scratch + 28u64
+    let ns_buf_va = scratch + 32u64
+    let rel_buf_va = scratch + 544u64
+    let _ = guest_write_bytes(iid_va, IID_IWBEMPATH.to_le_bytes())
+    let .Some(hr) = DiagWmi3Host.create_wbem_path(iid_va, path_out_va) else {
+        priv_free(mut state, scratch)
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let path_obj = guest_rd_u64(path_out_va) ?? 0u64
+    if hr != S_OK || path_obj == 0u64 {
+        priv_free(mut state, scratch)
+        return hr
+    }
+    let w_rest = alloc_guest_wstr(mut state, rest)
+    let st_args: [u64; 2] = [4u64, w_rest]
+    let _ = com_call_raw(mut state, path_obj, 3u64, st_args)
+    priv_free(mut state, w_rest)
+    let _ = guest_wr_u32(ns_len_va, 256u32)
+    let ns_args: [u64; 3] = [WBEMPATH_GET_NAMESPACE_ONLY, ns_len_va, ns_buf_va]
+    let _ = com_call_raw(mut state, path_obj, 4u64, ns_args)
+    let _ = guest_wr_u32(rel_len_va, 256u32)
+    let rel_args: [u64; 3] = [WBEMPATH_GET_RELATIVE_ONLY, rel_len_va, rel_buf_va]
+    let _ = com_call_raw(mut state, path_obj, 4u64, rel_args)
+    com_call_release(mut state, path_obj)
+    let ns_s = read_wide_z_opt(ns_buf_va, 256u64) ?? ""
+    let rel_s = read_wide_z_opt(rel_buf_va, 256u64) ?? ""
+    priv_free(mut state, scratch)
+
+    let ns_b = bstr_alloc(mut state, if ns_s.is_empty() { "root\\cimv2" } else { ns_s })
+    let out_va = priv_alloc_zero(mut state, 8u64)
+    let hr_conn = wd_swl_connect(mut state, 0u64, ns_b, 0u64, 0u64, 0u64, 0u64, 0u32, out_va)
+    bstr_free(mut state, ns_b)
+    let svc = guest_rd_u64(out_va) ?? 0u64
+    if hr_conn != S_OK || svc == 0u64 {
+        priv_free(mut state, out_va)
+        return hr_conn
+    }
+    let target_unk = if rel_s.is_empty() {
+        priv_free(mut state, out_va)
+        svc
+    } else {
+        let rel_b = bstr_alloc(mut state, rel_s)
+        let _ = guest_wr_u64(out_va, 0u64)
+        let hr_get = wd_sws_get(mut state, svc, rel_b, 0u32, out_va)
+        let obj = guest_rd_u64(out_va) ?? 0u64
+        priv_free(mut state, out_va)
+        bstr_free(mut state, rel_b)
+        com_call_release(mut state, svc)
+        if hr_get != S_OK || obj == 0u64 { return hr_get }
+        obj
+    }
+    if pch_eaten != 0u64 {
+        let _ = guest_wr_u32(pch_eaten, win32_rt_base.utf16_code_unit_len(full).to_u32())
+    }
+    let _ = guest_wr_u64(ppmk, wd_create_ptr_moniker(mut state, target_unk))
+    com_call_release(mut state, target_unk)
+    S_OK
+}
+
+priv fn wd_dispatch_winmgmts(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_IPARSEDISPLAYNAME]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(r) = state.wbemdisp.winmgmts.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.winmgmts.insert(this, r + 1u32)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(r) = state.wbemdisp.winmgmts.lookup(this) else { return 0u64 }
+            let nr = r + 1u32
+            state.wbemdisp.winmgmts.insert(this, nr)
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(r) = state.wbemdisp.winmgmts.lookup(this) else { return 0u64 }
+            if r <= 1u32 {
+                let _ = state.wbemdisp.winmgmts.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                return 0u64
+            }
+            let nr = r - 1u32
+            state.wbemdisp.winmgmts.insert(this, nr)
+            nr.to_u64()
+        }
+        3u64 => hresult_to_rax(wd_parse_display_name(mut state, a.r8, a.r9, a.arg(4u64)))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory (VT_WD_CF..+5) & wbemdisp.dll exports
+// ---------------------------------------------------------------------------
+
+priv fn wd_dispatch_cf(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_ICLASSFACTORY]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some((r, k)) = state.wbemdisp.factories.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.factories.insert(this, (r + 1u32, k))
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some((r, k)) = state.wbemdisp.factories.lookup(this) else { return 0u64 }
+            let nr = r + 1u32
+            state.wbemdisp.factories.insert(this, (nr, k))
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some((r, k)) = state.wbemdisp.factories.lookup(this) else { return 0u64 }
+            if r <= 1u32 { let _ = state.wbemdisp.factories.remove(this); priv_free(mut state, this); return 0u64 }
+            let nr = r - 1u32
+            state.wbemdisp.factories.insert(this, (nr, k))
+            nr.to_u64()
+        }
+        3u64 => { // CreateInstance(outer, riid, ppv)
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r9)
+            if a.rdx != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some((_, kind)) = state.wbemdisp.factories.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let obj = match kind {
+                .Locator => wd_create_locator(mut state)
+                .NamedValueSet => wd_create_nvs(mut state)
+                .WinMgmts => {
+                    let p = alloc_com_obj(mut state, VT_WD_WINMGMTS)
+                    if p != 0u64 { wd_inc_active(mut state); state.wbemdisp.winmgmts.insert(p, 1u32) }
+                    p
+                }
+            }
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let hr = com_call_qi(mut state, obj, a.r8, a.r9)
+            com_call_release(mut state, obj)
+            hresult_to_rax(hr)
+        }
+        4u64 => hresult_to_rax(S_OK)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wd_dll_get_class_object(mut state: DiagWmi3State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_POINTER }
+    let kind: WdFactoryKind = if clsid == CLSID_SWBEMLOCATOR {
+        .Locator
+    } else if clsid == CLSID_SWBEMNAMEDVALUESET {
+        .NamedValueSet
+    } else if clsid == CLSID_WINMGMTS {
+        .WinMgmts
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let cf = alloc_com_obj(mut state, VT_WD_CF)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.wbemdisp.factories.insert(cf, (1u32, kind))
+    let hr = com_call_qi(mut state, cf, riid_va, ppv_va)
+    com_call_release(mut state, cf)
+    hr
+}
+
+priv fn wd_dll_can_unload_now(state: DiagWmi3State) -> i32 {
+    if state.wbemdisp.active_objects == 0u64 { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_wbemdisp_com(mut state: DiagWmi3State, s: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if s < VT_WD_SEC { return wd_dispatch_cf(mut state, s - VT_WD_CF, a) }
+    if s < VT_WD_ENUMVAR { return wd_dispatch_sec(mut state, s - VT_WD_SEC, a) }
+    if s < VT_WD_PROP { return wd_dispatch_enum_var(mut state, s - VT_WD_ENUMVAR, a) }
+    if s < VT_WD_PSET { return wd_dispatch_prop(mut state, s - VT_WD_PROP, a) }
+    if s < VT_WD_OBJ { return wd_dispatch_pset(mut state, s - VT_WD_PSET, a) }
+    if s < VT_WD_OSET { return wd_dispatch_obj(mut state, s - VT_WD_OBJ, a) }
+    if s < VT_WD_SVC { return wd_dispatch_oset(mut state, s - VT_WD_OSET, a) }
+    if s < VT_WD_LOC { return wd_dispatch_svc(mut state, s - VT_WD_SVC, a) }
+    if s < VT_WD_NV { return wd_dispatch_loc(mut state, s - VT_WD_LOC, a) }
+    if s < VT_WD_NVS { return wd_dispatch_nv(mut state, s - VT_WD_NV, a) }
+    if s < VT_WD_WINMGMTS { return wd_dispatch_nvs(mut state, s - VT_WD_NVS, a) }
+    if s < VT_WD_PMK { return wd_dispatch_winmgmts(mut state, s - VT_WD_WINMGMTS, a) }
+    wd_dispatch_pmk(mut state, s - VT_WD_PMK, a)
+}

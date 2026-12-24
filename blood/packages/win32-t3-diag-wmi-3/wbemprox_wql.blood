@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wbemprox/wql.rs.
+// Ported from Wine 11.23 dlls/wbemprox/ (LGPL-2.1-or-later).
+// Copyright 2012 Hans Leidekker for CodeWeavers.
+
+/// WQL (WMI Query Language) lexer, recursive-descent parser (backed by a flat
+/// node arena), CIM value representation, and predicate evaluator.
+namespace win32_t3_diag_wmi_3
+
+priv const CIM_EMPTY: u32 = 0u32
+priv const CIM_SINT16: u32 = 2u32
+priv const CIM_SINT32: u32 = 3u32
+priv const CIM_REAL32: u32 = 4u32
+priv const CIM_REAL64: u32 = 5u32
+priv const CIM_STRING: u32 = 8u32
+priv const CIM_BOOLEAN: u32 = 11u32
+priv const CIM_SINT8: u32 = 16u32
+priv const CIM_UINT8: u32 = 17u32
+priv const CIM_UINT16: u32 = 18u32
+priv const CIM_UINT32: u32 = 19u32
+priv const CIM_SINT64: u32 = 20u32
+priv const CIM_UINT64: u32 = 21u32
+priv const CIM_DATETIME: u32 = 101u32
+priv const CIM_REFERENCE: u32 = 102u32
+priv const CIM_FLAG_ARRAY: u32 = 0x2000u32
+
+priv enum WmiVal {
+    Null
+    Bool(bool)
+    SInt8(i8)
+    UInt8(u8)
+    SInt16(i16)
+    UInt16(u16)
+    SInt32(i32)
+    UInt32(u32)
+    SInt64(i64)
+    UInt64(u64)
+    Real32(f32)
+    Real64(f64)
+    String(str)
+    DateTime(str)
+    Reference(str)
+    StringArray(Vec<str>)
+    UInt8Array(Vec<u8>)
+    UInt16Array(Vec<u16>)
+    UInt32Array(Vec<u32>)
+}
+
+priv struct WmiProperty {
+    name: str
+    cim_type: u32
+    value: WmiVal
+    is_key: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Like
+}
+
+priv enum WqlAtom {
+    Property(str)
+    Int(i64)
+    String(str)
+    Bool(bool)
+}
+
+priv enum WqlNode {
+    Or(u64, u64)
+    And(u64, u64)
+    Not(u64)
+    Cmp(WqlAtom, CmpOp, WqlAtom)
+    IsNull(WqlAtom)
+    IsNotNull(WqlAtom)
+}
+
+priv struct WqlExpr {
+    nodes: Vec<WqlNode>
+    root: u64
+}
+
+priv enum WqlQuery {
+    Select {
+        columns: Option<Vec<str>>
+        class_name: str
+        where_clause: Option<WqlExpr>
+    }
+    AssociatorsOf {
+        object_path: str
+        keywords: Map<str, Option<str>>
+    }
+}
+
+priv fn wmi_val_is_null(v: WmiVal) -> bool {
+    v is .Null
+}
+
+priv fn wmi_val_eq(a: WmiVal, b: WmiVal) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .SInt8(x) => if b is .SInt8(y) { x == y } else { false }
+        .UInt8(x) => if b is .UInt8(y) { x == y } else { false }
+        .SInt16(x) => if b is .SInt16(y) { x == y } else { false }
+        .UInt16(x) => if b is .UInt16(y) { x == y } else { false }
+        .SInt32(x) => if b is .SInt32(y) { x == y } else { false }
+        .UInt32(x) => if b is .UInt32(y) { x == y } else { false }
+        .SInt64(x) => if b is .SInt64(y) { x == y } else { false }
+        .UInt64(x) => if b is .UInt64(y) { x == y } else { false }
+        .Real32(x) => if b is .Real32(y) { x == y } else { false }
+        .Real64(x) => if b is .Real64(y) { x == y } else { false }
+        .String(x) => if b is .String(y) { x == y } else { false }
+        .DateTime(x) => if b is .DateTime(y) { x == y } else { false }
+        .Reference(x) => if b is .Reference(y) { x == y } else { false }
+        .StringArray(xs) => match b {
+            .StringArray(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0u64..xs.len() { if xs[i] != ys[i] { return false } }
+                true
+            }
+            _ => false
+        }
+        .UInt8Array(xs) => if b is .UInt8Array(ys) { bytes_eq(xs.view_of(), ys.view_of()) } else { false }
+        .UInt16Array(xs) => match b {
+            .UInt16Array(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0u64..xs.len() { if xs[i] != ys[i] { return false } }
+                true
+            }
+            _ => false
+        }
+        .UInt32Array(xs) => match b {
+            .UInt32Array(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0u64..xs.len() { if xs[i] != ys[i] { return false } }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn wmi_val_as_i64(v: WmiVal) -> Option<i64> {
+    match v {
+        .Bool(b) => .Some(if b { -1i64 } else { 0i64 })
+        .SInt8(x) => .Some(x.to_i64())
+        .UInt8(x) => .Some(x.to_i64())
+        .SInt16(x) => .Some(x.to_i64())
+        .UInt16(x) => .Some(x.to_i64())
+        .SInt32(x) => .Some(x.to_i64())
+        .UInt32(x) => .Some(x.to_i64())
+        .SInt64(x) => .Some(x)
+        .UInt64(x) => if x <= 0x7FFF_FFFF_FFFF_FFFFu64 { .Some(x.cast_signed()) } else { .None }
+        .String(s) => (try std.text.parse_i64(s.trim())).ok()
+        _ => .None
+    }
+}
+
+priv fn wmi_val_as_bool(v: WmiVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        .SInt8(x) => .Some(x != 0i8)
+        .UInt8(x) => .Some(x != 0u8)
+        .SInt16(x) => .Some(x != 0i16)
+        .UInt16(x) => .Some(x != 0u16)
+        .SInt32(x) => .Some(x != 0i32)
+        .UInt32(x) => .Some(x != 0u32)
+        .SInt64(x) => .Some(x != 0i64)
+        .UInt64(x) => .Some(x != 0u64)
+        .String(s) => {
+            if eq_ci(s, "true") || s == "1" || s == "-1" { .Some(true) }
+            else if eq_ci(s, "false") || s == "0" { .Some(false) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn wmi_val_as_cmp_string(v: WmiVal) -> Option<str> {
+    match v {
+        .Null => .None
+        .String(s) => .Some(s.clone())
+        .DateTime(s) => .Some(s.clone())
+        .Reference(s) => .Some(s.clone())
+        .Bool(b) => .Some(if b { "True" } else { "False" })
+        .SInt8(x) => .Some(i64_to_str(x.to_i64()))
+        .UInt8(x) => .Some(u64_to_str(x.to_u64()))
+        .SInt16(x) => .Some(i64_to_str(x.to_i64()))
+        .UInt16(x) => .Some(u64_to_str(x.to_u64()))
+        .SInt32(x) => .Some(i64_to_str(x.to_i64()))
+        .UInt32(x) => .Some(u64_to_str(x.to_u64()))
+        .SInt64(x) => .Some(i64_to_str(x))
+        .UInt64(x) => .Some(u64_to_str(x))
+        .Real32(x) => .Some(std.text.show(x))
+        .Real64(x) => .Some(std.text.show(x))
+        _ => .None
+    }
+}
+
+priv fn mof_escape(s: str) -> str {
+    let out: str = "\""
+    let esc = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    out.push(esc)
+    out.push("\"")
+    move out
+}
+
+priv fn wmi_val_to_mof(v: WmiVal) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .SInt8(x) => i64_to_str(x.to_i64())
+        .UInt8(x) => u64_to_str(x.to_u64())
+        .SInt16(x) => i64_to_str(x.to_i64())
+        .UInt16(x) => u64_to_str(x.to_u64())
+        .SInt32(x) => i64_to_str(x.to_i64())
+        .UInt32(x) => u64_to_str(x.to_u64())
+        .SInt64(x) => {
+            let s: str = "\""
+            std.text.push_i64(mut s, x)
+            s.push("\"")
+            move s
+        }
+        .UInt64(x) => {
+            let s: str = "\""
+            std.text.push_u64(mut s, x)
+            s.push("\"")
+            move s
+        }
+        .Real32(x) => std.text.show(x)
+        .Real64(x) => std.text.show(x)
+        .String(s) => mof_escape(s)
+        .DateTime(s) => mof_escape(s)
+        .Reference(s) => mof_escape(s)
+        .StringArray(items) => {
+            let out: str = "{"
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(mof_escape(items[i]))
+            }
+            out.push("}")
+            move out
+        }
+        .UInt8Array(items) => {
+            let out: str = "{"
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(", ") }
+                std.text.push_u64(mut out, items[i].to_u64())
+            }
+            out.push("}")
+            move out
+        }
+        .UInt16Array(items) => {
+            let out: str = "{"
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(", ") }
+                std.text.push_u64(mut out, items[i].to_u64())
+            }
+            out.push("}")
+            move out
+        }
+        .UInt32Array(items) => {
+            let out: str = "{"
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(", ") }
+                std.text.push_u64(mut out, items[i].to_u64())
+            }
+            out.push("}")
+            move out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv enum WqlTok {
+    Select
+    From
+    Where
+    And
+    Or
+    Not
+    Is
+    Null
+    True
+    False
+    Like
+    Associators
+    Of
+    Star
+    Comma
+    Dot
+    LParen
+    RParen
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Minus
+    Ident(str)
+    Int(i64)
+    Str(str)
+    Path(str)
+}
+
+priv fn wql_is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == 0x5Fu8 || b >= 0x80u8
+}
+
+priv fn wql_is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 0x5Fu8 || b == 0x2Du8 || b >= 0x80u8
+}
+
+priv fn wql_tokenize(input: str) -> Result<Vec<WqlTok>, str> {
+    let n = input.len()
+    let i: u64 = 0u64
+    let out: Vec<WqlTok> = []
+    while i < n {
+        let c = input.byte(i)
+        if std.text.is_ascii_space(c) { i += 1u64; continue }
+        if c == 0x2Au8 { out.push(.Star); i += 1u64 }
+        else if c == 0x2Cu8 { out.push(.Comma); i += 1u64 }
+        else if c == 0x2Eu8 { out.push(.Dot); i += 1u64 }
+        else if c == 0x28u8 { out.push(.LParen); i += 1u64 }
+        else if c == 0x29u8 { out.push(.RParen); i += 1u64 }
+        else if c == 0x3Du8 { out.push(.Eq); i += 1u64 }
+        else if c == 0x2Du8 { out.push(.Minus); i += 1u64 }
+        else if c == 0x3Cu8 {
+            if i + 1u64 < n && input.byte(i + 1u64) == 0x3Du8 { out.push(.Le); i += 2u64 }
+            else if i + 1u64 < n && input.byte(i + 1u64) == 0x3Eu8 { out.push(.Ne); i += 2u64 }
+            else { out.push(.Lt); i += 1u64 }
+        } else if c == 0x3Eu8 {
+            if i + 1u64 < n && input.byte(i + 1u64) == 0x3Du8 { out.push(.Ge); i += 2u64 }
+            else { out.push(.Gt); i += 1u64 }
+        } else if c == 0x21u8 {
+            if i + 1u64 < n && input.byte(i + 1u64) == 0x3Du8 { out.push(.Ne); i += 2u64 }
+            else { return .Err("unexpected !") }
+        } else if c == 0x7Bu8 {
+            i += 1u64
+            let start = i
+            while i < n && input.byte(i) != 0x7Du8 { i += 1u64 }
+            if i >= n { return .Err("unterminated path") }
+            out.push(.Path(input[start..i].clone()))
+            i += 1u64
+        } else if c == 0x27u8 || c == 0x22u8 {
+            let quote = c
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let ch = input.byte(i)
+                if ch == 0x5Cu8 && i + 1u64 < n {
+                    let nx = input.byte(i + 1u64)
+                    if nx == quote || nx == 0x5Cu8 {
+                        buf.push_byte(nx)
+                        i += 2u64
+                        continue
+                    }
+                }
+                if ch == quote { i += 1u64; closed = true; break }
+                buf.push_byte(ch)
+                i += 1u64
+            }
+            if !closed { return .Err("unterminated string") }
+            out.push(.Str(std.text.from_utf8_lossy(buf.view_of())))
+        } else if std.text.is_ascii_digit(c) {
+            let start = i
+            while i < n && std.text.is_ascii_digit(input.byte(i)) { i += 1u64 }
+            let s = input[start..i].clone()
+            let parsed_i: Option<i64> = try std.text.parse_i64(s)
+            let .Some(v) = parsed_i else { return .Err("invalid int") }
+            out.push(.Int(v))
+        } else if wql_is_ident_start(c) {
+            let start = i
+            while i < n && wql_is_ident_cont(input.byte(i)) { i += 1u64 }
+            let s = input[start..i].clone()
+            let up = to_ascii_upper(s)
+            let tok: WqlTok = if up == "SELECT" { .Select }
+                else if up == "FROM" { .From }
+                else if up == "WHERE" { .Where }
+                else if up == "AND" { .And }
+                else if up == "OR" { .Or }
+                else if up == "NOT" { .Not }
+                else if up == "IS" { .Is }
+                else if up == "NULL" { .Null }
+                else if up == "TRUE" { .True }
+                else if up == "FALSE" { .False }
+                else if up == "LIKE" { .Like }
+                else if up == "ASSOCIATORS" { .Associators }
+                else if up == "OF" { .Of }
+                else { .Ident(move s) }
+            out.push(move tok)
+        } else {
+            return .Err("unexpected char")
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent parser (arena-backed AST)
+// ---------------------------------------------------------------------------
+
+priv struct WqlParser {
+    tokens: Vec<WqlTok>
+    pos: u64
+    nodes: Vec<WqlNode>
+}
+
+priv fn wp_peek(p: WqlParser) -> Option<WqlTok> {
+    if p.pos < p.tokens.len() { .Some(p.tokens[p.pos].clone()) } else { .None }
+}
+
+priv fn wp_next(mut p: WqlParser) -> Option<WqlTok> {
+    if p.pos < p.tokens.len() {
+        let t = p.tokens[p.pos].clone()
+        p.pos += 1u64
+        .Some(move t)
+    } else {
+        .None
+    }
+}
+
+priv fn wp_expect(mut p: WqlParser, exp: WqlTok) -> Result<(), str> {
+    match wp_next(mut p) {
+        .Some(t) if t == exp => .Ok(())
+        _ => .Err("unexpected token")
+    }
+}
+
+priv fn wp_ident(mut p: WqlParser) -> Result<str, str> {
+    match wp_next(mut p) {
+        .Some(.Ident(s)) => .Ok(move s)
+        _ => .Err("expected ident")
+    }
+}
+
+priv fn wp_push_node(mut p: WqlParser, move node: WqlNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn wp_parse_atom(mut p: WqlParser) -> Result<WqlAtom, str> {
+    match wp_next(mut p) {
+        .Some(.Ident(first)) => {
+            if wp_peek(p) is .Some(.Dot) {
+                let _ = wp_next(mut p)
+                match wp_ident(mut p) {
+                    .Ok(nm) => .Ok(.Property(move nm))
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                .Ok(.Property(move first))
+            }
+        }
+        .Some(.Int(v)) => .Ok(.Int(v))
+        .Some(.Minus) => match wp_next(mut p) {
+            .Some(.Int(v)) => .Ok(.Int(wrap_neg_i64(v)))
+            _ => .Err("expected int after minus")
+        }
+        .Some(.Str(s)) => .Ok(.String(move s))
+        .Some(.True) => .Ok(.Bool(true))
+        .Some(.False) => .Ok(.Bool(false))
+        _ => .Err("expected operand")
+    }
+}
+
+priv fn wp_parse_pred(mut p: WqlParser) -> Result<u64, str> {
+    if wp_peek(p) is .Some(.Null) {
+        let _ = wp_next(mut p)
+        let op = wp_next(mut p)
+        let atom = match wp_parse_atom(mut p) {
+            .Ok(a) => move a
+            .Err(e) => return .Err(e)
+        }
+        return match op {
+            .Some(.Eq) => .Ok(wp_push_node(mut p, .IsNull(move atom)))
+            .Some(.Ne) => .Ok(wp_push_node(mut p, .IsNotNull(move atom)))
+            _ => .Err("expected = or != after NULL")
+        }
+    }
+    let left = match wp_parse_atom(mut p) {
+        .Ok(a) => move a
+        .Err(e) => return .Err(e)
+    }
+    match wp_next(mut p) {
+        .Some(.Is) => {
+            if wp_peek(p) is .Some(.Not) {
+                let _ = wp_next(mut p)
+                if wp_expect(mut p, .Null) is .Err(e) { return .Err(e) }
+                .Ok(wp_push_node(mut p, .IsNotNull(move left)))
+            } else {
+                if wp_expect(mut p, .Null) is .Err(e) { return .Err(e) }
+                .Ok(wp_push_node(mut p, .IsNull(move left)))
+            }
+        }
+        .Some(.Eq) => {
+            if wp_peek(p) is .Some(.Null) {
+                let _ = wp_next(mut p)
+                .Ok(wp_push_node(mut p, .IsNull(move left)))
+            } else {
+                let right = match wp_parse_atom(mut p) {
+                    .Ok(a) => move a
+                    .Err(e) => return .Err(e)
+                }
+                .Ok(wp_push_node(mut p, .Cmp(move left, .Eq, move right)))
+            }
+        }
+        .Some(.Ne) => {
+            if wp_peek(p) is .Some(.Null) {
+                let _ = wp_next(mut p)
+                .Ok(wp_push_node(mut p, .IsNotNull(move left)))
+            } else {
+                let right = match wp_parse_atom(mut p) {
+                    .Ok(a) => move a
+                    .Err(e) => return .Err(e)
+                }
+                .Ok(wp_push_node(mut p, .Cmp(move left, .Ne, move right)))
+            }
+        }
+        .Some(.Lt) => match wp_parse_atom(mut p) {
+            .Ok(r) => .Ok(wp_push_node(mut p, .Cmp(move left, .Lt, move r)))
+            .Err(e) => .Err(e)
+        }
+        .Some(.Le) => match wp_parse_atom(mut p) {
+            .Ok(r) => .Ok(wp_push_node(mut p, .Cmp(move left, .Le, move r)))
+            .Err(e) => .Err(e)
+        }
+        .Some(.Gt) => match wp_parse_atom(mut p) {
+            .Ok(r) => .Ok(wp_push_node(mut p, .Cmp(move left, .Gt, move r)))
+            .Err(e) => .Err(e)
+        }
+        .Some(.Ge) => match wp_parse_atom(mut p) {
+            .Ok(r) => .Ok(wp_push_node(mut p, .Cmp(move left, .Ge, move r)))
+            .Err(e) => .Err(e)
+        }
+        .Some(.Like) => match wp_parse_atom(mut p) {
+            .Ok(r) => .Ok(wp_push_node(mut p, .Cmp(move left, .Like, move r)))
+            .Err(e) => .Err(e)
+        }
+        _ => .Err("expected comparison op")
+    }
+}
+
+priv fn wp_parse_not(mut p: WqlParser) -> Result<u64, str> {
+    if wp_peek(p) is .Some(.Not) {
+        let _ = wp_next(mut p)
+        let inner = match wp_parse_not(mut p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(wp_push_node(mut p, .Not(inner)))
+    }
+    if wp_peek(p) is .Some(.LParen) {
+        let _ = wp_next(mut p)
+        let inner = match wp_parse_or(mut p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if wp_expect(mut p, .RParen) is .Err(e) { return .Err(e) }
+        return .Ok(inner)
+    }
+    wp_parse_pred(mut p)
+}
+
+priv fn wp_parse_and(mut p: WqlParser) -> Result<u64, str> {
+    let left = match wp_parse_not(mut p) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    while wp_peek(p) is .Some(.And) {
+        let _ = wp_next(mut p)
+        let right = match wp_parse_not(mut p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        left = wp_push_node(mut p, .And(left, right))
+    }
+    .Ok(left)
+}
+
+priv fn wp_parse_or(mut p: WqlParser) -> Result<u64, str> {
+    let left = match wp_parse_and(mut p) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    while wp_peek(p) is .Some(.Or) {
+        let _ = wp_next(mut p)
+        let right = match wp_parse_and(mut p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        left = wp_push_node(mut p, .Or(left, right))
+    }
+    .Ok(left)
+}
+
+priv fn wql_parse(query: str) -> Result<WqlQuery, str> {
+    let tokens = match wql_tokenize(query) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if tokens.len() == 0u64 { return .Err("empty query") }
+    let p = WqlParser { tokens, pos: 0u64, nodes: [] }
+    let q = match wp_peek(p) {
+        .Some(.Select) => {
+            let _ = wp_next(mut p)
+            let cols: Option<Vec<str>> = if wp_peek(p) is .Some(.From) {
+                .None
+            } else if wp_peek(p) is .Some(.Star) {
+                let _ = wp_next(mut p)
+                .None
+            } else {
+                let list: Vec<str> = []
+                loop {
+                    let first = match wp_ident(mut p) {
+                        .Ok(s) => move s
+                        .Err(e) => return .Err(e)
+                    }
+                    let nm = if wp_peek(p) is .Some(.Dot) {
+                        let _ = wp_next(mut p)
+                        match wp_ident(mut p) {
+                            .Ok(s) => move s
+                            .Err(e) => return .Err(e)
+                        }
+                    } else {
+                        move first
+                    }
+                    list.push(move nm)
+                    if wp_peek(p) is .Some(.Comma) { let _ = wp_next(mut p) } else { break }
+                }
+                .Some(move list)
+            }
+            if wp_expect(mut p, .From) is .Err(e) { return .Err(e) }
+            let class_name = match wp_ident(mut p) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let wc: Option<WqlExpr> = if wp_peek(p) is .Some(.Where) {
+                let _ = wp_next(mut p)
+                let root = match wp_parse_or(mut p) {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                .Some(WqlExpr { nodes: p.nodes.clone(), root })
+            } else {
+                .None
+            }
+            WqlQuery.Select { columns: move cols, class_name, where_clause: move wc }
+        }
+        .Some(.Associators) => {
+            let _ = wp_next(mut p)
+            if wp_expect(mut p, .Of) is .Err(e) { return .Err(e) }
+            let object_path = match wp_next(mut p) {
+                .Some(.Path(s)) => s.trim()
+                _ => return .Err("expected {path}")
+            }
+            let kws: Map<str, Option<str>> = Map.new()
+            if wp_peek(p) is .Some(.Where) {
+                let _ = wp_next(mut p)
+                while wp_peek(p).is_some() {
+                    let key_raw = match wp_ident(mut p) {
+                        .Ok(s) => move s
+                        .Err(e) => return .Err(e)
+                    }
+                    let key = to_ascii_lower(key_raw)
+                    let val: Option<str> = if wp_peek(p) is .Some(.Eq) {
+                        let _ = wp_next(mut p)
+                        match wp_next(mut p) {
+                            .Some(.Ident(s)) => .Some(move s)
+                            .Some(.Str(s)) => .Some(move s)
+                            _ => return .Err("expected keyword value")
+                        }
+                    } else {
+                        .None
+                    }
+                    kws.insert(move key, move val)
+                }
+            }
+            WqlQuery.AssociatorsOf { object_path, keywords: move kws }
+        }
+        _ => return .Err("expected SELECT or ASSOCIATORS")
+    }
+    if p.pos != p.tokens.len() { return .Err("trailing tokens") }
+    .Ok(move q)
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator & LIKE matcher
+// ---------------------------------------------------------------------------
+
+priv fn wql_like(text: str, pattern: str) -> bool {
+    let t = to_ascii_upper(text)
+    let p = to_ascii_upper(pattern)
+    let ti: u64 = 0u64
+    let pi: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    while ti < t.len() {
+        if pi < p.len() && p.byte(pi) == 0x25u8 {
+            while pi < p.len() && p.byte(pi) == 0x25u8 { pi += 1u64 }
+            star_pi = .Some(pi)
+            star_ti = ti
+        } else if pi < p.len() && (p.byte(pi) == 0x5Fu8 || p.byte(pi) == t.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if star_pi is .Some(sp) {
+            star_ti += 1u64
+            ti = star_ti
+            pi = sp
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == 0x25u8 { pi += 1u64 }
+    pi == p.len()
+}
+
+priv fn wql_eval_atom(atom: WqlAtom, props: [WmiProperty]) -> WmiVal {
+    match atom {
+        .Property(name) => {
+            for i in 0u64..props.len() {
+                if eq_ci(props[i].name, name) { return props[i].value.clone() }
+            }
+            .Null
+        }
+        .Int(v) => .SInt64(v)
+        .String(s) => .String(s.clone())
+        .Bool(b) => .Bool(b)
+    }
+}
+
+priv fn wql_is_str_val(v: WmiVal) -> bool {
+    v is .String(_) || v is .DateTime(_) || v is .Reference(_)
+}
+
+priv fn wql_cmp_ord(ord: i32, op: CmpOp) -> bool {
+    match op {
+        .Eq => ord == 0i32
+        .Ne => ord != 0i32
+        .Lt => ord < 0i32
+        .Le => ord <= 0i32
+        .Gt => ord > 0i32
+        .Ge => ord >= 0i32
+        .Like => false
+    }
+}
+
+priv fn wql_eval_node(nodes: [WqlNode], idx: u64, props: [WmiProperty]) -> bool {
+    match nodes[idx] {
+        .Or(l, r) => wql_eval_node(nodes, l, props) || wql_eval_node(nodes, r, props)
+        .And(l, r) => wql_eval_node(nodes, l, props) && wql_eval_node(nodes, r, props)
+        .Not(inner) => !wql_eval_node(nodes, inner, props)
+        .IsNull(a) => wmi_val_is_null(wql_eval_atom(a, props))
+        .IsNotNull(a) => !wmi_val_is_null(wql_eval_atom(a, props))
+        .Cmp(la, op, ra) => {
+            let lv = wql_eval_atom(la, props)
+            let rv = wql_eval_atom(ra, props)
+            if wmi_val_is_null(lv) || wmi_val_is_null(rv) { return false }
+            if op == .Like {
+                if wmi_val_as_cmp_string(lv) is .Some(ls) {
+                    if wmi_val_as_cmp_string(rv) is .Some(rs) {
+                        return wql_like(ls, rs)
+                    }
+                }
+                return false
+            }
+            if (lv is .Bool(_)) || (rv is .Bool(_)) {
+                if wmi_val_as_bool(lv) is .Some(lb) {
+                    if wmi_val_as_bool(rv) is .Some(rb) {
+                        let ord = if lb == rb { 0i32 } else if !lb && rb { -1i32 } else { 1i32 }
+                        return wql_cmp_ord(ord, op)
+                    }
+                }
+            }
+            if !wql_is_str_val(lv) && !wql_is_str_val(rv) {
+                if wmi_val_as_i64(lv) is .Some(li) {
+                    if wmi_val_as_i64(rv) is .Some(ri) {
+                        let ord = if li < ri { -1i32 } else if li > ri { 1i32 } else { 0i32 }
+                        return wql_cmp_ord(ord, op)
+                    }
+                }
+            }
+            if wmi_val_as_cmp_string(lv) is .Some(ls) {
+                if wmi_val_as_cmp_string(rv) is .Some(rs) {
+                    return wql_cmp_ord(str_cmp_bytes(to_ascii_lower(ls), to_ascii_lower(rs)), op)
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn wql_eval(expr: WqlExpr, props: [WmiProperty]) -> bool {
+    wql_eval_node(expr.nodes.view_of(), expr.root, props)
+}

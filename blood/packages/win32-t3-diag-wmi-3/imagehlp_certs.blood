@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imagehlp.rs and
+// crates/win32-rt/src/misc/imagehlp/integrity.rs.
+// Adapted from Wine 12.0-rc2 dlls/imagehlp/{integrity.c,imagehlp_main.c,tests/image.c}.
+// Copyright 1998 Patrik Stridvall, 2003 Mike McCormack, 2009 Owen Rudge
+// for CodeWeavers, 2008, 2010 Juan Lang, 2010 Andrey Turkin.
+
+/// PE attribute certificate enumeration/editing, selective digest callback
+/// streaming, and `TouchFileTimes` for `imagehlp.dll`.
+namespace win32_t3_diag_wmi_3
+
+priv const CERT_SECTION_TYPE_ANY: u16 = 0x00FFu16
+priv const IH_MAX_CERTS: u64 = 128u64
+priv const IH_DIGEST_DEBUG: u32 = 1u32
+priv const IH_DIGEST_RESOURCES: u32 = 2u32
+priv const IH_DIGEST_ALL_IMPORTS: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+priv struct PeCertEntry {
+    file_offset: u64
+    dw_length: u32
+    w_revision: u16
+    w_cert_type: u16
+}
+
+priv fn ih_pread_exact(handle: u64, off: u64, len: u64) -> Option<Vec<u8>> needs { DiagWmi3Host } {
+    let .Ok(b) = DiagWmi3Host.file_pread(handle, off, len) else { return .None }
+    if b.len() == len { .Some(move b) } else { .None }
+}
+
+priv fn ih_parse_pe_certs(handle: u64) -> Result<Vec<PeCertEntry>, u32> needs { DiagWmi3Host } {
+    let .Some(info) = DiagWmi3Host.file_info(handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    let file_len = info.size
+    if file_len < 0x40u64 { return .Ok([]) }
+    let .Some(dos) = ih_pread_exact(handle, 0u64, 0x40u64) else { return .Ok([]) }
+    if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return .Ok([]) }
+    let pe_off = std.bytes.load_u32_le(dos.view_of(), 0x3Cu64).to_u64()
+    if pe_off + 144u64 > file_len { return .Ok([]) }
+    let hdr_len = min_u64(184u64, file_len - pe_off)
+    let .Some(hdr) = ih_pread_exact(handle, pe_off, hdr_len) else { return .Ok([]) }
+    let pe_sig: [u8; 4] = [0x50u8, 0x45u8, 0u8, 0u8]
+    if !bytes_eq_lit(hdr.view_of(), 0u64, pe_sig) { return .Ok([]) }
+    let magic = std.bytes.load_u16_le(hdr.view_of(), 24u64)
+    let (num_rva_off, dd_off) = if magic == 0x010Bu16 {
+        (116u64, 120u64)
+    } else if magic == 0x020Bu16 {
+        (132u64, 136u64)
+    } else {
+        return .Ok([])
+    }
+    if dd_off + 40u64 > hdr_len { return .Ok([]) }
+    let num_rva = std.bytes.load_u32_le(hdr.view_of(), num_rva_off)
+    if num_rva <= 4u32 { return .Ok([]) }
+    let sec_dir_off = dd_off + 32u64
+    let sec_off = std.bytes.load_u32_le(hdr.view_of(), sec_dir_off).to_u64()
+    let sec_sz = std.bytes.load_u32_le(hdr.view_of(), sec_dir_off + 4u64).to_u64()
+    if sec_off == 0u64 || sec_sz < 8u64 || sec_off + sec_sz > file_len { return .Ok([]) }
+    let sec_end = sec_off + sec_sz
+    let cur = sec_off
+    let out: Vec<PeCertEntry> = []
+    while cur + 8u64 <= sec_end && out.len() < IH_MAX_CERTS {
+        let .Some(chdr) = ih_pread_exact(handle, cur, 8u64) else { break }
+        let dw_length = std.bytes.load_u32_le(chdr.view_of(), 0u64)
+        let w_revision = std.bytes.load_u16_le(chdr.view_of(), 4u64)
+        let w_cert_type = std.bytes.load_u16_le(chdr.view_of(), 6u64)
+        if dw_length < 8u32 || cur + dw_length.to_u64() > sec_end { break }
+        out.push(PeCertEntry { file_offset: cur, dw_length, w_revision, w_cert_type })
+        let aligned = align_up_8(dw_length.to_u64())
+        let .Some(next) = checked_add64(cur, aligned) else { break }
+        if next <= cur { break }
+        cur = next
+    }
+    .Ok(move out)
+}
+
+priv fn ih_image_enumerate_certificates(
+    file_handle: u64,
+    type_filter: u16,
+    cert_count_va: u64,
+    indices_va: u64,
+    index_count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if cert_count_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let certs = match ih_parse_pe_certs(file_handle) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let matching: Vec<u32> = []
+    for i in 0u64..certs.len() {
+        let c = certs[i]
+        if type_filter == CERT_SECTION_TYPE_ANY || c.w_cert_type == type_filter {
+            matching.push(i.to_u32())
+        }
+    }
+    let _ = guest_wr_u32(cert_count_va, matching.len().to_u32())
+    if indices_va != 0u64 {
+        if index_count.to_u64() < matching.len() {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            return WIN32_FALSE
+        }
+        for i in 0u64..matching.len() {
+            let _ = guest_wr_u32(indices_va + i * 4u64, matching[i])
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn ih_image_get_certificate_header(file_handle: u64, cert_index: u32, header_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if header_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let certs = match ih_parse_pe_certs(file_handle) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let idx = cert_index.to_u64()
+    if idx >= certs.len() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let ent = certs[idx]
+    let _ = guest_wr_u32(header_va, ent.dw_length)
+    let _ = guest_wr_u16(header_va + 4u64, ent.w_revision)
+    let _ = guest_wr_u16(header_va + 6u64, ent.w_cert_type)
+    WIN32_TRUE
+}
+
+priv fn ih_image_get_certificate_data(
+    file_handle: u64,
+    cert_index: u32,
+    cert_va: u64,
+    req_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if req_len_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let certs = match ih_parse_pe_certs(file_handle) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+    }
+    let idx = cert_index.to_u64()
+    if idx >= certs.len() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let ent = certs[idx]
+    let avail = guest_rd_u32(req_len_va) ?? 0u32
+    let _ = guest_wr_u32(req_len_va, ent.dw_length)
+    if cert_va == 0u64 || avail < ent.dw_length {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let .Some(buf) = ih_pread_exact(file_handle, ent.file_offset, ent.dw_length.to_u64()) else {
+        set_last_error(ERROR_READ_FAULT)
+        return WIN32_FALSE
+    }
+    if !guest_write_bytes(cert_va, buf.view_of()) {
+        set_last_error(ERROR_READ_FAULT)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// TouchFileTimes & exact Gregorian SYSTEMTIME -> FILETIME validation
+// ---------------------------------------------------------------------------
+
+priv fn is_leap_year(y: u32) -> bool {
+    (y % 4u32 == 0u32 && y % 100u32 != 0u32) || (y % 400u32 == 0u32)
+}
+
+priv fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        1u32 => 31u32
+        2u32 => if is_leap_year(y) { 29u32 } else { 28u32 }
+        3u32 => 31u32
+        4u32 => 30u32
+        5u32 => 31u32
+        6u32 => 30u32
+        7u32 => 31u32
+        8u32 => 31u32
+        9u32 => 30u32
+        10u32 => 31u32
+        11u32 => 30u32
+        12u32 => 31u32
+        _ => 0u32
+    }
+}
+
+priv fn system_time_to_filetime(st: [u16; 8]) -> Option<u64> {
+    let year = st[0u64].to_u32()
+    let month = st[1u64].to_u32()
+    let day = st[3u64].to_u32()
+    let hour = st[4u64].to_u32()
+    let minute = st[5u64].to_u32()
+    let second = st[6u64].to_u32()
+    let ms = st[7u64].to_u32()
+    if year < 1601u32 || year > 30827u32 || month < 1u32 || month > 12u32 { return .None }
+    let dim = days_in_month(year, month)
+    if day < 1u32 || day > dim || hour > 23u32 || minute > 59u32 || second > 59u32 || ms > 999u32 {
+        return .None
+    }
+    let y = year.to_i64() - (if month <= 2u32 { 1i64 } else { 0i64 })
+    let era = y / 400i64
+    let yoe = y - era * 400i64
+    let mp = month.to_i64() + (if month > 2u32 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days_since_0 = era * 146097i64 + doe
+    // 1601-01-01 is era=4, yoe=0, mp=10, doy=306 -> 4*146097 + 306 = 584694
+    let days = (days_since_0 - 584694i64).cast_unsigned()
+    let secs = days * 86400u64 + hour.to_u64() * 3600u64 + minute.to_u64() * 60u64 + second.to_u64()
+    .Some((secs * 1000u64 + ms.to_u64()) * 10000u64)
+}
+
+priv fn ih_touch_file_times(handle: u64, when_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let st: [u16; 8] = if when_va == 0u64 {
+        let .Some(now) = DiagWmi3Host.get_system_time() else {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+        now
+    } else {
+        if ih_buffer(when_va, 16u64, false) is .Err(e) {
+            set_last_error(e)
+            return WIN32_FALSE
+        }
+        let .Some(raw) = safe_read_checked(when_va, 16u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        [
+            std.bytes.load_u16_le(raw.view_of(), 0u64),
+            std.bytes.load_u16_le(raw.view_of(), 2u64),
+            std.bytes.load_u16_le(raw.view_of(), 4u64),
+            std.bytes.load_u16_le(raw.view_of(), 6u64),
+            std.bytes.load_u16_le(raw.view_of(), 8u64),
+            std.bytes.load_u16_le(raw.view_of(), 10u64),
+            std.bytes.load_u16_le(raw.view_of(), 12u64),
+            std.bytes.load_u16_le(raw.view_of(), 14u64),
+        ]
+    }
+    let .Some(ft) = system_time_to_filetime(st) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    ih_finish(DiagWmi3Host.file_set_write_time(handle, ft))
+}
+
+// ---------------------------------------------------------------------------
+// ImageAddCertificate & ImageRemoveCertificate
+// ---------------------------------------------------------------------------
+
+priv fn ih_cert_ranges(data: [u8], l: IhLayout) -> Result<Vec<IhRange>, u32> {
+    let .Ok((at32, sz32)) = ih_layout_dir(l, data, IH_DIR_SECURITY) else { return .Err(IH_BAD_IMAGE) }
+    let start = at32.to_u64()
+    let size = sz32.to_u64()
+    if start == 0u64 && size == 0u64 { return .Ok([]) }
+    if start < l.raw_end || size < 8u64 || (start % 8u64) != 0u64 || (size % 8u64) != 0u64 || start + size > data.len() {
+        return .Err(IH_BAD_IMAGE)
+    }
+    if start + size != data.len() { return .Err(ERROR_NOT_SUPPORTED) }
+    let entries: Vec<IhRange> = []
+    let off = start
+    while off < data.len() {
+        if entries.len() >= IH_MAX_CERTS { return .Err(ERROR_NOT_SUPPORTED) }
+        let .Ok(len32) = ih_dword(data, off) else { return .Err(IH_BAD_IMAGE) }
+        let length = len32.to_u64()
+        let end = off + align_up_8(length)
+        if length < 8u64 || end > data.len() { return .Err(IH_BAD_IMAGE) }
+        entries.push(IhRange { start: off, end })
+        off = end
+    }
+    .Ok(move entries)
+}
+
+priv fn ih_edit_cert_table(handle: u64, add_cert: Option<Vec<u8>>, remove_idx: u64) -> Result<u32, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let snap = match ih_snapshot_read(handle, true) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let layout = match ih_layout_parse(snap.bytes.view_of()) {
+        .Ok(l) => move l
+        .Err(e) => return .Err(e)
+    }
+    let field = match ih_layout_field(layout, IH_DIR_SECURITY) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let entries = match ih_cert_ranges(snap.bytes.view_of(), layout) {
+        .Ok(en) => move en
+        .Err(e) => return .Err(e)
+    }
+    let data = snap.bytes.clone()
+    let start = if entries.len() > 0u64 { entries[0u64].start } else { align_up_8(data.len()) }
+    let out_idx = match add_cert.clone() {
+        .Some(cert) => {
+            if entries.len() >= IH_MAX_CERTS { return .Err(ERROR_NOT_SUPPORTED) }
+            let at = align_up_8(data.len())
+            let end = at + align_up_8(cert.len())
+            if end > IH_MAX_BYTES { return .Err(IH_TOO_LARGE) }
+            vec_resize_zero(mut data, end)
+            vec_copy_from_slice(mut data, at, cert.view_of())
+            entries.len()
+        }
+        .None => {
+            if remove_idx >= entries.len() { return .Err(ERROR_INVALID_PARAMETER) }
+            let ent = entries[remove_idx]
+            let compact: Vec<u8> = Vec.with_capacity(data.len() - (ent.end - ent.start))
+            vec_extend_range(mut compact, data.view_of(), 0u64, ent.start)
+            vec_extend_range(mut compact, data.view_of(), ent.end, data.len())
+            data = move compact
+            remove_idx
+        }
+    }
+    let len = data.len() - start
+    let _ = ih_set_dword(mut data, field, if len == 0u64 { 0u32 } else { start.to_u32() })
+    let _ = ih_set_dword(mut data, field + 4u64, len.to_u32())
+    if ih_update_checksum(mut data, layout.nt) is .Err(e) { return .Err(e) }
+    if ih_snapshot_commit(snap, data.view_of()) is .Err(e) { return .Err(e) }
+    .Ok(out_idx.to_u32())
+}
+
+priv fn ih_image_add_certificate(handle: u64, cert_va: u64, index_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if index_va != 0u64 {
+        if ih_buffer(index_va, 4u64, true) is .Err(e) { return ih_finish(.Err(e)) }
+    }
+    if ih_buffer(cert_va, 8u64, false) is .Err(e) { return ih_finish(.Err(e)) }
+    let .Some(len32) = guest_rd_u32(cert_va) else { return ih_finish(.Err(ERROR_INVALID_PARAMETER)) }
+    let length = len32.to_u64()
+    if length < 8u64 { return ih_finish(.Err(ERROR_INVALID_PARAMETER)) }
+    if length > IH_MAX_BYTES { return ih_finish(.Err(IH_TOO_LARGE)) }
+    if ih_buffer(cert_va, length, false) is .Err(e) { return ih_finish(.Err(e)) }
+    let .Some(copy) = safe_read_checked(cert_va, length) else {
+        return ih_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let .Ok(check_len) = ih_dword(copy.view_of(), 0u64) else {
+        return ih_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    if check_len.to_u64() != length { return ih_finish(.Err(ERROR_INVALID_PARAMETER)) }
+    match ih_edit_cert_table(handle, .Some(move copy), 0u64) {
+        .Ok(idx) => {
+            if index_va != 0u64 { let _ = guest_wr_u32(index_va, idx) }
+            WIN32_TRUE
+        }
+        .Err(e) => ih_finish(.Err(e))
+    }
+}
+
+priv fn ih_image_remove_certificate(handle: u64, index: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    match ih_edit_cert_table(handle, .None, index.to_u64()) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => ih_finish(.Err(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ImageGetDigestStream
+// ---------------------------------------------------------------------------
+
+priv fn ih_sorted_overlaps(skip: [IhRange], r: IhRange) -> bool {
+    for i in 0u64..skip.len() {
+        if skip[i].end <= r.start { continue }
+        return skip[i].start < r.end
+    }
+    false
+}
+
+priv fn ih_bound_fields(l: IhLayout, data: [u8]) -> Result<Vec<IhRange>, u32> {
+    let imports = match ih_layout_imports(l, data) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let skip: Vec<IhRange> = []
+    for i in 0u64..imports.len() {
+        let imp = imports[i]
+        skip.push(IhRange { start: imp.descriptor + 4u64, end: imp.descriptor + 12u64 })
+        if imp.iat != imp.lookup { skip.push(imp.iat) }
+    }
+    ih_sort_ranges(mut skip)
+    if ih_ranges_overlap(skip.view_of()) { return .Err(IH_BAD_IMAGE) }
+    for i in 0u64..imports.len() {
+        let imp = imports[i]
+        if ih_sorted_overlaps(skip.view_of(), imp.lookup)
+            || ih_sorted_overlaps(skip.view_of(), IhRange { start: imp.descriptor, end: imp.descriptor + 4u64 })
+            || ih_sorted_overlaps(skip.view_of(), IhRange { start: imp.descriptor + 12u64, end: imp.descriptor + 20u64 }) {
+            return .Err(IH_BAD_IMAGE)
+        }
+    }
+    .Ok(move skip)
+}
+
+priv fn ih_static_data(sec: IhRange, skip: [IhRange], mut result: Vec<IhRange>) -> Result<u64, u32> {
+    let consumed: u64 = 0u64
+    let cursor = sec.start
+    for i in 0u64..skip.len() {
+        let om = skip[i]
+        if om.end <= sec.start { continue }
+        if om.start >= sec.end { break }
+        if om.start < cursor || om.end > sec.end { return .Err(IH_BAD_IMAGE) }
+        if cursor < om.start { result.push(IhRange { start: cursor, end: om.start }) }
+        cursor = om.end
+        consumed += 1u64
+    }
+    if cursor < sec.end { result.push(IhRange { start: cursor, end: sec.end }) }
+    .Ok(consumed)
+}
+
+priv fn ih_sec_name_eq(a: [u8; 8], b: [u8; 8]) -> bool {
+    for i in 0u64..8u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ih_digest_plan(mut data: Vec<u8>, level: u32) -> Result<Vec<IhRange>, u32> {
+    let l = match ih_layout_parse(data.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let _ = ih_set_dword(mut data, l.nt + 32u64, 0u32)
+    let _ = ih_set_dword(mut data, l.nt + 80u64, 0u32)
+    let _ = ih_set_dword(mut data, l.nt + 88u64, 0u32)
+    let raw_res: Vec<IhRange> = [
+        IhRange { start: 0u64, end: l.nt },
+        IhRange { start: l.nt, end: l.table_start },
+        IhRange { start: l.table_start, end: l.table_end },
+    ]
+    for i in 0u64..l.sections.len() {
+        let s = l.sections[i]
+        if (s.flags & IH_SCN_CNT_CODE) != 0u32 { raw_res.push(s.raw) }
+    }
+    let skip: Vec<IhRange> = if (level & IH_DIGEST_ALL_IMPORTS) == 0u32 {
+        match ih_bound_fields(l, data.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        []
+    }
+    let names: [[u8; 8]; 5] = [
+        [0x2Eu8, 0x64u8, 0x61u8, 0x74u8, 0x61u8, 0u8, 0u8, 0u8], // .data
+        [0x2Eu8, 0x72u8, 0x64u8, 0x61u8, 0x74u8, 0x61u8, 0u8, 0u8], // .rdata
+        [0x2Eu8, 0x69u8, 0x64u8, 0x61u8, 0x74u8, 0x61u8, 0u8, 0u8], // .idata
+        [0x2Eu8, 0x72u8, 0x73u8, 0x72u8, 0x63u8, 0u8, 0u8, 0u8], // .rsrc
+        [0x2Eu8, 0x64u8, 0x65u8, 0x62u8, 0x75u8, 0x67u8, 0u8, 0u8], // .debug
+    ]
+    let reqs: [u32; 5] = [0u32, 0u32, 0u32, IH_DIGEST_RESOURCES, IH_DIGEST_DEBUG]
+    let consumed: u64 = 0u64
+    for ni in 0u64..5u64 {
+        let req = reqs[ni]
+        if req != 0u32 && (level & req) == 0u32 { continue }
+        for si in 0u64..l.sections.len() {
+            let s = l.sections[si]
+            if (s.flags & IH_SCN_CNT_CODE) == 0u32 && ih_sec_name_eq(s.name, names[ni]) {
+                if req == 0u32 {
+                    let c = match ih_static_data(s.raw, skip.view_of(), mut raw_res) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    consumed += c
+                } else {
+                    raw_res.push(s.raw)
+                }
+            }
+        }
+    }
+    if consumed != skip.len() { return .Err(ERROR_NOT_SUPPORTED) }
+    let out: Vec<IhRange> = []
+    for i in 0u64..raw_res.len() {
+        if raw_res[i].end > raw_res[i].start { out.push(raw_res[i]) }
+    }
+    .Ok(move out)
+}
+
+priv fn ih_image_get_digest_stream(
+    mut _state: DiagWmi3State,
+    handle: u64,
+    level: u32,
+    callback: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if handle == 0u64 || !ih_callback_ok(callback)
+        || (level & (0xFFFF_FFFFu32 ^ (IH_DIGEST_DEBUG | IH_DIGEST_RESOURCES | IH_DIGEST_ALL_IMPORTS))) != 0u32 {
+        return ih_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let snap = match ih_snapshot_read(handle, false) {
+        .Ok(s) => move s
+        .Err(e) => return ih_finish(.Err(e))
+    }
+    let data = snap.bytes
+    let ranges = match ih_digest_plan(mut data, level) {
+        .Ok(r) => move r
+        .Err(e) => return ih_finish(.Err(if e == IH_BAD_IMAGE { ERROR_INVALID_PARAMETER } else { e }))
+    }
+    if ranges.len() == 0u64 { return WIN32_TRUE }
+    let map_len = align_up_4096(data.len())
+    let .Ok(buf_va) = (try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false)) else {
+        return ih_finish(.Err(ERROR_NOT_ENOUGH_MEMORY))
+    }
+    if !guest_write_bytes(buf_va, data.view_of()) {
+        if (try port_guest_mem.vm_free(buf_va, map_len)) is .Err(_) {}
+        return ih_finish(.Err(ERROR_NOT_ENOUGH_MEMORY))
+    }
+    for i in 0u64..ranges.len() {
+        let span = ranges[i]
+        if !ih_callback_ok(callback) {
+            if (try port_guest_mem.vm_free(buf_va, map_len)) is .Err(_) {}
+            return ih_finish(.Err(ERROR_INVALID_PARAMETER))
+        }
+        let args: [u64; 3] = [context, buf_va + span.start, span.end - span.start]
+        let rc = DiagWmi3Host.call_guest(callback, args) ?? 0u64
+        if low_u32(rc) == 0u32 {
+            let le = get_last_error()
+            if (try port_guest_mem.vm_free(buf_va, map_len)) is .Err(_) {}
+            return ih_finish(.Err(le))
+        }
+    }
+    if (try port_guest_mem.vm_free(buf_va, map_len)) is .Err(_) {}
+    WIN32_TRUE
+}

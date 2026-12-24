@@ -1,0 +1,1230 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wbemprox.rs.
+// Ported from Wine 11.23 dlls/wbemprox/ (LGPL-2.1-or-later).
+// Copyright 2009 Austin English; Copyright 2009-2013 Hans Leidekker for
+// CodeWeavers; Copyright 2014 Vincent Povirk for CodeWeavers;
+// Copyright 2020 Dmitry Timoshkov.
+
+/// `wbemprox.dll` COM interfaces (`IEnumWbemClassObject`, `IWbemContext`,
+/// `IWbemServices`, `IWbemLocator`, `IClassFactory`), object path parsers,
+/// strict `ROOT\WMI` `GetObject`, and the 4 `wbemprox.dll` exports.
+namespace win32_t3_diag_wmi_3
+
+// ---------------------------------------------------------------------------
+// IEnumWbemClassObject (slots VT_WP_ENUM..+8)
+// ---------------------------------------------------------------------------
+
+priv fn wpx_create_enum(
+    mut state: DiagWmi3State,
+    move rows: Vec<WmiRow>,
+    move selected_cols: Option<Vec<str>>,
+    genus: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_com_obj(mut state, VT_WP_ENUM)
+    if p != 0u64 {
+        wpx_inc_active(mut state)
+        state.wbemprox.enums.insert(p, WpxEnum { refs: 1u32, rows, selected_cols, genus, pos: 0u64 })
+    }
+    p
+}
+
+priv fn wpx_enum_next_async(mut state: DiagWmi3State, this: u64, count: u32, sink: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if this == 0u64 || sink == 0u64 { return WBEM_E_INVALID_PARAMETER }
+    let .Some(en) = state.wbemprox.enums.remove(this) else { return WBEM_E_INVALID_PARAMETER }
+    let avail = sat_sub64(en.rows.len(), en.pos)
+    let take = min_u64(count.to_u64(), avail)
+    let slice: Vec<WmiRow> = []
+    for i in 0u64..take { slice.push(en.rows[en.pos + i].clone()) }
+    en.pos += take
+    let cols = en.selected_cols.clone()
+    let genus = en.genus
+    state.wbemprox.enums.insert(this, move en)
+    if slice.len() > 0u64 {
+        let arr = priv_alloc(mut state, slice.len() * 8u64)
+        let objs: Vec<u64> = []
+        for i in 0u64..slice.len() {
+            let o = wpx_create_class_obj_row(mut state, slice[i].clone(), cols.clone(), genus)
+            objs.push(o)
+            let _ = guest_wr_u64(arr + i * 8u64, o)
+        }
+        let iargs: [u64; 2] = [objs.len(), arr]
+        let _ = com_call_raw(mut state, sink, 3u64, iargs)
+        for i in 0u64..objs.len() { com_call_release(mut state, objs[i]) }
+        priv_free(mut state, arr)
+    }
+    let sargs: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let _ = com_call_raw(mut state, sink, 4u64, sargs)
+    WBEM_S_NO_ERROR
+}
+
+priv fn wpx_dispatch_enum(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_ICLIENTSECURITY {
+                let _ = guest_wr_u64(a.r8, wpx_create_client_security(mut state))
+                return hresult_to_rax(S_OK)
+            }
+            let sup: [port_bytes.Guid; 1] = [IID_IENUMWBEMCLASSOBJECT]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(en) = state.wbemprox.enums.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            en.refs += 1u32
+            state.wbemprox.enums.insert(this, move en)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(en) = state.wbemprox.enums.remove(this) else { return 0u64 }
+            en.refs += 1u32
+            let r = en.refs
+            state.wbemprox.enums.insert(this, move en)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(en) = state.wbemprox.enums.remove(this) else { return 0u64 }
+            if en.refs <= 1u32 {
+                wpx_dec_active(mut state)
+                priv_free(mut state, this)
+                return 0u64
+            }
+            en.refs -= 1u32
+            let r = en.refs
+            state.wbemprox.enums.insert(this, move en)
+            r.to_u64()
+        }
+        3u64 => { // Reset
+            let .Some(en) = state.wbemprox.enums.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            en.pos = 0u64
+            state.wbemprox.enums.insert(this, move en)
+            hresult_to_rax(WBEM_S_NO_ERROR)
+        }
+        4u64 => { // Next(timeout, count, ap_objects, pu_returned)
+            let pu_ret = a.arg(4u64)
+            if this == 0u64 || a.r9 == 0u64 || pu_ret == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let _ = guest_wr_u32(pu_ret, 0u32)
+            let count = a.u32(2u64)
+            let .Some(en) = state.wbemprox.enums.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let avail = sat_sub64(en.rows.len(), en.pos)
+            let take = min_u64(count.to_u64(), avail)
+            let slice: Vec<WmiRow> = []
+            for i in 0u64..take { slice.push(en.rows[en.pos + i].clone()) }
+            en.pos += take
+            let cols = en.selected_cols.clone()
+            let genus = en.genus
+            state.wbemprox.enums.insert(this, move en)
+            for i in 0u64..take {
+                let obj = wpx_create_class_obj_row(mut state, slice[i].clone(), cols.clone(), genus)
+                let _ = guest_wr_u64(a.r9 + i * 8u64, obj)
+            }
+            let _ = guest_wr_u32(pu_ret, take.to_u32())
+            hresult_to_rax(if take < count.to_u64() { WBEM_S_FALSE } else { WBEM_S_NO_ERROR })
+        }
+        5u64 => hresult_to_rax(wpx_enum_next_async(mut state, this, a.u32(1u64), a.r8))
+        6u64 => { // Clone
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(en) = state.wbemprox.enums.get_cloned(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let p = alloc_com_obj(mut state, VT_WP_ENUM)
+            if p == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            wpx_inc_active(mut state)
+            state.wbemprox.enums.insert(p, WpxEnum { refs: 1u32, rows: en.rows, selected_cols: en.selected_cols, genus: en.genus, pos: en.pos })
+            let _ = guest_wr_u64(a.rdx, p)
+            hresult_to_rax(S_OK)
+        }
+        7u64 => { // Skip(timeout, n_count)
+            let n = a.u32(2u64).to_u64()
+            let .Some(en) = state.wbemprox.enums.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let avail = sat_sub64(en.rows.len(), en.pos)
+            let hr = if n > avail {
+                en.pos = en.rows.len()
+                WBEM_S_FALSE
+            } else {
+                en.pos += n
+                WBEM_S_NO_ERROR
+            }
+            state.wbemprox.enums.insert(this, move en)
+            hresult_to_rax(hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWbemContext (slots VT_WP_CTX..+12)
+// ---------------------------------------------------------------------------
+
+priv fn wpx_create_context(mut state: DiagWmi3State, move items: Vec<(str, WmiVal)>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = alloc_com_obj(mut state, VT_WP_CTX)
+    if p != 0u64 {
+        wpx_inc_active(mut state)
+        state.wbemprox.contexts.insert(p, WpxContext { refs: 1u32, items, pos: .None })
+    }
+    p
+}
+
+priv fn wpx_dispatch_ctx(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_IWBEMCONTEXT]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            cx.refs += 1u32
+            state.wbemprox.contexts.insert(this, move cx)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return 0u64 }
+            cx.refs += 1u32
+            let r = cx.refs
+            state.wbemprox.contexts.insert(this, move cx)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return 0u64 }
+            if cx.refs <= 1u32 { wpx_dec_active(mut state); priv_free(mut state, this); return 0u64 }
+            cx.refs -= 1u32
+            let r = cx.refs
+            state.wbemprox.contexts.insert(this, move cx)
+            r.to_u64()
+        }
+        3u64 => { // Clone
+            if a.rdx == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(cx) = state.wbemprox.contexts.get_cloned(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let _ = guest_wr_u64(a.rdx, wpx_create_context(mut state, cx.items))
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // GetNames(flags, pnames)
+            if a.r8 == 0u64 || a.i32(1u64) != 0i32 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(cx) = state.wbemprox.contexts.get_view(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let names: Vec<str> = Vec.with_capacity(cx.items.len())
+            for i in 0u64..cx.items.len() { names.push(cx.items[i].0.clone()) }
+            let sa = wpx_make_bstr_sa(mut state, names.view_of())
+            if sa == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, sa)
+            hresult_to_rax(S_OK)
+        }
+        5u64 => { // BeginEnumeration
+            if a.i32(1u64) != 0i32 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            cx.pos = .Some(0u64)
+            state.wbemprox.contexts.insert(this, move cx)
+            hresult_to_rax(S_OK)
+        }
+        6u64 => { // Next(flags, pname, pval)
+            if a.i32(1u64) != 0i32 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let idx = cx.pos ?? 0u64
+            let item: Option<(str, WmiVal)> = if idx >= cx.items.len() {
+                .None
+            } else {
+                cx.pos = .Some(idx + 1u64)
+                .Some(cx.items[idx].clone())
+            }
+            state.wbemprox.contexts.insert(this, move cx)
+            let .Some((k, v)) = item else { return hresult_to_rax(WBEM_S_NO_MORE_DATA) }
+            if a.r8 != 0u64 { let _ = guest_wr_u64(a.r8, bstr_alloc(mut state, k)) }
+            hresult_to_rax(wpx_write_variant_wmi(mut state, a.r9, v))
+        }
+        7u64 => { // EndEnumeration
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            cx.pos = .None
+            state.wbemprox.contexts.insert(this, move cx)
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // SetValue(name, flags, pval)
+            if a.rdx == 0u64 || a.i32(2u64) != 0i32 || a.r9 == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = read_wide_z(a.rdx)
+            let .Ok((val, _)) = wpx_read_variant_wmi(mut state, a.r9, 0u32) else { return hresult_to_rax(WBEM_E_TYPE_MISMATCH) }
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let upd = false
+            for i in 0u64..cx.items.len() {
+                if eq_ci(cx.items[i].0, key) { cx.items[i].1 = val.clone(); upd = true; break }
+            }
+            if !upd { cx.items.push((key, val)) }
+            state.wbemprox.contexts.insert(this, move cx)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => { // GetValue(name, flags, pval)
+            if a.rdx == 0u64 || a.i32(2u64) != 0i32 || a.r9 == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = read_wide_z(a.rdx)
+            let found: Option<WmiVal> = match state.wbemprox.contexts.get_view(this) {
+                .Some(cx) => {
+                    let r: Option<WmiVal> = .None
+                    for i in 0u64..cx.items.len() {
+                        if eq_ci(cx.items[i].0, key) { r = .Some(cx.items[i].1.clone()); break }
+                    }
+                    move r
+                }
+                .None => return hresult_to_rax(WBEM_E_INVALID_PARAMETER)
+            }
+            let .Some(v) = found else {
+                variant_init(a.r9)
+                let _ = guest_wr_u16(a.r9, VT_NULL)
+                return hresult_to_rax(WBEM_E_NOT_FOUND)
+            }
+            hresult_to_rax(wpx_write_variant_wmi(mut state, a.r9, v))
+        }
+        10u64 => { // DeleteValue(name, flags)
+            if a.rdx == 0u64 || a.i32(2u64) != 0i32 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = read_wide_z(a.rdx)
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let before = cx.items.len()
+            let kept: Vec<(str, WmiVal)> = []
+            for i in 0u64..before {
+                if !eq_ci(cx.items[i].0, key) { kept.push(cx.items[i].clone()) }
+            }
+            let ok = kept.len() != before
+            cx.items = move kept
+            state.wbemprox.contexts.insert(this, move cx)
+            hresult_to_rax(if ok { S_OK } else { WBEM_E_NOT_FOUND })
+        }
+        11u64 => { // DeleteAll
+            let .Some(cx) = state.wbemprox.contexts.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            cx.items.clear()
+            cx.pos = .None
+            state.wbemprox.contexts.insert(this, move cx)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object path parsers (matching wbemprox.rs)
+// ---------------------------------------------------------------------------
+
+priv enum WmiObjTarget {
+    Class
+    Singleton
+    Keys(Vec<(str, str)>)
+}
+
+priv struct ParsedWmiPath {
+    server: Option<str>
+    ns: Option<Vec<str>>
+    class_name: str
+    target: WmiObjTarget
+}
+
+priv fn wpx_is_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let f = s.byte(0u64)
+    if !std.text.is_ascii_alpha(f) && f != 0x5Fu8 { return false }
+    for i in 1u64..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 0x5Fu8 { return false }
+    }
+    true
+}
+
+priv fn wpx_is_local_server(s: str) -> bool needs { DiagWmi3Host } {
+    let t = s.trim()
+    t.is_empty() || t == "." || eq_ci(t, "localhost") || eq_ci(t, wmi_hostname())
+}
+
+priv fn wpx_is_local_wmi_server(s: str) -> bool needs { DiagWmi3Host } {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_space(c) || c < 32u8 || c == 127u8 { return false }
+    }
+    s == "." || eq_ci(s, "localhost") || eq_ci(s, wmi_hostname())
+}
+
+priv fn wpx_find_any2(s: str, b1: u8, b2: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == b1 || c == b2 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wpx_find_any4(s: str, b1: u8, b2: u8, b3: u8, b4: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == b1 || c == b2 || c == b3 || c == b4 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wpx_parse_key_val(s: str) -> Option<(str, str)> {
+    if s.is_empty() { return .None }
+    let f = s.byte(0u64)
+    if f == 0x22u8 || f == 0x27u8 {
+        let buf = std.bytes.Bytes.new()
+        let esc = false
+        for i in 1u64..s.len() {
+            let c = s.byte(i)
+            if esc {
+                if c == 0x5Cu8 || c == 0x22u8 || c == 0x27u8 { buf.push_byte(c) }
+                else { buf.push_byte(0x5Cu8); buf.push_byte(c) }
+                esc = false
+            } else if c == 0x5Cu8 {
+                esc = true
+            } else if c == f {
+                return .Some((std.text.from_utf8_lossy(buf.view_of()), s[i + 1u64..s.len()].clone()))
+            } else {
+                buf.push_byte(c)
+            }
+        }
+        return .None
+    }
+    let end = s.len()
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 0x2Cu8 || c == 0x20u8 || c == 0x09u8 { end = i; break }
+    }
+    let tok = s[0u64..end].clone()
+    if tok.is_empty() { return .None }
+    if eq_ci(tok, "TRUE") || eq_ci(tok, "FALSE") {
+        return .Some((move tok, s[end..s.len()].clone()))
+    }
+    let digits = if tok.starts_with("+") || tok.starts_with("-") { tok[1u64..tok.len()].clone() } else { tok.clone() }
+    let is_num = if starts_with_ci(digits, "0x") {
+        let hex = digits[2u64..digits.len()].clone()
+        let ok = !hex.is_empty()
+        for i in 0u64..hex.len() { if !std.text.is_ascii_hexdigit(hex.byte(i)) { ok = false; break } }
+        ok
+    } else {
+        let ok = !digits.is_empty()
+        for i in 0u64..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { ok = false; break } }
+        ok
+    }
+    if is_num { .Some((move tok, s[end..s.len()].clone())) } else { .None }
+}
+
+priv fn wpx_parse_key_list(raw: str) -> Option<Vec<(str, str)>> {
+    let s = raw.clone()
+    if s.is_empty() { return .None }
+    let keys: Vec<(str, str)> = []
+    loop {
+        let kend = s.len()
+        for i in 0u64..s.len() {
+            let c = s.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != 0x5Fu8 { kend = i; break }
+        }
+        let key = s[0u64..kend].clone()
+        if !wpx_is_ident(key) { return .None }
+        for i in 0u64..keys.len() { if eq_ci(keys[i].0, key) { return .None } }
+        let after_k = str_trim_start_bytes(s[kend..s.len()], 0x20u8, 0x09u8)
+        let .Some(after_eq0) = str_strip_prefix(after_k, "=") else { return .None }
+        let after_eq = str_trim_start_bytes(after_eq0, 0x20u8, 0x09u8)
+        let .Some((val, next)) = wpx_parse_key_val(after_eq) else { return .None }
+        keys.push((move key, move val))
+        if next.is_empty() { break }
+        let aws = str_trim_start_bytes(next, 0x20u8, 0x09u8)
+        let .Some(ac) = str_strip_prefix(aws, ",") else { return .None }
+        s = str_trim_start_bytes(ac, 0x20u8, 0x09u8)
+        if s.is_empty() { return .None }
+    }
+    .Some(move keys)
+}
+
+priv fn wpx_parse_strict_path(path: str) -> Option<ParsedWmiPath> {
+    if path.is_empty() { return .None }
+    let (server, after_srv): (Option<str>, str) = if path.starts_with("\\\\") || path.starts_with("//") {
+        let rest = path[2u64..path.len()].clone()
+        let .Some(sep) = wpx_find_any2(rest, 0x5Cu8, 0x2Fu8) else { return .None }
+        let srv = rest[0u64..sep].clone()
+        if srv.is_empty() { return .None }
+        for i in 0u64..srv.len() {
+            let c = srv.byte(i)
+            if std.text.is_ascii_space(c) || c < 32u8 || c == 127u8 || c == 0x3Au8 || c == 0x22u8 || c == 0x27u8 || c == 0x3Du8 || c == 0x2Cu8 {
+                return .None
+            }
+        }
+        (.Some(move srv), rest[sep + 1u64..rest.len()].clone())
+    } else {
+        (.None, path.clone())
+    }
+    let head_end = wpx_find_any4(after_srv, 0x2Eu8, 0x3Du8, 0x22u8, 0x27u8) ?? after_srv.len()
+    let head = after_srv[0u64..head_end].clone()
+    let (ns, rel): (Option<Vec<str>>, str) = if str_find_byte(head, 0x3Au8) is .Some(colon) {
+        let ns_raw = after_srv[0u64..colon].clone()
+        let ns_body = if server.is_none() && (ns_raw.starts_with("\\") || ns_raw.starts_with("/")) {
+            ns_raw[1u64..ns_raw.len()].clone()
+        } else {
+            move ns_raw
+        }
+        if ns_body.is_empty() { return .None }
+        let segs = ns_body.replace("/", "\\").split("\\")
+        if segs.len() == 0u64 { return .None }
+        for i in 0u64..segs.len() { if !wpx_is_ident(segs[i]) { return .None } }
+        (.Some(move segs), after_srv[colon + 1u64..after_srv.len()].clone())
+    } else if server.is_some() || wpx_find_any2(head, 0x5Cu8, 0x2Fu8).is_some() {
+        return .None
+    } else {
+        (.None, move after_srv)
+    }
+    let cls_end = wpx_find_any2(rel, 0x2Eu8, 0x3Du8) ?? rel.len()
+    let class_name = rel[0u64..cls_end].clone()
+    if !wpx_is_ident(class_name) { return .None }
+    let rest = rel[cls_end..rel.len()].clone()
+    let target: WmiObjTarget = if rest.is_empty() {
+        .Class
+    } else if rest.starts_with(".") {
+        let key_part = rest[1u64..rest.len()].clone()
+        let .Some(kl) = wpx_parse_key_list(key_part) else { return .None }
+        .Keys(move kl)
+    } else if rest.starts_with("=") {
+        let ae = rest[1u64..rest.len()].clone()
+        if ae == "@" {
+            .Singleton
+        } else {
+            let .Some((val, rem)) = wpx_parse_key_val(ae) else { return .None }
+            if !rem.is_empty() { return .None }
+            .Keys([("", move val)])
+        }
+    } else {
+        return .None
+    }
+    .Some(ParsedWmiPath { server, ns, class_name, target })
+}
+
+priv fn wpx_parse_loose_path(path: str) -> Option<(str, Vec<(str, str)>)> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return .None }
+    let (had_srv, after_srv) = if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        let rest = trimmed[2u64..trimmed.len()].clone()
+        let end = wpx_find_any2(rest, 0x5Cu8, 0x2Fu8) ?? rest.len()
+        (true, rest[end..rest.len()].clone())
+    } else {
+        (false, move trimmed)
+    }
+    let head_end = wpx_find_any4(after_srv, 0x2Eu8, 0x3Du8, 0x22u8, 0x27u8) ?? after_srv.len()
+    let head = after_srv[0u64..head_end].clone()
+    let rel = if str_find_byte(head, 0x3Au8) is .Some(idx) {
+        after_srv[idx + 1u64..after_srv.len()].trim()
+    } else if had_srv || wpx_find_any2(head, 0x5Cu8, 0x2Fu8).is_some() {
+        return .None
+    } else {
+        after_srv.trim()
+    }
+    if rel.is_empty() { return .None }
+    if str_find_byte(rel, 0x2Eu8) is .Some(dot) {
+        let cls = rel[0u64..dot].trim()
+        let rest = rel[dot + 1u64..rel.len()].clone()
+        let parts: Vec<str> = []
+        let start: u64 = 0u64
+        let in_q: u8 = 0u8
+        let prev_bs = false
+        for i in 0u64..rest.len() {
+            let c = rest.byte(i)
+            if in_q != 0u8 {
+                if c == in_q && !prev_bs { in_q = 0u8 }
+                prev_bs = c == 0x5Cu8 && !prev_bs
+            } else if c == 0x22u8 || c == 0x27u8 {
+                in_q = c; prev_bs = false
+            } else if c == 0x2Cu8 {
+                parts.push(rest[start..i].clone())
+                start = i + 1u64
+            }
+        }
+        parts.push(rest[start..rest.len()].clone())
+        let keys: Vec<(str, str)> = []
+        for i in 0u64..parts.len() {
+            let pt = parts[i]
+            if str_find_byte(pt, 0x3Du8) is .Some(eq) {
+                let k = pt[0u64..eq].trim()
+                let v = str_trim_byte(str_trim_byte(pt[eq + 1u64..pt.len()].trim(), 0x22u8), 0x27u8).replace("\\\\", "\\")
+                keys.push((move k, move v))
+            }
+        }
+        return .Some((move cls, move keys))
+    }
+    if str_find_byte(rel, 0x3Du8) is .Some(eq) {
+        let cls = rel[0u64..eq].trim()
+        let v = str_trim_byte(str_trim_byte(rel[eq + 1u64..rel.len()].trim(), 0x22u8), 0x27u8).replace("\\\\", "\\")
+        return .Some((move cls, [("", move v)]))
+    }
+    .Some((move rel, []))
+}
+
+priv fn wpx_match_row_by_keys(rows: [WmiRow], keys: [(str, str)]) -> Option<WmiRow> {
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        let all_ok = true
+        for j in 0u64..keys.len() {
+            let k = keys[j].0
+            let v = keys[j].1
+            let hit = false
+            for pi in 0u64..row.props.len() {
+                let p = row.props[pi]
+                let key_ok = if k.is_empty() { p.is_key } else { eq_ci(p.name, k) }
+                if key_ok {
+                    if wmi_val_as_cmp_string(p.value) is .Some(s) {
+                        if eq_ci(s, v) { hit = true; break }
+                    }
+                }
+            }
+            if !hit { all_ok = false; break }
+        }
+        if all_ok { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn wpx_read_strict_bstr(path_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if path_va == 0u64 { return .Some("") }
+    let .Some(base) = checked_sub64(path_va, 4u64) else { return .None }
+    let .Some(pfx) = safe_read_checked(base, 4u64) else { return .None }
+    let len = std.bytes.load_u32_le(pfx.view_of(), 0u64).to_u64()
+    if len > 16384u64 || (len % 2u64) != 0u64 { return .None }
+    let .Some(bytes) = safe_read_checked(base, len + 6u64) else { return .None }
+    if !bytes_eq_lit(bytes.view_of(), 0u64, pfx.view_of()) { return .None }
+    if bytes[len + 4u64] != 0u8 || bytes[len + 5u64] != 0u8 { return .None }
+    let i: u64 = 0u64
+    while i < len {
+        if bytes[4u64 + i] == 0u8 && bytes[5u64 + i] == 0u8 { return .None }
+        i += 2u64
+    }
+    let body: Vec<u8> = []
+    vec_extend_range(mut body, bytes.view_of(), 4u64, 4u64 + len)
+    (try win32_rt_base.utf16le_to_utf8(body.view_of())).ok()
+}
+
+// ---------------------------------------------------------------------------
+// IWbemServices (slots VT_WP_SVC..+26)
+// ---------------------------------------------------------------------------
+
+priv fn wpx_create_services(mut state: DiagWmi3State, ns: WmiNamespace) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = alloc_com_obj(mut state, VT_WP_SVC)
+    if p != 0u64 {
+        wpx_inc_active(mut state)
+        state.wbemprox.services.insert(p, WpxServices { refs: 1u32, ns, custom: Map.new() })
+    }
+    p
+}
+
+priv fn wpx_exec_wql(state: DiagWmi3State, this: u64, query_str: str) -> Result<(Vec<WmiRow>, Option<Vec<str>>), i32> needs {
+    DiagWmi3Host
+} {
+    let .Ok(parsed) = wql_parse(query_str) else { return .Err(WBEM_E_INVALID_QUERY) }
+    let .Some(svc) = state.wbemprox.services.get_view(this) else { return .Err(WBEM_E_INVALID_PARAMETER) }
+    let ns = svc.ns
+    match move parsed {
+        .Select { columns, class_name, where_clause } => {
+            let builtin = wmi_query_table_rows(ns, class_name)
+            let has_builtin = builtin.is_some()
+            let rows: Vec<WmiRow> = match move builtin {
+                .Some(v) => move v
+                .None => []
+            }
+            let lc = to_ascii_lower(class_name)
+            if svc.custom.get_view_str(lc) is .Some(extra) {
+                for i in 0u64..extra.len() { rows.push(extra[i].clone()) }
+            } else if !has_builtin {
+                return .Err(WBEM_E_INVALID_CLASS)
+            }
+            if where_clause is .Some(expr) {
+                let kept: Vec<WmiRow> = []
+                for i in 0u64..rows.len() {
+                    if wql_eval(expr, rows[i].props.view_of()) { kept.push(rows[i].clone()) }
+                }
+                rows = move kept
+            }
+            .Ok((move rows, move columns))
+        }
+        .AssociatorsOf { object_path, keywords } => {
+            let out: Vec<WmiRow> = []
+            let rc_opt: Option<str> = match keywords.get_view_str("resultclass") {
+                .Some(.Some(s)) => .Some(s.clone())
+                _ => .None
+            }
+            let up = to_ascii_upper(object_path)
+            if rc_opt is .Some(rc) {
+                if wmi_query_table_rows(ns, rc) is .Some(v) {
+                    for i in 0u64..v.len() { out.push(v[i].clone()) }
+                }
+            } else if up.contains("WIN32_DISKDRIVE") {
+                if wmi_query_table_rows(ns, "Win32_DiskPartition") is .Some(v) {
+                    for i in 0u64..v.len() { out.push(v[i].clone()) }
+                }
+            } else if up.contains("WIN32_DISKPARTITION") {
+                if wmi_query_table_rows(ns, "Win32_LogicalDisk") is .Some(v) {
+                    for i in 0u64..v.len() { out.push(v[i].clone()) }
+                }
+            }
+            .Ok((move out, .None))
+        }
+    }
+}
+
+priv fn wpx_svc_get_obj_wmi(mut state: DiagWmi3State, path_bstr: u64, flags: i32) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let allowed = (WBEM_FLAG_USE_AMENDED_QUALIFIERS | WBEM_FLAG_DIRECT_READ).cast_unsigned()
+    if (flags.cast_unsigned() & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 {
+        return (WBEM_E_INVALID_PARAMETER, 0u64)
+    }
+    let .Some(path_str) = wpx_read_strict_bstr(path_bstr) else { return (WBEM_E_INVALID_OBJECT_PATH, 0u64) }
+    let ua = (flags & WBEM_FLAG_USE_AMENDED_QUALIFIERS) != 0i32
+    if path_str.is_empty() {
+        let o = wpx_create_class_obj(mut state, WpxClassObj {
+            refs: 1u32, class_name: "", ns: .Wmi, genus: WBEM_GENUS_CLASS,
+            selected_cols: .None, props: [], schema: .None, use_amended: ua,
+            enum_flags: 0i32, enum_pos: .None, method_enum_pos: .None, locked: false,
+        })
+        return (WBEM_S_NO_ERROR, o)
+    }
+    let .Some(parsed) = wpx_parse_strict_path(path_str) else { return (WBEM_E_INVALID_OBJECT_PATH, 0u64) }
+    if parsed.server is .Some(srv) {
+        if !wpx_is_local_wmi_server(srv) { return (WBEM_E_INVALID_OBJECT_PATH, 0u64) }
+    }
+    if parsed.ns is .Some(parts) {
+        if parts.len() != 2u64 || !eq_ci(parts[0u64], "ROOT") || !eq_ci(parts[1u64], "WMI") {
+            return (WBEM_E_INVALID_OBJECT_PATH, 0u64)
+        }
+    }
+    if schema575_find_class(parsed.class_name) is .Some(sc) {
+        return match parsed.target {
+            .Class => {
+                let o = wpx_create_class_obj(mut state, WpxClassObj {
+                    refs: 1u32, class_name: schema575_class_name(sc), ns: .Wmi, genus: WBEM_GENUS_CLASS,
+                    selected_cols: .None, props: schema575_properties(sc), schema: .Some(sc), use_amended: ua,
+                    enum_flags: 0i32, enum_pos: .None, method_enum_pos: .None, locked: false,
+                })
+                (WBEM_S_NO_ERROR, o)
+            }
+            _ => (WBEM_E_NOT_FOUND, 0u64)
+        }
+    }
+    let .Some(rows) = wmi_query_table_rows(.Wmi, parsed.class_name) else { return (WBEM_E_NOT_FOUND, 0u64) }
+    match parsed.target {
+        .Class => {
+            if rows.len() > 0u64 {
+                return (WBEM_S_NO_ERROR, wpx_create_class_obj_row(mut state, rows[0u64].clone(), .None, WBEM_GENUS_CLASS))
+            }
+            let o = wpx_create_class_obj(mut state, WpxClassObj {
+                refs: 1u32, class_name: parsed.class_name, ns: .Wmi, genus: WBEM_GENUS_CLASS,
+                selected_cols: .None, props: [], schema: .None, use_amended: false,
+                enum_flags: 0i32, enum_pos: .None, method_enum_pos: .None, locked: false,
+            })
+            (WBEM_S_NO_ERROR, o)
+        }
+        .Singleton => {
+            for i in 0u64..rows.len() {
+                let any_key = false
+                for pi in 0u64..rows[i].props.len() { if rows[i].props[pi].is_key { any_key = true; break } }
+                if !any_key {
+                    return (WBEM_S_NO_ERROR, wpx_create_class_obj_row(mut state, rows[i].clone(), .None, WBEM_GENUS_INSTANCE))
+                }
+            }
+            (WBEM_E_NOT_FOUND, 0u64)
+        }
+        .Keys(keys) => match wpx_match_row_by_keys(rows.view_of(), keys.view_of()) {
+            .Some(r) => (WBEM_S_NO_ERROR, wpx_create_class_obj_row(mut state, move r, .None, WBEM_GENUS_INSTANCE))
+            .None => (WBEM_E_NOT_FOUND, 0u64)
+        }
+    }
+}
+
+priv fn wpx_svc_get_object(
+    mut state: DiagWmi3State,
+    this: u64,
+    path_bstr: u64,
+    flags: i32,
+    pp_obj: u64,
+    pp_res: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if state.wbemprox.services.get_view(this) is .Some(svc) {
+        if svc.ns == .Wmi {
+            if ih_buffer(pp_obj, 8u64, true) is .Err(_) { return WBEM_E_INVALID_PARAMETER }
+            if pp_res != 0u64 {
+                if ih_buffer(pp_res, 8u64, true) is .Err(_) { return WBEM_E_INVALID_PARAMETER }
+            }
+            let (hr, obj) = wpx_svc_get_obj_wmi(mut state, path_bstr, flags)
+            let ok = DiagWmi3Host.is_accessible(pp_obj, 8u64, true)
+                && (pp_res == 0u64 || DiagWmi3Host.is_accessible(pp_res, 8u64, true))
+            if !ok {
+                if obj != 0u64 { com_call_release(mut state, obj) }
+                return WBEM_E_INVALID_PARAMETER
+            }
+            let _ = guest_wr_u64(pp_obj, obj)
+            if pp_res != 0u64 { let _ = guest_wr_u64(pp_res, 0u64) }
+            return hr
+        }
+    }
+    guest_wr_null_out(pp_obj)
+    guest_wr_null_out(pp_res)
+    if this == 0u64 || pp_obj == 0u64 { return WBEM_E_INVALID_PARAMETER }
+    let .Some(svc) = state.wbemprox.services.get_view(this) else { return WBEM_E_INVALID_PARAMETER }
+    let ns = svc.ns
+    let path_str = if path_bstr == 0u64 { "" } else { read_wide_z(path_bstr) }
+    if path_str.trim().is_empty() {
+        let o = wpx_create_class_obj(mut state, WpxClassObj {
+            refs: 1u32, class_name: "", ns, genus: WBEM_GENUS_CLASS,
+            selected_cols: .None, props: [], schema: .None, use_amended: false,
+            enum_flags: 0i32, enum_pos: .None, method_enum_pos: .None, locked: false,
+        })
+        let _ = guest_wr_u64(pp_obj, o)
+        return WBEM_S_NO_ERROR
+    }
+    let .Some((cls, keys)) = wpx_parse_loose_path(path_str) else { return WBEM_E_INVALID_OBJECT_PATH }
+    let .Some(rows) = wmi_query_table_rows(ns, cls) else { return WBEM_E_NOT_FOUND }
+    if keys.len() == 0u64 {
+        let o = if rows.len() > 0u64 {
+            wpx_create_class_obj_row(mut state, rows[0u64].clone(), .None, WBEM_GENUS_CLASS)
+        } else {
+            wpx_create_class_obj(mut state, WpxClassObj {
+                refs: 1u32, class_name: cls, ns, genus: WBEM_GENUS_CLASS,
+                selected_cols: .None, props: [], schema: .None, use_amended: false,
+                enum_flags: 0i32, enum_pos: .None, method_enum_pos: .None, locked: false,
+            })
+        }
+        let _ = guest_wr_u64(pp_obj, o)
+        return WBEM_S_NO_ERROR
+    }
+    let .Some(row) = wpx_match_row_by_keys(rows.view_of(), keys.view_of()) else { return WBEM_E_NOT_FOUND }
+    let _ = guest_wr_u64(pp_obj, wpx_create_class_obj_row(mut state, move row, .None, WBEM_GENUS_INSTANCE))
+    WBEM_S_NO_ERROR
+}
+
+priv fn wpx_sink_status(mut state: DiagWmi3State, sink: u64, hr: i32) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let args: [u64; 4] = [0u64, hr.cast_unsigned().to_u64(), 0u64, 0u64]
+    let _ = com_call_raw(mut state, sink, 4u64, args)
+}
+
+priv fn wpx_svc_create_class_enum(mut state: DiagWmi3State, this: u64, sup_va: u64, pp_enum: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    guest_wr_null_out(pp_enum)
+    if this == 0u64 || pp_enum == 0u64 { return WBEM_E_INVALID_PARAMETER }
+    let .Some(svc) = state.wbemprox.services.get_view(this) else { return WBEM_E_INVALID_PARAMETER }
+    let ns = svc.ns
+    let sup = if sup_va == 0u64 { "" } else { read_wide_z(sup_va) }
+    let rows: Vec<WmiRow> = []
+    if sup.trim().is_empty() {
+        let names = wmi_known_class_names(ns)
+        for i in 0u64..names.len() {
+            if wmi_query_table_rows(ns, names[i]) is .Some(tbl) {
+                if tbl.len() > 0u64 { rows.push(tbl[0u64].clone()) }
+            }
+        }
+    }
+    let _ = guest_wr_u64(pp_enum, wpx_create_enum(mut state, move rows, .None, WBEM_GENUS_CLASS))
+    WBEM_S_NO_ERROR
+}
+
+priv fn wpx_svc_create_inst_enum(mut state: DiagWmi3State, this: u64, filter_va: u64, pp_enum: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    guest_wr_null_out(pp_enum)
+    if this == 0u64 || filter_va == 0u64 || pp_enum == 0u64 { return WBEM_E_INVALID_PARAMETER }
+    let cls = read_wide_z(filter_va)
+    let .Some(svc) = state.wbemprox.services.get_view(this) else { return WBEM_E_INVALID_PARAMETER }
+    let ns = svc.ns
+    let builtin = wmi_query_table_rows(ns, cls)
+    let has_builtin = builtin.is_some()
+    let rows: Vec<WmiRow> = match move builtin {
+        .Some(v) => move v
+        .None => []
+    }
+    let lc = to_ascii_lower(cls)
+    if svc.custom.get_view_str(lc) is .Some(extra) {
+        for i in 0u64..extra.len() { rows.push(extra[i].clone()) }
+    } else if !has_builtin {
+        return WBEM_E_INVALID_CLASS
+    }
+    let _ = guest_wr_u64(pp_enum, wpx_create_enum(mut state, move rows, .None, WBEM_GENUS_INSTANCE))
+    WBEM_S_NO_ERROR
+}
+
+priv fn wpx_svc_exec_query(mut state: DiagWmi3State, this: u64, lang_va: u64, query_va: u64, pp_enum: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    guest_wr_null_out(pp_enum)
+    if this == 0u64 || lang_va == 0u64 || query_va == 0u64 || pp_enum == 0u64 { return WBEM_E_INVALID_PARAMETER }
+    if !eq_ci(read_wide_z(lang_va), "WQL") { return WBEM_E_INVALID_QUERY_TYPE }
+    let q = read_wide_z(query_va)
+    match wpx_exec_wql(state, this, q) {
+        .Ok((rows, cols)) => {
+            let _ = guest_wr_u64(pp_enum, wpx_create_enum(mut state, move rows, move cols, WBEM_GENUS_INSTANCE))
+            WBEM_S_NO_ERROR
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn wpx_dispatch_svc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            if iid == IID_ICLIENTSECURITY {
+                let _ = guest_wr_u64(a.r8, wpx_create_client_security(mut state))
+                return hresult_to_rax(S_OK)
+            }
+            let sup: [port_bytes.Guid; 1] = [IID_IWBEMSERVICES]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(s) = state.wbemprox.services.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            s.refs += 1u32
+            state.wbemprox.services.insert(this, move s)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(s) = state.wbemprox.services.remove(this) else { return 0u64 }
+            s.refs += 1u32
+            let r = s.refs
+            state.wbemprox.services.insert(this, move s)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(s) = state.wbemprox.services.remove(this) else { return 0u64 }
+            if s.refs <= 1u32 { wpx_dec_active(mut state); priv_free(mut state, this); return 0u64 }
+            s.refs -= 1u32
+            let r = s.refs
+            state.wbemprox.services.insert(this, move s)
+            r.to_u64()
+        }
+        3u64 => { // OpenNamespace(ns, flags, ctx, pp_working, pp_result)
+            let ppw = a.arg(4u64)
+            guest_wr_null_out(ppw)
+            guest_wr_null_out(a.arg(5u64))
+            if this == 0u64 || a.rdx == 0u64 || ppw == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(ns) = wmi_ns_from_name(read_wide_z(a.rdx)) else { return hresult_to_rax(WBEM_E_INVALID_NAMESPACE) }
+            let _ = guest_wr_u64(ppw, wpx_create_services(mut state, ns))
+            hresult_to_rax(WBEM_S_NO_ERROR)
+        }
+        4u64 => hresult_to_rax(if a.rdx == 0u64 { WBEM_E_INVALID_PARAMETER } else { WBEM_S_NO_ERROR })
+        5u64 => { guest_wr_null_out(a.r8); hresult_to_rax(WBEM_E_NOT_SUPPORTED) }
+        6u64 => hresult_to_rax(wpx_svc_get_object(mut state, this, a.rdx, a.i32(2u64), a.arg(4u64), a.arg(5u64)))
+        7u64 => { // GetObjectAsync(path, flags, ctx, sink)
+            let sink = a.arg(4u64)
+            if this == 0u64 || sink == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let hr = wpx_svc_get_object(mut state, this, a.rdx, a.i32(2u64), tmp, 0u64)
+            let obj = guest_rd_u64(tmp) ?? 0u64
+            if hr == S_OK && obj != 0u64 {
+                let iargs: [u64; 2] = [1u64, tmp]
+                let _ = com_call_raw(mut state, sink, 3u64, iargs)
+                com_call_release(mut state, obj)
+            }
+            priv_free(mut state, tmp)
+            wpx_sink_status(mut state, sink, hr)
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { guest_wr_null_out(a.arg(4u64)); hresult_to_rax(WBEM_E_NOT_SUPPORTED) }
+        9u64 => hresult_to_rax(WBEM_E_NOT_SUPPORTED)
+        10u64 => { guest_wr_null_out(a.arg(4u64)); hresult_to_rax(WBEM_E_NOT_SUPPORTED) }
+        11u64 => hresult_to_rax(WBEM_E_NOT_SUPPORTED)
+        12u64 => hresult_to_rax(wpx_svc_create_class_enum(mut state, this, a.rdx, a.arg(4u64)))
+        13u64 => { // CreateClassEnumAsync
+            let sink = a.arg(4u64)
+            if this == 0u64 || sink == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let hr = wpx_svc_create_class_enum(mut state, this, a.rdx, tmp)
+            let enm = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && enm != 0u64 {
+                let _ = wpx_enum_next_async(mut state, enm, 0xFFFF_FFFFu32, sink)
+                com_call_release(mut state, enm)
+                return hresult_to_rax(S_OK)
+            }
+            wpx_sink_status(mut state, sink, hr)
+            hresult_to_rax(hr)
+        }
+        14u64 => { // PutInstance(inst, flags, ctx, pp_res)
+            guest_wr_null_out(a.arg(4u64))
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(co) = state.wbemprox.class_objs.get_cloned(a.rdx) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let key = to_ascii_lower(co.class_name)
+            let row = WmiRow { class_name: co.class_name, ns: co.ns, props: co.props }
+            let .Some(svc) = state.wbemprox.services.remove(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let list: Vec<WmiRow> = match svc.custom.remove(key) {
+                .Some(v) => move v
+                .None => []
+            }
+            list.push(move row)
+            svc.custom.insert(move key, move list)
+            state.wbemprox.services.insert(this, move svc)
+            hresult_to_rax(WBEM_S_NO_ERROR)
+        }
+        15u64 => { // PutInstanceAsync
+            let sink = a.arg(4u64)
+            if this == 0u64 || sink == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let sub = Win64Args { rcx: this, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: 0u64 }
+            let hr = low_u32(wpx_dispatch_svc(mut state, 14u64, sub)).cast_signed()
+            wpx_sink_status(mut state, sink, hr)
+            hresult_to_rax(hr)
+        }
+        16u64 => { guest_wr_null_out(a.arg(4u64)); hresult_to_rax(WBEM_E_NOT_SUPPORTED) }
+        17u64 => hresult_to_rax(WBEM_E_NOT_SUPPORTED)
+        18u64 => hresult_to_rax(wpx_svc_create_inst_enum(mut state, this, a.rdx, a.arg(4u64)))
+        19u64 => { // CreateInstanceEnumAsync
+            let sink = a.arg(4u64)
+            if this == 0u64 || sink == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let hr = wpx_svc_create_inst_enum(mut state, this, a.rdx, tmp)
+            let enm = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && enm != 0u64 {
+                let _ = wpx_enum_next_async(mut state, enm, 0xFFFF_FFFFu32, sink)
+                com_call_release(mut state, enm)
+                return hresult_to_rax(S_OK)
+            }
+            wpx_sink_status(mut state, sink, hr)
+            hresult_to_rax(hr)
+        }
+        20u64 => hresult_to_rax(wpx_svc_exec_query(mut state, this, a.rdx, a.r8, a.arg(5u64)))
+        21u64 => { // ExecQueryAsync(lang, query, flags, ctx, sink)
+            let sink = a.arg(5u64)
+            if this == 0u64 || sink == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let hr = wpx_svc_exec_query(mut state, this, a.rdx, a.r8, tmp)
+            let enm = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && enm != 0u64 {
+                let _ = wpx_enum_next_async(mut state, enm, 0xFFFF_FFFFu32, sink)
+                com_call_release(mut state, enm)
+                return hresult_to_rax(S_OK)
+            }
+            wpx_sink_status(mut state, sink, hr)
+            hresult_to_rax(hr)
+        }
+        22u64 => { // ExecNotificationQuery(lang, query, flags, ctx, pp_enum)
+            let ppe = a.arg(5u64)
+            guest_wr_null_out(ppe)
+            if this == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || ppe == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            if !eq_ci(read_wide_z(a.rdx), "WQL") { return hresult_to_rax(WBEM_E_INVALID_QUERY_TYPE) }
+            let _ = guest_wr_u64(ppe, wpx_create_enum(mut state, [], .None, WBEM_GENUS_INSTANCE))
+            hresult_to_rax(WBEM_S_NO_ERROR)
+        }
+        23u64 => { // ExecNotificationQueryAsync
+            let sink = a.arg(5u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || sink == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            if !eq_ci(read_wide_z(a.rdx), "WQL") { return hresult_to_rax(WBEM_E_INVALID_QUERY_TYPE) }
+            hresult_to_rax(WBEM_S_NO_ERROR)
+        }
+        24u64 => { guest_wr_null_out(a.arg(6u64)); guest_wr_null_out(a.arg(7u64)); hresult_to_rax(WBEM_E_NOT_SUPPORTED) }
+        25u64 => hresult_to_rax(WBEM_E_NOT_SUPPORTED)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWbemLocator (slots VT_WP_LOC..+4) & IClassFactory (slots VT_WP_CF..+5)
+// ---------------------------------------------------------------------------
+
+priv fn wpx_parse_net_resource(res: str) -> Result<(Option<str>, WmiNamespace), i32> {
+    let norm = res.trim().replace("/", "\\")
+    if norm.is_empty() { return .Err(WBEM_E_INVALID_NAMESPACE) }
+    let (server, ns_part): (Option<str>, str) = if norm.starts_with("\\\\") {
+        let rest = norm[2u64..norm.len()].clone()
+        if rest.is_empty() || rest.starts_with("\\") { return .Err(WBEM_E_INVALID_PARAMETER) }
+        let .Some(pos) = str_find_byte(rest, 0x5Cu8) else { return .Err(WBEM_E_INVALID_NAMESPACE) }
+        (.Some(rest[0u64..pos].clone()), rest[pos + 1u64..rest.len()].clone())
+    } else if norm.starts_with("\\") {
+        let rest = norm[1u64..norm.len()].clone()
+        if rest.is_empty() { return .Err(WBEM_E_INVALID_NAMESPACE) }
+        if starts_with_ci(rest, "ROOT") {
+            (.None, move rest)
+        } else {
+            let .Some(pos) = str_find_byte(rest, 0x5Cu8) else { return .Err(WBEM_E_INVALID_NAMESPACE) }
+            (.Some(rest[0u64..pos].clone()), rest[pos + 1u64..rest.len()].clone())
+        }
+    } else {
+        (.None, move norm)
+    }
+    let up = to_ascii_upper(str_trim_byte(ns_part, 0x5Cu8))
+    if up != "ROOT" && !up.starts_with("ROOT\\") { return .Err(WBEM_E_INVALID_NAMESPACE) }
+    let .Some(ns) = wmi_ns_from_name(ns_part) else { return .Err(WBEM_E_INVALID_NAMESPACE) }
+    .Ok((move server, ns))
+}
+
+priv fn wp_create_wbem_locator(mut state: DiagWmi3State, riid: port_bytes.Guid, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    let p = alloc_com_obj(mut state, VT_WP_LOC)
+    if p == 0u64 { return E_OUTOFMEMORY }
+    wpx_inc_active(mut state)
+    state.wbemprox.locators.insert(p, 1u32)
+    let sup: [port_bytes.Guid; 1] = [IID_IWBEMLOCATOR]
+    if !qi_matches(riid, sup) {
+        let _ = state.wbemprox.locators.remove(p)
+        wpx_dec_active(mut state)
+        priv_free(mut state, p)
+        return E_NOINTERFACE
+    }
+    let _ = guest_wr_u64(ppv_va, p)
+    S_OK
+}
+
+priv fn wpx_dispatch_loc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_IWBEMLOCATOR]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(r) = state.wbemprox.locators.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemprox.locators.insert(this, r + 1u32)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(r) = state.wbemprox.locators.lookup(this) else { return 0u64 }
+            let nr = r + 1u32
+            state.wbemprox.locators.insert(this, nr)
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(r) = state.wbemprox.locators.lookup(this) else { return 0u64 }
+            if r <= 1u32 {
+                let _ = state.wbemprox.locators.remove(this)
+                wpx_dec_active(mut state)
+                priv_free(mut state, this)
+                return 0u64
+            }
+            let nr = r - 1u32
+            state.wbemprox.locators.insert(this, nr)
+            nr.to_u64()
+        }
+        3u64 => { // ConnectServer(res, user, pwd, loc, sec_flags, auth, ctx, pp_ns)
+            let pp_ns = a.arg(8u64)
+            guest_wr_null_out(pp_ns)
+            if this == 0u64 || a.rdx == 0u64 || pp_ns == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let res = read_wide_z(a.rdx)
+            let (server, ns) = match wpx_parse_net_resource(res) {
+                .Ok(v) => v
+                .Err(hr) => return hresult_to_rax(hr)
+            }
+            if server is .Some(srv) {
+                if !wpx_is_local_server(srv) { return hresult_to_rax(WBEM_E_TRANSPORT_FAILURE) }
+            }
+            let _ = guest_wr_u64(pp_ns, wpx_create_services(mut state, ns))
+            hresult_to_rax(WBEM_S_NO_ERROR)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wpx_dispatch_cf(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_ICLASSFACTORY]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some((r, k)) = state.wbemprox.factories.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemprox.factories.insert(this, (r + 1u32, k))
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some((r, k)) = state.wbemprox.factories.lookup(this) else { return 0u64 }
+            let nr = r + 1u32
+            state.wbemprox.factories.insert(this, (nr, k))
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some((r, k)) = state.wbemprox.factories.lookup(this) else { return 0u64 }
+            if r <= 1u32 { let _ = state.wbemprox.factories.remove(this); priv_free(mut state, this); return 0u64 }
+            let nr = r - 1u32
+            state.wbemprox.factories.insert(this, (nr, k))
+            nr.to_u64()
+        }
+        3u64 => { // CreateInstance(outer, riid, ppv)
+            if a.r9 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r9)
+            if a.rdx != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some((_, kind)) = state.wbemprox.factories.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(iid) = guest_read_guid(a.r8) else { return hresult_to_rax(E_POINTER) }
+            match kind {
+                .Locator => hresult_to_rax(wp_create_wbem_locator(mut state, iid, a.r9))
+                .Context => {
+                    let obj = wpx_create_context(mut state, [])
+                    let hr = com_call_qi(mut state, obj, a.r8, a.r9)
+                    com_call_release(mut state, obj)
+                    hresult_to_rax(hr)
+                }
+                .ClassObject => {
+                    let obj = wpx_create_class_obj(mut state, WpxClassObj {
+                        refs: 1u32, class_name: "", ns: .CimV2, genus: WBEM_GENUS_CLASS,
+                        selected_cols: .None, props: [], schema: .None, use_amended: false,
+                        enum_flags: 0i32, enum_pos: .None, method_enum_pos: .None, locked: false,
+                    })
+                    let hr = wpx_co_qi(mut state, obj, a.r8, a.r9)
+                    com_call_release(mut state, obj)
+                    hresult_to_rax(hr)
+                }
+            }
+        }
+        4u64 => hresult_to_rax(S_OK)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wp_dll_get_class_object(mut state: DiagWmi3State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_POINTER }
+    let kind: WpxFactoryKind = if clsid == CLSID_WBEMLOCATOR || clsid == CLSID_WBEMADMINISTRATIVELOCATOR {
+        .Locator
+    } else if clsid == CLSID_WBEMCONTEXT {
+        .Context
+    } else if clsid == CLSID_WBEMCLASSOBJECT {
+        .ClassObject
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let cf = alloc_com_obj(mut state, VT_WP_CF)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.wbemprox.factories.insert(cf, (1u32, kind))
+    let hr = com_call_qi(mut state, cf, riid_va, ppv_va)
+    com_call_release(mut state, cf)
+    hr
+}
+
+priv fn wp_dll_can_unload_now(state: DiagWmi3State) -> i32 {
+    if state.wbemprox.active_objects == 0u64 { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_wbemprox_com(mut state: DiagWmi3State, s: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if s < VT_WP_CS { return wpx_dispatch_cf(mut state, s - VT_WP_CF, a) }
+    if s < VT_WP_QS { return wpx_dispatch_cs(mut state, s - VT_WP_CS, a) }
+    if s < VT_WP_CO { return wpx_dispatch_qs(mut state, s - VT_WP_QS, a) }
+    if s < VT_WP_ENUM { return wpx_dispatch_co(mut state, s - VT_WP_CO, a) }
+    if s < VT_WP_CTX { return wpx_dispatch_enum(mut state, s - VT_WP_ENUM, a) }
+    if s < VT_WP_SVC { return wpx_dispatch_ctx(mut state, s - VT_WP_CTX, a) }
+    if s < VT_WP_LOC { return wpx_dispatch_svc(mut state, s - VT_WP_SVC, a) }
+    wpx_dispatch_loc(mut state, s - VT_WP_LOC, a)
+}

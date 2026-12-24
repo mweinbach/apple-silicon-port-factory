@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imagehlp/{disk,checksum}.rs and
+// crates/win32-rt/src/misc/dbghelp/paths_local.rs.
+// Adapted from Wine 12.0-rc2 dlls/imagehlp/modify.c (Copyright 1998 Patrik
+// Stridvall), dlls/imagehlp/tests/integrity.c (Copyright 2009 Owen Rudge for
+// CodeWeavers), and dlls/dbghelp/path.c (Copyright (C) 2004, 2008 Eric Pouech).
+
+/// Checked file-layout PE32/PE32+ ranges, snapshot-and-commit I/O helpers,
+/// local Windows path validation, and PE checksum APIs (`CheckSumMappedFile`,
+/// `MapFileAndCheckSumA`, `MapFileAndCheckSumW`) for `imagehlp.dll`.
+namespace win32_t3_diag_wmi_3
+
+priv const IH_BAD_IMAGE: u32 = ERROR_BAD_EXE_FORMAT
+priv const IH_MAX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const IH_TOO_LARGE: u32 = ERROR_FILE_TOO_LARGE
+priv const IH_CHUNK: u64 = 16u64 * 1024u64
+priv const IH_PATH_CAP: u64 = 261u64
+
+priv const IH_DIR_EXPORT: u64 = 0u64
+priv const IH_DIR_IMPORT: u64 = 1u64
+priv const IH_DIR_SECURITY: u64 = 4u64
+priv const IH_DIR_BASERELOC: u64 = 5u64
+priv const IH_DIR_DEBUG: u64 = 6u64
+priv const IH_DIR_CONFIG: u64 = 10u64
+priv const IH_DIR_BOUND_IMPORT: u64 = 11u64
+priv const IH_DIR_IAT: u64 = 12u64
+priv const IH_DIR_COM_DESCRIPTOR: u64 = 14u64
+
+priv const IH_MACHINE_I386: u16 = 0x014Cu16
+priv const IH_MACHINE_AMD64: u16 = 0x8664u16
+priv const IH_FILE_RELOCS_STRIPPED: u16 = 0x0001u16
+priv const IH_FILE_DEBUG_STRIPPED: u16 = 0x0200u16
+priv const IH_FILE_SYSTEM: u16 = 0x1000u16
+priv const IH_DLLCHAR_DYNAMIC_BASE: u16 = 0x0040u16
+priv const IH_SCN_CNT_CODE: u32 = 0x0000_0020u32
+priv const IH_SCN_MEM_EXECUTE: u32 = 0x2000_0000u32
+
+priv const CHECKSUM_OPEN_FAILURE: u32 = 1u32
+priv const CHECKSUM_MAP_FAILURE: u32 = 2u32
+priv const CHECKSUM_MAPVIEW_FAILURE: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+priv struct IhRange {
+    start: u64
+    end: u64
+}
+
+priv struct IhSection {
+    name: [u8; 8]
+    raw: IhRange
+    rva: u32
+    flags: u32
+}
+
+priv struct IhLayout {
+    nt: u64
+    pe64: bool
+    table_start: u64
+    table_end: u64
+    sections: Vec<IhSection>
+    raw_end: u64
+    directories: u64
+    dir_count: u64
+    headers: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct IhImport {
+    descriptor: u64
+    lookup: IhRange
+    iat: IhRange
+}
+
+priv struct IhSnapshot {
+    handle: u64
+    identity: u64
+    owned: bool
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv struct IhChecksums {
+    nt_offset: Option<u64>
+    original: u32
+    calculated: u32
+}
+
+priv fn ih_finish(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn ih_buffer(addr: u64, len: u64, write: bool) -> Result<(), u32> needs { DiagWmi3Host } {
+    if addr == 0u64 || checked_add64(addr, len).is_none() || !DiagWmi3Host.is_accessible(addr, len, write) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn ih_callback_ok(cb: u64) -> bool needs { DiagWmi3Host } {
+    cb != 0u64 && DiagWmi3Host.is_callable(cb)
+}
+
+priv fn ih_word(bytes: [u8], off: u64) -> Result<u16, u32> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .Err(IH_BAD_IMAGE) }
+    if end > bytes.len() { return .Err(IH_BAD_IMAGE) }
+    .Ok(std.bytes.load_u16_le(bytes, off))
+}
+
+priv fn ih_dword(bytes: [u8], off: u64) -> Result<u32, u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .Err(IH_BAD_IMAGE) }
+    if end > bytes.len() { return .Err(IH_BAD_IMAGE) }
+    .Ok(std.bytes.load_u32_le(bytes, off))
+}
+
+priv fn ih_qword(bytes: [u8], off: u64) -> Result<u64, u32> {
+    let .Some(end) = checked_add64(off, 8u64) else { return .Err(IH_BAD_IMAGE) }
+    if end > bytes.len() { return .Err(IH_BAD_IMAGE) }
+    .Ok(std.bytes.load_u64_le(bytes, off))
+}
+
+priv fn ih_put_word(mut bytes: Vec<u8>, off: u64, val: u16) {
+    bytes[off] = (val & 0xFFu16).to_u8()
+    bytes[off + 1u64] = ((val >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn ih_set_dword(mut bytes: Vec<u8>, off: u64, val: u32) -> Result<(), u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .Err(IH_BAD_IMAGE) }
+    if end > bytes.len() { return .Err(IH_BAD_IMAGE) }
+    bytes[off] = (val & 0xFFu32).to_u8()
+    bytes[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    bytes[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    bytes[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+    .Ok(())
+}
+
+priv fn ih_set_qword(mut bytes: Vec<u8>, off: u64, val: u64) -> Result<(), u32> {
+    let .Some(end) = checked_add64(off, 8u64) else { return .Err(IH_BAD_IMAGE) }
+    if end > bytes.len() { return .Err(IH_BAD_IMAGE) }
+    for i in 0u64..8u64 {
+        bytes[off + i] = ((val >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    .Ok(())
+}
+
+priv fn ih_sort_ranges(mut ranges: Vec<IhRange>) {
+    ranges.sort_by { a, b =>
+        if a.start < b.start { std.Ordering.Less }
+        else if a.start > b.start { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+}
+
+priv fn ih_ranges_overlap(ranges: [IhRange]) -> bool {
+    if ranges.len() < 2u64 { return false }
+    for i in 0u64..(ranges.len() - 1u64) {
+        if ranges[i].end > ranges[i + 1u64].start { return true }
+    }
+    false
+}
+
+priv fn ih_span_overlaps(a: IhRange, b: IhRange) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+priv fn ih_layout_parse(data: [u8]) -> Result<IhLayout, u32> {
+    if data.len() < 64u64 { return .Err(IH_BAD_IMAGE) }
+    if data[0u64] != 0x4Du8 || data[1u64] != 0x5Au8 { return .Err(IH_BAD_IMAGE) }
+    let .Ok(nt32) = ih_dword(data, 60u64) else { return .Err(IH_BAD_IMAGE) }
+    let nt = nt32.to_u64()
+    if nt < 64u64 || nt + 4u64 > data.len() { return .Err(IH_BAD_IMAGE) }
+    let pe_sig: [u8; 4] = [0x50u8, 0x45u8, 0u8, 0u8]
+    if !bytes_eq_lit(data, nt, pe_sig) { return .Err(IH_BAD_IMAGE) }
+    let opt = nt + 24u64
+    let .Ok(magic) = ih_word(data, opt) else { return .Err(IH_BAD_IMAGE) }
+    let pe64 = if magic == 0x010Bu16 { false } else if magic == 0x020Bu16 { true } else { return .Err(IH_BAD_IMAGE) }
+    let directories = opt + (if pe64 { 112u64 } else { 96u64 })
+    let .Ok(cnt32) = ih_dword(data, directories - 4u64) else { return .Err(IH_BAD_IMAGE) }
+    let dir_count = cnt32.to_u64()
+    let .Ok(opt_sz) = ih_word(data, nt + 20u64) else { return .Err(IH_BAD_IMAGE) }
+    let first = opt + opt_sz.to_u64()
+    let .Ok(n16) = ih_word(data, nt + 6u64) else { return .Err(IH_BAD_IMAGE) }
+    let n = n16.to_u64()
+    let end = first + 40u64 * n
+    let .Ok(hdr32) = ih_dword(data, opt + 60u64) else { return .Err(IH_BAD_IMAGE) }
+    let headers = hdr32.to_u64()
+    let .Some(dd_bytes) = checked_mul64(dir_count, 8u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Some(dd_end) = checked_add64(directories, dd_bytes) else { return .Err(IH_BAD_IMAGE) }
+    if n > 96u64 || dd_end > first || headers < end || headers > data.len() {
+        return .Err(IH_BAD_IMAGE)
+    }
+    let raw_end = headers
+    let sections: Vec<IhSection> = Vec.with_capacity(n)
+    let occupied: Vec<IhRange> = []
+    let virtual_end = hdr32
+    for i in 0u64..n {
+        let row = first + i * 40u64
+        let .Ok(rva) = ih_dword(data, row + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(raw_len) = ih_dword(data, row + 16u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(vsize) = ih_dword(data, row + 8u64) else { return .Err(IH_BAD_IMAGE) }
+        let len = max_u32(vsize, raw_len)
+        if len != 0u32 {
+            if rva < virtual_end { return .Err(IH_BAD_IMAGE) }
+            let .Some(ve) = checked_add32(rva, len) else { return .Err(IH_BAD_IMAGE) }
+            virtual_end = ve
+        }
+        let .Ok(start32) = ih_dword(data, row + 20u64) else { return .Err(IH_BAD_IMAGE) }
+        let start = start32.to_u64()
+        let raw = if raw_len == 0u32 {
+            IhRange { start: 0u64, end: 0u64 }
+        } else {
+            let .Some(re) = checked_add64(start, raw_len.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+            IhRange { start, end: re }
+        }
+        if raw.end > raw.start {
+            if raw.start < headers || raw.end > data.len() { return .Err(IH_BAD_IMAGE) }
+            raw_end = max_u64(raw_end, raw.end)
+            occupied.push(raw)
+        }
+        let .Ok(flags) = ih_dword(data, row + 36u64) else { return .Err(IH_BAD_IMAGE) }
+        let name: [u8; 8] = [
+            data[row], data[row + 1u64], data[row + 2u64], data[row + 3u64],
+            data[row + 4u64], data[row + 5u64], data[row + 6u64], data[row + 7u64],
+        ]
+        sections.push(IhSection { name, raw, rva, flags })
+    }
+    ih_sort_ranges(mut occupied)
+    if ih_ranges_overlap(occupied.view_of()) { return .Err(IH_BAD_IMAGE) }
+    .Ok(IhLayout {
+        nt, pe64, table_start: first, table_end: end, sections, raw_end, directories, dir_count, headers,
+    })
+}
+
+priv fn ih_layout_machine(l: IhLayout, data: [u8]) -> Result<u16, u32> {
+    let .Ok(m) = ih_word(data, l.nt + 4u64) else { return .Err(IH_BAD_IMAGE) }
+    if (m == IH_MACHINE_AMD64 && l.pe64) || (m == IH_MACHINE_I386 && !l.pe64) {
+        return .Ok(m)
+    }
+    .Err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn ih_layout_image_size(l: IhLayout, data: [u8]) -> Result<u32, u32> {
+    let .Ok(size) = ih_dword(data, l.nt + 80u64) else { return .Err(IH_BAD_IMAGE) }
+    if size.to_u64() < l.headers { return .Err(IH_BAD_IMAGE) }
+    for i in 0u64..l.sections.len() {
+        let row = l.table_start + i * 40u64
+        let .Ok(vsize) = ih_dword(data, row + 8u64) else { return .Err(IH_BAD_IMAGE) }
+        let sec = l.sections[i]
+        let length = max_u32(vsize, (sec.raw.end - sec.raw.start).to_u32())
+        let .Some(end) = checked_add32(sec.rva, length) else { return .Err(IH_BAD_IMAGE) }
+        if end > size { return .Err(IH_BAD_IMAGE) }
+    }
+    .Ok(size)
+}
+
+priv fn ih_layout_width(l: IhLayout) -> u64 {
+    if l.pe64 { 8u64 } else { 4u64 }
+}
+
+priv fn ih_layout_base_field(l: IhLayout) -> u64 {
+    l.nt + 56u64 - ih_layout_width(l)
+}
+
+priv fn ih_layout_value(l: IhLayout, data: [u8], off: u64) -> Result<u64, u32> {
+    if l.pe64 {
+        ih_qword(data, off)
+    } else {
+        match ih_dword(data, off) {
+            .Ok(v) => .Ok(v.to_u64())
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+priv fn ih_layout_set_value(l: IhLayout, mut data: Vec<u8>, off: u64, val: u64) -> Result<(), u32> {
+    if l.pe64 {
+        ih_set_qword(mut data, off, val)
+    } else {
+        if val > 0xFFFF_FFFFu64 { return .Err(IH_BAD_IMAGE) }
+        ih_set_dword(mut data, off, val.to_u32())
+    }
+}
+
+priv fn ih_layout_field(l: IhLayout, index: u64) -> Result<u64, u32> {
+    if index >= l.dir_count { return .Err(IH_BAD_IMAGE) }
+    .Ok(l.directories + 8u64 * index)
+}
+
+priv fn ih_layout_dir(l: IhLayout, data: [u8], index: u64) -> Result<(u32, u32), u32> {
+    if index >= l.dir_count { return .Ok((0u32, 0u32)) }
+    let at = l.directories + 8u64 * index
+    let .Ok(rva) = ih_dword(data, at) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(sz) = ih_dword(data, at + 4u64) else { return .Err(IH_BAD_IMAGE) }
+    .Ok((rva, sz))
+}
+
+priv fn ih_layout_require_unsigned(l: IhLayout, data: [u8]) -> Result<(), u32> {
+    let .Ok((a, b)) = ih_layout_dir(l, data, IH_DIR_SECURITY) else { return .Err(IH_BAD_IMAGE) }
+    if a != 0u32 || b != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(())
+}
+
+priv fn ih_layout_tail(l: IhLayout, rva: u32) -> Result<IhRange, u32> {
+    if rva.to_u64() < l.headers {
+        return .Ok(IhRange { start: rva.to_u64(), end: l.headers })
+    }
+    for i in 0u64..l.sections.len() {
+        let s = l.sections[i]
+        if rva >= s.rva {
+            let delta = (rva - s.rva).to_u64()
+            let at = s.raw.start + delta
+            if at < s.raw.end {
+                return .Ok(IhRange { start: at, end: s.raw.end })
+            }
+        }
+    }
+    .Err(IH_BAD_IMAGE)
+}
+
+priv fn ih_layout_offset(l: IhLayout, rva: u32, len: u64) -> Result<u64, u32> {
+    let .Ok(r) = ih_layout_tail(l, rva) else { return .Err(IH_BAD_IMAGE) }
+    if r.end - r.start < len { return .Err(IH_BAD_IMAGE) }
+    .Ok(r.start)
+}
+
+priv fn ih_layout_imports(l: IhLayout, data: [u8]) -> Result<Vec<IhImport>, u32> {
+    let .Ok((start, len)) = ih_layout_dir(l, data, IH_DIR_IMPORT) else { return .Err(IH_BAD_IMAGE) }
+    if start == 0u32 && len == 0u32 { return .Ok([]) }
+    let .Ok(off) = ih_layout_offset(l, start, len.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+    let width = ih_layout_width(l)
+    let imports: Vec<IhImport> = []
+    let budget = data.len() / width
+    let item = off
+    let limit = off + len.to_u64()
+    while item + 20u64 <= limit {
+        let .Ok(lookup) = ih_dword(data, item) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(name) = ih_dword(data, item + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(first) = ih_dword(data, item + 16u64) else { return .Err(IH_BAD_IMAGE) }
+        if lookup == 0u32 && name == 0u32 && first == 0u32 { return .Ok(move imports) }
+        if first == 0u32 || name == 0u32 || imports.len() >= 4096u64 { return .Err(IH_BAD_IMAGE) }
+        let src_rva = if lookup == 0u32 { first } else { lookup }
+        let .Ok(source) = ih_layout_tail(l, src_rva) else { return .Err(IH_BAD_IMAGE) }
+        let used: u64 = 0u64
+        let saw_zero = false
+        while source.start + used + width <= source.end {
+            if budget == 0u64 { return .Err(IH_BAD_IMAGE) }
+            budget -= 1u64
+            let all_zero = true
+            for k in 0u64..width {
+                if data[source.start + used + k] != 0u8 {
+                    all_zero = false
+                    break
+                }
+            }
+            used += width
+            if all_zero {
+                saw_zero = true
+                break
+            }
+        }
+        if used == 0u64 || !saw_zero { return .Err(IH_BAD_IMAGE) }
+        let .Ok(dest) = ih_layout_offset(l, first, used) else { return .Err(IH_BAD_IMAGE) }
+        imports.push(IhImport {
+            descriptor: item
+            lookup: IhRange { start: source.start, end: source.start + used }
+            iat: IhRange { start: dest, end: dest + used }
+        })
+        item += 20u64
+    }
+    .Err(IH_BAD_IMAGE)
+}
+
+// ---------------------------------------------------------------------------
+// Path validation & bounded ANSI readers (matching dbghelp/paths_local.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ih_read_u8_unit(ptr: u64, cap: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if ptr == 0u64 { return .Ok("") }
+    let limit = match DiagWmi3Host.first_inaccessible(ptr, cap, false) {
+        .Some(end) => sat_sub64(end, ptr)
+        .None => cap
+    }
+    let bytes: Vec<u8> = []
+    for i in 0u64..limit {
+        let .Some(b) = guest_rd_u8(ptr + i) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if b == 0u8 { break }
+        bytes.push(b)
+    }
+    if bytes.len() == limit {
+        return .Err(if limit < cap { ERROR_INVALID_PARAMETER } else { ERROR_FILENAME_EXCED_RANGE })
+    }
+    let s = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return .Err(ERROR_NO_UNICODE_TRANSLATION)
+    }
+    .Ok(move s)
+}
+
+priv fn ih_read_u8_input(ptr: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let s = match ih_read_u8_unit(ptr, IH_PATH_CAP) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if s.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(move s)
+}
+
+priv fn ih_encode_u8_output(text: str) -> Result<Vec<u8>, u32> {
+    if text.len() + 1u64 > IH_PATH_CAP { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+    let out = vec_str_bytes(text)
+    out.push(0u8)
+    .Ok(move out)
+}
+
+priv fn ih_local_component(name: str) -> Result<(), u32> {
+    if name.is_empty() { return .Err(ERROR_INVALID_NAME) }
+    let last = name.byte(name.len() - 1u64)
+    if last == 0x2Eu8 || last == 0x20u8 { return .Err(ERROR_INVALID_NAME) }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 0x5Cu8 || b == 0x2Fu8 || b == 0x3Au8 || b == 0x3Fu8
+            || b == 0x2Au8 || b == 0x7Cu8 || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8 {
+            return .Err(ERROR_INVALID_NAME)
+        }
+    }
+    let dot_pos = str_find_byte(name, 0x2Eu8) ?? name.len()
+    let stem = to_ascii_upper(str_trim_end_byte(name[0u64..dot_pos], 0x20u8))
+    if stem == "CON" || stem == r#"CONIN$"# || stem == r#"CONOUT$"# || stem == "NUL"
+        || stem == "AUX" || stem == "PRN" {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let rest_opt: Option<str> = if stem.starts_with("COM") || stem.starts_with("LPT") {
+        .Some(stem[3u64..stem.len()].clone())
+    } else {
+        .None
+    }
+    if rest_opt is .Some(num) {
+        if num == "1" || num == "2" || num == "3" || num == "4" || num == "5"
+            || num == "6" || num == "7" || num == "8" || num == "9"
+            || num == "¹" || num == "²" || num == "³" {
+            return .Err(ERROR_INVALID_NAME)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ih_normalize_drive_path(name: str) -> Option<str> {
+    if name.len() < 3u64 { return .None }
+    let d = name.byte(0u64)
+    if !std.text.is_ascii_alpha(d) || name.byte(1u64) != 0x3Au8 || name.byte(2u64) != 0x5Cu8 {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let tail = name[3u64..name.len()].clone()
+    let raw_parts = tail.split("\\")
+    for p in raw_parts {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if parts.len() > 0u64 { let _ = (try parts.pop()) }
+            continue
+        }
+        parts.push(p.clone())
+    }
+    let out = name[0u64..3u64].clone()
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push("\\") }
+        out.push(parts[i])
+    }
+    .Some(move out)
+}
+
+priv fn ih_absolute_local(raw: str) -> Result<str, u32> needs { DiagWmi3Host } {
+    let name = raw.replace("/", "\\")
+    if name.is_empty() || name.starts_with("\\\\") || name.starts_with("\\??\\")
+        || starts_with_ci(name, "\\Device\\") {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let full = match DiagWmi3Host.absolute_win_path(name) {
+        .Some(p) => p
+        .None => match ih_normalize_drive_path(name) {
+            .Some(p) => p
+            .None => return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    if full.len() < 3u64 || !std.text.is_ascii_alpha(full.byte(0u64))
+        || full.byte(1u64) != 0x3Au8 || full.byte(2u64) != 0x5Cu8 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let pct: u64 = 0u64
+    for i in 0u64..full.len() {
+        if full.byte(i) == 0x25u8 { pct += 1u64 }
+    }
+    if pct > 1u64 { return .Err(ERROR_INVALID_NAME) }
+    if win32_rt_base.utf16_code_unit_len(full) >= IH_PATH_CAP {
+        return .Err(ERROR_FILENAME_EXCED_RANGE)
+    }
+    let tail = full[3u64..full.len()].clone()
+    let comps = tail.split("\\")
+    for c in comps {
+        if c.is_empty() { continue }
+        if ih_local_component(c) is .Err(e) { return .Err(e) }
+    }
+    .Ok(move full)
+}
+
+// ---------------------------------------------------------------------------
+// File snapshot & transactional commit (matching imagehlp/disk.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ih_validate_info(info: HostFileInfo, writing: bool) -> Result<u64, u32> {
+    if !info.is_disk { return .Err(ERROR_INVALID_HANDLE) }
+    if !info.can_read { return .Err(ERROR_ACCESS_DENIED) }
+    if info.is_overlapped { return .Err(ERROR_NOT_SUPPORTED) }
+    if writing && !info.is_detached { return .Err(ERROR_NOT_SUPPORTED) }
+    if writing && (!info.can_write || info.is_append || !info.is_single_link || info.is_protected) {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    if info.size > IH_MAX_BYTES { return .Err(IH_TOO_LARGE) }
+    .Ok(info.size)
+}
+
+priv fn ih_snapshot_read(handle: u64, writing: bool) -> Result<IhSnapshot, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let .Some(info) = DiagWmi3Host.file_info(handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    let len = match ih_validate_info(info, writing) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if DiagWmi3Host.file_lock(handle, false) is .Err(e) { return .Err(e) }
+    let data = DiagWmi3Host.file_pread(handle, 0u64, len)
+    let after_info = DiagWmi3Host.file_info(handle)
+    let saved = get_last_error()
+    DiagWmi3Host.file_unlock(handle)
+    set_last_error(saved)
+    let bytes = match move data {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(ai) = after_info else { return .Err(ERROR_SHARING_VIOLATION) }
+    if bytes.len() != len || ai.size != len { return .Err(ERROR_SHARING_VIOLATION) }
+    .Ok(IhSnapshot { handle, identity: info.identity, owned: false, bytes })
+}
+
+priv fn ih_snapshot_open(win_path: str, writing: bool) -> Result<IhSnapshot, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if DiagWmi3Host.file_check_local(win_path) is .Err(e) { return .Err(e) }
+    let h = match DiagWmi3Host.file_open_local(win_path, writing) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match ih_snapshot_read(h, writing) {
+        .Ok(snap) => .Ok(IhSnapshot { handle: snap.handle, identity: snap.identity, owned: true, bytes: snap.bytes })
+        .Err(e) => {
+            let saved = get_last_error()
+            DiagWmi3Host.close_handle(h)
+            set_last_error(saved)
+            .Err(e)
+        }
+    }
+}
+
+priv fn ih_snapshot_close(snap: IhSnapshot) needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if snap.owned && snap.handle != 0u64 {
+        let saved = get_last_error()
+        DiagWmi3Host.close_handle(snap.handle)
+        set_last_error(saved)
+    }
+}
+
+priv fn ih_check_contents(snap: IhSnapshot, writing: bool) -> Result<(), u32> needs { DiagWmi3Host } {
+    let .Some(info) = DiagWmi3Host.file_info(snap.handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    if info.identity != snap.identity { return .Err(ERROR_INVALID_HANDLE) }
+    let len = match ih_validate_info(info, writing) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if len != snap.bytes.len() { return .Err(ERROR_SHARING_VIOLATION) }
+    let pos: u64 = 0u64
+    while pos < len {
+        let take = min_u64(IH_CHUNK, len - pos)
+        let chunk = match DiagWmi3Host.file_pread(snap.handle, pos, take) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        if chunk.len() != take { return .Err(ERROR_SHARING_VIOLATION) }
+        for i in 0u64..take {
+            if chunk[i] != snap.bytes[pos + i] { return .Err(ERROR_SHARING_VIOLATION) }
+        }
+        pos += take
+    }
+    .Ok(())
+}
+
+priv fn ih_write_changed(handle: u64, old: [u8], new_data: [u8]) -> Result<(), u32> needs { DiagWmi3Host } {
+    let n_chunks = if new_data.len() == 0u64 { 0u64 } else { (new_data.len() + IH_CHUNK - 1u64) / IH_CHUNK }
+    let idx = n_chunks
+    while idx > 0u64 {
+        idx -= 1u64
+        let start = idx * IH_CHUNK
+        let end = min_u64(start + IH_CHUNK, new_data.len())
+        let same = end <= old.len()
+        if same {
+            for k in start..end {
+                if old[k] != new_data[k] {
+                    same = false
+                    break
+                }
+            }
+        }
+        if !same {
+            let chunk: Vec<u8> = Vec.with_capacity(end - start)
+            vec_extend_range(mut chunk, new_data, start, end)
+            if DiagWmi3Host.file_pwrite(handle, start, chunk.view_of()) is .Err(e) { return .Err(e) }
+        }
+    }
+    if old.len() != new_data.len() {
+        if DiagWmi3Host.file_set_len(handle, new_data.len()) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv struct IhCommitItem {
+    handle: u64
+    identity: u64
+    old_bytes: Vec<u8>
+    new_bytes: Option<Vec<u8>>
+}
+
+priv fn ih_unlock_all(locked: [u64]) needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let saved = get_last_error()
+    for i in 0u64..locked.len() {
+        DiagWmi3Host.file_unlock(locked[i])
+    }
+    set_last_error(saved)
+}
+
+priv fn ih_commit_set(items: [IhCommitItem]) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let locked: Vec<u64> = []
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let is_wr = match it.new_bytes {
+            .Some(nb) => {
+                if nb.len() > IH_MAX_BYTES {
+                    ih_unlock_all(locked.view_of())
+                    return .Err(IH_TOO_LARGE)
+                }
+                true
+            }
+            .None => false
+        }
+        if DiagWmi3Host.file_lock(it.handle, is_wr) is .Err(e) {
+            ih_unlock_all(locked.view_of())
+            return .Err(e)
+        }
+        locked.push(it.handle)
+    }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let snap = IhSnapshot {
+            handle: it.handle, identity: it.identity, owned: false, bytes: it.old_bytes.clone(),
+        }
+        if ih_check_contents(snap, it.new_bytes.is_some()) is .Err(e) {
+            ih_unlock_all(locked.view_of())
+            return .Err(e)
+        }
+    }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        let .Some(after) = it.new_bytes else { continue }
+        if ih_write_changed(it.handle, it.old_bytes.view_of(), after.view_of()) is .Err(err) {
+            let failed = false
+            let r = i + 1u64
+            while r > 0u64 {
+                r -= 1u64
+                let prev = items[r]
+                if prev.new_bytes is .Some(upd) {
+                    if ih_write_changed(prev.handle, upd.view_of(), prev.old_bytes.view_of()) is .Err(_) {
+                        failed = true
+                    }
+                }
+            }
+            ih_unlock_all(locked.view_of())
+            return .Err(if failed { ERROR_GEN_FAILURE } else { err })
+        }
+    }
+    ih_unlock_all(locked.view_of())
+    .Ok(())
+}
+
+priv fn ih_snapshot_commit(snap: IhSnapshot, after: [u8]) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let nb: Vec<u8> = Vec.with_capacity(after.len())
+    vec_extend_range(mut nb, after, 0u64, after.len())
+    let items: Vec<IhCommitItem> = []
+    items.push(IhCommitItem {
+        handle: snap.handle, identity: snap.identity, old_bytes: snap.bytes.clone(), new_bytes: .Some(move nb),
+    })
+    ih_commit_set(items.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// PE Checksum (matching imagehlp/checksum.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ih_parse_nt_checksum_hdr(dos: [u8], nt: [u8], len: u64) -> Option<(u64, u32)> {
+    if dos.len() < 64u64 || dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return .None }
+    let at = std.bytes.load_u32_le(dos, 60u64).to_u64()
+    if at == 0u64 || at + 92u64 > len || nt.len() < 92u64 { return .None }
+    let pe_sig: [u8; 4] = [0x50u8, 0x45u8, 0u8, 0u8]
+    if !bytes_eq_lit(nt, 0u64, pe_sig) { return .None }
+    let magic = std.bytes.load_u16_le(nt, 24u64)
+    if magic != 0x010Bu16 && magic != 0x020Bu16 { return .None }
+    .Some((at, std.bytes.load_u32_le(nt, 88u64)))
+}
+
+priv fn ih_accumulate_chunk(sum_in: u64, buf: [u8], pos: u64, nt_off: Option<u64>) -> u64 {
+    let sum = sum_in
+    let take = buf.len()
+    let cs_first = match nt_off {
+        .Some(nt) => min_u64(sat_sub64(nt + 88u64, pos), take)
+        .None => take
+    }
+    let cs_end = match nt_off {
+        .Some(nt) => min_u64(sat_sub64(nt + 92u64, pos), take)
+        .None => take
+    }
+    let i: u64 = 0u64
+    while i + 2u64 <= take {
+        let lo = if i >= cs_first && i < cs_end { 0u64 } else { buf[i].to_u64() }
+        let hi = if (i + 1u64) >= cs_first && (i + 1u64) < cs_end { 0u64 } else { buf[i + 1u64].to_u64() }
+        sum += lo | (hi << 8u64)
+        i += 2u64
+    }
+    if i < take {
+        let last = if i >= cs_first && i < cs_end { 0u64 } else { buf[i].to_u64() }
+        sum += last
+    }
+    sum
+}
+
+priv fn ih_fold_checksum(sum_in: u64, length: u32) -> u32 {
+    let sum = sum_in
+    while sum > 0xFFFFu64 {
+        sum = (sum >> 16u64) + (sum & 0xFFFFu64)
+    }
+    wrap_add32(low_u32(sum), length)
+}
+
+priv fn ih_calc_checksum_slice(bytes: [u8]) -> Option<IhChecksums> {
+    if bytes.len() > 0xFFFF_FFFFu64 { return .None }
+    let len = bytes.len()
+    let nt_off: Option<u64> = .None
+    let original: u32 = 0u32
+    if len >= 64u64 && bytes[0u64] == 0x4Du8 && bytes[1u64] == 0x5Au8 {
+        let at = std.bytes.load_u32_le(bytes, 60u64).to_u64()
+        if at != 0u64 && at + 92u64 <= len {
+            let pe_sig: [u8; 4] = [0x50u8, 0x45u8, 0u8, 0u8]
+            let magic = std.bytes.load_u16_le(bytes, at + 24u64)
+            if bytes_eq_lit(bytes, at, pe_sig) && (magic == 0x010Bu16 || magic == 0x020Bu16) {
+                nt_off = .Some(at)
+                original = std.bytes.load_u32_le(bytes, at + 88u64)
+            }
+        }
+    }
+    let sum = ih_accumulate_chunk(0u64, bytes, 0u64, nt_off)
+    .Some(IhChecksums { nt_offset: nt_off, original, calculated: ih_fold_checksum(sum, len.to_u32()) })
+}
+
+priv fn ih_bytes_checksum(bytes: [u8]) -> Option<u32> {
+    let .Some(c) = ih_calc_checksum_slice(bytes) else { return .None }
+    if c.nt_offset.is_none() { return .None }
+    .Some(c.calculated)
+}
+
+priv fn ih_update_checksum(mut bytes: Vec<u8>, nt: u64) -> Result<(), u32> {
+    let .Some(val) = ih_bytes_checksum(bytes.view_of()) else { return .Err(IH_BAD_IMAGE) }
+    ih_set_dword(mut bytes, nt + 88u64, val)
+}
+
+priv fn ih_checksum_mapped_file(base: u64, file_length: u32, header_sum_va: u64, checksum_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if base == 0u64 || file_length == 0u32 || header_sum_va == 0u64 || checksum_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let len = file_length.to_u64()
+    if checked_add64(base, len).is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let nt_off: Option<u64> = .None
+    let original: u32 = 0u32
+    if len >= 64u64 {
+        let .Some(dos) = safe_read_checked(base, 64u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        if dos[0u64] == 0x4Du8 && dos[1u64] == 0x5Au8 {
+            let at = std.bytes.load_u32_le(dos.view_of(), 60u64).to_u64()
+            if at != 0u64 && at + 92u64 <= len {
+                let .Some(nt) = safe_read_checked(base + at, 92u64) else {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return 0u64
+                }
+                if ih_parse_nt_checksum_hdr(dos.view_of(), nt.view_of(), len) is .Some((off, orig)) {
+                    nt_off = .Some(off)
+                    original = orig
+                }
+            }
+        }
+    }
+    let sum: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < len {
+        let take = min_u64(IH_CHUNK, len - pos)
+        let .Some(chunk) = safe_read_checked(base + pos, take) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        sum = ih_accumulate_chunk(sum, chunk.view_of(), pos, nt_off)
+        pos += take
+    }
+    let calc = ih_fold_checksum(sum, file_length)
+    let _ = guest_wr_u32(header_sum_va, original)
+    let _ = guest_wr_u32(checksum_va, calc)
+    match nt_off {
+        .Some(at) => base + at
+        .None => 0u64
+    }
+}
+
+priv fn ih_checksum_file_handle(handle: u64) -> Result<IhChecksums, u32> needs { DiagWmi3Host } {
+    let .Some(info) = DiagWmi3Host.file_info(handle) else { return .Err(CHECKSUM_OPEN_FAILURE) }
+    if !info.is_regular || info.size == 0u64 || info.size > 0xFFFF_FFFFu64 {
+        return .Err(CHECKSUM_MAP_FAILURE)
+    }
+    let len = info.size
+    let nt_off: Option<u64> = .None
+    let original: u32 = 0u32
+    if len >= 64u64 {
+        let .Ok(dos) = DiagWmi3Host.file_pread(handle, 0u64, 64u64) else {
+            return .Err(CHECKSUM_MAPVIEW_FAILURE)
+        }
+        if dos.len() != 64u64 { return .Err(CHECKSUM_MAPVIEW_FAILURE) }
+        if dos[0u64] == 0x4Du8 && dos[1u64] == 0x5Au8 {
+            let at = std.bytes.load_u32_le(dos.view_of(), 60u64).to_u64()
+            if at != 0u64 && at + 92u64 <= len {
+                let .Ok(nt) = DiagWmi3Host.file_pread(handle, at, 92u64) else {
+                    return .Err(CHECKSUM_MAPVIEW_FAILURE)
+                }
+                if nt.len() != 92u64 { return .Err(CHECKSUM_MAPVIEW_FAILURE) }
+                if ih_parse_nt_checksum_hdr(dos.view_of(), nt.view_of(), len) is .Some((off, orig)) {
+                    nt_off = .Some(off)
+                    original = orig
+                }
+            }
+        }
+    }
+    let sum: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < len {
+        let take = min_u64(IH_CHUNK, len - pos)
+        let .Ok(chunk) = DiagWmi3Host.file_pread(handle, pos, take) else {
+            return .Err(CHECKSUM_MAPVIEW_FAILURE)
+        }
+        if chunk.len() != take { return .Err(CHECKSUM_MAPVIEW_FAILURE) }
+        sum = ih_accumulate_chunk(sum, chunk.view_of(), pos, nt_off)
+        pos += take
+    }
+    .Ok(IhChecksums { nt_offset: nt_off, original, calculated: ih_fold_checksum(sum, len.to_u32()) })
+}
+
+priv fn ih_map_file_and_checksum_path(win_path: str, header_sum_va: u64, checksum_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if header_sum_va == 0u64 || checksum_va == 0u64 { return CHECKSUM_MAPVIEW_FAILURE }
+    let .Ok(handle) = DiagWmi3Host.file_open_local(win_path, false) else {
+        return CHECKSUM_OPEN_FAILURE
+    }
+    let res = ih_checksum_file_handle(handle)
+    DiagWmi3Host.close_handle(handle)
+    match res {
+        .Ok(sums) => {
+            let _ = guest_wr_u32(header_sum_va, sums.original)
+            let _ = guest_wr_u32(checksum_va, sums.calculated)
+            0u32
+        }
+        .Err(code) => code
+    }
+}
+
+priv fn ih_map_file_and_checksum_w(filename_va: u64, header_sum_va: u64, checksum_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let .Some(path) = read_wide_z_opt(filename_va, MAX_GUEST_STR) else { return CHECKSUM_OPEN_FAILURE }
+    ih_map_file_and_checksum_path(path, header_sum_va, checksum_va)
+}
+
+priv fn ih_map_file_and_checksum_a(filename_va: u64, header_sum_va: u64, checksum_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let .Some(path) = read_ansi_z_opt(filename_va, MAX_GUEST_STR) else { return CHECKSUM_OPEN_FAILURE }
+    ih_map_file_and_checksum_path(path, header_sum_va, checksum_va)
+}

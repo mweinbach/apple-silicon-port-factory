@@ -1,0 +1,1288 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imagehlp/{codeview,rebase,separate}.rs.
+// References Wine 12.0-rc2 include/wine/mscvpdb.h (Copyright 1996 Eric Youngdale,
+// 1999-2000 Ulrich Weigand, 2004 Eric Pouech) and dlls/imagehlp/modify.c
+// (Copyright 1998 Patrik Stridvall).
+
+/// Legacy CodeView stripping (`RemovePrivateCvSymbolic{,Ex}`), PE rebasing &
+/// relocation removal (`ReBaseImage{,64}`, `RemoveRelocations`), and separate
+/// `.dbg` file management (`SplitSymbols`, `UpdateDebugInfoFile{,Ex}`).
+namespace win32_t3_diag_wmi_3
+
+// ---------------------------------------------------------------------------
+// CodeView NB09/NB11 stripping (matching imagehlp/codeview.rs)
+// ---------------------------------------------------------------------------
+
+priv const CV_MAX: u64 = 32u64 * 1024u64 * 1024u64
+priv const CV_DIR_LEN: u64 = 16u64
+priv const CV_ENTRY_LEN: u64 = 12u64
+priv const CV_GLOBAL_PUBLICS: u16 = 0x012Au16
+priv const CV_SEGMENT_MAP: u16 = 0x012Du16
+priv const CV_SEGMENT_NAMES: u16 = 0x012Eu16
+
+priv fn cv_offset(hdr: [u8]) -> Result<u64, u32> {
+    let nb09: [u8; 4] = [0x4Eu8, 0x42u8, 0x30u8, 0x39u8]
+    let nb11: [u8; 4] = [0x4Eu8, 0x42u8, 0x31u8, 0x31u8]
+    if !bytes_eq_lit(hdr, 0u64, nb09) && !bytes_eq_lit(hdr, 0u64, nb11) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let dir = match ih_dword(hdr, 4u64) {
+        .Ok(v) => v.to_u64()
+        .Err(_) => return .Err(ERROR_INVALID_DATA)
+    }
+    if dir < 8u64 || dir > CV_MAX - CV_DIR_LEN { return .Err(ERROR_INVALID_DATA) }
+    .Ok(dir)
+}
+
+priv fn cv_size(hdr: [u8], base: u64) -> Result<u64, u32> {
+    let .Ok(w0) = ih_word(hdr, 0u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(w2) = ih_word(hdr, 2u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(d8) = ih_dword(hdr, 8u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(d12) = ih_dword(hdr, 12u64) else { return .Err(ERROR_INVALID_DATA) }
+    if w0.to_u64() != CV_DIR_LEN || w2.to_u64() != CV_ENTRY_LEN || d8 != 0u32 || d12 != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Ok(cnt32) = ih_dword(hdr, 4u64) else { return .Err(ERROR_INVALID_DATA) }
+    let count = cnt32.to_u64()
+    if count > 65536u64 { return .Err(IH_TOO_LARGE) }
+    let length = base + CV_DIR_LEN + count * CV_ENTRY_LEN
+    if length > CV_MAX { return .Err(IH_TOO_LARGE) }
+    .Ok(length)
+}
+
+priv fn cv_validate_publics(data: [u8], start: u64, len: u64) -> Result<(), u32> {
+    if len < 16u64 { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(d4) = ih_dword(data, start + 4u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(d8) = ih_dword(data, start + 8u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(d12) = ih_dword(data, start + 12u64) else { return .Err(ERROR_INVALID_DATA) }
+    let end = 16u64 + d4.to_u64()
+    if end + d8.to_u64() + d12.to_u64() != len { return .Err(ERROR_INVALID_DATA) }
+    let at: u64 = 16u64
+    while at < end {
+        let .Ok(rlen) = ih_word(data, start + at) else { return .Err(ERROR_INVALID_DATA) }
+        let next = at + 2u64 + rlen.to_u64()
+        if next < at + 4u64 || next > end { return .Err(ERROR_INVALID_DATA) }
+        let rec_len = next - at
+        let .Ok(rid) = ih_word(data, start + at + 2u64) else { return .Err(ERROR_INVALID_DATA) }
+        if rid == 0x0203u16 || rid == 0x1009u16 {
+            let noff = if rid == 0x0203u16 { 12u64 } else { 14u64 }
+            if noff >= rec_len { return .Err(ERROR_INVALID_DATA) }
+            let nlen = data[start + at + noff].to_u64()
+            if noff + 1u64 + nlen > rec_len { return .Err(ERROR_INVALID_DATA) }
+        } else if rid == 0x110Eu16 {
+            if rec_len <= 14u64 { return .Err(ERROR_NOT_SUPPORTED) }
+            let has_nul = false
+            for k in 14u64..rec_len {
+                if data[start + at + k] == 0u8 { has_nul = true; break }
+            }
+            if !has_nul { return .Err(ERROR_NOT_SUPPORTED) }
+        } else if rid == 0x0402u16 {
+            for k in 4u64..rec_len {
+                let b = data[start + at + k]
+                if b != 0u8 && b != 255u8 { return .Err(ERROR_NOT_SUPPORTED) }
+            }
+        } else {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        at = next
+    }
+    .Ok(())
+}
+
+priv fn cv_is_private_sst(sst: u16) -> bool {
+    (sst >= 0x0120u16 && sst <= 0x0129u16) || sst == 0x012Bu16 || sst == 0x012Cu16
+        || sst == 0x012Fu16 || sst == 0x0133u16 || sst == 0x0134u16
+}
+
+priv fn ih_cv_strip(data: [u8]) -> Result<Vec<u8>, u32> {
+    if data.len() < 8u64 { return .Err(ERROR_NOT_SUPPORTED) }
+    let base = match cv_offset(data) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if base + CV_DIR_LEN > data.len() { return .Err(ERROR_INVALID_DATA) }
+    let hdr_slice: Vec<u8> = []
+    vec_extend_range(mut hdr_slice, data, base, base + CV_DIR_LEN)
+    let end = match cv_size(hdr_slice.view_of(), base) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if end > data.len() { return .Err(ERROR_INVALID_DATA) }
+    let keep_entries: Vec<u64> = []
+    let ranges: Vec<IhRange> = []
+    let ent_off = base + CV_DIR_LEN
+    while ent_off + CV_ENTRY_LEN <= end {
+        let .Ok(st32) = ih_dword(data, ent_off + 4u64) else { return .Err(ERROR_INVALID_DATA) }
+        let .Ok(ln32) = ih_dword(data, ent_off + 8u64) else { return .Err(ERROR_INVALID_DATA) }
+        let start = st32.to_u64()
+        let len = ln32.to_u64()
+        if start < 8u64 || start + len > base { return .Err(ERROR_INVALID_DATA) }
+        if len > 0u64 { ranges.push(IhRange { start, end: start + len }) }
+        let .Ok(sst) = ih_word(data, ent_off) else { return .Err(ERROR_INVALID_DATA) }
+        if sst == CV_GLOBAL_PUBLICS {
+            if cv_validate_publics(data, start, len) is .Err(e) { return .Err(e) }
+        } else if sst == CV_SEGMENT_MAP {
+            if len < 4u64 { return .Err(ERROR_INVALID_DATA) }
+            let .Ok(c0) = ih_word(data, start) else { return .Err(ERROR_INVALID_DATA) }
+            let .Ok(c2) = ih_word(data, start + 2u64) else { return .Err(ERROR_INVALID_DATA) }
+            if len != 4u64 + c0.to_u64() * 20u64 || c2 > c0 { return .Err(ERROR_INVALID_DATA) }
+        } else if sst == CV_SEGMENT_NAMES {
+            if len == 0u64 || data[start + len - 1u64] != 0u8 { return .Err(ERROR_NOT_SUPPORTED) }
+        } else if cv_is_private_sst(sst) {
+            ent_off += CV_ENTRY_LEN
+            continue
+        } else {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        keep_entries.push(ent_off)
+        ent_off += CV_ENTRY_LEN
+    }
+    ih_sort_ranges(mut ranges)
+    if ih_ranges_overlap(ranges.view_of()) { return .Err(ERROR_INVALID_DATA) }
+    let output: Vec<u8> = Vec.with_capacity(end + keep_entries.len() * 3u64 + 8u64)
+    vec_extend_range(mut output, data, 0u64, 8u64)
+    let rows: Vec<u8> = Vec.with_capacity(keep_entries.len() * CV_ENTRY_LEN)
+    for i in 0u64..keep_entries.len() {
+        let eo = keep_entries[i]
+        let .Ok(st32) = ih_dword(data, eo + 4u64) else { return .Err(ERROR_INVALID_DATA) }
+        let .Ok(ln32) = ih_dword(data, eo + 8u64) else { return .Err(ERROR_INVALID_DATA) }
+        vec_extend_range(mut rows, data, eo, eo + 4u64)
+        rows.push_u32_le(output.len().to_u32())
+        vec_extend_range(mut rows, data, eo + 8u64, eo + 12u64)
+        vec_extend_range(mut output, data, st32.to_u64(), st32.to_u64() + ln32.to_u64())
+        vec_resize_zero(mut output, align_up_4(output.len()))
+    }
+    let dir_pos = output.len()
+    vec_extend_range(mut output, data, base, base + CV_DIR_LEN)
+    vec_extend_range(mut output, rows.view_of(), 0u64, rows.len())
+    let _ = ih_set_dword(mut output, 4u64, dir_pos.to_u32())
+    let _ = ih_set_dword(mut output, dir_pos + 4u64, keep_entries.len().to_u32())
+    vec_extend_range(mut output, data, 0u64, 4u64)
+    let total_len = (output.len() + 4u64).to_u32()
+    output.push_u32_le(total_len)
+    .Ok(move output)
+}
+
+priv fn ih_cv_remove(
+    mut state: DiagWmi3State,
+    input_va: u64,
+    bound: Option<u64>,
+    result_va: u64,
+    length_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if ih_buffer(result_va, 8u64, true) is .Err(e) { return .Err(e) }
+    if ih_buffer(length_va, 4u64, true) is .Err(e) { return .Err(e) }
+    if result_va < length_va + 4u64 && length_va < result_va + 8u64 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if bound is .Some(mx) { if 8u64 > mx { return .Err(ERROR_INVALID_DATA) } }
+    if ih_buffer(input_va, 8u64, false) is .Err(e) { return .Err(e) }
+    let .Some(h8) = safe_read_checked(input_va, 8u64) else { return .Err(ERROR_NOACCESS) }
+    let base = match cv_offset(h8.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if bound is .Some(mx) { if base + CV_DIR_LEN > mx { return .Err(ERROR_INVALID_DATA) } }
+    if ih_buffer(input_va, base + CV_DIR_LEN, false) is .Err(e) { return .Err(e) }
+    let .Some(hdir) = safe_read_checked(input_va + base, CV_DIR_LEN) else { return .Err(ERROR_NOACCESS) }
+    let total = match cv_size(hdir.view_of(), base) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if bound is .Some(mx) { if total > mx { return .Err(ERROR_INVALID_DATA) } }
+    if ih_buffer(input_va, total, false) is .Err(e) { return .Err(e) }
+    let .Some(snap) = safe_read_checked(input_va, total) else { return .Err(ERROR_NOACCESS) }
+    let output = match ih_cv_strip(snap.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let mem = local_alloc_mem(mut state, output.len())
+    if mem == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if !guest_write_bytes(mem, output.view_of()) { return .Err(ERROR_NOACCESS) }
+    let _ = guest_wr_u64(result_va, mem)
+    let _ = guest_wr_u32(length_va, output.len().to_u32())
+    .Ok(())
+}
+
+priv fn ih_remove_private_cv_symbolic(mut state: DiagWmi3State, input_va: u64, result_va: u64, length_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    ih_finish(ih_cv_remove(mut state, input_va, .None, result_va, length_va))
+}
+
+priv fn ih_remove_private_cv_symbolic_ex(
+    mut state: DiagWmi3State,
+    input_va: u64,
+    size: u32,
+    result_va: u64,
+    length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    ih_finish(ih_cv_remove(mut state, input_va, .Some(size.to_u64()), result_va, length_va))
+}
+
+// ---------------------------------------------------------------------------
+// Separate DBG files (matching imagehlp/separate.rs)
+// ---------------------------------------------------------------------------
+
+priv const SPLIT_REMOVE_PRIVATE: u32 = 1u32
+priv const SPLIT_EXTRACT_ALL: u32 = 2u32
+priv const SPLIT_PATH_IS_SRC: u32 = 4u32
+priv const DBG_MISMATCH: u16 = 0x8000u16
+priv const DBG_HEADER: u64 = 48u64
+priv const DBG_ROW: u64 = 28u64
+priv const DBG_CODEVIEW: u32 = 2u32
+priv const DBG_FPO: u32 = 3u32
+priv const DBG_MISC: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+priv struct DbgInfo {
+    machine: u16
+    characteristics: u16
+    timestamp: u32
+    checksum: u32
+    base: u32
+    size: u32
+    count: u32
+    alignment: u32
+}
+
+priv struct DbgNames {
+    image: str
+    folder: str
+    leaf: str
+    extension: str
+}
+
+priv struct DbgRecords {
+    dir: IhRange
+    payloads: Vec<IhRange>
+}
+
+priv fn dbg_info_from_nt(bytes: [u8], off: u64) -> Result<DbgInfo, u32> {
+    let pe_sig: [u8; 4] = [0x50u8, 0x45u8, 0u8, 0u8]
+    if !bytes_eq_lit(bytes, off, pe_sig) { return .Err(IH_BAD_IMAGE) }
+    let .Ok(opt_sz) = ih_word(bytes, off + 20u64) else { return .Err(IH_BAD_IMAGE) }
+    if opt_sz < 68u16 { return .Err(IH_BAD_IMAGE) }
+    let .Ok(machine) = ih_word(bytes, off + 4u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(magic) = ih_word(bytes, off + 24u64) else { return .Err(IH_BAD_IMAGE) }
+    if machine == IH_MACHINE_I386 && magic == 0x010Bu16 {
+    } else if machine == IH_MACHINE_AMD64 && magic == 0x020Bu16 {
+        let .Ok(hi) = ih_dword(bytes, off + 52u64) else { return .Err(IH_BAD_IMAGE) }
+        if hi != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    } else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Ok(c16) = ih_word(bytes, off + 6u64) else { return .Err(IH_BAD_IMAGE) }
+    let count = c16.to_u32()
+    let .Ok(size) = ih_dword(bytes, off + 80u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(alignment) = ih_dword(bytes, off + 56u64) else { return .Err(IH_BAD_IMAGE) }
+    if count > 96u32 || size == 0u32 || !is_power_of_two_u32(alignment) { return .Err(IH_BAD_IMAGE) }
+    let .Ok(characteristics) = ih_word(bytes, off + 22u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(timestamp) = ih_dword(bytes, off + 8u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(cs) = ih_dword(bytes, off + 88u64) else { return .Err(IH_BAD_IMAGE) }
+    let base_off = if machine == IH_MACHINE_I386 { 52u64 } else { 48u64 }
+    let .Ok(base) = ih_dword(bytes, off + base_off) else { return .Err(IH_BAD_IMAGE) }
+    .Ok(DbgInfo { machine, characteristics, timestamp, checksum: cs, base, size, count, alignment })
+}
+
+priv fn dbg_info_write(info: DbgInfo, mut bytes: Vec<u8>) {
+    bytes[0u64] = 0x44u8
+    bytes[1u64] = 0x49u8
+    ih_put_word(mut bytes, 4u64, info.machine)
+    ih_put_word(mut bytes, 6u64, info.characteristics)
+    let _ = ih_set_dword(mut bytes, 8u64, info.timestamp)
+    let _ = ih_set_dword(mut bytes, 12u64, info.checksum)
+    let _ = ih_set_dword(mut bytes, 16u64, info.base)
+    let _ = ih_set_dword(mut bytes, 20u64, info.size)
+    let _ = ih_set_dword(mut bytes, 24u64, info.count)
+    let _ = ih_set_dword(mut bytes, 36u64, info.alignment)
+}
+
+priv fn dbg_info_validate(info: DbgInfo, bytes: [u8]) -> Result<(), u32> {
+    if bytes.len() < DBG_HEADER || bytes[0u64] != 0x44u8 || bytes[1u64] != 0x49u8 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Ok(m) = ih_word(bytes, 4u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(cnt) = ih_dword(bytes, 24u64) else { return .Err(ERROR_INVALID_DATA) }
+    if m != info.machine || cnt != info.count { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(names_sz) = ih_dword(bytes, 28u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Ok(dir_sz) = ih_dword(bytes, 32u64) else { return .Err(ERROR_INVALID_DATA) }
+    let start = DBG_HEADER + info.count.to_u64() * 40u64 + names_sz.to_u64()
+    let size = dir_sz.to_u64()
+    let end = start + size
+    if end > bytes.len() || size == 0u64 || (size % DBG_ROW) != 0u64 || (size / DBG_ROW) > 65536u64 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let at = start
+    while at < end {
+        let .Ok(ln) = ih_dword(bytes, at + 16u64) else { return .Err(ERROR_INVALID_DATA) }
+        let .Ok(raw) = ih_dword(bytes, at + 24u64) else { return .Err(ERROR_INVALID_DATA) }
+        if ln != 0u32 && (raw.to_u64() < end || raw.to_u64() + ln.to_u64() > bytes.len()) {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        at += DBG_ROW
+    }
+    .Ok(())
+}
+
+priv fn dbg_names_from_abs(image: str) -> Result<DbgNames, u32> {
+    let .Some(pos) = str_rfind_byte(image, 0x5Cu8) else { return .Err(ERROR_INVALID_NAME) }
+    let base = image[pos + 1u64..image.len()].clone()
+    let .Some(dot) = str_rfind_byte(base, 0x2Eu8) else { return .Err(ERROR_INVALID_NAME) }
+    let stem = base[0u64..dot].clone()
+    let ext = base[dot + 1u64..base.len()].clone()
+    if stem.is_empty() || ext.is_empty() || eq_ci(ext, "dbg") || ext.contains(";") {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let leaf = stem.clone()
+    leaf.push(".dbg")
+    .Ok(DbgNames {
+        image: image.clone()
+        folder: image[0u64..pos + 1u64].clone()
+        leaf
+        extension: to_ascii_lower(ext)
+    })
+}
+
+priv fn dbg_names_dest(names: DbgNames, symbols: str) -> Result<(str, str), u32> needs { DiagWmi3Host } {
+    if symbols.contains(";") { return .Err(ERROR_NOT_SUPPORTED) }
+    if symbols.is_empty() {
+        let joined = names.folder.clone()
+        joined.push(names.leaf)
+        let full = match ih_absolute_local(joined) {
+            .Ok(p) => move p
+            .Err(e) => return .Err(e)
+        }
+        return .Ok((names.folder.clone(), move full))
+    }
+    let root = match ih_absolute_local(symbols) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    let joined = root.clone()
+    joined.push("\\")
+    joined.push(names.extension)
+    joined.push("\\")
+    joined.push(names.leaf)
+    let full = match ih_absolute_local(joined) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    .Ok((move root, move full))
+}
+
+priv fn dbg_names_find(names: DbgNames, paths: str) -> Result<str, u32> needs { DiagWmi3Host } {
+    if paths.is_empty() {
+        return match dbg_names_dest(names, "") {
+            .Ok((_, n)) => .Ok(move n)
+            .Err(e) => .Err(e)
+        }
+    }
+    let parts = paths.split(";")
+    for root_raw in parts {
+        if root_raw.is_empty() { continue }
+        let (root, pref) = match dbg_names_dest(names, root_raw) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let alt_raw = root.clone()
+        alt_raw.push("\\")
+        alt_raw.push(names.leaf)
+        let alt = match ih_absolute_local(alt_raw) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        match DiagWmi3Host.file_check_local(pref) {
+            .Ok(_) => return .Ok(move pref)
+            .Err(e) if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND => {}
+            .Err(e) => return .Err(e)
+        }
+        match DiagWmi3Host.file_check_local(alt) {
+            .Ok(_) => return .Ok(move alt)
+            .Err(e) if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Err(ERROR_FILE_NOT_FOUND)
+}
+
+priv fn ih_companion_path(
+    image: str,
+    symbols: str,
+    l: IhLayout,
+    before: [u8],
+    after: [u8],
+) -> Result<Option<str>, u32> needs { DiagWmi3Host } {
+    let .Ok((rva, sz)) = ih_layout_dir(l, before, IH_DIR_DEBUG) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(flags) = ih_word(before, l.nt + 22u64) else { return .Err(IH_BAD_IMAGE) }
+    if (flags & IH_FILE_DEBUG_STRIPPED) == 0u16 {
+        if rva != 0u32 || sz != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+        return .Ok(.None)
+    }
+    let names = match dbg_names_from_abs(image) {
+        .Ok(n) => move n
+        .Err(e) => return .Err(e)
+    }
+    if rva != 0u32 || sz != 0u32 {
+        if sz.to_u64() != DBG_ROW { return .Err(ERROR_NOT_SUPPORTED) }
+        let .Ok(at) = ih_layout_offset(l, rva, DBG_ROW) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(kind) = ih_dword(before, at + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        if at < l.headers || kind != DBG_MISC { return .Err(ERROR_NOT_SUPPORTED) }
+        let .Ok(len32) = ih_dword(before, at + 16u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(address) = ih_dword(before, at + 20u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(raw32) = ih_dword(before, at + 24u64) else { return .Err(IH_BAD_IMAGE) }
+        let len = len32.to_u64()
+        let raw = raw32.to_u64()
+        if raw < l.headers || len < 13u64 || len > 272u64 || raw + len > before.len() {
+            return .Err(IH_BAD_IMAGE)
+        }
+        if address != 0u32 {
+            let .Ok(ao) = ih_layout_offset(l, address, len) else { return .Err(IH_BAD_IMAGE) }
+            if ao != raw { return .Err(IH_BAD_IMAGE) }
+        }
+        if ih_span_overlaps(IhRange { start: at, end: at + DBG_ROW }, IhRange { start: raw, end: raw + len }) {
+            return .Err(IH_BAD_IMAGE)
+        }
+        let .Ok(l0) = ih_dword(before, raw) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(l4) = ih_dword(before, raw + 4u64) else { return .Err(IH_BAD_IMAGE) }
+        if l0 != 1u32 || l4.to_u64() != len { return .Err(IH_BAD_IMAGE) }
+        if at + DBG_ROW > after.len() || raw + len > after.len() { return .Err(IH_BAD_IMAGE) }
+        for k in 0u64..DBG_ROW {
+            if before[at + k] != after[at + k] { return .Err(IH_BAD_IMAGE) }
+        }
+        for k in 0u64..len {
+            if before[raw + k] != after[raw + k] { return .Err(IH_BAD_IMAGE) }
+        }
+        if before[raw + 8u64] != 0u8 { return .Err(ERROR_NOT_SUPPORTED) }
+        let leaf_b = vec_str_bytes(names.leaf)
+        leaf_b.push(0u8)
+        if !bytes_eq_lit(before, raw + 12u64, leaf_b.view_of()) { return .Err(ERROR_NOT_SUPPORTED) }
+    }
+    let found = dbg_names_find(names, symbols)
+    match found {
+        .Ok(name) => match DiagWmi3Host.file_check_local(name) {
+            .Ok(_) => .Ok(.Some(name.clone()))
+            .Err(e) if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND => .Ok(.None)
+            .Err(e) => .Err(e)
+        }
+        .Err(e) if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND => .Ok(.None)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn ih_companion_edit(
+    name: str,
+    l: IhLayout,
+    before: [u8],
+    after: [u8],
+    budget: u64,
+) -> Result<(IhSnapshot, Vec<u8>), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let prior = match dbg_info_from_nt(before, l.nt) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let next = match dbg_info_from_nt(after, l.nt) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let file = match ih_snapshot_open(name, true) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if file.bytes.len() > budget {
+        ih_snapshot_close(file)
+        return .Err(IH_TOO_LARGE)
+    }
+    if dbg_info_validate(prior, file.bytes.view_of()) is .Err(_) {
+        ih_snapshot_close(file)
+        return .Err(IH_BAD_IMAGE)
+    }
+    let d = file.bytes.view_of()
+    let tlen = l.table_end - l.table_start
+    let .Ok(fl) = ih_word(d, 2u64) else { ih_snapshot_close(file); return .Err(IH_BAD_IMAGE) }
+    let .Ok(ts) = ih_dword(d, 8u64) else { ih_snapshot_close(file); return .Err(IH_BAD_IMAGE) }
+    let .Ok(bs) = ih_dword(d, 16u64) else { ih_snapshot_close(file); return .Err(IH_BAD_IMAGE) }
+    let .Ok(sz) = ih_dword(d, 20u64) else { ih_snapshot_close(file); return .Err(IH_BAD_IMAGE) }
+    let .Ok(al) = ih_dword(d, 36u64) else { ih_snapshot_close(file); return .Err(IH_BAD_IMAGE) }
+    let sec_same = DBG_HEADER + tlen <= d.len()
+    if sec_same {
+        for k in 0u64..tlen {
+            if d[DBG_HEADER + k] != before[l.table_start + k] { sec_same = false; break }
+        }
+    }
+    if (fl & DBG_MISMATCH) != 0u16 || ts != prior.timestamp || bs != prior.base
+        || sz != prior.size || al != prior.alignment || !sec_same {
+        ih_snapshot_close(file)
+        return .Err(IH_BAD_IMAGE)
+    }
+    let .Ok(cs) = ih_dword(d, 12u64) else { ih_snapshot_close(file); return .Err(IH_BAD_IMAGE) }
+    if cs != prior.checksum {
+        ih_snapshot_close(file)
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let updated = file.bytes.clone()
+    dbg_info_write(next, mut updated)
+    .Ok((move file, move updated))
+}
+
+priv fn ih_output_name(out_va: u64, value: str) -> Result<Vec<u8>, u32> needs { DiagWmi3Host } {
+    let encoded = match ih_encode_u8_output(value) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if encoded.len() > 260u64 { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+    if ih_buffer(out_va, encoded.len(), true) is .Err(e) { return .Err(e) }
+    .Ok(move encoded)
+}
+
+priv fn ih_update_dbg_impl(
+    image_va: u64,
+    symbols_va: u64,
+    output_va: u64,
+    headers_va: u64,
+    old_checksum: Option<u32>,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if ih_buffer(headers_va, 92u64, false) is .Err(e) { return .Err(e) }
+    let .Some(hdr) = safe_read_checked(headers_va, 92u64) else { return .Err(ERROR_NOACCESS) }
+    let info = match dbg_info_from_nt(hdr.view_of(), 0u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let img_raw = match ih_read_u8_input(image_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let img_abs = match ih_absolute_local(img_raw) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let names = match dbg_names_from_abs(img_abs) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let syms = match ih_read_u8_unit(symbols_va, 32768u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let name = match dbg_names_find(names, syms) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let encoded = match ih_output_name(output_va, name) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let snap = match ih_snapshot_open(name, true) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if dbg_info_validate(info, snap.bytes.view_of()) is .Err(e) {
+        ih_snapshot_close(snap)
+        return .Err(e)
+    }
+    let data = snap.bytes.clone()
+    let mismatch = match old_checksum {
+        .Some(old) => match ih_dword(data.view_of(), 12u64) {
+            .Ok(cur) => cur != old
+            .Err(_) => true
+        }
+        .None => false
+    }
+    if mismatch {
+        let .Ok(fl) = ih_word(data.view_of(), 2u64) else {
+            ih_snapshot_close(snap)
+            return .Err(IH_BAD_IMAGE)
+        }
+        ih_put_word(mut data, 2u64, fl | DBG_MISMATCH)
+    }
+    dbg_info_write(info, mut data)
+    let rc = ih_snapshot_commit(snap, data.view_of())
+    ih_snapshot_close(snap)
+    if rc is .Err(e) { return .Err(e) }
+    let _ = guest_write_bytes(output_va, encoded.view_of())
+    if mismatch { set_last_error(ERROR_INVALID_DATA) }
+    .Ok(())
+}
+
+priv fn ih_update_debug_info_file(image_va: u64, symbols_va: u64, output_va: u64, headers_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    ih_finish(ih_update_dbg_impl(image_va, symbols_va, output_va, headers_va, .None))
+}
+
+priv fn ih_update_debug_info_file_ex(
+    image_va: u64,
+    symbols_va: u64,
+    output_va: u64,
+    headers_va: u64,
+    old_cs: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    ih_finish(ih_update_dbg_impl(image_va, symbols_va, output_va, headers_va, .Some(old_cs)))
+}
+
+priv fn dbg_exported_names(l: IhLayout, bytes: [u8]) -> Result<Vec<u8>, u32> {
+    let .Ok((rva, sz)) = ih_layout_dir(l, bytes, IH_DIR_EXPORT) else { return .Err(IH_BAD_IMAGE) }
+    if rva == 0u32 && sz == 0u32 { return .Ok([]) }
+    let .Ok(start) = ih_layout_offset(l, rva, sz.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+    if start < l.headers || sz < 40u32 { return .Err(IH_BAD_IMAGE) }
+    let .Ok(cnt32) = ih_dword(bytes, start + 24u64) else { return .Err(IH_BAD_IMAGE) }
+    let count = cnt32.to_u64()
+    if count > 65536u64 { return .Err(IH_TOO_LARGE) }
+    let .Ok(ptrs_rva) = ih_dword(bytes, start + 32u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(ptrs) = ih_layout_offset(l, ptrs_rva, count * 4u64) else { return .Err(IH_BAD_IMAGE) }
+    let res: Vec<u8> = []
+    for n in 0u64..count {
+        let .Ok(nrva) = ih_dword(bytes, ptrs + n * 4u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(tail) = ih_layout_tail(l, nrva) else { return .Err(IH_BAD_IMAGE) }
+        let cap = min_u64(4096u64, tail.end - tail.start)
+        let nul_pos: Option<u64> = .None
+        for k in 0u64..cap {
+            if bytes[tail.start + k] == 0u8 { nul_pos = .Some(k); break }
+        }
+        let .Some(nlen) = nul_pos else { return .Err(IH_BAD_IMAGE) }
+        if nlen == 0u64 || res.len() + nlen + 1u64 > bytes.len() { return .Err(IH_BAD_IMAGE) }
+        vec_extend_range(mut res, bytes, tail.start, tail.start + nlen + 1u64)
+    }
+    if res.len() > 0u64 {
+        res.push(0u8)
+        vec_resize_zero(mut res, align_up_4(res.len()))
+    }
+    .Ok(move res)
+}
+
+priv fn dbg_parse_records(l: IhLayout, data: [u8]) -> Result<DbgRecords, u32> {
+    let .Ok((rva, len32)) = ih_layout_dir(l, data, IH_DIR_DEBUG) else { return .Err(IH_BAD_IMAGE) }
+    if rva == 0u32 && len32 == 0u32 { return .Err(ERROR_NOT_FOUND) }
+    let size = len32.to_u64()
+    if size == 0u64 || (size % DBG_ROW) != 0u64 || (size / DBG_ROW) > 4096u64 { return .Err(IH_BAD_IMAGE) }
+    let .Ok(at) = ih_layout_offset(l, rva, size) else { return .Err(IH_BAD_IMAGE) }
+    let dir = IhRange { start: at, end: at + size }
+    let payloads: Vec<IhRange> = []
+    let spans: Vec<IhRange> = [dir]
+    let cur = at
+    while cur < dir.end {
+        let .Ok(plen32) = ih_dword(data, cur + 16u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(prva) = ih_dword(data, cur + 20u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(praw32) = ih_dword(data, cur + 24u64) else { return .Err(IH_BAD_IMAGE) }
+        let plen = plen32.to_u64()
+        let praw = praw32.to_u64()
+        if plen == 0u64 || praw < l.headers || praw + plen > data.len() { return .Err(IH_BAD_IMAGE) }
+        if prva != 0u32 {
+            let .Ok(po) = ih_layout_offset(l, prva, plen) else { return .Err(IH_BAD_IMAGE) }
+            if po != praw { return .Err(IH_BAD_IMAGE) }
+        }
+        let .Ok(kind) = ih_dword(data, cur + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        if kind == DBG_CODEVIEW && plen >= 8u64 {
+        } else if kind == DBG_FPO && (plen % 16u64) == 0u64 {
+        } else {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        let sp = IhRange { start: praw, end: praw + plen }
+        spans.push(sp)
+        payloads.push(sp)
+        cur += DBG_ROW
+    }
+    ih_sort_ranges(mut spans)
+    if spans[0u64].start < l.headers || ih_ranges_overlap(spans.view_of()) { return .Err(IH_BAD_IMAGE) }
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.start >= l.raw_end { continue }
+        let found = false
+        for si in 0u64..l.sections.len() {
+            let sec = l.sections[si]
+            if sp.start >= sec.raw.start && sp.start < sec.raw.end {
+                found = true
+                if sp.end > sec.raw.end || (sec.flags & (IH_SCN_CNT_CODE | IH_SCN_MEM_EXECUTE)) != 0u32 {
+                    return .Err(ERROR_NOT_SUPPORTED)
+                }
+                break
+            }
+        }
+        if !found { return .Err(IH_BAD_IMAGE) }
+    }
+    for i in 0u64..l.dir_count {
+        if i == IH_DIR_DEBUG { continue }
+        let .Ok((orva, olen)) = ih_layout_dir(l, data, i) else { return .Err(IH_BAD_IMAGE) }
+        if orva != 0u32 && olen != 0u32 {
+            let .Ok(os) = ih_layout_offset(l, orva, olen.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+            let other = IhRange { start: os, end: os + olen.to_u64() }
+            for si in 0u64..spans.len() {
+                if ih_span_overlaps(spans[si], other) { return .Err(IH_BAD_IMAGE) }
+            }
+        }
+    }
+    .Ok(DbgRecords { dir, payloads })
+}
+
+priv fn dbg_detach(recs: DbgRecords, l: IhLayout, mut bytes: Vec<u8>, link: Option<str>) -> Result<(), u32> {
+    let .Ok(dir_field) = ih_layout_field(l, IH_DIR_DEBUG) else { return .Err(IH_BAD_IMAGE) }
+    let has_rep = false
+    let rep_raw: u64 = 0u64
+    let rep_rva: u32 = 0u32
+    let rep_len: u64 = 0u64
+    let rep_name: Vec<u8> = []
+    if link is .Some(leaf) {
+        let nb = vec_str_bytes(leaf)
+        nb.push(0u8)
+        let length = align_up_4(nb.len() + 12u64)
+        for n in 0u64..recs.payloads.len() {
+            let r = recs.payloads[n]
+            if r.end - r.start >= length {
+                has_rep = true
+                rep_raw = r.start
+                let .Ok(rv) = ih_dword(bytes.view_of(), recs.dir.start + n * DBG_ROW + 20u64) else {
+                    return .Err(IH_BAD_IMAGE)
+                }
+                rep_rva = rv
+                rep_len = length
+                rep_name = move nb
+                break
+            }
+        }
+        if !has_rep { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    for i in 0u64..recs.payloads.len() {
+        vec_fill_range(mut bytes, recs.payloads[i].start, recs.payloads[i].end, 0u8)
+    }
+    vec_fill_range(mut bytes, recs.dir.start, recs.dir.end, 0u8)
+    if has_rep {
+        let row = recs.dir.start
+        let .Ok(ts) = ih_dword(bytes.view_of(), l.nt + 8u64) else { return .Err(IH_BAD_IMAGE) }
+        let _ = ih_set_dword(mut bytes, row + 4u64, ts)
+        let _ = ih_set_dword(mut bytes, row + 12u64, DBG_MISC)
+        let _ = ih_set_dword(mut bytes, row + 16u64, rep_len.to_u32())
+        let _ = ih_set_dword(mut bytes, row + 20u64, rep_rva)
+        let _ = ih_set_dword(mut bytes, row + 24u64, rep_raw.to_u32())
+        let _ = ih_set_dword(mut bytes, rep_raw, 1u32)
+        let _ = ih_set_dword(mut bytes, rep_raw + 4u64, rep_len.to_u32())
+        vec_copy_from_slice(mut bytes, rep_raw + 12u64, rep_name.view_of())
+        let _ = ih_set_dword(mut bytes, dir_field + 4u64, DBG_ROW.to_u32())
+    } else {
+        vec_fill_range(mut bytes, dir_field, dir_field + 8u64, 0u8)
+    }
+    let .Ok(fl) = ih_word(bytes.view_of(), l.nt + 22u64) else { return .Err(IH_BAD_IMAGE) }
+    ih_put_word(mut bytes, l.nt + 22u64, fl | IH_FILE_DEBUG_STRIPPED)
+    ih_update_checksum(mut bytes, l.nt)
+}
+
+priv fn dbg_build_separate(
+    recs: DbgRecords,
+    l: IhLayout,
+    original: [u8],
+    info: DbgInfo,
+    remove_priv: bool,
+) -> Result<Vec<u8>, u32> {
+    let names = match dbg_exported_names(l, original) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let tlen = l.table_end - l.table_start
+    let dlen = recs.dir.end - recs.dir.start
+    let start = DBG_HEADER + tlen + names.len()
+    let total = start + dlen
+    for i in 0u64..recs.payloads.len() {
+        let .Some(next_t) = checked_add64(total, align_up_4(recs.payloads[i].end - recs.payloads[i].start)) else {
+            return .Err(IH_TOO_LARGE)
+        }
+        total = next_t
+    }
+    if total > IH_MAX_BYTES { return .Err(IH_TOO_LARGE) }
+    let res: Vec<u8> = Vec.with_capacity(total)
+    vec_resize_zero(mut res, DBG_HEADER)
+    dbg_info_write(info, mut res)
+    let _ = ih_set_dword(mut res, 28u64, names.len().to_u32())
+    let _ = ih_set_dword(mut res, 32u64, dlen.to_u32())
+    vec_extend_range(mut res, original, l.table_start, l.table_end)
+    vec_extend_range(mut res, names.view_of(), 0u64, names.len())
+    vec_extend_range(mut res, original, recs.dir.start, recs.dir.end)
+    for n in 0u64..recs.payloads.len() {
+        let sp = recs.payloads[n]
+        let row = start + n * DBG_ROW
+        let .Ok(kind) = ih_dword(res.view_of(), row + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        let payload: Vec<u8> = []
+        vec_extend_range(mut payload, original, sp.start, sp.end)
+        if remove_priv && kind == DBG_CODEVIEW {
+            let stripped = match ih_cv_strip(payload.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            payload = move stripped
+        }
+        let pos = res.len()
+        if pos + align_up_4(payload.len()) > IH_MAX_BYTES { return .Err(IH_TOO_LARGE) }
+        let _ = ih_set_dword(mut res, row + 16u64, payload.len().to_u32())
+        let _ = ih_set_dword(mut res, row + 20u64, 0u32)
+        let _ = ih_set_dword(mut res, row + 24u64, pos.to_u32())
+        vec_extend_range(mut res, payload.view_of(), 0u64, payload.len())
+        vec_resize_zero(mut res, align_up_4(res.len()))
+    }
+    if dbg_info_validate(info, res.view_of()) is .Err(e) { return .Err(e) }
+    .Ok(move res)
+}
+
+priv fn ih_split_impl(image_va: u64, symbols_va: u64, output_va: u64, flags: u32) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if (flags & (0xFFFF_FFFFu32 ^ (SPLIT_REMOVE_PRIVATE | SPLIT_EXTRACT_ALL | SPLIT_PATH_IS_SRC))) != 0u32 {
+        return .Err(ERROR_INVALID_FLAGS)
+    }
+    if (flags & SPLIT_PATH_IS_SRC) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    let img_raw = match ih_read_u8_input(image_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let img_abs = match ih_absolute_local(img_raw) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let names = match dbg_names_from_abs(img_abs) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let syms = match ih_read_u8_unit(symbols_va, 260u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let (root, dest) = match dbg_names_dest(names, syms) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let encoded = match ih_output_name(output_va, dest) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let snap = match ih_snapshot_open(names.image, true) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let res = ih_split_with_snap(snap, names, root, dest, flags)
+    ih_snapshot_close(snap)
+    if res is .Err(e) { return .Err(e) }
+    let _ = guest_write_bytes(output_va, encoded.view_of())
+    .Ok(())
+}
+
+priv fn ih_split_with_snap(snap: IhSnapshot, names: DbgNames, root: str, dest: str, flags: u32) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let bytes = snap.bytes.view_of()
+    let l = match ih_layout_parse(bytes) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if ih_layout_require_unsigned(l, bytes) is .Err(e) { return .Err(e) }
+    if ih_layout_image_size(l, bytes) is .Err(e) { return .Err(e) }
+    let .Ok(fl) = ih_word(bytes, l.nt + 22u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok((ca, cb)) = ih_layout_dir(l, bytes, IH_DIR_COM_DESCRIPTOR) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(sym_ptr) = ih_dword(bytes, l.nt + 12u64) else { return .Err(IH_BAD_IMAGE) }
+    if (fl & (IH_FILE_DEBUG_STRIPPED | IH_FILE_SYSTEM)) != 0u16 || ca != 0u32 || cb != 0u32 || sym_ptr != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let recs = match dbg_parse_records(l, bytes) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let stripped = snap.bytes.clone()
+    let link: Option<str> = if (flags & SPLIT_EXTRACT_ALL) == 0u32 { .Some(names.leaf.clone()) } else { .None }
+    if dbg_detach(recs, l, mut stripped, link) is .Err(e) { return .Err(e) }
+    let info = match dbg_info_from_nt(stripped.view_of(), l.nt) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let sep = match dbg_build_separate(recs, l, bytes, info, (flags & SPLIT_REMOVE_PRIVATE) != 0u32) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if DiagWmi3Host.file_create_symbol_new(root, dest, sep.view_of()) is .Err(e) { return .Err(e) }
+    if ih_snapshot_commit(snap, stripped.view_of()) is .Err(e) {
+        DiagWmi3Host.file_delete_local(dest)
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+priv fn ih_split_symbols(image_va: u64, symbols_va: u64, output_va: u64, flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    ih_finish(ih_split_impl(image_va, symbols_va, output_va, flags))
+}
+
+// ---------------------------------------------------------------------------
+// ReBaseImage{,64} & RemoveRelocations (matching imagehlp/rebase.rs)
+// ---------------------------------------------------------------------------
+
+priv const REL_ABSOLUTE: u8 = 0u8
+priv const REL_HIGH: u8 = 1u8
+priv const REL_LOW: u8 = 2u8
+priv const REL_HIGHLOW: u8 = 3u8
+priv const REL_HIGHADJ: u8 = 4u8
+priv const REL_DIR64: u8 = 10u8
+priv const IH_MAX_FIXUPS: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv struct IhFixup {
+    off: u32
+    kind: u8
+    addend: i16
+}
+
+priv fn ih_fixup_width(kind: u8) -> u64 {
+    if kind == REL_DIR64 { 8u64 } else if kind == REL_HIGHLOW { 4u64 } else { 2u64 }
+}
+
+priv fn ih_rebase_editable(name: str, l: IhLayout, bytes: [u8], allow_system: bool) -> Result<(), u32> {
+    if ih_layout_require_unsigned(l, bytes) is .Err(e) { return .Err(e) }
+    if ih_layout_machine(l, bytes) is .Err(e) { return .Err(e) }
+    let .Ok(flags) = ih_word(bytes, l.nt + 22u64) else { return .Err(IH_BAD_IMAGE) }
+    let is_sys_dir = false
+    let parts = name.split("\\")
+    for p in parts {
+        if eq_ci(p, "System32") || eq_ci(p, "SysWOW64") { is_sys_dir = true; break }
+    }
+    if (!allow_system && (flags & IH_FILE_SYSTEM) != 0u16) || is_sys_dir {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let .Ok(dllchar) = ih_word(bytes, l.nt + 94u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok((da, db)) = ih_layout_dir(l, bytes, IH_DIR_DEBUG) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok((ca, cb)) = ih_layout_dir(l, bytes, IH_DIR_COM_DESCRIPTOR) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(sym_ptr) = ih_dword(bytes, l.nt + 12u64) else { return .Err(IH_BAD_IMAGE) }
+    if (dllchar & IH_DLLCHAR_DYNAMIC_BASE) != 0u16
+        || (flags & IH_FILE_RELOCS_STRIPPED) != 0u16
+        || ((flags & IH_FILE_DEBUG_STRIPPED) == 0u16 && (da != 0u32 || db != 0u32))
+        || ca != 0u32 || cb != 0u32 || sym_ptr != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok(())
+}
+
+priv fn ih_file_fixups(l: IhLayout, bytes: [u8]) -> Result<Vec<IhFixup>, u32> {
+    let .Ok((rva, len32)) = ih_layout_dir(l, bytes, IH_DIR_BASERELOC) else { return .Err(IH_BAD_IMAGE) }
+    if rva == 0u32 && len32 == 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    let len = len32.to_u64()
+    let .Ok(start) = ih_layout_offset(l, rva, len) else { return .Err(IH_BAD_IMAGE) }
+    if start < l.headers || len < 8u64 || (len % 4u64) != 0u64 { return .Err(IH_BAD_IMAGE) }
+    let end = start + len
+    let rows: Vec<IhFixup> = []
+    let next = start
+    while next < end {
+        if next + 8u64 > end { return .Err(IH_BAD_IMAGE) }
+        let .Ok(page) = ih_dword(bytes, next) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(sz32) = ih_dword(bytes, next + 4u64) else { return .Err(IH_BAD_IMAGE) }
+        let size = sz32.to_u64()
+        if (page % 4096u32) != 0u32 || size < 8u64 || (size % 4u64) != 0u64 || next + size > end {
+            return .Err(IH_BAD_IMAGE)
+        }
+        let cur = next + 8u64
+        let blk_end = next + size
+        while cur + 2u64 <= blk_end {
+            let .Ok(val) = ih_word(bytes, cur) else { return .Err(IH_BAD_IMAGE) }
+            cur += 2u64
+            let kind = (val >> 12u16).to_u8()
+            if kind == REL_ABSOLUTE { continue }
+            let addend: i16 = 0i16
+            if !l.pe64 && (kind == REL_HIGH || kind == REL_LOW || kind == REL_HIGHLOW) {
+            } else if l.pe64 && kind == REL_DIR64 {
+            } else if !l.pe64 && kind == REL_HIGHADJ {
+                if cur + 2u64 > blk_end { return .Err(IH_BAD_IMAGE) }
+                let .Ok(low_w) = ih_word(bytes, cur) else { return .Err(IH_BAD_IMAGE) }
+                cur += 2u64
+                addend = u16_to_i16(low_w)
+            } else {
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+            let w = ih_fixup_width(kind)
+            let .Some(target) = checked_add32(page, (val & 4095u16).to_u32()) else { return .Err(IH_BAD_IMAGE) }
+            let .Ok(at) = ih_layout_offset(l, target, w) else { return .Err(IH_BAD_IMAGE) }
+            if at < l.headers || (at < end && at + w > start) { return .Err(IH_BAD_IMAGE) }
+            if rows.len() >= IH_MAX_FIXUPS || at > 0xFFFF_FFFFu64 { return .Err(IH_TOO_LARGE) }
+            rows.push(IhFixup { off: at.to_u32(), kind, addend })
+        }
+        next += size
+    }
+    rows.sort_by { a, b =>
+        if a.off < b.off { std.Ordering.Less }
+        else if a.off > b.off { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    if rows.len() >= 2u64 {
+        for i in 0u64..(rows.len() - 1u64) {
+            if rows[i].off.to_u64() + ih_fixup_width(rows[i].kind) > rows[i + 1u64].off.to_u64() {
+                return .Err(IH_BAD_IMAGE)
+            }
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn ih_apply_fixups(mut bytes: Vec<u8>, rows: [IhFixup], delta_u: u64) -> Result<(), u32> {
+    let delta32 = low_u32(delta_u)
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let o = r.off.to_u64()
+        if r.kind == REL_HIGH {
+            let .Ok(cur) = ih_word(bytes.view_of(), o) else { return .Err(IH_BAD_IMAGE) }
+            ih_put_word(mut bytes, o, wrap_add16(cur, (delta32 >> 16u32).to_u16()))
+        } else if r.kind == REL_LOW {
+            let .Ok(cur) = ih_word(bytes.view_of(), o) else { return .Err(IH_BAD_IMAGE) }
+            ih_put_word(mut bytes, o, wrap_add16(cur, (delta32 & 0xFFFFu32).to_u16()))
+        } else if r.kind == REL_HIGHLOW {
+            let .Ok(cur) = ih_dword(bytes.view_of(), o) else { return .Err(IH_BAD_IMAGE) }
+            let _ = ih_set_dword(mut bytes, o, wrap_add32(cur, delta32))
+        } else if r.kind == REL_HIGHADJ {
+            let .Ok(hi) = ih_word(bytes.view_of(), o) else { return .Err(IH_BAD_IMAGE) }
+            let adj = wrap_add32(wrap_add32(wrap_add32(hi.to_u32() << 16u32, r.addend.to_i32().cast_unsigned()), delta32), 0x8000u32)
+            ih_put_word(mut bytes, o, (adj >> 16u32).to_u16())
+        } else if r.kind == REL_DIR64 {
+            let .Ok(cur) = ih_qword(bytes.view_of(), o) else { return .Err(IH_BAD_IMAGE) }
+            let _ = ih_set_qword(mut bytes, o, wrap_add64(cur, delta_u))
+        }
+    }
+    .Ok(())
+}
+
+priv fn ih_rebase_apply(
+    name: str,
+    symbols: str,
+    snap: IhSnapshot,
+    l: IhLayout,
+    old_base: u64,
+    base: u64,
+    timestamp: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let rows = match ih_file_fixups(l, snap.bytes.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let bytes = snap.bytes.clone()
+    let delta_u = wrap_sub64(base, old_base)
+    if ih_apply_fixups(mut bytes, rows.view_of(), delta_u) is .Err(e) { return .Err(e) }
+    if ih_layout_set_value(l, mut bytes, ih_layout_base_field(l), base) is .Err(e) { return .Err(e) }
+    let stamp = if timestamp == 0u32 {
+        let .Ok(cur) = ih_dword(bytes.view_of(), l.nt + 8u64) else { return .Err(IH_BAD_IMAGE) }
+        wrap_add32(cur, 1u32)
+    } else {
+        timestamp
+    }
+    let _ = ih_set_dword(mut bytes, l.nt + 8u64, stamp)
+    if ih_update_checksum(mut bytes, l.nt) is .Err(e) { return .Err(e) }
+    let comp = match ih_companion_path(name, symbols, l, snap.bytes.view_of(), bytes.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    match move comp {
+        .Some(cpath) => {
+            let (dbg_snap, updated) = match ih_companion_edit(cpath, l, snap.bytes.view_of(), bytes.view_of(), IH_MAX_BYTES - snap.bytes.len()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let items: Vec<IhCommitItem> = []
+            items.push(IhCommitItem { handle: snap.handle, identity: snap.identity, old_bytes: snap.bytes.clone(), new_bytes: .Some(move bytes) })
+            items.push(IhCommitItem { handle: dbg_snap.handle, identity: dbg_snap.identity, old_bytes: dbg_snap.bytes.clone(), new_bytes: .Some(move updated) })
+            let rc = ih_commit_set(items.view_of())
+            ih_snapshot_close(dbg_snap)
+            rc
+        }
+        .None => ih_snapshot_commit(snap, bytes.view_of())
+    }
+}
+
+priv fn ih_rebase_impl(
+    image_va: u64,
+    symbols_va: u64,
+    do_rebase: i32,
+    allow_system: i32,
+    down: i32,
+    limit: u32,
+    old_size_va: u64,
+    old_base_va: u64,
+    new_size_va: u64,
+    new_base_va: u64,
+    timestamp: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if ih_buffer(old_size_va, 4u64, true) is .Err(e) { return .Err(e) }
+    if ih_buffer(old_base_va, 8u64, true) is .Err(e) { return .Err(e) }
+    if ih_buffer(new_size_va, 4u64, true) is .Err(e) { return .Err(e) }
+    if ih_buffer(new_base_va, 8u64, false) is .Err(e) { return .Err(e) }
+    if ih_buffer(new_base_va, 8u64, true) is .Err(e) { return .Err(e) }
+    let img_raw = match ih_read_u8_input(image_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let name = match ih_absolute_local(img_raw) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let snap = match ih_snapshot_open(name, do_rebase != 0i32) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let l = match ih_layout_parse(snap.bytes.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    let size = match ih_layout_image_size(l, snap.bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    let old = match ih_layout_value(l, snap.bytes.view_of(), ih_layout_base_field(l)) {
+        .Ok(v) => v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    let desired = guest_rd_u64(new_base_va) ?? 0u64
+    if limit != 0u32 && size > limit {
+        ih_snapshot_close(snap)
+        return .Err(IH_TOO_LARGE)
+    }
+    let base = if down != 0i32 {
+        let .Some(sub) = checked_sub64(desired, size.to_u64()) else {
+            ih_snapshot_close(snap)
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        sub & 0xFFFF_FFFF_FFFF_0000u64
+    } else {
+        desired
+    }
+    if do_rebase != 0i32 {
+        if ih_rebase_editable(name, l, snap.bytes.view_of(), allow_system != 0i32) is .Err(e) {
+            ih_snapshot_close(snap)
+            return .Err(e)
+        }
+        let end_ok = match checked_add64(base, size.to_u64()) {
+            .Some(end) => l.pe64 || end <= 0x1_0000_0000u64
+            .None => false
+        }
+        if base == 0u64 || (base & 0xFFFFu64) != 0u64 || !end_ok {
+            ih_snapshot_close(snap)
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let syms = match ih_read_u8_unit(symbols_va, 32768u64) {
+            .Ok(v) => move v
+            .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+        }
+        let rc = ih_rebase_apply(name, syms, snap, l, old, base, timestamp)
+        if rc is .Err(e) {
+            ih_snapshot_close(snap)
+            return .Err(e)
+        }
+    }
+    ih_snapshot_close(snap)
+    let _ = guest_wr_u32(old_size_va, size)
+    let _ = guest_wr_u64(old_base_va, old)
+    let _ = guest_wr_u32(new_size_va, size)
+    if down != 0i32 { let _ = guest_wr_u64(new_base_va, base) }
+    .Ok(())
+}
+
+priv fn ih_rebase_image64(
+    image_va: u64,
+    symbols_va: u64,
+    do_rebase: i32,
+    allow_system: i32,
+    down: i32,
+    limit: u32,
+    old_size_va: u64,
+    old_base_va: u64,
+    new_size_va: u64,
+    new_base_va: u64,
+    timestamp: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    ih_finish(ih_rebase_impl(
+        image_va, symbols_va, do_rebase, allow_system, down, limit,
+        old_size_va, old_base_va, new_size_va, new_base_va, timestamp,
+    ))
+}
+
+priv fn ih_remove_relocs_impl(name: str) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let snap = match ih_snapshot_open(name, true) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let data = snap.bytes.view_of()
+    let l = match ih_layout_parse(data) {
+        .Ok(v) => move v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    if ih_rebase_editable(name, l, data, false) is .Err(e) {
+        ih_snapshot_close(snap)
+        return .Err(e)
+    }
+    let .Ok(fl) = ih_word(data, l.nt + 22u64) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+    if (fl & IH_FILE_DEBUG_STRIPPED) != 0u16 { ih_snapshot_close(snap); return .Err(ERROR_NOT_SUPPORTED) }
+    let size = match ih_layout_image_size(l, data) {
+        .Ok(v) => v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    if l.sections.len() < 2u64 { ih_snapshot_close(snap); return .Err(ERROR_NOT_SUPPORTED) }
+    let last = l.sections[l.sections.len() - 1u64]
+    let .Ok((rva, len)) = ih_layout_dir(l, data, IH_DIR_BASERELOC) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+    let reloc_name: [u8; 8] = [0x2Eu8, 0x72u8, 0x65u8, 0x6Cu8, 0x6Fu8, 0x63u8, 0u8, 0u8]
+    let .Ok(ep) = ih_dword(data, l.nt + 40u64) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+    let bad = !ih_sec_name_eq(last.name, reloc_name)
+        || (last.flags & 0x0200_0040u32) != 0x0200_0040u32
+        || rva != last.rva || last.raw.end != data.len() || len == 0u32
+        || len.to_u64() > (last.raw.end - last.raw.start) || ep >= rva
+    if !bad {
+        for k in (last.raw.start + len.to_u64())..data.len() {
+            if data[k] != 0u8 { bad = true; break }
+        }
+        for k in (l.table_end - 16u64)..(l.table_end - 4u64) {
+            if data[k] != 0u8 { bad = true; break }
+        }
+    }
+    if bad { ih_snapshot_close(snap); return .Err(ERROR_NOT_SUPPORTED) }
+    let .Ok(old_size) = ih_dword(data, l.nt + 32u64) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+    let .Ok(align) = ih_dword(data, l.nt + 56u64) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+    let last_raw_len = (last.raw.end - last.raw.start).to_u32()
+    if old_size < last_raw_len || align == 0u32 || (rva % align) != 0u32 || size <= rva {
+        ih_snapshot_close(snap)
+        return .Err(IH_BAD_IMAGE)
+    }
+    for i in 0u64..l.dir_count {
+        if i == IH_DIR_BASERELOC { continue }
+        let .Ok((ds, dlen)) = ih_layout_dir(l, data, i) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+        let .Some(de) = checked_add32(ds, dlen) else { ih_snapshot_close(snap); return .Err(ERROR_NOT_SUPPORTED) }
+        if ds >= rva || de > rva { ih_snapshot_close(snap); return .Err(ERROR_NOT_SUPPORTED) }
+    }
+    let fixups = match ih_file_fixups(l, data) {
+        .Ok(v) => move v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    for i in 0u64..fixups.len() {
+        if fixups[i].off.to_u64() + ih_fixup_width(fixups[i].kind) > last.raw.start {
+            ih_snapshot_close(snap)
+            return .Err(IH_BAD_IMAGE)
+        }
+    }
+    let staged = snap.bytes.clone()
+    staged.truncate(last.raw.start)
+    ih_put_word(mut staged, l.nt + 22u64, fl | IH_FILE_RELOCS_STRIPPED)
+    ih_put_word(mut staged, l.nt + 6u64, (l.sections.len() - 1u64).to_u16())
+    let _ = ih_set_dword(mut staged, l.nt + 32u64, old_size - last_raw_len)
+    let _ = ih_set_dword(mut staged, l.nt + 80u64, rva)
+    let .Ok(field) = ih_layout_field(l, IH_DIR_BASERELOC) else { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+    vec_fill_range(mut staged, field, field + 8u64, 0u8)
+    vec_fill_range(mut staged, l.table_end - 40u64, l.table_end, 0u8)
+    if ih_update_checksum(mut staged, l.nt) is .Err(e) { ih_snapshot_close(snap); return .Err(e) }
+    let l2 = match ih_layout_parse(staged.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    if ih_layout_image_size(l2, staged.view_of()) is .Err(e) { ih_snapshot_close(snap); return .Err(e) }
+    let rc = ih_snapshot_commit(snap, staged.view_of())
+    ih_snapshot_close(snap)
+    rc
+}
+
+priv fn ih_remove_relocations(image_va: u64) needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let raw = match ih_read_u8_input(image_va) {
+        .Ok(v) => move v
+        .Err(e) => { set_last_error(e); return }
+    }
+    let abs = match ih_absolute_local(raw) {
+        .Ok(v) => move v
+        .Err(e) => { set_last_error(e); return }
+    }
+    if ih_remove_relocs_impl(abs) is .Err(e) { set_last_error(e) }
+}

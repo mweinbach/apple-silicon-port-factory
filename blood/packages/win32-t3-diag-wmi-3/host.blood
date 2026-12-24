@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Decoupled fail-closed host service contract (`DiagWmi3Host`, default
+/// `DiagWmi3Host.Unavailable`) bridging `win32_t3_diag_wmi_3` to `port-runner`,
+/// `kernel32` (files, byte-range locks, allocators, events, time), `advapi32`
+/// (SCM control handlers for `wevtsvc`), `wow32`/`wow64cpu` (for `vdmdbg`),
+/// `oleaut32` (BSTR/SAFEARRAY/VARIANT for `wbemprox`/`wbemdisp`), `wmiutils`
+/// (`IWbemPath` for `winmgmts:` monikers), host hardware/OS queries, and guest
+/// Win64 callback dispatch.
+namespace win32_t3_diag_wmi_3
+
+/// Host hook service for `win32_t3_diag_wmi_3`. Defaults to `DiagWmi3Host.Unavailable`.
+pub service DiagWmi3Host default DiagWmi3Host.Unavailable {
+    // Guest memory probing & Win64 callback / COM dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Return the first inaccessible VA in `[addr, addr + len)` if any.
+    fn first_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64>
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn safe_read_bytes(addr: u64, len: u64) -> Option<Result<Vec<u8>, u32>>
+
+    // Allocators (`.Unavailable` enables private `GuestHeap` fallback)
+    fn local_alloc(bytes: u64) -> HostPtrResult
+    fn local_free(ptr: u64) -> bool
+
+    // File / VFS / loader hooks for imagehlp
+    fn absolute_win_path(raw: str) -> Option<str>
+    fn search_path_a(paths: str, name: str, ext: str) -> Result<str, u32>
+    fn file_check_local(win_path: str) -> Result<(), u32>
+    fn file_open_local(win_path: str, writable: bool) -> Result<u64, u32>
+    fn file_create_symbol_new(root: str, win_path: str, data: [u8]) -> Result<(), u32>
+    fn file_delete_local(win_path: str)
+    fn file_info(handle: u64) -> Option<HostFileInfo>
+    fn file_is_valid_handle(handle: u64) -> bool
+    fn file_pread(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>, u32>
+    fn file_pwrite(handle: u64, offset: u64, data: [u8]) -> Result<(), u32>
+    fn file_set_len(handle: u64, len: u64) -> Result<(), u32>
+    fn file_lock(handle: u64, write: bool) -> Result<(), u32>
+    fn file_unlock(handle: u64)
+    fn file_set_write_time(handle: u64, filetime: u64) -> Result<(), u32>
+    fn on_map_view(base: u64, len: u64, writable: bool)
+    fn on_unmap_view(base: u64, len: u64)
+    fn get_builtin_module(dll: str) -> Option<(u64, str)>
+    fn get_builtin_proc(base: u64, is_ordinal: bool, ord: u16, name: str) -> Result<u64, u32>
+    fn close_handle(handle: u64)
+
+    // System time (`[year, month, day_of_week, day, hour, minute, second, ms]`)
+    fn get_system_time() -> Option<[u16; 8]>
+
+    // Sync & SCM hooks for wevtsvc
+    fn create_manual_reset_event(initial_state: bool) -> u64
+    fn set_event(handle: u64)
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn register_service_ctrl_handler(service_name: str, handler_va: u64) -> u64
+    fn set_service_status(svc_handle: u64, current_state: u32, controls_accepted: u32)
+
+    // WOW32 / WOW64CPU hooks for vdmdbg
+    fn wow_get_descriptor(segptr: u32, ldt_entry_va: u64) -> bool
+    fn wow_get_vdm_pointer(vp: u32, bytes: u32, prot_mode: bool) -> u32
+    fn btcpu_get_context(thread: u64, process: u64, ctx_va: u64) -> Option<i32>
+    fn btcpu_set_context(thread: u64, process: u64, ctx_va: u64) -> Option<i32>
+    fn ntstatus_to_dos_error(status: i32) -> Option<u32>
+
+    // OLE Automation hooks for wbemprox & wbemdisp
+    fn sys_alloc_string(text: str) -> HostPtrResult
+    fn sys_free_string(bstr: u64) -> bool
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> HostPtrResult
+    fn safe_array_destroy(psa: u64) -> HostHrResult
+    fn safe_array_get_vartype(psa: u64) -> Option<Result<u16, i32>>
+    fn safe_array_get_ubound(psa: u64, dim: u32) -> Option<Result<i32, i32>>
+    fn safe_array_put_element(psa: u64, idx: i32, elem_va: u64) -> HostHrResult
+    fn safe_array_get_element(psa: u64, idx: i32, out_va: u64) -> HostHrResult
+    fn variant_clear(var_va: u64) -> HostHrResult
+    fn variant_copy(dst_va: u64, src_va: u64) -> HostHrResult
+
+    // wmiutils factory hook for wbemdisp `winmgmts:` moniker parsing
+    fn create_wbem_path(riid_va: u64, ppv_va: u64) -> Option<i32>
+
+    // Live hardware/OS snapshots for wbemprox tables
+    fn hostname() -> Option<str>
+    fn cpu_brand() -> Option<str>
+    fn hw_model() -> Option<str>
+    fn os_product_version() -> Option<str>
+    fn core_counts() -> Option<(u32, u32)>
+    fn physical_memory_bytes() -> Option<u64>
+    fn display_mode() -> Option<(u32, u32, u32)>
+    fn disk_space_bytes() -> Option<(u64, u64)>
+    fn local_time_now() -> Option<HostLocalTime>
+    fn local_time_boot() -> Option<HostLocalTime>
+    fn username() -> Option<str>
+    fn gpu_info() -> Option<HostGpuInfo>
+    fn network_interfaces() -> Vec<HostNetIface>
+    fn sound_devices() -> Vec<HostSoundDevice>
+    fn process_info() -> Option<HostProcessInfo>
+    fn cache_sizes_bytes() -> Option<(u64, u64)>
+}
+
+/// Fail-closed default `DiagWmi3Host` layer when no external host is wired.
+pub layer DiagWmi3Host.Unavailable: DiagWmi3Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn first_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
+        if is_valid_guest_span(addr, len) { .None } else { .Some(addr) }
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn safe_read_bytes(_addr: u64, _len: u64) -> Option<Result<Vec<u8>, u32>> { .None }
+
+    fn local_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn absolute_win_path(_raw: str) -> Option<str> { .None }
+    fn search_path_a(_paths: str, _name: str, _ext: str) -> Result<str, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn file_check_local(_win_path: str) -> Result<(), u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn file_open_local(_win_path: str, _writable: bool) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn file_create_symbol_new(_root: str, _win_path: str, _data: [u8]) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn file_delete_local(_win_path: str) {}
+    fn file_info(_handle: u64) -> Option<HostFileInfo> { .None }
+    fn file_is_valid_handle(_handle: u64) -> bool { false }
+    fn file_pread(_handle: u64, _offset: u64, _len: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_pwrite(_handle: u64, _offset: u64, _data: [u8]) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_set_len(_handle: u64, _len: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_lock(_handle: u64, _write: bool) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn file_unlock(_handle: u64) {}
+    fn file_set_write_time(_handle: u64, _filetime: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn on_map_view(_base: u64, _len: u64, _writable: bool) {}
+    fn on_unmap_view(_base: u64, _len: u64) {}
+    fn get_builtin_module(_dll: str) -> Option<(u64, str)> { .None }
+    fn get_builtin_proc(_base: u64, _is_ordinal: bool, _ord: u16, _name: str) -> Result<u64, u32> { .Err(ERROR_MOD_NOT_FOUND) }
+    fn close_handle(_handle: u64) {}
+
+    fn get_system_time() -> Option<[u16; 8]> { .None }
+
+    fn create_manual_reset_event(_initial_state: bool) -> u64 { 0u64 }
+    fn set_event(_handle: u64) {}
+    fn wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn register_service_ctrl_handler(_service_name: str, _handler_va: u64) -> u64 { 0u64 }
+    fn set_service_status(_svc_handle: u64, _current_state: u32, _controls_accepted: u32) {}
+
+    fn wow_get_descriptor(_segptr: u32, _ldt_entry_va: u64) -> bool { false }
+    fn wow_get_vdm_pointer(_vp: u32, _bytes: u32, _prot_mode: bool) -> u32 { 0u32 }
+    fn btcpu_get_context(_thread: u64, _process: u64, _ctx_va: u64) -> Option<i32> { .None }
+    fn btcpu_set_context(_thread: u64, _process: u64, _ctx_va: u64) -> Option<i32> { .None }
+    fn ntstatus_to_dos_error(_status: i32) -> Option<u32> { .None }
+
+    fn sys_alloc_string(_text: str) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn safe_array_create_vector(_vt: u16, _lbound: i32, _count: u32) -> HostPtrResult { .Unavailable }
+    fn safe_array_destroy(_psa: u64) -> HostHrResult { .Unavailable }
+    fn safe_array_get_vartype(_psa: u64) -> Option<Result<u16, i32>> { .None }
+    fn safe_array_get_ubound(_psa: u64, _dim: u32) -> Option<Result<i32, i32>> { .None }
+    fn safe_array_put_element(_psa: u64, _idx: i32, _elem_va: u64) -> HostHrResult { .Unavailable }
+    fn safe_array_get_element(_psa: u64, _idx: i32, _out_va: u64) -> HostHrResult { .Unavailable }
+    fn variant_clear(_var_va: u64) -> HostHrResult { .Unavailable }
+    fn variant_copy(_dst_va: u64, _src_va: u64) -> HostHrResult { .Unavailable }
+
+    fn create_wbem_path(_riid_va: u64, _ppv_va: u64) -> Option<i32> { .None }
+
+    fn hostname() -> Option<str> { .None }
+    fn cpu_brand() -> Option<str> { .None }
+    fn hw_model() -> Option<str> { .None }
+    fn os_product_version() -> Option<str> { .None }
+    fn core_counts() -> Option<(u32, u32)> { .None }
+    fn physical_memory_bytes() -> Option<u64> { .None }
+    fn display_mode() -> Option<(u32, u32, u32)> { .None }
+    fn disk_space_bytes() -> Option<(u64, u64)> { .None }
+    fn local_time_now() -> Option<HostLocalTime> { .None }
+    fn local_time_boot() -> Option<HostLocalTime> { .None }
+    fn username() -> Option<str> { .None }
+    fn gpu_info() -> Option<HostGpuInfo> { .None }
+    fn network_interfaces() -> Vec<HostNetIface> { [] }
+    fn sound_devices() -> Vec<HostSoundDevice> { [] }
+    fn process_info() -> Option<HostProcessInfo> { .None }
+    fn cache_sizes_bytes() -> Option<(u64, u64)> { .None }
+}

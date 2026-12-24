@@ -1,0 +1,971 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wbemprox/tables.rs and
+// crates/win32-rt/src/dxgi/adapter.rs (default PCI/driver constants).
+// Ported from Wine 11.23 dlls/wbemprox/ (LGPL-2.1-or-later).
+// Copyright 2012 Hans Leidekker for CodeWeavers.
+
+/// Host hardware and OS table providers for WMI (`ROOT\CIMV2`, `ROOT\WMI`,
+/// `ROOT\DEFAULT`, `ROOT\STANDARDCIMV2`, `ROOT\SECURITYCENTER2`), fed through
+/// `DiagWmi3Host` with the exact fallback values from `wbemprox/tables.rs`.
+namespace win32_t3_diag_wmi_3
+
+priv const DXGI_VENDOR_APPLE: u32 = 0x106Bu32
+priv const DXGI_SUBSYS_APPLE: u32 = 0x106B_0001u32
+priv const DXGI_REVISION_APPLE: u32 = 1u32
+priv const DXGI_UMD_DRIVER_VERSION_STR: str = "32.0.15.4000"
+
+@derive(Copy, Eq, Show)
+priv enum WmiNamespace {
+    Root
+    CimV2
+    Wmi
+    Default
+    StandardCimV2
+    SecurityCenter2
+}
+
+priv struct WmiRow {
+    class_name: str
+    ns: WmiNamespace
+    props: Vec<WmiProperty>
+}
+
+priv fn wmi_ns_from_name(ns: str) -> Option<WmiNamespace> {
+    let norm = str_trim_byte(ns.trim().replace("/", "\\"), 0x5Cu8)
+    let up = to_ascii_upper(norm)
+    let tail = if up.starts_with("ROOT\\") { up[5u64..up.len()].clone() } else { move up }
+    if tail == "" || tail == "ROOT" { return .Some(.Root) }
+    if tail == "CIMV2" { return .Some(.CimV2) }
+    if tail == "WMI" { return .Some(.Wmi) }
+    if tail == "DEFAULT" { return .Some(.Default) }
+    if tail == "STANDARDCIMV2" || tail == "MICROSOFT\\WINDOWS\\STORAGE" { return .Some(.StandardCimV2) }
+    if tail == "SECURITYCENTER2" || tail == "SECURITYCENTER" { return .Some(.SecurityCenter2) }
+    .None
+}
+
+priv fn wmi_ns_canonical(ns: WmiNamespace) -> str {
+    match ns {
+        .Root => "ROOT"
+        .CimV2 => "ROOT\\CIMV2"
+        .Wmi => "ROOT\\WMI"
+        .Default => "ROOT\\DEFAULT"
+        .StandardCimV2 => "ROOT\\STANDARDCIMV2"
+        .SecurityCenter2 => "ROOT\\SECURITYCENTER2"
+    }
+}
+
+priv fn row_new(cls: str, ns: WmiNamespace) -> WmiRow {
+    WmiRow { class_name: cls.clone(), ns, props: [] }
+}
+
+priv fn row_s(mut r: WmiRow, n: str, v: str) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_STRING, value: .String(v.clone()), is_key: false }) }
+priv fn row_sk(mut r: WmiRow, n: str, v: str) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_STRING, value: .String(v.clone()), is_key: true }) }
+priv fn row_snull(mut r: WmiRow, n: str) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_STRING, value: .Null, is_key: false }) }
+priv fn row_dt(mut r: WmiRow, n: str, v: str) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_DATETIME, value: .DateTime(v.clone()), is_key: false }) }
+priv fn row_rk(mut r: WmiRow, n: str, v: str) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_REFERENCE, value: .Reference(v.clone()), is_key: true }) }
+priv fn row_b(mut r: WmiRow, n: str, v: bool) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_BOOLEAN, value: .Bool(v), is_key: false }) }
+priv fn row_u8(mut r: WmiRow, n: str, v: u8) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT8, value: .UInt8(v), is_key: false }) }
+priv fn row_i16(mut r: WmiRow, n: str, v: i16) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_SINT16, value: .SInt16(v), is_key: false }) }
+priv fn row_u16(mut r: WmiRow, n: str, v: u16) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT16, value: .UInt16(v), is_key: false }) }
+priv fn row_u32(mut r: WmiRow, n: str, v: u32) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT32, value: .UInt32(v), is_key: false }) }
+priv fn row_u32k(mut r: WmiRow, n: str, v: u32) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT32, value: .UInt32(v), is_key: true }) }
+priv fn row_u64(mut r: WmiRow, n: str, v: u64) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT64, value: .UInt64(v), is_key: false }) }
+priv fn row_f32(mut r: WmiRow, n: str, v: f32) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_REAL32, value: .Real32(v), is_key: false }) }
+priv fn row_sarr(mut r: WmiRow, n: str, move v: Vec<str>) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_STRING | CIM_FLAG_ARRAY, value: .StringArray(move v), is_key: false }) }
+priv fn row_u16arr(mut r: WmiRow, n: str, move v: Vec<u16>) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT16 | CIM_FLAG_ARRAY, value: .UInt16Array(move v), is_key: false }) }
+priv fn row_u8arr(mut r: WmiRow, n: str, move v: Vec<u8>) { r.props.push(WmiProperty { name: n.clone(), cim_type: CIM_UINT8 | CIM_FLAG_ARRAY, value: .UInt8Array(move v), is_key: false }) }
+
+// ---------------------------------------------------------------------------
+// Host query helpers & deterministic UUID / CIM datetime formatters
+// ---------------------------------------------------------------------------
+
+priv fn wmi_hostname() -> str needs { DiagWmi3Host } {
+    if DiagWmi3Host.hostname() is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() {
+            let dot = str_find_byte(t, 0x2Eu8) ?? t.len()
+            let host_part = t[0u64..dot].clone()
+            return to_ascii_upper(host_part)
+        }
+    }
+    "APPLE-SILICON"
+}
+
+priv fn wmi_cpu_brand() -> str needs { DiagWmi3Host } {
+    if DiagWmi3Host.cpu_brand() is .Some(s) {
+        if !s.is_empty() { return move s }
+    }
+    if DiagWmi3Host.hw_model() is .Some(m) {
+        if !m.is_empty() {
+            let out: str = "Apple Silicon ("
+            out.push(m)
+            out.push(")")
+            return move out
+        }
+    }
+    "Apple Silicon"
+}
+
+priv fn wmi_hw_model() -> str needs { DiagWmi3Host } {
+    if DiagWmi3Host.hw_model() is .Some(m) {
+        if !m.is_empty() { return move m }
+    }
+    "AppleSilicon"
+}
+
+priv fn wmi_os_version() -> str needs { DiagWmi3Host } {
+    if DiagWmi3Host.os_product_version() is .Some(v) {
+        if !v.is_empty() { return move v }
+    }
+    "15.0"
+}
+
+priv fn wmi_core_counts() -> (u32, u32) needs { DiagWmi3Host } {
+    match DiagWmi3Host.core_counts() {
+        .Some((p, l)) => (max_u32(p, 1u32), max_u32(l, 1u32))
+        .None => (1u32, 1u32)
+    }
+}
+
+priv fn wmi_phys_mem() -> u64 needs { DiagWmi3Host } {
+    DiagWmi3Host.physical_memory_bytes() ?? 0u64
+}
+
+priv fn wmi_display_mode() -> (u32, u32, u32) needs { DiagWmi3Host } {
+    match DiagWmi3Host.display_mode() {
+        .Some((w, h, hz)) if w > 0u32 && h > 0u32 => (w, h, hz)
+        _ => (1920u32, 1080u32, 60u32)
+    }
+}
+
+priv fn wmi_disk_space() -> (u64, u64) needs { DiagWmi3Host } {
+    match DiagWmi3Host.disk_space_bytes() {
+        .Some((t, f)) if t > 0u64 => (t, f)
+        _ => (512u64 * 1024u64 * 1024u64 * 1024u64, 256u64 * 1024u64 * 1024u64 * 1024u64)
+    }
+}
+
+priv fn wmi_username() -> str needs { DiagWmi3Host } {
+    if DiagWmi3Host.username() is .Some(u) {
+        if !u.is_empty() { return move u }
+    }
+    "User"
+}
+
+priv fn wmi_det_uuid(seed: str) -> str {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..seed.len() {
+        h = h ^ seed.byte(i).to_u64()
+        h = wrap_mul64(h, 0x0000_0100_0000_01B3u64)
+    }
+    let d1 = (h >> 32u64) & 0xFFFF_FFFFu64
+    let d2 = (h >> 16u64) & 0xFFFFu64
+    let d3 = 0x4000u64 | (h & 0x0FFFu64)
+    let h2 = wrap_mul64(h, 0x9E37_79B9_7F4A_7C15u64) ^ 0xA5A5_5A5A_1234_5678u64
+    h2 = h2 ^ (h2 >> 33u64)
+    let b0 = ((h2 >> 56u64) & 0x3Fu64) | 0x80u64
+    let b1 = (h2 >> 48u64) & 0xFFu64
+    let b2 = (h2 >> 40u64) & 0xFFu64
+    let b3 = (h2 >> 32u64) & 0xFFu64
+    let b4 = (h2 >> 24u64) & 0xFFu64
+    let b5 = (h2 >> 16u64) & 0xFFu64
+    let b6 = (h2 >> 8u64) & 0xFFu64
+    let b7 = h2 & 0xFFu64
+    let out: str = ""
+    push_hex_upper(mut out, d1, 8u64)
+    out.push("-")
+    push_hex_upper(mut out, d2, 4u64)
+    out.push("-")
+    push_hex_upper(mut out, d3, 4u64)
+    out.push("-")
+    push_hex_upper(mut out, b0, 2u64)
+    push_hex_upper(mut out, b1, 2u64)
+    out.push("-")
+    push_hex_upper(mut out, b2, 2u64)
+    push_hex_upper(mut out, b3, 2u64)
+    push_hex_upper(mut out, b4, 2u64)
+    push_hex_upper(mut out, b5, 2u64)
+    push_hex_upper(mut out, b6, 2u64)
+    push_hex_upper(mut out, b7, 2u64)
+    move out
+}
+
+priv fn wmi_format_cim_dt(lt: HostLocalTime) -> str {
+    let out: str = ""
+    push_dec_pad(mut out, lt.year.to_u64(), 4u64)
+    push_dec_pad(mut out, lt.month.to_u64(), 2u64)
+    push_dec_pad(mut out, lt.day.to_u64(), 2u64)
+    push_dec_pad(mut out, lt.hour.to_u64(), 2u64)
+    push_dec_pad(mut out, lt.minute.to_u64(), 2u64)
+    push_dec_pad(mut out, lt.second.to_u64(), 2u64)
+    out.push(".000000")
+    if lt.tz_mins >= 0i16 {
+        out.push("+")
+        push_dec_pad(mut out, lt.tz_mins.to_u64(), 3u64)
+    } else {
+        out.push("-")
+        push_dec_pad(mut out, (0i32 - lt.tz_mins.to_i32()).to_u64(), 3u64)
+    }
+    move out
+}
+
+priv fn wmi_net_ifaces() -> Vec<HostNetIface> needs { DiagWmi3Host } {
+    let list = DiagWmi3Host.network_interfaces()
+    if list.len() > 0u64 { return move list }
+    let out: Vec<HostNetIface> = []
+    out.push(HostNetIface {
+        index: 1u32
+        name: "en0"
+        mac: .Some("02:00:00:00:00:01")
+        ipv4: ["127.0.0.1"]
+        masks: ["255.0.0.0"]
+        is_up: true
+    })
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Table builders
+// ---------------------------------------------------------------------------
+
+priv fn tbl_operating_system(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let host = wmi_hostname()
+    let total_kb = max_u64(wmi_phys_mem() / 1024u64, 1u64)
+    let free_kb = total_kb / 2u64
+    let now = DiagWmi3Host.local_time_now() ?? HostLocalTime {}
+    let boot = DiagWmi3Host.local_time_boot() ?? HostLocalTime {}
+    let user = wmi_username()
+    let r = row_new("Win32_OperatingSystem", ns)
+    row_s(mut r, "BootDevice", "\\Device\\HarddiskVolume1")
+    row_s(mut r, "BuildNumber", "19045")
+    row_s(mut r, "BuildType", "Multiprocessor Free")
+    row_s(mut r, "Caption", "Microsoft Windows 10 Pro")
+    row_s(mut r, "CodeSet", "1252")
+    row_s(mut r, "CountryCode", "1")
+    row_s(mut r, "CSDVersion", "")
+    row_s(mut r, "CSName", host)
+    row_i16(mut r, "CurrentTimeZone", now.tz_mins)
+    row_u64(mut r, "FreePhysicalMemory", free_kb)
+    row_u64(mut r, "FreeVirtualMemory", sat_mul64(free_kb, 2u64))
+    row_dt(mut r, "InstallDate", "20240101000000.000000+000")
+    row_dt(mut r, "LastBootUpTime", wmi_format_cim_dt(boot))
+    row_dt(mut r, "LocalDateTime", wmi_format_cim_dt(now))
+    row_s(mut r, "Locale", "0409")
+    row_s(mut r, "Manufacturer", "Microsoft Corporation")
+    row_sk(mut r, "Name", "Microsoft Windows 10 Pro|C:\\Windows|\\Device\\Harddisk0\\Partition1")
+    row_u32(mut r, "OperatingSystemSKU", 48u32)
+    row_s(mut r, "Organization", "")
+    row_s(mut r, "OSArchitecture", "64-bit")
+    row_u32(mut r, "OSLanguage", 1033u32)
+    row_u32(mut r, "OSProductSuite", 256u32)
+    row_u16(mut r, "OSType", 18u16)
+    row_b(mut r, "Primary", true)
+    row_u32(mut r, "ProductType", 1u32)
+    row_s(mut r, "RegisteredUser", user)
+    row_s(mut r, "SerialNumber", "00330-80000-00000-AA001")
+    row_u16(mut r, "ServicePackMajorVersion", 0u16)
+    row_u16(mut r, "ServicePackMinorVersion", 0u16)
+    row_s(mut r, "Status", "OK")
+    row_u32(mut r, "SuiteMask", 272u32)
+    row_s(mut r, "SystemDirectory", "C:\\Windows\\System32")
+    row_s(mut r, "SystemDrive", "C:")
+    row_u64(mut r, "TotalVirtualMemorySize", sat_mul64(total_kb, 2u64))
+    row_u64(mut r, "TotalVisibleMemorySize", total_kb)
+    row_s(mut r, "Version", "10.0.19045")
+    row_s(mut r, "WindowsDirectory", "C:\\Windows")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_processor(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let brand = wmi_cpu_brand()
+    let (phys, logi) = wmi_core_counts()
+    let r = row_new("Win32_Processor", ns)
+    row_u16(mut r, "AddressWidth", 64u16)
+    row_u16(mut r, "Architecture", 9u16)
+    row_s(mut r, "Caption", "Intel64 Family 6 Model 167 Stepping 1")
+    row_u16(mut r, "CpuStatus", 1u16)
+    row_u32(mut r, "CurrentClockSpeed", 3200u32)
+    row_u16(mut r, "CurrentVoltage", 12u16)
+    row_u16(mut r, "DataWidth", 64u16)
+    row_s(mut r, "Description", "Intel64 Family 6 Model 167 Stepping 1")
+    row_sk(mut r, "DeviceID", "CPU0")
+    row_u32(mut r, "ExtClock", 100u32)
+    row_u16(mut r, "Family", 179u16)
+    row_u16(mut r, "Level", 6u16)
+    row_s(mut r, "Manufacturer", "Apple Inc.")
+    row_u32(mut r, "MaxClockSpeed", 3200u32)
+    row_s(mut r, "Name", brand)
+    row_u32(mut r, "NumberOfCores", phys)
+    row_u32(mut r, "NumberOfLogicalProcessors", logi)
+    row_s(mut r, "ProcessorId", "0FABFBFF000A0671")
+    row_u16(mut r, "ProcessorType", 3u16)
+    row_u16(mut r, "Revision", 1u16)
+    row_s(mut r, "Status", "OK")
+    row_snull(mut r, "UniqueId")
+    row_s(mut r, "Version", "")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_video_controller(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (gpu_name, vram, dev_id, vendor_id, vendor_name, drv_ver) = match DiagWmi3Host.gpu_info() {
+        .Some(g) => (g.name, g.vram_bytes, g.pci_device_id, g.vendor_id, g.vendor_name, g.driver_version)
+        .None => ("Apple Silicon Metal GPU", wmi_phys_mem(), 1u32, DXGI_VENDOR_APPLE, "Apple Inc.", DXGI_UMD_DRIVER_VERSION_STR)
+    }
+    let adapter_ram = min_u64(vram, 0xFFFF_FFFFu64).to_u32()
+    let (w, h, hz) = wmi_display_mode()
+    let host = wmi_hostname()
+    let pnp: str = "PCI\\VEN_"
+    push_hex_upper(mut pnp, vendor_id.to_u64(), 4u64)
+    pnp.push("&DEV_")
+    push_hex_upper(mut pnp, dev_id.to_u64(), 4u64)
+    pnp.push("&SUBSYS_")
+    push_hex_upper(mut pnp, DXGI_SUBSYS_APPLE.to_u64(), 8u64)
+    pnp.push("&REV_")
+    push_hex_upper(mut pnp, DXGI_REVISION_APPLE.to_u64(), 2u64)
+    pnp.push("\\0000")
+    let mode_desc = u64_to_str(w.to_u64())
+    mode_desc.push(" x ")
+    mode_desc.push(u64_to_str(h.to_u64()))
+    mode_desc.push(" x 4294967296 colors")
+    let r = row_new("Win32_VideoController", ns)
+    row_s(mut r, "AdapterCompatibility", vendor_name)
+    row_s(mut r, "AdapterDACType", "Integrated RAMDAC")
+    row_u32(mut r, "AdapterRAM", adapter_ram)
+    row_u16(mut r, "Availability", 3u16)
+    row_s(mut r, "Caption", gpu_name.clone())
+    row_u32(mut r, "ConfigManagerErrorCode", 0u32)
+    row_b(mut r, "ConfigManagerUserConfig", false)
+    row_s(mut r, "CreationClassName", "Win32_VideoController")
+    row_u32(mut r, "CurrentBitsPerPixel", 32u32)
+    row_u32(mut r, "CurrentHorizontalResolution", w)
+    row_u64(mut r, "CurrentNumberOfColors", 4_294_967_296u64)
+    row_u32(mut r, "CurrentRefreshRate", hz)
+    row_u16(mut r, "CurrentScanMode", 4u16)
+    row_u32(mut r, "CurrentVerticalResolution", h)
+    row_s(mut r, "Description", gpu_name.clone())
+    row_sk(mut r, "DeviceID", "VideoController1")
+    row_dt(mut r, "DriverDate", "20260101000000.000000-000")
+    row_s(mut r, "DriverVersion", drv_ver)
+    row_s(mut r, "InstalledDisplayDrivers", "applemetal.dll")
+    row_u32(mut r, "MaxRefreshRate", hz)
+    row_u32(mut r, "MinRefreshRate", 60u32)
+    row_b(mut r, "Monochrome", false)
+    row_s(mut r, "Name", gpu_name.clone())
+    row_u16(mut r, "NumberOfColorPlanes", 1u16)
+    row_s(mut r, "PNPDeviceID", pnp)
+    row_b(mut r, "PowerManagementSupported", false)
+    row_s(mut r, "Status", "OK")
+    row_u16(mut r, "StatusInfo", 3u16)
+    row_s(mut r, "SystemCreationClassName", "Win32_ComputerSystem")
+    row_s(mut r, "SystemName", host)
+    row_u16(mut r, "VideoArchitecture", 5u16)
+    row_u16(mut r, "VideoMemoryType", 2u16)
+    row_s(mut r, "VideoModeDescription", mode_desc)
+    row_s(mut r, "VideoProcessor", gpu_name)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_computer_system(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let host = wmi_hostname()
+    let model = wmi_hw_model()
+    let (_, logi) = wmi_core_counts()
+    let user = host.clone()
+    user.push("\\")
+    user.push(wmi_username())
+    let r = row_new("Win32_ComputerSystem", ns)
+    row_s(mut r, "Description", "AT/AT COMPATIBLE")
+    row_s(mut r, "Domain", "WORKGROUP")
+    row_u16(mut r, "DomainRole", 0u16)
+    row_b(mut r, "HypervisorPresent", false)
+    row_s(mut r, "Manufacturer", "Apple Inc.")
+    row_s(mut r, "Model", model)
+    row_sk(mut r, "Name", host)
+    row_u32(mut r, "NumberOfLogicalProcessors", logi)
+    row_u32(mut r, "NumberOfProcessors", 1u32)
+    row_s(mut r, "SystemType", "x64-based PC")
+    row_u64(mut r, "TotalPhysicalMemory", wmi_phys_mem())
+    row_s(mut r, "UserName", user)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_computer_system_product(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let model = wmi_hw_model()
+    let seed: str = "csp:"
+    seed.push(wmi_hostname())
+    seed.push(":")
+    seed.push(model)
+    let r = row_new("Win32_ComputerSystemProduct", ns)
+    row_sk(mut r, "IdentifyingNumber", "APPLESILICON-0001")
+    row_sk(mut r, "Name", model)
+    row_s(mut r, "SKUNumber", "APPLE")
+    row_s(mut r, "UUID", wmi_det_uuid(seed))
+    row_s(mut r, "Vendor", "Apple Inc.")
+    row_sk(mut r, "Version", "1.0")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_physical_memory(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let r = row_new("Win32_PhysicalMemory", ns)
+    row_s(mut r, "BankLabel", "BANK 0")
+    row_u64(mut r, "Capacity", wmi_phys_mem())
+    row_s(mut r, "Caption", "Physical Memory")
+    row_u32(mut r, "ConfiguredClockSpeed", 6400u32)
+    row_s(mut r, "DeviceLocator", "Unified Memory 0")
+    row_u16(mut r, "FormFactor", 8u16)
+    row_s(mut r, "Manufacturer", "Apple Inc.")
+    row_u16(mut r, "MemoryType", 26u16)
+    row_s(mut r, "PartNumber", "APPLE-UNIFIED-MEM")
+    row_s(mut r, "SerialNumber", "00000001")
+    row_u32(mut r, "Speed", 6400u32)
+    row_sk(mut r, "Tag", "Physical Memory 0")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_physical_memory_array(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let kb = wmi_phys_mem() / 1024u64
+    let r = row_new("Win32_PhysicalMemoryArray", ns)
+    row_s(mut r, "Caption", "Physical Memory Array")
+    row_u32(mut r, "MaxCapacity", min_u64(kb, 0xFFFF_FFFFu64).to_u32())
+    row_u64(mut r, "MaxCapacityEx", kb)
+    row_s(mut r, "Model", "Apple Unified Memory")
+    row_s(mut r, "Name", "Physical Memory Array")
+    row_s(mut r, "Status", "OK")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_baseboard(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let model = wmi_hw_model()
+    let seed: str = "bb:"
+    seed.push(wmi_hostname())
+    seed.push(":")
+    seed.push(model)
+    let uuid = wmi_det_uuid(seed)
+    let r = row_new("Win32_BaseBoard", ns)
+    row_s(mut r, "Manufacturer", "Apple Inc.")
+    row_s(mut r, "Model", model.clone())
+    row_s(mut r, "Name", "Base Board")
+    row_s(mut r, "Product", model)
+    row_s(mut r, "SerialNumber", uuid[0u64..12u64].clone())
+    row_sk(mut r, "Tag", "Base Board")
+    row_s(mut r, "Version", "1.0")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_bios(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let ver = wmi_os_version()
+    let seed: str = "bios:"
+    seed.push(wmi_hostname())
+    let uuid = wmi_det_uuid(seed)
+    let smbios: str = "Apple-iBoot-"
+    smbios.push(ver)
+    let full_v: str = "APPLE  - "
+    full_v.push(ver)
+    let r = row_new("Win32_BIOS", ns)
+    row_s(mut r, "CurrentLanguage", "en|US|iso8859-1")
+    row_s(mut r, "Description", "Apple Boot ROM")
+    row_u8(mut r, "EmbeddedControllerMajorVersion", 1u8)
+    row_u8(mut r, "EmbeddedControllerMinorVersion", 0u8)
+    row_snull(mut r, "IdentificationCode")
+    row_s(mut r, "Manufacturer", "Apple Inc.")
+    row_s(mut r, "Name", "Apple Boot ROM")
+    row_dt(mut r, "ReleaseDate", "20260101000000.000000+000")
+    row_s(mut r, "SerialNumber", uuid[0u64..12u64].clone())
+    row_s(mut r, "SMBIOSBIOSVersion", smbios)
+    row_u16(mut r, "SMBIOSMajorVersion", 3u16)
+    row_u16(mut r, "SMBIOSMinorVersion", 3u16)
+    row_s(mut r, "Status", "OK")
+    row_u8(mut r, "SystemBiosMajorVersion", 1u8)
+    row_u8(mut r, "SystemBiosMinorVersion", 0u8)
+    row_sk(mut r, "Version", full_v)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_logical_disk(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (total, free) = wmi_disk_space()
+    let r = row_new("Win32_LogicalDisk", ns)
+    row_s(mut r, "Caption", "C:")
+    row_sk(mut r, "DeviceID", "C:")
+    row_u32(mut r, "DriveType", 3u32)
+    row_s(mut r, "FileSystem", "NTFS")
+    row_u64(mut r, "FreeSpace", free)
+    row_s(mut r, "Name", "C:")
+    row_u64(mut r, "Size", total)
+    row_s(mut r, "VolumeName", "System")
+    row_s(mut r, "VolumeSerialNumber", "A1B2C3D4")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_disk_drive(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (total, _) = wmi_disk_space()
+    let uuid = wmi_det_uuid("disk:0")
+    let r = row_new("Win32_DiskDrive", ns)
+    row_s(mut r, "Caption", "APPLE SSD NVMe")
+    row_sk(mut r, "DeviceID", "\\\\.\\PHYSICALDRIVE0")
+    row_u32(mut r, "Index", 0u32)
+    row_s(mut r, "InterfaceType", "NVMe")
+    row_s(mut r, "Manufacturer", "(Standard disk drives)")
+    row_s(mut r, "MediaType", "Fixed hard disk media")
+    row_s(mut r, "Model", "APPLE SSD NVMe")
+    row_s(mut r, "Name", "\\\\.\\PHYSICALDRIVE0")
+    row_s(mut r, "PNPDeviceID", "SCSI\\DISK&VEN_APPLE&PROD_SSD\\0000")
+    row_s(mut r, "SerialNumber", uuid[0u64..16u64].clone())
+    row_u32(mut r, "Signature", 0xA1B2_C3D4u32)
+    row_u64(mut r, "Size", total)
+    row_u32(mut r, "TotalHeads", 255u32)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_disk_partition(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (total, _) = wmi_disk_space()
+    let r = row_new("Win32_DiskPartition", ns)
+    row_b(mut r, "Bootable", true)
+    row_b(mut r, "BootPartition", true)
+    row_sk(mut r, "DeviceID", "Disk #0, Partition #0")
+    row_u32(mut r, "DiskIndex", 0u32)
+    row_u32(mut r, "Index", 0u32)
+    row_s(mut r, "PNPDeviceID", "Disk #0, Partition #0")
+    row_u64(mut r, "Size", total)
+    row_u64(mut r, "StartingOffset", 1_048_576u64)
+    row_s(mut r, "Type", "Installable File System")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_disk_to_part(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let host = wmi_hostname()
+    let ant: str = "\\\\"
+    ant.push(host)
+    ant.push("\\ROOT\\CIMV2:Win32_DiskDrive.DeviceID=\"\\\\\\\\.\\\\PHYSICALDRIVE0\"")
+    let dep: str = "\\\\"
+    dep.push(host)
+    dep.push("\\ROOT\\CIMV2:Win32_DiskPartition.DeviceID=\"Disk #0, Partition #0\"")
+    let r = row_new("Win32_DiskDriveToDiskPartition", ns)
+    row_rk(mut r, "Antecedent", ant)
+    row_rk(mut r, "Dependent", dep)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_log_disk_to_part(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let host = wmi_hostname()
+    let ant: str = "\\\\"
+    ant.push(host)
+    ant.push("\\ROOT\\CIMV2:Win32_DiskPartition.DeviceID=\"Disk #0, Partition #0\"")
+    let dep: str = "\\\\"
+    dep.push(host)
+    dep.push("\\ROOT\\CIMV2:Win32_LogicalDisk.DeviceID=\"C:\"")
+    let r = row_new("Win32_LogicalDiskToPartition", ns)
+    row_rk(mut r, "Antecedent", ant)
+    row_rk(mut r, "Dependent", dep)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_physical_media(ns: WmiNamespace) -> Vec<WmiRow> {
+    let uuid = wmi_det_uuid("disk:0")
+    let r = row_new("Win32_PhysicalMedia", ns)
+    row_s(mut r, "SerialNumber", uuid[0u64..16u64].clone())
+    row_sk(mut r, "Tag", "\\\\.\\PHYSICALDRIVE0")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_volume(ns: WmiNamespace) -> Vec<WmiRow> {
+    let r = row_new("Win32_Volume", ns)
+    row_sk(mut r, "DeviceID", "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\")
+    row_s(mut r, "DriveLetter", "C:")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_net_adapters(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let ifaces = wmi_net_ifaces()
+    let out: Vec<WmiRow> = []
+    for i in 0u64..ifaces.len() {
+        let ni = ifaces[i].clone()
+        let seed: str = "net:"
+        seed.push(ni.name)
+        let guid_s: str = "{"
+        guid_s.push(wmi_det_uuid(seed))
+        guid_s.push("}")
+        let desc: str = "Apple Network Adapter ("
+        desc.push(ni.name)
+        desc.push(")")
+        let pnp: str = "PCI\\VEN_106B&DEV_0001\\"
+        std.text.push_u64(mut pnp, ni.index.to_u64())
+        let r = row_new("Win32_NetworkAdapter", ns)
+        row_s(mut r, "AdapterType", "Ethernet 802.3")
+        row_u16(mut r, "AdapterTypeID", 0u16)
+        row_s(mut r, "Description", desc.clone())
+        row_sk(mut r, "DeviceID", u64_to_str(ni.index.to_u64()))
+        row_s(mut r, "GUID", guid_s)
+        row_u32(mut r, "Index", ni.index)
+        row_u32(mut r, "InterfaceIndex", ni.index)
+        match ni.mac {
+            .Some(m) => row_s(mut r, "MACAddress", m)
+            .None => row_snull(mut r, "MACAddress")
+        }
+        row_s(mut r, "Manufacturer", "Apple Inc.")
+        row_s(mut r, "Name", desc)
+        row_s(mut r, "NetConnectionID", ni.name.clone())
+        row_u16(mut r, "NetConnectionStatus", if ni.is_up { 2u16 } else { 7u16 })
+        row_b(mut r, "NetEnabled", ni.is_up)
+        row_b(mut r, "PhysicalAdapter", true)
+        row_s(mut r, "PNPDeviceID", pnp)
+        row_s(mut r, "ServiceName", ni.name)
+        row_u64(mut r, "Speed", 1_000_000_000u64)
+        out.push(move r)
+    }
+    move out
+}
+
+priv fn tbl_net_configs(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let ifaces = wmi_net_ifaces()
+    let host = wmi_hostname()
+    let out: Vec<WmiRow> = []
+    for i in 0u64..ifaces.len() {
+        let ni = ifaces[i].clone()
+        let seed: str = "net:"
+        seed.push(ni.name)
+        let guid_s: str = "{"
+        guid_s.push(wmi_det_uuid(seed))
+        guid_s.push("}")
+        let desc: str = "Apple Network Adapter ("
+        desc.push(ni.name)
+        desc.push(")")
+        let ip_enabled = ni.ipv4.len() > 0u64
+        let r = row_new("Win32_NetworkAdapterConfiguration", ns)
+        row_sarr(mut r, "DefaultIPGateway", [])
+        row_s(mut r, "Description", desc)
+        row_b(mut r, "DHCPEnabled", true)
+        row_s(mut r, "DNSDomain", "")
+        row_s(mut r, "DNSHostName", host)
+        row_sarr(mut r, "DNSServerSearchOrder", [])
+        row_u32k(mut r, "Index", ni.index)
+        row_sarr(mut r, "IPAddress", ni.ipv4)
+        row_u32(mut r, "IPConnectionMetric", 25u32)
+        row_b(mut r, "IPEnabled", ip_enabled)
+        row_sarr(mut r, "IPSubnet", ni.masks)
+        match ni.mac {
+            .Some(m) => row_s(mut r, "MACAddress", m)
+            .None => row_snull(mut r, "MACAddress")
+        }
+        row_s(mut r, "SettingID", guid_s)
+        out.push(move r)
+    }
+    move out
+}
+
+priv fn tbl_sound_devices(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let outs = DiagWmi3Host.sound_devices()
+    let res: Vec<WmiRow> = []
+    if outs.len() == 0u64 {
+        let r = row_new("Win32_SoundDevice", ns)
+        row_s(mut r, "Caption", "Apple CoreAudio Output")
+        row_sk(mut r, "DeviceID", "COREAUDIO\\DEFAULT")
+        row_s(mut r, "Manufacturer", "Apple Inc.")
+        row_s(mut r, "Name", "Apple CoreAudio Output")
+        row_s(mut r, "PNPDeviceID", "COREAUDIO\\DEFAULT")
+        row_s(mut r, "ProductName", "Apple CoreAudio Output")
+        row_s(mut r, "Status", "OK")
+        row_u16(mut r, "StatusInfo", 3u16)
+        res.push(move r)
+        return move res
+    }
+    for i in 0u64..outs.len() {
+        let d = outs[i].clone()
+        let dev_id: str = "COREAUDIO\\"
+        if d.uid.is_empty() { std.text.push_u64(mut dev_id, i) } else { dev_id.push(d.uid) }
+        let r = row_new("Win32_SoundDevice", ns)
+        row_s(mut r, "Caption", d.name.clone())
+        row_sk(mut r, "DeviceID", dev_id.clone())
+        row_s(mut r, "Manufacturer", "Apple Inc.")
+        row_s(mut r, "Name", d.name.clone())
+        row_s(mut r, "PNPDeviceID", dev_id)
+        row_s(mut r, "ProductName", d.name)
+        row_s(mut r, "Status", "OK")
+        row_u16(mut r, "StatusInfo", 3u16)
+        res.push(move r)
+    }
+    move res
+}
+
+priv fn tbl_processes(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (pid, ppid, exe_name, cmdline) = match DiagWmi3Host.process_info() {
+        .Some(p) => (p.pid, p.ppid, if p.exe_name.is_empty() { "port-runner.exe" } else { p.exe_name }, p.cmdline)
+        .None => (1u32, 0u32, "port-runner.exe", "")
+    }
+    let win_exe: str = "C:\\"
+    win_exe.push(exe_name)
+    let r = row_new("Win32_Process", ns)
+    row_s(mut r, "Caption", exe_name.clone())
+    row_s(mut r, "CommandLine", if cmdline.is_empty() { win_exe.clone() } else { cmdline })
+    row_s(mut r, "Description", exe_name.clone())
+    row_s(mut r, "ExecutablePath", win_exe)
+    row_sk(mut r, "Handle", u64_to_str(pid.to_u64()))
+    row_s(mut r, "Name", exe_name)
+    row_u32(mut r, "ParentProcessId", ppid)
+    row_u32(mut r, "ProcessId", pid)
+    row_u32(mut r, "ThreadCount", 4u32)
+    row_u64(mut r, "WorkingSetSize", 64u64 * 1024u64 * 1024u64)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_desktop_monitor(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (w, h, _) = wmi_display_mode()
+    let r = row_new("Win32_DesktopMonitor", ns)
+    row_sk(mut r, "DeviceID", "DesktopMonitor1")
+    row_s(mut r, "Name", "Apple Built-in Display")
+    row_s(mut r, "MonitorType", "Apple Built-in Display")
+    row_s(mut r, "MonitorManufacturer", "Apple Inc.")
+    row_u32(mut r, "PixelsPerXLogicalInch", 96u32)
+    row_u32(mut r, "PixelsPerYLogicalInch", 96u32)
+    row_u32(mut r, "ScreenWidth", w)
+    row_u32(mut r, "ScreenHeight", h)
+    row_s(mut r, "Status", "OK")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_display_cfg(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (w, h, _) = wmi_display_mode()
+    let r = row_new("Win32_DisplayControllerConfiguration", ns)
+    row_u32(mut r, "BitsPerPixel", 32u32)
+    row_s(mut r, "Caption", "Apple Display Configuration")
+    row_u32(mut r, "HorizontalResolution", w)
+    row_sk(mut r, "Name", "Apple Display Configuration")
+    row_u32(mut r, "VerticalResolution", h)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_local_time(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let lt = DiagWmi3Host.local_time_now() ?? HostLocalTime {}
+    let month = max_u32(lt.month, 1u32)
+    let day = max_u32(lt.day, 1u32)
+    let r = row_new("Win32_LocalTime", ns)
+    row_u32(mut r, "Day", day)
+    row_u32(mut r, "DayOfWeek", lt.day_of_week)
+    row_u32(mut r, "Hour", lt.hour)
+    row_u32(mut r, "Milliseconds", 0u32)
+    row_u32(mut r, "Minute", lt.minute)
+    row_u32(mut r, "Month", month)
+    row_u32(mut r, "Quarter", (month - 1u32) / 3u32 + 1u32)
+    row_u32(mut r, "Second", lt.second)
+    row_u32(mut r, "WeekInMonth", (day - 1u32) / 7u32 + 1u32)
+    row_u32(mut r, "Year", max_u32(lt.year, 1970u32))
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_system_enclosure(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let model = wmi_hw_model()
+    let chassis = if model.contains("Book") { 9u16 } else { 3u16 }
+    let seed: str = "enc:"
+    seed.push(model)
+    let uuid = wmi_det_uuid(seed)
+    let r = row_new("Win32_SystemEnclosure", ns)
+    row_s(mut r, "Caption", "System Enclosure")
+    row_u16arr(mut r, "ChassisTypes", [chassis])
+    row_s(mut r, "Description", "System Enclosure")
+    row_b(mut r, "LockPresent", false)
+    row_s(mut r, "Manufacturer", "Apple Inc.")
+    row_s(mut r, "Name", "System Enclosure")
+    row_s(mut r, "SerialNumber", uuid[0u64..12u64].clone())
+    row_sk(mut r, "Tag", "System Enclosure 0")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_cache_memory(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let (l1_b, l2_b) = DiagWmi3Host.cache_sizes_bytes() ?? (131_072u64, 4_194_304u64)
+    let l1_kb = (l1_b / 1024u64).to_u32()
+    let l2_kb = (l2_b / 1024u64).to_u32()
+    let l1 = row_new("Win32_CacheMemory", ns)
+    row_u64(mut l1, "BlockSize", 1024u64)
+    row_u32(mut l1, "CacheSpeed", 0u32)
+    row_u16(mut l1, "CacheType", 4u16)
+    row_sk(mut l1, "DeviceID", "Cache Memory 0")
+    row_u32(mut l1, "InstalledSize", l1_kb)
+    row_u16(mut l1, "Level", 3u16)
+    row_u32(mut l1, "MaxCacheSize", l1_kb)
+    row_u64(mut l1, "NumberOfBlocks", l1_kb.to_u64())
+    row_s(mut l1, "Status", "OK")
+    let l2 = row_new("Win32_CacheMemory", ns)
+    row_u64(mut l2, "BlockSize", 1024u64)
+    row_u32(mut l2, "CacheSpeed", 0u32)
+    row_u16(mut l2, "CacheType", 5u16)
+    row_sk(mut l2, "DeviceID", "Cache Memory 1")
+    row_u32(mut l2, "InstalledSize", l2_kb)
+    row_u16(mut l2, "Level", 4u16)
+    row_u32(mut l2, "MaxCacheSize", l2_kb)
+    row_u64(mut l2, "NumberOfBlocks", l2_kb.to_u64())
+    row_s(mut l2, "Status", "OK")
+    let out: Vec<WmiRow> = []
+    out.push(move l1)
+    out.push(move l2)
+    move out
+}
+
+priv fn tbl_services(ns: WmiNamespace) -> Vec<WmiRow> needs { DiagWmi3Host } {
+    let pid = match DiagWmi3Host.process_info() {
+        .Some(p) => p.pid
+        .None => 1u32
+    }
+    let r = row_new("Win32_Service", ns)
+    row_b(mut r, "AcceptPause", false)
+    row_b(mut r, "AcceptStop", true)
+    row_s(mut r, "Description", "Windows Management Instrumentation")
+    row_s(mut r, "DisplayName", "Windows Management Instrumentation")
+    row_sk(mut r, "Name", "Winmgmt")
+    row_s(mut r, "PathName", "C:\\Windows\\System32\\svchost.exe -k netsvcs")
+    row_u32(mut r, "ProcessId", pid)
+    row_s(mut r, "ServiceType", "Share Process")
+    row_s(mut r, "StartMode", "Auto")
+    row_s(mut r, "StartName", "LocalSystem")
+    row_s(mut r, "State", "Running")
+    row_s(mut r, "SystemName", wmi_hostname())
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_software_licensing(ns: WmiNamespace) -> Vec<WmiRow> {
+    let r = row_new("SoftwareLicensingProduct", ns)
+    row_s(mut r, "ApplicationId", "55c92734-d682-4d71-983e-d6ec3f16059f")
+    row_b(mut r, "LicenseIsAddon", false)
+    row_u32(mut r, "LicenseStatus", 1u32)
+    row_s(mut r, "PartialProductKey", "3V66T")
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_winsat(ns: WmiNamespace) -> Vec<WmiRow> {
+    let r = row_new("Win32_WinSAT", ns)
+    row_f32(mut r, "CPUScore", 9.5f32)
+    row_f32(mut r, "D3DScore", 9.9f32)
+    row_f32(mut r, "DiskScore", 9.5f32)
+    row_f32(mut r, "GraphicsScore", 9.9f32)
+    row_f32(mut r, "MemoryScore", 9.5f32)
+    row_sk(mut r, "TimeTaken", "MostRecentAssessment")
+    row_u32(mut r, "WinSATAssessmentState", 1u32)
+    row_f32(mut r, "WinSPRLevel", 9.5f32)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn tbl_raw_smbios(ns: WmiNamespace) -> Vec<WmiRow> {
+    let blob: Vec<u8> = [0u8, 18u8, 0u8, 0u8, 1u8, 2u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    blob.push_str("Apple Inc.")
+    blob.push(0u8)
+    blob.push_str("Apple Boot ROM")
+    blob.push(0u8)
+    blob.push_str("01/01/2026")
+    blob.push(0u8)
+    blob.push(0u8)
+    let end_hdr: [u8; 6] = [127u8, 4u8, 1u8, 0u8, 0u8, 0u8]
+    blob.push_bytes(end_hdr)
+    let sz = blob.len().to_u32()
+    let r = row_new("MSSmBios_RawSMBiosTables", ns)
+    row_b(mut r, "Active", true)
+    row_u8(mut r, "DmiRevision", 3u8)
+    row_sk(mut r, "InstanceName", "SMBiosData")
+    row_u32(mut r, "Size", sz)
+    row_u8arr(mut r, "SMBiosData", move blob)
+    row_u8(mut r, "SmbiosMajorVersion", 3u8)
+    row_u8(mut r, "SmbiosMinorVersion", 3u8)
+    row_b(mut r, "Used20CallingMethod", false)
+    let out: Vec<WmiRow> = []
+    out.push(move r)
+    move out
+}
+
+priv fn wmi_query_table_rows(ns: WmiNamespace, class_name: str) -> Option<Vec<WmiRow>> needs { DiagWmi3Host } {
+    let k = to_ascii_lower(class_name.trim())
+    if k == "win32_operatingsystem" { return .Some(tbl_operating_system(ns)) }
+    if k == "win32_processor" { return .Some(tbl_processor(ns)) }
+    if k == "win32_videocontroller" { return .Some(tbl_video_controller(ns)) }
+    if k == "win32_computersystem" { return .Some(tbl_computer_system(ns)) }
+    if k == "win32_computersystemproduct" { return .Some(tbl_computer_system_product(ns)) }
+    if k == "win32_physicalmemory" { return .Some(tbl_physical_memory(ns)) }
+    if k == "win32_physicalmemoryarray" { return .Some(tbl_physical_memory_array(ns)) }
+    if k == "win32_baseboard" { return .Some(tbl_baseboard(ns)) }
+    if k == "win32_bios" { return .Some(tbl_bios(ns)) }
+    if k == "win32_logicaldisk" { return .Some(tbl_logical_disk(ns)) }
+    if k == "win32_diskdrive" { return .Some(tbl_disk_drive(ns)) }
+    if k == "win32_diskpartition" { return .Some(tbl_disk_partition(ns)) }
+    if k == "win32_diskdrivetodiskpartition" { return .Some(tbl_disk_to_part(ns)) }
+    if k == "win32_logicaldisktopartition" { return .Some(tbl_log_disk_to_part(ns)) }
+    if k == "win32_physicalmedia" { return .Some(tbl_physical_media(ns)) }
+    if k == "win32_volume" { return .Some(tbl_volume(ns)) }
+    if k == "win32_networkadapter" { return .Some(tbl_net_adapters(ns)) }
+    if k == "win32_networkadapterconfiguration" { return .Some(tbl_net_configs(ns)) }
+    if k == "win32_sounddevice" { return .Some(tbl_sound_devices(ns)) }
+    if k == "win32_process" { return .Some(tbl_processes(ns)) }
+    if k == "win32_desktopmonitor" { return .Some(tbl_desktop_monitor(ns)) }
+    if k == "win32_displaycontrollerconfiguration" { return .Some(tbl_display_cfg(ns)) }
+    if k == "win32_localtime" { return .Some(tbl_local_time(ns)) }
+    if k == "win32_systemenclosure" { return .Some(tbl_system_enclosure(ns)) }
+    if k == "win32_cachememory" { return .Some(tbl_cache_memory(ns)) }
+    if k == "win32_service" { return .Some(tbl_services(ns)) }
+    if k == "softwarelicensingproduct" { return .Some(tbl_software_licensing(ns)) }
+    if k == "win32_winsat" { return .Some(tbl_winsat(ns)) }
+    if k == "mssmbios_rawsmbiostables" { return .Some(tbl_raw_smbios(ns)) }
+    if k == "win32_quickfixengineering" || k == "win32_cdromdrive" || k == "win32_pnpentity"
+        || k == "win32_printer" || k == "win32_pagefileusage" || k == "antivirusproduct"
+        || k == "firewallproduct" {
+        return .Some([])
+    }
+    .None
+}
+
+priv fn wmi_known_class_names(ns: WmiNamespace) -> Vec<str> {
+    if ns == .Wmi { return ["MSSmBios_RawSMBiosTables"] }
+    [
+        "Win32_OperatingSystem", "Win32_Processor", "Win32_VideoController",
+        "Win32_ComputerSystem", "Win32_ComputerSystemProduct", "Win32_PhysicalMemory",
+        "Win32_PhysicalMemoryArray", "Win32_BaseBoard", "Win32_BIOS",
+        "Win32_LogicalDisk", "Win32_DiskDrive", "Win32_DiskPartition",
+        "Win32_DiskDriveToDiskPartition", "Win32_LogicalDiskToPartition",
+        "Win32_PhysicalMedia", "Win32_Volume", "Win32_NetworkAdapter",
+        "Win32_NetworkAdapterConfiguration", "Win32_SoundDevice", "Win32_Process",
+        "Win32_DesktopMonitor", "Win32_DisplayControllerConfiguration",
+        "Win32_LocalTime", "Win32_SystemEnclosure", "Win32_CacheMemory",
+        "Win32_Service", "SoftwareLicensingProduct", "Win32_WinSAT",
+    ]
+}

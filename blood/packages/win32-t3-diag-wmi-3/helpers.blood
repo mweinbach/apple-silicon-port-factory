@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Checked/wrapping arithmetic, integer and hex formatting, `LastError` wrapper
+/// (reusing `win32_rt_base` fast TLS slot 3), ASCII/UTF-8/UTF-16LE string codecs,
+/// unaligned-safe `port_guest_mem` primitives, lazy private `GuestHeap`, fallback
+/// `LocalAlloc`/`BSTR`/`SAFEARRAY`/`VARIANT` helpers, sealed `PROT_READ` COM
+/// vtable page, and COM dispatch helpers for `win32_t3_diag_wmi_3`.
+namespace win32_t3_diag_wmi_3
+
+priv const MAX_GUEST_STR: u64 = 32768u64
+priv const FADF_HAVEVARTYPE: u16 = 0x0080u16
+priv const FADF_BSTR: u16 = 0x0100u16
+priv const VARTYPE_RECORD: u16 = 36u16
+
+/// Metadata for a private-heap fallback 1-D Win64 `SAFEARRAY`.
+@derive(Copy, Eq, Show)
+priv struct PrivSafeArray {
+    base: u64
+    vt: u16
+    elem_sz: u32
+    count: u32
+    lbound: i32
+    data_va: u64
+}
+
+// ---------------------------------------------------------------------------
+// Checked / wrapping arithmetic & byte/integer helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    if a >= b { .Some(a - b) } else { .None }
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try std.u32.checked_add(a, b)).ok()
+}
+
+priv fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn wrap_add16(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul64(a: u64, b: u64) -> u64 { a * b }
+
+@overflow(wrap)
+priv fn wrap_neg_i64(a: i64) -> i64 { 0i64 - a }
+
+priv fn u8_to_i8(v: u8) -> i8 {
+    if v >= 0x80u8 { (v.to_i32() - 256i32).to_i8() } else { v.to_i8() }
+}
+
+priv fn i8_to_u8(v: i8) -> u8 {
+    (v.to_i32().cast_unsigned() & 0xFFu32).to_u8()
+}
+
+priv fn u16_to_i16(v: u16) -> i16 {
+    if v >= 0x8000u16 { (v.to_i32() - 0x1_0000i32).to_i16() } else { v.to_i16() }
+}
+
+priv fn i16_to_u16(v: i16) -> u16 {
+    (v.to_i32().cast_unsigned() & 0xFFFFu32).to_u16()
+}
+
+priv fn is_power_of_two_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn align_up_4(n: u64) -> u64 {
+    (n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+}
+
+priv fn align_up_8(n: u64) -> u64 {
+    (n + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+}
+
+priv fn align_up_4096(n: u64) -> u64 {
+    if n == 0u64 { return 4096u64 }
+    (n + 4095u64) & 0xFFFF_FFFF_FFFF_F000u64
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+// ---------------------------------------------------------------------------
+// String & byte-slice helpers
+// ---------------------------------------------------------------------------
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    eq_ci(s[0u64..prefix.len()], prefix)
+}
+
+priv fn str_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn str_rfind_byte(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_find_byte(s: str, ch: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_trim_end_byte(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == ch {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn str_trim_start_bytes(s: str, b1: u8, b2: u8) -> str {
+    let start: u64 = 0u64
+    while start < s.len() && (s.byte(start) == b1 || s.byte(start) == b2) {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn str_trim_byte(s: str, ch: u8) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) == ch { start += 1u64 }
+    while end > start && s.byte(end - 1u64) == ch { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn str_cmp_bytes(a: str, b: str) -> i32 {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn push_dec_pad(mut out: str, val: u64, width: u64) {
+    let raw: str = ""
+    std.text.push_u64(mut raw, val)
+    let i = raw.len()
+    while i < width {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(raw)
+}
+
+priv fn push_hex_upper(mut out: str, val: u64, width: u64) {
+    let digits: str = "0123456789ABCDEF"
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        let nib = ((val >> (i * 4u64)) & 0xFu64)
+        out.push(digits[nib..nib + 1u64])
+    }
+}
+
+priv fn u64_to_str(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    move s
+}
+
+priv fn i64_to_str(v: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v)
+    move s
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_lit(data: [u8], off: u64, lit: [u8]) -> bool {
+    if off + lit.len() > data.len() { return false }
+    for i in 0u64..lit.len() {
+        if data[off + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn vec_resize_zero(mut v: Vec<u8>, new_len: u64) {
+    if v.len() >= new_len {
+        v.truncate(new_len)
+        return
+    }
+    let add = new_len - v.len()
+    for _ in 0u64..add {
+        v.push(0u8)
+    }
+}
+
+priv fn vec_fill_range(mut v: Vec<u8>, start: u64, end: u64, val: u8) {
+    for i in start..end {
+        v[i] = val
+    }
+}
+
+priv fn vec_copy_from_slice(mut dst: Vec<u8>, at: u64, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst[at + i] = src[i]
+    }
+}
+
+priv fn vec_extend_range(mut dst: Vec<u8>, src: [u8], start: u64, end: u64) {
+    for i in start..end {
+        dst.push(src[i])
+    }
+}
+
+priv fn vec_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` primitives
+// ---------------------------------------------------------------------------
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 1u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 1u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_wr_null_out(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        let _ = guest_wr_u64(addr, 0u64)
+    }
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+priv fn guest_read_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || !is_valid_guest_span(addr, len) { return [] }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u8) }
+    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))) is .Err(_) {
+        return []
+    }
+    move out
+}
+
+priv fn safe_read_checked(addr: u64, len: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if len == 0u64 { return .Some([]) }
+    if !is_valid_guest_span(addr, len) { return .None }
+    match DiagWmi3Host.safe_read_bytes(addr, len) {
+        .Some(.Ok(v)) => {
+            if v.len() == len { .Some(move v) } else { .None }
+        }
+        .Some(.Err(_)) => .None
+        .None => {
+            if !DiagWmi3Host.is_accessible(addr, len, false) { return .None }
+            let out = guest_read_bytes(addr, len)
+            if out.len() == len { .Some(move out) } else { .None }
+        }
+    }
+}
+
+priv fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.len() == 0u64 { return true }
+    if !is_valid_guest_span(addr, data.len()) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_move(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
+}
+
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16u64) { return .None }
+    let data1 = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let data2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4u64)
+    let data3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6u64)
+    let data4: [u8; 8] = [
+        port_guest_mem.GuestMemSys.rd_u8(addr + 8u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 9u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 10u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 11u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 12u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 13u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 14u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 15u64)
+    ]
+    .Some(port_bytes.Guid { data1, data2, data3, data4 })
+}
+
+priv fn read_wide_z_opt(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let .Some(u) = guest_rd_u16(addr + i * 2u64) else { break }
+        if u == 0u16 { break }
+        bytes.push_u16_le(u)
+    }
+    let s = (try win32_rt_base.utf16le_to_utf8_lossy(bytes.view_of())).ok() ?? ""
+    .Some(move s)
+}
+
+priv fn read_wide_z(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wide_z_opt(addr, MAX_GUEST_STR) ?? ""
+}
+
+priv fn read_ansi_z_opt(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..max_bytes {
+        let .Some(b) = guest_rd_u8(addr + i) else { break }
+        if b == 0u8 { break }
+        bytes.push_byte(b)
+    }
+    let s = std.text.from_utf8_lossy(bytes.view_of())
+    .Some(move s)
+}
+
+// ---------------------------------------------------------------------------
+// Lazy private GuestHeap, fallback allocators & sealed PROT_READ vtable page
+// ---------------------------------------------------------------------------
+
+priv fn ensure_heap(mut state: DiagWmi3State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.heaps.len() > 0u64 { return true }
+    let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return false }
+    state.heaps.push(move h)
+    true
+}
+
+priv fn priv_alloc(mut state: DiagWmi3State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_heap(mut state) { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    (try state.heaps[0u64].alloc(0u32, req)).ok() ?? 0u64
+}
+
+priv fn priv_alloc_zero(mut state: DiagWmi3State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let p = priv_alloc(mut state, req)
+    if p != 0u64 { let _ = guest_zero(p, req) }
+    p
+}
+
+priv fn priv_free(mut state: DiagWmi3State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || state.heaps.len() == 0u64 { return }
+    if (try state.heaps[0u64].free(ptr)) is .Err(_) {}
+}
+
+priv fn local_alloc_mem(mut state: DiagWmi3State, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if DiagWmi3Host.local_alloc(bytes) is .Handled(p) { return p }
+    let p = priv_alloc_zero(mut state, bytes)
+    if p != 0u64 { state.task_ptrs.insert(p, bytes) }
+    p
+}
+
+priv fn alloc_guest_cstr(mut state: DiagWmi3State, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = priv_alloc(mut state, text.len() + 1u64)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..text.len() {
+        port_guest_mem.GuestMemSys.wr_u8(p + i, text.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(p + text.len(), 0u8)
+    p
+}
+
+priv fn alloc_guest_wstr(mut state: DiagWmi3State, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let p = priv_alloc(mut state, (units.len() + 1u64) * 2u64)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(p + units.len() * 2u64, 0u16)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// BSTR / SAFEARRAY / VARIANT helpers (host-delegated with private fallback)
+// ---------------------------------------------------------------------------
+
+priv fn bstr_alloc(mut state: DiagWmi3State, text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if DiagWmi3Host.sys_alloc_string(text) is .Handled(p) { return p }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let byte_len = units.len() * 2u64
+    let base = priv_alloc_zero(mut state, 4u64 + byte_len + 2u64)
+    if base == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(base, low_u32(byte_len))
+    let ptr = base + 4u64
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(ptr + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(ptr + byte_len, 0u16)
+    state.bstr_ptrs.insert(ptr, base)
+    ptr
+}
+
+priv fn bstr_free(mut state: DiagWmi3State, bstr: u64) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if bstr == 0u64 { return }
+    if state.bstr_ptrs.remove(bstr) is .Some(base) {
+        priv_free(mut state, base)
+        return
+    }
+    let _ = DiagWmi3Host.sys_free_string(bstr)
+}
+
+priv fn bstr_dup(mut state: DiagWmi3State, bstr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if bstr == 0u64 { return 0u64 }
+    let s = read_wide_z(bstr)
+    bstr_alloc(mut state, s)
+}
+
+priv fn sa_elem_size(vt: u16) -> Option<u32> {
+    match vt {
+        VT_UI1 => .Some(1u32)
+        VT_I1 => .Some(1u32)
+        VT_I2 => .Some(2u32)
+        VT_UI2 => .Some(2u32)
+        VT_BOOL => .Some(2u32)
+        VT_I4 => .Some(4u32)
+        VT_UI4 => .Some(4u32)
+        VT_R4 => .Some(4u32)
+        VT_I8 => .Some(8u32)
+        VT_UI8 => .Some(8u32)
+        VT_R8 => .Some(8u32)
+        VT_BSTR => .Some(8u32)
+        VT_DISPATCH => .Some(8u32)
+        VT_UNKNOWN => .Some(8u32)
+        _ => .None
+    }
+}
+
+priv fn sa_create_vector(mut state: DiagWmi3State, vt: u16, lbound: i32, count: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if vt == VARTYPE_RECORD { return 0u64 }
+    if DiagWmi3Host.safe_array_create_vector(vt, lbound, count) is .Handled(p) { return p }
+    let .Some(elem_sz) = sa_elem_size(vt) else { return 0u64 }
+    let .Some(data_bytes) = checked_mul64(count.to_u64(), elem_sz.to_u64()) else { return 0u64 }
+    let base = priv_alloc_zero(mut state, 36u64)
+    if base == 0u64 { return 0u64 }
+    let data_va = if data_bytes == 0u64 { 0u64 } else { priv_alloc_zero(mut state, data_bytes) }
+    if data_bytes > 0u64 && data_va == 0u64 {
+        priv_free(mut state, base)
+        return 0u64
+    }
+    let psa = base + 4u64
+    port_guest_mem.GuestMemSys.wr_u32(base, vt.to_u32())
+    port_guest_mem.GuestMemSys.wr_u16(psa, 1u16)
+    let feat = FADF_HAVEVARTYPE | (if vt == VT_BSTR { FADF_BSTR } else { 0u16 })
+    port_guest_mem.GuestMemSys.wr_u16(psa + 2u64, feat)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 4u64, elem_sz)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(psa + 16u64, data_va)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 24u64, count)
+    port_guest_mem.GuestMemSys.wr_u32(psa + 28u64, lbound.cast_unsigned())
+    state.sa_ptrs.insert(psa, PrivSafeArray { base, vt, elem_sz, count, lbound, data_va })
+    psa
+}
+
+priv fn priv_sa_destroy(mut state: DiagWmi3State, psa: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let .Some(sa) = state.sa_ptrs.remove(psa) else { return false }
+    if sa.data_va != 0u64 {
+        if sa.vt == VT_BSTR {
+            for i in 0u64..sa.count.to_u64() {
+                let b = guest_rd_u64(sa.data_va + i * 8u64) ?? 0u64
+                if b != 0u64 { bstr_free(mut state, b) }
+            }
+        }
+        priv_free(mut state, sa.data_va)
+    }
+    priv_free(mut state, sa.base)
+    true
+}
+
+priv fn sa_destroy(mut state: DiagWmi3State, psa: u64) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if psa == 0u64 { return }
+    if priv_sa_destroy(mut state, psa) { return }
+    let _ = DiagWmi3Host.safe_array_destroy(psa)
+}
+
+priv fn sa_get_vartype(state: DiagWmi3State, psa: u64) -> Result<u16, i32> needs {
+    DiagWmi3Host
+} {
+    if psa == 0u64 { return .Err(E_INVALIDARG) }
+    if state.sa_ptrs.lookup(psa) is .Some(sa) { return .Ok(sa.vt) }
+    if DiagWmi3Host.safe_array_get_vartype(psa) is .Some(r) { return r }
+    .Err(E_INVALIDARG)
+}
+
+priv fn sa_get_ubound(state: DiagWmi3State, psa: u64, dim: u32) -> Result<i32, i32> needs {
+    DiagWmi3Host
+} {
+    if psa == 0u64 || dim != 1u32 { return .Err(E_INVALIDARG) }
+    if state.sa_ptrs.lookup(psa) is .Some(sa) {
+        return .Ok(sa.lbound + sa.count.cast_signed() - 1i32)
+    }
+    if DiagWmi3Host.safe_array_get_ubound(psa, dim) is .Some(r) { return r }
+    .Err(E_INVALIDARG)
+}
+
+priv fn sa_put_element(mut state: DiagWmi3State, psa: u64, idx: i32, elem_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if psa == 0u64 { return E_INVALIDARG }
+    if state.sa_ptrs.lookup(psa) is .Some(sa) {
+        let rel = idx.to_i64() - sa.lbound.to_i64()
+        if rel < 0i64 || rel.cast_unsigned() >= sa.count.to_u64() { return E_INVALIDARG }
+        let slot = sa.data_va + rel.cast_unsigned() * sa.elem_sz.to_u64()
+        if sa.vt == VT_BSTR {
+            let old = guest_rd_u64(slot) ?? 0u64
+            let copy = if elem_va == 0u64 { 0u64 } else { bstr_dup(mut state, elem_va) }
+            if elem_va != 0u64 && copy == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(slot, copy)
+            if old != 0u64 { bstr_free(mut state, old) }
+            return S_OK
+        }
+        if elem_va == 0u64 { return E_INVALIDARG }
+        if !guest_move(slot, elem_va, sa.elem_sz.to_u64()) { return E_INVALIDARG }
+        return S_OK
+    }
+    match DiagWmi3Host.safe_array_put_element(psa, idx, elem_va) {
+        .Handled(hr) => hr
+        .Unavailable => E_INVALIDARG
+    }
+}
+
+priv fn sa_get_element(mut state: DiagWmi3State, psa: u64, idx: i32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if psa == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if state.sa_ptrs.lookup(psa) is .Some(sa) {
+        let rel = idx.to_i64() - sa.lbound.to_i64()
+        if rel < 0i64 || rel.cast_unsigned() >= sa.count.to_u64() { return E_INVALIDARG }
+        let slot = sa.data_va + rel.cast_unsigned() * sa.elem_sz.to_u64()
+        if sa.vt == VT_BSTR {
+            let cur = guest_rd_u64(slot) ?? 0u64
+            let copy = if cur == 0u64 { 0u64 } else { bstr_dup(mut state, cur) }
+            if cur != 0u64 && copy == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(out_va, copy)
+            return S_OK
+        }
+        if !guest_move(out_va, slot, sa.elem_sz.to_u64()) { return E_INVALIDARG }
+        return S_OK
+    }
+    match DiagWmi3Host.safe_array_get_element(psa, idx, out_va) {
+        .Handled(hr) => hr
+        .Unavailable => E_INVALIDARG
+    }
+}
+
+priv fn variant_init(var_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if var_va != 0u64 {
+        let _ = guest_wr_u16(var_va, VT_EMPTY)
+    }
+}
+
+priv fn variant_clear(mut state: DiagWmi3State, var_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if var_va == 0u64 { return E_INVALIDARG }
+    let vt = guest_rd_u16(var_va) ?? 0u16
+    let payload = guest_rd_u64(var_va + 8u64) ?? 0u64
+    if vt == VT_BSTR && state.bstr_ptrs.contains(payload) {
+        bstr_free(mut state, payload)
+        let _ = guest_zero(var_va, 24u64)
+        return S_OK
+    }
+    if (vt & VT_ARRAY) != 0u16 && state.sa_ptrs.contains(payload) {
+        sa_destroy(mut state, payload)
+        let _ = guest_zero(var_va, 24u64)
+        return S_OK
+    }
+    if DiagWmi3Host.variant_clear(var_va) is .Handled(hr) { return hr }
+    if (vt & VT_ARRAY) != 0u16 {
+        sa_destroy(mut state, payload)
+    } else if vt == VT_BSTR {
+        bstr_free(mut state, payload)
+    } else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) && payload != 0u64 {
+        com_call_release(mut state, payload)
+    }
+    let _ = guest_zero(var_va, 24u64)
+    S_OK
+}
+
+priv fn variant_copy(mut state: DiagWmi3State, dst_va: u64, src_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if dst_va == 0u64 || src_va == 0u64 { return E_INVALIDARG }
+    if dst_va == src_va { return S_OK }
+    let vt = guest_rd_u16(src_va) ?? 0u16
+    let payload = guest_rd_u64(src_va + 8u64) ?? 0u64
+    let is_priv = (vt == VT_BSTR && state.bstr_ptrs.contains(payload))
+        || ((vt & VT_ARRAY) != 0u16 && state.sa_ptrs.contains(payload))
+    if !is_priv {
+        if DiagWmi3Host.variant_copy(dst_va, src_va) is .Handled(hr) { return hr }
+    }
+    let _ = variant_clear(mut state, dst_va)
+    if !guest_move(dst_va, src_va, 24u64) { return E_INVALIDARG }
+    if vt == VT_BSTR {
+        if payload != 0u64 {
+            let copy = bstr_dup(mut state, payload)
+            if copy == 0u64 {
+                let _ = guest_zero(dst_va, 24u64)
+                return E_OUTOFMEMORY
+            }
+            let _ = guest_wr_u64(dst_va + 8u64, copy)
+        }
+    } else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) && payload != 0u64 {
+        com_call_add_ref(mut state, payload)
+    } else if (vt & VT_ARRAY) != 0u16 && payload != 0u64 {
+        let .Ok(ev) = sa_get_vartype(state, payload) else {
+            let _ = guest_zero(dst_va, 24u64)
+            return E_INVALIDARG
+        }
+        let .Ok(ub) = sa_get_ubound(state, payload, 1u32) else {
+            let _ = guest_zero(dst_va, 24u64)
+            return E_INVALIDARG
+        }
+        let cnt = if ub < 0i32 { 0u32 } else { (ub + 1i32).cast_unsigned() }
+        let nsa = sa_create_vector(mut state, ev, 0i32, cnt)
+        if nsa == 0u64 {
+            let _ = guest_zero(dst_va, 24u64)
+            return E_OUTOFMEMORY
+        }
+        let tmp = priv_alloc_zero(mut state, 16u64)
+        for i in 0u64..cnt.to_u64() {
+            let idx = i.to_i32()
+            let _ = guest_zero(tmp, 16u64)
+            let hr = sa_get_element(mut state, payload, idx, tmp)
+            if hr != S_OK {
+                priv_free(mut state, tmp)
+                sa_destroy(mut state, nsa)
+                let _ = guest_zero(dst_va, 24u64)
+                return hr
+            }
+            let pv = if ev == VT_BSTR { guest_rd_u64(tmp) ?? 0u64 } else { tmp }
+            let phr = sa_put_element(mut state, nsa, idx, pv)
+            if ev == VT_BSTR && pv != 0u64 { bstr_free(mut state, pv) }
+            if phr != S_OK {
+                priv_free(mut state, tmp)
+                sa_destroy(mut state, nsa)
+                let _ = guest_zero(dst_va, 24u64)
+                return phr
+            }
+        }
+        priv_free(mut state, tmp)
+        let _ = guest_wr_u64(dst_va + 8u64, nsa)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Sealed PROT_READ COM vtable page & self-dispatching COM invocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_vtables(mut state: DiagWmi3State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtbl_page_va != 0u64 { return true }
+    let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, VTBL_PAGE_BYTES, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    for i in 0u64..COM_VTABLE_COUNT {
+        port_guest_mem.GuestMemSys.wr_u64(page + i * 8u64, com_vtable_token(i))
+    }
+    let .Ok(_) = (try port_guest_mem.vm_protect(page, VTBL_PAGE_BYTES, port_guest_mem.PROT_READ)) else {
+        if (try port_guest_mem.vm_free(page, VTBL_PAGE_BYTES)) is .Err(_) {}
+        return false
+    }
+    state.vtbl_page_va = page
+    state.vtbl_page_len = VTBL_PAGE_BYTES
+    true
+}
+
+priv fn vtbl_addr(state: DiagWmi3State, base_slot: u64) -> u64 {
+    state.vtbl_page_va + base_slot * 8u64
+}
+
+priv fn alloc_com_obj(mut state: DiagWmi3State, base_slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let p = priv_alloc_zero(mut state, 8u64)
+    if p == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(p, vtbl_addr(state, base_slot))
+    p
+}
+
+priv fn invoke_target(mut state: DiagWmi3State, fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let rdx = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let r8 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let r9 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if args.len() > 4u64 {
+            let n = args.len() - 4u64
+            let p = priv_alloc(mut state, n * 8u64)
+            if p == 0u64 { return .None }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, args[4u64 + i])
+            }
+            stack_va = p
+        }
+        let a = Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+        let out = dispatch_com_vtable(mut state, s_idx, a)
+        priv_free(mut state, stack_va)
+        return out
+    }
+    DiagWmi3Host.call_guest(fn_va, args)
+}
+
+priv fn com_call_raw(mut state: DiagWmi3State, obj_va: u64, slot: u64, extra: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if obj_va == 0u64 { return .None }
+    let .Some(vtbl) = guest_rd_u64(obj_va) else { return .None }
+    if vtbl == 0u64 { return .None }
+    let .Some(fn_va) = guest_rd_u64(vtbl + slot * 8u64) else { return .None }
+    if fn_va == 0u64 { return .None }
+    let args: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    args.push(obj_va)
+    for i in 0u64..extra.len() { args.push(extra[i]) }
+    invoke_target(mut state, fn_va, args.view_of())
+}
+
+priv fn com_call_hr(mut state: DiagWmi3State, obj_va: u64, slot: u64, extra: [u64]) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    match com_call_raw(mut state, obj_va, slot, extra) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+}
+
+priv fn com_call_qi(mut state: DiagWmi3State, obj_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let args: [u64; 2] = [riid_va, ppv_va]
+    com_call_hr(mut state, obj_va, 0u64, args)
+}
+
+priv fn com_call_add_ref(mut state: DiagWmi3State, obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let empty: Vec<u64> = []
+    let _ = com_call_raw(mut state, obj_va, 1u64, empty.view_of())
+}
+
+priv fn com_call_release(mut state: DiagWmi3State, obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let empty: Vec<u64> = []
+    let _ = com_call_raw(mut state, obj_va, 2u64, empty.view_of())
+}
+
+priv fn qi_matches(iid: port_bytes.Guid, supported: [port_bytes.Guid]) -> bool {
+    if iid == IID_IUNKNOWN { return true }
+    for i in 0u64..supported.len() {
+        if iid == supported[i] { return true }
+    }
+    false
+}

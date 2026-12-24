@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Dispatch band constants, canonical DLL keys, internal COM/callback vtable
+/// slot layout, standard Win32/COM/WBEM error codes, GUIDs, host snapshot DTOs,
+/// and Win64 argument/result ABI structures for `win32_t3_diag_wmi_3` (slot `0xB2`).
+namespace win32_t3_diag_wmi_3
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0xB2, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_B200_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_B300_0000u64
+
+pub const EXPORT_COUNT: u64 = 57u64
+pub const FORWARD_COUNT: u64 = 79u64
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const XMM_EXPORT_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and callback dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable and callback dispatch token slots (`1 + 108 + 181 = 290`).
+pub const COM_VTABLE_COUNT: u64 = 290u64
+/// Exclusive upper bound of internal COM vtable and callback dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `port_manifest.dll_map.canonical_dll` & TSV)
+// ---------------------------------------------------------------------------
+
+pub const DLL_IMAGEHLP: str = "imagehlp.dll"
+pub const DLL_VDMDBG: str = "vdmdbg.dll"
+pub const DLL_WBEMDISP: str = "wbemdisp.dll"
+pub const DLL_WBEMPROX: str = "wbemprox.dll"
+pub const DLL_WEVTSVC: str = "wevtsvc.dll"
+pub const DLL_DBGHELP: str = "dbghelp.dll"
+
+/// PE-facing alias folded to `wbemprox.dll` by `port_manifest.dll_map.canonical_dll`.
+pub const PE_ALIAS_WBEMCORE: str = "wbemcore.dll"
+
+/// Canonical DLL names owned by this slice absent from `port-runner/bands.blood`'s
+/// `BUILTIN_DLL_NAMES` (all 5 must be added on wire-up).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 5] = [
+    "imagehlp.dll"
+    "vdmdbg.dll"
+    "wbemdisp.dll"
+    "wbemprox.dll"
+    "wevtsvc.dll"
+]
+
+/// Optional PE-facing alias absent from `BUILTIN_DLL_NAMES` (`wbemcore.dll`
+/// folds to `wbemprox.dll` via `port_manifest.dll_map.canonical_dll`).
+pub const NEW_BUILTIN_DLL_ALIASES: [str; 1] = ["wbemcore.dll"]
+
+// Per-DLL dense export ranges inside `0..57`
+pub const RANGE_IMAGEHLP_START: u64 = 0u64
+pub const RANGE_VDMDBG_START: u64 = 27u64
+pub const RANGE_WBEMDISP_START: u64 = 47u64
+pub const RANGE_WBEMPROX_START: u64 = 51u64
+pub const RANGE_WEVTSVC_START: u64 = 55u64
+
+// ---------------------------------------------------------------------------
+// Internal callback & COM vtable token slot bases (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+// wevtsvc.dll (1 slot)
+priv const VT_WEVTSVC_HANDLER: u64 = 0u64
+
+// wbemprox.dll (5 + 6 + 10 + 37 + 8 + 12 + 26 + 4 = 108 slots, 1..109)
+priv const VT_WP_CF: u64 = 1u64
+priv const VT_WP_CS: u64 = 6u64
+priv const VT_WP_QS: u64 = 12u64
+priv const VT_WP_CO: u64 = 22u64
+priv const VT_WP_ENUM: u64 = 59u64
+priv const VT_WP_CTX: u64 = 67u64
+priv const VT_WP_SVC: u64 = 79u64
+priv const VT_WP_LOC: u64 = 105u64
+
+// wbemdisp.dll (5 + 12 + 7 + 15 + 12 + 32 + 12 + 26 + 9 + 10 + 14 + 4 + 23 = 181 slots, 109..290)
+priv const VT_WD_CF: u64 = 109u64
+priv const VT_WD_SEC: u64 = 114u64
+priv const VT_WD_ENUMVAR: u64 = 126u64
+priv const VT_WD_PROP: u64 = 133u64
+priv const VT_WD_PSET: u64 = 148u64
+priv const VT_WD_OBJ: u64 = 160u64
+priv const VT_WD_OSET: u64 = 192u64
+priv const VT_WD_SVC: u64 = 204u64
+priv const VT_WD_LOC: u64 = 230u64
+priv const VT_WD_NV: u64 = 239u64
+priv const VT_WD_NVS: u64 = 249u64
+priv const VT_WD_WINMGMTS: u64 = 263u64
+priv const VT_WD_PMK: u64 = 267u64
+
+// Sealed PROT_READ page holding 290 * 8 = 2,320 B of vtable entries.
+priv const VTBL_PAGE_BYTES: u64 = 0x4000u64
+
+// ---------------------------------------------------------------------------
+// Standard HRESULTs, WBEMSTATUS, and Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const INFINITE: u32 = 0xFFFF_FFFFu32
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFD // 0x8002_0003
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFA // 0x8002_0006
+pub const MK_E_SYNTAX: i32 = -0x7FFB_FE1C // 0x8004_01E4
+
+pub const WBEM_S_NO_ERROR: i32 = 0
+pub const WBEM_S_FALSE: i32 = 1
+pub const WBEM_S_NO_MORE_DATA: i32 = 0x0004_0005
+pub const WBEM_E_FAILED: i32 = -0x7FFB_EFFF // 0x8004_1001
+pub const WBEM_E_NOT_FOUND: i32 = -0x7FFB_EFFE // 0x8004_1002
+pub const WBEM_E_TYPE_MISMATCH: i32 = -0x7FFB_EFFB // 0x8004_1005
+pub const WBEM_E_OUT_OF_MEMORY: i32 = -0x7FFB_EFFA // 0x8004_1006
+pub const WBEM_E_INVALID_PARAMETER: i32 = -0x7FFB_EFF8 // 0x8004_1008
+pub const WBEM_E_NOT_SUPPORTED: i32 = -0x7FFB_EFF4 // 0x8004_100C
+pub const WBEM_E_INVALID_NAMESPACE: i32 = -0x7FFB_EFF2 // 0x8004_100E
+pub const WBEM_E_INVALID_CLASS: i32 = -0x7FFB_EFF0 // 0x8004_1010
+pub const WBEM_E_TRANSPORT_FAILURE: i32 = -0x7FFB_EFEB // 0x8004_1015
+pub const WBEM_E_INVALID_QUERY: i32 = -0x7FFB_EFE9 // 0x8004_1017
+pub const WBEM_E_INVALID_QUERY_TYPE: i32 = -0x7FFB_EFE8 // 0x8004_1018
+pub const WBEM_E_INVALID_OBJECT_PATH: i32 = -0x7FFB_EFC6 // 0x8004_103A
+pub const WBEM_E_BUFFER_TOO_SMALL: i32 = -0x7FFB_EFC4 // 0x8004_103C
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_BAD_LENGTH: u32 = win32_abi_core.ERROR_BAD_LENGTH
+pub const ERROR_READ_FAULT: u32 = 30u32
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_SHARING_VIOLATION: u32 = win32_abi_core.ERROR_SHARING_VIOLATION
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_PROC_NOT_FOUND: u32 = win32_abi_core.ERROR_PROC_NOT_FOUND
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_BAD_EXE_FORMAT: u32 = win32_abi_core.ERROR_BAD_EXE_FORMAT
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_FILE_TOO_LARGE: u32 = 223u32
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_CANCELLED: u32 = 1223u32
+
+// VARIANT / SAFEARRAY constants
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_ARRAY: u16 = 0x2000u16
+
+// ---------------------------------------------------------------------------
+// Standard COM, WMI (wbemprox), and WMI Scripting (wbemdisp) GUIDs
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IMONIKER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_000Fu32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPARSEDISPLAYNAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_011Au32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLIENTSECURITY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_013Du32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0400u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IENUMVARIANT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0404u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IWBEMPATH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3BC1_5AF2u32, data2: 0x736Cu16, data3: 0x477Eu16
+    data4: [0x9Eu8, 0x51u8, 0x23u8, 0x8Au8, 0xF8u8, 0x66u8, 0x7Du8, 0xCCu8]
+}
+
+// wbemprox CLSIDs & IIDs
+pub const CLSID_WBEMLOCATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4590_F811u32, data2: 0x1D3Au16, data3: 0x11D0u16
+    data4: [0x89u8, 0x1Fu8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0x2Eu8, 0x24u8]
+}
+pub const CLSID_WBEMADMINISTRATIVELOCATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCB85_55CCu32, data2: 0x9128u16, data3: 0x11D1u16
+    data4: [0xADu8, 0x9Bu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xFDu8, 0xFFu8]
+}
+pub const CLSID_WBEMCONTEXT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x674B_6698u32, data2: 0xEE92u16, data3: 0x11D0u16
+    data4: [0xADu8, 0x71u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD8u8, 0xFDu8, 0xFFu8]
+}
+pub const CLSID_WBEMCLASSOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9A65_3086u32, data2: 0x174Fu16, data3: 0x11D2u16
+    data4: [0xB5u8, 0xF9u8, 0x00u8, 0x10u8, 0x4Bu8, 0x70u8, 0x3Eu8, 0xFDu8]
+}
+pub const IID_IWBEMLOCATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDC12_A687u32, data2: 0x737Fu16, data3: 0x11CFu16
+    data4: [0x88u8, 0x4Du8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0x2Eu8, 0x24u8]
+}
+pub const IID_IWBEMSERVICES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9556_DC99u32, data2: 0x828Cu16, data3: 0x11CFu16
+    data4: [0xA3u8, 0x7Eu8, 0x00u8, 0xAAu8, 0x00u8, 0x32u8, 0x40u8, 0xC7u8]
+}
+pub const IID_IENUMWBEMCLASSOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0279_47E1u32, data2: 0xD731u16, data3: 0x11CEu16
+    data4: [0xA3u8, 0x57u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+}
+pub const IID_IWBEMCLASSOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDC12_A681u32, data2: 0x737Fu16, data3: 0x11CFu16
+    data4: [0x88u8, 0x4Du8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0x2Eu8, 0x24u8]
+}
+pub const IID_IWBEMOBJECTACCESS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4935_3C9Au32, data2: 0x516Bu16, data3: 0x11D1u16
+    data4: [0xAEu8, 0xA6u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0x88u8, 0x20u8]
+}
+pub const IID_IWBEMQUALIFIERSET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDC12_A680u32, data2: 0x737Fu16, data3: 0x11CFu16
+    data4: [0x88u8, 0x4Du8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0x2Eu8, 0x24u8]
+}
+pub const IID_IWBEMCONTEXT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x44AC_A674u32, data2: 0xE8FCu16, data3: 0x11D0u16
+    data4: [0xA0u8, 0x7Cu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0x88u8, 0x20u8]
+}
+
+// wbemdisp CLSIDs & IIDs
+pub const CLSID_SWBEMLOCATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x76A6_4158u32, data2: 0xCB41u16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x02u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const CLSID_SWBEMNAMEDVALUESET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9AED_384Eu32, data2: 0xCE8Bu16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x05u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const CLSID_WINMGMTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x172B_DDF8u32, data2: 0xCEEAu16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x05u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMLOCATOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x76A6_415Bu32, data2: 0xCB41u16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x02u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMSERVICES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x76A6_415Cu32, data2: 0xCB41u16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x02u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMOBJECTSET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x76A6_415Fu32, data2: 0xCB41u16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x02u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x76A6_415Au32, data2: 0xCB41u16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x02u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMPROPERTYSET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEA0_A7B2u32, data2: 0xD4BAu16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x09u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMPROPERTY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1A38_8F98u32, data2: 0xD4BAu16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x09u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMSECURITY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB54D_66E6u32, data2: 0x2287u16, data3: 0x11D2u16
+    data4: [0x8Bu8, 0x33u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMNAMEDVALUESET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCF23_76EAu32, data2: 0xCE8Cu16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x05u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+pub const IID_ISWBEMNAMEDVALUE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x76A6_4164u32, data2: 0xCB41u16, data3: 0x11D1u16
+    data4: [0x8Bu8, 0x02u8, 0x00u8, 0x60u8, 0x08u8, 0x06u8, 0xD9u8, 0xB6u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, descriptors, host DTOs, and Win64 argument/result frames
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DiagWmi3DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct DiagWmi3ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `HRESULT` call from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostHrResult {
+    Handled(i32)
+    Unavailable
+}
+
+/// Metadata snapshot for an open guest disk file handle.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileInfo {
+    pub identity: u64 = 0u64
+    pub size: u64 = 0u64
+    pub is_regular: bool = false
+    pub is_disk: bool = false
+    pub can_read: bool = false
+    pub can_write: bool = false
+    pub is_append: bool = false
+    pub is_overlapped: bool = false
+    pub is_single_link: bool = true
+    pub is_detached: bool = true
+    pub is_protected: bool = false
+    pub is_protected_from_close: bool = false
+}
+
+/// Host local-time snapshot used by `Win32_OperatingSystem` and `Win32_LocalTime`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostLocalTime {
+    pub year: u32 = 1970u32
+    pub month: u32 = 1u32
+    pub day_of_week: u32 = 4u32
+    pub day: u32 = 1u32
+    pub hour: u32 = 0u32
+    pub minute: u32 = 0u32
+    pub second: u32 = 0u32
+    pub tz_mins: i16 = 0i16
+}
+
+/// Host GPU descriptor used by `Win32_VideoController`.
+@derive(Eq, Show)
+pub struct HostGpuInfo {
+    pub name: str
+    pub vram_bytes: u64
+    pub pci_device_id: u32
+    pub vendor_id: u32
+    pub vendor_name: str
+    pub driver_version: str
+}
+
+/// Host network interface descriptor used by `Win32_NetworkAdapter*`.
+@derive(Eq, Show)
+pub struct HostNetIface {
+    pub index: u32
+    pub name: str
+    pub mac: Option<str>
+    pub ipv4: Vec<str>
+    pub masks: Vec<str>
+    pub is_up: bool
+}
+
+/// Host audio output descriptor used by `Win32_SoundDevice`.
+@derive(Eq, Show)
+pub struct HostSoundDevice {
+    pub uid: str
+    pub name: str
+}
+
+/// Host process descriptor used by `Win32_Process` and `Win32_Service`.
+@derive(Eq, Show)
+pub struct HostProcessInfo {
+    pub pid: u32
+    pub ppid: u32
+    pub exe_name: str
+    pub cmdline: str
+}
+
+/// Win64 integer/pointer arguments (`rcx`, `rdx`, `r8`, `r9`, and stack arg base).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Win64 scalar XMM register low 64-bit lanes (`xmm0..xmm3`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64XmmArgs.from_context(ctx: win32_abi_core.Context) -> Win64XmmArgs {
+    let base = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET
+    Win64XmmArgs {
+        xmm0: std.bytes.load_u64_le(ctx.flt_save, base)
+        xmm1: std.bytes.load_u64_le(ctx.flt_save, base + 16u64)
+        xmm2: std.bytes.load_u64_le(ctx.flt_save, base + 32u64)
+        xmm3: std.bytes.load_u64_le(ctx.flt_save, base + 48u64)
+    }
+}
+
+/// Dispatch result carrying `rax` and optional scalar `xmm0` return lane.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}

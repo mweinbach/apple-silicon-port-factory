@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/vdmdbg.rs.
+// Ported from Wine 11.23 dlls/vdmdbg/ (LGPL-2.1-or-later).
+// Copyright 2006 Alexandre Julliard.
+
+/// `vdmdbg.dll`: Virtual DOS Machine (NTVDM) debugging support library.
+/// Implements all 20 `vdmdbg.spec` / `db/win32_apis.tsv` exports with 64-bit
+/// Windows semantics (zero active 16-bit NTVDM processes/tasks) and
+/// `DiagWmi3Host` hooks to `wow32` / `wow64cpu`.
+namespace win32_t3_diag_wmi_3
+
+priv fn vdm_fail_not_supported() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn vdm_fail_no_more_items() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NO_MORE_ITEMS)
+    WIN32_FALSE
+}
+
+priv fn vdm_ntstatus_to_dos(status: i32) -> u32 needs { DiagWmi3Host } {
+    if DiagWmi3Host.ntstatus_to_dos_error(status) is .Some(code) { return code }
+    let u = status.cast_unsigned()
+    match u {
+        0x0000_0000u32 => ERROR_SUCCESS
+        0xC000_0002u32 => ERROR_CALL_NOT_IMPLEMENTED_CODE
+        0xC000_0005u32 => ERROR_NOACCESS
+        0xC000_0008u32 => ERROR_INVALID_HANDLE
+        0xC000_000Du32 => ERROR_INVALID_PARAMETER
+        0xC000_0022u32 => ERROR_ACCESS_DENIED
+        0xC000_00BBu32 => ERROR_NOT_SUPPORTED
+        _ => ERROR_GEN_FAILURE
+    }
+}
+
+priv const ERROR_CALL_NOT_IMPLEMENTED_CODE: u32 = 120u32
+
+priv fn vdm_get_thread_selector_entry(selector: u16, entry_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if entry_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let segptr = selector.to_u32() << 16u32
+    if DiagWmi3Host.wow_get_descriptor(segptr, entry_va) {
+        return WIN32_TRUE
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn vdm_is_module_loaded(path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_FALSE
+}
+
+priv fn vdm_get_thread_context(h_process: u64, h_thread: u64, ctx_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if ctx_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(st) = DiagWmi3Host.btcpu_get_context(h_thread, h_process, ctx_va) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if st == 0i32 {
+        return WIN32_TRUE
+    }
+    set_last_error(vdm_ntstatus_to_dos(st))
+    WIN32_FALSE
+}
+
+priv fn vdm_set_thread_context(h_process: u64, h_thread: u64, ctx_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if ctx_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(st) = DiagWmi3Host.btcpu_set_context(h_thread, h_process, ctx_va) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if st == 0i32 {
+        return WIN32_TRUE
+    }
+    set_last_error(vdm_ntstatus_to_dos(st))
+    WIN32_FALSE
+}
+
+priv fn vdm_get_pointer(selector: u16, offset: u32, prot_mode: i32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if prot_mode == 0i32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let vp = (selector.to_u32() << 16u32) | (offset & 0xFFFFu32)
+    DiagWmi3Host.wow_get_vdm_pointer(vp, 0u32, true)
+}
+
+priv fn vdm_get_module_selector(selector_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if selector_va != 0u64 {
+        let _ = guest_wr_u16(selector_va, 0u16)
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn vdm_get_selector_module(seg_num_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if seg_num_va != 0u64 {
+        let _ = guest_wr_u32(seg_num_va, 0u32)
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}

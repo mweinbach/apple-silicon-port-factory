@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{imagehlp,vdmdbg,wbemdisp,wbemprox,wevtsvc}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{imagehlp,vdmdbg,wbemdisp,wbemprox,wevtsvc}/:
+// Copyright (C) 1998-2020 the Wine project authors (see package.blood for per-file list).
+
+/// Caller-owned package state (`DiagWmi3State`) with infallible `new()`,
+/// idempotent `destroy()` / `destroy_with_host()`, zero global/TLS slots,
+/// lazy private `GuestHeap` fallback tracking, `data_exports()`, and
+/// cross-slice helpers (`imagehlp_file_checksums`, `wbemprox_numeric_map`,
+/// `wbemprox_create_locator`).
+namespace win32_t3_diag_wmi_3
+
+/// Caller-owned state for `win32_t3_diag_wmi_3` (slot `0xB2`).
+pub struct DiagWmi3State {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv task_ptrs: Map<u64, u64>
+    priv bstr_ptrs: Map<u64, u64>
+    priv sa_ptrs: Map<u64, PrivSafeArray>
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // Substates (all zero-initialized lazily; zero global/TLS slots)
+    priv imagehlp: ImageHlpState
+    priv wevtsvc: WevtSvcState
+    priv wbemprox: WbemProxState
+    priv wbemdisp: WbemDispState
+}
+
+/// Construct a fresh, infallible `DiagWmi3State` (all allocations are lazy).
+pub fn DiagWmi3State.new() -> DiagWmi3State {
+    DiagWmi3State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `DiagWmi3State` bound to custom `(base, stride)`.
+pub fn DiagWmi3State.with_dispatch_base(base: u64, stride: u64) -> DiagWmi3State {
+    DiagWmi3State {
+        heaps: []
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        task_ptrs: Map.new()
+        bstr_ptrs: Map.new()
+        sa_ptrs: Map.new()
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        imagehlp: imagehlp_state_empty()
+        wevtsvc: wevtsvc_state_empty()
+        wbemprox: wbemprox_state_empty()
+        wbemdisp: wbemdisp_state_empty()
+    }
+}
+
+/// Package-level constructor alias for `DiagWmi3State.new()`.
+pub fn new() -> DiagWmi3State {
+    DiagWmi3State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn DiagWmi3State.is_destroyed(state: DiagWmi3State) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` using the default `DiagWmi3Host.Unavailable` layer.
+pub fn DiagWmi3State.destroy(mut state: DiagWmi3State) needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi3Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently release mapped `imagehlp` views and open handles (without
+/// re-entering guest callbacks), unmap the sealed `PROT_READ` vtable page,
+/// clear all substate tables, and destroy the private `GuestHeap`.
+pub fn DiagWmi3State.destroy_with_host(mut state: DiagWmi3State) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    imagehlp_destroy_views(mut state)
+
+    state.imagehlp = imagehlp_state_empty()
+    state.wevtsvc = wevtsvc_state_empty()
+    state.wbemprox = wbemprox_state_empty()
+    state.wbemdisp = wbemdisp_state_empty()
+    state.task_ptrs.clear()
+    state.bstr_ptrs.clear()
+    state.sa_ptrs.clear()
+
+    if state.vtbl_page_va != 0u64 {
+        let p = state.vtbl_page_va
+        let len = state.vtbl_page_len
+        state.vtbl_page_va = 0u64
+        state.vtbl_page_len = 0u64
+        if (try port_guest_mem.vm_free(p, len)) is .Err(_) {}
+    }
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            if (try h.destroy()) is .Err(_) {}
+        }
+    }
+}
+
+/// Global `DataPtr` exports published by this package (always empty).
+pub fn data_exports(_state: DiagWmi3State) -> Vec<DiagWmi3DataExport> {
+    []
+}
+
+/// Free a pointer returned by the private `GuestHeap` fallback (e.g. `LocalAlloc`
+/// fallback for `RemovePrivateCvSymbolic{,Ex}` when host returns `.Unavailable`).
+pub fn try_free_alloc(mut state: DiagWmi3State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return the requested byte size if `ptr` is a live private fallback allocation.
+pub fn owns_task_alloc(state: DiagWmi3State, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    state.task_ptrs.lookup(ptr)
+}
+
+/// Return `true` if `bstr` is a live private fallback `BSTR`.
+pub fn owns_bstr(state: DiagWmi3State, bstr: u64) -> bool {
+    if bstr == 0u64 || state.destroyed { return false }
+    state.bstr_ptrs.contains(bstr)
+}
+
+/// Free a private fallback `BSTR`.
+pub fn try_free_bstr(mut state: DiagWmi3State, bstr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if bstr == 0u64 || state.destroyed { return false }
+    if state.bstr_ptrs.remove(bstr) is .Some(base) {
+        priv_free(mut state, base)
+        return true
+    }
+    false
+}
+
+/// Return `true` if `psa` is a live private fallback `SAFEARRAY`.
+pub fn owns_safearray(state: DiagWmi3State, psa: u64) -> bool {
+    if psa == 0u64 || state.destroyed { return false }
+    state.sa_ptrs.contains(psa)
+}
+
+/// Free a private fallback `SAFEARRAY` (and any owned private `VT_BSTR` elements).
+pub fn try_free_safearray(mut state: DiagWmi3State, psa: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if psa == 0u64 || state.destroyed { return false }
+    provide { DiagWmi3Host.Unavailable } {
+        priv_sa_destroy(mut state, psa)
+    }
+}
+
+/// Cross-slice helper for `msi` (`REINSTALLMODE=c`): compute `(stored, calculated)`
+/// PE checksums for a complete PE32/PE32+ byte buffer.
+pub fn imagehlp_file_checksums(bytes: [u8]) -> Option<(u32, u32)> {
+    let .Some(res) = ih_calc_checksum_slice(bytes) else { return .None }
+    if res.nt_offset.is_none() { return .None }
+    .Some((res.original, res.calculated))
+}
+
+/// Cross-slice helper: resolve numeric `(ValueMap, Values)` pairs from the
+/// authentic `ROOT\WMI` schema definitions (`MSStorageDriver_FailurePredictStatus`,
+/// `RegisteredGuids`).
+pub fn wbemprox_numeric_map(class_name: str, property: str) -> Option<Vec<(u32, str)>> {
+    schema575_numeric_map(class_name, property)
+}
+
+/// Cross-slice helper: construct a new `IWbemLocator` (`CLSID_WbemLocator`) and
+/// store the queried interface pointer at `ppv_va`.
+pub fn wbemprox_create_locator(
+    mut state: DiagWmi3State,
+    riid: port_bytes.Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    wp_create_wbem_locator(mut state, riid, ppv_va)
+}
+
+/// Return the last pointer stored via `wevtsvc.dll!SvchostPushServiceGlobals`.
+pub fn wevtsvc_globals_va(state: DiagWmi3State) -> u64 {
+    state.wevtsvc.svchost_globals
+}
+
+/// Return the internal dispatch token VA for `wevtsvc!eventlog_handler`.
+pub fn wevtsvc_handler_va() -> u64 {
+    com_vtable_token(VT_WEVTSVC_HANDLER)
+}

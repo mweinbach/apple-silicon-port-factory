@@ -1,0 +1,1233 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unit tests for win32_t3_diag_wmi_3 (slot 0xB2) covering the
+// dispatch band layout, DllRegistry registration and upgrade semantics,
+// idempotent destroy(), unaligned guest memory access, fail-closed
+// DiagWmi3Host.Unavailable, and functional behavior across all 5 DLLs
+// (imagehlp.dll, vdmdbg.dll, wbemdisp.dll, wbemprox.dll, wevtsvc.dll).
+
+namespace win32_t3_diag_wmi_3
+
+priv fn t_hr(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = (try h.alloc(0u32, bytes)).ok() ?? 0u64
+    assert(p != 0u64)
+    port_guest_mem.GuestMemSys.zero(p, bytes)
+    p
+}
+
+priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    if (try h.destroy()) is .Err(_) {}
+}
+
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut h, s.len() + 2u64)
+    let b = vec_str_bytes(s)
+    let _ = guest_write_bytes(p, b.view_of())
+    let _ = guest_wr_u8(p + s.len(), 0u8)
+    p
+}
+
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = t_alloc(mut h, enc.len() + 2u64)
+    let _ = guest_write_bytes(p, enc.view_of())
+    p
+}
+
+priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let byte_len = if enc.len() >= 2u64 { enc.len() - 2u64 } else { 0u64 }
+    let base = t_alloc(mut h, 4u64 + enc.len() + 2u64)
+    let _ = guest_wr_u32(base, byte_len.to_u32())
+    let _ = guest_write_bytes(base + 4u64, enc.view_of())
+    base + 4u64
+}
+
+priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, 20u64)
+    let _ = guest_wr_u32(p, g.data1)
+    let _ = guest_wr_u16(p + 4u64, g.data2)
+    let _ = guest_wr_u16(p + 6u64, g.data3)
+    for i in 0u64..8u64 {
+        let _ = guest_wr_u8(p + 8u64 + i, g.data4[i])
+    }
+    p
+}
+
+priv fn t_stack(mut h: win32_rt_base.GuestHeap, vals: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, (vals.len() + 1u64) * 8u64)
+    for i in 0u64..vals.len() {
+        let _ = guest_wr_u64(p + i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_call(mut s: DiagWmi3State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_dll_and_name(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_h(mut s: DiagWmi3State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    dispatch_by_dll_and_name_with_host(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com(mut s: DiagWmi3State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com_s(mut s: DiagWmi3State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64, sva: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, sva)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com_h(mut s: DiagWmi3State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64, sva: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va_with_host(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, sva)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_co_create(
+    mut s: DiagWmi3State,
+    mut h: win32_rt_base.GuestHeap,
+    dll: str,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p_clsid = t_guid(mut h, clsid)
+    let p_cf_iid = t_guid(mut h, IID_ICLASSFACTORY)
+    let pp_cf = t_alloc(mut h, 8u64)
+    assert((t_hr(t_call(mut s, dll, "DllGetClassObject", Win64Args.from_regs(p_clsid, p_cf_iid, pp_cf, 0u64, 0u64)))) == (S_OK))
+    let cf = guest_rd_u64(pp_cf) ?? 0u64
+    assert(cf != 0u64)
+    let p_iid = t_guid(mut h, iid)
+    let pp_obj = t_alloc(mut h, 8u64)
+    assert((t_hr(t_com(mut s, cf, 3u64, 0u64, p_iid, pp_obj))) == (S_OK))
+    let _ = t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64)
+    let obj = guest_rd_u64(pp_obj) ?? 0u64
+    assert(obj != 0u64)
+    obj
+}
+
+priv fn t_wr_le16(mut v: Vec<u8>, off: u64, val: u16) {
+    v[off] = (val & 0xFFu16).to_u8()
+    v[off + 1u64] = ((val >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn t_wr_le32(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off] = (val & 0xFFu32).to_u8()
+    v[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn t_wr_le64(mut v: Vec<u8>, off: u64, val: u64) {
+    t_wr_le32(mut v, off, (val & 0xFFFF_FFFFu64).to_u32())
+    t_wr_le32(mut v, off + 4u64, ((val >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+// Build a minimal valid PE32+ image (headers 0x200, .text 0x200@RVA 0x1000,
+// optional .reloc 0x200@RVA 0x2000 with one DIR64 entry at RVA 0x1000).
+priv fn t_make_pe64(with_reloc: bool, with_cfg: bool) -> Vec<u8> {
+    let nsec: u16 = if with_reloc { 2u16 } else { 1u16 }
+    let total: u64 = if with_reloc { 0x600u64 } else { 0x400u64 }
+    let b: Vec<u8> = []
+    vec_resize_zero(mut b, total)
+    // DOS header
+    b[0u64] = 0x4Du8
+    b[1u64] = 0x5Au8
+    t_wr_le32(mut b, 60u64, 0x80u32)
+    // PE signature
+    b[0x80u64] = 0x50u8
+    b[0x81u64] = 0x45u8
+    // COFF header (@0x84, 20 bytes)
+    t_wr_le16(mut b, 0x84u64, 0x8664u16) // AMD64
+    t_wr_le16(mut b, 0x86u64, nsec)
+    t_wr_le32(mut b, 0x88u64, 0x6000_0001u32) // TimeDateStamp
+    t_wr_le16(mut b, 0x94u64, 0xF0u16) // SizeOfOptionalHeader (PE32+)
+    t_wr_le16(mut b, 0x96u64, 0x0022u16) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    // Optional header PE32+ (@0x98, 240 bytes)
+    t_wr_le16(mut b, 0x98u64, 0x020Bu16)
+    t_wr_le32(mut b, 0x9Cu64, 0x200u32) // SizeOfCode
+    t_wr_le32(mut b, 0xA0u64, if with_reloc { 0x200u32 } else { 0u32 }) // SizeOfInitializedData
+    t_wr_le32(mut b, 0xA8u64, 0x1000u32) // AddressOfEntryPoint
+    t_wr_le64(mut b, 0xB0u64, 0x0001_4000_0000u64) // ImageBase
+    t_wr_le32(mut b, 0xB8u64, 0x1000u32) // SectionAlignment
+    t_wr_le32(mut b, 0xBCu64, 0x200u32) // FileAlignment
+    t_wr_le32(mut b, 0xD0u64, if with_reloc { 0x3000u32 } else { 0x2000u32 }) // SizeOfImage
+    t_wr_le32(mut b, 0xD4u64, 0x200u32) // SizeOfHeaders
+    t_wr_le16(mut b, 0xDCu64, 3u16) // Subsystem CUI
+    t_wr_le32(mut b, 0x104u64, 16u32) // NumberOfRvaAndSizes
+    // Data directories start at 0x108
+    if with_reloc {
+        // Entry 5 (BASERELOC) at 0x108 + 40 = 0x130
+        t_wr_le32(mut b, 0x130u64, 0x2000u32)
+        t_wr_le32(mut b, 0x134u64, 12u32)
+    }
+    if with_cfg {
+        // Entry 10 (LOAD_CONFIG) at 0x108 + 80 = 0x158
+        t_wr_le32(mut b, 0x158u64, 0x1020u32)
+        t_wr_le32(mut b, 0x15Cu64, 0x70u32)
+    }
+    // Section 0: .text at 0x188
+    b[0x188u64] = 0x2Eu8; b[0x189u64] = 0x74u8; b[0x18Au64] = 0x65u8; b[0x18Bu64] = 0x78u8; b[0x18Cu64] = 0x74u8
+    t_wr_le32(mut b, 0x190u64, 0x200u32) // VirtualSize
+    t_wr_le32(mut b, 0x194u64, 0x1000u32) // VirtualAddress
+    t_wr_le32(mut b, 0x198u64, 0x200u32) // SizeOfRawData
+    t_wr_le32(mut b, 0x19Cu64, 0x200u32) // PointerToRawData
+    t_wr_le32(mut b, 0x1ACu64, 0x6000_0020u32)
+    // Put a pointer referencing ImageBase + 0x1008 at .text+0 (raw 0x200)
+    t_wr_le64(mut b, 0x200u64, 0x0001_4000_1008u64)
+    if with_cfg {
+        t_wr_le32(mut b, 0x220u64, 0x70u32) // IMAGE_LOAD_CONFIG_DIRECTORY64.Size
+        t_wr_le32(mut b, 0x224u64, 0x1234_5678u32) // TimeDateStamp
+    }
+    if with_reloc {
+        // Section 1: .reloc at 0x1B0
+        b[0x1B0u64] = 0x2Eu8; b[0x1B1u64] = 0x72u8; b[0x1B2u64] = 0x65u8; b[0x1B3u64] = 0x6Cu8; b[0x1B4u64] = 0x6Fu8; b[0x1B5u64] = 0x63u8
+        t_wr_le32(mut b, 0x1B8u64, 12u32)
+        t_wr_le32(mut b, 0x1BCu64, 0x2000u32)
+        t_wr_le32(mut b, 0x1C0u64, 0x200u32)
+        t_wr_le32(mut b, 0x1C4u64, 0x400u32)
+        t_wr_le32(mut b, 0x1D4u64, 0x4200_0040u32)
+        // Base reloc block: PageRVA=0x1000, SizeOfBlock=12, entry0=DIR64(0xA000)|0, entry1=ABS(0)
+        t_wr_le32(mut b, 0x400u64, 0x1000u32)
+        t_wr_le32(mut b, 0x404u64, 12u32)
+        t_wr_le16(mut b, 0x408u64, 0xA000u16)
+        t_wr_le16(mut b, 0x40Au64, 0u16)
+    }
+    move b
+}
+
+// ---------------------------------------------------------------------------
+// Stateless guest-memory mock DiagWmi3Host layer
+// MockFile header (48 bytes):
+//   +0  data_ptr: u64   +8  len: u64    +16 cap: u64
+//   +24 flags: u64 (bit0=writable, bit1=deleted)
+//   +32 mtime: u64      +40 magic: u64 (MOCK_FILE_MAGIC)
+// ---------------------------------------------------------------------------
+
+priv const MOCK_FILE_MAGIC: u64 = 0x4D4F_434B_4649_4C45u64
+priv const MOCK_DIGEST_CB: u64 = 0x1000_2000u64
+priv const MOCK_SVC_HANDLE: u64 = 0x5555_0001u64
+priv const MOCK_EVENT_HANDLE: u64 = 0x6666_0001u64
+priv const MOCK_STATUS_INV_PARAM: i32 = -0x3FFF_FFF3 // 0xC000_000D
+
+priv fn t_make_file(mut h: win32_rt_base.GuestHeap, data: [u8], cap: u64, writable: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let hdr = t_alloc(mut h, 48u64)
+    let buf = t_alloc(mut h, cap + 8u64)
+    if data.len() > 0u64 { let _ = guest_write_bytes(buf, data) }
+    let _ = guest_wr_u64(hdr, buf)
+    let _ = guest_wr_u64(hdr + 8u64, data.len())
+    let _ = guest_wr_u64(hdr + 16u64, cap)
+    let _ = guest_wr_u64(hdr + 24u64, if writable { 1u64 } else { 0u64 })
+    let _ = guest_wr_u64(hdr + 40u64, MOCK_FILE_MAGIC)
+    hdr
+}
+
+priv fn t_u64_hex_path(prefix: str, v: u64, suffix: str) -> str {
+    let out = prefix.clone()
+    let digits = "0123456789abcdef"
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        let nib = (v >> (i * 4u64)) & 0xFu64
+        let b = digits.byte(nib)
+        let ch: Vec<u8> = [b]
+        let s = (try std.text.from_utf8(ch)).ok() ?? "0"
+        out.push(s)
+    }
+    out.push(suffix)
+    move out
+}
+
+priv fn t_parse_mock_path(win_path: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let lo = to_ascii_lower(win_path)
+    let pref = "c:\\mock\\"
+    if !lo.starts_with(pref) { return .None }
+    if lo.len() < pref.len() + 16u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..16u64 {
+        let c = lo.byte(pref.len() + i)
+        let d: u64 = if c >= 0x30u8 && c <= 0x39u8 { (c - 0x30u8).to_u64() }
+            else if c >= 0x61u8 && c <= 0x66u8 { (c - 0x61u8 + 10u8).to_u64() }
+            else { return .None }
+        val = (val << 4u64) | d
+    }
+    if val == 0u64 || !is_valid_guest_span(val, 48u64) { return .None }
+    if (guest_rd_u64(val + 40u64) ?? 0u64) != MOCK_FILE_MAGIC { return .None }
+    let flags = guest_rd_u64(val + 24u64) ?? 0u64
+    if (flags & 2u64) != 0u64 { return .None }
+    .Some(val)
+}
+
+priv fn t_is_mock_handle(handle: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    handle != 0u64 && handle != INVALID_HANDLE_VALUE
+        && is_valid_guest_span(handle, 48u64)
+        && (guest_rd_u64(handle + 40u64) ?? 0u64) == MOCK_FILE_MAGIC
+}
+
+priv layer MockDiagHost: DiagWmi3Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn first_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
+        if is_valid_guest_span(addr, len) { .None } else { .Some(addr) }
+    }
+    fn is_callable(fn_va: u64) -> bool { fn_va == MOCK_DIGEST_CB }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == MOCK_DIGEST_CB && args.len() >= 3u64 {
+            let ctx = args[0u64]
+            let data_va = args[1u64]
+            let len = args[2u64]
+            if is_valid_guest_span(ctx, 16u64) && is_valid_guest_span(data_va, len) {
+                let prev_n = guest_rd_u64(ctx) ?? 0u64
+                let prev_c = guest_rd_u64(ctx + 8u64) ?? 0u64
+                let _ = guest_wr_u64(ctx, prev_n + len)
+                let _ = guest_wr_u64(ctx + 8u64, prev_c + 1u64)
+                return .Some(1u64)
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn safe_read_bytes(_addr: u64, _len: u64) -> Option<Result<Vec<u8>, u32>> { .None }
+
+    fn local_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn absolute_win_path(raw: str) -> Option<str> {
+        let s = raw.replace("/", "\\")
+        if s.len() >= 3u64 && s.byte(1u64) == 0x3Au8 { return .Some(move s) }
+        .None
+    }
+    fn search_path_a(paths: str, name: str, _ext: str) -> Result<str, u32> {
+        if t_parse_mock_path(name).is_some() { return .Ok(name.clone()) }
+        let cand = if paths.is_empty() {
+            let c = "C:\\mock\\"
+            c.push(name)
+            move c
+        } else {
+            let c = paths.clone()
+            if !c.ends_with("\\") { c.push("\\") }
+            c.push(name)
+            move c
+        }
+        if t_parse_mock_path(cand).is_some() { return .Ok(move cand) }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn file_check_local(win_path: str) -> Result<(), u32> {
+        if t_parse_mock_path(win_path).is_some() { .Ok(()) } else { .Err(ERROR_FILE_NOT_FOUND) }
+    }
+    fn file_open_local(win_path: str, writable: bool) -> Result<u64, u32> {
+        let .Some(hdr) = t_parse_mock_path(win_path) else { return .Err(ERROR_FILE_NOT_FOUND) }
+        let flags = guest_rd_u64(hdr + 24u64) ?? 0u64
+        if writable && (flags & 1u64) == 0u64 { return .Err(ERROR_ACCESS_DENIED) }
+        .Ok(hdr)
+    }
+    fn file_create_symbol_new(_root: str, _win_path: str, _data: [u8]) -> Result<(), u32> { .Ok(()) }
+    fn file_delete_local(win_path: str) {
+        if t_parse_mock_path(win_path) is .Some(hdr) {
+            let flags = guest_rd_u64(hdr + 24u64) ?? 0u64
+            let _ = guest_wr_u64(hdr + 24u64, flags | 2u64)
+        }
+    }
+    fn file_info(handle: u64) -> Option<HostFileInfo> {
+        if !t_is_mock_handle(handle) { return .None }
+        let len = guest_rd_u64(handle + 8u64) ?? 0u64
+        let flags = guest_rd_u64(handle + 24u64) ?? 0u64
+        .Some(HostFileInfo {
+            identity: handle
+            size: len
+            is_regular: true
+            is_disk: true
+            can_read: true
+            can_write: (flags & 1u64) != 0u64
+            is_append: false
+            is_overlapped: false
+            is_single_link: true
+            is_detached: true
+            is_protected: false
+            is_protected_from_close: false
+        })
+    }
+    fn file_is_valid_handle(handle: u64) -> bool { t_is_mock_handle(handle) }
+    fn file_pread(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
+        if !t_is_mock_handle(handle) { return .Err(ERROR_INVALID_HANDLE) }
+        let buf = guest_rd_u64(handle) ?? 0u64
+        let cur = guest_rd_u64(handle + 8u64) ?? 0u64
+        if offset >= cur { return .Ok([]) }
+        let take = if cur - offset < len { cur - offset } else { len }
+        .Ok(guest_read_bytes(buf + offset, take))
+    }
+    fn file_pwrite(handle: u64, offset: u64, data: [u8]) -> Result<(), u32> {
+        if !t_is_mock_handle(handle) { return .Err(ERROR_INVALID_HANDLE) }
+        let buf = guest_rd_u64(handle) ?? 0u64
+        let cur = guest_rd_u64(handle + 8u64) ?? 0u64
+        let cap = guest_rd_u64(handle + 16u64) ?? 0u64
+        if offset + data.len() > cap { return .Err(ERROR_FILE_TOO_LARGE) }
+        let _ = guest_write_bytes(buf + offset, data)
+        if offset + data.len() > cur {
+            let _ = guest_wr_u64(handle + 8u64, offset + data.len())
+        }
+        .Ok(())
+    }
+    fn file_set_len(handle: u64, len: u64) -> Result<(), u32> {
+        if !t_is_mock_handle(handle) { return .Err(ERROR_INVALID_HANDLE) }
+        let cap = guest_rd_u64(handle + 16u64) ?? 0u64
+        if len > cap { return .Err(ERROR_FILE_TOO_LARGE) }
+        let _ = guest_wr_u64(handle + 8u64, len)
+        .Ok(())
+    }
+    fn file_lock(_handle: u64, _write: bool) -> Result<(), u32> { .Ok(()) }
+    fn file_unlock(_handle: u64) {}
+    fn file_set_write_time(handle: u64, filetime: u64) -> Result<(), u32> {
+        if !t_is_mock_handle(handle) { return .Err(ERROR_INVALID_HANDLE) }
+        let _ = guest_wr_u64(handle + 32u64, filetime)
+        .Ok(())
+    }
+    fn on_map_view(_base: u64, _len: u64, _writable: bool) {}
+    fn on_unmap_view(_base: u64, _len: u64) {}
+    fn get_builtin_module(_dll: str) -> Option<(u64, str)> { .None }
+    fn get_builtin_proc(_base: u64, _is_ordinal: bool, _ord: u16, _name: str) -> Result<u64, u32> {
+        .Err(ERROR_MOD_NOT_FOUND)
+    }
+    fn close_handle(_handle: u64) {}
+
+    fn get_system_time() -> Option<[u16; 8]> {
+        .Some([2024u16, 2u16, 4u16, 29u16, 12u16, 30u16, 45u16, 0u16])
+    }
+
+    fn create_manual_reset_event(_initial_state: bool) -> u64 { MOCK_EVENT_HANDLE }
+    fn set_event(_handle: u64) {}
+    fn wait_for_single_object(handle: u64, _timeout_ms: u32) -> u32 {
+        if handle == MOCK_EVENT_HANDLE { 0u32 } else { WAIT_FAILED }
+    }
+    fn register_service_ctrl_handler(service_name: str, handler_va: u64) -> u64 {
+        if service_name == "EventLog" && handler_va == wevtsvc_handler_va() { MOCK_SVC_HANDLE } else { 0u64 }
+    }
+    fn set_service_status(_svc_handle: u64, _current_state: u32, _controls_accepted: u32) {}
+
+    fn wow_get_descriptor(segptr: u32, ldt_entry_va: u64) -> bool {
+        if segptr == 0x001B_0000u32 && is_valid_guest_span(ldt_entry_va, 8u64) {
+            let _ = guest_wr_u32(ldt_entry_va, 0x1122_3344u32)
+            let _ = guest_wr_u32(ldt_entry_va + 4u64, 0x5566_7788u32)
+            return true
+        }
+        false
+    }
+    fn wow_get_vdm_pointer(vp: u32, _bytes: u32, prot_mode: bool) -> u32 {
+        if vp == 0x001B_0010u32 && prot_mode { 0x0012_3456u32 } else { 0u32 }
+    }
+    fn btcpu_get_context(_thread: u64, _process: u64, ctx_va: u64) -> Option<i32> {
+        if is_valid_guest_span(ctx_va, 4u64) {
+            let _ = guest_wr_u32(ctx_va, 0xCAFE_BABEu32)
+            return .Some(0i32)
+        }
+        .Some(MOCK_STATUS_INV_PARAM)
+    }
+    fn btcpu_set_context(thread: u64, _process: u64, _ctx_va: u64) -> Option<i32> {
+        if thread == 0xBADu64 { .Some(MOCK_STATUS_INV_PARAM) } else { .Some(0i32) }
+    }
+    fn ntstatus_to_dos_error(status: i32) -> Option<u32> {
+        if status == MOCK_STATUS_INV_PARAM { .Some(ERROR_INVALID_PARAMETER) } else { .None }
+    }
+
+    fn sys_alloc_string(_text: str) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn safe_array_create_vector(_vt: u16, _lbound: i32, _count: u32) -> HostPtrResult { .Unavailable }
+    fn safe_array_destroy(_psa: u64) -> HostHrResult { .Unavailable }
+    fn safe_array_get_vartype(_psa: u64) -> Option<Result<u16, i32>> { .None }
+    fn safe_array_get_ubound(_psa: u64, _dim: u32) -> Option<Result<i32, i32>> { .None }
+    fn safe_array_put_element(_psa: u64, _idx: i32, _elem_va: u64) -> HostHrResult { .Unavailable }
+    fn safe_array_get_element(_psa: u64, _idx: i32, _out_va: u64) -> HostHrResult { .Unavailable }
+    fn variant_clear(_var_va: u64) -> HostHrResult { .Unavailable }
+    fn variant_copy(_dst_va: u64, _src_va: u64) -> HostHrResult { .Unavailable }
+
+    fn create_wbem_path(_riid_va: u64, _ppv_va: u64) -> Option<i32> { .None }
+
+    fn hostname() -> Option<str> { .Some("testbox.local") }
+    fn cpu_brand() -> Option<str> { .Some("Mock Silicon M9") }
+    fn hw_model() -> Option<str> { .Some("MockMac9,1") }
+    fn os_product_version() -> Option<str> { .Some("15.4") }
+    fn core_counts() -> Option<(u32, u32)> { .Some((8u32, 16u32)) }
+    fn physical_memory_bytes() -> Option<u64> { .Some(34_359_738_368u64) }
+    fn display_mode() -> Option<(u32, u32, u32)> { .Some((2560u32, 1440u32, 120u32)) }
+    fn disk_space_bytes() -> Option<(u64, u64)> { .Some((1_000_000_000_000u64, 400_000_000_000u64)) }
+    fn local_time_now() -> Option<HostLocalTime> {
+        .Some(HostLocalTime { year: 2026u32, month: 12u32, day_of_week: 4u32, day: 24u32, hour: 15u32, minute: 30u32, second: 0u32, tz_mins: -300i16 })
+    }
+    fn local_time_boot() -> Option<HostLocalTime> {
+        .Some(HostLocalTime { year: 2026u32, month: 12u32, day_of_week: 4u32, day: 24u32, hour: 10u32, minute: 0u32, second: 0u32, tz_mins: -300i16 })
+    }
+    fn username() -> Option<str> { .Some("tester") }
+    fn gpu_info() -> Option<HostGpuInfo> {
+        .Some(HostGpuInfo {
+            name: "Mock GPU"
+            vram_bytes: 16_000_000_000u64
+            pci_device_id: 0x2684u32
+            vendor_id: 0x10DEu32
+            vendor_name: "MockVendor"
+            driver_version: "31.0.15.5000"
+        })
+    }
+    fn network_interfaces() -> Vec<HostNetIface> {
+        let out: Vec<HostNetIface> = []
+        let ips: Vec<str> = ["192.168.1.50"]
+        let masks: Vec<str> = ["255.255.255.0"]
+        out.push(HostNetIface {
+            index: 1u32, name: "en0", mac: .Some("AA:BB:CC:DD:EE:FF")
+            ipv4: move ips, masks: move masks, is_up: true
+        })
+        move out
+    }
+    fn sound_devices() -> Vec<HostSoundDevice> {
+        let out: Vec<HostSoundDevice> = []
+        out.push(HostSoundDevice { uid: "mock-spk", name: "Mock Speakers" })
+        move out
+    }
+    fn process_info() -> Option<HostProcessInfo> {
+        .Some(HostProcessInfo { pid: 4242u32, ppid: 1u32, exe_name: "app.exe", cmdline: "app.exe --run" })
+    }
+    fn cache_sizes_bytes() -> Option<(u64, u64)> { .Some((131_072u64, 16_777_216u64)) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog layout, band invariants, registration & destroy idempotency
+// ---------------------------------------------------------------------------
+
+test "catalog layout, band invariants, and idempotent destroy" {
+    assert((ABI_VERSION) == (1u32))
+    assert((DISPATCH_BASE) == (0xFFFF_4000_B200_0000u64))
+    assert((DISPATCH_STRIDE) == (16u64))
+    assert((DISPATCH_BAND_END) == (0xFFFF_4000_B300_0000u64))
+    assert((EXPORT_COUNT) == (57u64))
+    assert((FORWARD_COUNT) == (79u64))
+    assert((FIXED_ORDINAL_COUNT) == (0u64))
+    assert((ORDINAL_ONLY_COUNT) == (0u64))
+    assert((DATA_EXPORT_COUNT) == (0u64))
+    assert((XMM_EXPORT_COUNT) == (0u64))
+    assert((DISPATCH_END) == (DISPATCH_BASE + 57u64 * 16u64))
+    assert((COM_VTABLE_COUNT) == (290u64))
+    assert((COM_VTABLE_END) == (COM_VTABLE_BASE + 290u64 * 16u64))
+    assert(COM_VTABLE_BASE >= DISPATCH_END && COM_VTABLE_END <= DISPATCH_BAND_END)
+    assert((NEW_BUILTIN_DLL_NAMES.len()) == (5u64))
+    assert((NEW_BUILTIN_DLL_ALIASES.len()) == (1u64))
+    assert((forward_exports().len()) == (79u64))
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert(!is_ordinal_only(id))
+        assert((ordinal_for_id(id)) == (.None))
+        assert(!export_uses_xmm(id))
+        assert(!is_xmm_export_id(id))
+        let .Some(dll) = export_dll_by_id(id) else { assert(false); return }
+        let .Some(name) = export_name_by_id(id) else { assert(false); return }
+        assert(!name.starts_with("#"))
+        assert((export_id_by_dll_and_name(dll, name)) == (.Some(id)))
+        let .Some(tok) = export_token(id) else { assert(false); return }
+        assert((tok) == (DISPATCH_BASE + i * 16u64))
+        assert(is_dispatch_va(tok))
+        assert(!is_dispatch_va(tok + 1u64))
+        assert((export_id_from_va(DISPATCH_BASE, 16u64, tok)) == (.Some(id)))
+    }
+    assert((export_name_by_id(57u32)) == (.None))
+    assert((export_dll_by_id(57u32)) == (.None))
+    assert((export_token(57u32)) == (.None))
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(is_dispatch_va(COM_VTABLE_END - 16u64))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+
+    // Disambiguate shared COM exports and fold wbemcore.dll -> wbemprox.dll
+    assert((export_id_by_dll_and_name("wbemdisp.dll", "DllGetClassObject")) == (.Some(48u32)))
+    assert((export_id_by_dll_and_name("wbemprox.dll", "DllGetClassObject")) == (.Some(52u32)))
+    assert((export_id_by_dll_and_name("WBEMCORE.DLL", "DllGetClassObject")) == (.Some(52u32)))
+    assert((export_id_by_dll_and_name("IMAGEHLP.DLL", "CheckSumMappedFile")) == (.Some(2u32)))
+    assert((export_id_by_dll_and_name("unknown.dll", "ServiceMain")) == (.None))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        assert((data_exports(s).len()) == (0u64))
+        assert(!s.is_destroyed())
+        assert(!try_free_alloc(mut s, 0u64))
+        assert(!try_free_bstr(mut s, 0u64))
+        assert(!try_free_safearray(mut s, 0u64))
+        assert((owns_task_alloc(s, 0x1234u64)) == (.None))
+        assert(!owns_bstr(s, 0x1234u64))
+        assert(!owns_safearray(s, 0x1234u64))
+
+        // Private BSTR & SAFEARRAY fallback ownership + free
+        let b = provide { DiagWmi3Host.Unavailable } { bstr_alloc(mut s, "hello") }
+        assert(b != 0u64 && owns_bstr(s, b))
+        assert(try_free_bstr(mut s, b))
+        assert(!owns_bstr(s, b))
+        assert(!try_free_bstr(mut s, b))
+
+        let sa = provide { DiagWmi3Host.Unavailable } { sa_create_vector(mut s, VT_BSTR, 0i32, 1u32) }
+        assert(sa != 0u64 && owns_safearray(s, sa))
+        assert(try_free_safearray(mut s, sa))
+        assert(!owns_safearray(s, sa))
+
+        // DispatchContext & XMM wrapper sanity
+        let xr = dispatch_va_xmm(mut s, DISPATCH_BASE + 28u64 * 16u64, Win64Args.default(), Win64XmmArgs.default())
+        assert(xr is .Some(dr) && dr.rax == 0u64 && !dr.returns_xmm0)
+
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+        assert((dispatch_va(mut s, DISPATCH_BASE, Win64Args.default())) == (.None))
+        assert((dispatch_by_id(mut s, 0u32, Win64Args.default())) == (.None))
+        assert((dispatch_by_name(mut s, "ServiceMain", Win64Args.default())) == (.None))
+        assert((dispatch_by_dll_and_name(mut s, DLL_VDMDBG, "VDMDetectWOW", Win64Args.default())) == (.None))
+    }
+}
+
+test "register_exports: 136 clean, 0 repeat, preserves concrete, upgrades stub/forward" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)).is_err())
+
+    assert((register_exports(mut reg)) == (136u64))
+    assert((register_exports(mut reg)) == (0u64))
+
+    // Register concrete dbghelp.dll targets and confirm all 79 forwards resolve
+    for i in 0u64..FORWARD_COUNT {
+        let name = IMAGEHLP_DBGHELP_FORWARDS[i]
+        reg.register_export(DLL_DBGHELP, .Name(name.clone()), .FnPtr(0x5000_0000u64 + i * 16u64))
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let name = IMAGEHLP_DBGHELP_FORWARDS[i]
+        let r = (try reg.resolve_detailed(DLL_IMAGEHLP, .Name(name.clone()))).ok()
+        let .Some(res) = r else { assert(false); return }
+        assert((res.hops) == (1u64))
+        assert(res.target is .FnPtr(va) && va == 0x5000_0000u64 + i * 16u64)
+    }
+
+    // Preserve concrete FnPtr/DataPtr; upgrade WineStub & Forward on FnPtr slots; upgrade WineStub on forward slots
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(DLL_VDMDBG, .Name("VDMDetectWOW"), .FnPtr(0x7777_0000u64))
+    reg2.register_export(DLL_WEVTSVC, .Name("ServiceMain"), .DataPtr(0x7777_1000u64))
+    reg2.register_export(DLL_IMAGEHLP, .Name("CheckSumMappedFile"), .WineStub { module: DLL_IMAGEHLP, key: .Name("CheckSumMappedFile"), syscall: false })
+    reg2.register_forward(DLL_IMAGEHLP, .Name("BindImage"), "other.dll", .Name("BindImage"))
+    reg2.register_export(DLL_IMAGEHLP, .Name("ImageNtHeader"), .WineStub { module: DLL_IMAGEHLP, key: .Name("ImageNtHeader"), syscall: false })
+    reg2.register_export(DLL_IMAGEHLP, .Name("SymInitialize"), .FnPtr(0x7777_2000u64))
+    reg2.register_export(DLL_DBGHELP, .Name("ImageNtHeader"), .FnPtr(0x8888_0000u64))
+
+    assert((register_exports(mut reg2)) == (133u64))
+    assert((register_exports(mut reg2)) == (0u64))
+
+    let .Some(r_vdm) = (try reg2.resolve_detailed(DLL_VDMDBG, .Name("VDMDetectWOW"))).ok() else { assert(false); return }
+    assert(r_vdm.hops == 0u64 && r_vdm.target is .FnPtr(va) && va == 0x7777_0000u64)
+    let .Some(r_svc) = (try reg2.resolve_detailed(DLL_WEVTSVC, .Name("ServiceMain"))).ok() else { assert(false); return }
+    assert(r_svc.hops == 0u64 && r_svc.target is .DataPtr(va) && va == 0x7777_1000u64)
+    let .Some(r_cs) = (try reg2.resolve_detailed(DLL_IMAGEHLP, .Name("CheckSumMappedFile"))).ok() else { assert(false); return }
+    assert(r_cs.hops == 0u64 && r_cs.target is .FnPtr(va) && va == DISPATCH_BASE + 2u64 * 16u64)
+    let .Some(r_bi) = (try reg2.resolve_detailed(DLL_IMAGEHLP, .Name("BindImage"))).ok() else { assert(false); return }
+    assert(r_bi.hops == 0u64 && r_bi.target is .FnPtr(va) && va == DISPATCH_BASE)
+    let .Some(r_nt) = (try reg2.resolve_detailed(DLL_IMAGEHLP, .Name("ImageNtHeader"))).ok() else { assert(false); return }
+    assert(r_nt.hops == 1u64 && r_nt.target is .FnPtr(va) && va == 0x8888_0000u64)
+    let .Some(r_sym) = (try reg2.resolve_detailed(DLL_IMAGEHLP, .Name("SymInitialize"))).ok() else { assert(false); return }
+    assert(r_sym.hops == 0u64 && r_sym.target is .FnPtr(va) && va == 0x7777_2000u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. vdmdbg.dll & wevtsvc.dll
+// ---------------------------------------------------------------------------
+
+test "vdmdbg: all 20 exports fail-closed and mock WOW/BTCPU delegation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let h = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok()
+        let .Some(heap) = move h else { assert(false); return }
+
+        // Fail-closed under Unavailable
+        assert((t_call(mut s, DLL_VDMDBG, "VDMDetectWOW", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMProcessException", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMBreakThread", Win64Args.default())) == (0u64))
+        assert((t_last_err()) == (ERROR_NOT_SUPPORTED))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMKillWOW", Win64Args.default())) == (0u64))
+        assert((t_last_err()) == (ERROR_NOT_SUPPORTED))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMStartTaskInWOW", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMTerminateTaskWOW", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMEnumProcessWOW", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMEnumTaskWOW", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMEnumTaskWOWEx", Win64Args.default())) == (0u64))
+
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGlobalFirst", Win64Args.default())) == (0u64))
+        assert((t_last_err()) == (ERROR_NO_MORE_ITEMS))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGlobalNext", Win64Args.default())) == (0u64))
+        assert((t_last_err()) == (ERROR_NO_MORE_ITEMS))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMModuleFirst", Win64Args.default())) == (0u64))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMModuleNext", Win64Args.default())) == (0u64))
+
+        let sel_out = t_alloc(mut heap, 4u64)
+        let _ = guest_wr_u16(sel_out, 0xFFFFu16)
+        let st_sel = t_stack(mut heap, [sel_out])
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetModuleSelector", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, st_sel))) == (0u64))
+        assert((guest_rd_u16(sel_out)) == (.Some(0u16)))
+        assert((t_last_err()) == (ERROR_NOT_SUPPORTED))
+
+        let seg_out = t_alloc(mut heap, 4u64)
+        let _ = guest_wr_u32(seg_out, 0xFFFF_FFFFu32)
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetSelectorModule", Win64Args.from_regs(0u64, 0u64, 0u64, seg_out, 0u64))) == (0u64))
+        assert((guest_rd_u32(seg_out)) == (.Some(0u32)))
+
+        assert((t_call(mut s, DLL_VDMDBG, "VDMIsModuleLoaded", Win64Args.default())) == (0u64))
+        assert((t_last_err()) == (ERROR_INVALID_PARAMETER))
+        let p_mod = t_astr(mut heap, "FOO")
+        assert((t_call(mut s, DLL_VDMDBG, "VDMIsModuleLoaded", Win64Args.from_regs(p_mod, 0u64, 0u64, 0u64, 0u64))) == (0u64))
+
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetThreadSelectorEntry", Win64Args.from_regs(0u64, 0u64, 0x1Bu64, 0u64, 0u64))) == (0u64))
+        assert((t_last_err()) == (ERROR_INVALID_PARAMETER))
+        let ldt = t_alloc(mut heap, 8u64)
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetThreadSelectorEntry", Win64Args.from_regs(0u64, 0u64, 0x1Bu64, ldt, 0u64))) == (0u64))
+        assert((t_last_err()) == (ERROR_NOT_SUPPORTED))
+
+        let ctx = t_alloc(mut heap, 16u64)
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetThreadContext", Win64Args.from_regs(1u64, 2u64, 0u64, 0u64, 0u64))) == (0u64))
+        assert((t_last_err()) == (ERROR_INVALID_PARAMETER))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetThreadContext", Win64Args.from_regs(1u64, 2u64, ctx, 0u64, 0u64))) == (0u64))
+        assert((t_last_err()) == (ERROR_NOT_SUPPORTED))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMSetThreadContext", Win64Args.from_regs(1u64, 2u64, ctx, 0u64, 0u64))) == (0u64))
+        assert((t_last_err()) == (ERROR_NOT_SUPPORTED))
+        assert((t_call(mut s, DLL_VDMDBG, "VDMGetPointer", Win64Args.from_regs(0u64, 0u64, 0x1Bu64, 0x10u64, 0u64))) == (0u64))
+
+        // Mock WOW/BTCPU delegation
+        provide { MockDiagHost } {
+            assert((t_call_h(mut s, DLL_VDMDBG, "VDMGetThreadSelectorEntry", Win64Args.from_regs(0u64, 0u64, 0x1Bu64, ldt, 0u64))) == (1u64))
+            assert((guest_rd_u32(ldt)) == (.Some(0x1122_3344u32)))
+            let st_ptr = t_stack(mut heap, [1u64])
+            assert((t_call_h(mut s, DLL_VDMDBG, "VDMGetPointer", Win64Args.from_regs(0u64, 0u64, 0x1Bu64, 0x10u64, st_ptr))) == (0x0012_3456u64))
+            assert((t_call_h(mut s, DLL_VDMDBG, "VDMGetThreadContext", Win64Args.from_regs(1u64, 2u64, ctx, 0u64, 0u64))) == (1u64))
+            assert((guest_rd_u32(ctx)) == (.Some(0xCAFE_BABEu32)))
+            assert((t_call_h(mut s, DLL_VDMDBG, "VDMSetThreadContext", Win64Args.from_regs(1u64, 0xBADu64, ctx, 0u64, 0u64))) == (0u64))
+            assert((t_last_err()) == (ERROR_INVALID_PARAMETER))
+            assert((t_call_h(mut s, DLL_VDMDBG, "VDMSetThreadContext", Win64Args.from_regs(1u64, 2u64, ctx, 0u64, 0u64))) == (1u64))
+        }
+        t_free_heap(mut heap)
+        s.destroy()
+    }
+}
+
+test "wevtsvc: globals roundtrip, fail-closed ServiceMain, and mock lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        assert((wevtsvc_globals_va(s)) == (0u64))
+        let _ = t_call(mut s, DLL_WEVTSVC, "SvchostPushServiceGlobals", Win64Args.from_regs(0xABCD_1234u64, 0u64, 0u64, 0u64, 0u64))
+        assert((wevtsvc_globals_va(s)) == (0xABCD_1234u64))
+
+        // Under Unavailable, ServiceMain returns immediately without hanging
+        assert((t_call(mut s, DLL_WEVTSVC, "ServiceMain", Win64Args.default())) == (0u64))
+
+        // Under MockDiagHost, registers handler, waits (returns immediately), and stops cleanly
+        provide { MockDiagHost } {
+            assert((t_call_h(mut s, DLL_WEVTSVC, "ServiceMain", Win64Args.default())) == (0u64))
+            let hr_stop = dispatch_va_with_host(mut s, wevtsvc_handler_va(), Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64))
+            assert((hr_stop) == (.Some(0u64)))
+            let hr_shut = dispatch_va_with_host(mut s, wevtsvc_handler_va(), Win64Args.from_regs(5u64, 0u64, 0u64, 0u64, 0u64))
+            assert((hr_shut) == (.Some(0u64)))
+        }
+        s.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. imagehlp.dll
+// ---------------------------------------------------------------------------
+
+test "imagehlp: CheckSumMappedFile, cross-slice checksums, and RemovePrivateCvSymbolic" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
+
+        let pe = t_make_pe64(false, false)
+        // Set a non-zero stored checksum at 0x80 + 88 = 0xD8
+        t_wr_le32(mut pe, 0xD8u64, 0x1122_3344u32)
+        // Append an odd trailing byte to verify odd-length handling
+        pe.push(0x5Au8)
+        let .Some((orig_cs, calc_cs)) = imagehlp_file_checksums(pe.view_of()) else { assert(false); return }
+        assert((orig_cs) == (0x1122_3344u32))
+        assert(calc_cs != 0u32 && calc_cs != orig_cs)
+
+        // CheckSumMappedFile with unaligned out pointers (+1 and +5)
+        let base = t_alloc(mut heap, pe.len() + 16u64) + 1u64
+        let _ = guest_write_bytes(base, pe.view_of())
+        let out_hdr = t_alloc(mut heap, 16u64) + 1u64
+        let out_chk = out_hdr + 5u64
+        let nt_ptr = t_call(mut s, DLL_IMAGEHLP, "CheckSumMappedFile", Win64Args.from_regs(base, pe.len(), out_hdr, out_chk, 0u64))
+        assert((nt_ptr) == (base + 0x80u64))
+        assert((guest_rd_u32(out_hdr)) == (.Some(0x1122_3344u32)))
+        assert((guest_rd_u32(out_chk)) == (.Some(calc_cs)))
+
+        // Null base / zero length returns 0
+        assert((t_call(mut s, DLL_IMAGEHLP, "CheckSumMappedFile", Win64Args.from_regs(0u64, 16u64, out_hdr, out_chk, 0u64))) == (0u64))
+        assert((imagehlp_file_checksums([0u8, 1u8, 2u8, 3u8])) == (.None))
+
+        // RemovePrivateCvSymbolic: RSDS rejected; NB11 with empty subsection dir stripped
+        let rsds = t_alloc(mut heap, 32u64)
+        let _ = guest_write_bytes(rsds, [0x52u8, 0x53u8, 0x44u8, 0x53u8, 0u8, 0u8, 0u8, 0u8])
+        let out_p = t_alloc(mut heap, 8u64)
+        let out_sz = t_alloc(mut heap, 8u64)
+        assert((t_call(mut s, DLL_IMAGEHLP, "RemovePrivateCvSymbolic", Win64Args.from_regs(rsds, out_p, out_sz, 0u64, 0u64))) == (0u64))
+
+        // Overlapping out pointers rejected
+        assert((t_call(mut s, DLL_IMAGEHLP, "RemovePrivateCvSymbolic", Win64Args.from_regs(rsds, out_p, out_p + 4u64, 0u64, 0u64))) == (0u64))
+
+        // Minimal NB09: sig "NB09", lfaBase=24, 16-byte OMFSymHash at 8..24,
+        // OMFDirHeader at 24..40 (cDir=1), 1 public entry (sstGlobalPub=0x012A, lfo=8, cb=16)
+        let cv: Vec<u8> = []
+        vec_resize_zero(mut cv, 52u64)
+        cv[0u64] = 0x4Eu8; cv[1u64] = 0x42u8; cv[2u64] = 0x30u8; cv[3u64] = 0x39u8
+        t_wr_le32(mut cv, 4u64, 24u32)
+        t_wr_le16(mut cv, 24u64, 16u16)
+        t_wr_le16(mut cv, 26u64, 12u16)
+        t_wr_le32(mut cv, 28u64, 1u32)
+        t_wr_le16(mut cv, 40u64, 0x012Au16)
+        t_wr_le32(mut cv, 44u64, 8u32)
+        t_wr_le32(mut cv, 48u64, 16u32)
+        let cv_va = t_alloc(mut heap, 64u64)
+        let _ = guest_write_bytes(cv_va, cv.view_of())
+        assert((t_call(mut s, DLL_IMAGEHLP, "RemovePrivateCvSymbolicEx", Win64Args.from_regs(cv_va, 52u64, out_p, out_sz, 0u64))) == (1u64))
+        let stripped_ptr = guest_rd_u64(out_p) ?? 0u64
+        let stripped_sz = guest_rd_u64(out_sz) ?? 0u64
+        assert(stripped_ptr != 0u64 && stripped_sz >= 8u64)
+        assert(owns_task_alloc(s, stripped_ptr).is_some())
+        assert(try_free_alloc(mut s, stripped_ptr))
+        assert(owns_task_alloc(s, stripped_ptr).is_none())
+
+        // TouchFileTimes invalid under Unavailable
+        assert((t_call(mut s, DLL_IMAGEHLP, "TouchFileTimes", Win64Args.default())) == (0u64))
+
+        t_free_heap(mut heap)
+        s.destroy()
+    }
+}
+
+test "imagehlp: certs, TouchFileTimes, MapAndLoad, config, ImageLoad, rebase, remove relocs" {
+    provide { port_guest_mem.GuestMemSys, MockDiagHost } {
+        let s = new()
+        let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
+
+        let pe = t_make_pe64(true, true)
+        let fh = t_make_file(mut heap, pe.view_of(), 8192u64, true)
+        let win_path = t_u64_hex_path("C:\\mock\\", fh, ".dll")
+        let p_path_a = t_astr(mut heap, win_path)
+        let p_path_w = t_wstr(mut heap, win_path)
+
+        // MapFileAndCheckSumA & W
+        let hdr_cs = t_alloc(mut heap, 8u64)
+        let chk_cs = t_alloc(mut heap, 8u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "MapFileAndCheckSumA", Win64Args.from_regs(p_path_a, hdr_cs, chk_cs, 0u64, 0u64))) == (0u64))
+        let cs_a = guest_rd_u32(chk_cs) ?? 0u32
+        assert(cs_a != 0u32)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "MapFileAndCheckSumW", Win64Args.from_regs(p_path_w, hdr_cs, chk_cs, 0u64, 0u64))) == (0u64))
+        assert((guest_rd_u32(chk_cs)) == (.Some(cs_a)))
+
+        // TouchFileTimes: reject invalid leap day 2024-02-30, accept null (uses mock 2024-02-29)
+        let bad_st = t_alloc(mut heap, 16u64)
+        let _ = guest_wr_u16(bad_st, 2024u16)
+        let _ = guest_wr_u16(bad_st + 2u64, 2u16)
+        let _ = guest_wr_u16(bad_st + 6u64, 30u16)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "TouchFileTimes", Win64Args.from_regs(fh, bad_st, 0u64, 0u64, 0u64))) == (0u64))
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "TouchFileTimes", Win64Args.from_regs(fh, 0u64, 0u64, 0u64, 0u64))) == (1u64))
+        assert((guest_rd_u64(fh + 32u64) ?? 0u64) != 0u64)
+
+        // Certificates: enumerate (0), add, enumerate (1), header, data, digest stream, remove
+        let cnt = t_alloc(mut heap, 4u64)
+        let st_enum = t_stack(mut heap, [0u64])
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageEnumerateCertificates", Win64Args.from_regs(fh, 0x00FFu64, cnt, 0u64, st_enum))) == (1u64))
+        assert((guest_rd_u32(cnt)) == (.Some(0u32)))
+
+        let cert = t_alloc(mut heap, 16u64)
+        let _ = guest_wr_u32(cert, 12u32) // dwLength
+        let _ = guest_wr_u16(cert + 4u64, 0x0200u16) // WIN_CERT_REVISION_2_0
+        let _ = guest_wr_u16(cert + 6u64, 2u16) // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+        let _ = guest_wr_u32(cert + 8u64, 0xDEAD_BEEFu32)
+        let idx_out = t_alloc(mut heap, 4u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageAddCertificate", Win64Args.from_regs(fh, cert, idx_out, 0u64, 0u64))) == (1u64))
+        assert((guest_rd_u32(idx_out)) == (.Some(0u32)))
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageEnumerateCertificates", Win64Args.from_regs(fh, 0x00FFu64, cnt, 0u64, st_enum))) == (1u64))
+        assert((guest_rd_u32(cnt)) == (.Some(1u32)))
+
+        let hdr_out = t_alloc(mut heap, 8u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageGetCertificateHeader", Win64Args.from_regs(fh, 0u64, hdr_out, 0u64, 0u64))) == (1u64))
+        assert((guest_rd_u32(hdr_out)) == (.Some(12u32)))
+
+        let data_out = t_alloc(mut heap, 32u64)
+        let req_len = t_alloc(mut heap, 4u64)
+        let _ = guest_wr_u32(req_len, 32u32)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageGetCertificateData", Win64Args.from_regs(fh, 0u64, data_out, req_len, 0u64))) == (1u64))
+        assert((guest_rd_u32(data_out + 8u64)) == (.Some(0xDEAD_BEEFu32)))
+
+        let dctx = t_alloc(mut heap, 16u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageGetDigestStream", Win64Args.from_regs(fh, 4u64, MOCK_DIGEST_CB, dctx, 0u64))) == (1u64))
+        assert((guest_rd_u64(dctx) ?? 0u64) > 0u64)
+
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageRemoveCertificate", Win64Args.from_regs(fh, 0u64, 0u64, 0u64, 0u64))) == (1u64))
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageEnumerateCertificates", Win64Args.from_regs(fh, 0x00FFu64, cnt, 0u64, st_enum))) == (1u64))
+        assert((guest_rd_u32(cnt)) == (.Some(0u32)))
+
+        // MapAndLoad + GetImageUnusedHeaderBytes + Get/SetImageConfigInformation + UnMapAndLoad
+        let li = t_alloc(mut heap, 96u64)
+        let st_ml = t_stack(mut heap, [0u64])
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "MapAndLoad", Win64Args.from_regs(p_path_a, 0u64, li, 1u64, st_ml))) == (1u64))
+        assert((guest_rd_u64(li + 16u64) ?? 0u64) != 0u64)
+        let off_first = t_alloc(mut heap, 4u64)
+        let unused = t_call_h(mut s, DLL_IMAGEHLP, "GetImageUnusedHeaderBytes", Win64Args.from_regs(li, off_first, 0u64, 0u64, 0u64))
+        assert(unused > 0u64 && (guest_rd_u32(off_first) ?? 0u32) > 0u32)
+
+        let cfg_buf = t_alloc(mut heap, 0x100u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "GetImageConfigInformation", Win64Args.from_regs(li, cfg_buf, 0u64, 0u64, 0u64))) == (1u64))
+        assert((guest_rd_u32(cfg_buf)) == (.Some(0x70u32)))
+        assert((guest_rd_u32(cfg_buf + 4u64)) == (.Some(0x1234_5678u32)))
+        let _ = guest_wr_u32(cfg_buf + 4u64, 0x8765_4321u32)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "SetImageConfigInformation", Win64Args.from_regs(li, cfg_buf, 0u64, 0u64, 0u64))) == (1u64))
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "UnMapAndLoad", Win64Args.from_regs(li, 0u64, 0u64, 0u64, 0u64))) == (1u64))
+
+        // ImageLoad + ImageUnload
+        let li_ptr = t_call_h(mut s, DLL_IMAGEHLP, "ImageLoad", Win64Args.from_regs(p_path_a, 0u64, 0u64, 0u64, 0u64))
+        assert(li_ptr != 0u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ImageUnload", Win64Args.from_regs(li_ptr, 0u64, 0u64, 0u64, 0u64))) == (1u64))
+
+        // ReBaseImage64 (going up: 0x1_4000_0000 -> 0x1_8000_0000) and ReBaseImage (going down: -> 0x1_7FFF_0000)
+        let p_sym = t_astr(mut heap, "")
+        let old_sz = t_alloc(mut heap, 4u64)
+        let old_base = t_alloc(mut heap, 8u64)
+        let new_sz = t_alloc(mut heap, 4u64)
+        let new_base = t_alloc(mut heap, 8u64)
+        let _ = guest_wr_u64(new_base, 0x0001_8000_0000u64)
+        let st_rb = t_stack(mut heap, [0u64, 0u64, old_sz, old_base, new_sz, new_base, 0x6000_0002u64])
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ReBaseImage64", Win64Args.from_regs(p_path_a, p_sym, 1u64, 0u64, st_rb))) == (1u64))
+        assert((guest_rd_u64(old_base)) == (.Some(0x0001_4000_0000u64)))
+        assert((guest_rd_u64(new_base)) == (.Some(0x0001_8000_0000u64)))
+        let fbuf = guest_rd_u64(fh) ?? 0u64
+        assert((guest_rd_u64(fbuf + 0x200u64)) == (.Some(0x0001_8000_1008u64)))
+        let st_rb_dn = t_stack(mut heap, [1u64, 0u64, old_sz, old_base, new_sz, new_base, 0x6000_0003u64])
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "ReBaseImage", Win64Args.from_regs(p_path_a, p_sym, 1u64, 0u64, st_rb_dn))) == (1u64))
+        assert((guest_rd_u64(old_base)) == (.Some(0x0001_8000_0000u64)))
+        assert((guest_rd_u64(new_base)) == (.Some(0x0001_7FFF_0000u64)))
+        assert((guest_rd_u64(fbuf + 0x200u64)) == (.Some(0x0001_7FFF_1008u64)))
+
+        // RemoveRelocations
+        t_call_h(mut s, DLL_IMAGEHLP, "RemoveRelocations", Win64Args.from_regs(p_path_a, 0u64, 0u64, 0u64, 0u64))
+        let chars_after = guest_rd_u16(fbuf + 0x96u64) ?? 0u16
+        assert((chars_after & 1u16) != 0u16) // IMAGE_FILE_RELOCS_STRIPPED
+
+        // BindImageEx on an image with no imports (succeeds with NO_UPDATE)
+        let st_bi = t_stack(mut heap, [0u64])
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "BindImageEx", Win64Args.from_regs(1u64, p_path_a, p_sym, p_sym, st_bi))) == (1u64))
+
+        // UpdateDebugInfoFileEx / SplitSymbols cleanly fail on missing companion / no debug info
+        let dbg_out = t_alloc(mut heap, 260u64)
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "UpdateDebugInfoFile", Win64Args.from_regs(p_path_a, p_sym, dbg_out, fbuf + 0x80u64, 0u64))) == (0u64))
+        assert((t_call_h(mut s, DLL_IMAGEHLP, "SplitSymbols", Win64Args.from_regs(p_path_a, p_sym, dbg_out, 0u64, 0u64))) == (0u64))
+
+        t_free_heap(mut heap)
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. wbemprox.dll (WQL, schema575, COM lifecycle, ROOT\CIMV2 & ROOT\WMI)
+// ---------------------------------------------------------------------------
+
+test "wbemprox: WQL parser/evaluator and schema575 numeric map" {
+    let q = wql_parse("SELECT Name, Cores FROM Win32_Processor WHERE (Cores >= 4 AND Name LIKE 'Mock%') OR NOT (Enabled = FALSE)")
+    let .Ok(.Select { columns, class_name, where_clause }) = move q else { assert(false); return }
+    assert(columns is .Some(cs) && cs.len() == 2u64)
+    assert((class_name) == ("Win32_Processor"))
+    let .Some(expr) = move where_clause else { assert(false); return }
+    let props: Vec<WmiProperty> = [
+        WmiProperty { name: "Name", cim_type: CIM_STRING, value: .String("Mock Silicon"), is_key: false }
+        WmiProperty { name: "Cores", cim_type: CIM_UINT32, value: .UInt32(8u32), is_key: false }
+        WmiProperty { name: "Enabled", cim_type: CIM_BOOLEAN, value: .Bool(false), is_key: false }
+    ]
+    assert(wql_eval(expr, props.view_of()))
+
+    let q_assoc = wql_parse("ASSOCIATORS OF {Win32_DiskDrive.DeviceID='0'} WHERE AssocClass = Win32_DiskDriveToDiskPartition")
+    assert(q_assoc is .Ok(.AssociatorsOf { .. }))
+    assert(wql_parse("DELETE FROM Foo").is_err())
+
+    // Authentic ROOT\WMI schema575 numeric map
+    let .Some(nmap) = wbemprox_numeric_map("RegisteredGuids", "GuidType") else { assert(false); return }
+    assert(nmap.len() == 4u64)
+    let .Some(rmap) = wbemprox_numeric_map("MSStorageDriver_FailurePredictStatus", "Reason") else { assert(false); return }
+    assert(rmap.len() == 2u64)
+    assert((wbemprox_numeric_map("NoSuchClass", "Foo")) == (.None))
+}
+
+test "wbemprox: locator, services, ExecQuery, class object, ObjectAccess, context, ROOT\\WMI" {
+    provide { port_guest_mem.GuestMemSys, MockDiagHost } {
+        let s = new()
+        let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
+
+        // Unknown CLSID rejected; initially unloadable
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllCanUnloadNow", Win64Args.default()))) == (S_OK))
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllRegisterServer", Win64Args.default()))) == (S_OK))
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllUnregisterServer", Win64Args.default()))) == (S_OK))
+        let pp_bad = t_alloc(mut heap, 8u64)
+        let p_bad_id = t_guid(mut heap, IID_IUNKNOWN)
+        let p_cf_iid = t_guid(mut heap, IID_ICLASSFACTORY)
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllGetClassObject", Win64Args.from_regs(p_bad_id, p_cf_iid, pp_bad, 0u64, 0u64)))) == (CLASS_E_CLASSNOTAVAILABLE))
+
+        // Create IWbemLocator via cross-slice helper
+        let pp_loc = t_alloc(mut heap, 8u64)
+        assert((wbemprox_create_locator(mut s, IID_IWBEMLOCATOR, pp_loc)) == (S_OK))
+        let loc = guest_rd_u64(pp_loc) ?? 0u64
+        assert(loc != 0u64)
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllCanUnloadNow", Win64Args.default()))) == (S_FALSE))
+
+        // Reject remote & invalid namespace
+        let pp_svc = t_alloc(mut heap, 8u64)
+        let st_cs = t_stack(mut heap, [0u64, 0u64, 0u64, 0u64, pp_svc])
+        let ns_rem = t_bstr(mut heap, "\\\\remote\\ROOT\\CIMV2")
+        assert((t_hr(t_com_s(mut s, loc, 3u64, ns_rem, 0u64, 0u64, st_cs))) == (WBEM_E_TRANSPORT_FAILURE))
+        let ns_bad = t_bstr(mut heap, "ROOT\\NOPE")
+        assert((t_hr(t_com_s(mut s, loc, 3u64, ns_bad, 0u64, 0u64, st_cs))) == (WBEM_E_INVALID_NAMESPACE))
+
+        // ConnectServer ROOT\CIMV2 & QI IClientSecurity
+        let ns_cim = t_bstr(mut heap, "ROOT\\CIMV2")
+        assert((t_hr(t_com_s(mut s, loc, 3u64, ns_cim, 0u64, 0u64, st_cs))) == (S_OK))
+        let svc = guest_rd_u64(pp_svc) ?? 0u64
+        assert(svc != 0u64)
+        let p_cs_iid = t_guid(mut heap, IID_ICLIENTSECURITY)
+        let pp_csec = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, svc, 0u64, p_cs_iid, pp_csec, 0u64))) == (S_OK))
+        let csec = guest_rd_u64(pp_csec) ?? 0u64
+        let _ = t_com(mut s, csec, 2u64, 0u64, 0u64, 0u64)
+
+        // ExecQuery Win32_ComputerSystem with MockDiagHost hostname "testbox.local" -> "TESTBOX"
+        let b_wql = t_bstr(mut heap, "WQL")
+        let b_qry = t_bstr(mut heap, "SELECT * FROM Win32_ComputerSystem")
+        let pp_en = t_alloc(mut heap, 8u64)
+        let st_eq = t_stack(mut heap, [0u64, pp_en])
+        assert((t_hr(t_com_h(mut s, svc, 20u64, b_wql, b_qry, 0u64, st_eq))) == (S_OK))
+        let en = guest_rd_u64(pp_en) ?? 0u64
+        let ap_obj = t_alloc(mut heap, 8u64)
+        let ret_n = t_alloc(mut heap, 4u64)
+        let st_nx = t_stack(mut heap, [ret_n])
+        assert((t_hr(t_com_s(mut s, en, 4u64, INFINITE.to_u64(), 1u64, ap_obj, st_nx))) == (S_OK))
+        assert((guest_rd_u32(ret_n)) == (.Some(1u32)))
+        let obj = guest_rd_u64(ap_obj) ?? 0u64
+        let w_name = t_wstr(mut heap, "Name")
+        let v_out = t_alloc(mut heap, 24u64)
+        let st_get = t_stack(mut heap, [0u64, 0u64])
+        assert((t_hr(t_com_s(mut s, obj, 4u64, w_name, 0u64, v_out, st_get))) == (S_OK))
+        assert((guest_rd_u16(v_out)) == (.Some(VT_BSTR)))
+        let name_bstr = guest_rd_u64(v_out + 8u64) ?? 0u64
+        assert((read_wide_z(name_bstr)) == ("TESTBOX"))
+        let _ = try_free_bstr(mut s, name_bstr)
+
+        // Reset + Skip + EOF + GetObjectText + Clone + CompareTo
+        assert((t_hr(t_com(mut s, en, 3u64, 0u64, 0u64, 0u64))) == (S_OK))
+        assert((t_hr(t_com(mut s, en, 7u64, INFINITE.to_u64(), 1u64, 0u64))) == (S_OK))
+        assert((t_hr(t_com_s(mut s, en, 4u64, INFINITE.to_u64(), 1u64, ap_obj, st_nx))) == (WBEM_S_FALSE))
+        let p_mof = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, obj, 13u64, 0u64, p_mof, 0u64))) == (S_OK))
+        let mof_b = guest_rd_u64(p_mof) ?? 0u64
+        assert(read_wide_z(mof_b).contains("Win32_ComputerSystem"))
+        let _ = try_free_bstr(mut s, mof_b)
+
+        // IWbemObjectAccess: Put DWORD, GetPropertyHandle, ReadDWORD/WriteDWORD
+        let p_oa_iid = t_guid(mut heap, IID_IWBEMOBJECTACCESS)
+        let pp_oa = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, obj, 0u64, p_oa_iid, pp_oa, 0u64))) == (S_OK))
+        let oa = guest_rd_u64(pp_oa) ?? 0u64
+        let w_cnt = t_wstr(mut heap, "NumberOfProcessors")
+        let ph = t_alloc(mut heap, 4u64)
+        assert((t_hr(t_com(mut s, oa, 27u64, w_cnt, 0u64, ph))) == (S_OK))
+        let prop_h = guest_rd_u32(ph) ?? 0u32
+        let dw_out = t_alloc(mut heap, 4u64)
+        assert((t_hr(t_com(mut s, oa, 30u64, prop_h.to_u64(), dw_out, 0u64))) == (S_OK))
+        assert((guest_rd_u32(dw_out)) == (.Some(1u32)))
+        assert((t_hr(t_com(mut s, oa, 31u64, prop_h.to_u64(), 7u64, 0u64))) == (S_OK))
+        assert((t_hr(t_com(mut s, oa, 30u64, prop_h.to_u64(), dw_out, 0u64))) == (S_OK))
+        assert((guest_rd_u32(dw_out)) == (.Some(7u32)))
+        let _ = t_com(mut s, oa, 2u64, 0u64, 0u64, 0u64)
+
+        // IWbemContext SetValue / GetValue / DeleteValue
+        let ctx = t_co_create(mut s, mut heap, DLL_WBEMPROX, CLSID_WBEMCONTEXT, IID_IWBEMCONTEXT)
+        let w_k = t_wstr(mut heap, "Key")
+        let v_in = t_alloc(mut heap, 24u64)
+        let _ = guest_wr_u16(v_in, VT_I4)
+        let _ = guest_wr_u32(v_in + 8u64, 99u32)
+        assert((t_hr(t_com(mut s, ctx, 8u64, w_k, 0u64, v_in))) == (S_OK))
+        assert((t_hr(t_com(mut s, ctx, 9u64, w_k, 0u64, v_out))) == (S_OK))
+        assert((guest_rd_u32(v_out + 8u64)) == (.Some(99u32)))
+        assert((t_hr(t_com(mut s, ctx, 10u64, w_k, 0u64, 0u64))) == (S_OK))
+        let _ = t_com(mut s, ctx, 2u64, 0u64, 0u64, 0u64)
+
+        // ROOT\WMI GetObject with WBEM_FLAG_USE_AMENDED_QUALIFIERS (0x20000)
+        let ns_wmi = t_bstr(mut heap, "ROOT\\WMI")
+        let pp_wmi = t_alloc(mut heap, 8u64)
+        let st_wmi = t_stack(mut heap, [0u64, 0u64, 0u64, 0u64, pp_wmi])
+        assert((t_hr(t_com_s(mut s, loc, 3u64, ns_wmi, 0u64, 0u64, st_wmi))) == (S_OK))
+        let wmi_svc = guest_rd_u64(pp_wmi) ?? 0u64
+        let b_cls = t_bstr(mut heap, "MSStorageDriver_FailurePredictStatus")
+        let pp_cls = t_alloc(mut heap, 8u64)
+        let st_go = t_stack(mut heap, [pp_cls, 0u64])
+        assert((t_hr(t_com_s(mut s, wmi_svc, 6u64, b_cls, 0x2_0000u64, 0u64, st_go))) == (S_OK))
+        let cls_obj = guest_rd_u64(pp_cls) ?? 0u64
+        assert(cls_obj != 0u64)
+        let pp_qs = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, cls_obj, 3u64, pp_qs, 0u64, 0u64))) == (S_OK))
+        let qs = guest_rd_u64(pp_qs) ?? 0u64
+        let w_prov = t_wstr(mut heap, "Provider")
+        assert((t_hr(t_com(mut s, qs, 3u64, w_prov, 0u64, v_out))) == (S_OK))
+        let pb = guest_rd_u64(v_out + 8u64) ?? 0u64
+        assert((read_wide_z(pb)) == ("WMIProv"))
+        let _ = try_free_bstr(mut s, pb)
+
+        // Release all objects and verify DllCanUnloadNow returns S_OK
+        let _ = t_com(mut s, qs, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, cls_obj, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, wmi_svc, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, obj, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, en, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, svc, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, loc, 2u64, 0u64, 0u64, 0u64)
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllCanUnloadNow", Win64Args.default()))) == (S_OK))
+
+        t_free_heap(mut heap)
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. wbemdisp.dll
+// ---------------------------------------------------------------------------
+
+test "wbemdisp: ISWbemLocator, ExecQuery, ObjectSet, PropertySet, NamedValueSet, WinMGMTS" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
+
+        assert((t_hr(t_call(mut s, DLL_WBEMDISP, "DllCanUnloadNow", Win64Args.default()))) == (S_OK))
+        assert((t_hr(t_call(mut s, DLL_WBEMDISP, "DllRegisterServer", Win64Args.default()))) == (S_OK))
+        assert((t_hr(t_call(mut s, DLL_WBEMDISP, "DllUnregisterServer", Win64Args.default()))) == (S_OK))
+
+        // ISWbemLocator -> ConnectServer("", "ROOT\CIMV2", ..., &sws) [10 args: this + 9]
+        let swl = t_co_create(mut s, mut heap, DLL_WBEMDISP, CLSID_SWBEMLOCATOR, IID_ISWBEMLOCATOR)
+        assert((t_hr(t_call(mut s, DLL_WBEMDISP, "DllCanUnloadNow", Win64Args.default()))) == (S_FALSE))
+        let b_empty = t_bstr(mut heap, "")
+        let b_ns = t_bstr(mut heap, "ROOT\\CIMV2")
+        let pp_sws = t_alloc(mut heap, 8u64)
+        let st_con = t_stack(mut heap, [0u64, 0u64, 0u64, 0u64, 0u64, pp_sws])
+        assert((t_hr(t_com_s(mut s, swl, 7u64, b_empty, b_ns, 0u64, st_con))) == (S_OK))
+        let sws = guest_rd_u64(pp_sws) ?? 0u64
+        assert(sws != 0u64)
+
+        // ExecQuery -> ISWbemObjectSet -> get_Count / ItemIndex / get__NewEnum
+        let b_q = t_bstr(mut heap, "SELECT * FROM Win32_OperatingSystem")
+        let pp_oset = t_alloc(mut heap, 8u64)
+        let st_eq = t_stack(mut heap, [0u64, pp_oset])
+        assert((t_hr(t_com_s(mut s, sws, 15u64, b_q, 0u64, 0u64, st_eq))) == (S_OK))
+        let oset = guest_rd_u64(pp_oset) ?? 0u64
+        let cnt = t_alloc(mut heap, 4u64)
+        assert((t_hr(t_com(mut s, oset, 9u64, cnt, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u32(cnt)) == (.Some(1u32)))
+
+        let pp_sobj = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, oset, 11u64, 0u64, pp_sobj, 0u64))) == (S_OK))
+        let sobj = guest_rd_u64(pp_sobj) ?? 0u64
+
+        // get_Properties_ -> get_Count & Item("Caption")
+        let pp_pset = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, sobj, 27u64, pp_pset, 0u64, 0u64))) == (S_OK))
+        let pset = guest_rd_u64(pp_pset) ?? 0u64
+        assert((t_hr(t_com(mut s, pset, 9u64, cnt, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u32(cnt) ?? 0u32) > 0u32)
+
+        let b_cap = t_bstr(mut heap, "Caption")
+        let pp_prop = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, pset, 8u64, b_cap, 0u64, pp_prop))) == (S_OK))
+        let prop = guest_rd_u64(pp_prop) ?? 0u64
+        let v_out = t_alloc(mut heap, 24u64)
+        assert((t_hr(t_com(mut s, prop, 7u64, v_out, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u16(v_out)) == (.Some(VT_BSTR)))
+        let cap_b = guest_rd_u64(v_out + 8u64) ?? 0u64
+        assert(read_wide_z(cap_b).contains("Windows"))
+        let _ = try_free_bstr(mut s, cap_b)
+
+        // get_Security_ roundtrip
+        let pp_sec = t_alloc(mut heap, 8u64)
+        assert((t_hr(t_com(mut s, sobj, 31u64, pp_sec, 0u64, 0u64))) == (S_OK))
+        let sec = guest_rd_u64(pp_sec) ?? 0u64
+        assert((t_hr(t_com(mut s, sec, 8u64, 3u64, 0u64, 0u64))) == (S_OK))
+        let imp = t_alloc(mut heap, 4u64)
+        assert((t_hr(t_com(mut s, sec, 7u64, imp, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u32(imp)) == (.Some(3u32)))
+
+        // ISWbemNamedValueSet Add / get_Count / Item / Remove / DeleteAll
+        let nvs = t_co_create(mut s, mut heap, DLL_WBEMDISP, CLSID_SWBEMNAMEDVALUESET, IID_ISWBEMNAMEDVALUESET)
+        let b_k = t_bstr(mut heap, "Alpha")
+        let v_in = t_alloc(mut heap, 24u64)
+        let _ = guest_wr_u16(v_in, VT_I4)
+        let _ = guest_wr_u32(v_in + 8u64, 123u32)
+        let pp_nv = t_alloc(mut heap, 8u64)
+        let st_add = t_stack(mut heap, [pp_nv])
+        assert((t_hr(t_com_s(mut s, nvs, 10u64, b_k, v_in, 0u64, st_add))) == (S_OK))
+        let nv = guest_rd_u64(pp_nv) ?? 0u64
+        assert((t_hr(t_com(mut s, nvs, 9u64, cnt, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u32(cnt)) == (.Some(1u32)))
+        assert((t_hr(t_com(mut s, nv, 7u64, v_out, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u32(v_out + 8u64)) == (.Some(123u32)))
+        let _ = t_com(mut s, nv, 2u64, 0u64, 0u64, 0u64)
+        assert((t_hr(t_com(mut s, nvs, 11u64, b_k, 0u64, 0u64))) == (S_OK))
+        assert((t_hr(t_com(mut s, nvs, 9u64, cnt, 0u64, 0u64))) == (S_OK))
+        assert((guest_rd_u32(cnt)) == (.Some(0u32)))
+
+        // WinMGMTS IParseDisplayName: bad prefix -> MK_E_SYNTAX; valid prefix w/o wmiutils -> CLASS_E_CLASSNOTAVAILABLE
+        let wm = t_co_create(mut s, mut heap, DLL_WBEMDISP, CLSID_WINMGMTS, IID_IPARSEDISPLAYNAME)
+        let eaten = t_alloc(mut heap, 4u64)
+        let pp_mk = t_alloc(mut heap, 8u64)
+        let st_pdn = t_stack(mut heap, [pp_mk])
+        let w_bad = t_wstr(mut heap, "http://nope")
+        assert((t_hr(t_com_s(mut s, wm, 3u64, 0u64, w_bad, eaten, st_pdn))) == (MK_E_SYNTAX))
+        let w_ok = t_wstr(mut heap, "winmgmts:\\\\.\\root\\cimv2")
+        assert((t_hr(t_com_s(mut s, wm, 3u64, 0u64, w_ok, eaten, st_pdn))) == (CLASS_E_CLASSNOTAVAILABLE))
+
+        // Release all objects -> DllCanUnloadNow returns S_OK for both wbemdisp & wbemprox
+        let _ = t_com(mut s, wm, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, nvs, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, sec, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, prop, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, pset, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, sobj, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, oset, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, sws, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, swl, 2u64, 0u64, 0u64, 0u64)
+        assert((t_hr(t_call(mut s, DLL_WBEMDISP, "DllCanUnloadNow", Win64Args.default()))) == (S_OK))
+        assert((t_hr(t_call(mut s, DLL_WBEMPROX, "DllCanUnloadNow", Win64Args.default()))) == (S_OK))
+
+        t_free_heap(mut heap)
+        s.destroy()
+    }
+}

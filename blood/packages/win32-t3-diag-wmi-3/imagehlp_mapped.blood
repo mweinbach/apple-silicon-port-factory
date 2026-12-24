@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imagehlp/mapped.rs.
+// Adapted from Wine 12.0-rc2 dlls/imagehlp/access.c (Copyright 1998 Patrik
+// Stridvall) and dlls/imagehlp/tests/image.c (Copyright 2008 Juan Lang,
+// 2010 Andrey Turkin).
+
+/// Disk-layout image metadata views (`MapAndLoad`, `UnMapAndLoad`, `ImageLoad`,
+/// `ImageUnload`, `GetImageUnusedHeaderBytes`, `GetImageConfigInformation`,
+/// `SetImageConfigInformation`) for `imagehlp.dll`.
+namespace win32_t3_diag_wmi_3
+
+priv const IH_CONFIG64_SIZE: u64 = 0x140u64
+priv const IH_LOADED_IMAGE_SIZE: u64 = 88u64
+
+priv struct IhHeader {
+    nt: u64
+    sections: u64
+    section_count: u32
+    characteristics: u32
+    unused_off: u32
+    unused_len: u32
+    config_ok: bool
+    config_err: u32
+    config_bytes: Vec<u8>
+    config_start: Option<u64>
+}
+
+priv struct IhView {
+    handle: u64
+    name_va: u64
+    path: str
+    base: u64
+    map_len: u64
+    size: u32
+    header: IhHeader
+    writable: bool
+    snapshot: Option<IhSnapshot>
+    owned_record: bool
+}
+
+priv struct ImageHlpState {
+    views: Map<u64, IhView>
+    order: Vec<u64>
+    head_va: u64
+}
+
+priv fn imagehlp_state_empty() -> ImageHlpState {
+    ImageHlpState { views: Map.new(), order: [], head_va: 0u64 }
+}
+
+priv fn ih_read_config(handle: u64, at: u64, size: u64, pe64: bool) -> Result<Vec<u8>, u32> needs {
+    DiagWmi3Host
+} {
+    if !pe64 { return .Err(ERROR_NOT_SUPPORTED) }
+    if size < 4u64 { return .Err(IH_BAD_IMAGE) }
+    let take = min_u64(size, IH_CONFIG64_SIZE)
+    let .Some(bytes) = ih_pread_exact(handle, at, take) else { return .Err(IH_BAD_IMAGE) }
+    let declared = std.bytes.load_u32_le(bytes.view_of(), 0u64).to_u64()
+    if declared < 4u64 || declared > size || (declared % 4u64) != 0u64 { return .Err(IH_BAD_IMAGE) }
+    if declared > IH_CONFIG64_SIZE { return .Err(ERROR_NOT_SUPPORTED) }
+    bytes.truncate(declared)
+    .Ok(move bytes)
+}
+
+priv fn ih_parse_header(handle: u64, len: u64) -> Result<IhHeader, u32> needs { DiagWmi3Host } {
+    let .Some(dos) = ih_pread_exact(handle, 0u64, 64u64) else { return .Err(IH_BAD_IMAGE) }
+    if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return .Err(IH_BAD_IMAGE) }
+    let nt = std.bytes.load_u32_le(dos.view_of(), 60u64).to_u64()
+    if nt < 64u64 || nt > 16u64 * 1024u64 * 1024u64 || nt + 24u64 > len { return .Err(IH_BAD_IMAGE) }
+    let .Some(coff) = ih_pread_exact(handle, nt, 24u64) else { return .Err(IH_BAD_IMAGE) }
+    let pe_sig: [u8; 4] = [0x50u8, 0x45u8, 0u8, 0u8]
+    if !bytes_eq_lit(coff.view_of(), 0u64, pe_sig) { return .Err(IH_BAD_IMAGE) }
+    let count = std.bytes.load_u16_le(coff.view_of(), 6u64).to_u64()
+    let optional = nt + 24u64
+    let optional_len = std.bytes.load_u16_le(coff.view_of(), 20u64).to_u64()
+    let sections = optional + optional_len
+    let table_end = sections + count * 40u64
+    if table_end > len || optional_len < 96u64 { return .Err(IH_BAD_IMAGE) }
+    let .Some(data) = ih_pread_exact(handle, 0u64, table_end) else { return .Err(IH_BAD_IMAGE) }
+    for i in 0u64..64u64 {
+        if data[i] != dos[i] { return .Err(IH_BAD_IMAGE) }
+    }
+    for i in 0u64..24u64 {
+        if data[nt + i] != coff[i] { return .Err(IH_BAD_IMAGE) }
+    }
+    let magic = std.bytes.load_u16_le(data.view_of(), optional)
+    let pe64 = if magic == 0x010Bu16 { false } else if magic == 0x020Bu16 { true } else { return .Err(IH_BAD_IMAGE) }
+    let directories = optional + (if pe64 { 112u64 } else { 96u64 })
+    if directories > table_end { return .Err(IH_BAD_IMAGE) }
+    let dir_count = std.bytes.load_u32_le(data.view_of(), directories - 4u64).to_u64()
+    let headers = std.bytes.load_u32_le(data.view_of(), optional + 60u64).to_u64()
+    let .Some(dd_bytes) = checked_mul64(dir_count, 8u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Some(dd_end) = checked_add64(directories, dd_bytes) else { return .Err(IH_BAD_IMAGE) }
+    if dd_end > sections || table_end > headers || headers > len { return .Err(IH_BAD_IMAGE) }
+    let used = table_end
+    let has_cfg = false
+    let cfg_rva: u64 = 0u64
+    let cfg_sz: u64 = 0u64
+    for i in 0u64..dir_count {
+        let entry = directories + i * 8u64
+        let rva = std.bytes.load_u32_le(data.view_of(), entry).to_u64()
+        let sz = std.bytes.load_u32_le(data.view_of(), entry + 4u64).to_u64()
+        if rva == 0u64 || sz == 0u64 { continue }
+        if rva < headers {
+            if rva + sz > headers { return .Err(IH_BAD_IMAGE) }
+            used = max_u64(used, rva + sz)
+        }
+        if i == IH_DIR_CONFIG {
+            has_cfg = true
+            cfg_rva = rva
+            cfg_sz = sz
+        }
+    }
+    let cfg_off: Option<(u64, u64)> = if has_cfg && cfg_rva < headers {
+        .Some((cfg_rva, cfg_sz))
+    } else {
+        .None
+    }
+    for i in 0u64..count {
+        let sec = sections + i * 40u64
+        let rva = std.bytes.load_u32_le(data.view_of(), sec + 12u64).to_u64()
+        let sz = std.bytes.load_u32_le(data.view_of(), sec + 16u64).to_u64()
+        let raw = std.bytes.load_u32_le(data.view_of(), sec + 20u64).to_u64()
+        if sz == 0u64 { continue }
+        if raw < headers || raw + sz > len { return .Err(IH_BAD_IMAGE) }
+        if has_cfg && cfg_off.is_none() && cfg_rva >= rva && (cfg_rva - rva) + cfg_sz <= sz {
+            cfg_off = .Some((raw + cfg_rva - rva, cfg_sz))
+        }
+    }
+    let (config_ok, config_err, config_bytes, config_start): (bool, u32, Vec<u8>, Option<u64>) = match cfg_off {
+        .Some((off, sz)) => match ih_read_config(handle, off, sz, pe64) {
+            .Ok(b) => (true, 0u32, move b, .Some(off))
+            .Err(e) => (false, e, [], .Some(off))
+        }
+        .None => if has_cfg {
+            (false, IH_BAD_IMAGE, [], .None)
+        } else {
+            (false, ERROR_NOT_FOUND, [], .None)
+        }
+    }
+    let chars = std.bytes.load_u16_le(coff.view_of(), 22u64).to_u32()
+    .Ok(IhHeader {
+        nt
+        sections
+        section_count: count.to_u32()
+        characteristics: chars
+        unused_off: used.to_u32()
+        unused_len: (headers - used).to_u32()
+        config_ok
+        config_err
+        config_bytes
+        config_start
+    })
+}
+
+priv fn ih_find_image_str(name: str, paths: str, dll: bool) -> Result<str, u32> needs { DiagWmi3Host } {
+    if name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    if ih_absolute_local(name) is .Err(e) { return .Err(e) }
+    let dirs = paths.split(";")
+    for d in dirs {
+        if d.is_empty() { continue }
+        if ih_absolute_local(d) is .Err(e) { return .Err(e) }
+    }
+    let ext = if dll { ".DLL" } else { ".EXE" }
+    let full = match DiagWmi3Host.search_path_a(paths, name, ext) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    if full.len() >= 260u64 { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+    if DiagWmi3Host.file_check_local(full) is .Err(e) { return .Err(e) }
+    .Ok(move full)
+}
+
+priv fn ih_find_image(name_va: u64, paths_va: u64, dll: bool) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let name = match ih_read_u8_unit(name_va, 260u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let paths = match ih_read_u8_unit(paths_va, 32768u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    ih_find_image_str(name, paths, dll)
+}
+
+priv fn ih_view_open(mut state: DiagWmi3State, path: str, writable: bool) -> Result<IhView, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if writable {
+        if DiagWmi3Host.file_check_local(path) is .Err(e) { return .Err(e) }
+    }
+    let handle = match DiagWmi3Host.file_open_local(path, writable) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let .Some(info) = DiagWmi3Host.file_info(handle) else {
+        DiagWmi3Host.close_handle(handle)
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if writable && !info.is_detached {
+        DiagWmi3Host.close_handle(handle)
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if info.size > 0xFFFF_FFFFu64 {
+        DiagWmi3Host.close_handle(handle)
+        return .Err(ERROR_BAD_LENGTH)
+    }
+    let size = info.size.to_u32()
+    let header = match ih_parse_header(handle, info.size) {
+        .Ok(h) => move h
+        .Err(e) => {
+            DiagWmi3Host.close_handle(handle)
+            return .Err(e)
+        }
+    }
+    let snapshot: Option<IhSnapshot> = if writable {
+        let snap = match ih_snapshot_read(handle, true) {
+            .Ok(s) => move s
+            .Err(e) => {
+                DiagWmi3Host.close_handle(handle)
+                return .Err(e)
+            }
+        }
+        let lay = match ih_layout_parse(snap.bytes.view_of()) {
+            .Ok(l) => move l
+            .Err(e) => {
+                DiagWmi3Host.close_handle(handle)
+                return .Err(e)
+            }
+        }
+        if ih_layout_require_unsigned(lay, snap.bytes.view_of()) is .Err(e) {
+            DiagWmi3Host.close_handle(handle)
+            return .Err(e)
+        }
+        if snap.bytes.len() != info.size || lay.nt != header.nt || lay.table_start != header.sections {
+            DiagWmi3Host.close_handle(handle)
+            return .Err(ERROR_SHARING_VIOLATION)
+        }
+        .Some(move snap)
+    } else {
+        .None
+    }
+    let map_len = align_up_4096(info.size)
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false)) else {
+        DiagWmi3Host.close_handle(handle)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let copy_ok = match snapshot {
+        .Some(s) => guest_write_bytes(base, s.bytes.view_of())
+        .None => match ih_pread_exact(handle, 0u64, info.size) {
+            .Some(b) => guest_write_bytes(base, b.view_of())
+            .None => false
+        }
+    }
+    if !copy_ok {
+        if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
+        DiagWmi3Host.close_handle(handle)
+        return .Err(ERROR_READ_FAULT)
+    }
+    if !writable {
+        if (try port_guest_mem.vm_protect(base, map_len, port_guest_mem.PROT_READ)) is .Err(_) {
+            if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
+            DiagWmi3Host.close_handle(handle)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    }
+    let name_va = alloc_guest_cstr(mut state, path)
+    if name_va == 0u64 {
+        if (try port_guest_mem.vm_free(base, map_len)) is .Err(_) {}
+        DiagWmi3Host.close_handle(handle)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    DiagWmi3Host.on_map_view(base, info.size, writable)
+    .Ok(IhView {
+        handle, name_va, path: path.clone(), base, map_len, size, header, writable, snapshot, owned_record: false,
+    })
+}
+
+priv fn ih_view_drop(mut state: DiagWmi3State, v: IhView) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    DiagWmi3Host.on_unmap_view(v.base, v.size.to_u64())
+    if (try port_guest_mem.vm_free(v.base, v.map_len)) is .Err(_) {}
+    priv_free(mut state, v.name_va)
+    if v.handle != 0u64 && DiagWmi3Host.file_is_valid_handle(v.handle) {
+        DiagWmi3Host.close_handle(v.handle)
+    }
+}
+
+priv fn ih_view_flush(v: IhView) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let .Some(snap) = v.snapshot else { return .Ok(()) }
+    let .Some(cur) = safe_read_checked(v.base, snap.bytes.len()) else { return .Err(ERROR_NOACCESS) }
+    let lay = match ih_layout_parse(cur.view_of()) {
+        .Ok(l) => move l
+        .Err(e) => return .Err(e)
+    }
+    if lay.nt != v.header.nt { return .Err(IH_BAD_IMAGE) }
+    if ih_layout_require_unsigned(lay, cur.view_of()) is .Err(e) { return .Err(e) }
+    if ih_update_checksum(mut cur, lay.nt) is .Err(e) { return .Err(e) }
+    ih_snapshot_commit(snap, cur.view_of())
+}
+
+priv fn ih_write_loaded_image(addr: u64, v: IhView) needs { port_guest_mem.GuestMemSys } {
+    let links = addr + 64u64
+    let sections = v.base + v.header.sections
+    let _ = guest_wr_u64(addr, v.name_va)
+    let _ = guest_wr_u64(addr + 8u64, v.handle)
+    let _ = guest_wr_u64(addr + 16u64, v.base)
+    let _ = guest_wr_u64(addr + 24u64, v.base + v.header.nt)
+    let _ = guest_wr_u64(addr + 32u64, sections)
+    let _ = guest_wr_u32(addr + 40u64, v.header.section_count)
+    let _ = guest_wr_u32(addr + 44u64, 0u32)
+    let _ = guest_wr_u64(addr + 48u64, sections)
+    let _ = guest_wr_u32(addr + 56u64, v.header.characteristics)
+    let _ = guest_wr_u8(addr + 60u64, if (v.header.characteristics & 0x1000u32) != 0u32 { 1u8 } else { 0u8 })
+    let _ = guest_wr_u8(addr + 61u64, 0u8)
+    let _ = guest_wr_u8(addr + 62u64, if v.writable { 0u8 } else { 1u8 })
+    let _ = guest_wr_u8(addr + 63u64, 1u8)
+    let _ = guest_wr_u64(addr + 64u64, links)
+    let _ = guest_wr_u64(addr + 72u64, links)
+    let _ = guest_wr_u32(addr + 80u64, v.size)
+    let _ = guest_wr_u32(addr + 84u64, 0u32)
+}
+
+priv fn ih_find_owned_by_path(state: DiagWmi3State, path: str) -> Option<u64> {
+    for i in 0u64..state.imagehlp.order.len() {
+        let key = state.imagehlp.order[i]
+        if state.imagehlp.views.get_view(key) is .Some(v) {
+            if eq_ci(v.path, path) { return .Some(key) }
+        }
+    }
+    .None
+}
+
+priv fn ih_relink_owned(mut state: DiagWmi3State) needs { port_guest_mem.GuestMemSys } {
+    if state.imagehlp.head_va == 0u64 {
+        state.imagehlp.head_va = priv_alloc_zero(mut state, 16u64)
+        if state.imagehlp.head_va == 0u64 { return }
+    }
+    let sentinel = state.imagehlp.head_va
+    let n = state.imagehlp.order.len()
+    let first = if n > 0u64 { state.imagehlp.order[0u64] + 64u64 } else { sentinel }
+    let last = if n > 0u64 { state.imagehlp.order[n - 1u64] + 64u64 } else { sentinel }
+    let _ = guest_wr_u64(sentinel, first)
+    let _ = guest_wr_u64(sentinel + 8u64, last)
+    for i in 0u64..n {
+        let key = state.imagehlp.order[i]
+        let flink = if i + 1u64 < n { state.imagehlp.order[i + 1u64] + 64u64 } else { sentinel }
+        let blink = if i > 0u64 { state.imagehlp.order[i - 1u64] + 64u64 } else { sentinel }
+        let _ = guest_wr_u64(key + 64u64, flink)
+        let _ = guest_wr_u64(key + 72u64, blink)
+    }
+}
+
+priv fn ih_load_impl(
+    mut state: DiagWmi3State,
+    name_va: u64,
+    paths_va: u64,
+    dll: bool,
+    caller_va: u64,
+    writable: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let path = match ih_find_image(name_va, paths_va, dll) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    if caller_va == 0u64 {
+        if ih_find_owned_by_path(state, path) is .Some(addr) { return .Ok(addr) }
+    }
+    let view = match ih_view_open(mut state, path, writable) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let addr = if caller_va != 0u64 {
+        if state.imagehlp.views.contains(caller_va) {
+            ih_view_drop(mut state, view)
+            return .Err(ERROR_ALREADY_EXISTS)
+        }
+        if !DiagWmi3Host.is_accessible(caller_va, IH_LOADED_IMAGE_SIZE, true) {
+            ih_view_drop(mut state, view)
+            return .Err(ERROR_NOACCESS)
+        }
+        caller_va
+    } else {
+        let rec = priv_alloc_zero(mut state, IH_LOADED_IMAGE_SIZE)
+        if rec == 0u64 {
+            ih_view_drop(mut state, view)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        view.owned_record = true
+        rec
+    }
+    ih_write_loaded_image(addr, view)
+    state.imagehlp.views.insert(addr, move view)
+    if caller_va == 0u64 {
+        let _ = (try state.imagehlp.order.insert(0u64, addr))
+        ih_relink_owned(mut state)
+    }
+    .Ok(addr)
+}
+
+priv fn ih_unload_impl(mut state: DiagWmi3State, image_va: u64, owned: bool) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let (matches_owned, handle) = match state.imagehlp.views.get_view(image_va) {
+        .Some(v) => (v.owned_record == owned, v.handle)
+        .None => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if !matches_owned { return .Err(ERROR_INVALID_PARAMETER) }
+    if DiagWmi3Host.file_info(handle) is .Some(info) {
+        if info.is_protected_from_close { return .Err(ERROR_INVALID_HANDLE) }
+    }
+    let .Some(removed) = state.imagehlp.views.remove(image_va) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if owned {
+        let next_order: Vec<u64> = []
+        for i in 0u64..state.imagehlp.order.len() {
+            if state.imagehlp.order[i] != image_va { next_order.push(state.imagehlp.order[i]) }
+        }
+        state.imagehlp.order = move next_order
+        ih_relink_owned(mut state)
+        priv_free(mut state, image_va)
+    }
+    let res = ih_view_flush(removed)
+    ih_view_drop(mut state, removed)
+    res
+}
+
+priv fn ih_map_and_load(
+    mut state: DiagWmi3State,
+    name_va: u64,
+    paths_va: u64,
+    image_va: u64,
+    dot_dll: i32,
+    read_only: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if image_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match ih_load_impl(mut state, name_va, paths_va, dot_dll != 0i32, image_va, read_only == 0i32) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_last_error(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn ih_unmap_and_load(mut state: DiagWmi3State, image_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    ih_finish(ih_unload_impl(mut state, image_va, false))
+}
+
+priv fn ih_image_load(mut state: DiagWmi3State, name_va: u64, paths_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    match ih_load_impl(mut state, name_va, paths_va, true, 0u64, false) {
+        .Ok(addr) => addr
+        .Err(e) => {
+            set_last_error(e)
+            0u64
+        }
+    }
+}
+
+priv fn ih_image_unload(mut state: DiagWmi3State, image_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    ih_finish(ih_unload_impl(mut state, image_va, true))
+}
+
+priv fn ih_get_image_unused_header_bytes(state: DiagWmi3State, image_va: u64, count_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if count_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(v) = state.imagehlp.views.get_view(image_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if !DiagWmi3Host.is_accessible(count_va, 4u64, true) {
+        set_last_error(ERROR_NOACCESS)
+        return 0u32
+    }
+    let _ = guest_wr_u32(count_va, v.header.unused_len)
+    v.header.unused_off
+}
+
+priv fn ih_get_image_config_information(state: DiagWmi3State, image_va: u64, output_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if output_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(v) = state.imagehlp.views.get_view(image_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !v.header.config_ok {
+        set_last_error(v.header.config_err)
+        return WIN32_FALSE
+    }
+    let n = v.header.config_bytes.len()
+    if !DiagWmi3Host.is_accessible(output_va, n, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if v.writable {
+        if v.header.config_start is .Some(at) {
+            let .Some(cur) = safe_read_checked(v.base + at, n) else {
+                set_last_error(IH_BAD_IMAGE)
+                return WIN32_FALSE
+            }
+            if cur.len() < 4u64 || std.bytes.load_u32_le(cur.view_of(), 0u64).to_u64() != n {
+                set_last_error(IH_BAD_IMAGE)
+                return WIN32_FALSE
+            }
+            let _ = guest_write_bytes(output_va, cur.view_of())
+            return WIN32_TRUE
+        }
+    }
+    let _ = guest_write_bytes(output_va, v.header.config_bytes.view_of())
+    WIN32_TRUE
+}
+
+priv fn ih_set_image_config_information(state: DiagWmi3State, image_va: u64, input_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let .Some(v) = state.imagehlp.views.get_view(image_va) else {
+        return ih_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    if ih_buffer(input_va, 4u64, false) is .Err(e) { return ih_finish(.Err(e)) }
+    if !v.writable { return ih_finish(.Err(ERROR_ACCESS_DENIED)) }
+    let .Some(at) = v.header.config_start else { return ih_finish(.Err(ERROR_NOT_FOUND)) }
+    if !v.header.config_ok { return ih_finish(.Err(v.header.config_err)) }
+    let existing_len = v.header.config_bytes.len()
+    let sz = (guest_rd_u32(input_va) ?? 0u32).to_u64()
+    if sz != existing_len { return ih_finish(.Err(ERROR_BAD_LENGTH)) }
+    if ih_buffer(input_va, sz, false) is .Err(e) { return ih_finish(.Err(e)) }
+    let dst = v.base + at
+    if ih_buffer(dst, sz, true) is .Err(e) { return ih_finish(.Err(e)) }
+    let _ = guest_move(dst, input_va, sz)
+    WIN32_TRUE
+}
+
+priv fn imagehlp_destroy_views(mut state: DiagWmi3State) needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let keys: Vec<u64> = []
+    for k in state.imagehlp.views.keys_view() { keys.push(k) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.imagehlp.views.remove(k) is .Some(v) {
+            DiagWmi3Host.on_unmap_view(v.base, v.size.to_u64())
+            if (try port_guest_mem.vm_free(v.base, v.map_len)) is .Err(_) {}
+            if v.handle != 0u64 && DiagWmi3Host.file_is_valid_handle(v.handle) {
+                DiagWmi3Host.close_handle(v.handle)
+            }
+        }
+    }
+    state.imagehlp.order.clear()
+    state.imagehlp.head_va = 0u64
+}

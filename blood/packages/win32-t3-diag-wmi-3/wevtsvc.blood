@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wevtsvc.rs.
+// Ported from Wine 11.23 dlls/wevtsvc/ (LGPL-2.1-or-later).
+// Copyright 2020 Dmitry Timoshkov.
+
+/// `wevtsvc.dll`: Windows Event Log Service (`EventLog` svchost service DLL).
+/// Implements `ServiceMain` and `SvchostPushServiceGlobals` plus the internal
+/// `eventlog_handler` callback token (`VT_WEVTSVC_HANDLER`) via `DiagWmi3Host`.
+namespace win32_t3_diag_wmi_3
+
+priv const SERVICE_STOPPED: u32 = 0x0000_0001u32
+priv const SERVICE_STOP_PENDING: u32 = 0x0000_0003u32
+priv const SERVICE_RUNNING: u32 = 0x0000_0004u32
+
+priv const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001u32
+priv const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004u32
+
+priv const SERVICE_CONTROL_STOP: u32 = 0x0000_0001u32
+priv const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct WevtSvcState {
+    svc_handle: u64 = 0u64
+    done_event: u64 = 0u64
+    svchost_globals: u64 = 0u64
+}
+
+priv fn wevtsvc_state_empty() -> WevtSvcState {
+    WevtSvcState { svc_handle: 0u64, done_event: 0u64, svchost_globals: 0u64 }
+}
+
+priv fn wevtsvc_update_status(svc_handle: u64, st: u32) needs { DiagWmi3Host } {
+    if svc_handle == 0u64 { return }
+    let accepted = if st == SERVICE_STOPPED {
+        0u32
+    } else {
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+    }
+    DiagWmi3Host.set_service_status(svc_handle, st, accepted)
+}
+
+priv fn wevtsvc_eventlog_handler(state: DiagWmi3State, control: u32) needs { DiagWmi3Host } {
+    let svc_handle = state.wevtsvc.svc_handle
+    let done_event = state.wevtsvc.done_event
+    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
+        wevtsvc_update_status(svc_handle, SERVICE_STOP_PENDING)
+        if done_event != 0u64 {
+            DiagWmi3Host.set_event(done_event)
+        }
+    } else {
+        wevtsvc_update_status(svc_handle, SERVICE_RUNNING)
+    }
+}
+
+priv fn wevtsvc_service_main(mut state: DiagWmi3State) needs { DiagWmi3Host } {
+    let done_event = DiagWmi3Host.create_manual_reset_event(false)
+    if done_event == 0u64 { return }
+    let handler_va = com_vtable_token(VT_WEVTSVC_HANDLER)
+    let svc_handle = DiagWmi3Host.register_service_ctrl_handler("EventLog", handler_va)
+    if svc_handle == 0u64 {
+        DiagWmi3Host.close_handle(done_event)
+        return
+    }
+    state.wevtsvc.svc_handle = svc_handle
+    state.wevtsvc.done_event = done_event
+    wevtsvc_update_status(svc_handle, SERVICE_RUNNING)
+    let _ = DiagWmi3Host.wait_for_single_object(done_event, INFINITE)
+    if state.wevtsvc.done_event == done_event {
+        state.wevtsvc.done_event = 0u64
+    }
+    if state.wevtsvc.svc_handle == svc_handle {
+        state.wevtsvc.svc_handle = 0u64
+    }
+    DiagWmi3Host.close_handle(done_event)
+    wevtsvc_update_status(svc_handle, SERVICE_STOPPED)
+}
+
+priv fn wevtsvc_push_service_globals(mut state: DiagWmi3State, globals_va: u64) {
+    state.wevtsvc.svchost_globals = globals_va
+}

@@ -1,0 +1,957 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/imagehlp/{bind,bound_imports}.rs.
+// Adapted from Wine 12.0-rc2 dlls/imagehlp/modify.c (Copyright 1998 Patrik
+// Stridvall) and dlls/imagehlp/tests/image.c (Copyright 2008 Juan Lang,
+// 2010 Andrey Turkin).
+
+/// PE/COFF import binding (`BindImage`, `BindImageEx`) and bound-import
+/// directory encoding/reclamation for `imagehlp.dll`.
+namespace win32_t3_diag_wmi_3
+
+priv const BIND_NO_BOUND_IMPORTS: u32 = 1u32
+priv const BIND_NO_UPDATE: u32 = 2u32
+priv const BIND_ALL_IMAGES: u32 = 4u32
+priv const BIND_CACHE_IMPORT_DLLS: u32 = 8u32
+priv const BIND_REPORT_64BIT_VA: u32 = 16u32
+
+priv const BIND_MODULE_FAILED: u32 = 3u32
+priv const BIND_PROCEDURE_FAILED: u32 = 4u32
+priv const BIND_IMPORT_MODULE: u32 = 5u32
+priv const BIND_IMPORT_PROCEDURE: u32 = 6u32
+priv const BIND_FORWARDER: u32 = 7u32
+priv const BIND_FORWARDER_FAILED: u32 = 8u32
+priv const BIND_IMAGE_COMPLETE: u32 = 11u32
+priv const BIND_MISMATCHED_SYMBOLS: u32 = 12u32
+priv const BIND_SYMBOLS_NOT_UPDATED: u32 = 13u32
+
+priv const BIND_MAX_FORWARD_DEPTH: u64 = 32u64
+priv const BIND_MAX_MODULES: u64 = 256u64
+priv const BIND_MAX_IMPORTS: u64 = 1_000_000u64
+
+priv struct IhBinding {
+    name: str
+    stamp: u32
+    forwarders: Vec<(str, u32)>
+}
+
+priv enum IhProcName {
+    Name(str)
+    Ordinal(u16)
+}
+
+priv enum IhExport {
+    Address(u64)
+    Forward(str)
+}
+
+priv struct IhPeer {
+    is_file: bool
+    name: str
+    builtin_base: u64
+    snapshot: Option<IhSnapshot>
+    layout: Option<IhLayout>
+}
+
+priv struct IhForwardHop {
+    module: str
+    symbol: str
+    peer_idx: u64
+}
+
+priv struct IhBindWalk {
+    flags: u32
+    callback: u64
+    search: str
+    cache: Map<str, u64>
+    images: Vec<IhPeer>
+    remaining: u64
+    thunks: u64
+}
+
+// ---------------------------------------------------------------------------
+// Bound-import directory (matching imagehlp/bound_imports.rs)
+// ---------------------------------------------------------------------------
+
+priv fn bi_encode(records: [IhBinding]) -> Result<Vec<u8>, u32> {
+    let used: u64 = 8u64
+    let names: u64 = 0u64
+    for i in 0u64..records.len() {
+        let item = records[i]
+        used += 8u64 + item.forwarders.len() * 8u64
+        names += item.name.len() + 1u64
+        for j in 0u64..item.forwarders.len() {
+            names += item.forwarders[j].0.len() + 1u64
+        }
+        if used + names > 65535u64 { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    let bytes: Vec<u8> = []
+    vec_resize_zero(mut bytes, align_up_4(used + names))
+    let cursor: u64 = 0u64
+    for i in 0u64..records.len() {
+        let item = records[i]
+        let _ = ih_set_dword(mut bytes, cursor, item.stamp)
+        let _ = ih_set_dword(mut bytes, cursor + 4u64, used.to_u32() | (item.forwarders.len().to_u32() << 16u32))
+        let nb = vec_str_bytes(item.name)
+        vec_copy_from_slice(mut bytes, used, nb.view_of())
+        cursor += 8u64
+        used += item.name.len() + 1u64
+        for j in 0u64..item.forwarders.len() {
+            let fw = item.forwarders[j]
+            let _ = ih_set_dword(mut bytes, cursor, fw.1)
+            let _ = ih_set_dword(mut bytes, cursor + 4u64, used.to_u32())
+            let fb = vec_str_bytes(fw.0)
+            vec_copy_from_slice(mut bytes, used, fb.view_of())
+            cursor += 8u64
+            used += fw.0.len() + 1u64
+        }
+    }
+    .Ok(move bytes)
+}
+
+priv fn bi_check_header_span(l: IhLayout, bytes: [u8], start: u64, end: u64) -> Result<(), u32> {
+    for i in 0u64..l.dir_count {
+        if i == IH_DIR_BOUND_IMPORT { continue }
+        let .Ok((rva, len)) = ih_layout_dir(l, bytes, i) else { return .Err(IH_BAD_IMAGE) }
+        if rva.to_u64() < end && rva.to_u64() + len.to_u64() > start {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    .Ok(())
+}
+
+priv fn bi_install(l: IhLayout, mut bytes: Vec<u8>, records: [IhBinding]) -> Result<Vec<u8>, u32> {
+    let .Ok(entry) = ih_layout_field(l, IH_DIR_BOUND_IMPORT) else { return .Err(IH_BAD_IMAGE) }
+    let data = match bi_encode(records) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let start = l.table_end
+    let end = start + data.len()
+    if end > l.headers { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    for k in start..end {
+        if bytes[k] != 0u8 { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    }
+    if bi_check_header_span(l, bytes.view_of(), start, end) is .Err(e) { return .Err(e) }
+    vec_copy_from_slice(mut bytes, start, data.view_of())
+    let _ = ih_set_dword(mut bytes, entry, start.to_u32())
+    let _ = ih_set_dword(mut bytes, entry + 4u64, data.len().to_u32())
+    .Ok(move data)
+}
+
+priv fn bi_read_rec(data: [u8], base: u64, len: u64, at: u64) -> Result<(str, u32, u64), u32> {
+    if at + 8u64 > len { return .Err(IH_BAD_IMAGE) }
+    let .Ok(stamp) = ih_dword(data, base + at) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(field) = ih_dword(data, base + at + 4u64) else { return .Err(IH_BAD_IMAGE) }
+    let off = (field & 0xFFFFu32).to_u64()
+    let count = (field >> 16u32).to_u64()
+    if stamp == 0u32 || stamp == 0xFFFF_FFFFu32 || off == 0u64 || off >= len { return .Err(IH_BAD_IMAGE) }
+    let cap = min_u64(260u64, len - off)
+    let nlen: Option<u64> = .None
+    for k in 0u64..cap {
+        if data[base + off + k] == 0u8 { nlen = .Some(k); break }
+    }
+    let .Some(nl) = nlen else { return .Err(IH_BAD_IMAGE) }
+    if nl == 0u64 { return .Err(IH_BAD_IMAGE) }
+    let nb: Vec<u8> = []
+    vec_extend_range(mut nb, data, base + off, base + off + nl)
+    let s = std.text.from_utf8_slice(nb.view_of()) catch {
+        std.Malformed { .. } => return .Err(IH_BAD_IMAGE)
+    }
+    .Ok((move s, stamp, count))
+}
+
+priv fn str_has_path_sep(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x3Au8 || b == 0x3Bu8 { return true }
+    }
+    false
+}
+
+priv fn bi_clear_prior(l: IhLayout, mut bytes: Vec<u8>, expected: [str]) -> Result<(), u32> {
+    let .Ok((rva, len32)) = ih_layout_dir(l, bytes.view_of(), IH_DIR_BOUND_IMPORT) else { return .Err(IH_BAD_IMAGE) }
+    let start = rva.to_u64()
+    let len = len32.to_u64()
+    let end = start + len
+    if start != l.table_end || len > 65535u64 || end > l.headers { return .Err(ERROR_NOT_SUPPORTED) }
+    if bi_check_header_span(l, bytes.view_of(), start, end) is .Err(e) { return .Err(e) }
+    let at: u64 = 0u64
+    let old: Vec<IhBinding> = Vec.with_capacity(expected.len())
+    for i in 0u64..expected.len() {
+        let (name, stamp, count) = match bi_read_rec(bytes.view_of(), start, len, at) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        at += 8u64
+        if name != expected[i] || count > BIND_MAX_MODULES { return .Err(IH_BAD_IMAGE) }
+        let fwds: Vec<(str, u32)> = []
+        for _ in 0u64..count {
+            let (fnm, fst, resv) = match bi_read_rec(bytes.view_of(), start, len, at) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            at += 8u64
+            if resv != 0u64 || str_has_path_sep(fnm) { return .Err(IH_BAD_IMAGE) }
+            fwds.push((move fnm, fst))
+        }
+        old.push(IhBinding { name: move name, stamp, forwarders: move fwds })
+    }
+    let re = match bi_encode(old.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if re.len() != len { return .Err(IH_BAD_IMAGE) }
+    for k in 0u64..len {
+        if bytes[start + k] != re[k] { return .Err(IH_BAD_IMAGE) }
+    }
+    vec_fill_range(mut bytes, start, end, 0u8)
+    let .Ok(entry) = ih_layout_field(l, IH_DIR_BOUND_IMPORT) else { return .Err(IH_BAD_IMAGE) }
+    let _ = ih_set_dword(mut bytes, entry, 0u32)
+    let _ = ih_set_dword(mut bytes, entry + 4u64, 0u32)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// BindImageEx helpers & walker (matching imagehlp/bind.rs)
+// ---------------------------------------------------------------------------
+
+priv fn bind_notify(
+    mut state: DiagWmi3State,
+    cb: u64,
+    reason: u32,
+    image: str,
+    module: str,
+    address: u64,
+    proc_opt: Option<str>,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    if cb == 0u64 { return .Ok(()) }
+    if !ih_callback_ok(cb) { return .Err(ERROR_INVALID_PARAMETER) }
+    let img_va = alloc_guest_cstr(mut state, image)
+    let mod_va = alloc_guest_cstr(mut state, module)
+    let proc_va = match proc_opt {
+        .Some(p) => alloc_guest_cstr(mut state, p)
+        .None => 0u64
+    }
+    let args: [u64; 5] = [reason.to_u64(), img_va, mod_va, address, proc_va]
+    let status = low_u32(DiagWmi3Host.call_guest(cb, args) ?? 0u64)
+    priv_free(mut state, proc_va)
+    priv_free(mut state, mod_va)
+    priv_free(mut state, img_va)
+    if status == 0u32 {
+        let le = get_last_error()
+        return .Err(if le == 0u32 { ERROR_CANCELLED } else { le })
+    }
+    .Ok(())
+}
+
+priv fn bind_string(l: IhLayout, bytes: [u8], rva: u32, limit: u64) -> Result<str, u32> {
+    let .Ok(r) = ih_layout_tail(l, rva) else { return .Err(IH_BAD_IMAGE) }
+    if r.start < l.headers { return .Err(IH_BAD_IMAGE) }
+    let cap = min_u64(limit, r.end - r.start)
+    let nlen: Option<u64> = .None
+    for k in 0u64..cap {
+        if bytes[r.start + k] == 0u8 { nlen = .Some(k); break }
+    }
+    let .Some(nl) = nlen else { return .Err(IH_BAD_IMAGE) }
+    if nl == 0u64 { return .Err(IH_BAD_IMAGE) }
+    let nb: Vec<u8> = []
+    vec_extend_range(mut nb, bytes, r.start, r.start + nl)
+    let s = std.text.from_utf8_slice(nb.view_of()) catch {
+        std.Malformed { .. } => return .Err(ERROR_NO_UNICODE_TRANSLATION)
+    }
+    .Ok(move s)
+}
+
+priv fn bind_symbol(l: IhLayout, bytes: [u8], raw: u64) -> Result<IhProcName, u32> {
+    let flag = if l.pe64 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }
+    if (raw & flag) != 0u64 {
+        let mask = flag | 0xFFFFu64
+        if (raw & (0xFFFF_FFFF_FFFF_FFFFu64 ^ mask)) != 0u64 { return .Err(IH_BAD_IMAGE) }
+        return .Ok(.Ordinal((raw & 0xFFFFu64).to_u16()))
+    }
+    if raw > 0xFFFF_FFFFu64 { return .Err(IH_BAD_IMAGE) }
+    let rva = raw.to_u32()
+    if ih_layout_offset(l, rva, 3u64) is .Err(e) { return .Err(e) }
+    let .Some(nrva) = checked_add32(rva, 2u32) else { return .Err(IH_BAD_IMAGE) }
+    match bind_string(l, bytes, nrva, 4096u64) {
+        .Ok(s) => .Ok(.Name(move s))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn bind_target(text: str) -> Result<(str, IhProcName), u32> {
+    let .Some(dot) = str_find_byte(text, 0x2Eu8) else { return .Err(IH_BAD_IMAGE) }
+    let module = text[0u64..dot].clone()
+    let sym = text[dot + 1u64..text.len()].clone()
+    if module.is_empty() || module.len() + 4u64 >= 260u64 || sym.is_empty() { return .Err(IH_BAD_IMAGE) }
+    for i in 0u64..module.len() {
+        let b = module.byte(i)
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x3Au8 || b == 0x3Bu8 || b == 0x2Au8 || b == 0x3Fu8 {
+            return .Err(IH_BAD_IMAGE)
+        }
+    }
+    let key: IhProcName = if sym.starts_with("#") {
+        let num_s = sym[1u64..sym.len()].clone()
+        if num_s.is_empty() { return .Err(IH_BAD_IMAGE) }
+        for i in 0u64..num_s.len() {
+            if !std.text.is_ascii_digit(num_s.byte(i)) { return .Err(IH_BAD_IMAGE) }
+        }
+        let parsed_ord: Option<u16> = try std.num.parse_u16(num_s)
+        let .Some(ord) = parsed_ord else { return .Err(IH_BAD_IMAGE) }
+        .Ordinal(ord)
+    } else {
+        .Name(move sym)
+    }
+    let dll = module.clone()
+    dll.push(".dll")
+    .Ok((move dll, move key))
+}
+
+priv fn bind_export(l: IhLayout, bytes: [u8], entry: IhProcName) -> Result<IhExport, u32> {
+    let .Ok((rva, len32)) = ih_layout_dir(l, bytes, IH_DIR_EXPORT) else { return .Err(IH_BAD_IMAGE) }
+    if rva == 0u32 && len32 == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    let len = len32.to_u64()
+    let .Ok(at) = ih_layout_offset(l, rva, len) else { return .Err(IH_BAD_IMAGE) }
+    if len < 40u64 || at < l.headers { return .Err(IH_BAD_IMAGE) }
+    let .Ok(first_ord) = ih_dword(bytes, at + 16u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(cnt32) = ih_dword(bytes, at + 20u64) else { return .Err(IH_BAD_IMAGE) }
+    let count = cnt32.to_u64()
+    if count == 0u64 { return .Err(ERROR_PROC_NOT_FOUND) }
+    let .Ok(tbl_rva) = ih_dword(bytes, at + 28u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(table) = ih_layout_offset(l, tbl_rva, count * 4u64) else { return .Err(IH_BAD_IMAGE) }
+    if table < l.headers { return .Err(IH_BAD_IMAGE) }
+    let index: u64 = match entry {
+        .Ordinal(n) => {
+            if n.to_u32() < first_ord { return .Err(ERROR_PROC_NOT_FOUND) }
+            (n.to_u32() - first_ord).to_u64()
+        }
+        .Name(name) => {
+            let .Ok(nm32) = ih_dword(bytes, at + 24u64) else { return .Err(IH_BAD_IMAGE) }
+            let names = nm32.to_u64()
+            if names == 0u64 { return .Err(ERROR_PROC_NOT_FOUND) }
+            let .Ok(lrva) = ih_dword(bytes, at + 32u64) else { return .Err(IH_BAD_IMAGE) }
+            let .Ok(irva) = ih_dword(bytes, at + 36u64) else { return .Err(IH_BAD_IMAGE) }
+            let .Ok(list) = ih_layout_offset(l, lrva, names * 4u64) else { return .Err(IH_BAD_IMAGE) }
+            let .Ok(indices) = ih_layout_offset(l, irva, names * 2u64) else { return .Err(IH_BAD_IMAGE) }
+            if list < l.headers || indices < l.headers { return .Err(IH_BAD_IMAGE) }
+            let lo: u64 = 0u64
+            let hi = names
+            let found: Option<u64> = .None
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let .Ok(crva) = ih_dword(bytes, list + mid * 4u64) else { return .Err(IH_BAD_IMAGE) }
+                let cand = match bind_string(l, bytes, crva, 4096u64) {
+                    .Ok(s) => move s
+                    .Err(e) => return .Err(e)
+                }
+                let cmp = str_cmp_bytes(cand, name)
+                if cmp < 0i32 { lo = mid + 1u64 }
+                else if cmp > 0i32 { hi = mid }
+                else { found = .Some(mid); break }
+            }
+            let .Some(fidx) = found else { return .Err(ERROR_PROC_NOT_FOUND) }
+            let .Ok(ord_i) = ih_word(bytes, indices + fidx * 2u64) else { return .Err(IH_BAD_IMAGE) }
+            ord_i.to_u64()
+        }
+    }
+    if index >= count { return .Err(ERROR_PROC_NOT_FOUND) }
+    let .Ok(target) = ih_dword(bytes, table + 4u64 * index) else { return .Err(IH_BAD_IMAGE) }
+    if target == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    if target >= rva && (target - rva) < len32 {
+        let left = (len32 - (target - rva)).to_u64()
+        return match bind_string(l, bytes, target, min_u64(left, 4096u64)) {
+            .Ok(s) => .Ok(.Forward(move s))
+            .Err(e) => .Err(e)
+        }
+    }
+    let .Ok(img_sz) = ih_dword(bytes, l.nt + 80u64) else { return .Err(IH_BAD_IMAGE) }
+    if target.to_u64() < l.headers || target >= img_sz { return .Err(IH_BAD_IMAGE) }
+    let .Ok(base_val) = ih_layout_value(l, bytes, ih_layout_base_field(l)) else { return .Err(IH_BAD_IMAGE) }
+    let .Some(va) = checked_add64(base_val, target.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+    .Ok(.Address(va))
+}
+
+priv fn bind_peer_resolve(peer: IhPeer, item: IhProcName) -> Result<IhExport, u32> needs { DiagWmi3Host } {
+    if peer.is_file {
+        let .Some(snap) = peer.snapshot else { return .Err(IH_BAD_IMAGE) }
+        let .Some(lay) = peer.layout else { return .Err(IH_BAD_IMAGE) }
+        return bind_export(lay, snap.bytes.view_of(), item)
+    }
+    let (is_ord, ord, nm) = match item {
+        .Ordinal(o) => (true, o, "")
+        .Name(s) => (false, 0u16, s.clone())
+    }
+    match DiagWmi3Host.get_builtin_proc(peer.builtin_base, is_ord, ord, nm) {
+        .Ok(va) => if va == 0u64 { .Err(ERROR_NOT_SUPPORTED) } else { .Ok(.Address(va)) }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn bind_peer_stamp(peer: IhPeer) -> Result<u32, u32> {
+    if !peer.is_file { return .Err(ERROR_NOT_SUPPORTED) }
+    let .Some(snap) = peer.snapshot else { return .Err(ERROR_NOT_SUPPORTED) }
+    let .Some(lay) = peer.layout else { return .Err(ERROR_NOT_SUPPORTED) }
+    let .Ok(stamp) = ih_dword(snap.bytes.view_of(), lay.nt + 8u64) else { return .Err(IH_BAD_IMAGE) }
+    if stamp == 0u32 || stamp == 0xFFFF_FFFFu32 { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(stamp)
+}
+
+priv fn bind_walk_peer(mut w: IhBindWalk, importer: str, dll: str, machine: u16) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    if str_has_path_sep(dll) || dll == "." || dll == ".." { return .Err(ERROR_INVALID_NAME) }
+    let .Some(pos) = str_rfind_byte(importer, 0x5Cu8) else { return .Err(IH_BAD_IMAGE) }
+    let folder = importer[0u64..pos].clone()
+    let key_raw = folder.clone()
+    key_raw.push("\\")
+    key_raw.push(dll)
+    let key = to_ascii_lower(key_raw)
+    if w.cache.lookup_str(key) is .Some(idx) { return .Ok(idx) }
+    if w.cache.len() >= BIND_MAX_MODULES { return .Err(IH_TOO_LARGE) }
+    let resolved: Result<str, u32> = match ih_find_image_str(dll, w.search, true) {
+        .Ok(p) => .Ok(move p)
+        .Err(e) => if e == ERROR_FILE_NOT_FOUND && w.search.is_empty() {
+            ih_find_image_str(dll, folder, true)
+        } else {
+            .Err(e)
+        }
+    }
+    let peer = match resolved {
+        .Ok(name) => {
+            for i in 0u64..w.images.len() {
+                if eq_ci(w.images[i].name, name) {
+                    w.cache.insert(move key, i)
+                    return .Ok(i)
+                }
+            }
+            let snap = match ih_snapshot_open(name, false) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let .Some(rem) = checked_sub64(w.remaining, snap.bytes.len()) else {
+                ih_snapshot_close(snap)
+                return .Err(IH_TOO_LARGE)
+            }
+            w.remaining = rem
+            let lay = match ih_layout_parse(snap.bytes.view_of()) {
+                .Ok(l) => move l
+                .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+            }
+            if ih_layout_image_size(lay, snap.bytes.view_of()) is .Err(e) {
+                ih_snapshot_close(snap)
+                return .Err(e)
+            }
+            let pm = match ih_layout_machine(lay, snap.bytes.view_of()) {
+                .Ok(m) => m
+                .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+            }
+            if pm != machine { ih_snapshot_close(snap); return .Err(IH_BAD_IMAGE) }
+            let imps = match ih_layout_imports(lay, snap.bytes.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+            }
+            if (w.flags & (BIND_ALL_IMAGES | BIND_NO_UPDATE)) == BIND_ALL_IMAGES && imps.len() > 0u64 {
+                let wr_snap = match ih_snapshot_open(name, true) {
+                    .Ok(s) => move s
+                    .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+                }
+                if !bytes_eq(snap.bytes.view_of(), wr_snap.bytes.view_of()) {
+                    ih_snapshot_close(wr_snap)
+                    ih_snapshot_close(snap)
+                    return .Err(ERROR_SHARING_VIOLATION)
+                }
+                ih_snapshot_close(snap)
+                snap = move wr_snap
+            }
+            IhPeer { is_file: true, name: name.clone(), builtin_base: 0u64, snapshot: .Some(move snap), layout: .Some(move lay) }
+        }
+        .Err(e) if e == ERROR_FILE_NOT_FOUND && (w.flags & BIND_NO_UPDATE) != 0u32 && w.search.is_empty() => {
+            let .Some((base, bname)) = DiagWmi3Host.get_builtin_module(dll) else {
+                return .Err(ERROR_MOD_NOT_FOUND)
+            }
+            IhPeer { is_file: false, name: bname.clone(), builtin_base: base, snapshot: .None, layout: .None }
+        }
+        .Err(e) if e == ERROR_FILE_NOT_FOUND => return .Err(ERROR_MOD_NOT_FOUND)
+        .Err(e) => return .Err(e)
+    }
+    let idx = w.images.len()
+    w.images.push(move peer)
+    w.cache.insert(move key, idx)
+    .Ok(idx)
+}
+
+priv fn bind_proc_reason(flags: u32, reason: u32, width: u64) -> u32 {
+    if (flags & BIND_REPORT_64BIT_VA) == 0u32 { return reason }
+    let narrow = if reason == BIND_IMPORT_PROCEDURE { 14u32 }
+        else if reason == BIND_FORWARDER { 16u32 }
+        else if reason == BIND_FORWARDER_FAILED { 18u32 }
+        else { return reason }
+    narrow + (if width == 8u64 { 1u32 } else { 0u32 })
+}
+
+priv fn bind_proc_label(key: IhProcName) -> str {
+    match key {
+        .Name(s) => s.clone()
+        .Ordinal(o) => {
+            let out: str = "Ordinal"
+            std.text.push_u64(mut out, o.to_u64())
+            move out
+        }
+    }
+}
+
+priv fn bind_walk_resolve(
+    mut w: IhBindWalk,
+    peer_idx: u64,
+    key: IhProcName,
+    machine: u16,
+    mut chain: Vec<IhForwardHop>,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let cur_idx = peer_idx
+    let cur_key = key.clone()
+    loop {
+        let text = match bind_peer_resolve(w.images[cur_idx], cur_key) {
+            .Ok(.Address(va)) => return .Ok(va)
+            .Ok(.Forward(t)) => move t
+            .Err(e) => return .Err(e)
+        }
+        if chain.len() >= BIND_MAX_FORWARD_DEPTH { return .Err(IH_BAD_IMAGE) }
+        if w.thunks >= BIND_MAX_IMPORTS { return .Err(IH_TOO_LARGE) }
+        w.thunks += 1u64
+        let (module, sym) = match bind_target(text) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let label = bind_proc_label(sym)
+        let cur_name = w.images[cur_idx].name.clone()
+        let next_idx = match bind_walk_peer(mut w, cur_name, module, machine) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let next_name = w.images[next_idx].name.clone()
+        for i in 0u64..chain.len() {
+            let hop = chain[i]
+            if eq_ci(w.images[hop.peer_idx].name, next_name) && hop.symbol == label {
+                return .Err(IH_BAD_IMAGE)
+            }
+        }
+        chain.push(IhForwardHop { module, symbol: label, peer_idx: next_idx })
+        cur_idx = next_idx
+        cur_key = move sym
+    }
+}
+
+priv fn bind_prepare(l: IhLayout, bytes: [u8], imports: [IhImport], mut output: Vec<u8>) -> Result<(), u32> {
+    if ih_layout_require_unsigned(l, bytes) is .Err(e) { return .Err(e) }
+    let .Ok(dc) = ih_word(bytes, l.nt + 94u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(fl) = ih_word(bytes, l.nt + 22u64) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok((da, db)) = ih_layout_dir(l, bytes, IH_DIR_DEBUG) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok((ca, cb)) = ih_layout_dir(l, bytes, IH_DIR_COM_DESCRIPTOR) else { return .Err(IH_BAD_IMAGE) }
+    if (dc & IH_DLLCHAR_DYNAMIC_BASE) != 0u16 || (fl & IH_FILE_SYSTEM) != 0u16
+        || ((fl & IH_FILE_DEBUG_STRIPPED) == 0u16 && (da != 0u32 || db != 0u32))
+        || ca != 0u32 || cb != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Ok((ba, bb)) = ih_layout_dir(l, bytes, IH_DIR_BOUND_IMPORT) else { return .Err(IH_BAD_IMAGE) }
+    let modern = ba != 0u32 || bb != 0u32
+    let .Ok((rva, len32)) = ih_layout_dir(l, bytes, IH_DIR_IMPORT) else { return .Err(IH_BAD_IMAGE) }
+    let .Ok(start) = ih_layout_offset(l, rva, len32.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+    let end = start + (imports.len() + 1u64) * 20u64
+    if end > start + len32.to_u64() { return .Err(IH_BAD_IMAGE) }
+    for k in (end - 20u64)..end {
+        if bytes[k] != 0u8 { return .Err(IH_BAD_IMAGE) }
+    }
+    let spans: Vec<IhRange> = Vec.with_capacity(1u64 + 2u64 * imports.len())
+    spans.push(IhRange { start, end })
+    let .Ok((iat_rva, iat_len)) = ih_layout_dir(l, bytes, IH_DIR_IAT) else { return .Err(IH_BAD_IMAGE) }
+    let count: u64 = 0u64
+    let width = ih_layout_width(l)
+    for i in 0u64..imports.len() {
+        let item = imports[i]
+        let .Ok(stamp) = ih_dword(bytes, item.descriptor + 4u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(chain) = ih_dword(bytes, item.descriptor + 8u64) else { return .Err(IH_BAD_IMAGE) }
+        let .Ok(orig) = ih_dword(bytes, item.descriptor) else { return .Err(IH_BAD_IMAGE) }
+        let valid = if modern && stamp == 0xFFFF_FFFFu32 {
+            chain == 0u32
+        } else if !modern && stamp == 0u32 {
+            let eq = (item.lookup.end - item.lookup.start) == (item.iat.end - item.iat.start)
+            if eq {
+                for k in 0u64..(item.lookup.end - item.lookup.start) {
+                    if bytes[item.lookup.start + k] != bytes[item.iat.start + k] { eq = false; break }
+                }
+            }
+            chain == 0u32 && eq
+        } else if !modern && stamp >= 1u32 && stamp <= 0xFFFF_FFFEu32 {
+            chain == 0xFFFF_FFFFu32
+        } else {
+            false
+        }
+        if orig == 0u32 || !valid { return .Err(ERROR_NOT_SUPPORTED) }
+        count += (item.lookup.end - item.lookup.start) / width - 1u64
+        if count > BIND_MAX_IMPORTS { return .Err(IH_TOO_LARGE) }
+        for k in (item.iat.end - width)..item.iat.end {
+            if bytes[k] != 0u8 { return .Err(IH_BAD_IMAGE) }
+        }
+        if iat_rva != 0u32 || iat_len != 0u32 {
+            let .Ok(ibase) = ih_layout_offset(l, iat_rva, iat_len.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+            if item.iat.start < ibase || item.iat.end > ibase + iat_len.to_u64() { return .Err(IH_BAD_IMAGE) }
+        }
+        spans.push(item.lookup)
+        spans.push(item.iat)
+    }
+    ih_sort_ranges(mut spans)
+    if spans[0u64].start < l.headers || ih_ranges_overlap(spans.view_of()) { return .Err(IH_BAD_IMAGE) }
+    let names: Vec<str> = Vec.with_capacity(imports.len())
+    for i in 0u64..imports.len() {
+        let item = imports[i]
+        let .Ok(nrva) = ih_dword(bytes, item.descriptor + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        let nm = match bind_string(l, bytes, nrva, 260u64) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        let .Ok(nf) = ih_layout_offset(l, nrva, nm.len() + 1u64) else { return .Err(IH_BAD_IMAGE) }
+        if ih_sorted_overlaps(spans.view_of(), IhRange { start: nf, end: nf + nm.len() + 1u64 }) {
+            return .Err(IH_BAD_IMAGE)
+        }
+        names.push(move nm)
+        let at = item.lookup.start
+        while at < item.lookup.end - width {
+            let .Ok(val) = ih_layout_value(l, bytes, at) else { return .Err(IH_BAD_IMAGE) }
+            let sym = match bind_symbol(l, bytes, val) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            if sym is .Name(sn) {
+                let .Ok(sf) = ih_layout_offset(l, val.to_u32(), sn.len() + 3u64) else { return .Err(IH_BAD_IMAGE) }
+                if ih_sorted_overlaps(spans.view_of(), IhRange { start: sf, end: sf + sn.len() + 3u64 }) {
+                    return .Err(IH_BAD_IMAGE)
+                }
+            }
+            at += width
+        }
+    }
+    for i in 0u64..l.dir_count {
+        if i == IH_DIR_IMPORT || i == IH_DIR_IAT || i == IH_DIR_BOUND_IMPORT { continue }
+        let .Ok((drva, dlen)) = ih_layout_dir(l, bytes, i) else { return .Err(IH_BAD_IMAGE) }
+        if drva != 0u32 && dlen != 0u32 {
+            let .Ok(df) = ih_layout_offset(l, drva, dlen.to_u64()) else { return .Err(IH_BAD_IMAGE) }
+            if ih_sorted_overlaps(spans.view_of(), IhRange { start: df, end: df + dlen.to_u64() }) {
+                return .Err(IH_BAD_IMAGE)
+            }
+        }
+    }
+    if modern {
+        if bi_clear_prior(l, mut output, names.view_of()) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn bind_walk_visit(
+    mut state: DiagWmi3State,
+    mut w: IhBindWalk,
+    original: str,
+    full: str,
+    bytes: [u8],
+    l: IhLayout,
+    mut stage: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let machine = match ih_layout_machine(l, bytes) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let imports = match ih_layout_imports(l, bytes) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let updating = stage.is_some()
+    let taken = std.mem.replace(mut stage, .None)
+    let out_buf: Vec<u8> = match move taken {
+        .Some(b) => move b
+        .None => []
+    }
+    if updating {
+        if bind_prepare(l, bytes, imports.view_of(), mut out_buf) is .Err(e) { return .Err(e) }
+    }
+    let modern = updating && (w.flags & BIND_NO_BOUND_IMPORTS) == 0u32
+    let records: Vec<IhBinding> = []
+    let width = ih_layout_width(l)
+    for i in 0u64..imports.len() {
+        let item = imports[i]
+        let .Ok(nrva) = ih_dword(bytes, item.descriptor + 12u64) else { return .Err(IH_BAD_IMAGE) }
+        let name = match bind_string(l, bytes, nrva, 260u64) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if bind_notify(mut state, w.callback, BIND_IMPORT_MODULE, original, name, 0u64, .None) is .Err(e) {
+            return .Err(e)
+        }
+        let pidx = match bind_walk_peer(mut w, full, name, machine) {
+            .Ok(v) => v
+            .Err(err) => {
+                if bind_notify(mut state, w.callback, BIND_MODULE_FAILED, original, name, 0u64, .None) is .Err(e2) {
+                    return .Err(e2)
+                }
+                return .Err(err)
+            }
+        }
+        let fwds: Vec<(str, u32)> = []
+        let count = (item.lookup.end - item.lookup.start) / width - 1u64
+        let .Some(nt) = checked_add64(w.thunks, count) else { return .Err(IH_TOO_LARGE) }
+        if nt > BIND_MAX_IMPORTS { return .Err(IH_TOO_LARGE) }
+        w.thunks = nt
+        for n in 0u64..count {
+            let .Ok(raw) = ih_layout_value(l, bytes, item.lookup.start + width * n) else { return .Err(IH_BAD_IMAGE) }
+            let key = match bind_symbol(l, bytes, raw) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            let label = bind_proc_label(key)
+            let chain: Vec<IhForwardHop> = []
+            let address = match bind_walk_resolve(mut w, pidx, key, machine, mut chain) {
+                .Ok(va) => va
+                .Err(err) => {
+                    if chain.len() > 0u64 {
+                        let hop = chain[chain.len() - 1u64]
+                        let rsn = bind_proc_reason(w.flags, BIND_FORWARDER_FAILED, width)
+                        let hname = w.images[hop.peer_idx].name.clone()
+                        if bind_notify(mut state, w.callback, rsn, original, hname, 0u64, .Some(hop.symbol.clone())) is .Err(e2) {
+                            return .Err(e2)
+                        }
+                    }
+                    let pname = w.images[pidx].name.clone()
+                    if bind_notify(mut state, w.callback, BIND_PROCEDURE_FAILED, original, pname, 0u64, .Some(label.clone())) is .Err(e2) {
+                        return .Err(e2)
+                    }
+                    return .Err(err)
+                }
+            }
+            let pname = w.images[pidx].name.clone()
+            let prsn = bind_proc_reason(w.flags, BIND_IMPORT_PROCEDURE, width)
+            if bind_notify(mut state, w.callback, prsn, original, pname, address, .Some(label.clone())) is .Err(e) {
+                return .Err(e)
+            }
+            if chain.len() > 0u64 && updating && !modern { return .Err(ERROR_NOT_SUPPORTED) }
+            for ci in 0u64..chain.len() {
+                let hop = chain[ci]
+                let hname = w.images[hop.peer_idx].name.clone()
+                let frsn = bind_proc_reason(w.flags, BIND_FORWARDER, width)
+                if bind_notify(mut state, w.callback, frsn, original, hname, address, .Some(hop.symbol.clone())) is .Err(e) {
+                    return .Err(e)
+                }
+                if modern {
+                    let seen = false
+                    for fi in 0u64..fwds.len() {
+                        if eq_ci(fwds[fi].0, hop.module) { seen = true; break }
+                    }
+                    if !seen {
+                        let st = match bind_peer_stamp(w.images[hop.peer_idx]) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        fwds.push((hop.module.clone(), st))
+                    }
+                }
+            }
+            if updating {
+                if ih_layout_set_value(l, mut out_buf, item.iat.start + width * n, address) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+        if updating {
+            let stamp = match bind_peer_stamp(w.images[pidx]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if modern {
+                records.push(IhBinding { name: name.clone(), stamp, forwarders: move fwds })
+                let _ = ih_set_dword(mut out_buf, item.descriptor + 4u64, 0xFFFF_FFFFu32)
+                let _ = ih_set_dword(mut out_buf, item.descriptor + 8u64, 0u32)
+            } else {
+                let _ = ih_set_dword(mut out_buf, item.descriptor + 4u64, stamp)
+                let _ = ih_set_dword(mut out_buf, item.descriptor + 8u64, 0xFFFF_FFFFu32)
+            }
+        }
+    }
+    if updating {
+        if records.len() > 0u64 {
+            let dir = match bi_install(l, mut out_buf, records.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let dir_va = priv_alloc(mut state, dir.len())
+            if dir_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            let _ = guest_write_bytes(dir_va, dir.view_of())
+            let nrc = bind_notify(mut state, w.callback, BIND_IMAGE_COMPLETE, original, "", dir_va, .None)
+            priv_free(mut state, dir_va)
+            if nrc is .Err(e) { return .Err(e) }
+        }
+        if ih_update_checksum(mut out_buf, l.nt) is .Err(e) { return .Err(e) }
+        return .Ok(.Some(move out_buf))
+    }
+    .Ok(.None)
+}
+
+priv fn bind_close_walk(w: IhBindWalk) needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    for i in 0u64..w.images.len() {
+        if w.images[i].snapshot is .Some(s) { ih_snapshot_close(s) }
+    }
+}
+
+priv fn bind_close_comps(comps: [(IhSnapshot, Vec<u8>)]) needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    for i in 0u64..comps.len() { ih_snapshot_close(comps[i].0) }
+}
+
+priv fn ih_bind_impl(
+    mut state: DiagWmi3State,
+    flags: u32,
+    image_va: u64,
+    paths_va: u64,
+    symbols_va: u64,
+    callback: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    let valid_mask = BIND_NO_BOUND_IMPORTS | BIND_NO_UPDATE | BIND_ALL_IMAGES | BIND_CACHE_IMPORT_DLLS | BIND_REPORT_64BIT_VA
+    if (flags & (0xFFFF_FFFFu32 ^ valid_mask)) != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
+    if callback != 0u64 && !ih_callback_ok(callback) { return .Err(ERROR_INVALID_PARAMETER) }
+    let original = match ih_read_u8_input(image_va) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let search = match ih_read_u8_unit(paths_va, 32768u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let full = match ih_find_image(image_va, paths_va, true) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let updating = (flags & BIND_NO_UPDATE) == 0u32
+    let symbols = if updating {
+        match ih_read_u8_unit(symbols_va, 32768u64) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        ""
+    }
+    let snap = match ih_snapshot_open(full, updating) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let lay = match ih_layout_parse(snap.bytes.view_of()) {
+        .Ok(l) => move l
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    let imps = match ih_layout_imports(lay, snap.bytes.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { ih_snapshot_close(snap); return .Err(e) }
+    }
+    if imps.len() == 0u64 {
+        ih_snapshot_close(snap)
+        return .Ok(())
+    }
+    if ih_layout_image_size(lay, snap.bytes.view_of()) is .Err(e) {
+        ih_snapshot_close(snap)
+        return .Err(e)
+    }
+    let rem = IH_MAX_BYTES - snap.bytes.len()
+    let images: Vec<IhPeer> = []
+    images.push(IhPeer { is_file: true, name: full, builtin_base: 0u64, snapshot: .Some(move snap), layout: .Some(move lay) })
+    let walk = IhBindWalk { flags, callback, search, cache: Map.new(), images, remaining: rem, thunks: 0u64 }
+    let stages: Vec<Option<Vec<u8>>> = []
+    let companions: Vec<(IhSnapshot, Vec<u8>)> = []
+    let index: u64 = 0u64
+    while index < walk.images.len() {
+        let peer = walk.images[index].clone()
+        let stage_out: Option<Vec<u8>> = .None
+        if peer.is_file {
+            if peer.snapshot is .Some(ps) {
+                if peer.layout is .Some(pl) {
+                    let pim = match ih_layout_imports(pl, ps.bytes.view_of()) {
+                        .Ok(v) => move v
+                        .Err(e) => { bind_close_comps(companions.view_of()); bind_close_walk(walk); return .Err(e) }
+                    }
+                    if pim.len() > 0u64 {
+                        let st_in: Option<Vec<u8>> = if updating { .Some(ps.bytes.clone()) } else { .None }
+                        let visit_res = if index == 0u64 {
+                            bind_walk_visit(mut state, mut walk, original, peer.name, ps.bytes.view_of(), pl, mut st_in)
+                        } else {
+                            bind_walk_visit(mut state, mut walk, peer.name, peer.name, ps.bytes.view_of(), pl, mut st_in)
+                        }
+                        stage_out = match visit_res {
+                            .Ok(v) => move v
+                            .Err(e) => { bind_close_comps(companions.view_of()); bind_close_walk(walk); return .Err(e) }
+                        }
+                        if stage_out is .Some(out_b) {
+                            let cp = match ih_companion_path(peer.name, symbols, pl, ps.bytes.view_of(), out_b.view_of()) {
+                                .Ok(v) => move v
+                                .Err(e) => { bind_close_comps(companions.view_of()); bind_close_walk(walk); return .Err(e) }
+                            }
+                            if cp is .Some(cpath) {
+                                match ih_companion_edit(cpath, pl, ps.bytes.view_of(), out_b.view_of(), walk.remaining) {
+                                    .Ok((cf, cu)) => {
+                                        walk.remaining -= cf.bytes.len()
+                                        companions.push((move cf, move cu))
+                                    }
+                                    .Err(err) => {
+                                        let rsn = if err == ERROR_INVALID_DATA { BIND_MISMATCHED_SYMBOLS } else { BIND_SYMBOLS_NOT_UPDATED }
+                                        if index == 0u64 {
+                                            let _ = bind_notify(mut state, callback, rsn, original, "", 0u64, .Some(cpath.clone()))
+                                        } else {
+                                            let _ = bind_notify(mut state, callback, rsn, peer.name, "", 0u64, .Some(cpath.clone()))
+                                        }
+                                        bind_close_comps(companions.view_of())
+                                        bind_close_walk(walk)
+                                        return .Err(err)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stages.push(move stage_out)
+        index += 1u64
+        if (flags & BIND_ALL_IMAGES) == 0u32 { break }
+    }
+    let rc: Result<(), u32> = if updating {
+        let items: Vec<IhCommitItem> = []
+        let r = walk.images.len()
+        while r > 0u64 {
+            r -= 1u64
+            if walk.images[r].snapshot is .Some(ps) {
+                let nb: Option<Vec<u8>> = if r < stages.len() { stages[r].clone() } else { .None }
+                items.push(IhCommitItem { handle: ps.handle, identity: ps.identity, old_bytes: ps.bytes.clone(), new_bytes: move nb })
+            }
+        }
+        for i in 0u64..companions.len() {
+            let cs = companions[i].0
+            let cu = companions[i].1.clone()
+            items.push(IhCommitItem { handle: cs.handle, identity: cs.identity, old_bytes: cs.bytes.clone(), new_bytes: .Some(move cu) })
+        }
+        ih_commit_set(items.view_of())
+    } else {
+        .Ok(())
+    }
+    bind_close_comps(companions.view_of())
+    bind_close_walk(walk)
+    rc
+}
+
+priv fn ih_bind_image_ex(
+    mut state: DiagWmi3State,
+    flags: u32,
+    image_va: u64,
+    paths_va: u64,
+    symbols_va: u64,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    ih_finish(ih_bind_impl(mut state, flags, image_va, paths_va, symbols_va, callback))
+}
+
+priv fn ih_bind_image(mut state: DiagWmi3State, image_va: u64, paths_va: u64, symbols_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    ih_bind_image_ex(mut state, 0u32, image_va, paths_va, symbols_va, 0u64)
+}

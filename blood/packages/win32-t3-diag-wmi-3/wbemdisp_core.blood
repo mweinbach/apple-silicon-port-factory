@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wbemdisp.rs.
+// Ported from Wine 11.23 dlls/wbemdisp/ (LGPL-2.1-or-later).
+// Copyright 2013 Hans Leidekker for CodeWeavers.
+
+/// `wbemdisp.dll` state, shared `IDispatch` stubs, and scripting COM wrappers
+/// (`ISWbemSecurity`, `IEnumVARIANT`, `ISWbemProperty`, `ISWbemPropertySet`,
+/// `ISWbemObject`, `ISWbemObjectSet`).
+namespace win32_t3_diag_wmi_3
+
+@derive(Copy, Eq, Show)
+priv enum WdFactoryKind {
+    Locator
+    NamedValueSet
+    WinMgmts
+}
+
+@derive(Copy, Eq, Show)
+priv struct WdSecurity {
+    refs: u32
+    impersonation: i32
+    authentication: i32
+}
+
+priv struct WdEnumVar {
+    refs: u32
+    items: Vec<u64>
+    pos: u64
+}
+
+priv struct WdProperty {
+    refs: u32
+    wbem_obj: u64
+    name: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct WdWrap {
+    refs: u32
+    inner: u64
+}
+
+priv struct WdObjectSet {
+    refs: u32
+    objects: Vec<u64>
+}
+
+priv struct WdNamedValue {
+    refs: u32
+    name: str
+    val_va: u64
+}
+
+priv struct WdNamedValueSet {
+    refs: u32
+    items: Vec<(str, u64)>
+}
+
+priv struct WbemDispState {
+    active_objects: u64
+    factories: Map<u64, (u32, WdFactoryKind)>
+    securities: Map<u64, WdSecurity>
+    enum_vars: Map<u64, WdEnumVar>
+    props: Map<u64, WdProperty>
+    prop_sets: Map<u64, WdWrap>
+    objects: Map<u64, WdWrap>
+    obj_sets: Map<u64, WdObjectSet>
+    services: Map<u64, WdWrap>
+    locators: Map<u64, u32>
+    named_vals: Map<u64, WdNamedValue>
+    named_val_sets: Map<u64, WdNamedValueSet>
+    winmgmts: Map<u64, u32>
+    monikers: Map<u64, WdWrap>
+}
+
+priv fn wbemdisp_state_empty() -> WbemDispState {
+    WbemDispState {
+        active_objects: 0u64
+        factories: Map.new()
+        securities: Map.new()
+        enum_vars: Map.new()
+        props: Map.new()
+        prop_sets: Map.new()
+        objects: Map.new()
+        obj_sets: Map.new()
+        services: Map.new()
+        locators: Map.new()
+        named_vals: Map.new()
+        named_val_sets: Map.new()
+        winmgmts: Map.new()
+        monikers: Map.new()
+    }
+}
+
+priv fn wd_inc_active(mut state: DiagWmi3State) {
+    state.wbemdisp.active_objects += 1u64
+}
+
+priv fn wd_dec_active(mut state: DiagWmi3State) {
+    if state.wbemdisp.active_objects > 0u64 {
+        state.wbemdisp.active_objects -= 1u64
+    }
+}
+
+priv fn wd_disp_stub(slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        3u64 => { // GetTypeInfoCount
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => { // GetTypeInfo
+            guest_wr_null_out(a.r9)
+            hresult_to_rax(E_NOTIMPL)
+        }
+        5u64 => { // GetIDsOfNames(riid, names, cnames, lcid, rgdispid)
+            let cnames = a.u32(3u64).to_u64()
+            let rg = a.arg(5u64)
+            if rg != 0u64 {
+                for i in 0u64..cnames {
+                    let _ = guest_wr_u32(rg + i * 4u64, 0xFFFF_FFFFu32)
+                }
+            }
+            hresult_to_rax(DISP_E_UNKNOWNNAME)
+        }
+        6u64 => hresult_to_rax(DISP_E_MEMBERNOTFOUND)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISWbemSecurity (VT_WD_SEC..+12)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_security(mut state: DiagWmi3State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_com_obj(mut state, VT_WD_SEC)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.securities.insert(p, WdSecurity { refs: 1u32, impersonation: 3i32, authentication: 0i32 })
+    }
+    p
+}
+
+priv fn wd_dispatch_sec(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMSECURITY]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.securities.insert(this, WdSecurity { refs: s.refs + 1u32, impersonation: s.impersonation, authentication: s.authentication })
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return 0u64 }
+            let nr = s.refs + 1u32
+            state.wbemdisp.securities.insert(this, WdSecurity { refs: nr, impersonation: s.impersonation, authentication: s.authentication })
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return 0u64 }
+            if s.refs <= 1u32 {
+                let _ = state.wbemdisp.securities.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                return 0u64
+            }
+            let nr = s.refs - 1u32
+            state.wbemdisp.securities.insert(this, WdSecurity { refs: nr, impersonation: s.impersonation, authentication: s.authentication })
+            nr.to_u64()
+        }
+        7u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, s.impersonation.cast_unsigned())
+            hresult_to_rax(S_OK)
+        }
+        8u64 => {
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            state.wbemdisp.securities.insert(this, WdSecurity { refs: s.refs, impersonation: a.i32(1u64), authentication: s.authentication })
+            hresult_to_rax(S_OK)
+        }
+        9u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, s.authentication.cast_unsigned())
+            hresult_to_rax(S_OK)
+        }
+        10u64 => {
+            let .Some(s) = state.wbemdisp.securities.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            state.wbemdisp.securities.insert(this, WdSecurity { refs: s.refs, impersonation: s.impersonation, authentication: a.i32(1u64) })
+            hresult_to_rax(S_OK)
+        }
+        11u64 => { guest_wr_null_out(a.rdx); hresult_to_rax(E_NOTIMPL) }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumVARIANT (VT_WD_ENUMVAR..+7)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_enum_var(mut state: DiagWmi3State, move items: Vec<u64>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = alloc_com_obj(mut state, VT_WD_ENUMVAR)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.enum_vars.insert(p, WdEnumVar { refs: 1u32, items, pos: 0u64 })
+    }
+    p
+}
+
+priv fn wd_dispatch_enum_var(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 1] = [IID_IENUMVARIANT]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(ev) = state.wbemdisp.enum_vars.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            ev.refs += 1u32
+            state.wbemdisp.enum_vars.insert(this, move ev)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(ev) = state.wbemdisp.enum_vars.remove(this) else { return 0u64 }
+            ev.refs += 1u32
+            let r = ev.refs
+            state.wbemdisp.enum_vars.insert(this, move ev)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(ev) = state.wbemdisp.enum_vars.remove(this) else { return 0u64 }
+            if ev.refs <= 1u32 {
+                let items = ev.items
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                for i in 0u64..items.len() { com_call_release(mut state, items[i]) }
+                return 0u64
+            }
+            ev.refs -= 1u32
+            let r = ev.refs
+            state.wbemdisp.enum_vars.insert(this, move ev)
+            r.to_u64()
+        }
+        3u64 => { // Next(celt, rgvar, pfetched)
+            let celt = a.u32(1u64).to_u64()
+            if this == 0u64 || (celt > 0u64 && a.r8 == 0u64) { return hresult_to_rax(E_POINTER) }
+            let .Some(ev) = state.wbemdisp.enum_vars.remove(this) else { return hresult_to_rax(E_POINTER) }
+            let avail = sat_sub64(ev.items.len(), ev.pos)
+            let take = min_u64(celt, avail)
+            let ptrs: Vec<u64> = []
+            for i in 0u64..take { ptrs.push(ev.items[ev.pos + i]) }
+            ev.pos += take
+            state.wbemdisp.enum_vars.insert(this, move ev)
+            for i in 0u64..take {
+                let dst = a.r8 + i * 24u64
+                variant_init(dst)
+                com_call_add_ref(mut state, ptrs[i])
+                let _ = guest_wr_u16(dst, VT_DISPATCH)
+                let _ = guest_wr_u64(dst + 8u64, ptrs[i])
+            }
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, take.to_u32()) }
+            hresult_to_rax(if take < celt { S_FALSE } else { S_OK })
+        }
+        4u64 => { // Skip
+            let celt = a.u32(1u64).to_u64()
+            let .Some(ev) = state.wbemdisp.enum_vars.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let avail = sat_sub64(ev.items.len(), ev.pos)
+            let hr = if celt > avail { ev.pos = ev.items.len(); S_FALSE } else { ev.pos += celt; S_OK }
+            state.wbemdisp.enum_vars.insert(this, move ev)
+            hresult_to_rax(hr)
+        }
+        5u64 => { // Reset
+            let .Some(ev) = state.wbemdisp.enum_vars.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            ev.pos = 0u64
+            state.wbemdisp.enum_vars.insert(this, move ev)
+            hresult_to_rax(S_OK)
+        }
+        6u64 => { // Clone
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(ev) = state.wbemdisp.enum_vars.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            for i in 0u64..ev.items.len() { com_call_add_ref(mut state, ev.items[i]) }
+            let p = alloc_com_obj(mut state, VT_WD_ENUMVAR)
+            if p == 0u64 {
+                for i in 0u64..ev.items.len() { com_call_release(mut state, ev.items[i]) }
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            wd_inc_active(mut state)
+            state.wbemdisp.enum_vars.insert(p, WdEnumVar { refs: 1u32, items: ev.items, pos: ev.pos })
+            let _ = guest_wr_u64(a.rdx, p)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISWbemProperty (VT_WD_PROP..+15) & ISWbemPropertySet (VT_WD_PSET..+12)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_property(mut state: DiagWmi3State, wbem_obj: u64, name: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    com_call_add_ref(mut state, wbem_obj)
+    let p = alloc_com_obj(mut state, VT_WD_PROP)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.props.insert(p, WdProperty { refs: 1u32, wbem_obj, name: name.clone() })
+    } else {
+        com_call_release(mut state, wbem_obj)
+    }
+    p
+}
+
+priv fn wd_dispatch_prop(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMPROPERTY]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(pr) = state.wbemdisp.props.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            pr.refs += 1u32
+            state.wbemdisp.props.insert(this, move pr)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(pr) = state.wbemdisp.props.remove(this) else { return 0u64 }
+            pr.refs += 1u32
+            let r = pr.refs
+            state.wbemdisp.props.insert(this, move pr)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(pr) = state.wbemdisp.props.remove(this) else { return 0u64 }
+            if pr.refs <= 1u32 {
+                let inner = pr.wbem_obj
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                com_call_release(mut state, inner)
+                return 0u64
+            }
+            pr.refs -= 1u32
+            let r = pr.refs
+            state.wbemdisp.props.insert(this, move pr)
+            r.to_u64()
+        }
+        7u64 => { // get_Value
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(pr) = state.wbemdisp.props.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let w = alloc_guest_wstr(mut state, pr.name)
+            let args: [u64; 5] = [w, 0u64, a.rdx, 0u64, 0u64]
+            let hr = com_call_hr(mut state, pr.wbem_obj, 4u64, args)
+            priv_free(mut state, w)
+            hresult_to_rax(hr)
+        }
+        8u64 => { // put_Value
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(pr) = state.wbemdisp.props.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let w = alloc_guest_wstr(mut state, pr.name)
+            let args: [u64; 4] = [w, 0u64, a.rdx, 0u64]
+            let hr = com_call_hr(mut state, pr.wbem_obj, 5u64, args)
+            priv_free(mut state, w)
+            hresult_to_rax(hr)
+        }
+        9u64 => { // get_Name
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(pr) = state.wbemdisp.props.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let b = bstr_alloc(mut state, pr.name)
+            if b == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, b)
+            hresult_to_rax(S_OK)
+        }
+        10u64 => { // get_IsLocal
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(a.rdx, 0xFFFFu16)
+            hresult_to_rax(S_OK)
+        }
+        11u64 => { // get_Origin
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(pr) = state.wbemdisp.props.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let w = alloc_guest_wstr(mut state, pr.name)
+            let args: [u64; 2] = [w, a.rdx]
+            let hr = com_call_hr(mut state, pr.wbem_obj, 17u64, args)
+            priv_free(mut state, w)
+            hresult_to_rax(hr)
+        }
+        12u64 => { // get_CIMType
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(pr) = state.wbemdisp.props.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let w = alloc_guest_wstr(mut state, pr.name)
+            let cim_va = priv_alloc_zero(mut state, 4u64)
+            let args: [u64; 5] = [w, 0u64, 0u64, cim_va, 0u64]
+            let hr = com_call_hr(mut state, pr.wbem_obj, 4u64, args)
+            if hr == S_OK {
+                let cim = guest_rd_u32(cim_va) ?? 0u32
+                let _ = guest_wr_u32(a.rdx, cim & 0x0FFFu32)
+            }
+            priv_free(mut state, cim_va)
+            priv_free(mut state, w)
+            hresult_to_rax(hr)
+        }
+        13u64 => { guest_wr_null_out(a.rdx); hresult_to_rax(E_NOTIMPL) }
+        14u64 => { // get_IsArray
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(pr) = state.wbemdisp.props.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            let w = alloc_guest_wstr(mut state, pr.name)
+            let cim_va = priv_alloc_zero(mut state, 4u64)
+            let args: [u64; 5] = [w, 0u64, 0u64, cim_va, 0u64]
+            let hr = com_call_hr(mut state, pr.wbem_obj, 4u64, args)
+            if hr == S_OK {
+                let cim = guest_rd_u32(cim_va) ?? 0u32
+                let _ = guest_wr_u16(a.rdx, if (cim & 0x2000u32) != 0u32 { 0xFFFFu16 } else { 0u16 })
+            }
+            priv_free(mut state, cim_va)
+            priv_free(mut state, w)
+            hresult_to_rax(hr)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wd_fetch_prop_names(mut state: DiagWmi3State, wbem_obj: u64) -> Vec<str> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let sa_va = priv_alloc_zero(mut state, 8u64)
+    let args: [u64; 4] = [0u64, 0x40u64, 0u64, sa_va]
+    let hr = com_call_hr(mut state, wbem_obj, 7u64, args)
+    let sa = guest_rd_u64(sa_va) ?? 0u64
+    priv_free(mut state, sa_va)
+    if hr != S_OK || sa == 0u64 { return [] }
+    let ub = sa_get_ubound(state, sa, 1u32).ok() ?? -1i32
+    let out: Vec<str> = []
+    if ub >= 0i32 {
+        let tmp = priv_alloc_zero(mut state, 8u64)
+        for i in 0u64..(ub + 1i32).cast_unsigned().to_u64() {
+            let _ = guest_wr_u64(tmp, 0u64)
+            if sa_get_element(mut state, sa, i.to_i32(), tmp) == S_OK {
+                let b = guest_rd_u64(tmp) ?? 0u64
+                if b != 0u64 {
+                    out.push(read_wide_z(b))
+                    bstr_free(mut state, b)
+                }
+            }
+        }
+        priv_free(mut state, tmp)
+    }
+    sa_destroy(mut state, sa)
+    move out
+}
+
+priv fn wd_create_prop_set(mut state: DiagWmi3State, wbem_obj: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    com_call_add_ref(mut state, wbem_obj)
+    let p = alloc_com_obj(mut state, VT_WD_PSET)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.prop_sets.insert(p, WdWrap { refs: 1u32, inner: wbem_obj })
+    } else {
+        com_call_release(mut state, wbem_obj)
+    }
+    p
+}
+
+priv fn wd_dispatch_pset(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMPROPERTYSET]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.prop_sets.insert(this, WdWrap { refs: w.refs + 1u32, inner: w.inner })
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return 0u64 }
+            let nr = w.refs + 1u32
+            state.wbemdisp.prop_sets.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return 0u64 }
+            if w.refs <= 1u32 {
+                let _ = state.wbemdisp.prop_sets.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                com_call_release(mut state, w.inner)
+                return 0u64
+            }
+            let nr = w.refs - 1u32
+            state.wbemdisp.prop_sets.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        7u64 => { // get__NewEnum
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let names = wd_fetch_prop_names(mut state, w.inner)
+            let items: Vec<u64> = Vec.with_capacity(names.len())
+            for i in 0u64..names.len() {
+                items.push(wd_create_property(mut state, w.inner, names[i].clone()))
+            }
+            let _ = guest_wr_u64(a.rdx, wd_create_enum_var(mut state, move items))
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // Item(name, flags, pp_prop)
+            guest_wr_null_out(a.r9)
+            if this == 0u64 || a.rdx == 0u64 || a.r9 == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let args: [u64; 5] = [a.rdx, 0u64, 0u64, 0u64, 0u64]
+            let hr = com_call_hr(mut state, w.inner, 4u64, args)
+            if hr != S_OK { return hresult_to_rax(hr) }
+            let key = read_wide_z(a.rdx)
+            let _ = guest_wr_u64(a.r9, wd_create_property(mut state, w.inner, key))
+            hresult_to_rax(S_OK)
+        }
+        9u64 => { // get_Count
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let names = wd_fetch_prop_names(mut state, w.inner)
+            let _ = guest_wr_u32(a.rdx, names.len().to_u32())
+            hresult_to_rax(S_OK)
+        }
+        10u64 => { guest_wr_null_out(a.arg(5u64)); hresult_to_rax(E_NOTIMPL) }
+        11u64 => { // Remove(name, flags)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(w) = state.wbemdisp.prop_sets.lookup(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let args: [u64; 1] = [a.rdx]
+            hresult_to_rax(com_call_hr(mut state, w.inner, 6u64, args))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISWbemObject (VT_WD_OBJ..+32) & ISWbemObjectSet (VT_WD_OSET..+12)
+// ---------------------------------------------------------------------------
+
+priv fn wd_create_object(mut state: DiagWmi3State, wbem_obj: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    com_call_add_ref(mut state, wbem_obj)
+    let p = alloc_com_obj(mut state, VT_WD_OBJ)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.objects.insert(p, WdWrap { refs: 1u32, inner: wbem_obj })
+    } else {
+        com_call_release(mut state, wbem_obj)
+    }
+    p
+}
+
+priv fn wd_dispatch_obj(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMOBJECT]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            state.wbemdisp.objects.insert(this, WdWrap { refs: w.refs + 1u32, inner: w.inner })
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return 0u64 }
+            let nr = w.refs + 1u32
+            state.wbemdisp.objects.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return 0u64 }
+            if w.refs <= 1u32 {
+                let _ = state.wbemdisp.objects.remove(this)
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                com_call_release(mut state, w.inner)
+                return 0u64
+            }
+            let nr = w.refs - 1u32
+            state.wbemdisp.objects.insert(this, WdWrap { refs: nr, inner: w.inner })
+            nr.to_u64()
+        }
+        21u64 => { // Clone_
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let args: [u64; 1] = [tmp]
+            let hr = com_call_hr(mut state, w.inner, 12u64, args)
+            let copy = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && copy != 0u64 {
+                let _ = guest_wr_u64(a.rdx, wd_create_object(mut state, copy))
+                com_call_release(mut state, copy)
+            }
+            hresult_to_rax(hr)
+        }
+        22u64 => { // GetObjectText_
+            if this == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let args: [u64; 2] = [a.u32(1u64).to_u64(), a.r8]
+            hresult_to_rax(com_call_hr(mut state, w.inner, 13u64, args))
+        }
+        24u64 => { // SpawnInstance_
+            guest_wr_null_out(a.r8)
+            if this == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let tmp = priv_alloc_zero(mut state, 8u64)
+            let args: [u64; 2] = [a.u32(1u64).to_u64(), tmp]
+            let hr = com_call_hr(mut state, w.inner, 15u64, args)
+            let inst = guest_rd_u64(tmp) ?? 0u64
+            priv_free(mut state, tmp)
+            if hr == S_OK && inst != 0u64 {
+                let _ = guest_wr_u64(a.r8, wd_create_object(mut state, inst))
+                com_call_release(mut state, inst)
+            }
+            hresult_to_rax(hr)
+        }
+        27u64 => { // get_Properties_
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(w) = state.wbemdisp.objects.lookup(this) else { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, wd_create_prop_set(mut state, w.inner))
+            hresult_to_rax(S_OK)
+        }
+        31u64 => { // get_Security_
+            guest_wr_null_out(a.rdx)
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, wd_create_security(mut state))
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wd_drain_enum_to_oset(mut state: DiagWmi3State, enum_wbem: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let objects: Vec<u64> = []
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    let obj_va = scratch
+    let fetched_va = scratch + 8u64
+    loop {
+        let _ = guest_wr_u64(obj_va, 0u64)
+        let _ = guest_wr_u32(fetched_va, 0u32)
+        let args: [u64; 4] = [0xFFFF_FFFFu64, 1u64, obj_va, fetched_va]
+        let hr = com_call_hr(mut state, enum_wbem, 4u64, args)
+        let fetched = guest_rd_u32(fetched_va) ?? 0u32
+        let obj = guest_rd_u64(obj_va) ?? 0u64
+        if fetched == 0u32 || obj == 0u64 { break }
+        let swo = wd_create_object(mut state, obj)
+        com_call_release(mut state, obj)
+        objects.push(swo)
+        if hr != S_OK { break }
+    }
+    priv_free(mut state, scratch)
+    let p = alloc_com_obj(mut state, VT_WD_OSET)
+    if p != 0u64 {
+        wd_inc_active(mut state)
+        state.wbemdisp.obj_sets.insert(p, WdObjectSet { refs: 1u32, objects })
+    } else {
+        for i in 0u64..objects.len() { com_call_release(mut state, objects[i]) }
+    }
+    p
+}
+
+priv fn wd_dispatch_oset(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host
+} {
+    let this = a.rcx
+    if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
+    match slot {
+        0u64 => {
+            guest_wr_null_out(a.r8)
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hresult_to_rax(E_POINTER) }
+            let sup: [port_bytes.Guid; 2] = [IID_IDISPATCH, IID_ISWBEMOBJECTSET]
+            if !qi_matches(iid, sup) { return hresult_to_rax(E_NOINTERFACE) }
+            let .Some(os) = state.wbemdisp.obj_sets.remove(this) else { return hresult_to_rax(E_NOINTERFACE) }
+            os.refs += 1u32
+            state.wbemdisp.obj_sets.insert(this, move os)
+            let _ = guest_wr_u64(a.r8, this)
+            hresult_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(os) = state.wbemdisp.obj_sets.remove(this) else { return 0u64 }
+            os.refs += 1u32
+            let r = os.refs
+            state.wbemdisp.obj_sets.insert(this, move os)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(os) = state.wbemdisp.obj_sets.remove(this) else { return 0u64 }
+            if os.refs <= 1u32 {
+                let objs = os.objects
+                wd_dec_active(mut state)
+                priv_free(mut state, this)
+                for i in 0u64..objs.len() { com_call_release(mut state, objs[i]) }
+                return 0u64
+            }
+            os.refs -= 1u32
+            let r = os.refs
+            state.wbemdisp.obj_sets.insert(this, move os)
+            r.to_u64()
+        }
+        7u64 => { // get__NewEnum
+            guest_wr_null_out(a.rdx)
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(os) = state.wbemdisp.obj_sets.get_cloned(this) else { return hresult_to_rax(E_POINTER) }
+            for i in 0u64..os.objects.len() { com_call_add_ref(mut state, os.objects[i]) }
+            let _ = guest_wr_u64(a.rdx, wd_create_enum_var(mut state, os.objects))
+            hresult_to_rax(S_OK)
+        }
+        8u64 => { // Item(obj_path, flags, pp_obj)
+            guest_wr_null_out(a.r9)
+            if this == 0u64 || a.rdx == 0u64 || a.r9 == 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let target = read_wide_z(a.rdx)
+            let .Some(os) = state.wbemdisp.obj_sets.get_cloned(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let rel_w = alloc_guest_wstr(mut state, "__RELPATH")
+            let var_va = priv_alloc_zero(mut state, 24u64)
+            let found: u64 = 0u64
+            for i in 0u64..os.objects.len() {
+                let swo = os.objects[i]
+                let .Some(w) = state.wbemdisp.objects.lookup(swo) else { continue }
+                let _ = guest_zero(var_va, 24u64)
+                let args: [u64; 5] = [rel_w, 0u64, var_va, 0u64, 0u64]
+                if com_call_hr(mut state, w.inner, 4u64, args) == S_OK {
+                    let vt = guest_rd_u16(var_va) ?? 0u16
+                    let matched = if vt == VT_BSTR {
+                        let b = guest_rd_u64(var_va + 8u64) ?? 0u64
+                        b != 0u64 && eq_ci(read_wide_z(b), target)
+                    } else { false }
+                    let _ = variant_clear(mut state, var_va)
+                    if matched { found = swo; break }
+                }
+            }
+            priv_free(mut state, var_va)
+            priv_free(mut state, rel_w)
+            if found == 0u64 { return hresult_to_rax(WBEM_E_NOT_FOUND) }
+            com_call_add_ref(mut state, found)
+            let _ = guest_wr_u64(a.r9, found)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => { // get_Count
+            if this == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(os) = state.wbemdisp.obj_sets.get_view(this) else { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, os.objects.len().to_u32())
+            hresult_to_rax(S_OK)
+        }
+        10u64 => { // get_Security_
+            guest_wr_null_out(a.rdx)
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, wd_create_security(mut state))
+            hresult_to_rax(S_OK)
+        }
+        11u64 => { // ItemIndex(idx, pp_obj)
+            guest_wr_null_out(a.r8)
+            let idx = a.i32(1u64)
+            if this == 0u64 || a.r8 == 0u64 || idx < 0i32 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let .Some(os) = state.wbemdisp.obj_sets.get_view(this) else { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
+            let ui = idx.cast_unsigned().to_u64()
+            if ui >= os.objects.len() { return hresult_to_rax(WBEM_E_NOT_FOUND) }
+            let obj = os.objects[ui]
+            com_call_add_ref(mut state, obj)
+            let _ = guest_wr_u64(a.r8, obj)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
