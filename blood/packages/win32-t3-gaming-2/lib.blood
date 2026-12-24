@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{dinput,dplayx,dpnhpast,dpvoice,gamingtcui,
+// inkobj,ninput,wintab32}.rs and Wine 11.23/12.0-rc2 (LGPL-2.1-or-later).
+// Copyright 1998-2001 Peter Hunnisett, 2002 Patrik Stridvall, 2003 Rok Mandeljc,
+// 2003 CodeWeavers (Aric Stewart), 2007 C John Klehm, 2014 Alistair Leslie-Hughes,
+// 2018 Andrey Gusev, 2021 Paul Gofman for CodeWeavers, 2021-2022 Rémi Bernon for CodeWeavers.
+
+/// Owned `Gaming2State` container, sealed `PROT_READ` static COM vtable page,
+/// writable `PROT_RW` data page for `dplayx.dll!gdwDPlaySPRefCount`, owned
+/// `GuestHeap`, idempotent `.destroy()` / `.destroy_with_host()`, COM face map,
+/// and unaligned-safe `port_guest_mem` (`align 1`) memory and COM helpers.
+namespace win32_t3_gaming_2
+
+priv const MAX_GUEST_STR_UNITS: u64 = 65_536u64
+priv const STATIC_VTBL_MIN_BYTES: u64 = VTABLE_SLOT_COUNT * 8u64
+
+/// Mapping from a guest-visible COM interface pointer VA to its `(kind, id)`.
+@derive(Copy, Eq, Show)
+pub struct ComFace {
+    pub kind: u32
+    pub id: u32
+}
+
+/// Caller-owned, global-free runtime state for all 8 DLLs of `win32_t3_gaming_2`.
+///
+/// Claims zero TLS or process-global slots and defines zero top-byte handle
+/// tags. Call `.destroy()` or `.destroy_with_host()` when finished; both are
+/// idempotent.
+pub struct Gaming2State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub destroyed: bool
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv data_page_va: u64
+    priv data_page_len: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv teardown_errors: u32
+    priv next_com_id: u32
+    pub com_faces: Map<u64, ComFace>
+    pub dinput: DInputState
+    pub dplayx: DPlayXState
+    pub dpnhpast: DpnhPastState
+    pub dpvoice: DpVoiceState
+    pub inkobj: InkObjState
+    pub wintab: WintabState
+    pub ninput: NInputState
+}
+
+/// Construct a fresh `Gaming2State` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Gaming2State.new() -> Gaming2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Gaming2State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Top-level convenience constructor forwarding to `Gaming2State.new()`.
+pub fn new() -> Gaming2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Gaming2State.new()?
+}
+
+/// Construct a `Gaming2State` whose sealed COM vtables embed dispatch tokens
+/// rooted at `(dispatch_base, dispatch_stride)`.
+pub fn Gaming2State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> Gaming2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add_u64(dispatch_base, span).is_none() { fail .DispatchOverflow }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let vtbl_len = try {
+        port_bytes.align_up_u64(STATIC_VTBL_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let vtbl_va = try {
+        port_guest_mem.vm_alloc(0u64, vtbl_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(vtbl_va + i * 8u64, token)?
+        }
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(vtbl_va, vtbl_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(vtbl_va, vtbl_len, port_guest_mem.PROT_READ)).is_ok()
+
+    // Dedicated PROT_RW page backing writable `.DataPtr` export `dplayx.dll!gdwDPlaySPRefCount`.
+    let data_va = try {
+        port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(vtbl_va, vtbl_len)).is_ok()
+            fail .Memory(e)
+        }
+    }
+    let _ = (try port_guest_mem.wr_u32(data_va, 0u32)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(data_va, page_sz)).is_ok()
+            let _ = (try port_guest_mem.vm_free(vtbl_va, vtbl_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    Gaming2State {
+        dispatch_base
+        dispatch_stride
+        destroyed: false
+        vtbl_page_va: vtbl_va
+        vtbl_page_len: vtbl_len
+        data_page_va: data_va
+        data_page_len: page_sz
+        heap: .Some(move heap)
+        teardown_errors: 0u32
+        next_com_id: 1u32
+        com_faces: Map.new()
+        dinput: DInputState.new()
+        dplayx: DPlayXState.new()
+        dpnhpast: DpnhPastState.new()
+        dpvoice: DpVoiceState.new()
+        inkobj: InkObjState.new()
+        wintab: WintabState.new()
+        ninput: NInputState.new()
+    }
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has run.
+pub fn Gaming2State.is_destroyed(st: Gaming2State) -> bool {
+    st.destroyed
+}
+
+/// Return the count of teardown errors recorded while freeing guest memory.
+pub fn Gaming2State.teardown_error_count(st: Gaming2State) -> u32 {
+    st.teardown_errors
+}
+
+/// Return the guest VA of `dplayx.dll!gdwDPlaySPRefCount` (4-byte `u32` on
+/// `PROT_RW`), or `0` after teardown.
+pub fn Gaming2State.sp_ref_count_va(st: Gaming2State) -> u64 {
+    if st.destroyed { 0u64 } else { st.data_page_va }
+}
+
+/// Return all exported writable `.DataPtr` descriptors owned by `st`.
+pub fn data_exports(st: Gaming2State) -> Vec<DataExport> {
+    if st.destroyed || st.data_page_va == 0u64 {
+        return []
+    }
+    [
+        DataExport {
+            dll: DLL_DPLAYX
+            name: DPLAY_SP_REF_COUNT_NAME
+            ordinal: .Some(DPLAY_SP_REF_COUNT_ORDINAL)
+            va: st.data_page_va
+            size: DPLAY_SP_REF_COUNT_SIZE
+        }
+    ]
+}
+
+/// Return the guest VA of synthetic vtable starting at slot index `slot_base`.
+pub fn vtbl_va(st: Gaming2State, slot_base: u64) -> u64 {
+    st.vtbl_page_va + slot_base * 8u64
+}
+
+/// Release retained external guest COM pointers (DirectInput 8 backends and
+/// DirectPlay Voice transport objects) via `Gaming2Host`, then unmap the
+/// sealed vtable page, writable data page, and owned `GuestHeap`. Idempotent.
+pub fn Gaming2State.destroy_with_host(
+    mut st: Gaming2State,
+) needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if st.destroyed { return }
+    let rel_ptrs: Vec<u64> = []
+    for obj in st.dinput.di7.values_view() {
+        if obj.di8_w != 0u64 { rel_ptrs.push(obj.di8_w) }
+        if obj.di8_a != 0u64 { rel_ptrs.push(obj.di8_a) }
+    }
+    for dev in st.dinput.devices.values_view() {
+        if dev.dev_w != 0u64 { rel_ptrs.push(dev.dev_w) }
+        if dev.dev_a != 0u64 { rel_ptrs.push(dev.dev_a) }
+    }
+    for cli in st.dpvoice.clients.values_view() {
+        if cli.transport != 0u64 { rel_ptrs.push(cli.transport) }
+    }
+    for srv in st.dpvoice.servers.values_view() {
+        if srv.transport != 0u64 { rel_ptrs.push(srv.transport) }
+    }
+    // Clear references before calling external Release to prevent reentry hazards.
+    st.com_faces.clear()
+    st.dinput = DInputState.new()
+    st.dplayx = DPlayXState.new()
+    st.dpnhpast = DpnhPastState.new()
+    st.dpvoice = DpVoiceState.new()
+    st.inkobj = InkObjState.new()
+    st.wintab = WintabState.new()
+    st.ninput = NInputState.new()
+    for i in 0u64..rel_ptrs.len() {
+        com_call_release(rel_ptrs[i])
+    }
+    st.destroy()
+}
+
+/// Unmap all guest memory owned by `st` without invoking external host
+/// callbacks. Idempotent.
+pub fn Gaming2State.destroy(mut st: Gaming2State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.com_faces.clear()
+    st.dinput = DInputState.new()
+    st.dplayx = DPlayXState.new()
+    st.dpnhpast = DpnhPastState.new()
+    st.dpvoice = DpVoiceState.new()
+    st.inkobj = InkObjState.new()
+    st.wintab = WintabState.new()
+    st.ninput = NInputState.new()
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        if (try h.destroy()) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+    }
+    if st.data_page_va != 0u64 && st.data_page_len != 0u64 {
+        if (try port_guest_mem.vm_free(st.data_page_va, st.data_page_len)) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+        st.data_page_va = 0u64
+        st.data_page_len = 0u64
+    }
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        if (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+}
+
+/// Allocate the next dense non-zero `u32` COM object ID (`0` on exhaustion).
+pub fn alloc_com_id(mut st: Gaming2State) -> u32 {
+    if st.destroyed || st.next_com_id == std.u32.MAX { return 0u32 }
+    let id = st.next_com_id
+    st.next_com_id = id + 1u32
+    id
+}
+
+/// Allocate a zero-initialized block from `st`'s owned `PROT_RW` `GuestHeap`.
+pub fn heap_alloc(mut st: Gaming2State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || size == 0u64 { return 0u64 }
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let va = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    va
+}
+
+/// Free a block previously returned by `heap_alloc`.
+pub fn heap_free(mut st: Gaming2State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return }
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return }
+    if (try h.free(va)) is .Err(_) {
+        st.teardown_errors += 1u32
+    }
+    st.heap = .Some(move h)
+}
+
+/// Allocate a single-vtable COM header on `st.heap` and register `kind`.
+pub fn com_alloc1(mut st: Gaming2State, vtbl_slot_base: u64, kind: u32, id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc(mut st, 8u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, vtbl_va(st, vtbl_slot_base))
+    st.com_faces.insert(va, ComFace { kind, id })
+    va
+}
+
+/// Allocate a dual-vtable COM header (primary at `+0`, secondary at `+8`).
+pub fn com_alloc2(
+    mut st: Gaming2State,
+    slot0: u64,
+    kind0: u32,
+    slot1: u64,
+    kind1: u32,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc(mut st, 16u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, vtbl_va(st, slot0))
+    let _ = guest_wr_u64(va + 8u64, vtbl_va(st, slot1))
+    st.com_faces.insert(va, ComFace { kind: kind0, id })
+    st.com_faces.insert(va + 8u64, ComFace { kind: kind1, id })
+    va
+}
+
+/// Allocate a triple-vtable COM header (`+0`, `+8`, `+16`).
+pub fn com_alloc3(
+    mut st: Gaming2State,
+    slot0: u64,
+    kind0: u32,
+    slot1: u64,
+    kind1: u32,
+    slot2: u64,
+    kind2: u32,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc(mut st, 24u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, vtbl_va(st, slot0))
+    let _ = guest_wr_u64(va + 8u64, vtbl_va(st, slot1))
+    let _ = guest_wr_u64(va + 16u64, vtbl_va(st, slot2))
+    st.com_faces.insert(va, ComFace { kind: kind0, id })
+    st.com_faces.insert(va + 8u64, ComFace { kind: kind1, id })
+    st.com_faces.insert(va + 16u64, ComFace { kind: kind2, id })
+    va
+}
+
+pub fn com_free1(mut st: Gaming2State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = st.com_faces.remove(va)
+    heap_free(mut st, va)
+}
+
+pub fn com_free2(mut st: Gaming2State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = st.com_faces.remove(va)
+    let _ = st.com_faces.remove(va + 8u64)
+    heap_free(mut st, va)
+}
+
+pub fn com_free3(mut st: Gaming2State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = st.com_faces.remove(va)
+    let _ = st.com_faces.remove(va + 8u64)
+    let _ = st.com_faces.remove(va + 16u64)
+    heap_free(mut st, va)
+}
+
+pub fn lookup_face(st: Gaming2State, va: u64, expected_kind: u32) -> Option<u32> {
+    if va == 0u64 { return .None }
+    let .Some(face) = st.com_faces.get_cloned(va) else { return .None }
+    if face.kind == expected_kind { .Some(face.id) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len - 1u64).is_some()
+}
+
+pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { Gaming2Host } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    Gaming2Host.is_accessible(addr, len, write)
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_opt_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u64(addr, v) }
+}
+
+pub fn guest_wr_opt_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_u32(addr, v) }
+}
+
+pub fn guest_wr_opt_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = guest_wr_i32(addr, v) }
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_span_ok(addr, len) { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !guest_span_ok(addr, n) { return false }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf) = guest_rd_bytes(addr, 16u64) else { return .None }
+    if buf.len() != 16u64 { return .None }
+    let arr: [u8; 16] = [
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]
+    .Some(Guid.from_le_bytes(arr))
+}
+
+pub fn guest_wr_guid(addr: u64, g: Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let arr = g.to_le_bytes()
+    guest_wr_bytes(addr, arr)
+}
+
+pub fn guest_rd_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
+    let .Some(left) = guest_rd_i32(addr) else { return .None }
+    let .Some(top) = guest_rd_i32(addr + 4u64) else { return .None }
+    let .Some(right) = guest_rd_i32(addr + 8u64) else { return .None }
+    let .Some(bottom) = guest_rd_i32(addr + 12u64) else { return .None }
+    .Some(Rect { left, top, right, bottom })
+}
+
+pub fn guest_wr_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_i32(addr, r.left)
+        && guest_wr_i32(addr + 4u64, r.top)
+        && guest_wr_i32(addr + 8u64, r.right)
+        && guest_wr_i32(addr + 12u64, r.bottom)
+}
+
+pub fn guest_rd_str(addr: u64, ansi: bool) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return "" }
+    if ansi {
+        (try win32_rt_base.read_cstr_u8_lossy(addr, MAX_GUEST_STR_UNITS)).ok() ?? ""
+    } else {
+        (try win32_rt_base.read_wstr_u16_lossy(addr, MAX_GUEST_STR_UNITS)).ok() ?? ""
+    }
+}
+
+pub fn encode_str_z(text: str, ansi: bool) -> Vec<u8> {
+    if ansi {
+        let out = std.bytes.of_str(text)
+        out.push(0u8)
+        out
+    } else {
+        win32_rt_base.utf8_to_utf16le_z(text)
+    }
+}
+
+pub fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+pub fn arr40_wr_u32(mut dst: [u8; 40], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn arr40_wr_u16(mut dst: [u8; 40], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn arr40_wr_u64(mut dst: [u8; 40], off: u64, v: u64) {
+    arr40_wr_u32(mut dst, off, low_u32(v))
+    arr40_wr_u32(mut dst, off + 4u64, low_u32(v >> 32u64))
+}
+
+pub fn arr56_wr_u32(mut dst: [u8; 56], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn arr56_wr_u16(mut dst: [u8; 56], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn arr56_wr_u64(mut dst: [u8; 56], off: u64, v: u64) {
+    arr56_wr_u32(mut dst, off, low_u32(v))
+    arr56_wr_u32(mut dst, off + 4u64, low_u32(v >> 32u64))
+}
+
+/// Generate a random RFC 4122 version-4 GUID using `port_guest_mem.random_u64`.
+pub fn generate_uuid_v4() -> Guid needs { port_guest_mem.GuestMemSys } {
+    let a = port_guest_mem.random_u64()
+    let b = port_guest_mem.random_u64()
+    let raw: [u8; 16] = [
+        (a & 0xFFu64).to_u8()
+        ((a >> 8u64) & 0xFFu64).to_u8()
+        ((a >> 16u64) & 0xFFu64).to_u8()
+        ((a >> 24u64) & 0xFFu64).to_u8()
+        ((a >> 32u64) & 0xFFu64).to_u8()
+        ((a >> 40u64) & 0xFFu64).to_u8()
+        (((a >> 48u64) & 0x0Fu64) | 0x40u64).to_u8()
+        ((a >> 56u64) & 0xFFu64).to_u8()
+        ((b & 0x3Fu64) | 0x80u64).to_u8()
+        ((b >> 8u64) & 0xFFu64).to_u8()
+        ((b >> 16u64) & 0xFFu64).to_u8()
+        ((b >> 24u64) & 0xFFu64).to_u8()
+        ((b >> 32u64) & 0xFFu64).to_u8()
+        ((b >> 40u64) & 0xFFu64).to_u8()
+        ((b >> 48u64) & 0xFFu64).to_u8()
+        ((b >> 56u64) & 0xFFu64).to_u8()
+    ]
+    Guid.from_le_bytes(raw)
+}
+
+/// Invoke an external guest COM vtable slot (up to 4 arguments after `this`).
+pub fn com_call_slot4(
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if obj == 0u64 { return E_POINTER }
+    let .Some(vtbl) = guest_rd_u64(obj) else { return E_POINTER }
+    if vtbl == 0u64 { return E_POINTER }
+    let .Some(slot_off) = checked_mul_u64(slot, 8u64) else { return E_POINTER }
+    let .Some(slot_addr) = checked_add_u64(vtbl, slot_off) else { return E_POINTER }
+    let .Some(method) = guest_rd_u64(slot_addr) else { return E_POINTER }
+    if method == 0u64 { return E_NOTIMPL }
+    let .Some(rv) = Gaming2Host.call_guest6(method, obj, a1, a2, a3, a4, 0u64) else {
+        return E_NOTIMPL
+    }
+    low_u32(rv).cast_signed()
+}
+
+/// Retain an external guest COM interface by calling `IUnknown::AddRef` (slot 1).
+/// Fails closed (returns `false`) when `Gaming2Host.call_guest6` is unavailable.
+pub fn com_call_retain(obj: u64) -> bool needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if obj == 0u64 { return false }
+    let .Some(vtbl) = guest_rd_u64(obj) else { return false }
+    if vtbl == 0u64 { return false }
+    let .Some(method) = guest_rd_u64(vtbl + 8u64) else { return false }
+    if method == 0u64 { return false }
+    Gaming2Host.call_guest6(method, obj, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+/// Release an external guest COM interface by calling `IUnknown::Release` (slot 2).
+pub fn com_call_release(obj: u64) needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if obj == 0u64 { return }
+    let .Some(vtbl) = guest_rd_u64(obj) else { return }
+    if vtbl == 0u64 { return }
+    let .Some(method) = guest_rd_u64(vtbl + 16u64) else { return }
+    if method == 0u64 { return }
+    let _ = Gaming2Host.call_guest6(method, obj, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+/// Stage a byte slice into `st.heap` for passing a guest pointer to a callback.
+pub fn stage_bytes(mut st: Gaming2State, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = if data.len() == 0u64 { 1u64 } else { data.len() }
+    let va = heap_alloc(mut st, n)
+    if va == 0u64 { return 0u64 }
+    if data.len() > 0u64 && !guest_wr_bytes(va, data) {
+        heap_free(mut st, va)
+        return 0u64
+    }
+    va
+}
+
+/// Validate that a caller-supplied guest array of `count` elements of `elem_size`
+/// bytes does not overflow `isize::MAX` and is accessible via `Gaming2Host`.
+pub fn validate_guest_elements(addr: u64, count: u64, elem_size: u64, write: bool) -> i32 needs { Gaming2Host } {
+    let .Some(bytes) = checked_mul_u64(count, elem_size) else { return E_INVALIDARG }
+    if bytes > std.i64.MAX.cast_unsigned() { return E_INVALIDARG }
+    if addr == 0u64 || !guest_ok(addr, bytes, write) { return E_POINTER }
+    S_OK
+}
+
+/// Validate `vec` contains `needle` (`u32`).
+pub fn vec_contains_u32(v: [u32], needle: u32) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+/// Return a copy of `v` with all occurrences of `needle` removed.
+pub fn vec_without_u32(v: [u32], needle: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..v.len() {
+        if v[i] != needle { out.push(v[i]) }
+    }
+    out
+}
+
+/// Compare two ASCII byte slices ignoring ASCII case.
+pub fn bytes_eq_ignore_ascii_case(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a[i]
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}

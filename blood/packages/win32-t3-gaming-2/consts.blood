@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{dinput,dplayx,dpnhpast,dpvoice,gamingtcui,
+// inkobj,ninput,wintab32}.rs and Wine 11.23/12.0-rc2 headers (LGPL-2.1-or-later).
+// Copyright 1998-2001 Peter Hunnisett, 2002 Patrik Stridvall, 2003 Rok Mandeljc,
+// 2003 CodeWeavers (Aric Stewart), 2007 C John Klehm, 2014 Alistair Leslie-Hughes,
+// 2018 Andrey Gusev, 2021 Paul Gofman for CodeWeavers, 2021-2022 Rémi Bernon for CodeWeavers.
+
+/// Shared dispatch-band constants, canonical DLL lists, GUID utilities, Win64
+/// ABI argument structs (including `XMM0..XMM3` low-32-bit `f32` lanes), COM
+/// vtable layout constants, registration descriptors, and scalar helpers for
+/// `win32_t3_gaming_2` (Wave W5 slot `0x9D`).
+namespace win32_t3_gaming_2
+
+/// Package ABI version.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Dispatch band constants (slot 0x9D, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+/// Base synthetic dispatch VA for slot `0x9D`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9D00_0000u64
+
+/// Exclusive upper bound of the reserved 16 MiB slot `0x9D` band.
+pub const DISPATCH_END_LIMIT: u64 = 0xFFFF_4000_9E00_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of concrete `FnPtr` exports (`133` named + `6` ordinal-only).
+pub const EXPORT_COUNT: u64 = 139u64
+
+/// Number of named `FnPtr` exports registered via `.Name(...)`.
+pub const NAMED_FN_EXPORT_COUNT: u64 = 133u64
+
+/// Number of ordinal-only `FnPtr` exports (`ninput.dll` `#2500,#2501,#2503..#2506`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 6u64
+
+/// Number of fixed-ordinal `FnPtr` bindings (`dplayx` 6, `dpnhpast` 1, `dpvoice` 1,
+/// `ninput` 8, `wintab32` 44).
+pub const FN_ORDINAL_COUNT: u64 = 60u64
+
+/// Number of writable `.DataPtr` exports (`dplayx.dll!gdwDPlaySPRefCount`, ord `6`).
+pub const DATA_EXPORT_COUNT: u64 = 1u64
+
+/// Total `db/win32_apis.tsv` `impl` exports covered (`139` `FnPtr` + `1` `DataPtr`).
+pub const TOTAL_TSV_EXPORT_COUNT: u64 = 140u64
+
+/// Exclusive end VA of primary `FnPtr` export slots.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + EXPORT_COUNT * DISPATCH_STRIDE
+
+/// First dispatch-token index reserved for synthetic COM vtable slots.
+pub const VTABLE_BASE_INDEX: u64 = 256u64
+
+// Sealed PROT_READ static COM vtable slot offsets (total 356 slots = 2,848 bytes <= 4 KiB).
+pub const VT_DINPUT_CF_BASE: u64 = 0u64
+pub const VT_DINPUT_CF_LEN: u64 = 5u64
+pub const VT_DI7_W_BASE: u64 = 5u64
+pub const VT_DI7_A_BASE: u64 = 15u64
+pub const VT_DI7_LEN: u64 = 10u64
+pub const VT_DIDEV_W_BASE: u64 = 25u64
+pub const VT_DIDEV_A_BASE: u64 = 54u64
+pub const VT_DIDEV_LEN: u64 = 29u64
+
+pub const VT_DPLAY_CF_BASE: u64 = 83u64
+pub const VT_DPLAY_CF_LEN: u64 = 5u64
+pub const VT_DP4_W_BASE: u64 = 88u64
+pub const VT_DP4_A_BASE: u64 = 141u64
+pub const VT_DP4_LEN: u64 = 53u64
+pub const VT_DP1_BASE: u64 = 194u64
+pub const VT_DP1_LEN: u64 = 25u64
+pub const VT_DPL3_W_BASE: u64 = 219u64
+pub const VT_DPL3_A_BASE: u64 = 238u64
+pub const VT_DPL3_LEN: u64 = 19u64
+
+pub const VT_DPNH_CF_BASE: u64 = 257u64
+pub const VT_DPNH_CF_LEN: u64 = 5u64
+pub const VT_DPNH_BASE: u64 = 262u64
+pub const VT_DPNH_LEN: u64 = 13u64
+
+pub const VT_DPV_CF_BASE: u64 = 275u64
+pub const VT_DPV_CF_LEN: u64 = 5u64
+pub const VT_DPV_CLIENT_BASE: u64 = 280u64
+pub const VT_DPV_CLIENT_LEN: u64 = 17u64
+pub const VT_DPV_SERVER_BASE: u64 = 297u64
+pub const VT_DPV_SERVER_LEN: u64 = 13u64
+pub const VT_DPV_TEST_BASE: u64 = 310u64
+pub const VT_DPV_TEST_LEN: u64 = 4u64
+
+pub const VT_INK_CF_BASE: u64 = 314u64
+pub const VT_INK_CF_LEN: u64 = 5u64
+pub const VT_INK_ENUM_BASE: u64 = 319u64
+pub const VT_INK_ENUM_LEN: u64 = 7u64
+pub const VT_INK_RECO_BASE: u64 = 326u64
+pub const VT_INK_RECO_LEN: u64 = 11u64
+pub const VT_INK_RECT_BASE: u64 = 337u64
+pub const VT_INK_RECT_LEN: u64 = 19u64
+
+/// Total number of synthetic COM vtable slots across all 5 COM-bearing DLLs.
+pub const VTABLE_SLOT_COUNT: u64 = 356u64
+
+/// Exclusive end dispatch-token index (exports + synthetic COM vtable slots).
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+
+/// Exclusive end VA of all active dispatch tokens in the default band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + VTABLE_END_INDEX * DISPATCH_STRIDE
+
+/// Byte offset from `rsp` to the 5th Win64 argument (after 32-byte shadow space).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL names (all 8 are absent from `port-runner`'s BUILTIN_DLL_NAMES)
+// ---------------------------------------------------------------------------
+
+pub const DLL_DINPUT: str = "dinput.dll"
+pub const DLL_DPLAYX: str = "dplayx.dll"
+pub const DLL_DPNHPAST: str = "dpnhpast.dll"
+pub const DLL_DPVOICE: str = "dpvoice.dll"
+pub const DLL_GAMINGTCUI: str = "gamingtcui.dll"
+pub const DLL_INKOBJ: str = "inkobj.dll"
+pub const DLL_NINPUT: str = "ninput.dll"
+pub const DLL_WINTAB32: str = "wintab32.dll"
+
+/// All 8 canonical lowercase DLL names owned by slot `0x9D`.
+pub const SLICE_DLL_NAMES: [str; 8] = [
+    "dinput.dll"
+    "dplayx.dll"
+    "dpnhpast.dll"
+    "dpvoice.dll"
+    "gamingtcui.dll"
+    "inkobj.dll"
+    "ninput.dll"
+    "wintab32.dll"
+]
+
+/// Built-in DLL names in this slice not yet listed in `port-runner`'s `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 8] = [
+    "dinput.dll"
+    "dplayx.dll"
+    "dpnhpast.dll"
+    "dpvoice.dll"
+    "gamingtcui.dll"
+    "inkobj.dll"
+    "ninput.dll"
+    "wintab32.dll"
+]
+
+/// Writable `dplayx.dll` global symbol name and fixed ordinal (`extern` in `dplayx.spec`).
+pub const DPLAY_SP_REF_COUNT_NAME: str = "gdwDPlaySPRefCount"
+pub const DPLAY_SP_REF_COUNT_ORDINAL: u16 = 6u16
+pub const DPLAY_SP_REF_COUNT_SIZE: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// Common Win32 / COM status codes & booleans
+// ---------------------------------------------------------------------------
+
+pub const FALSE_I32: i32 = 0
+pub const TRUE_I32: i32 = 1
+
+pub const S_OK: i32 = 0
+pub const S_FALSE: i32 = 1
+pub const E_NOTIMPL: i32 = 0x8000_4001u32.cast_signed()
+pub const E_NOINTERFACE: i32 = 0x8000_4002u32.cast_signed()
+pub const E_POINTER: i32 = 0x8000_4003u32.cast_signed()
+pub const E_FAIL: i32 = 0x8000_4005u32.cast_signed()
+pub const E_HANDLE: i32 = 0x8007_0006u32.cast_signed()
+pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32.cast_signed()
+pub const E_INVALIDARG: i32 = 0x8007_0057u32.cast_signed()
+pub const E_ILLEGAL_METHOD_CALL: i32 = 0x8000_000Eu32.cast_signed()
+pub const CLASS_E_NOAGGREGATION: i32 = 0x8004_0110u32.cast_signed()
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32.cast_signed()
+pub const DISP_E_MEMBERNOTFOUND: i32 = 0x8002_0003u32.cast_signed()
+pub const DISP_E_UNKNOWNNAME: i32 = 0x8002_0006u32.cast_signed()
+
+// Standard Win32 error codes used by `wintab32.dll`.
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+
+// Dense internal COM object face kind discriminants (not handle tags).
+pub const KIND_DINPUT_CF: u32 = 1u32
+pub const KIND_DI7_W: u32 = 2u32
+pub const KIND_DI7_A: u32 = 3u32
+pub const KIND_DIDEV_W: u32 = 4u32
+pub const KIND_DIDEV_A: u32 = 5u32
+pub const KIND_DPLAY_CF: u32 = 6u32
+pub const KIND_DP4_W: u32 = 7u32
+pub const KIND_DP4_A: u32 = 8u32
+pub const KIND_DP1: u32 = 9u32
+pub const KIND_DPL3_W: u32 = 10u32
+pub const KIND_DPL3_A: u32 = 11u32
+pub const KIND_DPNH_CF: u32 = 12u32
+pub const KIND_DPNH: u32 = 13u32
+pub const KIND_DPV_CF: u32 = 14u32
+pub const KIND_DPV_CLIENT: u32 = 15u32
+pub const KIND_DPV_SERVER: u32 = 16u32
+pub const KIND_DPV_TEST: u32 = 17u32
+pub const KIND_INK_CF: u32 = 18u32
+pub const KIND_INK_ENUM: u32 = 19u32
+pub const KIND_INK_RECO: u32 = 20u32
+pub const KIND_INK_RECT: u32 = 21u32
+
+// ---------------------------------------------------------------------------
+// GUID representation & standard COM IIDs
+// ---------------------------------------------------------------------------
+
+/// 16-byte Windows `GUID` in native little-endian field order.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub data1: u32 = 0u32
+    pub data2: u16 = 0u16
+    pub data3: u16 = 0u16
+    pub data4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub fn Guid.zero() -> Guid {
+    Guid.default()
+}
+
+pub fn Guid.new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+    Guid { data1, data2, data3, data4 }
+}
+
+pub fn Guid.is_zero(g: Guid) -> bool {
+    g.data1 == 0u32
+        && g.data2 == 0u16
+        && g.data3 == 0u16
+        && g.data4[0] == 0u8
+        && g.data4[1] == 0u8
+        && g.data4[2] == 0u8
+        && g.data4[3] == 0u8
+        && g.data4[4] == 0u8
+        && g.data4[5] == 0u8
+        && g.data4[6] == 0u8
+        && g.data4[7] == 0u8
+}
+
+pub fn Guid.from_le_bytes(b: [u8; 16]) -> Guid {
+    let d1 = b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+    let d2 = (b[4].to_u32() | (b[5].to_u32() << 8u32)).to_u16()
+    let d3 = (b[6].to_u32() | (b[7].to_u32() << 8u32)).to_u16()
+    Guid {
+        data1: d1
+        data2: d2
+        data3: d3
+        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+    }
+}
+
+pub fn Guid.to_le_bytes(g: Guid) -> [u8; 16] {
+    [
+        (g.data1 & 0xFFu32).to_u8()
+        ((g.data1 >> 8u32) & 0xFFu32).to_u8()
+        ((g.data1 >> 16u32) & 0xFFu32).to_u8()
+        ((g.data1 >> 24u32) & 0xFFu32).to_u8()
+        (g.data2 & 0xFFu16).to_u8()
+        ((g.data2 >> 8u16) & 0xFFu16).to_u8()
+        (g.data3 & 0xFFu16).to_u8()
+        ((g.data3 >> 8u16) & 0xFFu16).to_u8()
+        g.data4[0]
+        g.data4[1]
+        g.data4[2]
+        g.data4[3]
+        g.data4[4]
+        g.data4[5]
+        g.data4[6]
+        g.data4[7]
+    ]
+}
+
+pub fn iid_iunknown() -> Guid {
+    Guid.new(0x0000_0000u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+pub fn iid_iclassfactory() -> Guid {
+    Guid.new(0x0000_0001u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+pub fn iid_idispatch() -> Guid {
+    Guid.new(0x0002_0400u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+pub fn iid_ienum_variant() -> Guid {
+    Guid.new(0x0002_0404u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+
+// ---------------------------------------------------------------------------
+// Basic Win32 geometry, registration, state-error, and Win64 argument types
+// ---------------------------------------------------------------------------
+
+/// 16-byte Win32 `RECT`.
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn Rect.zero() -> Rect {
+    Rect.default()
+}
+
+/// 8-byte Win32 `POINT`.
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports_with_stats`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub named_inserted: u64 = 0u64
+    pub ordinal_inserted: u64 = 0u64
+    pub skipped: u64 = 0u64
+}
+
+/// Exported writable `.DataPtr` descriptor (`dplayx.dll!gdwDPlaySPRefCount`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `Gaming2State.new` / `with_dispatch_base`.
+@derive(Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Win64 integer/pointer, stack, and low-32-bit `XMM0..XMM3` arguments.
+///
+/// Exactly 6 exports in this slice (`ninput.dll`) pass single-precision `f32`
+/// arguments in Win64 `XMM` registers (zero `f64` inputs, zero `XMM0` returns):
+/// - `SetTapParameterInteractionContext(rcx, rdx, xmm2)`
+/// - `SetHoldParameterInteractionContext(rcx, rdx, xmm2)`
+/// - `SetTranslationParameterInteractionContext(rcx, rdx, xmm2)`
+/// - `SetInertiaParameterInteractionContext(rcx, rdx, xmm2)`
+/// - `SetMouseWheelParameterInteractionContext(rcx, rdx, xmm2)`
+/// - `SetPivotInteractionContext(rcx, xmm1, xmm2, xmm3)`
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` pointing at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+    pub xmm0_bits: u32 = 0u32
+    pub xmm1_bits: u32 = 0u32
+    pub xmm2_bits: u32 = 0u32
+    pub xmm3_bits: u32 = 0u32
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0_bits: 0u32, xmm1_bits: 0u32, xmm2_bits: 0u32, xmm3_bits: 0u32 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: low_u32(xmm0)
+        xmm1_bits: low_u32(xmm1)
+        xmm2_bits: low_u32(xmm2)
+        xmm3_bits: low_u32(xmm3)
+    }
+}
+
+pub fn Win64Args.from_host_call_f32(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: f32,
+    xmm1: f32,
+    xmm2: f32,
+    xmm3: f32,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: std.f32.to_bits(xmm0)
+        xmm1_bits: std.f32.to_bits(xmm1)
+        xmm2_bits: std.f32.to_bits(xmm2)
+        xmm3_bits: std.f32.to_bits(xmm3)
+    }
+}
+
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        frame.gpr[0]
+        frame.gpr[1]
+        frame.gpr[2]
+        frame.gpr[3]
+        rsp
+        frame.xmm[0]
+        frame.xmm[2]
+        frame.xmm[4]
+        frame.xmm[6]
+    )
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX]
+        ctx.gpr[win32_abi_core.RDX]
+        ctx.gpr[win32_abi_core.R8]
+        ctx.gpr[win32_abi_core.R9]
+        ctx.gpr[win32_abi_core.RSP]
+        ctx.xmm(0u64).low
+        ctx.xmm(1u64).low
+        ctx.xmm(2u64).low
+        ctx.xmm(3u64).low
+    )
+}
+
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bits = match index {
+        0u64 => a.xmm0_bits
+        1u64 => a.xmm1_bits
+        2u64 => a.xmm2_bits
+        3u64 => a.xmm3_bits
+        _ => a.u32_arg(index)
+    }
+    std.f32.from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, wrapping, checked, and float conversion helpers
+// ---------------------------------------------------------------------------
+
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn hr_ret(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+pub fn i32_ret(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+pub fn bool_ret(ok: bool) -> u64 {
+    if ok { 1u64 } else { 0u64 }
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { 0u32 }
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    clamp_i64_to_i32(s)
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    clamp_i64_to_i32(s)
+}
+
+pub fn sat_mul_i32(a: i32, b: i32) -> i32 {
+    let p = a.to_i64() * b.to_i64()
+    clamp_i64_to_i32(p)
+}
+
+pub fn abs_i32_to_u32(v: i32) -> u32 {
+    if v >= 0 { v.cast_unsigned() } else { (0i64 - v.to_i64()).to_u32() }
+}
+
+pub fn abs_i32_sat(v: i32) -> i32 {
+    if v == std.i32.MIN { std.i32.MAX } else if v < 0 { 0 - v } else { v }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else if v > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+pub fn wrap_neg_u32(a: u32) -> u32 { 0u32 - a }
+
+@overflow(wrap)
+pub fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+pub fn wrap_mul_i32(a: i32, b: i32) -> i32 { a * b }
+
+@overflow(wrap)
+pub fn wrap_neg_i32(a: i32) -> i32 { 0 - a }
+
+@overflow(wrap)
+pub fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+/// Overflow-safe `floor((a * 1000) / d)` saturated to `u64::MAX` (`d > 0`).
+pub fn mul_1000_div_u64_sat(a: u64, d: u64) -> u64 {
+    if d == 0u64 { return std.u64.MAX }
+    let q = a / d
+    let r = a % d
+    let q_hi = if q > std.u64.MAX / 1000u64 { return std.u64.MAX } else { q * 1000u64 }
+    // Compute `(r * 1000) / d` without overflow via 96-bit `(rem_hi, rem_lo)` long division.
+    let lo_part = r & 0xFFFF_FFFFu64
+    let hi_part = r >> 32u64
+    let p_lo = lo_part * 1000u64
+    let p_mid = hi_part * 1000u64 + (p_lo >> 32u64)
+    let rem_lo = (p_lo & 0xFFFF_FFFFu64) | ((p_mid & 0xFFFF_FFFFu64) << 32u64)
+    let rem_hi = p_mid >> 32u64
+    if rem_hi == 0u64 {
+        return sat_add_u64(q_hi, rem_lo / d)
+    }
+    let cur_rem = rem_hi
+    let cur_q = 0u64
+    for bit_i in 0u64..64u64 {
+        let shift = 63u64 - bit_i
+        let bit = (rem_lo >> shift) & 1u64
+        let overflowed = (cur_rem >> 63u64) != 0u64
+        cur_rem = ((cur_rem & 0x7FFF_FFFF_FFFF_FFFFu64) << 1u64) | bit
+        cur_q = cur_q << 1u64
+        if overflowed || cur_rem >= d {
+            cur_rem = wrap_sub_u64(cur_rem, d)
+            cur_q = cur_q | 1u64
+        }
+    }
+    sat_add_u64(q_hi, cur_q)
+}
+
+pub fn f64_to_i32_sat(v: f64) -> i32 {
+    if std.f64.is_nan(v) { return 0 }
+    v.to_i32_sat()
+}
+
+pub fn f64_to_u32_sat(v: f64) -> u32 {
+    if std.f64.is_nan(v) || v <= 0.0f64 { return 0u32 }
+    if v >= std.u32.MAX.to_f64() { return std.u32.MAX }
+    v.to_u32()
+}
+
+pub fn f64_ceil(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return v }
+    let fl = std.f64.floor(v)
+    if fl < v { fl + 1.0f64 } else { fl }
+}
+
+pub fn f64_trunc(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return v }
+    if v >= 0.0f64 { std.f64.floor(v) } else { 0.0f64 - std.f64.floor(0.0f64 - v) }
+}
+
+pub fn f32_fract(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return std.f32.NAN }
+    v - f64_trunc(v.to_f64()).to_f32()
+}

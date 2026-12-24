@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dinput.rs and Wine 11.23 dlls/dinput/
+// (LGPL-2.1-or-later).
+// Copyright 1998 Marcus Meissner, 1998-2000 Lionel Ulmer, 2000-2002 TransGaming
+// Technologies Inc., 2004 Robert Reif, 2005 Raphael Junqueira, 2006-2007 Vitaliy
+// Margolen, 2011 Andrew Nguyen, 2011 Lucas Fialho Zawacki, 2015 Christian Costa,
+// 2015 Michael Müller, 2015 Sebastian Lackner, 2021-2022 Rémi Bernon for CodeWeavers.
+
+/// `dinput.dll`: Legacy DirectInput 1-7 COM runtime (7 exports; zero overlap
+/// with `win32_dinput`'s `dinput8.dll`). Bridges to the host `dinput8` COM
+/// backend and XInput slot probes via `Gaming2Host` (fail-closed under
+/// `.Unavailable`).
+///
+/// Multi-interface COM objects with canonical `IUnknown` at offset `+0`:
+/// - `IDirectInput{,2,7}W` (`+0`) / `IDirectInput{,2,7}A` (`+8`), 10 slots each.
+/// - `IDirectInputDevice{,2,7}W` (`+0`) / `IDirectInputDevice{,2,7}A` (`+8`), 29 slots each.
+/// - `IClassFactory` (5 slots) for `CLSID_DirectInput` and `CLSID_DirectInputDevice`.
+namespace win32_t3_gaming_2
+
+pub const DI_OK: i32 = 0
+pub const DI_NOTATTACHED: i32 = 1
+pub const DIERR_DEVICENOTREG: i32 = 0x8004_0154u32.cast_signed()
+pub const DIERR_UNSUPPORTED: i32 = E_NOTIMPL
+pub const DIERR_INVALIDPARAM: i32 = E_INVALIDARG
+pub const DIERR_NOINTERFACE: i32 = E_NOINTERFACE
+pub const DIERR_NOTINITIALIZED: i32 = 0x8007_0015u32.cast_signed()
+pub const DIERR_OLDDIRECTINPUTVERSION: i32 = 0x8007_047Eu32.cast_signed()
+pub const DIERR_BETADIRECTINPUTVERSION: i32 = 0x8007_0481u32.cast_signed()
+
+priv const DIRECTINPUT_VERSION_300: u32 = 0x0300u32
+priv const DIRECTINPUT_VERSION_500: u32 = 0x0500u32
+priv const DIRECTINPUT_VERSION_50A: u32 = 0x050Au32
+priv const DIRECTINPUT_VERSION_5B2: u32 = 0x05B2u32
+priv const DIRECTINPUT_VERSION_602: u32 = 0x0602u32
+priv const DIRECTINPUT_VERSION_61A: u32 = 0x061Au32
+priv const DIRECTINPUT_VERSION_700: u32 = 0x0700u32
+
+priv const DIDEVTYPE_ALL: u32 = 0u32
+priv const DIDEVTYPE_JOYSTICK: u32 = 4u32
+priv const LEGACY_GAMEPAD_DEVTYPE: u32 = 4u32 | (4u32 << 8u32)
+
+priv const DIEDFL_ATTACHEDONLY: u32 = 0x0000_0001u32
+priv const DIEDFL_FORCEFEEDBACK: u32 = 0x0000_0100u32
+priv const DIEDFL_INCLUDEALIASES: u32 = 0x0001_0000u32
+priv const DIEDFL_INCLUDEPHANTOMS: u32 = 0x0002_0000u32
+priv const DIEDFL_VALID_V7: u32 = DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK | DIEDFL_INCLUDEALIASES | DIEDFL_INCLUDEPHANTOMS
+
+priv const XUSER_MAX_COUNT: u32 = 4u32
+priv const GAMEPAD_VIDPID: u32 = (0x028Eu32 << 16u32) | 0x045Eu32
+priv const DI_MAX_PATH: u64 = 260u64
+priv const DIDEVICEINSTANCEA_SIZE: u64 = 580u64
+priv const DIDEVICEINSTANCEW_SIZE: u64 = 1100u64
+
+priv const DI_FACTORY_DI: u32 = 1u32
+priv const DI_FACTORY_DEV: u32 = 2u32
+
+pub fn clsid_directinput() -> Guid {
+    Guid.new(0x25e6_09e0u32, 0xb259u16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn clsid_directinput_device() -> Guid {
+    Guid.new(0x25e6_09e1u32, 0xb259u16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput_a() -> Guid {
+    Guid.new(0x8952_1360u32, 0xaa8au16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput_w() -> Guid {
+    Guid.new(0x8952_1361u32, 0xaa8au16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput2_a() -> Guid {
+    Guid.new(0x5944_e662u32, 0xaa8au16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput2_w() -> Guid {
+    Guid.new(0x5944_e663u32, 0xaa8au16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput7_a() -> Guid {
+    Guid.new(0x9a4c_b684u32, 0x236du16, 0x11d3u16, [0x8eu8, 0x9du8, 0x00u8, 0xc0u8, 0x4fu8, 0x68u8, 0x44u8, 0xaeu8])
+}
+
+pub fn iid_idirectinput7_w() -> Guid {
+    Guid.new(0x9a4c_b685u32, 0x236du16, 0x11d3u16, [0x8eu8, 0x9du8, 0x00u8, 0xc0u8, 0x4fu8, 0x68u8, 0x44u8, 0xaeu8])
+}
+
+pub fn iid_idirectinput_device_a() -> Guid {
+    Guid.new(0x5944_e680u32, 0xc92eu16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput_device_w() -> Guid {
+    Guid.new(0x5944_e681u32, 0xc92eu16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput_device2_a() -> Guid {
+    Guid.new(0x5944_e682u32, 0xc92eu16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput_device2_w() -> Guid {
+    Guid.new(0x5944_e683u32, 0xc92eu16, 0x11cfu16, [0xbfu8, 0xc7u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8])
+}
+
+pub fn iid_idirectinput_device7_a() -> Guid {
+    Guid.new(0x57d7_c6bcu32, 0x2356u16, 0x11d3u16, [0x8eu8, 0x9du8, 0x00u8, 0xc0u8, 0x4fu8, 0x68u8, 0x44u8, 0xaeu8])
+}
+
+pub fn iid_idirectinput_device7_w() -> Guid {
+    Guid.new(0x57d7_c6bdu32, 0x2356u16, 0x11d3u16, [0x8eu8, 0x9du8, 0x00u8, 0xc0u8, 0x4fu8, 0x68u8, 0x44u8, 0xaeu8])
+}
+
+pub fn iid_idirectinput_device8_a() -> Guid {
+    Guid.new(0x54d4_1080u32, 0xdc15u16, 0x4833u16, [0xa4u8, 0x1bu8, 0x74u8, 0x8fu8, 0x73u8, 0xa3u8, 0x81u8, 0x79u8])
+}
+
+priv fn di_gamepad_product_guid() -> Guid {
+    Guid.new(GAMEPAD_VIDPID, 0u16, 0u16, [0u8, 0u8, 'P', 'I', 'D', 'V', 'I', 'D'])
+}
+
+pub fn di_slot_guid(slot: u32) -> Guid {
+    Guid.new(0xD108_0000u32, 0u16, 0u16, [0u8, 0u8, 'P', 'A', 'D', 0u8, 0u8, slot.to_u8()])
+}
+
+priv fn di_slot_instance_name(slot: u32) -> str {
+    match slot {
+        0u32 => "Controller (Gamepad 1)"
+        1u32 => "Controller (Gamepad 2)"
+        2u32 => "Controller (Gamepad 3)"
+        _ => "Controller (Gamepad 4)"
+    }
+}
+
+priv fn di_is_ansi(iid: Guid) -> bool {
+    iid == iid_idirectinput_a() || iid == iid_idirectinput2_a() || iid == iid_idirectinput7_a()
+}
+
+priv fn di_is_wide(iid: Guid) -> bool {
+    iid == iid_idirectinput_w() || iid == iid_idirectinput2_w() || iid == iid_idirectinput7_w()
+}
+
+priv fn di_dev_is_ansi(iid: Guid) -> bool {
+    iid == iid_idirectinput_device_a()
+        || iid == iid_idirectinput_device2_a()
+        || iid == iid_idirectinput_device7_a()
+}
+
+priv fn di_dev_is_wide(iid: Guid) -> bool {
+    iid == iid_idirectinput_device_w()
+        || iid == iid_idirectinput_device2_w()
+        || iid == iid_idirectinput_device7_w()
+}
+
+priv fn di_check_legacy_version(version: u32) -> i32 {
+    if version == 0u32 { return DIERR_NOTINITIALIZED }
+    if version > DIRECTINPUT_VERSION_700 { return DIERR_OLDDIRECTINPUTVERSION }
+    match version {
+        DIRECTINPUT_VERSION_300
+        | DIRECTINPUT_VERSION_500
+        | DIRECTINPUT_VERSION_50A
+        | DIRECTINPUT_VERSION_5B2
+        | DIRECTINPUT_VERSION_602
+        | DIRECTINPUT_VERSION_61A
+        | DIRECTINPUT_VERSION_700 => DI_OK
+        _ => DIERR_BETADIRECTINPUTVERSION
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DirectInput7Obj {
+    pub va: u64
+    pub refs: u32
+    pub version: u32
+    pub di8_w: u64
+    pub di8_a: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LegacyDeviceObj {
+    pub va: u64
+    pub refs: u32
+    pub version: u32
+    pub dev_w: u64
+    pub dev_a: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DInputCfObj {
+    pub va: u64
+    pub refs: u32
+    pub factory_kind: u32
+}
+
+pub struct DInputState {
+    pub live_objects: u32
+    pub server_locks: u32
+    pub gamepad_started: bool
+    pub di7: Map<u32, DirectInput7Obj>
+    pub devices: Map<u32, LegacyDeviceObj>
+    pub factories: Map<u32, DInputCfObj>
+}
+
+pub fn DInputState.new() -> DInputState {
+    DInputState {
+        live_objects: 0u32
+        server_locks: 0u32
+        gamepad_started: false
+        di7: Map.new()
+        devices: Map.new()
+        factories: Map.new()
+    }
+}
+
+priv fn di_ensure_gamepad_started(mut st: Gaming2State) needs { Gaming2Host } {
+    if !st.dinput.gamepad_started {
+        st.dinput.gamepad_started = true
+        Gaming2Host.start_gamepad()
+    }
+}
+
+priv fn di_create_di8_backend(wide: bool) -> u64 needs { Gaming2Host } {
+    match Gaming2Host.direct_input8_create(wide) {
+        .Ok(ptr) => ptr
+        .Err(_) => 0u64
+    }
+}
+
+priv fn di_create_di8_device_pair(
+    mut st: Gaming2State,
+    g: Guid,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let di8_w = match Gaming2Host.direct_input8_create(true) {
+        .Ok(p) if p != 0u64 => p
+        .Ok(_) => return .Err(E_FAIL)
+        .Err(hr) => return .Err(hr)
+    }
+    // Scratch: +0 guid (16B), +16 out_ptr (8B), +24 iid_dev8a (16B).
+    let scratch = heap_alloc(mut st, 40u64)
+    if scratch == 0u64 {
+        com_call_release(di8_w)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let _ = guest_wr_guid(scratch, g)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let hr_w = com_call_slot4(di8_w, 3u64, scratch, scratch + 16u64, 0u64, 0u64)
+    let dev_w = guest_rd_u64(scratch + 16u64) ?? 0u64
+    com_call_release(di8_w)
+    if hr_w != DI_OK || dev_w == 0u64 {
+        heap_free(mut st, scratch)
+        return .Err(if hr_w != DI_OK { hr_w } else { DIERR_DEVICENOTREG })
+    }
+    let _ = guest_wr_guid(scratch + 24u64, iid_idirectinput_device8_a())
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let hr_a = com_call_slot4(dev_w, 0u64, scratch + 24u64, scratch + 16u64, 0u64, 0u64)
+    let dev_a = guest_rd_u64(scratch + 16u64) ?? 0u64
+    heap_free(mut st, scratch)
+    if hr_a != DI_OK || dev_a == 0u64 {
+        com_call_release(dev_w)
+        return .Err(if hr_a != DI_OK { hr_a } else { DIERR_DEVICENOTREG })
+    }
+    .Ok((dev_w, dev_a))
+}
+
+// --- LegacyDeviceObj (IDirectInputDevice{,2,7}{W,A}, 29 slots each) ---
+
+priv fn di_new_device(
+    mut st: Gaming2State,
+    version: u32,
+    dev_w: u64,
+    dev_a: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = com_alloc2(mut st, VT_DIDEV_W_BASE, KIND_DIDEV_W, VT_DIDEV_A_BASE, KIND_DIDEV_A, id)
+    if va == 0u64 { return 0u64 }
+    st.dinput.live_objects = sat_add_u32(st.dinput.live_objects, 1u32)
+    st.dinput.devices.insert(id, LegacyDeviceObj { va, refs: 1u32, version, dev_w, dev_a })
+    va
+}
+
+priv fn di_dev_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if iid != iid_iunknown() && !di_dev_is_wide(iid) && !di_dev_is_ansi(iid) {
+        return DIERR_NOINTERFACE
+    }
+    let .Some(dev) = st.dinput.devices.remove(id) else { return DIERR_INVALIDPARAM }
+    let out_va = if iid == iid_iunknown() || di_dev_is_wide(iid) { dev.va } else { dev.va + 8u64 }
+    st.dinput.devices.insert(id, LegacyDeviceObj {
+        va: dev.va
+        refs: sat_add_u32(dev.refs, 1u32)
+        version: dev.version
+        dev_w: dev.dev_w
+        dev_a: dev.dev_a
+    })
+    let _ = guest_wr_u64(ppv, out_va)
+    DI_OK
+}
+
+priv fn di_dev_add_ref(mut st: Gaming2State, id: u32) -> u32 {
+    let .Some(dev) = st.dinput.devices.remove(id) else { return 0u32 }
+    let nr = sat_add_u32(dev.refs, 1u32)
+    st.dinput.devices.insert(id, LegacyDeviceObj {
+        va: dev.va
+        refs: nr
+        version: dev.version
+        dev_w: dev.dev_w
+        dev_a: dev.dev_a
+    })
+    nr
+}
+
+priv fn di_dev_release(mut st: Gaming2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(dev) = st.dinput.devices.remove(id) else { return 0u32 }
+    if dev.refs <= 1u32 {
+        st.dinput.live_objects = sat_sub_u32(st.dinput.live_objects, 1u32)
+        com_free2(mut st, dev.va)
+        if dev.dev_w != 0u64 { com_call_release(dev.dev_w) }
+        if dev.dev_a != 0u64 { com_call_release(dev.dev_a) }
+        return 0u32
+    }
+    let nr = dev.refs - 1u32
+    st.dinput.devices.insert(id, LegacyDeviceObj {
+        va: dev.va
+        refs: nr
+        version: dev.version
+        dev_w: dev.dev_w
+        dev_a: dev.dev_a
+    })
+    nr
+}
+
+priv fn di_dev_backend(st: Gaming2State, id: u32, wide: bool) -> u64 {
+    let .Some(dev) = st.dinput.devices.get_cloned(id) else { return 0u64 }
+    if wide { dev.dev_w } else { dev.dev_a }
+}
+
+priv fn di_dev_get_capabilities(
+    mut st: Gaming2State,
+    id: u32,
+    wide: bool,
+    caps_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if caps_ptr == 0u64 { return E_POINTER }
+    let backend = di_dev_backend(st, id, wide)
+    if backend == 0u64 { return DIERR_NOTINITIALIZED }
+    let .Some(req_size) = guest_rd_u32(caps_ptr) else { return E_POINTER }
+    if req_size != 24u32 && req_size != 44u32 { return DIERR_INVALIDPARAM }
+    let tmp = heap_alloc(mut st, 44u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u32(tmp, 44u32)
+    let hr = com_call_slot4(backend, 3u64, tmp, 0u64, 0u64, 0u64)
+    if hr == DI_OK {
+        let _ = guest_wr_u32(tmp, req_size)
+        let _ = guest_wr_u32(tmp + 8u64, LEGACY_GAMEPAD_DEVTYPE)
+        if guest_rd_bytes(tmp, req_size.to_u64()) is .Some(raw) {
+            let _ = guest_wr_bytes(caps_ptr, raw.view_of())
+        }
+    }
+    heap_free(mut st, tmp)
+    hr
+}
+
+priv fn di_dev_initialize(
+    mut st: Gaming2State,
+    id: u32,
+    hinst: u64,
+    version: u32,
+    rguid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if hinst == 0u64 { return DIERR_INVALIDPARAM }
+    let vhr = di_check_legacy_version(version)
+    if vhr != DI_OK { return vhr }
+    let .Some(g) = guest_rd_guid(rguid) else { return E_POINTER }
+    let .Some(cur) = st.dinput.devices.get_cloned(id) else { return DIERR_INVALIDPARAM }
+    if cur.dev_w == 0u64 {
+        di_ensure_gamepad_started(mut st)
+        let pair = match di_create_di8_device_pair(mut st, g) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let .Some(dev) = st.dinput.devices.remove(id) else {
+            com_call_release(pair.0)
+            com_call_release(pair.1)
+            return DIERR_INVALIDPARAM
+        }
+        st.dinput.devices.insert(id, LegacyDeviceObj {
+            va: dev.va
+            refs: dev.refs
+            version
+            dev_w: pair.0
+            dev_a: pair.1
+        })
+    } else {
+        let .Some(dev) = st.dinput.devices.remove(id) else { return DIERR_INVALIDPARAM }
+        st.dinput.devices.insert(id, LegacyDeviceObj {
+            va: dev.va
+            refs: dev.refs
+            version
+            dev_w: dev.dev_w
+            dev_a: dev.dev_a
+        })
+    }
+    DI_OK
+}
+
+pub fn dispatch_didev_slot(
+    mut st: Gaming2State,
+    wide: bool,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let kind = if wide { KIND_DIDEV_W } else { KIND_DIDEV_A }
+    let .Some(id) = lookup_face(st, a.rcx, kind) else {
+        return match slot {
+            0u64 => {
+                if a.r8 == 0u64 { hr_ret(E_POINTER) } else {
+                    let _ = guest_wr_u64(a.r8, 0u64)
+                    hr_ret(DIERR_INVALIDPARAM)
+                }
+            }
+            1u64 | 2u64 => 0u64
+            _ => hr_ret(DIERR_INVALIDPARAM)
+        }
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_ret(E_POINTER) }
+            hr_ret(di_dev_qi(mut st, id, iid, a.r8))
+        }
+        1u64 => di_dev_add_ref(mut st, id).to_u64()
+        2u64 => di_dev_release(mut st, id).to_u64()
+        3u64 => hr_ret(di_dev_get_capabilities(mut st, id, wide, a.rdx))
+        15u64 => {
+            let backend = di_dev_backend(st, id, wide)
+            if backend == 0u64 { return hr_ret(DIERR_NOTINITIALIZED) }
+            let hr = com_call_slot4(backend, 15u64, a.rdx, 0u64, 0u64, 0u64)
+            if hr == DI_OK && a.rdx != 0u64 {
+                let _ = guest_wr_u32(a.rdx + 36u64, LEGACY_GAMEPAD_DEVTYPE)
+            }
+            hr_ret(hr)
+        }
+        17u64 => hr_ret(di_dev_initialize(mut st, id, a.rdx, a.u32_arg(2u64), a.r9))
+        _ if slot < VT_DIDEV_LEN => {
+            let backend = di_dev_backend(st, id, wide)
+            if backend == 0u64 { return hr_ret(DIERR_NOTINITIALIZED) }
+            hr_ret(com_call_slot4(backend, slot, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// --- DirectInput7Obj (IDirectInput{,2,7}{W,A}, 10 slots each) ---
+
+priv fn di_new_di7(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = com_alloc2(mut st, VT_DI7_W_BASE, KIND_DI7_W, VT_DI7_A_BASE, KIND_DI7_A, id)
+    if va == 0u64 { return 0u64 }
+    st.dinput.live_objects = sat_add_u32(st.dinput.live_objects, 1u32)
+    st.dinput.di7.insert(id, DirectInput7Obj { va, refs: 1u32, version: 0u32, di8_w: 0u64, di8_a: 0u64 })
+    va
+}
+
+priv fn di7_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if iid != iid_iunknown() && !di_is_wide(iid) && !di_is_ansi(iid) {
+        return DIERR_NOINTERFACE
+    }
+    let .Some(obj) = st.dinput.di7.remove(id) else { return DIERR_INVALIDPARAM }
+    let out_va = if iid == iid_iunknown() || di_is_wide(iid) { obj.va } else { obj.va + 8u64 }
+    st.dinput.di7.insert(id, DirectInput7Obj {
+        va: obj.va
+        refs: sat_add_u32(obj.refs, 1u32)
+        version: obj.version
+        di8_w: obj.di8_w
+        di8_a: obj.di8_a
+    })
+    let _ = guest_wr_u64(ppv, out_va)
+    DI_OK
+}
+
+priv fn di7_add_ref(mut st: Gaming2State, id: u32) -> u32 {
+    let .Some(obj) = st.dinput.di7.remove(id) else { return 0u32 }
+    let nr = sat_add_u32(obj.refs, 1u32)
+    st.dinput.di7.insert(id, DirectInput7Obj {
+        va: obj.va
+        refs: nr
+        version: obj.version
+        di8_w: obj.di8_w
+        di8_a: obj.di8_a
+    })
+    nr
+}
+
+priv fn di7_release(mut st: Gaming2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(obj) = st.dinput.di7.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        st.dinput.live_objects = sat_sub_u32(st.dinput.live_objects, 1u32)
+        com_free2(mut st, obj.va)
+        if obj.di8_w != 0u64 { com_call_release(obj.di8_w) }
+        if obj.di8_a != 0u64 { com_call_release(obj.di8_a) }
+        return 0u32
+    }
+    let nr = obj.refs - 1u32
+    st.dinput.di7.insert(id, DirectInput7Obj {
+        va: obj.va
+        refs: nr
+        version: obj.version
+        di8_w: obj.di8_w
+        di8_a: obj.di8_a
+    })
+    nr
+}
+
+priv fn di7_initialize(
+    mut st: Gaming2State,
+    id: u32,
+    hinst: u64,
+    version: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if hinst == 0u64 { return DIERR_INVALIDPARAM }
+    let vhr = di_check_legacy_version(version)
+    if vhr != DI_OK { return vhr }
+    di_ensure_gamepad_started(mut st)
+    let new_w = di_create_di8_backend(true)
+    let new_a = di_create_di8_backend(false)
+    let .Some(obj) = st.dinput.di7.remove(id) else {
+        if new_w != 0u64 { com_call_release(new_w) }
+        if new_a != 0u64 { com_call_release(new_a) }
+        return DIERR_INVALIDPARAM
+    }
+    let ver = if obj.version == 0u32 { version } else { obj.version }
+    let (keep_w, drop_w) = if obj.di8_w == 0u64 { (new_w, 0u64) } else { (obj.di8_w, new_w) }
+    let (keep_a, drop_a) = if obj.di8_a == 0u64 { (new_a, 0u64) } else { (obj.di8_a, new_a) }
+    st.dinput.di7.insert(id, DirectInput7Obj {
+        va: obj.va
+        refs: obj.refs
+        version: ver
+        di8_w: keep_w
+        di8_a: keep_a
+    })
+    if drop_w != 0u64 { com_call_release(drop_w) }
+    if drop_a != 0u64 { com_call_release(drop_a) }
+    DI_OK
+}
+
+priv fn di7_create_device_ex(
+    mut st: Gaming2State,
+    id: u32,
+    rguid: u64,
+    want_iid: Guid,
+    out_ptr: u64,
+    outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if out_ptr == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_ptr, 0u64)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(g) = guest_rd_guid(rguid) else { return E_POINTER }
+    let .Some(obj) = st.dinput.di7.get_cloned(id) else { return DIERR_INVALIDPARAM }
+    if obj.version == 0u32 { return DIERR_NOTINITIALIZED }
+    di_ensure_gamepad_started(mut st)
+    let pair = match di_create_di8_device_pair(mut st, g) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let dev_va = di_new_device(mut st, obj.version, pair.0, pair.1)
+    if dev_va == 0u64 {
+        com_call_release(pair.0)
+        com_call_release(pair.1)
+        return E_OUTOFMEMORY
+    }
+    let .Some(dev_id) = lookup_face(st, dev_va, KIND_DIDEV_W) else { return E_FAIL }
+    let hr = di_dev_qi(mut st, dev_id, want_iid, out_ptr)
+    let _ = di_dev_release(mut st, dev_id)
+    hr
+}
+
+priv fn di7_stage_instance(mut st: Gaming2State, slot: u32, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if wide { DIDEVICEINSTANCEW_SIZE } else { DIDEVICEINSTANCEA_SIZE }
+    let va = heap_alloc(mut st, sz)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u32(va, sz.to_u32())
+    let _ = guest_wr_guid(va + 4u64, di_slot_guid(slot))
+    let _ = guest_wr_guid(va + 20u64, di_gamepad_product_guid())
+    let _ = guest_wr_u32(va + 36u64, LEGACY_GAMEPAD_DEVTYPE)
+    let inst_name = di_slot_instance_name(slot)
+    if wide {
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(va + 40u64, DI_MAX_PATH, inst_name)).is_ok()
+        let _ = (try win32_rt_base.write_wstr_u16_trunc(va + 560u64, DI_MAX_PATH, "GameController Gamepad")).is_ok()
+        let _ = guest_wr_u16(va + 1096u64, 0x01u16)
+        let _ = guest_wr_u16(va + 1098u64, 0x05u16)
+    } else {
+        let _ = (try win32_rt_base.write_cstr_u8_trunc(va + 40u64, DI_MAX_PATH, inst_name)).is_ok()
+        let _ = (try win32_rt_base.write_cstr_u8_trunc(va + 300u64, DI_MAX_PATH, "GameController Gamepad")).is_ok()
+        let _ = guest_wr_u16(va + 576u64, 0x01u16)
+        let _ = guest_wr_u16(va + 578u64, 0x05u16)
+    }
+    va
+}
+
+priv fn di7_enum_devices(
+    mut st: Gaming2State,
+    id: u32,
+    wide: bool,
+    dev_type: u32,
+    cb: u64,
+    pv_ref: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if cb == 0u64 { return DIERR_INVALIDPARAM }
+    if dev_type > DIDEVTYPE_JOYSTICK || (flags & (std.u32.MAX ^ DIEDFL_VALID_V7)) != 0u32 { return DIERR_INVALIDPARAM }
+    let .Some(obj) = st.dinput.di7.get_cloned(id) else { return DIERR_INVALIDPARAM }
+    if obj.version == 0u32 { return DIERR_NOTINITIALIZED }
+    di_ensure_gamepad_started(mut st)
+    if (flags & DIEDFL_FORCEFEEDBACK) != 0u32
+        || (dev_type != DIDEVTYPE_ALL && dev_type != DIDEVTYPE_JOYSTICK)
+    {
+        return DI_OK
+    }
+    for slot in 0u32..XUSER_MAX_COUNT {
+        if !Gaming2Host.xinput_slot_connected(slot) { continue }
+        let inst_va = di7_stage_instance(mut st, slot, wide)
+        if inst_va == 0u64 { return E_OUTOFMEMORY }
+        let rv = Gaming2Host.call_guest6(cb, inst_va, pv_ref, 0u64, 0u64, 0u64, 0u64)
+        heap_free(mut st, inst_va)
+        match rv {
+            .Some(v) if low_u32(v) != 0u32 => {}
+            _ => break
+        }
+    }
+    DI_OK
+}
+
+pub fn dispatch_di7_slot(
+    mut st: Gaming2State,
+    wide: bool,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let kind = if wide { KIND_DI7_W } else { KIND_DI7_A }
+    let .Some(id) = lookup_face(st, a.rcx, kind) else {
+        return match slot {
+            0u64 => {
+                if a.r8 == 0u64 { hr_ret(E_POINTER) } else {
+                    let _ = guest_wr_u64(a.r8, 0u64)
+                    hr_ret(DIERR_INVALIDPARAM)
+                }
+            }
+            1u64 | 2u64 => 0u64
+            _ => hr_ret(DIERR_INVALIDPARAM)
+        }
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_ret(E_POINTER) }
+            hr_ret(di7_qi(mut st, id, iid, a.r8))
+        }
+        1u64 => di7_add_ref(mut st, id).to_u64()
+        2u64 => di7_release(mut st, id).to_u64()
+        3u64 => {
+            let iid = if wide { iid_idirectinput_device_w() } else { iid_idirectinput_device_a() }
+            hr_ret(di7_create_device_ex(mut st, id, a.rdx, iid, a.r8, a.r9))
+        }
+        4u64 => hr_ret(di7_enum_devices(mut st, id, wide, a.u32_arg(1u64), a.r8, a.r9, a.u32_arg(4u64)))
+        5u64 => {
+            let .Some(g) = guest_rd_guid(a.rdx) else { return hr_ret(E_POINTER) }
+            let .Some(obj) = st.dinput.di7.get_cloned(id) else { return hr_ret(DIERR_INVALIDPARAM) }
+            if obj.version == 0u32 { return hr_ret(DIERR_NOTINITIALIZED) }
+            di_ensure_gamepad_started(mut st)
+            for s in 0u32..XUSER_MAX_COUNT {
+                if di_slot_guid(s) == g && Gaming2Host.xinput_slot_connected(s) {
+                    return hr_ret(DI_OK)
+                }
+            }
+            hr_ret(DI_NOTATTACHED)
+        }
+        6u64 => {
+            if a.u32_arg(2u64) != 0u32 { return hr_ret(DIERR_INVALIDPARAM) }
+            let .Some(obj) = st.dinput.di7.get_cloned(id) else { return hr_ret(DIERR_INVALIDPARAM) }
+            if obj.version == 0u32 { hr_ret(DIERR_NOTINITIALIZED) } else { hr_ret(DIERR_UNSUPPORTED) }
+        }
+        7u64 => hr_ret(di7_initialize(mut st, id, a.rdx, a.u32_arg(2u64)))
+        8u64 => {
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hr_ret(DIERR_INVALIDPARAM) }
+            let .Some(obj) = st.dinput.di7.get_cloned(id) else { return hr_ret(DIERR_INVALIDPARAM) }
+            if obj.version == 0u32 { return hr_ret(DIERR_NOTINITIALIZED) }
+            let backend = if wide { obj.di8_w } else { obj.di8_a }
+            if backend == 0u64 { return hr_ret(DIERR_DEVICENOTREG) }
+            hr_ret(com_call_slot4(backend, 8u64, a.rdx, a.r8, a.r9, 0u64))
+        }
+        9u64 => {
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            let .Some(iid) = guest_rd_guid(a.r8) else { return hr_ret(E_POINTER) }
+            hr_ret(di7_create_device_ex(mut st, id, a.rdx, iid, a.r9, a.arg(4u64)))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// --- IClassFactory (5 slots) & DLL Exports ---
+
+priv fn di_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DINPUT_CF) else { return DIERR_INVALIDPARAM }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_iclassfactory() {
+        let .Some(cf) = st.dinput.factories.remove(id) else { return DIERR_INVALIDPARAM }
+        st.dinput.factories.insert(id, DInputCfObj {
+            va: cf.va
+            refs: sat_add_u32(cf.refs, 1u32)
+            factory_kind: cf.factory_kind
+        })
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn di_cf_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DINPUT_CF) else { return 0u32 }
+    let .Some(cf) = st.dinput.factories.remove(id) else { return 0u32 }
+    if cf.refs <= 1u32 {
+        com_free1(mut st, cf.va)
+        return 0u32
+    }
+    let nr = cf.refs - 1u32
+    st.dinput.factories.insert(id, DInputCfObj { va: cf.va, refs: nr, factory_kind: cf.factory_kind })
+    nr
+}
+
+pub fn dispatch_dinput_cf_slot(
+    mut st: Gaming2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match slot {
+        0u64 => hr_ret(di_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DINPUT_CF) else { return 0u64 }
+            let .Some(cf) = st.dinput.factories.remove(id) else { return 0u64 }
+            let nr = sat_add_u32(cf.refs, 1u32)
+            st.dinput.factories.insert(id, DInputCfObj { va: cf.va, refs: nr, factory_kind: cf.factory_kind })
+            nr.to_u64()
+        }
+        2u64 => di_cf_release(mut st, a.rcx).to_u64()
+        3u64 => {
+            let ppv = a.r9
+            if ppv == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(ppv, 0u64)
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DINPUT_CF) else { return hr_ret(DIERR_INVALIDPARAM) }
+            let .Some(cf) = st.dinput.factories.get_cloned(id) else { return hr_ret(DIERR_INVALIDPARAM) }
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            let .Some(iid) = guest_rd_guid(a.r8) else { return hr_ret(E_POINTER) }
+            if cf.factory_kind == DI_FACTORY_DI {
+                let va = di_new_di7(mut st)
+                if va == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+                let .Some(oid) = lookup_face(st, va, KIND_DI7_W) else { return hr_ret(E_FAIL) }
+                let hr = di7_qi(mut st, oid, iid, ppv)
+                let _ = di7_release(mut st, oid)
+                hr_ret(hr)
+            } else {
+                let va = di_new_device(mut st, 0u32, 0u64, 0u64)
+                if va == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+                let .Some(oid) = lookup_face(st, va, KIND_DIDEV_W) else { return hr_ret(E_FAIL) }
+                let hr = di_dev_qi(mut st, oid, iid, ppv)
+                let _ = di_dev_release(mut st, oid)
+                hr_ret(hr)
+            }
+        }
+        4u64 => {
+            if a.i32_arg(1u64) != 0 {
+                st.dinput.server_locks = sat_add_u32(st.dinput.server_locks, 1u32)
+            } else {
+                st.dinput.server_locks = sat_sub_u32(st.dinput.server_locks, 1u32)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+pub fn dinput_create_ex_guid(
+    mut st: Gaming2State,
+    hinst: u64,
+    version: u32,
+    g: Guid,
+    out_ptr: u64,
+    outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if out_ptr == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_ptr, 0u64)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !di_is_ansi(g) && !di_is_wide(g) { return DIERR_NOINTERFACE }
+    let va = di_new_di7(mut st)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let .Some(oid) = lookup_face(st, va, KIND_DI7_W) else { return E_FAIL }
+    let hr_init = di7_initialize(mut st, oid, hinst, version)
+    if hr_init != DI_OK {
+        let _ = di7_release(mut st, oid)
+        return hr_init
+    }
+    let hr = di7_qi(mut st, oid, g, out_ptr)
+    let _ = di7_release(mut st, oid)
+    hr
+}
+
+pub fn dinput_create_ex(
+    mut st: Gaming2State,
+    hinst: u64,
+    version: u32,
+    iid_ptr: u64,
+    out_ptr: u64,
+    outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if out_ptr == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_ptr, 0u64)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(g) = guest_rd_guid(iid_ptr) else { return E_POINTER }
+    dinput_create_ex_guid(mut st, hinst, version, g, out_ptr, outer)
+}
+
+pub fn dinput_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return E_POINTER }
+    let fk = if clsid == clsid_directinput() {
+        DI_FACTORY_DI
+    } else if clsid == clsid_directinput_device() {
+        DI_FACTORY_DEV
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return E_OUTOFMEMORY }
+    let va = com_alloc1(mut st, VT_DINPUT_CF_BASE, KIND_DINPUT_CF, id)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    st.dinput.factories.insert(id, DInputCfObj { va, refs: 1u32, factory_kind: fk })
+    let hr = di_cf_qi(mut st, va, riid, ppv)
+    let _ = di_cf_release(mut st, va)
+    hr
+}
+
+pub fn dinput_can_unload_now(st: Gaming2State) -> i32 {
+    if st.dinput.live_objects == 0u32 && st.dinput.server_locks == 0u32 { S_OK } else { S_FALSE }
+}

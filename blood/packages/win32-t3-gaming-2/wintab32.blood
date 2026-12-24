@@ -1,0 +1,1178 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintab32.rs and Wine 11.23
+// dlls/wintab32/ (LGPL-2.1-or-later).
+// Copyright 2002 Patrik Stridvall, 2003 CodeWeavers (Aric Stewart),
+// 2009 John Klehm.
+
+/// `wintab32.dll`: Wintab 1.1 pen/tablet digitizer API (44 exports, all with
+/// fixed ordinals, zero XMM arguments or returns).
+namespace win32_t3_gaming_2
+
+priv const SM_CXSCREEN: i32 = 0
+priv const SM_CYSCREEN: i32 = 1
+
+pub const WT_DEFBASE: u32 = 0x7FF0u32
+priv const WT_CTXOPEN_OFF: u32 = 1u32
+priv const WT_CTXCLOSE_OFF: u32 = 2u32
+priv const WT_CTXOVERLAP_OFF: u32 = 4u32
+priv const WT_CSRCHANGE_OFF: u32 = 7u32
+
+pub const PK_CONTEXT: u32 = 0x0001u32
+pub const PK_STATUS: u32 = 0x0002u32
+pub const PK_TIME: u32 = 0x0004u32
+pub const PK_CHANGED: u32 = 0x0008u32
+pub const PK_SERIAL_NUMBER: u32 = 0x0010u32
+pub const PK_CURSOR: u32 = 0x0020u32
+pub const PK_BUTTONS: u32 = 0x0040u32
+pub const PK_X: u32 = 0x0080u32
+pub const PK_Y: u32 = 0x0100u32
+pub const PK_Z: u32 = 0x0200u32
+pub const PK_NORMAL_PRESSURE: u32 = 0x0400u32
+pub const PK_TANGENT_PRESSURE: u32 = 0x0800u32
+pub const PK_ORIENTATION: u32 = 0x1000u32
+pub const PK_ROTATION: u32 = 0x2000u32
+
+priv const WT_SUPPORTED_PKTDATA: u32 = 0x3FFFu32
+priv const WT_DEFAULT_PKTDATA: u32 = 0x05FFu32
+
+priv const TU_NONE: u32 = 0u32
+priv const TU_INCHES: u32 = 1u32
+priv const TU_CIRCLE: u32 = 3u32
+
+priv const HWC_FLAGS: u32 = 0x0001u32 | 0x0004u32 | 0x0008u32
+priv const CRC_MULTIMODE: u32 = 0x0001u32
+priv const CRC_INVERT: u32 = 0x0004u32
+
+pub const CXO_SYSTEM: u32 = 0x0001u32
+pub const CXO_PEN: u32 = 0x0002u32
+pub const CXO_MESSAGES: u32 = 0x0004u32
+pub const CXO_CSRMESSAGES: u32 = 0x0008u32
+
+pub const CXS_DISABLED: u32 = 0x0001u32
+pub const CXS_OBSCURED: u32 = 0x0002u32
+pub const CXS_ONTOP: u32 = 0x0004u32
+pub const TPS_QUEUE_ERR: u32 = 0x0002u32
+
+pub const WTI_INTERFACE: u32 = 1u32
+pub const WTI_STATUS: u32 = 2u32
+pub const WTI_DEFCONTEXT: u32 = 3u32
+pub const WTI_DEFSYSCTX: u32 = 4u32
+pub const WTI_DEVICES: u32 = 100u32
+pub const WTI_CURSORS: u32 = 200u32
+priv const WTI_EXTENSIONS: u32 = 300u32
+pub const WTI_DDCTXS: u32 = 400u32
+pub const WTI_DSCTXS: u32 = 500u32
+
+priv const LCNAMELEN: u64 = 40u64
+priv const LC_FIELD_COUNT: u64 = 33u64
+priv const LOGCONTEXTA_SIZE: u64 = 172u64
+priv const LOGCONTEXTW_SIZE: u64 = 212u64
+priv const WT_DEFAULT_QUEUE_SIZE: u64 = 50u64
+priv const WT_MAX_QUEUE_SIZE: u64 = 4096u64
+priv const WT_SAVE_MAGIC: u64 = 0x5754_5341_5645_3131u64
+priv const WT_SAVE_SIZE: u32 = 220u32
+
+priv const TABLET_MAX_X: i32 = 32767
+priv const TABLET_MAX_Y: i32 = 32767
+priv const TABLET_MAX_Z: i32 = 1023
+priv const TABLET_MAX_PRESSURE: i32 = 1024
+priv const WT_NUM_CURSORS: u64 = 3u64
+
+// Indices into `LogContext.fields` (corresponding to CTX_* - 2).
+priv const LCF_OPTIONS: u64 = 0u64
+priv const LCF_STATUS: u64 = 1u64
+priv const LCF_MSGBASE: u64 = 3u64
+priv const LCF_PKTRATE: u64 = 5u64
+priv const LCF_PKTDATA: u64 = 6u64
+priv const LCF_MOVEMASK: u64 = 8u64
+priv const LCF_BTNDNMASK: u64 = 9u64
+priv const LCF_BTNUPMASK: u64 = 10u64
+priv const LCF_INORGX: u64 = 11u64
+priv const LCF_INORGY: u64 = 12u64
+priv const LCF_INEXTX: u64 = 14u64
+priv const LCF_INEXTY: u64 = 15u64
+priv const LCF_INEXTZ: u64 = 16u64
+priv const LCF_OUTORGX: u64 = 17u64
+priv const LCF_OUTORGY: u64 = 18u64
+priv const LCF_OUTEXTX: u64 = 20u64
+priv const LCF_OUTEXTY: u64 = 21u64
+priv const LCF_OUTEXTZ: u64 = 22u64
+priv const LCF_SENSX: u64 = 23u64
+priv const LCF_SENSY: u64 = 24u64
+priv const LCF_SENSZ: u64 = 25u64
+priv const LCF_SYSEXTX: u64 = 29u64
+priv const LCF_SYSEXTY: u64 = 30u64
+priv const LCF_SYSSENSX: u64 = 31u64
+priv const LCF_SYSSENSY: u64 = 32u64
+
+/// Raw Wintab tablet packet for `wintab_inject_packet` (host bridge / tests).
+@derive(Copy, Default, Eq, Show)
+pub struct WintabRawPacket {
+    pub pk_context: u64 = 0u64
+    pub pk_status: u32 = 0u32
+    pub pk_time: i32 = 0
+    pub pk_changed: u32 = 0u32
+    pub pk_serial_number: u32 = 0u32
+    pub pk_cursor: u32 = 0u32
+    pub pk_buttons: u32 = 0u32
+    pub pk_x: i32 = 0
+    pub pk_y: i32 = 0
+    pub pk_z: i32 = 0
+    pub pk_normal_pressure: u32 = 0u32
+    pub pk_tangent_pressure: u32 = 0u32
+    pub or_azimuth: i32 = 0
+    pub or_altitude: i32 = 0
+    pub or_twist: i32 = 0
+    pub ro_pitch: i32 = 0
+    pub ro_roll: i32 = 0
+    pub ro_yaw: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct LogContext {
+    name_w: [u16; 40]
+    fields: [u32; 33]
+}
+
+priv fn LogContext.zero() -> LogContext {
+    LogContext {
+        name_w: [
+            0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+            0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+            0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+            0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+        ]
+        fields: [
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+            0u32, 0u32, 0u32,
+        ]
+    }
+}
+
+priv struct WintabCursor {
+    name: str
+    active: bool
+    buttons: u8
+    btn_map: [u8; 32]
+    sys_btn_map: [u8; 32]
+    np_marks: [u32; 2]
+    tp_marks: [u32; 2]
+    phys_id: u32
+    capabilities: u32
+    csr_type: u32
+}
+
+priv struct WintabContext {
+    handle: u64
+    hwnd_owner: u64
+    ctx: LogContext
+    enabled: bool
+    active_cursor: i32
+    queue_size: u64
+    queue: Vec<WintabRawPacket>
+}
+
+priv struct WintabManager {
+    handle: u64
+    hwnd: u64
+    msg_base: u32
+}
+
+pub struct WintabState {
+    priv next_ctx: u32
+    priv next_mgr: u32
+    priv contexts: Vec<WintabContext>
+    priv managers: Vec<WintabManager>
+    priv cursors: Vec<WintabCursor>
+}
+
+priv fn default_btn_map() -> [u8; 32] {
+    [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    ]
+}
+
+priv fn default_sys_btn_map() -> [u8; 32] {
+    [
+        0x01u8, 0x04u8, 0x07u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+pub fn WintabState.new() -> WintabState {
+    WintabState {
+        next_ctx: 0x0C00u32
+        next_mgr: 0x4000u32
+        contexts: []
+        managers: []
+        cursors: [
+            WintabCursor {
+                name: "Virtual Puck"
+                active: true
+                buttons: 3u8
+                btn_map: default_btn_map()
+                sys_btn_map: default_sys_btn_map()
+                np_marks: [0u32, 1u32]
+                tp_marks: [0u32, 1u32]
+                phys_id: 1u32
+                capabilities: CRC_MULTIMODE
+                csr_type: 0x0006u32
+            }
+            WintabCursor {
+                name: "Virtual Stylus"
+                active: true
+                buttons: 3u8
+                btn_map: default_btn_map()
+                sys_btn_map: default_sys_btn_map()
+                np_marks: [0u32, 1u32]
+                tp_marks: [0u32, 1u32]
+                phys_id: 2u32
+                capabilities: CRC_MULTIMODE
+                csr_type: 0x0822u32
+            }
+            WintabCursor {
+                name: "Virtual Eraser"
+                active: true
+                buttons: 1u8
+                btn_map: default_btn_map()
+                sys_btn_map: default_sys_btn_map()
+                np_marks: [0u32, 1u32]
+                tp_marks: [0u32, 1u32]
+                phys_id: 3u32
+                capabilities: CRC_MULTIMODE | CRC_INVERT
+                csr_type: 0x082Au32
+            }
+        ]
+    }
+}
+
+priv fn wt_set_name_w(mut lc: LogContext, text: str) {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let lim = min_u64(units.len(), LCNAMELEN - 1u64)
+    for i in 0u64..LCNAMELEN {
+        lc.name_w[i] = if i < lim { units[i] } else { 0u16 }
+    }
+}
+
+priv fn wt_name_str(lc: LogContext) -> str {
+    let raw: Vec<u8> = []
+    for i in 0u64..LCNAMELEN {
+        let u = lc.name_w[i]
+        if u == 0u16 { break }
+        push_u16_le(mut raw, u)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn wt_default_logcontext(is_sys: bool) -> LogContext needs { Gaming2Host } {
+    let rw = Gaming2Host.get_system_metrics(SM_CXSCREEN)
+    let rh = Gaming2Host.get_system_metrics(SM_CYSCREEN)
+    let sx = if rw > 0 { rw } else { 1920 }
+    let sy = if rh > 0 { rh } else { 1080 }
+    let lc = LogContext.zero()
+    wt_set_name_w(mut lc, if is_sys { "Wintab System Context" } else { "Wintab Digitizer Context" })
+    lc.fields[LCF_OPTIONS] = if is_sys { CXO_SYSTEM | CXO_MESSAGES } else { CXO_MESSAGES }
+    lc.fields[LCF_MSGBASE] = WT_DEFBASE
+    lc.fields[LCF_PKTRATE] = 100u32
+    lc.fields[LCF_PKTDATA] = WT_DEFAULT_PKTDATA
+    lc.fields[LCF_MOVEMASK] = WT_DEFAULT_PKTDATA
+    lc.fields[LCF_BTNDNMASK] = 0xFFFF_FFFFu32
+    lc.fields[LCF_BTNUPMASK] = 0xFFFF_FFFFu32
+    lc.fields[LCF_INEXTX] = TABLET_MAX_X.cast_unsigned()
+    lc.fields[LCF_INEXTY] = TABLET_MAX_Y.cast_unsigned()
+    lc.fields[LCF_INEXTZ] = TABLET_MAX_Z.cast_unsigned()
+    lc.fields[LCF_OUTEXTX] = (if is_sys { sx } else { TABLET_MAX_X }).cast_unsigned()
+    lc.fields[LCF_OUTEXTY] = (if is_sys { wrap_neg_i32(sy) } else { TABLET_MAX_Y }).cast_unsigned()
+    lc.fields[LCF_OUTEXTZ] = TABLET_MAX_Z.cast_unsigned()
+    lc.fields[LCF_SENSX] = 1u32 << 16u32
+    lc.fields[LCF_SENSY] = 1u32 << 16u32
+    lc.fields[LCF_SENSZ] = 1u32 << 16u32
+    lc.fields[LCF_SYSEXTX] = sx.cast_unsigned()
+    lc.fields[LCF_SYSEXTY] = sy.cast_unsigned()
+    lc.fields[LCF_SYSSENSX] = 1u32 << 16u32
+    lc.fields[LCF_SYSSENSY] = 1u32 << 16u32
+    lc
+}
+
+priv fn wt_rd_logcontext(addr: u64, unicode: bool) -> LogContext needs { port_guest_mem.GuestMemSys } {
+    let lc = LogContext.zero()
+    let foff = if unicode {
+        for i in 0u64..LCNAMELEN {
+            lc.name_w[i] = guest_rd_u16(addr + i * 2u64) ?? 0u16
+        }
+        LCNAMELEN * 2u64
+    } else {
+        let s = (try win32_rt_base.read_cstr_u8_lossy(addr, LCNAMELEN)).ok() ?? ""
+        wt_set_name_w(mut lc, s)
+        LCNAMELEN
+    }
+    for i in 0u64..LC_FIELD_COUNT {
+        lc.fields[i] = guest_rd_u32(addr + foff + i * 4u64) ?? 0u32
+    }
+    lc
+}
+
+priv fn wt_wr_logcontext(addr: u64, lc: LogContext, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let sz = if unicode { LOGCONTEXTW_SIZE } else { LOGCONTEXTA_SIZE }
+    if addr != 0u64 {
+        let _ = guest_zero(addr, sz)
+        let foff = if unicode {
+            for i in 0u64..LCNAMELEN {
+                let _ = guest_wr_u16(addr + i * 2u64, lc.name_w[i])
+            }
+            LCNAMELEN * 2u64
+        } else {
+            let s = wt_name_str(lc)
+            let _ = (try win32_rt_base.write_cstr_u8_trunc(addr, LCNAMELEN, s)).is_ok()
+            LCNAMELEN
+        }
+        for i in 0u64..LC_FIELD_COUNT {
+            let _ = guest_wr_u32(addr + foff + i * 4u64, lc.fields[i])
+        }
+    }
+    sz.to_u32()
+}
+
+priv fn wt_wr_u16_info(out: u64, v: u16) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out != 0u64 { let _ = guest_wr_u16(out, v) }
+    2u32
+}
+
+priv fn wt_wr_u8_info(out: u64, v: u8) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out != 0u64 { let _ = guest_wr_u8(out, v) }
+    1u32
+}
+
+priv fn wt_wr_u32_info(out: u64, v: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out != 0u64 { let _ = guest_wr_u32(out, v) }
+    4u32
+}
+
+priv fn wt_wr_str_info(out: u64, text: str, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let b = encode_str_z(text, !unicode)
+    if out != 0u64 { let _ = guest_wr_bytes(out, b.view_of()) }
+    b.len().to_u32()
+}
+
+priv fn wt_wr_multi_str_info(out: u64, csr_idx: u64, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let buf: Vec<u8> = []
+    if csr_idx == 0u64 {
+        push_slice(mut buf, encode_str_z("Left", !unicode).view_of())
+        push_slice(mut buf, encode_str_z("Right", !unicode).view_of())
+        push_slice(mut buf, encode_str_z("Middle", !unicode).view_of())
+    } else if csr_idx == 1u64 {
+        push_slice(mut buf, encode_str_z("Tip", !unicode).view_of())
+        push_slice(mut buf, encode_str_z("Lower Side", !unicode).view_of())
+        push_slice(mut buf, encode_str_z("Upper Side", !unicode).view_of())
+    } else {
+        push_slice(mut buf, encode_str_z("Eraser", !unicode).view_of())
+    }
+    buf.push(0u8)
+    if unicode { buf.push(0u8) }
+    if out != 0u64 { let _ = guest_wr_bytes(out, buf.view_of()) }
+    buf.len().to_u32()
+}
+
+priv fn wt_wr_axis(out: u64, ax_min: i32, ax_max: i32, units: u32, res: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out != 0u64 {
+        let _ = guest_wr_i32(out, ax_min)
+        let _ = guest_wr_i32(out + 4u64, ax_max)
+        let _ = guest_wr_u32(out + 8u64, units)
+        let _ = guest_wr_u32(out + 12u64, res)
+    }
+    16u32
+}
+
+priv fn wt_post_msg(hwnd: u64, options: u32, msg: u32, wparam: u64, lparam: u64, always: bool) needs { Gaming2Host } {
+    if hwnd == 0u64 { return }
+    if always || (options & CXO_MESSAGES) != 0u32 {
+        let _ = Gaming2Host.post_message(hwnd, msg, wparam, lparam, false)
+    }
+}
+
+priv fn wt_packet_byte_size(pkt_data: u32) -> u64 {
+    let sz = 0u64
+    if (pkt_data & PK_CONTEXT) != 0u32 { sz += 8u64 }
+    if (pkt_data & PK_STATUS) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_TIME) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_CHANGED) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_SERIAL_NUMBER) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_CURSOR) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_BUTTONS) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_X) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_Y) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_Z) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_NORMAL_PRESSURE) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_TANGENT_PRESSURE) != 0u32 { sz += 4u64 }
+    if (pkt_data & PK_ORIENTATION) != 0u32 { sz += 12u64 }
+    if (pkt_data & PK_ROTATION) != 0u32 { sz += 12u64 }
+    sz
+}
+
+priv fn wt_copy_packet(pkt_data: u32, dst_in: u64, pkt: WintabRawPacket) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let dst = dst_in
+    if (pkt_data & PK_CONTEXT) != 0u32 {
+        let _ = guest_wr_u64(dst, pkt.pk_context)
+        dst += 8u64
+    }
+    if (pkt_data & PK_STATUS) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_status)
+        dst += 4u64
+    }
+    if (pkt_data & PK_TIME) != 0u32 {
+        let _ = guest_wr_i32(dst, pkt.pk_time)
+        dst += 4u64
+    }
+    if (pkt_data & PK_CHANGED) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_changed)
+        dst += 4u64
+    }
+    if (pkt_data & PK_SERIAL_NUMBER) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_serial_number)
+        dst += 4u64
+    }
+    if (pkt_data & PK_CURSOR) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_cursor)
+        dst += 4u64
+    }
+    if (pkt_data & PK_BUTTONS) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_buttons)
+        dst += 4u64
+    }
+    if (pkt_data & PK_X) != 0u32 {
+        let _ = guest_wr_i32(dst, pkt.pk_x)
+        dst += 4u64
+    }
+    if (pkt_data & PK_Y) != 0u32 {
+        let _ = guest_wr_i32(dst, pkt.pk_y)
+        dst += 4u64
+    }
+    if (pkt_data & PK_Z) != 0u32 {
+        let _ = guest_wr_i32(dst, pkt.pk_z)
+        dst += 4u64
+    }
+    if (pkt_data & PK_NORMAL_PRESSURE) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_normal_pressure)
+        dst += 4u64
+    }
+    if (pkt_data & PK_TANGENT_PRESSURE) != 0u32 {
+        let _ = guest_wr_u32(dst, pkt.pk_tangent_pressure)
+        dst += 4u64
+    }
+    if (pkt_data & PK_ORIENTATION) != 0u32 {
+        let _ = guest_wr_i32(dst, pkt.or_azimuth)
+        let _ = guest_wr_i32(dst + 4u64, pkt.or_altitude)
+        let _ = guest_wr_i32(dst + 8u64, pkt.or_twist)
+        dst += 12u64
+    }
+    if (pkt_data & PK_ROTATION) != 0u32 {
+        let _ = guest_wr_i32(dst, pkt.ro_pitch)
+        let _ = guest_wr_i32(dst + 4u64, pkt.ro_roll)
+        let _ = guest_wr_i32(dst + 8u64, pkt.ro_yaw)
+        dst += 12u64
+    }
+    dst
+}
+
+priv fn wt_scale(val: i32, in_org: i32, in_ext: i32, out_org: i32, out_ext: i32) -> i32 {
+    if in_ext == 0 { return out_org }
+    let in_abs = if in_ext.to_i64() < 0i64 { 0i64 - in_ext.to_i64() } else { in_ext.to_i64() }
+    let out_abs = if out_ext.to_i64() < 0i64 { 0i64 - out_ext.to_i64() } else { out_ext.to_i64() }
+    let same = (in_ext > 0 && out_ext > 0) || (in_ext < 0 && out_ext < 0)
+    let num = if same {
+        val.to_i64() - in_org.to_i64()
+    } else {
+        in_abs - (val.to_i64() - in_org.to_i64())
+    }
+    clamp_i64_to_i32((num * out_abs) / in_abs + out_org.to_i64())
+}
+
+/// Inject a raw tablet packet into the top-most enabled context owning `hwnd`.
+pub fn wintab_inject_packet(
+    mut st: Gaming2State,
+    hwnd: u64,
+    pkt_in: WintabRawPacket,
+) -> Option<u64> needs { Gaming2Host } {
+    let found: Option<u64> = .None
+    let post_msg: Option<(u64, u32, u32, u64, u64)> = .None
+    let csr_msg: Option<(u64, u32, u32, u64, u64)> = .None
+    for i in 0u64..st.wintab.contexts.len() {
+        let c = st.wintab.contexts[i]
+        if c.hwnd_owner != hwnd || !c.enabled { continue }
+        let pkt = pkt_in
+        pkt.pk_context = c.handle
+        pkt.pk_changed = pkt.pk_changed & c.ctx.fields[LCF_PKTDATA]
+        pkt.pk_x = wt_scale(
+            pkt.pk_x
+            c.ctx.fields[LCF_INORGX].cast_signed()
+            c.ctx.fields[LCF_INEXTX].cast_signed()
+            c.ctx.fields[LCF_OUTORGX].cast_signed()
+            c.ctx.fields[LCF_OUTEXTX].cast_signed()
+        )
+        let out_ext_y = c.ctx.fields[LCF_OUTEXTY].cast_signed()
+        pkt.pk_y = wt_scale(
+            pkt.pk_y
+            c.ctx.fields[LCF_INORGY].cast_signed()
+            c.ctx.fields[LCF_INEXTY].cast_signed()
+            c.ctx.fields[LCF_OUTORGY].cast_signed()
+            out_ext_y
+        )
+        if out_ext_y > 0 {
+            pkt.pk_y = sat_sub_i32(out_ext_y, pkt.pk_y)
+        } else if out_ext_y < 0 {
+            pkt.pk_y = abs_i32_sat(sat_add_i32(out_ext_y, pkt.pk_y))
+        }
+        let handle = c.handle
+        let opts = c.ctx.fields[LCF_OPTIONS]
+        let mbase = c.ctx.fields[LCF_MSGBASE]
+        if st.wintab.contexts[i].queue.len() >= c.queue_size {
+            let qlen = st.wintab.contexts[i].queue.len()
+            if qlen > 0u64 {
+                st.wintab.contexts[i].queue[qlen - 1u64].pk_status =
+                    st.wintab.contexts[i].queue[qlen - 1u64].pk_status | TPS_QUEUE_ERR
+            }
+        } else {
+            st.wintab.contexts[i].queue.push(pkt)
+            let csr_i32 = pkt.pk_cursor.cast_signed()
+            if st.wintab.contexts[i].active_cursor != csr_i32 {
+                st.wintab.contexts[i].active_cursor = csr_i32
+                if (opts & CXO_CSRMESSAGES) != 0u32 {
+                    csr_msg = .Some((hwnd, opts, wrap_add_u32(mbase, WT_CSRCHANGE_OFF), pkt.pk_serial_number.to_u64(), handle))
+                }
+            }
+        }
+        if (opts & CXO_MESSAGES) != 0u32 {
+            post_msg = .Some((hwnd, opts, mbase, pkt.pk_serial_number.to_u64(), handle))
+        }
+        found = .Some(handle)
+        break
+    }
+    if csr_msg is .Some((h, o, m, wp, lp)) { wt_post_msg(h, o, m, wp, lp, false) }
+    if post_msg is .Some((h, o, m, wp, lp)) { wt_post_msg(h, o, m, wp, lp, false) }
+    found
+}
+
+pub fn wt_info(st: Gaming2State, cat: u32, idx: u32, out: u64, unicode: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if cat == 0u32 && idx == 0u32 { return 4096u32 }
+    if cat == WTI_INTERFACE {
+        return match idx {
+            0u32 => {
+                if out != 0u64 { let _ = guest_zero(out, 64u64) }
+                64u32
+            }
+            1u32 => wt_wr_str_info(out, "Apple Silicon Wintab32", unicode)
+            2u32 => wt_wr_u16_info(out, 0x0101u16)
+            3u32 => wt_wr_u16_info(out, 0x0101u16)
+            4u32 => wt_wr_u32_info(out, 1u32)
+            5u32 => wt_wr_u32_info(out, WT_NUM_CURSORS.to_u32())
+            6u32 => wt_wr_u32_info(out, 32u32)
+            7u32 => wt_wr_u32_info(out, CXO_SYSTEM | CXO_PEN | CXO_MESSAGES | CXO_CSRMESSAGES)
+            8u32 => wt_wr_u32_info(out, WT_SAVE_SIZE)
+            9u32 => wt_wr_u32_info(out, 0u32)
+            10u32 => wt_wr_u32_info(out, 1u32)
+            _ => 0u32
+        }
+    }
+    if cat == WTI_STATUS {
+        let n_sys = 0u32
+        let mask = 0u32
+        for i in 0u64..st.wintab.contexts.len() {
+            if (st.wintab.contexts[i].ctx.fields[LCF_OPTIONS] & CXO_SYSTEM) != 0u32 { n_sys += 1u32 }
+            mask = mask | st.wintab.contexts[i].ctx.fields[LCF_PKTDATA]
+        }
+        return match idx {
+            1u32 => wt_wr_u32_info(out, st.wintab.contexts.len().to_u32())
+            2u32 => wt_wr_u32_info(out, n_sys)
+            3u32 => wt_wr_u32_info(out, 100u32)
+            4u32 => wt_wr_u32_info(out, mask)
+            5u32 => wt_wr_u32_info(out, st.wintab.managers.len().to_u32())
+            6u32 => wt_wr_u32_info(out, 1u32)
+            7u32 | 8u32 => wt_wr_u32_info(out, 0u32)
+            _ => 0u32
+        }
+    }
+    if cat == WTI_DEFCONTEXT || cat == WTI_DEFSYSCTX || cat == WTI_DDCTXS || cat == WTI_DSCTXS {
+        let lc = wt_default_logcontext(cat == WTI_DEFSYSCTX || cat == WTI_DSCTXS)
+        if idx == 0u32 { return wt_wr_logcontext(out, lc, unicode) }
+        if idx == 1u32 { return wt_wr_str_info(out, wt_name_str(lc), unicode) }
+        if idx >= 2u32 && idx <= 34u32 {
+            return wt_wr_u32_info(out, lc.fields[(idx - 2u32).to_u64()])
+        }
+        return 0u32
+    }
+    if cat == WTI_DEVICES {
+        return match idx {
+            1u32 => wt_wr_str_info(out, "Virtual Pen Tablet", unicode)
+            2u32 => wt_wr_u32_info(out, HWC_FLAGS)
+            3u32 => wt_wr_u32_info(out, WT_NUM_CURSORS.to_u32())
+            4u32 => wt_wr_u32_info(out, 0u32)
+            5u32 => wt_wr_u32_info(out, 100u32)
+            6u32 => wt_wr_u32_info(out, WT_SUPPORTED_PKTDATA)
+            7u32 => wt_wr_u32_info(out, 0u32)
+            8u32 => wt_wr_u32_info(out, WT_SUPPORTED_PKTDATA)
+            9u32 | 10u32 | 11u32 => wt_wr_u32_info(out, 0u32)
+            12u32 => wt_wr_axis(out, 0, TABLET_MAX_X, TU_INCHES, 2540u32 << 16u32)
+            13u32 => wt_wr_axis(out, 0, TABLET_MAX_Y, TU_INCHES, 2540u32 << 16u32)
+            14u32 => wt_wr_axis(out, 0, TABLET_MAX_Z, TU_NONE, 1u32 << 16u32)
+            15u32 | 16u32 => wt_wr_axis(out, 0, TABLET_MAX_PRESSURE, TU_NONE, 0u32)
+            17u32 => {
+                if out != 0u64 {
+                    let _ = wt_wr_axis(out, 0, 3600, TU_CIRCLE, 3600u32 << 16u32)
+                    let _ = wt_wr_axis(out + 16u64, -900, 900, TU_CIRCLE, 3600u32 << 16u32)
+                    let _ = wt_wr_axis(out + 32u64, 0, 3600, TU_CIRCLE, 3600u32 << 16u32)
+                }
+                48u32
+            }
+            18u32 => {
+                if out != 0u64 {
+                    let _ = wt_wr_axis(out, -900, 900, TU_CIRCLE, 3600u32 << 16u32)
+                    let _ = wt_wr_axis(out + 16u64, -900, 900, TU_CIRCLE, 3600u32 << 16u32)
+                    let _ = wt_wr_axis(out + 32u64, 0, 3600, TU_CIRCLE, 3600u32 << 16u32)
+                }
+                48u32
+            }
+            19u32 => wt_wr_str_info(out, "HID\\VID_056A&PID_0000", unicode)
+            _ => 0u32
+        }
+    }
+    if cat >= WTI_CURSORS && cat < WTI_CURSORS + WT_NUM_CURSORS.to_u32() {
+        let ci = (cat - WTI_CURSORS).to_u64()
+        let csr = st.wintab.cursors[ci]
+        return match idx {
+            1u32 => wt_wr_str_info(out, csr.name, unicode)
+            2u32 => wt_wr_u32_info(out, if csr.active { 1u32 } else { 0u32 })
+            3u32 => wt_wr_u32_info(out, WT_SUPPORTED_PKTDATA)
+            4u32 | 5u32 => wt_wr_u8_info(out, csr.buttons)
+            6u32 => wt_wr_multi_str_info(out, ci, unicode)
+            7u32 => {
+                if out != 0u64 { let _ = guest_wr_bytes(out, csr.btn_map) }
+                32u32
+            }
+            8u32 => {
+                if out != 0u64 { let _ = guest_wr_bytes(out, csr.sys_btn_map) }
+                32u32
+            }
+            9u32 | 12u32 => wt_wr_u8_info(out, 0u8)
+            10u32 => {
+                if out != 0u64 {
+                    let _ = guest_wr_u32(out, csr.np_marks[0])
+                    let _ = guest_wr_u32(out + 4u64, csr.np_marks[1])
+                }
+                8u32
+            }
+            13u32 => {
+                if out != 0u64 {
+                    let _ = guest_wr_u32(out, csr.tp_marks[0])
+                    let _ = guest_wr_u32(out + 4u64, csr.tp_marks[1])
+                }
+                8u32
+            }
+            11u32 | 14u32 => {
+                let cnt = (TABLET_MAX_PRESSURE + 1).to_u64()
+                if out != 0u64 {
+                    for i in 0u64..cnt {
+                        let _ = guest_wr_u32(out + i * 4u64, i.to_u32())
+                    }
+                }
+                (cnt * 4u64).to_u32()
+            }
+            15u32 => wt_wr_u32_info(out, csr.phys_id)
+            16u32 | 17u32 | 18u32 => wt_wr_u32_info(out, 0u32)
+            19u32 => wt_wr_u32_info(out, csr.capabilities)
+            20u32 => wt_wr_u32_info(out, csr.csr_type)
+            _ => 0u32
+        }
+    }
+    let _ = WTI_EXTENSIONS
+    0u32
+}
+
+priv fn wt_open_lc(mut st: Gaming2State, hwnd: u64, lc_in: LogContext, f_enable: i32) -> u64 needs { Gaming2Host } {
+    let lc = lc_in
+    let enabled = f_enable != FALSE_I32
+    let status = if enabled { CXS_ONTOP } else { CXS_DISABLED }
+    lc.fields[LCF_STATUS] = status
+    let mbase = lc.fields[LCF_MSGBASE]
+    let opts = lc.fields[LCF_OPTIONS]
+    let h = st.wintab.next_ctx
+    let next_h = wrap_add_u32(h, 1u32)
+    st.wintab.next_ctx = if next_h == 0u32 { 1u32 } else { next_h }
+    let handle = h.to_u64()
+    if enabled {
+        for i in 0u64..st.wintab.contexts.len() {
+            if st.wintab.contexts[i].enabled && st.wintab.contexts[i].ctx.fields[LCF_STATUS] == CXS_ONTOP {
+                st.wintab.contexts[i].ctx.fields[LCF_STATUS] = CXS_OBSCURED
+            }
+        }
+    }
+    let old = std.mem.replace(mut st.wintab.contexts, [])
+    let updated: Vec<WintabContext> = Vec.with_capacity(old.len() + 1u64)
+    updated.push(WintabContext {
+        handle
+        hwnd_owner: hwnd
+        ctx: lc
+        enabled
+        active_cursor: -1
+        queue_size: WT_DEFAULT_QUEUE_SIZE
+        queue: []
+    })
+    for c in move old {
+        updated.push(move c)
+    }
+    st.wintab.contexts = move updated
+    wt_post_msg(hwnd, opts, wrap_add_u32(mbase, WT_CTXOPEN_OFF), handle, status.to_u64(), true)
+    wt_post_msg(hwnd, opts, wrap_add_u32(mbase, WT_CTXOVERLAP_OFF), handle, status.to_u64(), true)
+    handle
+}
+
+pub fn wt_open(mut st: Gaming2State, hwnd: u64, lp_lc: u64, f_enable: i32, unicode: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if lp_lc == 0u64 {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let lc = wt_rd_logcontext(lp_lc, unicode)
+    wt_open_lc(mut st, hwnd, lc, f_enable)
+}
+
+pub fn wt_close(mut st: Gaming2State, h_ctx: u64) -> i32 needs { Gaming2Host } {
+    let old = std.mem.replace(mut st.wintab.contexts, [])
+    let kept: Vec<WintabContext> = Vec.with_capacity(old.len())
+    let post: Option<(u64, u32, u32, u64, u64)> = .None
+    for c in move old {
+        if c.handle == h_ctx && post.is_none() {
+            post = .Some((
+                c.hwnd_owner,
+                c.ctx.fields[LCF_OPTIONS],
+                wrap_add_u32(c.ctx.fields[LCF_MSGBASE], WT_CTXCLOSE_OFF),
+                c.handle,
+                c.ctx.fields[LCF_STATUS].to_u64(),
+            ))
+        } else {
+            kept.push(move c)
+        }
+    }
+    st.wintab.contexts = move kept
+    if post is .Some((h, o, m, wp, lp)) { wt_post_msg(h, o, m, wp, lp, true) }
+    TRUE_I32
+}
+
+priv fn wt_find_ctx(st: Gaming2State, h_ctx: u64) -> Option<u64> {
+    if h_ctx == 0u64 { return .None }
+    for i in 0u64..st.wintab.contexts.len() {
+        if st.wintab.contexts[i].handle == h_ctx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wt_drop_queue_range(q: [WintabRawPacket], drop_start: u64, drop_end_excl: u64) -> Vec<WintabRawPacket> {
+    let out: Vec<WintabRawPacket> = []
+    for i in 0u64..q.len() {
+        if i < drop_start || i >= drop_end_excl { out.push(q[i]) }
+    }
+    out
+}
+
+pub fn wt_packets_get(mut st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c_max <= 0 { return 0 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
+    let pkt_data = st.wintab.contexts[pos].ctx.fields[LCF_PKTDATA]
+    let pkt_sz = wt_packet_byte_size(pkt_data)
+    if lp_pkts != 0u64 && pkt_sz > 0u64 {
+        let .Some(blank) = checked_mul_u64(pkt_sz, c_max.to_u64()) else { return 0 }
+        let _ = guest_zero(lp_pkts, blank)
+    }
+    let qlen = st.wintab.contexts[pos].queue.len()
+    if qlen == 0u64 { return 0 }
+    let limit = min_u64(qlen, c_max.to_u64())
+    if lp_pkts != 0u64 {
+        let dst = lp_pkts
+        for i in 0u64..limit {
+            dst = wt_copy_packet(pkt_data, dst, st.wintab.contexts[pos].queue[i])
+        }
+    }
+    st.wintab.contexts[pos].queue = wt_drop_queue_range(st.wintab.contexts[pos].queue.view_of(), 0u64, limit)
+    limit.to_i32()
+}
+
+pub fn wt_packets_peek(st: Gaming2State, h_ctx: u64, c_max: i32, lp_pkts: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_pkts == 0u64 || c_max <= 0 { return 0 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
+    let pkt_data = st.wintab.contexts[pos].ctx.fields[LCF_PKTDATA]
+    let limit = min_u64(st.wintab.contexts[pos].queue.len(), c_max.to_u64())
+    let dst = lp_pkts
+    for i in 0u64..limit {
+        dst = wt_copy_packet(pkt_data, dst, st.wintab.contexts[pos].queue[i])
+    }
+    limit.to_i32()
+}
+
+pub fn wt_packet(mut st: Gaming2State, h_ctx: u64, serial: u32, lp_pkt: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
+    let found: Option<u64> = .None
+    for i in 0u64..st.wintab.contexts[pos].queue.len() {
+        if st.wintab.contexts[pos].queue[i].pk_serial_number == serial {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return FALSE_I32 }
+    if lp_pkt != 0u64 {
+        let pkt_data = st.wintab.contexts[pos].ctx.fields[LCF_PKTDATA]
+        let _ = wt_copy_packet(pkt_data, lp_pkt, st.wintab.contexts[pos].queue[idx])
+    }
+    st.wintab.contexts[pos].queue = wt_drop_queue_range(st.wintab.contexts[pos].queue.view_of(), 0u64, idx + 1u64)
+    (idx + 1u64).to_i32()
+}
+
+pub fn wt_data_range(
+    mut st: Gaming2State,
+    h_ctx: u64,
+    w_begin: u32,
+    w_end: u32,
+    c_max: i32,
+    lp_pkts: u64,
+    lp_npkts: u64,
+    remove: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !remove && lp_pkts == 0u64 { return 0 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
+    let qlen = st.wintab.contexts[pos].queue.len()
+    let bgn_opt: Option<u64> = .None
+    for i in 0u64..qlen {
+        if st.wintab.contexts[pos].queue[i].pk_serial_number == w_begin {
+            bgn_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(bgn) = bgn_opt else {
+        guest_wr_opt_i32(lp_npkts, 0)
+        return 0
+    }
+    let end_opt: Option<u64> = .None
+    for i in bgn..qlen {
+        if st.wintab.contexts[pos].queue[i].pk_serial_number == w_end {
+            end_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(end) = end_opt else {
+        guest_wr_opt_i32(lp_npkts, 0)
+        return 0
+    }
+    let total = end - bgn + 1u64
+    let to_copy = if c_max > 0 && lp_pkts != 0u64 { min_u64(total, c_max.to_u64()) } else { 0u64 }
+    if to_copy > 0u64 {
+        let pkt_data = st.wintab.contexts[pos].ctx.fields[LCF_PKTDATA]
+        let dst = lp_pkts
+        for i in bgn..(bgn + to_copy) {
+            dst = wt_copy_packet(pkt_data, dst, st.wintab.contexts[pos].queue[i])
+        }
+    }
+    if remove {
+        st.wintab.contexts[pos].queue = wt_drop_queue_range(st.wintab.contexts[pos].queue.view_of(), bgn, end + 1u64)
+    }
+    guest_wr_opt_i32(lp_npkts, total.to_i32())
+    to_copy.to_i32()
+}
+
+pub fn wt_queue_packets_ex(st: Gaming2State, h_ctx: u64, lp_old: u64, lp_new: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
+    let qlen = st.wintab.contexts[pos].queue.len()
+    if qlen == 0u64 { return FALSE_I32 }
+    guest_wr_opt_u32(lp_old, st.wintab.contexts[pos].queue[0].pk_serial_number)
+    guest_wr_opt_u32(lp_new, st.wintab.contexts[pos].queue[qlen - 1u64].pk_serial_number)
+    TRUE_I32
+}
+
+pub fn wt_queue_size_get(st: Gaming2State, h_ctx: u64) -> i32 {
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0 }
+    st.wintab.contexts[pos].queue_size.to_i32()
+}
+
+pub fn wt_queue_size_set(mut st: Gaming2State, h_ctx: u64, n_pkts: i32) -> i32 {
+    if n_pkts <= 0 { return FALSE_I32 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
+    let cap = min_u64(n_pkts.to_u64(), WT_MAX_QUEUE_SIZE)
+    st.wintab.contexts[pos].queue_size = cap
+    let qlen = st.wintab.contexts[pos].queue.len()
+    if qlen > cap {
+        st.wintab.contexts[pos].queue = wt_drop_queue_range(st.wintab.contexts[pos].queue.view_of(), 0u64, qlen - cap)
+    }
+    TRUE_I32
+}
+
+pub fn wt_enable(mut st: Gaming2State, h_ctx: u64, f_enable: i32) -> i32 needs { Gaming2Host } {
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
+    let want = f_enable != FALSE_I32
+    let post: Option<(u64, u32, u32, u64, u64)> = .None
+    if want && !st.wintab.contexts[pos].enabled {
+        for i in 0u64..st.wintab.contexts.len() {
+            if i != pos && st.wintab.contexts[i].enabled && st.wintab.contexts[i].ctx.fields[LCF_STATUS] == CXS_ONTOP {
+                st.wintab.contexts[i].ctx.fields[LCF_STATUS] = CXS_OBSCURED
+            }
+        }
+        st.wintab.contexts[pos].enabled = true
+        st.wintab.contexts[pos].ctx.fields[LCF_STATUS] = CXS_ONTOP
+        post = .Some((
+            st.wintab.contexts[pos].hwnd_owner,
+            st.wintab.contexts[pos].ctx.fields[LCF_OPTIONS],
+            wrap_add_u32(st.wintab.contexts[pos].ctx.fields[LCF_MSGBASE], WT_CTXOVERLAP_OFF),
+            h_ctx,
+            CXS_ONTOP.to_u64(),
+        ))
+    } else if !want && st.wintab.contexts[pos].enabled {
+        st.wintab.contexts[pos].enabled = false
+        st.wintab.contexts[pos].ctx.fields[LCF_STATUS] = CXS_DISABLED
+        st.wintab.contexts[pos].queue.clear()
+        post = .Some((
+            st.wintab.contexts[pos].hwnd_owner,
+            st.wintab.contexts[pos].ctx.fields[LCF_OPTIONS],
+            wrap_add_u32(st.wintab.contexts[pos].ctx.fields[LCF_MSGBASE], WT_CTXOVERLAP_OFF),
+            h_ctx,
+            CXS_DISABLED.to_u64(),
+        ))
+    }
+    if post is .Some((h, o, m, wp, lp)) { wt_post_msg(h, o, m, wp, lp, true) }
+    TRUE_I32
+}
+
+pub fn wt_overlap(mut st: Gaming2State, h_ctx: u64, f_to_top: i32) -> i32 needs { Gaming2Host } {
+    if wt_find_ctx(st, h_ctx).is_none() { return FALSE_I32 }
+    let old = std.mem.replace(mut st.wintab.contexts, [])
+    let others: Vec<WintabContext> = Vec.with_capacity(old.len())
+    let target_opt: Option<WintabContext> = .None
+    for c in move old {
+        if c.handle == h_ctx && target_opt.is_none() {
+            target_opt = .Some(move c)
+        } else {
+            others.push(move c)
+        }
+    }
+    let .Some(target) = move target_opt else {
+        st.wintab.contexts = move others
+        return FALSE_I32
+    }
+    let post_hwnd = target.hwnd_owner
+    let post_opts = target.ctx.fields[LCF_OPTIONS]
+    let post_msg_id = wrap_add_u32(target.ctx.fields[LCF_MSGBASE], WT_CTXOVERLAP_OFF)
+    let post_status = target.ctx.fields[LCF_STATUS]
+    let rebuilt: Vec<WintabContext> = Vec.with_capacity(others.len() + 1u64)
+    if f_to_top != FALSE_I32 {
+        for i in 0u64..others.len() {
+            if others[i].enabled && others[i].ctx.fields[LCF_STATUS] == CXS_ONTOP {
+                others[i].ctx.fields[LCF_STATUS] = CXS_OBSCURED
+            }
+        }
+        if target.enabled {
+            target.ctx.fields[LCF_STATUS] = CXS_ONTOP
+            post_status = CXS_ONTOP
+        }
+        rebuilt.push(move target)
+        for c in move others { rebuilt.push(move c) }
+    } else {
+        if target.enabled {
+            target.ctx.fields[LCF_STATUS] = CXS_OBSCURED
+            post_status = CXS_OBSCURED
+        }
+        for c in move others { rebuilt.push(move c) }
+        rebuilt.push(move target)
+        for i in 0u64..rebuilt.len() {
+            if rebuilt[i].enabled {
+                rebuilt[i].ctx.fields[LCF_STATUS] = CXS_ONTOP
+                break
+            }
+        }
+    }
+    st.wintab.contexts = move rebuilt
+    wt_post_msg(post_hwnd, post_opts, post_msg_id, h_ctx, post_status.to_u64(), true)
+    TRUE_I32
+}
+
+pub fn wt_get(st: Gaming2State, h_ctx: u64, lp_lc: u64, unicode: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_lc == 0u64 { return FALSE_I32 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
+    let _ = wt_wr_logcontext(lp_lc, st.wintab.contexts[pos].ctx, unicode)
+    TRUE_I32
+}
+
+pub fn wt_set(mut st: Gaming2State, h_ctx: u64, lp_lc: u64, unicode: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_lc == 0u64 { return FALSE_I32 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return FALSE_I32 }
+    st.wintab.contexts[pos].ctx = wt_rd_logcontext(lp_lc, unicode)
+    TRUE_I32
+}
+
+pub fn wt_save(st: Gaming2State, h_ctx: u64, lp_save: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if h_ctx == 0u64 || lp_save == 0u64 {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_I32
+    }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else {
+        Gaming2Host.set_last_error(ERROR_INVALID_HANDLE)
+        return FALSE_I32
+    }
+    let _ = guest_wr_u64(lp_save, WT_SAVE_MAGIC)
+    let _ = wt_wr_logcontext(lp_save + 8u64, st.wintab.contexts[pos].ctx, true)
+    TRUE_I32
+}
+
+pub fn wt_restore(mut st: Gaming2State, hwnd: u64, lp_save: u64, f_enable: i32) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if lp_save == 0u64 {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let magic = guest_rd_u64(lp_save) ?? 0u64
+    if magic != WT_SAVE_MAGIC {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let lc = wt_rd_logcontext(lp_save + 8u64, true)
+    wt_open_lc(mut st, hwnd, lc, f_enable)
+}
+
+pub fn wt_not_impl() -> i32 needs { Gaming2Host } {
+    Gaming2Host.set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    FALSE_I32
+}
+
+// --- Tablet Manager APIs (WTMgr*) ---
+
+priv fn wt_has_manager(st: Gaming2State, h_mgr: u64) -> bool {
+    if h_mgr == 0u64 { return false }
+    for i in 0u64..st.wintab.managers.len() {
+        if st.wintab.managers[i].handle == h_mgr { return true }
+    }
+    false
+}
+
+pub fn wt_mgr_open(mut st: Gaming2State, hwnd: u64, msg_base: u32) -> u64 {
+    let h = st.wintab.next_mgr
+    let nh = wrap_add_u32(h, 1u32)
+    st.wintab.next_mgr = if nh == 0u32 { 1u32 } else { nh }
+    let handle = h.to_u64()
+    st.wintab.managers.push(WintabManager { handle, hwnd, msg_base })
+    handle
+}
+
+pub fn wt_mgr_close(mut st: Gaming2State, h_mgr: u64) -> i32 needs { Gaming2Host } {
+    let old = std.mem.replace(mut st.wintab.managers, [])
+    let kept: Vec<WintabManager> = Vec.with_capacity(old.len())
+    let found = false
+    for m in move old {
+        if m.handle == h_mgr && !found {
+            found = true
+        } else {
+            kept.push(move m)
+        }
+    }
+    st.wintab.managers = move kept
+    if found {
+        TRUE_I32
+    } else {
+        Gaming2Host.set_last_error(ERROR_INVALID_HANDLE)
+        FALSE_I32
+    }
+}
+
+pub fn wt_mgr_context_enum(st: Gaming2State, h_mgr: u64, cb: u64, l_param: u64) -> i32 needs { Gaming2Host } {
+    if !wt_has_manager(st, h_mgr) || cb == 0u64 {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_I32
+    }
+    for i in 0u64..st.wintab.contexts.len() {
+        let h_ctx = st.wintab.contexts[i].handle
+        match Gaming2Host.call_guest6(cb, h_ctx, l_param, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) if low_u32(v) != 0u32 => {}
+            _ => break
+        }
+    }
+    TRUE_I32
+}
+
+pub fn wt_mgr_context_owner(st: Gaming2State, h_mgr: u64, h_ctx: u64) -> u64 {
+    if !wt_has_manager(st, h_mgr) { return 0u64 }
+    let .Some(pos) = wt_find_ctx(st, h_ctx) else { return 0u64 }
+    st.wintab.contexts[pos].hwnd_owner
+}
+
+pub fn wt_mgr_def_context_ex(mut st: Gaming2State, h_mgr: u64, device: u32, f_system: i32) -> u64 needs { Gaming2Host } {
+    if !wt_has_manager(st, h_mgr) || device > 0u32 {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let lc = wt_default_logcontext(f_system != FALSE_I32)
+    wt_open_lc(mut st, 0u64, lc, FALSE_I32)
+}
+
+pub fn wt_mgr_csr_enable(mut st: Gaming2State, h_mgr: u64, csr: u32, f_enable: i32) -> i32 needs { Gaming2Host } {
+    if !wt_has_manager(st, h_mgr) || csr.to_u64() >= WT_NUM_CURSORS {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_I32
+    }
+    st.wintab.cursors[csr.to_u64()].active = f_enable != FALSE_I32
+    TRUE_I32
+}
+
+pub fn wt_mgr_csr_button_map(
+    mut st: Gaming2State,
+    h_mgr: u64,
+    csr: u32,
+    lp_log: u64,
+    lp_sys: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if !wt_has_manager(st, h_mgr) || csr.to_u64() >= WT_NUM_CURSORS {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_I32
+    }
+    let ci = csr.to_u64()
+    if lp_log != 0u64 {
+        for i in 0u64..32u64 {
+            st.wintab.cursors[ci].btn_map[i] = guest_rd_u8(lp_log + i) ?? 0u8
+        }
+    }
+    if lp_sys != 0u64 {
+        for i in 0u64..32u64 {
+            st.wintab.cursors[ci].sys_btn_map[i] = guest_rd_u8(lp_sys + i) ?? 0u8
+        }
+    }
+    TRUE_I32
+}
+
+pub fn wt_mgr_csr_pressure_marks(mut st: Gaming2State, h_mgr: u64, csr: u32, dn: u32, dt: u32) -> i32 needs { Gaming2Host } {
+    if !wt_has_manager(st, h_mgr) || csr.to_u64() >= WT_NUM_CURSORS {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_I32
+    }
+    let ci = csr.to_u64()
+    st.wintab.cursors[ci].np_marks = [dn & 0xFFFFu32, dn >> 16u32]
+    st.wintab.cursors[ci].tp_marks = [dt & 0xFFFFu32, dt >> 16u32]
+    TRUE_I32
+}
+
+pub fn wt_mgr_csr_pressure_marks_ex(
+    mut st: Gaming2State,
+    h_mgr: u64,
+    csr: u32,
+    lp_n: u64,
+    lp_t: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if !wt_has_manager(st, h_mgr) || csr.to_u64() >= WT_NUM_CURSORS {
+        Gaming2Host.set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE_I32
+    }
+    let ci = csr.to_u64()
+    if lp_n != 0u64 {
+        st.wintab.cursors[ci].np_marks = [guest_rd_u32(lp_n) ?? 0u32, guest_rd_u32(lp_n + 4u64) ?? 0u32]
+    }
+    if lp_t != 0u64 {
+        st.wintab.cursors[ci].tp_marks = [guest_rd_u32(lp_t) ?? 0u32, guest_rd_u32(lp_t + 4u64) ?? 0u32]
+    }
+    TRUE_I32
+}

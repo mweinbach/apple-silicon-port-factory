@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dplayx.rs and Wine 11.23 dlls/dplayx/,
+// include/dplay.h, and include/dplobby.h (LGPL-2.1-or-later).
+// Copyright 1998, 1999, 2000, 2001 Peter Hunnisett, 2007 Alessandro Pignotti.
+
+/// `dplayx.dll`: `DPADDRESS` chunk encoding/parsing and `IDirectPlayLobby`
+/// 1-3 (`IDirectPlayLobby{,2,3}` [W] and `IDirectPlayLobby{A,2A,3A}` [A], 19
+/// slots each) multi-interface COM implementation.
+namespace win32_t3_gaming_2
+
+priv const DPADDRESS_HDR_SIZE: u64 = 20u64
+priv const DPCOMPOUND_ELEM_SIZE: u64 = 32u64
+priv const DPLCONNECTION_SIZE: u64 = 56u64
+priv const DPLAPPINFO_SIZE: u64 = 32u64
+
+pub struct DpAddrChunk {
+    pub guid: Guid
+    pub data: Vec<u8>
+}
+
+pub struct DpRegisteredApp {
+    pub guid: Guid
+    pub name: str
+    pub filename: str
+    pub command_line: str
+    pub path: str
+    pub current_dir: str
+}
+
+pub struct DpStoredConnSettings {
+    pub flags: u32
+    pub guid_sp: Guid
+    pub session_flags: u32
+    pub guid_instance: Guid
+    pub guid_application: Guid
+    pub max_players: u32
+    pub session_name: str
+    pub password: str
+    pub player_short: str
+    pub player_long: str
+    pub address_blob: Vec<u8>
+}
+
+pub struct DpLobbyMsg {
+    pub flags: u32
+    pub data: Vec<u8>
+}
+
+pub struct DirectPlayLobbyObj {
+    pub va: u64
+    pub refs: u32
+    pub apps: Map<Guid, DpRegisteredApp>
+    pub conn_settings: Map<u32, DpStoredConnSettings>
+    pub msg_queue: Map<u32, Vec<DpLobbyMsg>>
+    pub msg_events: Map<u32, u64>
+}
+
+priv fn push_dp_chunk(mut out: Vec<u8>, g: Guid, payload: [u8]) {
+    let arr = g.to_le_bytes()
+    push_slice(mut out, arr)
+    push_u32_le(mut out, payload.len().to_u32())
+    push_slice(mut out, payload)
+}
+
+pub fn build_dp_address_blob(elements: [DpAddrChunk]) -> Vec<u8> {
+    let total_sz = DPADDRESS_HDR_SIZE + 4u64
+    for i in 0u64..elements.len() {
+        total_sz += DPADDRESS_HDR_SIZE + elements[i].data.len()
+    }
+    let out: Vec<u8> = Vec.with_capacity(total_sz)
+    let sz_bytes: Vec<u8> = []
+    push_u32_le(mut sz_bytes, total_sz.to_u32())
+    push_dp_chunk(mut out, dpaid_totalsize(), sz_bytes.view_of())
+    for i in 0u64..elements.len() {
+        push_dp_chunk(mut out, elements[i].guid, elements[i].data.view_of())
+    }
+    out
+}
+
+pub fn build_sp_address_blob(sp: Guid) -> Vec<u8> {
+    let arr = sp.to_le_bytes()
+    let data: Vec<u8> = []
+    push_slice(mut data, arr)
+    let chunks: Vec<DpAddrChunk> = [DpAddrChunk { guid: dpaid_serviceprovider(), data: move data }]
+    build_dp_address_blob(chunks.view_of())
+}
+
+pub fn parse_dp_address_chunks(blob: [u8]) -> Result<Vec<DpAddrChunk>, i32> {
+    let off = 0u64
+    let n = blob.len()
+    let chunks: Vec<DpAddrChunk> = []
+    while off < n {
+        if n - off < DPADDRESS_HDR_SIZE { return .Err(DPERR_INVALIDPARAMS) }
+        let gb: [u8; 16] = [
+            blob[off], blob[off + 1u64], blob[off + 2u64], blob[off + 3u64],
+            blob[off + 4u64], blob[off + 5u64], blob[off + 6u64], blob[off + 7u64],
+            blob[off + 8u64], blob[off + 9u64], blob[off + 10u64], blob[off + 11u64],
+            blob[off + 12u64], blob[off + 13u64], blob[off + 14u64], blob[off + 15u64],
+        ]
+        let g = Guid.from_le_bytes(gb)
+        let sz = (blob[off + 16u64].to_u32()
+            | (blob[off + 17u64].to_u32() << 8u32)
+            | (blob[off + 18u64].to_u32() << 16u32)
+            | (blob[off + 19u64].to_u32() << 24u32)).to_u64()
+        off += DPADDRESS_HDR_SIZE
+        if n - off < sz { return .Err(DPERR_INVALIDPARAMS) }
+        let data: Vec<u8> = Vec.with_capacity(sz)
+        for j in 0u64..sz {
+            data.push(blob[off + j])
+        }
+        chunks.push(DpAddrChunk { guid: g, data: move data })
+        off += sz
+    }
+    .Ok(move chunks)
+}
+
+pub fn dpl_new_obj(mut st: Gaming2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = com_alloc2(mut st, VT_DPL3_W_BASE, KIND_DPL3_W, VT_DPL3_A_BASE, KIND_DPL3_A, id)
+    if va == 0u64 { return 0u64 }
+    st.dplayx.active_objects = sat_add_u32(st.dplayx.active_objects, 1u32)
+    st.dplayx.lobbies.insert(id, DirectPlayLobbyObj {
+        va
+        refs: 1u32
+        apps: Map.new()
+        conn_settings: Map.new()
+        msg_queue: Map.new()
+        msg_events: Map.new()
+    })
+    va
+}
+
+pub fn dpl_qi(mut st: Gaming2State, id: u32, iid: Guid, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let is_w = iid == iid_iunknown()
+        || iid == iid_idirectplay_lobby()
+        || iid == iid_idirectplay_lobby2()
+        || iid == iid_idirectplay_lobby3()
+    let is_a = iid == iid_idirectplay_lobby_a()
+        || iid == iid_idirectplay_lobby2_a()
+        || iid == iid_idirectplay_lobby3_a()
+    if !is_w && !is_a { return E_NOINTERFACE }
+    let .Some(obj) = st.dplayx.lobbies.remove(id) else { return DPERR_INVALIDOBJECT }
+    let out_va = if is_w { obj.va } else { obj.va + 8u64 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    st.dplayx.lobbies.insert(id, move obj)
+    let _ = guest_wr_u64(ppv, out_va)
+    DP_OK
+}
+
+pub fn dpl_release(mut st: Gaming2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.dplayx.lobbies.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let va = obj.va
+        st.dplayx.active_objects = sat_sub_u32(st.dplayx.active_objects, 1u32)
+        com_free2(mut st, va)
+        return 0u32
+    }
+    obj.refs = obj.refs - 1u32
+    let r = obj.refs
+    st.dplayx.lobbies.insert(id, move obj)
+    r
+}
+
+priv fn dpl_write_blob_result(blob: [u8], lp_address: u64, lpdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cap = (guest_rd_u32(lpdw_size) ?? 0u32).to_u64()
+    let needed = blob.len()
+    let _ = guest_wr_u32(lpdw_size, needed.to_u32())
+    if lp_address == 0u64 || cap < needed { return DPERR_BUFFERTOOSMALL }
+    let _ = guest_wr_bytes(lp_address, blob)
+    DP_OK
+}
+
+priv fn dpl_create_compound_address(
+    elems_ptr: u64,
+    count: u32,
+    lp_address: u64,
+    lpdw_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpdw_size == 0u64 || (count > 0u32 && elems_ptr == 0u64) { return DPERR_INVALIDPARAMS }
+    let n = min_u32(count, 64u32).to_u64()
+    let list: Vec<DpAddrChunk> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let base = elems_ptr + i * DPCOMPOUND_ELEM_SIZE
+        let .Some(g) = guest_rd_guid(base) else { return DPERR_INVALIDPARAMS }
+        let sz = guest_rd_u32(base + 16u64) ?? 0u32
+        let lp_data = guest_rd_u64(base + 24u64) ?? 0u64
+        let data: Vec<u8> = if sz > 0u32 {
+            if lp_data == 0u64 { return DPERR_INVALIDPARAMS }
+            let take = min_u32(sz, 65_536u32).to_u64()
+            let .Some(b) = guest_rd_bytes(lp_data, take) else { return DPERR_INVALIDPARAMS }
+            move b
+        } else {
+            []
+        }
+        list.push(DpAddrChunk { guid: g, data: move data })
+    }
+    let blob = build_dp_address_blob(list.view_of())
+    dpl_write_blob_result(blob.view_of(), lp_address, lpdw_size)
+}
+
+priv fn dpl_enum_address(
+    mut st: Gaming2State,
+    cb: u64,
+    lp_address: u64,
+    dw_size: u32,
+    ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if cb == 0u64 || lp_address == 0u64 || dw_size == 0u32 { return DPERR_INVALIDPARAMS }
+    let len = min_u32(dw_size, 1_048_576u32).to_u64()
+    let .Some(blob) = guest_rd_bytes(lp_address, len) else { return DPERR_INVALIDPARAMS }
+    let .Ok(chunks) = parse_dp_address_chunks(blob.view_of()) else { return DPERR_INVALIDPARAMS }
+    for i in 0u64..chunks.len() {
+        let dlen = chunks[i].data.len()
+        let stage_sz = 16u64 + (if dlen == 0u64 { 1u64 } else { dlen })
+        let stage = heap_alloc(mut st, stage_sz)
+        if stage == 0u64 { return DPERR_NOMEMORY }
+        let _ = guest_wr_guid(stage, chunks[i].guid)
+        if dlen > 0u64 {
+            let _ = guest_wr_bytes(stage + 16u64, chunks[i].data.view_of())
+        }
+        let rv = Gaming2Host.call_guest6(cb, stage, dlen, stage + 16u64, ctx, 0u64, 0u64)
+        heap_free(mut st, stage)
+        match rv {
+            .Some(v) if low_u32(v) != 0u32 => {}
+            _ => break
+        }
+    }
+    DP_OK
+}
+
+priv fn dpl_get_connection_settings(
+    st: Gaming2State,
+    id: u32,
+    app_id: u32,
+    dst: u64,
+    psz: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz == 0u64 { return DPERR_INVALIDPARAMS }
+    let .Some(obj) = st.dplayx.lobbies.get_view(id) else { return DPERR_INVALIDOBJECT }
+    let .Some(saved) = obj.conn_settings.get_view(app_id) else { return DPERR_NOTLOBBIED }
+    let sname_b = encode_str_z(saved.session_name, ansi)
+    let pwd_b = encode_str_z(saved.password, ansi)
+    let pshort_b = encode_str_z(saved.player_short, ansi)
+    let plong_b = encode_str_z(saved.player_long, ansi)
+    let addr_len = saved.address_blob.len()
+    let needed = DPLCONNECTION_SIZE + DPSESSIONDESC2_SIZE + DPNAME_SIZE + addr_len
+        + sname_b.len() + pwd_b.len() + pshort_b.len() + plong_b.len()
+    let cap = (guest_rd_u32(psz) ?? 0u32).to_u64()
+    let _ = guest_wr_u32(psz, needed.to_u32())
+    if dst == 0u64 || cap < needed { return DPERR_BUFFERTOOSMALL }
+
+    let sd_ptr = dst + DPLCONNECTION_SIZE
+    let nm_ptr = sd_ptr + DPSESSIONDESC2_SIZE
+    let addr_ptr = nm_ptr + DPNAME_SIZE
+    let sname_ptr = addr_ptr + addr_len
+    let pwd_ptr = sname_ptr + sname_b.len()
+    let pshort_ptr = pwd_ptr + pwd_b.len()
+    let plong_ptr = pshort_ptr + pshort_b.len()
+
+    let _ = guest_zero(dst, DPLCONNECTION_SIZE + DPSESSIONDESC2_SIZE + DPNAME_SIZE)
+    if addr_len > 0u64 { let _ = guest_wr_bytes(addr_ptr, saved.address_blob.view_of()) }
+    let _ = guest_wr_bytes(sname_ptr, sname_b.view_of())
+    let _ = guest_wr_bytes(pwd_ptr, pwd_b.view_of())
+    let _ = guest_wr_bytes(pshort_ptr, pshort_b.view_of())
+    let _ = guest_wr_bytes(plong_ptr, plong_b.view_of())
+
+    let _ = guest_wr_u32(sd_ptr, DPSESSIONDESC2_SIZE.to_u32())
+    let _ = guest_wr_u32(sd_ptr + 4u64, saved.session_flags)
+    let _ = guest_wr_guid(sd_ptr + 8u64, saved.guid_instance)
+    let _ = guest_wr_guid(sd_ptr + 24u64, saved.guid_application)
+    let _ = guest_wr_u32(sd_ptr + 40u64, saved.max_players)
+    let _ = guest_wr_u64(sd_ptr + 48u64, sname_ptr)
+    let _ = guest_wr_u64(sd_ptr + 56u64, pwd_ptr)
+
+    let _ = guest_wr_u32(nm_ptr, DPNAME_SIZE.to_u32())
+    let _ = guest_wr_u64(nm_ptr + 8u64, pshort_ptr)
+    let _ = guest_wr_u64(nm_ptr + 16u64, plong_ptr)
+
+    let _ = guest_wr_u32(dst, DPLCONNECTION_SIZE.to_u32())
+    let _ = guest_wr_u32(dst + 4u64, saved.flags)
+    let _ = guest_wr_u64(dst + 8u64, sd_ptr)
+    let _ = guest_wr_u64(dst + 16u64, nm_ptr)
+    let _ = guest_wr_guid(dst + 24u64, saved.guid_sp)
+    let _ = guest_wr_u64(dst + 40u64, addr_ptr)
+    let _ = guest_wr_u32(dst + 48u64, addr_len.to_u32())
+    DP_OK
+}
+
+priv fn dpl_set_connection_settings(
+    mut st: Gaming2State,
+    id: u32,
+    app_id: u32,
+    conn_ptr: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if conn_ptr == 0u64 { return DPERR_INVALIDPARAMS }
+    let c_flags = guest_rd_u32(conn_ptr + 4u64) ?? 0u32
+    let lp_sd = guest_rd_u64(conn_ptr + 8u64) ?? 0u64
+    let lp_pn = guest_rd_u64(conn_ptr + 16u64) ?? 0u64
+    let guid_sp = guest_rd_guid(conn_ptr + 24u64) ?? Guid.zero()
+    let lp_addr = guest_rd_u64(conn_ptr + 40u64) ?? 0u64
+    let addr_sz = guest_rd_u32(conn_ptr + 48u64) ?? 0u32
+
+    let sflags = 0u32
+    let ginst = Guid.zero()
+    let gapp = Guid.zero()
+    let maxp = 0u32
+    let sname = ""
+    let pwd = ""
+    if lp_sd != 0u64 {
+        sflags = guest_rd_u32(lp_sd + 4u64) ?? 0u32
+        ginst = guest_rd_guid(lp_sd + 8u64) ?? Guid.zero()
+        gapp = guest_rd_guid(lp_sd + 24u64) ?? Guid.zero()
+        maxp = guest_rd_u32(lp_sd + 40u64) ?? 0u32
+        sname = guest_rd_str(guest_rd_u64(lp_sd + 48u64) ?? 0u64, ansi)
+        pwd = guest_rd_str(guest_rd_u64(lp_sd + 56u64) ?? 0u64, ansi)
+    }
+    let pshort = ""
+    let plong = ""
+    if lp_pn != 0u64 {
+        pshort = guest_rd_str(guest_rd_u64(lp_pn + 8u64) ?? 0u64, ansi)
+        plong = guest_rd_str(guest_rd_u64(lp_pn + 16u64) ?? 0u64, ansi)
+    }
+    let addr_blob: Vec<u8> = if addr_sz > 0u32 && lp_addr != 0u64 {
+        guest_rd_bytes(lp_addr, min_u32(addr_sz, 65_536u32).to_u64()) ?? []
+    } else {
+        []
+    }
+    let .Some(obj) = st.dplayx.lobbies.remove(id) else { return DPERR_INVALIDOBJECT }
+    obj.conn_settings.insert(app_id, DpStoredConnSettings {
+        flags: c_flags
+        guid_sp
+        session_flags: sflags
+        guid_instance: ginst
+        guid_application: gapp
+        max_players: maxp
+        session_name: move sname
+        password: move pwd
+        player_short: move pshort
+        player_long: move plong
+        address_blob: move addr_blob
+    })
+    st.dplayx.lobbies.insert(id, move obj)
+    DP_OK
+}
+
+priv fn dpl_connect_ex(
+    mut st: Gaming2State,
+    id: u32,
+    riid: Guid,
+    out_dp: u64,
+    outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_dp == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_dp, 0u64)
+    if outer != 0u64 { return DPERR_INVALIDPARAMS }
+    let .Some(obj) = st.dplayx.lobbies.get_view(id) else { return DPERR_INVALIDOBJECT }
+    let .Some(sv) = obj.conn_settings.get_view(0u32) else { return DPERR_NOTLOBBIED }
+    let guid_sp = sv.guid_sp
+    let flags = sv.flags
+    let sflags = sv.session_flags
+    let ginst = sv.guid_instance
+    let gapp = sv.guid_application
+    let maxp = sv.max_players
+    let sname = sv.session_name.clone()
+    let pwd = sv.password.clone()
+    let addr_blob: Vec<u8> = []
+    push_slice(mut addr_blob, sv.address_blob.view_of())
+
+    let dp_va = dp_new_obj(mut st)
+    if dp_va == 0u64 { return DPERR_NOMEMORY }
+    let .Some(dp_id) = lookup_face(st, dp_va, KIND_DP4_W) else { return DPERR_GENERIC }
+    if st.dplayx.dps.remove(dp_id) is .Some(dp) {
+        dp.sp_guid = .Some(guid_sp)
+        dp.connection_blob = move addr_blob
+        dp.session = .Some(DpSessionState {
+            flags: sflags
+            guid_instance: ginst
+            guid_application: gapp
+            max_players: maxp
+            session_name: move sname
+            password: move pwd
+            user: [0u32, 0u32, 0u32, 0u32]
+            is_host: (flags & DPOPEN_CREATE) != 0u32
+            new_players_enabled: true
+        })
+        st.dplayx.dps.insert(dp_id, move dp)
+    }
+    let hr = dp_qi(mut st, dp_id, riid, out_dp)
+    let _ = dp_release(mut st, dp_id)
+    hr
+}
+
+pub fn dispatch_dpl3_slot(
+    mut st: Gaming2State,
+    ansi: bool,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let kind = if ansi { KIND_DPL3_A } else { KIND_DPL3_W }
+    let .Some(id) = lookup_face(st, a.rcx, kind) else {
+        return match slot {
+            0u64 => {
+                if a.r8 == 0u64 { hr_ret(E_POINTER) } else {
+                    let _ = guest_wr_u64(a.r8, 0u64)
+                    hr_ret(DPERR_INVALIDOBJECT)
+                }
+            }
+            1u64 | 2u64 => 0u64
+            _ => hr_ret(DPERR_INVALIDOBJECT)
+        }
+    }
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_ret(E_POINTER) }
+            hr_ret(dpl_qi(mut st, id, iid, a.r8))
+        }
+        1u64 => {
+            let .Some(obj) = st.dplayx.lobbies.remove(id) else { return 0u64 }
+            obj.refs = sat_add_u32(obj.refs, 1u32)
+            let r = obj.refs
+            st.dplayx.lobbies.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => dpl_release(mut st, id).to_u64()
+        3u64 => {
+            let iid = if ansi { iid_idirectplay2_a() } else { iid_idirectplay2() }
+            hr_ret(dpl_connect_ex(mut st, id, iid, a.r8, a.r9))
+        }
+        4u64 => {
+            let .Some(sp) = guest_rd_guid(a.rdx) else { return hr_ret(DPERR_INVALIDPARAMS) }
+            let .Some(dt) = guest_rd_guid(a.r8) else { return hr_ret(DPERR_INVALIDPARAMS) }
+            let lp_data = a.r9
+            let sz = a.u32_arg(4u64)
+            let lp_address = a.arg(5u64)
+            let lpdw_size = a.arg(6u64)
+            if lpdw_size == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+            let sp_vec: Vec<u8> = []
+            push_slice(mut sp_vec, sp.to_le_bytes())
+            let payload: Vec<u8> = if sz > 0u32 {
+                if lp_data == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+                let .Some(b) = guest_rd_bytes(lp_data, min_u32(sz, 65_536u32).to_u64()) else {
+                    return hr_ret(DPERR_INVALIDPARAMS)
+                }
+                move b
+            } else {
+                []
+            }
+            let chunks: Vec<DpAddrChunk> = [
+                DpAddrChunk { guid: dpaid_serviceprovider(), data: move sp_vec }
+                DpAddrChunk { guid: dt, data: move payload }
+            ]
+            let blob = build_dp_address_blob(chunks.view_of())
+            hr_ret(dpl_write_blob_result(blob.view_of(), lp_address, lpdw_size))
+        }
+        5u64 => hr_ret(dpl_enum_address(mut st, a.rdx, a.r8, a.u32_arg(3u64), a.arg(4u64)))
+        6u64 => {
+            let cb = a.rdx
+            if cb == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+            let .Some(sp) = guest_rd_guid(a.r8) else { return hr_ret(DPERR_INVALIDPARAMS) }
+            if sp != dpspguid_tcpip() { return hr_ret(DP_OK) }
+            let t0 = if ansi { dpaid_inet() } else { dpaid_inetw() }
+            let types: [Guid; 2] = [t0, dpaid_inetport()]
+            for i in 0u64..2u64 {
+                let stage = stage_bytes(mut st, types[i].to_le_bytes())
+                if stage == 0u64 { return hr_ret(DPERR_NOMEMORY) }
+                let rv = Gaming2Host.call_guest6(cb, stage, a.r9, 0u64, 0u64, 0u64, 0u64)
+                heap_free(mut st, stage)
+                match rv {
+                    .Some(v) if low_u32(v) != 0u32 => {}
+                    _ => break
+                }
+            }
+            hr_ret(DP_OK)
+        }
+        7u64 => {
+            let cb = a.rdx
+            if cb == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+            let items: Vec<(Guid, str)> = []
+            if st.dplayx.lobbies.get_view(id) is .Some(obj) {
+                for app in obj.apps.values_view() {
+                    items.push((app.guid, app.name.clone()))
+                }
+            }
+            for i in 0u64..items.len() {
+                let nb = encode_str_z(items[i].1, ansi)
+                let stage = heap_alloc(mut st, DPLAPPINFO_SIZE + nb.len())
+                if stage == 0u64 { return hr_ret(DPERR_NOMEMORY) }
+                let name_ptr = stage + DPLAPPINFO_SIZE
+                let _ = guest_wr_bytes(name_ptr, nb.view_of())
+                let _ = guest_wr_u32(stage, DPLAPPINFO_SIZE.to_u32())
+                let _ = guest_wr_guid(stage + 4u64, items[i].0)
+                let _ = guest_wr_u64(stage + 24u64, name_ptr)
+                let rv = Gaming2Host.call_guest6(cb, stage, a.r8, 0u64, 0u64, 0u64, 0u64)
+                heap_free(mut st, stage)
+                match rv {
+                    .Some(v) if low_u32(v) != 0u32 => {}
+                    _ => break
+                }
+            }
+            hr_ret(DP_OK)
+        }
+        8u64 => hr_ret(dpl_get_connection_settings(st, id, a.u32_arg(1u64), a.r8, a.r9, ansi))
+        9u64 => {
+            let app_id = a.u32_arg(2u64)
+            let out_flags = a.r9
+            let dst = a.arg(4u64)
+            let psz = a.arg(5u64)
+            if psz == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+            let .Some(obj) = st.dplayx.lobbies.remove(id) else { return hr_ret(DPERR_INVALIDOBJECT) }
+            let hr = match obj.msg_queue.remove(app_id) {
+                .None => DPERR_NOMESSAGES
+                .Some(q) => {
+                    if q.is_empty() {
+                        obj.msg_queue.insert(app_id, move q)
+                        DPERR_NOMESSAGES
+                    } else {
+                        let needed = q[0].data.len()
+                        let mf = q[0].flags
+                        let cap = (guest_rd_u32(psz) ?? 0u32).to_u64()
+                        let _ = guest_wr_u32(psz, needed.to_u32())
+                        if dst == 0u64 || cap < needed {
+                            obj.msg_queue.insert(app_id, move q)
+                            DPERR_BUFFERTOOSMALL
+                        } else {
+                            guest_wr_opt_u32(out_flags, mf)
+                            if needed > 0u64 { let _ = guest_wr_bytes(dst, q[0].data.view_of()) }
+                            let rest: Vec<DpLobbyMsg> = []
+                            for j in 1u64..q.len() {
+                                let copy_d: Vec<u8> = []
+                                push_slice(mut copy_d, q[j].data.view_of())
+                                rest.push(DpLobbyMsg { flags: q[j].flags, data: move copy_d })
+                            }
+                            if !rest.is_empty() { obj.msg_queue.insert(app_id, move rest) }
+                            DP_OK
+                        }
+                    }
+                }
+            }
+            st.dplayx.lobbies.insert(id, move obj)
+            hr_ret(hr)
+        }
+        10u64 => hr_ret(DPERR_UNSUPPORTED)
+        11u64 => {
+            let fl = a.u32_arg(1u64)
+            let app_id = a.u32_arg(2u64)
+            let data_ptr = a.r9
+            let sz = a.u32_arg(4u64)
+            if sz > 0u32 && data_ptr == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+            let buf: Vec<u8> = if sz > 0u32 {
+                let .Some(b) = guest_rd_bytes(data_ptr, min_u32(sz, 1_048_576u32).to_u64()) else {
+                    return hr_ret(DPERR_INVALIDPARAMS)
+                }
+                move b
+            } else {
+                []
+            }
+            let .Some(obj) = st.dplayx.lobbies.remove(id) else { return hr_ret(DPERR_INVALIDOBJECT) }
+            let q = obj.msg_queue.remove(app_id) ?? []
+            q.push(DpLobbyMsg { flags: fl, data: move buf })
+            obj.msg_queue.insert(app_id, move q)
+            st.dplayx.lobbies.insert(id, move obj)
+            hr_ret(DP_OK)
+        }
+        12u64 => hr_ret(dpl_set_connection_settings(mut st, id, a.u32_arg(2u64), a.r9, ansi))
+        13u64 => {
+            let .Some(obj) = st.dplayx.lobbies.remove(id) else { return hr_ret(DPERR_INVALIDOBJECT) }
+            obj.msg_events.insert(a.u32_arg(2u64), a.r9)
+            st.dplayx.lobbies.insert(id, move obj)
+            hr_ret(DP_OK)
+        }
+        14u64 => hr_ret(dpl_create_compound_address(a.rdx, a.u32_arg(2u64), a.r9, a.arg(4u64)))
+        15u64 => {
+            let .Some(iid) = guest_rd_guid(a.r8) else { return hr_ret(E_POINTER) }
+            hr_ret(dpl_connect_ex(mut st, id, iid, a.r9, a.arg(4u64)))
+        }
+        16u64 => {
+            let dp = a.r8
+            if dp == 0u64 { return hr_ret(DPERR_INVALIDPARAMS) }
+            let app_guid = guest_rd_guid(dp + 16u64) ?? Guid.zero()
+            let app = DpRegisteredApp {
+                guid: app_guid
+                name: guest_rd_str(guest_rd_u64(dp + 8u64) ?? 0u64, ansi)
+                filename: guest_rd_str(guest_rd_u64(dp + 32u64) ?? 0u64, ansi)
+                command_line: guest_rd_str(guest_rd_u64(dp + 40u64) ?? 0u64, ansi)
+                path: guest_rd_str(guest_rd_u64(dp + 48u64) ?? 0u64, ansi)
+                current_dir: guest_rd_str(guest_rd_u64(dp + 56u64) ?? 0u64, ansi)
+            }
+            let .Some(obj) = st.dplayx.lobbies.remove(id) else { return hr_ret(DPERR_INVALIDOBJECT) }
+            obj.apps.insert(app_guid, move app)
+            st.dplayx.lobbies.insert(id, move obj)
+            hr_ret(DP_OK)
+        }
+        17u64 => {
+            let .Some(g) = guest_rd_guid(a.r8) else { return hr_ret(DPERR_INVALIDPARAMS) }
+            let .Some(obj) = st.dplayx.lobbies.remove(id) else { return hr_ret(DPERR_INVALIDOBJECT) }
+            let hr = if obj.apps.remove(g).is_some() { DP_OK } else { DPERR_NOTREGISTERED }
+            st.dplayx.lobbies.insert(id, move obj)
+            hr_ret(hr)
+        }
+        18u64 => hr_ret(DP_OK)
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

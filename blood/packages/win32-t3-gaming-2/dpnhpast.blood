@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dpnhpast.rs and Wine 11.23
+// dlls/dpnhpast/ and include/dpnathlp.h (LGPL-2.1-or-later).
+// Copyright (C) 2003 Rok Mandeljc.
+
+/// `dpnhpast.dll`: DirectPlay NAT Helper (PAST) runtime (5 exports:
+/// `DirectPlayNATHelpCreate` [ord 1], `DllCanUnloadNow`, `DllGetClassObject`,
+/// `DllRegisterServer`, `DllUnregisterServer`; `IDirectPlayNATHelp` [13 slots]
+/// and `IClassFactory` [5 slots]).
+namespace win32_t3_gaming_2
+
+pub const DPNH_OK: i32 = 0
+pub const DPNHERR_ALREADYINITIALIZED: i32 = 0x8015_F010u32.cast_signed()
+pub const DPNHERR_BUFFERTOOSMALL: i32 = 0x8015_F020u32.cast_signed()
+pub const DPNHERR_INVALIDFLAGS: i32 = 0x8015_F030u32.cast_signed()
+pub const DPNHERR_INVALIDOBJECT: i32 = 0x8015_F040u32.cast_signed()
+pub const DPNHERR_INVALIDPARAM: i32 = E_INVALIDARG
+pub const DPNHERR_INVALIDPOINTER: i32 = E_POINTER
+pub const DPNHERR_NOMAPPING: i32 = 0x8015_F050u32.cast_signed()
+pub const DPNHERR_NOTINITIALIZED: i32 = 0x8015_F070u32.cast_signed()
+
+priv const DPNHGETCAPS_UPDATESERVERSTATUS: u32 = 0x01u32
+priv const DPNHINITIALIZE_DISABLEGATEWAYSUPPORT: u32 = 0x01u32
+priv const DPNHINITIALIZE_DISABLELOCALFIREWALLSUPPORT: u32 = 0x02u32
+priv const DPNHREGISTERPORTS_TCP: u32 = 0x01u32
+priv const DPNHREGISTERPORTS_FIXEDPORTS: u32 = 0x02u32
+priv const DPNHREGISTERPORTS_SHAREDPORTS: u32 = 0x04u32
+priv const DPNHADDRESSTYPE_TCP: u32 = 0x01u32
+priv const DPNHADDRESSTYPE_FIXEDPORTS: u32 = 0x02u32
+priv const DPNHADDRESSTYPE_SHAREDPORTS: u32 = 0x04u32
+priv const DPNHQUERYADDRESS_TCP: u32 = 0x01u32
+priv const DPNHQUERYADDRESS_CACHEFOUND: u32 = 0x02u32
+priv const DPNHQUERYADDRESS_CACHENOTFOUND: u32 = 0x04u32
+priv const DPNHQUERYADDRESS_CHECKFORPRIVATEBUTUNMAPPED: u32 = 0x08u32
+priv const DPNHGETREGISTEREDADDRESSES_LOCALFIREWALLREMAPONLY: u32 = 0x01u32
+priv const DPNHCAPS_SIZE: u32 = 20u32
+
+pub fn clsid_directplay_nathelp_past() -> Guid {
+    Guid.new(0x963a_b779u32, 0x16a1u16, 0x477cu16, [0xa3u8, 0x6du8, 0xcbu8, 0x5eu8, 0x71u8, 0x19u8, 0x38u8, 0xf7u8])
+}
+
+pub fn clsid_directplay_nathelp_upnp() -> Guid {
+    Guid.new(0xb9c2_e9c4u32, 0x68c1u16, 0x4d42u16, [0xa7u8, 0xa1u8, 0xe7u8, 0x6au8, 0x26u8, 0x98u8, 0x2au8, 0xd6u8])
+}
+
+pub fn iid_idirectplay_nathelp() -> Guid {
+    Guid.new(0x1549_40b6u32, 0x2278u16, 0x4a2fu16, [0x91u8, 0x01u8, 0x9bu8, 0xa9u8, 0xf4u8, 0x31u8, 0xf6u8, 0x03u8])
+}
+
+priv struct DpnhPortEntry {
+    addresses: Vec<u8>
+    addr_count: u32
+    flags: u32
+    lease_ms: u32
+}
+
+pub struct NatHelpObj {
+    pub va: u64
+    pub refs: u32
+    priv initialized: bool
+    priv init_flags: u32
+    priv alert_event: u64
+    priv alert_iocp: u64
+    priv alert_completion_key: u32
+    priv alert_max_threads: u32
+    priv registered: Map<u64, DpnhPortEntry>
+}
+
+pub struct DpnhCfObj {
+    pub va: u64
+    pub refs: u32
+}
+
+pub struct DpnhPastState {
+    pub server_locks: u32
+    pub active_objects: u32
+    priv next_reg_handle: u32
+    pub objects: Map<u32, NatHelpObj>
+    pub factories: Map<u32, DpnhCfObj>
+}
+
+pub fn DpnhPastState.new() -> DpnhPastState {
+    DpnhPastState {
+        server_locks: 0u32
+        active_objects: 0u32
+        next_reg_handle: 0x4E48_0001u32
+        objects: Map.new()
+        factories: Map.new()
+    }
+}
+
+priv fn dpnh_alloc_reg_handle(mut st: Gaming2State) -> u64 {
+    let h = st.dpnhpast.next_reg_handle
+    let next = wrap_add_u32(h, 1u32)
+    st.dpnhpast.next_reg_handle = if next == 0u32 { 1u32 } else { next }
+    h.to_u64()
+}
+
+priv fn dpnh_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_idirectplay_nathelp() {
+        let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+        obj.refs = sat_add_u32(obj.refs, 1u32)
+        st.dpnhpast.objects.insert(id, move obj)
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dpnh_add_ref(mut st: Gaming2State, this: u64) -> u32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return 0u32 }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.dpnhpast.objects.insert(id, move obj)
+    r
+}
+
+priv fn dpnh_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return 0u32 }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let va = obj.va
+        st.dpnhpast.active_objects = sat_sub_u32(st.dpnhpast.active_objects, 1u32)
+        com_free1(mut st, va)
+        return 0u32
+    }
+    obj.refs = obj.refs - 1u32
+    let r = obj.refs
+    st.dpnhpast.objects.insert(id, move obj)
+    r
+}
+
+priv fn dpnh_initialize(mut st: Gaming2State, this: u64, dw_flags: u32) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    let allowed = DPNHINITIALIZE_DISABLEGATEWAYSUPPORT | DPNHINITIALIZE_DISABLELOCALFIREWALLSUPPORT
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    let hr = if obj.initialized {
+        DPNHERR_ALREADYINITIALIZED
+    } else {
+        obj.initialized = true
+        obj.init_flags = dw_flags
+        DPNH_OK
+    }
+    st.dpnhpast.objects.insert(id, move obj)
+    hr
+}
+
+priv fn dpnh_close(mut st: Gaming2State, this: u64, dw_flags: u32) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if dw_flags != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNHERR_NOTINITIALIZED
+    } else {
+        obj.initialized = false
+        obj.registered.clear()
+        obj.alert_event = 0u64
+        obj.alert_iocp = 0u64
+        DPNH_OK
+    }
+    st.dpnhpast.objects.insert(id, move obj)
+    hr
+}
+
+priv fn dpnh_get_caps(st: Gaming2State, this: u64, p_caps: u64, dw_flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if p_caps == 0u64 { return DPNHERR_INVALIDPOINTER }
+    if (dw_flags & (std.u32.MAX ^ DPNHGETCAPS_UPDATESERVERSTATUS)) != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(sz) = guest_rd_u32(p_caps) else { return DPNHERR_INVALIDPOINTER }
+    if sz != DPNHCAPS_SIZE { return DPNHERR_INVALIDPARAM }
+    let .Some(obj) = st.dpnhpast.objects.get_view(id) else { return DPNHERR_INVALIDOBJECT }
+    if !obj.initialized { return DPNHERR_NOTINITIALIZED }
+    let num_ports = 0u32
+    let min_lease = 0u32
+    let have_lease = false
+    for e in obj.registered.values_view() {
+        num_ports = sat_add_u32(num_ports, e.addr_count)
+        if !have_lease || e.lease_ms < min_lease {
+            min_lease = e.lease_ms
+            have_lease = true
+        }
+    }
+    let _ = guest_wr_u32(p_caps, DPNHCAPS_SIZE)
+    let _ = guest_wr_u32(p_caps + 4u64, 0u32)
+    let _ = guest_wr_u32(p_caps + 8u64, num_ports)
+    let _ = guest_wr_u32(p_caps + 12u64, min_lease)
+    let _ = guest_wr_u32(p_caps + 16u64, 60_000u32)
+    DPNH_OK
+}
+
+priv fn dpnh_register_ports(
+    mut st: Gaming2State,
+    this: u64,
+    local_addrs: u64,
+    addr_size: u32,
+    num_addrs: u32,
+    lease_time: u32,
+    ph_registered: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if local_addrs == 0u64 || ph_registered == 0u64 { return DPNHERR_INVALIDPOINTER }
+    let allowed = DPNHREGISTERPORTS_TCP | DPNHREGISTERPORTS_FIXEDPORTS | DPNHREGISTERPORTS_SHAREDPORTS
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return DPNHERR_INVALIDFLAGS }
+    if addr_size == 0u32 || num_addrs == 0u32 || addr_size > 65_536u32 { return DPNHERR_INVALIDPARAM }
+    let .Some(buf) = guest_rd_bytes(local_addrs, addr_size.to_u64()) else { return DPNHERR_INVALIDPOINTER }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    if !obj.initialized {
+        st.dpnhpast.objects.insert(id, move obj)
+        return DPNHERR_NOTINITIALIZED
+    }
+    let handle = dpnh_alloc_reg_handle(mut st)
+    let addr_flags = 0u32
+    if (dw_flags & DPNHREGISTERPORTS_TCP) != 0u32 { addr_flags = addr_flags | DPNHADDRESSTYPE_TCP }
+    if (dw_flags & DPNHREGISTERPORTS_FIXEDPORTS) != 0u32 { addr_flags = addr_flags | DPNHADDRESSTYPE_FIXEDPORTS }
+    if (dw_flags & DPNHREGISTERPORTS_SHAREDPORTS) != 0u32 { addr_flags = addr_flags | DPNHADDRESSTYPE_SHAREDPORTS }
+    let lease = if lease_time == 0u32 { 1_800_000u32 } else { lease_time }
+    obj.registered.insert(handle, DpnhPortEntry { addresses: move buf, addr_count: num_addrs, flags: addr_flags, lease_ms: lease })
+    st.dpnhpast.objects.insert(id, move obj)
+    let _ = guest_wr_u64(ph_registered, handle)
+    DPNH_OK
+}
+
+priv fn dpnh_get_registered_addresses(
+    st: Gaming2State,
+    this: u64,
+    h_registered_ptr: u64,
+    public_addrs: u64,
+    addr_size_ptr: u64,
+    addr_flags_ptr: u64,
+    remaining_ptr: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if h_registered_ptr == 0u64 || addr_size_ptr == 0u64 { return DPNHERR_INVALIDPOINTER }
+    if (dw_flags & (std.u32.MAX ^ DPNHGETREGISTEREDADDRESSES_LOCALFIREWALLREMAPONLY)) != 0u32 {
+        return DPNHERR_INVALIDFLAGS
+    }
+    let .Some(handle) = guest_rd_u64(h_registered_ptr) else { return DPNHERR_INVALIDPOINTER }
+    let .Some(cap) = guest_rd_u32(addr_size_ptr) else { return DPNHERR_INVALIDPOINTER }
+    let .Some(obj) = st.dpnhpast.objects.get_view(id) else { return DPNHERR_INVALIDOBJECT }
+    if !obj.initialized { return DPNHERR_NOTINITIALIZED }
+    let .Some(entry) = obj.registered.get_view(handle) else { return DPNHERR_INVALIDPARAM }
+    let needed = entry.addresses.len()
+    let _ = guest_wr_u32(addr_size_ptr, needed.to_u32())
+    guest_wr_opt_u32(addr_flags_ptr, entry.flags)
+    guest_wr_opt_u32(remaining_ptr, entry.lease_ms)
+    if public_addrs == 0u64 || cap.to_u64() < needed { return DPNHERR_BUFFERTOOSMALL }
+    let _ = guest_wr_bytes(public_addrs, entry.addresses.view_of())
+    DPNH_OK
+}
+
+priv fn dpnh_deregister_ports(mut st: Gaming2State, this: u64, handle: u64, dw_flags: u32) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if dw_flags != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNHERR_NOTINITIALIZED
+    } else if obj.registered.remove(handle).is_some() {
+        DPNH_OK
+    } else {
+        DPNHERR_INVALIDPARAM
+    }
+    st.dpnhpast.objects.insert(id, move obj)
+    hr
+}
+
+priv fn dpnh_query_address(
+    st: Gaming2State,
+    this: u64,
+    p_source: u64,
+    p_query: u64,
+    p_response: u64,
+    i_address_size: i32,
+    dw_flags: u32,
+) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if p_source == 0u64 || p_query == 0u64 || p_response == 0u64 { return DPNHERR_INVALIDPOINTER }
+    if i_address_size <= 0 { return DPNHERR_INVALIDPARAM }
+    let allowed = DPNHQUERYADDRESS_TCP
+        | DPNHQUERYADDRESS_CACHEFOUND
+        | DPNHQUERYADDRESS_CACHENOTFOUND
+        | DPNHQUERYADDRESS_CHECKFORPRIVATEBUTUNMAPPED
+    if (dw_flags & (std.u32.MAX ^ allowed)) != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.get_view(id) else { return DPNHERR_INVALIDOBJECT }
+    if !obj.initialized { return DPNHERR_NOTINITIALIZED }
+    DPNHERR_NOMAPPING
+}
+
+priv fn dpnh_set_alert_event(mut st: Gaming2State, this: u64, h_event: u64, dw_flags: u32) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if dw_flags != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNHERR_NOTINITIALIZED
+    } else {
+        obj.alert_event = h_event
+        DPNH_OK
+    }
+    st.dpnhpast.objects.insert(id, move obj)
+    hr
+}
+
+priv fn dpnh_set_alert_iocp(
+    mut st: Gaming2State,
+    this: u64,
+    h_iocp: u64,
+    dw_completion: u32,
+    dw_max_threads: u32,
+    dw_flags: u32,
+) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if dw_flags != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNHERR_NOTINITIALIZED
+    } else {
+        obj.alert_iocp = h_iocp
+        obj.alert_completion_key = dw_completion
+        obj.alert_max_threads = dw_max_threads
+        DPNH_OK
+    }
+    st.dpnhpast.objects.insert(id, move obj)
+    hr
+}
+
+priv fn dpnh_extend_lease(mut st: Gaming2State, this: u64, handle: u64, lease_time: u32, dw_flags: u32) -> i32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH) else { return DPNHERR_INVALIDOBJECT }
+    if dw_flags != 0u32 { return DPNHERR_INVALIDFLAGS }
+    let .Some(obj) = st.dpnhpast.objects.remove(id) else { return DPNHERR_INVALIDOBJECT }
+    let hr = if !obj.initialized {
+        DPNHERR_NOTINITIALIZED
+    } else if obj.registered.remove(handle) is .Some(entry) {
+        entry.lease_ms = if lease_time == 0u32 { 1_800_000u32 } else { lease_time }
+        obj.registered.insert(handle, move entry)
+        DPNH_OK
+    } else {
+        DPNHERR_INVALIDPARAM
+    }
+    st.dpnhpast.objects.insert(id, move obj)
+    hr
+}
+
+priv fn dpnh_create_instance(mut st: Gaming2State, p_iid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return DPNHERR_INVALIDPOINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = guest_rd_guid(p_iid) else { return DPNHERR_INVALIDPOINTER }
+    if iid != iid_idirectplay_nathelp() && iid != iid_iunknown() { return E_NOINTERFACE }
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return E_OUTOFMEMORY }
+    let va = com_alloc1(mut st, VT_DPNH_BASE, KIND_DPNH, id)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    st.dpnhpast.active_objects = sat_add_u32(st.dpnhpast.active_objects, 1u32)
+    st.dpnhpast.objects.insert(id, NatHelpObj {
+        va
+        refs: 1u32
+        initialized: false
+        init_flags: 0u32
+        alert_event: 0u64
+        alert_iocp: 0u64
+        alert_completion_key: 0u32
+        alert_max_threads: 0u32
+        registered: Map.new()
+    })
+    let _ = guest_wr_u64(ppv, va)
+    DPNH_OK
+}
+
+priv fn dpnh_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DPNH_CF) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_iclassfactory() {
+        let .Some(cf) = st.dpnhpast.factories.remove(id) else { return E_INVALIDARG }
+        cf.refs = sat_add_u32(cf.refs, 1u32)
+        st.dpnhpast.factories.insert(id, move cf)
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dpnh_cf_add_ref(mut st: Gaming2State, this: u64) -> u32 {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH_CF) else { return 0u32 }
+    let .Some(cf) = st.dpnhpast.factories.remove(id) else { return 0u32 }
+    cf.refs = sat_add_u32(cf.refs, 1u32)
+    let r = cf.refs
+    st.dpnhpast.factories.insert(id, move cf)
+    r
+}
+
+priv fn dpnh_cf_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPNH_CF) else { return 0u32 }
+    let .Some(cf) = st.dpnhpast.factories.remove(id) else { return 0u32 }
+    if cf.refs <= 1u32 {
+        com_free1(mut st, cf.va)
+        return 0u32
+    }
+    cf.refs = cf.refs - 1u32
+    let r = cf.refs
+    st.dpnhpast.factories.insert(id, move cf)
+    r
+}
+
+pub fn dispatch_dpnh_cf_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hr_ret(dpnh_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => dpnh_cf_add_ref(mut st, a.rcx).to_u64()
+        2u64 => dpnh_cf_release(mut st, a.rcx).to_u64()
+        3u64 => {
+            let ppv = a.r9
+            if ppv == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(ppv, 0u64)
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            hr_ret(dpnh_create_instance(mut st, a.r8, ppv))
+        }
+        4u64 => {
+            if a.i32_arg(1u64) != 0 {
+                st.dpnhpast.server_locks = sat_add_u32(st.dpnhpast.server_locks, 1u32)
+            } else {
+                st.dpnhpast.server_locks = sat_sub_u32(st.dpnhpast.server_locks, 1u32)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dpnh_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hr_ret(dpnh_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => dpnh_add_ref(mut st, a.rcx).to_u64()
+        2u64 => dpnh_release(mut st, a.rcx).to_u64()
+        3u64 => hr_ret(dpnh_initialize(mut st, a.rcx, a.u32_arg(1u64)))
+        4u64 => hr_ret(dpnh_close(mut st, a.rcx, a.u32_arg(1u64)))
+        5u64 => hr_ret(dpnh_get_caps(st, a.rcx, a.rdx, a.u32_arg(2u64)))
+        6u64 => hr_ret(dpnh_register_ports(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.u32_arg(3u64), a.u32_arg(4u64), a.arg(5u64), a.u32_arg(6u64)))
+        7u64 => hr_ret(dpnh_get_registered_addresses(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32_arg(6u64)))
+        8u64 => hr_ret(dpnh_deregister_ports(mut st, a.rcx, a.rdx, a.u32_arg(2u64)))
+        9u64 => hr_ret(dpnh_query_address(st, a.rcx, a.rdx, a.r8, a.r9, a.i32_arg(4u64), a.u32_arg(5u64)))
+        10u64 => hr_ret(dpnh_set_alert_event(mut st, a.rcx, a.rdx, a.u32_arg(2u64)))
+        11u64 => hr_ret(dpnh_set_alert_iocp(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.u32_arg(3u64), a.u32_arg(4u64)))
+        12u64 => hr_ret(dpnh_extend_lease(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.u32_arg(3u64)))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+pub fn dpnhpast_create(mut st: Gaming2State, p_iid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dpnh_create_instance(mut st, p_iid, ppv)
+}
+
+pub fn dpnhpast_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != clsid_directplay_nathelp_past() { return CLASS_E_CLASSNOTAVAILABLE }
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return E_OUTOFMEMORY }
+    let va = com_alloc1(mut st, VT_DPNH_CF_BASE, KIND_DPNH_CF, id)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    st.dpnhpast.factories.insert(id, DpnhCfObj { va, refs: 1u32 })
+    let hr = dpnh_cf_qi(mut st, va, riid, ppv)
+    let _ = dpnh_cf_release(mut st, va)
+    hr
+}
+
+pub fn dpnhpast_can_unload_now(st: Gaming2State) -> i32 {
+    if st.dpnhpast.server_locks == 0u32 && st.dpnhpast.active_objects == 0u32 { S_OK } else { S_FALSE }
+}

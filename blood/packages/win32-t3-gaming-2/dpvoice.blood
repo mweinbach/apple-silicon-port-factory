@@ -1,0 +1,917 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dpvoice.rs and Wine 11.23
+// dlls/dpvoice/ and include/dvoice.h (LGPL-2.1-or-later).
+// Copyright (C) 2014 Alistair Leslie-Hughes.
+
+/// `dpvoice.dll`: DirectPlay Voice runtime (5 exports: `DirectPlayVoiceCreate`
+/// [ord 1], `DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`,
+/// `DllUnregisterServer`; `IDirectPlayVoiceClient` [17],
+/// `IDirectPlayVoiceServer` [13], `IDirectPlayVoiceTest` [4], and
+/// `IClassFactory` [5]).
+namespace win32_t3_gaming_2
+
+pub const DV_OK: i32 = 0
+pub const DV_FULLDUPLEX: i32 = 0x0015_0005u32.cast_signed()
+pub const DVERR_BUFFERTOOSMALL: i32 = 0x8015_001Eu32.cast_signed()
+pub const DVERR_INVALIDFLAGS: i32 = 0x8015_0078u32.cast_signed()
+pub const DVERR_INVALIDOBJECT: i32 = 0x8015_0082u32.cast_signed()
+pub const DVERR_INVALIDPARAM: i32 = E_INVALIDARG
+pub const DVERR_INVALIDPOINTER: i32 = E_POINTER
+pub const DVERR_NOTSUPPORTED: i32 = E_NOTIMPL
+pub const DVERR_NOVOICESESSION: i32 = 0x8015_012Eu32.cast_signed()
+pub const DVERR_NOTINITIALIZED: i32 = 0x8015_0169u32.cast_signed()
+pub const DVERR_CONNECTED: i32 = 0x8015_016Au32.cast_signed()
+pub const DVERR_NOTCONNECTED: i32 = 0x8015_016Bu32.cast_signed()
+pub const DVERR_HOSTING: i32 = 0x8015_017Au32.cast_signed()
+pub const DVERR_NOTHOSTING: i32 = 0x8015_017Bu32.cast_signed()
+pub const DVERR_INITIALIZED: i32 = 0x8015_0187u32.cast_signed()
+pub const DVERR_NOTRANSPORT: i32 = 0x8015_0188u32.cast_signed()
+
+priv const DVCAPS_SIZE: u32 = 8u32
+priv const DVCLIENTCONFIG_SIZE: u32 = 32u32
+priv const DVCOMPRESSIONINFO_SIZE: u64 = 48u64
+priv const DVSESSIONDESC_SIZE: u32 = 36u32
+priv const DVSOUNDDEVICECONFIG_SIZE: u32 = 80u32
+
+priv const VOICE_CLASS_CLIENT: u32 = 1u32
+priv const VOICE_CLASS_SERVER: u32 = 2u32
+priv const VOICE_CLASS_TEST: u32 = 3u32
+
+pub fn clsid_directplay_voice_client() -> Guid {
+    Guid.new(0xb9f3_eb85u32, 0xb781u16, 0x4ac1u16, [0x8du8, 0x90u8, 0x93u8, 0xa0u8, 0x5eu8, 0xe3u8, 0x7du8, 0x7du8])
+}
+
+pub fn clsid_directplay_voice_server() -> Guid {
+    Guid.new(0xd3f5_b8e6u32, 0x9b78u16, 0x4a4cu16, [0x94u8, 0xeau8, 0xcau8, 0x23u8, 0x97u8, 0xb6u8, 0x63u8, 0xd3u8])
+}
+
+pub fn clsid_directplay_voice_test() -> Guid {
+    Guid.new(0x0f0f_094bu32, 0xb01cu16, 0x4091u16, [0xa1u8, 0x4du8, 0xddu8, 0x0cu8, 0xd8u8, 0x07u8, 0x71u8, 0x1au8])
+}
+
+pub fn iid_idirectplay_voice_client() -> Guid {
+    Guid.new(0x1dfd_c8eau32, 0xbcf7u16, 0x41d6u16, [0xb2u8, 0x95u8, 0xabu8, 0x64u8, 0xb3u8, 0xb2u8, 0x33u8, 0x06u8])
+}
+
+pub fn iid_idirectplay_voice_server() -> Guid {
+    Guid.new(0xfaa1_c173u32, 0x0468u16, 0x43b6u16, [0x8au8, 0x2au8, 0xeau8, 0x8au8, 0x4fu8, 0x20u8, 0x76u8, 0xc9u8])
+}
+
+pub fn iid_idirectplay_voice_test() -> Guid {
+    Guid.new(0xd26a_f734u32, 0x208bu16, 0x41dau16, [0x82u8, 0x24u8, 0xe0u8, 0xceu8, 0x79u8, 0x81u8, 0x0bu8, 0xe1u8])
+}
+
+pub fn dpvctguid_none() -> Guid {
+    Guid.new(0x8de1_2fd4u32, 0x7cb3u16, 0x48ceu16, [0xa7u8, 0xe8u8, 0x9cu8, 0x47u8, 0xa2u8, 0x2eu8, 0x8au8, 0xc5u8])
+}
+
+pub fn dpvctguid_adpcm() -> Guid {
+    Guid.new(0x699b_52c1u32, 0xa885u16, 0x46a8u16, [0xa3u8, 0x08u8, 0x97u8, 0x17u8, 0x24u8, 0x19u8, 0xadu8, 0xc7u8])
+}
+
+pub fn dpvctguid_sc03() -> Guid {
+    Guid.new(0x7d82_a29bu32, 0x2242u16, 0x4f82u16, [0x8fu8, 0x39u8, 0x5du8, 0x11u8, 0x53u8, 0xdfu8, 0x3eu8, 0x41u8])
+}
+
+pub struct VoiceClientObj {
+    pub va: u64
+    pub refs: u32
+    pub transport: u64
+    priv initialized: bool
+    priv connected: bool
+    priv msg_handler: u64
+    priv user_ctx: u64
+    priv notify_mask: Vec<u32>
+    priv client_cfg: Vec<u8>
+    priv sound_cfg: Vec<u8>
+    priv session_desc: Vec<u8>
+    priv targets: Vec<u32>
+}
+
+pub struct VoiceServerObj {
+    pub va: u64
+    pub refs: u32
+    pub transport: u64
+    priv initialized: bool
+    priv hosting: bool
+    priv msg_handler: u64
+    priv user_ctx: u64
+    priv notify_mask: Vec<u32>
+    priv session_desc: Vec<u8>
+    priv targets: Map<u32, Vec<u32>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct VoiceTestObj {
+    pub va: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct VoiceCfObj {
+    pub va: u64
+    pub refs: u32
+    pub class_kind: u32
+}
+
+pub struct DpVoiceState {
+    pub server_locks: u32
+    pub active_objects: u32
+    pub clients: Map<u32, VoiceClientObj>
+    pub servers: Map<u32, VoiceServerObj>
+    pub tests: Map<u32, VoiceTestObj>
+    pub factories: Map<u32, VoiceCfObj>
+}
+
+pub fn DpVoiceState.new() -> DpVoiceState {
+    DpVoiceState {
+        server_locks: 0u32
+        active_objects: 0u32
+        clients: Map.new()
+        servers: Map.new()
+        tests: Map.new()
+        factories: Map.new()
+    }
+}
+
+priv fn make_zero_sized_buf(sz: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(sz.to_u64(), 0u8)
+    b[0] = (sz & 0xFFu32).to_u8()
+    b[1] = ((sz >> 8u32) & 0xFFu32).to_u8()
+    b[2] = ((sz >> 16u32) & 0xFFu32).to_u8()
+    b[3] = ((sz >> 24u32) & 0xFFu32).to_u8()
+    b
+}
+
+priv fn set_guid_in_buf(mut b: Vec<u8>, off: u64, g: Guid) {
+    let arr = g.to_le_bytes()
+    for i in 0u64..16u64 {
+        b[off + i] = arr[i]
+    }
+}
+
+priv fn rd_u32_buf(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_u32_list(addr: u64, count: u32, limit: u32) -> Vec<u32> needs { port_guest_mem.GuestMemSys } {
+    let n = min_u32(count, limit).to_u64()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(guest_rd_u32(addr + i * 4u64) ?? 0u32)
+    }
+    out
+}
+
+priv fn dv_get_compression_types_impl(
+    p_data: u64,
+    pdw_data_size: u64,
+    pdw_num_elements: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_data_size == 0u64 || pdw_num_elements == 0u64 { return DVERR_INVALIDPOINTER }
+    if dw_flags != 0u32 { return DVERR_INVALIDFLAGS }
+
+    let n0 = win32_rt_base.utf8_to_utf16le_z("MS-PCM 64 kbit/s")
+    let d0 = win32_rt_base.utf8_to_utf16le_z("Uncompressed PCM 8 kHz 8-bit mono")
+    let n1 = win32_rt_base.utf8_to_utf16le_z("MS-ADPCM 32.8 kbit/s")
+    let d1 = win32_rt_base.utf8_to_utf16le_z("Microsoft ADPCM 8 kHz 4-bit mono")
+    let total = DVCOMPRESSIONINFO_SIZE * 2u64 + n0.len() + d0.len() + n1.len() + d1.len()
+
+    let caller_sz = (guest_rd_u32(pdw_data_size) ?? 0u32).to_u64()
+    let _ = guest_wr_u32(pdw_num_elements, 2u32)
+    let _ = guest_wr_u32(pdw_data_size, total.to_u32())
+    if caller_sz < total { return DVERR_BUFFERTOOSMALL }
+    if p_data == 0u64 { return DVERR_INVALIDPOINTER }
+
+    let off = DVCOMPRESSIONINFO_SIZE * 2u64
+    let p_n0 = p_data + off
+    let _ = guest_wr_bytes(p_n0, n0.view_of())
+    off += n0.len()
+    let p_d0 = p_data + off
+    let _ = guest_wr_bytes(p_d0, d0.view_of())
+    off += d0.len()
+    let p_n1 = p_data + off
+    let _ = guest_wr_bytes(p_n1, n1.view_of())
+    off += n1.len()
+    let p_d1 = p_data + off
+    let _ = guest_wr_bytes(p_d1, d1.view_of())
+
+    // DvCompressionInfo (48B): +0 dwSize, +4 guidType, +24 lpszName, +32 lpszDesc, +40 dwFlags, +44 maxBps.
+    let _ = guest_zero(p_data, DVCOMPRESSIONINFO_SIZE * 2u64)
+    let _ = guest_wr_u32(p_data, DVCOMPRESSIONINFO_SIZE.to_u32())
+    let _ = guest_wr_guid(p_data + 4u64, dpvctguid_none())
+    let _ = guest_wr_u64(p_data + 24u64, p_n0)
+    let _ = guest_wr_u64(p_data + 32u64, p_d0)
+    let _ = guest_wr_u32(p_data + 40u64, 0u32)
+    let _ = guest_wr_u32(p_data + 44u64, 64_000u32)
+
+    let e1 = p_data + DVCOMPRESSIONINFO_SIZE
+    let _ = guest_wr_u32(e1, DVCOMPRESSIONINFO_SIZE.to_u32())
+    let _ = guest_wr_guid(e1 + 4u64, dpvctguid_adpcm())
+    let _ = guest_wr_u64(e1 + 24u64, p_n1)
+    let _ = guest_wr_u64(e1 + 32u64, p_d1)
+    let _ = guest_wr_u32(e1 + 40u64, 0u32)
+    let _ = guest_wr_u32(e1 + 44u64, 32_800u32)
+    DV_OK
+}
+
+priv fn dv_get_caps_common(out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return DVERR_INVALIDPOINTER }
+    let .Some(sz) = guest_rd_u32(out) else { return DVERR_INVALIDPOINTER }
+    if sz != DVCAPS_SIZE { return DVERR_INVALIDPARAM }
+    let _ = guest_wr_u32(out, DVCAPS_SIZE)
+    let _ = guest_wr_u32(out + 4u64, 0u32)
+    DV_OK
+}
+
+priv fn dv_write_targets(list: [u32], targets: u64, pdw_num: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cap = (guest_rd_u32(pdw_num) ?? 0u32).to_u64()
+    let count = list.len()
+    let _ = guest_wr_u32(pdw_num, count.to_u32())
+    if cap < count { return DVERR_BUFFERTOOSMALL }
+    if count > 0u64 {
+        if targets == 0u64 { return DVERR_INVALIDPOINTER }
+        for i in 0u64..count {
+            let _ = guest_wr_u32(targets + i * 4u64, list[i])
+        }
+    }
+    DV_OK
+}
+
+// --- IDirectPlayVoiceClient (17 slots) ---
+
+priv fn dpvc_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DPV_CLIENT) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_idirectplay_voice_client() {
+        let .Some(c) = st.dpvoice.clients.remove(id) else { return DVERR_INVALIDOBJECT }
+        c.refs = sat_add_u32(c.refs, 1u32)
+        st.dpvoice.clients.insert(id, move c)
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dpvc_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(id) = lookup_face(st, this, KIND_DPV_CLIENT) else { return 0u32 }
+    let .Some(c) = st.dpvoice.clients.remove(id) else { return 0u32 }
+    if c.refs <= 1u32 {
+        let va = c.va
+        let tr = c.transport
+        st.dpvoice.active_objects = sat_sub_u32(st.dpvoice.active_objects, 1u32)
+        com_free1(mut st, va)
+        if tr != 0u64 { com_call_release(tr) }
+        return 0u32
+    }
+    c.refs = c.refs - 1u32
+    let r = c.refs
+    st.dpvoice.clients.insert(id, move c)
+    r
+}
+
+priv fn dpvc_initialize(
+    mut st: Gaming2State,
+    this: u64,
+    transport: u64,
+    msg_handler: u64,
+    user_ctx: u64,
+    msg_mask: u64,
+    mask_elems: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(id) = lookup_face(st, this, KIND_DPV_CLIENT) else { return DVERR_INVALIDOBJECT }
+    if transport == 0u64 { return DVERR_NOTRANSPORT }
+    if msg_handler == 0u64 { return DVERR_INVALIDPARAM }
+    if mask_elems > 0u32 && msg_mask == 0u64 { return DVERR_INVALIDPOINTER }
+    if !com_call_retain(transport) { return DVERR_NOTRANSPORT }
+    let mask = if mask_elems > 0u32 { rd_u32_list(msg_mask, mask_elems, 64u32) } else { [] }
+    let .Some(c) = st.dpvoice.clients.remove(id) else {
+        com_call_release(transport)
+        return DVERR_INVALIDOBJECT
+    }
+    let release_incoming = false
+    let hr = if c.initialized {
+        release_incoming = true
+        DVERR_INITIALIZED
+    } else {
+        c.initialized = true
+        c.transport = transport
+        c.msg_handler = msg_handler
+        c.user_ctx = user_ctx
+        c.notify_mask = move mask
+        c.client_cfg = make_zero_sized_buf(DVCLIENTCONFIG_SIZE)
+        c.sound_cfg = make_zero_sized_buf(DVSOUNDDEVICECONFIG_SIZE)
+        let sd = make_zero_sized_buf(DVSESSIONDESC_SIZE)
+        set_guid_in_buf(mut sd, 12u64, dpvctguid_sc03())
+        c.session_desc = move sd
+        DV_OK
+    }
+    st.dpvoice.clients.insert(id, move c)
+    if release_incoming { com_call_release(transport) }
+    hr
+}
+
+pub fn dispatch_dpv_client_slot(
+    mut st: Gaming2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match slot {
+        0u64 => hr_ret(dpvc_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return 0u64 }
+            let .Some(c) = st.dpvoice.clients.remove(id) else { return 0u64 }
+            c.refs = sat_add_u32(c.refs, 1u32)
+            let r = c.refs
+            st.dpvoice.clients.insert(id, move c)
+            r.to_u64()
+        }
+        2u64 => dpvc_release(mut st, a.rcx).to_u64()
+        3u64 => hr_ret(dpvc_initialize(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32_arg(5u64)))
+        4u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(sc) = guest_rd_bytes(a.rdx, DVSOUNDDEVICECONFIG_SIZE.to_u64()) else { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(cc) = guest_rd_bytes(a.r8, DVCLIENTCONFIG_SIZE.to_u64()) else { return hr_ret(DVERR_INVALIDPOINTER) }
+            if rd_u32_buf(sc.view_of(), 0u64) != DVSOUNDDEVICECONFIG_SIZE
+                || rd_u32_buf(cc.view_of(), 0u64) != DVCLIENTCONFIG_SIZE
+            {
+                return hr_ret(DVERR_INVALIDPARAM)
+            }
+            let .Some(c) = st.dpvoice.clients.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !c.initialized {
+                DVERR_NOTINITIALIZED
+            } else if c.connected {
+                DVERR_CONNECTED
+            } else {
+                c.sound_cfg = move sc
+                c.client_cfg = move cc
+                c.connected = true
+                DV_OK
+            }
+            st.dpvoice.clients.insert(id, move c)
+            hr_ret(hr)
+        }
+        5u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let .Some(c) = st.dpvoice.clients.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !c.initialized {
+                DVERR_NOTINITIALIZED
+            } else if !c.connected {
+                DVERR_NOTCONNECTED
+            } else {
+                c.connected = false
+                DV_OK
+            }
+            st.dpvoice.clients.insert(id, move c)
+            hr_ret(hr)
+        }
+        6u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(c) = st.dpvoice.clients.get_view(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if !c.initialized { return hr_ret(DVERR_NOTINITIALIZED) }
+            if !c.connected { return hr_ret(DVERR_NOTCONNECTED) }
+            let _ = guest_wr_bytes(a.rdx, c.session_desc.view_of())
+            hr_ret(DV_OK)
+        }
+        7u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(c) = st.dpvoice.clients.get_view(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if !c.initialized { return hr_ret(DVERR_NOTINITIALIZED) }
+            let _ = guest_wr_bytes(a.rdx, c.client_cfg.view_of())
+            hr_ret(DV_OK)
+        }
+        8u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(cc) = guest_rd_bytes(a.rdx, DVCLIENTCONFIG_SIZE.to_u64()) else { return hr_ret(DVERR_INVALIDPOINTER) }
+            if rd_u32_buf(cc.view_of(), 0u64) != DVCLIENTCONFIG_SIZE { return hr_ret(DVERR_INVALIDPARAM) }
+            let .Some(c) = st.dpvoice.clients.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !c.initialized {
+                DVERR_NOTINITIALIZED
+            } else {
+                c.client_cfg = move cc
+                DV_OK
+            }
+            st.dpvoice.clients.insert(id, move c)
+            hr_ret(hr)
+        }
+        9u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_CLIENT).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            hr_ret(dv_get_caps_common(a.rdx))
+        }
+        10u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_CLIENT).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            hr_ret(dv_get_compression_types_impl(a.rdx, a.r8, a.r9, a.u32_arg(4u64)))
+        }
+        11u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let num = a.u32_arg(2u64)
+            if a.u32_arg(3u64) != 0u32 { return hr_ret(DVERR_INVALIDFLAGS) }
+            if num > 0u32 && a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(c) = st.dpvoice.clients.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !c.initialized {
+                DVERR_NOTINITIALIZED
+            } else {
+                c.targets = if num > 0u32 { rd_u32_list(a.rdx, num, 1024u32) } else { [] }
+                DV_OK
+            }
+            st.dpvoice.clients.insert(id, move c)
+            hr_ret(hr)
+        }
+        12u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            if a.u32_arg(3u64) != 0u32 { return hr_ret(DVERR_INVALIDFLAGS) }
+            let .Some(c) = st.dpvoice.clients.get_view(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if !c.initialized { return hr_ret(DVERR_NOTINITIALIZED) }
+            hr_ret(dv_write_targets(c.targets.view_of(), a.rdx, a.r8))
+        }
+        13u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_CLIENT).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            guest_wr_opt_u64(a.arg(4u64), 0u64)
+            hr_ret(DVERR_NOTSUPPORTED)
+        }
+        14u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_CLIENT).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            hr_ret(DVERR_NOTSUPPORTED)
+        }
+        15u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let elems = a.u32_arg(2u64)
+            if elems > 0u32 && a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(c) = st.dpvoice.clients.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !c.initialized {
+                DVERR_NOTINITIALIZED
+            } else {
+                c.notify_mask = if elems > 0u32 { rd_u32_list(a.rdx, elems, 64u32) } else { [] }
+                DV_OK
+            }
+            st.dpvoice.clients.insert(id, move c)
+            hr_ret(hr)
+        }
+        16u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CLIENT) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.r8 == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(c) = st.dpvoice.clients.get_view(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if !c.initialized { return hr_ret(DVERR_NOTINITIALIZED) }
+            let cap = guest_rd_u32(a.r8) ?? 0u32
+            let _ = guest_wr_u32(a.r8, DVSOUNDDEVICECONFIG_SIZE)
+            if cap < DVSOUNDDEVICECONFIG_SIZE { return hr_ret(DVERR_BUFFERTOOSMALL) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let _ = guest_wr_bytes(a.rdx, c.sound_cfg.view_of())
+            hr_ret(DV_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// --- IDirectPlayVoiceServer (13 slots) ---
+
+priv fn dpvs_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DPV_SERVER) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_idirectplay_voice_server() {
+        let .Some(s) = st.dpvoice.servers.remove(id) else { return DVERR_INVALIDOBJECT }
+        s.refs = sat_add_u32(s.refs, 1u32)
+        st.dpvoice.servers.insert(id, move s)
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dpvs_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(id) = lookup_face(st, this, KIND_DPV_SERVER) else { return 0u32 }
+    let .Some(s) = st.dpvoice.servers.remove(id) else { return 0u32 }
+    if s.refs <= 1u32 {
+        let va = s.va
+        let tr = s.transport
+        st.dpvoice.active_objects = sat_sub_u32(st.dpvoice.active_objects, 1u32)
+        com_free1(mut st, va)
+        if tr != 0u64 { com_call_release(tr) }
+        return 0u32
+    }
+    s.refs = s.refs - 1u32
+    let r = s.refs
+    st.dpvoice.servers.insert(id, move s)
+    r
+}
+
+priv fn dpvs_initialize(
+    mut st: Gaming2State,
+    this: u64,
+    transport: u64,
+    msg_handler: u64,
+    user_ctx: u64,
+    msg_mask: u64,
+    mask_elems: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(id) = lookup_face(st, this, KIND_DPV_SERVER) else { return DVERR_INVALIDOBJECT }
+    if transport == 0u64 { return DVERR_NOTRANSPORT }
+    if msg_handler == 0u64 { return DVERR_INVALIDPARAM }
+    if mask_elems > 0u32 && msg_mask == 0u64 { return DVERR_INVALIDPOINTER }
+    if !com_call_retain(transport) { return DVERR_NOTRANSPORT }
+    let mask = if mask_elems > 0u32 { rd_u32_list(msg_mask, mask_elems, 64u32) } else { [] }
+    let .Some(s) = st.dpvoice.servers.remove(id) else {
+        com_call_release(transport)
+        return DVERR_INVALIDOBJECT
+    }
+    let release_incoming = false
+    let hr = if s.initialized {
+        release_incoming = true
+        DVERR_INITIALIZED
+    } else {
+        s.initialized = true
+        s.transport = transport
+        s.msg_handler = msg_handler
+        s.user_ctx = user_ctx
+        s.notify_mask = move mask
+        let sd = make_zero_sized_buf(DVSESSIONDESC_SIZE)
+        set_guid_in_buf(mut sd, 12u64, dpvctguid_sc03())
+        s.session_desc = move sd
+        DV_OK
+    }
+    st.dpvoice.servers.insert(id, move s)
+    if release_incoming { com_call_release(transport) }
+    hr
+}
+
+pub fn dispatch_dpv_server_slot(
+    mut st: Gaming2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match slot {
+        0u64 => hr_ret(dpvs_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return 0u64 }
+            let .Some(s) = st.dpvoice.servers.remove(id) else { return 0u64 }
+            s.refs = sat_add_u32(s.refs, 1u32)
+            let r = s.refs
+            st.dpvoice.servers.insert(id, move s)
+            r.to_u64()
+        }
+        2u64 => dpvs_release(mut st, a.rcx).to_u64()
+        3u64 => hr_ret(dpvs_initialize(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32_arg(5u64)))
+        4u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            if a.u32_arg(2u64) != 0u32 { return hr_ret(DVERR_INVALIDFLAGS) }
+            let .Some(d) = guest_rd_bytes(a.rdx, DVSESSIONDESC_SIZE.to_u64()) else { return hr_ret(DVERR_INVALIDPOINTER) }
+            if rd_u32_buf(d.view_of(), 0u64) != DVSESSIONDESC_SIZE { return hr_ret(DVERR_INVALIDPARAM) }
+            let .Some(s) = st.dpvoice.servers.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !s.initialized {
+                DVERR_NOTINITIALIZED
+            } else if s.hosting {
+                DVERR_HOSTING
+            } else {
+                s.session_desc = move d
+                s.hosting = true
+                DV_OK
+            }
+            st.dpvoice.servers.insert(id, move s)
+            hr_ret(hr)
+        }
+        5u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.u32_arg(1u64) != 0u32 { return hr_ret(DVERR_INVALIDFLAGS) }
+            let .Some(s) = st.dpvoice.servers.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !s.initialized {
+                DVERR_NOTINITIALIZED
+            } else if !s.hosting {
+                DVERR_NOTHOSTING
+            } else {
+                s.hosting = false
+                s.targets.clear()
+                DV_OK
+            }
+            st.dpvoice.servers.insert(id, move s)
+            hr_ret(hr)
+        }
+        6u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(s) = st.dpvoice.servers.get_view(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if !s.initialized { return hr_ret(DVERR_NOTINITIALIZED) }
+            if !s.hosting { return hr_ret(DVERR_NOVOICESESSION) }
+            let _ = guest_wr_bytes(a.rdx, s.session_desc.view_of())
+            hr_ret(DV_OK)
+        }
+        7u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(d) = guest_rd_bytes(a.rdx, DVSESSIONDESC_SIZE.to_u64()) else { return hr_ret(DVERR_INVALIDPOINTER) }
+            if rd_u32_buf(d.view_of(), 0u64) != DVSESSIONDESC_SIZE { return hr_ret(DVERR_INVALIDPARAM) }
+            let .Some(s) = st.dpvoice.servers.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !s.initialized {
+                DVERR_NOTINITIALIZED
+            } else if !s.hosting {
+                DVERR_NOTHOSTING
+            } else {
+                s.session_desc = move d
+                DV_OK
+            }
+            st.dpvoice.servers.insert(id, move s)
+            hr_ret(hr)
+        }
+        8u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_SERVER).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            hr_ret(dv_get_caps_common(a.rdx))
+        }
+        9u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_SERVER).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            hr_ret(dv_get_compression_types_impl(a.rdx, a.r8, a.r9, a.u32_arg(4u64)))
+        }
+        10u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let src = a.u32_arg(1u64)
+            let targets = a.r8
+            let num = a.u32_arg(3u64)
+            if a.u32_arg(4u64) != 0u32 { return hr_ret(DVERR_INVALIDFLAGS) }
+            if num > 0u32 && targets == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(s) = st.dpvoice.servers.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !s.initialized {
+                DVERR_NOTINITIALIZED
+            } else {
+                let list = if num > 0u32 { rd_u32_list(targets, num, 1024u32) } else { [] }
+                s.targets.insert(src, move list)
+                DV_OK
+            }
+            st.dpvoice.servers.insert(id, move s)
+            hr_ret(hr)
+        }
+        11u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let src = a.u32_arg(1u64)
+            let targets = a.r8
+            let pdw_num = a.r9
+            if pdw_num == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            if a.u32_arg(4u64) != 0u32 { return hr_ret(DVERR_INVALIDFLAGS) }
+            let .Some(s) = st.dpvoice.servers.get_view(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            if !s.initialized { return hr_ret(DVERR_NOTINITIALIZED) }
+            if s.targets.get_view(src) is .Some(list) {
+                hr_ret(dv_write_targets(list.view_of(), targets, pdw_num))
+            } else {
+                let empty: Vec<u32> = []
+                hr_ret(dv_write_targets(empty.view_of(), targets, pdw_num))
+            }
+        }
+        12u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_SERVER) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let elems = a.u32_arg(2u64)
+            if elems > 0u32 && a.rdx == 0u64 { return hr_ret(DVERR_INVALIDPOINTER) }
+            let .Some(s) = st.dpvoice.servers.remove(id) else { return hr_ret(DVERR_INVALIDOBJECT) }
+            let hr = if !s.initialized {
+                DVERR_NOTINITIALIZED
+            } else {
+                s.notify_mask = if elems > 0u32 { rd_u32_list(a.rdx, elems, 64u32) } else { [] }
+                DV_OK
+            }
+            st.dpvoice.servers.insert(id, move s)
+            hr_ret(hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// --- IDirectPlayVoiceTest (4 slots) & IClassFactory (5 slots) ---
+
+priv fn dpvt_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DPV_TEST) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_idirectplay_voice_test() {
+        let .Some(t) = st.dpvoice.tests.remove(id) else { return DVERR_INVALIDOBJECT }
+        st.dpvoice.tests.insert(id, VoiceTestObj { va: t.va, refs: sat_add_u32(t.refs, 1u32) })
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dpvt_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPV_TEST) else { return 0u32 }
+    let .Some(t) = st.dpvoice.tests.remove(id) else { return 0u32 }
+    if t.refs <= 1u32 {
+        st.dpvoice.active_objects = sat_sub_u32(st.dpvoice.active_objects, 1u32)
+        com_free1(mut st, t.va)
+        return 0u32
+    }
+    let nr = t.refs - 1u32
+    st.dpvoice.tests.insert(id, VoiceTestObj { va: t.va, refs: nr })
+    nr
+}
+
+pub fn dispatch_dpv_test_slot(mut st: Gaming2State, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        0u64 => hr_ret(dpvt_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_TEST) else { return 0u64 }
+            let .Some(t) = st.dpvoice.tests.remove(id) else { return 0u64 }
+            let nr = sat_add_u32(t.refs, 1u32)
+            st.dpvoice.tests.insert(id, VoiceTestObj { va: t.va, refs: nr })
+            nr.to_u64()
+        }
+        2u64 => dpvt_release(mut st, a.rcx).to_u64()
+        3u64 => {
+            if lookup_face(st, a.rcx, KIND_DPV_TEST).is_none() { return hr_ret(DVERR_INVALIDOBJECT) }
+            hr_ret(DV_FULLDUPLEX)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dpv_create_object(
+    mut st: Gaming2State,
+    class_kind: u32,
+    riid: Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return E_OUTOFMEMORY }
+    let iid_va = stage_bytes(mut st, riid.to_le_bytes())
+    if iid_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = if class_kind == VOICE_CLASS_CLIENT {
+        let va = com_alloc1(mut st, VT_DPV_CLIENT_BASE, KIND_DPV_CLIENT, id)
+        if va == 0u64 {
+            heap_free(mut st, iid_va)
+            return E_OUTOFMEMORY
+        }
+        st.dpvoice.active_objects = sat_add_u32(st.dpvoice.active_objects, 1u32)
+        st.dpvoice.clients.insert(id, VoiceClientObj {
+            va
+            refs: 1u32
+            transport: 0u64
+            initialized: false
+            connected: false
+            msg_handler: 0u64
+            user_ctx: 0u64
+            notify_mask: []
+            client_cfg: make_zero_sized_buf(DVCLIENTCONFIG_SIZE)
+            sound_cfg: make_zero_sized_buf(DVSOUNDDEVICECONFIG_SIZE)
+            session_desc: make_zero_sized_buf(DVSESSIONDESC_SIZE)
+            targets: []
+        })
+        let r = dpvc_qi(mut st, va, iid_va, ppv)
+        let _ = dpvc_release(mut st, va)
+        r
+    } else if class_kind == VOICE_CLASS_SERVER {
+        let va = com_alloc1(mut st, VT_DPV_SERVER_BASE, KIND_DPV_SERVER, id)
+        if va == 0u64 {
+            heap_free(mut st, iid_va)
+            return E_OUTOFMEMORY
+        }
+        st.dpvoice.active_objects = sat_add_u32(st.dpvoice.active_objects, 1u32)
+        st.dpvoice.servers.insert(id, VoiceServerObj {
+            va
+            refs: 1u32
+            transport: 0u64
+            initialized: false
+            hosting: false
+            msg_handler: 0u64
+            user_ctx: 0u64
+            notify_mask: []
+            session_desc: make_zero_sized_buf(DVSESSIONDESC_SIZE)
+            targets: Map.new()
+        })
+        let r = dpvs_qi(mut st, va, iid_va, ppv)
+        let _ = dpvs_release(mut st, va)
+        r
+    } else {
+        let va = com_alloc1(mut st, VT_DPV_TEST_BASE, KIND_DPV_TEST, id)
+        if va == 0u64 {
+            heap_free(mut st, iid_va)
+            return E_OUTOFMEMORY
+        }
+        st.dpvoice.active_objects = sat_add_u32(st.dpvoice.active_objects, 1u32)
+        st.dpvoice.tests.insert(id, VoiceTestObj { va, refs: 1u32 })
+        let r = dpvt_qi(mut st, va, iid_va, ppv)
+        let _ = dpvt_release(mut st, va)
+        r
+    }
+    heap_free(mut st, iid_va)
+    hr
+}
+
+priv fn dpv_cf_qi(mut st: Gaming2State, this: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(id) = lookup_face(st, this, KIND_DPV_CF) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid) else { return E_POINTER }
+    if iid == iid_iunknown() || iid == iid_iclassfactory() {
+        let .Some(cf) = st.dpvoice.factories.remove(id) else { return E_INVALIDARG }
+        st.dpvoice.factories.insert(id, VoiceCfObj { va: cf.va, refs: sat_add_u32(cf.refs, 1u32), class_kind: cf.class_kind })
+        let _ = guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dpv_cf_release(mut st: Gaming2State, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face(st, this, KIND_DPV_CF) else { return 0u32 }
+    let .Some(cf) = st.dpvoice.factories.remove(id) else { return 0u32 }
+    if cf.refs <= 1u32 {
+        com_free1(mut st, cf.va)
+        return 0u32
+    }
+    let nr = cf.refs - 1u32
+    st.dpvoice.factories.insert(id, VoiceCfObj { va: cf.va, refs: nr, class_kind: cf.class_kind })
+    nr
+}
+
+pub fn dispatch_dpv_cf_slot(
+    mut st: Gaming2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    match slot {
+        0u64 => hr_ret(dpv_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => {
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CF) else { return 0u64 }
+            let .Some(cf) = st.dpvoice.factories.remove(id) else { return 0u64 }
+            let nr = sat_add_u32(cf.refs, 1u32)
+            st.dpvoice.factories.insert(id, VoiceCfObj { va: cf.va, refs: nr, class_kind: cf.class_kind })
+            nr.to_u64()
+        }
+        2u64 => dpv_cf_release(mut st, a.rcx).to_u64()
+        3u64 => {
+            let ppv = a.r9
+            if ppv == 0u64 { return hr_ret(E_POINTER) }
+            let _ = guest_wr_u64(ppv, 0u64)
+            let .Some(id) = lookup_face(st, a.rcx, KIND_DPV_CF) else { return hr_ret(E_INVALIDARG) }
+            let .Some(cf) = st.dpvoice.factories.get_cloned(id) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            let .Some(iid) = guest_rd_guid(a.r8) else { return hr_ret(E_POINTER) }
+            hr_ret(dpv_create_object(mut st, cf.class_kind, iid, ppv))
+        }
+        4u64 => {
+            if a.i32_arg(1u64) != 0 {
+                st.dpvoice.server_locks = sat_add_u32(st.dpvoice.server_locks, 1u32)
+            } else {
+                st.dpvoice.server_locks = sat_sub_u32(st.dpvoice.server_locks, 1u32)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+pub fn dpvoice_create(
+    mut st: Gaming2State,
+    p_iid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if ppv == 0u64 { return DVERR_INVALIDPOINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(g) = guest_rd_guid(p_iid) else { return DVERR_INVALIDPOINTER }
+    if g == iid_idirectplay_voice_client() || g == clsid_directplay_voice_client() {
+        dpv_create_object(mut st, VOICE_CLASS_CLIENT, iid_idirectplay_voice_client(), ppv)
+    } else if g == iid_idirectplay_voice_server() || g == clsid_directplay_voice_server() {
+        dpv_create_object(mut st, VOICE_CLASS_SERVER, iid_idirectplay_voice_server(), ppv)
+    } else if g == iid_idirectplay_voice_test() || g == clsid_directplay_voice_test() {
+        dpv_create_object(mut st, VOICE_CLASS_TEST, iid_idirectplay_voice_test(), ppv)
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub fn dpvoice_get_class_object(mut st: Gaming2State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv, 0u64)
+    let .Some(clsid) = guest_rd_guid(rclsid) else { return E_INVALIDARG }
+    let class_kind = if clsid == clsid_directplay_voice_client() {
+        VOICE_CLASS_CLIENT
+    } else if clsid == clsid_directplay_voice_server() {
+        VOICE_CLASS_SERVER
+    } else if clsid == clsid_directplay_voice_test() {
+        VOICE_CLASS_TEST
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let id = alloc_com_id(mut st)
+    if id == 0u32 { return E_OUTOFMEMORY }
+    let va = com_alloc1(mut st, VT_DPV_CF_BASE, KIND_DPV_CF, id)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    st.dpvoice.factories.insert(id, VoiceCfObj { va, refs: 1u32, class_kind })
+    let hr = dpv_cf_qi(mut st, va, riid, ppv)
+    let _ = dpv_cf_release(mut st, va)
+    hr
+}
+
+pub fn dpvoice_can_unload_now(st: Gaming2State) -> i32 {
+    if st.dpvoice.server_locks == 0u32 && st.dpvoice.active_objects == 0u32 { S_OK } else { S_FALSE }
+}

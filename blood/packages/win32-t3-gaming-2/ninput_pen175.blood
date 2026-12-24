@@ -1,0 +1,972 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room native repository Rust source:
+// crates/win32-rt/src/misc/ninput/pen175.rs.
+
+/// `ninput.dll` downlevel input handler and configuration exports:
+/// - `DefaultInputHandler` (ordinal `1`)
+/// - `#2506` `ConfigureDownlevelInput` (ordinal-only)
+///
+/// Per-thread state is stored inside `NInputState.pen_threads` keyed by
+/// `Gaming2Host.current_thread_id()` (zero TLS or global slots).
+namespace win32_t3_gaming_2
+
+priv const WM_SETTINGCHANGE: u32 = 0x001Au32
+priv const WM_DISPLAYCHANGE: u32 = 0x007Eu32
+priv const WM_HSCROLL: u32 = 0x0114u32
+priv const WM_VSCROLL: u32 = 0x0115u32
+priv const WM_GESTURE: u32 = 0x0119u32
+priv const WM_GESTURENOTIFY: u32 = 0x011Au32
+
+priv const WM_NCPOINTERUPDATE: u32 = 0x0241u32
+priv const WM_NCPOINTERDOWN: u32 = 0x0242u32
+priv const WM_NCPOINTERUP: u32 = 0x0243u32
+priv const WM_POINTERUPDATE: u32 = 0x0245u32
+priv const WM_POINTERDOWN: u32 = 0x0246u32
+priv const WM_POINTERUP: u32 = 0x0247u32
+priv const WM_POINTERCAPTURECHANGED: u32 = 0x024Cu32
+priv const WM_POINTERROUTEDTO: u32 = 0x0251u32
+priv const WM_POINTERROUTEDAWAY: u32 = 0x0252u32
+
+priv const PT_TOUCH: u32 = 2u32
+priv const PT_PEN: u32 = 3u32
+
+priv const PFL_INCONTACT: u32 = 0x0000_0004u32
+priv const PFL_PRIMARY: u32 = 0x0000_2000u32
+priv const PFL_CANCELED: u32 = 0x0000_8000u32
+priv const PFL_DOWN: u32 = 0x0001_0000u32
+priv const PFL_UP: u32 = 0x0004_0000u32
+priv const PEN_FLAG_BARREL: u32 = 0x0000_0001u32
+
+priv const GID_BEGIN: u32 = 1u32
+priv const GID_END: u32 = 2u32
+priv const GID_ZOOM: u32 = 3u32
+priv const GID_PAN: u32 = 4u32
+priv const GF_BEGIN: u32 = 0x0000_0001u32
+priv const GF_END: u32 = 0x0000_0004u32
+
+priv const GC_ALLGESTURES: u32 = 0x0000_0001u32
+priv const GC_ZOOM: u32 = 0x0000_0001u32
+priv const GC_PAN: u32 = 0x0000_0001u32
+priv const GC_PAN_SINGLE_VERT: u32 = 0x0000_0002u32
+priv const GC_PAN_SINGLE_HORZ: u32 = 0x0000_0004u32
+
+priv const SB_HORZ: i32 = 0
+priv const SB_VERT: i32 = 1
+priv const SB_LINEUP: u64 = 0u64
+priv const SB_LINEDOWN: u64 = 1u64
+priv const SB_THUMBPOSITION: u64 = 4u64
+priv const SB_THUMBTRACK: u64 = 5u64
+priv const SB_ENDSCROLL: u64 = 8u64
+
+priv const OBJID_VSCROLL: i32 = -5
+priv const OBJID_HSCROLL: i32 = -6
+priv const STATE_SYSTEM_UNAVAILABLE: u32 = 0x0000_0001u32
+priv const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000u32
+priv const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000u32
+priv const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+
+priv const INPUT_MOUSE: u32 = 0u32
+priv const INPUT_KEYBOARD: u32 = 1u32
+priv const MOUSEEVENTF_WHEEL: u32 = 0x0800u32
+priv const MOUSEEVENTF_HWHEEL: u32 = 0x1000u32
+priv const KEYEVENTF_KEYUP: u32 = 0x0002u32
+priv const VK_CONTROL: u16 = 0x0011u16
+priv const WHEEL_DELTA: i32 = 120
+priv const MI_WP_TOUCH_EXTRA: u64 = 0xFF51_5780u64
+
+priv const MAX_CONFIG_ARG_BYTES: u64 = 260u64
+priv const PAN_START_THRESHOLD_PX: i32 = 8
+priv const ZOOM_START_DELTA_PX: u32 = 10u32
+priv const ZOOM_RATIO_THRESHOLD: f64 = 0.06f64
+priv const ZOOM_MIN_DELTA_PX: u32 = 12u32
+
+priv const PEN_MODE_MOUSE: u32 = 1u32
+priv const PEN_MODE_WM_TOUCH: u32 = 2u32
+priv const PEN_MODE_INTERACTIVE: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub struct DownlevelConfig {
+    pub vertical_scroll_mode: u32
+    pub horizontal_scroll_mode: u32
+    pub vertical_speed_pct: u32
+    pub horizontal_speed_pct: u32
+    pub scrollbar_method: u32
+    pub wheel_delta: i32
+    pub zoom_method: u8
+    pub zoom_modifiers: u8
+    pub pen_interaction_model: u32
+}
+
+pub fn DownlevelConfig.new() -> DownlevelConfig {
+    DownlevelConfig {
+        vertical_scroll_mode: 0u32
+        horizontal_scroll_mode: 0u32
+        vertical_speed_pct: 100u32
+        horizontal_speed_pct: 100u32
+        scrollbar_method: 0u32
+        wheel_delta: -1
+        zoom_method: 0u8
+        zoom_modifiers: 0u8
+        pen_interaction_model: 0u32
+    }
+}
+
+priv fn effective_wheel_delta(cfg: DownlevelConfig) -> i32 {
+    if cfg.wheel_delta <= 0 { 1 } else { cfg.wheel_delta }
+}
+
+priv fn quantize_wheel_delta(val: i32) -> i32 {
+    if val <= 1 { 1 } else if val <= 40 { 40 } else { WHEEL_DELTA }
+}
+
+priv fn parse_strtoul_base10(tok: [u8]) -> u32 {
+    let i = 0u64
+    let n = tok.len()
+    while i < n {
+        let c = tok[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Bu8 || c == 0x0Cu8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let neg = false
+    if i < n {
+        if tok[i] == '-' {
+            neg = true
+            i += 1u64
+        } else if tok[i] == '+' {
+            i += 1u64
+        }
+    }
+    let acc = 0u64
+    let overflow = false
+    while i < n && tok[i] >= '0' && tok[i] <= '9' {
+        let d = (tok[i] - '0').to_u64()
+        let next_ok: Option<u64> = if acc <= std.u64.MAX / 10u64 {
+            let m = acc * 10u64
+            if m <= std.u64.MAX - d { .Some(m + d) } else { .None }
+        } else {
+            .None
+        }
+        match next_ok {
+            .Some(v) if v <= std.u32.MAX.to_u64() => acc = v
+            _ => {
+                overflow = true
+                acc = std.u32.MAX.to_u64()
+            }
+        }
+        i += 1u64
+    }
+    if overflow {
+        std.u32.MAX
+    } else if neg {
+        wrap_neg_u32(acc.to_u32())
+    } else {
+        acc.to_u32()
+    }
+}
+
+priv fn read_config_args(args: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if args == 0u64 { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..MAX_CONFIG_ARG_BYTES {
+        let .Some(addr) = checked_add_u64(args, i) else { return .None }
+        if !guest_ok(addr, 1u64, false) { return .None }
+        let .Some(b) = guest_rd_u8(addr) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn split_space_tokens(buf: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for i in 0u64..buf.len() {
+        let b = buf[i]
+        if b == ' ' {
+            if !cur.is_empty() {
+                out.push(move cur)
+                cur = []
+            }
+        } else {
+            cur.push(b)
+        }
+    }
+    if !cur.is_empty() { out.push(move cur) }
+    out
+}
+
+/// `#2506` (`ConfigureDownlevelInput`, ordinal-only).
+pub fn ninput_configure_downlevel(mut st: Gaming2State, args: u64) needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(buf) = read_config_args(args) else { return }
+    let toks = split_space_tokens(buf.view_of())
+    let cfg = st.ninput.downlevel_cfg
+    let i = 0u64
+    while i < toks.len() {
+        let flag = toks[i].view_of()
+        i += 1u64
+        if bytes_eq_ignore_ascii_case(flag, "-VerticalScrollMode") {
+            if i >= toks.len() { break }
+            let n = parse_strtoul_base10(toks[i].view_of())
+            cfg.vertical_scroll_mode = if n < 3u32 { n } else { 0u32 }
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-HorizontalScrollMode") {
+            if i >= toks.len() { break }
+            let n = parse_strtoul_base10(toks[i].view_of())
+            cfg.horizontal_scroll_mode = if n < 3u32 { n } else { 0u32 }
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-VerticalSpeedPct") {
+            if i >= toks.len() { break }
+            cfg.vertical_speed_pct = clamp_u32(parse_strtoul_base10(toks[i].view_of()), 1u32, 10_000u32)
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-HorizontalSpeedPct") {
+            if i >= toks.len() { break }
+            cfg.horizontal_speed_pct = clamp_u32(parse_strtoul_base10(toks[i].view_of()), 1u32, 10_000u32)
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-ScrollbarMethod") {
+            if i >= toks.len() { break }
+            let n = parse_strtoul_base10(toks[i].view_of())
+            cfg.scrollbar_method = if n < 3u32 { n } else { 0u32 }
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-WheelDelta") {
+            if i >= toks.len() { break }
+            cfg.wheel_delta = quantize_wheel_delta(parse_strtoul_base10(toks[i].view_of()).cast_signed())
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-ZoomMethod") {
+            if i >= toks.len() { break }
+            cfg.zoom_method = (parse_strtoul_base10(toks[i].view_of()) & 0xFFu32).to_u8()
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-ZoomModifiers") {
+            if i >= toks.len() { break }
+            cfg.zoom_modifiers = (parse_strtoul_base10(toks[i].view_of()) & 0xFFu32).to_u8()
+            i += 1u64
+        } else if bytes_eq_ignore_ascii_case(flag, "-PenInteractionModel") {
+            if i >= toks.len() { break }
+            let n = parse_strtoul_base10(toks[i].view_of())
+            cfg.pen_interaction_model = if n <= 2u32 { n } else { 0u32 }
+            i += 1u64
+        }
+    }
+    st.ninput.downlevel_cfg = cfg
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread downlevel input handler state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct PenPointerTrack {
+    pub hwnd: u64
+    pub kind: u32
+    pub pen_mode: u32
+    pub start_pt: Point
+    pub last_pt: Point
+    pub panning: bool
+    pub gesture_instance: u32
+}
+
+@derive(Copy, Show)
+pub struct TouchZoomTrack {
+    pub hwnd: u64
+    pub id_a: u32
+    pub id_b: u32
+    pub start_dist: u32
+    pub last_dist: u32
+    pub zooming: bool
+    pub gesture_instance: u32
+}
+
+@derive(Copy, Show)
+pub struct PenScrollBar {
+    pub min: i32
+    pub max: i32
+    pub page: i32
+    pub start_pos: i32
+    pub cur_pos: i32
+    pub scrolled: bool
+}
+
+@derive(Copy, Show)
+pub struct WheelPanner {
+    pub remainder: f64
+    pub prev_pt: Point
+    pub horizontal: bool
+}
+
+priv fn WheelPanner.step(mut wp: WheelPanner, cur_pt: Point, speed_pct: u32, wheel_delta: i32) -> Option<i32> {
+    let delta_px = if wp.horizontal {
+        sat_sub_i32(cur_pt.x, wp.prev_pt.x)
+    } else {
+        sat_sub_i32(cur_pt.y, wp.prev_pt.y)
+    }
+    if delta_px == 0 { return .None }
+    let wd = if wheel_delta < 1 { 1 } else { wheel_delta }
+    let raw_units = (speed_pct.to_f64() / 100.0f64) * delta_px.to_f64() / 12.0f64
+    let total = raw_units + wp.remainder
+    let raw_steps = f64_to_i32_sat(f64_trunc(total / wd.to_f64()))
+    let steps = if wp.horizontal { wrap_neg_i32(raw_steps) } else { raw_steps }
+    wp.prev_pt = cur_pt
+    if steps == 0 {
+        wp.remainder = total
+        return .None
+    }
+    let consumed = wrap_mul_i32(raw_steps, wd)
+    wp.remainder = total - consumed.to_f64()
+    .Some(wrap_mul_i32(steps, wd))
+}
+
+@derive(Copy, Show)
+pub struct GenericPanner {
+    pub client_rect: Rect
+    pub vert: Option<PenScrollBar>
+    pub horz: Option<PenScrollBar>
+    pub wheel_vert: WheelPanner
+    pub wheel_horz: WheelPanner
+}
+
+@derive(Copy, Show)
+pub struct ZoomAction {
+    pub anchor_dist: u32
+    pub ctrl_injected: bool
+    pub vetoed: bool
+}
+
+@derive(Copy, Show)
+pub struct ActiveGesture {
+    pub hwnd: u64
+    pub instance_id: u32
+    pub gesture_id: u32
+    pub start_pt: Point
+    pub panner: Option<GenericPanner>
+    pub zoom: Option<ZoomAction>
+}
+
+pub struct PenThreadState {
+    pub in_pointer: bool
+    pub in_gesture: bool
+    pub in_flick: bool
+    pub pointers: Map<u32, PenPointerTrack>
+    pub touch_zoom: Option<TouchZoomTrack>
+    pub active_gesture: Option<ActiveGesture>
+    pub cached_screen: Rect
+}
+
+pub fn PenThreadState.new() -> PenThreadState {
+    PenThreadState {
+        in_pointer: false
+        in_gesture: false
+        in_flick: false
+        pointers: Map.new()
+        touch_zoom: .None
+        active_gesture: .None
+        cached_screen: Rect.zero()
+    }
+}
+
+priv fn pen_next_instance(mut st: Gaming2State) -> u32 {
+    let v = st.ninput.next_gesture_instance
+    let nv = wrap_add_u32(v, 1u32)
+    st.ninput.next_gesture_instance = if nv == 0u32 { 1u32 } else { nv }
+    if v == 0u32 { 1u32 } else { v }
+}
+
+priv fn pt_dist(a: Point, b: Point) -> u32 {
+    let dx = sat_sub_i32(a.x, b.x).to_f64()
+    let dy = sat_sub_i32(a.y, b.y).to_f64()
+    f64_to_u32_sat(std.f64.round(std.f64.sqrt(dx * dx + dy * dy)))
+}
+
+priv fn pt_mid(a: Point, b: Point) -> Point {
+    Point { x: sat_add_i32(a.x, b.x) / 2, y: sat_add_i32(a.y, b.y) / 2 }
+}
+
+priv fn pen_post_gesture(hwnd: u64, id: u32, flags: u32, pt: Point, instance: u32, args: u64) needs { Gaming2Host } {
+    let tid = Gaming2Host.window_thread_id(hwnd)
+    if tid == 0u32 && !Gaming2Host.window_exists(hwnd) { return }
+    let raw: [u8; 56] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    arr56_wr_u32(mut raw, 0x00u64, 56u32)
+    arr56_wr_u32(mut raw, 0x04u64, flags)
+    arr56_wr_u32(mut raw, 0x08u64, id)
+    arr56_wr_u64(mut raw, 0x10u64, hwnd)
+    arr56_wr_u16(mut raw, 0x18u64, (pt.x.cast_unsigned() & 0xFFFFu32).to_u16())
+    arr56_wr_u16(mut raw, 0x1Au64, (pt.y.cast_unsigned() & 0xFFFFu32).to_u16())
+    arr56_wr_u32(mut raw, 0x1Cu64, instance)
+    arr56_wr_u32(mut raw, 0x20u64, instance)
+    arr56_wr_u64(mut raw, 0x28u64, args)
+    let _ = Gaming2Host.inject_gesture_packet(hwnd, tid, raw)
+}
+
+priv fn pen_send_wheel(pt: Point, horizontal: bool, delta: i32) needs { Gaming2Host } {
+    Gaming2Host.set_cached_cursor_pos(pt.x, pt.y)
+    let inp: [u8; 40] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    arr40_wr_u32(mut inp, 0u64, INPUT_MOUSE)
+    arr40_wr_u32(mut inp, 16u64, delta.cast_unsigned())
+    arr40_wr_u32(mut inp, 20u64, if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL })
+    arr40_wr_u64(mut inp, 32u64, MI_WP_TOUCH_EXTRA)
+    let _ = Gaming2Host.send_input_raw(inp)
+}
+
+priv fn pen_inject_ctrl(down: bool) needs { Gaming2Host } {
+    let scan = (Gaming2Host.map_virtual_key_w(VK_CONTROL.to_u32(), 0u32) & 0xFFFFu32).to_u16()
+    let inp: [u8; 40] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    arr40_wr_u32(mut inp, 0u64, INPUT_KEYBOARD)
+    arr40_wr_u16(mut inp, 8u64, VK_CONTROL)
+    arr40_wr_u16(mut inp, 10u64, scan)
+    arr40_wr_u32(mut inp, 12u64, if down { 0u32 } else { KEYEVENTF_KEYUP })
+    arr40_wr_u64(mut inp, 24u64, MI_WP_TOUCH_EXTRA)
+    let _ = Gaming2Host.send_input_raw(inp)
+    Gaming2Host.set_vk_key_down_state(VK_CONTROL, down)
+}
+
+priv fn pen_probe_sb(hwnd: u64, obj_id: i32, bar: i32) -> Option<PenScrollBar> needs { Gaming2Host } {
+    let .Some(s0) = Gaming2Host.get_scroll_bar_state(hwnd, obj_id) else { return .None }
+    if (s0 & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE)) != 0u32 {
+        return .None
+    }
+    let .Some(si) = Gaming2Host.get_scroll_info(hwnd, bar) else { return .None }
+    let page = si.page.cast_signed()
+    let max_pos = sat_sub_i32(si.max, if page - 1 > 0 { page - 1 } else { 0 })
+    if si.max <= si.min || max_pos <= si.min { return .None }
+    .Some(PenScrollBar {
+        min: si.min
+        max: si.max
+        page: if page < 1 { 1 } else { page }
+        start_pos: si.pos
+        cur_pos: si.pos
+        scrolled: false
+    })
+}
+
+priv fn pen_send_scroll(hwnd: u64, bar: i32, msg: u32, mut sb: PenScrollBar, new_pos: i32, method: u32) needs { Gaming2Host } {
+    if new_pos == sb.cur_pos { return }
+    if method == 2u32 {
+        let orig = sb.cur_pos
+        let target_delta = abs_i32_to_u32(wrap_sub_i32(new_pos, orig))
+        let code = if new_pos > orig { SB_LINEDOWN } else { SB_LINEUP }
+        let cur = orig
+        for _ in 0u64..100u64 {
+            if !Gaming2Host.send_message_timeout(hwnd, msg, code, 0u64, SMTO_ABORTIFHUNG, 100u32) { break }
+            let after = Gaming2Host.get_scroll_pos(hwnd, bar)
+            if after == cur { break }
+            cur = after
+            if abs_i32_to_u32(wrap_sub_i32(cur, orig)) >= target_delta { break }
+        }
+        sb.cur_pos = cur
+        sb.scrolled = true
+    } else {
+        let _ = Gaming2Host.set_scroll_pos(hwnd, bar, new_pos, true)
+        let hi = (new_pos.cast_unsigned() & 0xFFFFu32).to_u64() << 16u64
+        let _ = Gaming2Host.post_message(hwnd, msg, hi | SB_THUMBTRACK, 0u64, true)
+        let _ = Gaming2Host.post_message(hwnd, msg, hi | SB_THUMBPOSITION, 0u64, true)
+        sb.cur_pos = new_pos
+        sb.scrolled = true
+    }
+}
+
+priv fn pen_veto_zoom(hwnd: u64) -> bool needs { Gaming2Host } {
+    let .Some(cname) = Gaming2Host.get_class_name(hwnd) else { return false }
+    if !std.text.eq_ignore_ascii_case(cname, "SysListView32") { return false }
+    let cur = Gaming2Host.get_parent(hwnd)
+    for _ in 0u64..64u64 {
+        if cur == 0u64 { break }
+        if Gaming2Host.get_class_name(cur) is .Some(pname) {
+            if std.text.eq_ignore_ascii_case(pname, "SHELLDLL_DefView") { return true }
+        }
+        cur = Gaming2Host.get_parent(cur)
+    }
+    false
+}
+
+priv fn pen_gesture_blocked(hwnd: u64, gid: u32) -> bool needs { Gaming2Host } {
+    let .Some(block) = Gaming2Host.get_gesture_config_block(hwnd, gid) else { return false }
+    if gid == GID_PAN {
+        (block & (GC_PAN | GC_ALLGESTURES)) != 0u32
+            || (block & (GC_PAN_SINGLE_VERT | GC_PAN_SINGLE_HORZ)) == (GC_PAN_SINGLE_VERT | GC_PAN_SINGLE_HORZ)
+    } else if gid == GID_ZOOM {
+        (block & (GC_ZOOM | GC_ALLGESTURES)) != 0u32
+    } else {
+        false
+    }
+}
+
+priv fn pen_finish_gesture(active: ActiveGesture) needs { Gaming2Host } {
+    let hwnd = active.hwnd
+    if !Gaming2Host.window_exists(hwnd) {
+        if active.zoom is .Some(z) && z.ctrl_injected { pen_inject_ctrl(false) }
+        return
+    }
+    if active.panner is .Some(p) {
+        if p.vert is .Some(v) && v.scrolled {
+            let hi = (v.cur_pos.cast_unsigned() & 0xFFFFu32).to_u64() << 16u64
+            let _ = Gaming2Host.post_message(hwnd, WM_VSCROLL, hi | SB_THUMBPOSITION, 0u64, true)
+            let _ = Gaming2Host.post_message(hwnd, WM_VSCROLL, SB_ENDSCROLL, 0u64, true)
+        }
+        if p.horz is .Some(h) && h.scrolled {
+            let hi = (h.cur_pos.cast_unsigned() & 0xFFFFu32).to_u64() << 16u64
+            let _ = Gaming2Host.post_message(hwnd, WM_HSCROLL, hi | SB_THUMBPOSITION, 0u64, true)
+            let _ = Gaming2Host.post_message(hwnd, WM_HSCROLL, SB_ENDSCROLL, 0u64, true)
+        }
+    }
+    if active.zoom is .Some(z) && z.ctrl_injected { pen_inject_ctrl(false) }
+}
+
+priv fn pen_apply_pan(hwnd: u64, start_pt: Point, cur_pt: Point, mut p: GenericPanner, cfg: DownlevelConfig) needs { Gaming2Host } {
+    let dx = sat_sub_i32(cur_pt.x, start_pt.x)
+    let dy = sat_sub_i32(cur_pt.y, start_pt.y)
+    let scaled_dx = f64_to_i32_sat(dx.to_f64() * (cfg.horizontal_speed_pct.to_f64() / 100.0f64) + 0.5f64)
+    let scaled_dy = f64_to_i32_sat(dy.to_f64() * (cfg.vertical_speed_pct.to_f64() / 100.0f64) + 0.5f64)
+    let wd = effective_wheel_delta(cfg)
+
+    if cfg.vertical_scroll_mode != 1u32 && p.vert is .Some(sb_v) {
+        let sb = sb_v
+        let ch = sat_sub_i32(p.client_rect.bottom, p.client_rect.top)
+        let client_h = if ch < 1 { 1 } else { ch }
+        let delta_pos = sat_mul_i32(sb.page, scaled_dy) / client_h
+        let max_pos = sat_sub_i32(sb.max, if sb.page - 1 > 0 { sb.page - 1 } else { 0 })
+        let new_pos = clamp_i32(sat_sub_i32(sb.start_pos, delta_pos), sb.min, max_pos)
+        pen_send_scroll(hwnd, SB_VERT, WM_VSCROLL, mut sb, new_pos, cfg.scrollbar_method)
+        p.vert = .Some(sb)
+    } else if p.wheel_vert.step(cur_pt, cfg.vertical_speed_pct, wd) is .Some(delta) {
+        pen_send_wheel(cur_pt, false, delta)
+    }
+
+    if cfg.horizontal_scroll_mode != 1u32 && p.horz is .Some(sb_h) {
+        let sb = sb_h
+        let cw = sat_sub_i32(p.client_rect.right, p.client_rect.left)
+        let client_w = if cw < 1 { 1 } else { cw }
+        let delta_pos = sat_mul_i32(sb.page, scaled_dx) / client_w
+        let max_pos = sat_sub_i32(sb.max, if sb.page - 1 > 0 { sb.page - 1 } else { 0 })
+        let new_pos = clamp_i32(sat_sub_i32(sb.start_pos, delta_pos), sb.min, max_pos)
+        pen_send_scroll(hwnd, SB_HORZ, WM_HSCROLL, mut sb, new_pos, cfg.scrollbar_method)
+        p.horz = .Some(sb)
+    } else if p.wheel_horz.step(cur_pt, cfg.horizontal_speed_pct, wd) is .Some(delta) {
+        pen_send_wheel(cur_pt, true, delta)
+    }
+}
+
+priv fn pen_handle_gesture(mut th: PenThreadState, cfg: DownlevelConfig, hwnd: u64, wparam: u64, lparam: u64) needs { Gaming2Host } {
+    let .Some(gi) = Gaming2Host.get_gesture_info(lparam) else { return }
+    let _ = Gaming2Host.close_gesture_info_handle(lparam)
+    let target = if gi.hwnd != 0u64 { gi.hwnd } else { hwnd }
+    let pt = Point { x: gi.x, y: gi.y }
+    if wparam != gi.id.to_u64() { return }
+    if target == 0u64 || !Gaming2Host.window_exists(target) { return }
+    let active = th.active_gesture
+    th.active_gesture = .None
+    if gi.id == GID_BEGIN {
+        if active is .Some(prev) && (prev.hwnd != target || prev.instance_id != gi.instance_id) {
+            pen_finish_gesture(prev)
+            active = .None
+        }
+    } else if gi.id == GID_END {
+        if active is .Some(prev) {
+            pen_finish_gesture(prev)
+            active = .None
+        }
+    } else if gi.id == GID_PAN {
+        if (gi.flags & GF_BEGIN) != 0u32 {
+            if active is .Some(prev) { pen_finish_gesture(prev) }
+            let crect = Gaming2Host.get_client_rect(target) ?? Rect.zero()
+            let panner = GenericPanner {
+                client_rect: crect
+                vert: pen_probe_sb(target, OBJID_VSCROLL, SB_VERT)
+                horz: pen_probe_sb(target, OBJID_HSCROLL, SB_HORZ)
+                wheel_vert: WheelPanner { remainder: 0.0f64, prev_pt: pt, horizontal: false }
+                wheel_horz: WheelPanner { remainder: 0.0f64, prev_pt: pt, horizontal: true }
+            }
+            active = .Some(ActiveGesture {
+                hwnd: target
+                instance_id: gi.instance_id
+                gesture_id: GID_PAN
+                start_pt: pt
+                panner: .Some(panner)
+                zoom: .None
+            })
+        }
+        if active is .Some(cur_v) {
+            let cur = cur_v
+            active = .None
+            if cur.hwnd == target && cur.gesture_id == GID_PAN {
+                if cur.panner is .Some(p_v) {
+                    let p = p_v
+                    pen_apply_pan(target, cur.start_pt, pt, mut p, cfg)
+                    cur.panner = .Some(p)
+                }
+                if (gi.flags & GF_END) != 0u32 {
+                    pen_finish_gesture(cur)
+                } else {
+                    active = .Some(cur)
+                }
+            } else {
+                pen_finish_gesture(cur)
+            }
+        }
+    } else if gi.id == GID_ZOOM {
+        let raw_d = low_u32(gi.args)
+        let cur_dist = if raw_d < 1u32 { 1u32 } else { raw_d }
+        if (gi.flags & GF_BEGIN) != 0u32 {
+            if active is .Some(prev) { pen_finish_gesture(prev) }
+            let vetoed = pen_veto_zoom(target)
+            let ctrl = false
+            if !vetoed {
+                pen_inject_ctrl(true)
+                ctrl = true
+            }
+            active = .Some(ActiveGesture {
+                hwnd: target
+                instance_id: gi.instance_id
+                gesture_id: GID_ZOOM
+                start_pt: pt
+                panner: .None
+                zoom: .Some(ZoomAction { anchor_dist: cur_dist, ctrl_injected: ctrl, vetoed })
+            })
+        }
+        if active is .Some(cur_z_v) {
+            let cur = cur_z_v
+            active = .None
+            if cur.hwnd == target && cur.gesture_id == GID_ZOOM {
+                if cur.zoom is .Some(z_v) {
+                    let z = z_v
+                    if !z.vetoed && (gi.flags & GF_BEGIN) == 0u32 {
+                        let anchor = z.anchor_dist.to_f64()
+                        let dist = cur_dist.to_f64()
+                        let min_d = ZOOM_MIN_DELTA_PX.to_f64()
+                        let wheel: Option<i32> = if (1.0f64 - ZOOM_RATIO_THRESHOLD) * anchor > dist
+                            && anchor > dist + min_d
+                        {
+                            .Some(0 - WHEEL_DELTA)
+                        } else if (1.0f64 + ZOOM_RATIO_THRESHOLD) * anchor < dist
+                            && dist - min_d > anchor
+                        {
+                            .Some(WHEEL_DELTA)
+                        } else {
+                            .None
+                        }
+                        if wheel is .Some(delta) {
+                            pen_send_wheel(pt, false, delta)
+                            z.anchor_dist = cur_dist
+                        }
+                    }
+                    cur.zoom = .Some(z)
+                }
+                if (gi.flags & GF_END) != 0u32 {
+                    pen_finish_gesture(cur)
+                } else {
+                    active = .Some(cur)
+                }
+            } else {
+                pen_finish_gesture(cur)
+            }
+        }
+    }
+    th.active_gesture = active
+}
+
+priv fn pen_select_mode(hwnd: u64, pen_flags: u32, cfg: DownlevelConfig) -> u32 needs { Gaming2Host } {
+    let model = cfg.pen_interaction_model
+    if model == 0u32 {
+        if Gaming2Host.get_pen_interaction_model_spi() is .Some(v) { model = v }
+    }
+    if model == 1u32 || (pen_flags & PEN_FLAG_BARREL) != 0u32 { return PEN_MODE_MOUSE }
+    if Gaming2Host.is_touch_window(hwnd) { PEN_MODE_WM_TOUCH } else { PEN_MODE_INTERACTIVE }
+}
+
+priv fn pen_cancel_track(mut th: PenThreadState, pointer_id: u32) needs { Gaming2Host } {
+    let removed = th.pointers.remove(pointer_id)
+    if th.touch_zoom is .Some(z) && (z.id_a == pointer_id || z.id_b == pointer_id) {
+        th.touch_zoom = .None
+        if z.zooming {
+            pen_post_gesture(z.hwnd, GID_ZOOM, GF_END, Point.default(), z.gesture_instance, z.last_dist.to_u64())
+            pen_post_gesture(z.hwnd, GID_END, GF_END, Point.default(), z.gesture_instance, 0u64)
+        }
+    }
+    if removed is .Some(t) && t.panning {
+        pen_post_gesture(t.hwnd, GID_PAN, GF_END, t.last_pt, t.gesture_instance, 0u64)
+        pen_post_gesture(t.hwnd, GID_END, GF_END, t.last_pt, t.gesture_instance, 0u64)
+    }
+}
+
+priv fn pen_handle_pen(mut st: Gaming2State, mut th: PenThreadState, hwnd: u64, pid: u32) needs { Gaming2Host } {
+    let .Some(sample) = Gaming2Host.get_pointer_pen_info(pid) else {
+        pen_cancel_track(mut th, pid)
+        return
+    }
+    let flags = sample.flags
+    let pt = Point { x: sample.x, y: sample.y }
+    if (flags & PFL_PRIMARY) == 0u32 { return }
+    let in_air = (flags & PFL_INCONTACT) == 0u32 && (flags & PFL_UP) == 0u32
+    if in_air {
+        pen_cancel_track(mut th, pid)
+        let _ = Gaming2Host.promote_pointer(pid, 0u32)
+        return
+    }
+    let track = if (flags & PFL_DOWN) == 0u32 && th.pointers.get_cloned(pid) is .Some(t) {
+        t
+    } else {
+        PenPointerTrack {
+            hwnd
+            kind: PT_PEN
+            pen_mode: pen_select_mode(hwnd, sample.pen_flags, st.ninput.downlevel_cfg)
+            start_pt: pt
+            last_pt: pt
+            panning: false
+            gesture_instance: pen_next_instance(mut st)
+        }
+    }
+    let is_end = (flags & (PFL_UP | PFL_CANCELED)) != 0u32
+    let canceled = (flags & PFL_CANCELED) != 0u32
+    if track.pen_mode == PEN_MODE_MOUSE {
+        let _ = Gaming2Host.promote_pointer(pid, 0u32)
+        if is_end {
+            let _ = th.pointers.remove(pid)
+        } else {
+            track.last_pt = pt
+            th.pointers.insert(pid, track)
+        }
+    } else if track.pen_mode == PEN_MODE_WM_TOUCH {
+        if is_end {
+            let _ = th.pointers.remove(pid)
+        } else {
+            track.last_pt = pt
+            th.pointers.insert(pid, track)
+        }
+    } else if !is_end {
+        let dx = abs_i32_sat(sat_sub_i32(pt.x, track.start_pt.x))
+        let dy = abs_i32_sat(sat_sub_i32(pt.y, track.start_pt.y))
+        if !track.panning && (dx >= PAN_START_THRESHOLD_PX || dy >= PAN_START_THRESHOLD_PX) {
+            if !pen_gesture_blocked(hwnd, GID_PAN) {
+                track.panning = true
+                pen_post_gesture(track.hwnd, GID_BEGIN, GF_BEGIN, track.start_pt, track.gesture_instance, 0u64)
+                pen_post_gesture(track.hwnd, GID_PAN, GF_BEGIN, track.start_pt, track.gesture_instance, 0u64)
+                pen_post_gesture(track.hwnd, GID_PAN, 0u32, pt, track.gesture_instance, 0u64)
+            }
+        } else if track.panning && pt != track.last_pt {
+            pen_post_gesture(track.hwnd, GID_PAN, 0u32, pt, track.gesture_instance, 0u64)
+        }
+        track.last_pt = pt
+        th.pointers.insert(pid, track)
+    } else {
+        let _ = th.pointers.remove(pid)
+        if track.panning {
+            pen_post_gesture(track.hwnd, GID_PAN, GF_END, pt, track.gesture_instance, 0u64)
+            pen_post_gesture(track.hwnd, GID_END, GF_END, pt, track.gesture_instance, 0u64)
+        } else if !canceled {
+            let _ = Gaming2Host.post_promoted_pointer_mouse(track.hwnd, PFL_DOWN | PFL_INCONTACT, PT_PEN, pt.x, pt.y, pid)
+            let _ = Gaming2Host.post_promoted_pointer_mouse(track.hwnd, PFL_UP, PT_PEN, pt.x, pt.y, pid)
+        }
+    }
+}
+
+priv fn pen_handle_touch(mut st: Gaming2State, mut th: PenThreadState, hwnd: u64, pid: u32) needs { Gaming2Host } {
+    let .Some(sample) = Gaming2Host.get_pointer_touch_info(pid) else {
+        pen_cancel_track(mut th, pid)
+        return
+    }
+    if Gaming2Host.is_touch_window(hwnd) { return }
+    let flags = sample.flags
+    let pt = Point { x: sample.x, y: sample.y }
+    let is_primary = (flags & PFL_PRIMARY) != 0u32
+    let is_end = (flags & (PFL_UP | PFL_CANCELED)) != 0u32
+    let canceled = (flags & PFL_CANCELED) != 0u32
+    if !is_end {
+        let track = if (flags & PFL_DOWN) == 0u32 && th.pointers.get_cloned(pid) is .Some(t) {
+            t
+        } else {
+            PenPointerTrack {
+                hwnd
+                kind: PT_TOUCH
+                pen_mode: 0u32
+                start_pt: pt
+                last_pt: pt
+                panning: false
+                gesture_instance: pen_next_instance(mut st)
+            }
+        }
+        track.last_pt = pt
+        th.pointers.insert(pid, track)
+
+        let sib: Option<(u32, PenPointerTrack)> = .None
+        for k in th.pointers.keys_view() {
+            if k != pid {
+                if th.pointers.get_cloned(k) is .Some(t) && t.kind == PT_TOUCH && t.hwnd == hwnd {
+                    sib = .Some((k, t))
+                    break
+                }
+            }
+        }
+        if sib is .Some((other_id, other)) {
+            let ended_pan: Option<PenPointerTrack> = .None
+            let pkeys: Vec<u32> = []
+            for k in th.pointers.keys_view() { pkeys.push(k) }
+            for i in 0u64..pkeys.len() {
+                let k = pkeys[i]
+                if th.pointers.get_cloned(k) is .Some(t_v) && t_v.hwnd == hwnd && t_v.kind == PT_TOUCH && t_v.panning {
+                    let t = t_v
+                    t.panning = false
+                    ended_pan = .Some(t)
+                    th.pointers.insert(k, t)
+                }
+            }
+            if ended_pan is .Some(ep) {
+                pen_post_gesture(ep.hwnd, GID_PAN, GF_END, ep.last_pt, ep.gesture_instance, 0u64)
+                pen_post_gesture(ep.hwnd, GID_END, GF_END, ep.last_pt, ep.gesture_instance, 0u64)
+            }
+            let raw_d = pt_dist(pt, other.last_pt)
+            let dist = if raw_d < 1u32 { 1u32 } else { raw_d }
+            let mid = pt_mid(pt, other.last_pt)
+            let z = if th.touch_zoom is .Some(cur_z)
+                && cur_z.hwnd == hwnd
+                && ((cur_z.id_a == pid && cur_z.id_b == other_id)
+                    || (cur_z.id_a == other_id && cur_z.id_b == pid))
+            {
+                cur_z
+            } else {
+                TouchZoomTrack {
+                    hwnd
+                    id_a: if pid < other_id { pid } else { other_id }
+                    id_b: if pid < other_id { other_id } else { pid }
+                    start_dist: dist
+                    last_dist: dist
+                    zooming: false
+                    gesture_instance: pen_next_instance(mut st)
+                }
+            }
+            let ddiff = if dist >= z.start_dist { dist - z.start_dist } else { z.start_dist - dist }
+            if !z.zooming && ddiff >= ZOOM_START_DELTA_PX {
+                if !pen_gesture_blocked(hwnd, GID_ZOOM) {
+                    z.zooming = true
+                    pen_post_gesture(z.hwnd, GID_BEGIN, GF_BEGIN, mid, z.gesture_instance, 0u64)
+                    pen_post_gesture(z.hwnd, GID_ZOOM, GF_BEGIN, mid, z.gesture_instance, z.start_dist.to_u64())
+                    pen_post_gesture(z.hwnd, GID_ZOOM, 0u32, mid, z.gesture_instance, dist.to_u64())
+                }
+            } else if z.zooming && dist != z.last_dist {
+                pen_post_gesture(z.hwnd, GID_ZOOM, 0u32, mid, z.gesture_instance, dist.to_u64())
+            }
+            z.last_dist = dist
+            th.touch_zoom = .Some(z)
+            return
+        }
+        if is_primary {
+            let dx = abs_i32_sat(sat_sub_i32(pt.x, track.start_pt.x))
+            let dy = abs_i32_sat(sat_sub_i32(pt.y, track.start_pt.y))
+            if !track.panning && (dx >= PAN_START_THRESHOLD_PX || dy >= PAN_START_THRESHOLD_PX) {
+                if !pen_gesture_blocked(hwnd, GID_PAN) {
+                    track.panning = true
+                    th.pointers.insert(pid, track)
+                    pen_post_gesture(track.hwnd, GID_BEGIN, GF_BEGIN, track.start_pt, track.gesture_instance, 0u64)
+                    pen_post_gesture(track.hwnd, GID_PAN, GF_BEGIN, track.start_pt, track.gesture_instance, 0u64)
+                    pen_post_gesture(track.hwnd, GID_PAN, 0u32, pt, track.gesture_instance, 0u64)
+                }
+            } else if track.panning {
+                pen_post_gesture(track.hwnd, GID_PAN, 0u32, pt, track.gesture_instance, 0u64)
+            }
+        }
+    } else {
+        let zoom_end: Option<TouchZoomTrack> = if th.touch_zoom is .Some(z) && (z.id_a == pid || z.id_b == pid) {
+            th.touch_zoom = .None
+            .Some(z)
+        } else {
+            .None
+        }
+        let removed = th.pointers.remove(pid)
+        if zoom_end is .Some(z) {
+            if z.zooming {
+                pen_post_gesture(z.hwnd, GID_ZOOM, GF_END, pt, z.gesture_instance, z.last_dist.to_u64())
+                pen_post_gesture(z.hwnd, GID_END, GF_END, pt, z.gesture_instance, 0u64)
+            }
+            return
+        }
+        if removed is .Some(track) {
+            if track.panning {
+                pen_post_gesture(track.hwnd, GID_PAN, GF_END, pt, track.gesture_instance, 0u64)
+                pen_post_gesture(track.hwnd, GID_END, GF_END, pt, track.gesture_instance, 0u64)
+            } else if is_primary && !canceled {
+                let _ = Gaming2Host.post_promoted_pointer_mouse(track.hwnd, PFL_DOWN | PFL_INCONTACT, PT_TOUCH, pt.x, pt.y, pid)
+                let _ = Gaming2Host.post_promoted_pointer_mouse(track.hwnd, PFL_UP, PT_TOUCH, pt.x, pt.y, pid)
+            }
+        }
+    }
+}
+
+/// `DefaultInputHandler` (ordinal `1`). Always returns `0`.
+pub fn ninput_default_input_handler(
+    mut st: Gaming2State,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> u64 needs { Gaming2Host } {
+    let tid = Gaming2Host.current_thread_id()
+    let th = st.ninput.pen_threads.remove(tid) ?? PenThreadState.new()
+    if msg == WM_SETTINGCHANGE || msg == WM_DISPLAYCHANGE {
+        th.cached_screen = Gaming2Host.get_virtual_screen()
+    } else if msg == WM_GESTURE || msg == WM_GESTURENOTIFY {
+        if !th.in_gesture && !th.in_flick {
+            th.in_gesture = true
+            if msg == WM_GESTURE {
+                let cfg = st.ninput.downlevel_cfg
+                pen_handle_gesture(mut th, cfg, hwnd, wparam, lparam)
+            }
+            th.in_gesture = false
+        }
+    } else if msg == WM_NCPOINTERUPDATE
+        || msg == WM_NCPOINTERDOWN
+        || msg == WM_NCPOINTERUP
+        || msg == WM_POINTERUPDATE
+        || msg == WM_POINTERDOWN
+        || msg == WM_POINTERUP
+        || msg == WM_POINTERCAPTURECHANGED
+        || msg == WM_POINTERROUTEDTO
+        || msg == WM_POINTERROUTEDAWAY
+    {
+        if !th.in_pointer && !th.in_gesture && !th.in_flick {
+            th.in_pointer = true
+            if hwnd != 0u64 && Gaming2Host.window_exists(hwnd) {
+                let pid = (wparam & 0xFFFFu64).to_u32()
+                if pid != 0u32 {
+                    if msg == WM_POINTERCAPTURECHANGED || msg == WM_POINTERROUTEDAWAY {
+                        pen_cancel_track(mut th, pid)
+                    } else if Gaming2Host.get_pointer_type(pid) is .Some(ptype) {
+                        if ptype == PT_PEN {
+                            pen_handle_pen(mut st, mut th, hwnd, pid)
+                        } else if ptype == PT_TOUCH {
+                            pen_handle_touch(mut st, mut th, hwnd, pid)
+                        }
+                    } else {
+                        pen_cancel_track(mut th, pid)
+                    }
+                }
+            }
+            th.in_pointer = false
+        }
+    }
+    st.ninput.pen_threads.insert(tid, move th)
+    if msg == WM_SETTINGCHANGE {
+        st.ninput.setting_change_gen = wrap_add_u32(st.ninput.setting_change_gen, 1u32)
+    } else if msg == WM_DISPLAYCHANGE {
+        st.ninput.display_change_gen = wrap_add_u32(st.ninput.display_change_gen, 1u32)
+    }
+    0u64
+}

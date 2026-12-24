@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_t3_gaming_2` (Wave W5 slot `0x9D`).
+// Ported contract checks from crates/win32-rt/src/misc/{dinput,dplayx,dpnhpast,
+// dpvoice,gamingtcui,inkobj,ninput,wintab32}.rs and Wine 12.0-rc2 (LGPL-2.1-or-later).
+// Copyright 1998-2001 Peter Hunnisett, 2002 Patrik Stridvall, 2003 Rok Mandeljc,
+// 2003 CodeWeavers (Aric Stewart), 2007 C John Klehm, 2014 Alistair Leslie-Hughes,
+// 2018 Andrey Gusev, 2021 Paul Gofman for CodeWeavers, 2021-2022 Rémi Bernon for CodeWeavers.
+namespace win32_t3_gaming_2
+
+// Synthetic mock callback VAs (all have 0x00 top byte).
+priv const MFN_TCUI_CB: u64 = 0x0000_2100_0000_0010u64
+priv const MFN_TCUI_PICKER: u64 = 0x0000_2100_0000_0020u64
+priv const MFN_DP_ENUM: u64 = 0x0000_2100_0000_0030u64
+priv const MFN_DPL_ENUM_ADDR: u64 = 0x0000_2100_0000_0040u64
+priv const MFN_DI_ENUM: u64 = 0x0000_2100_0000_0050u64
+priv const MFN_NI_CB: u64 = 0x0000_2100_0000_0060u64
+priv const MFN_COM_ADDREF: u64 = 0x0000_2100_0000_0100u64
+priv const MFN_COM_RELEASE: u64 = 0x0000_2100_0000_0110u64
+priv const MFN_DI8_INIT: u64 = 0x0000_2100_0000_0120u64
+priv const MFN_DI8_CREATE_DEV: u64 = 0x0000_2100_0000_0130u64
+priv const MFN_DIDEV8_QI: u64 = 0x0000_2100_0000_0138u64
+priv const MFN_DIDEV8_POLL: u64 = 0x0000_2100_0000_0140u64
+priv const MFN_DIDEV8_GET_INFO: u64 = 0x0000_2100_0000_0150u64
+priv const MFN_DPV_MSG: u64 = 0x0000_2100_0000_0160u64
+
+priv struct MockHostState {
+    tcui_calls: u64
+    tcui_hr: u64
+    tcui_ctx: u64
+    picker_xuids: u64
+    picker_count: u64
+    dp_enum_calls: u64
+    dpl_addr_chunks: u64
+    di_enum_calls: u64
+    di_enum_devtype: u32
+    di_xinput0: bool
+    di8_w_va: u64
+    di8_dev_w_va: u64
+    di8_init_calls: u64
+    didev8_poll_calls: u64
+    addref_calls: u64
+    release_calls: u64
+    released_objs: Vec<u64>
+    ni_cb_calls: u64
+    ni_last_id: u32
+    ni_last_flags: u32
+    last_error: u32
+    now_ns: u64
+    posted_msgs: u64
+    last_posted_msg: u32
+    valid_hwnd: u64
+}
+
+priv fn t_mock_state() -> MockHostState {
+    MockHostState {
+        tcui_calls: 0u64
+        tcui_hr: 0u64
+        tcui_ctx: 0u64
+        picker_xuids: 0u64
+        picker_count: 0u64
+        dp_enum_calls: 0u64
+        dpl_addr_chunks: 0u64
+        di_enum_calls: 0u64
+        di_enum_devtype: 0u32
+        di_xinput0: false
+        di8_w_va: 0u64
+        di8_dev_w_va: 0u64
+        di8_init_calls: 0u64
+        didev8_poll_calls: 0u64
+        addref_calls: 0u64
+        release_calls: 0u64
+        released_objs: []
+        ni_cb_calls: 0u64
+        ni_last_id: 0u32
+        ni_last_flags: 0u32
+        last_error: 0u32
+        now_ns: 1_000_000_000u64
+        posted_msgs: 0u64
+        last_posted_msg: 0u32
+        valid_hwnd: 0x1234u64
+    }
+}
+
+priv fn t_release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockGaming2Host(
+    move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+): Gaming2Host needs { port_guest_mem.GuestMemSys } {
+    defer t_release_mock(move sh)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len) && addr != 0x0000_0000_BAD0_0000u64
+    }
+    fn is_valid_callback(va: u64) -> bool {
+        va == MFN_TCUI_CB || va == MFN_TCUI_PICKER || va == MFN_DP_ENUM
+            || va == MFN_DPL_ENUM_ADDR || va == MFN_DI_ENUM || va == MFN_NI_CB
+            || va == MFN_DPV_MSG
+    }
+    fn call_guest6(va: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64) -> Option<u64> {
+        let di_dt = if va == MFN_DI_ENUM && a0 != 0u64 {
+            guest_rd_u32(a0 + 36u64) ?? 0u32
+        } else {
+            0u32
+        }
+        let ni_id = if va == MFN_NI_CB && a1 != 0u64 { guest_rd_u32(a1) ?? 0u32 } else { 0u32 }
+        let ni_fl = if va == MFN_NI_CB && a1 != 0u64 { guest_rd_u32(a1 + 4u64) ?? 0u32 } else { 0u32 }
+        let dev_out_va = std.sync.Shared.with_mutex(sh) { mut m => m.di8_dev_w_va }
+        if (va == MFN_DI8_CREATE_DEV || va == MFN_DIDEV8_QI) && a2 != 0u64 && dev_out_va != 0u64 {
+            let _ = guest_wr_u64(a2, dev_out_va)
+            return .Some(hr_ret(DI_OK))
+        }
+        if va == MFN_DIDEV8_GET_INFO && a1 != 0u64 {
+            // Write DI8 gamepad devType (0x0000_0215) at offset 36 so wrapper rewrites to LEGACY_GAMEPAD_DEVTYPE.
+            let _ = guest_wr_u32(a1 + 36u64, 0x0000_0215u32)
+            return .Some(hr_ret(DI_OK))
+        }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if va == MFN_TCUI_CB {
+                m.tcui_calls += 1u64
+                m.tcui_hr = a0
+                m.tcui_ctx = a1
+                return .Some(0u64)
+            }
+            if va == MFN_TCUI_PICKER {
+                m.tcui_calls += 1u64
+                m.tcui_hr = a0
+                m.tcui_ctx = a1
+                m.picker_xuids = a2
+                m.picker_count = a3
+                return .Some(0u64)
+            }
+            if va == MFN_DP_ENUM {
+                m.dp_enum_calls += 1u64
+                return .Some(1u64)
+            }
+            if va == MFN_DPL_ENUM_ADDR {
+                m.dpl_addr_chunks += 1u64
+                return .Some(1u64)
+            }
+            if va == MFN_DI_ENUM {
+                m.di_enum_calls += 1u64
+                m.di_enum_devtype = di_dt
+                return .Some(1u64)
+            }
+            if va == MFN_NI_CB {
+                m.ni_cb_calls += 1u64
+                m.ni_last_id = ni_id
+                m.ni_last_flags = ni_fl
+                return .Some(0u64)
+            }
+            if va == MFN_COM_ADDREF {
+                m.addref_calls += 1u64
+                return .Some(2u64)
+            }
+            if va == MFN_COM_RELEASE {
+                m.release_calls += 1u64
+                m.released_objs.push(a0)
+                return .Some(1u64)
+            }
+            if va == MFN_DI8_INIT {
+                m.di8_init_calls += 1u64
+                return .Some(hr_ret(DI_OK))
+            }
+            if va == MFN_DIDEV8_POLL {
+                m.didev8_poll_calls += 1u64
+                return .Some(hr_ret(DI_OK))
+            }
+            .None
+        }
+    }
+    fn current_thread_id() -> u32 { 7u32 }
+    fn set_last_error(code: u32) {
+        std.sync.Shared.with_mutex(sh) { mut m => m.last_error = code }
+    }
+    fn monotonic_time_ns() -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.now_ns }
+    }
+    fn start_gamepad() {}
+    fn xinput_slot_connected(slot: u32) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => slot == 0u32 && m.di_xinput0 }
+    }
+    fn direct_input8_create(wide: bool) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if wide && m.di8_w_va != 0u64 { .Ok(m.di8_w_va) } else { .Err(E_NOTIMPL) }
+        }
+    }
+    fn get_system_metrics(index: i32) -> i32 {
+        match index {
+            0 => 1920
+            1 => 1080
+            78 => 1920
+            79 => 1080
+            _ => 0
+        }
+    }
+    fn get_double_click_time() -> u32 { 500u32 }
+    fn get_dpi_for_system() -> u32 { 96u32 }
+    fn window_exists(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => hwnd != 0u64 && hwnd == m.valid_hwnd }
+    }
+    fn window_thread_id(hwnd: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => if hwnd == m.valid_hwnd { 7u32 } else { 0u32 } }
+    }
+    fn get_client_rect(_hwnd: u64) -> Option<Rect> { .Some(Rect { left: 0, top: 0, right: 800, bottom: 600 }) }
+    fn get_virtual_screen() -> Rect { Rect { left: 0, top: 0, right: 1920, bottom: 1080 } }
+    fn get_class_name(_hwnd: u64) -> Option<str> { .Some("TestWin") }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn post_message(_hwnd: u64, msg: u32, _wp: u64, _lp: u64, _wide: bool) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.posted_msgs += 1u64
+            m.last_posted_msg = msg
+            true
+        }
+    }
+    fn send_message_timeout(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _ms: u32) -> bool { false }
+    fn get_pointer_type(_pointer_id: u32) -> Option<u32> { .None }
+    fn get_pointer_pen_info(_pointer_id: u32) -> Option<PenPointerSample> { .None }
+    fn get_pointer_touch_info(_pointer_id: u32) -> Option<TouchPointerSample> { .None }
+    fn is_touch_window(_hwnd: u64) -> bool { false }
+    fn get_gesture_config_block(_hwnd: u64, _gesture_id: u32) -> Option<u32> { .None }
+    fn get_gesture_info(_hgesture: u64) -> Option<GestureInfoData> { .None }
+    fn close_gesture_info_handle(_hgesture: u64) -> bool { false }
+    fn inject_gesture_packet(_hwnd: u64, _tid: u32, _raw_56: [u8; 56]) -> bool { false }
+    fn promote_pointer(_pointer_id: u32, _flags: u32) -> bool { false }
+    fn post_promoted_pointer_mouse(_h: u64, _f: u32, _pt: u32, _x: i32, _y: i32, _pid: u32) -> bool { false }
+    fn set_cached_cursor_pos(_x: i32, _y: i32) {}
+    fn send_input_raw(_input_40: [u8; 40]) -> u32 { 1u32 }
+    fn map_virtual_key_w(_vk: u32, _mt: u32) -> u32 { 0u32 }
+    fn set_vk_key_down_state(_vk: u16, _down: bool) {}
+    fn get_scroll_bar_state(_hwnd: u64, _obj_id: i32) -> Option<u32> { .None }
+    fn get_scroll_info(_hwnd: u64, _bar: i32) -> Option<ScrollInfoData> { .None }
+    fn get_scroll_pos(_hwnd: u64, _bar: i32) -> i32 { 0 }
+    fn set_scroll_pos(_hwnd: u64, _bar: i32, pos: i32, _redraw: bool) -> i32 { pos }
+    fn get_pen_interaction_model_spi() -> Option<u32> { .None }
+}
+
+priv fn t_call(mut st: Gaming2State, dll: str, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(va) = export_va(dll, name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rv) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return 0u64
+    }
+    rv
+}
+
+priv fn t_call_ord(mut st: Gaming2State, dll: str, ord: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(va) = export_ordinal_va(dll, ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rv) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return 0u64
+    }
+    rv
+}
+
+priv fn t_vcall(mut st: Gaming2State, obj: u64, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let .Some(vt) = guest_rd_u64(obj) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = guest_rd_u64(vt + slot * 8u64) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rv) = dispatch_va_with_host(mut st, tok, a) else {
+        assert false
+        return 0u64
+    }
+    rv
+}
+
+priv fn t_mk_stack(mut st: Gaming2State, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rsp = heap_alloc(mut st, WIN64_STACK_ARG_OFFSET + extra.len() * 8u64 + 16u64)
+    assert rsp != 0u64
+    for i in 0u64..extra.len() {
+        assert guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    rsp
+}
+
+priv fn t_mk_mock_com(mut st: Gaming2State, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = heap_alloc(mut st, slots.len() * 8u64)
+    for i in 0u64..slots.len() { assert guest_wr_u64(vt + i * 8u64, slots[i]) }
+    let obj = heap_alloc(mut st, 8u64)
+    assert guest_wr_u64(obj, vt)
+    obj
+}
+
+test "gaming2 contract, ordinals, registration, data export, and lifecycle" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_9D00_0000u64
+    assert DISPATCH_END_LIMIT == 0xFFFF_4000_9E00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 139u64
+    assert NAMED_FN_EXPORT_COUNT == 133u64
+    assert ORDINAL_ONLY_EXPORT_COUNT == 6u64
+    assert FN_ORDINAL_COUNT == 60u64
+    assert DATA_EXPORT_COUNT == 1u64
+    assert TOTAL_TSV_EXPORT_COUNT == 140u64
+    assert VTABLE_BASE_INDEX == 256u64
+    assert VTABLE_SLOT_COUNT == 356u64
+    assert DISPATCH_END < DISPATCH_END_LIMIT
+    assert NEW_BUILTIN_DLL_NAMES.len() == 8u64
+
+    // Per-DLL counts and XMM count.
+    let named_cnt = 0u64
+    let ord_only_cnt = 0u64
+    let ord_cnt = 0u64
+    let xmm_cnt = 0u64
+    let per_dll: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        per_dll[EXPORT_DLL_IDX[i].to_u64()] += 1u64
+        let .Some(dll) = export_dll_by_id(id) else {
+            assert false
+            return
+        }
+        match export_name_by_id(id) {
+            .Some(nm) => {
+                assert !nm.is_empty() && !nm.starts_with("#")
+                assert export_id_by_name(dll, nm) == .Some(id)
+                named_cnt += 1u64
+            }
+            .None => {
+                assert ordinal_for_id(id).is_some()
+                ord_only_cnt += 1u64
+            }
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            assert export_id_by_ordinal(dll, ord) == .Some(id)
+            ord_cnt += 1u64
+        }
+        if export_uses_xmm(id) { xmm_cnt += 1u64 }
+    }
+    assert named_cnt == 133u64 && ord_only_cnt == 6u64 && ord_cnt == 60u64 && xmm_cnt == 6u64
+    assert per_dll[0] == 7u64 && per_dll[1] == 10u64 && per_dll[2] == 5u64 && per_dll[3] == 5u64
+    assert per_dll[4] == 26u64 && per_dll[5] == 4u64 && per_dll[6] == 38u64 && per_dll[7] == 44u64
+    assert export_name_by_id(139u32).is_none()
+    assert export_id_by_name("dinput8.dll", "DirectInput8Create").is_none()
+    assert export_id_by_name("ninput.dll", "#2500").is_none()
+    assert is_dispatch_va(DISPATCH_BASE) && is_dispatch_va(DISPATCH_END - 16u64) && !is_dispatch_va(DISPATCH_END)
+    assert is_export_va(DISPATCH_BASE) && !is_export_va(EXPORT_DISPATCH_END)
+    assert is_vtable_va(DISPATCH_BASE + VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+    // Overflow-safe mul_1000_div_u64_sat (including rem_hi > 0 and saturation).
+    assert mul_1000_div_u64_sat(1000u64, 0u64) == std.u64.MAX
+    assert mul_1000_div_u64_sat(std.u64.MAX, 1u64) == std.u64.MAX
+    let big_d = 0x8000_0000_0000_0001u64
+    assert mul_1000_div_u64_sat(big_d - 1u64, big_d) == 999u64
+    assert mul_1000_div_u64_sat(big_d, big_d) == 1000u64
+
+    // Registration validation & upgrade/preserve semantics.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+    reg.register_export(DLL_DINPUT, .Name("DirectInputCreateA"), .FnPtr(0x0000_0000_00AA_0000u64))
+    reg.register_export(DLL_NINPUT, .Ordinal(2500u16), .WineStub { module: DLL_NINPUT, key: .Ordinal(2500u16), syscall: false })
+    reg.register_export(DLL_WINTAB32, .Name("WTInfoW"), .Forward { dll: "other.dll", key: .Name("WTInfoW") })
+    let stats = register_exports_with_stats(mut reg)
+    assert stats.named_inserted == 132u64
+    assert stats.ordinal_inserted == 60u64
+    assert stats.skipped == 1u64
+    assert reg.resolve_name(DLL_DINPUT, "DirectInputCreateA")? == .FnPtr(0x0000_0000_00AA_0000u64)
+    assert reg.resolve_ordinal(DLL_NINPUT, 2500u16)? == .FnPtr(DISPATCH_BASE + 89u64 * 16u64)
+    assert (try reg.resolve_name(DLL_NINPUT, "#2500")).is_err()
+    assert (try reg.resolve_name(DLL_NINPUT, "#2506")).is_err()
+    assert reg.resolve_name(DLL_NINPUT, "NINPUT_2502")? == .FnPtr(DISPATCH_BASE + 71u64 * 16u64)
+    assert reg.resolve_ordinal(DLL_NINPUT, 2502u16)? == .FnPtr(DISPATCH_BASE + 71u64 * 16u64)
+    assert reg.resolve_name(DLL_WINTAB32, "WTInfoW")? == .FnPtr(DISPATCH_BASE + 105u64 * 16u64)
+    // Idempotent re-register.
+    let again = register_exports_with_stats(mut reg)
+    assert again.named_inserted == 0u64 && again.ordinal_inserted == 0u64 && again.skipped == 193u64
+    // Aliases from port-manifest resolve cleanly.
+    assert reg.resolve_name("dplay.dll", "DirectPlayCreate")? == .FnPtr(DISPATCH_BASE + 7u64 * 16u64)
+    assert reg.resolve_name("api-ms-win-gaming-tcui-l1-1-0.dll", "ProcessPendingGameUI")? == .FnPtr(DISPATCH_BASE + 31u64 * 16u64)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        let dexps = data_exports(st)
+        assert dexps.len() == 1u64
+        assert dexps[0].dll == DLL_DPLAYX && dexps[0].name == DPLAY_SP_REF_COUNT_NAME
+        assert dexps[0].ordinal == .Some(6u16) && dexps[0].size == 4u64
+        assert dexps[0].va == st.sp_ref_count_va() && dexps[0].va != 0u64
+        // Writable PROT_RW data page round-trip.
+        assert guest_rd_u32(dexps[0].va) == .Some(0u32)
+        assert guest_wr_u32(dexps[0].va, 42u32)
+        assert guest_rd_u32(dexps[0].va) == .Some(42u32)
+        // register_all_exports on clean registry.
+        let clean = win32_abi_core.DllRegistry.new()
+        assert register_all_exports(mut clean, st) == 195u64
+        assert clean.resolve_name(DLL_DPLAYX, DPLAY_SP_REF_COUNT_NAME)? == .DataPtr(dexps[0].va)
+        assert clean.resolve_ordinal(DLL_DPLAYX, 6u16)? == .DataPtr(dexps[0].va)
+        // Preserves existing 0-hop DataPtr.
+        let existing = win32_abi_core.DllRegistry.new()
+        existing.register_export(DLL_DPLAYX, .Name(DPLAY_SP_REF_COUNT_NAME), .DataPtr(0x0000_0000_00CC_0000u64))
+        assert register_data_exports(mut existing, st) == 1u64
+        assert existing.resolve_name(DLL_DPLAYX, DPLAY_SP_REF_COUNT_NAME)? == .DataPtr(0x0000_0000_00CC_0000u64)
+        assert existing.resolve_ordinal(DLL_DPLAYX, 6u16)? == .DataPtr(dexps[0].va)
+        // Sealed vtable token check.
+        assert guest_rd_u64(vtbl_va(st, 0u64)) == .Some(DISPATCH_BASE + VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+        assert guest_rd_u64(vtbl_va(st, VTABLE_SLOT_COUNT - 1u64)) == .Some(DISPATCH_END - DISPATCH_STRIDE)
+        // Idempotent destroy & post-destroy dispatch returns None.
+        st.destroy()
+        assert st.is_destroyed() && st.teardown_error_count() == 0u32 && st.sp_ref_count_va() == 0u64
+        assert data_exports(st).is_empty()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.zero()).is_none()
+        st.destroy()
+    }
+}
+
+test "gaming2 gamingtcui, dpnhpast, and inkobj workflows" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let sh_layer = sh.share()
+        provide { MockGaming2Host(move sh_layer) } {
+            let st = new()?
+            defer st.destroy_with_host()
+
+            // gamingtcui.dll
+            assert t_call(mut st, DLL_GAMINGTCUI, "ProcessPendingGameUI", Win64Args.zero()) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_GAMINGTCUI, "TryCancelPendingGameUI", Win64Args.zero()) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_GAMINGTCUI, "CheckGamingPrivilegeSilently", Win64Args.zero()) == hr_ret(E_POINTER)
+            let p_bool = heap_alloc(mut st, 4u64)
+            assert t_call(mut st, DLL_GAMINGTCUI, "CheckGamingPrivilegeSilently", Win64Args.from_host_call(0u64, 0u64, 0u64, p_bool, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_i32(p_bool) == .Some(TRUE_I32)
+            assert guest_wr_i32(p_bool, 0)
+            let rsp_priv = t_mk_stack(mut st, [p_bool])
+            assert t_call(mut st, DLL_GAMINGTCUI, "CheckGamingPrivilegeSilentlyForUser", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp_priv)) == hr_ret(S_OK)
+            assert guest_rd_i32(p_bool) == .Some(TRUE_I32)
+            // ShowPlayerPickerUI min > max -> E_INVALIDARG; valid invokes completion callback.
+            let rsp_bad = t_mk_stack(mut st, [1u64, 5u64, 2u64, MFN_TCUI_PICKER, 0x77u64])
+            assert t_call(mut st, DLL_GAMINGTCUI, "ShowPlayerPickerUI", Win64Args.from_host_call(0u64, 0u64, 0u64, 0x555u64, rsp_bad)) == hr_ret(E_INVALIDARG)
+            let rsp_ok = t_mk_stack(mut st, [2u64, 1u64, 4u64, MFN_TCUI_PICKER, 0x88u64])
+            assert t_call(mut st, DLL_GAMINGTCUI, "ShowPlayerPickerUI", Win64Args.from_host_call(0u64, 0u64, 0u64, 0x555u64, rsp_ok)) == hr_ret(S_OK)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                assert m.tcui_calls == 1u64 && m.tcui_ctx == 0x88u64 && m.picker_xuids == 0x555u64 && m.picker_count == 2u64
+            }
+
+            // dpnhpast.dll
+            assert t_call(mut st, DLL_DPNHPAST, "DllCanUnloadNow", Win64Args.zero()) == hr_ret(S_OK)
+            let p_clsid = heap_alloc(mut st, 16u64)
+            let p_iid = heap_alloc(mut st, 16u64)
+            let ppv = heap_alloc(mut st, 8u64)
+            assert guest_wr_guid(p_clsid, clsid_directplay_nathelp_past())
+            assert guest_wr_guid(p_iid, iid_iclassfactory())
+            assert t_call(mut st, DLL_DPNHPAST, "DllGetClassObject", Win64Args.from_host_call(p_clsid, p_iid, ppv, 0u64, 0u64)) == hr_ret(S_OK)
+            let cf = guest_rd_u64(ppv) ?? 0u64
+            assert cf != 0u64
+            // Factory alone does not prevent unload in dpnhpast.
+            assert t_call(mut st, DLL_DPNHPAST, "DllCanUnloadNow", Win64Args.zero()) == hr_ret(S_OK)
+            assert guest_wr_guid(p_iid, iid_idirectplay_nathelp())
+            assert t_call_ord(mut st, DLL_DPNHPAST, 1u16, Win64Args.from_host_call(p_iid, ppv, 0u64, 0u64, 0u64)) == hr_ret(DPNH_OK)
+            let nh = guest_rd_u64(ppv) ?? 0u64
+            assert nh != 0u64
+            assert t_call(mut st, DLL_DPNHPAST, "DllCanUnloadNow", Win64Args.zero()) == hr_ret(S_FALSE)
+            assert t_vcall(mut st, nh, 3u64, Win64Args.from_host_call(nh, 0xDEADu64, 0u64, 0u64, 0u64)) == hr_ret(DPNHERR_INVALIDFLAGS)
+            assert t_vcall(mut st, nh, 3u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64)) == hr_ret(DPNH_OK)
+            assert t_vcall(mut st, nh, 3u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64)) == hr_ret(DPNHERR_ALREADYINITIALIZED)
+            let p_caps = heap_alloc(mut st, 32u64)
+            assert guest_wr_u32(p_caps, 20u32)
+            assert t_vcall(mut st, nh, 5u64, Win64Args.from_host_call(nh, p_caps, 0u64, 0u64, 0u64)) == hr_ret(DPNH_OK)
+            assert t_vcall(mut st, nh, 4u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64)) == hr_ret(DPNH_OK)
+            assert t_vcall(mut st, nh, 2u64, Win64Args.from_host_call(nh, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert t_vcall(mut st, cf, 2u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, DLL_DPNHPAST, "DllCanUnloadNow", Win64Args.zero()) == hr_ret(S_OK)
+
+            // inkobj.dll (factory counts toward DllCanUnloadNow!)
+            assert guest_wr_guid(p_clsid, clsid_ink_rectangle())
+            assert guest_wr_guid(p_iid, iid_iclassfactory())
+            assert t_call(mut st, DLL_INKOBJ, "DllGetClassObject", Win64Args.from_host_call(p_clsid, p_iid, ppv, 0u64, 0u64)) == hr_ret(S_OK)
+            let icf = guest_rd_u64(ppv) ?? 0u64
+            assert t_call(mut st, DLL_INKOBJ, "DllCanUnloadNow", Win64Args.zero()) == hr_ret(S_FALSE)
+            assert guest_wr_guid(p_iid, iid_iink_rectangle())
+            assert t_vcall(mut st, icf, 3u64, Win64Args.from_host_call(icf, 0u64, p_iid, ppv, 0u64)) == hr_ret(S_OK)
+            let irect = guest_rd_u64(ppv) ?? 0u64
+            let rsp_sr = t_mk_stack(mut st, [40u64])
+            assert t_vcall(mut st, irect, 18u64, Win64Args.from_host_call(irect, 10u64, 20u64, 30u64, rsp_sr)) == hr_ret(S_OK)
+            let p_rc = heap_alloc(mut st, 16u64)
+            assert t_vcall(mut st, irect, 15u64, Win64Args.from_host_call(irect, p_rc, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_rect(p_rc) == .Some(Rect { left: 20, top: 10, right: 40, bottom: 30 })
+            assert guest_wr_rect(p_rc, Rect { left: 1, top: 2, right: 3, bottom: 4 })
+            assert t_vcall(mut st, irect, 16u64, Win64Args.from_host_call(irect, p_rc, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            let p_t = heap_alloc(mut st, 16u64)
+            let rsp_gr = t_mk_stack(mut st, [p_t + 12u64])
+            assert t_vcall(mut st, irect, 17u64, Win64Args.from_host_call(irect, p_t, p_t + 4u64, p_t + 8u64, rsp_gr)) == hr_ret(S_OK)
+            assert guest_rd_i32(p_t) == .Some(2) && guest_rd_i32(p_t + 4u64) == .Some(1) && guest_rd_i32(p_t + 8u64) == .Some(4) && guest_rd_i32(p_t + 12u64) == .Some(3)
+            assert t_vcall(mut st, irect, 2u64, Win64Args.from_host_call(irect, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert t_vcall(mut st, icf, 2u64, Win64Args.from_host_call(icf, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, DLL_INKOBJ, "DllCanUnloadNow", Win64Args.zero()) == hr_ret(S_OK)
+        }
+    }
+}
+
+test "gaming2 dpvoice, dinput, and dplayx COM workflows" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let sh_layer = sh.share()
+        let retained_xport = 0u64
+        provide { MockGaming2Host(move sh_layer) } {
+            let st = new()?
+            let p_iid = heap_alloc(mut st, 16u64)
+            let ppv = heap_alloc(mut st, 8u64)
+
+            // dpvoice.dll: client retain/release + compression types + test FullDuplex.
+            assert guest_wr_guid(p_iid, iid_idirectplay_voice_client())
+            assert t_call_ord(mut st, DLL_DPVOICE, 1u16, Win64Args.from_host_call(p_iid, ppv, 0u64, 0u64, 0u64)) == hr_ret(DV_OK)
+            let dvc = guest_rd_u64(ppv) ?? 0u64
+            retained_xport = t_mk_mock_com(mut st, [0u64, MFN_COM_ADDREF, MFN_COM_RELEASE])
+            // Fail-closed under Unavailable when trying to retain external transport.
+            let .Some(vt_dvc) = guest_rd_u64(dvc) else {
+            assert false
+            return
+        }
+            let .Some(tok_init) = guest_rd_u64(vt_dvc + 24u64) else {
+            assert false
+            return
+        }
+            let rsp_dv0 = t_mk_stack(mut st, [0u64, 0u64])
+            assert dispatch_va(mut st, tok_init, Win64Args.from_host_call(dvc, retained_xport, MFN_DPV_MSG, 0u64, rsp_dv0)) == .Some(hr_ret(DVERR_NOTRANSPORT))
+            // Succeeds under mock host with AddRef.
+            assert t_vcall(mut st, dvc, 3u64, Win64Args.from_host_call(dvc, retained_xport, MFN_DPV_MSG, 0u64, rsp_dv0)) == hr_ret(DV_OK)
+            let p_sc = heap_alloc(mut st, 80u64)
+            let p_cc = heap_alloc(mut st, 32u64)
+            assert guest_wr_u32(p_sc, 80u32) && guest_wr_u32(p_cc, 32u32)
+            assert t_vcall(mut st, dvc, 4u64, Win64Args.from_host_call(dvc, p_sc, p_cc, 0u64, 0u64)) == hr_ret(DV_OK)
+            let p_sz = heap_alloc(mut st, 4u64)
+            let p_cnt = heap_alloc(mut st, 4u64)
+            assert guest_wr_u32(p_sz, 0u32)
+            assert t_vcall(mut st, dvc, 10u64, Win64Args.from_host_call(dvc, 0u64, p_sz, p_cnt, 0u64)) == hr_ret(DVERR_BUFFERTOOSMALL)
+            assert guest_rd_u32(p_cnt) == .Some(2u32)
+            let need_sz = guest_rd_u32(p_sz) ?? 0u32
+            let p_buf = heap_alloc(mut st, need_sz.to_u64())
+            assert t_vcall(mut st, dvc, 10u64, Win64Args.from_host_call(dvc, p_buf, p_sz, p_cnt, 0u64)) == hr_ret(DV_OK)
+            // Keep dvc alive so destroy_with_host releases retained_xport!
+            assert guest_wr_guid(p_iid, iid_idirectplay_voice_test())
+            assert t_call_ord(mut st, DLL_DPVOICE, 1u16, Win64Args.from_host_call(p_iid, ppv, 0u64, 0u64, 0u64)) == hr_ret(DV_OK)
+            let dvt = guest_rd_u64(ppv) ?? 0u64
+            assert t_vcall(mut st, dvt, 3u64, Win64Args.from_host_call(dvt, 0u64, 0u64, 0u64, 0u64)) == hr_ret(DV_FULLDUPLEX)
+
+            // dinput.dll: version checks + enum + mock DI8 backend forwarding + devType rewrite.
+            assert t_call(mut st, DLL_DINPUT, "DirectInputCreateW", Win64Args.from_host_call(1u64, 0x0800u64, ppv, 0u64, 0u64)) == hr_ret(DIERR_OLDDIRECTINPUTVERSION)
+            let di8_slots: Vec<u64> = Vec.filled(12u64, 0u64)
+            di8_slots[1] = MFN_COM_ADDREF
+            di8_slots[2] = MFN_COM_RELEASE
+            di8_slots[3] = MFN_DI8_CREATE_DEV
+            di8_slots[7] = MFN_DI8_INIT
+            let mock_di8 = t_mk_mock_com(mut st, di8_slots.view_of())
+            let dev8_slots: Vec<u64> = Vec.filled(29u64, 0u64)
+            dev8_slots[0] = MFN_DIDEV8_QI
+            dev8_slots[1] = MFN_COM_ADDREF
+            dev8_slots[2] = MFN_COM_RELEASE
+            dev8_slots[15] = MFN_DIDEV8_GET_INFO
+            dev8_slots[25] = MFN_DIDEV8_POLL
+            let mock_dev8 = t_mk_mock_com(mut st, dev8_slots.view_of())
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                m.di_xinput0 = true
+                m.di8_w_va = mock_di8
+                m.di8_dev_w_va = mock_dev8
+            }
+            assert t_call(mut st, DLL_DINPUT, "DirectInputCreateW", Win64Args.from_host_call(1u64, 0x0700u64, ppv, 0u64, 0u64)) == hr_ret(DI_OK)
+            let diw = guest_rd_u64(ppv) ?? 0u64
+            assert guest_wr_guid(p_iid, iid_idirectinput7_a())
+            assert t_vcall(mut st, diw, 0u64, Win64Args.from_host_call(diw, p_iid, ppv, 0u64, 0u64)) == hr_ret(DI_OK)
+            let dia = guest_rd_u64(ppv) ?? 0u64
+            assert dia != diw
+            // Canonical IUnknown identity matches across W and A.
+            assert guest_wr_guid(p_iid, iid_iunknown())
+            assert t_vcall(mut st, diw, 0u64, Win64Args.from_host_call(diw, p_iid, ppv, 0u64, 0u64)) == hr_ret(DI_OK)
+            let unk_w = guest_rd_u64(ppv) ?? 0u64
+            assert t_vcall(mut st, dia, 0u64, Win64Args.from_host_call(dia, p_iid, ppv, 0u64, 0u64)) == hr_ret(DI_OK)
+            assert (guest_rd_u64(ppv) ?? 0u64) == unk_w
+            assert t_vcall(mut st, diw, 4u64, Win64Args.from_host_call(diw, 0u64, MFN_DI_ENUM, 0u64, 0u64)) == hr_ret(DI_OK)
+            // CreateDevice + Poll + GetDeviceInfo (rewrites DI8 0x215 to legacy 0x404).
+            let p_slot = heap_alloc(mut st, 16u64)
+            assert guest_wr_guid(p_slot, di_slot_guid(0u32))
+            assert t_vcall(mut st, diw, 3u64, Win64Args.from_host_call(diw, p_slot, ppv, 0u64, 0u64)) == hr_ret(DI_OK)
+            let ldev = guest_rd_u64(ppv) ?? 0u64
+            assert t_vcall(mut st, ldev, 25u64, Win64Args.from_host_call(ldev, 0u64, 0u64, 0u64, 0u64)) == hr_ret(DI_OK)
+            let p_dinfo = heap_alloc(mut st, 1100u64)
+            assert guest_wr_u32(p_dinfo, 1100u32)
+            assert t_vcall(mut st, ldev, 15u64, Win64Args.from_host_call(ldev, p_dinfo, 0u64, 0u64, 0u64)) == hr_ret(DI_OK)
+            assert guest_rd_u32(p_dinfo + 36u64) == .Some(0x0000_0404u32)
+
+            // dplayx.dll: DirectPlayCreate, enumerate, open, player, send/receive, lobby address.
+            assert t_call_ord(mut st, DLL_DPLAYX, 9u16, Win64Args.from_host_call(MFN_DP_ENUM, 0u64, 0u64, 0u64, 0u64)) == hr_ret(DP_OK)
+            assert t_call_ord(mut st, DLL_DPLAYX, 1u16, Win64Args.from_host_call(0u64, ppv, 0u64, 0u64, 0u64)) == hr_ret(DP_OK)
+            let dp1 = guest_rd_u64(ppv) ?? 0u64
+            assert guest_wr_guid(p_iid, iid_idirectplay4())
+            assert t_vcall(mut st, dp1, 0u64, Win64Args.from_host_call(dp1, p_iid, ppv, 0u64, 0u64)) == hr_ret(DP_OK)
+            let dp4 = guest_rd_u64(ppv) ?? 0u64
+            let p_sd = heap_alloc(mut st, DPSESSIONDESC2_SIZE)
+            assert guest_wr_u32(p_sd, DPSESSIONDESC2_SIZE.to_u32())
+            assert t_vcall(mut st, dp4, 24u64, Win64Args.from_host_call(dp4, p_sd, DPOPEN_CREATE.to_u64(), 0u64, 0u64)) == hr_ret(DP_OK)
+            let p_pid1 = heap_alloc(mut st, 4u64)
+            let p_pid2 = heap_alloc(mut st, 4u64)
+            let rsp_cp = t_mk_stack(mut st, [0u64, 0u64, 0u64])
+            assert t_vcall(mut st, dp4, 6u64, Win64Args.from_host_call(dp4, p_pid1, 0u64, 0u64, rsp_cp)) == hr_ret(DP_OK)
+            assert t_vcall(mut st, dp4, 6u64, Win64Args.from_host_call(dp4, p_pid2, 0u64, 0u64, rsp_cp)) == hr_ret(DP_OK)
+            let pid1 = guest_rd_u32(p_pid1) ?? 0u32
+            let pid2 = guest_rd_u32(p_pid2) ?? 0u32
+            let msg_va = stage_bytes(mut st, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+            let rsp_send = t_mk_stack(mut st, [msg_va, 4u64])
+            assert t_vcall(mut st, dp4, 26u64, Win64Args.from_host_call(dp4, pid1.to_u64(), pid2.to_u64(), 0u64, rsp_send)) == hr_ret(DP_OK)
+            let p_from = heap_alloc(mut st, 4u64)
+            let p_to = heap_alloc(mut st, 4u64)
+            let rx_buf = heap_alloc(mut st, 16u64)
+            let p_rx_sz = heap_alloc(mut st, 4u64)
+            assert guest_wr_u32(p_rx_sz, 16u32)
+            let rsp_rx = t_mk_stack(mut st, [rx_buf, p_rx_sz])
+            assert t_vcall(mut st, dp4, 25u64, Win64Args.from_host_call(dp4, p_from, p_to, 0u64, rsp_rx)) == hr_ret(DP_OK)
+            assert guest_rd_u32(p_rx_sz) == .Some(4u32) && guest_rd_u8(rx_buf + 2u64) == .Some(0x33u8)
+            assert t_vcall(mut st, dp4, 25u64, Win64Args.from_host_call(dp4, p_from, p_to, 0u64, rsp_rx)) == hr_ret(DPERR_NOMESSAGES)
+
+            // Lobby CreateAddress + EnumAddress.
+            assert t_call_ord(mut st, DLL_DPLAYX, 5u16, Win64Args.from_host_call(0u64, ppv, 0u64, 0u64, 0u64)) == hr_ret(DP_OK)
+            let dpl = guest_rd_u64(ppv) ?? 0u64
+            let p_sp = heap_alloc(mut st, 16u64)
+            let p_dt = heap_alloc(mut st, 16u64)
+            assert guest_wr_guid(p_sp, dpspguid_tcpip())
+            assert guest_wr_guid(p_dt, dpaid_inetport())
+            let p_port = heap_alloc(mut st, 2u64)
+            assert guest_wr_u16(p_port, 2302u16)
+            let p_asz = heap_alloc(mut st, 4u64)
+            let rsp_ca0 = t_mk_stack(mut st, [2u64, 0u64, p_asz])
+            assert t_vcall(mut st, dpl, 4u64, Win64Args.from_host_call(dpl, p_sp, p_dt, p_port, rsp_ca0)) == hr_ret(DPERR_BUFFERTOOSMALL)
+            let asz = guest_rd_u32(p_asz) ?? 0u32
+            let abuf = heap_alloc(mut st, asz.to_u64())
+            let rsp_ca1 = t_mk_stack(mut st, [2u64, abuf, p_asz])
+            assert t_vcall(mut st, dpl, 4u64, Win64Args.from_host_call(dpl, p_sp, p_dt, p_port, rsp_ca1)) == hr_ret(DP_OK)
+            let rsp_ea = t_mk_stack(mut st, [0u64])
+            assert t_vcall(mut st, dpl, 5u64, Win64Args.from_host_call(dpl, MFN_DPL_ENUM_ADDR, abuf, asz.to_u64(), rsp_ea)) == hr_ret(DP_OK)
+
+            st.destroy_with_host()
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                assert m.addref_calls >= 1u64
+                assert m.release_calls >= 1u64
+                assert m.released_objs.contains(retained_xport)
+                assert m.di_enum_calls >= 1u64
+                assert m.di_enum_devtype == 0x0000_0404u32
+                assert m.dp_enum_calls == 1u64
+                assert m.dpl_addr_chunks == 3u64
+                assert m.didev8_poll_calls == 1u64
+            }
+        }
+    }
+}
+
+test "gaming2 wintab32 and ninput XMM/retail/pen175 workflows" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(t_mock_state())
+        defer t_release_mock(move sh)
+        let sh_layer = sh.share()
+        provide { MockGaming2Host(move sh_layer) } {
+            let st = new()?
+            defer st.destroy_with_host()
+
+            // wintab32.dll
+            let lc_sz = t_call(mut st, DLL_WINTAB32, "WTInfoW", Win64Args.from_host_call(WTI_DEFCONTEXT.to_u64(), 0u64, 0u64, 0u64, 0u64))
+            assert lc_sz == 212u64
+            let p_lc = heap_alloc(mut st, 212u64)
+            assert t_call(mut st, DLL_WINTAB32, "WTInfoW", Win64Args.from_host_call(WTI_DEFCONTEXT.to_u64(), 0u64, p_lc, 0u64, 0u64)) == 212u64
+            let hctx = t_call(mut st, DLL_WINTAB32, "WTOpenW", Win64Args.from_host_call(0x1234u64, p_lc, 1u64, 0u64, 0u64))
+            assert hctx != 0u64
+            assert t_call(mut st, DLL_WINTAB32, "WTQueueSizeSet", Win64Args.from_host_call(hctx, 16u64, 0u64, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, DLL_WINTAB32, "WTQueueSizeGet", Win64Args.from_host_call(hctx, 0u64, 0u64, 0u64, 0u64)) == 16u64
+            let pkt = WintabRawPacket.default()
+            pkt.pk_x = 1234
+            pkt.pk_y = 5678
+            pkt.pk_normal_pressure = 512u32
+            assert wintab_inject_packet(mut st, 0x1234u64, pkt) == .Some(hctx)
+            let p_old = heap_alloc(mut st, 4u64)
+            let p_new = heap_alloc(mut st, 4u64)
+            assert t_call(mut st, DLL_WINTAB32, "WTQueuePacketsEx", Win64Args.from_host_call(hctx, p_old, p_new, 0u64, 0u64)) == 1u64
+            let p_pkts = heap_alloc(mut st, 256u64)
+            assert t_call(mut st, DLL_WINTAB32, "WTPacketsPeek", Win64Args.from_host_call(hctx, 4u64, p_pkts, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, DLL_WINTAB32, "WTPacketsGet", Win64Args.from_host_call(hctx, 4u64, p_pkts, 0u64, 0u64)) == 1u64
+            assert t_call(mut st, DLL_WINTAB32, "WTPacketsGet", Win64Args.from_host_call(hctx, 4u64, p_pkts, 0u64, 0u64)) == 0u64
+            // Honest not-implemented WTConfig sets ERROR_CALL_NOT_IMPLEMENTED.
+            assert t_call(mut st, DLL_WINTAB32, "WTConfig", Win64Args.from_host_call(hctx, 0x1234u64, 0u64, 0u64, 0u64)) == 0u64
+            std.sync.Shared.with_mutex(sh) { mut m => assert m.last_error == ERROR_CALL_NOT_IMPLEMENTED }
+            assert t_call(mut st, DLL_WINTAB32, "WTClose", Win64Args.from_host_call(hctx, 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+            // ninput.dll: create, properties, all 6 XMM f32 exports (via Win64Args, Context, CallFrame).
+            let p_h = heap_alloc(mut st, 8u64)
+            assert t_call(mut st, DLL_NINPUT, "CreateInteractionContext", Win64Args.from_host_call(p_h, 0u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            let h = guest_rd_u64(p_h) ?? 0u64
+            assert h != 0u64
+            assert t_call(mut st, DLL_NINPUT, "SetPropertyInteractionContext", Win64Args.from_host_call(h, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS.to_u64(), INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN.to_u64(), 0u64, 0u64)) == hr_ret(S_OK)
+            let p_u = heap_alloc(mut st, 4u64)
+            assert t_call(mut st, DLL_NINPUT, "GetPropertyInteractionContext", Win64Args.from_host_call(h, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS.to_u64(), p_u, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_u) == .Some(INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN)
+
+            // 1-4: Tap, Hold, Translation, MouseWheel via Win64Args.from_host_call_f32.
+            let p_f = heap_alloc(mut st, 4u64)
+            assert t_call(mut st, DLL_NINPUT, "SetTapParameterInteractionContext", Win64Args.from_host_call_f32(h, 1u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, 3.0f32, 0.0f32)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "GetTapParameterInteractionContext", Win64Args.from_host_call(h, 1u64, p_f, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_f) == .Some(std.f32.to_bits(3.0f32))
+
+            assert t_call(mut st, DLL_NINPUT, "SetHoldParameterInteractionContext", Win64Args.from_host_call_f32(h, 3u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, 750.0f32, 0.0f32)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "GetHoldParameterInteractionContext", Win64Args.from_host_call(h, 3u64, p_f, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_f) == .Some(std.f32.to_bits(750.0f32))
+
+            assert t_call(mut st, DLL_NINPUT, "SetTranslationParameterInteractionContext", Win64Args.from_host_call_f32(h, 1u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, 2.0f32, 0.0f32)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "GetTranslationParameterInteractionContext", Win64Args.from_host_call(h, 1u64, p_f, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_f) == .Some(std.f32.to_bits(2.0f32))
+
+            assert t_call(mut st, DLL_NINPUT, "SetMouseWheelParameterInteractionContext", Win64Args.from_host_call_f32(h, 1u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, 1.25f32, 0.0f32)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "GetMouseWheelParameterInteractionContext", Win64Args.from_host_call(h, 1u64, p_f, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_f) == .Some(std.f32.to_bits(1.25f32))
+
+            // 5: Inertia via dispatch_context_with_host (Context.set_xmm).
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RCX] = h
+            ctx.gpr[win32_abi_core.RDX] = INERTIA_PARAMETER_TRANSLATION_DECELERATION.to_u64()
+            ctx.set_xmm(2u64, win32_abi_core.M128A.from_parts(std.f32.to_bits(0.5f32).to_u64(), 0u64))
+            let .Some(va_inertia) = export_va(DLL_NINPUT, "SetInertiaParameterInteractionContext") else {
+            assert false
+            return
+        }
+            assert dispatch_context_with_host(mut st, va_inertia, ctx) == .Some(hr_ret(S_OK))
+            assert t_call(mut st, DLL_NINPUT, "GetInertiaParameterInteractionContext", Win64Args.from_host_call(h, INERTIA_PARAMETER_TRANSLATION_DECELERATION.to_u64(), p_f, 0u64, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_f) == .Some(std.f32.to_bits(0.5f32))
+
+            // 6: SetPivot via dispatch_frame_with_host (CallFrame xmm[2,4,6]).
+            let fr = port_guest_mem.CallFrame.zero()
+            fr.gpr[0] = h
+            fr.xmm[2] = std.f32.to_bits(12.5f32).to_u64()
+            fr.xmm[4] = std.f32.to_bits(34.5f32).to_u64()
+            fr.xmm[6] = std.f32.to_bits(5.0f32).to_u64()
+            let .Some(va_pivot) = export_va(DLL_NINPUT, "SetPivotInteractionContext") else {
+            assert false
+            return
+        }
+            assert dispatch_frame_with_host(mut st, va_pivot, fr, 0u64) == .Some(hr_ret(S_OK))
+
+            // Retail NINPUT_2502 + #2500..#2506 + #1 DefaultInputHandler.
+            assert t_call(mut st, DLL_NINPUT, "NINPUT_2502", Win64Args.from_host_call(h, 0u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            assert t_call_ord(mut st, DLL_NINPUT, 2502u16, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == hr_ret(E_HANDLE)
+            let p_tr = heap_alloc(mut st, 20u64)
+            assert t_call_ord(mut st, DLL_NINPUT, 2500u16, Win64Args.from_host_call(h, p_tr, 0u64, 0u64, 0u64)) == hr_ret(E_ILLEGAL_METHOD_CALL)
+            assert t_call_ord(mut st, DLL_NINPUT, 2501u16, Win64Args.from_host_call(h, 0u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            assert t_call_ord(mut st, DLL_NINPUT, 2504u16, Win64Args.from_host_call(h, 0u64, 0u64, 0u64, 0u64)) == hr_ret(E_ILLEGAL_METHOD_CALL)
+            let rsp_pred = t_mk_stack(mut st, [1000u64, p_tr])
+            assert t_call_ord(mut st, DLL_NINPUT, 2505u16, Win64Args.from_host_call(h, 1000u64, 0u64, 0u64, rsp_pred)) == hr_ret(E_ILLEGAL_METHOD_CALL)
+            ninput_set_callback_active(mut st, h, true)
+            assert t_call_ord(mut st, DLL_NINPUT, 2505u16, Win64Args.from_host_call(h, 1000u64, 0u64, 0u64, rsp_pred)) == hr_ret(S_OK)
+            ninput_set_callback_active(mut st, h, false)
+            // #2503 TransformOutputInteractionContext
+            let p_rf = heap_alloc(mut st, 16u64)
+            let p_rt = heap_alloc(mut st, 16u64)
+            let p_in = heap_alloc(mut st, 80u64)
+            let p_out = heap_alloc(mut st, 80u64)
+            assert guest_wr_rect(p_rf, Rect { left: 0, top: 0, right: 100, bottom: 100 })
+            assert guest_wr_rect(p_rt, Rect { left: 10, top: 20, right: 210, bottom: 220 })
+            assert guest_wr_u32(p_in, INTERACTION_ID_TAP)
+            assert guest_wr_f32(p_in + 12u64, 50.0f32)
+            assert guest_wr_f32(p_in + 16u64, 25.0f32)
+            assert t_call_ord(mut st, DLL_NINPUT, 2503u16, Win64Args.from_host_call(p_rf, p_rt, p_in, p_out, 0u64)) == hr_ret(S_OK)
+            assert guest_rd_u32(p_out + 12u64) == .Some(std.f32.to_bits(110.0f32))
+            assert guest_rd_u32(p_out + 16u64) == .Some(std.f32.to_bits(70.0f32))
+            // #2506 ConfigureDownlevelInput + #1 DefaultInputHandler WM_SETTINGCHANGE (0x001A).
+            let gen0 = st.ninput.setting_change_gen
+            assert t_call_ord(mut st, DLL_NINPUT, 2506u16, Win64Args.zero()) == 0u64
+            assert t_call_ord(mut st, DLL_NINPUT, 1u16, Win64Args.from_host_call(0x1234u64, 0x001Au64, 0u64, 0u64, 0u64)) == 0u64
+            assert st.ninput.setting_change_gen == wrap_add_u32(gen0, 1u32)
+
+            // Tap recognition callback.
+            let p_cfg = heap_alloc(mut st, 8u64)
+            assert guest_wr_u32(p_cfg, INTERACTION_ID_TAP)
+            assert guest_wr_u32(p_cfg + 4u64, INTERACTION_CONFIGURATION_FLAG_TAP)
+            assert t_call(mut st, DLL_NINPUT, "SetInteractionConfigurationInteractionContext", Win64Args.from_host_call(h, 1u64, p_cfg, 0u64, 0u64)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "RegisterOutputCallbackInteractionContext", Win64Args.from_host_call(h, MFN_NI_CB, 0x99u64, 0u64, 0u64)) == hr_ret(S_OK)
+            assert t_call(mut st, DLL_NINPUT, "AddPointerInteractionContext", Win64Args.from_host_call(h, 1u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+            let p_pi = heap_alloc(mut st, 96u64)
+            // pointerType=PT_TOUCH(2), pointerId=1, pointerFlags=DOWN, ptPixelLocation=(100,100)
+            assert guest_wr_u32(p_pi, 2u32) && guest_wr_u32(p_pi + 4u64, 1u32) && guest_wr_u32(p_pi + 12u64, NI_POINTER_FLAG_DOWN)
+            assert guest_wr_i32(p_pi + 32u64, 100) && guest_wr_i32(p_pi + 36u64, 100)
+            assert t_call(mut st, DLL_NINPUT, "ProcessPointerFramesInteractionContext", Win64Args.from_host_call(h, 1u64, 1u64, p_pi, 0u64)) == hr_ret(S_OK)
+            assert guest_wr_u32(p_pi + 12u64, NI_POINTER_FLAG_UP)
+            assert t_call(mut st, DLL_NINPUT, "ProcessPointerFramesInteractionContext", Win64Args.from_host_call(h, 1u64, 1u64, p_pi, 0u64)) == hr_ret(S_OK)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                assert m.ni_cb_calls >= 1u64 && m.ni_last_id == INTERACTION_ID_TAP
+            }
+            assert t_call(mut st, DLL_NINPUT, "DestroyInteractionContext", Win64Args.from_host_call(h, 0u64, 0u64, 0u64, 0u64)) == hr_ret(S_OK)
+        }
+    }
+}

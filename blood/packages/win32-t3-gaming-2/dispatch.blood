@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{dinput,dplayx,dpnhpast,dpvoice,gamingtcui,
+// inkobj,ninput,wintab32}.rs and Wine 12.0-rc2 dlls/*/*.spec (LGPL-2.1-or-later).
+// Copyright 1998-2001 Peter Hunnisett, 2002 Patrik Stridvall, 2003 Rok Mandeljc,
+// 2003 CodeWeavers (Aric Stewart), 2007 C John Klehm, 2014 Alistair Leslie-Hughes,
+// 2018 Andrey Gusev, 2021 Paul Gofman for CodeWeavers, 2021-2022 Rémi Bernon for CodeWeavers.
+
+/// Win64 ABI dispatch for all `139` `FnPtr` exports and `356` synthetic COM
+/// vtable slots across the 8 DLLs of `win32_t3_gaming_2` (Wave W5 slot `0x9D`).
+///
+/// Every `match` has `<= 45` arms. All exports return integers, pointers, or
+/// `HRESULT` in `RAX` (zero `XMM0` returns); the 6 `ninput.dll` `Set*`
+/// parameter/pivot exports read single-precision `f32` inputs from `XMM1..XMM3`
+/// via `Win64Args.f32_arg`.
+namespace win32_t3_gaming_2
+
+// dinput (0..7), dplayx (7..17), dpnhpast (17..22), dpvoice (22..27), inkobj (53..57)
+priv fn dispatch_com_dlls(
+    mut st: Gaming2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let rv: u64 = match id {
+        // dinput.dll (0..7)
+        0u32 => hr_ret(dinput_create_ex_guid(mut st, a.rcx, a.u32_arg(1u64), iid_idirectinput7_a(), a.r8, a.r9)) // DirectInputCreateA
+        1u32 => hr_ret(dinput_create_ex(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9, a.arg(4u64))) // DirectInputCreateEx
+        2u32 => hr_ret(dinput_create_ex_guid(mut st, a.rcx, a.u32_arg(1u64), iid_idirectinput7_w(), a.r8, a.r9)) // DirectInputCreateW
+        3u32 => hr_ret(dinput_can_unload_now(st)) // DllCanUnloadNow
+        4u32 => hr_ret(dinput_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        5u32 => hr_ret(S_OK) // DllRegisterServer
+        6u32 => hr_ret(S_OK) // DllUnregisterServer
+        // dplayx.dll (7..17)
+        7u32 => hr_ret(dplayx_create(mut st, a.rcx, a.rdx, a.r8)) // DirectPlayCreate (ord 1)
+        8u32 => hr_ret(dplayx_enumerate(mut st, a.rcx, a.rdx, true)) // DirectPlayEnumerate (ord 9, ANSI)
+        9u32 => hr_ret(dplayx_enumerate(mut st, a.rcx, a.rdx, true)) // DirectPlayEnumerateA (ord 2)
+        10u32 => hr_ret(dplayx_enumerate(mut st, a.rcx, a.rdx, false)) // DirectPlayEnumerateW (ord 3)
+        11u32 => hr_ret(dplayx_lobby_create(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(4u64), true)) // DirectPlayLobbyCreateA (ord 4)
+        12u32 => hr_ret(dplayx_lobby_create(mut st, a.rcx, a.rdx, a.r8, a.u32_arg(4u64), false)) // DirectPlayLobbyCreateW (ord 5)
+        13u32 => hr_ret(dplayx_can_unload_now(st)) // DllCanUnloadNow
+        14u32 => hr_ret(dplayx_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        15u32 => hr_ret(S_OK) // DllRegisterServer
+        16u32 => hr_ret(S_OK) // DllUnregisterServer
+        // dpnhpast.dll (17..22)
+        17u32 => hr_ret(dpnhpast_create(mut st, a.rcx, a.rdx)) // DirectPlayNATHelpCreate (ord 1)
+        18u32 => hr_ret(dpnhpast_can_unload_now(st)) // DllCanUnloadNow
+        19u32 => hr_ret(dpnhpast_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        20u32 => hr_ret(S_OK) // DllRegisterServer
+        21u32 => hr_ret(S_OK) // DllUnregisterServer
+        // dpvoice.dll (22..27)
+        22u32 => hr_ret(dpvoice_create(mut st, a.rcx, a.rdx)) // DirectPlayVoiceCreate (ord 1)
+        23u32 => hr_ret(dpvoice_can_unload_now(st)) // DllCanUnloadNow
+        24u32 => hr_ret(dpvoice_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        25u32 => hr_ret(S_OK) // DllRegisterServer
+        26u32 => hr_ret(S_OK) // DllUnregisterServer
+        // inkobj.dll (53..57)
+        53u32 => hr_ret(inkobj_can_unload_now(st)) // DllCanUnloadNow
+        54u32 => hr_ret(inkobj_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        55u32 => hr_ret(S_OK) // DllRegisterServer
+        56u32 => hr_ret(S_OK) // DllUnregisterServer
+        _ => return .None
+    }
+    .Some(rv)
+}
+
+// gamingtcui.dll (27..53)
+priv fn dispatch_gamingtcui(
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let hr: i32 = match id {
+        27u32 => tcui_check_gaming_privilege_silently(a.arg(3u64)) // CheckGamingPrivilegeSilently
+        28u32 => tcui_check_gaming_privilege_silently(a.arg(4u64)) // CheckGamingPrivilegeSilentlyForUser
+        29u32 => tcui_complete_ui(a.arg(4u64), a.arg(5u64)) // CheckGamingPrivilegeWithUI
+        30u32 => tcui_complete_ui(a.arg(5u64), a.arg(6u64)) // CheckGamingPrivilegeWithUIForUser
+        31u32 => tcui_process_pending_game_ui() // ProcessPendingGameUI
+        32u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowChangeFriendRelationshipUI
+        33u32 => tcui_complete_ui(a.arg(2u64), a.arg(3u64)) // ShowChangeFriendRelationshipUIForUser
+        34u32 => tcui_complete_ui(a.arg(0u64), a.arg(1u64)) // ShowCustomizeUserProfileUI
+        35u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowCustomizeUserProfileUIForUser
+        36u32 => tcui_complete_ui(a.arg(0u64), a.arg(1u64)) // ShowFindFriendsUI
+        37u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowFindFriendsUIForUser
+        38u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowGameInfoUI
+        39u32 => tcui_complete_ui(a.arg(2u64), a.arg(3u64)) // ShowGameInfoUIForUser
+        40u32 => tcui_complete_ui(a.arg(4u64), a.arg(5u64)) // ShowGameInviteUI
+        41u32 => tcui_complete_ui(a.arg(5u64), a.arg(6u64)) // ShowGameInviteUIForUser
+        42u32 => tcui_complete_ui(a.arg(3u64), a.arg(4u64)) // ShowGameInviteUIWithContext
+        43u32 => tcui_complete_ui(a.arg(4u64), a.arg(5u64)) // ShowGameInviteUIWithContextForUser
+        44u32 => tcui_show_player_picker_ui(a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)) // ShowPlayerPickerUI
+        45u32 => tcui_show_player_picker_ui(a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64)) // ShowPlayerPickerUIForUser
+        46u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowProfileCardUI
+        47u32 => tcui_complete_ui(a.arg(2u64), a.arg(3u64)) // ShowProfileCardUIForUser
+        48u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowTitleAchievementsUI
+        49u32 => tcui_complete_ui(a.arg(2u64), a.arg(3u64)) // ShowTitleAchievementsUIForUser
+        50u32 => tcui_complete_ui(a.arg(0u64), a.arg(1u64)) // ShowUserSettingsUI
+        51u32 => tcui_complete_ui(a.arg(1u64), a.arg(2u64)) // ShowUserSettingsUIForUser
+        52u32 => tcui_try_cancel_pending_game_ui() // TryCancelPendingGameUI
+        _ => return .None
+    }
+    .Some(hr_ret(hr))
+}
+
+// ninput.dll (57..95): 32 named + 6 ordinal-only
+priv fn dispatch_ninput(
+    mut st: Gaming2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if id == 60u32 {
+        return .Some(ninput_default_input_handler(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9)) // DefaultInputHandler (ord 1)
+    }
+    if id == 94u32 {
+        ninput_configure_downlevel(mut st, a.rcx) // #2506 ConfigureDownlevelInput (void)
+        return .Some(0u64)
+    }
+    let hr: i32 = match id {
+        57u32 => ni_add_pointer(mut st, a.rcx, a.u32_arg(1u64)) // AddPointerInteractionContext
+        58u32 => ni_buffer_packets(mut st, a.rcx, a.u32_arg(1u64), a.r8) // BufferPointerPacketsInteractionContext
+        59u32 => ni_create(mut st, a.rcx) // CreateInteractionContext
+        61u32 => ni_destroy(mut st, a.rcx) // DestroyInteractionContext
+        62u32 => ni_get_cross_slide(st, a.rcx, a.u32_arg(1u64), a.r8) // GetCrossSlideParameterInteractionContext
+        63u32 => ni_get_recog_param(st, a.rcx, NI_GROUP_HOLD, a.u32_arg(1u64), a.r8) // GetHoldParameterInteractionContext
+        64u32 => ni_get_inertia_param(st, a.rcx, a.u32_arg(1u64), a.r8) // GetInertiaParameterInteractionContext
+        65u32 => ni_get_config(st, a.rcx, a.u32_arg(1u64), a.r8) // GetInteractionConfigurationInteractionContext
+        66u32 => ni_get_mouse_wheel_param(st, a.rcx, a.u32_arg(1u64), a.r8) // GetMouseWheelParameterInteractionContext
+        67u32 => ni_get_property(st, a.rcx, a.u32_arg(1u64), a.r8) // GetPropertyInteractionContext
+        68u32 => ni_get_state(st, a.rcx, a.rdx, a.r8) // GetStateInteractionContext
+        69u32 => ni_get_recog_param(st, a.rcx, NI_GROUP_TAP, a.u32_arg(1u64), a.r8) // GetTapParameterInteractionContext
+        70u32 => ni_get_recog_param(st, a.rcx, NI_GROUP_TRANSLATION, a.u32_arg(1u64), a.r8) // GetTranslationParameterInteractionContext
+        71u32 => ni_stop_with_time(mut st, a.rcx, a.rdx) // NINPUT_2502 (ord 2502)
+        72u32 => ni_process_buffered(mut st, a.rcx) // ProcessBufferedPacketsInteractionContext
+        73u32 => ni_process_inertia(mut st, a.rcx) // ProcessInertiaInteractionContext
+        74u32 => ni_process_frames(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9) // ProcessPointerFramesInteractionContext
+        75u32 => ni_register_callback(mut st, a.rcx, a.rdx, a.r8, false) // RegisterOutputCallbackInteractionContext
+        76u32 => ni_register_callback(mut st, a.rcx, a.rdx, a.r8, true) // RegisterOutputCallbackInteractionContext2
+        77u32 => ni_remove_pointer(mut st, a.rcx, a.u32_arg(1u64)) // RemovePointerInteractionContext
+        78u32 => ni_reset(mut st, a.rcx) // ResetInteractionContext
+        79u32 => ni_set_cross_slide(mut st, a.rcx, a.u32_arg(1u64), a.r8) // SetCrossSlideParametersInteractionContext
+        80u32 => ni_set_recog_param(mut st, a.rcx, NI_GROUP_HOLD, a.u32_arg(1u64), a.f32_arg(2u64)) // SetHoldParameterInteractionContext (XMM2)
+        81u32 => ni_set_inertia_param(mut st, a.rcx, a.u32_arg(1u64), a.f32_arg(2u64)) // SetInertiaParameterInteractionContext (XMM2)
+        82u32 => ni_set_config(mut st, a.rcx, a.u32_arg(1u64), a.r8) // SetInteractionConfigurationInteractionContext
+        83u32 => ni_set_mouse_wheel_param(mut st, a.rcx, a.u32_arg(1u64), a.f32_arg(2u64)) // SetMouseWheelParameterInteractionContext (XMM2)
+        84u32 => ni_set_pivot(mut st, a.rcx, a.f32_arg(1u64), a.f32_arg(2u64), a.f32_arg(3u64)) // SetPivotInteractionContext (XMM1..3)
+        85u32 => ni_set_property(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64)) // SetPropertyInteractionContext
+        86u32 => ni_set_recog_param(mut st, a.rcx, NI_GROUP_TAP, a.u32_arg(1u64), a.f32_arg(2u64)) // SetTapParameterInteractionContext (XMM2)
+        87u32 => ni_set_recog_param(mut st, a.rcx, NI_GROUP_TRANSLATION, a.u32_arg(1u64), a.f32_arg(2u64)) // SetTranslationParameterInteractionContext (XMM2)
+        88u32 => ni_stop(mut st, a.rcx) // StopInteractionContext
+        89u32 => ni_get_inertia_end(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)) // #2500 GetInertiaEndInteractionContext
+        90u32 => ni_process_inertia_with_time(mut st, a.rcx, a.rdx) // #2501 ProcessInertiaWithTimeInteractionContext
+        91u32 => ni_transform_output(a.rcx, a.rdx, a.r8, a.r9) // #2503 TransformOutputInteractionContext
+        92u32 => ni_set_inertia_initial_time(mut st, a.rcx, a.rdx) // #2504 SetInertiaInitialTimeInteractionContext
+        93u32 => ni_output_prediction(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)) // #2505 OutputPredictionInteractionContext
+        _ => return .None
+    }
+    .Some(hr_ret(hr))
+}
+
+// wintab32.dll (95..139)
+priv fn dispatch_wintab32(
+    mut st: Gaming2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let rv: u64 = match id {
+        95u32 => i32_ret(wt_close(mut st, a.rcx)) // WTClose (22)
+        96u32 => i32_ret(wt_not_impl()) // WTConfig (60)
+        97u32 => i32_ret(wt_data_range(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.i32_arg(3u64), a.arg(4u64), a.arg(5u64), true)) // WTDataGet (81)
+        98u32 => i32_ret(wt_data_range(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.i32_arg(3u64), a.arg(4u64), a.arg(5u64), false)) // WTDataPeek (82)
+        99u32 => i32_ret(wt_enable(mut st, a.rcx, a.i32_arg(1u64))) // WTEnable (40)
+        100u32 => i32_ret(wt_not_impl()) // WTExtGet (63)
+        101u32 => i32_ret(wt_not_impl()) // WTExtSet (64)
+        102u32 => i32_ret(wt_get(st, a.rcx, a.rdx, false)) // WTGetA (61)
+        103u32 => i32_ret(wt_get(st, a.rcx, a.rdx, true)) // WTGetW (1061)
+        104u32 => wt_info(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8, false).to_u64() // WTInfoA (20)
+        105u32 => wt_info(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8, true).to_u64() // WTInfoW (1020)
+        106u32 => i32_ret(wt_mgr_close(mut st, a.rcx)) // WTMgrClose (101)
+        107u32 => i32_ret(wt_not_impl()) // WTMgrConfigReplaceExA (202)
+        108u32 => i32_ret(wt_not_impl()) // WTMgrConfigReplaceExW (1202)
+        109u32 => i32_ret(wt_mgr_context_enum(st, a.rcx, a.rdx, a.r8)) // WTMgrContextEnum (120)
+        110u32 => wt_mgr_context_owner(st, a.rcx, a.rdx) // WTMgrContextOwner (121)
+        111u32 => i32_ret(wt_mgr_csr_button_map(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9)) // WTMgrCsrButtonMap (182)
+        112u32 => i32_ret(wt_mgr_csr_enable(mut st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64))) // WTMgrCsrEnable (181)
+        113u32 => i32_ret(wt_not_impl()) // WTMgrCsrExt (185)
+        114u32 => i32_ret(wt_mgr_csr_pressure_marks(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64))) // WTMgrCsrPressureBtnMarks (183)
+        115u32 => i32_ret(wt_mgr_csr_pressure_marks_ex(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.r9)) // WTMgrCsrPressureBtnMarksEx (201)
+        116u32 => i32_ret(wt_not_impl()) // WTMgrCsrPressureResponse (184)
+        117u32 => wt_mgr_def_context_ex(mut st, a.rcx, 0u32, a.i32_arg(1u64)) // WTMgrDefContext (122)
+        118u32 => wt_mgr_def_context_ex(mut st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)) // WTMgrDefContextEx (206)
+        119u32 => i32_ret(wt_not_impl()) // WTMgrDeviceConfig (140)
+        120u32 => i32_ret(wt_not_impl()) // WTMgrExt (180)
+        121u32 => wt_mgr_open(mut st, a.rcx, a.u32_arg(1u64)) // WTMgrOpen (100)
+        122u32 => i32_ret(wt_not_impl()) // WTMgrPacketHookExA (203)
+        123u32 => i32_ret(wt_not_impl()) // WTMgrPacketHookExW (1203)
+        124u32 => i32_ret(wt_not_impl()) // WTMgrPacketHookNext (205)
+        125u32 => i32_ret(wt_not_impl()) // WTMgrPacketUnhook (204)
+        126u32 => wt_open(mut st, a.rcx, a.rdx, a.i32_arg(2u64), false) // WTOpenA (21)
+        127u32 => wt_open(mut st, a.rcx, a.rdx, a.i32_arg(2u64), true) // WTOpenW (1021)
+        128u32 => i32_ret(wt_overlap(mut st, a.rcx, a.i32_arg(1u64))) // WTOverlap (41)
+        129u32 => i32_ret(wt_packet(mut st, a.rcx, a.u32_arg(1u64), a.r8)) // WTPacket (24)
+        130u32 => i32_ret(wt_packets_get(mut st, a.rcx, a.i32_arg(1u64), a.r8)) // WTPacketsGet (23)
+        131u32 => i32_ret(wt_packets_peek(st, a.rcx, a.i32_arg(1u64), a.r8)) // WTPacketsPeek (80)
+        132u32 => i32_ret(wt_queue_packets_ex(st, a.rcx, a.rdx, a.r8)) // WTQueuePacketsEx (200)
+        133u32 => i32_ret(wt_queue_size_get(st, a.rcx)) // WTQueueSizeGet (84)
+        134u32 => i32_ret(wt_queue_size_set(mut st, a.rcx, a.i32_arg(1u64))) // WTQueueSizeSet (85)
+        135u32 => wt_restore(mut st, a.rcx, a.rdx, a.i32_arg(2u64)) // WTRestore (66)
+        136u32 => i32_ret(wt_save(st, a.rcx, a.rdx)) // WTSave (65)
+        137u32 => i32_ret(wt_set(mut st, a.rcx, a.rdx, false)) // WTSetA (62)
+        138u32 => i32_ret(wt_set(mut st, a.rcx, a.rdx, true)) // WTSetW (1062)
+        _ => return .None
+    }
+    .Some(rv)
+}
+
+/// Dispatch primary `FnPtr` export slot ID `0..EXPORT_COUNT` with active `Gaming2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Gaming2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if st.destroyed { return .None }
+    if id < 27u32 { return dispatch_com_dlls(mut st, id, a) }
+    if id < 53u32 { return dispatch_gamingtcui(id, a) }
+    if id < 57u32 { return dispatch_com_dlls(mut st, id, a) }
+    if id < 95u32 { return dispatch_ninput(mut st, id, a) }
+    if id < 139u32 { return dispatch_wintab32(mut st, id, a) }
+    .None
+}
+
+/// Dispatch primary `FnPtr` export slot ID `0..EXPORT_COUNT` with `Gaming2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Gaming2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Gaming2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+priv fn dispatch_vtable_slot(
+    mut st: Gaming2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let s = slot.to_u64()
+    if s < VT_DI7_W_BASE { return .Some(dispatch_dinput_cf_slot(mut st, s - VT_DINPUT_CF_BASE, a)) }
+    if s < VT_DI7_A_BASE { return .Some(dispatch_di7_slot(mut st, true, s - VT_DI7_W_BASE, a)) }
+    if s < VT_DIDEV_W_BASE { return .Some(dispatch_di7_slot(mut st, false, s - VT_DI7_A_BASE, a)) }
+    if s < VT_DIDEV_A_BASE { return .Some(dispatch_didev_slot(mut st, true, s - VT_DIDEV_W_BASE, a)) }
+    if s < VT_DPLAY_CF_BASE { return .Some(dispatch_didev_slot(mut st, false, s - VT_DIDEV_A_BASE, a)) }
+    if s < VT_DP4_W_BASE { return .Some(dispatch_dplay_cf_slot(mut st, s - VT_DPLAY_CF_BASE, a)) }
+    if s < VT_DP4_A_BASE { return .Some(dispatch_dp4_slot(mut st, false, s - VT_DP4_W_BASE, a)) }
+    if s < VT_DP1_BASE { return .Some(dispatch_dp4_slot(mut st, true, s - VT_DP4_A_BASE, a)) }
+    if s < VT_DPL3_W_BASE { return .Some(dispatch_dp1_slot(mut st, s - VT_DP1_BASE, a)) }
+    if s < VT_DPL3_A_BASE { return .Some(dispatch_dpl3_slot(mut st, false, s - VT_DPL3_W_BASE, a)) }
+    if s < VT_DPNH_CF_BASE { return .Some(dispatch_dpl3_slot(mut st, true, s - VT_DPL3_A_BASE, a)) }
+    if s < VT_DPNH_BASE { return .Some(dispatch_dpnh_cf_slot(mut st, s - VT_DPNH_CF_BASE, a)) }
+    if s < VT_DPV_CF_BASE { return .Some(dispatch_dpnh_slot(mut st, s - VT_DPNH_BASE, a)) }
+    if s < VT_DPV_CLIENT_BASE { return .Some(dispatch_dpv_cf_slot(mut st, s - VT_DPV_CF_BASE, a)) }
+    if s < VT_DPV_SERVER_BASE { return .Some(dispatch_dpv_client_slot(mut st, s - VT_DPV_CLIENT_BASE, a)) }
+    if s < VT_DPV_TEST_BASE { return .Some(dispatch_dpv_server_slot(mut st, s - VT_DPV_SERVER_BASE, a)) }
+    if s < VT_INK_CF_BASE { return .Some(dispatch_dpv_test_slot(mut st, s - VT_DPV_TEST_BASE, a)) }
+    if s < VT_INK_ENUM_BASE { return .Some(dispatch_ink_cf_slot(mut st, s - VT_INK_CF_BASE, a)) }
+    if s < VT_INK_RECO_BASE { return .Some(dispatch_ink_enum_slot(mut st, s - VT_INK_ENUM_BASE, a)) }
+    if s < VT_INK_RECT_BASE { return .Some(dispatch_ink_reco_slot(mut st, s - VT_INK_RECO_BASE, a)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_ink_rect_slot(mut st, s - VT_INK_RECT_BASE, a)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Uniform VA dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_va_at_with_host(
+    mut state: Gaming2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot(mut state, vslot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot(mut state, vslot, a)
+        }
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut state: Gaming2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Gaming2Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut state: Gaming2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut state: Gaming2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Gaming2Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut state: Gaming2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+pub fn dispatch_token(
+    mut state: Gaming2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+pub fn dispatch_context_with_host(
+    mut state: Gaming2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_context(
+    mut state: Gaming2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_frame_with_host(
+    mut state: Gaming2State,
+    va: u64,
+    frame: port_guest_mem.CallFrame,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_call_frame(frame, rsp))
+}
+
+pub fn dispatch_frame(
+    mut state: Gaming2State,
+    va: u64,
+    frame: port_guest_mem.CallFrame,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, Win64Args.from_call_frame(frame, rsp))
+}
+
+pub fn dispatch_by_name(
+    mut state: Gaming2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    dispatch_va(mut state, va, a)
+}

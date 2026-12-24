@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from repository Rust sources derived from Wine 11.23 and Wine 12.0-rc2
+// (LGPL-2.1-or-later):
+// - crates/win32-rt/src/misc/dinput.rs (Wine dlls/dinput/: Copyright 1998 Marcus Meissner,
+//   1998-2000 Lionel Ulmer, 2000-2002 TransGaming Technologies Inc., 2004 Robert Reif,
+//   2005 Raphael Junqueira, 2006-2007 Vitaliy Margolen, 2011 Andrew Nguyen,
+//   2011 Lucas Fialho Zawacki, 2015 Christian Costa/Michael Müller/Sebastian Lackner,
+//   2021-2022 Rémi Bernon for CodeWeavers)
+// - crates/win32-rt/src/misc/dplayx.rs (Wine dlls/dplayx/: Copyright 1998-2001 Peter Hunnisett,
+//   2007 Alessandro Pignotti)
+// - crates/win32-rt/src/misc/dpnhpast.rs (Wine dlls/dpnhpast/: Copyright 2003 Rok Mandeljc)
+// - crates/win32-rt/src/misc/dpvoice.rs (Wine dlls/dpvoice/: Copyright 2014 Alistair Leslie-Hughes)
+// - crates/win32-rt/src/misc/gamingtcui.rs (Wine dlls/gamingtcui/: Copyright 2021 Paul Gofman for CodeWeavers)
+// - crates/win32-rt/src/misc/inkobj.rs (Wine dlls/inkobj/: Copyright 2007 C John Klehm)
+// - crates/win32-rt/src/misc/ninput.rs (Wine 12.0-rc2 dlls/ninput/: Copyright 2018 Andrey Gusev,
+//   2018 Józef Kucia; recognition, inertia, retail, and pen175 modules are clean-room native)
+// - crates/win32-rt/src/misc/wintab32.rs (Wine dlls/wintab32/: Copyright 2002 Patrik Stridvall,
+//   2003 CodeWeavers (Aric Stewart), 2009 John Klehm)
+
+/// `win32_t3_gaming_2`: Wave W5 domain bundle 2/2 (slot `0x9D`,
+/// `0xFFFF_4000_9D00_0000`, stride `16`, 16 MiB band) covering 100% of
+/// remaining missing `db/win32_apis.tsv` `impl` (`133` `real` + `7` `partial` =
+/// `140` total) exports across 8 DirectPlay / Gaming / Pen & Input DLLs with
+/// zero overlap against `win32_dinput` (`dinput8.dll`) or any other package:
+/// - `dinput.dll` (7 `FnPtr`)
+/// - `dplayx.dll` (10 `FnPtr` + 1 writable `DataPtr` `gdwDPlaySPRefCount` [ord 6]; 7 fixed ordinals total)
+/// - `dpnhpast.dll` (5 `FnPtr`; 1 fixed ordinal)
+/// - `dpvoice.dll` (5 `FnPtr`; 1 fixed ordinal)
+/// - `gamingtcui.dll` (26 `FnPtr`)
+/// - `inkobj.dll` (4 `FnPtr`)
+/// - `ninput.dll` (38 `FnPtr`: 32 named incl. `DefaultInputHandler` [ord 1] & `NINPUT_2502` [ord 2502]
+///   + 6 ordinal-only `#2500,#2501,#2503,#2504,#2505,#2506` strictly via `.Ordinal(N)`)
+/// - `wintab32.dll` (44 `FnPtr`; 44 fixed ordinals)
+///
+/// Strict pure Blood leaf library (`caps: []`, `ffi: Ffi { symbols: [] }`):
+/// zero C/ObjC sources, zero native symbols, zero GPU framework dependencies,
+/// zero `std.crypto`/`pkg/tls` dependencies, zero new TLS or global slots, and
+/// zero top-byte handle-tag constants (dense `u32` IDs widened to `u64`, top
+/// byte `0x00`). All mutable state resides in caller-owned `Gaming2State` with
+/// idempotent `.destroy()` and `.destroy_with_host()`. External runtime hooks
+/// flow through `pub service Gaming2Host` (default `Gaming2Host.Unavailable`,
+/// strictly fail-closed).
+Package {
+    name: "win32_t3_gaming_2"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}

@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room host-service contract for `win32_t3_gaming_2` (Wave W5 slot `0x9D`).
+
+/// Fail-closed host service hook (`Gaming2Host`, default
+/// `Gaming2Host.Unavailable`) and plain data-transfer structs connecting
+/// `win32_t3_gaming_2` to `port-runner` without taking direct package
+/// dependencies on sibling Win32 packages (`win32-dinput`, `win32-input`,
+/// `win32-user-gdi-advapi`, `win32-window`, `win32-kernel32`, `win32-ntdll`).
+namespace win32_t3_gaming_2
+
+/// Snapshot of a `POINTER_PEN_INFO` sample needed by `DefaultInputHandler`.
+@derive(Copy, Default, Eq, Show)
+pub struct PenPointerSample {
+    pub flags: u32 = 0u32
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub pen_flags: u32 = 0u32
+}
+
+/// Snapshot of a `POINTER_TOUCH_INFO` sample needed by `DefaultInputHandler`.
+@derive(Copy, Default, Eq, Show)
+pub struct TouchPointerSample {
+    pub flags: u32 = 0u32
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+/// Decoded 56-byte Win32 `GESTUREINFO` payload.
+@derive(Copy, Default, Eq, Show)
+pub struct GestureInfoData {
+    pub flags: u32 = 0u32
+    pub id: u32 = 0u32
+    pub hwnd: u64 = 0u64
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub instance_id: u32 = 0u32
+    pub args: u64 = 0u64
+}
+
+/// Snapshot of Win32 `SCROLLINFO` range/page/position fields.
+@derive(Copy, Default, Eq, Show)
+pub struct ScrollInfoData {
+    pub min: i32 = 0
+    pub max: i32 = 0
+    pub page: u32 = 0u32
+    pub pos: i32 = 0
+}
+
+/// Optional host hooks connecting `win32_t3_gaming_2` to the runtime.
+///
+/// The default `Gaming2Host.Unavailable` layer fails closed: it performs no
+/// host I/O, never fabricates connected gamepads or live COM bridges, never
+/// claims callbacks succeeded when no guest bridge is wired, and returns `.None`
+/// / `false` / `E_NOTIMPL` for unavailable host operations.
+pub service Gaming2Host default Gaming2Host.Unavailable {
+    // Guest memory, callback invocation, thread ID, errors, and monotonic clock.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_callback(va: u64) -> bool
+    fn call_guest6(
+        va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+    ) -> Option<u64>
+    fn current_thread_id() -> u32
+    fn set_last_error(code: u32)
+    fn monotonic_time_ns() -> u64
+
+    // DirectInput 1-7 -> GameController / XInput / sibling `win32_dinput` hooks.
+    fn start_gamepad()
+    fn xinput_slot_connected(slot: u32) -> bool
+    fn direct_input8_create(wide: bool) -> Result<u64, i32>
+
+    // User32 / windowing / pointer / gesture / scrollbar hooks (`wintab32`, `ninput`).
+    fn get_system_metrics(index: i32) -> i32
+    fn get_double_click_time() -> u32
+    fn get_dpi_for_system() -> u32
+    fn window_exists(hwnd: u64) -> bool
+    fn window_thread_id(hwnd: u64) -> u32
+    fn get_client_rect(hwnd: u64) -> Option<Rect>
+    fn get_virtual_screen() -> Rect
+    fn get_class_name(hwnd: u64) -> Option<str>
+    fn get_parent(hwnd: u64) -> u64
+    fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: u64, wide: bool) -> bool
+    fn send_message_timeout(
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        flags: u32,
+        timeout_ms: u32,
+    ) -> bool
+    fn get_pointer_type(pointer_id: u32) -> Option<u32>
+    fn get_pointer_pen_info(pointer_id: u32) -> Option<PenPointerSample>
+    fn get_pointer_touch_info(pointer_id: u32) -> Option<TouchPointerSample>
+    fn is_touch_window(hwnd: u64) -> bool
+    fn get_gesture_config_block(hwnd: u64, gesture_id: u32) -> Option<u32>
+    fn get_gesture_info(hgesture: u64) -> Option<GestureInfoData>
+    fn close_gesture_info_handle(hgesture: u64) -> bool
+    fn inject_gesture_packet(hwnd: u64, tid: u32, raw_56: [u8; 56]) -> bool
+    fn promote_pointer(pointer_id: u32, flags: u32) -> bool
+    fn post_promoted_pointer_mouse(
+        hwnd: u64,
+        flags: u32,
+        pointer_type: u32,
+        x: i32,
+        y: i32,
+        pointer_id: u32,
+    ) -> bool
+    fn set_cached_cursor_pos(x: i32, y: i32)
+    fn send_input_raw(input_40: [u8; 40]) -> u32
+    fn map_virtual_key_w(vk: u32, map_type: u32) -> u32
+    fn set_vk_key_down_state(vk: u16, down: bool)
+    fn get_scroll_bar_state(hwnd: u64, obj_id: i32) -> Option<u32>
+    fn get_scroll_info(hwnd: u64, bar: i32) -> Option<ScrollInfoData>
+    fn get_scroll_pos(hwnd: u64, bar: i32) -> i32
+    fn set_scroll_pos(hwnd: u64, bar: i32, pos: i32, redraw: bool) -> i32
+    fn get_pen_interaction_model_spi() -> Option<u32>
+}
+
+/// Default strictly fail-closed `Gaming2Host` layer.
+pub layer Gaming2Host.Unavailable: Gaming2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn call_guest6(
+        _va: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn set_last_error(_code: u32) {}
+    fn monotonic_time_ns() -> u64 { 0u64 }
+
+    fn start_gamepad() {}
+    fn xinput_slot_connected(_slot: u32) -> bool { false }
+    fn direct_input8_create(_wide: bool) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+
+    fn get_system_metrics(_index: i32) -> i32 { 0 }
+    fn get_double_click_time() -> u32 { 500u32 }
+    fn get_dpi_for_system() -> u32 { 96u32 }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_thread_id(_hwnd: u64) -> u32 { 0u32 }
+    fn get_client_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn get_virtual_screen() -> Rect { Rect.zero() }
+    fn get_class_name(_hwnd: u64) -> Option<str> { .None }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn post_message(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64, _wide: bool) -> bool { false }
+    fn send_message_timeout(
+        _hwnd: u64,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+        _flags: u32,
+        _timeout_ms: u32,
+    ) -> bool {
+        false
+    }
+    fn get_pointer_type(_pointer_id: u32) -> Option<u32> { .None }
+    fn get_pointer_pen_info(_pointer_id: u32) -> Option<PenPointerSample> { .None }
+    fn get_pointer_touch_info(_pointer_id: u32) -> Option<TouchPointerSample> { .None }
+    fn is_touch_window(_hwnd: u64) -> bool { false }
+    fn get_gesture_config_block(_hwnd: u64, _gesture_id: u32) -> Option<u32> { .None }
+    fn get_gesture_info(_hgesture: u64) -> Option<GestureInfoData> { .None }
+    fn close_gesture_info_handle(_hgesture: u64) -> bool { false }
+    fn inject_gesture_packet(_hwnd: u64, _tid: u32, _raw_56: [u8; 56]) -> bool { false }
+    fn promote_pointer(_pointer_id: u32, _flags: u32) -> bool { false }
+    fn post_promoted_pointer_mouse(
+        _hwnd: u64,
+        _flags: u32,
+        _pointer_type: u32,
+        _x: i32,
+        _y: i32,
+        _pointer_id: u32,
+    ) -> bool {
+        false
+    }
+    fn set_cached_cursor_pos(_x: i32, _y: i32) {}
+    fn send_input_raw(_input_40: [u8; 40]) -> u32 { 0u32 }
+    fn map_virtual_key_w(_vk: u32, _map_type: u32) -> u32 { 0u32 }
+    fn set_vk_key_down_state(_vk: u16, _down: bool) {}
+    fn get_scroll_bar_state(_hwnd: u64, _obj_id: i32) -> Option<u32> { .None }
+    fn get_scroll_info(_hwnd: u64, _bar: i32) -> Option<ScrollInfoData> { .None }
+    fn get_scroll_pos(_hwnd: u64, _bar: i32) -> i32 { 0 }
+    fn set_scroll_pos(_hwnd: u64, _bar: i32, _pos: i32, _redraw: bool) -> i32 { 0 }
+    fn get_pen_interaction_model_spi() -> Option<u32> { .None }
+}

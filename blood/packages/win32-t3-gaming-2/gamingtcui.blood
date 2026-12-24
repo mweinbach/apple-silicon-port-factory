@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/gamingtcui.rs and Wine 11.23
+// dlls/gamingtcui/ (LGPL-2.1-or-later).
+// Copyright 2021 Paul Gofman for CodeWeavers.
+
+/// `gamingtcui.dll`: Windows Xbox Title Callable UI (TCUI) exports (26 exports,
+/// zero fixed ordinals, zero XMM arguments or returns).
+namespace win32_t3_gaming_2
+
+priv fn invoke_game_ui_completion(routine: u64, hr: i32, context: u64) needs { Gaming2Host } {
+    if routine != 0u64 {
+        let _ = Gaming2Host.call_guest6(routine, hr_ret(hr), context, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn invoke_player_picker_completion(
+    routine: u64,
+    hr: i32,
+    context: u64,
+    selected_xuids: u64,
+    selected_count: u64,
+) needs { Gaming2Host } {
+    if routine != 0u64 {
+        let _ = Gaming2Host.call_guest6(
+            routine
+            hr_ret(hr)
+            context
+            selected_xuids
+            selected_count
+            0u64
+            0u64
+        )
+    }
+}
+
+pub fn tcui_process_pending_game_ui() -> i32 {
+    S_OK
+}
+
+pub fn tcui_try_cancel_pending_game_ui() -> i32 {
+    S_OK
+}
+
+pub fn tcui_check_gaming_privilege_silently(has_privilege_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if has_privilege_ptr == 0u64 { return E_POINTER }
+    let _ = guest_wr_i32(has_privilege_ptr, TRUE_I32)
+    S_OK
+}
+
+pub fn tcui_complete_ui(routine: u64, context: u64) -> i32 needs { Gaming2Host } {
+    invoke_game_ui_completion(routine, S_OK, context)
+    S_OK
+}
+
+pub fn tcui_show_player_picker_ui(
+    preselected_xuids: u64,
+    preselected_xuid_count: u64,
+    min_selection_count: u64,
+    max_selection_count: u64,
+    completion_routine: u64,
+    context: u64,
+) -> i32 needs { Gaming2Host } {
+    if max_selection_count < min_selection_count {
+        return E_INVALIDARG
+    }
+    invoke_player_picker_completion(
+        completion_routine
+        S_OK
+        context
+        preselected_xuids
+        preselected_xuid_count
+    )
+    S_OK
+}

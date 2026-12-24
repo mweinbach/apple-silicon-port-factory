@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room native repository Rust sources:
+// crates/win32-rt/src/misc/ninput/recognition.rs and
+// crates/win32-rt/src/misc/ninput/recognition/inertia.rs.
+
+/// Packet-driven gesture recognition and constant-deceleration inertia
+/// integration for `ninput.dll` (`HINTERACTIONCONTEXT`).
+namespace win32_t3_gaming_2
+
+pub const NI_MAX_TOUCH_COUNT: u32 = 256u32
+priv const NI_PT_MOUSE: u32 = 4u32
+priv const NI_HOLD_MOUSE: u32 = 2u32
+priv const NI_TAP_DOUBLE: u32 = 2u32
+priv const NI_TAP_RADIUS_DIP: f32 = 10.0f32
+priv const NI_MULTIPLE_FINGER: u32 = 4u32
+
+pub const NI_GROUP_TAP: u32 = 0u32
+pub const NI_GROUP_HOLD: u32 = 1u32
+pub const NI_GROUP_TRANSLATION: u32 = 2u32
+
+@derive(Copy, Default, Show)
+pub struct NiPos {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Show)
+pub struct NiTransform {
+    pub translation_x: f32 = 0.0f32
+    pub translation_y: f32 = 0.0f32
+    pub scale: f32 = 1.0f32
+    pub expansion: f32 = 0.0f32
+    pub rotation: f32 = 0.0f32
+}
+
+pub fn ni_identity() -> NiTransform {
+    NiTransform { translation_x: 0.0f32, translation_y: 0.0f32, scale: 1.0f32, expansion: 0.0f32, rotation: 0.0f32 }
+}
+
+@derive(Copy, Default, Show)
+pub struct NiVelocity {
+    pub velocity_x: f32 = 0.0f32
+    pub velocity_y: f32 = 0.0f32
+    pub velocity_expansion: f32 = 0.0f32
+    pub velocity_angular: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Show)
+pub struct NiOutput2 {
+    pub interaction_id: u32 = 0u32
+    pub interaction_flags: u32 = 0u32
+    pub input_type: u32 = 0u32
+    pub contact_count: u32 = 0u32
+    pub current_contact_count: u32 = 0u32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub delta: NiTransform = NiTransform { translation_x: 0.0f32, translation_y: 0.0f32, scale: 0.0f32, expansion: 0.0f32, rotation: 0.0f32 }
+    pub cumulative: NiTransform = NiTransform { translation_x: 0.0f32, translation_y: 0.0f32, scale: 0.0f32, expansion: 0.0f32, rotation: 0.0f32 }
+    pub velocity: NiVelocity = NiVelocity { velocity_x: 0.0f32, velocity_y: 0.0f32, velocity_expansion: 0.0f32, velocity_angular: 0.0f32 }
+    pub rails_state: u32 = 0u32
+}
+
+@derive(Copy, Default, Show)
+pub struct NiPointerInfo {
+    pub pointer_type: u32 = 0u32
+    pub pointer_id: u32 = 0u32
+    pub pointer_flags: u32 = 0u32
+    pub source_device: u64 = 0u64
+    pub px_x: i32 = 0
+    pub px_y: i32 = 0
+    pub hi_x: i32 = 0
+    pub hi_y: i32 = 0
+    pub dw_time: u32 = 0u32
+    pub performance_count: u64 = 0u64
+}
+
+@derive(Copy, Show)
+pub struct NiSettings {
+    pub tap: [f32; 2]
+    pub hold: [f32; 4]
+    pub translation: [f32; 2]
+}
+
+pub fn NiSettings.new(delay_ms: u32) -> NiSettings {
+    let mx = NI_MAX_TOUCH_COUNT.to_f32()
+    NiSettings {
+        tap: [1.0f32, mx]
+        hold: [1.0f32, mx, NI_TAP_RADIUS_DIP, delay_ms.to_f32()]
+        translation: [1.0f32, mx]
+    }
+}
+
+pub fn NiSettings.get(s: NiSettings, group: u32, key: u32) -> Option<f32> {
+    let k = key.to_u64()
+    match group {
+        NI_GROUP_TAP => if k < 2u64 { .Some(s.tap[k]) } else { .None }
+        NI_GROUP_HOLD => if k < 4u64 { .Some(s.hold[k]) } else { .None }
+        NI_GROUP_TRANSLATION => if k < 2u64 { .Some(s.translation[k]) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn ni_check_range_param(lo: f32, hi: f32, key: u32, value: f32) -> bool {
+    if key > 1u32 { return true }
+    if f32_fract(value) != 0.0f32 { return false }
+    if value < 1.0f32 || value > NI_MAX_TOUCH_COUNT.to_f32() { return false }
+    if key == 0u32 && value > hi { return false }
+    if key == 1u32 && value < lo { return false }
+    true
+}
+
+pub fn NiSettings.set(mut s: NiSettings, group: u32, key: u32, value: f32) -> i32 {
+    if !std.f32.is_finite(value) || value < 0.0f32 { return E_INVALIDARG }
+    let k = key.to_u64()
+    match group {
+        NI_GROUP_TAP => {
+            if k >= 2u64 || !ni_check_range_param(s.tap[0], s.tap[1], key, value) { return E_INVALIDARG }
+            s.tap[k] = value
+            S_OK
+        }
+        NI_GROUP_HOLD => {
+            if k >= 4u64 || !ni_check_range_param(s.hold[0], s.hold[1], key, value) { return E_INVALIDARG }
+            s.hold[k] = value
+            S_OK
+        }
+        NI_GROUP_TRANSLATION => {
+            if k >= 2u64 || !ni_check_range_param(s.translation[0], s.translation[1], key, value) { return E_INVALIDARG }
+            s.translation[k] = value
+            S_OK
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn ni_in_range(lo: f32, hi: f32, count: u32) -> bool {
+    let c = count.to_f32()
+    c >= lo && c <= hi
+}
+
+@derive(Copy, Default, Show)
+priv struct NiMotion {
+    speed: f64 = 0.0f64
+    deceleration: f64 = 0.0f64
+}
+
+priv fn NiMotion.new(speed_f32: f32, enabled: bool, params: Map<u32, f32>, key: u32, units: f64) -> NiMotion {
+    if !enabled || !std.f32.is_finite(speed_f32) || speed_f32 == 0.0f32 {
+        return NiMotion.default()
+    }
+    let speed = speed_f32.to_f64()
+    let decel = if params.get_cloned(key + 1u32) is .Some(dist) {
+        let denom = 2.0f64 * dist.to_f64() * units
+        if denom == 0.0f64 { 0.0f64 } else { (speed * speed) / denom }
+    } else {
+        (params.get_cloned(key) ?? 0.0f32).to_f64() * units
+    }
+    if !std.f64.is_finite(decel) || decel <= 0.0f64 {
+        return NiMotion.default()
+    }
+    NiMotion { speed, deceleration: decel }
+}
+
+priv fn NiMotion.step(mut m: NiMotion, dt: f64) -> f32 {
+    if m.speed == 0.0f64 { return 0.0f32 }
+    let stop = std.f64.abs(m.speed) / m.deceleration
+    let t = if dt < stop { dt } else { stop }
+    let prev = m.speed
+    if dt >= stop {
+        m.speed = 0.0f64
+    } else {
+        let sgn = if prev < 0.0f64 { -1.0f64 } else { 1.0f64 }
+        m.speed = prev - sgn * m.deceleration * t
+    }
+    ((prev + m.speed) * t * 0.5f64).to_f32()
+}
+
+@derive(Copy, Show)
+pub struct NiInertia {
+    pub prev_ns: u64
+    pub has_guest_ms: bool
+    pub guest_ms: u32
+    pub initial_time_set: bool
+    pub dir: NiPos
+    priv translation: NiMotion
+    priv rotation: NiMotion
+    priv expansion: NiMotion
+    pub radius: f32
+}
+
+priv fn NiInertia.active(ins: NiInertia) -> bool {
+    ins.translation.speed != 0.0f64 || ins.rotation.speed != 0.0f64 || ins.expansion.speed != 0.0f64
+}
+
+priv fn NiInertia.new(
+    v: NiVelocity,
+    radius: f32,
+    flags: u32,
+    params: Map<u32, f32>,
+    units_per_himetric: f64,
+    now_ns: u64,
+) -> Option<NiInertia> {
+    let speed = std.f32.hypot(v.velocity_x, v.velocity_y)
+    let dir = if speed > 0.0f32 {
+        NiPos { x: v.velocity_x / speed, y: v.velocity_y / speed }
+    } else {
+        NiPos.default()
+    }
+    let m = NiInertia {
+        prev_ns: now_ns
+        has_guest_ms: false
+        guest_ms: 0u32
+        initial_time_set: false
+        dir
+        translation: NiMotion.new(
+            speed
+            (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA) != 0u32
+            params
+            INERTIA_PARAMETER_TRANSLATION_DECELERATION
+            units_per_himetric
+        )
+        rotation: NiMotion.new(
+            v.velocity_angular
+            (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION_INERTIA) != 0u32
+            params
+            INERTIA_PARAMETER_ROTATION_DECELERATION
+            1.0f64
+        )
+        expansion: NiMotion.new(
+            v.velocity_expansion
+            radius > 0.0f32 && (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING_INERTIA) != 0u32
+            params
+            INERTIA_PARAMETER_EXPANSION_DECELERATION
+            units_per_himetric
+        )
+        radius
+    }
+    if m.active() { .Some(m) } else { .None }
+}
+
+priv fn NiInertia.step(mut ins: NiInertia, dt_ms: f64) -> (NiTransform, NiVelocity) {
+    let dist = ins.translation.step(dt_ms)
+    let raw_exp = ins.expansion.step(dt_ms)
+    let neg_r = 0.0f32 - ins.radius
+    let exp = if raw_exp > neg_r { raw_exp } else { neg_r }
+    let delta = NiTransform {
+        translation_x: dist * ins.dir.x
+        translation_y: dist * ins.dir.y
+        scale: 1.0f32
+        expansion: exp
+        rotation: ins.rotation.step(dt_ms)
+    }
+    if ins.radius > 0.0f32 {
+        delta.scale = (ins.radius + exp) / ins.radius
+        ins.radius = ins.radius + exp
+        if ins.radius == 0.0f32 {
+            ins.expansion = NiMotion.default()
+        }
+    }
+    let vel = NiVelocity {
+        velocity_x: ins.translation.speed.to_f32() * ins.dir.x
+        velocity_y: ins.translation.speed.to_f32() * ins.dir.y
+        velocity_angular: ins.rotation.speed.to_f32()
+        velocity_expansion: ins.expansion.speed.to_f32()
+    }
+    (delta, vel)
+}
+
+@derive(Copy, Show)
+pub struct NiContact {
+    pub origin: NiPos
+    pub previous: NiPos
+    pub current: NiPos
+    pub lifted: bool
+}
+
+@derive(Copy, Show)
+pub struct NiPendingTap {
+    pub completed_ns: u64
+    pub timestamp: u32
+    pub input_type: u32
+    pub source_device: u64
+    pub position: NiPos
+    pub contacts: u32
+}
+
+pub fn NiPendingTap.matches(
+    t: NiPendingTap,
+    when: u32,
+    input_type: u32,
+    device: u64,
+    pos: NiPos,
+    radius: f32,
+    interval: u32,
+) -> bool {
+    t.input_type == input_type
+        && t.source_device == device
+        && wrap_sub_u32(when, t.timestamp) <= interval
+        && std.f32.hypot(pos.x - t.position.x, pos.y - t.position.y) <= radius
+}
+
+pub struct NiGesture {
+    pub contacts: Map<u32, NiContact>
+    pub peak: u32
+    pub started: u32
+    pub input_type: u32
+    pub source_device: u64
+    pub pending_tap: Option<NiPendingTap>
+    pub outside_tap_radius: bool
+    pub position: NiPos
+    pub cumulative: NiTransform
+    pub velocity: NiVelocity
+    pub has_last_time: bool
+    pub last_time: u32
+    pub radius: f32
+    pub inertia: Option<NiInertia>
+    pub moved: bool
+    pub manipulating: bool
+    pub holding: bool
+    pub held: bool
+}
+
+pub fn NiGesture.empty() -> NiGesture {
+    NiGesture {
+        contacts: Map.new()
+        peak: 0u32
+        started: 0u32
+        input_type: 0u32
+        source_device: 0u64
+        pending_tap: .None
+        outside_tap_radius: false
+        position: NiPos.default()
+        cumulative: NiTransform { translation_x: 0.0f32, translation_y: 0.0f32, scale: 0.0f32, expansion: 0.0f32, rotation: 0.0f32 }
+        velocity: NiVelocity.default()
+        has_last_time: false
+        last_time: 0u32
+        radius: 0.0f32
+        inertia: .None
+        moved: false
+        manipulating: false
+        holding: false
+        held: false
+    }
+}
+
+pub fn NiGesture.active(g: NiGesture) -> bool {
+    g.contacts.len() > 0u64 || g.inertia.is_some()
+}
+
+pub fn NiGesture.remove_contact(mut g: NiGesture, id: u32) {
+    if g.contacts.remove(id).is_some() && !g.active() {
+        g = NiGesture.empty()
+    }
+}
+
+priv fn ni_make_output(g: NiGesture, id: u32, flags: u32, current: u32) -> NiOutput2 {
+    NiOutput2 {
+        interaction_id: id
+        interaction_flags: flags
+        input_type: g.input_type
+        contact_count: g.peak
+        current_contact_count: current
+        x: g.position.x
+        y: g.position.y
+        delta: NiTransform { translation_x: 0.0f32, translation_y: 0.0f32, scale: 0.0f32, expansion: 0.0f32, rotation: 0.0f32 }
+        cumulative: NiTransform { translation_x: 0.0f32, translation_y: 0.0f32, scale: 0.0f32, expansion: 0.0f32, rotation: 0.0f32 }
+        velocity: NiVelocity.default()
+        rails_state: 0u32
+    }
+}
+
+priv fn ni_make_manip(g: NiGesture, flags: u32, current: u32, delta: NiTransform) -> NiOutput2 {
+    let out = ni_make_output(g, INTERACTION_ID_MANIPULATION, flags, current)
+    out.delta = delta
+    out.cumulative = g.cumulative
+    out.velocity = g.velocity
+    out
+}
+
+priv fn ni_accumulate(mut g: NiGesture, delta: NiTransform) {
+    g.cumulative.translation_x = g.cumulative.translation_x + delta.translation_x
+    g.cumulative.translation_y = g.cumulative.translation_y + delta.translation_y
+    g.cumulative.rotation = g.cumulative.rotation + delta.rotation
+    g.cumulative.expansion = g.cumulative.expansion + delta.expansion
+    g.cumulative.scale = g.cumulative.scale * delta.scale
+}
+
+priv fn ni_update_velocity(mut g: NiGesture, now: u32, delta: NiTransform) {
+    let had = g.has_last_time
+    let prev = g.last_time
+    g.has_last_time = true
+    g.last_time = now
+    if !had { return }
+    let elapsed = wrap_sub_u32(now, prev)
+    if elapsed >= 1u32 && elapsed <= std.i32.MAX.cast_unsigned() {
+        let ms = elapsed.to_f32()
+        g.velocity = NiVelocity {
+            velocity_x: delta.translation_x / ms
+            velocity_y: delta.translation_y / ms
+            velocity_angular: delta.rotation / ms
+            velocity_expansion: delta.expansion / ms
+        }
+    }
+}
+
+pub fn ni_gesture_cancel(g: NiGesture, mut outputs: Vec<NiOutput2>) -> NiGesture {
+    let flags = INTERACTION_FLAG_END | INTERACTION_FLAG_CANCEL
+    if g.inertia.is_some() {
+        outputs.push(ni_make_manip(g, flags | INTERACTION_FLAG_INERTIA, 0u32, ni_identity()))
+    } else if g.manipulating {
+        outputs.push(ni_make_manip(g, flags, 0u32, ni_identity()))
+    }
+    if g.holding {
+        outputs.push(ni_make_output(g, INTERACTION_ID_HOLD, flags, 0u32))
+    }
+    NiGesture.empty()
+}
+
+priv fn ni_gesture_transform(mut g: NiGesture, flags: u32) -> NiTransform {
+    let cnt = g.contacts.len()
+    let n = cnt.to_f64()
+    let old_x = 0.0f64
+    let old_y = 0.0f64
+    let new_x = 0.0f64
+    let new_y = 0.0f64
+    for c in g.contacts.values_view() {
+        old_x = old_x + c.previous.x.to_f64()
+        old_y = old_y + c.previous.y.to_f64()
+        new_x = new_x + c.current.x.to_f64()
+        new_y = new_y + c.current.y.to_f64()
+    }
+    let x0 = old_x / n
+    let y0 = old_y / n
+    let x1 = new_x / n
+    let y1 = new_y / n
+    g.position = NiPos { x: x1.to_f32(), y: y1.to_f32() }
+    let delta = ni_identity()
+    if (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X) != 0u32 {
+        delta.translation_x = (x1 - x0).to_f32()
+    }
+    if (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y) != 0u32 {
+        delta.translation_y = (y1 - y0).to_f32()
+    }
+    if cnt > 1u64 {
+        let dot = 0.0f64
+        let cross = 0.0f64
+        let before = 0.0f64
+        let after = 0.0f64
+        for c in g.contacts.values_view() {
+            let ax = c.previous.x.to_f64() - x0
+            let ay = c.previous.y.to_f64() - y0
+            let bx = c.current.x.to_f64() - x1
+            let by = c.current.y.to_f64() - y1
+            dot = dot + ax * bx + ay * by
+            cross = cross + ax * by - ay * bx
+            before = before + std.f64.hypot(ax, ay)
+            after = after + std.f64.hypot(bx, by)
+        }
+        if (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION) != 0u32 {
+            delta.rotation = std.f64.atan2(cross, dot).to_f32()
+        }
+        if (flags & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING) != 0u32 && before > 0.0f64 {
+            g.radius = (after / n).to_f32()
+            delta.scale = (after / before).to_f32()
+            delta.expansion = ((after - before) / n).to_f32()
+        }
+    }
+    delta
+}
+
+priv fn ni_motion_dur(axis: NiMotion) -> f64 {
+    if axis.speed == 0.0f64 { 0.0f64 } else { std.f64.abs(axis.speed) / axis.deceleration }
+}
+
+pub fn NiGesture.inertia_end(g: NiGesture) -> Option<(NiTransform, u32, u32, u32)> {
+    let .Some(motion) = g.inertia else { return .None }
+    let tr = ni_motion_dur(motion.translation)
+    let rot = ni_motion_dur(motion.rotation)
+    let exp = ni_motion_dur(motion.expansion)
+    let speed = 0.0f64 - motion.expansion.speed
+    let radius = motion.radius.to_f64()
+    let disc = speed * speed - 2.0f64 * motion.expansion.deceleration * radius
+    if speed > 0.0f64 && disc > 0.0f64 {
+        exp = (2.0f64 * radius) / (speed + std.f64.sqrt(disc))
+    }
+    let (delta, _) = motion.step(std.f64.INFINITY)
+    .Some((
+        delta,
+        f64_to_u32_sat(f64_ceil(tr)),
+        f64_to_u32_sat(f64_ceil(rot)),
+        f64_to_u32_sat(f64_ceil(exp)),
+    ))
+}
+
+pub fn NiGesture.predict(g: NiGesture, ms: f64) -> NiTransform {
+    let .Some(motion) = g.inertia else { return ni_identity() }
+    motion.step(ms).0
+}
+
+pub fn NiGesture.set_initial_ms(mut g: NiGesture, ms: u32) -> bool {
+    let .Some(motion) = g.inertia else { return false }
+    if motion.initial_time_set { return false }
+    motion.initial_time_set = true
+    motion.has_guest_ms = true
+    motion.guest_ms = ms
+    g.inertia = .Some(motion)
+    true
+}
+
+priv fn ni_gesture_advance(mut g: NiGesture, dt: f64) -> Option<NiOutput2> {
+    let .Some(motion) = g.inertia else { return .None }
+    let (delta, vel) = motion.step(dt)
+    let done = !motion.active()
+    g.velocity = vel
+    g.position.x = g.position.x + delta.translation_x
+    g.position.y = g.position.y + delta.translation_y
+    ni_accumulate(mut g, delta)
+    let flags = INTERACTION_FLAG_INERTIA
+    if done {
+        g.inertia = .None
+        flags = flags | INTERACTION_FLAG_END
+    } else {
+        g.inertia = .Some(motion)
+    }
+    .Some(ni_make_manip(g, flags, 0u32, delta))
+}
+
+pub fn NiGesture.tick_guest(mut g: NiGesture, ms: u32, now_ns: u64) -> Result<Option<NiOutput2>, ()> {
+    let .Some(motion) = g.inertia else { return .Ok(.None) }
+    let base = if motion.has_guest_ms {
+        motion.guest_ms
+    } else {
+        motion.has_guest_ms = true
+        motion.guest_ms = ms
+        ms
+    }
+    let elapsed = wrap_sub_u32(ms, base)
+    if elapsed > 0x8000_0000u32 || (elapsed == 0x8000_0000u32 && ms >= 0x8000_0000u32) {
+        g.inertia = .Some(motion)
+        return .Err(())
+    }
+    motion.guest_ms = ms
+    if elapsed == 0u32 {
+        g.inertia = .Some(motion)
+        return .Ok(.None)
+    }
+    motion.prev_ns = now_ns
+    g.inertia = .Some(motion)
+    .Ok(ni_gesture_advance(mut g, elapsed.to_f64()))
+}
+
+pub fn NiGesture.tick(mut g: NiGesture, now_ns: u64) -> Option<NiOutput2> {
+    let .Some(motion) = g.inertia else { return .None }
+    let diff = sat_sub_u64(now_ns, motion.prev_ns)
+    if diff == 0u64 { return .None }
+    motion.prev_ns = now_ns
+    motion.has_guest_ms = false
+    g.inertia = .Some(motion)
+    ni_gesture_advance(mut g, diff.to_f64() / 1_000_000.0f64)
+}
+
+pub fn ni_units_per_dip(measurement_units: u32, dpi: u32) -> f32 {
+    if measurement_units == INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN {
+        dpi.to_f32() / 96.0f32
+    } else {
+        2540.0f32 / 96.0f32
+    }
+}
+
+pub fn ni_pointer_coords(measurement_units: u32, info: NiPointerInfo) -> NiPos {
+    if measurement_units == INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN {
+        NiPos { x: info.px_x.to_f32(), y: info.px_y.to_f32() }
+    } else {
+        NiPos { x: info.hi_x.to_f32(), y: info.hi_y.to_f32() }
+    }
+}
+
+pub fn ni_process_frame(
+    mut ctx: InteractionContext,
+    frame: [NiPointerInfo],
+    mut outputs: Vec<NiOutput2>,
+    dpi: u32,
+    dbl_click_ms: u32,
+    now_ns: u64,
+) {
+    let has_ts = false
+    let timestamp = 0u32
+    let upd = ni_units_per_dip(ctx.measurement_units, dpi)
+    let uph = if ctx.measurement_units == INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN {
+        upd.to_f64() * 96.0f64 / 2540.0f64
+    } else {
+        1.0f64
+    }
+    for i in 0u64..frame.len() {
+        let info = frame[i]
+        let id = info.pointer_id
+        if ctx.filter_pointers != 0u32 && !ctx.registered_pointers.contains(id) { continue }
+        let flags = info.pointer_flags
+        if (flags & NI_POINTER_FLAG_CANCELED) != 0u32 {
+            if ctx.gesture.contacts.contains(id) {
+                let old_g = std.mem.replace(mut ctx.gesture, NiGesture.empty())
+                ctx.gesture = ni_gesture_cancel(old_g, mut outputs)
+                return
+            }
+            continue
+        }
+        let cur = ni_pointer_coords(ctx.measurement_units, info)
+        if (flags & NI_POINTER_FLAG_DOWN) != 0u32 {
+            if ctx.gesture.contacts.contains(id) { continue }
+            if ctx.gesture.inertia.is_some() {
+                let old_g = std.mem.replace(mut ctx.gesture, NiGesture.empty())
+                ctx.gesture = ni_gesture_cancel(old_g, mut outputs)
+            }
+            if !ctx.gesture.active() {
+                let pt = ctx.gesture.pending_tap
+                let ng = NiGesture.empty()
+                ng.started = info.dw_time
+                ng.input_type = info.pointer_type
+                ng.source_device = info.source_device
+                ng.pending_tap = pt
+                ng.cumulative = ni_identity()
+                ctx.gesture = move ng
+            }
+            ctx.gesture.contacts.insert(id, NiContact { origin: cur, previous: cur, current: cur, lifted: false })
+        } else if (flags & (NI_POINTER_FLAG_UPDATE | NI_POINTER_FLAG_UP)) != 0u32 {
+            let .Some(contact) = ctx.gesture.contacts.remove(id) else { continue }
+            let dist = std.f32.hypot(cur.x - contact.origin.x, cur.y - contact.origin.y)
+            ctx.gesture.outside_tap_radius = ctx.gesture.outside_tap_radius || dist > NI_TAP_RADIUS_DIP * upd
+            ctx.gesture.moved = ctx.gesture.moved || dist > ctx.settings.hold[2] * upd
+            ctx.gesture.contacts.insert(id, NiContact {
+                origin: contact.origin
+                previous: contact.previous
+                current: cur
+                lifted: (flags & NI_POINTER_FLAG_UP) != 0u32
+            })
+        } else {
+            continue
+        }
+        has_ts = true
+        timestamp = info.dw_time
+    }
+    if !has_ts { return }
+    let contacts = ctx.gesture.contacts.len().to_u32()
+    let current = 0u32
+    for c in ctx.gesture.contacts.values_view() {
+        if !c.lifted { current += 1u32 }
+    }
+    if contacts > ctx.gesture.peak { ctx.gesture.peak = contacts }
+    let manip = ctx.config_flags[0]
+    let tap = ctx.config_flags[1]
+    let hold = ctx.config_flags[3]
+    let delta0 = ni_gesture_transform(mut ctx.gesture, manip)
+    let translating = ni_in_range(ctx.settings.translation[0], ctx.settings.translation[1], contacts)
+    let enabled = (manip & INTERACTION_CONFIGURATION_FLAG_MANIPULATION) != 0u32 && translating
+    if enabled {
+        let oflags = INTERACTION_FLAG_NONE
+        let delta = delta0
+        if !ctx.gesture.manipulating {
+            oflags = oflags | INTERACTION_FLAG_BEGIN
+            ctx.gesture.cumulative = ni_identity()
+            ctx.gesture.has_last_time = false
+            ctx.gesture.velocity = NiVelocity.default()
+            delta = ni_identity()
+        }
+        ni_update_velocity(mut ctx.gesture, timestamp, delta)
+        ni_accumulate(mut ctx.gesture, delta)
+        ctx.gesture.manipulating = ni_in_range(ctx.settings.translation[0], ctx.settings.translation[1], current)
+        if !ctx.gesture.manipulating {
+            if current == 0u32 {
+                ctx.gesture.inertia = NiInertia.new(
+                    ctx.gesture.velocity
+                    ctx.gesture.radius
+                    manip
+                    ctx.inertia_params
+                    uph
+                    now_ns
+                )
+            }
+            if ctx.gesture.inertia.is_some() {
+                oflags = oflags | INTERACTION_FLAG_INERTIA
+            } else {
+                oflags = oflags | INTERACTION_FLAG_END
+            }
+        }
+        outputs.push(ni_make_manip(ctx.gesture, oflags, current, delta))
+    } else if ctx.gesture.manipulating {
+        ctx.gesture.manipulating = false
+        outputs.push(ni_make_manip(ctx.gesture, INTERACTION_FLAG_END, current, ni_identity()))
+    }
+
+    let can_hold = (hold & 1u32) != 0u32
+        && (ctx.gesture.input_type != NI_PT_MOUSE || (hold & NI_HOLD_MOUSE) != 0u32)
+        && (ctx.gesture.peak == 1u32 || (hold & NI_MULTIPLE_FINGER) != 0u32)
+        && ni_in_range(ctx.settings.hold[0], ctx.settings.hold[1], contacts)
+        && !ctx.gesture.moved
+    let elapsed = wrap_sub_u32(timestamp, ctx.gesture.started)
+    if can_hold && !ctx.gesture.held && elapsed.to_f32() >= ctx.settings.hold[3] {
+        ctx.gesture.held = true
+        ctx.gesture.holding = true
+        outputs.push(ni_make_output(ctx.gesture, INTERACTION_ID_HOLD, INTERACTION_FLAG_BEGIN, contacts))
+    }
+    if ctx.gesture.holding && (!can_hold || !ni_in_range(ctx.settings.hold[0], ctx.settings.hold[1], current)) {
+        ctx.gesture.holding = false
+        let hflags = INTERACTION_FLAG_END | (if can_hold { 0u32 } else { INTERACTION_FLAG_CANCEL })
+        outputs.push(ni_make_output(ctx.gesture, INTERACTION_ID_HOLD, hflags, current))
+    }
+
+    if current == 0u32
+        && ctx.gesture.inertia.is_none()
+        && !ctx.gesture.outside_tap_radius
+        && !ctx.gesture.held
+        && (tap & INTERACTION_CONFIGURATION_FLAG_TAP) != 0u32
+        && (ctx.gesture.peak == 1u32 || (tap & NI_MULTIPLE_FINGER) != 0u32)
+        && ni_in_range(ctx.settings.tap[0], ctx.settings.tap[1], ctx.gesture.peak)
+    {
+        let out = ni_make_output(ctx.gesture, INTERACTION_ID_TAP, INTERACTION_FLAG_NONE, 0u32)
+        let is_double = if (tap & NI_TAP_DOUBLE) != 0u32 && ctx.gesture.pending_tap is .Some(first) {
+            first.contacts == ctx.gesture.peak
+                && first.matches(
+                    ctx.gesture.started
+                    ctx.gesture.input_type
+                    ctx.gesture.source_device
+                    ctx.gesture.position
+                    NI_TAP_RADIUS_DIP * upd
+                    dbl_click_ms
+                )
+        } else {
+            false
+        }
+        ctx.gesture.pending_tap = if !is_double && (tap & NI_TAP_DOUBLE) != 0u32 {
+            .Some(NiPendingTap {
+                completed_ns: now_ns
+                timestamp
+                input_type: ctx.gesture.input_type
+                source_device: ctx.gesture.source_device
+                position: ctx.gesture.position
+                contacts: ctx.gesture.peak
+            })
+        } else {
+            .None
+        }
+        out.delta.translation_x = std.f32.from_bits(if is_double { 2u32 } else { 1u32 })
+        outputs.push(out)
+    } else if current == 0u32 {
+        ctx.gesture.pending_tap = .None
+    }
+
+    let kept: Map<u32, NiContact> = Map.new()
+    let ckeys: Vec<u32> = []
+    for k in ctx.gesture.contacts.keys_view() { ckeys.push(k) }
+    for i in 0u64..ckeys.len() {
+        let k = ckeys[i]
+        if ctx.gesture.contacts.get_cloned(k) is .Some(c) && !c.lifted {
+            kept.insert(k, NiContact { origin: c.origin, previous: c.current, current: c.current, lifted: false })
+        }
+    }
+    ctx.gesture.contacts = move kept
+}

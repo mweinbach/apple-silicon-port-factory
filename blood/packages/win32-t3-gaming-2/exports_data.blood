@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{dinput,dplayx,dpnhpast,dpvoice,gamingtcui,
+// inkobj,ninput,wintab32}.rs and Wine 12.0-rc2 dlls/*/*.spec (LGPL-2.1-or-later).
+// Copyright 1998-2001 Peter Hunnisett, 2002 Patrik Stridvall, 2003 Rok Mandeljc,
+// 2003 CodeWeavers (Aric Stewart), 2007 C John Klehm, 2014 Alistair Leslie-Hughes,
+// 2018 Andrey Gusev, 2021 Paul Gofman for CodeWeavers, 2021-2022 Rémi Bernon for CodeWeavers.
+
+/// Static export-name, owning-DLL, fixed-ordinal, and XMM-ABI metadata tables
+/// plus VA decoding and `DllRegistry` registration for `win32_t3_gaming_2`
+/// (Wave W5 slot `0x9D`, `DISPATCH_BASE = 0xFFFF_4000_9D00_0000`).
+///
+/// Covers 100% (`140` / `140`: `133` `real` + `7` `partial`) of `db/win32_apis.tsv`
+/// `impl` exports across 8 DLLs:
+/// - `139` `FnPtr` exports (`133` named + `6` ordinal-only in `ninput.dll`:
+///   `#2500`, `#2501`, `#2503`, `#2504`, `#2505`, `#2506`, bound strictly via
+///   `.Ordinal(N)`, never `.Name("#N")`).
+/// - `60` fixed-ordinal `FnPtr` bindings (`dplayx` 6, `dpnhpast` 1, `dpvoice` 1,
+///   `ninput` 8, `wintab32` 44).
+/// - `1` writable `.DataPtr` export (`dplayx.dll!gdwDPlaySPRefCount`, ordinal `6`),
+///   registered via `register_data_exports` / `register_all_exports` on both
+///   `.Name("gdwDPlaySPRefCount")` and `.Ordinal(6u16)`.
+/// - `NINPUT_2502` is registered on both `.Name("NINPUT_2502")` and `.Ordinal(2502u16)`
+///   to match `db/win32_apis.tsv` and `crates/win32-rt/src/misc/ninput.rs`.
+namespace win32_t3_gaming_2
+
+/// Canonical DLL index (`0..8`, indexing `SLICE_DLL_NAMES`) for each `FnPtr` slot.
+pub const EXPORT_DLL_IDX: [u8; 139] = [
+    // dinput.dll (0..7)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // dplayx.dll (7..17)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // dpnhpast.dll (17..22)
+    2u8, 2u8, 2u8, 2u8, 2u8,
+    // dpvoice.dll (22..27)
+    3u8, 3u8, 3u8, 3u8, 3u8,
+    // gamingtcui.dll (27..53)
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    // inkobj.dll (53..57)
+    5u8, 5u8, 5u8, 5u8,
+    // ninput.dll (57..95): 32 named + 6 ordinal-only
+    6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8,
+    6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8,
+    6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8,
+    6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8,
+    // wintab32.dll (95..139)
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8,
+    7u8, 7u8, 7u8, 7u8,
+]
+
+/// Exact export symbol name for each `FnPtr` slot `0..EXPORT_COUNT`.
+/// Empty `""` denotes an ordinal-only (`-noname`) export (`89..95`) which must
+/// only be registered via `.Ordinal(N)` (never `.Name("#N")`).
+pub const EXPORT_NAMES: [str; 139] = [
+    // dinput.dll (0..7)
+    "DirectInputCreateA", // 0
+    "DirectInputCreateEx", // 1
+    "DirectInputCreateW", // 2
+    "DllCanUnloadNow", // 3
+    "DllGetClassObject", // 4
+    "DllRegisterServer", // 5
+    "DllUnregisterServer", // 6
+    // dplayx.dll (7..17)
+    "DirectPlayCreate", // 7: ord 1
+    "DirectPlayEnumerate", // 8: ord 9
+    "DirectPlayEnumerateA", // 9: ord 2
+    "DirectPlayEnumerateW", // 10: ord 3
+    "DirectPlayLobbyCreateA", // 11: ord 4
+    "DirectPlayLobbyCreateW", // 12: ord 5
+    "DllCanUnloadNow", // 13
+    "DllGetClassObject", // 14
+    "DllRegisterServer", // 15
+    "DllUnregisterServer", // 16
+    // dpnhpast.dll (17..22)
+    "DirectPlayNATHelpCreate", // 17: ord 1
+    "DllCanUnloadNow", // 18
+    "DllGetClassObject", // 19
+    "DllRegisterServer", // 20
+    "DllUnregisterServer", // 21
+    // dpvoice.dll (22..27)
+    "DirectPlayVoiceCreate", // 22: ord 1
+    "DllCanUnloadNow", // 23
+    "DllGetClassObject", // 24
+    "DllRegisterServer", // 25
+    "DllUnregisterServer", // 26
+    // gamingtcui.dll (27..53)
+    "CheckGamingPrivilegeSilently", // 27
+    "CheckGamingPrivilegeSilentlyForUser", // 28
+    "CheckGamingPrivilegeWithUI", // 29
+    "CheckGamingPrivilegeWithUIForUser", // 30
+    "ProcessPendingGameUI", // 31
+    "ShowChangeFriendRelationshipUI", // 32
+    "ShowChangeFriendRelationshipUIForUser", // 33
+    "ShowCustomizeUserProfileUI", // 34
+    "ShowCustomizeUserProfileUIForUser", // 35
+    "ShowFindFriendsUI", // 36
+    "ShowFindFriendsUIForUser", // 37
+    "ShowGameInfoUI", // 38
+    "ShowGameInfoUIForUser", // 39
+    "ShowGameInviteUI", // 40
+    "ShowGameInviteUIForUser", // 41
+    "ShowGameInviteUIWithContext", // 42
+    "ShowGameInviteUIWithContextForUser", // 43
+    "ShowPlayerPickerUI", // 44
+    "ShowPlayerPickerUIForUser", // 45
+    "ShowProfileCardUI", // 46
+    "ShowProfileCardUIForUser", // 47
+    "ShowTitleAchievementsUI", // 48
+    "ShowTitleAchievementsUIForUser", // 49
+    "ShowUserSettingsUI", // 50
+    "ShowUserSettingsUIForUser", // 51
+    "TryCancelPendingGameUI", // 52
+    // inkobj.dll (53..57)
+    "DllCanUnloadNow", // 53
+    "DllGetClassObject", // 54
+    "DllRegisterServer", // 55
+    "DllUnregisterServer", // 56
+    // ninput.dll (57..89 named, 89..95 ordinal-only)
+    "AddPointerInteractionContext", // 57
+    "BufferPointerPacketsInteractionContext", // 58
+    "CreateInteractionContext", // 59
+    "DefaultInputHandler", // 60: ord 1 (partial)
+    "DestroyInteractionContext", // 61
+    "GetCrossSlideParameterInteractionContext", // 62
+    "GetHoldParameterInteractionContext", // 63
+    "GetInertiaParameterInteractionContext", // 64
+    "GetInteractionConfigurationInteractionContext", // 65
+    "GetMouseWheelParameterInteractionContext", // 66
+    "GetPropertyInteractionContext", // 67
+    "GetStateInteractionContext", // 68
+    "GetTapParameterInteractionContext", // 69
+    "GetTranslationParameterInteractionContext", // 70
+    "NINPUT_2502", // 71: ord 2502 (partial; named per db/win32_apis.tsv)
+    "ProcessBufferedPacketsInteractionContext", // 72
+    "ProcessInertiaInteractionContext", // 73
+    "ProcessPointerFramesInteractionContext", // 74
+    "RegisterOutputCallbackInteractionContext", // 75
+    "RegisterOutputCallbackInteractionContext2", // 76
+    "RemovePointerInteractionContext", // 77
+    "ResetInteractionContext", // 78
+    "SetCrossSlideParametersInteractionContext", // 79
+    "SetHoldParameterInteractionContext", // 80: XMM2 f32
+    "SetInertiaParameterInteractionContext", // 81: XMM2 f32
+    "SetInteractionConfigurationInteractionContext", // 82
+    "SetMouseWheelParameterInteractionContext", // 83: XMM2 f32
+    "SetPivotInteractionContext", // 84: XMM1/2/3 f32
+    "SetPropertyInteractionContext", // 85
+    "SetTapParameterInteractionContext", // 86: XMM2 f32
+    "SetTranslationParameterInteractionContext", // 87: XMM2 f32
+    "StopInteractionContext", // 88
+    "", // 89: ordinal-only #2500 GetInertiaEndInteractionContext (partial)
+    "", // 90: ordinal-only #2501 ProcessInertiaWithTimeInteractionContext (partial)
+    "", // 91: ordinal-only #2503 TransformOutputInteractionContext (real)
+    "", // 92: ordinal-only #2504 SetInertiaInitialTimeInteractionContext (partial)
+    "", // 93: ordinal-only #2505 OutputPredictionInteractionContext (partial)
+    "", // 94: ordinal-only #2506 ConfigureDownlevelInput (partial)
+    // wintab32.dll (95..139)
+    "WTClose", // 95: ord 22
+    "WTConfig", // 96: ord 60
+    "WTDataGet", // 97: ord 81
+    "WTDataPeek", // 98: ord 82
+    "WTEnable", // 99: ord 40
+    "WTExtGet", // 100: ord 63
+    "WTExtSet", // 101: ord 64
+    "WTGetA", // 102: ord 61
+    "WTGetW", // 103: ord 1061
+    "WTInfoA", // 104: ord 20
+    "WTInfoW", // 105: ord 1020
+    "WTMgrClose", // 106: ord 101
+    "WTMgrConfigReplaceExA", // 107: ord 202
+    "WTMgrConfigReplaceExW", // 108: ord 1202
+    "WTMgrContextEnum", // 109: ord 120
+    "WTMgrContextOwner", // 110: ord 121
+    "WTMgrCsrButtonMap", // 111: ord 182
+    "WTMgrCsrEnable", // 112: ord 181
+    "WTMgrCsrExt", // 113: ord 185
+    "WTMgrCsrPressureBtnMarks", // 114: ord 183
+    "WTMgrCsrPressureBtnMarksEx", // 115: ord 201
+    "WTMgrCsrPressureResponse", // 116: ord 184
+    "WTMgrDefContext", // 117: ord 122
+    "WTMgrDefContextEx", // 118: ord 206
+    "WTMgrDeviceConfig", // 119: ord 140
+    "WTMgrExt", // 120: ord 180
+    "WTMgrOpen", // 121: ord 100
+    "WTMgrPacketHookExA", // 122: ord 203
+    "WTMgrPacketHookExW", // 123: ord 1203
+    "WTMgrPacketHookNext", // 124: ord 205
+    "WTMgrPacketUnhook", // 125: ord 204
+    "WTOpenA", // 126: ord 21
+    "WTOpenW", // 127: ord 1021
+    "WTOverlap", // 128: ord 41
+    "WTPacket", // 129: ord 24
+    "WTPacketsGet", // 130: ord 23
+    "WTPacketsPeek", // 131: ord 80
+    "WTQueuePacketsEx", // 132: ord 200
+    "WTQueueSizeGet", // 133: ord 84
+    "WTQueueSizeSet", // 134: ord 85
+    "WTRestore", // 135: ord 66
+    "WTSave", // 136: ord 65
+    "WTSetA", // 137: ord 62
+    "WTSetW", // 138: ord 1062
+]
+
+/// Fixed PE32+ ordinal for each `FnPtr` slot `0..EXPORT_COUNT` (`0` = no fixed ordinal).
+pub const EXPORT_ORDINALS: [u16; 139] = [
+    // dinput.dll (0..7)
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    // dplayx.dll (7..17)
+    1u16, 9u16, 2u16, 3u16, 4u16, 5u16, 0u16, 0u16, 0u16, 0u16,
+    // dpnhpast.dll (17..22)
+    1u16, 0u16, 0u16, 0u16, 0u16,
+    // dpvoice.dll (22..27)
+    1u16, 0u16, 0u16, 0u16, 0u16,
+    // gamingtcui.dll (27..53)
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    // inkobj.dll (53..57)
+    0u16, 0u16, 0u16, 0u16,
+    // ninput.dll (57..95)
+    0u16, 0u16, 0u16, 1u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 2502u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 2500u16, 2501u16, 2503u16, 2504u16, 2505u16, 2506u16,
+    // wintab32.dll (95..139)
+    22u16, 60u16, 81u16, 82u16, 40u16, 63u16, 64u16, 61u16, 1061u16, 20u16,
+    1020u16, 101u16, 202u16, 1202u16, 120u16, 121u16, 182u16, 181u16, 185u16, 183u16,
+    201u16, 184u16, 122u16, 206u16, 140u16, 180u16, 100u16, 203u16, 1203u16, 205u16,
+    204u16, 21u16, 1021u16, 41u16, 24u16, 23u16, 80u16, 200u16, 84u16, 85u16,
+    66u16, 65u16, 62u16, 1062u16,
+]
+
+// ---------------------------------------------------------------------------
+// Export metadata lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the canonical lowercase DLL name owning `FnPtr` slot `id`, or `.None`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(SLICE_DLL_NAMES[EXPORT_DLL_IDX[idx].to_u64()].clone())
+}
+
+/// Return the exact symbol name for `FnPtr` slot `id`, or `.None` for out-of-range
+/// slots and ordinal-only (`-noname`) slots `89..95`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let name = EXPORT_NAMES[idx]
+    if name.is_empty() { .None } else { .Some(name.clone()) }
+}
+
+/// Return the fixed PE32+ ordinal for `FnPtr` slot `id`, or `.None`.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+/// Return `true` iff `FnPtr` slot `id` reads single-precision `f32` arguments
+/// from Win64 `XMM` registers (the 6 `ninput.dll` `Set*` parameter/pivot exports).
+/// Zero exports in this slice take `f64` arguments or return in `XMM0`.
+pub fn export_uses_xmm(id: u32) -> bool {
+    match id {
+        80u32 | 81u32 | 83u32 | 84u32 | 86u32 | 87u32 => true
+        _ => false
+    }
+}
+
+priv fn dll_index_from_name(dll: str) -> Option<u8> {
+    for i in 0u64..SLICE_DLL_NAMES.len() {
+        if SLICE_DLL_NAMES[i] == dll { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// Look up a `FnPtr` slot ID (`0..EXPORT_COUNT`) by exact canonical lowercase DLL
+/// name and case-sensitive export name. Never matches ordinal-only slots.
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if name.is_empty() { return .None }
+    let .Some(target_dll) = dll_index_from_name(dll) else { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_DLL_IDX[i] == target_dll && EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up a `FnPtr` slot ID (`0..EXPORT_COUNT`) by exact canonical lowercase DLL
+/// name and non-zero fixed PE32+ ordinal.
+pub fn export_id_by_ordinal(dll: str, ordinal: u16) -> Option<u32> {
+    if ordinal == 0u16 { return .None }
+    let .Some(target_dll) = dll_index_from_name(dll) else { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_DLL_IDX[i] == target_dll && EXPORT_ORDINALS[i] == ordinal {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic VA encoding & decoding
+// ---------------------------------------------------------------------------
+
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+pub fn export_va(dll: str, name: str) -> Option<u64> {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    export_va_by_id(id)
+}
+
+pub fn export_ordinal_va(dll: str, ordinal: u16) -> Option<u64> {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    export_va_by_id(id)
+}
+
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+pub fn is_vtable_va(va: u64) -> bool {
+    vtable_slot_from_va(va).is_some()
+}
+
+pub fn is_dispatch_va_at(base: u64, stride: u64, va: u64) -> bool {
+    export_id_from_va_at(base, stride, va).is_some() || vtable_slot_from_va_at(base, stride, va).is_some()
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_dispatch_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration (preserves 0-hop `.FnPtr`/`.DataPtr`, upgrades
+// `.WineStub`/`.Forward`, never emits `.Name("#N")`)
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) | .DataPtr(_) => true
+        _ => false
+    }
+}
+
+/// Register all `139` `FnPtr` exports across the 8 slice DLLs at `(base, stride)`
+/// (`133` `.Name` + `60` `.Ordinal` = `193` keys on a clean registry; ordinal-only
+/// `ninput.dll` `#2500,#2501,#2503..#2506` are bound strictly via `.Ordinal(N)`).
+/// Preserves existing 0-hop `.FnPtr`/`.DataPtr` entries while upgrading
+/// `.WineStub` and `.Forward` entries.
+pub fn register_exports_at_with_stats(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let dll = SLICE_DLL_NAMES[EXPORT_DLL_IDX[i].to_u64()]
+        let va = base + i * stride
+        if export_name_by_id(id) is .Some(name) {
+            if !has_direct_concrete(reg, dll, .Name(name.clone())) {
+                reg.register_export(dll, .Name(move name), .FnPtr(va))
+                stats.named_inserted += 1u64
+            } else {
+                stats.skipped += 1u64
+            }
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            if !has_direct_concrete(reg, dll, .Ordinal(ord)) {
+                reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
+                stats.ordinal_inserted += 1u64
+            } else {
+                stats.skipped += 1u64
+            }
+        }
+    }
+    stats
+}
+
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    let st = register_exports_at_with_stats(mut reg, base, stride)?
+    st.named_inserted + st.ordinal_inserted
+}
+
+pub fn register_exports_with_stats(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at_with_stats(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+/// Register the writable `.DataPtr` export (`dplayx.dll!gdwDPlaySPRefCount`,
+/// ordinal `6`) from `state` on both `.Name` and `.Ordinal`, preserving any
+/// existing 0-hop `.FnPtr`/`.DataPtr` and upgrading `.WineStub`/`.Forward`.
+pub fn register_data_exports_with_stats(
+    mut reg: win32_abi_core.DllRegistry,
+    state: Gaming2State,
+) -> RegisterStats {
+    let stats = RegisterStats.default()
+    for entry in data_exports(state) {
+        if !entry.name.is_empty() {
+            if !has_direct_concrete(reg, entry.dll, .Name(entry.name.clone())) {
+                reg.register_export(entry.dll, .Name(entry.name.clone()), .DataPtr(entry.va))
+                stats.named_inserted += 1u64
+            } else {
+                stats.skipped += 1u64
+            }
+        }
+        if entry.ordinal is .Some(ord) {
+            if !has_direct_concrete(reg, entry.dll, .Ordinal(ord)) {
+                reg.register_export(entry.dll, .Ordinal(ord), .DataPtr(entry.va))
+                stats.ordinal_inserted += 1u64
+            } else {
+                stats.skipped += 1u64
+            }
+        }
+    }
+    stats
+}
+
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: Gaming2State,
+) -> u64 {
+    let st = register_data_exports_with_stats(mut reg, state)
+    st.named_inserted + st.ordinal_inserted
+}
+
+/// Register all `139` `FnPtr` exports (at default `(DISPATCH_BASE, DISPATCH_STRIDE)`)
+/// plus the `1` writable `.DataPtr` export (`195` registry keys on a clean registry).
+pub fn register_all_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: Gaming2State,
+) -> u64 {
+    register_exports(mut reg) + register_data_exports(mut reg, state)
+}

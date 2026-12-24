@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Configuration handling adapted from Wine 12.0-rc2 dlls/ninput/main.c
+// (LGPL-2.1-or-later), Copyright 2018 Andrey Gusev, 2018 Józef Kucia.
+// Ported from crates/win32-rt/src/misc/ninput.rs and retail.rs.
+
+/// `ninput.dll`: Windows Interaction Context API (`HINTERACTIONCONTEXT`),
+/// covering all 38 `db/win32_apis.tsv` `impl` exports (`31` `real` + `7`
+/// `partial`): 32 named (incl. `DefaultInputHandler` [ord 1] and `NINPUT_2502`
+/// [ord 2502]) plus 6 ordinal-only (`#2500`, `#2501`, `#2503`, `#2504`,
+/// `#2505`, `#2506`, strictly registered via `.Ordinal(N)`).
+///
+/// Exactly 6 exports take single-precision `f32` arguments in Win64 `XMM`
+/// registers (`xmm2` for the 5 `Set*ParameterInteractionContext` functions,
+/// `xmm1..xmm3` for `SetPivotInteractionContext`). Zero `f64` args, zero `XMM0`
+/// returns.
+namespace win32_t3_gaming_2
+
+pub const INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS: u32 = 1u32
+pub const INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK: u32 = 2u32
+pub const INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS: u32 = 3u32
+
+pub const INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC: u32 = 1u32
+pub const INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN: u32 = 2u32
+
+pub const INTERACTION_ID_MANIPULATION: u32 = 1u32
+pub const INTERACTION_ID_TAP: u32 = 2u32
+pub const INTERACTION_ID_HOLD: u32 = 4u32
+pub const INTERACTION_ID_CROSS_SLIDE: u32 = 6u32
+
+pub const INTERACTION_FLAG_NONE: u32 = 0x0000_0000u32
+pub const INTERACTION_FLAG_BEGIN: u32 = 0x0000_0001u32
+pub const INTERACTION_FLAG_END: u32 = 0x0000_0002u32
+pub const INTERACTION_FLAG_CANCEL: u32 = 0x0000_0004u32
+pub const INTERACTION_FLAG_INERTIA: u32 = 0x0000_0008u32
+
+pub const INTERACTION_CONFIGURATION_FLAG_NONE: u32 = 0x0000_0000u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION: u32 = 0x0000_0001u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X: u32 = 0x0000_0002u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y: u32 = 0x0000_0004u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION: u32 = 0x0000_0008u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING: u32 = 0x0000_0010u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA: u32 = 0x0000_0020u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_ROTATION_INERTIA: u32 = 0x0000_0040u32
+pub const INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING_INERTIA: u32 = 0x0000_0080u32
+pub const INTERACTION_CONFIGURATION_FLAG_TAP: u32 = 0x0000_0001u32
+
+pub const INTERACTION_STATE_IDLE: u32 = 0u32
+pub const INTERACTION_STATE_IN_INTERACTION: u32 = 1u32
+pub const INTERACTION_STATE_POSSIBLE_DOUBLE_TAP: u32 = 2u32
+
+pub const INERTIA_PARAMETER_TRANSLATION_DECELERATION: u32 = 1u32
+pub const INERTIA_PARAMETER_ROTATION_DECELERATION: u32 = 3u32
+pub const INERTIA_PARAMETER_EXPANSION_DECELERATION: u32 = 5u32
+pub const INERTIA_PARAMETER_EXPANSION_EXPANSION: u32 = 6u32
+
+pub const CROSS_SLIDE_THRESHOLD_COUNT: u32 = 4u32
+
+pub const NI_POINTER_FLAG_DOWN: u32 = 0x0001_0000u32
+pub const NI_POINTER_FLAG_UPDATE: u32 = 0x0002_0000u32
+pub const NI_POINTER_FLAG_UP: u32 = 0x0004_0000u32
+pub const NI_POINTER_FLAG_CANCELED: u32 = 0x0000_8000u32
+
+pub const E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP: i32 = 0x8040_0000u32.cast_signed()
+pub const E_INTERACTION_CONTEXT_REENTRANT_CALL: i32 = 0x8040_0001u32.cast_signed()
+
+priv const NI_CFG_SIZE: u64 = 8u64
+priv const NI_POINTER_INFO_SIZE: u64 = 96u64
+priv const NI_TRANSFORM_SIZE: u64 = 20u64
+priv const NI_OUTPUT_SIZE: u64 = 80u64
+priv const NI_OUTPUT2_SIZE: u64 = 88u64
+priv const NI_RECT_SIZE: u64 = 16u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct NiCallback {
+    pub function: u64 = 0u64
+    pub data: u64 = 0u64
+    pub version2: bool = false
+}
+
+pub struct InteractionContext {
+    pub measurement_units: u32
+    pub ui_feedback: u32
+    pub filter_pointers: u32
+    pub config_flags: [u32; 6]
+    pub registered_pointers: Set<u32>
+    pub buffered_packets: Vec<NiPointerInfo>
+    pub callback: NiCallback
+    pub settings: NiSettings
+    pub gesture: NiGesture
+    pub pivot_x: f32
+    pub pivot_y: f32
+    pub pivot_radius: f32
+    pub inertia_params: Map<u32, f32>
+    pub mouse_wheel_params: Map<u32, f32>
+    pub cross_slide_params: [f32; 4]
+}
+
+priv fn InteractionContext.new(delay_ms: u32) -> InteractionContext {
+    InteractionContext {
+        measurement_units: INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC
+        ui_feedback: 1u32
+        filter_pointers: 1u32
+        config_flags: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        registered_pointers: Set.new()
+        buffered_packets: []
+        callback: NiCallback.default()
+        settings: NiSettings.new(delay_ms)
+        gesture: NiGesture.empty()
+        pivot_x: 0.0f32
+        pivot_y: 0.0f32
+        pivot_radius: 0.0f32
+        inertia_params: Map.new()
+        mouse_wheel_params: Map.new()
+        cross_slide_params: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub struct NInputState {
+    priv next_handle: u32
+    pub contexts: Map<u64, InteractionContext>
+    pub active_callbacks: Map<u32, Vec<u64>>
+    pub downlevel_cfg: DownlevelConfig
+    pub setting_change_gen: u32
+    pub display_change_gen: u32
+    pub next_gesture_instance: u32
+    pub pen_threads: Map<u32, PenThreadState>
+}
+
+pub fn NInputState.new() -> NInputState {
+    NInputState {
+        next_handle: 0x4E49_0001u32
+        contexts: Map.new()
+        active_callbacks: Map.new()
+        downlevel_cfg: DownlevelConfig.new()
+        setting_change_gen: 0u32
+        display_change_gen: 0u32
+        next_gesture_instance: 1u32
+        pen_threads: Map.new()
+    }
+}
+
+priv fn ni_rd_pointer_info(addr: u64) -> NiPointerInfo needs { port_guest_mem.GuestMemSys } {
+    NiPointerInfo {
+        pointer_type: guest_rd_u32(addr) ?? 0u32
+        pointer_id: guest_rd_u32(addr + 4u64) ?? 0u32
+        pointer_flags: guest_rd_u32(addr + 12u64) ?? 0u32
+        source_device: guest_rd_u64(addr + 16u64) ?? 0u64
+        px_x: guest_rd_i32(addr + 32u64) ?? 0
+        px_y: guest_rd_i32(addr + 36u64) ?? 0
+        hi_x: guest_rd_i32(addr + 40u64) ?? 0
+        hi_y: guest_rd_i32(addr + 44u64) ?? 0
+        dw_time: guest_rd_u32(addr + 64u64) ?? 0u32
+        performance_count: guest_rd_u64(addr + 80u64) ?? 0u64
+    }
+}
+
+priv fn ni_rd_transform(addr: u64) -> NiTransform needs { port_guest_mem.GuestMemSys } {
+    NiTransform {
+        translation_x: guest_rd_f32(addr) ?? 0.0f32
+        translation_y: guest_rd_f32(addr + 4u64) ?? 0.0f32
+        scale: guest_rd_f32(addr + 8u64) ?? 0.0f32
+        expansion: guest_rd_f32(addr + 12u64) ?? 0.0f32
+        rotation: guest_rd_f32(addr + 16u64) ?? 0.0f32
+    }
+}
+
+priv fn ni_wr_transform(addr: u64, t: NiTransform) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_f32(addr, t.translation_x)
+    let _ = guest_wr_f32(addr + 4u64, t.translation_y)
+    let _ = guest_wr_f32(addr + 8u64, t.scale)
+    let _ = guest_wr_f32(addr + 12u64, t.expansion)
+    let _ = guest_wr_f32(addr + 16u64, t.rotation)
+}
+
+priv fn ni_rd_velocity(addr: u64) -> NiVelocity needs { port_guest_mem.GuestMemSys } {
+    NiVelocity {
+        velocity_x: guest_rd_f32(addr) ?? 0.0f32
+        velocity_y: guest_rd_f32(addr + 4u64) ?? 0.0f32
+        velocity_expansion: guest_rd_f32(addr + 8u64) ?? 0.0f32
+        velocity_angular: guest_rd_f32(addr + 12u64) ?? 0.0f32
+    }
+}
+
+priv fn ni_wr_velocity(addr: u64, v: NiVelocity) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_f32(addr, v.velocity_x)
+    let _ = guest_wr_f32(addr + 4u64, v.velocity_y)
+    let _ = guest_wr_f32(addr + 8u64, v.velocity_expansion)
+    let _ = guest_wr_f32(addr + 12u64, v.velocity_angular)
+}
+
+priv fn ni_wr_output_v1(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(addr, out.interaction_id)
+    let _ = guest_wr_u32(addr + 4u64, out.interaction_flags)
+    let _ = guest_wr_u32(addr + 8u64, out.input_type)
+    let _ = guest_wr_f32(addr + 12u64, out.x)
+    let _ = guest_wr_f32(addr + 16u64, out.y)
+    ni_wr_transform(addr + 20u64, out.delta)
+    ni_wr_transform(addr + 40u64, out.cumulative)
+    ni_wr_velocity(addr + 60u64, out.velocity)
+    let _ = guest_wr_u32(addr + 76u64, out.rails_state)
+}
+
+priv fn ni_wr_output_v2(addr: u64, out: NiOutput2) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(addr, out.interaction_id)
+    let _ = guest_wr_u32(addr + 4u64, out.interaction_flags)
+    let _ = guest_wr_u32(addr + 8u64, out.input_type)
+    let _ = guest_wr_u32(addr + 12u64, out.contact_count)
+    let _ = guest_wr_u32(addr + 16u64, out.current_contact_count)
+    let _ = guest_wr_f32(addr + 20u64, out.x)
+    let _ = guest_wr_f32(addr + 24u64, out.y)
+    ni_wr_transform(addr + 28u64, out.delta)
+    ni_wr_transform(addr + 48u64, out.cumulative)
+    ni_wr_velocity(addr + 68u64, out.velocity)
+    let _ = guest_wr_u32(addr + 84u64, out.rails_state)
+}
+
+priv fn ni_is_in_callback(st: Gaming2State, handle: u64) -> bool needs { Gaming2Host } {
+    let tid = Gaming2Host.current_thread_id()
+    let .Some(stack) = st.ninput.active_callbacks.get_view(tid) else { return false }
+    for i in 0u64..stack.len() {
+        if stack[i] == handle { return true }
+    }
+    false
+}
+
+priv fn ni_push_cb(mut st: Gaming2State, tid: u32, handle: u64) {
+    let stack = st.ninput.active_callbacks.remove(tid) ?? []
+    stack.push(handle)
+    st.ninput.active_callbacks.insert(tid, move stack)
+}
+
+priv fn ni_pop_cb(mut st: Gaming2State, tid: u32, handle: u64) {
+    let .Some(stack) = st.ninput.active_callbacks.remove(tid) else { return }
+    let rpos: Option<u64> = .None
+    let n = stack.len()
+    for i in 0u64..n {
+        let idx = n - 1u64 - i
+        if stack[idx] == handle {
+            rpos = .Some(idx)
+            break
+        }
+    }
+    let next: Vec<u64> = []
+    for i in 0u64..n {
+        if rpos != .Some(i) { next.push(stack[i]) }
+    }
+    if !next.is_empty() { st.ninput.active_callbacks.insert(tid, move next) }
+}
+
+/// Mark `handle` as inside/outside an output callback on the current thread
+/// (helper for host runners that perform reentrant guest callback dispatch).
+pub fn ninput_set_callback_active(mut st: Gaming2State, handle: u64, active: bool) needs { Gaming2Host } {
+    let tid = Gaming2Host.current_thread_id()
+    if active { ni_push_cb(mut st, tid, handle) } else { ni_pop_cb(mut st, tid, handle) }
+}
+
+priv fn ni_dispatch_outputs(
+    mut st: Gaming2State,
+    handle: u64,
+    outputs: [NiOutput2],
+) needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    for i in 0u64..outputs.len() {
+        let .Some(ctx_view) = st.ninput.contexts.get_view(handle) else { return }
+        let cb = ctx_view.callback
+        if !Gaming2Host.is_valid_callback(cb.function) { return }
+        let sz = if cb.version2 { NI_OUTPUT2_SIZE } else { NI_OUTPUT_SIZE }
+        let stage = heap_alloc(mut st, sz)
+        if stage == 0u64 { return }
+        if cb.version2 { ni_wr_output_v2(stage, outputs[i]) } else { ni_wr_output_v1(stage, outputs[i]) }
+        let tid = Gaming2Host.current_thread_id()
+        ni_push_cb(mut st, tid, handle)
+        let _ = Gaming2Host.call_guest6(cb.function, cb.data, stage, 0u64, 0u64, 0u64, 0u64)
+        ni_pop_cb(mut st, tid, handle)
+        heap_free(mut st, stage)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported ninput.dll functions
+// ---------------------------------------------------------------------------
+
+pub fn ni_create(mut st: Gaming2State, out_handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if out_handle == 0u64 { return E_POINTER }
+    let h = st.ninput.next_handle
+    let nh = wrap_add_u32(h, 1u32)
+    st.ninput.next_handle = if nh == 0u32 { 1u32 } else { nh }
+    let id = h.to_u64()
+    let delay = Gaming2Host.get_double_click_time()
+    st.ninput.contexts.insert(id, InteractionContext.new(delay))
+    let _ = guest_wr_u64(out_handle, id)
+    S_OK
+}
+
+pub fn ni_destroy(mut st: Gaming2State, handle: u64) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    if st.ninput.contexts.remove(handle).is_some() { S_OK } else { E_HANDLE }
+}
+
+pub fn ni_get_property(st: Gaming2State, handle: u64, prop: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return E_HANDLE }
+    if out_val == 0u64 { return E_POINTER }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    let v = match prop {
+        INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS => ctx.measurement_units
+        INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK => ctx.ui_feedback
+        INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS => ctx.filter_pointers
+        _ => return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(out_val, v)
+    S_OK
+}
+
+pub fn ni_set_property(mut st: Gaming2State, handle: u64, prop: u32, value: u32) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let hr = match prop {
+        INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS => {
+            if value != INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC
+                && value != INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN
+            {
+                E_INVALIDARG
+            } else {
+                if ctx.measurement_units != value { ctx.gesture.pending_tap = .None }
+                ctx.measurement_units = value
+                S_OK
+            }
+        }
+        INTERACTION_CONTEXT_PROPERTY_INTERACTION_UI_FEEDBACK => {
+            if value != 0u32 && value != 1u32 {
+                E_INVALIDARG
+            } else {
+                ctx.ui_feedback = value
+                S_OK
+            }
+        }
+        INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS => {
+            if value != 0u32 && value != 1u32 {
+                E_INVALIDARG
+            } else {
+                ctx.filter_pointers = value
+                S_OK
+            }
+        }
+        _ => E_INVALIDARG
+    }
+    st.ninput.contexts.insert(handle, move ctx)
+    hr
+}
+
+pub fn ni_set_config(mut st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    if count == 0u32 { return E_INVALIDARG }
+    let vhr = validate_guest_elements(cfg_ptr, count.to_u64(), NI_CFG_SIZE, false)
+    if vhr != S_OK { return vhr }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let next = ctx.config_flags
+    for i in 0u64..count.to_u64() {
+        let iid = guest_rd_u32(cfg_ptr + i * NI_CFG_SIZE) ?? 0u32
+        let en = guest_rd_u32(cfg_ptr + i * NI_CFG_SIZE + 4u64) ?? 0u32
+        if iid < INTERACTION_ID_MANIPULATION || iid > INTERACTION_ID_CROSS_SLIDE {
+            st.ninput.contexts.insert(handle, move ctx)
+            return E_INVALIDARG
+        }
+        next[(iid - 1u32).to_u64()] = en
+    }
+    if ctx.config_flags[1] != next[1] { ctx.gesture.pending_tap = .None }
+    ctx.config_flags = next
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_get_config(st: Gaming2State, handle: u64, count: u32, cfg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    if count == 0u32 { return S_OK }
+    let vhr = validate_guest_elements(cfg_ptr, count.to_u64(), NI_CFG_SIZE, true)
+    if vhr != S_OK { return vhr }
+    for i in 0u64..count.to_u64() {
+        let iid = guest_rd_u32(cfg_ptr + i * NI_CFG_SIZE) ?? 0u32
+        if iid < INTERACTION_ID_MANIPULATION || iid > INTERACTION_ID_CROSS_SLIDE {
+            return E_INVALIDARG
+        }
+    }
+    for i in 0u64..count.to_u64() {
+        let iid = guest_rd_u32(cfg_ptr + i * NI_CFG_SIZE) ?? 0u32
+        let _ = guest_wr_u32(cfg_ptr + i * NI_CFG_SIZE + 4u64, ctx.config_flags[(iid - 1u32).to_u64()])
+    }
+    S_OK
+}
+
+pub fn ni_register_callback(mut st: Gaming2State, handle: u64, function: u64, data: u64, version2: bool) -> i32 {
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    ctx.callback = NiCallback { function, data, version2 }
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_add_pointer(mut st: Gaming2State, handle: u64, pointer_id: u32) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let _ = ctx.registered_pointers.insert(pointer_id)
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_remove_pointer(mut st: Gaming2State, handle: u64, pointer_id: u32) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let _ = ctx.registered_pointers.remove(pointer_id)
+    if ctx.filter_pointers != 0u32 { ctx.gesture.remove_contact(pointer_id) }
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_buffer_packets(mut st: Gaming2State, handle: u64, count: u32, ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    if count == 0u32 { return E_INVALIDARG }
+    let vhr = validate_guest_elements(ptr, count.to_u64(), NI_POINTER_INFO_SIZE, false)
+    if vhr != S_OK { return vhr }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let n = count.to_u64()
+    let first = ni_rd_pointer_info(ptr)
+    let batch: Vec<NiPointerInfo> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let pkt = ni_rd_pointer_info(ptr + i * NI_POINTER_INFO_SIZE)
+        if pkt.pointer_id != first.pointer_id {
+            st.ninput.contexts.insert(handle, move ctx)
+            return E_INVALIDARG
+        }
+        batch.push(pkt)
+    }
+    let last = batch[n - 1u64]
+    let reverse = (last.pointer_flags & NI_POINTER_FLAG_DOWN) != 0u32
+        || wrap_sub_u32(first.dw_time, last.dw_time).cast_signed() > 0
+        || first.performance_count > last.performance_count
+    if reverse {
+        for i in 0u64..n {
+            ctx.buffered_packets.push(batch[n - 1u64 - i])
+        }
+    } else {
+        for i in 0u64..n {
+            ctx.buffered_packets.push(batch[i])
+        }
+    }
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_process_buffered(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let outputs: Vec<NiOutput2> = []
+    let dpi = Gaming2Host.get_dpi_for_system()
+    let dbl = Gaming2Host.get_double_click_time()
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let pkts = std.mem.replace(mut ctx.buffered_packets, [])
+    for i in 0u64..pkts.len() {
+        let one: [NiPointerInfo; 1] = [pkts[i]]
+        ni_process_frame(mut ctx, one, mut outputs, dpi, dbl, now_ns)
+    }
+    st.ninput.contexts.insert(handle, move ctx)
+    ni_dispatch_outputs(mut st, handle, outputs.view_of())
+    S_OK
+}
+
+pub fn ni_process_frames(
+    mut st: Gaming2State,
+    handle: u64,
+    entries_count: u32,
+    pointer_count: u32,
+    ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    if entries_count == 0u32 || pointer_count < 1u32 || pointer_count > NI_MAX_TOUCH_COUNT {
+        return E_INVALIDARG
+    }
+    let width = pointer_count.to_u64()
+    let rows = entries_count.to_u64()
+    let .Some(total) = checked_mul_u64(rows, width) else { return E_INVALIDARG }
+    let vhr = validate_guest_elements(ptr, total, NI_POINTER_INFO_SIZE, false)
+    if vhr != S_OK { return vhr }
+    let dpi = Gaming2Host.get_dpi_for_system()
+    let dbl = Gaming2Host.get_double_click_time()
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let packets: Vec<NiPointerInfo> = Vec.with_capacity(total)
+    let expected: Set<u32> = Set.new()
+    for row in 0u64..rows {
+        let seen: Set<u32> = Set.new()
+        for col in 0u64..width {
+            let pkt = ni_rd_pointer_info(ptr + (row * width + col) * NI_POINTER_INFO_SIZE)
+            if !seen.insert(pkt.pointer_id) {
+                st.ninput.contexts.insert(handle, move ctx)
+                return E_INVALIDARG
+            }
+            packets.push(pkt)
+        }
+        if row == 0u64 {
+            expected = move seen
+        } else {
+            let same = seen.len() == expected.len()
+            if same {
+                for id in seen.items_view() {
+                    if !expected.contains(id) {
+                        same = false
+                        break
+                    }
+                }
+            }
+            if !same {
+                st.ninput.contexts.insert(handle, move ctx)
+                return E_INVALIDARG
+            }
+        }
+    }
+    let outputs: Vec<NiOutput2> = []
+    for ri in 0u64..rows {
+        let row = rows - 1u64 - ri
+        let frame: Vec<NiPointerInfo> = Vec.with_capacity(width)
+        for col in 0u64..width {
+            frame.push(packets[row * width + col])
+        }
+        ni_process_frame(mut ctx, frame.view_of(), mut outputs, dpi, dbl, now_ns)
+    }
+    st.ninput.contexts.insert(handle, move ctx)
+    ni_dispatch_outputs(mut st, handle, outputs.view_of())
+    S_OK
+}
+
+pub fn ni_process_inertia(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let out_opt = ctx.gesture.tick(now_ns)
+    st.ninput.contexts.insert(handle, move ctx)
+    if out_opt is .Some(out) {
+        let arr: [NiOutput2; 1] = [out]
+        ni_dispatch_outputs(mut st, handle, arr)
+    }
+    S_OK
+}
+
+pub fn ni_reset(mut st: Gaming2State, handle: u64) -> i32 needs { Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let cb = ctx.callback
+    let fresh = InteractionContext.new(Gaming2Host.get_double_click_time())
+    fresh.callback = cb
+    st.ninput.contexts.insert(handle, move fresh)
+    S_OK
+}
+
+pub fn ni_stop(mut st: Gaming2State, handle: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let outputs: Vec<NiOutput2> = []
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let old_g = std.mem.replace(mut ctx.gesture, NiGesture.empty())
+    ctx.gesture = ni_gesture_cancel(old_g, mut outputs)
+    ctx.buffered_packets.clear()
+    st.ninput.contexts.insert(handle, move ctx)
+    ni_dispatch_outputs(mut st, handle, outputs.view_of())
+    S_OK
+}
+
+pub fn ni_get_state(st: Gaming2State, handle: u64, ptr_info: u64, out_state: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    if out_state == 0u64 { return E_POINTER }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    let s = if ctx.gesture.active() {
+        INTERACTION_STATE_IN_INTERACTION
+    } else if ctx.gesture.pending_tap is .Some(tap) {
+        let interval = Gaming2Host.get_double_click_time()
+        let ok = if ptr_info != 0u64 {
+            let vhr = validate_guest_elements(ptr_info, 1u64, NI_POINTER_INFO_SIZE, false)
+            if vhr != S_OK { return vhr }
+            let info = ni_rd_pointer_info(ptr_info)
+            let dpi = Gaming2Host.get_dpi_for_system()
+            let pos = ni_pointer_coords(ctx.measurement_units, info)
+            tap.matches(info.dw_time, info.pointer_type, info.source_device, pos, 10.0f32 * ni_units_per_dip(ctx.measurement_units, dpi), interval)
+        } else {
+            sat_sub_u64(Gaming2Host.monotonic_time_ns(), tap.completed_ns) / 1_000_000u64 <= interval.to_u64()
+        }
+        if ok { INTERACTION_STATE_POSSIBLE_DOUBLE_TAP } else { INTERACTION_STATE_IDLE }
+    } else {
+        INTERACTION_STATE_IDLE
+    }
+    let _ = guest_wr_u32(out_state, s)
+    S_OK
+}
+
+pub fn ni_set_cross_slide(mut st: Gaming2State, handle: u64, count: u32, params: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return E_HANDLE }
+    if count == 0u32 || count > CROSS_SLIDE_THRESHOLD_COUNT { return E_INVALIDARG }
+    if params == 0u64 { return E_POINTER }
+    let items: Vec<(u32, f32)> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let thr = guest_rd_u32(params + i * 8u64) ?? 0u32
+        let dist = guest_rd_f32(params + i * 8u64 + 4u64) ?? std.f32.NAN
+        if thr >= CROSS_SLIDE_THRESHOLD_COUNT || !std.f32.is_finite(dist) || dist < 0.0f32 {
+            return E_INVALIDARG
+        }
+        items.push((thr, dist))
+    }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    for i in 0u64..items.len() {
+        ctx.cross_slide_params[items[i].0.to_u64()] = items[i].1
+    }
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_get_cross_slide(st: Gaming2State, handle: u64, threshold: u32, out_dist: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return E_HANDLE }
+    if out_dist == 0u64 { return E_POINTER }
+    if threshold >= CROSS_SLIDE_THRESHOLD_COUNT { return E_INVALIDARG }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    let _ = guest_wr_f32(out_dist, ctx.cross_slide_params[threshold.to_u64()])
+    S_OK
+}
+
+pub fn ni_set_recog_param(mut st: Gaming2State, handle: u64, group: u32, param: u32, value: f32) -> i32 {
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let hr = ctx.settings.set(group, param, value)
+    st.ninput.contexts.insert(handle, move ctx)
+    hr
+}
+
+pub fn ni_get_recog_param(st: Gaming2State, handle: u64, group: u32, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    if out_val == 0u64 { return E_POINTER }
+    let .Some(v) = ctx.settings.get(group, param) else { return E_INVALIDARG }
+    let _ = guest_wr_f32(out_val, v)
+    S_OK
+}
+
+pub fn ni_set_inertia_param(mut st: Gaming2State, handle: u64, param: u32, value: f32) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    if param < INERTIA_PARAMETER_TRANSLATION_DECELERATION
+        || param > INERTIA_PARAMETER_EXPANSION_EXPANSION
+        || !std.f32.is_finite(value)
+        || value < 0.0f32
+    {
+        return E_INVALIDARG
+    }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    if value == std.f32.MAX {
+        let _ = ctx.inertia_params.remove(param)
+    } else {
+        let partner = if (param % 2u32) == 0u32 { param - 1u32 } else { param + 1u32 }
+        let _ = ctx.inertia_params.remove(partner)
+        ctx.inertia_params.insert(param, value)
+    }
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_get_inertia_param(st: Gaming2State, handle: u64, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return E_HANDLE }
+    if out_val == 0u64 { return E_POINTER }
+    if param < INERTIA_PARAMETER_TRANSLATION_DECELERATION || param > INERTIA_PARAMETER_EXPANSION_EXPANSION {
+        return E_INVALIDARG
+    }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    let _ = guest_wr_f32(out_val, ctx.inertia_params.get_cloned(param) ?? 0.0f32)
+    S_OK
+}
+
+pub fn ni_set_mouse_wheel_param(mut st: Gaming2State, handle: u64, param: u32, value: f32) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    if param < 1u32 || param > 6u32 || !std.f32.is_finite(value) { return E_INVALIDARG }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    ctx.mouse_wheel_params.insert(param, value)
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+pub fn ni_get_mouse_wheel_param(st: Gaming2State, handle: u64, param: u32, out_val: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return E_HANDLE }
+    if out_val == 0u64 { return E_POINTER }
+    if param < 1u32 || param > 6u32 { return E_INVALIDARG }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    let _ = guest_wr_f32(out_val, ctx.mouse_wheel_params.get_cloned(param) ?? 0.0f32)
+    S_OK
+}
+
+pub fn ni_set_pivot(mut st: Gaming2State, handle: u64, x: f32, y: f32, radius: f32) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(radius) || radius < 0.0f32 {
+        return E_INVALIDARG
+    }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    ctx.pivot_x = x
+    ctx.pivot_y = y
+    ctx.pivot_radius = radius
+    st.ninput.contexts.insert(handle, move ctx)
+    S_OK
+}
+
+/// `NINPUT_2502` / ordinal `2502` (`StopWithTimeInteractionContext`).
+pub fn ni_stop_with_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let in_cb = ni_is_in_callback(st, handle)
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    if in_cb {
+        st.ninput.contexts.insert(handle, move ctx)
+        return E_INTERACTION_CONTEXT_REENTRANT_CALL
+    }
+    let outputs: Vec<NiOutput2> = []
+    match ctx.gesture.tick_guest(low_u32(timestamp_us / 1000u64), now_ns) {
+        .Ok(.Some(out_v)) => {
+            let out = out_v
+            if (out.interaction_flags & INTERACTION_FLAG_END) == 0u32 {
+                out.interaction_flags = out.interaction_flags | INTERACTION_FLAG_END | INTERACTION_FLAG_CANCEL
+            }
+            outputs.push(out)
+            ctx.gesture = NiGesture.empty()
+        }
+        .Ok(.None) => {
+            let old_g = std.mem.replace(mut ctx.gesture, NiGesture.empty())
+            ctx.gesture = ni_gesture_cancel(old_g, mut outputs)
+        }
+        .Err(_) => {
+            st.ninput.contexts.insert(handle, move ctx)
+            return E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP
+        }
+    }
+    ctx.buffered_packets.clear()
+    st.ninput.contexts.insert(handle, move ctx)
+    ni_dispatch_outputs(mut st, handle, outputs.view_of())
+    S_OK
+}
+
+// --- Retail ordinal-only exports (#2500, #2501, #2503, #2504, #2505) ---
+
+pub fn ni_get_inertia_end(
+    st: Gaming2State,
+    handle: u64,
+    out_transform: u64,
+    out_trans_ms: u64,
+    out_rot_ms: u64,
+    out_exp_ms: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    if out_transform != 0u64 {
+        let r = validate_guest_elements(out_transform, 1u64, NI_TRANSFORM_SIZE, true)
+        if r != S_OK { return r }
+    }
+    if out_trans_ms != 0u64 {
+        let r = validate_guest_elements(out_trans_ms, 1u64, 4u64, true)
+        if r != S_OK { return r }
+    }
+    if out_rot_ms != 0u64 {
+        let r = validate_guest_elements(out_rot_ms, 1u64, 4u64, true)
+        if r != S_OK { return r }
+    }
+    if out_exp_ms != 0u64 {
+        let r = validate_guest_elements(out_exp_ms, 1u64, 4u64, true)
+        if r != S_OK { return r }
+    }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    let .Some((end_t, t_ms, r_ms, e_ms)) = ctx.gesture.inertia_end() else { return E_ILLEGAL_METHOD_CALL }
+    if out_transform != 0u64 { ni_wr_transform(out_transform, end_t) }
+    guest_wr_opt_u32(out_trans_ms, t_ms)
+    guest_wr_opt_u32(out_rot_ms, r_ms)
+    guest_wr_opt_u32(out_exp_ms, e_ms)
+    S_OK
+}
+
+pub fn ni_process_inertia_with_time(
+    mut st: Gaming2State,
+    handle: u64,
+    timestamp_us: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    let in_cb = ni_is_in_callback(st, handle)
+    let now_ns = Gaming2Host.monotonic_time_ns()
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    if in_cb {
+        st.ninput.contexts.insert(handle, move ctx)
+        return E_INTERACTION_CONTEXT_REENTRANT_CALL
+    }
+    let res = ctx.gesture.tick_guest(low_u32(timestamp_us / 1000u64), now_ns)
+    st.ninput.contexts.insert(handle, move ctx)
+    match res {
+        .Ok(.Some(out)) => {
+            let arr: [NiOutput2; 1] = [out]
+            ni_dispatch_outputs(mut st, handle, arr)
+            S_OK
+        }
+        .Ok(.None) => S_OK
+        .Err(_) => E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP
+    }
+}
+
+priv fn ni_scale_transform(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32, t: NiTransform) -> NiTransform {
+    let exp_y = (t.expansion * dst_h) / src_h
+    let exp_x = (t.expansion * dst_w) / src_w
+    NiTransform {
+        translation_x: (t.translation_x * dst_w) / src_w
+        translation_y: (t.translation_y * dst_h) / src_h
+        scale: t.scale
+        expansion: (exp_y + exp_x) * 0.5f32
+        rotation: t.rotation
+    }
+}
+
+priv fn ni_scale_velocity(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32, v: NiVelocity) -> NiVelocity {
+    let exp_y = (v.velocity_expansion * dst_h) / src_h
+    let exp_x = (v.velocity_expansion * dst_w) / src_w
+    NiVelocity {
+        velocity_x: (v.velocity_x * dst_w) / src_w
+        velocity_y: (v.velocity_y * dst_h) / src_h
+        velocity_expansion: (exp_y + exp_x) * 0.5f32
+        velocity_angular: v.velocity_angular
+    }
+}
+
+pub fn ni_transform_output(
+    rc_from: u64,
+    rc_to: u64,
+    input: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    let r1 = validate_guest_elements(rc_from, 1u64, NI_RECT_SIZE, false)
+    if r1 != S_OK { return r1 }
+    let r2 = validate_guest_elements(rc_to, 1u64, NI_RECT_SIZE, false)
+    if r2 != S_OK { return r2 }
+    let r3 = validate_guest_elements(input, 1u64, NI_OUTPUT_SIZE, false)
+    if r3 != S_OK { return r3 }
+    let r4 = validate_guest_elements(output, 1u64, NI_OUTPUT_SIZE, true)
+    if r4 != S_OK { return r4 }
+    let .Some(from) = guest_rd_rect(rc_from) else { return E_POINTER }
+    let .Some(to) = guest_rd_rect(rc_to) else { return E_POINTER }
+    if from.left == from.right || from.top == from.bottom || to.left == to.right || to.top == to.bottom {
+        return E_INVALIDARG
+    }
+    let iid = guest_rd_u32(input) ?? 0u32
+    let iflags = guest_rd_u32(input + 4u64) ?? 0u32
+    let itype = guest_rd_u32(input + 8u64) ?? 0u32
+    let ix = guest_rd_f32(input + 12u64) ?? 0.0f32
+    let iy = guest_rd_f32(input + 16u64) ?? 0.0f32
+    let delta = ni_rd_transform(input + 20u64)
+    let cum = ni_rd_transform(input + 40u64)
+    let vel = ni_rd_velocity(input + 60u64)
+    let rails = guest_rd_u32(input + 76u64) ?? 0u32
+
+    let src_w = wrap_sub_i32(from.right, from.left).to_f32()
+    let src_h = wrap_sub_i32(from.bottom, from.top).to_f32()
+    let dst_w = wrap_sub_i32(to.right, to.left).to_f32()
+    let dst_h = wrap_sub_i32(to.bottom, to.top).to_f32()
+    let ox = (ix.to_f64() - from.left.to_f64()).to_f32() * dst_w / src_w + to.left.to_f32()
+    let oy = (iy.to_f64() - from.top.to_f64()).to_f32() * dst_h / src_h + to.top.to_f32()
+    if iid == INTERACTION_ID_MANIPULATION {
+        delta = ni_scale_transform(src_w, src_h, dst_w, dst_h, delta)
+        cum = ni_scale_transform(src_w, src_h, dst_w, dst_h, cum)
+        vel = ni_scale_velocity(src_w, src_h, dst_w, dst_h, vel)
+    }
+    let _ = guest_wr_u32(output, iid)
+    let _ = guest_wr_u32(output + 4u64, iflags)
+    let _ = guest_wr_u32(output + 8u64, itype)
+    let _ = guest_wr_f32(output + 12u64, ox)
+    let _ = guest_wr_f32(output + 16u64, oy)
+    ni_wr_transform(output + 20u64, delta)
+    ni_wr_transform(output + 40u64, cum)
+    ni_wr_velocity(output + 60u64, vel)
+    let _ = guest_wr_u32(output + 76u64, rails)
+    S_OK
+}
+
+pub fn ni_set_inertia_initial_time(mut st: Gaming2State, handle: u64, timestamp_us: u64) -> i32 {
+    if handle == 0u64 { return E_HANDLE }
+    let .Some(ctx) = st.ninput.contexts.remove(handle) else { return E_HANDLE }
+    let ok = ctx.gesture.set_initial_ms(low_u32(timestamp_us / 1000u64))
+    st.ninput.contexts.insert(handle, move ctx)
+    if ok { S_OK } else { E_ILLEGAL_METHOD_CALL }
+}
+
+pub fn ni_output_prediction(
+    st: Gaming2State,
+    handle: u64,
+    frequency: u64,
+    last_input_qpc: u64,
+    last_output_qpc: u64,
+    target_qpc: u64,
+    out_transform: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gaming2Host } {
+    if handle == 0u64 { return E_HANDLE }
+    let vr = validate_guest_elements(out_transform, 1u64, NI_TRANSFORM_SIZE, true)
+    if vr != S_OK { return vr }
+    if frequency == 0u64 || target_qpc < last_input_qpc || target_qpc < last_output_qpc {
+        return E_INVALIDARG
+    }
+    let .Some(ctx) = st.ninput.contexts.get_view(handle) else { return E_HANDLE }
+    if !ni_is_in_callback(st, handle) { return E_ILLEGAL_METHOD_CALL }
+    let dt_ms = mul_1000_div_u64_sat(target_qpc - last_input_qpc, frequency)
+    ni_wr_transform(out_transform, ctx.gesture.predict(dt_ms.to_f64()))
+    S_OK
+}
