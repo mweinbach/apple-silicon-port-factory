@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite.rs and
+// crates/win32-rt/src/misc/mfreadwrite/{media_sink,writer,muxer}.rs.
+// Media-sink semantics adapted from Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free state (`MfreadwriteExtState`), sealed COM vtable page,
+/// `GuestHeap` COM face allocator, and inspection helpers for
+/// `win32_mfreadwrite_ext`.
+///
+/// Zero new `port_guest_mem` TLS or process-global slots, and zero top-byte
+/// handle tags. Every guest-visible COM interface pointer maps through
+/// `MfreadwriteExtState.objects` using its exact `GuestHeap` VA.
+namespace win32_mfreadwrite_ext
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+}
+
+/// Owned, global-free state backing `MFCreateSinkWriterFromMediaSink`,
+/// `MFCreateSinkWriterFromURL`, `Mp4Sink`, and all synthetic COM objects in
+/// `win32_mfreadwrite_ext`. Call `.destroy()` when finished (idempotent).
+pub struct MfreadwriteExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv next_id: u32
+    priv call_depth: u32
+    priv objects: Map<u64, ComFace>
+    priv ms_writers: Map<u32, MediaSinkWriterObj>
+    priv callbacks: Map<u32, AsyncCallbackObj>
+    priv url_writers: Map<u32, UrlWriterObj>
+    priv mp4_sinks: Map<u32, Mp4SinkState>
+    priv destroyed: bool
+}
+
+/// Construct an `MfreadwriteExtState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn MfreadwriteExtState.new() -> MfreadwriteExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    MfreadwriteExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct an `MfreadwriteExtState` whose sealed COM vtables embed dispatch
+/// tokens rooted at `(dispatch_base, dispatch_stride)`.
+pub fn MfreadwriteExtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> MfreadwriteExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 {
+        fail .NullDispatchBase
+    }
+    if dispatch_stride == 0u64 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + i * 8u64, token)?
+        }
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    MfreadwriteExtState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        heap: move heap
+        next_id: 1u32
+        call_depth: 0u32
+        objects: Map.new()
+        ms_writers: Map.new()
+        callbacks: Map.new()
+        url_writers: Map.new()
+        mp4_sinks: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `MfreadwriteExtState.destroy()` has run.
+pub fn MfreadwriteExtState.is_destroyed(state: MfreadwriteExtState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live synthetic COM interface face VAs.
+pub fn MfreadwriteExtState.live_face_count(state: MfreadwriteExtState) -> u64 {
+    state.objects.len()
+}
+
+/// Release host file/encoder handles and foreign COM refs held by remaining
+/// objects using `MfreadwriteExtHost`, then unmap the vtable page and owned
+/// `GuestHeap`. Idempotent.
+pub fn MfreadwriteExtState.destroy_with_host(
+    mut state: MfreadwriteExtState,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed {
+        return
+    }
+    // Drain URL writers (close host files/encoders & release COM refs without auto-finalize).
+    let url_ids = clone_u32_keys(state.url_writers.keys_view())
+    for i in 0u64..url_ids.len() {
+        if state.url_writers.remove(url_ids[i]) is .Some(w) {
+            url_writer_force_release(mut state, move w)
+        }
+    }
+    // Drain standalone Mp4Sinks.
+    let mp4_ids = clone_u32_keys(state.mp4_sinks.keys_view())
+    for i in 0u64..mp4_ids.len() {
+        if state.mp4_sinks.remove(mp4_ids[i]) is .Some(s) {
+            muxer_close_target(mut state, move s.muxer.target)
+        }
+    }
+    // Drain media-sink writers & callbacks.
+    let cb_ids = clone_u32_keys(state.callbacks.keys_view())
+    for i in 0u64..cb_ids.len() {
+        if state.callbacks.remove(cb_ids[i]) is .Some(cb) {
+            if cb.finalize_sink_va != 0u64 {
+                com_release(mut state, cb.finalize_sink_va)
+            }
+        }
+    }
+    let ms_ids = clone_u32_keys(state.ms_writers.keys_view())
+    for i in 0u64..ms_ids.len() {
+        if state.ms_writers.remove(ms_ids[i]) is .Some(w) {
+            ms_writer_release_resources(mut state, move w, true)
+        }
+    }
+    state.destroy_memory_only()
+}
+
+/// Unmap the sealed static vtable page and owned `GuestHeap`, clearing all
+/// tracked COM objects and tables. Idempotent.
+///
+/// Use `destroy_with_host()` when tearing down with an active host that owns
+/// open output files or hardware encoder handles.
+pub fn MfreadwriteExtState.destroy(
+    mut state: MfreadwriteExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    state.destroy_memory_only()
+}
+
+priv fn MfreadwriteExtState.destroy_memory_only(
+    mut state: MfreadwriteExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.objects.clear()
+    state.ms_writers.clear()
+    state.callbacks.clear()
+    state.url_writers.clear()
+    state.mp4_sinks.clear()
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// Inspect the current `MediaSinkPhase` of a live media-sink writer COM VA.
+pub fn media_sink_phase(state: MfreadwriteExtState, writer_va: u64) -> Option<MediaSinkPhase> {
+    let .Some(face) = lookup_face(state, writer_va, KIND_MEDIA_SINK_WRITER) else { return .None }
+    if state.ms_writers.get_view(face.id) is .Some(w) {
+        return .Some(w.phase)
+    }
+    .None
+}
+
+/// Inspect the sticky `HRESULT` status of a live media-sink writer COM VA.
+pub fn media_sink_status(state: MfreadwriteExtState, writer_va: u64) -> Option<i32> {
+    let .Some(face) = lookup_face(state, writer_va, KIND_MEDIA_SINK_WRITER) else { return .None }
+    if state.ms_writers.get_view(face.id) is .Some(w) {
+        return .Some(w.status)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal ID, vtable, heap, and COM face helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_u32_keys(keys: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+priv fn alloc_id(mut state: MfreadwriteExtState) -> u32 {
+    let id = state.next_id
+    state.next_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: MfreadwriteExtState, base: u64) -> u64 {
+    state.static_page_va + base * 8u64
+}
+
+priv fn heap_alloc_zero(mut state: MfreadwriteExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    (try state.heap.alloc(HEAP_ZERO_MEMORY, sz)).ok() ?? 0u64
+}
+
+priv fn heap_free_raw(mut state: MfreadwriteExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 {
+        let _ = (try state.heap.free(ptr)).is_ok()
+    }
+}
+
+priv fn alloc_com_face(
+    mut state: MfreadwriteExtState,
+    kind: u32,
+    id: u32,
+    vtbl_base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let face_va = heap_alloc_zero(mut state, 8u64)
+    if face_va == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(face_va, vtbl_va(state, vtbl_base))
+    state.objects.insert(face_va, ComFace { kind, id })
+    .Some(face_va)
+}
+
+priv fn free_com_face(
+    mut state: MfreadwriteExtState,
+    face_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if face_va == 0u64 { return }
+    let _ = state.objects.remove(face_va)
+    heap_free_raw(mut state, face_va)
+}
+
+priv fn lookup_face(state: MfreadwriteExtState, this_va: u64, kind: u32) -> Option<ComFace> {
+    let .Some(f) = state.objects.lookup(this_va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f)
+}

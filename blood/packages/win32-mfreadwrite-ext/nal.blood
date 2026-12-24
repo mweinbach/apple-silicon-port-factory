@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/{muxer,writer}.rs.
+// Package also integrates Wine 12.0-rc2 dlls/mfreadwrite/writer.c semantics,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// H.264 / HEVC Annex-B, AVCC, HVCC, RBSP, and ITU-T H.265 `profile_tier_level`
+/// bitstream parsing and framing helpers, plus `MF_MT_MPEG_SEQUENCE_HEADER` and
+/// `MF_MT_USER_DATA` (`HEAACWAVEINFO`) parsers.
+namespace win32_mfreadwrite_ext
+
+/// Return the declared NAL length-prefix width (`1`, `2`, or `4` bytes) from
+/// an ISO 14496-15 `avcC` record (`lengthSizeMinusOne = avcc[4] & 0x03`).
+/// Returns `.None` if malformed or using the invalid 3-byte value.
+pub fn avcc_nal_length_size(avcc: [u8]) -> Option<u64> {
+    if avcc.len() < 5u64 { return .None }
+    match (avcc[4u64] & 0x03u8) + 1u8 {
+        1u8 => .Some(1u64)
+        2u8 => .Some(2u64)
+        4u8 => .Some(4u64)
+        _ => .None
+    }
+}
+
+/// Return the declared NAL length-prefix width (`1`, `2`, or `4` bytes) from
+/// an ISO 14496-15 `hvcC` record (`lengthSizeMinusOne = hvcc[21] & 0x03`).
+/// Returns `.None` if malformed or using the invalid 3-byte value.
+pub fn hvcc_nal_length_size(hvcc: [u8]) -> Option<u64> {
+    if hvcc.len() < 22u64 { return .None }
+    match (hvcc[21u64] & 0x03u8) + 1u8 {
+        1u8 => .Some(1u64)
+        2u8 => .Some(2u64)
+        4u8 => .Some(4u64)
+        _ => .None
+    }
+}
+
+/// Split an exact, non-empty sequence of `len_size`-byte (`1`, `2`, or `4`)
+/// big-endian length-prefixed NAL units into copied raw NAL vectors.
+/// Returns `.None` if empty, truncated, unsupported `len_size`, or zero-length.
+pub fn split_length_prefixed_nals_with_size(data: [u8], len_size: u64) -> Option<Vec<Vec<u8>>> {
+    if (len_size != 1u64 && len_size != 2u64 && len_size != 4u64) || data.len() <= len_size {
+        return .None
+    }
+    let nals: Vec<Vec<u8>> = []
+    let off: u64 = 0u64
+    while off < data.len() {
+        if off + len_size > data.len() { return .None }
+        let nal_len: u64 = if len_size == 1u64 {
+            data[off].to_u64()
+        } else if len_size == 2u64 {
+            rd_u16_be(data, off).to_u64()
+        } else {
+            rd_u32_be(data, off).to_u64()
+        }
+        if nal_len == 0u64 { return .None }
+        off += len_size
+        if nal_len > data.len() - off { return .None }
+        nals.push(vec_slice_copy(data, off, off + nal_len))
+        off += nal_len
+    }
+    if nals.is_empty() { .None } else { .Some(move nals) }
+}
+
+/// Split an exact, non-empty sequence of 4-byte big-endian length-prefixed NAL units.
+pub fn split_length_prefixed_nals(data: [u8]) -> Option<Vec<Vec<u8>>> {
+    split_length_prefixed_nals_with_size(data, 4u64)
+}
+
+/// Fast non-allocating check matching `split_length_prefixed_nals(data).is_some()`.
+priv fn is_valid_length_prefixed_nals(data: [u8]) -> bool {
+    if data.len() <= 4u64 { return false }
+    let off: u64 = 0u64
+    let count: u64 = 0u64
+    while off < data.len() {
+        if off + 4u64 > data.len() { return false }
+        let nal_len = rd_u32_be(data, off).to_u64()
+        if nal_len == 0u64 { return false }
+        off += 4u64
+        if nal_len > data.len() - off { return false }
+        off += nal_len
+        count += 1u64
+    }
+    count > 0u64
+}
+
+/// Encode raw NAL vectors with 4-byte big-endian length prefixes.
+priv fn write_nals_4byte(nals: [Vec<u8>]) -> Result<Vec<u8>, i32> {
+    let total: u64 = 0u64
+    for i in 0u64..nals.len() {
+        let n = nals[i].len()
+        if n > 0u64 { total = sat_add_u64(total, 4u64 + n) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..nals.len() {
+        let nal = nals[i].view_of()
+        if nal.is_empty() { continue }
+        if nal.len() > U32_MAX_U64 { return .Err(E_INVALIDARG) }
+        push_u32_be(mut out, nal.len().to_u32())
+        push_slice(mut out, nal)
+    }
+    .Ok(move out)
+}
+
+/// Return `true` iff `data` begins with an Annex-B start code (`00 00 00 01`,
+/// or `00 00 01` when `data` is not a valid 4-byte length-prefixed NAL sequence
+/// such as a single 256..=511-byte NAL `00 00 01 XX`).
+pub fn has_annex_b_start_code(data: [u8]) -> bool {
+    if data.len() >= 4u64 && data[0u64] == 0u8 && data[1u64] == 0u8 && data[2u64] == 0u8 && data[3u64] == 1u8 {
+        return true
+    }
+    if data.len() >= 3u64 && data[0u64] == 0u8 && data[1u64] == 0u8 && data[2u64] == 1u8 {
+        return !is_valid_length_prefixed_nals(data)
+    }
+    false
+}
+
+/// Extract raw SPS and PPS NAL units from an ISO 14496-15 `avcC` record.
+pub fn extract_param_sets_from_avcc(avcc: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if avcc.len() < 7u64 { return out }
+    let off: u64 = 5u64
+    let num_sps = (avcc[off] & 0x1Fu8).to_u64()
+    off += 1u64
+    for _ in 0u64..num_sps {
+        if off + 2u64 > avcc.len() { return out }
+        let len = rd_u16_be(avcc, off).to_u64()
+        off += 2u64
+        if off + len > avcc.len() { return out }
+        if len > 0u64 { out.push(vec_slice_copy(avcc, off, off + len)) }
+        off += len
+    }
+    if off >= avcc.len() { return out }
+    let num_pps = avcc[off].to_u64()
+    off += 1u64
+    for _ in 0u64..num_pps {
+        if off + 2u64 > avcc.len() { return out }
+        let len = rd_u16_be(avcc, off).to_u64()
+        off += 2u64
+        if off + len > avcc.len() { return out }
+        if len > 0u64 { out.push(vec_slice_copy(avcc, off, off + len)) }
+        off += len
+    }
+    out
+}
+
+/// Extract raw VPS/SPS/PPS NAL units from an ISO 14496-15 `hvcC` record.
+pub fn extract_param_sets_from_hvcc(hvcc: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if hvcc.len() < 23u64 { return out }
+    let num_arrays = hvcc[22u64].to_u64()
+    let off: u64 = 23u64
+    for _ in 0u64..num_arrays {
+        if off + 3u64 > hvcc.len() { return out }
+        let nal_type = hvcc[off] & 0x3Fu8
+        let num_nalus = rd_u16_be(hvcc, off + 1u64).to_u64()
+        off += 3u64
+        for _ in 0u64..num_nalus {
+            if off + 2u64 > hvcc.len() { return out }
+            let len = rd_u16_be(hvcc, off).to_u64()
+            off += 2u64
+            if off + len > hvcc.len() { return out }
+            if len > 0u64 && nal_type >= 32u8 && nal_type <= 34u8 {
+                out.push(vec_slice_copy(hvcc, off, off + len))
+            }
+            off += len
+        }
+    }
+    out
+}
+
+priv fn push_start_code(mut out: Vec<u8>) {
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)
+}
+
+/// Convert raw NAL units to Annex-B (`00 00 00 01`), prepending missing `param_sets`.
+pub fn convert_nals_to_annex_b(nals: [Vec<u8>], param_sets: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0u64
+    for i in 0u64..nals.len() { total = sat_add_u64(total, 4u64 + nals[i].len()) }
+    for i in 0u64..param_sets.len() { total = sat_add_u64(total, 4u64 + param_sets[i].len()) }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..param_sets.len() {
+        let ps = param_sets[i].view_of()
+        if !ps.is_empty() && !vec_contains_bytes(nals, ps) {
+            push_start_code(mut out)
+            push_slice(mut out, ps)
+        }
+    }
+    for i in 0u64..nals.len() {
+        push_start_code(mut out)
+        push_slice(mut out, nals[i].view_of())
+    }
+    out
+}
+
+/// Prepend any missing parameter sets as Annex-B NAL units before an existing
+/// Annex-B access unit. Returns `.None` if all are already in `existing_nals`.
+pub fn prepend_missing_param_sets_annex_b(
+    data: [u8],
+    existing_nals: [Vec<u8>],
+    param_sets: [Vec<u8>],
+) -> Option<Vec<u8>> {
+    let missing_idx: Vec<u64> = []
+    let prefix_len: u64 = 0u64
+    for i in 0u64..param_sets.len() {
+        let ps = param_sets[i].view_of()
+        if !ps.is_empty() && !vec_contains_bytes(existing_nals, ps) {
+            missing_idx.push(i)
+            prefix_len = sat_add_u64(prefix_len, 4u64 + ps.len())
+        }
+    }
+    if missing_idx.is_empty() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(sat_add_u64(prefix_len, data.len()))
+    for i in 0u64..missing_idx.len() {
+        let ps = param_sets[missing_idx[i]].view_of()
+        push_start_code(mut out)
+        push_slice(mut out, ps)
+    }
+    push_slice(mut out, data)
+    .Some(move out)
+}
+
+priv fn append_unique_param_sets(mut params: Vec<Vec<u8>>, extra: [Vec<u8>]) {
+    for i in 0u64..extra.len() {
+        let ps = extra[i].view_of()
+        if !ps.is_empty() && !vec_contains_bytes(params.view_of(), ps) {
+            params.push(vec_clone_u8(ps))
+        }
+    }
+}
+
+/// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units.
+pub fn split_annex_b_nals(data: [u8]) -> Vec<Vec<u8>> {
+    let starts: Vec<(u64, u64)> = []
+    let i: u64 = 0u64
+    while i + 2u64 < data.len() {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 {
+            if data[i + 2u64] == 1u8 {
+                starts.push((i, i + 3u64))
+                i += 3u64
+                continue
+            } else if i + 3u64 < data.len() && data[i + 2u64] == 0u8 && data[i + 3u64] == 1u8 {
+                starts.push((i, i + 4u64))
+                i += 4u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    let nals: Vec<Vec<u8>> = Vec.with_capacity(starts.len())
+    for idx in 0u64..starts.len() {
+        let (_, payload_start) = starts[idx]
+        let payload_end = if idx + 1u64 < starts.len() {
+            let (next_sc, _) = starts[idx + 1u64]
+            next_sc
+        } else {
+            data.len()
+        }
+        if payload_start < payload_end {
+            nals.push(vec_slice_copy(data, payload_start, payload_end))
+        }
+    }
+    nals
+}
+
+/// Strip ITU-T H.264/H.265 emulation prevention bytes (`0x00 0x00 0x03`).
+pub fn nal_to_rbsp(nal_payload: [u8]) -> Vec<u8> {
+    let rbsp: Vec<u8> = Vec.with_capacity(nal_payload.len())
+    let zeros: u8 = 0u8
+    for i in 0u64..nal_payload.len() {
+        let b = nal_payload[i]
+        if zeros >= 2u8 && b == 0x03u8 {
+            zeros = 0u8
+            continue
+        }
+        rbsp.push(b)
+        zeros = if b == 0u8 {
+            if zeros < 255u8 { zeros + 1u8 } else { 255u8 }
+        } else {
+            0u8
+        }
+    }
+    rbsp
+}
+
+// ---------------------------------------------------------------------------
+// ITU-T H.265 (HEVC) BitReader, PTL, VPS, SPS, and `hvcC` builder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct BitCursor {
+    bit_pos: u64
+}
+
+priv fn br_remaining(data: [u8], c: BitCursor) -> u64 {
+    sat_sub_u64(sat_mul_u64(data.len(), 8u64), c.bit_pos)
+}
+
+priv fn br_read_bit(data: [u8], mut c: BitCursor) -> Option<u32> {
+    if c.bit_pos >= sat_mul_u64(data.len(), 8u64) { return .None }
+    let byte = data[c.bit_pos >> 3u64]
+    let shift = (7u64 - (c.bit_pos & 7u64)).to_u8()
+    c.bit_pos += 1u64
+    .Some(((byte >> shift) & 1u8).to_u32())
+}
+
+priv fn br_read_bits(data: [u8], mut c: BitCursor, n: u8) -> Option<u32> {
+    if n > 32u8 || n.to_u64() > br_remaining(data, c) { return .None }
+    let val: u32 = 0u32
+    for _ in 0u64..n.to_u64() {
+        let .Some(bit) = br_read_bit(data, mut c) else { return .None }
+        val = (val << 1u32) | bit
+    }
+    .Some(val)
+}
+
+priv fn br_skip_bits(data: [u8], mut c: BitCursor, n: u64) -> bool {
+    if n > br_remaining(data, c) { return false }
+    c.bit_pos += n
+    true
+}
+
+priv fn br_read_ue(data: [u8], mut c: BitCursor) -> Option<u32> {
+    let leading_zeros: u8 = 0u8
+    while true {
+        let .Some(bit) = br_read_bit(data, mut c) else { return .None }
+        if bit != 0u32 { break }
+        leading_zeros += 1u8
+        if leading_zeros > 31u8 { return .None }
+    }
+    if leading_zeros == 0u8 { return .Some(0u32) }
+    let .Some(suffix) = br_read_bits(data, mut c, leading_zeros) else { return .None }
+    let val = ((1u64 << leading_zeros.to_u64()) - 1u64) + suffix.to_u64()
+    if val > U32_MAX_U64 { return .None }
+    .Some(val.to_u32())
+}
+
+@derive(Copy, Eq)
+priv struct HevcPtl {
+    profile_space: u8
+    tier_flag: u8
+    profile_idc: u8
+    profile_compatibility_flags: u32
+    constraint_flags: [u8; 6]
+    level_idc: u8
+}
+
+@derive(Copy, Eq)
+priv struct HevcSpsInfo {
+    ptl: HevcPtl
+    num_temporal_layers: u8
+    temporal_id_nested: u8
+    chroma_format_idc: u8
+    bit_depth_luma_minus8: u8
+    bit_depth_chroma_minus8: u8
+}
+
+priv fn parse_hevc_ptl(data: [u8], mut c: BitCursor, max_sub_layers_minus1: u8) -> Option<HevcPtl> {
+    let .Some(ps) = br_read_bits(data, mut c, 2u8) else { return .None }
+    let .Some(tf) = br_read_bits(data, mut c, 1u8) else { return .None }
+    let .Some(pi) = br_read_bits(data, mut c, 5u8) else { return .None }
+    let .Some(pcf) = br_read_bits(data, mut c, 32u8) else { return .None }
+    let cf: [u8; 6] = [0u8; 6]
+    for i in 0u64..6u64 {
+        let .Some(b) = br_read_bits(data, mut c, 8u8) else { return .None }
+        cf[i] = b.to_u8()
+    }
+    let .Some(li) = br_read_bits(data, mut c, 8u8) else { return .None }
+
+    let n_sub = min_u64(max_sub_layers_minus1.to_u64(), 7u64)
+    let sub_prof: [bool; 7] = [false; 7]
+    let sub_lvl: [bool; 7] = [false; 7]
+    for i in 0u64..n_sub {
+        let .Some(sp) = br_read_bit(data, mut c) else { return .None }
+        let .Some(sl) = br_read_bit(data, mut c) else { return .None }
+        sub_prof[i] = sp != 0u32
+        sub_lvl[i] = sl != 0u32
+    }
+    if n_sub > 0u64 {
+        for _ in n_sub..8u64 {
+            if !br_skip_bits(data, mut c, 2u64) { return .None }
+        }
+    }
+    for i in 0u64..n_sub {
+        if sub_prof[i] {
+            if !br_skip_bits(data, mut c, 88u64) { return .None }
+        }
+        if sub_lvl[i] {
+            if !br_skip_bits(data, mut c, 8u64) { return .None }
+        }
+    }
+
+    .Some(HevcPtl {
+        profile_space: ps.to_u8()
+        tier_flag: tf.to_u8()
+        profile_idc: pi.to_u8()
+        profile_compatibility_flags: pcf
+        constraint_flags: cf
+        level_idc: li.to_u8()
+    })
+}
+
+priv fn parse_hevc_vps(nal: [u8]) -> Option<(HevcPtl, u8, u8)> {
+    if nal.len() < 3u64 || ((nal[0u64] >> 1u8) & 0x3Fu8) != 32u8 { return .None }
+    let rbsp = nal_to_rbsp(nal[2u64..nal.len()])
+    let data = rbsp.view_of()
+    let c = BitCursor { bit_pos: 0u64 }
+    if !br_skip_bits(data, mut c, 12u64) { return .None } // vps_id(4) + flags(2) + max_layers(6)
+    let .Some(max_sub) = br_read_bits(data, mut c, 3u8) else { return .None }
+    let .Some(nested) = br_read_bits(data, mut c, 1u8) else { return .None }
+    if !br_skip_bits(data, mut c, 16u64) { return .None } // reserved 0xffff
+    let .Some(ptl) = parse_hevc_ptl(data, mut c, max_sub.to_u8()) else { return .None }
+    let layers = min_u32(max_sub + 1u32, 7u32).to_u8()
+    .Some((ptl, layers, nested.to_u8()))
+}
+
+priv fn parse_hevc_sps(nal: [u8]) -> Option<HevcSpsInfo> {
+    if nal.len() < 3u64 || ((nal[0u64] >> 1u8) & 0x3Fu8) != 33u8 { return .None }
+    let rbsp = nal_to_rbsp(nal[2u64..nal.len()])
+    let data = rbsp.view_of()
+    let c = BitCursor { bit_pos: 0u64 }
+    if !br_skip_bits(data, mut c, 4u64) { return .None }
+    let .Some(max_sub) = br_read_bits(data, mut c, 3u8) else { return .None }
+    let .Some(nested) = br_read_bits(data, mut c, 1u8) else { return .None }
+    let .Some(ptl) = parse_hevc_ptl(data, mut c, max_sub.to_u8()) else { return .None }
+    if br_read_ue(data, mut c).is_none() { return .None } // sps_id
+    let .Some(chroma) = br_read_ue(data, mut c) else { return .None }
+    if chroma > 3u32 { return .None }
+    if chroma == 3u32 {
+        if !br_skip_bits(data, mut c, 1u64) { return .None }
+    }
+    if br_read_ue(data, mut c).is_none() { return .None } // pic_width
+    if br_read_ue(data, mut c).is_none() { return .None } // pic_height
+    let .Some(conf_win) = br_read_bit(data, mut c) else { return .None }
+    if conf_win != 0u32 {
+        if br_read_ue(data, mut c).is_none() { return .None }
+        if br_read_ue(data, mut c).is_none() { return .None }
+        if br_read_ue(data, mut c).is_none() { return .None }
+        if br_read_ue(data, mut c).is_none() { return .None }
+    }
+    let .Some(bd_luma) = br_read_ue(data, mut c) else { return .None }
+    let .Some(bd_chroma) = br_read_ue(data, mut c) else { return .None }
+    if bd_luma > 7u32 || bd_chroma > 7u32 { return .None }
+    .Some(HevcSpsInfo {
+        ptl
+        num_temporal_layers: min_u32(max_sub + 1u32, 7u32).to_u8()
+        temporal_id_nested: nested.to_u8()
+        chroma_format_idc: chroma.to_u8()
+        bit_depth_luma_minus8: bd_luma.to_u8()
+        bit_depth_chroma_minus8: bd_chroma.to_u8()
+    })
+}
+
+@derive(Copy, Eq)
+priv struct HvccMergeAcc {
+    ptl_seen: bool
+    profile_space: u8
+    tier_flag: u8
+    profile_idc: u8
+    compat_flags: u32
+    constraint_flags: [u8; 6]
+    level_idc: u8
+    num_temporal_layers: u8
+    temporal_id_nested: u8
+}
+
+priv fn hvcc_merge_ptl(mut acc: HvccMergeAcc, ptl: HevcPtl, layers: u8, nested: u8) {
+    let clamped_layers = if layers > 7u8 { 7u8 } else { layers }
+    if !acc.ptl_seen {
+        acc.profile_space = ptl.profile_space
+        acc.tier_flag = ptl.tier_flag
+        acc.profile_idc = ptl.profile_idc
+        acc.compat_flags = ptl.profile_compatibility_flags
+        acc.constraint_flags = ptl.constraint_flags
+        acc.level_idc = ptl.level_idc
+        acc.num_temporal_layers = clamped_layers
+        acc.temporal_id_nested = nested & 1u8
+        acc.ptl_seen = true
+        return
+    }
+    acc.profile_space = ptl.profile_space
+    if acc.tier_flag < ptl.tier_flag {
+        acc.level_idc = ptl.level_idc
+    } else if acc.tier_flag == ptl.tier_flag && ptl.level_idc > acc.level_idc {
+        acc.level_idc = ptl.level_idc
+    }
+    if ptl.tier_flag > acc.tier_flag { acc.tier_flag = ptl.tier_flag }
+    if ptl.profile_idc > acc.profile_idc { acc.profile_idc = ptl.profile_idc }
+    acc.compat_flags = acc.compat_flags & ptl.profile_compatibility_flags
+    for i in 0u64..6u64 {
+        acc.constraint_flags[i] = acc.constraint_flags[i] & ptl.constraint_flags[i]
+    }
+    if clamped_layers > acc.num_temporal_layers { acc.num_temporal_layers = clamped_layers }
+    acc.temporal_id_nested = acc.temporal_id_nested & (nested & 1u8)
+}
+
+priv fn push_hvcc_array(mut out: Vec<u8>, nal_type: u8, list: [Vec<u8>]) {
+    if list.is_empty() { return }
+    out.push(0x80u8 | (nal_type & 0x3Fu8)) // array_completeness = 1
+    let cnt = min_u64(list.len(), 0xFFFFu64)
+    push_u16_be(mut out, cnt.to_u16())
+    for i in 0u64..cnt {
+        let nal = list[i].view_of()
+        let len = min_u64(nal.len(), 0xFFFFu64)
+        push_u16_be(mut out, len.to_u16())
+        push_slice(mut out, nal[0u64..len])
+    }
+}
+
+/// Build an ISO 14496-15 `hvcC` configuration record from raw HEVC VPS/SPS/PPS
+/// NAL units, deriving profile/tier/level, compatibility/constraint flags,
+/// chroma format, bit depths, and temporal-layer metadata from parsed headers.
+pub fn build_hvcc_from_param_sets(
+    vps_list: [Vec<u8>],
+    sps_list: [Vec<u8>],
+    pps_list: [Vec<u8>],
+) -> Option<Vec<u8>> {
+    if sps_list.is_empty() { return .None }
+    let acc = HvccMergeAcc {
+        ptl_seen: false
+        profile_space: 0u8
+        tier_flag: 0u8
+        profile_idc: 0u8
+        compat_flags: 0xFFFF_FFFFu32
+        constraint_flags: [0xFFu8; 6]
+        level_idc: 0u8
+        num_temporal_layers: 0u8
+        temporal_id_nested: 1u8
+    }
+    let sps_seen = false
+    let chroma_format_idc: u8 = 0u8
+    let bit_depth_luma_minus8: u8 = 0u8
+    let bit_depth_chroma_minus8: u8 = 0u8
+
+    for i in 0u64..vps_list.len() {
+        if parse_hevc_vps(vps_list[i].view_of()) is .Some((ptl, layers, nested)) {
+            hvcc_merge_ptl(mut acc, ptl, layers, nested)
+        }
+    }
+    for i in 0u64..sps_list.len() {
+        if parse_hevc_sps(sps_list[i].view_of()) is .Some(info) {
+            hvcc_merge_ptl(mut acc, info.ptl, info.num_temporal_layers, info.temporal_id_nested)
+            chroma_format_idc = info.chroma_format_idc
+            bit_depth_luma_minus8 = info.bit_depth_luma_minus8
+            bit_depth_chroma_minus8 = info.bit_depth_chroma_minus8
+            sps_seen = true
+        }
+    }
+    if !sps_seen || !acc.ptl_seen { return .None }
+
+    let num_arrays: u8 = 0u8
+    if !vps_list.is_empty() { num_arrays += 1u8 }
+    if !sps_list.is_empty() { num_arrays += 1u8 }
+    if !pps_list.is_empty() { num_arrays += 1u8 }
+
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    out.push(1u8) // configurationVersion
+    out.push(
+        ((acc.profile_space & 0x03u8) << 6u8)
+            | ((acc.tier_flag & 0x01u8) << 5u8)
+            | (acc.profile_idc & 0x1Fu8),
+    )
+    push_u32_be(mut out, acc.compat_flags)
+    for i in 0u64..6u64 { out.push(acc.constraint_flags[i]) }
+    out.push(acc.level_idc)
+    push_u16_be(mut out, 0xF000u16) // min_spatial_segmentation_idc = 0
+    out.push(0xFCu8) // parallelismType = 0
+    out.push(0xFCu8 | (chroma_format_idc & 0x03u8))
+    out.push(0xF8u8 | (bit_depth_luma_minus8 & 0x07u8))
+    out.push(0xF8u8 | (bit_depth_chroma_minus8 & 0x07u8))
+    push_u16_be(mut out, 0u16) // avgFrameRate = 0
+    out.push(((acc.num_temporal_layers & 0x07u8) << 3u8) | ((acc.temporal_id_nested & 0x01u8) << 2u8) | 0x03u8)
+    out.push(num_arrays)
+    push_hvcc_array(mut out, 32u8, vps_list)
+    push_hvcc_array(mut out, 33u8, sps_list)
+    push_hvcc_array(mut out, 34u8, pps_list)
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter-set collection, MP4 normalization, and sequence-header parsing
+// ---------------------------------------------------------------------------
+
+priv fn collect_h264_param_sets_from_nals(
+    nals: [Vec<u8>],
+    mut sps_list: Vec<Vec<u8>>,
+    mut pps_list: Vec<Vec<u8>>,
+    is_keyframe: bool,
+) -> bool {
+    let key = is_keyframe
+    for i in 0u64..nals.len() {
+        let nal = nals[i].view_of()
+        if nal.is_empty() { continue }
+        let ntype = nal[0u64] & 0x1Fu8
+        if ntype == 7u8 {
+            if !vec_contains_bytes(sps_list.view_of(), nal) { sps_list.push(vec_clone_u8(nal)) }
+        } else if ntype == 8u8 {
+            if !vec_contains_bytes(pps_list.view_of(), nal) { pps_list.push(vec_clone_u8(nal)) }
+        } else if ntype == 5u8 {
+            key = true
+        }
+    }
+    key
+}
+
+priv fn collect_hevc_param_sets_from_nals(
+    nals: [Vec<u8>],
+    mut vps_list: Vec<Vec<u8>>,
+    mut sps_list: Vec<Vec<u8>>,
+    mut pps_list: Vec<Vec<u8>>,
+    is_keyframe: bool,
+) -> bool {
+    let key = is_keyframe
+    for i in 0u64..nals.len() {
+        let nal = nals[i].view_of()
+        if nal.is_empty() { continue }
+        let ntype = (nal[0u64] >> 1u8) & 0x3Fu8
+        if ntype == 32u8 {
+            if !vec_contains_bytes(vps_list.view_of(), nal) { vps_list.push(vec_clone_u8(nal)) }
+        } else if ntype == 33u8 {
+            if !vec_contains_bytes(sps_list.view_of(), nal) { sps_list.push(vec_clone_u8(nal)) }
+        } else if ntype == 34u8 {
+            if !vec_contains_bytes(pps_list.view_of(), nal) { pps_list.push(vec_clone_u8(nal)) }
+        } else if ntype >= 16u8 && ntype <= 21u8 {
+            key = true
+        }
+    }
+    key
+}
+
+priv fn encode_nals_4byte_skip_huge(nals: [Vec<u8>], hint_cap: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(sat_add_u64(hint_cap, nals.len() * 4u64))
+    for i in 0u64..nals.len() {
+        let nal = nals[i].view_of()
+        if nal.is_empty() || nal.len() > U32_MAX_U64 { continue }
+        push_u32_be(mut out, nal.len().to_u32())
+        push_slice(mut out, nal)
+    }
+    out
+}
+
+priv fn normalize_h264_for_mp4(
+    data: [u8],
+    mut sps_list: Vec<Vec<u8>>,
+    mut pps_list: Vec<Vec<u8>>,
+    is_keyframe: bool,
+) -> (Vec<u8>, bool) {
+    if !has_annex_b_start_code(data) {
+        return (vec_clone_u8(data), is_keyframe)
+    }
+    let nals = split_annex_b_nals(data)
+    let key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps_list, mut pps_list, is_keyframe)
+    (encode_nals_4byte_skip_huge(nals.view_of(), data.len()), key)
+}
+
+priv fn normalize_hevc_for_mp4(
+    data: [u8],
+    mut vps_list: Vec<Vec<u8>>,
+    mut sps_list: Vec<Vec<u8>>,
+    mut pps_list: Vec<Vec<u8>>,
+    is_keyframe: bool,
+) -> (Vec<u8>, bool) {
+    if !has_annex_b_start_code(data) {
+        return (vec_clone_u8(data), is_keyframe)
+    }
+    let nals = split_annex_b_nals(data)
+    let key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps_list, mut sps_list, mut pps_list, is_keyframe)
+    (encode_nals_4byte_skip_huge(nals.view_of(), data.len()), key)
+}
+
+/// Extract `AudioSpecificConfig` from Windows MF `MF_MT_USER_DATA`
+/// (`HEAACWAVEINFO` starts with 12 bytes of payload info before the raw ASC).
+pub fn parse_mf_aac_user_data(blob: [u8]) -> Option<Vec<u8>> {
+    if blob.len() >= 14u64 {
+        .Some(vec_slice_copy(blob, 12u64, blob.len()))
+    } else if blob.len() >= 2u64 {
+        .Some(vec_clone_u8(blob))
+    } else {
+        .None
+    }
+}
+
+/// Parsed H.264/HEVC `MF_MT_MPEG_SEQUENCE_HEADER`.
+pub struct ParsedVideoSeqHeader {
+    pub raw_cfg: Option<Vec<u8>>
+    pub vps_list: Vec<Vec<u8>>
+    pub sps_list: Vec<Vec<u8>>
+    pub pps_list: Vec<Vec<u8>>
+}
+
+/// Parse H.264 `MF_MT_MPEG_SEQUENCE_HEADER` in Annex-B, 4-byte length-prefixed,
+/// or raw `avcC` form. Rejects raw `avcC` with `lengthSizeMinusOne == 2`.
+pub fn parse_h264_seq_header(hdr: [u8]) -> Result<ParsedVideoSeqHeader, i32> {
+    let sps_list: Vec<Vec<u8>> = []
+    let pps_list: Vec<Vec<u8>> = []
+    let nals: Vec<Vec<u8>> = if has_annex_b_start_code(hdr) {
+        split_annex_b_nals(hdr)
+    } else if split_length_prefixed_nals(hdr) is .Some(lp) {
+        move lp
+    } else if hdr.len() >= 7u64
+        && hdr[0u64] == 1u8
+        && (hdr[4u64] & 0xFCu8) == 0xFCu8
+        && (hdr[5u64] & 0xE0u8) == 0xE0u8
+        && !extract_param_sets_from_avcc(hdr).is_empty()
+    {
+        if avcc_nal_length_size(hdr).is_none() {
+            return .Err(MF_E_INVALIDMEDIATYPE)
+        }
+        return .Ok(ParsedVideoSeqHeader {
+            raw_cfg: .Some(vec_clone_u8(hdr))
+            vps_list: []
+            sps_list: []
+            pps_list: []
+        })
+    } else {
+        []
+    }
+    for i in 0u64..nals.len() {
+        let nal = nals[i].view_of()
+        if nal.is_empty() { continue }
+        let ntype = nal[0u64] & 0x1Fu8
+        if ntype == 7u8 && !vec_contains_bytes(sps_list.view_of(), nal) {
+            sps_list.push(vec_clone_u8(nal))
+        } else if ntype == 8u8 && !vec_contains_bytes(pps_list.view_of(), nal) {
+            pps_list.push(vec_clone_u8(nal))
+        }
+    }
+    .Ok(ParsedVideoSeqHeader {
+        raw_cfg: .None
+        vps_list: []
+        sps_list: move sps_list
+        pps_list: move pps_list
+    })
+}
+
+/// Parse HEVC `MF_MT_MPEG_SEQUENCE_HEADER` in Annex-B, 4-byte length-prefixed,
+/// or raw `hvcC` form. Rejects raw `hvcC` with `lengthSizeMinusOne == 2`.
+pub fn parse_hevc_seq_header(hdr: [u8]) -> Result<ParsedVideoSeqHeader, i32> {
+    let vps_list: Vec<Vec<u8>> = []
+    let sps_list: Vec<Vec<u8>> = []
+    let pps_list: Vec<Vec<u8>> = []
+    let nals: Vec<Vec<u8>> = if has_annex_b_start_code(hdr) {
+        split_annex_b_nals(hdr)
+    } else if split_length_prefixed_nals(hdr) is .Some(lp) {
+        move lp
+    } else if hdr.len() >= 23u64
+        && hdr[0u64] == 1u8
+        && !extract_param_sets_from_hvcc(hdr).is_empty()
+    {
+        if hvcc_nal_length_size(hdr).is_none() {
+            return .Err(MF_E_INVALIDMEDIATYPE)
+        }
+        return .Ok(ParsedVideoSeqHeader {
+            raw_cfg: .Some(vec_clone_u8(hdr))
+            vps_list: []
+            sps_list: []
+            pps_list: []
+        })
+    } else {
+        []
+    }
+    for i in 0u64..nals.len() {
+        let nal = nals[i].view_of()
+        if nal.is_empty() { continue }
+        let ntype = (nal[0u64] >> 1u8) & 0x3Fu8
+        if ntype == 32u8 && !vec_contains_bytes(vps_list.view_of(), nal) {
+            vps_list.push(vec_clone_u8(nal))
+        } else if ntype == 33u8 && !vec_contains_bytes(sps_list.view_of(), nal) {
+            sps_list.push(vec_clone_u8(nal))
+        } else if ntype == 34u8 && !vec_contains_bytes(pps_list.view_of(), nal) {
+            pps_list.push(vec_clone_u8(nal))
+        }
+    }
+    .Ok(ParsedVideoSeqHeader {
+        raw_cfg: .None
+        vps_list: move vps_list
+        sps_list: move sps_list
+        pps_list: move pps_list
+    })
+}

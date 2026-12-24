@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/{media_sink,writer,muxer}.rs.
+// Media-sink semantics adapted from Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Shared checked/128-bit arithmetic, unaligned-safe guest memory helpers,
+/// byte-vector encoding utilities, ASCII string helpers, COM dispatch helpers,
+/// `IMFAttributes` readers, and `MF_SINK_WRITER_STATISTICS` ABI serialization.
+namespace win32_mfreadwrite_ext
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, exact 128-bit mul/div, and saturating helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    checked_add32(a, b) ?? 0xFFFF_FFFFu32
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+priv fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    let p = a.to_u64() * b.to_u64()
+    if p > U32_MAX_U64 { 0xFFFF_FFFFu32 } else { p.to_u32() }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX_I64 - b { return I64_MAX_I64 }
+    if b < 0i64 && a < I64_MIN_I64 - b { return I64_MIN_I64 }
+    a + b
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > I64_MAX_I64 + b { return I64_MAX_I64 }
+    if b > 0i64 && a < I64_MIN_I64 + b { return I64_MIN_I64 }
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_sub32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+priv fn wrap_shl32(a: u32, s: u32) -> u32 { a << s }
+
+/// Unsigned magnitude of `a - b` when `a >= b` (returns `0` if `a < b`).
+priv fn diff_i64_u64(a: i64, b: i64) -> u64 {
+    if a <= b { return 0u64 }
+    wrap_sub64(a.cast_unsigned(), b.cast_unsigned())
+}
+
+/// Unsigned magnitude of `x` (`|x|`).
+priv fn abs_i32_u64(x: i32) -> u64 {
+    if x >= 0i32 { return x.cast_unsigned().to_u64() }
+    wrap_sub32(0u32, x.cast_unsigned()).to_u64()
+}
+
+/// Exact 64x64 -> 128 unsigned product `(hi, lo)`.
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a_lo = a & LOW_U32_MASK
+    let a_hi = a >> 32u64
+    let b_lo = b & LOW_U32_MASK
+    let b_hi = b >> 32u64
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let mid1 = (p0 >> 32u64) + (p1 & LOW_U32_MASK) + (p2 & LOW_U32_MASK)
+    let lo = (p0 & LOW_U32_MASK) | ((mid1 & LOW_U32_MASK) << 32u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid1 >> 32u64)
+    (hi, lo)
+}
+
+/// Exact `(hi, lo) + add` returning `(hi, lo, carry)`.
+priv fn add_u128_u64(hi: u64, lo: u64, add: u64) -> (u64, u64, bool) {
+    let sum = wrap_add64(lo, add)
+    if sum < lo {
+        let hi2 = wrap_add64(hi, 1u64)
+        return (hi2, sum, hi2 == 0u64)
+    }
+    (hi, sum, false)
+}
+
+/// Exact unsigned 128 / 64 division returning `.None` if `d == 0` or quotient > `u64::MAX`.
+priv fn div_u128_u64(hi: u64, lo: u64, d: u64) -> Option<u64> {
+    if d == 0u64 || hi >= d { return .None }
+    let rem: u64 = hi
+    let quot: u64 = 0u64
+    let i: u64 = 64u64
+    while i > 0u64 {
+        i -= 1u64
+        let bit = (lo >> i) & 1u64
+        let top = (rem >> 63u64) != 0u64
+        rem = (rem << 1u64) | bit
+        quot = quot << 1u64
+        if top || rem >= d {
+            rem = wrap_sub64(rem, d)
+            quot = quot | 1u64
+        }
+    }
+    .Some(quot)
+}
+
+/// Exact `floor((a * b + bias) / d)` returning `.None` if `d == 0` or overflow past `u64::MAX`.
+priv fn mul_add_div_u64(a: u64, b: u64, bias: u64, d: u64) -> Option<u64> {
+    if d == 0u64 { return .None }
+    let (hi0, lo0) = mul_u64_wide(a, b)
+    let (hi, lo, carry) = add_u128_u64(hi0, lo0, bias)
+    if carry { return .None }
+    div_u128_u64(hi, lo, d)
+}
+
+/// Exact `floor((a * b + d / 2) / d)` saturating at `u64::MAX`.
+priv fn mul_div_round_sat_u64(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 { return 0u64 }
+    mul_add_div_u64(a, b, d / 2u64, d) ?? std.u64.MAX
+}
+
+/// Exact `floor((a * b) / d)` saturating at `u64::MAX`.
+priv fn mul_div_floor_sat_u64(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 { return 0u64 }
+    mul_add_div_u64(a, b, 0u64, d) ?? std.u64.MAX
+}
+
+/// Signed `trunc((val * num) / den)` clamped to `i64`.
+priv fn mul_div_signed_clamp_i64(val: i64, num: u64, den: u64) -> i64 {
+    if den == 0u64 { return 0i64 }
+    if val >= 0i64 {
+        let q = mul_div_floor_sat_u64(val.cast_unsigned(), num, den)
+        if q >= I64_MAX_I64.cast_unsigned() { return I64_MAX_I64 }
+        return q.cast_signed()
+    }
+    let mag = wrap_sub64(0u64, val.cast_unsigned())
+    let q = mul_div_floor_sat_u64(mag, num, den)
+    let min_mag = 0x8000_0000_0000_0000u64
+    if q >= min_mag { return I64_MIN_I64 }
+    wrap_sub64(0u64, q).cast_signed()
+}
+
+/// Clamp `v` (`i64`) into `[I32_MIN_I64, I32_MAX_I64]`.
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v < I32_MIN_I64 { return -2_147_483_647i32 - 1i32 }
+    if v > I32_MAX_I64 { return 2_147_483_647i32 }
+    v.to_i32()
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+priv fn unpack_u32_pair(packed: u64) -> (u32, u32) {
+    ((packed >> 32u64).to_u32(), (packed & LOW_U32_MASK).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory access
+// ---------------------------------------------------------------------------
+
+priv fn valid_span_raw(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { MfreadwriteExtHost } {
+    if len == 0u64 { return true }
+    if !valid_span_raw(addr, len) { return false }
+    if MfreadwriteExtHost.probe_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn readable_ptr(addr: u64, len: u64) -> bool needs { MfreadwriteExtHost } {
+    addr != 0u64 && can_access(addr, len, false)
+}
+
+priv fn writable_ptr(addr: u64, len: u64) -> bool needs { MfreadwriteExtHost } {
+    addr != 0u64 && can_access(addr, len, true)
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !valid_span_raw(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !valid_span_raw(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    if valid_span_raw(addr, 4u64) { port_guest_mem.GuestMemSys.wr_u32(addr, v) }
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    if valid_span_raw(addr, 8u64) { port_guest_mem.GuestMemSys.wr_u64(addr, v) }
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if len == 0u64 { return .Some([]) }
+    if len > MAX_GUEST_COPY_LEN || !readable_ptr(addr, len) { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let rem = len - off
+        let n = min_u64(rem, 4096u64)
+        port_guest_mem.GuestMemSys.read_into(addr + off, mut tmp, n)
+        out.push_bytes(tmp[0u64..n])
+        off += n
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn guest_write_slice(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let n = data.len()
+    if n == 0u64 { return true }
+    if !writable_ptr(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, data, n)
+    true
+}
+
+priv fn read_guid_opt(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !readable_ptr(addr, 16u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn write_guid_checked(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !writable_ptr(addr, 16u64) { return false }
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16u64)
+    true
+}
+
+priv fn clear_out_ptr(out_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !writable_ptr(out_va, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    true
+}
+
+priv fn read_wide_string_opt(ptr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if ptr == 0u64 { return .None }
+    let units: Vec<u16> = []
+    for i in 0u64..MAX_WSTR_LEN {
+        let .Some(cur) = checked_add64(ptr, i * 2u64) else { break }
+        if !can_access(cur, 2u64, false) { break }
+        let ch = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if ch == 0u16 { break }
+        units.push(ch)
+    }
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    (try win32_rt_base.utf16le_to_utf8_lossy(bytes)).ok()
+}
+
+priv fn hr_ret(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn hr_from_result(r: Result<(), i32>) -> i32 {
+    match r {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn check_hr(hr: i32) -> Result<(), i32> {
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+// ---------------------------------------------------------------------------
+// Byte vector / slice / ASCII helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFFu16).to_u8())
+    v.push(((x >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u16_be(mut v: Vec<u8>, x: u16) {
+    v.push(((x >> 8u16) & 0xFFu16).to_u8())
+    v.push((x & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push((x & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut v: Vec<u8>, x: u64) {
+    push_u32_be(mut v, (x >> 32u64).to_u32())
+    push_u32_be(mut v, (x & LOW_U32_MASK).to_u32())
+}
+
+priv fn push_fourcc(mut v: Vec<u8>, fc: [u8; 4]) {
+    v.push(fc[0u64])
+    v.push(fc[1u64])
+    v.push(fc[2u64])
+    v.push(fc[3u64])
+}
+
+priv fn push_slice(mut v: Vec<u8>, s: [u8]) {
+    for i in 0u64..s.len() {
+        v.push(s[i])
+    }
+}
+
+priv fn push_zeros(mut v: Vec<u8>, n: u64) {
+    for _ in 0u64..n {
+        v.push(0u8)
+    }
+}
+
+priv fn push_str_bytes(mut v: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        v.push(s.byte(i))
+    }
+}
+
+priv fn patch_u32_be(mut v: Vec<u8>, off: u64, x: u32) {
+    v[off] = ((x >> 24u32) & 0xFFu32).to_u8()
+    v[off + 1u64] = ((x >> 16u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = (x & 0xFFu32).to_u8()
+}
+
+priv fn rd_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+priv fn rd_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn u32_le_bytes(x: u32) -> [u8; 4] {
+    [
+        (x & 0xFFu32).to_u8()
+        ((x >> 8u32) & 0xFFu32).to_u8()
+        ((x >> 16u32) & 0xFFu32).to_u8()
+        ((x >> 24u32) & 0xFFu32).to_u8()
+    ]
+}
+
+priv fn u64_be_bytes(x: u64) -> [u8; 8] {
+    [
+        ((x >> 56u64) & 0xFFu64).to_u8()
+        ((x >> 48u64) & 0xFFu64).to_u8()
+        ((x >> 40u64) & 0xFFu64).to_u8()
+        ((x >> 32u64) & 0xFFu64).to_u8()
+        ((x >> 24u64) & 0xFFu64).to_u8()
+        ((x >> 16u64) & 0xFFu64).to_u8()
+        ((x >> 8u64) & 0xFFu64).to_u8()
+        (x & 0xFFu64).to_u8()
+    ]
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn vec_slice_copy(v: [u8], start: u64, end: u64) -> Vec<u8> {
+    if end <= start || end > v.len() { return [] }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn vec_clone_u8(v: [u8]) -> Vec<u8> {
+    vec_slice_copy(v, 0u64, v.len())
+}
+
+priv fn vec_contains_bytes(list: [Vec<u8>], needle: [u8]) -> bool {
+    for i in 0u64..list.len() {
+        if bytes_eq(list[i].view_of(), needle) { return true }
+    }
+    false
+}
+
+priv fn fourcc_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 0x41u8 && c <= 0x5Au8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn replace_slash_with_backslash(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 0x2Fu8 { b.push_byte(0x5Cu8) } else { b.push_byte(c) }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Outbound / self-dispatch COM call helpers
+// ---------------------------------------------------------------------------
+
+priv fn com_method_va(
+    state: MfreadwriteExtState,
+    obj_va: u64,
+    slot: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if obj_va == 0u64 || !readable_ptr(obj_va, 8u64) { return .Err(E_POINTER) }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if vtbl == 0u64 { return .Err(E_POINTER) }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
+    let .Some(entry) = checked_add64(vtbl, off) else { return .Err(E_POINTER) }
+    if !readable_ptr(entry, 8u64) { return .Err(E_POINTER) }
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(entry)
+    if fn_va == 0u64 { return .Err(E_POINTER) }
+    if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va).is_some() {
+        return .Ok(fn_va)
+    }
+    if MfreadwriteExtHost.is_code_ptr(fn_va) is .Some(false) {
+        return .Err(E_POINTER)
+    }
+    .Ok(fn_va)
+}
+
+priv fn call_fn8(
+    mut state: MfreadwriteExtState,
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if fn_va == 0u64 || state.call_depth >= MAX_CALL_DEPTH { return .None }
+    state.call_depth += 1u32
+    let res = if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, fn_va) is .Some(vslot) {
+        dispatch_vtable_slot_args(mut state, vslot, a0, a1, a2, a3, a4, a5, a6, a7)
+    } else {
+        MfreadwriteExtHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    state.call_depth -= 1u32
+    res
+}
+
+priv fn com_call_raw(
+    mut state: MfreadwriteExtState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let fn_va = match com_method_va(state, obj_va, slot) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    match call_fn8(mut state, fn_va, obj_va, a1, a2, a3, a4, 0u64, 0u64, 0u64) {
+        .Some(v) => .Ok(v)
+        .None => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn com_call0(mut state: MfreadwriteExtState, obj: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match com_call_raw(mut state, obj, slot, 0u64, 0u64, 0u64, 0u64) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn com_call1(mut state: MfreadwriteExtState, obj: u64, slot: u64, a1: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match com_call_raw(mut state, obj, slot, a1, 0u64, 0u64, 0u64) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn com_call2(mut state: MfreadwriteExtState, obj: u64, slot: u64, a1: u64, a2: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match com_call_raw(mut state, obj, slot, a1, a2, 0u64, 0u64) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn com_call3(mut state: MfreadwriteExtState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match com_call_raw(mut state, obj, slot, a1, a2, a3, 0u64) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn com_call4(mut state: MfreadwriteExtState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match com_call_raw(mut state, obj, slot, a1, a2, a3, a4) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn com_add_ref(mut state: MfreadwriteExtState, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if obj == 0u64 { return 0u32 }
+    match com_call_raw(mut state, obj, 1u64, 0u64, 0u64, 0u64, 0u64) {
+        .Ok(v) => (v & LOW_U32_MASK).to_u32()
+        .Err(_) => 0u32
+    }
+}
+
+priv fn com_release(mut state: MfreadwriteExtState, obj: u64) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if obj != 0u64 {
+        let _ = com_call_raw(mut state, obj, 2u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn com_retain(mut state: MfreadwriteExtState, obj: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if obj == 0u64 { return .None }
+    let _ = com_add_ref(mut state, obj)
+    .Some(obj)
+}
+
+/// Query interface into a caller-supplied guest `out_va`.
+priv fn com_qi_into(
+    mut state: MfreadwriteExtState,
+    obj: u64,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if obj == 0u64 || out_va == 0u64 { return E_POINTER }
+    let g_va = heap_alloc_zero(mut state, 16u64)
+    if g_va == 0u64 { return E_OUTOFMEMORY }
+    let _ = write_guid_checked(g_va, iid)
+    let hr = com_call2(mut state, obj, 0u64, g_va, out_va)
+    heap_free_raw(mut state, g_va)
+    hr
+}
+
+/// Query interface and return the retained guest pointer.
+priv fn com_qi(
+    mut state: MfreadwriteExtState,
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if obj == 0u64 { return .Err(E_POINTER) }
+    let scratch = heap_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let g_va = scratch
+    let out_va = scratch + 16u64
+    let _ = write_guid_checked(g_va, iid)
+    guest_wr_u64(out_va, 0u64)
+    let hr = com_call2(mut state, obj, 0u64, g_va, out_va)
+    let ptr = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut state, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    .Ok(ptr)
+}
+
+/// Receive a COM pointer from `obj->slot(out_ppv)`.
+priv fn com_get_ptr0(mut state: MfreadwriteExtState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call1(mut state, obj, slot, out_va)
+    let ptr = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut state, out_va)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    .Ok(ptr)
+}
+
+/// Receive a COM pointer from `obj->slot(a1, out_ppv)`.
+priv fn com_get_ptr1(mut state: MfreadwriteExtState, obj: u64, slot: u64, a1: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call2(mut state, obj, slot, a1, out_va)
+    let ptr = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut state, out_va)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    .Ok(ptr)
+}
+
+/// Receive a COM pointer from `obj->slot(a1, a2, out_ppv)`.
+priv fn com_get_ptr2(mut state: MfreadwriteExtState, obj: u64, slot: u64, a1: u64, a2: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call3(mut state, obj, slot, a1, a2, out_va)
+    let ptr = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut state, out_va)
+    if hr < 0i32 { return .Err(hr) }
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    .Ok(ptr)
+}
+
+/// Receive a `u32` from `obj->slot(out_u32)`.
+priv fn com_get_u32_0(mut state: MfreadwriteExtState, obj: u64, slot: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call1(mut state, obj, slot, out_va)
+    let val = guest_rd_u32(out_va) ?? 0u32
+    heap_free_raw(mut state, out_va)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(val)
+}
+
+/// Receive a `u64` from `obj->slot(out_u64)`.
+priv fn com_get_u64_0(mut state: MfreadwriteExtState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call1(mut state, obj, slot, out_va)
+    let val = guest_rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut state, out_va)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(val)
+}
+
+// ---------------------------------------------------------------------------
+// IMFAttributes unaligned-safe COM readers (via scratch GuestHeap)
+// ---------------------------------------------------------------------------
+
+priv fn attr_get_guid_res(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return .Err(E_POINTER) }
+    let scratch = heap_alloc_zero(mut state, 32u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid_checked(scratch, key)
+    // IMFAttributes::GetGUID is slot 10.
+    let hr = com_call2(mut state, attrs, 10u64, scratch, scratch + 16u64)
+    let val = read_guid_opt(scratch + 16u64) ?? port_bytes.Guid.nil()
+    heap_free_raw(mut state, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(val)
+}
+
+priv fn attr_get_guid(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return .None }
+    attr_get_guid_res(mut state, attrs, key).ok()
+}
+
+priv fn attr_get_u32_hr(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return (E_POINTER, 0u32) }
+    let scratch = heap_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u32) }
+    let _ = write_guid_checked(scratch, key)
+    // IMFAttributes::GetUINT32 is slot 7.
+    let hr = com_call2(mut state, attrs, 7u64, scratch, scratch + 16u64)
+    let val = guest_rd_u32(scratch + 16u64) ?? 0u32
+    heap_free_raw(mut state, scratch)
+    (hr, val)
+}
+
+priv fn attr_get_u32(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return .None }
+    let (hr, val) = attr_get_u32_hr(mut state, attrs, key)
+    if hr >= 0i32 { .Some(val) } else { .None }
+}
+
+priv fn attr_get_u64(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return .None }
+    let scratch = heap_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return .None }
+    let _ = write_guid_checked(scratch, key)
+    // IMFAttributes::GetUINT64 is slot 8.
+    let hr = com_call2(mut state, attrs, 8u64, scratch, scratch + 16u64)
+    let val = guest_rd_u64(scratch + 16u64) ?? 0u64
+    heap_free_raw(mut state, scratch)
+    if hr >= 0i32 { .Some(val) } else { .None }
+}
+
+priv fn attr_get_blob(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return .None }
+    let hdr = heap_alloc_zero(mut state, 24u64)
+    if hdr == 0u64 { return .None }
+    let _ = write_guid_checked(hdr, key)
+    // IMFAttributes::GetBlobSize is slot 14.
+    let hr = com_call2(mut state, attrs, 14u64, hdr, hdr + 16u64)
+    let len = guest_rd_u32(hdr + 16u64) ?? 0u32
+    if hr < 0i32 || len == 0u32 || len > MAX_ATTR_BLOB_LEN {
+        heap_free_raw(mut state, hdr)
+        return .None
+    }
+    let buf_va = heap_alloc_zero(mut state, len.to_u64())
+    if buf_va == 0u64 {
+        heap_free_raw(mut state, hdr)
+        return .None
+    }
+    guest_wr_u32(hdr + 16u64, 0u32)
+    // IMFAttributes::GetBlob is slot 15.
+    let hr2 = com_call4(mut state, attrs, 15u64, hdr, buf_va, len.to_u64(), hdr + 16u64)
+    let got = guest_rd_u32(hdr + 16u64) ?? 0u32
+    let take = min_u64(got.to_u64(), len.to_u64())
+    let out = if hr2 >= 0i32 { guest_read_vec(buf_va, take) } else { .None }
+    heap_free_raw(mut state, buf_va)
+    heap_free_raw(mut state, hdr)
+    out
+}
+
+priv fn attr_get_unknown(
+    mut state: MfreadwriteExtState,
+    attrs: u64,
+    key: port_bytes.Guid,
+    riid: port_bytes.Guid,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if attrs == 0u64 { return .None }
+    let scratch = heap_alloc_zero(mut state, 40u64)
+    if scratch == 0u64 { return .None }
+    let _ = write_guid_checked(scratch, key)
+    let _ = write_guid_checked(scratch + 16u64, riid)
+    // IMFAttributes::GetUnknown is slot 17.
+    let hr = com_call3(mut state, attrs, 17u64, scratch, scratch + 16u64, scratch + 32u64)
+    let ptr = guest_rd_u64(scratch + 32u64) ?? 0u64
+    heap_free_raw(mut state, scratch)
+    if hr >= 0i32 && ptr != 0u64 { .Some(ptr) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// MF_SINK_WRITER_STATISTICS (112-byte x64 ABI, unaligned-safe)
+// ---------------------------------------------------------------------------
+
+/// Write `stats` to `dst_va` using exact Windows x64 `MF_SINK_WRITER_STATISTICS`
+/// offsets (112 bytes), zeroing the 4-byte alignment padding at `+4` and `+84`.
+pub fn write_sink_writer_stats(
+    dst_va: u64,
+    stats: MfSinkWriterStatistics,
+) -> bool needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !writable_ptr(dst_va, MF_SINK_WRITER_STATISTICS_SIZE.to_u64()) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(dst_va, stats.cb)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, stats.ll_last_timestamp_received.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 16u64, stats.ll_last_timestamp_encoded.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 24u64, stats.ll_last_timestamp_processed.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 32u64, stats.ll_last_stream_tick_received.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 40u64, stats.ll_last_sink_sample_request.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 48u64, stats.qw_num_samples_received)
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 56u64, stats.qw_num_samples_encoded)
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 64u64, stats.qw_num_samples_processed)
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 72u64, stats.qw_num_stream_ticks_received)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 80u64, stats.dw_byte_count_queued)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 84u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(dst_va + 88u64, stats.qw_byte_count_processed)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 96u64, stats.dw_num_outstanding_sink_sample_requests)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 100u64, stats.dw_average_sample_rate_received)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 104u64, stats.dw_average_sample_rate_encoded)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 108u64, stats.dw_average_sample_rate_processed)
+    true
+}
+
+/// Read an `MF_SINK_WRITER_STATISTICS` struct (112 bytes) from `src_va`.
+pub fn read_sink_writer_stats(
+    src_va: u64,
+) -> Option<MfSinkWriterStatistics> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !readable_ptr(src_va, MF_SINK_WRITER_STATISTICS_SIZE.to_u64()) { return .None }
+    .Some(MfSinkWriterStatistics {
+        cb: port_guest_mem.GuestMemSys.rd_u32(src_va)
+        ll_last_timestamp_received: port_guest_mem.GuestMemSys.rd_u64(src_va + 8u64).cast_signed()
+        ll_last_timestamp_encoded: port_guest_mem.GuestMemSys.rd_u64(src_va + 16u64).cast_signed()
+        ll_last_timestamp_processed: port_guest_mem.GuestMemSys.rd_u64(src_va + 24u64).cast_signed()
+        ll_last_stream_tick_received: port_guest_mem.GuestMemSys.rd_u64(src_va + 32u64).cast_signed()
+        ll_last_sink_sample_request: port_guest_mem.GuestMemSys.rd_u64(src_va + 40u64).cast_signed()
+        qw_num_samples_received: port_guest_mem.GuestMemSys.rd_u64(src_va + 48u64)
+        qw_num_samples_encoded: port_guest_mem.GuestMemSys.rd_u64(src_va + 56u64)
+        qw_num_samples_processed: port_guest_mem.GuestMemSys.rd_u64(src_va + 64u64)
+        qw_num_stream_ticks_received: port_guest_mem.GuestMemSys.rd_u64(src_va + 72u64)
+        dw_byte_count_queued: port_guest_mem.GuestMemSys.rd_u32(src_va + 80u64)
+        qw_byte_count_processed: port_guest_mem.GuestMemSys.rd_u64(src_va + 88u64)
+        dw_num_outstanding_sink_sample_requests: port_guest_mem.GuestMemSys.rd_u32(src_va + 96u64)
+        dw_average_sample_rate_received: port_guest_mem.GuestMemSys.rd_u32(src_va + 100u64)
+        dw_average_sample_rate_encoded: port_guest_mem.GuestMemSys.rd_u32(src_va + 104u64)
+        dw_average_sample_rate_processed: port_guest_mem.GuestMemSys.rd_u32(src_va + 108u64)
+    })
+}

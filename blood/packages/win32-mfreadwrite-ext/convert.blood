@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/media_sink/convert.rs.
+// Media-sink writer semantics adapted from Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Synchronous `IMFTransform` conversion (PCM resampler and registered
+/// synchronous encoders) for caller-supplied `IMFStreamSink` streams.
+namespace win32_mfreadwrite_ext
+
+@derive(Copy, Eq)
+priv struct MediaSinkPacket {
+    sample: u64 // AddRef'd IMFSample*
+    bytes: u32
+    timestamp: i64
+}
+
+priv fn ms_packet_from_retained(
+    mut state: MfreadwriteExtState,
+    sample: u64,
+) -> Result<MediaSinkPacket, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    // IMFSample::GetTotalLength is slot 45.
+    let bytes = match com_get_u32_0(mut state, sample, 45u64) {
+        .Ok(b) => b
+        .Err(hr) => {
+            com_release(mut state, sample)
+            return .Err(hr)
+        }
+    }
+    if bytes == 0u32 {
+        com_release(mut state, sample)
+        return .Err(E_INVALIDARG)
+    }
+    // IMFSample::GetSampleTime is slot 35.
+    let timestamp = (com_get_u64_0(mut state, sample, 35u64).ok() ?? 0u64).cast_signed()
+    .Ok(MediaSinkPacket { sample, bytes, timestamp })
+}
+
+priv fn ms_packets_release_all(
+    mut state: MfreadwriteExtState,
+    packets: [MediaSinkPacket],
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    for i in 0u64..packets.len() {
+        com_release(mut state, packets[i].sample)
+    }
+}
+
+/// Active synchronous converter (`IMFTransform*`) attached to a media-sink stream.
+@derive(Copy, Eq)
+priv struct ConverterObj {
+    object: u64 // AddRef'd IMFTransform*
+    category: port_bytes.Guid
+    /// Non-zero `IMFMediaType*` for encoders (allows single `STREAM_CHANGE`
+    /// renegotiation to the exact sink type and calls `MFShutdownObject` on drop).
+    target: u64
+}
+
+priv fn converter_retain(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+) -> ConverterObj needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let _ = com_add_ref(mut state, c.object)
+    if c.target != 0u64 { let _ = com_add_ref(mut state, c.target) }
+    c
+}
+
+/// Drop the converter's owning stream reference (shutting down encoders).
+priv fn converter_release(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+    shutdown_if_encoder: bool,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if shutdown_if_encoder && c.target != 0u64 {
+        let _ = MfreadwriteExtHost.mf_shutdown_object(c.object)
+    }
+    if c.target != 0u64 { com_release(mut state, c.target) }
+    com_release(mut state, c.object)
+}
+
+priv fn uncompressed_audio(
+    mut state: MfreadwriteExtState,
+    mt: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match attr_get_guid_res(mut state, mt, MF_MT_MAJOR_TYPE) {
+        .Ok(g) if g == MF_MEDIA_TYPE_AUDIO => {}
+        _ => return false
+    }
+    match attr_get_guid_res(mut state, mt, MF_MT_SUBTYPE) {
+        .Ok(s) => s == MF_AUDIO_FORMAT_PCM || s == MF_AUDIO_FORMAT_FLOAT
+        .Err(_) => false
+    }
+}
+
+priv fn read_nonzero_u32_attr_ok(
+    mut state: MfreadwriteExtState,
+    mt: u64,
+    key: port_bytes.Guid,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let (hr, val) = attr_get_u32_hr(mut state, mt, key)
+    if hr == S_OK && val != 0u32 { .Some(val) } else { .None }
+}
+
+priv fn accepts_native_audio(
+    mut state: MfreadwriteExtState,
+    input: u64,
+    output: u64,
+    handler: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let in_sub = attr_get_guid_res(mut state, input, MF_MT_SUBTYPE)
+    let out_sub = attr_get_guid_res(mut state, output, MF_MT_SUBTYPE)
+    if in_sub != out_sub { return false }
+    let keys: [port_bytes.Guid; 3] = [
+        MF_MT_AUDIO_NUM_CHANNELS
+        MF_MT_AUDIO_SAMPLES_PER_SECOND
+        MF_MT_AUDIO_BITS_PER_SAMPLE
+    ]
+    for i in 0u64..3u64 {
+        let .Some(v) = read_nonzero_u32_attr_ok(mut state, input, keys[i]) else { return false }
+        if read_nonzero_u32_attr_ok(mut state, output, keys[i]) != .Some(v) { return false }
+    }
+    // IMFMediaTypeHandler::IsMediaTypeSupported is slot 3.
+    com_call2(mut state, handler, 3u64, input, 0u64) == S_OK
+}
+
+priv fn converter_negotiate(
+    mut state: MfreadwriteExtState,
+    input: u64,
+    output: u64,
+    handler: u64,
+    disable_converters: bool,
+    parameters: u64,
+) -> Result<Option<ConverterObj>, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let flags_va = heap_alloc_zero(mut state, 8u64)
+    if flags_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    // IMFMediaType::IsEqual is slot 35.
+    let hr = com_call2(mut state, input, 35u64, output, flags_va)
+    let flags = guest_rd_u32(flags_va) ?? 0u32
+    heap_free_raw(mut state, flags_va)
+    if hr < 0i32 { return .Err(hr) }
+    if hr == S_OK { return .Ok(.None) }
+    if (flags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES) == 0u32 {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let both_uncomp = uncompressed_audio(mut state, input) && uncompressed_audio(mut state, output)
+    if !both_uncomp {
+        let from = match attr_get_guid_res(mut state, input, MF_MT_SUBTYPE) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+        let to = match attr_get_guid_res(mut state, output, MF_MT_SUBTYPE) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+        let major = match attr_get_guid_res(mut state, output, MF_MT_MAJOR_TYPE) {
+            .Ok(g) => g
+            .Err(e) => return .Err(e)
+        }
+        if major == MF_MEDIA_TYPE_AUDIO && from == to && to == MEDIASUBTYPE_MP3 {
+            let cmp_va = heap_alloc_zero(mut state, 8u64)
+            if cmp_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+            // IMFAttributes::Compare is slot 6.
+            let chr = com_call3(mut state, output, 6u64, input, MF_ATTRIBUTES_MATCH_OUR_ITEMS.to_u64(), cmp_va)
+            let compatible = (guest_rd_u32(cmp_va) ?? 0u32).cast_signed()
+            heap_free_raw(mut state, cmp_va)
+            if chr < 0i32 { return .Err(chr) }
+            if compatible != 0i32 { return .Ok(.None) }
+        }
+        let .Some(target) = com_retain(mut state, output) else { return .Err(E_POINTER) }
+        let enc = MfreadwriteExtHost.writer_encoder(input, target, major, parameters)
+        if enc.hr < 0i32 || enc.ptr == 0u64 {
+            com_release(mut state, target)
+            return .Err(if enc.hr < 0i32 { enc.hr } else { MF_E_TOPO_CODEC_NOT_FOUND })
+        }
+        return .Ok(.Some(ConverterObj { object: enc.ptr, category: enc.category, target }))
+    }
+    if accepts_native_audio(mut state, input, output, handler) {
+        return .Ok(.None)
+    }
+    if disable_converters {
+        return .Err(MF_E_TOPO_CODEC_NOT_FOUND)
+    }
+    let resamp = MfreadwriteExtHost.create_resampler_mft()
+    if resamp.hr < 0i32 || resamp.ptr == 0u64 {
+        return .Err(if resamp.hr < 0i32 { resamp.hr } else { MF_E_TOPO_CODEC_NOT_FOUND })
+    }
+    // IMFTransform::SetInputType (15) and SetOutputType (16).
+    let in_hr = com_call3(mut state, resamp.ptr, 15u64, 0u64, input, 0u64)
+    if in_hr < 0i32 {
+        com_release(mut state, resamp.ptr)
+        return .Err(in_hr)
+    }
+    let out_hr = com_call3(mut state, resamp.ptr, 16u64, 0u64, output, 0u64)
+    if out_hr < 0i32 {
+        com_release(mut state, resamp.ptr)
+        return .Err(out_hr)
+    }
+    .Ok(.Some(ConverterObj { object: resamp.ptr, category: MFT_CATEGORY_AUDIO_EFFECT, target: 0u64 }))
+}
+
+priv fn converter_message(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+    msg: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    // IMFTransform::ProcessMessage is slot 23.
+    check_hr(com_call2(mut state, c.object, 23u64, msg.to_u64(), 0u64))
+}
+
+priv fn converter_start(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if converter_message(mut state, c, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING) is .Err(hr) { return .Err(hr) }
+    converter_message(mut state, c, MFT_MESSAGE_NOTIFY_START_OF_STREAM)
+}
+
+priv fn converter_flush(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    converter_message(mut state, c, MFT_MESSAGE_COMMAND_FLUSH)
+}
+
+priv fn converter_submit(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+    sample: u64,
+) -> Result<Vec<MediaSinkPacket>, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let packets: Vec<MediaSinkPacket> = []
+    // IMFTransform::ProcessInput is slot 24.
+    let hr = com_call3(mut state, c.object, 24u64, 0u64, sample, 0u64)
+    if hr == MF_E_NOTACCEPTING {
+        match converter_pull(mut state, c) {
+            .Ok(p) => { packets = move p }
+            .Err(e) => return .Err(e)
+        }
+        let hr2 = com_call3(mut state, c.object, 24u64, 0u64, sample, 0u64)
+        if hr2 < 0i32 {
+            ms_packets_release_all(mut state, packets.view_of())
+            return .Err(hr2)
+        }
+    } else if hr < 0i32 {
+        return .Err(hr)
+    }
+    match converter_pull(mut state, c) {
+        .Ok(more) => {
+            for i in 0u64..more.len() { packets.push(more[i]) }
+        }
+        .Err(e) => {
+            ms_packets_release_all(mut state, packets.view_of())
+            return .Err(e)
+        }
+    }
+    .Ok(move packets)
+}
+
+priv fn converter_drain(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+) -> Result<Vec<MediaSinkPacket>, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if converter_message(mut state, c, MFT_MESSAGE_NOTIFY_END_OF_STREAM) is .Err(hr) { return .Err(hr) }
+    if converter_message(mut state, c, MFT_MESSAGE_COMMAND_DRAIN) is .Err(hr) { return .Err(hr) }
+    let packets = match converter_pull(mut state, c) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    if c.target != 0u64 {
+        if converter_message(mut state, c, MFT_MESSAGE_NOTIFY_END_STREAMING) is .Err(hr) {
+            ms_packets_release_all(mut state, packets.view_of())
+            return .Err(hr)
+        }
+    }
+    .Ok(move packets)
+}
+
+priv fn converter_output_info(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+) -> Result<(u32, u32, u32), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let info_va = heap_alloc_zero(mut state, 16u64)
+    if info_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    // IMFTransform::GetOutputStreamInfo is slot 7.
+    let hr = com_call2(mut state, c.object, 7u64, 0u64, info_va)
+    let dw_flags = guest_rd_u32(info_va) ?? 0u32
+    let cb_size = guest_rd_u32(info_va + 4u64) ?? 0u32
+    let cb_align = guest_rd_u32(info_va + 8u64) ?? 0u32
+    heap_free_raw(mut state, info_va)
+    if hr < 0i32 { return .Err(hr) }
+    let eff_size = if c.target == 0u64 && cb_size < 65_536u32 { 65_536u32 } else { cb_size }
+    .Ok((dw_flags, eff_size, cb_align))
+}
+
+priv fn allocate_stream_sample(
+    mut state: MfreadwriteExtState,
+    cb_size: u32,
+    cb_align: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let s_res = MfreadwriteExtHost.mf_create_sample()
+    if s_res.hr < 0i32 || s_res.ptr == 0u64 {
+        return .Err(if s_res.hr < 0i32 { s_res.hr } else { E_UNEXPECTED })
+    }
+    let b_res = MfreadwriteExtHost.mf_create_aligned_memory_buffer(max_u32(cb_size, 64u32), cb_align)
+    if b_res.hr < 0i32 || b_res.ptr == 0u64 {
+        com_release(mut state, s_res.ptr)
+        return .Err(if b_res.hr < 0i32 { b_res.hr } else { E_UNEXPECTED })
+    }
+    // IMFSample::AddBuffer is slot 42.
+    let hr = com_call1(mut state, s_res.ptr, 42u64, b_res.ptr)
+    com_release(mut state, b_res.ptr)
+    if hr < 0i32 {
+        com_release(mut state, s_res.ptr)
+        return .Err(hr)
+    }
+    .Ok(s_res.ptr)
+}
+
+priv fn converter_pull(
+    mut state: MfreadwriteExtState,
+    c: ConverterObj,
+) -> Result<Vec<MediaSinkPacket>, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let packets: Vec<MediaSinkPacket> = []
+    let (dw_flags, cb_size, cb_align) = match converter_output_info(mut state, c) {
+        .Ok(info) => info
+        .Err(hr) => return .Err(hr)
+    }
+    let changed = false
+    while true {
+        let supplies = (dw_flags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0u32
+        let caller_sample: u64 = if supplies {
+            0u64
+        } else {
+            match allocate_stream_sample(mut state, cb_size, cb_align) {
+                .Ok(s) => s
+                .Err(hr) => {
+                    ms_packets_release_all(mut state, packets.view_of())
+                    return .Err(hr)
+                }
+            }
+        }
+        // Scratch: 32 bytes MFT_OUTPUT_DATA_BUFFER + 8 bytes status u32.
+        let scratch = heap_alloc_zero(mut state, 40u64)
+        if scratch == 0u64 {
+            com_release(mut state, caller_sample)
+            ms_packets_release_all(mut state, packets.view_of())
+            return .Err(E_OUTOFMEMORY)
+        }
+        guest_wr_u32(scratch, 0u32) // dwStreamID
+        guest_wr_u64(scratch + 8u64, caller_sample) // pSample
+        guest_wr_u32(scratch + 16u64, 0u32) // dwStatus
+        guest_wr_u64(scratch + 24u64, 0u64) // pEvents
+        guest_wr_u32(scratch + 32u64, 0u32) // pdwStatus
+        // IMFTransform::ProcessOutput is slot 25.
+        let hr = match com_call_raw(mut state, c.object, 25u64, 0u64, 1u64, scratch, scratch + 32u64) {
+            .Ok(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+            .Err(_) => E_NOTIMPL
+        }
+        let out_sample = guest_rd_u64(scratch + 8u64) ?? 0u64
+        let out_status = guest_rd_u32(scratch + 16u64) ?? 0u32
+        let out_events = guest_rd_u64(scratch + 24u64) ?? 0u64
+        heap_free_raw(mut state, scratch)
+        com_release(mut state, out_events)
+        if out_sample != caller_sample && caller_sample != 0u64 {
+            com_release(mut state, caller_sample)
+        }
+        let owned_sample = out_sample
+
+        if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+            com_release(mut state, owned_sample)
+            break
+        }
+        if hr == MF_E_TRANSFORM_STREAM_CHANGE && !changed {
+            com_release(mut state, owned_sample)
+            if c.target == 0u64 {
+                ms_packets_release_all(mut state, packets.view_of())
+                return .Err(hr)
+            }
+            let set_hr = com_call3(mut state, c.object, 16u64, 0u64, c.target, 0u64)
+            if set_hr < 0i32 {
+                ms_packets_release_all(mut state, packets.view_of())
+                return .Err(set_hr)
+            }
+            match converter_output_info(mut state, c) {
+                .Ok((f2, s2, a2)) => {
+                    dw_flags = f2
+                    cb_size = s2
+                    cb_align = a2
+                }
+                .Err(e) => {
+                    ms_packets_release_all(mut state, packets.view_of())
+                    return .Err(e)
+                }
+            }
+            changed = true
+            continue
+        }
+        if hr < 0i32 {
+            com_release(mut state, owned_sample)
+            ms_packets_release_all(mut state, packets.view_of())
+            return .Err(hr)
+        }
+        if (out_status & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE {
+            com_release(mut state, owned_sample)
+            break
+        }
+        if owned_sample == 0u64 {
+            ms_packets_release_all(mut state, packets.view_of())
+            return .Err(E_UNEXPECTED)
+        }
+        match ms_packet_from_retained(mut state, owned_sample) {
+            .Ok(pkt) => packets.push(pkt)
+            .Err(e) => {
+                ms_packets_release_all(mut state, packets.view_of())
+                return .Err(e)
+            }
+        }
+        if c.target == 0u64 && (out_status & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) == 0u32 {
+            break
+        }
+    }
+    .Ok(move packets)
+}

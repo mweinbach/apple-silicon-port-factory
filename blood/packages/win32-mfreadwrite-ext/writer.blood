@@ -1,0 +1,1253 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/writer.rs.
+// Package also integrates Wine 12.0-rc2 dlls/mfreadwrite/writer.c semantics,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `IMFSinkWriter` / `IMFSinkWriterEx` COM object implementation for
+/// `MFCreateSinkWriterFromURL` (vtable slots `0..15`), backed by
+/// `ContainerMuxer` (MP4 / WAVE / AVI) and `MfreadwriteExtHost` file and
+/// hardware-encoder hooks.
+///
+/// Exposed as a direct `pub fn mf_create_sink_writer_from_url` parity entry
+/// point rather than registered in `DllRegistry` by `register_exports` so it
+/// does not collide with `win32_mf`'s existing `MFCreateSinkWriterFromURL`
+/// slot. Its returned COM vtable pointers dispatch transparently inside slot
+/// `0x39`'s `[DISPATCH_BASE, DISPATCH_END)` band.
+namespace win32_mfreadwrite_ext
+
+@derive(Default, Eq)
+priv struct UrlStreamStats {
+    last_ts_received: i64 = 0i64
+    last_ts_encoded: i64 = 0i64
+    last_ts_processed: i64 = 0i64
+    last_stream_tick: i64 = 0i64
+    num_samples_received: u64 = 0u64
+    num_samples_encoded: u64 = 0u64
+    num_samples_processed: u64 = 0u64
+    num_stream_ticks: u64 = 0u64
+    byte_count_processed: u64 = 0u64
+}
+
+priv struct UrlStreamMeta {
+    target_mt: ParsedMediaType
+    input_mt: Option<ParsedMediaType>
+    stats: UrlStreamStats
+}
+
+@derive(Copy, Eq)
+priv struct PendingMarker {
+    target_seq: u64
+    context: u64
+}
+
+priv struct UrlWriterObj {
+    face_va: u64
+    refs: u32
+    tearing_down: bool
+    io_active: bool
+    kind: ContainerKind
+    started: bool
+    finalized: bool
+    auto_finalize: bool
+    async_callback: u64 // AddRef'd IMFSinkWriterCallback*
+    d3d_manager: u64 // AddRef'd IUnknown*
+    streams: Vec<UrlStreamMeta>
+    muxer: ContainerMuxer
+    encoders: Vec<StreamEncoder>
+    pending_markers: Vec<Vec<PendingMarker>>
+}
+
+priv fn url_writer_force_release(
+    mut state: MfreadwriteExtState,
+    move w: UrlWriterObj,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    while !w.encoders.is_empty() {
+        if (try w.encoders.pop()) is .Ok(enc) {
+            stream_encoder_close(move enc)
+        } else {
+            break
+        }
+    }
+    muxer_close_target(mut state, move w.muxer.target)
+    com_release(mut state, w.async_callback)
+    com_release(mut state, w.d3d_manager)
+    free_com_face(mut state, w.face_va)
+}
+
+priv fn url_pin_acquire(mut state: MfreadwriteExtState, id: u32) -> Result<(), i32> {
+    let .Some(w) = state.url_writers.remove(id) else { return .Err(E_INVALIDARG) }
+    if w.refs == 0u32 {
+        state.url_writers.insert(id, move w)
+        return .Err(MF_E_INVALIDREQUEST)
+    }
+    let .Some(next) = checked_add32(w.refs, 1u32) else {
+        state.url_writers.insert(id, move w)
+        return .Err(MF_E_INVALIDREQUEST)
+    }
+    w.refs = next
+    state.url_writers.insert(id, move w)
+    .Ok(())
+}
+
+priv fn url_release_by_id(
+    mut state: MfreadwriteExtState,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(w) = state.url_writers.remove(id) else { return 0u32 }
+    if w.refs == 0u32 {
+        state.url_writers.insert(id, move w)
+        return 0u32
+    }
+    if w.refs > 1u32 {
+        let next = w.refs - 1u32
+        w.refs = next
+        state.url_writers.insert(id, move w)
+        return next
+    }
+    w.refs = 0u32
+    let should_auto = w.auto_finalize && w.started && !w.finalized
+    state.url_writers.insert(id, move w)
+    if should_auto {
+        let _ = url_finalize_inner(mut state, id)
+    }
+    if state.url_writers.remove(id) is .Some(w2) {
+        w2.tearing_down = true
+        let cb = w2.async_callback
+        let d3d = w2.d3d_manager
+        let face_va = w2.face_va
+        w2.async_callback = 0u64
+        w2.d3d_manager = 0u64
+        while !w2.encoders.is_empty() {
+            if (try w2.encoders.pop()) is .Ok(enc) {
+                stream_encoder_close(move enc)
+            } else {
+                break
+            }
+        }
+        let target = std.mem.replace(mut w2.muxer.target, .Memory { buf: [], pos: 0u64 })
+        muxer_close_target(mut state, move target)
+        com_release(mut state, cb)
+        com_release(mut state, d3d)
+        free_com_face(mut state, face_va)
+    }
+    0u32
+}
+
+priv fn url_lock_io(mut state: MfreadwriteExtState, id: u32) -> Result<UrlWriterObj, i32> {
+    let .Some(w) = state.url_writers.remove(id) else { return .Err(E_INVALIDARG) }
+    if w.io_active {
+        state.url_writers.insert(id, move w)
+        return .Err(MF_E_INVALIDREQUEST)
+    }
+    w.io_active = true
+    .Ok(move w)
+}
+
+priv fn url_unlock_io(mut state: MfreadwriteExtState, id: u32, move w: UrlWriterObj) {
+    w.io_active = false
+    state.url_writers.insert(id, move w)
+}
+
+priv fn url_write_encoded_packets(
+    mut state: MfreadwriteExtState,
+    mut w: UrlWriterObj,
+    stream_idx: u64,
+    packets: [EncodedPacket],
+) -> Result<(u64, u64, Option<i64>), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if stream_idx < w.encoders.len() {
+        let enc = std.mem.replace(mut w.encoders[stream_idx], .Passthrough)
+        match enc {
+            .Video(v) => {
+                if video_encoder_state_config(mut v) is .Some(cfg) {
+                    muxer_set_video_codec_config(mut w.muxer, stream_idx, move cfg)
+                }
+                w.encoders[stream_idx] = .Video(move v)
+            }
+            .Audio(a) => {
+                let (delay, valid_ticks) = audio_encoder_state_trim_info(a)
+                muxer_set_audio_trim(mut w.muxer, stream_idx, delay, valid_ticks)
+                w.encoders[stream_idx] = .Audio(move a)
+            }
+            .Passthrough => {}
+        }
+    }
+    let written_pkts: u64 = 0u64
+    let written_bytes: u64 = 0u64
+    let last_ts: Option<i64> = .None
+    for i in 0u64..packets.len() {
+        let n = match muxer_write_sample(
+            mut state,
+            mut w.muxer,
+            stream_idx,
+            packets[i].data.view_of(),
+            packets[i].pts_100ns,
+            packets[i].dur_100ns,
+            packets[i].is_keyframe,
+            packets[i].framing,
+        ) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        written_pkts += 1u64
+        written_bytes = sat_add_u64(written_bytes, n)
+        last_ts = .Some(packets[i].pts_100ns)
+    }
+    .Ok((written_pkts, written_bytes, last_ts))
+}
+
+priv fn url_flush_stream_encoder(
+    mut state: MfreadwriteExtState,
+    mut w: UrlWriterObj,
+    stream_idx: u64,
+    final_eof: bool,
+) -> Result<(u64, u64, Option<i64>), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if stream_idx >= w.encoders.len() { return .Ok((0u64, 0u64, .None)) }
+    let enc = std.mem.replace(mut w.encoders[stream_idx], .Passthrough)
+    let pkts_res: Result<Vec<EncodedPacket>, i32> = match enc {
+        .Passthrough => .Ok([])
+        .Video(v) => {
+            let r = video_encoder_state_flush(v)
+            w.encoders[stream_idx] = .Video(move v)
+            move r
+        }
+        .Audio(a) => {
+            let r = audio_encoder_state_flush(mut a, final_eof)
+            w.encoders[stream_idx] = .Audio(move a)
+            move r
+        }
+    }
+    let pkts = match pkts_res {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    url_write_encoded_packets(mut state, mut w, stream_idx, pkts.view_of())
+}
+
+priv fn url_discard_stream_encoder(
+    mut w: UrlWriterObj,
+    stream_idx: u64,
+) -> Result<(), i32> needs { MfreadwriteExtHost } {
+    if stream_idx >= w.encoders.len() { return .Ok(()) }
+    let enc = std.mem.replace(mut w.encoders[stream_idx], .Passthrough)
+    match enc {
+        .Passthrough => .Ok(())
+        .Video(v) => {
+            let r = video_encoder_state_discard(v)
+            w.encoders[stream_idx] = .Video(move v)
+            r
+        }
+        .Audio(a) => {
+            let r = audio_encoder_state_discard(mut a)
+            w.encoders[stream_idx] = .Audio(move a)
+            r
+        }
+    }
+}
+
+priv fn url_apply_processed_stats(
+    mut w: UrlWriterObj,
+    stream_idx: u64,
+    pkts: u64,
+    bytes: u64,
+    last_ts: Option<i64>,
+) {
+    if (pkts == 0u64 && bytes == 0u64) || stream_idx >= w.streams.len() { return }
+    w.streams[stream_idx].stats.num_samples_encoded = sat_add_u64(w.streams[stream_idx].stats.num_samples_encoded, pkts)
+    w.streams[stream_idx].stats.num_samples_processed = sat_add_u64(w.streams[stream_idx].stats.num_samples_processed, pkts)
+    w.streams[stream_idx].stats.byte_count_processed = sat_add_u64(w.streams[stream_idx].stats.byte_count_processed, bytes)
+    if last_ts is .Some(ts) {
+        w.streams[stream_idx].stats.last_ts_encoded = ts
+        w.streams[stream_idx].stats.last_ts_processed = ts
+    }
+}
+
+priv fn url_take_ready_markers(mut w: UrlWriterObj, stream_idx: u64) -> Vec<u64> {
+    if stream_idx >= w.pending_markers.len() { return [] }
+    let processed = if stream_idx < w.encoders.len() { stream_encoder_processed_seq(w.encoders[stream_idx]) } else { 0u64 }
+    let q = w.pending_markers[stream_idx].view_of()
+    let split: u64 = 0u64
+    while split < q.len() && q[split].target_seq <= processed {
+        split += 1u64
+    }
+    if split == 0u64 { return [] }
+    let ready: Vec<u64> = Vec.with_capacity(split)
+    for i in 0u64..split { ready.push(q[i].context) }
+    let rest: Vec<PendingMarker> = Vec.with_capacity(q.len() - split)
+    for i in split..q.len() { rest.push(q[i]) }
+    w.pending_markers[stream_idx] = move rest
+    ready
+}
+
+priv fn url_retain_callback(
+    mut state: MfreadwriteExtState,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let cb = match state.url_writers.get_view(id) {
+        .Some(w) => w.async_callback
+        .None => 0u64
+    }
+    if cb != 0u64 { let _ = com_add_ref(mut state, cb) }
+    cb
+}
+
+priv fn url_dispatch_markers(
+    mut state: MfreadwriteExtState,
+    cb_owned: u64,
+    stream_idx: u64,
+    contexts: [u64],
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if cb_owned == 0u64 { return }
+    for i in 0u64..contexts.len() {
+        // IMFSinkWriterCallback::OnMarker is slot 4.
+        let _ = com_call2(mut state, cb_owned, 4u64, stream_idx, contexts[i])
+    }
+    com_release(mut state, cb_owned)
+}
+
+priv fn url_finalize_inner(
+    mut state: MfreadwriteExtState,
+    id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if !w.started || w.finalized {
+        url_unlock_io(mut state, id, move w)
+        return MF_E_INVALIDREQUEST
+    }
+    w.finalized = true
+    let stream_count = w.streams.len()
+    let marker_streams: Vec<u64> = []
+    let marker_ctxs: Vec<u64> = []
+    let final_hr = S_OK
+    for idx in 0u64..stream_count {
+        match url_flush_stream_encoder(mut state, mut w, idx, true) {
+            .Ok((pkts, bytes, last_ts)) => {
+                url_apply_processed_stats(mut w, idx, pkts, bytes, last_ts)
+                let ready = url_take_ready_markers(mut w, idx)
+                for j in 0u64..ready.len() {
+                    marker_streams.push(idx)
+                    marker_ctxs.push(ready[j])
+                }
+            }
+            .Err(hr) => {
+                final_hr = hr
+                break
+            }
+        }
+    }
+    if final_hr >= 0i32 {
+        if muxer_finalize(mut state, mut w.muxer) is .Err(hr) {
+            final_hr = hr
+        }
+    }
+    url_unlock_io(mut state, id, move w)
+
+    let cb = url_retain_callback(mut state, id)
+    if cb != 0u64 {
+        for i in 0u64..marker_ctxs.len() {
+            let _ = com_call2(mut state, cb, 4u64, marker_streams[i], marker_ctxs[i])
+        }
+        // IMFSinkWriterCallback::OnFinalize is slot 3.
+        let _ = com_call1(mut state, cb, 3u64, final_hr.cast_unsigned().to_u64())
+        com_release(mut state, cb)
+    }
+    final_hr
+}
+
+// ---------------------------------------------------------------------------
+// URL IMFSinkWriterEx vtable methods (slots 0..15)
+// ---------------------------------------------------------------------------
+
+priv fn url_sw_qi(
+    mut state: MfreadwriteExtState,
+    this_va: u64,
+    id: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = clear_out_ptr(ppv_va)
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IMF_SINK_WRITER || iid == IID_IMF_SINK_WRITER_EX {
+        if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+        guest_wr_u64(ppv_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn url_sw_add_stream(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    mt_va: u64,
+    out_idx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if mt_va == 0u64 || out_idx_va == 0u64 { return E_POINTER }
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let mt_qi = match com_qi(mut state, mt_va, IID_IMF_MEDIA_TYPE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return if hr == E_POINTER { E_NOINTERFACE } else { hr }
+        }
+    }
+    let parsed_res = parse_media_type(mut state, mt_qi)
+    com_release(mut state, mt_qi)
+    let parsed = match parsed_res {
+        .Ok(p) => move p
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    if w.started || w.finalized || (w.kind == .Wave && !w.streams.is_empty()) {
+        url_unlock_io(mut state, id, move w)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDREQUEST
+    }
+    let track_fmt = match validate_target_for_container(w.kind, w.streams.len(), parsed) {
+        .Ok(f) => move f
+        .Err(hr) => {
+            url_unlock_io(mut state, id, move w)
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    if track_fmt is .AudioPcm { bits_per_sample, .. } {
+        parsed.bits_per_sample = bits_per_sample
+    }
+    let idx = muxer_add_track(mut w.muxer, move track_fmt)
+    w.encoders.push(.Passthrough)
+    w.pending_markers.push([])
+    w.streams.push(UrlStreamMeta { target_mt: move parsed, input_mt: .None, stats: UrlStreamStats {} })
+    url_unlock_io(mut state, id, move w)
+    guest_wr_u32(out_idx_va, idx.to_u32())
+    let _ = url_release_by_id(mut state, id)
+    S_OK
+}
+
+priv fn url_sw_set_input_media_type(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    mt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if mt_va == 0u64 { return E_POINTER }
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let mt_qi = match com_qi(mut state, mt_va, IID_IMF_MEDIA_TYPE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return if hr == E_POINTER { E_NOINTERFACE } else { hr }
+        }
+    }
+    let parsed_res = parse_media_type(mut state, mt_qi)
+    com_release(mut state, mt_qi)
+    let input_mt = match parsed_res {
+        .Ok(p) => move p
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    let idx = stream_idx_u32.to_u64()
+    let target_mt = match state.url_writers.get_view(id) {
+        .Some(w) => {
+            if w.finalized {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDREQUEST
+            }
+            if idx >= w.streams.len() {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDSTREAMNUMBER
+            }
+            clone_parsed_media_type(w.streams[idx].target_mt)
+        }
+        .None => {
+            let _ = url_release_by_id(mut state, id)
+            return E_INVALIDARG
+        }
+    }
+    if input_mt.major != target_mt.major {
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDMEDIATYPE
+    }
+
+    let new_encoder: StreamEncoder = .Passthrough
+    let updated_asc: Option<Vec<u8>> = .None
+    let updated_video_cfg: Option<ParsedVideoSeqHeader> = .None
+    let is_native_video = false
+
+    if input_mt.subtype == target_mt.subtype {
+        if input_mt.major == MF_MEDIA_TYPE_VIDEO && input_mt.width != 0u32 && input_mt.height != 0u32
+            && (input_mt.width != target_mt.width || input_mt.height != target_mt.height)
+        {
+            let _ = url_release_by_id(mut state, id)
+            return MF_E_INVALIDMEDIATYPE
+        }
+        if input_mt.major == MF_MEDIA_TYPE_AUDIO {
+            let bad = (input_mt.sample_rate != 0u32 && input_mt.sample_rate != target_mt.sample_rate)
+                || (input_mt.channels != 0u16 && input_mt.channels != target_mt.channels)
+                || (input_mt.bits_per_sample != 0u16 && target_mt.bits_per_sample != 0u16 && input_mt.bits_per_sample != target_mt.bits_per_sample)
+                || (input_mt.subtype == MF_AUDIO_FORMAT_AAC && (input_mt.aac_payload_type ?? 0u32) != 0u32)
+            if bad {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDMEDIATYPE
+            }
+        }
+        if input_mt.subtype == MF_VIDEO_FORMAT_H264 || input_mt.subtype == MF_VIDEO_FORMAT_HEVC {
+            let hdr_opt: Option<Vec<u8>> = match input_mt.seq_header {
+                .Some(h) => .Some(vec_clone_u8(h.view_of()))
+                .None => clone_opt_vec_u8(target_mt.seq_header)
+            }
+            if hdr_opt is .Some(hdr) {
+                let cfg_res = if input_mt.subtype == MF_VIDEO_FORMAT_H264 {
+                    parse_h264_seq_header(hdr.view_of())
+                } else {
+                    parse_hevc_seq_header(hdr.view_of())
+                }
+                match cfg_res {
+                    .Ok(c) => { updated_video_cfg = .Some(move c) }
+                    .Err(hr) => {
+                        let _ = url_release_by_id(mut state, id)
+                        return hr
+                    }
+                }
+            }
+        }
+        if input_mt.subtype == MF_AUDIO_FORMAT_AAC && target_mt.user_data.is_none() {
+            if input_mt.user_data is .Some(ud) {
+                updated_asc = parse_mf_aac_user_data(ud.view_of())
+            }
+        }
+    } else if target_mt.major == MF_MEDIA_TYPE_VIDEO && (target_mt.subtype == MF_VIDEO_FORMAT_H264 || target_mt.subtype == MF_VIDEO_FORMAT_HEVC) {
+        let .Some(in_fmt) = video_input_format_from_subtype(input_mt.subtype) else {
+            let _ = url_release_by_id(mut state, id)
+            return MF_E_TOPO_CODEC_NOT_FOUND
+        }
+        let in_w = if input_mt.width > 0u32 { input_mt.width } else { target_mt.width }
+        let in_h = if input_mt.height > 0u32 { input_mt.height } else { target_mt.height }
+        if in_w != target_mt.width || in_h != target_mt.height {
+            let _ = url_release_by_id(mut state, id)
+            return MF_E_INVALIDMEDIATYPE
+        }
+        let codec: VideoCodec = if target_mt.subtype == MF_VIDEO_FORMAT_H264 { .H264 } else { .Hevc }
+        let br: Option<u32> = if target_mt.avg_bitrate > 0u32 { .Some(target_mt.avg_bitrate) } else { .None }
+        match video_encoder_state_new(codec, in_fmt, target_mt.width, target_mt.height, target_mt.fps_num, target_mt.fps_den, br) {
+            .Ok(enc) => {
+                new_encoder = .Video(move enc)
+                is_native_video = true
+            }
+            .Err(hr) => {
+                let _ = url_release_by_id(mut state, id)
+                return hr
+            }
+        }
+    } else if target_mt.major == MF_MEDIA_TYPE_AUDIO && target_mt.subtype == MF_AUDIO_FORMAT_AAC
+        && (input_mt.subtype == MF_AUDIO_FORMAT_PCM || input_mt.subtype == MF_AUDIO_FORMAT_FLOAT)
+    {
+        let is_float = input_mt.subtype == MF_AUDIO_FORMAT_FLOAT
+        let sr = if input_mt.sample_rate > 0u32 { input_mt.sample_rate } else { target_mt.sample_rate }
+        let ch = if input_mt.channels > 0u16 { input_mt.channels } else { target_mt.channels }
+        if sr != target_mt.sample_rate || ch != target_mt.channels {
+            let _ = url_release_by_id(mut state, id)
+            return MF_E_INVALIDMEDIATYPE
+        }
+        let bits = if input_mt.bits_per_sample > 0u16 {
+            input_mt.bits_per_sample
+        } else if is_float {
+            32u16
+        } else {
+            16u16
+        }
+        let br: Option<u32> = if target_mt.avg_bitrate > 0u32 { .Some(target_mt.avg_bitrate) } else { .None }
+        match audio_encoder_state_new(sr, ch, bits, is_float, br) {
+            .Ok(enc) => {
+                updated_asc = .Some(audio_encoder_state_asc(enc))
+                new_encoder = .Audio(move enc)
+            }
+            .Err(hr) => {
+                let _ = url_release_by_id(mut state, id)
+                return hr
+            }
+        }
+    } else {
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_TOPO_CODEC_NOT_FOUND
+    }
+
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            stream_encoder_close(move new_encoder)
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    if w.finalized || w.muxer.finalized {
+        url_unlock_io(mut state, id, move w)
+        stream_encoder_close(move new_encoder)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDREQUEST
+    }
+    if idx >= w.streams.len() || idx >= w.encoders.len() {
+        url_unlock_io(mut state, id, move w)
+        stream_encoder_close(move new_encoder)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDSTREAMNUMBER
+    }
+    let was_started = w.started
+    let ready_markers: Vec<u64> = []
+    if was_started {
+        match url_flush_stream_encoder(mut state, mut w, idx, true) {
+            .Ok((pkts, bytes, last_ts)) => {
+                url_apply_processed_stats(mut w, idx, pkts, bytes, last_ts)
+                ready_markers = url_take_ready_markers(mut w, idx)
+            }
+            .Err(hr) => {
+                url_unlock_io(mut state, id, move w)
+                stream_encoder_close(move new_encoder)
+                let _ = url_release_by_id(mut state, id)
+                return hr
+            }
+        }
+    }
+    let old_enc = std.mem.replace(mut w.encoders[idx], move new_encoder)
+    stream_encoder_close(move old_enc)
+    if idx < w.pending_markers.len() { w.pending_markers[idx].clear() }
+    if is_native_video && !was_started { muxer_clear_video_codec_config(mut w.muxer, idx) }
+    if updated_asc is .Some(asc) { muxer_set_audio_specific_config(mut w.muxer, idx, move asc) }
+    if updated_video_cfg is .Some(vcfg) { muxer_merge_video_decoder_config(mut w.muxer, idx, move vcfg) }
+    w.streams[idx].input_mt = .Some(move input_mt)
+    url_unlock_io(mut state, id, move w)
+
+    if !ready_markers.is_empty() {
+        let cb = url_retain_callback(mut state, id)
+        url_dispatch_markers(mut state, cb, idx, ready_markers.view_of())
+    }
+    let _ = url_release_by_id(mut state, id)
+    S_OK
+}
+
+priv fn url_sw_begin_writing(
+    mut state: MfreadwriteExtState,
+    id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    if w.started || w.finalized {
+        url_unlock_io(mut state, id, move w)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDREQUEST
+    }
+    if w.streams.is_empty() {
+        url_unlock_io(mut state, id, move w)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_SINK_NO_STREAMS
+    }
+    let res = muxer_begin(mut state, mut w.muxer)
+    if res is .Ok(_) && !w.finalized {
+        w.started = true
+    }
+    let finalized = w.finalized
+    url_unlock_io(mut state, id, move w)
+    let _ = url_release_by_id(mut state, id)
+    match res {
+        .Err(hr) => hr
+        .Ok(_) => if finalized { MF_E_INVALIDREQUEST } else { S_OK }
+    }
+}
+
+priv fn url_sw_write_sample(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    sample_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if sample_va == 0u64 { return E_POINTER }
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let idx = stream_idx_u32.to_u64()
+    let (container_kind, dims, default_stride) = match state.url_writers.get_view(id) {
+        .Some(w) => {
+            if !w.started {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_NOT_INITIALIZED
+            }
+            if w.finalized {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDREQUEST
+            }
+            if idx >= w.streams.len() {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDSTREAMNUMBER
+            }
+            let (in_major, in_sub, ds) = match w.streams[idx].input_mt {
+                .Some(im) => (im.major, im.subtype, im.default_stride)
+                .None => (w.streams[idx].target_mt.major, w.streams[idx].target_mt.subtype, w.streams[idx].target_mt.default_stride)
+            }
+            let d: Option<(u32, u32, VideoInputFormat)> = if in_major == MF_MEDIA_TYPE_VIDEO {
+                match video_input_format_from_subtype(in_sub) {
+                    .Some(f) => .Some((w.streams[idx].target_mt.width, w.streams[idx].target_mt.height, f))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            (w.kind, d, ds)
+        }
+        .None => {
+            let _ = url_release_by_id(mut state, id)
+            return E_INVALIDARG
+        }
+    }
+
+    let payload = match read_sample_payload(mut state, sample_va, dims, default_stride) {
+        .Ok(p) => move p
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    if !w.started {
+        url_unlock_io(mut state, id, move w)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_NOT_INITIALIZED
+    }
+    if w.finalized || w.muxer.finalized {
+        url_unlock_io(mut state, id, move w)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDREQUEST
+    }
+    if idx >= w.streams.len() || idx >= w.encoders.len() {
+        url_unlock_io(mut state, id, move w)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDSTREAMNUMBER
+    }
+    w.streams[idx].stats.num_samples_received = sat_add_u64(w.streams[idx].stats.num_samples_received, 1u64)
+    w.streams[idx].stats.last_ts_received = payload.pts_100ns
+
+    let enc = std.mem.replace(mut w.encoders[idx], .Passthrough)
+    let pkts_res: Result<Vec<EncodedPacket>, i32> = match enc {
+        .Passthrough => {
+            let data_res: Result<Vec<u8>, i32> = match (container_kind, dims) {
+                (.Avi, .Some((vw, vh, vf))) => normalize_raw_video_for_avi(payload.bytes.view_of(), vw.to_u64(), vh.to_u64(), vf, payload.stride_override)
+                _ => .Ok(move payload.bytes)
+            }
+            match data_res {
+                .Ok(b) => .Ok([EncodedPacket {
+                    data: move b
+                    pts_100ns: payload.pts_100ns
+                    dur_100ns: payload.dur_100ns
+                    is_keyframe: payload.is_keyframe
+                    framing: .Passthrough
+                }])
+                .Err(hr) => .Err(hr)
+            }
+        }
+        .Video(v) => {
+            let r = video_encoder_state_encode(mut v, payload.bytes.view_of(), payload.stride_override, payload.pts_100ns, payload.dur_100ns)
+            w.encoders[idx] = .Video(move v)
+            move r
+        }
+        .Audio(a) => {
+            let r = audio_encoder_state_encode(mut a, payload.bytes.view_of(), payload.pts_100ns)
+            w.encoders[idx] = .Audio(move a)
+            move r
+        }
+    }
+    let pkts = match pkts_res {
+        .Ok(p) => move p
+        .Err(hr) => {
+            url_unlock_io(mut state, id, move w)
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    let out_hr = match url_write_encoded_packets(mut state, mut w, idx, pkts.view_of()) {
+        .Ok((n_pkts, n_bytes, last_ts)) => {
+            url_apply_processed_stats(mut w, idx, n_pkts, n_bytes, last_ts)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+    let ready = if out_hr >= 0i32 { url_take_ready_markers(mut w, idx) } else { [] }
+    url_unlock_io(mut state, id, move w)
+
+    if !ready.is_empty() {
+        let cb = url_retain_callback(mut state, id)
+        url_dispatch_markers(mut state, cb, idx, ready.view_of())
+    }
+    let _ = url_release_by_id(mut state, id)
+    out_hr
+}
+
+priv fn url_sw_send_stream_tick(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    ts: i64,
+) -> i32 {
+    let .Some(w) = state.url_writers.remove(id) else { return E_INVALIDARG }
+    if w.refs == 0u32 {
+        state.url_writers.insert(id, move w)
+        return MF_E_INVALIDREQUEST
+    }
+    let hr = if !w.started {
+        MF_E_NOT_INITIALIZED
+    } else if w.finalized {
+        MF_E_INVALIDREQUEST
+    } else {
+        let idx = stream_idx_u32.to_u64()
+        if idx >= w.streams.len() {
+            MF_E_INVALIDSTREAMNUMBER
+        } else {
+            w.streams[idx].stats.last_stream_tick = ts
+            w.streams[idx].stats.num_stream_ticks = sat_add_u64(w.streams[idx].stats.num_stream_ticks, 1u64)
+            S_OK
+        }
+    }
+    state.url_writers.insert(id, move w)
+    hr
+}
+
+priv fn url_sw_place_marker(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let idx = stream_idx_u32.to_u64()
+    let has_cb = match state.url_writers.get_view(id) {
+        .Some(w) => {
+            if !w.started {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_NOT_INITIALIZED
+            }
+            if w.finalized {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDREQUEST
+            }
+            if idx >= w.streams.len() {
+                let _ = url_release_by_id(mut state, id)
+                return MF_E_INVALIDSTREAMNUMBER
+            }
+            w.async_callback != 0u64
+        }
+        .None => {
+            let _ = url_release_by_id(mut state, id)
+            return E_INVALIDARG
+        }
+    }
+    if !has_cb {
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDREQUEST
+    }
+    let cb = url_retain_callback(mut state, id)
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            com_release(mut state, cb)
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    if w.finalized || w.muxer.finalized {
+        url_unlock_io(mut state, id, move w)
+        com_release(mut state, cb)
+        let _ = url_release_by_id(mut state, id)
+        return MF_E_INVALIDREQUEST
+    }
+    let ready: Vec<u64> = []
+    let out_hr = match url_flush_stream_encoder(mut state, mut w, idx, false) {
+        .Ok((pkts, bytes, last_ts)) => {
+            url_apply_processed_stats(mut w, idx, pkts, bytes, last_ts)
+            let target_seq = if idx < w.encoders.len() { stream_encoder_input_seq(w.encoders[idx]) } else { 0u64 }
+            if idx < w.pending_markers.len() {
+                w.pending_markers[idx].push(PendingMarker { target_seq, context: ctx_va })
+            }
+            ready = url_take_ready_markers(mut w, idx)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+    url_unlock_io(mut state, id, move w)
+    if out_hr < 0i32 {
+        com_release(mut state, cb)
+    } else {
+        url_dispatch_markers(mut state, cb, idx, ready.view_of())
+    }
+    let _ = url_release_by_id(mut state, id)
+    out_hr
+}
+
+priv fn url_sw_notify_end_of_segment(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let idx = stream_idx_u32.to_u64()
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    let out_hr = if !w.started {
+        MF_E_NOT_INITIALIZED
+    } else if w.finalized || w.muxer.finalized {
+        MF_E_INVALIDREQUEST
+    } else if idx >= w.streams.len() {
+        MF_E_INVALIDSTREAMNUMBER
+    } else {
+        match url_flush_stream_encoder(mut state, mut w, idx, false) {
+            .Ok((pkts, bytes, last_ts)) => {
+                url_apply_processed_stats(mut w, idx, pkts, bytes, last_ts)
+                S_OK
+            }
+            .Err(hr) => hr
+        }
+    }
+    let ready = if out_hr >= 0i32 { url_take_ready_markers(mut w, idx) } else { [] }
+    url_unlock_io(mut state, id, move w)
+    if !ready.is_empty() {
+        let cb = url_retain_callback(mut state, id)
+        url_dispatch_markers(mut state, cb, idx, ready.view_of())
+    }
+    let _ = url_release_by_id(mut state, id)
+    out_hr
+}
+
+priv fn url_sw_flush(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let w = match url_lock_io(mut state, id) {
+        .Ok(v) => move v
+        .Err(hr) => {
+            let _ = url_release_by_id(mut state, id)
+            return hr
+        }
+    }
+    let out_hr = S_OK
+    if !w.started {
+        out_hr = MF_E_NOT_INITIALIZED
+    } else if w.finalized || w.muxer.finalized {
+        out_hr = MF_E_INVALIDREQUEST
+    } else if stream_idx_u32 == MF_SINK_WRITER_ALL_STREAMS {
+        for idx in 0u64..w.streams.len() {
+            if url_discard_stream_encoder(mut w, idx) is .Err(hr) {
+                out_hr = hr
+                break
+            }
+            if idx < w.pending_markers.len() { w.pending_markers[idx].clear() }
+        }
+    } else {
+        let idx = stream_idx_u32.to_u64()
+        if idx >= w.streams.len() {
+            out_hr = MF_E_INVALIDSTREAMNUMBER
+        } else if url_discard_stream_encoder(mut w, idx) is .Err(hr) {
+            out_hr = hr
+        } else if idx < w.pending_markers.len() {
+            w.pending_markers[idx].clear()
+        }
+    }
+    url_unlock_io(mut state, id, move w)
+    let _ = url_release_by_id(mut state, id)
+    out_hr
+}
+
+priv fn url_sw_get_service(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    svc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = clear_out_ptr(ppv_va)
+    if url_pin_acquire(mut state, id) is .Err(hr) { return hr }
+    let .Some(target_iid) = read_guid_opt(riid_va) else {
+        let _ = url_release_by_id(mut state, id)
+        return E_INVALIDARG
+    }
+    let svc_guid = if svc_va != 0u64 { read_guid_opt(svc_va) ?? port_bytes.Guid.nil() } else { port_bytes.Guid.nil() }
+    let (valid, mgr) = match state.url_writers.get_view(id) {
+        .Some(w) => {
+            let ok = stream_idx_u32 == MF_SINK_WRITER_MEDIASINK || stream_idx_u32.to_u64() < w.streams.len()
+            let m = if ok && svc_guid == port_bytes.Guid.nil() && target_iid == IID_IMF_DXGI_DEVICE_MANAGER {
+                w.d3d_manager
+            } else {
+                0u64
+            }
+            (ok, m)
+        }
+        .None => (false, 0u64)
+    }
+    let hr = if !valid {
+        MF_E_INVALIDSTREAMNUMBER
+    } else if mgr != 0u64 {
+        let _ = com_add_ref(mut state, mgr)
+        let qhr = com_qi_into(mut state, mgr, target_iid, ppv_va)
+        com_release(mut state, mgr)
+        qhr
+    } else {
+        MF_E_UNSUPPORTED_SERVICE
+    }
+    let _ = url_release_by_id(mut state, id)
+    hr
+}
+
+priv fn url_sw_get_statistics(
+    state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    stats_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if stats_va == 0u64 { return E_POINTER }
+    let .Some(w) = state.url_writers.get_view(id) else { return E_INVALIDARG }
+    if w.tearing_down { return MF_E_INVALIDREQUEST }
+    if !readable_ptr(stats_va, 4u64) { return E_POINTER }
+    let cb = port_guest_mem.GuestMemSys.rd_u32(stats_va)
+    if cb < MF_SINK_WRITER_STATISTICS_SIZE { return E_INVALIDARG }
+    let out = MfSinkWriterStatistics {}
+    if stream_idx_u32 == MF_SINK_WRITER_ALL_STREAMS {
+        for i in 0u64..w.streams.len() {
+            out.ll_last_timestamp_received = max_i64(out.ll_last_timestamp_received, w.streams[i].stats.last_ts_received)
+            out.ll_last_timestamp_encoded = max_i64(out.ll_last_timestamp_encoded, w.streams[i].stats.last_ts_encoded)
+            out.ll_last_timestamp_processed = max_i64(out.ll_last_timestamp_processed, w.streams[i].stats.last_ts_processed)
+            out.ll_last_stream_tick_received = max_i64(out.ll_last_stream_tick_received, w.streams[i].stats.last_stream_tick)
+            out.qw_num_samples_received = sat_add_u64(out.qw_num_samples_received, w.streams[i].stats.num_samples_received)
+            out.qw_num_samples_encoded = sat_add_u64(out.qw_num_samples_encoded, w.streams[i].stats.num_samples_encoded)
+            out.qw_num_samples_processed = sat_add_u64(out.qw_num_samples_processed, w.streams[i].stats.num_samples_processed)
+            out.qw_num_stream_ticks_received = sat_add_u64(out.qw_num_stream_ticks_received, w.streams[i].stats.num_stream_ticks)
+            out.qw_byte_count_processed = sat_add_u64(out.qw_byte_count_processed, w.streams[i].stats.byte_count_processed)
+        }
+    } else {
+        let idx = stream_idx_u32.to_u64()
+        if idx >= w.streams.len() { return MF_E_INVALIDSTREAMNUMBER }
+        out.ll_last_timestamp_received = w.streams[idx].stats.last_ts_received
+        out.ll_last_timestamp_encoded = w.streams[idx].stats.last_ts_encoded
+        out.ll_last_timestamp_processed = w.streams[idx].stats.last_ts_processed
+        out.ll_last_stream_tick_received = w.streams[idx].stats.last_stream_tick
+        out.qw_num_samples_received = w.streams[idx].stats.num_samples_received
+        out.qw_num_samples_encoded = w.streams[idx].stats.num_samples_encoded
+        out.qw_num_samples_processed = w.streams[idx].stats.num_samples_processed
+        out.qw_num_stream_ticks_received = w.streams[idx].stats.num_stream_ticks
+        out.qw_byte_count_processed = w.streams[idx].stats.byte_count_processed
+    }
+    if !write_sink_writer_stats(stats_va, out) { return E_POINTER }
+    S_OK
+}
+
+priv fn url_sw_get_transform(
+    state: MfreadwriteExtState,
+    id: u32,
+    stream_idx_u32: u32,
+    cat_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = clear_out_ptr(out_va)
+    if cat_va != 0u64 { let _ = write_guid_checked(cat_va, port_bytes.Guid.nil()) }
+    let .Some(w) = state.url_writers.get_view(id) else { return E_INVALIDARG }
+    if w.tearing_down { return MF_E_INVALIDREQUEST }
+    if stream_idx_u32.to_u64() >= w.streams.len() { return MF_E_INVALIDSTREAMNUMBER }
+    MF_E_INVALIDINDEX
+}
+
+priv fn url_writer_dispatch(
+    mut state: MfreadwriteExtState,
+    slot: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(face) = lookup_face(state, a0, KIND_URL_WRITER) else {
+        return match slot {
+            0u32 => {
+                if a2 == 0u64 { return hr_ret(E_POINTER) }
+                let _ = clear_out_ptr(a2)
+                hr_ret(E_INVALIDARG)
+            }
+            1u32 | 2u32 => 0u64
+            12u32 => {
+                if a4 == 0u64 { return hr_ret(E_POINTER) }
+                let _ = clear_out_ptr(a4)
+                hr_ret(E_INVALIDARG)
+            }
+            14u32 => {
+                if a4 == 0u64 { return hr_ret(E_POINTER) }
+                let _ = clear_out_ptr(a4)
+                hr_ret(E_INVALIDARG)
+            }
+            _ => hr_ret(E_INVALIDARG)
+        }
+    }
+    let id = face.id
+    let u32_a1 = (a1 & LOW_U32_MASK).to_u32()
+    match slot {
+        0u32 => hr_ret(url_sw_qi(mut state, a0, id, a1, a2))
+        1u32 => {
+            match url_pin_acquire(mut state, id) {
+                .Ok(_) => if state.url_writers.get_view(id) is .Some(w) { w.refs.to_u64() } else { 0u64 }
+                .Err(_) => 0u64
+            }
+        }
+        2u32 => url_release_by_id(mut state, id).to_u64()
+        3u32 => hr_ret(url_sw_add_stream(mut state, id, a1, a2))
+        4u32 => hr_ret(url_sw_set_input_media_type(mut state, id, u32_a1, a2))
+        5u32 => hr_ret(url_sw_begin_writing(mut state, id))
+        6u32 => hr_ret(url_sw_write_sample(mut state, id, u32_a1, a2))
+        7u32 => hr_ret(url_sw_send_stream_tick(mut state, id, u32_a1, a2.cast_signed()))
+        8u32 => hr_ret(url_sw_place_marker(mut state, id, u32_a1, a2))
+        9u32 => hr_ret(url_sw_notify_end_of_segment(mut state, id, u32_a1))
+        10u32 => hr_ret(url_sw_flush(mut state, id, u32_a1))
+        11u32 => {
+            if url_pin_acquire(mut state, id) is .Err(hr) { return hr_ret(hr) }
+            let hr = url_finalize_inner(mut state, id)
+            let _ = url_release_by_id(mut state, id)
+            hr_ret(hr)
+        }
+        12u32 => hr_ret(url_sw_get_service(mut state, id, u32_a1, a2, a3, a4))
+        13u32 => hr_ret(url_sw_get_statistics(state, id, u32_a1, a2))
+        14u32 => hr_ret(url_sw_get_transform(state, id, u32_a1, a3, a4))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+/// `mfreadwrite.dll!MFCreateSinkWriterFromURL(pwszOutputURL, pByteStream, pAttributes, ppSinkWriter)`.
+///
+/// Full URL sink writer parity implementation (not double-registered by
+/// `register_exports` because `win32_mf` already owns the `DllRegistry` entry;
+/// callers can delegate directly to this function).
+pub fn mf_create_sink_writer_from_url(
+    mut state: MfreadwriteExtState,
+    url_va: u64,
+    byte_stream_va: u64,
+    attrs_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return MF_E_INVALIDREQUEST }
+    if out_va == 0u64 { return E_POINTER }
+    let _ = clear_out_ptr(out_va)
+
+    let url_opt: Option<str> = match read_wide_string_opt(url_va) {
+        .Some(s) => if s.trim().is_empty() { .None } else { .Some(move s) }
+        .None => .None
+    }
+    if url_opt.is_none() && byte_stream_va == 0u64 {
+        return E_INVALIDARG
+    }
+
+    let attrs_qi: u64 = 0u64
+    if attrs_va != 0u64 {
+        match com_qi(mut state, attrs_va, IID_IMF_ATTRIBUTES) {
+            .Ok(p) => { attrs_qi = p }
+            .Err(hr) => return if hr == E_POINTER { E_NOINTERFACE } else { hr }
+        }
+    }
+    let explicit_guid = attr_get_guid(mut state, attrs_qi, MF_TRANSCODE_CONTAINERTYPE)
+    let auto_finalize = (attr_get_u32(mut state, attrs_qi, MF_READWRITE_ENABLE_AUTOFINALIZE) ?? 0u32) != 0u32
+    let async_cb = attr_get_unknown(mut state, attrs_qi, MF_SINK_WRITER_ASYNC_CALLBACK, IID_IMF_SINK_WRITER_CALLBACK) ?? 0u64
+    let d3d_mgr = attr_get_unknown(mut state, attrs_qi, MF_SINK_WRITER_D3D_MANAGER, IID_IUNKNOWN) ?? 0u64
+    com_release(mut state, attrs_qi)
+
+    let kind_opt: Option<ContainerKind> = match explicit_guid {
+        .Some(g) => container_from_guid(g)
+        .None => match url_opt {
+            .Some(u) => container_from_url_extension(u)
+            .None => .None
+        }
+    }
+    let .Some(kind) = kind_opt else {
+        com_release(mut state, async_cb)
+        com_release(mut state, d3d_mgr)
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    }
+
+    let target: OutputTarget = if byte_stream_va != 0u64 {
+        let bs_qi = match com_qi(mut state, byte_stream_va, IID_IMF_BYTE_STREAM) {
+            .Ok(p) => p
+            .Err(hr) => {
+                com_release(mut state, async_cb)
+                com_release(mut state, d3d_mgr)
+                return if hr == E_POINTER { E_NOINTERFACE } else { hr }
+            }
+        }
+        match target_from_byte_stream(mut state, bs_qi) {
+            .Ok(t) => move t
+            .Err(hr) => {
+                com_release(mut state, async_cb)
+                com_release(mut state, d3d_mgr)
+                return hr
+            }
+        }
+    } else {
+        let raw_url = match url_opt {
+            .Some(u) => move u
+            .None => ""
+        }
+        let win_path = strip_file_url_prefix(raw_url)
+        let opened = MfreadwriteExtHost.file_open_output(win_path)
+        if opened.hr < 0i32 || opened.handle == 0u64 {
+            com_release(mut state, async_cb)
+            com_release(mut state, d3d_mgr)
+            return if opened.hr < 0i32 { opened.hr } else { E_FAIL }
+        }
+        .HostFile { handle: opened.handle }
+    }
+
+    let id = alloc_id(mut state)
+    let .Some(face_va) = alloc_com_face(mut state, KIND_URL_WRITER, id, VT_URL_WRITER_BASE) else {
+        muxer_close_target(mut state, move target)
+        com_release(mut state, async_cb)
+        com_release(mut state, d3d_mgr)
+        return E_OUTOFMEMORY
+    }
+    state.url_writers.insert(id, UrlWriterObj {
+        face_va
+        refs: 1u32
+        tearing_down: false
+        io_active: false
+        kind
+        started: false
+        finalized: false
+        auto_finalize
+        async_callback: async_cb
+        d3d_manager: d3d_mgr
+        streams: []
+        muxer: muxer_new(kind, move target)
+        encoders: []
+        pending_markers: []
+    })
+    guest_wr_u64(out_va, face_va)
+    S_OK
+}

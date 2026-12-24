@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_mfreadwrite_ext` (Wave W3 slot `0x39`): dispatch
+// contract, HRESULT/GUID constants, `MfSinkWriterStatistics` ABI, 128-bit
+// scaling helpers, codec config builders, `AudioEncoderState`, H.264/HEVC
+// Annex-B/AVCC/HVCC/HEVC-PTL bitstream helpers, and WAVE/AVI/MP4 muxers.
+// Upstream: crates/win32-rt/src/misc/mfreadwrite/ and Wine 12.0-rc2
+// dlls/mfreadwrite/writer.c, Copyright 2020 Nikolay Sivov for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_mfreadwrite_ext
+
+priv fn t_rd_u16_le(b: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(b, off)
+}
+
+priv fn t_rd_u32_le(b: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn t_rd_u64_be(b: [u8], off: u64) -> u64 {
+    (rd_u32_be(b, off).to_u64() << 32u64) | rd_u32_be(b, off + 4u64).to_u64()
+}
+
+priv fn t_find_fourcc(b: [u8], fc: [u8; 4]) -> Option<u64> {
+    if b.len() < 4u64 { return .None }
+    for i in 0u64..(b.len() - 3u64) {
+        if b[i] == fc[0u64] && b[i + 1u64] == fc[1u64] && b[i + 2u64] == fc[2u64] && b[i + 3u64] == fc[3u64] {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn t_muxer_bytes(muxer: ContainerMuxer) -> Vec<u8> {
+    match muxer.target {
+        .Memory { buf, .. } => vec_clone_u8(buf.view_of())
+        _ => []
+    }
+}
+
+test "dispatch contract, registration, constants, and destroy idempotency" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_3900_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_3A00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 1u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert VTABLE_SLOT_COUNT == 35u64
+    assert EXPORT_DISPATCH_END == DISPATCH_BASE + 16u64
+    assert DISPATCH_END == DISPATCH_BASE + (51u64 * 16u64)
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+
+    assert HRESULT_ERROR_PATH_NOT_FOUND.cast_unsigned() == 0x8007_0003u32
+    assert E_ACCESSDENIED.cast_unsigned() == 0x8007_0005u32
+    assert MF_E_INVALIDREQUEST.cast_unsigned() == 0xC00D_36B2u32
+    assert MF_E_INVALIDSTREAMNUMBER.cast_unsigned() == 0xC00D_36B3u32
+    assert MF_E_INVALIDMEDIATYPE.cast_unsigned() == 0xC00D_36B4u32
+    assert MF_E_NOTACCEPTING.cast_unsigned() == 0xC00D_36B5u32
+    assert MF_E_NOT_INITIALIZED.cast_unsigned() == 0xC00D_36B6u32
+    assert MF_E_UNSUPPORTED_SERVICE.cast_unsigned() == 0xC00D_36BAu32
+    assert MF_E_INVALIDINDEX.cast_unsigned() == 0xC00D_36BFu32
+    assert MF_E_UNSUPPORTED_BYTESTREAM_TYPE.cast_unsigned() == 0xC00D_36C4u32
+    assert MF_E_BYTESTREAM_NOT_SEEKABLE.cast_unsigned() == 0xC00D_36EEu32
+    assert MF_E_SHUTDOWN.cast_unsigned() == 0xC00D_3E85u32
+    assert MF_E_SINK_NO_STREAMS.cast_unsigned() == 0xC00D_4A41u32
+    assert MF_E_TOPO_CODEC_NOT_FOUND.cast_unsigned() == 0xC00D_5212u32
+    assert MF_E_TRANSFORM_STREAM_CHANGE.cast_unsigned() == 0xC00D_6D61u32
+    assert MF_E_TRANSFORM_NEED_MORE_INPUT.cast_unsigned() == 0xC00D_6D72u32
+
+    assert export_name_by_id(0u32) == .Some("MFCreateSinkWriterFromMediaSink")
+    assert export_name_by_id(1u32).is_none()
+    assert export_id_by_name("MFCreateSinkWriterFromMediaSink") == .Some(0u32)
+    assert export_id_by_name("MFCreateSinkWriterFromURL").is_none()
+    assert export_id_by_name("MFCreateSourceReaderFromURL").is_none()
+    assert export_va_by_id(0u32) == .Some(DISPATCH_BASE)
+    assert export_va_by_id(1u32).is_none()
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert !is_dispatch_va(DISPATCH_BASE + 16u64)
+    assert is_dispatch_va(VTABLE_BASE)
+    assert is_dispatch_va(VTABLE_BASE + 34u64 * 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+    assert register_exports(mut reg) == 1u64
+    assert reg.builtin_count() == 1u64
+    assert reg.resolve_name(MFREADWRITE_DLL, "MFCreateSinkWriterFromMediaSink")? == .FnPtr(DISPATCH_BASE)
+    assert (try reg.resolve_name(MFREADWRITE_DLL, "MFCreateSinkWriterFromURL")).is_err()
+
+    provide { port_guest_mem.GuestMemSys } {
+        assert (try MfreadwriteExtState.with_dispatch_base(0u64, 16u64)).is_err()
+        assert (try MfreadwriteExtState.with_dispatch_base(0x1000u64, 0u64)).is_err()
+        let st = MfreadwriteExtState.new()?
+        assert !st.is_destroyed()
+        assert st.live_face_count() == 0u64
+        // Fail-closed Unavailable default: null out -> E_INVALIDARG, null sink -> E_INVALIDARG.
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}) == .Some(hr_ret(E_INVALIDARG))
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.wr_u64(page, 0xDEADu64)?
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.from_regs(0u64, 0u64, page, 0u64, 0u64)) == .Some(hr_ret(E_INVALIDARG))
+        assert port_guest_mem.rd_u64(page)? == 0u64
+        // Unaligned & out-of-range VAs return None.
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none()
+        assert dispatch_va(mut st, 0x1234u64, Win64Args {}).is_none()
+        // Unaligned 112-byte MfSinkWriterStatistics round-trip (offset +3).
+        let stats_va = page + 3u64
+        let sample_stats = MfSinkWriterStatistics {
+            cb: 112u32
+            ll_last_timestamp_received: 11i64
+            ll_last_timestamp_encoded: 22i64
+            ll_last_timestamp_processed: 33i64
+            ll_last_stream_tick_received: 44i64
+            ll_last_sink_sample_request: 55i64
+            qw_num_samples_received: 6u64
+            qw_num_samples_encoded: 7u64
+            qw_num_samples_processed: 8u64
+            qw_num_stream_ticks_received: 9u64
+            dw_byte_count_queued: 123u32
+            qw_byte_count_processed: 456789u64
+            dw_num_outstanding_sink_sample_requests: 2u32
+            dw_average_sample_rate_received: 30u32
+            dw_average_sample_rate_encoded: 29u32
+            dw_average_sample_rate_processed: 28u32
+        }
+        provide { MfreadwriteExtHost.Unavailable } {
+            assert write_sink_writer_stats(stats_va, sample_stats)
+            assert port_guest_mem.rd_u32(stats_va)? == 112u32
+            assert port_guest_mem.rd_u64(stats_va + 8u64)? == 11u64
+            assert port_guest_mem.rd_u32(stats_va + 80u64)? == 123u32
+            assert port_guest_mem.rd_u64(stats_va + 88u64)? == 456789u64
+            assert port_guest_mem.rd_u32(stats_va + 108u64)? == 28u32
+            assert read_sink_writer_stats(stats_va) == .Some(MfSinkWriterStatistics {
+                cb: 112u32
+                ll_last_timestamp_received: 11i64
+                ll_last_timestamp_encoded: 22i64
+                ll_last_timestamp_processed: 33i64
+                ll_last_stream_tick_received: 44i64
+                ll_last_sink_sample_request: 55i64
+                qw_num_samples_received: 6u64
+                qw_num_samples_encoded: 7u64
+                qw_num_samples_processed: 8u64
+                qw_num_stream_ticks_received: 9u64
+                dw_byte_count_queued: 123u32
+                qw_byte_count_processed: 456789u64
+                dw_num_outstanding_sink_sample_requests: 2u32
+                dw_average_sample_rate_received: 30u32
+                dw_average_sample_rate_encoded: 29u32
+                dw_average_sample_rate_processed: 28u32
+            })
+        }
+        port_guest_mem.vm_free(page, 4096u64)?
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+test "codecs helpers: ASC, avcC, magic cookie, layout validation, URL utils, 128-bit math" {
+    // 48000 Hz stereo -> freq_idx=3, aot=2, ch=2 => (2<<11)|(3<<7)|(2<<3) = 0x1190.
+    let asc48 = build_aac_lc_audio_specific_config(48_000u32, 2u16)
+    assert bytes_eq(asc48.view_of(), [0x11u8, 0x90u8])
+    // 8 channels maps to channelConfiguration = 7.
+    let asc71 = build_aac_lc_audio_specific_config(44_100u32, 8u16)
+    assert bytes_eq(asc71.view_of(), [0x12u8, 0x38u8])
+    // Non-standard frequency (192000 Hz) uses explicit 24-bit form (5 bytes).
+    let asc192 = build_aac_lc_audio_specific_config(192_000u32, 2u16)
+    assert asc192.len() == 5u64
+    assert asc192[0u64] == 0x17u8
+
+    // ES_Descriptor -> DecoderConfigDescriptor -> DecoderSpecificInfo extraction.
+    let esds_cookie = build_mp4_esds([0x11u8, 0x90u8], 128_000u32)
+    let extracted = extract_asc_from_magic_cookie(esds_cookie.view_of()[4u64..esds_cookie.len()], 44_100u32, 1u16)
+    assert bytes_eq(extracted.view_of(), [0x11u8, 0x90u8])
+    // Malformed cookie falls back to build_aac_lc_audio_specific_config.
+    let fb = extract_asc_from_magic_cookie([0x03u8, 0x01u8], 48_000u32, 2u16)
+    assert bytes_eq(fb.view_of(), [0x11u8, 0x90u8])
+
+    // avcC construction from SPS/PPS.
+    let sps: Vec<u8> = [0x67u8, 0x64u8, 0x00u8, 0x1Fu8, 0xACu8]
+    let pps: Vec<u8> = [0x68u8, 0xEEu8, 0x3Cu8, 0x80u8]
+    let .Some(avcc) = build_avcc_from_sps_pps([vec_clone_u8(sps.view_of())], [vec_clone_u8(pps.view_of())]) else {
+        assert false
+        return
+    }
+    assert avcc[0u64] == 1u8
+    assert avcc[1u64] == 0x64u8
+    assert avcc[3u64] == 0x1Fu8
+    assert avcc[4u64] == 0xFFu8
+    assert avcc_nal_length_size(avcc.view_of()) == .Some(4u64)
+    assert build_avcc_from_sps_pps([], []).is_none()
+    assert build_avcc_from_sps_pps([[0x67u8, 0x64u8]], []).is_none()
+
+    // Video frame layout validation (including negative bottom-up stride, NV12, I420).
+    assert validate_video_frame_layout(.Bgra32, 4u32, 2u32, 32u64, .None) is .Ok(_)
+    assert validate_video_frame_layout(.Bgra32, 4u32, 2u32, 31u64, .None) is .Err(_)
+    assert validate_video_frame_layout(.Bgra32, 4u32, 2u32, 40u64, .Some(-24i32)) is .Ok(_)
+    assert validate_video_frame_layout(.Bgra32, 4u32, 2u32, 32u64, .Some(-12i32)) is .Err(_)
+    assert validate_video_frame_layout(.Yuy2, 4u32, 2u32, 16u64, .None) is .Ok(_)
+    assert validate_video_frame_layout(.Nv12, 4u32, 4u32, 24u64, .None) is .Ok(_)
+    assert validate_video_frame_layout(.Nv12, 4u32, 4u32, 23u64, .None) is .Err(_)
+    assert validate_video_frame_layout(.I420, 4u32, 4u32, 24u64, .None) is .Ok(_)
+    assert validate_video_frame_layout(.I420, 0u32, 4u32, 0u64, .None) is .Err(_)
+
+    // URL prefix strip & container detection.
+    assert strip_file_url_prefix("file:///C:/Videos/out.mp4") == "C:\\Videos\\out.mp4"
+    assert strip_file_url_prefix("FILE://server/share/a.avi") == "server\\share\\a.avi"
+    assert strip_file_url_prefix("C:\\plain.wav") == "C:\\plain.wav"
+    assert container_from_url_extension("a.MP4") == .Some(.Mp4)
+    assert container_from_url_extension("a.m4a") == .Some(.Mp4)
+    assert container_from_url_extension("a.wave") == .Some(.Wave)
+    assert container_from_url_extension("a.AVI") == .Some(.Avi)
+    assert container_from_url_extension("a.mkv").is_none()
+    assert container_from_guid(MF_TRANSCODE_CONTAINER_MPEG4) == .Some(.Mp4)
+    assert container_from_guid(MF_TRANSCODE_CONTAINER_FMPEG4) == .Some(.Mp4)
+    assert container_from_guid(MF_TRANSCODE_CONTAINER_WAVE) == .Some(.Wave)
+    assert container_from_guid(MF_TRANSCODE_CONTAINER_AVI) == .Some(.Avi)
+    assert container_from_guid(port_bytes.Guid.nil()).is_none()
+
+    // Exact 128-bit mul/div & cm_time_to_100ns.
+    assert mul_add_div_u64(1_000_000_000_000u64, 90_000u64, 5_000_000u64, 10_000_000u64) == .Some(9_000_000_000u64)
+    assert cm_time_to_100ns(90_000i64, 90_000i32, 1u32) == .Some(10_000_000i64)
+    assert cm_time_to_100ns(-90_000i64, 90_000i32, 1u32) == .Some(-10_000_000i64)
+    assert cm_time_to_100ns(90_000i64, 0i32, 1u32).is_none()
+    assert cm_time_to_100ns(90_000i64, 90_000i32, 0u32).is_none()
+}
+
+test "NAL framing, Annex-B 256..511 disambiguation, HEVC SPS/hvcC, seq headers" {
+    // A single 260-byte 4-byte length-prefixed NAL begins with `00 00 01 04`, NOT Annex-B!
+    let lp260: Vec<u8> = [0u8, 0u8, 1u8, 4u8]
+    for _ in 0u64..260u64 { lp260.push(0x41u8) }
+    assert !has_annex_b_start_code(lp260.view_of())
+    let .Some(nals260) = split_length_prefixed_nals(lp260.view_of()) else {
+        assert false
+        return
+    }
+    assert nals260.len() == 1u64
+    assert nals260[0u64].len() == 260u64
+
+    // 3-byte Annex-B start code when length does not match remaining bytes.
+    let annex3: Vec<u8> = [0u8, 0u8, 1u8, 0x67u8, 0x64u8, 0x00u8, 0x1Fu8]
+    assert has_annex_b_start_code(annex3.view_of())
+
+    // 1-byte and 2-byte length prefixes; reject invalid 3-byte (lengthSizeMinusOne == 2).
+    assert split_length_prefixed_nals_with_size([2u8, 0x65u8, 0xAAu8], 1u64).is_some()
+    assert split_length_prefixed_nals_with_size([0u8, 2u8, 0x65u8, 0xAAu8], 2u64).is_some()
+    assert split_length_prefixed_nals_with_size([0u8, 0u8, 1u8, 0x65u8], 3u64).is_none()
+    assert avcc_nal_length_size([1u8, 0x64u8, 0u8, 0x1Fu8, 0xFEu8]).is_none()
+    let bad_avcc: Vec<u8> = [1u8, 0x64u8, 0u8, 0x1Fu8, 0xFEu8, 0xE1u8, 0u8, 1u8, 0x67u8, 0u8]
+    assert parse_h264_seq_header(bad_avcc.view_of()) is .Err(_)
+
+    // RBSP emulation prevention byte stripping (`00 00 03` -> `00 00`).
+    assert bytes_eq(nal_to_rbsp([0u8, 0u8, 3u8, 1u8, 0u8, 0u8, 3u8, 0u8]).view_of(), [0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+
+    // HEVC SPS (nal_type=33 -> 0x42 0x01) + hvcC build & round-trip param-set extraction.
+    // RBSP: vps_id(4)=0, max_sub(3)=0, nested(1)=1 => 0x01
+    // PTL: ps(2)=0, tier(1)=0, profile_idc(5)=1 => 0x01; compat=0x60000000; constraint=6x0; level=93
+    // sps_id ue=0 (1), chroma ue=1 (010), pic_w ue=15 (000010000), pic_h ue=15 (000010000),
+    // conf_win=0, bd_luma ue=0 (1), bd_chroma ue=0 (1)
+    let hevc_sps: Vec<u8> = [
+        0x42u8, 0x01u8
+        0x01u8
+        0x01u8
+        0x60u8, 0x00u8, 0x00u8, 0x00u8
+        0xB0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8
+        0x5Du8 // level 93 (3.1)
+        0xA0u8, 0x80u8, 0x41u8, 0x80u8 // ue(0)=1, ue(1)=010, ue(15)=000010000, ue(15)=000010000, 0, 1, 1
+    ]
+    let hevc_pps: Vec<u8> = [0x44u8, 0x01u8, 0xC0u8, 0xF3u8]
+    let .Some(hvcc) = build_hvcc_from_param_sets([], [vec_clone_u8(hevc_sps.view_of())], [vec_clone_u8(hevc_pps.view_of())]) else {
+        assert false
+        return
+    }
+    assert hvcc[0u64] == 1u8
+    assert hvcc[1u64] == 1u8 // Main profile
+    assert hvcc[12u64] == 0x5Du8
+    assert hvcc[16u64] == (0xFCu8 | 1u8) // chroma 4:2:0
+    assert hvcc_nal_length_size(hvcc.view_of()) == .Some(4u64)
+    let extracted_ps = extract_param_sets_from_hvcc(hvcc.view_of())
+    assert extracted_ps.len() == 2u64
+
+    // MF_MT_USER_DATA (HEAACWAVEINFO 12-byte prefix + ASC).
+    let ud: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x11u8, 0x90u8]
+    let .Some(parsed_asc) = parse_mf_aac_user_data(ud.view_of()) else {
+        assert false
+        return
+    }
+    assert bytes_eq(parsed_asc.view_of(), [0x11u8, 0x90u8])
+    assert parse_mf_aac_user_data([0x11u8]).is_none()
+}
+
+priv layer MockAudioEncHost(cfg_va: u64): MfreadwriteExtHost needs { port_guest_mem.GuestMemSys } {
+    // cfg_va + 0x00: reset_count (u64)
+    // cfg_va + 0x08: leading_prime_frames (u32)
+    // cfg_va + 0x10: calls_to_encode (u64)
+    // cfg_va + 0x18: buffered_chunks (u64)
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> { .None }
+    fn mf_create_presentation_clock() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_create_system_time_source() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_get_service(_p: u64, _s: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_get_system_time() -> i64 { 0i64 }
+    fn mf_shutdown_object(_p: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_sample() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_create_aligned_memory_buffer(_m: u32, _a: u32) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn writer_encoder(_i: u64, _o: u64, _m: port_bytes.Guid, _p: u64) -> HostEncoderMftResult {
+        HostEncoderMftResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, ptr: 0u64, category: port_bytes.Guid.nil() }
+    }
+    fn create_resampler_mft() -> HostComResult { HostComResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, ptr: 0u64 } }
+    fn prop_variant_clear(_pv: u64) -> i32 { E_NOTIMPL }
+    fn wait_finalize(_w: u64) -> Option<i32> { .None }
+    fn file_open_output(_p: str) -> HostHandleResult { HostHandleResult { hr: E_NOTIMPL, handle: 0u64 } }
+    fn file_write(_h: u64, _d: [u8]) -> HostWriteResult { HostWriteResult { hr: E_NOTIMPL, written: 0u64 } }
+    fn file_seek_start(_h: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn file_position(_h: u64) -> HostPosResult { HostPosResult { hr: E_NOTIMPL, pos: 0u64 } }
+    fn file_flush(_h: u64) -> i32 { E_NOTIMPL }
+    fn file_close(_h: u64) {}
+    fn video_encoder_open(_c: VideoCodec, _f: VideoInputFormat, _w: u32, _h: u32, _fn: u32, _fd: u32, _br: u32) -> HostHandleResult {
+        HostHandleResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, handle: 0u64 }
+    }
+    fn video_encoder_encode(_h: u64, _s: [u8], _hs: bool, _ss: i32, _pts: i64, _dur: i64) -> HostEncodeResult {
+        HostEncodeResult { hr: E_FAIL, packets: [] }
+    }
+    fn video_encoder_flush(_h: u64) -> HostEncodeResult { HostEncodeResult { hr: E_FAIL, packets: [] } }
+    fn video_encoder_discard(_h: u64) -> i32 { E_FAIL }
+    fn video_encoder_codec_config(_h: u64) -> Option<Vec<u8>> { .None }
+    fn video_encoder_close(_h: u64) {}
+    fn audio_encoder_open(_sr: u32, _ch: u16, _bits: u16, _fl: bool, _br: u32) -> HostAudioEncOpenResult {
+        let prime = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 8u64)
+        HostAudioEncOpenResult { hr: S_OK, handle: 77u64, leading_prime_frames: prime, audio_specific_config: [0x11u8, 0x90u8] }
+    }
+    fn audio_encoder_encode(_h: u64, pcm: [u8], eof: bool) -> HostEncodeResult {
+        let calls = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 16u64, calls + 1u64)
+        let n_chunks = pcm.len() / 4096u64
+        let out: Vec<EncodedPacket> = []
+        for _ in 0u64..n_chunks {
+            out.push(EncodedPacket { data: [0xDEu8, 0xADu8], pts_100ns: 0i64, dur_100ns: 0i64, is_keyframe: true, framing: .Passthrough })
+        }
+        if eof && !pcm.is_empty() && n_chunks == 0u64 {
+            out.push(EncodedPacket { data: [0xBEu8, 0xEFu8], pts_100ns: 0i64, dur_100ns: 0i64, is_keyframe: true, framing: .Passthrough })
+        }
+        HostEncodeResult { hr: S_OK, packets: move out }
+    }
+    fn audio_encoder_reset(_h: u64) -> i32 {
+        let rc = port_guest_mem.GuestMemSys.rd_u64(cfg_va)
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va, rc + 1u64)
+        S_OK
+    }
+    fn audio_encoder_close(_h: u64) {}
+}
+
+test "AudioEncoderState gap detection, watermark, trim_info, and discard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.wr_u32(cfg + 8u64, 1024u32)? // 1-frame leading prime delay
+        provide { MockAudioEncHost(cfg) } {
+            assert audio_encoder_state_new(4_000u32, 2u16, 16u16, false, .None) is .Err(_)
+            assert audio_encoder_state_new(48_000u32, 2u16, 8u16, false, .None) is .Err(_)
+            assert audio_encoder_state_new(48_000u32, 2u16, 16u16, true, .None) is .Err(_)
+            let .Ok(enc) = audio_encoder_state_new(48_000u32, 2u16, 16u16, false, .Some(128_000u32)) else {
+                assert false
+                return
+            }
+            // Flush before any PCM produces zero packets.
+            let .Ok(empty_fl) = audio_encoder_state_flush(mut enc, true) else {
+    assert false
+    return
+}
+            assert empty_fl.is_empty()
+            // Feed 1024 stereo s16 frames (4096 bytes) -> 1 packet emitted, still within prime delay so processed_seq == 0.
+            let pcm1: Vec<u8> = Vec.with_capacity(4096u64)
+            for _ in 0u64..4096u64 { pcm1.push(0x11u8) }
+            let .Ok(p1) = audio_encoder_state_encode(mut enc, pcm1.view_of(), 0i64) else {
+    assert false
+    return
+}
+            assert p1.len() == 1u64
+            assert p1[0u64].pts_100ns == 0i64
+            assert audio_encoder_state_input_seq(enc) == 4096u64
+            assert audio_encoder_state_processed_seq(enc) == 0u64
+            // Feed a second chunk after a 1-second gap -> triggers flush + reset.
+            let .Ok(p2) = audio_encoder_state_encode(mut enc, pcm1.view_of(), 10_000_000i64) else {
+    assert false
+    return
+}
+            assert p2.len() == 1u64
+            assert p2[0u64].pts_100ns == 10_000_000i64
+            assert port_guest_mem.rd_u64(cfg)? == 1u64
+            assert audio_encoder_state_processed_seq(enc) == 4096u64
+            // Discard resets queue and aligns processed_seq.
+            assert audio_encoder_state_discard(mut enc) is .Ok(_)
+            assert audio_encoder_state_processed_seq(enc) == 8192u64
+            let (prime, valid_ticks) = audio_encoder_state_trim_info(enc)
+            assert prime == 1024u32
+            assert valid_ticks.is_some()
+            audio_encoder_state_close(mut enc)
+        }
+        port_guest_mem.vm_free(cfg, 4096u64)?
+    }
+}
+
+test "ContainerMuxer WAVE, AVI (Annex-B + gaps + dwStart), and MP4 (ctts + edts + v2)" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfreadwriteExtState.new()?
+        provide { MfreadwriteExtHost.Unavailable } {
+            // 1. WAVE float with odd-length payload (padded to even RIFF size).
+            let wm = muxer_new(.Wave, .Memory { buf: [], pos: 0u64 })
+            assert muxer_add_track(mut wm, .AudioPcm { sample_rate: 48_000u32, channels: 2u16, bits_per_sample: 32u16, is_float: true }) == 0u64
+            assert muxer_begin(mut st, mut wm) is .Ok(_)
+            assert muxer_write_sample(mut st, mut wm, 0u64, [1u8, 2u8, 3u8, 4u8, 5u8], 0i64, 0i64, true, .Passthrough) == .Ok(5u64)
+            assert muxer_finalize(mut st, mut wm) is .Ok(_)
+            let wb = t_muxer_bytes(wm)
+            let ws = wb.view_of()
+            assert ws[0u64] == 0x52u8 && ws[8u64] == 0x57u8 // RIFF..WAVE
+            assert t_rd_u32_le(ws, 16u64) == 18u32 // float fmt chunk size
+            assert t_rd_u16_le(ws, 20u64) == 3u16 // WAVE_FORMAT_IEEE_FLOAT
+            assert t_rd_u32_le(ws, 42u64) == 5u32 // data size (unpadded)
+            assert ws.len() == 46u64 + 6u64 // padded to even
+            assert t_rd_u32_le(ws, 4u64) == (ws.len() - 8u64).to_u32()
+
+            // 2. AVI with H.264 (length-prefixed -> Annex-B + SPS/PPS prepend + gap zero-chunk) & PCM silence gap.
+            let sps: Vec<u8> = [0x67u8, 0x64u8, 0x00u8, 0x1Fu8]
+            let pps: Vec<u8> = [0x68u8, 0xEEu8, 0x3Cu8, 0x80u8]
+            let am = muxer_new(.Avi, .Memory { buf: [], pos: 0u64 })
+            let _ = muxer_add_track(mut am, .VideoH264 {
+                width: 640u32, height: 480u32, fps_num: 10u32, fps_den: 1u32, avg_bitrate: 1_000_000u32,
+                avcc: .None, sps_list: [sps], pps_list: [pps],
+            })
+            let _ = muxer_add_track(mut am, .AudioPcm { sample_rate: 1000u32, channels: 1u16, bits_per_sample: 8u16, is_float: false })
+            assert muxer_begin(mut st, mut am) is .Ok(_)
+            // Write IDR frame at PTS=0, then P-frame at PTS=200ms (1 drop frame expected at 10fps).
+            let idr_lp: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0x65u8, 0x88u8]
+            let p_lp: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0x41u8, 0x99u8]
+            let .Ok(n_idr) = muxer_write_sample(mut st, mut am, 0u64, idr_lp.view_of(), 0i64, 0i64, true, .LengthPrefixed) else {
+                assert false
+                return
+            }
+            // SPS (4+4) + PPS (4+4) + IDR (4+2) = 22 bytes.
+            assert n_idr == 22u64
+            let _ = muxer_write_sample(mut st, mut am, 0u64, p_lp.view_of(), 2_000_000i64, 0i64, false, .LengthPrefixed)
+            // PCM 8-bit unsigned silence fill = 0x80 for gap from 1ms to 10ms.
+            let _ = muxer_write_sample(mut st, mut am, 1u64, [0x7Fu8], 0i64, 0i64, true, .Passthrough)
+            let _ = muxer_write_sample(mut st, mut am, 1u64, [0x81u8], 100_000i64, 0i64, true, .Passthrough)
+            assert muxer_finalize(mut st, mut am) is .Ok(_)
+            let ab = t_muxer_bytes(am)
+            assert t_find_fourcc(ab.view_of(), FC_AVI_).is_some()
+            assert t_find_fourcc(ab.view_of(), FC_IDX1).is_some()
+            assert t_find_fourcc(ab.view_of(), FC_H264_UP).is_some()
+            assert t_rd_u32_le(ab.view_of(), 4u64) == (ab.len() - 8u64).to_u32()
+
+            // 3. MP4 with B-frame out-of-order PTS (ctts v1), track start offset (edts/elst), 2-byte avcC length normalization, and 96kHz AAC (v2).
+            let avcc2: Vec<u8> = [1u8, 0x64u8, 0u8, 0x1Fu8, 0xFDu8, 0xE1u8, 0u8, 4u8, 0x67u8, 0x64u8, 0u8, 0x1Fu8, 1u8, 0u8, 2u8, 0x68u8, 0xEEu8]
+            let mm = muxer_new(.Mp4, .Memory { buf: [], pos: 0u64 })
+            let _ = muxer_add_track(mut mm, .VideoH264 {
+                width: 320u32, height: 240u32, fps_num: 30u32, fps_den: 1u32, avg_bitrate: 500_000u32,
+                avcc: .Some(avcc2), sps_list: [], pps_list: [],
+            })
+            let _ = muxer_add_track(mut mm, .AudioAac {
+                sample_rate: 96_000u32, channels: 2u16, avg_bitrate: 192_000u32, audio_specific_config: [],
+            })
+            muxer_set_audio_trim(mut mm, 1u64, 2112u32, .Some(4096u64))
+            assert muxer_begin(mut st, mut mm) is .Ok(_)
+            // 2-byte length-prefixed samples converted to 4-byte; out-of-order PTS (100ms, 300ms, 200ms).
+            assert muxer_write_sample(mut st, mut mm, 0u64, [0u8, 2u8, 0x65u8, 1u8], 1_000_000i64, 1_000_000i64, true, .Passthrough) == .Ok(6u64)
+            assert muxer_write_sample(mut st, mut mm, 0u64, [0u8, 2u8, 0x41u8, 2u8], 3_000_000i64, 1_000_000i64, false, .Passthrough) == .Ok(6u64)
+            assert muxer_write_sample(mut st, mut mm, 0u64, [0u8, 2u8, 0x01u8, 3u8], 2_000_000i64, 1_000_000i64, false, .Passthrough) == .Ok(6u64)
+            assert muxer_write_sample(mut st, mut mm, 1u64, [0x21u8, 0x10u8, 0x05u8], 0i64, 0i64, true, .Passthrough) == .Ok(3u64)
+            assert muxer_finalize(mut st, mut mm) is .Ok(_)
+            let mb = t_muxer_bytes(mm)
+            let ms = mb.view_of()
+            assert t_find_fourcc(ms, FC_FTYP) == .Some(4u64)
+            assert t_find_fourcc(ms, FC_CTTS).is_some()
+            assert t_find_fourcc(ms, FC_EDTS).is_some()
+            assert t_find_fourcc(ms, FC_ELST).is_some()
+            assert t_find_fourcc(ms, FC_STSS).is_some()
+            assert t_find_fourcc(ms, FC_ESDS).is_some()
+            // `mdat` 64-bit largesize = 16 header + 6 + 6 + 6 + 3 = 37.
+            let .Some(mdat_tag) = t_find_fourcc(ms, FC_MDAT) else {
+    assert false
+    return
+}
+            assert t_rd_u64_be(ms, mdat_tag + 4u64) == 37u64
+            // `avcC` byte 4 lengthSizeMinusOne was patched to 3 (4-byte NAL length).
+            let .Some(avcc_pos) = t_find_fourcc(ms, FC_AVCC) else {
+    assert false
+    return
+}
+            assert (ms[avcc_pos + 8u64] & 0x03u8) == 0x03u8
+            // Raw AVI BGRA32 top-down -> bottom-up flip.
+            let flipped = normalize_raw_video_for_avi([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], 1u64, 2u64, .Bgra32, .None)
+            assert flipped == .Ok([5u8, 6u8, 7u8, 8u8, 1u8, 2u8, 3u8, 4u8])
+        }
+        st.destroy()
+    }
+}

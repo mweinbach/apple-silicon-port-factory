@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/codecs.rs.
+// Package also integrates Wine 12.0-rc2 dlls/mfreadwrite/writer.c semantics,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Pure-Blood codec configuration builders (`AudioSpecificConfig`, `avcC`,
+/// ES_Descriptor magic-cookie parser), video frame layout validator, and
+/// `VideoEncoderState` / `AudioEncoderState` wrappers delegating hardware
+/// compression to `MfreadwriteExtHost` (fail-closed when unavailable).
+namespace win32_mfreadwrite_ext
+
+priv const AAC_FREQ_TABLE: [u32; 13] = [
+    96_000u32
+    88_200u32
+    64_000u32
+    48_000u32
+    44_100u32
+    32_000u32
+    24_000u32
+    22_050u32
+    16_000u32
+    12_000u32
+    11_025u32
+    8_000u32
+    7_350u32
+]
+
+priv const MAX_VIDEO_DIM: u32 = 16_384u32
+priv const MIN_AUDIO_RATE: u32 = 8_000u32
+priv const MAX_AUDIO_RATE: u32 = 192_000u32
+priv const AUDIO_GAP_THRESHOLD_100NS: i64 = 10_000i64 // 1 ms
+priv const AAC_FRAME_SAMPLES: u64 = 1024u64
+priv const CM_TIME_FLAGS_VALID: u32 = 1u32
+
+/// Convert a CoreMedia-style `(value, timescale, flags)` to 100ns ticks,
+/// returning `.None` if invalid or `timescale <= 0`.
+pub fn cm_time_to_100ns(value: i64, timescale: i32, flags: u32) -> Option<i64> {
+    if (flags & CM_TIME_FLAGS_VALID) == 0u32 || timescale <= 0i32 {
+        return .None
+    }
+    .Some(mul_div_signed_clamp_i64(value, HNS_PER_SEC_U64, timescale.cast_unsigned().to_u64()))
+}
+
+/// Build an ISO 14496-3 AAC-LC `AudioSpecificConfig` (2 bytes for standard
+/// sampling frequencies, or 5 bytes with explicit 24-bit frequency).
+pub fn build_aac_lc_audio_specific_config(sample_rate: u32, channels: u16) -> Vec<u8> {
+    let aot: u16 = 2u16 // AAC-LC
+    let ch_cfg: u16 = if channels >= 1u16 && channels <= 6u16 {
+        channels
+    } else if channels == 8u16 {
+        7u16
+    } else {
+        2u16
+    }
+    for i in 0u64..13u64 {
+        if AAC_FREQ_TABLE[i] == sample_rate {
+            let word: u16 = (aot << 11u16) | (i.to_u16() << 7u16) | (ch_cfg << 3u16)
+            return [(word >> 8u16).to_u8(), (word & 0xFFu16).to_u8()]
+        }
+    }
+    // Explicit 24-bit frequency (samplingFrequencyIndex = 0xF).
+    let b0: u8 = (aot.to_u8() << 3u8) | 0x07u8
+    let b1: u8 = 0x80u8 | ((sample_rate >> 17u32) & 0x7Fu32).to_u8()
+    let b2: u8 = ((sample_rate >> 9u32) & 0xFFu32).to_u8()
+    let b3: u8 = ((sample_rate >> 1u32) & 0xFFu32).to_u8()
+    let b4: u8 = ((sample_rate & 1u32).to_u8() << 7u8) | ((ch_cfg.to_u8() & 0x0Fu8) << 3u8)
+    [b0, b1, b2, b3, b4]
+}
+
+/// Build an ISO 14496-15 `avcC` decoder configuration record from raw H.264
+/// SPS and PPS NAL units (without Annex-B start codes).
+pub fn build_avcc_from_sps_pps(sps_list: [Vec<u8>], pps_list: [Vec<u8>]) -> Option<Vec<u8>> {
+    if sps_list.is_empty() { return .None }
+    let sps0 = sps_list[0u64].view_of()
+    if sps0.len() < 4u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(16u64 + sps0.len())
+    out.push(1u8) // configurationVersion
+    out.push(sps0[1u64]) // AVCProfileIndication
+    out.push(sps0[2u64]) // profile_compatibility
+    out.push(sps0[3u64]) // AVCLevelIndication
+    out.push(0xFFu8) // 6 reserved '1' bits + lengthSizeMinusOne = 3 (4-byte NAL length)
+    let n_sps = min_u64(sps_list.len(), 31u64)
+    out.push(0xE0u8 | n_sps.to_u8())
+    for i in 0u64..n_sps {
+        let sps = sps_list[i].view_of()
+        let len = min_u64(sps.len(), 0xFFFFu64)
+        push_u16_be(mut out, len.to_u16())
+        push_slice(mut out, sps[0u64..len])
+    }
+    let n_pps = min_u64(pps_list.len(), 255u64)
+    out.push(n_pps.to_u8())
+    for i in 0u64..n_pps {
+        let pps = pps_list[i].view_of()
+        let len = min_u64(pps.len(), 0xFFFFu64)
+        push_u16_be(mut out, len.to_u16())
+        push_slice(mut out, pps[0u64..len])
+    }
+    .Some(move out)
+}
+
+priv fn read_es_desc_len(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let cur = pos
+    let len: u64 = 0u64
+    for _ in 0u64..4u64 {
+        if cur >= data.len() { return .None }
+        let b = data[cur]
+        cur += 1u64
+        len = (len << 7u64) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 {
+            return .Some((len, cur))
+        }
+    }
+    .Some((len, cur))
+}
+
+/// Extract raw `AudioSpecificConfig` bytes from an ISO 14496-1 `ES_Descriptor`
+/// magic cookie (`esds` payload: descriptor `0x03` -> `0x04` -> `0x05`),
+/// falling back to `build_aac_lc_audio_specific_config`.
+pub fn extract_asc_from_magic_cookie(cookie: [u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let i: u64 = 0u64
+    while i < cookie.len() {
+        let descr = cookie[i]
+        i += 1u64
+        let .Some((len, next_i)) = read_es_desc_len(cookie, i) else { break }
+        i = next_i
+        if i + len > cookie.len() { break }
+        if descr == 0x03u8 {
+            if len < 3u64 { break }
+            let flags = cookie[i + 2u64]
+            let sub = i + 3u64
+            if (flags & 0x80u8) != 0u8 { sub += 2u64 }
+            if (flags & 0x40u8) != 0u8 {
+                let url_len = if sub < cookie.len() { cookie[sub].to_u64() } else { 0u64 }
+                sub += 1u64 + url_len
+            }
+            if (flags & 0x20u8) != 0u8 { sub += 2u64 }
+            i = sub
+        } else if descr == 0x04u8 {
+            if len < 13u64 { break }
+            i += 13u64
+        } else if descr == 0x05u8 {
+            if len >= 2u64 {
+                return vec_slice_copy(cookie, i, i + len)
+            }
+            break
+        } else {
+            i += len
+        }
+    }
+    build_aac_lc_audio_specific_config(sample_rate, channels)
+}
+
+/// Validate input buffer byte length and row stride for an uncompressed video
+/// frame prior to handing it to a native host encoder. Matches
+/// `AppleVideoEncoder::copy_into_pixel_buffer` checks in `codecs.rs`.
+pub fn validate_video_frame_layout(
+    input_fmt: VideoInputFormat,
+    width: u32,
+    height: u32,
+    src_len: u64,
+    src_stride_opt: Option<i32>,
+) -> Result<(), i32> {
+    if width == 0u32 || height == 0u32 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+        return .Err(E_INVALIDARG)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    match input_fmt {
+        .Bgra32 | .Yuy2 => {
+            let bpp: u64 = if input_fmt == .Bgra32 { 4u64 } else { 2u64 }
+            let .Some(row_bytes) = checked_mul64(w, bpp) else { return .Err(E_INVALIDARG) }
+            let signed_stride = src_stride_opt ?? row_bytes.to_i32()
+            let src_stride = abs_i32_u64(signed_stride)
+            if src_stride < row_bytes { return .Err(E_INVALIDARG) }
+            let .Some(span0) = checked_mul64(src_stride, sat_sub_u64(h, 1u64)) else { return .Err(E_INVALIDARG) }
+            let .Some(min_len) = checked_add64(span0, row_bytes) else { return .Err(E_INVALIDARG) }
+            if src_len < min_len { return .Err(E_INVALIDARG) }
+            .Ok(())
+        }
+        .Nv12 => {
+            let y_stride = match src_stride_opt {
+                .Some(s) => abs_i32_u64(s)
+                .None => w
+            }
+            if y_stride < w { return .Err(E_INVALIDARG) }
+            let uv_h = (h + 1u64) / 2u64
+            let uv_row_bytes = min_u64((w + 1u64) & (std.u64.MAX ^ 1u64), y_stride)
+            let .Some(y_bytes) = checked_mul64(y_stride, h) else { return .Err(E_INVALIDARG) }
+            let .Some(uv0) = checked_mul64(y_stride, sat_sub_u64(uv_h, 1u64)) else { return .Err(E_INVALIDARG) }
+            let .Some(uv_bytes) = checked_add64(uv0, uv_row_bytes) else { return .Err(E_INVALIDARG) }
+            let .Some(min_len) = checked_add64(y_bytes, uv_bytes) else { return .Err(E_INVALIDARG) }
+            if src_len < min_len { return .Err(E_INVALIDARG) }
+            .Ok(())
+        }
+        .I420 => {
+            let y_stride = match src_stride_opt {
+                .Some(s) => abs_i32_u64(s)
+                .None => w
+            }
+            let uv_w = (w + 1u64) / 2u64
+            let uv_h = (h + 1u64) / 2u64
+            let uv_stride = (y_stride + 1u64) / 2u64
+            if y_stride < w || uv_stride < uv_w { return .Err(E_INVALIDARG) }
+            let .Some(y_bytes) = checked_mul64(y_stride, h) else { return .Err(E_INVALIDARG) }
+            let .Some(u_bytes) = checked_mul64(uv_stride, uv_h) else { return .Err(E_INVALIDARG) }
+            let .Some(yu) = checked_add64(y_bytes, u_bytes) else { return .Err(E_INVALIDARG) }
+            let .Some(total) = checked_add64(yu, u_bytes) else { return .Err(E_INVALIDARG) }
+            if src_len < total { return .Err(E_INVALIDARG) }
+            .Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-backed video encoder wrapper (mirrors AppleVideoEncoder)
+// ---------------------------------------------------------------------------
+
+priv struct VideoEncoderState {
+    handle: u64
+    width: u32
+    height: u32
+    input_fmt: VideoInputFormat
+    cached_config: Option<Vec<u8>>
+}
+
+priv fn video_encoder_state_new(
+    codec: VideoCodec,
+    input_fmt: VideoInputFormat,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    avg_bitrate: Option<u32>,
+) -> Result<VideoEncoderState, i32> needs { MfreadwriteExtHost } {
+    if width == 0u32 || height == 0u32 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+        return .Err(E_INVALIDARG)
+    }
+    let br = avg_bitrate ?? 0u32
+    let res = MfreadwriteExtHost.video_encoder_open(codec, input_fmt, width, height, fps_num, fps_den, br)
+    if res.hr < 0i32 || res.handle == 0u64 {
+        return .Err(if res.hr < 0i32 { res.hr } else { MF_E_TOPO_CODEC_NOT_FOUND })
+    }
+    .Ok(VideoEncoderState {
+        handle: res.handle
+        width
+        height
+        input_fmt
+        cached_config: .None
+    })
+}
+
+priv fn video_encoder_state_encode(
+    mut enc: VideoEncoderState,
+    src: [u8],
+    src_stride_opt: Option<i32>,
+    pts_100ns: i64,
+    dur_100ns: i64,
+) -> Result<Vec<EncodedPacket>, i32> needs { MfreadwriteExtHost } {
+    if validate_video_frame_layout(enc.input_fmt, enc.width, enc.height, src.len(), src_stride_opt) is .Err(hr) {
+        return .Err(hr)
+    }
+    let has_stride = src_stride_opt.is_some()
+    let stride = src_stride_opt ?? 0i32
+    let res = MfreadwriteExtHost.video_encoder_encode(enc.handle, src, has_stride, stride, pts_100ns, dur_100ns)
+    if res.hr < 0i32 { return .Err(res.hr) }
+    .Ok(move res.packets)
+}
+
+priv fn video_encoder_state_flush(
+    enc: VideoEncoderState,
+) -> Result<Vec<EncodedPacket>, i32> needs { MfreadwriteExtHost } {
+    let res = MfreadwriteExtHost.video_encoder_flush(enc.handle)
+    if res.hr < 0i32 { return .Err(res.hr) }
+    .Ok(move res.packets)
+}
+
+priv fn video_encoder_state_discard(enc: VideoEncoderState) -> Result<(), i32> needs { MfreadwriteExtHost } {
+    check_hr(MfreadwriteExtHost.video_encoder_discard(enc.handle))
+}
+
+priv fn video_encoder_state_config(
+    mut enc: VideoEncoderState,
+) -> Option<Vec<u8>> needs { MfreadwriteExtHost } {
+    if enc.cached_config is .Some(ref_cfg) {
+        return .Some(vec_clone_u8(ref_cfg.view_of()))
+    }
+    if MfreadwriteExtHost.video_encoder_codec_config(enc.handle) is .Some(cfg) {
+        if !cfg.is_empty() {
+            let copy = vec_clone_u8(cfg.view_of())
+            enc.cached_config = .Some(move cfg)
+            return .Some(move copy)
+        }
+    }
+    .None
+}
+
+priv fn video_encoder_state_close(mut enc: VideoEncoderState) needs { MfreadwriteExtHost } {
+    if enc.handle != 0u64 {
+        MfreadwriteExtHost.video_encoder_close(enc.handle)
+        enc.handle = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-backed AAC-LC audio encoder wrapper (mirrors AppleAudioEncoder)
+// ---------------------------------------------------------------------------
+
+/// Stateful PCM/Float -> AAC-LC encoder coordinator matching `AppleAudioEncoder`:
+/// tracks 1024-frame queueing, >1ms forward timestamp discontinuity flush+reset,
+/// leading priming delay, valid presentation span for `edts`/`elst`, and
+/// monotonic `input_seq` / `processed_seq` watermarks for `PlaceMarker`.
+pub struct AudioEncoderState {
+    pub handle: u64
+    pub sample_rate: u32
+    pub channels: u16
+    pub frame_bytes: u64
+    pub leading_prime_frames: u32
+    pcm_queue: Vec<u8>
+    segment_pts_100ns: Option<i64>
+    bytes_fed_in_segment: u64
+    samples_emitted: u64
+    input_bytes_total: u64
+    segment_start_input_bytes: u64
+    processed_bytes_total: u64
+    first_valid_pts_100ns: Option<i64>
+    last_valid_end_100ns: Option<i64>
+    has_emitted_packets: bool
+    audio_specific_config: Vec<u8>
+}
+
+pub fn audio_encoder_state_new(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    is_float: bool,
+    avg_bitrate: Option<u32>,
+) -> Result<AudioEncoderState, i32> needs { MfreadwriteExtHost } {
+    if sample_rate < MIN_AUDIO_RATE || sample_rate > MAX_AUDIO_RATE || channels < 1u16 || channels > 8u16 {
+        return .Err(E_INVALIDARG)
+    }
+    let valid_bits = if is_float {
+        bits_per_sample == 32u16
+    } else {
+        bits_per_sample == 16u16 || bits_per_sample == 24u16 || bits_per_sample == 32u16
+    }
+    if !valid_bits {
+        return .Err(E_INVALIDARG)
+    }
+    let frame_bytes = (bits_per_sample / 8u16).to_u64() * channels.to_u64()
+    let br = avg_bitrate ?? 0u32
+    let res = MfreadwriteExtHost.audio_encoder_open(sample_rate, channels, bits_per_sample, is_float, br)
+    if res.hr < 0i32 || res.handle == 0u64 {
+        return .Err(if res.hr < 0i32 { res.hr } else { MF_E_TOPO_CODEC_NOT_FOUND })
+    }
+    let asc = if res.audio_specific_config.is_empty() {
+        build_aac_lc_audio_specific_config(sample_rate, channels)
+    } else {
+        move res.audio_specific_config
+    }
+    .Ok(AudioEncoderState {
+        handle: res.handle
+        sample_rate
+        channels
+        frame_bytes
+        leading_prime_frames: res.leading_prime_frames
+        pcm_queue: []
+        segment_pts_100ns: .None
+        bytes_fed_in_segment: 0u64
+        samples_emitted: 0u64
+        input_bytes_total: 0u64
+        segment_start_input_bytes: 0u64
+        processed_bytes_total: 0u64
+        first_valid_pts_100ns: .None
+        last_valid_end_100ns: .None
+        has_emitted_packets: false
+        audio_specific_config: move asc
+    })
+}
+
+priv fn frames_to_100ns_floor(frames: u64, sample_rate: u32) -> i64 {
+    let q = mul_div_floor_sat_u64(frames, HNS_PER_SEC_U64, sample_rate.to_u64())
+    if q >= I64_MAX_I64.cast_unsigned() { I64_MAX_I64 } else { q.cast_signed() }
+}
+
+priv fn audio_encoder_run_chunks(
+    mut enc: AudioEncoderState,
+    eof: bool,
+) -> Result<Vec<EncodedPacket>, i32> needs { MfreadwriteExtHost } {
+    let chunk_bytes = AAC_FRAME_SAMPLES * enc.frame_bytes
+    let out_packets: Vec<EncodedPacket> = []
+    if eof {
+        let complete_frames = enc.pcm_queue.len() / enc.frame_bytes
+        let feed_len = complete_frames * enc.frame_bytes
+        let feed = vec_slice_copy(enc.pcm_queue.view_of(), 0u64, feed_len)
+        enc.pcm_queue.clear()
+        let res = MfreadwriteExtHost.audio_encoder_encode(enc.handle, feed.view_of(), true)
+        if res.hr < 0i32 { return .Err(res.hr) }
+        let base_pts = enc.segment_pts_100ns ?? 0i64
+        let dur = frames_to_100ns_floor(AAC_FRAME_SAMPLES, enc.sample_rate)
+        for i in 0u64..res.packets.len() {
+            let p = res.packets[i].data.view_of()
+            if !p.is_empty() {
+                let pts = sat_add_i64(base_pts, frames_to_100ns_floor(enc.samples_emitted, enc.sample_rate))
+                enc.samples_emitted = sat_add_u64(enc.samples_emitted, AAC_FRAME_SAMPLES)
+                out_packets.push(EncodedPacket {
+                    data: vec_clone_u8(p)
+                    pts_100ns: pts
+                    dur_100ns: dur
+                    is_keyframe: true
+                    framing: .Passthrough
+                })
+            }
+        }
+        enc.processed_bytes_total = enc.input_bytes_total
+        return .Ok(move out_packets)
+    }
+
+    if enc.pcm_queue.len() >= chunk_bytes {
+        let full_chunks = enc.pcm_queue.len() / chunk_bytes
+        let feed_len = full_chunks * chunk_bytes
+        let feed = vec_slice_copy(enc.pcm_queue.view_of(), 0u64, feed_len)
+        let rem = vec_slice_copy(enc.pcm_queue.view_of(), feed_len, enc.pcm_queue.len())
+        enc.pcm_queue = move rem
+        let res = MfreadwriteExtHost.audio_encoder_encode(enc.handle, feed.view_of(), false)
+        if res.hr < 0i32 { return .Err(res.hr) }
+        let base_pts = enc.segment_pts_100ns ?? 0i64
+        let dur = frames_to_100ns_floor(AAC_FRAME_SAMPLES, enc.sample_rate)
+        for i in 0u64..res.packets.len() {
+            let p = res.packets[i].data.view_of()
+            if !p.is_empty() {
+                let pts = sat_add_i64(base_pts, frames_to_100ns_floor(enc.samples_emitted, enc.sample_rate))
+                enc.samples_emitted = sat_add_u64(enc.samples_emitted, AAC_FRAME_SAMPLES)
+                out_packets.push(EncodedPacket {
+                    data: vec_clone_u8(p)
+                    pts_100ns: pts
+                    dur_100ns: dur
+                    is_keyframe: true
+                    framing: .Passthrough
+                })
+            }
+        }
+    }
+
+    let bytes_fed_to_converter = sat_sub_u64(enc.bytes_fed_in_segment, enc.pcm_queue.len())
+    let emitted_payload_frames = sat_sub_u64(enc.samples_emitted, enc.leading_prime_frames.to_u64())
+    let emitted_payload_bytes = sat_mul_u64(emitted_payload_frames, enc.frame_bytes)
+    let seg_processed = min_u64(emitted_payload_bytes, bytes_fed_to_converter)
+    let new_processed = sat_add_u64(enc.segment_start_input_bytes, seg_processed)
+    enc.processed_bytes_total = max_u64(enc.processed_bytes_total, new_processed)
+    .Ok(move out_packets)
+}
+
+pub fn audio_encoder_state_encode(
+    mut enc: AudioEncoderState,
+    pcm: [u8],
+    pts_100ns: i64,
+) -> Result<Vec<EncodedPacket>, i32> needs { MfreadwriteExtHost } {
+    if pcm.is_empty() { return .Ok([]) }
+    let out: Vec<EncodedPacket> = []
+    match enc.segment_pts_100ns {
+        .None => {
+            enc.segment_pts_100ns = .Some(pts_100ns)
+            enc.segment_start_input_bytes = enc.input_bytes_total
+            enc.bytes_fed_in_segment = 0u64
+            enc.samples_emitted = 0u64
+        }
+        .Some(seg_pts) => {
+            let frames_fed = enc.bytes_fed_in_segment / enc.frame_bytes
+            let expected_pts = sat_add_i64(seg_pts, frames_to_100ns_floor(frames_fed, enc.sample_rate))
+            let gap_100ns = sat_sub_i64(pts_100ns, expected_pts)
+            if gap_100ns > AUDIO_GAP_THRESHOLD_100NS {
+                match audio_encoder_run_chunks(mut enc, true) {
+                    .Ok(flushed) => { out = move flushed }
+                    .Err(hr) => return .Err(hr)
+                }
+                if MfreadwriteExtHost.audio_encoder_reset(enc.handle) < 0i32 {
+                    return .Err(E_FAIL)
+                }
+                enc.segment_pts_100ns = .Some(pts_100ns)
+                enc.segment_start_input_bytes = enc.input_bytes_total
+                enc.bytes_fed_in_segment = 0u64
+                enc.samples_emitted = 0u64
+            }
+        }
+    }
+    push_slice(mut enc.pcm_queue, pcm)
+    enc.bytes_fed_in_segment = sat_add_u64(enc.bytes_fed_in_segment, pcm.len())
+    enc.input_bytes_total = sat_add_u64(enc.input_bytes_total, pcm.len())
+    if enc.segment_pts_100ns is .Some(seg_pts) {
+        let frames_fed = enc.bytes_fed_in_segment / enc.frame_bytes
+        let seg_end = sat_add_i64(seg_pts, frames_to_100ns_floor(frames_fed, enc.sample_rate))
+        if enc.first_valid_pts_100ns.is_none() {
+            enc.first_valid_pts_100ns = .Some(seg_pts)
+        }
+        enc.last_valid_end_100ns = match enc.last_valid_end_100ns {
+            .None => .Some(seg_end)
+            .Some(prev) => .Some(max_i64(prev, seg_end))
+        }
+    }
+    match audio_encoder_run_chunks(mut enc, false) {
+        .Ok(more) => {
+            for i in 0u64..more.len() {
+                out.push(EncodedPacket {
+                    data: vec_clone_u8(more[i].data.view_of())
+                    pts_100ns: more[i].pts_100ns
+                    dur_100ns: more[i].dur_100ns
+                    is_keyframe: more[i].is_keyframe
+                    framing: more[i].framing
+                })
+            }
+        }
+        .Err(hr) => return .Err(hr)
+    }
+    if !out.is_empty() {
+        enc.has_emitted_packets = true
+    }
+    .Ok(move out)
+}
+
+pub fn audio_encoder_state_flush(
+    mut enc: AudioEncoderState,
+    final_eof: bool,
+) -> Result<Vec<EncodedPacket>, i32> needs { MfreadwriteExtHost } {
+    if enc.segment_pts_100ns.is_none() { return .Ok([]) }
+    let pkts = match audio_encoder_run_chunks(mut enc, final_eof) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    if !pkts.is_empty() {
+        enc.has_emitted_packets = true
+    }
+    .Ok(move pkts)
+}
+
+pub fn audio_encoder_state_discard(mut enc: AudioEncoderState) -> Result<(), i32> needs { MfreadwriteExtHost } {
+    enc.pcm_queue.clear()
+    enc.segment_pts_100ns = .None
+    enc.bytes_fed_in_segment = 0u64
+    enc.samples_emitted = 0u64
+    enc.segment_start_input_bytes = enc.input_bytes_total
+    enc.processed_bytes_total = enc.input_bytes_total
+    if !enc.has_emitted_packets {
+        enc.first_valid_pts_100ns = .None
+        enc.last_valid_end_100ns = .None
+    }
+    check_hr(MfreadwriteExtHost.audio_encoder_reset(enc.handle))
+}
+
+pub fn audio_encoder_state_input_seq(enc: AudioEncoderState) -> u64 {
+    enc.input_bytes_total
+}
+
+pub fn audio_encoder_state_processed_seq(enc: AudioEncoderState) -> u64 {
+    enc.processed_bytes_total
+}
+
+pub fn audio_encoder_state_trim_info(enc: AudioEncoderState) -> (u32, Option<u64>) {
+    let valid_ticks: Option<u64> = match (enc.first_valid_pts_100ns, enc.last_valid_end_100ns) {
+        (.Some(start), .Some(end)) if end > start => {
+            let span = diff_i64_u64(end, start)
+            .Some(mul_div_round_sat_u64(span, enc.sample_rate.to_u64(), HNS_PER_SEC_U64))
+        }
+        _ => .None
+    }
+    (enc.leading_prime_frames, valid_ticks)
+}
+
+pub fn audio_encoder_state_asc(enc: AudioEncoderState) -> Vec<u8> {
+    vec_clone_u8(enc.audio_specific_config.view_of())
+}
+
+pub fn audio_encoder_state_close(mut enc: AudioEncoderState) needs { MfreadwriteExtHost } {
+    if enc.handle != 0u64 {
+        MfreadwriteExtHost.audio_encoder_close(enc.handle)
+        enc.handle = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-stream encoder union for URL sink writer
+// ---------------------------------------------------------------------------
+
+priv enum StreamEncoder {
+    Passthrough
+    Video(VideoEncoderState)
+    Audio(AudioEncoderState)
+}
+
+priv fn stream_encoder_input_seq(enc: StreamEncoder) -> u64 {
+    match enc {
+        .Audio(a) => a.input_bytes_total
+        _ => 0u64
+    }
+}
+
+priv fn stream_encoder_processed_seq(enc: StreamEncoder) -> u64 {
+    match enc {
+        .Audio(a) => a.processed_bytes_total
+        _ => 0u64
+    }
+}
+
+priv fn stream_encoder_close(move enc: StreamEncoder) needs { MfreadwriteExtHost } {
+    match enc {
+        .Passthrough => {}
+        .Video(v) => { video_encoder_state_close(mut v) }
+        .Audio(a) => { audio_encoder_state_close(mut a) }
+    }
+}

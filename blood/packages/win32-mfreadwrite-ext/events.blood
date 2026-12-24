@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/media_sink/events.rs.
+// Stream event subscriptions, demand-based sample delivery and end markers.
+// Based on the queue semantics of Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `IMFAsyncCallback` listener dispatch, `IMFStreamSink` event subscription,
+/// demand-driven and rateless queue pumping, opaque `VT_UI8` marker tracking,
+/// and synchronous/asynchronous `IMFFinalizableMediaSink` finalization.
+namespace win32_mfreadwrite_ext
+
+priv fn ms_alloc_listener(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    is_finalize: bool,
+    stream_index: u64,
+    finalize_sink_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let cb_id = alloc_id(mut state)
+    let .Some(face_va) = alloc_com_face(mut state, KIND_ASYNC_CALLBACK, cb_id, VT_ASYNC_CALLBACK_BASE) else {
+        com_release(mut state, finalize_sink_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.callbacks.insert(cb_id, AsyncCallbackObj {
+        face_va
+        refs: 1u32
+        writer_id
+        is_finalize
+        stream_index
+        finalize_sink_va
+    })
+    .Ok(face_va)
+}
+
+priv fn async_cb_add_ref(mut state: MfreadwriteExtState, cb_id: u32) -> u32 {
+    let .Some(cb) = state.callbacks.remove(cb_id) else { return 0u32 }
+    let next = sat_add_u32(cb.refs, 1u32)
+    cb.refs = next
+    state.callbacks.insert(cb_id, move cb)
+    next
+}
+
+priv fn async_cb_release(
+    mut state: MfreadwriteExtState,
+    cb_id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(cb) = state.callbacks.remove(cb_id) else { return 0u32 }
+    if cb.refs > 1u32 {
+        let next = cb.refs - 1u32
+        cb.refs = next
+        state.callbacks.insert(cb_id, move cb)
+        return next
+    }
+    let sink = cb.finalize_sink_va
+    let face_va = cb.face_va
+    com_release(mut state, sink)
+    free_com_face(mut state, face_va)
+    0u32
+}
+
+priv fn async_callback_dispatch(
+    mut state: MfreadwriteExtState,
+    slot: u32,
+    a0: u64, a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(face) = lookup_face(state, a0, KIND_ASYNC_CALLBACK) else {
+        return match slot {
+            1u32 | 2u32 => 0u64
+            _ => hr_ret(E_INVALIDARG)
+        }
+    }
+    let cb_id = face.id
+    match slot {
+        0u32 => {
+            if a2 == 0u64 { return hr_ret(E_POINTER) }
+            let _ = clear_out_ptr(a2)
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMF_ASYNC_CALLBACK {
+                let _ = async_cb_add_ref(mut state, cb_id)
+                guest_wr_u64(a2, a0)
+                return hr_ret(S_OK)
+            }
+            hr_ret(E_NOINTERFACE)
+        }
+        1u32 => async_cb_add_ref(mut state, cb_id).to_u64()
+        2u32 => async_cb_release(mut state, cb_id).to_u64()
+        3u32 => hr_ret(E_NOTIMPL) // GetParameters
+        4u32 => {
+            // IMFAsyncCallback::Invoke(IMFAsyncResult*)
+            if a1 == 0u64 { return hr_ret(E_POINTER) }
+            let (writer_id, is_fin, stream_idx, fin_sink) = match state.callbacks.get_view(cb_id) {
+                .Some(cb) => (cb.writer_id, cb.is_finalize, cb.stream_index, cb.finalize_sink_va)
+                .None => return hr_ret(MF_E_SHUTDOWN)
+            }
+            if !ms_writer_strong_retain(mut state, writer_id) {
+                return hr_ret(MF_E_SHUTDOWN)
+            }
+            let out_hr = S_OK
+            if is_fin {
+                let _ = com_add_ref(mut state, fin_sink)
+                // IMFFinalizableMediaSink::EndFinalize is slot 13.
+                let hr = com_call1(mut state, fin_sink, 13u64, a1)
+                com_release(mut state, fin_sink)
+                ms_complete(mut state, writer_id, hr)
+            } else if ms_handle_event(mut state, writer_id, stream_idx, a1) is .Err(hr) {
+                ms_fail(mut state, writer_id, hr)
+                out_hr = hr
+            }
+            ms_writer_strong_release(mut state, writer_id)
+            hr_ret(out_hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn ms_subscribe(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    index: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let stream_sink = match state.ms_writers.get_view(writer_id) {
+        .Some(w) if index < w.streams.len() => w.streams[index].sink
+        _ => return .Err(MF_E_SHUTDOWN)
+    }
+    let _ = com_add_ref(mut state, stream_sink)
+    let cb_va = match ms_alloc_listener(mut state, writer_id, false, index, 0u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, stream_sink)
+            return .Err(hr)
+        }
+    }
+    // IMFMediaEventGenerator::BeginGetEvent is slot 4.
+    let hr = com_call2(mut state, stream_sink, 4u64, cb_va, 0u64)
+    com_release(mut state, cb_va)
+    com_release(mut state, stream_sink)
+    check_hr(hr)
+}
+
+priv fn ms_handle_event(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    index: u64,
+    result_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let stream_sink = match state.ms_writers.get_view(writer_id) {
+        .Some(w) if index < w.streams.len() => w.streams[index].sink
+        _ => return .Err(MF_E_SHUTDOWN)
+    }
+    let _ = com_add_ref(mut state, stream_sink)
+    // IMFMediaEventGenerator::EndGetEvent is slot 5.
+    let event_res = com_get_ptr1(mut state, stream_sink, 5u64, result_va)
+    com_release(mut state, stream_sink)
+    let event_va = match event_res {
+        .Ok(e) => e
+        .Err(hr) => return .Err(hr)
+    }
+    // IMFMediaEvent::GetType (33) and GetStatus (35).
+    let kind = match com_get_u32_0(mut state, event_va, 33u64) {
+        .Ok(k) => k
+        .Err(hr) => {
+            com_release(mut state, event_va)
+            return .Err(hr)
+        }
+    }
+    let hr_u = match com_get_u32_0(mut state, event_va, 35u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, event_va)
+            return .Err(hr)
+        }
+    }
+    let hr = hr_u.cast_signed()
+
+    if kind == ME_ERROR {
+        com_release(mut state, event_va)
+        return .Err(if hr < 0i32 { hr } else { E_FAIL })
+    } else if kind == ME_STREAM_SINK_REQUEST_SAMPLE {
+        com_release(mut state, event_va)
+        if hr < 0i32 { return .Err(hr) }
+        let when = MfreadwriteExtHost.mf_get_system_time()
+        if state.ms_writers.remove(writer_id) is .Some(w) {
+            if index < w.streams.len() {
+                w.stats.ll_last_sink_sample_request = when
+                w.stats.dw_num_outstanding_sink_sample_requests = sat_add_u32(w.stats.dw_num_outstanding_sink_sample_requests, 1u32)
+                w.streams[index].stats.ll_last_sink_sample_request = when
+                w.streams[index].stats.dw_num_outstanding_sink_sample_requests = sat_add_u32(w.streams[index].stats.dw_num_outstanding_sink_sample_requests, 1u32)
+            }
+            state.ms_writers.insert(writer_id, move w)
+        }
+        if ms_pump(mut state, writer_id, index) is .Err(e) { return .Err(e) }
+    } else if kind == ME_STREAM_SINK_MARKER {
+        let pv_va = heap_alloc_zero(mut state, 24u64)
+        if pv_va == 0u64 {
+            com_release(mut state, event_va)
+            return .Err(E_OUTOFMEMORY)
+        }
+        // IMFMediaEvent::GetValue is slot 36.
+        let vhr = com_call1(mut state, event_va, 36u64, pv_va)
+        com_release(mut state, event_va)
+        if vhr < 0i32 {
+            heap_free_raw(mut state, pv_va)
+            return .Err(vhr)
+        }
+        let vt = (guest_rd_u32(pv_va) ?? 0u32) & 0xFFFFu32
+        let marker_id = guest_rd_u64(pv_va + 8u64) ?? 0u64
+        let _ = MfreadwriteExtHost.prop_variant_clear(pv_va)
+        heap_free_raw(mut state, pv_va)
+        if vt == VARENUM_UI8.to_u32() {
+            if ms_marker_received(mut state, writer_id, index, marker_id, hr) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    } else {
+        com_release(mut state, event_va)
+    }
+
+    let subscribe_again = match state.ms_writers.get_view(writer_id) {
+        .Some(w) => (w.phase == .Starting || w.phase == .Writing) || (w.phase == .Finishing && w.remaining != 0u64)
+        .None => false
+    }
+    if subscribe_again {
+        return ms_subscribe(mut state, writer_id, index)
+    }
+    .Ok(())
+}
+
+priv fn ms_marker_received(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    index: u64,
+    marker_id: u64,
+    hr: i32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(w) = state.ms_writers.remove(writer_id) else { return .Ok(()) }
+    if index >= w.streams.len() {
+        state.ms_writers.insert(writer_id, move w)
+        return .Ok(())
+    }
+    let action_opt = w.streams[index].markers.remove(marker_id)
+    let cb = w.callback
+    state.ms_writers.insert(writer_id, move w)
+
+    match action_opt {
+        .Some(.User(ctx)) if hr >= 0i32 => {
+            if cb != 0u64 {
+                let _ = com_add_ref(mut state, cb)
+                // IMFSinkWriterCallback::OnMarker is slot 4.
+                let _ = com_call2(mut state, cb, 4u64, index, ctx)
+                com_release(mut state, cb)
+            }
+        }
+        .Some(.Final) => {
+            if hr < 0i32 { return .Err(hr) }
+            let ready = false
+            if state.ms_writers.remove(writer_id) is .Some(w2) {
+                if w2.phase == .Finishing && w2.remaining != 0u64 {
+                    w2.remaining -= 1u64
+                    ready = w2.remaining == 0u64
+                }
+                state.ms_writers.insert(writer_id, move w2)
+            }
+            if ready {
+                return ms_begin_finalize(mut state, writer_id)
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn ms_deliver_marker(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    index: u64,
+    stream_sink: u64,
+    kind: u32,
+    timestamp: i64,
+    has_action: bool,
+    action: MediaSinkAction,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(w) = state.ms_writers.remove(writer_id) else { return .Err(MF_E_SHUTDOWN) }
+    let marker_id = w.next_marker
+    w.next_marker = sat_add_u64(w.next_marker, 1u64)
+    let rateless = w.rateless
+    if has_action && index < w.streams.len() {
+        w.streams[index].markers.insert(marker_id, action)
+    }
+    state.ms_writers.insert(writer_id, move w)
+
+    let scratch = heap_alloc_zero(mut state, 48u64)
+    if scratch == 0u64 {
+        if has_action {
+            if state.ms_writers.remove(writer_id) is .Some(w2) {
+                if index < w2.streams.len() { let _ = w2.streams[index].markers.remove(marker_id) }
+                state.ms_writers.insert(writer_id, move w2)
+            }
+        }
+        return .Err(E_OUTOFMEMORY)
+    }
+    let val_va = scratch
+    let ctx_va = scratch + 24u64
+    guest_wr_u64(val_va, VARENUM_I8.to_u64())
+    guest_wr_u64(val_va + 8u64, timestamp.cast_unsigned())
+    guest_wr_u64(ctx_va, VARENUM_UI8.to_u64())
+    guest_wr_u64(ctx_va + 8u64, marker_id)
+    // IMFStreamSink::PlaceMarker is slot 11.
+    let hr = com_call3(
+        mut state,
+        stream_sink,
+        11u64,
+        kind.to_u64(),
+        if kind == MFSTREAMSINK_MARKER_TICK { val_va } else { 0u64 },
+        if has_action { ctx_va } else { 0u64 },
+    )
+    heap_free_raw(mut state, scratch)
+
+    if hr == E_NOTIMPL && rateless && has_action && (action is .Final) {
+        return ms_marker_received(mut state, writer_id, index, marker_id, S_OK)
+    }
+    if hr < 0i32 {
+        if has_action {
+            if state.ms_writers.remove(writer_id) is .Some(w2) {
+                if index < w2.streams.len() { let _ = w2.streams[index].markers.remove(marker_id) }
+                state.ms_writers.insert(writer_id, move w2)
+            }
+        }
+        return .Err(hr)
+    }
+    .Ok(())
+}
+
+priv fn ms_queue_pop_front(mut q: Vec<MediaSinkItem>) -> Option<MediaSinkItem> {
+    if q.is_empty() { return .None }
+    let first = q[0u64]
+    let next: Vec<MediaSinkItem> = Vec.with_capacity(q.len() - 1u64)
+    for i in 1u64..q.len() { next.push(q[i]) }
+    q = move next
+    .Some(first)
+}
+
+priv fn ms_queue_push_front(mut q: Vec<MediaSinkItem>, item: MediaSinkItem) {
+    let next: Vec<MediaSinkItem> = Vec.with_capacity(q.len() + 1u64)
+    next.push(item)
+    for i in 0u64..q.len() { next.push(q[i]) }
+    q = move next
+}
+
+priv fn ms_pump(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    index: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(w0) = state.ms_writers.remove(writer_id) else { return .Err(MF_E_SHUTDOWN) }
+    if w0.status < 0i32 {
+        let st = w0.status
+        state.ms_writers.insert(writer_id, move w0)
+        return .Err(st)
+    }
+    if index >= w0.streams.len() || w0.streams[index].pumping {
+        state.ms_writers.insert(writer_id, move w0)
+        return .Ok(())
+    }
+    w0.streams[index].pumping = true
+    let stream_sink = w0.streams[index].sink
+    let rateless = w0.rateless
+    state.ms_writers.insert(writer_id, move w0)
+    let _ = com_add_ref(mut state, stream_sink)
+
+    let out_res: Result<(), i32> = .Ok(())
+    while true {
+        let .Some(w) = state.ms_writers.remove(writer_id) else {
+            out_res = .Err(MF_E_SHUTDOWN)
+            break
+        }
+        if index >= w.streams.len() {
+            state.ms_writers.insert(writer_id, move w)
+            break
+        }
+        let st_hr = w.status
+        let front_is_data = !w.streams[index].queue.is_empty() && (w.streams[index].queue[0u64] is .Data(_))
+        let blocked = st_hr < 0i32
+            || (!rateless && w.streams[index].stats.dw_num_outstanding_sink_sample_requests == 0u32 && front_is_data)
+        if blocked || w.streams[index].queue.is_empty() {
+            w.streams[index].pumping = false
+            state.ms_writers.insert(writer_id, move w)
+            out_res = if blocked { check_hr(st_hr) } else { .Ok(()) }
+            break
+        }
+        let .Some(item) = ms_queue_pop_front(mut w.streams[index].queue) else {
+            w.streams[index].pumping = false
+            state.ms_writers.insert(writer_id, move w)
+            break
+        }
+        state.ms_writers.insert(writer_id, move w)
+
+        let outcome: Result<(), i32> = match item {
+            .Data(pkt) => {
+                // IMFStreamSink::ProcessSample is slot 10.
+                check_hr(com_call1(mut state, stream_sink, 10u64, pkt.sample))
+            }
+            .Marker { kind, timestamp, has_action, action } => {
+                ms_deliver_marker(mut state, writer_id, index, stream_sink, kind, timestamp, has_action, action)
+            }
+        }
+        if outcome is .Err(hr) {
+            if hr == MF_E_NOTACCEPTING && !rateless && (item is .Data(_)) {
+                if state.ms_writers.remove(writer_id) is .Some(w2) {
+                    if index < w2.streams.len() {
+                        w2.streams[index].pumping = false
+                        ms_queue_push_front(mut w2.streams[index].queue, item)
+                        let reqs = w2.streams[index].stats.dw_num_outstanding_sink_sample_requests
+                        w2.stats.dw_num_outstanding_sink_sample_requests = sat_sub_u32(w2.stats.dw_num_outstanding_sink_sample_requests, reqs)
+                        w2.streams[index].stats.dw_num_outstanding_sink_sample_requests = 0u32
+                    } else if item is .Data(pkt) {
+                        com_release(mut state, pkt.sample)
+                    }
+                    state.ms_writers.insert(writer_id, move w2)
+                } else if item is .Data(pkt) {
+                    com_release(mut state, pkt.sample)
+                }
+                out_res = .Ok(())
+                break
+            }
+            if state.ms_writers.remove(writer_id) is .Some(w2) {
+                if index < w2.streams.len() { w2.streams[index].pumping = false }
+                state.ms_writers.insert(writer_id, move w2)
+            }
+            if item is .Data(pkt) { com_release(mut state, pkt.sample) }
+            ms_fail(mut state, writer_id, hr)
+            out_res = .Err(hr)
+            break
+        }
+        if item is .Data(pkt) {
+            com_release(mut state, pkt.sample)
+            if state.ms_writers.remove(writer_id) is .Some(w2) {
+                if index < w2.streams.len() {
+                    let requested = w2.streams[index].stats.dw_num_outstanding_sink_sample_requests != 0u32
+                    w2.stats.dw_byte_count_queued = sat_sub_u32(w2.stats.dw_byte_count_queued, pkt.bytes)
+                    w2.stats.qw_byte_count_processed = sat_add_u64(w2.stats.qw_byte_count_processed, pkt.bytes.to_u64())
+                    w2.stats.qw_num_samples_processed = sat_add_u64(w2.stats.qw_num_samples_processed, 1u64)
+                    w2.stats.ll_last_timestamp_processed = pkt.timestamp
+                    w2.streams[index].stats.dw_byte_count_queued = sat_sub_u32(w2.streams[index].stats.dw_byte_count_queued, pkt.bytes)
+                    w2.streams[index].stats.qw_byte_count_processed = sat_add_u64(w2.streams[index].stats.qw_byte_count_processed, pkt.bytes.to_u64())
+                    w2.streams[index].stats.qw_num_samples_processed = sat_add_u64(w2.streams[index].stats.qw_num_samples_processed, 1u64)
+                    w2.streams[index].stats.ll_last_timestamp_processed = pkt.timestamp
+                    if requested {
+                        w2.stats.dw_num_outstanding_sink_sample_requests = sat_sub_u32(w2.stats.dw_num_outstanding_sink_sample_requests, 1u32)
+                        w2.streams[index].stats.dw_num_outstanding_sink_sample_requests = sat_sub_u32(w2.streams[index].stats.dw_num_outstanding_sink_sample_requests, 1u32)
+                    }
+                }
+                state.ms_writers.insert(writer_id, move w2)
+            }
+        }
+    }
+    com_release(mut state, stream_sink)
+    out_res
+}
+
+priv fn ms_finalize(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if ms_begin_mutation(mut state, writer_id) is .Err(hr) { return .Err(hr) }
+    let .Some(w) = state.ms_writers.remove(writer_id) else { return .Err(MF_E_SHUTDOWN) }
+    if ms_require_phase(w, .Writing) is .Err(hr) {
+        w.modifying = false
+        state.ms_writers.insert(writer_id, move w)
+        return .Err(hr)
+    }
+    w.phase = .Finishing
+    let count = w.streams.len()
+    w.remaining = count
+    let has_callback = w.callback != 0u64
+    let face_va = w.face_va
+    if has_callback {
+        w.final_reference = true
+        w.strong_refs = sat_add_u32(w.strong_refs, 1u32)
+    }
+    w.modifying = false
+    state.ms_writers.insert(writer_id, move w)
+
+    for i in 0u64..count {
+        let (has_c, c) = match state.ms_writers.get_view(writer_id) {
+            .Some(w2) if i < w2.streams.len() => (w2.streams[i].has_converter, w2.streams[i].converter)
+            _ => (false, dummy_converter())
+        }
+        let step_err = S_OK
+        if has_c {
+            let _ = converter_retain(mut state, c)
+            let dr = converter_drain(mut state, c)
+            converter_release(mut state, c, false)
+            match dr {
+                .Ok(ps) => {
+                    if ms_enqueue(mut state, writer_id, i, ps.view_of()) is .Err(hr) { step_err = hr }
+                }
+                .Err(hr) => { step_err = hr }
+            }
+        }
+        if step_err >= 0i32 {
+            if ms_marker(mut state, writer_id, i, MFSTREAMSINK_MARKER_ENDOFSEGMENT, 0i64, true, .Final) is .Err(hr) {
+                step_err = hr
+            }
+        }
+        if step_err < 0i32 {
+            ms_complete(mut state, writer_id, step_err)
+            break
+        }
+    }
+    if has_callback { return .Ok(()) }
+    if state.ms_writers.get_view(writer_id) is .Some(w3) {
+        if w3.phase == .Finished { return check_hr(w3.status) }
+    }
+    if MfreadwriteExtHost.wait_finalize(face_va) is .Some(hr) {
+        return check_hr(hr)
+    }
+    if state.ms_writers.get_view(writer_id) is .Some(w4) {
+        if w4.phase == .Finished { return check_hr(w4.status) }
+    }
+    .Err(E_PENDING)
+}
+
+priv fn ms_begin_finalize(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let sink_va = match state.ms_writers.get_view(writer_id) {
+        .Some(w) => w.sink
+        .None => return .Err(MF_E_SHUTDOWN)
+    }
+    let _ = com_add_ref(mut state, sink_va)
+    let qi = com_qi(mut state, sink_va, IID_IMF_FINALIZABLE_MEDIA_SINK)
+    com_release(mut state, sink_va)
+    match qi {
+        .Ok(fsink) => {
+            let _ = com_add_ref(mut state, fsink)
+            let cb_va = match ms_alloc_listener(mut state, writer_id, true, 0u64, fsink) {
+                .Ok(v) => v
+                .Err(hr) => {
+                    com_release(mut state, fsink)
+                    return .Err(hr)
+                }
+            }
+            // IMFFinalizableMediaSink::BeginFinalize is slot 12.
+            let hr = com_call2(mut state, fsink, 12u64, cb_va, 0u64)
+            com_release(mut state, cb_va)
+            com_release(mut state, fsink)
+            check_hr(hr)
+        }
+        .Err(hr) if hr == E_NOINTERFACE => {
+            ms_complete(mut state, writer_id, S_OK)
+            .Ok(())
+        }
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn ms_fail(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    hr: i32,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let finalizing = false
+    if state.ms_writers.remove(writer_id) is .Some(w) {
+        if w.phase != .Completing && w.phase != .Finished {
+            if w.status >= 0i32 { w.status = hr }
+            finalizing = w.phase == .Finishing
+        }
+        state.ms_writers.insert(writer_id, move w)
+    }
+    if finalizing {
+        ms_complete(mut state, writer_id, hr)
+    }
+}
+
+priv fn ms_complete(
+    mut state: MfreadwriteExtState,
+    writer_id: u32,
+    hr: i32,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(w) = state.ms_writers.remove(writer_id) else { return }
+    if w.phase != .Finishing {
+        state.ms_writers.insert(writer_id, move w)
+        return
+    }
+    w.phase = .Completing
+    let clock = w.clock
+    w.clock = 0u64
+    let sink_va = w.sink
+    let status = if w.status < 0i32 { w.status } else { hr }
+    state.ms_writers.insert(writer_id, move w)
+
+    if clock != 0u64 {
+        let _ = com_add_ref(mut state, sink_va)
+        if ms_detach_clock(mut state, sink_va, clock) is .Err(dhr) {
+            if status >= 0i32 { status = dhr }
+        }
+        com_release(mut state, sink_va)
+    }
+
+    let drop_final_ref = false
+    let cb: u64 = 0u64
+    if state.ms_writers.remove(writer_id) is .Some(w2) {
+        w2.status = status
+        w2.phase = .Finished
+        drop_final_ref = w2.final_reference
+        w2.final_reference = false
+        cb = w2.callback
+        state.ms_writers.insert(writer_id, move w2)
+    }
+    if cb != 0u64 {
+        let _ = com_add_ref(mut state, cb)
+        // IMFSinkWriterCallback::OnFinalize is slot 3.
+        let _ = com_call1(mut state, cb, 3u64, status.cast_unsigned().to_u64())
+        com_release(mut state, cb)
+    }
+    if drop_final_ref {
+        ms_writer_strong_release(mut state, writer_id)
+    }
+}

@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// COM integration tests for `win32_mfreadwrite_ext` (Wave W3 slot `0x39`):
+// `MFCreateSinkWriterFromURL` (seekable/buffered `IMFByteStream`, `IMF2DBuffer`,
+// host file/encoder hooks, `auto_finalize`), `Mp4Sink` (File/3GP/Fragmented),
+// and `MFCreateSinkWriterFromMediaSink` (rateless & demand-driven delivery,
+// `MF_E_NOTACCEPTING` requeue, converters, `IMFAsyncCallback` events, markers,
+// `IMFFinalizableMediaSink`, clock detach, `ME_ERROR`, `auto_finalize`).
+// Upstream: crates/win32-rt/src/misc/mfreadwrite/ and Wine 12.0-rc2
+// dlls/mfreadwrite/writer.c, Copyright 2020 Nikolay Sivov for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_mfreadwrite_ext
+
+// Synthetic mock function VAs (top byte 0x00, distinct from slot 0x39).
+priv const MFN_QI_OK: u64 = 0x0000_0000_3000_0010u64
+priv const MFN_QI_NO: u64 = 0x0000_0000_3000_0020u64
+priv const MFN_QI_FIN: u64 = 0x0000_0000_3000_0030u64
+priv const MFN_QI_MT: u64 = 0x0000_0000_3000_0040u64
+priv const MFN_ADDREF: u64 = 0x0000_0000_3000_0050u64
+priv const MFN_RELEASE: u64 = 0x0000_0000_3000_0060u64
+priv const MFN_OK: u64 = 0x0000_0000_3000_0070u64
+priv const MFN_NOTIMPL: u64 = 0x0000_0000_3000_0080u64
+// IMFByteStream
+priv const MFN_BS_CAPS: u64 = 0x0000_0000_3000_0100u64
+priv const MFN_BS_GETPOS: u64 = 0x0000_0000_3000_0110u64
+priv const MFN_BS_SETPOS: u64 = 0x0000_0000_3000_0120u64
+priv const MFN_BS_WRITE: u64 = 0x0000_0000_3000_0130u64
+priv const MFN_BS_SEEK: u64 = 0x0000_0000_3000_0140u64
+priv const MFN_BS_FLUSH: u64 = 0x0000_0000_3000_0150u64
+// IMFAttributes / IMFMediaType
+priv const MFN_MT_GET_U32: u64 = 0x0000_0000_3000_0200u64
+priv const MFN_MT_GET_U64: u64 = 0x0000_0000_3000_0210u64
+priv const MFN_MT_GET_GUID: u64 = 0x0000_0000_3000_0220u64
+priv const MFN_MT_GET_UNK: u64 = 0x0000_0000_3000_0230u64
+priv const MFN_MT_ISEQUAL: u64 = 0x0000_0000_3000_0240u64
+priv const MFN_MT_COMPARE: u64 = 0x0000_0000_3000_0250u64
+priv const MFN_MT_BLOB_SZ: u64 = 0x0000_0000_3000_0260u64
+// IMFSample / IMFMediaBuffer
+priv const MFN_SMP_TIME: u64 = 0x0000_0000_3000_0300u64
+priv const MFN_SMP_DUR: u64 = 0x0000_0000_3000_0310u64
+priv const MFN_SMP_BUFCNT: u64 = 0x0000_0000_3000_0320u64
+priv const MFN_SMP_GETBUF: u64 = 0x0000_0000_3000_0330u64
+priv const MFN_SMP_CONTIG: u64 = 0x0000_0000_3000_0340u64
+priv const MFN_SMP_TOTLEN: u64 = 0x0000_0000_3000_0350u64
+priv const MFN_SMP_GET_U32: u64 = 0x0000_0000_3000_0354u64
+priv const MFN_SMP_GET_U64: u64 = 0x0000_0000_3000_0358u64
+priv const MFN_BUF_LOCK: u64 = 0x0000_0000_3000_0360u64
+priv const MFN_BUF_MAXLEN: u64 = 0x0000_0000_3000_0370u64
+priv const MFN_BUF_QI_2D: u64 = 0x0000_0000_3000_0380u64
+priv const MFN_2D_LOCK: u64 = 0x0000_0000_3000_0390u64
+// IMFSinkWriterCallback
+priv const MFN_CB_FINALIZE: u64 = 0x0000_0000_3000_0400u64
+priv const MFN_CB_MARKER: u64 = 0x0000_0000_3000_0410u64
+// IMFMediaSink / IMFStreamSink / IMFMediaTypeHandler / IMFMediaEvent / IMFPresentationClock
+priv const MFN_MS_CHARS: u64 = 0x0000_0000_3000_0500u64
+priv const MFN_MS_ADD: u64 = 0x0000_0000_3000_0510u64
+priv const MFN_MS_REM: u64 = 0x0000_0000_3000_0520u64
+priv const MFN_MS_COUNT: u64 = 0x0000_0000_3000_0530u64
+priv const MFN_MS_BYIDX: u64 = 0x0000_0000_3000_0540u64
+priv const MFN_MS_SETCLK: u64 = 0x0000_0000_3000_0550u64
+priv const MFN_MS_BEGFIN: u64 = 0x0000_0000_3000_0560u64
+priv const MFN_MS_ENDFIN: u64 = 0x0000_0000_3000_0570u64
+priv const MFN_SS_BEGEVT: u64 = 0x0000_0000_3000_0600u64
+priv const MFN_SS_ENDEVT: u64 = 0x0000_0000_3000_0610u64
+priv const MFN_SS_ID: u64 = 0x0000_0000_3000_0620u64
+priv const MFN_SS_HANDLER: u64 = 0x0000_0000_3000_0630u64
+priv const MFN_SS_PROC: u64 = 0x0000_0000_3000_0640u64
+priv const MFN_SS_MARKER: u64 = 0x0000_0000_3000_0650u64
+priv const MFN_SS_FLUSH: u64 = 0x0000_0000_3000_0660u64
+priv const MFN_TH_SUPP: u64 = 0x0000_0000_3000_0700u64
+priv const MFN_TH_BYIDX: u64 = 0x0000_0000_3000_0710u64
+priv const MFN_TH_SETCUR: u64 = 0x0000_0000_3000_0720u64
+priv const MFN_TH_GETCUR: u64 = 0x0000_0000_3000_0730u64
+priv const MFN_EV_TYPE: u64 = 0x0000_0000_3000_0800u64
+priv const MFN_EV_STATUS: u64 = 0x0000_0000_3000_0810u64
+priv const MFN_EV_VALUE: u64 = 0x0000_0000_3000_0820u64
+priv const MFN_CLK_STOP: u64 = 0x0000_0000_3000_0900u64
+priv const MFN_MFT_OUTINFO: u64 = 0x0000_0000_3000_0A00u64
+priv const MFN_MFT_PROCOUT: u64 = 0x0000_0000_3000_0A10u64
+priv const MFN_MFT_SETOUT: u64 = 0x0000_0000_3000_0A20u64
+
+// Test control block `cfg_va` (64 KiB page):
+// +0x00: clock_va, +0x08: time_src_va, +0x10: mft_va, +0x18: alloc_sample_va, +0x20: alloc_buf_va
+// +0x28: on_finalize_count, +0x30: on_finalize_hr, +0x38: on_marker_count, +0x40: on_marker_ctx
+// +0x48: clk_stop_count, +0x50: clk_detach_count, +0x58: saved_evt_cb, +0x60: saved_fin_cb
+// +0x68: saved_marker_id, +0x70: next_event_va, +0x78: remove_sink_count
+// +0x80: proc_sample_count, +0x88: proc_fail_once (u64), +0x90: marker_returns_notimpl (u64)
+// +0x98: sink_finalizable (u64), +0xA0: flush_count, +0xA8: mft_stream_change_once
+// +0xB0: mft_out_emitted, +0xB8: mft_setout_count, +0xC0: mft_out_sample_va
+// +0xC8: th_cur_mt_va, +0xD0: th_default_mt_va, +0xD8: th_cur_uninit (u64)
+// +0xE0: th_setcur_fail (u64), +0xE8: mt_isequal_hr (u64), +0xF0: add_stream_sink_va
+// +0xF8: file_buf_va, +0x100: file_pos, +0x108: file_len, +0x110: file_closed
+// +0x118: svc_out_va, +0x120: saved_marker_kind, +0x128: shutdown_mft_count
+
+priv fn t_rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    port_bytes.Guid.from_le_bytes(raw)
+}
+
+priv fn t_wr_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16u64)
+}
+
+priv fn t_init_vtbl(vtbl_va: u64, slots: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..slots {
+        port_guest_mem.GuestMemSys.wr_u64(vtbl_va + i * 8u64, MFN_NOTIMPL)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(vtbl_va, MFN_QI_OK)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl_va + 8u64, MFN_ADDREF)
+    port_guest_mem.GuestMemSys.wr_u64(vtbl_va + 16u64, MFN_RELEASE)
+}
+
+priv fn t_set_slot(vtbl_va: u64, slot: u64, fn_va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(vtbl_va + slot * 8u64, fn_va)
+}
+
+priv fn t_inc(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let v = port_guest_mem.GuestMemSys.rd_u64(addr)
+    port_guest_mem.GuestMemSys.wr_u64(addr, v + 1u64)
+}
+
+priv layer ComTestHost(cfg_va: u64): MfreadwriteExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, _l: u64, _w: bool) -> Option<bool> {
+        .Some(addr >= 0x1000u64)
+    }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .Some(true) }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == MFN_QI_OK {
+            port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_QI_NO {
+            port_guest_mem.GuestMemSys.wr_u64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_QI_FIN {
+            let iid = t_rd_guid(a1)
+            if iid == IID_IMF_FINALIZABLE_MEDIA_SINK && port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x98u64) != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            if iid == IID_IUNKNOWN {
+                port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_QI_MT {
+            let iid = t_rd_guid(a1)
+            if iid == IID_IMF_MEDIA_TYPE || iid == IID_IMF_ATTRIBUTES || iid == IID_IUNKNOWN {
+                port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_ADDREF || fn_va == MFN_RELEASE { return .Some(1u64) }
+        if fn_va == MFN_OK { return .Some(0u64) }
+        if fn_va == MFN_NOTIMPL { return .Some(hr_ret(E_NOTIMPL)) }
+
+        // Mock IMFByteStream object layout: +8 caps(u32), +16 buf_va, +24 pos, +32 len, +40 cap, +48 flushes
+        if fn_va == MFN_BS_CAPS {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 8u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BS_GETPOS {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(a0 + 24u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BS_SETPOS {
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 24u64, a1)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BS_WRITE {
+            let buf = port_guest_mem.GuestMemSys.rd_u64(a0 + 16u64)
+            let pos = port_guest_mem.GuestMemSys.rd_u64(a0 + 24u64)
+            let len = port_guest_mem.GuestMemSys.rd_u64(a0 + 32u64)
+            let cap = port_guest_mem.GuestMemSys.rd_u64(a0 + 40u64)
+            let want = a2 & LOW_U32_MASK
+            if pos + want > cap { return .Some(hr_ret(E_FAIL)) }
+            for i in 0u64..want {
+                port_guest_mem.GuestMemSys.wr_u8(buf + pos + i, port_guest_mem.GuestMemSys.rd_u8(a1 + i))
+            }
+            let new_pos = pos + want
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 24u64, new_pos)
+            if new_pos > len { port_guest_mem.GuestMemSys.wr_u64(a0 + 32u64, new_pos) }
+            port_guest_mem.GuestMemSys.wr_u32(a3, want.to_u32())
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BS_SEEK {
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 24u64, a2)
+            port_guest_mem.GuestMemSys.wr_u64(a4, a2)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BS_FLUSH {
+            t_inc(a0 + 48u64)
+            return .Some(0u64)
+        }
+
+        // Mock attributes table at a0: +8 count (u64), entries at a0 + 16 + i*32:
+        //   +0..16 guid, +16 kind (1=u32, 2=u64, 3=guid_ptr, 4=unk), +24 value
+        if fn_va == MFN_MT_GET_U32 || fn_va == MFN_MT_GET_U64 || fn_va == MFN_MT_GET_GUID || fn_va == MFN_MT_GET_UNK {
+            let key = t_rd_guid(a1)
+            let cnt = port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64)
+            let want_kind: u64 = if fn_va == MFN_MT_GET_U32 {
+                1u64
+            } else if fn_va == MFN_MT_GET_U64 {
+                2u64
+            } else if fn_va == MFN_MT_GET_GUID {
+                3u64
+            } else {
+                4u64
+            }
+            for i in 0u64..cnt {
+                let e = a0 + 16u64 + i * 32u64
+                if t_rd_guid(e) == key && port_guest_mem.GuestMemSys.rd_u64(e + 16u64) == want_kind {
+                    let val = port_guest_mem.GuestMemSys.rd_u64(e + 24u64)
+                    if want_kind == 1u64 {
+                        port_guest_mem.GuestMemSys.wr_u32(a2, (val & LOW_U32_MASK).to_u32())
+                    } else if want_kind == 2u64 {
+                        port_guest_mem.GuestMemSys.wr_u64(a2, val)
+                    } else if want_kind == 3u64 {
+                        t_wr_guid(a2, t_rd_guid(val))
+                    } else {
+                        port_guest_mem.GuestMemSys.wr_u64(a3, val)
+                    }
+                    return .Some(0u64)
+                }
+            }
+            return .Some(hr_ret(MF_E_INVALIDINDEX))
+        }
+        if fn_va == MFN_MT_BLOB_SZ { return .Some(hr_ret(MF_E_INVALIDINDEX)) }
+        if fn_va == MFN_MT_ISEQUAL {
+            port_guest_mem.GuestMemSys.wr_u32(a2, MF_MEDIATYPE_EQUAL_MAJOR_TYPES)
+            return .Some(port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xE8u64))
+        }
+        if fn_va == MFN_MT_COMPARE {
+            port_guest_mem.GuestMemSys.wr_u32(a3, 1u32)
+            return .Some(0u64)
+        }
+
+        // Mock IMFSample: +8 time, +16 dur, +24 buf_va, +32 len, +40 clean(u32), +48 has_dts, +56 dts
+        if fn_va == MFN_SMP_TIME {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SMP_DUR {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(a0 + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SMP_BUFCNT {
+            port_guest_mem.GuestMemSys.wr_u32(a1, 1u32)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SMP_GETBUF {
+            port_guest_mem.GuestMemSys.wr_u64(a2, port_guest_mem.GuestMemSys.rd_u64(a0 + 24u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SMP_CONTIG {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(a0 + 24u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SMP_TOTLEN {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 32u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SMP_GET_U32 {
+            if t_rd_guid(a1) == MF_SAMPLE_EXTENSION_CLEAN_POINT {
+                port_guest_mem.GuestMemSys.wr_u32(a2, port_guest_mem.GuestMemSys.rd_u32(a0 + 40u64))
+                return .Some(0u64)
+            }
+            return .Some(hr_ret(MF_E_INVALIDINDEX))
+        }
+        if fn_va == MFN_SMP_GET_U64 {
+            if t_rd_guid(a1) == MF_SAMPLE_EXTENSION_DECODE_TIMESTAMP && port_guest_mem.GuestMemSys.rd_u64(a0 + 48u64) != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(a2, port_guest_mem.GuestMemSys.rd_u64(a0 + 56u64))
+                return .Some(0u64)
+            }
+            return .Some(hr_ret(MF_E_INVALIDINDEX))
+        }
+        // Mock IMFMediaBuffer: +8 data_va, +16 len(u32), +24 max_len(u32), +32 is_2d, +40 scan0, +48 pitch(i32)
+        if fn_va == MFN_BUF_LOCK {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(a0 + 8u64))
+            port_guest_mem.GuestMemSys.wr_u32(a2, port_guest_mem.GuestMemSys.rd_u32(a0 + 24u64))
+            port_guest_mem.GuestMemSys.wr_u32(a3, port_guest_mem.GuestMemSys.rd_u32(a0 + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BUF_MAXLEN {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 24u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_BUF_QI_2D {
+            if t_rd_guid(a1) == IID_IMF_2D_BUFFER && port_guest_mem.GuestMemSys.rd_u64(a0 + 32u64) != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(a2, a0 + 56u64) // embedded 2D face
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_2D_LOCK {
+            let parent = a0 - 56u64
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(parent + 40u64))
+            port_guest_mem.GuestMemSys.wr_u32(a2, port_guest_mem.GuestMemSys.rd_u32(parent + 48u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_CB_FINALIZE {
+            t_inc(cfg_va + 0x28u64)
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x30u64, a1)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_CB_MARKER {
+            t_inc(cfg_va + 0x38u64)
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x40u64, a2)
+            return .Some(0u64)
+        }
+        // Mock IMFMediaSink: +8 chars, +16 count, +24 stream0_va
+        if fn_va == MFN_MS_CHARS {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 8u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_ADD {
+            port_guest_mem.GuestMemSys.wr_u64(a3, port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xF0u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_REM {
+            t_inc(cfg_va + 0x78u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_COUNT {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_BYIDX {
+            port_guest_mem.GuestMemSys.wr_u64(a2, port_guest_mem.GuestMemSys.rd_u64(a0 + 24u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_SETCLK {
+            if a1 == 0u64 { t_inc(cfg_va + 0x50u64) }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_BEGFIN {
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x60u64, a1)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MS_ENDFIN { return .Some(0u64) }
+        // Mock IMFStreamSink: +8 id, +16 handler_va
+        if fn_va == MFN_SS_BEGEVT {
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x58u64, a1)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SS_ENDEVT {
+            port_guest_mem.GuestMemSys.wr_u64(a2, port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x70u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SS_ID {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 8u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SS_HANDLER {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(a0 + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SS_PROC {
+            if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x88u64) != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x88u64, 0u64)
+                return .Some(hr_ret(MF_E_NOTACCEPTING))
+            }
+            t_inc(cfg_va + 0x80u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SS_MARKER {
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x120u64, a1)
+            if a3 != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x68u64, port_guest_mem.GuestMemSys.rd_u64(a3 + 8u64))
+            }
+            if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x90u64) != 0u64 {
+                return .Some(hr_ret(E_NOTIMPL))
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_SS_FLUSH {
+            t_inc(cfg_va + 0xA0u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_TH_SUPP { return .Some(hr_ret(MF_E_INVALIDMEDIATYPE)) }
+        if fn_va == MFN_TH_BYIDX {
+            port_guest_mem.GuestMemSys.wr_u64(a2, port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xD0u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_TH_SETCUR {
+            if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xE0u64) != 0u64 {
+                return .Some(hr_ret(MF_E_INVALIDMEDIATYPE))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0xC8u64, a1)
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0xD8u64, 0u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_TH_GETCUR {
+            if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xD8u64) != 0u64 {
+                return .Some(hr_ret(MF_E_NOT_INITIALIZED))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xC8u64))
+            return .Some(0u64)
+        }
+        // Mock IMFMediaEvent: +8 kind(u32), +16 status(i32), +24 vt(u16), +32 val(u64)
+        if fn_va == MFN_EV_TYPE {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 8u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_EV_STATUS {
+            port_guest_mem.GuestMemSys.wr_u32(a1, port_guest_mem.GuestMemSys.rd_u32(a0 + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_EV_VALUE {
+            port_guest_mem.GuestMemSys.wr_u64(a1, port_guest_mem.GuestMemSys.rd_u16(a0 + 24u64).to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(a1 + 8u64, port_guest_mem.GuestMemSys.rd_u64(a0 + 32u64))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_CLK_STOP {
+            t_inc(cfg_va + 0x48u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MFT_OUTINFO {
+            port_guest_mem.GuestMemSys.wr_u32(a2, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)
+            port_guest_mem.GuestMemSys.wr_u32(a2 + 4u64, 16u32)
+            port_guest_mem.GuestMemSys.wr_u32(a2 + 8u64, 0u32)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MFT_SETOUT {
+            t_inc(cfg_va + 0xB8u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_MFT_PROCOUT {
+            if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xA8u64) != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0xA8u64, 0u64)
+                return .Some(hr_ret(MF_E_TRANSFORM_STREAM_CHANGE))
+            }
+            if port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xB0u64) != 0u64 {
+                return .Some(hr_ret(MF_E_TRANSFORM_NEED_MORE_INPUT))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0xB0u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(a3 + 8u64, port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xC0u64))
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn mf_create_presentation_clock() -> HostComResult {
+        HostComResult { hr: S_OK, ptr: port_guest_mem.GuestMemSys.rd_u64(cfg_va) }
+    }
+    fn mf_create_system_time_source() -> HostComResult {
+        HostComResult { hr: S_OK, ptr: port_guest_mem.GuestMemSys.rd_u64(cfg_va + 8u64) }
+    }
+    fn mf_get_service(_p: u64, _s: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult {
+        let out = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x118u64)
+        if out != 0u64 { HostComResult { hr: S_OK, ptr: out } } else { HostComResult { hr: MF_E_UNSUPPORTED_SERVICE, ptr: 0u64 } }
+    }
+    fn mf_get_system_time() -> i64 { 99_000i64 }
+    fn mf_shutdown_object(_p: u64) -> i32 {
+        t_inc(cfg_va + 0x128u64)
+        S_OK
+    }
+    fn mf_create_sample() -> HostComResult {
+        HostComResult { hr: S_OK, ptr: port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x18u64) }
+    }
+    fn mf_create_aligned_memory_buffer(_m: u32, _a: u32) -> HostComResult {
+        HostComResult { hr: S_OK, ptr: port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x20u64) }
+    }
+    fn writer_encoder(_i: u64, _o: u64, _m: port_bytes.Guid, _p: u64) -> HostEncoderMftResult {
+        let mft = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x10u64)
+        if mft != 0u64 {
+            HostEncoderMftResult { hr: S_OK, ptr: mft, category: MFT_CATEGORY_AUDIO_EFFECT }
+        } else {
+            HostEncoderMftResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, ptr: 0u64, category: port_bytes.Guid.nil() }
+        }
+    }
+    fn create_resampler_mft() -> HostComResult {
+        let mft = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x10u64)
+        if mft != 0u64 { HostComResult { hr: S_OK, ptr: mft } } else { HostComResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, ptr: 0u64 } }
+    }
+    fn prop_variant_clear(_pv: u64) -> i32 { S_OK }
+    fn wait_finalize(_w: u64) -> Option<i32> { .None }
+    fn file_open_output(win_path: str) -> HostHandleResult {
+        if win_path == "C:\\denied.wav" { return HostHandleResult { hr: E_ACCESSDENIED, handle: 0u64 } }
+        HostHandleResult { hr: S_OK, handle: 42u64 }
+    }
+    fn file_write(_h: u64, data: [u8]) -> HostWriteResult {
+        let buf = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0xF8u64)
+        let pos = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x100u64)
+        let len = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x108u64)
+        for i in 0u64..data.len() {
+            port_guest_mem.GuestMemSys.wr_u8(buf + pos + i, data[i])
+        }
+        let np = pos + data.len()
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x100u64, np)
+        if np > len { port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x108u64, np) }
+        HostWriteResult { hr: S_OK, written: data.len() }
+    }
+    fn file_seek_start(_h: u64, offset: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x100u64, offset)
+        S_OK
+    }
+    fn file_position(_h: u64) -> HostPosResult {
+        HostPosResult { hr: S_OK, pos: port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x100u64) }
+    }
+    fn file_flush(_h: u64) -> i32 { S_OK }
+    fn file_close(_h: u64) { t_inc(cfg_va + 0x110u64) }
+    fn video_encoder_open(_c: VideoCodec, _f: VideoInputFormat, _w: u32, _h: u32, _fn: u32, _fd: u32, _br: u32) -> HostHandleResult {
+        HostHandleResult { hr: S_OK, handle: 99u64 }
+    }
+    fn video_encoder_encode(_h: u64, _s: [u8], _hs: bool, _ss: i32, pts: i64, dur: i64) -> HostEncodeResult {
+        HostEncodeResult {
+            hr: S_OK
+            packets: [EncodedPacket { data: [0u8, 0u8, 0u8, 2u8, 0x65u8, 0x77u8], pts_100ns: pts, dur_100ns: dur, is_keyframe: true, framing: .LengthPrefixed }]
+        }
+    }
+    fn video_encoder_flush(_h: u64) -> HostEncodeResult { HostEncodeResult { hr: S_OK, packets: [] } }
+    fn video_encoder_discard(_h: u64) -> i32 { S_OK }
+    fn video_encoder_codec_config(_h: u64) -> Option<Vec<u8>> {
+        .Some([1u8, 0x64u8, 0u8, 0x1Fu8, 0xFFu8, 0xE1u8, 0u8, 4u8, 0x67u8, 0x64u8, 0u8, 0x1Fu8, 1u8, 0u8, 2u8, 0x68u8, 0xEEu8])
+    }
+    fn video_encoder_close(_h: u64) {}
+    fn audio_encoder_open(_sr: u32, _ch: u16, _bits: u16, _fl: bool, _br: u32) -> HostAudioEncOpenResult {
+        HostAudioEncOpenResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, handle: 0u64, leading_prime_frames: 0u32, audio_specific_config: [] }
+    }
+    fn audio_encoder_encode(_h: u64, _p: [u8], _e: bool) -> HostEncodeResult { HostEncodeResult { hr: E_FAIL, packets: [] } }
+    fn audio_encoder_reset(_h: u64) -> i32 { E_FAIL }
+    fn audio_encoder_close(_h: u64) {}
+}
+
+priv fn t_attr_add(obj: u64, key: port_bytes.Guid, kind: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    let cnt = port_guest_mem.GuestMemSys.rd_u64(obj + 8u64)
+    let e = obj + 16u64 + cnt * 32u64
+    t_wr_guid(e, key)
+    port_guest_mem.GuestMemSys.wr_u64(e + 16u64, kind)
+    port_guest_mem.GuestMemSys.wr_u64(e + 24u64, val)
+    port_guest_mem.GuestMemSys.wr_u64(obj + 8u64, cnt + 1u64)
+}
+
+priv fn t_wr_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u16(addr + i * 2u64, s.byte(i).to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(addr + s.len() * 2u64, 0u16)
+}
+
+priv fn t_call_com(
+    mut st: MfreadwriteExtState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    com_call4(mut st, obj_va, slot, a1, a2, a3, a4)
+}
+
+test "MFCreateSinkWriterFromURL COM lifecycle: buffered stream, 2D buffer, markers, autofinalize, file, Mp4Sink" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = port_guest_mem.vm_alloc(0u64, 65_536u64, port_guest_mem.PROT_RW, false)?
+        let cfg = mem
+        let v_bs = mem + 0x1000u64
+        t_init_vtbl(v_bs, 20u64)
+        t_set_slot(v_bs, 3u64, MFN_BS_CAPS)
+        t_set_slot(v_bs, 6u64, MFN_BS_GETPOS)
+        t_set_slot(v_bs, 7u64, MFN_BS_SETPOS)
+        t_set_slot(v_bs, 12u64, MFN_BS_WRITE)
+        t_set_slot(v_bs, 15u64, MFN_BS_SEEK)
+        t_set_slot(v_bs, 16u64, MFN_BS_FLUSH)
+
+        let v_mt = mem + 0x1200u64
+        t_init_vtbl(v_mt, 38u64)
+        t_set_slot(v_mt, 0u64, MFN_QI_MT)
+        t_set_slot(v_mt, 6u64, MFN_MT_COMPARE)
+        t_set_slot(v_mt, 7u64, MFN_MT_GET_U32)
+        t_set_slot(v_mt, 8u64, MFN_MT_GET_U64)
+        t_set_slot(v_mt, 10u64, MFN_MT_GET_GUID)
+        t_set_slot(v_mt, 14u64, MFN_MT_BLOB_SZ)
+        t_set_slot(v_mt, 17u64, MFN_MT_GET_UNK)
+        t_set_slot(v_mt, 35u64, MFN_MT_ISEQUAL)
+
+        let v_smp = mem + 0x1500u64
+        t_init_vtbl(v_smp, 47u64)
+        t_set_slot(v_smp, 7u64, MFN_SMP_GET_U32)
+        t_set_slot(v_smp, 8u64, MFN_SMP_GET_U64)
+        t_set_slot(v_smp, 35u64, MFN_SMP_TIME)
+        t_set_slot(v_smp, 37u64, MFN_SMP_DUR)
+        t_set_slot(v_smp, 39u64, MFN_SMP_BUFCNT)
+        t_set_slot(v_smp, 40u64, MFN_SMP_GETBUF)
+        t_set_slot(v_smp, 41u64, MFN_SMP_CONTIG)
+        t_set_slot(v_smp, 45u64, MFN_SMP_TOTLEN)
+
+        let v_buf = mem + 0x1800u64
+        t_init_vtbl(v_buf, 8u64)
+        t_set_slot(v_buf, 0u64, MFN_BUF_QI_2D)
+        t_set_slot(v_buf, 3u64, MFN_BUF_LOCK)
+        t_set_slot(v_buf, 4u64, MFN_OK)
+        t_set_slot(v_buf, 7u64, MFN_BUF_MAXLEN)
+
+        let v_2d = mem + 0x1900u64
+        t_init_vtbl(v_2d, 5u64)
+        t_set_slot(v_2d, 3u64, MFN_2D_LOCK)
+        t_set_slot(v_2d, 4u64, MFN_OK)
+
+        let v_cb = mem + 0x1A00u64
+        t_init_vtbl(v_cb, 5u64)
+        t_set_slot(v_cb, 3u64, MFN_CB_FINALIZE)
+        t_set_slot(v_cb, 4u64, MFN_CB_MARKER)
+
+        // GUID storage
+        let g_vid = mem + 0x2000u64
+        let g_aud = mem + 0x2010u64
+        let g_h264 = mem + 0x2020u64
+        let g_rgb32 = mem + 0x2030u64
+        let g_pcm = mem + 0x2040u64
+        let g_mp4 = mem + 0x2050u64
+        let g_iid_swex = mem + 0x2060u64
+        let g_iid_dxgi = mem + 0x2070u64
+        t_wr_guid(g_vid, MF_MEDIA_TYPE_VIDEO)
+        t_wr_guid(g_aud, MF_MEDIA_TYPE_AUDIO)
+        t_wr_guid(g_h264, MF_VIDEO_FORMAT_H264)
+        t_wr_guid(g_rgb32, MF_VIDEO_FORMAT_RGB32)
+        t_wr_guid(g_pcm, MF_AUDIO_FORMAT_PCM)
+        t_wr_guid(g_mp4, MF_TRANSCODE_CONTAINER_MPEG4)
+        t_wr_guid(g_iid_swex, IID_IMF_SINK_WRITER_EX)
+        t_wr_guid(g_iid_dxgi, IID_IMF_DXGI_DEVICE_MANAGER)
+
+        // Callback & D3D manager objects
+        let cb_obj = mem + 0x2200u64
+        port_guest_mem.wr_u64(cb_obj, v_cb)?
+        let d3d_obj = mem + 0x2220u64
+        port_guest_mem.wr_u64(d3d_obj, v_cb)?
+
+        // Attributes (MPEG4 + auto_finalize + callback + d3d_manager)
+        let attrs = mem + 0x2400u64
+        port_guest_mem.wr_u64(attrs, v_mt)?
+        t_attr_add(attrs, MF_TRANSCODE_CONTAINERTYPE, 3u64, g_mp4)
+        t_attr_add(attrs, MF_READWRITE_ENABLE_AUTOFINALIZE, 1u64, 1u64)
+        t_attr_add(attrs, MF_SINK_WRITER_ASYNC_CALLBACK, 4u64, cb_obj)
+        t_attr_add(attrs, MF_SINK_WRITER_D3D_MANAGER, 4u64, d3d_obj)
+
+        // Non-seekable writable IMFByteStream
+        let bs = mem + 0x2800u64
+        let bs_data = mem + 0x8000u64
+        port_guest_mem.wr_u64(bs, v_bs)?
+        port_guest_mem.wr_u32(bs + 8u64, MFBYTESTREAM_IS_WRITABLE)?
+        port_guest_mem.wr_u64(bs + 16u64, bs_data)?
+        port_guest_mem.wr_u64(bs + 40u64, 16_384u64)?
+
+        // Target H.264 2x2 media type & input RGB32 2x2 media type
+        let mt_h264 = mem + 0x3000u64
+        port_guest_mem.wr_u64(mt_h264, v_mt)?
+        t_attr_add(mt_h264, MF_MT_MAJOR_TYPE, 3u64, g_vid)
+        t_attr_add(mt_h264, MF_MT_SUBTYPE, 3u64, g_h264)
+        t_attr_add(mt_h264, MF_MT_FRAME_SIZE, 2u64, (2u64 << 32u64) | 2u64)
+
+        let mt_rgb = mem + 0x3400u64
+        port_guest_mem.wr_u64(mt_rgb, v_mt)?
+        t_attr_add(mt_rgb, MF_MT_MAJOR_TYPE, 3u64, g_vid)
+        t_attr_add(mt_rgb, MF_MT_SUBTYPE, 3u64, g_rgb32)
+        t_attr_add(mt_rgb, MF_MT_FRAME_SIZE, 2u64, (2u64 << 32u64) | 2u64)
+
+        // Sample with negative-pitch 2D buffer (2x2 BGRA = 8B/row, pitch = -8)
+        let pix = mem + 0x3800u64
+        let buf = mem + 0x3900u64
+        port_guest_mem.wr_u64(buf, v_buf)?
+        port_guest_mem.wr_u64(buf + 8u64, pix)?
+        port_guest_mem.wr_u32(buf + 16u64, 16u32)?
+        port_guest_mem.wr_u32(buf + 24u64, 16u32)?
+        port_guest_mem.wr_u64(buf + 32u64, 1u64)?
+        port_guest_mem.wr_u64(buf + 40u64, pix + 8u64)? // bottom row scan0
+        port_guest_mem.wr_u32(buf + 48u64, (-8i32).cast_unsigned())?
+        port_guest_mem.wr_u64(buf + 56u64, v_2d)?
+
+        let smp = mem + 0x3A00u64
+        port_guest_mem.wr_u64(smp, v_smp)?
+        port_guest_mem.wr_u64(smp + 8u64, 500_000u64)?
+        port_guest_mem.wr_u64(smp + 16u64, 333_333u64)?
+        port_guest_mem.wr_u64(smp + 24u64, buf)?
+        port_guest_mem.wr_u32(smp + 32u64, 16u32)?
+
+        let out_va = mem + 0x3C00u64
+        let stats_va = mem + 0x3D00u64
+        let st = MfreadwriteExtState.new()?
+        provide { ComTestHost(cfg) } {
+            assert mf_create_sink_writer_from_url(mut st, 0u64, 0u64, 0u64, 0u64) == E_POINTER
+            assert mf_create_sink_writer_from_url(mut st, 0u64, 0u64, 0u64, out_va) == E_INVALIDARG
+            assert mf_create_sink_writer_from_url(mut st, 0u64, bs, attrs, out_va) == S_OK
+            let sw = port_guest_mem.rd_u64(out_va)?
+            assert sw != 0u64
+
+            // QI for IMFSinkWriterEx increments ref; Release returns 1.
+            assert t_call_com(mut st, sw, 0u64, g_iid_swex, out_va, 0u64, 0u64) == S_OK
+            com_release(mut st, sw)
+            // BeginWriting before AddStream -> MF_E_SINK_NO_STREAMS.
+            assert t_call_com(mut st, sw, 5u64, 0u64, 0u64, 0u64, 0u64) == MF_E_SINK_NO_STREAMS
+            // AddStream + SetInputMediaType (opens host video encoder).
+            assert t_call_com(mut st, sw, 3u64, mt_h264, out_va, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u32(out_va)? == 0u32
+            assert t_call_com(mut st, sw, 4u64, 0u64, mt_rgb, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, sw, 5u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, sw, 6u64, 0u64, smp, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, sw, 7u64, 0u64, 999u64, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, sw, 8u64, 0u64, 0xCAFEu64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x38u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x40u64)? == 0xCAFEu64
+            // GetServiceForStream returns d3d_manager; GetTransformForStream returns MF_E_INVALIDINDEX.
+            assert t_call_com(mut st, sw, 12u64, 0u64, 0u64, g_iid_dxgi, out_va) == S_OK
+            assert port_guest_mem.rd_u64(out_va)? == d3d_obj
+            assert t_call_com(mut st, sw, 14u64, 0u64, 0u64, 0u64, out_va) == MF_E_INVALIDINDEX
+            // GetStatistics
+            port_guest_mem.wr_u32(stats_va, 112u32)?
+            assert t_call_com(mut st, sw, 13u64, MF_SINK_WRITER_ALL_STREAMS.to_u64(), stats_va, 0u64, 0u64) == S_OK
+            let .Some(got) = read_sink_writer_stats(stats_va) else {
+                assert false
+                return
+            }
+            assert got.qw_num_samples_received == 1u64
+            assert got.qw_num_samples_processed == 1u64
+            assert got.qw_num_stream_ticks_received == 1u64
+            // Non-seekable stream has not been flushed yet until Finalize (via auto_finalize on Release!).
+            assert port_guest_mem.rd_u64(bs + 32u64)? == 0u64
+            com_release(mut st, sw)
+            assert port_guest_mem.rd_u64(cfg + 0x28u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x30u64)? == 0u64
+            assert port_guest_mem.rd_u64(bs + 32u64)? > 64u64
+            assert port_guest_mem.rd_u64(bs + 48u64)? == 1u64
+
+            // Host file target (WAVE) + denied path.
+            let url_va = mem + 0x3E00u64
+            t_wr_wstr(url_va, "file:///C:/denied.wav")
+            assert mf_create_sink_writer_from_url(mut st, url_va, 0u64, 0u64, out_va) == E_ACCESSDENIED
+            let file_buf = mem + 0xC000u64
+            port_guest_mem.wr_u64(cfg + 0xF8u64, file_buf)?
+            t_wr_wstr(url_va, "file:///C:/ok.wav")
+            assert mf_create_sink_writer_from_url(mut st, url_va, 0u64, 0u64, out_va) == S_OK
+            let fsw = port_guest_mem.rd_u64(out_va)?
+            let mt_pcm = mem + 0x4000u64
+            port_guest_mem.wr_u64(mt_pcm, v_mt)?
+            t_attr_add(mt_pcm, MF_MT_MAJOR_TYPE, 3u64, g_aud)
+            t_attr_add(mt_pcm, MF_MT_SUBTYPE, 3u64, g_pcm)
+            t_attr_add(mt_pcm, MF_MT_AUDIO_NUM_CHANNELS, 1u64, 2u64)
+            t_attr_add(mt_pcm, MF_MT_AUDIO_SAMPLES_PER_SECOND, 1u64, 48_000u64)
+            t_attr_add(mt_pcm, MF_MT_AUDIO_BITS_PER_SAMPLE, 1u64, 16u64)
+            assert t_call_com(mut st, fsw, 3u64, mt_pcm, out_va, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, fsw, 3u64, mt_pcm, out_va, 0u64, 0u64) == MF_E_INVALIDREQUEST // WAVE 1 stream max
+            assert t_call_com(mut st, fsw, 5u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, fsw, 11u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            com_release(mut st, fsw)
+            assert port_guest_mem.rd_u64(cfg + 0x110u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x108u64)? == 44u64
+
+            // Mp4Sink: non-seekable rejected, 3GP rejects PCM, Fragmented writes iso6 + moov/mvex + moof/mdat and rejects DTS regression.
+            assert mp4_sink_open(mut st, bs, .File, [mt_pcm]) == .Err(MF_E_BYTESTREAM_NOT_SEEKABLE)
+            port_guest_mem.wr_u32(bs + 8u64, MFBYTESTREAM_IS_WRITABLE | MFBYTESTREAM_IS_SEEKABLE)?
+            port_guest_mem.wr_u64(bs + 24u64, 0u64)?
+            port_guest_mem.wr_u64(bs + 32u64, 0u64)?
+            assert mp4_sink_open(mut st, bs, .ThreeGp, [mt_pcm]) == .Err(MF_E_INVALIDMEDIATYPE)
+            let .Ok(msink) = mp4_sink_open(mut st, bs, .Fragmented, [mt_pcm]) else {
+                assert false
+                return
+            }
+            assert !mp4_sink_started(st, msink)
+            port_guest_mem.wr_u64(smp + 8u64, 1_000_000u64)?
+            port_guest_mem.wr_u64(smp + 16u64, 0u64)?
+            // Misaligned PCM length (3 bytes for stereo 16-bit align=4) rejected without latching failure.
+            assert mp4_sink_sample(mut st, msink, 0u64, smp, [1u8, 2u8, 3u8]) == .Err(E_INVALIDARG)
+            assert mp4_sink_sample(mut st, msink, 0u64, smp, [1u8, 2u8, 3u8, 4u8]) == .Ok(4u64)
+            assert mp4_sink_started(st, msink)
+            // DTS regression rejected.
+            port_guest_mem.wr_u64(smp + 8u64, 0u64)?
+            assert mp4_sink_sample(mut st, msink, 0u64, smp, [1u8, 2u8, 3u8, 4u8]) == .Err(E_INVALIDARG)
+            assert mp4_sink_finalize(mut st, msink) is .Ok(_)
+            let fmp4_len = port_guest_mem.rd_u64(bs + 32u64)?
+            let .Some(fmp4_bytes) = guest_read_vec(bs_data, fmp4_len) else {
+                assert false
+                return
+            }
+            assert t_find_fourcc(fmp4_bytes.view_of(), FC_ISO6) == .Some(8u64)
+            assert t_find_fourcc(fmp4_bytes.view_of(), FC_MVEX).is_some()
+            assert t_find_fourcc(fmp4_bytes.view_of(), FC_MOOF).is_some()
+            assert t_find_fourcc(fmp4_bytes.view_of(), FC_TRUN).is_some()
+        }
+        st.destroy()
+        port_guest_mem.vm_free(mem, 65_536u64)?
+    }
+}
+
+test "MFCreateSinkWriterFromMediaSink: rateless sync finalize, demand-driven async finalize, converters, rollback, ME_ERROR" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = port_guest_mem.vm_alloc(0u64, 65_536u64, port_guest_mem.PROT_RW, false)?
+        let cfg = mem
+        let v_ms = mem + 0x1000u64
+        t_init_vtbl(v_ms, 14u64)
+        t_set_slot(v_ms, 0u64, MFN_QI_FIN)
+        t_set_slot(v_ms, 3u64, MFN_MS_CHARS)
+        t_set_slot(v_ms, 4u64, MFN_MS_ADD)
+        t_set_slot(v_ms, 5u64, MFN_MS_REM)
+        t_set_slot(v_ms, 6u64, MFN_MS_COUNT)
+        t_set_slot(v_ms, 7u64, MFN_MS_BYIDX)
+        t_set_slot(v_ms, 9u64, MFN_MS_SETCLK)
+        t_set_slot(v_ms, 12u64, MFN_MS_BEGFIN)
+        t_set_slot(v_ms, 13u64, MFN_MS_ENDFIN)
+
+        let v_ss = mem + 0x1100u64
+        t_init_vtbl(v_ss, 13u64)
+        t_set_slot(v_ss, 4u64, MFN_SS_BEGEVT)
+        t_set_slot(v_ss, 5u64, MFN_SS_ENDEVT)
+        t_set_slot(v_ss, 8u64, MFN_SS_ID)
+        t_set_slot(v_ss, 9u64, MFN_SS_HANDLER)
+        t_set_slot(v_ss, 10u64, MFN_SS_PROC)
+        t_set_slot(v_ss, 11u64, MFN_SS_MARKER)
+        t_set_slot(v_ss, 12u64, MFN_SS_FLUSH)
+
+        let v_th = mem + 0x1200u64
+        t_init_vtbl(v_th, 9u64)
+        t_set_slot(v_th, 3u64, MFN_TH_SUPP)
+        t_set_slot(v_th, 5u64, MFN_TH_BYIDX)
+        t_set_slot(v_th, 6u64, MFN_TH_SETCUR)
+        t_set_slot(v_th, 7u64, MFN_TH_GETCUR)
+
+        let v_clk = mem + 0x1300u64
+        t_init_vtbl(v_clk, 16u64)
+        t_set_slot(v_clk, 8u64, MFN_OK)
+        t_set_slot(v_clk, 13u64, MFN_OK)
+        t_set_slot(v_clk, 14u64, MFN_CLK_STOP)
+
+        let v_mt = mem + 0x1400u64
+        t_init_vtbl(v_mt, 38u64)
+        t_set_slot(v_mt, 6u64, MFN_MT_COMPARE)
+        t_set_slot(v_mt, 7u64, MFN_MT_GET_U32)
+        t_set_slot(v_mt, 10u64, MFN_MT_GET_GUID)
+        t_set_slot(v_mt, 17u64, MFN_MT_GET_UNK)
+        t_set_slot(v_mt, 35u64, MFN_MT_ISEQUAL)
+
+        let v_smp = mem + 0x1700u64
+        t_init_vtbl(v_smp, 47u64)
+        t_set_slot(v_smp, 35u64, MFN_SMP_TIME)
+        t_set_slot(v_smp, 45u64, MFN_SMP_TOTLEN)
+
+        let v_ev = mem + 0x1A00u64
+        t_init_vtbl(v_ev, 38u64)
+        t_set_slot(v_ev, 33u64, MFN_EV_TYPE)
+        t_set_slot(v_ev, 35u64, MFN_EV_STATUS)
+        t_set_slot(v_ev, 36u64, MFN_EV_VALUE)
+
+        let v_cb = mem + 0x1C00u64
+        t_init_vtbl(v_cb, 5u64)
+        t_set_slot(v_cb, 3u64, MFN_CB_FINALIZE)
+        t_set_slot(v_cb, 4u64, MFN_CB_MARKER)
+
+        let v_mft = mem + 0x1D00u64
+        t_init_vtbl(v_mft, 26u64)
+        t_set_slot(v_mft, 7u64, MFN_MFT_OUTINFO)
+        t_set_slot(v_mft, 15u64, MFN_OK)
+        t_set_slot(v_mft, 16u64, MFN_MFT_SETOUT)
+        t_set_slot(v_mft, 23u64, MFN_OK)
+        t_set_slot(v_mft, 24u64, MFN_OK)
+        t_set_slot(v_mft, 25u64, MFN_MFT_PROCOUT)
+
+        let clk = mem + 0x2000u64
+        let tsrc = mem + 0x2020u64
+        let mft = mem + 0x2040u64
+        port_guest_mem.wr_u64(clk, v_clk)?
+        port_guest_mem.wr_u64(tsrc, v_clk)?
+        port_guest_mem.wr_u64(mft, v_mft)?
+        port_guest_mem.wr_u64(cfg, clk)?
+        port_guest_mem.wr_u64(cfg + 8u64, tsrc)?
+        port_guest_mem.wr_u64(cfg + 0x10u64, mft)?
+
+        let g_aud = mem + 0x2100u64
+        let g_pcm = mem + 0x2110u64
+        let g_aac = mem + 0x2120u64
+        let g_svc = mem + 0x2130u64
+        let g_unk = mem + 0x2140u64
+        t_wr_guid(g_aud, MF_MEDIA_TYPE_AUDIO)
+        t_wr_guid(g_pcm, MF_AUDIO_FORMAT_PCM)
+        t_wr_guid(g_aac, MF_AUDIO_FORMAT_AAC)
+        t_wr_guid(g_svc, IID_IMF_ATTRIBUTES)
+        t_wr_guid(g_unk, IID_IUNKNOWN)
+
+        let mt_pcm = mem + 0x2200u64
+        port_guest_mem.wr_u64(mt_pcm, v_mt)?
+        t_attr_add(mt_pcm, MF_MT_MAJOR_TYPE, 3u64, g_aud)
+        t_attr_add(mt_pcm, MF_MT_SUBTYPE, 3u64, g_pcm)
+
+        let mt_aac = mem + 0x2400u64
+        port_guest_mem.wr_u64(mt_aac, v_mt)?
+        t_attr_add(mt_aac, MF_MT_MAJOR_TYPE, 3u64, g_aud)
+        t_attr_add(mt_aac, MF_MT_SUBTYPE, 3u64, g_aac)
+
+        let th = mem + 0x2600u64
+        port_guest_mem.wr_u64(th, v_th)?
+        port_guest_mem.wr_u64(cfg + 0xD0u64, mt_pcm)?
+        port_guest_mem.wr_u64(cfg + 0xD8u64, 1u64)? // initially MF_E_NOT_INITIALIZED -> picks default
+
+        let ss = mem + 0x2700u64
+        port_guest_mem.wr_u64(ss, v_ss)?
+        port_guest_mem.wr_u32(ss + 8u64, 1u32)?
+        port_guest_mem.wr_u64(ss + 16u64, th)?
+
+        let ms = mem + 0x2800u64
+        port_guest_mem.wr_u64(ms, v_ms)?
+        port_guest_mem.wr_u32(ms + 8u64, MEDIASINK_RATELESS)?
+        port_guest_mem.wr_u32(ms + 16u64, 1u32)?
+        port_guest_mem.wr_u64(ms + 24u64, ss)?
+
+        let smp = mem + 0x2900u64
+        port_guest_mem.wr_u64(smp, v_smp)?
+        port_guest_mem.wr_u64(smp + 8u64, 12_345u64)?
+        port_guest_mem.wr_u32(smp + 32u64, 64u32)?
+        port_guest_mem.wr_u64(cfg + 0xC0u64, smp)?
+
+        let ev = mem + 0x2A00u64
+        port_guest_mem.wr_u64(ev, v_ev)?
+        port_guest_mem.wr_u64(cfg + 0x70u64, ev)?
+
+        let cb_obj = mem + 0x2B00u64
+        port_guest_mem.wr_u64(cb_obj, v_cb)?
+        let attrs = mem + 0x2C00u64
+        port_guest_mem.wr_u64(attrs, v_mt)?
+        t_attr_add(attrs, MF_SINK_WRITER_ASYNC_CALLBACK, 4u64, cb_obj)
+        t_attr_add(attrs, MF_READWRITE_ENABLE_AUTOFINALIZE, 1u64, 1u64)
+
+        let out_va = mem + 0x3000u64
+        let cat_va = mem + 0x3020u64
+        let stats_va = mem + 0x3100u64
+        let fake_res = mem + 0x3200u64
+
+        let st = MfreadwriteExtState.new()?
+        provide { ComTestHost(cfg) } {
+            // 1. Rateless synchronous sink: default_type adopted, PlaceMarker returns E_NOTIMPL -> completes synchronously.
+            port_guest_mem.wr_u64(cfg + 0x90u64, 1u64)?
+            let va_create = dispatch_va_with_host(mut st, DISPATCH_BASE, Win64Args.from_regs(ms, 0u64, out_va, 0u64, 0u64))
+            assert va_create == .Some(0u64)
+            let w1 = port_guest_mem.rd_u64(out_va)?
+            assert media_sink_phase(st, w1) == .Some(.Ready)
+            // AddStream rollback when Stream::open fails (th_setcur_fail + uninit).
+            port_guest_mem.wr_u64(cfg + 0xF0u64, ss)?
+            port_guest_mem.wr_u64(cfg + 0xD8u64, 1u64)?
+            port_guest_mem.wr_u64(cfg + 0xE0u64, 1u64)?
+            assert t_call_com(mut st, w1, 3u64, mt_pcm, out_va, 0u64, 0u64) == MF_E_INVALIDMEDIATYPE
+            assert port_guest_mem.rd_u64(cfg + 0x78u64)? == 1u64
+            port_guest_mem.wr_u64(cfg + 0xD8u64, 0u64)?
+            port_guest_mem.wr_u64(cfg + 0xE0u64, 0u64)?
+            // SetInputMediaType adopts default_type directly (no converter).
+            assert t_call_com(mut st, w1, 4u64, 0u64, mt_pcm, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, w1, 14u64, 0u64, 0u64, cat_va, out_va) == MF_E_INVALIDINDEX
+            // BeginWriting, WriteSample (immediately delivered because rateless), Finalize.
+            assert t_call_com(mut st, w1, 5u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, w1, 6u64, 0u64, smp, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x80u64)? == 1u64
+            // GetStatistics requires exact cb == 112.
+            port_guest_mem.wr_u32(stats_va, 120u32)?
+            assert t_call_com(mut st, w1, 13u64, 0u64, stats_va, 0u64, 0u64) == E_INVALIDARG
+            port_guest_mem.wr_u32(stats_va, 112u32)?
+            assert t_call_com(mut st, w1, 13u64, 0u64, stats_va, 0u64, 0u64) == S_OK
+            // PlaceMarker without callback -> MF_E_INVALIDREQUEST.
+            assert t_call_com(mut st, w1, 8u64, 0u64, 1u64, 0u64, 0u64) == MF_E_INVALIDREQUEST
+            // Finalize completes synchronously and detaches clock.
+            assert t_call_com(mut st, w1, 11u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert media_sink_phase(st, w1) == .Some(.Finished)
+            assert port_guest_mem.rd_u64(cfg + 0x48u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x50u64)? == 1u64
+            com_release(mut st, w1)
+
+            // 2. Demand-driven sink with encoder MFT (STREAM_CHANGE renegotiation), callback, NOTACCEPTING requeue, markers, IMFFinalizableMediaSink, and auto_finalize.
+            port_guest_mem.wr_u32(ms + 8u64, 0u32)? // NOT rateless
+            port_guest_mem.wr_u64(cfg + 0x90u64, 0u64)?
+            port_guest_mem.wr_u64(cfg + 0x98u64, 1u64)? // supports IMFFinalizableMediaSink
+            port_guest_mem.wr_u64(cfg + 0xC8u64, mt_aac)? // current sink type = AAC
+            port_guest_mem.wr_u64(cfg + 0xE0u64, 1u64)?
+            port_guest_mem.wr_u64(cfg + 0xE8u64, hr_ret(S_FALSE))? // IsEqual -> S_FALSE (triggers converter)
+            port_guest_mem.wr_u64(cfg + 0xA8u64, 1u64)? // trigger STREAM_CHANGE once
+            port_guest_mem.wr_u64(cfg + 0x88u64, 1u64)? // ProcessSample returns MF_E_NOTACCEPTING once
+            assert mf_create_sink_writer_from_media_sink(mut st, ms, attrs, out_va) == S_OK
+            let w2 = port_guest_mem.rd_u64(out_va)?
+            assert t_call_com(mut st, w2, 4u64, 0u64, mt_pcm, 0u64, 0u64) == S_OK
+            // GetTransformForStream exposes the encoder MFT.
+            assert t_call_com(mut st, w2, 14u64, 0u64, 0u64, cat_va, out_va) == S_OK
+            assert port_guest_mem.rd_u64(out_va)? == mft
+            // GetServiceForStream queries MFGetService on converter/stream.
+            port_guest_mem.wr_u64(cfg + 0x118u64, 0x7777u64)?
+            assert t_call_com(mut st, w2, 12u64, 0u64, g_svc, g_unk, out_va) == S_OK
+            assert port_guest_mem.rd_u64(out_va)? == 0x7777u64
+
+            assert t_call_com(mut st, w2, 5u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            // BeginGetEvent received a valid IMFAsyncCallback* VA (real sinks AddRef it inside BeginGetEvent).
+            assert port_guest_mem.rd_u64(cfg + 0x58u64)? != 0u64
+            let .Some(w2_face) = lookup_face(st, w2, KIND_MEDIA_SINK_WRITER) else {
+                assert false
+                return
+            }
+            let .Ok(evt_cb) = ms_alloc_listener(mut st, w2_face.id, false, 0u64, 0u64) else {
+                assert false
+                return
+            }
+            // WriteSample runs encoder (handles STREAM_CHANGE + renegotiates output), queues sample (no request yet).
+            assert t_call_com(mut st, w2, 6u64, 0u64, smp, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0xB8u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x80u64)? == 1u64 // unchanged (still queued)
+            // Deliver ME_STREAM_SINK_REQUEST_SAMPLE -> ProcessSample returns MF_E_NOTACCEPTING -> requeued!
+            port_guest_mem.wr_u32(ev + 8u64, ME_STREAM_SINK_REQUEST_SAMPLE)?
+            port_guest_mem.wr_u32(ev + 16u64, 0u32)?
+            assert t_call_com(mut st, evt_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x80u64)? == 1u64
+            // Deliver a second request -> now ProcessSample succeeds (count -> 2).
+            assert t_call_com(mut st, evt_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x80u64)? == 2u64
+            // PlaceMarker -> delivers opaque VT_UI8 ID; ignore unrelated marker 9999, then honor real ID.
+            assert t_call_com(mut st, w2, 8u64, 0u64, 0xBEEFu64, 0u64, 0u64) == S_OK
+            let mid = port_guest_mem.rd_u64(cfg + 0x68u64)?
+            port_guest_mem.wr_u32(ev + 8u64, ME_STREAM_SINK_MARKER)?
+            port_guest_mem.wr_u16(ev + 24u64, 21u16)?
+            port_guest_mem.wr_u64(ev + 32u64, 9999u64)?
+            assert t_call_com(mut st, evt_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x38u64)? == 0u64
+            port_guest_mem.wr_u64(ev + 32u64, mid)?
+            assert t_call_com(mut st, evt_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x38u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x40u64)? == 0xBEEFu64
+            // Flush calls converter flush + stream sink Flush.
+            assert t_call_com(mut st, w2, 10u64, MF_SINK_WRITER_ALL_STREAMS.to_u64(), 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0xA0u64)? == 1u64
+            // Async Finalize returns S_OK immediately; dropping w2 keeps writer alive via final_reference!
+            assert t_call_com(mut st, w2, 11u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert media_sink_phase(st, w2) == .Some(.Finishing)
+            let fin_mid = port_guest_mem.rd_u64(cfg + 0x68u64)?
+            com_release(mut st, w2)
+            assert media_sink_phase(st, w2).is_none() // handle face removed while writer stays alive
+            // Deliver final END_SEGMENT marker -> triggers IMFFinalizableMediaSink::BeginFinalize.
+            port_guest_mem.wr_u32(ev + 8u64, ME_STREAM_SINK_MARKER)?
+            port_guest_mem.wr_u64(ev + 32u64, fin_mid)?
+            assert t_call_com(mut st, evt_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x60u64)? != 0u64
+            // Invoke finalize listener (retained like a real sink's BeginFinalize) -> EndFinalize + OnFinalize + shutdown encoder MFT.
+            let .Ok(fin_cb) = ms_alloc_listener(mut st, w2_face.id, true, 0u64, ms) else {
+                assert false
+                return
+            }
+            assert t_call_com(mut st, fin_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == S_OK
+            assert port_guest_mem.rd_u64(cfg + 0x28u64)? == 1u64
+            assert port_guest_mem.rd_u64(cfg + 0x30u64)? == 0u64
+            assert port_guest_mem.rd_u64(cfg + 0x128u64)? == 1u64
+            // Writer is now gone -> stale callback returns MF_E_SHUTDOWN.
+            assert t_call_com(mut st, evt_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == MF_E_SHUTDOWN
+            com_release(mut st, fin_cb)
+            com_release(mut st, evt_cb)
+
+            // 3. ME_ERROR propagation + E_PENDING when non-callback final marker stays async.
+            port_guest_mem.wr_u64(cfg + 0xE8u64, 0u64)? // IsEqual -> S_OK
+            port_guest_mem.wr_u64(cfg + 0x58u64, 0u64)?
+            assert mf_create_sink_writer_from_media_sink(mut st, ms, 0u64, out_va) == S_OK
+            let w3 = port_guest_mem.rd_u64(out_va)?
+            let .Some(w3_face) = lookup_face(st, w3, KIND_MEDIA_SINK_WRITER) else {
+                assert false
+                return
+            }
+            let .Ok(err_cb) = ms_alloc_listener(mut st, w3_face.id, false, 0u64, 0u64) else {
+                assert false
+                return
+            }
+            assert t_call_com(mut st, w3, 5u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_call_com(mut st, w3, 11u64, 0u64, 0u64, 0u64, 0u64) == E_PENDING
+            assert media_sink_phase(st, w3) == .Some(.Finishing)
+            // ME_ERROR completes the Finishing writer with the error HRESULT.
+            port_guest_mem.wr_u32(ev + 8u64, ME_ERROR)?
+            port_guest_mem.wr_u32(ev + 16u64, E_FAIL.cast_unsigned())?
+            assert t_call_com(mut st, err_cb, 4u64, fake_res, 0u64, 0u64, 0u64) == E_FAIL
+            assert media_sink_phase(st, w3) == .Some(.Finished)
+            assert media_sink_status(st, w3) == .Some(E_FAIL)
+            com_release(mut st, err_cb)
+            com_release(mut st, w3)
+
+            // 4. MF_READWRITE_DISABLE_CONVERTERS blocks uncompressed PCM resampler negotiation.
+            let attrs_nc = mem + 0x3400u64
+            port_guest_mem.wr_u64(attrs_nc, v_mt)?
+            t_attr_add(attrs_nc, MF_READWRITE_DISABLE_CONVERTERS, 1u64, 1u64)
+            port_guest_mem.wr_u64(cfg + 0xC8u64, mt_pcm)?
+            port_guest_mem.wr_u64(cfg + 0xE8u64, hr_ret(S_FALSE))?
+            assert mf_create_sink_writer_from_media_sink(mut st, ms, attrs_nc, out_va) == S_OK
+            let w4 = port_guest_mem.rd_u64(out_va)?
+            assert t_call_com(mut st, w4, 4u64, 0u64, mt_pcm, 0u64, 0u64) == MF_E_TOPO_CODEC_NOT_FOUND
+            com_release(mut st, w4)
+            assert st.live_face_count() == 0u64
+
+            st.destroy_with_host()
+        }
+        assert st.is_destroyed()
+        port_guest_mem.vm_free(mem, 65_536u64)?
+    }
+}

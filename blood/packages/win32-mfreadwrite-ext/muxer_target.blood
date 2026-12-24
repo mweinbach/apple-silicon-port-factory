@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/muxer.rs and muxer/sink.rs.
+// Package also integrates Wine 12.0-rc2 dlls/mfreadwrite/writer.c semantics,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Container muxer track metadata, `ContainerMuxer` structs, and `OutputTarget`
+/// abstraction (host file via `MfreadwriteExtHost`, seekable guest
+/// `IMFByteStream`, buffered non-seekable guest `IMFByteStream`, or in-memory
+/// buffer for standalone callers/tests).
+namespace win32_mfreadwrite_ext
+
+/// Output stream codec metadata needed by `ContainerMuxer`.
+pub enum TrackFormat {
+    VideoH264 {
+        pub width: u32
+        pub height: u32
+        pub fps_num: u32
+        pub fps_den: u32
+        pub avg_bitrate: u32
+        pub avcc: Option<Vec<u8>>
+        pub sps_list: Vec<Vec<u8>>
+        pub pps_list: Vec<Vec<u8>>
+    }
+    VideoHevc {
+        pub width: u32
+        pub height: u32
+        pub fps_num: u32
+        pub fps_den: u32
+        pub avg_bitrate: u32
+        pub hvcc: Option<Vec<u8>>
+        pub vps_list: Vec<Vec<u8>>
+        pub sps_list: Vec<Vec<u8>>
+        pub pps_list: Vec<Vec<u8>>
+    }
+    VideoRaw {
+        pub fourcc: [u8; 4]
+        pub width: u32
+        pub height: u32
+        pub bit_count: u16
+        pub fps_num: u32
+        pub fps_den: u32
+    }
+    AudioAac {
+        pub sample_rate: u32
+        pub channels: u16
+        pub avg_bitrate: u32
+        pub audio_specific_config: Vec<u8>
+    }
+    AudioPcm {
+        pub sample_rate: u32
+        pub channels: u16
+        pub bits_per_sample: u16
+        pub is_float: bool
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SampleRecord {
+    offset: u64
+    size: u32
+    pts_100ns: i64
+    dur_100ns: i64
+    is_keyframe: bool
+}
+
+priv struct TrackMuxState {
+    format: TrackFormat
+    samples: Vec<SampleRecord>
+    total_bytes: u64
+    avi_chunk_count: u64
+    encoder_delay_samples: u32
+    valid_media_ticks: Option<u64>
+}
+
+@derive(Copy, Eq)
+priv struct AviIdxEntry {
+    chunk_id: [u8; 4]
+    flags: u32
+    offset_from_movi: u32
+    size: u32
+}
+
+@derive(Copy, Eq)
+priv struct DirectState {
+    mode: Mp4Mode
+    initialized: bool
+    sequence: u32
+    has_last_dts_0: bool
+    last_dts_0: u64
+    has_last_dts_1: bool
+    last_dts_1: u64
+    has_decode_ts: bool
+    decode_ts: u64
+}
+
+priv fn direct_state_new(mode: Mp4Mode) -> DirectState {
+    DirectState {
+        mode
+        initialized: false
+        sequence: 0u32
+        has_last_dts_0: false
+        last_dts_0: 0u64
+        has_last_dts_1: false
+        last_dts_1: 0u64
+        has_decode_ts: false
+        decode_ts: 0u64
+    }
+}
+
+/// Low-level output sink backing `ContainerMuxer`.
+pub enum OutputTarget {
+    /// Host file opened via `MfreadwriteExtHost.file_open_output`.
+    HostFile { handle: u64 }
+    /// Seekable, AddRef'd guest `IMFByteStream*`.
+    SeekableByteStream { ptr: u64, base_pos: u64, pos: u64 }
+    /// Non-seekable, AddRef'd guest `IMFByteStream*` buffered until finalize.
+    BufferedByteStream { ptr: u64, buf: Vec<u8>, pos: u64 }
+    /// Pure in-memory buffer (for direct `ContainerMuxer` / `Mp4Sink` testing).
+    Memory { buf: Vec<u8>, pos: u64 }
+}
+
+/// Standards-compliant ISO BMFF MP4 / RIFF WAVE / RIFF AVI container muxer.
+pub struct ContainerMuxer {
+    pub kind: ContainerKind
+    pub target: OutputTarget
+    priv tracks: Vec<TrackMuxState>
+    pub started: bool
+    pub finalized: bool
+    priv has_direct: bool
+    priv direct: DirectState
+    priv mp4_mdat_start: u64
+    priv wave_data_start: u64
+    priv wave_data_bytes: u64
+    priv avi_movi_list_start: u64
+    priv avi_idx_entries: Vec<AviIdxEntry>
+}
+
+/// Standalone fixed-stream MP4/3GP/fragmented-MP4 sink (`Mp4Sink` in `muxer/sink.rs`).
+priv struct Mp4SinkState {
+    muxer: ContainerMuxer
+    failure: i32
+}
+
+priv fn target_is_seekable_bytestream(target: OutputTarget) -> bool {
+    match target {
+        .SeekableByteStream { .. } => true
+        _ => false
+    }
+}
+
+/// Wrap an already-AddRef'd `IMFByteStream*`, releasing it automatically if
+/// capability validation rejects a non-writable stream.
+priv fn target_from_byte_stream(
+    mut state: MfreadwriteExtState,
+    ptr: u64,
+) -> Result<OutputTarget, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    // IMFByteStream::GetCapabilities is slot 3.
+    let (hr, caps) = match com_get_u32_0(mut state, ptr, 3u64) {
+        .Ok(c) => (S_OK, c)
+        .Err(e) => (e, 0u32)
+    }
+    if hr >= 0i32 && caps != 0u32 && (caps & MFBYTESTREAM_IS_WRITABLE) == 0u32 {
+        com_release(mut state, ptr)
+        return .Err(E_ACCESSDENIED)
+    }
+    if hr >= 0i32 && (caps & MFBYTESTREAM_IS_SEEKABLE) != 0u32 {
+        // IMFByteStream::GetCurrentPosition is slot 6.
+        let base_pos = match com_get_u64_0(mut state, ptr, 6u64) {
+            .Ok(p) => p
+            .Err(_) => 0u64
+        }
+        return .Ok(.SeekableByteStream { ptr, base_pos, pos: 0u64 })
+    }
+    .Ok(.BufferedByteStream { ptr, buf: [], pos: 0u64 })
+}
+
+priv const STREAM_WRITE_CHUNK: u64 = 65_536u64
+
+priv fn com_bytestream_write_all(
+    mut state: MfreadwriteExtState,
+    ptr: u64,
+    data: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if data.is_empty() { return .Ok(0u64) }
+    let scratch_len = min_u64(data.len(), STREAM_WRITE_CHUNK)
+    let buf_va = heap_alloc_zero(mut state, scratch_len)
+    if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 {
+        heap_free_raw(mut state, buf_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let off: u64 = 0u64
+    let res: Result<u64, i32> = .Ok(0u64)
+    while off < data.len() {
+        let take = min_u64(data.len() - off, scratch_len)
+        if !guest_write_slice(buf_va, data[off..(off + take)]) {
+            res = .Err(E_FAIL)
+            break
+        }
+        guest_wr_u32(out_va, 0u32)
+        // IMFByteStream::Write is slot 12.
+        let hr = com_call3(mut state, ptr, 12u64, buf_va, take, out_va)
+        if hr < 0i32 {
+            res = .Err(hr)
+            break
+        }
+        let written = (guest_rd_u32(out_va) ?? 0u32).to_u64()
+        if written == 0u64 || written > take {
+            res = .Err(E_FAIL)
+            break
+        }
+        off += written
+    }
+    heap_free_raw(mut state, out_va)
+    heap_free_raw(mut state, buf_va)
+    if res is .Err(e) { return .Err(e) }
+    .Ok(off)
+}
+
+priv fn target_position(
+    target: OutputTarget,
+) -> Result<u64, i32> needs { MfreadwriteExtHost } {
+    match target {
+        .HostFile { handle } => {
+            let r = MfreadwriteExtHost.file_position(handle)
+            if r.hr < 0i32 { .Err(E_FAIL) } else { .Ok(r.pos) }
+        }
+        .SeekableByteStream { pos, .. } => .Ok(pos)
+        .BufferedByteStream { pos, .. } => .Ok(pos)
+        .Memory { pos, .. } => .Ok(pos)
+    }
+}
+
+priv fn mem_write_at(mut buf: Vec<u8>, pos: u64, data: [u8]) -> Result<u64, i32> {
+    let .Some(end) = checked_add64(pos, data.len()) else { return .Err(E_FAIL) }
+    if end > buf.len() {
+        buf.reserve(end - buf.len())
+        while buf.len() < end {
+            buf.push(0u8)
+        }
+    }
+    for i in 0u64..data.len() {
+        buf[pos + i] = data[i]
+    }
+    .Ok(end)
+}
+
+priv fn target_write_all(
+    mut state: MfreadwriteExtState,
+    mut target: OutputTarget,
+    data: [u8],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if data.is_empty() { return .Ok(()) }
+    let cur = std.mem.replace(mut target, .Memory { buf: [], pos: 0u64 })
+    match cur {
+        .HostFile { handle } => {
+            let off: u64 = 0u64
+            let res: Result<(), i32> = .Ok(())
+            while off < data.len() {
+                let r = MfreadwriteExtHost.file_write(handle, data[off..data.len()])
+                if r.hr < 0i32 || r.written == 0u64 || r.written > data.len() - off {
+                    res = .Err(E_FAIL)
+                    break
+                }
+                off += r.written
+            }
+            target = .HostFile { handle }
+            res
+        }
+        .SeekableByteStream { ptr, base_pos, pos } => {
+            match com_bytestream_write_all(mut state, ptr, data) {
+                .Ok(n) => {
+                    target = .SeekableByteStream { ptr, base_pos, pos: sat_add_u64(pos, n) }
+                    .Ok(())
+                }
+                .Err(hr) => {
+                    target = .SeekableByteStream { ptr, base_pos, pos }
+                    .Err(hr)
+                }
+            }
+        }
+        .BufferedByteStream { ptr, buf, pos } => {
+            match mem_write_at(mut buf, pos, data) {
+                .Ok(end) => {
+                    target = .BufferedByteStream { ptr, buf: move buf, pos: end }
+                    .Ok(())
+                }
+                .Err(hr) => {
+                    target = .BufferedByteStream { ptr, buf: move buf, pos }
+                    .Err(hr)
+                }
+            }
+        }
+        .Memory { buf, pos } => {
+            match mem_write_at(mut buf, pos, data) {
+                .Ok(end) => {
+                    target = .Memory { buf: move buf, pos: end }
+                    .Ok(())
+                }
+                .Err(hr) => {
+                    target = .Memory { buf: move buf, pos }
+                    .Err(hr)
+                }
+            }
+        }
+    }
+}
+
+priv fn target_seek_start(
+    mut state: MfreadwriteExtState,
+    mut target: OutputTarget,
+    offset: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let cur = std.mem.replace(mut target, .Memory { buf: [], pos: 0u64 })
+    match cur {
+        .HostFile { handle } => {
+            let res = if MfreadwriteExtHost.file_seek_start(handle, offset) < 0i32 { .Err(E_FAIL) } else { .Ok(()) }
+            target = .HostFile { handle }
+            res
+        }
+        .SeekableByteStream { ptr, base_pos, pos } => {
+            let .Some(target_abs) = checked_add64(base_pos, offset) else {
+                target = .SeekableByteStream { ptr, base_pos, pos }
+                return .Err(E_FAIL)
+            }
+            let out_va = heap_alloc_zero(mut state, 8u64)
+            if out_va == 0u64 {
+                target = .SeekableByteStream { ptr, base_pos, pos }
+                return .Err(E_OUTOFMEMORY)
+            }
+            // IMFByteStream::Seek(SeekOrigin, llSeekOffset, dwSeekFlags, pqwCurrentPosition) is slot 15.
+            let hr = com_call4(mut state, ptr, 15u64, MSO_BEGIN.to_u64(), target_abs, 0u64, out_va)
+            let new_pos = guest_rd_u64(out_va) ?? 0u64
+            heap_free_raw(mut state, out_va)
+            if hr == E_NOTIMPL {
+                // IMFByteStream::SetCurrentPosition fallback (slot 7).
+                let set_hr = com_call1(mut state, ptr, 7u64, target_abs)
+                if set_hr < 0i32 {
+                    target = .SeekableByteStream { ptr, base_pos, pos }
+                    return .Err(set_hr)
+                }
+                new_pos = target_abs
+            } else if hr < 0i32 {
+                target = .SeekableByteStream { ptr, base_pos, pos }
+                return .Err(hr)
+            }
+            if new_pos != target_abs {
+                target = .SeekableByteStream { ptr, base_pos, pos }
+                return .Err(E_FAIL)
+            }
+            target = .SeekableByteStream { ptr, base_pos, pos: offset }
+            .Ok(())
+        }
+        .BufferedByteStream { ptr, buf, .. } => {
+            target = .BufferedByteStream { ptr, buf: move buf, pos: offset }
+            .Ok(())
+        }
+        .Memory { buf, .. } => {
+            target = .Memory { buf: move buf, pos: offset }
+            .Ok(())
+        }
+    }
+}
+
+priv fn target_flush_final(
+    mut state: MfreadwriteExtState,
+    target: OutputTarget,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match target {
+        .HostFile { handle } => {
+            if MfreadwriteExtHost.file_flush(handle) < 0i32 { .Err(E_FAIL) } else { .Ok(()) }
+        }
+        .SeekableByteStream { ptr, .. } => {
+            // IMFByteStream::Flush is slot 16.
+            check_hr(com_call0(mut state, ptr, 16u64))
+        }
+        .BufferedByteStream { ptr, buf, .. } => {
+            if com_bytestream_write_all(mut state, ptr, buf.view_of()) is .Err(hr) {
+                return .Err(hr)
+            }
+            check_hr(com_call0(mut state, ptr, 16u64))
+        }
+        .Memory { .. } => .Ok(())
+    }
+}
+
+priv fn muxer_close_target(
+    mut state: MfreadwriteExtState,
+    move target: OutputTarget,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    match target {
+        .HostFile { handle } => {
+            if handle != 0u64 { MfreadwriteExtHost.file_close(handle) }
+        }
+        .SeekableByteStream { ptr, .. } => {
+            com_release(mut state, ptr)
+        }
+        .BufferedByteStream { ptr, .. } => {
+            com_release(mut state, ptr)
+        }
+        .Memory { .. } => {}
+    }
+}

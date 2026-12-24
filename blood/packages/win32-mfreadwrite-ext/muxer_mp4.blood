@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/muxer.rs (ISO BMFF section)
+// and crates/win32-rt/src/misc/mfreadwrite/muxer/sink.rs.
+// Package also integrates Wine 12.0-rc2 dlls/mfreadwrite/writer.c semantics,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// ISO BMFF / MP4 container serialization (classic `ftyp`/`mdat`64/`moov`,
+/// QuickTime v2 LPCM/high-rate audio sample descriptions, `ctts` v1, `edts`/`elst`,
+/// `co64`), fragmented MP4 (`iso6` + `mvex`/`trex` + `moof`/`mfhd`/`traf`/`tfhd`/
+/// `tfdt`/`trun` v1), 3GP (`3gp6`), and the standalone `Mp4Sink` API.
+namespace win32_mfreadwrite_ext
+
+priv const FC_FTYP: [u8; 4] = [0x66u8, 0x74u8, 0x79u8, 0x70u8] // "ftyp"
+priv const FC_ISOM: [u8; 4] = [0x69u8, 0x73u8, 0x6Fu8, 0x6Du8] // "isom"
+priv const FC_ISO2: [u8; 4] = [0x69u8, 0x73u8, 0x6Fu8, 0x32u8] // "iso2"
+priv const FC_ISO6: [u8; 4] = [0x69u8, 0x73u8, 0x6Fu8, 0x36u8] // "iso6"
+priv const FC_3GP6: [u8; 4] = [0x33u8, 0x67u8, 0x70u8, 0x36u8] // "3gp6"
+priv const FC_MP41: [u8; 4] = [0x6Du8, 0x70u8, 0x34u8, 0x31u8] // "mp41"
+priv const FC_MDAT: [u8; 4] = [0x6Du8, 0x64u8, 0x61u8, 0x74u8] // "mdat"
+priv const FC_MOOV: [u8; 4] = [0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8] // "moov"
+priv const FC_MVHD: [u8; 4] = [0x6Du8, 0x76u8, 0x68u8, 0x64u8] // "mvhd"
+priv const FC_MVEX: [u8; 4] = [0x6Du8, 0x76u8, 0x65u8, 0x78u8] // "mvex"
+priv const FC_TREX: [u8; 4] = [0x74u8, 0x72u8, 0x65u8, 0x78u8] // "trex"
+priv const FC_MOOF: [u8; 4] = [0x6Du8, 0x6Fu8, 0x6Fu8, 0x66u8] // "moof"
+priv const FC_MFHD: [u8; 4] = [0x6Du8, 0x66u8, 0x68u8, 0x64u8] // "mfhd"
+priv const FC_TRAF: [u8; 4] = [0x74u8, 0x72u8, 0x61u8, 0x66u8] // "traf"
+priv const FC_TFHD: [u8; 4] = [0x74u8, 0x66u8, 0x68u8, 0x64u8] // "tfhd"
+priv const FC_TFDT: [u8; 4] = [0x74u8, 0x66u8, 0x64u8, 0x74u8] // "tfdt"
+priv const FC_TRUN: [u8; 4] = [0x74u8, 0x72u8, 0x75u8, 0x6Eu8] // "trun"
+priv const FC_TRAK: [u8; 4] = [0x74u8, 0x72u8, 0x61u8, 0x6Bu8] // "trak"
+priv const FC_TKHD: [u8; 4] = [0x74u8, 0x6Bu8, 0x68u8, 0x64u8] // "tkhd"
+priv const FC_EDTS: [u8; 4] = [0x65u8, 0x64u8, 0x74u8, 0x73u8] // "edts"
+priv const FC_ELST: [u8; 4] = [0x65u8, 0x6Cu8, 0x73u8, 0x74u8] // "elst"
+priv const FC_MDIA: [u8; 4] = [0x6Du8, 0x64u8, 0x69u8, 0x61u8] // "mdia"
+priv const FC_MDHD: [u8; 4] = [0x6Du8, 0x64u8, 0x68u8, 0x64u8] // "mdhd"
+priv const FC_HDLR: [u8; 4] = [0x68u8, 0x64u8, 0x6Cu8, 0x72u8] // "hdlr"
+priv const FC_VIDE: [u8; 4] = [0x76u8, 0x69u8, 0x64u8, 0x65u8] // "vide"
+priv const FC_SOUN: [u8; 4] = [0x73u8, 0x6Fu8, 0x75u8, 0x6Eu8] // "soun"
+priv const FC_MINF: [u8; 4] = [0x6Du8, 0x69u8, 0x6Eu8, 0x66u8] // "minf"
+priv const FC_VMHD: [u8; 4] = [0x76u8, 0x6Du8, 0x68u8, 0x64u8] // "vmhd"
+priv const FC_SMHD: [u8; 4] = [0x73u8, 0x6Du8, 0x68u8, 0x64u8] // "smhd"
+priv const FC_DINF: [u8; 4] = [0x64u8, 0x69u8, 0x6Eu8, 0x66u8] // "dinf"
+priv const FC_DREF: [u8; 4] = [0x64u8, 0x72u8, 0x65u8, 0x66u8] // "dref"
+priv const FC_URL_: [u8; 4] = [0x75u8, 0x72u8, 0x6Cu8, 0x20u8] // "url "
+priv const FC_STBL: [u8; 4] = [0x73u8, 0x74u8, 0x62u8, 0x6Cu8] // "stbl"
+priv const FC_STSD: [u8; 4] = [0x73u8, 0x74u8, 0x73u8, 0x64u8] // "stsd"
+priv const FC_STTS: [u8; 4] = [0x73u8, 0x74u8, 0x74u8, 0x73u8] // "stts"
+priv const FC_CTTS: [u8; 4] = [0x63u8, 0x74u8, 0x74u8, 0x73u8] // "ctts"
+priv const FC_STSS: [u8; 4] = [0x73u8, 0x74u8, 0x73u8, 0x73u8] // "stss"
+priv const FC_STSC: [u8; 4] = [0x73u8, 0x74u8, 0x73u8, 0x63u8] // "stsc"
+priv const FC_STSZ: [u8; 4] = [0x73u8, 0x74u8, 0x73u8, 0x7Au8] // "stsz"
+priv const FC_STCO: [u8; 4] = [0x73u8, 0x74u8, 0x63u8, 0x6Fu8] // "stco"
+priv const FC_CO64: [u8; 4] = [0x63u8, 0x6Fu8, 0x36u8, 0x34u8] // "co64"
+priv const FC_AVC1: [u8; 4] = [0x61u8, 0x76u8, 0x63u8, 0x31u8] // "avc1"
+priv const FC_AVCC: [u8; 4] = [0x61u8, 0x76u8, 0x63u8, 0x43u8] // "avcC"
+priv const FC_HVC1: [u8; 4] = [0x68u8, 0x76u8, 0x63u8, 0x31u8] // "hvc1"
+priv const FC_HVCC: [u8; 4] = [0x68u8, 0x76u8, 0x63u8, 0x43u8] // "hvcC"
+priv const FC_MP4A: [u8; 4] = [0x6Du8, 0x70u8, 0x34u8, 0x61u8] // "mp4a"
+priv const FC_ESDS: [u8; 4] = [0x65u8, 0x73u8, 0x64u8, 0x73u8] // "esds"
+priv const FC_LPCM: [u8; 4] = [0x6Cu8, 0x70u8, 0x63u8, 0x6Du8] // "lpcm"
+priv const FC_RAW_: [u8; 4] = [0x72u8, 0x61u8, 0x77u8, 0x20u8] // "raw "
+priv const FC_SOWT: [u8; 4] = [0x73u8, 0x6Fu8, 0x77u8, 0x74u8] // "sowt"
+
+priv const MOVIE_TIMESCALE: u32 = 1000u32
+priv const VIDEO_TIMESCALE: u32 = 90_000u32
+
+priv fn write_mp4_box(mut out: Vec<u8>, fourcc: [u8; 4], payload: [u8]) {
+    let total = (8u64 + payload.len()).to_u32()
+    push_u32_be(mut out, total)
+    push_fourcc(mut out, fourcc)
+    push_slice(mut out, payload)
+}
+
+priv fn push_be_words(mut out: Vec<u8>, vals: [u32]) {
+    for i in 0u64..vals.len() {
+        push_u32_be(mut out, vals[i])
+    }
+}
+
+priv fn push_unity_matrix(mut out: Vec<u8>) {
+    push_u32_be(mut out, 0x0001_0000u32)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 0x0001_0000u32)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 0u32)
+    push_u32_be(mut out, 0x4000_0000u32)
+}
+
+priv fn mp4_brand(muxer: ContainerMuxer) -> [u8; 4] {
+    if !muxer.has_direct { return FC_ISOM }
+    match muxer.direct.mode {
+        .Fragmented => FC_ISO6
+        .ThreeGp => FC_3GP6
+        .File => FC_ISOM
+    }
+}
+
+priv fn mp4_is_fragmented(muxer: ContainerMuxer) -> bool {
+    muxer.has_direct && muxer.direct.mode == .Fragmented
+}
+
+priv fn mp4_ready_for_metadata(muxer: ContainerMuxer) -> bool {
+    for i in 0u64..muxer.tracks.len() {
+        let ok = match muxer.tracks[i].format {
+            .VideoH264 { avcc, sps_list, pps_list, .. } => {
+                avcc.is_some() || build_avcc_from_sps_pps(sps_list.view_of(), pps_list.view_of()).is_some()
+            }
+            .VideoHevc { hvcc, vps_list, sps_list, pps_list, .. } => {
+                hvcc.is_some() || build_hvcc_from_param_sets(vps_list.view_of(), sps_list.view_of(), pps_list.view_of()).is_some()
+            }
+            _ => true
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn mp4_description(fmt: TrackFormat) -> (bool, u32, u32, u32, u32) {
+    match fmt {
+        .VideoH264 { width, height, fps_num, fps_den, .. }
+        | .VideoHevc { width, height, fps_num, fps_den, .. }
+        | .VideoRaw { width, height, fps_num, fps_den, .. } => {
+            let def = if fps_num > 0u32 && fps_den > 0u32 {
+                max_u64((VIDEO_TIMESCALE.to_u64() * fps_den.to_u64()) / fps_num.to_u64(), 1u64).to_u32()
+            } else {
+                3_000u32
+            }
+            (true, VIDEO_TIMESCALE, def, width, height)
+        }
+        .AudioAac { sample_rate, .. } => (false, max_u32(sample_rate, 1u32), 1024u32, 0u32, 0u32)
+        .AudioPcm { sample_rate, .. } => (false, max_u32(sample_rate, 1u32), 1024u32, 0u32, 0u32)
+    }
+}
+
+priv fn mp4_begin(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let has_hevc = false
+    for i in 0u64..muxer.tracks.len() {
+        if muxer.tracks[i].format is .VideoHevc { .. } {
+            has_hevc = true
+        }
+    }
+    let body: Vec<u8> = Vec.with_capacity(24u64)
+    push_fourcc(mut body, mp4_brand(muxer))
+    push_u32_be(mut body, 0x0000_0200u32)
+    push_fourcc(mut body, FC_ISOM)
+    push_fourcc(mut body, FC_ISO2)
+    push_fourcc(mut body, if has_hevc { FC_HVC1 } else { FC_AVC1 })
+    push_fourcc(mut body, FC_MP41)
+    let ftyp: Vec<u8> = Vec.with_capacity(32u64)
+    write_mp4_box(mut ftyp, FC_FTYP, body.view_of())
+    if target_write_all(mut state, mut muxer.target, ftyp.view_of()) is .Err(hr) {
+        return .Err(hr)
+    }
+    if mp4_is_fragmented(muxer) {
+        // Delay `moov` until the first sample can supply in-band parameter sets.
+        return .Ok(())
+    }
+    muxer.mp4_mdat_start = ftyp.len()
+    let mdat_hdr: Vec<u8> = Vec.with_capacity(16u64)
+    push_u32_be(mut mdat_hdr, 1u32) // extended 64-bit largesize
+    push_fourcc(mut mdat_hdr, FC_MDAT)
+    push_u64_be(mut mdat_hdr, 16u64) // patched on finalize
+    target_write_all(mut state, mut muxer.target, mdat_hdr.view_of())
+}
+
+priv fn mp4_finalize(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if mp4_is_fragmented(muxer) {
+        return mp4_fragment_header(mut state, mut muxer)
+    }
+    let mdat_end = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let mdat_size = sat_sub_u64(mdat_end, muxer.mp4_mdat_start)
+    let moov = build_mp4_moov(muxer)
+    if target_write_all(mut state, mut muxer.target, moov.view_of()) is .Err(hr) {
+        return .Err(hr)
+    }
+    let end_pos = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if target_seek_start(mut state, mut muxer.target, muxer.mp4_mdat_start + 8u64) is .Err(hr) {
+        return .Err(hr)
+    }
+    let sz_bytes = u64_be_bytes(mdat_size)
+    if target_write_all(mut state, mut muxer.target, sz_bytes) is .Err(hr) {
+        return .Err(hr)
+    }
+    target_seek_start(mut state, mut muxer.target, end_pos)
+}
+
+priv fn mp4_fragment_header(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !muxer.has_direct { return .Err(E_FAIL) }
+    if muxer.direct.initialized { return .Ok(()) }
+    if !mp4_ready_for_metadata(muxer) { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let moov = build_mp4_moov(muxer)
+    let mvex: Vec<u8> = []
+    for i in 0u64..muxer.tracks.len() {
+        let trex: Vec<u8> = Vec.with_capacity(24u64)
+        push_be_words(mut trex, [0u32, (i + 1u64).to_u32(), 1u32, 0u32, 0u32, 0u32])
+        write_mp4_box(mut mvex, FC_TREX, trex.view_of())
+    }
+    write_mp4_box(mut moov, FC_MVEX, mvex.view_of())
+    if moov.len() > U32_MAX_U64 { return .Err(E_INVALIDARG) }
+    patch_u32_be(mut moov, 0u64, moov.len().to_u32())
+    if target_write_all(mut state, mut muxer.target, moov.view_of()) is .Err(hr) {
+        return .Err(hr)
+    }
+    muxer.direct.initialized = true
+    .Ok(())
+}
+
+priv fn mp4_ticks_checked(value: u64, scale: u32) -> Result<u64, i32> {
+    match mul_add_div_u64(value, scale.to_u64(), HNS_HALF_SEC_U64, HNS_PER_SEC_U64) {
+        .Some(t) => .Ok(t)
+        .None => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn mp4_fragment_write(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+    index: u64,
+    data: [u8],
+    pts_i64: i64,
+    dur_i64: i64,
+    key: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if index >= muxer.tracks.len() || index >= 2u64 { return .Err(E_INVALIDARG) }
+    if !muxer.has_direct { return .Err(E_FAIL) }
+    let (video, scale, default_ticks, _, _) = mp4_description(muxer.tracks[index].format)
+    let .Some(sequence) = checked_add32(muxer.direct.sequence, 1u32) else { return .Err(E_FAIL) }
+    if data.len() > U32_MAX_U64 { return .Err(E_INVALIDARG) }
+    let size = data.len().to_u32()
+    let .Some(box_size) = checked_add32(size, 8u32) else { return .Err(E_INVALIDARG) }
+    if pts_i64 < 0i64 { return .Err(E_INVALIDARG) }
+    let pts = pts_i64.cast_unsigned()
+    let dts = if muxer.direct.has_decode_ts { muxer.direct.decode_ts } else { pts }
+    let base = match mp4_ticks_checked(dts, scale) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let has_last = if index == 0u64 { muxer.direct.has_last_dts_0 } else { muxer.direct.has_last_dts_1 }
+    let last_val = if index == 0u64 { muxer.direct.last_dts_0 } else { muxer.direct.last_dts_1 }
+    if has_last && last_val > base { return .Err(E_INVALIDARG) }
+    let pts_ticks = match mp4_ticks_checked(pts, scale) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let comp_i32: i32 = if pts_ticks >= base {
+        let diff = pts_ticks - base
+        if diff > I32_MAX_I64.cast_unsigned() { return .Err(E_INVALIDARG) }
+        diff.to_i32()
+    } else {
+        let diff = base - pts_ticks
+        if diff > 0x8000_0000u64 { return .Err(E_INVALIDARG) }
+        wrap_sub32(0u32, diff.to_u32()).cast_signed()
+    }
+    let duration_u32: u32 = if dur_i64 > 0i64 {
+        let .Some(end) = checked_add64(dts, dur_i64.cast_unsigned()) else { return .Err(E_INVALIDARG) }
+        let end_ticks = match mp4_ticks_checked(end, scale) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let d = max_u64(sat_sub_u64(end_ticks, base), 1u64)
+        if d > U32_MAX_U64 { return .Err(E_INVALIDARG) }
+        d.to_u32()
+    } else if muxer.tracks[index].format is .AudioPcm { channels, bits_per_sample, .. } {
+        let align = max_u32(channels.to_u32() * (bits_per_sample.to_u32() / 8u32), 1u32)
+        if (size % align) != 0u32 { return .Err(E_INVALIDARG) }
+        size / align
+    } else {
+        default_ticks
+    }
+    let sample_flags: u32 = if key || !video { 0x0200_0000u32 } else { 0x0101_0000u32 }
+
+    let body: Vec<u8> = []
+    let mfhd: Vec<u8> = []
+    push_be_words(mut mfhd, [0u32, sequence])
+    write_mp4_box(mut body, FC_MFHD, mfhd.view_of())
+
+    let traf: Vec<u8> = []
+    let tfhd: Vec<u8> = []
+    push_be_words(mut tfhd, [0x0002_0000u32, (index + 1u64).to_u32()])
+    write_mp4_box(mut traf, FC_TFHD, tfhd.view_of())
+    let tfdt: Vec<u8> = []
+    push_be_words(mut tfdt, [0x0100_0000u32, (base >> 32u64).to_u32(), (base & LOW_U32_MASK).to_u32()])
+    write_mp4_box(mut traf, FC_TFDT, tfdt.view_of())
+    let patch_off = 8u64 + body.len() + 8u64 + traf.len() + 16u64
+    let trun: Vec<u8> = []
+    push_be_words(mut trun, [
+        0x0100_0F01u32
+        1u32
+        0u32
+        duration_u32
+        size
+        sample_flags
+        comp_i32.cast_unsigned()
+    ])
+    write_mp4_box(mut traf, FC_TRUN, trun.view_of())
+    write_mp4_box(mut body, FC_TRAF, traf.view_of())
+
+    let moof: Vec<u8> = []
+    write_mp4_box(mut moof, FC_MOOF, body.view_of())
+    let data_offset = (moof.len() + 8u64).to_u32()
+    patch_u32_be(mut moof, patch_off, data_offset)
+    push_u32_be(mut moof, box_size)
+    push_fourcc(mut moof, FC_MDAT)
+
+    if mp4_fragment_header(mut state, mut muxer) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, moof.view_of()) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, data) is .Err(hr) { return .Err(hr) }
+    muxer.direct.sequence = sequence
+    if index == 0u64 {
+        muxer.direct.has_last_dts_0 = true
+        muxer.direct.last_dts_0 = base
+    } else {
+        muxer.direct.has_last_dts_1 = true
+        muxer.direct.last_dts_1 = base
+    }
+    .Ok(data.len())
+}
+
+priv fn build_mp4_moov(muxer: ContainerMuxer) -> Vec<u8> {
+    let movie_origin: i64 = 0i64
+    for i in 0u64..muxer.tracks.len() {
+        let samples = muxer.tracks[i].samples.view_of()
+        for j in 0u64..samples.len() {
+            if samples[j].pts_100ns < movie_origin {
+                movie_origin = samples[j].pts_100ns
+            }
+        }
+    }
+    let movie_dur_ms: u32 = 0u32
+    let trak_boxes: Vec<Vec<u8>> = Vec.with_capacity(muxer.tracks.len())
+    for i in 0u64..muxer.tracks.len() {
+        let (trak, dur) = build_mp4_trak((i + 1u64).to_u32(), MOVIE_TIMESCALE, movie_origin, muxer.tracks[i])
+        movie_dur_ms = max_u32(movie_dur_ms, dur)
+        trak_boxes.push(move trak)
+    }
+
+    let mvhd_body: Vec<u8> = Vec.with_capacity(100u64)
+    push_be_words(mut mvhd_body, [0u32, 0u32, 0u32, MOVIE_TIMESCALE, movie_dur_ms, 0x0001_0000u32])
+    push_u16_be(mut mvhd_body, 0x0100u16)
+    push_zeros(mut mvhd_body, 10u64)
+    push_unity_matrix(mut mvhd_body)
+    push_zeros(mut mvhd_body, 24u64)
+    push_u32_be(mut mvhd_body, (muxer.tracks.len() + 1u64).to_u32())
+
+    let moov_body: Vec<u8> = []
+    write_mp4_box(mut moov_body, FC_MVHD, mvhd_body.view_of())
+    for i in 0u64..trak_boxes.len() {
+        push_slice(mut moov_body, trak_boxes[i].view_of())
+    }
+    let moov: Vec<u8> = []
+    write_mp4_box(mut moov, FC_MOOV, moov_body.view_of())
+    moov
+}
+
+priv fn sample_dur_to_ticks(s: SampleRecord, media_ts: u32, pcm_ba: u32, default_ticks: u32) -> u32 {
+    if s.dur_100ns > 0i64 {
+        let t = mul_div_round_sat_u64(s.dur_100ns.cast_unsigned(), media_ts.to_u64(), HNS_PER_SEC_U64)
+        return min_u64(max_u64(t, 1u64), U32_MAX_U64).to_u32()
+    }
+    if pcm_ba > 0u32 {
+        return max_u32(s.size / pcm_ba, 1u32)
+    }
+    default_ticks
+}
+
+priv fn build_mp4_trak(
+    track_id: u32,
+    movie_ts: u32,
+    movie_origin_100ns: i64,
+    tr: TrackMuxState,
+) -> (Vec<u8>, u32) {
+    let (is_video, media_ts, default_ticks, width, height) = mp4_description(tr.format)
+    let pcm_ba: u32 = match tr.format {
+        .AudioPcm { channels, bits_per_sample, .. } => max_u32(channels.to_u32() * (bits_per_sample.to_u32() / 8u32), 1u32)
+        _ => 0u32
+    }
+    let samples = tr.samples.view_of()
+    let n = samples.len()
+    let track_min_pts = movie_origin_100ns
+    if n > 0u64 {
+        track_min_pts = samples[0u64].pts_100ns
+        for i in 1u64..n {
+            if samples[i].pts_100ns < track_min_pts { track_min_pts = samples[i].pts_100ns }
+        }
+    }
+    let track_delay_100ns = diff_i64_u64(track_min_pts, movie_origin_100ns)
+    let track_delay_movie = mul_div_round_sat_u64(track_delay_100ns, movie_ts.to_u64(), HNS_PER_SEC_U64)
+
+    let pts_ticks: Vec<i64> = Vec.with_capacity(n)
+    let all_same_pts = true
+    let is_monotonic = true
+    for i in 0u64..n {
+        let rel = diff_i64_u64(samples[i].pts_100ns, track_min_pts)
+        let t = mul_div_round_sat_u64(rel, media_ts.to_u64(), HNS_PER_SEC_U64)
+        pts_ticks.push(t.cast_signed())
+        if i > 0u64 {
+            if samples[i].pts_100ns != samples[0u64].pts_100ns { all_same_pts = false }
+            if samples[i].pts_100ns < samples[i - 1u64].pts_100ns { is_monotonic = false }
+        }
+    }
+
+    let sample_durations: Vec<u32> = Vec.with_capacity(n)
+    let ctts_offsets: Vec<i32> = []
+    if n > 0u64 {
+        if all_same_pts {
+            for i in 0u64..n {
+                sample_durations.push(sample_dur_to_ticks(samples[i], media_ts, pcm_ba, default_ticks))
+            }
+        } else if is_monotonic {
+            let cur_dts: i64 = 0i64
+            for i in 0u64..n {
+                let delta: u32 = if i + 1u64 < n && samples[i + 1u64].pts_100ns > samples[i].pts_100ns {
+                    let target_next = pts_ticks[i + 1u64]
+                    if target_next > cur_dts {
+                        min_u64(max_u64(diff_i64_u64(target_next, cur_dts), 1u64), U32_MAX_U64).to_u32()
+                    } else {
+                        sample_dur_to_ticks(samples[i], media_ts, pcm_ba, default_ticks)
+                    }
+                } else {
+                    sample_dur_to_ticks(samples[i], media_ts, pcm_ba, default_ticks)
+                }
+                sample_durations.push(delta)
+                cur_dts = sat_add_i64(cur_dts, delta.to_i64())
+            }
+        } else {
+            let sorted_pts: Vec<i64> = Vec.with_capacity(n)
+            for i in 0u64..n { sorted_pts.push(pts_ticks[i]) }
+            sorted_pts.sort()
+            let cur_dts: i64 = 0i64
+            for i in 0u64..n {
+                ctts_offsets.push(clamp_i64_to_i32(sat_sub_i64(pts_ticks[i], cur_dts)))
+                let delta: u32 = if i + 1u64 < n && sorted_pts[i + 1u64] > cur_dts {
+                    min_u64(max_u64(diff_i64_u64(sorted_pts[i + 1u64], cur_dts), 1u64), U32_MAX_U64).to_u32()
+                } else {
+                    sample_dur_to_ticks(samples[i], media_ts, pcm_ba, default_ticks)
+                }
+                sample_durations.push(delta)
+                cur_dts = sat_add_i64(cur_dts, delta.to_i64())
+            }
+        }
+    }
+
+    let total_media_ticks: u64 = 0u64
+    for i in 0u64..sample_durations.len() {
+        total_media_ticks = sat_add_u64(total_media_ticks, sample_durations[i].to_u64())
+    }
+    let trim_start_ticks = min_u64(tr.encoder_delay_samples.to_u64(), total_media_ticks)
+    let avail_media_ticks = sat_sub_u64(total_media_ticks, trim_start_ticks)
+    let play_media_ticks = match tr.valid_media_ticks {
+        .Some(v) => min_u64(v, avail_media_ticks)
+        .None => avail_media_ticks
+    }
+    let play_dur_movie = mul_div_round_sat_u64(play_media_ticks, movie_ts.to_u64(), media_ts.to_u64())
+    if play_media_ticks > 0u64 && play_dur_movie == 0u64 { play_dur_movie = 1u64 }
+    let track_dur_movie = min_u64(sat_add_u64(track_delay_movie, play_dur_movie), U32_MAX_U64).to_u32()
+
+    let tkhd_body: Vec<u8> = Vec.with_capacity(84u64)
+    push_be_words(mut tkhd_body, [0x0000_0003u32, 0u32, 0u32, track_id, 0u32, track_dur_movie, 0u32, 0u32])
+    push_u16_be(mut tkhd_body, 0u16)
+    push_u16_be(mut tkhd_body, 0u16)
+    push_u16_be(mut tkhd_body, if is_video { 0u16 } else { 0x0100u16 })
+    push_u16_be(mut tkhd_body, 0u16)
+    push_unity_matrix(mut tkhd_body)
+    push_u32_be(mut tkhd_body, wrap_shl32(width, 16u32))
+    push_u32_be(mut tkhd_body, wrap_shl32(height, 16u32))
+
+    let mdhd_body: Vec<u8> = Vec.with_capacity(24u64)
+    push_be_words(mut mdhd_body, [0u32, 0u32, 0u32, media_ts, min_u64(total_media_ticks, U32_MAX_U64).to_u32()])
+    push_u16_be(mut mdhd_body, 0x55C4u16) // "und"
+    push_u16_be(mut mdhd_body, 0u16)
+
+    let hdlr_body: Vec<u8> = Vec.with_capacity(38u64)
+    push_be_words(mut hdlr_body, [0u32, 0u32])
+    push_fourcc(mut hdlr_body, if is_video { FC_VIDE } else { FC_SOUN })
+    push_zeros(mut hdlr_body, 12u64)
+    push_str_bytes(mut hdlr_body, if is_video { "VideoHandler" } else { "SoundHandler" })
+    hdlr_body.push(0u8)
+
+    let minf_body: Vec<u8> = []
+    if is_video {
+        let vmhd: Vec<u8> = Vec.with_capacity(12u64)
+        push_be_words(mut vmhd, [0x0000_0001u32, 0u32, 0u32])
+        write_mp4_box(mut minf_body, FC_VMHD, vmhd.view_of())
+    } else {
+        write_mp4_box(mut minf_body, FC_SMHD, [0u8; 8])
+    }
+
+    let url_box: Vec<u8> = []
+    write_mp4_box(mut url_box, FC_URL_, [0u8, 0u8, 0u8, 1u8])
+    let dref_body: Vec<u8> = Vec.with_capacity(8u64 + url_box.len())
+    push_be_words(mut dref_body, [0u32, 1u32])
+    push_slice(mut dref_body, url_box.view_of())
+    let dinf_body: Vec<u8> = []
+    write_mp4_box(mut dinf_body, FC_DREF, dref_body.view_of())
+    write_mp4_box(mut minf_body, FC_DINF, dinf_body.view_of())
+
+    let stbl_body = build_mp4_stbl(tr.format, is_video, samples, sample_durations.view_of(), ctts_offsets.view_of())
+    write_mp4_box(mut minf_body, FC_STBL, stbl_body.view_of())
+
+    let mdia_body: Vec<u8> = []
+    write_mp4_box(mut mdia_body, FC_MDHD, mdhd_body.view_of())
+    write_mp4_box(mut mdia_body, FC_HDLR, hdlr_body.view_of())
+    write_mp4_box(mut mdia_body, FC_MINF, minf_body.view_of())
+
+    let trak_body: Vec<u8> = []
+    write_mp4_box(mut trak_body, FC_TKHD, tkhd_body.view_of())
+    if n > 0u64 && (track_delay_movie > 0u64 || trim_start_ticks > 0u64 || tr.valid_media_ticks.is_some()) {
+        let entries: Vec<(u64, i64)> = []
+        if track_delay_movie > 0u64 { entries.push((track_delay_movie, -1i64)) }
+        if play_dur_movie > 0u64 { entries.push((play_dur_movie, trim_start_ticks.cast_signed())) }
+        if !entries.is_empty() {
+            let elst_body: Vec<u8> = Vec.with_capacity(8u64 + entries.len() * 20u64)
+            push_be_words(mut elst_body, [0x0100_0000u32, entries.len().to_u32()])
+            for i in 0u64..entries.len() {
+                let (seg_dur, media_time) = entries[i]
+                push_u64_be(mut elst_body, seg_dur)
+                push_u64_be(mut elst_body, media_time.cast_unsigned())
+                push_u16_be(mut elst_body, 1u16)
+                push_u16_be(mut elst_body, 0u16)
+            }
+            let edts_body: Vec<u8> = []
+            write_mp4_box(mut edts_body, FC_ELST, elst_body.view_of())
+            write_mp4_box(mut trak_body, FC_EDTS, edts_body.view_of())
+        }
+    }
+    write_mp4_box(mut trak_body, FC_MDIA, mdia_body.view_of())
+    let trak: Vec<u8> = []
+    write_mp4_box(mut trak, FC_TRAK, trak_body.view_of())
+    (move trak, track_dur_movie)
+}
+
+priv fn build_mp4_stbl(
+    fmt: TrackFormat,
+    is_video: bool,
+    samples: [SampleRecord],
+    sample_durations: [u32],
+    ctts_offsets: [i32],
+) -> Vec<u8> {
+    let stbl_body: Vec<u8> = []
+    let sample_entry = build_mp4_sample_entry(fmt)
+    let stsd_body: Vec<u8> = Vec.with_capacity(8u64 + sample_entry.len())
+    push_be_words(mut stsd_body, [0u32, 1u32])
+    push_slice(mut stsd_body, sample_entry.view_of())
+    write_mp4_box(mut stbl_body, FC_STSD, stsd_body.view_of())
+
+    // `stts` RLE
+    let stts_cnt: Vec<u32> = []
+    let stts_del: Vec<u32> = []
+    for i in 0u64..sample_durations.len() {
+        let d = sample_durations[i]
+        let rl = stts_del.len()
+        if rl > 0u64 && stts_del[rl - 1u64] == d {
+            stts_cnt[rl - 1u64] += 1u32
+        } else {
+            stts_cnt.push(1u32)
+            stts_del.push(d)
+        }
+    }
+    let stts_body: Vec<u8> = Vec.with_capacity(8u64 + stts_cnt.len() * 8u64)
+    push_be_words(mut stts_body, [0u32, stts_cnt.len().to_u32()])
+    for i in 0u64..stts_cnt.len() {
+        push_be_words(mut stts_body, [stts_cnt[i], stts_del[i]])
+    }
+    write_mp4_box(mut stbl_body, FC_STTS, stts_body.view_of())
+
+    // Optional `ctts` v1
+    let any_ctts = for i in 0u64..ctts_offsets.len() {
+        if ctts_offsets[i] != 0i32 { break true }
+    } else {
+        false
+    }
+    if any_ctts {
+        let cc: Vec<u32> = []
+        let co: Vec<i32> = []
+        for i in 0u64..ctts_offsets.len() {
+            let off = ctts_offsets[i]
+            let rl = co.len()
+            if rl > 0u64 && co[rl - 1u64] == off {
+                cc[rl - 1u64] += 1u32
+            } else {
+                cc.push(1u32)
+                co.push(off)
+            }
+        }
+        let ctts_body: Vec<u8> = Vec.with_capacity(8u64 + cc.len() * 8u64)
+        push_be_words(mut ctts_body, [0x0100_0000u32, cc.len().to_u32()])
+        for i in 0u64..cc.len() {
+            push_be_words(mut ctts_body, [cc[i], co[i].cast_unsigned()])
+        }
+        write_mp4_box(mut stbl_body, FC_CTTS, ctts_body.view_of())
+    }
+
+    // Optional `stss`
+    if is_video && !samples.is_empty() {
+        let syncs: Vec<u32> = []
+        for i in 0u64..samples.len() {
+            if samples[i].is_keyframe { syncs.push((i + 1u64).to_u32()) }
+        }
+        if !syncs.is_empty() && syncs.len() < samples.len() {
+            let stss_body: Vec<u8> = Vec.with_capacity(8u64 + syncs.len() * 4u64)
+            push_be_words(mut stss_body, [0u32, syncs.len().to_u32()])
+            for i in 0u64..syncs.len() { push_u32_be(mut stss_body, syncs[i]) }
+            write_mp4_box(mut stbl_body, FC_STSS, stss_body.view_of())
+        }
+    }
+
+    // `stsc` (1 sample per chunk)
+    let stsc_body: Vec<u8> = Vec.with_capacity(20u64)
+    if samples.is_empty() {
+        push_be_words(mut stsc_body, [0u32, 0u32])
+    } else {
+        push_be_words(mut stsc_body, [0u32, 1u32, 1u32, 1u32, 1u32])
+    }
+    write_mp4_box(mut stbl_body, FC_STSC, stsc_body.view_of())
+
+    // `stsz`
+    let stsz_body: Vec<u8> = Vec.with_capacity(12u64 + samples.len() * 4u64)
+    push_be_words(mut stsz_body, [0u32, 0u32, samples.len().to_u32()])
+    for i in 0u64..samples.len() { push_u32_be(mut stsz_body, samples[i].size) }
+    write_mp4_box(mut stbl_body, FC_STSZ, stsz_body.view_of())
+
+    // `stco` or `co64`
+    let needs_co64 = for i in 0u64..samples.len() {
+        if samples[i].offset > U32_MAX_U64 { break true }
+    } else {
+        false
+    }
+    if needs_co64 {
+        let co64_body: Vec<u8> = Vec.with_capacity(8u64 + samples.len() * 8u64)
+        push_be_words(mut co64_body, [0u32, samples.len().to_u32()])
+        for i in 0u64..samples.len() { push_u64_be(mut co64_body, samples[i].offset) }
+        write_mp4_box(mut stbl_body, FC_CO64, co64_body.view_of())
+    } else {
+        let stco_body: Vec<u8> = Vec.with_capacity(8u64 + samples.len() * 4u64)
+        push_be_words(mut stco_body, [0u32, samples.len().to_u32()])
+        for i in 0u64..samples.len() { push_u32_be(mut stco_body, samples[i].offset.to_u32()) }
+        write_mp4_box(mut stbl_body, FC_STCO, stco_body.view_of())
+    }
+    stbl_body
+}
+
+priv fn build_mp4_sample_entry(fmt: TrackFormat) -> Vec<u8> {
+    let box_out: Vec<u8> = []
+    match fmt {
+        .VideoH264 { width, height, avcc, sps_list, pps_list, .. } => {
+            let body = build_visual_sample_entry_header(width, height)
+            let cfg_opt: Option<Vec<u8>> = match avcc {
+                .Some(c) => {
+                    let copy = vec_clone_u8(c.view_of())
+                    if copy.len() >= 5u64 { copy[4u64] = (copy[4u64] & 0xFCu8) | 0x03u8 }
+                    .Some(move copy)
+                }
+                .None => build_avcc_from_sps_pps(sps_list.view_of(), pps_list.view_of())
+            }
+            if cfg_opt is .Some(cfg) { write_mp4_box(mut body, FC_AVCC, cfg.view_of()) }
+            write_mp4_box(mut box_out, FC_AVC1, body.view_of())
+        }
+        .VideoHevc { width, height, hvcc, vps_list, sps_list, pps_list, .. } => {
+            let body = build_visual_sample_entry_header(width, height)
+            let cfg_opt: Option<Vec<u8>> = match hvcc {
+                .Some(c) => {
+                    let copy = vec_clone_u8(c.view_of())
+                    if copy.len() >= 22u64 { copy[21u64] = (copy[21u64] & 0xFCu8) | 0x03u8 }
+                    .Some(move copy)
+                }
+                .None => build_hvcc_from_param_sets(vps_list.view_of(), sps_list.view_of(), pps_list.view_of())
+            }
+            if cfg_opt is .Some(cfg) { write_mp4_box(mut body, FC_HVCC, cfg.view_of()) }
+            write_mp4_box(mut box_out, FC_HVC1, body.view_of())
+        }
+        .VideoRaw { fourcc, width, height, .. } => {
+            let body = build_visual_sample_entry_header(width, height)
+            let fc = if fourcc_eq(fourcc, [0u8; 4]) { FC_RAW_ } else { fourcc }
+            write_mp4_box(mut box_out, fc, body.view_of())
+        }
+        .AudioAac { sample_rate, channels, avg_bitrate, audio_specific_config } => {
+            let body = if sample_rate > 0xFFFFu32 {
+                build_audio_sample_entry_v2(sample_rate, channels, 0u32, 0u32, 0u32, 1024u32)
+            } else {
+                build_audio_sample_entry_v0(channels, 16u16, sample_rate)
+            }
+            let asc = if audio_specific_config.is_empty() {
+                build_aac_lc_audio_specific_config(sample_rate, channels)
+            } else {
+                vec_clone_u8(audio_specific_config.view_of())
+            }
+            let esds = build_mp4_esds(asc.view_of(), max_u32(avg_bitrate, 128_000u32))
+            write_mp4_box(mut body, FC_ESDS, esds.view_of())
+            write_mp4_box(mut box_out, FC_MP4A, body.view_of())
+        }
+        .AudioPcm { sample_rate, channels, bits_per_sample, is_float } => {
+            if is_float || bits_per_sample > 16u16 || sample_rate > 0xFFFFu32 {
+                let block_align = channels.to_u32() * (bits_per_sample.to_u32() / 8u32)
+                let flags: u32 = if is_float {
+                    0x01u32 | 0x08u32
+                } else if bits_per_sample == 8u16 {
+                    0x08u32
+                } else {
+                    0x04u32 | 0x08u32
+                }
+                let body = build_audio_sample_entry_v2(sample_rate, channels, bits_per_sample.to_u32(), flags, block_align, 1u32)
+                write_mp4_box(mut box_out, FC_LPCM, body.view_of())
+            } else {
+                let body = build_audio_sample_entry_v0(channels, bits_per_sample, sample_rate)
+                let fc = if bits_per_sample == 8u16 { FC_RAW_ } else { FC_SOWT }
+                write_mp4_box(mut box_out, fc, body.view_of())
+            }
+        }
+    }
+    box_out
+}
+
+priv fn build_visual_sample_entry_header(width: u32, height: u32) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(96u64)
+    push_zeros(mut body, 6u64)
+    push_u16_be(mut body, 1u16)
+    push_zeros(mut body, 16u64)
+    push_u16_be(mut body, min_u32(width, 0xFFFFu32).to_u16())
+    push_u16_be(mut body, min_u32(height, 0xFFFFu32).to_u16())
+    push_be_words(mut body, [0x0048_0000u32, 0x0048_0000u32, 0u32])
+    push_u16_be(mut body, 1u16)
+    push_zeros(mut body, 32u64)
+    push_u16_be(mut body, 0x0018u16)
+    push_u16_be(mut body, 0xFFFFu16) // -1
+    body
+}
+
+priv fn build_audio_sample_entry_v0(channels: u16, sample_size: u16, sample_rate: u32) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(64u64)
+    push_zeros(mut body, 6u64)
+    push_u16_be(mut body, 1u16)
+    push_zeros(mut body, 8u64)
+    push_u16_be(mut body, channels)
+    push_u16_be(mut body, sample_size)
+    push_u16_be(mut body, 0u16)
+    push_u16_be(mut body, 0u16)
+    push_u32_be(mut body, sample_rate << 16u32)
+    body
+}
+
+priv fn build_audio_sample_entry_v2(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_channel: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(64u64)
+    push_zeros(mut body, 6u64)
+    push_u16_be(mut body, 1u16)
+    push_u16_be(mut body, 2u16) // version = 2
+    push_u16_be(mut body, 0u16)
+    push_u32_be(mut body, 0u32)
+    push_u16_be(mut body, 3u16)
+    push_u16_be(mut body, 16u16)
+    push_u16_be(mut body, 0xFFFEu16) // -2
+    push_u16_be(mut body, 0u16)
+    push_be_words(mut body, [0x0001_0000u32, 72u32])
+    push_u64_be(mut body, std.f64.to_bits(sample_rate.to_f64()))
+    push_be_words(mut body, [
+        channels.to_u32()
+        0x7F00_0000u32
+        bits_per_channel
+        format_flags
+        bytes_per_packet
+        frames_per_packet
+    ])
+    body
+}
+
+priv fn push_esds_vlq_len(mut out: Vec<u8>, len: u64) {
+    let bytes: [u8; 4] = [0u8; 4]
+    let n: u64 = 0u64
+    let v = len
+    while true {
+        bytes[n] = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        n += 1u64
+        if v == 0u64 || n == 4u64 { break }
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let b = if i == 0u64 { bytes[i] } else { bytes[i] | 0x80u8 }
+        out.push(b)
+    }
+}
+
+priv fn build_mp4_esds(asc: [u8], avg_bitrate: u32) -> Vec<u8> {
+    let dsi: Vec<u8> = Vec.with_capacity(2u64 + asc.len())
+    dsi.push(0x05u8) // DecSpecificInfoDescr
+    push_esds_vlq_len(mut dsi, asc.len())
+    push_slice(mut dsi, asc)
+
+    let dec_cfg_body: Vec<u8> = Vec.with_capacity(13u64 + dsi.len())
+    dec_cfg_body.push(0x40u8) // MPEG-4 Audio (AAC)
+    dec_cfg_body.push(0x15u8) // streamType=5 (audio) << 2 | 1
+    dec_cfg_body.push(0x00u8)
+    dec_cfg_body.push(0x18u8)
+    dec_cfg_body.push(0x00u8)
+    push_be_words(mut dec_cfg_body, [avg_bitrate, avg_bitrate])
+    push_slice(mut dec_cfg_body, dsi.view_of())
+
+    let dec_cfg: Vec<u8> = Vec.with_capacity(2u64 + dec_cfg_body.len())
+    dec_cfg.push(0x04u8) // DecoderConfigDescr
+    push_esds_vlq_len(mut dec_cfg, dec_cfg_body.len())
+    push_slice(mut dec_cfg, dec_cfg_body.view_of())
+
+    let es_body: Vec<u8> = Vec.with_capacity(3u64 + dec_cfg.len() + 3u64)
+    push_u16_be(mut es_body, 1u16)
+    es_body.push(0x00u8)
+    push_slice(mut es_body, dec_cfg.view_of())
+    push_slice(mut es_body, [0x06u8, 0x01u8, 0x02u8])
+
+    let out: Vec<u8> = Vec.with_capacity(6u64 + es_body.len())
+    push_u32_be(mut out, 0u32)
+    out.push(0x03u8) // ES_Descr
+    push_esds_vlq_len(mut out, es_body.len())
+    push_slice(mut out, es_body.view_of())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Mp4Sink API (mirrors `muxer::sink::Mp4Sink`)
+// ---------------------------------------------------------------------------
+
+/// Open a fixed-stream MP4/3GP/fragmented-MP4 sink on a seekable guest
+/// `IMFByteStream*` for `1..=2` `IMFMediaType*` descriptors. Returns a dense
+/// `u32` sink handle stored inside `state`.
+pub fn mp4_sink_open(
+    mut state: MfreadwriteExtState,
+    stream_va: u64,
+    mode: Mp4Mode,
+    type_vas: [u64],
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .Err(MF_E_INVALIDREQUEST) }
+    if type_vas.len() < 1u64 || type_vas.len() > 2u64 { return .Err(E_INVALIDARG) }
+    let formats: Vec<TrackFormat> = []
+    for i in 0u64..type_vas.len() {
+        let fmt = match mp4_sink_track(mut state, type_vas[i]) {
+            .Ok(f) => move f
+            .Err(_) => return .Err(MF_E_INVALIDMEDIATYPE)
+        }
+        if mode == .ThreeGp {
+            let ok = match fmt {
+                .AudioAac { .. } | .VideoH264 { .. } => true
+                _ => false
+            }
+            if !ok { return .Err(MF_E_INVALIDMEDIATYPE) }
+        }
+        formats.push(move fmt)
+    }
+    let _ = com_add_ref(mut state, stream_va)
+    let target = match target_from_byte_stream(mut state, stream_va) {
+        .Ok(t) => move t
+        .Err(hr) => return .Err(hr)
+    }
+    if !target_is_seekable_bytestream(target) {
+        muxer_close_target(mut state, move target)
+        return .Err(MF_E_BYTESTREAM_NOT_SEEKABLE)
+    }
+    let muxer = muxer_new(.Mp4, move target)
+    muxer.has_direct = true
+    muxer.direct = direct_state_new(mode)
+    for i in 0u64..formats.len() {
+        let _ = muxer_add_track(mut muxer, clone_track_format(formats[i]))
+    }
+    let id = alloc_id(mut state)
+    state.mp4_sinks.insert(id, Mp4SinkState { muxer: move muxer, failure: S_OK })
+    .Ok(id)
+}
+
+/// Return `true` iff `sink_id` has started writing or latched an unrecoverable error.
+pub fn mp4_sink_started(state: MfreadwriteExtState, sink_id: u32) -> bool {
+    if state.mp4_sinks.get_view(sink_id) is .Some(s) {
+        return s.muxer.started || s.failure < 0i32
+    }
+    false
+}
+
+priv fn mp4_sink_begin_inner(
+    mut state: MfreadwriteExtState,
+    mut sink: Mp4SinkState,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if sink.failure < 0i32 { return .Err(sink.failure) }
+    if !sink.muxer.started {
+        if muxer_begin(mut state, mut sink.muxer) is .Err(hr) {
+            sink.failure = hr
+            return .Err(hr)
+        }
+    }
+    .Ok(())
+}
+
+/// Submit one sample (reading PTS, duration, clean-point, and optional DTS
+/// from `sample_va`) to an open `Mp4Sink`.
+pub fn mp4_sink_sample(
+    mut state: MfreadwriteExtState,
+    sink_id: u32,
+    index: u64,
+    sample_va: u64,
+    bytes: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .Err(MF_E_INVALIDREQUEST) }
+    if bytes.is_empty() { return .Err(E_INVALIDARG) }
+    let pts_u = match com_get_u64_0(mut state, sample_va, 35u64) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let pts = pts_u.cast_signed()
+    let dur = (com_get_u64_0(mut state, sample_va, 37u64).ok() ?? 0u64).cast_signed()
+    if dur < 0i64 { return .Err(E_INVALIDARG) }
+    let key = (attr_get_u32(mut state, sample_va, MF_SAMPLE_EXTENSION_CLEAN_POINT) ?? 0u32) != 0u32
+    let is_frag = match state.mp4_sinks.get_view(sink_id) {
+        .Some(s) => s.muxer.has_direct && s.muxer.direct.mode == .Fragmented
+        .None => return .Err(E_INVALIDARG)
+    }
+    let dts_opt: Option<u64> = if is_frag {
+        attr_get_u64(mut state, sample_va, MF_SAMPLE_EXTENSION_DECODE_TIMESTAMP)
+    } else {
+        .None
+    }
+
+    let .Some(sink) = state.mp4_sinks.remove(sink_id) else { return .Err(E_INVALIDARG) }
+    if sink.muxer.has_direct && sink.muxer.direct.mode == .Fragmented {
+        match dts_opt {
+            .Some(d) => {
+                sink.muxer.direct.has_decode_ts = true
+                sink.muxer.direct.decode_ts = d
+            }
+            .None => {
+                sink.muxer.direct.has_decode_ts = false
+                sink.muxer.direct.decode_ts = 0u64
+            }
+        }
+    }
+    if mp4_sink_begin_inner(mut state, mut sink) is .Err(hr) {
+        state.mp4_sinks.insert(sink_id, move sink)
+        return .Err(hr)
+    }
+    let before = match target_position(sink.muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => {
+            state.mp4_sinks.insert(sink_id, move sink)
+            return .Err(hr)
+        }
+    }
+    let res = muxer_write_sample(mut state, mut sink.muxer, index, bytes, pts, dur, key, .Passthrough)
+    if res is .Err(hr) {
+        let after = target_position(sink.muxer.target).ok() ?? before
+        if after != before {
+            sink.failure = hr
+        }
+    }
+    state.mp4_sinks.insert(sink_id, move sink)
+    res
+}
+
+/// Finalize and close an open `Mp4Sink`.
+pub fn mp4_sink_finalize(
+    mut state: MfreadwriteExtState,
+    sink_id: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .Err(MF_E_INVALIDREQUEST) }
+    let .Some(sink) = state.mp4_sinks.remove(sink_id) else { return .Err(E_INVALIDARG) }
+    let res = if mp4_sink_begin_inner(mut state, mut sink) is .Err(hr) {
+        .Err(hr)
+    } else if !mp4_ready_for_metadata(sink.muxer) {
+        .Err(MF_E_INVALIDMEDIATYPE)
+    } else {
+        muxer_finalize(mut state, mut sink.muxer)
+    }
+    muxer_close_target(mut state, move sink.muxer.target)
+    res
+}
+
+/// Close an unfinalized `Mp4Sink` and release its `IMFByteStream*`.
+pub fn mp4_sink_close(
+    mut state: MfreadwriteExtState,
+    sink_id: u32,
+) needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.mp4_sinks.remove(sink_id) is .Some(sink) {
+        muxer_close_target(mut state, move sink.muxer.target)
+    }
+}

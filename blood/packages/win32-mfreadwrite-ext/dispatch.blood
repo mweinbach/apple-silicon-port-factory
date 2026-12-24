@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite.rs and Wine 12.0-rc2
+// dlls/mfreadwrite/mfreadwrite.spec.
+// Media-sink semantics adapted from Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Synthetic export registry and Win64 `HostCall` dispatch table for
+/// `win32_mfreadwrite_ext` (Wave W3 slot `0x39`, `DISPATCH_BASE =
+/// 0xFFFF_4000_3900_0000`, stride `16`, 16 MiB band).
+///
+/// Registers strictly the 1 remaining `db/win32_apis.tsv` `impl` export of
+/// `mfreadwrite.dll` not already registered by `win32_mf`:
+///   - `0`: `MFCreateSinkWriterFromMediaSink`
+///
+/// Skips the 4 exports already concretely registered by `win32_mf`
+/// (`MFCreateSourceReaderFromURL`, `MFCreateSourceReaderFromByteStream`,
+/// `MFCreateSourceReaderFromMediaSource`, `MFCreateSinkWriterFromURL`), as
+/// well as the 4 `-private` COM server functions in `mfreadwrite.spec`
+/// (`DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`,
+/// `DllUnregisterServer`, absent from `db/win32_apis.tsv` and `win32-rt`).
+/// Zero fixed ordinals (`new_ord = 0`), zero `DataPtr`s (`new_data = 0`),
+/// zero `.Forward`s (`new_fwd = 0`).
+namespace win32_mfreadwrite_ext
+
+/// Exact case-sensitive `mfreadwrite.dll` export names registered by this package.
+pub const EXPORT_NAMES: [str; 1] = [
+    "MFCreateSinkWriterFromMediaSink"
+]
+
+/// Return the exact `mfreadwrite.dll` export name for slot ID `0..EXPORT_COUNT`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    match id {
+        0u32 => .Some("MFCreateSinkWriterFromMediaSink")
+        _ => .None
+    }
+}
+
+/// Look up a slot ID (`0..EXPORT_COUNT`) by exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    if name == "MFCreateSinkWriterFromMediaSink" {
+        return .Some(0u32)
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense export ID `0..EXPORT_COUNT`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id.to_u64() * DISPATCH_STRIDE))
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from `va` at `(base, stride)`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from default-band `va`.
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Return `true` iff `va` maps to an active export or COM vtable token in the
+/// default slot `0x39` band.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some() || vtable_slot_from_va(va).is_some()
+}
+
+/// Register the `mfreadwrite.dll` export(s) into `reg` at `(base, stride)`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(MFREADWRITE_DLL, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+    }
+    EXPORT_COUNT
+}
+
+/// Register the `mfreadwrite.dll` export(s) into `reg` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    match (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+}
+
+priv fn dispatch_vtable_slot_args(
+    mut state: MfreadwriteExtState,
+    vslot: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, _a5: u64, _a6: u64, _a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .None }
+    let vs = vslot.to_u64()
+    if vs < VT_ASYNC_CALLBACK_BASE {
+        return .Some(ms_writer_dispatch(mut state, (vs - VT_MEDIA_SINK_WRITER_BASE).to_u32(), a0, a1, a2, a3, a4))
+    }
+    if vs < VT_URL_WRITER_BASE {
+        return .Some(async_callback_dispatch(mut state, (vs - VT_ASYNC_CALLBACK_BASE).to_u32(), a0, a1, a2))
+    }
+    if vs < VTABLE_SLOT_COUNT {
+        return .Some(url_writer_dispatch(mut state, (vs - VT_URL_WRITER_BASE).to_u32(), a0, a1, a2, a3, a4))
+    }
+    .None
+}
+
+/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `MfreadwriteExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: MfreadwriteExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .None }
+    match id {
+        0u32 => .Some(hr_ret(mf_create_sink_writer_from_media_sink(mut state, a.rcx, a.rdx, a.r8)))
+        _ => .None
+    }
+}
+
+/// Dispatch an export or synthetic COM vtable VA relative to `(base, stride)`
+/// using active `MfreadwriteExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: MfreadwriteExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot_args(
+            mut state, vslot,
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        )
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot_args(
+                mut state, vslot,
+                a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64),
+                a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            )
+        }
+    }
+    .None
+}
+
+/// Dispatch an export or synthetic COM vtable VA at `(base, stride)` using
+/// fail-closed `MfreadwriteExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: MfreadwriteExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfreadwriteExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch an export or synthetic COM vtable VA in `[DISPATCH_BASE, DISPATCH_END)`
+/// with active `MfreadwriteExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: MfreadwriteExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export or synthetic COM vtable VA in `[DISPATCH_BASE, DISPATCH_END)`
+/// using fail-closed `MfreadwriteExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: MfreadwriteExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MfreadwriteExtHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: MfreadwriteExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: MfreadwriteExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch an exact case-sensitive `mfreadwrite.dll` export name using active `MfreadwriteExtHost`.
+pub fn dispatch_by_name(
+    mut state: MfreadwriteExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}

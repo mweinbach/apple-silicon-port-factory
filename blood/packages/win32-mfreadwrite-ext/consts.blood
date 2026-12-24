@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite.rs and
+// crates/win32-rt/src/misc/mfreadwrite/{media_sink,writer,muxer,codecs}.rs.
+// Media-sink semantics adapted from Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Public ABI constants, slot `0x39` dispatch-band bounds, verified Windows
+/// Media Foundation HRESULTs and GUIDs, `MfSinkWriterStatistics`, `Win64Args`,
+/// codec/host result types, and the fail-closed `MfreadwriteExtHost` service.
+namespace win32_mfreadwrite_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module name registered into `DllRegistry`.
+pub const MFREADWRITE_DLL: str = "mfreadwrite.dll"
+
+/// Reserved Wave W3 slot `0x39` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3900_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x39` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_3A00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of `mfreadwrite.dll` function exports registered by `register_exports`
+/// (`MFCreateSinkWriterFromMediaSink`; the other 4 TSV exports live in `win32_mf`).
+pub const EXPORT_COUNT: u64 = 1u64
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary `mfreadwrite.dll` export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting slot index for synthetic COM interface vtable method tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x10u64
+/// Starting VA of synthetic COM interface vtable method tokens.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+/// Contiguous synthetic vtable slot ranges (`0..VTABLE_SLOT_COUNT`).
+/// `IMFSinkWriterEx` for `MFCreateSinkWriterFromMediaSink` (15 slots: `0..15`).
+pub const VT_MEDIA_SINK_WRITER_BASE: u64 = 0u64
+pub const IMFSINKWRITER_EX_SLOTS: u64 = 15u64
+/// `IMFAsyncCallback` stream/finalize listener (5 slots: `15..20`).
+pub const VT_ASYNC_CALLBACK_BASE: u64 = 15u64
+pub const IMFASYNCCALLBACK_SLOTS: u64 = 5u64
+/// `IMFSinkWriterEx` for `MFCreateSinkWriterFromURL` (15 slots: `20..35`).
+pub const VT_URL_WRITER_BASE: u64 = 20u64
+
+/// Total number of synthetic COM vtable method slots.
+pub const VTABLE_SLOT_COUNT: u64 = 35u64
+/// Exclusive upper bound token index across exports and vtable slots.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Exclusive upper bound of active synthetic dispatch tokens in slot `0x39`.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+priv const STATIC_PAGE_MIN_BYTES: u64 = VTABLE_SLOT_COUNT * 8u64
+
+// Dense `u32` internal COM object kind discriminants (zero top-byte tags).
+priv const KIND_MEDIA_SINK_WRITER: u32 = 1u32
+priv const KIND_ASYNC_CALLBACK: u32 = 2u32
+priv const KIND_URL_WRITER: u32 = 3u32
+
+priv const MAX_CALL_DEPTH: u32 = 64u32
+priv const MAX_WSTR_LEN: u64 = 32_768u64
+priv const MAX_ATTR_BLOB_LEN: u32 = 1024u32 * 1024u32
+priv const MAX_GUEST_COPY_LEN: u64 = 256u64 * 1024u64 * 1024u64
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+priv const WIN64_HOST_CALL_STACK_OFF: u64 = 0x20u64
+priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const I32_MIN_I64: i64 = -2_147_483_648i64
+priv const I32_MAX_I64: i64 = 2_147_483_647i64
+priv const I64_MAX_I64: i64 = 9_223_372_036_854_775_807i64
+priv const I64_MIN_I64: i64 = -9_223_372_036_854_775_807i64 - 1i64
+priv const HNS_PER_SEC_U64: u64 = 10_000_000u64
+priv const HNS_HALF_SEC_U64: u64 = 5_000_000u64
+priv const HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+
+/// Byte size of the Windows x64 `MF_SINK_WRITER_STATISTICS` ABI struct.
+pub const MF_SINK_WRITER_STATISTICS_SIZE: u32 = 112u32
+
+// ---------------------------------------------------------------------------
+// HRESULT & Win32 status constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_PENDING: i32 = win32_abi_core.E_PENDING
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const HRESULT_ERROR_PATH_NOT_FOUND: i32 = -0x7FF8_FFFDi32 // 0x80070003
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFBi32 // 0x80070005
+pub const MF_E_INVALIDREQUEST: i32 = -0x3FF2_C94Ei32 // 0xC00D36B2
+pub const MF_E_INVALIDSTREAMNUMBER: i32 = -0x3FF2_C94Di32 // 0xC00D36B3
+pub const MF_E_INVALIDMEDIATYPE: i32 = -0x3FF2_C94Ci32 // 0xC00D36B4
+pub const MF_E_NOTACCEPTING: i32 = -0x3FF2_C94Bi32 // 0xC00D36B5
+pub const MF_E_NOT_INITIALIZED: i32 = -0x3FF2_C94Ai32 // 0xC00D36B6
+pub const MF_E_UNSUPPORTED_SERVICE: i32 = -0x3FF2_C946i32 // 0xC00D36BA
+pub const MF_E_INVALIDINDEX: i32 = -0x3FF2_C941i32 // 0xC00D36BF
+pub const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = -0x3FF2_C93Ci32 // 0xC00D36C4
+pub const MF_E_BYTESTREAM_NOT_SEEKABLE: i32 = -0x3FF2_C912i32 // 0xC00D36EE
+pub const MF_E_SHUTDOWN: i32 = -0x3FF2_C17Bi32 // 0xC00D3E85
+pub const MF_E_SINK_NO_STREAMS: i32 = -0x3FF2_B5BFi32 // 0xC00D4A41
+pub const MF_E_TOPO_CODEC_NOT_FOUND: i32 = -0x3FF2_ADEEi32 // 0xC00D5212
+pub const MF_E_TRANSFORM_STREAM_CHANGE: i32 = -0x3FF2_929Fi32 // 0xC00D6D61
+pub const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = -0x3FF2_928Ei32 // 0xC00D6D72
+
+// ---------------------------------------------------------------------------
+// Media Foundation / MFT / Stream / Event constants
+// ---------------------------------------------------------------------------
+
+pub const MF_SINK_WRITER_ALL_STREAMS: u32 = 0xFFFF_FFFEu32
+pub const MF_SINK_WRITER_MEDIASINK: u32 = 0xFFFF_FFFFu32
+
+pub const MEDIASINK_RATELESS: u32 = 0x0000_0004u32
+
+pub const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002u32
+pub const MFBYTESTREAM_IS_SEEKABLE: u32 = 0x0000_0004u32
+pub const MSO_BEGIN: u32 = 0u32
+
+pub const ME_ERROR: u32 = 1u32
+pub const ME_STREAM_SINK_REQUEST_SAMPLE: u32 = 305u32
+pub const ME_STREAM_SINK_MARKER: u32 = 306u32
+
+pub const MF_ATTRIBUTES_MATCH_OUR_ITEMS: u32 = 0u32
+pub const MF_MEDIATYPE_EQUAL_MAJOR_TYPES: u32 = 0x0000_0001u32
+
+pub const MFSTREAMSINK_MARKER_DEFAULT: u32 = 0u32
+pub const MFSTREAMSINK_MARKER_ENDOFSEGMENT: u32 = 1u32
+pub const MFSTREAMSINK_MARKER_TICK: u32 = 2u32
+
+pub const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0x0000_0000u32
+pub const MFT_MESSAGE_COMMAND_DRAIN: u32 = 0x0000_0001u32
+pub const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000u32
+pub const MFT_MESSAGE_NOTIFY_END_STREAMING: u32 = 0x1000_0001u32
+pub const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x1000_0002u32
+pub const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003u32
+
+pub const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x0000_0100u32
+pub const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x0000_0200u32
+pub const MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE: u32 = 0x0000_0300u32
+pub const MFT_OUTPUT_DATA_BUFFER_INCOMPLETE: u32 = 0x0100_0000u32
+
+priv const VARENUM_I8: u16 = 20u16
+priv const VARENUM_UI8: u16 = 21u16
+
+// ---------------------------------------------------------------------------
+// Verified Windows SDK GUIDs (`mfreadwrite.h` / `mfapi.h` / `mfobjects.h`)
+// ---------------------------------------------------------------------------
+
+priv const STD_OLE_D4: [u8; 8] = [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+priv const MF_SUBTYPE_D4: [u8; 8] = [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: STD_OLE_D4 }
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16, data4: STD_OLE_D4 }
+pub const IID_IMF_SINK_WRITER: port_bytes.Guid = port_bytes.Guid { data1: 0x3137_F1CDu32, data2: 0xFE5Eu16, data3: 0x4805u16, data4: [0xA5u8, 0xD8u8, 0xFBu8, 0x47u8, 0x74u8, 0x48u8, 0xCBu8, 0x3Du8] }
+pub const IID_IMF_SINK_WRITER_EX: port_bytes.Guid = port_bytes.Guid { data1: 0x588D_72ABu32, data2: 0x5BC1u16, data3: 0x496Au16, data4: [0x87u8, 0x14u8, 0xB7u8, 0x06u8, 0x17u8, 0x14u8, 0x1Bu8, 0x25u8] }
+pub const IID_IMF_SINK_WRITER_CALLBACK: port_bytes.Guid = port_bytes.Guid { data1: 0x666F_76DEu32, data2: 0x33D2u16, data3: 0x41B9u16, data4: [0xA4u8, 0x58u8, 0x29u8, 0xEDu8, 0x0Au8, 0x97u8, 0x2Cu8, 0x58u8] }
+pub const IID_IMF_BYTE_STREAM: port_bytes.Guid = port_bytes.Guid { data1: 0xAD4C_1B00u32, data2: 0x4BF7u16, data3: 0x422Fu16, data4: [0x91u8, 0x75u8, 0x75u8, 0x66u8, 0x93u8, 0xD9u8, 0x13u8, 0x0Du8] }
+pub const IID_IMF_ATTRIBUTES: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD2_D921u32, data2: 0xC447u16, data3: 0x44A7u16, data4: [0xA1u8, 0x3Cu8, 0x4Au8, 0xDAu8, 0xBFu8, 0xC2u8, 0x47u8, 0xE3u8] }
+pub const IID_IMF_MEDIA_TYPE: port_bytes.Guid = port_bytes.Guid { data1: 0x44AE_0FA8u32, data2: 0xEA31u16, data3: 0x4109u16, data4: [0x8Du8, 0x2Eu8, 0x4Cu8, 0xAEu8, 0x49u8, 0x97u8, 0xC5u8, 0x55u8] }
+pub const IID_IMF_2D_BUFFER: port_bytes.Guid = port_bytes.Guid { data1: 0x7DC9_D5F9u32, data2: 0x9ED9u16, data3: 0x44ECu16, data4: [0x9Bu8, 0xBFu8, 0x06u8, 0x00u8, 0xBBu8, 0x58u8, 0x9Fu8, 0xBBu8] }
+pub const IID_IMF_DXGI_DEVICE_MANAGER: port_bytes.Guid = port_bytes.Guid { data1: 0xEB53_3D5Du32, data2: 0x2DB6u16, data3: 0x40F8u16, data4: [0x97u8, 0xA9u8, 0x49u8, 0x46u8, 0x92u8, 0x01u8, 0x4Fu8, 0x07u8] }
+pub const IID_IMF_PRESENTATION_TIME_SOURCE: port_bytes.Guid = port_bytes.Guid { data1: 0x7FF1_2CCEu32, data2: 0xF76Fu16, data3: 0x41C2u16, data4: [0x86u8, 0x3Bu8, 0x16u8, 0x66u8, 0xC8u8, 0xE5u8, 0xE1u8, 0x39u8] }
+pub const IID_IMF_FINALIZABLE_MEDIA_SINK: port_bytes.Guid = port_bytes.Guid { data1: 0xEAEC_B74Au32, data2: 0x9A50u16, data3: 0x42CEu16, data4: [0x95u8, 0x41u8, 0x6Au8, 0x7Fu8, 0x57u8, 0xAAu8, 0x4Au8, 0xD7u8] }
+pub const IID_IMF_ASYNC_CALLBACK: port_bytes.Guid = port_bytes.Guid { data1: 0xA270_03CFu32, data2: 0x2354u16, data3: 0x4F2Au16, data4: [0x8Du8, 0x6Au8, 0xABu8, 0x7Cu8, 0xFFu8, 0x15u8, 0x43u8, 0x7Eu8] }
+pub const IID_IMF_TRANSFORM: port_bytes.Guid = port_bytes.Guid { data1: 0xBF94_C121u32, data2: 0x5B05u16, data3: 0x4E6Fu16, data4: [0x80u8, 0x00u8, 0xBAu8, 0x59u8, 0x89u8, 0x61u8, 0x41u8, 0x4Du8] }
+
+pub const MFT_CATEGORY_AUDIO_EFFECT: port_bytes.Guid = port_bytes.Guid { data1: 0x1106_4C48u32, data2: 0x3648u16, data3: 0x4ED0u16, data4: [0x93u8, 0x2Eu8, 0x05u8, 0xCEu8, 0x8Au8, 0xC8u8, 0x11u8, 0xB7u8] }
+pub const CLSID_CRESAMPLER_MEDIA_OBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0xF447_B69Eu32, data2: 0x1884u16, data3: 0x4A7Eu16, data4: [0x80u8, 0x55u8, 0x34u8, 0x6Fu8, 0x74u8, 0xD6u8, 0xEDu8, 0xB3u8] }
+
+pub const MF_SINK_WRITER_ASYNC_CALLBACK: port_bytes.Guid = port_bytes.Guid { data1: 0x48CB_183Eu32, data2: 0x7B0Bu16, data3: 0x46F4u16, data4: [0x82u8, 0x2Eu8, 0x5Eu8, 0x1Du8, 0x2Du8, 0xDAu8, 0x43u8, 0x54u8] }
+pub const MF_SINK_WRITER_D3D_MANAGER: port_bytes.Guid = port_bytes.Guid { data1: 0xEC82_2DA2u32, data2: 0xE1E9u16, data3: 0x4B29u16, data4: [0xA0u8, 0xD8u8, 0x56u8, 0x3Cu8, 0x71u8, 0x9Fu8, 0x52u8, 0x69u8] }
+pub const MF_READWRITE_ENABLE_AUTOFINALIZE: port_bytes.Guid = port_bytes.Guid { data1: 0xDD7C_A129u32, data2: 0x8CD1u16, data3: 0x4DC5u16, data4: [0x9Du8, 0xDEu8, 0xCEu8, 0x16u8, 0x86u8, 0x75u8, 0xDEu8, 0x61u8] }
+pub const MF_READWRITE_DISABLE_CONVERTERS: port_bytes.Guid = port_bytes.Guid { data1: 0x98D5_B065u32, data2: 0x1374u16, data3: 0x4847u16, data4: [0x8Du8, 0x5Du8, 0x31u8, 0x52u8, 0x0Fu8, 0xEEu8, 0x71u8, 0x56u8] }
+pub const MF_TRANSCODE_CONTAINERTYPE: port_bytes.Guid = port_bytes.Guid { data1: 0x150F_F23Fu32, data2: 0x4ABCu16, data3: 0x478Bu16, data4: [0xACu8, 0x4Fu8, 0xE1u8, 0x91u8, 0x6Fu8, 0xBAu8, 0x1Cu8, 0xCAu8] }
+
+pub const MF_TRANSCODE_CONTAINER_MPEG4: port_bytes.Guid = port_bytes.Guid { data1: 0xDC6C_D05Du32, data2: 0xB9D0u16, data3: 0x40EFu16, data4: [0xBDu8, 0x35u8, 0xFAu8, 0x62u8, 0x2Cu8, 0x1Au8, 0xB2u8, 0x8Au8] }
+pub const MF_TRANSCODE_CONTAINER_FMPEG4: port_bytes.Guid = port_bytes.Guid { data1: 0x9BA8_76F1u32, data2: 0x419Fu16, data3: 0x4B77u16, data4: [0xA1u8, 0xE0u8, 0x35u8, 0x95u8, 0x9Du8, 0x9Du8, 0x40u8, 0x04u8] }
+pub const MF_TRANSCODE_CONTAINER_WAVE: port_bytes.Guid = port_bytes.Guid { data1: 0x64C3_453Cu32, data2: 0x0F26u16, data3: 0x4741u16, data4: [0xBEu8, 0x63u8, 0x87u8, 0xBDu8, 0xF8u8, 0xBBu8, 0x93u8, 0x5Bu8] }
+pub const MF_TRANSCODE_CONTAINER_AVI: port_bytes.Guid = port_bytes.Guid { data1: 0x7EDF_E8AFu32, data2: 0x402Fu16, data3: 0x4D76u16, data4: [0xA3u8, 0x3Cu8, 0x61u8, 0x9Fu8, 0xD1u8, 0x57u8, 0xD0u8, 0xF1u8] }
+
+pub const MF_MEDIA_TYPE_AUDIO: port_bytes.Guid = port_bytes.Guid { data1: 0x7364_7561u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_MEDIA_TYPE_VIDEO: port_bytes.Guid = port_bytes.Guid { data1: 0x7364_6976u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+
+pub const MF_VIDEO_FORMAT_H264: port_bytes.Guid = port_bytes.Guid { data1: 0x3436_3248u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_VIDEO_FORMAT_HEVC: port_bytes.Guid = port_bytes.Guid { data1: 0x4356_4548u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_VIDEO_FORMAT_NV12: port_bytes.Guid = port_bytes.Guid { data1: 0x3231_564Eu32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_VIDEO_FORMAT_I420: port_bytes.Guid = port_bytes.Guid { data1: 0x3032_3449u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_VIDEO_FORMAT_YUY2: port_bytes.Guid = port_bytes.Guid { data1: 0x3259_5559u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_VIDEO_FORMAT_RGB32: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0016u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_VIDEO_FORMAT_ARGB32: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0015u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+
+pub const MF_AUDIO_FORMAT_PCM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_AUDIO_FORMAT_FLOAT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0003u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MF_AUDIO_FORMAT_AAC: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_1610u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+pub const MEDIASUBTYPE_MP3: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0055u32, data2: 0x0000u16, data3: 0x0010u16, data4: MF_SUBTYPE_D4 }
+
+pub const MF_MT_MAJOR_TYPE: port_bytes.Guid = port_bytes.Guid { data1: 0x48EB_A18Eu32, data2: 0xF8C9u16, data3: 0x4687u16, data4: [0xBFu8, 0x11u8, 0x0Au8, 0x74u8, 0xC9u8, 0xF9u8, 0x6Au8, 0x8Fu8] }
+pub const MF_MT_SUBTYPE: port_bytes.Guid = port_bytes.Guid { data1: 0xF7E3_4C9Au32, data2: 0x42E8u16, data3: 0x4714u16, data4: [0xB7u8, 0x4Bu8, 0xCBu8, 0x29u8, 0xD7u8, 0x2Cu8, 0x35u8, 0xE5u8] }
+pub const MF_MT_USER_DATA: port_bytes.Guid = port_bytes.Guid { data1: 0xB6BC_765Fu32, data2: 0x4C3Bu16, data3: 0x40A4u16, data4: [0xBDu8, 0x51u8, 0x25u8, 0x35u8, 0xB6u8, 0x6Fu8, 0xE0u8, 0x9Du8] }
+pub const MF_MT_FRAME_SIZE: port_bytes.Guid = port_bytes.Guid { data1: 0x1652_C33Du32, data2: 0xD6B2u16, data3: 0x4012u16, data4: [0xB8u8, 0x34u8, 0x72u8, 0x03u8, 0x08u8, 0x49u8, 0xA3u8, 0x7Du8] }
+pub const MF_MT_FRAME_RATE: port_bytes.Guid = port_bytes.Guid { data1: 0xC459_A2E8u32, data2: 0x3D2Cu16, data3: 0x4E44u16, data4: [0xB1u8, 0x32u8, 0xFEu8, 0xE5u8, 0x15u8, 0x6Cu8, 0x7Bu8, 0xB0u8] }
+pub const MF_MT_AVG_BITRATE: port_bytes.Guid = port_bytes.Guid { data1: 0x2033_2624u32, data2: 0xFB0Du16, data3: 0x4D9Eu16, data4: [0xBDu8, 0x0Du8, 0xCBu8, 0xF6u8, 0x78u8, 0x6Cu8, 0x10u8, 0x2Eu8] }
+pub const MF_MT_DEFAULT_STRIDE: port_bytes.Guid = port_bytes.Guid { data1: 0x644B_4E48u32, data2: 0x1E02u16, data3: 0x4516u16, data4: [0xB0u8, 0xEBu8, 0xC0u8, 0x1Cu8, 0xA9u8, 0xD4u8, 0x9Au8, 0xC6u8] }
+pub const MF_MT_MPEG_SEQUENCE_HEADER: port_bytes.Guid = port_bytes.Guid { data1: 0x3C03_6DE7u32, data2: 0x3AD0u16, data3: 0x4C9Eu16, data4: [0x92u8, 0x16u8, 0xEEu8, 0x6Du8, 0x6Au8, 0xC2u8, 0x1Cu8, 0xB3u8] }
+pub const MF_MT_AUDIO_NUM_CHANNELS: port_bytes.Guid = port_bytes.Guid { data1: 0x37E4_8BF5u32, data2: 0x645Eu16, data3: 0x4C5Bu16, data4: [0x89u8, 0xDEu8, 0xADu8, 0xA9u8, 0xE2u8, 0x9Bu8, 0x69u8, 0x6Au8] }
+pub const MF_MT_AUDIO_SAMPLES_PER_SECOND: port_bytes.Guid = port_bytes.Guid { data1: 0x5FAE_EAE7u32, data2: 0x0290u16, data3: 0x4C31u16, data4: [0x9Eu8, 0x8Au8, 0xC5u8, 0x34u8, 0xF6u8, 0x8Du8, 0x9Du8, 0xBAu8] }
+pub const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: port_bytes.Guid = port_bytes.Guid { data1: 0x1AAB_75C8u32, data2: 0xCFEFu16, data3: 0x451Cu16, data4: [0xABu8, 0x95u8, 0xACu8, 0x03u8, 0x4Bu8, 0x8Eu8, 0x17u8, 0x31u8] }
+pub const MF_MT_AUDIO_BITS_PER_SAMPLE: port_bytes.Guid = port_bytes.Guid { data1: 0xF2DE_B57Fu32, data2: 0x40FAu16, data3: 0x4764u16, data4: [0xAAu8, 0x33u8, 0xEDu8, 0x4Fu8, 0x2Du8, 0x1Fu8, 0xF6u8, 0x69u8] }
+pub const MF_MT_AAC_PAYLOAD_TYPE: port_bytes.Guid = port_bytes.Guid { data1: 0xBFBA_BE79u32, data2: 0x7434u16, data3: 0x4D1Cu16, data4: [0x94u8, 0xF0u8, 0x72u8, 0xA3u8, 0xB9u8, 0xE1u8, 0x71u8, 0x88u8] }
+
+pub const MF_SAMPLE_EXTENSION_CLEAN_POINT: port_bytes.Guid = port_bytes.Guid { data1: 0x9CDF_01D8u32, data2: 0xA0F0u16, data3: 0x43BAu16, data4: [0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8] }
+pub const MF_SAMPLE_EXTENSION_DECODE_TIMESTAMP: port_bytes.Guid = port_bytes.Guid { data1: 0x73A9_54D4u32, data2: 0x09E2u16, data3: 0x4861u16, data4: [0xBEu8, 0xFCu8, 0x94u8, 0xBDu8, 0x97u8, 0xC0u8, 0x8Eu8, 0x6Eu8] }
+
+// ---------------------------------------------------------------------------
+// ABI structures, errors, and Win64 argument reader
+// ---------------------------------------------------------------------------
+
+/// Exact Windows x64 `MF_SINK_WRITER_STATISTICS` fields (serialized to/from 112 bytes).
+@derive(Default, Eq, Show)
+pub struct MfSinkWriterStatistics {
+    pub cb: u32 = MF_SINK_WRITER_STATISTICS_SIZE
+    pub ll_last_timestamp_received: i64 = 0i64
+    pub ll_last_timestamp_encoded: i64 = 0i64
+    pub ll_last_timestamp_processed: i64 = 0i64
+    pub ll_last_stream_tick_received: i64 = 0i64
+    pub ll_last_sink_sample_request: i64 = 0i64
+    pub qw_num_samples_received: u64 = 0u64
+    pub qw_num_samples_encoded: u64 = 0u64
+    pub qw_num_samples_processed: u64 = 0u64
+    pub qw_num_stream_ticks_received: u64 = 0u64
+    pub dw_byte_count_queued: u32 = 0u32
+    pub qw_byte_count_processed: u64 = 0u64
+    pub dw_num_outstanding_sink_sample_requests: u32 = 0u32
+    pub dw_average_sample_rate_received: u32 = 0u32
+    pub dw_average_sample_rate_encoded: u32 = 0u32
+    pub dw_average_sample_rate_processed: u32 = 0u32
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors returned by `MfreadwriteExtState.new` / `with_dispatch_base`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Win64 integer/pointer argument reader supporting arbitrary stack arguments.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of the 5th argument (`index == 4`, i.e. `[rsp + 0x20]` on HostCall).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFF) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Host service enums, result structs, and fail-closed contract
+// ---------------------------------------------------------------------------
+
+/// Video input pixel format supported by host video encoders and AVI raw packing.
+@derive(Copy, Eq, Show)
+pub enum VideoInputFormat {
+    /// 32-bit BGRA/BGRX (`MFVideoFormat_RGB32` / `MFVideoFormat_ARGB32`).
+    Bgra32
+    /// 4:2:0 bi-planar Y + interleaved UV (`MFVideoFormat_NV12`).
+    Nv12
+    /// 4:2:0 planar Y + U + V (`MFVideoFormat_I420`).
+    I420
+    /// 4:2:2 packed Y0 U0 Y1 V0 (`MFVideoFormat_YUY2`).
+    Yuy2
+}
+
+/// Target compressed video codec.
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    Hevc
+}
+
+/// Bitstream framing of an `EncodedPacket` payload.
+@derive(Copy, Eq, Show)
+pub enum PacketFraming {
+    /// 4-byte big-endian length-prefixed NAL units (ISO 14496-15 AVCC/HVCC).
+    LengthPrefixed
+    /// Caller-supplied passthrough bytes (Annex-B, AVCC/HVCC, raw PCM, or AAC).
+    Passthrough
+}
+
+/// One encoded compressed video or audio access unit.
+@derive(Eq, Show)
+pub struct EncodedPacket {
+    pub data: Vec<u8>
+    pub pts_100ns: i64
+    pub dur_100ns: i64
+    pub is_keyframe: bool
+    pub framing: PacketFraming
+}
+
+/// Result of a host COM object creation / service lookup.
+@derive(Copy, Eq, Show)
+pub struct HostComResult {
+    pub hr: i32
+    pub ptr: u64
+}
+
+/// Result of `MfreadwriteExtHost.writer_encoder` (registered synchronous MFT encoder).
+@derive(Copy, Eq)
+pub struct HostEncoderMftResult {
+    pub hr: i32
+    pub ptr: u64
+    pub category: port_bytes.Guid
+}
+
+/// Result of opening a host output file or opaque host video encoder handle.
+@derive(Copy, Eq, Show)
+pub struct HostHandleResult {
+    pub hr: i32
+    pub handle: u64
+}
+
+/// Result of `MfreadwriteExtHost.file_write`.
+@derive(Copy, Eq, Show)
+pub struct HostWriteResult {
+    pub hr: i32
+    pub written: u64
+}
+
+/// Result of `MfreadwriteExtHost.file_position`.
+@derive(Copy, Eq, Show)
+pub struct HostPosResult {
+    pub hr: i32
+    pub pos: u64
+}
+
+/// Result of encoding or flushing a host video/audio encoder.
+@derive(Eq, Show)
+pub struct HostEncodeResult {
+    pub hr: i32
+    pub packets: Vec<EncodedPacket>
+}
+
+/// Result of `MfreadwriteExtHost.audio_encoder_open`.
+@derive(Eq, Show)
+pub struct HostAudioEncOpenResult {
+    pub hr: i32
+    pub handle: u64
+    pub leading_prime_frames: u32
+    pub audio_specific_config: Vec<u8>
+}
+
+/// Lifecycle phase of a `MFCreateSinkWriterFromMediaSink` writer.
+@derive(Copy, Eq, Show)
+pub enum MediaSinkPhase {
+    Ready
+    Starting
+    Writing
+    Finishing
+    Completing
+    Finished
+}
+
+/// Output container format supported by `ContainerMuxer` and `MFCreateSinkWriterFromURL`.
+@derive(Copy, Eq, Show)
+pub enum ContainerKind {
+    Mp4
+    Wave
+    Avi
+}
+
+/// ISO base media file sink mode shared with fixed-stream MP4/3GP/FM4 factories.
+@derive(Copy, Eq, Show)
+pub enum Mp4Mode {
+    File
+    ThreeGp
+    Fragmented
+}
+
+/// Decoupled host service bridging `win32_mfreadwrite_ext` to `port-runner`,
+/// `win32-mf`, `mf`/`mfplat`/`resampledmo`/`ole32`, VFS file output, and
+/// platform hardware encoders (VideoToolbox / AudioToolbox).
+///
+/// The default `MfreadwriteExtHost.Unavailable` layer fails closed without
+/// faking success: `call_guest8` returns `.None` (yielding `E_NOTIMPL`),
+/// COM/MF/file operations return documented failure `HRESULT`s, and hardware
+/// encoders return `MF_E_TOPO_CODEC_NOT_FOUND`. `probe_memory`/`is_code_ptr`
+/// return `.None` so standalone `GuestMemSys` tests can read/write mapped guest
+/// memory while wired hosts can enforce page-level probes.
+pub service MfreadwriteExtHost default MfreadwriteExtHost.Unavailable {
+    // Optional guest memory & code-pointer probes.
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_code_ptr(addr: u64) -> Option<bool>
+
+    // Outbound Win64 COM/guest call (up to 8 args). Self-owned vtable VAs are
+    // dispatched directly inside `win32_mfreadwrite_ext` without calling this.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Media Foundation / OLE runtime helpers.
+    fn mf_create_presentation_clock() -> HostComResult
+    fn mf_create_system_time_source() -> HostComResult
+    fn mf_get_service(punk_va: u64, service: port_bytes.Guid, iid: port_bytes.Guid) -> HostComResult
+    fn mf_get_system_time() -> i64
+    fn mf_shutdown_object(punk_va: u64) -> i32
+    fn mf_create_sample() -> HostComResult
+    fn mf_create_aligned_memory_buffer(max_len: u32, alignment: u32) -> HostComResult
+    fn writer_encoder(
+        input_mt_va: u64,
+        target_mt_va: u64,
+        major: port_bytes.Guid,
+        params_va: u64,
+    ) -> HostEncoderMftResult
+    fn create_resampler_mft() -> HostComResult
+    fn prop_variant_clear(pv_va: u64) -> i32
+
+    // Synchronous Finalize wait hook when a non-callback media sink completes
+    // asynchronously after all final markers are queued. Returns `Some(hr)` if
+    // the host drove completion externally, or `None` to report `E_PENDING`.
+    fn wait_finalize(writer_va: u64) -> Option<i32>
+
+    // Host output file I/O (used by `MFCreateSinkWriterFromURL` when
+    // `pByteStream == NULL`). Implementations must apply VFS translation and
+    // protected-path / directory guards matching `win32-rt/src/path.rs`.
+    fn file_open_output(win_path: str) -> HostHandleResult
+    fn file_write(handle: u64, data: [u8]) -> HostWriteResult
+    fn file_seek_start(handle: u64, offset: u64) -> i32
+    fn file_position(handle: u64) -> HostPosResult
+    fn file_flush(handle: u64) -> i32
+    fn file_close(handle: u64)
+
+    // Native platform video encoder hook (H.264 / HEVC).
+    fn video_encoder_open(
+        codec: VideoCodec,
+        input_fmt: VideoInputFormat,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        avg_bitrate: u32,
+    ) -> HostHandleResult
+    fn video_encoder_encode(
+        handle: u64,
+        src: [u8],
+        has_stride: bool,
+        src_stride: i32,
+        pts_100ns: i64,
+        dur_100ns: i64,
+    ) -> HostEncodeResult
+    fn video_encoder_flush(handle: u64) -> HostEncodeResult
+    fn video_encoder_discard(handle: u64) -> i32
+    fn video_encoder_codec_config(handle: u64) -> Option<Vec<u8>>
+    fn video_encoder_close(handle: u64)
+
+    // Native platform audio encoder hook (PCM / Float -> AAC-LC).
+    fn audio_encoder_open(
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        is_float: bool,
+        avg_bitrate: u32,
+    ) -> HostAudioEncOpenResult
+    fn audio_encoder_encode(handle: u64, pcm: [u8], eof: bool) -> HostEncodeResult
+    fn audio_encoder_reset(handle: u64) -> i32
+    fn audio_encoder_close(handle: u64)
+}
+
+/// Fail-closed default `MfreadwriteExtHost` layer used by `dispatch_va`.
+pub layer MfreadwriteExtHost.Unavailable: MfreadwriteExtHost {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn mf_create_presentation_clock() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_create_system_time_source() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_get_service(_p: u64, _s: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn mf_get_system_time() -> i64 { 0i64 }
+    fn mf_shutdown_object(_p: u64) -> i32 { E_NOTIMPL }
+    fn mf_create_sample() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn mf_create_aligned_memory_buffer(_m: u32, _a: u32) -> HostComResult {
+        HostComResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn writer_encoder(
+        _in_mt: u64, _out_mt: u64, _major: port_bytes.Guid, _params: u64,
+    ) -> HostEncoderMftResult {
+        HostEncoderMftResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, ptr: 0u64, category: port_bytes.Guid.nil() }
+    }
+    fn create_resampler_mft() -> HostComResult {
+        HostComResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, ptr: 0u64 }
+    }
+    fn prop_variant_clear(_pv: u64) -> i32 { E_NOTIMPL }
+    fn wait_finalize(_w: u64) -> Option<i32> { .None }
+    fn file_open_output(_p: str) -> HostHandleResult {
+        HostHandleResult { hr: E_NOTIMPL, handle: 0u64 }
+    }
+    fn file_write(_h: u64, _d: [u8]) -> HostWriteResult {
+        HostWriteResult { hr: E_NOTIMPL, written: 0u64 }
+    }
+    fn file_seek_start(_h: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn file_position(_h: u64) -> HostPosResult { HostPosResult { hr: E_NOTIMPL, pos: 0u64 } }
+    fn file_flush(_h: u64) -> i32 { E_NOTIMPL }
+    fn file_close(_h: u64) {}
+    fn video_encoder_open(
+        _c: VideoCodec, _f: VideoInputFormat, _w: u32, _h: u32, _fn: u32, _fd: u32, _br: u32,
+    ) -> HostHandleResult {
+        HostHandleResult { hr: MF_E_TOPO_CODEC_NOT_FOUND, handle: 0u64 }
+    }
+    fn video_encoder_encode(
+        _h: u64, _s: [u8], _hs: bool, _ss: i32, _pts: i64, _dur: i64,
+    ) -> HostEncodeResult {
+        HostEncodeResult { hr: E_FAIL, packets: [] }
+    }
+    fn video_encoder_flush(_h: u64) -> HostEncodeResult {
+        HostEncodeResult { hr: E_FAIL, packets: [] }
+    }
+    fn video_encoder_discard(_h: u64) -> i32 { E_FAIL }
+    fn video_encoder_codec_config(_h: u64) -> Option<Vec<u8>> { .None }
+    fn video_encoder_close(_h: u64) {}
+    fn audio_encoder_open(
+        _sr: u32, _ch: u16, _bits: u16, _fl: bool, _br: u32,
+    ) -> HostAudioEncOpenResult {
+        HostAudioEncOpenResult {
+            hr: MF_E_TOPO_CODEC_NOT_FOUND
+            handle: 0u64
+            leading_prime_frames: 0u32
+            audio_specific_config: []
+        }
+    }
+    fn audio_encoder_encode(_h: u64, _pcm: [u8], _eof: bool) -> HostEncodeResult {
+        HostEncodeResult { hr: E_FAIL, packets: [] }
+    }
+    fn audio_encoder_reset(_h: u64) -> i32 { E_FAIL }
+    fn audio_encoder_close(_h: u64) {}
+}

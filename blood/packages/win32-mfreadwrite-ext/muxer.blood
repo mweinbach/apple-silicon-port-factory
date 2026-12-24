@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite/muxer.rs.
+// Package also integrates Wine 12.0-rc2 dlls/mfreadwrite/writer.c semantics,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `ContainerMuxer` lifecycle (`begin`, `write_sample`, `finalize`, track
+/// codec-config updates) plus RIFF WAVE and RIFF AVI container serialization
+/// (including AVI H.264/HEVC Annex-B conversion, forward-gap drop frames and
+/// frame-aligned silent PCM padding, `strh.dwStart`, and `idx1`).
+namespace win32_mfreadwrite_ext
+
+priv const FC_RIFF: [u8; 4] = [0x52u8, 0x49u8, 0x46u8, 0x46u8] // "RIFF"
+priv const FC_WAVE: [u8; 4] = [0x57u8, 0x41u8, 0x56u8, 0x45u8] // "WAVE"
+priv const FC_FMT_: [u8; 4] = [0x66u8, 0x6Du8, 0x74u8, 0x20u8] // "fmt "
+priv const FC_DATA: [u8; 4] = [0x64u8, 0x61u8, 0x74u8, 0x61u8] // "data"
+priv const FC_AVI_: [u8; 4] = [0x41u8, 0x56u8, 0x49u8, 0x20u8] // "AVI "
+priv const FC_LIST: [u8; 4] = [0x4Cu8, 0x49u8, 0x53u8, 0x54u8] // "LIST"
+priv const FC_HDRL: [u8; 4] = [0x68u8, 0x64u8, 0x72u8, 0x6Cu8] // "hdrl"
+priv const FC_AVIH: [u8; 4] = [0x61u8, 0x76u8, 0x69u8, 0x68u8] // "avih"
+priv const FC_STRL: [u8; 4] = [0x73u8, 0x74u8, 0x72u8, 0x6Cu8] // "strl"
+priv const FC_STRH: [u8; 4] = [0x73u8, 0x74u8, 0x72u8, 0x68u8] // "strh"
+priv const FC_STRF: [u8; 4] = [0x73u8, 0x74u8, 0x72u8, 0x66u8] // "strf"
+priv const FC_MOVI: [u8; 4] = [0x6Du8, 0x6Fu8, 0x76u8, 0x69u8] // "movi"
+priv const FC_IDX1: [u8; 4] = [0x69u8, 0x64u8, 0x78u8, 0x31u8] // "idx1"
+priv const FC_VIDS: [u8; 4] = [0x76u8, 0x69u8, 0x64u8, 0x73u8] // "vids"
+priv const FC_AUDS: [u8; 4] = [0x61u8, 0x75u8, 0x64u8, 0x73u8] // "auds"
+priv const FC_H264_UP: [u8; 4] = [0x48u8, 0x32u8, 0x36u8, 0x34u8] // "H264"
+priv const FC_HEVC_UP: [u8; 4] = [0x48u8, 0x45u8, 0x56u8, 0x43u8] // "HEVC"
+
+priv const WAVE_FMT_PCM: u16 = 0x0001u16
+priv const WAVE_FMT_IEEE_FLOAT: u16 = 0x0003u16
+priv const WAVE_FMT_RAW_AAC1: u16 = 0x00FFu16
+priv const AVIF_HASINDEX: u32 = 0x0000_0010u32
+priv const AVIIF_KEYFRAME: u32 = 0x0000_0010u32
+priv const MAX_AVI_ZERO_GAP: u64 = 1_000_000u64
+priv const MAX_AVI_SILENCE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+priv fn clone_vec_vec_u8(src: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(vec_clone_u8(src[i].view_of()))
+    }
+    out
+}
+
+priv fn clone_opt_vec_u8(src: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match src {
+        .Some(v) => .Some(vec_clone_u8(v.view_of()))
+        .None => .None
+    }
+}
+
+priv fn clone_track_format(fmt: TrackFormat) -> TrackFormat {
+    match fmt {
+        .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc, sps_list, pps_list } => {
+            .VideoH264 {
+                width
+                height
+                fps_num
+                fps_den
+                avg_bitrate
+                avcc: clone_opt_vec_u8(avcc)
+                sps_list: clone_vec_vec_u8(sps_list.view_of())
+                pps_list: clone_vec_vec_u8(pps_list.view_of())
+            }
+        }
+        .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc, vps_list, sps_list, pps_list } => {
+            .VideoHevc {
+                width
+                height
+                fps_num
+                fps_den
+                avg_bitrate
+                hvcc: clone_opt_vec_u8(hvcc)
+                vps_list: clone_vec_vec_u8(vps_list.view_of())
+                sps_list: clone_vec_vec_u8(sps_list.view_of())
+                pps_list: clone_vec_vec_u8(pps_list.view_of())
+            }
+        }
+        .VideoRaw { fourcc, width, height, bit_count, fps_num, fps_den } => {
+            .VideoRaw { fourcc, width, height, bit_count, fps_num, fps_den }
+        }
+        .AudioAac { sample_rate, channels, avg_bitrate, audio_specific_config } => {
+            .AudioAac {
+                sample_rate
+                channels
+                avg_bitrate
+                audio_specific_config: vec_clone_u8(audio_specific_config.view_of())
+            }
+        }
+        .AudioPcm { sample_rate, channels, bits_per_sample, is_float } => {
+            .AudioPcm { sample_rate, channels, bits_per_sample, is_float }
+        }
+    }
+}
+
+priv fn opt_bytes_eq(a: Option<Vec<u8>>, b: [u8]) -> bool {
+    match a {
+        .Some(v) => bytes_eq(v.view_of(), b)
+        .None => false
+    }
+}
+
+/// Construct a new `ContainerMuxer` targeting `target`.
+pub fn muxer_new(kind: ContainerKind, move target: OutputTarget) -> ContainerMuxer {
+    ContainerMuxer {
+        kind
+        target: move target
+        tracks: []
+        started: false
+        finalized: false
+        has_direct: false
+        direct: direct_state_new(.File)
+        mp4_mdat_start: 0u64
+        wave_data_start: 0u64
+        wave_data_bytes: 0u64
+        avi_movi_list_start: 0u64
+        avi_idx_entries: []
+    }
+}
+
+/// Append a track and return its dense 0-based index.
+pub fn muxer_add_track(mut muxer: ContainerMuxer, move format: TrackFormat) -> u64 {
+    let idx = muxer.tracks.len()
+    muxer.tracks.push(TrackMuxState {
+        format: move format
+        samples: []
+        total_bytes: 0u64
+        avi_chunk_count: 0u64
+        encoder_delay_samples: 0u32
+        valid_media_ticks: .None
+    })
+    idx
+}
+
+priv fn dummy_track_format() -> TrackFormat {
+    .AudioPcm { sample_rate: 48_000u32, channels: 1u16, bits_per_sample: 16u16, is_float: false }
+}
+
+priv fn muxer_set_video_codec_config(mut muxer: ContainerMuxer, track_idx: u64, move config: Vec<u8>) {
+    if track_idx >= muxer.tracks.len() { return }
+    let fmt = std.mem.replace(mut muxer.tracks[track_idx].format, dummy_track_format())
+    let updated: TrackFormat = match fmt {
+        .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc, sps_list, pps_list } => {
+            if opt_bytes_eq(avcc, config.view_of()) {
+                .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps_list, pps_list: move pps_list }
+            } else {
+                .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: .Some(move config), sps_list: [], pps_list: [] }
+            }
+        }
+        .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc, vps_list, sps_list, pps_list } => {
+            if opt_bytes_eq(hvcc, config.view_of()) {
+                .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps_list, sps_list: move sps_list, pps_list: move pps_list }
+            } else {
+                .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: .Some(move config), vps_list: [], sps_list: [], pps_list: [] }
+            }
+        }
+        other => move other
+    }
+    muxer.tracks[track_idx].format = move updated
+}
+
+priv fn muxer_clear_video_codec_config(mut muxer: ContainerMuxer, track_idx: u64) {
+    if track_idx >= muxer.tracks.len() { return }
+    let fmt = std.mem.replace(mut muxer.tracks[track_idx].format, dummy_track_format())
+    let updated: TrackFormat = match fmt {
+        .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, .. } => {
+            .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: .None, sps_list: [], pps_list: [] }
+        }
+        .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, .. } => {
+            .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: .None, vps_list: [], sps_list: [], pps_list: [] }
+        }
+        other => move other
+    }
+    muxer.tracks[track_idx].format = move updated
+}
+
+priv fn muxer_merge_video_decoder_config(
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    move cfg: ParsedVideoSeqHeader,
+) {
+    if track_idx >= muxer.tracks.len() { return }
+    let fmt = std.mem.replace(mut muxer.tracks[track_idx].format, dummy_track_format())
+    let updated: TrackFormat = match fmt {
+        .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc, sps_list, pps_list } => {
+            let new_avcc: Option<Vec<u8>> = if avcc.is_none() && sps_list.is_empty() && pps_list.is_empty() {
+                if cfg.raw_cfg is .Some(raw) { .Some(move raw) } else { .None }
+            } else {
+                move avcc
+            }
+            let sps = clone_vec_vec_u8(sps_list.view_of())
+            let pps = clone_vec_vec_u8(pps_list.view_of())
+            append_unique_param_sets(mut sps, cfg.sps_list.view_of())
+            append_unique_param_sets(mut pps, cfg.pps_list.view_of())
+            .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move new_avcc, sps_list: move sps, pps_list: move pps }
+        }
+        .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc, vps_list, sps_list, pps_list } => {
+            let new_hvcc: Option<Vec<u8>> = if hvcc.is_none() && vps_list.is_empty() && sps_list.is_empty() && pps_list.is_empty() {
+                if cfg.raw_cfg is .Some(raw) { .Some(move raw) } else { .None }
+            } else {
+                move hvcc
+            }
+            let vps = clone_vec_vec_u8(vps_list.view_of())
+            let sps = clone_vec_vec_u8(sps_list.view_of())
+            let pps = clone_vec_vec_u8(pps_list.view_of())
+            append_unique_param_sets(mut vps, cfg.vps_list.view_of())
+            append_unique_param_sets(mut sps, cfg.sps_list.view_of())
+            append_unique_param_sets(mut pps, cfg.pps_list.view_of())
+            .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move new_hvcc, vps_list: move vps, sps_list: move sps, pps_list: move pps }
+        }
+        other => move other
+    }
+    muxer.tracks[track_idx].format = move updated
+}
+
+priv fn muxer_set_audio_specific_config(mut muxer: ContainerMuxer, track_idx: u64, move asc: Vec<u8>) {
+    if track_idx >= muxer.tracks.len() || asc.is_empty() { return }
+    let avi_locked = muxer.started && muxer.kind == .Avi
+    let fmt = std.mem.replace(mut muxer.tracks[track_idx].format, dummy_track_format())
+    let updated: TrackFormat = match fmt {
+        .AudioAac { sample_rate, channels, avg_bitrate, audio_specific_config } => {
+            if !avi_locked || asc.len() == audio_specific_config.len() {
+                .AudioAac { sample_rate, channels, avg_bitrate, audio_specific_config: move asc }
+            } else {
+                .AudioAac { sample_rate, channels, avg_bitrate, audio_specific_config: move audio_specific_config }
+            }
+        }
+        other => move other
+    }
+    muxer.tracks[track_idx].format = move updated
+}
+
+priv fn muxer_set_audio_trim(
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    encoder_delay_samples: u32,
+    valid_media_ticks: Option<u64>,
+) {
+    if track_idx >= muxer.tracks.len() { return }
+    muxer.tracks[track_idx].encoder_delay_samples = encoder_delay_samples
+    muxer.tracks[track_idx].valid_media_ticks = valid_media_ticks
+}
+
+/// Write initial container headers.
+pub fn muxer_begin(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if muxer.started { return .Ok(()) }
+    let res = match muxer.kind {
+        .Mp4 => mp4_begin(mut state, mut muxer)
+        .Wave => wave_begin(mut state, mut muxer)
+        .Avi => avi_begin(mut state, mut muxer)
+    }
+    if res is .Err(hr) { return .Err(hr) }
+    muxer.started = true
+    .Ok(())
+}
+
+/// Write one packet to `track_idx`, normalizing NAL framing as required.
+pub fn muxer_write_sample(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    data: [u8],
+    pts_100ns: i64,
+    dur_100ns: i64,
+    is_keyframe: bool,
+    framing: PacketFraming,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if !muxer.started || muxer.finalized { return .Err(E_FAIL) }
+    if track_idx >= muxer.tracks.len() { return .Err(E_INVALIDARG) }
+    match muxer.kind {
+        .Mp4 => muxer_write_mp4_sample(mut state, mut muxer, track_idx, data, pts_100ns, dur_100ns, is_keyframe, framing)
+        .Wave => muxer_write_wave_sample(mut state, mut muxer, track_idx, data, pts_100ns, dur_100ns)
+        .Avi => muxer_write_avi_sample(mut state, mut muxer, track_idx, data, pts_100ns, dur_100ns, is_keyframe, framing)
+    }
+}
+
+priv fn prepare_mp4_video_payload(
+    mut fmt: TrackFormat,
+    data: [u8],
+    is_keyframe: bool,
+    framing: PacketFraming,
+) -> Result<(Option<Vec<u8>>, bool), i32> {
+    let owned_fmt = std.mem.replace(mut fmt, dummy_track_format())
+    let key = is_keyframe
+    match owned_fmt {
+        .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc, sps_list, pps_list } => {
+            let sps = clone_vec_vec_u8(sps_list.view_of())
+            let pps = clone_vec_vec_u8(pps_list.view_of())
+            let owned: Option<Vec<u8>> = .None
+            if framing == .LengthPrefixed {
+                if avcc.is_none() {
+                    if split_length_prefixed_nals(data) is .Some(nals) {
+                        key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps, mut pps, key)
+                    }
+                }
+            } else {
+                let declared_opt: Option<u64> = match avcc {
+                    .Some(c) => avcc_nal_length_size(c.view_of())
+                    .None => .Some(4u64)
+                }
+                let .Some(declared) = declared_opt else {
+                    fmt = .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps, pps_list: move pps }
+                    return .Err(E_INVALIDARG)
+                }
+                if has_annex_b_start_code(data) {
+                    let (norm, k2) = normalize_h264_for_mp4(data, mut sps, mut pps, key)
+                    key = k2
+                    owned = .Some(move norm)
+                } else if declared != 4u64 {
+                    if split_length_prefixed_nals_with_size(data, declared) is .Some(nals) {
+                        key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps, mut pps, key)
+                        match write_nals_4byte(nals.view_of()) {
+                            .Ok(enc) => { owned = .Some(move enc) }
+                            .Err(hr) => {
+                                fmt = .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps, pps_list: move pps }
+                                return .Err(hr)
+                            }
+                        }
+                    } else if split_length_prefixed_nals(data) is .Some(nals) {
+                        key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps, mut pps, key)
+                    } else {
+                        fmt = .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps, pps_list: move pps }
+                        return .Err(E_INVALIDARG)
+                    }
+                } else if split_length_prefixed_nals(data) is .Some(nals) {
+                    key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps, mut pps, key)
+                }
+            }
+            fmt = .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps, pps_list: move pps }
+            .Ok((move owned, key))
+        }
+        .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc, vps_list, sps_list, pps_list } => {
+            let vps = clone_vec_vec_u8(vps_list.view_of())
+            let sps = clone_vec_vec_u8(sps_list.view_of())
+            let pps = clone_vec_vec_u8(pps_list.view_of())
+            let owned: Option<Vec<u8>> = .None
+            if framing == .LengthPrefixed {
+                if hvcc.is_none() {
+                    if split_length_prefixed_nals(data) is .Some(nals) {
+                        key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps, mut sps, mut pps, key)
+                    }
+                }
+            } else {
+                let declared_opt: Option<u64> = match hvcc {
+                    .Some(c) => hvcc_nal_length_size(c.view_of())
+                    .None => .Some(4u64)
+                }
+                let .Some(declared) = declared_opt else {
+                    fmt = .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps, sps_list: move sps, pps_list: move pps }
+                    return .Err(E_INVALIDARG)
+                }
+                if has_annex_b_start_code(data) {
+                    let (norm, k2) = normalize_hevc_for_mp4(data, mut vps, mut sps, mut pps, key)
+                    key = k2
+                    owned = .Some(move norm)
+                } else if declared != 4u64 {
+                    if split_length_prefixed_nals_with_size(data, declared) is .Some(nals) {
+                        key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps, mut sps, mut pps, key)
+                        match write_nals_4byte(nals.view_of()) {
+                            .Ok(enc) => { owned = .Some(move enc) }
+                            .Err(hr) => {
+                                fmt = .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps, sps_list: move sps, pps_list: move pps }
+                                return .Err(hr)
+                            }
+                        }
+                    } else if split_length_prefixed_nals(data) is .Some(nals) {
+                        key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps, mut sps, mut pps, key)
+                    } else {
+                        fmt = .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps, sps_list: move sps, pps_list: move pps }
+                        return .Err(E_INVALIDARG)
+                    }
+                } else if split_length_prefixed_nals(data) is .Some(nals) {
+                    key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps, mut sps, mut pps, key)
+                }
+            }
+            fmt = .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps, sps_list: move sps, pps_list: move pps }
+            .Ok((move owned, key))
+        }
+        other => {
+            fmt = move other
+            .Ok((.None, key))
+        }
+    }
+}
+
+priv fn muxer_write_mp4_sample(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    data: [u8],
+    pts_100ns: i64,
+    dur_100ns: i64,
+    is_keyframe: bool,
+    framing: PacketFraming,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let (owned_opt, key) = match prepare_mp4_video_payload(mut muxer.tracks[track_idx].format, data, is_keyframe, framing) {
+        .Ok(pair) => move pair
+        .Err(hr) => return .Err(hr)
+    }
+    let payload: Vec<u8> = match owned_opt {
+        .Some(v) => move v
+        .None => vec_clone_u8(data)
+    }
+    if mp4_is_fragmented(muxer) {
+        return mp4_fragment_write(mut state, mut muxer, track_idx, payload.view_of(), pts_100ns, dur_100ns, key)
+    }
+    if payload.len() > U32_MAX_U64 { return .Err(E_INVALIDARG) }
+    let size32 = payload.len().to_u32()
+    let offset = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if target_write_all(mut state, mut muxer.target, payload.view_of()) is .Err(hr) {
+        return .Err(hr)
+    }
+    muxer.tracks[track_idx].samples.push(SampleRecord {
+        offset
+        size: size32
+        pts_100ns
+        dur_100ns
+        is_keyframe: key
+    })
+    muxer.tracks[track_idx].total_bytes = sat_add_u64(muxer.tracks[track_idx].total_bytes, payload.len())
+    .Ok(payload.len())
+}
+
+priv fn muxer_write_wave_sample(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    data: [u8],
+    pts_100ns: i64,
+    dur_100ns: i64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let .Some(next_total) = checked_add64(muxer.wave_data_bytes, data.len()) else { return .Err(E_FAIL) }
+    if next_total > U32_MAX_U64 - 64u64 { return .Err(E_FAIL) }
+    let offset = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if target_write_all(mut state, mut muxer.target, data) is .Err(hr) {
+        return .Err(hr)
+    }
+    muxer.wave_data_bytes = next_total
+    muxer.tracks[track_idx].samples.push(SampleRecord {
+        offset
+        size: data.len().to_u32()
+        pts_100ns
+        dur_100ns
+        is_keyframe: true
+    })
+    muxer.tracks[track_idx].total_bytes = sat_add_u64(muxer.tracks[track_idx].total_bytes, data.len())
+    .Ok(data.len())
+}
+
+priv fn prepare_avi_video_payload(
+    mut fmt: TrackFormat,
+    data: [u8],
+    is_keyframe: bool,
+    is_first: bool,
+    framing: PacketFraming,
+) -> Result<(Option<Vec<u8>>, bool), i32> {
+    let owned_fmt = std.mem.replace(mut fmt, dummy_track_format())
+    let key = is_keyframe
+    match owned_fmt {
+        .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc, sps_list, pps_list } => {
+            let declared_opt: Option<u64> = match avcc {
+                .Some(c) => avcc_nal_length_size(c.view_of())
+                .None => .Some(4u64)
+            }
+            let .Some(declared) = declared_opt else {
+                fmt = .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps_list, pps_list: move pps_list }
+                return .Err(E_INVALIDARG)
+            }
+            let sps = clone_vec_vec_u8(sps_list.view_of())
+            let pps = clone_vec_vec_u8(pps_list.view_of())
+            let lp_nals: Option<Vec<Vec<u8>>> = if framing == .LengthPrefixed {
+                split_length_prefixed_nals(data)
+            } else if has_annex_b_start_code(data) {
+                .None
+            } else {
+                match split_length_prefixed_nals_with_size(data, declared) {
+                    .Some(n) => .Some(move n)
+                    .None => if declared != 4u64 { split_length_prefixed_nals(data) } else { .None }
+                }
+            }
+            let owned: Option<Vec<u8>> = if lp_nals is .Some(nals) {
+                key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps, mut pps, key)
+                let params: Vec<Vec<u8>> = if key || is_first {
+                    let base: Vec<Vec<u8>> = match avcc {
+                        .Some(c) => extract_param_sets_from_avcc(c.view_of())
+                        .None => []
+                    }
+                    append_unique_param_sets(mut base, sps.view_of())
+                    append_unique_param_sets(mut base, pps.view_of())
+                    move base
+                } else {
+                    []
+                }
+                .Some(convert_nals_to_annex_b(nals.view_of(), params.view_of()))
+            } else if has_annex_b_start_code(data) {
+                let nals = split_annex_b_nals(data)
+                key = collect_h264_param_sets_from_nals(nals.view_of(), mut sps, mut pps, key)
+                if key || is_first {
+                    let base = match avcc {
+                        .Some(c) => extract_param_sets_from_avcc(c.view_of())
+                        .None => []
+                    }
+                    append_unique_param_sets(mut base, sps.view_of())
+                    append_unique_param_sets(mut base, pps.view_of())
+                    prepend_missing_param_sets_annex_b(data, nals.view_of(), base.view_of())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            fmt = .VideoH264 { width, height, fps_num, fps_den, avg_bitrate, avcc: move avcc, sps_list: move sps, pps_list: move pps }
+            .Ok((move owned, key))
+        }
+        .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc, vps_list, sps_list, pps_list } => {
+            let declared_opt: Option<u64> = match hvcc {
+                .Some(c) => hvcc_nal_length_size(c.view_of())
+                .None => .Some(4u64)
+            }
+            let .Some(declared) = declared_opt else {
+                fmt = .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps_list, sps_list: move sps_list, pps_list: move pps_list }
+                return .Err(E_INVALIDARG)
+            }
+            let vps = clone_vec_vec_u8(vps_list.view_of())
+            let sps = clone_vec_vec_u8(sps_list.view_of())
+            let pps = clone_vec_vec_u8(pps_list.view_of())
+            let lp_nals: Option<Vec<Vec<u8>>> = if framing == .LengthPrefixed {
+                split_length_prefixed_nals(data)
+            } else if has_annex_b_start_code(data) {
+                .None
+            } else {
+                match split_length_prefixed_nals_with_size(data, declared) {
+                    .Some(n) => .Some(move n)
+                    .None => if declared != 4u64 { split_length_prefixed_nals(data) } else { .None }
+                }
+            }
+            let owned: Option<Vec<u8>> = if lp_nals is .Some(nals) {
+                key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps, mut sps, mut pps, key)
+                let params: Vec<Vec<u8>> = if key || is_first {
+                    let base = match hvcc {
+                        .Some(c) => extract_param_sets_from_hvcc(c.view_of())
+                        .None => []
+                    }
+                    append_unique_param_sets(mut base, vps.view_of())
+                    append_unique_param_sets(mut base, sps.view_of())
+                    append_unique_param_sets(mut base, pps.view_of())
+                    move base
+                } else {
+                    []
+                }
+                .Some(convert_nals_to_annex_b(nals.view_of(), params.view_of()))
+            } else if has_annex_b_start_code(data) {
+                let nals = split_annex_b_nals(data)
+                key = collect_hevc_param_sets_from_nals(nals.view_of(), mut vps, mut sps, mut pps, key)
+                if key || is_first {
+                    let base = match hvcc {
+                        .Some(c) => extract_param_sets_from_hvcc(c.view_of())
+                        .None => []
+                    }
+                    append_unique_param_sets(mut base, vps.view_of())
+                    append_unique_param_sets(mut base, sps.view_of())
+                    append_unique_param_sets(mut base, pps.view_of())
+                    prepend_missing_param_sets_annex_b(data, nals.view_of(), base.view_of())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            fmt = .VideoHevc { width, height, fps_num, fps_den, avg_bitrate, hvcc: move hvcc, vps_list: move vps, sps_list: move sps, pps_list: move pps }
+            .Ok((move owned, key))
+        }
+        other => {
+            fmt = move other
+            .Ok((.None, key))
+        }
+    }
+}
+
+priv fn avi_write_gap(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    chunk_id: [u8; 4],
+    pts_100ns: i64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if muxer.tracks[track_idx].samples.is_empty() { return .Ok(()) }
+    let first_pts = muxer.tracks[track_idx].samples[0u64].pts_100ns
+    if pts_100ns <= first_pts { return .Ok(()) }
+    let rel = diff_i64_u64(pts_100ns, first_pts)
+    let cur_chunks = muxer.tracks[track_idx].avi_chunk_count
+    let cur_bytes = muxer.tracks[track_idx].total_bytes
+    let zero_chunks: u64 = 0u64
+    let pcm_pad_bytes: u64 = 0u64
+    let pcm_fill: u8 = 0u8
+    let pcm_ba: u64 = 1u64
+
+    match muxer.tracks[track_idx].format {
+        .VideoH264 { fps_num, fps_den, .. }
+        | .VideoHevc { fps_num, fps_den, .. }
+        | .VideoRaw { fps_num, fps_den, .. } => {
+            let num = max_u32(fps_num, 1u32).to_u64()
+            let den = max_u32(fps_den, 1u32).to_u64()
+            let target_slot = mul_div_round_sat_u64(rel, num, HNS_PER_SEC_U64 * den)
+            if target_slot > cur_chunks { zero_chunks = target_slot - cur_chunks }
+        }
+        .AudioPcm { sample_rate, channels, bits_per_sample, is_float } => {
+            let sr = max_u32(sample_rate, 1u32).to_u64()
+            let ba = max_u64(channels.to_u64() * (bits_per_sample.to_u64() / 8u64), 1u64)
+            let cur_frames = cur_bytes / ba
+            let target_frames = mul_div_round_sat_u64(rel, sr, HNS_PER_SEC_U64)
+            let min_gap = max_u64(sample_rate.to_u64() / 1000u64, 1u64)
+            if target_frames > cur_frames + min_gap {
+                let pad_frames = target_frames - cur_frames
+                let .Some(pb) = checked_mul64(pad_frames, ba) else { return .Err(E_INVALIDARG) }
+                pcm_pad_bytes = pb
+                pcm_fill = if !is_float && bits_per_sample == 8u16 { 0x80u8 } else { 0x00u8 }
+                pcm_ba = ba
+            }
+        }
+        .AudioAac { sample_rate, .. } => {
+            let sr = max_u32(sample_rate, 1u32).to_u64()
+            let target_pkt = mul_div_round_sat_u64(rel, sr, HNS_PER_SEC_U64 * AAC_FRAME_SAMPLES)
+            if target_pkt > cur_chunks { zero_chunks = target_pkt - cur_chunks }
+        }
+    }
+
+    if zero_chunks > 0u64 {
+        if zero_chunks > MAX_AVI_ZERO_GAP { return .Err(E_INVALIDARG) }
+        let hdr: [u8; 8] = [chunk_id[0u64], chunk_id[1u64], chunk_id[2u64], chunk_id[3u64], 0u8, 0u8, 0u8, 0u8]
+        for _ in 0u64..zero_chunks {
+            let zpos = match target_position(muxer.target) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            let zrel64 = sat_sub_u64(zpos, muxer.avi_movi_list_start + 8u64)
+            if zrel64 > U32_MAX_U64 { return .Err(E_FAIL) }
+            if target_write_all(mut state, mut muxer.target, hdr) is .Err(hr) { return .Err(hr) }
+            muxer.avi_idx_entries.push(AviIdxEntry { chunk_id, flags: 0u32, offset_from_movi: zrel64.to_u32(), size: 0u32 })
+        }
+        muxer.tracks[track_idx].avi_chunk_count = sat_add_u64(muxer.tracks[track_idx].avi_chunk_count, zero_chunks)
+    }
+
+    if pcm_pad_bytes > 0u64 {
+        if pcm_pad_bytes > MAX_AVI_SILENCE_BYTES { return .Err(E_INVALIDARG) }
+        let max_chunk = max_u64(65_536u64 / pcm_ba, 1u64) * pcm_ba
+        let buf_len = min_u64(pcm_pad_bytes, max_chunk)
+        let silence: Vec<u8> = Vec.with_capacity(buf_len)
+        for _ in 0u64..buf_len { silence.push(pcm_fill) }
+        let rem = pcm_pad_bytes
+        while rem > 0u64 {
+            let take = min_u64(rem, silence.len())
+            let spos = match target_position(muxer.target) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            let srel64 = sat_sub_u64(spos, muxer.avi_movi_list_start + 8u64)
+            if srel64 > U32_MAX_U64 { return .Err(E_FAIL) }
+            let sz_le = u32_le_bytes(take.to_u32())
+            if target_write_all(mut state, mut muxer.target, chunk_id) is .Err(hr) { return .Err(hr) }
+            if target_write_all(mut state, mut muxer.target, sz_le) is .Err(hr) { return .Err(hr) }
+            if target_write_all(mut state, mut muxer.target, silence.view_of()[0u64..take]) is .Err(hr) { return .Err(hr) }
+            if (take & 1u64) != 0u64 {
+                if target_write_all(mut state, mut muxer.target, [0u8]) is .Err(hr) { return .Err(hr) }
+            }
+            muxer.avi_idx_entries.push(AviIdxEntry { chunk_id, flags: AVIIF_KEYFRAME, offset_from_movi: srel64.to_u32(), size: take.to_u32() })
+            muxer.tracks[track_idx].total_bytes = sat_add_u64(muxer.tracks[track_idx].total_bytes, take)
+            muxer.tracks[track_idx].avi_chunk_count = sat_add_u64(muxer.tracks[track_idx].avi_chunk_count, 1u64)
+            rem -= take
+        }
+    }
+    .Ok(())
+}
+
+priv fn muxer_write_avi_sample(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+    track_idx: u64,
+    data: [u8],
+    pts_100ns: i64,
+    dur_100ns: i64,
+    is_keyframe: bool,
+    framing: PacketFraming,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let is_first = muxer.tracks[track_idx].samples.is_empty()
+    let (owned_opt, key) = match prepare_avi_video_payload(mut muxer.tracks[track_idx].format, data, is_keyframe, is_first, framing) {
+        .Ok(pair) => move pair
+        .Err(hr) => return .Err(hr)
+    }
+    let payload: Vec<u8> = match owned_opt {
+        .Some(v) => move v
+        .None => vec_clone_u8(data)
+    }
+    if payload.len() > U32_MAX_U64 { return .Err(E_INVALIDARG) }
+    let size32 = payload.len().to_u32()
+    let is_video = match muxer.tracks[track_idx].format {
+        .VideoH264 { .. } | .VideoHevc { .. } | .VideoRaw { .. } => true
+        _ => false
+    }
+    let d0 = (0x30u64 + ((track_idx / 10u64) % 10u64)).to_u8()
+    let d1 = (0x30u64 + (track_idx % 10u64)).to_u8()
+    let chunk_id: [u8; 4] = if is_video { [d0, d1, 0x64u8, 0x63u8] } else { [d0, d1, 0x77u8, 0x62u8] }
+
+    if avi_write_gap(mut state, mut muxer, track_idx, chunk_id, pts_100ns) is .Err(hr) {
+        return .Err(hr)
+    }
+
+    let chunk_pos = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let rel64 = sat_sub_u64(chunk_pos, muxer.avi_movi_list_start + 8u64)
+    if rel64 > U32_MAX_U64 { return .Err(E_FAIL) }
+    let sz_le = u32_le_bytes(size32)
+    if target_write_all(mut state, mut muxer.target, chunk_id) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, sz_le) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, payload.view_of()) is .Err(hr) { return .Err(hr) }
+    if (payload.len() & 1u64) != 0u64 {
+        if target_write_all(mut state, mut muxer.target, [0u8]) is .Err(hr) { return .Err(hr) }
+    }
+    muxer.avi_idx_entries.push(AviIdxEntry {
+        chunk_id
+        flags: if key || !is_video { AVIIF_KEYFRAME } else { 0u32 }
+        offset_from_movi: rel64.to_u32()
+        size: size32
+    })
+    muxer.tracks[track_idx].samples.push(SampleRecord {
+        offset: chunk_pos + 8u64
+        size: size32
+        pts_100ns
+        dur_100ns
+        is_keyframe: key
+    })
+    muxer.tracks[track_idx].total_bytes = sat_add_u64(muxer.tracks[track_idx].total_bytes, payload.len())
+    muxer.tracks[track_idx].avi_chunk_count = sat_add_u64(muxer.tracks[track_idx].avi_chunk_count, 1u64)
+    .Ok(payload.len())
+}
+
+/// Finalize container trailers/indices, patch headers, and flush `target`.
+pub fn muxer_finalize(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if muxer.finalized { return .Ok(()) }
+    if !muxer.started { return .Err(E_FAIL) }
+    let res = match muxer.kind {
+        .Mp4 => mp4_finalize(mut state, mut muxer)
+        .Wave => wave_finalize(mut state, mut muxer)
+        .Avi => avi_finalize(mut state, mut muxer)
+    }
+    if res is .Err(hr) { return .Err(hr) }
+    if target_flush_final(mut state, muxer.target) is .Err(hr) { return .Err(hr) }
+    muxer.finalized = true
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RIFF WAVE container
+// ---------------------------------------------------------------------------
+
+priv fn wave_begin(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if muxer.tracks.is_empty() { return .Err(E_INVALIDARG) }
+    let (sample_rate, channels, bits_per_sample, is_float) = match muxer.tracks[0u64].format {
+        .AudioPcm { sample_rate, channels, bits_per_sample, is_float } => (sample_rate, channels, bits_per_sample, is_float)
+        _ => return .Err(E_INVALIDARG)
+    }
+    let fmt_code: u16 = if is_float { WAVE_FMT_IEEE_FLOAT } else { WAVE_FMT_PCM }
+    let block_align: u16 = (min_u32(channels.to_u32() * (bits_per_sample / 8u16).to_u32(), 0xFFFFu32)).to_u16()
+    let avg_bps = sat_mul_u32(sample_rate, block_align.to_u32())
+    let fmt_chunk_size: u32 = if is_float { 18u32 } else { 16u32 }
+
+    let hdr: Vec<u8> = Vec.with_capacity(48u64)
+    push_fourcc(mut hdr, FC_RIFF)
+    push_u32_le(mut hdr, 0u32)
+    push_fourcc(mut hdr, FC_WAVE)
+    push_fourcc(mut hdr, FC_FMT_)
+    push_u32_le(mut hdr, fmt_chunk_size)
+    push_u16_le(mut hdr, fmt_code)
+    push_u16_le(mut hdr, channels)
+    push_u32_le(mut hdr, sample_rate)
+    push_u32_le(mut hdr, avg_bps)
+    push_u16_le(mut hdr, block_align)
+    push_u16_le(mut hdr, bits_per_sample)
+    if is_float { push_u16_le(mut hdr, 0u16) }
+    push_fourcc(mut hdr, FC_DATA)
+    push_u32_le(mut hdr, 0u32)
+    if target_write_all(mut state, mut muxer.target, hdr.view_of()) is .Err(hr) { return .Err(hr) }
+    muxer.wave_data_start = hdr.len()
+    muxer.wave_data_bytes = 0u64
+    .Ok(())
+}
+
+priv fn wave_finalize(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    if (muxer.wave_data_bytes & 1u64) != 0u64 {
+        if target_write_all(mut state, mut muxer.target, [0u8]) is .Err(hr) { return .Err(hr) }
+    }
+    let end_pos = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let riff64 = sat_sub_u64(end_pos, 8u64)
+    if riff64 > U32_MAX_U64 || muxer.wave_data_bytes > U32_MAX_U64 { return .Err(E_FAIL) }
+    if target_seek_start(mut state, mut muxer.target, 4u64) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, u32_le_bytes(riff64.to_u32())) is .Err(hr) { return .Err(hr) }
+    if target_seek_start(mut state, mut muxer.target, muxer.wave_data_start - 4u64) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, u32_le_bytes(muxer.wave_data_bytes.to_u32())) is .Err(hr) { return .Err(hr) }
+    target_seek_start(mut state, mut muxer.target, end_pos)
+}
+
+// ---------------------------------------------------------------------------
+// RIFF AVI container
+// ---------------------------------------------------------------------------
+
+priv fn avi_calc_dw_start(delay_100ns: u64, scale: u32, rate: u32) -> u32 {
+    if delay_100ns == 0u64 || scale == 0u32 || rate == 0u32 { return 0u32 }
+    let q = mul_div_round_sat_u64(delay_100ns, rate.to_u64(), HNS_PER_SEC_U64 * scale.to_u64())
+    min_u64(q, U32_MAX_U64).to_u32()
+}
+
+priv fn avi_max_sample_size(samples: [SampleRecord]) -> u32 {
+    let m: u32 = 0u32
+    for i in 0u64..samples.len() {
+        if samples[i].size > m { m = samples[i].size }
+    }
+    m
+}
+
+priv fn write_avi_strh(
+    mut out: Vec<u8>,
+    fcc_type: [u8; 4],
+    fcc_handler: [u8; 4],
+    scale: u32,
+    rate: u32,
+    start: u32,
+    length: u32,
+    suggested_buf: u32,
+    sample_size: u32,
+    right: u16,
+    bottom: u16,
+) {
+    push_fourcc(mut out, FC_STRH)
+    push_u32_le(mut out, 56u32)
+    push_fourcc(mut out, fcc_type)
+    push_fourcc(mut out, fcc_handler)
+    push_u32_le(mut out, 0u32) // dwFlags
+    push_u16_le(mut out, 0u16) // wPriority
+    push_u16_le(mut out, 0u16) // wLanguage
+    push_u32_le(mut out, 0u32) // dwInitialFrames
+    push_u32_le(mut out, scale)
+    push_u32_le(mut out, rate)
+    push_u32_le(mut out, start)
+    push_u32_le(mut out, length)
+    push_u32_le(mut out, suggested_buf)
+    push_u32_le(mut out, 0xFFFF_FFFFu32) // dwQuality (-1)
+    push_u32_le(mut out, sample_size)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, right)
+    push_u16_le(mut out, bottom)
+}
+
+priv fn write_avi_video_strf(
+    mut out: Vec<u8>,
+    width: u32,
+    height: u32,
+    bit_count: u16,
+    compression: [u8; 4],
+    size_image: u32,
+) {
+    push_fourcc(mut out, FC_STRF)
+    push_u32_le(mut out, 40u32)
+    push_u32_le(mut out, 40u32)
+    push_u32_le(mut out, width)
+    push_u32_le(mut out, height)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, bit_count)
+    push_fourcc(mut out, compression)
+    push_u32_le(mut out, size_image)
+    push_zeros(mut out, 16u64)
+}
+
+priv fn build_avi_hdrl(muxer: ContainerMuxer) -> Vec<u8> {
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let us_per_frame: u32 = 33_333u32
+    let total_frames: u32 = 0u32
+    let max_bps: u32 = 0u32
+    let avi_origin: i64 = 0i64
+
+    for i in 0u64..muxer.tracks.len() {
+        let samples = muxer.tracks[i].samples.view_of()
+        if !samples.is_empty() && samples[0u64].pts_100ns < avi_origin {
+            avi_origin = samples[0u64].pts_100ns
+        }
+        match muxer.tracks[i].format {
+            .VideoH264 { width: w, height: h, fps_num, fps_den, avg_bitrate, .. }
+            | .VideoHevc { width: w, height: h, fps_num, fps_den, avg_bitrate, .. } => {
+                if width == 0u32 {
+                    width = w
+                    height = h
+                    if fps_num > 0u32 && fps_den > 0u32 {
+                        us_per_frame = max_u64((fps_den.to_u64() * 1_000_000u64) / fps_num.to_u64(), 1u64).to_u32()
+                    }
+                    total_frames = min_u64(muxer.tracks[i].avi_chunk_count, U32_MAX_U64).to_u32()
+                }
+                max_bps = sat_add_u32(max_bps, avg_bitrate / 8u32)
+            }
+            .VideoRaw { width: w, height: h, fps_num, fps_den, bit_count, .. } => {
+                if width == 0u32 {
+                    width = w
+                    height = h
+                    if fps_num > 0u32 && fps_den > 0u32 {
+                        us_per_frame = max_u64((fps_den.to_u64() * 1_000_000u64) / fps_num.to_u64(), 1u64).to_u32()
+                    }
+                    total_frames = min_u64(muxer.tracks[i].avi_chunk_count, U32_MAX_U64).to_u32()
+                }
+                let frame_sz = (w.to_u64() * h.to_u64() * bit_count.to_u64()) / 8u64
+                max_bps = sat_add_u32(max_bps, min_u64(frame_sz, U32_MAX_U64).to_u32())
+            }
+            .AudioPcm { sample_rate, channels, bits_per_sample, .. } => {
+                let bps = sat_mul_u32(sat_mul_u32(sample_rate, channels.to_u32()), (bits_per_sample / 8u16).to_u32())
+                max_bps = sat_add_u32(max_bps, bps)
+            }
+            .AudioAac { avg_bitrate, .. } => {
+                max_bps = sat_add_u32(max_bps, avg_bitrate / 8u32)
+            }
+        }
+    }
+
+    let hdrl_body: Vec<u8> = []
+    push_fourcc(mut hdrl_body, FC_HDRL)
+    push_fourcc(mut hdrl_body, FC_AVIH)
+    push_u32_le(mut hdrl_body, 56u32)
+    push_u32_le(mut hdrl_body, us_per_frame)
+    push_u32_le(mut hdrl_body, max_bps)
+    push_u32_le(mut hdrl_body, 0u32)
+    push_u32_le(mut hdrl_body, AVIF_HASINDEX)
+    push_u32_le(mut hdrl_body, total_frames)
+    push_u32_le(mut hdrl_body, 0u32)
+    push_u32_le(mut hdrl_body, muxer.tracks.len().to_u32())
+    push_u32_le(mut hdrl_body, 0u32)
+    push_u32_le(mut hdrl_body, width)
+    push_u32_le(mut hdrl_body, height)
+    push_zeros(mut hdrl_body, 16u64)
+
+    for i in 0u64..muxer.tracks.len() {
+        let samples = muxer.tracks[i].samples.view_of()
+        let delay = if !samples.is_empty() { diff_i64_u64(samples[0u64].pts_100ns, avi_origin) } else { 0u64 }
+        let max_sz = avi_max_sample_size(samples)
+        let chunk_cnt = min_u64(muxer.tracks[i].avi_chunk_count, U32_MAX_U64).to_u32()
+        let total_b = muxer.tracks[i].total_bytes
+        let strl_body: Vec<u8> = []
+        push_fourcc(mut strl_body, FC_STRL)
+        match muxer.tracks[i].format {
+            .VideoH264 { width: w, height: h, fps_num, fps_den, .. } => {
+                let scale = max_u32(fps_den, 1u32)
+                let rate = max_u32(fps_num, 1u32)
+                write_avi_strh(mut strl_body, FC_VIDS, FC_H264_UP, scale, rate, avi_calc_dw_start(delay, scale, rate), chunk_cnt, max_sz, 0u32, (w & 0xFFFFu32).to_u16(), (h & 0xFFFFu32).to_u16())
+                write_avi_video_strf(mut strl_body, w, h, 24u16, FC_H264_UP, wrap_mul32(wrap_mul32(w, h), 3u32))
+            }
+            .VideoHevc { width: w, height: h, fps_num, fps_den, .. } => {
+                let scale = max_u32(fps_den, 1u32)
+                let rate = max_u32(fps_num, 1u32)
+                write_avi_strh(mut strl_body, FC_VIDS, FC_HEVC_UP, scale, rate, avi_calc_dw_start(delay, scale, rate), chunk_cnt, max_sz, 0u32, (w & 0xFFFFu32).to_u16(), (h & 0xFFFFu32).to_u16())
+                write_avi_video_strf(mut strl_body, w, h, 24u16, FC_HEVC_UP, wrap_mul32(wrap_mul32(w, h), 3u32))
+            }
+            .VideoRaw { fourcc, width: w, height: h, bit_count, fps_num, fps_den } => {
+                let scale = max_u32(fps_den, 1u32)
+                let rate = max_u32(fps_num, 1u32)
+                write_avi_strh(mut strl_body, FC_VIDS, fourcc, scale, rate, avi_calc_dw_start(delay, scale, rate), chunk_cnt, max_sz, 0u32, (w & 0xFFFFu32).to_u16(), (h & 0xFFFFu32).to_u16())
+                let img_sz = min_u64((w.to_u64() * h.to_u64() * bit_count.to_u64()) / 8u64, U32_MAX_U64).to_u32()
+                write_avi_video_strf(mut strl_body, w, h, bit_count, fourcc, img_sz)
+            }
+            .AudioPcm { sample_rate, channels, bits_per_sample, is_float } => {
+                let ba = max_u32(min_u32(channels.to_u32() * (bits_per_sample / 8u16).to_u32(), 0xFFFFu32), 1u32).to_u16()
+                let avg_bps = sat_mul_u32(sample_rate, ba.to_u32())
+                let tot_s = min_u64(total_b / ba.to_u64(), U32_MAX_U64).to_u32()
+                write_avi_strh(mut strl_body, FC_AUDS, [0u8; 4], ba.to_u32(), avg_bps, avi_calc_dw_start(delay, ba.to_u32(), avg_bps), tot_s, max_sz, ba.to_u32(), 0u16, 0u16)
+                push_fourcc(mut strl_body, FC_STRF)
+                push_u32_le(mut strl_body, 18u32)
+                push_u16_le(mut strl_body, if is_float { WAVE_FMT_IEEE_FLOAT } else { WAVE_FMT_PCM })
+                push_u16_le(mut strl_body, channels)
+                push_u32_le(mut strl_body, sample_rate)
+                push_u32_le(mut strl_body, avg_bps)
+                push_u16_le(mut strl_body, ba)
+                push_u16_le(mut strl_body, bits_per_sample)
+                push_u16_le(mut strl_body, 0u16)
+            }
+            .AudioAac { sample_rate, channels, avg_bitrate, audio_specific_config } => {
+                let avg_bps = max_u32(avg_bitrate / 8u32, 16_000u32)
+                write_avi_strh(mut strl_body, FC_AUDS, [0u8; 4], 1024u32, sample_rate, avi_calc_dw_start(delay, 1024u32, sample_rate), chunk_cnt, max_sz, 0u32, 0u16, 0u16)
+                let asc = if audio_specific_config.is_empty() {
+                    build_aac_lc_audio_specific_config(sample_rate, channels)
+                } else {
+                    vec_clone_u8(audio_specific_config.view_of())
+                }
+                let cb_size = min_u64(asc.len(), 0xFFFFu64).to_u16()
+                let chunk_size = 18u32 + cb_size.to_u32()
+                push_fourcc(mut strl_body, FC_STRF)
+                push_u32_le(mut strl_body, chunk_size)
+                push_u16_le(mut strl_body, WAVE_FMT_RAW_AAC1)
+                push_u16_le(mut strl_body, channels)
+                push_u32_le(mut strl_body, sample_rate)
+                push_u32_le(mut strl_body, avg_bps)
+                push_u16_le(mut strl_body, 1u16)
+                push_u16_le(mut strl_body, 0u16)
+                push_u16_le(mut strl_body, cb_size)
+                push_slice(mut strl_body, asc.view_of()[0u64..cb_size.to_u64()])
+                if (chunk_size & 1u32) != 0u32 { strl_body.push(0u8) }
+            }
+        }
+        push_fourcc(mut hdrl_body, FC_LIST)
+        push_u32_le(mut hdrl_body, strl_body.len().to_u32())
+        push_slice(mut hdrl_body, strl_body.view_of())
+    }
+
+    let list: Vec<u8> = Vec.with_capacity(8u64 + hdrl_body.len())
+    push_fourcc(mut list, FC_LIST)
+    push_u32_le(mut list, hdrl_body.len().to_u32())
+    push_slice(mut list, hdrl_body.view_of())
+    list
+}
+
+priv fn avi_begin(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let hdrl = build_avi_hdrl(muxer)
+    let prefix: Vec<u8> = Vec.with_capacity(24u64 + hdrl.len())
+    push_fourcc(mut prefix, FC_RIFF)
+    push_u32_le(mut prefix, 0u32)
+    push_fourcc(mut prefix, FC_AVI_)
+    push_slice(mut prefix, hdrl.view_of())
+    muxer.avi_movi_list_start = prefix.len()
+    push_fourcc(mut prefix, FC_LIST)
+    push_u32_le(mut prefix, 0u32)
+    push_fourcc(mut prefix, FC_MOVI)
+    target_write_all(mut state, mut muxer.target, prefix.view_of())
+}
+
+priv fn avi_finalize(
+    mut state: MfreadwriteExtState,
+    mut muxer: ContainerMuxer,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfreadwriteExtHost } {
+    let movi_end = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let movi64 = sat_sub_u64(movi_end, muxer.avi_movi_list_start + 8u64)
+    if movi64 > U32_MAX_U64 { return .Err(E_FAIL) }
+    let .Some(idx_bytes64) = checked_mul64(muxer.avi_idx_entries.len(), 16u64) else { return .Err(E_FAIL) }
+    if idx_bytes64 > U32_MAX_U64 { return .Err(E_FAIL) }
+    let idx1: Vec<u8> = Vec.with_capacity(8u64 + idx_bytes64)
+    push_fourcc(mut idx1, FC_IDX1)
+    push_u32_le(mut idx1, idx_bytes64.to_u32())
+    for i in 0u64..muxer.avi_idx_entries.len() {
+        let e = muxer.avi_idx_entries[i]
+        push_fourcc(mut idx1, e.chunk_id)
+        push_u32_le(mut idx1, e.flags)
+        push_u32_le(mut idx1, e.offset_from_movi)
+        push_u32_le(mut idx1, e.size)
+    }
+    if target_write_all(mut state, mut muxer.target, idx1.view_of()) is .Err(hr) { return .Err(hr) }
+    let end_pos = match target_position(muxer.target) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let hdrl = build_avi_hdrl(muxer)
+    let riff64 = sat_sub_u64(end_pos, 8u64)
+    if riff64 > U32_MAX_U64 { return .Err(E_FAIL) }
+    if target_seek_start(mut state, mut muxer.target, 4u64) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, u32_le_bytes(riff64.to_u32())) is .Err(hr) { return .Err(hr) }
+    if target_seek_start(mut state, mut muxer.target, 12u64) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, hdrl.view_of()) is .Err(hr) { return .Err(hr) }
+    if target_seek_start(mut state, mut muxer.target, muxer.avi_movi_list_start + 4u64) is .Err(hr) { return .Err(hr) }
+    if target_write_all(mut state, mut muxer.target, u32_le_bytes(movi64.to_u32())) is .Err(hr) { return .Err(hr) }
+    target_seek_start(mut state, mut muxer.target, end_pos)
+}

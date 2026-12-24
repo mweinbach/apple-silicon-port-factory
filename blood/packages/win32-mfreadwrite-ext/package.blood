@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfreadwrite.rs and
+// crates/win32-rt/src/misc/mfreadwrite/{codecs,media_sink,muxer,writer}.rs,
+// media_sink/{convert,events}.rs, and muxer/sink.rs.
+// Media-sink IMFSinkWriterEx and stream event queue semantics adapted from
+// Wine 12.0-rc2 dlls/mfreadwrite/writer.c,
+// Copyright 2020 Nikolay Sivov for CodeWeavers, LGPL-2.1-or-later.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `win32_mfreadwrite_ext`: Wave W3 slot `0x39` singleton companion package
+/// for `mfreadwrite.dll` (`DISPATCH_BASE = 0xFFFF_4000_3900_0000`, stride `16`,
+/// 16 MiB band), registering the remaining missing `db/win32_apis.tsv` `impl`
+/// (`real` + `partial`) export `MFCreateSinkWriterFromMediaSink` with zero
+/// overlap against the 4 `mfreadwrite.dll` exports already registered by
+/// `win32_mf` (`MFCreateSourceReaderFromURL`,
+/// `MFCreateSourceReaderFromByteStream`,
+/// `MFCreateSourceReaderFromMediaSource`, `MFCreateSinkWriterFromURL`).
+///
+/// Also exports the full `IMFSinkWriter` / `IMFSinkWriterEx` URL sink writer
+/// parity entry point (`mf_create_sink_writer_from_url`), pure-Blood ISO BMFF
+/// MP4 (including fragmented MP4 and 3GP via `Mp4Sink`), RIFF WAVE, and RIFF
+/// AVI container muxers, H.264/HEVC Annex-B/AVCC/HVCC/HEVC-PTL bitstream
+/// helpers, and AAC/avcC/encoder state wrappers for runner wiring.
+///
+/// Strict leaf library (`caps: []`, `ffi: Ffi { symbols: [] }`, zero C/ObjC
+/// sources, zero `libs`, zero `frameworks`, zero GPU bindings, zero new TLS or
+/// process-global slots, zero top-byte handle tags). All mutable state lives
+/// inside caller-owned `MfreadwriteExtState` with idempotent `.destroy()`.
+/// Guest COM calls, Media Foundation runtime helpers, host file I/O, and
+/// native hardware encoders flow through `MfreadwriteExtHost` (default
+/// `MfreadwriteExtHost.Unavailable`, fail-closed).
+Package {
+    name: "win32_mfreadwrite_ext"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "win32_abi_core" }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "win32_rt_base", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}
