@@ -878,6 +878,12 @@ priv fn empty_fast_slot() -> FastBlockSlot {
     }
 }
 
+@derive(Copy, Eq, Hash, Show)
+priv struct StaticFastThunkRec {
+    host_addr: u64
+    kind: x86_jit.FastThunkKind
+}
+
 priv struct JitExecInner {
     cache: x86_jit.JitCache
     cfg: x86_jit.JitRunConfig
@@ -947,6 +953,12 @@ priv struct JitExecInner {
     fast_thunk_cfg_dirty: bool
     fast_thunk_links_dirty: bool
     fast_thunk_link_srcs: Vec<u64>
+    // Zero-MAP_JIT PIC fast thunks embedded in signed static AOT bank 0.
+    // Kept separate from `fast_thunk_code` so direct `B` chaining never skips
+    // `x0 = guest_va` setup supplied by `probe_only` / `lookup_rip` / `lookup_call`.
+    static_fast_thunks: Map<u64, StaticFastThunkRec>
+    static_fast_thunk_vas: Vec<u64>
+    static_fast_thunks_in_rt: bool
     // Lazily allocated 1-page `PROT_RW` trap snapshot + `GuardTrap` + `StepPkt` buffer.
     trap_buf_va: u64
     trap_buf_len: u64
@@ -1058,6 +1070,9 @@ priv fn state_with_ic_capacity(
             fast_thunk_cfg_dirty: false
             fast_thunk_links_dirty: false
             fast_thunk_link_srcs: []
+            static_fast_thunks: Map.new()
+            static_fast_thunk_vas: []
+            static_fast_thunks_in_rt: false
             trap_buf_va: 0u64
             trap_buf_len: 0u64
             last_hw_fault: .None
@@ -1238,6 +1253,37 @@ pub fn JitExecState.register_fast_thunk(
         if !slot.cache.is_empty() {
             slot.ic_table_reset_needed = true
             bump_fast_gen(mut slot)
+        }
+    }
+}
+
+/// Register a pre-emitted, position-independent fast thunk (embedded in signed
+/// static AOT bank 0) for `guest_va` without allocating `MAP_JIT` memory.
+/// Multiple aliased `guest_va`s may share the same `host_addr` because PIC
+/// thunks preserve `x0 = guest_va` across indirect dispatch and bail out with
+/// the exact caller-supplied `guest_va`. Preserved across `invalidate_all` and
+/// `clear()`; `host_addr` must be non-zero and 4-byte aligned.
+pub fn JitExecState.register_static_fast_thunk(
+    st: JitExecState,
+    guest_va: u64,
+    host_addr: u64,
+    kind: x86_jit.FastThunkKind,
+) {
+    if guest_va == 0u64 || host_addr == 0u64 || (host_addr & 3u64) != 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(st.inner) { mut slot =>
+        if slot.static_fast_thunks.lookup(guest_va) is .Some(prev) {
+            if prev.host_addr == host_addr && prev.kind == kind {
+                return
+            }
+        } else {
+            slot.static_fast_thunk_vas.push(guest_va)
+        }
+        slot.static_fast_thunks.insert(guest_va, StaticFastThunkRec { host_addr, kind })
+        slot.static_fast_thunks_in_rt = false
+        if slot.stub_rt.is_allocated() && !slot.stub_rt_clean {
+            slot.stub_rt_dirty = true
         }
     }
 }
@@ -1452,6 +1498,7 @@ priv fn destroy_stub_rt_locked(mut slot: JitExecInner) needs { port_guest_mem.Gu
     slot.stub_rt_is_pinned = false
     slot.stub_bank_bound_base = 0u64
     slot.fast_thunks_in_rt = false
+    slot.static_fast_thunks_in_rt = false
     slot.fast_thunk_cfg_dirty = true
 }
 
@@ -1468,6 +1515,7 @@ priv fn invalidate_stub_rt_locked(mut slot: JitExecInner) needs { port_guest_mem
         slot.stub_rt_dirty = false
         slot.stub_rt_clean = true
         slot.fast_thunks_in_rt = false
+        slot.static_fast_thunks_in_rt = false
     } else {
         // Never leave stale host pointers readable if `zero` fails.
         destroy_stub_rt_locked(mut slot)
@@ -1608,6 +1656,7 @@ priv fn clear_locked_with_mem(
     slot.fast_thunk_code = Map.new()
     slot.fast_thunk_bank_base = 0u64
     slot.fast_thunks_in_rt = false
+    slot.static_fast_thunks_in_rt = false
     slot.fast_thunk_cfg_dirty = true
     slot.fast_thunk_links_dirty = false
     slot.fast_thunk_link_srcs.clear()
@@ -2008,6 +2057,8 @@ priv fn ensure_stub_rt_rw_locked(
         slot.stub_rt_clean = true
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
+        slot.static_fast_thunks_in_rt = false
+        slot.fast_thunk_cfg_dirty = true
     } else if !slot.stub_rt_is_pinned {
         invalidate_stub_rt_locked(mut slot)
         slot.stub_rt_is_pinned = true
@@ -2023,7 +2074,58 @@ priv fn ensure_stub_rt_rw_locked(
         }
         slot.stub_bank_bound_base = aot_enter_va
     }
+    sync_static_fast_thunks_locked(mut slot)
     .Ok(slot.stub_rt.ctx_addr())
+}
+
+priv fn sync_static_fast_thunks_locked(
+    mut slot: JitExecInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if slot.static_fast_thunk_vas.is_empty()
+        || !slot.stub_rt.is_allocated()
+        || !slot.stub_rt_is_pinned
+    {
+        return
+    }
+    if !slot.static_fast_thunks_in_rt {
+        let skip_jit_ft = !slot.aot_only && !slot.fast_thunks.is_empty()
+        let n = slot.static_fast_thunk_vas.len()
+        for i in 0u64..n {
+            let va = slot.static_fast_thunk_vas[i]
+            if skip_jit_ft && slot.fast_thunks.contains(va) {
+                continue
+            }
+            if slot.static_fast_thunks.lookup(va) is .Some(rec) {
+                slot.stub_rt.insert_jit(va, rec.host_addr)
+            }
+        }
+        slot.static_fast_thunks_in_rt = true
+        slot.stub_rt_clean = false
+    }
+    if slot.fast_thunk_cfg_dirty {
+        slot.stub_rt.set_fast_pid(slot.fast_thunk_pid)
+        slot.stub_rt.set_fast_qpc_freq(slot.fast_thunk_qpc_freq)
+        slot.stub_rt.set_fast_tls_mask(slot.fast_thunk_tls_mask)
+        slot.fast_thunk_cfg_dirty = false
+    }
+}
+
+priv fn maybe_reinsert_static_fast_thunk_locked(
+    mut slot: JitExecInner,
+    target_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !slot.aot_only
+        || !slot.stub_rt.is_allocated()
+        || !slot.stub_rt_is_pinned
+        || target_va == 0u64
+        || slot.static_fast_thunk_vas.is_empty()
+    {
+        return
+    }
+    if slot.static_fast_thunks.lookup(target_va) is .Some(rec) {
+        slot.stub_rt.insert_jit(target_va, rec.host_addr)
+        slot.stub_rt_clean = false
+    }
 }
 
 priv fn is_host_xfer_link_kind(kind: x86_jit.LinkKind) -> bool {
@@ -2837,7 +2939,9 @@ priv fn run_burst_locked(
     let aot_abi_matches = aot_active && (aot_pinned == use_pinned)
     let use_stubs = !slot.aot_only && eff_opts.use_stubs && (slot.cache.enable_chaining || use_pinned)
     let use_ic = !use_stubs && !slot.aot_only && slot.enable_ext && slot.cache.enable_chaining && slot.ic_capacity > 0u32
-    let ft_active = use_pinned && use_stubs && !slot.fast_thunk_vas.is_empty()
+    let jit_ft_active = use_pinned && use_stubs && !slot.fast_thunk_vas.is_empty()
+    let static_ft_active = (slot.aot_only || (use_pinned && use_stubs)) && !slot.static_fast_thunk_vas.is_empty()
+    let ft_active = jit_ft_active || static_ft_active
     let force_frozen_tsc = ctx.tsc_frozen || ctx.tsc_aux != 0u32
     let os_tid_cached: u64 = 0u64
     let os_tid_loaded = false
@@ -2894,6 +2998,7 @@ priv fn run_burst_locked(
                     return .Error { err: e, stats }
                 }
             }
+            maybe_reinsert_static_fast_thunk_locked(mut slot, rip)
             let rsp = cpu.gpr[x86_cpu.GPR_RSP]
             let ret_addr = match read_u64_maybe_trapped(trap_buf, rsp, ctx.tso) {
                 .Ok(v) => v
@@ -3034,7 +3139,7 @@ priv fn run_burst_locked(
                 if aot_abi_matches {
                     patch_block_aot_links_locked(mut slot, rip, blk_is_pinned, has_hooks, hooks, aot)
                 }
-                if ft_active && blk_is_pinned && ensure_fast_thunks_ready_locked(mut slot, mut arena).is_ok() {
+                if jit_ft_active && blk_is_pinned && ensure_fast_thunks_ready_locked(mut slot, mut arena).is_ok() {
                     patch_block_fast_thunk_links_locked(mut slot, rip)
                 }
             }
@@ -3118,7 +3223,7 @@ priv fn run_burst_locked(
                 compile_n = stop_i
             }
             let last_ins = insns[compile_n - 1u64]
-            let is_last_fast_thunk = ft_active
+            let is_last_fast_thunk = jit_ft_active
                 && last_ins.mnemonic == .Call
                 && last_ins.op_count == 1u8
                 && (last_ins.op(0u8).kind == .NearBranch || last_ins.op(0u8).kind == .Imm)
@@ -3262,7 +3367,7 @@ priv fn run_burst_locked(
                             if aot_abi_matches {
                                 patch_block_aot_links_locked(mut slot, rip, blk_is_pinned, has_hooks, hooks, aot)
                             }
-                            if ft_active && blk_is_pinned && ensure_fast_thunks_ready_locked(mut slot, mut arena).is_ok() {
+                            if jit_ft_active && blk_is_pinned && ensure_fast_thunks_ready_locked(mut slot, mut arena).is_ok() {
                                 patch_block_fast_thunk_links_locked(mut slot, rip)
                             }
                         }
@@ -3364,12 +3469,17 @@ priv fn run_burst_locked(
                     stub_ctx_in_buf = cur_ctx
                 }
                 if ft_active {
-                    if ensure_fast_thunks_ready_locked(mut slot, mut arena) is .Err(e) {
-                        if force_frozen_tsc {
-                            port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_TSC_MODE, saved_tsc_mode)
+                    if jit_ft_active {
+                        if ensure_fast_thunks_ready_locked(mut slot, mut arena) is .Err(e) {
+                            if force_frozen_tsc {
+                                port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_TSC_MODE, saved_tsc_mode)
+                            }
+                            let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
+                            return .Error { err: e, stats }
                         }
-                        let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                        return .Error { err: e, stats }
+                    }
+                    if static_ft_active {
+                        sync_static_fast_thunks_locked(mut slot)
                     }
                     if !os_tid_loaded {
                         os_tid_cached = normalized_os_tid()
@@ -3407,6 +3517,13 @@ priv fn run_burst_locked(
                 if stub_ctx_in_buf != cur_ctx {
                     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_TABLE, cur_ctx)
                     stub_ctx_in_buf = cur_ctx
+                }
+                if static_ft_active {
+                    if !os_tid_loaded {
+                        os_tid_cached = normalized_os_tid()
+                        os_tid_loaded = true
+                    }
+                    slot.stub_rt.set_fast_os_tid(os_tid_cached)
                 }
                 slot.stub_rt_clean = false
             } else if stub_ctx_in_buf != 0u64 {
@@ -3533,6 +3650,9 @@ priv fn run_burst_locked(
                 return .Stopped { stop: .StepLimit, call_rip: 0u64, stats }
             }
             if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                if done is .Stopped { stop: .HostCall { target_va, .. }, .. } {
+                    maybe_reinsert_static_fast_thunk_locked(mut slot, target_va)
+                }
                 return done
             }
             if is_guarded_call_miss && !use_stubs {
@@ -3555,6 +3675,7 @@ priv fn run_burst_locked(
                 slot.ic_misses += 1u64
             }
             let target = cpu.rip
+            maybe_reinsert_static_fast_thunk_locked(mut slot, target)
             let rsp = cpu.gpr[x86_cpu.GPR_RSP]
             let ret_addr = match read_u64_maybe_trapped(trap_buf, rsp, ctx.tso) {
                 .Ok(v) => v
@@ -3777,6 +3898,28 @@ priv fn state_invalidate_stub_rt_for_test(state: JitExecState) needs { port_gues
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.stub_rt_clean = false
         invalidate_stub_rt_locked(mut slot)
+    }
+}
+
+priv fn state_stub_ic_entry_for_test(
+    state: JitExecState,
+    insn_rip: u64,
+    guest_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if !slot.stub_rt.is_allocated() || slot.stub_rt.ic_base == 0u64 || guest_va == 0u64 {
+            return 0u64
+        }
+        let site = slot.stub_rt.ic_base + x86_jit.stub_ic_site_off(insn_rip).to_u64()
+        let r0 = port_guest_mem.GuestMemSys.rd_u64(site)
+        if r0 == guest_va {
+            return port_guest_mem.GuestMemSys.rd_u64(site + 8u64)
+        }
+        let r1 = port_guest_mem.GuestMemSys.rd_u64(site + 16u64)
+        if r1 == guest_va {
+            return port_guest_mem.GuestMemSys.rd_u64(site + 24u64)
+        }
+        0u64
     }
 }
 

@@ -3935,3 +3935,55 @@ test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 19 kinds nea
         }
     }
 }
+
+test "emit_static_fast_thunk_table_words fits bank 0 and is position independent" {
+    assert FAST_THUNK_COUNT == 19u32
+    assert STATIC_FAST_THUNK_BANK_OFF == 1024u32
+    assert STATIC_FAST_THUNK_END_OFF == 4080u32
+    assert STATIC_FAST_THUNK_MAGIC == 0x5446_5041u32
+    assert FastThunkKind.from_index(FAST_THUNK_COUNT).is_none()
+    assert FastThunkKind.from_index(std.u32.MAX).is_none()
+    for i in 0u32..FAST_THUNK_COUNT {
+        let .Some(k) = FastThunkKind.from_index(i) else {
+            assert false
+            return
+        }
+        assert k.to_index() == i
+    }
+
+    assert emit_static_fast_thunk_table_words(PinnedStubBank.empty()).is_empty()
+
+    let base_a = 0x2000_0000_0000u64
+    let base_b = 0x0000_0001_0000_0000u64
+    let bank_a = PinnedStubBank.from_offsets(base_a, emit_pinned_stub_bank_words(base_a)?.offs)
+    let bank_b = PinnedStubBank.from_offsets(base_b, emit_pinned_stub_bank_words(base_b)?.offs)
+    assert bank_a.byte_len() <= STATIC_FAST_THUNK_BANK_OFF.to_u64()
+
+    let words_a = emit_static_fast_thunk_table_words(bank_a)
+    let words_b = emit_static_fast_thunk_table_words(bank_b)
+    assert words_a == words_b
+
+    let max_words = ((STATIC_FAST_THUNK_END_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
+    assert words_a.len() > 21u64
+    assert words_a.len() <= max_words
+    let end_off = STATIC_FAST_THUNK_BANK_OFF.to_u64() + words_a.len() * 4u64
+    assert end_off <= STATIC_FAST_THUNK_END_OFF.to_u64()
+    assert words_a[0u64] == STATIC_FAST_THUNK_MAGIC
+    assert words_a[1u64] == FAST_THUNK_COUNT
+
+    let min_off = STATIC_FAST_THUNK_BANK_OFF + 84u32
+    let prev: u32 = 0u32
+    for i in 0u64..FAST_THUNK_COUNT.to_u64() {
+        let off = words_a[2u64 + i]
+        assert (off & 3u32) == 0u32
+        assert off >= min_off && off < STATIC_FAST_THUNK_END_OFF
+        assert off.to_u64() < end_off
+        if i == 0u64 {
+            assert off == min_off
+        } else {
+            assert off > prev
+        }
+        prev = off
+    }
+    let _ = dbg(words_a.len())
+}

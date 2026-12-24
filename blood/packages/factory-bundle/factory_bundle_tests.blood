@@ -1268,7 +1268,9 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
     let hdr = read_static_aot_desc(obj.view_of()[desc_off..(desc_off + STATIC_AOT_DESC_SIZE)])?
     assert hdr.version == 7u32
     assert hdr.is_pinned()
+    assert hdr.has_fast_thunks()
     assert (hdr.flags & STATIC_AOT_MOD_IS_PINNED) != 0u32
+    assert (hdr.flags & STATIC_AOT_MOD_HAS_FAST_THUNKS) != 0u32
     assert (hdr.flags & STATIC_AOT_MOD_HAS_XMM_PIN) != 0u32
     assert (hdr.flags & STATIC_AOT_MOD_HAS_RAS) != 0u32
     assert (hdr.flags & STATIC_AOT_MOD_HAS_AOT_PROBE) != 0u32
@@ -1290,6 +1292,27 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
     }
     // 3-word `x16` GOT veneer stamped at `STATIC_AOT_HOST_XFER_VENEER_BANK_OFF` in both banks.
     let voff = STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64()
+    // PIC 19-entry fast-thunk table stamped at bank 0 `+1024` only (not bank 1), ending `<= 4080`.
+    let ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+    let expected_ft = x86_jit.emit_static_fast_thunk_table_words(
+        x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb.offs),
+    )
+    assert !expected_ft.is_empty()
+    assert ft_off + expected_ft.len() * 4u64 <= voff
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off)? == x86_jit.STATIC_FAST_THUNK_MAGIC
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + 4u64)? == x86_jit.FAST_THUNK_COUNT
+    for wi in 0u64..expected_ft.len() {
+        assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + wi * 4u64)? == expected_ft[wi]
+    }
+    let prev_ft_off: u32 = 0u32
+    for fi in 0u64..x86_jit.FAST_THUNK_COUNT.to_u64() {
+        let entry_off = port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + 8u64 + fi * 4u64)?
+        assert (entry_off & 3u32) == 0u32
+        assert entry_off >= 1108u32 && entry_off < x86_jit.STATIC_FAST_THUNK_END_OFF
+        assert fi == 0u64 || entry_off > prev_ft_off
+        prev_ft_off = entry_off
+    }
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + bank1_off + ft_off)? == aot_format.ARM64_NOP
     for bo in [0u64, bank1_off] {
         assert port_bytes.read_u32_le(obj.view_of(), code_off + bo + voff)? == 0x9000_0010u32
         assert port_bytes.read_u32_le(obj.view_of(), code_off + bo + voff + 4u64)? == 0xF940_0210u32
@@ -1333,10 +1356,25 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
     let udesc_off = uinfo.sections[3].offset.to_u64()
     let uhdr = read_static_aot_desc(uobj.view_of()[udesc_off..(udesc_off + STATIC_AOT_DESC_SIZE)])?
     assert !uhdr.is_pinned()
+    assert !uhdr.has_fast_thunks()
     let ucode_off = uinfo.sections[1].offset.to_u64()
     assert port_bytes.read_u32_le(uobj.view_of(), ucode_off)? == ub.words[0u64]
+    assert port_bytes.read_u32_le(uobj.view_of(), ucode_off + ft_off)? == aot_format.ARM64_NOP
     // 4100 -> 4112 + 16 = 4128 (+7 words = 0x1400_0007).
     assert port_bytes.read_u32_le(uobj.view_of(), ucode_off + 4100u64)? == 0x1400_0007u32
+
+    // Overriding bank 0 via `opts.stub_banks_code` omits the auto-emitted fast-thunk table and flag.
+    let (sobj, _) = emit_static_aot_object("pinned.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        stub_banks_code: [sb.words.clone()]
+    })?
+    let sinfo = inspect_macho(sobj.view_of())?
+    let sdesc_off = sinfo.sections[3].offset.to_u64()
+    let shdr = read_static_aot_desc(sobj.view_of()[sdesc_off..(sdesc_off + STATIC_AOT_DESC_SIZE)])?
+    assert shdr.is_pinned()
+    assert !shdr.has_fast_thunks()
+    let scode_off = sinfo.sections[1].offset.to_u64()
+    assert port_bytes.read_u32_le(sobj.view_of(), scode_off + ft_off)? == aot_format.ARM64_NOP
 
     // Link pinned 2-bank GOT `.aot.o` via `xcrun clang -dynamiclib` -> exit 0 & empty stderr.
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

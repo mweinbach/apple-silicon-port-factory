@@ -56,6 +56,9 @@ pub const STATIC_AOT_MOD_HAS_ENTRY_INSNS: u32 = 1u32 << 5
 /// Module was compiled with the Phase 1D register-pinned GPR/XMM ABI (`chain_entry_offset = 0`,
 /// entered via `code_base + enter_off` `PinnedStubBank.enter`).
 pub const STATIC_AOT_MOD_IS_PINNED: u32 = 1u32 << 6
+/// Bank 0 embeds the position-independent 19-entry fast-thunk table at byte offset
+/// `x86_jit.STATIC_FAST_THUNK_BANK_OFF` (`1024`), ending strictly before `4080`.
+pub const STATIC_AOT_MOD_HAS_FAST_THUNKS: u32 = 1u32 << 7
 /// 16-byte-aligned byte offset inside each 4096-byte stub bank where the auto-emitted
 /// 3-word `x16` GOT veneer (`adrp x16, @GOTPAGE; ldr x16, [x16, @GOTPAGEOFF]; br x16`)
 /// for `_port_static_aot_host_xfer` is placed (leaves bytes `0..4080` for the stub bank).
@@ -157,6 +160,12 @@ pub struct StaticAotDescHeader {
 /// (`STATIC_AOT_MOD_IS_PINNED`).
 pub fn StaticAotDescHeader.is_pinned(h: StaticAotDescHeader) -> bool {
     (h.flags & STATIC_AOT_MOD_IS_PINNED) != 0u32
+}
+
+/// Return `true` iff this static AOT module embeds the 19-entry PIC fast-thunk table
+/// in bank 0 (`STATIC_AOT_MOD_HAS_FAST_THUNKS`).
+pub fn StaticAotDescHeader.has_fast_thunks(h: StaticAotDescHeader) -> bool {
+    (h.flags & STATIC_AOT_MOD_HAS_FAST_THUNKS) != 0u32
 }
 
 /// Extract the packed guest instruction count (`0` if absent/unknown) from a `StaticAotEntry.flags` word.
@@ -485,6 +494,7 @@ pub fn emit_static_aot_object(
     }
     let banks = img.stub_banks_view()
     let bank_count = img.bank_count()
+    let has_static_fast_thunks = false
     for bi in 0..bank_count {
         let bank_off = if banks.is_empty() { 0u32 } else { banks[bi] }
         let bank_w = (bank_off.to_u64()) / 4
@@ -501,6 +511,25 @@ pub fn emit_static_aot_object(
         } else if !auto_stub_words.is_empty() {
             for wi in 0..auto_stub_words.len() {
                 code_buf[bank_w + wi] = auto_stub_words[wi]
+            }
+            if is_pinned && bi == 0u64 && bank_off == 0u32 {
+                let ft_off_w = (x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+                let ft_end_w = (x86_jit.STATIC_FAST_THUNK_END_OFF / 4u32).to_u64()
+                let pinned_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, auto_stub_offs)
+                let ft_words = x86_jit.emit_static_fast_thunk_table_words(pinned_bank)
+                if ft_words.is_empty()
+                    || auto_stub_words.len() > ft_off_w
+                    || ft_off_w + ft_words.len() > ft_end_w
+                    || ft_end_w > veneer_bank_word
+                {
+                    fail BundleError.InvalidAot {
+                        message: "$module_name: static fast-thunk table (${ft_words.len()} words) overflows bank 0 [${x86_jit.STATIC_FAST_THUNK_BANK_OFF}..${x86_jit.STATIC_FAST_THUNK_END_OFF})"
+                    }
+                }
+                for wi in 0..ft_words.len() {
+                    code_buf[bank_w + ft_off_w + wi] = ft_words[wi]
+                }
+                has_static_fast_thunks = true
             }
         }
     }
@@ -878,6 +907,9 @@ pub fn emit_static_aot_object(
     }
     if is_pinned {
         mod_flags |= STATIC_AOT_MOD_HAS_XMM_PIN | STATIC_AOT_MOD_IS_PINNED
+    }
+    if has_static_fast_thunks {
+        mod_flags |= STATIC_AOT_MOD_HAS_FAST_THUNKS
     }
     if aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_AOT_PROBE) {
         mod_flags |= STATIC_AOT_MOD_HAS_AOT_PROBE

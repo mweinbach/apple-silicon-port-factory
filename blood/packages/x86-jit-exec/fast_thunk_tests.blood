@@ -704,3 +704,591 @@ test "fast thunks bail cleanly to host handler preserving args and stack on edge
         }
     }
 }
+
+priv fn sft_emit_pinned_block(
+    rip: u64,
+    bank: x86_jit.PinnedStubBank,
+    guard_indirect: bool,
+    mut dc: x86_exec.DecodeCache,
+    mut aot_arena: x86_exec.JitArena,
+) -> (u64, u32, u32, u32) needs {
+    port_guest_mem.GuestMemSys,
+    std.r#test.Asserts,
+} fails {
+    x86_jit.JitError,
+} {
+    let opts = x86_jit.JitOptions.new_pinned()
+    let sopts = x86_jit.StubCompileOptions {
+        mode: .Direct
+        guard_indirect_call: guard_indirect
+        enable_ic: true
+        enable_ras: true
+    }
+    let insns = x86_jit.decode_guest_block(rip, opts.max_insns, 64u32, mut dc)?
+    let .Compiled(sb) = x86_jit.compile_block_outcome_with_stubs(insns.view_of(), opts, x86_jit.FLAG_ALL, sopts)? else {
+        assert false
+        return (0u64, 0u32, 0u32, 0u32)
+    }
+    let blk = move sb.block
+    let sites = move sb.stub_sites
+    let host = x86_jit.emit_block_with_pinned_stubs(mut blk, sites.view_of(), bank, mut aot_arena)?
+    (host, blk.host_bytes, blk.insn_count, blk.guest_bytes)
+}
+
+priv fn sft_run_raw_alias_bail(
+    enter_va: u64,
+    caller_host: u64,
+    expected_ret: u64,
+    expected_target: u64,
+    cpu_pg: u64,
+    rt_ctx: u64,
+    rsp_top: u64,
+    teb_va: u64,
+    rcx: u64,
+    rdx: u64,
+    yield_ctr: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    std.r#test.Asserts,
+} fails {
+    port_guest_mem.MemError,
+    x86_exec.ExecError,
+    x86_jit.JitError,
+} {
+    let sentinels: [u64; 16] = [
+        0x1010_0000_0000_0001u64,
+        rcx,
+        rdx,
+        0x1010_0000_0000_0004u64,
+        rsp_top,
+        0x1010_0000_0000_0006u64,
+        0x1010_0000_0000_0007u64,
+        0x1010_0000_0000_0008u64,
+        0x1010_0000_0000_0009u64,
+        0x1010_0000_0000_000Au64,
+        expected_target,
+        0x1010_0000_0000_000Cu64,
+        0x1010_0000_0000_000Du64,
+        0x1010_0000_0000_000Eu64,
+        0x1010_0000_0000_000Fu64,
+        0x1010_0000_0000_0010u64,
+    ]
+    let cpu = x86_cpu.Cpu.new()
+    for gi in 0u64..16u64 {
+        cpu.gpr[gi] = sentinels[gi]
+    }
+    cpu.jx.table = rt_ctx
+    cpu.jx.teb = teb_va
+    cpu.jx.switch_yield_ctr = yield_ctr
+    x86_exec.write_cpu_raw(cpu_pg, cpu)?
+    let frame = port_guest_mem.CallFrame.zero()
+    let (res, _) = x86_jit.exec_block_pinned_in_place(enter_va, caller_host, cpu_pg, 0u64, 64u64, mut frame)?
+    x86_exec.read_cpu_raw_into(cpu_pg, mut cpu)?
+    std.r#test.assert_msg(
+        res.reason == x86_jit.BlockExitReason.Call,
+        "raw alias bail expected Call for target=$expected_target, got reason=${res.reason} next_rip=${res.next_rip}",
+    )
+    assert res.next_rip == expected_target
+    assert cpu.gpr[x86_cpu.GPR_RSP] == rsp_top - 8u64
+    assert port_guest_mem.rd_u64(rsp_top - 8u64)? == expected_ret
+    for gi in 0u64..16u64 {
+        if gi != x86_cpu.GPR_RSP {
+            assert cpu.gpr[gi] == sentinels[gi]
+        }
+    }
+}
+
+priv fn sft_run_engine_alias_bail(
+    mut eng: x86_exec.ExecEngine,
+    caller_va: u64,
+    expected_ret: u64,
+    expected_target: u64,
+    rsp_top: u64,
+    teb_va: u64,
+    rcx: u64,
+    rdx: u64,
+    yield_ctr: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    x86_exec.JitRunner,
+    std.r#test.Asserts,
+} fails {
+    x86_exec.ExecError,
+} {
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, rsp_top)
+    cpu.write_gpr(.RAX, 0xBEEF_0000_0000_0001u64)
+    cpu.write_gpr(.RBX, 0xBEEF_0000_0000_0002u64)
+    cpu.write_gpr(.RBP, 0xBEEF_0000_0000_0003u64)
+    cpu.write_gpr(.RSI, 0xBEEF_0000_0000_0004u64)
+    cpu.write_gpr(.RDI, 0xBEEF_0000_0000_0005u64)
+    cpu.write_gpr(.R10, expected_target)
+    cpu.write_gpr(.R11, 0xBEEF_0000_0000_0006u64)
+    cpu.write_gpr(.R12, 0xBEEF_0000_0000_0007u64)
+    cpu.write_gpr(.R13, 0xBEEF_0000_0000_0008u64)
+    cpu.write_gpr(.R14, 0xBEEF_0000_0000_0009u64)
+    cpu.write_gpr(.R15, 0xBEEF_0000_0000_000Au64)
+    cpu.jx.teb = teb_va
+    cpu.jx.switch_yield_ctr = yield_ctr
+    let host_calls: u64 = 0u64
+    let r = eng.call_guest_jit(
+        mut cpu,
+        caller_va,
+        x86_exec.GuestArgs.regs(rcx, rdx, 0xBEEF_0000_0000_000Bu64, 0xBEEF_0000_0000_000Cu64),
+        64u64,
+    ) { call, mut c =>
+        host_calls += 1u64
+        assert call.target_va == expected_target
+        assert call.return_rip == expected_ret
+        assert c.read_gpr(.RCX) == rcx
+        assert c.read_gpr(.RDX) == rdx
+        assert c.read_gpr(.RAX) == 0xBEEF_0000_0000_0001u64
+        assert c.read_gpr(.RBX) == 0xBEEF_0000_0000_0002u64
+        assert c.read_gpr(.RBP) == 0xBEEF_0000_0000_0003u64
+        assert c.read_gpr(.RSI) == 0xBEEF_0000_0000_0004u64
+        assert c.read_gpr(.RDI) == 0xBEEF_0000_0000_0005u64
+        assert c.read_gpr(.R8) == 0xBEEF_0000_0000_000Bu64
+        assert c.read_gpr(.R9) == 0xBEEF_0000_0000_000Cu64
+        assert c.read_gpr(.R10) == expected_target
+        assert c.read_gpr(.R11) == 0xBEEF_0000_0000_0006u64
+        assert c.read_gpr(.R12) == 0xBEEF_0000_0000_0007u64
+        assert c.read_gpr(.R13) == 0xBEEF_0000_0000_0008u64
+        assert c.read_gpr(.R14) == 0xBEEF_0000_0000_0009u64
+        assert c.read_gpr(.R15) == 0xBEEF_0000_0000_000Au64
+        assert c.read_gpr(.RSP) == rsp_top - 40u64
+        .Return { rax: 0xFACE_5000_0000_0099u64 }
+    }?
+    assert r is .Returned { rax: 0xFACE_5000_0000_0099u64, .. }
+    assert host_calls == 1u64
+    assert eng.jit.capacity_bytes() == 0u64
+}
+
+test "static PIC fast thunks execute all 19 kinds and aliased bailouts in aot_only with zero MAP_JIT" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let avail = port_guest_mem.jit_probe_writable()
+        assert !ft_require_jit() || avail
+        if !avail {
+            return
+        }
+        let orig_tls = snap_tls()
+        let saved_teb_slot = port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_TEB)
+        let saved_err_slot = port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR)
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (bad_pg, bad_len) = alloc_rw_page()?
+        defer {
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, saved_teb_slot)
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, saved_err_slot)
+            let _ = try port_guest_mem.vm_free(code_pg, code_len)
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(bad_pg, bad_len)
+            assert_tls_eq(orig_tls)
+        }
+        port_guest_mem.zero(teb_pg, teb_len)?
+        port_guest_mem.zero(data_pg, data_len)?
+        port_guest_mem.zero(bad_pg, bad_len)?
+        let rsp_top = stack_pg + stack_len - 0x100u64
+
+        // Validate `read_static_fast_thunk_addr` rejects invalid headers and offsets.
+        assert x86_jit.read_static_fast_thunk_addr(0u64, .GetCurrentThreadId) == 0u64
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg + 2u64, .GetCurrentThreadId) == 0u64
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        let bad_hdr = bad_pg + x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+        port_guest_mem.wr_u32(bad_hdr, x86_jit.STATIC_FAST_THUNK_MAGIC)?
+        port_guest_mem.wr_u32(bad_hdr + 4u64, 18u32)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, 1108u32)?
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        port_guest_mem.wr_u32(bad_hdr + 4u64, x86_jit.FAST_THUNK_COUNT)?
+        port_guest_mem.wr_u32(bad_hdr + 8u64, 1104u32)?
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        port_guest_mem.wr_u32(bad_hdr + 8u64, x86_jit.STATIC_FAST_THUNK_END_OFF)?
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+        port_guest_mem.wr_u32(bad_hdr + 8u64, 1110u32)?
+        assert x86_jit.read_static_fast_thunk_addr(bad_pg, .GetCurrentThreadId) == 0u64
+
+        // Assemble bank 0 offline at `0x2000_0000_0000` (distinct from the runtime slab VA)
+        // and copy the raw words verbatim into an external RX arena simulating signed `libaot_*.dylib`.
+        let offline_base = 0x2000_0000_0000u64
+        let sb_img = x86_jit.emit_pinned_stub_bank_words(offline_base)?
+        let offline_bank = x86_jit.PinnedStubBank.from_offsets(offline_base, sb_img.offs)
+        let ft_words = x86_jit.emit_static_fast_thunk_table_words(offline_bank)
+        let ft_off_w = (x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+        let ft_end_w = (x86_jit.STATIC_FAST_THUNK_END_OFF / 4u32).to_u64()
+        assert !ft_words.is_empty() && sb_img.words.len() <= ft_off_w && ft_off_w + ft_words.len() <= ft_end_w
+
+        let aot_arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer { let _ = try aot_arena.destroy() }
+        let nop = 0xD503_201Fu32
+        let bank0_va = aot_arena.build_a64(1024u64) { mut asm =>
+            for wi in 0u64..1024u64 {
+                if wi < sb_img.words.len() {
+                    asm.emit(sb_img.words[wi])
+                } else if wi >= ft_off_w && wi < ft_off_w + ft_words.len() {
+                    asm.emit(ft_words[wi - ft_off_w])
+                } else {
+                    asm.emit(nop)
+                }
+            }
+        }?
+        let rt_bank = x86_jit.PinnedStubBank.from_offsets(bank0_va, sb_img.offs)
+        let kinds = ft_all_kinds()
+        let ft_hosts: [u64; 19] = [0u64; 19]
+        for i in 0u64..19u64 {
+            let h = x86_jit.read_static_fast_thunk_addr(bank0_va, kinds[i])
+            assert h >= bank0_va + 1108u64 && h < bank0_va + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
+            assert (h & 3u64) == 0u64
+            ft_hosts[i] = h
+        }
+
+        // Guest AOT callers:
+        // - `p_call_iat`: guarded `call qword ptr [r9]` (`41 FF 11`) + `ret`
+        // - `p_call_u`: unguarded `call qword ptr [r9]` (`lookup_call`) + `ret`
+        // - `p_jmp_iat`: `jmp qword ptr [r9]` (`41 FF 21`, `lookup_rip`)
+        // - `p_call_r10`: guarded `call r10` (`41 FF D2`, preserves all other GPRs) + `ret`
+        let p_call_iat = code_pg + 0x100u64
+        let p_call_iat_cont = p_call_iat + 3u64
+        port_guest_mem.write_from(p_call_iat, [0x41u8, 0xFFu8, 0x11u8, 0xC3u8])?
+        let p_call_u = code_pg + 0x120u64
+        let p_call_u_cont = p_call_u + 3u64
+        port_guest_mem.write_from(p_call_u, [0x41u8, 0xFFu8, 0x11u8, 0xC3u8])?
+        let p_jmp_iat = code_pg + 0x140u64
+        port_guest_mem.write_from(p_jmp_iat, [0x41u8, 0xFFu8, 0x21u8])?
+        let p_call_r10 = code_pg + 0x160u64
+        let p_call_r10_cont = p_call_r10 + 3u64
+        port_guest_mem.write_from(p_call_r10, [0x41u8, 0xFFu8, 0xD2u8, 0xC3u8])?
+
+        let dc = x86_exec.DecodeCache.with_capacity(64u64)
+        let (h_ci, b_ci, i_ci, g_ci) = sft_emit_pinned_block(p_call_iat, rt_bank, true, mut dc, mut aot_arena)?
+        let (h_cic, b_cic, i_cic, g_cic) = sft_emit_pinned_block(p_call_iat_cont, rt_bank, true, mut dc, mut aot_arena)?
+        let (h_cu, b_cu, i_cu, g_cu) = sft_emit_pinned_block(p_call_u, rt_bank, false, mut dc, mut aot_arena)?
+        let (h_cuc, b_cuc, i_cuc, g_cuc) = sft_emit_pinned_block(p_call_u_cont, rt_bank, false, mut dc, mut aot_arena)?
+        let (h_ji, b_ji, i_ji, g_ji) = sft_emit_pinned_block(p_jmp_iat, rt_bank, true, mut dc, mut aot_arena)?
+        let (h_r10, b_r10, i_r10, g_r10) = sft_emit_pinned_block(p_call_r10, rt_bank, true, mut dc, mut aot_arena)?
+        let (h_r10c, b_r10c, i_r10c, g_r10c) = sft_emit_pinned_block(p_call_r10_cont, rt_bank, true, mut dc, mut aot_arena)?
+
+        let tbl = AotCodeTable.new()
+        tbl.set_pinned(true)
+        assert tbl.insert_batch([
+            (p_call_iat, AotBlockEntry { host_addr: h_ci, chain_addr: h_ci, insn_count: i_ci, guest_bytes: g_ci, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_ci }),
+            (p_call_iat_cont, AotBlockEntry { host_addr: h_cic, chain_addr: h_cic, insn_count: i_cic, guest_bytes: g_cic, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_cic }),
+            (p_call_u, AotBlockEntry { host_addr: h_cu, chain_addr: h_cu, insn_count: i_cu, guest_bytes: g_cu, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_cu }),
+            (p_call_u_cont, AotBlockEntry { host_addr: h_cuc, chain_addr: h_cuc, insn_count: i_cuc, guest_bytes: g_cuc, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_cuc }),
+            (p_jmp_iat, AotBlockEntry { host_addr: h_ji, chain_addr: h_ji, insn_count: i_ji, guest_bytes: g_ji, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_ji }),
+            (p_call_r10, AotBlockEntry { host_addr: h_r10, chain_addr: h_r10, insn_count: i_r10, guest_bytes: g_r10, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_r10 }),
+            (p_call_r10_cont, AotBlockEntry { host_addr: h_r10c, chain_addr: h_r10c, insn_count: i_r10c, guest_bytes: g_r10c, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: b_r10c }),
+        ]) == 7u64
+        let tbl_hold = tbl.share()
+        defer { tbl_hold.release() }
+
+        let alias_a: [u64; 19] = [0u64; 19]
+        let alias_b: [u64; 19] = [0u64; 19]
+        for i in 0u64..19u64 {
+            alias_a[i] = 0xFFFF_8100_0001_0000u64 + i * 0x10u64
+            alias_b[i] = 0xFFFF_8100_0002_0000u64 + i * 0x10u64
+        }
+        let late_alias = 0xFFFF_8100_0003_0000u64
+        let plain_hook = 0xFFFF_8100_0004_0000u64
+
+        // `ic_capacity = 0` matches `port-runner`'s `make_runner_jit_state(aot_only = true, ...)`.
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        st.set_aot_table(move tbl)
+        // Invalid registrations are ignored cleanly.
+        st.register_static_fast_thunk(0u64, ft_hosts[0u64], .GetCurrentThreadId)
+        st.register_static_fast_thunk(alias_a[0u64], 0u64, .GetCurrentThreadId)
+        st.register_static_fast_thunk(alias_a[0u64], ft_hosts[0u64] + 2u64, .GetCurrentThreadId)
+        for i in 0u64..19u64 {
+            st.register_static_fast_thunk(alias_a[i], ft_hosts[i], kinds[i])
+            st.register_static_fast_thunk(alias_b[i], ft_hosts[i], kinds[i])
+        }
+        let obs = st.share()
+        defer { obs.destroy() }
+
+        let iat_va = data_pg + 0x08u64
+        let qpc_va = data_pg + 0x10u64
+        let qpf_va = data_pg + 0x20u64
+        let cs_va = data_pg + 0x40u64
+        let srw_va = data_pg + 0x80u64
+        let my_tid = ft_expected_os_tid()
+        let other_tid = if my_tid == 555u64 { 556u64 } else { 555u64 }
+        let hw_freq = port_guest_mem.cntfrq()
+        let exp_freq = if hw_freq == 0u64 { 1u64 } else { hw_freq }
+
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            for i in 0u64..19u64 {
+                let _ = eng.hooks.register(alias_a[i], "kernel32.dll", "sft_a_$i", x86_exec.HOOK_FLAG_NONE)?
+                let _ = eng.hooks.register(alias_b[i], "ntdll.dll", "sft_b_$i", x86_exec.HOOK_FLAG_NONE)?
+            }
+            let _ = eng.hooks.register(late_alias, "kernelbase.dll", "sft_late", x86_exec.HOOK_FLAG_NONE)?
+            let _ = eng.hooks.register(plain_hook, "kernel32.dll", "plain_hook", x86_exec.HOOK_FLAG_NONE)?
+
+            let host_calls: u64 = 0u64
+            let cpu = x86_cpu.Cpu.new()
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_TID, 0x0000_0007_8765_4321u64)?
+            port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_PID, 0u64)?
+            obs.set_fast_thunk_pid(9001u32)
+            obs.set_fast_thunk_tls_mask(1u64 << 5u64)
+
+            // Cold `jit_table` hit -> `ic_table` fill -> warm `ic_table` hit across all 19 kinds (`blocks_entered == 1`).
+            for i in 0u64..19u64 {
+                if i == 8u64 && hw_freq != 24_000_000u64 {
+                    continue
+                }
+                state_invalidate_stub_rt_for_test(obs)
+                for pass in 0u64..2u64 {
+                    let target = alias_a[i]
+                    port_guest_mem.wr_u64(iat_va, target)?
+                    if pass == 0u64 {
+                        assert state_stub_ic_entry_for_test(obs, p_call_iat, target) == 0u64
+                    } else {
+                        assert state_stub_ic_entry_for_test(obs, p_call_iat, target) == ft_hosts[i]
+                    }
+                    let arg0: u64 = 0u64
+                    let arg1: u64 = 0u64
+                    if i == 3u64 {
+                        arg0 = 0x42u64
+                        port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, teb_pg)
+                        port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, 0u64)
+                    } else if i == 4u64 {
+                        arg0 = 5u64
+                        port_guest_mem.wr_u32(teb_pg + FT_TEST_TEB_LAST_ERR, 0x77u32)?
+                        port_guest_mem.wr_u64(teb_pg + FT_TEST_TEB_TLS + 5u64 * 8u64, 0x1122_3344_5566_7788u64)?
+                        port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, teb_pg)
+                        port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, 0x77u64)
+                    } else if i == 5u64 {
+                        arg0 = 5u64
+                        arg1 = 0x9988_7766_5544_3322u64
+                    } else if i == 6u64 {
+                        arg0 = qpc_va
+                        port_guest_mem.wr_u64(qpc_va, 0u64)?
+                    } else if i == 7u64 {
+                        arg0 = qpf_va
+                        port_guest_mem.wr_u64(qpf_va, 0u64)?
+                    } else if i == 9u64 || i == 11u64 {
+                        arg0 = cs_va
+                        port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0xFFFF_FFFFu32)?
+                        port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 0u32)?
+                        port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, 0u64)?
+                    } else if i == 10u64 {
+                        arg0 = cs_va
+                        port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0u32)?
+                        port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 1u32)?
+                        port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, my_tid)?
+                    } else if i == 12u64 || i == 13u64 || i == 15u64 || i == 16u64 {
+                        arg0 = srw_va
+                        port_guest_mem.wr_u64(srw_va, 0u64)?
+                    } else if i == 14u64 {
+                        arg0 = srw_va
+                        port_guest_mem.wr_u64(srw_va, FT_TEST_SRW_EXCL)?
+                    } else if i == 17u64 {
+                        arg0 = srw_va
+                        port_guest_mem.wr_u64(srw_va, 1u64)?
+                    }
+
+                    cpu.reset()
+                    cpu.write_gpr(.RSP, rsp_top)
+                    cpu.jx.teb = teb_pg
+                    cpu.jx.switch_yield_ctr = 0u32
+                    let .Returned { rax, .. } = eng.call_guest_jit(
+                        mut cpu,
+                        p_call_iat,
+                        x86_exec.GuestArgs.regs(arg0, arg1, 0u64, iat_va),
+                        64u64,
+                    ) { _c, mut _u =>
+                        host_calls += 1u64
+                        .Return { rax: 0u64 }
+                    }? else {
+                        assert false
+                        return
+                    }
+                    assert host_calls == 0u64
+                    assert eng.last_jit_stats().blocks_entered == 1u64
+                    assert eng.last_jit_stats().interp_insns == 0u64
+                    assert eng.jit.capacity_bytes() == 0u64
+                    assert obs.cached_blocks() == 0u64
+                    assert state_stub_info_for_test(obs).1 == 0u64
+
+                    if i == 0u64 {
+                        assert rax == 0x8765_4321u64
+                    } else if i == 1u64 {
+                        assert rax == 9001u64
+                    } else if i == 2u64 {
+                        assert rax == 0u64
+                    } else if i == 3u64 {
+                        assert port_guest_mem.rd_u32(teb_pg + FT_TEST_TEB_LAST_ERR)? == 0x42u32
+                        assert port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR) == 0x42u64
+                    } else if i == 4u64 {
+                        assert rax == 0x1122_3344_5566_7788u64
+                        assert port_guest_mem.rd_u32(teb_pg + FT_TEST_TEB_LAST_ERR)? == 0u32
+                        assert port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR) == 0u64
+                    } else if i == 5u64 {
+                        assert rax == 1u64
+                        assert port_guest_mem.rd_u64(teb_pg + FT_TEST_TEB_TLS + 5u64 * 8u64)? == 0x9988_7766_5544_3322u64
+                    } else if i == 6u64 {
+                        assert rax == 1u64 && port_guest_mem.rd_u64(qpc_va)? > 0u64
+                    } else if i == 7u64 {
+                        assert rax == 1u64 && port_guest_mem.rd_u64(qpf_va)? == exp_freq
+                    } else if i == 9u64 {
+                        assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == my_tid
+                        assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_REC)? == 1u32
+                    } else if i == 10u64 {
+                        assert port_guest_mem.rd_u32(cs_va + FT_TEST_CS_LOCK)? == 0xFFFF_FFFFu32
+                        assert port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == 0u64
+                    } else if i == 11u64 {
+                        assert rax == 1u64 && port_guest_mem.rd_u64(cs_va + FT_TEST_CS_OWNER)? == my_tid
+                    } else if i == 12u64 {
+                        assert port_guest_mem.rd_u64(srw_va)? == FT_TEST_SRW_EXCL
+                    } else if i == 13u64 {
+                        assert rax == 1u64 && port_guest_mem.rd_u64(srw_va)? == FT_TEST_SRW_EXCL
+                    } else if i == 14u64 {
+                        assert port_guest_mem.rd_u64(srw_va)? == 0u64
+                    } else if i == 15u64 {
+                        assert port_guest_mem.rd_u64(srw_va)? == 1u64
+                    } else if i == 16u64 {
+                        assert rax == 1u64 && port_guest_mem.rd_u64(srw_va)? == 1u64
+                    } else if i == 17u64 {
+                        assert port_guest_mem.rd_u64(srw_va)? == 0u64
+                    } else if i == 18u64 {
+                        assert rax == 1u64 && cpu.jx.switch_yield_ctr == 1u32
+                    }
+                }
+            }
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, saved_teb_slot)
+            port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, saved_err_slot)
+
+            // Verify second alias via `lookup_call` (unguarded) and `lookup_rip` (`jmp [r9]`),
+            // plus `set_fast_thunk_qpc_freq` override after `stub_rt` exists.
+            port_guest_mem.wr_u64(iat_va, alias_b[0u64])?
+            for entry in [p_call_u, p_jmp_iat] {
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, entry, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0x8765_4321u64, .. }
+                assert host_calls == 0u64
+                assert eng.last_jit_stats().blocks_entered == 1u64
+                assert eng.last_jit_stats().interp_insns == 0u64
+            }
+            obs.set_fast_thunk_qpc_freq(12_345_678u64)
+            port_guest_mem.wr_u64(iat_va, alias_b[7u64])?
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, p_call_iat, x86_exec.GuestArgs.regs(qpf_va, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 1u64, .. }
+            assert port_guest_mem.rd_u64(qpf_va)? == 12_345_678u64
+
+            // `obs.clear()` and late registration after `stub_rt` exists both re-populate without `MAP_JIT`.
+            obs.clear()
+            obs.register_static_fast_thunk(late_alias, ft_hosts[1u64], .GetCurrentProcessId)
+            port_guest_mem.wr_u64(iat_va, late_alias)?
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut cpu, p_call_iat, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 9001u64, .. }
+            assert host_calls == 0u64
+            assert eng.last_jit_stats().blocks_entered == 1u64
+
+            // `W6-H3`: un-registered host hook is never inserted into `jit_table` and never writes `[RSP - 8]`.
+            let canary = 0xCAFE_1234_5678_9ABCu64
+            let canary_addr = rsp_top - 48u64
+            port_guest_mem.wr_u64(canary_addr, canary)?
+            port_guest_mem.wr_u64(iat_va, plain_hook)?
+            let plain_hits: u64 = 0u64
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, p_call_iat, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { call, mut c =>
+                plain_hits += 1u64
+                assert call.target_va == plain_hook
+                assert (try port_guest_mem.rd_u64(c.read_gpr(.RSP) - 8u64)).unwrap_or(0u64) == canary
+                .Return { rax: 0x777u64 }
+            }? is .Returned { rax: 0x777u64, .. }
+            assert plain_hits == 1u64
+            assert port_guest_mem.rd_u64(canary_addr)? == canary
+
+            // Bailout path on BOTH aliased `guest_va`s: verify raw `BlockExitReason.Call` + `[RSP] = ret_rip`
+            // and full pinned GPR preservation, plus `ExecEngine.call_guest_jit` `.HostCall` routing.
+            obs.set_fast_thunk_pid(0u32)
+            obs.set_fast_thunk_tls_mask(1u64 << 3u64)
+            let raw_rt = x86_jit.StubRuntime.new(x86_jit.StubRuntimeConfig {
+                enable_ic: true
+                enable_ras: true
+                jit_sets: x86_jit.STUB_JIT_DEFAULT_SETS
+            })?
+            defer raw_rt.destroy()
+            raw_rt.bind_pinned_bank(rt_bank)
+            raw_rt.set_fast_pid(0u32)
+            raw_rt.set_fast_os_tid(my_tid)
+            raw_rt.set_fast_tls_mask(1u64 << 3u64)
+            for i in 0u64..19u64 {
+                if i == 8u64 && hw_freq == 24_000_000u64 {
+                    continue
+                }
+                assert raw_rt.invalidate_all()
+                raw_rt.insert_jit(alias_a[i], ft_hosts[i])
+                raw_rt.insert_jit(alias_b[i], ft_hosts[i])
+                let b_teb = teb_pg
+                let b_rcx: u64 = 0xAA00u64 + i
+                let b_rdx: u64 = 0xBB00u64 + i
+                let b_yield: u32 = 0u32
+                if i <= 3u64 {
+                    b_teb = 0u64
+                } else if i == 4u64 || i == 5u64 {
+                    b_rcx = 64u64
+                } else if i == 6u64 || i == 7u64 {
+                    b_rcx = 0u64
+                } else if i == 9u64 || i == 10u64 {
+                    b_rcx = cs_va
+                    port_guest_mem.wr_u32(cs_va + FT_TEST_CS_LOCK, 0u32)?
+                    port_guest_mem.wr_u32(cs_va + FT_TEST_CS_REC, 1u32)?
+                    port_guest_mem.wr_u64(cs_va + FT_TEST_CS_OWNER, other_tid)?
+                } else if i == 11u64 {
+                    b_rcx = cs_va + 4u64
+                } else if i == 12u64 {
+                    b_rcx = srw_va
+                    port_guest_mem.wr_u64(srw_va, 1u64)?
+                } else if i == 13u64 || i == 16u64 {
+                    b_rcx = srw_va + 4u64
+                } else if i == 14u64 {
+                    b_rcx = srw_va
+                    port_guest_mem.wr_u64(srw_va, FT_TEST_SRW_EXCL | FT_TEST_SRW_WAIT)?
+                } else if i == 15u64 {
+                    b_rcx = srw_va
+                    port_guest_mem.wr_u64(srw_va, FT_TEST_SRW_EXCL)?
+                } else if i == 17u64 {
+                    b_rcx = srw_va
+                    port_guest_mem.wr_u64(srw_va, 0u64)?
+                } else if i == 18u64 {
+                    b_yield = 63u32
+                }
+                for target in [alias_a[i], alias_b[i], alias_a[i]] {
+                    sft_run_raw_alias_bail(
+                        rt_bank.enter(), h_r10, p_call_r10_cont, target,
+                        cpu_pg, raw_rt.ctx_addr(), rsp_top, b_teb, b_rcx, b_rdx, b_yield,
+                    )?
+                    sft_run_engine_alias_bail(
+                        mut eng, p_call_r10, p_call_r10_cont, target,
+                        rsp_top, b_teb, b_rcx, b_rdx, b_yield,
+                    )?
+                }
+            }
+            assert eng.jit.capacity_bytes() == 0u64
+            assert obs.cached_blocks() == 0u64
+            assert state_stub_info_for_test(obs).1 == 0u64
+        }
+    }
+}

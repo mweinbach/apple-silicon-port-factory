@@ -37,6 +37,24 @@ namespace x86_jit
 /// Maximum 32-bit ARM64 instruction words emitted for one fast-thunk stub.
 pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
 
+/// Total number of `FastThunkKind` variants in the static PIC fast-thunk table.
+pub const FAST_THUNK_COUNT: u32 = 19u32
+
+/// Byte offset inside bank 0 (`4096` B) where the static PIC fast-thunk table begins
+/// (past `PinnedStubBank`'s 241 words = `964` B).
+pub const STATIC_FAST_THUNK_BANK_OFF: u32 = 1024u32
+
+/// Exclusive end byte offset inside bank 0 for the static PIC fast-thunk table
+/// (strictly before the 3-word host-transfer GOT veneer at `4080..4096`).
+pub const STATIC_FAST_THUNK_END_OFF: u32 = 4080u32
+
+/// Little-endian 4-byte magic (`"APFT"`) starting the static PIC fast-thunk table header.
+pub const STATIC_FAST_THUNK_MAGIC: u32 = 0x5446_5041u32
+
+priv const STATIC_FAST_THUNK_HEADER_WORDS: u32 = 2u32 + FAST_THUNK_COUNT
+priv const STATIC_FAST_THUNK_MIN_OFF: u32 = STATIC_FAST_THUNK_BANK_OFF + STATIC_FAST_THUNK_HEADER_WORDS * 4u32
+priv const STATIC_FAST_THUNK_MAX_WORDS: u64 = ((STATIC_FAST_THUNK_END_OFF - STATIC_FAST_THUNK_BANK_OFF) / 4u32).to_u64()
+
 priv const FT_RAX: u32 = 19u32
 priv const FT_RCX: u32 = 20u32
 priv const FT_RDX: u32 = 21u32
@@ -80,6 +98,57 @@ pub enum FastThunkKind {
     SwitchToThread
 }
 
+/// Return the dense table index (`0..19`) for `k` in the static PIC fast-thunk table.
+pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
+    match k {
+        .GetCurrentThreadId => 0u32
+        .GetCurrentProcessId => 1u32
+        .GetLastError => 2u32
+        .SetLastError => 3u32
+        .TlsGetValue => 4u32
+        .TlsSetValue => 5u32
+        .QueryPerformanceCounter => 6u32
+        .QueryPerformanceFrequency => 7u32
+        .GetTickCount64 => 8u32
+        .EnterCriticalSection => 9u32
+        .LeaveCriticalSection => 10u32
+        .TryEnterCriticalSection => 11u32
+        .AcquireSRWLockExclusive => 12u32
+        .TryAcquireSRWLockExclusive => 13u32
+        .ReleaseSRWLockExclusive => 14u32
+        .AcquireSRWLockShared => 15u32
+        .TryAcquireSRWLockShared => 16u32
+        .ReleaseSRWLockShared => 17u32
+        .SwitchToThread => 18u32
+    }
+}
+
+/// Map a dense table index (`0..19`) back to its `FastThunkKind`.
+pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
+    match i {
+        0u32 => .Some(.GetCurrentThreadId)
+        1u32 => .Some(.GetCurrentProcessId)
+        2u32 => .Some(.GetLastError)
+        3u32 => .Some(.SetLastError)
+        4u32 => .Some(.TlsGetValue)
+        5u32 => .Some(.TlsSetValue)
+        6u32 => .Some(.QueryPerformanceCounter)
+        7u32 => .Some(.QueryPerformanceFrequency)
+        8u32 => .Some(.GetTickCount64)
+        9u32 => .Some(.EnterCriticalSection)
+        10u32 => .Some(.LeaveCriticalSection)
+        11u32 => .Some(.TryEnterCriticalSection)
+        12u32 => .Some(.AcquireSRWLockExclusive)
+        13u32 => .Some(.TryAcquireSRWLockExclusive)
+        14u32 => .Some(.ReleaseSRWLockExclusive)
+        15u32 => .Some(.AcquireSRWLockShared)
+        16u32 => .Some(.TryAcquireSRWLockShared)
+        17u32 => .Some(.ReleaseSRWLockShared)
+        18u32 => .Some(.SwitchToThread)
+        _ => .None
+    }
+}
+
 /// Emitted fast-thunk placement record (32 bytes, `Copy`).
 @derive(Copy, Eq, Hash, Show)
 pub struct FastThunkEntry {
@@ -113,6 +182,12 @@ priv fn ft_emit_bail_tail(mut a: a64_encode.Asm, guest_va: u64, exit_va: u64) {
     ft_jump_stub(mut a, exit_va, STUB_CTX_OFF_STUB_EXIT)
 }
 
+priv fn ft_emit_pic_bail_tail(mut a: a64_encode.Asm, exit_va: u64) {
+    a.mov_rr(true, 0u32, 16u32)
+    a.movz(false, 6u32, BlockExitReason.Call.to_u64().to_u32(), 0u32)
+    ft_jump_stub(mut a, exit_va, STUB_CTX_OFF_STUB_EXIT)
+}
+
 priv fn ft_emit_cntvct_ordered(mut a: a64_encode.Asm, dst: u32, cpu_feats: u32) {
     if (cpu_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32 {
         a.dsb_ishld()
@@ -134,20 +209,24 @@ priv fn ft_bind_all(mut a: a64_encode.Asm, bails: Vec<u64>) {
     }
 }
 
-/// Emit the zero-spill pinned-ABI ARM64 fast thunk for `(guest_va, kind)` into `a`
-/// (anchored at `a.vbase()`), targeting `bank.ret_ras()` / `bank.exit()`.
-/// Returns the number of 32-bit words appended.
-pub fn emit_fast_thunk_into(
+priv fn emit_fast_thunk_impl(
     mut a: a64_encode.Asm,
     guest_va: u64,
     kind: FastThunkKind,
     bank: PinnedStubBank,
     cpu_feats: u32,
+    pic: bool,
 ) -> u32 {
     let start = a.pos()
     let ret_ras = bank.ret_ras()
     let exit_va = bank.exit()
     let bails: Vec<u64> = []
+    if pic {
+        // Indirect dispatch (`probe_only` / `lookup_rip` / `lookup_call`) passes
+        // `guest_va` in `x0`. None of the 19 arms below, `stub_and_imm64`, or
+        // `ft_jump_stub` writes `x16`, so `x16` stays live until the bail tail.
+        a.mov_rr(true, 16u32, 0u32)
+    }
 
     match kind {
         .GetCurrentThreadId => {
@@ -430,9 +509,110 @@ pub fn emit_fast_thunk_into(
 
     if !bails.is_empty() {
         ft_bind_all(mut a, bails)
-        ft_emit_bail_tail(mut a, guest_va, exit_va)
+        if pic {
+            ft_emit_pic_bail_tail(mut a, exit_va)
+        } else {
+            ft_emit_bail_tail(mut a, guest_va, exit_va)
+        }
     }
     (a.pos() - start).to_u32()
+}
+
+/// Emit the zero-spill pinned-ABI ARM64 fast thunk for `(guest_va, kind)` into `a`
+/// (anchored at `a.vbase()`), targeting `bank.ret_ras()` / `bank.exit()`.
+/// Returns the number of 32-bit words appended.
+pub fn emit_fast_thunk_into(
+    mut a: a64_encode.Asm,
+    guest_va: u64,
+    kind: FastThunkKind,
+    bank: PinnedStubBank,
+    cpu_feats: u32,
+) -> u32 {
+    emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false)
+}
+
+/// Assemble the position-independent 19-entry fast-thunk table anchored at
+/// `bank.base + STATIC_FAST_THUNK_BANK_OFF` with portable `cpu_feats = 0`.
+///
+/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[18]]`
+/// (21 `u32` words) followed immediately by the 19 PIC thunk bodies, where each
+/// `off[i]` is a 4-byte-aligned byte offset from `bank.base` in `[1108, 4080)`.
+/// Each thunk expects `x0 = guest_va` on entry (as supplied by `probe_only`,
+/// `lookup_rip`, and `lookup_call`) and must never be targeted by a direct `B`
+/// chain slot that skips setting `x0`. Returns an empty `Vec` if `bank` is
+/// invalid or the emitted table overflows `STATIC_FAST_THUNK_BANK_OFF..STATIC_FAST_THUNK_END_OFF`.
+pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
+    if !bank.is_valid()
+        || (bank.base & 3u64) != 0u64
+        || bank.byte_len() > STATIC_FAST_THUNK_BANK_OFF.to_u64()
+        || bank.base > std.u64.MAX - STATIC_FAST_THUNK_END_OFF.to_u64()
+    {
+        return []
+    }
+    let table_vbase = bank.base + STATIC_FAST_THUNK_BANK_OFF.to_u64()
+    let a = a64_encode.Asm.new(table_vbase, STATIC_FAST_THUNK_MAX_WORDS)
+    for _ in 0u32..STATIC_FAST_THUNK_HEADER_WORDS {
+        a.emit(0u32)
+    }
+    let offs: [u32; 19] = [0u32; 19]
+    for i in 0u32..FAST_THUNK_COUNT {
+        let .Some(kind) = FastThunkKind.from_index(i) else {
+            return []
+        }
+        let off_bytes = STATIC_FAST_THUNK_BANK_OFF.to_u64() + a.pos() * 4u64
+        if off_bytes < STATIC_FAST_THUNK_MIN_OFF.to_u64()
+            || off_bytes >= STATIC_FAST_THUNK_END_OFF.to_u64()
+            || (off_bytes & 3u64) != 0u64
+        {
+            return []
+        }
+        offs[i.to_u64()] = off_bytes.to_u32()
+        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, 0u32, true)
+        if emitted == 0u32 || a.overflow() {
+            return []
+        }
+    }
+    if a.overflow() || a.pos() > STATIC_FAST_THUNK_MAX_WORDS {
+        return []
+    }
+    let words = a.into_words()
+    words[0u64] = STATIC_FAST_THUNK_MAGIC
+    words[1u64] = FAST_THUNK_COUNT
+    for i in 0u64..FAST_THUNK_COUNT.to_u64() {
+        words[2u64 + i] = offs[i]
+    }
+    words
+}
+
+/// Read and validate the static PIC fast-thunk entry host VA for `kind` from a
+/// mapped bank 0 starting at `code_base` (caller must ensure at least
+/// `STATIC_FAST_THUNK_END_OFF` bytes are readable at `code_base`). Returns `0`
+/// if `code_base`, the header magic/count, or the stored offset is invalid.
+pub fn read_static_fast_thunk_addr(
+    code_base: u64,
+    kind: FastThunkKind,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if code_base == 0u64
+        || (code_base & 3u64) != 0u64
+        || code_base > std.u64.MAX - STATIC_FAST_THUNK_END_OFF.to_u64()
+    {
+        return 0u64
+    }
+    let hdr = code_base + STATIC_FAST_THUNK_BANK_OFF.to_u64()
+    let magic = port_guest_mem.GuestMemSys.rd_u32(hdr)
+    let count = port_guest_mem.GuestMemSys.rd_u32(hdr + 4u64)
+    if magic != STATIC_FAST_THUNK_MAGIC || count != FAST_THUNK_COUNT {
+        return 0u64
+    }
+    let idx = kind.to_index()
+    if idx >= count {
+        return 0u64
+    }
+    let off = port_guest_mem.GuestMemSys.rd_u32(hdr + 8u64 + idx.to_u64() * 4u64)
+    if off < STATIC_FAST_THUNK_MIN_OFF || off >= STATIC_FAST_THUNK_END_OFF || (off & 3u32) != 0u32 {
+        return 0u64
+    }
+    code_base + off.to_u64()
 }
 
 /// Emit one pinned-ABI inline fast thunk into `arena` under strict W^X.
