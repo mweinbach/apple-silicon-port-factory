@@ -42,6 +42,8 @@ priv fn try_lower_bit_cmov(
         .Btc => .Some(lower_bit_test(mut em, ins, 3u8, done_count))
         .Rol => .Some(lower_rotate(mut em, ins, false))
         .Ror => .Some(lower_rotate(mut em, ins, true))
+        .Rcl => .Some(lower_rotate_carry(mut em, ins, false))
+        .Rcr => .Some(lower_rotate_carry(mut em, ins, true))
         .Shld => .Some(lower_double_shift(mut em, ins, false))
         .Shrd => .Some(lower_double_shift(mut em, ins, true))
         _ => .None
@@ -567,5 +569,134 @@ priv fn lower_double_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, is_right: b
     } else if live_out == 0u8 {
         em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
     }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// RCL / RCR (8/16/32/64, `CL` or `imm8`)
+// ---------------------------------------------------------------------------
+
+priv fn rcl_rcr_eff_imm(raw: u64, bits: u32) -> u64 {
+    let cnt_mask: u64 = if bits == 64u32 { 63u64 } else { 31u64 }
+    let r = raw & 0xFFu64 & cnt_mask
+    if r == 0u64 {
+        return 0u64
+    }
+    match bits {
+        8u32 => r % 9u64
+        16u32 => r % 17u64
+        _ => r
+    }
+}
+
+priv fn lower_rotate_carry(mut em: Emitter, ins: x86_ir.DecodedInsn, is_right: bool) -> LowerStep {
+    if ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_int_op(ins, 0u8, true, false) is .Some(r) {
+        return .Bailout(r)
+    }
+    let op1 = ins.op(1u8)
+    let is_imm = op1.kind == .Imm
+    if !is_imm && (op1.kind != .Reg || op1.reg != .CL) {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return .Bailout(.UnsupportedWidth { bits })
+    }
+    let op0 = ins.op(0u8)
+    if is_imm {
+        let eff = rcl_rcr_eff_imm(op1.imm, bits)
+        if eff == 0u64 {
+            emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+            if bits == 32u32 && op0.kind == .Reg {
+                emit_store_gpr(mut em, op0.reg, R_T0)
+            }
+            return .Continue
+        }
+    }
+    let live_out = em.cur_live_out
+    let need_co = live_out & (F_CF | F_OF)
+    // Read `CF` into `R_T2` without clobbering `NZCV`, then flush `need_co` for the dynamic
+    // zero-count path so both paths leave `need_co` in `Cpu`.
+    emit_flag_to_reg(mut em, F_CF, R_T2)
+    if !is_imm && need_co != 0u8 {
+        flush_flags(mut em, need_co)
+    }
+    emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
+    emit_zext(mut em, R_T0, bits)
+
+    let skip_br: u64 = 0u64
+    if is_imm {
+        let eff = rcl_rcr_eff_imm(op1.imm, bits)
+        em.a.mov_imm(false, R_T1, eff)
+    } else {
+        let cnt_mask: u64 = if bits == 64u32 { 63u64 } else { 31u64 }
+        emit_load_gpr(mut em, .CL, R_T1)
+        emit_logic_imm(mut em, false, 0u32, R_T1, R_T1, cnt_mask, R_TMP)
+        if bits == 8u32 || bits == 16u32 {
+            let modulus: u32 = if bits == 8u32 { 9u32 } else { 17u32 }
+            let rlp = em.a.pos()
+            em.a.addsub_ri(.W32, .Sub, .No, R_T3, R_T1, modulus, .Lsl0)
+            let rdone = em.a.tbnz(R_T3, 31u32)
+            em.a.mov_rr(false, R_T1, R_T3)
+            let rback = em.a.b()
+            em.a.patch(rback, rlp)
+            em.a.bind(rdone)
+        }
+        skip_br = em.a.cbz(false, R_T1)
+    }
+
+    let top = bits - 1u32
+    let lp = em.a.pos()
+    if is_right {
+        em.a.ubfx(R_T3, R_T0, 0u32, 1u32)
+        em.a.lsr_i(true, R_T0, R_T0, 1u32)
+        em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T2, 0u32, top)
+        em.a.mov_rr(false, R_T2, R_T3)
+    } else {
+        em.a.ubfx(R_T3, R_T0, top, 1u32)
+        em.a.lsl_i(true, R_T0, R_T0, 1u32)
+        em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T2, 0u32, 0u32)
+        emit_zext(mut em, R_T0, bits)
+        em.a.mov_rr(false, R_T2, R_T3)
+    }
+    em.a.addsub_ri(.W32, .Sub, .No, R_T1, R_T1, 1u32, .Lsl0)
+    let back = em.a.cbnz(false, R_T1)
+    em.a.patch(back, lp)
+
+    store_op0_reuse_addr(mut em, ins, bits, R_T0)
+    if need_co != 0u8 {
+        let cpu_r = em.cpu_reg()
+        if (need_co & F_CF) != 0u8 {
+            em.a.str(8u32, R_T2, cpu_r, O_CF)
+        }
+        if (need_co & F_OF) != 0u8 {
+            em.a.ubfx(R_T3, R_T0, top, 1u32)
+            if is_right {
+                em.a.ubfx(R_T4, R_T0, top - 1u32, 1u32)
+                em.a.logic_rr(false, 2u32, R_T4, R_T3, R_T4, 0u32, 0u32)
+            } else {
+                em.a.logic_rr(false, 2u32, R_T4, R_T3, R_T2, 0u32, 0u32)
+            }
+            em.a.str(8u32, R_T4, cpu_r, O_OF)
+        }
+    }
+    if !is_imm {
+        if bits == 32u32 && op0.kind == .Reg {
+            let done = em.a.b()
+            em.a.bind(skip_br)
+            emit_store_gpr(mut em, op0.reg, R_T0)
+            em.a.bind(done)
+        } else {
+            em.a.bind(skip_br)
+        }
+    }
+    em.flags.host = clear_f(em.flags.host, F_CF | F_OF)
+    if em.flags.host == 0u8 {
+        em.flags.src = .None
+    }
+    em.flags.mem = clear_f(em.flags.mem, F_CF | F_OF) | need_co
     .Continue
 }

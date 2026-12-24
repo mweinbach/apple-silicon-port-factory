@@ -362,7 +362,26 @@ test "pure compile block honest bailouts and mixed prefix termination" {
     assert (compile_block([rep_movsb], opts)?).insn_count == 1u32
 
     let repne_scasb = x86_decode_mini.decode([0xF2u8, 0xAEu8], 0x10A0u64)?
-    assert (compile_block_outcome([repne_scasb], opts)?) is .Bailout { at_rip: 0x10A0u64, reason: .UnsupportedPrefix { .. } }
+    assert (compile_block([repne_scasb], opts)?).insn_count == 1u32
+
+    let repne_add = x86_ir.DecodedInsn {
+        ip: 0x10A4u64
+        len: 4u8
+        mnemonic: .Add
+        op_count: 2u8
+        ops: [x86_ir.Operand.reg(.RAX), x86_ir.Operand.reg(.RBX), x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: .Next
+        cond: .None
+        flags: x86_ir.InsnFlags.REPNE
+        op_size_bits: 64u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+    assert (compile_block_outcome([repne_add], opts)?) is .Bailout { at_rip: 0x10A4u64, reason: .UnsupportedPrefix { .. } }
 
     let xchg_m = x86_decode_mini.decode([0x48u8, 0x87u8, 0x18u8], 0x10B0u64)?
     assert (compile_block([xchg_m], opts)?).insn_count == 1u32

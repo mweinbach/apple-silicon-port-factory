@@ -1,0 +1,640 @@
+/// Extended crypto, carry-less multiply, GFNI, and SSE4.2/AVX packed string
+/// comparison lowering (`lower_crypto_ext`).
+///
+/// Covers:
+/// - `(v)pclmulqdq` (128 & 256, gated on `CPU_FEAT_PMULL`).
+/// - `(v)aeskeygenassist` (128, gated on `CPU_FEAT_AES`).
+/// - `sha1msg1`, `sha1msg2`, `sha1nexte`, `sha1rnds4` (128, gated on `CPU_FEAT_SHA1`).
+/// - `(v)gf2p8mulb`, `(v)gf2p8affineqb`, `(v)gf2p8affineinvqb` (128 & 256, portable NEON).
+/// - `(v)pcmpestri`, `(v)pcmpestri64`, `(v)pcmpestrm`, `(v)pcmpestrm64`,
+///   `(v)pcmpistri`, `(v)pcmpistrm` (128, inline loop on 32-byte stack scratch).
+namespace x86_jit
+
+priv fn try_lower_crypto_legacy(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> Option<LowerStep> {
+    match ins.mnemonic {
+        .Pclmulqdq => .Some(lower_sse_pclmul(mut em, ins, done_count))
+        .Aeskeygenassist => .Some(lower_aeskeygenassist(mut em, ins, false, done_count))
+        .Sha1rnds4 => .Some(lower_sha1rnds4(mut em, ins, done_count))
+        .Sha1nexte => .Some(lower_sha1_bin(mut em, ins, 0u8, done_count))
+        .Sha1msg1 => .Some(lower_sha1_bin(mut em, ins, 1u8, done_count))
+        .Sha1msg2 => .Some(lower_sha1_bin(mut em, ins, 2u8, done_count))
+        .Gf2p8mulb => .Some(lower_sse_gfni(mut em, ins, 0u8, done_count))
+        .Gf2p8affineqb => .Some(lower_sse_gfni(mut em, ins, 1u8, done_count))
+        .Gf2p8affineinvqb => .Some(lower_sse_gfni(mut em, ins, 2u8, done_count))
+        .Pcmpestri => .Some(lower_pcmpstr(mut em, ins, true, false, false, false, done_count))
+        .Pcmpestri64 => .Some(lower_pcmpstr(mut em, ins, true, false, true, false, done_count))
+        .Pcmpestrm => .Some(lower_pcmpstr(mut em, ins, true, true, false, false, done_count))
+        .Pcmpestrm64 => .Some(lower_pcmpstr(mut em, ins, true, true, true, false, done_count))
+        .Pcmpistri => .Some(lower_pcmpstr(mut em, ins, false, false, false, false, done_count))
+        .Pcmpistrm => .Some(lower_pcmpstr(mut em, ins, false, true, false, false, done_count))
+        _ => .None
+    }
+}
+
+priv fn try_lower_crypto_vex(mut em: Emitter, ins: x86_ir.DecodedInsn) -> Option<LowerStep> {
+    match ins.mnemonic {
+        .Vpclmulqdq => .Some(lower_vex_pclmul(mut em, ins))
+        .Vaeskeygenassist => .Some(lower_aeskeygenassist(mut em, ins, true, 0u32))
+        .Vgf2p8mulb => .Some(lower_vex_gfni(mut em, ins, 0u8))
+        .Vgf2p8affineqb => .Some(lower_vex_gfni(mut em, ins, 1u8))
+        .Vgf2p8affineinvqb => .Some(lower_vex_gfni(mut em, ins, 2u8))
+        .Vpcmpestri => .Some(lower_pcmpstr(mut em, ins, true, false, false, true, 0u32))
+        .Vpcmpestri64 => .Some(lower_pcmpstr(mut em, ins, true, false, true, true, 0u32))
+        .Vpcmpestrm => .Some(lower_pcmpstr(mut em, ins, true, true, false, true, 0u32))
+        .Vpcmpestrm64 => .Some(lower_pcmpstr(mut em, ins, true, true, true, true, 0u32))
+        .Vpcmpistri => .Some(lower_pcmpstr(mut em, ins, false, false, false, true, 0u32))
+        .Vpcmpistrm => .Some(lower_pcmpstr(mut em, ins, false, true, false, true, 0u32))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `(v)pclmulqdq` (gated on `CPU_FEAT_PMULL`)
+// ---------------------------------------------------------------------------
+
+priv fn emit_pclmul_128(mut em: Emitter, vd: u32, va: u32, vb: u32, imm: u8) {
+    if (imm & 0x01u8) != 0u8 {
+        em.a.v_ext(V_T6, va, va, 8u32)
+    } else {
+        em.a.v_mov(V_T6, va)
+    }
+    if (imm & 0x10u8) != 0u8 {
+        em.a.v_ext(V_T7, vb, vb, 8u32)
+    } else {
+        em.a.v_mov(V_T7, vb)
+    }
+    em.a.v_pmull_1q(vd, V_T6, V_T7)
+}
+
+priv fn lower_sse_pclmul(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if !opts_has_pmull(em.opts) {
+        return .Bailout(.UnsupportedMnemonic { mnemonic: .Pclmulqdq })
+    }
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm = (ins.op(2u8).imm & 0xFFu64).to_u8()
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    emit_pclmul_128(mut em, V_T2, va, vb, imm)
+    emit_store_xmm128(mut em, d, V_T2)
+    .Continue
+}
+
+priv fn lower_vex_pclmul(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+    if !opts_has_pmull(em.opts) {
+        return .Bailout(.UnsupportedMnemonic { mnemonic: .Vpclmulqdq })
+    }
+    let (d, s1, is_256, is_mem, s2) = match validate_vex_3op_vec(ins, true) {
+        .Ok(t) => t
+        .Err(r) => return .Bailout(r)
+    }
+    let imm = (ins.op(3u8).imm & 0xFFu64).to_u8()
+    let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T4)
+    let va = emit_read_xmm128_reg(mut em, s1, V_T0)
+    emit_pclmul_128(mut em, V_T2, va, vb, imm)
+    emit_store_xmm128(mut em, d, V_T2)
+    if is_256 {
+        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        emit_pclmul_128(mut em, V_T2, V_T0, V_T4, imm)
+        emit_store_ymm_hi_sync(mut em, d, V_T2)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// `(v)aeskeygenassist` (gated on `CPU_FEAT_AES`)
+// ---------------------------------------------------------------------------
+
+priv fn lower_aeskeygenassist(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_vex: bool,
+    done_count: u32,
+) -> LowerStep {
+    if !opts_has_aes(em.opts) {
+        return .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })
+    }
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm = ins.op(2u8).imm & 0xFFu64
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, !is_vex, done_count)
+    em.a.v_mov(V_T6, vb)
+    em.a.v_zero(V_T7)
+    em.a.v_aese(V_T6, V_T7)
+    emit_load_mask128(mut em, V_T7, 0x040B_0E01_0B0E_0104u64, 0x0C03_0609_0306_090Cu64)
+    em.a.v_tbl1(V_T2, V_T6, V_T7)
+    em.a.mov_imm(true, R_TMP, imm << 32)
+    em.a.v_dup(3u32, V_T7, R_TMP)
+    em.a.v_eor(V_T2, V_T2, V_T7)
+    emit_store_xmm128(mut em, d, V_T2)
+    if is_vex {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// SHA-1 (gated on `CPU_FEAT_SHA1`)
+// ---------------------------------------------------------------------------
+
+priv fn lower_sha1rnds4(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if !opts_has_sha1(em.opts) {
+        return .Bailout(.UnsupportedMnemonic { mnemonic: .Sha1rnds4 })
+    }
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let func = (ins.op(2u8).imm & 3u64).to_u8()
+    let k_val: u64 = match func {
+        0u8 => 0x5A82_7999u64
+        1u8 => 0x6ED9_EBA1u64
+        2u8 => 0x8F1B_BCDCu64
+        _ => 0xCA62_C1D6u64
+    }
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    em.a.v_mov(V_T0, va)
+    em.a.v_mov(V_T1, vb)
+    em.a.v_rev64_4s(V_T0, V_T0)
+    em.a.v_ext(V_T0, V_T0, V_T0, 8u32)
+    em.a.v_rev64_4s(V_T1, V_T1)
+    em.a.v_ext(V_T1, V_T1, V_T1, 8u32)
+    em.a.mov_imm(false, R_T0, k_val)
+    em.a.v_dup(2u32, V_T2, R_T0)
+    em.a.neon_3same(false, 2u32, 16u32, V_T1, V_T1, V_T2)
+    em.a.v_zero(V_T2)
+    match func {
+        0u8 => em.a.v_sha1c(V_T0, V_T2, V_T1)
+        2u8 => em.a.v_sha1m(V_T0, V_T2, V_T1)
+        _ => em.a.v_sha1p(V_T0, V_T2, V_T1)
+    }
+    em.a.v_rev64_4s(V_T0, V_T0)
+    em.a.v_ext(V_T0, V_T0, V_T0, 8u32)
+    emit_store_xmm128(mut em, d, V_T0)
+    .Continue
+}
+
+priv fn lower_sha1_bin(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    kind: u8,
+    done_count: u32,
+) -> LowerStep {
+    if !opts_has_sha1(em.opts) {
+        return .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })
+    }
+    let d = match validate_xmm_rm128(ins) {
+        .Ok(idx) => idx
+        .Err(r) => return .Bailout(r)
+    }
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    em.a.v_mov(V_T0, va)
+    em.a.v_mov(V_T1, vb)
+    match kind {
+        0u8 => { // sha1nexte
+            em.a.v_umov_elem(2u32, R_T0, V_T0, 3u32)
+            em.a.ror_i(false, R_T0, R_T0, 2u32)
+            em.a.v_umov_elem(2u32, R_T1, V_T1, 3u32)
+            em.a.addsub_rr(.W32, .Add, .No, R_T0, R_T0, R_T1, 0u32)
+            em.a.v_mov(V_T0, V_T1)
+            em.a.v_ins_s(V_T0, 3u32, R_T0)
+        }
+        1u8 => { // sha1msg1
+            em.a.v_ext(V_T2, V_T1, V_T0, 8u32)
+            em.a.v_eor(V_T0, V_T0, V_T2)
+        }
+        _ => { // sha1msg2
+            em.a.v_rev64_4s(V_T0, V_T0)
+            em.a.v_ext(V_T0, V_T0, V_T0, 8u32)
+            em.a.v_rev64_4s(V_T1, V_T1)
+            em.a.v_ext(V_T1, V_T1, V_T1, 8u32)
+            em.a.v_sha1su1(V_T0, V_T1)
+            em.a.v_rev64_4s(V_T0, V_T0)
+            em.a.v_ext(V_T0, V_T0, V_T0, 8u32)
+        }
+    }
+    emit_store_xmm128(mut em, d, V_T0)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// GFNI: `(v)gf2p8mulb`, `(v)gf2p8affineqb`, `(v)gf2p8affineinvqb` (portable NEON)
+// ---------------------------------------------------------------------------
+
+priv fn emit_gfmul_regs(mut em: Emitter, dst: u32, a: u32, b: u32, acc: u32, cur_b: u32, tmp: u32, c1b: u32) {
+    em.a.v_zero(acc)
+    em.a.v_mov(cur_b, b)
+    em.a.movz(false, R_T1, 8u32, 0u32)
+    let lp = em.a.pos()
+    em.a.v_cmlt0(0u32, tmp, acc)
+    em.a.v_shl_i(8u32, acc, acc, 1u32)
+    em.a.v_and(tmp, tmp, c1b)
+    em.a.v_eor(acc, acc, tmp)
+    em.a.v_cmlt0(0u32, tmp, cur_b)
+    em.a.v_and(tmp, tmp, a)
+    em.a.v_eor(acc, acc, tmp)
+    em.a.v_shl_i(8u32, cur_b, cur_b, 1u32)
+    em.a.addsub_ri(.W32, .Sub, .No, R_T1, R_T1, 1u32, .Lsl0)
+    let br = em.a.cbnz(false, R_T1)
+    em.a.patch(br, lp)
+    em.a.v_mov(dst, acc)
+}
+
+/// Emit one 128-bit GFNI lane (`sub`: 0=mulb, 1=affineqb, 2=affineinvqb) on `(V_T0, V_T1) -> V_T0`.
+/// Preserves `V_T7` and `NZCV`.
+priv fn emit_gfni_128(mut em: Emitter, sub: u8, imm: u8) {
+    if sub == 0u8 {
+        em.a.v_movi_16b(V_T6, 0x1Bu8)
+        emit_gfmul_regs(mut em, V_T0, V_T0, V_T1, V_T2, V_T3, V_T4, V_T6)
+        return
+    }
+    if sub == 2u8 {
+        // `x^254 = x^2 * x^4 * ... * x^128` in GF(2^8) mod `0x11B` (maps `0 -> 0`).
+        em.a.v_movi_16b(V_T6, 0x1Bu8)
+        emit_gfmul_regs(mut em, V_T5, V_T0, V_T0, V_T2, V_T3, V_T4, V_T6)
+        em.a.v_mov(V_T0, V_T5)
+        em.a.movz(false, R_T2, 6u32, 0u32)
+        let lp = em.a.pos()
+        emit_gfmul_regs(mut em, V_T5, V_T5, V_T5, V_T2, V_T3, V_T4, V_T6)
+        emit_gfmul_regs(mut em, V_T0, V_T0, V_T5, V_T2, V_T3, V_T4, V_T6)
+        em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T2, 1u32, .Lsl0)
+        let br = em.a.cbnz(false, R_T2)
+        em.a.patch(br, lp)
+    }
+    em.a.v_zero(V_T2)
+    emit_load_mask128(mut em, V_T4, 0u64, 0x0808_0808_0808_0808u64)
+    em.a.v_movi_16b(V_T5, 1u8)
+    em.a.movz(false, R_T2, 8u32, 0u32)
+    let lp = em.a.pos()
+    em.a.v_tbl1(V_T3, V_T1, V_T4)
+    em.a.v_and(V_T3, V_T3, V_T0)
+    em.a.v_cnt_16b(V_T3, V_T3)
+    em.a.v_and(V_T3, V_T3, V_T5)
+    em.a.v_shl_i(8u32, V_T2, V_T2, 1u32)
+    em.a.v_orr(V_T2, V_T2, V_T3)
+    em.a.neon_3same(false, 0u32, 16u32, V_T4, V_T4, V_T5)
+    em.a.addsub_ri(.W32, .Sub, .No, R_T2, R_T2, 1u32, .Lsl0)
+    let br = em.a.cbnz(false, R_T2)
+    em.a.patch(br, lp)
+    if imm != 0u8 {
+        em.a.v_movi_16b(V_T3, imm)
+        em.a.v_eor(V_T2, V_T2, V_T3)
+    }
+    em.a.v_mov(V_T0, V_T2)
+}
+
+priv fn lower_sse_gfni(mut em: Emitter, ins: x86_ir.DecodedInsn, sub: u8, done_count: u32) -> LowerStep {
+    let want_n: u8 = if sub == 0u8 { 2u8 } else { 3u8 }
+    if ins.op_count != want_n || ins.op(0u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if sub != 0u8 && ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(d) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm: u8 = if sub == 0u8 { 0u8 } else { (ins.op(2u8).imm & 0xFFu64).to_u8() }
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    em.a.v_mov(V_T0, va)
+    em.a.v_mov(V_T1, vb)
+    emit_gfni_128(mut em, sub, imm)
+    emit_store_xmm128(mut em, d, V_T0)
+    .Continue
+}
+
+priv fn lower_vex_gfni(mut em: Emitter, ins: x86_ir.DecodedInsn, sub: u8) -> LowerStep {
+    let (d, s1, is_256, is_mem, s2) = match validate_vex_3op_vec(ins, sub != 0u8) {
+        .Ok(t) => t
+        .Err(r) => return .Bailout(r)
+    }
+    let imm: u8 = if sub == 0u8 { 0u8 } else { (ins.op(3u8).imm & 0xFFu64).to_u8() }
+    let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T7)
+    let va = emit_read_xmm128_reg(mut em, s1, V_T0)
+    em.a.v_mov(V_T0, va)
+    em.a.v_mov(V_T1, vb)
+    emit_gfni_128(mut em, sub, imm)
+    emit_store_xmm128(mut em, d, V_T0)
+    if is_256 {
+        em.a.ldr_v(128u32, V_T0, em.cpu_reg(), ymm_off(s1))
+        em.a.v_mov(V_T1, V_T7)
+        emit_gfni_128(mut em, sub, imm)
+        emit_store_ymm_hi_sync(mut em, d, V_T0)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// SSE4.2 / AVX packed string compare: `(v)pcmp{e,i}str{i,m}{,64}`
+// ---------------------------------------------------------------------------
+
+priv fn lower_pcmpstr(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    is_exp: bool,
+    is_msk: bool,
+    is_64_mn: bool,
+    is_vex: bool,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(2u8).kind != .Imm {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(s1) = x86_interp.xmm16_index(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if validate_xmm_or_mem(ins, 1u8) is .Some(r) {
+        return .Bailout(r)
+    }
+    let imm = (ins.op(2u8).imm & 0xFFu64).to_u8()
+    let is_words = (imm & 1u8) != 0u8
+    let is_signed = (imm & 2u8) != 0u8
+    let is_long = is_64_mn || ins.op_size_bits == 64u16
+    let n_elems: u32 = if is_words { 8u32 } else { 16u32 }
+    let ebits: u32 = if is_words { 16u32 } else { 8u32 }
+    let sign_k: a64_encode.Signedness = if is_signed { .Signed } else { .Unsigned }
+    let scale_k: a64_encode.IndexScale = if is_words { .Scaled } else { .Unscaled }
+
+    // Load `op1` (with strict 16-byte align guard for legacy `m128`) before touching `SP`.
+    let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, !is_vex, done_count)
+    let va = emit_read_xmm128_reg(mut em, s1, V_T0)
+    em.a.v_mov(V_T0, va)
+    em.a.v_mov(V_T1, vb)
+
+    // Spill `a` to `[sp]` and `b` to `[sp + 16]` (strictly 16-byte aligned; no faults/bailouts inside).
+    let pa = R_TMP2
+    let pb = R_TMP3
+    let r6 = R_ADDR
+    let r7 = R_TMP
+    em.a.addsub_ri(.W64, .Sub, .No, R_SP, R_SP, 32u32, .Lsl0)
+    em.a.str_v(128u32, V_T0, R_SP, 0u32)
+    em.a.str_v(128u32, V_T1, R_SP, 16u32)
+    em.a.addsub_ri(.W64, .Add, .No, pa, R_SP, 0u32, .Lsl0)
+    em.a.addsub_ri(.W64, .Add, .No, pb, R_SP, 16u32, .Lsl0)
+
+    // Compute `R_T0 = a_len`, `R_T1 = b_len`.
+    if is_exp {
+        for (dst, gidx) in [(R_T0, x86_cpu.GPR_RAX.to_u8()), (R_T1, x86_cpu.GPR_RDX.to_u8())] {
+            emit_load_gpr64_idx(mut em, gidx, dst)
+            if is_long {
+                let pos = em.a.tbz(dst, 63u32)
+                em.a.addsub_rr(.W64, .Sub, .No, dst, R_ZR, dst, 0u32)
+                em.a.bind(pos)
+                em.a.movz(true, R_T2, n_elems, 0u32)
+                em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, dst, R_T2, 0u32)
+                em.a.csel(true, dst, R_T2, dst, a64_encode.HI)
+            } else {
+                em.a.mov_rr(false, dst, dst)
+                let pos = em.a.tbz(dst, 31u32)
+                em.a.addsub_rr(.W32, .Sub, .No, dst, R_ZR, dst, 0u32)
+                em.a.bind(pos)
+                em.a.movz(false, R_T2, n_elems, 0u32)
+                em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, dst, R_T2, 0u32)
+                em.a.csel(false, dst, R_T2, dst, a64_encode.HI)
+            }
+        }
+    } else {
+        for (dst, base_ptr) in [(R_T0, pa), (R_T1, pb)] {
+            em.a.movz(false, dst, 0u32, 0u32)
+            let top = em.a.pos()
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, dst, n_elems, .Lsl0)
+            let end = em.a.bcond(a64_encode.HS)
+            em.a.ldr_reg(ebits, .Unsigned, R_T2, base_ptr, dst, scale_k)
+            let found_zero = em.a.cbz(false, R_T2)
+            em.a.addsub_ri(.W32, .Add, .No, dst, dst, 1u32, .Lsl0)
+            let back = em.a.b()
+            em.a.patch(back, top)
+            em.a.bind(end)
+            em.a.bind(found_zero)
+        }
+    }
+
+    // Compute `R_T2 = int_res1` across `j` (`R_T3`) in `0..n_elems`.
+    let agg = (imm >> 2) & 3u8
+    em.a.movz(false, R_T2, 0u32, 0u32)
+    em.a.movz(false, R_T3, 0u32, 0u32)
+    let j_top = em.a.pos()
+    if agg <= 1u8 {
+        em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T3, R_T1, 0u32)
+    } else {
+        em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T3, n_elems, .Lsl0)
+    }
+    let j_done = em.a.bcond(a64_encode.HS)
+
+    match agg {
+        0u8 => { // Equal Any
+            em.a.ldr_reg(ebits, sign_k, R_T5, pb, R_T3, scale_k)
+            em.a.movz(false, R_T4, 0u32, 0u32)
+            let i_top = em.a.pos()
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T4, R_T0, 0u32)
+            let i_done = em.a.bcond(a64_encode.HS)
+            em.a.ldr_reg(ebits, sign_k, r6, pa, R_T4, scale_k)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T5, r6, 0u32)
+            let neq = em.a.bcond(a64_encode.NE)
+            em.a.movz(false, r7, 1u32, 0u32)
+            em.a.shiftv(false, 8u32, r7, r7, R_T3)
+            em.a.logic_rr(false, 1u32, R_T2, R_T2, r7, 0u32, 0u32)
+            let brk = em.a.b()
+            em.a.bind(neq)
+            em.a.addsub_ri(.W32, .Add, .No, R_T4, R_T4, 1u32, .Lsl0)
+            let back = em.a.b()
+            em.a.patch(back, i_top)
+            em.a.bind(i_done)
+            em.a.bind(brk)
+        }
+        1u8 => { // Ranges
+            em.a.ldr_reg(ebits, sign_k, R_T5, pb, R_T3, scale_k)
+            em.a.movz(false, R_T4, 0u32, 0u32)
+            let i_top = em.a.pos()
+            em.a.addsub_ri(.W32, .Add, .No, r6, R_T4, 1u32, .Lsl0)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, r6, R_T0, 0u32)
+            let i_done = em.a.bcond(a64_encode.HS)
+            em.a.ldr_reg(ebits, sign_k, r7, pa, R_T4, scale_k)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T5, r7, 0u32)
+            let lt_lo = em.a.bcond(a64_encode.LT)
+            em.a.ldr_reg(ebits, sign_k, r7, pa, r6, scale_k)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T5, r7, 0u32)
+            let gt_hi = em.a.bcond(a64_encode.GT)
+            em.a.movz(false, r7, 1u32, 0u32)
+            em.a.shiftv(false, 8u32, r7, r7, R_T3)
+            em.a.logic_rr(false, 1u32, R_T2, R_T2, r7, 0u32, 0u32)
+            let brk = em.a.b()
+            em.a.bind(lt_lo)
+            em.a.bind(gt_hi)
+            em.a.addsub_ri(.W32, .Add, .No, R_T4, R_T4, 2u32, .Lsl0)
+            let back = em.a.b()
+            em.a.patch(back, i_top)
+            em.a.bind(i_done)
+            em.a.bind(brk)
+        }
+        2u8 => { // Equal Each
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T3, R_T0, 0u32)
+            let a_in = em.a.bcond(a64_encode.LO)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T3, R_T1, 0u32)
+            let no_m1 = em.a.bcond(a64_encode.LO)
+            em.a.movz(false, r7, 1u32, 0u32)
+            em.a.shiftv(false, 8u32, r7, r7, R_T3)
+            em.a.logic_rr(false, 1u32, R_T2, R_T2, r7, 0u32, 0u32)
+            let done1 = em.a.b()
+            em.a.bind(a_in)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T3, R_T1, 0u32)
+            let no_m2 = em.a.bcond(a64_encode.HS)
+            em.a.ldr_reg(ebits, sign_k, R_T5, pa, R_T3, scale_k)
+            em.a.ldr_reg(ebits, sign_k, r6, pb, R_T3, scale_k)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T5, r6, 0u32)
+            let no_m3 = em.a.bcond(a64_encode.NE)
+            em.a.movz(false, r7, 1u32, 0u32)
+            em.a.shiftv(false, 8u32, r7, r7, R_T3)
+            em.a.logic_rr(false, 1u32, R_T2, R_T2, r7, 0u32, 0u32)
+            em.a.bind(no_m1)
+            em.a.bind(no_m2)
+            em.a.bind(no_m3)
+            em.a.bind(done1)
+        }
+        _ => { // Equal Ordered
+            em.a.movz(false, R_T4, 0u32, 0u32)
+            let k_top = em.a.pos()
+            em.a.addsub_rr(.W32, .Add, .No, R_T5, R_T3, R_T4, 0u32)
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T5, n_elems, .Lsl0)
+            let k_ok1 = em.a.bcond(a64_encode.HS)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T4, R_T0, 0u32)
+            let k_ok2 = em.a.bcond(a64_encode.HS)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T5, R_T1, 0u32)
+            let k_bad1 = em.a.bcond(a64_encode.HS)
+            em.a.ldr_reg(ebits, sign_k, r6, pa, R_T4, scale_k)
+            em.a.ldr_reg(ebits, sign_k, r7, pb, R_T5, scale_k)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, r6, r7, 0u32)
+            let k_bad2 = em.a.bcond(a64_encode.NE)
+            em.a.addsub_ri(.W32, .Add, .No, R_T4, R_T4, 1u32, .Lsl0)
+            let back = em.a.b()
+            em.a.patch(back, k_top)
+            em.a.bind(k_ok1)
+            em.a.bind(k_ok2)
+            em.a.movz(false, r7, 1u32, 0u32)
+            em.a.shiftv(false, 8u32, r7, r7, R_T3)
+            em.a.logic_rr(false, 1u32, R_T2, R_T2, r7, 0u32, 0u32)
+            em.a.bind(k_bad1)
+            em.a.bind(k_bad2)
+        }
+    }
+    em.a.addsub_ri(.W32, .Add, .No, R_T3, R_T3, 1u32, .Lsl0)
+    let j_back = em.a.b()
+    em.a.patch(j_back, j_top)
+    em.a.bind(j_done)
+
+    // Restore `SP`.
+    em.a.addsub_ri(.W64, .Add, .No, R_SP, R_SP, 32u32, .Lsl0)
+
+    // Apply polarity -> `R_T2 = int_res2`.
+    let mask_all: u32 = if is_words { 0x00FFu32 } else { 0xFFFFu32 }
+    em.a.movz(false, R_T3, mask_all, 0u32)
+    match (imm >> 4) & 3u8 {
+        1u8 => em.a.bic_rr(false, R_T2, R_T3, R_T2)
+        3u8 => {
+            em.a.movz(false, R_T4, 1u32, 0u32)
+            em.a.shiftv(false, 8u32, R_T4, R_T4, R_T1)
+            em.a.addsub_ri(.W32, .Sub, .No, R_T4, R_T4, 1u32, .Lsl0)
+            em.a.logic_rr(false, 2u32, R_T2, R_T2, R_T4, 0u32, 0u32)
+            em.a.logic_rr(false, 0u32, R_T2, R_T2, R_T3, 0u32, 0u32)
+        }
+        _ => em.a.logic_rr(false, 0u32, R_T2, R_T2, R_T3, 0u32, 0u32)
+    }
+
+    if is_msk {
+        if (imm & 0x40u8) == 0u8 {
+            em.a.fmov_gf(true, V_T0, R_T2)
+        } else {
+            em.a.v_zero(V_T0)
+            let lg: u32 = if is_words { 1u32 } else { 0u32 }
+            em.a.movz(false, R_T4, 0xFFFFu32, 0u32)
+            for lane in 0u32..n_elems {
+                let skip = em.a.tbz(R_T2, lane)
+                em.a.v_ins_elem(lg, V_T0, lane, R_T4)
+                em.a.bind(skip)
+            }
+        }
+        emit_store_xmm128(mut em, 0u8, V_T0)
+        if is_vex {
+            emit_clear_ymm_hi(mut em, 0u8)
+        }
+    } else {
+        let zero_res = em.a.cbz(false, R_T2)
+        if (imm & 0x40u8) != 0u8 {
+            em.a.clz(false, R_T4, R_T2)
+            em.a.movz(false, R_T5, 31u32, 0u32)
+            em.a.addsub_rr(.W32, .Sub, .No, R_T5, R_T5, R_T4, 0u32)
+        } else {
+            em.a.rbit(false, R_T4, R_T2)
+            em.a.clz(false, R_T5, R_T4)
+        }
+        let idx_done = em.a.b()
+        em.a.bind(zero_res)
+        em.a.movz(false, R_T5, n_elems, 0u32)
+        em.a.bind(idx_done)
+        emit_store_gpr64_idx(mut em, x86_cpu.GPR_RCX.to_u8(), R_T5)
+    }
+
+    // Flags: `CF = (res2 != 0)`, `ZF = (b_len < n)`, `SF = (a_len < n)`, `OF = (res2 & 1)`, `PF = 0`.
+    let live = em.cur_live_out
+    if live != 0u8 {
+        let cpu_r = em.cpu_reg()
+        if (live & F_CF) != 0u8 {
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 0u32, .Lsl0)
+            em.a.cset(R_T4, a64_encode.NE)
+            em.a.str(8u32, R_T4, cpu_r, O_CF)
+        }
+        if (live & F_ZF) != 0u8 {
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T1, n_elems, .Lsl0)
+            em.a.cset(R_T4, a64_encode.LO)
+            em.a.str(8u32, R_T4, cpu_r, O_ZF)
+        }
+        if (live & F_SF) != 0u8 {
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T0, n_elems, .Lsl0)
+            em.a.cset(R_T4, a64_encode.LO)
+            em.a.str(8u32, R_T4, cpu_r, O_SF)
+        }
+        if (live & F_OF) != 0u8 {
+            em.a.ubfx(R_T4, R_T2, 0u32, 1u32)
+            em.a.str(8u32, R_T4, cpu_r, O_OF)
+        }
+        if (live & F_PF) != 0u8 {
+            em.a.movz(false, R_T4, 1u32, 0u32)
+            em.a.str(8u32, R_T4, cpu_r, O_PFV)
+        }
+    }
+    em.flags = FlagState { src: .None, host: 0u8, mem: live }
+    .Continue
+}

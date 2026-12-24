@@ -231,8 +231,8 @@ pub struct JitOptions {
     /// mid-chain `StepLimit` checks on forward blocks.
     pub budget_light: bool = false
     /// Optional host ARM64 CPU feature bitmask matching `port_guest_mem.CPU_FEAT_*`
-    /// (`ECV`, `CRC32`, `AES`, `SHA256`). Defaults to `0` so AOT output stays
-    /// strictly portable unless the caller opts in.
+    /// (`ECV`, `CRC32`, `AES`, `SHA256`, `PMULL`, `SHA1`). Defaults to `0` so AOT
+    /// output stays strictly portable unless the caller opts in.
     pub cpu_feats: u32 = 0u32
     /// Opt-in Phase 3 optimizing translator: enables single-block / bounded forward
     /// multi-block region optimizations (known-bits, copy propagation, constant and
@@ -261,6 +261,14 @@ priv fn opts_has_aes(opts: JitOptions) -> bool {
 
 priv fn opts_has_sha256(opts: JitOptions) -> bool {
     (opts.cpu_feats & port_guest_mem.CPU_FEAT_SHA256) != 0u32
+}
+
+priv fn opts_has_pmull(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_PMULL) != 0u32
+}
+
+priv fn opts_has_sha1(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_SHA1) != 0u32
 }
 
 /// Default `JitOptions`: 64 insns, 16 Ki words, TSO enabled, `stack_tso` enabled,
@@ -745,6 +753,10 @@ priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bo
                 let op = ins.op(oi)
                 if op.kind == .Reg
                     && (x86_interp.xmm16_index(op.reg).is_some() || ymm16_index(op.reg).is_some())
+                {
+                    uses_xmm = true
+                } else if op.kind == .Mem
+                    && (x86_interp.xmm16_index(op.mem.index).is_some() || ymm16_index(op.mem.index).is_some())
                 {
                     uses_xmm = true
                 }
@@ -1294,6 +1306,9 @@ priv fn lower_one_insn(
     if try_lower_sse_ext(mut em, ins, done_count) is .Some(step) {
         return step
     }
+    if try_lower_simd_extra_legacy(mut em, ins, done_count) is .Some(step) {
+        return step
+    }
     .Bailout(.UnsupportedMnemonic { mnemonic: ins.mnemonic })
 }
 
@@ -1394,4 +1409,112 @@ priv fn eval_imm(op: x86_ir.Operand, dst_bits: u32) -> u64 {
         op.imm
     }
     raw & x86_interp.width_mask(dst_bits)
+}
+
+/// Return `true` iff `mn` has a JIT lowering in `x86_jit` (including the 48
+/// `jcc`/`cmovcc`/`setcc` variants and optional host-feature-gated ops).
+pub fn can_lower_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    if !x86_interp.jcc_cond(mn).is_none()
+        || !x86_interp.cmov_cond(mn).is_none()
+        || !x86_interp.setcc_cond(mn).is_none()
+    {
+        return true
+    }
+    match mn {
+        .Adc | .Adcx | .Add | .Addpd | .Addps | .Addsd | .Addss | .Addsubpd
+        | .Addsubps | .Adox | .Aesdec | .Aesdeclast | .Aesenc | .Aesenclast | .Aesimc | .Aeskeygenassist
+        | .And | .Andn | .Andnpd | .Andnps | .Andpd | .Andps | .Bextr | .Blendpd
+        | .Blendps | .Blendvpd | .Blendvps | .Blsi | .Blsmsk | .Blsr | .Bsf | .Bsr
+        | .Bswap | .Bt | .Btc | .Btr | .Bts | .Bzhi | .Call | .Cbw
+        | .Cdq | .Cdqe | .Clc | .Cld | .Clflush | .Clflushopt | .Clwb | .Cmc
+        | .Cmp | .Cmppd | .Cmpps | .Cmpsb | .Cmpsd | .Cmpsq | .Cmpss | .Cmpsw
+        | .Cmpxchg | .Cmpxchg16b | .Cmpxchg8b | .Comisd | .Comiss | .Cqo | .Crc32 | .Cvtdq2pd
+        | .Cvtdq2ps | .Cvtpd2dq | .Cvtpd2ps | .Cvtps2dq | .Cvtps2pd | .Cvtsd2si | .Cvtsd2ss | .Cvtsi2sd
+        | .Cvtsi2ss | .Cvtss2sd | .Cvtss2si | .Cvttpd2dq | .Cvttps2dq | .Cvttsd2si | .Cvttss2si | .Cwd
+        | .Cwde | .Dec | .Div | .Divpd | .Divps | .Divsd | .Divss | .Dppd
+        | .Dpps | .Endbr32 | .Endbr64 | .Enter | .Extractps | .Gf2p8affineinvqb | .Gf2p8affineqb | .Gf2p8mulb
+        | .Haddpd | .Haddps | .Hsubpd | .Hsubps | .Idiv | .Imul | .Inc | .Insertps
+        | .Jecxz | .Jmp | .Jrcxz | .Lahf | .Lddqu | .Ldmxcsr | .Lea | .Leave
+        | .Lfence | .Lodsb | .Lodsd | .Lodsq | .Lodsw | .Loop | .Loope | .Loopne
+        | .Lzcnt | .Maskmovdqu | .Maxpd | .Maxps | .Maxsd | .Maxss | .Mfence | .Minpd
+        | .Minps | .Minsd | .Minss | .Mov | .Movapd | .Movaps | .Movbe | .Movd
+        | .Movddup | .Movdqa | .Movdqu | .Movhlps | .Movhpd | .Movhps | .Movlhps | .Movlpd
+        | .Movlps | .Movmskpd | .Movmskps | .Movntdq | .Movntdqa | .Movnti | .Movntpd | .Movntps
+        | .Movq | .Movsb | .Movsd | .Movshdup | .Movsldup | .Movsq | .Movss | .Movsw
+        | .Movsx | .Movsxd | .Movupd | .Movups | .Movzx | .Mpsadbw | .Mul | .Mulpd
+        | .Mulps | .Mulsd | .Mulss | .Mulx | .Neg | .Nop | .Not | .Or
+        | .Orpd | .Orps | .Pabsb | .Pabsd | .Pabsw | .Packssdw | .Packsswb | .Packusdw
+        | .Packuswb | .Paddb | .Paddd | .Paddq | .Paddsb | .Paddsw | .Paddusb | .Paddusw
+        | .Paddw | .Palignr | .Pand | .Pandn | .Pause | .Pavgb | .Pavgw | .Pblendvb
+        | .Pblendw | .Pclmulqdq | .Pcmpeqb | .Pcmpeqd | .Pcmpeqq | .Pcmpeqw | .Pcmpestri | .Pcmpestri64
+        | .Pcmpestrm | .Pcmpestrm64 | .Pcmpgtb | .Pcmpgtd | .Pcmpgtq | .Pcmpgtw | .Pcmpistri | .Pcmpistrm
+        | .Pdep | .Pext | .Pextrb | .Pextrd | .Pextrq | .Pextrw | .Phaddd | .Phaddsw
+        | .Phaddw | .Phminposuw | .Phsubd | .Phsubsw | .Phsubw | .Pinsrb | .Pinsrd | .Pinsrq
+        | .Pinsrw | .Pmaddubsw | .Pmaddwd | .Pmaxsb | .Pmaxsd | .Pmaxsw | .Pmaxub | .Pmaxud
+        | .Pmaxuw | .Pminsb | .Pminsd | .Pminsw | .Pminub | .Pminud | .Pminuw | .Pmovmskb
+        | .Pmovsxbd | .Pmovsxbq | .Pmovsxbw | .Pmovsxdq | .Pmovsxwd | .Pmovsxwq | .Pmovzxbd | .Pmovzxbq
+        | .Pmovzxbw | .Pmovzxdq | .Pmovzxwd | .Pmovzxwq | .Pmuldq | .Pmulhrsw | .Pmulhuw | .Pmulhw
+        | .Pmulld | .Pmullw | .Pmuludq | .Pop | .Popcnt | .Popf | .Popfq | .Por
+        | .Prefetch | .Prefetchnta | .Prefetcht0 | .Prefetcht1 | .Prefetcht2 | .Prefetchw | .Psadbw | .Pshufb
+        | .Pshufd | .Pshufhw | .Pshuflw | .Psignb | .Psignd | .Psignw | .Pslld | .Pslldq
+        | .Psllq | .Psllw | .Psrad | .Psraw | .Psrld | .Psrldq | .Psrlq | .Psrlw
+        | .Psubb | .Psubd | .Psubq | .Psubsb | .Psubsw | .Psubusb | .Psubusw | .Psubw
+        | .Ptest | .Punpckhbw | .Punpckhdq | .Punpckhqdq | .Punpckhwd | .Punpcklbw | .Punpckldq | .Punpcklqdq
+        | .Punpcklwd | .Push | .Pushf | .Pushfq | .Pxor | .Rcl | .Rcpps | .Rcpss
+        | .Rcr | .Rdtsc | .Rdtscp | .Reservednop | .Ret | .Rol | .Ror | .Rorx
+        | .Roundpd | .Roundps | .Roundsd | .Roundss | .Rsqrtps | .Rsqrtss | .Sahf | .Sal
+        | .Sar | .Sarx | .Sbb | .Scasb | .Scasd | .Scasq | .Scasw | .Serialize
+        | .Sfence | .Sha1msg1 | .Sha1msg2 | .Sha1nexte | .Sha1rnds4 | .Sha256msg1 | .Sha256msg2 | .Sha256rnds2
+        | .Shl | .Shld | .Shlx | .Shr | .Shrd | .Shrx | .Shufpd | .Shufps
+        | .Sqrtpd | .Sqrtps | .Sqrtsd | .Sqrtss | .Stc | .Std | .Stmxcsr | .Stosb
+        | .Stosd | .Stosq | .Stosw | .Sub | .Subpd | .Subps | .Subsd | .Subss
+        | .Test | .Tzcnt | .Ucomisd | .Ucomiss | .Unpckhpd | .Unpckhps | .Unpcklpd | .Unpcklps
+        | .Vaddpd | .Vaddps | .Vaddsd | .Vaddss | .Vaddsubpd | .Vaddsubps | .Vaesdec | .Vaesdeclast
+        | .Vaesenc | .Vaesenclast | .Vaesimc | .Vaeskeygenassist | .Vandnpd | .Vandnps | .Vandpd | .Vandps
+        | .Vblendpd | .Vblendps | .Vblendvpd | .Vblendvps | .Vbroadcastf128 | .Vbroadcasti128 | .Vbroadcastsd | .Vbroadcastss
+        | .Vcmppd | .Vcmpps | .Vcmpsd | .Vcmpss | .Vcomisd | .Vcomiss | .Vcvtdq2pd | .Vcvtdq2ps
+        | .Vcvtpd2dq | .Vcvtpd2ps | .Vcvtph2ps | .Vcvtps2dq | .Vcvtps2pd | .Vcvtps2ph | .Vcvtsd2si | .Vcvtsd2ss
+        | .Vcvtsi2sd | .Vcvtsi2ss | .Vcvtss2sd | .Vcvtss2si | .Vcvttpd2dq | .Vcvttps2dq | .Vcvttsd2si | .Vcvttss2si
+        | .Vdivpd | .Vdivps | .Vdivsd | .Vdivss | .Vdppd | .Vdpps | .Vextractf128 | .Vextracti128
+        | .Vextractps | .Vfmadd132pd | .Vfmadd132ps | .Vfmadd132sd | .Vfmadd132ss | .Vfmadd213pd | .Vfmadd213ps | .Vfmadd213sd
+        | .Vfmadd213ss | .Vfmadd231pd | .Vfmadd231ps | .Vfmadd231sd | .Vfmadd231ss | .Vfmaddsub132pd | .Vfmaddsub132ps | .Vfmaddsub213pd
+        | .Vfmaddsub213ps | .Vfmaddsub231pd | .Vfmaddsub231ps | .Vfmsub132pd | .Vfmsub132ps | .Vfmsub132sd | .Vfmsub132ss | .Vfmsub213pd
+        | .Vfmsub213ps | .Vfmsub213sd | .Vfmsub213ss | .Vfmsub231pd | .Vfmsub231ps | .Vfmsub231sd | .Vfmsub231ss | .Vfmsubadd132pd
+        | .Vfmsubadd132ps | .Vfmsubadd213pd | .Vfmsubadd213ps | .Vfmsubadd231pd | .Vfmsubadd231ps | .Vfnmadd132pd | .Vfnmadd132ps | .Vfnmadd132sd
+        | .Vfnmadd132ss | .Vfnmadd213pd | .Vfnmadd213ps | .Vfnmadd213sd | .Vfnmadd213ss | .Vfnmadd231pd | .Vfnmadd231ps | .Vfnmadd231sd
+        | .Vfnmadd231ss | .Vfnmsub132pd | .Vfnmsub132ps | .Vfnmsub132sd | .Vfnmsub132ss | .Vfnmsub213pd | .Vfnmsub213ps | .Vfnmsub213sd
+        | .Vfnmsub213ss | .Vfnmsub231pd | .Vfnmsub231ps | .Vfnmsub231sd | .Vfnmsub231ss | .Vgatherdpd | .Vgatherdps | .Vgatherqpd
+        | .Vgatherqps | .Vgf2p8affineinvqb | .Vgf2p8affineqb | .Vgf2p8mulb | .Vhaddpd | .Vhaddps | .Vhsubpd | .Vhsubps
+        | .Vinsertf128 | .Vinserti128 | .Vinsertps | .Vlddqu | .Vldmxcsr | .Vmaskmovdqu | .Vmaskmovpd | .Vmaskmovps
+        | .Vmaxpd | .Vmaxps | .Vmaxsd | .Vmaxss | .Vminpd | .Vminps | .Vminsd | .Vminss
+        | .Vmovapd | .Vmovaps | .Vmovd | .Vmovddup | .Vmovdqa | .Vmovdqu | .Vmovhlps | .Vmovhpd
+        | .Vmovhps | .Vmovlhps | .Vmovlpd | .Vmovlps | .Vmovmskpd | .Vmovmskps | .Vmovntdq | .Vmovntdqa
+        | .Vmovntpd | .Vmovntps | .Vmovq | .Vmovsd | .Vmovshdup | .Vmovsldup | .Vmovss | .Vmovupd
+        | .Vmovups | .Vmpsadbw | .Vmulpd | .Vmulps | .Vmulsd | .Vmulss | .Vorpd | .Vorps
+        | .Vpabsb | .Vpabsd | .Vpabsw | .Vpackssdw | .Vpacksswb | .Vpackusdw | .Vpackuswb | .Vpaddb
+        | .Vpaddd | .Vpaddq | .Vpaddsb | .Vpaddsw | .Vpaddusb | .Vpaddusw | .Vpaddw | .Vpalignr
+        | .Vpand | .Vpandn | .Vpavgb | .Vpavgw | .Vpblendd | .Vpblendvb | .Vpblendw | .Vpbroadcastb
+        | .Vpbroadcastd | .Vpbroadcastq | .Vpbroadcastw | .Vpclmulqdq | .Vpcmpeqb | .Vpcmpeqd | .Vpcmpeqq | .Vpcmpeqw
+        | .Vpcmpestri | .Vpcmpestri64 | .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpgtb | .Vpcmpgtd | .Vpcmpgtq | .Vpcmpgtw
+        | .Vpcmpistri | .Vpcmpistrm | .Vpdpbusd | .Vpdpbusds | .Vpdpwssd | .Vpdpwssds | .Vperm2f128 | .Vperm2i128
+        | .Vpermd | .Vpermilpd | .Vpermilps | .Vpermpd | .Vpermps | .Vpermq | .Vpextrb | .Vpextrd
+        | .Vpextrq | .Vpextrw | .Vpgatherdd | .Vpgatherdq | .Vpgatherqd | .Vpgatherqq | .Vphaddd | .Vphaddsw
+        | .Vphaddw | .Vphminposuw | .Vphsubd | .Vphsubsw | .Vphsubw | .Vpinsrb | .Vpinsrd | .Vpinsrq
+        | .Vpinsrw | .Vpmaddubsw | .Vpmaddwd | .Vpmaskmovd | .Vpmaskmovq | .Vpmaxsb | .Vpmaxsd | .Vpmaxsw
+        | .Vpmaxub | .Vpmaxud | .Vpmaxuw | .Vpminsb | .Vpminsd | .Vpminsw | .Vpminub | .Vpminud
+        | .Vpminuw | .Vpmovmskb | .Vpmovsxbd | .Vpmovsxbq | .Vpmovsxbw | .Vpmovsxdq | .Vpmovsxwd | .Vpmovsxwq
+        | .Vpmovzxbd | .Vpmovzxbq | .Vpmovzxbw | .Vpmovzxdq | .Vpmovzxwd | .Vpmovzxwq | .Vpmuldq | .Vpmulhrsw
+        | .Vpmulhuw | .Vpmulhw | .Vpmulld | .Vpmullw | .Vpmuludq | .Vpor | .Vpsadbw | .Vpshufb
+        | .Vpshufd | .Vpshufhw | .Vpshuflw | .Vpsignb | .Vpsignd | .Vpsignw | .Vpslld | .Vpslldq
+        | .Vpsllq | .Vpsllvd | .Vpsllvq | .Vpsllw | .Vpsrad | .Vpsravd | .Vpsraw | .Vpsrld
+        | .Vpsrldq | .Vpsrlq | .Vpsrlvd | .Vpsrlvq | .Vpsrlw | .Vpsubb | .Vpsubd | .Vpsubq
+        | .Vpsubsb | .Vpsubsw | .Vpsubusb | .Vpsubusw | .Vpsubw | .Vptest | .Vpunpckhbw | .Vpunpckhdq
+        | .Vpunpckhqdq | .Vpunpckhwd | .Vpunpcklbw | .Vpunpckldq | .Vpunpcklqdq | .Vpunpcklwd | .Vpxor | .Vrcpps
+        | .Vrcpss | .Vroundpd | .Vroundps | .Vroundsd | .Vroundss | .Vrsqrtps | .Vrsqrtss | .Vshufpd
+        | .Vshufps | .Vsqrtpd | .Vsqrtps | .Vsqrtsd | .Vsqrtss | .Vstmxcsr | .Vsubpd | .Vsubps
+        | .Vsubsd | .Vsubss | .Vtestpd | .Vtestps | .Vucomisd | .Vucomiss | .Vunpckhpd | .Vunpckhps
+        | .Vunpcklpd | .Vunpcklps | .Vxorpd | .Vxorps | .Vzeroall | .Vzeroupper | .Wait | .Xadd
+        | .Xchg | .Xend | .Xlatb | .Xor | .Xorpd | .Xorps => true
+        _ => false
+    }
 }

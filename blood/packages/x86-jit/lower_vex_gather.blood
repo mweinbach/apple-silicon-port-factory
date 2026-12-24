@@ -1,0 +1,347 @@
+/// Masked vector moves and AVX2 VSIB gathers (`lower_vex_gather`).
+///
+/// Covers:
+/// - `maskmovdqu` (legacy), `vmaskmovdqu` (VEX).
+/// - `vmaskmovps`, `vmaskmovpd`, `vpmaskmovd`, `vpmaskmovq` (128 & 256, load & store).
+/// - `vgatherdps`, `vgatherdpd`, `vgatherqps`, `vgatherqpd`,
+///   `vpgatherdd`, `vpgatherdq`, `vpgatherqd`, `vpgatherqq` (128 & 256).
+///
+/// Masked-off lanes never touch guest memory and therefore never fault.
+/// Loads and gathers stage their results into scratch NEON registers and only
+/// commit `dst` (and zero the full 256-bit `mask` register on `vgather*`) once
+/// all active loads succeed, matching `x86_avx/avx_fp.blood` exactly.
+/// All emitted instructions preserve `PSTATE.NZCV`.
+namespace x86_jit
+
+priv fn try_lower_vex_gather(mut em: Emitter, ins: x86_ir.DecodedInsn) -> Option<LowerStep> {
+    match ins.mnemonic {
+        .Vmaskmovdqu => .Some(lower_maskmovdqu(mut em, ins, true))
+        .Vmaskmovps | .Vpmaskmovd => .Some(lower_vmaskmov(mut em, ins, 32u32))
+        .Vmaskmovpd | .Vpmaskmovq => .Some(lower_vmaskmov(mut em, ins, 64u32))
+        .Vgatherdps | .Vpgatherdd => .Some(lower_vgather(mut em, ins, 32u32, 32u32))
+        .Vgatherdpd | .Vpgatherdq => .Some(lower_vgather(mut em, ins, 64u32, 32u32))
+        .Vgatherqps | .Vpgatherqd => .Some(lower_vgather(mut em, ins, 32u32, 64u32))
+        .Vgatherqpd | .Vpgatherqq => .Some(lower_vgather(mut em, ins, 64u32, 64u32))
+        _ => .None
+    }
+}
+
+/// Emit an 8-byte masked store loop from `R_T1` (data) and `R_T2` (mask) to `[R_T5]`,
+/// advancing `R_T5` by 8 bytes when `advance_on_skip` is `true`. Preserves `V_T*`, `NZCV`.
+priv fn emit_maskmov_8bytes(mut em: Emitter, advance_on_skip: bool) {
+    emit_logic_imm(mut em, true, 0u32, R_T0, R_T2, 0x8080_8080_8080_8080u64, R_TMP)
+    let skip_chunk = em.a.cbz(true, R_T0)
+    em.a.movz(false, R_T3, 8u32, 0u32)
+    let lp = em.a.pos()
+    let skip_b = em.a.tbz(R_T2, 7u32)
+    emit_store_mem_tso(mut em, R_T5, 8u32, R_T1, em.opts.tso)
+    em.a.bind(skip_b)
+    em.a.lsr_i(true, R_T1, R_T1, 8u32)
+    em.a.lsr_i(true, R_T2, R_T2, 8u32)
+    em.a.addsub_ri(.W64, .Add, .No, R_T5, R_T5, 1u32, .Lsl0)
+    em.a.addsub_ri(.W32, .Sub, .No, R_T3, R_T3, 1u32, .Lsl0)
+    let back = em.a.cbnz(false, R_T3)
+    em.a.patch(back, lp)
+    if advance_on_skip {
+        let done = em.a.b()
+        em.a.bind(skip_chunk)
+        em.a.addsub_ri(.W64, .Add, .No, R_T5, R_T5, 8u32, .Lsl0)
+        em.a.bind(done)
+    } else {
+        em.a.bind(skip_chunk)
+    }
+}
+
+priv fn lower_maskmovdqu(mut em: Emitter, ins: x86_ir.DecodedInsn, is_vex: bool) -> LowerStep {
+    let has_mem0 = !is_vex && ins.op_count == 3u8 && ins.op(0u8).kind == .Mem
+    if !has_mem0 && ins.op_count != 2u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let data_idx: u8 = if has_mem0 { 1u8 } else { 0u8 }
+    let mask_idx: u8 = if has_mem0 { 2u8 } else { 1u8 }
+    if ins.op(data_idx).kind != .Reg || ins.op(mask_idx).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(si) = x86_interp.xmm16_index(ins.op(data_idx).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some(mi) = x86_interp.xmm16_index(ins.op(mask_idx).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    if has_mem0 {
+        let mem = ins.op(0u8).mem
+        if validate_mem(ins, mem, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        emit_eff_addr(mut em, mem, ins.addr_size_bits, ins.next_ip(), R_T5)
+    } else {
+        let is_a32 = !is_vex && ins.addr_size_bits == 32u8
+        emit_load_gpr64_idx(mut em, x86_cpu.GPR_RDI.to_u8(), R_T5)
+        if is_a32 {
+            em.a.mov_rr(false, R_T5, R_T5)
+        }
+    }
+    let vs = emit_read_xmm128_reg(mut em, si, V_T0)
+    let vm = emit_read_xmm128_reg(mut em, mi, V_T1)
+    em.a.v_mov(V_T0, vs)
+    em.a.v_mov(V_T1, vm)
+    em.a.fmov_fg(true, R_T1, V_T0)
+    em.a.fmov_fg(true, R_T2, V_T1)
+    emit_maskmov_8bytes(mut em, true)
+    em.a.v_umov_d(R_T1, V_T0, 1u32)
+    em.a.v_umov_d(R_T2, V_T1, 1u32)
+    emit_maskmov_8bytes(mut em, false)
+    .Continue
+}
+
+priv fn lower_vmaskmov(mut em: Emitter, ins: x86_ir.DecodedInsn, elem_bits: u32) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(1u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let is_256 = ins.op(1u8).reg.is_ymm()
+    let .Some(m) = vec16_index(ins.op(1u8).reg, is_256) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let is_64 = elem_bits == 64u32
+    let elem_bytes: u32 = if is_64 { 8u32 } else { 4u32 }
+    let elem_lg: u32 = if is_64 { 3u32 } else { 2u32 }
+    let per_lane: u32 = if is_64 { 2u32 } else { 4u32 }
+    let lanes: u32 = if is_256 { per_lane * 2u32 } else { per_lane }
+    let op0 = ins.op(0u8)
+    let op2 = ins.op(2u8)
+    let cpu_r = em.cpu_reg()
+
+    if op0.kind == .Reg && op2.kind == .Mem {
+        let .Some(d) = vec16_index(op0.reg, is_256) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        if validate_mem(ins, op2.mem, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        let use_tso = em_needs_load_tso(em, op2.mem, ins.addr_size_bits, ins.next_ip(), (lanes * elem_bytes).to_u64())
+        emit_eff_addr(mut em, op2.mem, ins.addr_size_bits, ins.next_ip(), R_T5)
+        let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
+        em.a.v_mov(V_T2, vm_lo)
+        if is_256 {
+            em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(m))
+        }
+        em.a.v_zero(V_T4)
+        if is_256 {
+            em.a.v_zero(V_T5)
+        }
+        for i in 0u32..lanes {
+            let half = i / per_lane
+            let lane = i % per_lane
+            em.a.v_umov_elem(elem_lg, R_T1, V_T2 + half, lane)
+            let skip = em.a.tbz(R_T1, elem_bits - 1u32)
+            let off = i * elem_bytes
+            if off == 0u32 {
+                em.a.mov_rr(true, R_ADDR, R_T5)
+            } else {
+                em.a.addsub_ri(.W64, .Add, .No, R_ADDR, R_T5, off, .Lsl0)
+            }
+            emit_load_mem_tso(mut em, R_ADDR, elem_bits, R_T0, use_tso)
+            em.a.v_ins_elem(elem_lg, V_T4 + half, lane, R_T0)
+            em.a.bind(skip)
+        }
+        emit_store_xmm128(mut em, d, V_T4)
+        if is_256 {
+            emit_store_ymm_hi_sync(mut em, d, V_T5)
+        } else {
+            emit_clear_ymm_hi(mut em, d)
+        }
+        return .Continue
+    }
+
+    if op0.kind == .Mem && op2.kind == .Reg {
+        let .Some(s) = vec16_index(op2.reg, is_256) else {
+            return .Bailout(.UnsupportedOperand)
+        }
+        if validate_mem(ins, op0.mem, false) is .Some(r) {
+            return .Bailout(r)
+        }
+        let use_tso = em_needs_store_tso(em, op0.mem)
+        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_T5)
+        let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
+        em.a.v_mov(V_T2, vm_lo)
+        let vs_lo = emit_read_xmm128_reg(mut em, s, V_T4)
+        em.a.v_mov(V_T4, vs_lo)
+        if is_256 {
+            em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(m))
+            em.a.ldr_v(128u32, V_T5, cpu_r, ymm_off(s))
+        }
+        for i in 0u32..lanes {
+            let half = i / per_lane
+            let lane = i % per_lane
+            em.a.v_umov_elem(elem_lg, R_T1, V_T2 + half, lane)
+            let skip = em.a.tbz(R_T1, elem_bits - 1u32)
+            em.a.v_umov_elem(elem_lg, R_T0, V_T4 + half, lane)
+            let off = i * elem_bytes
+            if off == 0u32 {
+                em.a.mov_rr(true, R_ADDR, R_T5)
+            } else {
+                em.a.addsub_ri(.W64, .Add, .No, R_ADDR, R_T5, off, .Lsl0)
+            }
+            emit_store_mem_tso(mut em, R_ADDR, elem_bits, R_T0, use_tso)
+            em.a.bind(skip)
+        }
+        return .Continue
+    }
+
+    .Bailout(.UnsupportedOperand)
+}
+
+priv fn vsib_vec16(r: x86_ir.Reg) -> Option<(u8, bool)> {
+    if r.is_ymm() {
+        let idx = r.index()
+        if idx < 16u8 { .Some((idx, true)) } else { .None }
+    } else if r.is_xmm() {
+        let idx = r.index()
+        if idx < 16u8 { .Some((idx, false)) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn lower_vgather(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    elem_bits: u32,
+    idx_bits: u32,
+) -> LowerStep {
+    if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Mem || ins.op(2u8).kind != .Reg {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some((d, d256)) = vsib_vec16(ins.op(0u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let .Some((m, m256)) = vsib_vec16(ins.op(2u8).reg) else {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let mem = ins.op(1u8).mem
+    if mem.seg == .FS {
+        return .Bailout(.UnsupportedSegment { seg: .FS })
+    }
+    if ins.addr_size_bits != 64u8 && ins.addr_size_bits != 32u8 {
+        return .Bailout(.UnsupportedAddressMode)
+    }
+    let .Some((v, v256)) = vsib_vec16(mem.index) else {
+        return .Bailout(.UnsupportedAddressMode)
+    }
+    let scale_sh: u32 = match mem.scale {
+        0u8 | 1u8 => 0u32
+        2u8 => 1u32
+        4u8 => 2u32
+        8u8 => 3u32
+        _ => return .Bailout(.UnsupportedAddressMode)
+    }
+    if !mem.base.is_none() {
+        if !mem.base.is_gpr() {
+            return .Bailout(.UnsupportedAddressMode)
+        }
+        let bw = mem.base.bit_width()
+        if bw != 32u16 && bw != 64u16 {
+            return .Bailout(.UnsupportedAddressMode)
+        }
+    }
+    // Intel SDM: `#UD` if any two of `dest`, `mask`, `vindex` share the same register number.
+    if d == m || d == v || m == v {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let count: u32 = if elem_bits == 32u32 && idx_bits == 32u32 {
+        if d256 != m256 || d256 != v256 { return .Bailout(.UnsupportedOperand) }
+        if d256 { 8u32 } else { 4u32 }
+    } else if elem_bits == 64u32 && idx_bits == 32u32 {
+        if d256 != m256 || v256 { return .Bailout(.UnsupportedOperand) }
+        if d256 { 4u32 } else { 2u32 }
+    } else if elem_bits == 32u32 && idx_bits == 64u32 {
+        if d256 || m256 { return .Bailout(.UnsupportedOperand) }
+        if v256 { 4u32 } else { 2u32 }
+    } else {
+        if d256 != m256 || d256 != v256 { return .Bailout(.UnsupportedOperand) }
+        if d256 { 4u32 } else { 2u32 }
+    }
+
+    let elem64 = elem_bits == 64u32
+    let idx64 = idx_bits == 64u32
+    let elem_lg: u32 = if elem64 { 3u32 } else { 2u32 }
+    let idx_lg: u32 = if idx64 { 3u32 } else { 2u32 }
+    let per_lane: u32 = if elem64 { 2u32 } else { 4u32 }
+    let idx_per_lane: u32 = if idx64 { 2u32 } else { 4u32 }
+    let is_a32 = ins.addr_size_bits == 32u8 || (!mem.base.is_none() && mem.base.bit_width() == 32u16)
+    let x64 = !is_a32
+    let aw: a64_encode.RegWidth = if is_a32 { .W32 } else { .W64 }
+    let cpu_r = em.cpu_reg()
+
+    // Stage index (`V_T0..V_T1`), mask (`V_T2..V_T3`), and initial dest (`V_T4..V_T5`).
+    let vv_lo = emit_read_xmm128_reg(mut em, v, V_T0)
+    em.a.v_mov(V_T0, vv_lo)
+    if v256 {
+        em.a.ldr_v(128u32, V_T1, cpu_r, ymm_off(v))
+    }
+    let vm_lo = emit_read_xmm128_reg(mut em, m, V_T2)
+    em.a.v_mov(V_T2, vm_lo)
+    if m256 {
+        em.a.ldr_v(128u32, V_T3, cpu_r, ymm_off(m))
+    }
+    let vd_lo = emit_read_xmm128_reg(mut em, d, V_T4)
+    em.a.v_mov(V_T4, vd_lo)
+    if d256 {
+        em.a.ldr_v(128u32, V_T5, cpu_r, ymm_off(d))
+    }
+
+    // Precompute `base + disp` in `R_T5` (32-bit wrapped when `is_a32`).
+    if !mem.base.is_none() {
+        emit_load_gpr(mut em, mem.base, R_T5)
+        if mem.disp != 0i64 {
+            em.a.add_imm(x64, R_T5, R_T5, mem.disp)
+        } else if is_a32 {
+            em.a.mov_rr(false, R_T5, R_T5)
+        }
+    } else {
+        let dv = if is_a32 { mem.disp.cast_unsigned() & 0xFFFF_FFFFu64 } else { mem.disp.cast_unsigned() }
+        em.a.mov_imm(x64, R_T5, dv)
+    }
+    let use_gs = mem.seg == .GS && em.opts.gs_teb
+
+    for i in 0u32..count {
+        let half = i / per_lane
+        let lane = i % per_lane
+        em.a.v_umov_elem(elem_lg, R_T1, V_T2 + half, lane)
+        let skip = em.a.tbz(R_T1, elem_bits - 1u32)
+
+        let idx_half = i / idx_per_lane
+        let idx_lane = i % idx_per_lane
+        em.a.v_umov_elem(idx_lg, R_T1, V_T0 + idx_half, idx_lane)
+        if !idx64 {
+            em.a.sbfm(true, R_T1, R_T1, 0u32, 31u32)
+        }
+        em.a.addsub_rr(aw, .Add, .No, R_ADDR, R_T5, R_T1, scale_sh)
+        if use_gs {
+            em.a.ldr(64u32, R_TMP, cpu_r, O_TEB)
+            em.a.addsub_rr(.W64, .Add, .No, R_ADDR, R_ADDR, R_TMP, 0u32)
+        }
+        em.a.ldr(elem_bits, R_T0, R_ADDR, 0u32)
+        em.a.v_ins_elem(elem_lg, V_T4 + half, lane, R_T0)
+        em.a.bind(skip)
+    }
+    if em.opts.tso {
+        em.a.dmb_ishld()
+    }
+
+    // VEX.128 `vgatherqps`/`vpgatherqd` (`vm64x`) zeroes `dest[127:64]`.
+    if !elem64 && idx64 && !v256 {
+        em.a.v_ins_d(V_T4, 1u32, R_ZR)
+    }
+    emit_store_xmm128(mut em, d, V_T4)
+    if d256 {
+        emit_store_ymm_hi_sync(mut em, d, V_T5)
+    } else {
+        emit_clear_ymm_hi(mut em, d)
+    }
+    // Normal completion zeroes the entire 256-bit mask register.
+    em.a.v_zero(V_T6)
+    emit_store_xmm128(mut em, m, V_T6)
+    emit_clear_ymm_hi(mut em, m)
+    .Continue
+}

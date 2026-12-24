@@ -771,6 +771,44 @@ priv fn emit_load_mask128(mut em: Emitter, vd: u32, lo: u64, hi: u64) {
     }
 }
 
+/// Emit 128-bit `dpps`/`vdpps` on `(va, vb) -> V_T2` with exact x86 NaN propagation.
+/// Clobbers `V_T0..V_T7`, `R_TMP` (preserving `NZCV`).
+priv fn emit_dpps_128(mut em: Emitter, va: u32, vb: u32, imm: u8) {
+    let dst_mask = imm & 0x0Fu8
+    if dst_mask == 0u8 {
+        em.a.v_zero(V_T2)
+        return
+    }
+    let src_mask = (imm >> 4) & 0x0Fu8
+    if src_mask == 0u8 {
+        em.a.v_zero(V_T2)
+        return
+    }
+    if va != V_T0 { em.a.v_mov(V_T0, va) }
+    if vb != V_T1 { em.a.v_mov(V_T1, vb) }
+    em.a.v_farith(false, 2u8, V_T2, V_T0, V_T1)
+    emit_packed_nan_fixup_regs(mut em, false, false, V_T0, V_T1)
+    if src_mask != 0x0Fu8 {
+        let (slo, shi) = blend_mask_128(2u32, src_mask)
+        emit_load_mask128(mut em, V_T3, slo, shi)
+        em.a.v_and(V_T2, V_T2, V_T3)
+    }
+    // Pairwise reduction `(p0 + p1) + (p2 + p3)` matching `x86_x87_sse` (`Dpps`) and `x86_avx` (`Vdpps`).
+    em.a.v_uzp1(2u32, V_T0, V_T2, V_T2)
+    em.a.v_uzp2(2u32, V_T1, V_T2, V_T2)
+    em.a.v_farith(false, 0u8, V_T2, V_T0, V_T1)
+    emit_packed_nan_fixup_regs(mut em, false, false, V_T0, V_T1)
+    em.a.v_dup_lane_s(V_T0, V_T2, 0u32)
+    em.a.v_dup_lane_s(V_T1, V_T2, 1u32)
+    em.a.v_farith(false, 0u8, V_T2, V_T0, V_T1)
+    emit_packed_nan_fixup_regs(mut em, false, false, V_T0, V_T1)
+    if dst_mask != 0x0Fu8 {
+        let (dlo, dhi) = blend_mask_128(2u32, dst_mask)
+        emit_load_mask128(mut em, V_T3, dlo, dhi)
+        em.a.v_and(V_T2, V_T2, V_T3)
+    }
+}
+
 priv fn lower_sse_dpps(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
     if ins.op_count != 3u8 || ins.op(0u8).kind != .Reg || ins.op(2u8).kind != .Imm {
         return .Bailout(.UnsupportedOperand)
@@ -785,35 +823,7 @@ priv fn lower_sse_dpps(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32
     emit_mxcsr_default_guard(mut em, ins.ip, done_count)
     let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
     let va = emit_read_xmm128_reg(mut em, d, V_T0)
-    let dst_mask = imm & 0x0Fu8
-    if dst_mask == 0u8 {
-        let out_v = if em.opts.pin_regs { vx(d) } else { V_T2 }
-        em.a.v_zero(out_v)
-        emit_store_xmm128(mut em, d, out_v)
-        return .Continue
-    }
-    let src_mask = (imm >> 4) & 0x0Fu8
-    em.a.v_farith(false, 2u8, V_T2, va, vb)
-    emit_packed_nan_fixup_regs(mut em, false, false, va, vb)
-    if src_mask != 0x0Fu8 {
-        let (slo, shi) = blend_mask_128(2u32, src_mask)
-        emit_load_mask128(mut em, V_T3, slo, shi)
-        em.a.v_and(V_T2, V_T2, V_T3)
-    }
-    // Pairwise reduction `(p0 + p1) + (p2 + p3)` matching `x86_x87_sse` (`Dpps`).
-    em.a.v_uzp1(2u32, V_T0, V_T2, V_T2)
-    em.a.v_uzp2(2u32, V_T1, V_T2, V_T2)
-    em.a.v_farith(false, 0u8, V_T2, V_T0, V_T1)
-    emit_packed_nan_fixup_regs(mut em, false, false, V_T0, V_T1)
-    em.a.v_dup_lane_s(V_T0, V_T2, 0u32)
-    em.a.v_dup_lane_s(V_T1, V_T2, 1u32)
-    em.a.v_farith(false, 0u8, V_T2, V_T0, V_T1)
-    emit_packed_nan_fixup_regs(mut em, false, false, V_T0, V_T1)
-    if dst_mask != 0x0Fu8 {
-        let (dlo, dhi) = blend_mask_128(2u32, dst_mask)
-        emit_load_mask128(mut em, V_T3, dlo, dhi)
-        em.a.v_and(V_T2, V_T2, V_T3)
-    }
+    emit_dpps_128(mut em, va, vb, imm)
     emit_store_xmm128(mut em, d, V_T2)
     .Continue
 }

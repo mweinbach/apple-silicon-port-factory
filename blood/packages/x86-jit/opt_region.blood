@@ -277,7 +277,16 @@ priv fn insn_region_candidate_ok(ins: x86_ir.DecodedInsn) -> bool {
     }
     match ins.mnemonic {
         .Invalid | .Int3 | .Ud2 | .Hlt | .Syscall | .Cpuid | .Rdtsc | .Rdtscp
-        | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg8b | .Cmpxchg16b => return false
+        | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg8b | .Cmpxchg16b
+        | .Xend | .Enter | .Xlatb | .Rcl | .Rcr
+        | .Maskmovdqu | .Vmaskmovdqu | .Vmaskmovps | .Vmaskmovpd | .Vpmaskmovd | .Vpmaskmovq
+        | .Vgatherdps | .Vgatherdpd | .Vgatherqps | .Vgatherqpd
+        | .Vpgatherdd | .Vpgatherdq | .Vpgatherqd | .Vpgatherqq
+        | .Pcmpestri | .Pcmpestri64 | .Pcmpestrm | .Pcmpestrm64 | .Pcmpistri | .Pcmpistrm
+        | .Vpcmpestri | .Vpcmpestri64 | .Vpcmpestrm | .Vpcmpestrm64 | .Vpcmpistri | .Vpcmpistrm
+        | .Cmpsb | .Cmpsw | .Cmpsq | .Scasb | .Scasw | .Scasd | .Scasq
+        | .Lodsb | .Lodsw | .Lodsd | .Lodsq => return false
+        .Cmpsd => if ins.op(0u8).kind != .Reg && ins.op(1u8).kind != .Reg { return false }
         _ => {}
     }
     for oi in 0u8..ins.op_count {
@@ -2049,6 +2058,11 @@ priv fn region_uses_xmm(reg: Region) -> bool {
                 let op = ins.op(oi)
                 if op.kind == .Reg
                     && (x86_interp.xmm16_index(op.reg).is_some() || ymm16_index(op.reg).is_some())
+                {
+                    return true
+                }
+                if op.kind == .Mem
+                    && (x86_interp.xmm16_index(op.mem.index).is_some() || ymm16_index(op.mem.index).is_some())
                 {
                     return true
                 }
