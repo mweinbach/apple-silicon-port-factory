@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat.rs,
+// crates/win32-rt/src/misc/mfplat/{format_helpers,representations,byte_stream,
+// d3d12_sync,time_source,event107,var54}.rs, and crates/win32-rt/src/misc/mf.rs
+// (Wine 11.23 / 12.0-rc2 dlls/mfplat, include/mfobjects.idl, include/mfapi.h).
+// Copyright 2014 Austin English, 2017 Alistair Leslie-Hughes, 2019-2020
+// Nikolay Sivov for CodeWeavers, and the Wine project authors.
+
+/// Media Foundation `GUID`s, `IID`s, `HRESULT`s, `VARTYPE`s, and format constants.
+namespace win32_mfplat_core
+
+/// Standard Win32/COM 128-bit mixed-endian `GUID`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub const GUID_ZERO: Guid = Guid {}
+
+/// Win32/COM `PROPERTYKEY` (`fmtid`, `pid`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: Guid = GUID_ZERO
+    pub pid: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Standard & Media Foundation HRESULTs
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = -2147418113i32
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_HANDLE: i32 = -2147024890i32
+pub const E_ABORT: i32 = -2147467260i32
+pub const E_PENDING: i32 = -2147483638i32
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -2147024774i32
+pub const STG_E_WRITEFAULT: i32 = -2147287011i32
+pub const STG_E_READFAULT: i32 = -2147287010i32
+
+pub const MF_E_PLATFORM_NOT_INITIALIZED: i32 = -1072875856i32
+pub const MF_E_BUFFERTOOSMALL: i32 = -1072875855i32
+pub const MF_E_INVALIDREQUEST: i32 = -1072875854i32
+pub const MF_E_INVALIDSTREAMNUMBER: i32 = -1072875853i32
+pub const MF_E_INVALIDMEDIATYPE: i32 = -1072875852i32
+pub const MF_E_NOTACCEPTING: i32 = -1072875851i32
+pub const MF_E_NOT_INITIALIZED: i32 = -1072875850i32
+pub const MF_E_UNSUPPORTED_REPRESENTATION: i32 = -1072875849i32
+pub const MF_E_UNSUPPORTED_SERVICE: i32 = -1072875846i32
+pub const MF_E_UNEXPECTED: i32 = -1072875845i32
+pub const MF_E_PROPERTY_NOT_FOUND: i32 = -1072875844i32
+pub const MF_E_INVALIDTYPE: i32 = -1072875843i32
+pub const MF_E_INVALIDINDEX: i32 = -1072875841i32
+pub const MF_E_NO_SAMPLE_TIMESTAMP: i32 = -1072875832i32
+pub const MF_E_NO_SAMPLE_DURATION: i32 = -1072875831i32
+pub const MF_E_UNSUPPORTED_RATE: i32 = -1072875824i32
+pub const MF_E_NOT_FOUND: i32 = -1072875819i32
+pub const MF_E_ATTRIBUTENOTFOUND: i32 = -1072875802i32
+pub const MF_E_PROPERTY_TYPE_NOT_ALLOWED: i32 = -1072875800i32
+pub const MF_E_PROPERTY_VECTOR_NOT_ALLOWED: i32 = -1072875797i32
+pub const MF_E_OPERATION_CANCELLED: i32 = -1072875795i32
+pub const MF_E_INVALID_WORKQUEUE: i32 = -1072875777i32
+pub const MF_E_SHUTDOWN: i32 = -1072873851i32
+pub const MF_E_DXGI_DEVICE_NOT_INITIALIZED: i32 = -2147217408i32
+pub const MF_E_DXGI_NEW_VIDEO_DEVICE: i32 = -2147217407i32
+pub const MF_E_DXGI_VIDEO_DEVICE_LOCKED: i32 = -2147217406i32
+
+// Win32 error codes
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_INVALID_TASK_NAME: u32 = 1550u32
+pub const WSAEAFNOSUPPORT: u32 = 10047u32
+pub const WSAHOST_NOT_FOUND: u32 = 11001u32
+
+// VARTYPE constants
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_CY: u16 = 6u16
+pub const VT_DATE: u16 = 7u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_ERROR: u16 = 10u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_DECIMAL: u16 = 14u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+pub const VT_FILETIME: u16 = 64u16
+pub const VT_BLOB: u16 = 65u16
+pub const VT_CLSID: u16 = 72u16
+pub const VT_VECTOR: u16 = 0x1000u16
+pub const VT_TYPEMASK: u16 = 0x0FFFu16
+pub const VT_VECTOR_I2: u16 = 0x1002u16
+pub const VT_VECTOR_I4: u16 = 0x1003u16
+pub const VT_VECTOR_R4: u16 = 0x1004u16
+pub const VT_VECTOR_R8: u16 = 0x1005u16
+pub const VT_VECTOR_VARIANT: u16 = 0x100Cu16
+pub const VT_VECTOR_I1: u16 = 0x1010u16
+pub const VT_VECTOR_UI1: u16 = 0x1011u16
+pub const VT_VECTOR_UI2: u16 = 0x1012u16
+pub const VT_VECTOR_UI4: u16 = 0x1013u16
+pub const VT_VECTOR_I8: u16 = 0x1014u16
+pub const VT_VECTOR_UI8: u16 = 0x1015u16
+pub const VT_VECTOR_BLOB: u16 = 0x1041u16
+
+// MF attribute type & match constants
+pub const MF_ATTRIBUTE_UINT32: u32 = 19u32
+pub const MF_ATTRIBUTE_UINT64: u32 = 21u32
+pub const MF_ATTRIBUTE_DOUBLE: u32 = 5u32
+pub const MF_ATTRIBUTE_GUID: u32 = 72u32
+pub const MF_ATTRIBUTE_STRING: u32 = 31u32
+pub const MF_ATTRIBUTE_BLOB: u32 = 4113u32
+pub const MF_ATTRIBUTE_IUNKNOWN: u32 = 13u32
+
+pub const MF_ATTRIBUTES_MATCH_OUR_ITEMS: u32 = 0u32
+pub const MF_ATTRIBUTES_MATCH_THEIR_ITEMS: u32 = 1u32
+pub const MF_ATTRIBUTES_MATCH_ALL_ITEMS: u32 = 2u32
+pub const MF_ATTRIBUTES_MATCH_INTERSECTION: u32 = 3u32
+pub const MF_ATTRIBUTES_MATCH_SMALLER: u32 = 4u32
+
+pub const MF_MEDIATYPE_EQUAL_MAJOR_TYPES: u32 = 0x0001u32
+pub const MF_MEDIATYPE_EQUAL_FORMAT_TYPES: u32 = 0x0002u32
+pub const MF_MEDIATYPE_EQUAL_FORMAT_DATA: u32 = 0x0004u32
+pub const MF_MEDIATYPE_EQUAL_FORMAT_USER_DATA: u32 = 0x0008u32
+
+// Work queue & RTWorkQ constants
+pub const MFASYNC_CALLBACK_QUEUE_UNDEFINED: u32 = 0u32
+pub const MFASYNC_CALLBACK_QUEUE_STANDARD: u32 = 1u32
+pub const MFASYNC_CALLBACK_QUEUE_RT: u32 = 2u32
+pub const MFASYNC_CALLBACK_QUEUE_IO: u32 = 3u32
+pub const MFASYNC_CALLBACK_QUEUE_TIMER: u32 = 4u32
+pub const MFASYNC_CALLBACK_QUEUE_MULTITHREADED: u32 = 5u32
+pub const MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION: u32 = 7u32
+pub const MFASYNC_CALLBACK_QUEUE_ALL: u32 = 0x0000_FFFFu32
+pub const MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK: u32 = 0xFFFF_0000u32
+pub const MF_MULTITHREADED_WORKQUEUE: u32 = 2u32
+
+// Common Win32 / MF constants
+pub const PROPVARIANT_SIZE: u64 = 24u64
+pub const GUID_SIZE: u64 = 16u64
+pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+pub const MSHCTX_INPROC: u32 = 3u32
+pub const VARIANT_TRUE: u16 = 0xFFFFu16
+pub const VARIANT_FALSE: u16 = 0x0000u16
+pub const VARIANT_NOVALUEPROP: u16 = 0x0002u16
+pub const MF_TICKS_PER_SECOND: u64 = 10_000_000u64
+
+pub const STORE_MAGIC: u32 = 0x494D_4641u32
+pub const STORE_HEADER_SIZE: u32 = 8u32
+pub const STORE_ITEM_SIZE: u32 = 32u32
+
+pub const HKEY_LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002u64
+pub const HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001u64
+pub const HKEY_USERS: u64 = 0xFFFF_FFFF_8000_0003u64
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_ALL_ACCESS: u32 = 0x0002_001Fu32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_QWORD: u32 = 11u32
+pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
+pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010u32
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003u16
+pub const WAVE_FORMAT_MPEG_HEAAC: u16 = 0x1610u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+// ---------------------------------------------------------------------------
+// GUID / IID constants
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: Guid = Guid { d1: 0x00000000u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISTREAM: Guid = Guid { d1: 0x0000000Cu32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPROPERTY_STORE: Guid = Guid { d1: 0x886D8EEBu32, d2: 0x8CF2u16, d3: 0x4446u16, d4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8] }
+pub const IID_IMF_ATTRIBUTES: Guid = Guid { d1: 0x2CD2D921u32, d2: 0xC447u16, d3: 0x44A7u16, d4: [0xA1u8, 0x3Cu8, 0x4Au8, 0xDAu8, 0xBFu8, 0xC2u8, 0x47u8, 0xE3u8] }
+pub const IID_IMF_MEDIA_TYPE: Guid = Guid { d1: 0x44AE0FA8u32, d2: 0xEA31u16, d3: 0x4109u16, d4: [0x8Du8, 0x2Eu8, 0x4Cu8, 0xAEu8, 0x49u8, 0x97u8, 0xC5u8, 0x55u8] }
+pub const IID_IMF_VIDEO_MEDIA_TYPE: Guid = Guid { d1: 0xB99F381Fu32, d2: 0xA8F9u16, d3: 0x47A2u16, d4: [0xA5u8, 0xAFu8, 0xCAu8, 0x3Au8, 0x22u8, 0x5Au8, 0x38u8, 0x90u8] }
+pub const IID_IMF_AUDIO_MEDIA_TYPE: Guid = Guid { d1: 0x26A0ADC3u32, d2: 0xCE26u16, d3: 0x4672u16, d4: [0x93u8, 0x04u8, 0x69u8, 0x55u8, 0x2Eu8, 0xDDu8, 0x3Fu8, 0xAFu8] }
+pub const IID_IMF_MEDIA_BUFFER: Guid = Guid { d1: 0x045FA593u32, d2: 0x8799u16, d3: 0x42B8u16, d4: [0xBCu8, 0x8Du8, 0x89u8, 0x68u8, 0xC6u8, 0x45u8, 0x35u8, 0x07u8] }
+pub const IID_IMF_SAMPLE: Guid = Guid { d1: 0xC40A00F2u32, d2: 0xB93Au16, d3: 0x4D80u16, d4: [0xAEu8, 0x8Cu8, 0x5Au8, 0x1Cu8, 0x63u8, 0x4Fu8, 0x58u8, 0xE4u8] }
+pub const IID_IMF_TRACKED_SAMPLE: Guid = Guid { d1: 0x245BF8E9u32, d2: 0x0755u16, d3: 0x40F7u16, d4: [0x88u8, 0xA5u8, 0xAEu8, 0x0Fu8, 0x18u8, 0xD5u8, 0x5Eu8, 0x17u8] }
+pub const IID_IMF_MEDIA_EVENT: Guid = Guid { d1: 0xDF598932u32, d2: 0xF10Cu16, d3: 0x4E39u16, d4: [0xBBu8, 0xA2u8, 0xC3u8, 0x08u8, 0xF1u8, 0x01u8, 0xDAu8, 0xA3u8] }
+pub const IID_IMF_MEDIA_EVENT_GENERATOR: Guid = Guid { d1: 0x2CD0BD52u32, d2: 0xBCD5u16, d3: 0x4B89u16, d4: [0xB6u8, 0x2Cu8, 0xEAu8, 0xDCu8, 0x0Cu8, 0x03u8, 0x1Eu8, 0x7Du8] }
+pub const IID_IMF_ASYNC_RESULT: Guid = Guid { d1: 0xAC6B7889u32, d2: 0x0740u16, d3: 0x4D51u16, d4: [0x86u8, 0x19u8, 0x90u8, 0x59u8, 0x94u8, 0xA5u8, 0x5Cu8, 0xC6u8] }
+pub const IID_IMF_ASYNC_CALLBACK: Guid = Guid { d1: 0xA27003CFu32, d2: 0x2354u16, d3: 0x4F2Au16, d4: [0x8Du8, 0x6Au8, 0xABu8, 0x7Cu8, 0xFFu8, 0x15u8, 0x43u8, 0x7Eu8] }
+pub const IID_IMF_COLLECTION: Guid = Guid { d1: 0x5BC8A76Bu32, d2: 0x869Au16, d3: 0x46A3u16, d4: [0x9Bu8, 0x03u8, 0xFAu8, 0x21u8, 0x8Au8, 0x66u8, 0xAEu8, 0xBEu8] }
+pub const IID_IMF_GET_SERVICE: Guid = Guid { d1: 0xFA993888u32, d2: 0x4383u16, d3: 0x415Au16, d4: [0xA9u8, 0x30u8, 0xDDu8, 0x47u8, 0x2Au8, 0x8Cu8, 0xF6u8, 0xF7u8] }
+pub const IID_IMF_DXGI_DEVICE_MANAGER: Guid = Guid { d1: 0xEB533D5Du32, d2: 0x2DB6u16, d3: 0x40F8u16, d4: [0x97u8, 0xA9u8, 0x49u8, 0x46u8, 0x92u8, 0x01u8, 0x4Fu8, 0x07u8] }
+pub const IID_IMF_BYTE_STREAM: Guid = Guid { d1: 0xAD4C1B00u32, d2: 0x4BF7u16, d3: 0x422Fu16, d4: [0x91u8, 0x75u8, 0x75u8, 0x66u8, 0x93u8, 0xD9u8, 0x13u8, 0x0Du8] }
+pub const IID_IMF_BYTE_STREAM_CACHE_CONTROL: Guid = Guid { d1: 0xF5042EA4u32, d2: 0x7A96u16, d3: 0x4A75u16, d4: [0xAAu8, 0x7Bu8, 0x2Bu8, 0xE1u8, 0xEFu8, 0x7Fu8, 0x88u8, 0xD5u8] }
+pub const IID_IMF_BYTE_STREAM_BUFFERING: Guid = Guid { d1: 0x6D66D782u32, d2: 0x1D4Fu16, d3: 0x4DB7u16, d4: [0x8Cu8, 0x63u8, 0xCBu8, 0x8Cu8, 0x77u8, 0xF1u8, 0xEFu8, 0x5Eu8] }
+pub const IID_IMF_BYTE_STREAM_TIME_SEEK: Guid = Guid { d1: 0x64976BFAu32, d2: 0xFB61u16, d3: 0x4041u16, d4: [0x90u8, 0x69u8, 0x8Cu8, 0x9Au8, 0x5Fu8, 0x65u8, 0x9Bu8, 0xEBu8] }
+pub const IID_IMF_BYTE_STREAM_SAMPLE_OUTPUT: Guid = Guid { d1: 0x8FEED468u32, d2: 0x6F7Eu16, d3: 0x440Du16, d4: [0x86u8, 0x9Au8, 0x49u8, 0xBDu8, 0xD2u8, 0x83u8, 0xADu8, 0x0Du8] }
+pub const IID_IMF_OBJECT_REFERENCE_STREAM: Guid = Guid { d1: 0x09EF5BE3u32, d2: 0xC8A7u16, d3: 0x469Eu16, d4: [0x8Bu8, 0x70u8, 0x73u8, 0xBFu8, 0x25u8, 0xBBu8, 0x19u8, 0x3Fu8] }
+pub const IID_IMF_CLOCK: Guid = Guid { d1: 0x2EB1E945u32, d2: 0x18B8u16, d3: 0x4139u16, d4: [0x9Bu8, 0x1Au8, 0xD5u8, 0xD5u8, 0x84u8, 0x81u8, 0x85u8, 0x30u8] }
+pub const IID_IMF_PRESENTATION_TIME_SOURCE: Guid = Guid { d1: 0x7FF12CCEu32, d2: 0xF76Fu16, d3: 0x41C2u16, d4: [0x86u8, 0x3Bu8, 0x16u8, 0x66u8, 0xC8u8, 0xE5u8, 0xE1u8, 0x39u8] }
+pub const IID_IMF_CLOCK_STATE_SINK: Guid = Guid { d1: 0xF6696E82u32, d2: 0x74F7u16, d3: 0x4F3Du16, d4: [0xA1u8, 0x78u8, 0x8Au8, 0x5Eu8, 0x09u8, 0xC3u8, 0x65u8, 0x9Fu8] }
+pub const IID_IMF_D3D12_SYNC: Guid = Guid { d1: 0x802302B0u32, d2: 0x82DEu16, d3: 0x45E1u16, d4: [0xB4u8, 0x21u8, 0xF1u8, 0x9Eu8, 0xE5u8, 0xBDu8, 0xAFu8, 0x23u8] }
+pub const IID_IMF_D3D12_SYNC_COMMANDS: Guid = Guid { d1: 0x09D0F835u32, d2: 0x92FFu16, d3: 0x4E53u16, d4: [0x8Eu8, 0xFAu8, 0x40u8, 0xFAu8, 0xA5u8, 0x51u8, 0xF2u8, 0x33u8] }
+pub const IID_ID3D12_FENCE: Guid = Guid { d1: 0x0A753DCFu32, d2: 0xC4D8u16, d3: 0x4B91u16, d4: [0xADu8, 0xF6u8, 0xBEu8, 0x5Au8, 0x60u8, 0xD9u8, 0x5Au8, 0x76u8] }
+pub const IID_IMF_STREAM_DESCRIPTOR: Guid = Guid { d1: 0x56C03D9Cu32, d2: 0x9DBBu16, d3: 0x45F5u16, d4: [0xABu8, 0x4Bu8, 0xD8u8, 0x0Fu8, 0x47u8, 0xC0u8, 0x59u8, 0x38u8] }
+pub const MF_BYTESTREAM_ORIGIN_NAME: Guid = Guid { d1: 0xFC358288u32, d2: 0x3CB6u16, d3: 0x460Cu16, d4: [0xA4u8, 0x24u8, 0xB6u8, 0x68u8, 0x12u8, 0x60u8, 0x37u8, 0x5Au8] }
+pub const MF_BYTESTREAM_LAST_MODIFIED_TIME: Guid = Guid { d1: 0xFC35828Bu32, d2: 0x3CB6u16, d3: 0x460Cu16, d4: [0xA4u8, 0x24u8, 0xB6u8, 0x68u8, 0x12u8, 0x60u8, 0x37u8, 0x5Au8] }
+pub const MF_MT_WRAPPED_TYPE: Guid = Guid { d1: 0x4D3F7B23u32, d2: 0xD02Fu16, d3: 0x4E6Cu16, d4: [0x9Bu8, 0xEEu8, 0xE4u8, 0xBFu8, 0x2Cu8, 0x6Cu8, 0x69u8, 0x5Du8] }
+pub const MF_MEDIA_TYPE_PROTECTED: Guid = Guid { d1: 0x7B4B6FE6u32, d2: 0x9D04u16, d3: 0x4494u16, d4: [0xBEu8, 0x14u8, 0x7Eu8, 0x0Bu8, 0xD0u8, 0x76u8, 0xC8u8, 0xE4u8] }
+pub const MF_MEDIA_TYPE_AUDIO: Guid = Guid { d1: 0x73647561u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const MF_MEDIA_TYPE_VIDEO: Guid = Guid { d1: 0x73646976u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const MF_MT_MAJOR_TYPE: Guid = Guid { d1: 0x48EBA18Eu32, d2: 0xF8C9u16, d3: 0x4687u16, d4: [0xBFu8, 0x11u8, 0x0Au8, 0x74u8, 0xC9u8, 0xF9u8, 0x6Au8, 0x8Fu8] }
+pub const MF_MT_SUBTYPE: Guid = Guid { d1: 0xF7E34C9Au32, d2: 0x42E8u16, d3: 0x4714u16, d4: [0xB7u8, 0x4Bu8, 0xCBu8, 0x29u8, 0xD7u8, 0x2Cu8, 0x35u8, 0xE5u8] }
+pub const MF_MT_ALL_SAMPLES_INDEPENDENT: Guid = Guid { d1: 0xC9173739u32, d2: 0x5E56u16, d3: 0x461Cu16, d4: [0xB7u8, 0x13u8, 0x46u8, 0xFBu8, 0x99u8, 0x5Cu8, 0xB9u8, 0x5Fu8] }
+pub const MF_MT_FIXED_SIZE_SAMPLES: Guid = Guid { d1: 0xB8EBEFAFu32, d2: 0xB718u16, d3: 0x4E04u16, d4: [0xB0u8, 0xA9u8, 0x11u8, 0x67u8, 0x75u8, 0xE3u8, 0x32u8, 0x1Bu8] }
+pub const MF_MT_COMPRESSED: Guid = Guid { d1: 0x3AFD0CEEu32, d2: 0x18F2u16, d3: 0x4BA5u16, d4: [0xA1u8, 0x10u8, 0x8Bu8, 0xEAu8, 0x50u8, 0x2Eu8, 0x1Fu8, 0x92u8] }
+pub const MF_MT_SAMPLE_SIZE: Guid = Guid { d1: 0xDAD3AB78u32, d2: 0x1990u16, d3: 0x408Bu16, d4: [0xBCu8, 0xE2u8, 0xEBu8, 0xA6u8, 0x73u8, 0xDAu8, 0xCCu8, 0x10u8] }
+pub const MF_MT_USER_DATA: Guid = Guid { d1: 0xB6BC765Fu32, d2: 0x4C3Bu16, d3: 0x40A4u16, d4: [0xBDu8, 0x51u8, 0x25u8, 0x35u8, 0xB6u8, 0x6Fu8, 0xE0u8, 0x9Du8] }
+pub const MF_MT_FRAME_RATE: Guid = Guid { d1: 0xC459A2E8u32, d2: 0x3D2Cu16, d3: 0x4E44u16, d4: [0xB1u8, 0x32u8, 0xFEu8, 0xE5u8, 0x15u8, 0x6Cu8, 0x7Bu8, 0xB0u8] }
+pub const MF_MT_FRAME_SIZE: Guid = Guid { d1: 0x1652C33Du32, d2: 0xD6B2u16, d3: 0x4012u16, d4: [0xB8u8, 0x34u8, 0x72u8, 0x03u8, 0x08u8, 0x49u8, 0xA3u8, 0x7Du8] }
+pub const MF_MT_GEOMETRIC_APERTURE: Guid = Guid { d1: 0x66758743u32, d2: 0x7E5Fu16, d3: 0x400Du16, d4: [0x98u8, 0x0Au8, 0xAAu8, 0x85u8, 0x96u8, 0xC8u8, 0x56u8, 0x96u8] }
+pub const MF_MT_INTERLACE_MODE: Guid = Guid { d1: 0xE2724BB8u32, d2: 0xE676u16, d3: 0x4806u16, d4: [0xB4u8, 0xB2u8, 0xA8u8, 0xD6u8, 0xEFu8, 0xB4u8, 0x4Cu8, 0xCDu8] }
+pub const MF_MT_MINIMUM_DISPLAY_APERTURE: Guid = Guid { d1: 0xD7388766u32, d2: 0x18FEu16, d3: 0x48C6u16, d4: [0xA1u8, 0x77u8, 0xEEu8, 0x89u8, 0x48u8, 0x67u8, 0xC8u8, 0xC4u8] }
+pub const MF_MT_PIXEL_ASPECT_RATIO: Guid = Guid { d1: 0xC6376A1Eu32, d2: 0x8D0Au16, d3: 0x4027u16, d4: [0xBEu8, 0x45u8, 0x6Du8, 0x9Au8, 0x0Au8, 0xD3u8, 0x9Bu8, 0xB6u8] }
+pub const MF_MT_DEFAULT_STRIDE: Guid = Guid { d1: 0x644B4E48u32, d2: 0x1E02u16, d3: 0x4516u16, d4: [0xB0u8, 0xEBu8, 0xC0u8, 0x1Cu8, 0xA9u8, 0xD4u8, 0x9Au8, 0xC6u8] }
+pub const MF_MT_PAN_SCAN_APERTURE: Guid = Guid { d1: 0x79614DDEu32, d2: 0x9187u16, d3: 0x48FBu16, d4: [0xB8u8, 0xC7u8, 0x4Du8, 0x52u8, 0x68u8, 0x9Du8, 0xE6u8, 0x49u8] }
+pub const MF_MT_PAN_SCAN_ENABLED: Guid = Guid { d1: 0x4B7F6BC3u32, d2: 0x8B13u16, d3: 0x40B2u16, d4: [0xA9u8, 0x93u8, 0xABu8, 0xF6u8, 0x30u8, 0xB8u8, 0x20u8, 0x4Eu8] }
+pub const MF_MT_VIDEO_CHROMA_SITING: Guid = Guid { d1: 0x65DF2370u32, d2: 0xC773u16, d3: 0x4C33u16, d4: [0xAAu8, 0x64u8, 0x84u8, 0x3Eu8, 0x06u8, 0x8Eu8, 0xFBu8, 0x0Cu8] }
+pub const MF_MT_VIDEO_LIGHTING: Guid = Guid { d1: 0x53A0529Cu32, d2: 0x890Bu16, d3: 0x4216u16, d4: [0x8Bu8, 0xF9u8, 0x59u8, 0x93u8, 0x67u8, 0xADu8, 0x6Du8, 0x20u8] }
+pub const MF_MT_VIDEO_NOMINAL_RANGE: Guid = Guid { d1: 0xC21B8EE5u32, d2: 0xB956u16, d3: 0x4071u16, d4: [0x8Du8, 0xAFu8, 0x32u8, 0x5Eu8, 0xDFu8, 0x5Cu8, 0xABu8, 0x11u8] }
+pub const MF_MT_VIDEO_PRIMARIES: Guid = Guid { d1: 0xDBFBE4D7u32, d2: 0x0740u16, d3: 0x4EE0u16, d4: [0x81u8, 0x92u8, 0x85u8, 0x0Au8, 0xB0u8, 0xE2u8, 0x19u8, 0x35u8] }
+pub const MF_MT_TRANSFER_FUNCTION: Guid = Guid { d1: 0x5FB0FCE9u32, d2: 0xBE5Cu16, d3: 0x4935u16, d4: [0xA8u8, 0x11u8, 0xECu8, 0x83u8, 0x8Fu8, 0x8Eu8, 0xEDu8, 0x93u8] }
+pub const MF_MT_YUV_MATRIX: Guid = Guid { d1: 0x3E23D450u32, d2: 0x2C75u16, d3: 0x4D25u16, d4: [0xA0u8, 0x0Eu8, 0xB9u8, 0x16u8, 0x70u8, 0xD1u8, 0x23u8, 0x27u8] }
+pub const MF_MT_AVG_BITRATE: Guid = Guid { d1: 0x20332624u32, d2: 0xFB0Du16, d3: 0x4D9Eu16, d4: [0xBDu8, 0x0Du8, 0xCBu8, 0xF6u8, 0x78u8, 0x6Cu8, 0x10u8, 0x2Eu8] }
+pub const MF_MT_AVG_BIT_ERROR_RATE: Guid = Guid { d1: 0x799CABD6u32, d2: 0x3508u16, d3: 0x4DB4u16, d4: [0xA3u8, 0xC7u8, 0x56u8, 0x9Cu8, 0xD5u8, 0x33u8, 0xDEu8, 0xB1u8] }
+pub const MF_MT_MAX_KEYFRAME_SPACING: Guid = Guid { d1: 0xC16EB52Bu32, d2: 0x73A1u16, d3: 0x476Fu16, d4: [0x8Du8, 0x62u8, 0x83u8, 0x9Du8, 0x6Au8, 0x02u8, 0x06u8, 0x52u8] }
+pub const MF_MT_PAD_CONTROL_FLAGS: Guid = Guid { d1: 0x4D0E73E5u32, d2: 0x80EAu16, d3: 0x4354u16, d4: [0xA9u8, 0xD0u8, 0x11u8, 0x76u8, 0xCEu8, 0xB0u8, 0x28u8, 0xEAu8] }
+pub const MF_MT_SOURCE_CONTENT_HINT: Guid = Guid { d1: 0x68ACA3CCu32, d2: 0x22D0u16, d3: 0x44E6u16, d4: [0x85u8, 0xF8u8, 0x28u8, 0x16u8, 0x71u8, 0x97u8, 0xFAu8, 0x38u8] }
+pub const MF_MT_DRM_FLAGS: Guid = Guid { d1: 0x8772F323u32, d2: 0x355Au16, d3: 0x4CC7u16, d4: [0xBBu8, 0x78u8, 0x6Du8, 0x61u8, 0xA0u8, 0x48u8, 0xAEu8, 0x82u8] }
+pub const MF_MT_PALETTE: Guid = Guid { d1: 0x6D283F42u32, d2: 0x9846u16, d3: 0x4410u16, d4: [0xAFu8, 0xD9u8, 0x65u8, 0x4Du8, 0x50u8, 0x3Bu8, 0x1Au8, 0x54u8] }
+pub const MF_MT_MPEG_START_TIME_CODE: Guid = Guid { d1: 0x91F67885u32, d2: 0x4333u16, d3: 0x4280u16, d4: [0x97u8, 0xCDu8, 0xBDu8, 0x5Au8, 0x6Cu8, 0x03u8, 0xA0u8, 0x6Eu8] }
+pub const MF_MT_MPEG2_PROFILE: Guid = Guid { d1: 0xAD76A80Bu32, d2: 0x2D5Cu16, d3: 0x4E0Bu16, d4: [0xB3u8, 0x75u8, 0x64u8, 0xE5u8, 0x20u8, 0x13u8, 0x70u8, 0x36u8] }
+pub const MF_MT_MPEG2_LEVEL: Guid = Guid { d1: 0x96F66574u32, d2: 0x11C5u16, d3: 0x4015u16, d4: [0x86u8, 0x66u8, 0xBFu8, 0xF5u8, 0x16u8, 0x43u8, 0x6Du8, 0xA7u8] }
+pub const MF_MT_MPEG2_FLAGS: Guid = Guid { d1: 0x31E3991Du32, d2: 0xF701u16, d3: 0x4B2Fu16, d4: [0xB4u8, 0x26u8, 0x8Au8, 0xE3u8, 0xBDu8, 0xA9u8, 0xE0u8, 0x4Bu8] }
+pub const MF_MT_MPEG_SEQUENCE_HEADER: Guid = Guid { d1: 0x3C036DE7u32, d2: 0x3AD0u16, d3: 0x4C9Eu16, d4: [0x92u8, 0x16u8, 0xEEu8, 0x6Du8, 0x6Au8, 0xC2u8, 0x1Cu8, 0xB3u8] }
+pub const MF_MT_AM_FORMAT_TYPE: Guid = Guid { d1: 0x73D1072Du32, d2: 0x1870u16, d3: 0x4174u16, d4: [0xA0u8, 0x63u8, 0x29u8, 0xFFu8, 0x4Fu8, 0xF6u8, 0xC1u8, 0x1Eu8] }
+pub const MF_MT_AUDIO_NUM_CHANNELS: Guid = Guid { d1: 0x37E48BF5u32, d2: 0x645Eu16, d3: 0x4C5Bu16, d4: [0x89u8, 0xDEu8, 0xADu8, 0xA9u8, 0xE2u8, 0x9Bu8, 0x69u8, 0x6Au8] }
+pub const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid = Guid { d1: 0x5FAEEAE7u32, d2: 0x0290u16, d3: 0x4C31u16, d4: [0x9Eu8, 0x8Au8, 0xC5u8, 0x34u8, 0xF6u8, 0x8Du8, 0x9Du8, 0xBAu8] }
+pub const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: Guid = Guid { d1: 0x1AAB75C8u32, d2: 0xCFEFu16, d3: 0x451Cu16, d4: [0xABu8, 0x95u8, 0xACu8, 0x03u8, 0x4Bu8, 0x8Eu8, 0x17u8, 0x31u8] }
+pub const MF_MT_AUDIO_BLOCK_ALIGNMENT: Guid = Guid { d1: 0x322DE230u32, d2: 0x9EEBu16, d3: 0x43BDu16, d4: [0xABu8, 0x7Au8, 0xFFu8, 0x41u8, 0x22u8, 0x51u8, 0x54u8, 0x1Du8] }
+pub const MF_MT_AUDIO_BITS_PER_SAMPLE: Guid = Guid { d1: 0xF2DEB57Fu32, d2: 0x40FAu16, d3: 0x4764u16, d4: [0xAAu8, 0x33u8, 0xEDu8, 0x4Fu8, 0x2Du8, 0x1Fu8, 0xF6u8, 0x69u8] }
+pub const MF_MT_AUDIO_VALID_BITS_PER_SAMPLE: Guid = Guid { d1: 0xD9BF8D6Au32, d2: 0x9530u16, d3: 0x4B7Cu16, d4: [0x9Du8, 0xDFu8, 0xFFu8, 0x6Fu8, 0xD5u8, 0x8Bu8, 0xBDu8, 0x06u8] }
+pub const MF_MT_AUDIO_SAMPLES_PER_BLOCK: Guid = Guid { d1: 0xAAB15AACu32, d2: 0xE13Au16, d3: 0x4995u16, d4: [0x92u8, 0x22u8, 0x50u8, 0x1Eu8, 0xA1u8, 0x5Cu8, 0x68u8, 0x77u8] }
+pub const MF_MT_AUDIO_CHANNEL_MASK: Guid = Guid { d1: 0x55FB5765u32, d2: 0x644Au16, d3: 0x4CAFu16, d4: [0x84u8, 0x79u8, 0x93u8, 0x89u8, 0x83u8, 0xBBu8, 0x15u8, 0x88u8] }
+pub const MF_MT_AUDIO_PREFER_WAVEFORMATEX: Guid = Guid { d1: 0xA901AABAu32, d2: 0xE037u16, d3: 0x458Au16, d4: [0xBDu8, 0xF6u8, 0x54u8, 0x5Bu8, 0xE2u8, 0x07u8, 0x40u8, 0x42u8] }
+pub const MF_MT_AAC_PAYLOAD_TYPE: Guid = Guid { d1: 0xBFBABE79u32, d2: 0x7434u16, d3: 0x4D1Cu16, d4: [0x94u8, 0xF0u8, 0x72u8, 0xA3u8, 0xB9u8, 0xE1u8, 0x71u8, 0x88u8] }
+pub const MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION: Guid = Guid { d1: 0x7632F0E6u32, d2: 0x9538u16, d3: 0x4D61u16, d4: [0xACu8, 0xDAu8, 0xEAu8, 0x29u8, 0xC8u8, 0xC1u8, 0x44u8, 0x56u8] }
+pub const AM_MEDIA_TYPE_REPRESENTATION: Guid = Guid { d1: 0xE2E42AD2u32, d2: 0x132Cu16, d3: 0x491Eu16, d4: [0xA2u8, 0x68u8, 0x3Cu8, 0x7Cu8, 0x2Du8, 0xCAu8, 0x18u8, 0x1Fu8] }
+pub const FORMAT_MF_VIDEO: Guid = Guid { d1: 0xAED4AB2Du32, d2: 0x7326u16, d3: 0x43CBu16, d4: [0x94u8, 0x64u8, 0xC8u8, 0x79u8, 0xCAu8, 0xB9u8, 0xC4u8, 0x3Du8] }
+pub const FORMAT_VIDEO: Guid = Guid { d1: 0x05589F80u32, d2: 0xC356u16, d3: 0x11CEu16, d4: [0xBFu8, 0x01u8, 0x00u8, 0xAAu8, 0x00u8, 0x55u8, 0x59u8, 0x5Au8] }
+pub const FORMAT_VIDEO2: Guid = Guid { d1: 0xF72A76A0u32, d2: 0xEB0Au16, d3: 0x11D0u16, d4: [0xACu8, 0x4Eu8, 0x00u8, 0x00u8, 0xC0u8, 0xCCu8, 0x16u8, 0xBAu8] }
+pub const FORMAT_WAVE: Guid = Guid { d1: 0x05589F81u32, d2: 0xC356u16, d3: 0x11CEu16, d4: [0xBFu8, 0x01u8, 0x00u8, 0xAAu8, 0x00u8, 0x55u8, 0x59u8, 0x5Au8] }
+pub const FORMAT_MPEG1: Guid = Guid { d1: 0x05589F82u32, d2: 0xC356u16, d3: 0x11CEu16, d4: [0xBFu8, 0x01u8, 0x00u8, 0xAAu8, 0x00u8, 0x55u8, 0x59u8, 0x5Au8] }
+pub const FORMAT_MPEG2: Guid = Guid { d1: 0xE06D80E3u32, d2: 0xDB46u16, d3: 0x11CFu16, d4: [0xB4u8, 0xD1u8, 0x00u8, 0x80u8, 0x5Fu8, 0x6Cu8, 0xBBu8, 0xEAu8] }
+pub const MPEG1_PACKET: Guid = Guid { d1: 0xE436EB80u32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MPEG1_PAYLOAD: Guid = Guid { d1: 0xE436EB81u32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MPEG2_VIDEO: Guid = Guid { d1: 0xE06D8026u32, d2: 0xDB46u16, d3: 0x11CFu16, d4: [0xB4u8, 0xD1u8, 0x00u8, 0x80u8, 0x5Fu8, 0x6Cu8, 0xBBu8, 0xEAu8] }
+pub const MEDIASUBTYPE_RGB1: Guid = Guid { d1: 0xE436EB78u32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_RGB4: Guid = Guid { d1: 0xE436EB79u32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_RGB8: Guid = Guid { d1: 0xE436EB7Au32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_RGB565: Guid = Guid { d1: 0xE436EB7Bu32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_RGB555: Guid = Guid { d1: 0xE436EB7Cu32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_RGB24: Guid = Guid { d1: 0xE436EB7Du32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_RGB32: Guid = Guid { d1: 0xE436EB7Eu32, d2: 0x524Fu16, d3: 0x11CEu16, d4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+pub const MEDIASUBTYPE_ARGB32: Guid = Guid { d1: 0x773C9AC0u32, d2: 0x3274u16, d3: 0x11D0u16, d4: [0xB7u8, 0x24u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Cu8, 0x1Au8, 0x01u8] }
+pub const MEDIASUBTYPE_ARGB1555: Guid = Guid { d1: 0x297C55AFu32, d2: 0xE209u16, d3: 0x4CB3u16, d4: [0xB7u8, 0x57u8, 0xC7u8, 0x6Du8, 0x6Bu8, 0x9Cu8, 0x88u8, 0xA8u8] }
+pub const MEDIASUBTYPE_ARGB4444: Guid = Guid { d1: 0x6E6415E6u32, d2: 0x5C24u16, d3: 0x425Fu16, d4: [0x93u8, 0xCDu8, 0x80u8, 0x10u8, 0x2Bu8, 0x3Du8, 0x1Cu8, 0xCAu8] }
+pub const MEDIASUBTYPE_A2B10G10R10: Guid = Guid { d1: 0x2F8BB76Du32, d2: 0xB644u16, d3: 0x4550u16, d4: [0xACu8, 0xF3u8, 0xD3u8, 0x0Cu8, 0xAAu8, 0x65u8, 0xD5u8, 0xC5u8] }
+pub const MEDIASUBTYPE_A2R10G10B10: Guid = Guid { d1: 0x576F7893u32, d2: 0xBDF6u16, d3: 0x48C4u16, d4: [0x87u8, 0x5Fu8, 0xAEu8, 0x7Bu8, 0x81u8, 0x83u8, 0x45u8, 0x67u8] }
+
+pub const MF_BASE_D4: [u8; 8] = [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+
+/// Construct a standard Media Foundation base GUID (`xxxxxxxx-0000-0010-8000-00aa00389b71`).
+pub fn mediatype_guid(fmt: u32) -> Guid {
+    Guid { d1: fmt, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+}
+
+/// Return `true` iff `g` carries the standard Media Foundation base GUID suffix.
+pub fn is_mediatype_base_guid(g: Guid) -> bool {
+    g.d2 == 0x0000u16 && g.d3 == 0x0010u16 && g.d4 == MF_BASE_D4
+}
+
+pub const D3DFMT_R8G8B8: u32 = 20u32
+pub const D3DFMT_A8R8G8B8: u32 = 21u32
+pub const D3DFMT_X8R8G8B8: u32 = 22u32
+pub const D3DFMT_R5G6B5: u32 = 23u32
+pub const D3DFMT_X1R5G5B5: u32 = 24u32
+pub const D3DFMT_A2B10G10R10: u32 = 31u32
+pub const D3DFMT_A8B8G8R8: u32 = 32u32
+pub const D3DFMT_A2R10G10B10: u32 = 35u32
+pub const D3DFMT_P8: u32 = 41u32
+pub const D3DFMT_L8: u32 = 50u32
+pub const D3DFMT_D16: u32 = 80u32
+pub const D3DFMT_L16: u32 = 81u32
+pub const D3DFMT_A16B16G16R16F: u32 = 113u32
+pub const D3DFMT_A1: u32 = 118u32
+pub const FCC_4PXX: u32 = 0x78785034u32
+pub const FCC_AYUV: u32 = 0x56555941u32
+pub const FCC_I420: u32 = 0x30323449u32
+pub const FCC_IMC1: u32 = 0x31434D49u32
+pub const FCC_IMC2: u32 = 0x32434D49u32
+pub const FCC_IMC3: u32 = 0x33434D49u32
+pub const FCC_IMC4: u32 = 0x34434D49u32
+pub const FCC_IYUV: u32 = 0x56555949u32
+pub const FCC_NV11: u32 = 0x3131564Eu32
+pub const FCC_NV12: u32 = 0x3231564Eu32
+pub const FCC_P010: u32 = 0x30313050u32
+pub const FCC_UYVY: u32 = 0x59565955u32
+pub const FCC_YUY2: u32 = 0x32595559u32
+pub const FCC_YV12: u32 = 0x32315659u32
+pub const FCC_YVYU: u32 = 0x55595659u32
+pub const FCC_AI44: u32 = 0x34344941u32
+pub const FCC_NV21: u32 = 0x3132564Eu32
+pub const FCC_Y41P: u32 = 0x50313459u32
+pub const FCC_Y41T: u32 = 0x54313459u32
+pub const FCC_Y42T: u32 = 0x54323459u32
+pub const FCC_YVU9: u32 = 0x39555659u32
+pub const FCC_I422: u32 = 0x32323449u32
+pub const FCC_I444: u32 = 0x34343449u32
+pub const FCC_P016: u32 = 0x36313050u32
+pub const FCC_P210: u32 = 0x30313250u32
+pub const FCC_P216: u32 = 0x36313250u32
+pub const FCC_Y210: u32 = 0x30313259u32
+pub const FCC_Y216: u32 = 0x36313259u32
+pub const FCC_V216: u32 = 0x36313276u32
+pub const FCC_Y410: u32 = 0x30313459u32
+pub const FCC_V410: u32 = 0x30313476u32
+pub const FCC_Y416: u32 = 0x36313459u32
+pub const FCC_V210: u32 = 0x30313276u32
+
+pub const MF_AUDIO_FORMAT_PCM: Guid = Guid { d1: 0x0001u32, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_AUDIO_FORMAT_FLOAT: Guid = Guid { d1: 0x0003u32, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_AUDIO_FORMAT_AAC: Guid = Guid { d1: 0x1610u32, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB1: Guid = Guid { d1: D3DFMT_A1, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB4: Guid = Guid { d1: FCC_4PXX, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB8: Guid = Guid { d1: D3DFMT_P8, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB555: Guid = Guid { d1: D3DFMT_X1R5G5B5, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB565: Guid = Guid { d1: D3DFMT_R5G6B5, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB24: Guid = Guid { d1: D3DFMT_R8G8B8, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_RGB32: Guid = Guid { d1: D3DFMT_X8R8G8B8, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_ARGB32: Guid = Guid { d1: D3DFMT_A8R8G8B8, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_ABGR32: Guid = Guid { d1: D3DFMT_A8B8G8R8, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_A2R10G10B10: Guid = Guid { d1: D3DFMT_A2B10G10R10, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_A2B10G10R10: Guid = Guid { d1: D3DFMT_A2R10G10B10, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_A16B16G16R16F: Guid = Guid { d1: D3DFMT_A16B16G16R16F, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_L8: Guid = Guid { d1: D3DFMT_L8, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_L16: Guid = Guid { d1: D3DFMT_L16, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_D16: Guid = Guid { d1: D3DFMT_D16, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_ARGB1555: Guid = Guid { d1: 25u32, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_ARGB4444: Guid = Guid { d1: 26u32, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_AYUV: Guid = Guid { d1: FCC_AYUV, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_I420: Guid = Guid { d1: FCC_I420, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_IMC1: Guid = Guid { d1: FCC_IMC1, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_IMC2: Guid = Guid { d1: FCC_IMC2, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_IMC3: Guid = Guid { d1: FCC_IMC3, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_IMC4: Guid = Guid { d1: FCC_IMC4, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_IYUV: Guid = Guid { d1: FCC_IYUV, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_NV11: Guid = Guid { d1: FCC_NV11, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_NV12: Guid = Guid { d1: FCC_NV12, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_P010: Guid = Guid { d1: FCC_P010, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_UYVY: Guid = Guid { d1: FCC_UYVY, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_YUY2: Guid = Guid { d1: FCC_YUY2, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_YV12: Guid = Guid { d1: FCC_YV12, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }
+pub const MF_VIDEO_FORMAT_YVYU: Guid = Guid { d1: FCC_YVYU, d2: 0x0000u16, d3: 0x0010u16, d4: MF_BASE_D4 }

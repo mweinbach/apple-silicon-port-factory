@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/async_work.rs,
+// crates/win32-rt/src/misc/rtworkq.rs, and crates/win32-rt/src/misc/avrt.rs
+// (Wine 11.23 / 12.0-rc2 dlls/rtworkq/queue.c, dlls/mfplat/queue.c).
+// Copyright 2019-2020 Nikolay Sivov for CodeWeavers, and the Wine project authors.
+
+/// Async work-queue dispatch, timer scheduling/periodicity, queue-thread
+/// inspection/blocking, MMCSS work-queue/platform registration, shared work
+/// queues, and I/O completion joining (21 `mfplat.dll` exports).
+namespace win32_mfplat_core
+
+priv fn is_known_standard_queue(qid: u32) -> bool {
+    qid == MFASYNC_CALLBACK_QUEUE_STANDARD
+        || qid == MFASYNC_CALLBACK_QUEUE_RT
+        || qid == MFASYNC_CALLBACK_QUEUE_IO
+        || qid == MFASYNC_CALLBACK_QUEUE_TIMER
+        || qid == MFASYNC_CALLBACK_QUEUE_MULTITHREADED
+        || qid == MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION
+}
+
+priv fn normalize_queue_id(qid: u32) -> u32 {
+    if (qid & MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK) != 0u32 { return qid }
+    if is_known_standard_queue(qid) { qid } else { MFASYNC_CALLBACK_QUEUE_STANDARD }
+}
+
+priv fn queue_exists_local(state: MfplatCoreState, qid: u32) -> bool needs { MfplatCoreHost } {
+    if MfplatCoreHost.work_queue_exists(qid) is .Some(ok) { return ok }
+    if (qid & MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 { return true }
+    state.queue_meta.contains(qid)
+}
+
+priv fn lock_queue_local(qid: u32) -> i32 needs { MfplatCoreHost } {
+    match MfplatCoreHost.lock_work_queue(qid) {
+        .Handled(hr) => hr
+        .Unavailable => S_OK
+    }
+}
+
+priv fn unlock_queue_local(qid: u32) needs { MfplatCoreHost } {
+    let _ = MfplatCoreHost.unlock_work_queue(qid)
+}
+
+priv fn mmcss_base_priority(class_name: str) -> Option<i32> {
+    let low = to_ascii_lower(class_name.trim())
+    if low == "audio" || low == "pro audio" { return .Some(2i32) }
+    if low == "capture" || low == "distribution" || low == "games" || low == "playback" { return .Some(2i32) }
+    if low == "window manager" { return .Some(1i32) }
+    .None
+}
+
+priv fn alloc_mmcss_task_id(mut state: MfplatCoreState, requested: u32) -> u32 {
+    if requested != 0u32 { return requested }
+    let tid = state.next_mmcss_task_id
+    if tid == 0u32 { tid = 1u32 }
+    state.next_mmcss_task_id = if tid == std.u32.MAX { 1u32 } else { tid + 1u32 }
+    tid
+}
+
+priv fn build_mmcss_settings(
+    mut state: MfplatCoreState, class_name: str, requested_tid: u32, priority: i32
+) -> Result<MmcssSettings, i32> {
+    let .Some(base) = mmcss_base_priority(class_name) else {
+        return .Err(hresult_from_win32(ERROR_INVALID_TASK_NAME))
+    }
+    let tid = alloc_mmcss_task_id(mut state, requested_tid)
+    let sum64 = base.to_i64() + priority.to_i64()
+    let clamped = if sum64 < -15i64 { -15i32 } else if sum64 > 15i64 { 15i32 } else { sum64.to_i32() }
+    .Ok(MmcssSettings { class_name: class_name.clone(), task_id: tid, priority, worker_priority: clamped })
+}
+
+priv fn clone_mmcss(s: MmcssSettings) -> MmcssSettings {
+    MmcssSettings {
+        class_name: s.class_name.clone(), task_id: s.task_id,
+        priority: s.priority, worker_priority: s.worker_priority
+    }
+}
+
+priv fn lookup_queue_mmcss(state: MfplatCoreState, qid: u32) -> Option<MmcssSettings> {
+    let norm = normalize_queue_id(qid)
+    if state.queue_meta.get_view(norm) is .Some(meta) {
+        if meta.mmcss is .Some(m) { return .Some(clone_mmcss(m)) }
+    }
+    if (norm & MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 {
+        if state.platform_mmcss is .Some(pm) { return .Some(clone_mmcss(pm)) }
+    }
+    .None
+}
+
+priv fn shared_queue_key(class_name: str, base_priority: i32) -> str {
+    let k = to_ascii_lower(class_name)
+    k.push("|")
+    std.text.push_i64(mut k, base_priority.to_i64())
+    move k
+}
+
+priv fn get_async_result_callback(state: MfplatCoreState, result_va: u64) -> u64 {
+    if lookup_face(state, result_va) is .Some(fe) {
+        if fe.face_kind == FACE_ASYNC_RES {
+            let bidx = state.objects[fe.obj_id.to_u64()].body_idx.to_u64()
+            return state.async_results[bidx].callback_va
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Async work-queue & timer exports
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFInvokeCallback(pAsyncResult)`.
+pub fn mf_invoke_callback(
+    mut state: MfplatCoreState, result_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if result_va == 0u64 { return E_POINTER }
+    if MfplatCoreHost.invoke_callback(result_va) is .Handled(hr) { return hr }
+    let cb_va = get_async_result_callback(state, result_va)
+    if cb_va == 0u64 { return S_OK }
+    let qid = MFASYNC_CALLBACK_QUEUE_STANDARD
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc != 0u64 {
+        let hr_p = call_com2(mut state, cb_va, 3u64, sc, sc + 4u64)
+        if hr_p >= 0i32 {
+            qid = normalize_queue_id(guest_rd_u32(sc + 4u64) ?? MFASYNC_CALLBACK_QUEUE_STANDARD)
+        }
+        free_scratch(mut state, sc)
+    }
+    com_add_ref(mut state, result_va)
+    state.pending_work_items.push(QueuedWorkItem {
+        queue_id: qid, priority: 0i32, callback_va: cb_va, result_va
+    })
+    S_OK
+}
+
+/// `mfplat.dll!MFPutWorkItemEx` (priority 0) and `MFPutWorkItemEx2`.
+pub fn mf_put_work_item_ex2(
+    mut state: MfplatCoreState, queue_id: u32, priority: i32, result_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if result_va == 0u64 { return E_POINTER }
+    if MfplatCoreHost.put_work_item_ex2(queue_id, priority, result_va) is .Handled(hr) { return hr }
+    let norm = normalize_queue_id(queue_id)
+    if !queue_exists_local(state, norm) { return MF_E_INVALID_WORKQUEUE }
+    let cb_va = get_async_result_callback(state, result_va)
+    com_add_ref(mut state, result_va)
+    state.pending_work_items.push(QueuedWorkItem {
+        queue_id: norm, priority, callback_va: cb_va, result_va
+    })
+    S_OK
+}
+
+/// `mfplat.dll!MFScheduleWorkItemEx(pResult, Timeout, pKey)`.
+pub fn mf_schedule_work_item_ex(
+    mut state: MfplatCoreState, result_va: u64, timeout_ms: i64, p_key_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if result_va == 0u64 { return E_INVALIDARG }
+    if p_key_va != 0u64 && !can_write(state, p_key_va, 8u64) { return E_POINTER }
+    if MfplatCoreHost.schedule_work_item_ex(result_va, timeout_ms) is .Handled { hr, ptr } {
+        if hr >= 0i32 && p_key_va != 0u64 { let _ = guest_wr_u64(p_key_va, ptr) }
+        return hr
+    }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    let delay_ms: u64 = if timeout_ms <= 0i64 {
+        if timeout_ms == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (0i64 - timeout_ms).cast_unsigned() }
+    } else {
+        let now_ft = MfplatCoreHost.now_filetime_100ns() ?? 0u64
+        let now_ms = now_ft / 10_000u64
+        let target_ms = timeout_ms.cast_unsigned()
+        sat_sub64(target_ms, now_ms)
+    }
+    let key = state.next_sched_key
+    if key == 0u64 { key = 1u64 }
+    state.next_sched_key = if key == std.u64.MAX { 1u64 } else { key + 1u64 }
+    com_add_ref(mut state, result_va)
+    state.scheduled_work_items.push(ScheduledWorkItem { key, delay_ms, result_va })
+    if p_key_va != 0u64 { let _ = guest_wr_u64(p_key_va, key) }
+    S_OK
+}
+
+/// `mfplat.dll!MFGetTimerPeriodicity(Periodicity)`.
+pub fn mf_get_timer_periodicity(
+    state: MfplatCoreState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if out_va == 0u64 || !can_write(state, out_va, 4u64) { return E_POINTER }
+    let _ = guest_wr_u32(out_va, 10u32)
+    S_OK
+}
+
+/// `mfplat.dll!MFIsQueueThread(dwWorkQueue)`.
+pub fn mf_is_queue_thread(queue_id: u32) -> i32 needs { MfplatCoreHost } {
+    match MfplatCoreHost.is_queue_thread(queue_id) {
+        .Some(true) => 1i32
+        _ => 0i32
+    }
+}
+
+/// `mfplat.dll!MFBlockThread()`.
+pub fn mf_block_thread() -> i32 needs { MfplatCoreHost } {
+    match MfplatCoreHost.block_queue_thread() {
+        .Handled(hr) => hr
+        .Unavailable => S_OK
+    }
+}
+
+/// `mfplat.dll!MFUnblockThread()`.
+pub fn mf_unblock_thread() -> i32 needs { MfplatCoreHost } {
+    match MfplatCoreHost.unblock_queue_thread() {
+        .Handled(hr) => hr
+        .Unavailable => S_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MMCSS work-queue & platform registration
+// ---------------------------------------------------------------------------
+
+priv fn begin_mmcss_inner(
+    mut state: MfplatCoreState, qid: u32, move settings: Option<MmcssSettings>,
+    cb_va: u64, st_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if cb_va == 0u64 { return E_POINTER }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    let norm = normalize_queue_id(qid)
+    if !queue_exists_local(state, norm) { return MF_E_INVALID_WORKQUEUE }
+    let hr_lock = lock_queue_local(norm)
+    if hr_lock < 0i32 { return hr_lock }
+    let .Some((ar_oid, ar_va)) = create_async_result_local(mut state, 0u64, cb_va, st_va) else {
+        unlock_queue_local(norm)
+        return E_OUTOFMEMORY
+    }
+    let ar_bidx = state.objects[ar_oid.to_u64()].body_idx.to_u64()
+    let registering = settings.is_some()
+    let op_idx = state.mmcss_ops.len().to_u32()
+    state.mmcss_ops.push(MmcssOp {
+        alive: true, queue_id: norm, registering, settings: move settings,
+        ended: false, applied: false, result_va: ar_va
+    })
+    state.async_results[ar_bidx].ext_kind = 2u32
+    state.async_results[ar_bidx].ext_idx = op_idx
+    state.pending_ops.push((2u32, op_idx))
+    S_OK
+}
+
+priv fn mmcss_op_run(
+    mut state: MfplatCoreState, op_idx: u32
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let i = op_idx.to_u64()
+    if i >= state.mmcss_ops.len() || !state.mmcss_ops[i].alive { return }
+    let qid = state.mmcss_ops[i].queue_id
+    let res_va = state.mmcss_ops[i].result_va
+    let status: i32 = if !MfplatCoreHost.is_platform_active() {
+        MF_E_SHUTDOWN
+    } else if !queue_exists_local(state, qid) {
+        MF_E_INVALID_WORKQUEUE
+    } else {
+        let new_settings: Option<MmcssSettings> = match state.mmcss_ops[i].settings {
+            .Some(m) => .Some(clone_mmcss(m))
+            .None => .None
+        }
+        let existing = state.queue_meta.remove(qid)
+        let meta = match existing {
+            .Some(em) => QueueMmcssMeta {
+                refs: em.refs, is_shared: em.is_shared, shared_key: em.shared_key, mmcss: move new_settings
+            }
+            .None => QueueMmcssMeta {
+                refs: 0u32, is_shared: false, shared_key: "", mmcss: move new_settings
+            }
+        }
+        state.queue_meta.insert(qid, move meta)
+        S_OK
+    }
+    state.mmcss_ops[i].applied = true
+    if lookup_face(state, res_va) is .Some(fe) {
+        let ar_bidx = state.objects[fe.obj_id.to_u64()].body_idx.to_u64()
+        state.async_results[ar_bidx].status = status
+    }
+    unlock_queue_local(qid)
+    let _ = mf_invoke_callback(mut state, res_va)
+    com_release(mut state, res_va)
+}
+
+priv fn end_mmcss_inner(
+    mut state: MfplatCoreState, result_va: u64, registering: bool, out_tid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if result_va == 0u64 { return E_POINTER }
+    let .Some(fe) = lookup_face(state, result_va) else { return E_INVALIDARG }
+    if fe.face_kind != FACE_ASYNC_RES { return E_INVALIDARG }
+    let ar_bidx = state.objects[fe.obj_id.to_u64()].body_idx.to_u64()
+    if state.async_results[ar_bidx].ext_kind != 2u32 { return E_INVALIDARG }
+    let oi = state.async_results[ar_bidx].ext_idx.to_u64()
+    if oi >= state.mmcss_ops.len() || !state.mmcss_ops[oi].alive { return E_INVALIDARG }
+    if state.mmcss_ops[oi].registering != registering { return E_INVALIDARG }
+    if state.mmcss_ops[oi].ended { return MF_E_INVALIDREQUEST }
+    state.mmcss_ops[oi].ended = true
+    let hr = state.async_results[ar_bidx].status
+    if hr >= 0i32 && out_tid_va != 0u64 && can_write(state, out_tid_va, 4u64) {
+        if state.mmcss_ops[oi].settings is .Some(m) {
+            let _ = guest_wr_u32(out_tid_va, m.task_id)
+        }
+    }
+    hr
+}
+
+/// `mfplat.dll!MFBeginRegisterWorkQueueWithMMCSS`.
+pub fn mf_begin_register_wq_mmcss(
+    mut state: MfplatCoreState, qid: u32, class_va: u64, task_id: u32, cb_va: u64, st_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    mf_begin_register_wq_mmcss_ex(mut state, qid, class_va, task_id, 0i32, cb_va, st_va)
+}
+
+/// `mfplat.dll!MFBeginRegisterWorkQueueWithMMCSSEx`.
+pub fn mf_begin_register_wq_mmcss_ex(
+    mut state: MfplatCoreState, qid: u32, class_va: u64, task_id: u32,
+    priority: i32, cb_va: u64, st_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if class_va == 0u64 || cb_va == 0u64 { return E_POINTER }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    let .Ok(cls) = read_wstr_lossy(state, class_va, 1024u64) else { return E_POINTER }
+    let settings = match build_mmcss_settings(mut state, cls, task_id, priority) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    begin_mmcss_inner(mut state, qid, .Some(move settings), cb_va, st_va)
+}
+
+/// `mfplat.dll!MFEndRegisterWorkQueueWithMMCSS`.
+pub fn mf_end_register_wq_mmcss(
+    mut state: MfplatCoreState, result_va: u64, out_tid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    end_mmcss_inner(mut state, result_va, true, out_tid_va)
+}
+
+/// `mfplat.dll!MFBeginUnregisterWorkQueueWithMMCSS`.
+pub fn mf_begin_unregister_wq_mmcss(
+    mut state: MfplatCoreState, qid: u32, cb_va: u64, st_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    begin_mmcss_inner(mut state, qid, .None, cb_va, st_va)
+}
+
+/// `mfplat.dll!MFEndUnregisterWorkQueueWithMMCSS`.
+pub fn mf_end_unregister_wq_mmcss(
+    mut state: MfplatCoreState, result_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    end_mmcss_inner(mut state, result_va, false, 0u64)
+}
+
+/// `mfplat.dll!MFGetWorkQueueMMCSSClass`.
+pub fn mf_get_wq_mmcss_class(
+    state: MfplatCoreState, qid: u32, out_buf_va: u64, pcch_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if pcch_va == 0u64 || !can_write(state, pcch_va, 4u64) { return E_POINTER }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    if !queue_exists_local(state, qid) { return MF_E_INVALID_WORKQUEUE }
+    let units: Vec<u16> = match lookup_queue_mmcss(state, qid) {
+        .Some(m) => utf8_to_utf16(m.class_name)
+        .None => Vec.new()
+    }
+    let required = (units.len() + 1u64).to_u32()
+    let cap = if out_buf_va == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(pcch_va) }
+    let _ = guest_wr_u32(pcch_va, required)
+    if cap < required { return MF_E_BUFFERTOOSMALL }
+    if !can_write(state, out_buf_va, required.to_u64() * 2u64) { return E_POINTER }
+    if write_wstr_z(out_buf_va, units.view_of()) { S_OK } else { E_POINTER }
+}
+
+/// `mfplat.dll!MFGetWorkQueueMMCSSTaskId`.
+pub fn mf_get_wq_mmcss_task_id(
+    state: MfplatCoreState, qid: u32, out_tid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if out_tid_va == 0u64 || !can_write(state, out_tid_va, 4u64) { return E_POINTER }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    if !queue_exists_local(state, qid) { return MF_E_INVALID_WORKQUEUE }
+    let tid = match lookup_queue_mmcss(state, qid) {
+        .Some(m) => m.task_id
+        .None => 0u32
+    }
+    let _ = guest_wr_u32(out_tid_va, tid)
+    S_OK
+}
+
+/// `mfplat.dll!MFGetWorkQueueMMCSSPriority`.
+pub fn mf_get_wq_mmcss_priority(
+    state: MfplatCoreState, qid: u32, out_prio_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if out_prio_va == 0u64 || !can_write(state, out_prio_va, 4u64) { return E_POINTER }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    if !queue_exists_local(state, qid) { return MF_E_INVALID_WORKQUEUE }
+    let prio = match lookup_queue_mmcss(state, qid) {
+        .Some(m) => m.priority
+        .None => 0i32
+    }
+    let _ = guest_wr_u32(out_prio_va, prio.cast_unsigned())
+    S_OK
+}
+
+/// `mfplat.dll!MFRegisterPlatformWithMMCSS`.
+pub fn mf_register_platform_mmcss(
+    mut state: MfplatCoreState, class_va: u64, ptid_va: u64, priority: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if class_va == 0u64 || ptid_va == 0u64 || !can_write(state, ptid_va, 4u64) { return E_POINTER }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    let .Ok(cls) = read_wstr_lossy(state, class_va, 1024u64) else { return E_POINTER }
+    let req_tid = port_guest_mem.GuestMemSys.rd_u32(ptid_va)
+    let settings = match build_mmcss_settings(mut state, cls, req_tid, priority) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let tid = settings.task_id
+    state.platform_mmcss = .Some(move settings)
+    let _ = guest_wr_u32(ptid_va, tid)
+    S_OK
+}
+
+/// `mfplat.dll!MFUnregisterPlatformFromMMCSS`.
+pub fn mf_unregister_platform_mmcss(
+    mut state: MfplatCoreState
+) -> i32 needs { MfplatCoreHost } {
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    state.platform_mmcss = .None
+    S_OK
+}
+
+/// `mfplat.dll!MFLockSharedWorkQueue`.
+pub fn mf_lock_shared_work_queue(
+    mut state: MfplatCoreState, class_va: u64, base_prio: i32, ptid_va: u64, pqid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if class_va == 0u64 || pqid_va == 0u64 || !can_write(state, pqid_va, 4u64) { return E_POINTER }
+    if ptid_va != 0u64 && !can_write(state, ptid_va, 4u64) { return E_POINTER }
+    let _ = guest_wr_u32(pqid_va, MFASYNC_CALLBACK_QUEUE_UNDEFINED)
+    let .Ok(cls) = read_wstr_lossy(state, class_va, 1024u64) else { return E_POINTER }
+    if cls.is_empty() && (ptid_va != 0u64 || base_prio != 0i32) { return E_INVALIDARG }
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    let req_tid = if ptid_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(ptid_va) } else { 0u32 }
+    let skey = shared_queue_key(cls, base_prio)
+    if state.shared_queues.lookup(skey) is .Some(eqid) {
+        if state.queue_meta.contains(eqid) && lock_queue_local(eqid) >= 0i32 {
+            let em = state.queue_meta.remove(eqid)
+            if em is .Some(m) {
+                let tid = match m.mmcss {
+                    .Some(ms) => ms.task_id
+                    .None => 0u32
+                }
+                let next_refs = if m.refs == std.u32.MAX { std.u32.MAX } else { m.refs + 1u32 }
+                state.queue_meta.insert(eqid, QueueMmcssMeta {
+                    refs: next_refs, is_shared: true, shared_key: m.shared_key, mmcss: m.mmcss
+                })
+                if ptid_va != 0u64 { let _ = guest_wr_u32(ptid_va, tid) }
+                let _ = guest_wr_u32(pqid_va, eqid)
+                return S_OK
+            }
+        }
+        let _ = state.shared_queues.remove(skey)
+    }
+    let mmcss: Option<MmcssSettings> = if cls.is_empty() {
+        .None
+    } else {
+        match build_mmcss_settings(mut state, cls, req_tid, base_prio) {
+            .Ok(s) => .Some(move s)
+            .Err(hr) => return hr
+        }
+    }
+    let new_qid: u32 = match MfplatCoreHost.alloc_work_queue(MF_MULTITHREADED_WORKQUEUE) {
+        .Handled { hr, val } => {
+            if hr < 0i32 { return hr }
+            val
+        }
+        .Unavailable => {
+            let seq = state.next_local_queue_seq
+            if seq == 0u32 || seq > 0xFFFFu32 { seq = 1u32 }
+            state.next_local_queue_seq = if seq >= 0xFFFFu32 { 1u32 } else { seq + 1u32 }
+            (seq << 16u32) | MFASYNC_CALLBACK_QUEUE_MULTITHREADED
+        }
+    }
+    let assigned_tid = match mmcss {
+        .Some(ms) => ms.task_id
+        .None => 0u32
+    }
+    state.shared_queues.insert(skey.clone(), new_qid)
+    state.queue_meta.insert(new_qid, QueueMmcssMeta {
+        refs: 1u32, is_shared: true, shared_key: move skey, mmcss: move mmcss
+    })
+    if ptid_va != 0u64 { let _ = guest_wr_u32(ptid_va, assigned_tid) }
+    let _ = guest_wr_u32(pqid_va, new_qid)
+    S_OK
+}
+
+/// `mfplat.dll!MFJoinWorkQueue(dwWorkQueue, hFile, pCookie)`.
+pub fn mf_join_work_queue(
+    mut state: MfplatCoreState, qid: u32, hfile: u64, pcookie_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if pcookie_va == 0u64 || !can_write(state, pcookie_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pcookie_va, 0u64)
+    if !MfplatCoreHost.is_platform_active() { return MF_E_SHUTDOWN }
+    let norm = normalize_queue_id(qid)
+    let hr_lock = lock_queue_local(norm)
+    if hr_lock < 0i32 { return hr_lock }
+    let tap_id = match MfplatCoreHost.bind_completion_tap(hfile, norm) {
+        .Ok(id) => id
+        .Err(err_code) => {
+            unlock_queue_local(norm)
+            return hresult_from_win32(err_code)
+        }
+    }
+    let cookie = state.next_join_cookie
+    if cookie == 0u64 { cookie = 4u64 }
+    while state.io_joins.contains(cookie) || cookie == 0u64 {
+        cookie = if cookie >= 0x00FF_FFFF_FFFF_FFF0u64 { 4u64 } else { cookie + 4u64 }
+    }
+    state.next_join_cookie = if cookie >= 0x00FF_FFFF_FFFF_FFF0u64 { 4u64 } else { cookie + 4u64 }
+    state.io_joins.insert(cookie, IoJoinEntry { queue_id: norm, tap_id })
+    let _ = guest_wr_u64(pcookie_va, cookie)
+    S_OK
+}
+
+/// `mfplat.dll!MFUnjoinWorkQueue(dwWorkQueue, cookie)`.
+pub fn mf_unjoin_work_queue(
+    mut state: MfplatCoreState, qid: u32, cookie: u64
+) -> i32 needs { MfplatCoreHost } {
+    if cookie == 0u64 { return E_INVALIDARG }
+    let norm = normalize_queue_id(qid)
+    let .Some(entry) = state.io_joins.lookup(cookie) else { return MF_E_NOT_FOUND }
+    if entry.queue_id != norm { return MF_E_NOT_FOUND }
+    let _ = state.io_joins.remove(cookie)
+    MfplatCoreHost.unbind_completion_tap(entry.tap_id)
+    unlock_queue_local(norm)
+    S_OK
+}

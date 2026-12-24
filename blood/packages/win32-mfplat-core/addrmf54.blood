@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/addrmf54.rs.
+// Copyright 2014 Austin English and the Wine project authors.
+
+/// Guest-local `SOCKADDR` and adapter address helpers for `mfplat.dll`:
+/// `MFCompareSockaddrAddresses`, `MFSetSockaddrAny`,
+/// `MFGetSockaddrFromNumericName`, `MFGetNumericNameFromSockaddr`,
+/// `MFGetAdaptersAddresses`, and `MFFreeAdaptersAddresses`.
+/// Strictly local: zero DNS queries, zero sockets, zero outbound network I/O.
+namespace win32_mfplat_core
+
+priv const AF_UNSPEC: u32 = 0u32
+priv const AF_INET: u16 = 2u16
+priv const AF_ATM: u16 = 0x16u16
+priv const AF_INET6: u16 = 0x17u16
+
+priv const SOCKADDR_IN_ADDR_END: u64 = 8u64
+priv const SOCKADDR_IN_SIZE: u64 = 16u64
+priv const SOCKADDR_IN6_ADDR_END: u64 = 24u64
+priv const SOCKADDR_IN6_SIZE: u64 = 28u64
+
+priv const MIN_ADDRESS_CCH: u32 = 0x80u32
+priv const MIN_PORT_CCH: u32 = 0x14u32
+priv const MAX_NUMERIC_NAME_CHARS: u64 = 256u64
+priv const MF_GAA_FLAGS: u32 = 0x0000_000Eu32
+priv const MAX_ADAPTERS_RETRIES: u64 = 4u64
+priv const MAX_ADAPTERS_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn write_ascii_wide_z(dst_va: u64, s: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = guest_wr_u16(dst_va + i * 2u64, s.byte(i).to_u16())
+    }
+    let _ = guest_wr_u16(dst_va + s.len() * 2u64, 0u16)
+    (s.len() + 1u64).to_u32()
+}
+
+priv fn parse_dec_u8_strict(s: str) -> Option<u8> {
+    let n = s.len()
+    if n == 0u64 || n > 3u64 { return .None }
+    if n > 1u64 && s.byte(0u64) == 48u8 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    if acc > 255u32 { .None } else { .Some(acc.to_u8()) }
+}
+
+priv fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return .None }
+    let .Some(a) = parse_dec_u8_strict(parts[0u64]) else { return .None }
+    let .Some(b) = parse_dec_u8_strict(parts[1u64]) else { return .None }
+    let .Some(c) = parse_dec_u8_strict(parts[2u64]) else { return .None }
+    let .Some(d) = parse_dec_u8_strict(parts[3u64]) else { return .None }
+    .Some([a, b, c, d])
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    let n = s.len()
+    if n == 0u64 || n > 4u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+            else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn parse_ipv6_groups(s: str, allow_v4_tail: bool) -> Option<Vec<u16>> {
+    if s.is_empty() { return .Some(Vec.new()) }
+    let parts = s.split(":")
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if allow_v4_tail && i + 1u64 == parts.len() && p.contains(".") {
+            let .Some(v4) = parse_ipv4(p) else { return .None }
+            out.push((v4[0u64].to_u16() << 8u16) | v4[1u64].to_u16())
+            out.push((v4[2u64].to_u16() << 8u16) | v4[3u64].to_u16())
+        } else {
+            let .Some(g) = parse_hex_u16(p) else { return .None }
+            out.push(g)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn parse_ipv6(s: str) -> Option<[u8; 16]> {
+    let groups: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let dcolon = (try s.find("::")).ok()
+    match dcolon {
+        .Some(pos) => {
+            let left_s = s[0u64..pos]
+            let right_s = s[(pos + 2u64)..s.len()]
+            if right_s.contains("::") { return .None }
+            let .Some(left) = parse_ipv6_groups(left_s, false) else { return .None }
+            let .Some(right) = parse_ipv6_groups(right_s, true) else { return .None }
+            if left.len() + right.len() > 7u64 { return .None }
+            for i in 0u64..left.len() { groups[i] = left[i] }
+            let rstart = 8u64 - right.len()
+            for i in 0u64..right.len() { groups[rstart + i] = right[i] }
+        }
+        .None => {
+            let .Some(all) = parse_ipv6_groups(s, true) else { return .None }
+            if all.len() != 8u64 { return .None }
+            for i in 0u64..8u64 { groups[i] = all[i] }
+        }
+    }
+    let out: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..8u64 {
+        out[i * 2u64] = (groups[i] >> 8u16).to_u8()
+        out[i * 2u64 + 1u64] = (groups[i] & 0xFFu16).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_with_scope(s: str) -> Option<([u8; 16], u32)> {
+    match (try s.find("%")).ok() {
+        .Some(pos) => {
+            let ip_s = s[0u64..pos]
+            let sc_s = s[(pos + 1u64)..s.len()]
+            if sc_s.is_empty() || sc_s.len() > 10u64 { return .None }
+            let acc: u64 = 0u64
+            for i in 0u64..sc_s.len() {
+                let b = sc_s.byte(i)
+                if b < 48u8 || b > 57u8 { return .None }
+                acc = acc * 10u64 + (b - 48u8).to_u64()
+            }
+            if acc > std.u32.MAX.to_u64() { return .None }
+            let .Some(ip) = parse_ipv6(ip_s) else { return .None }
+            .Some((ip, acc.to_u32()))
+        }
+        .None => {
+            let .Some(ip) = parse_ipv6(s) else { return .None }
+            .Some((ip, 0u32))
+        }
+    }
+}
+
+priv fn format_ipv4(b: [u8; 4]) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64(b[0u64].to_u64())
+    buf.push_byte(46u8)
+    buf.push_u64(b[1u64].to_u64())
+    buf.push_byte(46u8)
+    buf.push_u64(b[2u64].to_u64())
+    buf.push_byte(46u8)
+    buf.push_u64(b[3u64].to_u64())
+    (try buf.to_str()).ok() ?? "0.0.0.0"
+}
+
+priv fn push_hex_u16_min(mut buf: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        buf.push_byte(48u8)
+        return
+    }
+    let started: bool = false
+    let sh: u16 = 16u16
+    while sh > 0u16 {
+        sh -= 4u16
+        let nib = ((v >> sh) & 0xFu16).to_u8()
+        if nib != 0u8 || started {
+            started = true
+            let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+            buf.push_byte(ch)
+        }
+    }
+}
+
+/// Format IPv6 address per RFC 5952 (matching Rust `Ipv6Addr::Display`).
+priv fn format_ipv6(b: [u8; 16]) -> str {
+    let g: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    for i in 0u64..8u64 {
+        g[i] = (b[i * 2u64].to_u16() << 8u16) | b[i * 2u64 + 1u64].to_u16()
+    }
+    // IPv4-mapped `::ffff:a.b.c.d`
+    if g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16 && g[4u64] == 0u16 && g[5u64] == 0xFFFFu16 {
+        let v4: [u8; 4] = [b[12u64], b[13u64], b[14u64], b[15u64]]
+        let s = "::ffff:"
+        s.push(format_ipv4(v4))
+        return s
+    }
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for i in 0u64..8u64 {
+        if g[i] == 0u16 {
+            if cur_len == 0u64 { cur_start = i }
+            cur_len += 1u64
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0u64
+        }
+    }
+    if best_len < 2u64 { best_len = 0u64 }
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if best_len > 0u64 && i == best_start {
+            buf.push_str("::")
+            i += best_len
+            continue
+        }
+        if i > 0u64 && !(best_len > 0u64 && i == best_start + best_len) {
+            buf.push_byte(58u8)
+        }
+        push_hex_u16_min(mut buf, g[i])
+        i += 1u64
+    }
+    (try buf.to_str()).ok() ?? "::"
+}
+
+priv fn write_sockaddr_v4(
+    state: MfplatCoreState, dst_va: u64, ip: [u8; 4]
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, dst_va, SOCKADDR_IN_SIZE) { return E_POINTER }
+    let _ = guest_zero(dst_va, SOCKADDR_IN_SIZE)
+    let _ = guest_wr_u16(dst_va, AF_INET)
+    for i in 0u64..4u64 { let _ = guest_wr_u8(dst_va + 4u64 + i, ip[i]) }
+    S_OK
+}
+
+priv fn write_sockaddr_v6(
+    state: MfplatCoreState, dst_va: u64, ip: [u8; 16], scope_id: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, dst_va, SOCKADDR_IN6_SIZE) { return E_POINTER }
+    let _ = guest_zero(dst_va, SOCKADDR_IN6_SIZE)
+    let _ = guest_wr_u16(dst_va, AF_INET6)
+    for i in 0u64..16u64 { let _ = guest_wr_u8(dst_va + 8u64 + i, ip[i]) }
+    let _ = guest_wr_u32(dst_va + 24u64, scope_id)
+    S_OK
+}
+
+/// `mfplat.dll!MFCompareSockaddrAddresses(pAddr1, pAddr2)`.
+pub fn mf_compare_sockaddr_addresses(
+    state: MfplatCoreState, addr1: u64, addr2: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !MfplatCoreHost.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if addr1 == 0u64 || addr2 == 0u64 { return S_FALSE }
+    if !can_read(state, addr1, 2u64) || !can_read(state, addr2, 2u64) { return E_POINTER }
+    let f1 = port_guest_mem.GuestMemSys.rd_u16(addr1)
+    let f2 = port_guest_mem.GuestMemSys.rd_u16(addr2)
+    if f1 != f2 { return S_FALSE }
+    if f1 == AF_INET {
+        if !can_read(state, addr1, SOCKADDR_IN_ADDR_END) || !can_read(state, addr2, SOCKADDR_IN_ADDR_END) {
+            return E_POINTER
+        }
+        let ip1 = port_guest_mem.GuestMemSys.rd_u32(addr1 + 4u64)
+        let ip2 = port_guest_mem.GuestMemSys.rd_u32(addr2 + 4u64)
+        return if ip1 == ip2 { S_OK } else { S_FALSE }
+    }
+    if f1 == AF_INET6 {
+        if !can_read(state, addr1, SOCKADDR_IN6_ADDR_END) || !can_read(state, addr2, SOCKADDR_IN6_ADDR_END) {
+            return E_POINTER
+        }
+        for i in 0u64..16u64 {
+            if port_guest_mem.GuestMemSys.rd_u8(addr1 + 8u64 + i) != port_guest_mem.GuestMemSys.rd_u8(addr2 + 8u64 + i) {
+                return S_FALSE
+            }
+        }
+        return S_OK
+    }
+    S_FALSE
+}
+
+/// `mfplat.dll!MFSetSockaddrAny(uAddressFamily, pAddr)`.
+pub fn mf_set_sockaddr_any(
+    state: MfplatCoreState, family: u32, addr: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !MfplatCoreHost.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if addr == 0u64 { return E_INVALIDARG }
+    if family == AF_INET.to_u32() {
+        if !can_write(state, addr, SOCKADDR_IN_ADDR_END) { return E_POINTER }
+        let _ = guest_wr_u64(addr, AF_INET.to_u64())
+        return S_OK
+    }
+    if family == AF_INET6.to_u32() {
+        let zero: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        return write_sockaddr_v6(state, addr, zero, 0u32)
+    }
+    if family == AF_UNSPEC { return E_INVALIDARG }
+    hresult_from_win32(WSAEAFNOSUPPORT)
+}
+
+/// `mfplat.dll!MFGetSockaddrFromNumericName(uAddressFamily, pwszName, pAddr)`.
+pub fn mf_get_sockaddr_from_numeric_name(
+    state: MfplatCoreState, family: u32, name_va: u64, addr_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !MfplatCoreHost.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if addr_va == 0u64 || name_va == 0u64 || family == AF_ATM.to_u32() { return E_INVALIDARG }
+    let raw = match read_wstr_lossy(state, name_va, MAX_NUMERIC_NAME_CHARS) {
+        .Ok(s) => move s
+        .Err(err) => return if err == ERROR_INSUFFICIENT_BUFFER { hresult_from_win32(WSAHOST_NOT_FOUND) } else { E_POINTER }
+    }
+    if family != AF_UNSPEC && family != AF_INET.to_u32() && family != AF_INET6.to_u32() {
+        return hresult_from_win32(WSAEAFNOSUPPORT)
+    }
+    let cand = if raw.len() >= 3u64 && raw.byte(0u64) == 91u8 && raw.byte(raw.len() - 1u64) == 93u8 {
+        raw[1u64..(raw.len() - 1u64)]
+    } else {
+        raw[0u64..raw.len()]
+    }
+    if family == AF_INET.to_u32() {
+        return match parse_ipv4(cand) {
+            .Some(ip) => write_sockaddr_v4(state, addr_va, ip)
+            .None => hresult_from_win32(WSAHOST_NOT_FOUND)
+        }
+    }
+    if family == AF_INET6.to_u32() {
+        return match parse_ipv6_with_scope(cand) {
+            .Some((ip, sc)) => write_sockaddr_v6(state, addr_va, ip, sc)
+            .None => hresult_from_win32(WSAHOST_NOT_FOUND)
+        }
+    }
+    if parse_ipv4(cand) is .Some(ip) { return write_sockaddr_v4(state, addr_va, ip) }
+    if parse_ipv6_with_scope(cand) is .Some((ip, sc)) { return write_sockaddr_v6(state, addr_va, ip, sc) }
+    hresult_from_win32(WSAHOST_NOT_FOUND)
+}
+
+/// `mfplat.dll!MFGetNumericNameFromSockaddr(pAddr, pwszAddress, pcchAddress, pwszPort, pcchPort)`.
+pub fn mf_get_numeric_name_from_sockaddr(
+    state: MfplatCoreState, addr_va: u64, addr_buf: u64, addr_len: u64, port_buf: u64, port_len: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !MfplatCoreHost.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if addr_va == 0u64 || addr_len == 0u64 || (port_buf != 0u64 && port_len == 0u64) { return E_INVALIDARG }
+    if !can_write(state, addr_len, 4u64) || (port_len != 0u64 && !can_write(state, port_len, 4u64)) {
+        return E_POINTER
+    }
+    if addr_buf == 0u64 {
+        let _ = guest_wr_u32(addr_len, MIN_ADDRESS_CCH)
+        if port_buf == 0u64 && port_len != 0u64 { let _ = guest_wr_u32(port_len, MIN_PORT_CCH) }
+        return S_OK
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(addr_len) < MIN_ADDRESS_CCH {
+        let _ = guest_wr_u32(addr_len, MIN_ADDRESS_CCH)
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    if port_len != 0u64 && port_guest_mem.GuestMemSys.rd_u32(port_len) < MIN_PORT_CCH {
+        let _ = guest_wr_u32(port_len, MIN_PORT_CCH)
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    if !can_read(state, addr_va, 2u64)
+        || !can_write(state, addr_buf, MIN_ADDRESS_CCH.to_u64() * 2u64)
+        || (port_buf != 0u64 && !can_write(state, port_buf, MIN_PORT_CCH.to_u64() * 2u64))
+    {
+        return E_POINTER
+    }
+    let fam = port_guest_mem.GuestMemSys.rd_u16(addr_va)
+    if fam == AF_INET {
+        if !can_read(state, addr_va, SOCKADDR_IN_ADDR_END) { return E_POINTER }
+        let port = (port_guest_mem.GuestMemSys.rd_u8(addr_va + 2u64).to_u16() << 8u16)
+            | port_guest_mem.GuestMemSys.rd_u8(addr_va + 3u64).to_u16()
+        let ip: [u8; 4] = [
+            port_guest_mem.GuestMemSys.rd_u8(addr_va + 4u64)
+            port_guest_mem.GuestMemSys.rd_u8(addr_va + 5u64)
+            port_guest_mem.GuestMemSys.rd_u8(addr_va + 6u64)
+            port_guest_mem.GuestMemSys.rd_u8(addr_va + 7u64)
+        ]
+        let wh = write_ascii_wide_z(addr_buf, format_ipv4(ip))
+        let _ = guest_wr_u32(addr_len, wh)
+        if port_buf != 0u64 {
+            let ps = ""
+            std.text.push_u64(mut ps, port.to_u64())
+            let wp = write_ascii_wide_z(port_buf, ps)
+            let _ = guest_wr_u32(port_len, wp)
+        }
+        return S_OK
+    }
+    if fam == AF_ATM { return E_INVALIDARG }
+    if fam == AF_INET6 {
+        if !can_read(state, addr_va, SOCKADDR_IN6_SIZE) { return E_POINTER }
+        let port = (port_guest_mem.GuestMemSys.rd_u8(addr_va + 2u64).to_u16() << 8u16)
+            | port_guest_mem.GuestMemSys.rd_u8(addr_va + 3u64).to_u16()
+        let ip: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0u64..16u64 { ip[i] = port_guest_mem.GuestMemSys.rd_u8(addr_va + 8u64 + i) }
+        let scope_id = port_guest_mem.GuestMemSys.rd_u32(addr_va + 24u64)
+        let host = format_ipv6(ip)
+        if scope_id != 0u32 {
+            host.push("%")
+            std.text.push_u64(mut host, scope_id.to_u64())
+        }
+        let wh = write_ascii_wide_z(addr_buf, host)
+        let _ = guest_wr_u32(addr_len, wh)
+        if port_buf != 0u64 {
+            let ps = ""
+            std.text.push_u64(mut ps, port.to_u64())
+            let wp = write_ascii_wide_z(port_buf, ps)
+            let _ = guest_wr_u32(port_len, wp)
+        }
+        return S_OK
+    }
+    let _ = guest_wr_u16(addr_buf, 0u16)
+    if port_buf != 0u64 { let _ = guest_wr_u16(port_buf, 0u16) }
+    hresult_from_win32(WSAEAFNOSUPPORT)
+}
+
+/// `mfplat.dll!MFGetAdaptersAddresses(Family, ppAddresses)`.
+pub fn mf_get_adapters_addresses(
+    mut state: MfplatCoreState, family: u32, pp_addrs: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if pp_addrs == 0u64 { return E_INVALIDARG }
+    if !can_write(state, pp_addrs, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(pp_addrs, 0u64)
+    let buf: u64 = 0u64
+    let size: u32 = 0u32
+    let status: u32 = ERROR_BUFFER_OVERFLOW
+    for _ in 0u64..MAX_ADAPTERS_RETRIES {
+        let (st, needed) = MfplatCoreHost.get_adapters_addresses(family, MF_GAA_FLAGS, buf, size)
+        status = st
+        size = needed
+        if status == ERROR_SUCCESS {
+            let _ = guest_wr_u64(pp_addrs, buf)
+            if buf != 0u64 { let _ = state.adapter_allocs.insert(buf) }
+            return S_OK
+        }
+        if status != ERROR_BUFFER_OVERFLOW && status != ERROR_INSUFFICIENT_BUFFER { break }
+        if buf != 0u64 {
+            raw_heap_free(mut state, buf)
+            buf = 0u64
+        }
+        if size == 0u32 || size.to_u64() > MAX_ADAPTERS_BYTES { break }
+        buf = raw_heap_alloc(mut state, size.to_u64(), HEAP_ZERO_MEMORY)
+        if buf == 0u64 { return E_OUTOFMEMORY }
+    }
+    if buf != 0u64 { raw_heap_free(mut state, buf) }
+    let _ = guest_wr_u64(pp_addrs, 0u64)
+    hresult_from_win32(status)
+}
+
+/// `mfplat.dll!MFFreeAdaptersAddresses(pAddresses)`.
+pub fn mf_free_adapters_addresses(
+    mut state: MfplatCoreState, addrs_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if addrs_va == 0u64 { return S_OK }
+    if state.adapter_allocs.remove(addrs_va) {
+        raw_heap_free(mut state, addrs_va)
+    }
+    S_OK
+}

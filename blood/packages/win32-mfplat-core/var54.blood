@@ -1,0 +1,1003 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/var54.rs
+// (clean-room retail x64 mfplat.dll PROPVARIANT, random, platform-version, and
+// registry-backed configuration-store helpers; Wine 12.0-rc2 dlls/mfplat).
+// Copyright 2014 Austin English, and the Wine project authors.
+
+/// `MFGetPlatformVersion`, `MFGetRandomNumber`, `CreatePropVariant`,
+/// `CopyPropVariant`, `DestroyPropVariant`, `MFGetConfigurationDWORD`,
+/// `MFGetConfigurationString`, `MFGetConfigurationStore`,
+/// `MFGetConfigurationPolicy`, and the 7-slot `ConfigStore` COM object.
+namespace win32_mfplat_core
+
+priv const MAX_PROPVARIANT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_RANDOM_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_VECTOR_ELEMS: u64 = 65_536u64
+priv const MAX_REG_PATH_CHARS: u64 = 4096u64
+priv const MAX_REG_VALUE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv const CONFIG_FLAG_CREATE: u32 = 0x0000_0001u32
+priv const CONFIG_FLAG_SUBKEYS: u32 = 0x0000_1000u32
+priv const MF_CONFIG_ROOT: str = "SOFTWARE\\Microsoft\\Windows Media Foundation"
+priv const MF_POLICY_ROOT: str = "SOFTWARE\\Policies\\Microsoft\\Windows Media Foundation"
+
+@derive(Copy, Eq)
+priv struct SignedMag {
+    neg: bool
+    mag: u64
+}
+
+priv fn scope_hkey(scope: u32) -> u64 {
+    match scope {
+        0u32 => HKEY_LOCAL_MACHINE
+        1u32 => HKEY_CURRENT_USER
+        _ => HKEY_USERS
+    }
+}
+
+priv fn read_wide_reg_arg(
+    state: MfplatCoreState, ptr: u64
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    match read_wstr_lossy(state, ptr, MAX_REG_PATH_CHARS) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(E_POINTER)
+    }
+}
+
+priv fn read_opt_wide_reg_arg(
+    state: MfplatCoreState, ptr: u64
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if ptr == 0u64 { return .Ok("") }
+    match read_wstr_lossy(state, ptr, MAX_REG_PATH_CHARS) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(E_POINTER)
+    }
+}
+
+priv fn trim_backslashes_start(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 92u8 { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+priv fn trim_backslashes_both(s: str) -> str {
+    let i: u64 = 0u64
+    let j = s.len()
+    while i < j && s.byte(i) == 92u8 { i += 1u64 }
+    while j > i && s.byte(j - 1u64) == 92u8 { j -= 1u64 }
+    s[i..j].clone()
+}
+
+priv fn split_config_key_and_value(base: str, name: str) -> (str, str) {
+    let found = false
+    let pos: u64 = 0u64
+    for i in 0u64..name.len() {
+        if name.byte(i) == 92u8 {
+            found = true
+            pos = i
+        }
+    }
+    if !found { return (base.clone(), name.clone()) }
+    let sub = trim_backslashes_start(name[0u64..pos].clone())
+    let val = name[pos + 1u64..name.len()].clone()
+    let key = base.clone()
+    if !sub.is_empty() {
+        key.push("\\")
+        key.push(sub)
+    }
+    (move key, move val)
+}
+
+priv fn join_config_key(base: str, sub: str) -> str {
+    let trimmed = trim_backslashes_both(sub)
+    let out = base.clone()
+    if !trimmed.is_empty() {
+        out.push("\\")
+        out.push(trimmed)
+    }
+    move out
+}
+
+priv fn alloc_cotask_wide_str(
+    mut state: MfplatCoreState, text: str
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let units = utf8_to_utf16(text)
+    let .Some(bytes) = checked_mul64(units.len() + 1u64, 2u64) else { return .Err(E_OUTOFMEMORY) }
+    let dst = cotask_alloc(mut state, bytes)
+    if dst == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = write_wstr_z(dst, units.view_of())
+    .Ok(dst)
+}
+
+priv fn supported_var54_vt(vt: u16) -> bool {
+    vt == VT_EMPTY || vt == VT_I2 || vt == VT_I4 || vt == VT_R4 || vt == VT_R8
+        || vt == VT_BSTR || vt == VT_DISPATCH || vt == VT_BOOL || vt == VT_UNKNOWN
+        || vt == VT_DECIMAL || vt == VT_I1 || vt == VT_UI1 || vt == VT_UI2 || vt == VT_UI4
+        || vt == VT_I8 || vt == VT_UI8 || vt == VT_INT || vt == VT_UINT
+        || vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_FILETIME
+        || vt == VT_BLOB || vt == VT_CLSID || vt == VT_VECTOR_BLOB
+}
+
+priv fn invoke_validated_slot0(
+    mut state: MfplatCoreState, obj_va: u64, slot: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if obj_va == 0u64 { return .Ok(0u64) }
+    let fn_va = match validated_com_method(state, obj_va, slot) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    let args: [u64; 1] = [obj_va]
+    match call_fn_raw_xmm(mut state, fn_va, args, 0u64) {
+        .Some(v) => .Ok(v)
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn pv_owns_non_overlapping(
+    state: MfplatCoreState, ptr: u64, need: u64, pvar_va: u64
+) -> bool needs { MfplatCoreHost } {
+    let .Some(sz) = cotask_extent(state, ptr) else { return false }
+    if sz < need { return false }
+    !ranges_overlap(ptr, sz, pvar_va, PROPVARIANT_SIZE)
+}
+
+// ---------------------------------------------------------------------------
+// MFGetPlatformVersion & MFGetRandomNumber
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFGetPlatformVersion()`.
+pub fn mf_get_platform_version(state: MfplatCoreState) -> u32 needs { MfplatCoreHost } {
+    MfplatCoreHost.platform_version() ?? state.platform_version
+}
+
+/// `mfplat.dll!MFGetRandomNumber(pbRandomKey, cbRandomKeyLength)`.
+pub fn mf_get_random_number(
+    state: MfplatCoreState, dst_va: u64, len_u32: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if dst_va == 0u64 || len_u32 == 0u32 { return E_INVALIDARG }
+    let len = len_u32.to_u64()
+    if len > MAX_RANDOM_BYTES { return E_INVALIDARG }
+    if !can_write(state, dst_va, len) { return E_POINTER }
+    let off: u64 = 0u64
+    while off < len {
+        let word = port_guest_mem.random_u64()
+        let rem = len - off
+        if rem >= 8u64 {
+            let _ = guest_wr_u64(dst_va + off, word)
+            off += 8u64
+        } else {
+            for k in 0u64..rem {
+                let _ = guest_wr_u8(dst_va + off + k, ((word >> (k * 8u64)) & 0xFFu64).to_u8())
+            }
+            off = len
+        }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// DestroyPropVariant / CreatePropVariant / CopyPropVariant
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!DestroyPropVariant(pvar)`.
+pub fn mf_destroy_prop_variant(
+    mut state: MfplatCoreState, pvar_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pvar_va)
+    if !supported_var54_vt(vt) { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+    if vt == VT_VECTOR_BLOB {
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(pvar_va + 8u64).to_u64()
+        let elems = port_guest_mem.GuestMemSys.rd_u64(pvar_va + 16u64)
+        if cnt == 0u64 && elems == 0u64 {
+            let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elems == 0u64 { return E_POINTER }
+        let .Some(byte_len) = checked_mul64(cnt, 16u64) else { return E_INVALIDARG }
+        if cnt > MAX_VECTOR_ELEMS || (byte_len > 0u64 && !can_write(state, elems, byte_len)) {
+            return E_POINTER
+        }
+        if !pv_owns_non_overlapping(state, elems, byte_len, pvar_va) { return E_INVALIDARG }
+        let seen: Set<u64> = Set.new()
+        let to_free: Vec<u64> = Vec.new()
+        for i in 0u64..cnt {
+            let slot_va = elems + i * 16u64
+            let n = port_guest_mem.GuestMemSys.rd_u32(slot_va).to_u64()
+            let data = port_guest_mem.GuestMemSys.rd_u64(slot_va + 8u64)
+            if data == 0u64 && n == 0u64 { continue }
+            if data == elems || !pv_owns_non_overlapping(state, data, n, pvar_va) { return E_INVALIDARG }
+            if !seen.insert(data) { return E_INVALIDARG }
+            to_free.push(data)
+        }
+        let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
+        for i in 0u64..to_free.len() { cotask_free(mut state, to_free[i]) }
+        cotask_free(mut state, elems)
+        return S_OK
+    }
+    if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+        let obj = port_guest_mem.GuestMemSys.rd_u64(pvar_va + 8u64)
+        let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
+        if obj == 0u64 { return S_OK }
+        return match invoke_validated_slot0(mut state, obj, 2u64) {
+            .Ok(_) => S_OK
+            .Err(hr) => hr
+        }
+    }
+    clear_propvariant_local(mut state, pvar_va)
+    S_OK
+}
+
+/// `mfplat.dll!CreatePropVariant(pvar, vt, pData, cbData)`.
+pub fn mf_create_prop_variant(
+    mut state: MfplatCoreState, pvar_va: u64, vt: u16, data_va: u64, cb_data: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, pvar_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let len = cb_data.to_u64()
+    if len != 0u64 && ranges_overlap(data_va, len, pvar_va, PROPVARIANT_SIZE) {
+        return E_INVALIDARG
+    }
+    let _ = guest_zero(pvar_va, PROPVARIANT_SIZE)
+    if (vt & VT_VECTOR) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
+    if (vt & ~VT_TYPEMASK) != 0u16 { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+    if len == 0u64 {
+        if vt == VT_EMPTY { return S_OK }
+        if vt != VT_BLOB { return E_INVALIDARG }
+    } else {
+        if len > MAX_PROPVARIANT_BYTES || data_va == 0u64 { return E_INVALIDARG }
+        if !can_read(state, data_va, len) { return E_POINTER }
+    }
+    let .Some(data) = guest_read_vec(data_va, len) else { return E_POINTER }
+    let eff_vt = if vt == VT_BSTR { VT_LPWSTR } else { vt }
+    let base_vt = eff_vt & VT_TYPEMASK
+    let tmp = make_zero_vec(PROPVARIANT_SIZE)
+    wr_u16_le(mut tmp, 0u64, eff_vt)
+
+    let hr: i32 = match base_vt {
+        2u16 | 3u16 | 9u16 | 13u16 | 16u16 | 17u16 | 18u16 | 19u16
+        | 20u16 | 21u16 | 22u16 | 23u16 | 64u16 => {
+            if len > 8u64 || ((base_vt == VT_DISPATCH || base_vt == VT_UNKNOWN) && len != 8u64) {
+                E_INVALIDARG
+            } else {
+                for i in 0u64..len { tmp[8u64 + i] = data[i] }
+                if base_vt == VT_UNKNOWN || base_vt == VT_DISPATCH {
+                    let obj = rd_u64_le(tmp.view_of(), 8u64)
+                    if obj != 0u64 {
+                        match invoke_validated_slot0(mut state, obj, 1u64) {
+                            .Ok(_) => S_OK
+                            .Err(err) => return err
+                        }
+                    } else { S_OK }
+                } else { S_OK }
+            }
+        }
+        11u16 => { // VT_BOOL
+            let any = for i in 0u64..len {
+                if data[i] != 0u8 { break true }
+            } else { false }
+            wr_u16_le(mut tmp, 8u64, if any { VARIANT_TRUE } else { VARIANT_FALSE })
+            S_OK
+        }
+        14u16 => { // VT_DECIMAL
+            if len != 16u64 {
+                E_INVALIDARG
+            } else {
+                for i in 0u64..16u64 { tmp[i] = data[i] }
+                wr_u16_le(mut tmp, 0u64, VT_DECIMAL)
+                S_OK
+            }
+        }
+        30u16 => { // VT_LPSTR -> VT_LPWSTR
+            let wide: Vec<u16> = match MfplatCoreHost.multi_byte_to_wide(data.view_of()) {
+                .Some(w) => move w
+                .None => {
+                    let w: Vec<u16> = Vec.with_capacity(len)
+                    for i in 0u64..len {
+                        let b = data[i]
+                        if b >= 0x80u8 { return hresult_from_win32(ERROR_NO_UNICODE_TRANSLATION) }
+                        w.push(b.to_u16())
+                    }
+                    move w
+                }
+            }
+            if wide.is_empty() {
+                E_UNEXPECTED
+            } else {
+                let .Some(wb) = checked_mul64(wide.len(), 2u64) else { return E_INVALIDARG }
+                let dst = cotask_alloc(mut state, wb)
+                if dst == 0u64 {
+                    E_OUTOFMEMORY
+                } else {
+                    for i in 0u64..wide.len() {
+                        let ch = if i + 1u64 == wide.len() { 0u16 } else { wide[i] }
+                        let _ = guest_wr_u16(dst + i * 2u64, ch)
+                    }
+                    wr_u16_le(mut tmp, 0u64, VT_LPWSTR)
+                    wr_u64_le(mut tmp, 8u64, dst)
+                    S_OK
+                }
+            }
+        }
+        31u16 => { // VT_LPWSTR
+            if (len & 1u64) != 0u64 || len < 2u64 {
+                E_INVALIDARG
+            } else {
+                let cap_chars = len / 2u64
+                let terminated = for i in 0u64..cap_chars {
+                    if rd_u16_le(data.view_of(), i * 2u64) == 0u16 { break true }
+                } else { false }
+                if !terminated {
+                    STRSAFE_E_INSUFFICIENT_BUFFER
+                } else {
+                    let dst = cotask_alloc(mut state, len)
+                    if dst == 0u64 {
+                        E_OUTOFMEMORY
+                    } else {
+                        for i in 0u64..cap_chars {
+                            let ch = rd_u16_le(data.view_of(), i * 2u64)
+                            let _ = guest_wr_u16(dst + i * 2u64, ch)
+                            if ch == 0u16 { break }
+                        }
+                        wr_u64_le(mut tmp, 8u64, dst)
+                        S_OK
+                    }
+                }
+            }
+        }
+        65u16 => { // VT_BLOB
+            let dst = cotask_alloc(mut state, len)
+            if dst == 0u64 {
+                E_OUTOFMEMORY
+            } else {
+                if len > 0u64 { let _ = guest_write_slice(dst, data.view_of()) }
+                wr_u32_le(mut tmp, 8u64, cb_data)
+                wr_u64_le(mut tmp, 16u64, dst)
+                S_OK
+            }
+        }
+        72u16 => { // VT_CLSID
+            if len != 16u64 {
+                E_INVALIDARG
+            } else {
+                let dst = cotask_alloc(mut state, 16u64)
+                if dst == 0u64 {
+                    E_OUTOFMEMORY
+                } else {
+                    let _ = guest_write_slice(dst, data.view_of())
+                    wr_u64_le(mut tmp, 8u64, dst)
+                    S_OK
+                }
+            }
+        }
+        _ => E_INVALIDARG
+    }
+    if hr < 0i32 { return hr }
+    if !can_write(state, pvar_va, PROPVARIANT_SIZE) {
+        let sc = alloc_scratch(mut state, PROPVARIANT_SIZE)
+        if sc != 0u64 {
+            let _ = guest_write_slice(sc, tmp.view_of())
+            clear_propvariant_local(mut state, sc)
+            free_scratch(mut state, sc)
+        }
+        return E_POINTER
+    }
+    let _ = guest_write_slice(pvar_va, tmp.view_of())
+    S_OK
+}
+
+priv fn extract_signed_mag(state: MfplatCoreState, pv_va: u64, vt: u16) -> Option<SignedMag> needs { port_guest_mem.GuestMemSys } {
+    let _ = state
+    let p = pv_va + 8u64
+    match vt {
+        16u16 => {
+            let b = port_guest_mem.GuestMemSys.rd_u8(p).to_i64()
+            let v = if b >= 128i64 { b - 256i64 } else { b }
+            .Some(if v < 0i64 { SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() } } else { SignedMag { neg: false, mag: v.cast_unsigned() } })
+        }
+        17u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u8(p).to_u64() })
+        2u16 => {
+            let w = port_guest_mem.GuestMemSys.rd_u16(p).to_i64()
+            let v = if w >= 32768i64 { w - 65536i64 } else { w }
+            .Some(if v < 0i64 { SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() } } else { SignedMag { neg: false, mag: v.cast_unsigned() } })
+        }
+        18u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u16(p).to_u64() })
+        3u16 | 22u16 => {
+            let v = port_guest_mem.GuestMemSys.rd_u32(p).cast_signed().to_i64()
+            .Some(if v < 0i64 { SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() } } else { SignedMag { neg: false, mag: v.cast_unsigned() } })
+        }
+        19u16 | 23u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u32(p).to_u64() })
+        20u16 => {
+            let v = port_guest_mem.GuestMemSys.rd_u64(p).cast_signed()
+            if v == std.i64.MIN {
+                .Some(SignedMag { neg: true, mag: 0x8000_0000_0000_0000u64 })
+            } else if v < 0i64 {
+                .Some(SignedMag { neg: true, mag: (0i64 - v).cast_unsigned() })
+            } else {
+                .Some(SignedMag { neg: false, mag: v.cast_unsigned() })
+            }
+        }
+        21u16 => .Some(SignedMag { neg: false, mag: port_guest_mem.GuestMemSys.rd_u64(p) })
+        11u16 => {
+            let b = port_guest_mem.GuestMemSys.rd_u16(p)
+            .Some(if b != 0u16 { SignedMag { neg: true, mag: 1u64 } } else { SignedMag { neg: false, mag: 0u64 } })
+        }
+        _ => .None
+    }
+}
+
+priv fn sm_fits_signed(neg: bool, mag: u64, max_pos: u64, max_neg: u64) -> bool {
+    if neg { mag <= max_neg } else { mag <= max_pos }
+}
+
+priv fn sm_as_i64(neg: bool, mag: u64) -> i64 {
+    if neg {
+        if mag == 0x8000_0000_0000_0000u64 { std.i64.MIN } else { 0i64 - mag.cast_signed() }
+    } else {
+        mag.cast_signed()
+    }
+}
+
+priv fn write_signed_mag(
+    pv_va: u64, vt: u16, sm: SignedMag
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let neg = sm.neg && sm.mag != 0u64
+    let mag = sm.mag
+    let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+    let _ = guest_wr_u16(pv_va, vt)
+    let p = pv_va + 8u64
+    match vt {
+        16u16 => {
+            if !sm_fits_signed(neg, mag, 127u64, 128u64) { return false }
+            guest_wr_u8(p, (sm_as_i64(neg, mag) & 0xFFi64).to_u8())
+        }
+        17u16 => {
+            if neg || mag > 255u64 { return false }
+            guest_wr_u8(p, mag.to_u8())
+        }
+        2u16 => {
+            if !sm_fits_signed(neg, mag, 32767u64, 32768u64) { return false }
+            guest_wr_u16(p, (sm_as_i64(neg, mag) & 0xFFFFi64).to_u16())
+        }
+        18u16 => {
+            if neg || mag > 65535u64 { return false }
+            guest_wr_u16(p, mag.to_u16())
+        }
+        3u16 | 22u16 => {
+            if !sm_fits_signed(neg, mag, 0x7FFF_FFFFu64, 0x8000_0000u64) { return false }
+            guest_wr_u32(p, sm_as_i64(neg, mag).to_i32().cast_unsigned())
+        }
+        19u16 | 23u16 => {
+            if neg || mag > 0xFFFF_FFFFu64 { return false }
+            guest_wr_u32(p, mag.to_u32())
+        }
+        20u16 => {
+            if !sm_fits_signed(neg, mag, 0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64) { return false }
+            guest_wr_u64(p, sm_as_i64(neg, mag).cast_unsigned())
+        }
+        21u16 => {
+            if neg { return false }
+            guest_wr_u64(p, mag)
+        }
+        4u16 => {
+            let f = if neg { -(mag.to_f64()) } else { mag.to_f64() }
+            guest_wr_u32(p, f.to_f32().to_bits())
+        }
+        5u16 => {
+            let f = if neg { -(mag.to_f64()) } else { mag.to_f64() }
+            guest_wr_u64(p, f.to_bits())
+        }
+        11u16 => guest_wr_u16(p, if mag != 0u64 { VARIANT_TRUE } else { VARIANT_FALSE })
+        _ => false
+    }
+}
+
+priv fn format_signed_mag(sm: SignedMag) -> str {
+    let out = ""
+    if sm.neg && sm.mag != 0u64 { out.push("-") }
+    std.text.push_u64(mut out, sm.mag)
+    move out
+}
+
+priv fn parse_signed_mag(text: str) -> Option<SignedMag> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let neg = false
+    let start: u64 = 0u64
+    let b0 = s.byte(0u64)
+    if b0 == 45u8 {
+        neg = true
+        start = 1u64
+    } else if b0 == 43u8 {
+        start = 1u64
+    }
+    let body = s[start..s.len()].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(body)
+    let .Some(mag) = parsed else { return .None }
+    .Some(SignedMag { neg: neg && mag != 0u64, mag })
+}
+
+priv fn change_propvariant_type(
+    mut state: MfplatCoreState, pv_va: u64, vt_target: u16
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if (vt_target & ~VT_TYPEMASK) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
+    let cur_vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    if (cur_vt & VT_VECTOR) != 0u16 { return MF_E_PROPERTY_VECTOR_NOT_ALLOWED }
+    let cur_base = cur_vt & VT_TYPEMASK
+    if cur_base == vt_target { return S_OK }
+    if vt_target == VT_EMPTY { return mf_destroy_prop_variant(mut state, pv_va) }
+
+    if cur_base != VT_LPWSTR && cur_base != VT_LPSTR && vt_target != VT_LPWSTR && vt_target != VT_LPSTR {
+        let hr = MfplatCoreHost.variant_change_type(pv_va, pv_va, VARIANT_NOVALUEPROP, vt_target)
+        if hr >= 0i32 { return S_OK }
+    }
+
+    if cur_base == VT_LPWSTR && vt_target == VT_BSTR {
+        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let text = match read_opt_wide_reg_arg(state, src) {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        let bstr = bstr_alloc_str(mut state, text)
+        if bstr == 0u64 { return E_OUTOFMEMORY }
+        cotask_free(mut state, src)
+        let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+        let _ = guest_wr_u16(pv_va, VT_BSTR)
+        let _ = guest_wr_u64(pv_va + 8u64, bstr)
+        return S_OK
+    }
+    if cur_base == VT_BSTR && vt_target == VT_LPWSTR {
+        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let text = match read_opt_wide_reg_arg(state, src) {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        let dup = match alloc_cotask_wide_str(mut state, text) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        bstr_free(mut state, src)
+        let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+        let _ = guest_wr_u16(pv_va, VT_LPWSTR)
+        let _ = guest_wr_u64(pv_va + 8u64, dup)
+        return S_OK
+    }
+    if cur_base == VT_LPSTR && (vt_target == VT_LPWSTR || vt_target == VT_BSTR) {
+        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let text: str = if src == 0u64 {
+            ""
+        } else {
+            let .Ok(raw) = read_cstr_bytes(state, src, MAX_REG_VALUE_BYTES) else { return E_POINTER }
+            bytes_to_str_lossy(raw.view_of())
+        }
+        if vt_target == VT_LPWSTR {
+            let dup = match alloc_cotask_wide_str(mut state, text) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+            cotask_free(mut state, src)
+            let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+            let _ = guest_wr_u16(pv_va, VT_LPWSTR)
+            let _ = guest_wr_u64(pv_va + 8u64, dup)
+        } else {
+            let bstr = bstr_alloc_str(mut state, text)
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            cotask_free(mut state, src)
+            let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+            let _ = guest_wr_u16(pv_va, VT_BSTR)
+            let _ = guest_wr_u64(pv_va + 8u64, bstr)
+        }
+        return S_OK
+    }
+    if cur_base == VT_LPWSTR {
+        let src = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        let text = match read_opt_wide_reg_arg(state, src) {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        let trimmed = text.trim()
+        if vt_target == VT_R4 || vt_target == VT_R8 {
+            let .Ok(f) = (try std.num.parse_f64(trimmed)) else { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+            cotask_free(mut state, src)
+            let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+            let _ = guest_wr_u16(pv_va, vt_target)
+            if vt_target == VT_R4 {
+                let _ = guest_wr_u32(pv_va + 8u64, f.to_f32().to_bits())
+            } else {
+                let _ = guest_wr_u64(pv_va + 8u64, f.to_bits())
+            }
+            return S_OK
+        }
+        let .Some(sm) = parse_signed_mag(trimmed) else { return MF_E_PROPERTY_TYPE_NOT_ALLOWED }
+        let sc = alloc_scratch(mut state, PROPVARIANT_SIZE)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        if !write_signed_mag(sc, vt_target, sm) {
+            free_scratch(mut state, sc)
+            return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+        }
+        let .Some(bytes) = guest_read_vec(sc, PROPVARIANT_SIZE) else {
+            free_scratch(mut state, sc)
+            return E_POINTER
+        }
+        free_scratch(mut state, sc)
+        cotask_free(mut state, src)
+        let _ = guest_write_slice(pv_va, bytes.view_of())
+        return S_OK
+    }
+    if vt_target == VT_LPWSTR {
+        let formatted: str = match extract_signed_mag(state, pv_va, cur_base) {
+            .Some(sm) => format_signed_mag(sm)
+            .None => if cur_base == VT_R4 {
+                std.text.show(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64)))
+            } else if cur_base == VT_R8 {
+                std.text.show(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)))
+            } else {
+                return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+            }
+        }
+        let dup = match alloc_cotask_wide_str(mut state, formatted) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+        let _ = guest_wr_u16(pv_va, VT_LPWSTR)
+        let _ = guest_wr_u64(pv_va + 8u64, dup)
+        return S_OK
+    }
+    if extract_signed_mag(state, pv_va, cur_base) is .Some(sm) {
+        if write_signed_mag(pv_va, vt_target, sm) { return S_OK }
+    }
+    MF_E_PROPERTY_TYPE_NOT_ALLOWED
+}
+
+/// `mfplat.dll!CopyPropVariant(pDst, pSrc, vtTarget)`.
+pub fn mf_copy_prop_variant(
+    mut state: MfplatCoreState, dst_va: u64, src_va: u64, vt_target: u16
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return E_INVALIDARG }
+    if !can_write(state, dst_va, PROPVARIANT_SIZE) || !can_read(state, src_va, PROPVARIANT_SIZE) {
+        return E_POINTER
+    }
+    if abs_diff_u64(dst_va, src_va) < PROPVARIANT_SIZE { return E_POINTER }
+    let .Some(src_bytes) = guest_read_vec(src_va, PROPVARIANT_SIZE) else { return E_POINTER }
+    let src_vt = rd_u16_le(src_bytes.view_of(), 0u64)
+    if !supported_var54_vt(src_vt) || !supported_var54_vt(vt_target) {
+        return MF_E_PROPERTY_TYPE_NOT_ALLOWED
+    }
+    let copied: Vec<u8> = if src_vt == VT_UNKNOWN || src_vt == VT_DISPATCH {
+        let obj = rd_u64_le(src_bytes.view_of(), 8u64)
+        if obj != 0u64 {
+            if invoke_validated_slot0(mut state, obj, 1u64) is .Err(hr) { return hr }
+        }
+        clone_u8_vec(src_bytes.view_of())
+    } else {
+        match deep_copy_propvariant_bytes(mut state, src_bytes.view_of()) {
+            .Ok(b) => move b
+            .Err(hr) => return hr
+        }
+    }
+    let sc = alloc_scratch(mut state, PROPVARIANT_SIZE)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_slice(sc, copied.view_of())
+    if vt_target != src_vt {
+        let hr = change_propvariant_type(mut state, sc, vt_target)
+        if hr < 0i32 {
+            let _ = mf_destroy_prop_variant(mut state, sc)
+            free_scratch(mut state, sc)
+            return hr
+        }
+    }
+    if !can_write(state, dst_va, PROPVARIANT_SIZE) {
+        let _ = mf_destroy_prop_variant(mut state, sc)
+        free_scratch(mut state, sc)
+        return E_POINTER
+    }
+    if guest_read_vec(sc, PROPVARIANT_SIZE) is .Some(final_b) {
+        let _ = guest_write_slice(dst_va, final_b.view_of())
+    }
+    free_scratch(mut state, sc)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// MFGetConfigurationDWORD / String / Store / Policy & ConfigStore COM object
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFGetConfigurationDWORD(dwScope, pszName, pdwValue)`.
+pub fn mf_get_configuration_dword(
+    state: MfplatCoreState, scope: u32, name_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, out_va, 4u64) { return E_POINTER }
+    let _ = guest_wr_u32(out_va, 0u32)
+    let name = match read_wide_reg_arg(state, name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let (key_path, val_name) = split_config_key_and_value(MF_CONFIG_ROOT, name)
+    let hkey = match MfplatCoreHost.reg_open_key(scope_hkey(scope), key_path, KEY_READ) {
+        .Ok(h) => h
+        .Err(code) => return hresult_from_win32(code)
+    }
+    let hr: i32 = if val_name.is_empty() {
+        S_OK
+    } else {
+        match MfplatCoreHost.reg_get_value(hkey, val_name, RRF_RT_REG_DWORD) {
+            .Ok { reg_type: _, data } => {
+                if data.len() >= 4u64 {
+                    let _ = guest_wr_u32(out_va, rd_u32_le(data.view_of(), 0u64))
+                    S_OK
+                } else { E_FAIL }
+            }
+            .Err(_) => E_FAIL
+        }
+    }
+    MfplatCoreHost.reg_close_key(hkey)
+    hr
+}
+
+/// `mfplat.dll!MFGetConfigurationString(dwScope, pszName, pwszValue, pcchValue)`.
+pub fn mf_get_configuration_string(
+    state: MfplatCoreState, scope: u32, name_va: u64, out_buf_va: u64, pcch_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, pcch_va, 4u64) { return E_POINTER }
+    let name = match read_wide_reg_arg(state, name_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let (key_path, val_name) = split_config_key_and_value(MF_CONFIG_ROOT, name)
+    let hkey = match MfplatCoreHost.reg_open_key(scope_hkey(scope), key_path, KEY_READ) {
+        .Ok(h) => h
+        .Err(code) => return hresult_from_win32(code)
+    }
+    let hr: i32 = match MfplatCoreHost.reg_get_value(hkey, val_name, RRF_RT_REG_SZ) {
+        .Err(_) => E_FAIL
+        .Ok { reg_type: _, data } => {
+            let cb = data.len()
+            if out_buf_va == 0u64 {
+                let _ = guest_wr_u32(pcch_va, (cb / 2u64).to_u32())
+                S_OK
+            } else {
+                let cap_chars = port_guest_mem.GuestMemSys.rd_u32(pcch_va).to_u64()
+                let .Some(cap_bytes) = checked_mul64(cap_chars, 2u64) else {
+                    MfplatCoreHost.reg_close_key(hkey)
+                    return E_INVALIDARG
+                }
+                if cap_bytes > MAX_REG_VALUE_BYTES {
+                    MfplatCoreHost.reg_close_key(hkey)
+                    return E_INVALIDARG
+                }
+                if cap_bytes > 0u64 && !can_write(state, out_buf_va, cap_bytes) {
+                    MfplatCoreHost.reg_close_key(hkey)
+                    return E_POINTER
+                }
+                if cb > cap_bytes {
+                    E_FAIL
+                } else {
+                    if cb > 0u64 { let _ = guest_write_slice(out_buf_va, data.view_of()) }
+                    let _ = guest_wr_u32(pcch_va, (cb / 2u64).to_u32())
+                    S_OK
+                }
+            }
+        }
+    }
+    MfplatCoreHost.reg_close_key(hkey)
+    hr
+}
+
+priv fn config_store_body_destroy(
+    mut state: MfplatCoreState, bidx: u32
+) needs { MfplatCoreHost } {
+    let i = bidx.to_u64()
+    if i >= state.config_stores.len() || !state.config_stores[i].alive { return }
+    let cs = state.config_stores[i]
+    cs.alive = false
+    state.config_stores[i] = cs
+    if cs.hkey != 0u64 { MfplatCoreHost.reg_close_key(cs.hkey) }
+}
+
+priv fn create_config_store_local(
+    mut state: MfplatCoreState, hkey: u64, flags: u32
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let bidx = state.config_stores.len().to_u32()
+    state.config_stores.push(ConfigStoreBody { alive: true, hkey, flags })
+    match create_com_object(mut state, OBJ_CONFIG_STORE, FACE_CONFIG_STORE, 0u32, bidx) {
+        .Some((_, pva)) => .Some(pva)
+        .None => {
+            state.config_stores[bidx.to_u64()].alive = false
+            .None
+        }
+    }
+}
+
+priv fn dispatch_config_store_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_POINTER) }
+    if fe.face_kind != FACE_CONFIG_STORE { return res_i32(E_POINTER) }
+    let oid = fe.obj_id
+    let cs = state.config_stores[state.objects[oid.to_u64()].body_idx.to_u64()]
+    match slot {
+        0u64 => { // QueryInterface -> always E_NOINTERFACE
+            zero_out_ptr(state, a.r8)
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => res_u32(own_add_ref(mut state, oid))
+        2u64 => res_u32(own_release(mut state, oid))
+        3u64 => { // GetValue
+            if !can_write(state, a.r8, PROPVARIANT_SIZE) { return res_i32(E_POINTER) }
+            if cs.hkey == 0u64 { return res_i32(E_FAIL) }
+            let name = match read_opt_wide_reg_arg(state, a.rdx) {
+                .Ok(s) => move s
+                .Err(hr) => return res_i32(hr)
+            }
+            match MfplatCoreHost.reg_query_value(cs.hkey, name) {
+                .Err(_) => res_i32(MF_E_PROPERTY_NOT_FOUND)
+                .Ok { reg_type, data } => {
+                    if reg_type == REG_DWORD {
+                        if data.len() < 4u64 { return res_i32(MF_E_PROPERTY_NOT_FOUND) }
+                        let _ = guest_zero(a.r8, PROPVARIANT_SIZE)
+                        let _ = guest_wr_u16(a.r8, VT_I4)
+                        let _ = guest_wr_u32(a.r8 + 8u64, rd_u32_le(data.view_of(), 0u64))
+                        res_i32(S_OK)
+                    } else if reg_type == REG_QWORD {
+                        if data.len() < 8u64 { return res_i32(MF_E_PROPERTY_NOT_FOUND) }
+                        let _ = guest_zero(a.r8, PROPVARIANT_SIZE)
+                        let _ = guest_wr_u16(a.r8, VT_I8)
+                        let _ = guest_wr_u64(a.r8 + 8u64, rd_u64_le(data.view_of(), 0u64))
+                        res_i32(S_OK)
+                    } else if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+                        let blen = data.len()
+                        if blen > MAX_REG_VALUE_BYTES { return res_i32(E_OUTOFMEMORY) }
+                        let alloc_len = blen + 2u64
+                        let dst = cotask_alloc(mut state, alloc_len)
+                        if dst == 0u64 { return res_i32(E_OUTOFMEMORY) }
+                        let _ = guest_zero(dst, alloc_len)
+                        if blen > 0u64 { let _ = guest_write_slice(dst, data.view_of()) }
+                        let _ = guest_zero(a.r8, PROPVARIANT_SIZE)
+                        let _ = guest_wr_u16(a.r8, VT_LPWSTR)
+                        let _ = guest_wr_u64(a.r8 + 8u64, dst)
+                        res_i32(S_OK)
+                    } else {
+                        res_i32(MF_E_INVALIDTYPE)
+                    }
+                }
+            }
+        }
+        4u64 => { // SetValue
+            if !can_read(state, a.r8, PROPVARIANT_SIZE) { return res_i32(E_POINTER) }
+            if cs.hkey == 0u64 { return res_i32(E_FAIL) }
+            let name = match read_opt_wide_reg_arg(state, a.rdx) {
+                .Ok(s) => move s
+                .Err(hr) => return res_i32(hr)
+            }
+            let vt = port_guest_mem.GuestMemSys.rd_u16(a.r8)
+            let code: u32 = if vt == VT_EMPTY {
+                if (cs.flags & CONFIG_FLAG_SUBKEYS) != 0u32 {
+                    MfplatCoreHost.reg_delete_key(cs.hkey, name)
+                } else {
+                    MfplatCoreHost.reg_delete_value(cs.hkey, name)
+                }
+            } else if vt == VT_I4 {
+                let raw = make_zero_vec(4u64)
+                wr_u32_le(mut raw, 0u64, port_guest_mem.GuestMemSys.rd_u32(a.r8 + 8u64))
+                MfplatCoreHost.reg_set_value(cs.hkey, name, REG_DWORD, raw.view_of())
+            } else if vt == VT_LPWSTR {
+                let sp = port_guest_mem.GuestMemSys.rd_u64(a.r8 + 8u64)
+                if sp == 0u64 {
+                    let empty: Vec<u8> = Vec.new()
+                    MfplatCoreHost.reg_set_value(cs.hkey, name, REG_SZ, empty.view_of())
+                } else {
+                    let .Ok(u) = read_wstr_units(state, sp, MAX_REG_VALUE_BYTES / 2u64) else { return res_i32(E_POINTER) }
+                    let raw = units_to_le_bytes_z(u.view_of())
+                    MfplatCoreHost.reg_set_value(cs.hkey, name, REG_SZ, raw.view_of())
+                }
+            } else {
+                return res_i32(MF_E_INVALIDTYPE)
+            }
+            res_i32(if code == 0u32 { S_OK } else { hresult_from_win32(code) })
+        }
+        5u64 => { // GetCount
+            if !can_write(state, a.rdx, 4u64) { return res_i32(E_POINTER) }
+            if cs.hkey == 0u64 {
+                let _ = guest_wr_u32(a.rdx, 0u32)
+                return res_i32(S_OK)
+            }
+            let cnt: u32 = match MfplatCoreHost.reg_query_info(cs.hkey) {
+                .Ok(info) => if (cs.flags & CONFIG_FLAG_SUBKEYS) != 0u32 { info.subkeys } else { info.values }
+                .Err(_) => 0u32
+            }
+            let _ = guest_wr_u32(a.rdx, cnt)
+            res_i32(S_OK)
+        }
+        6u64 => { // GetNameAt
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            if cs.hkey == 0u64 { return res_i32(MF_E_INVALIDINDEX) }
+            let is_sub = (cs.flags & CONFIG_FLAG_SUBKEYS) != 0u32
+            if MfplatCoreHost.reg_query_info(cs.hkey) is .Err(e) {
+                return res_i32(if is_sub { hresult_from_win32(e) } else { MF_E_INVALIDINDEX })
+            }
+            let idx = a.u32(1u64)
+            let name_res = if is_sub {
+                MfplatCoreHost.reg_enum_key(cs.hkey, idx)
+            } else {
+                MfplatCoreHost.reg_enum_value(cs.hkey, idx)
+            }
+            match name_res {
+                .Err(e) => res_i32(if is_sub { hresult_from_win32(e) } else { MF_E_INVALIDINDEX })
+                .Ok(s) => {
+                    let bstr = bstr_alloc_str(mut state, s)
+                    if bstr == 0u64 { return res_i32(E_OUTOFMEMORY) }
+                    let _ = guest_wr_u64(a.r8, bstr)
+                    res_i32(S_OK)
+                }
+            }
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `mfplat.dll!MFGetConfigurationStore(dwScope, pszPath, dwFlags, ppStore)`.
+pub fn mf_get_configuration_store(
+    mut state: MfplatCoreState, scope: u32, path_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let sub = match read_opt_wide_reg_arg(state, path_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let full = join_config_key(MF_CONFIG_ROOT, sub)
+    let hkey: u64 = if (flags & CONFIG_FLAG_CREATE) != 0u32 {
+        MfplatCoreHost.reg_create_key(scope_hkey(scope), full, KEY_ALL_ACCESS).ok() ?? 0u64
+    } else {
+        MfplatCoreHost.reg_open_key(scope_hkey(scope), full, KEY_READ).ok() ?? 0u64
+    }
+    let .Some(store_va) = create_config_store_local(mut state, hkey, flags) else {
+        if hkey != 0u64 { MfplatCoreHost.reg_close_key(hkey) }
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, store_va)
+    S_OK
+}
+
+/// `mfplat.dll!MFGetConfigurationPolicy(dwScope, pszPath, pszEnableValue, ppStore)`.
+pub fn mf_get_configuration_policy(
+    mut state: MfplatCoreState, scope: u32, path_va: u64, enable_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let sub = match read_opt_wide_reg_arg(state, path_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let enable_name = match read_opt_wide_reg_arg(state, enable_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let full = join_config_key(MF_POLICY_ROOT, sub)
+    let hkey = match MfplatCoreHost.reg_open_key(scope_hkey(scope), full, KEY_READ) {
+        .Ok(h) => h
+        .Err(code) => return hresult_from_win32(code)
+    }
+    let keep_hkey: u64 = match MfplatCoreHost.reg_query_value(hkey, enable_name) {
+        .Err(code) => {
+            MfplatCoreHost.reg_close_key(hkey)
+            return hresult_from_win32(code)
+        }
+        .Ok { reg_type, data } => {
+            if reg_type == REG_DWORD && data.len() >= 4u64 && rd_u32_le(data.view_of(), 0u64) == 1u32 {
+                hkey
+            } else {
+                MfplatCoreHost.reg_close_key(hkey)
+                0u64
+            }
+        }
+    }
+    let .Some(store_va) = create_config_store_local(mut state, keep_hkey, 0u32) else {
+        if keep_hkey != 0u64 { MfplatCoreHost.reg_close_key(keep_hkey) }
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, store_va)
+    S_OK
+}

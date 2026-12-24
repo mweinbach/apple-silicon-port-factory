@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat.rs and
+// crates/win32-rt/src/misc/mfplat/{addrmf54,async_work,attributes,byte_stream,
+// d3d12_sync,dxgi_manager,event107,representations,standard,time_source,var54}.rs
+// (Wine 11.23 / 12.0-rc2 dlls/mfplat, dlls/rtworkq).
+// Copyright 2014 Austin English, 2015 Michael Müller, 2017 Alistair Leslie-Hughes,
+// 2019-2022 Nikolay Sivov for CodeWeavers, and the Wine project authors.
+
+/// Core state (`MfplatCoreState`), dispatch band constants (slot `0x37`),
+/// Win64 ABI framing (`Win64Args`, `MfplatCoreOutcome`), fail-closed
+/// `MfplatCoreHost` service contract, internal COM object table definitions,
+/// and public lifecycle helpers (`new`, `destroy`, `data_exports`).
+namespace win32_mfplat_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const MFPLAT_DLL: str = "mfplat.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_3700_0000, 0xFFFF_4000_3800_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_3800_0000u64
+/// Number of primary `mfplat.dll` `FnPtr` exports registered by this package.
+pub const EXPORT_COUNT: u64 = 90u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (inside slot `0x37` band).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable dispatch token slots (`424 * 8 = 3392 B < 4096 B`).
+pub const COM_VTABLE_COUNT: u64 = 424u64
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of all active synthetic dispatch tokens (exports + COM).
+pub const DISPATCH_END: u64 = COM_VTABLE_END
+
+/// Number of `DataPtr` exports (`mfplat.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`; all 90 are direct `.FnPtr` exports).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed ordinal exports (`mfplat.dll` has none).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token slot offsets (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_ATTRS_BASE: u64 = 0u64            // 33: IMFAttributes
+priv const VT_MEDIA_TYPE_BASE: u64 = 33u64      // 38: IMFMediaType
+priv const VT_AUDIO_MT_BASE: u64 = 71u64        // 39: IMFAudioMediaType
+priv const VT_VIDEO_MT_BASE: u64 = 110u64       // 40: IMFVideoMediaType
+priv const VT_EVENT_BASE: u64 = 150u64          // 37: IMFMediaEvent
+priv const VT_ASYNC_RES_BASE: u64 = 187u64      // 8:  IMFAsyncResult
+priv const VT_COLLECTION_BASE: u64 = 195u64     // 9:  IMFCollection
+priv const VT_PROP_STORE_BASE: u64 = 204u64     // 8:  IPropertyStore
+priv const VT_CONFIG_STORE_BASE: u64 = 212u64   // 7:  retail ConfigStore
+priv const VT_TIME_SRC_BASE: u64 = 219u64       // 9:  IMFPresentationTimeSource
+priv const VT_CLOCK_SINK_BASE: u64 = 228u64     // 8:  IMFClockStateSink
+priv const VT_CLOCK_BASE: u64 = 236u64          // 8:  IMFClock (physical)
+priv const VT_DXGI_MGR_BASE: u64 = 244u64       // 10: IMFDXGIDeviceManager
+priv const VT_D3D12_SYNC_BASE: u64 = 254u64     // 5:  IMFD3D12SynchronizationObject
+priv const VT_D3D12_CMD_BASE: u64 = 259u64      // 7:  IMFD3D12SynchronizationObjectCommands
+priv const VT_D3D12_CB_BASE: u64 = 266u64       // 5:  IMFAsyncCallback (D3D12 release wait)
+priv const VT_BYTE_STREAM_BASE: u64 = 271u64    // 18: IMFByteStream
+priv const VT_BS_ATTRS_BASE: u64 = 289u64       // 33: IMFAttributes (ByteStream face)
+priv const VT_BS_SVC_BASE: u64 = 322u64         // 4:  IMFGetService (ByteStream face)
+priv const VT_BS_WRAP_BASE: u64 = 326u64        // 33: ByteStreamWrapperView forwarding
+priv const VT_SAMPLE_BASE: u64 = 359u64         // 47: IMFSample (tracked sample)
+priv const VT_TRACKED_BASE: u64 = 406u64        // 4:  IMFTrackedSample
+priv const VT_MEM_STREAM_BASE: u64 = 410u64     // 14: IStream (in-memory helper)
+
+// Dense COM face kind IDs (`u32`, zero top-byte-tagged `u64` constants).
+priv const FACE_ATTRS: u32 = 1u32
+priv const FACE_MEDIA_TYPE: u32 = 2u32
+priv const FACE_AUDIO_MT: u32 = 3u32
+priv const FACE_VIDEO_MT: u32 = 4u32
+priv const FACE_EVENT: u32 = 5u32
+priv const FACE_ASYNC_RES: u32 = 6u32
+priv const FACE_COLLECTION: u32 = 7u32
+priv const FACE_PROP_STORE: u32 = 8u32
+priv const FACE_CONFIG_STORE: u32 = 9u32
+priv const FACE_TIME_SRC: u32 = 10u32
+priv const FACE_CLOCK_SINK: u32 = 11u32
+priv const FACE_CLOCK: u32 = 12u32
+priv const FACE_DXGI_MGR: u32 = 13u32
+priv const FACE_D3D12_SYNC: u32 = 14u32
+priv const FACE_D3D12_CMD: u32 = 15u32
+priv const FACE_D3D12_CB: u32 = 16u32
+priv const FACE_BYTE_STREAM: u32 = 17u32
+priv const FACE_BS_ATTRS: u32 = 18u32
+priv const FACE_BS_SVC: u32 = 19u32
+priv const FACE_BS_WRAP: u32 = 20u32
+priv const FACE_SAMPLE: u32 = 21u32
+priv const FACE_TRACKED: u32 = 22u32
+priv const FACE_MEM_STREAM: u32 = 23u32
+
+// Dense COM owner object kind IDs (`u32`).
+priv const OBJ_ATTRS: u32 = 1u32
+priv const OBJ_MEDIA_TYPE: u32 = 2u32
+priv const OBJ_EVENT: u32 = 3u32
+priv const OBJ_ASYNC_RES: u32 = 4u32
+priv const OBJ_COLLECTION: u32 = 5u32
+priv const OBJ_PROP_STORE: u32 = 6u32
+priv const OBJ_CONFIG_STORE: u32 = 7u32
+priv const OBJ_TIME_SRC: u32 = 8u32
+priv const OBJ_CLOCK: u32 = 9u32
+priv const OBJ_DXGI_MGR: u32 = 10u32
+priv const OBJ_D3D12_SYNC: u32 = 11u32
+priv const OBJ_D3D12_CB: u32 = 12u32
+priv const OBJ_BYTE_STREAM: u32 = 13u32
+priv const OBJ_BS_WRAP: u32 = 14u32
+priv const OBJ_TRACKED_SAMPLE: u32 = 15u32
+priv const OBJ_MEM_STREAM: u32 = 16u32
+
+priv const COM_HEADER_SIZE: u64 = 16u64
+priv const RETIRED_VA_QUARANTINE: u64 = 1024u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+priv const GUEST_HEAP_INIT_BYTES: u64 = 256u64 * 1024u64
+priv const MAX_COM_CALL_DEPTH: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// Public errors, data export descriptor, ABI args, and outcome
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global data export descriptor (empty for `win32_mfplat_core`).
+@derive(Eq, Show)
+pub struct MfplatDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Distinguishes a host-handled pointer allocation (`0` = OOM) from unwired.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `HRESULT` from an unwired hook.
+@derive(Copy, Eq, Show)
+pub enum HostHrResult {
+    Handled(i32)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `(HRESULT, u64)` from an unwired hook.
+@derive(Copy, Eq, Show)
+pub enum HostHrPtrResult {
+    Handled { pub hr: i32, pub ptr: u64 }
+    Unavailable
+}
+
+/// Distinguishes a host-handled `(HRESULT, u32)` from an unwired hook.
+@derive(Copy, Eq, Show)
+pub enum HostHrU32Result {
+    Handled { pub hr: i32, pub val: u32 }
+    Unavailable
+}
+
+/// Result of a host registry value query.
+@derive(Eq, Show)
+pub enum HostRegValueResult {
+    Ok { pub reg_type: u32, pub data: Vec<u8> }
+    Err(u32)
+}
+
+/// Result of a host registry key info query.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRegKeyInfo {
+    pub subkeys: u32 = 0u32
+    pub max_subkey_len: u32 = 0u32
+    pub values: u32 = 0u32
+    pub max_value_len: u32 = 0u32
+}
+
+/// Result of a host file open call for `MFCreateFile` / `MFCreateTempFile`.
+@derive(Copy, Eq, Show)
+pub struct HostFileOpenOk {
+    pub handle: u64
+    pub is_disk: bool
+    pub last_write_ft: u64
+    pub has_last_write: bool
+}
+
+/// Queued async work item for an external execution pump.
+@derive(Copy, Eq, Show)
+pub struct QueuedWorkItem {
+    pub queue_id: u32
+    pub priority: i32
+    pub callback_va: u64
+    pub result_va: u64
+}
+
+/// Delayed async work item scheduled via `MFScheduleWorkItemEx`.
+@derive(Copy, Eq, Show)
+pub struct ScheduledWorkItem {
+    pub key: u64
+    pub delay_ms: u64
+    pub result_va: u64
+}
+
+/// Local source-resolver handler recorded by `MFRegisterLocal{Scheme,ByteStream}Handler`.
+@derive(Eq, Show)
+pub struct LocalHandlerEntry {
+    pub is_scheme: bool
+    pub scheme: Option<str>
+    pub extension: Option<str>
+    pub mime: Option<str>
+    pub activate_va: u64
+}
+
+/// Win64 call-frame arguments (`72` bytes > 64, intentionally non-`Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm2(rcx: u64, rdx: u64, xmm2_bits: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8: 0u64, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: xmm2_bits, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Outcome returned by `dispatch_va` / `dispatch_va_with_host`.
+@derive(Copy, Eq, Show)
+pub enum MfplatCoreOutcome {
+    Return(u32)
+    Return64(u64)
+    Unimplemented
+}
+
+pub fn MfplatCoreOutcome.to_rax(outcome: MfplatCoreOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        .Unimplemented => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host service contract (`MfplatCoreHost`, default `.Unavailable`, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Decoupled host hook surface bridging `win32_mfplat_core` to guest memory
+/// checks, Win64 callbacks, heap/`CoTaskMem`/`BSTR`, platform lifecycle,
+/// registry, VFS files, events, `iphlpapi`, `ole32`/`combase`, `shlwapi`/
+/// `shell32`/`shcore`, `win32_mf`, `win32_mfplat_b`, `rtworkq`, `propsys`,
+/// and `evr`. Defaults to `MfplatCoreHost.Unavailable` (strict fail-closed).
+pub service MfplatCoreHost default MfplatCoreHost.Unavailable {
+    // Guest memory & callback execution
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm2_bits: u64) -> Option<u64>
+
+    // Heap / CoTaskMem / BSTR (`.Unavailable` falls back to owned `GuestHeap`)
+    fn heap_alloc(bytes: u64, flags: u32) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn sys_alloc_string_len(units: [u16]) -> HostPtrResult
+    fn sys_free_string(bstr: u64) -> bool
+
+    // Platform lifecycle, clock, and queue hooks
+    fn is_platform_active() -> bool
+    fn platform_version() -> Option<u32>
+    fn system_time_100ns() -> Option<i64>
+    fn now_filetime_100ns() -> Option<u64>
+    fn current_thread_id() -> u64
+    fn is_queue_thread(queue_id: u32) -> Option<bool>
+    fn block_queue_thread() -> HostHrResult
+    fn unblock_queue_thread() -> HostHrResult
+    fn work_queue_exists(queue_id: u32) -> Option<bool>
+    fn alloc_work_queue(kind: u32) -> HostHrU32Result
+    fn lock_work_queue(queue_id: u32) -> HostHrResult
+    fn unlock_work_queue(queue_id: u32) -> HostHrResult
+    fn put_work_item_ex2(queue_id: u32, priority: i32, result_va: u64) -> HostHrResult
+    fn schedule_work_item_ex(result_va: u64, timeout_ms: i64) -> HostHrPtrResult
+    fn invoke_callback(result_va: u64) -> HostHrResult
+    fn put_waiting_work_item(event_handle: u64, priority: i32, result_va: u64) -> Result<u64, i32>
+    fn cancel_work_item(key: u64) -> i32
+    fn bind_completion_tap(file_handle: u64, queue_id: u32) -> Result<u64, u32>
+    fn unbind_completion_tap(tap_id: u64)
+
+    // Win32 Event handles (for D3D12 sync & async result signaling)
+    fn event_create_auto() -> Option<u64>
+    fn event_close(handle: u64)
+    fn event_is_valid(handle: u64) -> Option<u64> // returns unique identity token
+    fn event_set_if_same(handle: u64, identity: u64) -> bool
+    fn event_set(handle: u64) -> bool
+
+    // Registry hooks (for MFGetConfiguration*)
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValueResult
+    fn reg_get_value(hkey: u64, name: str, flags: u32) -> HostRegValueResult
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_delete_key(hkey: u64, name: str) -> u32
+    fn reg_query_info(hkey: u64) -> Result<HostRegKeyInfo, u32>
+    fn reg_enum_key(hkey: u64, index: u32) -> Result<str, u32>
+    fn reg_enum_value(hkey: u64, index: u32) -> Result<str, u32>
+
+    // VFS file hooks (for MFCreateFile / MFCreateTempFile)
+    fn file_temp_dir() -> Option<str>
+    fn file_open(
+        path: str, desired_access: u32, share_mode: u32, disposition: u32,
+        delete_on_close: bool, no_buffering: bool
+    ) -> Result<HostFileOpenOk, u32>
+    fn file_close(handle: u64)
+    fn file_len(handle: u64) -> Result<u64, u32>
+    fn file_set_len(handle: u64, len: u64) -> u32
+    fn file_read_at(handle: u64, pos: u64, dst_va: u64, len: u32) -> Result<u32, u32>
+    fn file_write_at(handle: u64, pos: u64, src_va: u64, len: u32) -> Result<u32, u32>
+    fn file_flush(handle: u64) -> u32
+
+    // Network adapters (for MFGetAdaptersAddresses)
+    fn get_adapters_addresses(family: u32, flags: u32, buf_va: u64, buf_len: u32) -> (u32, u32)
+
+    // COM / OLE / Shell / sibling MF hooks
+    fn co_create_guid() -> Option<Guid>
+    fn co_marshal_interface(stream_va: u64, iid: Guid, punk_va: u64, mshctx: u32, mshlflags: u32) -> i32
+    fn co_unmarshal_interface(stream_va: u64, iid: Guid) -> Result<u64, i32>
+    fn variant_change_type(pv_dst_va: u64, pv_src_va: u64, flags: u16, vt_target: u16) -> i32
+    fn multi_byte_to_wide(bytes: [u8]) -> Option<Vec<u16>>
+    fn is_external_media_event(ptr_va: u64) -> bool
+    fn create_external_media_event(met: u32, ext_guid: Guid, hr_status: i32, pv_va: u64) -> HostHrPtrResult
+    fn create_external_dxgi_manager() -> Result<(u32, u64), HostHrResult>
+    fn create_external_property_store() -> HostHrPtrResult
+    fn create_external_tracked_sample() -> HostHrPtrResult
+    fn stream_over_ras(unk_va: u64) -> Result<u64, i32>
+    fn protect_stream_descriptor(sd_va: u64, major: Guid, subtype: Guid) -> i32
+    fn url_create_from_path(path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>>
+    fn path_create_from_url(url: [u16]) -> Option<Result<Vec<u16>, i32>>
+    fn register_local_scheme_handler(scheme: str, activate_va: u64) -> HostHrResult
+    fn register_local_byte_stream_handler(ext: Option<str>, mime: Option<str>, activate_va: u64) -> HostHrResult
+}
+
+/// Fail-closed default `MfplatCoreHost` layer when no external host is wired.
+pub layer MfplatCoreHost.Unavailable: MfplatCoreHost {
+    fn is_accessible(_addr: u64, _len: u64, _write: bool) -> bool { false }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest_xmm(_fn_va: u64, _args: [u64], _xmm2_bits: u64) -> Option<u64> { .None }
+
+    fn heap_alloc(_bytes: u64, _flags: u32) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn sys_alloc_string_len(_units: [u16]) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+
+    fn is_platform_active() -> bool { false }
+    fn platform_version() -> Option<u32> { .None }
+    fn system_time_100ns() -> Option<i64> { .None }
+    fn now_filetime_100ns() -> Option<u64> { .None }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn is_queue_thread(_queue_id: u32) -> Option<bool> { .None }
+    fn block_queue_thread() -> HostHrResult { .Unavailable }
+    fn unblock_queue_thread() -> HostHrResult { .Unavailable }
+    fn work_queue_exists(_queue_id: u32) -> Option<bool> { .None }
+    fn alloc_work_queue(_kind: u32) -> HostHrU32Result { .Unavailable }
+    fn lock_work_queue(_queue_id: u32) -> HostHrResult { .Unavailable }
+    fn unlock_work_queue(_queue_id: u32) -> HostHrResult { .Unavailable }
+    fn put_work_item_ex2(_queue_id: u32, _priority: i32, _result_va: u64) -> HostHrResult { .Unavailable }
+    fn schedule_work_item_ex(_result_va: u64, _timeout_ms: i64) -> HostHrPtrResult { .Unavailable }
+    fn invoke_callback(_result_va: u64) -> HostHrResult { .Unavailable }
+    fn put_waiting_work_item(_event_handle: u64, _priority: i32, _result_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn cancel_work_item(_key: u64) -> i32 { MF_E_NOT_FOUND }
+    fn bind_completion_tap(_file_handle: u64, _queue_id: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn unbind_completion_tap(_tap_id: u64) {}
+
+    fn event_create_auto() -> Option<u64> { .None }
+    fn event_close(_handle: u64) {}
+    fn event_is_valid(_handle: u64) -> Option<u64> { .None }
+    fn event_set_if_same(_handle: u64, _identity: u64) -> bool { false }
+    fn event_set(_handle: u64) -> bool { false }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: str) -> HostRegValueResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_get_value(_hkey: u64, _name: str, _flags: u32) -> HostRegValueResult { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key(_hkey: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_query_info(_hkey: u64) -> Result<HostRegKeyInfo, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_enum_key(_hkey: u64, _index: u32) -> Result<str, u32> { .Err(ERROR_NO_MORE_ITEMS) }
+    fn reg_enum_value(_hkey: u64, _index: u32) -> Result<str, u32> { .Err(ERROR_NO_MORE_ITEMS) }
+
+    fn file_temp_dir() -> Option<str> { .None }
+    fn file_open(
+        _path: str, _desired_access: u32, _share_mode: u32, _disposition: u32,
+        _delete_on_close: bool, _no_buffering: bool
+    ) -> Result<HostFileOpenOk, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn file_close(_handle: u64) {}
+    fn file_len(_handle: u64) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn file_set_len(_handle: u64, _len: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn file_read_at(_handle: u64, _pos: u64, _dst_va: u64, _len: u32) -> Result<u32, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn file_write_at(_handle: u64, _pos: u64, _src_va: u64, _len: u32) -> Result<u32, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn file_flush(_handle: u64) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn get_adapters_addresses(_family: u32, _flags: u32, _buf_va: u64, _buf_len: u32) -> (u32, u32) {
+        (ERROR_NOT_SUPPORTED, 0u32)
+    }
+
+    fn co_create_guid() -> Option<Guid> { .None }
+    fn co_marshal_interface(_stream_va: u64, _iid: Guid, _punk_va: u64, _mshctx: u32, _mshlflags: u32) -> i32 { E_NOTIMPL }
+    fn co_unmarshal_interface(_stream_va: u64, _iid: Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn variant_change_type(_pv_dst_va: u64, _pv_src_va: u64, _flags: u16, _vt_target: u16) -> i32 { E_NOTIMPL }
+    fn multi_byte_to_wide(_bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn is_external_media_event(_ptr_va: u64) -> bool { false }
+    fn create_external_media_event(_met: u32, _ext_guid: Guid, _hr_status: i32, _pv_va: u64) -> HostHrPtrResult { .Unavailable }
+    fn create_external_dxgi_manager() -> Result<(u32, u64), HostHrResult> { .Err(.Unavailable) }
+    fn create_external_property_store() -> HostHrPtrResult { .Unavailable }
+    fn create_external_tracked_sample() -> HostHrPtrResult { .Unavailable }
+    fn stream_over_ras(_unk_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn protect_stream_descriptor(_sd_va: u64, _major: Guid, _subtype: Guid) -> i32 { E_NOTIMPL }
+    fn url_create_from_path(_path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>> { .None }
+    fn path_create_from_url(_url: [u16]) -> Option<Result<Vec<u16>, i32>> { .None }
+    fn register_local_scheme_handler(_scheme: str, _activate_va: u64) -> HostHrResult { .Unavailable }
+    fn register_local_byte_stream_handler(_ext: Option<str>, _mime: Option<str>, _activate_va: u64) -> HostHrResult { .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object records & owned runtime tables
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct FaceEntry {
+    obj_id: u32
+    face_kind: u32
+    extra: u32
+}
+
+priv struct ComObject {
+    alive: bool
+    kind: u32
+    refcount: u32
+    primary_va: u64
+    face_vas: Vec<u64>
+    attr_idx: u32
+    body_idx: u32
+}
+
+priv enum AttrValue {
+    U32(u32)
+    U64(u64)
+    DoubleBits(u64)
+    Guid(Guid)
+    Str(Vec<u16>)
+    Blob(Vec<u8>)
+    Unknown(u64)
+}
+
+priv struct AttrEntry {
+    key: Guid
+    value: AttrValue
+}
+
+priv struct AttrStore {
+    alive: bool
+    lock_count: u32
+    entries: Vec<AttrEntry>
+}
+
+@derive(Copy, Eq)
+priv struct MediaTypeBody {
+    alive: bool
+    audio_face_va: u64
+    video_face_va: u64
+    cached_audio_va: u64
+    cached_video_va: u64
+}
+
+priv struct EventBody {
+    alive: bool
+    met: u32
+    ext_guid: Guid
+    hr_status: i32
+    pv_raw: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct AsyncResultBody {
+    alive: bool
+    object_va: u64
+    callback_va: u64
+    state_va: u64
+    status: i32
+    ext_kind: u32
+    ext_idx: u32
+}
+
+priv struct CollectionBody {
+    alive: bool
+    count: u32
+    entries: Vec<(u32, u64)>
+}
+
+priv struct PropStoreEntry {
+    key: PropertyKey
+    pv_raw: Vec<u8>
+}
+
+priv struct PropStoreBody {
+    alive: bool
+    entries: Vec<PropStoreEntry>
+}
+
+@derive(Copy, Eq)
+priv struct ConfigStoreBody {
+    alive: bool
+    hkey: u64
+    flags: u32
+}
+
+@derive(Copy, Eq)
+priv struct TimeSourceBody {
+    alive: bool
+    sink_face_va: u64
+    clock_va: u64
+    clock_state: u32
+    position: i64
+    system_time: i64
+    rate_bits: u32
+}
+
+@derive(Copy, Eq)
+priv struct DxgiDevHandleEntry {
+    dev_gen: u64
+}
+
+priv struct DxgiManagerBody {
+    alive: bool
+    reset_token: u32
+    device_va: u64
+    device_gen: u64
+    locked_by_handle: u64
+    locked_by_tid: u64
+    lock_depth: u32
+    handles: Map<u64, DxgiDevHandleEntry>
+}
+
+@derive(Copy, Eq)
+priv struct SharedDxgiManager {
+    manager_va: u64
+    token: u32
+    locks: u64
+}
+
+@derive(Copy, Eq)
+priv struct D3d12SyncBody {
+    alive: bool
+    cmd_face_va: u64
+    device_va: u64
+    ready_fence_va: u64
+    generation: u64
+    pending: u64
+    has_final_release: bool
+    final_event_handle: u64
+    final_event_id: u64
+    lost_wait: bool
+}
+
+@derive(Copy, Eq)
+priv struct D3d12ReleaseCbBody {
+    alive: bool
+    owner_va: u64
+    owner_body_idx: u32
+    fence_va: u64
+    event_handle: u64
+    finished: bool
+}
+
+@derive(Copy, Eq)
+priv struct ByteStreamBody {
+    alive: bool
+    attrs_face_va: u64
+    svc_face_va: u64
+    is_file: bool
+    closed: bool
+    file_handle: u64
+    file_caps: u32
+    inner_stream_va: u64
+    position: u64
+    epoch: u64
+    busy: bool
+}
+
+@derive(Copy, Eq)
+priv struct BsWrapViewEntry {
+    iid: Guid
+    view_va: u64
+    target_va: u64
+}
+
+priv struct BsWrapBody {
+    alive: bool
+    closed: bool
+    views: Vec<BsWrapViewEntry>
+}
+
+priv struct TrackedSampleBody {
+    alive: bool
+    tracked_face_va: u64
+    flags: u32
+    has_time: bool
+    time_hns: i64
+    has_duration: bool
+    duration_hns: i64
+    buffers: Vec<u64>
+    alloc_cb_va: u64
+    alloc_state_va: u64
+    alloc_state_is_self: bool
+}
+
+priv struct AsyncFileOp {
+    alive: bool
+    is_open: bool
+    stream_va: u64
+    stream_body_idx: u32
+    is_write: bool
+    access: u32
+    mode: u32
+    flags: u32
+    path: str
+    data_va: u64
+    size: u32
+    epoch: u64
+    phase: u32          // 0=Queued, 1=Running, 2=Ready, 3=Cancelled, 4=Consumed
+    hr: i32
+    out_stream_va: u64
+    out_count: u32
+    result_va: u64
+}
+
+priv struct MmcssSettings {
+    class_name: str
+    task_id: u32
+    priority: i32
+    worker_priority: i32
+}
+
+priv struct MmcssOp {
+    alive: bool
+    queue_id: u32
+    registering: bool
+    settings: Option<MmcssSettings>
+    ended: bool
+    applied: bool
+    result_va: u64
+}
+
+priv struct QueueMmcssMeta {
+    refs: u32
+    is_shared: bool
+    shared_key: str
+    mmcss: Option<MmcssSettings>
+}
+
+@derive(Copy, Eq)
+priv struct IoJoinEntry {
+    queue_id: u32
+    tap_id: u64
+}
+
+priv struct MemStreamBody {
+    alive: bool
+    read_only: bool
+    data: Vec<u8>
+    pos: u64
+}
+
+/// Owned, global-free `win32_mfplat_core` runtime state (`> 64` B, non-`Copy`).
+pub struct MfplatCoreState {
+    priv destroyed: bool
+    priv platform_version: u32
+    priv last_system_time: i64
+    priv call_depth: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv heap_blocks: Map<u64, u64>
+    priv cotask_blocks: Map<u64, u64>
+    priv bstr_blocks: Map<u64, u64>
+    priv adapter_allocs: Set<u64>
+    priv vtable_page_va: u64
+    priv vtable_page_len: u64
+    priv rw_pages: Vec<(u64, u64)>
+    priv slab_va: u64
+    priv slab_len: u64
+    priv slab_cursor: u64
+    priv retired_vas: Vec<u64>
+    priv retired_head: u64
+    priv va_to_face: Map<u64, FaceEntry>
+    priv objects: Vec<ComObject>
+    priv attr_stores: Vec<AttrStore>
+    priv media_types: Vec<MediaTypeBody>
+    priv events: Vec<EventBody>
+    priv async_results: Vec<AsyncResultBody>
+    priv collections: Vec<CollectionBody>
+    priv prop_stores: Vec<PropStoreBody>
+    priv config_stores: Vec<ConfigStoreBody>
+    priv time_sources: Vec<TimeSourceBody>
+    priv dxgi_managers: Vec<DxgiManagerBody>
+    priv next_dxgi_token: u32
+    priv next_dxgi_handle: u64
+    priv shared_dxgi: Option<SharedDxgiManager>
+    priv d3d12_syncs: Vec<D3d12SyncBody>
+    priv d3d12_cbs: Vec<D3d12ReleaseCbBody>
+    priv byte_streams: Vec<ByteStreamBody>
+    priv bs_wraps: Vec<BsWrapBody>
+    priv tracked_samples: Vec<TrackedSampleBody>
+    priv mem_streams: Vec<MemStreamBody>
+    priv async_file_ops: Vec<AsyncFileOp>
+    priv pending_ops: Vec<(u32, u32)>  // (1=file_op, 2=mmcss_op, idx)
+    priv pending_work_items: Vec<QueuedWorkItem>
+    priv scheduled_work_items: Vec<ScheduledWorkItem>
+    priv next_sched_key: u64
+    priv mmcss_ops: Vec<MmcssOp>
+    priv next_mmcss_task_id: u32
+    priv platform_mmcss: Option<MmcssSettings>
+    priv queue_meta: Map<u32, QueueMmcssMeta>
+    priv shared_queues: Map<str, u32>
+    priv next_local_queue_seq: u32
+    priv io_joins: Map<u64, IoJoinEntry>
+    priv next_join_cookie: u64
+    priv local_handlers: Vec<LocalHandlerEntry>
+    priv live_objects: u32
+}
+
+/// Construct a fresh, empty `MfplatCoreState` (pure; guest mappings are lazy).
+pub fn MfplatCoreState.new() -> MfplatCoreState {
+    MfplatCoreState {
+        destroyed: false
+        platform_version: 0u32
+        last_system_time: 0i64
+        call_depth: 0u32
+        heap: .None
+        heap_blocks: Map.new()
+        cotask_blocks: Map.new()
+        bstr_blocks: Map.new()
+        adapter_allocs: Set.new()
+        vtable_page_va: 0u64
+        vtable_page_len: 0u64
+        rw_pages: Vec.new()
+        slab_va: 0u64
+        slab_len: 0u64
+        slab_cursor: 0u64
+        retired_vas: Vec.new()
+        retired_head: 0u64
+        va_to_face: Map.new()
+        objects: Vec.new()
+        attr_stores: Vec.new()
+        media_types: Vec.new()
+        events: Vec.new()
+        async_results: Vec.new()
+        collections: Vec.new()
+        prop_stores: Vec.new()
+        config_stores: Vec.new()
+        time_sources: Vec.new()
+        dxgi_managers: Vec.new()
+        next_dxgi_token: 1u32
+        next_dxgi_handle: 0x4D46_0001u64
+        shared_dxgi: .None
+        d3d12_syncs: Vec.new()
+        d3d12_cbs: Vec.new()
+        byte_streams: Vec.new()
+        bs_wraps: Vec.new()
+        tracked_samples: Vec.new()
+        mem_streams: Vec.new()
+        async_file_ops: Vec.new()
+        pending_ops: Vec.new()
+        pending_work_items: Vec.new()
+        scheduled_work_items: Vec.new()
+        next_sched_key: 1u64
+        mmcss_ops: Vec.new()
+        next_mmcss_task_id: 1u32
+        platform_mmcss: .None
+        queue_meta: Map.new()
+        shared_queues: Map.new()
+        next_local_queue_seq: 1u32
+        io_joins: Map.new()
+        next_join_cookie: 4u64
+        local_handlers: Vec.new()
+        live_objects: 0u32
+    }
+}
+
+pub fn MfplatCoreState.is_destroyed(state: MfplatCoreState) -> bool { state.destroyed }
+pub fn MfplatCoreState.live_object_count(state: MfplatCoreState) -> u32 { state.live_objects }
+pub fn MfplatCoreState.pending_work_item_count(state: MfplatCoreState) -> u64 { state.pending_work_items.len() }
+pub fn MfplatCoreState.scheduled_work_item_count(state: MfplatCoreState) -> u64 { state.scheduled_work_items.len() }
+pub fn MfplatCoreState.pending_async_op_count(state: MfplatCoreState) -> u64 { state.pending_ops.len() }
+pub fn MfplatCoreState.local_handler_count(state: MfplatCoreState) -> u64 { state.local_handlers.len() }
+pub fn MfplatCoreState.vtable_page(state: MfplatCoreState) -> u64 { state.vtable_page_va }
+
+/// Record the `version` supplied to a successful `MFStartup(version, flags)`.
+pub fn MfplatCoreState.record_platform_version(mut state: MfplatCoreState, version: u32) {
+    state.platform_version = version
+}
+
+/// Pop the oldest queued work item (FIFO) for external pump dispatch.
+pub fn MfplatCoreState.pop_work_item(mut state: MfplatCoreState) -> Option<QueuedWorkItem> {
+    if state.pending_work_items.is_empty() { return .None }
+    let item = state.pending_work_items[0u64]
+    let _ = try { state.pending_work_items.remove(0u64)? } catch { NotFound => item }
+    .Some(item)
+}
+
+/// Pop the oldest scheduled work item (FIFO).
+pub fn MfplatCoreState.pop_scheduled_work_item(mut state: MfplatCoreState) -> Option<ScheduledWorkItem> {
+    if state.scheduled_work_items.is_empty() { return .None }
+    let item = state.scheduled_work_items[0u64]
+    let _ = try { state.scheduled_work_items.remove(0u64)? } catch { NotFound => item }
+    .Some(item)
+}
+
+/// Return the global `DataPtr` export descriptors (always empty for `mfplat.dll`).
+pub fn data_exports(_state: MfplatCoreState) -> Vec<MfplatDataExport> {
+    Vec.new()
+}
+
+/// True iff `va` falls on an internal COM vtable dispatch token.
+pub fn is_com_vtable_va(va: u64) -> bool {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return false }
+    ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// True iff `va` is a currently live COM face pointer owned by `state`.
+pub fn MfplatCoreState.owns_com_face(state: MfplatCoreState, va: u64) -> bool {
+    !state.destroyed && va != 0u64 && state.va_to_face.lookup(va).is_some()
+}
+
+/// Unmap all vtable/slab pages and destroy the owned `GuestHeap`. Idempotent.
+pub fn MfplatCoreState.destroy(mut state: MfplatCoreState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    if state.vtable_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtable_page_va, state.vtable_page_len)).is_ok()
+        state.vtable_page_va = 0u64
+        state.vtable_page_len = 0u64
+    }
+    for i in 0u64..state.rw_pages.len() {
+        let seg = state.rw_pages[i]
+        if seg.0 != 0u64 && seg.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(seg.0, seg.1)).is_ok()
+        }
+    }
+    state.rw_pages.clear()
+    state.slab_va = 0u64
+    state.slab_len = 0u64
+    state.slab_cursor = 0u64
+    state.retired_vas.clear()
+    state.retired_head = 0u64
+    state.heap_blocks.clear()
+    state.cotask_blocks.clear()
+    state.bstr_blocks.clear()
+    state.adapter_allocs.clear()
+    state.va_to_face.clear()
+    state.objects.clear()
+    state.attr_stores.clear()
+    state.media_types.clear()
+    state.events.clear()
+    state.async_results.clear()
+    state.collections.clear()
+    state.prop_stores.clear()
+    state.config_stores.clear()
+    state.time_sources.clear()
+    state.dxgi_managers.clear()
+    state.shared_dxgi = .None
+    state.d3d12_syncs.clear()
+    state.d3d12_cbs.clear()
+    state.byte_streams.clear()
+    state.bs_wraps.clear()
+    state.tracked_samples.clear()
+    state.mem_streams.clear()
+    state.async_file_ops.clear()
+    state.pending_ops.clear()
+    state.pending_work_items.clear()
+    state.scheduled_work_items.clear()
+    state.mmcss_ops.clear()
+    state.platform_mmcss = .None
+    state.queue_meta.clear()
+    state.shared_queues.clear()
+    state.io_joins.clear()
+    state.local_handlers.clear()
+    state.live_objects = 0u32
+}
+
+/// Destroy `state` while also closing any host-owned handles (files, registry keys,
+/// D3D12 private events, and I/O completion taps). Idempotent.
+pub fn MfplatCoreState.destroy_with_host(
+    mut state: MfplatCoreState
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if state.destroyed { return }
+    for i in 0u64..state.config_stores.len() {
+        let cs = state.config_stores[i]
+        if cs.alive && cs.hkey != 0u64 { MfplatCoreHost.reg_close_key(cs.hkey) }
+    }
+    for i in 0u64..state.byte_streams.len() {
+        if state.byte_streams[i].alive && state.byte_streams[i].is_file && !state.byte_streams[i].closed && state.byte_streams[i].file_handle != 0u64 {
+            MfplatCoreHost.file_close(state.byte_streams[i].file_handle)
+        }
+    }
+    for i in 0u64..state.d3d12_cbs.len() {
+        let cb = state.d3d12_cbs[i]
+        if cb.alive && cb.event_handle != 0u64 { MfplatCoreHost.event_close(cb.event_handle) }
+    }
+    let join_keys: Vec<u64> = Vec.new()
+    let kv = state.io_joins.keys_view()
+    for i in 0u64..kv.len() { join_keys.push(kv[i]) }
+    for i in 0u64..join_keys.len() {
+        if state.io_joins.lookup(join_keys[i]) is .Some(j) {
+            MfplatCoreHost.unbind_completion_tap(j.tap_id)
+        }
+    }
+    state.destroy()
+}

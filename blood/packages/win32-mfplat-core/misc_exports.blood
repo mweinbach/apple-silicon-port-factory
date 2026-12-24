@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat.rs,
+// crates/win32-rt/src/misc/mf/topology.rs,
+// crates/win32-rt/src/misc/mf/source_resolver/handlers.rs,
+// crates/win32-rt/src/misc/evr.rs, and crates/win32-rt/src/misc/propsys.rs
+// (Wine 12.0-rc2 dlls/mfplat/main.c, include/mfobjects.idl, include/propsys.idl).
+// Copyright 2014 Austin English, 2017 Alistair Leslie-Hughes, and the Wine
+// project authors.
+
+/// `MFCreateCollection`, `CreatePropertyStore`, `MFCreateTrackedSample`,
+/// `MFCreateURLFromPath`, `MFCreatePathFromURL`,
+/// `MFRegisterLocalSchemeHandler`, and `MFRegisterLocalByteStreamHandler`
+/// (plus `IMFCollection`, `IPropertyStore`, `IMFSample`, and `IMFTrackedSample`
+/// COM vtables).
+namespace win32_mfplat_core
+
+priv const INTERNET_MAX_URL_LENGTH: u64 = 32u64 + 4u64 + 2048u64
+priv const MAX_PATH_CHARS: u64 = 260u64
+
+// ---------------------------------------------------------------------------
+// IMFCollection & MFCreateCollection
+// ---------------------------------------------------------------------------
+
+priv fn collection_body_destroy(
+    mut state: MfplatCoreState, bidx: u32
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let i = bidx.to_u64()
+    if i >= state.collections.len() || !state.collections[i].alive { return }
+    state.collections[i].alive = false
+    let items: Vec<u64> = Vec.new()
+    for k in 0u64..state.collections[i].entries.len() {
+        items.push(state.collections[i].entries[k].1)
+    }
+    state.collections[i].entries.clear()
+    state.collections[i].count = 0u32
+    for k in 0u64..items.len() {
+        if items[k] != 0u64 { com_release(mut state, items[k]) }
+    }
+}
+
+priv fn collection_partition_point(entries: [(u32, u64)], index: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if entries[mid].0 < index { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn collection_insert_at(
+    mut state: MfplatCoreState, bidx: u64, index: u32, elem_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let cur_cnt = state.collections[bidx].count
+    let base = if cur_cnt > index { cur_cnt } else { index }
+    if base == std.u32.MAX { return E_OUTOFMEMORY }
+    let next_cnt = base + 1u32
+    if elem_va != 0u64 { com_add_ref(mut state, elem_va) }
+    let at = collection_partition_point(state.collections[bidx].entries.view_of(), index)
+    let old_len = state.collections[bidx].entries.len()
+    let updated: Vec<(u32, u64)> = Vec.with_capacity(old_len + 1u64)
+    for k in 0u64..at { updated.push(state.collections[bidx].entries[k]) }
+    if elem_va != 0u64 { updated.push((index, elem_va)) }
+    for k in at..old_len {
+        let e = state.collections[bidx].entries[k]
+        updated.push((e.0 + 1u32, e.1))
+    }
+    state.collections[bidx].entries = move updated
+    state.collections[bidx].count = next_cnt
+    S_OK
+}
+
+priv fn dispatch_collection_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
+    if fe.face_kind != FACE_COLLECTION { return res_i32(E_INVALIDARG) }
+    let oid = fe.obj_id
+    let bidx = state.objects[oid.to_u64()].body_idx.to_u64()
+    match slot {
+        0u64 => {
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = checked_read_guid(state, a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMF_COLLECTION {
+                res_i32(qi_write(mut state, oid, state.objects[oid.to_u64()].primary_va, a.r8))
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => res_u32(own_add_ref(mut state, oid))
+        2u64 => res_u32(own_release(mut state, oid))
+        3u64 => { // GetElementCount
+            if !can_write(state, a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, state.collections[bidx].count)
+            res_i32(S_OK)
+        }
+        4u64 => { // GetElement
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let idx = a.u32(1u64)
+            if idx >= state.collections[bidx].count { return res_i32(E_INVALIDARG) }
+            let at = collection_partition_point(state.collections[bidx].entries.view_of(), idx)
+            if at < state.collections[bidx].entries.len() && state.collections[bidx].entries[at].0 == idx {
+                let p = state.collections[bidx].entries[at].1
+                com_add_ref(mut state, p)
+                let _ = guest_wr_u64(a.r8, p)
+                return res_i32(S_OK)
+            }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            res_i32(E_UNEXPECTED)
+        }
+        5u64 => { // AddElement
+            let idx = state.collections[bidx].count
+            res_i32(collection_insert_at(mut state, bidx, idx, a.rdx))
+        }
+        6u64 => { // RemoveElement
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let idx = a.u32(1u64)
+            if idx >= state.collections[bidx].count { return res_i32(E_INVALIDARG) }
+            let at = collection_partition_point(state.collections[bidx].entries.view_of(), idx)
+            let old_len = state.collections[bidx].entries.len()
+            let removed_ptr: u64 = 0u64
+            let updated: Vec<(u32, u64)> = Vec.with_capacity(old_len)
+            for k in 0u64..at { updated.push(state.collections[bidx].entries[k]) }
+            let start = if at < old_len && state.collections[bidx].entries[at].0 == idx {
+                removed_ptr = state.collections[bidx].entries[at].1
+                at + 1u64
+            } else { at }
+            for k in start..old_len {
+                let e = state.collections[bidx].entries[k]
+                updated.push((e.0 - 1u32, e.1))
+            }
+            state.collections[bidx].entries = move updated
+            state.collections[bidx].count -= 1u32
+            let _ = guest_wr_u64(a.r8, removed_ptr)
+            res_i32(S_OK)
+        }
+        7u64 => res_i32(collection_insert_at(mut state, bidx, a.u32(1u64), a.r8)) // InsertElementAt
+        8u64 => { // RemoveAllElements
+            let items: Vec<u64> = Vec.new()
+            for k in 0u64..state.collections[bidx].entries.len() {
+                items.push(state.collections[bidx].entries[k].1)
+            }
+            state.collections[bidx].entries.clear()
+            state.collections[bidx].count = 0u32
+            for k in 0u64..items.len() {
+                if items[k] != 0u64 { com_release(mut state, items[k]) }
+            }
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `mfplat.dll!MFCreateCollection(ppIMFCollection)`.
+pub fn mf_create_collection(
+    mut state: MfplatCoreState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_write(state, out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let bidx = state.collections.len().to_u32()
+    state.collections.push(CollectionBody { alive: true, count: 0u32, entries: Vec.new() })
+    let .Some((_, pva)) = create_com_object(mut state, OBJ_COLLECTION, FACE_COLLECTION, 0u32, bidx) else {
+        state.collections[bidx.to_u64()].alive = false
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, pva)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IPropertyStore & CreatePropertyStore
+// ---------------------------------------------------------------------------
+
+priv fn clear_pv_raw_vec(
+    mut state: MfplatCoreState, raw: [u8]
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if raw.len() != PROPVARIANT_SIZE { return }
+    let sc = alloc_scratch(mut state, PROPVARIANT_SIZE)
+    if sc == 0u64 { return }
+    let _ = guest_write_slice(sc, raw)
+    clear_propvariant_local(mut state, sc)
+    free_scratch(mut state, sc)
+}
+
+priv fn checked_read_pkey(
+    state: MfplatCoreState, addr: u64
+) -> Option<PropertyKey> needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if !can_read(state, addr, 20u64) { return .None }
+    let .Some(fmtid) = checked_read_guid(state, addr) else { return .None }
+    let pid = port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+    .Some(PropertyKey { fmtid, pid })
+}
+
+priv fn prop_store_body_destroy(
+    mut state: MfplatCoreState, bidx: u32
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let i = bidx.to_u64()
+    if i >= state.prop_stores.len() || !state.prop_stores[i].alive { return }
+    state.prop_stores[i].alive = false
+    let raws: Vec<Vec<u8>> = Vec.new()
+    for k in 0u64..state.prop_stores[i].entries.len() {
+        raws.push(clone_u8_vec(state.prop_stores[i].entries[k].pv_raw.view_of()))
+    }
+    state.prop_stores[i].entries.clear()
+    for k in 0u64..raws.len() { clear_pv_raw_vec(mut state, raws[k].view_of()) }
+}
+
+priv fn dispatch_prop_store_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_POINTER) }
+    if fe.face_kind != FACE_PROP_STORE { return res_i32(E_INVALIDARG) }
+    let oid = fe.obj_id
+    let bidx = state.objects[oid.to_u64()].body_idx.to_u64()
+    match slot {
+        0u64 => {
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = checked_read_guid(state, a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_STORE {
+                res_i32(qi_write(mut state, oid, state.objects[oid.to_u64()].primary_va, a.r8))
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => res_u32(own_add_ref(mut state, oid))
+        2u64 => res_u32(own_release(mut state, oid))
+        3u64 => { // GetCount
+            if !can_write(state, a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, state.prop_stores[bidx].entries.len().to_u32())
+            res_i32(S_OK)
+        }
+        4u64 => { // GetAt
+            if !can_write(state, a.r8, 20u64) { return res_i32(E_POINTER) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= state.prop_stores[bidx].entries.len() { return res_i32(E_INVALIDARG) }
+            let pk = state.prop_stores[bidx].entries[idx].key
+            let _ = checked_write_guid(state, a.r8, pk.fmtid)
+            let _ = guest_wr_u32(a.r8 + 16u64, pk.pid)
+            res_i32(S_OK)
+        }
+        5u64 => { // GetValue
+            if !can_write(state, a.r8, PROPVARIANT_SIZE) { return res_i32(E_POINTER) }
+            let _ = guest_zero(a.r8, PROPVARIANT_SIZE)
+            let .Some(pk) = checked_read_pkey(state, a.rdx) else { return res_i32(E_POINTER) }
+            for k in 0u64..state.prop_stores[bidx].entries.len() {
+                if state.prop_stores[bidx].entries[k].key == pk {
+                    let raw = clone_u8_vec(state.prop_stores[bidx].entries[k].pv_raw.view_of())
+                    return res_i32(match deep_copy_propvariant_bytes(mut state, raw.view_of()) {
+                        .Ok(c) => {
+                            let _ = guest_write_slice(a.r8, c.view_of())
+                            S_OK
+                        }
+                        .Err(hr) => hr
+                    })
+                }
+            }
+            res_i32(S_OK)
+        }
+        6u64 => { // SetValue
+            let .Some(pk) = checked_read_pkey(state, a.rdx) else { return res_i32(E_POINTER) }
+            let .Some(raw) = checked_read_vec(state, a.r8, PROPVARIANT_SIZE) else { return res_i32(E_POINTER) }
+            let vt = rd_u16_le(raw.view_of(), 0u64)
+            let found_idx: Option<u64> = .None
+            for k in 0u64..state.prop_stores[bidx].entries.len() {
+                if state.prop_stores[bidx].entries[k].key == pk {
+                    found_idx = .Some(k)
+                    break
+                }
+            }
+            if vt == VT_EMPTY {
+                if found_idx is .Some(fi) {
+                    let old = clone_u8_vec(state.prop_stores[bidx].entries[fi].pv_raw.view_of())
+                    let _ = try { state.prop_stores[bidx].entries.remove(fi)? } catch {
+                        NotFound => PropStoreEntry { key: pk, pv_raw: Vec.new() }
+                    }
+                    clear_pv_raw_vec(mut state, old.view_of())
+                }
+                return res_i32(S_OK)
+            }
+            let copied = match deep_copy_propvariant_bytes(mut state, raw.view_of()) {
+                .Ok(c) => move c
+                .Err(hr) => return res_i32(hr)
+            }
+            if found_idx is .Some(fi) {
+                let old = clone_u8_vec(state.prop_stores[bidx].entries[fi].pv_raw.view_of())
+                state.prop_stores[bidx].entries[fi].pv_raw = move copied
+                clear_pv_raw_vec(mut state, old.view_of())
+            } else {
+                state.prop_stores[bidx].entries.push(PropStoreEntry { key: pk, pv_raw: move copied })
+            }
+            res_i32(S_OK)
+        }
+        7u64 => res_i32(S_OK) // Commit
+        _ => .Unimplemented
+    }
+}
+
+/// `mfplat.dll!CreatePropertyStore(ppStore)`.
+pub fn mf_create_property_store(
+    mut state: MfplatCoreState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !can_write(state, out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if MfplatCoreHost.create_external_property_store() is .Handled { hr, ptr } {
+        if hr >= 0i32 { let _ = guest_wr_u64(out_va, ptr) }
+        return hr
+    }
+    let bidx = state.prop_stores.len().to_u32()
+    state.prop_stores.push(PropStoreBody { alive: true, entries: Vec.new() })
+    let .Some((_, pva)) = create_com_object(mut state, OBJ_PROP_STORE, FACE_PROP_STORE, 0u32, bidx) else {
+        state.prop_stores[bidx.to_u64()].alive = false
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, pva)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IMFSample / IMFTrackedSample & MFCreateTrackedSample
+// ---------------------------------------------------------------------------
+
+priv fn tracked_sample_try_recycle(
+    mut state: MfplatCoreState, oid: u32, bidx: u32
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let i = bidx.to_u64()
+    if i >= state.tracked_samples.len() || !state.tracked_samples[i].alive { return false }
+    let cb = state.tracked_samples[i].alloc_cb_va
+    if cb == 0u64 { return false }
+    let st = state.tracked_samples[i].alloc_state_va
+    let is_self = state.tracked_samples[i].alloc_state_is_self
+    state.tracked_samples[i].alloc_cb_va = 0u64
+    state.tracked_samples[i].alloc_state_va = 0u64
+    state.tracked_samples[i].alloc_state_is_self = false
+    let base_va = state.objects[oid.to_u64()].primary_va
+    state.objects[oid.to_u64()].refcount = 1u32
+    let ar_opt = create_async_result_local(mut state, base_va, cb, st)
+    com_release(mut state, cb)
+    if !is_self && st != 0u64 { com_release(mut state, st) }
+    if ar_opt is .Some((_, ar_va)) {
+        let _ = mf_invoke_callback(mut state, ar_va)
+        com_release(mut state, ar_va)
+    }
+    // Drop the temporary ref; if the async result kept the sample alive it stays alive,
+    // otherwise this tears it down cleanly (alloc_cb_va is now 0).
+    let _ = own_release(mut state, oid)
+    true
+}
+
+priv fn tracked_sample_body_destroy(
+    mut state: MfplatCoreState, bidx: u32
+) needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let i = bidx.to_u64()
+    if i >= state.tracked_samples.len() || !state.tracked_samples[i].alive { return }
+    state.tracked_samples[i].alive = false
+    let bufs: Vec<u64> = Vec.new()
+    for k in 0u64..state.tracked_samples[i].buffers.len() {
+        bufs.push(state.tracked_samples[i].buffers[k])
+    }
+    state.tracked_samples[i].buffers.clear()
+    let cb = state.tracked_samples[i].alloc_cb_va
+    let st = state.tracked_samples[i].alloc_state_va
+    let is_self = state.tracked_samples[i].alloc_state_is_self
+    state.tracked_samples[i].alloc_cb_va = 0u64
+    state.tracked_samples[i].alloc_state_va = 0u64
+    if cb != 0u64 { com_release(mut state, cb) }
+    if !is_self && st != 0u64 { com_release(mut state, st) }
+    for k in 0u64..bufs.len() {
+        if bufs[k] != 0u64 { com_release(mut state, bufs[k]) }
+    }
+}
+
+priv fn dispatch_sample_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
+    if fe.face_kind != FACE_SAMPLE { return res_i32(E_INVALIDARG) }
+    let oid = fe.obj_id
+    let aidx = state.objects[oid.to_u64()].attr_idx
+    if slot < 33u64 { return dispatch_attr_slot(mut state, oid, aidx, slot, a) }
+    let bidx = state.objects[oid.to_u64()].body_idx.to_u64()
+    match slot {
+        33u64 => { // GetSampleFlags
+            if !can_write(state, a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, state.tracked_samples[bidx].flags)
+            res_i32(S_OK)
+        }
+        34u64 => { // SetSampleFlags
+            state.tracked_samples[bidx].flags = a.u32(1u64)
+            res_i32(S_OK)
+        }
+        35u64 => { // GetSampleTime
+            if !can_write(state, a.rdx, 8u64) { return res_i32(E_POINTER) }
+            if !state.tracked_samples[bidx].has_time { return res_i32(MF_E_NO_SAMPLE_TIMESTAMP) }
+            let _ = guest_wr_u64(a.rdx, state.tracked_samples[bidx].time_hns.cast_unsigned())
+            res_i32(S_OK)
+        }
+        36u64 => { // SetSampleTime
+            state.tracked_samples[bidx].has_time = true
+            state.tracked_samples[bidx].time_hns = a.rdx.cast_signed()
+            res_i32(S_OK)
+        }
+        37u64 => { // GetSampleDuration
+            if !can_write(state, a.rdx, 8u64) { return res_i32(E_POINTER) }
+            if !state.tracked_samples[bidx].has_duration { return res_i32(MF_E_NO_SAMPLE_DURATION) }
+            let _ = guest_wr_u64(a.rdx, state.tracked_samples[bidx].duration_hns.cast_unsigned())
+            res_i32(S_OK)
+        }
+        38u64 => { // SetSampleDuration
+            state.tracked_samples[bidx].has_duration = true
+            state.tracked_samples[bidx].duration_hns = a.rdx.cast_signed()
+            res_i32(S_OK)
+        }
+        39u64 => { // GetBufferCount
+            if !can_write(state, a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, state.tracked_samples[bidx].buffers.len().to_u32())
+            res_i32(S_OK)
+        }
+        40u64 => { // GetBufferByIndex
+            if !can_write(state, a.r8, 8u64) { return res_i32(E_POINTER) }
+            let idx = a.u32(1u64).to_u64()
+            if idx >= state.tracked_samples[bidx].buffers.len() { return res_i32(E_INVALIDARG) }
+            let b = state.tracked_samples[bidx].buffers[idx]
+            com_add_ref(mut state, b)
+            let _ = guest_wr_u64(a.r8, b)
+            res_i32(S_OK)
+        }
+        41u64 => { // ConvertToContiguousBuffer
+            if !can_write(state, a.rdx, 8u64) { return res_i32(E_POINTER) }
+            if state.tracked_samples[bidx].buffers.len() == 1u64 {
+                let b = state.tracked_samples[bidx].buffers[0u64]
+                com_add_ref(mut state, b)
+                let _ = guest_wr_u64(a.rdx, b)
+                return res_i32(S_OK)
+            }
+            res_i32(E_NOTIMPL)
+        }
+        42u64 => { // AddBuffer
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            com_add_ref(mut state, a.rdx)
+            state.tracked_samples[bidx].buffers.push(a.rdx)
+            res_i32(S_OK)
+        }
+        43u64 => { // RemoveBufferByIndex
+            let idx = a.u32(1u64).to_u64()
+            if idx >= state.tracked_samples[bidx].buffers.len() { return res_i32(E_INVALIDARG) }
+            let b = state.tracked_samples[bidx].buffers[idx]
+            let _ = try { state.tracked_samples[bidx].buffers.remove(idx)? } catch { NotFound => 0u64 }
+            com_release(mut state, b)
+            res_i32(S_OK)
+        }
+        44u64 => { // RemoveAllBuffers
+            let bufs: Vec<u64> = Vec.new()
+            for k in 0u64..state.tracked_samples[bidx].buffers.len() {
+                bufs.push(state.tracked_samples[bidx].buffers[k])
+            }
+            state.tracked_samples[bidx].buffers.clear()
+            for k in 0u64..bufs.len() { com_release(mut state, bufs[k]) }
+            res_i32(S_OK)
+        }
+        45u64 => { // GetTotalLength
+            if !can_write(state, a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let bufs: Vec<u64> = Vec.new()
+            for k in 0u64..state.tracked_samples[bidx].buffers.len() {
+                bufs.push(state.tracked_samples[bidx].buffers[k])
+            }
+            let sc = alloc_scratch(mut state, 4u64)
+            if sc == 0u64 { return res_i32(E_OUTOFMEMORY) }
+            let total: u32 = 0u32
+            for k in 0u64..bufs.len() {
+                let hr = call_com1(mut state, bufs[k], 5u64, sc) // IMFMediaBuffer::GetCurrentLength
+                if hr < 0i32 {
+                    free_scratch(mut state, sc)
+                    return res_i32(hr)
+                }
+                let n = port_guest_mem.GuestMemSys.rd_u32(sc)
+                let .Some(sum) = checked_add32(total, n) else {
+                    free_scratch(mut state, sc)
+                    return res_i32(E_OUTOFMEMORY)
+                }
+                total = sum
+            }
+            free_scratch(mut state, sc)
+            let _ = guest_wr_u32(a.rdx, total)
+            res_i32(S_OK)
+        }
+        46u64 => res_i32(if a.rdx == 0u64 { E_POINTER } else { E_NOTIMPL }) // CopyToBuffer
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_tracked_vt(
+    mut state: MfplatCoreState, slot: u64, a: Win64Args
+) -> MfplatCoreOutcome needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(fe) = lookup_face(state, a.rcx) else { return res_i32(E_INVALIDARG) }
+    if fe.face_kind != FACE_TRACKED { return res_i32(E_INVALIDARG) }
+    let oid = fe.obj_id
+    let bidx = state.objects[oid.to_u64()].body_idx.to_u64()
+    match slot {
+        0u64 => res_i32(qi_common_object(mut state, oid, a.rdx, a.r8))
+        1u64 => res_u32(own_add_ref(mut state, oid))
+        2u64 => res_u32(own_release(mut state, oid))
+        3u64 => { // SetAllocator(pSampleAllocator, pUnkState)
+            if state.tracked_samples[bidx].alloc_cb_va != 0u64 {
+                return res_i32(MF_E_NOTACCEPTING)
+            }
+            let cb = a.rdx
+            let st = a.r8
+            if cb == 0u64 { return res_i32(S_OK) }
+            let base_va = state.objects[oid.to_u64()].primary_va
+            let is_self = st == base_va || st == a.rcx
+            com_add_ref(mut state, cb)
+            if st != 0u64 && !is_self { com_add_ref(mut state, st) }
+            if state.tracked_samples[bidx].alloc_cb_va != 0u64 {
+                com_release(mut state, cb)
+                if st != 0u64 && !is_self { com_release(mut state, st) }
+                return res_i32(MF_E_NOTACCEPTING)
+            }
+            state.tracked_samples[bidx].alloc_cb_va = cb
+            state.tracked_samples[bidx].alloc_state_va = st
+            state.tracked_samples[bidx].alloc_state_is_self = is_self
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `mfplat.dll!MFCreateTrackedSample(ppMFSample)`.
+pub fn mf_create_tracked_sample(
+    mut state: MfplatCoreState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if MfplatCoreHost.create_external_tracked_sample() is .Handled { hr, ptr } {
+        if hr >= 0i32 { let _ = guest_wr_u64(out_va, ptr) }
+        return hr
+    }
+    let aidx = alloc_attr_store(mut state)
+    let bidx = state.tracked_samples.len().to_u32()
+    state.tracked_samples.push(TrackedSampleBody {
+        alive: true, tracked_face_va: 0u64, flags: 0u32,
+        has_time: false, time_hns: 0i64, has_duration: false, duration_hns: 0i64,
+        buffers: Vec.new(), alloc_cb_va: 0u64, alloc_state_va: 0u64, alloc_state_is_self: false
+    })
+    let .Some((oid, _)) = create_com_object(mut state, OBJ_TRACKED_SAMPLE, FACE_SAMPLE, aidx, bidx) else {
+        attr_store_destroy(mut state, aidx)
+        state.tracked_samples[bidx.to_u64()].alive = false
+        return E_OUTOFMEMORY
+    }
+    let .Some(tva) = attach_com_face(mut state, oid, FACE_TRACKED, 0u32) else {
+        let _ = own_release(mut state, oid)
+        return E_OUTOFMEMORY
+    }
+    state.tracked_samples[bidx.to_u64()].tracked_face_va = tva
+    let _ = guest_wr_u64(out_va, tva)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// MFCreateURLFromPath & MFCreatePathFromURL
+// ---------------------------------------------------------------------------
+
+priv fn is_url_scheme_char(u: u16, first: bool) -> bool {
+    let alpha = (u >= 65u16 && u <= 90u16) || (u >= 97u16 && u <= 122u16)
+    if first { return alpha }
+    alpha || (u >= 48u16 && u <= 57u16) || u == 43u16 || u == 45u16 || u == 46u16
+}
+
+priv fn has_url_scheme(units: [u16]) -> bool {
+    if units.len() < 3u64 || !is_url_scheme_char(units[0u64], true) { return false }
+    for i in 1u64..units.len() {
+        let u = units[i]
+        if u == 58u16 { return i >= 2u64 } // exclude 1-letter drive "C:"
+        if !is_url_scheme_char(u, false) { return false }
+    }
+    false
+}
+
+priv fn hex_digit_u16(n: u8) -> u16 {
+    let d = n & 0xFu8
+    if d < 10u8 { (48u8 + d).to_u16() } else { (65u8 + (d - 10u8)).to_u16() }
+}
+
+priv fn parse_hex_nibble(u: u16) -> Option<u8> {
+    if u >= 48u16 && u <= 57u16 { return .Some((u - 48u16).to_u8()) }
+    if u >= 65u16 && u <= 70u16 { return .Some((u - 55u16).to_u8()) }
+    if u >= 97u16 && u <= 102u16 { return .Some((u - 87u16).to_u8()) }
+    .None
+}
+
+priv fn fallback_url_from_path(units: [u16]) -> (i32, Vec<u16>) {
+    if has_url_scheme(units) {
+        return (S_FALSE, clone_u16_vec(units))
+    }
+    let out: Vec<u16> = Vec.with_capacity(units.len() + 16u64)
+    let start: u64 = 0u64
+    let is_unc = units.len() >= 2u64 && units[0u64] == 92u16 && units[1u64] == 92u16
+    let pfx = if is_unc { utf8_to_utf16("file://") } else { utf8_to_utf16("file:///") }
+    if is_unc { start = 2u64 }
+    for i in 0u64..pfx.len() { out.push(pfx[i]) }
+    for i in start..units.len() {
+        let u = units[i]
+        if u == 92u16 {
+            out.push(47u16)
+        } else if u == 32u16 || u == 37u16 || u == 35u16 || u == 63u16 || u == 91u16 || u == 93u16 || u == 34u16 || u < 32u16 {
+            out.push(37u16)
+            out.push(hex_digit_u16((u >> 4u16).to_u8()))
+            out.push(hex_digit_u16((u & 0xFu16).to_u8()))
+        } else {
+            out.push(u)
+        }
+    }
+    (S_OK, move out)
+}
+
+priv fn fallback_path_from_url(units: [u16]) -> Result<Vec<u16>, i32> {
+    let s = utf16_to_utf8_lossy(units)
+    if s.len() < 5u64 || !ascii_eq_ignore_case(s[0u64..5u64].clone(), "file:") {
+        return .Err(E_INVALIDARG)
+    }
+    let i: u64 = 5u64
+    let slashes: u64 = 0u64
+    while i < units.len() && (units[i] == 47u16 || units[i] == 92u16) {
+        slashes += 1u64
+        i += 1u64
+    }
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    if slashes == 2u64 {
+        // UNC path file://server/share -> \\server\share (unless file://localhost/...)
+        let lh = utf8_to_utf16("localhost/")
+        let is_lh = units.len() >= i + 10u64
+        if is_lh {
+            for k in 0u64..10u64 {
+                let ca = units[i + k]
+                let la = if ca >= 65u16 && ca <= 90u16 { ca + 32u16 } else { ca }
+                if la != lh[k] {
+                    is_lh = false
+                    break
+                }
+            }
+        }
+        if is_lh {
+            i += 10u64
+        } else {
+            out.push(92u16)
+            out.push(92u16)
+        }
+    }
+    while i < units.len() {
+        let u = units[i]
+        if u == 37u16 && i + 2u64 < units.len() {
+            if parse_hex_nibble(units[i + 1u64]) is .Some(hi) {
+                if parse_hex_nibble(units[i + 2u64]) is .Some(lo) {
+                    let b = (hi << 4u8) | lo
+                    out.push(if b == 47u8 { 92u16 } else { b.to_u16() })
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(if u == 47u16 { 92u16 } else { u })
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn alloc_wide_out(
+    mut state: MfplatCoreState, units: [u16], out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    let .Some(bytes) = checked_mul64(units.len() + 1u64, 2u64) else { return E_OUTOFMEMORY }
+    let dst = cotask_alloc(mut state, bytes)
+    if dst == 0u64 { return E_OUTOFMEMORY }
+    let _ = write_wstr_z(dst, units)
+    let _ = guest_wr_u64(out_va, dst)
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateURLFromPath(pwszFilePath, ppwszFileURL)`.
+pub fn mf_create_url_from_path(
+    mut state: MfplatCoreState, path_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
+    if path_va == 0u64 { return E_INVALIDARG }
+    let units = match read_wstr_units(state, path_va, INTERNET_MAX_URL_LENGTH + 1u64) {
+        .Ok(u) => move u
+        .Err(code) => return hresult_from_win32(code)
+    }
+    let (hr, result_units) = match MfplatCoreHost.url_create_from_path(units.view_of()) {
+        .Some(.Ok(pair)) => move pair
+        .Some(.Err(e)) => return e
+        .None => fallback_url_from_path(units.view_of())
+    }
+    let hr_alloc = alloc_wide_out(mut state, result_units.view_of(), out_va)
+    if hr_alloc < 0i32 { hr_alloc } else { hr }
+}
+
+/// `mfplat.dll!MFCreatePathFromURL(pwszFileURL, ppwszFilePath)`.
+pub fn mf_create_path_from_url(
+    mut state: MfplatCoreState, url_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if url_va == 0u64 || out_va == 0u64 || !can_write(state, out_va, 8u64) { return E_POINTER }
+    let units = match read_wstr_units(state, url_va, INTERNET_MAX_URL_LENGTH + 1u64) {
+        .Ok(u) => move u
+        .Err(_) => return E_POINTER
+    }
+    let result_units = match MfplatCoreHost.path_create_from_url(units.view_of()) {
+        .Some(.Ok(u)) => move u
+        .Some(.Err(e)) => return e
+        .None => match fallback_path_from_url(units.view_of()) {
+            .Ok(u) => move u
+            .Err(e) => return e
+        }
+    }
+    if result_units.len() + 1u64 > MAX_PATH_CHARS { return E_POINTER }
+    alloc_wide_out(mut state, result_units.view_of(), out_va)
+}
+
+// ---------------------------------------------------------------------------
+// MFRegisterLocalSchemeHandler & MFRegisterLocalByteStreamHandler
+// ---------------------------------------------------------------------------
+
+/// `mfplat.dll!MFRegisterLocalSchemeHandler(szScheme, pActivate)`.
+pub fn mf_register_local_scheme_handler(
+    mut state: MfplatCoreState, scheme_va: u64, activate_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if scheme_va == 0u64 || activate_va == 0u64 { return E_INVALIDARG }
+    let .Ok(scheme) = read_wstr_lossy(state, scheme_va, 1024u64) else { return E_POINTER }
+    if MfplatCoreHost.register_local_scheme_handler(scheme, activate_va) is .Handled(hr) {
+        return hr
+    }
+    com_add_ref(mut state, activate_va)
+    state.local_handlers.push(LocalHandlerEntry {
+        is_scheme: true, scheme: .Some(move scheme), extension: .None, mime: .None, activate_va
+    })
+    S_OK
+}
+
+/// `mfplat.dll!MFRegisterLocalByteStreamHandler(szFileExtension, szMimeType, pActivate)`.
+pub fn mf_register_local_byte_stream_handler(
+    mut state: MfplatCoreState, ext_va: u64, mime_va: u64, activate_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatCoreHost } {
+    if (ext_va == 0u64 && mime_va == 0u64) || activate_va == 0u64 { return E_INVALIDARG }
+    let ext: Option<str> = if ext_va == 0u64 {
+        .None
+    } else {
+        let .Ok(s) = read_wstr_lossy(state, ext_va, 1024u64) else { return E_POINTER }
+        .Some(move s)
+    }
+    let mime: Option<str> = if mime_va == 0u64 {
+        .None
+    } else {
+        let .Ok(s) = read_wstr_lossy(state, mime_va, 1024u64) else { return E_POINTER }
+        .Some(move s)
+    }
+    let ext_clone: Option<str> = match ext {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let mime_clone: Option<str> = match mime {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    if MfplatCoreHost.register_local_byte_stream_handler(ext_clone, mime_clone, activate_va) is .Handled(hr) {
+        return hr
+    }
+    com_add_ref(mut state, activate_va)
+    state.local_handlers.push(LocalHandlerEntry {
+        is_scheme: false, scheme: .None, extension: move ext, mime: move mime, activate_va
+    })
+    S_OK
+}
