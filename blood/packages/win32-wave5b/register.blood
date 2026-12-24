@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Ordered `DllRegistry` population, eager `DataPtr` initialization (`0x96` and
+/// `0x98`), `FlatExportTable` construction with exact `data_size` metadata, and
+/// reverse-order teardown for `win32_wave5b` (`0x88..0x9C`).
+namespace win32_wave5b
+
+/// Register all 21 Wave W5b packages into `reg` in strict slot order
+/// (`0x88..0x9C`), using the eagerly initialized states for `0x96` (5 vftable
+/// `DataPtr`s) and `0x98` (5 `avifil32.dll` GUID `DataPtr`s).
+///
+/// Uses `win32_t3_dshow_vfw_2.register_all_exports` (not opt-in
+/// `register_avifil32_replacements`) and standard `register_exports` on `0x88`
+/// (not opt-in `register_soft_oal_exports`).
+priv fn register_all_wave5b(
+    mut reg: win32_abi_core.DllRegistry,
+    mut mf4: win32_t3_mf_codecs_4.MfCodecs4State,
+    dv2: win32_t3_dshow_vfw_2.DshowVfw2State,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_fmod_openal_ext.register_exports(mut reg)
+    let _ = win32_pdh_perf_ext.register_exports(mut reg)
+    let _ = win32_urlmon_hlink_ext.register_exports(mut reg)
+    let _ = win32_t3_winrt_1.register_exports(mut reg)
+    let _ = win32_t3_winrt_2.register_exports(mut reg)
+    let _ = win32_t3_winrt_3.register_exports(mut reg)
+    let _ = win32_t3_gfx_1.register_exports(mut reg)
+    let _ = win32_t3_gfx_2.register_exports(mut reg)
+    let _ = win32_t3_gfx_3.register_exports(mut reg)
+    let _ = win32_t3_print_img_1.register_exports(mut reg)
+    let _ = win32_t3_print_img_2.register_exports(mut reg)
+    let _ = win32_t3_mf_codecs_1.register_exports(mut reg)
+    let _ = win32_t3_mf_codecs_2.register_exports(mut reg)
+    let _ = win32_t3_mf_codecs_3.register_exports(mut reg)
+    let _ = win32_t3_mf_codecs_4.register_all(mut mf4, mut reg)
+    let _ = win32_t3_dshow_vfw_1.register_exports(mut reg)
+    let _ = win32_t3_dshow_vfw_2.register_all_exports(mut reg, dv2)
+    let _ = win32_t3_audio_dm_1.register_exports(mut reg)
+    let _ = win32_t3_audio_dm_2.register_exports(mut reg)
+    let _ = win32_t3_audio_dm_3.register_exports(mut reg)
+    let _ = win32_t3_gaming_1.register_exports(mut reg)
+}
+
+/// Annotate exact byte sizes for all 10 `DataPtr` exports (`5` in `0x96`, `5`
+/// in `0x98`). Returns `false` if any expected `DataPtr` is missing or invalid.
+priv fn annotate_data_sizes(
+    mut exports: port_wave_abi.FlatExportTable,
+    mf4: win32_t3_mf_codecs_4.MfCodecs4State,
+    dv2: win32_t3_dshow_vfw_2.DshowVfw2State,
+) -> bool {
+    let mf4_data = win32_t3_mf_codecs_4.data_exports(mf4)
+    if mf4_data.len() != win32_t3_mf_codecs_4.DATA_EXPORT_COUNT {
+        return false
+    }
+    for d in mf4_data {
+        if d.va == 0u64 || d.size == 0u64 {
+            return false
+        }
+        if !exports.set_data_size(d.dll, d.name, d.va, d.size) {
+            return false
+        }
+    }
+
+    let dv2_data = win32_t3_dshow_vfw_2.data_exports(dv2)
+    if dv2_data.len() != win32_t3_dshow_vfw_2.DATA_EXPORT_COUNT {
+        return false
+    }
+    for d in dv2_data {
+        if d.va == 0u64 {
+            return false
+        }
+        // Each `avifil32.dll` data export is a 16-byte `GUID` laid out at
+        // 16-byte offsets (`+0x00..+0x40`) in `DshowVfw2State.ro`.
+        if !exports.set_data_size(d.dll, d.name, d.va, GUID_BYTE_SIZE) {
+            return false
+        }
+    }
+    true
+}
+
+/// Eagerly construct `0x96` and `0x98`, register all 21 packages into a fresh
+/// `DllRegistry`, flatten to `FlatExportTable`, and return `Wave5bState` with
+/// the other 19 package slots empty (`[]`). Cleans up eager states on failure.
+priv fn create_wave5b_state() -> Option<Wave5bState> needs { port_guest_mem.GuestMemSys } {
+    let mf4 = win32_t3_mf_codecs_4.MfCodecs4State.new()
+    let .Ok(dv2) = try win32_t3_dshow_vfw_2.DshowVfw2State.new() else {
+        mf4.destroy()
+        return .None
+    }
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_all_wave5b(mut reg, mut mf4, dv2)
+    let exports = port_wave_abi.FlatExportTable.from_registry(reg)
+    if !annotate_data_sizes(mut exports, mf4, dv2) {
+        dv2.destroy()
+        mf4.destroy()
+        return .None
+    }
+
+    let v_mf4: Vec<win32_t3_mf_codecs_4.MfCodecs4State> = []
+    v_mf4.push(move mf4)
+    let v_dv2: Vec<win32_t3_dshow_vfw_2.DshowVfw2State> = []
+    v_dv2.push(move dv2)
+
+    .Some(Wave5bState {
+        exports: move exports
+        fmod_openal_ext: []
+        pdh_perf_ext: []
+        urlmon_hlink_ext: []
+        winrt_1: []
+        winrt_2: []
+        winrt_3: []
+        gfx_1: []
+        gfx_2: []
+        gfx_3: []
+        print_img_1: []
+        print_img_2: []
+        mf_codecs_1: []
+        mf_codecs_2: []
+        mf_codecs_3: []
+        mf_codecs_4: move v_mf4
+        dshow_vfw_1: []
+        dshow_vfw_2: move v_dv2
+        audio_dm_1: []
+        audio_dm_2: []
+        audio_dm_3: []
+        gaming_1: []
+    })
+}
+
+/// Destroy every initialized package state in strict reverse slot order (`0x9C..0x88`).
+priv fn destroy_wave5b_state(mut st: Wave5bState) needs { port_guest_mem.GuestMemSys } {
+    if !st.gaming_1.is_empty() { st.gaming_1[0].destroy() }
+    if !st.audio_dm_3.is_empty() { st.audio_dm_3[0].destroy() }
+    if !st.audio_dm_2.is_empty() { st.audio_dm_2[0].destroy() }
+    if !st.audio_dm_1.is_empty() { st.audio_dm_1[0].destroy() }
+    if !st.dshow_vfw_2.is_empty() { st.dshow_vfw_2[0].destroy() }
+    if !st.dshow_vfw_1.is_empty() { st.dshow_vfw_1[0].destroy() }
+    if !st.mf_codecs_4.is_empty() { st.mf_codecs_4[0].destroy() }
+    if !st.mf_codecs_3.is_empty() { st.mf_codecs_3[0].destroy() }
+    if !st.mf_codecs_2.is_empty() { st.mf_codecs_2[0].destroy() }
+    if !st.mf_codecs_1.is_empty() { st.mf_codecs_1[0].destroy() }
+    if !st.print_img_2.is_empty() { st.print_img_2[0].destroy() }
+    if !st.print_img_1.is_empty() { st.print_img_1[0].destroy() }
+    if !st.gfx_3.is_empty() { st.gfx_3[0].destroy() }
+    if !st.gfx_2.is_empty() { st.gfx_2[0].destroy() }
+    if !st.gfx_1.is_empty() { st.gfx_1[0].destroy() }
+    if !st.winrt_3.is_empty() { st.winrt_3[0].destroy() }
+    if !st.winrt_2.is_empty() { st.winrt_2[0].destroy() }
+    if !st.winrt_1.is_empty() { st.winrt_1[0].destroy() }
+    if !st.urlmon_hlink_ext.is_empty() { st.urlmon_hlink_ext[0].destroy() }
+    if !st.pdh_perf_ext.is_empty() { st.pdh_perf_ext[0].destroy() }
+    if !st.fmod_openal_ext.is_empty() { st.fmod_openal_ext[0].destroy() }
+}

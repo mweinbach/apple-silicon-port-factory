@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Lazy per-package Win64/XMM dispatchers and slot-based fast-path router for
+/// `win32_wave5b` (`0x88..0x9C`).
+///
+/// Each dispatcher operates directly on its 0-or-1 `Vec<T>` slot, lazily
+/// instantiating on first call (returning `WAVE_STATUS_FAULT` on fallible `.new()`
+/// error) and calling the package's `dispatch_va` / `dispatch_va_xmm` helper,
+/// which provides that package's fail-closed, page-probed `*Host.Unavailable`.
+namespace win32_wave5b
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn init_fault() -> port_wave_abi.WaveCallReply {
+    port_wave_abi.WaveCallReply.fault(EXIT_FAULT)
+}
+
+priv fn reply_opt_u64(res: Option<u64>) -> port_wave_abi.WaveCallReply {
+    match res {
+        .Some(rax) => port_wave_abi.WaveCallReply.continue_rax(rax)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn reply_xmm(rax: u64, xmm0: u64, returns_xmm0: bool) -> port_wave_abi.WaveCallReply {
+    if returns_xmm0 {
+        port_wave_abi.WaveCallReply.continue_xmm(rax, xmm0, 0u64)
+    } else {
+        port_wave_abi.WaveCallReply.continue_rax(rax)
+    }
+}
+
+priv fn dispatch_0x88(
+    mut s: Vec<win32_fmod_openal_ext.FmodOpenAlExtState>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_fmod_openal_ext.FmodOpenAlExtState.new()) }
+    let a = win32_fmod_openal_ext.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    match win32_fmod_openal_ext.dispatch_va(mut s[0], hc.target_va, a) {
+        .Some(r) => reply_xmm(r.rax, r.xmm0, r.returns_xmm0)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn dispatch_0x89(
+    mut s: Vec<win32_pdh_perf_ext.PdhPerfExtState>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_pdh_perf_ext.PdhPerfExtState.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_pdh_perf_ext.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    a.xmm0 = wa.xmm0_lo
+    a.xmm1 = wa.xmm1_lo
+    a.xmm2 = wa.xmm2_lo
+    a.xmm3 = wa.xmm3_lo
+    match win32_pdh_perf_ext.dispatch_va(mut s[0], hc.target_va, a) {
+        .Some(r) => reply_xmm(r.rax, r.xmm0, r.returns_xmm0)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn dispatch_0x8a(
+    mut s: Vec<win32_urlmon_hlink_ext.UrlmonHlinkState>,
+    hc: port_wave_abi.WaveHostCall,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_urlmon_hlink_ext.UrlmonHlinkState.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_urlmon_hlink_ext.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    reply_opt_u64(win32_urlmon_hlink_ext.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x8b(
+    mut s: Vec<win32_t3_winrt_1.Winrt1State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_winrt_1.Winrt1State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_winrt_1.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    reply_opt_u64(win32_t3_winrt_1.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x8c(
+    mut s: Vec<win32_t3_winrt_2.Win32T3Winrt2State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_winrt_2.Win32T3Winrt2State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_winrt_2.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    reply_opt_u64(win32_t3_winrt_2.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x8d(
+    mut s: Vec<win32_t3_winrt_3.Winrt3State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_winrt_3.Winrt3State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_winrt_3.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo,
+    )
+    reply_opt_u64(win32_t3_winrt_3.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x8e(
+    mut s: Vec<win32_t3_gfx_1.Gfx1State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_gfx_1.Gfx1State.new()) }
+    // `win32_t3_gfx_1.Win64Args.from_regs_xmm` expects `HostCall` `rsp` directly.
+    let a = win32_t3_gfx_1.Win64Args.from_regs_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    match win32_t3_gfx_1.dispatch_va(mut s[0], hc.target_va, a) {
+        .Some(r) => reply_xmm(r.rax, r.xmm0, r.returns_xmm0)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn dispatch_0x8f(
+    mut s: Vec<win32_t3_gfx_2.Gfx2State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_gfx_2.Gfx2State.new()) }
+    let a = win32_t3_gfx_2.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    match win32_t3_gfx_2.dispatch_va(mut s[0], hc.target_va, a) {
+        .Some(r) => reply_xmm(r.rax, r.xmm0, r.returns_xmm0)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn dispatch_0x90(
+    mut s: Vec<win32_t3_gfx_3.Win32T3Gfx3State>,
+    hc: port_wave_abi.WaveHostCall,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_gfx_3.Win32T3Gfx3State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_gfx_3.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    reply_opt_u64(win32_t3_gfx_3.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x91(
+    mut s: Vec<win32_t3_print_img_1.PrintImgState>,
+    hc: port_wave_abi.WaveHostCall,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_print_img_1.PrintImgState.new()) }
+    let a = win32_t3_print_img_1.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    reply_opt_u64(win32_t3_print_img_1.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x92(
+    mut s: Vec<win32_t3_print_img_2.PrintImg2State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_print_img_2.PrintImg2State.new()) }
+    let a = win32_t3_print_img_2.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    let xmm = win32_t3_print_img_2.Win64XmmArgs.new(
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    match win32_t3_print_img_2.dispatch_va_xmm(mut s[0], hc.target_va, a, xmm) {
+        .Some(r) => reply_xmm(r.rax, r.xmm0, r.returns_xmm0)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn dispatch_0x93(
+    mut s: Vec<win32_t3_mf_codecs_1.MfCodecs1State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_mf_codecs_1.MfCodecs1State.new()) }
+    let a = win32_t3_mf_codecs_1.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    a.xmm0 = wa.xmm0_lo
+    a.xmm1 = wa.xmm1_lo
+    a.xmm2 = wa.xmm2_lo
+    a.xmm3 = wa.xmm3_lo
+    reply_opt_u64(win32_t3_mf_codecs_1.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x94(
+    mut s: Vec<win32_t3_mf_codecs_2.MfCodecs2State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_mf_codecs_2.MfCodecs2State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_mf_codecs_2.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    a.xmm0 = wa.xmm0_lo
+    a.xmm1 = wa.xmm1_lo
+    a.xmm2 = wa.xmm2_lo
+    a.xmm3 = wa.xmm3_lo
+    reply_opt_u64(win32_t3_mf_codecs_2.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x95(
+    mut s: Vec<win32_t3_mf_codecs_3.MfCodecs3State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_mf_codecs_3.MfCodecs3State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    // `win32_t3_mf_codecs_3.Win64Args.from_regs_xmm` expects `stack_args_va` (`rsp + 0x20`).
+    let a = win32_t3_mf_codecs_3.Win64Args.from_regs_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.stack_args_va,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    match win32_t3_mf_codecs_3.dispatch_va(mut s[0], hc.target_va, a) {
+        .Some(r) => reply_xmm(r.rax, r.xmm0, r.returns_xmm0)
+        .None => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
+
+priv fn dispatch_0x96(
+    mut s: Vec<win32_t3_mf_codecs_4.MfCodecs4State>,
+    hc: port_wave_abi.WaveHostCall,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_mf_codecs_4.MfCodecs4State.new()) }
+    let a = win32_t3_mf_codecs_4.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    reply_opt_u64(win32_t3_mf_codecs_4.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x97(
+    mut s: Vec<win32_t3_dshow_vfw_1.DshowVfw1State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_dshow_vfw_1.DshowVfw1State.new()) }
+    let a = win32_t3_dshow_vfw_1.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    reply_opt_u64(win32_t3_dshow_vfw_1.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x98(
+    mut s: Vec<win32_t3_dshow_vfw_2.DshowVfw2State>,
+    hc: port_wave_abi.WaveHostCall,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_dshow_vfw_2.DshowVfw2State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_dshow_vfw_2.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    reply_opt_u64(win32_t3_dshow_vfw_2.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x99(
+    mut s: Vec<win32_t3_audio_dm_1.AudioDm1State>,
+    hc: port_wave_abi.WaveHostCall,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_audio_dm_1.AudioDm1State.new()) }
+    let a = win32_t3_audio_dm_1.Win64Args.from_host_call(hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp)
+    reply_opt_u64(win32_t3_audio_dm_1.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x9a(
+    mut s: Vec<win32_t3_audio_dm_2.AudioDm2State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_audio_dm_2.AudioDm2State.new()) }
+    let a = win32_t3_audio_dm_2.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        low_u32(wa.xmm0_lo), low_u32(wa.xmm1_lo), low_u32(wa.xmm2_lo), low_u32(wa.xmm3_lo),
+    )
+    reply_opt_u64(win32_t3_audio_dm_2.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x9b(
+    mut s: Vec<win32_t3_audio_dm_3.AudioDm3State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { s.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+    let a = win32_t3_audio_dm_3.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    reply_opt_u64(win32_t3_audio_dm_3.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+priv fn dispatch_0x9c(
+    mut s: Vec<win32_t3_gaming_1.Gaming1State>,
+    hc: port_wave_abi.WaveHostCall,
+    wa: port_wave_abi.WaveWin64Args,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() {
+        let .Ok(st) = try win32_t3_gaming_1.Gaming1State.new() else { return init_fault() }
+        s.push(move st)
+    }
+    let a = win32_t3_gaming_1.Win64Args.from_host_call_xmm(
+        hc.rcx, hc.rdx, hc.r8, hc.r9, hc.rsp,
+        wa.xmm0_lo, wa.xmm1_lo, wa.xmm2_lo, wa.xmm3_lo,
+    )
+    reply_opt_u64(win32_t3_gaming_1.dispatch_va(mut s[0], hc.target_va, a))
+}
+
+/// Route `req` to the owning slot in `0x88..0x9C`, returning
+/// `WAVE_STATUS_UNHANDLED` for any out-of-band or unrecognized VA.
+priv fn dispatch_wave5b(
+    mut st: Wave5bState,
+    req: port_wave_abi.WaveCallReq,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    let hc = port_wave_abi.req_to_host_call(req)
+    if (hc.target_va & BAND_PREFIX_MASK) != BAND_PREFIX_VAL {
+        return port_wave_abi.WaveCallReply.unhandled()
+    }
+    let wa = port_wave_abi.req_to_win64_args(req)
+    match slot_of(hc.target_va) {
+        0x88u64 => dispatch_0x88(mut st.fmod_openal_ext, hc, wa)
+        0x89u64 => dispatch_0x89(mut st.pdh_perf_ext, hc, wa)
+        0x8Au64 => dispatch_0x8a(mut st.urlmon_hlink_ext, hc)
+        0x8Bu64 => dispatch_0x8b(mut st.winrt_1, hc, wa)
+        0x8Cu64 => dispatch_0x8c(mut st.winrt_2, hc, wa)
+        0x8Du64 => dispatch_0x8d(mut st.winrt_3, hc, wa)
+        0x8Eu64 => dispatch_0x8e(mut st.gfx_1, hc, wa)
+        0x8Fu64 => dispatch_0x8f(mut st.gfx_2, hc, wa)
+        0x90u64 => dispatch_0x90(mut st.gfx_3, hc)
+        0x91u64 => dispatch_0x91(mut st.print_img_1, hc)
+        0x92u64 => dispatch_0x92(mut st.print_img_2, hc, wa)
+        0x93u64 => dispatch_0x93(mut st.mf_codecs_1, hc, wa)
+        0x94u64 => dispatch_0x94(mut st.mf_codecs_2, hc, wa)
+        0x95u64 => dispatch_0x95(mut st.mf_codecs_3, hc, wa)
+        0x96u64 => dispatch_0x96(mut st.mf_codecs_4, hc)
+        0x97u64 => dispatch_0x97(mut st.dshow_vfw_1, hc, wa)
+        0x98u64 => dispatch_0x98(mut st.dshow_vfw_2, hc)
+        0x99u64 => dispatch_0x99(mut st.audio_dm_1, hc)
+        0x9Au64 => dispatch_0x9a(mut st.audio_dm_2, hc, wa)
+        0x9Bu64 => dispatch_0x9b(mut st.audio_dm_3, hc, wa)
+        0x9Cu64 => dispatch_0x9c(mut st.gaming_1, hc, wa)
+        _ => port_wave_abi.WaveCallReply.unhandled()
+    }
+}
