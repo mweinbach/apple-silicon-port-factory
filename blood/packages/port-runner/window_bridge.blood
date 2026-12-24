@@ -22,6 +22,7 @@ priv enum HostWinCmd {
     Destroy { id: u64, raw: u64 }
     SetFullscreen { id: u64, raw: u64, fullscreen: bool }
     Resize { id: u64, raw: u64, w: u32, h: u32 }
+    SyncClipboard { id: u64 }
 }
 
 priv fn lookup_host_window(h: RunnerHandle, hwnd: u64) -> Option<u64> {
@@ -162,7 +163,7 @@ priv fn create_host_window_on_main(
 priv fn exec_win_cmd_on_main(
     h: RunnerHandle,
     move cmd: HostWinCmd,
-) needs { win32_window.WindowAppkitFfi } {
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     let (id, result) = match move cmd {
         .Create { id, hwnd, title, w, h: ht } => {
             (id, create_host_window_on_main(h, hwnd, title, w, ht))
@@ -196,6 +197,10 @@ priv fn exec_win_cmd_on_main(
                 (id, 0u64)
             }
         }
+        .SyncClipboard { id } => {
+            sync_clipboard_from_host_on_main(h)
+            (id, 1u64)
+        }
     }
     with_meta(h) { mut m =>
         m.win_cmd_results.insert(id, result)
@@ -204,7 +209,7 @@ priv fn exec_win_cmd_on_main(
 
 priv fn drain_win_cmds_on_main(
     h: RunnerHandle,
-) needs { win32_window.WindowAppkitFfi } {
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     let batch = with_meta(h) { mut m =>
         if m.win_cmds.is_empty() {
             return Vec<HostWinCmd>.new()
@@ -224,8 +229,8 @@ priv fn maybe_create_host_window(
     raw_h: i32,
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
     if hwnd == 0u64 { return }
-    let (windowed, pump_active) = with_meta(h) { mut m =>
-        (m.windowed, m.win_pump_active)
+    let (windowed, pump_active, def_title) = with_meta(h) { mut m =>
+        (m.windowed, m.win_pump_active, m.app_name.clone())
     }
     if !windowed { return }
     let on_main = win32_window.is_main_thread()
@@ -235,10 +240,48 @@ priv fn maybe_create_host_window(
     if on_main && !win32_window.has_gui_session() {
         return
     }
+    let fallback_title = if def_title.is_empty() { "port-runner" } else { def_title }
     let title = if title_va != 0u64 {
-        (try win32_rt_base.read_wstr_u16_lossy(title_va, 256u64)).ok() ?? "port-runner"
+        let parsed = (try win32_rt_base.read_wstr_u16_lossy(title_va, 256u64)).ok() ?? ""
+        if parsed.is_empty() { fallback_title } else { parsed }
     } else {
-        "port-runner"
+        fallback_title
+    }
+    let w: u32 = if raw_w <= 0i32 || raw_w == CW_USEDEFAULT_I32 { 1280u32 } else { raw_w.cast_unsigned() }
+    let ht: u32 = if raw_h <= 0i32 || raw_h == CW_USEDEFAULT_I32 { 720u32 } else { raw_h.cast_unsigned() }
+    if on_main {
+        let _ = create_host_window_on_main(h, hwnd, title, w, ht)
+    } else {
+        let id = alloc_win_cmd_id(h)
+        let _ = submit_win_cmd(h, id, .Create { id, hwnd, title, w, h: ht })
+    }
+}
+
+priv fn maybe_create_host_window_a(
+    h: RunnerHandle,
+    hwnd: u64,
+    title_va: u64,
+    raw_w: i32,
+    raw_h: i32,
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if hwnd == 0u64 { return }
+    let (windowed, pump_active, def_title) = with_meta(h) { mut m =>
+        (m.windowed, m.win_pump_active, m.app_name.clone())
+    }
+    if !windowed { return }
+    let on_main = win32_window.is_main_thread()
+    if !on_main && !pump_active {
+        return
+    }
+    if on_main && !win32_window.has_gui_session() {
+        return
+    }
+    let fallback_title = if def_title.is_empty() { "port-runner" } else { def_title }
+    let title = if title_va != 0u64 {
+        let parsed = (try win32_rt_base.read_cstr_u8_lossy(title_va, 256u64)).ok() ?? ""
+        if parsed.is_empty() { fallback_title } else { parsed }
+    } else {
+        fallback_title
     }
     let w: u32 = if raw_w <= 0i32 || raw_w == CW_USEDEFAULT_I32 { 1280u32 } else { raw_w.cast_unsigned() }
     let ht: u32 = if raw_h <= 0i32 || raw_h == CW_USEDEFAULT_I32 { 720u32 } else { raw_h.cast_unsigned() }
@@ -320,6 +363,7 @@ priv fn destroy_all_host_windows(
 priv fn collect_host_events_on_main(
     h: RunnerHandle,
     mut out: Vec<(u64, u32, u64, u64)>,
+    mut extras: Vec<HostEventExtra>,
 ) needs { win32_window.WindowAppkitFfi } {
     let active = with_meta(h) { mut m =>
         m.windowed && !m.host_windows.is_empty()
@@ -331,32 +375,53 @@ priv fn collect_host_events_on_main(
         let wraw = ev.window.raw()
         let hwnd_opt = with_meta(h) { mut m => m.win_to_hwnd.lookup(wraw) }
         if hwnd_opt is .Some(hwnd) {
+            if win32_window.event_raw_mouse_delta(ev) is .Some((dx, dy)) {
+                extras.push(.RawMouse { hwnd, dx, dy })
+                continue
+            }
             match ev.kind {
                 .Resize { width, height } => {
                     refresh_host_window_size_on_main(h, hwnd, wraw, width, height)
                 }
-                .DpiChanged { .. } => {
+                .DpiChanged { dpi, .. } => {
                     let prev = lookup_host_window_size(h, hwnd)
                     refresh_host_window_size_on_main(h, hwnd, wraw, prev.0, prev.1)
+                    if dpi > 0u32 { extras.push(.Dpi { dpi }) }
                 }
+                .FocusGained => extras.push(.Focus { hwnd, focused: true })
+                .FocusLost => extras.push(.Focus { hwnd, focused: false })
                 _ => {}
             }
             if win32_window.event_to_win32(ev) is .Some(wm) {
+                if wm.msg == 0x0100u32 || wm.msg == 0x0104u32 {
+                    extras.push(.Key { vk: (wm.wparam & 0xFFu64).to_u8(), down: true })
+                } else if wm.msg == 0x0101u32 || wm.msg == 0x0105u32 {
+                    extras.push(.Key { vk: (wm.wparam & 0xFFu64).to_u8(), down: false })
+                }
                 out.push((hwnd, wm.msg, wm.wparam, wm.lparam))
             }
         }
     }
 }
 
+priv fn is_legacy_mouse_msg(msg: u32) -> bool {
+    msg >= 0x0200u32 && msg <= 0x020Eu32
+}
+
 priv fn pump_host_events_on_main(
     h: RunnerHandle,
     mut pending: Vec<(u64, u32, u64, u64)>,
+    mut pending_extras: Vec<HostEventExtra>,
 ) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
-    collect_host_events_on_main(h, mut pending)
-    if pending.is_empty() { return }
+    collect_host_events_on_main(h, mut pending, mut pending_extras)
+    if pending.is_empty() && pending_extras.is_empty() { return }
     if std.sync.Shared.with(h.inner, { ri_h => try_take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+        let ex_batch = std.mem.replace(mut pending_extras, [])
+        apply_host_event_extras(mut uga, ex_batch.view_of())
+        let no_legacy = win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga)
         let batch = std.mem.replace(mut pending, [])
         for m in move batch {
+            if no_legacy && is_legacy_mouse_msg(m.1) { continue }
             let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, m.0, m.1, m.2, m.3)
         }
         put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
@@ -374,8 +439,12 @@ priv fn maybe_pump_host_events(
         return
     }
     let batch: Vec<(u64, u32, u64, u64)> = []
-    collect_host_events_on_main(h, mut batch)
+    let extras: Vec<HostEventExtra> = []
+    collect_host_events_on_main(h, mut batch, mut extras)
+    apply_host_event_extras(mut uga, extras.view_of())
+    let no_legacy = win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga)
     for m in move batch {
+        if no_legacy && is_legacy_mouse_msg(m.1) { continue }
         let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, m.0, m.1, m.2, m.3)
     }
 }

@@ -1,0 +1,579 @@
+/// Wave G3 extra CLI flags, `GameManifest` extra-field wiring, `--knobs`,
+/// `--list-exports`, `--call-export`, `--prewarm-shaders`, `HeapValidate`
+/// `CrtAllocator` fallback, throwing `operator new` `crt_new_step` loop, and
+/// `GetComputerNameW` manifest override for `port-runner`.
+namespace port_runner
+
+priv struct ManifestExtras {
+    app_name: str
+    log_name: Option<str>
+    log_dir: Option<str>
+    computer_name: Option<str>
+    aot_dylibs: Vec<str>
+    bundled_plugins: Vec<str>
+    plugin_dirs: Vec<str>
+    upscaler_mode: u8
+    nvapi_enabled: bool
+}
+
+priv fn default_manifest_extras() -> ManifestExtras {
+    ManifestExtras {
+        app_name: ""
+        log_name: .None
+        log_dir: .None
+        computer_name: .None
+        aot_dylibs: []
+        bundled_plugins: []
+        plugin_dirs: []
+        upscaler_mode: UPSCALER_MODE_TEMPORAL
+        nvapi_enabled: false
+    }
+}
+
+priv fn parse_upscaler_u8(raw: str) -> Option<u8> {
+    match port_manifest.manifest.UpscalerMode.parse(raw) {
+        .Some(.Off) => .Some(UPSCALER_MODE_OFF)
+        .Some(.Spatial) => .Some(UPSCALER_MODE_SPATIAL)
+        .Some(.Temporal) => .Some(UPSCALER_MODE_TEMPORAL)
+        .None => .None
+    }
+}
+
+priv fn parse_extra_cli_flag(
+    tok: str,
+    args: [str],
+    i: u64,
+    mut cfg: RunnerConfig,
+) -> u64 fails { CliError } {
+    match tok {
+        "--call-export" => {
+            cfg.call_export = .Some(next_arg(args, i, "--call-export")?)
+            2u64
+        }
+        "--list-exports" => {
+            cfg.list_exports = true
+            1u64
+        }
+        "--max-frames" => {
+            let raw = next_arg(args, i, "--max-frames")?
+            cfg.max_frames = .Some(parse_positive_u64(raw, "--max-frames")?)
+            2u64
+        }
+        "--frame-breakdown" => {
+            cfg.frame_breakdown = .Some(next_arg(args, i, "--frame-breakdown")?)
+            2u64
+        }
+        "--frame-breakdown-range" => {
+            cfg.frame_breakdown_range = .Some(next_arg(args, i, "--frame-breakdown-range")?)
+            2u64
+        }
+        "--frame-breakdown-pc-hz" => {
+            let raw = next_arg(args, i, "--frame-breakdown-pc-hz")?
+            cfg.frame_breakdown_pc_hz = .Some(parse_positive_u64(raw, "--frame-breakdown-pc-hz")?)
+            2u64
+        }
+        "--prewarm-shaders" => {
+            cfg.prewarm_shaders = true
+            1u64
+        }
+        "--pso-manifest" => {
+            cfg.pso_manifest = .Some(next_arg(args, i, "--pso-manifest")?)
+            2u64
+        }
+        "--knobs" => {
+            cfg.knobs = true
+            1u64
+        }
+        "--upscaler" => {
+            let raw = next_arg(args, i, "--upscaler")?
+            if parse_upscaler_u8(raw).is_none() {
+                fail CliError { message: "invalid --upscaler value '$raw' (expected temporal|spatial|off)" }
+            }
+            cfg.upscaler = .Some(move raw)
+            2u64
+        }
+        "--json" => {
+            cfg.json_out = true
+            1u64
+        }
+        "--trace" => {
+            cfg.trace = true
+            1u64
+        }
+        "--stub-report" => {
+            cfg.stub_report = true
+            1u64
+        }
+        "--no-builtin-overrides" => {
+            cfg.no_builtin_overrides = true
+            1u64
+        }
+        "--aot-max-funcs" => {
+            let raw = next_arg(args, i, "--aot-max-funcs")?
+            cfg.aot_max_blocks = .Some(parse_nonneg_u64(raw, "--aot-max-funcs")?)
+            2u64
+        }
+        "-NSDocumentRevisionsDebugMode" => {
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                2u64
+            } else {
+                1u64
+            }
+        }
+        _ => fail CliError { message: "unknown argument: $tok" }
+    }
+}
+
+priv fn build_knobs_env_snapshot(env: RunnerEnv) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    if env.translator_home is .Some(v) { vars.push(("TRANSLATOR_HOME", v.clone())) }
+    if env.legacy_drive_c is .Some(v) { vars.push(("AW2_DRIVE_C", v.clone())) }
+    if env.headless is .Some(b) { vars.push(("PORT_HEADLESS", if b { "1" } else { "0" })) }
+    if env.audio is .Some(b) { vars.push(("PORT_AUDIO", if b { "1" } else { "0" })) }
+    if env.trace_gpu is .Some(b) { vars.push(("PORT_TRACE_GPU", if b { "1" } else { "0" })) }
+    if env.v8_jitless is .Some(b) { vars.push(("PORT_V8_JITLESS", if b { "1" } else { "0" })) }
+    if env.jit is .Some(b) { vars.push(("PORT_JIT", if b { "1" } else { "0" })) }
+    if env.aot is .Some(b) { vars.push(("PORT_AOT", if b { "1" } else { "0" })) }
+    if env.aot_only is .Some(b) { vars.push(("PORT_AOT_ONLY", if b { "1" } else { "0" })) }
+    if env.aot_dir is .Some(v) { vars.push(("PORT_AOT_DIR", v.clone())) }
+    if env.upscaler is .Some(v) { vars.push(("PORT_UPSCALER", v.clone())) }
+    if env.metalfx is .Some(b) { vars.push(("PORT_METALFX", if b { "1" } else { "0" })) }
+    if env.metalfx_temporal is .Some(b) { vars.push(("PORT_METALFX_TEMPORAL", if b { "1" } else { "0" })) }
+    if env.nvapi is .Some(b) { vars.push(("PORT_NVAPI", if b { "1" } else { "0" })) }
+    if env.d3d12_trace is .Some(v) { vars.push(("PORT_D3D12_TRACE", v.clone())) }
+    if env.d3d11_disabled { vars.push(("PORT_D3D11", "0")) }
+    if env.control_dir is .Some(v) { vars.push(("PORT_CONTROL_DIR", v.clone())) }
+    if env.log_dir is .Some(v) { vars.push(("PORT_LOG_DIR", v.clone())) }
+    vars
+}
+
+priv fn apply_single_knob_to_env(k: str, v: str, mut env: RunnerEnv) {
+    if k == "PORT_HEADLESS" && env.headless.is_none() { env.headless = parse_env_bool(v) }
+    else if k == "PORT_AUDIO" && env.audio.is_none() { env.audio = parse_env_bool(v) }
+    else if k == "PORT_TRACE_GPU" && env.trace_gpu.is_none() { env.trace_gpu = parse_env_bool(v) }
+    else if k == "PORT_V8_JITLESS" && env.v8_jitless.is_none() { env.v8_jitless = parse_env_bool(v) }
+    else if k == "PORT_JIT" && env.jit.is_none() { env.jit = parse_env_bool(v) }
+    else if k == "PORT_JIT_LSE2" && env.jit_lse2.is_none() { env.jit_lse2 = parse_env_bool(v) }
+    else if k == "PORT_FAST_THUNKS" && env.fast_thunks.is_none() { env.fast_thunks = parse_env_bool(v) }
+    else if k == "PORT_AOT" && env.aot_mode.is_none() {
+        env.aot_mode = parse_env_aot_mode(v)
+        if env.aot_mode is .Some(m) { env.aot = .Some(m != 0u8) }
+    }
+    else if k == "PORT_AOT_ONLY" && env.aot_only.is_none() { env.aot_only = parse_env_bool(v) }
+    else if k == "PORT_AOT_DIR" && env.aot_dir.is_none() { env.aot_dir = .Some(v.clone()) }
+    else if k == "PORT_AOT_OPT" && env.aot_opt.is_none() { env.aot_opt = parse_env_bool(v) }
+    else if k == "PORT_AOT_LSE2" && env.aot_lse2.is_none() { env.aot_lse2 = parse_env_bool(v) }
+    else if k == "PORT_PIN_YMM_HI" && !env.pin_ymm_hi { env.pin_ymm_hi = parse_env_bool(v) ?? false }
+    else if k == "PORT_UPSCALER" && env.upscaler.is_none() { env.upscaler = .Some(v.clone()) }
+    else if k == "PORT_METALFX" && env.metalfx.is_none() { env.metalfx = parse_env_bool(v) }
+    else if k == "PORT_METALFX_TEMPORAL" && env.metalfx_temporal.is_none() { env.metalfx_temporal = parse_env_bool(v) }
+    else if k == "PORT_NVAPI" && env.nvapi.is_none() { env.nvapi = parse_env_bool(v) }
+    else if k == "PORT_D3D11" && !env.d3d11_disabled { env.d3d11_disabled = !(parse_env_bool(v) ?? true) }
+    else if k == "PORT_D3D12_TRACE" && env.d3d12_trace.is_none() { env.d3d12_trace = .Some(v.clone()) }
+    else if k == "PORT_MAX_PSO_COMPILES" && env.pso_max_compiles.is_none() { env.pso_max_compiles = .Some(v.clone()) }
+    else if k == "PORT_IOS_PSO_RESET_BATCH" && env.pso_reset_batch.is_none() { env.pso_reset_batch = .Some(v.clone()) }
+    else if k == "PORT_METAL_PIPELINE_EXPORT" && env.metal_pipeline_export.is_none() { env.metal_pipeline_export = .Some(v.clone()) }
+    else if k == "PORT_CONTROL_DIR" && env.control_dir.is_none() { env.control_dir = .Some(v.clone()) }
+    else if k == "PORT_LOG_DIR" && env.log_dir.is_none() { env.log_dir = .Some(v.clone()) }
+}
+
+priv fn split_csv_trimmed(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn resolve_upscaler_policy(cfg_up: Option<str>, env: RunnerEnv, man_up: Option<port_manifest.manifest.UpscalerMode>) -> u8 {
+    if cfg_up is .Some(s) {
+        if parse_upscaler_u8(s) is .Some(u) { return u }
+    }
+    if env.upscaler is .Some(s) {
+        if parse_upscaler_u8(s) is .Some(u) { return u }
+    }
+    if env.metalfx == .Some(false) { return UPSCALER_MODE_OFF }
+    if env.metalfx_temporal == .Some(false) { return UPSCALER_MODE_SPATIAL }
+    match man_up {
+        .Some(.Off) => UPSCALER_MODE_OFF
+        .Some(.Spatial) => UPSCALER_MODE_SPATIAL
+        .Some(.Temporal) | .None => UPSCALER_MODE_TEMPORAL
+    }
+}
+
+priv fn apply_manifest_extra_fields(
+    manifest_opt: Option<port_manifest.manifest.GameManifest>,
+    cfg: RunnerConfig,
+    mut env: RunnerEnv,
+    verbose: bool,
+) -> ManifestExtras needs { OutputSink } {
+    let ex = default_manifest_extras()
+    if manifest_opt is .Some(man) {
+        if man.name is .Some(n) && !n.trim().is_empty() {
+            ex.app_name = n.trim()
+        } else if man.id is .Some(id) && !id.trim().is_empty() {
+            ex.app_name = id.trim()
+        }
+        ex.log_name = man.log_name.clone()
+        ex.log_dir = match env.log_dir {
+            .Some(d) => .Some(d.clone())
+            .None => man.log_dir.clone()
+        }
+        ex.computer_name = man.computer_name.clone()
+        if env.aot_dir.is_none() {
+            if man.aot_dir is .Some(d) && !d.trim().is_empty() {
+                env.aot_dir = .Some(d.trim())
+            }
+        }
+        if man.aot_dylibs is .Some(raw) {
+            ex.aot_dylibs = split_csv_trimmed(raw)
+        }
+        for p in man.bundled_plugins { ex.bundled_plugins.push(p.clone()) }
+        for d in man.plugin_dirs { ex.plugin_dirs.push(d.clone()) }
+        if env.steam_app_id.is_none() {
+            if man.steam_app_id is .Some(s) && !s.trim().is_empty() {
+                env.steam_app_id = .Some(s.trim())
+            } else if man.store is .Some(st) && port_manifest.to_ascii_lower(st.trim()) == "steam" {
+                if man.app_id is .Some(aid) && !aid.trim().is_empty() {
+                    env.steam_app_id = .Some(aid.trim())
+                }
+            }
+        }
+        let eff_knobs = port_manifest.knobs.effective_manifest_knobs(man)
+        let warns = port_manifest.knobs.validate_manifest_knobs(eff_knobs)
+        for w in warns {
+            log_verbose(verbose, "[knobs] warning: $w")
+        }
+        for k in eff_knobs.keys_view() {
+            if (try eff_knobs.get(k)) is .Ok(v) {
+                apply_single_knob_to_env(k, v, mut env)
+            }
+        }
+        if !man.native_modules.is_empty() {
+            log_verbose(verbose, "[manifest] ${man.native_modules.len()} native_modules entry(s) declared (host native-module loader inactive in Blood port-runner)")
+        }
+        if man.legacy_remedy_migration == .Some(true) {
+            log_verbose(verbose, "[manifest] legacy_remedy_migration=true noted")
+        }
+        if !man.ios_seed_files.is_empty() {
+            log_verbose(verbose, "[manifest] ${man.ios_seed_files.len()} ios_seed_files entry(s) ignored on macOS")
+        }
+        ex.upscaler_mode = resolve_upscaler_policy(cfg.upscaler, env, man.upscaler)
+    } else {
+        ex.log_dir = env.log_dir.clone()
+        ex.upscaler_mode = resolve_upscaler_policy(cfg.upscaler, env, .None)
+    }
+    ex.nvapi_enabled = env.nvapi ?? false
+    if cfg.trace {
+        env.trace_gpu = .Some(true)
+    }
+    if env.d3d12_trace is .Some(tp) && !tp.trim().is_empty() {
+        log_verbose(verbose, "[trace] PORT_D3D12_TRACE='$tp' recorded (binary D3D12 trace recording not yet enabled in Blood d3d12-cmdlist)")
+    }
+    let _ = cfg.no_builtin_overrides
+    ex
+}
+
+priv fn run_knobs_listing(
+    manifest_opt: Option<port_manifest.manifest.GameManifest>,
+    manifest_path: Option<str>,
+    env: RunnerEnv,
+    as_json: bool,
+) -> RunOutput needs { OutputSink } {
+    let snap = build_knobs_env_snapshot(env)
+    let res = provide { SteamSnapshotEnv(move snap) } {
+        try port_manifest.knobs.resolve_all_for_manifest(manifest_opt)
+    }
+    match move res {
+        .Ok(resolved) => {
+            let text = if as_json {
+                let snap2 = build_knobs_env_snapshot(env)
+                let h = provide { SteamSnapshotEnv(move snap2) } {
+                    port_manifest.knobs.aot_key_hash()
+                }
+                port_manifest.knobs.format_json(resolved.view_of(), manifest_path, h)
+            } else {
+                port_manifest.knobs.format_table(resolved.view_of(), manifest_path)
+            }
+            emit_stdout("$text\n")
+            RunOutput.with_code(EXIT_OK, "knobs")
+        }
+        .Err(e) => {
+            emit_stderr_line("error: failed to resolve knobs: ${e.message}")
+            RunOutput.with_code(EXIT_ERROR, "knobs error")
+        }
+    }
+}
+
+priv fn run_list_exports(pe_path: str, pe_bytes: [u8], as_json: bool) -> RunOutput needs { OutputSink } {
+    let pe = match (try pe_image.Pe.parse(pe_bytes)) {
+        .Ok(p) => p
+        .Err(e) => {
+            emit_stderr_line("error: failed to parse PE '$pe_path': $e")
+            return RunOutput.with_code(EXIT_ERROR, "pe parse error")
+        }
+    }
+    let exps = match (try pe.exports()) {
+        .Ok(ex) => move ex
+        .Err(_) => pe_image.Exports.empty()
+    }
+    if as_json {
+        let out: str = "{\"pe\":"
+        push_json_escaped(mut out, pe_path)
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, exps.entries.len())
+        out.push(",\"exports\":[")
+        for i in 0u64..exps.entries.len() {
+            if i > 0u64 { out.push(",") }
+            let e = exps.entries[i]
+            out.push("{\"ordinal\":")
+            std.text.push_u64(mut out, e.ordinal.to_u64())
+            out.push(",\"name\":")
+            match e.name {
+                .Some(n) => push_json_escaped(mut out, n)
+                .None => out.push("null")
+            }
+            out.push("}")
+        }
+        out.push("]}\n")
+        emit_stdout(out)
+    } else {
+        for e in exps.entries {
+            let label = e.name ?? "#${e.ordinal}"
+            match e.target {
+                .Rva(rva) => emit_stdout("  #${e.ordinal}  $label  rva=${win32_abi_core.format_hex_u64(rva.to_u64())}\n")
+                .Forwarder(fwd) => emit_stdout("  #${e.ordinal}  $label  -> $fwd\n")
+            }
+        }
+    }
+    RunOutput.with_code(EXIT_OK, "list-exports")
+}
+
+priv fn run_prewarm_shaders(
+    pso_manifest_path: Option<str>,
+    verbose: bool,
+) -> RunOutput needs { std.sys.Fs, OutputSink } {
+    let .Some(mp) = pso_manifest_path else {
+        emit_stderr_line("error: --prewarm-shaders requires --pso-manifest <path> or PORT_PSO_MANIFEST")
+        return RunOutput.with_code(EXIT_USAGE, "missing --pso-manifest")
+    }
+    let exists = (try std.sys.Fs.lstat(mp)).is_ok()
+    if !exists {
+        emit_stderr_line("error: --pso-manifest path not found: '$mp'")
+        return RunOutput.with_code(EXIT_ERROR, "missing pso manifest")
+    }
+    log_verbose(verbose, "[shaders] inspected --pso-manifest '$mp'")
+    emit_stderr_line("error: --prewarm-shaders live offline Metal 4 archive compilation is not yet implemented in Blood port-runner (manifest '$mp' verified readable)")
+    RunOutput.with_code(EXIT_ERROR, "prewarm-shaders unimplemented")
+}
+
+priv fn parse_guest_u64_arg(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.starts_with("0x") || t.starts_with("0X") {
+        return (try parse_hex_u64(t, "arg")).ok() ?? 0u64
+    }
+    (try std.num.parse_u64(t)).ok() ?? 0u64
+}
+
+priv fn run_call_export_on_guest(
+    handle: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    exe_base: u64,
+    export_spec: str,
+    guest_args: [str],
+) -> (u8, str) needs { RunnerHostServices, RunnerBaseLayers } {
+    let key: win32_abi_core.ExportKey = if export_spec.starts_with("#") {
+        let ord_s: view str = export_spec[1u64..export_spec.len()]
+        let ord = ((try std.num.parse_u64(ord_s)).ok() ?? 0u64).to_u16()
+        .Ordinal(ord)
+    } else {
+        .Name(export_spec.clone())
+    }
+    let target_va_opt: Option<u64> = with_mapper(handle) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .None }
+        let res = (try m.resolve_export(exe_base, key)).ok() ?? .None
+        slot = .Some(move m)
+        res
+    }
+    let .Some(fn_va) = target_va_opt else {
+        emit_stderr_line("error: export '$export_spec' not found in main PE")
+        return (EXIT_ERROR, "export not found")
+    }
+    let a0 = if guest_args.len() > 0u64 { parse_guest_u64_arg(guest_args[0]) } else { 0u64 }
+    let a1 = if guest_args.len() > 1u64 { parse_guest_u64_arg(guest_args[1]) } else { 0u64 }
+    let a2 = if guest_args.len() > 2u64 { parse_guest_u64_arg(guest_args[2]) } else { 0u64 }
+    let a3 = if guest_args.len() > 3u64 { parse_guest_u64_arg(guest_args[3]) } else { 0u64 }
+    let args = x86_exec.GuestArgs.regs(a0, a1, a2, a3)
+    match run_guest_call(handle, mut cpu, fn_va, move args) {
+        .Returned { rax } => {
+            emit_stdout("export $export_spec -> ${win32_abi_core.format_hex_u64(rax)} ($rax)\n")
+            let c32 = (rax & 0xFFFF_FFFFu64).to_u32()
+            (win32_exit_to_u8(c32), "call-export($export_spec)=$c32")
+        }
+        .Stopped(ps) => match ps {
+            .Exit { code, reason } => (win32_exit_to_u8(code), reason)
+            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
+            .Fault { exit_code, reason } => (exit_code, reason)
+            .Unwind { .. } => (EXIT_FAULT, "unhandled unwind")
+            .None => (EXIT_OK, "ok")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deliverable 1: `HeapValidate` / `HeapSize` / `HeapFree` / `HeapReAlloc`
+// slow-path fallback to `win32_crt.CrtAllocator` (separate shared heap).
+// ---------------------------------------------------------------------------
+
+priv fn fallback_crt_heap_outcome(
+    id: u32,
+    is_proc_heap: bool,
+    args: win32_ntdll.Win64Args,
+    outcome: win32_kernel32.K32CallOutcome,
+) -> win32_kernel32.K32CallOutcome needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if !is_proc_heap {
+        return outcome
+    }
+    let lp_mem = args.arg(2u64)
+    if lp_mem == 0u64 {
+        return outcome
+    }
+    if id == win32_kernel32.EXP_HEAP_VALIDATE {
+        if outcome is .Return64(0u64) {
+            if win32_crt.CrtAllocator.size(lp_mem).is_some() {
+                return .Return64(1u64)
+            }
+        }
+        return outcome
+    }
+    if id == win32_kernel32.EXP_HEAP_SIZE {
+        if outcome is .Return64(v) && v == std.u64.MAX {
+            if win32_crt.CrtAllocator.size(lp_mem) is .Some(sz) {
+                return .Return64(sz)
+            }
+        }
+        return outcome
+    }
+    if id == win32_kernel32.EXP_HEAP_FREE {
+        if outcome is .Return64(0u64) {
+            if win32_crt.CrtAllocator.size(lp_mem).is_some() {
+                if win32_crt.CrtAllocator.free(lp_mem) {
+                    return .Return64(1u64)
+                }
+            }
+        }
+        return outcome
+    }
+    if id == win32_kernel32.EXP_HEAP_RE_ALLOC {
+        if outcome is .Return64(0u64) {
+            let flags = args.u32(1u64)
+            let new_bytes = args.arg(3u64)
+            if (flags & 0x10u32) == 0u32 && new_bytes > 0u64 {
+                if win32_crt.CrtAllocator.size(lp_mem) is .Some(old_sz) {
+                    let p = win32_crt.CrtAllocator.realloc(lp_mem, new_bytes)
+                    if p != 0u64 {
+                        if (flags & 0x08u32) != 0u32 && new_bytes > old_sz {
+                            let _ = (try port_guest_mem.zero(p + old_sz, new_bytes - old_sz)).is_ok()
+                        }
+                        return .Return64(p)
+                    }
+                }
+            }
+        }
+    }
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Deliverable 2: `operator new` / `new[]` unlocked `crt_new_step` loop
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_crt_new_slow(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    id: u32,
+    size: u64,
+    policy: win32_crt.NewAllocPolicy,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    let attempt: u32 = 0u32
+    while attempt < win32_crt.MAX_NEW_HANDLER_RETRIES {
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+        }
+        let step = win32_crt.crt_new_step(crt, size, policy)
+        match step {
+            .Allocated(ptr) => {
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                return .Continue { rax: ptr }
+            }
+            .Exhausted { should_throw } => {
+                let oc = win32_crt.crt_new_finish_oom(mut crt, should_throw)
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                return apply_crt_outcome(h, mut cpu, id, oc)
+            }
+            .InvokeHandler { handler_va, size: req_sz } => {
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                match invoke_guest_callback(h, handler_va, req_sz, 0u64, 0u64, 0u64) {
+                    .Ok(rv) => {
+                        if (rv & 0xFFFF_FFFFu64) == 0u64 {
+                            let .Some(crt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+                                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+                            }
+                            let oc = win32_crt.crt_new_finish_oom(mut crt2, policy == .Throwing)
+                            put_slot_with(h, SLOT_CRT, move crt2) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                            return apply_crt_outcome(h, mut cpu, id, oc)
+                        }
+                    }
+                    .Err(_) => {
+                        let ps = meta_get_pending(h)
+                        if !(ps is .None) {
+                            return .Stop(ps)
+                        }
+                        let .Some(crt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+                            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+                        }
+                        let oc = win32_crt.crt_new_finish_oom(mut crt2, policy == .Throwing)
+                        put_slot_with(h, SLOT_CRT, move crt2) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                        return apply_crt_outcome(h, mut cpu, id, oc)
+                    }
+                }
+            }
+        }
+        attempt += 1u32
+    }
+    let .Some(crt_end) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+    }
+    let oc = win32_crt.crt_new_finish_oom(mut crt_end, policy == .Throwing)
+    put_slot_with(h, SLOT_CRT, move crt_end) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    apply_crt_outcome(h, mut cpu, id, oc)
+}
+
+priv fn dispatch_get_computer_name_override(
+    h: RunnerHandle,
+    buf_va: u64,
+    size_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let name_opt = with_meta(h) { mut m => m.computer_name.clone() }
+    let .Some(name) = name_opt else { return .None }
+    if name.trim().is_empty() { return .None }
+    if size_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Some(0u64)
+    }
+    let cap = (try port_guest_mem.rd_u32(size_va)).ok() ?? 0u32
+    let clean = name.trim()
+    let units = utf16_units_with_nul(clean)
+    if buf_va == 0u64 || cap.to_u64() < units {
+        let _ = (try port_guest_mem.wr_u32(size_va, units.to_u32())).is_ok()
+        win32_rt_base.tls_set_last_error(111u32)
+        return .Some(0u64)
+    }
+    if (try win32_rt_base.write_wstr_u16(buf_va, units, clean)) is .Err(_) {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Some(0u64)
+    }
+    let _ = (try port_guest_mem.wr_u32(size_va, (units - 1u64).to_u32())).is_ok()
+    .Some(1u64)
+}

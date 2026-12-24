@@ -37,6 +37,20 @@ pub struct RunnerConfig {
     pub aot_lse2: Option<bool> = .None
     pub windowed: Option<bool> = .None
     pub verbose: bool = false
+    pub call_export: Option<str> = .None
+    pub list_exports: bool = false
+    pub max_frames: Option<u64> = .None
+    pub frame_breakdown: Option<str> = .None
+    pub frame_breakdown_range: Option<str> = .None
+    pub frame_breakdown_pc_hz: Option<u64> = .None
+    pub prewarm_shaders: bool = false
+    pub pso_manifest: Option<str> = .None
+    pub knobs: bool = false
+    pub upscaler: Option<str> = .None
+    pub json_out: bool = false
+    pub trace: bool = false
+    pub stub_report: bool = false
+    pub no_builtin_overrides: bool = false
     pub guest_args: Vec<str> = []
 }
 
@@ -110,6 +124,20 @@ pub fn format_help() -> str {
           --window                Enable AppKit/CAMetalLayer windowing (default headless)
           --headless              Force headless mode (no AppKit calls; default)
           -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
+          --call-export <name>    Invoke an exported function on the mapped PE and exit
+          --list-exports          Print the PE32+ export table and exit
+          --max-frames <n>        Exit cleanly after <n> presented frames
+          --frame-breakdown <p>   Write frame breakdown JSON to <p>
+          --frame-breakdown-range <r>  Restrict frame breakdown recording to frame range
+          --frame-breakdown-pc-hz <n>  PC sample rate (Hz) for frame breakdown metadata
+          --prewarm-shaders       Inspect/plan shader prewarm from --pso-manifest and exit
+          --pso-manifest <path>   Path to PSO manifest directory or records.p2m
+          --knobs                 Print resolved runtime knobs (respects --manifest/--json)
+          --upscaler <mode>       Upscaler policy (temporal|spatial|off)
+          --json                  Emit structured JSON output to stdout
+          --trace                 Enable verbose GPU/host-call tracing (same as PORT_TRACE_GPU=1)
+          --stub-report           Print summary of hit runtime stubs/unimplemented APIs on exit
+          --no-builtin-overrides  Disable manifest/env builtin DLL routing overrides
           -h, --help              Print this help text and exit
           -V, --version           Print version information and exit
 
@@ -363,7 +391,9 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
                 cfg.verbose = true
                 i += 1u64
             }
-            _ => fail CliError { message: "unknown argument: $tok" }
+            _ => {
+                i += parse_extra_cli_flag(tok, args, i, mut cfg)?
+            }
         }
     }
     .Run(move cfg)

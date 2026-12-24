@@ -93,6 +93,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 return .Some(.CryptExtra(va))
             }
         }
+        0xFFFF_4431_3000_0000u64 => {
+            if in_aligned_range(va, win32_d3d10.DISPATCH_BASE, win32_d3d10.DISPATCH_END, s) {
+                return .Some(.D3d10(va))
+            }
+        }
         0xFFFF_4431_3100_0000u64 => {
             if in_aligned_range(va, win32_d3d11.DISPATCH_BASE, win32_d3d11.DISPATCH_END, s) {
                 return .Some(.D3d11(va))
@@ -150,6 +155,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 || in_aligned_range(va, win32_dsound.COM_DS3DBUFFER_BASE, win32_dsound.COM_DS3DBUFFER_BASE + win32_dsound.DS3DBUFFER_VTBL_SLOTS * s, s)
             {
                 return .Some(.DSound(va))
+            }
+        }
+        0xFFFF_454F_5300_0000u64 => {
+            if in_aligned_range(va, win32_eos.DISPATCH_BASE, win32_eos.DISPATCH_END, s) {
+                return .Some(.Eos(va))
             }
         }
         0xFFFF_4744_5000_0000u64 => {
@@ -429,6 +439,19 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
             }
             fmt_pkg_va("vulkan-1.dll", va)
         }
+        .Eos(va) => {
+            if band_slot(va, win32_eos.DISPATCH_BASE, win32_eos.EOS_EXPORT_COUNT) is .Some(i) {
+                return "${win32_eos.DLL_NAME}!${win32_eos.EOS_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va(win32_eos.DLL_NAME, va)
+        }
+        .D3d10(va) => {
+            if band_slot(va, win32_d3d10.DISPATCH_BASE, win32_d3d10.EXPORT_COUNT) is .Some(i) {
+                let name = win32_d3d10.export_name_by_id(i.to_u32()) ?? "#$i"
+                return "d3d10!$name"
+            }
+            fmt_pkg_va("d3d10.com", va)
+        }
         .D3d9(va) => {
             if band_slot(va, win32_d3d9.DISPATCH_BASE, win32_d3d9.D3D9_EXPORT_COUNT) is .Some(i) {
                 return "d3d9.dll!${win32_d3d9.D3D9_EXPORT_NAMES[i]}"
@@ -514,6 +537,8 @@ priv fn register_ext_builtin_bands(
     win32_wldap32.register_exports(mut reg)
     // 17c. win32-steam (steam_api64 + steam_api alias: 77 named exports)
     win32_steam.register_exports(mut reg)
+    // 17d. win32-eos (eossdk-win64-shipping.dll: 60 named exports)
+    win32_eos.register_exports(mut reg)
     // 18. win32-dbghelp-imm (dbghelp + imm32 + powrprof + wtsapi32)
     let _ = win32_dbghelp_imm.register_exports(mut reg)
     // 19. win32-setupapi (setupapi + cfgmgr32)
@@ -535,8 +560,16 @@ priv fn register_ext_builtin_bands(
     win32_gpu_vendor.register_extra_vendor_dlls(mut reg)
     // 27. win32-gdiplus (gdiplus + dcomp + dxva2 + ddraw)
     win32_gdiplus.register_exports(mut reg)
-    // 28. win32-media-extra (normaliz/msacm32/usp10/wintypes/xapofx1_5/gameinput/xmllite/msxml6/riched20/mscoree)
-    win32_media_extra.register_exports(mut reg)
+    // 28. win32-media-extra (skip xapofx1_5!CreateFX so win32-xaudio2's DSP implementation owns it)
+    win32_media_extra.register_exports_with_options(
+        mut reg,
+        win32_media_extra.RegisterOptions { skip_xapofx: true },
+    )
+    reg.register_export(
+        win32_media_extra.XAPOFX1_5_DLL,
+        .Name("CreateFX"),
+        .FnPtr(win32_xaudio2.Export.CreateFX.va()),
+    )
     // 29. win32-input (xinput1_4/1_3/1_2/1_1/9_1_0/uap + hid)
     if !win32_input.register_exports(mut reg) {
         fail BandRegisterError { message: "failed to register win32-input exports" }
@@ -556,12 +589,17 @@ priv fn register_ext_builtin_bands(
     win32_d3d12_com.register_d3d12core_exports(mut reg, sdk_version_va)
     // 36. win32-d3d11 (d3d11)
     win32_d3d11.register_exports(mut reg)
+    // 36b. win32-d3d10 (d3d10 + d3d10_1 + d3d10core)
+    win32_d3d10.register_exports(mut reg)
     // 37. win32-vulkan (vulkan-1)
     win32_vulkan.register_exports(mut reg)
-    // 38. win32-d3d9 (d3d9)
+    // 38. win32-d3d9 (d3d9 + d3d8 + d3d8thk)
     win32_d3d9.register_exports(mut reg)
-    // 39. win32-opengl32 (opengl32)
+    win32_d3d9.register_d3d8_exports(mut reg)
+    win32_d3d9.register_d3d8thk_exports(mut reg)
+    // 39. win32-opengl32 (opengl32 + glu32)
     win32_opengl32.register_exports(mut reg)
+    win32_opengl32.register_glu32_exports(mut reg)
 }
 
 priv fn append_named_slice(
@@ -736,6 +774,8 @@ priv fn append_ext_mapper_exports(
 
     // 17c. win32-steam (steam_api64.dll; steam_api.dll canonicalizes to steam_api64.dll)
     let _ = append_named_slice(mut lists, win32_steam.DLL_NAME, win32_steam.STEAM_EXPORT_NAMES, win32_steam.DISPATCH_BASE, 0u64, s)
+    // 17d. win32-eos (eossdk-win64-shipping.dll)
+    let _ = append_named_slice(mut lists, win32_eos.DLL_NAME, win32_eos.EOS_EXPORT_NAMES, win32_eos.DISPATCH_BASE, 0u64, s)
 
     // 18. win32-dbghelp-imm
     for i in 0u64..win32_dbghelp_imm.TOTAL_EXPORT_COUNT {
@@ -787,6 +827,14 @@ priv fn append_ext_mapper_exports(
     for i in win32_d3dx.D3DX11_FIRST_INDEX..win32_d3dx.EXPORT_COUNT {
         append_builtin_export(mut lists, "d3dx11_43.dll", port_builtin_pe.ImageExport.code(win32_d3dx.EXPORT_NAMES[i], win32_d3dx.DISPATCH_BASE + i * s))
     }
+    let _ = append_named_slice(
+        mut lists,
+        win32_d3dx.D3DXOF_DLL,
+        win32_d3dx.D3DXOF_EXPORT_NAMES,
+        win32_d3dx.DISPATCH_BASE,
+        win32_d3dx.D3DXOF_EXPORT_BASE_INDEX,
+        s,
+    )
 
     // 26. win32-gpu-vendor
     let gv_idx = append_named_slice(mut lists, "dstorage.dll", win32_gpu_vendor.DSTORAGE_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, 0u64, s)
@@ -815,11 +863,19 @@ priv fn append_ext_mapper_exports(
     gp_idx = append_named_slice(mut lists, "dxva2.dll", win32_gdiplus.DXVA2_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
     let _ = append_named_slice(mut lists, "ddraw.dll", win32_gdiplus.DDRAW_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
 
-    // 28. win32-media-extra
+    // 28. win32-media-extra (skip xapofx1_5!CreateFX; bind to win32-xaudio2)
     for i in 0u64..win32_media_extra.EXPORT_COUNT {
+        if i == win32_media_extra.XAPOFX_CREATE_FX_INDEX {
+            continue
+        }
         let .Some(dll) = win32_media_extra.dll_name_for_index(i) else { continue }
         append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_media_extra.EXPORT_NAMES[i], win32_media_extra.DISPATCH_BASE + i * s))
     }
+    append_builtin_export(
+        mut lists,
+        win32_media_extra.XAPOFX1_5_DLL,
+        port_builtin_pe.ImageExport.code("CreateFX", win32_xaudio2.Export.CreateFX.va()),
+    )
 
     // 29. win32-input (XInput + ordinal 100 + HID)
     let xi_ex_va = win32_input.DISPATCH_BASE + win32_input.EXP_XINPUT_GET_STATE_EX.to_u64() * s
@@ -939,12 +995,27 @@ priv fn append_ext_mapper_exports(
     }
     // 36. win32-d3d11
     let _ = append_named_slice(mut lists, "d3d11.dll", win32_d3d11.D3D11_EXPORT_NAMES, win32_d3d11.DISPATCH_BASE, 0u64, s)
+    // 36b. win32-d3d10 (d3d10 + d3d10_1 [27 shared + 3 unique] + d3d10core)
+    for i in 0u64..win32_d3d10.D3D10_EXPORT_COUNT {
+        let name = win32_d3d10.D3D10_EXPORT_NAMES[i]
+        let va = win32_d3d10.DISPATCH_BASE + i * s
+        append_builtin_export(mut lists, win32_d3d10.D3D10_DLL, port_builtin_pe.ImageExport.code(name, va))
+        if i != 3u64 && i != 4u64 {
+            append_builtin_export(mut lists, win32_d3d10.D3D10_1_DLL, port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    let d10_1_base = win32_d3d10.D3D10_EXPORT_COUNT
+    let d10c_base = append_named_slice(mut lists, win32_d3d10.D3D10_1_DLL, win32_d3d10.D3D10_1_EXPORT_NAMES, win32_d3d10.DISPATCH_BASE, d10_1_base, s)
+    let _ = append_named_slice(mut lists, win32_d3d10.D3D10CORE_DLL, win32_d3d10.D3D10CORE_EXPORT_NAMES, win32_d3d10.DISPATCH_BASE, d10c_base, s)
     // 37. win32-vulkan
     let _ = append_named_slice(mut lists, "vulkan-1.dll", win32_vulkan.VULKAN_EXPORT_NAMES, win32_vulkan.DISPATCH_BASE, 0u64, s)
-    // 38. win32-d3d9
+    // 38. win32-d3d9 (d3d9 + d3d8 + d3d8thk)
     let _ = append_named_slice(mut lists, "d3d9.dll", win32_d3d9.D3D9_EXPORT_NAMES, win32_d3d9.DISPATCH_BASE, 0u64, s)
-    // 39. win32-opengl32
+    let _ = append_named_slice(mut lists, win32_d3d9.D3D8_DLL, win32_d3d9.D3D8_EXPORT_NAMES, win32_d3d9.DISPATCH_BASE, win32_d3d9.METHOD_D3D8_EXPORT_BASE, s)
+    let _ = append_named_slice(mut lists, win32_d3d9.D3D8THK_DLL, win32_d3d9.D3D8THK_EXPORT_NAMES, win32_d3d9.DISPATCH_BASE, win32_d3d9.METHOD_D3D8THK_EXPORT_BASE, s)
+    // 39. win32-opengl32 (opengl32 + glu32)
     let _ = append_named_slice(mut lists, "opengl32.dll", win32_opengl32.OPENGL32_EXPORT_NAMES, win32_opengl32.DISPATCH_BASE, 0u64, s)
+    let _ = append_named_slice(mut lists, win32_opengl32.GLU32_DLL, win32_opengl32.GLU32_EXPORT_NAMES, win32_opengl32.GLU32_DISPATCH_BASE, 0u64, s)
 }
 
 priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
@@ -990,6 +1061,7 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_aligned_range(mut out, win32_net.DISPATCH_BASE, win32_net.DISPATCH_END, s)
     push_aligned_range(mut out, win32_wldap32.DISPATCH_BASE, win32_wldap32.DISPATCH_END, s)
     push_aligned_range(mut out, win32_steam.DISPATCH_BASE, win32_steam.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_eos.DISPATCH_BASE, win32_eos.DISPATCH_END, s)
     push_aligned_range(mut out, win32_setupapi.DISPATCH_BASE, win32_setupapi.DISPATCH_END, s)
     push_aligned_range(mut out, win32_shell_misc.DISPATCH_BASE, win32_shell_misc.DISPATCH_END, s)
     push_aligned_range(mut out, win32_shell_misc.DISPATCH_COM_BASE, win32_shell_misc.DISPATCH_COM_END, s)
@@ -1009,6 +1081,7 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_aligned_range(mut out, win32_dxgi.DISPATCH_BASE, win32_dxgi.DISPATCH_END, s)
     push_aligned_range(mut out, win32_d3d12_com.DISPATCH_BASE, win32_d3d12_com.DISPATCH_END, s)
     push_aligned_range(mut out, win32_d3d11.DISPATCH_BASE, win32_d3d11.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_d3d10.DISPATCH_BASE, win32_d3d10.DISPATCH_END, s)
     push_aligned_range(mut out, win32_vulkan.DISPATCH_BASE, win32_vulkan.DISPATCH_END, s)
     push_aligned_range(mut out, win32_d3d9.DISPATCH_BASE, win32_d3d9.DISPATCH_END, s)
     push_aligned_range(mut out, win32_opengl32.DISPATCH_BASE, win32_opengl32.DISPATCH_END, s)

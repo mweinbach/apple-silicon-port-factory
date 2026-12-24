@@ -594,6 +594,7 @@ priv struct AotRuntime {
     static_mods: u64
     disk_mods: u64
     total_blocks: u64
+    ext_stub_bank_base: u64
 }
 
 priv fn new_aot_runtime(
@@ -642,6 +643,7 @@ priv fn new_aot_runtime(
         static_mods: 0u64
         disk_mods: 0u64
         total_blocks: 0u64
+        ext_stub_bank_base: 0u64
     }
 }
 
@@ -669,6 +671,25 @@ priv fn dlopen_bundled_static_aot(contents: str, verbose: bool) needs { std.sys.
                         emit_stderr_line("[aot] warning: dlopen failed for Frameworks/$fname")
                     }
                 }
+            }
+        }
+    }
+}
+
+priv fn dlopen_manifest_aot_dylibs(
+    dylibs: [str],
+    game_dir: str,
+    verbose: bool,
+) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+    for raw in dylibs {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let full = if t.starts_with("/") { t } else { std.path.join(game_dir, t) }
+        if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+            if port_guest_mem.static_aot_dlopen(full) {
+                log_verbose(verbose, "[aot] loaded manifest aot_dylib '$full'")
+            } else {
+                emit_stderr_line("[aot] warning: dlopen failed for manifest aot_dylib '$full'")
             }
         }
     }
@@ -1265,6 +1286,7 @@ priv fn load_aot_for_runner_modules(
             let loaded_pinned = loaded.is_pinned()
             let loaded_enter: u64 = if loaded_pinned { loaded.enter_addr() } else { 0u64 }
             let loaded_ft_base = loaded.fast_thunk_code_base()
+            let loaded_ext_base = loaded.ext_stub_bank_base()
             let bc = loaded.block_count()
             let items: Vec<(u64, x86_jit_exec.AotBlockEntry)> = Vec.with_capacity(bc)
             let compiled_rvas: Vec<u32> = Vec.with_capacity(bc)
@@ -1297,6 +1319,14 @@ priv fn load_aot_for_runner_modules(
                 if record_static_fast_thunk_code_base(h, loaded_ft_base, added) {
                     let ft_hex = win32_abi_core.format_hex_u64(loaded_ft_base)
                     log_verbose(verbose, "[aot] captured disk fast-thunk bank 0 from $mod_name at $ft_hex")
+                }
+                if loaded_ext_base != 0u64 {
+                    with_aot_rt(h) { mut rt =>
+                        if rt.ext_stub_bank_base == 0u64 {
+                            rt.ext_stub_bank_base = loaded_ext_base
+                        }
+                    }
+                    log_verbose(verbose, "[aot] captured ext stub bank from $mod_name at ${win32_abi_core.format_hex_u64(loaded_ext_base)}")
                 }
                 let _ = (try loaded.snapshot_guest_hashes()).is_ok()
                 let vgen = loaded.va_gen()
@@ -1518,9 +1548,41 @@ priv fn finalize_aot_session_clean(h: RunnerHandle) needs { std.sys.Fs, std.sys.
     }
 }
 
+priv fn write_system32_pe_if_absent(
+    sys32: str,
+    dll: str,
+    exports: [port_builtin_pe.ImageExport],
+    tid: u64,
+    verbose: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock, OutputSink } {
+    let dst = std.path.join(sys32, dll)
+    if (try std.sys.Fs.lstat(dst)).is_ok() {
+        return true
+    }
+    let .Ok(built) = try port_builtin_pe.build(dll, 0x0000_0001_8000_0000u64, exports) else {
+        return true
+    }
+    let built_len = built.bytes.len()
+    let ts = std.sys.Clock.now()
+    let tmp = std.path.join(sys32, ".tmp-$dll-$tid-$ts")
+    if (try std.sys.Fs.write(tmp, built.bytes)).is_ok() {
+        if (try std.sys.Fs.lstat(dst)).is_ok() {
+            let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        } else if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+            let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        } else {
+            log_verbose(verbose, "materialized System32/$dll ($built_len bytes, ${exports.len()} exports)")
+        }
+        true
+    } else {
+        let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        false
+    }
+}
+
 /// Atomically materialize minimal core builtin PE32+ files under
-/// `<drive_c>/Windows/System32/` only when absent (never overwriting existing
-/// files, and silently skipping read-only roots).
+/// `<drive_c>/Windows/System32/` with real export catalogs only when absent
+/// (never overwriting existing files, and silently skipping read-only roots).
 priv fn materialize_core_system32_pes(drive_c: str, verbose: bool) needs { std.sys.Fs, std.sys.Clock, port_guest_mem.GuestMemSys, OutputSink } {
     let sys32 = std.path.join(drive_c, "Windows/System32")
     if (try std.sys.Fs.make_dir_all(sys32)) is .Err(_) {
@@ -1535,27 +1597,14 @@ priv fn materialize_core_system32_pes(drive_c: str, verbose: bool) needs { std.s
         "ucrtbase.dll",
     ]
     let tid = port_guest_mem.thr_self_id()
+    let lists = build_builtin_export_lists(0u64, 0u64, [], [], 0u64, false)
     for dll in core {
-        let dst = std.path.join(sys32, dll)
-        if (try std.sys.Fs.lstat(dst)).is_ok() {
-            continue
+        let canon = port_manifest.dll_map.canonical_dll(dll)
+        let exps: Vec<port_builtin_pe.ImageExport> = match lists.remove(canon) {
+            .Some(v) => move v
+            .None => []
         }
-        let .Ok(built) = try port_builtin_pe.build(dll, 0x0000_0001_8000_0000u64, []) else {
-            continue
-        }
-        let built_len = built.bytes.len()
-        let ts = std.sys.Clock.now()
-        let tmp = std.path.join(sys32, ".tmp-$dll-$tid-$ts")
-        if (try std.sys.Fs.write(tmp, built.bytes)).is_ok() {
-            if (try std.sys.Fs.lstat(dst)).is_ok() {
-                let _ = (try std.sys.Fs.remove(tmp)).is_ok()
-            } else if (try std.sys.Fs.rename(tmp, dst)).is_err() {
-                let _ = (try std.sys.Fs.remove(tmp)).is_ok()
-            } else {
-                log_verbose(verbose, "materialized System32/$dll ($built_len bytes)")
-            }
-        } else {
-            let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        if !write_system32_pe_if_absent(sys32, dll, exps.view_of(), tid, verbose) {
             return
         }
     }

@@ -118,6 +118,7 @@ pub bundle RunnerHostServices = {
     port_zlib.Zlib,
     port_metal4.Metal4Ffi,
     win32_window.WindowAppkitFfi,
+    win32_input.InputMacosFfi,
 }
 
 /// Per-thread observer/control service wrapping the active thread's shared
@@ -1000,6 +1001,21 @@ priv struct SharedMeta {
     gpu_pso_err: u64
     gpu_presents: u64
     call_counts: Map<u64, u64>
+    app_name: str
+    computer_name: Option<str>
+    pin_ymm_hi: bool
+    upscaler_mode: u8
+    nvapi_enabled: bool
+    d3d11_disabled: bool
+    input_live: bool
+    hdc_to_hwnd: Map<u64, u64>
+    d3d12_trace_path: Option<str>
+    last_pso_tick_secs: u64
+    last_input_hid_ns: u64
+    last_watchdog_ns: u64
+    call_export: Option<str>
+    call_export_args: Vec<str>
+    exe_base: u64
 }
 
 priv struct RunnerFastThunkCfg {
@@ -1189,6 +1205,18 @@ priv fn with_fence_waits<R: ?Discard>(h: RunnerHandle, f: |mut FenceWaitQueue| -
     std.sync.Shared.with(h.inner) { ri => ri.ext.fence_waits.with(f) }
 }
 
+priv fn with_mixers<R: ?Discard>(h: RunnerHandle, f: |mut MixerStreams| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ext.mixers.with(f) }
+}
+
+priv fn with_upscalers<R: ?Discard>(h: RunnerHandle, f: |mut UpscalerTable| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ext.upscalers.with(f) }
+}
+
+priv fn with_diag<R: ?Discard>(h: RunnerHandle, f: |mut Option<DiagState>| -> R from { f }) -> R {
+    std.sync.Shared.with(h.inner) { ri => ri.ext.diag.with(f) }
+}
+
 priv fn with_aot_rt<R: ?Discard>(h: RunnerHandle, f: |mut AotRuntime| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.aot_rt.with(f) }
 }
@@ -1274,7 +1302,7 @@ priv fn destroy_runner_state(
     }
     with_uga_slot(h) { mut slot =>
         if std.mem.take(mut slot) is .Some(st) {
-            st.gdi32.destroy()
+            st.destroy()
         }
     }
     with_winmm_slot(h) { mut slot =>
@@ -1485,6 +1513,7 @@ priv fn log_unimpl_once(h: RunnerHandle, label: str, detail: str) needs { Output
         m.unimpl_logged.insert(label.clone())
     }
     if should_log {
+        record_runner_stub_hit(h, label, "unimpl", detail)
         if detail.is_empty() {
             emit_stderr_line("UNIMPLEMENTED $label")
         } else {
@@ -2312,10 +2341,10 @@ priv fn read_bounded_dll_under_dir(
     read_regular_dll_bounded(candidate)
 }
 
-priv fn read_guest_dll_bytes(
+priv fn read_guest_dll_bytes_with_path(
     search_dirs: [str],
     dll_name: str,
-) -> Option<Vec<u8>> needs { std.sys.Fs } {
+) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
     if str_contains_nul(dll_name) {
         return .None
     }
@@ -2327,23 +2356,60 @@ priv fn read_guest_dll_bytes(
     for dir in search_dirs {
         let .Ok(raw_dir) = try std.sys.Fs.resolve(dir) else { continue }
         let canon_dir = trim_trailing_posix_slashes(raw_dir)
-        if read_bounded_dll_under_dir(canon_dir, std.path.join(dir, base)) is .Some(bytes) {
+        let direct = std.path.join(dir, base)
+        if read_bounded_dll_under_dir(canon_dir, direct) is .Some(bytes) {
             if !(pe_image.probe_pe_arch_bytes(bytes.view_of()) is .WrongArch(_)) {
-                return .Some(move bytes)
+                return .Some((move direct, move bytes))
             }
         }
         let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
         for ent in entries {
             if is_safe_dll_basename(ent.name) && port_manifest.to_ascii_lower(ent.name) == want {
-                if read_bounded_dll_under_dir(canon_dir, std.path.join(dir, ent.name)) is .Some(bytes) {
+                let cand = std.path.join(dir, ent.name)
+                if read_bounded_dll_under_dir(canon_dir, cand) is .Some(bytes) {
                     if !(pe_image.probe_pe_arch_bytes(bytes.view_of()) is .WrongArch(_)) {
-                        return .Some(move bytes)
+                        return .Some((move cand, move bytes))
                     }
                 }
             }
         }
     }
     .None
+}
+
+priv fn read_guest_dll_bytes(
+    search_dirs: [str],
+    dll_name: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match read_guest_dll_bytes_with_path(search_dirs, dll_name) {
+        .Some((_, bytes)) => .Some(move bytes)
+        .None => .None
+    }
+}
+
+priv fn read_and_verify_guest_dll(
+    h: RunnerHandle,
+    dirs: [str],
+    disk_name: str,
+    explicit_host: Option<str>,
+    base_name: str,
+) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    let pair: Option<(str, Vec<u8>)> = match explicit_host {
+        .Some(hp) => match read_regular_dll_bounded(hp) {
+            .Some(b) => .Some((hp.clone(), move b))
+            .None => .None
+        }
+        .None => read_guest_dll_bytes_with_path(dirs, disk_name)
+    }
+    match move pair {
+        .None => .Ok(.None)
+        .Some((hp, data)) => {
+            if verify_pspc_loaded_image(h, base_name, hp, data.view_of()) is .Err(msg) {
+                return .Err(msg)
+            }
+            .Ok(.Some(move data))
+        }
+    }
 }
 
 priv fn resolve_vfs_guest_path(
@@ -3018,13 +3084,10 @@ priv layer RunnerLoaderHooks(
                         if !fallback_disk {
                             .Err(berr)
                         } else {
-                            let bytes_opt: Option<Vec<u8>> = match explicit_host {
-                                .Some(hp) => read_regular_dll_bounded(hp)
-                                .None => read_guest_dll_bytes(dirs.view_of(), eff_norm)
-                            }
-                            match move bytes_opt {
-                                .None => .Err(berr)
-                                .Some(data) => with_mapper(h) { mut slot =>
+                            match read_and_verify_guest_dll(h, dirs.view_of(), eff_norm, explicit_host, base_name) {
+                                .Err(perr) => .Err(perr)
+                                .Ok(.None) => .Err(berr)
+                                .Ok(.Some(data)) => with_mapper(h) { mut slot =>
                                     let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
                                     let win_full = join_win_dir_file(win_dir, base_name)
                                     let prev_sm = m.config.strict_missing_modules
@@ -3048,13 +3111,10 @@ priv layer RunnerLoaderHooks(
                 }
             }
             .DiskOnly { disk_name } => {
-                let bytes_opt: Option<Vec<u8>> = match explicit_host {
-                    .Some(hp) => read_regular_dll_bounded(hp)
-                    .None => read_guest_dll_bytes(dirs.view_of(), disk_name)
-                }
-                match move bytes_opt {
-                    .None => .Err("not found")
-                    .Some(data) => with_mapper(h) { mut slot =>
+                match read_and_verify_guest_dll(h, dirs.view_of(), disk_name, explicit_host, base_name) {
+                    .Err(perr) => .Err(perr)
+                    .Ok(.None) => .Err("not found")
+                    .Ok(.Some(data)) => with_mapper(h) { mut slot =>
                         let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
                         let win_full = join_win_dir_file(win_dir, base_name)
                         let prev_sm = m.config.strict_missing_modules
@@ -3075,9 +3135,13 @@ priv layer RunnerLoaderHooks(
                 }
             }
             .DiskFirst { disk_name, builtin_fallback } => {
-                let bytes_opt: Option<Vec<u8>> = match explicit_host {
-                    .Some(hp) => read_regular_dll_bounded(hp)
-                    .None => read_guest_dll_bytes(dirs.view_of(), disk_name)
+                let bytes_res = read_and_verify_guest_dll(h, dirs.view_of(), disk_name, explicit_host, base_name)
+                let bytes_opt: Option<Vec<u8>> = match move bytes_res {
+                    .Err(perr) => {
+                        log_verbose(verbose || trace_gpu, "load_dll($base_name) failed: $perr")
+                        fail .DllNotFound
+                    }
+                    .Ok(v) => move v
                 }
                 with_mapper(h) { mut slot =>
                     let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
@@ -3987,6 +4051,11 @@ priv fn dispatch_kernel32_call_body(
     x86_eh.GuestDispatch,
 } {
     // 1. Stateless `kernel32` exports (never lock `k32` or `nt`, safe inside any callback).
+    if id == win32_kernel32.EXP_GET_COMPUTER_NAME_W {
+        if dispatch_get_computer_name_override(h, args.arg(0u64), args.arg(1u64)) is .Some(v) {
+            return .Continue { rax: v }
+        }
+    }
     if id == win32_kernel32.EXP_LOAD_LIBRARY_A {
         if check_explicit_load_library_wrong_arch(h, args.arg(0u64), false) {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_BAD_EXE_FORMAT)
@@ -4402,6 +4471,7 @@ priv fn dispatch_kernel32_call_body(
         emit_stderr_line("error: re-entrant kernel32.dll!$name while NtdllState unavailable")
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32!$name" })
     }
+    let is_proc_heap = args.rcx != 0u64 && args.rcx == nt.process_heap_handle()
     let outcome = win32_kernel32.dispatch_kernel32_by_id(mut k32, mut nt, id, args)
     if id == win32_kernel32.EXP_TLS_ALLOC {
         if outcome is .Return64(idx) && idx < 64u64 {
@@ -4426,6 +4496,9 @@ priv fn dispatch_kernel32_call_body(
     }
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    if is_proc_heap {
+        outcome = fallback_crt_heap_outcome(id, true, args, outcome)
+    }
     if id == win32_kernel32.EXP_QUEUE_USER_APC {
         notify_sync_change(h)
     } else if id == win32_kernel32.EXP_SIGNAL_OBJECT_AND_WAIT
@@ -4831,7 +4904,33 @@ priv fn dispatch_crt_call_body(
     if id == win32_crt.EXP_STRNICMP { return .Continue { rax: win32_crt.crt_strnicmp(args.rcx, args.rdx, args.r8).cast_unsigned().to_u64() } }
     if id == win32_crt.EXP_WCSLEN { return .Continue { rax: win32_crt.crt_wcslen(args.rcx) } }
     if id == win32_crt.EXP_WCSCMP { return .Continue { rax: win32_crt.crt_wcscmp(args.rcx, args.rdx).cast_unsigned().to_u64() } }
-    if id == win32_crt.EXP_MALLOC || id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR {
+    if id == win32_crt.EXP_OP_NEW
+        || id == win32_crt.EXP_OP_NEW_ARR
+        || id == win32_crt.EXP_OP_NEW_DBG
+        || id == win32_crt.EXP_OP_NEW_ARR_DBG
+    {
+        if args.rcx > 0u64 {
+            let p = win32_crt.CrtAllocator.alloc(args.rcx, false)
+            if p != 0u64 {
+                return .Continue { rax: p }
+            }
+        }
+        return dispatch_crt_new_slow(h, mut cpu, id, args.rcx, .Throwing)
+    }
+    if id == win32_crt.EXP_MSVCRT_OP_NEW_NOTHROW
+        || id == win32_crt.EXP_MSVCRT_OP_NEW_ARR_NOTHROW
+        || id == win32_crt.EXP_MSVCRT_OP_NEW_DBG_NOTHROW
+        || id == win32_crt.EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW
+    {
+        if args.rcx > 0u64 {
+            let p = win32_crt.CrtAllocator.alloc(args.rcx, false)
+            if p != 0u64 {
+                return .Continue { rax: p }
+            }
+        }
+        return dispatch_crt_new_slow(h, mut cpu, id, args.rcx, .MsvcrtNothrow)
+    }
+    if id == win32_crt.EXP_MALLOC {
         let p = win32_crt.CrtAllocator.alloc(args.rcx, false)
         if p != 0u64 {
             return .Continue { rax: p }
@@ -4839,6 +4938,7 @@ priv fn dispatch_crt_call_body(
         if meta_trace_gpu(h) {
             emit_stderr_line("[oom] crt_malloc(size=${args.rcx}) == 0 @ ${symbolize_addr(h, cpu.rip)}")
         }
+        return dispatch_crt_new_slow(h, mut cpu, id, args.rcx, .MallocRespectMode)
     }
     if id == win32_crt.EXP_CALLOC {
         let ok_sz = (try port_bytes.checked_mul_u64(args.rcx, args.rdx)).ok()
@@ -5001,7 +5101,9 @@ priv fn dispatch_uga_call(
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         return .Continue { rax: 0u64 }
     }
-    if id == win32_user_gdi_advapi.EXPORT_DISPATCH_MESSAGE_W {
+    if id == win32_user_gdi_advapi.EXPORT_DISPATCH_MESSAGE_W
+        || id == win32_user_gdi_advapi.EXPORT_DISPATCH_MESSAGE_A
+    {
         let msg_va = rcx
         if !win32_user_gdi_advapi.checked_va_span(msg_va, 48u64) {
             win32_user_gdi_advapi.set_last_error(win32_user_gdi_advapi.ERROR_INVALID_PARAMETER)
@@ -5034,6 +5136,9 @@ priv fn dispatch_uga_call(
     if id == win32_user_gdi_advapi.EXPORT_DEF_WINDOW_PROC_W {
         return .Continue { rax: win32_user_gdi_advapi.def_window_proc_w(rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) }
     }
+    if id == win32_user_gdi_advapi.EXPORT_DEF_WINDOW_PROC_A {
+        return .Continue { rax: win32_user_gdi_advapi.def_window_proc_a(rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) }
+    }
     if id == win32_user_gdi_advapi.EXPORT_CALL_WINDOW_PROC_W {
         let a4 = make_uga_args(rcx, rdx, r8, r9, rsp).arg_u64(4)
         return .Continue { rax: if rcx != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(rcx, rdx, win32_user_gdi_advapi.low_u32(r8), r9, a4) } else { 0u64 } }
@@ -5048,15 +5153,34 @@ priv fn dispatch_uga_call(
     }
     if id == win32_user_gdi_advapi.EXPORT_ENUM_DISPLAY_MONITORS {
         if r8 == 0u64 { return .Continue { rax: 0u64 } }
-        let (dw, dh) = with_uga_slot(h) { mut slot =>
-            if slot is .Some(st) { (st.display.width, st.display.height) } else { (1920u32, 1080u32) }
+        let (mons, dw, dh) = with_uga_slot(h) { mut slot =>
+            if slot is .Some(st) {
+                (win32_user_gdi_advapi.get_monitors(st), st.display.width, st.display.height)
+            } else {
+                let empty_mons: Vec<win32_user_gdi_advapi.MonitorDesc> = []
+                (move empty_mons, 1920u32, 1080u32)
+            }
         }
         let rect_va = win32_crt.CrtAllocator.alloc(16u64, true)
-        if rect_va != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(rect_va + 8u64, dw)
-            port_guest_mem.GuestMemSys.wr_u32(rect_va + 12u64, dh)
+        if mons.is_empty() {
+            if rect_va != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(rect_va + 8u64, dw)
+                port_guest_mem.GuestMemSys.wr_u32(rect_va + 12u64, dh)
+            }
+            let _ = invoke_guest_callback(h, r8, win32_user_gdi_advapi.HMONITOR_PRIMARY_PSEUDO, 0u64, rect_va, r9).is_ok()
+        } else {
+            for mon in mons {
+                if rect_va != 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 0u64, mon.frame.left.cast_unsigned())
+                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 4u64, mon.frame.top.cast_unsigned())
+                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 8u64, mon.frame.right.cast_unsigned())
+                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 12u64, mon.frame.bottom.cast_unsigned())
+                }
+                if invoke_guest_callback(h, r8, mon.handle, 0u64, rect_va, r9) is .Ok(0u64) {
+                    break
+                }
+            }
         }
-        let _ = invoke_guest_callback(h, r8, win32_user_gdi_advapi.HMONITOR_PRIMARY_PSEUDO, 0u64, rect_va, r9).is_ok()
         if rect_va != 0u64 {
             let _ = win32_crt.CrtAllocator.free(rect_va)
         }
@@ -5086,14 +5210,25 @@ priv fn dispatch_uga_call(
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant GetMessage" })
             }
             maybe_pump_host_events(h, mut uga)
-            let got = win32_user_gdi_advapi.peek_message_w(
-                mut uga.user32,
-                rcx,
-                rdx,
-                f_min,
-                f_max,
-                win32_user_gdi_advapi.PM_REMOVE,
-            )
+            let got = if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
+                win32_user_gdi_advapi.peek_message_a(
+                    mut uga.user32,
+                    rcx,
+                    rdx,
+                    f_min,
+                    f_max,
+                    win32_user_gdi_advapi.PM_REMOVE,
+                )
+            } else {
+                win32_user_gdi_advapi.peek_message_w(
+                    mut uga.user32,
+                    rcx,
+                    rdx,
+                    f_min,
+                    f_max,
+                    win32_user_gdi_advapi.PM_REMOVE,
+                )
+            }
             let bad_hwnd = got == 0i32 && rdx != 0u64 && uga.user32.get_window(rdx).is_none()
             put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
             if got != 0i32 {
@@ -5149,11 +5284,16 @@ priv fn dispatch_uga_call(
             .Exiting => .Stop(.ThreadExit { code: 0u32 })
         }
     }
+    if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 158u32 {
+        sync_clipboard_on_open(h)
+    }
     let uga_args = make_uga_args(rcx, rdx, r8, r9, rsp)
     let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant user/gdi/advapi #$id" })
     }
-    if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W {
+    if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W
+        || id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_A
+    {
         maybe_pump_host_events(h, mut uga)
     }
     if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && (meta_is_verbose(h) || meta_trace_gpu(h)) {
@@ -5169,8 +5309,16 @@ priv fn dispatch_uga_call(
                 let raw_w = uga_args.arg_u32(6).cast_signed()
                 let raw_h = uga_args.arg_u32(7).cast_signed()
                 maybe_create_host_window(h, v, r8, raw_w, raw_h)
+            } else if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A && v != 0u64 {
+                let raw_w = uga_args.arg_u32(6).cast_signed()
+                let raw_h = uga_args.arg_u32(7).cast_signed()
+                maybe_create_host_window_a(h, v, r8, raw_w, raw_h)
             } else if id == win32_user_gdi_advapi.EXPORT_DESTROY_WINDOW && v != 0u64 {
                 maybe_destroy_host_window(h, rcx)
+            } else if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 41u32 && v != 0u64 && rcx != 0u64 {
+                with_meta(h) { mut m => m.hdc_to_hwnd.insert(v, rcx) }
+            } else if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 42u32 && rdx != 0u64 {
+                with_meta(h) { mut m => let _ = m.hdc_to_hwnd.remove(rdx) }
             }
             .Continue { rax: v }
         }
@@ -5247,6 +5395,7 @@ priv fn dispatch_wine_stub_exception(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     let label = "$dll!$name"
     let caller = win32_abi_core.format_hex_u64(call_rip)
+    record_runner_stub_hit(h, label, "wine_stub", importer)
     emit_stderr_line("WINE_STUB $label (from $importer, rip=$caller)")
     let info_opt: Option<port_mapper.WineStubInfo> = if target_va != 0u64 {
         with_mapper(h) { mut slot =>
@@ -6756,6 +6905,9 @@ priv fn try_fast_leaf_crt(
         return true
     }
     if id == win32_crt.EXP_MALLOC || id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR {
+        if rcx == 0u64 && (id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR) {
+            return false
+        }
         let p = win32_crt.CrtAllocator.alloc(rcx, false)
         if p == 0u64 { return false }
         cpu.write_gpr(.RAX, p)
@@ -8634,6 +8786,21 @@ priv fn make_empty_meta(
         gpu_pso_err: 0u64
         gpu_presents: 0u64
         call_counts: Map.new()
+        app_name: ""
+        computer_name: .None
+        pin_ymm_hi: false
+        upscaler_mode: UPSCALER_MODE_TEMPORAL
+        nvapi_enabled: false
+        d3d11_disabled: false
+        input_live: false
+        hdc_to_hwnd: Map.new()
+        d3d12_trace_path: .None
+        last_pso_tick_secs: 0u64
+        last_input_hid_ns: 0u64
+        last_watchdog_ns: 0u64
+        call_export: .None
+        call_export_args: []
+        exe_base: 0u64
     }
 }
 
@@ -8662,8 +8829,11 @@ priv fn run_main_guest_body(
         RunnerThreadLocalLive(new_thread_local_state(teb_va, main_stack_limit, stack_base, false)),
     } {
         if jit_enabled || aot_only {
-            let use_lse2 = with_meta(handle) { mut m => m.jit_lse2 }
+            let (use_lse2, pin_ymm_hi) = with_meta(handle) { mut m => (m.jit_lse2, m.pin_ymm_hi) }
             let jit_state = make_runner_jit_state(aot_only, 2048u32, use_lse2)
+            if pin_ymm_hi {
+                jit_state.set_pin_ymm_hi(true)
+            }
             if aot_only {
                 jit_state.set_aot_only(true)
             }
@@ -8732,7 +8902,13 @@ priv fn execute_mapped_guest(
             _ => (EXIT_FAULT, "unexpected init unwind")
         }
     }
-    // 2. Run `mapper.exe_entry_va()`.
+    // 2. Run `--call-export` (if set) or `mapper.exe_entry_va()`.
+    let (ce_opt, ce_args, exe_base) = with_meta(handle) { mut m =>
+        (m.call_export.clone(), m.call_export_args.clone(), m.exe_base)
+    }
+    if ce_opt is .Some(spec) {
+        return run_call_export_on_guest(handle, mut cpu, exe_base, spec, ce_args.view_of())
+    }
     let entry_args = x86_exec.GuestArgs.empty()
     match run_guest_call(handle, mut cpu, entry_va, move entry_args) {
         .Returned { rax } => {
@@ -8839,13 +9015,121 @@ priv fn resolve_effective_cpu_count(
     }
 }
 
+priv fn maybe_log_bundled_plugins(
+    game_dir: str,
+    exe_name: str,
+    extras: ManifestExtras,
+    verbose: bool,
+) needs { std.sys.Fs, OutputSink } {
+    if extras.bundled_plugins.is_empty() && extras.plugin_dirs.is_empty() {
+        return
+    }
+    let found = port_manifest.plugins.discover_bundled_plugins(
+        game_dir,
+        .None,
+        { dll => is_wired_builtin_dll(dll) },
+        extras.plugin_dirs.view_of(),
+        extras.bundled_plugins.view_of(),
+        .Some(exe_name.clone()),
+    )
+    log_verbose(verbose, "discovered ${found.len()} bundled plugin(s) from manifest")
+}
+
+priv fn apply_runner_meta_extras(
+    mut meta: SharedMeta,
+    cfg: RunnerConfig,
+    env: RunnerEnv,
+    extras: ManifestExtras,
+    exe_base: u64,
+    all_guest_args: [str],
+) {
+    meta.app_name = extras.app_name.clone()
+    meta.computer_name = extras.computer_name.clone()
+    meta.pin_ymm_hi = env.pin_ymm_hi
+    meta.upscaler_mode = extras.upscaler_mode
+    meta.nvapi_enabled = extras.nvapi_enabled
+    meta.d3d11_disabled = env.d3d11_disabled
+    meta.d3d12_trace_path = env.d3d12_trace.clone()
+    meta.call_export = cfg.call_export.clone()
+    meta.exe_base = exe_base
+    if cfg.call_export.is_some() {
+        for a in all_guest_args {
+            meta.call_export_args.push(a.clone())
+        }
+    }
+    if env.pso_reset_batch is .Some(v) {
+        meta.pso_env.push(("PORT_IOS_PSO_RESET_BATCH", v.clone()))
+    }
+    if env.metal_pipeline_export is .Some(v) {
+        meta.pso_env.push(("PORT_METAL_PIPELINE_EXPORT", v.clone()))
+    }
+    if meta.steam_app_id.is_none() {
+        if env.steam_app_id is .Some(raw) {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            if parsed is .Some(n) && n > 0u64 && n <= std.u32.MAX.to_u64() {
+                meta.steam_app_id = .Some(n.to_u32())
+            }
+        }
+    }
+}
+
+priv fn exec_mode_label(jit_enabled: bool, aot_enabled: bool, aot_only: bool) -> str {
+    if aot_only { "aot-only" } else if jit_enabled && aot_enabled { "jit+aot" } else if jit_enabled { "jit" } else { "interp" }
+}
+
 /// Execute a parsed `RunnerConfig` against an explicit `RunnerEnv`.
 /// Streams stdout/stderr through `OutputSink` and returns `RunOutput` metadata.
 pub fn run_config(
     cfg: RunnerConfig,
-    env: RunnerEnv,
+    env_in: RunnerEnv,
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks } {
+    let env = env_in.clone()
     let verbose = cfg.verbose
+    let in_bundle = env.bundle_contents.is_some()
+    let manifest_path: Option<str> = match cfg.manifest_path {
+        .Some(p) => .Some(p.clone())
+        .None => match env.manifest {
+            .Some(p) => .Some(p.clone())
+            .None => match env.bundle_contents {
+                .Some(bc) => {
+                    let cand = std.path.join(bc, "Resources/game.toml")
+                    if (std.sys.Fs.exists(cand) ?? false) { .Some(move cand) } else { .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    let target_opt: Option<port_mapper.TargetConfig> = match manifest_path {
+        .Some(mp) => {
+            match (try port_mapper.load_target_file(mp)) {
+                .Ok(t) => .Some(move t)
+                .Err(e) => {
+                    emit_stderr_line("error: failed to load manifest '$mp': $e")
+                    return RunOutput.with_code(EXIT_ERROR, "manifest error")
+                }
+            }
+        }
+        .None => .None
+    }
+    let man_opt: Option<port_manifest.manifest.GameManifest> = if target_opt is .Some(t) {
+        .Some(t.manifest.clone())
+    } else {
+        .None
+    }
+    if cfg.knobs {
+        return run_knobs_listing(man_opt, manifest_path, env, cfg.json_out)
+    }
+    let extras = apply_manifest_extra_fields(man_opt, cfg, mut env, verbose)
+    if cfg.prewarm_shaders || env.prewarm_shaders {
+        let pm: Option<str> = match cfg.pso_manifest {
+            .Some(p) => .Some(p.clone())
+            .None => env.pso_manifest.clone()
+        }
+        return run_prewarm_shaders(pm, verbose)
+    }
+    if env.d3d12_trace is .Some(tp) && verbose {
+        log_verbose(true, "PORT_D3D12_TRACE=$tp recorded (binary trace capture not yet wired)")
+    }
     let aot_threads = cfg.aot_threads ?? (env.aot_threads ?? 0u32)
     let strict_mode = parse_aot_strict_mode(env.aot_strict)
     let skip_stems = parse_aot_skip_stems(env.aot_skip)
@@ -8857,7 +9141,6 @@ pub fn run_config(
     if verbose && env.interp_loops {
         log_verbose(true, "PORT_INTERP_LOOPS=1 recorded")
     }
-    let in_bundle = env.bundle_contents.is_some()
     let fail_on_unimpl = cfg.fail_on_unimpl_op ?? (env.fail_on_unimpl_op ?? true)
     let aot_only = cfg.aot_only ?? (env.aot_only ?? false)
     let jit_enabled = cfg.jit ?? (env.jit ?? (!aot_only && x86_exec.jit_available()))
@@ -8896,31 +9179,6 @@ pub fn run_config(
     let report_json_path: Option<str> = match cfg.report_json {
         .Some(p) => .Some(p.clone())
         .None => env.report_json.clone()
-    }
-    let manifest_path: Option<str> = match cfg.manifest_path {
-        .Some(p) => .Some(p.clone())
-        .None => match env.manifest {
-            .Some(p) => .Some(p.clone())
-            .None => match env.bundle_contents {
-                .Some(bc) => {
-                    let cand = std.path.join(bc, "Resources/game.toml")
-                    if (std.sys.Fs.exists(cand) ?? false) { .Some(move cand) } else { .None }
-                }
-                .None => .None
-            }
-        }
-    }
-    let target_opt: Option<port_mapper.TargetConfig> = match manifest_path {
-        .Some(mp) => {
-            match (try port_mapper.load_target_file(mp)) {
-                .Ok(t) => .Some(move t)
-                .Err(e) => {
-                    emit_stderr_line("error: failed to load manifest '$mp': $e")
-                    return RunOutput.with_code(EXIT_ERROR, "manifest error")
-                }
-            }
-        }
-        .None => .None
     }
 
     // Resolve PE path, game dir, and exe basename.
@@ -9009,6 +9267,9 @@ pub fn run_config(
         emit_stderr_line("warning: skipping non-PE32+ image '$pe_path' (magic=$mag_h, machine=$mach_h)")
         emit_stdout("SKIPPED: PE32 (32-bit) image ($pe_path)\n")
         return RunOutput.with_code(EXIT_OK, "skipped non-PE32+")
+    }
+    if cfg.list_exports {
+        return run_list_exports(pe_path, pe_bytes.view_of(), cfg.json_out)
     }
     let want_base_retry = match target_opt {
         .Some(t) => t.manifest.preferred_base_retry ?? false
@@ -9155,9 +9416,10 @@ pub fn run_config(
     // spilling into `ThunkArena`.
     mcfg.preload_core_builtins = false
 
+    let overrides_opt: Option<str> = if cfg.no_builtin_overrides { .None } else { env.builtin_overrides }
     let routing: port_manifest.dll_map.DllRoutingTable = match target_opt {
-        .Some(t) => t.routing_table([], env.builtin_overrides)
-        .None => port_manifest.manifest.GameManifest.new().routing_table([], env.builtin_overrides)
+        .Some(t) => t.routing_table([], overrides_opt)
+        .None => port_manifest.manifest.GameManifest.new().routing_table([], overrides_opt)
     }
 
     let mapper = match (try port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())) {
@@ -9205,6 +9467,9 @@ pub fn run_config(
         type_info_vftable_va: type_info_vftable_page.0
     })
     let crt_data = win32_crt.crt_data_exports(crt_state_init)
+    for lde in win32_crt.crt_legacy_data_exports(crt_state_init) {
+        crt_data.push(lde.clone())
+    }
     let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_state_init)
     defer {
         if std.mem.take(mut crt_opt) is .Some(cs) {
@@ -9296,9 +9561,21 @@ pub fn run_config(
     let boot_ns = std.sys.Clock.now()
     let _ = (try mapper.update_kuser_times(0u64, win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall()))).is_ok()
 
+    let pspc_plan: Option<port_loader_diag.PspcMountPlan> = if !offline_aot_mode {
+        if target_opt is .Some(t) {
+            maybe_setup_pspc_sdk(t.manifest, game_dir, drive_c, verbose)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     let search_dirs: Vec<str> = [exe_dir.clone()]
     if game_dir != exe_dir {
         search_dirs.push(game_dir.clone())
+    }
+    if pspc_plan is .Some(pp) {
+        search_dirs.push(pp.host_version_dir.clone())
     }
     search_dirs.push(drive_c.clone())
 
@@ -9323,6 +9600,7 @@ pub fn run_config(
     log_verbose(verbose, "KUSER_SHARED_DATA va=${win32_abi_core.format_hex_u64(kuser_va)} direct=$kuser_is_direct")
 
     if cfg.prewarm_aot {
+        maybe_log_bundled_plugins(game_dir, exe_name, extras, verbose)
         if !aot_disk_enabled {
             let _ = (try mapper.unload_all()).is_ok()
             emit_stderr_line("[aot] skipped --prewarm-aot because PORT_CHILD_PROCESS=1")
@@ -9348,6 +9626,7 @@ pub fn run_config(
         return RunOutput.with_code(code, reason)
     }
     if cfg.emit_static_o is .Some(out_obj_dir) {
+        maybe_log_bundled_plugins(game_dir, exe_name, extras, verbose)
         let (code, reason) = emit_static_o_mapped_modules(
             mapper,
             out_obj_dir,
@@ -9392,8 +9671,11 @@ pub fn run_config(
             return RunOutput.with_code(EXIT_ERROR, "ntdll init error")
         }
     }
-    // Mount `win_dir` to `game_dir` and apply `PORT_MOUNTS` + `--mount`.
+    // Mount `win_dir` to `game_dir`, optional PSPC SDK, and apply `PORT_MOUNTS` + `--mount`.
     let _ = (try nt_state.vfs.add_mount(win_dir, game_dir)).is_ok()
+    if pspc_plan is .Some(pp) {
+        let _ = (try nt_state.vfs.add_mount(pp.guest_mount_dir, pp.host_series_dir)).is_ok()
+    }
     let mount_specs: Vec<str> = []
     if env.mounts is .Some(ms) {
         for p in split_mounts_env(ms) { mount_specs.push(p.clone()) }
@@ -9419,7 +9701,7 @@ pub fn run_config(
     k32_state.env = move k32_env
 
     let com_cfg = win32_com_shell.ComShellConfig {
-        vfs: win32_rt_base.VfsConfig.new(drive_c, win_dir, .Some(game_dir))
+        vfs: win32_rt_base.VfsConfig.new(drive_c, win_dir, .Some(game_dir.clone()))
         module_image_path: exe_win_path.clone()
     }
     let com_state = match (try win32_com_shell.ComShellState.new(move com_cfg)) {
@@ -9520,6 +9802,7 @@ pub fn run_config(
     if env.pso_max_compiles is .Some(v) { meta.pso_env.push(("PORT_MAX_PSO_COMPILES", v.clone())) }
     if env.mtl_shader_validation is .Some(v) { meta.pso_env.push(("MTL_SHADER_VALIDATION", v.clone())) }
     if meta.pso_cache_fallback is .Some(v) { meta.pso_env.push(("PORT_PSO_CACHE_FALLBACK", v.clone())) }
+    apply_runner_meta_extras(mut meta, cfg, env, extras, exe_base, all_guest_args.view_of())
     let eff_pso_rw: Option<str> = match meta.pso_cache_root {
         .Some(r) if !r.is_empty() && r != "0" => .Some(r.clone())
         _ => .None
@@ -9604,14 +9887,29 @@ pub fn run_config(
         handle.close()
     }
     sync_mapper_artifacts(handle)
+    let diag_st = make_diag_state(
+        cfg,
+        env,
+        extras.app_name,
+        pe_path,
+        game_dir,
+        manifest_path,
+        exec_mode_label(jit_enabled, aot_enabled, aot_only),
+        guest_pid,
+        boot_ns,
+        report_json_path,
+        move pspc_plan,
+        verbose,
+    )
+    install_diag_state(handle, move diag_st)
+    record_runner_milestone(handle, .MapImage, true, "$mod_count module(s)")
 
     if cfg.no_run {
         close_and_drop_spawn_ch(move spawn_ch)
         let labels = with_meta(handle) { mut m => m.unresolved_labels.clone() }
-        if report_json_path is .Some(rp) {
-            let js = format_report_json(pe_path, EXIT_OK, "no-run", 0u64, 0u64, labels.view_of(), mod_count)
-            write_report_json_file(rp, js)
-        }
+        finalize_and_write_diag_reports(
+            handle, report_json_path, pe_path, EXIT_OK, "no-run", 0u64, 0u64, labels.view_of(), mod_count, [], cfg.json_out,
+        )
         return RunOutput {
             exit_code: EXIT_OK
             unresolved_imports: unres_count
@@ -9663,13 +9961,19 @@ pub fn run_config(
     with_meta(handle) { mut m => m.jit_lse2 = use_lse2 }
     with_aot_rt(handle) { mut rt => rt.load_policy = load_policy }
 
+    if !extras.aot_dylibs.is_empty() {
+        dlopen_manifest_aot_dylibs(extras.aot_dylibs.view_of(), game_dir, verbose)
+    }
     if aot_enabled {
         load_aot_for_runner_modules(handle, 0u64, verbose || (env.trace_gpu ?? false), true)
         if check_aot_strict_after_load(handle) is .Some(msg) {
+            record_runner_milestone(handle, .LoadAot, false, msg)
             close_and_drop_spawn_ch(move spawn_ch)
             return RunOutput.with_code(EXIT_AOT_STRICT, msg)
         }
+        record_runner_milestone(handle, .LoadAot, true, "")
     }
+    record_runner_milestone(handle, .EntryPoint, true, win32_abi_core.format_hex_u64(entry_va))
 
     let final_code: u8 = EXIT_OK
     let final_reason: str = "ok"
@@ -9717,15 +10021,30 @@ pub fn run_config(
                     }
                     run_main_guest_body(gh, gch, jit_enabled, aot_only, aot_enabled, teb_va, stack_base, entry_va, verbose)
                 }
+                let in_rc = win32_input.macos_input_start()
+                if in_rc == 0i32 {
+                    with_meta(handle) { mut m => m.input_live = true }
+                }
+                defer {
+                    if in_rc == 0i32 {
+                        with_meta(handle) { mut m => m.input_live = false }
+                        let _ = win32_input.macos_input_stop()
+                    }
+                }
+                sync_host_monitors_on_main(handle)
                 let pending_msgs: Vec<(u64, u32, u64, u64)> = []
+                let pending_extras: Vec<HostEventExtra> = []
                 loop {
                     drain_win_cmds_on_main(handle)
-                    pump_host_events_on_main(handle, mut pending_msgs)
+                    apply_host_win_ops_on_main(handle)
+                    pump_host_events_on_main(handle, mut pending_msgs, mut pending_extras)
+                    poll_live_input_devices(handle, std.sys.Clock.now())
                     let done = std.sync.Shared.with_mutex(guest_done) { mut d => d }
                     if done { break }
                     sleep_brief_ns(4_000_000u64)
                 }
                 drain_win_cmds_on_main(handle)
+                apply_host_win_ops_on_main(handle)
                 with_meta(handle) { mut m => m.win_pump_active = false }
                 std.tasks.Task.join_ok(move guest_task)
             } else {
@@ -9768,20 +10087,20 @@ pub fn run_config(
         m.gpu_presents = gpu_presents
         m.unresolved_labels.clone()
     }
-    if report_json_path is .Some(rp) {
-        let fast_leaf = collect_fast_leaf_histogram(handle)
-        let js = format_report_json_with_fast_leaf(
-            pe_path,
-            final_code,
-            final_reason,
-            steps_used,
-            host_calls,
-            labels.view_of(),
-            mod_count,
-            fast_leaf.view_of(),
-        )
-        write_report_json_file(rp, js)
-    }
+    let fast_leaf = collect_fast_leaf_histogram(handle)
+    finalize_and_write_diag_reports(
+        handle,
+        report_json_path,
+        pe_path,
+        final_code,
+        final_reason,
+        steps_used,
+        host_calls,
+        labels.view_of(),
+        mod_count,
+        fast_leaf.view_of(),
+        cfg.json_out,
+    )
     RunOutput {
         exit_code: final_code
         steps: steps_used

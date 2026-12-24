@@ -1,0 +1,730 @@
+/// Wave G3 GPU vendor hook bridge (`win32_gpu_vendor` <-> `d3d12_extras` /
+/// `d3d12_resources` / `win32_d3d12_com` / `win32_dxgi` / `win32_d3d11`),
+/// `win32_d3d10` dispatch, D3D9/OpenGL32 windowed Metal present hooks, and
+/// `metal_core.pipeline` PSO cache env/background-flush/compaction helpers.
+namespace port_runner
+
+priv const UPSCALER_MODE_OFF: u8 = 0u8
+priv const UPSCALER_MODE_SPATIAL: u8 = 1u8
+priv const UPSCALER_MODE_TEMPORAL: u8 = 2u8
+
+priv struct UpscalerTable {
+    next_id: u64
+    scalers: Map<u64, d3d12_extras.MetalFxScaler>
+}
+
+priv fn new_upscaler_table() -> UpscalerTable {
+    UpscalerTable {
+        next_id: 1u64
+        scalers: Map.new()
+    }
+}
+
+priv fn destroy_upscaler_table(
+    mut tbl: UpscalerTable,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi } {
+    let keys: Vec<u64> = []
+    for k in tbl.scalers.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if tbl.scalers.remove(k) is .Some(sc) {
+            let s = sc
+            s.destroy(mut dev)
+        }
+    }
+}
+
+priv fn dxgi_to_mtl_format(dxgi: u32, is_depth: bool) -> u32 {
+    if dxgi == 0u32 { return 0u32 }
+    d3d12_types.resource_format(dxgi, is_depth)
+}
+
+priv fn resolve_d3d12_cmdlist_id(
+    st: win32_d3d12_com.D3d12ComState,
+    va: u64,
+) -> Option<d3d12_cmdlist.CmdListId> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let .Some(ch) = st.resolve_handle(va) else { return .None }
+    let idx = ch.index().to_u64()
+    if idx >= st.slots.len() { return .None }
+    match st.slots[idx].entry {
+        .Some(e) => match e.payload {
+            .CmdList(cl) => .Some(cl.id)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn resolve_d3d12_mtl_tex(
+    st: win32_d3d12_com.D3d12ComState,
+    dev: d3d12_resources.D3d12Device,
+    va: u64,
+) -> port_metal4.Texture needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return port_metal4.Texture.null() }
+    let .Some(rid) = st.resource_id(va) else { return port_metal4.Texture.null() }
+    match (try dev.get_resource(rid)) {
+        .Ok(r) => r.mtl_texture() ?? port_metal4.Texture.null()
+        .Err(_) => port_metal4.Texture.null()
+    }
+}
+
+priv fn try_take_ready_d3d12_com(
+    h: RunnerHandle,
+) -> Option<win32_d3d12_com.D3d12ComState> needs { port_guest_mem.GuestMemSys } {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d12) }) {
+        .Ready(s) => .Some(move s)
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d12) }
+            .None
+        }
+        .Busy => .None
+    }
+}
+
+priv layer RunnerDStorageSyncHook(
+    move h: RunnerHandle,
+): win32_gpu_vendor.DStorageSyncHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    defer close_runner_handle(move h)
+
+    fn signal_fence(fence_va: u64, value: u64) -> Option<i32> {
+        if fence_va == 0u64 { return .Some(win32_abi_core.E_INVALIDARG) }
+        let .Some(st) = try_take_ready_d3d12_com(h) else { return .Some(win32_abi_core.E_INVALIDARG) }
+        let hr: i32 = match st.fence_id(fence_va) {
+            .Some(fid) => match st.backend {
+                .Some(be) => match (try be.dev.fence_signal_cpu(fid, value)) {
+                    .Ok(_) => win32_abi_core.S_OK
+                    .Err(e) => e.to_hresult().cast_signed()
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        if hr == win32_abi_core.S_OK {
+            wake_fence_watcher(h)
+        }
+        .Some(hr)
+    }
+
+    fn set_event(event_handle: u64) -> Option<i32> {
+        if event_handle == 0u64 { return .Some(win32_abi_core.E_INVALIDARG) }
+        signal_nt_event(h, event_handle)
+        .Some(win32_abi_core.S_OK)
+    }
+
+    fn custom_decomp_event_changed(_signaled: bool) {}
+}
+
+priv fn insert_upscaler_handle(h: RunnerHandle, sc: d3d12_extras.MetalFxScaler) -> u64 {
+    with_upscalers(h) { mut tbl =>
+        let id = tbl.next_id
+        tbl.next_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+        tbl.scalers.insert(id, sc)
+        id
+    }
+}
+
+priv fn create_upscaler_with_desc(
+    h: RunnerHandle,
+    mode: win32_gpu_vendor.UpscalerMode,
+    d: win32_gpu_vendor.UpscalerCreateDesc,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let policy = with_meta(h) { mut m => m.upscaler_mode }
+    if policy == UPSCALER_MODE_OFF {
+        return .Err(win32_abi_core.E_NOTIMPL)
+    }
+    let .Some(st) = take_or_init_d3d12_com(h) else { return .Err(win32_abi_core.E_FAIL) }
+    let .Some(be) = std.mem.replace(mut st.backend, .None) else {
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        return .Err(win32_abi_core.E_FAIL)
+    }
+    let color_fmt = dxgi_to_mtl_format(d.color_format, false)
+    let depth_fmt = dxgi_to_mtl_format(d.depth_format, true)
+    let motion_fmt = dxgi_to_mtl_format(d.motion_format, false)
+    let out_fmt = dxgi_to_mtl_format(d.output_format, false)
+    let compiler = be.psos.compiler()
+    let desc_opt: Option<d3d12_extras.MetalFxScalerDesc> = match mode {
+        .Spatial => {
+            let cm: d3d12_resources.ColorProcessingMode = if (d.flags & win32_gpu_vendor.UPSCALER_FLAG_HDR) != 0u32 {
+                .Hdr
+            } else {
+                .Perceptual
+            }
+            .Some(.Spatial(d3d12_resources.SpatialScalerDesc {
+                input_width: d.input_width
+                input_height: d.input_height
+                output_width: d.output_width
+                output_height: d.output_height
+                color_format: color_fmt
+                output_format: out_fmt
+                color_mode: cm
+            }))
+        }
+        .Temporal => if policy == UPSCALER_MODE_SPATIAL {
+            .None
+        } else {
+            .Some(.Temporal(d3d12_extras.TemporalScalerDesc {
+                input_width: d.input_width
+                input_height: d.input_height
+                output_width: d.output_width
+                output_height: d.output_height
+                color_format: color_fmt
+                depth_format: depth_fmt
+                motion_format: motion_fmt
+                output_format: out_fmt
+                auto_exposure: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
+                dynamic_resolution: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+                output_resolution_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
+                jittered_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_JITTERED_MV) != 0u32
+            }))
+        }
+        .TemporalDenoised => if policy == UPSCALER_MODE_SPATIAL {
+            .None
+        } else {
+            .Some(.TemporalDenoised(d3d12_extras.TemporalDenoisedScalerDesc {
+                base: d3d12_extras.TemporalScalerDesc {
+                    input_width: d.input_width
+                    input_height: d.input_height
+                    output_width: d.output_width
+                    output_height: d.output_height
+                    color_format: color_fmt
+                    depth_format: depth_fmt
+                    motion_format: motion_fmt
+                    output_format: out_fmt
+                    auto_exposure: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
+                    dynamic_resolution: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_DYNAMIC_RES) != 0u32
+                    output_resolution_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
+                    jittered_motion_vectors: (d.flags & win32_gpu_vendor.UPSCALER_FLAG_JITTERED_MV) != 0u32
+                }
+                diffuse_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+                specular_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+                normal_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT
+                roughness_format: port_metal4.PIXEL_FORMAT_R16_FLOAT
+            }))
+        }
+        .FrameInterp => .None
+    }
+    let created: Result<d3d12_extras.MetalFxScaler, i32> = match move desc_opt {
+        .Some(md) => match (try d3d12_extras.create_metalfx_scaler(mut be.dev, compiler, md)) {
+            .Ok(sc) => .Ok(sc)
+            .Err(_) => .Err(win32_abi_core.E_FAIL)
+        }
+        .None => .Err(win32_abi_core.E_NOTIMPL)
+    }
+    st.backend = .Some(move be)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+    match created {
+        .Ok(sc) => .Ok(insert_upscaler_handle(h, sc))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn evaluate_upscaler_handle(
+    h: RunnerHandle,
+    handle: u64,
+    desc: win32_gpu_vendor.UpscalerEvalDesc,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let .Some(sc) = with_upscalers(h, { mut tbl => tbl.scalers.lookup(handle) }) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(st) = try_take_ready_d3d12_com(h) else { return win32_abi_core.E_FAIL }
+    let .Some(cmd_id) = resolve_d3d12_cmdlist_id(st, desc.cmd_list_va) else {
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(be) = std.mem.replace(mut st.backend, .None) else {
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        return win32_abi_core.E_FAIL
+    }
+    let flags: u32 = (if desc.reset { port_metal4.FX_TEMPORAL_ENC_RESET } else { 0u32 })
+        | (if desc.depth_reversed { port_metal4.FX_TEMPORAL_ENC_DEPTH_REVERSED } else { 0u32 })
+    let hr: i32 = match sc {
+        .Spatial(_) => {
+            let .Some(c_rid) = st.resource_id(desc.color_va) else {
+                st.backend = .Some(move be)
+                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+                return win32_abi_core.E_INVALIDARG
+            }
+            let .Some(o_rid) = st.resource_id(desc.output_va) else {
+                st.backend = .Some(move be)
+                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+                return win32_abi_core.E_INVALIDARG
+            }
+            match (try sc.encode_spatial(mut be.cmd, mut be.dev, cmd_id, c_rid, o_rid, port_metal4.Fence.null())) {
+                .Ok(_) => win32_abi_core.S_OK
+                .Err(_) => win32_abi_core.E_FAIL
+            }
+        }
+        .Temporal(_) => {
+            let enc = port_metal4.TemporalScalerEncode.basic(
+                resolve_d3d12_mtl_tex(st, be.dev, desc.color_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.depth_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.motion_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.output_va),
+            )
+            enc.exposure_tex = resolve_d3d12_mtl_tex(st, be.dev, desc.exposure_va)
+            enc.reactive_mask_tex = resolve_d3d12_mtl_tex(st, be.dev, desc.reactive_va)
+            enc.content_width = desc.render_width
+            enc.content_height = desc.render_height
+            enc.pre_exposure = std.f32.from_bits(desc.pre_exposure_bits)
+            enc.jitter_offset_x = std.f32.from_bits(desc.jitter_x_bits)
+            enc.jitter_offset_y = std.f32.from_bits(desc.jitter_y_bits)
+            enc.motion_vector_scale_x = std.f32.from_bits(desc.mv_scale_x_bits)
+            enc.motion_vector_scale_y = std.f32.from_bits(desc.mv_scale_y_bits)
+            enc.flags = flags
+            match (try sc.encode_temporal(mut be.cmd, be.dev, cmd_id, enc)) {
+                .Ok(_) => win32_abi_core.S_OK
+                .Err(_) => win32_abi_core.E_FAIL
+            }
+        }
+        .TemporalDenoised(_) => {
+            let enc = port_metal4.TemporalDenoisedScalerEncode.basic(
+                resolve_d3d12_mtl_tex(st, be.dev, desc.color_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.depth_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.motion_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.diffuse_albedo_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.specular_albedo_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.normal_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.roughness_va),
+                resolve_d3d12_mtl_tex(st, be.dev, desc.output_va),
+            )
+            enc.exposure_tex = resolve_d3d12_mtl_tex(st, be.dev, desc.exposure_va)
+            enc.reactive_mask_tex = resolve_d3d12_mtl_tex(st, be.dev, desc.reactive_va)
+            enc.pre_exposure = std.f32.from_bits(desc.pre_exposure_bits)
+            enc.jitter_offset_x = std.f32.from_bits(desc.jitter_x_bits)
+            enc.jitter_offset_y = std.f32.from_bits(desc.jitter_y_bits)
+            enc.motion_vector_scale_x = std.f32.from_bits(desc.mv_scale_x_bits)
+            enc.motion_vector_scale_y = std.f32.from_bits(desc.mv_scale_y_bits)
+            enc.flags = flags
+            match (try sc.encode_temporal_denoised(mut be.cmd, be.dev, cmd_id, enc)) {
+                .Ok(_) => win32_abi_core.S_OK
+                .Err(_) => win32_abi_core.E_FAIL
+            }
+        }
+        .FrameInterpolator(_) => win32_abi_core.E_NOTIMPL
+    }
+    st.backend = .Some(move be)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+    hr
+}
+
+priv layer RunnerUpscalerBackendHook(
+    move h: RunnerHandle,
+): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    defer close_runner_handle(move h)
+
+    fn is_available(mode: win32_gpu_vendor.UpscalerMode) -> bool {
+        let policy = with_meta(h) { mut m => m.upscaler_mode }
+        if policy == UPSCALER_MODE_OFF { return false }
+        let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else { return false }
+        defer dev.destroy()
+        match mode {
+            .Spatial => (try dev.supports_spatial_scaler()).ok() ?? false
+            .Temporal => if policy == UPSCALER_MODE_SPATIAL { false } else {
+                (try d3d12_extras.device_supports_temporal_scaler(dev)).ok() ?? false
+            }
+            .TemporalDenoised => if policy == UPSCALER_MODE_SPATIAL { false } else {
+                (try d3d12_extras.device_supports_temporal_denoised_scaler(dev)).ok() ?? false
+            }
+            .FrameInterp => false
+        }
+    }
+
+    fn create_spatial(desc: win32_gpu_vendor.UpscalerCreateDesc) -> Result<u64, i32> {
+        create_upscaler_with_desc(h, .Spatial, desc)
+    }
+
+    fn create_temporal(desc: win32_gpu_vendor.UpscalerCreateDesc) -> Result<u64, i32> {
+        create_upscaler_with_desc(h, .Temporal, desc)
+    }
+
+    fn create_temporal_denoised(desc: win32_gpu_vendor.UpscalerCreateDesc) -> Result<u64, i32> {
+        create_upscaler_with_desc(h, .TemporalDenoised, desc)
+    }
+
+    fn create_frame_interp(_desc: win32_gpu_vendor.UpscalerCreateDesc) -> Result<u64, i32> {
+        .Err(win32_abi_core.E_NOTIMPL)
+    }
+
+    fn destroy(handle: u64) {
+        let sc_opt = with_upscalers(h) { mut tbl => tbl.scalers.remove(handle) }
+        if sc_opt is .Some(sc) {
+            if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+                let s = sc
+                s.destroy(mut dev)
+                dev.destroy()
+            }
+        }
+    }
+
+    fn evaluate(handle: u64, desc: win32_gpu_vendor.UpscalerEvalDesc) -> i32 {
+        evaluate_upscaler_handle(h, handle, desc)
+    }
+
+    fn generate_reactive_mask(_desc: win32_gpu_vendor.UpscalerReactiveMaskDesc) -> i32 {
+        win32_abi_core.E_NOTIMPL
+    }
+}
+
+priv fn find_name_index(names: [str], needle: str) -> Option<u64> {
+    for i in 0u64..names.len() {
+        if names[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dispatch_forward_gpu_export(
+    h: RunnerHandle,
+    dll: str,
+    name: str,
+    args: win32_gpu_vendor.Win64Args,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let norm = port_manifest.normalize_dll_name(dll)
+    let cpu = x86_cpu.Cpu.new()
+    let act: DispatchAction = if norm == "dxgi.dll" {
+        let .Some(idx) = find_name_index(win32_dxgi.DXGI_EXPORT_NAMES, name) else { return .None }
+        let va = win32_dxgi.export_va(idx)
+        dispatch_ext_dxgi(h, .Dxgi(va), va, args.rcx, args.rdx, args.r8, args.r9, args.rsp, args.xmm0, args.xmm1, args.xmm2, args.xmm3, mut cpu)
+    } else if norm == "d3d12.dll" {
+        let .Some(idx) = find_name_index(win32_d3d12_com.D3D12_EXPORT_NAMES, name) else { return .None }
+        let va = win32_d3d12_com.export_va(idx)
+        dispatch_ext_d3d12(h, .D3d12(va), va, args.rcx, args.rdx, args.r8, args.r9, args.rsp, args.xmm0, args.xmm1, args.xmm2, args.xmm3, mut cpu)
+    } else if norm == "d3d11.dll" {
+        let .Some(idx) = find_name_index(win32_d3d11.D3D11_EXPORT_NAMES, name) else { return .None }
+        let va = win32_d3d11.export_va(idx)
+        dispatch_ext_d3d11(h, .D3d11(va), va, args.rcx, args.rdx, args.r8, args.r9, args.rsp, args.xmm0, args.xmm1, args.xmm2, args.xmm3, mut cpu)
+    } else {
+        return .None
+    }
+    match act {
+        .Continue { rax } => .Some(rax)
+        _ => .None
+    }
+}
+
+priv layer RunnerD3dForwardHook(
+    move h: RunnerHandle,
+): win32_gpu_vendor.D3dForwardHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_available() -> bool { true }
+
+    fn adapter_info() -> win32_gpu_vendor.GpuAdapterInfo {
+        let nvapi_enabled = with_meta(h) { mut m => m.nvapi_enabled }
+        let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else {
+            return win32_gpu_vendor.GpuAdapterInfo.unavailable()
+        }
+        defer dev.destroy()
+        let .Ok(ai) = try win32_dxgi.AdapterInfo.from_device(dev) else {
+            return win32_gpu_vendor.GpuAdapterInfo.unavailable()
+        }
+        win32_gpu_vendor.GpuAdapterInfo {
+            available: ai.present
+            name: ai.description.clone()
+            driver_version: "${ai.driver_version}"
+            radeon_version: ""
+            vendor_id: ai.vendor_id
+            device_id: ai.device_id
+            revision_id: ai.revision
+            is_apu: ai.unified_memory
+            num_displays: 1u32
+            local_memory_bytes: ai.dedicated_video_memory
+            shared_memory_bytes: ai.shared_system_memory
+            luid: ai.adapter_luid
+            nvapi_enabled
+            driver_version_num: 57216u32
+            driver_branch: "r572_00"
+        }
+    }
+
+    fn forward_export(dll: str, name: str, args: win32_gpu_vendor.Win64Args) -> Option<u64> {
+        dispatch_forward_gpu_export(h, dll, name, args)
+    }
+
+    fn add_ref_com(obj_va: u64) -> Option<u32> {
+        if obj_va == 0u64 { return .None }
+        if try_take_ready_d3d12_com(h) is .Some(st) {
+            let res: Option<u32> = if st.resolve_handle(obj_va).is_some() {
+                .Some(win32_d3d12_com.com_add_ref(mut st, obj_va))
+            } else {
+                .None
+            }
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+            if res.is_some() { return res }
+        }
+        if try_take_ready_d3d11(h) is .Some(st) {
+            let res: Option<u32> = if st.resolve_handle(obj_va).is_some() {
+                .Some(win32_d3d11.com_add_ref(mut st, obj_va))
+            } else {
+                .None
+            }
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
+            if res.is_some() { return res }
+        }
+        .None
+    }
+
+    fn release_com(obj_va: u64) -> Option<u32> {
+        if obj_va == 0u64 { return .None }
+        if try_take_ready_d3d12_com(h) is .Some(st) {
+            let res: Option<u32> = if st.resolve_handle(obj_va).is_some() {
+                .Some(win32_d3d12_com.com_release(mut st, obj_va))
+            } else {
+                .None
+            }
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+            if res.is_some() { return res }
+        }
+        if try_take_ready_d3d11(h) is .Some(st) {
+            let res: Option<u32> = if st.resolve_handle(obj_va).is_some() {
+                .Some(win32_d3d11.com_release(mut st, obj_va))
+            } else {
+                .None
+            }
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
+            if res.is_some() { return res }
+        }
+        .None
+    }
+}
+
+priv layer RunnerDmlBufferHook(
+    move h: RunnerHandle,
+): win32_gpu_vendor.DmlBufferHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    defer close_runner_handle(move h)
+
+    fn is_available() -> bool { true }
+
+    fn read_buffer(resource_va: u64, offset: u64, size: u64) -> Result<Vec<u8>, i32> {
+        if size == 0u64 { return .Ok([]) }
+        if size > 268_435_456u64 { return .Err(win32_abi_core.E_INVALIDARG) }
+        let .Some(st) = try_take_ready_d3d12_com(h) else { return .Err(win32_abi_core.E_INVALIDARG) }
+        let out: Result<Vec<u8>, i32> = match st.resource_id(resource_va) {
+            .Some(rid) => match st.backend {
+                .Some(be) => match (try be.dev.get_resource(rid)) {
+                    .Ok(r) => {
+                        let buf = Vec.zeroed_u8(size)
+                        match (try r.read_buffer(offset, mut buf.slice_mut(0u64, size))) {
+                            .Ok(_) => .Ok(move buf)
+                            .Err(e) => .Err(e.to_hresult().cast_signed())
+                        }
+                    }
+                    .Err(e) => .Err(e.to_hresult().cast_signed())
+                }
+                .None => .Err(win32_abi_core.E_FAIL)
+            }
+            .None => .Err(win32_abi_core.E_INVALIDARG)
+        }
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        out
+    }
+
+    fn write_buffer(resource_va: u64, offset: u64, data: [u8]) -> i32 {
+        if data.is_empty() { return win32_abi_core.S_OK }
+        let .Some(st) = try_take_ready_d3d12_com(h) else { return win32_abi_core.E_INVALIDARG }
+        let hr: i32 = match st.resource_id(resource_va) {
+            .Some(rid) => match st.backend {
+                .Some(be) => match (try be.dev.get_resource(rid)) {
+                    .Ok(r) => match (try r.write_buffer(offset, data)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                    .Err(e) => e.to_hresult().cast_signed()
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        hr
+    }
+}
+
+priv fn dispatch_ext_gpu_vendor(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.gpu_vendor) }) {
+        .Ready(s) => {
+            let cur_vfs_gen = load_vfs_gen(h)
+            let prev_gen = std.sync.Shared.with(h.inner) { ri => ri.ext.gpu_vendor_vfs_gen.load(.Acquire) }
+            if prev_gen != cur_vfs_gen {
+                if make_vfs_snapshot(h) is .Some(vfs) {
+                    s.set_vfs(move vfs)
+                    std.sync.Shared.with(h.inner) { ri => ri.ext.gpu_vendor_vfs_gen.store(cur_vfs_gen, .Release) }
+                }
+            }
+            move s
+        }
+        .Init => {
+            let cur_vfs_gen = load_vfs_gen(h)
+            let s = win32_gpu_vendor.GpuVendorState.new()
+            if make_vfs_snapshot(h) is .Some(vfs) {
+                s.set_vfs(move vfs)
+                std.sync.Shared.with(h.inner) { ri => ri.ext.gpu_vendor_vfs_gen.store(cur_vfs_gen, .Release) }
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-gpu-vendor" })
+    }
+    let args = win32_gpu_vendor.Win64Args {
+        rcx, rdx, r8, r9, rsp
+        xmm0: x0, xmm1: x1, xmm2: x2, xmm3: x3
+    }
+    let res = provide {
+        win32_gpu_vendor.DStorageGpuCopyHook.Unsupported,
+        win32_gpu_vendor.DStorageCodecHook.BuiltinGDeflate,
+        RunnerDStorageSyncHook(share_runner_handle(h)),
+        RunnerUpscalerBackendHook(share_runner_handle(h)),
+        RunnerD3dForwardHook(share_runner_handle(h)),
+        RunnerDmlBufferHook(share_runner_handle(h)),
+    } {
+        win32_gpu_vendor.dispatch_va_with_hooks(mut st, va, args)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.gpu_vendor, sg_h) }
+    finish_opt_u64(h, target, res)
+}
+
+priv fn dispatch_ext_d3d10(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d10) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_d3d10.D3d10State.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d10) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d10 state init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d10" })
+    }
+    let args = win32_d3d10.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let res = win32_d3d10.dispatch_token(mut st, va, args)
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d10, sg_h) }
+    finish_opt_u64(h, target, res)
+}
+
+priv layer RunnerD3d9PresentHook(
+    move h: RunnerHandle,
+): win32_d3d9.D3d9PresentHook needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+    defer close_runner_handle(move h)
+
+    fn present(hwnd: u64, bgra_pixels: [u8], w: u32, ht: u32) -> bool {
+        let windowed = with_meta(h) { mut m => m.windowed }
+        if !windowed {
+            let _ = record_runner_present(h, .D3d9, hwnd, w, ht, 1u32)
+            return false
+        }
+        let layer_ptr = if hwnd != 0u64 {
+            let lp = lookup_host_window_layer(h, hwnd)
+            if lp != 0u64 { lp } else { first_host_window_layer(h) }
+        } else {
+            first_host_window_layer(h)
+        }
+        let ok = if layer_ptr != 0u64 {
+            sm13_metal.present_to_layer(layer_ptr, bgra_pixels, w, ht, 1u32)
+        } else {
+            false
+        }
+        let _ = record_runner_present(h, .D3d9, hwnd, w, ht, 1u32)
+        ok
+    }
+}
+
+priv layer RunnerWglPresentHook(
+    move h: RunnerHandle,
+): win32_opengl32.WglPresentHook needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+    defer close_runner_handle(move h)
+
+    fn present(hdc: u64, rgba_pixels: [u8], width: u32, height: u32) -> bool {
+        let hwnd = lookup_hdc_hwnd(h, hdc)
+        let windowed = with_meta(h) { mut m => m.windowed }
+        if !windowed {
+            let _ = record_runner_present(h, .OpenGl, hwnd, width, height, 1u32)
+            return false
+        }
+        let layer_ptr = if hwnd != 0u64 {
+            let lp = lookup_host_window_layer(h, hwnd)
+            if lp != 0u64 { lp } else { first_host_window_layer(h) }
+        } else {
+            first_host_window_layer(h)
+        }
+        let ok = if layer_ptr != 0u64 {
+            win32_opengl32.present_rgba_to_layer(layer_ptr, rgba_pixels, width, height, 1i32)
+        } else {
+            false
+        }
+        let _ = record_runner_present(h, .OpenGl, hwnd, width, height, 1u32)
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `metal_core.pipeline` PSO cache env options, background flush & compaction
+// ---------------------------------------------------------------------------
+
+priv fn apply_pso_cache_env_opts(
+    penv: [(str, str)],
+    cache: metal_core.pipeline.PipelineCache,
+) {
+    let vars: Vec<(str, str)> = []
+    for p in penv {
+        vars.push((p.0.clone(), p.1.clone()))
+    }
+    provide { SteamSnapshotEnv(move vars) } {
+        let batch = metal_core.pipeline.pso_reset_batch_from_env(false)
+        if batch > 0u64 {
+            cache.set_pso_reset_batch(batch)
+        }
+        if metal_core.pipeline.export_dir_from_env() is .Some(dir) {
+            let _ = (try cache.set_export_dir(.Some(move dir))).is_ok()
+        }
+    }
+}
+
+priv fn tick_pso_cache_bg(
+    h: RunnerHandle,
+    now_ns: u64,
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
+    let now_secs = now_ns / 1_000_000_000u64
+    let should = with_meta(h) { mut m =>
+        if m.last_pso_tick_secs != 0u64 && now_secs < m.last_pso_tick_secs + 5u64 {
+            false
+        } else {
+            m.last_pso_tick_secs = now_secs
+            true
+        }
+    }
+    if !should { return }
+    if metal_core.pipeline.pso_cache_if_initialized() is .Some(cache) {
+        let _ = (try cache.background_flush_step()).is_ok()
+    }
+}
+
+priv fn shutdown_pso_cache_compact() needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
+    if metal_core.pipeline.pso_cache_if_initialized() is .Some(cache) {
+        let _ = (try cache.background_flush_step()).is_ok()
+        let _ = (try cache.maybe_compact()).is_ok()
+    }
+}

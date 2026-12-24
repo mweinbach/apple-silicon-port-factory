@@ -70,6 +70,7 @@ pub enum DispatchTarget {
     Net(u64)
     Wldap32(u64)
     Steam(u64)
+    Eos(u64)
     DbghelpImm(u64)
     SetupApi(u64)
     SystemMisc(u64)
@@ -89,6 +90,7 @@ pub enum DispatchTarget {
     Dxgi(u64)
     D3d12(u64)
     D3d11(u64)
+    D3d10(u64)
     Vulkan(u64)
     D3d9(u64)
     OpenGl32(u64)
@@ -166,6 +168,9 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
     if band_slot(va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(i) {
         return .Some(.Crt(i.to_u32()))
     }
+    if band_slot(va, BAND_CRT_BASE + win32_crt.CRT_EXTRA_ID_BASE.to_u64() * BAND_STRIDE, 4u64) is .Some(i) {
+        return .Some(.Crt(win32_crt.CRT_EXTRA_ID_BASE + i.to_u32()))
+    }
     if band_slot(va, BAND_WINMM_BASE, win32_winmm.WINMM_EXPORT_COUNT) is .Some(i) {
         if win32_winmm.Export.from_index(i) is .Some(e) {
             return .Some(.Winmm(e))
@@ -203,6 +208,10 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             "kernel32.dll!$name"
         }
         .Crt(id) => {
+            if id == win32_crt.EXP_MSVCRT_OP_NEW_NOTHROW { return "msvcrt.dll!??2@YAPEAX_K@Z" }
+            if id == win32_crt.EXP_MSVCRT_OP_NEW_ARR_NOTHROW { return "msvcrt.dll!??_U@YAPEAX_K@Z" }
+            if id == win32_crt.EXP_MSVCRT_OP_NEW_DBG_NOTHROW { return "msvcrt.dll!??2@YAPEAX_KHPEBDH@Z" }
+            if id == win32_crt.EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW { return "msvcrt.dll!??_U@YAPEAX_KHPEBDH@Z" }
             let name = win32_crt.export_name_by_id(id) ?? "#$id"
             "ucrtbase.dll!$name"
         }
@@ -485,6 +494,8 @@ priv fn register_builtin_bands_full(
     }
     let kernel32_count = win32_kernel32.register_exports_table(mut reg, BAND_KERNEL32_BASE, BAND_STRIDE)
     let crt_entries = win32_crt.register_exports_table(mut reg, BAND_CRT_BASE, BAND_STRIDE)
+    let _ = win32_crt.register_msvcr_legacy_exports(mut reg, BAND_CRT_BASE, BAND_STRIDE)
+    let _ = win32_crt.register_msvcrt_nothrow_new_exports(mut reg, BAND_CRT_BASE, BAND_STRIDE)
     let c_spec_va = BAND_CRT_BASE + win32_crt.EXP_C_SPECIFIC_HANDLER.to_u64() * BAND_STRIDE
     reg.register_export("kernel32.dll", .Name("__C_specific_handler"), .FnPtr(c_spec_va))
     reg.register_export("kernelbase.dll", .Name("__C_specific_handler"), .FnPtr(c_spec_va))
@@ -555,7 +566,7 @@ priv fn register_builtin_bands_full(
 }
 
 /// Canonical list of builtin DLL names synthesized across all 41 Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 145] = [
+pub const BUILTIN_DLL_NAMES: [str; 156] = [
     // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
@@ -610,9 +621,12 @@ pub const BUILTIN_DLL_NAMES: [str; 145] = [
     "msvcp100.dll"
     "msvcp110.dll"
     "msvcp120.dll"
+    "msvcr80.dll"
+    "msvcr90.dll"
     "msvcr100.dll"
     "msvcr110.dll"
     "msvcr120.dll"
+    "msvcr120_app.dll"
     // win32-crypt32
     "crypt32.dll"
     "wintrust.dll"
@@ -636,6 +650,8 @@ pub const BUILTIN_DLL_NAMES: [str; 145] = [
     "wldap32.dll"
     // win32-steam
     "steam_api64.dll"
+    // win32-eos
+    "eossdk-win64-shipping.dll"
     // win32-dbghelp-imm
     "dbghelp.dll"
     "imm32.dll"
@@ -671,6 +687,7 @@ pub const BUILTIN_DLL_NAMES: [str; 145] = [
     "d3dx9_43.dll"
     "d3dx10_43.dll"
     "d3dx11_43.dll"
+    "d3dxof.dll"
     // win32-gpu-vendor
     "dstorage.dll"
     "directml.dll"
@@ -727,9 +744,15 @@ pub const BUILTIN_DLL_NAMES: [str; 145] = [
     "d3d12.dll"
     "d3d12core.dll"
     "d3d11.dll"
+    "d3d10.dll"
+    "d3d10_1.dll"
+    "d3d10core.dll"
     "vulkan-1.dll"
     "d3d9.dll"
+    "d3d8.dll"
+    "d3d8thk.dll"
     "opengl32.dll"
+    "glu32.dll"
 ]
 
 priv fn append_builtin_export(
@@ -788,18 +811,29 @@ priv fn msvcrt_export_va(name: str, default_va: u64) -> u64 {
     if name == "__RTtypeid" {
         return runner_synth_va(SYNTH_MSVCRT_RT_TYPEID)
     }
+    if name == "??2@YAPEAX_K@Z" {
+        return BAND_CRT_BASE + win32_crt.EXP_MSVCRT_OP_NEW_NOTHROW.to_u64() * BAND_STRIDE
+    }
+    if name == "??_U@YAPEAX_K@Z" {
+        return BAND_CRT_BASE + win32_crt.EXP_MSVCRT_OP_NEW_ARR_NOTHROW.to_u64() * BAND_STRIDE
+    }
+    if name == "??2@YAPEAX_KHPEBDH@Z" {
+        return BAND_CRT_BASE + win32_crt.EXP_MSVCRT_OP_NEW_DBG_NOTHROW.to_u64() * BAND_STRIDE
+    }
+    if name == "??_U@YAPEAX_KHPEBDH@Z" {
+        return BAND_CRT_BASE + win32_crt.EXP_MSVCRT_OP_NEW_ARR_DBG_NOTHROW.to_u64() * BAND_STRIDE
+    }
     default_va
 }
 
-priv fn register_mapper_builtin_exports_full(
-    mut mapper: port_mapper.ImageMapper,
+priv fn build_builtin_export_lists(
     fmode_va: u64,
     byte_reverse_table_va: u64,
     crt_data: [win32_crt.CrtDataExport],
     msvcp_data: [win32_msvcp.MsvcpDataExport],
     sdk_version_va: u64,
     include_msvcp_legacy: bool,
-) {
+) -> Map<str, Vec<port_builtin_pe.ImageExport>> {
     let lists: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
 
     // 1. ntdll.dll (plus `Zw*` aliases mirroring `Nt*` entries)
@@ -852,6 +886,15 @@ priv fn register_mapper_builtin_exports_full(
             continue
         }
         append_builtin_export(mut lists, de.dll, port_builtin_pe.ImageExport.data(de.name, de.va))
+    }
+    for leg_dll in win32_crt.MSVCR_LEGACY_DLL_NAMES {
+        for lid in win32_crt.msvcr_legacy_export_ids(leg_dll) {
+            let idx = lid.to_u64()
+            if idx < win32_crt.CRT_SYMBOL_COUNT.to_u64() {
+                let spec = win32_crt.CRT_EXPORTS[idx]
+                append_builtin_export(mut lists, leg_dll, port_builtin_pe.ImageExport.code(spec.name, BAND_CRT_BASE + idx * BAND_STRIDE))
+            }
+        }
     }
 
     // 4. winmm.dll
@@ -929,8 +972,28 @@ priv fn register_mapper_builtin_exports_full(
         append_builtin_export(mut lists, "combase.dll", port_builtin_pe.ImageExport.code(name, BAND_COM_SHELL_BASE + id.to_u64() * BAND_STRIDE))
     }
 
-    // 9..33. Extended non-GPU Win32 packages
+    // 9..39. Extended Win32 packages
     append_ext_mapper_exports(mut lists, byte_reverse_table_va, msvcp_data, sdk_version_va, include_msvcp_legacy)
+    lists
+}
+
+priv fn register_mapper_builtin_exports_full(
+    mut mapper: port_mapper.ImageMapper,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    sdk_version_va: u64,
+    include_msvcp_legacy: bool,
+) {
+    let lists = build_builtin_export_lists(
+        fmode_va,
+        byte_reverse_table_va,
+        crt_data,
+        msvcp_data,
+        sdk_version_va,
+        include_msvcp_legacy,
+    )
 
     let registered: Set<str> = Set.new()
     for dll in BUILTIN_DLL_NAMES {
@@ -968,6 +1031,9 @@ priv fn all_dispatch_vas() -> Vec<u64> {
     }
     for i in 0u64..win32_crt.CRT_SYMBOL_COUNT.to_u64() {
         out.push(BAND_CRT_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..4u64 {
+        out.push(BAND_CRT_BASE + (win32_crt.CRT_EXTRA_ID_BASE.to_u64() + i) * BAND_STRIDE)
     }
     for i in 0u64..win32_winmm.WINMM_EXPORT_COUNT {
         out.push(BAND_WINMM_BASE + i * BAND_STRIDE)

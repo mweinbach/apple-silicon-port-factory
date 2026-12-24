@@ -1,0 +1,429 @@
+/// Wave G3 `port_loader_diag` bridge for `port-runner`:
+/// `RunnerPresentPipeline` (`--max-frames`, `PORT_CONTROL_DIR` `live-ctl`,
+/// `PrePresentWatchdog`, `--frame-breakdown*`, `PORT_PRESENT_CAPTURE`),
+/// `BootReport` serialization, `--stub-report`, and `[middleware.pspc]`
+/// offline PlayStation PC SDK staging & verification.
+namespace port_runner
+
+priv struct DiagState {
+    pipeline: port_loader_diag.RunnerPresentPipeline
+    frame_breakdown_path: Option<str>
+    report_json_path: Option<str>
+    stub_report: bool
+    watchdog_enabled: bool
+    pspc_plan: Option<port_loader_diag.PspcMountPlan>
+    pending_exit: Option<(u8, str)>
+}
+
+priv fn make_diag_state(
+    cfg: RunnerConfig,
+    env: RunnerEnv,
+    app_name: str,
+    pe_path: str,
+    game_dir: str,
+    manifest_path: Option<str>,
+    exec_mode: str,
+    guest_pid: u32,
+    boot_ns: u64,
+    report_json_path: Option<str>,
+    move pspc_plan: Option<port_loader_diag.PspcMountPlan>,
+    verbose: bool,
+) -> DiagState needs { OutputSink } {
+    let fb_path: Option<str> = match cfg.frame_breakdown {
+        .Some(p) => .Some(p.clone())
+        .None => env.frame_breakdown.clone()
+    }
+    let range_raw: Option<str> = match cfg.frame_breakdown_range {
+        .Some(r) => .Some(r.clone())
+        .None => env.frame_breakdown_range.clone()
+    }
+    let range_opt: Option<port_loader_diag.FrameRange> = match range_raw {
+        .Some(r) => match (try port_loader_diag.FrameRange.parse(r)) {
+            .Ok(fr) => .Some(fr)
+            .Err(e) => {
+                emit_stderr_line("warning: ignoring invalid frame breakdown range '$r': ${e.message()}")
+                .None
+            }
+        }
+        .None => .None
+    }
+    let cd_opt: Option<port_loader_diag.ControlDir> = match env.control_dir {
+        .Some(dir) => match (try port_loader_diag.ControlDir.new(dir)) {
+            .Ok(cd) => .Some(cd)
+            .Err(e) => {
+                emit_stderr_line("warning: ignoring invalid PORT_CONTROL_DIR '$dir': ${e.message()}")
+                .None
+            }
+        }
+        .None => .None
+    }
+    let cap_opt: Option<port_loader_diag.PresentCaptureSchedule> = match env.present_capture {
+        .Some(base) => {
+            let at = env.present_capture_at ?? "1"
+            match (try port_loader_diag.PresentCaptureSchedule.parse(base, at)) {
+                .Ok(s) => .Some(move s)
+                .Err(e) => {
+                    emit_stderr_line("warning: ignoring invalid PORT_PRESENT_CAPTURE '$base': ${e.message()}")
+                    .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let stall_ms = env.stall_ms ?? 0u64
+    let stall_ns = if stall_ms > 0u64 { std.u64.saturating_mul(stall_ms, 1_000_000u64) } else { 0u64 }
+    let pcfg = port_loader_diag.PresentPipelineConfig {
+        app_name: app_name.clone()
+        max_frames: cfg.max_frames
+        launch_ns: boot_ns
+        stall_threshold_ns: stall_ns
+        breakdown_range: range_opt
+        control_dir: cd_opt
+        capture_schedule: move cap_opt
+        pid: guest_pid.to_u64()
+    }
+    let pipeline = port_loader_diag.RunnerPresentPipeline.new(move pcfg)
+    let pc_hz = cfg.frame_breakdown_pc_hz ?? (env.frame_breakdown_pc_hz ?? 0u64)
+    if pc_hz > 0u64 {
+        pipeline.breakdown.enable_pc_sampling(port_loader_diag.DEFAULT_PC_SAMPLE_CAPACITY, pc_hz)
+    }
+    pipeline.boot_report.runner = RUNNER_VERSION
+    pipeline.boot_report.pe = pe_path.clone()
+    pipeline.boot_report.game_dir = game_dir.clone()
+    pipeline.boot_report.manifest = match manifest_path {
+        .Some(mp) => mp.clone()
+        .None => ""
+    }
+    pipeline.boot_report.exec_mode = exec_mode.clone()
+    if verbose && env.control_dir is .Some(d) {
+        log_verbose(true, "live-ctl control dir configured: $d")
+    }
+    DiagState {
+        pipeline: move pipeline
+        frame_breakdown_path: move fb_path
+        report_json_path: report_json_path.clone()
+        stub_report: cfg.stub_report
+        watchdog_enabled: stall_ns > 0u64
+        pspc_plan: move pspc_plan
+        pending_exit: .None
+    }
+}
+
+priv fn take_staged_diag(staged: std.sync.Mutex<Option<DiagState>>) -> Option<DiagState> {
+    staged.with { mut src => std.mem.take(mut src) }
+}
+
+priv fn install_diag_state(h: RunnerHandle, move ds: DiagState) {
+    let staged = std.sync.Mutex.new(Option<DiagState>.Some(move ds))
+    with_diag(h) { mut slot =>
+        slot = take_staged_diag(staged)
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn record_runner_milestone(
+    h: RunnerHandle,
+    stage: port_loader_diag.BootStage,
+    ok: bool,
+    detail: str,
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let boot = with_meta(h) { mut m => m.boot_ns }
+    let elapsed_us = if now >= boot { (now - boot) / 1_000u64 } else { 0u64 }
+    let hb: port_loader_diag.HeartbeatKind = match stage {
+        .MapImage => .LoaderMap
+        .DllMain => .LoaderDllInit
+        .EntryPoint => .LoaderEntry
+        .FirstPresent => .Present
+        _ => .Launch
+    }
+    with_diag(h) { mut slot =>
+        if slot is .Some(ds) {
+            ds.pipeline.boot_report.record_milestone(stage, elapsed_us, ok, detail)
+            ds.pipeline.heartbeat(hb, now, detail)
+        }
+    }
+}
+
+priv fn split_dll_api(label: str) -> (str, str) {
+    let bang = std.text.find_byte_in(label, 0u64, label.len(), '!')
+    if bang >= label.len() {
+        ("", label.clone())
+    } else {
+        (label[0u64..bang].clone(), label[bang + 1u64..label.len()].clone())
+    }
+}
+
+priv fn record_runner_stub_hit(h: RunnerHandle, label: str, kind: str, detail: str) {
+    let (dll, api) = split_dll_api(label)
+    with_diag(h) { mut slot =>
+        if slot is .Some(ds) {
+            let frame = ds.pipeline.limits.frames_presented()
+            if kind == "unimpl" {
+                let _ = ds.pipeline.boot_report.record_unimplemented_import(label)
+            }
+            ds.pipeline.boot_report.record_stub_hits(dll, api, kind, 1u64, frame, "<guest>", detail)
+        }
+    }
+}
+
+priv fn apply_live_ctl_actions(
+    h: RunnerHandle,
+    hwnd: u64,
+    actions: [port_loader_diag.LiveCtlAction],
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if actions.is_empty() { return }
+    for act in actions {
+        match act {
+            .Key { vk, down, ch, .. } => {
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    win32_user_gdi_advapi.record_key_event(mut uga, (vk & 0xFFu32).to_u8(), down)
+                    let target = hwnd
+                    let msg: u32 = if down { 0x0100u32 } else { 0x0101u32 }
+                    if target != 0u64 {
+                        let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, target, msg, (vk & 0xFFu32).to_u64(), 0u64)
+                        if down && ch != 0u16 {
+                            let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, target, 0x0102u32, ch.to_u64(), 0u64)
+                        }
+                    }
+                    put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+                }
+            }
+            .MouseMoveRel { dx, dy } => {
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    let _ = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga, hwnd, dx.to_i32(), dy.to_i32(), 0u16, 0u16)
+                    put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+                }
+            }
+            .DumpBreakdown => {
+                with_diag(h) { mut slot =>
+                    if slot is .Some(ds) {
+                        if ds.frame_breakdown_path is .Some(p) {
+                            let _ = (try port_loader_diag.write_frame_breakdown(p, ds.pipeline.breakdown)).is_ok()
+                        }
+                    }
+                }
+            }
+            .DumpBootReport => {
+                with_diag(h) { mut slot =>
+                    if slot is .Some(ds) {
+                        if ds.report_json_path is .Some(p) {
+                            let _ = (try port_loader_diag.write_boot_report(p, ds.pipeline.boot_report)).is_ok()
+                        }
+                    }
+                }
+            }
+            .Quit => {
+                mark_process_exiting(h)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn record_runner_present(
+    h: RunnerHandle,
+    api: port_loader_diag.PresentApi,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+) -> Option<(u8, str)> needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let (exit_opt, actions): (Option<(u8, str)>, Vec<port_loader_diag.LiveCtlAction>) =
+        with_diag(h) { mut slot =>
+            let .Some(ds) = std.mem.take(mut slot) else { return (.None, []) }
+            let ev = port_loader_diag.PresentEvent {
+                api
+                hwnd
+                now_ns
+                width
+                height
+                sync_interval
+            }
+            let out = ds.pipeline.on_present(ev)
+            let ex: Option<(u8, str)> = if out.should_exit {
+                let r = out.stop_reason.as_str()
+                let label = if r.is_empty() { "present_exit" } else { r }
+                let c = out.exit_code.cast_unsigned().to_u8()
+                ds.pending_exit = .Some((c, label.clone()))
+                .Some((c, label))
+            } else {
+                .None
+            }
+            slot = .Some(move ds)
+            (ex, move out.actions)
+        }
+    apply_live_ctl_actions(h, hwnd, actions.view_of())
+    if exit_opt.is_some() {
+        mark_process_exiting(h)
+    }
+    exit_opt
+}
+
+priv fn take_diag_pending_exit(h: RunnerHandle) -> Option<(u8, str)> {
+    with_diag(h) { mut slot =>
+        if slot is .Some(ds) { std.mem.take(mut ds.pending_exit) } else { .None }
+    }
+}
+
+priv fn tick_pre_present_watchdog(h: RunnerHandle, now_ns: u64) needs { OutputSink } {
+    let check = with_meta(h) { mut m =>
+        if m.last_watchdog_ns != 0u64 && now_ns < m.last_watchdog_ns + 1_000_000_000u64 {
+            false
+        } else {
+            m.last_watchdog_ns = now_ns
+            true
+        }
+    }
+    if !check { return }
+    let rep_opt: Option<port_loader_diag.PrePresentHangReport> = with_diag(h) { mut slot =>
+        if slot is .Some(ds) && ds.watchdog_enabled {
+            ds.pipeline.check_pre_present_hang(now_ns)
+        } else {
+            .None
+        }
+    }
+    if rep_opt is .Some(rep) {
+        let stalled_ms = rep.stalled_ns / 1_000_000u64
+        let launch_ms = rep.since_launch_ns / 1_000_000u64
+        emit_stderr_line("[watchdog] pre-present stall #${rep.report_count}: ${stalled_ms}ms since ${rep.last_heartbeat_kind.as_str()} (${launch_ms}ms since launch)")
+    }
+}
+
+priv fn maybe_setup_pspc_sdk(
+    manifest: port_manifest.manifest.GameManifest,
+    game_dir: str,
+    drive_c: str,
+    verbose: bool,
+) -> Option<port_loader_diag.PspcMountPlan> needs { std.sys.Fs, port_zlib.Zlib, OutputSink } {
+    let .Some(sel) = manifest.middleware.get_cloned("pspc") else { return .None }
+    if sel.mode is .Some(.Disabled) { return .None }
+    let cache_dir = std.path.join(drive_c, port_loader_diag.PSPC_SDK_CACHE_REL_DIR)
+    let series_dir = std.path.join(cache_dir, port_loader_diag.PSPC_SDK_SERIES_NAME)
+    if (try port_loader_diag.pspc_sdk_plan_from_existing(series_dir)) is .Ok(plan) {
+        log_verbose(verbose, "[pspc] using cached verified PlayStation PC SDK ${plan.version} at ${plan.host_version_dir}")
+        return .Some(move plan)
+    }
+    match (try port_loader_diag.find_pspc_msi_in_game_dir(game_dir)) {
+        .Ok(.Some(msi_path)) => {
+            match (try port_loader_diag.extract_pspc_sdk(msi_path, cache_dir)) {
+                .Ok(plan) => {
+                    log_verbose(verbose, "[pspc] staged verified PlayStation PC SDK ${plan.version} from '$msi_path'")
+                    .Some(move plan)
+                }
+                .Err(e) => {
+                    emit_stderr_line("warning: [pspc] failed to extract '$msi_path': ${e.message()}")
+                    .None
+                }
+            }
+        }
+        .Ok(.None) => {
+            log_verbose(verbose, "[pspc] [middleware.pspc] configured but ${port_loader_diag.PSPC_SDK_INSTALLER} not found in '$game_dir'")
+            .None
+        }
+        .Err(e) => {
+            emit_stderr_line("warning: [pspc] installer lookup failed: ${e.message()}")
+            .None
+        }
+    }
+}
+
+priv fn verify_pspc_loaded_image(
+    h: RunnerHandle,
+    name: str,
+    host_path: str,
+    bytes: [u8],
+) -> Result<bool, str> {
+    let plan_opt: Option<port_loader_diag.PspcMountPlan> = with_diag(h) { mut slot =>
+        if slot is .Some(ds) {
+            match ds.pspc_plan {
+                .Some(p) => .Some(p.clone())
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    let .Some(plan) = move plan_opt else { return .Ok(false) }
+    match (try port_loader_diag.pspc_sdk_verify_loaded_image(plan, name, host_path, bytes)) {
+        .Ok(is_sdk) => .Ok(is_sdk)
+        .Err(e) => .Err(e.message())
+    }
+}
+
+priv fn finalize_and_write_diag_reports(
+    h: RunnerHandle,
+    report_json_path: Option<str>,
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    steps: u64,
+    host_calls: u64,
+    unresolved: [str],
+    mod_count: u64,
+    fast_leaf: [(str, u64)],
+    emit_json_stdout: bool,
+) needs { std.sys.Fs, std.sys.Clock, OutputSink } {
+    let now = std.sys.Clock.now()
+    let boot = with_meta(h) { mut m => m.boot_ns }
+    let elapsed_ms = if now >= boot { (now - boot) / 1_000_000u64 } else { 0u64 }
+    let (sm, tb) = with_aot_rt(h) { mut rt => (rt.static_mods, rt.total_blocks) }
+    let (pso_ok, pso_err) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.gpu_pso_ok.load(.Relaxed), ri.atomics.gpu_pso_err.load(.Relaxed))
+    }
+    let pso_hits = with_fence_waits(h) { mut q => q.pso_archive_hits }
+    let ds_opt: Option<DiagState> = with_diag(h) { mut slot => std.mem.take(mut slot) }
+    if move ds_opt is .Some(ds) {
+        let rep = move ds.pipeline.boot_report
+        rep.set_exit_code(exit_code.to_i32())
+        rep.set_stop_reason(stop_reason, "")
+        rep.elapsed_ms = elapsed_ms
+        rep.steps = steps
+        rep.host_calls = host_calls
+        rep.modules_loaded = mod_count
+        rep.aot_blocks_loaded = tb
+        rep.aot_active = tb > 0u64
+        rep.static_aot_modules = sm
+        rep.pso_compiled = pso_ok
+        rep.pso_failures = pso_err
+        rep.pso_cache_hits = pso_hits
+        for u in unresolved {
+            let _ = rep.record_unresolved_import(u)
+        }
+        rep.record_milestone(.Exit, elapsed_ms * 1_000u64, exit_code == EXIT_OK, stop_reason)
+        if report_json_path is .Some(rp) {
+            if (try port_loader_diag.write_boot_report(rp, rep)) is .Err(e) {
+                emit_stderr_line("warning: failed to write report json '$rp': ${e.message()}")
+            }
+        }
+        if ds.frame_breakdown_path is .Some(fbp) {
+            if (try port_loader_diag.write_frame_breakdown(fbp, ds.pipeline.breakdown)) is .Err(e) {
+                emit_stderr_line("warning: failed to write frame breakdown '$fbp': ${e.message()}")
+            }
+        }
+        if emit_json_stdout {
+            emit_stdout("${rep.to_json()}\n")
+        }
+        if ds.stub_report {
+            emit_stderr_line("=== stub report (${rep.stub_counts.len()} site(s)) ===")
+            for sc in rep.stub_counts {
+                emit_stderr_line("  ${sc.hits} [${sc.kind}] ${sc.dll}!${sc.api}")
+            }
+        }
+        let _ = fast_leaf
+        return
+    }
+    if report_json_path is .Some(rp) {
+        let js = format_report_json_with_fast_leaf(
+            pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf,
+        )
+        write_report_json_file(rp, js)
+    }
+    if emit_json_stdout {
+        let js = format_report_json_with_fast_leaf(
+            pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf,
+        )
+        emit_stdout(js)
+    }
+}

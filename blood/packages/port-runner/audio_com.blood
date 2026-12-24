@@ -46,6 +46,18 @@ priv const SESS_MGR_SLOTS: u64 = 10u64
 priv const VTBL_SESS_CTRL_BASE: u64 = AUDIO_COM_BASE + 0x0C00u64
 priv const SESS_CTRL_SLOTS: u64 = 17u64
 
+priv const VTBL_ENDP_VOL_BASE: u64 = AUDIO_COM_BASE + 0x0E00u64
+priv const ENDP_VOL_SLOTS: u64 = 21u64
+
+priv const VTBL_CHAN_VOL_BASE: u64 = AUDIO_COM_BASE + 0x1000u64
+priv const CHAN_VOL_SLOTS: u64 = 8u64
+
+priv const VTBL_CAPTURE_BASE: u64 = AUDIO_COM_BASE + 0x1100u64
+priv const CAPTURE_SLOTS: u64 = 6u64
+
+priv const VTBL_SPATIAL_BASE: u64 = AUDIO_COM_BASE + 0x1200u64
+priv const SPATIAL_SLOTS: u64 = 11u64
+
 priv const AUDIO_SESSION_STATE_ACTIVE: u32 = 1u32
 
 priv const AUDIO_COM_OBJ_STRIDE: u64 = 16u64
@@ -71,6 +83,10 @@ priv const VT_OFF_VOL: u64 = 0x480u64
 priv const VT_OFF_CF: u64 = 0x500u64
 priv const VT_OFF_SESS_MGR: u64 = 0x580u64
 priv const VT_OFF_SESS_CTRL: u64 = 0x600u64
+priv const VT_OFF_ENDP_VOL: u64 = 0x700u64
+priv const VT_OFF_CHAN_VOL: u64 = 0x800u64
+priv const VT_OFF_CAPTURE: u64 = 0x880u64
+priv const VT_OFF_SPATIAL: u64 = 0x900u64
 
 @derive(Copy, Eq)
 priv enum AudioComKind {
@@ -86,6 +102,10 @@ priv enum AudioComKind {
     ClassFactory
     SessionManager
     SessionControl
+    EndpointVolume
+    ChannelVolume
+    CaptureClient
+    SpatialClient
 }
 
 priv struct AudioSession {
@@ -218,6 +238,18 @@ priv fn decode_audio_com_va(va: u64) -> Option<(AudioComKind, u64)> {
     if in_aligned_range(va, VTBL_SESS_CTRL_BASE, VTBL_SESS_CTRL_BASE + SESS_CTRL_SLOTS * s, s) {
         return .Some((.SessionControl, (va - VTBL_SESS_CTRL_BASE) / s))
     }
+    if in_aligned_range(va, VTBL_ENDP_VOL_BASE, VTBL_ENDP_VOL_BASE + ENDP_VOL_SLOTS * s, s) {
+        return .Some((.EndpointVolume, (va - VTBL_ENDP_VOL_BASE) / s))
+    }
+    if in_aligned_range(va, VTBL_CHAN_VOL_BASE, VTBL_CHAN_VOL_BASE + CHAN_VOL_SLOTS * s, s) {
+        return .Some((.ChannelVolume, (va - VTBL_CHAN_VOL_BASE) / s))
+    }
+    if in_aligned_range(va, VTBL_CAPTURE_BASE, VTBL_CAPTURE_BASE + CAPTURE_SLOTS * s, s) {
+        return .Some((.CaptureClient, (va - VTBL_CAPTURE_BASE) / s))
+    }
+    if in_aligned_range(va, VTBL_SPATIAL_BASE, VTBL_SPATIAL_BASE + SPATIAL_SLOTS * s, s) {
+        return .Some((.SpatialClient, (va - VTBL_SPATIAL_BASE) / s))
+    }
     .None
 }
 
@@ -242,6 +274,10 @@ priv fn audio_com_va_label(va: u64) -> str {
         .ClassFactory => "mmdevapi.IClassFactory"
         .SessionManager => "IAudioSessionManager2"
         .SessionControl => "IAudioSessionControl2"
+        .EndpointVolume => "IAudioEndpointVolume"
+        .ChannelVolume => "IChannelAudioVolume"
+        .CaptureClient => "IAudioCaptureClient"
+        .SpatialClient => "ISpatialAudioClient"
     }
     "$iface#$slot"
 }
@@ -260,6 +296,10 @@ priv fn push_audio_com_vas(mut out: Vec<u64>) {
     push_band_slots(mut out, VTBL_AUDIO_CF_BASE, AUDIO_CF_SLOTS, s)
     push_band_slots(mut out, VTBL_SESS_MGR_BASE, SESS_MGR_SLOTS, s)
     push_band_slots(mut out, VTBL_SESS_CTRL_BASE, SESS_CTRL_SLOTS, s)
+    push_band_slots(mut out, VTBL_ENDP_VOL_BASE, ENDP_VOL_SLOTS, s)
+    push_band_slots(mut out, VTBL_CHAN_VOL_BASE, CHAN_VOL_SLOTS, s)
+    push_band_slots(mut out, VTBL_CAPTURE_BASE, CAPTURE_SLOTS, s)
+    push_band_slots(mut out, VTBL_SPATIAL_BASE, SPATIAL_SLOTS, s)
 }
 
 priv fn audio_com_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -300,6 +340,10 @@ priv fn ensure_audio_vtbl_page(mut st: AudioComState) -> bool needs { port_guest
         && write_audio_vtbl(va + VT_OFF_CF, VTBL_AUDIO_CF_BASE, AUDIO_CF_SLOTS)
         && write_audio_vtbl(va + VT_OFF_SESS_MGR, VTBL_SESS_MGR_BASE, SESS_MGR_SLOTS)
         && write_audio_vtbl(va + VT_OFF_SESS_CTRL, VTBL_SESS_CTRL_BASE, SESS_CTRL_SLOTS)
+        && write_audio_vtbl(va + VT_OFF_ENDP_VOL, VTBL_ENDP_VOL_BASE, ENDP_VOL_SLOTS)
+        && write_audio_vtbl(va + VT_OFF_CHAN_VOL, VTBL_CHAN_VOL_BASE, CHAN_VOL_SLOTS)
+        && write_audio_vtbl(va + VT_OFF_CAPTURE, VTBL_CAPTURE_BASE, CAPTURE_SLOTS)
+        && write_audio_vtbl(va + VT_OFF_SPATIAL, VTBL_SPATIAL_BASE, SPATIAL_SLOTS)
     if !ok {
         let _ = port_guest_mem.GuestMemSys.vm_free(va, ps)
         return false
@@ -323,6 +367,10 @@ priv fn vtbl_va_for_kind(st: AudioComState, kind: AudioComKind) -> u64 {
         .ClassFactory => VT_OFF_CF
         .SessionManager => VT_OFF_SESS_MGR
         .SessionControl => VT_OFF_SESS_CTRL
+        .EndpointVolume => VT_OFF_ENDP_VOL
+        .ChannelVolume => VT_OFF_CHAN_VOL
+        .CaptureClient => VT_OFF_CAPTURE
+        .SpatialClient => VT_OFF_SPATIAL
     }
     st.vtbl_page + off
 }
@@ -391,7 +439,9 @@ priv fn take_or_init_audio(
         .Init => {
             let live = with_meta(h) { mut m => m.live_audio }
             let s = if live {
-                win32_audio.AudioState.new_from_host(false)
+                let st = win32_audio.AudioState.new_from_host(false)
+                let _ = (try st.enable_hotplug(true)).is_ok()
+                move st
             } else {
                 win32_audio.AudioState.new_headless()
             }
@@ -670,6 +720,10 @@ priv fn audio_com_query_interface(
             .SessionControl => iid == win32_audio.IID_IUnknown
                 || iid == iid_audio_session_ctrl()
                 || iid == iid_audio_session_ctrl2()
+            .EndpointVolume => win32_audio.AudioEndpointVolume.supports_interface(iid)
+            .ChannelVolume => win32_audio.ChannelAudioVolume.supports_interface(iid)
+            .CaptureClient => win32_audio.AudioCaptureClient.supports_interface(iid)
+            .SpatialClient => win32_audio.SpatialAudioClientState.supports_interface(iid)
         }
         if same {
             if obj.refcount < std.u32.MAX {
@@ -927,6 +981,42 @@ priv fn dispatch_mm_device(
                         emit_stderr_line("[audio] activate #$act_n IAudioSessionManager2 -> ${win32_abi_core.format_hex_u64(va)}")
                     }
                 }
+                return hr_ret(win32_abi_core.S_OK)
+            }
+            if iid == win32_audio.IID_IAudioEndpointVolume {
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let ep_idx = ast.ensure_endpoint_volume(dev.dup())
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
+                let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let va_opt = alloc_audio_com_obj(mut cst, AudioComObj {
+                    kind: .EndpointVolume
+                    refcount: 1u32
+                    client_handle: 0u64
+                    session_id: ep_idx + 1u64
+                    device: .Some(dev.dup())
+                    devices: []
+                })
+                put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
+                let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+                let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
+                return hr_ret(win32_abi_core.S_OK)
+            }
+            if iid == win32_audio.IID_ISpatialAudioClient {
+                let .Some(ast) = take_or_init_audio(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let sp_idx = ast.create_spatial_client(dev.mix_format.rate)
+                put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
+                let .Some(cst) = take_or_init_audio_com(h) else { return hr_ret(win32_abi_core.E_FAIL) }
+                let va_opt = alloc_audio_com_obj(mut cst, AudioComObj {
+                    kind: .SpatialClient
+                    refcount: 1u32
+                    client_handle: 0u64
+                    session_id: sp_idx + 1u64
+                    device: .Some(dev.dup())
+                    devices: []
+                })
+                put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
+                let .Some(va) = va_opt else { return hr_ret(win32_abi_core.E_OUTOFMEMORY) }
+                let _ = (try port_guest_mem.wr_u64(s4, va)).is_ok()
                 return hr_ret(win32_abi_core.S_OK)
             }
             if !win32_audio.AudioClient.supports_interface(iid) {
@@ -1329,6 +1419,10 @@ priv fn dispatch_audio_client(
                 .Some(.AudioClock)
             } else if iid == win32_audio.IID_ISimpleAudioVolume {
                 .Some(.SimpleVolume)
+            } else if iid == win32_audio.IID_IChannelAudioVolume {
+                .Some(.ChannelVolume)
+            } else if iid == win32_audio.IID_IAudioCaptureClient {
+                .Some(.CaptureClient)
             } else {
                 .None
             }
@@ -1483,6 +1577,7 @@ priv fn dispatch_audio_com(
     s5: u64,
     s6: u64,
     x1_bits: u32,
+    x2_bits: u32,
 ) -> DispatchAction needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_audio.CoreAudioSys, OutputSink } {
     let .Some((kind, slot)) = decode_audio_com_va(va) else {
         return hr_ret(win32_abi_core.E_NOTIMPL)
@@ -1583,6 +1678,10 @@ priv fn dispatch_audio_com(
         .SimpleVolume => dispatch_simple_volume(h, slot, rcx, rdx, r8, x1_bits)
         .SessionManager => dispatch_session_manager(h, slot, rcx, rdx, r8, r9)
         .SessionControl => dispatch_session_control(h, slot, rcx, rdx)
+        .EndpointVolume => dispatch_endpoint_volume(h, slot, rcx, rdx, r8, r9, x1_bits, x2_bits)
+        .ChannelVolume => dispatch_channel_volume(h, slot, rcx, rdx, r8, r9, x2_bits)
+        .CaptureClient => dispatch_capture_client(h, slot, rcx, rdx, r8, r9, s4, s5)
+        .SpatialClient => dispatch_spatial_client(h, slot, rcx, rdx, r8, r9, s4)
         .ClassFactory => {
             match slot {
                 // CreateInstance(pUnkOuter, riid, ppvObject)

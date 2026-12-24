@@ -54,6 +54,25 @@ pub struct RunnerEnv {
     pub steam_client_dylib: Option<str> = .None
     pub steam_library_path: Option<str> = .None
     pub steam_native: Option<str> = .None
+    pub pin_ymm_hi: bool = false
+    pub pso_reset_batch: Option<str> = .None
+    pub metal_pipeline_export: Option<str> = .None
+    pub upscaler: Option<str> = .None
+    pub metalfx: Option<bool> = .None
+    pub metalfx_temporal: Option<bool> = .None
+    pub nvapi: Option<bool> = .None
+    pub d3d12_trace: Option<str> = .None
+    pub d3d11_disabled: bool = false
+    pub frame_breakdown: Option<str> = .None
+    pub frame_breakdown_range: Option<str> = .None
+    pub frame_breakdown_pc_hz: Option<u64> = .None
+    pub prewarm_shaders: bool = false
+    pub pso_manifest: Option<str> = .None
+    pub control_dir: Option<str> = .None
+    pub present_capture: Option<str> = .None
+    pub present_capture_at: Option<str> = .None
+    pub stall_ms: Option<u64> = .None
+    pub log_dir: Option<str> = .None
 }
 
 priv fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } {
@@ -220,6 +239,58 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         steam_client_dylib: read_opt_env("PORT_STEAMCLIENT_DYLIB")
         steam_library_path: read_opt_env("STEAM_LIBRARY_PATH")
         steam_native: read_opt_env("PORT_STEAM_NATIVE")
+        pin_ymm_hi: match read_opt_env("PORT_PIN_YMM_HI") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        pso_reset_batch: read_opt_env("PORT_IOS_PSO_RESET_BATCH")
+        metal_pipeline_export: read_opt_env("PORT_METAL_PIPELINE_EXPORT")
+        upscaler: read_opt_env("PORT_UPSCALER")
+        metalfx: match read_opt_env("PORT_METALFX") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        metalfx_temporal: match read_opt_env("PORT_METALFX_TEMPORAL") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        nvapi: match read_opt_env("PORT_NVAPI") {
+            .Some(v) => parse_env_bool(v)
+            .None => .None
+        }
+        d3d12_trace: read_opt_env("PORT_D3D12_TRACE")
+        d3d11_disabled: match read_opt_env("PORT_D3D11") {
+            .Some(v) => !(parse_env_bool(v) ?? true)
+            .None => false
+        }
+        frame_breakdown: read_opt_env("PORT_FRAME_BREAKDOWN")
+        frame_breakdown_range: read_opt_env("PORT_FRAME_BREAKDOWN_RANGE")
+        frame_breakdown_pc_hz: match read_opt_env("PORT_FRAME_BREAKDOWN_PC_HZ") {
+            .Some(v) => (try std.num.parse_u64(v)).ok()
+            .None => .None
+        }
+        prewarm_shaders: match read_opt_env("PORT_PREWARM_SHADERS") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
+        pso_manifest: read_opt_env("PORT_PSO_MANIFEST")
+        control_dir: read_opt_env("PORT_CONTROL_DIR")
+        present_capture: match read_opt_env("PORT_PRESENT_CAPTURE") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_PRESENT_CAPTURE")
+        }
+        present_capture_at: match read_opt_env("PORT_PRESENT_CAPTURE_AT") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_PRESENT_CAPTURE_AT")
+        }
+        stall_ms: match read_opt_env("PORT_STALL_MS") {
+            .Some(v) => (try std.num.parse_u64(v)).ok()
+            .None => .None
+        }
+        log_dir: match read_opt_env("PORT_LOG_DIR") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_LOG_DIR")
+        }
     }
 }
 
@@ -655,6 +726,7 @@ priv fn run_args(
     port_zlib.Zlib,
     port_metal4.Metal4Ffi,
     win32_window.WindowAppkitFfi,
+    win32_input.InputMacosFfi,
 } {
     let cap = OutputCapture.new()
     defer cap.close()
