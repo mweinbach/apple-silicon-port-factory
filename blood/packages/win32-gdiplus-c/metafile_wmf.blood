@@ -1,0 +1,1491 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Classic Windows Metafile (WMF) interpreter, placeable header handling,
+// checksummed `WMFC` restoration, and WMF-to-EMF conversion.
+// Ported from `crates/win32-rt/src/misc/gdiplus/metafile/wmf.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/gdi32/{enhmetafile,metafile,emfdc,metadc,text}.c`
+// and `dlls/win32u/{emfdrv,mapping}.c`.
+// Copyright (C) 1993 Alexandre Julliard, 1994 David W. Metcalfe,
+// 1996 Niels de Carpentier, Albrecht Kleine and Huw Davies,
+// 1998 Douglas Ridgway, 1999 Huw D M Davies, 2016 Alexandre Julliard,
+// 2021 Jacek Caban for CodeWeavers. Text handling copyright 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2007 Maarten Lankhorst, 2010 CodeWeavers, Aric Stewart.
+namespace win32_gdiplus_c
+
+priv const ETO_PDY: u32 = 0x2000u32
+priv const WMF_RGN_COPY: u32 = 5u32
+
+pub struct WmfMap {
+    pub window: [i32; 2]
+    pub viewport: [i32; 2]
+    pub window_size: [i32; 2]
+    pub viewport_size: [i32; 2]
+    pub mode: u16
+    pub mono_colors: [u32; 2]
+    pub layout: u16
+    pub rel_abs: u16
+    pub mapper_flags: u32
+    pub current: [i32; 2]
+    pub font: Option<Vec<u8>> // 92-byte LOGFONTW
+    pub has_palette: bool
+    pub palette_slot: u64
+    pub align: u16
+    pub extra: i32
+    pub justify: [i32; 2]
+}
+
+priv fn wmf_map_clone(m: WmfMap) -> WmfMap {
+    let f: Option<Vec<u8>> = match m.font {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    WmfMap {
+        window: m.window, viewport: m.viewport
+        window_size: m.window_size, viewport_size: m.viewport_size
+        mode: m.mode, mono_colors: m.mono_colors
+        layout: m.layout, rel_abs: m.rel_abs, mapper_flags: m.mapper_flags
+        current: m.current, font: move f
+        has_palette: m.has_palette, palette_slot: m.palette_slot
+        align: m.align, extra: m.extra, justify: m.justify
+    }
+}
+
+pub struct WmfPalette {
+    pub colors: Vec<[u8; 4]>
+    pub charged: u64
+}
+
+pub struct WmfRegion {
+    pub bounds: [i32; 4]
+    pub data: Vec<u8>
+}
+
+pub enum WmfObject {
+    Empty
+    Palette(WmfPalette)
+    Brush
+    Pen
+    Region(WmfRegion)
+    Font(Vec<u8>)
+}
+
+pub struct WmfBounds {
+    pub device: [i32; 2]
+    pub mm: [i32; 2]
+    pub map: WmfMap
+    pub saved: Vec<WmfMap>
+    pub has_bounds: bool
+    pub bounds: [i32; 4]
+    pub has_writer: bool
+    pub out_buf: Vec<u8>
+    pub out_count: u32
+    pub out_colors: Set<u32>
+    pub out_palette: Vec<u32>
+    pub slots: Vec<WmfObject>
+    pub free_heap: Vec<u64>
+    pub max_objects: u64
+    pub palette_entries: u64
+    pub region_bytes: u64
+}
+
+priv fn wmf_bounds_new(device: [i32; 2], mm: [i32; 2]) -> WmfBounds {
+    WmfBounds {
+        device, mm
+        map: WmfMap {
+            window: [0i32, 0i32], viewport: [0i32, 0i32]
+            window_size: device, viewport_size: device
+            mode: 8u16, mono_colors: [0u32, 0x00FF_FFFFu32]
+            layout: 0u16, rel_abs: 1u16, mapper_flags: 0u32
+            current: [0i32, 0i32], font: .None
+            has_palette: false, palette_slot: 0u64
+            align: 0u16, extra: 0i32, justify: [0i32, 0i32]
+        }
+        saved: []
+        has_bounds: false
+        bounds: [0i32, 0i32, 0i32, 0i32]
+        has_writer: false
+        out_buf: []
+        out_count: 0u32
+        out_colors: Set.new()
+        out_palette: []
+        slots: []
+        free_heap: []
+        max_objects: 0u64
+        palette_entries: 0u64
+        region_bytes: 0u64
+    }
+}
+
+priv fn heap_push_min(mut h: Vec<u64>, v: u64) {
+    let i = h.len()
+    h.push(v)
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if h[p] <= h[i] { break }
+        let tmp = h[p]
+        h[p] = h[i]
+        h[i] = tmp
+        i = p
+    }
+}
+
+priv fn heap_pop_min(mut h: Vec<u64>) -> Option<u64> {
+    let n = h.len()
+    if n == 0u64 { return .None }
+    let top = h[0]
+    let .Ok(last) = try h.pop() else { return .Some(top) }
+    if !h.is_empty() {
+        h[0] = last
+        let m = h.len()
+        let i: u64 = 0u64
+        loop {
+            let l = 2u64 * i + 1u64
+            if l >= m { break }
+            let r = l + 1u64
+            let sm = if r < m && h[r] < h[l] { r } else { l }
+            if h[i] <= h[sm] { break }
+            let tmp = h[i]
+            h[i] = h[sm]
+            h[sm] = tmp
+            i = sm
+        }
+    }
+    .Some(top)
+}
+
+pub fn wmf_allocate_slot(mut wb: WmfBounds, move obj: WmfObject) -> Result<u32, u32> {
+    if heap_pop_min(mut wb.free_heap) is .Some(i) {
+        wb.slots[i] = move obj
+        return .Ok((i + 1u64).to_u32())
+    }
+    if wb.slots.len() >= wb.max_objects || wb.slots.len() >= 65_534u64 {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    wb.slots.push(move obj)
+    .Ok(wb.slots.len().to_u32())
+}
+
+pub fn wmf_emit_parts(mut wb: WmfBounds, kind: u32, fields: [u32], info: [u8], tail: [u8]) -> Result<(), u32> {
+    if !wb.has_writer { return .Ok(()) }
+    let .Some(pl) = checked_add64(info.len(), tail.len()) else { return .Err(GP_OUT_OF_MEMORY) }
+    let pad_pl = (pl + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let len = 8u64 + fields.len() * 4u64 + pad_pl
+    if len > MAX_OWNED_BYTES || len > MAX_OWNED_BYTES - wb.out_buf.len() {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let end = wb.out_buf.len() + len
+    vec_push_u32_le(mut wb.out_buf, kind)
+    vec_push_u32_le(mut wb.out_buf, len.to_u32())
+    for i in 0u64..fields.len() { vec_push_u32_le(mut wb.out_buf, fields[i]) }
+    vec_push_slice(mut wb.out_buf, info)
+    vec_push_slice(mut wb.out_buf, tail)
+    vec_pad_zero_to(mut wb.out_buf, end)
+    wb.out_count += 1u32
+    .Ok(())
+}
+
+pub fn wmf_emit(mut wb: WmfBounds, kind: u32, fields: [u32], tail: [u8]) -> Result<(), u32> {
+    let empty: [u8; 0] = []
+    wmf_emit_parts(mut wb, kind, fields, tail, empty)
+}
+
+priv fn wmf_note_palette(mut wb: WmfBounds, entries: [u8]) {
+    if !wb.has_writer { return }
+    let pos: u64 = 0u64
+    while pos + 4u64 <= entries.len() {
+        let rgb = (sl_u32_le(entries, pos) ?? 0u32) & 0x00FF_FFFFu32
+        if !wb.out_colors.contains(rgb) {
+            let _ = wb.out_colors.insert(rgb)
+            wb.out_palette.push(rgb)
+        }
+        pos += 4u64
+    }
+}
+
+priv fn wmf_i16(p: [u8], i: u64) -> Option<i32> {
+    .Some(u16_sext_i32(sl_u16_le(p, i)?))
+}
+
+priv fn wmf_pt(p: [u8], i: u64) -> Option<[i32; 2]> {
+    .Some([wmf_i16(p, i + 2u64)?, wmf_i16(p, i)?])
+}
+
+priv fn wmf_fix_isotropic(mut wb: WmfBounds) -> Result<(), u32> {
+    if wb.map.mode != 7u16 { return .Ok(()) }
+    let s0 = std.f64.abs(wb.map.viewport_size[0].to_f64() * wb.mm[0].to_f64() / (wb.device[0].to_f64() * wb.map.window_size[0].to_f64()))
+    let s1 = std.f64.abs(wb.map.viewport_size[1].to_f64() * wb.mm[1].to_f64() / (wb.device[1].to_f64() * wb.map.window_size[1].to_f64()))
+    if !(s0 > 0.0f64 && std.f64.is_finite(s0) && s1 > 0.0f64 && std.f64.is_finite(s1)) {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let axis: u64 = if s0 <= s1 { 1u64 } else { 0u64 }
+    let other: u64 = 1u64 - axis
+    let size = wb.map.viewport_size[axis]
+    let sa = if axis == 0u64 { s0 } else { s1 }
+    let so = if other == 0u64 { s0 } else { s1 }
+    let corr = std.f64.to_i32_sat(std.f64.round_ties_even(size.to_f64() * so / sa))
+    wb.map.viewport_size[axis] = if corr == 0i32 {
+        if size > 0i32 { 1i32 } else if size < 0i32 { -1i32 } else { 0i32 }
+    } else {
+        corr
+    }
+    .Ok(())
+}
+
+priv fn wmf_set_mode(mut wb: WmfBounds, mode: u16) -> Result<(), u32> {
+    if mode == wb.map.mode { return .Ok(()) }
+    if mode == 1u16 {
+        wb.map.viewport_size = [1i32, 1i32]
+        wb.map.window_size = [1i32, 1i32]
+    } else if mode >= 2u16 && mode <= 7u16 {
+        let units_tbl = [254i64, 2540i64, 100i64, 1000i64, 1440i64, 254i64]
+        let u = units_tbl[(mode - 2u16).to_u64()]
+        for axis in 0u64..2u64 {
+            let n = wb.mm[axis].to_i64() * 10i64 * u
+            let .Some(w) = i64_to_i32_checked((n + 127i64) / 254i64) else { return .Err(GP_GENERIC_ERROR) }
+            wb.map.window_size[axis] = w
+        }
+        if wb.device[1] == std.i32.MIN { return .Err(GP_GENERIC_ERROR) }
+        wb.map.viewport_size = [wb.device[0], -wb.device[1]]
+    } else if mode != 8u16 {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    if (wb.map.layout & 1u16) == 0u16 { wb.map.mode = mode }
+    .Ok(())
+}
+
+pub fn wmf_include(mut wb: WmfBounds, px: i32, py: i32) -> Result<(), u32> {
+    let pts = [px, py]
+    let mapped = [0i32, 0i32]
+    for axis in 0u64..2u64 {
+        let dist = pts[axis].to_f64() - wb.map.window[axis].to_f64()
+        let p = dist * wb.map.viewport_size[axis].to_f64() / wb.map.window_size[axis].to_f64() + wb.map.viewport[axis].to_f64()
+        let .Some(mv) = f64_to_i32_checked(std.f64.round_ties_even(p)) else { return .Err(GP_GENERIC_ERROR) }
+        mapped[axis] = mv
+    }
+    if (wb.map.layout & 1u16) != 0u16 {
+        let .Some(mx) = i64_to_i32_checked(wb.device[0].to_i64() - 1i64 - mapped[0].to_i64()) else { return .Err(GP_GENERIC_ERROR) }
+        mapped[0] = mx
+    }
+    let x = mapped[0]
+    let y = mapped[1]
+    if !wb.has_bounds {
+        wb.has_bounds = true
+        wb.bounds = [x, y, x, y]
+    } else {
+        if x < wb.bounds[0] { wb.bounds[0] = x }
+        if y < wb.bounds[1] { wb.bounds[1] = y }
+        if x > wb.bounds[2] { wb.bounds[2] = x }
+        if y > wb.bounds[3] { wb.bounds[3] = y }
+    }
+    .Ok(())
+}
+
+priv fn wmf_arc_bounds(mut wb: WmfBounds, l: i32, t: i32, r: i32, b: i32, start: [i32; 2], end: [i32; 2], pie: bool) -> Result<(), u32> {
+    let ax = (2i32 * start[0] - l - r - 1i32).to_i64()
+    let ay = (2i32 * start[1] - t - b - 1i32).to_i64()
+    let bx = (2i32 * end[0] - l - r - 1i32).to_i64()
+    let by = (2i32 * end[1] - t - b - 1i32).to_i64()
+    if (start[0] == end[0] && start[1] == end[1]) || (ax * by == ay * bx && ax * bx + ay * by > 0i64) {
+        if wmf_include(mut wb, l, t) is .Err(e) { return .Err(e) }
+        return wmf_include(mut wb, r, b)
+    }
+    let cx = (l + r + 1i32) / 2i32
+    let cy = (t + b + 1i32) / 2i32
+    let rx = ((r - l + 1i32) / 2i32).to_f64()
+    let ry = ((b - t + 1i32) / 2i32).to_f64()
+    let a0 = std.f64.atan2((cy - start[1]).to_f64(), (start[0] - cx).to_f64())
+    let z0 = std.f64.atan2((cy - end[1]).to_f64(), (end[0] - cx).to_f64())
+    let x0 = std.f64.to_i32_sat(cx.to_f64() + rx * std.f64.cos(a0))
+    let y0 = std.f64.to_i32_sat(cy.to_f64() - ry * std.f64.sin(a0))
+    let x1 = std.f64.to_i32_sat(cx.to_f64() + rx * std.f64.cos(z0))
+    let y1 = std.f64.to_i32_sat(cy.to_f64() - ry * std.f64.sin(z0))
+    let rect = [l, t, r, b]
+    let bnds = [i32_min(x0, x1), i32_min(y0, y1), i32_max(x0, x1), i32_max(y0, y1)]
+    let tau = 2.0f64 * std.f64.PI
+    let half_pi = std.f64.PI * 0.5f64
+    let a = std.f64.rem_euclid(a0, tau)
+    let z = std.f64.rem_euclid(z0, tau)
+    if z < a { z += tau }
+    let axes = [2u64, 1u64, 0u64, 3u64]
+    for q in 0u64..=8u64 {
+        let ang = q.to_f64() * half_pi
+        if ang >= a && ang <= z {
+            let ax_i = axes[q % 4u64]
+            bnds[ax_i] = rect[ax_i]
+        }
+    }
+    if wmf_include(mut wb, bnds[0], bnds[1]) is .Err(e) { return .Err(e) }
+    if wmf_include(mut wb, bnds[2], bnds[3]) is .Err(e) { return .Err(e) }
+    if pie { return wmf_include(mut wb, cx, cy) }
+    .Ok(())
+}
+
+priv fn wmf_polygon(mut wb: WmfBounds, function: u16, p: [u8]) -> Result<(), u32> {
+    let .Some(first_u) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let first = first_u.to_u64()
+    let multiple = function == 0x0538u16
+    let fields: Vec<u32> = []
+    let offset: u64 = 2u64
+    let count: u64 = first
+    if multiple {
+        if first == 0u64 || first > (p.len() - 2u64) / 2u64 { return .Err(GP_GENERIC_ERROR) }
+        for _ in 0u64..6u64 { fields.push(0u32) }
+        let total: u64 = 0u64
+        for i in 0u64..first {
+            let .Some(n) = sl_u16_le(p, 2u64 + i * 2u64) else { return .Err(GP_GENERIC_ERROR) }
+            if n < 2u16 || n > 32_767u16 { return .Err(GP_GENERIC_ERROR) }
+            fields.push(n.to_u32())
+            total += n.to_u64()
+        }
+        fields[4] = first.to_u32()
+        fields[5] = total.to_u32()
+        offset = 2u64 + first * 2u64
+        count = total
+    }
+    if count < 2u64 || count > (p.len() - offset) / 4u64 { return .Err(GP_GENERIC_ERROR) }
+    let pts = p[offset..offset + count * 4u64]
+    let rl = std.i32.MAX
+    let rt = std.i32.MAX
+    let rr = std.i32.MIN
+    let rb = std.i32.MIN
+    for i in 0u64..count {
+        let x = wmf_i16(pts, i * 4u64) ?? 0i32
+        let y = wmf_i16(pts, i * 4u64 + 2u64) ?? 0i32
+        if x < rl { rl = x }
+        if y < rt { rt = y }
+        if x > rr { rr = x }
+        if y > rb { rb = y }
+    }
+    if wmf_include(mut wb, rl, rt) is .Err(e) { return .Err(e) }
+    if wmf_include(mut wb, rr, rb) is .Err(e) { return .Err(e) }
+    if multiple {
+        fields[0] = rl.cast_unsigned()
+        fields[1] = rt.cast_unsigned()
+        fields[2] = rr.cast_unsigned()
+        fields[3] = rb.cast_unsigned()
+        wmf_emit(mut wb, 91u32, fields.view_of(), pts)
+    } else {
+        let kind: u32 = if function == 0x0324u16 { 86u32 } else { 87u32 }
+        let f = [rl.cast_unsigned(), rt.cast_unsigned(), rr.cast_unsigned(), rb.cast_unsigned(), count.to_u32()]
+        wmf_emit(mut wb, kind, f, pts)
+    }
+}
+
+priv fn wmf_font_record(data: [u8]) -> Result<Vec<u8>, u32> needs { GdiplusCHost } {
+    let font = Vec.zeroed_u8(92u64)
+    for i in 0u64..5u64 {
+        let .Some(v) = wmf_i16(data, 2u64 * i) else { return .Err(GP_GENERIC_ERROR) }
+        vec_put_u32_le(mut font, 4u64 * i, v.cast_unsigned())
+    }
+    if data.len() < 19u64 { return .Err(GP_GENERIC_ERROR) }
+    for i in 0u64..8u64 { font[20u64 + i] = data[10u64 + i] }
+    let max_n = u64_min(data.len() - 18u64, 32u64)
+    let n = max_n
+    for i in 0u64..max_n {
+        if data[18u64 + i] == 0u8 {
+            n = i
+            break
+        }
+    }
+    let name = data[18u64..18u64 + n]
+    let units: Vec<u16> = match GdiplusCHost.nls_mb_to_wide(GdiplusCHost.nls_get_acp(), name) {
+        .Some(u) => move u
+        .None => {
+            // Pure ASCII fallback when NLS host is unavailable; fail-closed on non-ASCII.
+            let out = Vec.with_capacity<u16>(n)
+            for i in 0u64..n {
+                if name[i] >= 0x80u8 { return .Err(GP_GENERIC_ERROR) }
+                out.push(name[i].to_u16())
+            }
+            move out
+        }
+    }
+    let take_u = u64_min(units.len(), 31u64)
+    for i in 0u64..take_u {
+        let u = units[i]
+        font[28u64 + 2u64 * i] = (u & 0xFFu16).to_u8()
+        font[29u64 + 2u64 * i] = ((u >> 8u16) & 0xFFu16).to_u8()
+    }
+    .Ok(move font)
+}
+
+priv fn wmf_text(mut wb: WmfBounds, function: u16, data: [u8]) -> Result<(), u32> needs { GdiplusCHost } {
+    let rect = [0i32, 0i32, -1i32, -1i32]
+    let run_pt = [0i32, 0i32]
+    let options: u32 = 0u32
+    let b_start: u64 = 0u64
+    let b_len: u64 = 0u64
+    let w_start: u64 = 0u64
+    let w_len: u64 = 0u64
+    if function == 0x0521u16 {
+        let .Some(cu) = sl_u16_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let cnt = cu.to_u64()
+        let end = 2u64 + ((cnt + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64)
+        if data.len() != end + 4u64 { return .Err(GP_GENERIC_ERROR) }
+        let .Some(py) = wmf_i16(data, end) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(px) = wmf_i16(data, end + 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        run_pt = [px, py]
+        b_start = 2u64
+        b_len = cnt
+    } else {
+        let .Some(py) = wmf_i16(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(px) = wmf_i16(data, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(cu) = sl_u16_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ou) = sl_u16_le(data, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        run_pt = [px, py]
+        options = ou.to_u32()
+        if (options & ((6u32 | ETO_PDY) ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(GP_NOT_IMPLEMENTED) }
+        let start: u64 = if (options & 6u32) != 0u32 {
+            let .Some(r0) = wmf_i16(data, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(r1) = wmf_i16(data, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(r2) = wmf_i16(data, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(r3) = wmf_i16(data, 14u64) else { return .Err(GP_GENERIC_ERROR) }
+            rect = [r0, r1, r2, r3]
+            16u64
+        } else {
+            8u64
+        }
+        let cnt = cu.to_u64()
+        let end = start + ((cnt + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64)
+        if end > data.len() { return .Err(GP_GENERIC_ERROR) }
+        w_start = end
+        w_len = data.len() - end
+        if (options & ETO_PDY) != 0u32 {
+            if w_len != cnt * 4u64 { return .Err(GP_GENERIC_ERROR) }
+        } else if w_len != 0u64 && w_len != cnt * 2u64 {
+            return .Err(GP_GENERIC_ERROR)
+        }
+        b_start = start
+        b_len = cnt
+    }
+    let align = wb.map.align
+    if (align & 0xFFE0u16) != 0u16 || ((wb.map.layout & 1u16) != 0u16 && b_len != 0u64) {
+        return .Err(GP_NOT_IMPLEMENTED)
+    }
+    let font_copy: Option<Vec<u8>> = match wb.map.font {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    let has_exp = w_len != 0u64
+    let run_bytes = data[b_start..b_start + b_len]
+    let m = match GdiplusCHost.gdi_measure_wmf_text(
+        font_copy, wb.map.mapper_flags, wb.map.rel_abs.to_i32(),
+        wb.map.extra, wb.map.justify[0], wb.map.justify[1],
+        (align & 24u16) == 24u16, run_bytes, has_exp,
+    ) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let widths = move m.widths
+    let total_w = m.width
+    if has_exp && !m.units.is_empty() {
+        let stride: u64 = if (options & ETO_PDY) != 0u32 { 2u64 } else { 1u64 }
+        widths = Vec.with_capacity<i32>(m.units.len() * stride)
+        let wsl = data[w_start..w_start + w_len]
+        let pos: u64 = 0u64
+        while pos < b_len {
+            let paired = pos + 1u64 < b_len && run_bytes[pos + 1u64] != 0u8
+                && GdiplusCHost.nls_is_dbcs_lead_byte(m.codepage, run_bytes[pos])
+            for axis in 0u64..stride {
+                let at = 2u64 * (pos * stride + axis)
+                let .Some(adv) = wmf_i16(wsl, at) else { return .Err(GP_GENERIC_ERROR) }
+                if paired {
+                    let .Some(adv2) = wmf_i16(wsl, at + 2u64 * stride) else { return .Err(GP_GENERIC_ERROR) }
+                    adv += adv2
+                }
+                widths.push(adv)
+            }
+            pos += if paired { 2u64 } else { 1u64 }
+        }
+        if widths.len() != m.units.len() * stride { return .Err(GP_NOT_IMPLEMENTED) }
+        let acc: i64 = 0i64
+        let wi: u64 = 0u64
+        while wi < widths.len() {
+            acc += widths[wi].to_i64()
+            wi += stride
+        }
+        let .Some(tw) = i64_to_i32_checked(acc) else { return .Err(GP_GENERIC_ERROR) }
+        total_w = tw
+    }
+    let above: i64 = 0i64
+    let below: i64 = 0i64
+    let vadv: i64 = 0i64
+    if widths.len() == m.units.len() * 2u64 {
+        for i in 0u64..m.units.len() {
+            if vadv < above { above = vadv }
+            if vadv > below { below = vadv }
+            vadv -= widths[2u64 * i + 1u64].to_i64()
+        }
+    }
+    let pt = if (align & 1u16) != 0u16 { wb.map.current } else { run_pt }
+    let x = pt[0].to_i64()
+    let y = pt[1].to_i64()
+    let w64 = total_w.to_i64()
+    let h64 = m.height.to_i64()
+    let ha = align & 6u16
+    let bl64 = if ha == 0u16 { x } else if ha == 2u16 { x - w64 - 1i64 } else if ha == 6u16 { x - w64 / 2i64 - 1i64 } else { return .Err(GP_GENERIC_ERROR) }
+    let br64 = if ha == 0u16 { x + w64 + 1i64 } else if ha == 2u16 { x } else { x + w64 / 2i64 + 1i64 }
+    let va = align & 24u16
+    let bt64 = if va == 0u16 { y + above } else if va == 8u16 || va == 24u16 { y + above - h64 - 1i64 } else { return .Err(GP_GENERIC_ERROR) }
+    let bb64 = if va == 0u16 { y + below + h64 + 1i64 } else if va == 8u16 { y + below } else { y + below + m.descent.to_i64() + 1i64 }
+    let .Some(bl) = i64_to_i32_checked(bl64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(bt) = i64_to_i32_checked(bt64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(br) = i64_to_i32_checked(br64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(bb) = i64_to_i32_checked(bb64) else { return .Err(GP_GENERIC_ERROR) }
+    if wmf_include(mut wb, bl, bt) is .Err(e) { return .Err(e) }
+    if wmf_include(mut wb, br, bb) is .Err(e) { return .Err(e) }
+    if (align & 1u16) != 0u16 {
+        let ang = match wb.map.font {
+            .Some(fv) => -((sl_u32_le(fv.view_of(), 8u64) ?? 0u32).cast_signed().to_f64()) * std.f64.PI / 1800.0f64
+            .None => 0.0f64
+        }
+        let (sa, ca) = std.f64.sin_cos(ang)
+        let dx = total_w.to_f64()
+        let dy = vadv.to_f64()
+        let dir = if ha == 0u16 { 1.0f64 } else if ha == 2u16 { -1.0f64 } else { 0.0f64 }
+        let .Some(nx) = i64_to_i32_checked(wb.map.current[0].to_i64() + f64_to_i64_sat(std.f64.round_ties_even(dir * (dx * ca - dy * sa)))) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ny) = i64_to_i32_checked(wb.map.current[1].to_i64() + f64_to_i64_sat(std.f64.round_ties_even(dir * (dx * sa + dy * ca)))) else { return .Err(GP_GENERIC_ERROR) }
+        wb.map.current = [nx, ny]
+    }
+    if !wb.has_writer { return .Ok(()) }
+    let sc0 = std.f32.to_bits(100.0f32 * wb.mm[0].to_f32() / wb.device[0].to_f32() * wb.map.viewport_size[0].to_f32() / wb.map.window_size[0].to_f32())
+    let sc1 = std.f32.to_bits(100.0f32 * wb.mm[1].to_f32() / wb.device[1].to_f32() * wb.map.viewport_size[1].to_f32() / wb.map.window_size[1].to_f32())
+    let n = m.units.len()
+    let chars = (n * 2u64 + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let tail = Vec.with_capacity<u8>(chars + widths.len() * 4u64)
+    for i in 0u64..n { vec_push_u16_le(mut tail, m.units[i]) }
+    vec_pad_zero_to(mut tail, chars)
+    for i in 0u64..widths.len() { vec_push_u32_le(mut tail, widths[i].cast_unsigned()) }
+    let f = [
+        bl.cast_unsigned(), bt.cast_unsigned(), br.cast_unsigned(), bb.cast_unsigned()
+        1u32, sc0, sc1, run_pt[0].cast_unsigned(), run_pt[1].cast_unsigned()
+        n.to_u32(), 76u32, options
+        rect[0].cast_unsigned(), rect[1].cast_unsigned(), rect[2].cast_unsigned(), rect[3].cast_unsigned()
+        76u32 + chars.to_u32()
+    ]
+    wmf_emit(mut wb, 84u32, f, tail.view_of())
+}
+
+priv fn wmf_region_parse(p: [u8], serialize: bool) -> Result<WmfRegion, u32> {
+    let .Some(w2) = sl_u16_le(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    if w2 != 6u16 { return .Err(GP_GENERIC_ERROR) }
+    let .Some(sz_u) = sl_u16_le(p, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+    let sz = sz_u.to_u64()
+    if sz != p.len() && sz != p.len() + 2u64 { return .Err(GP_GENERIC_ERROR) }
+    let .Some(count) = sl_u16_le(p, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(maximum) = sl_u16_le(p, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+    if p.len() < 22u64 { return .Err(GP_GENERIC_ERROR) }
+    let pos: u64 = 22u64
+    let bl = std.i32.MAX
+    let bt = std.i32.MAX
+    let br = std.i32.MIN
+    let bb = std.i32.MIN
+    let prev_y = std.i32.MIN
+    let data: Vec<u8> = if serialize { Vec.zeroed_u8(32u64) } else { [] }
+    let rects: u32 = 0u32
+    for _ in 0u16..count {
+        let .Some(n) = sl_u16_le(p, pos) else { return .Err(GP_GENERIC_ERROR) }
+        if (n & 1u16) != 0u16 || n > maximum { return .Err(GP_GENERIC_ERROR) }
+        let end = pos + 6u64 + 2u64 * n.to_u64()
+        let .Some(tail_n) = sl_u16_le(p, end) else { return .Err(GP_GENERIC_ERROR) }
+        if tail_n != n { return .Err(GP_GENERIC_ERROR) }
+        let top = wmf_i16(p, pos + 2u64) ?? 0i32
+        let bottom = wmf_i16(p, pos + 4u64) ?? 0i32
+        if top < prev_y || top >= bottom { return .Err(GP_GENERIC_ERROR) }
+        prev_y = bottom
+        let prev_x = std.i32.MIN
+        let sp = pos + 6u64
+        while sp < end {
+            let left = wmf_i16(p, sp) ?? 0i32
+            let right = wmf_i16(p, sp + 2u64) ?? 0i32
+            if left < prev_x || left >= right { return .Err(GP_GENERIC_ERROR) }
+            prev_x = right
+            if left < bl { bl = left }
+            if top < bt { bt = top }
+            if right > br { br = right }
+            if bottom > bb { bb = bottom }
+            if serialize {
+                vec_push_u32_le(mut data, left.cast_unsigned())
+                vec_push_u32_le(mut data, top.cast_unsigned())
+                vec_push_u32_le(mut data, right.cast_unsigned())
+                vec_push_u32_le(mut data, bottom.cast_unsigned())
+            }
+            rects += 1u32
+            sp += 4u64
+        }
+        pos = end + 2u64
+    }
+    if pos != p.len() { return .Err(GP_GENERIC_ERROR) }
+    let bnds = if rects == 0u32 { [0i32, 0i32, 0i32, 0i32] } else { [bl, bt, br, bb] }
+    if serialize {
+        vec_put_u32_le(mut data, 0u64, 32u32)
+        vec_put_u32_le(mut data, 4u64, 1u32)
+        vec_put_u32_le(mut data, 8u64, rects)
+        vec_put_u32_le(mut data, 12u64, rects * 16u32)
+        vec_put_u32_le(mut data, 16u64, bnds[0].cast_unsigned())
+        vec_put_u32_le(mut data, 20u64, bnds[1].cast_unsigned())
+        vec_put_u32_le(mut data, 24u64, bnds[2].cast_unsigned())
+        vec_put_u32_le(mut data, 28u64, bnds[3].cast_unsigned())
+    }
+    .Ok(WmfRegion { bounds: bnds, data: move data })
+}
+
+priv fn wmf_region(mut wb: WmfBounds, function: u16, p: [u8]) -> Result<(), u32> {
+    if function == 0x06FFu16 {
+        let r = match wmf_region_parse(p, wb.has_writer) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        if r.data.len() > MAX_OWNED_BYTES - wb.region_bytes { return .Err(GP_OUT_OF_MEMORY) }
+        wb.region_bytes += r.data.len()
+        let _ = match wmf_allocate_slot(mut wb, .Region(move r)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    let kind: u32 = match function {
+        0x0228u16 => 71u32
+        0x0429u16 => 72u32
+        0x012Au16 => 73u32
+        0x012Bu16 => 74u32
+        0x012Cu16 | 0x012Du16 => 75u32
+        _ => return .Err(GP_GENERIC_ERROR)
+    }
+    let idx_off: u64 = if function == 0x0228u16 { 2u64 } else if function == 0x0429u16 { 6u64 } else { 0u64 }
+    let .Some(idx_u) = sl_u16_le(p, idx_off) else { return .Err(GP_GENERIC_ERROR) }
+    let empty_b: [u8; 0] = []
+    if function == 0x012Cu16 && idx_u == 0u16 {
+        let f = [0u32, WMF_RGN_COPY]
+        return wmf_emit(mut wb, 75u32, f, empty_b)
+    }
+    let idx = idx_u.to_u64()
+    if idx >= wb.slots.len() { return .Err(GP_GENERIC_ERROR) }
+    let rb = [0i32, 0i32, 0i32, 0i32]
+    let rdata: Vec<u8> = match wb.slots[idx] {
+        .Region(rv) => {
+            rb = rv.bounds
+            rv.data.clone()
+        }
+        _ => return .Err(GP_GENERIC_ERROR)
+    }
+    let n = rdata.len().to_u32()
+    if kind == 75u32 {
+        let f = [n, WMF_RGN_COPY]
+        return wmf_emit(mut wb, 75u32, f, rdata.view_of())
+    }
+    if rb[0] < rb[2] && rb[1] < rb[3] {
+        if wmf_include(mut wb, rb[0], rb[1]) is .Err(e) { return .Err(e) }
+        if wmf_include(mut wb, rb[2] - 1i32, rb[3] - 1i32) is .Err(e) { return .Err(e) }
+    }
+    let l = rb[0].cast_unsigned()
+    let t = rb[1].cast_unsigned()
+    let rr = (rb[2] - 1i32).cast_unsigned()
+    let b = (rb[3] - 1i32).cast_unsigned()
+    if kind == 71u32 || kind == 72u32 {
+        let boff: u64 = if kind == 71u32 { 0u64 } else { 4u64 }
+        let .Some(bu) = sl_u16_le(p, boff) else { return .Err(GP_GENERIC_ERROR) }
+        let bi = bu.to_u64()
+        if bi >= wb.slots.len() { return .Err(GP_GENERIC_ERROR) }
+        if !(wb.slots[bi] is .Brush) { return .Err(GP_GENERIC_ERROR) }
+        let id = bu.to_u32() + 1u32
+        if kind == 71u32 {
+            let f = [l, t, rr, b, n, id]
+            wmf_emit(mut wb, 71u32, f, rdata.view_of())
+        } else {
+            let .Some(w) = wmf_i16(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(h) = wmf_i16(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+            let f = [l, t, rr, b, n, id, w.cast_unsigned(), h.cast_unsigned()]
+            wmf_emit(mut wb, 72u32, f, rdata.view_of())
+        }
+    } else {
+        let f = [l, t, rr, b, n]
+        wmf_emit(mut wb, kind, f, rdata.view_of())
+    }
+}
+
+priv fn wmf_pal_resize(mut pal: WmfPalette, count: u64, mut allocated: u64) -> Result<(), u32> {
+    if count == 0u64 { return .Err(GP_GENERIC_ERROR) }
+    let extra = if count > pal.charged { count - pal.charged } else { 0u64 }
+    if extra > MAX_OWNED_BYTES / 8u64 - allocated { return .Err(GP_OUT_OF_MEMORY) }
+    if count > pal.colors.len() {
+        pal.colors.reserve(count - pal.colors.len())
+        while pal.colors.len() < count { pal.colors.push([0u8, 0u8, 0u8, 0u8]) }
+    } else if count < pal.colors.len() {
+        pal.colors.truncate(count)
+    }
+    allocated += extra
+    pal.charged += extra
+    .Ok(())
+}
+
+priv fn wmf_pal_entries(data: [u8]) -> Result<(u64, u64), u32> {
+    let .Some(start_u) = sl_u16_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(count_u) = sl_u16_le(data, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    let count = count_u.to_u64()
+    if count == 0u64 || data.len() != 4u64 + count * 4u64 { return .Err(GP_GENERIC_ERROR) }
+    for i in 0u64..count {
+        if (data[4u64 + i * 4u64 + 3u64] & 0xF8u8) != 0u8 { return .Err(GP_GENERIC_ERROR) }
+    }
+    .Ok((start_u.to_u64(), count))
+}
+
+priv fn wmf_palette(mut wb: WmfBounds, function: u16, p: [u8]) -> Result<(), u32> {
+    let empty_b: [u8; 0] = []
+    if function == 0x00F7u16 {
+        let (ver, count) = match wmf_pal_entries(p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ver != 0x300u64 { return .Err(GP_GENERIC_ERROR) }
+        let pal = WmfPalette { colors: [], charged: 0u64 }
+        if wmf_pal_resize(mut pal, count, mut wb.palette_entries) is .Err(e) { return .Err(e) }
+        for i in 0u64..count {
+            let o = 4u64 + i * 4u64
+            pal.colors[i] = [p[o], p[o + 1u64], p[o + 2u64], p[o + 3u64]]
+        }
+        let id = match wmf_allocate_slot(mut wb, .Palette(move pal)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        wmf_note_palette(mut wb, p[4u64..p.len()])
+        let f = [id]
+        return wmf_emit(mut wb, 49u32, f, p)
+    }
+    if function == 0x0234u16 {
+        let idx = if p.len() == 2u64 {
+            (sl_u16_le(p, 0u64) ?? 0u16).to_u64()
+        } else if p.len() == 4u64 {
+            (sl_u16_le(p, 2u64) ?? 0u16).to_u64()
+        } else {
+            return .Err(GP_GENERIC_ERROR)
+        }
+        if idx >= wb.slots.len() || !(wb.slots[idx] is .Palette(_)) { return .Err(GP_GENERIC_ERROR) }
+        wb.map.has_palette = true
+        wb.map.palette_slot = idx
+        let f = [idx.to_u32() + 1u32]
+        return wmf_emit(mut wb, 48u32, f, empty_b)
+    }
+    if function == 0x0035u16 {
+        if !p.is_empty() { return .Err(GP_GENERIC_ERROR) }
+        let ef: [u32; 0] = []
+        return wmf_emit(mut wb, 52u32, ef, empty_b)
+    }
+    if !wb.map.has_palette { return .Err(GP_GENERIC_ERROR) }
+    let i = wb.map.palette_slot
+    if i >= wb.slots.len() { return .Err(GP_GENERIC_ERROR) }
+    let id = i.to_u32() + 1u32
+    let old = std.mem.replace(mut wb.slots[i], .Empty)
+    let pal = match move old {
+        .Palette(pv) => move pv
+        other => {
+            wb.slots[i] = move other
+            return .Err(GP_GENERIC_ERROR)
+        }
+    }
+    if function == 0x0139u16 {
+        let .Some(nu) = sl_u16_le(p, 0u64) else {
+            wb.slots[i] = .Palette(move pal)
+            return .Err(GP_GENERIC_ERROR)
+        }
+        if wmf_pal_resize(mut pal, nu.to_u64(), mut wb.palette_entries) is .Err(e) {
+            wb.slots[i] = .Palette(move pal)
+            return .Err(e)
+        }
+        wb.slots[i] = .Palette(move pal)
+        let f = [id, nu.to_u32()]
+        return wmf_emit(mut wb, 51u32, f, empty_b)
+    }
+    let (start, count) = match wmf_pal_entries(p) {
+        .Ok(v) => v
+        .Err(e) => {
+            wb.slots[i] = .Palette(move pal)
+            return .Err(e)
+        }
+    }
+    if start > pal.colors.len() || count > pal.colors.len() - start {
+        wb.slots[i] = .Palette(move pal)
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let animate = function == 0x0436u16
+    let cursor: u64 = 0u64
+    let spans: Vec<(u64, u64)> = []
+    while cursor < count {
+        if animate && (pal.colors[start + cursor][3] & 1u8) == 0u8 {
+            cursor += 1u64
+            continue
+        }
+        let first = cursor
+        while cursor < count && (!animate || (pal.colors[start + cursor][3] & 1u8) != 0u8) {
+            let o = 4u64 + cursor * 4u64
+            pal.colors[start + cursor] = [p[o], p[o + 1u64], p[o + 2u64], p[o + 3u64]]
+            cursor += 1u64
+        }
+        spans.push((first, cursor - first))
+    }
+    wb.slots[i] = .Palette(move pal)
+    for si in 0u64..spans.len() {
+        let (first, slen) = spans[si]
+        let f = [id, (start + first).to_u32(), slen.to_u32()]
+        if wmf_emit(mut wb, 50u32, f, p[4u64 + 4u64 * first..4u64 + 4u64 * (first + slen)]) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn wmf_object(mut wb: WmfBounds, function: u16, p: [u8]) -> Result<(), u32> needs { GdiplusCHost } {
+    let empty_b: [u8; 0] = []
+    if function == 0x02FAu16 {
+        let .Some(style) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(wx) = wmf_i16(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(wy) = wmf_i16(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(col) = sl_u32_le(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let id = match wmf_allocate_slot(mut wb, .Pen) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let f = [id, style.to_u32(), wx.cast_unsigned(), wy.cast_unsigned(), col]
+        return wmf_emit(mut wb, 38u32, f, empty_b)
+    }
+    if function == 0x02FBu16 {
+        let font = match wmf_font_record(p) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        let ext = Vec.zeroed_u8(320u64)
+        for i in 0u64..92u64 { ext[i] = font[i] }
+        for i in 308u64..318u64 { ext[i] = 1u8 }
+        let id = match wmf_allocate_slot(mut wb, .Font(move font)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let f = [id]
+        return wmf_emit(mut wb, 82u32, f, ext.view_of())
+    }
+    if function == 0x02FCu16 {
+        let .Some(style) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(col) = sl_u32_le(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(hatch) = sl_u16_le(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let id = match wmf_allocate_slot(mut wb, .Brush) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let f = [id, style.to_u32(), col, hatch.to_u32()]
+        return wmf_emit(mut wb, 39u32, f, empty_b)
+    }
+    let .Some(iu) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let i = iu.to_u64()
+    if i >= wb.slots.len() || wb.slots[i] is .Empty { return .Err(GP_GENERIC_ERROR) }
+    if function == 0x01F0u16 {
+        let removed = std.mem.replace(mut wb.slots[i], .Empty)
+        let is_rgn = false
+        match move removed {
+            .Region(r) => {
+                wb.region_bytes -= r.data.len()
+                is_rgn = true
+            }
+            .Palette(pal) => {
+                wb.palette_entries -= pal.charged
+                for si in 0u64..wb.saved.len() {
+                    if wb.saved[si].has_palette && wb.saved[si].palette_slot == i {
+                        wb.saved[si].has_palette = false
+                    }
+                }
+                if wb.map.has_palette && wb.map.palette_slot == i { wb.map.has_palette = false }
+            }
+            _ => {}
+        }
+        heap_push_min(mut wb.free_heap, i)
+        if is_rgn { return .Ok(()) }
+        let f = [iu.to_u32() + 1u32]
+        return wmf_emit(mut wb, 40u32, f, empty_b)
+    }
+    match wb.slots[i] {
+        .Font(fv) => { wb.map.font = .Some(fv.clone()) }
+        .Palette(_) => return .Err(GP_GENERIC_ERROR)
+        .Region(_) => return wmf_region(mut wb, function, p)
+        .Brush | .Pen => {}
+        .Empty => return .Err(GP_GENERIC_ERROR)
+    }
+    let f = [iu.to_u32() + 1u32]
+    wmf_emit(mut wb, 37u32, f, empty_b)
+}
+
+priv fn wmf_comment_slice(p: [u8]) -> Result<u64, u32> {
+    let .Some(esc) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(nu) = sl_u16_le(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    let n = nu.to_u64()
+    if p.len() != 4u64 + ((n + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64) { return .Err(GP_GENERIC_ERROR) }
+    if esc != 15u16 { return .Err(GP_NOT_IMPLEMENTED) }
+    if n >= 4u64 && slice_eq_ascii(p, 4u64, "EMF+") { return .Err(GP_NOT_IMPLEMENTED) }
+    .Ok(n)
+}
+
+priv fn wmf_record(mut wb: WmfBounds, function: u16, p: [u8]) -> Result<(), u32> needs { GdiplusCHost } {
+    let empty_b: [u8; 0] = []
+    let empty_f: [u32; 0] = []
+    if function == 0x001Eu16 {
+        if wb.saved.len() >= 1024u64 { return .Err(GP_OUT_OF_MEMORY) }
+        wb.saved.push(wmf_map_clone(wb.map))
+        return wmf_emit(mut wb, 33u32, empty_f, empty_b)
+    }
+    if function == 0x0127u16 {
+        let depth = wb.saved.len().to_i32()
+        let .Some(level) = wmf_i16(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let rel = if level > 0i32 { level - depth - 1i32 } else { level }
+        if rel >= 0i32 || rel < -depth { return .Err(GP_GENERIC_ERROR) }
+        let keep = (depth + rel + 1i32).cast_unsigned().to_u64()
+        wb.saved.truncate(keep)
+        let .Ok(popped) = try wb.saved.pop() else { return .Err(GP_GENERIC_ERROR) }
+        wb.map = move popped
+        let f = [rel.cast_unsigned()]
+        return wmf_emit(mut wb, 34u32, f, empty_b)
+    }
+    if function == 0x0231u16 {
+        let .Some(mf) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        wb.map.mapper_flags = mf
+        let f = [mf]
+        return wmf_emit(mut wb, 16u32, f, empty_b)
+    }
+    if function == 0x0149u16 {
+        let .Some(ld) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let layout = (ld & 0xFFFFu32).to_u16()
+        if (layout & 0xFFF6u16) != 0u16 { return .Err(GP_NOT_IMPLEMENTED) }
+        if (layout & 1u16) != 0u16 { wb.map.mode = 8u16 }
+        wb.map.layout = layout
+        let f = [layout.to_u32()]
+        return wmf_emit(mut wb, 115u32, f, empty_b)
+    }
+    if function == 0x0201u16 || function == 0x0209u16 {
+        let .Some(col) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let bg = function == 0x0201u16
+        wb.map.mono_colors[if bg { 1u64 } else { 0u64 }] = col
+        let f = [col]
+        return wmf_emit(mut wb, if bg { 25u32 } else { 24u32 }, f, empty_b)
+    }
+    if function == 0x0102u16 || function == 0x0103u16 || function == 0x0104u16
+        || function == 0x0106u16 || function == 0x0107u16 || function == 0x012Eu16
+    {
+        let .Some(val) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let kind: u32 = if function == 0x0102u16 && (val == 1u16 || val == 2u16) {
+            18u32
+        } else if function == 0x0103u16 {
+            if wmf_set_mode(mut wb, val) is .Err(e) { return .Err(e) }
+            17u32
+        } else if function == 0x0104u16 && val >= 1u16 && val <= 16u16 {
+            20u32
+        } else if function == 0x0106u16 && (val == 1u16 || val == 2u16) {
+            19u32
+        } else if function == 0x0107u16 && val >= 1u16 && val <= 4u16 {
+            21u32
+        } else if function == 0x012Eu16 {
+            wb.map.align = val
+            22u32
+        } else {
+            return .Err(GP_GENERIC_ERROR)
+        }
+        let f = [val.to_u32()]
+        return wmf_emit(mut wb, kind, f, empty_b)
+    }
+    if function == 0x020Bu16 || function == 0x020Du16 || function == 0x020Fu16 || function == 0x0211u16 {
+        let .Some(orig) = wmf_pt(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let is_win = function == 0x020Bu16 || function == 0x020Fu16
+        let is_off = function == 0x020Fu16 || function == 0x0211u16
+        let cur = if is_win { wb.map.window } else { wb.map.viewport }
+        if is_off {
+            let .Some(ox) = i64_to_i32_checked(cur[0].to_i64() + orig[0].to_i64()) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(oy) = i64_to_i32_checked(cur[1].to_i64() + orig[1].to_i64()) else { return .Err(GP_GENERIC_ERROR) }
+            orig = [ox, oy]
+        }
+        if is_win { wb.map.window = orig } else { wb.map.viewport = orig }
+        let f = [orig[0].cast_unsigned(), orig[1].cast_unsigned()]
+        return wmf_emit(mut wb, if is_win { 10u32 } else { 12u32 }, f, empty_b)
+    }
+    if function == 0x020Cu16 || function == 0x020Eu16 {
+        let .Some(ext) = wmf_pt(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let is_win = function == 0x020Cu16
+        if wb.map.mode >= 7u16 {
+            if ext[0] == 0i32 || ext[1] == 0i32 { return .Err(GP_GENERIC_ERROR) }
+            if is_win { wb.map.window_size = ext } else { wb.map.viewport_size = ext }
+            if wmf_fix_isotropic(mut wb) is .Err(e) { return .Err(e) }
+        }
+        let f = [ext[0].cast_unsigned(), ext[1].cast_unsigned()]
+        return wmf_emit(mut wb, if is_win { 9u32 } else { 11u32 }, f, empty_b)
+    }
+    if function == 0x0410u16 || function == 0x0412u16 {
+        let .Some(f0) = wmf_i16(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(f1) = wmf_i16(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(f2) = wmf_i16(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(f3) = wmf_i16(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let is_win = function == 0x0410u16
+        if wb.map.mode >= 7u16 {
+            if f0 == 0i32 || f1 == 0i32 || f2 == 0i32 || f3 == 0i32 { return .Err(GP_GENERIC_ERROR) }
+            let cur = if is_win { wb.map.window_size } else { wb.map.viewport_size }
+            let .Some(sx) = i64_to_i32_checked((cur[0].to_i64() * f0.to_i64()) / f1.to_i64()) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(sy) = i64_to_i32_checked((cur[1].to_i64() * f2.to_i64()) / f3.to_i64()) else { return .Err(GP_GENERIC_ERROR) }
+            let nxt = [if sx == 0i32 { 1i32 } else { sx }, if sy == 0i32 { 1i32 } else { sy }]
+            if is_win { wb.map.window_size = nxt } else { wb.map.viewport_size = nxt }
+            if wmf_fix_isotropic(mut wb) is .Err(e) { return .Err(e) }
+        }
+        let f = [f0.cast_unsigned(), f1.cast_unsigned(), f2.cast_unsigned(), f3.cast_unsigned()]
+        return wmf_emit(mut wb, if is_win { 32u32 } else { 31u32 }, f, empty_b)
+    }
+    if function == 0x0213u16 || function == 0x0214u16 {
+        let .Some(nxt) = wmf_pt(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let is_line = function == 0x0213u16
+        if is_line {
+            if wmf_include(mut wb, wb.map.current[0], wb.map.current[1]) is .Err(e) { return .Err(e) }
+            if wmf_include(mut wb, nxt[0], nxt[1]) is .Err(e) { return .Err(e) }
+        }
+        wb.map.current = nxt
+        let f = [nxt[0].cast_unsigned(), nxt[1].cast_unsigned()]
+        return wmf_emit(mut wb, if is_line { 54u32 } else { 27u32 }, f, empty_b)
+    }
+    if function == 0x0220u16 {
+        let .Some(pt) = wmf_pt(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let f = [pt[0].cast_unsigned(), pt[1].cast_unsigned()]
+        return wmf_emit(mut wb, 26u32, f, empty_b)
+    }
+    if function == 0x0415u16 || function == 0x0416u16 {
+        let .Some(f0) = wmf_i16(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(f1) = wmf_i16(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(f2) = wmf_i16(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(f3) = wmf_i16(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let f = [f0.cast_unsigned(), f1.cast_unsigned(), f2.cast_unsigned(), f3.cast_unsigned()]
+        return wmf_emit(mut wb, if function == 0x0415u16 { 29u32 } else { 30u32 }, f, empty_b)
+    }
+    if function == 0x0419u16 || function == 0x0548u16 {
+        let off: u64 = if function == 0x0548u16 { 2u64 } else { 0u64 }
+        let mode: u16 = if function == 0x0548u16 {
+            let .Some(m) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+            m
+        } else {
+            0u16
+        }
+        if mode > 1u16 { return .Err(GP_GENERIC_ERROR) }
+        let .Some(col) = sl_u32_le(p, off) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(pt) = wmf_pt(p, off + 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let f = [pt[0].cast_unsigned(), pt[1].cast_unsigned(), col, mode.to_u32()]
+        return wmf_emit(mut wb, 53u32, f, empty_b)
+    }
+    if function == 0x041Fu16 {
+        let .Some(col) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(pos) = wmf_pt(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        if wmf_include(mut wb, pos[0], pos[1]) is .Err(e) { return .Err(e) }
+        let f = [pos[0].cast_unsigned(), pos[1].cast_unsigned(), col]
+        return wmf_emit(mut wb, 15u32, f, empty_b)
+    }
+    if function == 0x0418u16 || function == 0x041Bu16 || function == 0x061Cu16
+        || function == 0x0817u16 || function == 0x081Au16 || function == 0x0830u16
+    {
+        let skip: u64 = if function == 0x061Cu16 { 4u64 } else if function == 0x0817u16 || function == 0x081Au16 || function == 0x0830u16 { 8u64 } else { 0u64 }
+        let .Some(p0) = wmf_pt(p, skip) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(p1) = wmf_pt(p, skip + 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        if p0[0] == p1[0] || p0[1] == p1[1] { return .Ok(()) }
+        let rl = i32_min(p0[0], p1[0])
+        let rt = i32_min(p0[1], p1[1])
+        let rr = i32_max(p0[0], p1[0]) - 1i32
+        let rb = i32_max(p0[1], p1[1]) - 1i32
+        let lu = rl.cast_unsigned()
+        let tu = rt.cast_unsigned()
+        let ru = rr.cast_unsigned()
+        let bu = rb.cast_unsigned()
+        if skip == 8u64 {
+            let kind: u32 = if function == 0x0817u16 { 45u32 } else if function == 0x0830u16 { 46u32 } else { 47u32 }
+            let .Some(end_pt) = wmf_pt(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+            let .Some(st_pt) = wmf_pt(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+            if wmf_arc_bounds(mut wb, rl, rt, rr, rb, st_pt, end_pt, kind == 47u32) is .Err(e) { return .Err(e) }
+            let f = [lu, tu, ru, bu, st_pt[0].cast_unsigned(), st_pt[1].cast_unsigned(), end_pt[0].cast_unsigned(), end_pt[1].cast_unsigned()]
+            return wmf_emit(mut wb, kind, f, empty_b)
+        }
+        if wmf_include(mut wb, rl, rt) is .Err(e) { return .Err(e) }
+        if wmf_include(mut wb, rr, rb) is .Err(e) { return .Err(e) }
+        if skip == 4u64 {
+            let .Some(wh) = wmf_pt(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+            let f = [lu, tu, ru, bu, wh[0].cast_unsigned(), wh[1].cast_unsigned()]
+            return wmf_emit(mut wb, 44u32, f, empty_b)
+        }
+        let f = [lu, tu, ru, bu]
+        return wmf_emit(mut wb, if function == 0x0418u16 { 42u32 } else { 43u32 }, f, empty_b)
+    }
+    if function == 0x06FFu16 || function == 0x0228u16 || function == 0x0429u16
+        || function == 0x012Au16 || function == 0x012Bu16 || function == 0x012Cu16
+    {
+        return wmf_region(mut wb, function, p)
+    }
+    if function == 0x00F7u16 || function == 0x0234u16 || function == 0x0035u16
+        || function == 0x0436u16 || function == 0x0037u16 || function == 0x0139u16
+    {
+        return wmf_palette(mut wb, function, p)
+    }
+    if function == 0x0142u16 { return wmf_pattern_brush(mut wb, p) }
+    if function == 0x01F9u16 { return wmf_ddb_pattern(mut wb, p) }
+    if function == 0x061Du16 || function == 0x0922u16 || function == 0x0940u16
+        || function == 0x0B23u16 || function == 0x0B41u16 || function == 0x0D33u16 || function == 0x0F43u16
+    {
+        return wmf_blit(mut wb, function, p)
+    }
+    if function == 0x0324u16 || function == 0x0325u16 || function == 0x0538u16 {
+        return wmf_polygon(mut wb, function, p)
+    }
+    if function == 0x02FAu16 || function == 0x02FBu16 || function == 0x02FCu16
+        || function == 0x012Du16 || function == 0x01F0u16
+    {
+        return wmf_object(mut wb, function, p)
+    }
+    if function == 0x0108u16 {
+        let .Some(ex) = wmf_i16(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        wb.map.extra = ex
+        return .Ok(())
+    }
+    if function == 0x020Au16 {
+        let .Some(br) = wmf_i16(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ex) = wmf_i16(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        wb.map.justify = [ex, br]
+        return .Ok(())
+    }
+    if function == 0x0521u16 || function == 0x0A32u16 {
+        return wmf_text(mut wb, function, p)
+    }
+    if function == 0x0626u16 {
+        let n = match wmf_comment_slice(p) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let f = [n.to_u32()]
+        return wmf_emit(mut wb, EMR_GDICOMMENT, f, p[4u64..4u64 + n])
+    }
+    if function == 0x0105u16 {
+        let .Some(m) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        if m != 1u16 && m != 2u16 { return .Err(GP_GENERIC_ERROR) }
+        wb.map.rel_abs = m
+        return .Ok(())
+    }
+    .Err(GP_NOT_IMPLEMENTED)
+}
+
+priv fn wmf_device_frame(wb: WmfBounds) -> Result<[i32; 4], u32> {
+    if wb.device[0] <= 0i32 || wb.device[1] <= 0i32 || wb.mm[0] <= 0i32 || wb.mm[1] <= 0i32 {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let src = if wb.has_bounds { wb.bounds } else { [0i32, 0i32, -1i32, -1i32] }
+    let frame = [0i32, 0i32, 0i32, 0i32]
+    for i in 0u64..4u64 {
+        let ax = i % 2u64
+        let v = src[i].to_i64()
+        let mul = 100i64 * wb.mm[ax].to_i64()
+        let coord = (v * mul) / wb.device[ax].to_i64()
+        let .Some(c32) = i64_to_i32_checked(coord) else { return .Err(GP_GENERIC_ERROR) }
+        frame[i] = c32
+    }
+    .Ok(frame)
+}
+
+priv fn wmf_scan_header(data: [u8]) -> Result<(u16, u64, u32), u32> {
+    let .Some(mt) = sl_u16_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(hs) = sl_u16_le(data, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    if (mt != 1u16 && mt != 2u16) || hs != 9u16 { return .Err(GP_GENERIC_ERROR) }
+    let .Some(ver) = sl_u16_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(words_u) = sl_u32_le(data, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(bytes) = checked_mul64(words_u.to_u64(), 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(max_w) = sl_u32_le(data, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+    if bytes < 18u64 || bytes > data.len() { return .Err(GP_GENERIC_ERROR) }
+    .Ok((ver, bytes, max_w))
+}
+
+pub fn validated_wmf_len(data: [u8]) -> Option<u64> {
+    let (_, bytes, max_w) = (wmf_scan_header(data)).ok()?
+    let pos: u64 = 18u64
+    while pos < bytes {
+        let words = sl_u32_le(data, pos)?
+        let func = sl_u16_le(data, pos + 4u64)?
+        if words < 3u32 || (max_w != 0u32 && words > max_w) { return .None }
+        let len = checked_mul64(words.to_u64(), 2u64)?
+        if pos + len > bytes { return .None }
+        pos += len
+        if func == 0u16 {
+            if pos != bytes || words != 3u32 { return .None }
+            return .Some(bytes)
+        }
+    }
+    .None
+}
+
+priv fn wmf_replay_into(data: [u8], mut wb: WmfBounds) -> Result<(u16, u64), u32> needs { GdiplusCHost } {
+    let (ver, bytes, max_w) = match wmf_scan_header(data) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pos: u64 = 18u64
+    while pos < bytes {
+        let .Some(words) = sl_u32_le(data, pos) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(func) = sl_u16_le(data, pos + 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        if words < 3u32 || (max_w != 0u32 && words > max_w) { return .Err(GP_GENERIC_ERROR) }
+        let .Some(len) = checked_mul64(words.to_u64(), 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        if pos + len > bytes { return .Err(GP_GENERIC_ERROR) }
+        let p_start = pos + 6u64
+        let p_end = pos + len
+        pos = p_end
+        if func == 0u16 {
+            if pos != bytes || words != 3u32 { return .Err(GP_GENERIC_ERROR) }
+            return .Ok((ver, bytes))
+        }
+        if wmf_record(mut wb, func, data[p_start..p_end]) is .Err(e) { return .Err(e) }
+    }
+    .Err(GP_GENERIC_ERROR)
+}
+
+priv struct EmbeddedEmf {
+    data: Vec<u8>
+    header: MetafileHeader
+    bounds: GpRectF
+}
+
+priv fn wmf_embedded(input: [u8]) -> Result<Option<EmbeddedEmf>, u32> {
+    if input.len() < 32u64 { return .Ok(.None) }
+    if input[22] != 0x26u8 || input[23] != 0x06u8 || input[24] != 15u8 || input[25] != 0u8
+        || !slice_eq_ascii(input, 28u64, "WMFC")
+    {
+        return .Ok(.None)
+    }
+    let .Some(len) = validated_wmf_len(input) else { return .Err(GP_GENERIC_ERROR) }
+    let file = input[0u64..len]
+    let ck: u16 = 0u16
+    let wi: u64 = 0u64
+    while wi + 2u64 <= len {
+        let w = sl_u16_le(file, wi) ?? 0u16
+        ck = wrap_add_u16(ck, w)
+        wi += 2u64
+    }
+    if ck != 0u16 { return .Ok(.None) }
+    let .Some(chunks) = sl_u32_le(file, 46u64) else { return .Ok(.None) }
+    let .Some(total_u) = sl_u32_le(file, 58u64) else { return .Ok(.None) }
+    let total = total_u.to_u64()
+    if total < 108u64 || total > len || total > MAX_OWNED_BYTES || chunks == 0u32 || chunks.to_u64() > len / 44u64 {
+        return .Ok(.None)
+    }
+    let data = Vec.with_capacity<u8>(total)
+    let left = chunks
+    let pos: u64 = 18u64
+    while left > 0u32 {
+        let .Some(words) = sl_u32_le(file, pos) else { return .Ok(.None) }
+        let .Some(func) = sl_u16_le(file, pos + 4u64) else { return .Ok(.None) }
+        let rlen = words.to_u64() * 2u64
+        if func != 0x0626u16 { return .Ok(.None) }
+        let p = file[pos + 6u64..pos + rlen]
+        pos += rlen
+        let .Ok(cn) = wmf_comment_slice(p) else { return .Ok(.None) }
+        if cn < 34u64 { return .Ok(.None) }
+        let c = p[4u64..4u64 + cn]
+        if !slice_eq_ascii(c, 0u64, "WMFC")
+            || (sl_u32_le(c, 4u64) ?? 0u32) != 1u32
+            || (sl_u32_le(c, 8u64) ?? 0u32) != 0x10000u32
+            || (sl_u32_le(c, 14u64) ?? 1u32) != 0u32
+            || (sl_u32_le(c, 18u64) ?? 0u32) != chunks
+            || (sl_u32_le(c, 30u64) ?? 0u32) != total_u
+        {
+            return .Ok(.None)
+        }
+        let sz = (sl_u32_le(c, 22u64) ?? 0u32).to_u64()
+        let rem = (sl_u32_le(c, 26u64) ?? 0u32).to_u64()
+        if sz == 0u64 || sz != cn - 34u64 || sz > total - data.len() || rem != total - data.len() - sz {
+            return .Ok(.None)
+        }
+        vec_push_slice(mut data, c[34u64..cn])
+        left -= 1u32
+    }
+    if data.len() != total || (sl_u32_le(data.view_of(), 48u64) ?? 0u32) != total_u {
+        return .Ok(.None)
+    }
+    match emf_parse(data.view_of()) {
+        .Ok((header, bounds)) => .Ok(.Some(EmbeddedEmf { data: move data, header: move header, bounds }))
+        .Err(_) => .Ok(.None)
+    }
+}
+
+priv fn wmf_display_bounds() -> WmfBounds needs { GdiplusCHost } {
+    wmf_bounds_new(
+        [GdiplusCHost.gdi_get_device_caps(0u64, 8i32), GdiplusCHost.gdi_get_device_caps(0u64, 10i32)],
+        [GdiplusCHost.gdi_get_device_caps(0u64, 4i32), GdiplusCHost.gdi_get_device_caps(0u64, 6i32)],
+    )
+}
+
+priv fn wmf_parts(data: [u8], file22: [u8], is_raw: bool) -> Result<DecodedMetafile, u32> needs { GdiplusCHost } {
+    let nested = match wmf_embedded(data) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let has_nested = nested.is_some()
+    let wb = if is_raw { wmf_display_bounds() } else { wmf_bounds_new([0i32, 0i32], [0i32, 0i32]) }
+    if is_raw {
+        let .Some(mo) = sl_u16_le(data, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+        wb.max_objects = mo.to_u64()
+    }
+    let version: u16 = 0u16
+    let bytes: u64 = 0u64
+    if has_nested {
+        version = sl_u16_le(data, 4u64) ?? 0u16
+        bytes = (sl_u32_le(data, 6u64) ?? 0u32).to_u64() * 2u64
+    } else if is_raw {
+        let (v, b) = match wmf_replay_into(data, mut wb) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        version = v
+        bytes = b
+    } else {
+        let .Some(b) = validated_wmf_len(data) else { return .Err(GP_GENERIC_ERROR) }
+        version = sl_u16_le(data, 4u64) ?? 0u16
+        bytes = b
+    }
+    let kind: u32 = if is_raw { 1u32 } else { 2u32 }
+    let dpi_x: f32 = 0.0f32
+    let dpi_y: f32 = 0.0f32
+    let bounds = GpRect.default()
+    let img_bounds = GpRectF.default()
+    let flags: u32 = 0u32
+    let plus_size: i32 = 0i32
+    let logical_x: i32 = 0i32
+    let logical_y: i32 = 0i32
+    if is_raw {
+        match nested {
+            .Some(src) => {
+                dpi_x = std.f32.from_bits(src.header.dpi_x_bits)
+                dpi_y = std.f32.from_bits(src.header.dpi_y_bits)
+                bounds = src.header.bounds
+                img_bounds = src.bounds
+                flags = src.header.flags
+                plus_size = src.header.plus_size
+                logical_x = src.header.logical_x
+                logical_y = src.header.logical_y
+            }
+            .None => {
+                let dx = match mf_device_dpi(wb.device[0], wb.mm[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let dy = match mf_device_dpi(wb.device[1], wb.mm[1]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let fr = match wmf_device_frame(wb) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let (b, ib) = match mf_pixel_bounds(fr[0].to_i64(), fr[1].to_i64(), fr[2].to_i64(), fr[3].to_i64(), dx, dy) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                dpi_x = dx
+                dpi_y = dy
+                bounds = b
+                img_bounds = ib
+            }
+        }
+    } else {
+        let .Some(inch_u) = sl_u16_le(file22, 14u64) else { return .Err(GP_GENERIC_ERROR) }
+        let inch = u16_sext_i32(inch_u)
+        if inch <= 0i32 { return .Err(GP_GENERIC_ERROR) }
+        let .Some(x) = wmf_i16(file22, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(y) = wmf_i16(file22, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(rx) = wmf_i16(file22, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(by) = wmf_i16(file22, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+        let w = rx - x
+        let h = by - y
+        let inf = inch.to_f32()
+        dpi_x = inf
+        dpi_y = inf
+        bounds = GpRect { x, y, width: w, height: h }
+        img_bounds = GpRectF { x: x.to_f32() / inf, y: y.to_f32() / inf, width: w.to_f32(), height: h.to_f32() }
+        if nested is .Some(src) {
+            flags = src.header.flags
+            plus_size = src.header.plus_size
+            logical_x = src.header.logical_x
+            logical_y = src.header.logical_y
+        }
+    }
+    let raw = Vec.zeroed_u8(88u64)
+    for i in 0u64..18u64 { raw[i] = data[i] }
+    let emb: Option<Vec<u8>> = match move nested {
+        .Some(src) => .Some(move src.data)
+        .None => .None
+    }
+    .Ok(DecodedMetafile {
+        header: MetafileHeader {
+            kind, size: bytes.to_u32(), version: version.to_u32(), flags
+            dpi_x_bits: std.f32.to_bits(dpi_x), dpi_y_bits: std.f32.to_bits(dpi_y)
+            bounds, raw: move raw, plus_size, logical_x, logical_y
+        }
+        bounds: img_bounds
+        embedded: move emb
+    })
+}
+
+pub fn wmf_raw(data: [u8]) -> Result<DecodedMetafile, u32> needs { GdiplusCHost } {
+    let empty: [u8; 0] = []
+    wmf_parts(data, empty, true)
+}
+
+pub fn wmf_placeable(data: [u8], file22: [u8]) -> Result<DecodedMetafile, u32> needs { GdiplusCHost } {
+    wmf_parts(data, file22, false)
+}
+
+priv fn wmf_convert_with_device(
+    data: [u8],
+    device: [i32; 2],
+    mm: [i32; 2],
+    mode: u16,
+    frame_opt: Option<[i32; 4]>,
+) -> Result<Vec<u8>, u32> needs { GdiplusCHost } {
+    let wb = wmf_bounds_new(device, mm)
+    wb.has_writer = true
+    wb.out_buf = Vec.zeroed_u8(108u64)
+    wb.out_count = 1u32
+    wb.out_palette = [0u32, 16u32]
+    let .Some(mo) = sl_u16_le(data, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+    wb.max_objects = mo.to_u64()
+    let len = data.len().to_u32()
+    if mode != 1u16 {
+        let f = [len + 24u32, 0x4349_4447u32, 0x8000_0001u32, 0x300u32, 0u32, 0u32, len]
+        if wmf_emit(mut wb, EMR_GDICOMMENT, f, data) is .Err(e) { return .Err(e) }
+    }
+    if wmf_set_mode(mut wb, mode) is .Err(e) { return .Err(e) }
+    let size = [wb.device[0].cast_unsigned(), wb.device[1].cast_unsigned()]
+    if frame_opt is .Some(rect) {
+        for i in 0u64..2u64 {
+            let denom = wb.mm[i].to_i64() * 100i64
+            let n = (rect[2u64 + i].to_i64() * wb.device[i].to_i64() + denom / 2i64) / denom
+            let .Some(ext) = i64_to_i32_checked(if n < 1i64 { 1i64 } else { n }) else { return .Err(GP_GENERIC_ERROR) }
+            size[i] = ext.cast_unsigned()
+            wb.map.window_size[i] = ext
+            wb.map.viewport_size[i] = ext
+        }
+        if wmf_fix_isotropic(mut wb) is .Err(e) { return .Err(e) }
+    }
+    let empty_b: [u8; 0] = []
+    let fm = [mode.to_u32()]
+    if wmf_emit(mut wb, 17u32, fm, empty_b) is .Err(e) { return .Err(e) }
+    if wmf_emit(mut wb, 11u32, size, empty_b) is .Err(e) { return .Err(e) }
+    if wmf_emit(mut wb, 9u32, size, empty_b) is .Err(e) { return .Err(e) }
+    if wmf_replay_into(data, mut wb) is .Err(e) { return .Err(e) }
+    let pal_fields = std.mem.take(mut wb.out_palette)
+    let pal_count = (pal_fields.len() - 2u64).to_u32()
+    pal_fields[0] = pal_count
+    pal_fields.push(20u32 + 4u32 * pal_count)
+    if wmf_emit(mut wb, EMR_EOF, pal_fields.view_of(), empty_b) is .Err(e) { return .Err(e) }
+    let bytes = wb.out_buf.len().to_u32()
+    vec_put_u32_le(mut wb.out_buf, 0u64, EMR_HEADER)
+    vec_put_u32_le(mut wb.out_buf, 4u64, 108u32)
+    vec_put_u32_le(mut wb.out_buf, 40u64, 0x464D_4520u32)
+    vec_put_u32_le(mut wb.out_buf, 44u64, 0x10000u32)
+    vec_put_u32_le(mut wb.out_buf, 48u64, bytes)
+    vec_put_u32_le(mut wb.out_buf, 52u64, wb.out_count)
+    vec_put_u32_le(mut wb.out_buf, 56u64, wb.slots.len().to_u32() + 1u32)
+    vec_put_u32_le(mut wb.out_buf, 68u64, pal_count)
+    let bnds = if wb.has_bounds { wb.bounds } else { [0i32, 0i32, -1i32, -1i32] }
+    for i in 0u64..4u64 { vec_put_u32_le(mut wb.out_buf, 8u64 + 4u64 * i, bnds[i].cast_unsigned()) }
+    let fr = match frame_opt {
+        .Some(v) => v
+        .None => match wmf_device_frame(wb) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    for i in 0u64..4u64 { vec_put_u32_le(mut wb.out_buf, 24u64 + 4u64 * i, fr[i].cast_unsigned()) }
+    for i in 0u64..2u64 {
+        vec_put_u32_le(mut wb.out_buf, 72u64 + 4u64 * i, wb.device[i].cast_unsigned())
+        vec_put_u32_le(mut wb.out_buf, 80u64 + 4u64 * i, wb.mm[i].cast_unsigned())
+        let .Some(um) = i64_to_i32_checked(wb.mm[i].to_i64() * 1000i64) else { return .Err(GP_GENERIC_ERROR) }
+        vec_put_u32_le(mut wb.out_buf, 100u64 + 4u64 * i, um.cast_unsigned())
+    }
+    .Ok(move wb.out_buf)
+}
+
+pub fn wmf_convert(data: [u8]) -> Result<Vec<u8>, u32> needs { GdiplusCHost } {
+    wmf_convert_with_device(
+        data,
+        [GdiplusCHost.gdi_get_device_caps(0u64, 8i32), GdiplusCHost.gdi_get_device_caps(0u64, 10i32)],
+        [GdiplusCHost.gdi_get_device_caps(0u64, 4i32), GdiplusCHost.gdi_get_device_caps(0u64, 6i32)],
+        8u16,
+        .None,
+    )
+}
+
+/// Convert classic WMF bytes to EMF (for `gdi32!SetWinMetaFileBits`).
+/// Restores a checksummed `WMFC` sequence verbatim when present.
+pub fn win_metafile_to_emf(
+    data: [u8],
+    device: [i32; 2],
+    mm: [i32; 2],
+    picture: [i32; 3],
+) -> Result<Vec<u8>, u32> needs { GdiplusCHost } {
+    match wmf_embedded(data) {
+        .Ok(.Some(emb)) => return .Ok(move emb.data)
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    let mode = picture[0]
+    let px = picture[1]
+    let py = picture[2]
+    if mode < 1i32 || mode > 8i32 || device[0] <= 0i32 || device[1] <= 0i32 || mm[0] <= 0i32 || mm[1] <= 0i32 {
+        return .Err(GP_INVALID_PARAMETER)
+    }
+    let frame_opt: Option<[i32; 4]> = if mode >= 7i32 && px > 0i32 && py > 0i32 {
+        .Some([0i32, 0i32, px, py])
+    } else {
+        .None
+    }
+    wmf_convert_with_device(data, device, mm, mode.cast_unsigned().to_u16(), frame_opt)
+}

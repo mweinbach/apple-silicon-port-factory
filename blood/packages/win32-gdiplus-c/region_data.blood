@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ region expression trees and binary `RgnData` serialization (`0xdbc01002`).
+// Ported from `crates/win32-rt/src/misc/gdiplus/region/data.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/gdiplus/region.c` and
+// `dlls/gdiplus/graphicspath.c`.
+// Copyright (C) 2008 Google (Lei Zhang), 2013 Dmitry Timoshkov,
+// 2007 Google (Evan Stade) and the Wine authors.
+namespace win32_gdiplus_c
+
+priv const RGN_MAGIC: u32 = 0xDBC0_1002u32
+priv const RGN_MAGIC_MASK: u32 = 0xFFFF_F000u32
+priv const RGN_MAGIC_BASE: u32 = 0xDBC0_1000u32
+priv const RGN_KIND_RECT: u32 = 0x1000_0000u32
+priv const RGN_KIND_PATH: u32 = 0x1000_0001u32
+priv const RGN_KIND_EMPTY: u32 = 0x1000_0002u32
+priv const RGN_KIND_INFINITE: u32 = 0x1000_0003u32
+priv const RGN_INT_PATH: u32 = 0x4000u32
+
+/// Flat non-recursive prefix expression item (avoids recursive evaluation/drop
+/// on deeply nested guest-supplied streams).
+pub enum RegionItem {
+    Op(u32)
+    LeafInfinite
+    LeafRect(GpRectF)
+    LeafPath(PathData)
+    LeafScans(RegionData)
+}
+
+pub fn RegionItem.clone_data(it: RegionItem) -> RegionItem {
+    match it {
+        .Op(m) => .Op(m)
+        .LeafInfinite => .LeafInfinite
+        .LeafRect(r) => .LeafRect(r)
+        .LeafPath(p) => .LeafPath(PathData.clone_data(p))
+        .LeafScans(s) => .LeafScans(RegionData { rects: s.rects.clone(), extents: s.extents })
+    }
+}
+
+pub struct RegionExpr {
+    pub prefix: Vec<RegionItem>
+    pub raster: RegionData
+    pub points: u64
+}
+
+pub fn RegionExpr.clone_data(e: RegionExpr) -> RegionExpr {
+    let prefix = Vec.with_capacity<RegionItem>(e.prefix.len())
+    for i in 0u64..e.prefix.len() {
+        prefix.push(RegionItem.clone_data(e.prefix[i]))
+    }
+    RegionExpr {
+        prefix: move prefix
+        raster: RegionData { rects: e.raster.rects.clone(), extents: e.raster.extents }
+        points: e.points
+    }
+}
+
+pub enum Region {
+    Infinite
+    Rect(GpRectF)
+    Path(PathData)
+    Combined(RegionExpr)
+    Scans(RegionData)
+}
+
+pub fn Region.clone_data(r: Region) -> Region {
+    match r {
+        .Infinite => .Infinite
+        .Rect(rc) => .Rect(rc)
+        .Path(p) => .Path(PathData.clone_data(p))
+        .Combined(e) => .Combined(RegionExpr.clone_data(e))
+        .Scans(s) => .Scans(RegionData { rects: s.rects.clone(), extents: s.extents })
+    }
+}
+
+pub fn region_from_scans(move s: RegionData) -> Region {
+    if s.is_infinity() { .Infinite } else { .Scans(move s) }
+}
+
+priv fn region_nodes(r: Region) -> u64 {
+    match r {
+        .Combined(e) => e.prefix.len()
+        _ => 1u64
+    }
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn region_point_count(r: Region) -> u64 {
+    match r {
+        .Path(p) => p.entries.len()
+        .Scans(s) => sat_mul64(s.rects.len(), 4u64)
+        .Combined(e) => e.points
+        _ => 0u64
+    }
+}
+
+priv fn region_item_point_count(it: RegionItem) -> u64 {
+    match it {
+        .LeafPath(p) => p.entries.len()
+        .LeafScans(s) => sat_mul64(s.rects.len(), 4u64)
+        _ => 0u64
+    }
+}
+
+priv fn region_item_to_region(move it: RegionItem) -> Result<Region, u32> {
+    match move it {
+        .LeafInfinite => .Ok(.Infinite)
+        .LeafRect(r) => .Ok(.Rect(r))
+        .LeafPath(p) => .Ok(.Path(move p))
+        .LeafScans(s) => .Ok(.Scans(move s))
+        .Op(_) => .Err(GP_INVALID_PARAMETER)
+    }
+}
+
+priv fn region_append_to_prefix(move r: Region, mut prefix: Vec<RegionItem>) {
+    match move r {
+        .Combined(e) => {
+            for i in 0u64..e.prefix.len() {
+                prefix.push(RegionItem.clone_data(e.prefix[i]))
+            }
+        }
+        .Infinite => prefix.push(.LeafInfinite)
+        .Rect(rc) => prefix.push(.LeafRect(rc))
+        .Path(p) => prefix.push(.LeafPath(move p))
+        .Scans(s) => prefix.push(.LeafScans(move s))
+    }
+}
+
+pub fn region_path_from_scans(scans: RegionData) -> Result<PathData, u32> {
+    if scans.rects.len() > MAX_REGION_POINTS / 4u64 { return .Err(GP_OUT_OF_MEMORY) }
+    let p = PathData {
+        entries: Vec.with_capacity<Vertex>(scans.rects.len() * 4u64)
+        fill: 0u32
+        new_figure: true
+    }
+    for i in 0u64..scans.rects.len() {
+        let rc = path_add_rect(mut p, rectf_from_gdi(scans.rects[i]))
+        if rc != GP_OK { return .Err(rc) }
+    }
+    .Ok(move p)
+}
+
+pub fn region_leaf_transformed(move r: Region, m: Matrix6) -> Result<Region, u32> {
+    if mat_is_identity(m) { return .Ok(move r) }
+    if r is .Infinite { return .Ok(.Infinite) }
+    if !mat_is_finite(m) { return .Err(GP_INVALID_PARAMETER) }
+    if r is .Rect(rc) {
+        if m.m1 == 0.0f32 && m.m2 == 0.0f32 {
+            let pt = mat_transform_pt(m, rc.x, rc.y)
+            let w = rc.width * m.m0
+            let h = rc.height * m.m3
+            return .Ok(.Rect(GpRectF {
+                x: std.f32.min(pt.x, pt.x + w)
+                y: std.f32.min(pt.y, pt.y + h)
+                width: std.f32.abs(w)
+                height: std.f32.abs(h)
+            }))
+        }
+    }
+    let p = match move r {
+        .Infinite => return .Ok(.Infinite)
+        .Rect(rc) => {
+            let np = PathData.new(0u32)
+            let st = path_add_rect(mut np, rc)
+            if st != GP_OK { return .Err(st) }
+            move np
+        }
+        .Path(pv) => PathData.clone_data(pv)
+        .Scans(s) => {
+            if s.rects.is_empty() { return .Ok(.Scans(move s)) }
+            match region_path_from_scans(s) {
+                .Ok(np) => move np
+                .Err(e) => return .Err(e)
+            }
+        }
+        .Combined(_) => return .Err(GP_INVALID_PARAMETER)
+    }
+    path_transform(mut p, m)
+    .Ok(.Path(move p))
+}
+
+pub fn region_transformed(r: Region, m: Matrix6) -> Result<Region, u32> {
+    if mat_is_identity(m) || r is .Infinite { return .Ok(Region.clone_data(r)) }
+    if !mat_is_finite(m) { return .Err(GP_INVALID_PARAMETER) }
+    match r {
+        .Combined(expr) => {
+            let prefix = Vec.with_capacity<RegionItem>(expr.prefix.len())
+            for i in 0u64..expr.prefix.len() {
+                match expr.prefix[i] {
+                    .Op(mode) => prefix.push(.Op(mode))
+                    .LeafInfinite => prefix.push(.LeafInfinite)
+                    .LeafRect(rc) => {
+                        let tr = match region_leaf_transformed(.Rect(rc), m) {
+                            .Ok(v) => move v
+                            .Err(e) => return .Err(e)
+                        }
+                        region_append_to_prefix(move tr, mut prefix)
+                    }
+                    .LeafPath(pv) => {
+                        let tr = match region_leaf_transformed(.Path(PathData.clone_data(pv)), m) {
+                            .Ok(v) => move v
+                            .Err(e) => return .Err(e)
+                        }
+                        region_append_to_prefix(move tr, mut prefix)
+                    }
+                    .LeafScans(sv) => {
+                        let tr = match region_leaf_transformed(.Scans(RegionData { rects: sv.rects.clone(), extents: sv.extents }), m) {
+                            .Ok(v) => move v
+                            .Err(e) => return .Err(e)
+                        }
+                        region_append_to_prefix(move tr, mut prefix)
+                    }
+                }
+            }
+            region_evaluate(move prefix)
+        }
+        _ => region_leaf_transformed(Region.clone_data(r), m)
+    }
+}
+
+priv fn region_path_scans(p: PathData) -> Result<RegionData, u32> {
+    let flat = match path_flattened(p, mat_identity(), 0.25f32) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if flat.entries.len() > MAX_REGION_POINTS { return .Err(GP_OUT_OF_MEMORY) }
+    match region_data_from_path_contours(flat, p.fill != 0u32) {
+        .Some(rd) => .Ok(move rd)
+        .None => .Err(GP_OUT_OF_MEMORY)
+    }
+}
+
+pub fn region_scans(r: Region, m: Matrix6) -> Result<RegionData, u32> {
+    let tr = match region_transformed(r, m) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    match move tr {
+        .Infinite => .Ok(region_data_infinity())
+        .Rect(rc) => .Ok(RegionData.from_rect(
+            round_i32(rc.x)
+            round_i32(rc.y)
+            round_i32(rc.x + rc.width)
+            round_i32(rc.y + rc.height)
+        ))
+        .Scans(s) => .Ok(move s)
+        .Combined(e) => .Ok(move e.raster)
+        .Path(p) => region_path_scans(p)
+    }
+}
+
+priv fn region_item_scans(it: RegionItem) -> Result<RegionData, u32> {
+    match it {
+        .LeafInfinite => .Ok(region_data_infinity())
+        .LeafRect(rc) => .Ok(RegionData.from_rect(
+            round_i32(rc.x)
+            round_i32(rc.y)
+            round_i32(rc.x + rc.width)
+            round_i32(rc.y + rc.height)
+        ))
+        .LeafScans(s) => .Ok(RegionData { rects: s.rects.clone(), extents: s.extents })
+        .LeafPath(p) => region_path_scans(PathData.clone_data(p))
+        .Op(_) => .Err(GP_INVALID_PARAMETER)
+    }
+}
+
+pub fn region_join(move left: Region, move right: Region, mode: u32) -> Result<Region, u32> {
+    if mode > 5u32 { return .Err(GP_INVALID_PARAMETER) }
+    if mode == 0u32 { return .Ok(move right) }
+    let n = region_nodes(left) + region_nodes(right) + 1u64
+    let points = sat_add64(region_point_count(left), region_point_count(right))
+    if n > MAX_REGION_NODES || points > MAX_REGION_POINTS { return .Err(GP_OUT_OF_MEMORY) }
+    let ls = match region_scans(left, mat_identity()) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let rs = match region_scans(right, mat_identity()) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let raster = match region_data_combine(ls, rs, mode) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let prefix = Vec.with_capacity<RegionItem>(n)
+    prefix.push(.Op(mode))
+    region_append_to_prefix(move left, mut prefix)
+    region_append_to_prefix(move right, mut prefix)
+    .Ok(.Combined(RegionExpr { prefix: move prefix, raster: move raster, points }))
+}
+
+pub fn region_evaluate(move prefix: Vec<RegionItem>) -> Result<Region, u32> {
+    let n = prefix.len()
+    if n == 0u64 { return .Err(GP_INVALID_PARAMETER) }
+    if n == 1u64 {
+        let .Ok(only) = try prefix.pop() else { return .Err(GP_INVALID_PARAMETER) }
+        return region_item_to_region(move only)
+    }
+    let stack: Vec<RegionData> = []
+    let remaining: u64 = 1u64 << 22u32
+    let points: u64 = 0u64
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let raster = match prefix[idx] {
+            .Op(mode) => {
+                let .Ok(left) = try stack.pop() else { return .Err(GP_INVALID_PARAMETER) }
+                let .Ok(right) = try stack.pop() else { return .Err(GP_INVALID_PARAMETER) }
+                match region_data_combine(left, right, mode) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            _ => {
+                let pc = region_item_point_count(prefix[idx])
+                let .Some(np) = checked_add64(points, pc) else { return .Err(GP_OUT_OF_MEMORY) }
+                if np > MAX_REGION_POINTS { return .Err(GP_OUT_OF_MEMORY) }
+                points = np
+                match region_item_scans(prefix[idx]) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        let rlen = raster.rects.len()
+        if rlen > remaining { return .Err(GP_OUT_OF_MEMORY) }
+        remaining -= rlen
+        stack.push(move raster)
+    }
+    if stack.len() != 1u64 { return .Err(GP_INVALID_PARAMETER) }
+    let .Ok(raster) = try stack.pop() else { return .Err(GP_INVALID_PARAMETER) }
+    .Ok(.Combined(RegionExpr { prefix: move prefix, raster: move raster, points }))
+}
+
+// ---------------------------------------------------------------------------
+// Binary `RgnData` serialization (`0xdbc01002`)
+// ---------------------------------------------------------------------------
+
+priv fn align4(n: u64) -> u64 {
+    (n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+}
+
+priv fn f32_as_short(v: f32) -> bool {
+    if !std.f32.is_finite(v) { return false }
+    if v < std.i16.MIN.to_f32() || v > std.i16.MAX.to_f32() { return false }
+    let s = std.f64.to_i32_sat(v.to_f64()).to_i16()
+    v == s.to_f32()
+}
+
+priv fn path_is_packed_i16(p: PathData) -> bool {
+    if p.entries.is_empty() { return false }
+    for i in 0u64..p.entries.len() {
+        let v = p.entries[i]
+        if !f32_as_short(v.x) || !f32_as_short(v.y) { return false }
+    }
+    true
+}
+
+priv fn rgn_path_size(count: u64, integer: bool) -> Result<u64, u32> {
+    if count > MAX_REGION_POINTS { return .Err(GP_OUT_OF_MEMORY) }
+    let stride: u64 = if integer { 4u64 } else { 8u64 }
+    .Ok(12u64 + count * stride + align4(count))
+}
+
+priv fn rgn_item_len(it: RegionItem) -> Result<u64, u32> {
+    match it {
+        .Op(_) | .LeafInfinite => .Ok(4u64)
+        .LeafRect(_) => .Ok(20u64)
+        .LeafScans(s) => {
+            if s.rects.is_empty() { return .Ok(4u64) }
+            let p = match region_path_from_scans(s) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let ps = match rgn_path_size(p.entries.len(), path_is_packed_i16(p)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(8u64 + ps)
+        }
+        .LeafPath(p) => {
+            let ps = match rgn_path_size(p.entries.len(), path_is_packed_i16(p)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Ok(8u64 + ps)
+        }
+    }
+}
+
+pub fn region_data_length(r: Region) -> Result<u64, u32> {
+    let size: u64 = 16u64
+    match r {
+        .Combined(e) => {
+            for i in 0u64..e.prefix.len() {
+                let add = match rgn_item_len(e.prefix[i]) { .Ok(v) => v, .Err(e2) => return .Err(e2) }
+                size += add
+                if size > MAX_REGION_DATA { return .Err(GP_OUT_OF_MEMORY) }
+            }
+        }
+        .Infinite => { size += 4u64 }
+        .Rect(_) => { size += 20u64 }
+        .Scans(s) => {
+            let add = if s.rects.is_empty() { 4u64 } else {
+                let p = match region_path_from_scans(s) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                let ps = match rgn_path_size(p.entries.len(), path_is_packed_i16(p)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                8u64 + ps
+            }
+            size += add
+        }
+        .Path(p) => {
+            let ps = match rgn_path_size(p.entries.len(), path_is_packed_i16(p)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            size += 8u64 + ps
+        }
+    }
+    if size > MAX_REGION_DATA { return .Err(GP_OUT_OF_MEMORY) }
+    .Ok(size)
+}
+
+priv fn rgn_write_path(mut out: Vec<u8>, p: PathData) -> Result<(), u32> {
+    let n = p.entries.len()
+    let integer = path_is_packed_i16(p)
+    let ps = match rgn_path_size(n, integer) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    vec_push_u32_le(mut out, RGN_KIND_PATH)
+    vec_push_u32_le(mut out, ps.to_u32())
+    vec_push_u32_le(mut out, RGN_MAGIC)
+    vec_push_u32_le(mut out, n.to_u32())
+    vec_push_u32_le(mut out, if integer { RGN_INT_PATH } else { 0u32 })
+    for i in 0u64..n {
+        let v = p.entries[i]
+        if integer {
+            vec_push_u16_le(mut out, i16_bits_u16(std.f64.to_i32_sat(v.x.to_f64())))
+            vec_push_u16_le(mut out, i16_bits_u16(std.f64.to_i32_sat(v.y.to_f64())))
+        } else {
+            vec_push_u32_le(mut out, std.f32.to_bits(v.x))
+            vec_push_u32_le(mut out, std.f32.to_bits(v.y))
+        }
+    }
+    for i in 0u64..n { out.push(p.entries[i].kind) }
+    vec_pad_zero_to(mut out, align4(out.len()))
+    .Ok(())
+}
+
+priv fn rgn_write_item(mut out: Vec<u8>, it: RegionItem) -> Result<(), u32> {
+    match it {
+        .Op(mode) => {
+            vec_push_u32_le(mut out, mode)
+            .Ok(())
+        }
+        .LeafInfinite => {
+            vec_push_u32_le(mut out, RGN_KIND_INFINITE)
+            .Ok(())
+        }
+        .LeafRect(r) => {
+            vec_push_u32_le(mut out, RGN_KIND_RECT)
+            vec_push_u32_le(mut out, std.f32.to_bits(r.x))
+            vec_push_u32_le(mut out, std.f32.to_bits(r.y))
+            vec_push_u32_le(mut out, std.f32.to_bits(r.width))
+            vec_push_u32_le(mut out, std.f32.to_bits(r.height))
+            .Ok(())
+        }
+        .LeafPath(p) => rgn_write_path(mut out, p)
+        .LeafScans(s) => {
+            if s.rects.is_empty() {
+                vec_push_u32_le(mut out, RGN_KIND_EMPTY)
+                .Ok(())
+            } else {
+                let p = match region_path_from_scans(s) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                rgn_write_path(mut out, p)
+            }
+        }
+    }
+}
+
+pub fn region_data_encode(r: Region, size: u64) -> Result<Vec<u8>, u32> {
+    let out = Vec.with_capacity<u8>(size)
+    vec_push_u32_le(mut out, (size - 8u64).to_u32())
+    vec_push_u32_le(mut out, 0u32)
+    vec_push_u32_le(mut out, RGN_MAGIC)
+    vec_push_u32_le(mut out, (region_nodes(r) - 1u64).to_u32())
+    match r {
+        .Combined(e) => {
+            for i in 0u64..e.prefix.len() {
+                if rgn_write_item(mut out, e.prefix[i]) is .Err(err) { return .Err(err) }
+            }
+        }
+        .Infinite => vec_push_u32_le(mut out, RGN_KIND_INFINITE)
+        .Rect(rc) => {
+            vec_push_u32_le(mut out, RGN_KIND_RECT)
+            vec_push_u32_le(mut out, std.f32.to_bits(rc.x))
+            vec_push_u32_le(mut out, std.f32.to_bits(rc.y))
+            vec_push_u32_le(mut out, std.f32.to_bits(rc.width))
+            vec_push_u32_le(mut out, std.f32.to_bits(rc.height))
+        }
+        .Path(p) => {
+            if rgn_write_path(mut out, p) is .Err(err) { return .Err(err) }
+        }
+        .Scans(s) => {
+            if s.rects.is_empty() {
+                vec_push_u32_le(mut out, RGN_KIND_EMPTY)
+            } else {
+                let p = match region_path_from_scans(s) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                if rgn_write_path(mut out, p) is .Err(err) { return .Err(err) }
+            }
+        }
+    }
+    if out.len() != size { return .Err(GP_GENERIC_ERROR) }
+    .Ok(move out)
+}
+
+priv fn rgn_rd_u32(b: [u8], mut pos: u64, limit: u64) -> Option<u32> {
+    if pos + 4u64 > limit { return .None }
+    let v = sl_u32_le(b, pos)?
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn rgn_rd_f32(b: [u8], mut pos: u64, limit: u64) -> Option<f32> {
+    let bits = rgn_rd_u32(b, mut pos, limit)?
+    let v = std.f32.from_bits(bits)
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn rgn_rd_path(b: [u8], mut pos: u64, limit: u64, mut rem_pts: u64) -> Result<RegionItem, u32> {
+    let .Some(decl_u) = rgn_rd_u32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(magic) = rgn_rd_u32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+    if (magic & RGN_MAGIC_MASK) != RGN_MAGIC_BASE { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(n_u) = rgn_rd_u32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(flags) = rgn_rd_u32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+    let n = n_u.to_u64()
+    if n == 0u64 { return .Err(GP_GENERIC_ERROR) }
+    if (flags & (RGN_INT_PATH ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(GP_NOT_IMPLEMENTED) }
+    let integer = (flags & RGN_INT_PATH) != 0u32
+    let size = match rgn_path_size(n, integer) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if decl_u.to_u64() != size || size - 12u64 > limit - pos { return .Err(GP_INVALID_PARAMETER) }
+    if n > rem_pts { return .Err(GP_OUT_OF_MEMORY) }
+    rem_pts -= n
+    let entries = Vec.with_capacity<Vertex>(n)
+    for _ in 0u64..n {
+        if integer {
+            let .Some(pair) = rgn_rd_u32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            let x = u16_sext_i32((pair & 0xFFFFu32).to_u16()).to_f32()
+            let y = u16_sext_i32(((pair >> 16u32) & 0xFFFFu32).to_u16()).to_f32()
+            entries.push(Vertex { x, y, kind: 0u8 })
+        } else {
+            let .Some(x) = rgn_rd_f32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            let .Some(y) = rgn_rd_f32(b, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            entries.push(Vertex { x, y, kind: 0u8 })
+        }
+    }
+    let pad_n = align4(n)
+    if pos + pad_n > limit { return .Err(GP_INVALID_PARAMETER) }
+    let bezier: u32 = 0u32
+    for i in 0u64..n {
+        let kind = b[pos + i]
+        let ty = kind & 7u8
+        if i == 0u64 && ty != 0u8 { return .Err(GP_INVALID_PARAMETER) }
+        if ty == 3u8 {
+            bezier = (bezier + 1u32) % 3u32
+        } else if (ty == 0u8 || ty == 1u8) && bezier == 0u32 {
+            // valid
+        } else {
+            return .Err(GP_INVALID_PARAMETER)
+        }
+        entries[i].kind = kind
+    }
+    if bezier != 0u32 { return .Err(GP_INVALID_PARAMETER) }
+    pos += pad_n
+    .Ok(.LeafPath(PathData { entries: move entries, fill: 0u32, new_figure: true }))
+}
+
+pub fn region_data_parse(data: [u8]) -> Result<Region, u32> {
+    let total = data.len()
+    if total < 20u64 { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(hdr_magic) = sl_u32_le(data, 8u64) else { return .Err(GP_INVALID_PARAMETER) }
+    if (hdr_magic & RGN_MAGIC_MASK) != RGN_MAGIC_BASE { return .Err(GP_INVALID_PARAMETER) }
+    let pos: u64 = 0u64
+    let .Some(decl_u) = rgn_rd_u32(data, mut pos, total) else { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(_ck) = rgn_rd_u32(data, mut pos, total) else { return .Err(GP_INVALID_PARAMETER) }
+    let decl = decl_u.to_u64()
+    if decl < 12u64 || decl > total - pos { return .Err(GP_INVALID_PARAMETER) }
+    let limit = pos + decl
+    let .Some(magic) = rgn_rd_u32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+    if (magic & RGN_MAGIC_MASK) != RGN_MAGIC_BASE { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(_children) = rgn_rd_u32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+    let pending: u64 = 1u64
+    let rem_pts = MAX_REGION_POINTS
+    let prefix: Vec<RegionItem> = []
+    while pending != 0u64 {
+        if prefix.len() >= MAX_REGION_NODES { return .Err(GP_OUT_OF_MEMORY) }
+        pending -= 1u64
+        let .Some(tag) = rgn_rd_u32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+        if tag <= 5u32 {
+            pending += 2u64
+            prefix.push(.Op(tag))
+        } else if tag == RGN_KIND_RECT {
+            let .Some(x) = rgn_rd_f32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            let .Some(y) = rgn_rd_f32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            let .Some(w) = rgn_rd_f32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            let .Some(h) = rgn_rd_f32(data, mut pos, limit) else { return .Err(GP_INVALID_PARAMETER) }
+            prefix.push(.LeafRect(GpRectF { x, y, width: w, height: h }))
+        } else if tag == RGN_KIND_PATH {
+            let it = match rgn_rd_path(data, mut pos, limit, mut rem_pts) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            prefix.push(move it)
+        } else if tag == RGN_KIND_EMPTY {
+            prefix.push(.LeafScans(RegionData.empty()))
+        } else if tag == RGN_KIND_INFINITE {
+            prefix.push(.LeafInfinite)
+        } else {
+            return .Err(GP_INVALID_PARAMETER)
+        }
+    }
+    region_evaluate(move prefix)
+}

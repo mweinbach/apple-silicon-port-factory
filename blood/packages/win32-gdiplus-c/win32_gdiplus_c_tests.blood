@@ -1,0 +1,905 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_gdiplus_c` (slot 0x32, 287 `gdiplus.dll` exports).
+// Covers catalog/ordinal registration, fail-closed `GdiplusCHost.Unavailable`,
+// idempotent teardown, Win64 XMM ABI dispatch, paths & iterators, custom caps
+// & pens, hatch/line/texture brushes, cached bitmaps & thumbnails, bitmap
+// format conversion, regions & clipping, properties & `ImageItemData`,
+// metafiles & WMF/WMFC conversion, basic/device/DC leases, and shape drawing.
+namespace win32_gdiplus_c
+
+priv const MOCK_GFX: u64 = 0x0000_0001_0000_0100u64
+priv const MOCK_GFX_REC: u64 = 0x0000_0001_0000_0108u64
+priv const MOCK_MAT_ID: u64 = 0x0000_0001_0000_0200u64
+priv const MOCK_MAT_SCALE2: u64 = 0x0000_0001_0000_0208u64
+priv const MOCK_IMG_4X4: u64 = 0x0000_0001_0000_0300u64
+priv const MOCK_IMG_GRAY16: u64 = 0x0000_0001_0000_0308u64
+priv const MOCK_IMG_ICON: u64 = 0x0000_0001_0000_0310u64
+priv const MOCK_IMG_GIF: u64 = 0x0000_0001_0000_0318u64
+priv const MOCK_IMG_CREATED: u64 = 0x0000_0001_0000_0320u64
+priv const MOCK_HRGN: u64 = 0x0000_0001_0000_0400u64
+priv const MOCK_HEMF_PLAIN: u64 = 0x0000_0001_0000_0500u64
+priv const MOCK_HEMF_PLUS_ONLY: u64 = 0x0000_0001_0000_0508u64
+priv const MOCK_HEMF_CREATED: u64 = 0x0000_0001_0000_0510u64
+priv const MOCK_HWMF: u64 = 0x0000_0001_0000_0518u64
+priv const MOCK_STREAM: u64 = 0x0000_0001_0000_0600u64
+priv const MOCK_HWND: u64 = 0x0000_0001_0000_0700u64
+priv const MOCK_HDC: u64 = 0x0000_0001_0000_0708u64
+priv const MOCK_HBMP: u64 = 0x0000_0001_0000_0710u64
+priv const MOCK_SOLID_RED: u64 = 0x0000_0001_0000_0800u64
+priv const MOCK_ATTR_INVERT: u64 = 0x0000_0001_0000_0900u64
+priv const MOCK_BASE_PATH: u64 = 0x0000_0001_0000_0A00u64
+
+priv fn t_alloc(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = eff * pages
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn t_rd_i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+}
+
+priv fn t_write_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u16(va + i * 2u64, s.byte(i).to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(va + s.len() * 2u64, 0u16)
+}
+
+priv fn t_make_emf(plus_only: bool) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(108u64)
+    let recs: u32 = 2u32
+    if plus_only {
+        // EMR_GDICOMMENT holding "EMF+" + EmfPlusHeader (28 B) + EmfPlusEOF (12 B) = 44 B
+        vec_push_u32_le(mut buf, EMR_GDICOMMENT)
+        vec_push_u32_le(mut buf, 56u32)
+        vec_push_u32_le(mut buf, 44u32)
+        buf.push(0x45u8)
+        buf.push(0x4Du8)
+        buf.push(0x46u8)
+        buf.push(0x2Bu8)
+        // EmfPlusHeader (flags=0 -> EMF+ Only)
+        vec_push_u16_le(mut buf, 0x4001u16)
+        vec_push_u16_le(mut buf, 0u16)
+        vec_push_u32_le(mut buf, 28u32)
+        vec_push_u32_le(mut buf, 16u32)
+        vec_push_u32_le(mut buf, 0xDBC0_1002u32)
+        vec_push_u32_le(mut buf, 1u32)
+        vec_push_u32_le(mut buf, 96u32)
+        vec_push_u32_le(mut buf, 96u32)
+        // EmfPlusEOF
+        vec_push_u16_le(mut buf, 0x4002u16)
+        vec_push_u16_le(mut buf, 0u16)
+        vec_push_u32_le(mut buf, 12u32)
+        vec_push_u32_le(mut buf, 0u32)
+        recs = 3u32
+    }
+    // EMR_EOF (20 B)
+    vec_push_u32_le(mut buf, EMR_EOF)
+    vec_push_u32_le(mut buf, 20u32)
+    vec_push_u32_le(mut buf, 0u32)
+    vec_push_u32_le(mut buf, 16u32)
+    vec_push_u32_le(mut buf, 20u32)
+    let total = buf.len().to_u32()
+    vec_put_u32_le(mut buf, 0u64, EMR_HEADER)
+    vec_put_u32_le(mut buf, 4u64, 108u32)
+    vec_put_u32_le(mut buf, 8u64, 0u32)
+    vec_put_u32_le(mut buf, 12u64, 0u32)
+    vec_put_u32_le(mut buf, 16u64, 99u32)
+    vec_put_u32_le(mut buf, 20u64, 49u32)
+    vec_put_u32_le(mut buf, 24u64, 0u32)
+    vec_put_u32_le(mut buf, 28u64, 0u32)
+    vec_put_u32_le(mut buf, 32u64, 2540u32) // 1 inch -> 96 px
+    vec_put_u32_le(mut buf, 36u64, 1270u32) // 0.5 inch -> 48 px
+    vec_put_u32_le(mut buf, 40u64, 0x464D_4520u32)
+    vec_put_u32_le(mut buf, 44u64, 0x10000u32)
+    vec_put_u32_le(mut buf, 48u64, total)
+    vec_put_u32_le(mut buf, 52u64, recs)
+    vec_put_u32_le(mut buf, 56u64, 1u32)
+    vec_put_u32_le(mut buf, 72u64, 960u32)
+    vec_put_u32_le(mut buf, 76u64, 960u32)
+    vec_put_u32_le(mut buf, 80u64, 254u32)
+    vec_put_u32_le(mut buf, 84u64, 254u32)
+    move buf
+}
+
+priv fn t_make_wmf_rect() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    // METAHEADER (18 bytes)
+    vec_push_u16_le(mut buf, 1u16) // memory
+    vec_push_u16_le(mut buf, 9u16) // header size words
+    vec_push_u16_le(mut buf, 0x0300u16)
+    vec_push_u32_le(mut buf, 0u32) // file size words placeholder
+    vec_push_u16_le(mut buf, 2u16) // num objects
+    vec_push_u32_le(mut buf, 7u32) // max record words
+    vec_push_u16_le(mut buf, 0u16)
+    // META_RECTANGLE (0x041B): bottom=20, right=30, top=2, left=4 -> 7 words
+    vec_push_u32_le(mut buf, 7u32)
+    vec_push_u16_le(mut buf, 0x041Bu16)
+    vec_push_u16_le(mut buf, 20u16)
+    vec_push_u16_le(mut buf, 30u16)
+    vec_push_u16_le(mut buf, 2u16)
+    vec_push_u16_le(mut buf, 4u16)
+    // META_EOF (3 words)
+    vec_push_u32_le(mut buf, 3u32)
+    vec_push_u16_le(mut buf, 0u16)
+    vec_put_u32_le(mut buf, 6u64, (buf.len() / 2u64).to_u32())
+    move buf
+}
+
+priv fn t_make_placeable_hdr() -> Vec<u8> {
+    let h: Vec<u8> = []
+    vec_push_u32_le(mut h, PLACEABLE_KEY)
+    vec_push_u16_le(mut h, 0u16)
+    vec_push_u16_le(mut h, 10u16) // left
+    vec_push_u16_le(mut h, 20u16) // top
+    vec_push_u16_le(mut h, 110u16) // right
+    vec_push_u16_le(mut h, 70u16) // bottom
+    vec_push_u16_le(mut h, 100u16) // inch
+    vec_push_u32_le(mut h, 0u32)
+    vec_push_u16_le(mut h, 0u16)
+    move h
+}
+
+priv fn t_make_wmfc(emf: [u8]) -> Vec<u8> {
+    // 1 WMFC chunk wrapping `emf` with zero-sum 16-bit checksum.
+    let buf = Vec.zeroed_u8(18u64)
+    let cn = 34u64 + emf.len()
+    let rec_bytes = 10u64 + ((cn + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64)
+    vec_push_u32_le(mut buf, (rec_bytes / 2u64).to_u32())
+    vec_push_u16_le(mut buf, 0x0626u16) // ESCAPE
+    vec_push_u16_le(mut buf, 15u16) // MFCOMMENT
+    vec_push_u16_le(mut buf, cn.to_u16())
+    buf.push(0x57u8) // W
+    buf.push(0x4Du8) // M
+    buf.push(0x46u8) // F
+    buf.push(0x43u8) // C
+    vec_push_u32_le(mut buf, 1u32)
+    vec_push_u32_le(mut buf, 0x10000u32)
+    vec_push_u16_le(mut buf, 0u16) // checksum slot at offset 40
+    vec_push_u32_le(mut buf, 0u32)
+    vec_push_u32_le(mut buf, 1u32) // chunks
+    vec_push_u32_le(mut buf, emf.len().to_u32())
+    vec_push_u32_le(mut buf, 0u32) // remaining
+    vec_push_u32_le(mut buf, emf.len().to_u32())
+    vec_push_slice(mut buf, emf)
+    if (buf.len() & 1u64) != 0u64 { buf.push(0u8) }
+    vec_push_u32_le(mut buf, 3u32)
+    vec_push_u16_le(mut buf, 0u16)
+    buf[0] = 1u8
+    buf[2] = 9u8
+    buf[4] = 0u8
+    buf[5] = 3u8
+    vec_put_u32_le(mut buf, 6u64, (buf.len() / 2u64).to_u32())
+    vec_put_u32_le(mut buf, 12u64, (rec_bytes / 2u64).to_u32())
+    let sum: u16 = 0u16
+    let i: u64 = 0u64
+    while i + 2u64 <= buf.len() {
+        sum = wrap_add_u16(sum, sl_u16_le(buf.view_of(), i) ?? 0u16)
+        i += 2u64
+    }
+    let fix: u16 = (0x10000u32 - sum.to_u32()).to_u16()
+    buf[40] = (fix & 0xFFu16).to_u8()
+    buf[41] = ((fix >> 8u16) & 0xFFu16).to_u8()
+    move buf
+}
+
+priv fn t_make_gif() -> Vec<u8> {
+    let g: Vec<u8> = [
+        0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8
+        1u8, 0u8, 1u8, 0u8, 0x80u8, 1u8, 0u8
+        255u8, 0u8, 0u8, 0u8, 255u8, 0u8
+        0x21u8, 0xFFu8, 11u8
+        0x4Eu8, 0x45u8, 0x54u8, 0x53u8, 0x43u8, 0x41u8, 0x50u8, 0x45u8, 0x32u8, 0x2Eu8, 0x30u8
+        3u8, 1u8, 7u8, 0u8, 0u8
+        0x21u8, 0xFEu8, 2u8, 0x61u8, 0x62u8, 1u8, 0x63u8, 0u8
+        0x21u8, 0xF9u8, 4u8, 5u8, 10u8, 0u8, 1u8, 0u8
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 2u8, 2u8, 0x44u8, 1u8, 0u8
+        0x21u8, 0xF9u8, 4u8, 4u8, 20u8, 0u8, 0u8, 0u8
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 2u8, 2u8, 0x4Cu8, 1u8, 0u8
+        0x3Bu8
+    ]
+    move g
+}
+
+priv fn t_make_tiff_be() -> Vec<u8> {
+    let s: Vec<u8> = [0x4Du8, 0x4Du8, 0u8, 0x2Au8, 0u8, 0u8, 0u8, 8u8]
+    // Page 0: Orientation=6, ExifIFD=38, next=56
+    s.push(0u8)
+    s.push(2u8)
+    let f0: Vec<u8> = [
+        0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 6u8, 0u8, 0u8
+        0x87u8, 0x69u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 38u8
+        0u8, 0u8, 0u8, 56u8
+    ]
+    vec_push_slice(mut s, f0.view_of())
+    // Exif IFD at 38: FocalLength (0x920A) RATIONAL at 74
+    let f1: Vec<u8> = [
+        0u8, 1u8
+        0x92u8, 0x0Au8, 0u8, 5u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 74u8
+        0u8, 0u8, 0u8, 0u8
+    ]
+    vec_push_slice(mut s, f1.view_of())
+    // Page 1 at 56: Orientation=3
+    let f2: Vec<u8> = [
+        0u8, 1u8
+        0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 3u8, 0u8, 0u8
+        0u8, 0u8, 0u8, 0u8
+    ]
+    vec_push_slice(mut s, f2.view_of())
+    // Rational 300/10 at 74
+    let rat: Vec<u8> = [0u8, 0u8, 1u8, 44u8, 0u8, 0u8, 0u8, 10u8]
+    vec_push_slice(mut s, rat.view_of())
+    move s
+}
+
+priv fn t_make_png() -> Vec<u8> {
+    let s: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    // IHDR (13 B)
+    let ihdr: Vec<u8> = [
+        0u8, 0u8, 0u8, 13u8, 0x49u8, 0x48u8, 0x44u8, 0x52u8
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8
+        0u8, 0u8, 0u8, 0u8
+    ]
+    vec_push_slice(mut s, ihdr.view_of())
+    // tEXt "Title\0Hi"
+    let txt: Vec<u8> = [
+        0u8, 0u8, 0u8, 8u8, 0x74u8, 0x45u8, 0x58u8, 0x74u8
+        0x54u8, 0x69u8, 0x74u8, 0x6Cu8, 0x65u8, 0u8, 0x48u8, 0x69u8
+        0u8, 0u8, 0u8, 0u8
+    ]
+    vec_push_slice(mut s, txt.view_of())
+    // tIME 2026-12-24 15:30:05
+    let tm: Vec<u8> = [
+        0u8, 0u8, 0u8, 7u8, 0x74u8, 0x49u8, 0x4Du8, 0x45u8
+        0x07u8, 0xEAu8, 12u8, 24u8, 15u8, 30u8, 5u8
+        0u8, 0u8, 0u8, 0u8
+    ]
+    vec_push_slice(mut s, tm.view_of())
+    // IEND
+    let iend: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0u8, 0u8, 0u8, 0u8]
+    vec_push_slice(mut s, iend.view_of())
+    move s
+}
+
+priv fn t_make_4x4_argb() -> ImageRawData {
+    let bytes = Vec.zeroed_u8(64u64)
+    for i in 0u64..16u64 {
+        bytes[i * 4u64] = (i * 16u64).to_u8() // B
+        bytes[i * 4u64 + 1u64] = 0x40u8 // G
+        bytes[i * 4u64 + 2u64] = 0xC0u8 // R
+        bytes[i * 4u64 + 3u64] = 0xFFu8 // A
+    }
+    ImageRawData {
+        width: 4u32, height: 4u32
+        format: PIXEL_FORMAT_32BPP_ARGB
+        stride: 16u64
+        raw_format: GUID_MEMORY_BMP
+        flags: 0u32
+        dpi_x_bits: 0x42C0_0000u32
+        dpi_y_bits: 0x42C0_0000u32
+        bytes: move bytes
+        palette_flags: 0u32
+        palette_entries: []
+    }
+}
+
+priv layer MockHost: GdiplusCHost {
+    fn is_initialized() -> bool { true }
+    fn probe_guest(addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(addr != 0u64) }
+    fn alloc_handle(_kind: u32) -> Option<u64> { .None }
+    fn release_handle(_handle: u64) {}
+    fn report_boundary_nan(_api: str, _arg_idx: u32, _detail: str) {}
+
+    fn matrix_get(h: u64) -> Option<Matrix6> {
+        if h == MOCK_MAT_ID { return .Some(mat_identity()) }
+        if h == MOCK_MAT_SCALE2 {
+            return .Some(Matrix6 { m0: 2.0f32, m1: 0.0f32, m2: 0.0f32, m3: 3.0f32, m4: 0.0f32, m5: 0.0f32 })
+        }
+        .None
+    }
+    fn matrix_set(h: u64, _m: Matrix6) -> bool { h == MOCK_MAT_ID || h == MOCK_MAT_SCALE2 }
+
+    fn path_get(h: u64) -> Option<PathSnapshot> {
+        if h != MOCK_BASE_PATH { return .None }
+        .Some(PathSnapshot {
+            fill_mode: 0u32, new_figure: false
+            xs_bits: [std.f32.to_bits(0.0f32), std.f32.to_bits(10.0f32)]
+            ys_bits: [std.f32.to_bits(0.0f32), std.f32.to_bits(0.0f32)]
+            types: [0u8, 1u8]
+        })
+    }
+    fn path_set(h: u64, _snap: PathSnapshot) -> bool { h == MOCK_BASE_PATH }
+    fn path_create(_snap: PathSnapshot) -> Option<u64> { .None }
+
+    fn cap_get_base(_h: u64) -> Option<CustomCapBaseInfo> { .None }
+    fn cap_create_base(_info: CustomCapBaseInfo) -> Option<u64> { .None }
+
+    fn brush_get_base(h: u64) -> Option<BrushBaseInfo> {
+        if h == MOCK_SOLID_RED { return .Some(BrushBaseInfo { kind: BRUSH_TYPE_SOLID, color: 0xFFFF_0000u32 }) }
+        .None
+    }
+    fn brush_create_solid(_color: u32) -> Option<u64> { .None }
+    fn brush_clone_external(_h: u64) -> Option<u64> { .None }
+    fn brush_external_is_invertible(_h: u64) -> Option<bool> { .None }
+    fn brush_sample_external(_h: u64, _x_bits: u32, _y_bits: u32) -> u32 { 0u32 }
+
+    fn pen_get_base(_h: u64) -> Option<PenBaseInfo> { .None }
+    fn pen_set_base(_h: u64, _color: u32, _width_bits: u32, _unit: u32) -> bool { false }
+    fn pen_create_base(_color: u32, _width_bits: u32, _unit: u32) -> Option<u64> { .None }
+
+    fn image_get_info(h: u64) -> Option<ImageInfo> {
+        if h == MOCK_IMG_4X4 {
+            return .Some(ImageInfo { width: 4u32, height: 4u32, format: PIXEL_FORMAT_32BPP_ARGB })
+        }
+        if h == MOCK_IMG_GRAY16 {
+            return .Some(ImageInfo { width: 4u32, height: 4u32, format: PIXEL_FORMAT_16BPP_GRAYSCALE })
+        }
+        if h == MOCK_IMG_ICON {
+            return .Some(ImageInfo { width: 16u32, height: 16u32, format: PIXEL_FORMAT_32BPP_ARGB, raw_format: GUID_ICON })
+        }
+        if h == MOCK_IMG_GIF {
+            return .Some(ImageInfo { width: 1u32, height: 1u32, format: PIXEL_FORMAT_8BPP_INDEXED, raw_format: GUID_GIF })
+        }
+        .None
+    }
+    fn image_read_raw(h: u64) -> Option<ImageRawData> {
+        if h == MOCK_IMG_4X4 { .Some(t_make_4x4_argb()) } else { .None }
+    }
+    fn image_replace_raw(h: u64, _data: ImageRawData) -> u32 {
+        if h == MOCK_IMG_4X4 { GP_OK } else { GP_INVALID_PARAMETER }
+    }
+    fn image_create_raw(_data: ImageRawData) -> Option<u64> { .Some(MOCK_IMG_CREATED) }
+    fn image_dispose(_h: u64) {}
+    fn image_read_argb_rect(h: u64, _x: u32, _y: u32, w: u32, h_px: u32) -> Option<Vec<u32>> {
+        if h != MOCK_IMG_4X4 { return .None }
+        let n = w.to_u64() * h_px.to_u64()
+        let v = Vec.with_capacity<u32>(n)
+        for _ in 0u64..n { v.push(0xFF00_0000u32) }
+        .Some(move v)
+    }
+    fn image_write_argb_rect(h: u64, _x: u32, _y: u32, _w: u32, _h_px: u32, _pixels: [u32]) -> bool {
+        h == MOCK_IMG_4X4
+    }
+    fn image_get_encoded_source(h: u64) -> Option<EncodedImageSource> {
+        if h == MOCK_IMG_GIF {
+            return .Some(EncodedImageSource { raw_format: GUID_GIF, active_frame: 0u32, bytes: t_make_gif() })
+        }
+        .None
+    }
+    fn image_render_metafile(_h: u64, _w: u32, _h_px: u32, _format: i32, _cb_va: u64, _cb_data: u64) -> Result<u64, u32> {
+        .Ok(MOCK_IMG_CREATED)
+    }
+
+    fn image_attr_get_effects(h: u64, _adjust_type: u32) -> Result<Option<ColorAdjustEffects>, u32> {
+        if h != MOCK_ATTR_INVERT { return .Err(GP_INVALID_PARAMETER) }
+        let e = ColorAdjustEffects.empty(WRAP_CLAMP)
+        e.outside = 0xFF11_2233u32
+        e.has_threshold = true
+        e.threshold = 0x80u8
+        .Ok(.Some(move e))
+    }
+    fn image_attr_apply_pixels(_h: u64, _adjust_type: u32, _pixels: [u32]) -> Option<Vec<u32>> { .None }
+
+    fn graphics_get_info(h: u64) -> Option<GraphicsInfo> {
+        if h == MOCK_GFX {
+            return .Some(GraphicsInfo {
+                target_kind: TARGET_IMAGE, target_handle: MOCK_IMG_4X4
+                dpi_x_bits: 0x42C0_0000u32, dpi_y_bits: 0x42C0_0000u32
+                world: mat_identity(), page_unit: UNIT_DISPLAY, page_scale_bits: 0x3F80_0000u32
+                smoothing_mode: 0i32, interpolation_mode: INTERP_NEAREST
+                compositing_mode: 1u32, pixel_offset: 0i32
+                origin_x: 0i32, origin_y: 0i32
+                bounds_left: 0i32, bounds_top: 0i32, bounds_right: 4i32, bounds_bottom: 4i32
+                has_clip_rect: false, clip_rect: GpRectF.default(), has_dc_lease: false
+            })
+        }
+        if h == MOCK_GFX_REC {
+            return .Some(GraphicsInfo {
+                target_kind: TARGET_RECORDING, target_handle: 0u64
+                dpi_x_bits: 0x42C0_0000u32, dpi_y_bits: 0x42C0_0000u32
+                world: mat_identity(), page_unit: UNIT_PIXEL, page_scale_bits: 0x3F80_0000u32
+                smoothing_mode: 0i32, interpolation_mode: 0i32
+                compositing_mode: 0u32, pixel_offset: 0i32
+                origin_x: 0i32, origin_y: 0i32
+                bounds_left: 0i32, bounds_top: 0i32, bounds_right: 100i32, bounds_bottom: 100i32
+                has_clip_rect: false, clip_rect: GpRectF.default(), has_dc_lease: false
+            })
+        }
+        .None
+    }
+    fn graphics_reset_page_transform(h: u64) -> u32 { if h == MOCK_GFX { GP_OK } else { GP_INVALID_PARAMETER } }
+    fn graphics_set_clip_rect(h: u64, _has_clip: bool, _rect: GpRectF) -> bool { h == MOCK_GFX }
+    fn graphics_create_from_hwnd(hwnd: u64) -> Result<u64, u32> {
+        if hwnd == MOCK_HWND { .Ok(MOCK_GFX) } else { .Err(GP_INVALID_PARAMETER) }
+    }
+    fn graphics_set_dc_busy(h: u64, _busy: bool) -> bool { h == MOCK_GFX }
+    fn graphics_abort_busy(_h: u64) -> bool { false }
+    fn abort_check(_g: u64, _img: u64, cb_va: u64, _cb_data: u64) -> u32 {
+        if cb_va == 0xDEADu64 { GP_ABORTED } else { GP_OK }
+    }
+    fn graphics_record_fill_path(h: u64, _b: u64, _fm: u32, _xs: [u32], _ys: [u32], _ts: [u8]) -> u32 {
+        if h == MOCK_GFX_REC { GP_OK } else { GP_INVALID_PARAMETER }
+    }
+    fn graphics_record_image_points(h: u64, _w: u32, _hp: u32, _px: [u32], _p0: GpPointF, _p1: GpPointF, _p2: GpPointF, _src: GpRectF) -> u32 {
+        if h == MOCK_GFX_REC { GP_OK } else { GP_INVALID_PARAMETER }
+    }
+    fn graphics_recording_frame_bounds(h: u64) -> Option<GdiRect> {
+        if h == MOCK_GFX_REC { .Some(GdiRect { left: 0i32, top: 0i32, right: 50i32, bottom: 50i32 }) } else { .None }
+    }
+    fn graphics_plot_hdc_pixel(_hdc: u64, _x: i32, _y: i32, _argb: u32, _replace: bool) -> bool { true }
+
+    fn normalize_path(segs: [NormPathSeg], _alternate: bool) -> Result<Vec<NormPathSeg>, u32> {
+        let out = Vec.with_capacity<NormPathSeg>(segs.len())
+        for i in 0u64..segs.len() { out.push(segs[i]) }
+        .Ok(move out)
+    }
+
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_device_caps(_hdc: u64, index: i32) -> i32 {
+        if index == 8i32 || index == 10i32 { 960i32 }
+        else if index == 4i32 || index == 6i32 { 254i32 }
+        else { 0i32 }
+    }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { MOCK_HDC }
+    fn gdi_delete_dc(hdc: u64) -> bool { hdc == MOCK_HDC }
+    fn gdi_create_dib_32(_w: u32, _h: u32) -> u64 { MOCK_HBMP }
+    fn gdi_read_dib_32(hbmp: u64, w: u32, h: u32) -> Option<Vec<u32>> {
+        if hbmp != MOCK_HBMP { return .None }
+        let n = w.to_u64() * h.to_u64()
+        let v = Vec.with_capacity<u32>(n)
+        for _ in 0u64..n { v.push(0xFF00_0000u32) }
+        .Some(move v)
+    }
+    fn gdi_write_dib_32(hbmp: u64, _w: u32, _h: u32, _pixels: [u32]) -> bool { hbmp == MOCK_HBMP }
+    fn gdi_select_object(_hdc: u64, _h: u64) -> u64 { 1u64 }
+    fn gdi_delete_object(_h: u64) -> bool { true }
+    fn gdi_set_window_org_ex(_hdc: u64, _x: i32, _y: i32) -> bool { true }
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<GdiRect>> {
+        if hrgn == MOCK_HRGN { .Some([GdiRect { left: 2i32, top: 3i32, right: 12i32, bottom: 13i32 }]) } else { .None }
+    }
+    fn gdi_alloc_region(_rects: [GdiRect]) -> u64 { MOCK_HRGN }
+    fn gdi_get_stock_object(_idx: i32) -> u64 { 1u64 }
+    fn gdi_create_halftone_palette(_hdc: u64) -> u64 { 2u64 }
+    fn gdi_get_palette_entries(_hpal: u64, _start: u32, count: u32) -> Option<Vec<u32>> {
+        let v = Vec.with_capacity<u32>(count.to_u64())
+        for _ in 0u32..count { v.push(0x0010_2030u32) }
+        .Some(move v)
+    }
+    fn gdi_metafile_bits(hmf: u64) -> Option<Vec<u8>> {
+        if hmf == MOCK_HWMF { .Some(t_make_wmf_rect()) } else { .None }
+    }
+    fn gdi_enh_metafile_bits(hemf: u64) -> Option<Vec<u8>> {
+        if hemf == MOCK_HEMF_PLAIN { return .Some(t_make_emf(false)) }
+        if hemf == MOCK_HEMF_PLUS_ONLY { return .Some(t_make_emf(true)) }
+        .None
+    }
+    fn gdi_create_enh_metafile(_bits: [u8]) -> u64 { MOCK_HEMF_CREATED }
+    fn gdi_delete_enh_metafile(_hemf: u64) -> bool { true }
+    fn gdi_delete_metafile(_hmf: u64) -> bool { true }
+    fn gdi_emf_to_wmf_bits(_emf: [u8], _size: u32, want: bool, _mode: i32, _flags: i32) -> EmfToWmfResult {
+        let b = t_make_wmf_rect()
+        let cnt = b.len().to_u32()
+        EmfToWmfResult { count: cnt, bytes: if want { move b } else { [] } }
+    }
+    fn gdi_measure_wmf_text(
+        _font92: Option<Vec<u8>>, _mf: u32, _ra: i32, _ce: i32, _be: i32, _bc: i32,
+        _nm: bool, bytes: [u8], _he: bool,
+    ) -> Result<MeasuredTextInfo, u32> {
+        let units: Vec<u16> = []
+        let widths: Vec<i32> = []
+        for i in 0u64..bytes.len() {
+            units.push(bytes[i].to_u16())
+            widths.push(8i32)
+        }
+        .Ok(MeasuredTextInfo { codepage: 1252u32, units: move units, widths: move widths, width: (bytes.len() * 8u64).to_i32(), height: 12i32, descent: 2i32 })
+    }
+    fn nls_get_acp() -> u32 { 1252u32 }
+    fn nls_is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn nls_mb_to_wide(_cp: u32, bytes: [u8]) -> Option<Vec<u16>> {
+        let u: Vec<u16> = []
+        for i in 0u64..bytes.len() { u.push(bytes[i].to_u16()) }
+        .Some(move u)
+    }
+    fn stream_read_all(stream_va: u64) -> Result<Vec<u8>, u32> {
+        if stream_va == MOCK_STREAM { .Ok(t_make_emf(false)) } else { .Err(GP_GENERIC_ERROR) }
+    }
+    fn file_read_all(p: str) -> Result<Vec<u8>, u32> {
+        if p == "test.emf" { return .Ok(t_make_emf(false)) }
+        if p == "test.wmf" { return .Ok(t_make_wmf_rect()) }
+        .Err(GP_FILE_NOT_FOUND)
+    }
+}
+
+test "catalog, ordinals, registration, and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_3200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 287u64
+    assert ORDINAL_COUNT == 287u64
+    assert DISPATCH_END == DISPATCH_BASE + 287u64 * 16u64
+    assert DATA_EXPORT_COUNT == 0u64
+    let st = new()
+    assert data_exports(st).is_empty()
+
+    let seen_ords: Set<u16> = Set.new()
+    let xmm_cnt: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; return }
+        assert export_id_by_name(name) == .Some(i)
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id(i - 1u64) else { assert false; return }
+            assert prev < name
+        }
+        let .Some(ord) = ordinal_for_id(i) else { assert false; return }
+        assert ord >= 1u16 && ord <= 630u16
+        assert seen_ords.insert(ord)
+        assert export_id_by_ordinal(ord) == .Some(i)
+        let .Some(va) = export_token(i) else { assert false; return }
+        assert is_dispatch_va(va)
+        assert export_id_from_va(va) == .Some(i)
+        if export_uses_xmm(i) { xmm_cnt += 1u64 }
+    }
+    assert xmm_cnt == 47u64
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert ordinal_for_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-populate one 0-hop FnPtr (preserved), one DataPtr (preserved), and one WineStub (overwritten).
+    reg.register_export(GDIPLUS_DLL, .Name("GdipAddPathArc"), .FnPtr(0x1111u64))
+    reg.register_export(GDIPLUS_DLL, .Ordinal(1u16), .DataPtr(0x2222u64))
+    reg.register_export(GDIPLUS_DLL, .Name("GdipCreateRegion"), .WineStub { module: "gdiplus.dll", key: .Name("GdipCreateRegion"), syscall: false })
+    let added = register_exports(mut reg)
+    assert added == 572u64
+    assert register_exports(mut reg) == 0u64
+    assert (try reg.resolve_name(GDIPLUS_DLL, "GdipAddPathArc")).ok() == .Some(.FnPtr(0x1111u64))
+    assert (try reg.resolve_ordinal(GDIPLUS_DLL, 1u16)).ok() == .Some(.DataPtr(0x2222u64))
+    let .Some(rgn_id) = export_id_by_name("GdipCreateRegion") else { assert false; return }
+    let rgn_va = DISPATCH_BASE + rgn_id * 16u64
+    assert (try reg.resolve_name(GDIPLUS_DLL, "GdipCreateRegion")).ok() == .Some(.FnPtr(rgn_va))
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+
+    provide { port_guest_mem.GuestMemSys } {
+        let (va, len) = t_alloc(1u64)
+        defer t_free(va, len)
+        // Fail-closed GdiplusCHost.Unavailable
+        assert dispatch_va(mut st, rgn_va, Win64Args.from_host_call(va, 0u64, 0u64, 0u64, 0u64)) == .Some(GP_GDIPLUS_NOT_INITIALIZED.to_u64())
+        assert dispatch_by_name(mut st, "GdipEmfToWmfBits", Win64Args.zero()) == .Some(0u64)
+        assert dispatch_by_name(mut st, "GdipTestControl", Win64Args.from_host_call(2u64, va + 1u64, 0u64, 0u64, 0u64)) == .Some(GP_OK.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 1u64) == 3102u32
+        assert dispatch_by_name(mut st, "GdipTestControl", Win64Args.from_host_call(0u64, va + 1u64, 0u64, 0u64, 0u64)) == .Some(GP_NOT_IMPLEMENTED.to_u64())
+        assert dispatch_by_name(mut st, "GdipTestControl", Win64Args.from_host_call(3u64, va + 1u64, 0u64, 0u64, 0u64)) == .Some(GP_INVALID_PARAMETER.to_u64())
+        // dispatch_context writes RAX
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = va
+        assert dispatch_context(mut st, rgn_va, mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == GP_GDIPLUS_NOT_INITIALIZED.to_u64()
+        assert !dispatch_context(mut st, 0x1234u64, mut ctx)
+        // Idempotent destroy
+        st.destroy()
+        assert st.destroyed
+        st.destroy()
+        assert dispatch_va(mut st, rgn_va, Win64Args.zero()).is_none()
+    }
+}
+
+test "hatch, line brush (XMM angle + blend), texture, cached bitmap, thumbnail, convert" {
+    provide { port_guest_mem.GuestMemSys, MockHost } {
+        let (va, len) = t_alloc(2u64)
+        defer t_free(va, len)
+        let st = GdiplusCState.new()
+
+        // Hatch brush (unaligned output at va + 1)
+        assert gdip_create_hatch_brush(mut st, 53u32, 0xFF00_0000u32, 0xFFFF_FFFFu32, va + 1u64) == GP_INVALID_PARAMETER
+        assert gdip_create_hatch_brush(mut st, 2u32, 0xFF00_0000u32, 0xFFFF_FFFFu32, va + 1u64) == GP_OK
+        let hb = port_guest_mem.GuestMemSys.rd_u64(va + 1u64)
+        assert (hb >> 56u64) == 0u64
+        assert brush_get_kind_by_handle(st, hb) == .Some(BRUSH_TYPE_HATCH)
+        assert gdip_get_hatch_style(st, hb, va + 9u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 9u64) == 2u32
+        assert brush_sample_by_handle(st, hb, std.f32.to_bits(1.0f32), std.f32.to_bits(0.0f32), BrushSampleMode.default()) == .Some(0xFFBF_BFBFu32)
+
+        // Line brush via XMM dispatch (`GdipCreateLineBrushFromRectWithAngle`)
+        let rva = va + 32u64
+        assert guest_wr_rect_f(rva, GpRectF { x: 0.0f32, y: 0.0f32, width: 10.0f32, height: 10.0f32 })
+        let rsp = va + 256u64
+        let out_va = va + 64u64
+        // stack args: 4=scalable(1), 5=wrap(0), 6=out_va
+        assert guest_wr_u64(rsp + 0x20u64, 1u64)
+        assert guest_wr_u64(rsp + 0x28u64, 0u64)
+        assert guest_wr_u64(rsp + 0x30u64, out_va)
+        let args = Win64Args.from_regs_xmm(rva, 0xFF00_0000u64, 0xFFFF_FFFFu64, 0u64, rsp, 0u64, 0u64, 0u64, std.f32.to_bits(0.0f32).to_u64())
+        assert dispatch_by_name_with_host(mut st, "GdipCreateLineBrushFromRectWithAngle", args) == .Some(GP_OK.to_u64())
+        let lb = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert gdip_set_line_wrap_mode(mut st, lb, WRAP_CLAMP) == GP_INVALID_PARAMETER
+        assert gdip_multiply_line_transform(mut st, lb, 0u64, 0u32) == GP_OK
+        assert gdip_set_line_transform(mut st, lb, 0u64) == GP_INVALID_PARAMETER
+        assert gdip_set_line_linear_blend(mut st, lb, 0.5f32, 1.0f32) == GP_OK
+        assert gdip_set_line_sigma_blend(mut st, lb, 0.5f32, 1.0f32) == GP_OK
+        assert gdip_get_line_blend_count(st, lb, va + 80u64) == GP_OK
+        assert t_rd_i32(va + 80u64) > 2i32
+        assert gdip_get_line_colors(st, lb, va + 88u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 88u64) == 0xFF00_0000u32
+
+        // Texture brush + ImageAttributes
+        assert gdip_create_texture(mut st, MOCK_IMG_4X4, 0u32, va + 100u64) == GP_OK
+        let tb = port_guest_mem.GuestMemSys.rd_u64(va + 100u64)
+        assert gdip_get_texture_image(st, tb, va + 108u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(va + 108u64) == MOCK_IMG_CREATED
+        assert gdip_create_texture_ia(mut st, MOCK_IMG_4X4, MOCK_ATTR_INVERT, 0.0f32, 0.0f32, 2.0f32, 2.0f32, va + 116u64) == GP_OK
+        let tb2 = port_guest_mem.GuestMemSys.rd_u64(va + 116u64)
+        assert gdip_get_texture_wrap_mode(st, tb2, va + 124u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 124u64) == WRAP_CLAMP
+        assert gdip_scale_texture_transform(mut st, tb, 2.0f32, 2.0f32, 0u32) == GP_OK
+        assert gdip_get_texture_transform(st, tb, MOCK_MAT_ID) == GP_OK
+
+        // CachedBitmap & Thumbnail & BitmapConvertFormat
+        assert gdip_create_cached_bitmap(mut st, MOCK_IMG_4X4, MOCK_GFX, va + 132u64) == GP_OK
+        let cb = port_guest_mem.GuestMemSys.rd_u64(va + 132u64)
+        assert gdip_draw_cached_bitmap(st, MOCK_GFX, cb, 0i32, 0i32) == GP_OK
+        assert gdip_delete_cached_bitmap(mut st, cb) == GP_OK
+        assert gdip_get_image_thumbnail(st, MOCK_IMG_GRAY16, 4u32, 4u32, va + 140u64, 0u64, 0u64) == GP_OUT_OF_MEMORY
+        assert gdip_get_image_thumbnail(st, MOCK_IMG_4X4, 4u32, 4u32, va + 140u64, 0xDEADu64, 0u64) == GP_ABORTED
+        assert gdip_get_image_thumbnail(st, MOCK_IMG_4X4, 4u32, 4u32, va + 140u64, 0u64, 0u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(va + 140u64) == MOCK_IMG_CREATED
+        assert gdip_bitmap_convert_format(MOCK_IMG_4X4, PIXEL_FORMAT_16BPP_RGB565, 1u32, 0u32, 0u64, 0.0f32) == GP_OK
+        assert gdip_bitmap_convert_format(MOCK_IMG_4X4, PIXEL_FORMAT_8BPP_INDEXED, 9u32, 3u32, 0u64, 50.0f32) == GP_INVALID_PARAMETER
+        let pal_va = va + 512u64
+        assert guest_wr_u32(pal_va, 0u32) // flags
+        assert guest_wr_u32(pal_va + 4u64, 2u32) // count
+        assert guest_wr_u32(pal_va + 8u64, 0xFF00_0000u32)
+        assert guest_wr_u32(pal_va + 12u64, 0xFFFF_FFFFu32)
+        assert gdip_bitmap_convert_format(MOCK_IMG_4X4, PIXEL_FORMAT_8BPP_INDEXED, 9u32, 0u32, pal_va, 50.0f32) == GP_OK
+
+        st.destroy_with_host()
+    }
+}
+
+test "paths, iterators, custom caps, pens, outline, and shape drawing" {
+    provide { port_guest_mem.GuestMemSys, MockHost } {
+        let (va, len) = t_alloc(2u64)
+        defer t_free(va, len)
+        let st = GdiplusCState.new()
+
+        // CreatePath2 with a closed triangle at unaligned offset
+        let pts_va = va + 1u64
+        let tys_va = va + 33u64
+        assert guest_wr_point_f(pts_va, GpPointF { x: 0.0f32, y: 0.0f32 })
+        assert guest_wr_point_f(pts_va + 8u64, GpPointF { x: 10.0f32, y: 0.0f32 })
+        assert guest_wr_point_f(pts_va + 16u64, GpPointF { x: 0.0f32, y: 10.0f32 })
+        assert guest_wr_u8(tys_va, PT_START)
+        assert guest_wr_u8(tys_va + 1u64, PT_LINE)
+        assert guest_wr_u8(tys_va + 2u64, PT_LINE | PT_CLOSE)
+        assert gdip_create_path2(mut st, pts_va, tys_va, 3i32, 0u32, va + 64u64) == GP_OK
+        let ph = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+
+        assert gdip_is_visible_path_point(st, ph, 2.0f32, 2.0f32, 0u64, va + 72u64) == GP_OK
+        assert t_rd_i32(va + 72u64) == 1i32
+        assert gdip_is_visible_path_point(st, ph, 9.0f32, 9.0f32, 0u64, va + 72u64) == GP_OK
+        assert t_rd_i32(va + 72u64) == 0i32
+        assert gdip_add_path_arc(mut st, ph, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 0.0f32, 90.0f32) == GP_OK
+        assert gdip_set_path_marker(mut st, ph) == GP_OK
+
+        // PathIterator
+        assert gdip_create_path_iter(mut st, va + 80u64, ph) == GP_OK
+        let it = port_guest_mem.GuestMemSys.rd_u64(va + 80u64)
+        assert gdip_path_iter_get_subpath_count(st, it, va + 88u64) == GP_OK
+        assert t_rd_i32(va + 88u64) >= 1i32
+        assert gdip_path_iter_has_curve(st, it, va + 92u64) == GP_OK
+        assert t_rd_i32(va + 92u64) == 1i32
+        assert gdip_path_iter_next_subpath(mut st, it, va + 96u64, va + 100u64, va + 104u64, va + 108u64) == GP_OK
+        assert t_rd_i32(va + 96u64) == 3i32
+        assert t_rd_i32(va + 108u64) == 1i32
+        assert gdip_path_iter_rewind(mut st, it) == GP_OK
+        assert gdip_delete_path_iter(mut st, it) == GP_OK
+
+        // CustomLineCap, Pen2, WidenPath, WindingModeOutline, Draw/Fill
+        assert gdip_create_custom_line_cap(mut st, ph, 0u64, 0u32, 1.0f32, va + 120u64) == GP_OK
+        let cap = port_guest_mem.GuestMemSys.rd_u64(va + 120u64)
+        assert gdip_set_custom_line_cap_width_scale(mut st, cap, 2.0f32) == GP_OK
+        assert gdip_create_pen2(mut st, MOCK_SOLID_RED, 2.0f32, UNIT_PIXEL, va + 128u64) == GP_OK
+        let pen = port_guest_mem.GuestMemSys.rd_u64(va + 128u64)
+        assert gdip_set_pen_custom_start_cap(mut st, pen, cap) == GP_OK
+        assert gdip_set_pen_dash_style(mut st, pen, 1u32) == GP_OK
+        assert gdip_set_pen_line_join(mut st, pen, 2u32) == GP_OK
+        assert gdip_fill_path(st, MOCK_GFX, MOCK_SOLID_RED, ph) == GP_OK
+        assert gdip_draw_path(st, MOCK_GFX, pen, ph) == GP_OK
+        assert gdip_draw_polygon(st, MOCK_GFX, pen, pts_va, 3i32) == GP_OK
+        assert gdip_fill_polygon2(st, MOCK_GFX, MOCK_SOLID_RED, pts_va, 3i32) == GP_OK
+        assert gdip_widen_path(mut st, ph, pen, MOCK_MAT_ID, 0.25f32) == GP_OK
+        assert gdip_winding_mode_outline(mut st, MOCK_BASE_PATH, MOCK_MAT_ID, 0.25f32) == GP_OK
+        // Cross-module path_append_outlines
+        assert path_append_outlines(mut st, ph, PathSnapshot {
+            fill_mode: 0u32, new_figure: true
+            xs_bits: [std.f32.to_bits(0.0f32), std.f32.to_bits(1.0f32)]
+            ys_bits: [std.f32.to_bits(0.0f32), std.f32.to_bits(1.0f32)]
+            types: [PT_START, PT_LINE]
+        }) == GP_OK
+        st.destroy_with_host()
+    }
+}
+
+test "regions, RgnData 0xdbc01002 roundtrip, clipping, and FillRegion" {
+    provide { port_guest_mem.GuestMemSys, MockHost } {
+        let (va, len) = t_alloc(2u64)
+        defer t_free(va, len)
+        let st = GdiplusCState.new()
+
+        let r1_va = va + 1u64
+        let r2_va = va + 17u64
+        assert guest_wr_rect_f(r1_va, GpRectF { x: 0.0f32, y: 0.0f32, width: 10.0f32, height: 10.0f32 })
+        assert guest_wr_rect_f(r2_va, GpRectF { x: 5.0f32, y: 5.0f32, width: 10.0f32, height: 10.0f32 })
+        assert gdip_create_region_rect(mut st, r1_va, va + 40u64) == GP_OK
+        let h1 = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+        assert gdip_combine_region_rect(mut st, h1, r2_va, COMBINE_UNION) == GP_OK
+        assert gdip_is_visible_region_point_i(st, h1, 12i32, 12i32, 0u64, va + 48u64) == GP_OK
+        assert t_rd_i32(va + 48u64) == 1i32
+        assert gdip_is_visible_region_point_i(st, h1, 12i32, 1i32, 0u64, va + 48u64) == GP_OK
+        assert t_rd_i32(va + 48u64) == 0i32
+
+        // Serialize & insufficient-buffer quirk (writes available size, not required)
+        assert gdip_get_region_data_size(st, h1, va + 52u64) == GP_OK
+        let sz = port_guest_mem.GuestMemSys.rd_u32(va + 52u64)
+        assert sz == 60u32
+        assert gdip_get_region_data(st, h1, va + 100u64, 12u32, va + 56u64) == GP_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 56u64) == 12u32
+        assert gdip_get_region_data(st, h1, va + 100u64, sz, va + 56u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 56u64) == sz
+        assert gdip_create_region_rgn_data(mut st, va + 100u64, sz.cast_signed(), va + 64u64) == GP_OK
+        let h2 = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+        assert gdip_is_equal_region(st, h1, h2, MOCK_GFX, va + 72u64) == GP_OK
+        assert t_rd_i32(va + 72u64) == 1i32
+
+        // Clipping & FillRegion
+        assert gdip_set_clip_region(mut st, MOCK_GFX, h1, COMBINE_REPLACE) == GP_OK
+        assert gdip_translate_clip_i(mut st, MOCK_GFX, 1i32, 0i32) == GP_OK
+        assert gdip_is_visible_point_i(st, MOCK_GFX, 0i32, 0i32, va + 76u64) == GP_OK
+        assert t_rd_i32(va + 76u64) == 0i32
+        assert gdip_is_visible_point_i(st, MOCK_GFX, 2i32, 2i32, va + 76u64) == GP_OK
+        assert t_rd_i32(va + 76u64) == 1i32
+        assert gdip_fill_region(st, MOCK_GFX, MOCK_SOLID_RED, h1) == GP_OK
+        assert gdip_fill_region(st, MOCK_GFX_REC, MOCK_SOLID_RED, h1) == GP_OK
+        assert gdip_get_region_hrgn(st, h1, 0u64, va + 80u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(va + 80u64) == MOCK_HRGN
+        assert gdip_create_region_hrgn(mut st, MOCK_HRGN, va + 88u64) == GP_OK
+        assert region_replace_ranges(mut st, h2, [GpRectF { x: 1.0f32, y: 1.0f32, width: 2.0f32, height: 2.0f32 }]) == GP_OK
+        assert region_get_scans(st, h2, mat_identity()).is_some()
+
+        // Overflow-safe contour_edge_x on extreme i32 endpoints
+        let ex = contour_edge_x(GdiPoint { x: -1_000_000_000i32, y: 0i32 }, GdiPoint { x: 1_000_000_000i32, y: 1_000_000_000i32 }, 500_000_000i32)
+        assert ex == 0i32
+
+        assert gdip_delete_region(mut st, h1) == GP_OK
+        assert gdip_delete_region(mut st, h2) == GP_OK
+        st.destroy_with_host()
+    }
+}
+
+test "properties, ImageItemData, metafiles, WMF/WMFC, and device DC lease" {
+    provide { port_guest_mem.GuestMemSys, MockHost } {
+        let (va, len) = t_alloc(2u64)
+        defer t_free(va, len)
+        let st = GdiplusCState.new()
+
+        // GIF, TIFF, PNG parsing
+        let gif = t_make_gif()
+        let gp = parse_properties_from_bytes(gif.view_of(), GUID_GIF, 0u32)
+        assert gp.items.len() == 6u64
+        assert gp.items[0].id == 0x5100u32
+        assert gp.source.len() == 1u64
+        let tiff = t_make_tiff_be()
+        let tp0 = parse_properties_from_bytes(tiff.view_of(), GUID_TIFF, 0u32)
+        assert tp0.items.len() == 3u64
+        let tp1 = parse_properties_from_bytes(tiff.view_of(), GUID_TIFF, 1u32)
+        assert tp1.items.len() == 1u64
+        let png = t_make_png()
+        let pp = parse_properties_from_bytes(png.view_of(), GUID_PNG, 0u32)
+        assert pp.items.len() == 5u64
+        assert pp.source.len() == 2u64
+
+        // Property API on GIF (lazy loaded from host) & ICON rejection
+        assert gdip_get_property_count(mut st, MOCK_IMG_GIF, va + 1u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 1u64) == 6u32
+        assert gdip_get_property_size(mut st, MOCK_IMG_GIF, va + 8u64, va + 12u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 8u64) == 24u32 * 6u32 + 22u32
+        // ImageItemData enumeration
+        let item_va = va + 33u64
+        let desc_va = va + 96u64
+        let data_va = va + 128u64
+        assert guest_wr_u32(item_va, 40u32)
+        assert guest_wr_u64(item_va + 8u64, desc_va)
+        assert guest_wr_u32(item_va + 16u64, 11u32)
+        assert guest_wr_u64(item_va + 24u64, data_va)
+        assert guest_wr_u32(item_va + 32u64, 16u32)
+        assert gdip_find_first_image_item(mut st, MOCK_IMG_GIF, item_va) == GP_OK
+        assert gdip_get_image_item_data(mut st, MOCK_IMG_GIF, item_va) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u8(data_va + 1u64) == 7u8
+        assert gdip_find_next_image_item(mut st, MOCK_IMG_GIF, item_va) == GP_PROPERTY_NOT_FOUND
+        // Set/Remove property on 4x4 BMP vs ICON
+        let prop_va = va + 160u64
+        assert guest_wr_u32(va + 200u64, 0x1234_5678u32)
+        assert guest_wr_u32(prop_va, 0x9999u32)
+        assert guest_wr_u32(prop_va + 4u64, 4u32)
+        assert guest_wr_u16(prop_va + 8u64, 4u16)
+        assert guest_wr_u64(prop_va + 16u64, va + 200u64)
+        assert gdip_set_property_item(mut st, MOCK_IMG_ICON, prop_va) == GP_PROPERTY_NOT_SUPPORTED
+        assert gdip_set_property_item(mut st, MOCK_IMG_4X4, prop_va) == GP_OK
+        assert gdip_remove_property_item(mut st, MOCK_IMG_4X4, 0x9999u32) == GP_OK
+
+        // Metafiles: EMF, EMF+ Only, header, GetHemfFromMetafile, EmfToWmfBits, WMF, WMFC
+        assert gdip_create_metafile_from_emf(mut st, MOCK_HEMF_PLAIN, 0i32, va + 220u64) == GP_OK
+        let mf = port_guest_mem.GuestMemSys.rd_u64(va + 220u64)
+        // Metafile property status rules
+        assert gdip_get_property_count(mut st, mf, va + 228u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 228u64) == 0u32
+        assert gdip_get_property_id_list(mut st, mf, 0u32, va + 228u64) == GP_NOT_IMPLEMENTED
+        assert gdip_set_property_item(mut st, mf, prop_va) == GP_PROPERTY_NOT_SUPPORTED
+        assert gdip_get_metafile_header_from_metafile(st, mf, va + 256u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 256u64) == 3u32
+        assert gdip_get_metafile_down_level_rasterization_limit(st, mf, va + 400u64) == GP_WRONG_STATE
+        assert gdip_get_image_thumbnail(st, mf, 16u32, 16u32, va + 408u64, 0u64, 0u64) == GP_OK
+        assert gdip_get_hemf_from_metafile(mut st, mf, va + 416u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(va + 416u64) == MOCK_HEMF_PLAIN
+        assert gdip_get_metafile_header_from_metafile(st, mf, va + 256u64) == GP_INVALID_PARAMETER
+        assert gdip_emf_to_wmf_bits(MOCK_HEMF_PLUS_ONLY, 0u32, 0u64, 8i32, 0i32) == 0u32
+        assert gdip_emf_to_wmf_bits(MOCK_HEMF_PLAIN, 0u32, 0u64, 8i32, 0i32) > 0u32
+
+        // Stream, File, WMF, WMFFile, WMFC roundtrip
+        assert gdip_create_metafile_from_stream(mut st, MOCK_STREAM, va + 424u64) == GP_OK
+        let fn_va = va + 500u64
+        t_write_wstr(fn_va, "test.wmf")
+        let ph22 = t_make_placeable_hdr()
+        assert guest_wr_bytes(va + 540u64, ph22.view_of())
+        assert gdip_create_metafile_from_wmf_file(mut st, fn_va, va + 540u64, va + 432u64) == GP_OK
+        let wmf_h = port_guest_mem.GuestMemSys.rd_u64(va + 432u64)
+        assert gdip_get_metafile_header_from_metafile(st, wmf_h, va + 256u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 256u64) == 2u32
+        assert metafile_get_enhanced_bits(mut st, wmf_h).is_ok()
+
+        let emf_orig = t_make_emf(false)
+        let wmfc = t_make_wmfc(emf_orig.view_of())
+        let .Ok(restored) = win_metafile_to_emf(wmfc.view_of(), [960i32, 960i32], [254i32, 254i32], [8i32, 0i32, 0i32]) else {
+            assert false
+            return
+        }
+        assert restored.len() == emf_orig.len()
+
+        // Recording lifecycle
+        let .Ok(rec_h) = metafile_begin_recording(mut st, 4u32, GpRectF { x: 0.0f32, y: 0.0f32, width: 10.0f32, height: 10.0f32 }, 96.0f32, 96.0f32, [96i32, 96i32], 1u32) else {
+            assert false
+            return
+        }
+        assert gdip_set_metafile_down_level_rasterization_limit(mut st, rec_h, 5u32) == GP_INVALID_PARAMETER
+        assert gdip_set_metafile_down_level_rasterization_limit(mut st, rec_h, 150u32) == GP_OK
+        assert gdip_get_metafile_down_level_rasterization_limit(st, rec_h, va + 440u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(va + 440u64) == 150u32
+        assert metafile_finish_recording(mut st, rec_h, t_make_emf(true)) == GP_OK
+        assert metafile_dispose(mut st, rec_h) == .Some(GP_OK)
+
+        // Basic & Device DC lease
+        assert gdip_reset_page_transform(st, MOCK_GFX) == GP_OK
+        assert gdip_create_from_hwnd_icm(MOCK_HWND, va + 448u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(va + 448u64) == MOCK_GFX
+        assert gdip_get_nearest_color(st, MOCK_GFX, va + 456u64) == GP_OK
+        assert gdip_get_dc(mut st, MOCK_GFX, va + 464u64) == GP_OK
+        assert port_guest_mem.GuestMemSys.rd_u64(va + 464u64) == MOCK_HDC
+        assert gdip_get_dc(mut st, MOCK_GFX, va + 464u64) == GP_OBJECT_BUSY
+        assert gdip_release_dc(mut st, MOCK_GFX, MOCK_HDC) == GP_OK
+
+        st.destroy_with_host()
+    }
+}

@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Image metadata parsing (GIF, TIFF, JPEG, PNG) and Win64 `PropertyItem` /
+// `ImageItemData` marshalling.
+// Ported from `crates/win32-rt/src/misc/gdiplus/properties.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/gdiplus/{image,tests/image}.c` and
+// `include/gdiplusimaging.h`.
+// Copyright (C) 2007 Google (Evan Stade), 2012, 2016 Dmitry Timoshkov
+// and the Wine authors.
+namespace win32_gdiplus_c
+
+priv const PROP_HEADER: u64 = 24u64
+priv const PROP_BYTE: u16 = 1u16
+priv const PROP_ASCII: u16 = 2u16
+priv const PROP_SHORT: u16 = 3u16
+priv const PROP_LONG: u16 = 4u16
+priv const PROP_RATIONAL: u16 = 5u16
+priv const PROP_FRAME_DELAY: u16 = 0x5100u16
+priv const PROP_LOOP_COUNT: u16 = 0x5101u16
+priv const PROP_GLOBAL_PALETTE: u16 = 0x5102u16
+priv const PROP_INDEX_BG: u16 = 0x5103u16
+priv const PROP_INDEX_TRANSPARENT: u16 = 0x5104u16
+priv const PROP_USER_COMMENT: u16 = 0x9286u16
+
+priv const IMG_ITEM_SIZE: u64 = 40u64
+priv const IMG_ITEM_AFTER_HEADER: u32 = 0u32
+priv const IMG_ITEM_AFTER_PALETTE: u32 = 1u32
+priv const IMG_ITEM_AFTER_BITS: u32 = 2u32
+priv const SOURCE_ITEM_OVERHEAD: u64 = 40u64
+
+priv const JPEG_ZIGZAG: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64
+    27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64
+]
+
+pub struct PropertyEntry {
+    pub id: u32
+    pub kind: u16
+    pub data: Vec<u8>
+    pub edited: bool
+}
+
+pub fn PropertyEntry.clone_data(p: PropertyEntry) -> PropertyEntry {
+    PropertyEntry { id: p.id, kind: p.kind, data: p.data.clone(), edited: p.edited }
+}
+
+pub struct SourceItemEntry {
+    pub description: [u8; 11]
+    pub position: u32
+    pub data: Vec<u8>
+}
+
+pub fn SourceItemEntry.clone_data(s: SourceItemEntry) -> SourceItemEntry {
+    SourceItemEntry { description: s.description, position: s.position, data: s.data.clone() }
+}
+
+pub struct PropertiesObj {
+    pub items: Vec<PropertyEntry>
+    pub bytes: u64
+    pub source: Vec<SourceItemEntry>
+    pub source_bytes: u64
+    pub raw_format: port_bytes.Guid
+    pub source_frame: u32
+}
+
+pub fn PropertiesObj.empty(raw_format: port_bytes.Guid, frame: u32) -> PropertiesObj {
+    PropertiesObj {
+        items: [], bytes: 0u64
+        source: [], source_bytes: 0u64
+        raw_format, source_frame: frame
+    }
+}
+
+pub fn PropertiesObj.clone_data(p: PropertiesObj) -> PropertiesObj {
+    let items = Vec.with_capacity<PropertyEntry>(p.items.len())
+    for i in 0u64..p.items.len() { items.push(PropertyEntry.clone_data(p.items[i])) }
+    let source = Vec.with_capacity<SourceItemEntry>(p.source.len())
+    for i in 0u64..p.source.len() { source.push(SourceItemEntry.clone_data(p.source[i])) }
+    PropertiesObj {
+        items: move items, bytes: p.bytes
+        source: move source, source_bytes: p.source_bytes
+        raw_format: p.raw_format, source_frame: p.source_frame
+    }
+}
+
+priv fn prop_unit_size(kind: u16) -> Option<u64> {
+    match kind {
+        1u16 | 2u16 | 6u16 | 7u16 => .Some(1u64)
+        3u16 | 8u16 => .Some(2u64)
+        4u16 | 9u16 | 11u16 => .Some(4u64)
+        5u16 | 10u16 | 12u16 => .Some(8u64)
+        _ => .None
+    }
+}
+
+priv fn prop_swap_words(kind: u16, mut value: Vec<u8>) {
+    let width: u64 = match kind {
+        3u16 | 8u16 => 2u64
+        4u16 | 5u16 | 9u16 | 10u16 | 11u16 => 4u64
+        12u16 => 8u64
+        _ => 1u64
+    }
+    if width <= 1u64 { return }
+    let pos: u64 = 0u64
+    let n = value.len()
+    while pos + width <= n {
+        let lo = pos
+        let hi = pos + width - 1u64
+        while lo < hi {
+            let tmp = value[lo]
+            value[lo] = value[hi]
+            value[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+        pos += width
+    }
+}
+
+priv fn slice_eq_ascii(b: [u8], off: u64, s: str) -> bool {
+    let n = s.len()
+    if off + n > b.len() { return false }
+    for i in 0u64..n {
+        if b[off + i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn png_text_tag(b: [u8], start: u64, len: u64) -> Option<u16> {
+    if len == 5u64 && slice_eq_ascii(b, start, "Title") { return .Some(0x0320u16) }
+    if len == 6u64 && slice_eq_ascii(b, start, "Author") { return .Some(0x013Bu16) }
+    if len == 11u64 && slice_eq_ascii(b, start, "Description") { return .Some(0x010Eu16) }
+    if len == 9u64 && slice_eq_ascii(b, start, "Copyright") { return .Some(0x8298u16) }
+    if len == 8u64 && slice_eq_ascii(b, start, "Software") { return .Some(0x0131u16) }
+    if len == 6u64 && slice_eq_ascii(b, start, "Source") { return .Some(0x0110u16) }
+    if len == 7u64 && slice_eq_ascii(b, start, "Comment") { return .Some(PROP_USER_COMMENT) }
+    .None
+}
+
+priv fn meta_add_source(mut props: PropertiesObj, desc: [u8], position: u32, payload: [u8]) {
+    if desc.len() > 11u64 { return }
+    let bytes = props.source_bytes + SOURCE_ITEM_OVERHEAD + payload.len()
+    if bytes + props.bytes > MAX_OWNED_BYTES { return }
+    let arr = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..desc.len() { arr[i] = desc[i] }
+    let data = Vec.with_capacity<u8>(payload.len())
+    vec_push_slice(mut data, payload)
+    props.source.push(SourceItemEntry { description: arr, position, data: move data })
+    props.source_bytes = bytes
+}
+
+priv fn meta_add_prop(mut props: PropertiesObj, mut seen: Set<u16>, id: u16, kind: u16, data: [u8], big_endian: bool) {
+    if seen.contains(id) || data.is_empty() { return }
+    let nul = kind == PROP_ASCII && data[data.len() - 1u64] != 0u8
+    let len = data.len() + if nul { 1u64 } else { 0u64 }
+    let bytes = props.bytes + PROP_HEADER + len
+    if bytes + props.source_bytes > MAX_OWNED_BYTES { return }
+    let val = Vec.with_capacity<u8>(len)
+    vec_push_slice(mut val, data)
+    if nul { val.push(0u8) }
+    if big_endian { prop_swap_words(kind, mut val) }
+    let _ = seen.insert(id)
+    props.items.push(PropertyEntry { id: id.to_u32(), kind, data: move val, edited: false })
+    props.bytes = bytes
+}
+
+priv fn gif_table_size(flags: u8) -> u64 {
+    if (flags & 0x80u8) == 0u8 { 0u64 } else { 6u64 << (flags & 7u8).to_u32() }
+}
+
+priv fn parse_gif(src: [u8], mut props: PropertiesObj, mut seen: Set<u16>) {
+    let n = src.len()
+    if n < 13u64 { return }
+    if !slice_eq_ascii(src, 0u64, "GIF87a") && !slice_eq_ascii(src, 0u64, "GIF89a") { return }
+    let pal_len = gif_table_size(src[10])
+    if 13u64 + pal_len > n { return }
+    let pos = 13u64 + pal_len
+    let delays: Vec<u8> = []
+    let delay: u32 = 0u32
+    let has_loops = false
+    let loop_lo: u8 = 1u8
+    let loop_hi: u8 = 0u8
+    let has_comment = false
+    let comment: Vec<u8> = []
+    let has_trans = false
+    let trans_idx: u8 = 0u8
+    loop {
+        if pos >= n { return }
+        let b = src[pos]
+        pos += 1u64
+        if b == 0x3Bu8 {
+            break
+        } else if b == 0x2Cu8 {
+            if pos + 9u64 > n { return }
+            let lct = gif_table_size(src[pos + 8u64])
+            pos += 9u64
+            if pos + lct + 1u64 > n { return }
+            pos += lct + 1u64
+            loop {
+                if pos >= n { return }
+                let blen = src[pos].to_u64()
+                pos += 1u64
+                if blen == 0u64 { break }
+                if pos + blen > n { return }
+                pos += blen
+            }
+            vec_push_u32_le(mut delays, delay)
+        } else if b == 0x21u8 {
+            if pos >= n { return }
+            let label = src[pos]
+            pos += 1u64
+            let part: u64 = 0u64
+            let app_off: u64 = 0u64
+            let has_app = false
+            let payload: Vec<u8> = []
+            loop {
+                if pos >= n { return }
+                let blen = src[pos].to_u64()
+                pos += 1u64
+                if blen == 0u64 { break }
+                if pos + blen > n { return }
+                let bstart = pos
+                pos += blen
+                if label == 0xF9u8 && part == 0u64 && blen == 4u64 {
+                    delay = (src[bstart + 1u64].to_u32()) | (src[bstart + 2u64].to_u32() << 8u32)
+                    if delays.is_empty() && (src[bstart] & 1u8) != 0u8 {
+                        has_trans = true
+                        trans_idx = src[bstart + 3u64]
+                    }
+                } else if label == 0xFFu8 && part == 0u64 && blen == 11u64 {
+                    has_app = true
+                    app_off = bstart
+                } else if label == 0xFFu8 && has_app {
+                    vec_push_slice(mut payload, src[bstart..bstart + blen])
+                } else if label == 0xFEu8 && !has_comment {
+                    vec_push_slice(mut payload, src[bstart..bstart + blen])
+                }
+                part += 1u64
+            }
+            if has_app {
+                let ppos = if delays.is_empty() { IMG_ITEM_AFTER_HEADER } else { IMG_ITEM_AFTER_BITS }
+                meta_add_source(mut props, src[app_off..app_off + 11u64], ppos, payload.view_of())
+                let is_anim = slice_eq_ascii(src, app_off, "NETSCAPE2.0") || slice_eq_ascii(src, app_off, "ANIMEXTS1.0")
+                if is_anim && !has_loops && payload.len() == 3u64 && payload[0] == 1u8 {
+                    has_loops = true
+                    loop_lo = payload[1]
+                    loop_hi = payload[2]
+                }
+            } else if !payload.is_empty() {
+                has_comment = true
+                comment = move payload
+            }
+        } else {
+            return
+        }
+    }
+    if delays.is_empty() { return }
+    meta_add_prop(mut props, mut seen, PROP_FRAME_DELAY, PROP_LONG, delays.view_of(), false)
+    if has_comment {
+        meta_add_prop(mut props, mut seen, PROP_USER_COMMENT, PROP_ASCII, comment.view_of(), false)
+    }
+    let loop_bytes = [loop_lo, loop_hi]
+    meta_add_prop(mut props, mut seen, PROP_LOOP_COUNT, PROP_SHORT, loop_bytes, false)
+    if pal_len > 0u64 {
+        meta_add_prop(mut props, mut seen, PROP_GLOBAL_PALETTE, PROP_BYTE, src[13u64..13u64 + pal_len], false)
+        meta_add_prop(mut props, mut seen, PROP_INDEX_BG, PROP_BYTE, src[11u64..12u64], false)
+    }
+    if has_trans {
+        let tb = [trans_idx]
+        meta_add_prop(mut props, mut seen, PROP_INDEX_TRANSPARENT, PROP_BYTE, tb, false)
+    }
+}
+
+priv fn tiff_u16(src: [u8], off: u64, big: bool) -> Option<u16> {
+    if big { sl_u16_be(src, off) } else { sl_u16_le(src, off) }
+}
+
+priv fn tiff_u32(src: [u8], off: u64, big: bool) -> Option<u32> {
+    if big { sl_u32_be(src, off) } else { sl_u32_le(src, off) }
+}
+
+priv fn parse_tiff(src: [u8], frame: u32, mut props: PropertiesObj, mut seen: Set<u16>) -> bool {
+    let n = src.len()
+    if n < 8u64 { return false }
+    let big = if src[0] == 0x49u8 && src[1] == 0x49u8 && src[2] == 0x2Au8 && src[3] == 0u8 {
+        false
+    } else if src[0] == 0x4Du8 && src[1] == 0x4Du8 && src[2] == 0u8 && src[3] == 0x2Au8 {
+        true
+    } else {
+        return false
+    }
+    let .Some(current) = tiff_u32(src, 4u64, big) else { return false }
+    let visited: Set<u32> = Set.new()
+    for _ in 0u32..frame {
+        if !visited.insert(current) { return false }
+        let off = current.to_u64()
+        if off < 8u64 || off + 2u64 > n { return false }
+        let .Some(cnt) = tiff_u16(src, off, big) else { return false }
+        let end = off + 2u64 + cnt.to_u64() * 12u64
+        if end > n { return false }
+        current = if end + 4u64 <= n { tiff_u32(src, end, big) ?? 0u32 } else { 0u32 }
+    }
+    if visited.contains(current) { return false }
+    let dirs = [current, 0u32, 0u32]
+    for di in 0u64..3u64 {
+        let doff = dirs[di].to_u64()
+        if doff < 8u64 || doff + 2u64 > n { continue }
+        let .Some(cnt) = tiff_u16(src, doff, big) else { continue }
+        let fstart = doff + 2u64
+        if fstart + cnt.to_u64() * 12u64 > n { continue }
+        for fi in 0u64..cnt.to_u64() {
+            let fo = fstart + fi * 12u64
+            let .Some(id) = tiff_u16(src, fo, big) else { continue }
+            let .Some(kind) = tiff_u16(src, fo + 2u64, big) else { continue }
+            let .Some(count_u) = tiff_u32(src, fo + 4u64, big) else { continue }
+            let .Some(width) = prop_unit_size(kind) else { continue }
+            let .Some(len) = checked_mul64(count_u.to_u64(), width) else { continue }
+            let dstart = if len <= 4u64 {
+                fo + 8u64
+            } else {
+                let .Some(vo) = tiff_u32(src, fo + 8u64, big) else { continue }
+                let vo64 = vo.to_u64()
+                if vo64 > n || len > n - vo64 { continue }
+                vo64
+            }
+            if di == 0u64 && kind == PROP_LONG && count_u == 1u32 {
+                if id == 0x8769u16 {
+                    dirs[1] = tiff_u32(src, dstart, big) ?? 0u32
+                } else if id == 0x8825u16 {
+                    dirs[2] = tiff_u32(src, dstart, big) ?? 0u32
+                }
+            }
+            meta_add_prop(mut props, mut seen, id, kind, src[dstart..dstart + len], big)
+        }
+    }
+    true
+}
+
+priv fn jpeg_decode_table(src: [u8], off: u64, prec: u64) -> Vec<u8> {
+    let table = Vec.zeroed_u8(128u64)
+    for k in 0u64..64u64 {
+        let i = JPEG_ZIGZAG[k]
+        let so = off + k * prec
+        table[2u64 * i] = src[so + prec - 1u64]
+        if prec == 2u64 { table[2u64 * i + 1u64] = src[so] }
+    }
+    move table
+}
+
+priv fn parse_jpeg(src: [u8], mut props: PropertiesObj, mut seen: Set<u16>) {
+    let n = src.len()
+    if n < 2u64 || src[0] != 0xFFu8 || src[1] != 0xD8u8 { return }
+    let pos: u64 = 2u64
+    let has_t0 = false
+    let has_t1 = false
+    let t0: Vec<u8> = []
+    let t1: Vec<u8> = []
+    let exif = false
+    while pos < n {
+        if src[pos] != 0xFFu8 { break }
+        pos += 1u64
+        while pos < n && src[pos] == 0xFFu8 { pos += 1u64 }
+        if pos >= n { return }
+        let marker = src[pos]
+        pos += 1u64
+        if marker == 0xD9u8 || marker == 0xDAu8 { break }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) { continue }
+        let .Some(mlen) = sl_u16_be(src, pos) else { return }
+        pos += 2u64
+        if mlen < 2u16 { return }
+        let slen = (mlen - 2u16).to_u64()
+        if pos + slen > n { return }
+        let sstart = pos
+        let send = pos + slen
+        pos = send
+        if (marker >= 0xE0u8 && marker <= 0xEFu8) || marker == 0xFEu8 {
+            let desc = [marker]
+            meta_add_source(mut props, desc, IMG_ITEM_AFTER_HEADER, src[sstart..send])
+        }
+        if marker == 0xE1u8 && !exif {
+            if slen >= 6u64 && slice_eq_ascii(src, sstart, "Exif") && src[sstart + 4u64] == 0u8 && src[sstart + 5u64] == 0u8 {
+                exif = parse_tiff(src[sstart + 6u64..send], 0u32, mut props, mut seen)
+            }
+        } else if marker == 0xFEu8 {
+            meta_add_prop(mut props, mut seen, PROP_USER_COMMENT, PROP_ASCII, src[sstart..send], false)
+        } else if marker == 0xDBu8 {
+            let sp = sstart
+            while sp < send {
+                let spec = src[sp]
+                sp += 1u64
+                let hi = spec >> 4u8
+                let prec: u64 = if hi == 0u8 { 1u64 } else if hi == 1u8 { 2u64 } else { break }
+                if sp + prec * 64u64 > send { return }
+                let slot = spec & 15u8
+                if slot == 0u8 {
+                    t0 = jpeg_decode_table(src, sp, prec)
+                    has_t0 = true
+                } else if slot == 1u8 {
+                    t1 = jpeg_decode_table(src, sp, prec)
+                    has_t1 = true
+                }
+                sp += prec * 64u64
+            }
+        }
+    }
+    if has_t0 && has_t1 {
+        meta_add_prop(mut props, mut seen, 0x5091u16, PROP_SHORT, t1.view_of(), false)
+        meta_add_prop(mut props, mut seen, 0x5090u16, PROP_SHORT, t0.view_of(), false)
+    }
+}
+
+priv fn push_dec2(mut out: Vec<u8>, v: u8) {
+    out.push(0x30u8 + (v / 10u8) % 10u8)
+    out.push(0x30u8 + (v % 10u8))
+}
+
+priv fn push_u32_be_to(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn parse_png(src: [u8], mut props: PropertiesObj, mut seen: Set<u16>) {
+    let n = src.len()
+    if n < 8u64 || src[0] != 0x89u8 || src[1] != 0x50u8 || src[2] != 0x4Eu8 || src[3] != 0x47u8
+        || src[4] != 0x0Du8 || src[5] != 0x0Au8 || src[6] != 0x1Au8 || src[7] != 0x0Au8
+    {
+        return
+    }
+    let pos: u64 = 8u64
+    let has_res = false
+    let res_off: u64 = 0u64
+    let ppos = IMG_ITEM_AFTER_HEADER
+    let header = false
+    let exif = false
+    while pos < n {
+        let .Some(clen_u) = sl_u32_be(src, pos) else { return }
+        let clen = clen_u.to_u64()
+        if pos + 12u64 + clen > n { return }
+        let ko = pos + 4u64
+        let d_off = pos + 8u64
+        let d_end = d_off + clen
+        pos = d_end + 4u64
+        let k0 = src[ko]
+        if k0 >= 0x61u8 && k0 <= 0x7Au8 && !slice_eq_ascii(src, ko, "fdAT") {
+            meta_add_source(mut props, src[ko..ko + 4u64], ppos, src[d_off..d_end])
+        }
+        if slice_eq_ascii(src, ko, "IHDR") && clen == 13u64 {
+            header = true
+        } else if slice_eq_ascii(src, ko, "PLTE") {
+            ppos = IMG_ITEM_AFTER_PALETTE
+        } else if slice_eq_ascii(src, ko, "IDAT") {
+            ppos = IMG_ITEM_AFTER_BITS
+        } else if slice_eq_ascii(src, ko, "IEND") {
+            break
+        } else if slice_eq_ascii(src, ko, "pHYs") && clen == 9u64 && src[d_off + 8u64] == 1u8 && !has_res {
+            has_res = true
+            res_off = d_off
+        } else if slice_eq_ascii(src, ko, "tEXt") {
+            let nul_i = clen
+            for i in 0u64..clen {
+                if src[d_off + i] == 0u8 {
+                    nul_i = i
+                    break
+                }
+            }
+            if nul_i < clen {
+                if png_text_tag(src, d_off, nul_i) is .Some(id) {
+                    meta_add_prop(mut props, mut seen, id, PROP_ASCII, src[d_off + nul_i + 1u64..d_end], false)
+                }
+            }
+        } else if slice_eq_ascii(src, ko, "tIME") && clen == 7u64 {
+            let year = sl_u16_be(src, d_off) ?? 0u16
+            let mo = src[d_off + 2u64]
+            let dy = src[d_off + 3u64]
+            let hr = src[d_off + 4u64]
+            let mi = src[d_off + 5u64]
+            let se = src[d_off + 6u64]
+            if year <= 9999u16 && mo <= 99u8 && dy <= 99u8 && hr <= 99u8 && mi <= 99u8 && se <= 99u8 {
+                let dt = Vec.with_capacity<u8>(19u64)
+                dt.push(0x30u8 + ((year / 1000u16) % 10u16).to_u8())
+                dt.push(0x30u8 + ((year / 100u16) % 10u16).to_u8())
+                dt.push(0x30u8 + ((year / 10u16) % 10u16).to_u8())
+                dt.push(0x30u8 + (year % 10u16).to_u8())
+                dt.push(0x3Au8)
+                push_dec2(mut dt, mo)
+                dt.push(0x3Au8)
+                push_dec2(mut dt, dy)
+                dt.push(0x20u8)
+                push_dec2(mut dt, hr)
+                dt.push(0x3Au8)
+                push_dec2(mut dt, mi)
+                dt.push(0x3Au8)
+                push_dec2(mut dt, se)
+                meta_add_prop(mut props, mut seen, 0x0132u16, PROP_ASCII, dt.view_of(), false)
+            }
+        } else if slice_eq_ascii(src, ko, "gAMA") && clen == 4u64 {
+            let gamma: Vec<u8> = Vec.with_capacity<u8>(8u64)
+            push_u32_be_to(mut gamma, 100_000u32)
+            vec_push_slice(mut gamma, src[d_off..d_end])
+            meta_add_prop(mut props, mut seen, 0x0301u16, PROP_RATIONAL, gamma.view_of(), true)
+        } else if slice_eq_ascii(src, ko, "cHRM") && clen == 32u64 {
+            let vals: Vec<u8> = Vec.with_capacity<u8>(64u64)
+            for k in 0u64..8u64 {
+                vec_push_slice(mut vals, src[d_off + k * 4u64..d_off + k * 4u64 + 4u64])
+                push_u32_be_to(mut vals, 100_000u32)
+            }
+            let vv = vals.view_of()
+            meta_add_prop(mut props, mut seen, 0x013Eu16, PROP_RATIONAL, vv[0u64..16u64], true)
+            meta_add_prop(mut props, mut seen, 0x013Fu16, PROP_RATIONAL, vv[16u64..64u64], true)
+        } else if slice_eq_ascii(src, ko, "hIST") && clen <= 512u64 && (clen % 2u64) == 0u64 {
+            meta_add_prop(mut props, mut seen, 0x5113u16, PROP_SHORT, src[d_off..d_end], true)
+        } else if slice_eq_ascii(src, ko, "eXIf") && !exif {
+            exif = parse_tiff(src[d_off..d_end], 0u32, mut props, mut seen)
+        }
+    }
+    if header {
+        let one = [1u8]
+        meta_add_prop(mut props, mut seen, 0x5110u16, PROP_BYTE, one, false)
+        if has_res {
+            meta_add_prop(mut props, mut seen, 0x5111u16, PROP_LONG, src[res_off..res_off + 4u64], true)
+            meta_add_prop(mut props, mut seen, 0x5112u16, PROP_LONG, src[res_off + 4u64..res_off + 8u64], true)
+        } else {
+            let z = [0u8, 0u8, 0u8, 0u8]
+            meta_add_prop(mut props, mut seen, 0x5111u16, PROP_LONG, z, true)
+            meta_add_prop(mut props, mut seen, 0x5112u16, PROP_LONG, z, true)
+        }
+    }
+}
+
+pub fn parse_properties_from_bytes(bytes: [u8], raw_format: port_bytes.Guid, frame: u32) -> PropertiesObj {
+    let props = PropertiesObj.empty(raw_format, frame)
+    let seen: Set<u16> = Set.new()
+    if bytes.len() <= MAX_OWNED_BYTES {
+        if raw_format == GUID_TIFF {
+            let _ = parse_tiff(bytes, frame, mut props, mut seen)
+        } else if raw_format == GUID_JPEG {
+            parse_jpeg(bytes, mut props, mut seen)
+        } else if raw_format == GUID_PNG {
+            parse_png(bytes, mut props, mut seen)
+        } else if raw_format == GUID_GIF {
+            parse_gif(bytes, mut props, mut seen)
+        }
+    }
+    move props
+}
+
+// ---------------------------------------------------------------------------
+// Cross-module property lifecycle helpers
+// ---------------------------------------------------------------------------
+
+pub fn init_image_properties_from_bytes(mut st: GdiplusCState, image_h: u64, bytes: [u8], raw_format: port_bytes.Guid, frame: u32) {
+    st.properties.insert(image_h, parse_properties_from_bytes(bytes, raw_format, frame))
+}
+
+pub fn clone_image_properties(mut st: GdiplusCState, src_h: u64, dst_h: u64) {
+    if st.properties.get_view(src_h) is .Some(pv) {
+        st.properties.insert(dst_h, PropertiesObj.clone_data(pv))
+    }
+}
+
+pub fn remove_image_properties(mut st: GdiplusCState, image_h: u64) {
+    let _ = st.properties.remove(image_h)
+}
+
+priv fn ensure_image_props(
+    mut st: GdiplusCState,
+    image_h: u64,
+    mf_status: u32,
+) -> Result<(PropertiesObj, port_bytes.Guid), u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    if image_h == 0u64 { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(info) = GdiplusCHost.image_get_info(image_h) else {
+        if metafile_is_active(st, image_h) { return .Err(mf_status) }
+        return .Err(GP_INVALID_PARAMETER)
+    }
+    if !st.properties.contains(image_h) {
+        let p = match GdiplusCHost.image_get_encoded_source(image_h) {
+            .Some(src) => parse_properties_from_bytes(src.bytes.view_of(), src.raw_format, src.active_frame)
+            .None => PropertiesObj.empty(info.raw_format, 0u32)
+        }
+        st.properties.insert(image_h, move p)
+    }
+    let .Some(pv) = st.properties.get_view(image_h) else { return .Err(GP_GENERIC_ERROR) }
+    .Ok((PropertiesObj.clone_data(pv), info.raw_format))
+}
+
+priv fn prop_write_guest(p: PropertyEntry, hdr_va: u64, data_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(hdr_va, p.id)
+    let _ = guest_wr_u32(hdr_va + 4u64, p.data.len().to_u32())
+    let _ = guest_wr_u16(hdr_va + 8u64, p.kind)
+    let _ = guest_wr_u64(hdr_va + 16u64, data_va)
+    let _ = guest_wr_bytes(data_va, p.data.view_of())
+}
+
+priv fn prop_find_index(props: PropertiesObj, id: u32) -> Option<u64> {
+    for i in 0u64..props.items.len() {
+        if props.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mf_query(invalid: bool) -> u32 {
+    if invalid { GP_INVALID_PARAMETER } else { GP_NOT_IMPLEMENTED }
+}
+
+// ---------------------------------------------------------------------------
+// 11 Property & ImageItemData flat-API exports
+// ---------------------------------------------------------------------------
+
+pub fn gdip_get_property_count(mut st: GdiplusCState, image_h: u64, count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let val: u32 = match ensure_image_props(mut st, image_h, GP_OK) {
+        .Ok((props, _)) => props.items.len().to_u32()
+        .Err(e) => {
+            if e != GP_OK { return e }
+            0u32
+        }
+    }
+    if !guest_buf_ok(count_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_u32(count_va, val)
+    GP_OK
+}
+
+pub fn gdip_get_property_id_list(mut st: GdiplusCState, image_h: u64, count: u32, ids_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let (props, _) = match ensure_image_props(mut st, image_h, mf_query(ids_va == 0u64)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let n = props.items.len()
+    if ids_va == 0u64 || count.to_u64() != n || !guest_buf_ok(ids_va, n, 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u32(ids_va + i * 4u64, props.items[i].id)
+    }
+    GP_OK
+}
+
+pub fn gdip_get_property_item_size(mut st: GdiplusCState, image_h: u64, id: u32, size_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let (props, _) = match ensure_image_props(mut st, image_h, mf_query(size_va == 0u64)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !guest_buf_ok(size_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(i) = prop_find_index(props, id) else { return GP_PROPERTY_NOT_FOUND }
+    let _ = guest_wr_u32(size_va, (PROP_HEADER + props.items[i].data.len()).to_u32())
+    GP_OK
+}
+
+pub fn gdip_get_property_item(mut st: GdiplusCState, image_h: u64, id: u32, size: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let (props, _) = match ensure_image_props(mut st, image_h, mf_query(out_va == 0u64)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let .Some(i) = prop_find_index(props, id) else { return GP_PROPERTY_NOT_FOUND }
+    let need = PROP_HEADER + props.items[i].data.len()
+    if size.to_u64() != need || !guest_buf_ok(out_va, need, 1u64, true) { return GP_INVALID_PARAMETER }
+    prop_write_guest(props.items[i], out_va, out_va + PROP_HEADER)
+    GP_OK
+}
+
+pub fn gdip_get_property_size(mut st: GdiplusCState, image_h: u64, size_va: u64, count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let (props, _) = match ensure_image_props(mut st, image_h, mf_query(size_va == 0u64 || count_va == 0u64)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !guest_buf_ok(size_va, 1u64, 4u64, true) || !guest_buf_ok(count_va, 1u64, 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u32(count_va, props.items.len().to_u32())
+    let _ = guest_wr_u32(size_va, props.bytes.to_u32())
+    GP_OK
+}
+
+pub fn gdip_get_all_property_items(mut st: GdiplusCState, image_h: u64, size: u32, count: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let (props, _) = match ensure_image_props(mut st, image_h, mf_query(out_va == 0u64)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if out_va == 0u64
+        || size.to_u64() != props.bytes
+        || count.to_u64() != props.items.len()
+        || !guest_buf_ok(out_va, props.bytes, 1u64, true)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    if count == 0u32 { return GP_GENERIC_ERROR }
+    let data_va = out_va + PROP_HEADER * count.to_u64()
+    for i in 0u64..props.items.len() {
+        prop_write_guest(props.items[i], out_va + PROP_HEADER * i, data_va)
+        data_va += props.items[i].data.len()
+    }
+    GP_OK
+}
+
+pub fn gdip_set_property_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let mf_rc = if item_va == 0u64 { GP_INVALID_PARAMETER } else { GP_PROPERTY_NOT_SUPPORTED }
+    let (props, fmt) = match ensure_image_props(mut st, image_h, mf_rc) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !guest_buf_ok(item_va, PROP_HEADER, 1u64, false) { return GP_INVALID_PARAMETER }
+    let .Some(id) = guest_rd_u32(item_va) else { return GP_INVALID_PARAMETER }
+    let .Some(len_u) = guest_rd_u32(item_va + 4u64) else { return GP_INVALID_PARAMETER }
+    let .Some(kind) = guest_rd_u16(item_va + 8u64) else { return GP_INVALID_PARAMETER }
+    let .Some(src_va) = guest_rd_u64_raw(item_va + 16u64) else { return GP_INVALID_PARAMETER }
+    if fmt == GUID_ICON { return GP_PROPERTY_NOT_SUPPORTED }
+    let len = len_u.to_u64()
+    let .Some(unit) = prop_unit_size(kind) else { return GP_INVALID_PARAMETER }
+    if len == 0u64 || src_va == 0u64 || (len % unit) != 0u64 { return GP_INVALID_PARAMETER }
+    let idx_opt = prop_find_index(props, id)
+    let old_size: u64 = match idx_opt {
+        .Some(i) => PROP_HEADER + props.items[i].data.len()
+        .None => 0u64
+    }
+    let bytes = props.bytes - old_size + PROP_HEADER + len
+    if bytes + props.source_bytes > MAX_OWNED_BYTES { return GP_OUT_OF_MEMORY }
+    if !guest_buf_ok(src_va, len, 1u64, false) { return GP_INVALID_PARAMETER }
+    let data = Vec.zeroed_u8(len)
+    if !guest_rd_bytes_into(src_va, mut data.items.slice_mut(0u64, len)) { return GP_INVALID_PARAMETER }
+    let entry = PropertyEntry { id, kind, data: move data, edited: true }
+    if idx_opt is .Some(i) {
+        props.items[i] = move entry
+    } else {
+        props.items.push(move entry)
+    }
+    props.bytes = bytes
+    st.properties.insert(image_h, move props)
+    GP_OK
+}
+
+pub fn gdip_remove_property_item(mut st: GdiplusCState, image_h: u64, id: u32) -> u32 needs { GdiplusCHost } {
+    let (props, _) = match ensure_image_props(mut st, image_h, GP_PROPERTY_NOT_SUPPORTED) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if props.items.is_empty() { return GP_GENERIC_ERROR }
+    let .Some(idx) = prop_find_index(props, id) else { return GP_PROPERTY_NOT_FOUND }
+    props.bytes -= PROP_HEADER + props.items[idx].data.len()
+    let kept = Vec.with_capacity<PropertyEntry>(props.items.len() - 1u64)
+    for i in 0u64..props.items.len() {
+        if i != idx { kept.push(PropertyEntry.clone_data(props.items[i])) }
+    }
+    props.items = move kept
+    st.properties.insert(image_h, move props)
+    GP_OK
+}
+
+// `op`: 0 = First, 1 = Next, 2 = Read
+priv fn source_item_impl(mut st: GdiplusCState, image_h: u64, item_va: u64, op: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let mf_rc = if item_va == 0u64 { GP_INVALID_PARAMETER } else { GP_PROPERTY_NOT_SUPPORTED }
+    let (props, fmt) = match ensure_image_props(mut st, image_h, mf_rc) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !guest_buf_ok(item_va, IMG_ITEM_SIZE, 1u64, false)
+        || !guest_buf_ok(item_va, IMG_ITEM_SIZE, 1u64, true)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(sz) = guest_rd_u32(item_va) else { return GP_INVALID_PARAMETER }
+    if sz.to_u64() != IMG_ITEM_SIZE { return GP_INVALID_PARAMETER }
+    let width: u64 = if fmt == GUID_JPEG {
+        1u64
+    } else if fmt == GUID_PNG {
+        4u64
+    } else if fmt == GUID_GIF {
+        11u64
+    } else {
+        return GP_PROPERTY_NOT_SUPPORTED
+    }
+    let .Some(desc_va) = guest_rd_u64_raw(item_va + 8u64) else { return GP_INVALID_PARAMETER }
+    let .Some(desc_sz) = guest_rd_u32(item_va + 16u64) else { return GP_INVALID_PARAMETER }
+    let .Some(data_sz) = guest_rd_u32(item_va + 32u64) else { return GP_INVALID_PARAMETER }
+    let .Some(cookie) = guest_rd_u32(item_va + 36u64) else { return GP_INVALID_PARAMETER }
+    if desc_va == 0u64 { return GP_INVALID_PARAMETER }
+    if desc_sz.to_u64() < width {
+        let _ = guest_wr_u32(item_va + 16u64, width.to_u32())
+        return GP_INSUFFICIENT_BUFFER
+    }
+    if op == 2u32 {
+        if !guest_buf_ok(desc_va, width, 1u64, false) { return GP_INVALID_PARAMETER }
+        let desc = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0u64..width {
+            let .Some(bv) = guest_rd_u8(desc_va + i) else { return GP_INVALID_PARAMETER }
+            desc[i] = bv
+        }
+        let found: Option<u64> = if cookie == 0u32 {
+            let hit: Option<u64> = .None
+            for i in 0u64..props.source.len() {
+                if props.source[i].description == desc {
+                    hit = .Some(i)
+                    break
+                }
+            }
+            hit
+        } else {
+            let idx = cookie.to_u64() - 1u64
+            if idx < props.source.len() && props.source[idx].description == desc { .Some(idx) } else { .None }
+        }
+        let .Some(ei) = found else { return GP_PROPERTY_NOT_FOUND }
+        let entry_len = props.source[ei].data.len()
+        let .Some(data_va) = guest_rd_u64_raw(item_va + 24u64) else { return GP_INVALID_PARAMETER }
+        if data_va != 0u64 {
+            if data_sz.to_u64() < entry_len {
+                let _ = guest_wr_u32(item_va + 32u64, entry_len.to_u32())
+                return GP_INSUFFICIENT_BUFFER
+            }
+            if !guest_buf_ok(data_va, entry_len, 1u64, true) { return GP_INVALID_PARAMETER }
+            if !guest_wr_bytes(data_va, props.source[ei].data.view_of()) { return GP_INVALID_PARAMETER }
+        }
+        let _ = guest_wr_u32(item_va + 32u64, entry_len.to_u32())
+        return GP_OK
+    }
+    let idx: u64 = if op == 0u32 {
+        0u64
+    } else {
+        if cookie == 0u32 { return GP_INVALID_PARAMETER }
+        cookie.to_u64()
+    }
+    if idx >= props.source.len() { return GP_PROPERTY_NOT_FOUND }
+    if !guest_buf_ok(desc_va, width, 1u64, true) { return GP_INVALID_PARAMETER }
+    for i in 0u64..width {
+        let _ = guest_wr_u8(desc_va + i, props.source[idx].description[i])
+    }
+    let _ = guest_wr_u32(item_va + 4u64, props.source[idx].position)
+    let _ = guest_wr_u32(item_va + 16u64, width.to_u32())
+    let _ = guest_wr_u32(item_va + 32u64, props.source[idx].data.len().to_u32())
+    let _ = guest_wr_u32(item_va + 36u64, (idx + 1u64).to_u32())
+    GP_OK
+}
+
+pub fn gdip_find_first_image_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    source_item_impl(mut st, image_h, item_va, 0u32)
+}
+
+pub fn gdip_find_next_image_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    source_item_impl(mut st, image_h, item_va, 1u32)
+}
+
+pub fn gdip_get_image_item_data(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    source_item_impl(mut st, image_h, item_va, 2u32)
+}

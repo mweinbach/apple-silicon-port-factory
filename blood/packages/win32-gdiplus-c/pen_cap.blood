@@ -1,0 +1,976 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ custom line caps, adjustable arrow caps, pen creation/attributes/transforms,
+// and `GdipWindingModeOutline` (`geometry.rs` & `outline.rs`).
+// Ported from `crates/win32-rt/src/misc/gdiplus/{geometry,outline}.rs`.
+// Derived from Wine 12.0-rc2 `dlls/gdiplus/{customlinecap,pen,graphicspath}.c`
+// and `include/gdiplusflat.h`.
+// Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
+namespace win32_gdiplus_c
+
+@derive(Copy, Default, Eq, Show)
+pub struct ArrowSpec {
+    pub height: f32 = 0.0f32
+    pub width: f32 = 0.0f32
+    pub middle: f32 = 0.0f32
+}
+
+pub struct LineCap {
+    pub path: PathData
+    pub arrow: Option<ArrowSpec>
+    pub fill: i32
+    pub base: u32
+    pub inset: f32
+    pub stroke: [u32; 2]
+    pub join: u32
+    pub scale: f32
+}
+
+pub fn LineCap.clone_data(c: LineCap) -> LineCap {
+    LineCap {
+        path: PathData.clone_data(c.path)
+        arrow: c.arrow
+        fill: c.fill
+        base: c.base
+        inset: c.inset
+        stroke: c.stroke
+        join: c.join
+        scale: c.scale
+    }
+}
+
+pub fn line_cap_new(move path: PathData, fill: i32, base: u32, inset: f32) -> LineCap {
+    LineCap {
+        path: move path
+        arrow: .None
+        fill
+        base
+        inset
+        stroke: [0u32, 0u32]
+        join: 0u32
+        scale: 1.0f32
+    }
+}
+
+pub fn line_cap_update_arrow(mut c: LineCap) {
+    let .Some(a) = c.arrow else { return }
+    let p = PathData.new(0u32)
+    let left = GpPointF { x: -a.width * 0.5f32, y: -a.height }
+    let right = GpPointF { x: a.width * 0.5f32, y: -a.height }
+    let tip = GpPointF { x: 0.0f32, y: 0.0f32 }
+    if c.fill != 0i32 {
+        let mid = GpPointF { x: 0.0f32, y: a.middle - a.height }
+        let _ = path_append(mut p, [right, tip, left, mid], PT_LINE, true)
+    } else {
+        let _ = path_append(mut p, [left, tip, right], PT_LINE, false)
+    }
+    c.path = move p
+    c.inset = if a.width == 0.0f32 { 0.0f32 } else { a.height / a.width }
+}
+
+pub fn cap_snapshot(st: GdiplusCState, h: u64) -> Option<LineCap> needs { GdiplusCHost } {
+    if h == 0u64 { return .None }
+    if st.caps.get_view(h) is .Some(cv) {
+        return .Some(LineCap.clone_data(cv))
+    }
+    if GdiplusCHost.cap_get_base(h) is .Some(info) {
+        let c = line_cap_new(PathData.new(0u32), if info.filled { 1i32 } else { 0i32 }, if info.is_arrow { 3u32 } else { 0u32 }, 0.0f32)
+        c.stroke = [info.start_cap, info.end_cap]
+        if info.is_arrow {
+            c.arrow = .Some(ArrowSpec {
+                height: std.f32.from_bits(info.height_bits)
+                width: std.f32.from_bits(info.width_bits)
+                middle: 0.0f32
+            })
+            line_cap_update_arrow(mut c)
+        }
+        return .Some(move c)
+    }
+    .None
+}
+
+priv fn cap_insert_new(
+    mut st: GdiplusCState,
+    move c: LineCap,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let info = match c.arrow {
+        .Some(a) => CustomCapBaseInfo {
+            is_arrow: true
+            height_bits: std.f32.to_bits(a.height)
+            width_bits: std.f32.to_bits(a.width)
+            filled: c.fill != 0i32
+            start_cap: c.stroke[0]
+            end_cap: c.stroke[1]
+        }
+        .None => CustomCapBaseInfo {
+            is_arrow: false, height_bits: 0u32, width_bits: 0u32
+            filled: c.fill != 0i32, start_cap: c.stroke[0], end_cap: c.stroke[1]
+        }
+    }
+    let h = match GdiplusCHost.cap_create_base(info) {
+        .Some(v) if v != 0u64 => v
+        _ => alloc_handle(mut st, OBJ_KIND_CUSTOM_CAP)
+    }
+    if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// Custom line cap & adjustable arrow cap exports
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_custom_line_cap(
+    mut st: GdiplusCState,
+    fill_h: u64,
+    stroke_h: u64,
+    base: u32,
+    inset: f32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let src_h = if stroke_h != 0u64 { stroke_h } else { fill_h }
+    let .Some(p) = path_snapshot(st, src_h) else { return GP_INVALID_PARAMETER }
+    cap_insert_new(mut st, line_cap_new(move p, if fill_h != 0u64 { 1i32 } else { 0i32 }, base, inset), out_va)
+}
+
+pub fn gdip_clone_custom_line_cap(
+    mut st: GdiplusCState,
+    h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    cap_insert_new(mut st, move c, out_va)
+}
+
+pub fn gdip_get_custom_line_cap_type(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, if c.arrow.is_some() { 1u32 } else { 0u32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_custom_line_cap_base_cap(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, c.base) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_custom_line_cap_base_cap(mut st: GdiplusCState, h: u64, base: u32) -> u32 needs { GdiplusCHost } {
+    if base > 3u32 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    c.base = base
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_get_custom_line_cap_stroke_join(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, c.join) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_custom_line_cap_stroke_join(mut st: GdiplusCState, h: u64, join: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    c.join = join
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_get_custom_line_cap_base_inset(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, c.inset) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_custom_line_cap_base_inset(mut st: GdiplusCState, h: u64, inset: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    c.inset = inset
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_get_custom_line_cap_width_scale(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, c.scale) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_custom_line_cap_width_scale(mut st: GdiplusCState, h: u64, scale: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    c.scale = scale
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_get_adjustable_arrow_cap_height(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(a) = c.arrow else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, a.height) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_adjustable_arrow_cap_width(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(a) = c.arrow else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, a.width) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_adjustable_arrow_cap_middle_inset(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(a) = c.arrow else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, a.middle) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_adjustable_arrow_cap_fill_state(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if c.arrow.is_none() { return GP_INVALID_PARAMETER }
+    if !guest_wr_i32(out_va, c.fill) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_adjustable_arrow_cap_fill_state(mut st: GdiplusCState, h: u64, fill: i32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if c.arrow.is_none() { return GP_INVALID_PARAMETER }
+    c.fill = fill
+    line_cap_update_arrow(mut c)
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_set_adjustable_arrow_cap_height(mut st: GdiplusCState, h: u64, v: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(a) = c.arrow else { return GP_INVALID_PARAMETER }
+    c.arrow = .Some(ArrowSpec { height: v, width: a.width, middle: a.middle })
+    line_cap_update_arrow(mut c)
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_set_adjustable_arrow_cap_width(mut st: GdiplusCState, h: u64, v: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(a) = c.arrow else { return GP_INVALID_PARAMETER }
+    c.arrow = .Some(ArrowSpec { height: a.height, width: v, middle: a.middle })
+    line_cap_update_arrow(mut c)
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+pub fn gdip_set_adjustable_arrow_cap_middle_inset(mut st: GdiplusCState, h: u64, v: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(c) = cap_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(a) = c.arrow else { return GP_INVALID_PARAMETER }
+    c.arrow = .Some(ArrowSpec { height: a.height, width: a.width, middle: v })
+    line_cap_update_arrow(mut c)
+    st.caps.insert(h, move c)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// `GpPenObj` & pen exports
+// ---------------------------------------------------------------------------
+
+pub struct GpPenObj {
+    pub brush: GpBrushObj
+    pub brush_handle: u64
+    pub width: f32
+    pub unit: u32
+    pub line_caps: [u32; 2]
+    pub custom_start: Option<LineCap>
+    pub custom_end: Option<LineCap>
+    pub miter: f32
+    pub join: u32
+    pub alignment: u32
+    pub dash_style: u32
+    pub dash_cap: u32
+    pub dash_offset: f32
+    pub dashes: Vec<f32>
+    pub compound: Vec<f32>
+    pub transform: Matrix6
+}
+
+pub fn GpPenObj.clone_data(p: GpPenObj) -> GpPenObj {
+    GpPenObj {
+        brush: GpBrushObj.clone_data(p.brush)
+        brush_handle: p.brush_handle
+        width: p.width
+        unit: p.unit
+        line_caps: p.line_caps
+        custom_start: match p.custom_start { .Some(c) => .Some(LineCap.clone_data(c)), .None => .None }
+        custom_end: match p.custom_end { .Some(c) => .Some(LineCap.clone_data(c)), .None => .None }
+        miter: p.miter
+        join: p.join
+        alignment: p.alignment
+        dash_style: p.dash_style
+        dash_cap: p.dash_cap
+        dash_offset: p.dash_offset
+        dashes: p.dashes.clone()
+        compound: p.compound.clone()
+        transform: p.transform
+    }
+}
+
+priv fn pen_default_with(move brush: GpBrushObj, brush_handle: u64, width: f32, unit: u32) -> GpPenObj {
+    GpPenObj {
+        brush: move brush
+        brush_handle
+        width
+        unit
+        line_caps: [0u32, 0u32]
+        custom_start: .None
+        custom_end: .None
+        miter: 10.0f32
+        join: 0u32
+        alignment: 0u32
+        dash_style: 0u32
+        dash_cap: 0u32
+        dash_offset: 0.0f32
+        dashes: []
+        compound: []
+        transform: mat_identity()
+    }
+}
+
+pub fn pen_snapshot(st: GdiplusCState, h: u64) -> Option<GpPenObj> needs { GdiplusCHost } {
+    if h == 0u64 { return .None }
+    if st.pens.get_view(h) is .Some(pv) {
+        let p = GpPenObj.clone_data(pv)
+        if GdiplusCHost.pen_get_base(h) is .Some(base) {
+            p.width = std.f32.from_bits(base.width_bits)
+            p.unit = base.unit
+            if p.brush is .Solid(_) { p.brush = .Solid(base.color) }
+        }
+        return .Some(move p)
+    }
+    if GdiplusCHost.pen_get_base(h) is .Some(base) {
+        return .Some(pen_default_with(.Solid(base.color), 0u64, std.f32.from_bits(base.width_bits), base.unit))
+    }
+    .None
+}
+
+pub fn gdip_create_pen2(
+    mut st: GdiplusCState,
+    brush_h: u64,
+    width: f32,
+    unit: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let brush = match brush_snapshot(st, brush_h) {
+        .Ok(b) => b
+        .Err(s) => return s
+    }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) || !std.f32.is_finite(width) {
+        return GP_INVALID_PARAMETER
+    }
+    if !(unit == 0u32 || (unit >= 2u32 && unit <= 6u32)) { return GP_INVALID_PARAMETER }
+    let base_color = brush_primary_color(brush)
+    let h = match GdiplusCHost.pen_create_base(base_color, std.f32.to_bits(width), unit) {
+        .Some(v) if v != 0u64 => v
+        _ => alloc_handle(mut st, OBJ_KIND_PEN)
+    }
+    if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+    st.pens.insert(h, pen_default_with(move brush, brush_h, width, unit))
+    GP_OK
+}
+
+pub fn gdip_set_pen_brush_fill(mut st: GdiplusCState, h: u64, brush_h: u64) -> u32 needs { GdiplusCHost } {
+    let brush = match brush_snapshot(st, brush_h) {
+        .Ok(b) => b
+        .Err(_) => return GP_INVALID_PARAMETER
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let color = brush_primary_color(brush)
+    p.brush = move brush
+    p.brush_handle = brush_h
+    let _ = GdiplusCHost.pen_set_base(h, color, std.f32.to_bits(p.width), p.unit)
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_brush_fill(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    brush_insert_new(mut st, move p.brush, out_va)
+}
+
+priv fn set_pen_custom_cap(mut st: GdiplusCState, h: u64, cap_h: u64, is_end: bool) -> u32 needs { GdiplusCHost } {
+    let .Some(cap) = cap_snapshot(st, cap_h) else { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if is_end {
+        p.custom_end = .Some(move cap)
+        p.line_caps[1] = CAP_CUSTOM
+    } else {
+        p.custom_start = .Some(move cap)
+        p.line_caps[0] = CAP_CUSTOM
+    }
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+priv fn get_pen_custom_cap(mut st: GdiplusCState, h: u64, out_va: u64, is_end: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let opt = if is_end { move p.custom_end } else { move p.custom_start }
+    match opt {
+        .Some(cap) => cap_insert_new(mut st, move cap, out_va)
+        .None => {
+            if !guest_wr_u64(out_va, 0u64) { return GP_INVALID_PARAMETER }
+            GP_OK
+        }
+    }
+}
+
+pub fn gdip_set_pen_custom_start_cap(mut st: GdiplusCState, h: u64, cap: u64) -> u32 needs { GdiplusCHost } { set_pen_custom_cap(mut st, h, cap, false) }
+pub fn gdip_set_pen_custom_end_cap(mut st: GdiplusCState, h: u64, cap: u64) -> u32 needs { GdiplusCHost } { set_pen_custom_cap(mut st, h, cap, true) }
+pub fn gdip_get_pen_custom_start_cap(mut st: GdiplusCState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { get_pen_custom_cap(mut st, h, out, false) }
+pub fn gdip_get_pen_custom_end_cap(mut st: GdiplusCState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { get_pen_custom_cap(mut st, h, out, true) }
+
+pub fn gdip_get_pen_start_cap(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, p.line_caps[0]) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_pen_end_cap(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, p.line_caps[1]) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_start_cap(mut st: GdiplusCState, h: u64, cap: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.custom_start = .None
+    p.line_caps[0] = cap
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_set_pen_end_cap(mut st: GdiplusCState, h: u64, cap: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.custom_end = .None
+    p.line_caps[1] = cap
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_miter_limit(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, p.miter) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_miter_limit(mut st: GdiplusCState, h: u64, v: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.miter = v
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_line_join(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, p.join) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_line_join(mut st: GdiplusCState, h: u64, join: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.join = join
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_set_pen_line_cap197819(mut st: GdiplusCState, h: u64, start: u32, end: u32, dash: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.custom_start = .None
+    p.custom_end = .None
+    p.line_caps = [start, end]
+    p.dash_cap = dash
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_dash_cap197819(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, p.dash_cap) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_dash_cap197819(mut st: GdiplusCState, h: u64, cap: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.dash_cap = cap
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_dash_style(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, p.dash_style) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_dash_style(mut st: GdiplusCState, h: u64, style: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if style != 5u32 { p.dashes.clear() }
+    p.dash_style = style
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_dash_offset(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_f32(out_va, p.dash_offset) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_dash_offset(mut st: GdiplusCState, h: u64, offset: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.dash_offset = offset
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+priv fn set_pen_array(mut st: GdiplusCState, h: u64, src_va: u64, count: i32, compound: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if src_va == 0u64 || (compound && (count < 2i32 || (count % 2i32) != 0i32)) {
+        return GP_INVALID_PARAMETER
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if count <= 0i32 || count.to_u64() > MAX_PATH_POINTS { return GP_OUT_OF_MEMORY }
+    let n = count.to_u64()
+    if !guest_buf_ok(src_va, n, 4u64, false) { return GP_INVALID_PARAMETER }
+    let values = Vec.with_capacity<f32>(n)
+    let prev = 0.0f32
+    for i in 0u64..n {
+        let .Some(v) = guest_rd_f32(src_va + i * 4u64) else { return GP_INVALID_PARAMETER }
+        if !std.f32.is_finite(v) { return GP_INVALID_PARAMETER }
+        if compound {
+            if v < prev || v > 1.0f32 { return GP_INVALID_PARAMETER }
+            prev = v
+        } else if v <= 0.0f32 {
+            return GP_INVALID_PARAMETER
+        }
+        values.push(v)
+    }
+    if compound {
+        p.compound = move values
+    } else {
+        p.dashes = move values
+        p.dash_style = 5u32
+    }
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+priv fn get_pen_array(st: GdiplusCState, h: u64, dst_va: u64, count: i32, compound: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if dst_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let vals = if compound { p.compound.view_of() } else { p.dashes.view_of() }
+    if count.to_i64() > vals.len().to_i64() { return GP_INVALID_PARAMETER }
+    if !compound && count < 0i32 { return GP_GENERIC_ERROR }
+    let n = if count > 0i32 { count.to_u64() } else { 0u64 }
+    if !guest_buf_ok(dst_va, n, 4u64, true) { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        if !guest_wr_f32(dst_va + i * 4u64, vals[i]) { return GP_INVALID_PARAMETER }
+    }
+    GP_OK
+}
+
+pub fn gdip_get_pen_dash_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_i32(out_va, p.dashes.len().to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_dash_array(mut st: GdiplusCState, h: u64, src: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { set_pen_array(mut st, h, src, cnt, false) }
+pub fn gdip_get_pen_dash_array(st: GdiplusCState, h: u64, dst: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { get_pen_array(st, h, dst, cnt, false) }
+
+pub fn gdip_get_pen_compound_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_i32(out_va, p.compound.len().to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_compound_array(mut st: GdiplusCState, h: u64, src: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { set_pen_array(mut st, h, src, cnt, true) }
+pub fn gdip_get_pen_compound_array(st: GdiplusCState, h: u64, dst: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { get_pen_array(st, h, dst, cnt, true) }
+
+pub fn gdip_get_pen_mode(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_u32(out_va, p.alignment) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_pen_mode(mut st: GdiplusCState, h: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.alignment = mode
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_pen_transform(st: GdiplusCState, h: u64, matrix: u64) -> u32 needs { GdiplusCHost } {
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if GdiplusCHost.matrix_set(matrix, p.transform) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_set_pen_transform(mut st: GdiplusCState, h: u64, matrix: u64) -> u32 needs { GdiplusCHost } {
+    let .Some(m) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+    if !mat_is_invertible(m) { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.transform = m
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_reset_pen_transform(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    p.transform = mat_identity()
+    st.pens.insert(h, move p)
+    GP_OK
+}
+
+pub fn gdip_multiply_pen_transform(mut st: GdiplusCState, h: u64, matrix: u64, order: u32) -> u32 needs { GdiplusCHost } {
+    let .Some(m) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    match mat_apply_order(p.transform, m, order) {
+        .Ok(nm) => { p.transform = nm; st.pens.insert(h, move p); GP_OK }
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_rotate_pen_transform(mut st: GdiplusCState, h: u64, deg: f32, order: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    match mat_rotate(p.transform, deg, order) {
+        .Ok(nm) => { p.transform = nm; st.pens.insert(h, move p); GP_OK }
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_scale_pen_transform(mut st: GdiplusCState, h: u64, x: f32, y: f32, order: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    match mat_scale(p.transform, x, y, order) {
+        .Ok(nm) => { p.transform = nm; st.pens.insert(h, move p); GP_OK }
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_translate_pen_transform(mut st: GdiplusCState, h: u64, x: f32, y: f32, order: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = pen_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    match mat_translate(p.transform, x, y, order) {
+        .Ok(nm) => { p.transform = nm; st.pens.insert(h, move p); GP_OK }
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `GdipWindingModeOutline` (`outline.rs`, via `GdiplusCHost.normalize_path`)
+// ---------------------------------------------------------------------------
+
+priv fn collinear_pts(a: Vertex, b: Vertex, c: Vertex) -> bool {
+    let x = a.x.to_f64()
+    let y = a.y.to_f64()
+    (b.x.to_f64() - x) * (c.y.to_f64() - y) == (b.y.to_f64() - y) * (c.x.to_f64() - x)
+}
+
+priv fn simplify_figure(entries: [Vertex], span: FigureSpan) -> Vec<Vertex> {
+    let buf: Vec<Vertex> = Vec.with_capacity<Vertex>(span.end - span.start)
+    for i in span.start..span.end {
+        let v = entries[i]
+        while buf.len() >= 2u64 && collinear_pts(buf[buf.len() - 2u64], buf[buf.len() - 1u64], v) {
+            buf.truncate(buf.len() - 1u64)
+        }
+        if buf.is_empty() || buf[buf.len() - 1u64].x != v.x || buf[buf.len() - 1u64].y != v.y {
+            buf.push(v)
+        }
+    }
+    let lo: u64 = 0u64
+    let hi = buf.len()
+    while hi - lo >= 3u64 {
+        if collinear_pts(buf[hi - 1u64], buf[lo], buf[lo + 1u64]) {
+            lo += 1u64
+        } else if collinear_pts(buf[hi - 2u64], buf[hi - 1u64], buf[lo]) {
+            hi -= 1u64
+        } else {
+            break
+        }
+    }
+    if lo == 0u64 && hi == buf.len() { return buf }
+    let out = Vec.with_capacity<Vertex>(hi - lo)
+    for i in lo..hi { out.push(buf[i]) }
+    out
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct FigBox {
+    span_idx: u64 = 0u64
+    lx: f32 = 0.0f32
+    ly: f32 = 0.0f32
+    hx: f32 = 0.0f32
+    hy: f32 = 0.0f32
+}
+
+priv fn figbox_radius(b: FigBox) -> f64 {
+    let m = std.f32.max(std.f32.max(-b.lx, b.hx), std.f32.max(-b.ly, b.hy))
+    m.to_f64()
+}
+
+priv fn figbox_from_verts(idx: u64, vs: [Vertex]) -> FigBox {
+    let lx = std.f32.INFINITY
+    let ly = std.f32.INFINITY
+    let hx = std.f32.NEG_INFINITY
+    let hy = std.f32.NEG_INFINITY
+    for i in 0u64..vs.len() {
+        let v = vs[i]
+        if v.x < lx { lx = v.x }
+        if v.y < ly { ly = v.y }
+        if v.x > hx { hx = v.x }
+        if v.y > hy { hy = v.y }
+    }
+    FigBox { span_idx: idx, lx, ly, hx, hy }
+}
+
+priv fn close_outline_subpath(mut out: PathData, start_opt: Option<u64>) {
+    let .Some(start) = start_opt else { return }
+    if out.entries.len() > start + 1u64 {
+        let s = out.entries[start]
+        let e = out.entries[out.entries.len() - 1u64]
+        if s.x == e.x && s.y == e.y { out.entries.truncate(out.entries.len() - 1u64) }
+    }
+    if out.entries.len() - start < 3u64 {
+        out.entries.truncate(start)
+    } else {
+        let last = out.entries.len() - 1u64
+        out.entries[last].kind = out.entries[last].kind | PT_CLOSE
+    }
+}
+
+priv fn normalize_group(
+    entries: [Vertex],
+    spans: [FigureSpan],
+    boxes: [FigBox],
+    start: u64,
+    end: u64,
+    largest: f64,
+    alternate: bool,
+    mut out: PathData,
+) -> u32 needs { GdiplusCHost } {
+    let exp = 14i32 - std.f64.to_i32_sat(std.f64.floor(std.f64.log2(largest)))
+    let scale = std.f64.exp2(exp.to_f64())
+    let inv_scale = 1.0f64 / scale
+    let segs: Vec<NormPathSeg> = []
+    for k in start..end {
+        let simp = simplify_figure(entries, spans[boxes[k].span_idx])
+        if simp.len() < 3u64 { continue }
+        for i in 0u64..simp.len() {
+            segs.push(NormPathSeg {
+                kind: if i == 0u64 { 0i32 } else { 1i32 }
+                x_bits: (simp[i].x.to_f64() * scale).to_bits()
+                y_bits: (simp[i].y.to_f64() * scale).to_bits()
+            })
+        }
+        segs.push(NormPathSeg { kind: 4i32, x_bits: 0u64, y_bits: 0u64 })
+    }
+    let norm = match GdiplusCHost.normalize_path(segs.view_of(), alternate) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let cur_start: Option<u64> = .None
+    for i in 0u64..norm.len() {
+        let e = norm[i]
+        if e.kind == 0i32 || e.kind == 1i32 {
+            let px = (std.f64.from_bits(e.x_bits) * inv_scale).to_f32()
+            let py = (std.f64.from_bits(e.y_bits) * inv_scale).to_f32()
+            if !std.f32.is_finite(px) || !std.f32.is_finite(py) { return GP_INVALID_PARAMETER }
+            let begin = e.kind == 0i32
+            if begin {
+                close_outline_subpath(mut out, cur_start)
+                cur_start = .None
+            } else if cur_start.is_none() {
+                return GP_GENERIC_ERROR
+            } else if !out.entries.is_empty() {
+                let last = out.entries[out.entries.len() - 1u64]
+                if last.x == px && last.y == py { continue }
+            }
+            if !path_check_reserve(out, 1u64) { return GP_OUT_OF_MEMORY }
+            if begin { cur_start = .Some(out.entries.len()) }
+            out.entries.push(Vertex { x: px, y: py, kind: if begin { PT_START } else { PT_LINE } })
+        } else if e.kind == 4i32 {
+            close_outline_subpath(mut out, cur_start)
+            cur_start = .None
+        } else {
+            return GP_GENERIC_ERROR
+        }
+    }
+    close_outline_subpath(mut out, cur_start)
+    GP_OK
+}
+
+pub fn alternate_contours(flat: PathData) -> Result<PathData, u32> needs { GdiplusCHost } {
+    let largest = 0.0f64
+    let smallest = std.f64.INFINITY
+    for i in 0u64..flat.entries.len() {
+        let v = flat.entries[i]
+        let ty = v.kind & PT_TYPE_MASK
+        if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || (ty != PT_START && ty != PT_LINE) {
+            return .Err(GP_INVALID_PARAMETER)
+        }
+        let rad = std.f32.max(std.f32.abs(v.x), std.f32.abs(v.y)).to_f64()
+        if rad > largest { largest = rad }
+        if rad > 0.0f64 && rad < smallest { smallest = rad }
+    }
+    if largest == 0.0f64 || flat.entries.len() < 3u64 {
+        return .Ok(PathData.new(0u32))
+    }
+    let spans = path_figure_spans(flat.entries.view_of())
+    let boxes: Vec<FigBox> = []
+    for i in 0u64..spans.len() {
+        let simp = simplify_figure(flat.entries.view_of(), spans[i])
+        if simp.len() >= 3u64 {
+            boxes.push(figbox_from_verts(i, simp.view_of()))
+        }
+    }
+    let out = PathData.new(0u32)
+    if boxes.is_empty() { return .Ok(move out) }
+    let alternate = flat.fill == 0u32
+    let range = 16777216.0f64
+    if smallest * range >= largest {
+        let s = normalize_group(flat.entries.view_of(), spans.view_of(), boxes.view_of(), 0u64, boxes.len(), largest, alternate, mut out)
+        return if s == GP_OK { .Ok(move out) } else { .Err(s) }
+    }
+    boxes.sort_by { a, b =>
+        let ra = figbox_radius(a)
+        let rb = figbox_radius(b)
+        if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+    }
+    let prefix: Vec<FigBox> = Vec.with_capacity<FigBox>(boxes.len())
+    let cur = FigBox { span_idx: 0u64, lx: std.f32.INFINITY, ly: std.f32.INFINITY, hx: std.f32.NEG_INFINITY, hy: std.f32.NEG_INFINITY }
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        cur.lx = std.f32.min(cur.lx, b.lx)
+        cur.ly = std.f32.min(cur.ly, b.ly)
+        cur.hx = std.f32.max(cur.hx, b.hx)
+        cur.hy = std.f32.max(cur.hy, b.hy)
+        prefix.push(cur)
+    }
+    let end = boxes.len()
+    while end != 0u64 {
+        let grp_largest = figbox_radius(prefix[end - 1u64])
+        let start = end
+        let grp = FigBox { span_idx: 0u64, lx: std.f32.INFINITY, ly: std.f32.INFINITY, hx: std.f32.NEG_INFINITY, hy: std.f32.NEG_INFINITY }
+        while true {
+            start -= 1u64
+            let b = boxes[start]
+            grp.lx = std.f32.min(grp.lx, b.lx)
+            grp.ly = std.f32.min(grp.ly, b.ly)
+            grp.hx = std.f32.max(grp.hx, b.hx)
+            grp.hy = std.f32.max(grp.hy, b.hy)
+            if start == 0u64 { break }
+            let rest = prefix[start - 1u64]
+            let disjoint = grp.hx < rest.lx || rest.hx < grp.lx || grp.hy < rest.ly || rest.hy < grp.ly
+            if figbox_radius(rest) * range < grp_largest && disjoint { break }
+        }
+        let s = normalize_group(flat.entries.view_of(), spans.view_of(), boxes.view_of(), start, end, grp_largest, alternate, mut out)
+        if s != GP_OK { return .Err(s) }
+        end = start
+    }
+    .Ok(move out)
+}
+
+pub fn gdip_winding_mode_outline(
+    mut st: GdiplusCState,
+    h: u64,
+    matrix: u64,
+    flatness: f32,
+) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !std.f32.is_finite(flatness) || flatness < 0.0f32 { return GP_INVALID_PARAMETER }
+    let m = mat_identity()
+    if matrix != 0u64 {
+        let .Some(mv) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+        if !mat_is_finite(mv) { return GP_INVALID_PARAMETER }
+        m = mv
+    }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    for i in 0u64..p.entries.len() {
+        if !std.f32.is_finite(p.entries[i].x) || !std.f32.is_finite(p.entries[i].y) {
+            return GP_INVALID_PARAMETER
+        }
+    }
+    let flat = match path_flattened(p, m, flatness) {
+        .Ok(f) => f
+        .Err(s) => return s
+    }
+    match alternate_contours(flat) {
+        .Ok(outline) => {
+            outline.fill = p.fill
+            path_store(mut st, h, move outline)
+            GP_OK
+        }
+        .Err(s) => s
+    }
+}

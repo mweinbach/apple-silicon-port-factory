@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ regions, graphics clipping, visibility queries, and `GdipFillRegion`.
+// Ported from `crates/win32-rt/src/misc/gdiplus/region.rs`.
+// Semantics adapted from Wine 12.0-rc2 `dlls/gdiplus/{region,graphics}.c`.
+// Copyright (C) 2007 Google (Evan Stade), 2008 Google (Lei Zhang),
+// 2013 Dmitry Timoshkov and the Wine authors.
+namespace win32_gdiplus_c
+
+priv fn region_snapshot(st: GdiplusCState, h: u64) -> Result<Region, u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(rv) = st.regions.get_view(h) else { return .Err(GP_INVALID_PARAMETER) }
+    .Ok(Region.clone_data(rv))
+}
+
+priv fn region_replace(mut st: GdiplusCState, h: u64, move r: Region) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !st.regions.contains(h) { return GP_INVALID_PARAMETER }
+    st.regions.insert(h, move r)
+    GP_OK
+}
+
+priv fn region_create(mut st: GdiplusCState, move r: Region, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let h = alloc_handle(mut st, OBJ_KIND_REGION)
+    if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+    st.regions.insert(h, move r)
+    GP_OK
+}
+
+priv fn region_matrix(m_h: u64) -> Result<Matrix6, u32> needs { GdiplusCHost } {
+    if m_h == 0u64 { return .Err(GP_INVALID_PARAMETER) }
+    match GdiplusCHost.matrix_get(m_h) {
+        .Some(m) => .Ok(m)
+        .None => .Err(GP_INVALID_PARAMETER)
+    }
+}
+
+priv fn region_device_matrix(st: GdiplusCState, g_h: u64) -> Result<Matrix6, u32> needs { GdiplusCHost } {
+    if g_h == 0u64 { return .Ok(mat_identity()) }
+    let .Some(g) = GdiplusCHost.graphics_get_info(g_h) else { return .Err(GP_INVALID_PARAMETER) }
+    if graphics_is_busy(st, g_h, g) { return .Err(GP_OBJECT_BUSY) }
+    .Ok(graphics_device_transform(g))
+}
+
+priv fn region_path_snap(st: GdiplusCState, p_h: u64) -> Result<Region, u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(p) = path_snapshot(st, p_h) else { return .Err(GP_INVALID_PARAMETER) }
+    .Ok(.Path(move p))
+}
+
+pub fn region_bounds(r: Region) -> GpRectF {
+    match r {
+        .Infinite => rectf_from_gdi(region_data_infinity().extents)
+        .Rect(rc) => rc
+        .Scans(s) => rectf_from_gdi(s.extents)
+        .Combined(e) => rectf_from_gdi(e.raster.extents)
+        .Path(p) => {
+            if p.entries.is_empty() { return GpRectF.default() }
+            let v0 = p.entries[0]
+            let x = v0.x
+            let y = v0.y
+            let rr = v0.x
+            let b = v0.y
+            for i in 1u64..p.entries.len() {
+                let v = p.entries[i]
+                if v.x < x { x = v.x }
+                if v.y < y { y = v.y }
+                if v.x > rr { rr = v.x }
+                if v.y > b { b = v.y }
+            }
+            GpRectF { x, y, width: rr - x, height: b - y }
+        }
+    }
+}
+
+priv fn region_merge(mut st: GdiplusCState, h: u64, move other: Region, mode: u32) -> u32 needs { GdiplusCHost } {
+    if mode == 0u32 { return region_replace(mut st, h, move other) }
+    let cur = match region_snapshot(st, h) {
+        .Ok(v) => move v
+        .Err(_) => return GP_INVALID_PARAMETER
+    }
+    match region_join(move cur, move other, mode) {
+        .Ok(r) => region_replace(mut st, h, move r)
+        .Err(e) => e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-module helpers for `win32_gdiplus` / `win32_gdiplus_b` / `win32_gdi32`
+// ---------------------------------------------------------------------------
+
+priv fn union_rect_slice(rects: [GpRectF]) -> Result<Region, u32> {
+    let n = rects.len()
+    if n == 0u64 { return .Ok(region_from_scans(RegionData.empty())) }
+    if n == 1u64 { return .Ok(.Rect(rects[0])) }
+    // Balanced iterative pairwise merge to avoid recursion depth on large spans.
+    let layer: Vec<Region> = Vec.with_capacity<Region>(n)
+    for i in 0u64..n { layer.push(.Rect(rects[i])) }
+    while layer.len() > 1u64 {
+        let next: Vec<Region> = Vec.with_capacity<Region>((layer.len() + 1u64) / 2u64)
+        let i: u64 = 0u64
+        while i + 1u64 < layer.len() {
+            let l = Region.clone_data(layer[i])
+            let r = Region.clone_data(layer[i + 1u64])
+            match region_join(move l, move r, COMBINE_UNION) {
+                .Ok(u) => next.push(move u)
+                .Err(e) => return .Err(e)
+            }
+            i += 2u64
+        }
+        if i < layer.len() { next.push(Region.clone_data(layer[i])) }
+        layer = move next
+    }
+    let .Ok(res) = try layer.pop() else { return .Err(GP_GENERIC_ERROR) }
+    .Ok(move res)
+}
+
+pub fn region_replace_ranges(mut st: GdiplusCState, h: u64, rects: [GpRectF]) -> u32 needs { GdiplusCHost } {
+    if region_snapshot(st, h) is .Err(e) { return e }
+    for i in 0u64..rects.len() {
+        let r = rects[i]
+        if !rectf_is_finite(r)
+            || !std.f32.is_finite(r.x + r.width)
+            || !std.f32.is_finite(r.y + r.height)
+        {
+            return GP_INVALID_PARAMETER
+        }
+    }
+    match union_rect_slice(rects) {
+        .Ok(r) => region_replace(mut st, h, move r)
+        .Err(e) => e
+    }
+}
+
+pub fn region_get_scans(st: GdiplusCState, h: u64, m: Matrix6) -> Option<Vec<GdiRect>> {
+    let .Some(rv) = st.regions.get_view(h) else { return .None }
+    match region_scans(rv, m) {
+        .Ok(rd) => .Some(move rd.rects)
+        .Err(_) => .None
+    }
+}
+
+pub fn graphics_set_clip_override(mut st: GdiplusCState, g_h: u64, move rects_opt: Option<Vec<GdiRect>>) {
+    match move rects_opt {
+        .Some(rects) => st.graphics_clips.insert(g_h, RegionData.from_rects_unchecked(move rects))
+        .None => { let _ = st.graphics_clips.remove(g_h) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Region flat-API exports
+// ---------------------------------------------------------------------------
+
+pub fn gdip_get_region_data_size(st: GdiplusCState, h: u64, needed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !guest_buf_ok(needed_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let n = match region_data_length(r) { .Ok(v) => v, .Err(e) => return e }
+    let _ = guest_wr_u32(needed_va, n.to_u32())
+    GP_OK
+}
+
+pub fn gdip_get_region_data(st: GdiplusCState, h: u64, buf_va: u64, size: u32, needed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if buf_va == 0u64 || size == 0u32 || (needed_va != 0u64 && !guest_buf_ok(needed_va, 1u64, 4u64, true)) {
+        return GP_INVALID_PARAMETER
+    }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let n = match region_data_length(r) { .Ok(v) => v, .Err(e) => return e }
+    if size.to_u64() < n {
+        // GDI+ writes the available `size` on `InsufficientBuffer`, not `n`.
+        if needed_va != 0u64 { let _ = guest_wr_u32(needed_va, size) }
+        return GP_INSUFFICIENT_BUFFER
+    }
+    if !guest_buf_ok(buf_va, n, 1u64, true) { return GP_INVALID_PARAMETER }
+    let bytes = match region_data_encode(r, n) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_bytes(buf_va, bytes.view_of()) { return GP_INVALID_PARAMETER }
+    if needed_va != 0u64 { let _ = guest_wr_u32(needed_va, n.to_u32()) }
+    GP_OK
+}
+
+pub fn gdip_create_region_rgn_data(mut st: GdiplusCState, bytes_va: u64, size: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if size < 20i32 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let n = size.to_u64()
+    if n > MAX_REGION_DATA { return GP_OUT_OF_MEMORY }
+    if !guest_buf_ok(bytes_va, n, 1u64, false) { return GP_INVALID_PARAMETER }
+    let data = Vec.zeroed_u8(n)
+    if !guest_rd_bytes_into(bytes_va, mut data.items.slice_mut(0u64, n)) { return GP_INVALID_PARAMETER }
+    let .Some(hdr_magic) = sl_u32_le(data.view_of(), 8u64) else { return GP_INVALID_PARAMETER }
+    if (hdr_magic & RGN_MAGIC_MASK) != RGN_MAGIC_BASE { return GP_INVALID_PARAMETER }
+    match region_data_parse(data.view_of()) {
+        .Ok(r) => region_create(mut st, move r, out_va)
+        .Err(e) => {
+            let _ = guest_wr_u64(out_va, 0u64)
+            e
+        }
+    }
+}
+
+pub fn gdip_create_region(mut st: GdiplusCState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    region_create(mut st, .Infinite, out_va)
+}
+
+pub fn gdip_create_region_rect(mut st: GdiplusCState, r_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(rc) = guest_rd_rect_f(r_va) else { return GP_INVALID_PARAMETER }
+    region_create(mut st, .Rect(rc), out_va)
+}
+
+pub fn gdip_create_region_rect_i(mut st: GdiplusCState, r_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(rc) = guest_rd_rect_i(r_va) else { return GP_INVALID_PARAMETER }
+    region_create(mut st, .Rect(rectf_from_i(rc)), out_va)
+}
+
+pub fn gdip_create_region_path(mut st: GdiplusCState, p_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    match region_path_snap(st, p_h) {
+        .Ok(r) => region_create(mut st, move r, out_va)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_create_region_hrgn(mut st: GdiplusCState, hrgn: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(rects) = GdiplusCHost.gdi_snapshot_region(hrgn) else { return GP_INVALID_PARAMETER }
+    region_create(mut st, region_from_scans(RegionData.from_rects_unchecked(move rects)), out_va)
+}
+
+pub fn gdip_clone_region(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    match region_snapshot(st, h) {
+        .Ok(r) => region_create(mut st, move r, out_va)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_delete_region(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if st.regions.remove(h).is_some() {
+        GdiplusCHost.release_handle(h)
+        GP_OK
+    } else {
+        GP_INVALID_PARAMETER
+    }
+}
+
+pub fn gdip_set_infinite(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    region_replace(mut st, h, .Infinite)
+}
+
+pub fn gdip_set_empty(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    region_replace(mut st, h, region_from_scans(RegionData.empty()))
+}
+
+pub fn gdip_combine_region_region(mut st: GdiplusCState, h: u64, other: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    match region_snapshot(st, other) {
+        .Ok(r) => region_merge(mut st, h, move r, mode)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_combine_region_path(mut st: GdiplusCState, h: u64, p_h: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    match region_path_snap(st, p_h) {
+        .Ok(r) => region_merge(mut st, h, move r, mode)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_combine_region_rect(mut st: GdiplusCState, h: u64, r_va: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(rc) = guest_rd_rect_f(r_va) else { return GP_INVALID_PARAMETER }
+    region_merge(mut st, h, .Rect(rc), mode)
+}
+
+pub fn gdip_combine_region_rect_i(mut st: GdiplusCState, h: u64, r_va: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let .Some(rc) = guest_rd_rect_i(r_va) else { return GP_INVALID_PARAMETER }
+    region_merge(mut st, h, .Rect(rectf_from_i(rc)), mode)
+}
+
+pub fn gdip_transform_region(mut st: GdiplusCState, h: u64, m_h: u64) -> u32 needs { GdiplusCHost } {
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let m = match region_matrix(m_h) { .Ok(v) => v, .Err(e) => return e }
+    match region_transformed(r, m) {
+        .Ok(tr) => region_replace(mut st, h, move tr)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_translate_region(mut st: GdiplusCState, h: u64, x: f32, y: f32) -> u32 needs { GdiplusCHost } {
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let m = Matrix6 { m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 1.0f32, m4: x, m5: y }
+    match region_transformed(r, m) {
+        .Ok(tr) => region_replace(mut st, h, move tr)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_translate_region_i(mut st: GdiplusCState, h: u64, x: i32, y: i32) -> u32 needs { GdiplusCHost } {
+    gdip_translate_region(mut st, h, x.to_f32(), y.to_f32())
+}
+
+pub fn gdip_get_region_bounds(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_rect_f(out_va, region_bounds(r)) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_region_bounds_i(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_rect_i(out_va, recti_from_f(region_bounds(r))) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_region_hrgn(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let m = match region_device_matrix(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    let hrgn: u64 = if r is .Infinite {
+        0u64
+    } else {
+        let sc = match region_scans(r, m) { .Ok(v) => move v, .Err(e) => return e }
+        let allocated = GdiplusCHost.gdi_alloc_region(sc.rects.view_of())
+        if allocated == 0u64 { return GP_NOT_IMPLEMENTED }
+        allocated
+    }
+    if !guest_wr_u64(out_va, hrgn) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_empty_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let b = region_bounds(r)
+    let empty: i32 = if b.width == 0.0f32 && b.height == 0.0f32 { 1i32 } else { 0i32 }
+    if !guest_wr_i32(out_va, empty) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_infinite_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let inf: i32 = if r is .Infinite { 1i32 } else { 0i32 }
+    if !guest_wr_i32(out_va, inf) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_equal_region(st: GdiplusCState, h: u64, other: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 || g_h == 0u64 { return GP_INVALID_PARAMETER }
+    let m = match region_device_matrix(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    let ra = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let rb = match region_snapshot(st, other) { .Ok(v) => move v, .Err(e) => return e }
+    let sa = match region_scans(ra, m) { .Ok(v) => move v, .Err(e) => return e }
+    let sb = match region_scans(rb, m) { .Ok(v) => move v, .Err(e) => return e }
+    let eq: i32 = if RegionData.eq_data(sa, sb) { 1i32 } else { 0i32 }
+    if !guest_wr_i32(out_va, eq) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_region_scans_count(st: GdiplusCState, h: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count_va == 0u64 { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let m = match region_matrix(m_h) { .Ok(v) => v, .Err(e) => return e }
+    let sc = match region_scans(r, m) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_u32(count_va, sc.rects.len().to_u32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+priv fn get_region_scans_impl(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count_va == 0u64 { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let m = match region_matrix(m_h) { .Ok(v) => v, .Err(e) => return e }
+    let sc = match region_scans(r, m) { .Ok(v) => move v, .Err(e) => return e }
+    let n = sc.rects.len()
+    if dst_va != 0u64 {
+        if !guest_buf_ok(dst_va, n, 16u64, true) { return GP_INVALID_PARAMETER }
+        for i in 0u64..n {
+            let rf = rectf_from_gdi(sc.rects[i])
+            let ok = if is_int { guest_wr_rect_i(dst_va + i * 16u64, recti_from_f(rf)) } else { guest_wr_rect_f(dst_va + i * 16u64, rf) }
+            if !ok { return GP_INVALID_PARAMETER }
+        }
+    }
+    if !guest_wr_i32(count_va, n.to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_region_scans(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    get_region_scans_impl(st, h, dst_va, count_va, m_h, false)
+}
+
+pub fn gdip_get_region_scans_i(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    get_region_scans_impl(st, h, dst_va, count_va, m_h, true)
+}
+
+pub fn gdip_is_visible_region_point(st: GdiplusCState, h: u64, x: f32, y: f32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let m = match region_device_matrix(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    let pt = mat_transform_pt(m, x, y)
+    let px = round_i32(pt.x)
+    let py = round_i32(pt.y)
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let vis = if r is .Infinite {
+        true
+    } else {
+        let sc = match region_scans(r, m) { .Ok(v) => move v, .Err(e) => return e }
+        sc.pt_in_region(px, py)
+    }
+    if !guest_wr_i32(out_va, if vis { 1i32 } else { 0i32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_region_point_i(st: GdiplusCState, h: u64, x: i32, y: i32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    gdip_is_visible_region_point(st, h, x.to_f32(), y.to_f32(), g_h, out_va)
+}
+
+pub fn gdip_is_visible_region_rect(st: GdiplusCState, h: u64, x: f32, y: f32, w: f32, height: f32, _g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
+    let rc = GdiRect {
+        left: std.f64.to_i32_sat(std.f64.ceil(x.to_f64()))
+        top: std.f64.to_i32_sat(std.f64.ceil(y.to_f64()))
+        right: std.f64.to_i32_sat(std.f64.ceil((x + w).to_f64()))
+        bottom: std.f64.to_i32_sat(std.f64.ceil((y + height).to_f64()))
+    }
+    let vis = if r is .Infinite {
+        true
+    } else {
+        let sc = match region_scans(r, mat_identity()) { .Ok(v) => move v, .Err(e) => return e }
+        sc.rect_in_region(rc)
+    }
+    if !guest_wr_i32(out_va, if vis { 1i32 } else { 0i32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_region_rect_i(st: GdiplusCState, h: u64, x: i32, y: i32, w: i32, height: i32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    gdip_is_visible_region_rect(st, h, x.to_f32(), y.to_f32(), w.to_f32(), height.to_f32(), g_h, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// Graphics clipping & visibility
+// ---------------------------------------------------------------------------
+
+priv fn with_graphics_info(st: GdiplusCState, g_h: u64) -> Result<GraphicsInfo, u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(g) = GdiplusCHost.graphics_get_info(g_h) else { return .Err(GP_INVALID_PARAMETER) }
+    if graphics_is_busy(st, g_h, g) { return .Err(GP_OBJECT_BUSY) }
+    .Ok(g)
+}
+
+priv fn publish_graphics_clip(mut st: GdiplusCState, g_h: u64, move result: RegionData) needs { GdiplusCHost } {
+    if result.is_infinity() {
+        let _ = st.graphics_clips.remove(g_h)
+        let _ = GdiplusCHost.graphics_set_clip_rect(g_h, false, GpRectF.default())
+    } else {
+        let ext = if result.rects.is_empty() { GpRectF.default() } else { rectf_from_gdi(result.extents) }
+        st.graphics_clips.insert(g_h, move result)
+        let _ = GdiplusCHost.graphics_set_clip_rect(g_h, true, ext)
+    }
+}
+
+priv fn clip_with(mut st: GdiplusCState, g_h: u64, shape: Region, mode: u32, device_space: bool) -> u32 needs { GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    let m = if device_space { mat_identity() } else { graphics_device_transform(g) }
+    let r = match region_scans(shape, m) { .Ok(v) => move v, .Err(_) => return GP_OUT_OF_MEMORY }
+    let a = graphics_current_clip(st, g_h, g) ?? region_data_infinity()
+    let result = match region_data_combine(a, r, mode) { .Ok(v) => move v, .Err(e) => return e }
+    publish_graphics_clip(mut st, g_h, move result)
+    GP_OK
+}
+
+priv fn logical_clip(st: GdiplusCState, g_h: u64, g: GraphicsInfo, visible: bool) -> Result<Region, u32> needs { GdiplusCHost } {
+    let clip = if visible {
+        let vc = match graphics_visible_clip(st, g_h, g) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        region_from_scans(move vc)
+    } else {
+        match graphics_current_clip(st, g_h, g) {
+            .Some(c) => Region.Scans(move c)
+            .None => Region.Infinite
+        }
+    }
+    let inv = match graphics_transform_spaces(g, 0u32, 2u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    region_transformed(clip, inv)
+}
+
+pub fn gdip_set_clip_region(mut st: GdiplusCState, g_h: u64, r_h: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    match region_snapshot(st, r_h) {
+        .Ok(r) => clip_with(mut st, g_h, r, mode, false)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_set_clip_path(mut st: GdiplusCState, g_h: u64, p_h: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    match region_path_snap(st, p_h) {
+        .Ok(r) => clip_with(mut st, g_h, r, mode, false)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_set_clip_hrgn(mut st: GdiplusCState, g_h: u64, hrgn: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    let .Some(rects) = GdiplusCHost.gdi_snapshot_region(hrgn) else { return GP_INVALID_PARAMETER }
+    clip_with(mut st, g_h, region_from_scans(RegionData.from_rects_unchecked(move rects)), mode, true)
+}
+
+pub fn gdip_set_clip_graphics(mut st: GdiplusCState, g_h: u64, src_h: u64, mode: u32) -> u32 needs { GdiplusCHost } {
+    let .Some(sg) = GdiplusCHost.graphics_get_info(src_h) else { return GP_INVALID_PARAMETER }
+    if graphics_is_busy(st, src_h, sg) { return GP_OBJECT_BUSY }
+    let shape = match graphics_current_clip(st, src_h, sg) {
+        .Some(c) => Region.Scans(move c)
+        .None => Region.Infinite
+    }
+    clip_with(mut st, g_h, shape, mode, true)
+}
+
+pub fn gdip_translate_clip(mut st: GdiplusCState, g_h: u64, x: f32, y: f32) -> u32 needs { GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    let m = graphics_device_transform(g)
+    if graphics_current_clip(st, g_h, g) is .Some(clip) {
+        clip.offset(round_i32(x * m.m0 + y * m.m2), round_i32(x * m.m1 + y * m.m3))
+        publish_graphics_clip(mut st, g_h, move clip)
+    }
+    GP_OK
+}
+
+pub fn gdip_translate_clip_i(mut st: GdiplusCState, g_h: u64, x: i32, y: i32) -> u32 needs { GdiplusCHost } {
+    gdip_translate_clip(mut st, g_h, x.to_f32(), y.to_f32())
+}
+
+pub fn gdip_get_clip(mut st: GdiplusCState, g_h: u64, dst_h: u64) -> u32 needs { GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    match logical_clip(st, g_h, g, false) {
+        .Ok(r) => region_replace(mut st, dst_h, move r)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_get_visible_clip_bounds(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let r = match logical_clip(st, g_h, g, true) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_rect_f(out_va, region_bounds(r)) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_visible_clip_bounds_i(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let r = match logical_clip(st, g_h, g, true) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_rect_i(out_va, recti_from_f(region_bounds(r))) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_clip_empty(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let vc = match graphics_visible_clip(st, g_h, g) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_i32(out_va, if vc.rects.is_empty() { 1i32 } else { 0i32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_point(st: GdiplusCState, g_h: u64, x: f32, y: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let pt = mat_transform_pt(graphics_device_transform(g), x, y)
+    let vc = match graphics_visible_clip(st, g_h, g) { .Ok(v) => move v, .Err(e) => return e }
+    if !guest_wr_i32(out_va, if vc.pt_in_region(round_i32(pt.x), round_i32(pt.y)) { 1i32 } else { 0i32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_point_i(st: GdiplusCState, g_h: u64, x: i32, y: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    gdip_is_visible_point(st, g_h, x.to_f32(), y.to_f32(), out_va)
+}
+
+pub fn gdip_is_visible_rect(st: GdiplusCState, g_h: u64, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let rc = match region_scans(.Rect(GpRectF { x, y, width: w, height: h }), graphics_device_transform(g)) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let vc = match graphics_visible_clip(st, g_h, g) { .Ok(v) => move v, .Err(e) => return e }
+    let .Some(inter) = RegionData.intersect(vc, rc) else { return GP_OUT_OF_MEMORY }
+    if !guest_wr_i32(out_va, if !inter.rects.is_empty() { 1i32 } else { 0i32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_rect_i(st: GdiplusCState, g_h: u64, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    gdip_is_visible_rect(st, g_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), out_va)
+}
+
+pub fn gdip_fill_region(st: GdiplusCState, g_h: u64, brush_h: u64, region_h: u64) -> u32 needs { GdiplusCHost } {
+    let brush = match brush_snapshot(st, brush_h) { .Ok(v) => move v, .Err(e) => return e }
+    let shape = match region_snapshot(st, region_h) { .Ok(v) => move v, .Err(_) => return GP_INVALID_PARAMETER }
+    let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
+    let r = match region_scans(shape, graphics_device_transform(g)) { .Ok(v) => move v, .Err(_) => return GP_OUT_OF_MEMORY }
+    let clip = match graphics_visible_clip(st, g_h, g) { .Ok(v) => move v, .Err(_) => return GP_OUT_OF_MEMORY }
+    let .Some(visible) = RegionData.intersect(clip, r) else { return GP_OUT_OF_MEMORY }
+    if g.target_kind == TARGET_RECORDING {
+        let p = PathData.new(0u32)
+        for i in 0u64..visible.rects.len() {
+            let rc = path_add_rect(mut p, rectf_from_gdi(visible.rects[i]))
+            if rc != GP_OK { return rc }
+        }
+        let snap = path_to_snapshot(p)
+        return GdiplusCHost.graphics_record_fill_path(g_h, brush_h, 0u32, snap.xs_bits.view_of(), snap.ys_bits.view_of(), snap.types.view_of())
+    }
+    let sampler = match prepare_sampler(brush, g) { .Ok(s) => s, .Err(e) => return e }
+    let replace = g.compositing_mode == 1u32
+    let is_image = g.target_kind == TARGET_IMAGE
+    if is_image {
+        let .Some(info) = GdiplusCHost.image_get_info(g.target_handle) else { return GP_INVALID_PARAMETER }
+        if info.is_locked { return GP_OBJECT_BUSY }
+    }
+    for i in 0u64..visible.rects.len() {
+        let rc = visible.rects[i]
+        if rc.left >= rc.right || rc.top >= rc.bottom { continue }
+        let rw = (rc.right.to_i64() - rc.left.to_i64()).to_u32()
+        let y = rc.top
+        while y < rc.bottom {
+            if is_image {
+                let .Some(row) = GdiplusCHost.image_read_argb_rect(g.target_handle, rc.left.cast_unsigned(), y.cast_unsigned(), rw, 1u32) else {
+                    return GP_GENERIC_ERROR
+                }
+                let x = rc.left
+                while x < rc.right {
+                    let col = sample_brush_at(brush, sampler, x, y)
+                    let idx = (x - rc.left).cast_unsigned().to_u64()
+                    row[idx] = if replace { col } else { alpha_blend_argb(row[idx], col) }
+                    x += 1i32
+                }
+                if !GdiplusCHost.image_write_argb_rect(g.target_handle, rc.left.cast_unsigned(), y.cast_unsigned(), rw, 1u32, row.view_of()) {
+                    return GP_GENERIC_ERROR
+                }
+            } else {
+                let x = rc.left
+                while x < rc.right {
+                    let col = sample_brush_at(brush, sampler, x, y)
+                    let _ = GdiplusCHost.graphics_plot_hdc_pixel(g.target_handle, x, y, col, replace)
+                    x += 1i32
+                }
+            }
+            y += 1i32
+        }
+    }
+    GP_OK
+}

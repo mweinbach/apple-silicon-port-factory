@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Decoupled `GdiplusCHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_gdiplus_c` (slot 0x32).
+// Ported from cross-module boundaries in `crates/win32-rt/src/misc/gdiplus/`.
+// Derived from Wine 12.0-rc2 `dlls/gdiplus/` (Copyright (C) 2007 Google
+// (Evan Stade) and the Wine authors).
+namespace win32_gdiplus_c
+
+// ---------------------------------------------------------------------------
+// Host exchange structs
+// ---------------------------------------------------------------------------
+
+/// Path vertex snapshot exchanged with `win32_gdiplus`.
+pub struct PathSnapshot {
+    pub fill_mode: u32
+    pub new_figure: bool
+    pub xs_bits: Vec<u32>
+    pub ys_bits: Vec<u32>
+    pub types: Vec<u8>
+}
+
+/// Base custom-line-cap record owned by `win32_gdiplus`.
+@derive(Copy, Default, Eq, Show)
+pub struct CustomCapBaseInfo {
+    pub is_arrow: bool = false
+    pub height_bits: u32 = 0u32
+    pub width_bits: u32 = 0u32
+    pub filled: bool = false
+    pub start_cap: u32 = 0u32
+    pub end_cap: u32 = 0u32
+}
+
+/// Base brush record owned by `win32_gdiplus` or `win32_gdiplus_b`.
+@derive(Copy, Default, Eq, Show)
+pub struct BrushBaseInfo {
+    pub kind: u32 = 0u32
+    pub color: u32 = 0u32
+}
+
+/// Base pen record owned by `win32_gdiplus`.
+@derive(Copy, Default, Eq, Show)
+pub struct PenBaseInfo {
+    pub color: u32 = 0u32
+    pub width_bits: u32 = 0x3F80_0000u32
+    pub unit: u32 = 0u32
+}
+
+/// Metadata summary of a `GpImage` / `GpBitmap` owned by `win32_gdiplus`.
+@derive(Copy, Eq, Show)
+pub struct ImageInfo {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: i32 = 0i32
+    pub raw_format: port_bytes.Guid = GUID_MEMORY_BMP
+    pub flags: u32 = 0u32
+    pub dpi_x_bits: u32 = 0x42C0_0000u32
+    pub dpi_y_bits: u32 = 0x42C0_0000u32
+    pub is_locked: bool = false
+}
+
+/// Full raw pixel/palette payload for `GdipBitmapConvertFormat`, `Texture`, and `CachedBitmap`.
+pub struct ImageRawData {
+    pub width: u32
+    pub height: u32
+    pub format: i32
+    pub stride: u64
+    pub raw_format: port_bytes.Guid
+    pub flags: u32
+    pub dpi_x_bits: u32
+    pub dpi_y_bits: u32
+    pub bytes: Vec<u8>
+    pub palette_flags: u32
+    pub palette_entries: Vec<u32>
+}
+
+/// Encoded source bytes returned lazily for `properties` metadata parsing.
+pub struct EncodedImageSource {
+    pub raw_format: port_bytes.Guid
+    pub active_frame: u32
+    pub bytes: Vec<u8>
+}
+
+/// `ImageAttributes` snapshot returned by `win32_gdiplus_b` for `GdipCreateTextureIA*`.
+pub struct ColorAdjustEffects {
+    pub wrap: u32
+    pub outside: u32
+    pub has_keys: bool
+    pub key_lo: u32
+    pub key_hi: u32
+    pub remap_from: Vec<u32>
+    pub remap_to: Vec<u32>
+    pub has_matrix: bool
+    pub matrix_flags: u32
+    pub matrix_rgb: Vec<i32>
+    pub has_gray_matrix: bool
+    pub matrix_gray: Vec<i32>
+    pub gamma_lut: Vec<u8>
+    pub has_threshold: bool
+    pub threshold: u8
+    pub has_output_channel: bool
+    pub output_channel: u32
+}
+
+pub fn ColorAdjustEffects.empty(wrap: u32) -> ColorAdjustEffects {
+    ColorAdjustEffects {
+        wrap, outside: 0u32
+        has_keys: false, key_lo: 0u32, key_hi: 0u32
+        remap_from: [], remap_to: []
+        has_matrix: false, matrix_flags: 0u32, matrix_rgb: []
+        has_gray_matrix: false, matrix_gray: []
+        gamma_lut: []
+        has_threshold: false, threshold: 0u8
+        has_output_channel: false, output_channel: 0u32
+    }
+}
+
+/// Snapshot of a `GpGraphics` owned by `win32_gdiplus` / `win32_gdiplus_b`.
+pub struct GraphicsInfo {
+    pub target_kind: u32
+    pub target_handle: u64
+    pub dpi_x_bits: u32
+    pub dpi_y_bits: u32
+    pub world: Matrix6
+    pub page_unit: u32
+    pub page_scale_bits: u32
+    pub smoothing_mode: i32
+    pub interpolation_mode: i32
+    pub compositing_mode: u32
+    pub pixel_offset: i32
+    pub origin_x: i32
+    pub origin_y: i32
+    pub bounds_left: i32
+    pub bounds_top: i32
+    pub bounds_right: i32
+    pub bounds_bottom: i32
+    pub has_clip_rect: bool
+    pub clip_rect: GpRectF
+    pub has_dc_lease: bool
+}
+
+/// Segment exchanged with `normalize_path` (`0`=move, `1`=line, `4`=close).
+@derive(Copy, Default, Eq, Show)
+pub struct NormPathSeg {
+    pub kind: i32 = 0i32
+    pub x_bits: u64 = 0u64
+    pub y_bits: u64 = 0u64
+}
+
+/// Result of measuring a classic WMF text run via GDI32.
+pub struct MeasuredTextInfo {
+    pub codepage: u32
+    pub units: Vec<u16>
+    pub widths: Vec<i32>
+    pub width: i32
+    pub height: i32
+    pub descent: i32
+}
+
+/// Result of `gdi_emf_to_wmf_bits` (returns `(byte_count, bytes)`).
+pub struct EmfToWmfResult {
+    pub count: u32
+    pub bytes: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// `GdiplusCHost` service
+// ---------------------------------------------------------------------------
+
+pub service GdiplusCHost default GdiplusCHost.Unavailable {
+    // --- Lifecycle & guest memory ---
+    fn is_initialized() -> bool
+    fn probe_guest(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn alloc_handle(kind: u32) -> Option<u64>
+    fn release_handle(handle: u64)
+    fn report_boundary_nan(api: str, arg_idx: u32, detail: str)
+
+    // --- Matrix ---
+    fn matrix_get(h: u64) -> Option<Matrix6>
+    fn matrix_set(h: u64, m: Matrix6) -> bool
+
+    // --- Path ---
+    fn path_get(h: u64) -> Option<PathSnapshot>
+    fn path_set(h: u64, snap: PathSnapshot) -> bool
+    fn path_create(snap: PathSnapshot) -> Option<u64>
+
+    // --- CustomLineCap ---
+    fn cap_get_base(h: u64) -> Option<CustomCapBaseInfo>
+    fn cap_create_base(info: CustomCapBaseInfo) -> Option<u64>
+
+    // --- Brush ---
+    fn brush_get_base(h: u64) -> Option<BrushBaseInfo>
+    fn brush_create_solid(color: u32) -> Option<u64>
+    fn brush_clone_external(h: u64) -> Option<u64>
+    fn brush_external_is_invertible(h: u64) -> Option<bool>
+    fn brush_sample_external(h: u64, x_bits: u32, y_bits: u32) -> u32
+
+    // --- Pen ---
+    fn pen_get_base(h: u64) -> Option<PenBaseInfo>
+    fn pen_set_base(h: u64, color: u32, width_bits: u32, unit: u32) -> bool
+    fn pen_create_base(color: u32, width_bits: u32, unit: u32) -> Option<u64>
+
+    // --- Image / Bitmap ---
+    fn image_get_info(h: u64) -> Option<ImageInfo>
+    fn image_read_raw(h: u64) -> Option<ImageRawData>
+    fn image_replace_raw(h: u64, data: ImageRawData) -> u32
+    fn image_create_raw(data: ImageRawData) -> Option<u64>
+    fn image_dispose(h: u64)
+    fn image_read_argb_rect(h: u64, x: u32, y: u32, w: u32, h_px: u32) -> Option<Vec<u32>>
+    fn image_write_argb_rect(h: u64, x: u32, y: u32, w: u32, h_px: u32, pixels: [u32]) -> bool
+    fn image_get_encoded_source(h: u64) -> Option<EncodedImageSource>
+    fn image_render_metafile(h: u64, w: u32, h_px: u32, format: i32, cb_va: u64, cb_data: u64) -> Result<u64, u32>
+
+    // --- ImageAttributes ---
+    fn image_attr_get_effects(h: u64, adjust_type: u32) -> Result<Option<ColorAdjustEffects>, u32>
+    fn image_attr_apply_pixels(h: u64, adjust_type: u32, pixels: [u32]) -> Option<Vec<u32>>
+
+    // --- Graphics ---
+    fn graphics_get_info(h: u64) -> Option<GraphicsInfo>
+    fn graphics_reset_page_transform(h: u64) -> u32
+    fn graphics_set_clip_rect(h: u64, has_clip: bool, rect: GpRectF) -> bool
+    fn graphics_create_from_hwnd(hwnd: u64) -> Result<u64, u32>
+    fn graphics_set_dc_busy(h: u64, busy: bool) -> bool
+    fn graphics_abort_busy(h: u64) -> bool
+    fn abort_check(graphics: u64, image: u64, cb_va: u64, cb_data: u64) -> u32
+    fn graphics_record_fill_path(h: u64, brush_h: u64, fill_mode: u32, xs_bits: [u32], ys_bits: [u32], types: [u8]) -> u32
+    fn graphics_record_image_points(h: u64, w: u32, h_px: u32, pixels: [u32], p0: GpPointF, p1: GpPointF, p2: GpPointF, src: GpRectF) -> u32
+    fn graphics_recording_frame_bounds(h: u64) -> Option<GdiRect>
+    fn graphics_plot_hdc_pixel(hdc: u64, x: i32, y: i32, argb: u32, replace: bool) -> bool
+
+    // --- Vector path normalization (for `GdipWindingModeOutline`) ---
+    fn normalize_path(segs: [NormPathSeg], alternate: bool) -> Result<Vec<NormPathSeg>, u32>
+
+    // --- GDI32 / WMF / EMF / Stream / File / NLS ---
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32
+    fn gdi_create_compatible_dc(hdc: u64) -> u64
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn gdi_create_dib_32(w: u32, h: u32) -> u64
+    fn gdi_read_dib_32(hbitmap: u64, w: u32, h: u32) -> Option<Vec<u32>>
+    fn gdi_write_dib_32(hbitmap: u64, w: u32, h: u32, pixels: [u32]) -> bool
+    fn gdi_select_object(hdc: u64, h: u64) -> u64
+    fn gdi_delete_object(h: u64) -> bool
+    fn gdi_set_window_org_ex(hdc: u64, x: i32, y: i32) -> bool
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<GdiRect>>
+    fn gdi_alloc_region(rects: [GdiRect]) -> u64
+    fn gdi_get_stock_object(idx: i32) -> u64
+    fn gdi_create_halftone_palette(hdc: u64) -> u64
+    fn gdi_get_palette_entries(hpal: u64, start: u32, count: u32) -> Option<Vec<u32>>
+    fn gdi_metafile_bits(hmf: u64) -> Option<Vec<u8>>
+    fn gdi_enh_metafile_bits(hemf: u64) -> Option<Vec<u8>>
+    fn gdi_create_enh_metafile(bits: [u8]) -> u64
+    fn gdi_delete_enh_metafile(hemf: u64) -> bool
+    fn gdi_delete_metafile(hmf: u64) -> bool
+    fn gdi_emf_to_wmf_bits(emf_bits: [u8], size: u32, want_bytes: bool, mode: i32, flags: i32) -> EmfToWmfResult
+    fn gdi_measure_wmf_text(
+        font92: Option<Vec<u8>>,
+        mapper_flags: u32,
+        rel_abs: i32,
+        char_extra: i32,
+        break_extra: i32,
+        break_count: i32,
+        need_metrics: bool,
+        bytes: [u8],
+        has_explicit_widths: bool,
+    ) -> Result<MeasuredTextInfo, u32>
+    fn nls_get_acp() -> u32
+    fn nls_is_dbcs_lead_byte(cp: u32, b: u8) -> bool
+    fn nls_mb_to_wide(cp: u32, bytes: [u8]) -> Option<Vec<u16>>
+    fn stream_read_all(stream_va: u64) -> Result<Vec<u8>, u32>
+    fn file_read_all(path: str) -> Result<Vec<u8>, u32>
+}
+
+/// Fail-closed default layer when no host implementation is provided.
+pub layer GdiplusCHost.Unavailable: GdiplusCHost {
+    fn is_initialized() -> bool { false }
+    fn probe_guest(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn alloc_handle(_kind: u32) -> Option<u64> { .None }
+    fn release_handle(_handle: u64) {}
+    fn report_boundary_nan(_api: str, _arg_idx: u32, _detail: str) {}
+
+    fn matrix_get(_h: u64) -> Option<Matrix6> { .None }
+    fn matrix_set(_h: u64, _m: Matrix6) -> bool { false }
+
+    fn path_get(_h: u64) -> Option<PathSnapshot> { .None }
+    fn path_set(_h: u64, _snap: PathSnapshot) -> bool { false }
+    fn path_create(_snap: PathSnapshot) -> Option<u64> { .None }
+
+    fn cap_get_base(_h: u64) -> Option<CustomCapBaseInfo> { .None }
+    fn cap_create_base(_info: CustomCapBaseInfo) -> Option<u64> { .None }
+
+    fn brush_get_base(_h: u64) -> Option<BrushBaseInfo> { .None }
+    fn brush_create_solid(_color: u32) -> Option<u64> { .None }
+    fn brush_clone_external(_h: u64) -> Option<u64> { .None }
+    fn brush_external_is_invertible(_h: u64) -> Option<bool> { .None }
+    fn brush_sample_external(_h: u64, _x_bits: u32, _y_bits: u32) -> u32 { 0u32 }
+
+    fn pen_get_base(_h: u64) -> Option<PenBaseInfo> { .None }
+    fn pen_set_base(_h: u64, _color: u32, _width_bits: u32, _unit: u32) -> bool { false }
+    fn pen_create_base(_color: u32, _width_bits: u32, _unit: u32) -> Option<u64> { .None }
+
+    fn image_get_info(_h: u64) -> Option<ImageInfo> { .None }
+    fn image_read_raw(_h: u64) -> Option<ImageRawData> { .None }
+    fn image_replace_raw(_h: u64, _data: ImageRawData) -> u32 { GP_NOT_IMPLEMENTED }
+    fn image_create_raw(_data: ImageRawData) -> Option<u64> { .None }
+    fn image_dispose(_h: u64) {}
+    fn image_read_argb_rect(_h: u64, _x: u32, _y: u32, _w: u32, _h_px: u32) -> Option<Vec<u32>> { .None }
+    fn image_write_argb_rect(_h: u64, _x: u32, _y: u32, _w: u32, _h_px: u32, _pixels: [u32]) -> bool { false }
+    fn image_get_encoded_source(_h: u64) -> Option<EncodedImageSource> { .None }
+    fn image_render_metafile(_h: u64, _w: u32, _h_px: u32, _format: i32, _cb_va: u64, _cb_data: u64) -> Result<u64, u32> {
+        .Err(GP_NOT_IMPLEMENTED)
+    }
+
+    fn image_attr_get_effects(_h: u64, _adjust_type: u32) -> Result<Option<ColorAdjustEffects>, u32> {
+        .Err(GP_NOT_IMPLEMENTED)
+    }
+    fn image_attr_apply_pixels(_h: u64, _adjust_type: u32, _pixels: [u32]) -> Option<Vec<u32>> { .None }
+
+    fn graphics_get_info(_h: u64) -> Option<GraphicsInfo> { .None }
+    fn graphics_reset_page_transform(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_set_clip_rect(_h: u64, _has_clip: bool, _rect: GpRectF) -> bool { false }
+    fn graphics_create_from_hwnd(_hwnd: u64) -> Result<u64, u32> { .Err(GP_NOT_IMPLEMENTED) }
+    fn graphics_set_dc_busy(_h: u64, _busy: bool) -> bool { false }
+    fn graphics_abort_busy(_h: u64) -> bool { false }
+    fn abort_check(_graphics: u64, _image: u64, cb_va: u64, _cb_data: u64) -> u32 {
+        if cb_va != 0u64 { GP_NOT_IMPLEMENTED } else { GP_OK }
+    }
+    fn graphics_record_fill_path(_h: u64, _brush_h: u64, _fill_mode: u32, _xs_bits: [u32], _ys_bits: [u32], _types: [u8]) -> u32 {
+        GP_NOT_IMPLEMENTED
+    }
+    fn graphics_record_image_points(_h: u64, _w: u32, _h_px: u32, _pixels: [u32], _p0: GpPointF, _p1: GpPointF, _p2: GpPointF, _src: GpRectF) -> u32 {
+        GP_NOT_IMPLEMENTED
+    }
+    fn graphics_recording_frame_bounds(_h: u64) -> Option<GdiRect> { .None }
+    fn graphics_plot_hdc_pixel(_hdc: u64, _x: i32, _y: i32, _argb: u32, _replace: bool) -> bool { false }
+
+    fn normalize_path(_segs: [NormPathSeg], _alternate: bool) -> Result<Vec<NormPathSeg>, u32> {
+        .Err(GP_NOT_IMPLEMENTED)
+    }
+
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_device_caps(_hdc: u64, _index: i32) -> i32 { 0i32 }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_create_dib_32(_w: u32, _h: u32) -> u64 { 0u64 }
+    fn gdi_read_dib_32(_hbitmap: u64, _w: u32, _h: u32) -> Option<Vec<u32>> { .None }
+    fn gdi_write_dib_32(_hbitmap: u64, _w: u32, _h: u32, _pixels: [u32]) -> bool { false }
+    fn gdi_select_object(_hdc: u64, _h: u64) -> u64 { 0u64 }
+    fn gdi_delete_object(_h: u64) -> bool { false }
+    fn gdi_set_window_org_ex(_hdc: u64, _x: i32, _y: i32) -> bool { false }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<Vec<GdiRect>> { .None }
+    fn gdi_alloc_region(_rects: [GdiRect]) -> u64 { 0u64 }
+    fn gdi_get_stock_object(_idx: i32) -> u64 { 0u64 }
+    fn gdi_create_halftone_palette(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_get_palette_entries(_hpal: u64, _start: u32, _count: u32) -> Option<Vec<u32>> { .None }
+    fn gdi_metafile_bits(_hmf: u64) -> Option<Vec<u8>> { .None }
+    fn gdi_enh_metafile_bits(_hemf: u64) -> Option<Vec<u8>> { .None }
+    fn gdi_create_enh_metafile(_bits: [u8]) -> u64 { 0u64 }
+    fn gdi_delete_enh_metafile(_hemf: u64) -> bool { false }
+    fn gdi_delete_metafile(_hmf: u64) -> bool { false }
+    fn gdi_emf_to_wmf_bits(_emf_bits: [u8], _size: u32, _want_bytes: bool, _mode: i32, _flags: i32) -> EmfToWmfResult {
+        EmfToWmfResult { count: 0u32, bytes: [] }
+    }
+    fn gdi_measure_wmf_text(
+        _font92: Option<Vec<u8>>,
+        _mapper_flags: u32,
+        _rel_abs: i32,
+        _char_extra: i32,
+        _break_extra: i32,
+        _break_count: i32,
+        _need_metrics: bool,
+        _bytes: [u8],
+        _has_explicit_widths: bool,
+    ) -> Result<MeasuredTextInfo, u32> {
+        .Err(GP_NOT_IMPLEMENTED)
+    }
+    fn nls_get_acp() -> u32 { 65001u32 }
+    fn nls_is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn nls_mb_to_wide(_cp: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn stream_read_all(_stream_va: u64) -> Result<Vec<u8>, u32> { .Err(GP_NOT_IMPLEMENTED) }
+    fn file_read_all(_path: str) -> Result<Vec<u8>, u32> { .Err(GP_NOT_IMPLEMENTED) }
+}

@@ -1,0 +1,914 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ brush union/sampler, software stroke widening, path hit-testing,
+// scanline raster fill, and `GdipDraw*` / `GdipFill*` shape exports.
+// Ported from `crates/win32-rt/src/misc/gdiplus/{brush,geometry/raster,geometry}.rs`.
+// Derived from Wine 12.0-rc2 `dlls/gdiplus/{brush,graphicspath,graphics,pen}.c`.
+// Copyright (C) 2003-2004, 2007 Novell, Inc. (Ravindra),
+// 2007 Google (Evan Stade) and the Wine authors.
+namespace win32_gdiplus_c
+
+// ---------------------------------------------------------------------------
+// Unified brush enum & sampler
+// ---------------------------------------------------------------------------
+
+pub enum GpBrushObj {
+    Solid(u32)
+    Hatch(HatchObj)
+    Texture(TextureObj)
+    Line(LineObj)
+    External { handle: u64, kind: u32 }
+}
+
+pub fn GpBrushObj.clone_data(b: GpBrushObj) -> GpBrushObj {
+    match b {
+        .Solid(c) => .Solid(c)
+        .Hatch(h) => .Hatch(h)
+        .Texture(t) => .Texture(TextureObj.clone_data(t))
+        .Line(l) => .Line(LineObj.clone_data(l))
+        .External { handle, kind } => .External { handle, kind }
+    }
+}
+
+pub fn brush_kind(b: GpBrushObj) -> u32 {
+    match b {
+        .Solid(_) => BRUSH_TYPE_SOLID
+        .Hatch(_) => BRUSH_TYPE_HATCH
+        .Texture(_) => BRUSH_TYPE_TEXTURE
+        .Line(_) => BRUSH_TYPE_LINEAR_GRADIENT
+        .External { kind, .. } => kind
+    }
+}
+
+pub fn brush_primary_color(b: GpBrushObj) -> u32 {
+    match b {
+        .Solid(c) => c
+        .Hatch(h) => h.palette[3]
+        .Line(l) => l.colors[0]
+        _ => 0xFF00_0000u32
+    }
+}
+
+pub fn brush_snapshot(st: GdiplusCState, h: u64) -> Result<GpBrushObj, u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    if h == 0u64 { return .Err(GP_INVALID_PARAMETER) }
+    if st.brushes.get_view(h) is .Some(bv) {
+        return .Ok(GpBrushObj.clone_data(bv))
+    }
+    if GdiplusCHost.brush_get_base(h) is .Some(info) {
+        if info.kind == BRUSH_TYPE_SOLID { return .Ok(.Solid(info.color)) }
+        return .Ok(.External { handle: h, kind: info.kind })
+    }
+    .Err(GP_INVALID_PARAMETER)
+}
+
+pub fn brush_insert_new(
+    mut st: GdiplusCState,
+    move b: GpBrushObj,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    match b {
+        .Solid(c) => {
+            let h = match GdiplusCHost.brush_create_solid(c) {
+                .Some(v) if v != 0u64 => v
+                _ => alloc_handle(mut st, OBJ_KIND_BRUSH_SOLID)
+            }
+            if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+            st.brushes.insert(h, .Solid(c))
+            return GP_OK
+        }
+        .External { handle, kind } => {
+            let h = match GdiplusCHost.brush_clone_external(handle) {
+                .Some(v) if v != 0u64 => v
+                _ => return GP_NOT_IMPLEMENTED
+            }
+            let _ = kind
+            if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+            return GP_OK
+        }
+        .Hatch(hv) => {
+            let h = alloc_handle(mut st, OBJ_KIND_BRUSH_HATCH)
+            if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+            st.brushes.insert(h, .Hatch(hv))
+            return GP_OK
+        }
+        .Line(lv) => {
+            let h = alloc_handle(mut st, OBJ_KIND_BRUSH_LINE)
+            if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+            st.brushes.insert(h, .Line(move lv))
+            return GP_OK
+        }
+        .Texture(tv) => {
+            let h = alloc_handle(mut st, OBJ_KIND_BRUSH_TEXTURE)
+            if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+            st.brushes.insert(h, .Texture(move tv))
+            return GP_OK
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SamplerCtx {
+    pub inverse: Matrix6
+    pub origin_x: i32
+    pub origin_y: i32
+    pub nearest: bool
+    pub half: bool
+}
+
+pub fn prepare_sampler(brush: GpBrushObj, g: GraphicsInfo) -> Result<SamplerCtx, u32> needs { GdiplusCHost } {
+    let transformed = match brush {
+        .Line(_) | .Texture(_) | .External { .. } => true
+        .Solid(_) | .Hatch(_) => false
+    }
+    let inv = graphics_device_transform(g)
+    if transformed {
+        let valid = match brush {
+            .Line(l) => l.has_inv_x
+            .Texture(t) => t.has_inv
+            .External { handle, .. } => GdiplusCHost.brush_external_is_invertible(handle) ?? false
+            _ => true
+        }
+        if !valid { return .Err(GP_INVALID_PARAMETER) }
+        let .Some(im) = mat_invert(inv) else { return .Err(GP_INVALID_PARAMETER) }
+        if !mat_is_finite(im) { return .Err(GP_INVALID_PARAMETER) }
+        inv = im
+    }
+    .Ok(SamplerCtx {
+        inverse: inv
+        origin_x: g.origin_x
+        origin_y: g.origin_y
+        nearest: g.interpolation_mode == INTERP_NEAREST
+        half: g.pixel_offset == 2i32 || g.pixel_offset == 4i32
+    })
+}
+
+pub fn sample_brush_at(brush: GpBrushObj, s: SamplerCtx, x: i32, y: i32) -> u32 needs { GdiplusCHost } {
+    match brush {
+        .Solid(c) => c
+        .Hatch(h) => {
+            let hx = (wrap_sub_i32(x, s.origin_x) & 7i32).to_f32()
+            let hy = (wrap_sub_i32(y, s.origin_y) & 7i32).to_f32()
+            hatch_sample(h, hx, hy)
+        }
+        .Line(l) => {
+            let pt = mat_transform_pt(s.inverse, x.to_f32(), y.to_f32())
+            line_sample(l, pt.x, pt.y)
+        }
+        .Texture(t) => {
+            let pt = mat_transform_pt(s.inverse, x.to_f32(), y.to_f32())
+            texture_sample(t, pt.x, pt.y, s.nearest, s.half)
+        }
+        .External { handle, .. } => {
+            let pt = mat_transform_pt(s.inverse, x.to_f32(), y.to_f32())
+            GdiplusCHost.brush_sample_external(handle, std.f32.to_bits(pt.x), std.f32.to_bits(pt.y))
+        }
+    }
+}
+
+/// Cross-module helper for `win32_gdiplus` / `win32_gdiplus_b` brush queries.
+pub fn brush_get_kind_by_handle(st: GdiplusCState, h: u64) -> Option<u32> {
+    if st.brushes.get_view(h) is .Some(b) { return .Some(brush_kind(b)) }
+    .None
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct BrushSampleMode {
+    pub nearest: bool = false
+    pub half_pixel: bool = false
+}
+
+pub fn brush_sample_by_handle(st: GdiplusCState, h: u64, x_bits: u32, y_bits: u32, mode: BrushSampleMode) -> Option<u32> {
+    let .Some(b) = st.brushes.get_view(h) else { return .None }
+    let x = std.f32.from_bits(x_bits)
+    let y = std.f32.from_bits(y_bits)
+    match b {
+        .Solid(c) => .Some(c)
+        .Hatch(hv) => .Some(hatch_sample(hv, x, y))
+        .Line(lv) => .Some(line_sample(lv, x, y))
+        .Texture(tv) => .Some(texture_sample(tv, x, y, mode.nearest, mode.half_pixel))
+        .External { .. } => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stroke expansion (`geometry/raster.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn pt_offset(p: GpPointF, dir: GpPointF, dist: f32) -> GpPointF {
+    GpPointF { x: p.x + dir.x * dist, y: p.y + dir.y * dist }
+}
+
+priv fn pt_normal(p: GpPointF) -> GpPointF { GpPointF { x: -p.y, y: p.x } }
+priv fn pt_rev(p: GpPointF) -> GpPointF { GpPointF { x: -p.x, y: -p.y } }
+
+priv fn pt_direction(a: GpPointF, b: GpPointF) -> Option<(GpPointF, f32)> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f64.hypot(dx.to_f64(), dy.to_f64()).to_f32()
+    if std.f32.is_finite(len) && len > 0.0f32 {
+        .Some((GpPointF { x: dx / len, y: dy / len }, len))
+    } else {
+        .None
+    }
+}
+
+priv fn signed_area2(pts: [GpPointF]) -> f64 {
+    let n = pts.len()
+    let area = 0.0f64
+    for i in 0u64..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        area += a.x.to_f64() * b.y.to_f64() - a.y.to_f64() * b.x.to_f64()
+    }
+    area
+}
+
+priv fn add_ccw_polygon(mut out: PathData, pts: [GpPointF]) -> u32 {
+    let n = pts.len()
+    if n < 3u64 { return GP_OK }
+    let area = signed_area2(pts)
+    if !std.f64.is_finite(area) { return GP_INVALID_PARAMETER }
+    if !path_check_reserve(out, n) { return GP_OUT_OF_MEMORY }
+    let rev = area < 0.0f64
+    for i in 0u64..n {
+        let pt = pts[if rev { n - i - 1u64 } else { i }]
+        let k = if i == 0u64 { PT_START } else if i + 1u64 == n { PT_LINE | PT_CLOSE } else { PT_LINE }
+        out.entries.push(Vertex { x: pt.x, y: pt.y, kind: k })
+    }
+    GP_OK
+}
+
+priv fn add_disk(mut out: PathData, center: GpPointF, r: f32) -> u32 {
+    let nf = std.f64.ceil(std.f64.PI * std.f64.sqrt(std.f64.max(0.0f64, r.to_f64() * 2.0f64)))
+    let n = i64_min(i64_max(f64_to_i64_sat(nf), 12i64), 64i64).to_u64()
+    let tau = 2.0f64 * std.f64.PI
+    let poly = Vec.with_capacity<GpPointF>(n)
+    for i in 0u64..n {
+        let (sy, cx) = std.f64.sin_cos(tau * i.to_f64() / n.to_f64())
+        poly.push(pt_offset(center, GpPointF { x: cx.to_f32(), y: sy.to_f32() }, r))
+    }
+    add_ccw_polygon(mut out, poly.view_of())
+}
+
+priv fn add_join(mut out: PathData, pen: GpPenObj, a: GpPointF, pivot: GpPointF, b: GpPointF, radius: f32) -> u32 {
+    let .Some((u, _)) = pt_direction(a, pivot) else { return GP_OK }
+    let .Some((v, _)) = pt_direction(pivot, b) else { return GP_OK }
+    let cross = u.x * v.y - u.y * v.x
+    if std.f32.abs(cross) < 1e-6f32 { return GP_OK }
+    if pen.join == 2u32 { return add_disk(mut out, pivot, radius) }
+    let side = if cross >= 0.0f32 { -radius } else { radius }
+    let s = pt_offset(pivot, pt_normal(u), side)
+    let t = pt_offset(pivot, pt_normal(v), side)
+    if pen.join == 0u32 || pen.join == 3u32 {
+        let den = 1.0f32 + u.x * v.x + u.y * v.y
+        if den > 1e-6f32 && 2.0f32 <= den * pen.miter * pen.miter {
+            let tip = pt_offset(pivot, GpPointF { x: -u.y - v.y, y: u.x + v.x }, side / den)
+            return add_ccw_polygon(mut out, [pivot, s, tip, t])
+        }
+    }
+    add_ccw_polygon(mut out, [pivot, s, t])
+}
+
+priv fn cap_at(tip: GpPointF, dir: GpPointF, n: GpPointF, x: f32, y: f32) -> GpPointF {
+    pt_offset(pt_offset(tip, dir, x), n, y)
+}
+
+priv fn add_cap(
+    mut out: PathData,
+    pen: GpPenObj,
+    kind: u32,
+    use_end_custom: bool,
+    has_custom: bool,
+    tip: GpPointF,
+    dir: GpPointF,
+    width: f32,
+) -> u32 {
+    let n = pt_normal(dir)
+    let r = width * 0.5f32
+    if kind == 1u32 {
+        return add_ccw_polygon(mut out, [cap_at(tip, dir, n, 0.0f32, -r), cap_at(tip, dir, n, r, -r), cap_at(tip, dir, n, r, r), cap_at(tip, dir, n, 0.0f32, r)])
+    }
+    if kind == 2u32 { return add_disk(mut out, tip, r) }
+    if kind == 3u32 {
+        return add_ccw_polygon(mut out, [cap_at(tip, dir, n, 0.0f32, -r), cap_at(tip, dir, n, r, 0.0f32), cap_at(tip, dir, n, 0.0f32, r)])
+    }
+    if kind == 0x11u32 {
+        return add_ccw_polygon(mut out, [cap_at(tip, dir, n, -width, -width), cap_at(tip, dir, n, width, -width), cap_at(tip, dir, n, width, width), cap_at(tip, dir, n, -width, width)])
+    }
+    if kind == 0x12u32 { return add_disk(mut out, tip, width) }
+    if kind == 0x13u32 {
+        return add_ccw_polygon(mut out, [cap_at(tip, dir, n, -width, 0.0f32), cap_at(tip, dir, n, 0.0f32, -width), cap_at(tip, dir, n, width, 0.0f32), cap_at(tip, dir, n, 0.0f32, width)])
+    }
+    if kind == 0x14u32 {
+        let half = (2.0f64 * width.to_f64() / std.f64.sqrt(3.0f64)).to_f32()
+        return add_ccw_polygon(mut out, [tip, cap_at(tip, dir, n, -2.0f32 * width, half), cap_at(tip, dir, n, -2.0f32 * width, -half)])
+    }
+    if kind == CAP_CUSTOM && has_custom {
+        let c_opt = if use_end_custom { pen.custom_end } else { pen.custom_start }
+        let .Some(c) = c_opt else { return GP_OK }
+        if c.fill != 0i32 {
+            if c.arrow is .Some(a) {
+                if a.height <= 0.0f32 { return GP_OK }
+            }
+        }
+        let sz = width * c.scale
+        let m = Matrix6 { m0: dir.y * sz, m1: -dir.x * sz, m2: dir.x * sz, m3: dir.y * sz, m4: tip.x, m5: tip.y }
+        let flat = match path_flattened(c.path, m, 0.25f32) {
+            .Ok(f) => f
+            .Err(s) => return s
+        }
+        let spans = path_figure_spans(flat.entries.view_of())
+        if c.fill != 0i32 {
+            for si in 0u64..spans.len() {
+                let sp = spans[si]
+                let vs = Vec.with_capacity<GpPointF>(sp.end - sp.start)
+                for k in sp.start..sp.end {
+                    vs.push(GpPointF { x: flat.entries[k].x, y: flat.entries[k].y })
+                }
+                let st = add_ccw_polygon(mut out, vs.view_of())
+                if st != GP_OK { return st }
+            }
+        } else {
+            let outline = GpPenObj {
+                brush: GpBrushObj.clone_data(pen.brush)
+                brush_handle: pen.brush_handle
+                width: pen.width
+                unit: pen.unit
+                line_caps: c.stroke
+                custom_start: .None
+                custom_end: .None
+                miter: pen.miter
+                join: c.join
+                alignment: 0u32
+                dash_style: 0u32
+                dash_cap: pen.dash_cap
+                dash_offset: pen.dash_offset
+                dashes: []
+                compound: []
+                transform: pen.transform
+            }
+            for si in 0u64..spans.len() {
+                let st = stroke_figure(mut out, outline, flat.entries.view_of(), spans[si], width)
+                if st != GP_OK { return st }
+            }
+        }
+    }
+    GP_OK
+}
+
+priv fn add_strip(mut out: PathData, start: GpPointF, end: GpPointF, n: GpPointF, lo: f32, hi: f32) -> u32 {
+    add_ccw_polygon(mut out, [pt_offset(start, n, lo), pt_offset(end, n, lo), pt_offset(end, n, hi), pt_offset(start, n, hi)])
+}
+
+priv fn cap_inset(pen: GpPenObj, cap_kind: u32, is_end: bool, width: f32) -> f32 {
+    if cap_kind == 0x14u32 { return width }
+    if cap_kind == CAP_CUSTOM {
+        let opt = if is_end { pen.custom_end } else { pen.custom_start }
+        if opt is .Some(c) { return c.inset * width }
+    }
+    0.0f32
+}
+
+priv fn stroke_part(mut out: PathData, pen: GpPenObj, pts: [GpPointF], closed: bool, width: f32, cap0: u32, cap1: u32) -> u32 {
+    let n = pts.len()
+    if n < 2u64 { return GP_OK }
+    let lo = -0.5f32 * width
+    if closed && pen.alignment == 1u32 {
+        lo = if signed_area2(pts) >= 0.0f64 { 0.0f32 } else { -width }
+    }
+    let seg_count = if closed { n } else { n - 1u64 }
+    for i in 0u64..seg_count {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let .Some((dir, len)) = pt_direction(a, b) else { continue }
+        let start_in = 0.0f32
+        let end_in = 0.0f32
+        if !closed && i == 0u64 {
+            start_in = std.f32.min(cap_inset(pen, cap0, false, width), len)
+            let s1 = add_cap(mut out, pen, cap0, false, cap0 == CAP_CUSTOM, a, pt_rev(dir), width)
+            if s1 != GP_OK { return s1 }
+            a = pt_offset(a, dir, start_in)
+            if cap0 == CAP_CUSTOM {
+                if pen.custom_start is .Some(c) {
+                    let s2 = add_cap(mut out, pen, c.base, false, false, a, pt_rev(dir), width)
+                    if s2 != GP_OK { return s2 }
+                }
+            }
+        }
+        if !closed && i + 2u64 == n {
+            end_in = std.f32.min(cap_inset(pen, cap1, true, width), len)
+            let s1 = add_cap(mut out, pen, cap1, true, cap1 == CAP_CUSTOM, b, dir, width)
+            if s1 != GP_OK { return s1 }
+            b = pt_offset(b, dir, -end_in)
+            if cap1 == CAP_CUSTOM {
+                if pen.custom_end is .Some(c) {
+                    let s2 = add_cap(mut out, pen, c.base, true, false, b, dir, width)
+                    if s2 != GP_OK { return s2 }
+                }
+            }
+        }
+        if start_in + end_in >= len { continue }
+        let norm = pt_normal(dir)
+        if pen.compound.is_empty() {
+            let s = add_strip(mut out, a, b, norm, lo, lo + width)
+            if s != GP_OK { return s }
+        } else {
+            let k: u64 = 0u64
+            while k + 1u64 < pen.compound.len() {
+                let s = add_strip(mut out, a, b, norm, lo + pen.compound[k] * width, lo + pen.compound[k + 1u64] * width)
+                if s != GP_OK { return s }
+                k += 2u64
+            }
+        }
+        if (closed || i > 0u64) && pen.compound.is_empty() && lo != 0.0f32 && lo != -width {
+            let s = add_join(mut out, pen, pts[(i + n - 1u64) % n], pts[i], pts[(i + 1u64) % n], width * 0.5f32)
+            if s != GP_OK { return s }
+        }
+    }
+    GP_OK
+}
+
+priv fn dash_pattern_for(pen: GpPenObj) -> Vec<f32> {
+    if pen.dash_style == 1u32 { return [3.0f32, 1.0f32] }
+    if pen.dash_style == 2u32 { return [1.0f32, 1.0f32] }
+    if pen.dash_style == 3u32 { return [3.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    if pen.dash_style == 4u32 { return [3.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32] }
+    if pen.dash_style == 5u32 { return pen.dashes.clone() }
+    []
+}
+
+priv fn stroke_figure(mut out: PathData, pen: GpPenObj, entries: [Vertex], span: FigureSpan, width: f32) -> u32 {
+    let pts: Vec<GpPointF> = Vec.with_capacity<GpPointF>(span.end - span.start)
+    for i in span.start..span.end {
+        let v = entries[i]
+        if pts.is_empty() || pts[pts.len() - 1u64].x != v.x || pts[pts.len() - 1u64].y != v.y {
+            pts.push(GpPointF { x: v.x, y: v.y })
+        }
+    }
+    let closed = span.end > span.start && (entries[span.end - 1u64].kind & PT_CLOSE) != 0u8
+    if closed && pts.len() >= 2u64 && pts[0].x == pts[pts.len() - 1u64].x && pts[0].y == pts[pts.len() - 1u64].y {
+        pts.truncate(pts.len() - 1u64)
+    }
+    if pts.len() < 2u64 { return GP_OK }
+    let pat = dash_pattern_for(pen)
+    if pat.is_empty() {
+        return stroke_part(mut out, pen, pts.view_of(), closed, width, pen.line_caps[0], pen.line_caps[1])
+    }
+    let scale = std.f32.max(width, 1.0f32).to_f64()
+    let pat_n = pat.len()
+    let pat_len = pat_n * (1u64 + (pat_n % 2u64))
+    let period = 0.0f64
+    for i in 0u64..pat_len { period += pat[i % pat_n].to_f64() * scale }
+    if !std.f32.is_finite(pen.dash_offset) || !std.f64.is_finite(period) || period <= 0.0f64 {
+        return GP_INVALID_PARAMETER
+    }
+    let offset = std.f64.rem_euclid(pen.dash_offset.to_f64() * scale, period)
+    let index: u64 = 0u64
+    while index + 1u64 < pat_len {
+        let d = pat[index % pat_n].to_f64() * scale
+        if offset < d { break }
+        offset -= d
+        index += 1u64
+    }
+    let remaining = pat[index % pat_n].to_f64() * scale - offset
+    let run: Vec<GpPointF> = []
+    let n = pts.len()
+    let first_cap = if closed { pen.dash_cap } else { pen.line_caps[0] }
+    let seg_count = if closed { n } else { n - 1u64 }
+    for i in 0u64..seg_count {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let .Some((dir, len_f)) = pt_direction(a, b) else { continue }
+        let len = len_f.to_f64()
+        if len / period * pat_len.to_f64() > MAX_PATH_POINTS.to_f64() { return GP_OUT_OF_MEMORY }
+        let at = 0.0f64
+        while at < len {
+            let end = std.f64.min(at + remaining, len)
+            if end <= at { return GP_OUT_OF_MEMORY }
+            if (index % 2u64) == 0u64 {
+                if run.is_empty() { run.push(pt_offset(a, dir, at.to_f32())) }
+                run.push(if end == len { b } else { pt_offset(a, dir, end.to_f32()) })
+            }
+            remaining -= end - at
+            at = end
+            if remaining <= 2.220446049250313e-16f64 * len {
+                if !run.is_empty() {
+                    let end_cap = if !closed && i + 2u64 == n && at == len { pen.line_caps[1] } else { pen.dash_cap }
+                    let s = stroke_part(mut out, pen, run.view_of(), false, width, first_cap, end_cap)
+                    if s != GP_OK { return s }
+                    run.clear()
+                }
+                first_cap = pen.dash_cap
+                index = (index + 1u64) % pat_len
+                remaining = pat[index % pat_n].to_f64() * scale
+            }
+        }
+    }
+    if !run.is_empty() {
+        let end_cap = if closed { pen.dash_cap } else { pen.line_caps[1] }
+        return stroke_part(mut out, pen, run.view_of(), false, width, first_cap, end_cap)
+    }
+    GP_OK
+}
+
+pub fn path_widen(p: PathData, pen: GpPenObj, m: Matrix6, dpi: f32, flatness: f32) -> Result<PathData, u32> {
+    let out = PathData.new(1u32)
+    if pen.unit == UNIT_PIXEL && pen.width <= 0.0f32 { return .Ok(move out) }
+    let width = if pen.unit == UNIT_WORLD {
+        std.f32.max(pen.width, 1.0f32)
+    } else {
+        pen.width * unit_factor(pen.unit, dpi)
+    }
+    if !std.f32.is_finite(width) { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(inv) = mat_invert(pen.transform) else { return .Err(GP_INVALID_PARAMETER) }
+    let pre = if pen.unit == UNIT_PIXEL { mat_mul(m, inv) } else { inv }
+    let flat = match path_flattened(p, pre, flatness) {
+        .Ok(f) => f
+        .Err(s) => return .Err(s)
+    }
+    let spans = path_figure_spans(flat.entries.view_of())
+    for i in 0u64..spans.len() {
+        let s = stroke_figure(mut out, pen, flat.entries.view_of(), spans[i], width)
+        if s != GP_OK { return .Err(s) }
+    }
+    let post = if pen.unit == UNIT_PIXEL { pen.transform } else { mat_mul(pen.transform, m) }
+    path_transform(mut out, post)
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Scanline intersection, hit-test, and fill
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct ScanHit {
+    x_bits: u64 = 0u64
+    delta: i32 = 0i32
+}
+
+priv fn collect_intersections(p: PathData, spans: [FigureSpan], y: f64, mut hits: Vec<ScanHit>) {
+    hits.clear()
+    for si in 0u64..spans.len() {
+        let sp = spans[si]
+        let flen = sp.end - sp.start
+        if flen < 3u64 { continue }
+        for k in 0u64..flen {
+            let a = p.entries[sp.start + k]
+            let b = p.entries[sp.start + ((k + 1u64) % flen)]
+            let y0 = a.y.to_f64()
+            let y1 = b.y.to_f64()
+            if (y0 <= y && y < y1) || (y1 <= y && y < y0) {
+                let x = a.x.to_f64() + (b.x.to_f64() - a.x.to_f64()) * ((y - y0) / (y1 - y0))
+                hits.push(ScanHit { x_bits: x.to_bits(), delta: if y0 < y1 { 1i32 } else { -1i32 } })
+            }
+        }
+    }
+}
+
+pub fn path_contains_pt(p: PathData, x: f32, y: f32) -> bool {
+    let spans = path_figure_spans(p.entries.view_of())
+    let hits: Vec<ScanHit> = []
+    collect_intersections(p, spans.view_of(), round_i32(y).to_f64(), mut hits)
+    let xf = round_i32(x).to_f64()
+    let winding: i32 = 0i32
+    for i in 0u64..hits.len() {
+        if std.f64.from_bits(hits[i].x_bits) <= xf { winding += hits[i].delta }
+    }
+    if p.fill == 0u32 { (winding & 1i32) != 0i32 } else { winding != 0i32 }
+}
+
+pub fn raster_fill_path(
+    st: GdiplusCState,
+    graphics_h: u64,
+    g: GraphicsInfo,
+    p: PathData,
+    brush: GpBrushObj,
+    brush_h: u64,
+) -> u32 needs { GdiplusCHost } {
+    if p.entries.len() < 3u64 { return GP_OK }
+    if g.compositing_mode == 0u32 {
+        if brush is .Solid(c) {
+            if (c >> 24u32) == 0u32 { return GP_OK }
+        }
+    }
+    if g.target_kind == TARGET_RECORDING {
+        let snap = path_to_snapshot(p)
+        return GdiplusCHost.graphics_record_fill_path(graphics_h, brush_h, p.fill, snap.xs_bits.view_of(), snap.ys_bits.view_of(), snap.types.view_of())
+    }
+    let sampler = match prepare_sampler(brush, g) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    let xmin = std.f32.INFINITY
+    let xmax = std.f32.NEG_INFINITY
+    let ymin = std.f32.INFINITY
+    let ymax = std.f32.NEG_INFINITY
+    for i in 0u64..p.entries.len() {
+        let v = p.entries[i]
+        if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) { return GP_INVALID_PARAMETER }
+        if v.x < xmin { xmin = v.x }
+        if v.x > xmax { xmax = v.x }
+        if v.y < ymin { ymin = v.y }
+        if v.y > ymax { ymax = v.y }
+    }
+    let x0 = i32_max(std.f64.to_i32_sat(std.f64.floor(xmin.to_f64())), g.bounds_left)
+    let x1_c = std.f64.to_i32_sat(std.f64.ceil(xmax.to_f64()))
+    let x1 = i32_min(if x1_c == std.i32.MAX { std.i32.MAX } else { x1_c + 1i32 }, g.bounds_right)
+    let y0 = i32_max(std.f64.to_i32_sat(std.f64.floor(ymin.to_f64())), g.bounds_top)
+    let y1_c = std.f64.to_i32_sat(std.f64.ceil(ymax.to_f64()))
+    let y1 = i32_min(if y1_c == std.i32.MAX { std.i32.MAX } else { y1_c + 1i32 }, g.bounds_bottom)
+    if x0 >= x1 || y0 >= y1 { return GP_OK }
+    let len = (x1.to_i64() - x0.to_i64()).to_u64()
+    if len > MAX_OWNED_BYTES { return GP_OUT_OF_MEMORY }
+    let nx: u32 = if g.smoothing_mode == 2i32 || g.smoothing_mode == 4i32 || g.smoothing_mode == 5i32 { 8u32 } else { 1u32 }
+    let ny: u32 = if g.smoothing_mode == 2i32 || g.smoothing_mode == 4i32 { 4u32 } else if g.smoothing_mode == 5i32 { 8u32 } else { 1u32 }
+    let samples = nx * ny
+    let offset = if g.pixel_offset == 2i32 || g.pixel_offset == 4i32 { 0.0f64 } else { 0.5f64 }
+    let is_image = g.target_kind == TARGET_IMAGE
+    if is_image {
+        let .Some(img) = GdiplusCHost.image_get_info(g.target_handle) else { return GP_INVALID_PARAMETER }
+        if img.is_locked { return GP_OBJECT_BUSY }
+    }
+    let spans = path_figure_spans(p.entries.view_of())
+    let coverage = Vec.zeroed_u8(len)
+    let hits: Vec<ScanHit> = []
+    let replace = g.compositing_mode == 1u32
+    let y = y0
+    while y < y1 {
+        for i in 0u64..len { coverage[i] = 0u8 }
+        for j in 0u32..ny {
+            let sy = y.to_f64() - offset + (j.to_f64() + 0.5f64) / ny.to_f64()
+            collect_intersections(p, spans.view_of(), sy, mut hits)
+            hits.sort_by { a, b =>
+                let xa = std.f64.from_bits(a.x_bits)
+                let xb = std.f64.from_bits(b.x_bits)
+                if xa < xb { .Less } else if xa > xb { .Greater } else { .Equal }
+            }
+            let winding: i32 = 0i32
+            let start: i64 = 0i64
+            let limit = len.to_i64() * nx.to_i64()
+            for hi in 0u64..hits.len() {
+                let hx = std.f64.from_bits(hits[hi].x_bits)
+                let end = i64_min(i64_max(f64_to_i64_sat(std.f64.ceil((hx - x0.to_f64() + offset) * nx.to_f64() - 0.5f64)), 0i64), limit)
+                let inside = if p.fill == 0u32 { (winding & 1i32) != 0i32 } else { winding != 0i32 }
+                if inside && start < end {
+                    let w = nx.to_i64()
+                    let first = (start / w).to_u64()
+                    let last = ((end - 1i64) / w).to_u64()
+                    if first == last {
+                        coverage[first] += (end - start).to_u8()
+                    } else {
+                        coverage[first] += (w - (start % w)).to_u8()
+                        for k in (first + 1u64)..last { coverage[k] += nx.to_u8() }
+                        coverage[last] += (((end - 1i64) % w) + 1i64).to_u8()
+                    }
+                }
+                winding += hits[hi].delta
+                start = end
+            }
+        }
+        let any_hit = for i in 0u64..len {
+            if coverage[i] != 0u8 { break true }
+        } else {
+            false
+        }
+        if any_hit {
+            if is_image {
+                let row_px = match GdiplusCHost.image_read_argb_rect(g.target_handle, x0.to_u32(), y.to_u32(), len.to_u32(), 1u32) {
+                    .Some(v) => v
+                    .None => return GP_GENERIC_ERROR
+                }
+                let wrote = false
+                for i in 0u64..len {
+                    let n = coverage[i]
+                    if n == 0u8 { continue }
+                    let x = x0 + i.to_i32()
+                    if !graphics_accepts_pixel(st, graphics_h, g, x, y) { continue }
+                    let color = sample_brush_at(brush, sampler, x, y)
+                    let a = ((color >> 24u32) * n.to_u32() + samples / 2u32) / samples
+                    let src = (color & 0x00FF_FFFFu32) | (a << 24u32)
+                    row_px[i] = if replace { src } else { alpha_blend_argb(row_px[i], src) }
+                    wrote = true
+                }
+                if wrote {
+                    if !GdiplusCHost.image_write_argb_rect(g.target_handle, x0.to_u32(), y.to_u32(), len.to_u32(), 1u32, row_px.view_of()) {
+                        return GP_GENERIC_ERROR
+                    }
+                }
+            } else if g.target_kind == TARGET_HDC {
+                for i in 0u64..len {
+                    let n = coverage[i]
+                    if n == 0u8 { continue }
+                    let x = x0 + i.to_i32()
+                    if !graphics_accepts_pixel(st, graphics_h, g, x, y) { continue }
+                    let color = sample_brush_at(brush, sampler, x, y)
+                    let a = ((color >> 24u32) * n.to_u32() + samples / 2u32) / samples
+                    let src = (color & 0x00FF_FFFFu32) | (a << 24u32)
+                    let _ = GdiplusCHost.graphics_plot_hdc_pixel(g.target_handle, x, y, src, replace)
+                }
+            }
+        }
+        y += 1i32
+    }
+    GP_OK
+}
+
+priv fn paint_path_with(st: GdiplusCState, graphics_h: u64, tool_h: u64, is_pen: bool, p: PathData) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(g) = GdiplusCHost.graphics_get_info(graphics_h) else { return GP_INVALID_PARAMETER }
+    if graphics_is_busy(st, graphics_h, g) { return GP_OBJECT_BUSY }
+    let dev = graphics_device_transform(g)
+    if is_pen {
+        let .Some(pen) = pen_snapshot(st, tool_h) else { return GP_INVALID_PARAMETER }
+        let dpi_x = std.f32.from_bits(g.dpi_x_bits)
+        let flat = match path_widen(p, pen, dev, dpi_x, 0.25f32) {
+            .Ok(f) => f
+            .Err(e) => return e
+        }
+        raster_fill_path(st, graphics_h, g, flat, pen.brush, pen.brush_handle)
+    } else {
+        let brush = match brush_snapshot(st, tool_h) {
+            .Ok(b) => b
+            .Err(_) => return GP_INVALID_PARAMETER
+        }
+        let flat = match path_flattened(p, dev, 0.25f32) {
+            .Ok(f) => f
+            .Err(e) => return e
+        }
+        raster_fill_path(st, graphics_h, g, flat, brush, tool_h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path paint, widen, hit-test, and Draw*/Fill* shape exports
+// ---------------------------------------------------------------------------
+
+pub fn gdip_fill_path(st: GdiplusCState, g: u64, brush: u64, h: u64) -> u32 needs { GdiplusCHost } {
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    paint_path_with(st, g, brush, false, p)
+}
+
+pub fn gdip_draw_path(st: GdiplusCState, g: u64, pen: u64, h: u64) -> u32 needs { GdiplusCHost } {
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    paint_path_with(st, g, pen, true, p)
+}
+
+pub fn gdip_widen_path(mut st: GdiplusCState, h: u64, pen_h: u64, matrix: u64, flatness: f32) -> u32 needs { GdiplusCHost } {
+    let .Some(pen) = pen_snapshot(st, pen_h) else { return GP_INVALID_PARAMETER }
+    let m = if matrix == 0u64 {
+        mat_identity()
+    } else {
+        let .Some(mv) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+        mv
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if p.entries.len() < 2u64 { return GP_OUT_OF_MEMORY }
+    match path_widen(p, pen, m, 96.0f32, flatness) {
+        .Ok(outline) => { path_store(mut st, h, move outline); GP_OK }
+        .Err(e) => e
+    }
+}
+
+priv fn path_visible_impl(
+    st: GdiplusCState,
+    h: u64,
+    x: f32,
+    y: f32,
+    has_pen: bool,
+    pen_h: u64,
+    g_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let px = x
+    let py = y
+    let flat = if has_pen {
+        let .Some(pen) = pen_snapshot(st, pen_h) else { return GP_INVALID_PARAMETER }
+        if p.entries.len() < 2u64 { return GP_OUT_OF_MEMORY }
+        let m = mat_identity()
+        let dpi = 96.0f32
+        if g_h != 0u64 {
+            let .Some(g) = GdiplusCHost.graphics_get_info(g_h) else { return GP_INVALID_PARAMETER }
+            if graphics_is_busy(st, g_h, g) { return GP_OBJECT_BUSY }
+            m = graphics_device_transform(g)
+            dpi = std.f32.from_bits(g.dpi_x_bits)
+        }
+        let tp = mat_transform_pt(m, x, y)
+        px = tp.x
+        py = tp.y
+        match path_widen(p, pen, m, dpi, 0.25f32) {
+            .Ok(f) => f
+            .Err(e) => return e
+        }
+    } else {
+        match path_flattened(p, mat_identity(), 0.25f32) {
+            .Ok(f) => f
+            .Err(e) => return e
+        }
+    }
+    let inside = if path_contains_pt(flat, px, py) { 1i32 } else { 0i32 }
+    if !guest_wr_i32(out_va, inside) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_is_visible_path_point(st: GdiplusCState, h: u64, x: f32, y: f32, g: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { let _ = g; path_visible_impl(st, h, x, y, false, 0u64, 0u64, out) }
+pub fn gdip_is_visible_path_point_i(st: GdiplusCState, h: u64, x: i32, y: i32, g: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { let _ = g; path_visible_impl(st, h, x.to_f32(), y.to_f32(), false, 0u64, 0u64, out) }
+pub fn gdip_is_outline_visible_path_point(st: GdiplusCState, h: u64, x: f32, y: f32, pen: u64, g: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { path_visible_impl(st, h, x, y, true, pen, g, out) }
+pub fn gdip_is_outline_visible_path_point_i(st: GdiplusCState, h: u64, x: i32, y: i32, pen: u64, g: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { path_visible_impl(st, h, x.to_f32(), y.to_f32(), true, pen, g, out) }
+
+priv fn paint_array_shape(st: GdiplusCState, g: u64, tool: u64, is_pen: bool, fill: u32, pts_va: u64, cnt: i32, kind: u8, closed: bool, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if g == 0u64 || tool == 0u64 { return GP_INVALID_PARAMETER }
+    let min: i32 = if kind == PT_BEZIER { 4i32 } else if closed { 3i32 } else { 2i32 }
+    if kind == PT_BEZIER && (cnt % 3i32) != 1i32 { return GP_INVALID_PARAMETER }
+    let pts = if is_int {
+        match read_guest_points_i(pts_va, cnt, min) { .Ok(v) => v, .Err(s) => return s }
+    } else {
+        match read_guest_points_f(pts_va, cnt, min) { .Ok(v) => v, .Err(s) => return s }
+    }
+    let p = PathData.new(fill)
+    let s = path_append(mut p, pts.view_of(), kind, closed)
+    if s != GP_OK { return s }
+    paint_path_with(st, g, tool, is_pen, p)
+}
+
+priv fn paint_arc_shape(st: GdiplusCState, g: u64, tool: u64, is_pen: bool, r: GpRectF, start: f32, sweep: f32, kind: u32) -> u32 needs { GdiplusCHost } {
+    if g == 0u64 || tool == 0u64 { return GP_INVALID_PARAMETER }
+    let p = PathData.new(0u32)
+    let s = path_add_arc(mut p, r, start, sweep, kind)
+    if s != GP_OK { return s }
+    paint_path_with(st, g, tool, is_pen, p)
+}
+
+priv fn paint_curve_shape(st: GdiplusCState, g: u64, tool: u64, is_pen: bool, fill: u32, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32, closed: bool, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if g == 0u64 || tool == 0u64 { return GP_INVALID_PARAMETER }
+    let p = PathData.new(fill)
+    let s = path_add_curve_guest(mut p, pts, cnt, off, segs, ten, closed, is_int)
+    if s != GP_OK { return s }
+    paint_path_with(st, g, tool, is_pen, p)
+}
+
+priv fn paint_rects_shape(st: GdiplusCState, g: u64, tool: u64, is_pen: bool, rects: u64, cnt: i32, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if g == 0u64 || tool == 0u64 { return GP_INVALID_PARAMETER }
+    let p = PathData.new(0u32)
+    let s = path_add_rectangles_guest(mut p, rects, cnt, is_int)
+    if s != GP_OK { return s }
+    paint_path_with(st, g, tool, is_pen, p)
+}
+
+priv fn sat_m1(v: i32) -> i32 { if v == std.i32.MIN { std.i32.MIN } else { v - 1i32 } }
+
+pub fn gdip_draw_arc(st: GdiplusCState, g: u64, pen: u64, x: f32, y: f32, w: f32, h: f32, s: f32, sw: f32) -> u32 needs { GdiplusCHost } { paint_arc_shape(st, g, pen, true, GpRectF { x, y, width: w, height: h }, s, sw, ARC_KIND_ARC) }
+pub fn gdip_draw_arc_i(st: GdiplusCState, g: u64, pen: u64, x: i32, y: i32, w: i32, h: i32, s: f32, sw: f32) -> u32 needs { GdiplusCHost } { paint_arc_shape(st, g, pen, true, GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: h.to_f32() }, s, sw, ARC_KIND_ARC) }
+pub fn gdip_draw_pie(st: GdiplusCState, g: u64, pen: u64, x: f32, y: f32, w: f32, h: f32, s: f32, sw: f32) -> u32 needs { GdiplusCHost } { paint_arc_shape(st, g, pen, true, GpRectF { x, y, width: w, height: h }, s, sw, ARC_KIND_PIE) }
+pub fn gdip_draw_pie_i(st: GdiplusCState, g: u64, pen: u64, x: i32, y: i32, w: i32, h: i32, s: f32, sw: f32) -> u32 needs { GdiplusCHost } { paint_arc_shape(st, g, pen, true, GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: h.to_f32() }, s, sw, ARC_KIND_PIE) }
+pub fn gdip_draw_rectangles(st: GdiplusCState, g: u64, pen: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_rects_shape(st, g, pen, true, r, cnt, false) }
+pub fn gdip_draw_rectangles_i(st: GdiplusCState, g: u64, pen: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_rects_shape(st, g, pen, true, r, cnt, true) }
+pub fn gdip_draw_bezier(st: GdiplusCState, g: u64, pen: u64, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4: f32) -> u32 needs { GdiplusCHost } {
+    if g == 0u64 || pen == 0u64 { return GP_INVALID_PARAMETER }
+    let p = PathData.new(0u32)
+    let s = path_append(mut p, [GpPointF { x: x1, y: y1 }, GpPointF { x: x2, y: y2 }, GpPointF { x: x3, y: y3 }, GpPointF { x: x4, y: y4 }], PT_BEZIER, false)
+    if s != GP_OK { return s }
+    paint_path_with(st, g, pen, true, p)
+}
+pub fn gdip_draw_bezier_i(st: GdiplusCState, g: u64, pen: u64, x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, x4: i32, y4: i32) -> u32 needs { GdiplusCHost } {
+    gdip_draw_bezier(st, g, pen, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32(), x3.to_f32(), y3.to_f32(), x4.to_f32(), y4.to_f32())
+}
+pub fn gdip_draw_polygon(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, pen, true, 0u32, pts, cnt, PT_LINE, true, false) }
+pub fn gdip_draw_polygon_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, pen, true, 0u32, pts, cnt, PT_LINE, true, true) }
+pub fn gdip_draw_lines(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, pen, true, 0u32, pts, cnt, PT_LINE, false, false) }
+pub fn gdip_draw_lines_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, pen, true, 0u32, pts, cnt, PT_LINE, false, true) }
+pub fn gdip_draw_beziers(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, pen, true, 0u32, pts, cnt, PT_BEZIER, false, false) }
+pub fn gdip_draw_beziers_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, pen, true, 0u32, pts, cnt, PT_BEZIER, false, true) }
+pub fn gdip_draw_curve(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, sat_m1(cnt), 0.5f32, false, false) }
+pub fn gdip_draw_curve2(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32, t: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, sat_m1(cnt), t, false, false) }
+pub fn gdip_draw_curve3(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32, off: i32, seg: i32, t: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, off, seg, t, false, false) }
+pub fn gdip_draw_closed_curve(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, cnt, 0.5f32, true, false) }
+pub fn gdip_draw_closed_curve2(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32, t: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, cnt, t, true, false) }
+pub fn gdip_draw_curve_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, sat_m1(cnt), 0.5f32, false, true) }
+pub fn gdip_draw_curve2_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32, t: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, sat_m1(cnt), t, false, true) }
+pub fn gdip_draw_curve3_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32, off: i32, seg: i32, t: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, off, seg, t, false, true) }
+pub fn gdip_draw_closed_curve_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, cnt, 0.5f32, true, true) }
+pub fn gdip_draw_closed_curve2_i(st: GdiplusCState, g: u64, pen: u64, pts: u64, cnt: i32, t: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, pen, true, 0u32, pts, cnt, 0i32, cnt, t, true, true) }
+
+pub fn gdip_fill_pie(st: GdiplusCState, g: u64, b: u64, x: f32, y: f32, w: f32, h: f32, s: f32, sw: f32) -> u32 needs { GdiplusCHost } { paint_arc_shape(st, g, b, false, GpRectF { x, y, width: w, height: h }, s, sw, ARC_KIND_PIE) }
+pub fn gdip_fill_pie_i(st: GdiplusCState, g: u64, b: u64, x: i32, y: i32, w: i32, h: i32, s: f32, sw: f32) -> u32 needs { GdiplusCHost } { paint_arc_shape(st, g, b, false, GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: h.to_f32() }, s, sw, ARC_KIND_PIE) }
+pub fn gdip_fill_rectangles(st: GdiplusCState, g: u64, b: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if cnt <= 0i32 { return GP_INVALID_PARAMETER }
+    paint_rects_shape(st, g, b, false, r, cnt, false)
+}
+pub fn gdip_fill_rectangles_i(st: GdiplusCState, g: u64, b: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if cnt <= 0i32 { return GP_INVALID_PARAMETER }
+    paint_rects_shape(st, g, b, false, r, cnt, true)
+}
+pub fn gdip_fill_polygon(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32, fill: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, b, false, fill, pts, cnt, PT_LINE, true, false) }
+pub fn gdip_fill_polygon_i(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32, fill: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, b, false, fill, pts, cnt, PT_LINE, true, true) }
+pub fn gdip_fill_polygon2(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, b, false, 0u32, pts, cnt, PT_LINE, true, false) }
+pub fn gdip_fill_polygon2_i(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_array_shape(st, g, b, false, 0u32, pts, cnt, PT_LINE, true, true) }
+pub fn gdip_fill_closed_curve(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, b, false, 0u32, pts, cnt, 0i32, cnt, 0.5f32, true, false) }
+pub fn gdip_fill_closed_curve2(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32, t: f32, fill: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, b, false, fill, pts, cnt, 0i32, cnt, t, true, false) }
+pub fn gdip_fill_closed_curve_i(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, b, false, 0u32, pts, cnt, 0i32, cnt, 0.5f32, true, true) }
+pub fn gdip_fill_closed_curve2_i(st: GdiplusCState, g: u64, b: u64, pts: u64, cnt: i32, t: f32, fill: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { paint_curve_shape(st, g, b, false, fill, pts, cnt, 0i32, cnt, t, true, true) }

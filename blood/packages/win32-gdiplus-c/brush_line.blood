@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ linear gradient and hatch pattern brushes.
+// Ported from `crates/win32-rt/src/misc/gdiplus/line.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/gdiplus/{brush,graphics}.c` and
+// `dlls/gdiplus/tests/brush.c`.
+// Copyright (C) 2007 Google (Evan Stade)
+// Copyright (C) 2003-2004, 2007 Novell, Inc. (Ravindra) and the Wine authors.
+namespace win32_gdiplus_c
+
+// One 8x8 tile per HatchStyle. Row zero is the low byte and its MSB is the
+// leftmost pixel. Diagonal strokes also shade their two horizontal neighbors.
+priv const HATCH_TILES: [u64; 53] = [
+    0x0000_0000_0000_00FFu64 // Horizontal
+    0x8080_8080_8080_8080u64 // Vertical
+    0x0102_0408_1020_4080u64 // ForwardDiagonal
+    0x8040_2010_0804_0201u64 // BackwardDiagonal
+    0x8080_8080_8080_80FFu64 // Cross
+    0x8142_2418_1824_4281u64 // DiagonalCross
+    0x0000_0008_0000_0080u64 // 05Percent
+    0x0008_0080_0008_0080u64 // 10Percent
+    0x0022_0088_0022_0088u64 // 20Percent
+    0x2288_2288_2288_2288u64 // 25Percent
+    0x11AA_44AA_11AA_44AAu64 // 30Percent
+    0x15AA_55AA_51AA_55AAu64 // 40Percent
+    0x55AA_55AA_55AA_55AAu64 // 50Percent
+    0x55BB_55EE_55BB_55EEu64 // 60Percent
+    0xDD77_DD77_DD77_DD77u64 // 70Percent
+    0xFFDD_FF77_FFDD_FF77u64 // 75Percent
+    0xFFFE_FFEF_FFFE_FFEFu64 // 80Percent
+    0x7FFF_FFFF_F7FF_FFFFu64 // 90Percent
+    0x1122_4488_1122_4488u64 // LightDownwardDiagonal
+    0x8844_2211_8844_2211u64 // LightUpwardDiagonal
+    0x9933_66CC_9933_66CCu64 // DarkDownwardDiagonal
+    0x99CC_6633_99CC_6633u64 // DarkUpwardDiagonal
+    0x8307_0E1C_3870_E0C1u64 // WideDownwardDiagonal
+    0xC1E0_7038_1C0E_0783u64 // WideUpwardDiagonal
+    0x8888_8888_8888_8888u64 // LightVertical
+    0x0000_00FF_0000_00FFu64 // LightHorizontal
+    0x5555_5555_5555_5555u64 // NarrowVertical
+    0x00FF_00FF_00FF_00FFu64 // NarrowHorizontal
+    0xCCCC_CCCC_CCCC_CCCCu64 // DarkVertical
+    0x0000_FFFF_0000_FFFFu64 // DarkHorizontal
+    0x0000_1122_4488_0000u64 // DashedDownwardDiagonal
+    0x0000_8844_2211_0000u64 // DashedUpwardDiagonal
+    0x0000_000F_0000_00F0u64 // DashedHorizontal
+    0x0808_0808_0808_0808u64 // DashedVertical
+    0x0420_0110_0240_0880u64 // SmallConfetti
+    0x8D0C_C0D8_1B03_30B1u64 // LargeConfetti
+    0x1824_4281_1824_4281u64 // ZigZag
+    0xC025_1800_C025_1800u64 // Wave
+    0x8142_2418_0804_0201u64 // DiagonalBrick
+    0x0808_08FF_8080_80FFu64 // HorizontalBrick
+    0x5122_1488_4522_5488u64 // Weave
+    0xF0F0_F0F0_55AA_55AAu64 // Plaid
+    0x8001_8000_1008_1000u64 // Divot
+    0x0080_0080_0080_00AAu64 // DottedGrid
+    0x0022_0008_0022_0080u64 // DottedDiamond
+    0x0101_020C_3048_8403u64 // Shingle
+    0x99FF_66FF_99FF_66FFu64 // Trellis
+    0xF8F8_9877_8F8F_8977u64 // Sphere
+    0x8888_88FF_8888_88FFu64 // SmallGrid
+    0x9966_6699_9966_6699u64 // SmallCheckerBoard
+    0x0F0F_0F0F_0F0F_0F0Fu64 // LargeCheckerBoard
+    0x0182_4428_1028_4482u64 // OutlinedDiamond
+    0x0010_387C_FE7C_3810u64 // SolidDiamond
+]
+
+priv const SQRT2_MINUS_HALF: f32 = 0.9142135623730951f32
+
+@derive(Copy, Default, Eq, Show)
+pub struct HatchObj {
+    pub style: u32 = 0u32
+    pub palette: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+}
+
+pub fn hatch_sample(h: HatchObj, x: f32, y: f32) -> u32 {
+    if h.style >= 53u32 { return 0u32 }
+    let tile = HATCH_TILES[h.style.to_u64()]
+    let ry = (std.f64.to_i32_sat(std.f64.floor(y.to_f64())) & 7i32).cast_unsigned()
+    let row = ((tile >> (8u32 * ry)) & 0xFFu64).to_u8()
+    let rx = (std.f64.to_i32_sat(std.f64.floor(x.to_f64())) & 7i32).cast_unsigned()
+    let bits = rotl_u8(row, rx)
+    let diag = h.style == 2u32 || h.style == 3u32 || h.style == 5u32
+    let idx: u64 = if diag && (bits & 0x80u8) != 0u8 {
+        2u64
+    } else if diag && (bits & 0x41u8) != 0u8 {
+        1u64
+    } else if (bits & 0x80u8) != 0u8 {
+        3u64
+    } else {
+        0u64
+    }
+    h.palette[idx]
+}
+
+pub fn gdip_create_hatch_brush(
+    mut st: GdiplusCState,
+    style: u32,
+    foreground: u32,
+    background: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if style >= 53u32 || !guest_buf_ok(out_va, 1u64, 8u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    let pal = [
+        background
+        blend_colors(background, foreground, 0.25f32, false)
+        blend_colors(background, foreground, SQRT2_MINUS_HALF, false)
+        foreground
+    ]
+    brush_insert_new(mut st, .Hatch(HatchObj { style, palette: pal }), out_va)
+}
+
+priv fn get_hatch_field(
+    st: GdiplusCState,
+    h: u64,
+    out_va: u64,
+    which: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(b) = st.brushes.get_view(h) else { return GP_INVALID_PARAMETER }
+    let v = match b {
+        .Hatch(hv) => match which {
+            0u32 => hv.palette[0]
+            1u32 => hv.palette[3]
+            _ => hv.style
+        }
+        _ => return GP_INVALID_PARAMETER
+    }
+    if !guest_wr_u32(out_va, v) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_hatch_background_color(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    get_hatch_field(st, h, out_va, 0u32)
+}
+
+pub fn gdip_get_hatch_foreground_color(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    get_hatch_field(st, h, out_va, 1u32)
+}
+
+pub fn gdip_get_hatch_style(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    get_hatch_field(st, h, out_va, 2u32)
+}
+
+// ---------------------------------------------------------------------------
+// Linear gradient brush (`LineObj`)
+// ---------------------------------------------------------------------------
+
+pub struct LineObj {
+    pub rect: GpRectF
+    pub colors: [u32; 2]
+    pub wrap: u32
+    pub gamma: i32
+    pub blend: BlendObj
+    pub transform: Matrix6
+    pub has_inv_x: bool
+    pub inv_x: [f32; 3]
+}
+
+pub fn LineObj.clone_data(l: LineObj) -> LineObj {
+    LineObj {
+        rect: l.rect
+        colors: l.colors
+        wrap: l.wrap
+        gamma: l.gamma
+        blend: BlendObj.clone_data(l.blend)
+        transform: l.transform
+        has_inv_x: l.has_inv_x
+        inv_x: l.inv_x
+    }
+}
+
+priv fn line_compute_inv_x(m: Matrix6) -> (bool, [f32; 3]) {
+    if mat_invert(m) is .Some(im) {
+        if mat_is_finite(im) {
+            return (true, [im.m0, im.m2, im.m4])
+        }
+    }
+    (false, [0.0f32, 0.0f32, 0.0f32])
+}
+
+pub fn line_sample(l: LineObj, x: f32, y: f32) -> u32 {
+    if !l.has_inv_x { return 0u32 }
+    let u = (x * l.inv_x[0] + y * l.inv_x[1] + l.inv_x[2] - l.rect.x) / l.rect.width
+    let t = if l.wrap == 0u32 {
+        std.f64.rem_euclid(u.to_f64(), 1.0f64).to_f32()
+    } else {
+        let p = std.f64.rem_euclid(u.to_f64(), 2.0f64)
+        std.f64.min(p, 2.0f64 - p).to_f32()
+    }
+    blend_sample(l.blend, l.colors[0], l.colors[1], t, l.gamma != 0i32)
+}
+
+priv fn line_initial_transform(rect: GpRectF, dx: f64, dy: f64) -> Matrix6 {
+    let length = std.f64.hypot(dx, dy)
+    let c = dx / length
+    let s = dy / length
+    let w = rect.width.to_f64()
+    let h = rect.height.to_f64()
+    let cx = rect.x.to_f64() + w * 0.5f64
+    let cy = rect.y.to_f64() + h * 0.5f64
+    let sx = std.f64.abs(c) + std.f64.abs(s) * std.f64.abs(h / w)
+    let sy = std.f64.abs(c) + std.f64.abs(s) * std.f64.abs(w / h)
+    let xx = sx * c
+    let xy = sx * s
+    let yx = -sy * s
+    let yy = sy * c
+    Matrix6 {
+        m0: xx.to_f32()
+        m1: xy.to_f32()
+        m2: yx.to_f32()
+        m3: yy.to_f32()
+        m4: (cx - cx * xx - cy * yx).to_f32()
+        m5: (cy - cx * xy - cy * yy).to_f32()
+    }
+}
+
+priv fn line_new(
+    mut st: GdiplusCState,
+    rect: GpRectF,
+    dx: f64,
+    dy: f64,
+    start_c: u32,
+    end_c: u32,
+    wrap: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let tr = line_initial_transform(rect, dx, dy)
+    if !mat_is_finite(tr) { return GP_INVALID_PARAMETER }
+    let (has_inv_x, inv_x) = line_compute_inv_x(tr)
+    let brush = LineObj {
+        rect
+        colors: [start_c, end_c]
+        wrap
+        gamma: 0i32
+        blend: BlendObj.default_blend()
+        transform: tr
+        has_inv_x
+        inv_x
+    }
+    brush_insert_new(mut st, .Line(move brush), out_va)
+}
+
+priv fn line_from_points(
+    mut st: GdiplusCState,
+    first_va: u64,
+    second_va: u64,
+    is_int: bool,
+    start_c: u32,
+    end_c: u32,
+    wrap: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if wrap == WRAP_CLAMP
+        || !guest_buf_ok(out_va, 1u64, 8u64, true)
+        || !guest_buf_ok(first_va, 1u64, 8u64, false)
+        || !guest_buf_ok(second_va, 1u64, 8u64, false)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let p = if is_int {
+        let .Some(pi) = guest_rd_point_i(first_va) else { return GP_INVALID_PARAMETER }
+        GpPointF { x: pi.x.to_f32(), y: pi.y.to_f32() }
+    } else {
+        let .Some(pf) = guest_rd_point_f(first_va) else { return GP_INVALID_PARAMETER }
+        pf
+    }
+    let q = if is_int {
+        let .Some(qi) = guest_rd_point_i(second_va) else { return GP_INVALID_PARAMETER }
+        GpPointF { x: qi.x.to_f32(), y: qi.y.to_f32() }
+    } else {
+        let .Some(qf) = guest_rd_point_f(second_va) else { return GP_INVALID_PARAMETER }
+        qf
+    }
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) { return GP_INVALID_PARAMETER }
+    if dx == 0.0f32 && dy == 0.0f32 { return GP_OUT_OF_MEMORY }
+    let rx = if p.x < q.x { p.x } else { q.x }
+    let ry = if p.y < q.y { p.y } else { q.y }
+    let rw = std.f32.abs(dx)
+    let rh = std.f32.abs(dy)
+    if dx == 0.0f32 {
+        rx -= rh * 0.5f32
+        rw = rh
+    } else if dy == 0.0f32 {
+        ry -= rw * 0.5f32
+        rh = rw
+    }
+    line_new(mut st, GpRectF { x: rx, y: ry, width: rw, height: rh }, dx.to_f64(), dy.to_f64(), start_c, end_c, wrap, out_va)
+}
+
+pub fn gdip_create_line_brush(mut st: GdiplusCState, p: u64, q: u64, c0: u32, c1: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    line_from_points(mut st, p, q, false, c0, c1, wrap, out_va)
+}
+
+pub fn gdip_create_line_brush_i(mut st: GdiplusCState, p: u64, q: u64, c0: u32, c1: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    line_from_points(mut st, p, q, true, c0, c1, wrap, out_va)
+}
+
+priv fn line_from_rect(
+    mut st: GdiplusCState,
+    rect_va: u64,
+    is_int: bool,
+    start_c: u32,
+    end_c: u32,
+    use_angle: bool,
+    mode: u32,
+    angle: f32,
+    scalable_in: i32,
+    wrap: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if wrap == WRAP_CLAMP
+        || !guest_buf_ok(out_va, 1u64, 8u64, true)
+        || !guest_buf_ok(rect_va, 1u64, 16u64, false)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let rect = if is_int {
+        let .Some(ri) = guest_rd_rect_i(rect_va) else { return GP_INVALID_PARAMETER }
+        rectf_from_i(ri)
+    } else {
+        let .Some(rf) = guest_rd_rect_f(rect_va) else { return GP_INVALID_PARAMETER }
+        rf
+    }
+    let degrees = 0.0f64
+    let scalable = true
+    if use_angle {
+        if !std.f32.is_finite(angle) { return GP_INVALID_PARAMETER }
+        degrees = std.f64.rem_euclid(angle.to_f64(), 360.0f64)
+        scalable = scalable_in != 0i32
+    } else {
+        match mode {
+            0u32 => { degrees = 0.0f64 }
+            1u32 => { degrees = 90.0f64 }
+            2u32 => { degrees = 45.0f64 }
+            3u32 => { degrees = 135.0f64 }
+            _ => return GP_INVALID_PARAMETER
+        }
+    }
+    if !rectf_is_finite(rect) { return GP_INVALID_PARAMETER }
+    if rect.width == 0.0f32 || rect.height == 0.0f32 { return GP_OUT_OF_MEMORY }
+    let dx = 1.0f64
+    let dy = 0.0f64
+    if degrees == 0.0f64 {
+        dx = 1.0f64
+        dy = 0.0f64
+    } else if degrees == 90.0f64 {
+        dx = 0.0f64
+        dy = 1.0f64
+    } else if degrees == 180.0f64 {
+        dx = -1.0f64
+        dy = 0.0f64
+    } else if degrees == 270.0f64 {
+        dx = 0.0f64
+        dy = -1.0f64
+    } else {
+        let (s, c) = std.f64.sin_cos(degrees * (std.f64.PI / 180.0f64))
+        let aspect = if scalable { rect.width.to_f64() / rect.height.to_f64() } else { 1.0f64 }
+        dx = c
+        dy = s * aspect
+    }
+    line_new(mut st, rect, dx, dy, start_c, end_c, wrap, out_va)
+}
+
+pub fn gdip_create_line_brush_from_rect(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, mode: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    line_from_rect(mut st, r, false, c0, c1, false, mode, 0.0f32, 1i32, wrap, out_va)
+}
+
+pub fn gdip_create_line_brush_from_rect_i(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, mode: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    line_from_rect(mut st, r, true, c0, c1, false, mode, 0.0f32, 1i32, wrap, out_va)
+}
+
+pub fn gdip_create_line_brush_from_rect_with_angle(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, angle: f32, scalable: i32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    line_from_rect(mut st, r, false, c0, c1, true, 0u32, angle, scalable, wrap, out_va)
+}
+
+pub fn gdip_create_line_brush_from_rect_with_angle_i(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, angle: f32, scalable: i32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    line_from_rect(mut st, r, true, c0, c1, true, 0u32, angle, scalable, wrap, out_va)
+}
+
+priv fn line_take(mut st: GdiplusCState, h: u64) -> Result<LineObj, u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(b) = st.brushes.remove(h) else { return .Err(GP_INVALID_PARAMETER) }
+    match move b {
+        .Line(l) => .Ok(move l)
+        other => {
+            st.brushes.insert(h, move other)
+            .Err(GP_INVALID_PARAMETER)
+        }
+    }
+}
+
+priv fn line_get_clone(st: GdiplusCState, h: u64) -> Result<LineObj, u32> needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
+    let .Some(b) = st.brushes.get_view(h) else { return .Err(GP_INVALID_PARAMETER) }
+    match b {
+        .Line(l) => .Ok(LineObj.clone_data(l))
+        _ => .Err(GP_INVALID_PARAMETER)
+    }
+}
+
+pub fn gdip_get_line_rect(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 1u64, 16u64, true) || !guest_wr_rect_f(out_va, l.rect) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_line_rect_i(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 1u64, 16u64, true) || !guest_wr_rect_i(out_va, recti_from_f(l.rect)) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_line_colors(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 2u64, 4u64, true)
+        || !guest_wr_u32(out_va, l.colors[0])
+        || !guest_wr_u32(out_va + 4u64, l.colors[1])
+    {
+        return GP_INVALID_PARAMETER
+    }
+    GP_OK
+}
+
+pub fn gdip_set_line_colors(mut st: GdiplusCState, h: u64, c0: u32, c1: u32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    l.colors = [c0, c1]
+    st.brushes.insert(h, .Line(move l))
+    GP_OK
+}
+
+pub fn gdip_get_line_gamma_correction(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_i32(out_va, l.gamma) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_line_gamma_correction(mut st: GdiplusCState, h: u64, gamma: i32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    l.gamma = gamma
+    st.brushes.insert(h, .Line(move l))
+    GP_OK
+}
+
+pub fn gdip_get_line_wrap_mode(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_u32(out_va, l.wrap) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_line_wrap_mode(mut st: GdiplusCState, h: u64, wrap: u32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = if wrap == WRAP_CLAMP { GP_INVALID_PARAMETER } else {
+        l.wrap = wrap
+        GP_OK
+    }
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_get_line_blend_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_i32(out_va, l.blend.factors.len().to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_line_blend(st: GdiplusCState, h: u64, factors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    blend_get_factors(l.blend, factors_va, pos_va, count)
+}
+
+pub fn gdip_set_line_blend(mut st: GdiplusCState, h: u64, factors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = blend_set_factors(mut l.blend, factors_va, pos_va, count)
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_get_line_preset_blend_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_i32(out_va, l.blend.colors.len().to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_line_preset_blend(st: GdiplusCState, h: u64, colors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    blend_get_preset(l.blend, colors_va, pos_va, count)
+}
+
+pub fn gdip_set_line_preset_blend(mut st: GdiplusCState, h: u64, colors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = blend_set_preset(mut l.blend, colors_va, pos_va, count)
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_set_line_linear_blend(mut st: GdiplusCState, h: u64, focus: f32, scale: f32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = blend_set_linear(mut l.blend, focus, scale)
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_set_line_sigma_blend(mut st: GdiplusCState, h: u64, focus: f32, scale: f32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = blend_set_sigma(mut l.blend, focus, scale)
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+priv fn line_apply_matrix(mut l: LineObj, m: Matrix6) -> u32 {
+    if !mat_is_finite(m) { return GP_INVALID_PARAMETER }
+    l.transform = m
+    let (ok, ix) = line_compute_inv_x(m)
+    l.has_inv_x = ok
+    l.inv_x = ix
+    GP_OK
+}
+
+pub fn gdip_get_line_transform(st: GdiplusCState, h: u64, matrix_h: u64) -> u32 needs { GdiplusCHost } {
+    let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
+    if matrix_h == 0u64 || !GdiplusCHost.matrix_set(matrix_h, l.transform) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_set_line_transform(mut st: GdiplusCState, h: u64, matrix_h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if matrix_h == 0u64 { return GP_INVALID_PARAMETER }
+    let .Some(m) = GdiplusCHost.matrix_get(matrix_h) else { return GP_INVALID_PARAMETER }
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = line_apply_matrix(mut l, m)
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_reset_line_transform(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = line_apply_matrix(mut l, mat_identity())
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_multiply_line_transform(mut st: GdiplusCState, h: u64, matrix_h: u64, order: u32) -> u32 needs { GdiplusCHost } {
+    if matrix_h == 0u64 {
+        // Null multiplier explicitly leaves a valid line brush unchanged.
+        return match line_get_clone(st, h) { .Ok(_) => GP_OK, .Err(e) => e }
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(m) = GdiplusCHost.matrix_get(matrix_h) else { return GP_INVALID_PARAMETER }
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = match mat_apply_order(l.transform, m, order) {
+        .Ok(next) => line_apply_matrix(mut l, next)
+        .Err(e) => e
+    }
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_rotate_line_transform(mut st: GdiplusCState, h: u64, degrees: f32, order: u32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = match mat_rotate(l.transform, degrees, order) {
+        .Ok(next) => line_apply_matrix(mut l, next)
+        .Err(e) => e
+    }
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_scale_line_transform(mut st: GdiplusCState, h: u64, sx: f32, sy: f32, order: u32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = match mat_scale(l.transform, sx, sy, order) {
+        .Ok(next) => line_apply_matrix(mut l, next)
+        .Err(e) => e
+    }
+    st.brushes.insert(h, .Line(move l))
+    rc
+}
+
+pub fn gdip_translate_line_transform(mut st: GdiplusCState, h: u64, dx: f32, dy: f32, order: u32) -> u32 needs { GdiplusCHost } {
+    let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
+    let rc = match mat_translate(l.transform, dx, dy, order) {
+        .Ok(next) => line_apply_matrix(mut l, next)
+        .Err(e) => e
+    }
+    st.brushes.insert(h, .Line(move l))
+    rc
+}

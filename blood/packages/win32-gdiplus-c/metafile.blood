@@ -1,0 +1,821 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// File, stream, native-handle, and recorded GDI+ metafiles (EMF / EMF+ / WMF).
+// Ported from `crates/win32-rt/src/misc/gdiplus/metafile.rs`.
+// Adapted from Wine 12.0-rc2 `include/gdiplusmetaheader.h`,
+// `dlls/gdiplus/{metafile,image}.c` and their tests.
+// Copyright (C) 2007 Google (Evan Stade), 2011 Vincent Povirk for CodeWeavers,
+// 2012, 2016 Dmitry Timoshkov and the Wine authors.
+namespace win32_gdiplus_c
+
+pub const PLACEABLE_KEY: u32 = 0x9AC6_CDD7u32
+pub const EMR_HEADER: u32 = 1u32
+pub const EMR_EOF: u32 = 14u32
+pub const EMR_GDICOMMENT: u32 = 70u32
+priv const EMF_SIG: u32 = 0x464D_4520u32
+priv const EMF_PLUS_HEADER: u16 = 0x4001u16
+priv const EMF_PLUS_EOF: u16 = 0x4002u16
+
+/// 140-byte `MetafileHeader` serialized unaligned to guest memory.
+pub struct MetafileHeader {
+    pub kind: u32
+    pub size: u32
+    pub version: u32
+    pub flags: u32
+    pub dpi_x_bits: u32
+    pub dpi_y_bits: u32
+    pub bounds: GpRect
+    pub raw: Vec<u8> // always 88 bytes
+    pub plus_size: i32
+    pub logical_x: i32
+    pub logical_y: i32
+}
+
+pub fn MetafileHeader.clone_data(h: MetafileHeader) -> MetafileHeader {
+    MetafileHeader {
+        kind: h.kind, size: h.size, version: h.version, flags: h.flags
+        dpi_x_bits: h.dpi_x_bits, dpi_y_bits: h.dpi_y_bits
+        bounds: h.bounds, raw: h.raw.clone()
+        plus_size: h.plus_size, logical_x: h.logical_x, logical_y: h.logical_y
+    }
+}
+
+pub fn metafile_header_write_guest(dst_va: u64, h: MetafileHeader) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf = Vec.zeroed_u8(140u64)
+    vec_put_u32_le(mut buf, 0u64, h.kind)
+    vec_put_u32_le(mut buf, 4u64, h.size)
+    vec_put_u32_le(mut buf, 8u64, h.version)
+    vec_put_u32_le(mut buf, 12u64, h.flags)
+    vec_put_u32_le(mut buf, 16u64, h.dpi_x_bits)
+    vec_put_u32_le(mut buf, 20u64, h.dpi_y_bits)
+    vec_put_u32_le(mut buf, 24u64, h.bounds.x.cast_unsigned())
+    vec_put_u32_le(mut buf, 28u64, h.bounds.y.cast_unsigned())
+    vec_put_u32_le(mut buf, 32u64, h.bounds.width.cast_unsigned())
+    vec_put_u32_le(mut buf, 36u64, h.bounds.height.cast_unsigned())
+    let n = u64_min(h.raw.len(), 88u64)
+    for i in 0u64..n { buf[40u64 + i] = h.raw[i] }
+    vec_put_u32_le(mut buf, 128u64, h.plus_size.cast_unsigned())
+    vec_put_u32_le(mut buf, 132u64, h.logical_x.cast_unsigned())
+    vec_put_u32_le(mut buf, 136u64, h.logical_y.cast_unsigned())
+    guest_wr_bytes(dst_va, buf.view_of())
+}
+
+pub struct DecodedMetafile {
+    pub header: MetafileHeader
+    pub bounds: GpRectF
+    pub embedded: Option<Vec<u8>>
+}
+
+pub enum MetafileRecords {
+    Enhanced(Vec<u8>)
+    WmfRaw { data: Vec<u8>, offset: u64 }
+}
+
+pub fn MetafileRecords.clone_data(r: MetafileRecords) -> MetafileRecords {
+    match r {
+        .Enhanced(b) => .Enhanced(b.clone())
+        .WmfRaw { data, offset } => .WmfRaw { data: data.clone(), offset }
+    }
+}
+
+pub struct MetafileObj {
+    pub bounds: GpRectF
+    pub raw_format: port_bytes.Guid
+    pub header: MetafileHeader
+    pub logical_dpi: [i32; 2]
+    pub plus_flags: u32
+    pub recording: bool
+    pub busy: bool
+    pub detached: bool
+    pub limit_dpi: u32
+    pub palette: PaletteObj
+    pub records: MetafileRecords
+    pub owned_wmf: u64
+    pub native_emf: u64
+    pub native_emf_owned: bool
+}
+
+pub fn MetafileObj.ready(
+    move header: MetafileHeader,
+    bounds: GpRectF,
+    raw_format: port_bytes.Guid,
+    move records: MetafileRecords,
+) -> MetafileObj {
+    let ldpi = [header.logical_x, header.logical_y]
+    let pflags = header.flags
+    MetafileObj {
+        bounds, raw_format
+        header: move header
+        logical_dpi: ldpi, plus_flags: pflags
+        recording: false, busy: false, detached: false
+        limit_dpi: 96u32
+        palette: palette_for_format(PIXEL_FORMAT_24BPP_RGB)
+        records: move records
+        owned_wmf: 0u64
+        native_emf: 0u64
+        native_emf_owned: false
+    }
+}
+
+pub fn release_metafile_backing(mf: MetafileObj) needs { GdiplusCHost } {
+    if mf.native_emf != 0u64 && mf.native_emf_owned && !mf.detached {
+        let _ = GdiplusCHost.gdi_delete_enh_metafile(mf.native_emf)
+    }
+    if mf.owned_wmf != 0u64 {
+        let _ = GdiplusCHost.gdi_delete_metafile(mf.owned_wmf)
+    }
+}
+
+pub fn metafile_is_active(st: GdiplusCState, h: u64) -> bool {
+    if st.metafiles.get_view(h) is .Some(mf) { !mf.detached } else { false }
+}
+
+// ---------------------------------------------------------------------------
+// EMF & EMF+ header validation
+// ---------------------------------------------------------------------------
+
+pub fn mf_device_dpi(px: i32, mm: i32) -> Result<f32, u32> {
+    if px <= 0i32 || mm <= 0i32 { return .Err(GP_GENERIC_ERROR) }
+    .Ok((px.to_f64() * 25.4f64 / mm.to_f64()).to_f32())
+}
+
+pub fn mf_pixel_bounds(left: i64, top: i64, right: i64, bottom: i64, dx: f32, dy: f32) -> Result<(GpRect, GpRectF), u32> {
+    let xf = left.to_f64() / 2540.0f64 * dx.to_f64()
+    let yf = top.to_f64() / 2540.0f64 * dy.to_f64()
+    let wf = (right - left).to_f64() / 2540.0f64 * dx.to_f64()
+    let hf = (bottom - top).to_f64() / 2540.0f64 * dy.to_f64()
+    let .Some(xi) = f64_to_i32_checked(std.f64.floor(xf + 0.5f64)) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(yi) = f64_to_i32_checked(std.f64.floor(yf + 0.5f64)) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(wi) = f64_to_i32_checked(std.f64.floor(wf + 0.5f64)) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(hi) = f64_to_i32_checked(std.f64.floor(hf + 0.5f64)) else { return .Err(GP_GENERIC_ERROR) }
+    .Ok((
+        GpRect { x: xi, y: yi, width: wi, height: hi },
+        GpRectF { x: xf.to_f32(), y: yf.to_f32(), width: wf.to_f32(), height: hf.to_f32() }
+    ))
+}
+
+priv fn emf_comment_payload(payload: [u8]) -> Result<u64, u32> {
+    let .Some(cnt_u) = sl_u32_le(payload, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let cnt = cnt_u.to_u64()
+    if 4u64 + cnt > payload.len() { return .Err(GP_GENERIC_ERROR) }
+    if payload.len() - 4u64 - cnt > 3u64 { return .Err(GP_GENERIC_ERROR) }
+    .Ok(cnt)
+}
+
+priv fn emf_plus_header(plus: [u8], mut hdr: MetafileHeader) -> Result<(), u32> {
+    let .Some(kind) = sl_u16_le(plus, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    if kind != EMF_PLUS_HEADER { return .Err(GP_GENERIC_ERROR) }
+    let .Some(size) = sl_u32_le(plus, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(dsz) = sl_u32_le(plus, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+    if size != 28u32 || dsz != 16u32 || plus.len() < 28u64 { return .Err(GP_GENERIC_ERROR) }
+    let .Some(fl) = sl_u16_le(plus, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    hdr.kind = if (fl & 1u16) != 0u16 { 5u32 } else { 4u32 }
+    hdr.plus_size = size.cast_signed()
+    hdr.version = sl_u32_le(plus, 12u64) ?? 0u32
+    hdr.flags = sl_u32_le(plus, 16u64) ?? 0u32
+    hdr.logical_x = (sl_u32_le(plus, 20u64) ?? 0u32).cast_signed()
+    hdr.logical_y = (sl_u32_le(plus, 24u64) ?? 0u32).cast_signed()
+    .Ok(())
+}
+
+// `state`: 0 = Absent, 1 = Active, 2 = Finished
+priv fn emf_validate_plus_stream(plus: [u8], is_second_record: bool, mut state: u32) -> Result<(), u32> {
+    if plus.is_empty() { return .Err(GP_GENERIC_ERROR) }
+    let pos: u64 = 0u64
+    let n = plus.len()
+    while pos < n {
+        let .Some(kind) = sl_u16_le(plus, pos) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sz_u) = sl_u32_le(plus, pos + 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(pay_u) = sl_u32_le(plus, pos + 8u64) else { return .Err(GP_GENERIC_ERROR) }
+        let sz = sz_u.to_u64()
+        let pay = pay_u.to_u64()
+        if sz < 12u64 || (sz & 3u64) != 0u64 || pay > sz - 12u64 || sz - 12u64 - pay > 3u64 || pos + sz > n {
+            return .Err(GP_GENERIC_ERROR)
+        }
+        if state == 0u32 && kind == EMF_PLUS_HEADER && is_second_record {
+            state = 1u32
+        } else if state == 1u32 && kind == EMF_PLUS_EOF && pay == 0u64 {
+            state = 2u32
+        } else if state == 1u32 && kind >= 0x4003u16 {
+            // valid EMF+ command
+        } else {
+            return .Err(GP_GENERIC_ERROR)
+        }
+        pos += sz
+    }
+    .Ok(())
+}
+
+pub fn emf_parse(data: [u8]) -> Result<(MetafileHeader, GpRectF), u32> {
+    let .Some(k0) = sl_u32_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(hs_u) = sl_u32_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(sig) = sl_u32_le(data, 40u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(bytes_u) = sl_u32_le(data, 48u64) else { return .Err(GP_GENERIC_ERROR) }
+    let head_size = hs_u.to_u64()
+    let bytes = bytes_u.to_u64()
+    if k0 != EMR_HEADER || head_size < 88u64 || (head_size & 3u64) != 0u64 || (bytes & 3u64) != 0u64 || sig != EMF_SIG {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    if bytes > data.len() || head_size > bytes { return .Err(GP_GENERIC_ERROR) }
+    let desc_len = (sl_u32_le(data, 60u64) ?? 0u32).to_u64()
+    if desc_len != 0u64 {
+        let off = (sl_u32_le(data, 64u64) ?? 0u32).to_u64()
+        if off < 88u64 || (off & 1u64) != 0u64 || off > head_size || desc_len > (head_size - off) / 2u64 {
+            return .Err(GP_GENERIC_ERROR)
+        }
+    }
+    let dx = match mf_device_dpi((sl_u32_le(data, 72u64) ?? 0u32).cast_signed(), (sl_u32_le(data, 80u64) ?? 0u32).cast_signed()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let dy = match mf_device_dpi((sl_u32_le(data, 76u64) ?? 0u32).cast_signed(), (sl_u32_le(data, 84u64) ?? 0u32).cast_signed()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let fl = (sl_u32_le(data, 24u64) ?? 0u32).cast_signed().to_i64()
+    let ft = (sl_u32_le(data, 28u64) ?? 0u32).cast_signed().to_i64()
+    let fr = (sl_u32_le(data, 32u64) ?? 0u32).cast_signed().to_i64()
+    let fb = (sl_u32_le(data, 36u64) ?? 0u32).cast_signed().to_i64()
+    let (bounds, img_bounds) = match mf_pixel_bounds(fl, ft, fr, fb, dx, dy) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let raw = Vec.with_capacity<u8>(88u64)
+    vec_push_slice(mut raw, data[0u64..88u64])
+    let n_records = sl_u32_le(data, 52u64) ?? 0u32
+    let hdr = MetafileHeader {
+        kind: 3u32
+        size: bytes_u
+        version: sl_u32_le(data, 44u64) ?? 0u32
+        flags: 0u32
+        dpi_x_bits: std.f32.to_bits(dx)
+        dpi_y_bits: std.f32.to_bits(dy)
+        bounds
+        raw: move raw
+        plus_size: 0i32
+        logical_x: 0i32
+        logical_y: 0i32
+    }
+    let plus_state: u32 = 0u32
+    let records: u32 = 1u32
+    let pos = head_size
+    while pos < bytes {
+        let .Some(kind) = sl_u32_le(data, pos) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(rsz_u) = sl_u32_le(data, pos + 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let rsz = rsz_u.to_u64()
+        if rsz < 8u64 || (rsz & 3u64) != 0u64 || pos + rsz > bytes { return .Err(GP_GENERIC_ERROR) }
+        let rec_end = pos + rsz
+        records += 1u32
+        if kind == EMR_HEADER {
+            return .Err(GP_GENERIC_ERROR)
+        } else if kind == EMR_GDICOMMENT {
+            let cnt = match emf_comment_payload(data[pos + 8u64..rec_end]) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            let cstart = pos + 12u64
+            if cnt >= 4u64 && slice_eq_ascii(data, cstart, "EMF+") {
+                let plus = data[cstart + 4u64..cstart + cnt]
+                if records == 2u32 {
+                    if emf_plus_header(plus, mut hdr) is .Err(e) { return .Err(e) }
+                }
+                if emf_validate_plus_stream(plus, records == 2u32, mut plus_state) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        } else if kind == EMR_EOF {
+            if rsz < 20u64 || rec_end != bytes || records != n_records || plus_state == 1u32 {
+                return .Err(GP_GENERIC_ERROR)
+            }
+            let pal = (sl_u32_le(data, pos + 8u64) ?? 0u32).to_u64()
+            if pal != 0u64 {
+                let poff = (sl_u32_le(data, pos + 12u64) ?? 0u32).to_u64()
+                if poff < 16u64 || (poff & 3u64) != 0u64 || poff > rsz - 4u64 || pal > (rsz - 4u64 - poff) / 4u64 {
+                    return .Err(GP_GENERIC_ERROR)
+                }
+            }
+            return .Ok((move hdr, img_bounds))
+        }
+        pos = rec_end
+    }
+    .Err(GP_GENERIC_ERROR)
+}
+
+/// Decoded `EMR_GDICOMMENT` classification (exposed for sibling playback/converter).
+@derive(Copy, Eq, Show)
+pub enum ParsedComment {
+    Ignore
+    Metadata { offset: u64, len: u64 }
+    Picture { offset: u64, len: u64, src: GpRectF, dst: GpRectF }
+}
+
+pub fn parse_comment(payload: [u8]) -> Result<ParsedComment, u32> {
+    let cnt = match emf_comment_payload(payload) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    if cnt == 0u64 { return .Ok(.Ignore) }
+    let data = payload[4u64..4u64 + cnt]
+    if !slice_eq_ascii(data, 0u64, "GDIC") {
+        return .Ok(.Metadata { offset: 4u64, len: cnt })
+    }
+    let .Some(kind) = sl_u32_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    if kind == 0x8000_0001u32 {
+        let .Some(sz) = sl_u32_le(data, 20u64) else { return .Err(GP_GENERIC_ERROR) }
+        if data.len() < 24u64 || sz.to_u64() != data.len() - 24u64 { return .Err(GP_GENERIC_ERROR) }
+        return .Ok(.Ignore)
+    } else if kind == 2u32 {
+        let .Some(units_u) = sl_u32_le(data, 24u64) else { return .Err(GP_GENERIC_ERROR) }
+        if data.len() < 28u64 { return .Err(GP_GENERIC_ERROR) }
+        let desc = data[28u64..data.len()]
+        let units = units_u.to_u64()
+        if units > desc.len() / 2u64 { return .Err(GP_GENERIC_ERROR) }
+        if units != 0u64 {
+            let last = sl_u16_le(desc, 2u64 * (units - 1u64)) ?? 1u16
+            if last != 0u16 {
+                let .Some(next) = sl_u16_le(desc, 2u64 * units) else { return .Err(GP_GENERIC_ERROR) }
+                if next != 0u16 { return .Err(GP_GENERIC_ERROR) }
+            }
+        }
+        return .Ok(.Metadata { offset: 4u64, len: cnt })
+    } else if kind == 3u32 {
+        if data.len() != 8u64 { return .Err(GP_GENERIC_ERROR) }
+        return .Ok(.Metadata { offset: 4u64, len: cnt })
+    } else if kind == 0x40u32 || kind == 0x80u32 {
+        return .Ok(.Metadata { offset: 4u64, len: cnt })
+    } else if kind == 0x4000_0004u32 {
+        return parse_multiformat(data)
+    }
+    .Err(GP_NOT_IMPLEMENTED)
+}
+
+priv fn parse_multiformat(data: [u8]) -> Result<ParsedComment, u32> {
+    let .Some(cnt_u) = sl_u32_le(data, 24u64) else { return .Err(GP_GENERIC_ERROR) }
+    if data.len() < 28u64 { return .Err(GP_GENERIC_ERROR) }
+    let count = cnt_u.to_u64()
+    if count == 0u64 || count > (data.len() - 28u64) / 16u64 { return .Err(GP_GENERIC_ERROR) }
+    let first_data = 28u64 + 16u64 * count
+    let sel_off: u64 = 0u64
+    let sel_len: u64 = 0u64
+    let has_sel = false
+    for i in 0u64..count {
+        let fo = 28u64 + i * 16u64
+        let sig = sl_u32_le(data, fo) ?? 0u32
+        let sz = (sl_u32_le(data, fo + 8u64) ?? 0u32).to_u64()
+        let off = (sl_u32_le(data, fo + 12u64) ?? 0u32).to_u64()
+        if sz == 0u64 || (off & 3u64) != 0u64 || off < first_data || off > data.len() || sz > data.len() - off {
+            return .Err(GP_GENERIC_ERROR)
+        }
+        if sig == EMF_SIG && !has_sel {
+            has_sel = true
+            sel_off = off
+            sel_len = sz
+        }
+    }
+    if !has_sel { return .Err(GP_NOT_IMPLEMENTED) }
+    let pic = data[sel_off..sel_off + sel_len]
+    let (hdr, src) = match emf_parse(pic) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let x = (sl_u32_le(data, 8u64) ?? 0u32).cast_signed().to_i64()
+    let y = (sl_u32_le(data, 12u64) ?? 0u32).cast_signed().to_i64()
+    let w = (sl_u32_le(data, 16u64) ?? 0u32).cast_signed().to_i64() - x
+    let h = (sl_u32_le(data, 20u64) ?? 0u32).cast_signed().to_i64() - y
+    if hdr.size.to_u64() != sel_len || src.width <= 0.0f32 || src.height <= 0.0f32 || w <= 0i64 || h <= 0i64 {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    .Ok(.Picture {
+        offset: 4u64 + sel_off
+        len: sel_len
+        src
+        dst: GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: h.to_f32() }
+    })
+}
+
+priv fn decode_metafile_bytes(data: [u8]) -> Result<DecodedMetafile, u32> needs { GdiplusCHost } {
+    if data.len() < 8u64 { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(sig) = sl_u32_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    if sig == EMR_HEADER {
+        let (header, bounds) = match emf_parse(data) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        .Ok(DecodedMetafile { header: move header, bounds, embedded: .None })
+    } else if sig == PLACEABLE_KEY {
+        if data.len() < 22u64 { return .Err(GP_GENERIC_ERROR) }
+        wmf_placeable(data[22u64..data.len()], data)
+    } else if sig == 0x0009_0001u32 || sig == 0x0009_0002u32 {
+        wmf_raw(data)
+    } else {
+        .Err(GP_GENERIC_ERROR)
+    }
+}
+
+priv fn metafile_from_bytes(
+    move bytes: Vec<u8>,
+    is_wmf_file: bool,
+    explicit_placeable: Option<[u8; 22]>,
+) -> Result<MetafileObj, u32> needs { GdiplusCHost } {
+    if bytes.len() > MAX_OWNED_BYTES { return .Err(GP_OUT_OF_MEMORY) }
+    let sig = sl_u32_le(bytes.view_of(), 0u64) ?? 0u32
+    let offset: u64 = if sig == PLACEABLE_KEY { 22u64 } else { 0u64 }
+    let decoded = match explicit_placeable {
+        .Some(hdr22) => {
+            if is_wmf_file && sig != EMR_HEADER {
+                if bytes.len() < offset { return .Err(GP_GENERIC_ERROR) }
+                match wmf_placeable(bytes.view_of()[offset..bytes.len()], hdr22) {
+                    .Ok(d) => move d
+                    .Err(e) => return .Err(e)
+                }
+            } else {
+                match decode_metafile_bytes(bytes.view_of()) { .Ok(d) => move d, .Err(e) => return .Err(e) }
+            }
+        }
+        .None => match decode_metafile_bytes(bytes.view_of()) { .Ok(d) => move d, .Err(e) => return .Err(e) }
+    }
+    let fmt = if decoded.header.kind == 2u32 || (decoded.header.kind == 1u32 && is_wmf_file) {
+        GUID_WMF
+    } else {
+        GUID_EMF
+    }
+    let keep = offset + decoded.header.size.to_u64()
+    bytes.truncate(keep)
+    let records: MetafileRecords = match move decoded.embedded {
+        .Some(emf) => .Enhanced(move emf)
+        .None => if decoded.header.kind <= 2u32 {
+            .WmfRaw { data: move bytes, offset }
+        } else {
+            .Enhanced(move bytes)
+        }
+    }
+    .Ok(MetafileObj.ready(move decoded.header, decoded.bounds, fmt, move records))
+}
+
+priv fn metafile_insert(mut st: GdiplusCState, move mf: MetafileObj) -> u64 needs { GdiplusCHost } {
+    let h = alloc_handle(mut st, OBJ_KIND_METAFILE)
+    st.metafiles.insert(h, move mf)
+    h
+}
+
+priv fn metafile_ensure_enhanced(mut st: GdiplusCState, h: u64) -> Result<Vec<u8>, u32> needs { GdiplusCHost } {
+    let .Some(mv) = st.metafiles.get_view(h) else { return .Err(GP_INVALID_PARAMETER) }
+    if mv.recording || mv.detached { return .Err(GP_INVALID_PARAMETER) }
+    match mv.records {
+        .Enhanced(b) => .Ok(b.clone())
+        .WmfRaw { data, offset } => {
+            if offset > data.len() { return .Err(GP_GENERIC_ERROR) }
+            let raw_copy = Vec.with_capacity<u8>(data.len() - offset)
+            vec_push_slice(mut raw_copy, data.view_of()[offset..data.len()])
+            let converted = match wmf_convert(raw_copy.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            if st.metafiles.remove(h) is .Some(mf) {
+                mf.records = .Enhanced(converted.clone())
+                st.metafiles.insert(h, move mf)
+            }
+            .Ok(move converted)
+        }
+    }
+}
+
+priv fn native_wmf_load(hmf: u64, placeable_va: u64) -> Result<MetafileObj, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if hmf == 0u64 { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(data) = GdiplusCHost.gdi_metafile_bits(hmf) else { return .Err(GP_GENERIC_ERROR) }
+    let decoded = if placeable_va == 0u64 {
+        match wmf_raw(data.view_of()) { .Ok(d) => move d, .Err(e) => return .Err(e) }
+    } else {
+        if !guest_buf_ok(placeable_va, 22u64, 1u64, false) { return .Err(GP_INVALID_PARAMETER) }
+        let hdr22 = Vec.zeroed_u8(22u64)
+        if !guest_rd_bytes_into(placeable_va, mut hdr22.items.slice_mut(0u64, 22u64)) { return .Err(GP_INVALID_PARAMETER) }
+        match wmf_placeable(data.view_of(), hdr22.view_of()) { .Ok(d) => move d, .Err(e) => return .Err(e) }
+    }
+    let records: MetafileRecords = match move decoded.embedded {
+        .Some(emf) => .Enhanced(move emf)
+        .None => .WmfRaw { data: move data, offset: 0u64 }
+    }
+    .Ok(MetafileObj.ready(move decoded.header, decoded.bounds, GUID_WMF, move records))
+}
+
+priv fn native_emf_load(hemf: u64) -> Result<MetafileObj, u32> needs { GdiplusCHost } {
+    if hemf == 0u64 { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(bytes) = GdiplusCHost.gdi_enh_metafile_bits(hemf) else { return .Err(GP_GENERIC_ERROR) }
+    let (header, bounds) = match emf_parse(bytes.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(MetafileObj.ready(move header, bounds, GUID_EMF, .Enhanced(move bytes)))
+}
+
+priv fn load_metafile_out(
+    mut st: GdiplusCState,
+    move bytes: Vec<u8>,
+    out_va: u64,
+    is_wmf_file: bool,
+    explicit_placeable: Option<[u8; 22]>,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let mf = match metafile_from_bytes(move bytes, is_wmf_file, explicit_placeable) {
+        .Ok(m) => move m
+        .Err(e) => return e
+    }
+    let h = metafile_insert(mut st, move mf)
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 14 Metafile flat-API exports
+// ---------------------------------------------------------------------------
+
+pub fn gdip_create_metafile_from_stream(mut st: GdiplusCState, stream_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if stream_va == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    match GdiplusCHost.stream_read_all(stream_va) {
+        .Ok(bytes) => load_metafile_out(mut st, move bytes, out_va, false, .None)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_create_metafile_from_file(mut st: GdiplusCState, filename_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if filename_va == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(fname) = guest_rd_wstr_z(filename_va) else { return GP_INVALID_PARAMETER }
+    match GdiplusCHost.file_read_all(fname) {
+        .Ok(bytes) => load_metafile_out(mut st, move bytes, out_va, false, .None)
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_create_metafile_from_emf(mut st: GdiplusCState, hemf: u64, delete: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let mf = match native_emf_load(hemf) { .Ok(m) => move m, .Err(e) => return e }
+    mf.native_emf = hemf
+    mf.native_emf_owned = delete != 0i32
+    let h = metafile_insert(mut st, move mf)
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_create_metafile_from_wmf(mut st: GdiplusCState, hmf: u64, delete: i32, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if hmf == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let mf = match native_wmf_load(hmf, placeable_va) { .Ok(m) => move m, .Err(e) => return e }
+    if delete != 0i32 { mf.owned_wmf = hmf }
+    let h = metafile_insert(mut st, move mf)
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_create_metafile_from_wmf_file(mut st: GdiplusCState, filename_va: u64, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if filename_va == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(fname) = guest_rd_wstr_z(filename_va) else { return GP_INVALID_PARAMETER }
+    let bytes = match GdiplusCHost.file_read_all(fname) {
+        .Ok(b) => move b
+        .Err(e) => return if e == GP_OUT_OF_MEMORY { GP_OUT_OF_MEMORY } else { GP_GENERIC_ERROR }
+    }
+    let sig = sl_u32_le(bytes.view_of(), 0u64) ?? 0u32
+    let hdr_opt: Option<[u8; 22]> = if placeable_va != 0u64 && sig != EMR_HEADER {
+        if !guest_buf_ok(placeable_va, 22u64, 1u64, false) { return GP_INVALID_PARAMETER }
+        let arr = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0u64..22u64 {
+            let .Some(bv) = guest_rd_u8(placeable_va + i) else { return GP_INVALID_PARAMETER }
+            arr[i] = bv
+        }
+        .Some(arr)
+    } else {
+        .None
+    }
+    load_metafile_out(mut st, move bytes, out_va, true, hdr_opt)
+}
+
+pub fn gdip_get_metafile_header_from_emf(hemf: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let mf = match native_emf_load(hemf) { .Ok(m) => move m, .Err(e) => return e }
+    let _ = metafile_header_write_guest(out_va, mf.header)
+    GP_OK
+}
+
+pub fn gdip_get_metafile_header_from_wmf(hmf: u64, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let mf = match native_wmf_load(hmf, placeable_va) { .Ok(m) => move m, .Err(e) => return e }
+    let _ = metafile_header_write_guest(out_va, mf.header)
+    GP_OK
+}
+
+pub fn gdip_get_metafile_header_from_metafile(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(mf) = st.metafiles.get_view(h) else { return GP_INVALID_PARAMETER }
+    if mf.detached { return GP_INVALID_PARAMETER }
+    let _ = metafile_header_write_guest(out_va, mf.header)
+    GP_OK
+}
+
+pub fn gdip_get_metafile_header_from_stream(stream_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if stream_va == 0u64 || !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let data = match GdiplusCHost.stream_read_all(stream_va) { .Ok(b) => move b, .Err(e) => return e }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let decoded = match decode_metafile_bytes(data.view_of()) { .Ok(d) => move d, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let _ = metafile_header_write_guest(out_va, decoded.header)
+    GP_OK
+}
+
+pub fn gdip_get_metafile_header_from_file(filename_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if filename_va == 0u64 || !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(fname) = guest_rd_wstr_z(filename_va) else { return GP_INVALID_PARAMETER }
+    let data = match GdiplusCHost.file_read_all(fname) { .Ok(b) => move b, .Err(e) => return e }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let decoded = match decode_metafile_bytes(data.view_of()) { .Ok(d) => move d, .Err(e) => return e }
+    if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
+    let _ = metafile_header_write_guest(out_va, decoded.header)
+    GP_OK
+}
+
+pub fn gdip_get_hemf_from_metafile(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(mv) = st.metafiles.get_view(h) else { return GP_INVALID_PARAMETER }
+    if mv.recording || mv.detached { return GP_INVALID_PARAMETER }
+    if mv.busy { return GP_OBJECT_BUSY }
+    let native_h = mv.native_emf
+    let bits = match metafile_ensure_enhanced(mut st, h) { .Ok(b) => move b, .Err(e) => return e }
+    let hemf: u64 = if native_h != 0u64 {
+        let .Some(orig) = GdiplusCHost.gdi_enh_metafile_bits(native_h) else { return GP_INVALID_PARAMETER }
+        if !bytes_equal(orig.view_of(), bits.view_of()) { return GP_INVALID_PARAMETER }
+        native_h
+    } else {
+        let created = GdiplusCHost.gdi_create_enh_metafile(bits.view_of())
+        if created == 0u64 { return GP_GENERIC_ERROR }
+        created
+    }
+    let .Some(mf) = st.metafiles.remove(h) else {
+        if native_h == 0u64 { let _ = GdiplusCHost.gdi_delete_enh_metafile(hemf) }
+        return GP_INVALID_PARAMETER
+    }
+    if mf.detached {
+        st.metafiles.insert(h, move mf)
+        if native_h == 0u64 { let _ = GdiplusCHost.gdi_delete_enh_metafile(hemf) }
+        return GP_INVALID_PARAMETER
+    }
+    mf.detached = true
+    st.metafiles.insert(h, move mf)
+    let _ = guest_wr_u64(out_va, hemf)
+    GP_OK
+}
+
+/// Returns byte count (`u32`), `0` on failure or EMF+ Only (`kind == 4`).
+pub fn gdip_emf_to_wmf_bits(hemf: u64, size: u32, dst_va: u64, mode: i32, flags: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() || hemf == 0u64 { return 0u32 }
+    let .Some(bytes) = GdiplusCHost.gdi_enh_metafile_bits(hemf) else { return 0u32 }
+    let (hdr, _) = match emf_parse(bytes.view_of()) { .Ok(v) => v, .Err(_) => return 0u32 }
+    if hdr.kind == 4u32 { return 0u32 }
+    let want = dst_va != 0u64
+    let res = GdiplusCHost.gdi_emf_to_wmf_bits(bytes.view_of(), size, want, mode, flags)
+    if want && res.count > 0u32 && !res.bytes.is_empty() {
+        let n = u64_min(res.bytes.len(), size.to_u64())
+        if !guest_buf_ok(dst_va, n, 1u64, true) || !guest_wr_bytes(dst_va, res.bytes.view_of()[0u64..n]) {
+            return 0u32
+        }
+    }
+    res.count
+}
+
+pub fn gdip_get_metafile_down_level_rasterization_limit(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(mf) = st.metafiles.get_view(h) else { return GP_INVALID_PARAMETER }
+    if mf.detached { return GP_INVALID_PARAMETER }
+    if !mf.recording { return GP_WRONG_STATE }
+    let _ = guest_wr_u32(out_va, mf.limit_dpi)
+    GP_OK
+}
+
+pub fn gdip_set_metafile_down_level_rasterization_limit(mut st: GdiplusCState, h: u64, dpi: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(mf) = st.metafiles.remove(h) else { return GP_INVALID_PARAMETER }
+    if mf.detached {
+        st.metafiles.insert(h, move mf)
+        return GP_INVALID_PARAMETER
+    }
+    if dpi >= 1u32 && dpi < 10u32 {
+        st.metafiles.insert(h, move mf)
+        return GP_INVALID_PARAMETER
+    }
+    if !mf.recording {
+        st.metafiles.insert(h, move mf)
+        return GP_WRONG_STATE
+    }
+    mf.limit_dpi = if dpi == 0u32 { 96u32 } else { dpi }
+    st.metafiles.insert(h, move mf)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// Cross-module metafile lifecycle helpers
+// ---------------------------------------------------------------------------
+
+pub fn metafile_is_bytes(bytes: [u8]) -> bool {
+    let .Some(sig) = sl_u32_le(bytes, 0u64) else { return false }
+    sig == EMR_HEADER || sig == PLACEABLE_KEY || sig == 0x0009_0001u32 || sig == 0x0009_0002u32
+}
+
+pub fn metafile_load_bytes(mut st: GdiplusCState, move bytes: Vec<u8>) -> Result<u64, u32> needs { GdiplusCHost } {
+    let mf = match metafile_from_bytes(move bytes, false, .None) { .Ok(m) => move m, .Err(e) => return .Err(e) }
+    .Ok(metafile_insert(mut st, move mf))
+}
+
+pub fn metafile_clone(mut st: GdiplusCState, h: u64) -> Result<u64, u32> needs { GdiplusCHost } {
+    let .Some(mv) = st.metafiles.get_view(h) else { return .Err(GP_INVALID_PARAMETER) }
+    if mv.detached || mv.recording { return .Err(GP_INVALID_PARAMETER) }
+    let clone = MetafileObj.ready(
+        MetafileHeader.clone_data(mv.header),
+        mv.bounds,
+        mv.raw_format,
+        MetafileRecords.clone_data(mv.records),
+    )
+    clone.palette = PaletteObj.clone_data(mv.palette)
+    .Ok(metafile_insert(mut st, move clone))
+}
+
+pub fn metafile_dispose(mut st: GdiplusCState, h: u64) -> Option<u32> needs { GdiplusCHost } {
+    let .Some(mv) = st.metafiles.get_view(h) else { return .None }
+    if mv.busy { return .Some(GP_OBJECT_BUSY) }
+    if st.metafiles.remove(h) is .Some(mf) {
+        release_metafile_backing(mf)
+    }
+    .Some(GP_OK)
+}
+
+pub fn metafile_get_enhanced_bits(mut st: GdiplusCState, h: u64) -> Result<Vec<u8>, u32> needs { GdiplusCHost } {
+    metafile_ensure_enhanced(mut st, h)
+}
+
+pub fn metafile_begin_recording(
+    mut st: GdiplusCState,
+    kind: u32,
+    bounds: GpRectF,
+    xres: f32,
+    yres: f32,
+    logical_dpi: [i32; 2],
+    plus_flags: u32,
+) -> Result<u64, u32> needs { GdiplusCHost } {
+    if kind < 3u32 || kind > 5u32 || !rectf_is_finite(bounds) || !std.f32.is_finite(xres) || !std.f32.is_finite(yres) || xres <= 0.0f32 || yres <= 0.0f32 {
+        return .Err(GP_INVALID_PARAMETER)
+    }
+    let hdr = MetafileHeader {
+        kind, size: 0u32, version: 0xDBC0_1002u32, flags: 0u32
+        dpi_x_bits: std.f32.to_bits(xres), dpi_y_bits: std.f32.to_bits(yres)
+        bounds: GpRect { x: 0i32, y: 0i32, width: round_i32(bounds.width), height: round_i32(bounds.height) }
+        raw: Vec.zeroed_u8(88u64)
+        plus_size: 0i32, logical_x: 0i32, logical_y: 0i32
+    }
+    let mf = MetafileObj.ready(move hdr, bounds, GUID_EMF, .Enhanced([]))
+    mf.recording = true
+    mf.logical_dpi = logical_dpi
+    mf.plus_flags = plus_flags
+    .Ok(metafile_insert(mut st, move mf))
+}
+
+pub fn metafile_finish_recording(mut st: GdiplusCState, h: u64, move bytes: Vec<u8>) -> u32 needs { GdiplusCHost } {
+    let mf = match metafile_from_bytes(move bytes, false, .None) { .Ok(m) => move m, .Err(e) => return e }
+    if mf.header.kind < 3u32 { return GP_GENERIC_ERROR }
+    let .Some(old) = st.metafiles.remove(h) else { return GP_INVALID_PARAMETER }
+    if !old.recording || old.header.kind != mf.header.kind {
+        st.metafiles.insert(h, move old)
+        return GP_WRONG_STATE
+    }
+    mf.palette = PaletteObj.clone_data(old.palette)
+    st.metafiles.insert(h, move mf)
+    GP_OK
+}
+
+pub fn metafile_get_header_info(st: GdiplusCState, h: u64) -> Option<MetafileHeader> {
+    let .Some(mf) = st.metafiles.get_view(h) else { return .None }
+    if mf.detached { return .None }
+    .Some(MetafileHeader.clone_data(mf.header))
+}
+
+pub fn metafile_set_busy(mut st: GdiplusCState, h: u64, busy: bool) -> u32 {
+    let .Some(mf) = st.metafiles.remove(h) else { return GP_INVALID_PARAMETER }
+    if mf.detached || mf.recording {
+        st.metafiles.insert(h, move mf)
+        return GP_INVALID_PARAMETER
+    }
+    if busy && mf.busy {
+        st.metafiles.insert(h, move mf)
+        return GP_OBJECT_BUSY
+    }
+    mf.busy = busy
+    st.metafiles.insert(h, move mf)
+    GP_OK
+}

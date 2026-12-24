@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Bitmap16 and packed DIB records for classic WMF conversion.
+// Ported from `crates/win32-rt/src/misc/gdiplus/metafile/wmf/bitmap.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/gdi32/{metafile,emfdc,metadc}.c` and
+// `dlls/win32u/bitmap.c`.
+// Copyright (C) 1993 Alexandre Julliard, 1994 David W. Metcalfe,
+// 1996 Niels de Carpentier, Albrecht Kleine and Huw Davies, 1998 Huw D M
+// Davies, 2016 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers.
+namespace win32_gdiplus_c
+
+@derive(Copy, Default, Eq, Show)
+pub struct WmfBitmap16 {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub depth: u16 = 0u16
+    pub stride: u64 = 0u64
+    pub bits_off: u64 = 0u64
+    pub bits_len: u64 = 0u64
+}
+
+pub struct WmfDib {
+    pub info: Vec<u8>
+    pub bits_off: u64
+    pub bits_len: u64
+}
+
+priv fn bmp16_rows(
+    data: [u8],
+    width: u32,
+    height: u32,
+    depth: u16,
+    pitch: Option<u64>,
+    start: u64,
+) -> Result<WmfBitmap16, u32> {
+    if start > data.len() { return .Err(GP_GENERIC_ERROR) }
+    if width == 0u32 || height == 0u32 { return .Err(GP_GENERIC_ERROR) }
+    if !(depth == 1u16 || depth == 4u16 || depth == 8u16 || depth == 16u16 || depth == 24u16 || depth == 32u16) {
+        return .Err(GP_NOT_IMPLEMENTED)
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width.to_u64() * height.to_u64() > MAX_OWNED_BYTES / 4u64 {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let stride = ((width.to_u64() * depth.to_u64() + 15u64) / 16u64) * 2u64
+    if pitch is .Some(n) {
+        if n != stride { return .Err(GP_GENERIC_ERROR) }
+    }
+    let bits_len = stride * height.to_u64()
+    if data.len() - start != bits_len { return .Err(GP_GENERIC_ERROR) }
+    .Ok(WmfBitmap16 { width, height, depth, stride, bits_off: start, bits_len })
+}
+
+pub fn bmp16_parse(data: [u8], pattern: bool) -> Result<WmfBitmap16, u32> {
+    let .Some(w_u) = sl_u16_le(data, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(h_u) = sl_u16_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(s_u) = sl_u16_le(data, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(packed) = sl_u16_le(data, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+    let w = u16_sext_i32(w_u)
+    let h = u16_sext_i32(h_u)
+    let s = u16_sext_i32(s_u)
+    if w <= 0i32 || h <= 0i32 || s <= 0i32 || (packed & 0xFFu16) != 1u16 {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let start: u64 = if pattern { 32u64 } else { 10u64 }
+    bmp16_rows(data, w.to_u32(), h.to_u32(), packed >> 8u16, .Some(s.to_u64()), start)
+}
+
+priv fn bmp16_word_header(data: [u8]) -> Result<WmfBitmap16, u32> {
+    let .Some(planes) = sl_u16_le(data, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+    if planes != 1u16 { return .Err(GP_GENERIC_ERROR) }
+    let .Some(w) = sl_u16_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(h) = sl_u16_le(data, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(s) = sl_u16_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(d) = sl_u16_le(data, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+    bmp16_rows(data, w.to_u32(), h.to_u32(), d, .Some(s.to_u64()), 10u64)
+}
+
+priv fn push_bgr0(mut out: Vec<u8>, color: u32) {
+    out.push(((color >> 16u32) & 0xFFu32).to_u8())
+    out.push(((color >> 8u32) & 0xFFu32).to_u8())
+    out.push((color & 0xFFu32).to_u8())
+    out.push(0u8)
+}
+
+priv fn bmp16_to_dib(
+    bm: WmfBitmap16,
+    data: [u8],
+    mono: Option<[u32; 2]>,
+) -> Result<(Vec<u8>, Vec<u8>), u32> needs { GdiplusCHost } {
+    let .Some(pitch) = aligned_stride(bm.width, bm.depth.to_u32()) else { return .Err(GP_GENERIC_ERROR) }
+    let size = pitch * bm.height.to_u64()
+    if size > MAX_OWNED_BYTES { return .Err(GP_OUT_OF_MEMORY) }
+    let info = Vec.zeroed_u8(40u64)
+    vec_put_u32_le(mut info, 0u64, 40u32)
+    vec_put_u32_le(mut info, 4u64, bm.width)
+    vec_put_u32_le(mut info, 8u64, wrap_neg_u32(bm.height))
+    vec_put_u32_le(mut info, 12u64, 1u32 | (bm.depth.to_u32() << 16u32))
+    vec_put_u32_le(mut info, 20u64, size.to_u32())
+    if bm.depth == 1u16 {
+        if mono is .Some(colors) {
+            push_bgr0(mut info, colors[0])
+            push_bgr0(mut info, colors[1])
+        }
+    } else if bm.depth == 4u16 || bm.depth == 8u16 {
+        let small = bm.depth == 4u16
+        let count: u32 = if small { 20u32 } else { 256u32 }
+        let h = if small { GdiplusCHost.gdi_get_stock_object(15i32) } else { GdiplusCHost.gdi_create_halftone_palette(0u64) }
+        if h == 0u64 { return .Err(GP_OUT_OF_MEMORY) }
+        let entries_opt = GdiplusCHost.gdi_get_palette_entries(h, 0u32, count)
+        if !small { let _ = GdiplusCHost.gdi_delete_object(h) }
+        let .Some(entries) = entries_opt else { return .Err(GP_GENERIC_ERROR) }
+        if entries.len() != count.to_u64() { return .Err(GP_GENERIC_ERROR) }
+        if small {
+            let map16 = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 12u64, 7u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64]
+            for i in 0u64..16u64 { push_bgr0(mut info, entries[map16[i]]) }
+        } else {
+            for i in 0u64..256u64 { push_bgr0(mut info, entries[i]) }
+        }
+    }
+    let bits = Vec.with_capacity<u8>(size)
+    if bm.stride == pitch {
+        vec_push_slice(mut bits, data[bm.bits_off..bm.bits_off + bm.bits_len])
+    } else {
+        let pad = pitch - bm.stride
+        for y in 0u64..bm.height.to_u64() {
+            let ro = bm.bits_off + y * bm.stride
+            vec_push_slice(mut bits, data[ro..ro + bm.stride])
+            for _ in 0u64..pad { bits.push(0u8) }
+        }
+    }
+    .Ok((move info, move bits))
+}
+
+pub fn wmf_dib_parse(data: [u8], scans: Option<[u32; 2]>, usage: u16) -> Result<WmfDib, u32> {
+    let .Some(sz_u) = sl_u32_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let size = sz_u.to_u64()
+    let core = size == 12u64
+    let info = Vec.zeroed_u8(40u64)
+    if core {
+        if data.len() < 12u64 { return .Err(GP_GENERIC_ERROR) }
+        let .Some(w) = sl_u16_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(h) = sl_u16_le(data, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        vec_put_u32_le(mut info, 4u64, w.to_u32())
+        vec_put_u32_le(mut info, 8u64, h.to_u32())
+        for i in 0u64..4u64 { info[12u64 + i] = data[8u64 + i] }
+    } else {
+        if size < 40u64 || size > data.len() { return .Err(GP_GENERIC_ERROR) }
+        for i in 0u64..40u64 { info[i] = data[i] }
+    }
+    vec_put_u32_le(mut info, 0u64, 40u32)
+    let iv = info.view_of()
+    let width = (sl_u32_le(iv, 4u64) ?? 0u32).cast_signed()
+    let height = (sl_u32_le(iv, 8u64) ?? 0u32).cast_signed()
+    let planes = sl_u16_le(iv, 12u64) ?? 0u16
+    let depth = sl_u16_le(iv, 14u64) ?? 0u16
+    let compression = sl_u32_le(iv, 16u64) ?? 0u32
+    let bi_size_image = sl_u32_le(iv, 20u64) ?? 0u32
+    let colors = (sl_u32_le(iv, 32u64) ?? 0u32).to_u64()
+    if width <= 0i32 || height == 0i32 || height == std.i32.MIN || planes != 1u16 {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let rows: u32 = if height < 0i32 { (-height).cast_unsigned() } else { height.cast_unsigned() }
+    let wu = width.cast_unsigned()
+    if wu > MAX_IMAGE_DIM || rows > MAX_IMAGE_DIM || wu.to_u64() * rows.to_u64() > MAX_OWNED_BYTES / 4u64 {
+        return .Err(GP_OUT_OF_MEMORY)
+    }
+    let start = size
+    let bytes: u64 = 0u64
+    let is_std_d = depth == 1u16 || depth == 4u16 || depth == 8u16 || depth == 16u16 || depth == 24u16 || depth == 32u16
+    if (compression == 0u32 && is_std_d) || (compression == 3u32 && (depth == 16u16 || depth == 32u16)) {
+        if compression == 3u32 {
+            if data.len() < 52u64 { return .Err(GP_GENERIC_ERROR) }
+            vec_push_slice(mut info, data[40u64..52u64])
+            if start < 52u64 { start = 52u64 }
+        }
+        let lines = match scans {
+            .Some(sc) => {
+                if sc[0] >= rows || sc[1] == 0u32 || sc[1] > rows - sc[0] { return .Err(GP_GENERIC_ERROR) }
+                sc[1]
+            }
+            .None => rows
+        }
+        let .Some(stride) = aligned_stride(wu, depth.to_u32()) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(b) = checked_mul64(stride, lines.to_u64()) else { return .Err(GP_GENERIC_ERROR) }
+        bytes = b
+    } else if (compression == 1u32 && depth == 8u16)
+        || (compression == 2u32 && depth == 4u16)
+        || ((compression == 4u32 || compression == 5u32) && depth == 0u16)
+    {
+        if height < 0i32 { return .Err(GP_GENERIC_ERROR) }
+        if scans is .Some(sc) {
+            if sc[0] != 0u32 || sc[1] != rows { return .Err(GP_NOT_IMPLEMENTED) }
+        }
+        if bi_size_image == 0u32 { return .Err(GP_GENERIC_ERROR) }
+        bytes = bi_size_image.to_u64()
+    } else if compression <= 5u32 {
+        return .Err(GP_GENERIC_ERROR)
+    } else {
+        return .Err(GP_NOT_IMPLEMENTED)
+    }
+    let pal_depth = depth == 1u16 || depth == 4u16 || depth == 8u16
+    if pal_depth {
+        let cap = 1u64 << depth.to_u32()
+        if colors == 0u64 { colors = cap }
+        if colors > cap { return .Err(GP_GENERIC_ERROR) }
+    }
+    if colors > 256u64 { return .Err(GP_GENERIC_ERROR) }
+    let elem: u64 = if usage == 0u16 {
+        if core { 3u64 } else { 4u64 }
+    } else if usage == 1u16 && pal_depth {
+        2u64
+    } else if usage == 2u16 && pal_depth {
+        0u64
+    } else {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let .Some(pal_bytes) = checked_mul64(colors, elem) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(end) = checked_add64(start, pal_bytes) else { return .Err(GP_GENERIC_ERROR) }
+    if end > data.len() { return .Err(GP_GENERIC_ERROR) }
+    if pal_depth {
+        if core && usage == 0u16 {
+            let k: u64 = 0u64
+            while k < colors {
+                let po = start + k * 3u64
+                info.push(data[po])
+                info.push(data[po + 1u64])
+                info.push(data[po + 2u64])
+                info.push(0u8)
+                k += 1u64
+            }
+        } else {
+            vec_push_slice(mut info, data[start..end])
+            let aligned = (info.len() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+            vec_pad_zero_to(mut info, aligned)
+        }
+    }
+    if bytes > MAX_OWNED_BYTES { return .Err(GP_OUT_OF_MEMORY) }
+    let .Some(bits_end) = checked_add64(end, bytes) else { return .Err(GP_GENERIC_ERROR) }
+    if bits_end > data.len() { return .Err(GP_GENERIC_ERROR) }
+    .Ok(WmfDib { info: move info, bits_off: end, bits_len: bytes })
+}
+
+priv fn wmf_signed(p: [u8], i: u64) -> Option<i32> {
+    .Some(u16_sext_i32(sl_u16_le(p, i)?))
+}
+
+priv fn wmf_pair(p: [u8], i: u64) -> Option<[i32; 2]> {
+    .Some([wmf_signed(p, i + 2u64)?, wmf_signed(p, i)?])
+}
+
+priv fn wmf_abs_i32_u32(v: i32) -> u32 {
+    if v == std.i32.MIN {
+        0x8000_0000u32
+    } else if v < 0i32 {
+        (-v).cast_unsigned()
+    } else {
+        v.cast_unsigned()
+    }
+}
+
+pub fn wmf_ddb_color(wb: WmfBounds, color: u32) -> Result<u32, u32> needs { GdiplusCHost } {
+    if (color >> 24u32) != 1u32 { return .Ok(color) }
+    let i = color & 0xFFFFu32
+    if wb.map.has_palette {
+        let slot = wb.map.palette_slot
+        if slot >= wb.slots.len() { return .Err(GP_GENERIC_ERROR) }
+        match wb.slots[slot] {
+            .Palette(pal) => {
+                if i.to_u64() >= pal.colors.len() { return .Err(GP_GENERIC_ERROR) }
+                let e = pal.colors[i.to_u64()]
+                if (e[3] & 2u8) != 0u8 { return .Err(GP_NOT_IMPLEMENTED) }
+                return .Ok(e[0].to_u32() | (e[1].to_u32() << 8u32) | (e[2].to_u32() << 16u32) | (e[3].to_u32() << 24u32))
+            }
+            _ => return .Err(GP_GENERIC_ERROR)
+        }
+    }
+    let h = GdiplusCHost.gdi_get_stock_object(15i32)
+    let .Some(entries) = GdiplusCHost.gdi_get_palette_entries(h, i, 1u32) else { return .Err(GP_GENERIC_ERROR) }
+    if entries.len() != 1u64 { return .Err(GP_GENERIC_ERROR) }
+    .Ok(entries[0])
+}
+
+pub fn wmf_pattern_brush(mut wb: WmfBounds, p: [u8]) -> Result<(), u32> {
+    let .Some(style) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let usage = if style == 3u16 {
+        0u16
+    } else {
+        let .Some(u) = sl_u16_le(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        u
+    }
+    if p.len() < 4u64 { return .Err(GP_GENERIC_ERROR) }
+    let sub = p[4u64..p.len()]
+    let dib = match wmf_dib_parse(sub, .None, usage) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let id = match wmf_allocate_slot(mut wb, .Brush) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let n = dib.info.len().to_u32()
+    let fields = [id, usage.to_u32(), 32u32, n, 32u32 + n, dib.bits_len.to_u32()]
+    wmf_emit_parts(mut wb, 94u32, fields, dib.info.view_of(), sub[dib.bits_off..dib.bits_off + dib.bits_len])
+}
+
+pub fn wmf_ddb_pattern(mut wb: WmfBounds, data: [u8]) -> Result<(), u32> needs { GdiplusCHost } {
+    let .Some(w0) = sl_u16_le(data, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+    let .Some(d4) = sl_u32_le(data, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+    let is_bih = d4 == 12u32 || d4 == 40u32 || d4 == 52u32 || d4 == 56u32 || d4 == 108u32 || d4 == 124u32
+    if w0 == 5u16 && is_bih {
+        return wmf_pattern_brush(mut wb, data)
+    }
+    let bm = if w0 == 3u16 && d4 == 40u32 {
+        let .Some(pl) = sl_u16_le(data, 16u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(comp) = sl_u32_le(data, 20u64) else { return .Err(GP_GENERIC_ERROR) }
+        if pl != 1u16 || comp != 0u32 { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dw) = sl_u32_le(data, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dh) = sl_u32_le(data, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = sl_u16_le(data, 18u64) else { return .Err(GP_GENERIC_ERROR) }
+        match bmp16_rows(data, wmf_abs_i32_u32(dw.cast_signed()), wmf_abs_i32_u32(dh.cast_signed()), dp, .None, 48u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match bmp16_parse(data, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    let id = match wmf_allocate_slot(mut wb, .Brush) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if wb.has_writer {
+        let kind: u32 = if bm.depth == 1u16 { 93u32 } else { 94u32 }
+        let usage: u32 = if bm.depth == 1u16 { 2u32 } else { 0u32 }
+        let (info, bits) = match bmp16_to_dib(bm, data, .None) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let n = info.len().to_u32()
+        let fields = [id, usage, 32u32, n, 32u32 + n, bits.len().to_u32()]
+        return wmf_emit_parts(mut wb, kind, fields, info.view_of(), bits.view_of())
+    }
+    .Ok(())
+}
+
+pub fn wmf_blit(mut wb: WmfBounds, function: u16, p: [u8]) -> Result<(), u32> needs { GdiplusCHost } {
+    let srccopy: u32 = 0x00CC_0020u32
+    let pattern = function == 0x061Du16
+        || ((function == 0x0922u16 || function == 0x0940u16) && p.len() == 18u64)
+        || ((function == 0x0B23u16 || function == 0x0B41u16) && p.len() == 22u64)
+    let short_rop = false
+    if function == 0x0922u16 && p.len() >= 26u64 {
+        let w0 = sl_u16_le(p, 0u64) ?? 0xFFFFu16
+        let w16 = sl_u16_le(p, 16u64) ?? 0u16
+        let w20 = sl_u16_le(p, 20u64) ?? 0u16
+        if w0 <= 0xFFu16 && w16 != 0u16 && w20 == 1u16 {
+            if bmp16_parse(p[16u64..p.len()], false).is_err() { short_rop = true }
+        }
+    }
+    let scans: Option<[u32; 2]> = .None
+    let usage: u16 = 0u16
+    let rop: u32 = 0u32
+    let src = [0i32, 0i32]
+    let src_sz = [0i32, 0i32]
+    let dst = [0i32, 0i32]
+    let dst_sz = [0i32, 0i32]
+    let offset: u64 = 0u64
+    if function == 0x0922u16 && short_rop {
+        rop = (sl_u16_le(p, 0u64) ?? 0u16).to_u32() << 16u32
+        let .Some(sp) = wmf_pair(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sz) = wmf_pair(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+        src = sp
+        src_sz = sz
+        dst = dp
+        dst_sz = sz
+        offset = 14u64
+    } else if function == 0x061Du16 {
+        let .Some(r) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ds) = wmf_pair(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        rop = r
+        dst = dp
+        dst_sz = ds
+        offset = 12u64
+    } else if (function == 0x0922u16 || function == 0x0940u16) && pattern {
+        let .Some(r) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 14u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ds) = wmf_pair(p, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+        rop = r
+        dst = dp
+        dst_sz = ds
+        offset = 18u64
+    } else if (function == 0x0B23u16 || function == 0x0B41u16) && pattern {
+        let .Some(r) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 18u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ds) = wmf_pair(p, 14u64) else { return .Err(GP_GENERIC_ERROR) }
+        rop = r
+        dst = dp
+        dst_sz = ds
+        offset = 22u64
+    } else if function == 0x0922u16 || function == 0x0940u16 {
+        let .Some(r) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sp) = wmf_pair(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sz) = wmf_pair(p, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+        rop = r
+        src = sp
+        src_sz = sz
+        dst = dp
+        dst_sz = sz
+        offset = 16u64
+    } else if function == 0x0B23u16 || function == 0x0B41u16 {
+        let .Some(r) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ss) = wmf_pair(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sp) = wmf_pair(p, 8u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ds) = wmf_pair(p, 12u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 16u64) else { return .Err(GP_GENERIC_ERROR) }
+        rop = r
+        src = sp
+        src_sz = ss
+        dst = dp
+        dst_sz = ds
+        offset = 20u64
+    } else if function == 0x0F43u16 {
+        let .Some(r) = sl_u32_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(u) = sl_u16_le(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ss) = wmf_pair(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sp) = wmf_pair(p, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(ds) = wmf_pair(p, 14u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 18u64) else { return .Err(GP_GENERIC_ERROR) }
+        usage = u
+        rop = r
+        src = sp
+        src_sz = ss
+        dst = dp
+        dst_sz = ds
+        offset = 22u64
+    } else if function == 0x0D33u16 {
+        let .Some(u) = sl_u16_le(p, 0u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(num) = sl_u16_le(p, 2u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(first) = sl_u16_le(p, 4u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sp) = wmf_pair(p, 6u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(sz) = wmf_pair(p, 10u64) else { return .Err(GP_GENERIC_ERROR) }
+        let .Some(dp) = wmf_pair(p, 14u64) else { return .Err(GP_GENERIC_ERROR) }
+        usage = u
+        scans = .Some([first.to_u32(), num.to_u32()])
+        rop = srccopy
+        src = sp
+        src_sz = sz
+        dst = dp
+        dst_sz = sz
+        offset = 18u64
+    } else {
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let x = dst[0]
+    let y = dst[1]
+    let w = dst_sz[0]
+    let h = dst_sz[1]
+    let right = x + w - 1i32
+    let bottom = y + h - 1i32
+    if wmf_include(mut wb, x, y) is .Err(e) { return .Err(e) }
+    if wmf_include(mut wb, right, bottom) is .Err(e) { return .Err(e) }
+    let l = x.cast_unsigned()
+    let t = y.cast_unsigned()
+    let r = right.cast_unsigned()
+    let b = bottom.cast_unsigned()
+    let dw = w.cast_unsigned()
+    let dh = h.cast_unsigned()
+    let one: u32 = 0x3F80_0000u32
+    let empty_b: [u8; 0] = []
+    if pattern {
+        if (((rop >> 2u32) ^ rop) & 0x0033_0000u32) != 0u32 { return .Err(GP_GENERIC_ERROR) }
+        let f = [l, t, r, b, l, t, dw, dh, rop, 0u32, 0u32, one, 0u32, 0u32, one, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        return wmf_emit(mut wb, 76u32, f, empty_b)
+    }
+    if offset > p.len() { return .Err(GP_GENERIC_ERROR) }
+    let data = p[offset..p.len()]
+    let sx = src[0].cast_unsigned()
+    let sy = src[1].cast_unsigned()
+    let sw = src_sz[0].cast_unsigned()
+    let sh = src_sz[1].cast_unsigned()
+    if function == 0x0922u16 || function == 0x0B23u16 {
+        let use_wh = short_rop || (function == 0x0B23u16 && (sl_u16_le(data, 6u64) ?? 0u16) == 1u16)
+        let bm = if use_wh {
+            match bmp16_word_header(data) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else {
+            match bmp16_parse(data, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+        let mono: Option<[u32; 2]> = if bm.depth == 1u16 {
+            let c0 = match wmf_ddb_color(wb, wb.map.mono_colors[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let c1 = match wmf_ddb_color(wb, wb.map.mono_colors[1]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            .Some([c0, c1])
+        } else {
+            .None
+        }
+        if wb.has_writer {
+            let (info, bits) = match bmp16_to_dib(bm, data, mono) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let n = info.len().to_u32()
+            if function == 0x0922u16 {
+                let f = [l, t, r, b, l, t, dw, dh, rop, sx, sy, one, 0u32, 0u32, one, 0u32, 0u32, 0x00FF_FFFFu32, 0u32, 100u32, n, 100u32 + n, bits.len().to_u32()]
+                return wmf_emit_parts(mut wb, 76u32, f, info.view_of(), bits.view_of())
+            } else {
+                let f = [l, t, r, b, l, t, dw, dh, rop, sx, sy, one, 0u32, 0u32, one, 0u32, 0u32, 0x00FF_FFFFu32, 0u32, 108u32, n, 108u32 + n, bits.len().to_u32(), sw, sh]
+                return wmf_emit_parts(mut wb, 77u32, f, info.view_of(), bits.view_of())
+            }
+        }
+        return .Ok(())
+    }
+    let dib = match wmf_dib_parse(data, scans, usage) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let comp = sl_u32_le(dib.info.view_of(), 16u64) ?? 0u32
+    if (comp == 4u32 || comp == 5u32) && rop != srccopy { return .Err(GP_GENERIC_ERROR) }
+    if !wb.has_writer { return .Ok(()) }
+    let bmi = dib.info.len().to_u32()
+    let blen = dib.bits_len.to_u32()
+    let bits_sl = data[dib.bits_off..dib.bits_off + dib.bits_len]
+    if scans is .Some(sc) {
+        let f = [l, t, r, b, l, t, sx, sy, sw, sh, 76u32, bmi, 76u32 + bmi, blen, usage.to_u32(), sc[0], sc[1]]
+        wmf_emit_parts(mut wb, 80u32, f, dib.info.view_of(), bits_sl)
+    } else {
+        let f = [l, t, r, b, l, t, sx, sy, sw, sh, 80u32, bmi, 80u32 + bmi, blen, usage.to_u32(), rop, dw, dh]
+        wmf_emit_parts(mut wb, 81u32, f, dib.info.view_of(), bits_sl)
+    }
+}

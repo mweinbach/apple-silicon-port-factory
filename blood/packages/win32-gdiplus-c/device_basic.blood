@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ device-state and GDI DC-borrowing operations (`basic.rs` & `device.rs`).
+// Ported from `crates/win32-rt/src/misc/gdiplus/{basic,device}.rs`.
+// Derived from Wine 12.0-rc2 `dlls/gdiplus/{gdiplus,graphics,image}.c`.
+// Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
+namespace win32_gdiplus_c
+
+priv const DC_LEASE_KEY: u32 = 0x000D_0B0Cu32
+
+/// Active `GdipGetDC` write-only overlay lease owned by `GdiplusCState`.
+@derive(Copy, Default, Eq, Show)
+pub struct DcLease {
+    pub hdc: u64 = 0u64
+    pub bitmap: u64 = 0u64
+    pub origin_x: i32 = 0i32
+    pub origin_y: i32 = 0i32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+pub fn release_dc_lease_resources(lease: DcLease) needs { GdiplusCHost } {
+    if lease.bitmap != 0u64 {
+        if lease.hdc != 0u64 {
+            let _ = GdiplusCHost.gdi_delete_dc(lease.hdc)
+        }
+        let _ = GdiplusCHost.gdi_delete_object(lease.bitmap)
+    }
+}
+
+pub fn graphics_is_busy(st: GdiplusCState, h: u64, g: GraphicsInfo) -> bool {
+    g.has_dc_lease || st.dc_leases.contains(h)
+}
+
+pub fn gdip_reset_page_transform(st: GdiplusCState, graphics: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(g) = GdiplusCHost.graphics_get_info(graphics) else { return GP_INVALID_PARAMETER }
+    if graphics_is_busy(st, graphics, g) { return GP_OBJECT_BUSY }
+    GdiplusCHost.graphics_reset_page_transform(graphics)
+}
+
+pub fn gdip_get_nearest_color(
+    st: GdiplusCState,
+    graphics: u64,
+    argb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !guest_buf_ok(argb_va, 1u64, 4u64, false) || !guest_buf_ok(argb_va, 1u64, 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(g) = GdiplusCHost.graphics_get_info(graphics) else { return GP_INVALID_PARAMETER }
+    if graphics_is_busy(st, graphics, g) { return GP_OBJECT_BUSY }
+    let .Some(value) = guest_rd_u32(argb_va) else { return GP_INVALID_PARAMETER }
+    if g.target_kind == TARGET_IMAGE {
+        if GdiplusCHost.image_get_info(g.target_handle) is .Some(img) {
+            let result = if img.format == PIXEL_FORMAT_16BPP_RGB555 {
+                (value & 0x00F8_F8F8u32) | 0xFF00_0000u32
+            } else if img.format == PIXEL_FORMAT_16BPP_RGB565 {
+                (value & 0x00F8_FCF8u32) | 0xFF00_0000u32
+            } else {
+                value
+            }
+            if !guest_wr_u32(argb_va, result) { return GP_INVALID_PARAMETER }
+        }
+    }
+    GP_OK
+}
+
+/// Wine 12.0-rc2 `dlls/gdiplus/image.c` exposes historical GDI+ build `3102`
+/// independent of startup state.
+pub fn gdip_test_control(
+    control: u32,
+    param_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if control == 2u32 {
+        if !guest_buf_ok(param_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
+        if !guest_wr_u32(param_va, 3102u32) { return GP_INVALID_PARAMETER }
+        return GP_OK
+    }
+    if control == 0u32 || control == 1u32 {
+        return GP_NOT_IMPLEMENTED
+    }
+    GP_INVALID_PARAMETER
+}
+
+pub fn gdip_create_from_hwnd_icm(
+    hwnd: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    match GdiplusCHost.graphics_create_from_hwnd(hwnd) {
+        .Ok(h) => {
+            if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+            GP_OK
+        }
+        .Err(status) => status
+    }
+}
+
+priv fn new_dc_lease(graphics_h: u64, g: GraphicsInfo) -> Result<DcLease, u32> needs { GdiplusCHost } {
+    if g.target_kind == TARGET_HDC {
+        let obj_ty = GdiplusCHost.gdi_get_object_type(g.target_handle)
+        if obj_ty != 3u32 && obj_ty != 10u32 { return .Err(GP_INVALID_PARAMETER) }
+        return .Ok(DcLease { hdc: g.target_handle, bitmap: 0u64, origin_x: 0i32, origin_y: 0i32, width: 0u32, height: 0u32 })
+    }
+    let ox: i32 = 0i32
+    let oy: i32 = 0i32
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    if g.target_kind == TARGET_RECORDING {
+        let .Some(fb) = GdiplusCHost.graphics_recording_frame_bounds(graphics_h) else {
+            return .Err(GP_NOT_IMPLEMENTED)
+        }
+        if fb.right <= fb.left || fb.bottom <= fb.top { return .Err(GP_INVALID_PARAMETER) }
+        let dw = (fb.right.to_i64() - fb.left.to_i64()).to_u64()
+        let dh = (fb.bottom.to_i64() - fb.top.to_i64()).to_u64()
+        if dw > MAX_IMAGE_DIM.to_u64() || dh > MAX_IMAGE_DIM.to_u64() { return .Err(GP_OUT_OF_MEMORY) }
+        ox = fb.left
+        oy = fb.top
+        width = dw.to_u32()
+        height = dh.to_u32()
+    } else if g.target_kind == TARGET_IMAGE {
+        let .Some(img) = GdiplusCHost.image_get_info(g.target_handle) else {
+            return .Err(GP_INVALID_PARAMETER)
+        }
+        if img.is_locked { return .Err(GP_OBJECT_BUSY) }
+        width = img.width
+        height = img.height
+    } else {
+        return .Err(GP_INVALID_PARAMETER)
+    }
+    let .Some(n) = checked_mul64(width.to_u64(), height.to_u64()) else { return .Err(GP_OUT_OF_MEMORY) }
+    if n > MAX_OWNED_BYTES / 4u64 { return .Err(GP_OUT_OF_MEMORY) }
+    let bitmap = GdiplusCHost.gdi_create_dib_32(width, height)
+    if bitmap == 0u64 { return .Err(GP_OUT_OF_MEMORY) }
+    let hdc = GdiplusCHost.gdi_create_compatible_dc(0u64)
+    let lease = DcLease { hdc, bitmap, origin_x: ox, origin_y: oy, width, height }
+    if hdc == 0u64 || GdiplusCHost.gdi_select_object(hdc, bitmap) == 0u64 {
+        release_dc_lease_resources(lease)
+        return .Err(GP_GENERIC_ERROR)
+    }
+    if (ox != 0i32 || oy != 0i32) && !GdiplusCHost.gdi_set_window_org_ex(hdc, ox, oy) {
+        release_dc_lease_resources(lease)
+        return .Err(GP_GENERIC_ERROR)
+    }
+    let fill_px = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { fill_px.push(DC_LEASE_KEY) }
+    if !GdiplusCHost.gdi_write_dib_32(bitmap, width, height, fill_px.view_of()) {
+        release_dc_lease_resources(lease)
+        return .Err(GP_GENERIC_ERROR)
+    }
+    .Ok(lease)
+}
+
+priv fn apply_dc_lease(st: GdiplusCState, graphics_h: u64, g: GraphicsInfo, lease: DcLease) -> u32 needs { GdiplusCHost } {
+    if g.target_kind == TARGET_HDC { return GP_OK }
+    let w = lease.width.to_u64()
+    let h = lease.height.to_u64()
+    let .Some(bits) = GdiplusCHost.gdi_read_dib_32(lease.bitmap, lease.width, lease.height) else {
+        return GP_INVALID_PARAMETER
+    }
+    if bits.len() < w * h { return GP_GENERIC_ERROR }
+    if g.target_kind == TARGET_RECORDING {
+        let min_x = w
+        let min_y = h
+        let max_x: u64 = 0u64
+        let max_y: u64 = 0u64
+        for y in 0u64..h {
+            for x in 0u64..w {
+                if (bits[y * w + x] & 0x00FF_FFFFu32) != DC_LEASE_KEY {
+                    if x < min_x { min_x = x }
+                    if y < min_y { min_y = y }
+                    if x + 1u64 > max_x { max_x = x + 1u64 }
+                    if y + 1u64 > max_y { max_y = y + 1u64 }
+                }
+            }
+        }
+        if max_x == 0u64 { return GP_OK }
+        let cw = (max_x - min_x).to_u32()
+        let ch = (max_y - min_y).to_u32()
+        let crop = Vec.with_capacity<u32>((max_x - min_x) * (max_y - min_y))
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let c = bits[y * w + x] & 0x00FF_FFFFu32
+                crop.push(if c == DC_LEASE_KEY { 0u32 } else { c | 0xFF00_0000u32 })
+            }
+        }
+        let x0 = (lease.origin_x + min_x.to_i32()).to_f32()
+        let y0 = (lease.origin_y + min_y.to_i32()).to_f32()
+        let x1 = (lease.origin_x + max_x.to_i32()).to_f32()
+        let y1 = (lease.origin_y + max_y.to_i32()).to_f32()
+        let src = GpRectF { x: 0.0f32, y: 0.0f32, width: cw.to_f32(), height: ch.to_f32() }
+        return GdiplusCHost.graphics_record_image_points(
+            graphics_h, cw, ch, crop.view_of(),
+            GpPointF { x: x0, y: y0 }, GpPointF { x: x1, y: y0 }, GpPointF { x: x0, y: y1 },
+            src,
+        )
+    }
+    if g.target_kind == TARGET_IMAGE {
+        let .Some(img) = GdiplusCHost.image_get_info(g.target_handle) else { return GP_INVALID_PARAMETER }
+        if img.is_locked { return GP_OBJECT_BUSY }
+        if img.width != lease.width || img.height != lease.height { return GP_WRONG_STATE }
+        let .Some(dst) = GdiplusCHost.image_read_argb_rect(g.target_handle, 0u32, 0u32, lease.width, lease.height) else {
+            return GP_GENERIC_ERROR
+        }
+        if dst.len() < w * h { return GP_GENERIC_ERROR }
+        let changed = false
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let idx = y * w + x
+                let src = bits[idx]
+                if (src & 0x00FF_FFFFu32) != DC_LEASE_KEY && graphics_accepts_pixel(st, graphics_h, g, x.to_i32(), y.to_i32()) {
+                    dst[idx] = src | 0xFF00_0000u32
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            if !GdiplusCHost.image_write_argb_rect(g.target_handle, 0u32, 0u32, lease.width, lease.height, dst.view_of()) {
+                return GP_GENERIC_ERROR
+            }
+        }
+        return GP_OK
+    }
+    GP_INVALID_PARAMETER
+}
+
+pub fn gdip_get_dc(
+    mut st: GdiplusCState,
+    graphics_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
+    if GdiplusCHost.graphics_abort_busy(graphics_h) { return GP_OBJECT_BUSY }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(g) = GdiplusCHost.graphics_get_info(graphics_h) else { return GP_INVALID_PARAMETER }
+    if graphics_is_busy(st, graphics_h, g) { return GP_OBJECT_BUSY }
+    match new_dc_lease(graphics_h, g) {
+        .Ok(lease) => {
+            if !guest_wr_u64(out_va, lease.hdc) {
+                release_dc_lease_resources(lease)
+                return GP_INVALID_PARAMETER
+            }
+            st.dc_leases.insert(graphics_h, lease)
+            let _ = GdiplusCHost.graphics_set_dc_busy(graphics_h, true)
+            GP_OK
+        }
+        .Err(status) => status
+    }
+}
+
+pub fn gdip_release_dc(
+    mut st: GdiplusCState,
+    graphics_h: u64,
+    hdc: u64,
+) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(g) = GdiplusCHost.graphics_get_info(graphics_h) else { return GP_INVALID_PARAMETER }
+    let .Some(lease) = st.dc_leases.lookup(graphics_h) else { return GP_INVALID_PARAMETER }
+    if lease.hdc != hdc { return GP_INVALID_PARAMETER }
+    let status = apply_dc_lease(st, graphics_h, g, lease)
+    if status != GP_OBJECT_BUSY {
+        let _ = st.dc_leases.remove(graphics_h)
+        let _ = GdiplusCHost.graphics_set_dc_busy(graphics_h, false)
+        release_dc_lease_resources(lease)
+    }
+    status
+}

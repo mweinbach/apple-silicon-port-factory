@@ -1,0 +1,1226 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ `GraphicsPath` geometry, cubic Bezier flattening, arcs/pies/splines,
+// and `GraphicsPathIterator` (14 exports).
+// Ported from `crates/win32-rt/src/misc/gdiplus/geometry.rs` and
+// `crates/win32-rt/src/misc/gdiplus/geometry/iterator.rs`.
+// Derived from Wine 12.0-rc2 `dlls/gdiplus/{gdiplus,graphicspath,pathiterator}.c`.
+// Copyright (C) 2007 Google (Evan Stade), 2008 Nikolay Sivov, and the Wine authors.
+namespace win32_gdiplus_c
+
+pub const PT_START: u8 = 0u8
+pub const PT_LINE: u8 = 1u8
+pub const PT_BEZIER: u8 = 3u8
+pub const PT_TYPE_MASK: u8 = 7u8
+pub const PT_MARKER: u8 = 0x20u8
+pub const PT_CLOSE: u8 = 0x80u8
+pub const CAP_CUSTOM: u32 = 0xFFu32
+
+pub const ARC_KIND_ARC: u32 = 0u32
+pub const ARC_KIND_ELLIPSE: u32 = 1u32
+pub const ARC_KIND_PIE: u32 = 2u32
+
+@derive(Copy, Default, Eq, Show)
+pub struct Vertex {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub kind: u8 = 0u8
+}
+
+pub struct PathData {
+    pub entries: Vec<Vertex>
+    pub fill: u32
+    pub new_figure: bool
+}
+
+pub fn PathData.new(fill: u32) -> PathData {
+    PathData { entries: [], fill, new_figure: true }
+}
+
+pub fn PathData.clone_data(p: PathData) -> PathData {
+    PathData { entries: p.entries.clone(), fill: p.fill, new_figure: p.new_figure }
+}
+
+pub fn path_to_snapshot(p: PathData) -> PathSnapshot {
+    let n = p.entries.len()
+    let xs = Vec.with_capacity<u32>(n)
+    let ys = Vec.with_capacity<u32>(n)
+    let ts = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        let v = p.entries[i]
+        xs.push(std.f32.to_bits(v.x))
+        ys.push(std.f32.to_bits(v.y))
+        ts.push(v.kind)
+    }
+    PathSnapshot { fill_mode: p.fill, new_figure: p.new_figure, xs_bits: move xs, ys_bits: move ys, types: move ts }
+}
+
+pub fn path_from_snapshot(s: PathSnapshot) -> PathData {
+    let n = u64_min(u64_min(s.xs_bits.len(), s.ys_bits.len()), s.types.len())
+    let entries = Vec.with_capacity<Vertex>(n)
+    for i in 0u64..n {
+        entries.push(Vertex {
+            x: std.f32.from_bits(s.xs_bits[i])
+            y: std.f32.from_bits(s.ys_bits[i])
+            kind: s.types[i]
+        })
+    }
+    PathData { entries: move entries, fill: s.fill_mode, new_figure: s.new_figure }
+}
+
+pub fn path_check_reserve(p: PathData, count: u64) -> bool {
+    count <= MAX_PATH_POINTS - p.entries.len()
+}
+
+pub fn path_append(mut p: PathData, pts: [GpPointF], kind: u8, closed: bool) -> u32 {
+    if pts.is_empty() { return GP_OK }
+    let start = closed || p.new_figure || p.entries.is_empty()
+    let skip = !start && p.entries[p.entries.len() - 1u64].x == pts[0].x
+        && p.entries[p.entries.len() - 1u64].y == pts[0].y
+    let first_idx: u64 = if skip { 1u64 } else { 0u64 }
+    let add_n = pts.len() - first_idx
+    if add_n == 0u64 { return GP_OK }
+    if !path_check_reserve(p, add_n) { return GP_OUT_OF_MEMORY }
+    let first_kind = if start { PT_START } else if skip { kind } else { PT_LINE }
+    for i in 0u64..add_n {
+        let pt = pts[first_idx + i]
+        p.entries.push(Vertex { x: pt.x, y: pt.y, kind: if i == 0u64 { first_kind } else { kind } })
+    }
+    if closed {
+        let last = p.entries.len() - 1u64
+        p.entries[last].kind = p.entries[last].kind | PT_CLOSE
+    }
+    p.new_figure = closed
+    GP_OK
+}
+
+pub fn path_add_rect(mut p: PathData, r: GpRectF) -> u32 {
+    if r.width <= 0.0f32 || r.height <= 0.0f32 { return GP_OK }
+    let pts = [
+        GpPointF { x: r.x, y: r.y }
+        GpPointF { x: r.x + r.width, y: r.y }
+        GpPointF { x: r.x + r.width, y: r.y + r.height }
+        GpPointF { x: r.x, y: r.y + r.height }
+    ]
+    path_append(mut p, pts, PT_LINE, true)
+}
+
+pub fn path_transform(mut p: PathData, m: Matrix6) {
+    for v in mut p.entries {
+        let t = mat_transform_pt(m, v.x, v.y)
+        v.x = t.x
+        v.y = t.y
+    }
+}
+
+/// Figure half-open index span `[start, end)` inside `PathData.entries`.
+@derive(Copy, Default, Eq, Show)
+pub struct FigureSpan {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+}
+
+pub fn path_figure_spans(entries: [Vertex]) -> Vec<FigureSpan> {
+    let out: Vec<FigureSpan> = []
+    let pos: u64 = 0u64
+    let n = entries.len()
+    while pos < n {
+        let end = pos + 1u64
+        while end < n && (entries[end].kind & PT_TYPE_MASK) != PT_START {
+            end += 1u64
+        }
+        out.push(FigureSpan { start: pos, end })
+        pos = end
+    }
+    out
+}
+
+priv fn midpoint(a: GpPointF, b: GpPointF) -> GpPointF {
+    GpPointF { x: a.x * 0.5f32 + b.x * 0.5f32, y: a.y * 0.5f32 + b.y * 0.5f32 }
+}
+
+priv fn cubic_area(a: GpPointF, dx: f64, dy: f64, p: GpPointF) -> f64 {
+    (p.x.to_f64() - a.x.to_f64()) * dy - (p.y.to_f64() - a.y.to_f64()) * dx
+}
+
+priv fn cubic_outside(a: GpPointF, dx: f64, dy: f64, length: f64, tol: f64, p: GpPointF) -> bool {
+    let ox = p.x.to_f64() - a.x.to_f64()
+    let oy = p.y.to_f64() - a.y.to_f64()
+    let t = if length == 0.0f64 {
+        0.0f64
+    } else {
+        clamp_f64((ox * dx + oy * dy) / (length * length), 0.0f64, 1.0f64)
+    }
+    std.f64.hypot(ox - t * dx, oy - t * dy) > tol
+}
+
+priv fn flatten_cubic(
+    mut out: PathData,
+    a: GpPointF,
+    b: GpPointF,
+    c: GpPointF,
+    d: GpPointF,
+    flags: u8,
+    tol: f32,
+    depth: u8,
+) -> u32 {
+    if depth < 16u8 && tol > 0.0f32
+        && std.f32.is_finite(a.x) && std.f32.is_finite(a.y)
+        && std.f32.is_finite(b.x) && std.f32.is_finite(b.y)
+        && std.f32.is_finite(c.x) && std.f32.is_finite(c.y)
+        && std.f32.is_finite(d.x) && std.f32.is_finite(d.y) {
+        let ab = midpoint(a, b)
+        let bc = midpoint(b, c)
+        let cd = midpoint(c, d)
+        let u = midpoint(ab, bc)
+        let v = midpoint(bc, cd)
+        let m = midpoint(u, v)
+        let dx = d.x.to_f64() - a.x.to_f64()
+        let dy = d.y.to_f64() - a.y.to_f64()
+        let length = std.f64.hypot(dx, dy)
+        let tf = tol.to_f64()
+        let split = (m.x != a.x || m.y != a.y) && (m.x != d.x || m.y != d.y)
+            && std.f64.abs(cubic_area(a, dx, dy, m)) > tf * length
+        let folded = cubic_area(a, dx, dy, b) * cubic_area(a, dx, dy, c) <= 0.0f64
+            && (cubic_outside(a, dx, dy, length, tf, b) || cubic_outside(a, dx, dy, length, tf, c))
+        if split || folded {
+            let s1 = flatten_cubic(mut out, a, ab, u, m, 0u8, tol, depth + 1u8)
+            if s1 != GP_OK { return s1 }
+            return flatten_cubic(mut out, m, v, cd, d, flags, tol, depth + 1u8)
+        }
+    }
+    if !path_check_reserve(out, 1u64) { return GP_OUT_OF_MEMORY }
+    out.entries.push(Vertex { x: d.x, y: d.y, kind: PT_LINE | flags })
+    GP_OK
+}
+
+pub fn path_flattened(p: PathData, m: Matrix6, flatness: f32) -> Result<PathData, u32> {
+    let out = PathData { entries: [], fill: p.fill, new_figure: p.new_figure }
+    let n = p.entries.len()
+    if !path_check_reserve(out, n) { return .Err(GP_OUT_OF_MEMORY) }
+    let i: u64 = 0u64
+    while i < n {
+        let v = p.entries[i]
+        let ty = v.kind & PT_TYPE_MASK
+        if ty == PT_START || ty == PT_LINE {
+            let t = mat_transform_pt(m, v.x, v.y)
+            if !path_check_reserve(out, 1u64) { return .Err(GP_OUT_OF_MEMORY) }
+            out.entries.push(Vertex { x: t.x, y: t.y, kind: v.kind })
+            i += 1u64
+        } else if ty == PT_BEZIER {
+            if out.entries.is_empty() || i + 3u64 > n { return .Err(GP_INVALID_PARAMETER) }
+            let c1 = p.entries[i + 1u64]
+            let c2 = p.entries[i + 2u64]
+            if (c1.kind & PT_TYPE_MASK) != PT_BEZIER || (c2.kind & PT_TYPE_MASK) != PT_BEZIER {
+                return .Err(GP_INVALID_PARAMETER)
+            }
+            let pre = out.entries[out.entries.len() - 1u64]
+            let st = flatten_cubic(
+                mut out,
+                GpPointF { x: pre.x, y: pre.y },
+                mat_transform_pt(m, v.x, v.y),
+                mat_transform_pt(m, c1.x, c1.y),
+                mat_transform_pt(m, c2.x, c2.y),
+                c2.kind & (PT_TYPE_MASK ^ 0xFFu8),
+                flatness * 0.62f32,
+                0u8,
+            )
+            if st != GP_OK { return .Err(st) }
+            i += 3u64
+        } else {
+            return .Err(GP_INVALID_PARAMETER)
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Path handle lookup/sync (merges local `st.paths` with `GdiplusCHost`)
+// ---------------------------------------------------------------------------
+
+pub fn path_snapshot(st: GdiplusCState, h: u64) -> Option<PathData> needs { GdiplusCHost } {
+    if h == 0u64 { return .None }
+    if st.paths.get_view(h) is .Some(pv) {
+        return .Some(PathData.clone_data(pv))
+    }
+    if GdiplusCHost.path_get(h) is .Some(snap) {
+        return .Some(path_from_snapshot(snap))
+    }
+    .None
+}
+
+pub fn path_store(mut st: GdiplusCState, h: u64, move p: PathData) needs { GdiplusCHost } {
+    let snap = path_to_snapshot(p)
+    let _ = GdiplusCHost.path_set(h, snap)
+    st.paths.insert(h, move p)
+}
+
+pub fn path_insert_new(
+    mut st: GdiplusCState,
+    move p: PathData,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let snap = path_to_snapshot(p)
+    let h = match GdiplusCHost.path_create(snap) {
+        .Some(v) if v != 0u64 => v
+        _ => alloc_handle(mut st, OBJ_KIND_PATH)
+    }
+    if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+    st.paths.insert(h, move p)
+    GP_OK
+}
+
+/// Cross-module helper for `win32_gdiplus_b` (`GdipAddPathString*`).
+pub fn path_append_outlines(
+    mut st: GdiplusCState,
+    h: u64,
+    outlines: PathSnapshot,
+) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let add = path_from_snapshot(outlines)
+    if !add.entries.is_empty() {
+        if !path_check_reserve(p, add.entries.len()) { return GP_OUT_OF_MEMORY }
+        for i in 0u64..add.entries.len() { p.entries.push(add.entries[i]) }
+        p.new_figure = true
+        path_store(mut st, h, move p)
+    }
+    GP_OK
+}
+
+pub fn read_guest_points_f(
+    addr: u64,
+    count: i32,
+    min: i32,
+) -> Result<Vec<GpPointF>, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if addr == 0u64 || count < min { return .Err(GP_INVALID_PARAMETER) }
+    let n = count.to_u64()
+    if n > MAX_PATH_POINTS { return .Err(GP_OUT_OF_MEMORY) }
+    if !guest_buf_ok(addr, n, 8u64, false) { return .Err(GP_INVALID_PARAMETER) }
+    let out = Vec.with_capacity<GpPointF>(n)
+    for i in 0u64..n {
+        let .Some(pt) = guest_rd_point_f(addr + i * 8u64) else { return .Err(GP_INVALID_PARAMETER) }
+        out.push(pt)
+    }
+    .Ok(move out)
+}
+
+pub fn read_guest_points_i(
+    addr: u64,
+    count: i32,
+    min: i32,
+) -> Result<Vec<GpPointF>, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if addr == 0u64 || count < min { return .Err(GP_INVALID_PARAMETER) }
+    let n = count.to_u64()
+    if n > MAX_PATH_POINTS { return .Err(GP_OUT_OF_MEMORY) }
+    if !guest_buf_ok(addr, n, 8u64, false) { return .Err(GP_INVALID_PARAMETER) }
+    let out = Vec.with_capacity<GpPointF>(n)
+    for i in 0u64..n {
+        let .Some(pt) = guest_rd_point_i(addr + i * 8u64) else { return .Err(GP_INVALID_PARAMETER) }
+        out.push(GpPointF { x: pt.x.to_f32(), y: pt.y.to_f32() })
+    }
+    .Ok(move out)
+}
+
+pub fn path_add_rectangles_guest(
+    mut p: PathData,
+    rects_va: u64,
+    count: i32,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if rects_va == 0u64 || count == 0i32 { return GP_INVALID_PARAMETER }
+    if count < 0i32 || count.to_u64() > MAX_PATH_POINTS / 4u64 { return GP_OUT_OF_MEMORY }
+    let n = count.to_u64()
+    if !guest_buf_ok(rects_va, n, 16u64, false) { return GP_INVALID_PARAMETER }
+    if !path_check_reserve(p, n * 4u64) { return GP_OUT_OF_MEMORY }
+    for i in 0u64..n {
+        let r = if is_int {
+            let .Some(ri) = guest_rd_rect_i(rects_va + i * 16u64) else { return GP_INVALID_PARAMETER }
+            rectf_from_i(ri)
+        } else {
+            let .Some(rf) = guest_rd_rect_f(rects_va + i * 16u64) else { return GP_INVALID_PARAMETER }
+            rf
+        }
+        let s = path_add_rect(mut p, r)
+        if s != GP_OK { return s }
+    }
+    GP_OK
+}
+
+priv fn unstretch_angle(angle: f64, width: f32, height: f32) -> f64 {
+    let (s, c) = std.f64.sin_cos(angle)
+    if width == height || std.f64.abs(c) < 1e-5f64 || std.f64.abs(s) < 1e-5f64 {
+        return angle
+    }
+    let tau = 2.0f64 * std.f64.PI
+    let a = std.f64.atan2(s / std.f64.abs(height.to_f64()), c / std.f64.abs(width.to_f64()))
+    a + std.f64.round((angle - a) / tau) * tau
+}
+
+pub fn path_add_arc(mut p: PathData, rect: GpRectF, start: f32, sweep: f32, kind: u32) -> u32 {
+    if !rectf_is_finite(rect) || !std.f32.is_finite(start) || !std.f32.is_finite(sweep) {
+        return GP_INVALID_PARAMETER
+    }
+    let center = GpPointF { x: rect.x + rect.width * 0.5f32, y: rect.y + rect.height * 0.5f32 }
+    if kind == ARC_KIND_PIE && (rect.width <= 1e-7f32 || rect.height <= 1e-7f32) {
+        p.entries.clear()
+        if !path_check_reserve(p, 1u64) { return GP_OUT_OF_MEMORY }
+        p.entries.push(Vertex { x: center.x, y: center.y, kind: PT_START | PT_CLOSE })
+        p.new_figure = true
+        return GP_INVALID_PARAMETER
+    }
+    if kind == ARC_KIND_ARC && (rect.width <= 0.0f32 || rect.height <= 0.0f32) {
+        return GP_INVALID_PARAMETER
+    }
+    if sweep == 0.0f32 { return GP_OK }
+    let deg2rad = std.f64.PI / 180.0f64
+    let half_pi = std.f64.PI * 0.5f64
+    let rx = rect.width.to_f64() * 0.5f64
+    let ry = rect.height.to_f64() * 0.5f64
+    let cx = center.x.to_f64()
+    let cy = center.y.to_f64()
+    let a0 = std.f64.rem_euclid(start.to_f64(), 360.0f64) * deg2rad
+    let a = unstretch_angle(a0, rect.width, rect.height)
+    let end = unstretch_angle(a0 + clamp_f64(sweep.to_f64(), -360.0f64, 360.0f64) * deg2rad, rect.width, rect.height)
+    let pts: Vec<GpPointF> = Vec.with_capacity<GpPointF>(13u64)
+    let (sa, ca) = std.f64.sin_cos(a)
+    pts.push(GpPointF { x: (cx + ca * rx).to_f32(), y: (cy + sa * ry).to_f32() })
+    for _ in 0u32..4u32 {
+        let delta = clamp_f64(end - a, -half_pi, half_pi)
+        if std.f64.abs(delta) <= 2.220446049250313e-16f64 { break }
+        let (s0, c0) = std.f64.sin_cos(a)
+        a += delta
+        let (s1, c1) = std.f64.sin_cos(a)
+        let k = (4.0f64 / 3.0f64) * std.f64.tan(delta * 0.25f64)
+        pts.push(GpPointF { x: (cx + (c0 - k * s0) * rx).to_f32(), y: (cy + (s0 + k * c0) * ry).to_f32() })
+        pts.push(GpPointF { x: (cx + (c1 + k * s1) * rx).to_f32(), y: (cy + (s1 - k * c1) * ry).to_f32() })
+        pts.push(GpPointF { x: (cx + c1 * rx).to_f32(), y: (cy + s1 * ry).to_f32() })
+    }
+    let n = pts.len()
+    if n == 1u64 { return GP_OK }
+    if std.f32.abs(sweep) >= 360.0f32 { pts[n - 1u64] = pts[0] }
+    if kind == ARC_KIND_ELLIPSE { return path_append(mut p, pts.view_of(), PT_BEZIER, true) }
+    if kind == ARC_KIND_ARC { return path_append(mut p, pts.view_of(), PT_BEZIER, false) }
+    if !path_check_reserve(p, n + 1u64) { return GP_OUT_OF_MEMORY }
+    p.entries.push(Vertex { x: center.x, y: center.y, kind: PT_START })
+    for i in 0u64..n {
+        p.entries.push(Vertex { x: pts[i].x, y: pts[i].y, kind: if i == 0u64 { PT_LINE } else { PT_BEZIER } })
+    }
+    let last = p.entries.len() - 1u64
+    p.entries[last].kind = p.entries[last].kind | PT_CLOSE
+    p.new_figure = true
+    GP_OK
+}
+
+priv fn curve_control(pts: [GpPointF], i: u64, sign: f32, tension: f32, closed: bool) -> GpPointF {
+    let len = pts.len()
+    let p = pts[i]
+    let prev = if i > 0u64 { pts[i - 1u64] } else if closed { pts[len - 1u64] } else { p }
+    let next = if i + 1u64 < len { pts[i + 1u64] } else if closed { pts[0] } else { p }
+    let k = sign * (tension / 3.0f32)
+    let qx = p.x + (next.x - prev.x) * k
+    let qy = p.y + (next.y - prev.y) * k
+    if !closed && (i == 0u64 || i + 1u64 == len) {
+        qx = std.f32.floor(qx + 0.5f32)
+        qy = std.f32.floor(qy + 0.5f32)
+    }
+    GpPointF { x: qx, y: qy }
+}
+
+priv fn path_add_curve_guest(
+    mut p: PathData,
+    pts_va: u64,
+    count: i32,
+    offset: i32,
+    segments: i32,
+    tension: f32,
+    closed: bool,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if offset < 0i32 || segments < 1i32 || count < 2i32 { return GP_INVALID_PARAMETER }
+    if !closed {
+        if offset.to_i64() + segments.to_i64() >= count.to_i64() { return GP_INVALID_PARAMETER }
+    } else if offset != 0i32 || segments != count {
+        return GP_INVALID_PARAMETER
+    }
+    let n = segments.to_u64()
+    if n > (MAX_PATH_POINTS - 1u64) / 3u64 { return GP_OUT_OF_MEMORY }
+    let pts = if is_int {
+        match read_guest_points_i(pts_va, count, 2i32) {
+            .Ok(v) => v
+            .Err(s) => return s
+        }
+    } else {
+        match read_guest_points_f(pts_va, count, 2i32) {
+            .Ok(v) => v
+            .Err(s) => return s
+        }
+    }
+    let len = pts.len()
+    let cubic = Vec.with_capacity<GpPointF>(1u64 + 3u64 * n)
+    let off_u = offset.to_u64()
+    cubic.push(pts[off_u])
+    for i in off_u..(off_u + n) {
+        let next = (i + 1u64) % len
+        cubic.push(curve_control(pts.view_of(), i, 1.0f32, tension, closed))
+        cubic.push(curve_control(pts.view_of(), next, -1.0f32, tension, closed))
+        cubic.push(pts[next])
+    }
+    path_append(mut p, cubic.view_of(), PT_BEZIER, closed)
+}
+
+// ---------------------------------------------------------------------------
+// Path flat-API exports
+// ---------------------------------------------------------------------------
+
+priv fn create_path2_impl(
+    mut st: GdiplusCState,
+    pts_va: u64,
+    types_va: u64,
+    count: i32,
+    fill: u32,
+    out_va: u64,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if pts_va == 0u64 || types_va == 0u64 || out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if count <= 0i32 || count.to_u64() > MAX_PATH_POINTS {
+        let _ = guest_wr_u64(out_va, 0u64)
+        return GP_OUT_OF_MEMORY
+    }
+    let n = count.to_u64()
+    if !guest_buf_ok(pts_va, n, 8u64, false) || !guest_buf_ok(types_va, n, 1u64, false) {
+        return GP_INVALID_PARAMETER
+    }
+    let data = PathData.new(fill)
+    let .Some(last_ty) = guest_rd_u8(types_va + n - 1u64) else { return GP_INVALID_PARAMETER }
+    if n > 1u64 && (last_ty & PT_TYPE_MASK) == PT_START {
+        return path_insert_new(mut st, move data, out_va)
+    }
+    let bez_cnt: u32 = 0u32
+    for i in 0u64..n {
+        let .Some(raw_ty) = guest_rd_u8(types_va + i) else { return GP_INVALID_PARAMETER }
+        let kind = if i == 0u64 { PT_START } else { raw_ty }
+        if (kind & PT_TYPE_MASK) == PT_BEZIER {
+            bez_cnt = (bez_cnt + 1u32) % 3u32
+        } else if bez_cnt != 0u32 {
+            break
+        }
+        let pt = if is_int {
+            let .Some(pi) = guest_rd_point_i(pts_va + i * 8u64) else { return GP_INVALID_PARAMETER }
+            GpPointF { x: pi.x.to_f32(), y: pi.y.to_f32() }
+        } else {
+            let .Some(pf) = guest_rd_point_f(pts_va + i * 8u64) else { return GP_INVALID_PARAMETER }
+            pf
+        }
+        data.entries.push(Vertex { x: pt.x, y: pt.y, kind })
+    }
+    if bez_cnt != 0u32 { data.entries.clear() }
+    path_insert_new(mut st, move data, out_va)
+}
+
+pub fn gdip_create_path2(mut st: GdiplusCState, pts: u64, tys: u64, cnt: i32, fill: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    create_path2_impl(mut st, pts, tys, cnt, fill, out, false)
+}
+
+pub fn gdip_create_path2_i(mut st: GdiplusCState, pts: u64, tys: u64, cnt: i32, fill: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    create_path2_impl(mut st, pts, tys, cnt, fill, out, true)
+}
+
+pub fn gdip_close_path_figures(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    for i in 1u64..p.entries.len() {
+        if (p.entries[i].kind & PT_TYPE_MASK) == PT_START {
+            p.entries[i - 1u64].kind = p.entries[i - 1u64].kind | PT_CLOSE
+        }
+    }
+    p.new_figure = true
+    path_store(mut st, h, move p)
+    GP_OK
+}
+
+pub fn gdip_set_path_marker(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !p.entries.is_empty() {
+        let last = p.entries.len() - 1u64
+        p.entries[last].kind = p.entries[last].kind | PT_MARKER
+        path_store(mut st, h, move p)
+    }
+    GP_OK
+}
+
+pub fn gdip_clear_path_markers(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    for v in mut p.entries {
+        v.kind = v.kind & (PT_MARKER ^ 0xFFu8)
+    }
+    path_store(mut st, h, move p)
+    GP_OK
+}
+
+pub fn gdip_get_path_last_point(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if !p.entries.is_empty() {
+        let v = p.entries[p.entries.len() - 1u64]
+        if !guest_wr_point_f(out_va, GpPointF { x: v.x, y: v.y }) { return GP_INVALID_PARAMETER }
+    }
+    GP_OK
+}
+
+pub fn gdip_get_path_points(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let n = p.entries.len()
+    if count.to_i64() < n.to_i64() { return GP_INSUFFICIENT_BUFFER }
+    if !guest_buf_ok(out_va, n, 8u64, true) { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let v = p.entries[i]
+        if !guest_wr_point_f(out_va + i * 8u64, GpPointF { x: v.x, y: v.y }) { return GP_INVALID_PARAMETER }
+    }
+    GP_OK
+}
+
+pub fn gdip_get_path_points_i(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count <= 0i32 || out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let n = p.entries.len()
+    if count.to_i64() < n.to_i64() { return GP_INSUFFICIENT_BUFFER }
+    if !guest_buf_ok(out_va, n, 8u64, true) { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let v = p.entries[i]
+        if !guest_wr_point_i(out_va + i * 8u64, GpPoint { x: round_i32(v.x), y: round_i32(v.y) }) {
+            return GP_INVALID_PARAMETER
+        }
+    }
+    GP_OK
+}
+
+pub fn gdip_get_path_types(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let n = p.entries.len()
+    if count.to_i64() < n.to_i64() { return GP_INSUFFICIENT_BUFFER }
+    if !guest_buf_ok(out_va, n, 1u64, true) { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        if !guest_wr_u8(out_va + i, p.entries[i].kind) { return GP_INVALID_PARAMETER }
+    }
+    GP_OK
+}
+
+pub fn gdip_get_path_data(st: GdiplusCState, h: u64, data_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !guest_buf_ok(data_va, 24u64, 1u64, false) || !guest_buf_ok(data_va, 4u64, 1u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(pts_va) = guest_rd_u64_raw(data_va + 8u64) else { return GP_INVALID_PARAMETER }
+    let .Some(tys_va) = guest_rd_u64_raw(data_va + 16u64) else { return GP_INVALID_PARAMETER }
+    if pts_va == 0u64 || tys_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let .Some(cap) = guest_rd_i32(data_va) else { return GP_INVALID_PARAMETER }
+    let n = p.entries.len()
+    if cap.to_i64() < n.to_i64() { return GP_OUT_OF_MEMORY }
+    if !guest_buf_ok(pts_va, n, 8u64, true) || !guest_buf_ok(tys_va, n, 1u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        let v = p.entries[i]
+        if !guest_wr_point_f(pts_va + i * 8u64, GpPointF { x: v.x, y: v.y })
+            || !guest_wr_u8(tys_va + i, v.kind) {
+            return GP_INVALID_PARAMETER
+        }
+    }
+    if !guest_wr_i32(data_va, n.to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_transform_path(mut st: GdiplusCState, h: u64, matrix: u64) -> u32 needs { GdiplusCHost } {
+    let m = if matrix == 0u64 {
+        mat_identity()
+    } else {
+        let .Some(mv) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+        mv
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    path_transform(mut p, m)
+    path_store(mut st, h, move p)
+    GP_OK
+}
+
+pub fn gdip_add_path_path(mut st: GdiplusCState, h: u64, other_h: u64, connect: i32) -> u32 needs { GdiplusCHost } {
+    let .Some(other) = path_snapshot(st, other_h) else { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if other.entries.is_empty() { return GP_OK }
+    if !path_check_reserve(p, other.entries.len()) { return GP_OUT_OF_MEMORY }
+    other.entries[0].kind = if p.new_figure || connect == 0i32 { PT_START } else { PT_LINE }
+    for i in 0u64..other.entries.len() { p.entries.push(other.entries[i]) }
+    p.new_figure = false
+    path_store(mut st, h, move p)
+    GP_OK
+}
+
+priv fn add_path_array(
+    mut st: GdiplusCState,
+    h: u64,
+    pts_va: u64,
+    count: i32,
+    kind: u8,
+    closed: bool,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    let min: i32 = if closed { 3i32 } else if kind == PT_BEZIER { 4i32 } else { 1i32 }
+    if kind == PT_BEZIER && (count % 3i32) != 1i32 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let pts = if is_int {
+        match read_guest_points_i(pts_va, count, min) {
+            .Ok(v) => v
+            .Err(s) => return s
+        }
+    } else {
+        match read_guest_points_f(pts_va, count, min) {
+            .Ok(v) => v
+            .Err(s) => return s
+        }
+    }
+    let s = path_append(mut p, pts.view_of(), kind, closed)
+    if s == GP_OK { path_store(mut st, h, move p) }
+    s
+}
+
+pub fn gdip_add_path_line2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, false, false) }
+pub fn gdip_add_path_line2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, false, true) }
+pub fn gdip_add_path_polygon(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, true, false) }
+pub fn gdip_add_path_polygon_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, true, true) }
+pub fn gdip_add_path_beziers(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_BEZIER, false, false) }
+pub fn gdip_add_path_beziers_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_BEZIER, false, true) }
+
+priv fn add_path_rects(mut st: GdiplusCState, h: u64, r_va: u64, cnt: i32, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let s = path_add_rectangles_guest(mut p, r_va, cnt, is_int)
+    if s == GP_OK { path_store(mut st, h, move p) }
+    s
+}
+
+pub fn gdip_add_path_rectangles(mut st: GdiplusCState, h: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_rects(mut st, h, r, cnt, false) }
+pub fn gdip_add_path_rectangles_i(mut st: GdiplusCState, h: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_rects(mut st, h, r, cnt, true) }
+
+priv fn add_path_arc_op(mut st: GdiplusCState, h: u64, r: GpRectF, start: f32, sweep: f32, kind: u32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let s = path_add_arc(mut p, r, start, sweep, kind)
+    // `ArcKind::Pie` degenerates intentionally clear the path even on error.
+    if s == GP_OK || kind == ARC_KIND_PIE { path_store(mut st, h, move p) }
+    s
+}
+
+pub fn gdip_add_path_arc(mut st: GdiplusCState, h: u64, x: f32, y: f32, w: f32, ht: f32, start: f32, sweep: f32) -> u32 needs { GdiplusCHost } { add_path_arc_op(mut st, h, GpRectF { x, y, width: w, height: ht }, start, sweep, ARC_KIND_ARC) }
+pub fn gdip_add_path_arc_i(mut st: GdiplusCState, h: u64, x: i32, y: i32, w: i32, ht: i32, start: f32, sweep: f32) -> u32 needs { GdiplusCHost } { add_path_arc_op(mut st, h, GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: ht.to_f32() }, start, sweep, ARC_KIND_ARC) }
+pub fn gdip_add_path_ellipse(mut st: GdiplusCState, h: u64, x: f32, y: f32, w: f32, ht: f32) -> u32 needs { GdiplusCHost } { add_path_arc_op(mut st, h, GpRectF { x, y, width: w, height: ht }, 0.0f32, 360.0f32, ARC_KIND_ELLIPSE) }
+pub fn gdip_add_path_ellipse_i(mut st: GdiplusCState, h: u64, x: i32, y: i32, w: i32, ht: i32) -> u32 needs { GdiplusCHost } { add_path_arc_op(mut st, h, GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: ht.to_f32() }, 0.0f32, 360.0f32, ARC_KIND_ELLIPSE) }
+pub fn gdip_add_path_pie(mut st: GdiplusCState, h: u64, x: f32, y: f32, w: f32, ht: f32, start: f32, sweep: f32) -> u32 needs { GdiplusCHost } { add_path_arc_op(mut st, h, GpRectF { x, y, width: w, height: ht }, start, sweep, ARC_KIND_PIE) }
+pub fn gdip_add_path_pie_i(mut st: GdiplusCState, h: u64, x: i32, y: i32, w: i32, ht: i32, start: f32, sweep: f32) -> u32 needs { GdiplusCHost } { add_path_arc_op(mut st, h, GpRectF { x: x.to_f32(), y: y.to_f32(), width: w.to_f32(), height: ht.to_f32() }, start, sweep, ARC_KIND_PIE) }
+
+pub fn gdip_add_path_bezier(mut st: GdiplusCState, h: u64, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4: f32) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let pts = [GpPointF { x: x1, y: y1 }, GpPointF { x: x2, y: y2 }, GpPointF { x: x3, y: y3 }, GpPointF { x: x4, y: y4 }]
+    let s = path_append(mut p, pts, PT_BEZIER, false)
+    if s == GP_OK { path_store(mut st, h, move p) }
+    s
+}
+
+pub fn gdip_add_path_bezier_i(mut st: GdiplusCState, h: u64, x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, x4: i32, y4: i32) -> u32 needs { GdiplusCHost } {
+    gdip_add_path_bezier(mut st, h, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32(), x3.to_f32(), y3.to_f32(), x4.to_f32(), y4.to_f32())
+}
+
+priv fn add_path_curve_op(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, tension: f32, closed: bool, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let s = path_add_curve_guest(mut p, pts, cnt, off, segs, tension, closed, is_int)
+    if s == GP_OK { path_store(mut st, h, move p) }
+    s
+}
+
+priv fn sat_sub_1(v: i32) -> i32 { if v == std.i32.MIN { std.i32.MIN } else { v - 1i32 } }
+
+pub fn gdip_add_path_curve(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), 0.5f32, false, false) }
+pub fn gdip_add_path_curve2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), ten, false, false) }
+pub fn gdip_add_path_curve3(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, off, segs, ten, false, false) }
+pub fn gdip_add_path_closed_curve(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, 0.5f32, true, false) }
+pub fn gdip_add_path_closed_curve2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, ten, true, false) }
+pub fn gdip_add_path_curve_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), 0.5f32, false, true) }
+pub fn gdip_add_path_curve2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), ten, false, true) }
+pub fn gdip_add_path_curve3_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, off, segs, ten, false, true) }
+pub fn gdip_add_path_closed_curve_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, 0.5f32, true, true) }
+pub fn gdip_add_path_closed_curve2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, ten, true, true) }
+
+pub fn gdip_flatten_path(mut st: GdiplusCState, h: u64, matrix: u64, flatness: f32) -> u32 needs { GdiplusCHost } {
+    let m = if matrix == 0u64 {
+        mat_identity()
+    } else {
+        let .Some(mv) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+        mv
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    match path_flattened(p, m, flatness) {
+        .Ok(flat) => {
+            path_store(mut st, h, move flat)
+            GP_OK
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn gdip_reverse_path(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    let n = p.entries.len()
+    let out = PathData { entries: Vec.with_capacity<Vertex>(n), fill: p.fill, new_figure: p.new_figure }
+    let end = n
+    while end != 0u64 {
+        let start = end - 1u64
+        while start > 0u64 && (p.entries[start].kind & PT_TYPE_MASK) != PT_START {
+            start -= 1u64
+        }
+        let flags = p.entries[end - 1u64].kind & (PT_TYPE_MASK ^ 0xFFu8)
+        let i = end
+        while i > start {
+            i -= 1u64
+            let kind = if i + 1u64 == end { PT_START } else { p.entries[i + 1u64].kind }
+            if i + 2u64 == end { kind = kind & PT_TYPE_MASK }
+            if i == start { kind = kind | flags }
+            out.entries.push(Vertex { x: p.entries[i].x, y: p.entries[i].y, kind })
+        }
+        end = start
+    }
+    path_store(mut st, h, move out)
+    GP_OK
+}
+
+pub fn gdip_get_path_world_bounds(
+    st: GdiplusCState,
+    h: u64,
+    out_va: u64,
+    matrix: u64,
+    pen_h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let m = if matrix == 0u64 {
+        mat_identity()
+    } else {
+        let .Some(mv) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+        mv
+    }
+    let has_pen = pen_h != 0u64
+    let pen_width: f32 = 0.0f32
+    let pen_miter: f32 = 10.0f32
+    let pen_end_cap: u32 = 0u32
+    if has_pen {
+        let .Some(pv) = pen_snapshot(st, pen_h) else { return GP_INVALID_PARAMETER }
+        pen_width = pv.width
+        pen_miter = pv.miter
+        pen_end_cap = pv.line_caps[1]
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if p.entries.len() < 2u64 {
+        if !guest_wr_rect_f(out_va, GpRectF.default()) { return GP_INVALID_PARAMETER }
+        return GP_OK
+    }
+    let xmin = std.f32.INFINITY
+    let ymin = std.f32.INFINITY
+    let xmax = std.f32.NEG_INFINITY
+    let ymax = std.f32.NEG_INFINITY
+    for i in 0u64..p.entries.len() {
+        let v = p.entries[i]
+        if v.x < xmin { xmin = v.x }
+        if v.y < ymin { ymin = v.y }
+        if v.x > xmax { xmax = v.x }
+        if v.y > ymax { ymax = v.y }
+    }
+    let c0 = mat_transform_pt(m, xmin, ymin)
+    let c1 = mat_transform_pt(m, xmax, ymin)
+    let c2 = mat_transform_pt(m, xmax, ymax)
+    let c3 = mat_transform_pt(m, xmin, ymax)
+    let x = std.f32.min(std.f32.min(c0.x, c1.x), std.f32.min(c2.x, c3.x))
+    let y = std.f32.min(std.f32.min(c0.y, c1.y), std.f32.min(c2.y, c3.y))
+    let pad = 0.0f32
+    if has_pen {
+        pad = pen_width * 0.5f32
+        if p.entries.len() > 2u64 {
+            pad = std.f32.max(pad, pen_width * pen_miter * 0.5f32)
+        }
+        if (pen_end_cap & 0x10u32) != 0u32 {
+            pad = std.f32.max(pad, 2.2f32 * pen_width)
+        }
+    }
+    let w = xmax - xmin
+    let ht = ymax - ymin
+    let r = GpRectF {
+        x: x - pad
+        y: y - pad
+        width: w * std.f32.abs(m.m0) + ht * std.f32.abs(m.m2) + 2.0f32 * pad
+        height: w * std.f32.abs(m.m1) + ht * std.f32.abs(m.m3) + 2.0f32 * pad
+    }
+    if !guest_wr_rect_f(out_va, r) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_get_path_world_bounds_i(
+    st: GdiplusCState,
+    h: u64,
+    out_va: u64,
+    matrix: u64,
+    pen_h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let m = if matrix == 0u64 {
+        mat_identity()
+    } else {
+        let .Some(mv) = GdiplusCHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+        mv
+    }
+    let has_pen = pen_h != 0u64
+    let pen_width: f32 = 0.0f32
+    let pen_miter: f32 = 10.0f32
+    let pen_end_cap: u32 = 0u32
+    if has_pen {
+        let .Some(pv) = pen_snapshot(st, pen_h) else { return GP_INVALID_PARAMETER }
+        pen_width = pv.width
+        pen_miter = pv.miter
+        pen_end_cap = pv.line_caps[1]
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
+    if p.entries.len() < 2u64 {
+        if !guest_wr_rect_i(out_va, GpRect.default()) { return GP_INVALID_PARAMETER }
+        return GP_OK
+    }
+    let xmin = std.f32.INFINITY
+    let ymin = std.f32.INFINITY
+    let xmax = std.f32.NEG_INFINITY
+    let ymax = std.f32.NEG_INFINITY
+    for i in 0u64..p.entries.len() {
+        let v = p.entries[i]
+        if v.x < xmin { xmin = v.x }
+        if v.y < ymin { ymin = v.y }
+        if v.x > xmax { xmax = v.x }
+        if v.y > ymax { ymax = v.y }
+    }
+    let c0 = mat_transform_pt(m, xmin, ymin)
+    let c1 = mat_transform_pt(m, xmax, ymin)
+    let c2 = mat_transform_pt(m, xmax, ymax)
+    let c3 = mat_transform_pt(m, xmin, ymax)
+    let x = std.f32.min(std.f32.min(c0.x, c1.x), std.f32.min(c2.x, c3.x))
+    let y = std.f32.min(std.f32.min(c0.y, c1.y), std.f32.min(c2.y, c3.y))
+    let pad = 0.0f32
+    if has_pen {
+        pad = pen_width * 0.5f32
+        if p.entries.len() > 2u64 { pad = std.f32.max(pad, pen_width * pen_miter * 0.5f32) }
+        if (pen_end_cap & 0x10u32) != 0u32 { pad = std.f32.max(pad, 2.2f32 * pen_width) }
+    }
+    let w = xmax - xmin
+    let ht = ymax - ymin
+    let rf = GpRectF {
+        x: x - pad, y: y - pad
+        width: w * std.f32.abs(m.m0) + ht * std.f32.abs(m.m2) + 2.0f32 * pad
+        height: w * std.f32.abs(m.m1) + ht * std.f32.abs(m.m3) + 2.0f32 * pad
+    }
+    if !guest_wr_rect_i(out_va, recti_from_f(rf)) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// `PathIterator` (14 exports)
+// ---------------------------------------------------------------------------
+
+pub struct PathIterator {
+    pub entries: Vec<Vertex>
+    pub subpath: u64
+    pub marker: u64
+    pub segment: u64
+}
+
+pub fn gdip_create_path_iter(
+    mut st: GdiplusCState,
+    out_va: u64,
+    path_h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    let entries: Vec<Vertex> = []
+    if path_h != 0u64 {
+        if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+        let .Some(p) = path_snapshot(st, path_h) else { return GP_INVALID_PARAMETER }
+        entries = move p.entries
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let h = alloc_handle(mut st, OBJ_KIND_PATH_ITER)
+    if !guest_wr_u64(out_va, h) { return GP_INVALID_PARAMETER }
+    st.iterators.insert(h, PathIterator { entries: move entries, subpath: 0u64, marker: 0u64, segment: 0u64 })
+    GP_OK
+}
+
+pub fn gdip_delete_path_iter(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if st.iterators.remove(h).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_path_iter_get_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
+    if !guest_wr_i32(out_va, it.entries.len().to_i32()) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_path_iter_get_subpath_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
+    let cnt: i32 = 0i32
+    for i in 0u64..it.entries.len() {
+        if it.entries[i].kind == PT_START { cnt += 1i32 }
+    }
+    if !guest_wr_i32(out_va, cnt) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_path_iter_has_curve(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
+    let has = 0i32
+    for i in 0u64..it.entries.len() {
+        if (it.entries[i].kind & PT_TYPE_MASK) == PT_BEZIER {
+            has = 1i32
+            break
+        }
+    }
+    if !guest_wr_i32(out_va, has) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_path_iter_is_valid(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if out_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
+    let ok = it.subpath <= it.entries.len() && it.segment <= it.subpath && it.marker <= it.entries.len()
+    if !guest_wr_i32(out_va, if ok { 1i32 } else { 0i32 }) { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+pub fn gdip_path_iter_rewind(mut st: GdiplusCState, h: u64) -> u32 needs { GdiplusCHost } {
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.remove(h) else { return GP_INVALID_PARAMETER }
+    it.subpath = 0u64
+    it.marker = 0u64
+    it.segment = 0u64
+    st.iterators.insert(h, move it)
+    GP_OK
+}
+
+pub fn gdip_path_iter_copy_data(
+    st: GdiplusCState,
+    h: u64,
+    count_va: u64,
+    pts_va: u64,
+    tys_va: u64,
+    start: i32,
+    end: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count_va == 0u64 || pts_va == 0u64 || tys_va == 0u64 { return GP_INVALID_PARAMETER }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
+    if start < 0i32 || end < start || end.to_u64() >= it.entries.len() {
+        let _ = guest_wr_i32(count_va, 0i32)
+        return GP_OK
+    }
+    let su = start.to_u64()
+    let eu = end.to_u64()
+    let n = eu - su + 1u64
+    if !guest_buf_ok(pts_va, n, 8u64, true) || !guest_buf_ok(tys_va, n, 1u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    for j in 0u64..n {
+        let v = it.entries[su + j]
+        if !guest_wr_point_f(pts_va + j * 8u64, GpPointF { x: v.x, y: v.y })
+            || !guest_wr_u8(tys_va + j, v.kind) {
+            return GP_INVALID_PARAMETER
+        }
+    }
+    let _ = guest_wr_i32(count_va, n.to_i32())
+    GP_OK
+}
+
+pub fn gdip_path_iter_enumerate(
+    st: GdiplusCState,
+    h: u64,
+    count_va: u64,
+    pts_va: u64,
+    tys_va: u64,
+    requested: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count_va == 0u64 || requested < 0i32 { return GP_INVALID_PARAMETER }
+    if requested == 0i32 {
+        let _ = guest_wr_i32(count_va, 0i32)
+        return GP_OK
+    }
+    gdip_path_iter_copy_data(st, h, count_va, pts_va, tys_va, 0i32, requested - 1i32)
+}
+
+priv fn iter_next_range(
+    mut st: GdiplusCState,
+    h: u64,
+    count_va: u64,
+    start_va: u64,
+    end_va: u64,
+    closed_va: u64,
+    has_path: bool,
+    dst_path_h: u64,
+    by_marker: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count_va == 0u64
+        || (!by_marker && closed_va == 0u64)
+        || (!has_path && (start_va == 0u64 || end_va == 0u64)) {
+        return GP_INVALID_PARAMETER
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.remove(h) else { return GP_INVALID_PARAMETER }
+    let n = it.entries.len()
+    let r_start = n
+    let r_end = n
+    if by_marker {
+        let s = it.marker
+        if n > 1u64 && s < n {
+            let k = if s > 1u64 { s } else { 1u64 }
+            let found = n
+            while k < n {
+                if (it.entries[k].kind & PT_MARKER) != 0u8 {
+                    found = k + 1u64
+                    break
+                }
+                k += 1u64
+            }
+            it.marker = found
+            r_start = s
+            r_end = found
+        }
+    } else {
+        let s = it.subpath
+        if s < n {
+            it.segment = s
+            let k = s + 1u64
+            let found = n
+            while k < n {
+                if it.entries[k].kind == PT_START {
+                    found = k
+                    break
+                }
+                k += 1u64
+            }
+            it.subpath = found
+            r_start = s
+            r_end = found
+        }
+    }
+    let rlen = r_end - r_start
+    let _ = guest_wr_i32(count_va, rlen.to_i32())
+    if rlen == 0u64 {
+        if !by_marker && n != 0u64 {
+            let _ = guest_wr_i32(closed_va, 1i32)
+            if !has_path {
+                let _ = guest_wr_i32(start_va, 0i32)
+                let _ = guest_wr_i32(end_va, 0i32)
+            }
+        }
+        st.iterators.insert(h, move it)
+        return GP_OK
+    }
+    if !by_marker {
+        let is_closed = if (it.entries[r_end - 1u64].kind & PT_CLOSE) != 0u8 { 1i32 } else { 0i32 }
+        let _ = guest_wr_i32(closed_va, is_closed)
+    }
+    let status = GP_OK
+    if has_path {
+        if dst_path_h != 0u64 {
+            let .Some(_) = path_snapshot(st, dst_path_h) else {
+                st.iterators.insert(h, move it)
+                return GP_INVALID_PARAMETER
+            }
+            let copy = PathData { entries: Vec.with_capacity<Vertex>(rlen), fill: 0u32, new_figure: true }
+            for k in r_start..r_end { copy.entries.push(it.entries[k]) }
+            path_store(mut st, dst_path_h, move copy)
+        }
+    } else {
+        let _ = guest_wr_i32(start_va, r_start.to_i32())
+        let _ = guest_wr_i32(end_va, (r_end - 1u64).to_i32())
+    }
+    st.iterators.insert(h, move it)
+    status
+}
+
+pub fn gdip_path_iter_next_marker(mut st: GdiplusCState, h: u64, c: u64, s: u64, e: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    iter_next_range(mut st, h, c, s, e, 0u64, false, 0u64, true)
+}
+
+pub fn gdip_path_iter_next_marker_path(mut st: GdiplusCState, h: u64, c: u64, p: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    iter_next_range(mut st, h, c, 0u64, 0u64, 0u64, true, p, true)
+}
+
+pub fn gdip_path_iter_next_subpath(mut st: GdiplusCState, h: u64, c: u64, s: u64, e: u64, cl: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    iter_next_range(mut st, h, c, s, e, cl, false, 0u64, false)
+}
+
+pub fn gdip_path_iter_next_subpath_path(mut st: GdiplusCState, h: u64, c: u64, p: u64, cl: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    iter_next_range(mut st, h, c, 0u64, 0u64, cl, true, p, false)
+}
+
+pub fn gdip_path_iter_next_path_type(
+    mut st: GdiplusCState,
+    h: u64,
+    count_va: u64,
+    kind_va: u64,
+    start_va: u64,
+    end_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    if count_va == 0u64 || kind_va == 0u64 || start_va == 0u64 || end_va == 0u64 {
+        return GP_INVALID_PARAMETER
+    }
+    if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(it) = st.iterators.remove(h) else { return GP_INVALID_PARAMETER }
+    if it.segment >= it.subpath {
+        let _ = guest_wr_i32(count_va, 0i32)
+        st.iterators.insert(h, move it)
+        return GP_OK
+    }
+    if (it.entries[it.segment].kind & PT_TYPE_MASK) == PT_START {
+        it.segment += 1u64
+    }
+    let first = if it.segment > 0u64 { it.segment - 1u64 } else { 0u64 }
+    if it.segment < it.subpath {
+        let ty = it.entries[it.segment].kind & PT_TYPE_MASK
+        if ty != PT_START {
+            let _ = guest_wr_u8(kind_va, ty)
+            while it.segment < it.subpath && (it.entries[it.segment].kind & PT_TYPE_MASK) == ty {
+                it.segment += 1u64
+            }
+        }
+    }
+    let _ = guest_wr_i32(start_va, first.to_i32())
+    let _ = guest_wr_i32(end_va, it.segment.to_i32() - 1i32)
+    let _ = guest_wr_i32(count_va, (it.segment - first).to_i32())
+    st.iterators.insert(h, move it)
+    GP_OK
+}
