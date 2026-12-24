@@ -357,7 +357,13 @@ test "live GPU pso_reset_batch, export_dir, background_flush_step, compact_with_
         let db = ComputePipelineDesc { compute: function_descriptor(lb, "w19_b"), label: "w19_b" }
         let dc = ComputePipelineDesc { compute: function_descriptor(lc, "w19_c"), label: "w19_c" }
 
-        let comp_before = cache.compiler().handle().raw
+        let comp_before_h = cache.retain_compiler()
+        defer port_metal4.release(comp_before_h.handle())
+        let comp_before = comp_before_h.handle().bits()
+        assert cache.compiler().handle().bits() == comp_before
+        let ser_h = cache.retain_serializer()
+        assert !ser_h.is_null()
+        port_metal4.release(ser_h.handle())
         let pa = cache.compute_pipeline(.Some(ka), da)?
         port_metal4.release(pa.handle())
         assert cache.compiler_reset_count() == 0u64
@@ -366,7 +372,9 @@ test "live GPU pso_reset_batch, export_dir, background_flush_step, compact_with_
         let pb = cache.compute_pipeline(.Some(kb), db)?
         port_metal4.release(pb.handle())
         assert cache.compiler_reset_count() == 1u64
-        assert cache.compiler().handle().raw != comp_before
+        let comp_after_h = cache.retain_compiler()
+        assert comp_after_h.handle().bits() != comp_before
+        port_metal4.release(comp_after_h.handle())
         assert cache.has_pending_flush_work()
 
         // Background flush step publishes the queued batch AND mirrors `.mtl4a` + `.idx` to `export_dir`.
@@ -393,10 +401,14 @@ test "live GPU pso_reset_batch, export_dir, background_flush_step, compact_with_
         )?
 
         // Explicit `flush_and_reset_compiler` when clean still resets compiler.
-        let comp_mid = cache.compiler().handle().raw
+        let comp_mid_h = cache.retain_compiler()
+        defer port_metal4.release(comp_mid_h.handle())
+        let comp_mid = comp_mid_h.handle().bits()
         assert cache.flush_and_reset_compiler()?.is_none()
         assert cache.compiler_reset_count() == 2u64
-        assert cache.compiler().handle().raw != comp_mid
+        let comp_end_h = cache.retain_compiler()
+        assert comp_end_h.handle().bits() != comp_mid
+        port_metal4.release(comp_end_h.handle())
 
         // Compile `kc` and flush to a 2nd disjoint archive.
         cache.set_pso_reset_batch(0u64)
@@ -531,5 +543,225 @@ test "live GPU pso_reset_batch, export_dir, background_flush_step, compact_with_
         apply_immutable_pipeline_options_for_device(dev.dev, mut dev_opts)
         assert !dev_opts.shader_reflection_enabled
         mcache.close()
+    }
+}
+
+priv fn release_archive_vec(arcs: [port_metal4.Archive]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..arcs.len() {
+        port_metal4.release(arcs[i].handle())
+    }
+}
+
+priv struct RetainStressState {
+    cache: PipelineCache
+    start: std.sync.Barrier
+    done_workers: Atomic<u64>
+    retains_ok: Atomic<u64>
+    compiles_ok: Atomic<u64>
+    compiles_err: Atomic<u64>
+    flushes_ok: Atomic<u64>
+    flushes_err: Atomic<u64>
+}
+
+priv fn retain_compile_worker(
+    worker_id: u64,
+    iters: u64,
+    move st: Shared<RetainStressState>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    defer Shared.release(move st)
+    let cache = Shared.with(st) { s => s.cache }
+    let _ = Shared.with(st) { s => s.start.wait() }
+    for i in 0u64..iters {
+        let comp = cache.retain_compiler()
+        let ser = cache.retain_serializer()
+        let arcs = cache.retain_archives()
+        if comp.is_null() || ser.is_null() {
+            if !comp.is_null() { port_metal4.release(comp.handle()) }
+            if !ser.is_null() { port_metal4.release(ser.handle()) }
+            release_archive_vec(arcs.view_of())
+            Shared.with(st) { s => let _ = s.compiles_err.fetch_add(1u64, .AcqRel) }
+            continue
+        }
+        Shared.with(st) { s => let _ = s.retains_ok.fetch_add(1u64, .Relaxed) }
+        release_archive_vec(arcs.view_of())
+        port_metal4.release(ser.handle())
+        let tag = worker_id * 1000u64 + i
+        let fn_name = "rs_k_$tag"
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void $fn_name(device uint *o [[buffer(0)]]) { o[0] = ${tag}u; }\n"
+        // Exercise direct compilation on a retained compiler handle concurrently with flushes/resets.
+        let lib_res = try comp.library_from_source(fn_name, src, 0u32, port_metal4.MATH_MODE_SAFE, false)
+        port_metal4.release(comp.handle())
+        match lib_res {
+            .Ok(lib) => {
+                defer port_metal4.release(lib.handle())
+                let key = shader_types.Hash128.from_parts(0x51A7u64, tag + 1u64)
+                let desc = ComputePipelineDesc { compute: function_descriptor(lib, fn_name), label: fn_name.clone() }
+                match (try cache.compute_pipeline(.Some(key), desc)) {
+                    .Ok(pso) => {
+                        port_metal4.release(pso.handle())
+                        Shared.with(st) { s => let _ = s.compiles_ok.fetch_add(1u64, .AcqRel) }
+                    }
+                    .Err(_) => Shared.with(st) { s => let _ = s.compiles_err.fetch_add(1u64, .AcqRel) }
+                }
+            }
+            .Err(_) => Shared.with(st) { s => let _ = s.compiles_err.fetch_add(1u64, .AcqRel) }
+        }
+        // Also exercise `cache.library_from_source` on every other iteration.
+        if (i & 1u64) == 0u64 {
+            provide { std.sys.Env.Test } {
+                match (try cache.library_from_source(fn_name, src)) {
+                    .Ok(lib2) => port_metal4.release(lib2.handle())
+                    .Err(_) => Shared.with(st) { s => let _ = s.compiles_err.fetch_add(1u64, .AcqRel) }
+                }
+            }
+        }
+    }
+    Shared.with(st) { s => let _ = s.done_workers.fetch_add(1u64, .AcqRel) }
+}
+
+priv fn retain_burst_worker(
+    worker_id: u64,
+    iters: u64,
+    move st: Shared<RetainStressState>,
+) needs { port_metal4.Metal4Ffi } {
+    defer Shared.release(move st)
+    let cache = Shared.with(st) { s => s.cache }
+    let _ = Shared.with(st) { s => s.start.wait() }
+    let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void rb_$worker_id(device uint *o [[buffer(0)]]) { o[0] = ${worker_id}u; }\n"
+    let fn_name = "rb_$worker_id"
+    for i in 0u64..iters {
+        let comp = cache.retain_compiler()
+        if comp.is_null() {
+            Shared.with(st) { s => let _ = s.compiles_err.fetch_add(1u64, .AcqRel) }
+            continue
+        }
+        let ser = cache.retain_serializer()
+        let arcs = cache.retain_archives()
+        release_archive_vec(arcs.view_of())
+        if !ser.is_null() {
+            port_metal4.release(ser.handle())
+        }
+        if (i % 25u64) == 0u64 {
+            match (try comp.library_from_source(fn_name, msl, 0u32, port_metal4.MATH_MODE_SAFE, false)) {
+                .Ok(lib) => port_metal4.release(lib.handle())
+                .Err(_) => Shared.with(st) { s => let _ = s.compiles_err.fetch_add(1u64, .AcqRel) }
+            }
+        }
+        port_metal4.release(comp.handle())
+        Shared.with(st) { s => let _ = s.retains_ok.fetch_add(1u64, .Relaxed) }
+    }
+    Shared.with(st) { s => let _ = s.done_workers.fetch_add(1u64, .AcqRel) }
+}
+
+priv fn retain_flusher_worker(
+    flusher_id: u64,
+    total_readers: u64,
+    move st: Shared<RetainStressState>,
+) needs { port_metal4.Metal4Ffi, std.sys.Fs } {
+    defer Shared.release(move st)
+    let cache = Shared.with(st) { s => s.cache }
+    let _ = Shared.with(st) { s => s.start.wait() }
+    let step: u64 = 0u64
+    loop {
+        let mode = (step + flusher_id) % 3u64
+        let ok = if mode == 0u64 {
+            (try cache.flush_incremental()).is_ok()
+        } else if mode == 1u64 {
+            (try cache.flush_and_reset_compiler()).is_ok()
+        } else {
+            (try cache.background_flush_step()).is_ok()
+        }
+        if ok {
+            Shared.with(st) { s => let _ = s.flushes_ok.fetch_add(1u64, .AcqRel) }
+        } else {
+            Shared.with(st) { s => let _ = s.flushes_err.fetch_add(1u64, .AcqRel) }
+        }
+        step += 1u64
+        let done = Shared.with(st) { s => s.done_workers.load(.Acquire) }
+        if done >= total_readers {
+            break
+        }
+    }
+}
+
+test "concurrent retain_compiler and library_from_source across flush_incremental and compiler resets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        // Null cache returns null/empty retained handles.
+        let null_c = PipelineCache.null()
+        assert null_c.retain_compiler().is_null()
+        assert null_c.retain_serializer().is_null()
+        assert null_c.retain_archives().is_empty()
+
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_retain_stress_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = ptest_device()?
+
+        // Memory-only cache has a compiler, no serializer, and no archives.
+        let mem_cfg = pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false }
+        let mcache = PipelineCache.open(dev.dev, mem_cfg)?
+        let mc = mcache.retain_compiler()
+        assert !mc.is_null()
+        port_metal4.release(mc.handle())
+        assert mcache.retain_serializer().is_null()
+        assert mcache.retain_archives().is_empty()
+        mcache.close()
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(std.path.join(tmp.path(), "pso"))
+            max_archives: 64u64
+            flush_on_drop: false
+        }
+        let cache = PipelineCache.open_with_options(dev.dev, cfg, .None, 4u64, 2u64)?
+        cache.set_pso_reset_batch(3u64)
+
+        let st = Shared.new(RetainStressState {
+            cache
+            start: std.sync.Barrier.new(8u64)
+            done_workers: Atomic.new(0u64)
+            retains_ok: Atomic.new(0u64)
+            compiles_ok: Atomic.new(0u64)
+            compiles_err: Atomic.new(0u64)
+            flushes_ok: Atomic.new(0u64)
+            flushes_err: Atomic.new(0u64)
+        })
+        scope {
+            let c0 = fork { let s = st.share(); retain_compile_worker(0u64, 8u64, move s) }
+            let c1 = fork { let s = st.share(); retain_compile_worker(1u64, 8u64, move s) }
+            let c2 = fork { let s = st.share(); retain_compile_worker(2u64, 8u64, move s) }
+            let c3 = fork { let s = st.share(); retain_compile_worker(3u64, 8u64, move s) }
+            let b0 = fork { let s = st.share(); retain_burst_worker(4u64, 200u64, move s) }
+            let b1 = fork { let s = st.share(); retain_burst_worker(5u64, 200u64, move s) }
+            let f0 = fork { let s = st.share(); retain_flusher_worker(0u64, 6u64, move s) }
+            let f1 = fork { let s = st.share(); retain_flusher_worker(1u64, 6u64, move s) }
+            c0.join_ok()
+            c1.join_ok()
+            c2.join_ok()
+            c3.join_ok()
+            b0.join_ok()
+            b1.join_ok()
+            f0.join_ok()
+            f1.join_ok()
+        }
+        let (retains_ok, compiles_ok, compiles_err, flushes_ok, flushes_err) = Shared.with(st) { s =>
+            (
+                s.retains_ok.load(.Acquire),
+                s.compiles_ok.load(.Acquire),
+                s.compiles_err.load(.Acquire),
+                s.flushes_ok.load(.Acquire),
+                s.flushes_err.load(.Acquire),
+            )
+        }
+        Shared.release(move st)
+        assert compiles_err == 0u64
+        assert flushes_err == 0u64
+        assert compiles_ok == 32u64
+        assert retains_ok == 432u64
+        assert flushes_ok > 0u64
+        assert cache.compiler_reset_count() > 0u64
+        let _ = cache.flush()?
+        let final_arcs = cache.retain_archives()
+        assert !final_arcs.is_empty()
+        release_archive_vec(final_arcs.view_of())
+        cache.close()
     }
 }

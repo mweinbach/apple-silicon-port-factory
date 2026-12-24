@@ -826,6 +826,10 @@ priv fn release_cache_core(move core: PipelineCacheCore) needs { port_metal4.Met
     port_metal4.release(dev.handle())
 }
 
+priv fn drop_cache_core_ffi(move s: Shared<PipelineCacheCore>) needs { port_metal4.Metal4Ffi } {
+    Shared.release_with(move s) { move core => release_cache_core(move core) }
+}
+
 priv fn load_archives_from_dir(
     dev: port_metal4.Device,
     dir: str,
@@ -1084,12 +1088,73 @@ priv fn lock_cache(c: PipelineCache) -> Shared<PipelineCacheCore> fails { metal_
     }
 }
 
+/// Return `c`'s current `MTL4Compiler` handle **unretained** after releasing `core.meta`.
+///
+/// **Unsafe under concurrent flush or reset:** `flush_incremental`,
+/// `flush_and_reset_compiler`, `background_flush_step`, and `pso_reset_batch` can
+/// swap and release `m.compiler` immediately after this returns, leaving the handle
+/// dangling. Callers that may run concurrently with a flush or reset MUST use
+/// `PipelineCache.retain_compiler` (and release with `port_metal4.release`) or
+/// `PipelineCache.library_from_source_with_compile_opts`.
 pub fn PipelineCache.compiler(c: PipelineCache) -> port_metal4.Compiler {
     let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else {
         return port_metal4.Compiler.null()
     }
     defer drop_cache_core(move s)
     Shared.with(s) { core => Shared.with_mutex(core.meta) { mut m => m.compiler } }
+}
+
+/// Retain and return `c`'s current `MTL4Compiler` while holding `core.meta`, or
+/// `port_metal4.Compiler.null()` if `c` is closed.
+/// Safe across concurrent flushes and compiler resets; caller must release a non-null
+/// handle with `port_metal4.release(compiler.handle())` (e.g. via `defer`).
+pub fn PipelineCache.retain_compiler(c: PipelineCache) -> port_metal4.Compiler needs { port_metal4.Metal4Ffi } {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else {
+        return port_metal4.Compiler.null()
+    }
+    defer drop_cache_core_ffi(move s)
+    Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m =>
+            if m.compiler.is_null() { port_metal4.Compiler.null() } else { m.compiler.retain() }
+        }
+    }
+}
+
+/// Retain and return `c`'s current `MTL4PipelineDataSetSerializer` while holding
+/// `core.meta`, or `port_metal4.PipelineSerializer.null()` if `c` is closed or
+/// memory-only (no serializer attached).
+/// Safe across concurrent flushes and resets; caller must release a non-null handle
+/// with `port_metal4.release(serializer.handle())` (e.g. via `defer`).
+pub fn PipelineCache.retain_serializer(c: PipelineCache) -> port_metal4.PipelineSerializer needs { port_metal4.Metal4Ffi } {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else {
+        return port_metal4.PipelineSerializer.null()
+    }
+    defer drop_cache_core_ffi(move s)
+    Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m =>
+            if m.serializer.is_null() { port_metal4.PipelineSerializer.null() } else { m.serializer.retain() }
+        }
+    }
+}
+
+/// Snapshot and retain all currently loaded `MTL4Archive` handles while holding
+/// `core.meta` (empty if `c` is closed or has no loaded archives).
+/// Safe across concurrent flushes and compaction; caller must release every handle
+/// with `port_metal4.release(archive.handle())`.
+pub fn PipelineCache.retain_archives(c: PipelineCache) -> Vec<port_metal4.Archive> needs { port_metal4.Metal4Ffi } {
+    let .Some(s) = metal_core.clone_shared_box<PipelineCacheCore>(c.state_box) else {
+        return []
+    }
+    defer drop_cache_core_ffi(move s)
+    Shared.with(s) { core =>
+        Shared.with_mutex(core.meta) { mut m =>
+            let out: Vec<port_metal4.Archive> = Vec.with_capacity(m.archives.len())
+            for i in 0u64..m.archives.len() {
+                out.push(m.archives[i].archive.retain())
+            }
+            out
+        }
+    }
 }
 
 /// Update the maximum concurrent cold `MTL4Compiler` jobs allowed by `c` (`0` = unlimited).

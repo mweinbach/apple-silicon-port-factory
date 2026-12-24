@@ -971,10 +971,11 @@ pub fn GraphicsPipeline.create_with_cache(
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
 ) -> (GraphicsPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
-    let compiler = cache.compiler()
+    let compiler = cache.retain_compiler()
     if compiler.is_null() {
         fail .Unavailable { message: "PipelineCache is closed" }
     }
+    defer port_metal4.release(compiler.handle())
     let prep = prepare_graphics(dev, compiler, desc)?
     if prep.v1_compatible {
         let v1_layouts: Vec<port_metal4.VertexLayoutDesc> = Vec.with_capacity(prep.input_layout.layouts.len())
@@ -1042,10 +1043,11 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
 ) -> (GraphicsPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
-    let compiler = cache.compiler()
+    let compiler = cache.retain_compiler()
     if compiler.is_null() {
         fail .Unavailable { message: "PipelineCache is closed" }
     }
+    defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
     let stats = PsoBuildStats.zero()
     let (prep, t2) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, mut stats)?

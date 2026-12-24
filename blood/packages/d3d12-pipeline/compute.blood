@@ -414,10 +414,11 @@ pub fn ComputePipeline.create_with_cache(
     cache: metal_core.pipeline.PipelineCache,
     desc: ComputePipelineDesc,
 ) -> (ComputePipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
-    let compiler = cache.compiler()
+    let compiler = cache.retain_compiler()
     if compiler.is_null() {
         fail .Unavailable { message: "PipelineCache is closed" }
     }
+    defer port_metal4.release(compiler.handle())
     let prep = prepare_compute(dev, compiler, desc)?
     let lbl = non_empty_label(desc.label, "d3d12-cs")
     if prep.v1_compatible {
@@ -453,10 +454,11 @@ pub fn ComputePipeline.create_with_disk_cache(
     stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
     desc: ComputePipelineDesc,
 ) -> (ComputePipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
-    let compiler = cache.compiler()
+    let compiler = cache.retain_compiler()
     if compiler.is_null() {
         fail .Unavailable { message: "PipelineCache is closed" }
     }
+    defer port_metal4.release(compiler.handle())
     sync_stage_cache_from_pipeline_cache(cache, stage_cache)
     let stats = PsoBuildStats.zero()
     let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
