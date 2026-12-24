@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/buffer.rs.
+// Planar 2D buffer packing/unpacking based on Wine 11.23 dlls/mfplat/buffer.c.
+// Media-type sizing and 2D alignment adapted from Wine 12.0-rc2 dlls/mfplat/buffer.c,
+// Copyright 2018 Alistair Leslie-Hughes, and dlls/evr/tests/evr.c,
+// Copyright 2018 Zebediah Figura, LGPL-2.1-or-later.
+
+/// `IMFMediaBuffer`, `IMF2DBuffer`, `IMF2DBuffer2`, `IMFGetService`,
+/// `MFCreate2DMediaBuffer`, and `MFCreateMediaBufferFromMediaType`.
+namespace win32_mfplat_b
+
+priv fn planar_row_alignment(p: PlanarLayout) -> u32 {
+    match p {
+        .Packed | .Nv12 => 64u32
+        .Imc1 | .Imc2 => 128u32
+    }
+}
+
+priv fn planar_total_bytes(p: PlanarLayout, stride: u32, height: u32) -> Option<u32> {
+    let .Some(y) = checked_mul32(stride, height) else { return .None }
+    match p {
+        .Packed => .Some(y)
+        .Imc1 => checked_mul32(y, 2u32)
+        .Nv12 | .Imc2 => checked_add32(y, y / 2u32)
+    }
+}
+
+priv fn planar_contiguous_bytes(p: PlanarLayout, row_bytes: u32, height: u32) -> u32 {
+    let y = sat_mul32(row_bytes, height)
+    match p {
+        .Packed => y
+        .Imc1 => sat_mul32(y, 2u32)
+        .Nv12 => sat_add32(y, y / 2u32)
+        .Imc2 => sat_add32(y, sat_mul32(row_bytes / 2u32, height))
+    }
+}
+
+/// Strided 2D image copy supporting positive and negative pitches (overlap-safe).
+pub fn copy_image_rows(
+    dst: u64, dst_stride: i32, src: u64, src_stride: i32, width_bytes: u32, lines: u32
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if width_bytes == 0u32 || lines == 0u32 { return S_OK }
+    if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
+    let w = width_bytes.to_u64()
+    let ds = dst_stride.to_i64()
+    let ss = src_stride.to_i64()
+    for y in 0u32..lines {
+        let yi = y.to_i64()
+        let .Some(d_row) = checked_add_signed64(dst, yi * ds) else { return E_INVALIDARG }
+        let .Some(s_row) = checked_add_signed64(src, yi * ss) else { return E_INVALIDARG }
+        port_guest_mem.GuestMemSys.move_bytes(d_row, s_row, w)
+    }
+    S_OK
+}
+
+priv fn copy_planar_image(
+    planar: PlanarLayout, dst: u64, dst_stride: i32, src: u64, src_stride: i32,
+    row_bytes: u32, height: u32
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hr = copy_image_rows(dst, dst_stride, src, src_stride, row_bytes, height)
+    if hr < 0i32 || planar == .Packed { return hr }
+    let .Some(dst_next) = checked_add_signed64(dst, dst_stride.to_i64() * height.to_i64()) else { return E_INVALIDARG }
+    let .Some(src_next) = checked_add_signed64(src, src_stride.to_i64() * height.to_i64()) else { return E_INVALIDARG }
+    match planar {
+        .Packed => S_OK
+        .Nv12 => {
+            let rows = height / 2u32
+            let hr2 = copy_image_rows(dst_next, dst_stride, src_next, src_stride, row_bytes, rows)
+            if hr2 < 0i32 || (height % 2u32) == 0u32 || row_bytes < 2u32 { return hr2 }
+            let .Some(dn2) = checked_add_signed64(dst_next, dst_stride.to_i64() * rows.to_i64()) else { return E_INVALIDARG }
+            let .Some(sn2) = checked_add_signed64(src_next, src_stride.to_i64() * rows.to_i64()) else { return E_INVALIDARG }
+            copy_image_rows(dn2, dst_stride, sn2, src_stride, row_bytes / 2u32, 1u32)
+        }
+        .Imc1 => copy_image_rows(dst_next, dst_stride, src_next, src_stride, row_bytes / 2u32, height)
+        .Imc2 => copy_image_rows(dst_next, dst_stride / 2i32, src_next, src_stride / 2i32, row_bytes / 2u32, height)
+    }
+}
+
+priv fn membuf_scanline0_and_pitch(e: MemBufEntry) -> (u64, i32) {
+    if e.bottom_up {
+        let off = sat_sub32(e.height, 1u32).to_u64() * e.stride.to_u64()
+        (e.data_va + off, wrap_neg32(e.stride).cast_signed())
+    } else {
+        (e.data_va, e.stride.cast_signed())
+    }
+}
+
+priv fn membuf_alloc_linear(
+    mut state: MfplatBState, length: u32, alignment: u32, expose_2d: bool
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(align_pow) = checked_next_pow2_32(max_u32(alignment, 16u32)) else {
+        return .Err(E_INVALIDARG)
+    }
+    let align = align_pow.to_u64()
+    let .Some(alloc_len) = checked_add64(length.to_u64(), align) else { return .Err(E_OUTOFMEMORY) }
+    let backing = alloc_scratch(mut state, alloc_len)
+    if backing == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let data_va = (backing + align - 1u64) & (std.u64.MAX ^ (align - 1u64))
+    if !ensure_vtables(mut state) {
+        free_scratch(mut state, backing)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let v2d = if expose_2d { state.vtables.membuf_2d } else { 0u64 }
+    let shell = alloc_shell_3(mut state, state.vtables.membuf_media, v2d, 0u64)
+    if shell == 0u64 {
+        free_scratch(mut state, backing)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.membufs.insert(shell, MemBufEntry {
+        refs: 1u32, backing_va: backing, data_va, max_len: length, cur_len: 0u32,
+        row_bytes: length, height: 1u32, stride: length, bottom_up: false,
+        is_2d: false, expose_2d, planar: .Packed, locks_1d: 0u32, locks_2d: 0u32, shadow_va: 0u64,
+    })
+    .Ok(shell)
+}
+
+priv fn layout_2d_media_buffer(width: u32, fourcc: u32, bottom_up: i32) -> Result<(u32, u32, PlanarLayout), i32> {
+    if width == 0u32 { return .Err(E_INVALIDARG) }
+    let .Some(fmt) = lookup_video_format(mediatype_guid(fourcc)) else {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    if fmt.yuv && bottom_up != 0i32 { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(row_bytes) = checked_stride_for_format(fmt, width) else { return .Err(E_INVALIDARG) }
+    if row_bytes == 0u32 { return .Err(E_INVALIDARG) }
+    let planar: PlanarLayout = match fourcc {
+        FCC_NV12 | FCC_P010 => .Nv12
+        FCC_IMC1 | FCC_IMC3 => .Imc1
+        FCC_YV12 | FCC_I420 | FCC_IYUV | FCC_IMC2 | FCC_IMC4 | FCC_NV11 => .Imc2
+        _ => .Packed
+    }
+    let .Some(stride) = checked_next_mult32(row_bytes, planar_row_alignment(planar)) else {
+        return .Err(E_INVALIDARG)
+    }
+    if stride > std.i32.MAX.cast_unsigned() { return .Err(E_INVALIDARG) }
+    .Ok((row_bytes, stride, planar))
+}
+
+pub fn media_buffer_2d_size(width: u32, height: u32, fourcc: u32) -> Result<u32, i32> {
+    let (_, stride, planar) = match layout_2d_media_buffer(width, fourcc, FALSE_BOOL) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    match planar_total_bytes(planar, stride, height) {
+        .Some(sz) => .Ok(sz)
+        .None => .Err(E_INVALIDARG)
+    }
+}
+
+/// `HRESULT WINAPI MFCreate2DMediaBuffer(DWORD dwWidth, DWORD dwHeight, DWORD dwFourCC, BOOL fBottomUp, IMFMediaBuffer **ppBuffer)`.
+pub fn mf_create_2d_media_buffer(
+    mut state: MfplatBState, width: u32, height: u32, fourcc: u32, bottom_up: i32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let (row_bytes, stride, planar) = match layout_2d_media_buffer(width, fourcc, bottom_up) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(max_len) = planar_total_bytes(planar, stride, height) else { return E_INVALIDARG }
+    let align = planar_row_alignment(planar).to_u64()
+    let .Some(alloc_len) = checked_add64(max_len.to_u64(), align) else { return E_OUTOFMEMORY }
+    let backing = alloc_scratch(mut state, alloc_len)
+    if backing == 0u64 { return E_OUTOFMEMORY }
+    let data_va = (backing + align - 1u64) & (std.u64.MAX ^ (align - 1u64))
+    if !ensure_vtables(mut state) {
+        free_scratch(mut state, backing)
+        return E_OUTOFMEMORY
+    }
+    let shell = alloc_shell_3(mut state, state.vtables.membuf_media, state.vtables.membuf_2d, state.vtables.membuf_svc)
+    if shell == 0u64 {
+        free_scratch(mut state, backing)
+        return E_OUTOFMEMORY
+    }
+    state.membufs.insert(shell, MemBufEntry {
+        refs: 1u32, backing_va: backing, data_va, max_len, cur_len: 0u32,
+        row_bytes, height, stride, bottom_up: bottom_up != 0i32 && planar == .Packed,
+        is_2d: true, expose_2d: true, planar, locks_1d: 0u32, locks_2d: 0u32, shadow_va: 0u64,
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}
+
+/// `HRESULT WINAPI MFCreateMediaBufferFromMediaType(IMFMediaType *pMediaType, LONGLONG llDuration, DWORD dwMinLength, DWORD dwMinAlignment, IMFMediaBuffer **ppBuffer)`.
+pub fn mf_create_media_buffer_from_media_type(
+    mut state: MfplatBState, media_va: u64, duration: i64, min_length: u32, min_alignment: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if media_va == 0u64 { return E_INVALIDARG }
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let major = match com_get_guid_slot(mut state, media_va, 33u64) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let align = max_u32(min_alignment, 16u32)
+    let length = min_length
+    if major == MF_MEDIA_TYPE_AUDIO {
+        let block = attr_get_u32_any(mut state, media_va, MF_MT_AUDIO_BLOCK_ALIGNMENT) ?? 0u32
+        if block != 0u32 {
+            if duration < 0i64 { return E_INVALIDARG }
+            let rate: u32 = if duration == 0i64 {
+                0u32
+            } else {
+                attr_get_u32_any(mut state, media_va, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) ?? 0u32
+            }
+            let prod = u128_mul64(duration.cast_unsigned(), rate.to_u64())
+            let avg = u128_div64(prod, 10_000_000u64)
+            let .Some(avg1) = u128_add(avg, u128_from(1u64)) else { return E_INVALIDARG }
+            let .Some(r1) = u128_next_multiple(avg1, align) else { return E_INVALIDARG }
+            let .Some(r2) = u128_next_multiple(r1, block) else { return E_INVALIDARG }
+            let .Some(rounded) = u128_to_u32(r2) else { return E_INVALIDARG }
+            length = max_u32(length, rounded)
+        }
+    } else if major == MF_MEDIA_TYPE_VIDEO {
+        let hr = S_OK
+        let subtype = GUID_ZERO
+        let frame: u64 = 0u64
+        match attr_get_guid_any(mut state, media_va, MF_MT_SUBTYPE) {
+            .Ok(g) => { subtype = g }
+            .Err(eh) => { hr = eh }
+        }
+        if hr >= 0i32 {
+            match attr_get_u64_any(mut state, media_va, MF_MT_FRAME_SIZE) {
+                .Ok(f) => { frame = f }
+                .Err(eh) => { hr = eh }
+            }
+        }
+        if hr >= 0i32 {
+            hr = E_INVALIDARG
+            if lookup_video_format(subtype) is .Some(fmt) {
+                let def_stride = (attr_get_u32_any(mut state, media_va, MF_MT_DEFAULT_STRIDE) ?? 0u32).cast_signed()
+                let bottom_up = def_stride < 0i32
+                let w = ((frame >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+                let h = (frame & 0xFFFF_FFFFu64).to_u32()
+                if fmt.yuv && bottom_up {
+                    let img_sz: u32 = match compute_image_size(subtype, w, h) {
+                        .Ok(sz) => sz
+                        .Err(eh) => {
+                            if min_length == 0u32 { return eh }
+                            0u32
+                        }
+                    }
+                    return match membuf_alloc_linear(mut state, max_u32(min_length, img_sz), align, false) {
+                        .Ok(p) => { let _ = guest_wr_u64(out_va, p); S_OK }
+                        .Err(eh) => eh
+                    }
+                }
+                hr = mf_create_2d_media_buffer(mut state, w, h, subtype.d1, if bottom_up { TRUE_BOOL } else { FALSE_BOOL }, out_va)
+                if hr >= 0i32 { return hr }
+            }
+        }
+        if min_length == 0u32 { return hr }
+    } else if min_length == 0u32 {
+        return E_INVALIDARG
+    }
+    match membuf_alloc_linear(mut state, length, align, false) {
+        .Ok(p) => { let _ = guest_wr_u64(out_va, p); S_OK }
+        .Err(eh) => eh
+    }
+}
+
+priv fn membuf_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.membufs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.membufs.insert(base, move e)
+    next
+}
+
+priv fn membuf_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.membufs.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, e.shadow_va)
+        free_scratch(mut state, e.backing_va)
+        free_scratch(mut state, base)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.membufs.insert(base, move e)
+    left
+}
+
+priv fn membuf_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(e) = state.membufs.get_view(base) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
+    let expose_2d = e.expose_2d
+    let is_2d = e.is_2d
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIABUFFER {
+        base
+    } else if expose_2d && (iid == IID_IMF2DBUFFER || iid == IID_IMF2DBUFFER2) {
+        base + 8u64
+    } else if is_2d && iid == IID_IMFGETSERVICE {
+        base + 16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = membuf_add_ref(mut state, base)
+    let _ = guest_wr_u64(out_va, target)
+    S_OK
+}
+
+priv fn membuf_media_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(membuf_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(membuf_add_ref(mut state, base))
+        2u64 => res_u32(membuf_release(mut state, base))
+        3u64 => {
+            let .Some(e) = state.membufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if a.rdx == 0u64 {
+                let hr = if e.is_2d { E_POINTER } else { E_INVALIDARG }
+                state.membufs.insert(base, move e)
+                return res_i32(hr)
+            }
+            if e.is_2d {
+                if e.locks_2d > 0u32 {
+                    state.membufs.insert(base, move e)
+                    return res_i32(MF_E_INVALIDREQUEST)
+                }
+                let contig = planar_contiguous_bytes(e.planar, e.row_bytes, e.height)
+                if e.shadow_va == 0u64 {
+                    let sh = alloc_scratch(mut state, contig.to_u64())
+                    if sh == 0u64 {
+                        state.membufs.insert(base, move e)
+                        return res_i32(E_OUTOFMEMORY)
+                    }
+                    let (scan0, pitch) = membuf_scanline0_and_pitch(e)
+                    let hr = copy_planar_image(e.planar, sh, e.row_bytes.cast_signed(), scan0, pitch, e.row_bytes, e.height)
+                    if hr < 0i32 {
+                        free_scratch(mut state, sh)
+                        state.membufs.insert(base, move e)
+                        return res_i32(hr)
+                    }
+                    e.shadow_va = sh
+                }
+                e.locks_1d = sat_add32(e.locks_1d, 1u32)
+                let ptr = e.shadow_va
+                state.membufs.insert(base, move e)
+                let _ = guest_wr_u64(a.rdx, ptr)
+                if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, contig) }
+                if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, contig) }
+                return res_i32(S_OK)
+            }
+            let ptr = e.data_va
+            let max_len = e.max_len
+            let cur_len = e.cur_len
+            e.locks_1d = sat_add32(e.locks_1d, 1u32)
+            state.membufs.insert(base, move e)
+            let _ = guest_wr_u64(a.rdx, ptr)
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, max_len) }
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, cur_len) }
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(e) = state.membufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.locks_1d > 0u32 {
+                e.locks_1d -= 1u32
+                if e.locks_1d == 0u32 && e.shadow_va != 0u64 {
+                    let sh = e.shadow_va
+                    e.shadow_va = 0u64
+                    let (scan0, pitch) = membuf_scanline0_and_pitch(e)
+                    let _ = copy_planar_image(e.planar, scan0, pitch, sh, e.row_bytes.cast_signed(), e.row_bytes, e.height)
+                    free_scratch(mut state, sh)
+                }
+            }
+            state.membufs.insert(base, move e)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.cur_len)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            let len = a.u32(1u64)
+            let .Some(e) = state.membufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if len > e.max_len {
+                state.membufs.insert(base, move e)
+                return res_i32(E_INVALIDARG)
+            }
+            e.cur_len = len
+            state.membufs.insert(base, move e)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.max_len)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn membuf_2d_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if a.rcx < 8u64 {
+        if slot == 0u64 { write_null_out(a.r8); return res_i32(E_INVALIDARG) }
+        if slot == 1u64 || slot == 2u64 { return res_u32(0u32) }
+        return res_i32(E_INVALIDARG)
+    }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(membuf_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(membuf_add_ref(mut state, base))
+        2u64 => res_u32(membuf_release(mut state, base))
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.shadow_va != 0u64 {
+                state.membufs.insert(base, move e)
+                return res_i32(MF_E_INVALIDREQUEST)
+            }
+            let (scan0, pitch) = membuf_scanline0_and_pitch(e)
+            e.locks_2d = sat_add32(e.locks_2d, 1u32)
+            state.membufs.insert(base, move e)
+            let _ = guest_wr_u64(a.rdx, scan0)
+            let _ = guest_wr_i32(a.r8, pitch)
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(e) = state.membufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.is_2d && e.locks_2d == 0u32 && e.shadow_va == 0u64 {
+                state.membufs.insert(base, move e)
+                return res_i32(HRESULT_WAS_UNLOCKED)
+            }
+            e.locks_2d = sat_sub32(e.locks_2d, 1u32)
+            state.membufs.insert(base, move e)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.locks_2d == 0u32 || e.shadow_va != 0u64 {
+                return res_i32(if e.is_2d { HRESULT_WAS_UNLOCKED } else { MF_E_INVALIDREQUEST })
+            }
+            let (scan0, pitch) = membuf_scanline0_and_pitch(e)
+            let _ = guest_wr_u64(a.rdx, scan0)
+            let _ = guest_wr_i32(a.r8, pitch)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, if !e.is_2d { TRUE_BOOL } else { FALSE_BOOL })
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, planar_contiguous_bytes(e.planar, e.row_bytes, e.height))
+            res_i32(S_OK)
+        }
+        8u64 | 9u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.shadow_va != 0u64 { return res_i32(MF_E_INVALIDREQUEST) }
+            let needed = planar_contiguous_bytes(e.planar, e.row_bytes, e.height)
+            if a.u32(2u64) < needed { return res_i32(E_INVALIDARG) }
+            let (scan0, pitch) = membuf_scanline0_and_pitch(e)
+            let hr = if slot == 8u64 {
+                copy_planar_image(e.planar, a.rdx, e.row_bytes.cast_signed(), scan0, pitch, e.row_bytes, e.height)
+            } else {
+                copy_planar_image(e.planar, scan0, pitch, a.rdx, e.row_bytes.cast_signed(), e.row_bytes, e.height)
+            }
+            res_i32(hr)
+        }
+        10u64 => {
+            let p_scan = a.r8
+            let p_pitch = a.r9
+            let p_start = a.arg(4u64)
+            let p_len = a.arg(5u64)
+            if p_scan == 0u64 || p_pitch == 0u64 || p_start == 0u64 || p_len == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.shadow_va != 0u64 {
+                state.membufs.insert(base, move e)
+                return res_i32(MF_E_INVALIDREQUEST)
+            }
+            let (scan0, pitch) = membuf_scanline0_and_pitch(e)
+            let start = e.data_va
+            let max_len = e.max_len
+            e.locks_2d = sat_add32(e.locks_2d, 1u32)
+            state.membufs.insert(base, move e)
+            let _ = guest_wr_u64(p_scan, scan0)
+            let _ = guest_wr_i32(p_pitch, pitch)
+            let _ = guest_wr_u64(p_start, start)
+            let _ = guest_wr_u32(p_len, max_len)
+            res_i32(S_OK)
+        }
+        11u64 => {
+            let dest_2d = a.rdx
+            if dest_2d == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.membufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let len = planar_contiguous_bytes(e.planar, e.row_bytes, e.height)
+            let dest_len = match com_get_u32_slot(mut state, dest_2d, 7u64) {
+                .Ok(v) => v
+                .Err(hr) => return res_i32(hr)
+            }
+            if dest_len != len { return res_i32(E_INVALIDARG) }
+            let tmp = alloc_scratch(mut state, len.to_u64())
+            if tmp == 0u64 { return res_i32(E_OUTOFMEMORY) }
+            let .Some(e2) = state.membufs.get_view(base) else {
+                free_scratch(mut state, tmp)
+                return res_i32(E_INVALIDARG)
+            }
+            if e2.shadow_va != 0u64 {
+                free_scratch(mut state, tmp)
+                return res_i32(MF_E_INVALIDREQUEST)
+            }
+            let (scan0, pitch) = membuf_scanline0_and_pitch(e2)
+            let hr = copy_planar_image(e2.planar, tmp, e2.row_bytes.cast_signed(), scan0, pitch, e2.row_bytes, e2.height)
+            if hr < 0i32 {
+                free_scratch(mut state, tmp)
+                return res_i32(hr)
+            }
+            let hr2 = com_call_slot3(mut state, dest_2d, 9u64, tmp, len.to_u64(), 0u64)
+            free_scratch(mut state, tmp)
+            res_i32(hr2)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn membuf_svc_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys } {
+    let base = sat_sub64(a.rcx, 16u64)
+    match slot {
+        0u64 => res_i32(membuf_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(membuf_add_ref(mut state, base))
+        2u64 => res_u32(membuf_release(mut state, base))
+        3u64 => {
+            if a.r9 == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(a.r9)
+            if a.rdx == 0u64 || a.r8 == 0u64 { return res_i32(E_POINTER) }
+            if guest_read_guid(a.rdx) == .Some(MR_BUFFER_SERVICE) {
+                res_i32(E_NOTIMPL)
+            } else {
+                res_i32(MF_E_UNSUPPORTED_SERVICE)
+            }
+        }
+        _ => .Unimplemented
+    }
+}
+
+// Shared `IMFMediaBuffer` COM call helpers
+priv fn buf_unlock_any(mut state: MfplatBState, buf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    com_call_slot3(mut state, buf_va, 4u64, 0u64, 0u64, 0u64)
+}
+
+priv fn buf_get_current_len_any(mut state: MfplatBState, buf_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    com_get_u32_slot(mut state, buf_va, 5u64)
+}
+
+priv fn buf_set_current_len_any(mut state: MfplatBState, buf_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    com_call_slot3(mut state, buf_va, 6u64, len.to_u64(), 0u64, 0u64)
+}
+
+priv fn buf_get_max_len_any(mut state: MfplatBState, buf_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    com_get_u32_slot(mut state, buf_va, 7u64)
+}

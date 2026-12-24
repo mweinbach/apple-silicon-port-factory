@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/host115.rs (Apple Silicon Port
+// Factory clean-room implementation verified against retail x64 mfplat.dll
+// ABI contracts). Copyright Apple Silicon Port Factory contributors.
+
+/// Loopback-restricted 9-arg RTP/RTCP UDP port-range allocator
+/// (`MFCreateUdpSockets`), `PortRangeIter`, and `INATManager` callbacks.
+namespace win32_mfplat_b
+
+// ---------------------------------------------------------------------------
+// `MFCreateUdpSockets` (9-arg RTP/RTCP port-range UDP allocator)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PortRange {
+    lo: u32
+    hi: u32
+}
+
+priv struct PortRangeIter {
+    ranges: Vec<PortRange>
+    range_idx: u64
+    current_port: u32
+    started: bool
+    step: u32
+    need_pair: bool
+}
+
+priv fn port_iter_next(mut it: PortRangeIter) -> Option<u16> {
+    while it.range_idx < it.ranges.len() {
+        let r = it.ranges[it.range_idx]
+        if !it.started {
+            let start = max_u32(r.lo, 1u32)
+            if it.need_pair && (start & 1u32) != 0u32 { start = sat_add32(start, 1u32) }
+            it.current_port = start
+            it.started = true
+        } else {
+            it.current_port = sat_add32(it.current_port, it.step)
+        }
+        let capped = min_u32(r.hi, 0xFFFFu32)
+        let fits = if it.need_pair {
+            it.current_port <= 0xFFFEu32 && sat_add32(it.current_port, 1u32) <= capped
+        } else {
+            it.current_port <= 0xFFFFu32 && it.current_port <= capped
+        }
+        if fits { return .Some(it.current_port.to_u16()) }
+        it.range_idx += 1u64
+        it.started = false
+    }
+    .None
+}
+
+priv fn set_guest_sockaddr_port(addr_va: u64, port: u16) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u8(addr_va + 2u64, ((port >> 8u16) & 0xFFu16).to_u8())
+    let _ = guest_wr_u8(addr_va + 3u64, (port & 0xFFu16).to_u8())
+}
+
+priv fn close_and_release_sock_obj(
+    mut state: MfplatBState, sock_va: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if sock_va == 0u64 { return }
+    let _ = com_call_slot3(mut state, sock_va, 9u64, 0u64, 0u64, 0u64)
+    com_release(mut state, sock_va)
+}
+
+priv fn query_sock_bound_storage(
+    mut state: MfplatBState, sock_va: u64
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let sc = alloc_scratch(mut state, SOCKADDR_STORAGE_SIZE + 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u32(sc + SOCKADDR_STORAGE_SIZE, SOCKADDR_STORAGE_SIZE.to_u32())
+    let hr = com_call_slot3(mut state, sock_va, 10u64, 0x65u64, sc, sc + SOCKADDR_STORAGE_SIZE)
+    let bytes = guest_read_vec(sc, SOCKADDR_STORAGE_SIZE)
+    free_scratch(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    match move bytes {
+        .Some(v) => .Ok(move v)
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn call_nat_create(
+    mut state: MfplatBState, nat_va: u64, generation: u64, local_bytes: [u8]
+) -> Result<(Vec<u8>, u64), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let fns = match validate_nat_manager(state, nat_va) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    let sc = alloc_scratch(mut state, SOCKADDR_STORAGE_SIZE * 2u64 + 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_slice(sc, local_bytes)
+    let ext_va = sc + SOCKADDR_STORAGE_SIZE
+    let cookie_va = sc + SOCKADDR_STORAGE_SIZE * 2u64
+    let args: [u64; 8] = [nat_va, sc, 0u64, 0u64, ext_va, cookie_va, 0u64, 0u64]
+    let raw_hr = MfplatBHost.call_guest(fns[1u64], args)
+    let ext = guest_read_vec(ext_va, SOCKADDR_STORAGE_SIZE)
+    let cookie = guest_rd_u64(cookie_va) ?? 0u64
+    free_scratch(mut state, sc)
+    if MfplatBHost.active_generation() != .Some(generation) || !MfplatBHost.mf_sockets_active() {
+        return .Err(MF_E_SHUTDOWN)
+    }
+    let hr = match raw_hr {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_POINTER
+    }
+    if hr < 0i32 { return .Err(MF_E_NET_NAT_FAILED) }
+    match move ext {
+        .Some(ev) => .Ok((move ev, cookie))
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn clear_nat_cookies(
+    state: MfplatBState, nat_va: u64, c0: u64, c1: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if nat_va == 0u64 { return }
+    if c0 != 0u64 {
+        if validate_nat_manager(state, nat_va) is .Ok(fns) {
+            let args: [u64; 8] = [nat_va, c0, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+            let _ = MfplatBHost.call_guest(fns[2u64], args)
+        }
+    }
+    if c1 != 0u64 {
+        if validate_nat_manager(state, nat_va) is .Ok(fns) {
+            let args: [u64; 8] = [nat_va, c1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+            let _ = MfplatBHost.call_guest(fns[2u64], args)
+        }
+    }
+}
+
+priv fn create_udp_at_port(
+    mut state: MfplatBState, base_raw: [u8], port: u16, flags: u32
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let sc = alloc_scratch(mut state, SOCKADDR_STORAGE_SIZE + 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_slice(sc, base_raw)
+    set_guest_sockaddr_port(sc, port)
+    let out_va = sc + SOCKADDR_STORAGE_SIZE
+    let hr = mf_create_socket(mut state, IPPROTO_UDP, sc, flags, out_va)
+    let sock_va = guest_rd_u64(out_va) ?? 0u64
+    free_scratch(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if sock_va == 0u64 { return .Err(E_FAIL) }
+    .Ok(sock_va)
+}
+
+priv fn udp_cleanup(
+    mut state: MfplatBState, s0: u64, s1: u64, nat_enabled: bool, nat_va: u64, c0: u64, c1: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    close_and_release_sock_obj(mut state, s0)
+    close_and_release_sock_obj(mut state, s1)
+    if nat_enabled { clear_nat_cookies(state, nat_va, c0, c1) }
+}
+
+/// `HRESULT WINAPI MFCreateUdpSockets(...)` (9-arg RTP/RTCP UDP allocator).
+pub fn mf_create_udp_sockets(
+    mut state: MfplatBState,
+    port_ranges_va: u64,
+    num_port_ranges: u32,
+    local_addr_va: u64,
+    flags_va: u64,
+    out_sockets_va: u64,
+    num_sockets: u32,
+    nat_mgr_va: u64,
+    ext_addrs_va: u64,
+    nat_cookies_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let generation = match ensure_socket_platform_started() {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if num_sockets != 1u32 && num_sockets != 2u32 { return E_INVALIDARG }
+    if local_addr_va == 0u64 || flags_va == 0u64 || out_sockets_va == 0u64 { return E_INVALIDARG }
+    let count = num_sockets.to_u64()
+    let out_bytes = count * 8u64
+    let local = match read_sockaddr_guest(local_addr_va) {
+        .Ok(a) => move a
+        .Err(hr) => return hr
+    }
+    if !writable_bytes(local_addr_va, local.len) { return E_POINTER }
+    if !sockaddr_is_loopback(local) { return hresult_from_win32(WSAEACCES) }
+    if !readable_bytes(flags_va, count * 4u64) { return E_POINTER }
+    if !writable_bytes(out_sockets_va, out_bytes) { return E_POINTER }
+    if spans_overlap(local_addr_va, local.len, out_sockets_va, out_bytes) { return E_INVALIDARG }
+    let flag0 = guest_rd_u32(flags_va) ?? 0u32
+    let flag1 = if count == 2u64 { (guest_rd_u32(flags_va + 4u64) ?? 0u32) & (std.u32.MAX ^ 0x8u32) } else { 0u32 }
+
+    let parsed_ranges: Vec<PortRange> = Vec.new()
+    if num_port_ranges > 0u32 {
+        if port_ranges_va == 0u64 || num_port_ranges > MAX_PORT_RANGES { return E_INVALIDARG }
+        let .Some(rbytes) = checked_mul64(num_port_ranges.to_u64(), PORT_RANGE_SIZE) else {
+            return E_INVALIDARG
+        }
+        if !readable_bytes(port_ranges_va, rbytes) { return E_POINTER }
+        for i in 0u64..num_port_ranges.to_u64() {
+            let entry = port_ranges_va + i * PORT_RANGE_SIZE
+            let lo = guest_rd_u32(entry) ?? 0u32
+            let hi = guest_rd_u32(entry + 4u64) ?? 0u32
+            if lo <= 0xFFFFu32 && hi >= 1u32 && lo <= hi {
+                parsed_ranges.push(PortRange { lo: max_u32(lo, 1u32), hi: min_u32(hi, 0xFFFFu32) })
+            }
+        }
+    }
+
+    let ext_bytes = count * SOCKADDR_STORAGE_SIZE
+    let cookies_bytes = count * 8u64
+    let nat_enabled = false
+    if nat_mgr_va != 0u64 {
+        if ext_addrs_va == 0u64 || nat_cookies_va == 0u64 { return E_INVALIDARG }
+        if !writable_bytes(ext_addrs_va, ext_bytes) || !writable_bytes(nat_cookies_va, cookies_bytes) {
+            return E_POINTER
+        }
+        if spans_overlap(out_sockets_va, out_bytes, ext_addrs_va, ext_bytes)
+            || spans_overlap(out_sockets_va, out_bytes, nat_cookies_va, cookies_bytes)
+            || spans_overlap(ext_addrs_va, ext_bytes, nat_cookies_va, cookies_bytes)
+            || spans_overlap(local_addr_va, local.len, ext_addrs_va, ext_bytes)
+            || spans_overlap(local_addr_va, local.len, nat_cookies_va, cookies_bytes)
+        {
+            return E_INVALIDARG
+        }
+        let fns = match validate_nat_manager(state, nat_mgr_va) {
+            .Ok(f) => f
+            .Err(hr) => return hr
+        }
+        let args: [u64; 8] = [nat_mgr_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let raw_en = MfplatBHost.call_guest(fns[0u64], args)
+        let en = match raw_en {
+            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed() != 0i32
+            .None => return E_POINTER
+        }
+        if MfplatBHost.active_generation() != .Some(generation) || !MfplatBHost.mf_sockets_active() {
+            return MF_E_SHUTDOWN
+        }
+        if !writable_bytes(out_sockets_va, out_bytes) || !writable_bytes(local_addr_va, local.len)
+            || (en && (!writable_bytes(ext_addrs_va, ext_bytes) || !writable_bytes(nat_cookies_va, cookies_bytes)))
+        {
+            return E_POINTER
+        }
+        nat_enabled = en
+    }
+
+    for i in 0u64..count { write_null_out(out_sockets_va + i * 8u64) }
+    if nat_enabled {
+        for i in 0u64..count { write_null_out(nat_cookies_va + i * 8u64) }
+    }
+
+    let sock0: u64 = 0u64
+    let sock1: u64 = 0u64
+    let ext0 = make_zero_storage()
+    let ext1 = make_zero_storage()
+    let c0: u64 = 0u64
+    let c1: u64 = 0u64
+    let last_port: u16 = 0u16
+    let iter_ranges = move parsed_ranges
+    if num_port_ranges == 0u32 {
+        let s0 = match create_udp_at_port(mut state, local.raw.view_of(), 0u16, flag0) {
+            .Ok(s) => s
+            .Err(hr) => return hr
+        }
+        let b0 = match query_sock_bound_storage(mut state, s0) {
+            .Ok(b) => move b
+            .Err(hr) => {
+                close_and_release_sock_obj(mut state, s0)
+                return hr
+            }
+        }
+        let bp = bytes_rd_u16_be(b0.view_of(), 2u64)
+        last_port = bp
+        let base_port = bp.to_u32()
+        if count == 2u64 && (base_port & 1u32) != 0u32 {
+            close_and_release_sock_obj(mut state, s0)
+            base_port = sat_add32(base_port, 1u32)
+        } else {
+            sock0 = s0
+        }
+        let fb: Vec<PortRange> = Vec.new()
+        if base_port <= 0xFFFFu32 {
+            fb.push(PortRange { lo: max_u32(base_port, 1u32), hi: 0xFFFFu32 })
+        }
+        if base_port > 49152u32 {
+            fb.push(PortRange { lo: 49152u32, hi: min_u32(sat_sub32(base_port, 1u32), 0xFFFFu32) })
+        } else if base_port > 0xFFFEu32 {
+            fb.push(PortRange { lo: 49152u32, hi: 0xFFFFu32 })
+        }
+        iter_ranges = move fb
+    }
+    let iter = PortRangeIter {
+        ranges: move iter_ranges,
+        range_idx: 0u64,
+        current_port: 0u32,
+        started: false,
+        step: if count == 2u64 { 2u32 } else { 1u32 },
+        need_pair: count == 2u64,
+    }
+    let attempts: u64 = 0u64
+    while true {
+        if attempts >= MAX_UDP_PORT_ATTEMPTS {
+            udp_cleanup(mut state, sock0, sock1, nat_enabled, nat_mgr_va, c0, c1)
+            return MF_E_NET_UDP_BLOCKED
+        }
+        attempts += 1u64
+        if MfplatBHost.active_generation() != .Some(generation) || !MfplatBHost.mf_sockets_active() {
+            udp_cleanup(mut state, sock0, sock1, nat_enabled, nat_mgr_va, c0, c1)
+            return MF_E_SHUTDOWN
+        }
+        let .Some(port) = port_iter_next(mut iter) else {
+            udp_cleanup(mut state, sock0, sock1, nat_enabled, nat_mgr_va, c0, c1)
+            return MF_E_NET_UDP_BLOCKED
+        }
+        if sock0 == 0u64 {
+            last_port = port
+            if nat_enabled {
+                let nb = local.raw.clone()
+                nb[2u64] = ((port >> 8u16) & 0xFFu16).to_u8()
+                nb[3u64] = (port & 0xFFu16).to_u8()
+                match call_nat_create(mut state, nat_mgr_va, generation, nb.view_of()) {
+                    .Ok((ev, ck)) => {
+                        ext0 = move ev
+                        c0 = ck
+                    }
+                    .Err(hr) => {
+                        clear_nat_cookies(state, nat_mgr_va, c0, c1)
+                        return hr
+                    }
+                }
+            }
+            match create_udp_at_port(mut state, local.raw.view_of(), port, flag0) {
+                .Ok(s0) => { sock0 = s0 }
+                .Err(hr) => {
+                    if nat_enabled {
+                        clear_nat_cookies(state, nat_mgr_va, c0, c1)
+                        c0 = 0u64
+                    }
+                    if hr == HR_WSAEADDRINUSE { continue }
+                    return MF_E_NET_UDP_BLOCKED
+                }
+            }
+        }
+        if count == 2u64 {
+            if port == 0xFFFFu16 {
+                udp_cleanup(mut state, sock0, 0u64, nat_enabled, nat_mgr_va, c0, c1)
+                return MF_E_NET_UDP_BLOCKED
+            }
+            let port1 = port + 1u16
+            last_port = port1
+            if nat_enabled {
+                let nb1 = local.raw.clone()
+                nb1[2u64] = ((port1 >> 8u16) & 0xFFu16).to_u8()
+                nb1[3u64] = (port1 & 0xFFu16).to_u8()
+                match call_nat_create(mut state, nat_mgr_va, generation, nb1.view_of()) {
+                    .Ok((ev, ck)) => {
+                        ext1 = move ev
+                        c1 = ck
+                    }
+                    .Err(hr) => {
+                        udp_cleanup(mut state, sock0, 0u64, nat_enabled, nat_mgr_va, c0, c1)
+                        return hr
+                    }
+                }
+            }
+            match create_udp_at_port(mut state, local.raw.view_of(), port1, flag1) {
+                .Ok(s1) => { sock1 = s1 }
+                .Err(hr) => {
+                    udp_cleanup(mut state, sock0, 0u64, nat_enabled, nat_mgr_va, c0, c1)
+                    sock0 = 0u64
+                    c0 = 0u64
+                    c1 = 0u64
+                    if hr == HR_WSAEADDRINUSE { continue }
+                    return MF_E_NET_UDP_BLOCKED
+                }
+            }
+        }
+        if nat_enabled && c0 == 0u64 && sock0 != 0u64 {
+            let bound0 = query_sock_bound_storage(mut state, sock0).ok() ?? make_zero_storage()
+            match call_nat_create(mut state, nat_mgr_va, generation, bound0.view_of()) {
+                .Ok((ev, ck)) => {
+                    ext0 = move ev
+                    c0 = ck
+                }
+                .Err(hr) => {
+                    udp_cleanup(mut state, sock0, sock1, true, nat_mgr_va, c0, c1)
+                    return hr
+                }
+            }
+        }
+        if MfplatBHost.active_generation() != .Some(generation) || !MfplatBHost.mf_sockets_active() {
+            udp_cleanup(mut state, sock0, sock1, nat_enabled, nat_mgr_va, c0, c1)
+            return MF_E_SHUTDOWN
+        }
+        if !writable_bytes(out_sockets_va, out_bytes) || !writable_bytes(local_addr_va, local.len)
+            || (nat_enabled && (!writable_bytes(ext_addrs_va, ext_bytes) || !writable_bytes(nat_cookies_va, cookies_bytes)))
+        {
+            udp_cleanup(mut state, sock0, sock1, nat_enabled, nat_mgr_va, c0, c1)
+            return E_POINTER
+        }
+        set_guest_sockaddr_port(local_addr_va, last_port)
+        if nat_enabled {
+            let _ = guest_write_slice(ext_addrs_va, ext0.view_of())
+            let _ = guest_wr_u64(nat_cookies_va, c0)
+            if count == 2u64 {
+                let _ = guest_write_slice(ext_addrs_va + SOCKADDR_STORAGE_SIZE, ext1.view_of())
+                let _ = guest_wr_u64(nat_cookies_va + 8u64, c1)
+            }
+        }
+        let _ = guest_wr_u64(out_sockets_va, sock0)
+        if count == 2u64 { let _ = guest_wr_u64(out_sockets_va + 8u64, sock1) }
+        return S_OK
+    }
+    MF_E_NET_UDP_BLOCKED
+}

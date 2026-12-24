@@ -1,0 +1,1150 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/host115.rs (Apple Silicon Port
+// Factory clean-room implementation verified against retail x64 mfplat.dll
+// ABI contracts). Copyright Apple Silicon Port Factory contributors.
+
+/// Loopback-restricted `ISocket` (`IMFNetChannel`, 21-slot vtable),
+/// `ISocketListener` (8-slot vtable), `MFCreateSocket`,
+/// `MFCreateSocketListener`, and async host completion
+/// hooks (`complete_socket_op`, `complete_accept_op`, `release_socket_op`,
+/// `release_accept_op`).
+namespace win32_mfplat_b
+
+// ---------------------------------------------------------------------------
+// Shared Winsock helpers & loopback endpoint verification
+// ---------------------------------------------------------------------------
+
+priv fn wsa_last_hr() -> i32 needs { MfplatBHost } {
+    let code = MfplatBHost.wsa_last_error()
+    if code == 0u32 { E_FAIL } else { hresult_from_win32(code) }
+}
+
+priv fn u32_le_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn verify_raw_loopback_sock(
+    sock: u64, expected_type: i32, expected_local: ParsedSockaddr, check_peer: bool
+) -> Result<ParsedSockaddr, i32> needs { MfplatBHost } {
+    match MfplatBHost.wsa_getsockopt(sock, SOL_SOCKET, SO_TYPE, 4u32) {
+        .Ok(tb) => {
+            if tb.len() < 4u64 { return .Err(E_HANDLE) }
+            if bytes_rd_u32(tb.view_of(), 0u64).cast_signed() != expected_type { return .Err(E_HANDLE) }
+        }
+        .Err(err) => {
+            if err == WSAENOTSOCK { return .Err(E_HANDLE) }
+            return .Err(hresult_from_win32(err))
+        }
+    }
+    let local_raw = match MfplatBHost.wsa_getsockname(sock) {
+        .Ok(b) => move b
+        .Err(err) => {
+            if err == WSAENOTSOCK || err == WSAEINVAL { return .Err(E_HANDLE) }
+            return .Err(hresult_from_win32(err))
+        }
+    }
+    let actual = match parse_sockaddr_bytes(local_raw.view_of()) {
+        .Ok(a) => move a
+        .Err(hr) => return .Err(hr)
+    }
+    if !sockaddr_is_loopback(actual) { return .Err(hresult_from_win32(WSAEACCES)) }
+    if !sockaddr_same_endpoint(actual, expected_local) { return .Err(E_HANDLE) }
+    if check_peer {
+        match MfplatBHost.wsa_getpeername(sock) {
+            .Ok(pb) => {
+                let peer = match parse_sockaddr_bytes(pb.view_of()) {
+                    .Ok(p) => move p
+                    .Err(hr) => return .Err(hr)
+                }
+                if !sockaddr_is_loopback(peer) { return .Err(hresult_from_win32(WSAEACCES)) }
+            }
+            .Err(err) => {
+                if err == WSAENOTSOCK { return .Err(E_HANDLE) }
+            }
+        }
+    }
+    .Ok(move actual)
+}
+
+priv fn mark_socket_ext_closed_if_notsock(
+    mut state: MfplatBState, base: u64
+) needs { MfplatBHost } {
+    if MfplatBHost.wsa_last_error() != WSAENOTSOCK { return }
+    if state.sockets.remove(base) is .Some(e) {
+        e.closed = true
+        e.externally_closed = true
+        e.sock = INVALID_SOCKET
+        state.sockets.insert(base, move e)
+    }
+}
+
+priv fn mark_listener_ext_closed_if_notsock(
+    mut state: MfplatBState, base: u64
+) needs { MfplatBHost } {
+    if MfplatBHost.wsa_last_error() != WSAENOTSOCK { return }
+    if state.listeners.remove(base) is .Some(e) {
+        e.closed = true
+        e.externally_closed = true
+        e.sock = INVALID_SOCKET
+        state.listeners.insert(base, move e)
+    }
+}
+
+priv fn verify_socket_live(
+    mut state: MfplatBState, base: u64, check_peer: bool
+) -> Result<(u64, u64, i32, u32, ParsedSockaddr), i32> needs { MfplatBHost } {
+    let .Some(e) = state.sockets.get_view(base) else { return .Err(E_INVALIDARG) }
+    if e.closed || e.externally_closed || e.sock == INVALID_SOCKET { return .Err(E_HANDLE) }
+    let id = e.id
+    let sock = e.sock
+    let protocol = e.protocol
+    let sock_type = e.sock_type
+    let flags = e.flags
+    let bound = e.bound_local.clone()
+    match verify_raw_loopback_sock(sock, sock_type, bound, check_peer) {
+        .Ok(actual) => .Ok((id, sock, protocol, flags, move actual))
+        .Err(hr) => {
+            mark_socket_ext_closed_if_notsock(mut state, base)
+            .Err(hr)
+        }
+    }
+}
+
+priv fn create_mf_socket_from_existing(
+    mut state: MfplatBState,
+    sock: u64,
+    protocol: i32,
+    sock_type: i32,
+    flags: u32,
+    move bound_local: ParsedSockaddr,
+    wsa_held: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !ensure_vtables(mut state) {
+        let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        if wsa_held { MfplatBHost.wsa_cleanup() }
+        return .Err(E_OUTOFMEMORY)
+    }
+    let shell = alloc_shell_1(mut state, state.vtables.socket)
+    if shell == 0u64 {
+        let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        if wsa_held { MfplatBHost.wsa_cleanup() }
+        return .Err(E_OUTOFMEMORY)
+    }
+    let id = alloc_id(mut state)
+    state.sockets.insert(shell, SocketEntry {
+        id,
+        refs: 1u32,
+        protocol,
+        sock_type,
+        flags,
+        sock,
+        closed: false,
+        externally_closed: false,
+        bound_local: move bound_local,
+        wsa_held,
+    })
+    .Ok(shell)
+}
+
+priv fn gather_io_buffers(
+    bufs_va: u64, count: u32
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if bufs_va == 0u64 || count == 0u32 || count > MAX_IO_BUFFERS { return .Err(E_INVALIDARG) }
+    let .Some(table_bytes) = checked_mul64(count.to_u64(), MFNETIOBUFFER_SIZE) else {
+        return .Err(E_INVALIDARG)
+    }
+    if !readable_bytes(bufs_va, table_bytes) { return .Err(E_POINTER) }
+    let total: u64 = 0u64
+    let ptrs: Vec<u64> = Vec.with_capacity(count.to_u64())
+    let lens: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let entry = bufs_va + i * MFNETIOBUFFER_SIZE
+        let data_va = guest_rd_u64(entry) ?? 0u64
+        let data_len = (guest_rd_u32(entry + 8u64) ?? 0u32).to_u64()
+        if data_len > 0u64 && data_va == 0u64 { return .Err(E_INVALIDARG) }
+        if !readable_bytes(data_va, data_len) { return .Err(E_POINTER) }
+        let .Some(nt) = checked_add64(total, data_len) else { return .Err(E_INVALIDARG) }
+        if nt > MAX_IO_BYTES { return .Err(E_INVALIDARG) }
+        total = nt
+        ptrs.push(data_va)
+        lens.push(data_len)
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..ptrs.len() {
+        if lens[i] > 0u64 {
+            let .Some(chunk) = guest_read_vec(ptrs[i], lens[i]) else { return .Err(E_POINTER) }
+            for b in chunk { out.push(b) }
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Async `ISocket` op lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn begin_socket_op(
+    mut state: MfplatBState,
+    base: u64,
+    kind: SocketOpKind,
+    check_peer: bool,
+    payload: [u8],
+    remote: [u8],
+    recv_buf_va: u64,
+    recv_len: u32,
+    remote_out_va: u64,
+    permit_bytes: u64,
+    callback_va: u64,
+    unk_state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(generation) = MfplatBHost.active_generation() else { return MF_E_SHUTDOWN }
+    let (socket_id, sock, protocol, flags, _) = match verify_socket_live(mut state, base, check_peer) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let cb_hr = validate_async_callback(state, callback_va)
+    if cb_hr < 0i32 { return cb_hr }
+    let st_hr = validate_optional_unknown(state, unk_state_va)
+    if st_hr < 0i32 { return st_hr }
+    let p_hr = acquire_io_permit(mut state, permit_bytes)
+    if p_hr < 0i32 { return p_hr }
+    let (ar_hr, result_va) = MfplatBHost.mf_create_async_result(0u64, callback_va, unk_state_va)
+    if ar_hr < 0i32 || result_va == 0u64 {
+        release_io_permit(mut state, permit_bytes)
+        return if ar_hr < 0i32 { ar_hr } else { E_FAIL }
+    }
+    if !MfplatBHost.is_native_async_result(result_va) || state.socket_ops.contains(result_va) {
+        com_release(mut state, result_va)
+        release_io_permit(mut state, permit_bytes)
+        return E_FAIL
+    }
+    let op_id = alloc_id(mut state)
+    state.socket_ops.insert(result_va, SocketOpEntry {
+        op_id,
+        socket_id,
+        kind,
+        callback_va,
+        generation,
+        permit_bytes,
+        phase: .Pending,
+    })
+    state.socket_op_by_id.insert(op_id, result_va)
+    let sub_hr = MfplatBHost.submit_socket_op(
+        op_id, sock, protocol, flags, kind, payload, remote, recv_buf_va, recv_len, remote_out_va, generation,
+    )
+    if sub_hr < 0i32 {
+        let _ = state.socket_op_by_id.remove(op_id)
+        if state.socket_ops.remove(result_va) is .Some(op) {
+            if op.phase is .Pending { release_io_permit(mut state, op.permit_bytes) }
+        }
+        com_release(mut state, result_va)
+        return sub_hr
+    }
+    S_OK
+}
+
+/// Host completion hook for a pending `submit_socket_op(op_id, ...)`.
+/// The host worker must enforce closed-state, loopback peer, and writable-span
+/// checks before copying received data into `recv_buf_va`/`remote_out_va`.
+pub fn complete_socket_op(
+    mut state: MfplatBState, op_id: u64, status: i32, bytes: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(result_va) = state.socket_op_by_id.remove(op_id) else { return E_INVALIDARG }
+    let .Some(op) = state.socket_ops.remove(result_va) else { return E_INVALIDARG }
+    let callback_va = op.callback_va
+    let generation = op.generation
+    if op.phase is .Pending {
+        release_io_permit(mut state, op.permit_bytes)
+        op.phase = .Ready { status, bytes }
+    }
+    let final_status = match op.phase {
+        .Ready { status: s, .. } => s
+        _ => status
+    }
+    let final_bytes = match op.phase {
+        .Ready { bytes: b, .. } => b
+        _ => bytes
+    }
+    state.socket_ops.insert(result_va, move op)
+    let hr = publish_and_invoke_host(state, result_va, callback_va, final_status, final_bytes, generation)
+    com_release(mut state, result_va)
+    hr
+}
+
+/// Clean up an unconsumed `ISocket` async op when its `IMFAsyncResult` is destroyed.
+pub fn release_socket_op(mut state: MfplatBState, result_va: u64) {
+    if state.socket_ops.remove(result_va) is .Some(op) {
+        let _ = state.socket_op_by_id.remove(op.op_id)
+        if op.phase is .Pending { release_io_permit(mut state, op.permit_bytes) }
+    }
+}
+
+priv fn take_socket_op(
+    mut state: MfplatBState, socket_id: u64, expected: SocketOpKind, result_va: u64
+) -> Result<(i32, u32), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if result_va == 0u64 { return .Err(E_INVALIDARG) }
+    if !state.socket_ops.contains(result_va) { return .Err(E_INVALIDARG) }
+    let .Some(pin) = com_retain(mut state, result_va) else { return .Err(E_INVALIDARG) }
+    let .Some(op) = state.socket_ops.remove(result_va) else {
+        com_release(mut state, pin)
+        return .Err(E_INVALIDARG)
+    }
+    if op.socket_id != socket_id || op.kind != expected {
+        state.socket_ops.insert(result_va, move op)
+        com_release(mut state, pin)
+        return .Err(E_INVALIDARG)
+    }
+    match op.phase {
+        .Ready { status, bytes } => {
+            op.phase = .Consumed
+            state.socket_ops.insert(result_va, move op)
+            com_release(mut state, pin)
+            .Ok((status, bytes))
+        }
+        .Pending | .Consumed => {
+            state.socket_ops.insert(result_va, move op)
+            com_release(mut state, pin)
+            .Err(MF_E_INVALIDREQUEST)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ISocket` (21-slot vtable) & `MFCreateSocket`
+// ---------------------------------------------------------------------------
+
+priv fn sock_begin_recv_kind(
+    mut state: MfplatBState, base: u64, kind: SocketOpKind,
+    buf_va: u64, cb_buf: u32, remote_out_va: u64, cb_va: u64, unk_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.sockets.get_view(base) else { return E_INVALIDARG }
+    let protocol = e.protocol
+    let len = cb_buf.to_u64()
+    if buf_va == 0u64 || len == 0u64 || len > MAX_IO_BYTES { return E_INVALIDARG }
+    if !writable_bytes(buf_va, len) { return E_POINTER }
+    if remote_out_va != 0u64 {
+        if !writable_bytes(remote_out_va, SOCKADDR_STORAGE_SIZE) { return E_POINTER }
+        if spans_overlap(buf_va, len, remote_out_va, SOCKADDR_STORAGE_SIZE) { return E_INVALIDARG }
+    }
+    let alloc_len = if protocol == IPPROTO_UDP { min_u64(len, MAX_UDP_RECV_ALLOC) } else { len }
+    let empty: [u8; 0] = []
+    begin_socket_op(
+        mut state, base, kind, remote_out_va == 0u64, empty, empty,
+        buf_va, alloc_len.to_u32(), remote_out_va, alloc_len, cb_va, unk_va,
+    )
+}
+
+priv fn sock_end_recv_kind(
+    mut state: MfplatBState, base: u64, kind: SocketOpKind, result_va: u64, out_bytes_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.sockets.get_view(base) else { return E_INVALIDARG }
+    let sid = e.id
+    let protocol = e.protocol
+    if out_bytes_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_bytes_va, 4u64) { return E_POINTER }
+    match take_socket_op(mut state, sid, kind, result_va) {
+        .Ok((status, bytes)) => {
+            if status < 0i32 { return status }
+            if protocol == IPPROTO_TCP && bytes == 0u32 { return MF_E_NET_EOF }
+            let _ = guest_wr_u32(out_bytes_va, bytes)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn sock_get_options(
+    mut state: MfplatBState, base: u64, option: u32, val_va: u64, len_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !state.sockets.contains(base) { return E_INVALIDARG }
+    if val_va == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(len_va, 4u64) { return E_POINTER }
+    let cap = guest_rd_u32(len_va) ?? 0u32
+    if option == 0u32 || option == 1u32 || option == 0x34u32 || option == 0x36u32 {
+        if cap < 4u32 {
+            let _ = guest_wr_u32(len_va, 4u32)
+            return STRSAFE_E_INSUFFICIENT_BUFFER
+        }
+        if !writable_bytes(val_va, 4u64) { return E_POINTER }
+        if spans_overlap(val_va, 4u64, len_va, 4u64) { return E_INVALIDARG }
+        let (_, sock, protocol, _, _) = match verify_socket_live(mut state, base, false) {
+            .Ok(v) => move v
+            .Err(hr) => return hr
+        }
+        if option == 0u32 {
+            let _ = guest_wr_u32(val_va, if protocol == IPPROTO_TCP { 1u32 } else { 0u32 })
+            let _ = guest_wr_u32(len_va, 4u32)
+            return S_OK
+        }
+        let level = if option == 1u32 { IPPROTO_IP } else { SOL_SOCKET }
+        let optname = if option == 1u32 { IP_TOS } else if option == 0x34u32 { SO_MAX_MSG_SIZE } else { SO_SNDBUF }
+        match MfplatBHost.wsa_getsockopt(sock, level, optname, 4u32) {
+            .Ok(b) => {
+                let v = if b.len() >= 4u64 { bytes_rd_u32(b.view_of(), 0u64) } else { 0u32 }
+                let _ = guest_wr_u32(val_va, v)
+                let _ = guest_wr_u32(len_va, 4u32)
+                return S_OK
+            }
+            .Err(code) => return hresult_from_win32(code)
+        }
+    }
+    if option == 0x65u32 || option == 0x66u32 {
+        if cap < SOCKADDR_STORAGE_SIZE.to_u32() {
+            let _ = guest_wr_u32(len_va, SOCKADDR_STORAGE_SIZE.to_u32())
+            return STRSAFE_E_INSUFFICIENT_BUFFER
+        }
+        if !writable_bytes(val_va, SOCKADDR_STORAGE_SIZE) { return E_POINTER }
+        if spans_overlap(val_va, SOCKADDR_STORAGE_SIZE, len_va, 4u64) { return E_INVALIDARG }
+        let (_, sock, _, _, actual) = match verify_socket_live(mut state, base, option == 0x66u32) {
+            .Ok(v) => move v
+            .Err(hr) => return hr
+        }
+        if option == 0x65u32 {
+            let _ = guest_write_slice(val_va, actual.raw.view_of())
+            let _ = guest_wr_u32(len_va, SOCKADDR_STORAGE_SIZE.to_u32())
+            return S_OK
+        }
+        let pb = match MfplatBHost.wsa_getpeername(sock) {
+            .Ok(b) => move b
+            .Err(code) => return hresult_from_win32(code)
+        }
+        let peer = match parse_sockaddr_bytes(pb.view_of()) {
+            .Ok(p) => move p
+            .Err(_) => return hresult_from_win32(WSAEACCES)
+        }
+        if !sockaddr_is_loopback(peer) { return hresult_from_win32(WSAEACCES) }
+        let _ = guest_write_slice(val_va, peer.raw.view_of())
+        let _ = guest_wr_u32(len_va, SOCKADDR_STORAGE_SIZE.to_u32())
+        return S_OK
+    }
+    hresult_from_win32(ERROR_NOT_SUPPORTED)
+}
+
+priv fn sock_set_options(
+    mut state: MfplatBState, base: u64, option: u32, val_va: u64, val_len: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !state.sockets.contains(base) { return E_INVALIDARG }
+    if val_va == 0u64 { return E_INVALIDARG }
+    let (_, sock, _, _, _) = match verify_socket_live(mut state, base, false) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if option < 0x64u32 {
+        if val_len != 4u32 { return E_INVALIDARG }
+        if !readable_bytes(val_va, 4u64) { return E_POINTER }
+        let v = guest_rd_u32(val_va) ?? 0u32
+        let vb = u32_le_bytes(v)
+        let rc: i32 = match option {
+            1u32 => MfplatBHost.wsa_setsockopt(sock, IPPROTO_IP, IP_TOS, vb)
+            0x32u32 => MfplatBHost.wsa_ioctlsocket_u32(sock, FIONBIO_I32, if v == 0u32 { 1u32 } else { 0u32 })
+            0x33u32 => MfplatBHost.wsa_setsockopt(sock, SOL_SOCKET, SO_RCVBUF, vb)
+            0x34u32 => return hresult_from_win32(ERROR_NOT_SUPPORTED)
+            0x35u32 => MfplatBHost.wsa_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, vb)
+            0x36u32 => MfplatBHost.wsa_setsockopt(sock, SOL_SOCKET, SO_SNDBUF, vb)
+            _ => return E_INVALIDARG
+        }
+        return if rc == SOCKET_ERROR { wsa_last_hr() } else { S_OK }
+    }
+    if option == 0x64u32 {
+        if val_len != 8u32 { return E_INVALIDARG }
+        if !readable_bytes(val_va, 8u64) { return E_POINTER }
+        let onoff = if (guest_rd_u32(val_va) ?? 0u32) != 0u32 { 1u32 } else { 0u32 }
+        let rc = MfplatBHost.wsa_setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, u32_le_bytes(onoff))
+        return if rc == SOCKET_ERROR { wsa_last_hr() } else { S_OK }
+    }
+    E_INVALIDARG
+}
+
+priv fn sock_multicast(
+    mut state: MfplatBState, base: u64, group_va: u64, source_va: u64, join: bool
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let (_, sock, protocol, _, local) = match verify_socket_live(mut state, base, false) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let group = match read_sockaddr_guest(group_va) {
+        .Ok(g) => move g
+        .Err(hr) => return hr
+    }
+    if join && source_va != 0u64 {
+        if read_sockaddr_guest(source_va) is .Err(hr) { return hr }
+        return hresult_from_win32(WSAEOPNOTSUPP)
+    }
+    if protocol != IPPROTO_UDP { return hresult_from_win32(WSAEOPNOTSUPP) }
+    if group.is_v6 || local.is_v6 || group.ip.len() != 4u64 || local.ip.len() != 4u64 {
+        return hresult_from_win32(WSAEOPNOTSUPP)
+    }
+    if (group.ip[0u64] & 0xF0u8) != 0xE0u8 { return hresult_from_win32(WSAEINVAL) }
+    if local.ip[0u64] != 127u8 { return hresult_from_win32(WSAEACCES) }
+    if join {
+        if MfplatBHost.wsa_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, local.ip.view_of()) == SOCKET_ERROR {
+            return wsa_last_hr()
+        }
+        if MfplatBHost.wsa_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, u32_le_bytes(0u32)) == SOCKET_ERROR {
+            return wsa_last_hr()
+        }
+        if MfplatBHost.wsa_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, u32_le_bytes(1u32)) == SOCKET_ERROR {
+            return wsa_last_hr()
+        }
+    }
+    let mreq: [u8; 8] = [
+        group.ip[0u64], group.ip[1u64], group.ip[2u64], group.ip[3u64],
+        local.ip[0u64], local.ip[1u64], local.ip[2u64], local.ip[3u64],
+    ]
+    let opt = if join { IP_ADD_MEMBERSHIP } else { IP_DROP_MEMBERSHIP }
+    if MfplatBHost.wsa_setsockopt(sock, IPPROTO_IP, opt, mreq) == SOCKET_ERROR {
+        return wsa_last_hr()
+    }
+    S_OK
+}
+
+priv fn socket_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !writable_bytes(a.r8, 8u64) { return res_i32(E_POINTER) }
+            if a.rdx == 0u64 || !readable_bytes(a.rdx, 16u64) {
+                write_null_out(a.r8)
+                return res_i32(E_POINTER)
+            }
+            let .Some(iid) = guest_read_guid(a.rdx) else {
+                write_null_out(a.r8)
+                return res_i32(E_POINTER)
+            }
+            write_null_out(a.r8)
+            if base == 0u64 || (base % 8u64) != 0u64 || !state.sockets.contains(base) {
+                return res_i32(E_INVALIDARG)
+            }
+            if iid == IID_IUNKNOWN || iid == IID_IMFNETCHANNEL {
+                let .Some(e) = state.sockets.remove(base) else { return res_i32(E_INVALIDARG) }
+                let .Some(next) = checked_add32(e.refs, 1u32) else {
+                    state.sockets.insert(base, move e)
+                    return res_i32(E_OUTOFMEMORY)
+                }
+                e.refs = next
+                state.sockets.insert(base, move e)
+                let _ = guest_wr_u64(a.r8, base)
+                return res_i32(S_OK)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(e) = state.sockets.remove(base) else { return res_u32(0u32) }
+            let next = sat_add32(e.refs, 1u32)
+            e.refs = next
+            state.sockets.insert(base, move e)
+            res_u32(next)
+        }
+        2u64 => {
+            let .Some(e) = state.sockets.remove(base) else { return res_u32(0u32) }
+            if e.refs <= 1u32 {
+                if !e.closed && !e.externally_closed && e.sock != INVALID_SOCKET {
+                    let _ = MfplatBHost.wsa_shutdown(e.sock, SD_BOTH)
+                    let _ = MfplatBHost.wsa_closesocket(e.sock)
+                }
+                if e.wsa_held { MfplatBHost.wsa_cleanup() }
+                free_scratch(mut state, base)
+                return res_u32(0u32)
+            }
+            let left = e.refs - 1u32
+            e.refs = left
+            state.sockets.insert(base, move e)
+            res_u32(left)
+        }
+        3u64 => {
+            if !state.sockets.contains(base) { return res_i32(E_INVALIDARG) }
+            let len = a.u32(2u64).to_u64()
+            if (len > 0u64 && a.rdx == 0u64) || len > MAX_IO_BYTES { return res_i32(E_INVALIDARG) }
+            if !readable_bytes(a.rdx, len) { return res_i32(E_POINTER) }
+            let .Some(payload) = guest_read_vec(a.rdx, len) else { return res_i32(E_OUTOFMEMORY) }
+            let empty: [u8; 0] = []
+            res_i32(begin_socket_op(
+                mut state, base, .Send, true, payload.view_of(), empty,
+                0u64, 0u32, 0u64, len, a.r9, a.arg(4u64),
+            ))
+        }
+        4u64 | 6u64 | 13u64 | 17u64 => {
+            let .Some(e) = state.sockets.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let sid = e.id
+            let kind: SocketOpKind = if slot == 4u64 {
+                .Send
+            } else if slot == 6u64 {
+                .MultipleSend
+            } else if slot == 13u64 {
+                .Connect
+            } else {
+                .MultipleSendTo
+            }
+            match take_socket_op(mut state, sid, kind, a.rdx) {
+                .Ok((status, _)) => res_i32(status)
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        5u64 => {
+            if !state.sockets.contains(base) { return res_i32(E_INVALIDARG) }
+            let payload = match gather_io_buffers(a.rdx, a.u32(2u64)) {
+                .Ok(v) => move v
+                .Err(hr) => return res_i32(hr)
+            }
+            let empty: [u8; 0] = []
+            res_i32(begin_socket_op(
+                mut state, base, .MultipleSend, true, payload.view_of(), empty,
+                0u64, 0u32, 0u64, payload.len(), a.r9, a.arg(4u64),
+            ))
+        }
+        7u64 => res_i32(sock_begin_recv_kind(mut state, base, .Receive, a.rdx, a.u32(2u64), 0u64, a.r9, a.arg(4u64)))
+        8u64 => res_i32(sock_end_recv_kind(mut state, base, .Receive, a.rdx, a.r8))
+        9u64 => {
+            let .Some(e) = state.sockets.remove(base) else { return res_i32(E_INVALIDARG) }
+            let sock = e.sock
+            let should_close = !e.closed && !e.externally_closed && sock != INVALID_SOCKET
+            e.closed = true
+            e.sock = INVALID_SOCKET
+            state.sockets.insert(base, move e)
+            if should_close {
+                let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+                let _ = MfplatBHost.wsa_closesocket(sock)
+            }
+            res_i32(S_OK)
+        }
+        10u64 => res_i32(sock_get_options(mut state, base, a.u32(1u64), a.r8, a.r9))
+        11u64 => res_i32(sock_set_options(mut state, base, a.u32(1u64), a.r8, a.u32(3u64)))
+        12u64 => {
+            if !state.sockets.contains(base) { return res_i32(E_INVALIDARG) }
+            let remote = match read_sockaddr_guest(a.rdx) {
+                .Ok(r) => move r
+                .Err(hr) => return res_i32(hr)
+            }
+            if !sockaddr_is_loopback(remote) { return res_i32(hresult_from_win32(WSAEACCES)) }
+            let empty: [u8; 0] = []
+            res_i32(begin_socket_op(
+                mut state, base, .Connect, false, empty, remote.raw.slice(0u64, remote.len).view_of(),
+                0u64, 0u32, 0u64, 0u64, a.r8, a.r9,
+            ))
+        }
+        14u64 => res_i32(sock_multicast(mut state, base, a.rdx, a.r8, true))
+        15u64 => res_i32(sock_multicast(mut state, base, a.rdx, 0u64, false))
+        16u64 => {
+            if !state.sockets.contains(base) { return res_i32(E_INVALIDARG) }
+            let remote = match read_sockaddr_guest(a.r9) {
+                .Ok(r) => move r
+                .Err(hr) => return res_i32(hr)
+            }
+            if !sockaddr_is_loopback(remote) { return res_i32(hresult_from_win32(WSAEACCES)) }
+            let payload = match gather_io_buffers(a.rdx, a.u32(2u64)) {
+                .Ok(v) => move v
+                .Err(hr) => return res_i32(hr)
+            }
+            res_i32(begin_socket_op(
+                mut state, base, .MultipleSendTo, false, payload.view_of(),
+                remote.raw.slice(0u64, remote.len).view_of(),
+                0u64, 0u32, 0u64, payload.len(), a.arg(4u64), a.arg(5u64),
+            ))
+        }
+        18u64 => res_i32(sock_begin_recv_kind(
+            mut state, base, .ReceiveFrom, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        ))
+        19u64 => res_i32(sock_end_recv_kind(mut state, base, .ReceiveFrom, a.rdx, a.r8))
+        20u64 => {
+            match verify_socket_live(mut state, base, false) {
+                .Ok((_, sock, _, _, _)) => res_u64(sock)
+                .Err(_) => res_u64(INVALID_SOCKET)
+            }
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI MFCreateSocket(int protocol, const SOCKADDR_STORAGE *pLocalAddr, DWORD dwFlags, ISocket **ppSocket)`.
+pub fn mf_create_socket(
+    mut state: MfplatBState, protocol: i32, local_addr_va: u64, flags: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if ensure_socket_platform_started() is .Err(hr) { return hr }
+    if local_addr_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let local = match read_sockaddr_guest(local_addr_va) {
+        .Ok(a) => move a
+        .Err(hr) => return hr
+    }
+    if !sockaddr_is_loopback(local) { return hresult_from_win32(WSAEACCES) }
+    let sock_type: i32 = if protocol == IPPROTO_TCP {
+        SOCK_STREAM
+    } else if protocol == IPPROTO_UDP {
+        SOCK_DGRAM
+    } else {
+        return hresult_from_win32(WSAEPROTONOSUPPORT)
+    }
+    let wsa_rc = MfplatBHost.wsa_startup()
+    if wsa_rc != 0u32 { return hresult_from_win32(wsa_rc) }
+    let sock = MfplatBHost.wsa_socket(local.family.to_i32(), sock_type, protocol, WSA_FLAG_OVERLAPPED)
+    if sock == INVALID_SOCKET {
+        let hr = wsa_last_hr()
+        MfplatBHost.wsa_cleanup()
+        return hr
+    }
+    let reuse: u32 = if (flags & 0x2u32) == 0u32 { 1u32 } else { 0u32 }
+    if MfplatBHost.wsa_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, u32_le_bytes(reuse)) == SOCKET_ERROR {
+        let hr = wsa_last_hr()
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return hr
+    }
+    if protocol == IPPROTO_UDP && (flags & 0x4u32) != 0u32 {
+        let _ = MfplatBHost.wsa_setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, u32_le_bytes(1u32))
+    }
+    let _ = MfplatBHost.wsa_ioctlsocket_u32(sock, FIONBIO_I32, 1u32)
+    let bind_slice = local.raw.slice(0u64, local.len)
+    if MfplatBHost.wsa_bind(sock, bind_slice.view_of()) == SOCKET_ERROR {
+        let hr = wsa_last_hr()
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return hr
+    }
+    let bound_raw = match MfplatBHost.wsa_getsockname(sock) {
+        .Ok(b) => move b
+        .Err(code) => {
+            let _ = MfplatBHost.wsa_closesocket(sock)
+            MfplatBHost.wsa_cleanup()
+            return hresult_from_win32(code)
+        }
+    }
+    let bound = match parse_sockaddr_bytes(bound_raw.view_of()) {
+        .Ok(b) => move b
+        .Err(_) => {
+            let _ = MfplatBHost.wsa_closesocket(sock)
+            MfplatBHost.wsa_cleanup()
+            return hresult_from_win32(WSAEACCES)
+        }
+    }
+    if !sockaddr_is_loopback(bound) || bound.family != local.family {
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return hresult_from_win32(WSAEACCES)
+    }
+    match create_mf_socket_from_existing(mut state, sock, protocol, sock_type, flags, move bound, true) {
+        .Ok(obj) => {
+            let _ = guest_wr_u64(out_va, obj)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ISocketListener` (8-slot vtable) & `MFCreateSocketListener`
+// ---------------------------------------------------------------------------
+
+priv fn verify_listener_live(
+    mut state: MfplatBState, base: u64
+) -> Result<(u64, u64, bool, ParsedSockaddr), i32> needs { MfplatBHost } {
+    let .Some(e) = state.listeners.get_view(base) else { return .Err(E_INVALIDARG) }
+    if e.closed || e.externally_closed || e.sock == INVALID_SOCKET { return .Err(E_HANDLE) }
+    let id = e.id
+    let sock = e.sock
+    let listening = e.listening
+    let bound = e.bound_local.clone()
+    match verify_raw_loopback_sock(sock, SOCK_STREAM, bound, false) {
+        .Ok(actual) => .Ok((id, sock, listening, move actual))
+        .Err(hr) => {
+            mark_listener_ext_closed_if_notsock(mut state, base)
+            .Err(hr)
+        }
+    }
+}
+
+/// Host completion hook for a pending `submit_accept_op(op_id, ...)`.
+pub fn complete_accept_op(
+    mut state: MfplatBState, op_id: u64, accepted_sock: u64, status: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(result_va) = state.accept_op_by_id.remove(op_id) else {
+        if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+        }
+        return E_INVALIDARG
+    }
+    let .Some(op) = state.accept_ops.remove(result_va) else {
+        if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+        }
+        return E_INVALIDARG
+    }
+    let callback_va = op.callback_va
+    let generation = op.generation
+    if op.phase is .Pending {
+        release_io_permit(mut state, 0u64)
+        if status < 0i32 || accepted_sock == INVALID_SOCKET {
+            if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+                let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+            }
+            op.phase = .ReadyErr(if status < 0i32 { status } else { E_FAIL })
+        } else {
+            let peer_ok = match MfplatBHost.wsa_getpeername(accepted_sock) {
+                .Ok(pb) => match parse_sockaddr_bytes(pb.view_of()) {
+                    .Ok(p) => sockaddr_is_loopback(p)
+                    .Err(_) => false
+                }
+                .Err(_) => false
+            }
+            if !peer_ok {
+                let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                op.phase = .ReadyErr(hresult_from_win32(WSAEACCES))
+            } else {
+                let _ = MfplatBHost.wsa_ioctlsocket_u32(accepted_sock, FIONBIO_I32, 1u32)
+                match MfplatBHost.wsa_getsockname(accepted_sock) {
+                    .Ok(lb) => match parse_sockaddr_bytes(lb.view_of()) {
+                        .Ok(b) => {
+                            if !sockaddr_is_loopback(b) || b.family != op.family {
+                                let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                                op.phase = .ReadyErr(hresult_from_win32(WSAEACCES))
+                            } else {
+                                let wrc = MfplatBHost.wsa_startup()
+                                if wrc != 0u32 {
+                                    let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                                    op.phase = .ReadyErr(hresult_from_win32(wrc))
+                                } else {
+                                    op.bound_local = move b
+                                    op.wsa_held = true
+                                    op.phase = .ReadyOk { sock: accepted_sock }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                            op.phase = .ReadyErr(hresult_from_win32(WSAEACCES))
+                        }
+                    }
+                    .Err(code) => {
+                        let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                        op.phase = .ReadyErr(hresult_from_win32(code))
+                    }
+                }
+            }
+        }
+    }
+    let final_status: i32 = match op.phase {
+        .ReadyOk { .. } => S_OK
+        .ReadyErr(hr) => hr
+        _ => status
+    }
+    state.accept_ops.insert(result_va, move op)
+    let hr = publish_and_invoke_host(state, result_va, callback_va, final_status, 0u32, generation)
+    com_release(mut state, result_va)
+    hr
+}
+
+/// Clean up an unconsumed `ISocketListener` accept op when its `IMFAsyncResult`
+/// is destroyed.
+pub fn release_accept_op(
+    mut state: MfplatBState, result_va: u64
+) needs { MfplatBHost } {
+    if state.accept_ops.remove(result_va) is .Some(op) {
+        let _ = state.accept_op_by_id.remove(op.op_id)
+        match op.phase {
+            .Pending => release_io_permit(mut state, 0u64)
+            .ReadyOk { sock } => {
+                if sock != INVALID_SOCKET {
+                    let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+                    let _ = MfplatBHost.wsa_closesocket(sock)
+                }
+                if op.wsa_held { MfplatBHost.wsa_cleanup() }
+            }
+            .ReadyErr(_) | .Consumed => {}
+        }
+    }
+}
+
+priv fn listener_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            // Retail CSocketListener::QueryInterface always nulls *ppv and returns E_NOINTERFACE.
+            if a.r8 == 0u64 || !writable_bytes(a.r8, 8u64) { return res_i32(E_POINTER) }
+            write_null_out(a.r8)
+            if base == 0u64 || (base % 8u64) != 0u64 || !state.listeners.contains(base) {
+                return res_i32(E_INVALIDARG)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(e) = state.listeners.remove(base) else { return res_u32(0u32) }
+            let next = sat_add32(e.refs, 1u32)
+            e.refs = next
+            state.listeners.insert(base, move e)
+            res_u32(next)
+        }
+        2u64 => {
+            let .Some(e) = state.listeners.remove(base) else { return res_u32(0u32) }
+            if e.refs <= 1u32 {
+                if !e.closed && !e.externally_closed && e.sock != INVALID_SOCKET {
+                    let _ = MfplatBHost.wsa_closesocket(e.sock)
+                }
+                if e.wsa_held { MfplatBHost.wsa_cleanup() }
+                free_scratch(mut state, base)
+                return res_u32(0u32)
+            }
+            let left = e.refs - 1u32
+            e.refs = left
+            state.listeners.insert(base, move e)
+            res_u32(left)
+        }
+        3u64 => {
+            let (_, sock, _, _) = match verify_listener_live(mut state, base) {
+                .Ok(v) => move v
+                .Err(hr) => return res_i32(hr)
+            }
+            let backlog = min_u32(a.u32(1u64), std.i32.MAX.cast_unsigned()).cast_signed()
+            if MfplatBHost.wsa_listen(sock, backlog) == SOCKET_ERROR {
+                return res_i32(wsa_last_hr())
+            }
+            if state.listeners.remove(base) is .Some(e) {
+                e.listening = true
+                state.listeners.insert(base, move e)
+            }
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(generation) = MfplatBHost.active_generation() else { return res_i32(MF_E_SHUTDOWN) }
+            let (lid, sock, listening, bound) = match verify_listener_live(mut state, base) {
+                .Ok(v) => move v
+                .Err(hr) => return res_i32(hr)
+            }
+            if !listening { return res_i32(hresult_from_win32(WSAEINVAL)) }
+            let cb_hr = validate_async_callback(state, a.rdx)
+            if cb_hr < 0i32 { return res_i32(cb_hr) }
+            let st_hr = validate_optional_unknown(state, a.r8)
+            if st_hr < 0i32 { return res_i32(st_hr) }
+            let p_hr = acquire_io_permit(mut state, 0u64)
+            if p_hr < 0i32 { return res_i32(p_hr) }
+            let (ar_hr, result_va) = MfplatBHost.mf_create_async_result(0u64, a.rdx, a.r8)
+            if ar_hr < 0i32 || result_va == 0u64 {
+                release_io_permit(mut state, 0u64)
+                return res_i32(if ar_hr < 0i32 { ar_hr } else { E_FAIL })
+            }
+            if !MfplatBHost.is_native_async_result(result_va) || state.accept_ops.contains(result_va) {
+                com_release(mut state, result_va)
+                release_io_permit(mut state, 0u64)
+                return res_i32(E_FAIL)
+            }
+            let op_id = alloc_id(mut state)
+            let fam = bound.family
+            state.accept_ops.insert(result_va, AcceptOpEntry {
+                op_id,
+                listener_id: lid,
+                callback_va: a.rdx,
+                generation,
+                family: fam,
+                bound_local: move bound,
+                wsa_held: false,
+                phase: .Pending,
+            })
+            state.accept_op_by_id.insert(op_id, result_va)
+            let sub_hr = MfplatBHost.submit_accept_op(op_id, sock, fam, generation)
+            if sub_hr < 0i32 {
+                release_accept_op(mut state, result_va)
+                com_release(mut state, result_va)
+                return res_i32(sub_hr)
+            }
+            res_i32(S_OK)
+        }
+        5u64 => {
+            let result_va = a.rdx
+            let out_va = a.r8
+            if out_va == 0u64 { return res_i32(E_INVALIDARG) }
+            if !writable_bytes(out_va, 8u64) { return res_i32(E_POINTER) }
+            write_null_out(out_va)
+            let .Some(le) = state.listeners.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let lid = le.id
+            let closed = le.closed
+            if result_va == 0u64 || !state.accept_ops.contains(result_va) { return res_i32(E_INVALIDARG) }
+            let .Some(pin) = com_retain(mut state, result_va) else { return res_i32(E_INVALIDARG) }
+            let .Some(op) = state.accept_ops.remove(result_va) else {
+                com_release(mut state, pin)
+                return res_i32(E_INVALIDARG)
+            }
+            if op.listener_id != lid {
+                state.accept_ops.insert(result_va, move op)
+                com_release(mut state, pin)
+                return res_i32(E_INVALIDARG)
+            }
+            let taken = op.phase
+            let bound_local = op.bound_local.clone()
+            let wsa_held = op.wsa_held
+            match taken {
+                .Pending | .Consumed => {
+                    state.accept_ops.insert(result_va, move op)
+                    com_release(mut state, pin)
+                    return res_i32(MF_E_INVALIDREQUEST)
+                }
+                .ReadyOk { .. } | .ReadyErr(_) => {
+                    op.phase = .Consumed
+                    op.wsa_held = false
+                    state.accept_ops.insert(result_va, move op)
+                }
+            }
+            com_release(mut state, pin)
+            match taken {
+                .ReadyOk { sock } => {
+                    if closed {
+                        let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+                        let _ = MfplatBHost.wsa_closesocket(sock)
+                        if wsa_held { MfplatBHost.wsa_cleanup() }
+                        return res_i32(E_HANDLE)
+                    }
+                    if verify_raw_loopback_sock(sock, SOCK_STREAM, bound_local, true) is .Err(hr) {
+                        let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+                        let _ = MfplatBHost.wsa_closesocket(sock)
+                        if wsa_held { MfplatBHost.wsa_cleanup() }
+                        return res_i32(hr)
+                    }
+                    if !wsa_held {
+                        let _ = MfplatBHost.wsa_shutdown(sock, SD_BOTH)
+                        let _ = MfplatBHost.wsa_closesocket(sock)
+                        return res_i32(E_FAIL)
+                    }
+                    match create_mf_socket_from_existing(
+                        mut state, sock, IPPROTO_TCP, SOCK_STREAM, 0u32, move bound_local, true,
+                    ) {
+                        .Ok(obj) => {
+                            let _ = guest_wr_u64(out_va, obj)
+                            res_i32(S_OK)
+                        }
+                        .Err(hr) => res_i32(hr)
+                    }
+                }
+                .ReadyErr(hr) => res_i32(if closed { E_HANDLE } else { hr })
+                _ => res_i32(MF_E_INVALIDREQUEST)
+            }
+        }
+        6u64 => {
+            let .Some(e) = state.listeners.remove(base) else { return res_i32(E_INVALIDARG) }
+            let sock = e.sock
+            let should_close = !e.closed && !e.externally_closed && sock != INVALID_SOCKET
+            e.closed = true
+            e.sock = INVALID_SOCKET
+            state.listeners.insert(base, move e)
+            if should_close { let _ = MfplatBHost.wsa_closesocket(sock) }
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if !state.listeners.contains(base) { return res_i32(E_INVALIDARG) }
+            if a.r8 == 0u64 || a.r9 == 0u64 { return res_i32(E_INVALIDARG) }
+            if !writable_bytes(a.r9, 4u64) { return res_i32(E_POINTER) }
+            if a.u32(1u64) != 0u32 {
+                let _ = guest_wr_u32(a.r9, 0u32)
+                return res_i32(hresult_from_win32(ERROR_NOT_SUPPORTED))
+            }
+            if (guest_rd_u32(a.r9) ?? 0u32) < SOCKADDR_STORAGE_SIZE.to_u32() {
+                let _ = guest_wr_u32(a.r9, SOCKADDR_STORAGE_SIZE.to_u32())
+                return res_i32(STRSAFE_E_INSUFFICIENT_BUFFER)
+            }
+            if !writable_bytes(a.r8, SOCKADDR_STORAGE_SIZE) { return res_i32(E_POINTER) }
+            if spans_overlap(a.r8, SOCKADDR_STORAGE_SIZE, a.r9, 4u64) { return res_i32(E_INVALIDARG) }
+            let (_, _, _, actual) = match verify_listener_live(mut state, base) {
+                .Ok(v) => move v
+                .Err(hr) => {
+                    let _ = guest_wr_u32(a.r9, SOCKADDR_STORAGE_SIZE.to_u32())
+                    return res_i32(hr)
+                }
+            }
+            let _ = guest_wr_u32(a.r9, SOCKADDR_STORAGE_SIZE.to_u32())
+            let _ = guest_write_slice(a.r8, actual.raw.view_of())
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI MFCreateSocketListener(int fUseSocketSvc, const SOCKADDR_STORAGE *pLocalAddr, ISocketListener **ppListener)`.
+pub fn mf_create_socket_listener(
+    mut state: MfplatBState, _use_svc: i32, local_addr_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if ensure_socket_platform_started() is .Err(hr) { return hr }
+    if local_addr_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let local = match read_sockaddr_guest(local_addr_va) {
+        .Ok(a) => move a
+        .Err(hr) => return hr
+    }
+    if !sockaddr_is_loopback(local) { return hresult_from_win32(WSAEACCES) }
+    let wrc = MfplatBHost.wsa_startup()
+    if wrc != 0u32 { return hresult_from_win32(wrc) }
+    let sock = MfplatBHost.wsa_socket(local.family.to_i32(), SOCK_STREAM, IPPROTO_TCP, WSA_FLAG_OVERLAPPED)
+    if sock == INVALID_SOCKET {
+        let hr = wsa_last_hr()
+        MfplatBHost.wsa_cleanup()
+        return hr
+    }
+    // Retail CSocketListener::_Init sets SO_REUSEADDR = 0.
+    if MfplatBHost.wsa_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, u32_le_bytes(0u32)) == SOCKET_ERROR {
+        let hr = wsa_last_hr()
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return hr
+    }
+    let bind_slice = local.raw.slice(0u64, local.len)
+    if MfplatBHost.wsa_bind(sock, bind_slice.view_of()) == SOCKET_ERROR {
+        let hr = wsa_last_hr()
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return hr
+    }
+    let _ = MfplatBHost.wsa_ioctlsocket_u32(sock, FIONBIO_I32, 1u32)
+    let bound_raw = match MfplatBHost.wsa_getsockname(sock) {
+        .Ok(b) => move b
+        .Err(code) => {
+            let _ = MfplatBHost.wsa_closesocket(sock)
+            MfplatBHost.wsa_cleanup()
+            return hresult_from_win32(code)
+        }
+    }
+    let bound = match parse_sockaddr_bytes(bound_raw.view_of()) {
+        .Ok(b) => move b
+        .Err(_) => {
+            let _ = MfplatBHost.wsa_closesocket(sock)
+            MfplatBHost.wsa_cleanup()
+            return hresult_from_win32(WSAEACCES)
+        }
+    }
+    if !sockaddr_is_loopback(bound) || bound.family != local.family {
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return hresult_from_win32(WSAEACCES)
+    }
+    if !ensure_vtables(mut state) {
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return E_OUTOFMEMORY
+    }
+    let shell = alloc_shell_1(mut state, state.vtables.listener)
+    if shell == 0u64 {
+        let _ = MfplatBHost.wsa_closesocket(sock)
+        MfplatBHost.wsa_cleanup()
+        return E_OUTOFMEMORY
+    }
+    let id = alloc_id(mut state)
+    state.listeners.insert(shell, ListenerEntry {
+        id,
+        refs: 1u32,
+        sock,
+        listening: false,
+        closed: false,
+        externally_closed: false,
+        bound_local: move bound,
+        wsa_held: true,
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}

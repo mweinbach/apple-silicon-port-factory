@@ -1,0 +1,759 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/mft_enum.rs.
+// Registration, registry queries, plug-in ordering, and CLSID activation adapted
+// from Wine 12.0-rc2 dlls/mfplat/main.c, Copyright 2014 Austin English,
+// LGPL-2.1-or-later.
+
+/// MFT registration and enumeration (`MFTRegister`, `MFTUnregister`,
+/// `MFTRegisterLocalByCLSID`, `MFTUnregisterLocal`, `MFTUnregisterLocalByCLSID`,
+/// `MFTGetInfo`, `MFTEnum`, `MFTEnum2`).
+namespace win32_mfplat_b
+
+priv const MFT_RESTRICTED_POLICY_BITS: u32 = 0x80u32 | 0x100u32 | 0x200u32
+priv const MFT_MODELS: u32 = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE
+priv const HKCR_TRANSFORMS: str = "MediaFoundation\\Transforms"
+priv const HKCR_CATEGORIES: str = "MediaFoundation\\Transforms\\Categories"
+priv const REG_SZ: u32 = 1u32
+priv const REG_BINARY: u32 = 3u32
+priv const REG_DWORD: u32 = 4u32
+
+priv fn with_default_model(flags: u32) -> u32 {
+    if (flags & MFT_MODELS) == 0u32 { flags | MFT_ENUM_FLAG_SYNCMFT } else { flags }
+}
+
+priv fn type_info_matches(list: [MftRegisterTypeInfo], filter: MftRegisterTypeInfo) -> bool {
+    for t in list {
+        if t == filter { return true }
+    }
+    false
+}
+
+priv fn read_type_info(
+    ptr: u64
+) -> Result<Option<MftRegisterTypeInfo>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if ptr == 0u64 { return .Ok(.None) }
+    if !readable_bytes(ptr, 32u64) { return .Err(E_POINTER) }
+    let .Some(major) = guest_read_guid(ptr) else { return .Err(E_POINTER) }
+    let .Some(sub) = guest_read_guid(ptr + 16u64) else { return .Err(E_POINTER) }
+    .Ok(.Some(MftRegisterTypeInfo { guid_major_type: major, guid_subtype: sub }))
+}
+
+priv fn copy_type_infos(
+    count: u32, ptr: u64
+) -> Result<Vec<MftRegisterTypeInfo>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if count != 0u32 && ptr == 0u64 { return .Err(E_INVALIDARG) }
+    if checked_mul32(count, 32u32).is_none() { return .Err(E_INVALIDARG) }
+    let out: Vec<MftRegisterTypeInfo> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        let .Some(off) = checked_mul64(i.to_u64(), 32u64) else { return .Err(E_INVALIDARG) }
+        let .Some(va) = checked_add64(ptr, off) else { return .Err(E_POINTER) }
+        match read_type_info(va) {
+            .Ok(.Some(ti)) => out.push(ti)
+            .Ok(.None) => return .Err(E_INVALIDARG)
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn encode_type_infos(types: [MftRegisterTypeInfo]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(types.len() * 32u64)
+    for t in types {
+        push_guid_le(mut out, t.guid_major_type)
+        push_guid_le(mut out, t.guid_subtype)
+    }
+    move out
+}
+
+priv fn decode_type_infos(data: [u8]) -> Vec<MftRegisterTypeInfo> {
+    let out: Vec<MftRegisterTypeInfo> = Vec.new()
+    if (data.len() % 32u64) != 0u64 { return move out }
+    let n = data.len() / 32u64
+    for i in 0u64..n {
+        let off = i * 32u64
+        out.push(MftRegisterTypeInfo {
+            guid_major_type: bytes_rd_guid(data, off)
+            guid_subtype: bytes_rd_guid(data, off + 16u64)
+        })
+    }
+    move out
+}
+
+priv fn mft_matches(
+    e: RegisteredMft, flags: u32, input: Option<MftRegisterTypeInfo>, output: Option<MftRegisterTypeInfo>
+) -> bool {
+    if (with_default_model(e.flags) & flags & MFT_MODELS) == 0u32 { return false }
+    let restricted = MFT_ENUM_FLAG_FIELDOFUSE | MFT_ENUM_FLAG_TRANSCODE_ONLY
+    if (e.flags & (std.u32.MAX ^ flags) & restricted) != 0u32 { return false }
+    if input is .Some(f) {
+        if !type_info_matches(e.input_types.view_of(), f) { return false }
+    }
+    if output is .Some(f) {
+        if !type_info_matches(e.output_types.view_of(), f) { return false }
+    }
+    true
+}
+
+/// Shared local registration helper (supports both `MFTRegisterLocal` and `MFTRegisterLocalByCLSID`).
+pub fn mft_register_local_impl(
+    mut state: MfplatBState,
+    factory_va: u64, clsid_va: u64, category_va: u64, name_va: u64,
+    flags: u32, in_count: u32, in_va: u64, out_count: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(category) = guest_read_guid(category_va) else { return E_INVALIDARG }
+    let key: LocalMftKey = if factory_va != 0u64 {
+        .Factory(factory_va)
+    } else if guest_read_guid(clsid_va) is .Some(id) {
+        .Clsid(id)
+    } else {
+        return E_FAIL
+    }
+    let input_types = match copy_type_infos(in_count, in_va) { .Ok(v) => move v, .Err(hr) => return hr }
+    let output_types = match copy_type_infos(out_count, out_va) { .Ok(v) => move v, .Err(hr) => return hr }
+    let friendly_name = if name_va == 0u64 {
+        ""
+    } else {
+        let u = read_wide_units_z(name_va, DEFAULT_MAX_STR_LEN)
+        units_to_str_lossy(u.view_of())
+    }
+    let clsid = GUID_ZERO
+    let held_fac: u64 = 0u64
+    match key {
+        .Clsid(id) => { clsid = id }
+        .Factory(fv) => {
+            if com_retain(mut state, fv).is_none() { return E_INVALIDARG }
+            held_fac = fv
+        }
+    }
+    let entry = LocalMftEntry {
+        key
+        mft: RegisteredMft {
+            clsid, category, has_adapter: false,
+            adapter_luid: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            friendly_name, flags: with_default_model(flags),
+            input_types: move input_types, output_types: move output_types,
+            factory_va: held_fac,
+        }
+    }
+    let prev_fac: u64 = 0u64
+    let idx: Option<u64> = .None
+    for i in 0u64..state.local_mfts.len() {
+        if state.local_mfts[i].key == key {
+            idx = .Some(i)
+            break
+        }
+    }
+    if idx is .Some(i) {
+        if (try state.local_mfts.remove(i)) is .Ok(old) {
+            prev_fac = old.mft.factory_va
+        }
+    }
+    state.local_mfts.push(move entry)
+    com_release(mut state, prev_fac)
+    S_OK
+}
+
+/// `HRESULT WINAPI MFTRegisterLocalByCLSID(...)`.
+pub fn mf_mft_register_local_by_clsid(
+    mut state: MfplatBState,
+    clsid_va: u64, category_va: u64, name_va: u64,
+    flags: u32, in_count: u32, in_va: u64, out_count: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    mft_register_local_impl(mut state, 0u64, clsid_va, category_va, name_va, flags, in_count, in_va, out_count, out_va)
+}
+
+priv fn unregister_local(
+    mut state: MfplatBState, target: Option<LocalMftKey>
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if target is .Some(k) {
+        let idx: Option<u64> = .None
+        for i in 0u64..state.local_mfts.len() {
+            if state.local_mfts[i].key == k {
+                idx = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = idx else { return HRESULT_NOT_FOUND }
+        if (try state.local_mfts.remove(i)) is .Ok(old) {
+            com_release(mut state, old.mft.factory_va)
+        }
+        return S_OK
+    }
+    let facs: Vec<u64> = Vec.new()
+    for e in state.local_mfts {
+        if e.mft.factory_va != 0u64 { facs.push(e.mft.factory_va) }
+    }
+    state.local_mfts.clear()
+    for f in facs { com_release(mut state, f) }
+    S_OK
+}
+
+/// `HRESULT WINAPI MFTUnregisterLocal(IClassFactory *pClassFactory)`.
+pub fn mf_mft_unregister_local(
+    mut state: MfplatBState, factory_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if factory_va == 0u64 {
+        unregister_local(mut state, .None)
+    } else {
+        unregister_local(mut state, .Some(.Factory(factory_va)))
+    }
+}
+
+/// `HRESULT WINAPI MFTUnregisterLocalByCLSID(CLSID clsidMFT)`.
+pub fn mf_mft_unregister_local_by_clsid(
+    mut state: MfplatBState, clsid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
+    unregister_local(mut state, .Some(.Clsid(clsid)))
+}
+
+// ---------------------------------------------------------------------------
+// HKCR Virtual Registry helpers
+// ---------------------------------------------------------------------------
+
+priv fn reg_path_2(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push("\\")
+    s.push(b)
+    move s
+}
+
+priv fn reg_path_3(a: str, b: str, c: str) -> str {
+    let s = reg_path_2(a, b)
+    s.push("\\")
+    s.push(c)
+    move s
+}
+
+priv fn reg_enum_guid_subkeys(key: u64) -> Result<Vec<Guid>, i32> needs { MfplatBHost } {
+    let out: Vec<Guid> = Vec.new()
+    let idx: u32 = 0u32
+    loop {
+        match MfplatBHost.hkcr_enum_subkey(key, idx) {
+            .Ok(name) => {
+                if name.len() == 36u64 {
+                    if parse_guid_str(name) is .Some(g) { out.push(g) }
+                }
+            }
+            .NoMoreItems => break
+            .Err(code) => {
+                if code == ERROR_NO_MORE_ITEMS { break }
+                if code != ERROR_MORE_DATA { return .Err(hresult_from_win32(code)) }
+            }
+        }
+        if idx == std.u32.MAX { break }
+        idx += 1u32
+    }
+    .Ok(move out)
+}
+
+priv fn reg_read_kind(key: u64, name: str, kind: u32) -> Result<Vec<u8>, i32> needs { MfplatBHost } {
+    match MfplatBHost.hkcr_query_value(key, name) {
+        .Ok { kind: k, data } => if k == kind { .Ok(move data) } else { .Ok(Vec.new()) }
+        .NotFound => .Ok(Vec.new())
+        .Err(code) => if code == ERROR_FILE_NOT_FOUND { .Ok(Vec.new()) } else { .Err(hresult_from_win32(code)) }
+    }
+}
+
+priv fn reg_read_name_units(key: u64) -> Result<Vec<u16>, i32> needs { MfplatBHost } {
+    let data = match reg_read_kind(key, "", REG_SZ) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let out: Vec<u16> = Vec.new()
+    if (data.len() % 2u64) == 0u64 && !data.is_empty() {
+        let i: u64 = 0u64
+        while i + 2u64 <= data.len() {
+            let c = bytes_rd_u16(data.view_of(), i)
+            if c == 0u16 { break }
+            out.push(c)
+            i += 2u64
+        }
+        out.push(0u16)
+    }
+    .Ok(move out)
+}
+
+priv struct MftSelection {
+    entry: RegisteredMft
+    local: bool
+    has_merit: bool
+    merit: u32
+}
+
+priv fn registered_entries(category: Guid, include_meta: bool) -> Result<Vec<MftSelection>, i32> needs { MfplatBHost } {
+    let cat_path = reg_path_2(HKCR_CATEGORIES, format_guid_lower(category))
+    let cat_key = match MfplatBHost.hkcr_open(cat_path, false) {
+        .Ok(k) => k
+        .Err(c) => return .Err(hresult_from_win32(c))
+    }
+    let ids_res = reg_enum_guid_subkeys(cat_key)
+    MfplatBHost.hkcr_close(cat_key)
+    let ids = match ids_res { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let out: Vec<MftSelection> = Vec.new()
+    for clsid in ids {
+        let tpath = reg_path_2(HKCR_TRANSFORMS, format_guid_lower(clsid))
+        let tkey = match MfplatBHost.hkcr_open(tpath, false) {
+            .Ok(k) => k
+            .Err(c) => {
+                if c == ERROR_FILE_NOT_FOUND { continue }
+                return .Err(hresult_from_win32(c))
+            }
+        }
+        let f_res = reg_read_kind(tkey, "MFTFlags", REG_DWORD)
+        let n_res = reg_read_name_units(tkey)
+        let i_res = reg_read_kind(tkey, "InputTypes", REG_BINARY)
+        let o_res = reg_read_kind(tkey, "OutputTypes", REG_BINARY)
+        let a_res: Result<Vec<u8>, i32> = if include_meta { reg_read_kind(tkey, "Attributes", REG_BINARY) } else { .Ok(Vec.new()) }
+        MfplatBHost.hkcr_close(tkey)
+        let fbytes = match f_res { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let nunits = match n_res { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let ibytes = match i_res { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let obytes = match o_res { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let abytes = match a_res { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        let flags: u32 = if fbytes.len() == 4u64 { bytes_rd_u32(fbytes.view_of(), 0u64) } else { 0u32 }
+        if !nunits.is_empty() && nunits[nunits.len() - 1u64] == 0u16 {
+            let _ = (try nunits.pop()).is_ok()
+        }
+        let friendly_name = units_to_str_lossy(nunits.view_of())
+        let has_merit = false
+        let merit: u32 = 0u32
+        let has_adapter = false
+        let adapter_luid: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        if include_meta && !abytes.is_empty() {
+            match decode_attr_blob(abytes.view_of(), false) {
+                .Ok(items) => {
+                    for it in items {
+                        if it.key == MFT_CODEC_MERIT_ATTRIBUTE {
+                            if it.value is .Uint32(mv) {
+                                has_merit = true
+                                merit = mv
+                            }
+                        } else if it.key == MFT_ENUM_ADAPTER_LUID && (flags & MFT_ENUM_FLAG_HARDWARE) != 0u32 {
+                            if it.value is .Blob(lb) {
+                                if lb.len() == 8u64 {
+                                    has_adapter = true
+                                    adapter_luid = [lb[0u64], lb[1u64], lb[2u64], lb[3u64],
+                                                    lb[4u64], lb[5u64], lb[6u64], lb[7u64]]
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(hr) => {
+                    if hr == E_OUTOFMEMORY { return .Err(E_OUTOFMEMORY) }
+                }
+            }
+        }
+        out.push(MftSelection {
+            entry: RegisteredMft {
+                clsid, category, has_adapter, adapter_luid, friendly_name, flags,
+                input_types: decode_type_infos(ibytes.view_of()),
+                output_types: decode_type_infos(obytes.view_of()),
+                factory_va: 0u64,
+            }
+            local: false
+            has_merit
+            merit
+        })
+    }
+    .Ok(move out)
+}
+
+/// 9-arg `MFTRegister`.
+pub fn mf_mft_register(
+    mut state: MfplatBState,
+    clsid_va: u64, category_va: u64, name_va: u64, flags: u32,
+    in_count: u32, in_va: u64, out_count: u32, out_va: u64, attrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
+    let .Some(category) = guest_read_guid(category_va) else { return E_POINTER }
+    if name_va == 0u64 { return E_INVALIDARG }
+    let name_units = read_wide_units_z(name_va, DEFAULT_MAX_STR_LEN)
+    if name_units.len() == DEFAULT_MAX_STR_LEN { return E_INVALIDARG }
+    let in_types = if in_va == 0u64 {
+        Vec.new()
+    } else {
+        match copy_type_infos(in_count, in_va) { .Ok(v) => move v, .Err(hr) => return hr }
+    }
+    let out_types = if out_va == 0u64 {
+        Vec.new()
+    } else {
+        match copy_type_infos(out_count, out_va) { .Ok(v) => move v, .Err(hr) => return hr }
+    }
+    let attr_bytes: Vec<u8> = if attrs_va == 0u64 {
+        Vec.new()
+    } else {
+        match snapshot_attr_blob(mut state, attrs_va) { .Ok(b) => move b, .Err(hr) => return hr }
+    }
+    let id = format_guid_lower(clsid)
+    let tkey = match MfplatBHost.hkcr_open(reg_path_2(HKCR_TRANSFORMS, id), true) {
+        .Ok(k) => k
+        .Err(c) => return hresult_from_win32(c)
+    }
+    let name_raw = units_to_bytes_le(name_units.view_of(), true)
+    let err = MfplatBHost.hkcr_set_value(tkey, "", REG_SZ, name_raw.view_of())
+    if err == 0u32 && !in_types.is_empty() {
+        let b = encode_type_infos(in_types.view_of())
+        err = MfplatBHost.hkcr_set_value(tkey, "InputTypes", REG_BINARY, b.view_of())
+    }
+    if err == 0u32 && !out_types.is_empty() {
+        let b = encode_type_infos(out_types.view_of())
+        err = MfplatBHost.hkcr_set_value(tkey, "OutputTypes", REG_BINARY, b.view_of())
+    }
+    if err == 0u32 && !attr_bytes.is_empty() {
+        err = MfplatBHost.hkcr_set_value(tkey, "Attributes", REG_BINARY, attr_bytes.view_of())
+    }
+    if err == 0u32 && flags != 0u32 {
+        let fb: Vec<u8> = Vec.with_capacity(4u64)
+        push_u32_le(mut fb, flags)
+        err = MfplatBHost.hkcr_set_value(tkey, "MFTFlags", REG_DWORD, fb.view_of())
+    }
+    MfplatBHost.hkcr_close(tkey)
+    if err != 0u32 { return hresult_from_win32(err) }
+    match MfplatBHost.hkcr_open(reg_path_3(HKCR_CATEGORIES, format_guid_lower(category), id), true) {
+        .Ok(ck) => {
+            MfplatBHost.hkcr_close(ck)
+            S_OK
+        }
+        .Err(c) => hresult_from_win32(c)
+    }
+}
+
+/// `HRESULT WINAPI MFTUnregister(CLSID clsidMFT)`.
+pub fn mf_mft_unregister(clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
+    let id = format_guid_lower(clsid)
+    let del_err = MfplatBHost.hkcr_delete(reg_path_2(HKCR_TRANSFORMS, id))
+    if del_err != 0u32 && del_err != ERROR_FILE_NOT_FOUND { return hresult_from_win32(del_err) }
+    let cats_key = match MfplatBHost.hkcr_open(HKCR_CATEGORIES, false) {
+        .Ok(k) => k
+        .Err(c) => {
+            if c == ERROR_FILE_NOT_FOUND { return S_OK }
+            return hresult_from_win32(c)
+        }
+    }
+    let cats_res = reg_enum_guid_subkeys(cats_key)
+    MfplatBHost.hkcr_close(cats_key)
+    let cats = match cats_res { .Ok(v) => move v, .Err(hr) => return hr }
+    for cat in cats {
+        let e = MfplatBHost.hkcr_delete(reg_path_3(HKCR_CATEGORIES, format_guid_lower(cat), id))
+        if e != 0u32 && e != ERROR_FILE_NOT_FOUND { return hresult_from_win32(e) }
+    }
+    S_OK
+}
+
+/// 7-arg `MFTGetInfo`.
+pub fn mf_mft_get_info(
+    mut state: MfplatBState,
+    clsid_va: u64, name_out: u64, in_out: u64, in_count_out: u64,
+    out_out: u64, out_count_out: u64, attrs_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(clsid) = guest_read_guid(clsid_va) else { return E_POINTER }
+    if (in_out != 0u64 && in_count_out == 0u64) || (out_out != 0u64 && out_count_out == 0u64) {
+        return E_INVALIDARG
+    }
+    let tkey = match MfplatBHost.hkcr_open(reg_path_2(HKCR_TRANSFORMS, format_guid_lower(clsid)), false) {
+        .Ok(k) => k
+        .Err(c) => return hresult_from_win32(c)
+    }
+    let n_res: Result<Vec<u16>, i32> = if name_out != 0u64 { reg_read_name_units(tkey) } else { .Ok(Vec.new()) }
+    let i_res: Result<Vec<u8>, i32> = if in_out != 0u64 { reg_read_kind(tkey, "InputTypes", REG_BINARY) } else { .Ok(Vec.new()) }
+    let o_res: Result<Vec<u8>, i32> = if out_out != 0u64 { reg_read_kind(tkey, "OutputTypes", REG_BINARY) } else { .Ok(Vec.new()) }
+    let a_res: Result<Vec<u8>, i32> = if attrs_out != 0u64 { reg_read_kind(tkey, "Attributes", REG_BINARY) } else { .Ok(Vec.new()) }
+    MfplatBHost.hkcr_close(tkey)
+    let nunits = match n_res { .Ok(v) => move v, .Err(hr) => return hr }
+    let ibytes = match i_res { .Ok(v) => move v, .Err(hr) => return hr }
+    let obytes = match o_res { .Ok(v) => move v, .Err(hr) => return hr }
+    let abytes = match a_res { .Ok(v) => move v, .Err(hr) => return hr }
+    let in_types = decode_type_infos(ibytes.view_of())
+    let out_types = decode_type_infos(obytes.view_of())
+    let name_ptr: u64 = 0u64
+    let in_ptr: u64 = 0u64
+    let out_ptr: u64 = 0u64
+    if name_out != 0u64 && !nunits.is_empty() {
+        let raw = units_to_bytes_le(nunits.view_of(), false)
+        match task_mem_copy(mut state, raw.view_of()) {
+            .Ok(p) => { name_ptr = p }
+            .Err(hr) => return hr
+        }
+    }
+    if in_out != 0u64 && !in_types.is_empty() {
+        let raw = encode_type_infos(in_types.view_of())
+        match task_mem_copy(mut state, raw.view_of()) {
+            .Ok(p) => { in_ptr = p }
+            .Err(hr) => {
+                task_mem_free(mut state, name_ptr)
+                return hr
+            }
+        }
+    }
+    if out_out != 0u64 && !out_types.is_empty() {
+        let raw = encode_type_infos(out_types.view_of())
+        match task_mem_copy(mut state, raw.view_of()) {
+            .Ok(p) => { out_ptr = p }
+            .Err(hr) => {
+                task_mem_free(mut state, in_ptr)
+                task_mem_free(mut state, name_ptr)
+                return hr
+            }
+        }
+    }
+    if attrs_out != 0u64 {
+        let (ahr, aobj) = MfplatBHost.mf_create_attributes(0u32)
+        if ahr < 0i32 || aobj == 0u64 {
+            task_mem_free(mut state, out_ptr)
+            task_mem_free(mut state, in_ptr)
+            task_mem_free(mut state, name_ptr)
+            return if ahr < 0i32 { ahr } else { E_OUTOFMEMORY }
+        }
+        if !abytes.is_empty() {
+            let ihr = MfplatBHost.mf_init_attributes_from_blob(aobj, abytes.view_of())
+            if ihr < 0i32 {
+                com_release(mut state, aobj)
+                task_mem_free(mut state, out_ptr)
+                task_mem_free(mut state, in_ptr)
+                task_mem_free(mut state, name_ptr)
+                return ihr
+            }
+        }
+        let _ = guest_wr_u64(attrs_out, aobj)
+    }
+    if name_out != 0u64 { let _ = guest_wr_u64(name_out, name_ptr) }
+    if in_out != 0u64 { let _ = guest_wr_u64(in_out, in_ptr) }
+    if out_out != 0u64 { let _ = guest_wr_u64(out_out, out_ptr) }
+    if in_count_out != 0u64 { let _ = guest_wr_u32(in_count_out, in_types.len().to_u32()) }
+    if out_count_out != 0u64 { let _ = guest_wr_u32(out_count_out, out_types.len().to_u32()) }
+    S_OK
+}
+
+/// 7-arg `MFTEnum`.
+pub fn mf_mft_enum(
+    mut state: MfplatBState,
+    category_va: u64, _flags: u32, in_va: u64, out_va: u64,
+    _attrs_va: u64, clsids_out: u64, count_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if clsids_out == 0u64 || count_out == 0u64 { return E_INVALIDARG }
+    write_null_out(clsids_out)
+    let _ = guest_wr_u32(count_out, 0u32)
+    let .Some(category) = guest_read_guid(category_va) else { return E_POINTER }
+    let in_f = match read_type_info(in_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let out_f = match read_type_info(out_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let entries = match registered_entries(category, false) {
+        .Ok(v) => move v
+        .Err(hr) => return if hr == HR_FILE_NOT_FOUND { E_FAIL } else { hr }
+    }
+    let raw: Vec<u8> = Vec.new()
+    let n: u32 = 0u32
+    for sel in entries {
+        if mft_matches(sel.entry, MFT_ENUM_FLAG_SYNCMFT, in_f, out_f) {
+            push_guid_le(mut raw, sel.entry.clsid)
+            n += 1u32
+        }
+    }
+    let mem = match task_mem_copy(mut state, raw.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+    let _ = guest_wr_u64(clsids_out, mem)
+    let _ = guest_wr_u32(count_out, n)
+    S_OK
+}
+
+priv fn requested_adapter(
+    mut state: MfplatBState, attrs_va: u64, flags: u32
+) -> Result<Option<[u8; 8]>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if attrs_va == 0u64 { return .Ok(.None) }
+    let sc = alloc_scratch(mut state, 28u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(sc, MFT_ENUM_ADAPTER_LUID)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let _ = guest_wr_u32(sc + 24u64, 0u32)
+    let hr = com_call_slot3(mut state, attrs_va, 16u64, sc, sc + 16u64, sc + 24u64)
+    let data = guest_rd_u64(sc + 16u64) ?? 0u64
+    let sz = guest_rd_u32(sc + 24u64) ?? 0u32
+    free_scratch(mut state, sc)
+    if hr == MF_E_ATTRIBUTENOTFOUND { return .Ok(.None) }
+    if hr < 0i32 { return .Err(if hr == MF_E_INVALIDTYPE { E_INVALIDARG } else { hr }) }
+    let res: Result<Option<[u8; 8]>, i32> = if (flags & MFT_ENUM_FLAG_HARDWARE) == 0u32 || sz != 8u32 || data == 0u64 {
+        .Err(E_INVALIDARG)
+    } else if guest_read_vec(data, 8u64) is .Some(b) {
+        .Ok(.Some([b[0u64], b[1u64], b[2u64], b[3u64], b[4u64], b[5u64], b[6u64], b[7u64]]))
+    } else {
+        .Err(E_INVALIDARG)
+    }
+    task_mem_free(mut state, data)
+    res
+}
+
+priv fn guid_list_contains(list: [Guid], target: Guid) -> bool {
+    for g in list {
+        if g == target { return true }
+    }
+    false
+}
+
+priv fn mft_sel_comes_before(a: MftSelection, b: MftSelection, pref_in: [Guid], pref_out: [Guid]) -> bool {
+    if a.local != b.local { return a.local }
+    if a.has_merit != b.has_merit { return a.has_merit }
+    if a.has_merit && a.merit != b.merit { return a.merit > b.merit }
+    if !a.local {
+        let pa = guid_list_contains(pref_in, a.entry.clsid) || guid_list_contains(pref_out, a.entry.clsid)
+        let pb = guid_list_contains(pref_in, b.entry.clsid) || guid_list_contains(pref_out, b.entry.clsid)
+        if pa != pb { return pa }
+    }
+    false
+}
+
+priv fn create_mft_activate(
+    mut state: MfplatBState, sel: MftSelection
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let e = sel.entry
+    let kind: ActivateKind = if e.factory_va != 0u64 { .LocalFactory(e.factory_va) } else { .Transform }
+    let raw = create_activate_obj(mut state, kind)
+    if raw == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = S_OK
+    if sel.local && hr >= 0i32 { hr = attr_set_u32_any(mut state, raw, MFT_PROCESS_LOCAL_ATTRIBUTE, 1u32) }
+    if sel.has_merit && hr >= 0i32 { hr = attr_set_u32_any(mut state, raw, MFT_CODEC_MERIT_ATTRIBUTE, sel.merit) }
+    if !sel.local {
+        if !e.input_types.is_empty() && hr >= 0i32 {
+            let b = encode_type_infos(e.input_types.view_of())
+            hr = attr_set_blob_bytes_any(mut state, raw, MFT_INPUT_TYPES, b.view_of())
+        }
+        if !e.output_types.is_empty() && hr >= 0i32 {
+            let b = encode_type_infos(e.output_types.view_of())
+            hr = attr_set_blob_bytes_any(mut state, raw, MFT_OUTPUT_TYPES, b.view_of())
+        }
+    }
+    if e.has_adapter && hr >= 0i32 {
+        let ab: Vec<u8> = Vec.with_capacity(8u64)
+        for i in 0u64..8u64 { ab.push(e.adapter_luid[i]) }
+        hr = attr_set_blob_bytes_any(mut state, raw, MFT_ENUM_ADAPTER_LUID, ab.view_of())
+    }
+    if (!sel.local || e.factory_va == 0u64) && hr >= 0i32 {
+        hr = attr_set_guid_any(mut state, raw, MFT_TRANSFORM_CLSID_ATTRIBUTE, e.clsid)
+    }
+    if hr >= 0i32 { hr = attr_set_guid_any(mut state, raw, MF_TRANSFORM_CATEGORY_ATTRIBUTE, e.category) }
+    if hr >= 0i32 { hr = attr_set_u32_any(mut state, raw, MF_TRANSFORM_FLAGS_ATTRIBUTE, e.flags) }
+    if hr >= 0i32 { hr = attr_set_string_any(mut state, raw, MFT_FRIENDLY_NAME_ATTRIBUTE, e.friendly_name) }
+    if hr < 0i32 {
+        com_release(mut state, raw)
+        return .Err(hr)
+    }
+    .Ok(raw)
+}
+
+priv fn entry_matches_all(
+    e: RegisteredMft, cat: Guid, adapter: Option<[u8; 8]>, flags: u32,
+    in_f: Option<MftRegisterTypeInfo>, out_f: Option<MftRegisterTypeInfo>,
+) -> bool {
+    if e.category != cat { return false }
+    if adapter is .Some(luid) {
+        if (e.flags & MFT_ENUM_FLAG_HARDWARE) == 0u32 || !e.has_adapter { return false }
+        for i in 0u64..8u64 {
+            if e.adapter_luid[i] != luid[i] { return false }
+        }
+    }
+    mft_matches(e, flags, in_f, out_f)
+}
+
+/// 7-arg `MFTEnum2`.
+pub fn mf_mft_enum2(
+    mut state: MfplatBState,
+    category_va: u64, flags_in: u32, in_va: u64, out_va: u64,
+    attrs_va: u64, acts_out: u64, count_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if acts_out != 0u64 { write_null_out(acts_out) }
+    if count_out != 0u64 { let _ = guest_wr_u32(count_out, 0u32) }
+    if acts_out == 0u64 || count_out == 0u64 { return E_POINTER }
+    if category_va == 0u64 { return E_INVALIDARG }
+    if !readable_bytes(category_va, 16u64) { return E_POINTER }
+    let .Some(cat) = guest_read_guid(category_va) else { return E_POINTER }
+    let in_f = match read_type_info(in_va) { .Ok(v) => v, .Err(hr) => return hr }
+    let out_f = match read_type_info(out_va) { .Ok(v) => v, .Err(hr) => return hr }
+    if (flags_in & MFT_RESTRICTED_POLICY_BITS) != 0u32 { return E_NOTIMPL }
+    let adapter = match requested_adapter(mut state, attrs_va, flags_in) { .Ok(v) => v, .Err(hr) => return hr }
+    let flags = with_default_model(if flags_in == 0u32 {
+        MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    } else {
+        flags_in
+    })
+    let matches: Vec<MftSelection> = Vec.new()
+    for e in state.builtin_mfts {
+        if entry_matches_all(e, cat, adapter, flags, in_f, out_f) {
+            matches.push(MftSelection { entry: e.clone(), local: false, has_merit: false, merit: 0u32 })
+        }
+    }
+    match registered_entries(cat, true) {
+        .Ok(entries) => {
+            for sel in entries {
+                if entry_matches_all(sel.entry, cat, adapter, flags, in_f, out_f) {
+                    matches.push(sel.clone())
+                }
+            }
+        }
+        .Err(hr) => {
+            if hr != HR_FILE_NOT_FOUND { return hr }
+        }
+    }
+    if (flags & MFT_ENUM_FLAG_LOCALMFT) != 0u32 {
+        for le in state.local_mfts {
+            if entry_matches_all(le.mft, cat, adapter, flags, in_f, out_f) {
+                matches.push(MftSelection { entry: le.mft.clone(), local: true, has_merit: false, merit: 0u32 })
+            }
+        }
+    }
+    if (flags & MFT_ENUM_FLAG_SORTANDFILTER) != 0u32 {
+        let p0 = plugin_list_clone(state, 0u32) ?? PluginList {}
+        let kept: Vec<MftSelection> = Vec.new()
+        for sel in matches {
+            if sel.entry.factory_va != 0u64 || !guid_list_contains(p0.disabled.view_of(), sel.entry.clsid) {
+                kept.push(sel.clone())
+            }
+        }
+        matches = move kept
+        let pref_in = plugin_list_preferred_for(p0, in_f)
+        let pref_out: Vec<Guid> = if out_f is .Some(of) {
+            let p2 = plugin_list_clone(state, 2u32) ?? PluginList {}
+            plugin_list_preferred_for(p2, .Some(of))
+        } else {
+            Vec.new()
+        }
+        // Stable insertion sort preserving registration order on ties.
+        let i: u64 = 1u64
+        while i < matches.len() {
+            let j = i
+            while j > 0u64 {
+                let a = matches[j]
+                let b = matches[j - 1u64]
+                let swap = mft_sel_comes_before(
+                    MftSelection { entry: a.entry.clone(), local: a.local, has_merit: a.has_merit, merit: a.merit },
+                    MftSelection { entry: b.entry.clone(), local: b.local, has_merit: b.has_merit, merit: b.merit },
+                    pref_in.view_of(), pref_out.view_of(),
+                )
+                if !swap { break }
+                let tmp = MftSelection { entry: b.entry.clone(), local: b.local, has_merit: b.has_merit, merit: b.merit }
+                matches[j - 1u64] = MftSelection { entry: a.entry.clone(), local: a.local, has_merit: a.has_merit, merit: a.merit }
+                matches[j] = move tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    if matches.is_empty() { return S_OK }
+    if matches.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let .Some(byte_len) = checked_mul64(matches.len(), 8u64) else { return E_OUTOFMEMORY }
+    let acts: Vec<u64> = Vec.with_capacity(matches.len())
+    for sel in matches {
+        match create_mft_activate(mut state, sel) {
+            .Ok(a) => acts.push(a)
+            .Err(hr) => {
+                for p in acts { com_release(mut state, p) }
+                return hr
+            }
+        }
+    }
+    let arr = task_mem_alloc(mut state, byte_len)
+    if arr == 0u64 {
+        for p in acts { com_release(mut state, p) }
+        return E_OUTOFMEMORY
+    }
+    for i in 0u64..acts.len() { let _ = guest_wr_u64(arr + i * 8u64, acts[i]) }
+    let _ = guest_wr_u64(acts_out, arr)
+    let _ = guest_wr_u32(count_out, acts.len().to_u32())
+    S_OK
+}

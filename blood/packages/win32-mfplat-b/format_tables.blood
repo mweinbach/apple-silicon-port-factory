@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/format_helpers.rs.
+// Based on Wine 11.23 / 12.0-rc2 dlls/mfplat/mediatype.c
+// (Copyright 2017 Alistair Leslie-Hughes), dlls/mfplat/main.c
+// (Copyright 2014 Austin English), and dlls/mfplat/tests/mfplat.c
+// (Copyright 2015 Michael Müller), LGPL-2.1-or-later.
+
+/// Uncompressed video format tables, `YuvBlock` layout metadata, and DX9 <->
+/// DXGI format mapping (`MFMapDX9FormatToDXGIFormat`, `MFMapDXGIFormatToDX9Format`).
+namespace win32_mfplat_b
+
+pub const D3DFMT_R8G8B8: u32 = 20u32
+pub const D3DFMT_A8R8G8B8: u32 = 21u32
+pub const D3DFMT_X8R8G8B8: u32 = 22u32
+pub const D3DFMT_R5G6B5: u32 = 23u32
+pub const D3DFMT_X1R5G5B5: u32 = 24u32
+pub const D3DFMT_A2B10G10R10: u32 = 31u32
+pub const D3DFMT_A8B8G8R8: u32 = 32u32
+pub const D3DFMT_A2R10G10B10: u32 = 35u32
+pub const D3DFMT_P8: u32 = 41u32
+pub const D3DFMT_L8: u32 = 50u32
+pub const D3DFMT_D16: u32 = 80u32
+pub const D3DFMT_L16: u32 = 81u32
+pub const D3DFMT_A16B16G16R16F: u32 = 113u32
+pub const D3DFMT_A1: u32 = 118u32
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003u16
+pub const WAVE_FORMAT_MPEG_HEAAC: u16 = 0x1610u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+pub fn mediatype_guid(format: u32) -> Guid {
+    Guid {
+        d1: format
+        d2: 0x0000u16
+        d3: 0x0010u16
+        d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+    }
+}
+
+pub fn is_mediatype_base_guid(g: Guid) -> bool {
+    g.d2 == 0x0000u16 && g.d3 == 0x0010u16
+        && g.d4[0u64] == 0x80u8 && g.d4[1u64] == 0x00u8
+        && g.d4[2u64] == 0x00u8 && g.d4[3u64] == 0xAAu8
+        && g.d4[4u64] == 0x00u8 && g.d4[5u64] == 0x38u8
+        && g.d4[6u64] == 0x9Bu8 && g.d4[7u64] == 0x71u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct UncompressedVideoFormat {
+    pub subtype: Guid
+    pub bpp: u8
+    pub alignment: u8
+    pub bottom_up: bool
+    pub yuv: bool
+}
+
+priv const VIDEO_FORMATS: [UncompressedVideoFormat; 35] = [
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB1, bpp: 1u8, alignment: 0u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB4, bpp: 4u8, alignment: 0u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB24, bpp: 24u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_ARGB32, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB32, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB565, bpp: 16u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB555, bpp: 16u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_ABGR32, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_A2R10G10B10, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_A2B10G10R10, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_RGB8, bpp: 8u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_L8, bpp: 8u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_AYUV, bpp: 32u8, alignment: 3u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_I420, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_IMC1, bpp: 16u8, alignment: 3u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_IMC2, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_IMC3, bpp: 16u8, alignment: 3u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_IMC4, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_IYUV, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_NV11, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_NV12, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_P010, bpp: 24u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_D16, bpp: 16u8, alignment: 3u8, bottom_up: false, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_L16, bpp: 16u8, alignment: 3u8, bottom_up: false, yuv: false },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_UYVY, bpp: 16u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_YUY2, bpp: 16u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_YV12, bpp: 12u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_YVYU, bpp: 16u8, alignment: 0u8, bottom_up: false, yuv: true },
+    UncompressedVideoFormat { subtype: MF_VIDEO_FORMAT_A16B16G16R16F, bpp: 64u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MEDIASUBTYPE_RGB8, bpp: 8u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MEDIASUBTYPE_RGB565, bpp: 16u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MEDIASUBTYPE_RGB555, bpp: 16u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MEDIASUBTYPE_RGB24, bpp: 24u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MEDIASUBTYPE_RGB32, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+    UncompressedVideoFormat { subtype: MEDIASUBTYPE_ARGB32, bpp: 32u8, alignment: 3u8, bottom_up: true, yuv: false },
+]
+
+pub fn lookup_video_format(subtype: Guid) -> Option<UncompressedVideoFormat> {
+    for i in 0u64..35u64 {
+        if VIDEO_FORMATS[i].subtype == subtype { return .Some(VIDEO_FORMATS[i]) }
+    }
+    .None
+}
+
+pub fn checked_stride_for_format(format: UncompressedVideoFormat, width: u32) -> Option<u32> {
+    let w = width.to_u64()
+    let raw: u64 = if format.bpp < 8u8 {
+        let .Some(p) = checked_mul64(w, format.bpp.to_u64()) else { return .None }
+        p / 8u64
+    } else if format.subtype == MF_VIDEO_FORMAT_P010 {
+        let .Some(p) = checked_mul64(w, 2u64) else { return .None }
+        p
+    } else {
+        let align = format.alignment.to_u64()
+        let .Some(bytes) = checked_mul64(w, (format.bpp / 8u8).to_u64()) else { return .None }
+        let .Some(padded) = checked_add64(bytes, align) else { return .None }
+        padded & (std.u64.MAX ^ align)
+    }
+    if raw <= std.u32.MAX.to_u64() { .Some(raw.to_u32()) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+priv struct YuvBlock {
+    width: u32
+    width_multiple: u32
+    height: u32
+    first_row_bytes: u32
+    total_bytes: u32
+}
+
+priv fn yuv_block_for_fourcc(fourcc: u32) -> Option<YuvBlock> {
+    let (w, h, r, t) = match fourcc {
+        FCC_AI44 => (1u32, 1u32, 1u32, 1u32)
+        FCC_NV21 => (2u32, 2u32, 2u32, 6u32)
+        FCC_Y41P | FCC_Y41T => (8u32, 1u32, 12u32, 12u32)
+        FCC_Y42T => (2u32, 1u32, 4u32, 4u32)
+        FCC_YVU9 => (4u32, 4u32, 4u32, 18u32)
+        FCC_I422 => (2u32, 1u32, 2u32, 4u32)
+        FCC_I444 => (1u32, 1u32, 1u32, 3u32)
+        FCC_P016 => (2u32, 2u32, 4u32, 12u32)
+        FCC_P210 | FCC_P216 => (2u32, 2u32, 4u32, 16u32)
+        FCC_Y210 | FCC_Y216 | FCC_V216_LOW => (2u32, 1u32, 8u32, 8u32)
+        FCC_Y410 | FCC_V410_LOW => (1u32, 1u32, 4u32, 4u32)
+        FCC_Y416 => (1u32, 1u32, 8u32, 8u32)
+        FCC_V210_LOW => (48u32, 1u32, 128u32, 128u32)
+        _ => return .None
+    }
+    let wm = if fourcc == FCC_V210_LOW { 2u32 } else { w }
+    .Some(YuvBlock { width: w, width_multiple: wm, height: h, first_row_bytes: r, total_bytes: t })
+}
+
+priv fn yuv_block_stride(b: YuvBlock, width: u32) -> Option<u32> {
+    if (width % b.width_multiple) != 0u32 { return .None }
+    checked_mul32(div_ceil32(width, b.width), b.first_row_bytes)
+}
+
+priv fn yuv_block_image_size(b: YuvBlock, width: u32, height: u32) -> Option<u32> {
+    if (width % b.width_multiple) != 0u32 || (height % b.height) != 0u32 { return .None }
+    let .Some(s1) = checked_mul32(div_ceil32(width, b.width), height / b.height) else { return .None }
+    checked_mul32(s1, b.total_bytes)
+}
+
+pub fn is_uncompressed_video_format(subtype: Guid) -> bool {
+    is_mediatype_base_guid(subtype)
+        && (lookup_video_format(subtype).is_some() || yuv_block_for_fourcc(subtype.d1).is_some())
+}
+
+pub fn is_yuv_fourcc(fourcc: u32) -> bool {
+    let sub = mediatype_guid(fourcc)
+    if lookup_video_format(sub) is .Some(f) {
+        if f.yuv { return true }
+    }
+    fourcc == FCC_Y210 || fourcc == FCC_Y216
+}
+
+@derive(Copy, Eq, Show)
+priv struct DxFormatPair {
+    dx9: u32
+    dxgi: u32
+}
+
+priv const DX9_DXGI_FORMATS: [DxFormatPair; 39] = [
+    DxFormatPair { dx9: 116u32, dxgi: 2u32 },
+    DxFormatPair { dx9: D3DFMT_A16B16G16R16F, dxgi: 10u32 },
+    DxFormatPair { dx9: 36u32, dxgi: 11u32 },
+    DxFormatPair { dx9: 110u32, dxgi: 13u32 },
+    DxFormatPair { dx9: 115u32, dxgi: 16u32 },
+    DxFormatPair { dx9: D3DFMT_A2B10G10R10, dxgi: 24u32 },
+    DxFormatPair { dx9: D3DFMT_A8B8G8R8, dxgi: 28u32 },
+    DxFormatPair { dx9: 63u32, dxgi: 31u32 },
+    DxFormatPair { dx9: 112u32, dxgi: 34u32 },
+    DxFormatPair { dx9: 34u32, dxgi: 35u32 },
+    DxFormatPair { dx9: 64u32, dxgi: 37u32 },
+    DxFormatPair { dx9: 82u32, dxgi: 40u32 },
+    DxFormatPair { dx9: 114u32, dxgi: 41u32 },
+    DxFormatPair { dx9: 75u32, dxgi: 45u32 },
+    DxFormatPair { dx9: 60u32, dxgi: 51u32 },
+    DxFormatPair { dx9: 111u32, dxgi: 54u32 },
+    DxFormatPair { dx9: D3DFMT_L16, dxgi: 56u32 },
+    DxFormatPair { dx9: D3DFMT_L8, dxgi: 61u32 },
+    DxFormatPair { dx9: 28u32, dxgi: 65u32 },
+    DxFormatPair { dx9: FCC_DXT1, dxgi: 71u32 },
+    DxFormatPair { dx9: FCC_DXT2, dxgi: 74u32 },
+    DxFormatPair { dx9: FCC_DXT4, dxgi: 77u32 },
+    DxFormatPair { dx9: D3DFMT_A8R8G8B8, dxgi: 87u32 },
+    DxFormatPair { dx9: D3DFMT_X8R8G8B8, dxgi: 88u32 },
+    DxFormatPair { dx9: FCC_AYUV, dxgi: 100u32 },
+    DxFormatPair { dx9: FCC_Y410, dxgi: 101u32 },
+    DxFormatPair { dx9: FCC_Y416, dxgi: 102u32 },
+    DxFormatPair { dx9: FCC_NV12, dxgi: 103u32 },
+    DxFormatPair { dx9: FCC_P010, dxgi: 104u32 },
+    DxFormatPair { dx9: FCC_P016, dxgi: 105u32 },
+    DxFormatPair { dx9: FCC_420O, dxgi: 106u32 },
+    DxFormatPair { dx9: FCC_YUY2, dxgi: 107u32 },
+    DxFormatPair { dx9: FCC_Y210, dxgi: 108u32 },
+    DxFormatPair { dx9: FCC_Y216, dxgi: 109u32 },
+    DxFormatPair { dx9: FCC_NV11, dxgi: 110u32 },
+    DxFormatPair { dx9: FCC_AI44, dxgi: 111u32 },
+    DxFormatPair { dx9: FCC_IA44, dxgi: 112u32 },
+    DxFormatPair { dx9: D3DFMT_P8, dxgi: 113u32 },
+    DxFormatPair { dx9: 40u32, dxgi: 114u32 },
+]
+
+/// `D3DFORMAT WINAPI MFMapDXGIFormatToDX9Format(DXGI_FORMAT dxgi)`.
+pub fn mf_map_dxgi_format_to_dx9_format(format: u32) -> u32 {
+    if format == 55u32 { return 70u32 } // D16_UNORM -> D16_LOCKABLE
+    let canonical = match format {
+        29u32 | 91u32 => 87u32
+        93u32 => 88u32
+        72u32 | 75u32 | 78u32 => format - 1u32
+        _ => format
+    }
+    for i in 0u64..39u64 {
+        if DX9_DXGI_FORMATS[i].dxgi == canonical { return DX9_DXGI_FORMATS[i].dx9 }
+    }
+    0u32
+}
+
+/// `DXGI_FORMAT WINAPI MFMapDX9FormatToDXGIFormat(D3DFORMAT dx9)`.
+pub fn mf_map_dx9_format_to_dxgi_format(format: u32) -> u32 {
+    for i in 0u64..39u64 {
+        if DX9_DXGI_FORMATS[i].dx9 == format { return DX9_DXGI_FORMATS[i].dxgi }
+    }
+    0u32
+}

@@ -1,0 +1,755 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/retail.rs.
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// Retail x64 `mfplat.dll` guest-local helpers: endianness, WFX tag/validation,
+/// D3D <-> AM/MF subtype mapping, `MFAppendCollection`, `MFCreateMemoryStream`
+/// (`CMemoryStream` 14-slot `IStream`), `MF{Serialize,Deserialize}MediaType{To,From}Stream`,
+/// and `PropVariant{To,From}Stream`.
+namespace win32_mfplat_b
+
+priv const WFX_MIN_BYTES: u64 = 18u64
+priv const WFEX_MIN_BYTES: u64 = 40u64
+priv const WFEX_EXTRA_SIZE: u16 = 22u16
+priv const PROPVARIANT_SIZE: u64 = 24u64
+priv const STATSTG_SIZE: u64 = 0x50u64
+priv const MAX_STREAM_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv struct D3dAmEntry {
+    fmt: u32
+    sub: Guid
+}
+
+priv const D3D_AM_SUBTYPE_MAP: [D3dAmEntry; 13] = [
+    D3dAmEntry { fmt: 0x0000_0076u32, sub: MEDIASUBTYPE_RGB1 },
+    D3dAmEntry { fmt: 0x7878_5034u32, sub: MEDIASUBTYPE_RGB4 },
+    D3dAmEntry { fmt: 0x0000_0029u32, sub: MEDIASUBTYPE_RGB8 },
+    D3dAmEntry { fmt: 0x0000_0018u32, sub: MEDIASUBTYPE_RGB555 },
+    D3dAmEntry { fmt: 0x0000_0019u32, sub: MEDIASUBTYPE_ARGB1555 },
+    D3dAmEntry { fmt: 0x0000_0016u32, sub: MEDIASUBTYPE_RGB32 },
+    D3dAmEntry { fmt: 0x0000_0015u32, sub: MEDIASUBTYPE_ARGB32 },
+    D3dAmEntry { fmt: 0x0000_0017u32, sub: MEDIASUBTYPE_RGB565 },
+    D3dAmEntry { fmt: 0x0000_0014u32, sub: MEDIASUBTYPE_RGB24 },
+    D3dAmEntry { fmt: 0x0000_001Au32, sub: MEDIASUBTYPE_ARGB4444 },
+    D3dAmEntry { fmt: 0x0000_001Eu32, sub: MEDIASUBTYPE_ARGB4444 },
+    D3dAmEntry { fmt: 0x0000_0023u32, sub: MEDIASUBTYPE_A2R10G10B10 },
+    D3dAmEntry { fmt: 0x0000_001Fu32, sub: MEDIASUBTYPE_A2B10G10R10 },
+]
+
+/// `BOOL WINAPI MFPlatformBigEndian(void)` -> `0`.
+pub fn mf_platform_big_endian() -> i32 { 0i32 }
+
+/// `BOOL WINAPI MFPlatformLittleEndian(void)` -> `1`.
+pub fn mf_platform_little_endian() -> i32 { 1i32 }
+
+/// `WORD WINAPI FormatTagFromWfx(const WAVEFORMATEX *pwfx)`.
+pub fn format_tag_from_wfx(wfx_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !readable_bytes(wfx_va, 2u64) { return 0u16 }
+    let tag = port_guest_mem.GuestMemSys.rd_u16(wfx_va)
+    if tag != WAVE_FORMAT_EXTENSIBLE { return tag }
+    if !readable_bytes(wfx_va, WFX_MIN_BYTES) { return 0u16 }
+    let cb_size = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x10u64)
+    if cb_size < WFEX_EXTRA_SIZE || !readable_bytes(wfx_va, WFEX_MIN_BYTES) { return 0u16 }
+    let .Some(sub) = guest_read_guid(wfx_va + 0x18u64) else { return 0u16 }
+    if (sub.d1 >> 16u32) == 0u32 && is_mediatype_base_guid(sub) {
+        (sub.d1 & 0xFFFFu32).to_u16()
+    } else {
+        0u16
+    }
+}
+
+/// `BOOL WINAPI ValidateWaveFormat(WAVEFORMATEX *pwfx)`.
+pub fn validate_wave_format(wfx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !readable_bytes(wfx_va, WFX_MIN_BYTES) { return 0i32 }
+    let eff_tag = format_tag_from_wfx(wfx_va)
+    let raw_tag = port_guest_mem.GuestMemSys.rd_u16(wfx_va)
+    if eff_tag == WAVE_FORMAT_PCM || eff_tag == WAVE_FORMAT_IEEE_FLOAT {
+        let channels = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x02u64)
+        let rate = port_guest_mem.GuestMemSys.rd_u32(wfx_va + 0x04u64)
+        if channels == 0u16 || rate == 0u32 { return 0i32 }
+        let bits = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x0Eu64)
+        if raw_tag == WAVE_FORMAT_PCM {
+            if (wrap_sub16(bits, 8u16) & 0xFFE7u16) != 0u16 { return 0i32 }
+        } else if raw_tag == WAVE_FORMAT_IEEE_FLOAT {
+            if (wrap_sub16(bits, 32u16) & 0xFFDFu16) != 0u16 { return 0i32 }
+        }
+        let exp_align = wrap_mul32(channels.to_u32(), bits.to_u32() >> 3u32)
+        let cur_align = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x0Cu64)
+        let eff_align = if cur_align.to_u32() != exp_align {
+            if !writable_bytes(wfx_va + 0x0Cu64, 2u64) { return 0i32 }
+            let fixed = (exp_align & 0xFFFFu32).to_u16()
+            port_guest_mem.GuestMemSys.wr_u16(wfx_va + 0x0Cu64, fixed)
+            fixed
+        } else {
+            cur_align
+        }
+        let exp_avg = wrap_mul32(eff_align.to_u32(), rate)
+        let cur_avg = port_guest_mem.GuestMemSys.rd_u32(wfx_va + 0x08u64)
+        if cur_avg != exp_avg {
+            if !writable_bytes(wfx_va + 0x08u64, 4u64) { return 0i32 }
+            port_guest_mem.GuestMemSys.wr_u32(wfx_va + 0x08u64, exp_avg)
+        }
+    }
+    if raw_tag == WAVE_FORMAT_EXTENSIBLE {
+        let cb_size = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x10u64)
+        if cb_size < WFEX_EXTRA_SIZE || !readable_bytes(wfx_va, 0x14u64) { return 0i32 }
+        let bits = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x0Eu64)
+        let valid_bits = port_guest_mem.GuestMemSys.rd_u16(wfx_va + 0x12u64)
+        if valid_bits > bits { return 0i32 }
+    }
+    1i32
+}
+
+/// `GUID WINAPI GetAMSubtypeFromD3DFormat(DWORD d3dFormat)` (Win64 hidden sret in `rcx`).
+pub fn get_am_subtype_from_d3d_format(
+    out_va: u64, d3d_format: u32
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !writable_bytes(out_va, 16u64) { return out_va }
+    if d3d_format == 0u32 {
+        let _ = guest_write_guid(out_va, GUID_ZERO)
+        return out_va
+    }
+    for i in 0u64..13u64 {
+        if D3D_AM_SUBTYPE_MAP[i].fmt == d3d_format {
+            let _ = guest_write_guid(out_va, D3D_AM_SUBTYPE_MAP[i].sub)
+            return out_va
+        }
+    }
+    let _ = guest_write_guid(out_va, mediatype_guid(d3d_format))
+    out_va
+}
+
+/// `DWORD WINAPI GetD3DFormatFromMFSubtype(REFGUID pSubtype)`.
+pub fn get_d3d_format_from_mf_subtype(
+    subtype_va: u64
+) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !readable_bytes(subtype_va, 16u64) { return 0u32 }
+    let .Some(g) = guest_read_guid(subtype_va) else { return 0u32 }
+    if is_mediatype_base_guid(g) { return g.d1 }
+    for i in 0u64..13u64 {
+        if D3D_AM_SUBTYPE_MAP[i].sub == g { return D3D_AM_SUBTYPE_MAP[i].fmt }
+    }
+    0u32
+}
+
+/// `HRESULT WINAPI MFAppendCollection(IMFCollection *pDest, IMFCollection *pSrc)`.
+pub fn mf_append_collection(
+    mut state: MfplatBState, dest_va: u64, src_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if dest_va == 0u64 || src_va == 0u64
+        || !readable_bytes(dest_va, 8u64) || !readable_bytes(src_va, 8u64)
+    {
+        return E_POINTER
+    }
+    let count = match com_get_u32_slot(mut state, src_va, 3u64) {
+        .Ok(c) => c
+        .Err(hr) => return hr
+    }
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    for idx in 0u32..count {
+        let _ = guest_wr_u64(sc, 0u64)
+        let hr = com_call_slot3(mut state, src_va, 4u64, idx.to_u64(), sc, 0u64)
+        let elem = guest_rd_u64(sc) ?? 0u64
+        if hr < 0i32 {
+            com_release(mut state, elem)
+            free_scratch(mut state, sc)
+            return hr
+        }
+        let ahr = com_call_slot3(mut state, dest_va, 5u64, elem, 0u64, 0u64)
+        com_release(mut state, elem)
+        if ahr < 0i32 {
+            free_scratch(mut state, sc)
+            return ahr
+        }
+    }
+    free_scratch(mut state, sc)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// MFCreateMemoryStream (`CMemoryStream` 14-slot `IStream`)
+// ---------------------------------------------------------------------------
+
+priv fn ms_len(e: MemStreamEntry) -> u64 {
+    if e.owned { e.data.len() } else { e.borrowed_len }
+}
+
+priv fn ms_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.mem_streams.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.mem_streams.insert(base, move e)
+    next
+}
+
+priv fn ms_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.mem_streams.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.mem_streams.insert(base, move e)
+    left
+}
+
+priv fn ms_read(
+    mut state: MfplatBState, base: u64, pv: u64, cb: u32, pcb_read: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !state.mem_streams.contains(base) { return E_POINTER }
+    if pcb_read != 0u64 && !writable_bytes(pcb_read, 4u64) { return E_POINTER }
+    let .Some(e) = state.mem_streams.remove(base) else { return E_POINTER }
+    let len = ms_len(e)
+    let rem = sat_sub64(len, e.pos)
+    let to_read = min_u64(cb.to_u64(), rem)
+    if to_read > 0u64 {
+        if pv == 0u64 || !writable_bytes(pv, to_read) {
+            state.mem_streams.insert(base, move e)
+            return E_POINTER
+        }
+        if e.owned {
+            let chunk = e.data.slice(e.pos, e.pos + to_read)
+            let _ = guest_write_slice(pv, chunk.view_of())
+        } else {
+            let src = wrap_add64(e.borrowed_base, e.pos)
+            if !readable_bytes(src, to_read) {
+                state.mem_streams.insert(base, move e)
+                return E_POINTER
+            }
+            port_guest_mem.GuestMemSys.move_bytes(pv, src, to_read)
+        }
+        e.pos += to_read
+    }
+    state.mem_streams.insert(base, move e)
+    if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, to_read.to_u32()) }
+    S_OK
+}
+
+priv fn mem_stream_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !writable_bytes(a.r8, 8u64) { return res_i32(E_POINTER) }
+            write_null_out(a.r8)
+            if a.rdx == 0u64 || !readable_bytes(a.rdx, 16u64) { return res_i32(E_POINTER) }
+            if !state.mem_streams.contains(base) { return res_i32(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ISEQUENTIALSTREAM || iid == IID_ISTREAM {
+                let _ = ms_add_ref(mut state, base)
+                let _ = guest_wr_u64(a.r8, base)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => res_u32(ms_add_ref(mut state, base))
+        2u64 => res_u32(ms_release(mut state, base))
+        3u64 => res_i32(ms_read(mut state, base, a.rdx, a.u32(2u64), a.r9))
+        4u64 => {
+            // Retail CMemoryStream::Write: borrowed -> E_NOTIMPL; owned writes at `pos` without advancing `pos`.
+            let .Some(e) = state.mem_streams.remove(base) else { return res_i32(E_POINTER) }
+            if !e.owned {
+                state.mem_streams.insert(base, move e)
+                return res_i32(E_NOTIMPL)
+            }
+            let pcb_written = a.r9
+            if pcb_written != 0u64 {
+                if !writable_bytes(pcb_written, 4u64) {
+                    state.mem_streams.insert(base, move e)
+                    return res_i32(E_POINTER)
+                }
+                let _ = guest_wr_u32(pcb_written, 0u32)
+            }
+            let cb = a.u32(2u64)
+            let count = cb.to_u64()
+            let rem = sat_sub64(e.data.len(), e.pos)
+            if count > rem {
+                state.mem_streams.insert(base, move e)
+                return res_i32(STG_E_MEDIUMFULL)
+            }
+            if count > 0u64 {
+                if a.rdx == 0u64 || !readable_bytes(a.rdx, count) {
+                    state.mem_streams.insert(base, move e)
+                    return res_i32(E_POINTER)
+                }
+                if guest_read_vec(a.rdx, count) is .Some(src) {
+                    for i in 0u64..count { e.data[e.pos + i] = src[i] }
+                }
+            }
+            state.mem_streams.insert(base, move e)
+            if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, cb) }
+            res_i32(S_OK)
+        }
+        5u64 => {
+            let .Some(e) = state.mem_streams.remove(base) else { return res_i32(E_POINTER) }
+            let plib_new = a.r9
+            if plib_new != 0u64 && !writable_bytes(plib_new, 8u64) {
+                state.mem_streams.insert(base, move e)
+                return res_i32(E_POINTER)
+            }
+            let len = ms_len(e).cast_signed()
+            let dlib = a.i64(1u64)
+            let origin = a.u32(2u64)
+            let base_pos: i64 = match origin {
+                0u32 => 0i64
+                1u32 => e.pos.cast_signed()
+                2u32 => {
+                    if dlib > 0i64 {
+                        state.mem_streams.insert(base, move e)
+                        return res_i32(E_INVALIDARG)
+                    }
+                    len
+                }
+                _ => {
+                    state.mem_streams.insert(base, move e)
+                    return res_i32(E_INVALIDARG)
+                }
+            }
+            let .Ok(next) = (try std.i64.checked_add(base_pos, dlib)) else {
+                state.mem_streams.insert(base, move e)
+                return res_i32(E_INVALIDARG)
+            }
+            if next < 0i64 || next > len {
+                state.mem_streams.insert(base, move e)
+                return res_i32(E_INVALIDARG)
+            }
+            e.pos = next.cast_unsigned()
+            state.mem_streams.insert(base, move e)
+            if plib_new != 0u64 { let _ = guest_wr_u64(plib_new, next.cast_unsigned()) }
+            res_i32(S_OK)
+        }
+        6u64 | 9u64 | 10u64 | 11u64 | 13u64 => res_i32(E_NOTIMPL)
+        7u64 => {
+            let pstm = a.rdx
+            let cb = a.r8
+            let pcb_read = a.r9
+            let pcb_written = a.arg(4u64)
+            let .Some(e) = state.mem_streams.get_view(base) else { return res_i32(E_POINTER) }
+            if pstm == 0u64 || (!is_own_live_object(state, pstm) && !readable_bytes(pstm, 8u64)) {
+                return res_i32(E_INVALIDARG)
+            }
+            if (pcb_read != 0u64 && !writable_bytes(pcb_read, 8u64))
+                || (pcb_written != 0u64 && !writable_bytes(pcb_written, 8u64))
+            {
+                return res_i32(E_POINTER)
+            }
+            let rem = min_u64(cb, sat_sub64(ms_len(e), e.pos))
+            let total_r: u64 = 0u64
+            let total_w: u64 = 0u64
+            let hr = S_OK
+            let sc = alloc_scratch(mut state, 1024u64 + 8u64)
+            if sc == 0u64 { return res_i32(E_OUTOFMEMORY) }
+            let got_va = sc + 1024u64
+            let wrote_va = sc + 1028u64
+            while rem > 0u64 {
+                let want = min_u64(rem, 1024u64).to_u32()
+                let _ = guest_wr_u32(got_va, 0u32)
+                hr = ms_read(mut state, base, sc, want, got_va)
+                let got = guest_rd_u32(got_va) ?? 0u32
+                if hr < 0i32 || got == 0u32 { break }
+                let _ = guest_wr_u32(wrote_va, 0u32)
+                hr = com_call_slot3(mut state, pstm, 4u64, sc, got.to_u64(), wrote_va)
+                let wrote = guest_rd_u32(wrote_va) ?? 0u32
+                if hr < 0i32 { break }
+                total_r += got.to_u64()
+                total_w += wrote.to_u64()
+                rem -= got.to_u64()
+                if wrote != got {
+                    hr = STRSAFE_E_INSUFFICIENT_BUFFER
+                    break
+                }
+            }
+            free_scratch(mut state, sc)
+            if pcb_read != 0u64 { let _ = guest_wr_u64(pcb_read, total_r) }
+            if pcb_written != 0u64 { let _ = guest_wr_u64(pcb_written, total_w) }
+            res_i32(hr)
+        }
+        8u64 => res_i32(S_OK)
+        12u64 => {
+            let .Some(e) = state.mem_streams.get_view(base) else { return res_i32(E_POINTER) }
+            if a.rdx == 0u64 || !writable_bytes(a.rdx, STATSTG_SIZE) { return res_i32(E_POINTER) }
+            let _ = guest_zero(a.rdx, STATSTG_SIZE)
+            let _ = guest_wr_u64(a.rdx + 0x10u64, ms_len(e))
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI MFCreateMemoryStream(const BYTE *pbBuffer, ULONG cbBuffer, BOOL fCopyBuffer, IStream **ppStream)`.
+pub fn mf_create_memory_stream(
+    mut state: MfplatBState, buf_va: u64, size32: u32, copy_buf: i32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 || !writable_bytes(out_va, 8u64) { return E_POINTER }
+    let len = size32.to_u64()
+    if len > MAX_STREAM_BYTES { return E_OUTOFMEMORY }
+    if len > 0u64 && (buf_va == 0u64 || !readable_bytes(buf_va, len)) { return E_POINTER }
+    let owned = copy_buf != 0i32
+    let data: Vec<u8> = if owned && len > 0u64 {
+        let .Some(v) = guest_read_vec(buf_va, len) else { return E_POINTER }
+        move v
+    } else {
+        Vec.new()
+    }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let shell = alloc_shell_1(mut state, state.vtables.mem_stream)
+    if shell == 0u64 { return E_OUTOFMEMORY }
+    state.mem_streams.insert(shell, MemStreamEntry {
+        refs: 1u32, owned, data: move data,
+        borrowed_base: if owned { 0u64 } else { buf_va },
+        borrowed_len: if owned { 0u64 } else { len },
+        pos: 0u64,
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IStream exact transfer + MediaType & PropVariant stream serialization
+// ---------------------------------------------------------------------------
+
+priv fn stream_read_exact(
+    mut state: MfplatBState, stream_va: u64, len: u64
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if len == 0u64 { return .Ok(move out) }
+    let chunk_cap = min_u64(len, 4096u64)
+    let sc = alloc_scratch(mut state, chunk_cap + 4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let done_va = sc + chunk_cap
+    while out.len() < len {
+        let want = min_u64(len - out.len(), chunk_cap)
+        let _ = guest_wr_u32(done_va, 0u32)
+        let hr = com_call_slot3(mut state, stream_va, 3u64, sc, want, done_va)
+        if hr < 0i32 {
+            free_scratch(mut state, sc)
+            return .Err(hr)
+        }
+        let done = (guest_rd_u32(done_va) ?? 0u32).to_u64()
+        if done == 0u64 || done > want {
+            free_scratch(mut state, sc)
+            return .Err(STG_E_READFAULT)
+        }
+        if guest_read_vec(sc, done) is .Some(part) {
+            for b in part { out.push(b) }
+        }
+        if hr == S_FALSE && out.len() < len {
+            free_scratch(mut state, sc)
+            return .Err(STG_E_READFAULT)
+        }
+    }
+    free_scratch(mut state, sc)
+    .Ok(move out)
+}
+
+priv fn stream_write_exact(
+    mut state: MfplatBState, stream_va: u64, data: [u8]
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let len = data.len()
+    if len == 0u64 { return .Ok(()) }
+    let chunk_cap = min_u64(len, 4096u64)
+    let sc = alloc_scratch(mut state, chunk_cap + 4u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let done_va = sc + chunk_cap
+    let off: u64 = 0u64
+    while off < len {
+        let want = min_u64(len - off, chunk_cap)
+        let _ = guest_write_slice(sc, data[off..off + want])
+        let _ = guest_wr_u32(done_va, 0u32)
+        let hr = com_call_slot3(mut state, stream_va, 4u64, sc, want, done_va)
+        if hr < 0i32 {
+            free_scratch(mut state, sc)
+            return .Err(hr)
+        }
+        let done = (guest_rd_u32(done_va) ?? 0u32).to_u64()
+        if done == 0u64 || done > want {
+            free_scratch(mut state, sc)
+            return .Err(STG_E_WRITEFAULT)
+        }
+        off += done
+        if hr == S_FALSE && off < len {
+            free_scratch(mut state, sc)
+            return .Err(STG_E_WRITEFAULT)
+        }
+    }
+    free_scratch(mut state, sc)
+    .Ok(())
+}
+
+/// `HRESULT WINAPI MFSerializeMediaTypeToStream(IMFMediaType *pMediaType, IStream *pStream)`.
+pub fn mf_serialize_media_type_to_stream(
+    mut state: MfplatBState, mt_va: u64, stream_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if stream_va == 0u64 || (!is_own_live_object(state, stream_va) && !readable_bytes(stream_va, 8u64)) {
+        return E_POINTER
+    }
+    if mt_va == 0u64 {
+        let z: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        return match stream_write_exact(mut state, stream_va, z) { .Ok(_) => S_OK, .Err(hr) => hr }
+    }
+    if !is_own_live_object(state, mt_va) && !readable_bytes(mt_va, 8u64) { return E_POINTER }
+    let one: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    if stream_write_exact(mut state, stream_va, one) is .Err(hr) { return hr }
+    MfplatBHost.mf_serialize_attributes_to_stream(mt_va, 0u32, stream_va)
+}
+
+/// `HRESULT WINAPI MFDeserializeMediaTypeFromStream(IMFMediaType **ppMediaType, IStream *pStream)`.
+pub fn mf_deserialize_media_type_from_stream(
+    mut state: MfplatBState, out_mt_va: u64, stream_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_mt_va == 0u64 || !writable_bytes(out_mt_va, 8u64) { return E_INVALIDARG }
+    if stream_va == 0u64 || (!is_own_live_object(state, stream_va) && !readable_bytes(stream_va, 8u64)) {
+        return E_POINTER
+    }
+    let fb = match stream_read_exact(mut state, stream_va, 4u64) { .Ok(v) => move v, .Err(hr) => return hr }
+    if bytes_rd_u32(fb.view_of(), 0u64) == 0u32 {
+        write_null_out(out_mt_va)
+        return S_OK
+    }
+    let (hr, mt) = MfplatBHost.mf_create_media_type()
+    if hr < 0i32 || mt == 0u64 { return if hr < 0i32 { hr } else { E_OUTOFMEMORY } }
+    let dhr = MfplatBHost.mf_deserialize_attributes_from_stream(mt, 0u32, stream_va)
+    if dhr < 0i32 {
+        com_release(mut state, mt)
+        return dhr
+    }
+    let _ = guest_wr_u64(out_mt_va, mt)
+    S_OK
+}
+
+priv fn pv_write_payload(
+    mut state: MfplatBState, stream_va: u64, data_va: u64, len: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if len == 0u64 { return .Ok(()) }
+    if len > MAX_STREAM_BYTES { return .Err(E_OUTOFMEMORY) }
+    if data_va == 0u64 || !readable_bytes(data_va, len) { return .Err(E_POINTER) }
+    let .Some(bytes) = guest_read_vec(data_va, len) else { return .Err(E_POINTER) }
+    stream_write_exact(mut state, stream_va, bytes.view_of())
+}
+
+/// `HRESULT WINAPI PropVariantToStream(IStream *pStream, const PROPVARIANT *pPropVar)`.
+pub fn prop_variant_to_stream(
+    mut state: MfplatBState, stream_va: u64, pv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if stream_va == 0u64 || pv_va == 0u64
+        || (!is_own_live_object(state, stream_va) && !readable_bytes(stream_va, 8u64))
+        || !readable_bytes(pv_va, PROPVARIANT_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    let .Some(snap) = guest_read_vec(pv_va, PROPVARIANT_SIZE) else { return E_INVALIDARG }
+    let sv = snap.view_of()
+    let vt = bytes_rd_u16(sv, 0u64)
+    let vt_b: [u8; 2] = [sv[0u64], sv[1u64]]
+    if stream_write_exact(mut state, stream_va, vt_b) is .Err(hr) { return hr }
+    let res: Result<(), i32> = match vt {
+        16u16 | 17u16 => {
+            let b: [u8; 1] = [sv[8u64]]
+            stream_write_exact(mut state, stream_va, b)
+        }
+        2u16 | 11u16 | 18u16 => {
+            let b: [u8; 2] = [sv[8u64], sv[9u64]]
+            stream_write_exact(mut state, stream_va, b)
+        }
+        3u16 | 4u16 | 10u16 | 19u16 | 22u16 | 23u16 => {
+            let b: [u8; 4] = [sv[8u64], sv[9u64], sv[10u64], sv[11u64]]
+            stream_write_exact(mut state, stream_va, b)
+        }
+        5u16 | 6u16 | 7u16 | 20u16 | 21u16 => {
+            let b: [u8; 8] = [sv[8u64], sv[9u64], sv[10u64], sv[11u64], sv[12u64], sv[13u64], sv[14u64], sv[15u64]]
+            stream_write_exact(mut state, stream_va, b)
+        }
+        8u16 => {
+            // VT_BSTR
+            let bstr = bytes_rd_u64(sv, 8u64)
+            let cb: u32 = if bstr == 0u64 {
+                0u32
+            } else {
+                let hdr = wrap_sub64(bstr, 4u64)
+                if bstr < 4u64 || !readable_bytes(hdr, 4u64) { return E_POINTER }
+                port_guest_mem.GuestMemSys.rd_u32(hdr)
+            }
+            let lb: Vec<u8> = Vec.with_capacity(4u64)
+            push_u32_le(mut lb, cb)
+            if stream_write_exact(mut state, stream_va, lb.view_of()) is .Err(hr) {
+                .Err(hr)
+            } else {
+                pv_write_payload(mut state, stream_va, bstr, cb.to_u64())
+            }
+        }
+        30u16 => {
+            // VT_LPSTR
+            let ptr = bytes_rd_u64(sv, 8u64)
+            if ptr == 0u64 {
+                .Err(E_POINTER)
+            } else {
+                let bytes: Vec<u8> = Vec.new()
+                let found = for i in 0u64..MAX_STREAM_BYTES {
+                    let .Some(va) = checked_add64(ptr, i) else { return E_POINTER }
+                    if !readable_bytes(va, 1u64) { return E_POINTER }
+                    let ch = port_guest_mem.GuestMemSys.rd_u8(va)
+                    bytes.push(ch)
+                    if ch == 0u8 { break true }
+                } else {
+                    false
+                }
+                if !found {
+                    .Err(E_POINTER)
+                } else {
+                    let lb: Vec<u8> = Vec.with_capacity(4u64)
+                    push_u32_le(mut lb, bytes.len().to_u32())
+                    if stream_write_exact(mut state, stream_va, lb.view_of()) is .Err(hr) {
+                        .Err(hr)
+                    } else {
+                        stream_write_exact(mut state, stream_va, bytes.view_of())
+                    }
+                }
+            }
+        }
+        31u16 => {
+            // VT_LPWSTR
+            let ptr = bytes_rd_u64(sv, 8u64)
+            if ptr == 0u64 {
+                .Err(E_POINTER)
+            } else {
+                let bytes: Vec<u8> = Vec.new()
+                let found = false
+                let max_u = MAX_STREAM_BYTES / 2u64
+                for i in 0u64..max_u {
+                    let .Some(va) = checked_add64(ptr, i * 2u64) else { return E_POINTER }
+                    if !readable_bytes(va, 2u64) { return E_POINTER }
+                    let ch = port_guest_mem.GuestMemSys.rd_u16(va)
+                    push_u16_le(mut bytes, ch)
+                    if ch == 0u16 { found = true; break }
+                }
+                if !found {
+                    .Err(E_POINTER)
+                } else {
+                    let lb: Vec<u8> = Vec.with_capacity(4u64)
+                    push_u32_le(mut lb, bytes.len().to_u32())
+                    if stream_write_exact(mut state, stream_va, lb.view_of()) is .Err(hr) {
+                        .Err(hr)
+                    } else {
+                        stream_write_exact(mut state, stream_va, bytes.view_of())
+                    }
+                }
+            }
+        }
+        65u16 | 0x1011u16 => {
+            let cb = bytes_rd_u32(sv, 8u64)
+            let ptr = bytes_rd_u64(sv, 16u64)
+            let lb: Vec<u8> = Vec.with_capacity(4u64)
+            push_u32_le(mut lb, cb)
+            if stream_write_exact(mut state, stream_va, lb.view_of()) is .Err(hr) {
+                .Err(hr)
+            } else {
+                pv_write_payload(mut state, stream_va, ptr, cb.to_u64())
+            }
+        }
+        72u16 => pv_write_payload(mut state, stream_va, bytes_rd_u64(sv, 8u64), 16u64)
+        _ => .Err(HRESULT_UNSUPPORTED_TYPE)
+    }
+    match res { .Ok(_) => S_OK, .Err(hr) => hr }
+}
+
+/// `HRESULT WINAPI PropVariantFromStream(IStream *pStream, PROPVARIANT *pPropVar)`.
+pub fn prop_variant_from_stream(
+    mut state: MfplatBState, stream_va: u64, pv_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if stream_va == 0u64 || pv_va == 0u64
+        || (!is_own_live_object(state, stream_va) && !readable_bytes(stream_va, 8u64))
+        || !writable_bytes(pv_va, PROPVARIANT_SIZE)
+    {
+        return E_INVALIDARG
+    }
+    let _ = guest_zero(pv_va, PROPVARIANT_SIZE)
+    let vt_b = match stream_read_exact(mut state, stream_va, 2u64) { .Ok(v) => move v, .Err(hr) => return hr }
+    let vt = bytes_rd_u16(vt_b.view_of(), 0u64)
+    let _ = guest_wr_u16(pv_va, vt)
+    match vt {
+        16u16 | 17u16 => match stream_read_exact(mut state, stream_va, 1u64) {
+            .Ok(b) => { let _ = guest_wr_u8(pv_va + 8u64, b[0u64]); S_OK }
+            .Err(hr) => hr
+        }
+        2u16 | 11u16 | 18u16 => match stream_read_exact(mut state, stream_va, 2u64) {
+            .Ok(b) => { let _ = guest_wr_u16(pv_va + 8u64, bytes_rd_u16(b.view_of(), 0u64)); S_OK }
+            .Err(hr) => hr
+        }
+        3u16 | 4u16 | 10u16 | 19u16 | 22u16 | 23u16 => match stream_read_exact(mut state, stream_va, 4u64) {
+            .Ok(b) => { let _ = guest_wr_u32(pv_va + 8u64, bytes_rd_u32(b.view_of(), 0u64)); S_OK }
+            .Err(hr) => hr
+        }
+        5u16 | 6u16 | 7u16 | 20u16 | 21u16 => match stream_read_exact(mut state, stream_va, 8u64) {
+            .Ok(b) => { let _ = guest_wr_u64(pv_va + 8u64, bytes_rd_u64(b.view_of(), 0u64)); S_OK }
+            .Err(hr) => hr
+        }
+        8u16 => {
+            let lb = match stream_read_exact(mut state, stream_va, 4u64) { .Ok(v) => move v, .Err(hr) => return hr }
+            let cb = bytes_rd_u32(lb.view_of(), 0u64)
+            if (cb & 1u32) != 0u32 { return MF_E_INVALIDFORMAT }
+            let sz = cb.to_u64()
+            if sz > MAX_STREAM_BYTES { return E_OUTOFMEMORY }
+            let raw = match stream_read_exact(mut state, stream_va, sz) { .Ok(v) => move v, .Err(hr) => return hr }
+            let units: Vec<u16> = Vec.with_capacity(sz / 2u64)
+            let i: u64 = 0u64
+            while i + 2u64 <= sz {
+                units.push(bytes_rd_u16(raw.view_of(), i))
+                i += 2u64
+            }
+            let bstr = MfplatBHost.sys_alloc_string_len(units.view_of())
+            if bstr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pv_va + 8u64, bstr)
+            S_OK
+        }
+        30u16 => {
+            let lb = match stream_read_exact(mut state, stream_va, 4u64) { .Ok(v) => move v, .Err(hr) => return hr }
+            let cb = bytes_rd_u32(lb.view_of(), 0u64)
+            if cb == 0u32 { return MF_E_INVALIDFORMAT }
+            let sz = cb.to_u64()
+            if sz > MAX_STREAM_BYTES { return E_OUTOFMEMORY }
+            let raw = match stream_read_exact(mut state, stream_va, sz) { .Ok(v) => move v, .Err(hr) => return hr }
+            raw[sz - 1u64] = 0u8
+            let buf = match task_mem_copy(mut state, raw.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+            let _ = guest_wr_u64(pv_va + 8u64, buf)
+            S_OK
+        }
+        31u16 => {
+            let lb = match stream_read_exact(mut state, stream_va, 4u64) { .Ok(v) => move v, .Err(hr) => return hr }
+            let cb = bytes_rd_u32(lb.view_of(), 0u64)
+            if cb < 2u32 || (cb & 1u32) != 0u32 { return MF_E_INVALIDFORMAT }
+            let sz = cb.to_u64()
+            if sz > MAX_STREAM_BYTES { return E_OUTOFMEMORY }
+            let raw = match stream_read_exact(mut state, stream_va, sz) { .Ok(v) => move v, .Err(hr) => return hr }
+            raw[sz - 2u64] = 0u8
+            raw[sz - 1u64] = 0u8
+            let buf = match task_mem_copy(mut state, raw.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+            let _ = guest_wr_u64(pv_va + 8u64, buf)
+            S_OK
+        }
+        65u16 | 0x1011u16 => {
+            let lb = match stream_read_exact(mut state, stream_va, 4u64) { .Ok(v) => move v, .Err(hr) => return hr }
+            let cb = bytes_rd_u32(lb.view_of(), 0u64)
+            let sz = cb.to_u64()
+            if sz > MAX_STREAM_BYTES { return E_OUTOFMEMORY }
+            let raw = match stream_read_exact(mut state, stream_va, sz) { .Ok(v) => move v, .Err(hr) => return hr }
+            let buf = task_mem_alloc(mut state, sz)
+            if buf == 0u64 { return E_OUTOFMEMORY }
+            if sz > 0u64 { let _ = guest_write_slice(buf, raw.view_of()) }
+            let _ = guest_wr_u32(pv_va + 8u64, cb)
+            let _ = guest_wr_u64(pv_va + 16u64, buf)
+            S_OK
+        }
+        72u16 => {
+            let raw = match stream_read_exact(mut state, stream_va, 16u64) { .Ok(v) => move v, .Err(hr) => return hr }
+            let buf = match task_mem_copy(mut state, raw.view_of()) { .Ok(p) => p, .Err(hr) => return hr }
+            let _ = guest_wr_u64(pv_va + 8u64, buf)
+            S_OK
+        }
+        _ => HRESULT_UNSUPPORTED_TYPE
+    }
+}

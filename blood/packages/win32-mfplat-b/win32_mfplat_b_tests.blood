@@ -1,0 +1,1364 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/{buffer,descriptors,
+// format_helpers,host115,legacy_buffer,merit,mft_enum,platform533,
+// presentation,retail,video_formats,work94}.rs (Wine 11.23 / 12.0-rc2
+// dlls/mfplat/tests/mfplat.c and dlls/evr/tests/evr.c).
+// Copyright 2015 Michael Müller, 2017-2018 Alistair Leslie-Hughes,
+// 2018 Zebediah Figura, 2020-2021 Nikolay Sivov for CodeWeavers,
+// and the Wine project authors.
+
+/// Unit tests for `win32_mfplat_b` (slot `0x38`, 52 `mfplat.dll` exports).
+namespace win32_mfplat_b
+
+// Synthetic callable guest function VAs handled by `MockMfplatHost`.
+priv const FN_NOOP_OK: u64 = 0x2000_0000u64
+priv const FN_NOOP_REF: u64 = 0x2000_0010u64
+priv const FN_SURF_QI: u64 = 0x2001_0000u64
+priv const FN_SURF_ADD: u64 = 0x2001_0010u64
+priv const FN_SURF_REL: u64 = 0x2001_0020u64
+priv const FN_SURF_DESC: u64 = 0x2001_0030u64
+priv const FN_SURF_LOCK: u64 = 0x2001_0040u64
+priv const FN_SURF_UNLOCK: u64 = 0x2001_0050u64
+priv const FN_MT_GET_U32: u64 = 0x2002_0000u64
+priv const FN_MT_GET_U64: u64 = 0x2002_0010u64
+priv const FN_MT_GET_GUID: u64 = 0x2002_0020u64
+priv const FN_MT_SET_U32: u64 = 0x2002_0030u64
+priv const FN_MT_SET_U64: u64 = 0x2002_0040u64
+priv const FN_MT_SET_GUID: u64 = 0x2002_0050u64
+priv const FN_MT_GET_MAJOR: u64 = 0x2002_0060u64
+priv const FN_MT_GET_COUNT: u64 = 0x2002_0070u64
+priv const FN_MT_IS_EQUAL: u64 = 0x2002_0080u64
+priv const FN_SAMPLE_SET_DBL: u64 = 0x2003_0000u64
+priv const FN_SAMPLE_ADDBUF: u64 = 0x2003_0010u64
+priv const FN_SAMPLE_REL: u64 = 0x2003_0020u64
+priv const FN_NOTIFY_REL: u64 = 0x2004_0000u64
+priv const FN_AR_STATUS: u64 = 0x2005_0000u64
+priv const FN_NAT_ENABLED: u64 = 0x2006_0000u64
+priv const FN_NAT_CREATE: u64 = 0x2006_0010u64
+priv const FN_NAT_DELETE: u64 = 0x2006_0020u64
+priv const FN_COL_COUNT: u64 = 0x2007_0000u64
+priv const FN_COL_GET: u64 = 0x2007_0010u64
+priv const FN_COL_ADD: u64 = 0x2007_0020u64
+priv const FN_DM_QI: u64 = 0x2008_0000u64
+priv const FN_DM_OPEN: u64 = 0x2008_0010u64
+priv const FN_DM_CLOSE: u64 = 0x2008_0020u64
+priv const FN_DM_SVC: u64 = 0x2008_0030u64
+priv const FN_DEV_CREATESURF: u64 = 0x2009_0000u64
+priv const FN_STM_READ: u64 = 0x2009_0010u64
+priv const FN_STM_WRITE: u64 = 0x2009_0020u64
+priv const FN_INST_QI: u64 = 0x2009_0030u64
+
+priv const TEST_CAT_GUID: Guid = Guid {
+    d1: 0x11112222u32, d2: 0x3333u16, d3: 0x4444u16,
+    d4: [0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8],
+}
+priv const TEST_MFT_GUID: Guid = Guid {
+    d1: 0xAABBCCDDu32, d2: 0x1122u16, d3: 0x3344u16,
+    d4: [0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0x00u8, 0x11u8, 0x22u8],
+}
+priv const TEST_KEY_U32: Guid = Guid {
+    d1: 0xDEADBEEFu32, d2: 0x0001u16, d3: 0x0002u16,
+    d4: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8],
+}
+priv const TEST_KEY_DBL: Guid = Guid {
+    d1: 0xCAFEBABEu32, d2: 0x0001u16, d3: 0x0002u16,
+    d4: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x81u8],
+}
+priv const TEST_KEY_STR: Guid = Guid {
+    d1: 0xFEEDFACEu32, d2: 0x0001u16, d3: 0x0002u16,
+    d4: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x82u8],
+}
+
+priv fn mock_find_sock_slot(cfg_va: u64, sock: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..8u64 {
+        let base = cfg_va + 256u64 + i * 32u64
+        if port_guest_mem.GuestMemSys.rd_u64(base) == sock && sock != 0u64 {
+            return .Some(base)
+        }
+    }
+    .None
+}
+
+priv fn mock_loopback_v4_bytes(port: u16, is_lo: bool) -> Vec<u8> {
+    let ip: [u8; 4] = if is_lo { [127u8, 0u8, 0u8, 1u8] } else { [8u8, 8u8, 8u8, 8u8] }
+    let raw = make_sockaddr_v4(ip, port)
+    move raw
+}
+
+priv layer MockMfplatHost(cfg_va: u64): MfplatBHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if addr < 0x1000u64 || !is_valid_guest_span(addr, len) { return false }
+        let ro_va = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 64u64)
+        let ro_len = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 72u64)
+        if ro_va != 0u64 && spans_overlap(addr, len, ro_va, ro_len) {
+            let mode = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 84u64)
+            if mode == 2u32 { return false }
+            if mode == 1u32 { return true }
+            return !write
+        }
+        let default_ro = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 80u64)
+        if default_ro != 0u32 && write { return false }
+        true
+    }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va >= 0x2000_0000u64 && fn_va < 0x200A_0000u64
+    }
+    fn is_external_internal_vtable_target(_target: u64) -> bool { false }
+    fn call_guest_xmm(fn_va: u64, _args: [u64], _x0: u64, _x1: u64, xmm2: u64, _x3: u64) -> Option<u64> {
+        if fn_va == FN_SAMPLE_SET_DBL {
+            port_guest_mem.GuestMemSys.wr_u64(cfg_va + 168u64, xmm2)
+            return .Some(0u64)
+        }
+        .Some(0u64)
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == FN_NOOP_OK { return .Some(0u64) }
+        if fn_va == FN_NOOP_REF { return .Some(1u64) }
+        if fn_va == FN_INST_QI {
+            port_guest_mem.GuestMemSys.wr_u64(args[2u64], args[0u64])
+            return .Some(0u64)
+        }
+        if fn_va == FN_SURF_QI {
+            let .Some(iid) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECT3DSURFACE9 {
+                let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 124u64) + 1u32
+                port_guest_mem.GuestMemSys.wr_u32(cfg_va + 124u64, r)
+                port_guest_mem.GuestMemSys.wr_u64(args[2u64], args[0u64])
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(args[2u64], 0u64)
+            return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+        }
+        if fn_va == FN_SURF_ADD {
+            let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 124u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 124u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == FN_SURF_REL {
+            let r = sat_sub32(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 124u64), 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 124u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == FN_SURF_DESC {
+            let dst = args[1u64]
+            port_guest_mem.GuestMemSys.zero(dst, 32u64)
+            port_guest_mem.GuestMemSys.wr_u32(dst, port_guest_mem.GuestMemSys.rd_u32(cfg_va + 96u64))
+            port_guest_mem.GuestMemSys.wr_u32(dst + 24u64, port_guest_mem.GuestMemSys.rd_u32(cfg_va + 100u64))
+            port_guest_mem.GuestMemSys.wr_u32(dst + 28u64, port_guest_mem.GuestMemSys.rd_u32(cfg_va + 104u64))
+            return .Some(0u64)
+        }
+        if fn_va == FN_SURF_LOCK {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 120u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 120u64, c)
+            let dst = args[1u64]
+            port_guest_mem.GuestMemSys.wr_u32(dst, port_guest_mem.GuestMemSys.rd_u32(cfg_va + 108u64))
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, port_guest_mem.GuestMemSys.rd_u64(cfg_va + 112u64))
+            return .Some(0u64)
+        }
+        if fn_va == FN_SURF_UNLOCK {
+            let c = sat_sub32(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 120u64), 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 120u64, c)
+            return .Some(0u64)
+        }
+        if fn_va == FN_MT_GET_MAJOR {
+            let .Some(g) = guest_read_guid(cfg_va + 600u64) else { return .Some(E_FAIL.cast_unsigned().to_u64()) }
+            let _ = guest_write_guid(args[1u64], g)
+            return .Some(0u64)
+        }
+        if fn_va == FN_MT_GET_GUID {
+            let .Some(k) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if k == MF_MT_MAJOR_TYPE {
+                let _ = guest_write_guid(args[2u64], guest_read_guid(cfg_va + 600u64) ?? GUID_ZERO)
+                return .Some(0u64)
+            }
+            if k == MF_MT_SUBTYPE {
+                let _ = guest_write_guid(args[2u64], guest_read_guid(cfg_va + 616u64) ?? GUID_ZERO)
+                return .Some(0u64)
+            }
+            return .Some(MF_E_ATTRIBUTENOTFOUND.cast_unsigned().to_u64())
+        }
+        if fn_va == FN_MT_SET_GUID {
+            let .Some(k) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            let .Some(v) = guest_read_guid(args[2u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if k == MF_MT_MAJOR_TYPE { let _ = guest_write_guid(cfg_va + 600u64, v) }
+            if k == MF_MT_SUBTYPE { let _ = guest_write_guid(cfg_va + 616u64, v) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_MT_GET_U64 {
+            let .Some(k) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if k == MF_MT_FRAME_SIZE {
+                port_guest_mem.GuestMemSys.wr_u64(args[2u64], port_guest_mem.GuestMemSys.rd_u64(cfg_va + 632u64))
+                return .Some(0u64)
+            }
+            return .Some(MF_E_ATTRIBUTENOTFOUND.cast_unsigned().to_u64())
+        }
+        if fn_va == FN_MT_SET_U64 {
+            let .Some(k) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if k == MF_MT_FRAME_SIZE { port_guest_mem.GuestMemSys.wr_u64(cfg_va + 632u64, args[2u64]) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_MT_GET_U32 {
+            let .Some(k) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if k == MF_MT_DEFAULT_STRIDE {
+                let v = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 640u64)
+                if v == 0u32 { return .Some(MF_E_ATTRIBUTENOTFOUND.cast_unsigned().to_u64()) }
+                port_guest_mem.GuestMemSys.wr_u32(args[2u64], v)
+                return .Some(0u64)
+            }
+            if k == MF_MT_AUDIO_AVG_BYTES_PER_SECOND {
+                port_guest_mem.GuestMemSys.wr_u32(args[2u64], port_guest_mem.GuestMemSys.rd_u32(cfg_va + 644u64))
+                return .Some(0u64)
+            }
+            if k == MF_MT_AUDIO_BLOCK_ALIGNMENT {
+                port_guest_mem.GuestMemSys.wr_u32(args[2u64], port_guest_mem.GuestMemSys.rd_u32(cfg_va + 648u64))
+                return .Some(0u64)
+            }
+            return .Some(MF_E_ATTRIBUTENOTFOUND.cast_unsigned().to_u64())
+        }
+        if fn_va == FN_MT_SET_U32 {
+            let .Some(k) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            let v = (args[2u64] & 0xFFFF_FFFFu64).to_u32()
+            if k == MF_MT_DEFAULT_STRIDE { port_guest_mem.GuestMemSys.wr_u32(cfg_va + 640u64, v) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_MT_GET_COUNT {
+            port_guest_mem.GuestMemSys.wr_u32(args[1u64], 0u32)
+            return .Some(0u64)
+        }
+        if fn_va == FN_MT_IS_EQUAL {
+            port_guest_mem.GuestMemSys.wr_u32(args[2u64], port_guest_mem.GuestMemSys.rd_u32(cfg_va + 652u64))
+            return .Some(0u64)
+        }
+        if fn_va == FN_SAMPLE_ADDBUF {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 144u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 144u64, c)
+            return .Some(0u64)
+        }
+        if fn_va == FN_SAMPLE_REL {
+            let r = sat_sub32(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 140u64), 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 140u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == FN_NOTIFY_REL {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 160u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 160u64, c)
+            return .Some(0u64)
+        }
+        if fn_va == FN_AR_STATUS {
+            return .Some(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 184u64).to_u64())
+        }
+        if fn_va == FN_NAT_ENABLED {
+            return .Some(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 224u64).to_u64())
+        }
+        if fn_va == FN_NAT_CREATE {
+            let n = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 232u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 232u64, n)
+            let fail_on = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 228u64)
+            if fail_on != 0u32 && n == fail_on {
+                return .Some(E_FAIL.cast_unsigned().to_u64())
+            }
+            port_guest_mem.GuestMemSys.copy(args[4u64], args[1u64], 128u64)
+            port_guest_mem.GuestMemSys.wr_u64(args[5u64], 0x9000u64 + n.to_u64())
+            return .Some(0u64)
+        }
+        if fn_va == FN_NAT_DELETE {
+            let d = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 236u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 236u64, d)
+            return .Some(0u64)
+        }
+        if fn_va == FN_COL_COUNT {
+            port_guest_mem.GuestMemSys.wr_u32(args[1u64], 2u32)
+            return .Some(0u64)
+        }
+        if fn_va == FN_COL_GET {
+            port_guest_mem.GuestMemSys.wr_u64(args[2u64], port_guest_mem.GuestMemSys.rd_u64(cfg_va + 664u64))
+            return .Some(0u64)
+        }
+        if fn_va == FN_COL_ADD {
+            let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 656u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 656u64, c)
+            return .Some(0u64)
+        }
+        if fn_va == FN_DM_QI {
+            let .Some(iid) = guest_read_guid(args[1u64]) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECT3DDEVICEMANAGER9 {
+                port_guest_mem.GuestMemSys.wr_u64(args[2u64], args[0u64])
+                return .Some(0u64)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(args[2u64], 0u64)
+            return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+        }
+        if fn_va == FN_DM_OPEN {
+            port_guest_mem.GuestMemSys.wr_u64(args[1u64], 0x777u64)
+            return .Some(0u64)
+        }
+        if fn_va == FN_DM_CLOSE { return .Some(0u64) }
+        if fn_va == FN_DM_SVC {
+            port_guest_mem.GuestMemSys.wr_u64(args[3u64], port_guest_mem.GuestMemSys.rd_u64(cfg_va + 672u64))
+            return .Some(0u64)
+        }
+        if fn_va == FN_DEV_CREATESURF {
+            let surf = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 680u64)
+            let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 124u64) + 1u32
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 124u64, r)
+            port_guest_mem.GuestMemSys.wr_u64(args[8u64], surf)
+            return .Some(0u64)
+        }
+        if fn_va == FN_STM_WRITE {
+            let pos = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 688u64).to_u64()
+            let cb = args[2u64]
+            port_guest_mem.GuestMemSys.copy(cfg_va + 800u64 + pos, args[1u64], cb)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 688u64, (pos + cb).to_u32())
+            if args[3u64] != 0u64 { port_guest_mem.GuestMemSys.wr_u32(args[3u64], cb.to_u32()) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_STM_READ {
+            let pos = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 688u64).to_u64()
+            let cb = args[2u64]
+            port_guest_mem.GuestMemSys.copy(args[1u64], cfg_va + 800u64 + pos, cb)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 688u64, (pos + cb).to_u32())
+            if args[3u64] != 0u64 { port_guest_mem.GuestMemSys.wr_u32(args[3u64], cb.to_u32()) }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string_len(_units: [u16]) -> u64 { 0u64 }
+
+    fn mf_create_attributes(_initial_size: u32) -> (i32, u64) {
+        let mt = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 128u64)
+        if mt != 0u64 { (S_OK, mt) } else { (E_NOTIMPL, 0u64) }
+    }
+    fn mf_create_media_type() -> (i32, u64) {
+        let mt = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 128u64)
+        if mt != 0u64 { (S_OK, mt) } else { (E_NOTIMPL, 0u64) }
+    }
+    fn mf_create_video_media_type(_format_va: u64) -> (i32, u64) {
+        let mt = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 128u64)
+        if mt != 0u64 { (S_OK, mt) } else { (E_NOTIMPL, 0u64) }
+    }
+    fn mf_create_dxgi_surface_buffer(_riid_va: u64, _s: u64, _sub: u32, _bu: i32) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn mf_wrap_media_type(_orig: u64, _major: Guid, _sub: Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn is_native_media_type(mt_va: u64) -> bool {
+        mt_va != 0u64 && mt_va == port_guest_mem.GuestMemSys.rd_u64(cfg_va + 128u64)
+    }
+    fn mf_init_attributes_from_blob(_dest: u64, _data: [u8]) -> i32 { S_OK }
+    fn mf_serialize_attributes_to_stream(_store: u64, _opts: u32, _stm: u64) -> i32 { S_OK }
+    fn mf_deserialize_attributes_from_stream(_store: u64, _opts: u32, _stm: u64) -> i32 { S_OK }
+    fn mf_get_system_time() -> i64 { port_guest_mem.GuestMemSys.rd_u64(cfg_va).cast_signed() }
+    fn mf_get_config_dword(key_name: str) -> Result<u32, i32> {
+        if key_name == "TimeManager\\MaxSystemTimeSlewPercent" {
+            let v = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 8u64)
+            return if v == std.u32.MAX { .Err(MF_E_ATTRIBUTENOTFOUND) } else { .Ok(v) }
+        }
+        if key_name == "RT\\AssignQueues" {
+            let v = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 12u64)
+            return if v == std.u32.MAX { .Err(MF_E_ATTRIBUTENOTFOUND) } else { .Ok(v) }
+        }
+        .Err(MF_E_ATTRIBUTENOTFOUND)
+    }
+    fn mf_create_async_result(_obj: u64, _cb: u64, _st: u64) -> (i32, u64) {
+        let ar = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 176u64)
+        if ar != 0u64 { (S_OK, ar) } else { (E_NOTIMPL, 0u64) }
+    }
+    fn mf_put_work_item(_q: u32, cb_va: u64, _st: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 200u64, cb_va)
+        S_OK
+    }
+    fn mf_publish_and_invoke_async(_r: u64, _cb: u64, status: i32, bytes: u32, _gen: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 184u64, status.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 188u64, bytes)
+        let c = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 192u64) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 192u64, c)
+        S_OK
+    }
+    fn is_native_async_result(obj_va: u64) -> bool {
+        obj_va != 0u64 && obj_va == port_guest_mem.GuestMemSys.rd_u64(cfg_va + 176u64)
+    }
+    fn co_create_instance(clsid: Guid, _clsctx: u32, _riid: Guid) -> (i32, u64) {
+        if clsid == TEST_MFT_GUID {
+            let p = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 664u64)
+            if p != 0u64 { return (S_OK, p) }
+        }
+        (CLASS_E_CLASSNOTAVAILABLE, 0u64)
+    }
+    fn evr_new_video_sample(_expose_desired: bool) -> (i32, u64) {
+        let s = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 136u64)
+        if s == 0u64 { return (E_NOTIMPL, 0u64) }
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 140u64, 1u32)
+        (S_OK, s)
+    }
+    fn evr_attach_sample_lease(_sample_va: u64, lease_id: u64) -> bool {
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 152u64, lease_id)
+        port_guest_mem.GuestMemSys.rd_u32(cfg_va + 148u64) != 0u32
+    }
+
+    fn active_generation() -> Option<u64> {
+        let g = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 16u64)
+        if g == 0u64 { .None } else { .Some(g) }
+    }
+    fn started_platform_state() -> Option<PlatformGenState> {
+        let g = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 16u64)
+        if g == 0u64 { return .None }
+        .Some(PlatformGenState {
+            generation: g,
+            count: port_guest_mem.GuestMemSys.rd_u32(cfg_va + 24u64),
+            sockets: port_guest_mem.GuestMemSys.rd_u32(cfg_va + 28u64) != 0u32,
+        })
+    }
+    fn mf_sockets_active() -> bool { port_guest_mem.GuestMemSys.rd_u32(cfg_va + 28u64) != 0u32 }
+    fn private_workqueues() -> bool { port_guest_mem.GuestMemSys.rd_u32(cfg_va + 32u64) != 0u32 }
+    fn ensure_io_port(_gen: u64) -> u64 { port_guest_mem.GuestMemSys.rd_u64(cfg_va + 40u64) }
+    fn retire_io_port(_gen: u64) {}
+    fn join_io_port(file_handle: u64, port_handle: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 48u64, file_handle)
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 56u64, port_handle)
+        S_OK
+    }
+    fn get_computer_name(_format: u32) -> Result<str, u32> { .Ok("GUEST-BOX") }
+
+    // Mini single-transform HKCR store at cfg_va + 700
+    fn hkcr_open(subkey: str, create: bool) -> Result<u64, u32> {
+        let cat_s = format_guid_lower(TEST_CAT_GUID)
+        let mft_s = format_guid_lower(TEST_MFT_GUID)
+        let t_path = reg_path_2(HKCR_TRANSFORMS, mft_s)
+        let c_path = reg_path_2(HKCR_CATEGORIES, cat_s)
+        let cm_path = reg_path_3(HKCR_CATEGORIES, cat_s, mft_s)
+        let active = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 700u64) != 0u32
+        let cat_on = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 708u64) != 0u32
+        if subkey == t_path {
+            if create { port_guest_mem.GuestMemSys.wr_u32(cfg_va + 700u64, 1u32); return .Ok(1u64) }
+            return if active { .Ok(1u64) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+        if subkey == c_path {
+            if create { port_guest_mem.GuestMemSys.wr_u32(cfg_va + 708u64, 1u32); return .Ok(2u64) }
+            return if cat_on { .Ok(2u64) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+        if subkey == cm_path {
+            if create { port_guest_mem.GuestMemSys.wr_u32(cfg_va + 708u64, 1u32); return .Ok(3u64) }
+            return if cat_on { .Ok(3u64) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+        if subkey == HKCR_CATEGORIES {
+            return if cat_on { .Ok(4u64) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn hkcr_close(_key: u64) {}
+    fn hkcr_delete(subkey: str) -> u32 {
+        let cat_s = format_guid_lower(TEST_CAT_GUID)
+        let mft_s = format_guid_lower(TEST_MFT_GUID)
+        if subkey == reg_path_2(HKCR_TRANSFORMS, mft_s) {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 700u64, 0u32)
+            return 0u32
+        }
+        if subkey == reg_path_3(HKCR_CATEGORIES, cat_s, mft_s) {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 708u64, 0u32)
+            return 0u32
+        }
+        ERROR_FILE_NOT_FOUND
+    }
+    fn hkcr_enum_subkey(key: u64, index: u32) -> HostRegEnum {
+        let cat_on = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 708u64) != 0u32
+        if index != 0u32 || !cat_on { return .NoMoreItems }
+        if key == 2u64 { return .Ok(format_guid_lower(TEST_MFT_GUID)) }
+        if key == 4u64 { return .Ok(format_guid_lower(TEST_CAT_GUID)) }
+        .NoMoreItems
+    }
+    fn hkcr_query_value(key: u64, name: str) -> HostRegValue {
+        if key != 1u64 { return .NotFound }
+        if name == "MFTFlags" {
+            let f = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 704u64)
+            let b: Vec<u8> = Vec.with_capacity(4u64)
+            push_u32_le(mut b, f)
+            return .Ok { kind: REG_DWORD, data: move b }
+        }
+        if name == "" {
+            let n = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 712u64).to_u64()
+            if n == 0u64 { return .NotFound }
+            let .Some(b) = guest_read_vec(cfg_va + 716u64, n) else { return .NotFound }
+            return .Ok { kind: REG_SZ, data: move b }
+        }
+        .NotFound
+    }
+    fn hkcr_set_value(key: u64, name: str, _kind: u32, data: [u8]) -> u32 {
+        if key != 1u64 { return ERROR_NOT_SUPPORTED }
+        if name == "MFTFlags" && data.len() == 4u64 {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 704u64, bytes_rd_u32(data, 0u64))
+            return 0u32
+        }
+        if name == "" && data.len() <= 64u64 {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 712u64, data.len().to_u32())
+            let _ = guest_write_slice(cfg_va + 716u64, data)
+            return 0u32
+        }
+        0u32
+    }
+
+    // Mini loopback Winsock mock
+    fn wsa_startup() -> u32 {
+        let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 36u64).cast_signed() + 1i32
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 36u64, r.cast_unsigned())
+        0u32
+    }
+    fn wsa_cleanup() {
+        let r = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 36u64).cast_signed() - 1i32
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 36u64, r.cast_unsigned())
+    }
+    fn wsa_last_error() -> u32 { port_guest_mem.GuestMemSys.rd_u32(cfg_va + 92u64) }
+    fn wsa_socket(_fam: i32, sock_type: i32, _proto: i32, _flags: u32) -> u64 {
+        let slot: u64 = 0u64
+        for i in 0u64..8u64 {
+            let b = cfg_va + 256u64 + i * 32u64
+            if port_guest_mem.GuestMemSys.rd_u64(b) == 0u64 {
+                slot = b
+                break
+            }
+        }
+        if slot == 0u64 { return INVALID_SOCKET }
+        let id = max_u32(port_guest_mem.GuestMemSys.rd_u32(cfg_va + 88u64), 100u32)
+        port_guest_mem.GuestMemSys.wr_u32(cfg_va + 88u64, id + 1u32)
+        port_guest_mem.GuestMemSys.zero(slot, 32u64)
+        port_guest_mem.GuestMemSys.wr_u64(slot, id.to_u64())
+        port_guest_mem.GuestMemSys.wr_u32(slot + 8u64, sock_type.cast_unsigned())
+        id.to_u64()
+    }
+    fn wsa_closesocket(sock: u64) -> i32 {
+        let .Some(b) = mock_find_sock_slot(cfg_va, sock) else { return -1i32 }
+        port_guest_mem.GuestMemSys.wr_u64(b, 0u64)
+        port_guest_mem.GuestMemSys.wr_u16(b + 14u64, 1u16)
+        0i32
+    }
+    fn wsa_shutdown(_sock: u64, _how: i32) -> i32 { 0i32 }
+    fn wsa_bind(sock: u64, addr: [u8]) -> i32 {
+        let .Some(b) = mock_find_sock_slot(cfg_va, sock) else { return -1i32 }
+        let req_port = if addr.len() >= 4u64 { bytes_rd_u16_be(addr, 2u64) } else { 0u16 }
+        let busy = port_guest_mem.GuestMemSys.rd_u16(cfg_va + 240u64)
+        if req_port != 0u16 && req_port == busy {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 92u64, WSAEADDRINUSE)
+            return -1i32
+        }
+        let assigned = if req_port == 0u16 {
+            let eph = port_guest_mem.GuestMemSys.rd_u16(cfg_va + 244u64)
+            if eph == 0u16 { 50000u16 } else { eph }
+        } else {
+            req_port
+        }
+        port_guest_mem.GuestMemSys.wr_u16(b + 12u64, assigned)
+        0i32
+    }
+    fn wsa_listen(sock: u64, _backlog: i32) -> i32 {
+        let .Some(b) = mock_find_sock_slot(cfg_va, sock) else { return -1i32 }
+        port_guest_mem.GuestMemSys.wr_u16(b + 22u64, 1u16)
+        0i32
+    }
+    fn wsa_getsockname(sock: u64) -> Result<Vec<u8>, u32> {
+        let .Some(b) = mock_find_sock_slot(cfg_va, sock) else {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 92u64, WSAENOTSOCK)
+            return .Err(WSAENOTSOCK)
+        }
+        let port = port_guest_mem.GuestMemSys.rd_u16(b + 12u64)
+        .Ok(mock_loopback_v4_bytes(port, true))
+    }
+    fn wsa_getpeername(sock: u64) -> Result<Vec<u8>, u32> {
+        let .Some(b) = mock_find_sock_slot(cfg_va, sock) else { return .Err(WSAENOTSOCK) }
+        let pport = port_guest_mem.GuestMemSys.rd_u16(b + 20u64)
+        if pport == 0u16 { return .Err(10057u32) }
+        let is_lo = port_guest_mem.GuestMemSys.rd_u32(b + 16u64) != 0u32
+        .Ok(mock_loopback_v4_bytes(pport, is_lo))
+    }
+    fn wsa_getsockopt(sock: u64, level: i32, optname: i32, _max_len: u32) -> Result<Vec<u8>, u32> {
+        let .Some(b) = mock_find_sock_slot(cfg_va, sock) else {
+            port_guest_mem.GuestMemSys.wr_u32(cfg_va + 92u64, WSAENOTSOCK)
+            return .Err(WSAENOTSOCK)
+        }
+        if level == SOL_SOCKET && optname == SO_TYPE {
+            let ty = port_guest_mem.GuestMemSys.rd_u32(b + 8u64)
+            let out: Vec<u8> = Vec.with_capacity(4u64)
+            push_u32_le(mut out, ty)
+            return .Ok(move out)
+        }
+        let out: Vec<u8> = Vec.with_capacity(4u64)
+        push_u32_le(mut out, 65507u32)
+        .Ok(move out)
+    }
+    fn wsa_setsockopt(_sock: u64, _level: i32, _optname: i32, _val: [u8]) -> i32 { 0i32 }
+    fn wsa_ioctlsocket_u32(_sock: u64, _cmd: i32, _val: u32) -> i32 { 0i32 }
+    fn submit_socket_op(
+        op_id: u64, _sock: u64, _proto: i32, _flags: u32, _kind: SocketOpKind,
+        _payload: [u8], _remote: [u8], _rb: u64, _rl: u32, _ro: u64, _gen: u64,
+    ) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 208u64, op_id)
+        S_OK
+    }
+    fn submit_accept_op(op_id: u64, _lsock: u64, _fam: u16, _gen: u64) -> i32 {
+        port_guest_mem.GuestMemSys.wr_u64(cfg_va + 216u64, op_id)
+        S_OK
+    }
+}
+
+priv fn init_test_cfg(mut s: MfplatBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cfg = alloc_scratch(mut s, 1024u64)
+    assert(cfg != 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 8u64, std.u32.MAX)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 12u64, std.u32.MAX)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 148u64, 1u32)
+    cfg
+}
+
+priv fn run_host_task_for(
+    mut st: MfplatBState, ar: u64, cb: u64, hostname: str, gen: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    assert(ensure_vtables(mut st))
+    let tva = alloc_shell_1(mut st, st.vtables.host_task)
+    assert(tva != 0u64)
+    let _ = com_add_ref(mut st, ar)
+    st.host_tasks.insert(tva, HostTaskEntry {
+        refs: 1u32, result_va: ar, callback_va: cb, hostname: hostname.clone(), generation: gen,
+    })
+    let hr = call_vt_hr(mut st, tva, 4u64, 0u64, 0u64, 0u64)
+    com_release(mut st, tva)
+    hr
+}
+
+priv fn make_mock_vtable_obj(mut st: MfplatBState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = alloc_scratch(mut st, slots.len() * 8u64)
+    assert(vt != 0u64)
+    for i in 0u64..slots.len() {
+        port_guest_mem.GuestMemSys.wr_u64(vt + i * 8u64, slots[i])
+    }
+    let obj = alloc_scratch(mut st, 8u64)
+    assert(obj != 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn make_mock_mt(mut st: MfplatBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt: [u64; 36] = [FN_NOOP_OK; 36]
+    vt[1u64] = FN_NOOP_REF
+    vt[2u64] = FN_NOOP_REF
+    vt[7u64] = FN_MT_GET_U32
+    vt[8u64] = FN_MT_GET_U64
+    vt[10u64] = FN_MT_GET_GUID
+    vt[21u64] = FN_MT_SET_U32
+    vt[22u64] = FN_MT_SET_U64
+    vt[24u64] = FN_MT_SET_GUID
+    vt[30u64] = FN_MT_GET_COUNT
+    vt[33u64] = FN_MT_GET_MAJOR
+    vt[35u64] = FN_MT_IS_EQUAL
+    make_mock_vtable_obj(mut st, vt)
+}
+
+priv fn make_mock_sample(mut st: MfplatBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt: [u64; 47] = [FN_NOOP_OK; 47]
+    vt[1u64] = FN_NOOP_REF
+    vt[2u64] = FN_SAMPLE_REL
+    vt[23u64] = FN_SAMPLE_SET_DBL
+    vt[42u64] = FN_SAMPLE_ADDBUF
+    make_mock_vtable_obj(mut st, vt)
+}
+
+priv fn make_mock_surf(mut st: MfplatBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt: [u64; 15] = [FN_NOOP_OK; 15]
+    vt[0u64] = FN_SURF_QI
+    vt[1u64] = FN_SURF_ADD
+    vt[2u64] = FN_SURF_REL
+    vt[12u64] = FN_SURF_DESC
+    vt[13u64] = FN_SURF_LOCK
+    vt[14u64] = FN_SURF_UNLOCK
+    make_mock_vtable_obj(mut st, vt)
+}
+
+priv fn call_vt_hr(mut st: MfplatBState, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    com_call_slot3(mut st, obj, slot, rdx, r8, r9)
+}
+
+test "exports count band registration and idempotent destroy" {
+    assert(EXPORT_COUNT == 52u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_3800_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END == 0xFFFF_4000_3800_0340u64)
+    assert(COM_VTABLE_COUNT == 321u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+    for i in 0u32..52u32 {
+        assert(ordinal_for_id(i).is_none())
+        let .Some(name) = export_name_by_id(i) else { assert(false); break }
+        assert(export_id_by_name(name) == .Some(i))
+        let .Some(tok) = export_token(i) else { assert(false); break }
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i))
+        assert(is_dispatch_va(tok))
+    }
+    assert(export_name_by_id(52u32).is_none())
+    assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 8u64).is_none())
+    // Disjoint from win32-mf and 0x37
+    assert(export_id_by_name("MFStartup").is_none())
+    assert(export_id_by_name("MFCreateMediaType").is_none())
+    assert(export_id_by_name("MFCreateSourceResolver").is_none())
+    assert(export_id_by_name("MFCreateMemoryBuffer").is_none())
+    assert(export_id_by_name("MFGetSystemTime").is_none())
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(RegisterError.NullBase))
+    assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(RegisterError.ZeroStride))
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(RegisterError.AddressOverflow))
+    reg.register_export(MFPLAT_DLL, .Name("MFllMulDiv"), .FnPtr(0x1111u64))
+    reg.register_export(MFPLAT_DLL, .Name("MFGetPlatform"), .DataPtr(0x2222u64))
+    reg.register_export(MFPLAT_DLL, .Name("MFTEnum"), .WineStub {
+        module: MFPLAT_DLL, key: .Name("MFTEnum"), syscall: false,
+    })
+    assert(register_exports(mut reg) == 50u64)
+    assert(register_exports(mut reg) == 0u64)
+    assert((try reg.resolve_name(MFPLAT_DLL, "MFllMulDiv")) == .Ok(.FnPtr(0x1111u64)))
+    assert((try reg.resolve_name(MFPLAT_DLL, "MFGetPlatform")) == .Ok(.DataPtr(0x2222u64)))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+        assert(data_exports(st).is_empty())
+        assert(!st.is_destroyed())
+        assert(dispatch_by_name(mut st, "MFPlatformLittleEndian", Win64Args {}) == .Some(.Return(1u32)))
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE, Win64Args {}).is_none())
+    }
+}
+
+test "fail-closed unavailable host defaults" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let out_va = alloc_scratch(mut st, 32u64)
+    assert(dispatch_by_name(mut st, "MFGetPlatform", Win64Args {}) == .Some(.Return64(0u64)))
+    assert(dispatch_by_name(mut st, "MFGetIoPortHandle", Win64Args {}) == .Some(.Return64(0u64)))
+    assert(dispatch_by_name(mut st, "MFJoinIoPort", Win64Args { rcx: 1u64 }) == .Some(res_i32(MF_E_PLATFORM_NOT_INITIALIZED)))
+    assert(dispatch_by_name(mut st, "MFCreateSystemUnderlyingClock", Win64Args {}) == .Some(res_i32(E_INVALIDARG)))
+    assert(dispatch_by_name(mut st, "MFCreateSystemUnderlyingClock", Win64Args { rcx: out_va }) == .Some(res_i32(E_POINTER)))
+    assert(dispatch_by_name(mut st, "MFGetPrivateWorkqueues", Win64Args {}) == .Some(res_i32(E_INVALIDARG)))
+    assert(dispatch_by_name(mut st, "MFBeginGetHostByName", Win64Args {}) == .Some(res_i32(MF_E_PLATFORM_NOT_INITIALIZED)))
+    assert(dispatch_by_name(mut st, "MFEndGetHostByName", Win64Args {}) == .Some(res_i32(MF_E_PLATFORM_NOT_INITIALIZED)))
+    assert(dispatch_by_name(mut st, "MFCreateSocket", Win64Args {}) == .Some(res_i32(MF_E_PLATFORM_NOT_INITIALIZED)))
+    assert(dispatch_by_name(mut st, "MFCreateSocketListener", Win64Args {}) == .Some(res_i32(MF_E_PLATFORM_NOT_INITIALIZED)))
+    assert(dispatch_by_name(mut st, "MFCreateUdpSockets", Win64Args {}) == .Some(res_i32(MF_E_PLATFORM_NOT_INITIALIZED)))
+    assert(dispatch_by_name(mut st, "MFGetMFTMerit", Win64Args { rcx: cfg, rdx: 4u64, r8: cfg, r9: out_va }) == .Some(res_i32(E_NOTIMPL)))
+    assert(dispatch_by_name(mut st, "MFCreateTransformActivate", Win64Args { rcx: out_va }) == .Some(res_i32(S_OK)))
+    let act = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert(act != 0u64)
+    let _ = guest_write_guid(out_va + 8u64, IID_IMFTRANSFORM)
+    let _ = dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, COM_VTABLE_BASE + 180u64 * 16u64 + 33u64 * 16u64,
+        Win64Args { rcx: act, rdx: out_va + 8u64, r8: out_va + 24u64 })
+    assert(port_guest_mem.GuestMemSys.rd_u64(out_va + 24u64) == 0u64)
+    st.destroy()
+    }
+}
+
+test "format tables and helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let mt = make_mock_mt(mut st)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 128u64, mt)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 652u64, MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES)
+    let sc = alloc_scratch(mut st, 256u64)
+    assert(mf_map_dx9_format_to_dxgi_format(D3DFMT_A8R8G8B8) == 87u32)
+    assert(mf_map_dxgi_format_to_dx9_format(87u32) == D3DFMT_A8R8G8B8)
+    assert(mf_map_dxgi_format_to_dx9_format(91u32) == D3DFMT_A8R8G8B8)
+    assert(mf_map_dxgi_format_to_dx9_format(55u32) == 70u32)
+    assert(mf_map_dx9_format_to_dxgi_format(FCC_NV12) == 103u32)
+    assert(mf_map_dx9_format_to_dxgi_format(99999u32) == 0u32)
+    assert(mf_get_plane_size(FCC_NV12, 16u32, 8u32, sc) == S_OK)
+    assert(port_guest_mem.GuestMemSys.rd_u32(sc) == 192u32)
+    assert(mf_get_plane_size(0x9999u32, 16u32, 8u32, sc) == S_OK)
+    assert(port_guest_mem.GuestMemSys.rd_u32(sc) == 0u32)
+    // BITMAPINFOHEADER (40B) for 10x4 32bpp RGB
+    port_guest_mem.GuestMemSys.zero(sc, 64u64)
+    port_guest_mem.GuestMemSys.wr_u32(sc, 40u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 4u64, 10u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 8u64, 4u32)
+    port_guest_mem.GuestMemSys.wr_u16(sc + 12u64, 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(sc + 14u64, 32u16)
+    assert(mf_calculate_bitmap_image_size(sc, 40u32, sc + 48u64, sc + 52u64) == S_OK)
+    assert(port_guest_mem.GuestMemSys.rd_u32(sc + 48u32.to_u64()) == 160u32)
+    // MFllMulDiv exact 128-bit & edge cases
+    assert(mf_ll_mul_div(10i64, 3i64, 2i64, 1i64) == 15i64)
+    assert(mf_ll_mul_div(10i64, 3i64, 2i64, 0i64) == 15i64)
+    assert(mf_ll_mul_div(1000_000_000_000i64, 1000_000_000_000i64, 1000_000_000_000i64, 0i64) == 1000_000_000_000i64)
+    assert(mf_ll_mul_div(5i64, 2i64, 0i64, 0i64) == std.i64.MAX)
+    assert(mf_ll_mul_div(-5i64, 2i64, 0i64, 0i64) == std.i64.MIN)
+    assert(mf_ll_mul_div(std.i64.MAX, std.i64.MAX, 1i64, 0i64) == std.i64.MAX)
+    // Validate media type size
+    let _ = guest_write_guid(sc + 80u64, BLOCK_WAVE)
+    port_guest_mem.GuestMemSys.zero(sc + 96u64, 32u64)
+    assert(mf_validate_media_type_size(sc + 80u64, sc + 96u64, 18u32) == S_OK)
+    assert(mf_validate_media_type_size(sc + 80u64, sc + 96u64, 10u32) == MF_E_INVALIDMEDIATYPE)
+    provide { MockMfplatHost(cfg) } {
+        let _ = guest_write_guid(cfg + 600u64, MF_MEDIA_TYPE_VIDEO)
+        let _ = guest_write_guid(cfg + 616u64, MF_VIDEO_FORMAT_RGB32)
+        assert(mf_compare_full_to_partial_media_type(mut st, mt, mt) == S_OK)
+        // MFCreateVideoMediaTypeFromBitMapInfoHeaderEx (10 args via dispatch)
+        let stack = alloc_scratch(mut st, 64u64)
+        port_guest_mem.GuestMemSys.wr_u64(stack + 0u64, 2u64) // interlace
+        port_guest_mem.GuestMemSys.wr_u64(stack + 8u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(stack + 16u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(stack + 24u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(stack + 32u64, 0u64) // arg 8
+        port_guest_mem.GuestMemSys.wr_u64(stack + 40u64, sc + 160u64) // arg 9: out
+        let tok = export_token(EXP_MF_CREATE_VIDEO_MEDIA_TYPE_FROM_BITMAP_INFO_HEADER_EX) ?? 0u64
+        let a = Win64Args { rcx: sc, rdx: 40u64, r8: 1u64, r9: 1u64, stack_args_va: stack }
+        assert(dispatch_token_with_host(mut st, tok, a) == .Some(res_i32(S_OK)))
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 160u64) == mt)
+        // VIDEOINFOHEADER (88B)
+        let vih = alloc_scratch(mut st, 128u64)
+        port_guest_mem.GuestMemSys.wr_u32(vih + 48u64, 40u32)
+        port_guest_mem.GuestMemSys.wr_u32(vih + 52u64, 8u32)
+        port_guest_mem.GuestMemSys.wr_u32(vih + 56u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u16(vih + 60u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(vih + 62u64, 32u16)
+        assert(mf_init_media_type_from_video_info_header(mut st, mt, vih, 88u32, 0u64) == S_OK)
+        // VIDEOINFOHEADER2 (112B)
+        let vih2 = alloc_scratch(mut st, 128u64)
+        port_guest_mem.GuestMemSys.wr_u32(vih2 + 72u64, 40u32)
+        port_guest_mem.GuestMemSys.wr_u32(vih2 + 76u64, 8u32)
+        port_guest_mem.GuestMemSys.wr_u32(vih2 + 80u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u16(vih2 + 84u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(vih2 + 86u64, 32u16)
+        assert(mf_init_media_type_from_video_info_header2(mut st, mt, vih2, 112u32, 0u64) == S_OK)
+    }
+    st.destroy()
+    }
+}
+
+test "2d buffer media type buffer and legacy buffer" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let mt = make_mock_mt(mut st)
+    let sample = make_mock_sample(mut st)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 128u64, mt)
+    let sc = alloc_scratch(mut st, 128u64)
+    provide { MockMfplatHost(cfg) } {
+        assert(mf_create_2d_media_buffer(mut st, 4u32, 2u32, D3DFMT_X8R8G8B8, FALSE_BOOL, sc) == S_OK)
+        let buf = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let .Ok(b2d) = com_qi(mut st, buf, IID_IMF2DBUFFER2) else { assert(false); st.destroy(); return }
+        assert(call_vt_hr(mut st, b2d, 3u64, sc + 8u64, sc + 16u64, 0u64) == S_OK)
+        let scan0 = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        let pitch = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64).cast_signed()
+        assert(scan0 != 0u64 && pitch == 64i32)
+        port_guest_mem.GuestMemSys.wr_u32(scan0, 0x1122_3344u32)
+        // 1D lock fails while 2D locked
+        assert(call_vt_hr(mut st, buf, 3u64, sc + 24u64, 0u64, 0u64) == MF_E_INVALIDREQUEST)
+        assert(call_vt_hr(mut st, b2d, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        // 1D shadow lock reads pixel and blocks 2D lock, then writes back
+        assert(call_vt_hr(mut st, buf, 3u64, sc + 24u64, sc + 32u64, sc + 36u64) == S_OK)
+        let p1d = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p1d) == 0x1122_3344u32)
+        assert(call_vt_hr(mut st, b2d, 3u64, sc + 8u64, sc + 16u64, 0u64) == MF_E_INVALIDREQUEST)
+        port_guest_mem.GuestMemSys.wr_u32(p1d, 0x5566_7788u32)
+        assert(call_vt_hr(mut st, buf, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(call_vt_hr(mut st, b2d, 3u64, sc + 8u64, sc + 16u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)) == 0x5566_7788u32)
+        assert(call_vt_hr(mut st, b2d, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        // IMFGetService
+        let .Ok(svc) = com_qi(mut st, buf, IID_IMFGETSERVICE) else { assert(false); st.destroy(); return }
+        let _ = guest_write_guid(sc + 48u64, MR_BUFFER_SERVICE)
+        let _ = guest_write_guid(sc + 64u64, IID_IUNKNOWN)
+        assert(call_vt_hr(mut st, svc, 3u64, sc + 48u64, sc + 64u64, sc + 80u64) == E_NOTIMPL)
+        com_release(mut st, svc)
+        // Legacy buffer with offset + IMFSample slot 23 xmm2 forwarding
+        assert(mf_create_legacy_media_buffer_on_mf_media_buffer(mut st, sample, buf, 4u32, sc + 88u64) == S_OK)
+        let leg = port_guest_mem.GuestMemSys.rd_u64(sc + 88u64)
+        assert(call_vt_hr(mut st, leg, 4u64, sc + 96u64, 0u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 96u64) == 124u32)
+        assert(call_vt_hr(mut st, leg, 3u64, 8u64, 0u64, 0u64) == S_OK)
+        let .Ok(lsamp) = com_qi(mut st, leg, IID_IMFSAMPLE) else { assert(false); st.destroy(); return }
+        let bits = std.f64.to_bits(3.5f64)
+        assert(com_call_xmm2(mut st, lsamp, 23u64, sc + 64u64, bits) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(cfg + 168u64) == bits)
+        com_release(mut st, lsamp)
+        com_release(mut st, leg)
+        assert(mf_create_legacy_media_buffer_on_mf_media_buffer(mut st, 0u64, buf, 9999u32, sc + 88u64) == E_INVALIDARG)
+        com_release(mut st, b2d)
+        com_release(mut st, buf)
+        // Audio MFCreateMediaBufferFromMediaType (128-bit)
+        let _ = guest_write_guid(cfg + 600u64, MF_MEDIA_TYPE_AUDIO)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 644u64, 192000u32)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 648u64, 4u32)
+        assert(mf_create_media_buffer_from_media_type(mut st, mt, 10_000_000i64, 0u32, 16u32, sc) == S_OK)
+        let abuf = port_guest_mem.GuestMemSys.rd_u64(sc)
+        assert(buf_get_max_len_any(mut st, abuf) == .Ok(192020u32))
+        com_release(mut st, abuf)
+    }
+    st.destroy()
+    }
+}
+
+test "descriptors attributes and presentation serialization" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let mt = make_mock_mt(mut st)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 128u64, mt)
+    let sc = alloc_scratch(mut st, 128u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc, mt)
+    provide { MockMfplatHost(cfg) } {
+        assert(mf_create_stream_descriptor(mut st, 7u32, 1u32, sc, sc + 8u64) == S_OK)
+        let sd = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        assert(attr_set_u32_any(mut st, sd, TEST_KEY_U32, 42u32) == S_OK)
+        let _ = guest_write_guid(sc + 16u64, TEST_KEY_DBL)
+        assert(com_call_xmm2(mut st, sd, 23u64, sc + 16u64, std.f64.to_bits(2.25f64)) == S_OK)
+        assert(attr_set_string_any(mut st, sd, TEST_KEY_STR, "hello") == S_OK)
+        assert(mf_create_presentation_descriptor(mut st, 1u32, sc + 8u64, sc + 32u64) == S_OK)
+        let pd = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+        assert(call_vt_hr(mut st, pd, 35u64, 0u64, 0u64, 0u64) == S_OK) // SelectStream
+        assert(mf_serialize_presentation_descriptor(mut st, pd, sc + 40u64, sc + 48u64) == S_OK)
+        let sz = port_guest_mem.GuestMemSys.rd_u32(sc + 40u64)
+        let blob = port_guest_mem.GuestMemSys.rd_u64(sc + 48u64)
+        assert(sz > 8u32 && port_guest_mem.GuestMemSys.rd_u32(blob) == FCC_PD01)
+        assert(mf_deserialize_presentation_descriptor(mut st, sz, blob, sc + 56u64) == S_OK)
+        let pd2 = port_guest_mem.GuestMemSys.rd_u64(sc + 56u64)
+        assert(call_vt_hr(mut st, pd2, 34u64, 0u64, sc + 64u64, sc + 72u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 64u64) == 1u32)
+        let sd2 = port_guest_mem.GuestMemSys.rd_u64(sc + 72u64)
+        assert(com_get_u32_slot(mut st, sd2, 33u64) == .Ok(7u32))
+        assert(attr_get_u32_any(mut st, sd2, TEST_KEY_U32) == .Some(42u32))
+        // Compare attributes
+        assert(call_vt_hr(mut st, sd, 6u64, sd2, MF_ATTRIBUTES_MATCH_ALL_ITEMS.to_u64(), sc + 80u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 80u64) == 1u32)
+        // Corrupt magic rejected
+        port_guest_mem.GuestMemSys.wr_u32(blob, 0x12345678u32)
+        assert(mf_deserialize_presentation_descriptor(mut st, sz, blob, sc + 88u64) < 0i32)
+        task_mem_free(mut st, blob)
+        com_release(mut st, sd2)
+        com_release(mut st, pd2)
+        com_release(mut st, pd)
+        com_release(mut st, sd)
+    }
+    st.destroy()
+    }
+}
+
+test "merit plugin control and mft enum" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let sc = alloc_scratch(mut st, 256u64)
+    let dummy_inst = make_mock_vtable_obj(mut st, [FN_INST_QI, FN_NOOP_REF, FN_NOOP_REF])
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 664u64, dummy_inst)
+    provide { MockMfplatHost(cfg) } {
+        // MFGetMFTMerit via IMFActivate's IMFAttributes
+        assert(mf_create_transform_activate(mut st, sc) == S_OK)
+        let act = port_guest_mem.GuestMemSys.rd_u64(sc)
+        assert(attr_set_u32_any(mut st, act, MFT_CODEC_MERIT_ATTRIBUTE, 0x1234u32) == S_OK)
+        assert(mf_get_mft_merit(mut st, act, 0u32, 0u64, sc + 8u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64) == 0x1234u32)
+        assert(mf_get_mft_merit(mut st, act, 4u32, 0u64, sc + 8u64) == E_INVALIDARG)
+        com_release(mut st, act)
+        // Plugin control singleton
+        assert(mf_get_plugin_control(mut st, sc + 16u64) == S_OK)
+        let pc = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let _ = guest_write_guid(sc + 32u64, TEST_MFT_GUID)
+        assert(call_vt_hr(mut st, pc, 6u64, 0u64, sc + 32u64, 0u64) == HRESULT_NOT_FOUND)
+        assert(call_vt_hr(mut st, pc, 8u64, 0u64, sc + 32u64, 1u64) == S_OK)
+        assert(call_vt_hr(mut st, pc, 6u64, 0u64, sc + 32u64, 0u64) == S_OK)
+        // MFTRegister / MFTGetInfo / MFTEnum / MFTUnregister
+        let _ = guest_write_guid(sc + 48u64, TEST_CAT_GUID)
+        let name_bytes = str_to_wide_z_bytes("TestMFT")
+        let _ = guest_write_slice(sc + 64u64, name_bytes.view_of())
+        assert(mf_mft_register(mut st, sc + 32u64, sc + 48u64, sc + 64u64, MFT_ENUM_FLAG_SYNCMFT, 0u32, 0u64, 0u32, 0u64, 0u64) == S_OK)
+        assert(mf_mft_get_info(mut st, sc + 32u64, sc + 96u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK)
+        let got_name_va = port_guest_mem.GuestMemSys.rd_u64(sc + 96u64)
+        assert(got_name_va != 0u64)
+        task_mem_free(mut st, got_name_va)
+        // Restricted policy bit returns E_NOTIMPL
+        assert(mf_mft_enum2(mut st, sc + 48u64, 0x80u32, 0u64, 0u64, 0u64, sc + 104u64, sc + 112u64) == E_NOTIMPL)
+        // Disabled MFT is filtered out by SORTANDFILTER
+        assert(mf_mft_enum2(mut st, sc + 48u64, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, 0u64, 0u64, 0u64, sc + 104u64, sc + 112u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 112u64) == 0u32)
+        // Re-enable and enumerate
+        assert(call_vt_hr(mut st, pc, 8u64, 0u64, sc + 32u64, 0u64) == S_OK)
+        assert(mf_mft_enum(mut st, sc + 48u64, MFT_ENUM_FLAG_SYNCMFT, 0u64, 0u64, 0u64, sc + 120u64, sc + 128u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 128u64) == 1u32)
+        let cls_va = port_guest_mem.GuestMemSys.rd_u64(sc + 120u64)
+        assert(guest_read_guid(cls_va) == .Some(TEST_MFT_GUID))
+        task_mem_free(mut st, cls_va)
+        assert(mf_mft_unregister(sc + 32u64) == S_OK)
+        // Local MFT by CLSID
+        assert(mf_mft_register_local_by_clsid(mut st, sc + 32u64, sc + 48u64, sc + 64u64, MFT_ENUM_FLAG_LOCALMFT, 0u32, 0u64, 0u32, 0u64) == S_OK)
+        assert(mf_mft_enum2(mut st, sc + 48u64, MFT_ENUM_FLAG_LOCALMFT, 0u64, 0u64, 0u64, sc + 104u64, sc + 112u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 112u64) == 1u32)
+        let arr_va = port_guest_mem.GuestMemSys.rd_u64(sc + 104u64)
+        let a0 = port_guest_mem.GuestMemSys.rd_u64(arr_va)
+        let _ = guest_write_guid(sc + 144u64, IID_IMFTRANSFORM)
+        assert(call_vt_hr(mut st, a0, 33u64, sc + 144u64, sc + 160u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 160u64) == dummy_inst)
+        com_release(mut st, a0)
+        task_mem_free(mut st, arr_va)
+        assert(mf_mft_unregister_local_by_clsid(mut st, sc + 32u64) == S_OK)
+        com_release(mut st, pc)
+    }
+    st.destroy()
+    }
+}
+
+test "retail helpers memory stream and propvariant stream" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let sc = alloc_scratch(mut st, 256u64)
+    let mt = make_mock_mt(mut st)
+    let col = make_mock_vtable_obj(mut st, [FN_NOOP_OK, FN_NOOP_REF, FN_NOOP_REF, FN_COL_COUNT, FN_COL_GET, FN_COL_ADD])
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 664u64, col)
+    assert(mf_platform_big_endian() == 0i32)
+    assert(mf_platform_little_endian() == 1i32)
+    provide { MockMfplatHost(cfg) } {
+        // ValidateWaveFormat fixes nBlockAlign and nAvgBytesPerSec
+        port_guest_mem.GuestMemSys.zero(sc, 40u64)
+        port_guest_mem.GuestMemSys.wr_u16(sc, WAVE_FORMAT_PCM)
+        port_guest_mem.GuestMemSys.wr_u16(sc + 2u64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 4u64, 48000u32)
+        port_guest_mem.GuestMemSys.wr_u16(sc + 14u64, 16u16)
+        assert(format_tag_from_wfx(sc) == WAVE_FORMAT_PCM)
+        assert(validate_wave_format(sc) == 1i32)
+        assert(port_guest_mem.GuestMemSys.rd_u16(sc + 12u64) == 4u16)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64) == 192000u32)
+        // sret GetAMSubtypeFromD3DFormat & GetD3DFormatFromMFSubtype
+        assert(get_am_subtype_from_d3d_format(sc + 48u64, 0x15u32) == sc + 48u64)
+        assert(guest_read_guid(sc + 48u64) == .Some(MEDIASUBTYPE_ARGB32))
+        let _ = guest_write_guid(sc + 64u64, MF_VIDEO_FORMAT_NV12)
+        assert(get_d3d_format_from_mf_subtype(sc + 64u64) == FCC_NV12)
+        // MFAppendCollection
+        assert(mf_append_collection(mut st, col, col) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 656u64) == 2u32)
+        // Owned memory stream: fixed capacity (0-byte -> STG_E_MEDIUMFULL); Write does not advance pos
+        assert(mf_create_memory_stream(mut st, 0u64, 0u32, TRUE_BOOL, sc + 80u64) == S_OK)
+        let stm0 = port_guest_mem.GuestMemSys.rd_u64(sc + 80u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 88u64, 0xAABB_CCDDu32)
+        assert(call_vt_hr(mut st, stm0, 4u64, sc + 88u64, 4u64, sc + 92u64) == STG_E_MEDIUMFULL)
+        com_release(mut st, stm0)
+        assert(mf_create_memory_stream(mut st, sc + 176u64, 16u32, TRUE_BOOL, sc + 80u64) == S_OK)
+        let stm = port_guest_mem.GuestMemSys.rd_u64(sc + 80u64)
+        assert(call_vt_hr(mut st, stm, 4u64, sc + 88u64, 4u64, sc + 92u64) == S_OK)
+        assert(call_vt_hr(mut st, stm, 3u64, sc + 96u64, 4u64, sc + 100u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 96u64) == 0xAABB_CCDDu32)
+        // Borrowed memory stream: Write returns E_NOTIMPL
+        assert(mf_create_memory_stream(mut st, sc + 88u64, 4u32, FALSE_BOOL, sc + 104u64) == S_OK)
+        let bstm = port_guest_mem.GuestMemSys.rd_u64(sc + 104u64)
+        assert(call_vt_hr(mut st, bstm, 4u64, sc + 88u64, 4u64, 0u64) == E_NOTIMPL)
+        com_release(mut st, bstm)
+        // PropVariantToStream / PropVariantFromStream (stream, propvar) on advancing IStream
+        let adv_stm = make_mock_vtable_obj(mut st, [FN_NOOP_OK, FN_NOOP_REF, FN_NOOP_REF, FN_STM_READ, FN_STM_WRITE])
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 688u64, 0u32)
+        port_guest_mem.GuestMemSys.zero(sc + 112u64, 24u64)
+        port_guest_mem.GuestMemSys.wr_u16(sc + 112u64, 19u16)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 120u64, 0xCAFEu32)
+        assert(prop_variant_to_stream(mut st, adv_stm, sc + 112u64) == S_OK)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 688u64, 0u32)
+        port_guest_mem.GuestMemSys.zero(sc + 144u64, 24u64)
+        assert(prop_variant_from_stream(mut st, adv_stm, sc + 144u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u16(sc + 144u64) == 19u16)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 152u64) == 0xCAFEu32)
+        // Media type serialize/deserialize delegation
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 128u64, mt)
+        assert(mf_serialize_media_type_to_stream(mut st, mt, stm) == S_OK)
+        assert(mf_deserialize_media_type_from_stream(mut st, sc + 200u64, stm) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 200u64) == mt)
+        com_release(mut st, stm)
+    }
+    st.destroy()
+    }
+}
+
+test "video surface buffer and sample allocator" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let pixels = alloc_scratch(mut st, 32u64)
+    port_guest_mem.GuestMemSys.wr_u32(pixels, 0x1111_2222u32)
+    port_guest_mem.GuestMemSys.wr_u32(pixels + 8u64, 0x3333_4444u32)
+    let surf = make_mock_surf(mut st)
+    let mt = make_mock_mt(mut st)
+    let sample = make_mock_sample(mut st)
+    let notify = make_mock_vtable_obj(mut st, [FN_NOOP_OK, FN_NOOP_REF, FN_NOOP_REF, FN_NOTIFY_REL])
+    let dm = make_mock_vtable_obj(mut st, [
+        FN_DM_QI, FN_NOOP_REF, FN_NOOP_REF, FN_NOOP_OK, FN_DM_OPEN, FN_DM_CLOSE,
+        FN_NOOP_OK, FN_NOOP_OK, FN_NOOP_OK, FN_DM_SVC,
+    ])
+    let dev = make_mock_vtable_obj(mut st, [FN_NOOP_OK, FN_NOOP_REF, FN_NOOP_REF, FN_DEV_CREATESURF])
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 96u64, D3DFMT_X8R8G8B8)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 100u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 104u64, 2u32)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 108u64, 8u32)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 112u64, pixels)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 124u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 128u64, mt)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 136u64, sample)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 672u64, dev)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 680u64, surf)
+    let sc = alloc_scratch(mut st, 128u64)
+    provide { MockMfplatHost(cfg) } {
+        let _ = guest_write_guid(sc, IID_IDIRECT3DSURFACE9)
+        assert(mf_create_dx_surface_buffer(mut st, sc, surf, FALSE_BOOL, sc + 16u64) == S_OK)
+        let sb = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        // SetCurrentLength allows > max on D3D9 surface
+        assert(call_vt_hr(mut st, sb, 6u64, 99999u64, 0u64, 0u64) == S_OK)
+        // Linear Lock / edit / Unlock
+        assert(call_vt_hr(mut st, sb, 3u64, sc + 24u64, 0u64, 0u64) == S_OK)
+        let lin = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(lin) == 0x1111_2222u32)
+        assert(port_guest_mem.GuestMemSys.rd_u32(lin + 4u64) == 0x3333_4444u32)
+        port_guest_mem.GuestMemSys.wr_u32(lin + 4u64, 0x9999_AAAAu32)
+        assert(call_vt_hr(mut st, sb, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(pixels + 8u64) == 0x9999_AAAAu32)
+        // Lock2D write exclusivity
+        let .Ok(s2d) = com_qi(mut st, sb, IID_IMF2DBUFFER2) else { assert(false); st.destroy(); return }
+        let largs: [u64; 5] = [2u64, sc + 32u64, sc + 40u64, sc + 48u64, sc + 56u64]
+        assert(com_call_hr(mut st, s2d, 10u64, largs) == S_OK)
+        assert(call_vt_hr(mut st, s2d, 3u64, sc + 32u64, sc + 40u64, 0u64) == HRESULT_WAS_LOCKED)
+        assert(call_vt_hr(mut st, s2d, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        com_release(mut st, s2d)
+        com_release(mut st, sb)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 124u64) == 1u32)
+        // Reject planar NV12
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 96u64, FCC_NV12)
+        assert(mf_create_dx_surface_buffer(mut st, sc, surf, FALSE_BOOL, sc + 16u64) == MF_E_INVALIDMEDIATYPE)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 96u64, D3DFMT_X8R8G8B8)
+        // Extended video sample allocator
+        let _ = guest_write_guid(sc + 64u64, IID_IMFVIDEOSAMPLEALLOCATOREX)
+        assert(mf_create_video_sample_allocator_ex(mut st, sc + 64u64, sc + 80u64) == S_OK)
+        let alloc_va = port_guest_mem.GuestMemSys.rd_u64(sc + 80u64)
+        let .Ok(acb) = com_qi(mut st, alloc_va, IID_IMFVIDEOSAMPLEALLOCATORCALLBACK) else { assert(false); st.destroy(); return }
+        assert(call_vt_hr(mut st, acb, 4u64, 0u64, 0u64, 0u64) == E_POINTER)
+        assert(call_vt_hr(mut st, acb, 3u64, notify, 0u64, 0u64) == S_OK)
+        assert(call_vt_hr(mut st, alloc_va, 3u64, dm, 0u64, 0u64) == S_OK)
+        let _ = guest_write_guid(cfg + 600u64, MF_MEDIA_TYPE_VIDEO)
+        let _ = guest_write_guid(cfg + 616u64, MF_VIDEO_FORMAT_RGB32)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 632u64, (1u64 << 32u64) | 2u64)
+        let init_args: [u64; 4] = [1u64, 1u64, 0u64, mt]
+        assert(com_call_hr(mut st, alloc_va, 7u64, init_args) == S_OK)
+        assert(call_vt_hr(mut st, alloc_va, 6u64, sc + 88u64, 0u64, 0u64) == S_OK)
+        assert(call_vt_hr(mut st, alloc_va, 6u64, sc + 88u64, 0u64, 0u64) == MF_E_SAMPLEALLOCATOR_EMPTY)
+        let lease_id = port_guest_mem.GuestMemSys.rd_u64(cfg + 152u64)
+        recycle_sample_lease(mut st, lease_id, sample)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 160u64) == 1u32)
+        assert(call_vt_hr(mut st, acb, 4u64, sc + 96u64, 0u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 96u64) == 1u32)
+        assert(call_vt_hr(mut st, alloc_va, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        com_release(mut st, acb)
+        com_release(mut st, alloc_va)
+        // Classic allocator allows NULL GetFreeSampleCount
+        let _ = guest_write_guid(sc + 64u64, IID_IMFVIDEOSAMPLEALLOCATOR)
+        assert(create_video_sample_allocator(mut st, sc + 64u64, sc + 80u64, false) == S_OK)
+        let classic = port_guest_mem.GuestMemSys.rd_u64(sc + 80u64)
+        let .Ok(ccb) = com_qi(mut st, classic, IID_IMFVIDEOSAMPLEALLOCATORCALLBACK) else { assert(false); st.destroy(); return }
+        assert(call_vt_hr(mut st, ccb, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        com_release(mut st, ccb)
+        com_release(mut st, classic)
+    }
+    st.destroy()
+    }
+}
+
+test "work94 clock iocp and platform533 readonly projection" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let sc = alloc_scratch(mut st, 128u64)
+    port_guest_mem.GuestMemSys.wr_u64(cfg, 1_000_000u64)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 32u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 12u64, 1u32)
+    provide { MockMfplatHost(cfg) } {
+        assert(read_queue_assignment())
+        assert(mf_get_private_workqueues(sc) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc) == 1u32)
+        assert(mf_create_system_underlying_clock(mut st, sc + 8u64) == S_OK)
+        let clk = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        assert(call_vt_hr(mut st, clk, 3u64, sc + 16u64, 0u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 16u64) == 0x0Eu32)
+        assert(call_vt_hr(mut st, clk, 6u64, 1u64, sc + 16u64, 0u64) == MF_E_CLOCK_INVALID_CONTINUITY_KEY)
+        assert(call_vt_hr(mut st, clk, 4u64, 0u64, sc + 24u64, sc + 28u64) == E_POINTER)
+        let .Ok(rm) = com_qi(mut st, clk, IID_IMFCLOCKRATEMATCH) else { assert(false); st.destroy(); return }
+        // AdjustSpeed(2.0) clamps to 1.25 -> rate 0.8 via xmm1
+        let rm_tok = COM_VTABLE_BASE + (VT_RATE_MATCH_BASE + 3u64) * 16u64
+        let rm_args = Win64Args { rcx: rm, rdx: std.u64.MAX, r8: 0u64, xmm1: std.f64.to_bits(2.0f64) }
+        assert(dispatch_token_with_host(mut st, rm_tok, rm_args) == .Some(res_i32(S_OK)))
+        port_guest_mem.GuestMemSys.wr_u64(cfg, 1_000_200u64)
+        assert(call_vt_hr(mut st, clk, 4u64, 0u64, sc + 24u64, sc + 32u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 24u64) == 1_000_200u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg, 1_001_200u64)
+        assert(call_vt_hr(mut st, clk, 4u64, 0u64, sc + 24u64, sc + 32u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 24u64) == 1_001_000u64)
+        // NaN ignored; backward time monotonic
+        let nan_bits = 0x7FF8_0000_0000_0000u64
+        assert(dispatch_token_with_host(mut st, rm_tok, Win64Args { rcx: rm, xmm1: nan_bits }) == .Some(res_i32(S_OK)))
+        port_guest_mem.GuestMemSys.wr_u64(cfg, 1_000_000u64)
+        assert(call_vt_hr(mut st, clk, 4u64, 0u64, sc + 24u64, sc + 32u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 24u64) == 1_001_000u64)
+        assert(call_vt_hr(mut st, rm, 4u64, 0u64, 0u64, 0u64) == S_OK)
+        assert(call_vt_hr(mut st, clk, 7u64, sc + 40u64, 0u64, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 72u64) == 10_000_000u64)
+        com_release(mut st, rm)
+        com_release(mut st, clk)
+        // IOCP & platform533
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 16u64, 2u64)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 28u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 40u64, 0x555u64)
+        assert(mf_get_io_port_handle() == 0x555u64)
+        assert(mf_join_io_port(0x333u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(cfg + 48u64) == 0x333u64)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 80u64, 1u32)
+        let p = mf_get_platform(mut st)
+        assert(p != 0u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p + 0x418u64) == 0xFFFF_FFFFu32)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p + 0x43Cu64) == 1u32)
+        let q = port_guest_mem.GuestMemSys.rd_u64(p)
+        let c = port_guest_mem.GuestMemSys.rd_u64(q + 0x78u64)
+        assert(port_guest_mem.GuestMemSys.rd_u64(c + 0x80u64) == 0x555u64)
+        platform_refresh(mut st, 2u64, 2u32, true)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p + 0x418u64) == 0xFFFF_FFFEu32)
+        platform_refresh(mut st, 2u64, 1u32, false)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p + 0x418u64) == 0xFFFF_FFFEu32)
+        retire_io_port(mut st, 2u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p + 0x43Cu64) == 0u32)
+        assert(platform_query(mut st, 2u64, 1u32, false, 0x555u64) == 0u64)
+        // Tamper Case A (RW) poisons gen 3
+        let p3 = platform_query(mut st, 3u64, 1u32, false, 0x555u64)
+        assert(p3 != 0u64 && p3 != p)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 64u64, p3)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 72u64, PLATFORM_PAGE_CHUNK)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 84u64, 1u32)
+        assert(platform_query(mut st, 3u64, 1u32, false, 0x555u64) == 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 84u64, 0u32)
+        assert(platform_query(mut st, 3u64, 1u32, false, 0x555u64) == 0u64)
+        // Tamper Case B (byte mutation) poisons gen 4
+        let p4 = platform_query(mut st, 4u64, 1u32, false, 0x555u64)
+        assert(p4 != 0u64)
+        assert((try port_guest_mem.vm_protect(p4, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW)).is_ok())
+        port_guest_mem.GuestMemSys.wr_u8(p4 + 0x100u64, 0x5Au8)
+        assert((try port_guest_mem.vm_protect(p4, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_READ)).is_ok())
+        assert(platform_query(mut st, 4u64, 1u32, false, 0x555u64) == 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 80u64, 0u32)
+    }
+    st.destroy()
+    }
+}
+
+test "host115 dns socket listener and udp allocator" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try MfplatBState.new()) else { assert(false); return }
+    let cfg = init_test_cfg(mut st)
+    let sc = alloc_scratch(mut st, 512u64)
+    let ar = make_mock_vtable_obj(mut st, [FN_NOOP_OK, FN_NOOP_REF, FN_NOOP_REF, FN_NOOP_OK, FN_AR_STATUS])
+    let cb = make_mock_vtable_obj(mut st, [FN_NOOP_OK, FN_NOOP_REF, FN_NOOP_REF, FN_NOOP_OK, FN_NOOP_OK])
+    let nat = make_mock_vtable_obj(mut st, [FN_NAT_ENABLED, FN_NAT_CREATE, FN_NAT_DELETE])
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 16u64, 1u64)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 24u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(cfg + 28u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(cfg + 176u64, ar)
+    provide { MockMfplatHost(cfg) } {
+        // DNS localhost (note MockMfplatHost cannot AddRef task_va inside mf_put_work_item)
+        let lo_w = str_to_wide_z_bytes("localhost")
+        let _ = guest_write_slice(sc, lo_w.view_of())
+        assert(mf_begin_get_host_by_name(mut st, sc, cb, 0u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u64(cfg + 200u64) != 0u64)
+        assert(run_host_task_for(mut st, ar, cb, "localhost", 1u64) == S_OK)
+        assert(mf_end_get_host_by_name(mut st, ar, sc + 32u64, sc + 40u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 40u64) == 2u32)
+        let addrs = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+        assert(port_guest_mem.GuestMemSys.rd_u16(addrs) == AF_INET)
+        assert(port_guest_mem.GuestMemSys.rd_u16(addrs + 128u64) == AF_INET6)
+        release_host_op(mut st, ar)
+        // NULL name -> guest computer name
+        assert(mf_begin_get_host_by_name(mut st, 0u64, cb, 0u64) == S_OK)
+        assert(run_host_task_for(mut st, ar, cb, "GUEST-BOX", 1u64) == S_OK)
+        assert(mf_end_get_host_by_name(mut st, ar, sc + 32u64, sc + 40u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(sc + 40u64) == 2u32)
+        release_host_op(mut st, ar)
+        // IPv6 literal with scope & unknown domain (bracketed scope sits inside [...])
+        let v6_w = str_to_wide_z_bytes("[::ffff:127.0.0.5%7]")
+        let _ = guest_write_slice(sc, v6_w.view_of())
+        assert(mf_begin_get_host_by_name(mut st, sc, cb, 0u64) == S_OK)
+        assert(run_host_task_for(mut st, ar, cb, "[::ffff:127.0.0.5%7]", 1u64) == S_OK)
+        assert(mf_end_get_host_by_name(mut st, ar, sc + 32u64, sc + 40u64) == S_OK)
+        assert(port_guest_mem.GuestMemSys.rd_u32(port_guest_mem.GuestMemSys.rd_u64(sc + 32u64) + 24u64) == 7u32)
+        release_host_op(mut st, ar)
+        let ext_w = str_to_wide_z_bytes("never.example.invalid")
+        let _ = guest_write_slice(sc, ext_w.view_of())
+        assert(mf_begin_get_host_by_name(mut st, sc, cb, 0u64) == S_OK)
+        assert(run_host_task_for(mut st, ar, cb, "never.example.invalid", 1u64) == S_OK)
+        assert(mf_end_get_host_by_name(mut st, ar, sc + 32u64, sc + 40u64) == hresult_from_win32(WSAHOST_NOT_FOUND))
+        release_host_op(mut st, ar)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 184u64, 0u32)
+        // MFCreateSocket rejects non-loopback
+        let pub_sa = mock_loopback_v4_bytes(8080u16, false)
+        let _ = guest_write_slice(sc + 64u64, pub_sa.view_of())
+        assert(mf_create_socket(mut st, IPPROTO_TCP, sc + 64u64, 0u32, sc + 192u64) == hresult_from_win32(WSAEACCES))
+        // Loopback TCP socket + BeginSend/complete/EndSend + double EndSend
+        let lo_sa = mock_loopback_v4_bytes(8080u16, true)
+        let _ = guest_write_slice(sc + 64u64, lo_sa.view_of())
+        assert(mf_create_socket(mut st, IPPROTO_TCP, sc + 64u64, 0u32, sc + 192u64) == S_OK)
+        let sock_obj = port_guest_mem.GuestMemSys.rd_u64(sc + 192u64)
+        let send_args: [u64; 4] = [sc, 4u64, cb, 0u64]
+        assert(com_call_hr(mut st, sock_obj, 3u64, send_args) == S_OK)
+        let op_id = port_guest_mem.GuestMemSys.rd_u64(cfg + 208u64)
+        assert(complete_socket_op(mut st, op_id, S_OK, 4u32) == S_OK)
+        assert(call_vt_hr(mut st, sock_obj, 4u64, ar, 0u64, 0u64) == S_OK)
+        assert(call_vt_hr(mut st, sock_obj, 4u64, ar, 0u64, 0u64) == MF_E_INVALIDREQUEST)
+        release_socket_op(mut st, ar)
+        // Listener QI always returns E_NOINTERFACE
+        let lo_sa2 = mock_loopback_v4_bytes(9090u16, true)
+        let _ = guest_write_slice(sc + 64u64, lo_sa2.view_of())
+        assert(mf_create_socket_listener(mut st, 0i32, sc + 64u64, sc + 200u64) == S_OK)
+        let lst = port_guest_mem.GuestMemSys.rd_u64(sc + 200u64)
+        let _ = guest_write_guid(sc + 208u64, IID_IUNKNOWN)
+        port_guest_mem.GuestMemSys.wr_u64(sc + 224u64, 0xDEADu64)
+        assert(call_vt_hr(mut st, lst, 0u64, sc + 208u64, sc + 224u64, 0u64) == E_NOINTERFACE)
+        assert(port_guest_mem.GuestMemSys.rd_u64(sc + 224u64) == 0u64)
+        assert(call_vt_hr(mut st, lst, 3u64, 8u64, 0u64, 0u64) == S_OK)
+        assert(call_vt_hr(mut st, lst, 4u64, cb, 0u64, 0u64) == S_OK)
+        let acc_op = port_guest_mem.GuestMemSys.rd_u64(cfg + 216u64)
+        // Fabricate an accepted mock socket in slot 2
+        let aslot = cfg + 256u64 + 2u64 * 32u64
+        port_guest_mem.GuestMemSys.wr_u64(aslot, 200u64)
+        port_guest_mem.GuestMemSys.wr_u32(aslot + 8u64, SOCK_STREAM.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u16(aslot + 12u64, 9090u16)
+        port_guest_mem.GuestMemSys.wr_u32(aslot + 16u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u16(aslot + 20u64, 54321u16)
+        assert(complete_accept_op(mut st, acc_op, 200u64, S_OK) == S_OK)
+        assert(call_vt_hr(mut st, lst, 5u64, ar, sc + 232u64, 0u64) == S_OK)
+        let acc_obj = port_guest_mem.GuestMemSys.rd_u64(sc + 232u64)
+        assert(acc_obj != 0u64)
+        release_accept_op(mut st, ar)
+        com_release(mut st, acc_obj)
+        com_release(mut st, lst)
+        com_release(mut st, sock_obj)
+        // MFCreateUdpSockets even/odd pair skipping busy port + NAT rollback
+        port_guest_mem.GuestMemSys.wr_u32(sc + 240u64, 4000u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 244u64, 4005u32)
+        port_guest_mem.GuestMemSys.wr_u16(cfg + 240u64, 4000u16)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 248u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc + 252u64, 0u32)
+        assert(mf_create_udp_sockets(mut st, sc + 240u64, 1u32, sc + 64u64, sc + 248u64, sc + 256u64, 2u32, 0u64, 0u64, 0u64) == S_OK)
+        let u0 = port_guest_mem.GuestMemSys.rd_u64(sc + 256u64)
+        let u1 = port_guest_mem.GuestMemSys.rd_u64(sc + 264u64)
+        assert(u0 != 0u64 && u1 != 0u64)
+        assert(port_guest_mem.GuestMemSys.rd_u8(sc + 66u64) == ((4003u16 >> 8u16) & 0xFFu16).to_u8())
+        assert(port_guest_mem.GuestMemSys.rd_u8(sc + 67u64) == (4003u16 & 0xFFu16).to_u8())
+        com_release(mut st, u0)
+        com_release(mut st, u1)
+        // NAT rollback on 2nd mapping failure
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 224u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 228u64, 2u32)
+        let ext_buf = alloc_scratch(mut st, 256u64)
+        let ck_buf = alloc_scratch(mut st, 16u64)
+        assert(mf_create_udp_sockets(mut st, sc + 240u64, 1u32, sc + 64u64, sc + 248u64, sc + 256u64, 2u32, nat, ext_buf, ck_buf) == MF_E_NET_NAT_FAILED)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 236u64) == 1u32)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cfg + 36u64) == 0u32)
+    }
+    st.destroy()
+    }
+}

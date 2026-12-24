@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/attributes.rs
+// (Wine 11.23 / 12.0-rc2 dlls/mfplat/main.c).
+// Copyright 2014 Austin English, 2017 Alistair Leslie-Hughes,
+// and the Wine project authors.
+
+/// Embedded `IMFAttributes` store (slots 3..32) shared by `IMFStreamDescriptor`,
+/// `IMFPresentationDescriptor`, and `IMFActivate`, plus the `0x494D4641`
+/// (`IMFA`) `AttributeBlob` encoder/decoder used by `presentation` and `mft_enum`.
+namespace win32_mfplat_b
+
+priv const STORE_MAGIC: u32 = 0x494D_4641u32
+priv const STORE_HEADER_SIZE: u32 = 8u32
+priv const STORE_ITEM_SIZE: u32 = 32u32
+
+priv const PV_VT_EMPTY: u16 = 0u16
+priv const PV_VT_R8: u16 = 5u16
+priv const PV_VT_UNKNOWN: u16 = 13u16
+priv const PV_VT_UI4: u16 = 19u16
+priv const PV_VT_UI8: u16 = 21u16
+priv const PV_VT_LPWSTR: u16 = 31u16
+priv const PV_VT_BLOB: u16 = 65u16
+priv const PV_VT_CLSID: u16 = 72u16
+priv const PV_VT_VECTOR_UI1: u16 = 0x1011u16
+
+priv fn attr_value_type(v: AttrValue) -> u32 {
+    match v {
+        .Uint32(_) => MF_ATTRIBUTE_UINT32
+        .Uint64(_) => MF_ATTRIBUTE_UINT64
+        .DoubleBits(_) => MF_ATTRIBUTE_DOUBLE
+        .GuidVal(_) => MF_ATTRIBUTE_GUID
+        .StrUnits(_) => MF_ATTRIBUTE_STRING
+        .Blob(_) => MF_ATTRIBUTE_BLOB
+        .Unknown(_) => MF_ATTRIBUTE_IUNKNOWN
+    }
+}
+
+priv fn attr_value_eq(a: AttrValue, b: AttrValue) -> bool {
+    match (a, b) {
+        (.Uint32(x), .Uint32(y)) => x == y
+        (.Uint64(x), .Uint64(y)) => x == y
+        (.DoubleBits(x), .DoubleBits(y)) => std.f64.from_bits(x) == std.f64.from_bits(y)
+        (.GuidVal(x), .GuidVal(y)) => x == y
+        (.StrUnits(x), .StrUnits(y)) => x == y
+        (.Blob(x), .Blob(y)) => x == y
+        (.Unknown(x), .Unknown(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn attr_store_find(store: AttrStore, key: Guid) -> Option<u64> {
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn attr_store_get(store: AttrStore, key: Guid) -> Option<AttrValue> {
+    let .Some(i) = attr_store_find(store, key) else { return .None }
+    .Some(store.entries[i].value.clone())
+}
+
+priv fn attr_store_set(mut store: AttrStore, key: Guid, move val: AttrValue) -> Option<u64> {
+    // Returns any replaced IUnknown pointer to release outside store access.
+    if attr_store_find(store, key) is .Some(i) {
+        let old_unk: Option<u64> = match store.entries[i].value {
+            .Unknown(p) => if p != 0u64 { .Some(p) } else { .None }
+            _ => .None
+        }
+        store.entries[i] = AttrEntry { key, value: move val }
+        return old_unk
+    }
+    store.entries.push(AttrEntry { key, value: move val })
+    .None
+}
+
+priv fn attr_store_delete(mut store: AttrStore, key: Guid) -> Option<u64> {
+    let .Some(i) = attr_store_find(store, key) else { return .None }
+    let removed = try { store.entries.remove(i)? } catch { NotFound => return .None }
+    match removed.value {
+        .Unknown(p) => if p != 0u64 { .Some(p) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn attr_store_take_unks(mut store: AttrStore) -> Vec<u64> {
+    let unks: Vec<u64> = Vec.new()
+    for e in store.entries {
+        if e.value is .Unknown(p) {
+            if p != 0u64 { unks.push(p) }
+        }
+    }
+    store.entries.clear()
+    move unks
+}
+
+priv fn write_propvariant_val(
+    mut state: MfplatBState, pv_va: u64, val: AttrValue
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if pv_va == 0u64 { return E_POINTER }
+    let _ = guest_zero(pv_va, 24u64)
+    match val {
+        .Uint32(v) => {
+            let _ = guest_wr_u16(pv_va, PV_VT_UI4)
+            let _ = guest_wr_u32(pv_va + 8u64, v)
+            S_OK
+        }
+        .Uint64(v) => {
+            let _ = guest_wr_u16(pv_va, PV_VT_UI8)
+            let _ = guest_wr_u64(pv_va + 8u64, v)
+            S_OK
+        }
+        .DoubleBits(bits) => {
+            let _ = guest_wr_u16(pv_va, PV_VT_R8)
+            let _ = guest_wr_u64(pv_va + 8u64, bits)
+            S_OK
+        }
+        .GuidVal(g) => {
+            let mem = task_mem_alloc(mut state, 16u64)
+            if mem == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_write_guid(mem, g)
+            let _ = guest_wr_u16(pv_va, PV_VT_CLSID)
+            let _ = guest_wr_u64(pv_va + 8u64, mem)
+            S_OK
+        }
+        .StrUnits(units) => {
+            let raw = units_to_bytes_le(units.view_of(), true)
+            let mem = task_mem_alloc(mut state, raw.len())
+            if mem == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_write_slice(mem, raw.view_of())
+            let _ = guest_wr_u16(pv_va, PV_VT_LPWSTR)
+            let _ = guest_wr_u64(pv_va + 8u64, mem)
+            S_OK
+        }
+        .Blob(bytes) => {
+            let len = bytes.len()
+            let mem = if len == 0u64 {
+                0u64
+            } else {
+                let p = task_mem_alloc(mut state, len)
+                if p == 0u64 { return E_OUTOFMEMORY }
+                let _ = guest_write_slice(p, bytes.view_of())
+                p
+            }
+            let _ = guest_wr_u16(pv_va, PV_VT_VECTOR_UI1)
+            let _ = guest_wr_u32(pv_va + 8u64, len.to_u32())
+            let _ = guest_wr_u64(pv_va + 16u64, mem)
+            S_OK
+        }
+        .Unknown(p) => {
+            if p != 0u64 { let _ = com_add_ref(mut state, p) }
+            let _ = guest_wr_u16(pv_va, PV_VT_UNKNOWN)
+            let _ = guest_wr_u64(pv_va + 8u64, p)
+            S_OK
+        }
+    }
+}
+
+priv fn read_propvariant_val(
+    pv_va: u64
+) -> Result<AttrValue, i32> needs { port_guest_mem.GuestMemSys } {
+    if pv_va == 0u64 { return .Err(E_POINTER) }
+    let .Some(vt) = guest_rd_u16(pv_va) else { return .Err(E_POINTER) }
+    match vt {
+        PV_VT_UI4 => {
+            let .Some(v) = guest_rd_u32(pv_va + 8u64) else { return .Err(E_POINTER) }
+            .Ok(.Uint32(v))
+        }
+        PV_VT_UI8 => {
+            let .Some(v) = guest_rd_u64(pv_va + 8u64) else { return .Err(E_POINTER) }
+            .Ok(.Uint64(v))
+        }
+        PV_VT_R8 => {
+            let .Some(v) = guest_rd_u64(pv_va + 8u64) else { return .Err(E_POINTER) }
+            .Ok(.DoubleBits(v))
+        }
+        PV_VT_CLSID => {
+            let .Some(p) = guest_rd_u64(pv_va + 8u64) else { return .Err(E_POINTER) }
+            let .Some(g) = guest_read_guid(p) else { return .Err(E_INVALIDARG) }
+            .Ok(.GuidVal(g))
+        }
+        PV_VT_LPWSTR => {
+            let .Some(p) = guest_rd_u64(pv_va + 8u64) else { return .Err(E_POINTER) }
+            if p == 0u64 { return .Err(E_INVALIDARG) }
+            .Ok(.StrUnits(read_wide_units_z(p, DEFAULT_MAX_STR_LEN)))
+        }
+        PV_VT_VECTOR_UI1 | PV_VT_BLOB => {
+            let .Some(cb) = guest_rd_u32(pv_va + 8u64) else { return .Err(E_POINTER) }
+            let .Some(p) = guest_rd_u64(pv_va + 16u64) else { return .Err(E_POINTER) }
+            if cb == 0u32 { return .Ok(.Blob(Vec.new())) }
+            let .Some(data) = guest_read_vec(p, cb.to_u64()) else { return .Err(E_INVALIDARG) }
+            .Ok(.Blob(move data))
+        }
+        PV_VT_UNKNOWN => {
+            let .Some(p) = guest_rd_u64(pv_va + 8u64) else { return .Err(E_POINTER) }
+            .Ok(.Unknown(p))
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn clear_propvariant_local(
+    mut state: MfplatBState, pv_va: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(vt) = guest_rd_u16(pv_va) else { return }
+    match vt {
+        PV_VT_CLSID | PV_VT_LPWSTR => {
+            if guest_rd_u64(pv_va + 8u64) is .Some(p) { task_mem_free(mut state, p) }
+        }
+        PV_VT_VECTOR_UI1 | PV_VT_BLOB => {
+            if guest_rd_u64(pv_va + 16u64) is .Some(p) { task_mem_free(mut state, p) }
+        }
+        PV_VT_UNKNOWN => {
+            if guest_rd_u64(pv_va + 8u64) is .Some(p) { com_release(mut state, p) }
+        }
+        _ => {}
+    }
+    let _ = guest_zero(pv_va, 24u64)
+}
+
+priv fn snapshot_external_attrs(
+    mut state: MfplatBState, obj_va: u64
+) -> Result<Vec<AttrEntry>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let count = match com_get_u32_slot(mut state, obj_va, 30u64) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    let items: Vec<AttrEntry> = Vec.new()
+    let sc = alloc_scratch(mut state, 40u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    for idx in 0u32..count {
+        let _ = guest_zero(sc, 40u64)
+        let hr = com_call_slot3(mut state, obj_va, 31u64, idx.to_u64(), sc, sc + 16u64)
+        if hr < 0i32 {
+            free_scratch(mut state, sc)
+            return .Err(hr)
+        }
+        let key = guest_read_guid(sc) ?? GUID_ZERO
+        match read_propvariant_val(sc + 16u64) {
+            .Ok(v) => {
+                if v is .Unknown(p) {
+                    if p != 0u64 { let _ = com_add_ref(mut state, p) }
+                }
+                items.push(AttrEntry { key, value: move v })
+            }
+            .Err(eh) => {
+                clear_propvariant_local(mut state, sc + 16u64)
+                free_scratch(mut state, sc)
+                for e in items {
+                    if e.value is .Unknown(p) { com_release(mut state, p) }
+                }
+                return .Err(eh)
+            }
+        }
+        clear_propvariant_local(mut state, sc + 16u64)
+    }
+    free_scratch(mut state, sc)
+    .Ok(move items)
+}
+
+priv fn release_attr_entries_unks(
+    mut state: MfplatBState, entries: [AttrEntry]
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    for e in entries {
+        if e.value is .Unknown(p) { com_release(mut state, p) }
+    }
+}
+
+priv fn attr_owner_get_store(state: MfplatBState, obj_va: u64) -> Option<AttrStore> {
+    if state.stream_descs.get_view(obj_va) is .Some(sd) {
+        return .Some(AttrStore { entries: sd.attrs.entries.clone(), lock_depth: sd.attrs.lock_depth })
+    }
+    if state.pres_descs.get_view(obj_va) is .Some(pd) {
+        return .Some(AttrStore { entries: pd.attrs.entries.clone(), lock_depth: pd.attrs.lock_depth })
+    }
+    if state.activates.get_view(obj_va) is .Some(ac) {
+        return .Some(AttrStore { entries: ac.attrs.entries.clone(), lock_depth: ac.attrs.lock_depth })
+    }
+    .None
+}
+
+priv fn attr_owner_set_store(mut state: MfplatBState, obj_va: u64, move store: AttrStore) -> bool {
+    if state.stream_descs.remove(obj_va) is .Some(sd) {
+        sd.attrs = move store
+        state.stream_descs.insert(obj_va, move sd)
+        return true
+    }
+    if state.pres_descs.remove(obj_va) is .Some(pd) {
+        pd.attrs = move store
+        state.pres_descs.insert(obj_va, move pd)
+        return true
+    }
+    if state.activates.remove(obj_va) is .Some(ac) {
+        ac.attrs = move store
+        state.activates.insert(obj_va, move ac)
+        return true
+    }
+    false
+}
+
+priv fn attr_dispatch_read(
+    mut state: MfplatBState, store: AttrStore, slot: u64, a: Win64Args
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if slot == 30u64 {
+        if a.rdx == 0u64 { return E_POINTER }
+        let _ = guest_wr_u32(a.rdx, store.entries.len().to_u32())
+        return S_OK
+    }
+    if slot == 31u64 {
+        let idx = a.u32(1u64).to_u64()
+        if idx >= store.entries.len() { return E_INVALIDARG }
+        if a.r8 == 0u64 { return E_INVALIDARG }
+        let e = store.entries[idx].clone()
+        let _ = guest_write_guid(a.r8, e.key)
+        if a.r9 != 0u64 { return write_propvariant_val(mut state, a.r9, e.value) }
+        return S_OK
+    }
+    let .Some(key) = guest_read_guid(a.rdx) else { return E_POINTER }
+    let .Some(val) = attr_store_get(store, key) else { return MF_E_ATTRIBUTENOTFOUND }
+    match slot {
+        3u64 => if a.r8 == 0u64 { S_OK } else { write_propvariant_val(mut state, a.r8, val) }
+        4u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(a.r8, attr_value_type(val))
+            S_OK
+        }
+        5u64 => {
+            if a.r9 == 0u64 { return E_POINTER }
+            let _ = guest_wr_i32(a.r9, FALSE_BOOL)
+            let other = match read_propvariant_val(a.r8) {
+                .Ok(v) => move v
+                .Err(hr) => return hr
+            }
+            if attr_value_eq(val, other) { let _ = guest_wr_i32(a.r9, TRUE_BOOL) }
+            S_OK
+        }
+        7u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .Uint32(v) = val else { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u32(a.r8, v)
+            S_OK
+        }
+        8u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .Uint64(v) = val else { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u64(a.r8, v)
+            S_OK
+        }
+        9u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .DoubleBits(bits) = val else { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u64(a.r8, bits)
+            S_OK
+        }
+        10u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .GuidVal(g) = val else { return MF_E_INVALIDTYPE }
+            let _ = guest_write_guid(a.r8, g)
+            S_OK
+        }
+        11u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .StrUnits(u) = val else { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u32(a.r8, u.len().to_u32())
+            S_OK
+        }
+        12u64 => {
+            let .StrUnits(u) = val else { return MF_E_INVALIDTYPE }
+            let buf_va = a.r8
+            let cap = a.u32(3u64).to_u64()
+            let out_len = a.arg(4u64)
+            let needed = u.len() + 1u64
+            if buf_va == 0u64 { return E_POINTER }
+            if cap < needed { return STRSAFE_E_INSUFFICIENT_BUFFER }
+            let raw = units_to_bytes_le(u.view_of(), true)
+            let _ = guest_write_slice(buf_va, raw.view_of())
+            if out_len != 0u64 { let _ = guest_wr_u32(out_len, u.len().to_u32()) }
+            S_OK
+        }
+        13u64 => {
+            let out_str = a.r8
+            let out_len = a.r9
+            if out_str == 0u64 || out_len == 0u64 { return E_POINTER }
+            write_null_out(out_str)
+            let _ = guest_wr_u32(out_len, 0u32)
+            let .StrUnits(u) = val else { return MF_E_INVALIDTYPE }
+            let raw = units_to_bytes_le(u.view_of(), true)
+            let mem = task_mem_alloc(mut state, raw.len())
+            if mem == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_write_slice(mem, raw.view_of())
+            let _ = guest_wr_u64(out_str, mem)
+            let _ = guest_wr_u32(out_len, u.len().to_u32())
+            S_OK
+        }
+        14u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .Blob(b) = val else { return MF_E_INVALIDTYPE }
+            let _ = guest_wr_u32(a.r8, b.len().to_u32())
+            S_OK
+        }
+        15u64 => {
+            let .Blob(b) = val else { return MF_E_INVALIDTYPE }
+            let buf_va = a.r8
+            let cap = a.u32(3u64).to_u64()
+            let out_len = a.arg(4u64)
+            if buf_va == 0u64 { return E_POINTER }
+            if cap < b.len() { return MF_E_BUFFERTOOSMALL }
+            if !b.is_empty() { let _ = guest_write_slice(buf_va, b.view_of()) }
+            if out_len != 0u64 { let _ = guest_wr_u32(out_len, b.len().to_u32()) }
+            S_OK
+        }
+        16u64 => {
+            let out_buf = a.r8
+            let out_len = a.r9
+            if out_buf == 0u64 || out_len == 0u64 { return E_POINTER }
+            write_null_out(out_buf)
+            let _ = guest_wr_u32(out_len, 0u32)
+            let .Blob(b) = val else { return MF_E_INVALIDTYPE }
+            let mem = match task_mem_copy(mut state, b.view_of()) {
+                .Ok(p) => p
+                .Err(hr) => return hr
+            }
+            let _ = guest_wr_u64(out_buf, mem)
+            let _ = guest_wr_u32(out_len, b.len().to_u32())
+            S_OK
+        }
+        17u64 => {
+            let iid_va = a.r8
+            let out_va = a.r9
+            if out_va == 0u64 { return E_POINTER }
+            write_null_out(out_va)
+            let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
+            let .Unknown(p) = val else { return MF_E_INVALIDTYPE }
+            if p == 0u64 { return E_NOINTERFACE }
+            match com_qi(mut state, p, iid) {
+                .Ok(q) => {
+                    let _ = guest_wr_u64(out_va, q)
+                    S_OK
+                }
+                .Err(hr) => hr
+            }
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn attr_entries_subset_ok(lhs: [AttrEntry], rhs: [AttrEntry]) -> bool {
+    for e in lhs {
+        let found = for r in rhs {
+            if r.key == e.key {
+                if !attr_value_eq(e.value, r.value) { return false }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn attr_dispatch_compare(
+    mut state: MfplatBState, store: AttrStore, other_va: u64, mode: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_i32(out_va, FALSE_BOOL)
+    if other_va == 0u64 { return E_INVALIDARG }
+    let release_theirs = attr_owner_get_store(state, other_va).is_none()
+    let theirs = if attr_owner_get_store(state, other_va) is .Some(os) {
+        os.entries
+    } else {
+        match snapshot_external_attrs(mut state, other_va) {
+            .Ok(v) => move v
+            .Err(hr) => return hr
+        }
+    }
+    let ours = store.entries
+    let matched: bool = match mode {
+        MF_ATTRIBUTES_MATCH_OUR_ITEMS => attr_entries_subset_ok(ours.view_of(), theirs.view_of())
+        MF_ATTRIBUTES_MATCH_THEIR_ITEMS => attr_entries_subset_ok(theirs.view_of(), ours.view_of())
+        MF_ATTRIBUTES_MATCH_ALL_ITEMS => {
+            ours.len() == theirs.len() && attr_entries_subset_ok(ours.view_of(), theirs.view_of())
+        }
+        MF_ATTRIBUTES_MATCH_INTERSECTION => {
+            let ok = true
+            for e in ours {
+                for r in theirs {
+                    if r.key == e.key && !attr_value_eq(e.value, r.value) {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok { break }
+            }
+            ok
+        }
+        MF_ATTRIBUTES_MATCH_SMALLER => {
+            if ours.len() <= theirs.len() {
+                attr_entries_subset_ok(ours.view_of(), theirs.view_of())
+            } else {
+                attr_entries_subset_ok(theirs.view_of(), ours.view_of())
+            }
+        }
+        _ => {
+            if release_theirs { release_attr_entries_unks(mut state, theirs.view_of()) }
+            return E_INVALIDARG
+        }
+    }
+    if release_theirs { release_attr_entries_unks(mut state, theirs.view_of()) }
+    if matched { let _ = guest_wr_i32(out_va, TRUE_BOOL) }
+    S_OK
+}
+
+priv fn attr_dispatch_slot(
+    mut state: MfplatBState, obj_va: u64, slot: u64, a: Win64Args
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(store) = attr_owner_get_store(state, obj_va) else { return E_INVALIDARG }
+    if slot <= 17u64 && slot != 6u64 || slot == 30u64 || slot == 31u64 {
+        return attr_dispatch_read(mut state, store, slot, a)
+    }
+    if slot == 6u64 {
+        return attr_dispatch_compare(mut state, store, a.rdx, a.u32(2u64), a.r9)
+    }
+    if slot == 20u64 {
+        let unks = attr_store_take_unks(mut store)
+        let _ = attr_owner_set_store(mut state, obj_va, move store)
+        for p in unks { com_release(mut state, p) }
+        return S_OK
+    }
+    if slot == 28u64 {
+        store.lock_depth = sat_add32(store.lock_depth, 1u32)
+        let _ = attr_owner_set_store(mut state, obj_va, move store)
+        return S_OK
+    }
+    if slot == 29u64 {
+        store.lock_depth = sat_sub32(store.lock_depth, 1u32)
+        let _ = attr_owner_set_store(mut state, obj_va, move store)
+        return S_OK
+    }
+    if slot == 32u64 {
+        let dest_va = a.rdx
+        if dest_va == 0u64 { return E_POINTER }
+        if dest_va == obj_va { return S_OK }
+        return copy_entries_to_attr_target(mut state, store.entries.view_of(), dest_va)
+    }
+    let .Some(key) = guest_read_guid(a.rdx) else { return E_POINTER }
+    if slot == 19u64 {
+        let old = attr_store_delete(mut store, key)
+        let _ = attr_owner_set_store(mut state, obj_va, move store)
+        if old is .Some(p) { com_release(mut state, p) }
+        return S_OK
+    }
+    let new_val: AttrValue = match slot {
+        18u64 => match read_propvariant_val(a.r8) {
+            .Ok(v) => {
+                if v is .Unknown(p) {
+                    if p != 0u64 { let _ = com_add_ref(mut state, p) }
+                }
+                move v
+            }
+            .Err(hr) => return hr
+        }
+        21u64 => .Uint32(a.u32(2u64))
+        22u64 => .Uint64(a.r8)
+        23u64 => .DoubleBits(a.xmm2)
+        24u64 => {
+            let .Some(g) = guest_read_guid(a.r8) else { return E_POINTER }
+            .GuidVal(g)
+        }
+        25u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            .StrUnits(read_wide_units_z(a.r8, DEFAULT_MAX_STR_LEN))
+        }
+        26u64 => {
+            let len = a.u32(3u64).to_u64()
+            if len == 0u64 {
+                .Blob(Vec.new())
+            } else {
+                let .Some(b) = guest_read_vec(a.r8, len) else { return E_POINTER }
+                .Blob(move b)
+            }
+        }
+        27u64 => {
+            let p = a.r8
+            if p != 0u64 { let _ = com_add_ref(mut state, p) }
+            .Unknown(p)
+        }
+        _ => return E_NOTIMPL
+    }
+    // Re-fetch store after potential reentrant AddRef.
+    let .Some(cur) = attr_owner_get_store(state, obj_va) else {
+        if new_val is .Unknown(p) { com_release(mut state, p) }
+        return E_INVALIDARG
+    }
+    let old = attr_store_set(mut cur, key, move new_val)
+    let _ = attr_owner_set_store(mut state, obj_va, move cur)
+    if old is .Some(p) { com_release(mut state, p) }
+    S_OK
+}
+
+priv fn copy_entries_to_attr_target(
+    mut state: MfplatBState, entries: [AttrEntry], dest_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if attr_owner_get_store(state, dest_va) is .Some(dest_store) {
+        let old_unks = attr_store_take_unks(mut dest_store)
+        for e in entries {
+            if e.value is .Unknown(p) {
+                if p != 0u64 { let _ = com_add_ref(mut state, p) }
+            }
+            dest_store.entries.push(e.clone())
+        }
+        let _ = attr_owner_set_store(mut state, dest_va, move dest_store)
+        for p in old_unks { com_release(mut state, p) }
+        return S_OK
+    }
+    let hr = com_call_slot3(mut state, dest_va, 20u64, 0u64, 0u64, 0u64)
+    if hr < 0i32 { return hr }
+    for e in entries {
+        let shr = match e.value.clone() {
+            .Uint32(v) => attr_set_u32_any(mut state, dest_va, e.key, v)
+            .Uint64(v) => attr_set_u64_any(mut state, dest_va, e.key, v)
+            .DoubleBits(bits) => {
+                let sc = alloc_scratch(mut state, 16u64)
+                if sc == 0u64 { return E_OUTOFMEMORY }
+                let _ = guest_write_guid(sc, e.key)
+                let r = com_call_xmm2(mut state, dest_va, 23u64, sc, bits)
+                free_scratch(mut state, sc)
+                r
+            }
+            .GuidVal(g) => attr_set_guid_any(mut state, dest_va, e.key, g)
+            .StrUnits(u) => {
+                let raw = units_to_bytes_le(u.view_of(), true)
+                let sc = alloc_scratch(mut state, 16u64 + raw.len())
+                if sc == 0u64 { return E_OUTOFMEMORY }
+                let _ = guest_write_guid(sc, e.key)
+                let _ = guest_write_slice(sc + 16u64, raw.view_of())
+                let r = com_call_slot3(mut state, dest_va, 25u64, sc, sc + 16u64, 0u64)
+                free_scratch(mut state, sc)
+                r
+            }
+            .Blob(b) => attr_set_blob_bytes_any(mut state, dest_va, e.key, b.view_of())
+            .Unknown(p) => {
+                let sc = alloc_scratch(mut state, 16u64)
+                if sc == 0u64 { return E_OUTOFMEMORY }
+                let _ = guest_write_guid(sc, e.key)
+                let r = com_call_slot3(mut state, dest_va, 27u64, sc, p, 0u64)
+                free_scratch(mut state, sc)
+                r
+            }
+        }
+        if shr < 0i32 { return shr }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// AttributeBlob (`IMFA` 0x494D4641) serialization & deserialization
+// ---------------------------------------------------------------------------
+
+priv fn buf_put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn buf_put_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    buf_put_u32_le(mut buf, off, (v & 0xFFFF_FFFFu64).to_u32())
+    buf_put_u32_le(mut buf, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn encode_attr_blob(entries: [AttrEntry]) -> Result<Vec<u8>, i32> {
+    let total_count = entries.len()
+    if total_count > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+    let .Some(table_bytes) = checked_mul32(total_count.to_u32(), STORE_ITEM_SIZE) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(size) = checked_add32(table_bytes, STORE_HEADER_SIZE) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let kept: Vec<AttrEntry> = Vec.new()
+    for e in entries {
+        if e.value is .Unknown(_) { continue }
+        let extra: u64 = match e.value {
+            .GuidVal(_) => 16u64
+            .StrUnits(u) => (u.len() + 1u64) * 2u64
+            .Blob(b) => b.len()
+            _ => 0u64
+        }
+        if extra > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+        let .Some(ns) = checked_add32(size, extra.to_u32()) else { return .Err(E_OUTOFMEMORY) }
+        size = ns
+        kept.push(e.clone())
+    }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64())
+    for _ in 0u64..size.to_u64() { out.push(0u8) }
+    buf_put_u32_le(mut out, 0u64, STORE_MAGIC)
+    buf_put_u32_le(mut out, 4u64, kept.len().to_u32())
+    let tail = size.to_u64()
+    for idx in 0u64..kept.len() {
+        let e = kept[idx].clone()
+        let base = STORE_HEADER_SIZE.to_u64() + idx * STORE_ITEM_SIZE.to_u64()
+        let gb: Vec<u8> = Vec.with_capacity(16u64)
+        push_guid_le(mut gb, e.key)
+        for j in 0u64..16u64 { out[base + j] = gb[j] }
+        buf_put_u64_le(mut out, base + 16u64, attr_value_type(e.value).to_u64())
+        match e.value {
+            .Uint32(v) => { buf_put_u64_le(mut out, base + 24u64, v.to_u64()) }
+            .Uint64(v) => { buf_put_u64_le(mut out, base + 24u64, v) }
+            .DoubleBits(v) => { buf_put_u64_le(mut out, base + 24u64, v) }
+            .GuidVal(g) => {
+                let pb: Vec<u8> = Vec.with_capacity(16u64)
+                push_guid_le(mut pb, g)
+                tail -= 16u64
+                buf_put_u32_le(mut out, base + 24u64, 16u32)
+                buf_put_u32_le(mut out, base + 28u64, tail.to_u32())
+                for j in 0u64..16u64 { out[tail + j] = pb[j] }
+            }
+            .StrUnits(u) => {
+                let pb = units_to_bytes_le(u.view_of(), true)
+                let sz = pb.len()
+                tail -= sz
+                buf_put_u32_le(mut out, base + 24u64, sz.to_u32())
+                buf_put_u32_le(mut out, base + 28u64, tail.to_u32())
+                for j in 0u64..sz { out[tail + j] = pb[j] }
+            }
+            .Blob(pb) => {
+                let sz = pb.len()
+                tail -= sz
+                buf_put_u32_le(mut out, base + 24u64, sz.to_u32())
+                buf_put_u32_le(mut out, base + 28u64, tail.to_u32())
+                for j in 0u64..sz { out[tail + j] = pb[j] }
+            }
+            .Unknown(_) => {}
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn snapshot_attr_blob(
+    mut state: MfplatBState, source_va: u64
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if source_va == 0u64 { return .Err(E_POINTER) }
+    if attr_owner_get_store(state, source_va) is .Some(st) {
+        return encode_attr_blob(st.entries.view_of())
+    }
+    let hr_lock = com_call_slot3(mut state, source_va, 28u64, 0u64, 0u64, 0u64)
+    if hr_lock < 0i32 { return .Err(hr_lock) }
+    let res = snapshot_external_attrs(mut state, source_va)
+    let hr_unlock = com_call_slot3(mut state, source_va, 29u64, 0u64, 0u64, 0u64)
+    let entries = match res {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let blob = encode_attr_blob(entries.view_of())
+    release_attr_entries_unks(mut state, entries.view_of())
+    if hr_unlock < 0i32 && blob.is_ok() { return .Err(hr_unlock) }
+    blob
+}
+
+priv fn decode_attr_blob(data: [u8], allow_empty_blobs: bool) -> Result<Vec<AttrEntry>, i32> {
+    let size = data.len()
+    if size < STORE_HEADER_SIZE.to_u64() { return .Err(E_INVALIDARG) }
+    if bytes_rd_u32(data, 0u64) != STORE_MAGIC { return .Err(E_UNEXPECTED) }
+    let count = bytes_rd_u32(data, 4u64).to_u64()
+    if count > (size - STORE_HEADER_SIZE.to_u64()) / STORE_ITEM_SIZE.to_u64() {
+        return .Err(E_INVALIDARG)
+    }
+    let table_end = STORE_HEADER_SIZE.to_u64() + count * STORE_ITEM_SIZE.to_u64()
+    let remaining = size - table_end
+    let items: Vec<AttrEntry> = Vec.new()
+    for i in 0u64..count {
+        let off = STORE_HEADER_SIZE.to_u64() + i * STORE_ITEM_SIZE.to_u64()
+        let key = bytes_rd_guid(data, off)
+        let ty64 = bytes_rd_u64(data, off + 16u64)
+        if ty64 > std.u32.MAX.to_u64() { return .Err(E_UNEXPECTED) }
+        let ty = ty64.to_u32()
+        let val: AttrValue = match ty {
+            MF_ATTRIBUTE_UINT32 => .Uint32(bytes_rd_u32(data, off + 24u64))
+            MF_ATTRIBUTE_UINT64 => .Uint64(bytes_rd_u64(data, off + 24u64))
+            MF_ATTRIBUTE_DOUBLE => .DoubleBits(bytes_rd_u64(data, off + 24u64))
+            MF_ATTRIBUTE_GUID | MF_ATTRIBUTE_STRING | MF_ATTRIBUTE_BLOB => {
+                let len = bytes_rd_u32(data, off + 24u64).to_u64()
+                let poff = bytes_rd_u32(data, off + 28u64).to_u64()
+                if poff < table_end || poff > size || len > size - poff {
+                    return .Err(E_UNEXPECTED)
+                }
+                if len > remaining { return .Err(E_UNEXPECTED) }
+                remaining -= len
+                if ty == MF_ATTRIBUTE_GUID {
+                    if len != 16u64 { return .Err(E_UNEXPECTED) }
+                    .GuidVal(bytes_rd_guid(data, poff))
+                } else if ty == MF_ATTRIBUTE_STRING {
+                    if len < 2u64 || (len % 2u64) != 0u64 { return .Err(E_UNEXPECTED) }
+                    if bytes_rd_u16(data, poff + len - 2u64) != 0u16 { return .Err(E_UNEXPECTED) }
+                    let units: Vec<u16> = Vec.new()
+                    let j: u64 = 0u64
+                    while j + 2u64 <= len {
+                        let c = bytes_rd_u16(data, poff + j)
+                        if c == 0u16 { break }
+                        units.push(c)
+                        j += 2u64
+                    }
+                    .StrUnits(move units)
+                } else {
+                    if len == 0u64 && !allow_empty_blobs { return .Err(E_UNEXPECTED) }
+                    let blob: Vec<u8> = Vec.with_capacity(len)
+                    for j in 0u64..len { blob.push(data[poff + j]) }
+                    .Blob(move blob)
+                }
+            }
+            _ => return .Err(E_UNEXPECTED)
+        }
+        let replaced = for k in 0u64..items.len() {
+            if items[k].key == key {
+                items[k] = AttrEntry { key, value: val.clone() }
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced { items.push(AttrEntry { key, value: move val }) }
+    }
+    .Ok(move items)
+}
+
+priv fn load_descriptor_values(
+    mut state: MfplatBState, obj_va: u64, data: [u8]
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let items = match decode_attr_blob(data, true) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    copy_entries_to_attr_target(mut state, items.view_of(), obj_va)
+}

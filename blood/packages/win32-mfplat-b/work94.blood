@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/platform533.rs and
+// crates/win32-rt/src/misc/mfplat/work94.rs (Apple Silicon Port Factory
+// clean-room implementations verified against Win7 SP1 x64 mfplat.dll
+// ABI contracts). Copyright Apple Silicon Port Factory contributors.
+
+/// Restricted read-only `g_Platform` projection (`MFGetPlatform`), system
+/// underlying clock (`MFCreateSystemUnderlyingClock`, `IMFClock`,
+/// `IMFClockRateMatch`), `MFGetPrivateWorkqueues`, `MFGetIoPortHandle`, and
+/// `MFJoinIoPort`.
+namespace win32_mfplat_b
+
+// ---------------------------------------------------------------------------
+// Restricted read-only `g_Platform` projection (`platform533`)
+// ---------------------------------------------------------------------------
+
+/// Restricted data-only projection record size (one 4 KiB Win32 page).
+pub const PLATFORM_RECORD_SIZE: u64 = 0x1000u64
+/// Reservation/commit size matching the largest host page (16 KiB on arm64).
+pub const PLATFORM_PAGE_CHUNK: u64 = 0x4000u64
+priv const PLATFORM_MAX_TOMBSTONES: u64 = 32u64
+
+priv const OFF_PLATFORM_WORK_QUEUE0: u64 = 0x000u64
+priv const OFF_PLATFORM_FLAGS: u64 = 0x418u64
+priv const OFF_PLATFORM_STARTUP_REFS: u64 = 0x43Cu64
+priv const OFF_QUEUE_RECORD: u64 = 0x500u64
+priv const OFF_QUEUE_COMPLETION_PORT: u64 = 0x78u64
+priv const OFF_PORT_RECORD: u64 = 0x600u64
+priv const OFF_PORT_HANDLE: u64 = 0x80u64
+
+priv const PLATFORM_FLAGS_NOSOCKET: u32 = 0xFFFF_FFFFu32
+priv const PLATFORM_FLAGS_FULL: u32 = 0xFFFF_FFFEu32
+
+priv fn encode_platform_live(base: u64, count: u32, sockets: bool, port: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(PLATFORM_RECORD_SIZE)
+    for _ in 0u64..PLATFORM_RECORD_SIZE { buf.push(0u8) }
+    let flags = if sockets { PLATFORM_FLAGS_FULL } else { PLATFORM_FLAGS_NOSOCKET }
+    buf_put_u64_le(mut buf, OFF_PLATFORM_WORK_QUEUE0, base + OFF_QUEUE_RECORD)
+    buf_put_u32_le(mut buf, OFF_PLATFORM_FLAGS, flags)
+    buf_put_u32_le(mut buf, OFF_PLATFORM_STARTUP_REFS, count)
+    buf_put_u64_le(mut buf, OFF_QUEUE_RECORD + OFF_QUEUE_COMPLETION_PORT, base + OFF_PORT_RECORD)
+    buf_put_u64_le(mut buf, OFF_PORT_RECORD + OFF_PORT_HANDLE, port)
+    move buf
+}
+
+priv fn encode_platform_zero() -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(PLATFORM_RECORD_SIZE)
+    for _ in 0u64..PLATFORM_RECORD_SIZE { buf.push(0u8) }
+    move buf
+}
+
+priv fn platform_matches_readonly(
+    base: u64, expected: [u8]
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if !readable_bytes(base, PLATFORM_RECORD_SIZE) { return false }
+    if writable_bytes(base, PLATFORM_RECORD_SIZE) { return false }
+    let .Some(cur) = guest_read_vec(base, PLATFORM_RECORD_SIZE) else { return false }
+    if cur.len() != expected.len() { return false }
+    for i in 0u64..expected.len() {
+        if cur[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn platform_publish_readonly(
+    base: u64, image: [u8]
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (try port_guest_mem.vm_protect(base, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW)).is_err() {
+        return false
+    }
+    let wrote = guest_write_slice(base, image)
+    let prot_ok = (try port_guest_mem.vm_protect(base, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_READ)).is_ok()
+    wrote && prot_ok
+}
+
+priv fn platform_allocate_page(
+    generation: u64, count: u32, sockets: bool, port: u64
+) -> Option<PlatformMirror> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    let _ = guest_zero(base, PLATFORM_PAGE_CHUNK)
+    let image = encode_platform_live(base, count, sockets, port)
+    let wrote = guest_write_slice(base, image.view_of())
+    let prot_ok = (try port_guest_mem.vm_protect(base, PLATFORM_PAGE_CHUNK, port_guest_mem.PROT_READ)).is_ok()
+    if !wrote || !prot_ok || !platform_matches_readonly(base, image.view_of()) {
+        let _ = (try port_guest_mem.vm_free(base, PLATFORM_PAGE_CHUNK)).is_ok()
+        return .None
+    }
+    .Some(PlatformMirror {
+        generation,
+        base_va: base,
+        sockets,
+        port,
+        poisoned: false,
+        mirror: move image,
+    })
+}
+
+priv fn platform_retain_tombstone(
+    mut state: MfplatBState, base: u64
+) needs { port_guest_mem.GuestMemSys } {
+    if state.plat_tombstones.len() >= PLATFORM_MAX_TOMBSTONES {
+        if (try state.plat_tombstones.remove(0u64)) is .Ok(oldest) {
+            let _ = (try port_guest_mem.vm_free(oldest, PLATFORM_PAGE_CHUNK)).is_ok()
+        }
+    }
+    state.plat_tombstones.push(base)
+}
+
+priv fn platform_retire_active(
+    mut state: MfplatBState, generation: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if generation != 0u64 {
+        if state.plat_active is .Some(ref_m) {
+            if generation < ref_m.generation { return }
+        }
+        state.plat_retired_gen = max_u64(state.plat_retired_gen, generation)
+    }
+    let old = move state.plat_active
+    state.plat_active = .None
+    if old is .Some(active) {
+        state.plat_retired_gen = max_u64(state.plat_retired_gen, active.generation)
+        if !active.poisoned && platform_matches_readonly(active.base_va, active.mirror.view_of()) {
+            let zeros = encode_platform_zero()
+            let _ = platform_publish_readonly(active.base_va, zeros.view_of())
+        }
+        platform_retain_tombstone(mut state, active.base_va)
+    }
+}
+
+priv fn platform_update_active(
+    mut state: MfplatBState, count: u32, sockets: bool, port: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let cur_opt = move state.plat_active
+    state.plat_active = .None
+    let .Some(active) = cur_opt else { return 0u64 }
+    if active.poisoned || !platform_matches_readonly(active.base_va, active.mirror.view_of()) {
+        active.poisoned = true
+        state.plat_active = .Some(move active)
+        return 0u64
+    }
+    let next_sockets = active.sockets || sockets
+    active.sockets = next_sockets
+    active.port = port
+    let base = active.base_va
+    let image = encode_platform_live(base, count, next_sockets, port)
+    let changed = image.len() != active.mirror.len()
+    if !changed {
+        for i in 0u64..image.len() {
+            if image[i] != active.mirror[i] {
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        if !platform_publish_readonly(base, image.view_of()) {
+            active.poisoned = true
+            state.plat_active = .Some(move active)
+            return 0u64
+        }
+        active.mirror = move image
+    }
+    state.plat_active = .Some(move active)
+    base
+}
+
+/// Lazily allocate or synchronize the read-only `g_Platform` projection for
+/// `generation`, returning its guest VA or `0` when retired, invalid, or tampered.
+pub fn platform_query(
+    mut state: MfplatBState, generation: u64, count: u32, sockets: bool, port: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if state.destroyed { return 0u64 }
+    if count == 0u32 {
+        platform_retire_active(mut state, generation)
+        return 0u64
+    }
+    if generation == 0u64 || generation <= state.plat_retired_gen { return 0u64 }
+    let active_gen: Option<u64> = match state.plat_active {
+        .Some(a) => .Some(a.generation)
+        .None => .None
+    }
+    if active_gen is .Some(ag) {
+        if generation < ag { return 0u64 }
+        if generation > ag { platform_retire_active(mut state, ag) }
+    }
+    if port == 0u64 || port == std.u64.MAX { return 0u64 }
+    if state.plat_active.is_some() {
+        return platform_update_active(mut state, count, sockets, port)
+    }
+    let .Some(fresh) = platform_allocate_page(generation, count, sockets, port) else { return 0u64 }
+    let base = fresh.base_va
+    state.plat_active = .Some(move fresh)
+    base
+}
+
+/// Synchronize an already-projected generation during nested startup/shutdown,
+/// or retire and clear the mirror when `count == 0`. Never allocates a page.
+pub fn platform_refresh(
+    mut state: MfplatBState, generation: u64, count: u32, sockets: bool
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if state.destroyed { return }
+    if count == 0u32 {
+        platform_retire_active(mut state, generation)
+        return
+    }
+    let info: Option<(u64, u64)> = match state.plat_active {
+        .Some(a) => .Some((a.generation, a.port))
+        .None => .None
+    }
+    let .Some((ag, port)) = info else { return }
+    if generation == ag {
+        let _ = platform_update_active(mut state, count, sockets, port)
+    } else if generation > ag {
+        platform_retire_active(mut state, ag)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `CMFSystemUnderlyingClock` & `MFCreateSystemUnderlyingClock`
+// ---------------------------------------------------------------------------
+
+priv const SYSTEM_CLOCK_CHARACTERISTICS: u32 = 0x0000_000Eu32
+priv const MFCLOCK_STATE_RUNNING: u32 = 1u32
+priv const CLOCK_FREQUENCY_10MHZ: u64 = 10_000_000u64
+priv const CLOCK_TOLERANCE_HNS: u32 = 50_000u32
+priv const CLOCK_JITTER_HNS: u32 = 1u32
+priv const CLOCK_PROPERTIES_SIZE: u64 = 48u64
+priv const DEFAULT_MAX_SLEW: f64 = 0.25f64
+priv const MAX_SLEW_PERCENT: u32 = 100u32
+priv const CLOCK_OFFSET_RM: u64 = 8u64
+
+priv fn f64_to_i64_clamped(v: f64) -> i64 {
+    if v != v { return 0i64 }
+    if v >= 9223372036854774784.0f64 { return std.i64.MAX }
+    if v <= -9223372036854775808.0f64 { return std.i64.MIN }
+    v.to_i64()
+}
+
+priv fn clock_sample_at(mut e: ClockEntry, now: i64) -> (i64, i64) {
+    let delta = wrap_sub_i64(now, e.anchor_sys)
+    let scaled = f64_to_i64_clamped(delta.to_f64() * e.effective_rate)
+    let clk = wrap_add_i64(e.anchor_clock, scaled)
+    if clk < e.last_clock { clk = e.last_clock }
+    e.last_clock = clk
+    (clk, now)
+}
+
+priv fn clock_correlated_time(mut e: ClockEntry, now: i64) -> (i64, i64) {
+    if e.rate_dirty {
+        e.rate_dirty = false
+        if e.pending_speed > 0.0f64 {
+            let (cur_clk, cur_sys) = clock_sample_at(mut e, now)
+            e.anchor_clock = cur_clk
+            e.anchor_sys = cur_sys
+            e.effective_rate = 1.0f64 / e.pending_speed
+        }
+    }
+    clock_sample_at(mut e, now)
+}
+
+priv fn clock_adjust_speed(mut e: ClockEntry, speed: f64) {
+    e.rate_dirty = true
+    let clamped = speed
+    let upper = 1.0f64 + e.max_slew
+    if clamped > upper { clamped = upper }
+    let lower = 1.0f64 - e.max_slew
+    if lower > clamped { clamped = lower }
+    e.pending_speed = clamped
+}
+
+priv fn clock_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.clocks.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.clocks.insert(base, move e)
+    next
+}
+
+priv fn clock_release(
+    mut state: MfplatBState, base: u64
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = state.clocks.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.clocks.insert(base, move e)
+    left
+}
+
+priv fn clock_qi(
+    mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if base == 0u64 || !state.clocks.contains(base) { return E_INVALIDARG }
+    if !readable_bytes(iid_va, 16u64) { return E_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
+    if iid == IID_IMFCLOCK || iid == IID_IUNKNOWN {
+        let _ = clock_add_ref(mut state, base)
+        let _ = guest_wr_u64(out_va, base)
+        return S_OK
+    }
+    if iid == IID_IMFCLOCKRATEMATCH {
+        let _ = clock_add_ref(mut state, base)
+        let _ = guest_wr_u64(out_va, base + CLOCK_OFFSET_RM)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn abs_diff64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn clock_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(clock_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(clock_add_ref(mut state, base))
+        2u64 => res_u32(clock_release(mut state, base))
+        3u64 => {
+            if !writable_bytes(a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, SYSTEM_CLOCK_CHARACTERISTICS)
+            res_i32(S_OK)
+        }
+        4u64 => {
+            if a.u32(1u64) != 0u32 { return res_i32(MF_E_CLOCK_INVALID_CONTINUITY_KEY) }
+            let p_clk = a.r8
+            let p_sys = a.r9
+            if !writable_bytes(p_clk, 8u64) || !writable_bytes(p_sys, 8u64) || abs_diff64(p_clk, p_sys) < 8u64 {
+                return res_i32(E_POINTER)
+            }
+            if base == 0u64 { return res_i32(E_INVALIDARG) }
+            let now = MfplatBHost.mf_get_system_time()
+            let .Some(e) = state.clocks.remove(base) else { return res_i32(E_INVALIDARG) }
+            let (clk, sys) = clock_correlated_time(mut e, now)
+            state.clocks.insert(base, move e)
+            let _ = guest_wr_i64(p_clk, clk)
+            let _ = guest_wr_i64(p_sys, sys)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            if !writable_bytes(a.rdx, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            if a.u32(1u64) != 0u32 { return res_i32(MF_E_CLOCK_INVALID_CONTINUITY_KEY) }
+            if !writable_bytes(a.r8, 4u64) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, MFCLOCK_STATE_RUNNING)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if !writable_bytes(a.rdx, CLOCK_PROPERTIES_SIZE) { return res_i32(E_POINTER) }
+            let _ = guest_zero(a.rdx, CLOCK_PROPERTIES_SIZE)
+            let _ = guest_wr_u64(a.rdx + 32u64, CLOCK_FREQUENCY_10MHZ)
+            let _ = guest_wr_u32(a.rdx + 40u64, CLOCK_TOLERANCE_HNS)
+            let _ = guest_wr_u32(a.rdx + 44u64, CLOCK_JITTER_HNS)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn rate_match_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if a.rcx < CLOCK_OFFSET_RM {
+        if slot == 1u64 || slot == 2u64 { return res_u32(0u32) }
+        return res_i32(E_INVALIDARG)
+    }
+    let base = a.rcx - CLOCK_OFFSET_RM
+    match slot {
+        0u64 => res_i32(clock_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(clock_add_ref(mut state, base))
+        2u64 => res_u32(clock_release(mut state, base))
+        3u64 => {
+            let .Some(e) = state.clocks.remove(base) else { return res_i32(E_INVALIDARG) }
+            let speed = std.f64.from_bits(a.xmm1)
+            clock_adjust_speed(mut e, speed)
+            state.clocks.insert(base, move e)
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(e) = state.clocks.remove(base) else { return res_i32(E_INVALIDARG) }
+            e.rate_dirty = true
+            e.pending_speed = 1.0f64
+            state.clocks.insert(base, move e)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI MFCreateSystemUnderlyingClock(IMFClock **ppClock)`.
+pub fn mf_create_system_underlying_clock(
+    mut state: MfplatBState, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    let max_slew = DEFAULT_MAX_SLEW
+    if MfplatBHost.mf_get_config_dword("TimeManager\\MaxSystemTimeSlewPercent") is .Ok(pct) {
+        if pct <= MAX_SLEW_PERCENT {
+            max_slew = pct.to_f64() / 100.0f64
+        }
+    }
+    let now = MfplatBHost.mf_get_system_time()
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let shell = alloc_shell_2(mut state, state.vtables.clock, state.vtables.rate_match)
+    if shell == 0u64 { return E_OUTOFMEMORY }
+    state.clocks.insert(shell, ClockEntry {
+        refs: 1u32,
+        anchor_clock: now,
+        anchor_sys: now,
+        effective_rate: 1.0f64,
+        last_clock: now,
+        rate_dirty: false,
+        pending_speed: 1.0f64,
+        max_slew,
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `MFGetPrivateWorkqueues`, `MFGetPlatform`, `MFGetIoPortHandle`, `MFJoinIoPort`
+// ---------------------------------------------------------------------------
+
+/// `HRESULT WINAPI MFGetPrivateWorkqueues(DWORD *pdwPrivateWorkqueues)`.
+pub fn mf_get_private_workqueues(
+    out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_va, 4u64) { return E_POINTER }
+    let _ = guest_wr_u32(out_va, if MfplatBHost.private_workqueues() { 1u32 } else { 0u32 })
+    S_OK
+}
+
+/// Cross-slice helper querying `RT\AssignQueues` configuration DWORD.
+pub fn read_queue_assignment() -> bool needs { MfplatBHost } {
+    if MfplatBHost.mf_get_config_dword("RT\\AssignQueues") is .Ok(v) {
+        return v != 0u32
+    }
+    false
+}
+
+/// Cross-slice helper retiring the active platform I/O port and mirror generation.
+pub fn retire_io_port(
+    mut state: MfplatBState, generation: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    platform_retire_active(mut state, generation)
+    MfplatBHost.retire_io_port(generation)
+}
+
+/// `const void *WINAPI MFGetPlatform(void)`.
+pub fn mf_get_platform(
+    mut state: MfplatBState
+) -> u64 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(st) = MfplatBHost.started_platform_state() else { return 0u64 }
+    let port = MfplatBHost.ensure_io_port(st.generation)
+    if port == 0u64 || port == std.u64.MAX { return 0u64 }
+    let .Some(cur) = MfplatBHost.started_platform_state() else { return 0u64 }
+    if cur.generation != st.generation { return 0u64 }
+    platform_query(mut state, cur.generation, cur.count, cur.sockets, port)
+}
+
+/// `HANDLE WINAPI MFGetIoPortHandle(void)`.
+pub fn mf_get_io_port_handle() -> u64 needs { MfplatBHost } {
+    let .Some(gen) = MfplatBHost.active_generation() else { return 0u64 }
+    MfplatBHost.ensure_io_port(gen)
+}
+
+/// `HRESULT WINAPI MFJoinIoPort(HANDLE hFile)`.
+pub fn mf_join_io_port(file_handle: u64) -> i32 needs { MfplatBHost } {
+    let .Some(gen) = MfplatBHost.active_generation() else {
+        return MF_E_PLATFORM_NOT_INITIALIZED
+    }
+    let port = MfplatBHost.ensure_io_port(gen)
+    if port == 0u64 || port == std.u64.MAX { return E_UNEXPECTED }
+    MfplatBHost.join_io_port(file_handle, port)
+}

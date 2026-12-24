@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/video_formats.rs.
+// Adapted from Wine 12.0-rc2 dlls/mfplat/buffer.c (Copyright 2018
+// Alistair Leslie-Hughes), dlls/evr/sample.c (Copyright 2020 Nikolay
+// Sivov), and dlls/mfplat/sample.c (Copyright 2021 Nikolay Sivov for
+// CodeWeavers), LGPL-2.1-or-later.
+
+/// Video sample allocators (`MFCreateVideoSampleAllocatorEx`,
+/// `IMFVideoSampleAllocator`, `IMFVideoSampleAllocatorEx`,
+/// `IMFVideoSampleAllocatorCallback`, and `recycle_sample_lease`).
+namespace win32_mfplat_b
+
+priv const ALLOC_OFFSET_CB: u64 = 8u64
+priv const COM_PTR_BYTES: u32 = 8u32
+priv const SAMPLE_OBJ_BOOKKEEPING: u32 = 96u32
+
+@derive(Copy, Eq, Show)
+priv struct OpenedService {
+    kind: ManagerKind
+    manager_va: u64
+    handle: u64
+    device_va: u64
+}
+
+priv fn close_device_handle(
+    mut state: MfplatBState, kind: ManagerKind, manager_va: u64, handle: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let slot: u64 = if kind == .D3d9 { 5u64 } else { 3u64 }
+    let _ = com_call_slot3(mut state, manager_va, slot, handle, 0u64, 0u64)
+}
+
+priv fn close_opened_service(
+    mut state: MfplatBState, svc: Option<OpenedService>
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if svc is .Some(s) {
+        com_release(mut state, s.device_va)
+        close_device_handle(mut state, s.kind, s.manager_va, s.handle)
+    }
+}
+
+priv fn open_device_service(
+    mut state: MfplatBState, mgr: DeviceManagerRef
+) -> Result<OpenedService, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let open_slot: u64 = if mgr.kind == .D3d9 { 4u64 } else { 6u64 }
+    let svc_slot: u64 = if mgr.kind == .D3d9 { 9u64 } else { 4u64 }
+    let iid = if mgr.kind == .D3d9 { IID_IDIRECTXVIDEOPROCESSORSERVICE } else { IID_ID3D11DEVICE }
+    let sc = alloc_scratch(mut state, 32u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    // sc+0: handle (u64), sc+8: iid (16B), sc+24: out (u64)
+    let hr = com_call_slot3(mut state, mgr.va, open_slot, sc, 0u64, 0u64)
+    let handle = guest_rd_u64(sc) ?? 0u64
+    if hr < 0i32 {
+        free_scratch(mut state, sc)
+        return .Err(hr)
+    }
+    let _ = guest_write_guid(sc + 8u64, iid)
+    let _ = guest_wr_u64(sc + 24u64, 0u64)
+    let hr2 = com_call_slot3(mut state, mgr.va, svc_slot, handle, sc + 8u64, sc + 24u64)
+    let device_va = guest_rd_u64(sc + 24u64) ?? 0u64
+    free_scratch(mut state, sc)
+    if hr2 < 0i32 {
+        close_device_handle(mut state, mgr.kind, mgr.va, handle)
+        return .Err(hr2)
+    }
+    if device_va == 0u64 {
+        close_device_handle(mut state, mgr.kind, mgr.va, handle)
+        return .Err(E_NOINTERFACE)
+    }
+    .Ok(OpenedService { kind: mgr.kind, manager_va: mgr.va, handle, device_va })
+}
+
+priv fn parse_frame_spec(
+    mut state: MfplatBState, media_va: u64, attrs_va: u64, extended: bool, initial: u32
+) -> Result<FrameSpec, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let major = match com_get_guid_slot(mut state, media_va, 33u64) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(if extended { hr } else { MF_E_INVALIDMEDIATYPE })
+    }
+    if major != MF_MEDIA_TYPE_VIDEO { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let size = match attr_get_u64_any(mut state, media_va, MF_MT_FRAME_SIZE) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(if extended { hr } else { MF_E_INVALIDMEDIATYPE })
+    }
+    let subtype = match attr_get_guid_any(mut state, media_va, MF_MT_SUBTYPE) {
+        .Ok(g) => g
+        .Err(hr) => return .Err(if extended { hr } else { MF_E_INVALIDMEDIATYPE })
+    }
+    let width = ((size >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    let height = (size & 0xFFFF_FFFFu64).to_u32()
+    let format = subtype.d1
+    if width == 0u32 || height == 0u32 || subtype != mediatype_guid(format) {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let buffers = max_u32(attr_get_u32_any(mut state, attrs_va, MF_SA_BUFFERS_PER_SAMPLE) ?? 1u32, 1u32)
+    let buf_sz = match media_buffer_2d_size(width, height, format) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let .Some(s1) = checked_add32(buf_sz, COM_PTR_BYTES) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(s2) = checked_mul32(s1, buffers) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(s3) = checked_add32(s2, SAMPLE_OBJ_BOOKKEEPING) else { return .Err(E_OUTOFMEMORY) }
+    if checked_mul32(s3, initial).is_none() { return .Err(E_OUTOFMEMORY) }
+    let raw_usage = attr_get_u32_any(mut state, attrs_va, MF_SA_D3D11_USAGE) ?? 0u32
+    if raw_usage == 1u32 || raw_usage > 3u32 { return .Err(E_INVALIDARG) }
+    let dxgi = mf_map_dx9_format_to_dxgi_format(format)
+    let bgra = dxgi == 87u32 || dxgi == 88u32
+    let usage = if bgra { raw_usage } else { 0u32 }
+    let default_bind: u32 = if bgra && usage == 0u32 {
+        0x08u32 | 0x20u32
+    } else if bgra && usage == 2u32 {
+        0x08u32
+    } else {
+        0u32
+    }
+    let bind_flags = attr_get_u32_any(mut state, attrs_va, MF_SA_D3D11_BINDFLAGS) ?? default_bind
+    let misc: u32 = 0u32
+    if (attr_get_u32_any(mut state, attrs_va, MF_SA_D3D11_SHARED) ?? 0u32) != 0u32 {
+        misc = misc | 0x100u32
+    }
+    if (attr_get_u32_any(mut state, attrs_va, MF_SA_D3D11_SHARED_WITHOUT_MUTEX) ?? 0u32) != 0u32 {
+        misc = misc | 2u32
+    }
+    let cpu_access: u32 = if usage == 2u32 {
+        0x10000u32
+    } else if usage == 3u32 {
+        0x30000u32
+    } else {
+        0u32
+    }
+    .Ok(FrameSpec {
+        format,
+        width,
+        height,
+        dxgi_format: dxgi,
+        usage,
+        bind_flags,
+        cpu_access,
+        misc_flags: misc,
+        buffers,
+        extended,
+    })
+}
+
+priv fn frame_create_buffer(
+    mut state: MfplatBState, frame: FrameSpec, svc: Option<OpenedService>
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if svc is .Some(s) {
+        if s.kind == .D3d9 {
+            if (guest_rd_u64(s.device_va) ?? 0u64) == 0u64 { return .Err(E_NOINTERFACE) }
+            let sc = alloc_scratch(mut state, 32u64)
+            if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+            // sc+0: resource (u64), sc+8: iid (16B), sc+24: out (u64)
+            let extra: [u64; 9] = [
+                frame.width.to_u64(),
+                frame.height.to_u64(),
+                0u64,
+                frame.format.to_u64(),
+                0u64,
+                0u64,
+                1u64,
+                sc,
+                0u64,
+            ]
+            let hr = match com_call_raw(mut state, s.device_va, 3u64, extra) {
+                .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .Err(_) => E_NOTIMPL
+            }
+            let resource = guest_rd_u64(sc) ?? 0u64
+            if hr < 0i32 {
+                free_scratch(mut state, sc)
+                return .Err(hr)
+            }
+            if resource == 0u64 {
+                free_scratch(mut state, sc)
+                return .Err(E_NOINTERFACE)
+            }
+            let _ = guest_write_guid(sc + 8u64, IID_IDIRECT3DSURFACE9)
+            let _ = guest_wr_u64(sc + 24u64, 0u64)
+            let hr2 = mf_create_dx_surface_buffer(mut state, sc + 8u64, resource, FALSE_BOOL, sc + 24u64)
+            let out = guest_rd_u64(sc + 24u64) ?? 0u64
+            free_scratch(mut state, sc)
+            com_release(mut state, resource)
+            if hr2 < 0i32 { return .Err(hr2) }
+            if out == 0u64 { return .Err(E_NOINTERFACE) }
+            return .Ok(out)
+        }
+        if frame.dxgi_format == 0u32 { return .Err(MF_E_INVALIDMEDIATYPE) }
+        if frame.misc_flags == (0x100u32 | 2u32) { return .Err(E_INVALIDARG) }
+        // D3D11_TEXTURE2D_DESC (44B) + iid (16B) at +48 + resource (8B) at +64
+        let sc = alloc_scratch(mut state, 72u64)
+        if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let _ = guest_wr_u32(sc + 0u64, frame.width)
+        let _ = guest_wr_u32(sc + 4u64, frame.height)
+        let _ = guest_wr_u32(sc + 8u64, 1u32)
+        let _ = guest_wr_u32(sc + 12u64, 1u32)
+        let _ = guest_wr_u32(sc + 16u64, frame.dxgi_format)
+        let _ = guest_wr_u32(sc + 20u64, 1u32)
+        let _ = guest_wr_u32(sc + 24u64, 0u32)
+        let _ = guest_wr_u32(sc + 28u64, frame.usage)
+        let _ = guest_wr_u32(sc + 32u64, frame.bind_flags)
+        let _ = guest_wr_u32(sc + 36u64, frame.cpu_access)
+        let _ = guest_wr_u32(sc + 40u64, frame.misc_flags)
+        let _ = guest_write_guid(sc + 48u64, IID_ID3D11TEXTURE2D)
+        let hr = com_call_slot3(mut state, s.device_va, 5u64, sc, 0u64, sc + 64u64)
+        let tex = guest_rd_u64(sc + 64u64) ?? 0u64
+        if hr < 0i32 {
+            free_scratch(mut state, sc)
+            return .Err(hr)
+        }
+        if tex == 0u64 {
+            free_scratch(mut state, sc)
+            return .Err(E_NOINTERFACE)
+        }
+        let (hr2, out) = MfplatBHost.mf_create_dxgi_surface_buffer(sc + 48u64, tex, 0u32, FALSE_BOOL)
+        free_scratch(mut state, sc)
+        com_release(mut state, tex)
+        if hr2 < 0i32 { return .Err(hr2) }
+        if out == 0u64 { return .Err(E_NOINTERFACE) }
+        return .Ok(out)
+    }
+    let sc = alloc_scratch(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = mf_create_2d_media_buffer(mut state, frame.width, frame.height, frame.format, FALSE_BOOL, sc)
+    let out = guest_rd_u64(sc) ?? 0u64
+    free_scratch(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+priv fn frame_create_sample(
+    mut state: MfplatBState, frame: FrameSpec, svc: Option<OpenedService>
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let (hr, sample_va) = MfplatBHost.evr_new_video_sample(!frame.extended)
+    if hr < 0i32 { return .Err(hr) }
+    if sample_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    for _ in 0u32..frame.buffers {
+        let buf = match frame_create_buffer(mut state, frame, svc) {
+            .Ok(b) => b
+            .Err(eh) => {
+                com_release(mut state, sample_va)
+                return .Err(eh)
+            }
+        }
+        let ahr = com_call_slot3(mut state, sample_va, 42u64, buf, 0u64, 0u64)
+        com_release(mut state, buf)
+        if ahr < 0i32 {
+            com_release(mut state, sample_va)
+            return .Err(ahr)
+        }
+    }
+    .Ok(sample_va)
+}
+
+priv fn release_pool_resources(
+    mut state: MfplatBState, move pool: Option<AllocPool>
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(p) = pool else { return }
+    for s in p.free { com_release(mut state, s) }
+    if p.attrs_va != 0u64 { com_release(mut state, p.attrs_va) }
+    if p.manager is .Some(m) { com_release(mut state, m.va) }
+}
+
+priv fn release_format_resources(
+    mut state: MfplatBState, move fmt: Option<AllocFormat>
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if fmt is .Some(f) {
+        if f.media_va != 0u64 { com_release(mut state, f.media_va) }
+    }
+}
+
+priv fn alloc_base(this: u64, offset: u64) -> Option<u64> {
+    if this > offset { .Some(this - offset) } else { .None }
+}
+
+priv fn alloc_add_ref(mut state: MfplatBState, this: u64, offset: u64) -> u32 {
+    let .Some(base) = alloc_base(this, offset) else { return 0u32 }
+    let .Some(e) = state.allocators.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.allocators.insert(base, move e)
+    next
+}
+
+priv fn alloc_release(
+    mut state: MfplatBState, this: u64, offset: u64
+) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(base) = alloc_base(this, offset) else { return 0u32 }
+    let .Some(e) = state.allocators.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        let mgr = e.manager
+        let cb = e.callback_va
+        let pool = move e.pool
+        let fmt = move e.format
+        release_pool_resources(mut state, move pool)
+        release_format_resources(mut state, move fmt)
+        if cb != 0u64 { com_release(mut state, cb) }
+        if mgr is .Some(m) { com_release(mut state, m.va) }
+        free_scratch(mut state, base)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.allocators.insert(base, move e)
+    left
+}
+
+priv fn alloc_qi(
+    mut state: MfplatBState, this: u64, offset: u64, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(base) = alloc_base(this, offset) else { return E_INVALIDARG }
+    let .Some(e) = state.allocators.get_view(base) else { return E_INVALIDARG }
+    let extended = e.extended
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    let target_off: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFVIDEOSAMPLEALLOCATOR {
+        0u64
+    } else if extended && iid == IID_IMFVIDEOSAMPLEALLOCATOREX {
+        0u64
+    } else if iid == IID_IMFVIDEOSAMPLEALLOCATORCALLBACK {
+        ALLOC_OFFSET_CB
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = alloc_add_ref(mut state, base, 0u64)
+    let _ = guest_wr_u64(out_va, base + target_off)
+    S_OK
+}
+
+priv fn same_manager(a: Option<DeviceManagerRef>, b: Option<DeviceManagerRef>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.id == y.id
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn alloc_initialize(
+    mut state: MfplatBState, base: u64, raw_init: u32, raw_max: u32, attrs_va: u64, ty_va: u64, base_init: bool
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if ty_va == 0u64 { return E_POINTER }
+    if raw_init > raw_max || raw_max > std.i32.MAX.cast_unsigned() { return E_INVALIDARG }
+    let initial = max_u32(raw_init, 1u32)
+    let max_cnt = max_u32(raw_max, 1u32)
+    let .Some(snap) = state.allocators.get_view(base) else { return E_INVALIDARG }
+    let extended = snap.extended
+    let revision = snap.revision
+    let staged_mgr = snap.manager
+    if staged_mgr is .Some(m) {
+        if com_add_ref(mut state, m.va).is_err() { return E_POINTER }
+    }
+    let frame = match parse_frame_spec(mut state, ty_va, attrs_va, extended, initial) {
+        .Ok(f) => f
+        .Err(hr) => {
+            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            return hr
+        }
+    }
+    let new_fmt: Option<AllocFormat> = if extended {
+        let .Some(cur) = state.allocators.get_view(base) else {
+            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            return MF_E_SAMPLEALLOCATOR_CANCELED
+        }
+        if cur.revision != revision {
+            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            return MF_E_SAMPLEALLOCATOR_CANCELED
+        }
+        let prev_media: Option<u64> = match cur.format {
+            .Some(f) => {
+                if f.fmt == frame.format && f.width == frame.width && f.height == frame.height {
+                    .Some(f.media_va)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        let pool_matches = match cur.pool {
+            .Some(p) => p.base_init && same_manager(p.manager, staged_mgr)
+            .None => false
+        }
+        if base_init && prev_media.is_some() && pool_matches {
+            if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+            return S_OK
+        }
+        let keep_va = prev_media ?? ty_va
+        match com_retain(mut state, keep_va) {
+            .Some(mv) => .Some(AllocFormat { fmt: frame.format, width: frame.width, height: frame.height, media_va: mv })
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let kept_attrs = com_retain(mut state, attrs_va) ?? 0u64
+    let svc: Option<OpenedService> = if staged_mgr is .Some(m) {
+        match open_device_service(mut state, m) {
+            .Ok(s) => .Some(s)
+            .Err(hr) => {
+                if kept_attrs != 0u64 { com_release(mut state, kept_attrs) }
+                release_format_resources(mut state, move new_fmt)
+                com_release(mut state, m.va)
+                return hr
+            }
+        }
+    } else {
+        .None
+    }
+    let free: Vec<u64> = Vec.with_capacity(initial.to_u64())
+    for _ in 0u32..initial {
+        match frame_create_sample(mut state, frame, svc) {
+            .Ok(sv) => { free.push(sv) }
+            .Err(hr) => {
+                for old_s in free { com_release(mut state, old_s) }
+                close_opened_service(mut state, svc)
+                if kept_attrs != 0u64 { com_release(mut state, kept_attrs) }
+                release_format_resources(mut state, move new_fmt)
+                if staged_mgr is .Some(m) { com_release(mut state, m.va) }
+                return hr
+            }
+        }
+    }
+    close_opened_service(mut state, svc)
+    let gen = alloc_id(mut state)
+    let pool = AllocPool {
+        generation: gen,
+        frame,
+        free: move free,
+        created: initial,
+        max: max_cnt,
+        manager: staged_mgr,
+        base_init,
+        attrs_va: kept_attrs,
+    }
+    let .Some(e) = state.allocators.remove(base) else {
+        release_pool_resources(mut state, .Some(move pool))
+        release_format_resources(mut state, move new_fmt)
+        return MF_E_SAMPLEALLOCATOR_CANCELED
+    }
+    if e.revision != revision {
+        state.allocators.insert(base, move e)
+        release_pool_resources(mut state, .Some(move pool))
+        release_format_resources(mut state, move new_fmt)
+        return MF_E_SAMPLEALLOCATOR_CANCELED
+    }
+    let old_pool = move e.pool
+    let old_fmt = move e.format
+    e.revision = wrap_add64(e.revision, 1u64)
+    e.pool = .Some(move pool)
+    e.format = move new_fmt
+    state.allocators.insert(base, move e)
+    release_pool_resources(mut state, move old_pool)
+    release_format_resources(mut state, move old_fmt)
+    S_OK
+}
+
+priv fn alloc_checkout(
+    mut state: MfplatBState, base: u64
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.allocators.remove(base) else { return .Err(E_INVALIDARG) }
+    let .Some(pool) = move e.pool else {
+        e.pool = .None
+        state.allocators.insert(base, move e)
+        return .Err(MF_E_NOT_INITIALIZED)
+    }
+    let gen = pool.generation
+    if !pool.free.is_empty() {
+        let sample = try { pool.free.remove(0u64)? } catch { NotFound => 0u64 }
+        e.pool = .Some(move pool)
+        state.allocators.insert(base, move e)
+        if sample == 0u64 { return .Err(MF_E_SAMPLEALLOCATOR_EMPTY) }
+        return .Ok((sample, gen))
+    }
+    if pool.created >= pool.max {
+        e.pool = .Some(move pool)
+        state.allocators.insert(base, move e)
+        return .Err(MF_E_SAMPLEALLOCATOR_EMPTY)
+    }
+    pool.created += 1u32
+    let frame = pool.frame
+    let mgr = pool.manager
+    let revision = e.revision
+    e.pool = .Some(move pool)
+    state.allocators.insert(base, move e)
+    if mgr is .Some(m) {
+        if com_add_ref(mut state, m.va).is_err() {
+            alloc_rollback_created(mut state, base, gen)
+            return .Err(E_POINTER)
+        }
+    }
+    let svc: Option<OpenedService> = if mgr is .Some(m) {
+        match open_device_service(mut state, m) {
+            .Ok(s) => .Some(s)
+            .Err(hr) => {
+                com_release(mut state, m.va)
+                alloc_rollback_created(mut state, base, gen)
+                return .Err(hr)
+            }
+        }
+    } else {
+        .None
+    }
+    let res = frame_create_sample(mut state, frame, svc)
+    close_opened_service(mut state, svc)
+    if mgr is .Some(m) { com_release(mut state, m.va) }
+    let changed = match state.allocators.get_view(base) {
+        .Some(cur) => cur.revision != revision
+        .None => true
+    }
+    if changed || res.is_err() {
+        alloc_rollback_created(mut state, base, gen)
+    }
+    if changed {
+        if res is .Ok(sv) { com_release(mut state, sv) }
+        return .Err(MF_E_SAMPLEALLOCATOR_CANCELED)
+    }
+    match res {
+        .Ok(sv) => .Ok((sv, gen))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn alloc_rollback_created(mut state: MfplatBState, base: u64, gen: u64) {
+    let .Some(e) = state.allocators.remove(base) else { return }
+    let pool_opt = move e.pool
+    e.pool = .None
+    if pool_opt is .Some(p) {
+        if p.generation == gen && p.created > 0u32 { p.created -= 1u32 }
+        e.pool = .Some(move p)
+    }
+    state.allocators.insert(base, move e)
+}
+
+/// Recycle a sample leased from an allocator when its external refcount drops to
+/// zero. Consumes `lease_id` and takes ownership of one reference on `sample_va`.
+pub fn recycle_sample_lease(
+    mut state: MfplatBState, lease_id: u64, sample_va: u64
+) needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(lease) = state.leases.remove(lease_id) else {
+        com_release(mut state, sample_va)
+        return
+    }
+    let notify_va: u64 = 0u64
+    let recycled = false
+    if state.allocators.remove(lease.allocator_va) is .Some(e) {
+        let cb = e.callback_va
+        let pool_opt = move e.pool
+        e.pool = .None
+        if pool_opt is .Some(p) {
+            if p.generation == lease.generation {
+                p.free.push(sample_va)
+                recycled = true
+                notify_va = cb
+            }
+            e.pool = .Some(move p)
+        }
+        state.allocators.insert(lease.allocator_va, move e)
+    }
+    if !recycled {
+        com_release(mut state, sample_va)
+    } else if notify_va != 0u64 {
+        let retained = com_retain(mut state, notify_va)
+        if retained is .Some(cb_va) {
+            let _ = com_call_slot3(mut state, cb_va, 3u64, 0u64, 0u64, 0u64)
+            com_release(mut state, cb_va)
+        }
+    }
+    let _ = alloc_release(mut state, lease.allocator_va, 0u64)
+}
+
+priv fn alloc_primary_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args, _is_ex: bool
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(alloc_qi(mut state, base, 0u64, a.rdx, a.r8))
+        1u64 => res_u32(alloc_add_ref(mut state, base, 0u64))
+        2u64 => res_u32(alloc_release(mut state, base, 0u64))
+        3u64 => {
+            let .Some(snap) = state.allocators.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let extended = snap.extended
+            let selected: Option<DeviceManagerRef> = if a.rdx != 0u64 {
+                let .Some(mgr_va) = com_retain(mut state, a.rdx) else { return res_i32(E_INVALIDARG) }
+                let picked: Result<DeviceManagerRef, i32> = if extended {
+                    match com_qi(mut state, mgr_va, IID_IMFDXGIDEVICEMANAGER) {
+                        .Ok(dm) => .Ok(DeviceManagerRef { id: alloc_id(mut state), kind: .Dxgi, va: dm })
+                        .Err(_) => match com_qi(mut state, mgr_va, IID_IDIRECT3DDEVICEMANAGER9) {
+                            .Ok(dm) => .Ok(DeviceManagerRef { id: alloc_id(mut state), kind: .D3d9, va: dm })
+                            .Err(hr) => .Err(hr)
+                        }
+                    }
+                } else {
+                    match com_qi(mut state, mgr_va, IID_IDIRECT3DDEVICEMANAGER9) {
+                        .Ok(dm) => .Ok(DeviceManagerRef { id: alloc_id(mut state), kind: .D3d9, va: dm })
+                        .Err(hr) => .Err(hr)
+                    }
+                }
+                com_release(mut state, mgr_va)
+                match picked {
+                    .Ok(m) => .Some(m)
+                    .Err(hr) => return res_i32(hr)
+                }
+            } else {
+                .None
+            }
+            let .Some(e) = state.allocators.remove(base) else {
+                if selected is .Some(m) { com_release(mut state, m.va) }
+                return res_i32(E_INVALIDARG)
+            }
+            let old = e.manager
+            e.revision = wrap_add64(e.revision, 1u64)
+            e.manager = selected
+            state.allocators.insert(base, move e)
+            if old is .Some(m) { com_release(mut state, m.va) }
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(e) = state.allocators.remove(base) else { return res_i32(E_INVALIDARG) }
+            let old = move e.pool
+            e.pool = .None
+            e.revision = wrap_add64(e.revision, 1u64)
+            state.allocators.insert(base, move e)
+            release_pool_resources(mut state, move old)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            let count = a.u32(1u64)
+            let .Some(e) = state.allocators.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.extended && count == 0u32 { return res_i32(E_INVALIDARG) }
+            res_i32(alloc_initialize(mut state, base, count, count, 0u64, a.r8, true))
+        }
+        6u64 => {
+            let out_va = a.rdx
+            if out_va == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(out_va)
+            if !state.allocators.contains(base) { return res_i32(E_INVALIDARG) }
+            let _ = alloc_add_ref(mut state, base, 0u64)
+            let (sample_va, gen) = match alloc_checkout(mut state, base) {
+                .Ok(v) => v
+                .Err(hr) => {
+                    let _ = alloc_release(mut state, base, 0u64)
+                    return res_i32(hr)
+                }
+            }
+            let lease_id = alloc_id(mut state)
+            state.leases.insert(lease_id, SampleLeaseEntry { allocator_va: base, generation: gen })
+            if !MfplatBHost.evr_attach_sample_lease(sample_va, lease_id) {
+                let _ = state.leases.remove(lease_id)
+                alloc_rollback_created(mut state, base, gen)
+                com_release(mut state, sample_va)
+                let _ = alloc_release(mut state, base, 0u64)
+                return res_i32(E_NOTIMPL)
+            }
+            let _ = guest_wr_u64(out_va, sample_va)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if !state.allocators.contains(base) { return res_i32(E_INVALIDARG) }
+            res_i32(alloc_initialize(mut state, base, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), false))
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn alloc_cb_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => res_i32(alloc_qi(mut state, this, ALLOC_OFFSET_CB, a.rdx, a.r8))
+        1u64 => res_u32(alloc_add_ref(mut state, this, ALLOC_OFFSET_CB))
+        2u64 => res_u32(alloc_release(mut state, this, ALLOC_OFFSET_CB))
+        3u64 => {
+            let .Some(base) = alloc_base(this, ALLOC_OFFSET_CB) else { return res_i32(E_INVALIDARG) }
+            if !state.allocators.contains(base) { return res_i32(E_INVALIDARG) }
+            let cb_va = if a.rdx != 0u64 { com_retain(mut state, a.rdx) ?? 0u64 } else { 0u64 }
+            let .Some(e) = state.allocators.remove(base) else {
+                if cb_va != 0u64 { com_release(mut state, cb_va) }
+                return res_i32(E_INVALIDARG)
+            }
+            let old = e.callback_va
+            e.callback_va = cb_va
+            state.allocators.insert(base, move e)
+            if old != 0u64 { com_release(mut state, old) }
+            res_i32(S_OK)
+        }
+        4u64 => {
+            let .Some(base) = alloc_base(this, ALLOC_OFFSET_CB) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.allocators.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if a.rdx == 0u64 {
+                return res_i32(if e.extended { E_POINTER } else { S_OK })
+            }
+            let count: u64 = match e.pool {
+                .Some(p) => p.free.len()
+                .None => 0u64
+            }
+            let _ = guest_wr_i32(a.rdx, count.to_u32().cast_signed())
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// Create either the classic EVR (`extended = false`) or extended (`extended = true`)
+/// video sample allocator.
+pub fn create_video_sample_allocator(
+    mut state: MfplatBState, riid_va: u64, out_va: u64, extended: bool
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if riid_va == 0u64 { return E_INVALIDARG }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let primary = if extended { state.vtables.alloc_ex } else { state.vtables.alloc_classic }
+    let shell = alloc_shell_2(mut state, primary, state.vtables.alloc_cb)
+    if shell == 0u64 { return E_OUTOFMEMORY }
+    state.allocators.insert(shell, AllocatorEntry {
+        refs: 1u32,
+        extended,
+        manager: .None,
+        callback_va: 0u64,
+        pool: .None,
+        format: .None,
+        revision: 0u64,
+    })
+    let hr = alloc_qi(mut state, shell, 0u64, riid_va, out_va)
+    let _ = alloc_release(mut state, shell, 0u64)
+    hr
+}
+
+/// `HRESULT WINAPI MFCreateVideoSampleAllocatorEx(REFIID riid, void **ppSampleAllocator)`.
+pub fn mf_create_video_sample_allocator_ex(
+    mut state: MfplatBState, riid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    create_video_sample_allocator(mut state, riid_va, out_va, true)
+}

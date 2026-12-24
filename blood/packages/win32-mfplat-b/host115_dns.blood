@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/host115.rs (Apple Silicon Port
+// Factory clean-room implementation verified against retail x64 mfplat.dll
+// ABI contracts). Copyright Apple Silicon Port Factory contributors.
+
+/// Shared loopback sockaddr/IPv4/IPv6 parsers, callback/NAT validators, async
+/// I/O permit budget, and guest-local async host resolution
+/// (`MFBeginGetHostByName`, `MFEndGetHostByName`, `release_host_op`).
+namespace win32_mfplat_b
+
+priv const AF_INET: u16 = 2u16
+priv const AF_INET6: u16 = 23u16
+priv const SOCK_STREAM: i32 = 1i32
+priv const SOCK_DGRAM: i32 = 2i32
+priv const IPPROTO_IP: i32 = 0i32
+priv const IPPROTO_TCP: i32 = 6i32
+priv const IPPROTO_UDP: i32 = 17i32
+
+priv const SOL_SOCKET: i32 = 0xFFFFi32
+priv const SO_REUSEADDR: i32 = 0x0004i32
+priv const SO_EXCLUSIVEADDRUSE: i32 = -5i32
+priv const SO_KEEPALIVE: i32 = 0x0008i32
+priv const SO_SNDBUF: i32 = 0x1001i32
+priv const SO_RCVBUF: i32 = 0x1002i32
+priv const SO_TYPE: i32 = 0x1008i32
+priv const SO_MAX_MSG_SIZE: i32 = 0x2003i32
+priv const TCP_NODELAY: i32 = 1i32
+priv const IP_TOS: i32 = 3i32
+priv const IP_MULTICAST_IF: i32 = 9i32
+priv const IP_MULTICAST_TTL: i32 = 10i32
+priv const IP_MULTICAST_LOOP: i32 = 11i32
+priv const IP_ADD_MEMBERSHIP: i32 = 12i32
+priv const IP_DROP_MEMBERSHIP: i32 = 13i32
+priv const WSA_FLAG_OVERLAPPED: u32 = 1u32
+priv const SOCKET_ERROR: i32 = -1i32
+priv const SD_BOTH: i32 = 2i32
+
+priv const SOCKADDR_IN_SIZE: u64 = 16u64
+priv const SOCKADDR_IN6_SIZE: u64 = 28u64
+priv const SOCKADDR_STORAGE_SIZE: u64 = 128u64
+priv const MFNETIOBUFFER_SIZE: u64 = 16u64
+priv const PORT_RANGE_SIZE: u64 = 8u64
+
+priv const MAX_HOST_NAME_CHARS: u64 = 256u64
+priv const MAX_IO_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_IO_BUFFERS: u32 = 4096u32
+priv const MAX_PORT_RANGES: u32 = 1024u32
+priv const MAX_UDP_PORT_ATTEMPTS: u64 = 4096u64
+priv const MAX_PENDING_SOCKET_IOS: u64 = 256u64
+priv const MAX_PENDING_IO_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_UDP_RECV_ALLOC: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Platform gate, budget, and callback validators
+// ---------------------------------------------------------------------------
+
+priv fn ensure_socket_platform_started() -> Result<u64, i32> needs { MfplatBHost } {
+    if !MfplatBHost.mf_sockets_active() { return .Err(MF_E_PLATFORM_NOT_INITIALIZED) }
+    match MfplatBHost.active_generation() {
+        .Some(g) => .Ok(g)
+        .None => .Err(MF_E_SHUTDOWN)
+    }
+}
+
+priv fn acquire_io_permit(mut state: MfplatBState, bytes: u64) -> i32 {
+    if bytes > MAX_PENDING_IO_BYTES { return E_OUTOFMEMORY }
+    if state.pending_ios >= MAX_PENDING_SOCKET_IOS { return E_OUTOFMEMORY }
+    let .Some(next_bytes) = checked_add64(state.pending_io_bytes, bytes) else {
+        return E_OUTOFMEMORY
+    }
+    if next_bytes > MAX_PENDING_IO_BYTES { return E_OUTOFMEMORY }
+    state.pending_ios += 1u64
+    state.pending_io_bytes = next_bytes
+    S_OK
+}
+
+priv fn release_io_permit(mut state: MfplatBState, bytes: u64) {
+    state.pending_ios = sat_sub64(state.pending_ios, 1u64)
+    state.pending_io_bytes = sat_sub64(state.pending_io_bytes, bytes)
+}
+
+priv fn is_own_non_callback_object(
+    state: MfplatBState, obj_va: u64
+) -> bool needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if obj_va == 0u64 { return false }
+    if state.sockets.contains(obj_va) || state.listeners.contains(obj_va)
+        || MfplatBHost.is_native_async_result(obj_va)
+    {
+        return true
+    }
+    if state.vtables.initialized && readable_bytes(obj_va, 8u64) {
+        let vt = guest_rd_u64(obj_va) ?? 0u64
+        if vt == state.vtables.socket || vt == state.vtables.listener { return true }
+    }
+    false
+}
+
+priv fn validate_async_callback(
+    state: MfplatBState, cb_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if cb_va == 0u64 { return E_INVALIDARG }
+    if validate_com_method(state, cb_va, 1u64, true) is .Err(hr) { return hr }
+    if validate_com_method(state, cb_va, 2u64, true) is .Err(hr) { return hr }
+    if validate_com_method(state, cb_va, 3u64, true) is .Err(hr) { return hr }
+    if validate_com_method(state, cb_va, 4u64, true) is .Err(hr) { return hr }
+    if is_own_non_callback_object(state, cb_va) { return E_INVALIDARG }
+    S_OK
+}
+
+priv fn validate_optional_unknown(
+    state: MfplatBState, obj_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if obj_va == 0u64 { return S_OK }
+    if validate_com_method(state, obj_va, 1u64, true) is .Err(hr) { return hr }
+    if validate_com_method(state, obj_va, 2u64, true) is .Err(hr) { return hr }
+    S_OK
+}
+
+priv fn validate_nat_manager(
+    state: MfplatBState, nat_va: u64
+) -> Result<[u64; 3], i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if nat_va == 0u64 { return .Err(E_INVALIDARG) }
+    let f0 = match validate_com_method(state, nat_va, 0u64, true) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    let f1 = match validate_com_method(state, nat_va, 1u64, true) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    let f2 = match validate_com_method(state, nat_va, 2u64, true) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    if is_own_non_callback_object(state, nat_va) { return .Err(E_INVALIDARG) }
+    if state.vtables.initialized && readable_bytes(nat_va, 8u64) {
+        if (guest_rd_u64(nat_va) ?? 0u64) == state.vtables.host_task { return .Err(E_INVALIDARG) }
+    }
+    .Ok([f0, f1, f2])
+}
+
+priv fn publish_and_invoke_host(
+    state: MfplatBState, result_va: u64, callback_va: u64, status: i32, bytes: u32, generation: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if MfplatBHost.active_generation() != .Some(generation) { return MF_E_SHUTDOWN }
+    if validate_async_callback(state, callback_va) < 0i32 { return E_POINTER }
+    MfplatBHost.mf_publish_and_invoke_async(result_va, callback_va, status, bytes, generation)
+}
+
+// ---------------------------------------------------------------------------
+// Sockaddr & strict IPv4 / IPv6 parsers
+// ---------------------------------------------------------------------------
+
+priv fn sockaddr_is_loopback(sa: ParsedSockaddr) -> bool {
+    if !sa.is_v6 {
+        return sa.ip.len() == 4u64 && sa.ip[0u64] == 127u8
+    }
+    if sa.ip.len() != 16u64 { return false }
+    let first10_zero = for i in 0u64..10u64 {
+        if sa.ip[i] != 0u8 { break false }
+    } else {
+        true
+    }
+    if !first10_zero { return false }
+    if sa.ip[10u64] == 0u8 && sa.ip[11u64] == 0u8 && sa.ip[12u64] == 0u8
+        && sa.ip[13u64] == 0u8 && sa.ip[14u64] == 0u8 && sa.ip[15u64] == 1u8
+    {
+        return true
+    }
+    sa.ip[10u64] == 0xFFu8 && sa.ip[11u64] == 0xFFu8 && sa.ip[12u64] == 127u8
+}
+
+priv fn sockaddr_same_endpoint(a: ParsedSockaddr, b: ParsedSockaddr) -> bool {
+    a.family == b.family && a.is_v6 == b.is_v6 && a.port == b.port && a.ip == b.ip
+}
+
+priv fn make_zero_storage() -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(SOCKADDR_STORAGE_SIZE)
+    for _ in 0u64..SOCKADDR_STORAGE_SIZE { raw.push(0u8) }
+    move raw
+}
+
+priv fn parse_sockaddr_bytes(src: [u8]) -> Result<ParsedSockaddr, i32> {
+    if src.len() < 2u64 { return .Err(E_INVALIDARG) }
+    let family = bytes_rd_u16(src, 0u64)
+    let raw = make_zero_storage()
+    if family == AF_INET {
+        if src.len() < SOCKADDR_IN_SIZE { return .Err(E_INVALIDARG) }
+        for i in 0u64..SOCKADDR_IN_SIZE { raw[i] = src[i] }
+        let port = bytes_rd_u16_be(raw.view_of(), 2u64)
+        let ip: Vec<u8> = Vec.with_capacity(4u64)
+        for i in 0u64..4u64 { ip.push(raw[4u64 + i]) }
+        return .Ok(ParsedSockaddr {
+            family, port, is_v6: false, ip: move ip, len: SOCKADDR_IN_SIZE, raw: move raw,
+        })
+    }
+    if family == AF_INET6 {
+        if src.len() < SOCKADDR_IN6_SIZE { return .Err(E_INVALIDARG) }
+        for i in 0u64..SOCKADDR_IN6_SIZE { raw[i] = src[i] }
+        let port = bytes_rd_u16_be(raw.view_of(), 2u64)
+        let ip: Vec<u8> = Vec.with_capacity(16u64)
+        for i in 0u64..16u64 { ip.push(raw[8u64 + i]) }
+        return .Ok(ParsedSockaddr {
+            family, port, is_v6: true, ip: move ip, len: SOCKADDR_IN6_SIZE, raw: move raw,
+        })
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn read_sockaddr_guest(
+    ptr: u64
+) -> Result<ParsedSockaddr, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    if !readable_bytes(ptr, 2u64) { return .Err(E_POINTER) }
+    let .Some(family) = guest_rd_u16(ptr) else { return .Err(E_POINTER) }
+    let need: u64 = if family == AF_INET {
+        SOCKADDR_IN_SIZE
+    } else if family == AF_INET6 {
+        SOCKADDR_IN6_SIZE
+    } else {
+        return .Err(E_INVALIDARG)
+    }
+    if !readable_bytes(ptr, need) { return .Err(E_POINTER) }
+    let .Some(bytes) = guest_read_vec(ptr, need) else { return .Err(E_POINTER) }
+    parse_sockaddr_bytes(bytes.view_of())
+}
+
+priv fn make_sockaddr_v4(ip: [u8; 4], port: u16) -> Vec<u8> {
+    let raw = make_zero_storage()
+    raw[0u64] = (AF_INET & 0xFFu16).to_u8()
+    raw[1u64] = ((AF_INET >> 8u16) & 0xFFu16).to_u8()
+    raw[2u64] = ((port >> 8u16) & 0xFFu16).to_u8()
+    raw[3u64] = (port & 0xFFu16).to_u8()
+    for i in 0u64..4u64 { raw[4u64 + i] = ip[i] }
+    move raw
+}
+
+priv fn make_sockaddr_v6(ip: [u8; 16], port: u16, scope_id: u32) -> Vec<u8> {
+    let raw = make_zero_storage()
+    raw[0u64] = (AF_INET6 & 0xFFu16).to_u8()
+    raw[1u64] = ((AF_INET6 >> 8u16) & 0xFFu16).to_u8()
+    raw[2u64] = ((port >> 8u16) & 0xFFu16).to_u8()
+    raw[3u64] = (port & 0xFFu16).to_u8()
+    for i in 0u64..16u64 { raw[8u64 + i] = ip[i] }
+    buf_put_u32_le(mut raw, 24u64, scope_id)
+    move raw
+}
+
+priv fn parse_dec_octet(s: str, start: u64, end_pos: u64) -> Option<u8> {
+    if end_pos <= start || end_pos - start > 3u64 { return .None }
+    if end_pos - start > 1u64 && s.byte(start) == 48u8 { return .None }
+    let acc: u32 = 0u32
+    for i in start..end_pos {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    if acc <= 255u32 { .Some(acc.to_u8()) } else { .None }
+}
+
+priv fn parse_ipv4_span(s: str, start: u64, end_pos: u64) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let part: u64 = 0u64
+    let seg_start = start
+    for i in start..end_pos {
+        if s.byte(i) == 46u8 {
+            if part >= 3u64 { return .None }
+            let .Some(oct) = parse_dec_octet(s, seg_start, i) else { return .None }
+            out[part] = oct
+            part += 1u64
+            seg_start = i + 1u64
+        }
+    }
+    if part != 3u64 { return .None }
+    let .Some(last) = parse_dec_octet(s, seg_start, end_pos) else { return .None }
+    out[3u64] = last
+    .Some(out)
+}
+
+priv fn parse_hex_group(s: str, start: u64, end_pos: u64) -> Option<u16> {
+    if end_pos <= start || end_pos - start > 4u64 { return .None }
+    let acc: u32 = 0u32
+    for i in start..end_pos {
+        let .Some(d) = hex_val(s.byte(i)) else { return .None }
+        acc = (acc << 4u32) | d.to_u32()
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn parse_ipv6_groups(
+    s: str, start: u64, end_pos: u64
+) -> Option<(Vec<u16>, bool)> {
+    let groups: Vec<u16> = Vec.new()
+    if start == end_pos { return .Some((move groups, false)) }
+    let seg_start = start
+    let saw_v4 = false
+    let i = start
+    while i <= end_pos {
+        if i == end_pos || s.byte(i) == 58u8 {
+            if i == seg_start || saw_v4 { return .None }
+            let has_dot = for j in seg_start..i {
+                if s.byte(j) == 46u8 { break true }
+            } else {
+                false
+            }
+            if has_dot {
+                if i != end_pos { return .None }
+                let .Some(v4) = parse_ipv4_span(s, seg_start, i) else { return .None }
+                groups.push((v4[0u64].to_u16() << 8u16) | v4[1u64].to_u16())
+                groups.push((v4[2u64].to_u16() << 8u16) | v4[3u64].to_u16())
+                saw_v4 = true
+            } else {
+                let .Some(g) = parse_hex_group(s, seg_start, i) else { return .None }
+                groups.push(g)
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some((move groups, saw_v4))
+}
+
+priv fn parse_ipv6_span(s: str, start: u64, end_pos: u64) -> Option<[u8; 16]> {
+    if end_pos < start + 2u64 { return .None }
+    let dcolon: Option<u64> = .None
+    let i = start
+    while i + 1u64 < end_pos {
+        if s.byte(i) == 58u8 && s.byte(i + 1u64) == 58u8 {
+            if dcolon.is_some() { return .None }
+            dcolon = .Some(i)
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let words: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    match dcolon {
+        .None => {
+            let .Some((gs, _)) = parse_ipv6_groups(s, start, end_pos) else { return .None }
+            if gs.len() != 8u64 { return .None }
+            for k in 0u64..8u64 { words[k] = gs[k] }
+        }
+        .Some(pos) => {
+            let .Some((head, head_v4)) = parse_ipv6_groups(s, start, pos) else { return .None }
+            if head_v4 { return .None }
+            let .Some((tail, _)) = parse_ipv6_groups(s, pos + 2u64, end_pos) else { return .None }
+            if head.len() + tail.len() >= 8u64 { return .None }
+            for k in 0u64..head.len() { words[k] = head[k] }
+            let tail_off = 8u64 - tail.len()
+            for k in 0u64..tail.len() { words[tail_off + k] = tail[k] }
+        }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for k in 0u64..8u64 {
+        out[k * 2u64] = ((words[k] >> 8u16) & 0xFFu16).to_u8()
+        out[k * 2u64 + 1u64] = (words[k] & 0xFFu16).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6_with_scope(s: str, start: u64, end_pos: u64) -> Option<([u8; 16], u32)> {
+    let pct: Option<u64> = .None
+    for i in start..end_pos {
+        if s.byte(i) == 37u8 {
+            pct = .Some(i)
+            break
+        }
+    }
+    match pct {
+        .Some(p) => {
+            if p + 1u64 >= end_pos { return .None }
+            let acc: u64 = 0u64
+            for i in (p + 1u64)..end_pos {
+                let b = s.byte(i)
+                if b < 48u8 || b > 57u8 { return .None }
+                acc = acc * 10u64 + (b - 48u8).to_u64()
+                if acc > std.u32.MAX.to_u64() { return .None }
+            }
+            let .Some(ip) = parse_ipv6_span(s, start, p) else { return .None }
+            .Some((ip, acc.to_u32()))
+        }
+        .None => {
+            let .Some(ip) = parse_ipv6_span(s, start, end_pos) else { return .None }
+            .Some((ip, 0u32))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-local async host resolution (`MFBeginGetHostByName` / `MFEndGetHostByName`)
+// ---------------------------------------------------------------------------
+
+priv fn is_guest_computer_name(candidate: str) -> bool needs { MfplatBHost } {
+    if MfplatBHost.get_computer_name(0u32) is .Ok(n0) {
+        if !n0.is_empty() && ascii_eq_ignore_case(candidate, n0) { return true }
+    }
+    if MfplatBHost.get_computer_name(1u32) is .Ok(n1) {
+        if !n1.is_empty() && ascii_eq_ignore_case(candidate, n1) { return true }
+    }
+    if MfplatBHost.get_computer_name(3u32) is .Ok(n3) {
+        if !n3.is_empty() && ascii_eq_ignore_case(candidate, n3) { return true }
+    }
+    false
+}
+
+/// Strictly guest-local name resolution (zero external DNS or network I/O).
+priv fn resolve_guest_local_host(hostname: str) -> Result<Vec<Vec<u8>>, i32> needs { MfplatBHost } {
+    let trimmed = hostname.trim()
+    if trimmed.is_empty()
+        || ascii_eq_ignore_case(trimmed, "localhost")
+        || ascii_eq_ignore_case(trimmed, "localhost.")
+        || ascii_eq_ignore_case(trimmed, "localhost.localdomain")
+        || ascii_eq_ignore_case(trimmed, "ip6-localhost")
+        || ascii_eq_ignore_case(trimmed, "ip6-loopback")
+        || is_guest_computer_name(trimmed)
+    {
+        let out: Vec<Vec<u8>> = Vec.new()
+        let v4: [u8; 4] = [127u8, 0u8, 0u8, 1u8]
+        let v6: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+        out.push(make_sockaddr_v4(v4, 0u16))
+        out.push(make_sockaddr_v6(v6, 0u16, 0u32))
+        return .Ok(move out)
+    }
+    let tlen = trimmed.len()
+    if parse_ipv4_span(trimmed, 0u64, tlen) is .Some(v4) {
+        let out: Vec<Vec<u8>> = Vec.new()
+        out.push(make_sockaddr_v4(v4, 0u16))
+        return .Ok(move out)
+    }
+    let v6_start: u64 = 0u64
+    let v6_end: u64 = tlen
+    if tlen >= 3u64 && trimmed.byte(0u64) == 91u8 && trimmed.byte(tlen - 1u64) == 93u8 {
+        v6_start = 1u64
+        v6_end = tlen - 1u64
+    }
+    if parse_ipv6_with_scope(trimmed, v6_start, v6_end) is .Some((v6, scope_id)) {
+        let out: Vec<Vec<u8>> = Vec.new()
+        out.push(make_sockaddr_v6(v6, 0u16, scope_id))
+        return .Ok(move out)
+    }
+    .Err(hresult_from_win32(WSAHOST_NOT_FOUND))
+}
+
+priv fn read_host_wide_z(
+    addr: u64
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let units: Vec<u16> = Vec.new()
+    for i in 0u64..MAX_HOST_NAME_CHARS {
+        let .Some(va) = checked_add64(addr, i * 2u64) else { return .Err(E_POINTER) }
+        if !readable_bytes(va, 2u64) { return .Err(E_POINTER) }
+        let .Some(ch) = guest_rd_u16(va) else { return .Err(E_POINTER) }
+        if ch == 0u16 {
+            return .Ok(units_to_str_lossy(units.view_of()))
+        }
+        units.push(ch)
+    }
+    .Err(hresult_from_win32(WSAHOST_NOT_FOUND))
+}
+
+priv fn host_task_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if !state.host_tasks.contains(base) { return res_i32(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFASYNCCALLBACK {
+                if state.host_tasks.remove(base) is .Some(t) {
+                    t.refs = sat_add32(t.refs, 1u32)
+                    state.host_tasks.insert(base, move t)
+                }
+                let _ = guest_wr_u64(a.r8, base)
+                return res_i32(S_OK)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(t) = state.host_tasks.remove(base) else { return res_u32(0u32) }
+            let next = sat_add32(t.refs, 1u32)
+            t.refs = next
+            state.host_tasks.insert(base, move t)
+            res_u32(next)
+        }
+        2u64 => {
+            let .Some(t) = state.host_tasks.remove(base) else { return res_u32(0u32) }
+            if t.refs <= 1u32 {
+                let res_va = t.result_va
+                com_release(mut state, res_va)
+                free_scratch(mut state, base)
+                return res_u32(0u32)
+            }
+            let left = t.refs - 1u32
+            t.refs = left
+            state.host_tasks.insert(base, move t)
+            res_u32(left)
+        }
+        3u64 => res_i32(E_NOTIMPL)
+        4u64 => {
+            let .Some(t) = state.host_tasks.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let result_va = t.result_va
+            let callback_va = t.callback_va
+            let hostname = t.hostname.clone()
+            let generation = t.generation
+            if MfplatBHost.active_generation() != .Some(generation) { return res_i32(MF_E_SHUTDOWN) }
+            if !state.host_ops.contains(result_va) { return res_i32(E_INVALIDARG) }
+            let resolved = resolve_guest_local_host(hostname)
+            let status: i32 = match state.host_ops.remove(result_va) {
+                .Some(op) => {
+                    if op.phase is .Pending {
+                        let next_phase: HostOpPhase = match move resolved {
+                            .Ok(addrs) => {
+                                if addrs.is_empty() {
+                                    .Ready { status: E_FAIL, addrs_va: 0u64, count: 0u32 }
+                                } else {
+                                    let total = addrs.len() * SOCKADDR_STORAGE_SIZE
+                                    let mem = alloc_scratch(mut state, total)
+                                    if mem == 0u64 {
+                                        .Ready { status: E_OUTOFMEMORY, addrs_va: 0u64, count: 0u32 }
+                                    } else {
+                                        for i in 0u64..addrs.len() {
+                                            let _ = guest_write_slice(
+                                                mem + i * SOCKADDR_STORAGE_SIZE,
+                                                addrs[i].view_of(),
+                                            )
+                                        }
+                                        .Ready { status: S_OK, addrs_va: mem, count: addrs.len().to_u32() }
+                                    }
+                                }
+                            }
+                            .Err(hr) => .Ready { status: hr, addrs_va: 0u64, count: 0u32 }
+                        }
+                        let st = match next_phase {
+                            .Ready { status: s, .. } => s
+                            .Pending => E_FAIL
+                        }
+                        let op_next = op
+                        op_next.phase = next_phase
+                        state.host_ops.insert(result_va, move op_next)
+                        st
+                    } else {
+                        let st = match op.phase {
+                            .Ready { status: s, .. } => s
+                            .Pending => E_FAIL
+                        }
+                        state.host_ops.insert(result_va, move op)
+                        st
+                    }
+                }
+                .None => return res_i32(E_INVALIDARG)
+            }
+            res_i32(publish_and_invoke_host(state, result_va, callback_va, status, 0u32, generation))
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// Release the resolved `SOCKADDR_STORAGE` buffer associated with `result_va`
+/// when `IMFAsyncResult::Release` destroys an `MFBeginGetHostByName` result.
+pub fn release_host_op(
+    mut state: MfplatBState, result_va: u64
+) needs { port_guest_mem.GuestMemSys } {
+    if state.host_ops.remove(result_va) is .Some(op) {
+        if op.phase is .Ready { addrs_va, .. } {
+            if addrs_va != 0u64 { free_scratch(mut state, addrs_va) }
+        }
+    }
+}
+
+/// `HRESULT WINAPI MFBeginGetHostByName(LPCWSTR pwszName, IMFAsyncCallback *pCallback, IUnknown *pUnkState)`.
+pub fn mf_begin_get_host_by_name(
+    mut state: MfplatBState, name_va: u64, callback_va: u64, unk_state_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let generation = match ensure_socket_platform_started() {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let cb_hr = validate_async_callback(state, callback_va)
+    if cb_hr < 0i32 { return cb_hr }
+    let st_hr = validate_optional_unknown(state, unk_state_va)
+    if st_hr < 0i32 { return st_hr }
+    let hostname: str = if name_va == 0u64 {
+        match MfplatBHost.get_computer_name(1u32) {
+            .Ok(local) => move local
+            .Err(code) => return hresult_from_win32(code)
+        }
+    } else {
+        match read_host_wide_z(name_va) {
+            .Ok(text) => move text
+            .Err(hr) => return hr
+        }
+    }
+    let (ar_hr, result_va) = MfplatBHost.mf_create_async_result(0u64, callback_va, unk_state_va)
+    if ar_hr < 0i32 { return ar_hr }
+    if result_va == 0u64 { return E_FAIL }
+    if !MfplatBHost.is_native_async_result(result_va) || state.host_ops.contains(result_va) {
+        com_release(mut state, result_va)
+        return E_FAIL
+    }
+    if !ensure_vtables(mut state) {
+        com_release(mut state, result_va)
+        return E_OUTOFMEMORY
+    }
+    let task_va = alloc_shell_1(mut state, state.vtables.host_task)
+    if task_va == 0u64 {
+        com_release(mut state, result_va)
+        return E_OUTOFMEMORY
+    }
+    state.host_ops.insert(result_va, HostOpEntry { phase: .Pending, generation })
+    state.host_tasks.insert(task_va, HostTaskEntry {
+        refs: 1u32,
+        result_va,
+        callback_va,
+        hostname: move hostname,
+        generation,
+    })
+    let hr = MfplatBHost.mf_put_work_item(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, task_va, 0u64)
+    if hr < 0i32 {
+        release_host_op(mut state, result_va)
+    }
+    com_release(mut state, task_va)
+    hr
+}
+
+/// `HRESULT WINAPI MFEndGetHostByName(IMFAsyncResult *pResult, SOCKADDR_STORAGE **ppAddrs, DWORD *pcAddrs)`.
+pub fn mf_end_get_host_by_name(
+    mut state: MfplatBState, result_va: u64, out_addrs_va: u64, out_count_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if ensure_socket_platform_started() is .Err(hr) { return hr }
+    if result_va == 0u64 || out_addrs_va == 0u64 || out_count_va == 0u64 { return E_INVALIDARG }
+    if !writable_bytes(out_addrs_va, 8u64) || !writable_bytes(out_count_va, 4u64) { return E_POINTER }
+    if spans_overlap(out_addrs_va, 8u64, out_count_va, 4u64) { return E_INVALIDARG }
+    write_null_out(out_addrs_va)
+    let _ = guest_wr_u32(out_count_va, 0u32)
+    let .Some(op) = state.host_ops.get_view(result_va) else { return E_INVALIDARG }
+    let phase = op.phase
+    let .Some(pin) = com_retain(mut state, result_va) else { return E_INVALIDARG }
+    let .Ready { status, addrs_va, count } = phase else {
+        com_release(mut state, pin)
+        return MF_E_INVALIDREQUEST
+    }
+    let result_status = com_call_slot3(mut state, result_va, 4u64, 0u64, 0u64, 0u64)
+    com_release(mut state, pin)
+    if result_status < 0i32 { return result_status }
+    if status < 0i32 { return status }
+    if addrs_va == 0u64 || count == 0u32 { return E_FAIL }
+    let _ = guest_wr_u64(out_addrs_va, addrs_va)
+    let _ = guest_wr_u32(out_count_va, count)
+    S_OK
+}

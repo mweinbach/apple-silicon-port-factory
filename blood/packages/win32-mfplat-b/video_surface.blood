@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/video_formats.rs.
+// Adapted from Wine 12.0-rc2 dlls/mfplat/buffer.c (Copyright 2018
+// Alistair Leslie-Hughes), dlls/evr/sample.c (Copyright 2020 Nikolay
+// Sivov), and dlls/mfplat/sample.c (Copyright 2021 Nikolay Sivov for
+// CodeWeavers), LGPL-2.1-or-later.
+
+/// D3D9-backed Media Foundation surface buffer (`MFCreateDXSurfaceBuffer`,
+/// `IMFMediaBuffer`, `IMF2DBuffer`, `IMF2DBuffer2`, `IMFGetService`) and
+/// `copy_to_2d_destination`.
+namespace win32_mfplat_b
+
+priv const D3D9_BYTES_LIMIT: u32 = 64u32 * 1024u32 * 1024u32
+priv const LOCK_WRITE: u32 = 2u32
+priv const LOCK_READ_WRITE: u32 = 3u32
+priv const SURF_OFFSET_2D: u64 = 8u64
+priv const SURF_OFFSET_SVC: u64 = 16u64
+
+priv fn is_planar_d3d9_fourcc(fmt: u32) -> bool {
+    match fmt {
+        FCC_NV12 | FCC_P010 | FCC_NV11 | FCC_YV12 | FCC_I420
+        | FCC_IYUV | FCC_IMC1 | FCC_IMC2 | FCC_IMC3 | FCC_IMC4 => true
+        _ => false
+    }
+}
+
+priv fn surfbuf_unmap(
+    mut state: MfplatBState, surface_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    com_call_slot3(mut state, surface_va, 14u64, 0u64, 0u64, 0u64)
+}
+
+priv fn surfbuf_map(
+    mut state: MfplatBState, surface_va: u64, active: u32, height: u32
+) -> Result<SurfaceMap, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let sc = alloc_scratch(mut state, 16u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_slot3(mut state, surface_va, 13u64, sc, 0u64, 0u64)
+    let pitch = guest_rd_i32(sc) ?? 0i32
+    let first = guest_rd_u64(sc + 8u64) ?? 0u64
+    free_scratch(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    let pitch_abs = abs_u32(pitch)
+    let valid_bytes: Option<u32> = match checked_mul32(pitch_abs, height) {
+        .Some(bytes) => {
+            if pitch_abs < active || bytes > D3D9_BYTES_LIMIT {
+                .None
+            } else {
+                let offset = if pitch < 0i32 { bytes - pitch_abs } else { 0u32 }
+                match checked_sub64(first, offset.to_u64()) {
+                    .Some(start) => {
+                        if start == 0u64 {
+                            .None
+                        } else if checked_add64(start, bytes.to_u64()).is_some() {
+                            .Some(bytes)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let .Some(bytes) = valid_bytes else {
+        let _ = surfbuf_unmap(mut state, surface_va)
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    .Ok(SurfaceMap { first, pitch, bytes })
+}
+
+priv fn surfbuf_transfer(
+    mut state: MfplatBState,
+    surface_va: u64,
+    row: u32,
+    active: u32,
+    height: u32,
+    length: u32,
+    bottom_up: bool,
+    linear_va: u64,
+    to_surface: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let rect = match surfbuf_map(mut state, surface_va, active, height) {
+        .Ok(r) => r
+        .Err(hr) => return hr
+    }
+    let line = if bottom_up { linear_va + (length - row).to_u64() } else { linear_va }
+    let stride = if bottom_up { wrap_neg32(row).cast_signed() } else { row.cast_signed() }
+    let hr = if to_surface {
+        copy_image_rows(rect.first, rect.pitch, line, stride, active, height)
+    } else {
+        copy_image_rows(line, stride, rect.first, rect.pitch, active, height)
+    }
+    let unlock = surfbuf_unmap(mut state, surface_va)
+    if hr < 0i32 { hr } else { unlock }
+}
+
+priv fn surfbuf_base(this: u64, offset: u64) -> Option<u64> {
+    if this > offset { .Some(this - offset) } else { .None }
+}
+
+priv fn surfbuf_add_ref(mut state: MfplatBState, this: u64, offset: u64) -> u32 {
+    let .Some(base) = surfbuf_base(this, offset) else { return 0u32 }
+    let .Some(e) = state.surfbufs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.surfbufs.insert(base, move e)
+    next
+}
+
+priv fn surfbuf_release(
+    mut state: MfplatBState, this: u64, offset: u64
+) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(base) = surfbuf_base(this, offset) else { return 0u32 }
+    let .Some(e) = state.surfbufs.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        let was_direct = e.mode == .Direct
+        let surface_va = e.surface_va
+        let linear_va = e.linear_va
+        if linear_va != 0u64 { free_scratch(mut state, linear_va) }
+        if was_direct { let _ = surfbuf_unmap(mut state, surface_va) }
+        com_release(mut state, surface_va)
+        free_scratch(mut state, base)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.surfbufs.insert(base, move e)
+    left
+}
+
+priv fn surfbuf_qi(
+    mut state: MfplatBState, this: u64, offset: u64, iid_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(base) = surfbuf_base(this, offset) else { return E_INVALIDARG }
+    if !state.surfbufs.contains(base) { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    let target_off: u64 = if iid == IID_IUNKNOWN || iid == IID_IMFMEDIABUFFER {
+        0u64
+    } else if iid == IID_IMF2DBUFFER || iid == IID_IMF2DBUFFER2 {
+        SURF_OFFSET_2D
+    } else if iid == IID_IMFGETSERVICE {
+        SURF_OFFSET_SVC
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = surfbuf_add_ref(mut state, base, 0u64)
+    let _ = guest_wr_u64(out_va, base + target_off)
+    S_OK
+}
+
+priv fn surfbuf_lock_linear(
+    mut state: MfplatBState, base: u64, data_out: u64, max_out: u64, cur_out: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if data_out == 0u64 { return E_POINTER }
+    let .Some(e) = state.surfbufs.remove(base) else { return E_INVALIDARG }
+    if e.mode == .Linear {
+        let .Some(next) = checked_add32(e.lock_count, 1u32) else {
+            state.surfbufs.insert(base, move e)
+            return HRESULT_WAS_LOCKED
+        }
+        e.lock_count = next
+        let addr = e.linear_va
+        let length = e.length
+        state.surfbufs.insert(base, move e)
+        let _ = guest_wr_u64(data_out, addr)
+        if max_out != 0u64 { let _ = guest_wr_u32(max_out, length) }
+        if cur_out != 0u64 { let _ = guest_wr_u32(cur_out, length) }
+        return S_OK
+    }
+    if e.mode != .Free {
+        state.surfbufs.insert(base, move e)
+        return MF_E_INVALIDREQUEST
+    }
+    let surface_va = e.surface_va
+    let row = e.row
+    let active = e.active
+    let height = e.height
+    let length = e.length
+    let bottom_up = e.bottom_up
+    e.mode = .Busy
+    state.surfbufs.insert(base, move e)
+    let lin = alloc_scratch(mut state, length.to_u64())
+    if lin == 0u64 {
+        if state.surfbufs.remove(base) is .Some(e2) {
+            e2.mode = .Free
+            state.surfbufs.insert(base, move e2)
+        }
+        return E_OUTOFMEMORY
+    }
+    let hr = surfbuf_transfer(mut state, surface_va, row, active, height, length, bottom_up, lin, false)
+    if hr < 0i32 {
+        free_scratch(mut state, lin)
+        if state.surfbufs.remove(base) is .Some(e2) {
+            e2.mode = .Free
+            state.surfbufs.insert(base, move e2)
+        }
+        return hr
+    }
+    let .Some(e2) = state.surfbufs.remove(base) else {
+        free_scratch(mut state, lin)
+        return E_INVALIDARG
+    }
+    e2.mode = .Linear
+    e2.linear_va = lin
+    e2.lock_count = 1u32
+    state.surfbufs.insert(base, move e2)
+    let _ = guest_wr_u64(data_out, lin)
+    if max_out != 0u64 { let _ = guest_wr_u32(max_out, length) }
+    if cur_out != 0u64 { let _ = guest_wr_u32(cur_out, length) }
+    S_OK
+}
+
+priv fn surfbuf_unlock_linear(
+    mut state: MfplatBState, base: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.surfbufs.remove(base) else { return E_INVALIDARG }
+    if e.mode != .Linear {
+        state.surfbufs.insert(base, move e)
+        return HRESULT_WAS_UNLOCKED
+    }
+    if e.lock_count > 1u32 {
+        e.lock_count -= 1u32
+        state.surfbufs.insert(base, move e)
+        return S_OK
+    }
+    let lin = e.linear_va
+    let surface_va = e.surface_va
+    let row = e.row
+    let active = e.active
+    let height = e.height
+    let length = e.length
+    let bottom_up = e.bottom_up
+    e.linear_va = 0u64
+    e.lock_count = 0u32
+    e.mode = .Busy
+    state.surfbufs.insert(base, move e)
+    let hr = surfbuf_transfer(mut state, surface_va, row, active, height, length, bottom_up, lin, true)
+    free_scratch(mut state, lin)
+    if state.surfbufs.remove(base) is .Some(e2) {
+        e2.mode = .Free
+        state.surfbufs.insert(base, move e2)
+    }
+    hr
+}
+
+priv fn surfbuf_lock_2d_inner(
+    mut state: MfplatBState, this: u64, flags: u32
+) -> Result<SurfaceMap, i32> needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return .Err(E_INVALIDARG) }
+    let .Some(e) = state.surfbufs.remove(base) else { return .Err(E_INVALIDARG) }
+    match e.mode {
+        .Linear => {
+            state.surfbufs.insert(base, move e)
+            .Err(MF_E_INVALIDFORMAT)
+        }
+        .Busy => {
+            state.surfbufs.insert(base, move e)
+            .Err(MF_E_INVALIDREQUEST)
+        }
+        .Direct => {
+            if e.direct_flags == LOCK_WRITE && flags != LOCK_WRITE {
+                state.surfbufs.insert(base, move e)
+                return .Err(HRESULT_WAS_LOCKED)
+            }
+            let .Some(next) = checked_add32(e.lock_count, 1u32) else {
+                state.surfbufs.insert(base, move e)
+                return .Err(HRESULT_WAS_LOCKED)
+            }
+            e.lock_count = next
+            let rect = e.direct_rect
+            state.surfbufs.insert(base, move e)
+            .Ok(rect)
+        }
+        .Free => {
+            let surface_va = e.surface_va
+            let active = e.active
+            let height = e.height
+            e.mode = .Busy
+            state.surfbufs.insert(base, move e)
+            let res = surfbuf_map(mut state, surface_va, active, height)
+            match res {
+                .Ok(rect) => {
+                    let .Some(e2) = state.surfbufs.remove(base) else {
+                        let _ = surfbuf_unmap(mut state, surface_va)
+                        return .Err(E_INVALIDARG)
+                    }
+                    e2.mode = .Direct
+                    e2.direct_rect = rect
+                    e2.direct_flags = flags
+                    e2.lock_count = 1u32
+                    state.surfbufs.insert(base, move e2)
+                    .Ok(rect)
+                }
+                .Err(hr) => {
+                    if state.surfbufs.remove(base) is .Some(e2) {
+                        e2.mode = .Free
+                        state.surfbufs.insert(base, move e2)
+                    }
+                    .Err(hr)
+                }
+            }
+        }
+    }
+}
+
+priv fn surfbuf_copy_2d(
+    mut state: MfplatBState, this: u64, data_va: u64, bytes: u32, to_surface: bool
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if data_va == 0u64 { return E_POINTER }
+    let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return E_INVALIDARG }
+    let .Some(e) = state.surfbufs.remove(base) else { return E_INVALIDARG }
+    if bytes < e.length || checked_add64(data_va, e.length.to_u64()).is_none() {
+        state.surfbufs.insert(base, move e)
+        return E_INVALIDARG
+    }
+    if e.mode != .Free {
+        state.surfbufs.insert(base, move e)
+        return MF_E_INVALIDREQUEST
+    }
+    let surface_va = e.surface_va
+    let row = e.row
+    let active = e.active
+    let height = e.height
+    let length = e.length
+    let bottom_up = e.bottom_up
+    e.mode = .Busy
+    state.surfbufs.insert(base, move e)
+    let hr = surfbuf_transfer(mut state, surface_va, row, active, height, length, bottom_up, data_va, to_surface)
+    if state.surfbufs.remove(base) is .Some(e2) {
+        e2.mode = .Free
+        state.surfbufs.insert(base, move e2)
+    }
+    hr
+}
+
+/// Lock the destination through `IMF2DBuffer2::Lock2DSize` so a guest-supplied
+/// rectangle with the right pitch but insufficient height cannot overrun.
+pub fn copy_to_2d_destination(
+    mut state: MfplatBState, destination: u64, src_va: u64, stride: i32, active: u32, height: u32
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if height == 0u32 { return E_INVALIDARG }
+    let sc = alloc_scratch(mut state, 24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    // sc+0: line (u64), sc+8: pitch (i32), sc+12: length (u32), sc+16: start (u64)
+    let args: [u64; 5] = [LOCK_WRITE.to_u64(), sc, sc + 8u64, sc + 16u64, sc + 12u64]
+    let hr = match com_call_raw(mut state, destination, 10u64, args) {
+        .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(_) => E_NOTIMPL
+    }
+    let first = guest_rd_u64(sc) ?? 0u64
+    let pitch = guest_rd_i32(sc + 8u64) ?? 0i32
+    let length = guest_rd_u32(sc + 12u64) ?? 0u32
+    let start = guest_rd_u64(sc + 16u64) ?? 0u64
+    free_scratch(mut state, sc)
+    if hr < 0i32 { return hr }
+    let delta = (height - 1u32).to_i64() * pitch.to_i64()
+    let valid = if start != 0u64 && abs_u32(pitch) >= active {
+        match (checked_add_signed64(first, delta), checked_add64(start, length.to_u64())) {
+            (.Some(last), .Some(end_va)) => {
+                min_u64(first, last) >= start
+                    && (match checked_add64(max_u64(first, last), active.to_u64()) {
+                        .Some(n) => n <= end_va
+                        .None => false
+                    })
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+    let copy_hr = if valid {
+        copy_image_rows(first, pitch, src_va, stride, active, height)
+    } else {
+        E_INVALIDARG
+    }
+    let unlock = com_call_slot3(mut state, destination, 4u64, 0u64, 0u64, 0u64)
+    if copy_hr < 0i32 { copy_hr } else { unlock }
+}
+
+priv fn surfbuf_media_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(surfbuf_qi(mut state, base, 0u64, a.rdx, a.r8))
+        1u64 => res_u32(surfbuf_add_ref(mut state, base, 0u64))
+        2u64 => res_u32(surfbuf_release(mut state, base, 0u64))
+        3u64 => res_i32(surfbuf_lock_linear(mut state, base, a.rdx, a.r8, a.r9))
+        4u64 => res_i32(surfbuf_unlock_linear(mut state, base))
+        5u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.surfbufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.current)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            let .Some(e) = state.surfbufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            // A D3D9 surface allows a logical length larger than its lock span.
+            e.current = a.u32(1u64)
+            state.surfbufs.insert(base, move e)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.surfbufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.length)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn surfbuf_2d_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => res_i32(surfbuf_qi(mut state, this, SURF_OFFSET_2D, a.rdx, a.r8))
+        1u64 => res_u32(surfbuf_add_ref(mut state, this, SURF_OFFSET_2D))
+        2u64 => res_u32(surfbuf_release(mut state, this, SURF_OFFSET_2D))
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return res_i32(E_POINTER) }
+            match surfbuf_lock_2d_inner(mut state, this, LOCK_READ_WRITE) {
+                .Ok(rect) => {
+                    let _ = guest_wr_u64(a.rdx, rect.first)
+                    let _ = guest_wr_i32(a.r8, rect.pitch)
+                    res_i32(S_OK)
+                }
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        4u64 => {
+            let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.surfbufs.remove(base) else { return res_i32(E_INVALIDARG) }
+            if e.mode != .Direct {
+                state.surfbufs.insert(base, move e)
+                return res_i32(HRESULT_WAS_UNLOCKED)
+            }
+            if e.lock_count > 1u32 {
+                e.lock_count -= 1u32
+                state.surfbufs.insert(base, move e)
+                return res_i32(S_OK)
+            }
+            let surface_va = e.surface_va
+            e.lock_count = 0u32
+            e.mode = .Busy
+            state.surfbufs.insert(base, move e)
+            let hr = surfbuf_unmap(mut state, surface_va)
+            if state.surfbufs.remove(base) is .Some(e2) {
+                e2.mode = .Free
+                state.surfbufs.insert(base, move e2)
+            }
+            res_i32(hr)
+        }
+        5u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.surfbufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.mode == .Direct {
+                let _ = guest_wr_u64(a.rdx, e.direct_rect.first)
+                let _ = guest_wr_i32(a.r8, e.direct_rect.pitch)
+                res_i32(S_OK)
+            } else {
+                let _ = guest_wr_u64(a.rdx, 0u64)
+                let _ = guest_wr_i32(a.r8, 0i32)
+                res_i32(HRESULT_WAS_UNLOCKED)
+            }
+        }
+        6u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            if this <= SURF_OFFSET_2D { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, FALSE_BOOL)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.surfbufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.length)
+            res_i32(S_OK)
+        }
+        8u64 => res_i32(surfbuf_copy_2d(mut state, this, a.rdx, a.u32(2u64), false))
+        9u64 => res_i32(surfbuf_copy_2d(mut state, this, a.rdx, a.u32(2u64), true))
+        10u64 => {
+            let p_first = a.r8
+            let p_pitch = a.r9
+            let p_start = a.arg(4u64)
+            let p_len = a.arg(5u64)
+            if p_first == 0u64 || p_pitch == 0u64 || p_start == 0u64 || p_len == 0u64 {
+                return res_i32(E_POINTER)
+            }
+            match surfbuf_lock_2d_inner(mut state, this, a.u32(1u64)) {
+                .Ok(rect) => {
+                    let base_va = if rect.pitch < 0i32 {
+                        rect.first - (rect.bytes - abs_u32(rect.pitch)).to_u64()
+                    } else {
+                        rect.first
+                    }
+                    let _ = guest_wr_u64(p_first, rect.first)
+                    let _ = guest_wr_i32(p_pitch, rect.pitch)
+                    let _ = guest_wr_u64(p_start, base_va)
+                    let _ = guest_wr_u32(p_len, rect.bytes)
+                    res_i32(S_OK)
+                }
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        11u64 => {
+            let dest = a.rdx
+            if dest == 0u64 { return res_i32(E_POINTER) }
+            let .Some(base) = surfbuf_base(this, SURF_OFFSET_2D) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.surfbufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let length = e.length
+            let row = e.row
+            let active = e.active
+            let height = e.height
+            let bottom_up = e.bottom_up
+            let tmp = alloc_scratch(mut state, length.to_u64())
+            if tmp == 0u64 { return res_i32(E_OUTOFMEMORY) }
+            let hr = surfbuf_copy_2d(mut state, this, tmp, length, false)
+            if hr < 0i32 {
+                free_scratch(mut state, tmp)
+                return res_i32(hr)
+            }
+            let src_va = if bottom_up { tmp + (length - row).to_u64() } else { tmp }
+            let stride = if bottom_up { wrap_neg32(row).cast_signed() } else { row.cast_signed() }
+            let hr2 = copy_to_2d_destination(mut state, dest, src_va, stride, active, height)
+            free_scratch(mut state, tmp)
+            res_i32(hr2)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn surfbuf_svc_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let this = a.rcx
+    match slot {
+        0u64 => res_i32(surfbuf_qi(mut state, this, SURF_OFFSET_SVC, a.rdx, a.r8))
+        1u64 => res_u32(surfbuf_add_ref(mut state, this, SURF_OFFSET_SVC))
+        2u64 => res_u32(surfbuf_release(mut state, this, SURF_OFFSET_SVC))
+        3u64 => {
+            if a.r9 == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(a.r9)
+            let .Some(base) = surfbuf_base(this, SURF_OFFSET_SVC) else { return res_i32(E_INVALIDARG) }
+            let .Some(e) = state.surfbufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let surface_va = e.surface_va
+            let .Some(svc) = guest_read_guid(a.rdx) else { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = guest_read_guid(a.r8) else { return res_i32(E_INVALIDARG) }
+            if svc != MR_BUFFER_SERVICE { return res_i32(E_NOTIMPL) }
+            match com_qi(mut state, surface_va, iid) {
+                .Ok(q) => {
+                    let _ = guest_wr_u64(a.r9, q)
+                    res_i32(S_OK)
+                }
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        _ => .Unimplemented
+    }
+}
+
+/// `HRESULT WINAPI MFCreateDXSurfaceBuffer(REFIID riid, IUnknown *punkSurface, BOOL fBottomUpWhenLinear, IMFMediaBuffer **ppBuffer)`.
+pub fn mf_create_dx_surface_buffer(
+    mut state: MfplatBState, riid_va: u64, surface_va: u64, bottom_up: i32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if guest_read_guid(riid_va) != .Some(IID_IDIRECT3DSURFACE9) || surface_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let ptr = match com_qi(mut state, surface_va, IID_IDIRECT3DSURFACE9) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    // D3DSURFACE_DESC (32B): format at +0, width at +24, height at +28.
+    let desc_sc = alloc_scratch(mut state, 32u64)
+    if desc_sc == 0u64 {
+        com_release(mut state, ptr)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_call_slot3(mut state, ptr, 12u64, desc_sc, 0u64, 0u64)
+    let desc_fmt = guest_rd_u32(desc_sc) ?? 0u32
+    let desc_w = guest_rd_u32(desc_sc + 24u64) ?? 0u32
+    let desc_h = guest_rd_u32(desc_sc + 28u64) ?? 0u32
+    free_scratch(mut state, desc_sc)
+    if hr < 0i32 {
+        com_release(mut state, ptr)
+        return hr
+    }
+    let .Some(fmt) = lookup_video_format(mediatype_guid(desc_fmt)) else {
+        com_release(mut state, ptr)
+        return MF_E_INVALIDMEDIATYPE
+    }
+    if is_planar_d3d9_fourcc(desc_fmt) {
+        com_release(mut state, ptr)
+        return MF_E_INVALIDMEDIATYPE
+    }
+    let .Some(row) = checked_stride_for_format(fmt, desc_w) else {
+        com_release(mut state, ptr)
+        return E_INVALIDARG
+    }
+    let .Some(length) = checked_mul32(row, desc_h) else {
+        com_release(mut state, ptr)
+        return E_INVALIDARG
+    }
+    let active = div_ceil64(desc_w.to_u64() * fmt.bpp.to_u64(), 8u64)
+    if length > D3D9_BYTES_LIMIT || length == 0u32 || active == 0u64 || active > row.to_u64() {
+        com_release(mut state, ptr)
+        return E_INVALIDARG
+    }
+    if !ensure_vtables(mut state) {
+        com_release(mut state, ptr)
+        return E_OUTOFMEMORY
+    }
+    let shell = alloc_shell_3(
+        mut state,
+        state.vtables.surfbuf_media,
+        state.vtables.surfbuf_2d,
+        state.vtables.surfbuf_svc,
+    )
+    if shell == 0u64 {
+        com_release(mut state, ptr)
+        return E_OUTOFMEMORY
+    }
+    state.surfbufs.insert(shell, SurfaceBufEntry {
+        refs: 1u32,
+        current: 0u32,
+        surface_va: ptr,
+        row,
+        active: active.to_u32(),
+        height: desc_h,
+        length,
+        bottom_up: bottom_up != 0i32,
+        mode: .Free,
+        linear_va: 0u64,
+        direct_rect: SurfaceMap {},
+        direct_flags: 0u32,
+        lock_count: 0u32,
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}

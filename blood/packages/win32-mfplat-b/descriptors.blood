@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/descriptors.rs.
+// Copyright 2024-2026 the Apple Silicon Port Factory contributors.
+
+/// `IMFMediaTypeHandler`, `IMFStreamDescriptor`, and `IMFPresentationDescriptor`
+/// COM implementations (`MFCreateStreamDescriptor`, `MFCreatePresentationDescriptor`,
+/// plus cross-slice `protect_stream_descriptor_media_types`).
+namespace win32_mfplat_b
+
+priv const REQUIRED_EQUAL_MASK: u32 = MF_MEDIATYPE_EQUAL_MAJOR_TYPES
+    | MF_MEDIATYPE_EQUAL_FORMAT_TYPES
+    | MF_MEDIATYPE_EQUAL_FORMAT_DATA
+priv const SUBTYPE_EQUAL_MASK: u32 = MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES
+
+priv fn create_mth(
+    mut state: MfplatBState, move media_types: Vec<u64>, current_type: u64
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let shell = alloc_shell_1(mut state, state.vtables.mth)
+    if shell == 0u64 { return 0u64 }
+    state.mth_objs.insert(shell, MediaTypeHandlerEntry {
+        refs: 1u32, media_types: move media_types, current_type,
+    })
+    shell
+}
+
+priv fn mth_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.mth_objs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.mth_objs.insert(base, move e)
+    next
+}
+
+priv fn mth_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.mth_objs.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        for mt in e.media_types { com_release(mut state, mt) }
+        com_release(mut state, e.current_type)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.mth_objs.insert(base, move e)
+    left
+}
+
+priv fn mth_is_supported(
+    mut state: MfplatBState, base: u64, mt_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va != 0u64 { write_null_out(out_va) }
+    if mt_va == 0u64 { return E_POINTER }
+    let .Some(e) = state.mth_objs.get_view(base) else { return E_INVALIDARG }
+    let snap = e.media_types.clone()
+    for mt in snap { let _ = com_add_ref(mut state, mt) }
+    let supported = false
+    let closest: u64 = 0u64
+    let closest_rank: u32 = 0u32
+    let sc = alloc_scratch(mut state, 4u64)
+    if sc == 0u64 {
+        for mt in snap { com_release(mut state, mt) }
+        return E_OUTOFMEMORY
+    }
+    for mt in snap {
+        let _ = guest_wr_u32(sc, 0u32)
+        let hr = com_call_slot3(mut state, mt, 35u64, mt_va, sc, 0u64)
+        let flags = guest_rd_u32(sc) ?? 0u32
+        if hr == S_OK || (flags & REQUIRED_EQUAL_MASK) == REQUIRED_EQUAL_MASK {
+            supported = true
+            break
+        }
+        let rank: u32 = if (flags & SUBTYPE_EQUAL_MASK) == SUBTYPE_EQUAL_MASK {
+            2u32
+        } else if (flags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES) != 0u32 {
+            1u32
+        } else {
+            0u32
+        }
+        if rank > closest_rank {
+            closest = mt
+            closest_rank = rank
+        }
+    }
+    free_scratch(mut state, sc)
+    if !supported && closest != 0u64 && out_va != 0u64 {
+        let _ = com_add_ref(mut state, closest)
+        let _ = guest_wr_u64(out_va, closest)
+    }
+    for mt in snap { com_release(mut state, mt) }
+    if supported { S_OK } else { MF_E_INVALIDMEDIATYPE }
+}
+
+priv fn mth_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(a.r8)
+            if !state.mth_objs.contains(base) { return res_i32(E_INVALIDARG) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_IMFMEDIATYPEHANDLER {
+                let _ = mth_add_ref(mut state, base)
+                let _ = guest_wr_u64(a.r8, base)
+                res_i32(S_OK)
+            } else {
+                res_i32(E_NOINTERFACE)
+            }
+        }
+        1u64 => res_u32(mth_add_ref(mut state, base))
+        2u64 => res_u32(mth_release(mut state, base))
+        3u64 => res_i32(mth_is_supported(mut state, base, a.rdx, a.r8))
+        4u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.mth_objs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.media_types.len().to_u32())
+            res_i32(S_OK)
+        }
+        5u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(a.r8)
+            let idx = a.u32(1u64).to_u64()
+            let .Some(e) = state.mth_objs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if idx >= e.media_types.len() { return res_i32(MF_E_NO_MORE_TYPES) }
+            let mt = e.media_types[idx]
+            let _ = com_add_ref(mut state, mt)
+            let _ = guest_wr_u64(a.r8, mt)
+            res_i32(S_OK)
+        }
+        6u64 => {
+            let mt = a.rdx
+            if mt == 0u64 { return res_i32(E_POINTER) }
+            if !state.mth_objs.contains(base) { return res_i32(E_INVALIDARG) }
+            let chk = mth_is_supported(mut state, base, mt, 0u64)
+            if chk < 0i32 { return res_i32(chk) }
+            let _ = com_add_ref(mut state, mt)
+            let .Some(e) = state.mth_objs.remove(base) else {
+                com_release(mut state, mt)
+                return res_i32(E_INVALIDARG)
+            }
+            let old = e.current_type
+            e.current_type = mt
+            state.mth_objs.insert(base, move e)
+            com_release(mut state, old)
+            res_i32(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(e) = state.mth_objs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            if e.current_type == 0u64 { return res_i32(MF_E_NOT_INITIALIZED) }
+            let cur = e.current_type
+            let _ = com_add_ref(mut state, cur)
+            let _ = guest_wr_u64(a.rdx, cur)
+            res_i32(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.mth_objs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let target: u64 = if e.current_type != 0u64 {
+                e.current_type
+            } else if !e.media_types.is_empty() {
+                e.media_types[0u64]
+            } else {
+                0u64
+            }
+            if target == 0u64 { return res_i32(MF_E_NOT_INITIALIZED) }
+            let _ = com_add_ref(mut state, target)
+            let hr = com_call_slot3(mut state, target, 33u64, a.rdx, 0u64, 0u64)
+            com_release(mut state, target)
+            res_i32(hr)
+        }
+        _ => .Unimplemented
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMFStreamDescriptor (slots 0..35)
+// ---------------------------------------------------------------------------
+
+priv fn sd_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.stream_descs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.stream_descs.insert(base, move e)
+    next
+}
+
+priv fn sd_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.stream_descs.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        com_release(mut state, e.handler_va)
+        release_attr_entries_unks(mut state, e.attrs.entries.view_of())
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.stream_descs.insert(base, move e)
+    left
+}
+
+priv fn stream_desc_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    if slot == 0u64 {
+        if a.r8 == 0u64 { return res_i32(E_POINTER) }
+        write_null_out(a.r8)
+        if !state.stream_descs.contains(base) { return res_i32(E_INVALIDARG) }
+        let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IMFATTRIBUTES || iid == IID_IMFSTREAMDESCRIPTOR {
+            let _ = sd_add_ref(mut state, base)
+            let _ = guest_wr_u64(a.r8, base)
+            return res_i32(S_OK)
+        }
+        return res_i32(E_NOINTERFACE)
+    }
+    if slot == 1u64 { return res_u32(sd_add_ref(mut state, base)) }
+    if slot == 2u64 { return res_u32(sd_release(mut state, base)) }
+    if slot < 33u64 { return res_i32(attr_dispatch_slot(mut state, base, slot, a)) }
+    if slot == 33u64 {
+        if a.rdx == 0u64 { return res_i32(E_POINTER) }
+        let .Some(e) = state.stream_descs.get_view(base) else { return res_i32(E_INVALIDARG) }
+        let _ = guest_wr_u32(a.rdx, e.stream_id)
+        return res_i32(S_OK)
+    }
+    if slot == 34u64 {
+        if a.rdx == 0u64 { return res_i32(E_POINTER) }
+        write_null_out(a.rdx)
+        let .Some(e) = state.stream_descs.get_view(base) else { return res_i32(E_INVALIDARG) }
+        let h = e.handler_va
+        let _ = com_add_ref(mut state, h)
+        let _ = guest_wr_u64(a.rdx, h)
+        return res_i32(S_OK)
+    }
+    .Unimplemented
+}
+
+/// `HRESULT WINAPI MFCreateStreamDescriptor(DWORD dwStreamIdentifier, DWORD cMediaTypes, IMFMediaType **apMediaTypes, IMFStreamDescriptor **ppDescriptor)`.
+pub fn mf_create_stream_descriptor(
+    mut state: MfplatBState, stream_id: u32, count: u32, types_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if count == 0u32 || types_va == 0u64 { return E_INVALIDARG }
+    let retained: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        let .Some(off) = checked_mul64(i.to_u64(), 8u64) else {
+            for p in retained { com_release(mut state, p) }
+            return E_INVALIDARG
+        }
+        let .Some(mt) = guest_rd_u64(types_va + off) else {
+            for p in retained { com_release(mut state, p) }
+            return E_INVALIDARG
+        }
+        if mt == 0u64 {
+            for p in retained { com_release(mut state, p) }
+            return E_INVALIDARG
+        }
+        let _ = com_add_ref(mut state, mt)
+        retained.push(mt)
+    }
+    let handler = create_mth(mut state, move retained, 0u64)
+    if handler == 0u64 { return E_OUTOFMEMORY }
+    let shell = alloc_shell_1(mut state, state.vtables.stream_desc)
+    if shell == 0u64 {
+        com_release(mut state, handler)
+        return E_OUTOFMEMORY
+    }
+    state.stream_descs.insert(shell, StreamDescEntry {
+        refs: 1u32, stream_id, handler_va: handler, attrs: AttrStore {},
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}
+
+/// Cross-slice hook for `win32_mfplat_core`'s `MFStreamDescriptorProtectMediaType`.
+pub fn protect_stream_descriptor_media_types(
+    mut state: MfplatBState, sd_va: u64, major: Guid, subtype: Guid
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(sd) = state.stream_descs.get_view(sd_va) else { return E_INVALIDARG }
+    let handler_va = sd.handler_va
+    let .Some(h) = state.mth_objs.get_view(handler_va) else { return E_INVALIDARG }
+    let snap = h.media_types.clone()
+    for mt in snap {
+        if !MfplatBHost.is_native_media_type(mt) { return E_INVALIDARG }
+    }
+    for mt in snap { let _ = com_add_ref(mut state, mt) }
+    let replacements: Vec<u64> = Vec.with_capacity(snap.len())
+    for mt in snap {
+        let (hr, wrapped) = MfplatBHost.mf_wrap_media_type(mt, major, subtype)
+        if hr < 0i32 || wrapped == 0u64 {
+            for r in replacements { com_release(mut state, r) }
+            for s in snap { com_release(mut state, s) }
+            return if hr < 0i32 { hr } else { E_POINTER }
+        }
+        replacements.push(wrapped)
+    }
+    let .Some(h2) = state.mth_objs.remove(handler_va) else {
+        for r in replacements { com_release(mut state, r) }
+        for s in snap { com_release(mut state, s) }
+        return E_FAIL
+    }
+    let same = h2.media_types == snap
+    if !same {
+        state.mth_objs.insert(handler_va, move h2)
+        for r in replacements { com_release(mut state, r) }
+        for s in snap { com_release(mut state, s) }
+        return E_FAIL
+    }
+    let old = h2.media_types.clone()
+    h2.media_types = move replacements
+    state.mth_objs.insert(handler_va, move h2)
+    for p in old { com_release(mut state, p) }
+    for s in snap { com_release(mut state, s) }
+    S_OK
+}
+
+/// True iff `sd_va` is a live `IMFStreamDescriptor` owned by `state`.
+pub fn is_stream_descriptor(state: MfplatBState, sd_va: u64) -> bool {
+    state.stream_descs.contains(sd_va)
+}
+
+/// True iff `pd_va` is a live `IMFPresentationDescriptor` owned by `state`.
+pub fn is_presentation_descriptor(state: MfplatBState, pd_va: u64) -> bool {
+    state.pres_descs.contains(pd_va)
+}
+
+// ---------------------------------------------------------------------------
+// IMFPresentationDescriptor (slots 0..38)
+// ---------------------------------------------------------------------------
+
+priv fn pd_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.pres_descs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.pres_descs.insert(base, move e)
+    next
+}
+
+priv fn pd_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.pres_descs.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        for sd in e.streams { com_release(mut state, sd) }
+        release_attr_entries_unks(mut state, e.attrs.entries.view_of())
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.pres_descs.insert(base, move e)
+    left
+}
+
+priv fn pres_desc_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    if slot == 0u64 {
+        if a.r8 == 0u64 { return res_i32(E_POINTER) }
+        write_null_out(a.r8)
+        if !state.pres_descs.contains(base) { return res_i32(E_INVALIDARG) }
+        let .Some(iid) = guest_read_guid(a.rdx) else { return res_i32(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IMFATTRIBUTES || iid == IID_IMFPRESENTATIONDESCRIPTOR {
+            let _ = pd_add_ref(mut state, base)
+            let _ = guest_wr_u64(a.r8, base)
+            return res_i32(S_OK)
+        }
+        return res_i32(E_NOINTERFACE)
+    }
+    if slot == 1u64 { return res_u32(pd_add_ref(mut state, base)) }
+    if slot == 2u64 { return res_u32(pd_release(mut state, base)) }
+    if slot < 33u64 { return res_i32(attr_dispatch_slot(mut state, base, slot, a)) }
+    if slot == 33u64 {
+        if a.rdx == 0u64 { return res_i32(E_POINTER) }
+        let .Some(e) = state.pres_descs.get_view(base) else { return res_i32(E_INVALIDARG) }
+        let _ = guest_wr_u32(a.rdx, e.streams.len().to_u32())
+        return res_i32(S_OK)
+    }
+    if slot == 34u64 {
+        let idx = a.u32(1u64).to_u64()
+        let pf_sel = a.r8
+        let pp_sd = a.r9
+        if pp_sd != 0u64 { write_null_out(pp_sd) }
+        if pf_sel == 0u64 || pp_sd == 0u64 { return res_i32(E_POINTER) }
+        let .Some(e) = state.pres_descs.get_view(base) else { return res_i32(E_INVALIDARG) }
+        if idx >= e.streams.len() { return res_i32(E_INVALIDARG) }
+        let sd = e.streams[idx]
+        let sel = e.selected[idx]
+        let _ = com_add_ref(mut state, sd)
+        let _ = guest_wr_i32(pf_sel, if sel { TRUE_BOOL } else { FALSE_BOOL })
+        let _ = guest_wr_u64(pp_sd, sd)
+        return res_i32(S_OK)
+    }
+    if slot == 35u64 || slot == 36u64 {
+        let idx = a.u32(1u64).to_u64()
+        let .Some(e) = state.pres_descs.remove(base) else { return res_i32(E_INVALIDARG) }
+        if idx >= e.streams.len() {
+            state.pres_descs.insert(base, move e)
+            return res_i32(E_INVALIDARG)
+        }
+        e.selected[idx] = slot == 35u64
+        state.pres_descs.insert(base, move e)
+        return res_i32(S_OK)
+    }
+    if slot == 37u64 {
+        let out_va = a.rdx
+        if out_va == 0u64 { return res_i32(E_POINTER) }
+        write_null_out(out_va)
+        let .Some(e) = state.pres_descs.get_view(base) else { return res_i32(E_INVALIDARG) }
+        let streams = e.streams.clone()
+        let selected = e.selected.clone()
+        for sd in streams { let _ = com_add_ref(mut state, sd) }
+        let shell = alloc_shell_1(mut state, state.vtables.pres_desc)
+        if shell == 0u64 {
+            for sd in streams { com_release(mut state, sd) }
+            return res_i32(E_OUTOFMEMORY)
+        }
+        state.pres_descs.insert(shell, PresDescEntry {
+            refs: 1u32, streams: move streams, selected: move selected, attrs: AttrStore {},
+        })
+        let hr = com_call_slot3(mut state, base, 32u64, shell, 0u64, 0u64)
+        if hr < 0i32 {
+            com_release(mut state, shell)
+            return res_i32(hr)
+        }
+        let _ = guest_wr_u64(out_va, shell)
+        return res_i32(S_OK)
+    }
+    .Unimplemented
+}
+
+/// `HRESULT WINAPI MFCreatePresentationDescriptor(DWORD cStreamDescriptors, IMFStreamDescriptor **apStreamDescriptors, IMFPresentationDescriptor **ppPresentationDescriptor)`.
+pub fn mf_create_presentation_descriptor(
+    mut state: MfplatBState, count: u32, streams_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if count > 0u32 && streams_va == 0u64 { return E_INVALIDARG }
+    let streams: Vec<u64> = Vec.with_capacity(count.to_u64())
+    let selected: Vec<bool> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        let .Some(off) = checked_mul64(i.to_u64(), 8u64) else {
+            for p in streams { com_release(mut state, p) }
+            return E_INVALIDARG
+        }
+        let .Some(sd) = guest_rd_u64(streams_va + off) else {
+            for p in streams { com_release(mut state, p) }
+            return E_INVALIDARG
+        }
+        if sd == 0u64 {
+            for p in streams { com_release(mut state, p) }
+            return E_INVALIDARG
+        }
+        let _ = com_add_ref(mut state, sd)
+        streams.push(sd)
+        selected.push(false)
+    }
+    if !ensure_vtables(mut state) {
+        for p in streams { com_release(mut state, p) }
+        return E_OUTOFMEMORY
+    }
+    let shell = alloc_shell_1(mut state, state.vtables.pres_desc)
+    if shell == 0u64 {
+        for p in streams { com_release(mut state, p) }
+        return E_OUTOFMEMORY
+    }
+    state.pres_descs.insert(shell, PresDescEntry {
+        refs: 1u32, streams: move streams, selected: move selected, attrs: AttrStore {},
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}

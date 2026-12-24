@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/legacy_buffer.rs.
+// Adapted from Wine 12.0-rc2 dlls/mfplat/buffer.c and tests/mfplat.c.
+// Copyright 2018 Alistair Leslie-Hughes, LGPL-2.1-or-later.
+
+/// DMO `IMediaBuffer` wrapper (`MFCreateLegacyMediaBufferOnMFMediaBuffer`) with
+/// optional `IMFSample` and `IMF2DBuffer`/`IMF2DBuffer2` forwarding preserving
+/// a single canonical `IUnknown` identity.
+namespace win32_mfplat_b
+
+/// `HRESULT WINAPI MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample *pSample, IMFMediaBuffer *pMFMediaBuffer, DWORD cbOffset, IMediaBuffer **ppMediaBuffer)`.
+pub fn mf_create_legacy_media_buffer_on_mf_media_buffer(
+    mut state: MfplatBState, sample_va: u64, media_va: u64, offset: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    let .Some(media) = com_retain(mut state, media_va) else { return E_INVALIDARG }
+    if offset != 0u32 {
+        match buf_get_max_len_any(mut state, media) {
+            .Ok(mx) => {
+                if offset > mx {
+                    com_release(mut state, media)
+                    return E_INVALIDARG
+                }
+            }
+            .Err(hr) => {
+                com_release(mut state, media)
+                return hr
+            }
+        }
+    }
+    let plane_va: u64 = 0u64
+    let plane2 = false
+    if com_qi(mut state, media, IID_IMF2DBUFFER2) is .Ok(p2) {
+        plane_va = p2
+        plane2 = true
+    } else if com_qi(mut state, media, IID_IMF2DBUFFER) is .Ok(p1) {
+        plane_va = p1
+    }
+    let sample = com_retain(mut state, sample_va) ?? 0u64
+    if !ensure_vtables(mut state) {
+        com_release(mut state, sample)
+        com_release(mut state, plane_va)
+        com_release(mut state, media)
+        return E_OUTOFMEMORY
+    }
+    let shell = alloc_shell_3(mut state, state.vtables.legacy_media, state.vtables.legacy_sample, state.vtables.legacy_2d)
+    if shell == 0u64 {
+        com_release(mut state, sample)
+        com_release(mut state, plane_va)
+        com_release(mut state, media)
+        return E_OUTOFMEMORY
+    }
+    state.legacy_bufs.insert(shell, LegacyBufEntry {
+        refs: 1u32, offset, locked_va: 0u64, sample_va: sample, plane_va, plane2, media_va: media,
+    })
+    let _ = guest_wr_u64(out_va, shell)
+    S_OK
+}
+
+priv fn legacy_add_ref(mut state: MfplatBState, base: u64) -> u32 {
+    let .Some(e) = state.legacy_bufs.remove(base) else { return 0u32 }
+    let next = sat_add32(e.refs, 1u32)
+    e.refs = next
+    state.legacy_bufs.insert(base, move e)
+    next
+}
+
+priv fn legacy_release(mut state: MfplatBState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let .Some(e) = state.legacy_bufs.remove(base) else { return 0u32 }
+    if e.refs <= 1u32 {
+        free_scratch(mut state, base)
+        if e.locked_va != 0u64 { let _ = buf_unlock_any(mut state, e.media_va) }
+        com_release(mut state, e.sample_va)
+        com_release(mut state, e.plane_va)
+        com_release(mut state, e.media_va)
+        return 0u32
+    }
+    let left = e.refs - 1u32
+    e.refs = left
+    state.legacy_bufs.insert(base, move e)
+    left
+}
+
+priv fn legacy_qi(mut state: MfplatBState, base: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
+    let .Some(e) = state.legacy_bufs.get_view(base) else { return E_INVALIDARG }
+    let has_sample = e.sample_va != 0u64
+    let has_plane = e.plane_va != 0u64
+    let plane2 = e.plane2
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IMEDIABUFFER {
+        base
+    } else if has_sample && iid == IID_IMFSAMPLE {
+        base + 8u64
+    } else if has_plane && (iid == IID_IMF2DBUFFER || (iid == IID_IMF2DBUFFER2 && plane2)) {
+        base + 16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = legacy_add_ref(mut state, base)
+    let _ = guest_wr_u64(out_va, target)
+    S_OK
+}
+
+priv fn legacy_media_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => res_i32(legacy_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(legacy_add_ref(mut state, base))
+        2u64 => res_u32(legacy_release(mut state, base))
+        3u64 => {
+            let .Some(e) = state.legacy_bufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let .Some(len) = checked_add32(a.u32(1u64), e.offset) else { return res_i32(E_INVALIDARG) }
+            let media = e.media_va
+            res_i32(buf_set_current_len_any(mut state, media, len))
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.legacy_bufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let media = e.media_va
+            let offset = e.offset
+            let sz = match buf_get_max_len_any(mut state, media) {
+                .Ok(v) => v
+                .Err(hr) => return res_i32(hr)
+            }
+            let .Some(length) = checked_sub32(sz, offset) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, length)
+            res_i32(S_OK)
+        }
+        5u64 => {
+            let data_va = a.rdx
+            let len_va = a.r8
+            if data_va == 0u64 && len_va == 0u64 { return res_i32(E_POINTER) }
+            let .Some(e) = state.legacy_bufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+            let media = e.media_va
+            let offset = e.offset
+            let addr = e.locked_va
+            if data_va != 0u64 {
+                write_null_out(data_va)
+                if addr == 0u64 {
+                    let sc = alloc_scratch(mut state, 8u64)
+                    if sc == 0u64 { return res_i32(E_OUTOFMEMORY) }
+                    let hr = com_call_slot3(mut state, media, 3u64, sc, 0u64, 0u64)
+                    let ptr = guest_rd_u64(sc) ?? 0u64
+                    free_scratch(mut state, sc)
+                    if hr < 0i32 { return res_i32(hr) }
+                    if ptr == 0u64 {
+                        let _ = buf_unlock_any(mut state, media)
+                        return res_i32(E_UNEXPECTED)
+                    }
+                    if state.legacy_bufs.remove(base) is .Some(cur) {
+                        let cur_next = cur
+                        if cur_next.locked_va == 0u64 {
+                            cur_next.locked_va = ptr
+                            addr = ptr
+                        } else {
+                            addr = cur_next.locked_va
+                            let _ = buf_unlock_any(mut state, media)
+                        }
+                        state.legacy_bufs.insert(base, move cur_next)
+                    } else {
+                        let _ = buf_unlock_any(mut state, media)
+                        return res_i32(E_INVALIDARG)
+                    }
+                }
+                let _ = guest_wr_u64(data_va, wrap_add64(addr, offset.to_u64()))
+            }
+            if len_va != 0u64 {
+                let cur_len = match buf_get_current_len_any(mut state, media) {
+                    .Ok(v) => v
+                    .Err(hr) => return res_i32(hr)
+                }
+                let _ = guest_wr_u32(len_va, sat_sub32(cur_len, offset))
+            }
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn forward_n(
+    mut state: MfplatBState, target_va: u64, slot: u64, a: Win64Args, arity: u64
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if target_va == 0u64 { return res_i32(MF_E_NOT_INITIALIZED) }
+    let extra: Vec<u64> = Vec.with_capacity(arity)
+    for i in 0u64..arity { extra.push(a.arg(i + 1u64)) }
+    res_i32(com_call_hr(mut state, target_va, slot, extra.view_of()))
+}
+
+priv fn legacy_sample_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if a.rcx < 8u64 {
+        return if slot == 1u64 || slot == 2u64 { res_u32(0u32) } else { res_i32(E_INVALIDARG) }
+    }
+    let base = a.rcx - 8u64
+    if slot == 0u64 { return res_i32(legacy_qi(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return res_u32(legacy_add_ref(mut state, base)) }
+    if slot == 2u64 { return res_u32(legacy_release(mut state, base)) }
+    let .Some(e) = state.legacy_bufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+    let target = e.sample_va
+    if slot == 23u64 {
+        if target == 0u64 { return res_i32(MF_E_NOT_INITIALIZED) }
+        return res_i32(com_call_xmm2(mut state, target, 23u64, a.rdx, a.xmm2))
+    }
+    let arity: u64 = match slot {
+        20u64 | 28u64 | 29u64 | 44u64 => 0u64
+        19u64 | 30u64 | 32u64 | 33u64 | 34u64 | 35u64 | 36u64 | 37u64 | 38u64
+            | 39u64 | 41u64 | 42u64 | 43u64 | 45u64 | 46u64 => 1u64
+        3u64 | 4u64 | 7u64 | 8u64 | 9u64 | 10u64 | 11u64 | 14u64 | 18u64
+            | 21u64 | 22u64 | 24u64 | 25u64 | 27u64 | 40u64 => 2u64
+        5u64 | 6u64 | 13u64 | 16u64 | 17u64 | 26u64 | 31u64 => 3u64
+        12u64 | 15u64 => 4u64
+        _ => return .Unimplemented
+    }
+    forward_n(mut state, target, slot, a, arity)
+}
+
+priv fn legacy_2d_dispatch(
+    mut state: MfplatBState, slot: u64, a: Win64Args
+) -> MfplatBOutcome needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if a.rcx < 16u64 {
+        return if slot == 1u64 || slot == 2u64 { res_u32(0u32) } else { res_i32(E_INVALIDARG) }
+    }
+    let base = a.rcx - 16u64
+    if slot == 0u64 { return res_i32(legacy_qi(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return res_u32(legacy_add_ref(mut state, base)) }
+    if slot == 2u64 { return res_u32(legacy_release(mut state, base)) }
+    let .Some(e) = state.legacy_bufs.get_view(base) else { return res_i32(E_INVALIDARG) }
+    let target = e.plane_va
+    let arity: u64 = match slot {
+        4u64 => 0u64
+        6u64 | 7u64 | 11u64 => 1u64
+        3u64 | 5u64 | 8u64 | 9u64 => 2u64
+        10u64 => 5u64
+        _ => return .Unimplemented
+    }
+    forward_n(mut state, target, slot, a, arity)
+}

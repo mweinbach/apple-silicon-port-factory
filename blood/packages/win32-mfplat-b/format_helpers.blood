@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/format_helpers.rs.
+// Based on Wine 11.23 / 12.0-rc2 dlls/mfplat/mediatype.c
+// (Copyright 2017 Alistair Leslie-Hughes), dlls/mfplat/main.c
+// (Copyright 2014 Austin English), and dlls/mfplat/tests/mfplat.c
+// (Copyright 2015 Michael Müller), LGPL-2.1-or-later.
+
+/// Media type & video format conversion helpers (`MFGetPlaneSize`,
+/// `MFCalculateBitmapImageSize`, `MFValidateMediaTypeSize`,
+/// `MFCompareFullToPartialMediaType`, `MFllMulDiv`,
+/// `MFCreateVideoMediaTypeFromBitMapInfoHeaderEx`,
+/// `MFInitMediaTypeFromVideoInfoHeader{,2}`).
+namespace win32_mfplat_b
+
+priv const BI_RGB: u32 = 0u32
+priv const BI_BITFIELDS: u32 = 3u32
+priv const BITMAP_BYTES: u32 = 40u32
+priv const VIH_SIZE: u32 = 88u32
+priv const VIH2_SIZE: u32 = 112u32
+priv const VIDEO_FORMAT_SIZE: u32 = 176u32
+priv const VIDEO_FORMAT_FIRST_PAL_OFF: u32 = 168u32
+
+priv const AMCONTROL_COLORINFO_PRESENT: u32 = 0x0000_0080u32
+priv const AMINTERLACE_IS_INTERLACED: u32 = 0x0000_0001u32
+priv const AMINTERLACE_DISPLAY_MODE_BOB_OR_WEAVE: u32 = 0x0000_0080u32
+priv const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2u32
+priv const MF_VIDEO_INTERLACE_MIXED_INTERLACE_OR_PROGRESSIVE: u32 = 7u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct KnownRate {
+    time: u64 = 0u64
+    num: u32 = 0u32
+    den: u32 = 0u32
+}
+
+priv const KNOWN_RATES: [KnownRate; 8] = [
+    KnownRate { time: 417_188u64, num: 24_000u32, den: 1_001u32 },
+    KnownRate { time: 416_667u64, num: 24u32, den: 1u32 },
+    KnownRate { time: 400_000u64, num: 25u32, den: 1u32 },
+    KnownRate { time: 333_667u64, num: 30_000u32, den: 1_001u32 },
+    KnownRate { time: 333_333u64, num: 30u32, den: 1u32 },
+    KnownRate { time: 200_000u64, num: 50u32, den: 1u32 },
+    KnownRate { time: 166_833u64, num: 60_000u32, den: 1_001u32 },
+    KnownRate { time: 166_667u64, num: 60u32, den: 1u32 },
+]
+
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let m = a % b
+        a = b
+        b = m
+    }
+    if a == 0u64 { 1u64 } else { a }
+}
+
+priv fn avg_time_to_frame_rate_pair(avg_time: u64) -> (u32, u32) {
+    for i in 0u64..8u64 {
+        let t = KNOWN_RATES[i].time
+        if avg_time >= sat_sub64(t, 30u64) && avg_time <= (checked_add64(t, 30u64) ?? std.u64.MAX) {
+            return (KNOWN_RATES[i].num, KNOWN_RATES[i].den)
+        }
+    }
+    if avg_time == 0u64 { return (0u32, 0u32) }
+    let clamped = min_u64(avg_time, 100_000_000u64)
+    let g = gcd_u64(10_000_000u64, clamped)
+    ((10_000_000u64 / g).to_u32(), (clamped / g).to_u32())
+}
+
+/// `HRESULT get_stride_for_bitmap_info_header(fourcc, width, &stride)`.
+priv fn compute_stride_for_fourcc(fourcc: u32, width: u32) -> Result<i32, i32> {
+    if yuv_block_for_fourcc(fourcc) is .Some(layout) {
+        let .Some(row) = yuv_block_stride(layout, width) else { return .Err(E_INVALIDARG) }
+        if row > std.i32.MAX.cast_unsigned() { return .Err(E_INVALIDARG) }
+        return .Ok(row.cast_signed())
+    }
+    let .Some(fmt) = lookup_video_format(mediatype_guid(fourcc)) else {
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    let .Some(abs_s) = checked_stride_for_format(fmt, width) else { return .Err(E_INVALIDARG) }
+    if abs_s > std.i32.MAX.cast_unsigned() { return .Err(E_INVALIDARG) }
+    if fmt.bottom_up { .Ok(wrap_neg32(abs_s).cast_signed()) } else { .Ok(abs_s.cast_signed()) }
+}
+
+priv fn compute_image_size(subtype: Guid, width: u32, height: u32) -> Result<u32, i32> {
+    if height == 0u32 { return .Err(E_INVALIDARG) }
+    if is_mediatype_base_guid(subtype) {
+        if yuv_block_for_fourcc(subtype.d1) is .Some(layout) {
+            let .Some(bytes) = yuv_block_image_size(layout, width, height) else {
+                return .Err(E_INVALIDARG)
+            }
+            return .Ok(bytes)
+        }
+    }
+    let .Some(fmt) = lookup_video_format(subtype) else { return .Err(E_INVALIDARG) }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bytes: U128Pair = if subtype == MF_VIDEO_FORMAT_IMC2 || subtype == MF_VIDEO_FORMAT_IMC4
+        || subtype == MF_VIDEO_FORMAT_NV12 || subtype == MF_VIDEO_FORMAT_YV12
+        || subtype == MF_VIDEO_FORMAT_I420 || subtype == MF_VIDEO_FORMAT_IYUV
+    {
+        let .Some(w2) = checked_next_mult64(w, 2u64) else { return .Err(E_INVALIDARG) }
+        let wh = u128_mul64(w2, h)
+        let .Some(wh3) = u128_mul_small(wh, 3u64) else { return .Err(E_INVALIDARG) }
+        u128_div64(wh3, 2u64)
+    } else if subtype == MF_VIDEO_FORMAT_P010 {
+        let .Some(w2) = checked_next_mult64(w, 2u64) else { return .Err(E_INVALIDARG) }
+        let wh = u128_mul64(w2, h)
+        let .Some(wh3) = u128_mul_small(wh, 3u64) else { return .Err(E_INVALIDARG) }
+        wh3
+    } else if subtype == MF_VIDEO_FORMAT_NV11 {
+        let .Some(w4) = checked_next_mult64(w, 4u64) else { return .Err(E_INVALIDARG) }
+        let wh = u128_mul64(w4, h)
+        let .Some(wh3) = u128_mul_small(wh, 3u64) else { return .Err(E_INVALIDARG) }
+        u128_div64(wh3, 2u64)
+    } else if subtype == MF_VIDEO_FORMAT_L8 || subtype == MF_VIDEO_FORMAT_L16 || subtype == MF_VIDEO_FORMAT_D16 {
+        let wb = u128_mul64(w, (fmt.bpp / 8u8).to_u64())
+        let .Some(total) = u128_mul_small(wb, h) else { return .Err(E_INVALIDARG) }
+        total
+    } else {
+        let .Some(row) = checked_stride_for_format(fmt, width) else { return .Err(E_INVALIDARG) }
+        u128_mul64(row.to_u64(), h)
+    }
+    match u128_to_u32(bytes) {
+        .Some(sz) => .Ok(sz)
+        .None => .Err(E_INVALIDARG)
+    }
+}
+
+/// `HRESULT WINAPI MFGetPlaneSize(DWORD format, DWORD width, DWORD height, DWORD *pdwSize)`.
+pub fn mf_get_plane_size(
+    fourcc: u32, width: u32, height: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let sub = mediatype_guid(fourcc)
+    if yuv_block_for_fourcc(fourcc) is .Some(layout) {
+        let .Some(bytes) = yuv_block_image_size(layout, width, height) else {
+            let _ = guest_wr_u32(out_va, 0u32)
+            return E_INVALIDARG
+        }
+        let _ = guest_wr_u32(out_va, bytes)
+        return S_OK
+    }
+    let .Some(fmt) = lookup_video_format(sub) else {
+        let _ = guest_wr_u32(out_va, 0u32)
+        return S_OK
+    }
+    let .Some(row) = checked_stride_for_format(fmt, width) else {
+        let _ = guest_wr_u32(out_va, 0u32)
+        return E_INVALIDARG
+    }
+    let first = u128_mul64(row.to_u64(), height.to_u64())
+    let bytes = if sub == MF_VIDEO_FORMAT_IMC2 || sub == MF_VIDEO_FORMAT_IMC4
+        || sub == MF_VIDEO_FORMAT_NV12 || sub == MF_VIDEO_FORMAT_YV12
+        || sub == MF_VIDEO_FORMAT_I420 || sub == MF_VIDEO_FORMAT_IYUV
+        || sub == MF_VIDEO_FORMAT_NV11 || sub == MF_VIDEO_FORMAT_P010
+    {
+        let .Some(f3) = u128_mul_small(first, 3u64) else {
+            let _ = guest_wr_u32(out_va, 0u32)
+            return E_INVALIDARG
+        }
+        u128_div64(f3, 2u64)
+    } else {
+        first
+    }
+    match u128_to_u32(bytes) {
+        .Some(sz) => {
+            let _ = guest_wr_u32(out_va, sz)
+            S_OK
+        }
+        .None => {
+            let _ = guest_wr_u32(out_va, 0u32)
+            E_INVALIDARG
+        }
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct BmiHeader {
+    bi_size: u32 = 0u32
+    bi_width: i32 = 0i32
+    bi_height: i32 = 0i32
+    bi_planes: u16 = 0u16
+    bi_bit_count: u16 = 0u16
+    bi_compression: u32 = 0u32
+    bi_size_image: u32 = 0u32
+    bi_x_ppm: i32 = 0i32
+    bi_y_ppm: i32 = 0i32
+    bi_clr_used: u32 = 0u32
+    bi_clr_important: u32 = 0u32
+}
+
+priv fn read_bmi(va: u64) -> Option<BmiHeader> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 40u64) { return .None }
+    .Some(BmiHeader {
+        bi_size: port_guest_mem.GuestMemSys.rd_u32(va)
+        bi_width: port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+        bi_height: port_guest_mem.GuestMemSys.rd_u32(va + 8u64).cast_signed()
+        bi_planes: port_guest_mem.GuestMemSys.rd_u16(va + 12u64)
+        bi_bit_count: port_guest_mem.GuestMemSys.rd_u16(va + 14u64)
+        bi_compression: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+        bi_size_image: port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+        bi_x_ppm: port_guest_mem.GuestMemSys.rd_u32(va + 24u64).cast_signed()
+        bi_y_ppm: port_guest_mem.GuestMemSys.rd_u32(va + 28u64).cast_signed()
+        bi_clr_used: port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+        bi_clr_important: port_guest_mem.GuestMemSys.rd_u32(va + 36u64)
+    })
+}
+
+priv fn bitmap_header_size(h: BmiHeader, bytes: u32) -> Option<u32> {
+    let sz = if h.bi_size == 0u32 { BITMAP_BYTES } else { h.bi_size }
+    if sz >= BITMAP_BYTES && sz <= bytes { .Some(sz) } else { .None }
+}
+
+priv fn bitmap_masks(va: u64, bytes: u32, bits: u16) -> Result<(u32, u32, u32), i32> needs { port_guest_mem.GuestMemSys } {
+    if bytes < BITMAP_BYTES + 12u32 || (bits != 16u16 && bits != 32u16) {
+        return .Err(E_INVALIDARG)
+    }
+    if !is_valid_guest_span(va + 40u64, 12u64) { return .Err(E_INVALIDARG) }
+    let m0 = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
+    let m1 = port_guest_mem.GuestMemSys.rd_u32(va + 44u64)
+    let m2 = port_guest_mem.GuestMemSys.rd_u32(va + 48u64)
+    let masks: [u32; 3] = [m0, m1, m2]
+    let used: u32 = 0u32
+    for i in 0u64..3u64 {
+        let mask = masks[i]
+        if mask == 0u32 || (mask & used) != 0u32 || (bits == 16u16 && mask > 0xFFFFu32) {
+            return .Err(E_INVALIDARG)
+        }
+        let shifted = mask
+        while (shifted & 1u32) == 0u32 { shifted = shifted >> 1u32 }
+        if (shifted & wrap_add32(shifted, 1u32)) != 0u32 { return .Err(E_INVALIDARG) }
+        used = used | mask
+    }
+    .Ok((m0, m1, m2))
+}
+
+priv fn bitmap_rgb_layout(width: i32, height: i32, bit_count: u16) -> Option<(u32, u32)> {
+    if width < 0i32 { return .None }
+    let .Some(row_bits) = checked_mul64(width.cast_unsigned().to_u64(), bit_count.to_u64()) else { return .None }
+    let .Some(row64) = checked_mul64(div_ceil64(row_bits, 32u64), 4u64) else { return .None }
+    if row64 > std.u32.MAX.to_u64() { return .None }
+    let row = row64.to_u32()
+    let .Some(total) = checked_mul32(row, abs_u32(height)) else { return .None }
+    .Some((row, total))
+}
+
+priv fn is_valid_rgb_bpp(bits: u16) -> bool {
+    bits == 1u16 || bits == 4u16 || bits == 8u16 || bits == 16u16 || bits == 24u16 || bits == 32u16
+}
+
+/// `HRESULT WINAPI MFCalculateBitmapImageSize(const BITMAPINFOHEADER *pBMI, UINT32 cbBufSize, UINT32 *pcbImageSize, BOOL *pbKnown)`.
+pub fn mf_calculate_bitmap_image_size(
+    bitmap_va: u64, bytes: u32, size_va: u64, known_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if bitmap_va == 0u64 || bytes < BITMAP_BYTES || size_va == 0u64 { return E_INVALIDARG }
+    let .Some(h) = read_bmi(bitmap_va) else { return E_INVALIDARG }
+    if bitmap_header_size(h, bytes).is_none() || h.bi_width <= 0i32 || h.bi_height == 0i32 {
+        return E_INVALIDARG
+    }
+    let result: u32 = 0u32
+    let recognized = false
+    if h.bi_compression == BI_RGB || h.bi_compression == BI_BITFIELDS {
+        if !is_valid_rgb_bpp(h.bi_bit_count) { return E_INVALIDARG }
+        if h.bi_compression == BI_BITFIELDS && bitmap_masks(bitmap_va, bytes, h.bi_bit_count).is_err() {
+            return E_INVALIDARG
+        }
+        let .Some((_, length)) = bitmap_rgb_layout(h.bi_width, h.bi_height, h.bi_bit_count) else {
+            return E_INVALIDARG
+        }
+        result = length
+        recognized = true
+    } else if h.bi_compression == 1u32 || h.bi_compression == 2u32
+        || h.bi_compression == 4u32 || h.bi_compression == 5u32
+    {
+        return E_INVALIDARG
+    } else {
+        let sub = mediatype_guid(h.bi_compression)
+        if is_uncompressed_video_format(sub) {
+            match compute_image_size(sub, h.bi_width.cast_unsigned(), abs_u32(h.bi_height)) {
+                .Ok(sz) => { result = sz }
+                .Err(hr) => return hr
+            }
+            recognized = true
+        } else {
+            if h.bi_height < 0i32 { return E_INVALIDARG }
+            recognized = false
+        }
+    }
+    let _ = guest_wr_u32(size_va, result)
+    if known_va != 0u64 { let _ = guest_wr_i32(known_va, if recognized { TRUE_BOOL } else { FALSE_BOOL }) }
+    S_OK
+}
+
+priv fn video_fixed_size(entries: u32) -> Option<u32> {
+    if entries == 0u32 { return .Some(VIDEO_FORMAT_SIZE) }
+    if entries <= 256u32 { return .Some(VIDEO_FORMAT_FIRST_PAL_OFF + 4u32 * (entries + 1u32)) }
+    .None
+}
+
+priv fn valid_mpeg_streams(block_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if size < 8u64 { return false }
+    let .Some(streams32) = guest_rd_u32(block_va + 4u64) else { return false }
+    let streams = streams32.to_u64()
+    if streams > (size - 8u64) / 96u64 { return false }
+    let off: u64 = 8u64
+    for _ in 0u64..streams {
+        if size - off < 96u64 { return false }
+        let .Some(s_va) = checked_add64(block_va, off) else { return false }
+        let .Some(b32) = guest_rd_u32(s_va + 80u64) else { return false }
+        let .Some(pb_fmt) = guest_rd_u64(s_va + 88u64) else { return false }
+        if pb_fmt != 0u64 { return false }
+        let .Some(padded) = checked_next_mult64(b32.to_u64(), 8u64) else { return false }
+        let .Some(step) = checked_add64(96u64, padded) else { return false }
+        let .Some(next) = checked_add64(off, step) else { return false }
+        if next > size { return false }
+        off = next
+    }
+    true
+}
+
+/// `HRESULT WINAPI MFValidateMediaTypeSize(GUID FormatType, UINT8 *pBlock, UINT32 cbSize)`.
+pub fn mf_validate_media_type_size(
+    format_va: u64, block_va: u64, size32: u32
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(format) = guest_read_guid(format_va) else { return E_POINTER }
+    if block_va == 0u64 { return MF_E_INVALIDMEDIATYPE }
+    let size = size32.to_u64()
+    if !is_valid_guest_span(block_va, size) { return MF_E_INVALIDMEDIATYPE }
+    let valid = if format == BLOCK_DV {
+        size >= 32u64
+    } else if format == BLOCK_WAVE {
+        if size < 18u64 {
+            false
+        } else {
+            let tag = port_guest_mem.GuestMemSys.rd_u16(block_va)
+            let extra = port_guest_mem.GuestMemSys.rd_u16(block_va + 16u64).to_u64()
+            let min_sz: u64 = if tag == WAVE_FORMAT_EXTENSIBLE {
+                40u64
+            } else if tag == WAVE_FORMAT_MPEG_HEAAC {
+                30u64
+            } else {
+                18u64
+            }
+            let total = 18u64 + extra
+            total >= min_sz && total <= size
+        }
+    } else if format == BLOCK_MF_VIDEO {
+        if size < VIDEO_FORMAT_SIZE.to_u64() {
+            false
+        } else {
+            let entries = port_guest_mem.GuestMemSys.rd_u32(block_va + 164u64)
+            let declared = port_guest_mem.GuestMemSys.rd_u32(block_va).to_u64()
+            if video_fixed_size(entries) is .Some(fixed) {
+                declared >= fixed.to_u64() && declared <= size
+            } else {
+                false
+            }
+        }
+    } else if format == BLOCK_VIDEO || format == BLOCK_VIDEO2 {
+        let off: u64 = if format == BLOCK_VIDEO { 48u64 } else { 72u64 }
+        if size < off + BITMAP_BYTES.to_u64() {
+            false
+        } else if read_bmi(block_va + off) is .Some(bmi) {
+            let avail = (size - off).to_u32()
+            if bitmap_header_size(bmi, avail) is .Some(hsz) {
+                let min_sz = hsz.to_u64()
+                if bmi.bi_compression == BI_BITFIELDS {
+                    min_sz = max_u64(min_sz, (BITMAP_BYTES + 12u32).to_u64())
+                }
+                let colors: u64 = if bmi.bi_compression == BI_RGB
+                    && (bmi.bi_bit_count == 1u16 || bmi.bi_bit_count == 4u16 || bmi.bi_bit_count == 8u16)
+                    && bmi.bi_clr_used == 0u32
+                {
+                    1u64 << bmi.bi_bit_count.to_u64()
+                } else {
+                    bmi.bi_clr_used.to_u64()
+                }
+                min_sz + 4u64 * colors <= avail.to_u64()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else if format == BLOCK_MPEG1 {
+        size >= 96u64 && port_guest_mem.GuestMemSys.rd_u32(block_va + 92u64).to_u64() <= size - 96u64
+    } else if format == BLOCK_MPEG2 {
+        size >= 132u64 && port_guest_mem.GuestMemSys.rd_u32(block_va + 116u64).to_u64() <= size - 132u64
+    } else if format == BLOCK_MPEG_STREAMS {
+        valid_mpeg_streams(block_va, size)
+    } else {
+        return MF_E_UNSUPPORTED_FORMAT
+    }
+    if valid { S_OK } else { MF_E_INVALIDMEDIATYPE }
+}
+
+/// `BOOL WINAPI MFCompareFullToPartialMediaType(IMFMediaType *pFull, IMFMediaType *pPartial)`.
+pub fn mf_compare_full_to_partial_media_type(
+    mut state: MfplatBState, full_va: u64, partial_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if full_va == 0u64 || partial_va == 0u64 { return FALSE_BOOL }
+    if com_get_guid_slot(mut state, partial_va, 33u64).is_err() { return FALSE_BOOL }
+    let sc = alloc_scratch(mut state, 4u64)
+    if sc == 0u64 { return FALSE_BOOL }
+    let hr = com_call_slot3(mut state, partial_va, 6u64, full_va, MF_ATTRIBUTES_MATCH_OUR_ITEMS.to_u64(), sc)
+    let res = guest_rd_i32(sc) ?? FALSE_BOOL
+    free_scratch(mut state, sc)
+    if hr < 0i32 { FALSE_BOOL } else { res }
+}
+
+/// `LONGLONG WINAPI MFllMulDiv(LONGLONG a, LONGLONG b, LONGLONG c, LONGLONG d)`.
+/// Exact 128-bit `((a * b) + d) / c` with signed `i64` clamping.
+pub fn mf_ll_mul_div(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let prod_neg = (a < 0i64) != (b < 0i64)
+    if c == 0i64 {
+        return if prod_neg { std.i64.MIN } else { std.i64.MAX }
+    }
+    let prod_mag = u128_mul64(abs_u64(a), abs_u64(b))
+    let p_neg = prod_neg && (prod_mag.hi != 0u64 || prod_mag.lo != 0u64)
+    let d_mag = u128_from(abs_u64(d))
+    let d_neg = d < 0i64
+    let num_neg = false
+    let num_mag = U128Pair {}
+    if p_neg == d_neg {
+        num_neg = p_neg
+        num_mag = u128_add(prod_mag, d_mag) ?? U128Pair { hi: std.u64.MAX, lo: std.u64.MAX }
+    } else if u128_lt(prod_mag, d_mag) {
+        num_neg = d_neg
+        num_mag = u128_sub(d_mag, prod_mag)
+    } else {
+        num_neg = p_neg
+        num_mag = u128_sub(prod_mag, d_mag)
+        if num_mag.hi == 0u64 && num_mag.lo == 0u64 { num_neg = false }
+    }
+    let c_neg = c < 0i64
+    let q_mag = u128_div64(num_mag, abs_u64(c))
+    let q_neg = (num_neg != c_neg) && (q_mag.hi != 0u64 || q_mag.lo != 0u64)
+    let max_pos = std.i64.MAX.cast_unsigned()
+    let max_neg = 0x8000_0000_0000_0000u64
+    if q_neg {
+        if q_mag.hi != 0u64 || q_mag.lo >= max_neg { std.i64.MIN } else { wrap_sub64(0u64, q_mag.lo).cast_signed() }
+    } else {
+        if q_mag.hi != 0u64 || q_mag.lo >= max_pos { std.i64.MAX } else { q_mag.lo.cast_signed() }
+    }
+}
+
+priv fn bitmap_subtype(h: BmiHeader, va: u64, bytes: u32) -> Result<Guid, i32> needs { port_guest_mem.GuestMemSys } {
+    if h.bi_compression == BI_RGB {
+        return match h.bi_bit_count {
+            1u16 => .Ok(MF_VIDEO_FORMAT_RGB1)
+            4u16 => .Ok(MF_VIDEO_FORMAT_RGB4)
+            8u16 => .Ok(MF_VIDEO_FORMAT_RGB8)
+            16u16 => .Ok(MF_VIDEO_FORMAT_RGB555)
+            24u16 => .Ok(MF_VIDEO_FORMAT_RGB24)
+            32u16 => .Ok(MF_VIDEO_FORMAT_RGB32)
+            _ => .Err(E_INVALIDARG)
+        }
+    }
+    if h.bi_compression == BI_BITFIELDS {
+        let (r, g, b) = match bitmap_masks(va, bytes, h.bi_bit_count) {
+            .Ok(m) => m
+            .Err(hr) => return .Err(hr)
+        }
+        if h.bi_bit_count == 16u16 && r == 0x7C00u32 && g == 0x03E0u32 && b == 0x001Fu32 {
+            return .Ok(MF_VIDEO_FORMAT_RGB555)
+        }
+        if h.bi_bit_count == 16u16 && r == 0xF800u32 && g == 0x07E0u32 && b == 0x001Fu32 {
+            return .Ok(MF_VIDEO_FORMAT_RGB565)
+        }
+        if h.bi_bit_count == 32u16 && r == 0x00FF_0000u32 && g == 0x0000_FF00u32 && b == 0x0000_00FFu32 {
+            return .Ok(MF_VIDEO_FORMAT_RGB32)
+        }
+        return .Err(MF_E_INVALIDMEDIATYPE)
+    }
+    if h.bi_compression == 1u32 || h.bi_compression == 2u32
+        || h.bi_compression == 4u32 || h.bi_compression == 5u32
+    {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(mediatype_guid(h.bi_compression))
+}
+
+@derive(Default)
+priv struct VideoFmtBuf {
+    aspect_x: u32 = 0u32
+    aspect_y: u32 = 0u32
+    chroma: u32 = 0u32
+    interlace: u32 = 0u32
+    transfer: u32 = 0u32
+    primaries: u32 = 0u32
+    matrix: u32 = 0u32
+    lighting: u32 = 0u32
+    fps_num: u32 = 0u32
+    fps_den: u32 = 0u32
+    nominal_range: u32 = 0u32
+    min_x: u32 = 0u32
+    min_y: u32 = 0u32
+    min_w: u32 = 0u32
+    min_h: u32 = 0u32
+    flags: u64 = 0u64
+    bitrate: i64 = 0i64
+    error_rate: i64 = 0i64
+}
+
+priv fn write_video_fmt(va: u64, width: u32, height: u32, subtype: Guid, surface: u32, f: VideoFmtBuf) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(va, VIDEO_FORMAT_SIZE.to_u64())
+    port_guest_mem.GuestMemSys.wr_u32(va + 0u64, VIDEO_FORMAT_SIZE)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, width)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, height)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, f.aspect_x)
+    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, f.aspect_y)
+    port_guest_mem.GuestMemSys.wr_u32(va + 24u64, f.chroma)
+    port_guest_mem.GuestMemSys.wr_u32(va + 28u64, f.interlace)
+    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, f.transfer)
+    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, f.primaries)
+    port_guest_mem.GuestMemSys.wr_u32(va + 40u64, f.matrix)
+    port_guest_mem.GuestMemSys.wr_u32(va + 44u64, f.lighting)
+    port_guest_mem.GuestMemSys.wr_u32(va + 48u64, f.fps_num)
+    port_guest_mem.GuestMemSys.wr_u32(va + 52u64, f.fps_den)
+    port_guest_mem.GuestMemSys.wr_u32(va + 56u64, f.nominal_range)
+    port_guest_mem.GuestMemSys.wr_u32(va + 76u64, f.min_x)
+    port_guest_mem.GuestMemSys.wr_u32(va + 80u64, f.min_y)
+    port_guest_mem.GuestMemSys.wr_u32(va + 84u64, f.min_w)
+    port_guest_mem.GuestMemSys.wr_u32(va + 88u64, f.min_h)
+    port_guest_mem.GuestMemSys.wr_u32(va + 92u64, f.min_x)
+    port_guest_mem.GuestMemSys.wr_u32(va + 96u64, f.min_y)
+    port_guest_mem.GuestMemSys.wr_u32(va + 100u64, f.min_w)
+    port_guest_mem.GuestMemSys.wr_u32(va + 104u64, f.min_h)
+    port_guest_mem.GuestMemSys.wr_u64(va + 112u64, f.flags)
+    let _ = guest_write_guid(va + 120u64, subtype)
+    port_guest_mem.GuestMemSys.wr_u64(va + 136u64, f.bitrate.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u64(va + 144u64, f.error_rate.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 160u64, surface)
+}
+
+priv fn create_bitmap_type(
+    mut state: MfplatBState,
+    bitmap_va: u64,
+    bytes: u32,
+    explicit_sub: Option<Guid>,
+    fmt_in: VideoFmtBuf,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    if bitmap_va == 0u64 || bytes < BITMAP_BYTES { return E_INVALIDARG }
+    let .Some(h) = read_bmi(bitmap_va) else { return E_INVALIDARG }
+    let .Some(header_size) = bitmap_header_size(h, bytes) else { return E_INVALIDARG }
+    if h.bi_width <= 0i32 || h.bi_height == 0i32 || h.bi_planes > 1u16 { return E_INVALIDARG }
+    let width = h.bi_width.cast_unsigned()
+    let height = abs_u32(h.bi_height)
+    let subtype = match explicit_sub {
+        .Some(v) => v
+        .None => match bitmap_subtype(h, bitmap_va, bytes) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+    }
+    let palette_bytes: u32 = 0u32
+    let data_offset: u32 = if h.bi_compression == BI_RGB || h.bi_compression == BI_BITFIELDS {
+        header_size
+    } else {
+        BITMAP_BYTES
+    }
+    let has_stride = false
+    let default_stride: u32 = 0u32
+    let extra_uncompressed = false
+    let sample_size = h.bi_size_image
+    let surface: u32 = 0u32
+    let flags = fmt_in.flags
+    if lookup_video_format(subtype) is .Some(known) {
+        surface = subtype.d1
+        if known.bottom_up && h.bi_height > 0i32 { flags = flags | 0x0008_0000u64 }
+        if known.bottom_up && (h.bi_compression == BI_RGB || h.bi_compression == BI_BITFIELDS) {
+            let .Some((row, sz)) = bitmap_rgb_layout(h.bi_width, h.bi_height, known.bpp.to_u16()) else {
+                return E_INVALIDARG
+            }
+            if row > std.i32.MAX.cast_unsigned() { return E_INVALIDARG }
+            has_stride = true
+            default_stride = if (flags & 0x0008_0000u64) != 0u64 { wrap_neg32(row) } else { row }
+            if sample_size == 0u32 { sample_size = sz }
+            if known.bpp <= 8u8 {
+                let max_colors = 1u32 << known.bpp.to_u32()
+                let colors = if h.bi_clr_used != 0u32 {
+                    h.bi_clr_used
+                } else if bytes > header_size {
+                    max_colors
+                } else {
+                    0u32
+                }
+                if colors > max_colors || colors * 4u32 > bytes - header_size {
+                    return MF_E_INVALIDMEDIATYPE
+                }
+                palette_bytes = colors * 4u32
+                if palette_bytes != 0u32 { data_offset = bytes }
+            } else if h.bi_compression == BI_BITFIELDS {
+                if bitmap_masks(bitmap_va, bytes, h.bi_bit_count).is_err() { return E_INVALIDARG }
+                data_offset = max_u32(header_size, BITMAP_BYTES + 12u32)
+            }
+        } else if compute_image_size(subtype, width, height).is_err() {
+            return E_INVALIDARG
+        }
+    } else if is_mediatype_base_guid(subtype) && yuv_block_for_fourcc(subtype.d1) is .Some(layout) {
+        let .Some(row) = yuv_block_stride(layout, width) else { return E_INVALIDARG }
+        if row > std.i32.MAX.cast_unsigned() { return E_INVALIDARG }
+        let .Some(sz) = yuv_block_image_size(layout, width, height) else { return E_INVALIDARG }
+        surface = subtype.d1
+        has_stride = true
+        default_stride = row
+        extra_uncompressed = true
+        if sample_size == 0u32 { sample_size = sz }
+    } else if h.bi_height < 0i32 {
+        return E_INVALIDARG
+    }
+    let fmt = fmt_in
+    fmt.flags = flags
+    let sc = alloc_scratch(mut state, VIDEO_FORMAT_SIZE.to_u64())
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    write_video_fmt(sc, width, height, subtype, surface, fmt)
+    let (hr_c, mt) = MfplatBHost.mf_create_video_media_type(sc)
+    free_scratch(mut state, sc)
+    if hr_c < 0i32 { return hr_c }
+    if mt == 0u64 { return E_OUTOFMEMORY }
+    let hr = S_OK
+    if explicit_sub is .Some(es) {
+        if es == GUID_ZERO && hr >= 0i32 { hr = attr_set_guid_any(mut state, mt, MF_MT_SUBTYPE, GUID_ZERO) }
+    }
+    if extra_uncompressed {
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt, MF_MT_FIXED_SIZE_SAMPLES, 1u32) }
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32) }
+    }
+    if has_stride && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt, MF_MT_DEFAULT_STRIDE, default_stride) }
+    if sample_size != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt, MF_MT_SAMPLE_SIZE, sample_size) }
+    if palette_bytes > 0u32 {
+        if hr >= 0i32 { hr = attr_set_blob_ptr_any(mut state, mt, MF_MT_PALETTE, bitmap_va + header_size.to_u64(), palette_bytes) }
+    } else if bytes > data_offset {
+        if hr >= 0i32 { hr = attr_set_blob_ptr_any(mut state, mt, MF_MT_USER_DATA, bitmap_va + data_offset.to_u64(), bytes - data_offset) }
+    }
+    if hr < 0i32 {
+        com_release(mut state, mt)
+    } else {
+        let _ = guest_wr_u64(out_va, mt)
+    }
+    hr
+}
+
+/// 10-arg `MFCreateVideoMediaTypeFromBitMapInfoHeaderEx`.
+pub fn mf_create_video_media_type_from_bitmap_info_header_ex(
+    mut state: MfplatBState,
+    bitmap_va: u64, bytes: u32, aspect_x: u32, aspect_y: u32,
+    interlace: u32, flags: u64, fps_num: u32, fps_den: u32,
+    bitrate: u32, out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let fmt = VideoFmtBuf {
+        aspect_x, aspect_y, interlace, flags, fps_num, fps_den, bitrate: bitrate.to_i64()
+    }
+    create_bitmap_type(mut state, bitmap_va, bytes, .None, fmt, out_va)
+}
+
+priv fn interlace_from_ks(flags: u32) -> u32 {
+    if (flags & AMINTERLACE_IS_INTERLACED) == 0u32 {
+        MF_VIDEO_INTERLACE_PROGRESSIVE
+    } else if (flags & AMINTERLACE_DISPLAY_MODE_BOB_OR_WEAVE) != 0u32 {
+        MF_VIDEO_INTERLACE_MIXED_INTERLACE_OR_PROGRESSIVE
+    } else {
+        let single = (flags & 2u32) != 0u32
+        let upper = (flags & 4u32) != 0u32
+        match (single, upper) {
+            (false, true) => 3u32
+            (false, false) => 4u32
+            (true, true) => 5u32
+            (true, false) => 6u32
+        }
+    }
+}
+
+/// Reusable cross-slice helper backing `MFCreateVideoMediaTypeFromVideoInfoHeader2`.
+pub fn create_video_type_from_header2(
+    mut state: MfplatBState, input_va: u64, size: u32, flags: u64, subtype_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    write_null_out(out_va)
+    if input_va == 0u64 || size < VIH2_SIZE { return E_INVALIDARG }
+    if !is_valid_guest_span(input_va, VIH2_SIZE.to_u64()) { return E_INVALIDARG }
+    let src_l = port_guest_mem.GuestMemSys.rd_u32(input_va + 0u64).cast_signed()
+    let src_t = port_guest_mem.GuestMemSys.rd_u32(input_va + 4u64).cast_signed()
+    let src_r = port_guest_mem.GuestMemSys.rd_u32(input_va + 8u64).cast_signed()
+    let src_b = port_guest_mem.GuestMemSys.rd_u32(input_va + 12u64).cast_signed()
+    let bitrate = port_guest_mem.GuestMemSys.rd_u32(input_va + 32u64)
+    let err_rate = port_guest_mem.GuestMemSys.rd_u32(input_va + 36u64)
+    let avg_time = port_guest_mem.GuestMemSys.rd_u64(input_va + 40u64).cast_signed()
+    let interlace_flags = port_guest_mem.GuestMemSys.rd_u32(input_va + 48u64)
+    let par_x = port_guest_mem.GuestMemSys.rd_u32(input_va + 56u64)
+    let par_y = port_guest_mem.GuestMemSys.rd_u32(input_va + 60u64)
+    let ctrl_flags = port_guest_mem.GuestMemSys.rd_u32(input_va + 64u64)
+    let .Some(bmi) = read_bmi(input_va + 72u64) else { return E_INVALIDARG }
+    let fmt = VideoFmtBuf {
+        interlace: interlace_from_ks(interlace_flags)
+        flags
+        bitrate: bitrate.to_i64()
+        error_rate: err_rate.to_i64()
+    }
+    if avg_time > 0i64 {
+        let (n, d) = avg_time_to_frame_rate_pair(avg_time.cast_unsigned())
+        fmt.fps_num = n
+        fmt.fps_den = d
+    }
+    if (ctrl_flags & AMCONTROL_COLORINFO_PRESENT) != 0u32 {
+        fmt.chroma = (ctrl_flags >> 8u32) & 0xFu32
+        fmt.nominal_range = (ctrl_flags >> 12u32) & 0x7u32
+        fmt.matrix = (ctrl_flags >> 15u32) & 0x7u32
+        fmt.lighting = (ctrl_flags >> 18u32) & 0xFu32
+        fmt.primaries = (ctrl_flags >> 22u32) & 0x1Fu32
+        fmt.transfer = ctrl_flags >> 27u32
+    }
+    let width = abs_u32(bmi.bi_width)
+    let height = abs_u32(bmi.bi_height)
+    if src_l != 0i32 || src_r != 0i32 || src_t != 0i32 || src_b != 0i32 {
+        let w64 = src_r.to_i64() - src_l.to_i64()
+        let h64 = src_b.to_i64() - src_t.to_i64()
+        if w64 <= 0i64 || h64 <= 0i64 || w64 > std.i32.MAX.to_i64() || h64 > std.i32.MAX.to_i64()
+            || src_l < std.i16.MIN.to_i32() || src_l > std.i16.MAX.to_i32()
+            || src_t < std.i16.MIN.to_i32() || src_t > std.i16.MAX.to_i32()
+        {
+            return E_INVALIDARG
+        }
+        width = w64.to_u32()
+        height = h64.to_u32()
+        fmt.min_x = src_l.cast_unsigned() << 16u32
+        fmt.min_y = src_t.cast_unsigned() << 16u32
+        fmt.min_w = width
+        fmt.min_h = height
+        fmt.flags = fmt.flags | 0x0002_0000u64
+    }
+    let x = par_x.to_u64() * height.to_u64()
+    let y = par_y.to_u64() * width.to_u64()
+    if x != 0u64 && y != 0u64 {
+        let g = gcd_u64(x, y)
+        let rx = x / g
+        let ry = y / g
+        if rx > std.u32.MAX.to_u64() || ry > std.u32.MAX.to_u64() { return E_INVALIDARG }
+        fmt.aspect_x = rx.to_u32()
+        fmt.aspect_y = ry.to_u32()
+    }
+    create_bitmap_type(mut state, input_va + 72u64, size - 72u32, guest_read_guid(subtype_va), fmt, out_va)
+}
+
+priv fn init_mt_from_vih_fields(
+    mut state: MfplatBState,
+    mt_va: u64,
+    src_l: i32, src_t: i32, src_r: i32, src_b: i32,
+    avg_time: i64, interlace_flags: u32, ctrl_flags: u32,
+    bmi: BmiHeader,
+    subtype_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    let subtype = match guest_read_guid(subtype_va) {
+        .Some(g) => g
+        .None => match bmi.bi_bit_count {
+            1u16 => MF_VIDEO_FORMAT_RGB1
+            4u16 => MF_VIDEO_FORMAT_RGB4
+            8u16 => MF_VIDEO_FORMAT_RGB8
+            16u16 => MF_VIDEO_FORMAT_RGB555
+            24u16 => MF_VIDEO_FORMAT_RGB24
+            32u16 => MF_VIDEO_FORMAT_RGB32
+            _ => return E_INVALIDARG
+        }
+    }
+    let _ = com_call_slot3(mut state, mt_va, 20u64, 0u64, 0u64, 0u64) // DeleteAllItems
+    let width = abs_u32(bmi.bi_width)
+    let height = abs_u32(bmi.bi_height)
+    let hr = S_OK
+    if hr >= 0i32 { hr = attr_set_guid_any(mut state, mt_va, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO) }
+    if hr >= 0i32 { hr = attr_set_guid_any(mut state, mt_va, MF_MT_SUBTYPE, subtype) }
+    if hr >= 0i32 { hr = attr_set_u64_any(mut state, mt_va, MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32u64) | 1u64) }
+    if (width != 0u32 || height != 0u32) && hr >= 0i32 {
+        hr = attr_set_u64_any(mut state, mt_va, MF_MT_FRAME_SIZE, (width.to_u64() << 32u64) | height.to_u64())
+    }
+    if compute_stride_for_fourcc(subtype.d1, width) is .Ok(stride_in) {
+        let stride = if bmi.bi_height < 0i32 { wrap_neg32(stride_in.cast_unsigned()).cast_signed() } else { stride_in }
+        if stride != 0i32 {
+            if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_DEFAULT_STRIDE, stride.cast_unsigned()) }
+            let sample_sz = match compute_image_size(subtype, width, height) {
+                .Ok(sz) => sz
+                .Err(_) => sat_mul32(abs_u32(stride), height)
+            }
+            if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_SAMPLE_SIZE, sample_sz) }
+        }
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_FIXED_SIZE_SAMPLES, 1u32) }
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32) }
+    }
+    if bmi.bi_size_image != 0u32 && hr >= 0i32 {
+        hr = attr_set_u32_any(mut state, mt_va, MF_MT_SAMPLE_SIZE, bmi.bi_size_image)
+    }
+    if src_l != 0i32 || src_t != 0i32 || src_r != 0i32 || src_b != 0i32 {
+        let cx64 = src_r.to_i64() - src_l.to_i64()
+        let cy64 = src_b.to_i64() - src_t.to_i64()
+        let cx: i32 = if cx64 < std.i32.MIN.to_i64() { std.i32.MIN } else if cx64 > std.i32.MAX.to_i64() { std.i32.MAX } else { cx64.to_i32() }
+        let cy: i32 = if cy64 < std.i32.MIN.to_i64() { std.i32.MIN } else if cy64 > std.i32.MAX.to_i64() { std.i32.MAX } else { cy64.to_i32() }
+        let ap: Vec<u8> = Vec.with_capacity(16u64)
+        push_u16_le(mut ap, 0u16)
+        push_u16_le(mut ap, (src_l.cast_unsigned() & 0xFFFFu32).to_u16())
+        push_u16_le(mut ap, 0u16)
+        push_u16_le(mut ap, (src_t.cast_unsigned() & 0xFFFFu32).to_u16())
+        push_u32_le(mut ap, cx.cast_unsigned())
+        push_u32_le(mut ap, cy.cast_unsigned())
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_PAN_SCAN_ENABLED, 1u32) }
+        if hr >= 0i32 { hr = attr_set_blob_bytes_any(mut state, mt_va, MF_MT_PAN_SCAN_APERTURE, ap.view_of()) }
+        if hr >= 0i32 { hr = attr_set_blob_bytes_any(mut state, mt_va, MF_MT_MINIMUM_DISPLAY_APERTURE, ap.view_of()) }
+    }
+    if hr >= 0i32 && avg_time > 0i64 {
+        let (n, d) = avg_time_to_frame_rate_pair(avg_time.cast_unsigned())
+        hr = attr_set_u64_any(mut state, mt_va, MF_MT_FRAME_RATE, (n.to_u64() << 32u64) | d.to_u64())
+    }
+    if (ctrl_flags & AMCONTROL_COLORINFO_PRESENT) != 0u32 {
+        let chroma = (ctrl_flags >> 8u32) & 0xFu32
+        let nominal = (ctrl_flags >> 12u32) & 0x7u32
+        let matrix = (ctrl_flags >> 15u32) & 0x7u32
+        let lighting = (ctrl_flags >> 18u32) & 0xFu32
+        let primaries = (ctrl_flags >> 22u32) & 0x1Fu32
+        let transfer = (ctrl_flags >> 27u32) & 0x1Fu32
+        if chroma != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_VIDEO_CHROMA_SITING, chroma) }
+        if nominal != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_VIDEO_NOMINAL_RANGE, nominal) }
+        if matrix != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_YUV_MATRIX, matrix) }
+        if lighting != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_VIDEO_LIGHTING, lighting) }
+        if primaries != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_VIDEO_PRIMARIES, primaries) }
+        if transfer != 0u32 && hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_TRANSFER_FUNCTION, transfer) }
+    }
+    if (interlace_flags & AMINTERLACE_IS_INTERLACED) == 0u32 {
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE) }
+    } else if (interlace_flags & AMINTERLACE_DISPLAY_MODE_BOB_OR_WEAVE) != 0u32 {
+        if hr >= 0i32 { hr = attr_set_u32_any(mut state, mt_va, MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_MIXED_INTERLACE_OR_PROGRESSIVE) }
+    }
+    hr
+}
+
+/// `HRESULT WINAPI MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType *pMFType, const KS_VIDEOINFOHEADER2 *pVIH2, UINT32 cbBufSize, const GUID *pSubtype)`.
+pub fn mf_init_media_type_from_video_info_header2(
+    mut state: MfplatBState, mt_va: u64, vih2_va: u64, cb_buf_size: u32, subtype_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if mt_va == 0u64 || vih2_va == 0u64 { return E_POINTER }
+    if cb_buf_size < VIH2_SIZE { return E_INVALIDARG }
+    if !is_valid_guest_span(vih2_va, VIH2_SIZE.to_u64()) { return E_INVALIDARG }
+    let .Some(bmi) = read_bmi(vih2_va + 72u64) else { return E_INVALIDARG }
+    let hr = init_mt_from_vih_fields(
+        mut state, mt_va,
+        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 0u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 4u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 8u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 12u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u64(vih2_va + 40u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 48u64),
+        port_guest_mem.GuestMemSys.rd_u32(vih2_va + 64u64),
+        bmi, subtype_va,
+    )
+    if cb_buf_size > VIH2_SIZE && hr >= 0i32 {
+        hr = attr_set_blob_ptr_any(mut state, mt_va, MF_MT_USER_DATA, vih2_va + VIH2_SIZE.to_u64(), cb_buf_size - VIH2_SIZE)
+    }
+    hr
+}
+
+/// `HRESULT WINAPI MFInitMediaTypeFromVideoInfoHeader(IMFMediaType *pMFType, const VIDEOINFOHEADER *pVIH, UINT32 cbBufSize, const GUID *pSubtype)`.
+pub fn mf_init_media_type_from_video_info_header(
+    mut state: MfplatBState, mt_va: u64, vih_va: u64, cb_buf_size: u32, subtype_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, MfplatBHost } {
+    if mt_va == 0u64 || vih_va == 0u64 { return E_POINTER }
+    if cb_buf_size < VIH_SIZE { return E_INVALIDARG }
+    if !is_valid_guest_span(vih_va, VIH_SIZE.to_u64()) { return E_INVALIDARG }
+    let .Some(bmi) = read_bmi(vih_va + 48u64) else { return E_INVALIDARG }
+    let hr = init_mt_from_vih_fields(
+        mut state, mt_va,
+        port_guest_mem.GuestMemSys.rd_u32(vih_va + 0u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih_va + 4u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih_va + 8u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(vih_va + 12u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u64(vih_va + 40u64).cast_signed(),
+        0u32, 0u32, bmi, subtype_va,
+    )
+    if cb_buf_size > VIH_SIZE && hr >= 0i32 {
+        hr = attr_set_blob_ptr_any(mut state, mt_va, MF_MT_USER_DATA, vih_va + VIH_SIZE.to_u64(), cb_buf_size - VIH_SIZE)
+    }
+    hr
+}
