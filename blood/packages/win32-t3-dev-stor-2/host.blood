@@ -241,11 +241,28 @@ pub service DevStor2Host default DevStor2Host.Unavailable {
     fn winusb_open_device(device_handle: u64) -> Option<WinUsbInterface>
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add_u64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add_u64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Default fail-closed `DevStor2Host` layer.
-pub layer DevStor2Host.Unavailable: DevStor2Host {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        if len == 0u64 { return true }
-        addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+pub layer DevStor2Host.Unavailable: DevStor2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
     }
     fn current_thread_id() -> u32 { 1u32 }
     fn random_guid() -> Option<port_bytes.Guid> { .None }

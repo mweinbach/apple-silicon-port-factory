@@ -169,9 +169,29 @@ pub service OsAdmin2Host default OsAdmin2Host.Unavailable {
     fn wow64win_call(id: u32, args_va: u64) -> Option<i32>
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `OsAdmin2Host` layer used by `dispatch_va`.
-pub layer OsAdmin2Host.Unavailable: OsAdmin2Host {
-    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+pub layer OsAdmin2Host.Unavailable: OsAdmin2Host needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(probe_guest_span(addr, len, write))
+    }
     fn call_guest8(
         _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
         _a4: u64, _a5: u64, _a6: u64, _a7: u64,

@@ -106,9 +106,29 @@ pub service NetRas4Host default NetRas4Host.Unavailable {
     fn file_read_at(file_handle: u64, offset: u64, max_len: u64) -> Option<HostFileReadResult>
 }
 
+priv fn probe_guest_span_fault(addr: u64, len: u64, write: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .None }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return .Some(addr) }
+    if last >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return .Some(cur) }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return .Some(cur)
+        }
+        if cur >= last { return .None }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return .Some(last) }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `NetRas4Host` layer used by `dispatch_va`.
-pub layer NetRas4Host.Unavailable: NetRas4Host {
-    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+pub layer NetRas4Host.Unavailable: NetRas4Host needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> {
+        .Some(probe_guest_span_fault(addr, len, write))
+    }
     fn process_heap_alloc(_z: bool, _b: u64) -> Option<u64> { .None }
     fn process_heap_realloc(_p: u64, _b: u64) -> Option<u64> { .None }
     fn process_heap_free(_p: u64) -> bool { false }

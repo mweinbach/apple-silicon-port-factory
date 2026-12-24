@@ -286,10 +286,28 @@ pub service NetRas1Host default NetRas1Host.Unavailable {
     fn net_api_buffer_allocate(bytes: u32) -> Result<u64, u32>
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    if len == 0u64 { return true }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `NetRas1Host` layer used when no host is wired.
-pub layer NetRas1Host.Unavailable: NetRas1Host {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        is_valid_guest_span(addr, len)
+pub layer NetRas1Host.Unavailable: NetRas1Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
     }
     fn same_allocation_generation(_a: u64, _b: u64) -> bool { true }
     fn is_valid_callback(_addr: u64) -> bool { false }
