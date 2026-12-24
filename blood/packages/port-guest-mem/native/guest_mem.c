@@ -2006,6 +2006,8 @@ static void aspf_cpu_features_probe_once(void) {
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_SHA256")) bits |= ASPF_CPU_FEAT_SHA256;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_AES"))    bits |= ASPF_CPU_FEAT_AES;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_CRC32"))  bits |= ASPF_CPU_FEAT_CRC32;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_PMULL"))  bits |= ASPF_CPU_FEAT_PMULL;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_SHA1"))   bits |= ASPF_CPU_FEAT_SHA1;
 #endif
     atomic_store_explicit(
         &aspf_cpu_ecv_state,

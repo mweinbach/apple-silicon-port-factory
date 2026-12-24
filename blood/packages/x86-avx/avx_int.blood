@@ -873,6 +873,27 @@ priv fn exec_avx_int(
             .Handled
         }
 
+        // AVX-VNNI dot-product accumulate (`vpdpbusd`, `vpdpbusds`, `vpdpwssd`, `vpdpwssds`)
+        .Vpdpbusd | .Vpdpbusds | .Vpdpwssd | .Vpdpwssds => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let acc = read_vec_reg(cpu, d, w)
+            let a = read_vec_reg(cpu, s1, w)
+            let is_byte = mn == .Vpdpbusd || mn == .Vpdpbusds
+            let sat = mn == .Vpdpbusds || mn == .Vpdpwssds
+            let lo = lane_vpdp(acc.lo_xmm(), a.lo_xmm(), b.lo_xmm(), is_byte, sat)
+            let hi = if w.is_256() {
+                lane_vpdp(acc.hi_xmm(), a.hi_xmm(), b.hi_xmm(), is_byte, sat)
+            } else {
+                Xmm.zero()
+            }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+
         // Bitwise
         .Vpsignb | .Vpsignw | .Vpsignd => {
             let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
@@ -1272,6 +1293,43 @@ priv fn lane_phop_sw(a: Xmm, b: Xmm, dir: i32) -> Xmm {
         let u = sxt16(xmm_get_u16(b, i * 2u64))
         let v = sxt16(xmm_get_u16(b, i * 2u64 + 1u64))
         out = xmm_set_u16(out, i + 4u64, sat_i16(if dir < 0i32 { u - v } else { u + v }))
+    }
+    out
+}
+
+priv fn sat_i32_u32(v: i64) -> u32 {
+    if v > 0x7FFF_FFFFi64 {
+        0x7FFF_FFFFu32
+    } else if v < -0x8000_0000i64 {
+        0x8000_0000u32
+    } else {
+        (v.cast_unsigned() & 0xFFFF_FFFFu64).to_u32()
+    }
+}
+
+priv fn lane_vpdp(acc: Xmm, a: Xmm, b: Xmm, is_byte: bool, sat: bool) -> Xmm {
+    let out = Xmm.zero()
+    for i in 0u64..4u64 {
+        let sum: i64 = sxt32(xmm_get_u32(acc, i))
+        if is_byte {
+            for k in 0u64..4u64 {
+                let u = xmm_get_u8(a, i * 4u64 + k).to_i64()
+                let s = xmm_get_u8(b, i * 4u64 + k).to_i8().to_i64()
+                sum += u * s
+            }
+        } else {
+            for k in 0u64..2u64 {
+                let x = xmm_get_u16(a, i * 2u64 + k).to_i16().to_i64()
+                let y = xmm_get_u16(b, i * 2u64 + k).to_i16().to_i64()
+                sum += x * y
+            }
+        }
+        let r: u32 = if sat {
+            sat_i32_u32(sum)
+        } else {
+            (sum.cast_unsigned() & 0xFFFF_FFFFu64).to_u32()
+        }
+        out = xmm_set_u32(out, i, r)
     }
     out
 }

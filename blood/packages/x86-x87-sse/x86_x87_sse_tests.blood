@@ -1296,3 +1296,148 @@ test "x87 fldenv fnstenv fnsave frstor fbld fbstp emms and mmx ops" {
         assert x87.valid_mask == 0u8
     }
 }
+
+priv fn check_mm_rr(mn: x86_ir.Mnemonic, a: u64, b: u64, want: u64) needs { port_guest_mem.GuestMemSys } {
+    let cpu = x86_cpu.Cpu.new()
+    let x87 = x86_cpu.X87State.new()
+    x87.write_mmx(0u8, a)
+    x87.write_mmx(1u8, b)
+    x87.top = 3u8
+    x87.valid_mask = 0x05u8
+    assert run_x87(mut cpu, mut x87, mk2(mn, op_r(.MM0), op_r(.MM1))) == .Handled
+    assert x87.read_mmx(0u8) == want
+    assert x87.top == 0u8 && x87.valid_mask == 0xFFu8
+    let raw = x87.slot_bytes(0u64)
+    assert raw[8] == 0xFFu8 && raw[9] == 0xFFu8
+}
+
+test "fstpnce and all 76 shared 64-bit mmx ops" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+        let x87 = x86_cpu.X87State.new()
+
+        // `fstpnce` stores ST(0) to ST(i) and pops without raising pending exceptions.
+        assert run_x87(mut cpu, mut x87, mk0(.Fldz)) == .Handled
+        assert run_x87(mut cpu, mut x87, mk0(.Fld1)) == .Handled
+        x87.sw |= 0x0081u16
+        let top_before = x87.top
+        assert run_x87(mut cpu, mut x87, mk1(.Fstpnce, op_r(.ST1))) == .Handled
+        assert x87.top == ((top_before + 1u8) & 7u8)
+        assert near_f64(st_f64(x87, 0u8), 1.0f64, 1e-12f64)
+        assert (x87.sw & 0x0001u16) != 0u16
+        assert run_x87(mut cpu, mut x87, mk1(.Fstpnce, op_r(.ST0))) == .Handled
+        assert x87.valid_mask == 0u8
+
+        // Bitwise & arithmetic/compare/min/max/avg/sign/mul/pack/unpack/SSSE3 (68 `mm, mm` ops).
+        check_mm_rr(.Pand, 0xFF00_F0F0_1234_5678u64, 0x0FF0_FF00_FFFF_00FFu64, 0x0F00_F000_1234_0078u64)
+        check_mm_rr(.Pandn, 0xFF00u64, 0x0FF0u64, 0x00F0u64)
+        check_mm_rr(.Por, 0xF000u64, 0x0F0Fu64, 0xFF0Fu64)
+        check_mm_rr(.Pxor, 0xAAAA_5555_FFFF_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64, 0x5555_AAAA_0000_FFFFu64)
+        check_mm_rr(.Paddb, 0xFF01_0000_0000_007Fu64, 0x0202_0000_0000_0001u64, 0x0103_0000_0000_0080u64)
+        check_mm_rr(.Psubb, 0x0005u64, 0x0102u64, 0xFF03u64)
+        check_mm_rr(.Paddsb, 0x807Fu64, 0xFF02u64, 0x807Fu64)
+        check_mm_rr(.Psubsb, 0x7F80u64, 0xFF02u64, 0x7F80u64)
+        check_mm_rr(.Paddusb, 0xFF10u64, 0x0520u64, 0xFF30u64)
+        check_mm_rr(.Psubusb, 0x0210u64, 0x0505u64, 0x000Bu64)
+        check_mm_rr(.Pminub, 0x10F0u64, 0x2080u64, 0x1080u64)
+        check_mm_rr(.Pmaxub, 0x10F0u64, 0x2080u64, 0x20F0u64)
+        check_mm_rr(.Pavgb, 0x0102u64, 0x0204u64, 0x0203u64)
+        check_mm_rr(.Pcmpeqb, 0x1122u64, 0x1133u64, 0xFFFF_FFFF_FFFF_FF00u64)
+        check_mm_rr(.Pcmpgtb, 0xFF05u64, 0x0102u64, 0x00FFu64)
+        check_mm_rr(.Psignb, 0x0505_0500u64, 0xFF00_0100u64, 0xFB00_0500u64)
+        check_mm_rr(.Paddw, 0xFFFF_0001u64, 0x0002_0002u64, 0x0001_0003u64)
+        check_mm_rr(.Psubw, 0x0001_0005u64, 0x0002_0003u64, 0xFFFF_0002u64)
+        check_mm_rr(.Paddsw, 0x8000_7FFFu64, 0xFFFF_0005u64, 0x8000_7FFFu64)
+        check_mm_rr(.Psubsw, 0x7FFF_8000u64, 0xFFFF_0005u64, 0x7FFF_8000u64)
+        check_mm_rr(.Paddusw, 0xFFFF_0001u64, 0x0005_0002u64, 0xFFFF_0003u64)
+        check_mm_rr(.Psubusw, 0x0001_0005u64, 0x0005_0002u64, 0x0000_0003u64)
+        check_mm_rr(.Pmullw, 0x0003_0004u64, 0x0005_0006u64, 0x000F_0018u64)
+        check_mm_rr(.Pmulhw, 0x8000_4000u64, 0x8000_0004u64, 0x4000_0001u64)
+        check_mm_rr(.Pmulhuw, 0x8000_FFFFu64, 0x0002_0002u64, 0x0001_0001u64)
+        check_mm_rr(.Pmulhrsw, 0x4000u64, 0x4000u64, 0x2000u64)
+        check_mm_rr(.Pminsw, 0xFFFF_0005u64, 0x0001_FFFEu64, 0xFFFF_FFFEu64)
+        check_mm_rr(.Pmaxsw, 0xFFFF_0005u64, 0x0001_FFFEu64, 0x0001_0005u64)
+        check_mm_rr(.Pavgw, 0x0001_0002u64, 0x0002_0004u64, 0x0002_0003u64)
+        check_mm_rr(.Pcmpeqw, 0x0001_0002u64, 0x0001_0003u64, 0xFFFF_FFFF_FFFF_0000u64)
+        check_mm_rr(.Pcmpgtw, 0xFFFF_0005u64, 0x0001_0002u64, 0x0000_FFFFu64)
+        check_mm_rr(.Psignw, 0x0003_0004u64, 0xFFFF_0000u64, 0xFFFD_0000u64)
+        check_mm_rr(.Paddd, 0xFFFF_FFFFu64 | (2u64 << 32), 1u64 | (3u64 << 32), 5u64 << 32)
+        check_mm_rr(.Psubd, 1u64 | (10u64 << 32), 2u64 | (4u64 << 32), 0xFFFF_FFFFu64 | (6u64 << 32))
+        check_mm_rr(.Pcmpeqd, 5u64 | (6u64 << 32), 5u64 | (7u64 << 32), 0xFFFF_FFFFu64)
+        check_mm_rr(.Pcmpgtd, 0xFFFF_FFFFu64 | (9u64 << 32), 1u64 | (2u64 << 32), 0xFFFF_FFFFu64 << 32)
+        check_mm_rr(.Psignd, 7u64 | (8u64 << 32), 0xFFFF_FFFFu64 | (1u64 << 32), 0xFFFF_FFF9u64 | (8u64 << 32))
+        check_mm_rr(.Paddq, 0xFFFF_FFFF_FFFF_FFFFu64, 2u64, 1u64)
+        check_mm_rr(.Psubq, 1u64, 2u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        check_mm_rr(.Punpcklbw, 0x0403_0201u64, 0x1413_1211u64, 0x1404_1303_1202_1101u64)
+        check_mm_rr(.Punpcklwd, 0x0002_0001u64, 0x0012_0011u64, 0x0012_0002_0011_0001u64)
+        check_mm_rr(.Punpckldq, 0xAAAA_AAAA_1111_1111u64, 0xBBBB_BBBB_2222_2222u64, 0x2222_2222_1111_1111u64)
+        check_mm_rr(.Punpckhbw, 0x0807_0605_0000_0000u64, 0x1817_1615_0000_0000u64, 0x1808_1707_1606_1505u64)
+        check_mm_rr(.Punpckhwd, 0x0004_0003_0000_0000u64, 0x0014_0013_0000_0000u64, 0x0014_0004_0013_0003u64)
+        check_mm_rr(.Punpckhdq, 0x3333_3333_0000_0000u64, 0x4444_4444_0000_0000u64, 0x4444_4444_3333_3333u64)
+        check_mm_rr(.Packsswb, 0xFF00_0100_FFFF_0005u64, 0x0000_0000_007F_FF80u64, 0x0000_7F80_807F_FF05u64)
+        check_mm_rr(.Packuswb, 0xFFFF_0100_0000_0005u64, 0x0000_0000_00FF_FF80u64, 0x0000_FF00_00FF_0005u64)
+        check_mm_rr(.Packssdw, 0x0001_0000u64 | (0xFFFF_0000u64 << 32), 0x0000_0007u64, 0x0000_0007_8000_7FFFu64)
+        check_mm_rr(.Pmaddwd, 0x0002_0003u64 | (0x0004_0005u64 << 32), 0x0006_0007u64 | (0x0008_0009u64 << 32), 33u64 | (77u64 << 32))
+        check_mm_rr(.Pmaddubsw, 0x0000_0000_0000_0203u64, 0x0000_0000_0000_FF04u64, 10u64)
+        check_mm_rr(.Pmuludq, 0xFFFF_FFFF_0001_0000u64, 0xFFFF_FFFF_0001_0000u64, 0x0000_0001_0000_0000u64)
+        check_mm_rr(.Psadbw, 0x0000_0000_0000_0502u64, 0x0000_0000_0000_010Au64, 12u64)
+        check_mm_rr(.Pabsb, 0u64, 0x0000_0000_0000_80FEu64, 0x0000_0000_0000_8002u64)
+        check_mm_rr(.Pabsw, 0u64, 0x0000_0000_8000_FFFDu64, 0x0000_0000_8000_0003u64)
+        check_mm_rr(.Pabsd, 0u64, 0xFFFF_FFFCu64 | (0x8000_0000u64 << 32), 4u64 | (0x8000_0000u64 << 32))
+        check_mm_rr(.Phaddw, 0x0004_0003_0002_0001u64, 0x0008_0007_0006_0005u64, 0x000F_000B_0007_0003u64)
+        check_mm_rr(.Phsubw, 0x0002_0005_0001_0004u64, 0x0001_0003_0004_0002u64, 0x0002_FFFE_0003_0003u64)
+        check_mm_rr(.Phaddsw, 0x7FFF_7FFF_0000_0000u64, 0x8000_8000_0000_0000u64, 0x8000_0000_7FFF_0000u64)
+        check_mm_rr(.Phsubsw, 0x8000_7FFF_0000_0000u64, 0x7FFF_8000_0000_0000u64, 0x8000_0000_7FFF_0000u64)
+        check_mm_rr(.Phaddd, 10u64 | (20u64 << 32), 30u64 | (40u64 << 32), 30u64 | (70u64 << 32))
+        check_mm_rr(.Phsubd, 20u64 | (5u64 << 32), 3u64 | (10u64 << 32), 15u64 | (0xFFFF_FFF9u64 << 32))
+        check_mm_rr(.Pshufb, 0x0706_0504_0302_0100u64, 0x8008_0706_0001_0203u64, 0x0000_0706_0001_0203u64)
+        check_mm_rr(.Psllw, 0x0001_8001u64, 1u64, 0x0002_0002u64)
+        check_mm_rr(.Psrlw, 0x8002_0004u64, 1u64, 0x4001_0002u64)
+        check_mm_rr(.Psraw, 0x8002_0004u64, 1u64, 0xC001_0002u64)
+        check_mm_rr(.Pslld, 0x8000_0001u64 | (1u64 << 32), 2u64, 4u64 | (4u64 << 32))
+        check_mm_rr(.Psrld, 0x8000_0004u64, 2u64, 0x2000_0001u64)
+        check_mm_rr(.Psrad, 0x8000_0004u64, 2u64, 0xE000_0001u64)
+        check_mm_rr(.Psllq, 1u64, 64u64, 0u64)
+        check_mm_rr(.Psrlq, 0x8000_0000_0000_0000u64, 63u64, 1u64)
+
+        // Shifts with imm8, `palignr`, `movd`, `movq`, `pinsrw`, `pextrw`, `pmovmskb`, and `punpcklbw` m32.
+        x87.write_mmx(0u8, 0x0002u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Psllw, op_r(.MM0), op_i8(16u8))) == .Handled
+        assert x87.read_mmx(0u8) == 0u64
+        x87.write_mmx(0u8, 0x0F0E_0D0C_0B0A_0908u64)
+        x87.write_mmx(1u8, 0x0706_0504_0302_0100u64)
+        assert run_x87(mut cpu, mut x87, mk3(.Palignr, op_r(.MM0), op_r(.MM1), op_i8(3u8))) == .Handled
+        assert x87.read_mmx(0u8) == 0x0A09_0807_0605_0403u64
+        cpu.write_gpr(.RAX, 0x1122_3344_5566_7788u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Movd, op_r(.MM2), op_r(.EAX))) == .Handled
+        assert x87.read_mmx(2u8) == 0x5566_7788u64
+        assert run_x87(mut cpu, mut x87, mk2(.Movq, op_r(.MM2), op_r(.RAX))) == .Handled
+        assert x87.read_mmx(2u8) == 0x1122_3344_5566_7788u64
+        assert run_x87(mut cpu, mut x87, mk2(.Movq, op_r(.MM3), op_r(.MM2))) == .Handled
+        assert run_x87(mut cpu, mut x87, mk2(.Movd, op_r(.EBX), op_r(.MM3))) == .Handled
+        assert cpu.read_gpr(.RBX) == 0x5566_7788u64
+        assert run_x87(mut cpu, mut x87, mk2(.Movq, op_r(.RCX), op_r(.MM3))) == .Handled
+        assert cpu.read_gpr(.RCX) == 0x1122_3344_5566_7788u64
+        assert run_x87(mut cpu, mut x87, mk3(.Pinsrw, op_r(.MM3), op_r(.EBX), op_i8(2u8))) == .Handled
+        assert x87.read_mmx(3u8) == 0x1122_7788_5566_7788u64
+        assert run_x87(mut cpu, mut x87, mk3(.Pextrw, op_r(.RDX), op_r(.MM3), op_i8(3u8))) == .Handled
+        assert cpu.read_gpr(.RDX) == 0x1122u64
+        x87.write_mmx(4u8, 0x8001_FF7F_8000_00FFu64)
+        assert run_x87(mut cpu, mut x87, mk2(.Pmovmskb, op_r(.RSI), op_r(.MM4))) == .Handled
+        assert cpu.read_gpr(.RSI) == 0b1010_1001u64
+
+        // Unaligned 4-byte memory read at `base + 1` (plus `Movd`/`Movq` mem store).
+        port_guest_mem.wr_u32(base + 1u64, 0x1413_1211u32)?
+        cpu.write_gpr(.RDI, base + 1u64)
+        x87.write_mmx(5u8, 0x0403_0201u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Punpcklbw, op_r(.MM5), op_mb(.RDI, 4u8))) == .Handled
+        assert x87.read_mmx(5u8) == 0x1404_1303_1202_1101u64
+        assert run_x87(mut cpu, mut x87, mk2(.Movq, op_mb(.RDI, 8u8), op_r(.MM5))) == .Handled
+        assert port_guest_mem.rd_u64(base + 1u64)? == 0x1404_1303_1202_1101u64
+
+        // `step_x87` rejects XMM operands on shared mnemonics.
+        assert run_x87(mut cpu, mut x87, mk2(.Paddb, op_r(.XMM0), op_r(.XMM1))) == .Unimplemented
+    }
+}

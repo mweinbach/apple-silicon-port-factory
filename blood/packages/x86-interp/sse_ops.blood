@@ -645,9 +645,9 @@ pub fn exec_sse(
     }
 }
 
-/// Return `true` iff `mn` is an x87 FPU or legacy MMX mnemonic handled by
+/// Return `true` iff `mn` is an x87 FPU or legacy MMX-exclusive mnemonic handled by
 /// `x86_x87_sse.step_x87` (`Wait` and legacy x87 NOPs are handled in `exec_int_detail`).
-priv fn is_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+pub fn is_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     match mn {
         .Fnop | .Fninit | .Finit | .Fnclex | .Fclex
         | .Fldcw | .Fnstcw | .Fstcw | .Fnstsw | .Fstsw
@@ -659,7 +659,7 @@ priv fn is_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
         | .Movntq | .Maskmovq | .Pshufw
         | .Fincstp | .Fdecstp | .Ffree | .Ffreep
         | .Fldz | .Fld1 | .Fldpi | .Fldl2t | .Fldl2e | .Fldlg2 | .Fldln2
-        | .Fld | .Fild | .Fst | .Fstp | .Fist | .Fistp | .Fisttp | .Fxch
+        | .Fld | .Fild | .Fst | .Fstp | .Fstpnce | .Fist | .Fistp | .Fisttp | .Fxch
         | .Fcmovb | .Fcmove | .Fcmovbe | .Fcmovu
         | .Fcmovnb | .Fcmovne | .Fcmovnbe | .Fcmovnu
         | .Fadd | .Faddp | .Fiadd | .Fsub | .Fsubp | .Fisub | .Fsubr | .Fsubrp | .Fisubr
@@ -705,13 +705,28 @@ priv fn exec_avx512_on_state(
     }
 }
 
+/// Return `true` iff `insn` references an `MM0..MM7` register operand (covers
+/// the 76 shared-mnemonic legacy 64-bit MMX instructions alongside MMX-exclusive ops).
+pub fn is_mmx_insn(insn: x86_ir.DecodedInsn) -> bool {
+    (insn.op_count > 0u8 && insn.op(0u8).kind == .Reg && insn.op(0u8).reg.is_mm())
+        || (insn.op_count > 1u8 && insn.op(1u8).kind == .Reg && insn.op(1u8).reg.is_mm())
+}
+
+/// Return `true` iff `insn` requires `X87State` to execute (x87, xstate, or MMX).
+pub fn uses_x87_state(insn: x86_ir.DecodedInsn) -> bool {
+    if insn.is_vex() || insn.is_evex() {
+        return false
+    }
+    is_x87_mnemonic(insn.mnemonic) || is_xstate_mnemonic(insn.mnemonic) || is_mmx_insn(insn)
+}
+
 priv fn exec_x87_on_state(
     mut cpu: x86_cpu.Cpu,
     mut x87: x86_cpu.X87State,
     insn: x86_ir.DecodedInsn,
     ctx: InterpCtx,
 ) -> SseStep needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    if insn.is_vex() || insn.is_evex() || !is_x87_mnemonic(insn.mnemonic) {
+    if insn.is_vex() || insn.is_evex() || (!is_x87_mnemonic(insn.mnemonic) && !is_mmx_insn(insn)) {
         return .Unhandled
     }
     let res = x86_x87_sse.step_x87(mut cpu, mut x87, insn) { c, m, ab, nip =>

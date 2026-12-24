@@ -956,3 +956,87 @@ test "audit 142 mutex abandoned heap oom slab vfs utf8 symlink strings overflow 
         srw.release_shared()?
     }
 }
+
+test "vfs dir cache hit, invalidation on create/rename/delete, and bound" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/SubDir")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.txt", b"s")?
+        std.sys.Fs.write("/root/SubDir/Alpha.TXT", b"a")?
+        std.sys.Fs.symlink("/outside/secret.txt", "/root/SubDir/escape.txt")?
+
+        let vfs = Vfs.new(VfsConfig { drive_c: "/root", cwd_win: "C:\\", game_dir: .None })?
+        assert vfs.dir_cache_len() == 0u64
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\alpha.txt")? == "/root/SubDir/Alpha.TXT"
+        assert vfs.dir_cache_len() == 2u64
+        // Missing file preserves caller casing without adding a nonexistent dir.
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\Missing.Dat")? == "/root/SubDir/Missing.Dat"
+        assert vfs.dir_cache_len() == 2u64
+        // Symlink escape is still blocked even when parent dir is cached.
+        assert_vfs_err(try vfs.resolve_case_insensitive_cached("C:\\subdir\\escape.txt"), .EscapesRoot)
+
+        // Create + invalidate_path.
+        std.sys.Fs.write("/root/SubDir/Beta.BIN", b"b")?
+        // On MemFs (zero stat stamp), stale cache returns caller casing until invalidated.
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\beta.bin")? == "/root/SubDir/beta.bin"
+        vfs.invalidate_path("/root/SubDir/Beta.BIN")
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\beta.bin")? == "/root/SubDir/Beta.BIN"
+
+        // Rename + invalidate_path.
+        std.sys.Fs.rename("/root/SubDir/Beta.BIN", "/root/SubDir/Gamma.BIN")?
+        vfs.invalidate_path("/root/SubDir/Beta.BIN")
+        vfs.invalidate_path("/root/SubDir/Gamma.BIN")
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\gamma.bin")? == "/root/SubDir/Gamma.BIN"
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\beta.bin")? == "/root/SubDir/beta.bin"
+
+        // Delete + invalidate_win_path + invalidate_dir.
+        std.sys.Fs.remove("/root/SubDir/Gamma.BIN")?
+        vfs.invalidate_win_path("C:\\SubDir\\Gamma.BIN")
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\gamma.bin")? == "/root/SubDir/gamma.bin"
+        vfs.invalidate_dir("/root/SubDir")
+        assert vfs.resolve_case_insensitive_cached("C:\\subdir\\alpha.txt")? == "/root/SubDir/Alpha.TXT"
+
+        // `add_mount` and `clear_dir_cache` flush cached entries.
+        vfs.add_mount("D:\\", "/root/SubDir")?
+        assert vfs.dir_cache_len() == 0u64
+
+        // Bounded capacity (`VFS_DIR_CACHE_MAX_DIRS == 4096`).
+        assert VFS_DIR_CACHE_MAX_DIRS == 4096u64
+        for i in 0u64..4110u64 {
+            std.sys.Fs.make_dir_all("/root/d_$i")?
+        }
+        vfs.clear_dir_cache()
+        for i in 0u64..4110u64 {
+            let _ = vfs.resolve_case_insensitive_cached("C:\\d_$i\\x")?
+        }
+        assert vfs.dir_cache_len() == VFS_DIR_CACHE_MAX_DIRS
+        vfs.clear_dir_cache()
+        assert vfs.dir_cache_len() == 0u64
+    }
+
+    // Real TempDir: verify stat-stamp auto-invalidation on create/rename/delete.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("win32_rt_base_vfs_cache_")?
+        let root = tmp.path().clone()
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "Sub"))?
+            std.sys.write_text(std.path.join(root, "Sub/One.TXT"), "1")?
+            let vfs = Vfs.new(VfsConfig { drive_c: root.clone(), cwd_win: "C:\\", game_dir: .None })?
+            assert vfs.resolve_case_insensitive_cached("C:\\sub\\one.txt")? == std.path.join(root, "Sub/One.TXT")
+            std.sys.write_text(std.path.join(root, "Sub/Two.TXT"), "2")?
+            assert vfs.resolve_case_insensitive_cached("C:\\sub\\two.txt")? == std.path.join(root, "Sub/Two.TXT")
+            std.sys.Fs.rename(std.path.join(root, "Sub/Two.TXT"), std.path.join(root, "Sub/Three.TXT"))?
+            assert vfs.resolve_case_insensitive_cached("C:\\sub\\three.txt")? == std.path.join(root, "Sub/Three.TXT")
+            std.sys.Fs.remove(std.path.join(root, "Sub/Three.TXT"))?
+            assert vfs.resolve_case_insensitive_cached("C:\\sub\\three.txt")? == std.path.join(root, "Sub/three.txt")
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            VfsError.EmptyPath | VfsError.InvalidPath | VfsError.EscapesRoot
+            | VfsError.UnsupportedPath | VfsError.UnmountedDrive { .. }
+            | VfsError.InvalidMountRoot | VfsError.Io => false
+        }
+        tmp.close()?
+        assert ok
+    }
+}

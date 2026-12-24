@@ -1334,3 +1334,73 @@ test "avx horizontal dot-product masked-mov phaddsw phminposuw and mpsadbw" {
         free_page(base, len)?
     }
 }
+
+test "avx-vnni vex 128/256 and vaes/vpclmulqdq 256" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+
+        // `vpdpbusd` / `vpdpbusds`: unsigned bytes * signed bytes + i32 acc.
+        // Lane 0: 1000 + (200 * -3) + (255 * -1) + (10 * 2) + (5 * 4) = 1000 - 600 - 255 + 20 + 20 = 185.
+        // Lane 1: 0x7FFF_FFFF + 10 -> wraps to 0x8000_0009 (vpdpbusd) / saturates to 0x7FFF_FFFF (vpdpbusds).
+        // Lane 2: 0x8000_0000 - 10 -> wraps to 0x7FFF_FFF6 / saturates to 0x8000_0000.
+        let a_lo = 0x050A_FFC8u64 | (0x0000_000Au64 << 32)
+        let a_hi = 0x0000_000Au64
+        let b_lo = 0x0402_FFFDu64 | (0x0000_0001u64 << 32)
+        let b_hi = 0x0000_00FFu64
+        let acc = Ymm.new(1000u64 | (0x7FFF_FFFFu64 << 32), 0x8000_0000u64, 0xDEAD_BEEFu64, 0xCAFE_BABEu64)
+        write_ymm(mut cpu, 0u8, acc)
+        write_ymm(mut cpu, 1u8, Ymm.new(a_lo, a_hi, 0x0000_0002u64, 0u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(b_lo, b_hi, 0x0000_0003u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vpdpbusd, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(185u64 | (0x8000_0009u64 << 32), 0x7FFF_FFF6u64, 0u64, 0u64)
+
+        write_ymm(mut cpu, 0u8, Ymm.new(1000u64 | (0x7FFF_FFFFu64 << 32), 0x8000_0000u64, 10u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vpdpbusds, r(.YMM0), r(.YMM1), r(.YMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(185u64 | (0x7FFF_FFFFu64 << 32), 0x8000_0000u64, 16u64, 0u64)
+
+        // `vpdpwssd` / `vpdpwssds`: signed words * signed words + i32 acc (unaligned 32-byte mem).
+        // Lane 0: 0x7FFF_FFFF + (-32768)*(-32768) = 0x7FFF_FFFF + 0x4000_0000.
+        let unaligned = base + 3u64
+        port_guest_mem.wr_u64(unaligned, 0x0000_8000u64 | (0x0000_0002u64 << 32))?
+        port_guest_mem.wr_u64(unaligned + 8u64, 0u64)?
+        port_guest_mem.wr_u64(unaligned + 16u64, 0x0004_FFFDu64)?
+        port_guest_mem.wr_u64(unaligned + 24u64, 0u64)?
+        cpu.write_gpr(.RDI, unaligned)
+        write_ymm(mut cpu, 1u8, Ymm.new(0x0000_8000u64 | (0x0000_FFFBu64 << 32), 0u64, 0x0002_0005u64, 0u64))
+        write_ymm(mut cpu, 0u8, Ymm.new(0x7FFF_FFFFu64 | (100u64 << 32), 0u64, 100u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vpdpwssd, r(.YMM0), r(.YMM1), mb(.RDI, 32u8))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(0xBFFF_FFFFu64 | (90u64 << 32), 0u64, 93u64, 0u64)
+        write_ymm(mut cpu, 0u8, Ymm.new(0x7FFF_FFFFu64 | (0x8000_0000u64 << 32), 0u64, 100u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vpdpwssds, r(.YMM0), r(.YMM1), mb(.RDI, 32u8))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(0x7FFF_FFFFu64 | (0x8000_0000u64 << 32), 0u64, 93u64, 0u64)
+
+        // 256-bit VEX VAES (`vaesenc`/`vaesenclast`/`vaesdec`/`vaesdeclast`) match independent 128-bit lanes.
+        let s_lo = Xmm.new(0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64)
+        let s_hi = Xmm.new(0x1122_3344_5566_7788u64, 0x99AA_BBCC_DDEE_FF00u64)
+        let k_lo = Xmm.new(0x0F1E_2D3C_4B5A_6978u64, 0x8796_A5B4_C3D2_E1F0u64)
+        let k_hi = Xmm.new(0xA5A5_5A5A_1234_5678u64, 0x9ABC_DEF0_3333_CCCCu64)
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(s_lo, s_hi))
+        write_ymm(mut cpu, 2u8, Ymm.from_xmm(k_lo, k_hi))
+        assert step_avx(mut cpu, mk3(.Vaesenc, r(.YMM0), r(.YMM1), r(.YMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_xmm(aesenc_128(s_lo, k_lo), aesenc_128(s_hi, k_hi))
+        assert step_avx(mut cpu, mk3(.Vaesenclast, r(.YMM0), r(.YMM1), r(.YMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_xmm(aesenclast_128(s_lo, k_lo), aesenclast_128(s_hi, k_hi))
+        assert step_avx(mut cpu, mk3(.Vaesdec, r(.YMM0), r(.YMM1), r(.YMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_xmm(aesdec_128(s_lo, k_lo), aesdec_128(s_hi, k_hi))
+        assert step_avx(mut cpu, mk3(.Vaesdeclast, r(.YMM0), r(.YMM1), r(.YMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_xmm(aesdeclast_128(s_lo, k_lo), aesdeclast_128(s_hi, k_hi))
+
+        // 256-bit `vpclmulqdq` across all 4 selectors.
+        let sels: [u8; 4] = [0x00u8, 0x01u8, 0x10u8, 0x11u8]
+        for i in 0u64..4u64 {
+            let sel = sels[i]
+            assert step_avx(mut cpu, mk4(.Vpclmulqdq, r(.YMM0), r(.YMM1), r(.YMM2), i8op(sel))) == .Handled
+            assert read_ymm(cpu, 0u8) == Ymm.from_xmm(pclmulqdq_128(s_lo, k_lo, sel), pclmulqdq_128(s_hi, k_hi, sel))
+        }
+        // Legacy non-VEX `aesenc` / `pclmulqdq` reject `YMM`.
+        assert step_avx(mut cpu, mk2(.Aesenc, r(.YMM0), r(.YMM1))) == .Unimplemented
+        assert step_avx(mut cpu, mk3(.Pclmulqdq, r(.YMM0), r(.YMM1), i8op(0u8))) == .Unimplemented
+    }
+}

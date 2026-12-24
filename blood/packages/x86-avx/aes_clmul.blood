@@ -222,15 +222,20 @@ priv fn exec_aes_clmul(
         _ => insn.is_vex()
     }
     let require_align = !is_vex
-    let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+    let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+    if !is_vex && w.is_256() {
+        return .Unimplemented
+    }
     match mn {
         .Aesimc | .Vaesimc => {
+            if w.is_256() { return .Unimplemented }
             let s_opt = read_xmm_or_mem(cpu, insn, 1u8, require_align, next_ip, cfg) catch { f => return .Fault(f) }
             let .Some(s) = s_opt else { return .Unimplemented }
             write_xmm_mode(mut cpu, d, aesimc_128(s), is_vex)
             .Handled
         }
         .Aeskeygenassist | .Vaeskeygenassist => {
+            if w.is_256() { return .Unimplemented }
             let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
             let s_opt = read_xmm_or_mem(cpu, insn, 1u8, require_align, next_ip, cfg) catch { f => return .Fault(f) }
             let .Some(s) = s_opt else { return .Unimplemented }
@@ -239,28 +244,46 @@ priv fn exec_aes_clmul(
         }
         .Pclmulqdq | .Vpclmulqdq => {
             let (s1_op, s2_op, imm_op) = if is_vex { (1u8, 2u8, 3u8) } else { (0u8, 1u8, 2u8) }
-            let .Some(s1_idx) = reg_xmm_op(insn, s1_op) else { return .Unimplemented }
+            let .Some((s1_idx, w1)) = reg_vec_op(insn, s1_op) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
             let .Some(imm) = read_imm8(insn, imm_op) else { return .Unimplemented }
-            let s2_opt = read_xmm_or_mem(cpu, insn, s2_op, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let s2_opt = read_vec_op(cpu, insn, s2_op, w, require_align, next_ip, cfg) catch { f => return .Fault(f) }
             let .Some(s2) = s2_opt else { return .Unimplemented }
-            let out = pclmulqdq_128(read_xmm(cpu, s1_idx), s2, imm)
-            write_xmm_mode(mut cpu, d, out, is_vex)
+            let s1 = read_vec_reg(cpu, s1_idx, w)
+            let lo = pclmulqdq_128(s1.lo_xmm(), s2.lo_xmm(), imm)
+            if w.is_256() {
+                let hi = pclmulqdq_128(s1.hi_xmm(), s2.hi_xmm(), imm)
+                write_ymm(mut cpu, d, Ymm.from_xmm(lo, hi))
+            } else {
+                write_xmm_mode(mut cpu, d, lo, is_vex)
+            }
             .Handled
         }
         .Aesenc | .Vaesenc | .Aesenclast | .Vaesenclast
         | .Aesdec | .Vaesdec | .Aesdeclast | .Vaesdeclast => {
             let (s1_op, s2_op) = if is_vex { (1u8, 2u8) } else { (0u8, 1u8) }
-            let .Some(s1_idx) = reg_xmm_op(insn, s1_op) else { return .Unimplemented }
-            let s2_opt = read_xmm_or_mem(cpu, insn, s2_op, require_align, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((s1_idx, w1)) = reg_vec_op(insn, s1_op) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, s2_op, w, require_align, next_ip, cfg) catch { f => return .Fault(f) }
             let .Some(s2) = s2_opt else { return .Unimplemented }
-            let st = read_xmm(cpu, s1_idx)
-            let out = match mn {
-                .Aesenc | .Vaesenc => aesenc_128(st, s2)
-                .Aesenclast | .Vaesenclast => aesenclast_128(st, s2)
-                .Aesdec | .Vaesdec => aesdec_128(st, s2)
-                _ => aesdeclast_128(st, s2)
+            let st = read_vec_reg(cpu, s1_idx, w)
+            let lo = match mn {
+                .Aesenc | .Vaesenc => aesenc_128(st.lo_xmm(), s2.lo_xmm())
+                .Aesenclast | .Vaesenclast => aesenclast_128(st.lo_xmm(), s2.lo_xmm())
+                .Aesdec | .Vaesdec => aesdec_128(st.lo_xmm(), s2.lo_xmm())
+                _ => aesdeclast_128(st.lo_xmm(), s2.lo_xmm())
             }
-            write_xmm_mode(mut cpu, d, out, is_vex)
+            if w.is_256() {
+                let hi = match mn {
+                    .Aesenc | .Vaesenc => aesenc_128(st.hi_xmm(), s2.hi_xmm())
+                    .Aesenclast | .Vaesenclast => aesenclast_128(st.hi_xmm(), s2.hi_xmm())
+                    .Aesdec | .Vaesdec => aesdec_128(st.hi_xmm(), s2.hi_xmm())
+                    _ => aesdeclast_128(st.hi_xmm(), s2.hi_xmm())
+                }
+                write_ymm(mut cpu, d, Ymm.from_xmm(lo, hi))
+            } else {
+                write_xmm_mode(mut cpu, d, lo, is_vex)
+            }
             .Handled
         }
         _ => .Unimplemented

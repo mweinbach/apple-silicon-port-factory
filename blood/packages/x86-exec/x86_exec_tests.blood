@@ -4693,3 +4693,70 @@ test "fast loop differential parity across all 12 kernels and edge cases" {
         assert eng.fast_loop_stats().loop_iters >= 998u64
     }
 }
+
+test "x87 lazy attach 37 mnemonics, mmx lazy attach, avx512 cache miss, and peek_hit" {
+    provide { port_guest_mem.GuestMemSys } {
+        let missing_37: [x86_ir.Mnemonic; 38] = [
+            .Fldenv, .Fnstenv, .Fstenv, .Frstor, .Fnsave, .Fsave, .Fbld, .Fbstp,
+            .Emms, .Femms, .Cvtps2pi, .Cvttps2pi, .Cvtpd2pi, .Cvttpd2pi,
+            .Cvtpi2ps, .Cvtpi2pd, .Movdq2q, .Movq2dq, .Movntq, .Maskmovq, .Pshufw,
+            .Fxsave, .Fxsave64, .Fxrstor, .Fxrstor64,
+            .Xsave, .Xsave64, .Xsaveopt, .Xsaveopt64,
+            .Xsavec, .Xsavec64, .Xsaves, .Xsaves64,
+            .Xrstor, .Xrstor64, .Xrstors, .Xrstors64,
+            .Fstpnce,
+        ]
+        for i in 0u64..38u64 {
+            assert is_x87_mnemonic_exec(missing_37[i])
+        }
+        assert !is_x87_mnemonic_exec(.Add) && !is_x87_mnemonic_exec(.Paddb)
+
+        let (pg, plen) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(pg, plen) }
+        let (spg, slen) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(spg, slen) }
+        let rsp_top = (spg + slen - 64u64) & (std.u64.MAX ^ 15u64)
+
+        // Lazy attach on `emms; ret` and on shared MMX `movd mm0, ecx; paddb mm0, mm0; movd eax, mm0; emms; ret`.
+        let p_emms = pg
+        port_guest_mem.write_from(p_emms, [0x0Fu8, 0x77u8, 0xC3u8])?
+        let p_mmx = pg + 0x10u64
+        port_guest_mem.write_from(p_mmx, [0x0Fu8, 0x6Eu8, 0xC1u8, 0x0Fu8, 0xFCu8, 0xC0u8, 0x0Fu8, 0x7Eu8, 0xC0u8, 0x0Fu8, 0x77u8, 0xC3u8])?
+        // `fxsave [rcx]; ret` (rcx aligned to 16 bytes at `pg + 0x200`).
+        let p_fxs = pg + 0x30u64
+        port_guest_mem.write_from(p_fxs, [0x0Fu8, 0xAEu8, 0x01u8, 0xC3u8])?
+
+        let eng = ExecEngine.new()
+        defer { let _ = try eng.close() }
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, rsp_top)
+        assert eng.call_guest_no_hooks(mut cpu, p_emms, GuestArgs.empty(), 16u64)? is .Returned { .. }
+        let eng2 = ExecEngine.new()
+        defer { let _ = try eng2.close() }
+        cpu.reset()
+        cpu.write_gpr(.RSP, rsp_top)
+        assert eng2.call_guest_no_hooks(mut cpu, p_mmx, GuestArgs.regs(0x0102_0304u64, 0u64, 0u64, 0u64), 32u64)?
+            is .Returned { rax: 0x0204_0608u64, .. }
+        let eng3 = ExecEngine.new()
+        defer { let _ = try eng3.close() }
+        cpu.reset()
+        cpu.write_gpr(.RSP, rsp_top)
+        assert eng3.call_guest_no_hooks(mut cpu, p_fxs, GuestArgs.regs(pg + 0x200u64, 0u64, 0u64, 0u64), 16u64)? is .Returned { .. }
+
+        // `is_avx512_at` decodes on cache miss even when `cache.capacity() > 0`.
+        let p_evex = pg + 0x40u64
+        // `vpdpbusd zmm1, zmm2, zmm3` (EVEX): `62 f2 6d 48 50 cb`
+        port_guest_mem.write_from(p_evex, [0x62u8, 0xF2u8, 0x6Du8, 0x48u8, 0x50u8, 0xCBu8])?
+        let cache = DecodeCache.with_capacity(16u64)
+        assert cache.capacity() == 16u64
+        assert is_avx512_at(cache, p_evex, .Vpdpbusd, plen)
+        assert !is_avx512_at(cache, p_emms, .Emms, plen)
+
+        // `peek_hit` does not bump `misses` on miss and bumps `hits` on hit.
+        assert cache.peek_hit(p_emms).is_none()
+        assert cache.stats().misses == 0u64 && cache.stats().hits == 0u64
+        let _ = cache.decode_guest(p_emms)?
+        assert cache.peek_hit(p_emms).is_some()
+        assert cache.stats().hits == 1u64
+    }
+}

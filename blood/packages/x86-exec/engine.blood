@@ -515,26 +515,30 @@ priv enum HostDispatch {
     Anchored { callback: std.ffi.CFn<fn(u64) -> ()>, user_ctx: u64 }
 }
 
-/// Mirror `x86_interp/sse_ops.blood`'s `is_x87_mnemonic` (private there) so
-/// `exec_loop_body` can lazily attach `X87State` only on the first x87 instruction.
+/// Delegate directly to `x86_interp` so `exec_loop_body`'s lazy `X87State`
+/// attach can never drift out of sync with x87, MMX-exclusive, or xstate ops.
 priv fn is_x87_mnemonic_exec(mn: x86_ir.Mnemonic) -> bool {
-    match mn {
-        .Fnop | .Fninit | .Finit | .Fnclex | .Fclex
-        | .Fldcw | .Fnstcw | .Fstcw | .Fnstsw | .Fstsw
-        | .Fincstp | .Fdecstp | .Ffree | .Ffreep
-        | .Fldz | .Fld1 | .Fldpi | .Fldl2t | .Fldl2e | .Fldlg2 | .Fldln2
-        | .Fld | .Fild | .Fst | .Fstp | .Fist | .Fistp | .Fisttp | .Fxch
-        | .Fcmovb | .Fcmove | .Fcmovbe | .Fcmovu
-        | .Fcmovnb | .Fcmovne | .Fcmovnbe | .Fcmovnu
-        | .Fadd | .Faddp | .Fiadd | .Fsub | .Fsubp | .Fisub | .Fsubr | .Fsubrp | .Fisubr
-        | .Fmul | .Fmulp | .Fimul | .Fdiv | .Fdivp | .Fidiv | .Fdivr | .Fdivrp | .Fidivr
-        | .Fchs | .Fabs | .Fsqrt | .Frndint | .Fscale | .Fxtract | .Fprem | .Fprem1
-        | .Fsin | .Fcos | .Fsincos | .Fptan | .Fpatan | .F2xm1 | .Fyl2x | .Fyl2xp1
-        | .Ftst | .Fxam
-        | .Fcom | .Fcomp | .Fcompp | .Fucom | .Fucomp | .Fucompp | .Ficom | .Ficomp
-        | .Fcomi | .Fcomip | .Fucomi | .Fucomip => true
-        _ => false
+    x86_interp.is_x87_mnemonic(mn) || x86_interp.is_xstate_mnemonic(mn)
+}
+
+priv fn is_x87_or_mmx_at(
+    cache: DecodeCache,
+    rip: u64,
+    mnemonic: x86_ir.Mnemonic,
+    page_sz: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if is_x87_mnemonic_exec(mnemonic) {
+        return true
     }
+    if cache.peek(rip) is .Some(ins) {
+        return x86_interp.uses_x87_state(ins)
+    }
+    if rip != 0u64 {
+        if (try fetch_and_decode_guest(rip, page_sz)) is .Ok(ins) {
+            return x86_interp.uses_x87_state(ins)
+        }
+    }
+    false
 }
 
 priv fn is_avx512_at(
@@ -549,7 +553,7 @@ priv fn is_avx512_at(
     if cache.peek(rip) is .Some(ins) {
         return x86_avx512.is_avx512_or_xop(ins)
     }
-    if cache.capacity() == 0u64 && rip != 0u64 {
+    if rip != 0u64 {
         if (try fetch_and_decode_guest(rip, page_sz)) is .Ok(ins) {
             return x86_avx512.is_avx512_or_xop(ins)
         }
@@ -882,7 +886,7 @@ priv fn exec_loop_body(
                 // Lazily attach `engine.x87` / `engine.avx512` on the first x87 or
                 // AVX-512/XOP instruction so integer/SSE/AVX calls copy 0 bytes of
                 // unused coprocessor state.
-                if !attached_x87 && cpu.jx.x87_state == 0u64 && is_x87_mnemonic_exec(mnemonic) {
+                if !attached_x87 && cpu.jx.x87_state == 0u64 && is_x87_or_mmx_at(engine.cache, rip, mnemonic, page_sz) {
                     let x87_addr = slot + CALL_SLOT_OFF_X87
                     try {
                         x86_interp.write_x87_raw(x87_addr, engine.x87)?

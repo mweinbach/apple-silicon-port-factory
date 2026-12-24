@@ -22,6 +22,8 @@ pub const ENV_TRANSLATOR_HOME: str = "TRANSLATOR_HOME"
 pub const ENV_LEGACY_DRIVE_C: str = "AW2_DRIVE_C"
 /// Default Windows mount point used when `VfsConfig.game_dir` is `.Some(...)`.
 pub const DEFAULT_GAME_MOUNT_WIN: str = "C:\\Game"
+/// Maximum number of host directories retained in a `Vfs` case-insensitive directory cache.
+pub const VFS_DIR_CACHE_MAX_DIRS: u64 = 4096
 
 /// Errors returned by VFS normalization, mount configuration, and resolution.
 @derive(Copy, Eq, Show)
@@ -133,11 +135,65 @@ pub struct VfsMount {
     pub host_root: str
 }
 
+@derive(Copy, Eq)
+priv struct DirStamp {
+    dev: u64
+    inode: u64
+    inode_hi: u64
+    len: u64
+    modified_ns: i64
+    changed_ns: i64
+    mode: u16
+}
+
+priv fn dir_stamp_empty() -> DirStamp {
+    DirStamp { dev: 0u64, inode: 0u64, inode_hi: 0u64, len: 0u64, modified_ns: 0i64, changed_ns: 0i64, mode: 0u16 }
+}
+
+priv fn dir_stamp_of(st: std.sys.Stat) -> DirStamp {
+    DirStamp {
+        dev: st.dev
+        inode: st.inode
+        inode_hi: st.inode_hi
+        len: st.len
+        modified_ns: st.modified.ns
+        changed_ns: st.changed.ns
+        mode: st.mode
+    }
+}
+
+priv fn dir_stamp_is_reliable(s: DirStamp) -> bool {
+    s.mode != 0u16 || s.dev != 0u64 || s.modified_ns != 0i64 || s.changed_ns != 0i64
+}
+
+priv struct DirCacheEntry {
+    stamp: DirStamp
+    exact: Map<str, std.sys.FileKind>
+    lower: Map<str, (str, std.sys.FileKind)>
+}
+
+priv struct VfsDirCache {
+    dirs: Map<str, DirCacheEntry>
+    order: Vec<str>
+    order_head: u64
+    canon_roots: Map<str, (str, DirStamp)>
+}
+
+priv fn vfs_dir_cache_new() -> VfsDirCache {
+    VfsDirCache {
+        dirs: Map.new()
+        order: Vec.new()
+        order_head: 0u64
+        canon_roots: Map.new()
+    }
+}
+
 /// Virtual Windows path translator and mount table.
 pub struct Vfs {
     priv config: VfsConfig
     priv cwd_win: str
     priv mounts: Vec<VfsMount>
+    priv dir_cache: VfsDirCache
 }
 
 priv fn is_sep(b: u8) -> bool {
@@ -150,6 +206,30 @@ priv fn is_ascii_alpha(b: u8) -> bool {
 
 priv fn ascii_upper_byte(b: u8) -> u8 {
     if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let has_upper = for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
 }
 
 /// Compare two UTF-8 strings for equality ignoring ASCII letter case.
@@ -398,7 +478,7 @@ pub fn Vfs.new(move config: VfsConfig) -> Vfs fails { VfsError } {
         let g_mount = make_mount(DEFAULT_GAME_MOUNT_WIN, gd)?
         insert_mount_sorted(mut mounts, move g_mount)
     }
-    Vfs { config, cwd_win: cwd, mounts }
+    Vfs { config, cwd_win: cwd, mounts, dir_cache: vfs_dir_cache_new() }
 }
 
 /// Add or replace a mount mapping `win_prefix` (e.g. `D:\` or `C:\Windows`) to `host_root`.
@@ -406,6 +486,7 @@ pub fn Vfs.new(move config: VfsConfig) -> Vfs fails { VfsError } {
 pub fn Vfs.add_mount(mut vfs: Vfs, win_prefix: str, host_root: str) fails { VfsError } {
     let mount = make_mount(win_prefix, host_root)?
     insert_mount_sorted(mut vfs.mounts, move mount)
+    vfs.clear_dir_cache()
 }
 
 /// Mount a single ASCII drive letter (`'A'`..=`'Z'` or `'a'`..=`'z'`) to `host_root`.
@@ -568,11 +649,189 @@ pub fn Vfs.resolve(vfs: Vfs, win_path: str) -> str fails { VfsError } {
     join_host_segments(m.host_root, rel_win)?
 }
 
+priv fn cache_clear(mut cache: VfsDirCache) {
+    if !cache.dirs.is_empty() {
+        cache.dirs = Map.new()
+    }
+    cache.order.clear()
+    cache.order_head = 0u64
+    if !cache.canon_roots.is_empty() {
+        cache.canon_roots = Map.new()
+    }
+}
+
+priv fn cache_evict_one(mut cache: VfsDirCache) {
+    while cache.order_head < cache.order.len() {
+        let key = cache.order[cache.order_head].clone()
+        cache.order_head += 1u64
+        if cache.dirs.remove(key).is_some() {
+            break
+        }
+    }
+    if cache.order_head >= VFS_DIR_CACHE_MAX_DIRS {
+        let kept: Vec<str> = Vec.with_capacity(cache.dirs.len() + 1u64)
+        let i = cache.order_head
+        let n = cache.order.len()
+        while i < n {
+            let k = cache.order[i].clone()
+            if cache.dirs.contains(k) {
+                kept.push(move k)
+            }
+            i += 1u64
+        }
+        cache.order = move kept
+        cache.order_head = 0u64
+    }
+}
+
+priv fn cache_resolve_canon_root(
+    mut cache: VfsDirCache,
+    host_root: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let cur_stat: Option<std.sys.Stat> = (try std.sys.Fs.stat(host_root)).ok()
+    if cache.canon_roots.lookup(host_root) is .Some((cached, stamp)) {
+        if !dir_stamp_is_reliable(stamp) {
+            return .Some(cached)
+        }
+        if cur_stat is .Some(st) && dir_stamp_of(st) == stamp {
+            return .Some(cached)
+        }
+        let _ = cache.canon_roots.remove(host_root)
+    }
+    match (try std.sys.Fs.resolve(host_root)) {
+        .Ok(r) => {
+            let canon = trim_trailing_posix_slashes(r)
+            let stamp = match cur_stat {
+                .Some(st) => dir_stamp_of(st)
+                .None => dir_stamp_empty()
+            }
+            cache.canon_roots.insert(host_root.clone(), (canon.clone(), stamp))
+            .Some(canon)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn entry_lookup_in_cache(
+    entry: DirCacheEntry,
+    seg: str,
+    seg_lower: str,
+) -> Option<(str, std.sys.FileKind)> from {} {
+    if entry.exact.lookup(seg) is .Some(kind) {
+        return .Some((seg.clone(), kind))
+    }
+    entry.lower.lookup(seg_lower)
+}
+
+/// Returns `.Some(.Some((name, kind)))` on match, `.Some(.None)` when `dir` exists
+/// but has no matching entry, and `.None` when `dir` could not be listed.
+priv fn cache_lookup_dir_entry(
+    mut cache: VfsDirCache,
+    dir: str,
+    seg: str,
+) -> Option<Option<(str, std.sys.FileKind)>> from {} needs { std.sys.Fs } {
+    let seg_lower = ascii_lower_str(seg)
+    let cur_lstat: Option<std.sys.Stat> = (try std.sys.Fs.lstat(dir)).ok()
+    let is_symlink_dir = cur_lstat is .Some(st) && st.kind == .Symlink
+    let cur_stat: Option<std.sys.Stat> = if is_symlink_dir {
+        (try std.sys.Fs.stat(dir)).ok()
+    } else {
+        cur_lstat
+    }
+    if cache.dirs.get_view(dir) is .Some(ent) {
+        if !dir_stamp_is_reliable(ent.stamp) {
+            return .Some(entry_lookup_in_cache(ent, seg, seg_lower))
+        }
+        if cur_stat is .Some(st) && st.kind == .Dir && dir_stamp_of(st) == ent.stamp {
+            return .Some(entry_lookup_in_cache(ent, seg, seg_lower))
+        }
+    }
+    let _ = cache.dirs.remove(dir)
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return .None
+    }
+    let exact: Map<str, std.sys.FileKind> = Map.new()
+    let lower: Map<str, (str, std.sys.FileKind)> = Map.new()
+    for entry in entries.view_of() {
+        let lk = ascii_lower_str(entry.name)
+        exact.insert(entry.name.clone(), entry.kind)
+        if !lower.contains(lk) {
+            lower.insert(move lk, (entry.name.clone(), entry.kind))
+        }
+    }
+    let stamp = match cur_stat {
+        .Some(st) => dir_stamp_of(st)
+        .None => dir_stamp_empty()
+    }
+    let cached = DirCacheEntry { stamp, exact, lower }
+    let matched = entry_lookup_in_cache(cached, seg, seg_lower)
+    if cache.dirs.len() >= VFS_DIR_CACHE_MAX_DIRS {
+        cache_evict_one(mut cache)
+    }
+    if cache.dirs.len() < VFS_DIR_CACHE_MAX_DIRS {
+        cache.dirs.insert(dir.clone(), move cached)
+        cache.order.push(dir.clone())
+    }
+    .Some(matched)
+}
+
+/// Remove the cached listing (if any) for host directory `host_dir`.
+pub fn Vfs.invalidate_dir(mut vfs: Vfs, host_dir: str) {
+    if host_dir.is_empty() {
+        return
+    }
+    let key = trim_trailing_posix_slashes(host_dir)
+    let _ = vfs.dir_cache.dirs.remove(key)
+    let _ = vfs.dir_cache.canon_roots.remove(key)
+}
+
+/// Invalidate cached listings affected by creating, deleting, or renaming `host_path`
+/// (removes both `host_path` itself and its parent directory).
+pub fn Vfs.invalidate_path(mut vfs: Vfs, host_path: str) {
+    if host_path.is_empty() {
+        return
+    }
+    let norm = trim_trailing_posix_slashes(host_path)
+    let _ = vfs.dir_cache.dirs.remove(norm)
+    let _ = vfs.dir_cache.canon_roots.remove(norm)
+    if (try std.path.parent(norm)) is .Ok(parent) && !parent.is_empty() {
+        let pnorm = trim_trailing_posix_slashes(parent)
+        let _ = vfs.dir_cache.dirs.remove(pnorm)
+    }
+}
+
+/// Invalidate cached listings affected by mutating Windows path `win_path`
+/// (its resolved host path and parent directory). No-op if `win_path` is invalid.
+pub fn Vfs.invalidate_win_path(mut vfs: Vfs, win_path: str) {
+    if (try vfs.resolve(win_path)) is .Ok(host_path) {
+        vfs.invalidate_path(host_path)
+    }
+}
+
+/// Discard all cached directory listings and canonical mount roots.
+pub fn Vfs.clear_dir_cache(mut vfs: Vfs) {
+    cache_clear(mut vfs.dir_cache)
+}
+
+/// Return the number of host directories currently stored in `vfs`'s directory cache.
+pub fn Vfs.dir_cache_len(vfs: Vfs) -> u64 {
+    vfs.dir_cache.dirs.len()
+}
+
 /// Translate `win_path` to a host POSIX path, scanning existing directories
 /// ASCII-case-insensitively so the returned path matches the true on-disk casing
 /// on both case-sensitive and case-insensitive host filesystems, and verifying
 /// via `std.sys.Fs.resolve` that no symlink escapes the mount root.
 /// Preserves the caller's casing for any non-existent trailing component.
+///
+/// For repeated lookups with a mutable `Vfs`, prefer `resolve_case_insensitive_cached`
+/// (bounded to `VFS_DIR_CACHE_MAX_DIRS` directories with `stat`-stamp validation and
+/// explicit `invalidate_*` hooks).
 pub fn Vfs.resolve_case_insensitive(vfs: Vfs, win_path: str) -> str needs { std.sys.Fs } fails { VfsError } {
     let (mount_idx, rel_win) = find_mount_and_rel(vfs, win_path)?
     let host_root = vfs.mounts[mount_idx].host_root.clone()
@@ -590,43 +849,124 @@ pub fn Vfs.resolve_case_insensitive(vfs: Vfs, win_path: str) -> str needs { std.
     let cur = host_root.clone()
     let n = rel_win.len()
     let pos: u64 = 0
+    let exists_so_far = true
     while pos < n {
         let sep = std.text.find_byte_in(rel_win, pos, n, '\\')
         let seg: view str = rel_win[pos..sep]
         pos = if sep < n { sep + 1 } else { n }
         if seg.is_empty() { continue }
         let direct = std.path.join(cur, seg.to_owned())
+        if !exists_so_far {
+            cur = direct
+            continue
+        }
         let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
             .Some(std.sys.Fs.list(cur)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
-        let matched: Option<str> = .None
-        if entries_opt is .Some(entries) {
-            for entry in entries.view_of() {
-                if entry.name == seg {
-                    matched = .Some(entry.name.clone())
-                    break
+        match entries_opt {
+            .Some(entries) => {
+                let matched: Option<(str, std.sys.FileKind)> = .None
+                for entry in entries.view_of() {
+                    if entry.name == seg {
+                        matched = .Some((entry.name.clone(), entry.kind))
+                        break
+                    }
+                    if matched.is_none() && ascii_eq_ignore_case(entry.name, seg) {
+                        matched = .Some((entry.name.clone(), entry.kind))
+                    }
                 }
-                if matched.is_none() && ascii_eq_ignore_case(entry.name, seg) {
-                    matched = .Some(entry.name.clone())
+                match matched {
+                    .Some((found, kind)) => {
+                        cur = std.path.join(cur, found)
+                        if kind != .File && kind != .Dir {
+                            if canon_root is .Some(cr) {
+                                check_symlink_containment(cr, host_root, cur)?
+                            }
+                        }
+                    }
+                    .None => {
+                        cur = direct
+                        exists_so_far = false
+                    }
                 }
             }
-        }
-        cur = match matched {
-            .Some(found) => std.path.join(cur, found)
-            .None => direct
-        }
-        if canon_root is .Some(cr) {
-            check_symlink_containment(cr, host_root, cur)?
+            .None => {
+                cur = direct
+                exists_so_far = false
+                if canon_root is .Some(cr) {
+                    check_symlink_containment(cr, host_root, cur)?
+                }
+            }
         }
     }
     let final_path = trim_trailing_posix_slashes(cur)
     if !is_within_root(final_path, host_root) {
         fail .EscapesRoot
     }
-    if canon_root is .Some(cr) {
-        check_symlink_containment(cr, host_root, final_path)?
+    final_path
+}
+
+/// Cached variant of `resolve_case_insensitive`: retains up to
+/// `VFS_DIR_CACHE_MAX_DIRS` (4,096) per-directory exact + ASCII-lowercase lookup
+/// tables (and canonical mount roots) on `vfs`. On filesystems that expose
+/// `stat` metadata (`mode`/`dev`/`modified`/`changed`), entries are re-validated
+/// automatically against the directory's metadata stamp; callers mutating the
+/// filesystem (including on virtual `MemFs` layers with zero timestamps) should
+/// call `invalidate_path`, `invalidate_dir`, `invalidate_win_path`, or
+/// `clear_dir_cache` after create, delete, rename, mkdir, or rmdir.
+pub fn Vfs.resolve_case_insensitive_cached(mut vfs: Vfs, win_path: str) -> str needs { std.sys.Fs } fails { VfsError } {
+    let (mount_idx, rel_win) = find_mount_and_rel(vfs, win_path)?
+    let host_root = vfs.mounts[mount_idx].host_root.clone()
+    let exact = join_host_segments(host_root, rel_win)?
+    let canon_root = cache_resolve_canon_root(mut vfs.dir_cache, host_root)
+    if rel_win.is_empty() {
+        if canon_root is .Some(cr) {
+            check_symlink_containment(cr, host_root, exact)?
+        }
+        return exact
+    }
+    let cur = host_root.clone()
+    let n = rel_win.len()
+    let pos: u64 = 0
+    let exists_so_far = true
+    while pos < n {
+        let sep = std.text.find_byte_in(rel_win, pos, n, '\\')
+        let seg: view str = rel_win[pos..sep]
+        pos = if sep < n { sep + 1 } else { n }
+        if seg.is_empty() { continue }
+        let seg_owned = seg.to_owned()
+        let direct = std.path.join(cur, seg_owned)
+        if !exists_so_far {
+            cur = direct
+            continue
+        }
+        match cache_lookup_dir_entry(mut vfs.dir_cache, cur, seg_owned) {
+            .Some(.Some((found, kind))) => {
+                cur = std.path.join(cur, found)
+                if kind != .File && kind != .Dir {
+                    if canon_root is .Some(cr) {
+                        check_symlink_containment(cr, host_root, cur)?
+                    }
+                }
+            }
+            .Some(.None) => {
+                cur = direct
+                exists_so_far = false
+            }
+            .None => {
+                cur = direct
+                exists_so_far = false
+                if canon_root is .Some(cr) {
+                    check_symlink_containment(cr, host_root, cur)?
+                }
+            }
+        }
+    }
+    let final_path = trim_trailing_posix_slashes(cur)
+    if !is_within_root(final_path, host_root) {
+        fail .EscapesRoot
     }
     final_path
 }

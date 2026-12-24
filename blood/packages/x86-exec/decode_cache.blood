@@ -136,6 +136,20 @@ pub fn DecodeCache.peek(cache: DecodeCache, rip: u64) -> Option<view x86_ir.Deco
     .None
 }
 
+/// Borrow a cached instruction at `rip` in a single lookup, incrementing `hits`
+/// on hit and returning `.None` without modifying `misses` on miss.
+pub fn DecodeCache.peek_hit(mut cache: DecodeCache, rip: u64) -> Option<view x86_ir.DecodedInsn> from { cache } {
+    if cache.cap == 0u64 || cache.slots.is_empty() {
+        return .None
+    }
+    let idx = slot_index(cache, rip)
+    if cache.slots[idx].generation == cache.generation && cache.slots[idx].rip == rip {
+        cache.hits += 1u64
+        return .Some(cache.slots[idx].insn)
+    }
+    .None
+}
+
 /// Look up `rip` in `cache`, updating `hits` or `misses` and returning a copy on hit.
 pub fn DecodeCache.lookup(mut cache: DecodeCache, rip: u64) -> Option<x86_ir.DecodedInsn> {
     if cache.cap == 0u64 || cache.slots.is_empty() {

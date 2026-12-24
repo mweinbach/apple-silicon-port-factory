@@ -59,7 +59,9 @@ enum {
     ASPF_CPU_FEAT_LRCPC2 = 1u << 3,
     ASPF_CPU_FEAT_SHA256 = 1u << 4,
     ASPF_CPU_FEAT_AES    = 1u << 5,
-    ASPF_CPU_FEAT_CRC32  = 1u << 6
+    ASPF_CPU_FEAT_CRC32  = 1u << 6,
+    ASPF_CPU_FEAT_PMULL  = 1u << 7,
+    ASPF_CPU_FEAT_SHA1   = 1u << 8
 };
 
 // ---------------------------------------------------------------------------

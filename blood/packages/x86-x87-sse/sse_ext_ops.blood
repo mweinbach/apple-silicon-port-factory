@@ -631,6 +631,434 @@ priv fn exec_mmx(
             x87.write_mmx(d, shuffle_words_64(raw, imm))
             .Handled
         }
-        _ => .Unimplemented
+        _ => exec_mmx_shared(mut cpu, mut x87, insn, tso, next_ip, addr_fn)
     }
+}
+
+priv fn mm_bin_u8(a: u64, b: u64, op: u8) -> u64 {
+    let (lo, _) = map_bin_u8(a, 0u64, b, 0u64, op)
+    lo
+}
+
+priv fn mm_bin_u16(a: u64, b: u64, op: u8) -> u64 {
+    let (lo, _) = map_bin_u16(a, 0u64, b, 0u64, op)
+    lo
+}
+
+priv fn mm_bin_u32(a: u64, b: u64, op: u8) -> u64 {
+    let (lo, _) = map_bin_u32(a, 0u64, b, 0u64, op)
+    lo
+}
+
+priv fn mm_narrow_pair(lo: u64, hi: u64) -> u64 {
+    (lo & 0xFFFF_FFFFu64) | ((hi & 0xFFFF_FFFFu64) << 32)
+}
+
+priv fn mm_shift_w(a: u64, cnt: u64, mode: u8) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..4u64 {
+        let sh = i * 16u64
+        let w = ((a >> sh) & 0xFFFFu64).to_u16()
+        let r: u16 = if mode == 2u8 {
+            sra16(w, cnt)
+        } else if cnt >= 16u64 {
+            0u16
+        } else if mode == 1u8 {
+            w >> cnt.to_u16()
+        } else {
+            w << cnt.to_u16()
+        }
+        out |= r.to_u64() << sh
+    }
+    out
+}
+
+priv fn mm_shift_d(a: u64, cnt: u64, mode: u8) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..2u64 {
+        let sh = i * 32u64
+        let d = ((a >> sh) & 0xFFFF_FFFFu64).to_u32()
+        let r: u32 = if mode == 2u8 {
+            sra32(d, cnt)
+        } else if cnt >= 32u64 {
+            0u32
+        } else if mode == 1u8 {
+            d >> cnt.to_u32()
+        } else {
+            d << cnt.to_u32()
+        }
+        out |= r.to_u64() << sh
+    }
+    out
+}
+
+priv fn mm_read_shift_cnt(
+    cpu: x86_cpu.Cpu,
+    x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    tso: bool,
+    next_ip: u64,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    if insn.op_count < 2u8 { return .None }
+    let op1 = insn.op(1u8)
+    if op1.kind == .Imm {
+        return .Some(op1.imm & 0xFFu64)
+    }
+    read_mm_or_mem64(cpu, x87, insn, 1u8, tso, next_ip, addr_fn)?
+}
+
+priv fn mm_read_or_mem32(
+    cpu: x86_cpu.Cpu,
+    x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    tso: bool,
+    next_ip: u64,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let op1 = insn.op(1u8)
+    match op1.kind {
+        .Reg => {
+            let .Some(s) = mm_idx(op1.reg) else { return .None }
+            .Some(x87.read_mmx(s))
+        }
+        .Mem => {
+            let addr = addr_fn(cpu, op1.mem, insn.addr_size_bits, next_ip)
+            .Some(mem_rd_u32(addr, tso)?.to_u64())
+        }
+        _ => .None
+    }
+}
+
+/// Shared-mnemonic legacy 64-bit MMX execution (76 mnemonics, matching `emu/mmx.rs`).
+/// Every arm requires at least one `MM0..MM7` operand so XMM forms return `.Unimplemented`.
+@overflow(wrap)
+priv fn exec_mmx_shared(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    tso: bool,
+    next_ip: u64,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    let op0 = insn.op(0u8)
+    let op1 = insn.op(1u8)
+
+    // Moves and GPR-producing extracts/masks.
+    match mn {
+        .Movd | .Movq => {
+            let is_64 = mn == .Movq
+            if op0.kind == .Reg && op0.reg.is_mm() {
+                let .Some(d) = mm_idx(op0.reg) else { return .Unimplemented }
+                let val: u64 = match op1.kind {
+                    .Reg => if is_64 && op1.reg.is_mm() {
+                        let .Some(s) = mm_idx(op1.reg) else { return .Unimplemented }
+                        x87.read_mmx(s)
+                    } else if op1.reg.is_gpr() {
+                        let g = cpu.read_gpr(op1.reg)
+                        if is_64 { g } else { g & 0xFFFF_FFFFu64 }
+                    } else {
+                        return .Unimplemented
+                    }
+                    .Mem => {
+                        let addr = addr_fn(cpu, op1.mem, insn.addr_size_bits, next_ip)
+                        if is_64 {
+                            mem_rd_u64(addr, tso) catch { f => return .Fault(f) }
+                        } else {
+                            (mem_rd_u32(addr, tso) catch { f => return .Fault(f) }).to_u64()
+                        }
+                    }
+                    _ => return .Unimplemented
+                }
+                x87.write_mmx(d, val)
+                return .Handled
+            }
+            if op1.kind != .Reg || !op1.reg.is_mm() { return .Unimplemented }
+            let .Some(s) = mm_idx(op1.reg) else { return .Unimplemented }
+            let raw = x87.read_mmx(s)
+            match op0.kind {
+                .Reg => {
+                    if !op0.reg.is_gpr() { return .Unimplemented }
+                    cpu.write_gpr(op0.reg, if is_64 { raw } else { raw & 0xFFFF_FFFFu64 })
+                }
+                .Mem => {
+                    let addr = addr_fn(cpu, op0.mem, insn.addr_size_bits, next_ip)
+                    if is_64 {
+                        mem_wr_u64(addr, raw, tso) catch { f => return .Fault(f) }
+                    } else {
+                        mem_wr_u32(addr, raw.to_u32(), tso) catch { f => return .Fault(f) }
+                    }
+                }
+                _ => return .Unimplemented
+            }
+            mmx_enter_mode(mut x87)
+            return .Handled
+        }
+        .Pmovmskb => {
+            if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Reg { return .Unimplemented }
+            let .Some(s) = mm_idx(op1.reg) else { return .Unimplemented }
+            let b = x87.read_mmx(s)
+            let mask: u64 = 0u64
+            for i in 0u64..8u64 {
+                if ((b >> (i * 8u64)) & 0x80u64) != 0u64 {
+                    mask |= 1u64 << i
+                }
+            }
+            cpu.write_gpr(op0.reg, mask)
+            mmx_enter_mode(mut x87)
+            return .Handled
+        }
+        .Pextrw => {
+            if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Reg { return .Unimplemented }
+            let .Some(s) = mm_idx(op1.reg) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let sh = (imm & 3u8).to_u64() * 16u64
+            cpu.write_gpr(op0.reg, (x87.read_mmx(s) >> sh) & 0xFFFFu64)
+            mmx_enter_mode(mut x87)
+            return .Handled
+        }
+        _ => {}
+    }
+
+    // All remaining shared MMX instructions write an `MM0..MM7` destination in `op0`.
+    if op0.kind != .Reg { return .Unimplemented }
+    let .Some(d) = mm_idx(op0.reg) else { return .Unimplemented }
+    let a = x87.read_mmx(d)
+
+    if mn == .Pinsrw {
+        let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+        let wval: u64 = match op1.kind {
+            .Reg => {
+                if !op1.reg.is_gpr() { return .Unimplemented }
+                cpu.read_gpr(op1.reg) & 0xFFFFu64
+            }
+            .Mem => {
+                let addr = addr_fn(cpu, op1.mem, insn.addr_size_bits, next_ip)
+                (mem_rd_u16(addr, tso) catch { f => return .Fault(f) }).to_u64()
+            }
+            _ => return .Unimplemented
+        }
+        let sh = (imm & 3u8).to_u64() * 16u64
+        x87.write_mmx(d, (a & (std.u64.MAX ^ (0xFFFFu64 << sh))) | (wval << sh))
+        return .Handled
+    }
+
+    match mn {
+        .Psllw | .Psrlw | .Psraw | .Pslld | .Psrld | .Psrad | .Psllq | .Psrlq => {
+            let cnt_opt = mm_read_shift_cnt(cpu, x87, insn, tso, next_ip, addr_fn) catch {
+                f => return .Fault(f)
+            }
+            let .Some(cnt) = cnt_opt else { return .Unimplemented }
+            let out: u64 = match mn {
+                .Psllw => mm_shift_w(a, cnt, 0u8)
+                .Psrlw => mm_shift_w(a, cnt, 1u8)
+                .Psraw => mm_shift_w(a, cnt, 2u8)
+                .Pslld => mm_shift_d(a, cnt, 0u8)
+                .Psrld => mm_shift_d(a, cnt, 1u8)
+                .Psrad => mm_shift_d(a, cnt, 2u8)
+                .Psllq => if cnt >= 64u64 { 0u64 } else { a << cnt }
+                _ => if cnt >= 64u64 { 0u64 } else { a >> cnt }
+            }
+            x87.write_mmx(d, out)
+            return .Handled
+        }
+        .Punpcklbw | .Punpcklwd | .Punpckldq => {
+            let b_opt = mm_read_or_mem32(cpu, x87, insn, tso, next_ip, addr_fn) catch {
+                f => return .Fault(f)
+            }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let out: u64 = match mn {
+                .Punpcklbw => mm_unpack_bw(a, b)
+                .Punpcklwd => mm_unpack_wd(a, b)
+                _ => (a & 0xFFFF_FFFFu64) | ((b & 0xFFFF_FFFFu64) << 32)
+            }
+            x87.write_mmx(d, out)
+            return .Handled
+        }
+        _ => {}
+    }
+
+    let b_opt = read_mm_or_mem64(cpu, x87, insn, 1u8, tso, next_ip, addr_fn) catch {
+        f => return .Fault(f)
+    }
+    let .Some(b) = b_opt else { return .Unimplemented }
+
+    let out: u64 = match mn {
+        .Pand => a & b
+        .Pandn => (std.u64.MAX ^ a) & b
+        .Por => a | b
+        .Pxor => a ^ b
+        .Paddq => a + b
+        .Psubq => a - b
+        .Paddb => mm_bin_u8(a, b, 0u8)
+        .Psubb => mm_bin_u8(a, b, 1u8)
+        .Paddsb => mm_bin_u8(a, b, 2u8)
+        .Psubsb => mm_bin_u8(a, b, 3u8)
+        .Paddusb => mm_bin_u8(a, b, 4u8)
+        .Psubusb => mm_bin_u8(a, b, 5u8)
+        .Pminub => mm_bin_u8(a, b, 6u8)
+        .Pmaxub => mm_bin_u8(a, b, 7u8)
+        .Pavgb => mm_bin_u8(a, b, 10u8)
+        .Pcmpeqb => mm_bin_u8(a, b, 11u8)
+        .Pcmpgtb => mm_bin_u8(a, b, 12u8)
+        .Psignb => mm_bin_u8(a, b, 13u8)
+        .Paddw => mm_bin_u16(a, b, 0u8)
+        .Psubw => mm_bin_u16(a, b, 1u8)
+        .Paddsw => mm_bin_u16(a, b, 2u8)
+        .Psubsw => mm_bin_u16(a, b, 3u8)
+        .Paddusw => mm_bin_u16(a, b, 4u8)
+        .Psubusw => mm_bin_u16(a, b, 5u8)
+        .Pmullw => mm_bin_u16(a, b, 6u8)
+        .Pmulhw => mm_bin_u16(a, b, 7u8)
+        .Pmulhuw => mm_bin_u16(a, b, 8u8)
+        .Pmulhrsw => mm_bin_u16(a, b, 9u8)
+        .Pminsw => mm_bin_u16(a, b, 12u8)
+        .Pmaxsw => mm_bin_u16(a, b, 13u8)
+        .Pavgw => mm_bin_u16(a, b, 14u8)
+        .Pcmpeqw => mm_bin_u16(a, b, 15u8)
+        .Pcmpgtw => mm_bin_u16(a, b, 16u8)
+        .Psignw => mm_bin_u16(a, b, 17u8)
+        .Paddd => mm_bin_u32(a, b, 0u8)
+        .Psubd => mm_bin_u32(a, b, 1u8)
+        .Pcmpeqd => mm_bin_u32(a, b, 7u8)
+        .Pcmpgtd => mm_bin_u32(a, b, 8u8)
+        .Psignd => mm_bin_u32(a, b, 9u8)
+        .Punpckhbw => mm_unpack_bw(a >> 32, b >> 32)
+        .Punpckhwd => mm_unpack_wd(a >> 32, b >> 32)
+        .Punpckhdq => (a >> 32) | ((b >> 32) << 32)
+        .Packsswb => mm_pack_wb(a, b, true)
+        .Packuswb => mm_pack_wb(a, b, false)
+        .Packssdw => mm_pack_dw(a, b)
+        .Pmaddwd => {
+            let a0 = sxt16(get_u16(a, 0u64, 0u64))
+            let a1 = sxt16(get_u16(a, 0u64, 1u64))
+            let a2 = sxt16(get_u16(a, 0u64, 2u64))
+            let a3 = sxt16(get_u16(a, 0u64, 3u64))
+            let b0 = sxt16(get_u16(b, 0u64, 0u64))
+            let b1 = sxt16(get_u16(b, 0u64, 1u64))
+            let b2 = sxt16(get_u16(b, 0u64, 2u64))
+            let b3 = sxt16(get_u16(b, 0u64, 3u64))
+            let r0 = (a0 * b0 + a1 * b1).to_u32().to_u64()
+            let r1 = (a2 * b2 + a3 * b3).to_u32().to_u64()
+            r0 | (r1 << 32)
+        }
+        .Pmaddubsw => {
+            let r: u64 = 0u64
+            for i in 0u64..4u64 {
+                let x0 = get_u8(a, 0u64, i * 2u64).to_i32() * sxt8(get_u8(b, 0u64, i * 2u64))
+                let x1 = get_u8(a, 0u64, i * 2u64 + 1u64).to_i32() * sxt8(get_u8(b, 0u64, i * 2u64 + 1u64))
+                r |= sat_i16(x0 + x1).to_u64() << (i * 16u64)
+            }
+            r
+        }
+        .Pmuludq => (a & 0xFFFF_FFFFu64) * (b & 0xFFFF_FFFFu64)
+        .Psadbw => {
+            let sum: u64 = 0u64
+            for i in 0u64..8u64 {
+                let av = get_u8(a, 0u64, i)
+                let bv = get_u8(b, 0u64, i)
+                sum += (if av >= bv { av - bv } else { bv - av }).to_u64()
+            }
+            sum
+        }
+        .Pabsb => {
+            let r: u64 = 0u64
+            for i in 0u64..8u64 {
+                let v = get_u8(b, 0u64, i)
+                let av = if (v & 0x80u8) != 0u8 { 0u8 - v } else { v }
+                r |= av.to_u64() << (i * 8u64)
+            }
+            r
+        }
+        .Pabsw => {
+            let r: u64 = 0u64
+            for i in 0u64..4u64 {
+                let v = get_u16(b, 0u64, i)
+                let av = if (v & 0x8000u16) != 0u16 { 0u16 - v } else { v }
+                r |= av.to_u64() << (i * 16u64)
+            }
+            r
+        }
+        .Pabsd => {
+            let d0 = (b & 0xFFFF_FFFFu64).to_u32()
+            let d1 = (b >> 32).to_u32()
+            let a0 = if (d0 & 0x8000_0000u32) != 0u32 { 0u32 - d0 } else { d0 }
+            let a1 = if (d1 & 0x8000_0000u32) != 0u32 { 0u32 - d1 } else { d1 }
+            a0.to_u64() | (a1.to_u64() << 32)
+        }
+        .Phaddw => { let (lo, hi) = phop_w(a, 0u64, b, 0u64, false, false); mm_narrow_pair(lo, hi) }
+        .Phsubw => { let (lo, hi) = phop_w(a, 0u64, b, 0u64, true, false); mm_narrow_pair(lo, hi) }
+        .Phaddsw => { let (lo, hi) = phop_w(a, 0u64, b, 0u64, false, true); mm_narrow_pair(lo, hi) }
+        .Phsubsw => { let (lo, hi) = phop_w(a, 0u64, b, 0u64, true, true); mm_narrow_pair(lo, hi) }
+        .Phaddd => { let (lo, hi) = phop_d(a, 0u64, b, 0u64, false); mm_narrow_pair(lo, hi) }
+        .Phsubd => { let (lo, hi) = phop_d(a, 0u64, b, 0u64, true); mm_narrow_pair(lo, hi) }
+        .Pshufb => {
+            let r: u64 = 0u64
+            for i in 0u64..8u64 {
+                let ctrl = get_u8(b, 0u64, i)
+                let byte = if (ctrl & 0x80u8) != 0u8 { 0u8 } else { get_u8(a, 0u64, (ctrl & 7u8).to_u64()) }
+                r |= byte.to_u64() << (i * 8u64)
+            }
+            r
+        }
+        .Palignr => {
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let sh = imm.to_u64()
+            let r: u64 = 0u64
+            for i in 0u64..8u64 {
+                let idx = i + sh
+                let byte: u8 = if idx < 8u64 {
+                    get_u8(b, 0u64, idx)
+                } else if idx < 16u64 {
+                    get_u8(a, 0u64, idx - 8u64)
+                } else {
+                    0u8
+                }
+                r |= byte.to_u64() << (i * 8u64)
+            }
+            r
+        }
+        _ => return .Unimplemented
+    }
+    x87.write_mmx(d, out)
+    .Handled
+}
+
+priv fn mm_unpack_bw(a: u64, b: u64) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..4u64 {
+        let ab = (a >> (i * 8u64)) & 0xFFu64
+        let bb = (b >> (i * 8u64)) & 0xFFu64
+        out |= (ab << (i * 16u64)) | (bb << (i * 16u64 + 8u64))
+    }
+    out
+}
+
+priv fn mm_unpack_wd(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xFFFFu64
+    let b0 = b & 0xFFFFu64
+    let a1 = (a >> 16) & 0xFFFFu64
+    let b1 = (b >> 16) & 0xFFFFu64
+    a0 | (b0 << 16) | (a1 << 32) | (b1 << 48)
+}
+
+priv fn mm_pack_wb(a: u64, b: u64, signed_out: bool) -> u64 {
+    let out: u64 = 0u64
+    for i in 0u64..4u64 {
+        let va = sxt16(get_u16(a, 0u64, i))
+        let vb = sxt16(get_u16(b, 0u64, i))
+        let ra = if signed_out { sat_i8(va) } else { sat_u8(va) }
+        let rb = if signed_out { sat_i8(vb) } else { sat_u8(vb) }
+        out |= (ra.to_u64() << (i * 8u64)) | (rb.to_u64() << ((i + 4u64) * 8u64))
+    }
+    out
+}
+
+priv fn mm_pack_dw(a: u64, b: u64) -> u64 {
+    let a0 = sat_i16(sxt32(get_u32(a, 0u64, 0u64)).to_i32()).to_u64()
+    let a1 = sat_i16(sxt32(get_u32(a, 0u64, 1u64)).to_i32()).to_u64()
+    let b0 = sat_i16(sxt32(get_u32(b, 0u64, 0u64)).to_i32()).to_u64()
+    let b1 = sat_i16(sxt32(get_u32(b, 0u64, 1u64)).to_i32()).to_u64()
+    a0 | (a1 << 16) | (b0 << 32) | (b1 << 48)
 }

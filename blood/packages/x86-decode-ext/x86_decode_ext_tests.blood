@@ -587,10 +587,8 @@ test "rejects invalid prefixes, vex combinations, lengths, and modrm" {
     assert check_err("c4 e3 f5 00 c1 1b", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVvvv }
 
     // Forbidden VEX.L (L=1 on 128-only/LZ ops; L=0 on 256-only ops)
-    assert check_err("c4 e2 75 dc c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
     assert check_err("c4 e2 7d db c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
     assert check_err("c4 e3 7d df c1 02", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
-    assert check_err("c4 e3 75 44 c2 11", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
     assert check_err("c4 e2 74 f2 c2", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
     assert check_err("c4 e2 7c f3 d9", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
     assert check_err("c4 e2 6c f7 c1", 0x1000u64) == .InvalidVex { rip: 0x1000u64, reason: .InvalidVectorLength }
@@ -1720,4 +1718,150 @@ test "phase 4b decodes x87 aliases system ops mmx and vex gfni" {
     check_mn("c4 e3 f5 ce c2 63", .Vgf2p8affineqb, 4u8)
     check_mn("c4 e3 f1 cf c2 63", .Vgf2p8affineinvqb, 4u8)
     assert check_err("c4 e3 71 ce c2 63", 0x5400u64) == .InvalidVex { rip: 0x5400u64, reason: .InvalidW }
+}
+
+priv fn check_mm_bytes(bytes: [u8], want: x86_ir.Mnemonic, op0: x86_ir.Reg, op1: x86_ir.Reg) {
+    let ins = match decode(bytes, 0x6000u64) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert ins.op == .Core(want) && ins.op_count == 2u8
+    check_reg(ins.operand(0u8), op0)
+    check_reg(ins.operand(1u8), op1)
+}
+
+test "vex avx-vnni, vaes-256, vpclmulqdq-256, and shared 64-bit mmx decode" {
+    // VEX AVX-VNNI 128-bit and 256-bit forms (`66 0F 38 50..53`, W=0).
+    let vnni_128 = check_ok("c4 e2 71 50 c2", 0x6000u64, .Vpdpbusd, 3u8)
+    assert vnni_128.op_size_bits == 128u16 && vnni_128.vex.vex_l == 0u8
+    check_reg(vnni_128.operand(0u8), .XMM0)
+    check_reg(vnni_128.operand(1u8), .XMM1)
+    check_reg(vnni_128.operand(2u8), .XMM2)
+    let vnni_256 = check_ok("c4 e2 75 50 c2", 0x6000u64, .Vpdpbusd, 3u8)
+    assert vnni_256.op_size_bits == 256u16 && vnni_256.vex.vex_l == 1u8
+    check_reg(vnni_256.operand(0u8), .YMM0)
+    check_reg(vnni_256.operand(1u8), .YMM1)
+    check_reg(vnni_256.operand(2u8), .YMM2)
+    check_mn("c4 e2 71 51 c2", .Vpdpbusds, 3u8)
+    check_mn("c4 e2 75 51 c2", .Vpdpbusds, 3u8)
+    check_mn("c4 e2 71 52 c2", .Vpdpwssd, 3u8)
+    check_mn("c4 e2 75 52 c2", .Vpdpwssd, 3u8)
+    check_mn("c4 e2 71 53 c2", .Vpdpwssds, 3u8)
+    check_mn("c4 e2 75 53 c2", .Vpdpwssds, 3u8)
+    assert check_err("c4 e2 f1 50 c2", 0x6000u64) == .InvalidVex { rip: 0x6000u64, reason: .InvalidW }
+    assert check_err("c4 e2 f5 51 c2", 0x6000u64) == .InvalidVex { rip: 0x6000u64, reason: .InvalidW }
+    assert check_err("c4 e2 f1 52 c2", 0x6000u64) == .InvalidVex { rip: 0x6000u64, reason: .InvalidW }
+    assert check_err("c4 e2 f5 53 c2", 0x6000u64) == .InvalidVex { rip: 0x6000u64, reason: .InvalidW }
+
+    // 256-bit VEX VAES and VPCLMULQDQ.
+    let va256 = check_ok("c4 e2 75 dc c2", 0x6100u64, .Vaesenc, 3u8)
+    assert va256.op_size_bits == 256u16
+    check_reg(va256.operand(0u8), .YMM0)
+    check_reg(va256.operand(1u8), .YMM1)
+    check_reg(va256.operand(2u8), .YMM2)
+    let vam = check_ok("c4 e2 75 dc 00", 0x6100u64, .Vaesenc, 3u8)
+    assert vam.operand(2u8).kind == .Mem && vam.operand(2u8).mem.size_bytes == 32u8
+    check_mn("c4 e2 75 dd c2", .Vaesenclast, 3u8)
+    check_mn("c4 e2 75 de c2", .Vaesdec, 3u8)
+    check_mn("c4 e2 75 df c2", .Vaesdeclast, 3u8)
+    let vp256 = check_ok("c4 e3 75 44 c2 11", 0x6100u64, .Vpclmulqdq, 4u8)
+    assert vp256.op_size_bits == 256u16 && vp256.operand(3u8).imm == 0x11u64
+    check_reg(vp256.operand(0u8), .YMM0)
+    check_reg(vp256.operand(1u8), .YMM1)
+    check_reg(vp256.operand(2u8), .YMM2)
+
+    // Full 2-byte `0F` shared MMX `mm, mm/m` table (55 opcodes).
+    let ops_0f: [(u8, x86_ir.Mnemonic, u8); 55] = [
+        (0x60u8, .Punpcklbw, 4u8), (0x61u8, .Punpcklwd, 4u8), (0x62u8, .Punpckldq, 4u8),
+        (0x63u8, .Packsswb, 8u8), (0x64u8, .Pcmpgtb, 8u8), (0x65u8, .Pcmpgtw, 8u8),
+        (0x66u8, .Pcmpgtd, 8u8), (0x67u8, .Packuswb, 8u8), (0x68u8, .Punpckhbw, 8u8),
+        (0x69u8, .Punpckhwd, 8u8), (0x6Au8, .Punpckhdq, 8u8), (0x6Bu8, .Packssdw, 8u8),
+        (0x74u8, .Pcmpeqb, 8u8), (0x75u8, .Pcmpeqw, 8u8), (0x76u8, .Pcmpeqd, 8u8),
+        (0xD1u8, .Psrlw, 8u8), (0xD2u8, .Psrld, 8u8), (0xD3u8, .Psrlq, 8u8),
+        (0xD4u8, .Paddq, 8u8), (0xD5u8, .Pmullw, 8u8), (0xD8u8, .Psubusb, 8u8),
+        (0xD9u8, .Psubusw, 8u8), (0xDAu8, .Pminub, 8u8), (0xDBu8, .Pand, 8u8),
+        (0xDCu8, .Paddusb, 8u8), (0xDDu8, .Paddusw, 8u8), (0xDEu8, .Pmaxub, 8u8),
+        (0xDFu8, .Pandn, 8u8), (0xE0u8, .Pavgb, 8u8), (0xE1u8, .Psraw, 8u8),
+        (0xE2u8, .Psrad, 8u8), (0xE3u8, .Pavgw, 8u8), (0xE4u8, .Pmulhuw, 8u8),
+        (0xE5u8, .Pmulhw, 8u8), (0xE8u8, .Psubsb, 8u8), (0xE9u8, .Psubsw, 8u8),
+        (0xEAu8, .Pminsw, 8u8), (0xEBu8, .Por, 8u8), (0xECu8, .Paddsb, 8u8),
+        (0xEDu8, .Paddsw, 8u8), (0xEEu8, .Pmaxsw, 8u8), (0xEFu8, .Pxor, 8u8),
+        (0xF1u8, .Psllw, 8u8), (0xF2u8, .Pslld, 8u8), (0xF3u8, .Psllq, 8u8),
+        (0xF4u8, .Pmuludq, 8u8), (0xF5u8, .Pmaddwd, 8u8), (0xF6u8, .Psadbw, 8u8),
+        (0xF8u8, .Psubb, 8u8), (0xF9u8, .Psubw, 8u8), (0xFAu8, .Psubd, 8u8),
+        (0xFBu8, .Psubq, 8u8), (0xFCu8, .Paddb, 8u8), (0xFDu8, .Paddw, 8u8),
+        (0xFEu8, .Paddd, 8u8),
+    ]
+    for i in 0u64..55u64 {
+        let (opc, mn, msz) = ops_0f[i]
+        check_mm_bytes([0x0Fu8, opc, 0xC1u8], mn, .MM0, .MM1)
+        let .Ok(mi) = decode([0x0Fu8, opc, 0x08u8], 0x6200u64) else { assert false; return }
+        assert mi.op == .Core(mn) && mi.operand(1u8).kind == .Mem && mi.operand(1u8).mem.size_bytes == msz
+        check_reg(mi.operand(0u8), .MM1)
+        // `REX.R`/`REX.B` do not extend MMX register indices.
+        check_mm_bytes([0x45u8, 0x0Fu8, opc, 0xC1u8], mn, .MM0, .MM1)
+        // `0x66` keeps decoding to `XMM`.
+        check_mm_bytes([0x66u8, 0x0Fu8, opc, 0xC1u8], mn, .XMM0, .XMM1)
+    }
+
+    // `movd`/`movq`, shift-by-imm8, `pinsrw`, `pextrw`, `pmovmskb`.
+    check_mm_bytes([0x0Fu8, 0x6Eu8, 0xC0u8], .Movd, .MM0, .EAX)
+    check_mm_bytes([0x41u8, 0x0Fu8, 0x6Eu8, 0xC0u8], .Movd, .MM0, .R8D)
+    check_mm_bytes([0x48u8, 0x0Fu8, 0x6Eu8, 0xC0u8], .Movq, .MM0, .RAX)
+    check_mm_bytes([0x0Fu8, 0x7Eu8, 0xC0u8], .Movd, .EAX, .MM0)
+    check_mm_bytes([0x48u8, 0x0Fu8, 0x7Eu8, 0xC0u8], .Movq, .RAX, .MM0)
+    check_mm_bytes([0x0Fu8, 0x6Fu8, 0xC1u8], .Movq, .MM0, .MM1)
+    check_mm_bytes([0x0Fu8, 0x7Fu8, 0xC8u8], .Movq, .MM0, .MM1)
+    let sh_ops: [(u8, u8, x86_ir.Mnemonic); 8] = [
+        (0x71u8, 0xD2u8, .Psrlw), (0x71u8, 0xE2u8, .Psraw), (0x71u8, 0xF2u8, .Psllw),
+        (0x72u8, 0xD2u8, .Psrld), (0x72u8, 0xE2u8, .Psrad), (0x72u8, 0xF2u8, .Pslld),
+        (0x73u8, 0xD2u8, .Psrlq), (0x73u8, 0xF2u8, .Psllq),
+    ]
+    for i in 0u64..8u64 {
+        let (opc, modrm, mn) = sh_ops[i]
+        let .Ok(si) = decode([0x0Fu8, opc, modrm, 3u8], 0x6300u64) else { assert false; return }
+        assert si.op == .Core(mn) && si.op_count == 2u8 && si.operand(1u8).imm == 3u64
+        check_reg(si.operand(0u8), .MM2)
+    }
+    let pi = check_ok("0f c4 c1 02", 0x6300u64, .Pinsrw, 3u8)
+    check_reg(pi.operand(0u8), .MM0)
+    check_reg(pi.operand(1u8), .ECX)
+    let pim = check_ok("0f c4 00 01", 0x6300u64, .Pinsrw, 3u8)
+    assert pim.operand(1u8).mem.size_bytes == 2u8
+    let pe = check_ok("48 0f c5 c1 03", 0x6300u64, .Pextrw, 3u8)
+    check_reg(pe.operand(0u8), .RAX)
+    check_reg(pe.operand(1u8), .MM1)
+    let pm = check_ok("45 0f d7 c1", 0x6300u64, .Pmovmskb, 2u8)
+    check_reg(pm.operand(0u8), .R8D)
+    check_reg(pm.operand(1u8), .MM1)
+
+    // `0F 38` SSSE3 MMX (15 opcodes) and `0F 3A 0F` `palignr`.
+    let ops_38: [(u8, x86_ir.Mnemonic); 15] = [
+        (0x00u8, .Pshufb), (0x01u8, .Phaddw), (0x02u8, .Phaddd), (0x03u8, .Phaddsw),
+        (0x04u8, .Pmaddubsw), (0x05u8, .Phsubw), (0x06u8, .Phsubd), (0x07u8, .Phsubsw),
+        (0x08u8, .Psignb), (0x09u8, .Psignw), (0x0Au8, .Psignd), (0x0Bu8, .Pmulhrsw),
+        (0x1Cu8, .Pabsb), (0x1Du8, .Pabsw), (0x1Eu8, .Pabsd),
+    ]
+    for i in 0u64..15u64 {
+        let (opc, mn) = ops_38[i]
+        check_mm_bytes([0x0Fu8, 0x38u8, opc, 0xC1u8], mn, .MM0, .MM1)
+        check_mm_bytes([0x66u8, 0x0Fu8, 0x38u8, opc, 0xC1u8], mn, .XMM0, .XMM1)
+    }
+    let pa = check_ok("0f 3a 0f c1 05", 0x6400u64, .Palignr, 3u8)
+    check_reg(pa.operand(0u8), .MM0)
+    check_reg(pa.operand(1u8), .MM1)
+    assert pa.operand(2u8).imm == 5u64
+
+    // Rejections: SSE2-only opcodes without `0x66`, and invalid ModRM mem forms.
+    assert check_err("0f 6c c1", 0x6500u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f 6d c1", 0x6500u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f 73 d8 01", 0x6500u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f 73 f8 01", 0x6500u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f 71 10 01", 0x6500u64) == .InvalidModRm { rip: 0x6500u64 }
+    assert check_err("0f c5 00 01", 0x6500u64) == .InvalidModRm { rip: 0x6500u64 }
+    assert check_err("0f d7 00", 0x6500u64) == .InvalidModRm { rip: 0x6500u64 }
+    // Existing `F3` / `66` forms remain intact.
+    check_mm_bytes([0x66u8, 0x0Fu8, 0x6Eu8, 0xC0u8], .Movd, .XMM0, .EAX)
+    check_mm_bytes([0xF3u8, 0x0Fu8, 0x7Eu8, 0xC1u8], .Movq, .XMM0, .XMM1)
+    check_mm_bytes([0x66u8, 0x0Fu8, 0x6Fu8, 0xC1u8], .Movdqa, .XMM0, .XMM1)
 }

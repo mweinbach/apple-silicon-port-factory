@@ -3429,3 +3429,93 @@ test "phase 1d pinned jit aot probe hybrid abi safety mixed probe tab and lse2 h
         }
     }
 }
+
+test "fpcr pin across bursts, has_afp from cpu_feats, vex int fpcr elision, and mmx bailout" {
+    provide { port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() {
+            return
+        }
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+        }
+        let rsp_top = (stack_pg + stack_len - 64u64) & (std.u64.MAX ^ 15u64)
+
+        // `+0x00`: `mov eax, 7; ret`
+        port_guest_mem.write_from(code_pg, [0xB8u8, 7u8, 0u8, 0u8, 0u8, 0xC3u8])?
+        // `+0x10`: `movd mm0, ecx; paddb mm0, mm0; movd eax, mm0; emms; ret`
+        let p_mmx = code_pg + 0x10u64
+        port_guest_mem.write_from(p_mmx, [0x0Fu8, 0x6Eu8, 0xC1u8, 0x0Fu8, 0xFCu8, 0xC0u8, 0x0Fu8, 0x7Eu8, 0xC0u8, 0x0Fu8, 0x77u8, 0xC3u8])?
+        // `+0x30`: `vmovq xmm0, rcx; vmovq rax, xmm0; ret`
+        let p_vex = code_pg + 0x30u64
+        port_guest_mem.write_from(p_vex, [0xC4u8, 0xE1u8, 0xF9u8, 0x6Eu8, 0xC1u8, 0xC4u8, 0xE1u8, 0xF9u8, 0x7Eu8, 0xC0u8, 0xC3u8])?
+        // `+0x40`: `sub rsp, 0x20; call rcx; add rsp, 0x20; ret`
+        let p_call = code_pg + 0x40u64
+        port_guest_mem.write_from(p_call, [0x48u8, 0x83u8, 0xECu8, 0x20u8, 0xFFu8, 0xD1u8, 0x48u8, 0x83u8, 0xC4u8, 0x20u8, 0xC3u8])?
+        let hook_va = 0x7FFF_0000_9900u64
+        let rc_alt = if (x86_cpu.fpcr_to_mxcsr(orig_fpcr) & x86_cpu.MXCSR_RC_MASK) == (3u32 << 13) { 1u32 } else { 3u32 }
+        let mx_alt = x86_cpu.MXCSR_DEFAULT | (rc_alt << 13)
+
+        // `set_cpu_feats` with `CPU_FEAT_AFP` enables `has_afp`.
+        let rcfg = x86_jit.JitRunConfig.default()
+        rcfg.opts.hw_fpcr = true
+        let st = JitExecState.with_config(rcfg, .Disabled)
+        assert !st.has_afp()
+        st.set_cpu_feats(port_guest_mem.CPU_FEAT_AFP)
+        assert st.has_afp()
+        st.set_pin_fpcr(true)
+        assert st.pin_fpcr()
+        let obs = st.share()
+        defer { obs.release() }
+
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+            let _ = eng.hooks.register(hook_va, "t.dll", "chk_fpcr", x86_exec.HOOK_FLAG_NONE)?
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.set_mxcsr(mx_alt)
+            assert eng.call_guest_jit_no_hooks(mut cpu, code_pg, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 7u64, .. }
+            let (_, _, w1) = state_fpcr_state(obs)
+            // Second burst with matching MXCSR skips FPCR writes while pinned.
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, code_pg, x86_exec.GuestArgs.empty(), 16u64)?
+                is .Returned { rax: 7u64, .. }
+            let (_, _, w2) = state_fpcr_state(obs)
+            assert w2 == w1 && w1 == 1u64
+
+            // Pure-integer VEX (`vmovq`) under `mx_alt` adds zero FPCR writes.
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, p_vex, x86_exec.GuestArgs.regs(0x1234_5678_9ABCu64, 0u64, 0u64, 0u64), 32u64)?
+                is .Returned { rax: 0x1234_5678_9ABCu64, .. }
+            let (_, _, w3) = state_fpcr_state(obs)
+            assert w3 == w2
+
+            // `HostCall` restores host `FPCR` before the callback runs.
+            let cb_saw_orig = false
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit(mut cpu, p_call, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 32u64) { _c, mut _cpu =>
+                cb_saw_orig = port_guest_mem.read_fpcr() == orig_fpcr
+                .Return { rax: 42u64 }
+            }? is .Returned { rax: 42u64, .. }
+            assert cb_saw_orig
+
+            // Shared MMX bails cleanly out of JIT and leaves `xmm0` untouched.
+            cpu.xmm_set(0u8, 0xAAAA_BBBBu64, 0xCCCC_DDDDu64)
+            cpu.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut cpu, p_mmx, x86_exec.GuestArgs.regs(0x0102_0304u64, 0u64, 0u64, 0u64), 32u64)?
+                is .Returned { rax: 0x0204_0608u64, .. }
+            assert cpu.xmm_get(0u8) == (0xAAAA_BBBBu64, 0xCCCC_DDDDu64)
+
+            // `restore_host_fpcr` restores `orig_fpcr`.
+            obs.restore_host_fpcr()
+            assert port_guest_mem.read_fpcr() == orig_fpcr
+        }
+        assert port_guest_mem.read_fpcr() == orig_fpcr
+    }
+}

@@ -929,6 +929,10 @@ priv struct JitExecInner {
     last_fpcr: u64
     last_fpcr_valid: bool
     fpcr_writes: u64
+    pin_fpcr: bool
+    pinned_host_fpcr: u64
+    pinned_host_fpcr_valid: bool
+    pinned_fpcr_tid: u64
     // Phase 1B/1D shared per-bank ARM64 stubs + thread-private `PROT_RW` `StubRuntime`.
     stub_banks: Vec<x86_jit.StubBank>
     last_stub_slab_count: u64
@@ -1044,10 +1048,14 @@ priv fn state_with_ic_capacity(
             aot_hits: 0u64
             last_aot_gen: 0u64
             last_aot_len: 0u64
-            has_afp: false
+            has_afp: (cfg.opts.cpu_feats & port_guest_mem.CPU_FEAT_AFP) != 0u32
             last_fpcr: 0u64
             last_fpcr_valid: false
             fpcr_writes: 0u64
+            pin_fpcr: false
+            pinned_host_fpcr: 0u64
+            pinned_host_fpcr_valid: false
+            pinned_fpcr_tid: 0u64
             stub_banks: []
             last_stub_slab_count: 0u64
             pinned_stub_banks: []
@@ -1210,9 +1218,13 @@ pub fn JitExecState.lse2_tso(state: JitExecState) -> bool {
 }
 
 /// Set optional host ARM64 CPU feature flags (`port_guest_mem.CPU_FEAT_*`) for
-/// newly compiled blocks (`ECV`, `CRC32`, `AES`, `SHA256`).
+/// newly compiled blocks (`AFP`, `ECV`, `CRC32`, `AES`, `SHA256`, `PMULL`, `SHA1`).
+/// When `CPU_FEAT_AFP` is present in `feats`, also enables `has_afp`.
 pub fn JitExecState.set_cpu_feats(state: JitExecState, feats: u32) {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if (feats & port_guest_mem.CPU_FEAT_AFP) != 0u32 {
+            slot.has_afp = true
+        }
         if slot.cfg.opts.cpu_feats != feats {
             slot.cfg.opts.cpu_feats = feats
             if !slot.cache.is_empty() {
@@ -1220,6 +1232,39 @@ pub fn JitExecState.set_cpu_feats(state: JitExecState, feats: u32) {
                 bump_fast_gen(mut slot)
             }
         }
+    }
+}
+
+/// Enable or disable keeping guest `FPCR` pinned across consecutive bursts on
+/// the same OS thread when `MXCSR` still matches the cached `FPCR` value.
+/// Host `FPCR` is still restored whenever a burst exits for a host callback,
+/// syscall, breakpoint/trap, unimplemented instruction, fault, error, when
+/// `restore_host_fpcr` / `set_pin_fpcr(false)` is called, or when the enclosing
+/// `JitRunnerLive*` layer exits.
+pub fn JitExecState.set_pin_fpcr(
+    state: JitExecState,
+    enabled: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.pin_fpcr = enabled
+        if !enabled {
+            restore_pinned_fpcr_locked(mut slot)
+        }
+    }
+}
+
+/// Return whether cross-burst `FPCR` pinning is enabled on `state`.
+pub fn JitExecState.pin_fpcr(state: JitExecState) -> bool {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.pin_fpcr
+    }
+}
+
+/// Restore the calling thread's saved host `FPCR` if a prior pinned burst left
+/// a guest `FPCR` active on this thread.
+pub fn JitExecState.restore_host_fpcr(state: JitExecState) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        restore_pinned_fpcr_locked(mut slot)
     }
 }
 
@@ -1448,6 +1493,7 @@ pub fn JitExecState.destroy(move state: JitExecState) {
 /// and releasing the attached `AotCodeTable`.
 pub fn JitExecState.release(move state: JitExecState) needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        restore_pinned_fpcr_locked(mut slot)
         if slot.active_runners == 0u64 {
             destroy_trap_buf_locked(mut slot)
             destroy_ic_table_locked(mut slot)
@@ -1538,6 +1584,7 @@ priv fn unpatch_aot_links_locked(mut slot: JitExecInner) needs { port_guest_mem.
 
 priv fn runner_release_and_destroy(move state: JitExecState) needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        restore_pinned_fpcr_locked(mut slot)
         if slot.active_runners > 0u64 {
             slot.active_runners -= 1u64
         }
@@ -2801,10 +2848,25 @@ priv fn set_fpcr_cached(mut slot: JitExecInner, want: u64) needs { port_guest_me
     if slot.last_fpcr_valid && slot.last_fpcr == want {
         return
     }
+    if !slot.last_fpcr_valid && port_guest_mem.read_fpcr() == want {
+        slot.last_fpcr = want
+        slot.last_fpcr_valid = true
+        return
+    }
     port_guest_mem.write_fpcr(want)
     slot.last_fpcr = want
     slot.last_fpcr_valid = true
     slot.fpcr_writes += 1u64
+}
+
+priv fn restore_pinned_fpcr_locked(mut slot: JitExecInner) needs { port_guest_mem.GuestMemSys } {
+    if !slot.pinned_host_fpcr_valid {
+        return
+    }
+    if slot.pinned_fpcr_tid == port_guest_mem.thr_self_id() {
+        set_fpcr_cached(mut slot, slot.pinned_host_fpcr)
+        slot.pinned_host_fpcr_valid = false
+    }
 }
 
 priv fn step_interp_synced(
@@ -3728,6 +3790,12 @@ priv fn run_state_burst(
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         let saved_fpcr: u64 = 0u64
         let host_fpcr_loaded = false
+        let pin_mode = slot.pin_fpcr
+        let cur_tid: u64 = if pin_mode { port_guest_mem.thr_self_id() } else { 0u64 }
+        if pin_mode && slot.pinned_host_fpcr_valid && slot.pinned_fpcr_tid == cur_tid {
+            saved_fpcr = slot.pinned_host_fpcr
+            host_fpcr_loaded = true
+        }
         let out = run_burst_locked(
             mut slot,
             mut cpu,
@@ -3742,7 +3810,20 @@ priv fn run_state_burst(
             state.aot,
         )
         if host_fpcr_loaded {
-            set_fpcr_cached(mut slot, saved_fpcr)
+            let can_keep_pinned = pin_mode && match out {
+                .Stopped { stop: .Returned | .StepLimit | .Step, .. } => true
+                _ => false
+            }
+            if can_keep_pinned && slot.last_fpcr_valid {
+                slot.pinned_host_fpcr = saved_fpcr
+                slot.pinned_host_fpcr_valid = true
+                slot.pinned_fpcr_tid = cur_tid
+            } else {
+                set_fpcr_cached(mut slot, saved_fpcr)
+                if slot.pinned_host_fpcr_valid && slot.pinned_fpcr_tid == cur_tid {
+                    slot.pinned_host_fpcr_valid = false
+                }
+            }
         }
         add_totals(mut slot.totals, outcome_stats(out))
         out

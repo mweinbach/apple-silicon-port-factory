@@ -1045,3 +1045,37 @@ test "rdrand and rdseed os csprng flags widths and distinct draws" {
         assert step_detail(mut cpu, mk1(.Rdseed, op_r(.XMM0)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Rdseed }
     }
 }
+
+test "ud0 ud1 and shared mmx routing through step_detail" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_scratch()?
+        defer { let _ = try port_guest_mem.vm_free(page, plen) }
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+        cpu.rip = TEST_BASE_IP
+
+        assert step_detail(mut cpu, mk2(.Ud0, op_r(.EAX), op_r(.ECX)), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert cpu.rip == TEST_BASE_IP
+        assert step_detail(mut cpu, mk2(.Ud1, op_r(.EAX), op_r(.ECX)), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert cpu.rip == TEST_BASE_IP
+
+        // Shared MMX routing with `x87_state` attached and via `step_detail_with_x87`.
+        let x87 = x86_cpu.X87State.new()
+        write_x87_raw(page, x87)?
+        cpu.jx.x87_state = page
+        cpu.write_gpr(.RAX, 0x0102_0304u64)
+        assert step_detail(mut cpu, mk2(.Movd, op_r(.MM0), op_r(.EAX)), ctx)? == .Step
+        assert step_detail(mut cpu, mk2(.Paddb, op_r(.MM0), op_r(.MM0)), ctx)? == .Step
+        assert step_detail(mut cpu, mk2(.Movd, op_r(.EBX), op_r(.MM0)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0x0204_0608u64
+        assert step_detail(mut cpu, mk0(.Emms), ctx)? == .Step
+        assert read_x87_raw(page)?.valid_mask == 0u8
+
+        // `step_detail_with_x87` routes `fstpnce` and `uses_x87_state` detects shared MMX.
+        assert step_detail_with_x87(mut cpu, mut x87, mk0(.Fld1), ctx) { _ => false }? == .Step
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Fstpnce, op_r(.ST0)), ctx) { _ => false }? == .Step
+        assert x87.valid_mask == 0u8
+        assert uses_x87_state(mk2(.Paddb, op_r(.MM0), op_r(.MM1)))
+        assert !uses_x87_state(mk2(.Paddb, op_r(.XMM0), op_r(.XMM1)))
+    }
+}

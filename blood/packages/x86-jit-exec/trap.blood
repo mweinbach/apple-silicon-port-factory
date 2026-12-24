@@ -582,34 +582,118 @@ priv fn interp_insn_may_fault_mem(insn: x86_ir.DecodedInsn) -> bool {
         | .Fldcw | .Fstcw | .Fnstcw | .Fstsw | .Fnstsw
         | .Lgdt | .Sgdt | .Lidt | .Sidt | .Invlpg | .Invpcid
         | .Bound | .Into | .Int | .Int1 | .Int3
-        | .Syscall | .Sysenter | .Sysret | .Sysretq | .Ud2 | .Invalid => true
+        | .Syscall | .Sysenter | .Sysret | .Sysretq | .Ud0 | .Ud1 | .Ud2 | .Invalid => true
         .Movsd | .Cmpsd => insn.op_count == 0u8
         _ => false
     }
 }
 
-/// Conservative predicate: returns `false` only for pure-integer, control-flow,
-/// and fence/NOP instructions that never depend on or observe host `FPCR`.
+/// Conservative predicate: returns `false` only for integer, bitwise, move,
+/// shuffle, crypto, control-flow, `MXCSR` load/store, and fence/NOP instructions
+/// whose interpreter execution never depends on or observes host `FPCR`.
 priv fn interp_insn_needs_host_fpcr(insn: x86_ir.DecodedInsn) -> bool {
-    if (insn.flags & (x86_ir.InsnFlags.VEX | x86_ir.InsnFlags.EVEX | x86_ir.InsnFlags.XOP)) != 0u32 {
+    if (insn.flags & (x86_ir.InsnFlags.EVEX | x86_ir.InsnFlags.XOP)) != 0u32 {
         return true
+    }
+    if (insn.flags & x86_ir.InsnFlags.VEX) != 0u32 {
+        return match insn.mnemonic {
+            .Vzeroupper | .Vzeroall | .Vstmxcsr | .Vldmxcsr
+            | .Andn | .Bextr | .Blsi | .Blsmsk | .Blsr | .Bzhi | .Mulx | .Pdep | .Pext | .Rorx | .Sarx | .Shrx | .Shlx
+            | .Vmovaps | .Vmovapd | .Vmovups | .Vmovupd | .Vmovdqa | .Vmovdqu
+            | .Vmovntdq | .Vmovntdqa | .Vmovntps | .Vmovntpd | .Vlddqu
+            | .Vmovd | .Vmovq | .Vmovss | .Vmovsd
+            | .Vmovlhps | .Vmovhlps | .Vmovlps | .Vmovhps | .Vmovlpd | .Vmovhpd
+            | .Vmovddup | .Vmovsldup | .Vmovshdup
+            | .Vpinsrb | .Vpinsrw | .Vpinsrd | .Vpinsrq
+            | .Vpextrb | .Vpextrw | .Vpextrd | .Vpextrq
+            | .Vinsertps | .Vextractps
+            | .Vbroadcastss | .Vbroadcastsd | .Vbroadcastf128 | .Vbroadcasti128
+            | .Vpbroadcastb | .Vpbroadcastw | .Vpbroadcastd | .Vpbroadcastq
+            | .Vinsertf128 | .Vextractf128 | .Vinserti128 | .Vextracti128
+            | .Vperm2f128 | .Vperm2i128 | .Vpermilps | .Vpermilpd
+            | .Vpermps | .Vpermpd | .Vpermd | .Vpermq
+            | .Vblendps | .Vblendpd | .Vblendvps | .Vblendvpd
+            | .Vpblendd | .Vpblendvb | .Vpblendw
+            | .Vshufps | .Vshufpd | .Vunpcklps | .Vunpckhps | .Vunpcklpd | .Vunpckhpd
+            | .Vandps | .Vandpd | .Vandnps | .Vandnpd | .Vorps | .Vorpd | .Vxorps | .Vxorpd
+            | .Vmovmskps | .Vmovmskpd | .Vpmovmskb | .Vptest
+            | .Vpaddb | .Vpaddw | .Vpaddd | .Vpaddq
+            | .Vpaddsb | .Vpaddsw | .Vpaddusb | .Vpaddusw
+            | .Vpsubb | .Vpsubw | .Vpsubd | .Vpsubq
+            | .Vpsubsb | .Vpsubsw | .Vpsubusb | .Vpsubusw
+            | .Vpmullw | .Vpmulhw | .Vpmulhuw | .Vpmulld
+            | .Vpmuludq | .Vpmuldq | .Vpmulhrsw | .Vpmaddwd | .Vpmaddubsw
+            | .Vpdpbusd | .Vpdpbusds | .Vpdpwssd | .Vpdpwssds
+            | .Vpand | .Vpandn | .Vpor | .Vpxor
+            | .Vpsllw | .Vpslld | .Vpsllq | .Vpsrlw | .Vpsrld | .Vpsrlq
+            | .Vpsraw | .Vpsrad | .Vpsraq | .Vpsllvd | .Vpsllvq | .Vpsrlvd | .Vpsrlvq | .Vpsravd | .Vpsravq
+            | .Vpslldq | .Vpsrldq
+            | .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq
+            | .Vpcmpgtb | .Vpcmpgtw | .Vpcmpgtd | .Vpcmpgtq
+            | .Vpminsb | .Vpminsw | .Vpminsd | .Vpminub | .Vpminuw | .Vpminud
+            | .Vpmaxsb | .Vpmaxsw | .Vpmaxsd | .Vpmaxub | .Vpmaxuw | .Vpmaxud
+            | .Vpabsb | .Vpabsw | .Vpabsd | .Vpavgb | .Vpavgw | .Vpsadbw
+            | .Vpsignb | .Vpsignw | .Vpsignd | .Vpalignr
+            | .Vphaddw | .Vphaddd | .Vphaddsw | .Vphsubw | .Vphsubd | .Vphsubsw
+            | .Vphminposuw | .Vmpsadbw | .Vpshufb | .Vpshufd | .Vpshufhw | .Vpshuflw
+            | .Vpunpcklbw | .Vpunpcklwd | .Vpunpckldq | .Vpunpcklqdq
+            | .Vpunpckhbw | .Vpunpckhwd | .Vpunpckhdq | .Vpunpckhqdq
+            | .Vpacksswb | .Vpackuswb | .Vpackssdw | .Vpackusdw
+            | .Vpmovsxbw | .Vpmovsxbd | .Vpmovsxbq | .Vpmovsxwd | .Vpmovsxwq | .Vpmovsxdq
+            | .Vpmovzxbw | .Vpmovzxbd | .Vpmovzxbq | .Vpmovzxwd | .Vpmovzxwq | .Vpmovzxdq
+            | .Vpmaskmovd | .Vpmaskmovq | .Vmaskmovps | .Vmaskmovpd | .Vmaskmovdqu
+            | .Vpgatherdd | .Vpgatherdq | .Vpgatherqd | .Vpgatherqq
+            | .Vgatherdps | .Vgatherdpd | .Vgatherqps | .Vgatherqpd
+            | .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vaesimc | .Vaeskeygenassist
+            | .Vpclmulqdq | .Vgf2p8mulb | .Vgf2p8affineqb | .Vgf2p8affineinvqb => false
+            _ => true
+        }
     }
     match insn.mnemonic {
         .Nop | .Fnop | .Pause | .Lfence | .Sfence | .Mfence
-        | .Mov | .Movsx | .Movsxd | .Movzx | .Lea | .Xchg | .Cmpxchg | .Xadd
+        | .Mov | .Movsx | .Movsxd | .Movzx | .Movbe | .Movnti | .Lea | .Xchg | .Cmpxchg | .Cmpxchg8b | .Cmpxchg16b | .Xadd
         | .Push | .Pop | .Leave | .Enter | .Pushf | .Pushfq | .Popf | .Popfq
-        | .Add | .Adc | .Sub | .Sbb | .Inc | .Dec | .Neg | .Not
-        | .And | .Or | .Xor | .Test | .Cmp
+        | .Add | .Adc | .Adcx | .Adox | .Sub | .Sbb | .Inc | .Dec | .Neg | .Not
+        | .And | .Or | .Xor | .Test | .Cmp | .Crc32
         | .Shl | .Shr | .Sar | .Rol | .Ror | .Rcl | .Rcr | .Shld | .Shrd
         | .Mul | .Imul | .Div | .Idiv | .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo
         | .Bsf | .Bsr | .Bt | .Bts | .Btr | .Btc | .Bswap | .Popcnt | .Lzcnt | .Tzcnt
         | .Clc | .Stc | .Cmc | .Cld | .Std | .Lahf | .Sahf
         | .Call | .Jmp | .Ret | .Loop | .Loope | .Loopne | .Jrcxz | .Jecxz
-        | .Cpuid | .Rdtsc | .Rdtscp
+        | .Cpuid | .Rdtsc | .Rdtscp | .Xgetbv | .Endbr32 | .Endbr64 | .Rdrand | .Rdseed | .Serialize
+        | .Prefetch | .Prefetchw | .Prefetchwt1 | .Prefetchnta | .Prefetcht0 | .Prefetcht1 | .Prefetcht2
+        | .Clflush | .Clflushopt | .Clwb | .Reservednop | .Ldmxcsr | .Stmxcsr
+        | .Movd | .Movq | .Movq2dq | .Movdq2q | .Movntq | .Movntdq | .Movntdqa | .Movntps | .Movntpd
+        | .Movaps | .Movapd | .Movups | .Movupd | .Movdqa | .Movdqu | .Lddqu | .Movss
+        | .Movlhps | .Movhlps | .Movlps | .Movhps | .Movlpd | .Movhpd | .Movddup | .Movsldup | .Movshdup
+        | .Pinsrb | .Pinsrw | .Pinsrd | .Pinsrq | .Pextrb | .Pextrw | .Pextrd | .Pextrq
+        | .Insertps | .Extractps | .Pmovmskb | .Movmskps | .Movmskpd | .Ptest
+        | .Andps | .Andpd | .Andnps | .Andnpd | .Orps | .Orpd | .Xorps | .Xorpd
+        | .Pand | .Pandn | .Por | .Pxor | .Pshufw | .Pshufb | .Pshufd | .Pshufhw | .Pshuflw
+        | .Shufps | .Shufpd | .Unpcklps | .Unpckhps | .Unpcklpd | .Unpckhpd
+        | .Blendps | .Blendpd | .Blendvps | .Blendvpd | .Pblendvb | .Pblendw
+        | .Paddb | .Paddw | .Paddd | .Paddq | .Paddsb | .Paddsw | .Paddusb | .Paddusw
+        | .Psubb | .Psubw | .Psubd | .Psubq | .Psubsb | .Psubsw | .Psubusb | .Psubusw
+        | .Pmullw | .Pmulhw | .Pmulhuw | .Pmulld | .Pmuludq | .Pmuldq | .Pmulhrsw | .Pmaddwd | .Pmaddubsw
+        | .Psllw | .Pslld | .Psllq | .Psrlw | .Psrld | .Psrlq | .Psraw | .Psrad | .Pslldq | .Psrldq
+        | .Pcmpeqb | .Pcmpeqw | .Pcmpeqd | .Pcmpeqq | .Pcmpgtb | .Pcmpgtw | .Pcmpgtd | .Pcmpgtq
+        | .Pminsb | .Pminsw | .Pminsd | .Pminub | .Pminuw | .Pminud
+        | .Pmaxsb | .Pmaxsw | .Pmaxsd | .Pmaxub | .Pmaxuw | .Pmaxud
+        | .Pabsb | .Pabsw | .Pabsd | .Pavgb | .Pavgw | .Psadbw | .Psignb | .Psignw | .Psignd | .Palignr
+        | .Phaddw | .Phaddd | .Phaddsw | .Phsubw | .Phsubd | .Phsubsw | .Phminposuw | .Mpsadbw
+        | .Punpcklbw | .Punpcklwd | .Punpckldq | .Punpcklqdq | .Punpckhbw | .Punpckhwd | .Punpckhdq | .Punpckhqdq
+        | .Packsswb | .Packuswb | .Packssdw | .Packusdw
+        | .Pmovsxbw | .Pmovsxbd | .Pmovsxbq | .Pmovsxwd | .Pmovsxwq | .Pmovsxdq
+        | .Pmovzxbw | .Pmovzxbd | .Pmovzxbq | .Pmovzxwd | .Pmovzxwq | .Pmovzxdq
+        | .Aesenc | .Aesenclast | .Aesdec | .Aesdeclast | .Aesimc | .Aeskeygenassist
+        | .Pclmulqdq | .Sha1rnds4 | .Sha1nexte | .Sha1msg1 | .Sha1msg2
+        | .Sha256rnds2 | .Sha256msg1 | .Sha256msg2 | .Gf2p8mulb | .Gf2p8affineqb | .Gf2p8affineinvqb
+        | .Emms | .Femms | .Maskmovq | .Maskmovdqu
         | .Movsb | .Movsw | .Movsq | .Stosb | .Stosw | .Stosd | .Stosq
         | .Lodsb | .Lodsw | .Lodsd | .Lodsq | .Cmpsb | .Cmpsw | .Cmpsq
         | .Scasb | .Scasw | .Scasd | .Scasq
-        | .Int3 | .Int1 | .Ud2 => false
+        | .Int3 | .Int1 | .Ud0 | .Ud1 | .Ud2 => false
+        .Movsd | .Cmpsd => true
         _ => x86_interp.jcc_cond(insn.mnemonic).is_none()
             && x86_interp.cmov_cond(insn.mnemonic).is_none()
             && x86_interp.setcc_cond(insn.mnemonic).is_none()
@@ -1216,79 +1300,78 @@ priv fn step_interp_trapped(
         return .Some(.NullRip { stats })
     }
 
-    // Fast direct `call`/`jmp` when `cur_rip` is already cached (avoids flushing
-    // `cpu_buf` on non-host calls and avoids re-entering `step_detail_with`).
-    let peek_handled = false
-    let ins_opt: Option<x86_ir.DecodedInsn> = .None
-    if decode_cache.peek(cur_rip).is_some() {
-        match move (try decode_cache.decode_guest(cur_rip)) {
-            .Ok(i) => { ins_opt = .Some(move i) }
-            .Err(.NullAddress) => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                cpu.rip = 0u64
-                return .Some(.NullRip { stats })
+    // Single zero-clone lookup when `cur_rip` is already cached (avoids the
+    // duplicate `peek` + `decode_guest` lookup and `DecodedInsn` copy).
+    if decode_cache.peek_hit(cur_rip) is .Some(ins_view) {
+        return step_interp_trapped_insn(
+            mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+            saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+            cur_rip, ins_view, ctx, hooks, mut stats,
+        )
+    }
+    let ins = match move decode_one_trapped(trap_buf, cur_rip, page_sz) {
+        .Ok(i) => i
+        .NullRip => {
+            if cpu_in_buf {
+                let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
             }
-            .Err(.Decode(de)) => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                cpu.rip = cur_rip
-                return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
-            }
-            .Err(e) => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                return .Some(.Error { err: e, stats })
-            }
+            cpu.rip = 0u64
+            return .Some(.NullRip { stats })
         }
-    } else {
-        match move decode_one_trapped(trap_buf, cur_rip, page_sz) {
-            .Ok(i) => { ins_opt = .Some(move i) }
-            .NullRip => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                cpu.rip = 0u64
-                return .Some(.NullRip { stats })
+        .Decode(de) => {
+            if cpu_in_buf {
+                let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
             }
-            .Decode(de) => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                cpu.rip = cur_rip
-                return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+            cpu.rip = cur_rip
+            return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+        }
+        .Fault(info) => {
+            if cpu_in_buf {
+                let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
             }
-            .Fault(info) => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                cpu.rip = cur_rip
-                slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, true, false))
-                return .Some(.MemFault { rip: cur_rip, err: .Fault, stats })
+            cpu.rip = cur_rip
+            slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, true, false))
+            return .Some(.MemFault { rip: cur_rip, err: .Fault, stats })
+        }
+        .Error(me) => {
+            if cpu_in_buf {
+                let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
             }
-            .Error(me) => {
-                if cpu_in_buf {
-                    let _ = (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)).is_ok()
-                }
-                return .Some(.Error { err: .Mem(me), stats })
-            }
+            return .Some(.Error { err: .Mem(me), stats })
         }
     }
-    let .Some(ins) = move ins_opt else { return .Some(.Error { err: .InvalidArgument, stats }) }
+    step_interp_trapped_insn(
+        mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+        saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+        cur_rip, ins, ctx, hooks, mut stats,
+    )
+}
 
+priv fn step_interp_trapped_insn(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    mut cpu_in_buf: bool,
+    saved_ic: u64,
+    saved_ctx: u64,
+    saved_table: u64,
+    host_fpcr: u64,
+    host_fpcr_loaded: bool,
+    cur_rip: u64,
+    ins: x86_ir.DecodedInsn,
+    ctx: x86_interp.InterpCtx,
+    hooks: x86_exec.HookRegistry,
+    mut stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
     match try_step_call_or_jmp_in_buf(
         mut slot, trap_buf, cpu_buf_addr, mut cpu, mut cpu_in_buf,
         saved_ic, saved_ctx, saved_table, cur_rip, ins, ctx, hooks, mut stats,
     ) {
         .Done(o) => return .Some(o)
-        .Continue => { peek_handled = true }
+        .Continue => return .None
         .NotHandled => {}
-    }
-    if peek_handled {
-        return .None
     }
 
     if cpu_in_buf {
