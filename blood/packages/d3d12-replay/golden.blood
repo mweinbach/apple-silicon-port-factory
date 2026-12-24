@@ -42,6 +42,79 @@ pub struct FrameImage {
     pub rgba: Vec<u8>
 }
 
+/// Domain separator matching Rust `crates/d3d12-replay/src/golden.rs:25`.
+pub const GOLDEN_RGB8_DOMAIN: str = "d3d12-replay/golden/rgb8/v1"
+/// Domain separator for 128-bit `KeyHasher` digests of raw buffer outputs.
+pub const GOLDEN_BUF_DOMAIN: str = "d3d12-replay/golden/buf/v1"
+
+/// Hash digest format written to golden text files (`--golden-format`).
+/// `verify_golden_file` auto-detects all formats (32-hex RGB8, 16-hex FNV-1a,
+/// and 64-hex SHA-256) regardless of the selected write format.
+@derive(Copy, Eq, Hash, Show)
+pub enum GoldenHashFormat {
+    /// Rust-compatible 128-bit dual-XXH64 `KeyHasher` over packed RGB8 (`<w>x<h> <32-hex>\n`).
+    KeyHasherRgb8
+    /// 64-bit FNV-1a over dimensions + RGBA8 bytes (`fnv1a64=<16-hex>`).
+    Fnv1a
+    /// 256-bit SHA-256 over RGBA8 bytes (`sha256=<64-hex>`).
+    Sha256
+    /// Legacy combined line containing both `fnv1a64=<16-hex>` and `sha256=<64-hex>`.
+    Legacy
+}
+
+/// Parse a `--golden-format` value (`"rgb8"`, `"fnv1a"`, `"sha256"`, or `"legacy"`).
+pub fn GoldenHashFormat.parse(text: str) -> Option<GoldenHashFormat> {
+    match text {
+        "rgb8" | "xxh128" | "keyhasher" => .Some(.KeyHasherRgb8)
+        "fnv1a" | "fnv1a64" => .Some(.Fnv1a)
+        "sha256" => .Some(.Sha256)
+        "legacy" => .Some(.Legacy)
+        _ => .None
+    }
+}
+
+/// Compute Rust-compatible 128-bit `KeyHasher` digest over packed RGB8 bytes
+/// (`crates/d3d12-replay/src/golden.rs::FrameImage::pixel_hash`).
+pub fn key_hasher_rgb8(width: u32, height: u32, rgb: [u8]) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new(GOLDEN_RGB8_DOMAIN)
+    h.u32(width)
+    h.u32(height)
+    h.bytes(rgb)
+    h.finish()
+}
+
+/// Compute deterministic 128-bit `KeyHasher` digest over a raw byte buffer.
+pub fn key_hasher_buffer(bytes: [u8]) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new(GOLDEN_BUF_DOMAIN)
+    h.u64(bytes.len())
+    h.bytes(bytes)
+    h.finish()
+}
+
+/// Extract tightly-packed RGB8 pixels (`width * height * 3` bytes, dropping alpha).
+pub fn FrameImage.to_rgb8(img: FrameImage) -> Vec<u8> {
+    let pixels = img.rgba.len() / 4u64
+    let out = std.bytes.Bytes.with_capacity(pixels * 3u64)
+    for i in 0u64..pixels {
+        let base = i * 4u64
+        out.push_byte(img.rgba[base])
+        out.push_byte(img.rgba[base + 1u64])
+        out.push_byte(img.rgba[base + 2u64])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compute Rust-compatible 128-bit `KeyHasher` RGB8 pixel hash (drops alpha).
+pub fn FrameImage.key_hasher_rgb8(img: FrameImage) -> shader_types.Hash128 {
+    let rgb = img.to_rgb8()
+    d3d12_replay.key_hasher_rgb8(img.width, img.height, rgb.view_of())
+}
+
+/// Compute canonical 32-character lowercase hex RGB8 `KeyHasher` digest.
+pub fn FrameImage.key_hasher_rgb8_hex(img: FrameImage) -> str {
+    img.key_hasher_rgb8().to_hex()
+}
+
 /// Compute deterministic 64-bit FNV-1a digest over dimensions and RGBA8 pixel bytes.
 pub fn FrameImage.fnv1a64(img: FrameImage) -> u64 {
     let hdr = std.bytes.Bytes.with_capacity(24)
@@ -83,6 +156,15 @@ pub fn CapturedOutput.sha256_hex(out: CapturedOutput) -> str needs { ReplaySha25
     match out {
         .Image(img) => img.sha256_hex()
         .Buffer { bytes, .. } => sha256_bytes_hex(bytes.view_of())
+    }
+}
+
+/// Return canonical 32-character lowercase hex 128-bit `KeyHasher` digest
+/// (RGB8 for images, matching Rust `d3d12-replay/src/golden.rs`, or raw buffer).
+pub fn CapturedOutput.key_hasher_hex(out: CapturedOutput) -> str {
+    match out {
+        .Image(img) => img.key_hasher_rgb8_hex()
+        .Buffer { bytes, .. } => key_hasher_buffer(bytes.view_of()).to_hex()
     }
 }
 
@@ -858,19 +940,56 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { GoldenError } 
     }
 }
 
-priv fn format_hash_file(out: CapturedOutput) -> Vec<u8> needs { ReplaySha256Ffi } {
-    let fnv = out.fnv1a64_hex()
-    let sha = out.sha256_hex()
-    let text = match out {
-        .Image(img) => "image ${img.width}x${img.height} rgba8 fnv1a64=$fnv sha256=$sha\n"
-        .Buffer { bytes, .. } => "buffer ${bytes.len()} fnv1a64=$fnv sha256=$sha\n"
+priv fn format_hash_file(out: CapturedOutput, fmt: GoldenHashFormat) -> Vec<u8> needs { ReplaySha256Ffi } {
+    let text = match fmt {
+        .KeyHasherRgb8 => {
+            let kh = out.key_hasher_hex()
+            match out {
+                .Image(img) => "${img.width}x${img.height} $kh\n"
+                .Buffer { bytes, .. } => "buffer ${bytes.len()} $kh\n"
+            }
+        }
+        .Fnv1a => {
+            let fnv = out.fnv1a64_hex()
+            match out {
+                .Image(img) => "image ${img.width}x${img.height} rgba8 fnv1a64=$fnv\n"
+                .Buffer { bytes, .. } => "buffer ${bytes.len()} fnv1a64=$fnv\n"
+            }
+        }
+        .Sha256 => {
+            let sha = out.sha256_hex()
+            match out {
+                .Image(img) => "image ${img.width}x${img.height} rgba8 sha256=$sha\n"
+                .Buffer { bytes, .. } => "buffer ${bytes.len()} sha256=$sha\n"
+            }
+        }
+        .Legacy => {
+            let fnv = out.fnv1a64_hex()
+            let sha = out.sha256_hex()
+            match out {
+                .Image(img) => "image ${img.width}x${img.height} rgba8 fnv1a64=$fnv sha256=$sha\n"
+                .Buffer { bytes, .. } => "buffer ${bytes.len()} fnv1a64=$fnv sha256=$sha\n"
+            }
+        }
     }
     let b: [u8] = text
     copy_slice_to_vec(b)
 }
 
-/// Write `out` to `path` as `.png`, `.ppm`, `.raw`/`.bin`, or a deterministic hash text file.
+/// Write `out` to `path` as `.png`, `.ppm`, `.raw`/`.bin`, or a legacy deterministic
+/// hash text file (`fnv1a64=... sha256=...`). Use `write_golden_file_with_format`
+/// to select Rust-compatible 128-bit RGB8 `KeyHasher` output.
 pub fn write_golden_file(path: str, out: CapturedOutput) needs { std.sys.Fs, ReplaySha256Ffi } fails { GoldenError } {
+    write_golden_file_with_format(path, out, .Legacy)?
+}
+
+/// Write `out` to `path` as `.png`, `.ppm`, `.raw`/`.bin`, or a hash text file
+/// formatted according to `fmt`.
+pub fn write_golden_file_with_format(
+    path: str,
+    out: CapturedOutput,
+    fmt: GoldenHashFormat,
+) needs { std.sys.Fs, ReplaySha256Ffi } fails { GoldenError } {
     let payload: Vec<u8> = match golden_kind_for_path(path) {
         .Png => match out {
             .Image(img) => encode_png_rgba8(img)?
@@ -884,7 +1003,7 @@ pub fn write_golden_file(path: str, out: CapturedOutput) needs { std.sys.Fs, Rep
             .Image(img) => img.rgba.clone()
             .Buffer { bytes, .. } => bytes.clone()
         }
-        .HashText => format_hash_file(out)
+        .HashText => format_hash_file(out, fmt)
     }
     match (try std.sys.Fs.lstat(path)) {
         .Ok(st) => {
@@ -958,6 +1077,19 @@ priv fn split_ws_tokens(line: str) -> Vec<str> {
     out
 }
 
+priv fn is_ascii_hex_str(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        if std.enc.hex_nibble(raw[i]).is_none() {
+            return false
+        }
+    }
+    true
+}
+
 priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenCheck needs { ReplaySha256Ffi } fails { GoldenError } {
     let lines = text.lines()
     let line_opt: Option<str> = .None
@@ -974,9 +1106,11 @@ priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenChe
     let tokens = split_ws_tokens(line)
     let got_fnv = out.fnv1a64_hex()
     let got_sha = out.sha256_hex()
+    let got_kh = out.key_hasher_hex()
     let summary = out.summary()
     let exp_sha: Option<str> = .None
     let exp_fnv: Option<str> = .None
+    let exp_kh: Option<str> = .None
     let exp_dims: Option<str> = .None
     for i in 0u64..tokens.len() {
         let tok = tokens[i]
@@ -984,20 +1118,26 @@ priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenChe
             exp_sha = .Some(ascii_lower_from(tok, 7u64)?)
         } else if tok.starts_with("fnv1a64=") {
             exp_fnv = .Some(ascii_lower_from(tok, 8u64)?)
-        } else if tok == "image" || tok == "buffer" || tok == "rgba8" {
+        } else if tok.starts_with("rgb8=") {
+            exp_kh = .Some(ascii_lower_from(tok, 5u64)?)
+        } else if tok.starts_with("xxh128=") {
+            exp_kh = .Some(ascii_lower_from(tok, 7u64)?)
+        } else if tok == "image" || tok == "buffer" || tok == "rgba8" || tok == "rgb8" {
             // metadata keyword
         } else if tok.contains("x") && exp_dims.is_none() && tok.len() <= 20u64 {
             exp_dims = .Some(tok.clone())
         } else if i == 1u64 && tokens[0] == "buffer" {
             exp_dims = .Some("$tok bytes")
-        } else if exp_sha.is_none() && tok.len() == 64u64 {
+        } else if exp_sha.is_none() && tok.len() == 64u64 && is_ascii_hex_str(tok) {
             exp_sha = .Some(ascii_lower(tok)?)
-        } else if exp_fnv.is_none() && tok.len() == 16u64 {
+        } else if exp_kh.is_none() && tok.len() == 32u64 && is_ascii_hex_str(tok) {
+            exp_kh = .Some(ascii_lower(tok)?)
+        } else if exp_fnv.is_none() && tok.len() == 16u64 && is_ascii_hex_str(tok) {
             exp_fnv = .Some(ascii_lower(tok)?)
         }
     }
-    if exp_sha.is_none() && exp_fnv.is_none() {
-        fail .Format { message: "no sha256 or fnv1a64 digest found in golden hash file" }
+    if exp_sha.is_none() && exp_fnv.is_none() && exp_kh.is_none() {
+        fail .Format { message: "no rgb8 (32-hex), sha256 (64-hex), or fnv1a64 (16-hex) digest found in golden hash file" }
     }
     if exp_dims is .Some(dims) {
         let actual_dims = match out {
@@ -1005,7 +1145,7 @@ priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenChe
             .Buffer { bytes, .. } => "${bytes.len()} bytes"
         }
         if dims != actual_dims {
-            let eh = exp_sha ?? (exp_fnv ?? "")
+            let eh = exp_kh ?? (exp_sha ?? (exp_fnv ?? ""))
             return GoldenCheck {
                 path: path.clone()
                 summary
@@ -1028,10 +1168,20 @@ priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenChe
         .Some(f) => got_fnv == f
         .None => true
     }
-    let passed = sha_ok && fnv_ok
-    let expected_hash = exp_sha ?? (exp_fnv ?? "")
+    let kh_ok = match exp_kh {
+        .Some(k) => got_kh == k
+        .None => true
+    }
+    let passed = sha_ok && fnv_ok && kh_ok
+    let expected_hash = (exp_kh ?? (exp_sha ?? (exp_fnv ?? ""))).clone()
     let detail = if passed {
-        "exact hash match"
+        if exp_kh.is_some() {
+            "exact pixel hash match (rgb8=$got_kh)"
+        } else {
+            "exact hash match"
+        }
+    } else if exp_kh.is_some() && !kh_ok {
+        "MISMATCH (got_rgb8=$got_kh expected=$expected_hash)"
     } else {
         "MISMATCH (expected=$expected_hash)"
     }

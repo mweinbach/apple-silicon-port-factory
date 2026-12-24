@@ -86,6 +86,8 @@ pub struct ShaderOptions {
     pub until: Option<u64> = .None
     pub max_messages: u64 = DEFAULT_MAX_MESSAGES
     pub compile_metallib: bool = false
+    pub no_compile: bool = false
+    pub jobs: u64 = 0
 }
 
 /// Summary report produced by `inspect_shaders` / `inspect_and_compile_shaders`.
@@ -340,7 +342,12 @@ priv fn run_shader_scan(
 
     for i in 0u64..work.len() {
         let item = work[i]
-        let (fmt, status, detail, msl_opt) = translate_one_shader(item)
+        let (fmt, status, detail, msl_opt): (ShaderFormat, ShaderStatus, str, Option<str>) = if opts.no_compile {
+            let f = identify_shader_format(item.blob.view_of())
+            (f, .Unsupported, "skipped (--no-compile)", .None)
+        } else {
+            translate_one_shader(item)
+        }
         match fmt {
             .Dxbc { .. } => dxbc_count += 1u64
             .Dxil { .. } => dxil_count += 1u64

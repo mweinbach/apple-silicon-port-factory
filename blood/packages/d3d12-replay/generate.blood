@@ -1,0 +1,755 @@
+/// Clean-room synthetic `AW2DTRC\0` v1 trace generators for `d3d12-replay --generate`.
+///
+/// Uses only tiny self-contained SM 5.0 DXBC bytecode builders (zero external
+/// fixture files, zero game assets) so generated traces execute live on Metal 4
+/// via `d3d12-replay --replay --backend metal` and `--bench`.
+namespace d3d12_replay
+
+/// Canonical names accepted by `generate_trace` and `--generate <kind>`.
+pub const SYNTHETIC_NAMES: [str; 8] = [
+    "clear",
+    "triangle",
+    "compute",
+    "clear-resolve",
+    "indirect-draws",
+    "barrier-chains",
+    "descriptor-churn",
+    "many-draws",
+]
+
+/// Error returned while generating a synthetic trace.
+@derive(Eq, Show)
+pub enum GenerateError {
+    UnknownKind { kind: str }
+    Build { message: str }
+}
+
+/// Format `err` as a human-readable diagnostic string.
+pub fn GenerateError.message(err: GenerateError) -> str {
+    match err {
+        .UnknownKind { kind } => "unknown synthetic trace '$kind' (expected one of: clear, triangle, compute, clear-resolve, indirect-draws, barrier-chains, descriptor-churn, many-draws)"
+        .Build { message } => "generate failed: $message"
+    }
+}
+
+priv const GEN_DEV: u64 = 0x1000
+priv const GEN_QUEUE: u64 = 0x1100
+priv const GEN_ALLOC: u64 = 0x1200
+priv const GEN_LIST: u64 = 0x1300
+priv const GEN_FENCE: u64 = 0x1400
+priv const GEN_SWAP: u64 = 0x1500
+priv const GEN_BB0: u64 = 0x1600
+priv const GEN_RTV_HEAP: u64 = 0x1700
+priv const GEN_RTV_CPU: u64 = 0x7000_0000
+priv const GEN_RS: u64 = 0x1800
+priv const GEN_PSO: u64 = 0x1900
+priv const GEN_CMD_SIG: u64 = 0x1A00
+
+priv fn gen_f32s(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_queue_desc(list_type: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.COMMAND_QUEUE_DESC_SIZE)
+    let s = b.slice_mut(0, d3d12_types.COMMAND_QUEUE_DESC_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, list_type)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_heap_props(heap_type: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.HEAP_PROPERTIES_SIZE)
+    let s = b.slice_mut(0, d3d12_types.HEAP_PROPERTIES_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, heap_type)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_desc_heap(heap_type: u32, count: u32, flags: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(trace_format.DESCRIPTOR_HEAP_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.DESCRIPTOR_HEAP_DESC_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, heap_type)
+    std.bytes.store_u32_le_slice(mut s, 4, count)
+    std.bytes.store_u32_le_slice(mut s, 8, flags)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_buf_desc(size: u64, flags: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(trace_format.RESOURCE_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.RESOURCE_DESC_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, d3d12_types.DIM_BUFFER)
+    std.bytes.store_u64_le_slice(mut s, 16, size)
+    std.bytes.store_u32_le_slice(mut s, 24, 1u32)
+    std.bytes.store_u16_le_slice(mut s, 28, 1u16)
+    std.bytes.store_u16_le_slice(mut s, 30, 1u16)
+    std.bytes.store_u32_le_slice(mut s, 32, 0u32)
+    std.bytes.store_u32_le_slice(mut s, 36, 1u32)
+    std.bytes.store_u32_le_slice(mut s, 44, 1u32)
+    std.bytes.store_u32_le_slice(mut s, 48, flags)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_tex2d_desc(w: u32, h: u32, fmt: u32, samples: u32, flags: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(trace_format.RESOURCE_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.RESOURCE_DESC_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, d3d12_types.DIM_TEXTURE2D)
+    std.bytes.store_u64_le_slice(mut s, 16, w.to_u64())
+    std.bytes.store_u32_le_slice(mut s, 24, h)
+    std.bytes.store_u16_le_slice(mut s, 28, 1u16)
+    std.bytes.store_u16_le_slice(mut s, 30, 1u16)
+    std.bytes.store_u32_le_slice(mut s, 32, fmt)
+    std.bytes.store_u32_le_slice(mut s, 36, samples)
+    std.bytes.store_u32_le_slice(mut s, 48, flags)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_swapchain_desc(w: u32, h: u32, fmt: u32, count: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(48u64)
+    let s = b.slice_mut(0, 48u64)
+    std.bytes.store_u32_le_slice(mut s, 0, w)
+    std.bytes.store_u32_le_slice(mut s, 4, h)
+    std.bytes.store_u32_le_slice(mut s, 8, fmt)
+    std.bytes.store_u32_le_slice(mut s, 16, 1u32)
+    std.bytes.store_u32_le_slice(mut s, 24, 0x20u32)
+    std.bytes.store_u32_le_slice(mut s, 28, count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_transition(res: u64, sub: u32, s0: u32, s1: u32, flags: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.RESOURCE_BARRIER_SIZE)
+    let s = b.slice_mut(0, d3d12_types.RESOURCE_BARRIER_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, 0u32)
+    std.bytes.store_u32_le_slice(mut s, 4, flags)
+    std.bytes.store_u64_le_slice(mut s, 8, res)
+    std.bytes.store_u32_le_slice(mut s, 16, sub)
+    std.bytes.store_u32_le_slice(mut s, 20, s0)
+    std.bytes.store_u32_le_slice(mut s, 24, s1)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_uav_barrier(res: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.RESOURCE_BARRIER_SIZE)
+    let s = b.slice_mut(0, d3d12_types.RESOURCE_BARRIER_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, 2u32)
+    std.bytes.store_u64_le_slice(mut s, 8, res)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_rect(l: i32, t: i32, r: i32, bt: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(16u64)
+    let s = b.slice_mut(0, 16u64)
+    std.bytes.store_u32_le_slice(mut s, 0, l.to_u32())
+    std.bytes.store_u32_le_slice(mut s, 4, t.to_u32())
+    std.bytes.store_u32_le_slice(mut s, 8, r.to_u32())
+    std.bytes.store_u32_le_slice(mut s, 12, bt.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_vb_view(va: u64, size: u32, stride: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(16u64)
+    let s = b.slice_mut(0, 16u64)
+    std.bytes.store_u64_le_slice(mut s, 0, va)
+    std.bytes.store_u32_le_slice(mut s, 8, size)
+    std.bytes.store_u32_le_slice(mut s, 12, stride)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_uav_buf_desc(fmt: u32, first: u64, count: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(40u64)
+    let s = b.slice_mut(0, 40u64)
+    std.bytes.store_u32_le_slice(mut s, 0, fmt)
+    std.bytes.store_u32_le_slice(mut s, 4, d3d12_resources.UAV_DIM_BUFFER)
+    std.bytes.store_u64_le_slice(mut s, 8, first)
+    std.bytes.store_u32_le_slice(mut s, 16, count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn gen_raster_nocull() -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(trace_format.RASTERIZER_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.RASTERIZER_DESC_SIZE)
+    std.bytes.store_u32_le_slice(mut s, 0, 3u32)
+    std.bytes.store_u32_le_slice(mut s, 4, 1u32)
+    std.bytes.store_u32_le_slice(mut s, 24, 1u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv struct GenSigRow {
+    name: str
+    idx: u32
+    sys: u32
+    ty: u32
+    reg: u32
+    mask: u8
+    rw: u8
+}
+
+priv fn gen_dxbc_sig(rows: [GenSigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(8u32)
+    let names = std.bytes.Bytes.new()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        out.push_u32_le(off.to_u32())
+        out.push_u32_le(r.idx)
+        out.push_u32_le(r.sys)
+        out.push_u32_le(r.ty)
+        out.push_u32_le(r.reg)
+        out.push_u32_le(r.mask.to_u32() | (r.rw.to_u32() << 8))
+        names.push_str(r.name)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn gen_dxbc_container(profile: u32, ins: [GenSigRow], outs: [GenSigRow], body: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = std.bytes.Bytes.with_capacity((body.len() + 2u64) * 4u64)
+    code.push_u32_le(profile)
+    code.push_u32_le(body.len().to_u32() + 2u32)
+    for i in 0u64..body.len() {
+        code.push_u32_le(body[i])
+    }
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, gen_dxbc_sig(ins))?
+    b.push(dxbc_core.FOURCC_OSGN, gen_dxbc_sig(outs))?
+    b.push(dxbc_core.FOURCC_SHEX, std.bytes.Bytes.into_vec(move code))?
+    b.finish()?
+}
+
+priv fn gen_vs_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    gen_dxbc_container(
+        0x10050u32,
+        [GenSigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }],
+        [GenSigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn gen_ps_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    gen_dxbc_container(
+        0x50u32,
+        [],
+        [GenSigRow { name: "SV_Target", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x06000036u32, 0x1020f2u32, 0u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn gen_cs_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    gen_dxbc_container(
+        0x50050u32,
+        [],
+        [],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x0400089cu32, 0x11e000u32, 0u32, 0x5555u32,
+            0x0200005fu32, 0x20012u32, 0x0400009bu32, 64u32, 1u32, 1u32,
+            0x070000a4u32, 0x11e0f2u32, 0u32, 0x20006u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn gen_gfx_rs_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    (dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_PIXEL
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+            },
+        ]
+        static_samplers: []
+    }).to_blob()?
+}
+
+priv fn gen_cs_rs_blob() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    (dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+            },
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .DescriptorTable([
+                    dxbc_core.DescriptorRange {
+                        range_type: .Uav
+                        num_descriptors: 1u32
+                        base_shader_register: 0u32
+                        register_space: 0u32
+                        flags: 0u32
+                        offset_in_descriptors_from_table_start: 0u32
+                    },
+                ])
+            },
+        ]
+        static_samplers: []
+    }).to_blob()?
+}
+
+priv fn emit_base_swapchain(mut w: trace_format.Writer, width: u32, height: u32, mut t: u64) fails { trace_format.TraceError } {
+    let qd = gen_queue_desc(0u32)
+    let sc = gen_swapchain_desc(width, height, 28u32, 2u32)
+    let rtv_hd = gen_desc_heap(d3d12_resources.DESC_HEAP_TYPE_RTV, 4u32, 0u32)
+    w.write(.CreateDevice { device: GEN_DEV, feature_level: 0xC100 }, 0, t)?
+    t += 100
+    w.write(.CreateCommandQueue { device: GEN_DEV, queue: GEN_QUEUE, desc: qd.view_of() }, 0, t)?
+    t += 100
+    w.write(.CreateCommandAllocator { device: GEN_DEV, allocator: GEN_ALLOC, list_type: 0 }, 0, t)?
+    t += 100
+    w.write(.CreateFence { device: GEN_DEV, fence: GEN_FENCE, initial_value: 0, flags: 0 }, 0, t)?
+    t += 100
+    w.write(.CreateSwapChain { queue: GEN_QUEUE, swapchain: GEN_SWAP, desc: sc.view_of() }, 0, t)?
+    t += 100
+    w.write(.GetSwapChainBuffer { swapchain: GEN_SWAP, index: 0, resource: GEN_BB0 }, 0, t)?
+    t += 100
+    w.write(.CreateDescriptorHeap { device: GEN_DEV, heap: GEN_RTV_HEAP, desc: rtv_hd.view_of(), cpu_start: GEN_RTV_CPU, gpu_start: 0 }, 0, t)?
+    t += 100
+    w.write(.CreateRenderTargetView { resource: GEN_BB0, desc: .None, dest: GEN_RTV_CPU }, 0, t)?
+    t += 100
+    w.write(.CreateCommandList { device: GEN_DEV, list: GEN_LIST, list_type: 0, allocator: GEN_ALLOC, initial_pso: 0 }, 0, t)?
+    t += 100
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 100
+}
+
+priv fn build_gen_clear(with_resolve: bool) -> Vec<u8> fails { trace_format.TraceError } {
+    let w = trace_format.Writer.new()
+    let t: u64 = 100
+    emit_base_swapchain(mut w, 16u32, 16u32, mut t)?
+    let rtv_stride = (try d3d12_resources.get_descriptor_handle_increment_size(d3d12_resources.DESC_HEAP_TYPE_RTV)).ok() ?? 16u32
+    let msaa_id: u64 = 0x2000
+    let msaa_rtv = GEN_RTV_CPU + rtv_stride.to_u64()
+    if with_resolve {
+        let hp = gen_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)
+        let td = gen_tex2d_desc(16u32, 16u32, 28u32, 4u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        w.write(.CreateCommittedResource {
+            device: GEN_DEV, resource: msaa_id, heap_properties: hp.view_of(), heap_flags: 0,
+            desc: td.view_of(), initial_state: d3d12_resources.STATE_RENDER_TARGET,
+            clear_value: .None, gpu_va: 0,
+        }, 0, t)?
+        t += 100
+        w.write(.CreateRenderTargetView { resource: msaa_id, desc: .None, dest: msaa_rtv }, 0, t)?
+        t += 100
+    }
+    let rect = gen_rect(4, 4, 12, 12)
+    let exec_b = trace_format.U64s.encode_slice([GEN_LIST])
+    let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+
+    w.write(.Reset { list: GEN_LIST, allocator: GEN_ALLOC, pso: 0 }, 0, t)?
+    t += 100
+    w.write(.Marker { list: GEN_LIST, kind: 0, text: if with_resolve { "clear-resolve" } else { "clear" } }, 0, t)?
+    t += 100
+    if with_resolve {
+        w.write(.ClearRenderTargetView { list: GEN_LIST, rtv: msaa_rtv, color: [0.0f32, 0.5f32, 1.0f32, 1.0f32], rects: b"" }, 0, t)?
+        t += 100
+        let b1 = gen_transition(msaa_id, 0u32, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_RESOLVE_SOURCE, 0u32)
+        let b2 = gen_transition(GEN_BB0, 0u32, d3d12_resources.STATE_COMMON, d3d12_resources.STATE_RESOLVE_DEST, 0u32)
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: b1.view_of() }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: b2.view_of() }, 0, t)?
+        t += 100
+        w.write(.ResolveSubresource { list: GEN_LIST, dst: GEN_BB0, dst_sub: 0, src: msaa_id, src_sub: 0, format: 28u32 }, 0, t)?
+        t += 100
+        let b3 = gen_transition(msaa_id, 0u32, d3d12_resources.STATE_RESOLVE_SOURCE, d3d12_resources.STATE_RENDER_TARGET, 0u32)
+        let b4 = gen_transition(GEN_BB0, 0u32, d3d12_resources.STATE_RESOLVE_DEST, d3d12_resources.STATE_COMMON, 0u32)
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: b3.view_of() }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: b4.view_of() }, 0, t)?
+        t += 100
+    } else {
+        let to_rt = gen_transition(GEN_BB0, 0u32, d3d12_resources.STATE_COMMON, d3d12_resources.STATE_RENDER_TARGET, 0u32)
+        let to_common = gen_transition(GEN_BB0, 0u32, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COMMON, 0u32)
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_rt.view_of() }, 0, t)?
+        t += 100
+        w.write(.ClearRenderTargetView { list: GEN_LIST, rtv: GEN_RTV_CPU, color: [0.0f32, 0.5f32, 1.0f32, 1.0f32], rects: b"" }, 0, t)?
+        t += 100
+        w.write(.ClearRenderTargetView { list: GEN_LIST, rtv: GEN_RTV_CPU, color: [1.0f32, 1.0f32, 0.0f32, 1.0f32], rects: rect.view_of() }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_common.view_of() }, 0, t)?
+        t += 100
+    }
+    w.write(.Marker { list: GEN_LIST, kind: 1, text: "" }, 0, t)?
+    t += 100
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 100
+    w.write(.ExecuteCommandLists { queue: GEN_QUEUE, lists: exec_u }, 0, t)?
+    t += 100
+    w.write(.Present { swapchain: GEN_SWAP, sync_interval: 0, flags: 0 }, 0, t)?
+    t += 100
+    w.write(.FrameEnd { frame: 0 }, 0, t)?
+    w.into_vec()
+}
+
+priv fn build_gen_triangle(
+    draw_count: u32,
+    rs_blob: [u8],
+    vs_blob: [u8],
+    ps_blob: [u8],
+) -> Vec<u8> fails { trace_format.TraceError } {
+    let w = trace_format.Writer.new()
+    let t: u64 = 100
+    emit_base_swapchain(mut w, 8u32, 8u32, mut t)?
+    let rast = gen_raster_nocull()
+    let il = trace_format.encode_input_layout([
+        trace_format.InputElement {
+            semantic_name: "POSITION"
+            semantic_index: 0u32
+            format: 2u32
+            input_slot: 0u32
+            aligned_byte_offset: 0u32
+            input_slot_class: 0u32
+            instance_data_step_rate: 0u32
+        },
+    ])?
+    let rtv_fmts_b = trace_format.U32s.encode_slice([28u32])
+    let rtv_fmts = trace_format.U32s.from_bytes(rtv_fmts_b.view_of())?
+    let hp_up = gen_heap_props(d3d12_types.HEAP_TYPE_UPLOAD)
+    let vb_desc = gen_buf_desc(48u64, d3d12_types.RESOURCE_FLAG_NONE)
+    let vb_data = gen_f32s([
+        -1.0f32, -1.0f32, 0.0f32, 1.0f32,
+         3.0f32, -1.0f32, 0.0f32, 1.0f32,
+        -1.0f32,  3.0f32, 0.0f32, 1.0f32,
+    ])
+    let vb_id: u64 = 0x2100
+    let vb_va: u64 = 0xDEAD_0000_1000u64
+    let vb_view = gen_vb_view(vb_va, 48u32, 16u32)
+    let vp = gen_f32s([0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 1.0f32])
+    let sc = gen_rect(2, 2, 6, 6)
+    let rtv_h_b = trace_format.U64s.encode_slice([GEN_RTV_CPU])
+    let rtv_h = trace_format.U64s.from_bytes(rtv_h_b.view_of())?
+    let to_rt = gen_transition(GEN_BB0, 0u32, d3d12_resources.STATE_COMMON, d3d12_resources.STATE_RENDER_TARGET, 0u32)
+    let to_common = gen_transition(GEN_BB0, 0u32, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COMMON, 0u32)
+    let exec_b = trace_format.U64s.encode_slice([GEN_LIST])
+    let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+
+    w.write(.CreateRootSignature { device: GEN_DEV, root_signature: GEN_RS, blob: rs_blob }, 0, t)?
+    t += 100
+    w.write(.CreateGraphicsPipelineState {
+        device: GEN_DEV
+        pso: GEN_PSO
+        desc: trace_format.GraphicsPipeline {
+            root_signature: GEN_RS
+            vs: vs_blob
+            ps: ps_blob
+            ds: b""
+            hs: b""
+            gs: b""
+            stream_output: b""
+            blend: b""
+            sample_mask: std.u32.MAX
+            rasterizer: rast.view_of()
+            raster_version: 0
+            depth_stencil: b""
+            depth_stencil_version: 0
+            input_layout: il.view_of()
+            ib_strip_cut_value: 0
+            primitive_topology_type: 3
+            rtv_formats: rtv_fmts
+            dsv_format: 0
+            sample_count: 1
+            sample_quality: 0
+            node_mask: 0
+            flags: 0
+        }
+    }, 0, t)?
+    t += 100
+    w.write(.CreateCommittedResource {
+        device: GEN_DEV, resource: vb_id, heap_properties: hp_up.view_of(), heap_flags: 0,
+        desc: vb_desc.view_of(), initial_state: d3d12_resources.STATE_GENERIC_READ,
+        clear_value: .None, gpu_va: vb_va,
+    }, 0, t)?
+    t += 100
+    w.write(.WriteResource { resource: vb_id, subresource: 0, offset: 0, data: vb_data.view_of() }, 0, t)?
+    t += 100
+
+    w.write(.Reset { list: GEN_LIST, allocator: GEN_ALLOC, pso: GEN_PSO }, 0, t)?
+    t += 100
+    w.write(.Marker { list: GEN_LIST, kind: 0, text: if draw_count > 1u32 { "many-draws" } else { "triangle" } }, 0, t)?
+    t += 100
+    w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_rt.view_of() }, 0, t)?
+    t += 100
+    w.write(.OMSetRenderTargets { list: GEN_LIST, rtvs: rtv_h, dsv: 0 }, 0, t)?
+    t += 100
+    w.write(.ClearRenderTargetView { list: GEN_LIST, rtv: GEN_RTV_CPU, color: [0.0f32, 0.0f32, 1.0f32, 1.0f32], rects: b"" }, 0, t)?
+    t += 100
+    w.write(.SetGraphicsRootSignature { list: GEN_LIST, root_signature: GEN_RS }, 0, t)?
+    t += 100
+    w.write(.IASetPrimitiveTopology { list: GEN_LIST, topology: d3d12_types.TOPO_TRIANGLELIST }, 0, t)?
+    t += 100
+    w.write(.IASetVertexBuffers { list: GEN_LIST, start_slot: 0, views: vb_view.view_of() }, 0, t)?
+    t += 100
+    w.write(.RSSetViewports { list: GEN_LIST, viewports: vp.view_of() }, 0, t)?
+    t += 100
+    w.write(.RSSetScissorRects { list: GEN_LIST, rects: sc.view_of() }, 0, t)?
+    t += 100
+    let color_b = trace_format.U32s.encode_slice([
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(0.25f32),
+        std.f32.to_bits(0.5f32),
+        std.f32.to_bits(1.0f32),
+    ])
+    let color_u = trace_format.U32s.from_bytes(color_b.view_of())?
+    for _ in 0u32..draw_count {
+        w.write(.SetRoot32BitConstants { list: GEN_LIST, compute: false, param: 0, dest_offset: 0, values: color_u }, 0, t)?
+        t += 10
+        w.write(.DrawInstanced { list: GEN_LIST, vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, 0, t)?
+        t += 10
+    }
+    w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_common.view_of() }, 0, t)?
+    t += 100
+    w.write(.Marker { list: GEN_LIST, kind: 1, text: "" }, 0, t)?
+    t += 100
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 100
+    w.write(.ExecuteCommandLists { queue: GEN_QUEUE, lists: exec_u }, 0, t)?
+    t += 100
+    w.write(.Present { swapchain: GEN_SWAP, sync_interval: 0, flags: 0 }, 0, t)?
+    t += 100
+    w.write(.FrameEnd { frame: 0 }, 0, t)?
+    w.into_vec()
+}
+
+priv fn build_gen_compute(
+    mode: u32,
+    rs_blob: [u8],
+    cs_blob: [u8],
+) -> Vec<u8> fails { trace_format.TraceError } {
+    // mode: 0 = compute, 1 = indirect-draws, 2 = descriptor-churn, 3 = barrier-chains
+    let w = trace_format.Writer.new()
+    let t: u64 = 100
+    let qd = gen_queue_desc(0u32)
+    let sv_hd = gen_desc_heap(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, 4u32, d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE)
+    let cpu_hd = gen_desc_heap(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, 4u32, 0u32)
+    let hp_def = gen_heap_props(d3d12_types.HEAP_TYPE_DEFAULT)
+    let hp_rb = gen_heap_props(d3d12_types.HEAP_TYPE_READBACK)
+    let hp_up = gen_heap_props(d3d12_types.HEAP_TYPE_UPLOAD)
+    let uav_desc = gen_buf_desc(1024u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    let rb_desc = gen_buf_desc(1024u64, d3d12_types.RESOURCE_FLAG_NONE)
+    let uav_view = gen_uav_buf_desc(2u32, 0u64, 64u32)
+    let stride = (try d3d12_resources.get_descriptor_handle_increment_size(d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV)).ok() ?? 32u32
+    let sv_heap: u64 = 0x1710
+    let cpu_heap: u64 = 0x1720
+    let sv_cpu: u64 = 0x1_0000
+    let sv_gpu: u64 = 0x2_0000
+    let cpu_base: u64 = 0x3_0000
+    let uav_id: u64 = 0x2200
+    let rb_id: u64 = 0x2201
+    let arg_id: u64 = 0x2202
+
+    w.write(.CreateDevice { device: GEN_DEV, feature_level: 0xC100 }, 0, t)?
+    t += 100
+    w.write(.CreateCommandQueue { device: GEN_DEV, queue: GEN_QUEUE, desc: qd.view_of() }, 0, t)?
+    t += 100
+    w.write(.CreateCommandAllocator { device: GEN_DEV, allocator: GEN_ALLOC, list_type: 0 }, 0, t)?
+    t += 100
+    w.write(.CreateRootSignature { device: GEN_DEV, root_signature: GEN_RS, blob: rs_blob }, 0, t)?
+    t += 100
+    w.write(.CreateComputePipelineState { device: GEN_DEV, pso: GEN_PSO, root_signature: GEN_RS, cs: cs_blob, flags: 0 }, 0, t)?
+    t += 100
+    w.write(.CreateDescriptorHeap { device: GEN_DEV, heap: sv_heap, desc: sv_hd.view_of(), cpu_start: sv_cpu, gpu_start: sv_gpu }, 0, t)?
+    t += 100
+    if mode == 2u32 {
+        w.write(.CreateDescriptorHeap { device: GEN_DEV, heap: cpu_heap, desc: cpu_hd.view_of(), cpu_start: cpu_base, gpu_start: 0 }, 0, t)?
+        t += 100
+    }
+    w.write(.CreateCommittedResource {
+        device: GEN_DEV, resource: uav_id, heap_properties: hp_def.view_of(), heap_flags: 0,
+        desc: uav_desc.view_of(), initial_state: d3d12_resources.STATE_UNORDERED_ACCESS,
+        clear_value: .None, gpu_va: 0xCAFE_0000_1000,
+    }, 0, t)?
+    t += 100
+    w.write(.CreateCommittedResource {
+        device: GEN_DEV, resource: rb_id, heap_properties: hp_rb.view_of(), heap_flags: 0,
+        desc: rb_desc.view_of(), initial_state: d3d12_resources.STATE_COPY_DEST,
+        clear_value: .None, gpu_va: 0xCAFE_0000_2000,
+    }, 0, t)?
+    t += 100
+    if mode == 2u32 {
+        w.write(.CreateUnorderedAccessView { resource: uav_id, counter: 0, desc: .Some(uav_view.view_of()), dest: cpu_base }, 0, t)?
+        t += 100
+        for s_idx in 0u64..4u64 {
+            w.write(.CopyDescriptorsSimple { count: 1u32, dest: sv_cpu + s_idx * stride.to_u64(), src: cpu_base, heap_type: 0u32 }, 0, t)?
+            t += 20
+        }
+    } else {
+        w.write(.CreateUnorderedAccessView { resource: uav_id, counter: 0, desc: .Some(uav_view.view_of()), dest: sv_cpu }, 0, t)?
+        t += 100
+    }
+    if mode == 1u32 {
+        let sig_args = std.bytes.Bytes.zeroed(16u64)
+        let ss = sig_args.slice_mut(0, 16u64)
+        std.bytes.store_u32_le_slice(mut ss, 0, d3d12_extras.INDIRECT_ARG_DISPATCH)
+        let sig_v = std.bytes.Bytes.into_vec(move sig_args)
+        w.write(.CreateCommandSignature { device: GEN_DEV, signature: GEN_CMD_SIG, root_signature: 0, byte_stride: 12u32, arguments: sig_v.view_of() }, 0, t)?
+        t += 100
+        let ad = gen_buf_desc(16u64, d3d12_types.RESOURCE_FLAG_NONE)
+        w.write(.CreateCommittedResource {
+            device: GEN_DEV, resource: arg_id, heap_properties: hp_up.view_of(), heap_flags: 0,
+            desc: ad.view_of(), initial_state: d3d12_resources.STATE_GENERIC_READ,
+            clear_value: .None, gpu_va: 0xCAFE_0000_3000,
+        }, 0, t)?
+        t += 100
+        let disp = trace_format.U32s.encode_slice([1u32, 1u32, 1u32])
+        w.write(.WriteResource { resource: arg_id, subresource: 0, offset: 0, data: disp.view_of() }, 0, t)?
+        t += 100
+    }
+    w.write(.CreateCommandList { device: GEN_DEV, list: GEN_LIST, list_type: 0, allocator: GEN_ALLOC, initial_pso: 0 }, 0, t)?
+    t += 100
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 100
+
+    let heaps_b = trace_format.U64s.encode_slice([sv_heap])
+    let heaps_u = trace_format.U64s.from_bytes(heaps_b.view_of())?
+    let consts_b = trace_format.U32s.encode_slice([
+        std.f32.to_bits(3.5f32),
+        std.f32.to_bits(-2.0f32),
+        std.f32.to_bits(0.25f32),
+        std.f32.to_bits(42.0f32),
+    ])
+    let consts_u = trace_format.U32s.from_bytes(consts_b.view_of())?
+    let to_copy = gen_transition(uav_id, 0xFFFF_FFFFu32, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE, 0u32)
+    let to_uav = gen_transition(uav_id, 0xFFFF_FFFFu32, d3d12_resources.STATE_COPY_SOURCE, d3d12_resources.STATE_UNORDERED_ACCESS, 0u32)
+    let uav_b = gen_uav_barrier(uav_id)
+    let exec_b = trace_format.U64s.encode_slice([GEN_LIST])
+    let exec_u = trace_format.U64s.from_bytes(exec_b.view_of())?
+
+    w.write(.Reset { list: GEN_LIST, allocator: GEN_ALLOC, pso: GEN_PSO }, 0, t)?
+    t += 100
+    let label = match mode {
+        1u32 => "indirect-draws"
+        2u32 => "descriptor-churn"
+        3u32 => "barrier-chains"
+        _ => "compute"
+    }
+    w.write(.Marker { list: GEN_LIST, kind: 0, text: label }, 0, t)?
+    t += 100
+    w.write(.SetDescriptorHeaps { list: GEN_LIST, heaps: heaps_u }, 0, t)?
+    t += 100
+    w.write(.SetComputeRootSignature { list: GEN_LIST, root_signature: GEN_RS }, 0, t)?
+    t += 100
+    w.write(.SetRoot32BitConstants { list: GEN_LIST, compute: true, param: 0, dest_offset: 0, values: consts_u }, 0, t)?
+    t += 100
+    w.write(.SetRootDescriptorTable { list: GEN_LIST, compute: true, param: 1, gpu_handle: sv_gpu }, 0, t)?
+    t += 100
+    if mode == 1u32 {
+        w.write(.ExecuteIndirect { list: GEN_LIST, signature: GEN_CMD_SIG, max_count: 1u32, args: arg_id, args_offset: 0, count: 0, count_offset: 0 }, 0, t)?
+        t += 100
+    } else if mode == 2u32 {
+        for s_idx in 0u64..4u64 {
+            w.write(.SetRootDescriptorTable { list: GEN_LIST, compute: true, param: 1, gpu_handle: sv_gpu + s_idx * stride.to_u64() }, 0, t)?
+            t += 10
+            w.write(.Dispatch { list: GEN_LIST, x: 1, y: 1, z: 1 }, 0, t)?
+            t += 10
+            if s_idx < 3u64 {
+                w.write(.ResourceBarrier { list: GEN_LIST, barriers: uav_b.view_of() }, 0, t)?
+                t += 10
+            }
+        }
+    } else if mode == 3u32 {
+        let split_b = gen_transition(uav_id, 0u32, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE, 0x1u32)
+        let split_e = gen_transition(uav_id, 0u32, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE, 0x2u32)
+        w.write(.Dispatch { list: GEN_LIST, x: 1, y: 1, z: 1 }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: uav_b.view_of() }, 0, t)?
+        t += 100
+        w.write(.Dispatch { list: GEN_LIST, x: 1, y: 1, z: 1 }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: split_b.view_of() }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: split_e.view_of() }, 0, t)?
+        t += 100
+        w.write(.CopyBufferRegion { list: GEN_LIST, dst: rb_id, dst_offset: 0, src: uav_id, src_offset: 0, size: 1024 }, 0, t)?
+        t += 100
+        w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_uav.view_of() }, 0, t)?
+        t += 100
+        w.write(.Marker { list: GEN_LIST, kind: 1, text: "" }, 0, t)?
+        t += 100
+        w.write(.Close { list: GEN_LIST }, 0, t)?
+        t += 100
+        w.write(.ExecuteCommandLists { queue: GEN_QUEUE, lists: exec_u }, 0, t)?
+        t += 100
+        w.write(.FrameEnd { frame: 0 }, 0, t)?
+        return w.into_vec()
+    } else {
+        w.write(.Dispatch { list: GEN_LIST, x: 1, y: 1, z: 1 }, 0, t)?
+        t += 100
+    }
+    w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_copy.view_of() }, 0, t)?
+    t += 100
+    w.write(.CopyBufferRegion { list: GEN_LIST, dst: rb_id, dst_offset: 0, src: uav_id, src_offset: 0, size: 1024 }, 0, t)?
+    t += 100
+    w.write(.ResourceBarrier { list: GEN_LIST, barriers: to_uav.view_of() }, 0, t)?
+    t += 100
+    w.write(.Marker { list: GEN_LIST, kind: 1, text: "" }, 0, t)?
+    t += 100
+    w.write(.Close { list: GEN_LIST }, 0, t)?
+    t += 100
+    w.write(.ExecuteCommandLists { queue: GEN_QUEUE, lists: exec_u }, 0, t)?
+    t += 100
+    w.write(.FrameEnd { frame: 0 }, 0, t)?
+    w.into_vec()
+}
+
+priv fn wrap_gen_clear(with_resolve: bool) -> Vec<u8> fails { GenerateError } {
+    try { build_gen_clear(with_resolve)? } catch {
+        te => fail GenerateError.Build { message: te.message() }
+    }
+}
+
+priv fn wrap_gen_triangle(draw_count: u32) -> Vec<u8> fails { GenerateError } {
+    let (rs, vs, ps) = try {
+        (gen_gfx_rs_blob()?, gen_vs_blob()?, gen_ps_blob()?)
+    } catch {
+        dx => fail GenerateError.Build { message: dx.message() }
+    }
+    try { build_gen_triangle(draw_count, rs.view_of(), vs.view_of(), ps.view_of())? } catch {
+        te => fail GenerateError.Build { message: te.message() }
+    }
+}
+
+priv fn wrap_gen_compute(mode: u32) -> Vec<u8> fails { GenerateError } {
+    let (rs, cs) = try {
+        (gen_cs_rs_blob()?, gen_cs_blob()?)
+    } catch {
+        dx => fail GenerateError.Build { message: dx.message() }
+    }
+    try { build_gen_compute(mode, rs.view_of(), cs.view_of())? } catch {
+        te => fail GenerateError.Build { message: te.message() }
+    }
+}
+
+/// Generate a synthetic `AW2DTRC\0` v1 trace for `kind`.
+pub fn generate_trace(kind: str) -> Vec<u8> fails { GenerateError } {
+    match kind {
+        "clear" => wrap_gen_clear(false)?
+        "clear-resolve" => wrap_gen_clear(true)?
+        "triangle" => wrap_gen_triangle(1u32)?
+        "many-draws" => wrap_gen_triangle(16u32)?
+        "compute" => wrap_gen_compute(0u32)?
+        "indirect-draws" => wrap_gen_compute(1u32)?
+        "descriptor-churn" => wrap_gen_compute(2u32)?
+        "barrier-chains" => wrap_gen_compute(3u32)?
+        _ => fail GenerateError.UnknownKind { kind: kind.clone() }
+    }
+}

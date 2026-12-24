@@ -1192,3 +1192,206 @@ pub fn audit_barriers(data: [u8], until: Option<u64>) -> TraceAuditReport fails 
         findings
     }
 }
+
+priv fn audit_subresource_count(desc: [u8]) -> u32 {
+    let .Ok(rd) = (try trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)) else {
+        return 1u32
+    }
+    let mips = if rd.mip_levels == 0u16 { 1u32 } else { rd.mip_levels.to_u32() }
+    let arr = if rd.dimension == d3d12_types.DIM_TEXTURE3D || rd.depth_or_array_size == 0u16 {
+        1u32
+    } else {
+        rd.depth_or_array_size.to_u32()
+    }
+    let prod = mips.to_u64() * arr.to_u64()
+    if prod == 0u64 { 1u32 } else if prod > 65536u64 { 65536u32 } else { prod.to_u32() }
+}
+
+priv fn audit_read_u32(data: [u8], off: u64) -> Option<u32> {
+    match (try port_bytes.read_u32_le(data, off)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn audit_read_u64(data: [u8], off: u64) -> Option<u64> {
+    match (try port_bytes.read_u64_le(data, off)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn audit_register(mut auditor: d3d12_extras.HazardAuditor, desc: d3d12_extras.ResourceAuditDesc) {
+    // Caller guarantees `subresource_count >= 1` (via `audit_subresource_count` or literal `1`).
+    try { auditor.register_resource(desc)? } catch {
+        e => {
+            let _ = e.message()
+        }
+    }
+}
+
+/// Run `d3d12_extras.HazardAuditor` offline over a recorded `AW2DTRC\0` trace
+/// (stopping after record `until` inclusive when `.Some`), tracking resource
+/// registrations, legacy transition/aliasing/UAV barriers, direct resource
+/// accesses (copies, resolves, UAV clears, presents), and unclosed split barriers.
+pub fn audit_hazards_extras(
+    data: [u8],
+    until: Option<u64>,
+) -> d3d12_extras.HazardAuditor fails { trace_format.TraceError } {
+    let reader = trace_format.Reader.new(data)?
+    let auditor = d3d12_extras.HazardAuditor.new_enabled()
+    let sc_buffers: Map<u64, u64> = Map.new()
+    let next_alias_group: u64 = 1u64
+    let heap_alias_group: Map<u64, u64> = Map.new()
+    let next_idx: u64 = 0u64
+
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(_) => {
+                next_idx += 1u64
+            }
+            .Ok(.Some(rec)) => {
+                next_idx = rec.index + 1u64
+                if until is .Some(u) && rec.index > u {
+                    break
+                }
+                let op_label = "#${rec.index} ${rec.call.name()}"
+                match rec.call {
+                    .CreateCommittedResource { resource, desc, initial_state, .. }
+                        | .CreateReservedResource { resource, desc, initial_state, .. } => {
+                        if resource != 0u64 {
+                            audit_register(mut auditor, d3d12_extras.ResourceAuditDesc {
+                                resource
+                                subresource_count: audit_subresource_count(desc)
+                                initial_state
+                            })
+                        }
+                    }
+                    .CreatePlacedResource { resource, heap, desc, initial_state, .. } => {
+                        if resource != 0u64 {
+                            let ag = match heap_alias_group.lookup(heap) {
+                                .Some(g) => g
+                                .None => {
+                                    let g = next_alias_group
+                                    next_alias_group += 1u64
+                                    heap_alias_group.insert(heap, g)
+                                    g
+                                }
+                            }
+                            audit_register(mut auditor, d3d12_extras.ResourceAuditDesc {
+                                resource
+                                subresource_count: audit_subresource_count(desc)
+                                initial_state
+                                alias_group: ag
+                            })
+                        }
+                    }
+                    .GetSwapChainBuffer { swapchain, resource, .. } => {
+                        if resource != 0u64 {
+                            if auditor.subresource_state(resource, 0u32).is_none() {
+                                audit_register(mut auditor, d3d12_extras.ResourceAuditDesc {
+                                    resource
+                                    subresource_count: 1u32
+                                    initial_state: d3d12_extras.STATE_COMMON
+                                })
+                            }
+                            sc_buffers.insert(swapchain, resource)
+                        }
+                    }
+                    .Release { object } => {
+                        auditor.unregister_resource(object)
+                    }
+                    .ResourceBarrier { barriers, .. } => {
+                        let stride = d3d12_types.RESOURCE_BARRIER_SIZE
+                        let count = barriers.len() / stride
+                        for i in 0u64..count {
+                            let off = i * stride
+                            let .Some(ty) = audit_read_u32(barriers, off) else { break }
+                            let .Some(flags) = audit_read_u32(barriers, off + 4u64) else { break }
+                            match ty {
+                                0u32 => {
+                                    if audit_read_u64(barriers, off + 8u64) is .Some(res) {
+                                        let sub = audit_read_u32(barriers, off + 16u64) ?? 0u32
+                                        let s0 = audit_read_u32(barriers, off + 20u64) ?? 0u32
+                                        let s1 = audit_read_u32(barriers, off + 24u64) ?? 0u32
+                                        auditor.record_barrier(
+                                            op_label,
+                                            d3d12_extras.AuditBarrier.transition_split(res, sub, s0, s1, flags),
+                                        )
+                                    }
+                                }
+                                1u32 => {
+                                    let b_id = audit_read_u64(barriers, off + 8u64) ?? 0u64
+                                    let a_id = audit_read_u64(barriers, off + 16u64) ?? 0u64
+                                    let b_opt: Option<u64> = if b_id == 0u64 { .None } else { .Some(b_id) }
+                                    let a_opt: Option<u64> = if a_id == 0u64 { .None } else { .Some(a_id) }
+                                    auditor.record_barrier(op_label, d3d12_extras.AuditBarrier.aliasing(b_opt, a_opt))
+                                }
+                                2u32 => {
+                                    let r_id = audit_read_u64(barriers, off + 8u64) ?? 0u64
+                                    let r_opt: Option<u64> = if r_id == 0u64 { .None } else { .Some(r_id) }
+                                    auditor.record_barrier(op_label, d3d12_extras.AuditBarrier.uav(r_opt))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .CopyBufferRegion { dst, src, .. } | .CopyResource { dst, src, .. } => {
+                        auditor.record_operation(op_label, [
+                            d3d12_extras.ResourceAccess.new(src, d3d12_extras.ALL_SUBRESOURCES, .CopyRead),
+                            d3d12_extras.ResourceAccess.new(dst, d3d12_extras.ALL_SUBRESOURCES, .CopyWrite),
+                        ])
+                    }
+                    .CopyTextureRegion { dst, src, .. } => {
+                        let s_id = audit_read_u64(src, 0u64) ?? 0u64
+                        let d_id = audit_read_u64(dst, 0u64) ?? 0u64
+                        if s_id != 0u64 && d_id != 0u64 {
+                            auditor.record_operation(op_label, [
+                                d3d12_extras.ResourceAccess.new(s_id, d3d12_extras.ALL_SUBRESOURCES, .CopyRead),
+                                d3d12_extras.ResourceAccess.new(d_id, d3d12_extras.ALL_SUBRESOURCES, .CopyWrite),
+                            ])
+                        }
+                    }
+                    .ResolveSubresource { dst, dst_sub, src, src_sub, .. } => {
+                        auditor.record_operation(op_label, [
+                            d3d12_extras.ResourceAccess.new(src, src_sub, .ResolveRead),
+                            d3d12_extras.ResourceAccess.new(dst, dst_sub, .ResolveWrite),
+                        ])
+                    }
+                    .ClearUnorderedAccessViewUint { resource, .. }
+                        | .ClearUnorderedAccessViewFloat { resource, .. } => {
+                        if resource != 0u64 {
+                            auditor.record_operation(op_label, [
+                                d3d12_extras.ResourceAccess.new(resource, d3d12_extras.ALL_SUBRESOURCES, .UavWrite),
+                            ])
+                        }
+                    }
+                    .ExecuteIndirect { args, count, .. } => {
+                        if count != 0u64 {
+                            auditor.record_operation(op_label, [
+                                d3d12_extras.ResourceAccess.new(args, d3d12_extras.ALL_SUBRESOURCES, .IndirectArgumentRead),
+                                d3d12_extras.ResourceAccess.new(count, d3d12_extras.ALL_SUBRESOURCES, .IndirectArgumentRead),
+                            ])
+                        } else {
+                            auditor.record_operation(op_label, [
+                                d3d12_extras.ResourceAccess.new(args, d3d12_extras.ALL_SUBRESOURCES, .IndirectArgumentRead),
+                            ])
+                        }
+                    }
+                    .Present { swapchain, .. } => {
+                        if sc_buffers.lookup(swapchain) is .Some(bb) {
+                            auditor.record_operation(op_label, [
+                                d3d12_extras.ResourceAccess.new(bb, 0u32, .PresentRead),
+                            ])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = next_idx
+    auditor.finalize("end-of-trace")
+    auditor
+}

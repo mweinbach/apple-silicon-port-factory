@@ -1,5 +1,12 @@
-/// Read-only trace loader over `std.sys.Fs` (Tier 1, zero FFI) plus small
-/// shared formatting helpers for `d3d12_replay`.
+/// Read-only trace loaders:
+/// - `MmapTrace` (linear): zero-copy `PROT_READ | MAP_PRIVATE` mapping via
+///   `std.sys.Fs.open(..., .ReadNonBlockNoFollow)` (`O_RDONLY | O_NONBLOCK |
+///   O_NOFOLLOW | O_CLOEXEC`, rejecting symlinks/directories/non-regular files
+///   with zero TOCTOU), `std.sys.Fs.mmap_ro_fd`, and `MADV_SEQUENTIAL`, safely
+///   unmapped on `close` / `destroy`. Supports multi-GB traces without copying
+///   into a `Vec<u8>`.
+/// - `MappedTrace` (non-linear): preserved for backwards-compatible callers
+///   that expect an owned `Vec<u8>` buffer without an explicit `close` call.
 namespace d3d12_replay
 
 /// Standard deferral suffix reported for unimplemented specialist flags.
@@ -94,9 +101,165 @@ pub fn MappedTrace.into_vec(move t: MappedTrace) -> Vec<u8> {
     t.bytes
 }
 
+/// Close `t`, clearing its owned byte buffer (idempotent).
+pub fn MappedTrace.close(mut t: MappedTrace) {
+    t.bytes.clear()
+}
+
+/// Alias for `MappedTrace.close` (idempotent).
+pub fn MappedTrace.destroy(mut t: MappedTrace) {
+    t.bytes.clear()
+}
+
+/// Open `path` as a zero-copy read-only `MmapTrace` (`O_RDONLY | O_NONBLOCK |
+/// O_NOFOLLOW | O_CLOEXEC`, `PROT_READ | MAP_PRIVATE`, `MADV_SEQUENTIAL`).
+pub fn MappedTrace.open_mmap(path: str) -> MmapTrace needs { std.sys.Fs } fails { LoadError } {
+    MmapTrace.open(path)?
+}
+
+/// Open `path` as a zero-copy read-only `MmapTrace` and validate its 16-byte
+/// `AW2DTRC\0` header before returning.
+pub fn MappedTrace.open_mmap_validated(path: str) -> MmapTrace needs { std.sys.Fs } fails { LoadError } {
+    MmapTrace.open_validated(path)?
+}
+
 /// Open a streaming `trace_format.Reader` borrowing directly from `t`.
 pub fn MappedTrace.reader(t: MappedTrace) -> trace_format.Reader from { t } fails { trace_format.TraceError } {
     trace_format.Reader.new(t.bytes.view_of())?
+}
+
+/// Linear zero-copy read-only memory-mapped trace backed by `std.ReadMap`.
+/// On `SystemFs` (non-empty regular files), `as_bytes()` borrows directly from
+/// the `PROT_READ | MAP_PRIVATE` kernel VMA (no heap copy, supporting multi-GB
+/// traces with streaming `trace_format.Reader` records and back-ref blobs).
+/// Must be released via `MmapTrace.close(move t)` or `MmapTrace.destroy(move t)`.
+pub linear struct MmapTrace {
+    priv map: std.ReadMap
+    priv os_mapped: bool
+}
+
+priv fn close_read_map_quiet(move rm: std.ReadMap) {
+    try { std.ReadMap.close(move rm)? } catch {
+        e => {
+            let _ = e
+        }
+    }
+}
+
+priv fn validate_mmap_header(t: MmapTrace) fails { trace_format.TraceError } {
+    if t.is_empty() || t.len() < trace_format.HEADER_LEN {
+        fail .InvalidMagic
+    }
+    let _ = t.reader()?
+}
+
+priv fn MmapTrace.open_inner(path: str, validate: bool) -> MmapTrace needs { std.sys.Fs } fails { LoadError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    match st.kind {
+        .File => {}
+        .Dir => fail .Io { path: path.clone(), message: "is a directory" }
+        .Symlink => fail .Io { path: path.clone(), message: "refusing to follow symlink" }
+        _ => fail .Io { path: path.clone(), message: "not a regular file" }
+    }
+    if std.sys.Fs.native_fd(fd).is_some() {
+        let rm = try {
+            std.sys.Fs.mmap_ro_fd(fd)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+        }
+        let mapped_len = rm.len()
+        let trace = MmapTrace { map: move rm, os_mapped: mapped_len > 0u64 }
+        if trace.is_mapped() {
+            try { trace.map.advise(.Sequential)? } catch {
+                e => {
+                    let _ = e
+                }
+            }
+        }
+        if validate {
+            if (try validate_mmap_header(trace)) is .Err(te) {
+                MmapTrace.close(move trace)
+                fail .Trace(te)
+            }
+        }
+        return trace
+    }
+    // Virtual filesystem without a kernel descriptor (e.g. `MemFs`): reuse the
+    // bounded `MappedTrace` loader directly.
+    let owned = if validate {
+        MappedTrace.open_validated(path)?
+    } else {
+        MappedTrace.open(path)?
+    }
+    let raw = MappedTrace.into_vec(move owned)
+    MmapTrace.from_bytes(move raw)
+}
+
+/// Open `path` read-only without following a final-component symlink
+/// (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`), verify it is a regular
+/// file (rejecting directories and special files on the open descriptor), map
+/// it `PROT_READ | MAP_PRIVATE`, and advise `MADV_SEQUENTIAL`.
+pub fn MmapTrace.open(path: str) -> MmapTrace needs { std.sys.Fs } fails { LoadError } {
+    MmapTrace.open_inner(path, false)?
+}
+
+/// Open `path` via `MmapTrace.open` and validate its 16-byte `AW2DTRC\0` header
+/// (unmapping cleanly before failing on an invalid header).
+pub fn MmapTrace.open_validated(path: str) -> MmapTrace needs { std.sys.Fs } fails { LoadError } {
+    MmapTrace.open_inner(path, true)?
+}
+
+/// Wrap an owned `Vec<u8>` as a `MmapTrace` (no OS `mmap`; `is_mapped() == false`).
+pub fn MmapTrace.from_bytes(move bytes: Vec<u8>) -> MmapTrace {
+    let rm = std.ReadMap.from_vec(bytes)
+    MmapTrace { map: move rm, os_mapped: false }
+}
+
+/// Borrow the full raw trace bytes zero-copy from the mapping.
+pub fn MmapTrace.as_bytes(t: MmapTrace) -> [u8] from { t } {
+    t.map.view_of()
+}
+
+/// Return the mapped trace length in bytes.
+pub fn MmapTrace.len(t: MmapTrace) -> u64 {
+    t.map.len()
+}
+
+/// Return `true` when the mapped trace is empty.
+pub fn MmapTrace.is_empty(t: MmapTrace) -> bool {
+    t.map.len() == 0u64
+}
+
+/// Return `true` when backed by a live kernel `mmap` VMA (`false` for empty
+/// files, `from_bytes`, or virtual `MemFs` layers).
+pub fn MmapTrace.is_mapped(t: MmapTrace) -> bool {
+    t.os_mapped
+}
+
+/// Open a streaming zero-copy `trace_format.Reader` borrowing directly from `t`.
+pub fn MmapTrace.reader(t: MmapTrace) -> trace_format.Reader from { t } fails { trace_format.TraceError } {
+    trace_format.Reader.new(t.map.view_of())?
+}
+
+/// Safely `munmap` (or drop the in-memory buffer of) `t`.
+pub fn MmapTrace.close(move t: MmapTrace) {
+    MmapTrace.destroy(move t)
+}
+
+/// Alias for `MmapTrace.close`.
+pub fn MmapTrace.destroy(move t: MmapTrace) {
+    let MmapTrace { map, os_mapped: _ } = t
+    close_read_map_quiet(move map)
 }
 
 /// Maximum trace file size accepted by `load_trace_bytes` (512 MiB).

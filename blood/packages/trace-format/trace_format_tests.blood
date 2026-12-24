@@ -977,3 +977,209 @@ test "remaining public helpers and edge cases lower and pass" {
     assert TraceError.LengthOverflow { len: 1 }.message().contains("u32 maximum")
     assert TraceError.BlobTableFull.message().contains("u32 index range")
 }
+
+// ---- StreamWriter & UploadPageTracker tests ----------------------------------------------------
+
+priv struct SinkState {
+    data: std.bytes.Bytes
+    writes: u64
+    flushes: u64
+    fail_after_writes: Option<u64>
+}
+
+priv layer VecTraceSink(shared: std.sync.Shared<std.sync.Mutex<SinkState>>): TraceSink {
+    fn write_all(bytes: [u8]) fails { StreamError } {
+        let should_fail = shared.with_mutex { mut st =>
+            if st.fail_after_writes is .Some(limit) && st.writes >= limit {
+                true
+            } else {
+                st.data.push_bytes(bytes)
+                st.writes += 1
+                false
+            }
+        }
+        if should_fail {
+            fail .Sink { message: "injected write failure" }
+        }
+    }
+    fn flush() fails { StreamError } {
+        shared.with_mutex { mut st =>
+            st.flushes += 1
+        }
+    }
+}
+
+priv fn make_test_blob(len: u64, seed: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        b.push_byte(((i + seed.to_u64()) & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "StreamWriter matches Writer byte-for-byte with bounded chunk flushes and dedup" {
+    assert STREAM_BUFFER_CAP == 1024u64 * 1024u64
+    assert UPLOAD_PAGE_SIZE == 4096u64
+
+    let blob_a = make_test_blob(512, 11u8)
+    let blob_b = make_test_blob(600, 77u8)
+    let oversized = make_test_blob(2048, 33u8)
+
+    // Reference in-memory Writer.
+    let mem_w = Writer.new()
+    mem_w.write(.CreateDevice { device: 0x1000, feature_level: 0xC100 }, 0, 10)?
+    mem_w.write(.WriteResource { resource: 1, subresource: 0, offset: 0, data: blob_a.view_of() }, 0, 20)?
+    mem_w.write(.WriteResource { resource: 1, subresource: 0, offset: 512, data: blob_b.view_of() }, 1, 30)?
+    // Oversized single record exceeds small 256-byte chunk capacity (must flush + bypass).
+    mem_w.write(.WriteResource { resource: 2, subresource: 0, offset: 0, data: oversized.view_of() }, 1, 40)?
+    // Repeated blob_a across a flush boundary must still emit a 5-byte back-reference.
+    mem_w.write(.WriteResource { resource: 1, subresource: 0, offset: 1024, data: blob_a.view_of() }, 0, 50)?
+    mem_w.write(.FrameEnd { frame: 0 }, 0, 60)?
+    let expected = mem_w.into_vec()
+
+    // StreamWriter with small 256-byte buffer through TraceSink layer.
+    let state = std.sync.Shared.new_mutex(SinkState {
+        data: std.bytes.Bytes.new()
+        writes: 0
+        flushes: 0
+        fail_after_writes: .None
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let sw = StreamWriter.with_buffer_capacity(256)
+    assert sw.buffer_capacity() == 256
+    assert sw.buffered_len() == HEADER_LEN
+    provide { VecTraceSink(state) } {
+        sw.write(.CreateDevice { device: 0x1000, feature_level: 0xC100 }, 0, 10)?
+        assert sw.buffered_len() <= 256
+        sw.write(.WriteResource { resource: 1, subresource: 0, offset: 0, data: blob_a.view_of() }, 0, 20)?
+        assert sw.flush_count() >= 1
+        assert sw.buffered_len() <= 256
+        sw.write(.WriteResource { resource: 1, subresource: 0, offset: 512, data: blob_b.view_of() }, 1, 30)?
+        sw.write(.WriteResource { resource: 2, subresource: 0, offset: 0, data: oversized.view_of() }, 1, 40)?
+        assert sw.buffered_len() == 0
+        sw.write(.WriteResource { resource: 1, subresource: 0, offset: 1024, data: blob_a.view_of() }, 0, 50)?
+        sw.write(.FrameEnd { frame: 0 }, 0, 60)?
+        sw.flush()?
+    }
+    assert sw.records() == 6
+    assert sw.blob_count() == 3
+    assert sw.buffered_len() == 0
+    assert sw.bytes_written() == expected.len()
+    assert sw.flushed_bytes() == expected.len()
+    assert sw.flush_count() >= 4
+
+    let (matched, flush_calls) = state.with_mutex { mut st =>
+        (std.bytes.eq(st.data.view_of(), expected.view_of()), st.flushes)
+    }
+    assert matched
+    assert flush_calls == 1
+
+    // Default 1 MiB StreamWriter crossing > 2 MiB over std.sys.Fs (MemFs) via write_fd / flush_fd.
+    let chunk = make_test_blob(300_000, 5u8)
+    provide { std.sys.MemFs } {
+        let fsw = StreamWriter.new()
+        assert fsw.buffer_capacity() == STREAM_BUFFER_CAP
+        let ref_w = Writer.new()
+        {
+            let fd = std.sys.Fs.open("/stream_1m.trc", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            for i in 0u64..8u64 {
+                let unique = make_test_blob(300_000, (i + 1u64).to_u8())
+                fsw.write_fd(fd, .WriteResource { resource: 7, subresource: 0, offset: i * 300_000, data: unique.view_of() }, 0, i)?
+                ref_w.write(.WriteResource { resource: 7, subresource: 0, offset: i * 300_000, data: unique.view_of() }, 0, i)?
+                assert fsw.buffered_len() <= STREAM_BUFFER_CAP
+            }
+            // Also reuse an identical blob across the 1 MiB boundary.
+            fsw.write_fd(fd, .WriteResource { resource: 7, subresource: 0, offset: 0, data: chunk.view_of() }, 0, 10)?
+            ref_w.write(.WriteResource { resource: 7, subresource: 0, offset: 0, data: chunk.view_of() }, 0, 10)?
+            fsw.flush_fd(fd)?
+        }
+        assert fsw.flush_count() >= 3
+        let on_disk = std.sys.Fs.read("/stream_1m.trc")?
+        let ref_bytes = ref_w.into_vec()
+        assert std.bytes.eq(on_disk.view_of(), ref_bytes.view_of())
+    }
+
+    // Error propagation from failing TraceSink.
+    let bad_state = std.sync.Shared.new_mutex(SinkState {
+        data: std.bytes.Bytes.new()
+        writes: 0
+        flushes: 0
+        fail_after_writes: .Some(0)
+    })
+    let bad_w = StreamWriter.with_buffer_capacity(16)
+    provide { VecTraceSink(bad_state) } {
+        let res = try bad_w.flush()
+        assert res is .Err(.Sink { .. })
+    }
+    std.sync.Shared.release_mutex(move bad_state)
+    assert StreamError.Sink { message: "disk full" }.message().contains("disk full")
+    assert StreamError.Trace(.InvalidMagic).message().contains("not a valid")
+}
+
+test "UploadPageTracker tracks 4 KiB XXH64 dirty pages and coalesces WriteResource deltas" {
+    let tracker = UploadPageTracker.new()
+    assert tracker.tracked_count() == 0
+    // 3 full pages + 100-byte partial tail = 12388 bytes (4 pages).
+    let buf = make_test_blob(UPLOAD_PAGE_SIZE * 3u64 + 100u64, 0u8)
+    tracker.track(0x100, buf.len())
+    assert tracker.is_tracked(0x100)
+    assert tracker.page_count(0x100) == 4
+
+    // First sync emits the entire resource as one coalesced WriteResource.
+    let w = Writer.new()
+    let n0 = tracker.sync_resource(mut w, 0x100, 0, buf.view_of(), 0, 1)?
+    assert n0 == 1
+    assert w.records() == 1
+
+    // Unchanged buffer emits 0 deltas.
+    assert tracker.sync_resource(mut w, 0x100, 0, buf.view_of(), 0, 2)? == 0
+
+    // Touch page 0 and page 1 (contiguous) plus tail page 3 (disjoint, leaving page 2 clean).
+    buf[17] ^= 0xFFu8
+    buf[UPLOAD_PAGE_SIZE + 5] ^= 0x01u8
+    buf[UPLOAD_PAGE_SIZE * 3u64 + 99] ^= 0x80u8
+    let ranges = tracker.diff_resource(0x100, buf.view_of())
+    assert ranges.len() == 2
+    assert ranges[0] == DirtyRange { offset: 0, len: UPLOAD_PAGE_SIZE * 2u64 }
+    assert ranges[1] == DirtyRange { offset: UPLOAD_PAGE_SIZE * 3u64, len: 100u64 }
+
+    // After diff_resource updates hashes, buffer is clean again.
+    assert tracker.diff_resource(0x100, buf.view_of()).is_empty()
+
+    // Touch page 2 and emit via StreamWriter.write_fd.
+    buf[UPLOAD_PAGE_SIZE * 2u64] ^= 0x55u8
+    provide { std.sys.MemFs } {
+        let emitted: u64 = 0
+        {
+            let fd = std.sys.Fs.open("/upload_delta.trc", .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let sw = StreamWriter.with_buffer_capacity(8192)
+            emitted = tracker.sync_resource_fd(mut sw, fd, 0x100, 0, buf.view_of(), 2, 99)?
+            sw.flush_fd(fd)?
+        }
+        assert emitted == 1
+        let raw = std.sys.Fs.read("/upload_delta.trc")?
+        let r = Reader.new(raw.view_of())?
+        let .Some(rec) = r.next()? else { assert false }
+        assert rec.thread == 2 && rec.t_ns == 99
+        match rec.call {
+            .WriteResource { resource, subresource, offset, data } => {
+                assert resource == 0x100 && subresource == 0
+                assert offset == UPLOAD_PAGE_SIZE * 2u64
+                assert data.len() == UPLOAD_PAGE_SIZE
+                assert data[0] == buf[UPLOAD_PAGE_SIZE * 2u64]
+            }
+            _ => assert false
+        }
+        assert r.next()?.is_none()
+    }
+
+    // Resize or untrack resets tracking state.
+    let bigger = make_test_blob(UPLOAD_PAGE_SIZE * 5u64, 3u8)
+    let r_big = tracker.diff_resource(0x100, bigger.view_of())
+    assert r_big.len() == 1 && r_big[0] == DirtyRange { offset: 0, len: bigger.len() }
+    assert tracker.untrack(0x100)
+    assert !tracker.untrack(0x100)
+    assert tracker.tracked_count() == 0
+}

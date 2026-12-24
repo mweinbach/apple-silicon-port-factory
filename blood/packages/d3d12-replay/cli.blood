@@ -14,34 +14,61 @@ pub const EXIT_DEFERRED: u8 = 2
 /// Usage text printed for `--help` / `-h` and missing-argument errors.
 pub const USAGE: str = """
 usage: d3d12-replay <trace> [modes] [options]
+       d3d12-replay --generate <kind> --out <path>
+       d3d12-replay --pipeline-keys <trace|ShaderCache> [--pso-cache <root>]
+       d3d12-replay --standalone-keys <trace|ShaderCache> [--target macos|ios|ios-simulator]
+       d3d12-replay --compare-standalone <baseline> <candidate> [--target macos|ios|ios-simulator]
+       d3d12-replay --dlssg-audit [--dll <path>] [<trace>] [--no-compile] [--json]
+       d3d12-replay --ngx-audit [--dll <path>] [<trace>] [--no-compile] [--json]
        d3d12-replay --help | -h
        d3d12-replay --version | -V
 
 modes (default: --stats):
-  --stats                 per-op counts, frames, draws, object churn
-  --dump                  one line per record
-  --audit-barriers        offline barrier, state-transition, aliasing, UAV, and PSO hazard audit
-  --shaders               extract unique shader blobs, translate via native DXBC/DXIL, report hashes
-  --replay                ordered replay via --backend (default: null)
+  --stats                   per-op counts, frames, draws, object churn
+  --dump                    one line per record
+  --audit-barriers          offline barrier, state-transition, aliasing, UAV, and PSO hazard audit
+  --audit-hazards           offline d3d12-extras HazardAuditor pass (supports --json)
+  --shaders                 extract unique shader blobs, translate via native DXBC/DXIL, report hashes
+  --replay                  ordered replay via --backend (default: null)
+  --bench                   benchmark repeatable frame_ms (min/median/p95/max; implies --backend metal)
+  --pipeline-keys           extract 128-bit KeyHasher pipeline keys as JSON
+  --standalone-keys         extract 128-bit KeyHasher standalone stage keys as JSON
+  --compare-standalone      compare standalone keys between two traces or sealed caches as JSON
+  --dlssg-audit             honest trace/DLL scan for DLSS-G / upscaler / fatbin markers
+  --ngx-audit               honest trace/DLL scan for NGX / upscaler / fatbin markers
+  --generate <kind>         generate synthetic AW2DTRC trace (clear, triangle, compute,
+                            clear-resolve, indirect-draws, barrier-chains, descriptor-churn,
+                            many-draws) to --out <path>
 
 options:
-  --backend null|metal    replay backend (default: null; --golden/--write-golden imply metal)
-  --strict                exit 1 if any unsupported record or shader failure occurs
-  --compile-metallib      with --shaders, compile translated MSL to .metallib via shader-tools
-  --golden <path>         compare readback output against golden .png/.ppm/.raw/.bin/hash file
-  --write-golden <path>   write readback output to .png/.ppm/.raw/.bin/hash file
-  --golden-target <id>    recorded resource ID (decimal or 0x hex) to read back (default: last RTV/back buffer)
-  --golden-frame N        0-based frame index to capture (default: last frame)
-  --max-delta N           max per-channel/byte abs diff (0..255) for --golden (default: 0)
-  --min-psnr DB           minimum PSNR in dB for --golden image/buffer comparison
-  --json                  emit strict RFC 8259 JSON for --audit-barriers
-  --until N               stop after record N (inclusive)
-  --max-messages N        failures/warnings listed per category (default: 200)
-  -h, --help              show this help text and exit
-  -V, --version           show version and exit
+  --backend null|metal      replay/bench backend (default: null; --bench/--golden imply metal)
+  --strict                  exit 1 if any unsupported record or shader failure occurs
+  --no-compile              skip shader translation/compilation (defaults replay/bench to null backend)
+  --compile-metallib        with --shaders, compile translated MSL to .metallib via shader-tools
+  --iters N                 measured iterations for --bench (default: 20)
+  --warmup N                warmup iterations for --bench (default: 5)
+  --jobs N                  worker thread count hint for --shaders/--bench (default: 1)
+  --passtiming              collect and print d3d12-extras PassTiming breakdown (monotonic CPU ns)
+  --out <path>              output file path for --generate
+  --pso-cache <root>        check --pipeline-keys against local M4IX .idx files under <root>
+  --target <platform>       target for standalone keys: macos|ios|ios-simulator (default: macos)
+  --dll <path>              inspect embedded PE/DXBC/MTLB/fatbin/vendor markers in <path>
+  --golden <path>           compare readback output against golden .png/.ppm/.raw/.bin/hash file
+  --write-golden <path>     write readback output to .png/.ppm/.raw/.bin/hash file
+  --golden-format <fmt>     hash text format: rgb8|fnv1a|sha256|legacy (default: rgb8; auto-detected on verify)
+  --golden-target <id>      recorded resource ID (decimal or 0x hex) to read back (default: last RTV/back buffer)
+  --golden-frame N          0-based frame index to capture (default: last frame)
+  --max-delta N             max per-channel/byte abs diff (0..255) for --golden (default: 0)
+  --min-psnr DB             minimum PSNR in dB for --golden image/buffer comparison
+  --json                    emit strict RFC 8259 JSON (audit, passtiming, vendor audit)
+  --until N                 stop after record N (inclusive)
+  --max-messages N          failures/warnings listed per category (default: 200)
+  -h, --help                show this help text and exit
+  -V, --version             show version and exit
 
-deferred flags (exits 2):
-  --bench, --dlssg-audit, --ngx-audit, --generate
+unsupported/deferred specialist flags (exits 2):
+  --dispatch, --measure-dispatch, --nr-bench, --nr-parity, --nr-compare,
+  --dlss45-inspect, --dlss45-bench, --dlss45-compare
 
 """
 
@@ -69,19 +96,58 @@ pub fn CliOutput.err(exit_code: u8, stderr: str) -> CliOutput {
 pub enum CliAction {
     Help
     Version
+    Generate {
+        kind: str
+        out_path: str
+    }
+    PipelineKeys {
+        path: str
+        pso_cache: Option<str>
+        until: Option<u64>
+    }
+    StandaloneKeys {
+        path: str
+        target: str
+        until: Option<u64>
+    }
+    CompareStandalone {
+        baseline: str
+        candidate: str
+        target: str
+        until: Option<u64>
+    }
+    DllInspect {
+        mode_label: str
+        dll_path: str
+        no_compile: bool
+    }
     Run {
         trace_path: str
         do_stats: bool
         do_dump: bool
         do_audit: bool
+        do_hazards: bool = false
         do_json: bool
         do_shaders: bool
         compile_metallib: bool
+        no_compile: bool = false
         do_replay: bool
+        do_bench: bool = false
+        bench_iters: u64 = 20
+        bench_warmup: u64 = 5
+        jobs: u64 = 1
+        passtiming: bool = false
+        do_pipeline_keys: bool = false
+        do_standalone_keys: bool = false
+        pso_cache: Option<str> = .None
+        key_target: str = "macos"
+        vendor_audit: Option<str> = .None
+        dll_path: Option<str> = .None
         backend: BackendKind
         strict: bool
         golden_path: Option<str>
         write_golden_path: Option<str>
+        golden_format: GoldenHashFormat = .KeyHasherRgb8
         golden_target: Option<u64>
         golden_frame: Option<u64>
         max_delta: u8
@@ -183,18 +249,7 @@ priv fn reject_inline(flag: str, inline: Option<str>) fails { CliParseError } {
 
 priv fn is_deferred_flag(flag: str) -> bool {
     match flag {
-        "--jobs"
-            | "--bench"
-            | "--iters"
-            | "--warmup"
-            | "--dlssg-audit"
-            | "--ngx-audit"
-            | "--generate"
-            | "--out"
-            | "--pipeline-keys"
-            | "--standalone-keys"
-            | "--compare-standalone"
-            | "--dispatch"
+        "--dispatch"
             | "--measure-dispatch"
             | "--nr-bench"
             | "--nr-parity"
@@ -208,18 +263,35 @@ priv fn is_deferred_flag(flag: str) -> bool {
 
 /// Parse CLI arguments (excluding program name `argv[0]`, matching `std.os.args()`).
 pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
-    let trace_path: Option<str> = .None
+    let positionals: Vec<str> = []
     let do_stats = false
     let do_dump = false
     let do_audit = false
+    let do_hazards = false
     let do_json = false
     let do_shaders = false
     let compile_metallib = false
+    let no_compile = false
     let do_replay = false
+    let do_bench = false
+    let bench_iters: u64 = 20u64
+    let bench_warmup: u64 = 5u64
+    let jobs: u64 = 1u64
+    let passtiming = false
+    let do_pipeline_keys = false
+    let do_standalone_keys = false
+    let do_compare_standalone = false
+    let pso_cache: Option<str> = .None
+    let key_target: str = TARGET_MACOS
+    let vendor_audit: Option<str> = .None
+    let dll_path: Option<str> = .None
+    let generate_kind: Option<str> = .None
+    let out_path: Option<str> = .None
     let backend_opt: Option<BackendKind> = .None
     let strict = false
     let golden_path: Option<str> = .None
     let write_golden_path: Option<str> = .None
+    let golden_format: GoldenHashFormat = .KeyHasherRgb8
     let golden_target: Option<u64> = .None
     let golden_frame: Option<u64> = .None
     let max_delta: u8 = 0u8
@@ -233,11 +305,8 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         let arg = args[i]
         i += 1u64
         if after_dashdash {
-            if trace_path is .None {
-                trace_path = .Some(arg.clone())
-                continue
-            }
-            fail .Usage { message: "more than one trace given\n\n$USAGE" }
+            positionals.push(arg.clone())
+            continue
         }
         if arg == "--" {
             after_dashdash = true
@@ -267,6 +336,10 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
                     reject_inline("--audit-barriers", inline)?
                     do_audit = true
                 }
+                "--audit-hazards" => {
+                    reject_inline("--audit-hazards", inline)?
+                    do_hazards = true
+                }
                 "--json" => {
                     reject_inline("--json", inline)?
                     do_json = true
@@ -279,9 +352,92 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
                     reject_inline("--compile-metallib", inline)?
                     compile_metallib = true
                 }
+                "--no-compile" => {
+                    reject_inline("--no-compile", inline)?
+                    no_compile = true
+                }
                 "--replay" => {
                     reject_inline("--replay", inline)?
                     do_replay = true
+                }
+                "--bench" => {
+                    reject_inline("--bench", inline)?
+                    do_bench = true
+                }
+                "--passtiming" => {
+                    reject_inline("--passtiming", inline)?
+                    passtiming = true
+                }
+                "--iters" => {
+                    let val = take_value("--iters", inline, args, mut i, "an iteration count")?
+                    let n = parse_u64_flag("--iters", val)?
+                    bench_iters = if n == 0u64 { 1u64 } else { n }
+                }
+                "--warmup" => {
+                    let val = take_value("--warmup", inline, args, mut i, "a warmup count")?
+                    bench_warmup = parse_u64_flag("--warmup", val)?
+                }
+                "--jobs" => {
+                    let val = take_value("--jobs", inline, args, mut i, "a thread count")?
+                    let n = parse_u64_flag("--jobs", val)?
+                    jobs = if n == 0u64 { 1u64 } else { n }
+                }
+                "--generate" => {
+                    let val = take_value("--generate", inline, args, mut i, "a synthetic trace kind")?
+                    if val.is_empty() {
+                        fail .Usage { message: "--generate kind must not be empty" }
+                    }
+                    generate_kind = .Some(val)
+                }
+                "--out" => {
+                    let val = take_value("--out", inline, args, mut i, "an output file path")?
+                    if val.is_empty() {
+                        fail .Usage { message: "--out path must not be empty" }
+                    }
+                    out_path = .Some(val)
+                }
+                "--pipeline-keys" => {
+                    if inline is .Some(v) {
+                        if v.is_empty() { fail .Usage { message: "--pipeline-keys path must not be empty" } }
+                        positionals.push(v)
+                    }
+                    do_pipeline_keys = true
+                }
+                "--standalone-keys" => {
+                    if inline is .Some(v) {
+                        if v.is_empty() { fail .Usage { message: "--standalone-keys path must not be empty" } }
+                        positionals.push(v)
+                    }
+                    do_standalone_keys = true
+                }
+                "--compare-standalone" => {
+                    reject_inline("--compare-standalone", inline)?
+                    do_compare_standalone = true
+                }
+                "--pso-cache" => {
+                    let val = take_value("--pso-cache", inline, args, mut i, "a PSO cache directory")?
+                    if val.is_empty() { fail .Usage { message: "--pso-cache path must not be empty" } }
+                    pso_cache = .Some(val)
+                }
+                "--target" => {
+                    let val = take_value("--target", inline, args, mut i, "macos|ios|ios-simulator")?
+                    if !is_valid_key_target(val) {
+                        fail .Usage { message: "unknown --target '$val' (expected macos, ios, or ios-simulator)" }
+                    }
+                    key_target = val
+                }
+                "--dlssg-audit" => {
+                    reject_inline("--dlssg-audit", inline)?
+                    vendor_audit = .Some("dlssg-audit")
+                }
+                "--ngx-audit" => {
+                    reject_inline("--ngx-audit", inline)?
+                    vendor_audit = .Some("ngx-audit")
+                }
+                "--dll" => {
+                    let val = take_value("--dll", inline, args, mut i, "a DLL file path")?
+                    if val.is_empty() { fail .Usage { message: "--dll path must not be empty" } }
+                    dll_path = .Some(val)
                 }
                 "--strict" => {
                     reject_inline("--strict", inline)?
@@ -307,6 +463,13 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
                         fail .Usage { message: "--write-golden path must not be empty" }
                     }
                     write_golden_path = .Some(val)
+                }
+                "--golden-format" => {
+                    let val = take_value("--golden-format", inline, args, mut i, "rgb8|fnv1a|sha256|legacy")?
+                    match GoldenHashFormat.parse(val) {
+                        .Some(f) => golden_format = f
+                        .None => fail .Usage { message: "unknown --golden-format '$val' (expected rgb8, fnv1a, sha256, or legacy)" }
+                    }
                 }
                 "--golden-target" => {
                     let val = take_value("--golden-target", inline, args, mut i, "a resource ID")?
@@ -340,34 +503,93 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
             }
             continue
         }
-        if trace_path is .None {
-            trace_path = .Some(arg.clone())
-        } else {
-            fail .Usage { message: "more than one trace given\n\n$USAGE" }
+        positionals.push(arg.clone())
+    }
+
+    if generate_kind is .Some(kind) {
+        let .Some(op) = out_path else {
+            fail .Usage { message: "--generate requires --out <path>" }
+        }
+        if !positionals.is_empty() {
+            fail .Usage { message: "--generate does not accept positional trace paths" }
+        }
+        return .Generate { kind, out_path: op }
+    }
+
+    if do_compare_standalone {
+        if positionals.len() != 2u64 {
+            fail .Usage { message: "--compare-standalone requires <baseline> <candidate>" }
+        }
+        return .CompareStandalone {
+            baseline: positionals[0].clone()
+            candidate: positionals[1].clone()
+            target: key_target
+            until
         }
     }
 
-    let .Some(path) = trace_path else {
+    if positionals.is_empty() {
+        if dll_path is .Some(dp) {
+            let label = vendor_audit ?? "dll-inspect"
+            return .DllInspect { mode_label: label, dll_path: dp, no_compile }
+        }
+        if vendor_audit is .Some(va) {
+            fail .Usage { message: "--$va requires a <trace> or --dll <path>" }
+        }
+        if do_pipeline_keys {
+            fail .Usage { message: "--pipeline-keys requires a <trace> or <ShaderCache> path" }
+        }
+        if do_standalone_keys {
+            fail .Usage { message: "--standalone-keys requires a <trace> or <ShaderCache> path" }
+        }
         fail .Usage { message: "missing trace path\n\n$USAGE" }
     }
-    if do_json && !do_audit {
-        fail .Usage { message: "--json requires --audit-barriers" }
+    if positionals.len() > 1u64 {
+        fail .Usage { message: "more than one trace given\n\n$USAGE" }
+    }
+    let path = positionals[0].clone()
+
+    let other_modes = do_stats || do_dump || do_audit || do_hazards || do_shaders || do_replay || do_bench
+        || vendor_audit.is_some() || dll_path.is_some() || golden_path.is_some() || write_golden_path.is_some()
+    if do_pipeline_keys && !do_standalone_keys && !other_modes {
+        return .PipelineKeys { path, pso_cache, until }
+    }
+    if do_standalone_keys && !do_pipeline_keys && !other_modes {
+        return .StandaloneKeys { path, target: key_target, until }
+    }
+
+    let json_ok = do_audit || do_hazards || passtiming || vendor_audit.is_some() || do_pipeline_keys || do_standalone_keys
+    if do_json && !json_ok {
+        fail .Usage { message: "--json requires --audit-barriers, --audit-hazards, --passtiming, or vendor/key audit mode" }
     }
     if compile_metallib && !do_shaders {
         fail .Usage { message: "--compile-metallib requires --shaders" }
     }
+    if compile_metallib && no_compile {
+        fail .Usage { message: "--compile-metallib and --no-compile cannot be combined" }
+    }
     let wants_golden = golden_path.is_some() || write_golden_path.is_some()
     let backend = match backend_opt {
         .Some(k) => k
-        .None => if wants_golden { BackendKind.Metal } else { BackendKind.Null }
+        .None => if wants_golden {
+            BackendKind.Metal
+        } else if no_compile {
+            BackendKind.Null
+        } else if do_bench {
+            BackendKind.Metal
+        } else {
+            BackendKind.Null
+        }
     }
     if wants_golden && backend != .Metal {
         fail .Usage { message: "--golden and --write-golden require --backend metal" }
     }
-    if (backend == .Metal && backend_opt.is_some()) || wants_golden {
+    if (backend == .Metal && backend_opt.is_some() && !do_bench) || (wants_golden && !do_bench) {
         do_replay = true
     }
-    if !(do_dump || do_audit || do_shaders || do_replay) {
+    if !(do_dump || do_audit || do_hazards || do_shaders || do_replay || do_bench
+        || do_pipeline_keys || do_standalone_keys || vendor_audit.is_some() || dll_path.is_some())
+    {
         do_stats = true
     }
     .Run {
@@ -375,14 +597,28 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         do_stats
         do_dump
         do_audit
+        do_hazards
         do_json
         do_shaders
         compile_metallib
+        no_compile
         do_replay
+        do_bench
+        bench_iters
+        bench_warmup
+        jobs
+        passtiming
+        do_pipeline_keys
+        do_standalone_keys
+        pso_cache
+        key_target
+        vendor_audit
+        dll_path
         backend
         strict
         golden_path
         write_golden_path
+        golden_format
         golden_target
         golden_frame
         max_delta
@@ -390,6 +626,74 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliParseError } {
         until
         max_messages
     }
+}
+
+priv fn write_generated_trace(out_path: str, bytes: [u8]) needs { std.sys.Fs } fails { LoadError } {
+    match (try std.sys.Fs.lstat(out_path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail .Io { path: out_path.clone(), message: "refusing to overwrite symlink" }
+            }
+            if st.kind is .Dir {
+                fail .Io { path: out_path.clone(), message: "is a directory" }
+            }
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) {
+                fail .Io { path: out_path.clone(), message: io_kind_str(kind) }
+            }
+        }
+    }
+    if std.path.parent_view(out_path) is .Some(pv) {
+        let p = pv.to_owned()
+        if !p.is_empty() && p != "." && p != "/" {
+            try { std.sys.Fs.make_dir_all(p)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .Exists) {
+                        fail .Io { path: out_path.clone(), message: io_kind_str(kind) }
+                    }
+                }
+            }
+        }
+    }
+    try { std.sys.Fs.write_atomic(out_path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: out_path.clone(), message: io_kind_str(kind) }
+    }
+}
+
+priv fn emit_golden_outputs(
+    mut out: str,
+    captured: CapturedOutput,
+    write_golden_path: Option<str>,
+    golden_path: Option<str>,
+    golden_format: GoldenHashFormat,
+    max_delta: u8,
+    min_psnr: Option<f64>,
+) -> Option<str> needs { std.sys.Fs, ReplaySha256Ffi } {
+    if write_golden_path is .Some(wp) {
+        let wres = if golden_format is .Legacy {
+            try write_golden_file(wp, captured)
+        } else {
+            try write_golden_file_with_format(wp, captured, golden_format)
+        }
+        if wres is .Err(ge) {
+            return .Some("error: ${ge.message()}\n")
+        }
+        out.push("wrote golden $wp (${captured.summary()}, rgb8=${captured.key_hasher_hex()}, fnv1a64=${captured.fnv1a64_hex()}, sha256=${captured.sha256_hex()})\n")
+    }
+    if golden_path is .Some(gp) {
+        let tol = GoldenTolerance { max_delta, min_psnr }
+        match (try verify_golden_file(gp, captured, tol)) {
+            .Ok(chk) => {
+                out.push(chk.format())
+                if !chk.passed {
+                    return .Some("error: golden mismatch for $gp\n")
+                }
+            }
+            .Err(ge) => return .Some("error: ${ge.message()}\n")
+        }
+    }
+    .None
 }
 
 /// Execute `d3d12-replay` for `args` and return captured stdout/stderr and exit
@@ -407,15 +711,55 @@ pub fn run_args(
     match action {
         .Help => CliOutput.ok(USAGE)
         .Version => CliOutput.ok("d3d12-replay $CLI_VERSION\n")
+        .Generate { kind, out_path } => {
+            let bytes = match (try generate_trace(kind)) {
+                .Ok(b) => b
+                .Err(ge) => {
+                    let code = if ge is .UnknownKind { .. } { EXIT_USAGE_ERROR } else { EXIT_RUNTIME_ERROR }
+                    return CliOutput.err(code, "error: ${ge.message()}\n")
+                }
+            }
+            if (try write_generated_trace(out_path, bytes.view_of())) is .Err(le) {
+                return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${le.message()}\n")
+            }
+            CliOutput.ok("generated synthetic trace $kind (${bytes.len()} bytes) -> $out_path\n")
+        }
+        .PipelineKeys { path, pso_cache, until } => {
+            match (try run_pipeline_keys(path, until, pso_cache)) {
+                .Ok(s) => CliOutput.ok(s)
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .StandaloneKeys { path, target, until } => {
+            match (try run_standalone_keys(path, until, target)) {
+                .Ok(s) => CliOutput.ok(s)
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .CompareStandalone { baseline, candidate, target, until } => {
+            match (try run_compare_standalone(baseline, candidate, until, target)) {
+                .Ok(s) => CliOutput.ok(s)
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
+        .DllInspect { mode_label, dll_path, no_compile } => {
+            match (try inspect_dll_payload(dll_path, mode_label, no_compile)) {
+                .Ok(s) => CliOutput.ok(s)
+                .Err(e) => CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${e.message()}\n")
+            }
+        }
         .Run {
-            trace_path, do_stats, do_dump, do_audit, do_json, do_shaders, compile_metallib,
-            do_replay, backend, strict, golden_path, write_golden_path, golden_target,
-            golden_frame, max_delta, min_psnr, until, max_messages,
+            trace_path, do_stats, do_dump, do_audit, do_hazards, do_json, do_shaders,
+            compile_metallib, no_compile, do_replay, do_bench, bench_iters, bench_warmup,
+            jobs, passtiming, do_pipeline_keys, do_standalone_keys, pso_cache, key_target,
+            vendor_audit, dll_path, backend, strict, golden_path, write_golden_path,
+            golden_format, golden_target, golden_frame, max_delta, min_psnr, until, max_messages,
         } => {
-            let trace = match (try MappedTrace.open_validated(trace_path)) {
+            let trace = match (try MmapTrace.open_validated(trace_path)) {
                 .Ok(t) => t
                 .Err(err) => return CliOutput.err(EXIT_RUNTIME_ERROR, "error: ${err.message()}\n")
             }
+            defer MmapTrace.close(move trace)
             let data = trace.as_bytes()
             let out: str = ""
             if do_dump {
@@ -447,13 +791,67 @@ pub fn run_args(
                     .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
             }
+            if do_hazards {
+                match (try audit_hazards_extras(data, until)) {
+                    .Ok(aud) => {
+                        if do_json {
+                            out.push(aud.format_json())
+                            out.push("\n")
+                        } else {
+                            out.push(aud.format_text())
+                        }
+                    }
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                }
+            }
+            let wants_golden = golden_path.is_some() || write_golden_path.is_some()
+            let golden_handled = false
             if do_replay {
                 let opts = ReplayOptions.default()
                 opts.until = until
                 opts.max_messages = max_messages
                 opts.strict = strict
-                let wants_golden = golden_path.is_some() || write_golden_path.is_some()
-                if !wants_golden {
+                if backend == .Metal && (wants_golden || passtiming) {
+                    let cap_cfg = MetalCaptureConfig {
+                        enabled: wants_golden
+                        target_resource: golden_target
+                        target_frame: golden_frame
+                    }
+                    let mb = match (try MetalBackend.open(cap_cfg)) {
+                        .Ok(m) => m
+                        .Err(e) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${e.message()}\n" }
+                    }
+                    defer mb.destroy()
+                    if passtiming {
+                        mb.set_pass_timing(true)
+                    }
+                    match (try replay_trace_metal(data, mut mb, opts)) {
+                        .Ok(rep) => {
+                            if passtiming && do_json {
+                                out.push(mb.pass_timing_json())
+                                out.push("\n")
+                            } else {
+                                out.push(rep.format())
+                                if passtiming {
+                                    out.push(mb.pass_timing_text(20u64))
+                                }
+                            }
+                            if rep.failure_summary(strict) is .Some(msg) {
+                                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: $msg\n" }
+                            }
+                            if wants_golden {
+                                let .Some(captured) = mb.take_captured_output() else {
+                                    return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: no golden output was captured\n" }
+                                }
+                                if emit_golden_outputs(mut out, captured, write_golden_path.clone(), golden_path.clone(), golden_format, max_delta, min_psnr) is .Some(err_msg) {
+                                    return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: err_msg }
+                                }
+                                golden_handled = true
+                            }
+                        }
+                        .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                    }
+                } else {
                     match (try replay_with_kind(data, backend, opts)) {
                         .Ok(rep) => {
                             out.push(rep.format())
@@ -463,46 +861,77 @@ pub fn run_args(
                         }
                         .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                     }
-                } else {
-                    let cap_cfg = MetalCaptureConfig {
-                        enabled: true
-                        target_resource: golden_target
-                        target_frame: golden_frame
-                    }
-                    match (try replay_metal(data, opts, cap_cfg)) {
-                        .Ok((rep, captured_opt)) => {
-                            out.push(rep.format())
-                            if rep.failure_summary(strict) is .Some(msg) {
-                                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: $msg\n" }
+                }
+            }
+            if do_bench {
+                let bopts = BenchOptions {
+                    iterations: bench_iters
+                    warmup: bench_warmup
+                    until
+                    jobs
+                    passtiming
+                }
+                let cap_cfg = MetalCaptureConfig {
+                    enabled: wants_golden && !golden_handled
+                    target_resource: golden_target
+                    target_frame: golden_frame
+                }
+                match (try run_bench(data, backend, bopts, cap_cfg)) {
+                    .Ok((brep, cap_opt)) => {
+                        if do_json && passtiming {
+                            if brep.pass_timing_json is .Some(pj) {
+                                out.push(pj)
+                                out.push("\n")
                             }
-                            let .Some(captured) = captured_opt else {
+                        } else {
+                            out.push(brep.format())
+                        }
+                        if !brep.failures.is_empty() {
+                            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: bench had ${brep.failures.len()} failure(s)\n" }
+                        }
+                        if wants_golden && !golden_handled {
+                            let .Some(captured) = cap_opt else {
                                 return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: no golden output was captured\n" }
                             }
-                            if write_golden_path is .Some(wp) {
-                                if (try write_golden_file(wp, captured)) is .Err(ge) {
-                                    return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${ge.message()}\n" }
-                                }
-                                out.push("wrote golden $wp (${captured.summary()}, fnv1a64=${captured.fnv1a64_hex()}, sha256=${captured.sha256_hex()})\n")
-                            }
-                            if golden_path is .Some(gp) {
-                                let tol = GoldenTolerance { max_delta, min_psnr }
-                                match (try verify_golden_file(gp, captured, tol)) {
-                                    .Ok(chk) => {
-                                        out.push(chk.format())
-                                        if !chk.passed {
-                                            return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: golden mismatch for $gp\n" }
-                                        }
-                                    }
-                                    .Err(ge) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${ge.message()}\n" }
-                                }
+                            if emit_golden_outputs(mut out, captured, write_golden_path.clone(), golden_path.clone(), golden_format, max_delta, min_psnr) is .Some(err_msg) {
+                                return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: err_msg }
                             }
                         }
-                        .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                     }
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                }
+            }
+            if do_pipeline_keys {
+                let indexed: Option<Set<str>> = match pso_cache {
+                    .Some(root) => .Some(collect_indexed_keys(root))
+                    .None => .None
+                }
+                match (try extract_trace_keys(data, until, key_target)) {
+                    .Ok((pipes, _)) => out.push(format_pipeline_keys_json(trace_path, pipes.view_of(), indexed))
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                }
+            }
+            if do_standalone_keys {
+                match (try run_standalone_keys(trace_path, until, key_target)) {
+                    .Ok(s) => out.push(s)
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                }
+            }
+            if dll_path is .Some(dp) {
+                let label = vendor_audit ?? "dll-inspect"
+                match (try inspect_dll_payload(dp, label, no_compile)) {
+                    .Ok(s) => out.push(s)
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
+                }
+            }
+            if vendor_audit is .Some(label) {
+                match (try audit_trace_vendor_markers(data, until, label, do_json)) {
+                    .Ok(s) => out.push(s)
+                    .Err(err) => return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: ${err.message()}\n" }
                 }
             }
             if do_shaders {
-                let sopts = ShaderOptions { until, max_messages, compile_metallib }
+                let sopts = ShaderOptions { until, max_messages, compile_metallib, no_compile, jobs }
                 let sres = if compile_metallib {
                     try inspect_and_compile_shaders(data, sopts)
                 } else {
@@ -517,7 +946,7 @@ pub fn run_args(
                         if srep.truncated {
                             return CliOutput { exit_code: EXIT_RUNTIME_ERROR, stdout: out, stderr: "error: --shaders encountered a truncated trace\n" }
                         }
-                        if strict && (srep.invalid > 0u64 || srep.unsupported > 0u64 || srep.metallib_failed > 0u64 || srep.root_signature_failures.total > 0u64) {
+                        if strict && !no_compile && (srep.invalid > 0u64 || srep.unsupported > 0u64 || srep.metallib_failed > 0u64 || srep.root_signature_failures.total > 0u64) {
                             return CliOutput {
                                 exit_code: EXIT_RUNTIME_ERROR
                                 stdout: out

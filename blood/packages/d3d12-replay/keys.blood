@@ -1,0 +1,637 @@
+/// Pipeline/standalone `KeyHasher` extraction & comparison (`--pipeline-keys`,
+/// `--standalone-keys`, `--compare-standalone`) and honest vendor/upscaler/DLL
+/// marker auditing (`--dlssg-audit`, `--ngx-audit`, `--dll`).
+namespace d3d12_replay
+
+/// Target platform selector accepted by `--standalone-keys` / `--compare-standalone`.
+pub const TARGET_MACOS: str = "macos"
+pub const TARGET_IOS: str = "ios"
+pub const TARGET_IOS_SIM: str = "ios-simulator"
+
+priv const DOMAIN_PIPELINE_KEY: str = "d3d12-replay/pipeline-key/v1"
+priv const DOMAIN_STANDALONE_KEY: str = "d3d12-replay/standalone-key/v1"
+
+/// Validate a `--target` value.
+pub fn is_valid_key_target(target: str) -> bool {
+    target == TARGET_MACOS || target == TARGET_IOS || target == TARGET_IOS_SIM
+}
+
+/// One extracted pipeline key row (graphics, compute, or mesh PSO).
+@derive(Eq)
+pub struct PipelineKeyRow {
+    pub record: u64
+    pub pso_id: u64
+    pub kind: str
+    pub key: str
+    pub stage_keys: Vec<(str, str)>
+}
+
+/// One extracted standalone shader stage key row.
+@derive(Eq)
+pub struct StandaloneKeyRow {
+    pub request: str
+    pub input: str
+    pub stage: str
+    pub format: str
+    pub library_key: str
+    pub byte_len: u64
+}
+
+priv fn hash_pipeline_stage(stage: str, blob: [u8], rs_hash: shader_types.Hash128, target: str) -> (str, str, str) {
+    let input_h = shader_types.hash128(blob)
+    let fmt_label = if blob.len() >= 4u64 && std.bytes.eq(blob[0..4], b"MTLB") {
+        "MTLB"
+    } else {
+        identify_shader_format(blob).label()
+    }
+    let rk = shader_types.KeyHasher.new(DOMAIN_STANDALONE_KEY)
+    rk.str(stage)
+    rk.hash128(input_h)
+    rk.hash128(rs_hash)
+    let req_hex = rk.finish().to_hex()
+
+    let lk = shader_types.KeyHasher.new(DOMAIN_STANDALONE_KEY)
+    lk.str("lib")
+    lk.str(target)
+    lk.str(stage)
+    lk.str(fmt_label)
+    lk.hash128(input_h)
+    lk.hash128(rs_hash)
+    let lib_hex = lk.finish().to_hex()
+    (req_hex, input_h.to_hex(), lib_hex)
+}
+
+priv fn hash_graphics_desc_fields(mut kh: shader_types.KeyHasher, desc: trace_format.GraphicsPipeline) {
+    kh.bytes(desc.blend)
+    kh.u32(desc.sample_mask)
+    kh.bytes(desc.rasterizer)
+    kh.u32(desc.raster_version.to_u32())
+    kh.bytes(desc.depth_stencil)
+    kh.u32(desc.depth_stencil_version.to_u32())
+    kh.bytes(desc.input_layout)
+    kh.u32(desc.ib_strip_cut_value)
+    kh.u32(desc.primitive_topology_type)
+    kh.bytes(desc.rtv_formats.as_bytes())
+    kh.u32(desc.dsv_format)
+    kh.u32(desc.sample_count)
+    kh.u32(desc.sample_quality)
+    kh.u32(desc.flags)
+}
+
+/// Extract deterministic `KeyHasher` pipeline keys and standalone stage keys
+/// across an `AW2DTRC\0` trace buffer.
+pub fn extract_trace_keys(
+    data: [u8],
+    until: Option<u64>,
+    target: str,
+) -> (Vec<PipelineKeyRow>, Vec<StandaloneKeyRow>) fails { trace_format.TraceError } {
+    let reader = trace_format.Reader.new(data)?
+    let rs_hashes: Map<u64, shader_types.Hash128> = Map.new()
+    let pipelines: Vec<PipelineKeyRow> = []
+    let standalone: Vec<StandaloneKeyRow> = []
+    let seen_req: Set<str> = Set.new()
+
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(_) => {}
+            .Ok(.Some(rec)) => {
+                if until is .Some(u) && rec.index > u {
+                    break
+                }
+                match rec.call {
+                    .CreateRootSignature { root_signature, blob, .. } => {
+                        if root_signature != 0u64 {
+                            rs_hashes.insert(root_signature, shader_types.hash128(blob))
+                        }
+                    }
+                    .CreateGraphicsPipelineState { pso, desc, .. } => {
+                        let rsh = rs_hashes.lookup(desc.root_signature) ?? shader_types.Hash128.zero()
+                        let kh = shader_types.KeyHasher.new(DOMAIN_PIPELINE_KEY)
+                        kh.str("graphics")
+                        kh.hash128(rsh)
+                        let stages: [(str, [u8]); 5] = [
+                            ("vs", desc.vs), ("ps", desc.ps), ("ds", desc.ds), ("hs", desc.hs), ("gs", desc.gs),
+                        ]
+                        let skeys: Vec<(str, str)> = []
+                        for i in 0u64..5u64 {
+                            let sname = stages[i].0
+                            let sblob = stages[i].1
+                            let sh = if sblob.is_empty() { shader_types.Hash128.zero() } else { shader_types.hash128(sblob) }
+                            kh.hash128(sh)
+                            if !sblob.is_empty() {
+                                let (req_h, in_h, lib_h) = hash_pipeline_stage(sname, sblob, rsh, target)
+                                skeys.push((sname.clone(), lib_h.clone()))
+                                if seen_req.insert(req_h.clone()) {
+                                    let fmt_l = if sblob.len() >= 4u64 && std.bytes.eq(sblob[0..4], b"MTLB") {
+                                        "MTLB"
+                                    } else {
+                                        identify_shader_format(sblob).label()
+                                    }
+                                    standalone.push(StandaloneKeyRow {
+                                        request: req_h, input: in_h, stage: sname.clone(),
+                                        format: fmt_l, library_key: lib_h, byte_len: sblob.len(),
+                                    })
+                                }
+                            }
+                        }
+                        hash_graphics_desc_fields(mut kh, desc)
+                        pipelines.push(PipelineKeyRow {
+                            record: rec.index, pso_id: pso, kind: "graphics",
+                            key: kh.finish().to_hex(), stage_keys: skeys,
+                        })
+                    }
+                    .CreateMeshPipelineState { pso, amplification, mesh, desc, .. } => {
+                        let rsh = rs_hashes.lookup(desc.root_signature) ?? shader_types.Hash128.zero()
+                        let kh = shader_types.KeyHasher.new(DOMAIN_PIPELINE_KEY)
+                        kh.str("mesh")
+                        kh.hash128(rsh)
+                        let stages: [(str, [u8]); 3] = [
+                            ("as", amplification), ("ms", mesh), ("ps", desc.ps),
+                        ]
+                        let skeys: Vec<(str, str)> = []
+                        for i in 0u64..3u64 {
+                            let sname = stages[i].0
+                            let sblob = stages[i].1
+                            let sh = if sblob.is_empty() { shader_types.Hash128.zero() } else { shader_types.hash128(sblob) }
+                            kh.hash128(sh)
+                            if !sblob.is_empty() {
+                                let (req_h, in_h, lib_h) = hash_pipeline_stage(sname, sblob, rsh, target)
+                                skeys.push((sname.clone(), lib_h.clone()))
+                                if seen_req.insert(req_h.clone()) {
+                                    let fmt_l = if sblob.len() >= 4u64 && std.bytes.eq(sblob[0..4], b"MTLB") {
+                                        "MTLB"
+                                    } else {
+                                        identify_shader_format(sblob).label()
+                                    }
+                                    standalone.push(StandaloneKeyRow {
+                                        request: req_h, input: in_h, stage: sname.clone(),
+                                        format: fmt_l, library_key: lib_h, byte_len: sblob.len(),
+                                    })
+                                }
+                            }
+                        }
+                        hash_graphics_desc_fields(mut kh, desc)
+                        pipelines.push(PipelineKeyRow {
+                            record: rec.index, pso_id: pso, kind: "mesh",
+                            key: kh.finish().to_hex(), stage_keys: skeys,
+                        })
+                    }
+                    .CreateComputePipelineState { pso, root_signature, cs, flags, .. } => {
+                        let rsh = rs_hashes.lookup(root_signature) ?? shader_types.Hash128.zero()
+                        let kh = shader_types.KeyHasher.new(DOMAIN_PIPELINE_KEY)
+                        kh.str("compute")
+                        kh.hash128(rsh)
+                        let sh = if cs.is_empty() { shader_types.Hash128.zero() } else { shader_types.hash128(cs) }
+                        kh.hash128(sh)
+                        kh.u32(flags)
+                        let skeys: Vec<(str, str)> = []
+                        if !cs.is_empty() {
+                            let (req_h, in_h, lib_h) = hash_pipeline_stage("cs", cs, rsh, target)
+                            skeys.push(("cs", lib_h.clone()))
+                            if seen_req.insert(req_h.clone()) {
+                                let fmt_l = if cs.len() >= 4u64 && std.bytes.eq(cs[0..4], b"MTLB") {
+                                    "MTLB"
+                                } else {
+                                    identify_shader_format(cs).label()
+                                }
+                                standalone.push(StandaloneKeyRow {
+                                    request: req_h, input: in_h, stage: "cs",
+                                    format: fmt_l, library_key: lib_h, byte_len: cs.len(),
+                                })
+                            }
+                        }
+                        pipelines.push(PipelineKeyRow {
+                            record: rec.index, pso_id: pso, kind: "compute",
+                            key: kh.finish().to_hex(), stage_keys: skeys,
+                        })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (pipelines, standalone)
+}
+
+priv fn collect_indexed_keys(cache_root: str) -> Set<str> needs { std.sys.Fs } {
+    let found: Set<str> = Set.new()
+    let .Ok(entries) = try std.sys.Fs.list(cache_root) else { return found }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = std.path.join(cache_root, name)
+        if name.ends_with(".mtl4a") {
+            let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+            if !(st.kind is .File) { continue }
+            let sidecar = pso_manifest.idx_path(full)
+            let .Ok(idx_buf) = try std.sys.Fs.read_regular_bounded_nofollow(sidecar, 64u64 * 1024u64 * 1024u64) else { continue }
+            let raw = std.bytes.Bytes.into_vec(move idx_buf)
+            let .Ok(parsed) = try pso_manifest.decode_archive_index(raw.view_of(), st.len) else { continue }
+            if parsed.complete_keys() is .Some(keys) {
+                for k in 0u64..keys.len() {
+                    let _ = found.insert(keys[k].hash().to_hex())
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Format `--pipeline-keys` report as strict RFC 8259 JSON (matching Rust schema).
+pub fn format_pipeline_keys_json(
+    source_label: str,
+    rows: [PipelineKeyRow],
+    indexed_opt: Option<Set<str>>,
+) -> str {
+    let unique: Set<str> = Set.new()
+    for i in 0u64..rows.len() {
+        let _ = unique.insert(rows[i].key.clone())
+    }
+    let w = std.json.Writer.with_capacity(512u64 + rows.len() * 128u64)
+    w.begin_object()
+    w.field_u64("schema_version", 1u64)
+    w.field_str("namespace", source_label)
+    w.field_u64("manifest_records", rows.len())
+    w.field_u64("unique_recipes", unique.len())
+    w.field_u64("pipeline_requests", rows.len())
+    w.field_u64("unique_pipelines", unique.len())
+    w.key("recipes")
+    w.begin_array()
+    let missing_unique: Set<str> = Set.new()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        w.begin_object()
+        w.field_str("recipe", r.key)
+        w.field_str("kind", r.kind)
+        w.field_u64("record", r.record)
+        w.key("pipelines")
+        w.begin_array()
+        w.begin_object()
+        let pkind = if r.kind == "compute" { "compute" } else { "render" }
+        w.field_str("kind", pkind)
+        w.field_str("key", r.key)
+        if indexed_opt is .Some(iset) {
+            let hit = iset.contains(r.key)
+            w.field_bool("indexed", hit)
+            if !hit {
+                let _ = missing_unique.insert(r.key.clone())
+            }
+        }
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    if indexed_opt is .Some(iset) {
+        w.key("device_index")
+        w.begin_object()
+        w.field_u64("index_entries", iset.len())
+        w.field_u64("missing_unique", missing_unique.len())
+        w.end_object()
+    }
+    w.end_object()
+    let out = w.finish()
+    let s: str = out
+    s.push("\n")
+    s
+}
+
+/// Load pipeline keys from either a trace file (`AW2DTRC\0`) or a directory
+/// containing `records.p2m` (via `pso_manifest`).
+pub fn run_pipeline_keys(
+    path: str,
+    until: Option<u64>,
+    pso_cache_opt: Option<str>,
+) -> str needs { std.sys.Fs } fails { LoadError } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    let indexed: Option<Set<str>> = match pso_cache_opt {
+        .Some(root) => .Some(collect_indexed_keys(root))
+        .None => .None
+    }
+    if st.kind is .Dir {
+        let p2m = std.path.join(path, "records.p2m")
+        let raw = read_regular_bounded(p2m, MAX_TRACE_BYTES)?
+        let mf = pso_manifest.PortablePsoManifest.from_bytes(path, raw.view_of())
+        let rows: Vec<PipelineKeyRow> = Vec.with_capacity(mf.entries.len())
+        for i in 0u64..mf.entries.len() {
+            let e = mf.entries[i]
+            let kind_str = e.recipe.kind_name()
+            rows.push(PipelineKeyRow {
+                record: i, pso_id: 0u64, kind: kind_str, key: e.key.to_hex(), stage_keys: [],
+            })
+        }
+        return format_pipeline_keys_json(path, rows.view_of(), indexed)
+    }
+    let trace = MmapTrace.open_validated(path)?
+    defer MmapTrace.close(move trace)
+    let (pipes, _) = try { extract_trace_keys(trace.as_bytes(), until, TARGET_MACOS)? } catch {
+        te => fail .Trace(te)
+    }
+    format_pipeline_keys_json(path, pipes.view_of(), indexed)
+}
+
+priv fn load_standalone_rows(
+    path: str,
+    until: Option<u64>,
+    target: str,
+) -> Vec<StandaloneKeyRow> needs { std.sys.Fs } fails { LoadError } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+    if st.kind is .Dir {
+        let tsv_path = std.path.join(path, "precompiled.tsv")
+        let raw = read_regular_bounded(tsv_path, 64u64 * 1024u64 * 1024u64)?
+        let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+            _ => fail .Io { path: tsv_path, message: "invalid utf-8 in precompiled.tsv" }
+        }
+        let rows: Vec<StandaloneKeyRow> = []
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+            let parts = trimmed.split("\t")
+            if parts.len() >= 2u64 {
+                let req = parts[0].trim()
+                let lib = parts[1].trim()
+                if req.len() == 32u64 && lib.len() == 32u64 {
+                    rows.push(StandaloneKeyRow {
+                        request: req.clone(), input: req, stage: if parts.len() >= 3u64 { parts[2].trim() } else { "unknown" },
+                        format: "sealed", library_key: lib, byte_len: 0u64,
+                    })
+                }
+            }
+        }
+        return rows
+    }
+    let trace = MmapTrace.open_validated(path)?
+    defer MmapTrace.close(move trace)
+    let (_, standalone) = try { extract_trace_keys(trace.as_bytes(), until, target)? } catch {
+        te => fail .Trace(te)
+    }
+    standalone
+}
+
+/// Format `--standalone-keys` JSON output.
+pub fn run_standalone_keys(
+    path: str,
+    until: Option<u64>,
+    target: str,
+) -> str needs { std.sys.Fs } fails { LoadError } {
+    let rows = load_standalone_rows(path, until, target)?
+    let unique_libs: Set<str> = Set.new()
+    for i in 0u64..rows.len() {
+        let _ = unique_libs.insert(rows[i].library_key.clone())
+    }
+    let w = std.json.Writer.with_capacity(512u64 + rows.len() * 144u64)
+    w.begin_object()
+    w.field_u64("schema_version", 1u64)
+    w.field_str("platform", target)
+    w.field_str("namespace", path)
+    w.field_u64("standalone_requests", rows.len())
+    w.field_u64("unique_standalone_keys", unique_libs.len())
+    w.key("requests")
+    w.begin_array()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        w.begin_object()
+        w.field_str("request", r.request)
+        w.field_str("input", r.input)
+        w.field_str("stage", r.stage)
+        w.field_str("format", r.format)
+        w.field_str("library_key", r.library_key)
+        w.field_u64("byte_len", r.byte_len)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    let s: str = out
+    s.push("\n")
+    s
+}
+
+/// Compare standalone shader keys between `baseline` and `candidate` traces/caches.
+pub fn run_compare_standalone(
+    baseline: str,
+    candidate: str,
+    until: Option<u64>,
+    target: str,
+) -> str needs { std.sys.Fs } fails { LoadError } {
+    let base_rows = load_standalone_rows(baseline, until, target)?
+    let cand_rows = load_standalone_rows(candidate, until, target)?
+    let base_map: Map<str, StandaloneKeyRow> = Map.new()
+    let cand_map: Map<str, StandaloneKeyRow> = Map.new()
+    for i in 0u64..base_rows.len() {
+        let r = base_rows[i].clone()
+        base_map.insert(r.request.clone(), move r)
+    }
+    for i in 0u64..cand_rows.len() {
+        let r = cand_rows[i].clone()
+        cand_map.insert(r.request.clone(), move r)
+    }
+    let shared: u64 = 0u64
+    let rekeyed: u64 = 0u64
+    let only_base: Vec<str> = []
+    let only_cand: Vec<str> = []
+    let diffs: Vec<(str, str, str, str)> = []
+    for i in 0u64..base_rows.len() {
+        let br = base_rows[i]
+        match cand_map.get_view(br.request) {
+            .Some(cr) => {
+                shared += 1u64
+                if br.library_key != cr.library_key {
+                    rekeyed += 1u64
+                    diffs.push((br.request.clone(), br.input.clone(), br.library_key.clone(), cr.library_key.clone()))
+                }
+            }
+            .None => only_base.push(br.request.clone())
+        }
+    }
+    for i in 0u64..cand_rows.len() {
+        let cr = cand_rows[i]
+        if !base_map.contains(cr.request) {
+            only_cand.push(cr.request.clone())
+        }
+    }
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_u64("schema_version", 1u64)
+    w.field_str("platform", target)
+    w.field_str("baseline", baseline)
+    w.field_str("candidate", candidate)
+    w.field_u64("baseline_requests", base_rows.len())
+    w.field_u64("candidate_requests", cand_rows.len())
+    w.field_u64("shared_requests", shared)
+    w.field_u64("rekeyed_requests", rekeyed)
+    w.field_u64("only_baseline", only_base.len())
+    w.field_u64("only_candidate", only_cand.len())
+    w.key("differences")
+    w.begin_array()
+    for i in 0u64..diffs.len() {
+        let d = diffs[i]
+        w.begin_object()
+        w.field_str("request", d.0)
+        w.field_str("input", d.1)
+        w.field_str("baseline_key", d.2)
+        w.field_str("candidate_key", d.3)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let out = w.finish()
+    let s: str = out
+    s.push("\n")
+    s
+}
+
+// ---- honest vendor / upscaler / DLL audit (--dlssg-audit, --ngx-audit, --dll) ------------------
+
+priv fn count_needle(haystack: [u8], needle: [u8]) -> u64 {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 || hn < nn {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let limit = hn - nn + 1u64
+    while i < limit {
+        if haystack[i] == needle[0] && std.bytes.eq(haystack[i..i + nn], needle) {
+            count += 1u64
+            i += nn
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn ascii_contains_ci(text: str, lower_needle: [u8]) -> bool {
+    let raw: [u8] = text
+    let hn = raw.len()
+    let nn = lower_needle.len()
+    if nn == 0u64 || hn < nn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nn {
+            let b = raw[i + j]
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lb != lower_needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Honestly inspect a DLL/binary file at `path` for PE headers and embedded
+/// DXBC/MTLB/CUDA-fatbin/upscaler vendor markers (no cubin/PTX translation).
+pub fn inspect_dll_payload(path: str, mode_label: str, no_compile: bool) -> str needs { std.sys.Fs } fails { LoadError } {
+    let mapped = MmapTrace.open(path)?
+    defer MmapTrace.close(move mapped)
+    let bytes = mapped.as_bytes()
+    let is_pe = bytes.len() >= 64u64 && bytes[0] == 'M' && bytes[1] == 'Z'
+    let has_pe_sig = false
+    if is_pe {
+        let pe_off = std.bytes.load_u32_le(bytes, 60u64).to_u64()
+        if pe_off <= bytes.len() && bytes.len() - pe_off >= 4u64 {
+            has_pe_sig = std.bytes.eq(bytes[pe_off..pe_off + 4u64], b"PE\x00\x00")
+        }
+    }
+    let fatbin_magic: [u8; 4] = [0x50u8, 0xEDu8, 0x55u8, 0xBAu8] // 0xBA55ED50 LE
+    let fatbins = count_needle(bytes, fatbin_magic)
+    let dxbc = count_needle(bytes, b"DXBC")
+    let mtlb = count_needle(bytes, b"MTLB")
+    let nvngx = count_needle(bytes, b"NVNGX")
+    let dlssg = count_needle(bytes, b"dlssg") + count_needle(bytes, b"DLSSG")
+    let sl = count_needle(bytes, b"sl.interposer") + count_needle(bytes, b"Streamline")
+    let fsr = count_needle(bytes, b"FfxFsr")
+    let xess = count_needle(bytes, b"XeSS")
+    let pe_tag = if has_pe_sig { "pe=yes" } else if is_pe { "pe=mz-only" } else { "pe=no" }
+    let out = "$mode_label: $path (${bytes.len()} bytes, $pe_tag) fatbins=$fatbins dxbc=$dxbc mtlb=$mtlb nvngx=$nvngx dlssg=$dlssg streamline=$sl fsr=$fsr xess=$xess\n"
+    if fatbins > 0u64 && !no_compile {
+        out.push("  note: cubin/PTX translation is unavailable in Blood d3d12-replay (pass --no-compile to silence)\n")
+    }
+    out
+}
+
+/// Honestly scan a trace's PIX/debug markers for vendor/upscaler/frame-gen tags.
+pub fn audit_trace_vendor_markers(
+    data: [u8],
+    until: Option<u64>,
+    mode_label: str,
+    do_json: bool,
+) -> str fails { trace_format.TraceError } {
+    let reader = trace_format.Reader.new(data)?
+    let total_markers: u64 = 0u64
+    let hits: Vec<(u64, str, str)> = []
+    let needles: [(str, [u8]); 10] = [
+        ("dlssg", b"dlssg"),
+        ("dlss", b"dlss"),
+        ("ngx", b"ngx"),
+        ("streamline", b"streamline"),
+        ("fsr", b"fsr"),
+        ("ffx", b"ffx"),
+        ("xess", b"xess"),
+        ("metalfx", b"metalfx"),
+        ("reflex", b"reflex"),
+        ("nrd", b"nrd"),
+    ]
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(_) => {}
+            .Ok(.Some(rec)) => {
+                if until is .Some(u) && rec.index > u {
+                    break
+                }
+                if rec.call is .Marker { text, .. } {
+                    total_markers += 1u64
+                    for i in 0u64..10u64 {
+                        if ascii_contains_ci(text, needles[i].1) {
+                            hits.push((rec.index, needles[i].0.clone(), text.clone()))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if do_json {
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_str("mode", mode_label)
+        w.field_u64("markers_scanned", total_markers)
+        w.field_u64("vendor_hits", hits.len())
+        w.key("hits")
+        w.begin_array()
+        for i in 0u64..hits.len() {
+            w.begin_object()
+            w.field_u64("record", hits[i].0)
+            w.field_str("tag", hits[i].1)
+            w.field_str("text", hits[i].2)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        let out = w.finish()
+        let s: str = out
+        s.push("\n")
+        return s
+    }
+    let out = "$mode_label: scanned $total_markers marker(s), ${hits.len()} vendor/upscaler hit(s)\n"
+    let shown = std.num.min(hits.len(), 50u64)
+    for i in 0u64..shown {
+        out.push("  #${hits[i].0} [${hits[i].1}] ${hits[i].2}\n")
+    }
+    if hits.len() > shown {
+        out.push("  ... ${hits.len() - shown} more\n")
+    }
+    out
+}

@@ -1,0 +1,520 @@
+/// Repeatable frame benchmarking for `d3d12-replay --bench`.
+///
+/// Splits a trace into its one-time setup prefix `[0..frame_start)` and its
+/// repeatable frame body `[frame_start..frame_end)` (matching Rust
+/// `crates/d3d12-replay/src/bench.rs`), uses `trace_format.ReaderSnapshot` for
+/// zero-copy O(1) iteration jumps with full blob back-reference preservation,
+/// and reports real monotonic wall-clock `frame_ms` (min/median/mean/p95/max/
+/// stddev/cv/mad_cv via `std.sync.wait_clock_ns()`) plus optional
+/// `d3d12_extras.PassTimingCollector` breakdown.
+namespace d3d12_replay
+
+/// Options controlling `run_bench`.
+@derive(Copy, Eq, Show)
+pub struct BenchOptions {
+    pub iterations: u64 = 20
+    pub warmup: u64 = 5
+    pub until: Option<u64> = .None
+    pub jobs: u64 = 1
+    pub passtiming: bool = false
+}
+
+/// Summary statistics for a series of timing samples (milliseconds).
+pub struct TimingStats {
+    pub samples: Vec<f64>
+    pub min_ms: f64
+    pub median_ms: f64
+    pub mean_ms: f64
+    pub p95_ms: f64
+    pub max_ms: f64
+    pub stddev_ms: f64
+    pub cv_pct: f64
+    pub mad_cv_pct: f64
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn median_sorted_f64(sorted: [f64]) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        0.0
+    } else if (n & 1u64) == 1u64 {
+        sorted[n >> 1]
+    } else {
+        0.5 * (sorted[(n >> 1) - 1u64] + sorted[n >> 1])
+    }
+}
+
+/// Compute `TimingStats` from raw millisecond samples.
+pub fn TimingStats.from_samples(samples: Vec<f64>) -> TimingStats {
+    if samples.is_empty() {
+        return TimingStats {
+            samples: samples.clone()
+            min_ms: 0.0
+            median_ms: 0.0
+            mean_ms: 0.0
+            p95_ms: 0.0
+            max_ms: 0.0
+            stddev_ms: 0.0
+            cv_pct: 0.0
+            mad_cv_pct: 0.0
+        }
+    }
+    let sorted = samples.clone()
+    sort_f64_asc(mut sorted)
+    let n = sorted.len()
+    let min_ms = sorted[0]
+    let max_ms = sorted[n - 1u64]
+    let median_ms = median_sorted_f64(sorted.view_of())
+    let p95_ceil = std.f64.ceil(n.to_f64() * 0.95).to_u64()
+    let p95_idx = std.num.min(std.u64.saturating_sub(p95_ceil, 1u64), n - 1u64)
+    let p95_ms = sorted[p95_idx]
+    let sum = 0.0
+    for i in 0u64..n {
+        sum += sorted[i]
+    }
+    let mean_ms = sum / n.to_f64()
+    let var_sum = 0.0
+    for i in 0u64..n {
+        let d = sorted[i] - mean_ms
+        var_sum += d * d
+    }
+    let variance = if n > 1u64 { var_sum / (n - 1u64).to_f64() } else { 0.0 }
+    let stddev_ms = std.f64.sqrt(variance)
+    let cv_pct = if mean_ms > 0.0 { (stddev_ms / mean_ms) * 100.0 } else { 0.0 }
+    let abs_devs: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let d = sorted[i] - median_ms
+        abs_devs.push(if d < 0.0 { -d } else { d })
+    }
+    sort_f64_asc(mut abs_devs)
+    let mad_ms = median_sorted_f64(abs_devs.view_of())
+    let mad_cv_pct = if median_ms > 0.0 { (1.4826 * mad_ms / median_ms) * 100.0 } else { 0.0 }
+    TimingStats { samples: samples.clone(), min_ms, median_ms, mean_ms, p95_ms, max_ms, stddev_ms, cv_pct, mad_cv_pct }
+}
+
+/// Summary report returned by `run_bench`.
+pub struct BenchReport {
+    pub backend: str
+    pub warmup: u64
+    pub iterations: u64
+    pub setup_records: u64
+    pub frame_records: u64
+    pub frame_time: TimingStats
+    pub failures: Vec<str>
+    pub pass_timing_text: Option<str>
+    pub pass_timing_json: Option<str>
+}
+
+priv fn push_fixed(mut out: str, v: f64, decimals: u8) {
+    std.text.push_f64(mut out, v, decimals)
+}
+
+/// Format `rep` as a multi-line human-readable benchmark report.
+pub fn BenchReport.format(rep: BenchReport) -> str {
+    let out: str = ""
+    out.push("bench (${rep.backend} backend): ${rep.warmup} warmup + ${rep.iterations} iterations (setup ${rep.setup_records} records, frame ${rep.frame_records} records)\n")
+    out.push("  frame_ms    : min=")
+    push_fixed(mut out, rep.frame_time.min_ms, 3u8)
+    out.push(" median=")
+    push_fixed(mut out, rep.frame_time.median_ms, 3u8)
+    out.push(" mean=")
+    push_fixed(mut out, rep.frame_time.mean_ms, 3u8)
+    out.push(" p95=")
+    push_fixed(mut out, rep.frame_time.p95_ms, 3u8)
+    out.push(" max=")
+    push_fixed(mut out, rep.frame_time.max_ms, 3u8)
+    out.push(" stddev=")
+    push_fixed(mut out, rep.frame_time.stddev_ms, 3u8)
+    out.push(" cv=")
+    push_fixed(mut out, rep.frame_time.cv_pct, 2u8)
+    out.push("% mad_cv=")
+    push_fixed(mut out, rep.frame_time.mad_cv_pct, 2u8)
+    out.push("%\n")
+    if rep.pass_timing_text is .Some(pt) {
+        out.push(pt)
+    }
+    if !rep.failures.is_empty() {
+        out.push("  failures: ${rep.failures.len()}\n")
+        let shown = std.num.min(rep.failures.len(), 20u64)
+        for i in 0u64..shown {
+            out.push("    ${rep.failures[i]}\n")
+        }
+    }
+    out
+}
+
+priv fn bench_is_setup_call(c: trace_format.Call) -> bool {
+    c is .CreateDevice { .. }
+        | .CreateCommandQueue { .. }
+        | .CreateCommandAllocator { .. }
+        | .CreateCommandList { .. }
+        | .CreateDescriptorHeap { .. }
+        | .CreateHeap { .. }
+        | .CreateCommittedResource { .. }
+        | .CreatePlacedResource { .. }
+        | .CreateReservedResource { .. }
+        | .CreateRootSignature { .. }
+        | .CreateGraphicsPipelineState { .. }
+        | .CreateComputePipelineState { .. }
+        | .CreateMeshPipelineState { .. }
+        | .CreateStateObject { .. }
+        | .AddToStateObject { .. }
+        | .CreateCommandSignature { .. }
+        | .CreateFence { .. }
+        | .CreateQueryHeap { .. }
+        | .CreateSwapChain { .. }
+        | .GetSwapChainBuffer { .. }
+        | .WriteResource { .. }
+        | .CreateShaderResourceView { .. }
+        | .CreateUnorderedAccessView { .. }
+        | .CreateRenderTargetView { .. }
+        | .CreateDepthStencilView { .. }
+        | .CreateConstantBufferView { .. }
+        | .CreateSampler { .. }
+}
+
+priv fn bench_list_id(c: trace_format.Call) -> Option<u64> {
+    match c {
+        .Close { list }
+            | .ClearState { list, .. }
+            | .SetPredication { list, .. }
+            | .ResourceBarrier { list, .. }
+            | .SetPipelineState { list, .. }
+            | .SetPipelineState1 { list, .. }
+            | .SetGraphicsRootSignature { list, .. }
+            | .SetComputeRootSignature { list, .. }
+            | .SetDescriptorHeaps { list, .. }
+            | .SetRootDescriptorTable { list, .. }
+            | .SetRoot32BitConstants { list, .. }
+            | .SetRootView { list, .. }
+            | .IASetPrimitiveTopology { list, .. }
+            | .IASetVertexBuffers { list, .. }
+            | .IASetIndexBuffer { list, .. }
+            | .RSSetViewports { list, .. }
+            | .RSSetScissorRects { list, .. }
+            | .OMSetRenderTargets { list, .. }
+            | .OMSetBlendFactor { list, .. }
+            | .OMSetStencilRef { list, .. }
+            | .OMSetFrontAndBackStencilRef { list, .. }
+            | .OMSetDepthBounds { list, .. }
+            | .ClearRenderTargetView { list, .. }
+            | .ClearDepthStencilView { list, .. }
+            | .ClearUnorderedAccessViewUint { list, .. }
+            | .ClearUnorderedAccessViewFloat { list, .. }
+            | .DiscardResource { list, .. }
+            | .DrawInstanced { list, .. }
+            | .DrawIndexedInstanced { list, .. }
+            | .Dispatch { list, .. }
+            | .DispatchMesh { list, .. }
+            | .ExecuteIndirect { list, .. }
+            | .CopyBufferRegion { list, .. }
+            | .CopyTextureRegion { list, .. }
+            | .CopyResource { list, .. }
+            | .ResolveSubresource { list, .. }
+            | .BeginQuery { list, .. }
+            | .EndQuery { list, .. }
+            | .ResolveQueryData { list, .. } => .Some(list)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RecMeta {
+    is_frame_end: bool
+    is_present: bool
+    is_release: bool
+    is_setup: bool
+    is_reset: bool
+    is_close: bool
+    list_id: u64
+}
+
+priv struct FrameSlice {
+    frame_start: u64
+    frame_end: u64
+    reopen_lists: Vec<u64>
+}
+
+priv fn find_bench_slice(data: [u8], until: Option<u64>) -> FrameSlice fails { ReplayError } {
+    let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Trace(e) }
+    let metas: Vec<RecMeta> = []
+    let stopped_at_until = false
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Err(e) => fail .Trace(e)
+            .Ok(.Some(rec)) => {
+                if until is .Some(u) && rec.index > u {
+                    stopped_at_until = true
+                    break
+                }
+                let is_reset = rec.call is .Reset { .. }
+                let lid = match rec.call {
+                    .Reset { list, .. } => list
+                    other => bench_list_id(other) ?? 0u64
+                }
+                metas.push(RecMeta {
+                    is_frame_end: rec.call is .FrameEnd { .. }
+                    is_present: rec.call is .Present { .. }
+                    is_release: rec.call is .Release { .. }
+                    is_setup: bench_is_setup_call(rec.call)
+                    is_reset
+                    is_close: rec.call is .Close { .. }
+                    list_id: lid
+                })
+            }
+        }
+    }
+    let truncated = !stopped_at_until && reader.truncated()
+    if metas.is_empty() {
+        fail .Backend { message: if truncated { "cannot benchmark truncated trace with no complete records" } else { "trace contains no records" } }
+    }
+    let boundaries: Vec<u64> = []
+    for i in 0u64..metas.len() {
+        if metas[i].is_frame_end {
+            boundaries.push(i + 1u64)
+        }
+    }
+    if boundaries.is_empty() {
+        for i in 0u64..metas.len() {
+            if metas[i].is_present {
+                boundaries.push(i + 1u64)
+            }
+        }
+    }
+    if truncated && boundaries.is_empty() {
+        fail .Backend { message: "cannot benchmark truncated trace with no complete FrameEnd/Present boundary" }
+    }
+    let frame_end = if !boundaries.is_empty() {
+        boundaries[boundaries.len() - 1u64]
+    } else {
+        let end = metas.len()
+        while end > 0u64 && metas[end - 1u64].is_release {
+            end -= 1u64
+        }
+        end
+    }
+    let frame_start = if boundaries.len() >= 2u64 {
+        boundaries[boundaries.len() - 2u64]
+    } else {
+        let recorded: Set<u64> = Set.new()
+        let start = frame_end
+        for i in 0u64..frame_end {
+            let m = metas[i]
+            if m.is_setup {
+                continue
+            }
+            if m.is_close && m.list_id != 0u64 && !recorded.contains(m.list_id) {
+                continue
+            }
+            if m.list_id != 0u64 && !m.is_close {
+                let _ = recorded.insert(m.list_id)
+            }
+            start = i
+            break
+        }
+        start
+    }
+    let reset_first: Set<u64> = Set.new()
+    let seen_reopen: Set<u64> = Set.new()
+    let reopen: Vec<u64> = []
+    for i in frame_start..frame_end {
+        let m = metas[i]
+        if m.list_id == 0u64 { continue }
+        if m.is_reset {
+            let _ = reset_first.insert(m.list_id)
+        } else if !reset_first.contains(m.list_id) && seen_reopen.insert(m.list_id) {
+            reopen.push(m.list_id)
+        }
+    }
+    FrameSlice { frame_start, frame_end, reopen_lists: reopen }
+}
+
+/// Run a repeatable benchmark on `data` using `kind` (`Metal` or `Null`), returning
+/// `BenchReport` and (when `capture.enabled && kind == .Metal`) the captured frame.
+pub fn run_bench(
+    data: [u8],
+    kind: BackendKind,
+    opts: BenchOptions,
+    capture: MetalCaptureConfig,
+) -> (BenchReport, Option<CapturedOutput>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ReplayError } {
+    let slice = find_bench_slice(data, opts.until)?
+    let measured = if opts.iterations == 0u64 { 1u64 } else { opts.iterations }
+    let objs = Objects.new()
+    let failures: Vec<str> = []
+
+    if kind == .Null {
+        let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Trace(e) }
+        let idx: u64 = 0u64
+        while idx < slice.frame_start {
+            let _ = try { reader.next()? } catch { e => fail .Trace(e) }
+            idx += 1u64
+        }
+        let snap = reader.snapshot()
+        let nb = NullBackend.new()
+        for _ in 0u64..opts.warmup {
+            let r = try { trace_format.Reader.restore(data, snap)? } catch { e => fail .Trace(e) }
+            let k = slice.frame_start
+            while k < slice.frame_end {
+                if (try { r.next()? } catch { e => fail .Trace(e) }) is .Some(rec) {
+                    match (try ReplayBackend.call(mut nb, rec, objs)) {
+                        .Ok(_) => {}
+                        .Err(.Unsupported { reason }) => fail .Unsupported { feature: rec.call.name(), reason }
+                        .Err(.Failed { message }) => fail .Backend { message }
+                    }
+                }
+                k += 1u64
+            }
+        }
+        let samples: Vec<f64> = Vec.with_capacity(measured)
+        for iter in 0u64..measured {
+            let t0 = std.sync.wait_clock_ns()
+            let r = try { trace_format.Reader.restore(data, snap)? } catch { e => fail .Trace(e) }
+            let k = slice.frame_start
+            while k < slice.frame_end {
+                if (try { r.next()? } catch { e => fail .Trace(e) }) is .Some(rec) {
+                    match (try ReplayBackend.call(mut nb, rec, objs)) {
+                        .Ok(_) => {}
+                        .Err(.Unsupported { reason }) => fail .Unsupported { feature: rec.call.name(), reason }
+                        .Err(.Failed { message }) => failures.push("iter $iter #${rec.index} ${rec.call.name()}: $message")
+                    }
+                }
+                k += 1u64
+            }
+            let dt = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+            samples.push(dt.to_f64() / 1_000_000.0)
+        }
+        let rep = BenchReport {
+            backend: "null"
+            warmup: opts.warmup
+            iterations: measured
+            setup_records: slice.frame_start
+            frame_records: slice.frame_end - slice.frame_start
+            frame_time: TimingStats.from_samples(samples)
+            failures
+            pass_timing_text: .None
+            pass_timing_json: .None
+        }
+        return (rep, .None)
+    }
+
+    let backend = try { MetalBackend.open(capture)? } catch { e => fail .Backend { message: e.message() } }
+    defer backend.destroy()
+
+    // 1. Run setup prefix once (untimed).
+    let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Trace(e) }
+    let idx: u64 = 0u64
+    while idx < slice.frame_start {
+        if (try { reader.next()? } catch { e => fail .Trace(e) }) is .Some(rec) {
+            match (try backend.call(rec, objs)) {
+                .Ok(.Done) => {}
+                .Ok(.Skipped) | .Ok(.Unsupported) => {
+                    fail .Unsupported { feature: rec.call.name(), reason: "skipped/unsupported during --bench setup" }
+                }
+                .Err(.Unsupported { reason }) => {
+                    fail .Unsupported { feature: rec.call.name(), reason }
+                }
+                .Err(.Failed { message }) => failures.push("setup #${rec.index} ${rec.call.name()}: $message")
+            }
+        }
+        idx += 1u64
+    }
+    let snap = reader.snapshot()
+    try { backend.prepare_bench_iteration([])? } catch { e => fail .Backend { message: e.message() } }
+
+    // 2. Warmup iterations.
+    for iter in 0u64..opts.warmup {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        if iter > 0u64 || !slice.reopen_lists.is_empty() {
+            let reopen: [u64] = if iter > 0u64 { slice.reopen_lists.view_of() } else { [] }
+            try { backend.prepare_bench_iteration(reopen)? } catch { e => fail .Backend { message: e.message() } }
+        }
+        let r = try { trace_format.Reader.restore(data, snap)? } catch { e => fail .Trace(e) }
+        let k = slice.frame_start
+        while k < slice.frame_end {
+            if (try { r.next()? } catch { e => fail .Trace(e) }) is .Some(rec) {
+                match (try backend.call(rec, objs)) {
+                    .Ok(.Done) => {}
+                    .Ok(.Skipped) | .Ok(.Unsupported) => {
+                        fail .Unsupported { feature: rec.call.name(), reason: "skipped/unsupported during --bench warmup" }
+                    }
+                    .Err(.Unsupported { reason }) => fail .Unsupported { feature: rec.call.name(), reason }
+                    .Err(.Failed { message }) => failures.push("warmup $iter #${rec.index} ${rec.call.name()}: $message")
+                }
+            }
+            k += 1u64
+        }
+        try { backend.prepare_bench_iteration([])? } catch { e => fail .Backend { message: e.message() } }
+    }
+
+    // 3. Measured iterations.
+    let samples: Vec<f64> = Vec.with_capacity(measured)
+    let needs_reopen_first = opts.warmup > 0u64
+    for iter in 0u64..measured {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let is_last = iter + 1u64 == measured
+        if opts.passtiming && is_last {
+            backend.set_pass_timing(true)
+            backend.reset_pass_timing(iter)
+        }
+        if needs_reopen_first || iter > 0u64 {
+            try { backend.prepare_bench_iteration(slice.reopen_lists.view_of())? } catch {
+                e => fail .Backend { message: e.message() }
+            }
+        }
+        let r = try { trace_format.Reader.restore(data, snap)? } catch { e => fail .Trace(e) }
+        let t0 = std.sync.wait_clock_ns()
+        let k = slice.frame_start
+        while k < slice.frame_end {
+            if (try { r.next()? } catch { e => fail .Trace(e) }) is .Some(rec) {
+                match (try backend.call(rec, objs)) {
+                    .Ok(.Done) => {}
+                    .Ok(.Skipped) | .Ok(.Unsupported) => {
+                        fail .Unsupported { feature: rec.call.name(), reason: "skipped/unsupported during --bench iteration" }
+                    }
+                    .Err(.Unsupported { reason }) => fail .Unsupported { feature: rec.call.name(), reason }
+                    .Err(.Failed { message }) => failures.push("iter $iter #${rec.index} ${rec.call.name()}: $message")
+                }
+            }
+            k += 1u64
+        }
+        try { backend.prepare_bench_iteration([])? } catch { e => fail .Backend { message: e.message() } }
+        let dt = std.u64.saturating_sub(std.sync.wait_clock_ns(), t0)
+        samples.push(dt.to_f64() / 1_000_000.0)
+    }
+
+    if capture.enabled {
+        try { backend.finish()? } catch { e => failures.push("finish: ${e.message()}") }
+    }
+    let pt_txt: Option<str> = if opts.passtiming { .Some(backend.pass_timing_text(20u64)) } else { .None }
+    let pt_json: Option<str> = if opts.passtiming { .Some(backend.pass_timing_json()) } else { .None }
+    let out = backend.take_captured_output()
+    let rep = BenchReport {
+        backend: "metal"
+        warmup: opts.warmup
+        iterations: measured
+        setup_records: slice.frame_start
+        frame_records: slice.frame_end - slice.frame_start
+        frame_time: TimingStats.from_samples(samples)
+        failures
+        pass_timing_text: pt_txt
+        pass_timing_json: pt_json
+    }
+    (rep, out)
+}
