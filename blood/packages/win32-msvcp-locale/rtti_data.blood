@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/rtti.rs and msvcp140/*.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{cxx.h,ios.c,locale.c,math.c,misc.c},
+// dlls/msvcp60/string.c, and dlls/msvcp{60,80,90,100,110,120,140,_win}/*.spec.
+// Copyright 2010-2012 Piotr Caban for CodeWeavers, 2011 Alexandre Julliard, 2016 Daniel Lehman.
+
+/// Contiguous data/RTTI slab builder (`128 KiB`) for `MsvcpLocaleState`:
+/// allocates signature-1 MSVC x64 RTTI vtables (`??_7*`), all `locale::id`
+/// slots (honoring `MsvcpLocaleLinks` aliases), `LOCALE_ID_CNT`, `CLASSIC` /
+/// `STATES[0..4]`, `CLTAB60`, `NULL_CHAR`/`NULL_WIDE`, `CHAR_TABLE_SIZE`,
+/// C-locale `CTYPE[257]`, `FPZ60/80/90`, `_Ctr`/`_Ctraits` constants, default
+/// C-locale `lconv`, and immutable C/wide literal strings.
+namespace win32_msvcp_locale
+
+priv struct SlabBump {
+    base: u64
+    cursor: u64
+    limit: u64
+    type_info_vt: u64
+    type_descs: Vec<u64>
+}
+
+priv fn SlabBump.new(base: u64, size: u64, type_info_vt: u64) -> SlabBump {
+    SlabBump {
+        base
+        cursor: 0u64
+        limit: size
+        type_info_vt
+        type_descs: Vec.with_capacity(192u64)
+    }
+}
+
+priv fn SlabBump.alloc(mut b: SlabBump, size: u64, align: u64) -> Option<u64> {
+    let a = if align == 0u64 { 1u64 } else { align }
+    let rem = b.cursor % a
+    let pad = if rem == 0u64 { 0u64 } else { a - rem }
+    let start = checked_add64(b.cursor, pad)?
+    let end = checked_add64(start, size)?
+    if end > b.limit { return .None }
+    b.cursor = end
+    checked_add64(b.base, start)
+}
+
+priv fn SlabBump.write_cstr(mut b: SlabBump, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = s.len()
+    let va = b.alloc(n + 1u64, 8u64)?
+    for i in 0u64..n {
+        wr_u8(va + i, s.byte(i))
+    }
+    wr_u8(va + n, 0u8)
+    .Some(va)
+}
+
+priv fn SlabBump.write_wstr(mut b: SlabBump, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = s.len()
+    let va = b.alloc((n + 1u64) * 2u64, 8u64)?
+    for i in 0u64..n {
+        wr_u16(va + i * 2u64, s.byte(i).to_u16())
+    }
+    wr_u16(va + n * 2u64, 0u16)
+    .Some(va)
+}
+
+/// Write a self-contained MSVC x64 signature-1 RTTI `Table` matching
+/// `crates/win32-rt/src/misc/msvcp140/rtti.rs:29` and return `slots` VA (`??_7*`).
+priv fn SlabBump.write_rtti_table(
+    mut b: SlabBump,
+    names: [str],
+    slots: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let t = names.len()
+    let s = slots.len()
+    if t == 0u64 || s == 0u64 { return .None }
+    let off_bases: u64 = 4u64
+    let off_descs: u64 = 4u64 + 4u64 * t
+    let off_hiers: u64 = off_descs + 28u64 * t
+    let off_loc: u64 = off_hiers + 16u64 * t
+    let off_types: u64 = ((off_loc + 24u64) + 7u64) & (std.u64.MAX - 7u64)
+    let off_loc_ptr: u64 = off_types + 144u64 * t
+    let off_slots: u64 = off_loc_ptr + 8u64
+    let total: u64 = off_slots + 8u64 * s
+    let tbl = b.alloc(total, 16u64)?
+
+    // CompleteObjectLocator (signature = 1, self-relative to `tbl`).
+    wr_u32(tbl + off_loc + 0u64, 1u32)
+    wr_u32(tbl + off_loc + 4u64, 0u32)
+    wr_u32(tbl + off_loc + 8u64, 0u32)
+    wr_u32(tbl + off_loc + 12u64, off_types.to_u32())
+    wr_u32(tbl + off_loc + 16u64, off_hiers.to_u32())
+    wr_u32(tbl + off_loc + 20u64, off_loc.to_u32())
+
+    for i in 0u64..t {
+        let count = (t - i).to_u32()
+        let h_off = off_hiers + i * 16u64
+        let d_off = off_descs + i * 28u64
+        let td_off = off_types + i * 144u64
+        let arr_off = off_bases + i * 4u64
+        wr_u32(tbl + arr_off, d_off.to_u32())
+        wr_u32(tbl + d_off + 0u64, td_off.to_u32())
+        wr_u32(tbl + d_off + 4u64, count - 1u32)
+        wr_u32(tbl + d_off + 8u64, 0u32)
+        wr_u32(tbl + d_off + 12u64, std.u32.MAX)
+        wr_u32(tbl + d_off + 16u64, 0u32)
+        wr_u32(tbl + d_off + 20u64, 0x40u32)
+        wr_u32(tbl + d_off + 24u64, h_off.to_u32())
+        wr_u32(tbl + h_off + 0u64, 0u32)
+        wr_u32(tbl + h_off + 4u64, 0u32)
+        wr_u32(tbl + h_off + 8u64, count)
+        wr_u32(tbl + h_off + 12u64, arr_off.to_u32())
+        let td_va = tbl + td_off
+        wr_u64(td_va, b.type_info_vt)
+        b.type_descs.push(td_va)
+        let nm = names[i]
+        let nlen = if nm.len() > 127u64 { 127u64 } else { nm.len() }
+        for j in 0u64..nlen {
+            wr_u8(td_va + 16u64 + j, nm.byte(j))
+        }
+        wr_u8(td_va + 16u64 + nlen, 0u8)
+    }
+
+    wr_u64(tbl + off_loc_ptr, tbl + off_loc)
+    let slots_va = tbl + off_slots
+    for i in 0u64..s {
+        wr_u64(slots_va + i * 8u64, slots[i])
+    }
+    .Some(slots_va)
+}
+
+priv fn set_dk(mut data: Vec<u64>, key: u16, va: u64) {
+    data[key.to_u64()] = va
+}
+
+priv fn vt(id: u32) -> u64 { vthunk_va(id) }
+
+priv fn build_ctype_vtables(
+    mut b: SlabBump,
+    mut data: Vec<u64>,
+) -> Option<()> needs { port_guest_mem.GuestMemSys } {
+    let f = ".?AVfacet@locale@std@@"
+    let cb = ".?AUctype_base@std@@"
+    let cd = r#".?AV?$ctype@D@std@@"#
+    let cw = r#".?AV?$ctype@_W@std@@"#
+    let cg = r#".?AV?$ctype@G@std@@"#
+
+    let base14 = [vt(VT_CTYPE_BASE_DEL_14), vt(VT_FACET_INCREF_14), vt(VT_FACET_DECREF_14)]
+    set_dk(mut data, DK_VT_CTYPE_BASE_14, b.write_rtti_table([cb.clone(), f.clone()], base14)?)
+    let cd14 = [
+        vt(VT_CTYPE_CHAR_DEL_14), vt(VT_FACET_INCREF_14), vt(VT_FACET_DECREF_14),
+        vt(VT_CTYPE_C_TOLOWER_14), vt(VT_CTYPE_C_TOLOWER_CH_14),
+        vt(VT_CTYPE_C_TOUPPER_14), vt(VT_CTYPE_C_TOUPPER_CH_14),
+        vt(VT_CTYPE_C_WIDEN), vt(VT_CTYPE_C_WIDEN_CH),
+        vt(VT_CTYPE_C_NARROW), vt(VT_CTYPE_C_NARROW_CH),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_D_14, b.write_rtti_table([cd.clone(), cb.clone(), f.clone()], cd14)?)
+    let cw14 = [
+        vt(VT_CTYPE_WIDE_DEL_14), vt(VT_FACET_INCREF_14), vt(VT_FACET_DECREF_14),
+        vt(VT_CTYPE_W_IS), vt(VT_CTYPE_W_IS_CH),
+        vt(VT_CTYPE_W_SCAN_IS_14), vt(VT_CTYPE_W_SCAN_NOT_14),
+        vt(VT_CTYPE_W_TOLOWER_14), vt(VT_CTYPE_W_TOLOWER_CH_14),
+        vt(VT_CTYPE_W_TOUPPER_14), vt(VT_CTYPE_W_TOUPPER_CH_14),
+        vt(VT_CTYPE_W_WIDEN_14), vt(VT_CTYPE_W_WIDEN_CH_14),
+        vt(VT_CTYPE_W_NARROW_14), vt(VT_CTYPE_W_NARROW_CH_14),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_W_14, b.write_rtti_table([cw.clone(), cb.clone(), f.clone()], cw14)?)
+    set_dk(mut data, DK_VT_CTYPE_G_14, b.write_rtti_table([cg.clone(), cb.clone(), f.clone()], cw14)?)
+
+    set_dk(mut data, DK_VT_CTYPE_BASE_100, b.write_rtti_table([cb.clone(), f.clone()], [vt(VT_CTYPE_BASE_DEL_100)])?)
+    let cd100 = [
+        vt(VT_CTYPE_CHAR_DEL_100),
+        vt(VT_CTYPE_C_TOLOWER_100), vt(VT_CTYPE_C_TOLOWER_CH_100),
+        vt(VT_CTYPE_C_TOUPPER_100), vt(VT_CTYPE_C_TOUPPER_CH_100),
+        vt(VT_CTYPE_C_WIDEN), vt(VT_CTYPE_C_WIDEN_CH),
+        vt(VT_CTYPE_C_NARROW), vt(VT_CTYPE_C_NARROW_CH),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_D_100, b.write_rtti_table([cd.clone(), cb.clone(), f.clone()], cd100)?)
+    let cw100 = [
+        vt(VT_CTYPE_WIDE_DEL_100),
+        vt(VT_CTYPE_W_IS), vt(VT_CTYPE_W_IS_CH),
+        vt(VT_CTYPE_W_SCAN_IS_100), vt(VT_CTYPE_W_SCAN_NOT_100),
+        vt(VT_CTYPE_W_TOLOWER_100), vt(VT_CTYPE_W_TOLOWER_CH_100),
+        vt(VT_CTYPE_W_TOUPPER_100), vt(VT_CTYPE_W_TOUPPER_CH_100),
+        vt(VT_CTYPE_W_WIDEN_100), vt(VT_CTYPE_W_WIDEN_CH_100),
+        vt(VT_CTYPE_W_NARROW_100), vt(VT_CTYPE_W_NARROW_CH_100),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_W_100, b.write_rtti_table([cw.clone(), cb.clone(), f.clone()], cw100)?)
+    set_dk(mut data, DK_VT_CTYPE_G_100, b.write_rtti_table([cg.clone(), cb.clone(), f.clone()], cw100)?)
+
+    let cd80 = [
+        vt(VT_CTYPE_CHAR_DEL_100),
+        vt(VT_CTYPE_C_TOLOWER_100), vt(VT_CTYPE_C_TOLOWER_CH_100),
+        vt(VT_CTYPE_C_TOUPPER_100), vt(VT_CTYPE_C_TOUPPER_CH_100),
+        vt(VT_CTYPE_C_WIDEN), vt(VT_CTYPE_C_WIDEN_CH), vt(VT_CTYPE_C_WIDEN_S),
+        vt(VT_CTYPE_C_NARROW), vt(VT_CTYPE_C_NARROW_CH), vt(VT_CTYPE_C_NARROW_S),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_D_80, b.write_rtti_table([cd.clone(), cb.clone(), f.clone()], cd80)?)
+    set_dk(mut data, DK_VT_CTYPE_D_90, b.write_rtti_table([cd.clone(), cb.clone(), f.clone()], cd80)?)
+    let cw80 = [
+        vt(VT_CTYPE_WIDE_DEL_100),
+        vt(VT_CTYPE_W_IS), vt(VT_CTYPE_W_IS_CH),
+        vt(VT_CTYPE_W_SCAN_IS_100), vt(VT_CTYPE_W_SCAN_NOT_100),
+        vt(VT_CTYPE_W_TOLOWER_100), vt(VT_CTYPE_W_TOLOWER_CH_100),
+        vt(VT_CTYPE_W_TOUPPER_100), vt(VT_CTYPE_W_TOUPPER_CH_100),
+        vt(VT_CTYPE_W_WIDEN_100), vt(VT_CTYPE_W_WIDEN_CH_100), vt(VT_CTYPE_W_WIDEN_S_80),
+        vt(VT_CTYPE_W_NARROW_100), vt(VT_CTYPE_W_NARROW_CH_100), vt(VT_CTYPE_W_NARROW_S_80),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_W_80, b.write_rtti_table([cw.clone(), cb.clone(), f.clone()], cw80)?)
+    set_dk(mut data, DK_VT_CTYPE_G_80, b.write_rtti_table([cg.clone(), cb.clone(), f.clone()], cw80)?)
+    let cw90 = [
+        vt(VT_CTYPE_WIDE_DEL_100),
+        vt(VT_CTYPE_W_IS), vt(VT_CTYPE_W_IS_CH),
+        vt(VT_CTYPE_W_SCAN_IS_100), vt(VT_CTYPE_W_SCAN_NOT_100),
+        vt(VT_CTYPE_W_TOLOWER_100), vt(VT_CTYPE_W_TOLOWER_CH_100),
+        vt(VT_CTYPE_W_TOUPPER_100), vt(VT_CTYPE_W_TOUPPER_CH_100),
+        vt(VT_CTYPE_W_WIDEN_100), vt(VT_CTYPE_W_WIDEN_CH_100), vt(VT_CTYPE_W_WIDEN_S_90),
+        vt(VT_CTYPE_W_NARROW_100), vt(VT_CTYPE_W_NARROW_CH_100), vt(VT_CTYPE_W_NARROW_S_90),
+    ]
+    set_dk(mut data, DK_VT_CTYPE_W_90, b.write_rtti_table([cw.clone(), cb.clone(), f.clone()], cw90)?)
+    set_dk(mut data, DK_VT_CTYPE_G_90, b.write_rtti_table([cg.clone(), cb.clone(), f.clone()], cw90)?)
+    .Some(())
+}
+
+priv fn build_codecvt_vtables(
+    mut b: SlabBump,
+    mut data: Vec<u64>,
+) -> Option<()> needs { port_guest_mem.GuestMemSys } {
+    let f = ".?AVfacet@locale@std@@"
+    let cb = ".?AVcodecvt_base@std@@"
+    let inc = vt(VT_FACET_INCREF_14)
+    let dec = vt(VT_FACET_DECREF_14)
+    set_dk(mut data, DK_VT_CVT_BASE_14, b.write_rtti_table([cb.clone(), f.clone()], [
+        vt(VT_CVT_DEL_PLAIN_14), inc, dec, vt(VT_CVT_DO_FALSE), vt(VT_CVT_DO_ONE), vt(VT_CVT_DO_ONE),
+    ])?)
+    let c14 = [
+        vt(VT_CVT_DEL_PLAIN_14), inc, dec, vt(VT_CVT_DO_TRUE), vt(VT_CVT_DO_ONE), vt(VT_CVT_DO_ONE),
+        vt(VT_CVT_CHAR_COPY), vt(VT_CVT_CHAR_COPY), vt(VT_CVT_DO_NOCONV), vt(VT_CVT_CHAR_LEN),
+    ]
+    set_dk(mut data, DK_VT_CVT_D_14, b.write_rtti_table([r#".?AV?$codecvt@DDU_Mbstatet@@@std@@"#, cb.clone(), f.clone()], c14)?)
+    let w14 = [
+        vt(VT_CVT_DEL_WIDE_14), inc, dec, vt(VT_CVT_DO_FALSE), vt(VT_CVT_W_MAX_14), vt(VT_CVT_W_ENC_14),
+        vt(VT_CVT_W_IN_14), vt(VT_CVT_W_OUT_14), vt(VT_CVT_W_UNSHIFT_14), vt(VT_CVT_W_LEN_14),
+    ]
+    set_dk(mut data, DK_VT_CVT_G_14, b.write_rtti_table([r#".?AV?$codecvt@GDU_Mbstatet@@@std@@"#, cb.clone(), f.clone()], w14)?)
+    set_dk(mut data, DK_VT_CVT_W_14, b.write_rtti_table([r#".?AV?$codecvt@_WDU_Mbstatet@@@std@@"#, cb.clone(), f.clone()], w14)?)
+    let s14 = [
+        vt(VT_CVT_DEL_UTF_14), inc, dec, vt(VT_CVT_DO_FALSE), vt(VT_CVT_U16_MAX), vt(VT_CVT_DO_VAR),
+        vt(VT_CVT_U16_IN), vt(VT_CVT_U16_OUT), vt(VT_CVT_U16_UNSHIFT), vt(VT_CVT_U16_LEN),
+    ]
+    set_dk(mut data, DK_VT_CVT_S_14, b.write_rtti_table([r#".?AV?$codecvt@_SDU_Mbstatet@@@std@@"#, cb.clone(), f.clone()], s14)?)
+    let u14 = [
+        vt(VT_CVT_DEL_UTF_14), inc, dec, vt(VT_CVT_DO_FALSE), vt(VT_CVT_U32_MAX), vt(VT_CVT_U32_ENC),
+        vt(VT_CVT_U32_IN), vt(VT_CVT_U32_OUT), vt(VT_CVT_DO_NOCONV), vt(VT_CVT_U32_LEN),
+    ]
+    set_dk(mut data, DK_VT_CVT_U_14, b.write_rtti_table([r#".?AV?$codecvt@_UDU_Mbstatet@@@std@@"#, cb.clone(), f.clone()], u14)?)
+
+    set_dk(mut data, DK_VT_CVT_BASE_100, b.write_rtti_table([cb.clone(), f.clone()], [
+        vt(VT_CVT_DEL_PLAIN_100), vt(VT_CVT_DO_TRUE), vt(VT_CVT_DO_ONE), vt(VT_CVT_DO_ONE),
+    ])?)
+    set_dk(mut data, DK_VT_CVT_D_60, b.write_rtti_table([r#".?AV?$codecvt@DDH@std@@"#, cb.clone(), f.clone()], [
+        vt(VT_CVT_DEL_PLAIN_100), vt(VT_CVT_DO_TRUE), vt(VT_CVT_DO_ONE), vt(VT_CVT_DO_ONE),
+        vt(VT_CVT_CHAR_COPY), vt(VT_CVT_CHAR_COPY), vt(VT_CVT_CHAR_LEN),
+    ])?)
+    set_dk(mut data, DK_VT_CVT_G_60, b.write_rtti_table([r#".?AV?$codecvt@GDH@std@@"#, cb.clone(), f.clone()], [
+        vt(VT_CVT_DEL_WIDE_100), vt(VT_CVT_DO_FALSE), vt(VT_CVT_WIDE_MAX_5), vt(VT_CVT_DO_VAR),
+        vt(VT_CVT_LEG_IN_100), vt(VT_CVT_LEG_OUT_100), vt(VT_CVT_LEG_LEN_60),
+    ])?)
+    set_dk(mut data, DK_VT_CVT_D_100, b.write_rtti_table([r#".?AV?$codecvt@DDH@std@@"#, cb.clone(), f.clone()], [
+        vt(VT_CVT_DEL_PLAIN_100), vt(VT_CVT_DO_TRUE), vt(VT_CVT_DO_ONE), vt(VT_CVT_DO_ONE),
+        vt(VT_CVT_CHAR_COPY), vt(VT_CVT_CHAR_COPY), vt(VT_CVT_DO_NOCONV), vt(VT_CVT_CHAR_LEN),
+    ])?)
+    let w80 = [
+        vt(VT_CVT_DEL_WIDE_100), vt(VT_CVT_DO_FALSE), vt(VT_CVT_WIDE_MAX_5), vt(VT_CVT_DO_VAR),
+        vt(VT_CVT_LEG_IN_100), vt(VT_CVT_LEG_OUT_100), vt(VT_CVT_DO_SHIFT), vt(VT_CVT_LEG_LEN_100),
+    ]
+    let w100 = [
+        vt(VT_CVT_DEL_WIDE_100), vt(VT_CVT_DO_FALSE), vt(VT_CVT_WIDE_MAX_5), vt(VT_CVT_DO_ONE),
+        vt(VT_CVT_LEG_IN_100), vt(VT_CVT_LEG_OUT_100), vt(VT_CVT_DO_SHIFT), vt(VT_CVT_LEG_LEN_100),
+    ]
+    set_dk(mut data, DK_VT_CVT_G_80, b.write_rtti_table([r#".?AV?$codecvt@GDH@std@@"#, cb.clone(), f.clone()], w80)?)
+    set_dk(mut data, DK_VT_CVT_W_80, b.write_rtti_table([r#".?AV?$codecvt@_WDH@std@@"#, cb.clone(), f.clone()], w80)?)
+    set_dk(mut data, DK_VT_CVT_G_100, b.write_rtti_table([r#".?AV?$codecvt@GDH@std@@"#, cb.clone(), f.clone()], w100)?)
+    set_dk(mut data, DK_VT_CVT_W_100, b.write_rtti_table([r#".?AV?$codecvt@_WDH@std@@"#, cb.clone(), f.clone()], w100)?)
+    set_dk(mut data, DK_VT_CVT_D_110, b.write_rtti_table([r#".?AV?$codecvt@DDH@std@@"#, cb.clone(), f.clone()], c14)?)
+    let w110 = [
+        vt(VT_CVT_DEL_WIDE_14), inc, dec, vt(VT_CVT_DO_FALSE), vt(VT_CVT_WIDE_MAX_5), vt(VT_CVT_DO_VAR),
+        vt(VT_CVT_LEG_IN_110), vt(VT_CVT_LEG_OUT_110), vt(VT_CVT_DO_SHIFT), vt(VT_CVT_LEG_LEN_110),
+    ]
+    set_dk(mut data, DK_VT_CVT_G_110, b.write_rtti_table([r#".?AV?$codecvt@GDH@std@@"#, cb.clone(), f.clone()], w110)?)
+    set_dk(mut data, DK_VT_CVT_W_110, b.write_rtti_table([r#".?AV?$codecvt@_WDH@std@@"#, cb.clone(), f.clone()], w110)?)
+    .Some(())
+}
+
+priv fn build_collate_numpunct_vtables(
+    mut b: SlabBump,
+    mut data: Vec<u64>,
+) -> Option<()> needs { port_guest_mem.GuestMemSys } {
+    let f = ".?AVfacet@locale@std@@"
+    let inc = vt(VT_FACET_INCREF_14)
+    let dec = vt(VT_FACET_DECREF_14)
+    let cd = r#".?AV?$collate@D@std@@"#
+    let cw = r#".?AV?$collate@_W@std@@"#
+    let cg = r#".?AV?$collate@G@std@@"#
+    // Old collate (4 slots)
+    let col_old: [(u16, u16, u16, u32, u32); 4] = [
+        (DK_VT_COL_D_60, DK_VT_COL_W_60, DK_VT_COL_G_60, VT_COL_XFRM_60_D, VT_COL_XFRM_60_W),
+        (DK_VT_COL_D_80, DK_VT_COL_W_80, DK_VT_COL_G_80, VT_COL_XFRM_80_D, VT_COL_XFRM_80_W),
+        (DK_VT_COL_D_90, DK_VT_COL_W_90, DK_VT_COL_G_90, VT_COL_XFRM_90_D, VT_COL_XFRM_90_W),
+        (DK_VT_COL_D_100, DK_VT_COL_W_100, DK_VT_COL_G_100, VT_COL_XFRM_100_D, VT_COL_XFRM_100_W),
+    ]
+    for i in 0u64..4u64 {
+        let (kd, kw, kg, xd, xw) = col_old[i]
+        set_dk(mut data, kd, b.write_rtti_table([cd.clone(), f.clone()], [vt(VT_COL_DEL_24), vt(VT_COL_CMP_60_D), vt(xd), vt(VT_COL_HASH_D)])?)
+        let sw = [vt(VT_COL_DEL_24), vt(VT_COL_CMP_60_W), vt(xw), vt(VT_COL_HASH_W)]
+        set_dk(mut data, kw, b.write_rtti_table([cw.clone(), f.clone()], sw)?)
+        set_dk(mut data, kg, b.write_rtti_table([cg.clone(), f.clone()], sw)?)
+    }
+    // Modern collate (6 slots)
+    let col_new: [(u16, u16, u16, u32, u32); 2] = [
+        (DK_VT_COL_D_110, DK_VT_COL_W_110, DK_VT_COL_G_110, VT_COL_XFRM_110_D, VT_COL_XFRM_110_W),
+        (DK_VT_COL_D_140, DK_VT_COL_W_140, DK_VT_COL_G_140, VT_COL_XFRM_140_D, VT_COL_XFRM_140_W),
+    ]
+    for i in 0u64..2u64 {
+        let (kd, kw, kg, xd, xw) = col_new[i]
+        set_dk(mut data, kd, b.write_rtti_table([cd.clone(), f.clone()], [vt(VT_COL_DEL_32), inc, dec, vt(VT_COL_CMP_110_D), vt(xd), vt(VT_COL_HASH_D)])?)
+        let sw = [vt(VT_COL_DEL_32), inc, dec, vt(VT_COL_CMP_110_W), vt(xw), vt(VT_COL_HASH_W)]
+        set_dk(mut data, kw, b.write_rtti_table([cw.clone(), f.clone()], sw)?)
+        set_dk(mut data, kg, b.write_rtti_table([cg.clone(), f.clone()], sw)?)
+    }
+    // Old numpunct (6 slots)
+    let nd = r#".?AV?$numpunct@D@std@@"#
+    let nw = r#".?AV?$numpunct@_W@std@@"#
+    let ng = r#".?AV?$numpunct@G@std@@"#
+    let np_old: [(u16, u16, u16, u32, u32, u32, u32, u32); 4] = [
+        (DK_VT_NP_D_60, DK_VT_NP_W_60, DK_VT_NP_G_60, VT_NP_GRP_60, VT_NP_FALSE_60_D, VT_NP_FALSE_60_W, VT_NP_TRUE_60_D, VT_NP_TRUE_60_W),
+        (DK_VT_NP_D_80, DK_VT_NP_W_80, DK_VT_NP_G_80, VT_NP_GRP_80, VT_NP_FALSE_80_D, VT_NP_FALSE_80_W, VT_NP_TRUE_80_D, VT_NP_TRUE_80_W),
+        (DK_VT_NP_D_90, DK_VT_NP_W_90, DK_VT_NP_G_90, VT_NP_GRP_90, VT_NP_FALSE_90_D, VT_NP_FALSE_90_W, VT_NP_TRUE_90_D, VT_NP_TRUE_90_W),
+        (DK_VT_NP_D_100, DK_VT_NP_W_100, DK_VT_NP_G_100, VT_NP_GRP_100, VT_NP_FALSE_100_D, VT_NP_FALSE_100_W, VT_NP_TRUE_100_D, VT_NP_TRUE_100_W),
+    ]
+    for i in 0u64..4u64 {
+        let (kd, kw, kg, grp, fd, fw, td, tw) = np_old[i]
+        set_dk(mut data, kd, b.write_rtti_table([nd.clone(), f.clone()], [vt(VT_NP_DEL_100), vt(VT_NP_DEC_D), vt(VT_NP_THOU_D), vt(grp), vt(fd), vt(td)])?)
+        let sw = [vt(VT_NP_DEL_100), vt(VT_NP_DEC_W), vt(VT_NP_THOU_W), vt(grp), vt(fw), vt(tw)]
+        set_dk(mut data, kw, b.write_rtti_table([nw.clone(), f.clone()], sw)?)
+        set_dk(mut data, kg, b.write_rtti_table([ng.clone(), f.clone()], sw)?)
+    }
+    // Modern numpunct (8 slots)
+    set_dk(mut data, DK_VT_NP_D_140, b.write_rtti_table([nd.clone(), f.clone()], [
+        vt(VT_NP_DEL_14), inc, dec, vt(VT_NP_DEC_D), vt(VT_NP_THOU_D),
+        vt(VT_NP_GRP_14), vt(VT_NP_FALSE_14_D), vt(VT_NP_TRUE_14_D),
+    ])?)
+    let npw14 = [
+        vt(VT_NP_DEL_14), inc, dec, vt(VT_NP_DEC_W), vt(VT_NP_THOU_W),
+        vt(VT_NP_GRP_14), vt(VT_NP_FALSE_14_W), vt(VT_NP_TRUE_14_W),
+    ]
+    set_dk(mut data, DK_VT_NP_W_140, b.write_rtti_table([nw.clone(), f.clone()], npw14)?)
+    set_dk(mut data, DK_VT_NP_G_140, b.write_rtti_table([ng.clone(), f.clone()], npw14)?)
+    .Some(())
+}
+
+priv fn build_tp_msg_vtables(
+    mut b: SlabBump,
+    mut data: Vec<u64>,
+) -> Option<()> needs { port_guest_mem.GuestMemSys } {
+    let f = ".?AVfacet@locale@std@@"
+    let inc = vt(VT_FACET_INCREF_14)
+    let dec = vt(VT_FACET_DECREF_14)
+    let td = r#".?AV?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"#
+    let tw = r#".?AV?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@"#
+    let tg = r#".?AV?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@"#
+    set_dk(mut data, DK_VT_TP_D_60, b.write_rtti_table([td.clone(), f.clone()], [vt(VT_TP_DEL_32), vt(VT_TP_PUT_60_D)])?)
+    set_dk(mut data, DK_VT_TP_G_60, b.write_rtti_table([tg.clone(), f.clone()], [vt(VT_TP_DEL_32), vt(VT_TP_PUT_60_W)])?)
+    let tp_old: [(u16, u16, u16, u32, u32); 3] = [
+        (DK_VT_TP_D_80, DK_VT_TP_W_80, DK_VT_TP_G_80, VT_TP_PUT_80_D, VT_TP_PUT_80_W),
+        (DK_VT_TP_D_90, DK_VT_TP_W_90, DK_VT_TP_G_90, VT_TP_PUT_90_D, VT_TP_PUT_90_W),
+        (DK_VT_TP_D_100, DK_VT_TP_W_100, DK_VT_TP_G_100, VT_TP_PUT_100_D, VT_TP_PUT_100_W),
+    ]
+    for i in 0u64..3u64 {
+        let (kd, kw, kg, pd, pw) = tp_old[i]
+        set_dk(mut data, kd, b.write_rtti_table([td.clone(), f.clone()], [vt(VT_TP_DEL_32), vt(pd)])?)
+        set_dk(mut data, kw, b.write_rtti_table([tw.clone(), f.clone()], [vt(VT_TP_DEL_32), vt(pw)])?)
+        set_dk(mut data, kg, b.write_rtti_table([tg.clone(), f.clone()], [vt(VT_TP_DEL_32), vt(pw)])?)
+    }
+    let tp_new: [(u16, u16, u16, u32, u32, u32); 3] = [
+        (DK_VT_TP_D_110, DK_VT_TP_W_110, DK_VT_TP_G_110, VT_TP_DEL_24_11, VT_TP_PUT_110_D, VT_TP_PUT_110_W),
+        (DK_VT_TP_D_120, DK_VT_TP_W_120, DK_VT_TP_G_120, VT_TP_DEL_24_11, VT_TP_PUT_120_D, VT_TP_PUT_120_W),
+        (DK_VT_TP_D_14, DK_VT_TP_W_14, DK_VT_TP_G_14, VT_TP_DEL_24_14, VT_TP_PUT_14_D, VT_TP_PUT_14_W),
+    ]
+    for i in 0u64..3u64 {
+        let (kd, kw, kg, del, pd, pw) = tp_new[i]
+        set_dk(mut data, kd, b.write_rtti_table([td.clone(), f.clone()], [vt(del), inc, dec, vt(pd)])?)
+        set_dk(mut data, kw, b.write_rtti_table([tw.clone(), f.clone()], [vt(del), inc, dec, vt(pw)])?)
+        set_dk(mut data, kg, b.write_rtti_table([tg.clone(), f.clone()], [vt(del), inc, dec, vt(pw)])?)
+    }
+    // Messages
+    let mb = ".?AUmessages_base@std@@"
+    let md = r#".?AV?$messages@D@std@@"#
+    let mw = r#".?AV?$messages@_W@std@@"#
+    let mg = r#".?AV?$messages@G@std@@"#
+    set_dk(mut data, DK_VT_MSG_BASE_100, b.write_rtti_table([mb.clone(), f.clone()], [vt(VT_MSG_DEL_100)])?)
+    let msg_old: [(u16, u16, u16, u32, u32); 4] = [
+        (DK_VT_MSG_D_60, DK_VT_MSG_W_60, DK_VT_MSG_G_60, VT_MSG_GET_60_D, VT_MSG_GET_60_W),
+        (DK_VT_MSG_D_80, DK_VT_MSG_W_80, DK_VT_MSG_G_80, VT_MSG_GET_80_D, VT_MSG_GET_80_W),
+        (DK_VT_MSG_D_90, DK_VT_MSG_W_90, DK_VT_MSG_G_90, VT_MSG_GET_90_D, VT_MSG_GET_90_W),
+        (DK_VT_MSG_D_100, DK_VT_MSG_W_100, DK_VT_MSG_G_100, VT_MSG_GET_100_D, VT_MSG_GET_100_W),
+    ]
+    for i in 0u64..4u64 {
+        let (kd, kw, kg, gd, gw) = msg_old[i]
+        set_dk(mut data, kd, b.write_rtti_table([md.clone(), mb.clone(), f.clone()], [vt(VT_MSG_DEL_100), vt(VT_MSG_DO_OPEN), vt(gd), vt(VT_MSG_DO_CLOSE)])?)
+        set_dk(mut data, kw, b.write_rtti_table([mw.clone(), mb.clone(), f.clone()], [vt(VT_MSG_DEL_100), vt(VT_MSG_DO_OPEN), vt(gw), vt(VT_MSG_DO_CLOSE)])?)
+        set_dk(mut data, kg, b.write_rtti_table([mg.clone(), mb.clone(), f.clone()], [vt(VT_MSG_DEL_100), vt(VT_MSG_DO_OPEN), vt(gw), vt(VT_MSG_DO_CLOSE)])?)
+    }
+    let msg_new: [(u16, u16, u16, u32, u32); 2] = [
+        (DK_VT_MSG_D_110, DK_VT_MSG_W_110, DK_VT_MSG_G_110, VT_MSG_GET_110_D, VT_MSG_GET_110_W),
+        (DK_VT_MSG_D_140, DK_VT_MSG_W_140, DK_VT_MSG_G_140, VT_MSG_GET_140_D, VT_MSG_GET_140_W),
+    ]
+    for i in 0u64..2u64 {
+        let (kd, kw, kg, gd, gw) = msg_new[i]
+        set_dk(mut data, kd, b.write_rtti_table([md.clone(), mb.clone(), f.clone()], [vt(VT_MSG_DEL_14), inc, dec, vt(VT_MSG_DO_OPEN), vt(gd), vt(VT_MSG_DO_CLOSE)])?)
+        set_dk(mut data, kw, b.write_rtti_table([mw.clone(), mb.clone(), f.clone()], [vt(VT_MSG_DEL_14), inc, dec, vt(VT_MSG_DO_OPEN), vt(gw), vt(VT_MSG_DO_CLOSE)])?)
+        set_dk(mut data, kg, b.write_rtti_table([mg.clone(), mb.clone(), f.clone()], [vt(VT_MSG_DEL_14), inc, dec, vt(VT_MSG_DO_OPEN), vt(gw), vt(VT_MSG_DO_CLOSE)])?)
+    }
+    .Some(())
+}
+
+priv fn alloc_id_slot(
+    mut b: SlabBump,
+    links: MsvcpLocaleLinks,
+    mangled: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !mangled.is_empty() {
+        if links.id_aliases.get_cloned_str(mangled) is .Some(va) {
+            if va != 0u64 { return .Some(va) }
+        }
+    }
+    let va = b.alloc(16u64, 16u64)?
+    wr_u64(va, 0u64)
+    .Some(va)
+}
+
+priv fn build_data_slab(
+    base: u64,
+    links: MsvcpLocaleLinks,
+) -> Option<(Vec<u64>, Vec<u64>, Vec<LocaleDataExport>)> needs { port_guest_mem.GuestMemSys } {
+    let b = SlabBump.new(base, DATA_SLAB_BYTES, links.type_info_vftable)
+    let data: Vec<u64> = Vec.with_capacity(DATA_KEY_COUNT)
+    for _ in 0u64..DATA_KEY_COUNT { data.push(0u64) }
+
+    // Core `facet_base`, `facet`, `_Locimp`, and `_Runtime_object` vtables.
+    let f = ".?AVfacet@locale@std@@"
+    let fb = ".?AV_Facet_base@std@@"
+    let li = ".?AV_Locimp@locale@std@@"
+    let pc11 = if links.purecall_vc11_va != 0u64 { links.purecall_vc11_va } else { vt(VT_PURECALL_11) }
+    let pc14 = if links.purecall_vc14_va != 0u64 { links.purecall_vc14_va } else { vt(VT_PURECALL_14) }
+    set_dk(mut data, DK_VT_FB_11, b.write_rtti_table([fb.clone()], [vt(VT_FB_DELETE), pc11, pc11])?)
+    set_dk(mut data, DK_VT_FB_14, b.write_rtti_table([fb.clone()], [vt(VT_FB_DELETE), pc14, pc14])?)
+    let inc = vt(VT_FACET_INCREF_14)
+    let dec = vt(VT_FACET_DECREF_14)
+    set_dk(mut data, DK_VT_FACET_14, b.write_rtti_table([f.clone()], [vt(VT_FACET_DELETE_14), inc, dec])?)
+    set_dk(mut data, DK_VT_FACET_100, b.write_rtti_table([f.clone()], [vt(VT_FACET_DELETE_100)])?)
+    let li_new = [vt(VT_LOCIMP_DELETE_14), inc, dec]
+    set_dk(mut data, DK_VT_LOCIMP_110, b.write_rtti_table([li.clone(), f.clone()], li_new)?)
+    set_dk(mut data, DK_VT_LOCIMP_120, b.write_rtti_table([li.clone(), f.clone()], li_new)?)
+    set_dk(mut data, DK_VT_LOCIMP_140, b.write_rtti_table([li.clone(), f.clone()], li_new)?)
+    set_dk(mut data, DK_VT_LOCIMP_60, b.write_rtti_table([li.clone(), f.clone()], [vt(VT_LOCIMP_DELETE_60)])?)
+    set_dk(mut data, DK_VT_LOCIMP_80, b.write_rtti_table([li.clone(), f.clone()], [vt(VT_LOCIMP_DELETE_80)])?)
+    set_dk(mut data, DK_VT_LOCIMP_90, b.write_rtti_table([li.clone(), f.clone()], [vt(VT_LOCIMP_DELETE_90)])?)
+    set_dk(mut data, DK_VT_LOCIMP_100, b.write_rtti_table([li.clone(), f.clone()], [vt(VT_LOCIMP_DELETE_100)])?)
+    set_dk(mut data, DK_VT_RT_OBJ, b.write_rtti_table([".?AV_Runtime_object@details@Concurrency@@"], [vt(VT_RT_OBJ_ID)])?)
+
+    build_ctype_vtables(mut b, mut data)?
+    build_codecvt_vtables(mut b, mut data)?
+    build_collate_numpunct_vtables(mut b, mut data)?
+    build_tp_msg_vtables(mut b, mut data)?
+
+    // Classic/global `_Locimp*` slots (ClassicLocale = 16 B `{ 0, imp }`).
+    let c140 = b.alloc(16u64, 16u64)?
+    set_dk(mut data, DK_CLASSIC_140, c140)
+    set_dk(mut data, DK_CLOCPTR_140, c140 + 8u64)
+    let c110 = b.alloc(16u64, 16u64)?
+    set_dk(mut data, DK_CLASSIC_110, c110)
+    set_dk(mut data, DK_CLOCPTR_110, c110 + 8u64)
+    let c120 = b.alloc(16u64, 16u64)?
+    set_dk(mut data, DK_CLASSIC_120, c120)
+    set_dk(mut data, DK_CLOCPTR_120, c120 + 8u64)
+
+    let ptr_keys: [u16; 12] = [
+        DK_CLOCPTR_60, DK_CLOCPTR_80, DK_CLOCPTR_90, DK_CLOCPTR_100,
+        DK_GLOBAL_60, DK_GLOBAL_80, DK_GLOBAL_90, DK_GLOBAL_100,
+        DK_GLOBAL_110, DK_GLOBAL_120, DK_GLOBAL_140, DK_CLTAB60,
+    ]
+    for i in 0u64..ptr_keys.len() {
+        set_dk(mut data, ptr_keys[i], b.alloc(8u64, 8u64)?)
+    }
+
+    // Scalars & constants.
+    let id_cnt = b.alloc(8u64, 8u64)?
+    let init_cnt = if links.initial_id_cnt != 0u32 { links.initial_id_cnt } else { 8u32 }
+    wr_u32(id_cnt, init_cnt)
+    set_dk(mut data, DK_LOCALE_ID_CNT, id_cnt)
+
+    let tbl_sz = b.alloc(8u64, 8u64)?
+    wr_u64(tbl_sz, 256u64)
+    set_dk(mut data, DK_CHAR_TABLE_SIZE, tbl_sz)
+
+    set_dk(mut data, DK_NULL_CHAR, b.alloc(8u64, 8u64)?)
+    set_dk(mut data, DK_NULL_WIDE, b.alloc(8u64, 8u64)?)
+    set_dk(mut data, DK_FPZ60, b.alloc(8u64, 8u64)?)
+    set_dk(mut data, DK_FPZ80, b.alloc(8u64, 8u64)?)
+    set_dk(mut data, DK_FPZ90, b.alloc(8u64, 8u64)?)
+
+    let f32_consts: [(u16, u32); 5] = [
+        (DK_CT_CM_F, 0x3F31_7200u32),
+        (DK_CT_R2_F, 0x3FB5_04F3u32), // f32::SQRT_2
+        (DK_CT_XH_F, 0x401A_8241u32),
+        (DK_CT_XL_F, 0x3763_89F3u32),
+        (DK_CT_QNAN60_F, 0xFFC0_0000u32),
+    ]
+    for i in 0u64..f32_consts.len() {
+        let (k, bits) = f32_consts[i]
+        let va = b.alloc(8u64, 8u64)?
+        wr_u32(va, bits)
+        set_dk(mut data, k, va)
+    }
+    let f64_consts: [(u16, u64); 5] = [
+        (DK_CT_CM_D, 0x3FE6_2E40_0000_0000u64),
+        (DK_CT_R2_D, 0x3FF6_A09E_667F_3BCDu64), // f64::SQRT_2
+        (DK_CT_XH_D, 0x4003_5048_16F0_068Eu64),
+        (DK_CT_XL_D, 0x3EEC_713E_5D62_3E2Bu64),
+        (DK_CT_QNAN60_D, 0xFFF8_0000_0000_0000u64),
+    ]
+    for i in 0u64..f64_consts.len() {
+        let (k, bits) = f64_consts[i]
+        let va = b.alloc(8u64, 8u64)?
+        wr_u64(va, bits)
+        set_dk(mut data, k, va)
+    }
+
+    // C-locale `CTYPE[257]` (`-1` EOF entry at `-2`, index 0 at `DK_CTYPE_TABLE`).
+    let ct_raw = b.alloc(257u64 * 2u64, 16u64)?
+    wr_u16(ct_raw, 0u16)
+    for i in 0u64..256u64 {
+        wr_u16(ct_raw + (i + 1u64) * 2u64, ctype_mask_ascii(i.to_u8()))
+    }
+    set_dk(mut data, DK_CTYPE_TABLE, ct_raw + 2u64)
+
+    // Standard strings & default C-locale `lconv`.
+    let days_s = ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday"
+    let months_s = ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December"
+    set_dk(mut data, DK_STR_C, b.write_cstr("C")?)
+    set_dk(mut data, DK_STR_STAR, b.write_cstr("*")?)
+    let emp_a = b.write_cstr("")?
+    set_dk(mut data, DK_STR_EMPTY, emp_a)
+    set_dk(mut data, DK_STR_TRUE, b.write_cstr("true")?)
+    set_dk(mut data, DK_STR_FALSE, b.write_cstr("false")?)
+    set_dk(mut data, DK_STR_UNKNOWN, b.write_cstr("unknown")?)
+    set_dk(mut data, DK_STR_EXC_PREFIX, b.write_cstr("exception: ")?)
+    let dot_a = b.write_cstr(".")?
+    set_dk(mut data, DK_STR_DOT, dot_a)
+    let dot_w = b.write_wstr(".")?
+    set_dk(mut data, DK_WSTR_DOT, dot_w)
+    let emp_w = b.write_wstr("")?
+    set_dk(mut data, DK_WSTR_EMPTY, emp_w)
+    set_dk(mut data, DK_STR_DAYS, b.write_cstr(days_s)?)
+    set_dk(mut data, DK_STR_MONTHS, b.write_cstr(months_s)?)
+    set_dk(mut data, DK_WSTR_DAYS, b.write_wstr(days_s)?)
+    set_dk(mut data, DK_WSTR_MONTHS, b.write_wstr(months_s)?)
+
+    let lc = b.alloc(160u64, 16u64)?
+    wr_u64(lc + 0u64, dot_a)
+    for i in 1u64..10u64 { wr_u64(lc + i * 8u64, emp_a) }
+    for i in 0u64..8u64 { wr_u8(lc + 80u64 + i, 127u8) }
+    wr_u64(lc + 88u64, dot_w)
+    for i in 1u64..8u64 { wr_u64(lc + 88u64 + i * 8u64, emp_w) }
+    set_dk(mut data, DK_LCONV_C, lc)
+
+    // 39 shared `locale::id` slots (aliasing `win32_msvcp`'s 23 when supplied in `links`).
+    let id_specs: [(u16, str); 39] = [
+        (DK_ID_CODECVT_D, r#"?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A"#),
+        (DK_ID_CODECVT_W, r#"?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A"#),
+        (DK_ID_CODECVT_G, r#"?id@?$codecvt@GDU_Mbstatet@@@std@@2V0locale@2@A"#),
+        (DK_ID_COLLATE_D, r#"?id@?$collate@D@std@@2V0locale@2@A"#),
+        (DK_ID_COLLATE_W, r#"?id@?$collate@_W@std@@2V0locale@2@A"#),
+        (DK_ID_COLLATE_G, r#"?id@?$collate@G@std@@2V0locale@2@A"#),
+        (DK_ID_CTYPE_D, r#"?id@?$ctype@D@std@@2V0locale@2@A"#),
+        (DK_ID_CTYPE_W, r#"?id@?$ctype@_W@std@@2V0locale@2@A"#),
+        (DK_ID_CTYPE_G, r#"?id@?$ctype@G@std@@2V0locale@2@A"#),
+        (DK_ID_NUMPUNCT_D, r#"?id@?$numpunct@D@std@@2V0locale@2@A"#),
+        (DK_ID_NUMPUNCT_W, r#"?id@?$numpunct@_W@std@@2V0locale@2@A"#),
+        (DK_ID_NUMPUNCT_G, r#"?id@?$numpunct@G@std@@2V0locale@2@A"#),
+        (DK_ID_TIME_PUT_D, r#"?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_TIME_PUT_W, r#"?id@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_TIME_PUT_G, r#"?id@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_TIME_GET_D, r#"?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_TIME_GET_W, r#"?id@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_TIME_GET_G, ""),
+        (DK_ID_NUM_GET_D, r#"?id@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_NUM_GET_W, r#"?id@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_NUM_GET_G, r#"?id@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_NUM_PUT_D, r#"?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_NUM_PUT_W, r#"?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_NUM_PUT_G, r#"?id@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"#),
+        (DK_ID_MESSAGES_D, ""), (DK_ID_MESSAGES_W, ""), (DK_ID_MESSAGES_G, ""),
+        (DK_ID_MONEY_GET_D, ""), (DK_ID_MONEY_GET_W, ""), (DK_ID_MONEY_GET_G, ""),
+        (DK_ID_MONEY_PUT_D, ""), (DK_ID_MONEY_PUT_W, ""), (DK_ID_MONEY_PUT_G, ""),
+        (DK_ID_MONEYPUNCT_D, ""), (DK_ID_MONEYPUNCT_W, ""), (DK_ID_MONEYPUNCT_G, ""),
+        (DK_ID_MONEYPUNCT_INTL_D, ""), (DK_ID_MONEYPUNCT_INTL_W, ""), (DK_ID_MONEYPUNCT_INTL_G, ""),
+    ]
+    for i in 0u64..id_specs.len() {
+        let (k, sym) = id_specs[i]
+        set_dk(mut data, k, alloc_id_slot(mut b, links, sym)?)
+    }
+    // 17 per-DLL legacy `codecvt::id` slots (`IDS60..IDS120`).
+    let cvt_ids: [u16; 17] = [
+        DK_ID_CODECVT_60_C, DK_ID_CODECVT_60_S,
+        DK_ID_CODECVT_80_C, DK_ID_CODECVT_80_S, DK_ID_CODECVT_80_W,
+        DK_ID_CODECVT_90_C, DK_ID_CODECVT_90_S, DK_ID_CODECVT_90_W,
+        DK_ID_CODECVT_100_C, DK_ID_CODECVT_100_S, DK_ID_CODECVT_100_W,
+        DK_ID_CODECVT_110_C, DK_ID_CODECVT_110_S, DK_ID_CODECVT_110_W,
+        DK_ID_CODECVT_120_C, DK_ID_CODECVT_120_S, DK_ID_CODECVT_120_W,
+    ]
+    for i in 0u64..cvt_ids.len() {
+        let va = b.alloc(16u64, 16u64)?
+        set_dk(mut data, cvt_ids[i], va)
+    }
+
+    // Materialize the 288 exported `LocaleDataExport` rows.
+    let exports: Vec<LocaleDataExport> = Vec.with_capacity(DATA_REGISTRY_ENTRIES)
+    for i in 0u64..DATA_SPEC_COUNT {
+        let sp = DATA_EXPORT_SPECS[i]
+        let va = data[sp.key.to_u64()]
+        if va == 0u64 { return .None }
+        for d in 0u8..8u8 {
+            if (sp.dll_mask & dll_mask_for_index(d)) != 0u8 {
+                exports.push(LocaleDataExport {
+                    dll: dll_name_for_index(d)
+                    name: sp.name.clone()
+                    va
+                    size: sp.size.to_u64()
+                })
+            }
+        }
+    }
+    .Some((move data, move b.type_descs, move exports))
+}

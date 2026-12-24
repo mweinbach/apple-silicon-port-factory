@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/locale/time_put.rs and
+// locale/time_put/legacy.rs. Adapted from Wine 12.0-rc2
+// dlls/msvcp90/{locale.c,msvcp90.h}, copyright 2010 Piotr Caban for CodeWeavers.
+// Calendar bounds from dlls/msvcrt/time.c, copyright 1996, 1998 Marcus Meissner,
+// 1996 Jukka Iivonen, 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths, 2004 Hans Leidekker.
+
+/// MSVC `time_put<CharT, ostreambuf_iterator<CharT>>` across VC6..VC14:
+/// `_Timevec` ownership, `valid_time_fields`, ISO-8601 week calculation,
+/// C-locale `strftime` formatting (plus `MsvcpLocaleHost.format_time`),
+/// VC8 24-byte `OutputIterator`, VC6 fill-less overload, and direct
+/// `basic_streambuf` buffer + `overflow` slot emission.
+namespace win32_msvcp_locale
+
+priv const LC_TIME: u64 = 5u64
+priv const TP_OFF_NAMES: u64 = 16u64
+priv const TP_OFF_CVT: u64 = 24u64
+priv const IOS_OFF_STATE: u64 = 0x10u64
+priv const IOS_OFF_PLOC: u64 = 0x40u64
+priv const SB_OFF_IPNEXT: u64 = 0x40u64
+priv const SB_OFF_IPCOUNT: u64 = 0x58u64
+
+priv fn tp_vt_va(st: MsvcpLocaleState, ver: u8, kind: u8) -> u64 {
+    let k = match ver {
+        60u8 => if kind == KIND_CHAR { DK_VT_TP_D_60 } else { DK_VT_TP_G_60 }
+        80u8 => pick_kind_dk(kind, DK_VT_TP_D_80, DK_VT_TP_W_80, DK_VT_TP_G_80)
+        90u8 => pick_kind_dk(kind, DK_VT_TP_D_90, DK_VT_TP_W_90, DK_VT_TP_G_90)
+        100u8 => pick_kind_dk(kind, DK_VT_TP_D_100, DK_VT_TP_W_100, DK_VT_TP_G_100)
+        110u8 => pick_kind_dk(kind, DK_VT_TP_D_110, DK_VT_TP_W_110, DK_VT_TP_G_110)
+        120u8 => pick_kind_dk(kind, DK_VT_TP_D_120, DK_VT_TP_W_120, DK_VT_TP_G_120)
+        _ => pick_kind_dk(kind, DK_VT_TP_D_14, DK_VT_TP_W_14, DK_VT_TP_G_14)
+    }
+    dk_va(st, k)
+}
+
+priv fn tp_native_put_vt(ver: u8, wide: bool) -> u32 {
+    match ver {
+        60u8 => if wide { VT_TP_PUT_60_W } else { VT_TP_PUT_60_D }
+        80u8 => if wide { VT_TP_PUT_80_W } else { VT_TP_PUT_80_D }
+        90u8 => if wide { VT_TP_PUT_90_W } else { VT_TP_PUT_90_D }
+        100u8 => if wide { VT_TP_PUT_100_W } else { VT_TP_PUT_100_D }
+        110u8 => if wide { VT_TP_PUT_110_W } else { VT_TP_PUT_110_D }
+        120u8 => if wide { VT_TP_PUT_120_W } else { VT_TP_PUT_120_D }
+        _ => if wide { VT_TP_PUT_14_W } else { VT_TP_PUT_14_D }
+    }
+}
+
+priv fn tp_init(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    let _ = locinfo_tnames(mut st, ver, false, this_va + TP_OFF_NAMES)
+    if ver <= 100u8 { wr_u64(this_va + TP_OFF_CVT, cvtvec100()) }
+}
+
+priv fn time_put_dtor(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    timevec_dtor(mut st, this_va + TP_OFF_NAMES)
+    if ver <= 100u8 { facet_dtor_100(st, this_va) } else { facet_dtor_14(st, this_va) }
+}
+
+priv fn tp_construct(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    if ver <= 100u8 { let _ = facet_ctor_100(st, this_va, refs) } else { let _ = facet_ctor_14(st, this_va, refs) }
+    wr_u64(this_va, tp_vt_va(st, ver, kind))
+    tp_init(mut st, ver, this_va)
+    if (rd_u64(this_va + TP_OFF_NAMES) ?? 0u64) == 0u64 {
+        time_put_dtor(mut st, ver, this_va)
+        return 0u64
+    }
+    this_va
+}
+
+priv fn tp_from_name(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    name_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    if name_va == 0u64 {
+        if ver < 140u8 { throw_bad_name(mut st, ver) }
+        return 0u64
+    }
+    let info = locinfo_enter(mut st, name_va)
+    if info == 0u64 { return 0u64 }
+    let r = tp_construct(mut st, ver, kind, this_va, refs)
+    locinfo_exit(mut st, info)
+    r
+}
+
+priv fn time_put_make_facet(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let sz: u64 = if ver <= 100u8 { 32u64 } else { 24u64 }
+    let p = host_alloc(mut st, sz, true)
+    if p == 0u64 { return 0u64 }
+    let r = if loc_va == 0u64 {
+        tp_construct(mut st, ver, kind, p, 0u64)
+    } else {
+        tp_from_name(mut st, ver, kind, p, locale_name_of(st, ver, loc_va), 0u64)
+    }
+    if r == 0u64 { host_free(mut st, p) }
+    r
+}
+
+priv fn tp_getcat(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    out_va: u64,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va != 0u64 && (rd_u64(out_va) ?? 0u64) == 0u64 {
+        let f = time_put_make_facet(mut st, ver, kind, loc_va)
+        if f == 0u64 { return if ver < 140u8 { std.u64.MAX } else { LC_TIME } }
+        wr_u64(out_va, f)
+    }
+    LC_TIME
+}
+
+// ---------------------------------------------------------------------------
+// `struct tm` validation, ISO week, and C-locale formatter
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct Tm {
+    sec: i32 = 0
+    min: i32 = 0
+    hour: i32 = 0
+    mday: i32 = 0
+    mon: i32 = 0
+    year: i32 = 0
+    wday: i32 = 0
+    yday: i32 = 0
+    isdst: i32 = 0
+}
+
+priv fn read_tm(va: u64) -> Tm needs { port_guest_mem.GuestMemSys } {
+    Tm {
+        sec: rd_i32(va + 0u64) ?? 0i32
+        min: rd_i32(va + 4u64) ?? 0i32
+        hour: rd_i32(va + 8u64) ?? 0i32
+        mday: rd_i32(va + 12u64) ?? 0i32
+        mon: rd_i32(va + 16u64) ?? 0i32
+        year: rd_i32(va + 20u64) ?? 0i32
+        wday: rd_i32(va + 24u64) ?? 0i32
+        yday: rd_i32(va + 28u64) ?? 0i32
+        isdst: rd_i32(va + 32u64) ?? 0i32
+    }
+}
+
+priv fn valid_time_fields(tm: Tm, spec: u8) -> bool {
+    let year = tm.year >= -1900i32 && tm.year <= 8099i32
+    let mon = tm.mon >= 0i32 && tm.mon <= 11i32
+    let day = tm.mday >= 1i32 && tm.mday <= 31i32
+    let wday = tm.wday >= 0i32 && tm.wday <= 6i32
+    let yday = tm.yday >= 0i32 && tm.yday <= 365i32
+    let hour = tm.hour >= 0i32 && tm.hour <= 23i32
+    let min = tm.min >= 0i32 && tm.min <= 59i32
+    let sec = tm.sec >= 0i32 && tm.sec <= 60i32
+    match spec {
+        'a' | 'A' | 'u' | 'w' => wday
+        'b' | 'B' | 'h' | 'm' => mon
+        'C' | 'Y' | 'y' => year
+        'd' | 'e' => day
+        'j' => yday
+        'g' | 'G' | 'V' => year && yday && wday
+        'U' | 'W' => yday && wday
+        'H' | 'I' | 'p' => hour
+        'M' => min
+        'S' => sec
+        'R' => hour && min
+        'r' | 'T' | 'X' => hour && min && sec
+        'D' | 'F' | 'x' => year && mon && day
+        'c' => year && mon && day && hour && min && sec
+        _ => true
+    }
+}
+
+priv fn year_len(y: i32) -> i32 {
+    if (y % 4i32) == 0i32 && ((y % 100i32) != 0i32 || (y % 400i32) == 0i32) { 366i32 } else { 365i32 }
+}
+
+priv fn iso_week(tm: Tm) -> (i32, i32) {
+    let y = tm.year + 1900i32
+    let thu = tm.yday + 3i32 - ((tm.wday + 6i32) % 7i32)
+    if thu < 0i32 {
+        y -= 1i32
+        thu += year_len(y)
+    } else if thu >= year_len(y) {
+        thu -= year_len(y)
+        y += 1i32
+    }
+    (1i32 + thu / 7i32, y)
+}
+
+priv fn tp_recognized_14(spec: u8) -> bool {
+    match spec {
+        'a' | 'A' | 'b' | 'B' | 'c' | 'C' | 'd' | 'D' | 'e' | 'F' | 'g' | 'G' | 'h' | 'H' | 'I' | 'j' | 'm' | 'M' | 'n' | 'p' | 'r' | 'R' | 'S' | 't' | 'T' | 'u' | 'U' | 'V' | 'w' | 'W' | 'x' | 'X' | 'y' | 'Y' | 'z' | 'Z' => true
+        _ => false
+    }
+}
+
+priv fn tp_recognized_old(spec: u8) -> bool {
+    match spec {
+        'a' | 'A' | 'b' | 'B' | 'c' | 'd' | 'H' | 'I' | 'j' | 'm' | 'M' | 'p' | 'S' | 'U' | 'w' | 'W' | 'x' | 'X' | 'y' | 'Y' | 'z' | 'Z' | '%' => true
+        _ => false
+    }
+}
+
+priv fn push_ascii_u16(mut out: Vec<u16>, s: str) {
+    for i in 0u64..s.len() { out.push(s.byte(i).to_u16()) }
+}
+
+priv fn push_int_u16(mut out: Vec<u16>, val: i32, width: u64, pad: u8, nopad: bool) {
+    let v = if val < 0i32 { (-val).to_u64() } else { val.to_u64() }
+    let digits: Vec<u8> = Vec.new()
+    if v == 0u64 {
+        digits.push('0')
+    } else {
+        let x = v
+        while x > 0u64 {
+            digits.push((0x30u64 + (x % 10u64)).to_u8())
+            x /= 10u64
+        }
+    }
+    if !nopad && digits.len() < width {
+        for _ in 0u64..(width - digits.len()) { out.push(pad.to_u16()) }
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(digits[i].to_u16())
+    }
+}
+
+priv fn c_wday_abbr(w: i32) -> str {
+    match w {
+        0i32 => "Sun"
+        1i32 => "Mon"
+        2i32 => "Tue"
+        3i32 => "Wed"
+        4i32 => "Thu"
+        5i32 => "Fri"
+        _ => "Sat"
+    }
+}
+
+priv fn c_wday_full(w: i32) -> str {
+    match w {
+        0i32 => "Sunday"
+        1i32 => "Monday"
+        2i32 => "Tuesday"
+        3i32 => "Wednesday"
+        4i32 => "Thursday"
+        5i32 => "Friday"
+        _ => "Saturday"
+    }
+}
+
+priv fn c_mon_abbr(m: i32) -> str {
+    match m {
+        0i32 => "Jan"
+        1i32 => "Feb"
+        2i32 => "Mar"
+        3i32 => "Apr"
+        4i32 => "May"
+        5i32 => "Jun"
+        6i32 => "Jul"
+        7i32 => "Aug"
+        8i32 => "Sep"
+        9i32 => "Oct"
+        10i32 => "Nov"
+        _ => "Dec"
+    }
+}
+
+priv fn c_mon_full(m: i32) -> str {
+    match m {
+        0i32 => "January"
+        1i32 => "February"
+        2i32 => "March"
+        3i32 => "April"
+        4i32 => "May"
+        5i32 => "June"
+        6i32 => "July"
+        7i32 => "August"
+        8i32 => "September"
+        9i32 => "October"
+        10i32 => "November"
+        _ => "December"
+    }
+}
+
+// Read an optional guest-patched string pointer from `__lc_time_data`.
+priv fn push_time_slot(
+    ver: u8,
+    names_va: u64,
+    slot: u64,
+    fallback: str,
+    mut out: Vec<u16>,
+) needs { port_guest_mem.GuestMemSys } {
+    if names_va != 0u64 {
+        let wide_base: u64 = if ver < 100u8 { 0u64 } else if ver == 100u8 { 360u64 } else { 352u64 }
+        if wide_base != 0u64 {
+            let wp = rd_u64(names_va + wide_base + slot * 8u64) ?? 0u64
+            if wp != 0u64 {
+                let i: u64 = 0u64
+                while i < 256u64 {
+                    let ch = rd_u16(wp + i * 2u64) ?? 0u16
+                    if ch == 0u16 { return }
+                    out.push(ch)
+                    i += 1u64
+                }
+                return
+            }
+        }
+        let ap = rd_u64(names_va + slot * 8u64) ?? 0u64
+        if ap != 0u64 {
+            let i: u64 = 0u64
+            while i < 256u64 {
+                let ch = rd_u8(ap + i) ?? 0u8
+                if ch == 0u8 { return }
+                out.push(ch.to_u16())
+                i += 1u64
+            }
+            return
+        }
+    }
+    push_ascii_u16(mut out, fallback)
+}
+
+priv fn format_c_spec(
+    ver: u8,
+    names_va: u64,
+    tm: Tm,
+    spec: u8,
+    nopad: bool,
+    mut out: Vec<u16>,
+) needs { port_guest_mem.GuestMemSys } {
+    let full_y = tm.year + 1900i32
+    match spec {
+        '%' => out.push(0x25u16)
+        'n' => out.push(0x0Au16)
+        't' => out.push(0x09u16)
+        'a' => push_time_slot(ver, names_va, tm.wday.to_u64(), c_wday_abbr(tm.wday), mut out)
+        'A' => push_time_slot(ver, names_va, 7u64 + tm.wday.to_u64(), c_wday_full(tm.wday), mut out)
+        'b' | 'h' => push_time_slot(ver, names_va, 14u64 + tm.mon.to_u64(), c_mon_abbr(tm.mon), mut out)
+        'B' => push_time_slot(ver, names_va, 26u64 + tm.mon.to_u64(), c_mon_full(tm.mon), mut out)
+        'p' => {
+            let idx: u64 = if tm.hour < 12i32 { 38u64 } else { 39u64 }
+            push_time_slot(ver, names_va, idx, if tm.hour < 12i32 { "AM" } else { "PM" }, mut out)
+        }
+        'C' => push_int_u16(mut out, full_y / 100i32, 2u64, '0', nopad)
+        'd' => push_int_u16(mut out, tm.mday, 2u64, '0', nopad)
+        'e' => push_int_u16(mut out, tm.mday, 2u64, ' ', nopad)
+        'H' => push_int_u16(mut out, tm.hour, 2u64, '0', nopad)
+        'I' => {
+            let h = tm.hour % 12i32
+            push_int_u16(mut out, if h == 0i32 { 12i32 } else { h }, 2u64, '0', nopad)
+        }
+        'j' => push_int_u16(mut out, tm.yday + 1i32, 3u64, '0', nopad)
+        'm' => push_int_u16(mut out, tm.mon + 1i32, 2u64, '0', nopad)
+        'M' => push_int_u16(mut out, tm.min, 2u64, '0', nopad)
+        'S' => push_int_u16(mut out, tm.sec, 2u64, '0', nopad)
+        'u' => push_int_u16(mut out, if tm.wday == 0i32 { 7i32 } else { tm.wday }, 1u64, '0', nopad)
+        'w' => push_int_u16(mut out, tm.wday, 1u64, '0', nopad)
+        'U' => push_int_u16(mut out, (tm.yday + 7i32 - tm.wday) / 7i32, 2u64, '0', nopad)
+        'W' => push_int_u16(mut out, (tm.yday + 7i32 - ((tm.wday + 6i32) % 7i32)) / 7i32, 2u64, '0', nopad)
+        'V' => {
+            let (wk, _) = iso_week(tm)
+            push_int_u16(mut out, wk, 2u64, '0', nopad)
+        }
+        'g' => {
+            let (_, iy) = iso_week(tm)
+            push_int_u16(mut out, iy % 100i32, 2u64, '0', nopad)
+        }
+        'G' => {
+            let (_, iy) = iso_week(tm)
+            push_int_u16(mut out, iy, 4u64, '0', nopad)
+        }
+        'y' => push_int_u16(mut out, full_y % 100i32, 2u64, '0', nopad)
+        'Y' => push_int_u16(mut out, full_y, 4u64, '0', nopad)
+        'D' => {
+            push_int_u16(mut out, tm.mon + 1i32, 2u64, '0', nopad)
+            out.push(0x2Fu16)
+            push_int_u16(mut out, tm.mday, 2u64, '0', nopad)
+            out.push(0x2Fu16)
+            push_int_u16(mut out, full_y % 100i32, 2u64, '0', nopad)
+        }
+        'F' => {
+            push_int_u16(mut out, full_y, 4u64, '0', nopad)
+            out.push(0x2Du16)
+            push_int_u16(mut out, tm.mon + 1i32, 2u64, '0', nopad)
+            out.push(0x2Du16)
+            push_int_u16(mut out, tm.mday, 2u64, '0', nopad)
+        }
+        'x' => {
+            if nopad {
+                format_c_spec(ver, names_va, tm, 'A', false, mut out)
+                push_ascii_u16(mut out, ", ")
+                format_c_spec(ver, names_va, tm, 'B', false, mut out)
+                out.push(0x20u16)
+                push_int_u16(mut out, tm.mday, 2u64, '0', false)
+                push_ascii_u16(mut out, ", ")
+                push_int_u16(mut out, full_y, 4u64, '0', false)
+            } else {
+                format_c_spec(ver, names_va, tm, 'D', false, mut out)
+            }
+        }
+        'R' => {
+            push_int_u16(mut out, tm.hour, 2u64, '0', nopad)
+            out.push(0x3Au16)
+            push_int_u16(mut out, tm.min, 2u64, '0', nopad)
+        }
+        'T' | 'X' => {
+            push_int_u16(mut out, tm.hour, 2u64, '0', nopad && spec == 'T')
+            out.push(0x3Au16)
+            push_int_u16(mut out, tm.min, 2u64, '0', nopad && spec == 'T')
+            out.push(0x3Au16)
+            push_int_u16(mut out, tm.sec, 2u64, '0', nopad && spec == 'T')
+        }
+        'r' => {
+            format_c_spec(ver, names_va, tm, 'I', nopad, mut out)
+            out.push(0x3Au16)
+            push_int_u16(mut out, tm.min, 2u64, '0', nopad)
+            out.push(0x3Au16)
+            push_int_u16(mut out, tm.sec, 2u64, '0', nopad)
+            out.push(0x20u16)
+            format_c_spec(ver, names_va, tm, 'p', false, mut out)
+        }
+        'c' => {
+            if nopad {
+                format_c_spec(ver, names_va, tm, 'x', true, mut out)
+                out.push(0x20u16)
+                format_c_spec(ver, names_va, tm, 'X', false, mut out)
+            } else {
+                format_c_spec(ver, names_va, tm, 'a', false, mut out)
+                out.push(0x20u16)
+                format_c_spec(ver, names_va, tm, 'b', false, mut out)
+                out.push(0x20u16)
+                format_c_spec(ver, names_va, tm, 'e', false, mut out)
+                out.push(0x20u16)
+                format_c_spec(ver, names_va, tm, 'T', false, mut out)
+                out.push(0x20u16)
+                push_int_u16(mut out, full_y, 4u64, '0', false)
+            }
+        }
+        'z' => push_ascii_u16(mut out, if ver >= 140u8 { "+0000" } else { "UTC" })
+        'Z' => push_ascii_u16(mut out, "UTC")
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `OutputIterator` cursor & `basic_streambuf` emission
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct TpCursor {
+    prefix: u64 = 0
+    failed: u8 = 0
+    buf_va: u64 = 0
+}
+
+priv fn cursor_read(ver: u8, va: u64) -> TpCursor needs { port_guest_mem.GuestMemSys } {
+    if ver == 80u8 {
+        TpCursor { prefix: rd_u64(va) ?? 0u64, failed: rd_u8(va + 8u64) ?? 0u8, buf_va: rd_u64(va + 16u64) ?? 0u64 }
+    } else {
+        TpCursor { prefix: 0u64, failed: rd_u8(va) ?? 0u8, buf_va: rd_u64(va + 8u64) ?? 0u64 }
+    }
+}
+
+priv fn cursor_write(ver: u8, va: u64, c: TpCursor) needs { port_guest_mem.GuestMemSys } {
+    if ver == 80u8 {
+        wr_u64(va, c.prefix)
+        wr_zero(va + 8u64, 8u64)
+        wr_u8(va + 8u64, c.failed)
+        wr_u64(va + 16u64, c.buf_va)
+    } else {
+        wr_zero(va, 8u64)
+        wr_u8(va, c.failed)
+        wr_u64(va + 8u64, c.buf_va)
+    }
+}
+
+priv fn streambuf_put_unit(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    buf_va: u64,
+    wide: bool,
+    unit: u16,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if buf_va == 0u64 { return false }
+    let shift: u64 = if ver == 80u8 || ver == 90u8 || ver == 100u8 { 8u64 } else { 0u64 }
+    let body = buf_va + shift
+    let ipnext = rd_u64(body + SB_OFF_IPNEXT) ?? 0u64
+    let ipcount = rd_u64(body + SB_OFF_IPCOUNT) ?? 0u64
+    if ipnext != 0u64 && ipcount != 0u64 {
+        let left = rd_i32(ipcount) ?? 0i32
+        let p = rd_u64(ipnext) ?? 0u64
+        if left > 0i32 && p != 0u64 {
+            let w: u64 = if wide { 2u64 } else { 1u64 }
+            wr_unit(p, w, unit)
+            wr_u64(ipnext, p + w)
+            wr_i32(ipcount, left - 1i32)
+            return true
+        }
+    }
+    let ov_slot: u64 = if ver >= 100u8 { 3u64 } else { 1u64 }
+    let ov = obj_vslot(buf_va, ov_slot)
+    if ov == 0u64 { return false }
+    let arg = if wide { unit.to_u64() } else { (unit & 0xFFu16).to_u64() }
+    let .Some(r) = invoke8(mut st, ov, buf_va, arg, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { return false }
+    if wide { low_u16(r) != std.u16.MAX } else { low_i32(r) != -1i32 }
+}
+
+priv fn cursor_emit(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    wide: bool,
+    c: TpCursor,
+    unit: u16,
+) -> TpCursor needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if c.failed != 0u8 { return c }
+    if !streambuf_put_unit(mut st, ver, c.buf_va, wide, unit) {
+        return TpCursor { prefix: c.prefix, failed: 1u8, buf_va: c.buf_va }
+    }
+    c
+}
+
+priv fn tp_format_one(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    wide: bool,
+    this_va: u64,
+    base_va: u64,
+    tm_va: u64,
+    spec: u8,
+    modifier: u8,
+    c0: TpCursor,
+) -> TpCursor needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if ver >= 140u8 {
+        let ok_mod = modifier == 0u8 || modifier == 'O' || modifier == '#'
+        let ok_spec = tp_recognized_14(spec) || spec == '%'
+        if tm_va == 0u64 || !ok_mod || !ok_spec || !valid_time_fields(read_tm(tm_va), spec) {
+            set_errno(mut st, ERR_EINVAL)
+            if base_va != 0u64 {
+                let s = rd_i32(base_va + IOS_OFF_STATE) ?? 0i32
+                wr_i32(base_va + IOS_OFF_STATE, s | 4i32)
+            }
+            return c0
+        }
+    } else {
+        let ok_mod = modifier == 0u8 || modifier == '#'
+        if tm_va == 0u64 || !ok_mod || !tp_recognized_old(spec) {
+            set_errno(mut st, ERR_EINVAL)
+            return c0
+        }
+        let tm = read_tm(tm_va)
+        if !valid_time_fields(tm, spec)
+            || (spec == 'y' && tm.year < 0i32)
+            || ((spec == 'c' || spec == 'X' || spec == 'S') && tm.sec > 59i32)
+        {
+            set_errno(mut st, ERR_EINVAL)
+            return c0
+        }
+    }
+    let names_va = rd_u64(this_va + TP_OFF_NAMES) ?? 0u64
+    let units: Vec<u16> = if MsvcpLocaleHost.format_time(ver, wide, names_va, tm_va, spec, modifier) is .Some(v) {
+        move v
+    } else {
+        let v: Vec<u16> = Vec.with_capacity(32u64)
+        format_c_spec(ver, names_va, read_tm(tm_va), spec, modifier == '#', mut v)
+        move v
+    }
+    let c = c0
+    for i in 0u64..units.len() {
+        c = cursor_emit(mut st, ver, wide, c, units[i])
+    }
+    c
+}
+
+priv fn tp_convert(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    wide: bool,
+    this_va: u64,
+    out_va: u64,
+    base_va: u64,
+    fill: u16,
+    tm_va: u64,
+    spec: u8,
+    modifier: u8,
+    direct: bool,
+    c0: TpCursor,
+) -> (TpCursor, bool) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let slot: u64 = if ver <= 100u8 { 1u64 } else { 3u64 }
+    let method = if direct { 0u64 } else { obj_vslot(this_va, slot) }
+    if direct || method == vthunk_va(tp_native_put_vt(ver, wide)) {
+        return (tp_format_one(mut st, ver, wide, this_va, base_va, tm_va, spec, modifier, c0), false)
+    }
+    if method == 0u64 {
+        return (TpCursor { prefix: c0.prefix, failed: 1u8, buf_va: c0.buf_va }, false)
+    }
+    let tmp = host_alloc(mut st, 24u64, true)
+    if tmp == 0u64 {
+        return (TpCursor { prefix: c0.prefix, failed: 1u8, buf_va: c0.buf_va }, false)
+    }
+    cursor_write(ver, tmp, c0)
+    let res = if ver == 60u8 {
+        invoke8(mut st, method, this_va, out_va, tmp, base_va, tm_va, spec.to_u64(), modifier.to_u64(), 0u64)
+    } else {
+        invoke8(mut st, method, this_va, out_va, tmp, base_va, fill.to_u64(), tm_va, spec.to_u64(), modifier.to_u64())
+    }
+    host_free(mut st, tmp)
+    if res is .Some(rv) {
+        if rv == out_va {
+            return (cursor_read(ver, out_va), true)
+        }
+    }
+    (TpCursor { prefix: c0.prefix, failed: 1u8, buf_va: c0.buf_va }, false)
+}
+
+priv fn tp_put_one(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    wide: bool,
+    direct: bool,
+    this_va: u64,
+    out_va: u64,
+    dest_va: u64,
+    base_va: u64,
+    fill: u16,
+    tm_va: u64,
+    spec: u8,
+    modifier: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 || out_va == 0u64 || dest_va == 0u64 { return 0u64 }
+    let (c, wrote_out) = tp_convert(mut st, ver, wide, this_va, out_va, base_va, fill, tm_va, spec, modifier, direct, cursor_read(ver, dest_va))
+    if !wrote_out { cursor_write(ver, out_va, c) }
+    out_va
+}
+
+priv fn tp_narrow_unit(
+    mut st: MsvcpLocaleState,
+    kind: u8,
+    facet_va: u64,
+    unit: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if facet_va == 0u64 {
+        return if unit <= 0xFFu16 { unit } else { 0u16 }
+    }
+    if kind == KIND_CHAR {
+        ctype_char_narrow_ch_v(mut st, 140u8, facet_va, (unit & 0xFFu16).to_u8(), 0u8).to_u16()
+    } else {
+        ctype_wide_narrow_ch_v(mut st, 140u8, facet_va, unit, 0u8).to_u16()
+    }
+}
+
+priv fn tp_range(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    out_va: u64,
+    dest_va: u64,
+    base_va: u64,
+    fill: u16,
+    tm_va: u64,
+    first: u64,
+    last: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 || out_va == 0u64 || dest_va == 0u64 { return 0u64 }
+    let wide = kind != KIND_CHAR
+    let w: u64 = if wide { 2u64 } else { 1u64 }
+    let c = cursor_read(ver, dest_va)
+    let .Some(n) = range_count(first, last, w) else {
+        c.failed = 1u8
+        cursor_write(ver, out_va, c)
+        return out_va
+    }
+    let modern = ver >= 140u8
+    let facet_va = if modern && base_va != 0u64 {
+        let ploc = rd_u64(base_va + IOS_OFF_PLOC) ?? 0u64
+        if ploc != 0u64 { ctype_use_facet(mut st, 140u8, ploc, kind) } else { 0u64 }
+    } else {
+        0u64
+    }
+    let scratch = host_alloc(mut st, 24u64, true)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = rd_unit(first + i * w, w)
+        i += 1u64
+        let code_ch = if modern { tp_narrow_unit(mut st, kind, facet_va, ch) } else { ch }
+        if code_ch != 0x25u16 {
+            c = cursor_emit(mut st, ver, wide, c, ch)
+            continue
+        }
+        if i >= n {
+            c = cursor_emit(mut st, ver, wide, c, ch)
+            break
+        }
+        let raw = rd_unit(first + i * w, w)
+        i += 1u64
+        let spec = if modern { tp_narrow_unit(mut st, kind, facet_va, raw) } else { raw }
+        let has_mod = false
+        let mod_raw: u16 = 0u16
+        let mod_ch: u8 = 0u8
+        let spec_lo = (spec & 0xFFu16).to_u8()
+        if spec == 0x23u16 || (modern && (spec_lo == 'E' || spec_lo == 'O' || spec_lo == 'Q') && spec <= 0xFFu16) {
+            if i >= n {
+                c = cursor_emit(mut st, ver, wide, c, ch)
+                c = cursor_emit(mut st, ver, wide, c, raw)
+                break
+            }
+            has_mod = true
+            mod_raw = raw
+            mod_ch = spec_lo
+            raw = rd_unit(first + i * w, w)
+            i += 1u64
+            spec = if modern { tp_narrow_unit(mut st, kind, facet_va, raw) } else { raw }
+        }
+        if modern && spec == 0x25u16 && !has_mod {
+            c = cursor_emit(mut st, ver, wide, c, ch)
+        } else if spec > 0xFFu16 || (modern && !tp_recognized_14(spec.to_u8())) {
+            c = cursor_emit(mut st, ver, wide, c, ch)
+            if has_mod { c = cursor_emit(mut st, ver, wide, c, mod_raw) }
+            c = cursor_emit(mut st, ver, wide, c, raw)
+        } else {
+            let sb = spec.to_u8()
+            if modern {
+                let ok_tm = tm_va != 0u64 && (sb == 'V' || {
+                    let tm = read_tm(tm_va)
+                    valid_time_fields(tm, sb) && (sb != 'c' || valid_time_fields(tm, 'a'))
+                })
+                if !ok_tm {
+                    c = cursor_emit(mut st, ver, wide, c, 0x3Fu16)
+                    continue
+                }
+            }
+            if scratch == 0u64 {
+                c.failed = 1u8
+            } else {
+                let (next_c, _) = tp_convert(mut st, ver, wide, this_va, scratch, base_va, fill, tm_va, sb, mod_ch, false, c)
+                c = next_c
+            }
+        }
+    }
+    host_free(mut st, scratch)
+    cursor_write(ver, out_va, c)
+    out_va
+}

@@ -1,0 +1,1353 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp{140,_win,60,80,90,100,110,120}.rs and msvcp140/*.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,string.c,misc.c,details.c,math.c,msvcp90.h},
+// dlls/msvcp60/{msvcp.h,string.c}, and dlls/msvcp{60,80,90,100,110,120,140,_win}/*.spec.
+// Copyright 2010-2012 Piotr Caban for CodeWeavers, 2011 Alexandre Julliard, 2016 Daniel Lehman.
+
+/// Multi-DLL export registration, catalog inspection, and sharded Win64
+/// opcode / vtable-thunk / helper-callback dispatch for `win32_msvcp_locale`.
+///
+/// Every `match` dispatcher is kept strictly `<= 66` arms (well below 128).
+namespace win32_msvcp_locale
+
+// ---------------------------------------------------------------------------
+// Public catalog, token, and `DllRegistry` registration helpers
+// ---------------------------------------------------------------------------
+
+priv fn spec_by_id_raw(id: u32) -> LocaleExportSpec {
+    let i = id.to_u64()
+    if i < EXPORT_A_COUNT { EXPORT_SPECS_A[i].clone() } else { EXPORT_SPECS_B[i - EXPORT_A_COUNT].clone() }
+}
+
+/// Return the catalog spec for `id` (`0..EXPORT_COUNT`).
+pub fn export_spec_by_id(id: u32) -> Option<LocaleExportSpec> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(spec_by_id_raw(id))
+}
+
+/// Return the exact mangled symbol name for export slot `id`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i >= EXPORT_COUNT { return .None }
+    if i < EXPORT_A_COUNT { .Some(EXPORT_SPECS_A[i].name.clone()) } else { .Some(EXPORT_SPECS_B[i - EXPORT_A_COUNT].name.clone()) }
+}
+
+/// Look up the first export slot matching `name` (linear scan; `EXPORT_COUNT = 1366`).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_A_COUNT {
+        if EXPORT_SPECS_A[i].name == name { return .Some(i.to_u32()) }
+    }
+    for i in 0u64..EXPORT_B_COUNT {
+        if EXPORT_SPECS_B[i].name == name { return .Some((EXPORT_A_COUNT + i).to_u32()) }
+    }
+    .None
+}
+
+/// Return the first export slot matching `(dll_mask, name)`.
+pub fn export_id_by_dll_and_name(dll_mask: u8, name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_A_COUNT {
+        if (EXPORT_SPECS_A[i].dll_mask & dll_mask) != 0u8 && EXPORT_SPECS_A[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    for i in 0u64..EXPORT_B_COUNT {
+        if (EXPORT_SPECS_B[i].dll_mask & dll_mask) != 0u8 && EXPORT_SPECS_B[i].name == name {
+            return .Some((EXPORT_A_COUNT + i).to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the `DLL_MASK_*` bitmask for export slot `id`.
+pub fn export_dll_mask_by_id(id: u32) -> u8 {
+    let i = id.to_u64()
+    if i >= EXPORT_COUNT { return 0u8 }
+    if i < EXPORT_A_COUNT { EXPORT_SPECS_A[i].dll_mask } else { EXPORT_SPECS_B[i - EXPORT_A_COUNT].dll_mask }
+}
+
+/// Default synthetic `FnPtr` token for export slot `id`.
+pub fn export_token(id: u32) -> u64 {
+    DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+/// True if `va` falls inside the default exported `FnPtr` range on a stride boundary.
+pub fn is_dispatch_va(va: u64) -> bool {
+    va >= DISPATCH_BASE && va < DISPATCH_END && ((va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// True if `va` falls inside the synthetic vtable-thunk range on a stride boundary.
+pub fn is_vthunk_va(va: u64) -> bool {
+    va >= VTHUNK_BASE && va < VTHUNK_END && ((va - VTHUNK_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// True if `va` falls inside the internal CRT/exit helper callback range.
+pub fn is_helper_cb_va(va: u64) -> bool {
+    va >= HELPER_CB_BASE && va < HELPER_CB_END && ((va - HELPER_CB_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// True if `va` is any executable token owned by `win32_msvcp_locale`.
+pub fn is_any_token(va: u64) -> bool {
+    is_dispatch_va(va) || is_vthunk_va(va) || is_helper_cb_va(va)
+}
+
+/// Decode an export slot ID from `va` at custom `(base, stride)`.
+pub fn export_id_from_va(va: u64, base: u64, stride: u64) -> Option<u32> {
+    if stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id.to_u32())
+}
+
+/// True when `id` reads `XMM0` (`ctraits` `_Isinf`/`_Isnan`/`_Infv`/`_Nanv`).
+pub fn export_uses_xmm(id: u32) -> bool {
+    let .Some(sp) = export_spec_by_id(id) else { return false }
+    sp.op >= OP_CT_F32_INF && sp.op <= OP_CT_F64_NAN
+}
+
+/// True when `id` returns its scalar `f32`/`f64` result in `XMM0`.
+pub fn export_returns_xmm0(id: u32) -> bool {
+    let .Some(sp) = export_spec_by_id(id) else { return false }
+    sp.op == OP_CT_F32_INF || sp.op == OP_CT_F32_NAN || sp.op == OP_CT_F64_INF || sp.op == OP_CT_F64_NAN
+}
+
+/// Register all function exports (`2,616` rows across 8 DLLs) at `(base, stride)`.
+pub fn register_fn_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let sp = spec_by_id_raw(i.to_u32())
+        let va = base + i * stride
+        for d in 0u8..8u8 {
+            if (sp.dll_mask & dll_mask_for_index(d)) != 0u8 {
+                reg.register_export(dll_name_for_index(d), .Name(sp.name.clone()), .FnPtr(va))
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Register all function exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_fn_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_fn_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+/// Register all `DataPtr` exports (`288` rows across 8 DLLs) backed by `st`.
+pub fn register_data_exports(mut reg: win32_abi_core.DllRegistry, st: MsvcpLocaleState) -> u64 {
+    if st.destroyed { return 0u64 }
+    let n = st.data_exports.len()
+    for i in 0u64..n {
+        let d = st.data_exports[i]
+        reg.register_export(d.dll.clone(), .Name(d.name.clone()), .DataPtr(d.va))
+    }
+    n
+}
+
+/// Register all `FnPtr` and `DataPtr` exports at `(base, stride)`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    st: MsvcpLocaleState,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    let nf = register_fn_exports_at(mut reg, base, stride)?
+    let nd = register_data_exports(mut reg, st)
+    nf + nd
+}
+
+/// Register all `2,904` (`2,616 FnPtr + 288 DataPtr`) exports across all 8 DLLs
+/// (`msvcp140`, `msvcp_win`, `msvcp60`, `msvcp80`, `msvcp90`, `msvcp100`,
+/// `msvcp110`, `msvcp120`) at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry, st: MsvcpLocaleState) -> u64 {
+    (try register_exports_at(mut reg, st, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+/// Register only the subset of `FnPtr` and `DataPtr` exports matching `dll_mask`.
+pub fn register_dll_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    st: MsvcpLocaleState,
+    dll_mask: u8,
+) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let sp = spec_by_id_raw(i.to_u32())
+        let masked = sp.dll_mask & dll_mask
+        if masked == 0u8 { continue }
+        let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        for d in 0u8..8u8 {
+            if (masked & dll_mask_for_index(d)) != 0u8 {
+                reg.register_export(dll_name_for_index(d), .Name(sp.name.clone()), .FnPtr(va))
+                count += 1u64
+            }
+        }
+    }
+    if !st.destroyed {
+        for i in 0u64..DATA_SPEC_COUNT {
+            let sp = DATA_EXPORT_SPECS[i]
+            let masked = sp.dll_mask & dll_mask
+            if masked == 0u8 { continue }
+            let va = dk_va(st, sp.key)
+            for d in 0u8..8u8 {
+                if (masked & dll_mask_for_index(d)) != 0u8 {
+                    reg.register_export(dll_name_for_index(d), .Name(sp.name.clone()), .DataPtr(va))
+                    count += 1u64
+                }
+            }
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Public dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch an export slot `id` using `MsvcpLocaleHost` and optional `XMM0`.
+pub fn dispatch_by_id_xmm_with_host(
+    mut st: MsvcpLocaleState,
+    id: u32,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if st.destroyed { return .None }
+    let .Some(sp) = export_spec_by_id(id) else { return .None }
+    .Some(dispatch_op_internal(mut st, sp.op, sp.ver, sp.aux, args, xmm.xmm0))
+}
+
+/// Dispatch any `DISPATCH_BASE`, `VTHUNK_BASE`, or `HELPER_CB_BASE` token with `MsvcpLocaleHost` + `XMM0`.
+pub fn dispatch_va_xmm_with_host(
+    mut st: MsvcpLocaleState,
+    va: u64,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if st.destroyed { return .None }
+    if is_dispatch_va(va) {
+        let id = ((va - DISPATCH_BASE) / DISPATCH_STRIDE).to_u32()
+        return dispatch_by_id_xmm_with_host(mut st, id, args, xmm)
+    }
+    if is_vthunk_va(va) {
+        let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        st.pending_throw = .None
+        let r = dispatch_vthunk_direct(
+            mut st, tid,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64),
+            args.arg(4u64), args.arg(5u64), args.arg(6u64), args.arg(7u64),
+        )
+        if st.pending_throw.is_some() {
+            let .Some(out) = std.mem.take(mut st.pending_throw) else { return .None }
+            return .Some(DispatchResult { outcome: out, xmm0: 0u64, returns_xmm0: false })
+        }
+        let .Some(v) = r else { return .None }
+        return .Some(DispatchResult { outcome: .Return(v), xmm0: 0u64, returns_xmm0: false })
+    }
+    if is_helper_cb_va(va) {
+        let hid = ((va - HELPER_CB_BASE) / DISPATCH_STRIDE).to_u32()
+        st.pending_throw = .None
+        let v = dispatch_helper_cb(mut st, hid)
+        if st.pending_throw.is_some() {
+            let .Some(out) = std.mem.take(mut st.pending_throw) else { return .None }
+            return .Some(DispatchResult { outcome: out, xmm0: 0u64, returns_xmm0: false })
+        }
+        return .Some(DispatchResult { outcome: .Return(v), xmm0: 0u64, returns_xmm0: false })
+    }
+    .None
+}
+
+/// Dispatch any token with `MsvcpLocaleHost` (integer/pointer args only).
+pub fn dispatch_va_with_host(
+    mut st: MsvcpLocaleState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    dispatch_va_xmm_with_host(mut st, va, args, Win64XmmArgs.default())
+}
+
+/// Dispatch any token using default `MsvcpLocaleHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: MsvcpLocaleState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { MsvcpLocaleHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, args)
+    }
+}
+
+/// Alias matching `win32_d3d10.dispatch_token`.
+pub fn dispatch_token(
+    mut st: MsvcpLocaleState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, args)
+}
+
+// ---------------------------------------------------------------------------
+// Internal sharded opcode dispatch (8 bands, each `<= 66` arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_op_internal(
+    mut st: MsvcpLocaleState,
+    op: u16, ver: u8, aux: u16, a: Win64Args, xmm0: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let saved = std.mem.take(mut st.pending_throw)
+    let (rax, rxmm, ret_xmm) = if op < 16u16 {
+        (dispatch_op_common(op, aux, a), 0u64, false)
+    } else if op < 96u16 {
+        (dispatch_op_locale(mut st, op, ver, aux, a), 0u64, false)
+    } else if op < 128u16 {
+        (dispatch_op_strings(mut st, op, ver, aux, a), 0u64, false)
+    } else if op < 192u16 {
+        (dispatch_op_ctype(mut st, op, ver, aux, a), 0u64, false)
+    } else if op < 256u16 {
+        (dispatch_op_codecvt(mut st, op, ver, aux, a), 0u64, false)
+    } else if op < 320u16 {
+        (dispatch_op_facets(mut st, op, ver, aux, a), 0u64, false)
+    } else if op < 352u16 {
+        (dispatch_op_time_put(mut st, op, ver, aux, a), 0u64, false)
+    } else {
+        dispatch_op_misc(mut st, op, ver, a, xmm0)
+    }
+    if st.pending_throw.is_some() {
+        let .Some(out) = std.mem.take(mut st.pending_throw) else {
+            return DispatchResult { outcome: .Return(0u64), xmm0: 0u64, returns_xmm0: false }
+        }
+        st.pending_throw = move saved
+        return DispatchResult { outcome: out, xmm0: 0u64, returns_xmm0: false }
+    }
+    st.pending_throw = move saved
+    DispatchResult { outcome: .Return(rax), xmm0: rxmm, returns_xmm0: ret_xmm }
+}
+
+priv fn dispatch_op_common(op: u16, aux: u16, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match op {
+        OP_NOOP => 0u64
+        OP_RET_CONST => aux.to_u64()
+        OP_RET_THIS => a.arg(0u64)
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_locale(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, aux: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    match op {
+        OP_CLASSIC_TABLE60 => classic_table60(mut st)
+        OP_CVTVEC_100 => cvtvec100()
+        OP_FACET_CTOR => if ver <= 100u8 { facet_ctor_100(st, a.arg(0u64), a.arg(1u64)) } else { facet_ctor_14(st, a.arg(0u64), a.arg(1u64)) }
+        OP_FACET_DECREF => if ver <= 100u8 { facet_decref_100(st, a.arg(0u64)) } else { facet_decref_14(st, a.arg(0u64)) }
+        OP_FACET_DEFAULT => if ver <= 100u8 { facet_ctor_100(st, a.arg(0u64), 0u64) } else { facet_ctor_14(st, a.arg(0u64), 0u64) }
+        OP_FACET_DTOR => {
+            if ver <= 100u8 { facet_dtor_100(st, a.arg(0u64)) } else { facet_dtor_14(st, a.arg(0u64)) }
+            0u64
+        }
+        OP_FACET_GETCAT => std.u64.MAX
+        OP_FACET_INCREF => {
+            if ver <= 100u8 { facet_incref_100(st, a.arg(0u64)) } else { facet_incref_14(st, a.arg(0u64)) }
+            0u64
+        }
+        OP_FACET_REGISTER80 => {
+            facet_register80(mut st, a.arg(0u64))
+            0u64
+        }
+        OP_FB_ASSIGN => fb_assign(a.arg(0u64), a.arg(1u64))
+        OP_FB_COPY => fb_copy(st, ver, a.arg(0u64), a.arg(1u64))
+        OP_FB_CTOR => fb_ctor(st, ver, a.arg(0u64))
+        OP_FB_DTOR => 0u64
+        OP_GETCOLL_100 => getcoll100()
+        OP_GETCTYPE_100 => getctype100(mut st, a.arg(0u64))
+        OP_ID_ASSIGN60 => assign_id60(st, a.arg(0u64), a.arg(1u64))
+        OP_ID_COUNTER => dk_va(st, DK_LOCALE_ID_CNT)
+        OP_ID_DEFAULT => id_from(a.arg(0u64), 0u64)
+        OP_ID_FROM => id_from(a.arg(0u64), a.arg(1u64))
+        OP_ID_VALUE => id_value(st, a.arg(0u64))
+        OP_IMP_ADDFAC => {
+            if ver <= 100u8 { let _ = imp_add_facet_100(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64)) }
+            else { let _ = imp_add_facet_14(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64)) }
+            0u64
+        }
+        OP_IMP_CLOCPTR_FUNC => clocptr_va(st, ver)
+        OP_IMP_CLONE => locimp_clone(mut st, ver, a.arg(0u64))
+        OP_IMP_COPY => locimp_copy(mut st, ver, a.arg(0u64), a.arg(1u64))
+        OP_IMP_CTOR => locimp_ctor(mut st, ver, a.arg(0u64), low_u8(a.arg(1u64)))
+        OP_IMP_DEFAULT => locimp_ctor(mut st, ver, a.arg(0u64), 0u8)
+        OP_IMP_DTOR => {
+            locimp_destroy(mut st, ver, a.arg(0u64))
+            0u64
+        }
+        OP_IMP_NEW => locimp_new(mut st, ver, low_u8(a.arg(0u64)))
+        OP_INFO_ADDCATS => info_addcats(mut st, ver, a.arg(0u64), low_i32(a.arg(1u64)), a.arg(2u64))
+        OP_INFO_COPY60 => info_copy60(mut st, aux != 0u16, a.arg(0u64), a.arg(1u64))
+        OP_INFO_DATEORDER => i32_rax(MsvcpLocaleHost.crt_getdateorder() ?? 1i32)
+        OP_INFO_DEFAULT => info_construct(mut st, ver, a.arg(0u64), 1i32, dk_va(st, DK_STR_C))
+        OP_INFO_DTOR => {
+            info_destroy(mut st, ver, a.arg(0u64))
+            0u64
+        }
+        OP_INFO_FROM_CAT => info_construct(mut st, ver, a.arg(0u64), low_i32(a.arg(1u64)), a.arg(2u64))
+        OP_INFO_FROM_NAME => info_construct(mut st, ver, a.arg(0u64), 1i32, a.arg(1u64))
+        OP_INFO_FROM_STR90 => info_construct(mut st, 90u8, a.arg(0u64), 1i32, old_str_unit_ptr(st, 90u8, a.arg(1u64), 1u64))
+        OP_INFO_NAME => info_name_old(mut st, ver, a.arg(0u64), a.arg(1u64))
+        OP_INFO_TNAMES => locinfo_tnames(mut st, ver, false, a.arg(1u64))
+        OP_INFO_WTNAMES => locinfo_tnames(mut st, ver, true, a.arg(1u64))
+        OP_LOC_ADDFAC => locale_addfac_old(mut st, ver, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_LOC_ASSIGN => locale_assign_old(mut st, a.arg(0u64), a.arg(1u64))
+        OP_LOC_COMBINE => locale_combine(mut st, ver, a.arg(0u64), a.arg(1u64), a.arg(2u64), low_i32(a.arg(3u64)))
+        OP_LOC_EQUAL => {
+            let eq = locale_equal_old(st, ver, a.arg(0u64), a.arg(1u64))
+            if aux != 0u16 { eq ^ 1u64 } else { eq }
+        }
+        OP_LOC_FROM_IMP => {
+            let d = a.arg(0u64)
+            if d != 0u64 { wr_u64(d, a.arg(1u64)) }
+            d
+        }
+        OP_LOC_GETFACET60 => {
+            let src = a.arg(0u64)
+            let id = a.arg(1u64)
+            if low_u8(a.arg(2u64)) != 0u8 {
+                locale_getfacet(st, 60u8, src, id)
+            } else {
+                locale_lock_enter(st)
+                let f = lookup_facet(locale_imp_of(60u8, src), id)
+                locale_lock_leave(st)
+                f
+            }
+        }
+        OP_LOC_INIT => global_init(mut st, ver, low_u8(a.arg(0u64)) != 0u8)
+        OP_LOC_IS_CLASSIC60 => {
+            let imp = locale_imp_of(60u8, a.arg(0u64))
+            let c = rd_u64(dk_va(st, DK_CLOCPTR_60)) ?? 0u64
+            if imp != 0u64 && imp == c { 1u64 } else { 0u64 }
+        }
+        OP_LOC_UNINIT => {
+            let d = a.arg(0u64)
+            if d != 0u64 { wr_u64(d, 0u64) }
+            d
+        }
+        OP_MAKE_ALL => make_all(mut st, ver, a.arg(0u64), low_i32(a.arg(1u64)), a.arg(2u64), a.arg(3u64))
+        OP_MAKE_ONE => {
+            make_one(mut st, ver, aux.to_u8(), low_i32(a.arg(1u64)), a.arg(2u64), a.arg(3u64))
+            0u64
+        }
+        OP_TERM60 => {
+            term60(mut st)
+            0u64
+        }
+        OP_TIDY60 => {
+            tidy60(mut st)
+            0u64
+        }
+        OP_TIMEVEC_ASSIGN => timevec_assign(mut st, a.arg(0u64), a.arg(1u64))
+        OP_TIMEVEC_COPY => timevec_copy(a.arg(0u64), a.arg(1u64))
+        OP_TIMEVEC_CTOR => timevec_from(a.arg(0u64), 0u64)
+        OP_TIMEVEC_DTOR => {
+            timevec_dtor(mut st, a.arg(0u64))
+            0u64
+        }
+        OP_TIMEVEC_FROM => timevec_from(a.arg(0u64), a.arg(1u64))
+        OP_TIMEVEC_GET => timevec_get(a.arg(0u64))
+        OP_YARN_ASSIGN => yarn_assign(mut st, a.arg(0u64), a.arg(1u64), aux.to_u64())
+        OP_YARN_COPY => yarn_copy(mut st, a.arg(0u64), a.arg(1u64), aux.to_u64())
+        OP_YARN_CTOR => yarn_init(a.arg(0u64), aux.to_u64())
+        OP_YARN_EMPTY => yarn_empty(a.arg(0u64))
+        OP_YARN_FROM => yarn_from(mut st, a.arg(0u64), a.arg(1u64), aux.to_u64())
+        OP_YARN_SET => yarn_set(mut st, a.arg(0u64), a.arg(1u64), aux.to_u64())
+        OP_YARN_STR => yarn_str(a.arg(0u64))
+        OP_YARN_TIDY => {
+            yarn_tidy(mut st, a.arg(0u64))
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_strings(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, aux: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let w: u64 = if (aux & 1u16) != 0u16 { 2u64 } else { 1u64 }
+    let assign = (aux & 2u16) != 0u16
+    match op {
+        OP_BSTR_ASSIGN_CH => bstr_leg_repeat(mut st, ver, w, true, a.arg(0u64), 1u64, low_u16(a.arg(1u64)))
+        OP_BSTR_CAP => old_str_cap(ver, a.arg(0u64))
+        OP_BSTR_COPY => bstr_leg_copy(mut st, ver, w, assign, a.arg(0u64), a.arg(1u64))
+        OP_BSTR_CSTR => old_str_unit_ptr(st, ver, a.arg(0u64), w)
+        OP_BSTR_CTOR => old_str_build_fill(mut st, ver, a.arg(0u64), 0u64, 0u16, w)
+        OP_BSTR_DTOR => {
+            old_str_destroy(mut st, ver, a.arg(0u64), w)
+            0u64
+        }
+        OP_BSTR_EMPTY => if old_str_len(ver, a.arg(0u64)) == 0u64 { 1u64 } else { 0u64 }
+        OP_BSTR_FROM_BYTES => bstr_leg_from_bytes(mut st, ver, w, assign, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        OP_BSTR_FROM_CSTR => bstr_leg_from_cstr(mut st, ver, w, assign, a.arg(0u64), a.arg(1u64))
+        OP_BSTR_FROM_ITER => {
+            let b = a.arg(1u64)
+            let e = a.arg(2u64)
+            if b == 0u64 || e == 0u64 { return 0u64 }
+            bstr_leg_from_range(mut st, ver, w, assign, a.arg(0u64), rd_u64(b + 8u64) ?? 0u64, rd_u64(e + 8u64) ?? 0u64)
+        }
+        OP_BSTR_FROM_RANGE => bstr_leg_from_range(mut st, ver, w, assign, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        OP_BSTR_LEN => old_str_len(ver, a.arg(0u64))
+        OP_BSTR_REPEAT => bstr_leg_repeat(mut st, ver, w, assign, a.arg(0u64), a.arg(1u64), low_u16(a.arg(2u64)))
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_ctype(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, aux: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let t = a.arg(0u64)
+    match op {
+        OP_CTYPE_BASE_CTOR => ctype_base_ctor(st, ver, t, if aux != 0u16 { a.arg(1u64) } else { 0u64 })
+        OP_CTYPE_CASE => ctype_case_range(ver, (aux & 2u16) != 0u16, (aux & 1u16) != 0u16, t, a.arg(1u64), a.arg(2u64))
+        OP_CTYPE_CASE_CH => ctype_case_ch(ver, (aux & 2u16) != 0u16, (aux & 1u16) != 0u16, t, low_u16(a.arg(1u64)))
+        OP_CTYPE_CASE_CH_V => ctype_case_v(mut st, ver, aux, true, a)
+        OP_CTYPE_CASE_V => ctype_case_v(mut st, ver, aux, false, a)
+        OP_CTYPE_CHAR_CTOR => ctype_char_ctor_table(mut st, ver, t, 0u64, 0u8, 0u64)
+        OP_CTYPE_CHAR_CTOR_TBL => ctype_char_ctor_table(mut st, ver, t, a.arg(1u64), low_u8(a.arg(2u64)), a.arg(3u64))
+        OP_CTYPE_CHAR_IS => ctype_char_is(t, a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_CTYPE_CHAR_IS_CH => ctype_char_is_ch(t, low_u16(a.arg(1u64)), low_u8(a.arg(2u64)))
+        OP_CTYPE_CHAR_NARROW => ctype_char_widen_do(a.arg(1u64), a.arg(2u64), a.arg(4u64))
+        OP_CTYPE_CHAR_NARROW_CH => low_u8(a.arg(1u64)).to_u64()
+        OP_CTYPE_CHAR_NARROW_CH_V => ctype_char_narrow_ch_v(mut st, ver, t, low_u8(a.arg(1u64)), low_u8(a.arg(2u64)))
+        OP_CTYPE_CHAR_NARROW_S => ctype_char_widen_s_do(mut st, a.arg(1u64), a.arg(2u64), a.arg(4u64), a.arg(5u64))
+        OP_CTYPE_CHAR_NARROW_S_V => {
+            let ov = ctype_override_at(t, 10u64, VT_CTYPE_C_NARROW_S)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)).to_u64(), a.arg(4u64), a.arg(5u64), 0u64, 0u64) ?? 0u64 }
+            else { ctype_char_widen_s_do(mut st, a.arg(1u64), a.arg(2u64), a.arg(4u64), a.arg(5u64)) }
+        }
+        OP_CTYPE_CHAR_NARROW_V => {
+            let slot: u64 = if ver > 100u8 { 9u64 } else if ctype_is_checked(ver) { 8u64 } else { 7u64 }
+            let ov = ctype_override_at(t, slot, VT_CTYPE_C_NARROW)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)).to_u64(), a.arg(4u64), 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_char_widen_do(a.arg(1u64), a.arg(2u64), a.arg(4u64)) }
+        }
+        OP_CTYPE_CHAR_SCAN => ctype_char_scan(t, low_u16(a.arg(1u64)), a.arg(2u64), a.arg(3u64), aux != 0u16)
+        OP_CTYPE_CHAR_TABLE => ctype_char_table(t)
+        OP_CTYPE_CHAR_WIDEN => ctype_char_widen_do(a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_CTYPE_CHAR_WIDEN_CH => low_u8(a.arg(1u64)).to_u64()
+        OP_CTYPE_CHAR_WIDEN_CH_V => {
+            let slot: u64 = if ver <= 100u8 { 6u64 } else { 8u64 }
+            let ov = ctype_override_at(t, slot, VT_CTYPE_C_WIDEN_CH)
+            let ch = low_u8(a.arg(1u64)).to_u64()
+            if ov != 0u64 { low_u8(invoke8(mut st, ov, t, ch, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64).to_u64() } else { ch }
+        }
+        OP_CTYPE_CHAR_WIDEN_S => ctype_char_widen_s_do(mut st, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+        OP_CTYPE_CHAR_WIDEN_S_V => {
+            let ov = ctype_override_at(t, 7u64, VT_CTYPE_C_WIDEN_S)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_char_widen_s_do(mut st, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)) }
+        }
+        OP_CTYPE_CHAR_WIDEN_V => {
+            let slot: u64 = if ver <= 100u8 { 5u64 } else { 7u64 }
+            let ov = ctype_override_at(t, slot, VT_CTYPE_C_WIDEN)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_char_widen_do(a.arg(1u64), a.arg(2u64), a.arg(3u64)) }
+        }
+        OP_CTYPE_CLASSIC_TABLE => dk_va(st, DK_CTYPE_TABLE)
+        OP_CTYPE_CTOR_INFO => ctype_ctor_info(mut st, ver, aux.to_u8(), t, a.arg(2u64))
+        OP_CTYPE_DTOR => {
+            if ver <= 100u8 { ctype_dtor_100(mut st, t) } else { ctype_dtor_14(mut st, t) }
+            0u64
+        }
+        OP_CTYPE_GETCAT => ctype_getcat(mut st, ver, aux.to_u8(), t, a.arg(1u64))
+        OP_CTYPE_GETCAT60 => 2u64
+        OP_CTYPE_GETCAT80 => ctype_getcat80(mut st, aux.to_u8(), t)
+        OP_CTYPE_ID_FUNC => dk_va(st, pick_kind_dk(aux.to_u8(), DK_ID_CTYPE_D, DK_ID_CTYPE_W, DK_ID_CTYPE_G))
+        OP_CTYPE_INIT => {
+            let _ = ctype_init(mut st, ver, aux != 0u16, t)
+            0u64
+        }
+        OP_CTYPE_SHORT_CTOR_NAME => ctype_ctor_named(mut st, ver, KIND_SHORT, t, a.arg(1u64), a.arg(2u64))
+        OP_CTYPE_TIDY => {
+            ctype_tidy(mut st, ver, t)
+            0u64
+        }
+        OP_CTYPE_WIDE_CTOR => ctype_ctor_named(mut st, ver, aux.to_u8(), t, dk_va(st, DK_STR_C), 0u64)
+        OP_CTYPE_WIDE_CTOR_REFS => ctype_ctor_named(mut st, ver, aux.to_u8(), t, dk_va(st, DK_STR_C), a.arg(1u64))
+        OP_CTYPE_WIDE_IS => ctype_wide_do_is(a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_CTYPE_WIDE_IS_CH => if (ctype1_unit(low_u16(a.arg(2u64))) & low_u16(a.arg(1u64))) != 0u16 { 1u64 } else { 0u64 }
+        OP_CTYPE_WIDE_IS_CH_V => ctype_wide_is_ch_v(mut st, ver, t, low_u16(a.arg(1u64)), low_u16(a.arg(2u64)))
+        OP_CTYPE_WIDE_IS_V => {
+            let slot: u64 = if ver <= 100u8 { 1u64 } else { 3u64 }
+            let ov = ctype_override_at(t, slot, VT_CTYPE_W_IS)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_wide_do_is(a.arg(1u64), a.arg(2u64), a.arg(3u64)) }
+        }
+        OP_CTYPE_WIDE_NARROW => ctype_wide_narrow_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)), a.arg(4u64))
+        OP_CTYPE_WIDE_NARROW_CH => ctype_wide_narrow_ch_do(mut st, ver, t, low_u16(a.arg(1u64)), low_u8(a.arg(2u64))).to_u64()
+        OP_CTYPE_WIDE_NARROW_CH_V => ctype_wide_narrow_ch_v(mut st, ver, t, low_u16(a.arg(1u64)), low_u8(a.arg(2u64)))
+        OP_CTYPE_WIDE_NARROW_S => ctype_wide_narrow_s_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)), a.arg(4u64), a.arg(5u64))
+        OP_CTYPE_WIDE_NARROW_S_V => {
+            let nvt = if ver == 80u8 { VT_CTYPE_W_NARROW_S_80 } else { VT_CTYPE_W_NARROW_S_90 }
+            let ov = ctype_override_at(t, 14u64, nvt)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)).to_u64(), a.arg(4u64), a.arg(5u64), 0u64, 0u64) ?? 0u64 }
+            else { ctype_wide_narrow_s_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)), a.arg(4u64), a.arg(5u64)) }
+        }
+        OP_CTYPE_WIDE_NARROW_V => {
+            let slot: u64 = if ver > 100u8 { 13u64 } else if ctype_is_checked(ver) { 12u64 } else { 11u64 }
+            let nvt = if ver > 100u8 { VT_CTYPE_W_NARROW_14 } else { VT_CTYPE_W_NARROW_100 }
+            let ov = ctype_override_at(t, slot, nvt)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)).to_u64(), a.arg(4u64), 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_wide_narrow_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), low_u8(a.arg(3u64)), a.arg(4u64)) }
+        }
+        OP_CTYPE_WIDE_SCAN => ctype_wide_do_scan(mut st, ver, t, low_u16(a.arg(1u64)), a.arg(2u64), a.arg(3u64), aux != 0u16)
+        OP_CTYPE_WIDE_SCAN_V => {
+            let want = aux != 0u16
+            let slot: u64 = (if ver <= 100u8 { 3u64 } else { 5u64 }) + (if want { 0u64 } else { 1u64 })
+            let nvt = if ver <= 100u8 { if want { VT_CTYPE_W_SCAN_IS_100 } else { VT_CTYPE_W_SCAN_NOT_100 } }
+                else { if want { VT_CTYPE_W_SCAN_IS_14 } else { VT_CTYPE_W_SCAN_NOT_14 } }
+            let ov = ctype_override_at(t, slot, nvt)
+            if ov != 0u64 { invoke8(mut st, ov, t, low_u16(a.arg(1u64)).to_u64(), a.arg(2u64), a.arg(3u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_wide_do_scan(mut st, ver, t, low_u16(a.arg(1u64)), a.arg(2u64), a.arg(3u64), want) }
+        }
+        OP_CTYPE_WIDE_WIDEN => ctype_wide_widen_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_CTYPE_WIDE_WIDEN_CH => ctype_wide_widen_ch_do(mut st, ver, t, low_u8(a.arg(1u64))).to_u64()
+        OP_CTYPE_WIDE_WIDEN_CH_V => {
+            let slot: u64 = if ver <= 100u8 { 10u64 } else { 12u64 }
+            let nvt = if ver <= 100u8 { VT_CTYPE_W_WIDEN_CH_100 } else { VT_CTYPE_W_WIDEN_CH_14 }
+            let ov = ctype_override_at(t, slot, nvt)
+            let ch = low_u8(a.arg(1u64))
+            if ov != 0u64 { low_u16(invoke8(mut st, ov, t, ch.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64).to_u64() }
+            else { ctype_wide_widen_ch_do(mut st, ver, t, ch).to_u64() }
+        }
+        OP_CTYPE_WIDE_WIDEN_S => ctype_wide_widen_s_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+        OP_CTYPE_WIDE_WIDEN_S_V => {
+            let nvt = if ver == 80u8 { VT_CTYPE_W_WIDEN_S_80 } else { VT_CTYPE_W_WIDEN_S_90 }
+            let ov = ctype_override_at(t, 11u64, nvt)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_wide_widen_s_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)) }
+        }
+        OP_CTYPE_WIDE_WIDEN_V => {
+            let slot: u64 = if ver <= 100u8 { 9u64 } else { 11u64 }
+            let nvt = if ver <= 100u8 { VT_CTYPE_W_WIDEN_100 } else { VT_CTYPE_W_WIDEN_14 }
+            let ov = ctype_override_at(t, slot, nvt)
+            if ov != 0u64 { invoke8(mut st, ov, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64 }
+            else { ctype_wide_widen_do(mut st, ver, t, a.arg(1u64), a.arg(2u64), a.arg(3u64)) }
+        }
+        OP_CTYPE_XRAN => ctype_xran(mut st, ver)
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_codecvt(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, aux: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let t = a.arg(0u64)
+    match op {
+        OP_CVT_BASE_CTOR => cvt_init_facet(st, ver <= 100u8, t, if aux != 0u16 { a.arg(1u64) } else { 0u64 }, if ver <= 100u8 { DK_VT_CVT_BASE_100 } else { DK_VT_CVT_BASE_14 })
+        OP_CVT_CHAR_COPY => i32_rax(cvt_char_copy(a.arg(2u64), a.arg(4u64), a.arg(5u64), a.arg(7u64)))
+        OP_CVT_CHAR_CTOR => cvt_char_ctor(st, ver, t, if aux != 0u16 { a.arg(1u64) } else { 0u64 })
+        OP_CVT_CHAR_GETCAT | OP_CVT_CHAR_GETCAT80 => {
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                let p = host_alloc(mut st, 16u64, true)
+                let _ = cvt_char_ctor(st, ver, p, 0u64)
+                return cvt_getcat_slot(t, p)
+            }
+            2u64
+        }
+        OP_CVT_CHAR_LEN => i32_rax(cvt_char_length(a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_CVT_CHAR_LOC => cvt_char_ctor(st, ver, t, a.arg(2u64))
+        OP_CVT_DO_LEN60 => i32_rax(cvt_do_length60(mut st, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_CVT_DO_NOCONV => i32_rax(cvt_finish_shift(a.arg(2u64), a.arg(4u64), CVT_NOCONV))
+        OP_CVT_DO_SHIFT => i32_rax(cvt_finish_shift(a.arg(2u64), a.arg(4u64), CVT_OK))
+        OP_CVT_INVOKE => cvt_invoke(mut st, ver, aux, a)
+        OP_CVT_LEG_IN => i32_rax(cvt_leg_in(mut st, ver <= 100u8, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_LEG_LEN => i32_rax(cvt_leg_length(mut st, ver <= 100u8, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_CVT_LEG_OUT => i32_rax(cvt_leg_out(mut st, ver <= 100u8, t, a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_SHORT_NAME => {
+            let info = locinfo_enter(mut st, a.arg(1u64))
+            if info == 0u64 { return 0u64 }
+            let r = cvt_build_wide(st, ver, true, true, t, a.arg(2u64))
+            locinfo_exit(mut st, info)
+            r
+        }
+        OP_CVT_UTF16_IN => i32_rax(cvt_utf16_in(t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_UTF16_LEN => i32_rax(cvt_utf_length(mut st, false, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_CVT_UTF16_OUT => i32_rax(cvt_utf16_out(t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_UTF16_UNSHIFT => {
+            let sv = a.arg(1u64)
+            let pend = sv == 0u64 || (rd_u16(sv) ?? 0u16) > 1u16
+            i32_rax(cvt_finish_shift(a.arg(2u64), a.arg(4u64), if pend { CVT_ERROR } else { CVT_OK }))
+        }
+        OP_CVT_UTF32_ENC => i32_rax(if (utf_flags(t) & (UTF_CONSUME_HEADER | UTF_GEN_HEADER)) != 0u32 { -1i32 } else { 0i32 })
+        OP_CVT_UTF32_IN => i32_rax(cvt_utf32_in(t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_UTF32_LEN => i32_rax(cvt_utf_length(mut st, true, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_CVT_UTF32_MAX => i32_rax(if (utf_flags(t) & (UTF_CONSUME_HEADER | UTF_GEN_HEADER)) != 0u32 { 9i32 } else { 6i32 })
+        OP_CVT_UTF32_OUT => i32_rax(cvt_utf32_out(t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_UTF_CTOR => cvt_utf_ctor(st, aux != 0u16, t, if aux != 0u16 { std.u32.MAX } else { 0x10FFFFu32 }, UTF_CONSUME_HEADER, 0u64)
+        OP_CVT_UTF_CTOR_REFS => cvt_utf_ctor(st, aux != 0u16, t, if aux != 0u16 { std.u32.MAX } else { 0x10FFFFu32 }, UTF_CONSUME_HEADER, a.arg(1u64))
+        OP_CVT_UTF_GETCAT => {
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                let p = host_alloc(mut st, 24u64, true)
+                let _ = cvt_utf_ctor(st, aux != 0u16, p, if aux != 0u16 { std.u32.MAX } else { 0x10FFFFu32 }, UTF_CONSUME_HEADER, 0u64)
+                return cvt_getcat_slot(t, p)
+            }
+            2u64
+        }
+        OP_CVT_UTF_LOC => cvt_utf_ctor(st, aux != 0u16, t, if aux != 0u16 { std.u32.MAX } else { 0x10FFFFu32 }, UTF_CONSUME_HEADER, a.arg(2u64))
+        OP_CVT_UTF_MAX => {
+            let m = utf_flags(t)
+            i32_rax(if (m & UTF_CONSUME_HEADER) != 0u32 { 9i32 } else if (m & UTF_GEN_HEADER) != 0u32 { 7i32 } else { 6i32 })
+        }
+        OP_CVT_UTF_MODE => cvt_utf_ctor(st, aux != 0u16, t, low_u32(a.arg(2u64)), low_u32(a.arg(3u64)), a.arg(4u64))
+        OP_CVT_WIDE_CTOR => cvt_build_wide(st, ver, aux == 2u16, false, t, 0u64)
+        OP_CVT_WIDE_CTOR_REFS => cvt_build_wide(st, ver, aux == 2u16, false, t, a.arg(1u64))
+        OP_CVT_WIDE_ENC => i32_rax(if t != 0u64 && (rd_u32(t + 20u64) ?? 0u32) == 1u32 { 1i32 } else { 0i32 })
+        OP_CVT_WIDE_GETCAT => {
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                return cvt_getcat_slot(t, cvt_alloc_wide(mut st, ver, aux == 2u16, a.arg(1u64), false))
+            }
+            2u64
+        }
+        OP_CVT_WIDE_GETCAT80 => {
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                return cvt_getcat_slot(t, cvt_alloc_wide(mut st, 80u8, aux == 2u16, 0u64, false))
+            }
+            2u64
+        }
+        OP_CVT_WIDE_ID_FUNC => cvt_facet_id_va(st, ver, aux.to_u8())
+        OP_CVT_WIDE_IN => i32_rax(cvt_wide_in_14(mut st, t, a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_WIDE_INIT => {
+            cvt_wide_init(st, ver, t)
+            0u64
+        }
+        OP_CVT_WIDE_LEN => i32_rax(cvt_wide_length_14(mut st, t, a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_CVT_WIDE_LOC => cvt_build_wide(st, ver, aux == 2u16, if ver >= 140u8 { a.arg(1u64) != 0u64 } else { true }, t, a.arg(2u64))
+        OP_CVT_WIDE_MAX => if t == 0u64 { 0u64 } else { (rd_u32(t + 20u64) ?? 0u32).to_u64() }
+        OP_CVT_WIDE_OUT => i32_rax(cvt_wide_out_14(mut st, t, a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        OP_CVT_WIDE_UNSHIFT => i32_rax(cvt_wide_unshift_14(mut st, t, a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_FILEBUF_INITCVT => {
+            filebuf_initcvt(mut st, ver, t, a.arg(1u64))
+            0u64
+        }
+        OP_GETCVT_110 => getcvt_110(t)
+        OP_MBRLEN_60 => mbrtowc_60(mut st, true, 0u64, t, a.arg(1u64), a.arg(2u64))
+        OP_MBRTOWC_100 => i32_rax(mbrtowc_legacy(mut st, cvt_page100(a.arg(4u64)), t, a.arg(1u64), a.arg(2u64), a.arg(3u64)))
+        OP_MBRTOWC_110 => i32_rax(mbrtowc_legacy(mut st, cvt_page110(a.arg(4u64)), t, a.arg(1u64), a.arg(2u64), a.arg(3u64)))
+        OP_MBRTOWC_60 => mbrtowc_60(mut st, false, t, a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_WCRTOMB_100 => {
+            let p = cvt_page100(a.arg(3u64))
+            i32_rax(cvt_wcrtomb_write(mut st, t, cvt_encode_140_vec(mut st, p, 5u32, p == 0u32, low_u16(a.arg(1u64)))))
+        }
+        OP_WCRTOMB_110 => {
+            let p = cvt_page110(a.arg(3u64))
+            i32_rax(cvt_wcrtomb_write(mut st, t, cvt_encode_140_vec(mut st, p, 5u32, p == 0u32, low_u16(a.arg(1u64)))))
+        }
+        OP_WCRTOMB_140 => i32_rax(cvt_wcrtomb_write(mut st, t, cvt_encode_from_ptr(mut st, a.arg(3u64), low_u16(a.arg(1u64)))))
+        OP_WCSRTOMBS_60 => wcsrtombs_60(mut st, t, a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_facets(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, aux: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let t = a.arg(0u64)
+    match op {
+        OP_COL_CMP => {
+            let m = obj_vslot(t, 1u64)
+            if m == 0u64 { i32_rax(-2i32) }
+            else { i32_rax(low_i32(invoke8(mut st, m, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), 0u64, 0u64, 0u64) ?? i32_rax(-2i32))) }
+        }
+        OP_COL_CTOR => col_from_name(mut st, ver, aux.to_u8(), t, dk_va(st, DK_STR_C), 0u64)
+        OP_COL_CTOR_REFS => col_from_name(mut st, ver, aux.to_u8(), t, dk_va(st, DK_STR_C), a.arg(1u64))
+        OP_COL_DO_CMP => i32_rax(col_do_compare(ver, aux != 0u16, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))
+        OP_COL_DO_HASH => i32_rax(col_do_hash(aux != 0u16, a.arg(1u64), a.arg(2u64)))
+        OP_COL_DO_XFRM => col_do_transform(mut st, ver, aux != 0u16, t, a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        OP_COL_FROM_INFO => col_construct(st, ver, aux.to_u8(), t, a.arg(2u64))
+        OP_COL_GETCAT => col_getcat(mut st, ver, aux.to_u8(), t, a.arg(1u64))
+        OP_COL_GETCAT80 => {
+            let c = locale_classic_ptr(mut st, 80u8)
+            col_getcat(mut st, 80u8, aux.to_u8(), t, c)
+        }
+        OP_COL_HASH => {
+            let m = obj_vslot(t, 3u64)
+            if m == 0u64 { 0u64 } else { i32_rax(low_i32(invoke8(mut st, m, t, a.arg(1u64), a.arg(2u64), 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)) }
+        }
+        OP_COL_INIT => {
+            col_init(ver, t)
+            0u64
+        }
+        OP_COL_LESS60 => col_less60(mut st, t, a.arg(1u64), a.arg(2u64))
+        OP_COL_XFRM => {
+            let out = a.arg(1u64)
+            if t == 0u64 || out == 0u64 { return 0u64 }
+            let m = obj_vslot(t, 2u64)
+            if m == 0u64 { 0u64 } else { invoke8(mut st, m, t, out, a.arg(2u64), a.arg(3u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64 }
+        }
+        OP_MSG_BASE_CTOR => {
+            if facet_ctor_100(st, t, if aux != 0u16 { a.arg(1u64) } else { 0u64 }) != 0u64 {
+                wr_u64(t, dk_va(st, DK_VT_MSG_BASE_100))
+            }
+            t
+        }
+        OP_MSG_CAT80 => {
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                let f = msg_create_facet(mut st, 80u8, aux.to_u8())
+                if f != 0u64 { wr_u64(t, f) }
+            }
+            6u64
+        }
+        OP_MSG_CAT90 => {
+            let loc = a.arg(1u64)
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                if loc != 0u64 {
+                    let info = locinfo_enter(mut st, locale_name_of(st, 90u8, loc))
+                    if info == 0u64 { return 6u64 }
+                    let f = msg_create_facet(mut st, 90u8, aux.to_u8())
+                    if f != 0u64 { wr_u64(t, f) }
+                    locinfo_exit(mut st, info)
+                } else {
+                    let f = msg_create_facet(mut st, 90u8, aux.to_u8())
+                    if f != 0u64 { wr_u64(t, f) }
+                }
+            }
+            6u64
+        }
+        OP_MSG_CLOSE => {
+            let m = obj_vslot(t, 3u64)
+            if m != 0u64 && m != vthunk_va(VT_MSG_DO_CLOSE) {
+                let _ = invoke8(mut st, m, t, low_u32(a.arg(1u64)).to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            0u64
+        }
+        OP_MSG_CTOR => {
+            let info = locinfo_enter(mut st, dk_va(st, DK_STR_C))
+            if info != 0u64 {
+                let _ = msg_construct(st, ver, aux.to_u8(), t, 0u64)
+                locinfo_exit(mut st, info)
+            }
+            0u64
+        }
+        OP_MSG_CTOR_INFO => msg_construct(st, ver, aux.to_u8(), t, a.arg(2u64))
+        OP_MSG_CTOR_NAME => {
+            if t == 0u64 || a.arg(1u64) == 0u64 { return 0u64 }
+            let info = locinfo_enter(mut st, a.arg(1u64))
+            if info == 0u64 { return 0u64 }
+            let r = msg_construct(st, ver, aux.to_u8(), t, a.arg(2u64))
+            locinfo_exit(mut st, info)
+            r
+        }
+        OP_MSG_CTOR_REFS => {
+            if t == 0u64 { return 0u64 }
+            let info = locinfo_enter(mut st, dk_va(st, DK_STR_C))
+            if info == 0u64 { return 0u64 }
+            let r = msg_construct(st, ver, aux.to_u8(), t, a.arg(1u64))
+            locinfo_exit(mut st, info)
+            r
+        }
+        OP_MSG_DO_GET => msg_do_get(mut st, ver, aux != 0u16, a.arg(1u64), a.arg(5u64))
+        OP_MSG_DO_OPEN => i32_rax(-1i32)
+        OP_MSG_GET => {
+            let out = a.arg(1u64)
+            let m = obj_vslot(t, 2u64)
+            if m == 0u64 || out == 0u64 { return 0u64 }
+            invoke8(mut st, m, t, out, low_u32(a.arg(2u64)).to_u64(), low_u32(a.arg(3u64)).to_u64(), low_u32(a.arg(4u64)).to_u64(), a.arg(5u64), 0u64, 0u64) ?? 0u64
+        }
+        OP_MSG_OPEN => {
+            let m = obj_vslot(t, 1u64)
+            if m == 0u64 || m == vthunk_va(VT_MSG_DO_OPEN) { i32_rax(-1i32) }
+            else { i32_rax(low_i32(invoke8(mut st, m, t, a.arg(1u64), a.arg(2u64), 0u64, 0u64, 0u64, 0u64, 0u64) ?? i32_rax(-1i32))) }
+        }
+        OP_NP_CTOR | OP_NP_CTOR_REFS => {
+            let refs = if op == OP_NP_CTOR { 0u64 } else { a.arg(1u64) }
+            if t == 0u64 { return 0u64 }
+            let info = locinfo_enter(mut st, dk_va(st, DK_STR_C))
+            if info == 0u64 { return 0u64 }
+            let r = np_construct(mut st, ver, aux.to_u8(), t, refs, false)
+            locinfo_exit(mut st, info)
+            r
+        }
+        OP_NP_DO_SEP => {
+            if t == 0u64 { return 0u64 }
+            let w: u64 = if (aux & 2u16) != 0u16 { 2u64 } else { 1u64 }
+            let off = NP_OFF_DEC + (if (aux & 1u16) != 0u16 { w } else { 0u64 })
+            rd_unit(t + off, w).to_u64()
+        }
+        OP_NP_DO_TEXT => np_do_text(mut st, ver, (aux & 7u16).to_u64(), (aux & 8u16) != 0u16, t, a.arg(1u64))
+        OP_NP_DTOR => {
+            numpunct_destroy_100(mut st, t)
+            0u64
+        }
+        OP_NP_FROM_INFO => np_construct(mut st, ver, aux.to_u8(), t, a.arg(2u64), low_u8(a.arg(3u64)) != 0u8)
+        OP_NP_FROM_INFO_EARLY => np_construct(mut st, ver, aux.to_u8(), t, a.arg(2u64), false)
+        OP_NP_GETCAT | OP_NP_GETCAT80 => {
+            if t != 0u64 && (rd_u64(t) ?? 0u64) == 0u64 {
+                let f = numpunct_create(mut st, ver, aux.to_u8(), true)
+                if f == 0u64 { return std.u64.MAX }
+                wr_u64(t, f)
+            }
+            4u64
+        }
+        OP_NP_INIT => {
+            let _ = np_fill(mut st, 90u8, aux.to_u8(), t, low_u8(a.arg(2u64)) != 0u8)
+            0u64
+        }
+        OP_NP_INIT_EARLY => {
+            let _ = np_fill(mut st, 80u8, aux.to_u8(), t, false)
+            0u64
+        }
+        OP_NP_SEP_V => {
+            let m = obj_vslot(t, (aux & 7u16).to_u64())
+            if m == 0u64 { return 0u64 }
+            let r = invoke8(mut st, m, t, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            if (aux & 8u16) != 0u16 { low_u16(r).to_u64() } else { low_u8(r).to_u64() }
+        }
+        OP_NP_TEXT_V => {
+            let out = a.arg(1u64)
+            let m = obj_vslot(t, aux.to_u64())
+            if m == 0u64 || out == 0u64 { 0u64 } else { invoke8(mut st, m, t, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64 }
+        }
+        OP_NP_TIDY => {
+            np_tidy(mut st, t)
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_time_put(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, aux: u16, a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let t = a.arg(0u64)
+    let kind = (aux & 3u16).to_u8()
+    match op {
+        OP_TP_CTOR => tp_from_name(mut st, ver, kind, t, dk_va(st, DK_STR_C), 0u64)
+        OP_TP_CTOR_REFS => tp_from_name(mut st, ver, kind, t, dk_va(st, DK_STR_C), a.arg(1u64))
+        OP_TP_DTOR => {
+            time_put_dtor(mut st, ver, t)
+            0u64
+        }
+        OP_TP_FROM_INFO => tp_construct(mut st, ver, kind, t, a.arg(2u64))
+        OP_TP_GETCAT => tp_getcat(mut st, ver, kind, t, a.arg(1u64))
+        OP_TP_GETCAT80 => {
+            let c = locale_classic_ptr(mut st, 80u8)
+            tp_getcat(mut st, 80u8, kind, t, c)
+        }
+        OP_TP_INIT => {
+            tp_init(mut st, ver, t)
+            0u64
+        }
+        OP_TP_PUT => {
+            let direct = (aux & 4u16) != 0u16
+            if ver == 60u8 {
+                tp_put_one(mut st, 60u8, kind != KIND_CHAR, direct, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u16, a.arg(4u64), low_u8(a.arg(5u64)), low_u8(a.arg(6u64)))
+            } else {
+                tp_put_one(mut st, ver, kind != KIND_CHAR, direct, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), low_u16(a.arg(4u64)), a.arg(5u64), low_u8(a.arg(6u64)), low_u8(a.arg(7u64)))
+            }
+        }
+        OP_TP_RANGE => {
+            if ver == 60u8 {
+                tp_range(mut st, 60u8, kind, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u16, a.arg(4u64), a.arg(5u64), a.arg(6u64))
+            } else {
+                tp_range(mut st, ver, kind, t, a.arg(1u64), a.arg(2u64), a.arg(3u64), low_u16(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64))
+            }
+        }
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_op_misc(
+    mut st: MsvcpLocaleState, op: u16, ver: u8, a: Win64Args, xmm0: u64,
+) -> (u64, u64, bool) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let t = a.arg(0u64)
+    match op {
+        OP_CT_F32_INF => (0u64, 0x7F80_0000u64, true)
+        OP_CT_F32_ISINF => (if (low_u32(xmm0) & 0x7FFF_FFFFu32) == 0x7F80_0000u32 { 1u64 } else { 0u64 }, 0u64, false)
+        OP_CT_F32_ISNAN => (if (low_u32(xmm0) & 0x7FFF_FFFFu32) > 0x7F80_0000u32 { 1u64 } else { 0u64 }, 0u64, false)
+        OP_CT_F32_NAN => (0u64, if ver == 60u8 { 0xFFC0_0000u64 } else { 0x7FC0_0000u64 }, true)
+        OP_CT_F64_INF => (0u64, 0x7FF0_0000_0000_0000u64, true)
+        OP_CT_F64_ISINF => (if (xmm0 & 0x7FFF_FFFF_FFFF_FFFFu64) == 0x7FF0_0000_0000_0000u64 { 1u64 } else { 0u64 }, 0u64, false)
+        OP_CT_F64_ISNAN => (if (xmm0 & 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64 { 1u64 } else { 0u64 }, 0u64, false)
+        OP_CT_F64_NAN => (0u64, if ver == 60u8 { 0xFFF8_0000_0000_0000u64 } else { 0x7FF8_0000_0000_0000u64 }, true)
+        OP_LOCK_CTOR => {
+            lockit_init_kind(st, t, low_i32(a.arg(1u64)))
+            (t, 0u64, false)
+        }
+        OP_LOCK_DEF => {
+            lockit_init_kind(st, t, 0i32)
+            (0u64, 0u64, false)
+        }
+        OP_LOCK_DEF_CTOR => {
+            lockit_init_kind(st, t, 0i32)
+            (t, 0u64, false)
+        }
+        OP_LOCK_DTOR => {
+            if t != 0u64 { lock_leave(st, rd_i32(t) ?? 0i32) }
+            (0u64, 0u64, false)
+        }
+        OP_LOCK_INIT_ACQ => {
+            st.init_locks_refs = wrap_add_u64(st.init_locks_refs, 1u64)
+            (0u64, 0u64, false)
+        }
+        OP_LOCK_INIT_CTOR => {
+            st.init_locks_refs = wrap_add_u64(st.init_locks_refs, 1u64)
+            (t, 0u64, false)
+        }
+        OP_LOCK_INIT_REL => {
+            if st.init_locks_refs > 1u64 { st.init_locks_refs -= 1u64 }
+            (0u64, 0u64, false)
+        }
+        OP_LOCK_KIND => {
+            lockit_init_kind(st, t, low_i32(a.arg(1u64)))
+            (0u64, 0u64, false)
+        }
+        OP_LOCK_LOCK => {
+            lock_enter(st, low_i32(t))
+            (0u64, 0u64, false)
+        }
+        OP_LOCK_UNLOCK => {
+            lock_leave(st, low_i32(t))
+            (0u64, 0u64, false)
+        }
+        OP_STDEXT_MTX_DEL => {
+            stdext_mtx_delete(mut st, t)
+            (0u64, 0u64, false)
+        }
+        OP_STDEXT_MTX_LOCK => {
+            stdext_mtx_lock(t)
+            (0u64, 0u64, false)
+        }
+        OP_STDEXT_MTX_NEW => {
+            stdext_mtx_new(mut st, t)
+            (0u64, 0u64, false)
+        }
+        OP_STDEXT_MTX_UNLOCK => {
+            stdext_mtx_unlock(t)
+            (0u64, 0u64, false)
+        }
+        OP_SUP_ABORT => (sup_diag_abort(mut st, ver, t), 0u64, false)
+        OP_SUP_CANCELING => (if (MsvcpLocaleHost.current_canceling() ?? false) { 1u64 } else { 0u64 }, 0u64, false)
+        OP_SUP_CONT_CTOR => {
+            if t != 0u64 { wr_u64(t, 0u64) }
+            (t, 0u64, false)
+        }
+        OP_SUP_CONT_FIRST => {
+            let p = if t == 0u64 { 0u64 } else { rd_u64(t) ?? 0u64 }
+            (if p == 0u64 { 0u64 } else { p + 8u64 }, 0u64, false)
+        }
+        OP_SUP_CONT_SWAP => {
+            let o = a.arg(1u64)
+            if t != 0u64 && o != 0u64 && t != o {
+                let pa = rd_u64(t) ?? 0u64
+                let pb = rd_u64(o) ?? 0u64
+                wr_u64(t, pb)
+                wr_u64(o, pa)
+                if pa != 0u64 { wr_u64(pa, o) }
+                if pb != 0u64 { wr_u64(pb, t) }
+            }
+            (0u64, 0u64, false)
+        }
+        OP_SUP_DEBUG_MSG => (sup_debug_msg(mut st, ver, t, a.arg(1u64)), 0u64, false)
+        OP_SUP_FPZ => (dk_va(st, if ver == 80u8 { DK_FPZ80 } else { DK_FPZ90 }), 0u64, false)
+        OP_SUP_GET_NEWH => (st.new_handlers[newh_idx(ver)], 0u64, false)
+        OP_SUP_MTX_CTOR => {
+            if t != 0u64 {
+                stdext_mtx_new(mut st, t)
+                if (rd_u64(t) ?? 0u64) == 0u64 { throw_bad_alloc(mut st, ver) }
+            }
+            (t, 0u64, false)
+        }
+        OP_SUP_MTX_DTOR => {
+            if t != 0u64 { stdext_mtx_delete(mut st, rd_u64(t) ?? 0u64) }
+            (0u64, 0u64, false)
+        }
+        OP_SUP_MTX_LOCK => {
+            if t != 0u64 { stdext_mtx_lock(rd_u64(t) ?? 0u64) }
+            (0u64, 0u64, false)
+        }
+        OP_SUP_MTX_UNLOCK => {
+            if t != 0u64 { stdext_mtx_unlock(rd_u64(t) ?? 0u64) }
+            (0u64, 0u64, false)
+        }
+        OP_SUP_NEXT_ASYNC_ID => {
+            let i = rt_idx(ver)
+            let cur = st.async_ids[i]
+            st.async_ids[i] = wrap_add_u32(cur, 1u32)
+            (cur.to_u64(), 0u64, false)
+        }
+        OP_SUP_RESET_NEWH => (sup_set_new_handler(mut st, ver, 0u64), 0u64, false)
+        OP_SUP_RT_CTOR => {
+            let i = rt_idx(ver)
+            let id = st.runtime_ids[i]
+            st.runtime_ids[i] = wrap_add_i32(id, 2i32)
+            if t != 0u64 {
+                wr_u64(t, dk_va(st, DK_VT_RT_OBJ))
+                wr_i32(t + 8u64, id)
+            }
+            (t, 0u64, false)
+        }
+        OP_SUP_RT_CTOR_ID => {
+            if t != 0u64 {
+                wr_u64(t, dk_va(st, DK_VT_RT_OBJ))
+                wr_i32(t + 8u64, low_i32(a.arg(1u64)))
+            }
+            (t, 0u64, false)
+        }
+        OP_SUP_SET_NEWH => (sup_set_new_handler(mut st, ver, t), 0u64, false)
+        OP_SUP_THROW_STDEXT => (sup_throw_stdext(mut st, ver, t), 0u64, false)
+        OP_SUP_XFSOPEN => (MsvcpLocaleHost.wfsopen(t, a.arg(1u64), low_i32(a.arg(2u64))) ?? 0u64, 0u64, false)
+        _ => (0u64, 0u64, false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic vtable-thunk & helper-callback dispatchers (each `<= 64` arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_helper_cb(mut st: MsvcpLocaleState, hid: u32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    match hid {
+        HCB_RETRY_80 | HCB_RETRY_90 | HCB_RETRY_100 | HCB_RETRY_110 | HCB_RETRY_120 | HCB_RETRY_140 => sup_retry_new_handler(mut st, hid.to_u64())
+        HCB_RELEASE_REG80 => {
+            release_registered80(mut st)
+            0u64
+        }
+        HCB_CLEANUP60 => {
+            cleanup60(mut st)
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn dispatch_vthunk_direct(
+    mut st: MsvcpLocaleState, tid: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if tid < 64u32 { vthunk_a(mut st, tid, a0, a1, a2, a3, a4, a5) }
+    else if tid < 128u32 { vthunk_b(mut st, tid, a0, a1, a2, a3, a4, a5, a6, a7) }
+    else { vthunk_c(mut st, tid, a0, a1, a2, a3, a4, a5, a6, a7) }
+}
+
+priv fn vthunk_a(
+    mut st: MsvcpLocaleState, tid: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let fl = low_u32(a1)
+    let r: u64 = match tid {
+        VT_FB_DELETE => deleting_dtor_run(mut st, a0, fl, 8u64, DK_DTOR_NOOP)
+        VT_PURECALL_11 => {
+            record_abort(mut st, 110u8, "_purecall")
+            0u64
+        }
+        VT_PURECALL_14 => {
+            record_abort(mut st, 140u8, "_purecall")
+            0u64
+        }
+        VT_FACET_DELETE_14 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_14)
+        VT_FACET_INCREF_14 => {
+            facet_incref_14(st, a0)
+            0u64
+        }
+        VT_FACET_DECREF_14 => facet_decref_14(st, a0)
+        VT_FACET_DELETE_100 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_100)
+        VT_LOCIMP_DELETE_14 => deleting_dtor_run(mut st, a0, fl, 56u64, DK_DTOR_LOCIMP_14)
+        VT_LOCIMP_DELETE_60 => deleting_dtor_run(mut st, a0, fl, 72u64, DK_DTOR_LOCIMP_60)
+        VT_LOCIMP_DELETE_80 => deleting_dtor_run(mut st, a0, fl, 80u64, DK_DTOR_LOCIMP_80)
+        VT_LOCIMP_DELETE_90 => deleting_dtor_run(mut st, a0, fl, 80u64, DK_DTOR_LOCIMP_90)
+        VT_LOCIMP_DELETE_100 => deleting_dtor_run(mut st, a0, fl, 56u64, DK_DTOR_LOCIMP_100)
+        VT_RT_OBJ_ID => if a0 == 0u64 { 0u64 } else { i32_rax(rd_i32(a0 + 8u64) ?? 0i32) }
+        VT_CTYPE_BASE_DEL_14 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_14)
+        VT_CTYPE_CHAR_DEL_14 => deleting_dtor_run(mut st, a0, fl, 48u64, DK_DTOR_CTYPE_14)
+        VT_CTYPE_WIDE_DEL_14 => deleting_dtor_run(mut st, a0, fl, 96u64, DK_DTOR_CTYPE_14)
+        VT_CTYPE_BASE_DEL_100 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_100)
+        VT_CTYPE_CHAR_DEL_100 => deleting_dtor_run(mut st, a0, fl, 40u64, DK_DTOR_CTYPE_100)
+        VT_CTYPE_WIDE_DEL_100 => deleting_dtor_run(mut st, a0, fl, 48u64, DK_DTOR_CTYPE_100)
+        VT_CTYPE_C_TOLOWER_14 => ctype_case_range(140u8, false, false, a0, a1, a2)
+        VT_CTYPE_C_TOLOWER_CH_14 => ctype_case_ch(140u8, false, false, a0, low_u16(a1))
+        VT_CTYPE_C_TOUPPER_14 => ctype_case_range(140u8, false, true, a0, a1, a2)
+        VT_CTYPE_C_TOUPPER_CH_14 => ctype_case_ch(140u8, false, true, a0, low_u16(a1))
+        VT_CTYPE_C_WIDEN => ctype_char_widen_do(a1, a2, a3)
+        VT_CTYPE_C_WIDEN_CH => low_u8(a1).to_u64()
+        VT_CTYPE_C_NARROW => ctype_char_widen_do(a1, a2, a4)
+        VT_CTYPE_C_NARROW_CH => low_u8(a1).to_u64()
+        VT_CTYPE_C_WIDEN_S => ctype_char_widen_s_do(mut st, a1, a2, a3, a4)
+        VT_CTYPE_C_NARROW_S => ctype_char_widen_s_do(mut st, a1, a2, a4, a5)
+        VT_CTYPE_W_IS => ctype_wide_do_is(a1, a2, a3)
+        VT_CTYPE_W_IS_CH => if (ctype1_unit(low_u16(a2)) & low_u16(a1)) != 0u16 { 1u64 } else { 0u64 }
+        VT_CTYPE_W_SCAN_IS_14 => ctype_wide_do_scan(mut st, 140u8, a0, low_u16(a1), a2, a3, true)
+        VT_CTYPE_W_SCAN_NOT_14 => ctype_wide_do_scan(mut st, 140u8, a0, low_u16(a1), a2, a3, false)
+        VT_CTYPE_W_TOLOWER_14 => ctype_case_range(140u8, true, false, a0, a1, a2)
+        VT_CTYPE_W_TOLOWER_CH_14 => ctype_case_ch(140u8, true, false, a0, low_u16(a1))
+        VT_CTYPE_W_TOUPPER_14 => ctype_case_range(140u8, true, true, a0, a1, a2)
+        VT_CTYPE_W_TOUPPER_CH_14 => ctype_case_ch(140u8, true, true, a0, low_u16(a1))
+        VT_CTYPE_W_WIDEN_14 => ctype_wide_widen_do(mut st, 140u8, a0, a1, a2, a3)
+        VT_CTYPE_W_WIDEN_CH_14 => ctype_wide_widen_ch_do(mut st, 140u8, a0, low_u8(a1)).to_u64()
+        VT_CTYPE_W_NARROW_14 => ctype_wide_narrow_do(mut st, 140u8, a0, a1, a2, low_u8(a3), a4)
+        VT_CTYPE_W_NARROW_CH_14 => ctype_wide_narrow_ch_do(mut st, 140u8, a0, low_u16(a1), low_u8(a2)).to_u64()
+        VT_CTYPE_C_TOLOWER_100 => ctype_case_range(100u8, false, false, a0, a1, a2)
+        VT_CTYPE_C_TOLOWER_CH_100 => ctype_case_ch(100u8, false, false, a0, low_u16(a1))
+        VT_CTYPE_C_TOUPPER_100 => ctype_case_range(100u8, false, true, a0, a1, a2)
+        VT_CTYPE_C_TOUPPER_CH_100 => ctype_case_ch(100u8, false, true, a0, low_u16(a1))
+        VT_CTYPE_W_SCAN_IS_100 => ctype_wide_do_scan(mut st, 100u8, a0, low_u16(a1), a2, a3, true)
+        VT_CTYPE_W_SCAN_NOT_100 => ctype_wide_do_scan(mut st, 100u8, a0, low_u16(a1), a2, a3, false)
+        VT_CTYPE_W_TOLOWER_100 => ctype_case_range(100u8, true, false, a0, a1, a2)
+        VT_CTYPE_W_TOLOWER_CH_100 => ctype_case_ch(100u8, true, false, a0, low_u16(a1))
+        VT_CTYPE_W_TOUPPER_100 => ctype_case_range(100u8, true, true, a0, a1, a2)
+        VT_CTYPE_W_TOUPPER_CH_100 => ctype_case_ch(100u8, true, true, a0, low_u16(a1))
+        VT_CTYPE_W_WIDEN_100 => ctype_wide_widen_do(mut st, 100u8, a0, a1, a2, a3)
+        VT_CTYPE_W_WIDEN_CH_100 => ctype_wide_widen_ch_do(mut st, 100u8, a0, low_u8(a1)).to_u64()
+        VT_CTYPE_W_NARROW_100 => ctype_wide_narrow_do(mut st, 100u8, a0, a1, a2, low_u8(a3), a4)
+        VT_CTYPE_W_NARROW_CH_100 => ctype_wide_narrow_ch_do(mut st, 100u8, a0, low_u16(a1), low_u8(a2)).to_u64()
+        VT_CTYPE_W_WIDEN_S_80 => ctype_wide_widen_s_do(mut st, 80u8, a0, a1, a2, a3, a4)
+        VT_CTYPE_W_NARROW_S_80 => ctype_wide_narrow_s_do(mut st, 80u8, a0, a1, a2, low_u8(a3), a4, a5)
+        VT_CTYPE_W_WIDEN_S_90 => ctype_wide_widen_s_do(mut st, 90u8, a0, a1, a2, a3, a4)
+        VT_CTYPE_W_NARROW_S_90 => ctype_wide_narrow_s_do(mut st, 90u8, a0, a1, a2, low_u8(a3), a4, a5)
+        VT_CVT_DEL_PLAIN_14 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_14)
+        VT_CVT_DEL_WIDE_14 => deleting_dtor_run(mut st, a0, fl, 0x40u64, DK_DTOR_FACET_14)
+        VT_CVT_DEL_UTF_14 => deleting_dtor_run(mut st, a0, fl, 24u64, DK_DTOR_FACET_14)
+        VT_CVT_DEL_PLAIN_100 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_100)
+        VT_CVT_DEL_WIDE_100 => deleting_dtor_run(mut st, a0, fl, 24u64, DK_DTOR_FACET_100)
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn vthunk_b(
+    mut st: MsvcpLocaleState, tid: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let fl = low_u32(a1)
+    let r: u64 = match tid {
+        VT_CVT_DO_FALSE | VT_CVT_DO_VAR => 0u64
+        VT_CVT_DO_TRUE | VT_CVT_DO_ONE => 1u64
+        VT_CVT_WIDE_MAX_5 => 5u64
+        VT_CVT_DO_NOCONV => i32_rax(cvt_finish_shift(a2, a4, CVT_NOCONV))
+        VT_CVT_DO_SHIFT => i32_rax(cvt_finish_shift(a2, a4, CVT_OK))
+        VT_CVT_CHAR_COPY => i32_rax(cvt_char_copy(a2, a4, a5, a7))
+        VT_CVT_CHAR_LEN => i32_rax(cvt_char_length(a2, a3, a4))
+        VT_CVT_W_MAX_14 => if a0 == 0u64 { 0u64 } else { (rd_u32(a0 + 20u64) ?? 0u32).to_u64() }
+        VT_CVT_W_ENC_14 => if a0 != 0u64 && (rd_u32(a0 + 20u64) ?? 0u32) == 1u32 { 1u64 } else { 0u64 }
+        VT_CVT_W_IN_14 => i32_rax(cvt_wide_in_14(mut st, a0, a2, a3, a4, a5, a6, a7))
+        VT_CVT_W_OUT_14 => i32_rax(cvt_wide_out_14(mut st, a0, a2, a3, a4, a5, a6, a7))
+        VT_CVT_W_UNSHIFT_14 => i32_rax(cvt_wide_unshift_14(mut st, a0, a2, a3, a4))
+        VT_CVT_W_LEN_14 => i32_rax(cvt_wide_length_14(mut st, a0, a2, a3, a4))
+        VT_CVT_U16_MAX => {
+            let m = utf_flags(a0)
+            i32_rax(if (m & UTF_CONSUME_HEADER) != 0u32 { 9i32 } else if (m & UTF_GEN_HEADER) != 0u32 { 7i32 } else { 6i32 })
+        }
+        VT_CVT_U16_IN => i32_rax(cvt_utf16_in(a0, a1, a2, a3, a4, a5, a6, a7))
+        VT_CVT_U16_OUT => i32_rax(cvt_utf16_out(a0, a1, a2, a3, a4, a5, a6, a7))
+        VT_CVT_U16_UNSHIFT => i32_rax(cvt_finish_shift(a2, a4, if a1 == 0u64 || (rd_u16(a1) ?? 0u16) > 1u16 { CVT_ERROR } else { CVT_OK }))
+        VT_CVT_U16_LEN => i32_rax(cvt_utf_length(mut st, false, a0, a1, a2, a3, a4))
+        VT_CVT_U32_MAX => i32_rax(if (utf_flags(a0) & (UTF_CONSUME_HEADER | UTF_GEN_HEADER)) != 0u32 { 9i32 } else { 6i32 })
+        VT_CVT_U32_ENC => i32_rax(if (utf_flags(a0) & (UTF_CONSUME_HEADER | UTF_GEN_HEADER)) != 0u32 { -1i32 } else { 0i32 })
+        VT_CVT_U32_IN => i32_rax(cvt_utf32_in(a0, a1, a2, a3, a4, a5, a6, a7))
+        VT_CVT_U32_OUT => i32_rax(cvt_utf32_out(a0, a1, a2, a3, a4, a5, a6, a7))
+        VT_CVT_U32_LEN => i32_rax(cvt_utf_length(mut st, true, a0, a1, a2, a3, a4))
+        VT_CVT_LEG_IN_100 => i32_rax(cvt_leg_in(mut st, true, a0, a1, a2, a3, a4, a5, a6, a7))
+        VT_CVT_LEG_OUT_100 => i32_rax(cvt_leg_out(mut st, true, a0, a2, a3, a4, a5, a6, a7))
+        VT_CVT_LEG_LEN_100 => i32_rax(cvt_leg_length(mut st, true, a0, a1, a2, a3, a4))
+        VT_CVT_LEG_IN_110 => i32_rax(cvt_leg_in(mut st, false, a0, a1, a2, a3, a4, a5, a6, a7))
+        VT_CVT_LEG_OUT_110 => i32_rax(cvt_leg_out(mut st, false, a0, a2, a3, a4, a5, a6, a7))
+        VT_CVT_LEG_LEN_110 => i32_rax(cvt_leg_length(mut st, false, a0, a1, a2, a3, a4))
+        VT_CVT_LEG_LEN_60 => i32_rax(cvt_do_length60(mut st, a0, a1, a2, a3, a4))
+        VT_COL_DEL_24 => deleting_dtor_run(mut st, a0, fl, 24u64, DK_DTOR_FACET_100)
+        VT_COL_DEL_32 => deleting_dtor_run(mut st, a0, fl, 32u64, DK_DTOR_FACET_14)
+        VT_COL_HASH_D => i32_rax(col_do_hash(false, a1, a2))
+        VT_COL_HASH_W => i32_rax(col_do_hash(true, a1, a2))
+        VT_COL_CMP_60_D => i32_rax(col_do_compare(60u8, false, a0, a1, a2, a3, a4))
+        VT_COL_CMP_60_W => i32_rax(col_do_compare(60u8, true, a0, a1, a2, a3, a4))
+        VT_COL_CMP_110_D => i32_rax(col_do_compare(110u8, false, a0, a1, a2, a3, a4))
+        VT_COL_CMP_110_W => i32_rax(col_do_compare(110u8, true, a0, a1, a2, a3, a4))
+        VT_COL_XFRM_60_D => col_do_transform(mut st, 60u8, false, a0, a1, a2, a3)
+        VT_COL_XFRM_60_W => col_do_transform(mut st, 60u8, true, a0, a1, a2, a3)
+        VT_COL_XFRM_80_D => col_do_transform(mut st, 80u8, false, a0, a1, a2, a3)
+        VT_COL_XFRM_80_W => col_do_transform(mut st, 80u8, true, a0, a1, a2, a3)
+        VT_COL_XFRM_90_D => col_do_transform(mut st, 90u8, false, a0, a1, a2, a3)
+        VT_COL_XFRM_90_W => col_do_transform(mut st, 90u8, true, a0, a1, a2, a3)
+        VT_COL_XFRM_100_D => col_do_transform(mut st, 100u8, false, a0, a1, a2, a3)
+        VT_COL_XFRM_100_W => col_do_transform(mut st, 100u8, true, a0, a1, a2, a3)
+        VT_COL_XFRM_110_D => col_do_transform(mut st, 110u8, false, a0, a1, a2, a3)
+        VT_COL_XFRM_110_W => col_do_transform(mut st, 110u8, true, a0, a1, a2, a3)
+        VT_COL_XFRM_140_D => col_do_transform(mut st, 140u8, false, a0, a1, a2, a3)
+        VT_COL_XFRM_140_W => col_do_transform(mut st, 140u8, true, a0, a1, a2, a3)
+        VT_NP_DEL_100 => deleting_dtor_run(mut st, a0, fl, 48u64, DK_DTOR_NUMPUNCT_100)
+        VT_NP_DEL_14 => deleting_dtor_run(mut st, a0, fl, 48u64, DK_DTOR_NUMPUNCT_14)
+        VT_NP_DEC_D => if a0 == 0u64 { 0u64 } else { (rd_u8(a0 + NP_OFF_DEC) ?? 0u8).to_u64() }
+        VT_NP_DEC_W => if a0 == 0u64 { 0u64 } else { (rd_u16(a0 + NP_OFF_DEC) ?? 0u16).to_u64() }
+        VT_NP_THOU_D => if a0 == 0u64 { 0u64 } else { (rd_u8(a0 + NP_OFF_DEC + 1u64) ?? 0u8).to_u64() }
+        VT_NP_THOU_W => if a0 == 0u64 { 0u64 } else { (rd_u16(a0 + NP_OFF_DEC + 2u64) ?? 0u16).to_u64() }
+        VT_NP_GRP_14 => np_do_text(mut st, 140u8, 3u64, false, a0, a1)
+        VT_NP_FALSE_14_D => np_do_text(mut st, 140u8, 4u64, false, a0, a1)
+        VT_NP_FALSE_14_W => np_do_text(mut st, 140u8, 4u64, true, a0, a1)
+        VT_NP_TRUE_14_D => np_do_text(mut st, 140u8, 5u64, false, a0, a1)
+        VT_NP_TRUE_14_W => np_do_text(mut st, 140u8, 5u64, true, a0, a1)
+        VT_NP_GRP_60 => np_do_text(mut st, 60u8, 3u64, false, a0, a1)
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv fn vthunk_c(
+    mut st: MsvcpLocaleState, tid: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let fl = low_u32(a1)
+    let r: u64 = match tid {
+        VT_NP_FALSE_60_D => np_do_text(mut st, 60u8, 4u64, false, a0, a1)
+        VT_NP_FALSE_60_W => np_do_text(mut st, 60u8, 4u64, true, a0, a1)
+        VT_NP_TRUE_60_D => np_do_text(mut st, 60u8, 5u64, false, a0, a1)
+        VT_NP_TRUE_60_W => np_do_text(mut st, 60u8, 5u64, true, a0, a1)
+        VT_NP_GRP_80 => np_do_text(mut st, 80u8, 3u64, false, a0, a1)
+        VT_NP_FALSE_80_D => np_do_text(mut st, 80u8, 4u64, false, a0, a1)
+        VT_NP_FALSE_80_W => np_do_text(mut st, 80u8, 4u64, true, a0, a1)
+        VT_NP_TRUE_80_D => np_do_text(mut st, 80u8, 5u64, false, a0, a1)
+        VT_NP_TRUE_80_W => np_do_text(mut st, 80u8, 5u64, true, a0, a1)
+        VT_NP_GRP_90 => np_do_text(mut st, 90u8, 3u64, false, a0, a1)
+        VT_NP_FALSE_90_D => np_do_text(mut st, 90u8, 4u64, false, a0, a1)
+        VT_NP_FALSE_90_W => np_do_text(mut st, 90u8, 4u64, true, a0, a1)
+        VT_NP_TRUE_90_D => np_do_text(mut st, 90u8, 5u64, false, a0, a1)
+        VT_NP_TRUE_90_W => np_do_text(mut st, 90u8, 5u64, true, a0, a1)
+        VT_NP_GRP_100 => np_do_text(mut st, 100u8, 3u64, false, a0, a1)
+        VT_NP_FALSE_100_D => np_do_text(mut st, 100u8, 4u64, false, a0, a1)
+        VT_NP_FALSE_100_W => np_do_text(mut st, 100u8, 4u64, true, a0, a1)
+        VT_NP_TRUE_100_D => np_do_text(mut st, 100u8, 5u64, false, a0, a1)
+        VT_NP_TRUE_100_W => np_do_text(mut st, 100u8, 5u64, true, a0, a1)
+        VT_TP_DEL_24_14 | VT_TP_DEL_24_11 => deleting_dtor_run(mut st, a0, fl, 24u64, DK_DTOR_TP_14)
+        VT_TP_DEL_32 => deleting_dtor_run(mut st, a0, fl, 32u64, DK_DTOR_TP_100)
+        VT_TP_PUT_14_D => tp_put_one(mut st, 140u8, false, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_14_W => tp_put_one(mut st, 140u8, true, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_60_D => tp_put_one(mut st, 60u8, false, true, a0, a1, a2, a3, 0u16, a4, low_u8(a5), low_u8(a6))
+        VT_TP_PUT_60_W => tp_put_one(mut st, 60u8, true, true, a0, a1, a2, a3, 0u16, a4, low_u8(a5), low_u8(a6))
+        VT_TP_PUT_80_D => tp_put_one(mut st, 80u8, false, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_80_W => tp_put_one(mut st, 80u8, true, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_90_D => tp_put_one(mut st, 90u8, false, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_90_W => tp_put_one(mut st, 90u8, true, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_100_D => tp_put_one(mut st, 100u8, false, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_100_W => tp_put_one(mut st, 100u8, true, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_110_D => tp_put_one(mut st, 110u8, false, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_110_W => tp_put_one(mut st, 110u8, true, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_120_D => tp_put_one(mut st, 120u8, false, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_TP_PUT_120_W => tp_put_one(mut st, 120u8, true, true, a0, a1, a2, a3, low_u16(a4), a5, low_u8(a6), low_u8(a7))
+        VT_MSG_DEL_100 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_100)
+        VT_MSG_DEL_14 => deleting_dtor_run(mut st, a0, fl, 16u64, DK_DTOR_FACET_14)
+        VT_MSG_DO_OPEN => i32_rax(-1i32)
+        VT_MSG_DO_CLOSE => 0u64
+        VT_MSG_GET_60_D => msg_do_get(mut st, 60u8, false, a1, a5)
+        VT_MSG_GET_60_W => msg_do_get(mut st, 60u8, true, a1, a5)
+        VT_MSG_GET_80_D => msg_do_get(mut st, 80u8, false, a1, a5)
+        VT_MSG_GET_80_W => msg_do_get(mut st, 80u8, true, a1, a5)
+        VT_MSG_GET_90_D => msg_do_get(mut st, 90u8, false, a1, a5)
+        VT_MSG_GET_90_W => msg_do_get(mut st, 90u8, true, a1, a5)
+        VT_MSG_GET_100_D => msg_do_get(mut st, 100u8, false, a1, a5)
+        VT_MSG_GET_100_W => msg_do_get(mut st, 100u8, true, a1, a5)
+        VT_MSG_GET_110_D => msg_do_get(mut st, 110u8, false, a1, a5)
+        VT_MSG_GET_110_W => msg_do_get(mut st, 110u8, true, a1, a5)
+        VT_MSG_GET_140_D => msg_do_get(mut st, 140u8, false, a1, a5)
+        VT_MSG_GET_140_W => msg_do_get(mut st, 140u8, true, a1, a5)
+        _ => return .None
+    }
+    .Some(r)
+}

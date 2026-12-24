@@ -1,0 +1,1216 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/{locale.rs,locks.rs,support.rs,ctype.rs,codecvt.rs}.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,string.c,misc.c,details.c,msvcp90.h,msvcp_main.c},
+// copyright 2010 Piotr Caban for CodeWeavers, 2016 Daniel Lehman.
+
+/// Core types, constants, `MsvcpLocaleHost` service, `MsvcpLocaleLinks`,
+/// owned `MsvcpLocaleState`, and unaligned-safe guest-memory / lock / CRT
+/// helpers for `win32_msvcp_locale`.
+///
+/// All mutable state resides inside `MsvcpLocaleState` (zero new
+/// `port_guest_mem` TLS or process-global slots) and is released idempotently
+/// by `MsvcpLocaleState.destroy()`.
+namespace win32_msvcp_locale
+
+/// Package ABI contract version for `win32_msvcp_locale`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL names registered by `win32_msvcp_locale`.
+pub const MSVCP140_DLL: str = win32_msvcp.MSVCP140_DLL
+pub const MSVCP_WIN_DLL: str = win32_msvcp.MSVCP_WIN_DLL
+pub const MSVCP60_DLL: str = win32_msvcp.MSVCP60_DLL
+pub const MSVCP80_DLL: str = win32_msvcp.MSVCP80_DLL
+pub const MSVCP90_DLL: str = win32_msvcp.MSVCP90_DLL
+pub const MSVCP100_DLL: str = win32_msvcp.MSVCP100_DLL
+pub const MSVCP110_DLL: str = win32_msvcp.MSVCP110_DLL
+pub const MSVCP120_DLL: str = win32_msvcp.MSVCP120_DLL
+
+/// Numeric DLL index (`0..8`) matching bit positions in `DLL_MASK_*`.
+pub const DLL_IDX_MSVCP140: u8 = 0
+pub const DLL_IDX_MSVCP_WIN: u8 = 1
+pub const DLL_IDX_MSVCP60: u8 = 2
+pub const DLL_IDX_MSVCP80: u8 = 3
+pub const DLL_IDX_MSVCP90: u8 = 4
+pub const DLL_IDX_MSVCP100: u8 = 5
+pub const DLL_IDX_MSVCP110: u8 = 6
+pub const DLL_IDX_MSVCP120: u8 = 7
+pub const DLL_COUNT: u64 = 8
+
+/// Default synthetic `FnPtr` base for `win32_msvcp_locale` (`"MSL"`, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_4C00_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = win32_msvcp.DISPATCH_STRIDE
+/// Exclusive upper bound of the default exported `FnPtr` dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic vtable-method thunk base inside the `"MSL"` 16 MiB band (stride 16).
+pub const VTHUNK_BASE: u64 = 0xFFFF_4D53_4C10_0000
+/// Exclusive upper bound of synthetic vtable-method thunks.
+pub const VTHUNK_END: u64 = VTHUNK_BASE + (VTHUNK_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic CRT/atexit helper callback base inside the `"MSL"` 16 MiB band (stride 16).
+pub const HELPER_CB_BASE: u64 = 0xFFFF_4D53_4C20_0000
+/// Exclusive upper bound of helper callback tokens.
+pub const HELPER_CB_END: u64 = HELPER_CB_BASE + (HELPER_CB_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = win32_msvcp.WIN64_HOST_CALL_STACK_OFFSET
+
+/// Contiguous byte size of `MsvcpLocaleState`'s data/RTTI slab (`128 KiB`).
+pub const DATA_SLAB_BYTES: u64 = 128 * 1024
+priv const INITIAL_HEAP_BYTES: u64 = 512 * 1024
+priv const MAX_SCAN: u64 = 64 * 1024 * 1024
+priv const MAX_SPAN: u64 = 0x7FFF_FFFFu64
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+
+/// MSVC `ctype` / `wctype` classification bits (`<ctype.h>` / `ucrt/string.rs`).
+pub const CT_UPPER: u16 = 0x0001u16
+pub const CT_LOWER: u16 = 0x0002u16
+pub const CT_DIGIT: u16 = 0x0004u16
+pub const CT_SPACE: u16 = 0x0008u16
+pub const CT_PUNCT: u16 = 0x0010u16
+pub const CT_CONTROL: u16 = 0x0020u16
+pub const CT_BLANK: u16 = 0x0040u16
+pub const CT_HEX: u16 = 0x0080u16
+pub const CT_ALPHA: u16 = 0x0100u16
+pub const C1_DEFINED: u16 = 0x0200u16
+pub const CT_LEADBYTE: u16 = 0x8000u16
+
+/// Character specialization tag matching `locale::Kind`.
+pub const KIND_CHAR: u8 = 0
+pub const KIND_WIDE: u8 = 1
+pub const KIND_SHORT: u8 = 2
+
+/// External facet family identifiers queried via `MsvcpLocaleHost.make_external_facet`.
+pub const EXT_FACET_NUM_GET: u8 = 0
+pub const EXT_FACET_NUM_PUT: u8 = 1
+pub const EXT_FACET_MONEY_GET: u8 = 2
+pub const EXT_FACET_MONEY_PUT: u8 = 3
+pub const EXT_FACET_MONEYPUNCT: u8 = 4
+pub const EXT_FACET_MONEYPUNCT_INTL: u8 = 5
+pub const EXT_FACET_TIME_GET: u8 = 6
+
+/// `_Locimp` fixed prefix offsets (bytes).
+priv const IMP_OFF_VTABLE: u64 = 0x00
+priv const IMP_OFF_REFS: u64 = 0x08
+priv const IMP_OFF_FACETS: u64 = 0x10
+priv const IMP_OFF_COUNT: u64 = 0x18
+priv const IMP_OFF_MASK: u64 = 0x20
+priv const IMP_OFF_TRANSPARENT: u64 = 0x24
+priv const IMP_OFF_NAME: u64 = 0x28
+
+/// `errno` constants reused from `win32_crt`.
+priv const ERR_ENOMEM: i32 = win32_crt.ENOMEM
+priv const ERR_EINVAL: i32 = win32_crt.EINVAL
+priv const ERR_ERANGE: i32 = win32_crt.ERANGE
+priv const ERR_EILSEQ: i32 = win32_crt.EILSEQ
+
+/// Map DLL index `0..8` to its canonical lowercase filename.
+pub fn dll_name_for_index(idx: u8) -> str {
+    match idx {
+        0u8 => MSVCP140_DLL
+        1u8 => MSVCP_WIN_DLL
+        2u8 => MSVCP60_DLL
+        3u8 => MSVCP80_DLL
+        4u8 => MSVCP90_DLL
+        5u8 => MSVCP100_DLL
+        6u8 => MSVCP110_DLL
+        7u8 => MSVCP120_DLL
+        _ => MSVCP140_DLL
+    }
+}
+
+/// Map DLL index `0..8` to its bitmask in `DLL_MASK_*`.
+pub fn dll_mask_for_index(idx: u8) -> u8 {
+    if idx >= 8u8 { return 0u8 }
+    (1u8) << idx
+}
+
+/// Errors returned while constructing `MsvcpLocaleState`.
+@derive(Copy, Eq, Show)
+pub enum LocaleError {
+    OutOfMemory
+    SyncInitFailed { pub cause: win32_rt_base.SyncError }
+    HeapInitFailed { pub cause: win32_rt_base.HeapError }
+}
+
+/// Errors returned by `register_exports_at` / `register_fn_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Exported `DataPtr` record matching `win32_msvcp.MsvcpDataExport`.
+@derive(Eq, Show)
+pub struct LocaleDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Optional shared `DataPtr` VAs supplied by `port-runner` so
+/// `win32_msvcp_locale` aliases `win32_msvcp`'s 23 pre-allocated `locale::id`
+/// slots, `type_info` vftable, and `_purecall` entries without duplicating them.
+@derive(Default, Eq, Show)
+pub struct MsvcpLocaleLinks {
+    /// Initial value written to `LOCALE_ID_CNT` (`0` = default `8`, or `24` when `id_aliases` is populated).
+    pub initial_id_cnt: u32 = 0
+    /// Optional `??_7type_info@@6B@` VA stamped into every RTTI `TypeDescriptor`.
+    pub type_info_vftable: u64 = 0
+    /// Optional `msvcr120!_purecall` VA for VC11/12 `_Facet_base` slots 1..2 (`0` = use `VT_PURECALL_11`).
+    pub purecall_vc11_va: u64 = 0
+    /// Optional `vcruntime140!_purecall` VA for VC14 `_Facet_base` slots 1..2 (`0` = use `VT_PURECALL_14`).
+    pub purecall_vc14_va: u64 = 0
+    /// Optional map of mangled `locale::id` symbol name -> existing guest VA (e.g. from `win32_msvcp.msvcp_data_exports`).
+    pub id_aliases: Map<str, u64> = Map.new()
+}
+
+/// Populate `MsvcpLocaleLinks` from `win32_msvcp.msvcp_data_exports(msvcp)`.
+pub fn MsvcpLocaleLinks.from_msvcp_data(data: [win32_msvcp.MsvcpDataExport]) -> MsvcpLocaleLinks {
+    let aliases: Map<str, u64> = Map.new()
+    for i in 0u64..data.len() {
+        let d = data[i]
+        if d.dll == MSVCP140_DLL && d.name.starts_with("?id@") {
+            aliases.insert(d.name.clone(), d.va)
+        }
+    }
+    let init_cnt: u32 = if aliases.is_empty() { 8u32 } else { 24u32 }
+    MsvcpLocaleLinks {
+        initial_id_cnt: init_cnt
+        type_info_vftable: 0u64
+        purecall_vc11_va: 0u64
+        purecall_vc14_va: 0u64
+        id_aliases: move aliases
+    }
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall` (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register state.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` directly from an explicit 5th-arg stack slot pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    let rsp = if stack_args_va >= WIN64_HOST_CALL_STACK_OFFSET {
+        stack_args_va - WIN64_HOST_CALL_STACK_OFFSET
+    } else {
+        0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the 0-based Win64 argument (`4 + k` reads `[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Low 64 bits of Win64 volatile floating-point argument register `XMM0` (used by `ctraits`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0
+}
+
+/// Construct `Win64XmmArgs` from `XMM0` low 64 bits.
+pub fn Win64XmmArgs.new(xmm0: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0 }
+}
+
+/// Structured outcome produced by `win32_msvcp_locale` exports and vtable thunks.
+@derive(Eq, Show)
+pub enum LocaleOutcome {
+    /// Normal return (`RAX`, or `XMM0` when `DispatchResult.returns_xmm0` is `true`).
+    Return(u64)
+    /// MSVC C++ exception requested (e.g. `std::runtime_error("bad locale name")`, `bad_alloc`, `length_error`, `out_of_range`).
+    Throw { pub ver: u8, pub kind: str, pub msg: str }
+    /// Fatal CRT termination (`_Rng_abort`, `_Thrd_abort`, `_Debug_message`, `_Throw`, `_purecall`).
+    Abort { pub ver: u8, pub msg: str }
+    /// Unwired host dependency.
+    Unsupported { pub symbol: str }
+}
+
+/// Dispatch result carrying `outcome` plus optional `XMM0` return bits for `ctraits`.
+@derive(Eq, Show)
+pub struct DispatchResult {
+    pub outcome: LocaleOutcome
+    pub xmm0: u64 = 0
+    pub returns_xmm0: bool = false
+}
+
+/// Optional host hook decoupling `win32_msvcp_locale` from `port-runner`,
+/// `win32-crt`, `win32-kernel32` NLS, `win32-msvcp` streams, and
+/// `win32-msvcp-numeric` facets.
+///
+/// Defaults to `MsvcpLocaleHost.Unavailable`, which falls back to
+/// `MsvcpLocaleState`'s internal `GuestHeap`, classic C-locale + UTF-8 tables,
+/// and direct `basic_streambuf` buffer fast paths, failing closed on missing
+/// guest callbacks or non-C/non-UTF-8 codepages.
+pub service MsvcpLocaleHost default MsvcpLocaleHost.Unavailable {
+    /// Allocate `bytes` on the guest CRT/process heap (`0` = fall back to `state.heap`).
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    /// Resize `ptr` to `new_size` (`0` = failure).
+    fn heap_realloc(ptr: u64, new_size: u64, zero: bool) -> u64
+    /// Free `ptr` returned by `heap_alloc`. Returns `true` if handled.
+    fn heap_free(ptr: u64) -> bool
+    /// Return allocation size in bytes for `ptr`, or `.None` if unknown.
+    fn heap_size(ptr: u64) -> Option<u64>
+    /// Invoke a Win64 guest function with up to 8 GPR/stack arguments.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    /// Read/write CRT `errno`.
+    fn get_errno() -> i32
+    fn set_errno(code: i32)
+    /// CRT `setlocale(category, name_va)` (`name_va == 0` queries). Returns guest C-string VA or `0` on failure.
+    fn setlocale(category: i32, name_va: u64) -> Option<u64>
+    /// Active CRT `LC_CTYPE` codepage, `LC_COLLATE` codepage, `MB_CUR_MAX`, C-locale flag, and LCID for category.
+    fn lc_codepage() -> Option<u32>
+    fn lc_collate_cp() -> Option<u32>
+    fn mb_cur_max() -> Option<u32>
+    fn is_c_locale() -> Option<bool>
+    fn lc_lcid(category: u32) -> Option<u32>
+    fn lc_locale_name(category: u32) -> Option<u64>
+    fn pctype_ptr() -> Option<u64>
+    fn localeconv_ptr() -> Option<u64>
+    fn ismbblead(b: u32) -> Option<bool>
+    /// NLS codepage helpers for non-C / non-UTF-8 codepages (`.None` = unsupported).
+    fn valid_cp(page: u32) -> Option<bool>
+    fn is_dbcs_lead_byte(page: u32, b: u8) -> Option<bool>
+    fn decode_cp(page: u32, src: [u8], strict: bool) -> Option<Vec<u16>>
+    fn encode_cp(page: u32, wc: u16) -> Option<Vec<u8>>
+    fn ctype1_wide(ch: u16) -> Option<u16>
+    fn case_map_wide(page: u32, locale_va: u64, ch: u16, upper: bool) -> Option<u16>
+    /// CRT `_Getdays`/`_Getmonths`/`_W_Getdays`/`_W_Getmonths`/`_Gettnames`/`_W_Gettnames`/`_Getdateorder`.
+    fn crt_getdays(wide: bool) -> Option<u64>
+    fn crt_getmonths(wide: bool) -> Option<u64>
+    fn crt_gettnames(ver: u8, wide: bool) -> Option<u64>
+    fn crt_getdateorder() -> Option<i32>
+    /// CRT `_set_new_handler` / `_crt_atexit` / VC80 startup wrapup / `_wfsopen` / `is_current_task_group_canceling`.
+    fn set_crt_new_handler(wrapper_va: u64)
+    fn register_atexit(fn_va: u64) -> bool
+    fn register_vc80_wrapup(fn_va: u64) -> bool
+    fn write_stderr(text_va: u64, newline: bool)
+    fn wfsopen(name_va: u64, mode_va: u64, share: i32) -> Option<u64>
+    fn current_canceling() -> Option<bool>
+    /// Sibling `win32-msvcp-numeric` facet factory for `_Locimp::_Makeloc` (`.None` = unwired, `.Some(0)` = OOM).
+    fn make_external_facet(ver: u8, family: u8, kind: u8, src_loc_va: u64) -> Option<u64>
+    /// Sibling `basic_filebuf::install_facet` for VC8/9 `?_Initcvt`. Returns `true` if handled.
+    fn filebuf_install_cvt(ver: u8, buf_va: u64, cvt_va: u64, noconv: bool) -> bool
+    /// Optional non-C locale collation (`CompareStringEx` -> `-1/0/1`, `LCMapStringEx(LCMAP_SORTKEY)`).
+    fn compare_wide(locale_va: u64, a: [u16], b: [u16]) -> Option<i32>
+    fn sortkey_wide(locale_va: u64, src: [u16]) -> Option<Vec<u8>>
+    /// Optional non-C CRT `_Strftime` / `_Wcsftime` delegation for a `_Timevec` snapshot.
+    fn format_time(ver: u8, wide: bool, names_va: u64, tm_va: u64, spec: u8, modifier: u8) -> Option<Vec<u16>>
+}
+
+/// Fail-closed default `MsvcpLocaleHost` used when no runner is attached.
+pub layer MsvcpLocaleHost.Unavailable: MsvcpLocaleHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _new_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn get_errno() -> i32 { 0i32 }
+    fn set_errno(_code: i32) {}
+    fn setlocale(_category: i32, _name_va: u64) -> Option<u64> { .None }
+    fn lc_codepage() -> Option<u32> { .None }
+    fn lc_collate_cp() -> Option<u32> { .None }
+    fn mb_cur_max() -> Option<u32> { .None }
+    fn is_c_locale() -> Option<bool> { .None }
+    fn lc_lcid(_category: u32) -> Option<u32> { .None }
+    fn lc_locale_name(_category: u32) -> Option<u64> { .None }
+    fn pctype_ptr() -> Option<u64> { .None }
+    fn localeconv_ptr() -> Option<u64> { .None }
+    fn ismbblead(_b: u32) -> Option<bool> { .None }
+    fn valid_cp(_page: u32) -> Option<bool> { .None }
+    fn is_dbcs_lead_byte(_page: u32, _b: u8) -> Option<bool> { .None }
+    fn decode_cp(_page: u32, _src: [u8], _strict: bool) -> Option<Vec<u16>> { .None }
+    fn encode_cp(_page: u32, _wc: u16) -> Option<Vec<u8>> { .None }
+    fn ctype1_wide(_ch: u16) -> Option<u16> { .None }
+    fn case_map_wide(_page: u32, _locale_va: u64, _ch: u16, _upper: bool) -> Option<u16> { .None }
+    fn crt_getdays(_wide: bool) -> Option<u64> { .None }
+    fn crt_getmonths(_wide: bool) -> Option<u64> { .None }
+    fn crt_gettnames(_ver: u8, _wide: bool) -> Option<u64> { .None }
+    fn crt_getdateorder() -> Option<i32> { .None }
+    fn set_crt_new_handler(_wrapper_va: u64) {}
+    fn register_atexit(_fn_va: u64) -> bool { false }
+    fn register_vc80_wrapup(_fn_va: u64) -> bool { false }
+    fn write_stderr(_text_va: u64, _newline: bool) {}
+    fn wfsopen(_name_va: u64, _mode_va: u64, _share: i32) -> Option<u64> { .None }
+    fn current_canceling() -> Option<bool> { .None }
+    fn make_external_facet(_ver: u8, _family: u8, _kind: u8, _src_loc_va: u64) -> Option<u64> { .None }
+    fn filebuf_install_cvt(_ver: u8, _buf_va: u64, _cvt_va: u64, _noconv: bool) -> bool { false }
+    fn compare_wide(_locale_va: u64, _a: [u16], _b: [u16]) -> Option<i32> { .None }
+    fn sortkey_wide(_locale_va: u64, _src: [u16]) -> Option<Vec<u8>> { .None }
+    fn format_time(_ver: u8, _wide: bool, _names_va: u64, _tm_va: u64, _spec: u8, _modifier: u8) -> Option<Vec<u16>> { .None }
+}
+
+/// Owned, global-free runtime state for `win32_msvcp_locale`.
+/// Call `.destroy()` to release all mapped guest memory (idempotent).
+pub struct MsvcpLocaleState {
+    priv destroyed: bool
+    priv heap: win32_rt_base.GuestHeap
+    priv host_ptrs: Set<u64>
+    priv slab_va: u64
+    priv data: Vec<u64>
+    priv type_desc_vas: Vec<u64>
+    priv data_exports: Vec<LocaleDataExport>
+    /// Four recursive `_Lockit` mutexes (`_LOCK_LOCALE.._LOCK_DEBUG`).
+    priv locks: [win32_rt_base.Mutex; 4]
+    priv init_locks_refs: u64
+    priv stdext_mutexes: Map<u64, win32_rt_base.CritSec>
+    /// Per-DLL initialized flags for `global` `_Locimp` (`[60,80,90,100,110,120,140]`).
+    priv global_init: [bool; 7]
+    /// VC6 `_Cltab` owned allocation + exit handler flag.
+    priv owned_cltab60: u64
+    priv exit60_registered: bool
+    /// VC8 `_Register` facet cleanup stack.
+    priv registered80: Vec<u64>
+    /// Cached fallback `ctype` facets (`[60,80,90,100,140] x [D,W,G] = 15`).
+    priv ctype_cache: [u64; 15]
+    /// Per-DLL `std::set_new_handler` callbacks (`[80,90,100,110,120,140]`).
+    priv new_handlers: [u64; 6]
+    /// Per-DLL `Concurrency::details::_Runtime_object` even ID counters (`[100,110,120]`).
+    priv runtime_ids: [i32; 3]
+    /// Per-DLL async ID counters (`[100,110,120]`).
+    priv async_ids: [u32; 3]
+    /// VC6 `mbrlen`/`mbrtowc` per-thread implicit `mbstate_t` keyed by `thr_self_id()`.
+    priv mbrlen_state60: Map<u64, u32>
+    priv mbrtowc_state60: Map<u64, u32>
+    /// Pending outcome set when a nested helper throws/aborts (consumed by `dispatch_op`).
+    priv pending_throw: Option<LocaleOutcome>
+    /// Internal errno shadow used when `MsvcpLocaleHost.Unavailable` is active.
+    priv local_errno: i32
+    /// Active scratch buffer VA (64 B) for nested `sret` calls on `Host`.
+    priv scratch_va: u64
+}
+
+priv fn init_mutex(
+    mut heap: win32_rt_base.GuestHeap,
+) -> win32_rt_base.Mutex needs { port_guest_mem.GuestMemSys } fails { LocaleError } {
+    let va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, win32_rt_base.MUTEX_STATE_SIZE)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    try {
+        win32_rt_base.Mutex.init_at_tid(va, 0u64)?
+    } catch {
+        e => fail .SyncInitFailed { cause: e }
+    }
+}
+
+/// Construct a fresh standalone `MsvcpLocaleState` (no external `DataPtr` aliases).
+pub fn MsvcpLocaleState.new() -> MsvcpLocaleState needs { port_guest_mem.GuestMemSys } fails { LocaleError } {
+    MsvcpLocaleState.with_links(MsvcpLocaleLinks.default())?
+}
+
+/// Construct `MsvcpLocaleState` with optional shared `DataPtr` links.
+pub fn MsvcpLocaleState.with_links(
+    links: MsvcpLocaleLinks,
+) -> MsvcpLocaleState needs { port_guest_mem.GuestMemSys } fails { LocaleError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    errdefer {
+        let _ = (try heap.destroy()).is_ok()
+    }
+    let l0 = init_mutex(mut heap)?
+    let l1 = init_mutex(mut heap)?
+    let l2 = init_mutex(mut heap)?
+    let l3 = init_mutex(mut heap)?
+    let slab_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, DATA_SLAB_BYTES)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    let scratch_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 256u64)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    let .Some((data, td_vas, exports)) = build_data_slab(slab_va, links) else {
+        fail .OutOfMemory
+    }
+    MsvcpLocaleState {
+        destroyed: false
+        heap: move heap
+        host_ptrs: Set.new()
+        slab_va
+        data: move data
+        type_desc_vas: move td_vas
+        data_exports: move exports
+        locks: [l0, l1, l2, l3]
+        init_locks_refs: 1u64
+        stdext_mutexes: Map.new()
+        global_init: [false, false, false, false, false, false, false]
+        owned_cltab60: 0u64
+        exit60_registered: false
+        registered80: Vec.new()
+        ctype_cache: [0u64; 15]
+        new_handlers: [0u64; 6]
+        runtime_ids: [0i32; 3]
+        async_ids: [1u32; 3]
+        mbrlen_state60: Map.new()
+        mbrtowc_state60: Map.new()
+        pending_throw: .None
+        local_errno: 0i32
+        scratch_va
+    }
+}
+
+/// Release all tables and unmap all owned guest backing memory. Idempotent.
+pub fn MsvcpLocaleState.destroy(mut st: MsvcpLocaleState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.host_ptrs.clear()
+    st.data.clear()
+    st.type_desc_vas.clear()
+    st.data_exports.clear()
+    st.stdext_mutexes.clear()
+    st.registered80.clear()
+    st.mbrlen_state60.clear()
+    st.mbrtowc_state60.clear()
+    st.pending_throw = .None
+    st.slab_va = 0u64
+    st.scratch_va = 0u64
+    st.owned_cltab60 = 0u64
+    let z = win32_rt_base.Mutex { addr: 0u64 }
+    st.locks = [z, z, z, z]
+    st.ctype_cache = [0u64; 15]
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// True after `MsvcpLocaleState.destroy` has been called.
+pub fn MsvcpLocaleState.is_destroyed(st: MsvcpLocaleState) -> bool {
+    st.destroyed
+}
+
+/// Guest `(base, size)` of the contiguous data & RTTI slab (`(0, 0)` if destroyed).
+pub fn MsvcpLocaleState.data_slab_span(st: MsvcpLocaleState) -> (u64, u64) {
+    if st.destroyed || st.slab_va == 0u64 { return (0u64, 0u64) }
+    (st.slab_va, DATA_SLAB_BYTES)
+}
+
+/// Stamp `TypeDescriptor.pVFTable` across every RTTI record in the data slab.
+pub fn MsvcpLocaleState.set_type_info_vftable(
+    st: MsvcpLocaleState,
+    vftable_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    for i in 0u64..st.type_desc_vas.len() {
+        wr_u64(st.type_desc_vas[i], vftable_va)
+    }
+}
+
+/// Return all `DataPtr` exports backed by `st`'s data slab (plus any aliased `locale::id` VAs).
+pub fn locale_data_exports(st: MsvcpLocaleState) -> Vec<LocaleDataExport> {
+    if st.destroyed { return Vec.new() }
+    st.data_exports.clone()
+}
+
+/// Look up an exported or internal `locale::id` VA by `(ver, mangled_name)` (returns `0` if unknown).
+pub fn MsvcpLocaleState.lookup_data_va(st: MsvcpLocaleState, dll: str, name: str) -> u64 {
+    if st.destroyed { return 0u64 }
+    for i in 0u64..st.data_exports.len() {
+        let e = st.data_exports[i]
+        if e.dll == dll && e.name == name {
+            return e.va
+        }
+    }
+    0u64
+}
+
+/// Consume the last recorded `MsvcpLocaleState` local `errno` shadow (for standalone tests).
+pub fn MsvcpLocaleState.local_errno_value(st: MsvcpLocaleState) -> i32 {
+    st.local_errno
+}
+
+/// Return the recursion depth of `_Lockit` slot `kind` (`0..4`).
+pub fn MsvcpLocaleState.lockit_recursion(
+    st: MsvcpLocaleState,
+    kind: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || kind < 0i32 || kind >= 4i32 { return 0u32 }
+    (try st.locks[kind.to_u64()].recursion_count()).ok() ?? 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: checked math, wrapping math, unaligned guest memory
+// ---------------------------------------------------------------------------
+
+priv fn dk_va(st: MsvcpLocaleState, key: u16) -> u64 {
+    let idx = key.to_u64()
+    if st.destroyed || idx >= st.data.len() { return 0u64 }
+    st.data[idx]
+}
+
+priv fn vthunk_va(id: u32) -> u64 {
+    VTHUNK_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+priv fn helper_cb_va(id: u32) -> u64 {
+    HELPER_CB_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+priv fn rotl8_u32(v: u32) -> u32 { (v << 8u32) | (v >> 24u32) }
+
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn low_u32(v: u64) -> u32 { (v & LOW_U32_MASK).to_u32() }
+priv fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+priv fn i32_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(rd_u32(addr)?.cast_signed())
+}
+
+priv fn wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = (try port_guest_mem.wr_u8(addr, v)).is_ok() }
+}
+
+priv fn wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    if span_ok(addr, 2u64) { let _ = (try port_guest_mem.wr_u16(addr, v)).is_ok() }
+}
+
+priv fn wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    if span_ok(addr, 4u64) { let _ = (try port_guest_mem.wr_u32(addr, v)).is_ok() }
+}
+
+priv fn wr_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    if span_ok(addr, 8u64) { let _ = (try port_guest_mem.wr_u64(addr, v)).is_ok() }
+}
+
+priv fn wr_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 && span_ok(addr, len) {
+        let _ = (try port_guest_mem.zero(addr, len)).is_ok()
+    }
+}
+
+priv fn copy_guest(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 && span_ok(dst, len) && span_ok(src, len) {
+        let _ = (try port_guest_mem.copy(dst, src, len)).is_ok()
+    }
+}
+
+priv fn move_guest(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len > 0u64 && span_ok(dst, len) && span_ok(src, len) {
+        let _ = (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
+    }
+}
+
+priv fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n > 0u64 && span_ok(addr, n) {
+        let _ = (try port_guest_mem.write_from(addr, src)).is_ok()
+    }
+}
+
+priv fn wr_unit(addr: u64, width: u64, val: u16) needs { port_guest_mem.GuestMemSys } {
+    if width == 1u64 { wr_u8(addr, (val & 0xFFu16).to_u8()) } else { wr_u16(addr, val) }
+}
+
+priv fn rd_unit(addr: u64, width: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if width == 1u64 { (rd_u8(addr) ?? 0u8).to_u16() } else { rd_u16(addr) ?? 0u16 }
+}
+
+priv fn range_count(first: u64, last: u64, width: u64) -> Option<u64> {
+    if first == last { return .Some(0u64) }
+    if first == 0u64 || last < first { return .None }
+    let bytes = last - first
+    if bytes > MAX_SPAN || (bytes % width) != 0u64 { return .None }
+    .Some(bytes / width)
+}
+
+priv fn read_cstr_bytes(addr: u64, max_len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    if addr == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < max_len {
+        let b = rd_u8(addr + i) ?? 0u8
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_cstr_lossy(addr: u64, fallback: str) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return fallback.clone() }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, 4096u64)).ok() ?? fallback.clone()
+}
+
+priv fn cstr_len_units(addr: u64, width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let cap = MAX_SCAN / width
+    let n: u64 = 0u64
+    while n < cap {
+        if rd_unit(addr + n * width, width) == 0u16 {
+            return .Some(n)
+        }
+        n += 1u64
+    }
+    .None
+}
+
+priv fn cstr_eq_ascii(addr: u64, lit: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let n = lit.len()
+    for i in 0u64..n {
+        if (rd_u8(addr + i) ?? 0u8) != lit.byte(i) { return false }
+    }
+    (rd_u8(addr + n) ?? 1u8) == 0u8
+}
+
+priv fn cstr_eq_guest(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if a == b { return true }
+    if a == 0u64 || b == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < MAX_SCAN {
+        let ca = rd_u8(a + i) ?? 0u8
+        let cb = rd_u8(b + i) ?? 0u8
+        if ca != cb { return false }
+        if ca == 0u8 { return true }
+        i += 1u64
+    }
+    true
+}
+
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
+// ---------------------------------------------------------------------------
+// Host allocator, errno, exception recording, and recursive lock helpers
+// ---------------------------------------------------------------------------
+
+priv fn host_alloc(
+    mut st: MsvcpLocaleState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if st.destroyed { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let ext = MsvcpLocaleHost.heap_alloc(req, zero)
+    if ext != 0u64 {
+        if zero { wr_zero(ext, req) }
+        let _ = st.host_ptrs.insert(ext)
+        return ext
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try st.heap.alloc(flags, req)).ok() ?? 0u64
+}
+
+priv fn host_free(
+    mut st: MsvcpLocaleState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if st.destroyed || ptr == 0u64 { return }
+    if st.host_ptrs.remove(ptr) {
+        if MsvcpLocaleHost.heap_free(ptr) { return }
+    }
+    if MsvcpLocaleHost.heap_free(ptr) { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+priv fn host_realloc(
+    mut st: MsvcpLocaleState,
+    ptr: u64,
+    new_size: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if st.destroyed { return 0u64 }
+    if ptr == 0u64 { return host_alloc(mut st, new_size, zero) }
+    let req = if new_size == 0u64 { 1u64 } else { new_size }
+    if st.host_ptrs.contains(ptr) {
+        let next = MsvcpLocaleHost.heap_realloc(ptr, req, zero)
+        if next != 0u64 && next != ptr {
+            let _ = st.host_ptrs.remove(ptr)
+            let _ = st.host_ptrs.insert(next)
+        }
+        return next
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try st.heap.realloc(flags, ptr, req)).ok() ?? 0u64
+}
+
+priv fn host_size(
+    st: MsvcpLocaleState,
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if st.destroyed || ptr == 0u64 { return .None }
+    if st.host_ptrs.contains(ptr) {
+        return MsvcpLocaleHost.heap_size(ptr)
+    }
+    (try st.heap.size(ptr)).ok()
+}
+
+priv fn record_throw(mut st: MsvcpLocaleState, ver: u8, kind: str, msg: str) {
+    if st.pending_throw.is_none() {
+        st.pending_throw = .Some(.Throw { ver, kind: kind.clone(), msg: msg.clone() })
+    }
+}
+
+priv fn record_abort(mut st: MsvcpLocaleState, ver: u8, msg: str) {
+    st.pending_throw = .Some(.Abort { ver, msg: msg.clone() })
+}
+
+priv fn throw_bad_name(mut st: MsvcpLocaleState, ver: u8) {
+    record_throw(mut st, ver, "std::runtime_error", "bad locale name")
+}
+
+priv fn throw_bad_alloc(mut st: MsvcpLocaleState, ver: u8) {
+    record_throw(mut st, ver, "std::bad_alloc", "bad allocation")
+}
+
+priv fn throw_length_error(mut st: MsvcpLocaleState, ver: u8, msg: str) {
+    record_throw(mut st, ver, "std::length_error", msg)
+}
+
+priv fn throw_out_of_range(mut st: MsvcpLocaleState, ver: u8, msg: str) {
+    record_throw(mut st, ver, "std::out_of_range", msg)
+}
+
+priv fn get_errno(st: MsvcpLocaleState) -> i32 needs { MsvcpLocaleHost } {
+    let e = MsvcpLocaleHost.get_errno()
+    if e != 0i32 { e } else { st.local_errno }
+}
+
+priv fn set_errno(mut st: MsvcpLocaleState, code: i32) needs { MsvcpLocaleHost } {
+    st.local_errno = code
+    MsvcpLocaleHost.set_errno(code)
+}
+
+priv fn lock_enter(st: MsvcpLocaleState, kind: i32) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || kind < 0i32 || kind >= 4i32 { return }
+    let _ = st.locks[kind.to_u64()].wait_as(current_tid(), win32_abi_core.INFINITE)
+}
+
+priv fn lock_leave(st: MsvcpLocaleState, kind: i32) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || kind < 0i32 || kind >= 4i32 { return }
+    let _ = (try st.locks[kind.to_u64()].release_as(current_tid())).is_ok()
+}
+
+priv fn locale_lock_enter(st: MsvcpLocaleState) needs { port_guest_mem.GuestMemSys } {
+    lock_enter(st, 0i32)
+}
+
+priv fn locale_lock_leave(st: MsvcpLocaleState) needs { port_guest_mem.GuestMemSys } {
+    lock_leave(st, 0i32)
+}
+
+/// Invoke either one of our own `VTHUNK_*` tokens, one of our exported
+/// `DISPATCH_BASE` tokens, or an external guest function via `MsvcpLocaleHost`.
+priv fn invoke8(
+    mut st: MsvcpLocaleState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if fn_va == 0u64 { return .None }
+    if fn_va >= VTHUNK_BASE && fn_va < VTHUNK_END && ((fn_va - VTHUNK_BASE) % DISPATCH_STRIDE) == 0u64 {
+        let tid = ((fn_va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        return dispatch_vthunk_direct(mut st, tid, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    if fn_va >= DISPATCH_BASE && fn_va < DISPATCH_END && ((fn_va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64 {
+        let id = ((fn_va - DISPATCH_BASE) / DISPATCH_STRIDE).to_u32()
+        let spec = spec_by_id_raw(id)
+        let stack_buf = host_alloc(mut st, 32u64, false)
+        if stack_buf == 0u64 { return .None }
+        wr_u64(stack_buf + 0u64, a4)
+        wr_u64(stack_buf + 8u64, a5)
+        wr_u64(stack_buf + 16u64, a6)
+        wr_u64(stack_buf + 24u64, a7)
+        let args = Win64Args.from_regs(a0, a1, a2, a3, stack_buf)
+        let res = dispatch_op_internal(mut st, spec.op, spec.ver, spec.aux, args, 0u64)
+        host_free(mut st, stack_buf)
+        return match res.outcome {
+            .Return(v) => .Some(v)
+            _ => .None
+        }
+    }
+    MsvcpLocaleHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+}
+
+/// Read vtable slot `index` from a guest object pointer (`0` on null).
+priv fn obj_vslot(obj: u64, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return 0u64 }
+    let vptr = rd_u64(obj) ?? 0u64
+    if vptr == 0u64 { return 0u64 }
+    rd_u64(vptr + index * 8u64) ?? 0u64
+}
+
+/// MSVC deleting destructor helper (`rtti.rs:344`).
+priv fn deleting_dtor_run(
+    mut st: MsvcpLocaleState,
+    this_va: u64,
+    flags: u32,
+    elem_size: u64,
+    dtor_kind: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    if (flags & 2u32) != 0u32 {
+        let .Some(cookie) = checked_sub64(this_va, 8u64) else { return 0u64 }
+        let .Some(raw_sz) = host_size(st, cookie) else { return 0u64 }
+        let .Some(bytes) = checked_sub64(raw_sz, 8u64) else { return 0u64 }
+        let count = rd_u64(cookie) ?? 0u64
+        if elem_size == 0u64 || count > bytes / elem_size { return 0u64 }
+        let i = count
+        while i > 0u64 {
+            i -= 1u64
+            run_dtor_kind(mut st, dtor_kind, this_va + i * elem_size)
+        }
+        host_free(mut st, cookie)
+    } else {
+        run_dtor_kind(mut st, dtor_kind, this_va)
+        if (flags & 1u32) != 0u32 {
+            host_free(mut st, this_va)
+        }
+    }
+    this_va
+}
+
+priv const DK_DTOR_NOOP: u8 = 0
+priv const DK_DTOR_FACET_14: u8 = 1
+priv const DK_DTOR_FACET_100: u8 = 2
+priv const DK_DTOR_LOCIMP_14: u8 = 3
+priv const DK_DTOR_LOCIMP_60: u8 = 4
+priv const DK_DTOR_LOCIMP_80: u8 = 5
+priv const DK_DTOR_LOCIMP_90: u8 = 6
+priv const DK_DTOR_LOCIMP_100: u8 = 7
+priv const DK_DTOR_CTYPE_14: u8 = 8
+priv const DK_DTOR_CTYPE_100: u8 = 9
+priv const DK_DTOR_NUMPUNCT_14: u8 = 10
+priv const DK_DTOR_NUMPUNCT_100: u8 = 11
+priv const DK_DTOR_TP_14: u8 = 12
+priv const DK_DTOR_TP_100: u8 = 13
+
+priv fn run_dtor_kind(
+    mut st: MsvcpLocaleState,
+    kind: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    match kind {
+        1u8 => facet_dtor_14(st, this_va)
+        2u8 => facet_dtor_100(st, this_va)
+        3u8 => locimp_destroy_14(mut st, this_va)
+        4u8 => locimp_destroy_old(mut st, 60u8, this_va)
+        5u8 => locimp_destroy_old(mut st, 80u8, this_va)
+        6u8 => locimp_destroy_old(mut st, 90u8, this_va)
+        7u8 => locimp_destroy_old(mut st, 100u8, this_va)
+        8u8 => ctype_dtor_14(mut st, this_va)
+        9u8 => ctype_dtor_100(mut st, this_va)
+        10u8 => numpunct_destroy_14(mut st, this_va)
+        11u8 => numpunct_destroy_100(mut st, this_va)
+        12u8 => time_put_dtor(mut st, 140u8, this_va)
+        13u8 => time_put_dtor(mut st, 100u8, this_va)
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRT locale / classification / codepage helpers (C-locale & UTF-8 built in)
+// ---------------------------------------------------------------------------
+
+/// Exact MSVC `ctype_of` classification (`crates/win32-rt/src/ucrt/string.rs:38`).
+/// Note: tab `0x09` is `_SPACE | _CONTROL` (NOT `_BLANK`).
+pub fn ctype_mask_ascii(c: u8) -> u16 {
+    let t: u16 = 0u16
+    if c >= 0x41u8 && c <= 0x5Au8 { t = t | CT_UPPER | CT_ALPHA }
+    if c >= 0x61u8 && c <= 0x7Au8 { t = t | CT_LOWER | CT_ALPHA }
+    if c >= 0x30u8 && c <= 0x39u8 { t = t | CT_DIGIT }
+    if c == 0x20u8 || (c >= 0x09u8 && c <= 0x0Du8) { t = t | CT_SPACE }
+    if c == 0x20u8 { t = t | CT_BLANK }
+    if c < 0x20u8 || c == 0x7Fu8 { t = t | CT_CONTROL }
+    if (c >= 0x21u8 && c <= 0x2Fu8) || (c >= 0x3Au8 && c <= 0x40u8) || (c >= 0x5Bu8 && c <= 0x60u8) || (c >= 0x7Bu8 && c <= 0x7Eu8) {
+        t = t | CT_PUNCT
+    }
+    if (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x41u8 && c <= 0x46u8) || (c >= 0x61u8 && c <= 0x66u8) {
+        t = t | CT_HEX
+    }
+    t
+}
+
+/// Exact `CT_CTYPE1` for ASCII + Latin-1 (`kernel32/string/ctype.rs:44`),
+/// delegating `c >= 0x80` to `MsvcpLocaleHost.ctype1_wide` when wired.
+priv fn ctype1_unit(c: u16) -> u16 needs { MsvcpLocaleHost } {
+    if c < 0x80u16 {
+        let b = c.to_u8()
+        if b == 0x09u8 {
+            return C1_DEFINED | CT_SPACE | CT_CONTROL | CT_BLANK
+        }
+        return C1_DEFINED | ctype_mask_ascii(b)
+    }
+    if MsvcpLocaleHost.ctype1_wide(c) is .Some(v) {
+        return v
+    }
+    if c <= 0xFFu16 {
+        let b = c.to_u8()
+        let bits = if b == 0x85u8 {
+            CT_CONTROL | CT_SPACE
+        } else if b >= 0x80u8 && b <= 0x9Fu8 {
+            CT_CONTROL
+        } else if b == 0xA0u8 {
+            CT_SPACE
+        } else if b == 0xAAu8 || b == 0xB5u8 || b == 0xBAu8 {
+            CT_PUNCT | CT_LOWER | CT_ALPHA
+        } else if b == 0xADu8 {
+            CT_PUNCT | CT_CONTROL
+        } else if b == 0xB2u8 || b == 0xB3u8 || b == 0xB9u8 {
+            CT_PUNCT | CT_DIGIT
+        } else if b == 0xD7u8 || b == 0xF7u8 {
+            CT_PUNCT
+        } else if b >= 0xC0u8 && b <= 0xDEu8 {
+            CT_ALPHA | CT_UPPER
+        } else {
+            CT_ALPHA | CT_LOWER
+        }
+        if b >= 0xA1u8 && b <= 0xBFu8 && b != 0xAAu8 && b != 0xADu8 && b != 0xB2u8 && b != 0xB3u8 && b != 0xB5u8 && b != 0xB9u8 && b != 0xBAu8 {
+            return C1_DEFINED | CT_PUNCT
+        }
+        return C1_DEFINED | bits
+    }
+    0u16
+}
+
+priv fn crt_setlocale(
+    st: MsvcpLocaleState,
+    category: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if MsvcpLocaleHost.setlocale(category, name_va) is .Some(r) {
+        return r
+    }
+    if name_va == 0u64 {
+        return dk_va(st, DK_STR_C)
+    }
+    let first = rd_u8(name_va) ?? 0u8
+    if first == 0u8 || (first == 0x43u8 && (rd_u8(name_va + 1u64) ?? 1u8) == 0u8) {
+        return dk_va(st, DK_STR_C)
+    }
+    0u64
+}
+
+priv fn crt_codepage() -> u32 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.lc_codepage() ?? 0u32
+}
+
+priv fn crt_collate_cp() -> u32 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.lc_collate_cp() ?? 0u32
+}
+
+priv fn crt_mb_cur_max() -> u32 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.mb_cur_max() ?? 1u32
+}
+
+priv fn crt_is_clocale() -> bool needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.is_c_locale() ?? true
+}
+
+priv fn crt_lcid(cat: u32) -> u32 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.lc_lcid(cat) ?? 0u32
+}
+
+priv fn crt_locale_name(cat: u32) -> u64 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.lc_locale_name(cat) ?? 0u64
+}
+
+priv fn crt_pctype(st: MsvcpLocaleState) -> u64 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.pctype_ptr() ?? dk_va(st, DK_CTYPE_TABLE)
+}
+
+priv fn crt_lconv(st: MsvcpLocaleState) -> u64 needs { MsvcpLocaleHost } {
+    MsvcpLocaleHost.localeconv_ptr() ?? dk_va(st, DK_LCONV_C)
+}
+
+priv fn is_valid_cp(page: u32) -> bool needs { MsvcpLocaleHost } {
+    if page == 0u32 || page == 65001u32 { return true }
+    MsvcpLocaleHost.valid_cp(page) ?? false
+}
+
+priv fn is_dbcs_lead(page: u32, b: u8) -> bool needs { MsvcpLocaleHost } {
+    if page == 0u32 || page == 65001u32 { return false }
+    MsvcpLocaleHost.is_dbcs_lead_byte(page, b) ?? false
+}
+
+priv fn cp_decode_to_utf16(page: u32, src: [u8], strict: bool) -> Option<Vec<u16>> needs { MsvcpLocaleHost } {
+    if page == 0u32 {
+        let out: Vec<u16> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() { out.push(src[i].to_u16()) }
+        return .Some(move out)
+    }
+    if page == 65001u32 {
+        let out: Vec<u16> = Vec.with_capacity(src.len())
+        let i: u64 = 0u64
+        while i < src.len() {
+            let b0 = src[i]
+            if b0 < 0x80u8 {
+                out.push(b0.to_u16())
+                i += 1u64
+            } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1u64 < src.len() && (src[i + 1u64] & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (src[i + 1u64] & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+            } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2u64 < src.len() && (src[i + 1u64] & 0xC0u8) == 0x80u8 && (src[i + 2u64] & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((src[i + 1u64] & 0x3Fu8).to_u32() << 6u32) | (src[i + 2u64] & 0x3Fu8).to_u32()
+                if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                    if strict { return .None }
+                    out.push(0xFFFDu16)
+                    i += 1u64
+                } else {
+                    out.push(cp.to_u16())
+                    i += 3u64
+                }
+            } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3u64 < src.len() && (src[i + 1u64] & 0xC0u8) == 0x80u8 && (src[i + 2u64] & 0xC0u8) == 0x80u8 && (src[i + 3u64] & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18u32) | ((src[i + 1u64] & 0x3Fu8).to_u32() << 12u32) | ((src[i + 2u64] & 0x3Fu8).to_u32() << 6u32) | (src[i + 3u64] & 0x3Fu8).to_u32()
+                if cp < 0x10000u32 || cp > 0x10FFFFu32 {
+                    if strict { return .None }
+                    out.push(0xFFFDu16)
+                    i += 1u64
+                } else {
+                    let v = cp - 0x10000u32
+                    out.push((0xD800u32 | (v >> 10u32)).to_u16())
+                    out.push((0xDC00u32 | (v & 0x3FFu32)).to_u16())
+                    i += 4u64
+                }
+            } else {
+                if strict { return .None }
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        }
+        return .Some(move out)
+    }
+    MsvcpLocaleHost.decode_cp(page, src, strict)
+}
+
+priv fn cp_encode_wc(page: u32, wc: u16) -> Option<Vec<u8>> needs { MsvcpLocaleHost } {
+    if page == 0u32 {
+        if wc > 0xFFu16 { return .None }
+        let out: Vec<u8> = [wc.to_u8()]
+        return .Some(move out)
+    }
+    if page == 65001u32 {
+        if wc >= 0xD800u16 && wc <= 0xDFFFu16 { return .None }
+        let out: Vec<u8> = Vec.with_capacity(3u64)
+        if wc < 0x80u16 {
+            out.push(wc.to_u8())
+        } else if wc < 0x800u16 {
+            out.push((0xC0u16 | (wc >> 6u16)).to_u8())
+            out.push((0x80u16 | (wc & 0x3Fu16)).to_u8())
+        } else {
+            out.push((0xE0u16 | (wc >> 12u16)).to_u8())
+            out.push((0x80u16 | ((wc >> 6u16) & 0x3Fu16)).to_u8())
+            out.push((0x80u16 | (wc & 0x3Fu16)).to_u8())
+        }
+        return .Some(move out)
+    }
+    MsvcpLocaleHost.encode_cp(page, wc)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 0x61u8 && b <= 0x7Au8 { b - 32u8 } else { b }
+}

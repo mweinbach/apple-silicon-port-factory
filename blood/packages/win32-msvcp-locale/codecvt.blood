@@ -1,0 +1,1185 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/codecvt.rs and
+// codecvt/{legacy,legacy_facets,unicode,wide}.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h,ios.c},
+// dlls/msvcp60/tests/string.c, dlls/msvcp120/tests/msvcp120.c, and
+// dlls/msvcp140/tests/msvcp140.c. Copyright 2010-2011 Piotr Caban for
+// CodeWeavers, 2014 Yifu Wang for ESRI, 2016 Daniel Lehman.
+
+/// MSVC `codecvt` facets (`char`, `wchar_t`, `unsigned short`, `char16_t`,
+/// `char32_t`) across VC6/8/9/10/11/12/14, `_Getcvt`, `_Mbrtowc`, `_Wcrtomb`,
+/// VC6 `mbrlen`/`mbrtowc`/`wcsrtombs`, and VC8/9 `basic_filebuf::_Initcvt`.
+namespace win32_msvcp_locale
+
+priv const CVT_OK: i32 = 0i32
+priv const CVT_PARTIAL: i32 = 1i32
+priv const CVT_ERROR: i32 = 2i32
+priv const CVT_NOCONV: i32 = 3i32
+priv const CVT_MB_LEN_MAX: u64 = 5u64
+priv const UTF_GEN_HEADER: u32 = 2u32
+priv const UTF_CONSUME_HEADER: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// `_Cvtvec` & low-level decode/encode (`wide.rs`, `legacy.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn getcvt_140(st: MsvcpLocaleState, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return 0u64 }
+    wr_zero(out_va, 44u64)
+    let page = crt_codepage()
+    let is_c = crt_is_clocale()
+    wr_u32(out_va + 0u64, page)
+    wr_u32(out_va + 4u64, crt_mb_cur_max())
+    wr_i32(out_va + 8u64, if is_c { 1i32 } else { 0i32 })
+    if !is_c {
+        let kinds = crt_pctype(st)
+        for b in 0u64..256u64 {
+            if ((rd_u16(kinds + b * 2u64) ?? 0u16) & CT_LEADBYTE) != 0u16 {
+                let off = out_va + 12u64 + (b / 8u64)
+                let cur = rd_u8(off) ?? 0u8
+                wr_u8(off, cur | (1u8 << (b % 8u64).to_u8()))
+            }
+        }
+    }
+    out_va
+}
+
+priv fn getcvt_110(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return 0u64 }
+    wr_zero(out_va, 44u64)
+    let mcm = crt_mb_cur_max()
+    wr_u32(out_va + 0u64, crt_codepage())
+    wr_u32(out_va + 4u64, mcm)
+    wr_i32(out_va + 8u64, if crt_is_clocale() { 1i32 } else { 0i32 })
+    if mcm > 1u32 {
+        for b in 0u64..256u64 {
+            if (MsvcpLocaleHost.ismbblead(b.to_u32()) ?? false) {
+                let off = out_va + 12u64 + (b / 8u64)
+                let cur = rd_u8(off) ?? 0u8
+                wr_u8(off, cur | (1u8 << (b % 8u64).to_u8()))
+            }
+        }
+    }
+    out_va
+}
+
+priv fn write_c_cvtvec(out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(out_va, 44u64)
+    wr_u32(out_va + 4u64, 1u32)
+    wr_i32(out_va + 8u64, 1i32)
+}
+
+priv fn cvt_page100(cvt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if cvt_va == 0u64 { crt_codepage() } else { rd_u32(cvt_va + 4u64) ?? 0u32 }
+}
+
+priv fn cvt_page110(cvt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if cvt_va == 0u64 { crt_codepage() } else { rd_u32(cvt_va) ?? 0u32 }
+}
+
+priv fn cvt_encode_140_vec(
+    mut st: MsvcpLocaleState,
+    page: u32,
+    mb_cur_max: u32,
+    is_c: bool,
+    wc: u16,
+) -> Option<Vec<u8>> needs { MsvcpLocaleHost } {
+    if is_c {
+        if wc > 255u16 {
+            set_errno(mut st, ERR_EILSEQ)
+            return .None
+        }
+        return .Some([wc.to_u8()])
+    }
+    let room = if mb_cur_max.to_u64() > CVT_MB_LEN_MAX { CVT_MB_LEN_MAX } else { mb_cur_max.to_u64() }
+    if room == 0u64 || !is_valid_cp(page) {
+        set_errno(mut st, ERR_EILSEQ)
+        return .None
+    }
+    let .Some(enc) = cp_encode_wc(page, wc) else {
+        set_errno(mut st, ERR_EILSEQ)
+        return .None
+    }
+    if enc.is_empty() || enc.len() > room {
+        set_errno(mut st, ERR_EILSEQ)
+        return .None
+    }
+    .Some(move enc)
+}
+
+priv fn cvt_encode_from_ptr(
+    mut st: MsvcpLocaleState,
+    cvt_va: u64,
+    wc: u16,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let (page, mcm, is_c) = if cvt_va != 0u64 {
+        (rd_u32(cvt_va) ?? 0u32, rd_u32(cvt_va + 4u64) ?? 0u32, (rd_i32(cvt_va + 8u64) ?? 0i32) != 0i32)
+    } else {
+        (crt_codepage(), crt_mb_cur_max(), crt_is_clocale())
+    }
+    cvt_encode_140_vec(mut st, page, mcm, is_c, wc)
+}
+
+priv fn cvt_wcrtomb_write(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    enc: Option<Vec<u8>>,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 {
+        set_errno(mut st, ERR_EINVAL)
+        return -1i32
+    }
+    let .Some(v) = enc else { return -1i32 }
+    wr_bytes(dst_va, v.view_of())
+    v.len().to_i32()
+}
+
+priv fn cvt_decode_140_val(
+    mut st: MsvcpLocaleState,
+    cvt_va: u64,
+    src: [u8],
+) -> (i32, u16) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let len = src.len()
+    if len == 0u64 { return (0i32, 0u16) }
+    let (page, mcm, is_c) = if cvt_va != 0u64 {
+        (rd_u32(cvt_va) ?? 0u32, rd_u32(cvt_va + 4u64) ?? 0u32, (rd_i32(cvt_va + 8u64) ?? 0i32) != 0i32)
+    } else {
+        (crt_codepage(), crt_mb_cur_max(), crt_is_clocale())
+    }
+    let lead = src[0u64]
+    if lead == 0u8 || is_c {
+        return (if lead != 0u8 { 1i32 } else { 0i32 }, lead.to_u16())
+    }
+    if mcm == 4u32 && page == 65001u32 {
+        let width: u64 = if lead < 0x80u8 {
+            1u64
+        } else if lead >= 0xC0u8 && lead <= 0xDFu8 {
+            2u64
+        } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
+            3u64
+        } else {
+            set_errno(mut st, ERR_EILSEQ)
+            return (-1i32, 0u16)
+        }
+        let check = if len < width { len } else { width }
+        for i in 1u64..check {
+            if (src[i] & 0xC0u8) != 0x80u8 {
+                set_errno(mut st, ERR_EILSEQ)
+                return (-1i32, 0u16)
+            }
+        }
+        if len < width { return (-2i32, 0u16) }
+        let slice: Vec<u8> = Vec.with_capacity(width)
+        for i in 0u64..width { slice.push(src[i]) }
+        let .Some(u) = cp_decode_to_utf16(65001u32, slice.view_of(), true) else {
+            set_errno(mut st, ERR_EILSEQ)
+            return (-1i32, 0u16)
+        }
+        if u.len() == 1u64 { return (width.to_i32(), u[0u64]) }
+        set_errno(mut st, ERR_EILSEQ)
+        return (-1i32, 0u16)
+    }
+    let is_lead = if mcm == 2u32 {
+        if cvt_va != 0u64 {
+            let b = rd_u8(cvt_va + 12u64 + (lead.to_u64() / 8u64)) ?? 0u8
+            (b & (1u8 << (lead % 8u8))) != 0u8
+        } else {
+            ((rd_u16(crt_pctype(st) + lead.to_u64() * 2u64) ?? 0u16) & CT_LEADBYTE) != 0u16
+        }
+    } else {
+        false
+    }
+    let width: u64 = if is_lead { 2u64 } else { 1u64 }
+    if len < width { return (-2i32, 0u16) }
+    if !is_valid_cp(page) {
+        set_errno(mut st, ERR_EILSEQ)
+        return (-1i32, 0u16)
+    }
+    let slice: Vec<u8> = if width == 2u64 { [src[0u64], src[1u64]] } else { [src[0u64]] }
+    let .Some(u) = cp_decode_to_utf16(page, slice.view_of(), true) else {
+        set_errno(mut st, ERR_EILSEQ)
+        return (-1i32, 0u16)
+    }
+    if u.len() == 1u64 { (width.to_i32(), u[0u64]) } else {
+        set_errno(mut st, ERR_EILSEQ)
+        (-1i32, 0u16)
+    }
+}
+
+priv fn cvt_decode_legacy_val(
+    mut st: MsvcpLocaleState,
+    page: u32,
+    src: [u8],
+    saved: u32,
+) -> (i32, u16, u32) needs { MsvcpLocaleHost } {
+    let len = src.len()
+    if len == 0u64 { return (0i32, 0u16, saved) }
+    let byte = src[0u64]
+    if page == 0u32 {
+        return (if byte != 0u8 { 1i32 } else { 0i32 }, byte.to_u16(), 0u32)
+    }
+    let next_state = saved
+    let pair: Vec<u8> = if saved != 0u32 {
+        next_state = 0u32
+        [(saved & 0xFFu32).to_u8(), byte]
+    } else if is_dbcs_lead(page, byte) {
+        if len == 1u64 {
+            return (-2i32, 0u16, byte.to_u32())
+        }
+        [byte, src[1u64]]
+    } else {
+        [byte]
+    }
+    if !is_valid_cp(page) {
+        set_errno(mut st, ERR_EILSEQ)
+        return (-1i32, 0u16, next_state)
+    }
+    let .Some(u) = cp_decode_to_utf16(page, pair.view_of(), true) else {
+        set_errno(mut st, ERR_EILSEQ)
+        return (-1i32, 0u16, next_state)
+    }
+    if u.len() == 1u64 {
+        (pair.len().to_i32(), u[0u64], next_state)
+    } else {
+        set_errno(mut st, ERR_EILSEQ)
+        (-1i32, 0u16, next_state)
+    }
+}
+
+priv fn read_small_bytes(va: u64, rem: u64, cap: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let n = if rem < cap { rem } else { cap }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(rd_u8(va + i) ?? 0u8) }
+    out
+}
+
+priv fn mbrtowc_legacy(
+    mut st: MsvcpLocaleState,
+    page: u32,
+    out_va: u64,
+    in_va: u64,
+    size: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if size == 0u64 || in_va == 0u64 { return 0i32 }
+    let saved = if state_va != 0u64 { rd_u32(state_va) ?? 0u32 } else { 0u32 }
+    let bytes = read_small_bytes(in_va, size, 2u64)
+    let (n, unit, next) = cvt_decode_legacy_val(mut st, page, bytes.view_of(), saved)
+    if state_va != 0u64 { wr_u32(state_va, next) }
+    if n >= 0i32 && out_va != 0u64 { wr_u16(out_va, unit) }
+    n
+}
+
+priv fn mbrtowc_60(
+    mut st: MsvcpLocaleState,
+    is_len: bool,
+    out_va: u64,
+    in_va: u64,
+    size: u64,
+    state_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let tid = current_tid()
+    let saved = if state_va != 0u64 {
+        rd_u32(state_va) ?? 0u32
+    } else if is_len {
+        st.mbrlen_state60.lookup(tid) ?? 0u32
+    } else {
+        st.mbrtowc_state60.lookup(tid) ?? 0u32
+    }
+    if in_va == 0u64 {
+        if state_va != 0u64 { wr_u32(state_va, 0u32) }
+        else if is_len { st.mbrlen_state60.insert(tid, 0u32) }
+        else { st.mbrtowc_state60.insert(tid, 0u32) }
+        return 0u64
+    }
+    if size == 0u64 { return 0u64 }
+    let bytes = read_small_bytes(in_va, size, 4u64)
+    let (n, unit, next) = cvt_decode_legacy_val(mut st, crt_codepage(), bytes.view_of(), saved)
+    if state_va != 0u64 { wr_u32(state_va, next) }
+    else if is_len { st.mbrlen_state60.insert(tid, next) }
+    else { st.mbrtowc_state60.insert(tid, next) }
+    if !is_len && n >= 0i32 && out_va != 0u64 { wr_u16(out_va, unit) }
+    if n == -1i32 { std.u64.MAX } else if n == -2i32 { std.u64.MAX - 1u64 } else { n.to_u64() }
+}
+
+priv fn wcsrtombs_60(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_ptr_va: u64,
+    max_n: u64,
+    state_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if state_va != 0u64 { wr_u32(state_va, 0u32) }
+    if src_ptr_va == 0u64 {
+        set_errno(mut st, ERR_EINVAL)
+        return std.u64.MAX
+    }
+    let src = rd_u64(src_ptr_va) ?? 0u64
+    if src == 0u64 {
+        set_errno(mut st, ERR_EINVAL)
+        return std.u64.MAX
+    }
+    let page = crt_codepage()
+    let written: u64 = 0u64
+    let pos = src
+    loop {
+        let wc = rd_u16(pos) ?? 0u16
+        let .Some(enc) = cvt_encode_140_vec(mut st, page, 5u32, page == 0u32, wc) else {
+            if dst_va != 0u64 { wr_u64(src_ptr_va, pos) }
+            return std.u64.MAX
+        }
+        let elen = enc.len()
+        if dst_va != 0u64 && written + elen > max_n {
+            wr_u64(src_ptr_va, pos)
+            return written
+        }
+        if dst_va != 0u64 { wr_bytes(dst_va + written, enc.view_of()) }
+        if wc == 0u16 {
+            if dst_va != 0u64 { wr_u64(src_ptr_va, 0u64) }
+            return written
+        }
+        written += elen
+        pos += 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constructors, IDs, `make_facet`, and virtual dispatch
+// ---------------------------------------------------------------------------
+
+priv fn cvt_facet_id_va(st: MsvcpLocaleState, ver: u8, kind: u8) -> u64 {
+    if ver >= 140u8 {
+        return dk_va(st, pick_kind_dk(kind, DK_ID_CODECVT_D, DK_ID_CODECVT_W, DK_ID_CODECVT_G))
+    }
+    let k = match ver {
+        60u8 => if kind == KIND_CHAR { DK_ID_CODECVT_60_C } else { DK_ID_CODECVT_60_S }
+        80u8 => pick_kind_dk(kind, DK_ID_CODECVT_80_C, DK_ID_CODECVT_80_W, DK_ID_CODECVT_80_S)
+        90u8 => pick_kind_dk(kind, DK_ID_CODECVT_90_C, DK_ID_CODECVT_90_W, DK_ID_CODECVT_90_S)
+        100u8 => pick_kind_dk(kind, DK_ID_CODECVT_100_C, DK_ID_CODECVT_100_W, DK_ID_CODECVT_100_S)
+        110u8 => pick_kind_dk(kind, DK_ID_CODECVT_110_C, DK_ID_CODECVT_110_W, DK_ID_CODECVT_110_S)
+        _ => pick_kind_dk(kind, DK_ID_CODECVT_120_C, DK_ID_CODECVT_120_W, DK_ID_CODECVT_120_S)
+    }
+    dk_va(st, k)
+}
+
+priv fn cvt_init_facet(st: MsvcpLocaleState, old: bool, this_va: u64, refs: u64, vt_key: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    if old { let _ = facet_ctor_100(st, this_va, refs) } else { let _ = facet_ctor_14(st, this_va, refs) }
+    wr_u64(this_va, dk_va(st, vt_key))
+    this_va
+}
+
+priv fn cvt_wide_vt_key(ver: u8, short: bool) -> u16 {
+    if ver >= 140u8 {
+        if short { DK_VT_CVT_G_14 } else { DK_VT_CVT_W_14 }
+    } else if ver > 100u8 {
+        if short { DK_VT_CVT_G_110 } else { DK_VT_CVT_W_110 }
+    } else if ver == 60u8 {
+        DK_VT_CVT_G_60
+    } else if ver == 80u8 {
+        if short { DK_VT_CVT_G_80 } else { DK_VT_CVT_W_80 }
+    } else {
+        if short { DK_VT_CVT_G_100 } else { DK_VT_CVT_W_100 }
+    }
+}
+
+priv fn cvt_wide_init(st: MsvcpLocaleState, ver: u8, this_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    if ver <= 100u8 {
+        wr_u64(this_va + 16u64, cvtvec100())
+    } else if ver < 140u8 {
+        let _ = getcvt_110(this_va + 16u64)
+    } else {
+        let _ = getcvt_140(st, this_va + 16u64)
+    }
+}
+
+priv fn cvt_build_wide(
+    st: MsvcpLocaleState,
+    ver: u8,
+    short: bool,
+    ambient: bool,
+    this_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    let _ = cvt_init_facet(st, ver <= 100u8, this_va, refs, cvt_wide_vt_key(ver, short))
+    if ambient {
+        cvt_wide_init(st, ver, this_va)
+    } else if ver <= 100u8 {
+        wr_u64(this_va + 16u64, 0u64)
+    } else {
+        write_c_cvtvec(this_va + 16u64)
+    }
+    this_va
+}
+
+priv fn cvt_char_ctor(st: MsvcpLocaleState, ver: u8, this_va: u64, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let k = if ver >= 140u8 { DK_VT_CVT_D_14 } else if ver > 100u8 { DK_VT_CVT_D_110 } else if ver == 60u8 { DK_VT_CVT_D_60 } else { DK_VT_CVT_D_100 }
+    cvt_init_facet(st, ver <= 100u8, this_va, refs, k)
+}
+
+priv fn cvt_utf_ctor(st: MsvcpLocaleState, u32_mode: bool, this_va: u64, maxcode: u32, mode: u32, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let k = if u32_mode { DK_VT_CVT_U_14 } else { DK_VT_CVT_S_14 }
+    if cvt_init_facet(st, false, this_va, refs, k) != 0u64 {
+        wr_u32(this_va + 16u64, maxcode)
+        wr_u32(this_va + 20u64, mode)
+    }
+    this_va
+}
+
+priv fn cvt_alloc_wide(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    short: bool,
+    loc_va: u64,
+    ambient: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let sz: u64 = if ver <= 100u8 { 24u64 } else { 0x40u64 }
+    let p = host_alloc(mut st, sz, true)
+    if p == 0u64 { return 0u64 }
+    let r = if loc_va == 0u64 {
+        cvt_build_wide(st, ver, short, ambient, p, 0u64)
+    } else {
+        let info = locinfo_enter(mut st, locale_name_of(st, ver, loc_va))
+        if info == 0u64 { 0u64 } else {
+            let built = cvt_build_wide(st, ver, short, true, p, 0u64)
+            locinfo_exit(mut st, info)
+            built
+        }
+    }
+    if r == 0u64 { host_free(mut st, p) }
+    r
+}
+
+priv fn cvt_make_facet(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if kind == KIND_CHAR {
+        let p = host_alloc(mut st, 16u64, true)
+        if p == 0u64 { return 0u64 }
+        return cvt_char_ctor(st, ver, p, 0u64)
+    }
+    cvt_alloc_wide(mut st, ver, ver == 60u8 || kind == KIND_SHORT, loc_va, true)
+}
+
+priv fn cvt_getcat_slot(
+    slot_va: u64,
+    created: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if slot_va != 0u64 && (rd_u64(slot_va) ?? 0u64) == 0u64 && created != 0u64 {
+        wr_u64(slot_va, created)
+    }
+    2u64
+}
+
+priv fn cvt_invoke(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    aux: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let this_va = a.arg(0u64)
+    let is_len60 = ver == 60u8 && aux == 16u16
+    let slot: u64 = if is_len60 { 6u64 } else { aux.to_u64() }
+    let (nargs, fb): (u64, i32) = if is_len60 {
+        (4u64, 0i32)
+    } else if ver <= 100u8 {
+        match slot {
+            1u64 => (0u64, 0i32)
+            2u64 => (0u64, 0i32)
+            3u64 => (0u64, -1i32)
+            4u64 | 5u64 => (7u64, CVT_ERROR)
+            6u64 => (4u64, CVT_ERROR)
+            _ => (4u64, 0i32)
+        }
+    } else {
+        match slot {
+            3u64 => (0u64, 0i32)
+            4u64 => (0u64, 0i32)
+            5u64 => (0u64, -1i32)
+            6u64 | 7u64 => (7u64, CVT_ERROR)
+            8u64 => (4u64, CVT_ERROR)
+            _ => (4u64, 0i32)
+        }
+    }
+    let fn_va = obj_vslot(this_va, slot)
+    let res: Option<u64> = if fn_va != 0u64 {
+        let b1 = if nargs >= 1u64 { a.arg(1u64) } else { 0u64 }
+        let b2 = if nargs >= 2u64 { a.arg(2u64) } else { 0u64 }
+        let b3 = if nargs >= 3u64 { a.arg(3u64) } else { 0u64 }
+        let b4 = if nargs >= 4u64 { a.arg(4u64) } else { 0u64 }
+        let b5 = if nargs >= 5u64 { a.arg(5u64) } else { 0u64 }
+        let b6 = if nargs >= 6u64 { a.arg(6u64) } else { 0u64 }
+        let b7 = if nargs >= 7u64 { a.arg(7u64) } else { 0u64 }
+        invoke8(mut st, fn_va, this_va, b1, b2, b3, b4, b5, b6, b7)
+    } else {
+        .None
+    }
+    let v = match res {
+        .Some(r) => low_i32(r)
+        .None => fb
+    }
+    let is_bool = (ver <= 100u8 && slot == 1u64) || (ver > 100u8 && slot == 3u64)
+    if is_bool { (v.cast_unsigned() & 0xFFu32).to_u64() } else { i32_rax(v) }
+}
+
+// ---------------------------------------------------------------------------
+// `char` / `wchar_t` / legacy conversions
+// ---------------------------------------------------------------------------
+
+priv fn cvt_finish_shift(to_va: u64, next_va: u64, res: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if next_va == 0u64 { return CVT_ERROR }
+    wr_u64(next_va, to_va)
+    res
+}
+
+priv fn cvt_char_copy(from_va: u64, from_next: u64, to_va: u64, to_next: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from_va)
+    wr_u64(to_next, to_va)
+    CVT_NOCONV
+}
+
+priv fn cvt_char_length(from_va: u64, from_end: u64, max_n: u64) -> i32 {
+    let n = range_count(from_va, from_end, 1u64) ?? 0u64
+    let m = if n < max_n { n } else { max_n }
+    if m > std.i32.MAX.to_u64() { std.i32.MAX } else { m.to_i32() }
+}
+
+priv fn cvt_wide_in_14(
+    mut st: MsvcpLocaleState,
+    this_va: u64, from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 1u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 2u64) else { return CVT_ERROR }
+    if this_va == 0u64 { return CVT_ERROR }
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    let cvt_va = this_va + 16u64
+    while rem != 0u64 {
+        if av == 0u64 {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_PARTIAL
+        }
+        let chunk = read_small_bytes(src, rem, 4u64)
+        let (n, unit) = cvt_decode_140_val(mut st, cvt_va, chunk.view_of())
+        if n == -1i32 || n == -2i32 {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return if n == -1i32 { CVT_ERROR } else { CVT_PARTIAL }
+        }
+        let step: u64 = if n > 0i32 { n.to_u64() } else { 1u64 }
+        wr_u16(dst, unit)
+        src += step
+        rem -= step
+        dst += 2u64
+        av -= 1u64
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    CVT_OK
+}
+
+priv fn cvt_wide_out_14(
+    mut st: MsvcpLocaleState,
+    this_va: u64, from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 2u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 1u64) else { return CVT_ERROR }
+    if this_va == 0u64 { return CVT_ERROR }
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    let cvt_va = this_va + 16u64
+    while rem != 0u64 {
+        if av == 0u64 {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_PARTIAL
+        }
+        let wc = rd_u16(src) ?? 0u16
+        let .Some(enc) = cvt_encode_from_ptr(mut st, cvt_va, wc) else {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_ERROR
+        }
+        if enc.len() > av {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_PARTIAL
+        }
+        wr_bytes(dst, enc.view_of())
+        src += 2u64
+        rem -= 1u64
+        dst += enc.len()
+        av -= enc.len()
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    CVT_OK
+}
+
+priv fn cvt_wide_unshift_14(
+    mut st: MsvcpLocaleState,
+    this_va: u64, to: u64, end: u64, next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 || next == 0u64 { return CVT_ERROR }
+    wr_u64(next, to)
+    let .Some(av) = range_count(to, end, 1u64) else { return CVT_ERROR }
+    let .Some(enc) = cvt_encode_from_ptr(mut st, this_va + 16u64, 0u16) else { return CVT_ERROR }
+    let shift = enc.len() - 1u64
+    if shift > av { return CVT_PARTIAL }
+    if shift != 0u64 {
+        for i in 0u64..shift { wr_u8(to + i, enc[i]) }
+        wr_u64(next, to + shift)
+    }
+    CVT_OK
+}
+
+priv fn cvt_wide_length_14(
+    mut st: MsvcpLocaleState,
+    this_va: u64, from: u64, from_end: u64, max0: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0i32 }
+    let .Some(rem) = range_count(from, from_end, 1u64) else { return 0i32 }
+    let adv: u64 = 0u64
+    let max = max0
+    let cvt_va = this_va + 16u64
+    while adv < rem && max != 0u64 {
+        let chunk = read_small_bytes(from + adv, rem - adv, 4u64)
+        let (n, _) = cvt_decode_140_val(mut st, cvt_va, chunk.view_of())
+        if n < 0i32 { break }
+        adv += if n > 0i32 { n.to_u64() } else { 1u64 }
+        if adv >= std.i32.MAX.to_u64() { return std.i32.MAX }
+        max -= 1u64
+    }
+    adv.to_i32()
+}
+
+priv fn cvt_leg_page(old: bool, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if old { rd_u32(this_va + 20u64) ?? 0u32 } else { rd_u32(this_va + 16u64) ?? 0u32 }
+}
+
+priv fn cvt_leg_in(
+    mut st: MsvcpLocaleState,
+    old: bool, this_va: u64, state_va: u64,
+    from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 1u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 2u64) else { return CVT_ERROR }
+    if this_va == 0u64 || state_va == 0u64 { return CVT_ERROR }
+    let cp = cvt_leg_page(old, this_va)
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    let saved_st = rd_u32(state_va) ?? 0u32
+    while rem != 0u64 && av != 0u64 {
+        let had = saved_st != 0u32
+        let chunk = read_small_bytes(src, rem, 2u64)
+        let (n, unit, next) = cvt_decode_legacy_val(mut st, cp, chunk.view_of(), saved_st)
+        saved_st = next
+        if n == -2i32 {
+            wr_u32(state_va, saved_st)
+            wr_u64(from_next, src + 1u64)
+            wr_u64(to_next, dst)
+            return CVT_PARTIAL
+        }
+        if n == -1i32 {
+            wr_u32(state_va, saved_st)
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_ERROR
+        }
+        wr_u16(dst, unit)
+        let step: u64 = if n == 2i32 && !had { 2u64 } else { 1u64 }
+        src += step
+        rem -= step
+        dst += 2u64
+        av -= 1u64
+    }
+    wr_u32(state_va, saved_st)
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    CVT_OK
+}
+
+priv fn cvt_leg_out(
+    mut st: MsvcpLocaleState,
+    old: bool, this_va: u64,
+    from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 2u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 1u64) else { return CVT_ERROR }
+    if this_va == 0u64 { return CVT_ERROR }
+    let cp = cvt_leg_page(old, this_va)
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    while rem != 0u64 && av != 0u64 {
+        let wc = rd_u16(src) ?? 0u16
+        let .Some(enc) = cvt_encode_140_vec(mut st, cp, 5u32, cp == 0u32, wc) else {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_ERROR
+        }
+        if enc.len() > av {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_PARTIAL
+        }
+        wr_bytes(dst, enc.view_of())
+        src += 2u64
+        rem -= 1u64
+        dst += enc.len()
+        av -= enc.len()
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    CVT_OK
+}
+
+priv fn cvt_leg_length(
+    mut st: MsvcpLocaleState,
+    old: bool, this_va: u64, state_va: u64,
+    from: u64, from_end: u64, max0: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 || state_va == 0u64 { return 0i32 }
+    let .Some(total) = range_count(from, from_end, 1u64) else { return 0i32 }
+    let cp = cvt_leg_page(old, this_va)
+    let local = rd_u32(state_va) ?? 0u32
+    let cap = if max0 > std.i32.MAX.to_u64() { std.i32.MAX.to_u64() } else { max0 }
+    let read: u64 = 0u64
+    let units: u64 = 0u64
+    while read < total && units < cap {
+        let had = local != 0u32
+        let chunk = read_small_bytes(from + read, total - read, 2u64)
+        let (n, _, next) = cvt_decode_legacy_val(mut st, cp, chunk.view_of(), local)
+        local = next
+        if n < 0i32 { break }
+        read += if n == 2i32 && !had { 2u64 } else { 1u64 }
+        units += 1u64
+    }
+    units.to_i32()
+}
+
+priv fn cvt_do_length60(
+    mut st: MsvcpLocaleState,
+    this_va: u64, state_va: u64,
+    from: u64, from_end: u64, max0: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 || state_va == 0u64 { return 0i32 }
+    let .Some(total) = range_count(from, from_end, 2u64) else { return 0i32 }
+    let cp = cvt_leg_page(true, this_va)
+    let max = max0
+    let used: u64 = 0u64
+    while max != 0u64 && used < total {
+        let wc = rd_u16(from + used * 2u64) ?? 0u16
+        let .Some(enc) = cvt_encode_140_vec(mut st, cp, 5u32, cp == 0u32, wc) else { break }
+        if enc.is_empty() || enc.len() > max { break }
+        max -= enc.len()
+        used += 1u64
+    }
+    used.to_i32()
+}
+
+priv fn filebuf_initcvt(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    buf_va: u64,
+    cvt_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if buf_va == 0u64 || cvt_va == 0u64 { return }
+    let slot = obj_vslot(cvt_va, 1u64)
+    let noconv = if slot != 0u64 {
+        low_u8(invoke8(mut st, slot, cvt_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u8
+    } else {
+        false
+    }
+    if MsvcpLocaleHost.filebuf_install_cvt(ver, buf_va, cvt_va, noconv) { return }
+    if ver == 80u8 || ver == 90u8 { wr_u64(buf_va + 112u64, cvt_va) }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 & UTF-32 (`codecvt/unicode.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn utf_flags(this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { 0u32 } else { rd_u32(this_va + 20u64) ?? 0u32 }
+}
+
+// Returns `(tag, code, used, split)`: `tag == 0` incomplete, `1` ok, `2` error (`used` = offset).
+priv fn utf_prefix(src: [u8], allow_split: bool) -> (u8, u32, u64, bool) {
+    let first = src[0u64]
+    if first >= 0x80u8 && first <= 0xBFu8 { return (2u8, 0u32, 1u64, false) }
+    let (width, mask): (u64, u8) = if first <= 0x7Fu8 {
+        (1u64, 0x7Fu8)
+    } else if first <= 0xDFu8 {
+        (2u64, 0x1Fu8)
+    } else if first <= 0xEFu8 {
+        (3u64, 0x0Fu8)
+    } else if first <= 0xF7u8 {
+        (4u64, 0x07u8)
+    } else if first <= 0xFBu8 {
+        (5u64, 0x03u8)
+    } else {
+        (6u64, 0x03u8)
+    }
+    let split = allow_split && width >= 4u64
+    let used = if split { width - 1u64 } else { width }
+    if src.len() < used { return (0u8, 0u32, 0u64, false) }
+    let code = (first & mask).to_u32()
+    for i in 1u64..used {
+        let b = src[i]
+        if (b & 0xC0u8) != 0x80u8 { return (2u8, 0u32, i, false) }
+        code = (code << 6u32) | (b & 0x3Fu8).to_u32()
+    }
+    if split { code = code << 6u32 }
+    (1u8, code, used, split)
+}
+
+priv fn utf_encode_word(code0: u32) -> ([u8; 6], u64) {
+    let width: u64 = if code0 <= 0x7Fu32 { 1u64 }
+        else if code0 <= 0x7FFu32 { 2u64 }
+        else if code0 <= 0xFFFFu32 { 3u64 }
+        else if code0 <= 0x1FFFFFu32 { 4u64 }
+        else if code0 <= 0x3FFFFFFu32 { 5u64 }
+        else { 6u64 }
+    let bytes: [u8; 6] = [0u8; 6]
+    let code = code0
+    let i = width
+    while i > 1u64 {
+        i -= 1u64
+        bytes[i] = 0x80u8 | (code & 0x3Fu32).to_u8()
+        code = code >> 6u32
+    }
+    let lead_mask: u8 = match width {
+        2u64 => 0xC0u8
+        3u64 => 0xE0u8
+        4u64 => 0xF0u8
+        5u64 => 0xF8u8
+        6u64 => 0xFCu8
+        _ => 0u8
+    }
+    bytes[0u64] = lead_mask | (code & 0xFFu32).to_u8()
+    (bytes, width)
+}
+
+priv fn cvt_utf16_in(
+    this_va: u64, state_va: u64,
+    from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 1u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 2u64) else { return CVT_ERROR }
+    if this_va == 0u64 || state_va == 0u64 { return CVT_ERROR }
+    let max = rd_u32(this_va + 16u64) ?? 0u32
+    let cap_max = if max < 0x10FFFFu32 { max } else { 0x10FFFFu32 }
+    let consume = (utf_flags(this_va) & UTF_CONSUME_HEADER) != 0u32
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    let skipped = false
+    let incomplete = false
+    while rem > 0u64 && av > 0u64 {
+        let chunk = read_small_bytes(src, rem, 6u64)
+        let prior = rd_u16(state_va) ?? 0u16
+        let (val, pend, n): (u16, u16, u64) = if prior > 1u16 {
+            let b0 = chunk[0u64]
+            if (b0 & 0xC0u8) != 0x80u8 {
+                wr_u64(from_next, src)
+                wr_u64(to_next, dst)
+                return CVT_ERROR
+            }
+            (prior | (b0 & 0x3Fu8).to_u16(), 1u16, 1u64)
+        } else {
+            let (tag, code0, used0, split) = utf_prefix(chunk.view_of(), true)
+            if tag == 2u8 {
+                wr_u64(from_next, src + used0)
+                wr_u64(to_next, dst)
+                return CVT_ERROR
+            }
+            if tag == 0u8 {
+                incomplete = true
+                break
+            }
+            if code0 > cap_max {
+                wr_u64(from_next, src + used0)
+                wr_u64(to_next, dst)
+                return CVT_ERROR
+            }
+            if code0 >= 0x10000u32 {
+                let v = code0 - 0x10000u32
+                ((0xD800u32 | (v >> 10u32)).to_u16(), (0xDC00u32 | (v & 0x3FFu32)).to_u16(), used0)
+            } else if split {
+                if used0 == chunk.len() {
+                    incomplete = true
+                    break
+                }
+                let b = chunk[used0]
+                let used1 = used0 + 1u64
+                if (b & 0xC0u8) != 0x80u8 {
+                    wr_u64(from_next, src + used1)
+                    wr_u64(to_next, dst)
+                    return CVT_ERROR
+                }
+                ((code0 | (b & 0x3Fu8).to_u32()).to_u16(), 1u16, used1)
+            } else {
+                (code0.to_u16(), 1u16, used0)
+            }
+        }
+        wr_u16(state_va, pend)
+        if prior == 0u16 && consume && val == 0xFEFFu16 {
+            skipped = true
+            src += n
+            rem -= n
+        } else {
+            wr_u16(dst, val)
+            src += n
+            rem -= n
+            dst += 2u64
+            av -= 1u64
+        }
+    }
+    if dst != to && !incomplete {
+        wr_u64(from_next, src)
+        wr_u64(to_next, dst)
+        return CVT_OK
+    }
+    if skipped {
+        src = from
+        wr_u16(state_va, 0u16)
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    CVT_PARTIAL
+}
+
+priv fn cvt_utf32_in(
+    this_va: u64, state_va: u64,
+    from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 1u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 4u64) else { return CVT_ERROR }
+    if this_va == 0u64 || state_va == 0u64 { return CVT_ERROR }
+    let max = rd_u32(this_va + 16u64) ?? 0u32
+    let consume = (utf_flags(this_va) & UTF_CONSUME_HEADER) != 0u32
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    let skipped = false
+    while rem != 0u64 && av != 0u64 {
+        let chunk = read_small_bytes(src, rem, 6u64)
+        let (tag, code, used, _) = utf_prefix(chunk.view_of(), false)
+        if tag == 2u8 {
+            wr_u64(from_next, src + used)
+            wr_u64(to_next, dst)
+            return CVT_ERROR
+        }
+        if tag == 0u8 { break }
+        if (rd_u8(state_va) ?? 0u8) == 0u8 {
+            wr_u8(state_va, 1u8)
+            if consume && code == 0xFEFFu32 {
+                src += used
+                rem -= used
+                skipped = true
+                continue
+            }
+        }
+        if code > max {
+            wr_u64(from_next, src + used)
+            wr_u64(to_next, dst)
+            return CVT_ERROR
+        }
+        wr_u32(dst, code)
+        src += used
+        rem -= used
+        dst += 4u64
+        av -= 1u64
+    }
+    if dst != to {
+        wr_u64(from_next, src)
+        wr_u64(to_next, dst)
+        return CVT_OK
+    }
+    if skipped {
+        src = from
+        wr_u8(state_va, 0u8)
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    CVT_PARTIAL
+}
+
+priv fn cvt_utf16_out(
+    this_va: u64, state_va: u64,
+    from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 2u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 1u64) else { return CVT_ERROR }
+    if this_va == 0u64 || state_va == 0u64 { return CVT_ERROR }
+    let gen = (utf_flags(this_va) & UTF_GEN_HEADER) != 0u32
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    while rem != 0u64 && av != 0u64 {
+        let prior = rd_u16(state_va) ?? 0u16
+        let ch = rd_u16(src) ?? 0u16
+        let (val, pend): (u32, u16) = if prior > 1u16 {
+            if ch < 0xDC00u16 || ch > 0xDFFFu16 {
+                wr_u64(from_next, src)
+                wr_u64(to_next, dst)
+                return CVT_ERROR
+            }
+            ((prior.to_u32() << 10u32) | (ch & 0x3FFu16).to_u32(), 1u16)
+        } else if ch >= 0xD800u16 && ch <= 0xDBFFu16 {
+            let saved = (ch & 0x3FFu16) + 0x40u16
+            (saved.to_u32() << 10u32, saved)
+        } else {
+            (ch.to_u32(), 1u16)
+        }
+        let (bytes, n) = utf_encode_word(val)
+        let (fstart, flen): (u64, u64) = if pend > 1u16 {
+            (0u64, 1u64)
+        } else if prior > 1u16 && n >= 4u64 {
+            (n - 3u64, 3u64)
+        } else {
+            (0u64, n)
+        }
+        let bom = prior == 0u16 && gen
+        let head: u64 = if bom { 3u64 } else { 0u64 }
+        if head + flen > av { break }
+        if bom {
+            wr_u8(dst + 0u64, 0xEFu8)
+            wr_u8(dst + 1u64, 0xBBu8)
+            wr_u8(dst + 2u64, 0xBFu8)
+        }
+        for i in 0u64..flen { wr_u8(dst + head + i, bytes[fstart + i]) }
+        wr_u16(state_va, pend)
+        src += 2u64
+        rem -= 1u64
+        dst += head + flen
+        av -= head + flen
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    if src == from { CVT_PARTIAL } else { CVT_OK }
+}
+
+priv fn cvt_utf32_out(
+    this_va: u64, state_va: u64,
+    from: u64, from_end: u64, from_next: u64,
+    to: u64, to_end: u64, to_next: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if from_next == 0u64 || to_next == 0u64 { return CVT_ERROR }
+    wr_u64(from_next, from)
+    wr_u64(to_next, to)
+    let .Some(rem0) = range_count(from, from_end, 4u64) else { return CVT_ERROR }
+    let .Some(av0) = range_count(to, to_end, 1u64) else { return CVT_ERROR }
+    if this_va == 0u64 || state_va == 0u64 { return CVT_ERROR }
+    let max = rd_u32(this_va + 16u64) ?? 0u32
+    let gen = (utf_flags(this_va) & UTF_GEN_HEADER) != 0u32
+    let src = from
+    let dst = to
+    let rem = rem0
+    let av = av0
+    while rem != 0u64 && av != 0u64 {
+        let val = rd_u32(src) ?? 0u32
+        if val > max {
+            wr_u64(from_next, src)
+            wr_u64(to_next, dst)
+            return CVT_ERROR
+        }
+        let (bytes, n) = utf_encode_word(val)
+        let first = (rd_u8(state_va) ?? 0u8) == 0u8
+        if first { wr_u8(state_va, 1u8) }
+        let bom = first && gen
+        let head: u64 = if bom { 3u64 } else { 0u64 }
+        if head + n > av { break }
+        if bom {
+            wr_u8(dst + 0u64, 0xEFu8)
+            wr_u8(dst + 1u64, 0xBBu8)
+            wr_u8(dst + 2u64, 0xBFu8)
+        }
+        for i in 0u64..n { wr_u8(dst + head + i, bytes[i]) }
+        src += 4u64
+        rem -= 1u64
+        dst += head + n
+        av -= head + n
+    }
+    wr_u64(from_next, src)
+    wr_u64(to_next, dst)
+    if src == from { CVT_PARTIAL } else { CVT_OK }
+}
+
+priv fn cvt_utf_length(
+    mut st: MsvcpLocaleState,
+    u32_mode: bool, this_va: u64, state_va: u64,
+    from: u64, from_end: u64, max0: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if range_count(from, from_end, 1u64).is_none() { return 0i32 }
+    let tmp = host_alloc(mut st, 24u64, true)
+    if tmp == 0u64 { return 0i32 }
+    let dest = tmp
+    let read_p = tmp + 8u64
+    let wrote_p = tmp + 16u64
+    let uw: u64 = if u32_mode { 4u64 } else { 2u64 }
+    let pos = from
+    let max = max0
+    while max > 0u64 && pos != from_end {
+        wr_u64(read_p, pos)
+        wr_u64(wrote_p, dest)
+        let rc = if u32_mode {
+            cvt_utf32_in(this_va, state_va, pos, from_end, read_p, dest, dest + uw, wrote_p)
+        } else {
+            cvt_utf16_in(this_va, state_va, pos, from_end, read_p, dest, dest + uw, wrote_p)
+        }
+        let read = rd_u64(read_p) ?? pos
+        let wrote = rd_u64(wrote_p) ?? dest
+        if rc != CVT_OK || read == pos { break }
+        if wrote != dest { max -= 1u64 }
+        pos = read
+    }
+    host_free(mut st, tmp)
+    let diff = pos - from
+    if diff > std.i32.MAX.to_u64() { std.i32.MAX } else { diff.to_i32() }
+}

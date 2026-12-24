@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/ctype.rs and ctype/legacy.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h} and the
+// Win64 names in dlls/{msvcp140,msvcp_win}/*.spec, copyright 2010 Piotr Caban
+// for CodeWeavers.
+
+/// MSVC `ctype_base`, `ctype<char>`, `ctype<wchar_t>`, and `ctype<unsigned short>`
+/// across VC6/10 compact, VC8/9 secure (`_Widen_s`/`_Narrow_s`), and VC11+
+/// modern layouts (including exact virtual override dispatch and `scan_is`/`scan_not`).
+namespace win32_msvcp_locale
+
+priv fn ctype_vt_va(st: MsvcpLocaleState, ver: u8, kind: u8) -> u64 {
+    let k = if ver >= 110u8 {
+        pick_kind_dk(kind, DK_VT_CTYPE_D_14, DK_VT_CTYPE_W_14, DK_VT_CTYPE_G_14)
+    } else if ver == 80u8 {
+        pick_kind_dk(kind, DK_VT_CTYPE_D_80, DK_VT_CTYPE_W_80, DK_VT_CTYPE_G_80)
+    } else if ver == 90u8 {
+        pick_kind_dk(kind, DK_VT_CTYPE_D_90, DK_VT_CTYPE_W_90, DK_VT_CTYPE_G_90)
+    } else {
+        pick_kind_dk(kind, DK_VT_CTYPE_D_100, DK_VT_CTYPE_W_100, DK_VT_CTYPE_G_100)
+    }
+    dk_va(st, k)
+}
+
+priv fn ctype_base_ctor(
+    st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ver <= 100u8 {
+        if facet_ctor_100(st, this_va, refs) != 0u64 {
+            wr_u64(this_va, dk_va(st, DK_VT_CTYPE_BASE_100))
+        }
+    } else {
+        if facet_ctor_14(st, this_va, refs) != 0u64 {
+            wr_u64(this_va, dk_va(st, DK_VT_CTYPE_BASE_14))
+        }
+    }
+    this_va
+}
+
+priv fn ctype_init(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    wide: bool,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return false }
+    if ver <= 100u8 {
+        let ok = getctype100(mut st, this_va + 16u64) != 0u64
+        if !ok { wr_zero(this_va + 16u64, 24u64) }
+        if wide { wr_u64(this_va + 40u64, cvtvec100()) }
+        return ok
+    }
+    let ok = getctype14(mut st, this_va + 16u64) != 0u64
+    if !ok { wr_zero(this_va + 16u64, 32u64) }
+    if wide { let _ = getcvt_140(st, this_va + 48u64) }
+    ok
+}
+
+priv fn ctype_tidy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    if (rd_i32(this_va + 32u64) ?? 0i32) != 0i32 {
+        let tbl = rd_u64(this_va + 24u64) ?? 0u64
+        wr_i32(this_va + 32u64, 0i32)
+        wr_u64(this_va + 24u64, 0u64)
+        host_free(mut st, tbl)
+    }
+    if ver > 100u8 {
+        let nm = rd_u64(this_va + 40u64) ?? 0u64
+        wr_u64(this_va + 40u64, 0u64)
+        host_free(mut st, nm)
+    }
+}
+
+priv fn ctype_dtor_14(
+    mut st: MsvcpLocaleState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    ctype_tidy(mut st, 140u8, this_va)
+    facet_dtor_14(st, this_va)
+}
+
+priv fn ctype_dtor_100(
+    mut st: MsvcpLocaleState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    ctype_tidy(mut st, 100u8, this_va)
+    facet_dtor_100(st, this_va)
+}
+
+priv fn ctype_ctor_info(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    let _ = ctype_base_ctor(st, ver, this_va, refs)
+    wr_u64(this_va, ctype_vt_va(st, ver, kind))
+    let ok = ctype_init(mut st, ver, kind != KIND_CHAR, this_va)
+    if !ok {
+        if ver <= 100u8 { facet_dtor_100(st, this_va) } else { facet_dtor_14(st, this_va) }
+        return 0u64
+    }
+    this_va
+}
+
+priv fn ctype_ctor_named(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    this_va: u64,
+    name_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 || name_va == 0u64 { return 0u64 }
+    let info = locinfo_enter(mut st, name_va)
+    if info == 0u64 { return 0u64 }
+    let r = ctype_ctor_info(mut st, ver, kind, this_va, refs)
+    locinfo_exit(mut st, info)
+    r
+}
+
+priv fn ctype_char_ctor_table(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    tbl_va: u64,
+    del: u8,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if tbl_va == 0u64 {
+        return ctype_ctor_named(mut st, ver, KIND_CHAR, this_va, dk_va(st, DK_STR_C), refs)
+    }
+    if this_va == 0u64 { return 0u64 }
+    let _ = ctype_base_ctor(st, ver, this_va, refs)
+    wr_u64(this_va, ctype_vt_va(st, ver, KIND_CHAR))
+    let delfl = if del != 0u8 { 1i32 } else { 0i32 }
+    if ver <= 100u8 {
+        wr_u32(this_va + 16u64, 0u32)
+        wr_u32(this_va + 20u64, 0u32)
+        wr_u64(this_va + 24u64, tbl_va)
+        wr_i32(this_va + 32u64, delfl)
+        wr_u32(this_va + 36u64, 0u32)
+    } else {
+        wr_zero(this_va + 16u64, 32u64)
+        wr_u64(this_va + 24u64, tbl_va)
+        wr_i32(this_va + 32u64, delfl)
+    }
+    this_va
+}
+
+priv fn ctype_obj_size(ver: u8, kind: u8) -> u64 {
+    if ver <= 100u8 {
+        if kind == KIND_CHAR { 40u64 } else { 48u64 }
+    } else {
+        if kind == KIND_CHAR { 48u64 } else { 96u64 }
+    }
+}
+
+priv fn ctype_make_facet(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let obj = host_alloc(mut st, ctype_obj_size(ver, kind), true)
+    if obj == 0u64 { return 0u64 }
+    let r = if loc_va == 0u64 {
+        ctype_ctor_info(mut st, ver, kind, obj, 0u64)
+    } else {
+        let nm = locale_name_of(st, ver, loc_va)
+        ctype_ctor_named(mut st, ver, kind, obj, nm, 0u64)
+    }
+    if r == 0u64 {
+        host_free(mut st, obj)
+        return 0u64
+    }
+    r
+}
+
+priv fn ctype_getcat(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    out_va: u64,
+    loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va != 0u64 && (rd_u64(out_va) ?? 0u64) == 0u64 {
+        let f = ctype_make_facet(mut st, ver, kind, loc_va)
+        if f != 0u64 { wr_u64(out_va, f) }
+    }
+    2u64
+}
+
+priv fn ctype_getcat80(
+    mut st: MsvcpLocaleState,
+    kind: u8,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va != 0u64 && (rd_u64(out_va) ?? 0u64) == 0u64 {
+        let obj = host_alloc(mut st, ctype_obj_size(80u8, kind), true)
+        if obj != 0u64 {
+            let f = ctype_ctor_named(mut st, 80u8, kind, obj, dk_va(st, DK_STR_C), 0u64)
+            if f != 0u64 { wr_u64(out_va, f) } else { host_free(mut st, obj) }
+        }
+    }
+    2u64
+}
+
+priv fn ctype_use_facet(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    loc_va: u64,
+    kind: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let id_va = dk_va(st, pick_kind_dk(kind, DK_ID_CTYPE_D, DK_ID_CTYPE_W, DK_ID_CTYPE_G))
+    let idx = id_value(st, id_va)
+    if loc_va != 0u64 {
+        let sup = locale_getfacet(st, ver, loc_va, idx)
+        if sup != 0u64 { return sup }
+    }
+    let dll_i: u64 = match ver {
+        60u8 => 0u64
+        80u8 => 1u64
+        90u8 => 2u64
+        100u8 => 3u64
+        _ => 4u64
+    }
+    let slot = dll_i * 3u64 + kind.to_u64()
+    let cached = st.ctype_cache[slot]
+    if cached != 0u64 { return cached }
+    let obj = host_alloc(mut st, ctype_obj_size(ver, kind), true)
+    if obj == 0u64 { return 0u64 }
+    let nm = locale_name_of(st, ver, loc_va)
+    let f = ctype_ctor_named(mut st, ver, kind, obj, nm, 1u64)
+    if f == 0u64 {
+        host_free(mut st, obj)
+        return 0u64
+    }
+    st.ctype_cache[slot] = f
+    f
+}
+
+// ---------------------------------------------------------------------------
+// Classification, scanning, case mapping, widen, narrow
+// ---------------------------------------------------------------------------
+
+priv fn ctype_char_table(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { 0u64 } else { rd_u64(this_va + 24u64) ?? 0u64 }
+}
+
+priv fn ctype_char_is_ch(this_va: u64, mask: u16, ch: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tbl = ctype_char_table(this_va)
+    if tbl == 0u64 { return 0u64 }
+    if ((rd_u16(tbl + ch.to_u64() * 2u64) ?? 0u16) & mask) != 0u16 { 1u64 } else { 0u64 }
+}
+
+priv fn ctype_char_is(this_va: u64, first: u64, last: u64, dest: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tbl = ctype_char_table(this_va)
+    if tbl == 0u64 { return 0u64 }
+    let .Some(n) = range_count(first, last, 1u64) else { return 0u64 }
+    if n != 0u64 && (dest == 0u64 || n > MAX_SPAN / 2u64 || checked_add64(dest, n * 2u64).is_none()) {
+        return 0u64
+    }
+    for i in 0u64..n {
+        let ch = rd_u8(first + i) ?? 0u8
+        wr_u16(dest + i * 2u64, rd_u16(tbl + ch.to_u64() * 2u64) ?? 0u16)
+    }
+    last
+}
+
+priv fn ctype_char_scan(this_va: u64, mask: u16, first: u64, last: u64, want: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tbl = ctype_char_table(this_va)
+    if tbl == 0u64 { return 0u64 }
+    let .Some(n) = range_count(first, last, 1u64) else { return 0u64 }
+    for i in 0u64..n {
+        let ch = rd_u8(first + i) ?? 0u8
+        let hit = ((rd_u16(tbl + ch.to_u64() * 2u64) ?? 0u16) & mask) != 0u16
+        if hit == want { return first + i }
+    }
+    last
+}
+
+priv fn ctype_wide_do_is(first: u64, last: u64, dest: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 2u64) else { return 0u64 }
+    if n != 0u64 && (dest == 0u64 || n > MAX_SPAN / 2u64 || checked_add64(dest, n * 2u64).is_none()) {
+        return 0u64
+    }
+    for i in 0u64..n {
+        wr_u16(dest + i * 2u64, ctype1_unit(rd_u16(first + i * 2u64) ?? 0u16))
+    }
+    last
+}
+
+priv fn ctype_override_at(this_va: u64, slot: u64, native_vt: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let target = obj_vslot(this_va, slot)
+    if target != 0u64 && target != vthunk_va(native_vt) { target } else { 0u64 }
+}
+
+priv fn ctype_wide_is_ch_v(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    mask: u16,
+    ch: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let slot = if ver <= 100u8 { 2u64 } else { 4u64 }
+    let ov = ctype_override_at(this_va, slot, VT_CTYPE_W_IS_CH)
+    if ov != 0u64 {
+        let r = invoke8(mut st, ov, this_va, mask.to_u64(), ch.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        return low_u8(r).to_u64()
+    }
+    if (ctype1_unit(ch) & mask) != 0u16 { 1u64 } else { 0u64 }
+}
+
+priv fn ctype_wide_do_scan(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    mask: u16,
+    first: u64,
+    last: u64,
+    want: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 2u64) else { return 0u64 }
+    for i in 0u64..n {
+        let ch = rd_u16(first + i * 2u64) ?? 0u16
+        let hit = ctype_wide_is_ch_v(mut st, ver, this_va, mask, ch) != 0u64
+        if hit == want { return first + i * 2u64 }
+    }
+    last
+}
+
+priv fn ctype_case_params(ver: u8, this_va: u64) -> (u32, u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return (0u32, 0u64) }
+    if ver <= 100u8 {
+        let page = rd_u32(this_va + 20u64) ?? 0u32
+        (page, 0u64)
+    } else {
+        let page = rd_u32(this_va + 16u64) ?? 0u32
+        let loc = if page == 0u32 { 0u64 } else { rd_u64(this_va + 40u64) ?? 0u64 }
+        (page, loc)
+    }
+}
+
+priv fn case_map_u16(page: u32, loc_va: u64, ch: u16, upper: bool) -> u16 needs { MsvcpLocaleHost } {
+    if page != 0u32 {
+        if MsvcpLocaleHost.case_map_wide(page, loc_va, ch, upper) is .Some(m) {
+            return m
+        }
+    }
+    if ch >= 0x80u16 { return ch }
+    let b = ch.to_u8()
+    if upper { ascii_upper(b).to_u16() } else { ascii_lower(b).to_u16() }
+}
+
+priv fn case_map_u8(page: u32, loc_va: u64, ch: u8, upper: bool) -> u8 needs { MsvcpLocaleHost } {
+    let unit: u16 = if page == 0u32 || (ch < 0x80u8 && page == 65001u32) {
+        ch.to_u16()
+    } else {
+        let .Some(u) = cp_decode_to_utf16(page, [ch], false) else { return ch }
+        if u.len() != 1u64 { return ch }
+        u[0u64]
+    }
+    let mapped = case_map_u16(page, loc_va, unit, upper)
+    if mapped == unit { return ch }
+    if page == 0u32 {
+        return if mapped <= 0xFFu16 { mapped.to_u8() } else { ch }
+    }
+    if page == 65001u32 && mapped < 0x80u16 { return mapped.to_u8() }
+    let .Some(enc) = cp_encode_wc(page, mapped) else { return ch }
+    if enc.len() == 1u64 { enc[0u64] } else { ch }
+}
+
+priv fn ctype_case_ch(ver: u8, wide: bool, upper: bool, this_va: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let (page, loc) = ctype_case_params(ver, this_va)
+    if wide {
+        case_map_u16(page, loc, ch, upper).to_u64()
+    } else {
+        case_map_u8(page, loc, (ch & 0xFFu16).to_u8(), upper).to_u64()
+    }
+}
+
+priv fn ctype_case_range(ver: u8, wide: bool, upper: bool, this_va: u64, first: u64, last: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let w: u64 = if wide { 2u64 } else { 1u64 }
+    let .Some(n) = range_count(first, last, w) else { return 0u64 }
+    let (page, loc) = ctype_case_params(ver, this_va)
+    for i in 0u64..n {
+        let addr = first + i * w
+        if wide {
+            wr_u16(addr, case_map_u16(page, loc, rd_u16(addr) ?? 0u16, upper))
+        } else {
+            wr_u8(addr, case_map_u8(page, loc, rd_u8(addr) ?? 0u8, upper))
+        }
+    }
+    last
+}
+
+priv fn ctype_char_widen_do(first: u64, last: u64, dest: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(n) = range_count(first, last, 1u64) else { return 0u64 }
+    if n != 0u64 {
+        if dest == 0u64 || checked_add64(dest, n).is_none() { return 0u64 }
+        move_guest(dest, first, n)
+    }
+    last
+}
+
+priv fn ctype_char_widen_s_do(
+    mut st: MsvcpLocaleState,
+    first: u64,
+    last: u64,
+    dest: u64,
+    cap: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 1u64) else { return 0u64 }
+    if n == 0u64 { return last }
+    if dest == 0u64 {
+        set_errno(mut st, ERR_EINVAL)
+        return last
+    }
+    if n > cap {
+        wr_zero(dest, if cap > MAX_SCAN { 0u64 } else { cap })
+        set_errno(mut st, ERR_ERANGE)
+        return last
+    }
+    move_guest(dest, first, n)
+    last
+}
+
+priv fn ctype_wide_widen_ch_do(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    ch: u8,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if ver <= 100u8 {
+        let page = if this_va == 0u64 { crt_codepage() } else { rd_u32(this_va + 44u64) ?? 0u32 }
+        let (n, u, _) = cvt_decode_legacy_val(mut st, page, [ch], 0u32)
+        if n < 0i32 { std.u16.MAX } else { u }
+    } else {
+        let cvt_va = if this_va == 0u64 { 0u64 } else { this_va + 48u64 }
+        let (n, u) = cvt_decode_140_val(mut st, cvt_va, [ch])
+        if n < 0i32 { std.u16.MAX } else { u }
+    }
+}
+
+priv fn ctype_wide_narrow_ch_do(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    ch: u16,
+    def: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let enc = if ver <= 100u8 {
+        let page = if this_va == 0u64 { crt_codepage() } else { rd_u32(this_va + 44u64) ?? 0u32 }
+        cvt_encode_140_vec(mut st, page, 5u32, page == 0u32, ch)
+    } else {
+        let cvt_va = if this_va == 0u64 { 0u64 } else { this_va + 48u64 }
+        cvt_encode_from_ptr(mut st, cvt_va, ch)
+    }
+    if enc is .Some(v) {
+        if v.len() == 1u64 { return v[0u64] }
+    }
+    def
+}
+
+priv fn ctype_wide_widen_do(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    first: u64,
+    last: u64,
+    dest: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 1u64) else { return 0u64 }
+    if n != 0u64 && (dest == 0u64 || n > MAX_SPAN / 2u64 || checked_add64(dest, n * 2u64).is_none()) {
+        return 0u64
+    }
+    for i in 0u64..n {
+        wr_u16(dest + i * 2u64, ctype_wide_widen_ch_do(mut st, ver, this_va, rd_u8(first + i) ?? 0u8))
+    }
+    last
+}
+
+priv fn ctype_wide_narrow_do(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    first: u64,
+    last: u64,
+    def: u8,
+    dest: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 2u64) else { return 0u64 }
+    if n != 0u64 && (dest == 0u64 || checked_add64(dest, n).is_none()) { return 0u64 }
+    for i in 0u64..n {
+        wr_u8(dest + i, ctype_wide_narrow_ch_do(mut st, ver, this_va, rd_u16(first + i * 2u64) ?? 0u16, def))
+    }
+    last
+}
+
+priv fn ctype_xran(mut st: MsvcpLocaleState, ver: u8) -> u64 {
+    throw_out_of_range(mut st, ver, "out of range in ctype<T>")
+    0u64
+}
+
+priv fn ctype_wide_widen_s_do(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    first: u64,
+    last: u64,
+    dest: u64,
+    cap: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 1u64) else { return 0u64 }
+    if n > cap { return ctype_xran(mut st, ver) }
+    ctype_wide_widen_do(mut st, 100u8, this_va, first, last, dest)
+}
+
+priv fn ctype_wide_narrow_s_do(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    first: u64,
+    last: u64,
+    def: u8,
+    dest: u64,
+    cap: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(n) = range_count(first, last, 2u64) else { return 0u64 }
+    if n > cap { return ctype_xran(mut st, ver) }
+    ctype_wide_narrow_do(mut st, 100u8, this_va, first, last, def, dest)
+}
+
+// Virtual-dispatch wrappers (checking `override_at` before calling native `do_*`).
+priv fn ctype_case_v(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    aux: u16,
+    scalar: bool,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let upper = (aux & 1u16) != 0u16
+    let wide = (aux & 2u16) != 0u16
+    let this_va = a.arg(0u64)
+    let base_slot: u64 = if ver <= 100u8 { 1u64 } else { 3u64 }
+    let slot = base_slot + (if wide { 4u64 } else { 0u64 }) + (if upper { 2u64 } else { 0u64 }) + (if scalar { 1u64 } else { 0u64 })
+    let nvt: u32 = if ver <= 100u8 {
+        if wide {
+            if upper { if scalar { VT_CTYPE_W_TOUPPER_CH_100 } else { VT_CTYPE_W_TOUPPER_100 } }
+            else { if scalar { VT_CTYPE_W_TOLOWER_CH_100 } else { VT_CTYPE_W_TOLOWER_100 } }
+        } else {
+            if upper { if scalar { VT_CTYPE_C_TOUPPER_CH_100 } else { VT_CTYPE_C_TOUPPER_100 } }
+            else { if scalar { VT_CTYPE_C_TOLOWER_CH_100 } else { VT_CTYPE_C_TOLOWER_100 } }
+        }
+    } else {
+        if wide {
+            if upper { if scalar { VT_CTYPE_W_TOUPPER_CH_14 } else { VT_CTYPE_W_TOUPPER_14 } }
+            else { if scalar { VT_CTYPE_W_TOLOWER_CH_14 } else { VT_CTYPE_W_TOLOWER_14 } }
+        } else {
+            if upper { if scalar { VT_CTYPE_C_TOUPPER_CH_14 } else { VT_CTYPE_C_TOUPPER_14 } }
+            else { if scalar { VT_CTYPE_C_TOLOWER_CH_14 } else { VT_CTYPE_C_TOLOWER_14 } }
+        }
+    }
+    let ov = ctype_override_at(this_va, slot, nvt)
+    if scalar {
+        let ch = low_u16(a.arg(1u64))
+        let mask_ch = if wide { ch.to_u64() } else { low_u8(a.arg(1u64)).to_u64() }
+        if ov != 0u64 {
+            let r = invoke8(mut st, ov, this_va, mask_ch, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            return if wide { low_u16(r).to_u64() } else { low_u8(r).to_u64() }
+        }
+        return ctype_case_ch(ver, wide, upper, this_va, ch)
+    }
+    let first = a.arg(1u64)
+    let last = a.arg(2u64)
+    if ov != 0u64 {
+        return invoke8(mut st, ov, this_va, first, last, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    }
+    ctype_case_range(ver, wide, upper, this_va, first, last)
+}
+
+priv fn ctype_is_checked(ver: u8) -> bool { ver == 80u8 || ver == 90u8 }
+
+priv fn ctype_char_narrow_ch_v(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    ch: u8,
+    def: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let slot: u64 = if ver > 100u8 { 10u64 } else if ctype_is_checked(ver) { 9u64 } else { 8u64 }
+    let ov = ctype_override_at(this_va, slot, VT_CTYPE_C_NARROW_CH)
+    if ov != 0u64 {
+        return low_u8(invoke8(mut st, ov, this_va, ch.to_u64(), def.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64).to_u64()
+    }
+    ch.to_u64()
+}
+
+priv fn ctype_wide_narrow_ch_v(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    ch: u16,
+    def: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let slot: u64 = if ver > 100u8 { 14u64 } else if ctype_is_checked(ver) { 13u64 } else { 12u64 }
+    let nvt = if ver > 100u8 { VT_CTYPE_W_NARROW_CH_14 } else { VT_CTYPE_W_NARROW_CH_100 }
+    let ov = ctype_override_at(this_va, slot, nvt)
+    if ov != 0u64 {
+        return low_u8(invoke8(mut st, ov, this_va, ch.to_u64(), def.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64).to_u64()
+    }
+    ctype_wide_narrow_ch_do(mut st, ver, this_va, ch, def).to_u64()
+}

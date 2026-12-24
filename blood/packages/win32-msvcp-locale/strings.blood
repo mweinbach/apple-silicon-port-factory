@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/{locale.rs,locale/legacy/old.rs,locale/legacy/string.rs}.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{string.c,memory.c,locale.c} and
+// dlls/msvcp60/{msvcp.h,string.c}, copyright 2010, 2012 Piotr Caban for CodeWeavers.
+
+/// MSVC `BasicString` (VC11/12/14 32-byte SSO + 32-byte large-block header),
+/// legacy `Old` `basic_string` (VC6 32-byte COW, VC8/9 40-byte SSO with
+/// leading allocator, VC10 40-byte SSO with trailing allocator), and
+/// `std::_Yarn<T>` (16-byte pointer + inline NUL).
+namespace win32_msvcp_locale
+
+priv const BSTR_LARGE: u64 = 4096u64
+priv const BSTR_ALIGN: u64 = 32u64
+priv const BSTR_EXTRA: u64 = 8u64 + BSTR_ALIGN - 1u64
+
+// ---------------------------------------------------------------------------
+// Modern `BasicString` (32 bytes: `{ buf[16], len: u64, cap: u64 }`)
+// ---------------------------------------------------------------------------
+
+priv fn bstr_alloc_buf(
+    mut st: MsvcpLocaleState,
+    bytes: u64,
+    align_large: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if bytes < BSTR_LARGE || !align_large {
+        return host_alloc(mut st, bytes, false)
+    }
+    let .Some(total) = checked_add64(bytes, BSTR_EXTRA) else { return 0u64 }
+    let raw = host_alloc(mut st, total, false)
+    if raw == 0u64 { return 0u64 }
+    let offset = BSTR_EXTRA - ((raw + BSTR_EXTRA) % BSTR_ALIGN)
+    let aligned = raw + offset
+    wr_u64(aligned - 8u64, raw)
+    aligned
+}
+
+priv fn bstr_owner(
+    st: MsvcpLocaleState,
+    data: u64,
+    bytes: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if host_size(st, data) is .Some(sz) {
+        return .Some((data, sz))
+    }
+    if bytes < BSTR_LARGE || data == 0u64 || (data % BSTR_ALIGN) != 0u64 {
+        return .None
+    }
+    let header = checked_sub64(data, 8u64)?
+    let raw = rd_u64(header)?
+    let offset = checked_sub64(data, raw)?
+    if offset < 8u64 || offset > BSTR_EXTRA { return .None }
+    let raw_sz = host_size(st, raw)?
+    let avail = checked_sub64(raw_sz, offset)?
+    .Some((raw, avail))
+}
+
+priv fn bstr_construct_guest(
+    mut st: MsvcpLocaleState,
+    out_va: u64,
+    src_va: u64,
+    len: u64,
+    width: u64,
+    align_large: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 || (src_va == 0u64 && len != 0u64) || (width != 1u64 && width != 2u64) {
+        return 0u64
+    }
+    let small = (16u64 / width) - 1u64
+    // Copy source first if it might overlap inline storage of `out_va`.
+    let tmp: Vec<u8> = if len > 0u64 && len <= small {
+        let nb = len * width
+        let v: Vec<u8> = Vec.with_capacity(nb)
+        for i in 0u64..nb { v.push(rd_u8(src_va + i) ?? 0u8) }
+        move v
+    } else {
+        Vec.new()
+    }
+    wr_zero(out_va, 32u64)
+    wr_u64(out_va + 24u64, small)
+    if len <= small {
+        if len > 0u64 { wr_bytes(out_va, tmp.view_of()) }
+        wr_unit(out_va + len * width, width, 0u16)
+        wr_u64(out_va + 16u64, len)
+        return out_va
+    }
+    let cap = len | small
+    let .Some(plus1) = checked_add64(cap, 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(plus1, width) else { return 0u64 }
+    if bytes > MAX_SPAN { return 0u64 }
+    let dst = bstr_alloc_buf(mut st, bytes, align_large)
+    if dst == 0u64 { return 0u64 }
+    copy_guest(dst, src_va, len * width)
+    wr_unit(dst + len * width, width, 0u16)
+    wr_u64(out_va, dst)
+    wr_u64(out_va + 16u64, len)
+    wr_u64(out_va + 24u64, cap)
+    out_va
+}
+
+priv fn bstr_construct_bytes(
+    mut st: MsvcpLocaleState,
+    out_va: u64,
+    src: [u8],
+    align_large: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return 0u64 }
+    let len = src.len()
+    let small: u64 = 15u64
+    wr_zero(out_va, 32u64)
+    wr_u64(out_va + 24u64, small)
+    if len <= small {
+        wr_bytes(out_va, src)
+        wr_u8(out_va + len, 0u8)
+        wr_u64(out_va + 16u64, len)
+        return out_va
+    }
+    let cap = len | small
+    let .Some(bytes) = checked_add64(cap, 1u64) else { return 0u64 }
+    let dst = bstr_alloc_buf(mut st, bytes, align_large)
+    if dst == 0u64 { return 0u64 }
+    wr_bytes(dst, src)
+    wr_u8(dst + len, 0u8)
+    wr_u64(out_va, dst)
+    wr_u64(out_va + 16u64, len)
+    wr_u64(out_va + 24u64, cap)
+    out_va
+}
+
+priv fn bstr_construct_u16s(
+    mut st: MsvcpLocaleState,
+    out_va: u64,
+    src: [u16],
+    align_large: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return 0u64 }
+    let len = src.len()
+    let small: u64 = 7u64
+    wr_zero(out_va, 32u64)
+    wr_u64(out_va + 24u64, small)
+    let dst = if len <= small {
+        out_va
+    } else {
+        let cap = len | small
+        let .Some(plus1) = checked_add64(cap, 1u64) else { return 0u64 }
+        let .Some(bytes) = checked_mul64(plus1, 2u64) else { return 0u64 }
+        let p = bstr_alloc_buf(mut st, bytes, align_large)
+        if p == 0u64 { return 0u64 }
+        wr_u64(out_va, p)
+        wr_u64(out_va + 24u64, cap)
+        p
+    }
+    for i in 0u64..len { wr_u16(dst + i * 2u64, src[i]) }
+    wr_u16(dst + len * 2u64, 0u16)
+    wr_u64(out_va + 16u64, len)
+    out_va
+}
+
+priv fn bstr_borrow(
+    st: MsvcpLocaleState,
+    obj_va: u64,
+    width: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if !span_ok(obj_va, 32u64) || (width != 1u64 && width != 2u64) { return .None }
+    let len = rd_u64(obj_va + 16u64)?
+    let cap = rd_u64(obj_va + 24u64)?
+    if len > cap { return .None }
+    let data = if cap < 16u64 / width {
+        obj_va
+    } else {
+        let p = rd_u64(obj_va)?
+        let plus1 = checked_add64(cap, 1u64)?
+        let bytes = checked_mul64(plus1, width)?
+        if p == 0u64 || bytes > MAX_SPAN || !span_ok(p, bytes) { return .None }
+        if bstr_owner(st, p, bytes) is .Some((_, avail)) {
+            if avail < bytes { return .None }
+        }
+        p
+    }
+    if rd_unit(data + len * width, width) != 0u16 { return .None }
+    .Some((data, len))
+}
+
+priv fn bstr_from_cstr(
+    mut st: MsvcpLocaleState,
+    out_va: u64,
+    ptr_va: u64,
+    width: u64,
+    align_large: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(len) = cstr_len_units(ptr_va, width) else { return 0u64 }
+    bstr_construct_guest(mut st, out_va, ptr_va, len, width, align_large)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `Old` `basic_string` (VC6=60, VC8=80, VC9=90, VC10=100)
+// ---------------------------------------------------------------------------
+
+priv fn old_str_size(ver: u8) -> u64 {
+    if ver == 60u8 { 32u64 } else { 40u64 }
+}
+
+priv fn old_str_storage(ver: u8) -> u64 {
+    if ver == 100u8 { 0u64 } else { 8u64 }
+}
+
+priv fn old_str_max(width: u64) -> u64 {
+    (std.u32.MAX.to_u64() / width) - 1u64
+}
+
+priv fn old_str_len(ver: u8, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    let off = if ver == 60u8 || ver == 100u8 { 16u64 } else { 24u64 }
+    rd_u64(src_va + off) ?? 0u64
+}
+
+priv fn old_str_cap(ver: u8, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    let off = if ver == 60u8 || ver == 100u8 { 24u64 } else { 32u64 }
+    rd_u64(src_va + off) ?? 0u64
+}
+
+priv fn old_str_unit_ptr(
+    st: MsvcpLocaleState,
+    ver: u8,
+    src_va: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    if ver == 60u8 {
+        let p = rd_u64(src_va + 8u64) ?? 0u64
+        if p != 0u64 { return p }
+        return if width == 1u64 { dk_va(st, DK_NULL_CHAR) } else { dk_va(st, DK_NULL_WIDE) }
+    }
+    let data = src_va + old_str_storage(ver)
+    let cap = rd_u64(data + 24u64) ?? 0u64
+    if cap < 16u64 / width { data } else { rd_u64(data) ?? 0u64 }
+}
+
+priv fn old_str_destroy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    width: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 { return }
+    if ver == 60u8 {
+        let data = rd_u64(dst_va + 8u64) ?? 0u64
+        wr_zero(dst_va, 32u64)
+        if data >= width {
+            let owner = data - width
+            let refs = rd_unit(owner, width)
+            if refs == 0u16 || refs == 0xFFu16 {
+                host_free(mut st, owner)
+            } else {
+                wr_unit(owner, width, refs - 1u16)
+            }
+        }
+    } else {
+        let data = dst_va + old_str_storage(ver)
+        let cap = rd_u64(data + 24u64) ?? 0u64
+        if cap >= 16u64 / width {
+            host_free(mut st, rd_u64(data) ?? 0u64)
+        }
+        wr_zero(data, 32u64)
+        wr_u64(data + 24u64, (16u64 / width) - 1u64)
+    }
+}
+
+priv fn old_str_build_copy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+    len: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || (src_va == 0u64 && len != 0u64) || (width != 1u64 && width != 2u64) {
+        return 0u64
+    }
+    if len > (MAX_SPAN - 16u64) / width { return 0u64 }
+    let nbytes = len * width
+    let sz = old_str_size(ver)
+    // Snapshot inline-sized payload to tolerate overlap with `dst_va`.
+    let snap: Vec<u8> = if nbytes > 0u64 && nbytes <= 64u64 {
+        let v: Vec<u8> = Vec.with_capacity(nbytes)
+        for i in 0u64..nbytes { v.push(rd_u8(src_va + i) ?? 0u8) }
+        move v
+    } else {
+        Vec.new()
+    }
+    if ver == 60u8 {
+        if len == 0u64 {
+            wr_zero(dst_va, 32u64)
+            return dst_va
+        }
+        let p = host_alloc(mut st, (len + 2u64) * width, false)
+        if p == 0u64 { return 0u64 }
+        wr_unit(p, width, 0u16)
+        if !snap.is_empty() { wr_bytes(p + width, snap.view_of()) } else { copy_guest(p + width, src_va, nbytes) }
+        wr_unit(p + (len + 1u64) * width, width, 0u16)
+        wr_zero(dst_va, 32u64)
+        wr_u64(dst_va + 8u64, p + width)
+        wr_u64(dst_va + 16u64, len)
+        wr_u64(dst_va + 24u64, len)
+        return dst_va
+    }
+    let small = (16u64 / width) - 1u64
+    let st_off = old_str_storage(ver)
+    if len <= small {
+        wr_zero(dst_va, sz)
+        let data = dst_va + st_off
+        if !snap.is_empty() { wr_bytes(data, snap.view_of()) }
+        wr_unit(data + nbytes, width, 0u16)
+        wr_u64(data + 16u64, len)
+        wr_u64(data + 24u64, small)
+        return dst_va
+    }
+    let cap = len | 15u64
+    let max_u = old_str_max(width)
+    if cap > max_u { cap = len }
+    let p = host_alloc(mut st, (cap + 1u64) * width, false)
+    if p == 0u64 && cap != len {
+        cap = len
+        p = host_alloc(mut st, (cap + 1u64) * width, false)
+    }
+    if p == 0u64 { return 0u64 }
+    if !snap.is_empty() { wr_bytes(p, snap.view_of()) } else { copy_guest(p, src_va, nbytes) }
+    wr_unit(p + nbytes, width, 0u16)
+    wr_zero(dst_va, sz)
+    let data = dst_va + st_off
+    wr_u64(data, p)
+    wr_u64(data + 16u64, len)
+    wr_u64(data + 24u64, cap)
+    dst_va
+}
+
+priv fn old_str_build_fill(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    count: u64,
+    ch: u16,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || (width != 1u64 && width != 2u64) || count > (MAX_SPAN - 16u64) / width {
+        return 0u64
+    }
+    let sz = old_str_size(ver)
+    if ver == 60u8 {
+        if count == 0u64 {
+            wr_zero(dst_va, 32u64)
+            return dst_va
+        }
+        let p = host_alloc(mut st, (count + 2u64) * width, false)
+        if p == 0u64 { return 0u64 }
+        wr_unit(p, width, 0u16)
+        for i in 0u64..count { wr_unit(p + (i + 1u64) * width, width, ch) }
+        wr_unit(p + (count + 1u64) * width, width, 0u16)
+        wr_zero(dst_va, 32u64)
+        wr_u64(dst_va + 8u64, p + width)
+        wr_u64(dst_va + 16u64, count)
+        wr_u64(dst_va + 24u64, count)
+        return dst_va
+    }
+    let small = (16u64 / width) - 1u64
+    let st_off = old_str_storage(ver)
+    let cap = if count <= small {
+        small
+    } else {
+        let c = count | 15u64
+        let m = old_str_max(width)
+        if c > m { count } else { c }
+    }
+    let buf = if count <= small {
+        0u64
+    } else {
+        let p = host_alloc(mut st, (cap + 1u64) * width, false)
+        if p == 0u64 { return 0u64 }
+        p
+    }
+    wr_zero(dst_va, sz)
+    let data = dst_va + st_off
+    let target = if buf != 0u64 {
+        wr_u64(data, buf)
+        buf
+    } else {
+        data
+    }
+    for i in 0u64..count { wr_unit(target + i * width, width, ch) }
+    wr_unit(target + count * width, width, 0u16)
+    wr_u64(data + 16u64, count)
+    wr_u64(data + 24u64, cap)
+    dst_va
+}
+
+priv fn old_str_write_bytes(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let len = src.len()
+    if len == 0u64 { return old_str_build_fill(mut st, ver, dst_va, 0u64, 0u16, 1u64) }
+    let tmp = host_alloc(mut st, len, false)
+    if tmp == 0u64 { return 0u64 }
+    wr_bytes(tmp, src)
+    let r = old_str_build_copy(mut st, ver, dst_va, tmp, len, 1u64)
+    host_free(mut st, tmp)
+    r
+}
+
+priv fn old_str_write_u16s(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let len = src.len()
+    if len == 0u64 { return old_str_build_fill(mut st, ver, dst_va, 0u64, 0u16, 2u64) }
+    let tmp = host_alloc(mut st, len * 2u64, false)
+    if tmp == 0u64 { return 0u64 }
+    for i in 0u64..len { wr_u16(tmp + i * 2u64, src[i]) }
+    let r = old_str_build_copy(mut st, ver, dst_va, tmp, len, 2u64)
+    host_free(mut st, tmp)
+    r
+}
+
+priv fn old_str_from_cstr(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(len) = cstr_len_units(src_va, 1u64) else { return 0u64 }
+    old_str_build_copy(mut st, ver, dst_va, src_va, len, 1u64)
+}
+
+priv fn old_str_reset_cstr(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let sz = old_str_size(ver)
+    let tmp = host_alloc(mut st, sz, true)
+    if tmp == 0u64 { return false }
+    if old_str_from_cstr(mut st, ver, tmp, src_va) == 0u64 {
+        host_free(mut st, tmp)
+        return false
+    }
+    old_str_destroy(mut st, ver, dst_va, 1u64)
+    copy_guest(dst_va, tmp, sz)
+    host_free(mut st, tmp)
+    true
+}
+
+priv fn old_str_copy_c(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    if dst_va == src_va { return dst_va }
+    let ptr = old_str_unit_ptr(st, ver, src_va, 1u64)
+    let len = old_str_len(ver, src_va)
+    old_str_build_copy(mut st, ver, dst_va, ptr, len, 1u64)
+}
+
+priv fn old_str_grown_cap(cur: u64, req: u64, width: u64) -> u64 {
+    let rounded = req | 15u64
+    let cap = if rounded / 3u64 < cur / 2u64 {
+        std.u64.saturating_add(cur, cur / 2u64)
+    } else {
+        rounded
+    }
+    if cap > old_str_max(width) { req } else { cap }
+}
+
+priv fn old_str_assign_copy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+    len: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || (src_va == 0u64 && len != 0u64) { return 0u64 }
+    if len > old_str_max(width) {
+        throw_length_error(mut st, ver, "string too long")
+        return 0u64
+    }
+    let nbytes = len * width
+    if ver == 60u8 {
+        let cur_ptr = rd_u64(dst_va + 8u64) ?? 0u64
+        let cur_cap = rd_u64(dst_va + 24u64) ?? 0u64
+        if len == 0u64 {
+            old_str_destroy(mut st, 60u8, dst_va, width)
+            return dst_va
+        }
+        let unique = cur_ptr >= width && ((rd_unit(cur_ptr - width, width) == 0u16) || (rd_unit(cur_ptr - width, width) == 0xFFu16))
+        if unique && len <= cur_cap {
+            move_guest(cur_ptr, src_va, nbytes)
+            wr_unit(cur_ptr + nbytes, width, 0u16)
+            wr_u64(dst_va + 16u64, len)
+            return dst_va
+        }
+        let new_cap = old_str_grown_cap(cur_cap, len, width)
+        let p = host_alloc(mut st, (new_cap + 2u64) * width, false)
+        if p == 0u64 {
+            throw_bad_alloc(mut st, ver)
+            return 0u64
+        }
+        wr_unit(p, width, 0u16)
+        copy_guest(p + width, src_va, nbytes)
+        wr_unit(p + (len + 1u64) * width, width, 0u16)
+        old_str_destroy(mut st, 60u8, dst_va, width)
+        wr_u64(dst_va + 8u64, p + width)
+        wr_u64(dst_va + 16u64, len)
+        wr_u64(dst_va + 24u64, new_cap)
+        return dst_va
+    }
+    let data = dst_va + old_str_storage(ver)
+    let cur_cap = rd_u64(data + 24u64) ?? 0u64
+    let small = (16u64 / width) - 1u64
+    if len <= cur_cap {
+        let buf = if cur_cap <= small { data } else { rd_u64(data) ?? 0u64 }
+        if buf != 0u64 {
+            move_guest(buf, src_va, nbytes)
+            wr_unit(buf + nbytes, width, 0u16)
+            wr_u64(data + 16u64, len)
+            return dst_va
+        }
+    }
+    let new_cap = old_str_grown_cap(cur_cap, len, width)
+    let p = host_alloc(mut st, (new_cap + 1u64) * width, false)
+    if p == 0u64 {
+        throw_bad_alloc(mut st, ver)
+        return 0u64
+    }
+    copy_guest(p, src_va, nbytes)
+    wr_unit(p + nbytes, width, 0u16)
+    if cur_cap > small { host_free(mut st, rd_u64(data) ?? 0u64) }
+    wr_u64(data, p)
+    wr_u64(data + 16u64, len)
+    wr_u64(data + 24u64, new_cap)
+    dst_va
+}
+
+priv fn old_str_assign_fill(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    count: u64,
+    ch: u16,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 { return 0u64 }
+    if count > old_str_max(width) {
+        throw_length_error(mut st, ver, "string too long")
+        return 0u64
+    }
+    let tmp = host_alloc(mut st, old_str_size(ver), true)
+    if tmp == 0u64 {
+        throw_bad_alloc(mut st, ver)
+        return 0u64
+    }
+    if old_str_build_fill(mut st, ver, tmp, count, ch, width) == 0u64 {
+        host_free(mut st, tmp)
+        throw_bad_alloc(mut st, ver)
+        return 0u64
+    }
+    old_str_destroy(mut st, ver, dst_va, width)
+    copy_guest(dst_va, tmp, old_str_size(ver))
+    host_free(mut st, tmp)
+    dst_va
+}
+
+priv fn bstr_leg_from_bytes(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    width: u64,
+    assign: bool,
+    dst_va: u64,
+    src_va: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if src_va == 0u64 && len != 0u64 { return 0u64 }
+    if assign && ver < 100u8 {
+        return old_str_assign_copy(mut st, ver, dst_va, src_va, len, width)
+    }
+    if assign && ver == 100u8 {
+        if dst_va == 0u64 { return 0u64 }
+        let tmp = host_alloc(mut st, 40u64, true)
+        if tmp == 0u64 { return 0u64 }
+        if old_str_build_copy(mut st, 100u8, tmp, src_va, len, width) == 0u64 {
+            host_free(mut st, tmp)
+            return 0u64
+        }
+        old_str_destroy(mut st, 100u8, dst_va, width)
+        copy_guest(dst_va, tmp, 40u64)
+        host_free(mut st, tmp)
+        return dst_va
+    }
+    if ver != 100u8 && len > old_str_max(width) {
+        throw_length_error(mut st, ver, "string too long")
+        return 0u64
+    }
+    let r = old_str_build_copy(mut st, ver, dst_va, src_va, len, width)
+    if r == 0u64 && dst_va != 0u64 { throw_bad_alloc(mut st, ver) }
+    r
+}
+
+priv fn bstr_leg_repeat(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    width: u64,
+    assign: bool,
+    dst_va: u64,
+    count: u64,
+    ch: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if assign && ver < 100u8 {
+        return old_str_assign_fill(mut st, ver, dst_va, count, ch, width)
+    }
+    if assign && ver == 100u8 {
+        if dst_va == 0u64 { return 0u64 }
+        let tmp = host_alloc(mut st, 40u64, true)
+        if tmp == 0u64 { return 0u64 }
+        if old_str_build_fill(mut st, 100u8, tmp, count, ch, width) == 0u64 {
+            host_free(mut st, tmp)
+            return 0u64
+        }
+        old_str_destroy(mut st, 100u8, dst_va, width)
+        copy_guest(dst_va, tmp, 40u64)
+        host_free(mut st, tmp)
+        return dst_va
+    }
+    if ver != 100u8 && count > old_str_max(width) {
+        throw_length_error(mut st, ver, "string too long")
+        return 0u64
+    }
+    let r = old_str_build_fill(mut st, ver, dst_va, count, ch, width)
+    if r == 0u64 && dst_va != 0u64 { throw_bad_alloc(mut st, ver) }
+    r
+}
+
+priv fn bstr_leg_from_cstr(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    width: u64,
+    assign: bool,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(len) = cstr_len_units(src_va, width) else { return 0u64 }
+    bstr_leg_from_bytes(mut st, ver, width, assign, dst_va, src_va, len)
+}
+
+priv fn bstr_leg_from_range(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    width: u64,
+    assign: bool,
+    dst_va: u64,
+    first: u64,
+    last: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let .Some(bytes) = checked_sub64(last, first) else { return 0u64 }
+    if (bytes % width) != 0u64 { return 0u64 }
+    bstr_leg_from_bytes(mut st, ver, width, assign, dst_va, first, bytes / width)
+}
+
+priv fn bstr_leg_copy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    width: u64,
+    assign: bool,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if src_va == 0u64 || dst_va == 0u64 { return 0u64 }
+    if dst_va == src_va { return dst_va }
+    let ptr = old_str_unit_ptr(st, ver, src_va, width)
+    let len = old_str_len(ver, src_va)
+    bstr_leg_from_bytes(mut st, ver, width, assign, dst_va, ptr, len)
+}
+
+priv fn borrow_old60(
+    st: MsvcpLocaleState,
+    src_va: u64,
+    width: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if !span_ok(src_va, 32u64) { return .None }
+    let len = old_str_len(60u8, src_va)
+    let cap = rd_u64(src_va + 24u64)?
+    if len > cap { return .None }
+    let data = rd_u64(src_va + 8u64)?
+    if data == 0u64 {
+        return if cap == 0u64 { .Some((0u64, 0u64)) } else { .None }
+    }
+    let plus1 = checked_add64(cap, 1u64)?
+    let bytes = checked_mul64(plus1, width)?
+    let owner = checked_sub64(data, width)?
+    if bytes > MAX_SPAN || !span_ok(data, bytes) { return .None }
+    if host_size(st, owner) is .Some(n) {
+        if n < width || (n - width) < bytes { return .None }
+    }
+    if rd_unit(data + len * width, width) != 0u16 { return .None }
+    .Some((data, len))
+}
+
+// ---------------------------------------------------------------------------
+// `std::_Yarn<T>` (16 bytes: `{ _Myptr: u64, _Nul: T, pad }`)
+// ---------------------------------------------------------------------------
+
+priv fn yarn_init(dst_va: u64, width: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va != 0u64 {
+        wr_u64(dst_va, 0u64)
+        wr_unit(dst_va + 8u64, width, 0u16)
+    }
+    dst_va
+}
+
+priv fn yarn_str(src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    let p = rd_u64(src_va) ?? 0u64
+    if p != 0u64 { p } else { src_va + 8u64 }
+}
+
+priv fn yarn_replace_buf(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    next: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let old = rd_u64(dst_va) ?? 0u64
+    wr_u64(dst_va, next)
+    if old != next { host_free(mut st, old) }
+}
+
+priv fn yarn_tidy(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va != 0u64 { yarn_replace_buf(mut st, dst_va, 0u64) }
+}
+
+priv fn yarn_empty(src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 || (rd_u64(src_va) ?? 0u64) == 0u64 { 1u64 } else { 0u64 }
+}
+
+priv fn yarn_set(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_va: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 { return 0u64 }
+    if src_va == (rd_u64(dst_va) ?? 0u64) { return dst_va }
+    if src_va == 0u64 {
+        yarn_tidy(mut st, dst_va)
+        return dst_va
+    }
+    let .Some(len) = cstr_len_units(src_va, width) else { return 0u64 }
+    let bytes = (len + 1u64) * width
+    let next = host_alloc(mut st, bytes, false)
+    if next == 0u64 { return 0u64 }
+    copy_guest(next, src_va, bytes)
+    yarn_replace_buf(mut st, dst_va, next)
+    dst_va
+}
+
+priv fn yarn_from(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_va: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let _ = yarn_init(dst_va, width)
+    yarn_set(mut st, dst_va, src_va, width)
+}
+
+priv fn yarn_copy(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_va: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if src_va == 0u64 { return 0u64 }
+    if dst_va == src_va { return dst_va }
+    yarn_from(mut st, dst_va, rd_u64(src_va) ?? 0u64, width)
+}
+
+priv fn yarn_assign(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_va: u64,
+    width: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if src_va == 0u64 { return 0u64 }
+    yarn_set(mut st, dst_va, rd_u64(src_va) ?? 0u64, width)
+}

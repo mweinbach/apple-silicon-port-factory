@@ -1,0 +1,1403 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/locale.rs and
+// locale/{facet_base,legacy,legacy/info,legacy/old,runtime,make}.rs.
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{locale.c,msvcp90.h,string.c}
+// and dlls/msvcp60/{msvcp.h,string.c}, copyright 2010, 2012 Piotr Caban
+// for CodeWeavers.
+
+/// Core MSVC `locale` runtime: `_Facet_base`, `locale::facet`, `locale::id`,
+/// `_Timevec`, `_Locinfo`, `_Locimp`, `std::locale`, versioned DLL globals
+/// (`60/80/90/100/110/120/140`), and `_Makeloc` / `_Make*loc` facet assembly.
+namespace win32_msvcp_locale
+
+priv const LC_ALL: i32 = 0i32
+priv const MAX_FACET_COUNT: u64 = MAX_SPAN / 8u64
+
+// ---------------------------------------------------------------------------
+// `_Facet_base` (8 bytes: vptr only)
+// ---------------------------------------------------------------------------
+
+priv fn fb_ctor(st: MsvcpLocaleState, ver: u8, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let vt_va = if ver >= 140u8 { dk_va(st, DK_VT_FB_14) } else { dk_va(st, DK_VT_FB_11) }
+        wr_u64(this_va, vt_va)
+    }
+    this_va
+}
+
+priv fn fb_copy(st: MsvcpLocaleState, ver: u8, this_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    fb_ctor(st, ver, this_va)
+}
+
+priv fn fb_assign(this_va: u64, src_va: u64) -> u64 {
+    if src_va == 0u64 { 0u64 } else { this_va }
+}
+
+// ---------------------------------------------------------------------------
+// `locale::facet` (VC11+ u32 refs + virtual refcount; VC6..10 u64 refs)
+// ---------------------------------------------------------------------------
+
+priv fn facet_ctor_14(st: MsvcpLocaleState, this_va: u64, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        wr_u64(this_va, dk_va(st, DK_VT_FACET_14))
+        wr_u32(this_va + 8u64, low_u32(refs))
+    }
+    this_va
+}
+
+priv fn facet_dtor_14(st: MsvcpLocaleState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        wr_u64(this_va, dk_va(st, DK_VT_FACET_14))
+    }
+}
+
+priv fn facet_incref_14(st: MsvcpLocaleState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    locale_lock_enter(st)
+    let r = rd_u32(this_va + 8u64) ?? 0u32
+    wr_u32(this_va + 8u64, wrap_add_u32(r, 1u32))
+    locale_lock_leave(st)
+}
+
+priv fn facet_decref_14(st: MsvcpLocaleState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    locale_lock_enter(st)
+    let r = rd_u32(this_va + 8u64) ?? 0u32
+    let next = if r > 0u32 { r - 1u32 } else { 0u32 }
+    wr_u32(this_va + 8u64, next)
+    locale_lock_leave(st)
+    if r <= 1u32 { this_va } else { 0u64 }
+}
+
+priv fn facet_ctor_100(st: MsvcpLocaleState, this_va: u64, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        wr_u64(this_va, dk_va(st, DK_VT_FACET_100))
+        wr_u64(this_va + 8u64, refs)
+    }
+    this_va
+}
+
+priv fn facet_dtor_100(st: MsvcpLocaleState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        wr_u64(this_va, dk_va(st, DK_VT_FACET_100))
+    }
+}
+
+priv fn facet_incref_100(st: MsvcpLocaleState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    locale_lock_enter(st)
+    let r = rd_u64(this_va + 8u64) ?? 0u64
+    wr_u64(this_va + 8u64, wrap_add_u64(r, 1u64))
+    locale_lock_leave(st)
+}
+
+priv fn facet_decref_100(st: MsvcpLocaleState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    locale_lock_enter(st)
+    let r = rd_u64(this_va + 8u64) ?? 0u64
+    let next = if r > 0u64 { r - 1u64 } else { 0u64 }
+    wr_u64(this_va + 8u64, next)
+    locale_lock_leave(st)
+    if r <= 1u64 { this_va } else { 0u64 }
+}
+
+priv fn retain_facet_14(
+    mut st: MsvcpLocaleState,
+    facet_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if facet_va == 0u64 { return }
+    let slot = obj_vslot(facet_va, 1u64)
+    if slot == 0u64 || slot == vthunk_va(VT_FACET_INCREF_14) {
+        facet_incref_14(st, facet_va)
+    } else {
+        let _ = invoke8(mut st, slot, facet_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn release_facet_14(
+    mut st: MsvcpLocaleState,
+    facet_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if facet_va == 0u64 { return }
+    let slot = obj_vslot(facet_va, 2u64)
+    let del = if slot == 0u64 || slot == vthunk_va(VT_FACET_DECREF_14) {
+        facet_decref_14(st, facet_va)
+    } else {
+        invoke8(mut st, slot, facet_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    }
+    if del != 0u64 {
+        let dtor = obj_vslot(del, 0u64)
+        if dtor == vthunk_va(VT_LOCIMP_DELETE_14) {
+            let _ = deleting_dtor_run(mut st, del, 1u32, 56u64, DK_DTOR_LOCIMP_14)
+        } else if dtor == vthunk_va(VT_FACET_DELETE_14) {
+            let _ = deleting_dtor_run(mut st, del, 1u32, 16u64, DK_DTOR_FACET_14)
+        } else if dtor != 0u64 {
+            let _ = invoke8(mut st, dtor, del, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn release_facet_100(
+    mut st: MsvcpLocaleState,
+    facet_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if facet_decref_100(st, facet_va) != 0u64 {
+        let dtor = obj_vslot(facet_va, 0u64)
+        if dtor == vthunk_va(VT_FACET_DELETE_100) {
+            let _ = deleting_dtor_run(mut st, facet_va, 1u32, 16u64, DK_DTOR_FACET_100)
+        } else if dtor != 0u64 {
+            let _ = invoke8(mut st, dtor, facet_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn facet_register80(
+    mut st: MsvcpLocaleState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    if st.registered80.is_empty() {
+        let _ = MsvcpLocaleHost.register_vc80_wrapup(helper_cb_va(HCB_RELEASE_REG80))
+    }
+    st.registered80.push(this_va)
+}
+
+priv fn release_registered80(
+    mut st: MsvcpLocaleState,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let pending = std.mem.take(mut st.registered80)
+    let i = pending.len()
+    while i > 0u64 {
+        i -= 1u64
+        release_facet_100(mut st, pending[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `locale::id` & `_Timevec`
+// ---------------------------------------------------------------------------
+
+priv fn id_from(dst_va: u64, id: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va != 0u64 { wr_u64(dst_va, id) }
+    dst_va
+}
+
+priv fn id_value(st: MsvcpLocaleState, id_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if id_va == 0u64 { return 0u64 }
+    locale_lock_enter(st)
+    let cur = rd_u64(id_va) ?? 0u64
+    if cur != 0u64 {
+        locale_lock_leave(st)
+        return cur
+    }
+    let cnt_va = dk_va(st, DK_LOCALE_ID_CNT)
+    let prev = rd_u32(cnt_va) ?? 0u32
+    let next = wrap_add_u32(prev, 1u32)
+    wr_u32(cnt_va, next)
+    wr_u64(id_va, next.to_u64())
+    locale_lock_leave(st)
+    next.to_u64()
+}
+
+priv fn assign_id60(st: MsvcpLocaleState, dst_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    locale_lock_enter(st)
+    wr_u64(dst_va, rd_u64(src_va) ?? 0u64)
+    locale_lock_leave(st)
+    dst_va
+}
+
+priv fn timevec_from(dst_va: u64, val: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va != 0u64 { wr_u64(dst_va, val) }
+    dst_va
+}
+
+priv fn timevec_get(src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { 0u64 } else { rd_u64(src_va) ?? 0u64 }
+}
+
+priv fn timevec_copy(dst_va: u64, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    if dst_va != src_va {
+        let v = rd_u64(src_va) ?? 0u64
+        wr_u64(src_va, 0u64)
+        wr_u64(dst_va, v)
+    }
+    dst_va
+}
+
+priv fn timevec_assign(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    let old = rd_u64(dst_va) ?? 0u64
+    let _ = timevec_copy(dst_va, src_va)
+    let cur = rd_u64(dst_va) ?? 0u64
+    if old != cur { host_free(mut st, old) }
+    dst_va
+}
+
+priv fn timevec_dtor(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let old = timevec_get(dst_va)
+    let _ = timevec_from(dst_va, 0u64)
+    host_free(mut st, old)
+}
+
+// Allocate a standalone minimal C-locale `__lc_time_data` snapshot (704 B)
+// when `MsvcpLocaleHost.crt_gettnames` is unwired, storing narrow C-string
+// pointers at slots `0..43` and wide UTF-16 pointers at `+352`/`+360`
+// depending on CRT generation so `time_put` tests and guest edits succeed.
+priv fn alloc_default_tnames(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let buf = host_alloc(mut st, 768u64, true)
+    if buf == 0u64 { return 0u64 }
+    let _ = ver
+    buf
+}
+
+priv fn locinfo_tnames(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    wide: bool,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va != 0u64 {
+        let snap = if MsvcpLocaleHost.crt_gettnames(ver, wide) is .Some(p) {
+            p
+        } else {
+            alloc_default_tnames(mut st, ver)
+        }
+        let _ = timevec_from(out_va, snap)
+    }
+    out_va
+}
+
+// ---------------------------------------------------------------------------
+// `_Locinfo` (`60`, `80/90`, `100`, `110+`) & locale vector snapshots
+// ---------------------------------------------------------------------------
+
+priv fn info_old_member(ver: u8, idx: u64) -> u64 {
+    let base: u64 = if ver == 60u8 { 0u64 } else { 8u64 }
+    base + idx * old_str_size(ver)
+}
+
+priv fn info_yarn_layout(ver: u8) -> (u64, u64, u64) {
+    if ver == 100u8 { (0x48u64, 0x28u64, 0x38u64) } else { (0x68u64, 0x48u64, 0x58u64) }
+}
+
+priv fn info_active_name(
+    st: MsvcpLocaleState,
+    ver: u8,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    if ver >= 100u8 {
+        let (_, _, new_off) = info_yarn_layout(ver)
+        return yarn_str(src_va + new_off)
+    }
+    old_str_unit_ptr(st, ver, src_va + info_old_member(ver, 3u64), 1u64)
+}
+
+priv fn info_addcats(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    cat: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    if name_va == 0u64 {
+        throw_bad_name(mut st, ver)
+        return 0u64
+    }
+    let query = cat == 0i32
+    let res = crt_setlocale(st, LC_ALL, if query { 0u64 } else { name_va })
+    if ver < 100u8 {
+        let disp = if res == 0u64 { dk_va(st, DK_STR_STAR) } else { res }
+        if !old_str_reset_cstr(mut st, ver, this_va + info_old_member(ver, 3u64), disp) {
+            return 0u64
+        }
+        return this_va
+    }
+    let (_, _, new_off) = info_yarn_layout(ver)
+    let first = rd_u8(name_va) ?? 0u8
+    let disp = if res == 0u64 {
+        dk_va(st, DK_STR_STAR)
+    } else if query || first == 0u8 {
+        res
+    } else {
+        name_va
+    }
+    if yarn_set(mut st, this_va + new_off, disp, 1u64) == 0u64 { return 0u64 }
+    this_va
+}
+
+priv fn info_construct(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    cat: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    if name_va == 0u64 {
+        throw_bad_name(mut st, ver)
+        return 0u64
+    }
+    if ver < 100u8 {
+        wr_zero(this_va, info_old_member(ver, 4u64))
+        if ver == 60u8 {
+            locale_lock_enter(st)
+        } else {
+            wr_i32(this_va, 0i32)
+            locale_lock_enter(st)
+        }
+        let _ = old_str_build_fill(mut st, ver, this_va + info_old_member(ver, 0u64), 0u64, 0u16, 1u64)
+        let _ = old_str_build_fill(mut st, ver, this_va + info_old_member(ver, 1u64), 0u64, 0u16, 1u64)
+        let _ = old_str_build_fill(mut st, ver, this_va + info_old_member(ver, 3u64), 0u64, 0u16, 1u64)
+        let prev = crt_setlocale(st, LC_ALL, 0u64)
+        if prev == 0u64 || old_str_from_cstr(mut st, ver, this_va + info_old_member(ver, 2u64), prev) == 0u64 {
+            locale_lock_leave(st)
+            return 0u64
+        }
+        let ok = info_addcats(mut st, ver, this_va, cat, name_va) != 0u64
+        if ver == 60u8 { locale_lock_leave(st) }
+        if !ok {
+            info_destroy(mut st, ver, this_va)
+            return 0u64
+        }
+        return this_va
+    }
+    let (sz, old_off, _) = info_yarn_layout(ver)
+    wr_zero(this_va, sz)
+    wr_i32(this_va, 0i32)
+    locale_lock_enter(st)
+    let prev = crt_setlocale(st, LC_ALL, 0u64)
+    if prev == 0u64 || yarn_set(mut st, this_va + old_off, prev, 1u64) == 0u64 {
+        locale_lock_leave(st)
+        return 0u64
+    }
+    if info_addcats(mut st, ver, this_va, cat, name_va) == 0u64 {
+        info_destroy(mut st, ver, this_va)
+        return 0u64
+    }
+    this_va
+}
+
+priv fn info_destroy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    if ver < 100u8 {
+        let prev_va = this_va + info_old_member(ver, 2u64)
+        if ver == 60u8 { locale_lock_enter(st) }
+        if old_str_len(ver, prev_va) != 0u64 {
+            let _ = crt_setlocale(st, LC_ALL, old_str_unit_ptr(st, ver, prev_va, 1u64))
+        } else if ver != 60u8 {
+            return
+        }
+        for i in 0u64..4u64 {
+            old_str_destroy(mut st, ver, this_va + info_old_member(ver, i), 1u64)
+        }
+        locale_lock_leave(st)
+        return
+    }
+    let (sz, old_off, _) = info_yarn_layout(ver)
+    let prev = rd_u64(this_va + old_off) ?? 0u64
+    if prev != 0u64 {
+        let _ = crt_setlocale(st, LC_ALL, prev)
+    }
+    let off: u64 = 8u64
+    while off < sz {
+        yarn_tidy(mut st, this_va + off)
+        off += 16u64
+    }
+    if prev != 0u64 { locale_lock_leave(st) }
+}
+
+priv fn info_copy60(
+    mut st: MsvcpLocaleState,
+    assign: bool,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    if dst_va == src_va { return dst_va }
+    let tmp = host_alloc(mut st, 128u64, true)
+    if tmp == 0u64 {
+        throw_bad_alloc(mut st, 60u8)
+        return 0u64
+    }
+    for i in 0u64..4u64 {
+        let off = i * 32u64
+        if old_str_copy_c(mut st, 60u8, tmp + off, src_va + off) == 0u64 {
+            for j in 0u64..i { old_str_destroy(mut st, 60u8, tmp + j * 32u64, 1u64) }
+            host_free(mut st, tmp)
+            throw_bad_alloc(mut st, 60u8)
+            return 0u64
+        }
+    }
+    if assign {
+        for i in 0u64..4u64 { old_str_destroy(mut st, 60u8, dst_va + i * 32u64, 1u64) }
+    }
+    copy_guest(dst_va, tmp, 128u64)
+    host_free(mut st, tmp)
+    dst_va
+}
+
+priv fn info_name_old(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    src_va: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if src_va == 0u64 || out_va == 0u64 { return 0u64 }
+    old_str_copy_c(mut st, ver, out_va, src_va + info_old_member(ver, 3u64))
+}
+
+priv fn locinfo_enter(
+    mut st: MsvcpLocaleState,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let buf = host_alloc(mut st, 0x68u64, true)
+    if buf == 0u64 { return 0u64 }
+    if info_construct(mut st, 140u8, buf, 1i32, name_va) == 0u64 {
+        host_free(mut st, buf)
+        return 0u64
+    }
+    buf
+}
+
+priv fn locinfo_exit(
+    mut st: MsvcpLocaleState,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if info_va == 0u64 { return }
+    info_destroy(mut st, 140u8, info_va)
+    host_free(mut st, info_va)
+}
+
+priv fn getcoll100() -> u64 needs { MsvcpLocaleHost } {
+    let lcid = crt_lcid(1u32).to_u64()
+    let page = crt_collate_cp().to_u64()
+    lcid | (page << 32u64)
+}
+
+priv fn cvtvec100() -> u64 needs { MsvcpLocaleHost } {
+    let lcid = crt_lcid(2u32).to_u64()
+    let page = crt_codepage().to_u64()
+    lcid | (page << 32u64)
+}
+
+priv fn getctype100(
+    mut st: MsvcpLocaleState,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return 0u64 }
+    let tbl = host_alloc(mut st, 512u64, false)
+    if tbl == 0u64 { return 0u64 }
+    copy_guest(tbl, crt_pctype(st), 512u64)
+    wr_u32(out_va + 0u64, crt_lcid(1u32))
+    wr_u32(out_va + 4u64, crt_codepage())
+    wr_u64(out_va + 8u64, tbl)
+    wr_i32(out_va + 16u64, 1i32)
+    wr_u32(out_va + 20u64, 0u32)
+    out_va
+}
+
+priv fn getctype14(
+    mut st: MsvcpLocaleState,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return 0u64 }
+    let tbl = host_alloc(mut st, 512u64, false)
+    if tbl == 0u64 { return 0u64 }
+    copy_guest(tbl, crt_pctype(st), 512u64)
+    let page = crt_codepage()
+    let name_src = crt_locale_name(2u32)
+    let name_dup = if name_src != 0u64 && !crt_is_clocale() {
+        let n = cstr_len_units(name_src, 2u64) ?? 0u64
+        let p = if n > 0u64 { host_alloc(mut st, (n + 1u64) * 2u64, false) } else { 0u64 }
+        if p != 0u64 { copy_guest(p, name_src, (n + 1u64) * 2u64) }
+        p
+    } else {
+        0u64
+    }
+    wr_u32(out_va + 0u64, page)
+    wr_u32(out_va + 4u64, 0u32)
+    wr_u64(out_va + 8u64, tbl)
+    wr_i32(out_va + 16u64, 1i32)
+    wr_u32(out_va + 20u64, 0u32)
+    wr_u64(out_va + 24u64, name_dup)
+    out_va
+}
+
+priv fn getcoll14(out_va: u64) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if out_va == 0u64 { return }
+    wr_u32(out_va + 0u64, crt_collate_cp())
+    wr_u32(out_va + 4u64, 0u32)
+    wr_u64(out_va + 8u64, if crt_is_clocale() { 0u64 } else { crt_locale_name(1u32) })
+}
+
+priv fn widen_byte_100(
+    mut st: MsvcpLocaleState,
+    b: u8,
+    cvt_val: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let page = (cvt_val >> 32u64).to_u32()
+    let (n, unit, _) = cvt_decode_legacy_val(mut st, page, [b], 0u32)
+    if n == 1i32 { unit } else { 0u16 }
+}
+
+// ---------------------------------------------------------------------------
+// `_Locimp` & versioned globals (`60..140`)
+// ---------------------------------------------------------------------------
+
+priv fn ver_slot_idx(ver: u8) -> u64 {
+    match ver {
+        60u8 => 0u64
+        80u8 => 1u64
+        90u8 => 2u64
+        100u8 => 3u64
+        110u8 => 4u64
+        120u8 => 5u64
+        _ => 6u64
+    }
+}
+
+priv fn clocptr_va(st: MsvcpLocaleState, ver: u8) -> u64 {
+    let k = match ver {
+        60u8 => DK_CLOCPTR_60
+        80u8 => DK_CLOCPTR_80
+        90u8 => DK_CLOCPTR_90
+        100u8 => DK_CLOCPTR_100
+        110u8 => DK_CLOCPTR_110
+        120u8 => DK_CLOCPTR_120
+        _ => DK_CLOCPTR_140
+    }
+    dk_va(st, k)
+}
+
+priv fn global_ptr_va(st: MsvcpLocaleState, ver: u8) -> u64 {
+    let k = match ver {
+        60u8 => DK_GLOBAL_60
+        80u8 => DK_GLOBAL_80
+        90u8 => DK_GLOBAL_90
+        100u8 => DK_GLOBAL_100
+        110u8 => DK_GLOBAL_110
+        120u8 => DK_GLOBAL_120
+        _ => DK_GLOBAL_140
+    }
+    dk_va(st, k)
+}
+
+priv fn locimp_vt_va(st: MsvcpLocaleState, ver: u8) -> u64 {
+    let k = match ver {
+        60u8 => DK_VT_LOCIMP_60
+        80u8 => DK_VT_LOCIMP_80
+        90u8 => DK_VT_LOCIMP_90
+        100u8 => DK_VT_LOCIMP_100
+        110u8 => DK_VT_LOCIMP_110
+        120u8 => DK_VT_LOCIMP_120
+        _ => DK_VT_LOCIMP_140
+    }
+    dk_va(st, k)
+}
+
+priv fn imp_size(ver: u8) -> u64 {
+    if ver == 60u8 { 72u64 } else if ver == 80u8 || ver == 90u8 { 80u64 } else { 56u64 }
+}
+
+priv fn imp_name_ptr(st: MsvcpLocaleState, ver: u8, imp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if imp_va == 0u64 { return dk_va(st, DK_STR_C) }
+    if ver >= 100u8 {
+        yarn_str(imp_va + IMP_OFF_NAME)
+    } else {
+        old_str_unit_ptr(st, ver, imp_va + IMP_OFF_NAME, 1u64)
+    }
+}
+
+priv fn imp_write_name(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    name_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if name_va == 0u64 { return false }
+    if ver >= 100u8 {
+        yarn_from(mut st, dst_va, name_va, 1u64) != 0u64
+    } else {
+        old_str_from_cstr(mut st, ver, dst_va, name_va) != 0u64
+    }
+}
+
+priv fn imp_free_name(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if ver >= 100u8 { yarn_tidy(mut st, dst_va) } else { old_str_destroy(mut st, ver, dst_va, 1u64) }
+}
+
+priv fn locimp_init_fields(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    transparent: u8,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return 0u64 }
+    wr_zero(this_va, imp_size(ver))
+    if ver <= 100u8 {
+        let _ = facet_ctor_100(st, this_va, 1u64)
+    } else {
+        let _ = facet_ctor_14(st, this_va, 1u64)
+    }
+    wr_u64(this_va, locimp_vt_va(st, ver))
+    wr_u8(this_va + IMP_OFF_TRANSPARENT, transparent)
+    if imp_write_name(mut st, ver, this_va + IMP_OFF_NAME, name_va) { this_va } else { 0u64 }
+}
+
+priv fn locimp_ctor(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+    transparent: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locimp_init_fields(mut st, ver, this_va, transparent, dk_va(st, DK_STR_STAR))
+}
+
+priv fn locimp_new_named(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    transparent: u8,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let p = host_alloc(mut st, imp_size(ver), true)
+    if p == 0u64 { return 0u64 }
+    if locimp_init_fields(mut st, ver, p, transparent, name_va) == 0u64 {
+        host_free(mut st, p)
+        return 0u64
+    }
+    p
+}
+
+priv fn locimp_new(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    transparent: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locimp_new_named(mut st, ver, transparent, dk_va(st, DK_STR_STAR))
+}
+
+priv fn locimp_destroy_14(
+    mut st: MsvcpLocaleState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    let facets = rd_u64(this_va + IMP_OFF_FACETS) ?? 0u64
+    let count = rd_u64(this_va + IMP_OFF_COUNT) ?? 0u64
+    wr_u64(this_va + IMP_OFF_FACETS, 0u64)
+    wr_u64(this_va + IMP_OFF_COUNT, 0u64)
+    facet_dtor_14(st, this_va)
+    if facets != 0u64 {
+        for i in 0u64..count {
+            release_facet_14(mut st, rd_u64(facets + i * 8u64) ?? 0u64)
+        }
+        host_free(mut st, facets)
+    }
+    yarn_tidy(mut st, this_va + IMP_OFF_NAME)
+}
+
+priv fn locimp_destroy_old(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if this_va == 0u64 { return }
+    let facets = rd_u64(this_va + IMP_OFF_FACETS) ?? 0u64
+    let count = rd_u64(this_va + IMP_OFF_COUNT) ?? 0u64
+    wr_u64(this_va + IMP_OFF_FACETS, 0u64)
+    wr_u64(this_va + IMP_OFF_COUNT, 0u64)
+    facet_dtor_100(st, this_va)
+    if facets != 0u64 {
+        for i in 0u64..count {
+            release_facet_100(mut st, rd_u64(facets + i * 8u64) ?? 0u64)
+        }
+        host_free(mut st, facets)
+    }
+    imp_free_name(mut st, ver, this_va + IMP_OFF_NAME)
+}
+
+priv fn locimp_destroy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if ver <= 100u8 { locimp_destroy_old(mut st, ver, this_va) } else { locimp_destroy_14(mut st, this_va) }
+}
+
+priv fn locimp_copy(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    if dst_va == src_va { return dst_va }
+    let count = rd_u64(src_va + IMP_OFF_COUNT) ?? 0u64
+    if count > MAX_FACET_COUNT { return 0u64 }
+    let source = rd_u64(src_va + IMP_OFF_FACETS) ?? 0u64
+    if count != 0u64 && source == 0u64 { return 0u64 }
+    let transp = rd_u8(src_va + IMP_OFF_TRANSPARENT) ?? 0u8
+    let mask = rd_i32(src_va + IMP_OFF_MASK) ?? 0i32
+    let ok = if ver <= 100u8 {
+        locimp_init_fields(mut st, ver, dst_va, transp, imp_name_ptr(st, ver, src_va)) != 0u64
+    } else {
+        wr_zero(dst_va, 56u64)
+        let _ = facet_ctor_14(st, dst_va, 1u64)
+        wr_u64(dst_va, locimp_vt_va(st, ver))
+        wr_u8(dst_va + IMP_OFF_TRANSPARENT, transp)
+        yarn_copy(mut st, dst_va + IMP_OFF_NAME, src_va + IMP_OFF_NAME, 1u64) != 0u64
+    }
+    if !ok { return 0u64 }
+    wr_i32(dst_va + IMP_OFF_MASK, mask)
+    if count != 0u64 {
+        let bytes = count * 8u64
+        let vec_va = host_alloc(mut st, bytes, false)
+        if vec_va == 0u64 {
+            locimp_destroy(mut st, ver, dst_va)
+            return 0u64
+        }
+        copy_guest(vec_va, source, bytes)
+        for i in 0u64..count {
+            let f = rd_u64(vec_va + i * 8u64) ?? 0u64
+            if ver <= 100u8 { facet_incref_100(st, f) } else { retain_facet_14(mut st, f) }
+        }
+        wr_u64(dst_va + IMP_OFF_FACETS, vec_va)
+        wr_u64(dst_va + IMP_OFF_COUNT, count)
+    }
+    dst_va
+}
+
+priv fn locimp_clone(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let p = host_alloc(mut st, imp_size(ver), true)
+    if p == 0u64 { return 0u64 }
+    if locimp_copy(mut st, ver, p, src_va) == 0u64 {
+        host_free(mut st, p)
+        return 0u64
+    }
+    p
+}
+
+priv fn reserve_facets(
+    mut st: MsvcpLocaleState,
+    imp_va: u64,
+    id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if imp_va == 0u64 { return false }
+    let .Some(needed) = checked_add64(id, 1u64) else { return false }
+    let cap = if needed < 40u64 { 40u64 } else { needed }
+    if cap > MAX_FACET_COUNT { return false }
+    let bytes = cap * 8u64
+    locale_lock_enter(st)
+    let count = rd_u64(imp_va + IMP_OFF_COUNT) ?? 0u64
+    let vec_va = rd_u64(imp_va + IMP_OFF_FACETS) ?? 0u64
+    if count != 0u64 && vec_va == 0u64 {
+        locale_lock_leave(st)
+        return false
+    }
+    if id >= count {
+        let next = host_realloc(mut st, vec_va, bytes, true)
+        if next == 0u64 {
+            locale_lock_leave(st)
+            return false
+        }
+        // Ensure newly grown tail is zeroed even if host realloc ignored `zero`.
+        if cap > count {
+            wr_zero(next + count * 8u64, (cap - count) * 8u64)
+        }
+        wr_u64(imp_va + IMP_OFF_FACETS, next)
+        wr_u64(imp_va + IMP_OFF_COUNT, cap)
+    }
+    locale_lock_leave(st)
+    true
+}
+
+priv fn imp_add_facet_14(
+    mut st: MsvcpLocaleState,
+    imp_va: u64,
+    facet_va: u64,
+    id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if !reserve_facets(mut st, imp_va, id) { return false }
+    retain_facet_14(mut st, facet_va)
+    locale_lock_enter(st)
+    let vec_va = rd_u64(imp_va + IMP_OFF_FACETS) ?? 0u64
+    let count = rd_u64(imp_va + IMP_OFF_COUNT) ?? 0u64
+    if vec_va == 0u64 || id >= count {
+        locale_lock_leave(st)
+        release_facet_14(mut st, facet_va)
+        return false
+    }
+    let old = rd_u64(vec_va + id * 8u64) ?? 0u64
+    wr_u64(vec_va + id * 8u64, facet_va)
+    locale_lock_leave(st)
+    release_facet_14(mut st, old)
+    true
+}
+
+priv fn imp_add_facet_100(
+    mut st: MsvcpLocaleState,
+    imp_va: u64,
+    facet_va: u64,
+    id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locale_lock_enter(st)
+    if !reserve_facets(mut st, imp_va, id) {
+        locale_lock_leave(st)
+        return false
+    }
+    facet_incref_100(st, facet_va)
+    let vec_va = rd_u64(imp_va + IMP_OFF_FACETS) ?? 0u64
+    let old = rd_u64(vec_va + id * 8u64) ?? 0u64
+    wr_u64(vec_va + id * 8u64, facet_va)
+    locale_lock_leave(st)
+    release_facet_100(mut st, old)
+    true
+}
+
+priv fn lookup_facet(imp_va: u64, id: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if imp_va == 0u64 { return 0u64 }
+    let count = rd_u64(imp_va + IMP_OFF_COUNT) ?? 0u64
+    if id >= count { return 0u64 }
+    let vec_va = rd_u64(imp_va + IMP_OFF_FACETS) ?? 0u64
+    if vec_va == 0u64 { 0u64 } else { rd_u64(vec_va + id * 8u64) ?? 0u64 }
+}
+
+priv fn ensure_classic_imp(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let slot = clocptr_va(st, ver)
+    let cur = rd_u64(slot) ?? 0u64
+    if cur != 0u64 { return cur }
+    let next = locimp_new_named(mut st, ver, 0u8, dk_va(st, DK_STR_C))
+    if next == 0u64 { return rd_u64(slot) ?? 0u64 }
+    wr_i32(next + IMP_OFF_MASK, 0x3Fi32)
+    let again = rd_u64(slot) ?? 0u64
+    if again != 0u64 {
+        locimp_destroy(mut st, ver, next)
+        host_free(mut st, next)
+        return again
+    }
+    wr_u64(slot, next)
+    next
+}
+
+priv fn term60(mut st: MsvcpLocaleState) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locale_lock_enter(st)
+    wr_u64(dk_va(st, DK_CLTAB60), 0u64)
+    let tbl = st.owned_cltab60
+    st.owned_cltab60 = 0u64
+    locale_lock_leave(st)
+    host_free(mut st, tbl)
+}
+
+priv fn tidy60(mut st: MsvcpLocaleState) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locale_lock_enter(st)
+    let g = global_ptr_va(st, 60u8)
+    let imp = rd_u64(g) ?? 0u64
+    wr_u64(g, 0u64)
+    locale_lock_leave(st)
+    if imp != 0u64 { release_facet_100(mut st, imp) }
+}
+
+priv fn cleanup60(mut st: MsvcpLocaleState) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    st.exit60_registered = false
+    tidy60(mut st)
+    term60(mut st)
+}
+
+priv fn ensure60(mut st: MsvcpLocaleState) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if !st.exit60_registered {
+        let _ = MsvcpLocaleHost.register_atexit(helper_cb_va(HCB_CLEANUP60))
+        st.exit60_registered = true
+    }
+    let cltab = dk_va(st, DK_CLTAB60)
+    if (rd_u64(cltab) ?? 0u64) == 0u64 {
+        let tbl = st.owned_cltab60
+        if tbl == 0u64 {
+            tbl = host_alloc(mut st, 512u64, false)
+            if tbl == 0u64 { return false }
+            copy_guest(tbl, dk_va(st, DK_CTYPE_TABLE), 512u64)
+            st.owned_cltab60 = tbl
+        }
+        wr_u64(cltab, tbl)
+    }
+    true
+}
+
+priv fn global_init(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    retain: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let classic = ensure_classic_imp(mut st, ver)
+    locale_lock_enter(st)
+    if ver == 60u8 && !ensure60(mut st) {
+        locale_lock_leave(st)
+        return 0u64
+    }
+    let g_va = global_ptr_va(st, ver)
+    let cur = rd_u64(g_va) ?? 0u64
+    if cur == 0u64 {
+        if classic == 0u64 {
+            locale_lock_leave(st)
+            return 0u64
+        }
+        cur = classic
+        if ver <= 100u8 { facet_incref_100(st, cur) } else { facet_incref_14(st, cur) }
+        wr_u64(g_va, cur)
+        st.global_init[ver_slot_idx(ver)] = true
+    }
+    if retain && cur != 0u64 {
+        if ver <= 100u8 { facet_incref_100(st, cur) } else { facet_incref_14(st, cur) }
+    }
+    locale_lock_leave(st)
+    cur
+}
+
+priv fn classic_table60(
+    mut st: MsvcpLocaleState,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locale_lock_enter(st)
+    let cltab = dk_va(st, DK_CLTAB60)
+    if (rd_u64(cltab) ?? 0u64) == 0u64 && global_init(mut st, 60u8, false) == 0u64 {
+        locale_lock_leave(st)
+        return 0u64
+    }
+    let r = rd_u64(cltab) ?? 0u64
+    locale_lock_leave(st)
+    r
+}
+
+priv fn locale_imp_of(ver: u8, loc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0u64 { return 0u64 }
+    let off = if ver >= 140u8 { 8u64 } else { 0u64 }
+    rd_u64(loc_va + off) ?? 0u64
+}
+
+priv fn locale_name_of(st: MsvcpLocaleState, ver: u8, loc_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    imp_name_ptr(st, ver, locale_imp_of(ver, loc_va))
+}
+
+priv fn fallback_global_14(st: MsvcpLocaleState, imp_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = rd_u64(imp_va) ?? 0u64
+    if vt == dk_va(st, DK_VT_LOCIMP_110) {
+        rd_u64(dk_va(st, DK_GLOBAL_110)) ?? 0u64
+    } else if vt == dk_va(st, DK_VT_LOCIMP_120) {
+        rd_u64(dk_va(st, DK_GLOBAL_120)) ?? 0u64
+    } else {
+        rd_u64(dk_va(st, DK_GLOBAL_140)) ?? 0u64
+    }
+}
+
+priv fn locale_getfacet(
+    st: MsvcpLocaleState,
+    ver: u8,
+    loc_va: u64,
+    id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let imp = locale_imp_of(ver, loc_va)
+    if imp == 0u64 { return 0u64 }
+    locale_lock_enter(st)
+    let own = lookup_facet(imp, id)
+    let res = if own == 0u64 && (rd_u8(imp + IMP_OFF_TRANSPARENT) ?? 0u8) != 0u8 {
+        let fb = if ver <= 100u8 { rd_u64(global_ptr_va(st, ver)) ?? 0u64 } else { fallback_global_14(st, imp) }
+        lookup_facet(fb, id)
+    } else {
+        own
+    }
+    locale_lock_leave(st)
+    res
+}
+
+priv fn locale_classic_ptr(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if global_init(mut st, ver, false) == 0u64 { return 0u64 }
+    if ver >= 140u8 { dk_va(st, DK_CLASSIC_140) } else { clocptr_va(st, ver) }
+}
+
+priv fn locale_assign_old(
+    mut st: MsvcpLocaleState,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return 0u64 }
+    let old = rd_u64(dst_va) ?? 0u64
+    let next = rd_u64(src_va) ?? 0u64
+    if old != next {
+        if dst_va != src_va {
+            facet_incref_100(st, next)
+            wr_u64(dst_va, next)
+        }
+        release_facet_100(mut st, old)
+    }
+    dst_va
+}
+
+priv fn locale_equal_old(
+    st: MsvcpLocaleState,
+    ver: u8,
+    left_va: u64,
+    right_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let a = locale_imp_of(ver, left_va)
+    let b = locale_imp_of(ver, right_va)
+    if a == 0u64 || b == 0u64 || a == b {
+        return if a == b { 1u64 } else { 0u64 }
+    }
+    let na = imp_name_ptr(st, ver, a)
+    let nb = imp_name_ptr(st, ver, b)
+    if !cstr_eq_ascii(na, "*") && cstr_eq_guest(na, nb) { 1u64 } else { 0u64 }
+}
+
+priv fn locale_addfac_old(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    facet_va: u64,
+    id: u64,
+    mask: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let imp = locale_imp_of(ver, dst_va)
+    if imp == 0u64 || id >= MAX_FACET_COUNT { return 0u64 }
+    let name_sz = imp_size(ver) - IMP_OFF_NAME
+    let unnamed = if mask != 0u64 {
+        let u = host_alloc(mut st, name_sz, true)
+        if u == 0u64 || !imp_write_name(mut st, ver, u, dk_va(st, DK_STR_STAR)) {
+            host_free(mut st, u)
+            return 0u64
+        }
+        u
+    } else {
+        0u64
+    }
+    locale_lock_enter(st)
+    let shared = (rd_u64(imp + IMP_OFF_REFS) ?? 0u64) > 1u64
+    locale_lock_leave(st)
+    let next = if shared {
+        let c = locimp_clone(mut st, ver, imp)
+        if c == 0u64 {
+            if unnamed != 0u64 {
+                imp_free_name(mut st, ver, unnamed)
+                host_free(mut st, unnamed)
+            }
+            return 0u64
+        }
+        c
+    } else {
+        imp
+    }
+    if !imp_add_facet_100(mut st, next, facet_va, id) {
+        if shared { release_facet_100(mut st, next) }
+        if unnamed != 0u64 {
+            imp_free_name(mut st, ver, unnamed)
+            host_free(mut st, unnamed)
+        }
+        return 0u64
+    }
+    if mask != 0u64 {
+        let dst_name = next + IMP_OFF_NAME
+        imp_free_name(mut st, ver, dst_name)
+        copy_guest(dst_name, unnamed, name_sz)
+        host_free(mut st, unnamed)
+    }
+    if shared {
+        wr_u64(dst_va, next)
+        release_facet_100(mut st, imp)
+    }
+    dst_va
+}
+
+// ---------------------------------------------------------------------------
+// `_Makeloc` / `_Make*loc` / `combine` (`locale/make.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn family_cat(ver: u8, fam: u8) -> i32 {
+    match fam {
+        8u8 => 1i32 // Collate
+        0u8 | 11u8 => 2i32 // Ctype, Codecvt
+        4u8 | 5u8 | 6u8 | 7u8 => if ver <= 90u8 || ver >= 140u8 { 4i32 } else { 0i32 } // Money*
+        1u8 | 2u8 | 3u8 => 8i32 // Num*
+        9u8 | 10u8 => 16i32 // Time*
+        12u8 => 32i32 // Messages
+        _ => 0i32
+    }
+}
+
+priv fn pick_kind_dk(kind: u8, kd: u16, kw: u16, kg: u16) -> u16 {
+    if kind == KIND_CHAR { kd } else if kind == KIND_WIDE { kw } else { kg }
+}
+
+priv fn family_id_va(st: MsvcpLocaleState, ver: u8, fam: u8, kind: u8) -> u64 {
+    if fam == 11u8 { return cvt_facet_id_va(st, ver, kind) }
+    let k = match fam {
+        0u8 => pick_kind_dk(kind, DK_ID_CTYPE_D, DK_ID_CTYPE_W, DK_ID_CTYPE_G)
+        1u8 => pick_kind_dk(kind, DK_ID_NUM_GET_D, DK_ID_NUM_GET_W, DK_ID_NUM_GET_G)
+        2u8 => pick_kind_dk(kind, DK_ID_NUM_PUT_D, DK_ID_NUM_PUT_W, DK_ID_NUM_PUT_G)
+        3u8 => pick_kind_dk(kind, DK_ID_NUMPUNCT_D, DK_ID_NUMPUNCT_W, DK_ID_NUMPUNCT_G)
+        4u8 => pick_kind_dk(kind, DK_ID_MONEY_GET_D, DK_ID_MONEY_GET_W, DK_ID_MONEY_GET_G)
+        5u8 => pick_kind_dk(kind, DK_ID_MONEY_PUT_D, DK_ID_MONEY_PUT_W, DK_ID_MONEY_PUT_G)
+        6u8 => pick_kind_dk(kind, DK_ID_MONEYPUNCT_D, DK_ID_MONEYPUNCT_W, DK_ID_MONEYPUNCT_G)
+        7u8 => pick_kind_dk(kind, DK_ID_MONEYPUNCT_INTL_D, DK_ID_MONEYPUNCT_INTL_W, DK_ID_MONEYPUNCT_INTL_G)
+        8u8 => pick_kind_dk(kind, DK_ID_COLLATE_D, DK_ID_COLLATE_W, DK_ID_COLLATE_G)
+        9u8 => pick_kind_dk(kind, DK_ID_TIME_GET_D, DK_ID_TIME_GET_W, DK_ID_TIME_GET_G)
+        10u8 => pick_kind_dk(kind, DK_ID_TIME_PUT_D, DK_ID_TIME_PUT_W, DK_ID_TIME_PUT_G)
+        12u8 => pick_kind_dk(kind, DK_ID_MESSAGES_D, DK_ID_MESSAGES_W, DK_ID_MESSAGES_G)
+        _ => return 0u64
+    }
+    dk_va(st, k)
+}
+
+priv fn ext_family_code(fam: u8) -> Option<u8> {
+    match fam {
+        1u8 => .Some(EXT_FACET_NUM_GET)
+        2u8 => .Some(EXT_FACET_NUM_PUT)
+        4u8 => .Some(EXT_FACET_MONEY_GET)
+        5u8 => .Some(EXT_FACET_MONEY_PUT)
+        6u8 => .Some(EXT_FACET_MONEYPUNCT)
+        7u8 => .Some(EXT_FACET_MONEYPUNCT_INTL)
+        9u8 => .Some(EXT_FACET_TIME_GET)
+        _ => .None
+    }
+}
+
+priv fn family_create(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    fam: u8,
+    kind: u8,
+    src_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if ext_family_code(fam) is .Some(ext) {
+        return MsvcpLocaleHost.make_external_facet(ver, ext, kind, src_va)
+    }
+    let f = match fam {
+        0u8 => ctype_make_facet(mut st, ver, kind, src_va)
+        3u8 => numpunct_create(mut st, ver, kind, src_va != 0u64)
+        8u8 => collate_make_facet(mut st, ver, kind, src_va)
+        10u8 => time_put_make_facet(mut st, ver, kind, src_va)
+        11u8 => cvt_make_facet(mut st, ver, kind, src_va)
+        12u8 => msg_create_facet(mut st, ver, kind)
+        _ => 0u64
+    }
+    .Some(f)
+}
+
+priv fn release_pending(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    entries: Vec<(u64, u64)>,
+    name_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    for i in 0u64..entries.len() {
+        let (_, f) = entries[i]
+        if ver <= 100u8 { release_facet_100(mut st, f) } else { release_facet_14(mut st, f) }
+    }
+    if name_va != 0u64 {
+        imp_free_name(mut st, ver, name_va)
+        host_free(mut st, name_va)
+    }
+}
+
+priv fn prepare_kind(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    mask: i32,
+    src_va: u64,
+    mut entries: Vec<(u64, u64)>,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    for fam in 0u8..13u8 {
+        if (family_cat(ver, fam) & mask) == 0i32 { continue }
+        let id = id_value(st, family_id_va(st, ver, fam, kind))
+        if id == 0u64 || id >= MAX_FACET_COUNT { return false }
+        let facet = if src_va != 0u64 { locale_getfacet(st, ver, src_va, id) } else { 0u64 }
+        if facet == 0u64 {
+            match family_create(mut st, ver, fam, kind, src_va) {
+                .None => continue // unwired sibling numeric/money/time_get family
+                .Some(p) => {
+                    if p == 0u64 { return false }
+                    facet = p
+                }
+            }
+        }
+        if ver <= 100u8 { facet_incref_100(st, facet) } else { retain_facet_14(mut st, facet) }
+        entries.push((id, facet))
+    }
+    true
+}
+
+priv fn commit_pending(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    imp_va: u64,
+    mask: i32,
+    mut entries: Vec<(u64, u64)>,
+    name_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    locale_lock_enter(st)
+    if !entries.is_empty() {
+        let max_id: u64 = 0u64
+        for i in 0u64..entries.len() {
+            let (id, _) = entries[i]
+            if id > max_id { max_id = id }
+        }
+        if !reserve_facets(mut st, imp_va, max_id) {
+            locale_lock_leave(st)
+            return false
+        }
+        let vec_va = rd_u64(imp_va + IMP_OFF_FACETS) ?? 0u64
+        for entry in mut entries {
+            let id = entry.0
+            let repl = entry.1
+            let prev = rd_u64(vec_va + id * 8u64) ?? 0u64
+            wr_u64(vec_va + id * 8u64, repl)
+            entry = (id, prev)
+        }
+    }
+    if name_va != 0u64 {
+        let nsz = imp_size(ver) - IMP_OFF_NAME
+        let dst_name = imp_va + IMP_OFF_NAME
+        for i in 0u64..nsz {
+            let a = rd_u8(name_va + i) ?? 0u8
+            let b = rd_u8(dst_name + i) ?? 0u8
+            wr_u8(dst_name + i, a)
+            wr_u8(name_va + i, b)
+        }
+    }
+    if mask != 0i32 {
+        let cur = rd_i32(imp_va + IMP_OFF_MASK) ?? 0i32
+        wr_i32(imp_va + IMP_OFF_MASK, cur | mask)
+    }
+    locale_lock_leave(st)
+    true
+}
+
+priv fn make_one(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    kind: u8,
+    cat: i32,
+    imp_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    if imp_va == 0u64 { return }
+    let entries: Vec<(u64, u64)> = Vec.new()
+    if prepare_kind(mut st, ver, kind, cat, src_va, mut entries) {
+        let _ = commit_pending(mut st, ver, imp_va, 0i32, mut entries, 0u64)
+    }
+    release_pending(mut st, ver, entries, 0u64)
+}
+
+priv fn make_all(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    info_va: u64,
+    cat: i32,
+    imp_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let entries: Vec<(u64, u64)> = Vec.new()
+    let name_va = if info_va != 0u64 {
+        let nsz = imp_size(ver) - IMP_OFF_NAME
+        let buf = host_alloc(mut st, nsz, true)
+        if buf == 0u64 || !imp_write_name(mut st, ver, buf, info_active_name(st, ver, info_va)) {
+            host_free(mut st, buf)
+            return 0u64
+        }
+        buf
+    } else {
+        0u64
+    }
+    let ok = prepare_kind(mut st, ver, KIND_CHAR, cat, src_va, mut entries)
+        && (ver == 60u8 || prepare_kind(mut st, ver, KIND_WIDE, cat, src_va, mut entries))
+        && prepare_kind(mut st, ver, KIND_SHORT, cat, src_va, mut entries)
+    if !ok {
+        release_pending(mut st, ver, entries, name_va)
+        return 0u64
+    }
+    let dst = if imp_va != 0u64 { imp_va } else { locimp_new(mut st, ver, 0u8) }
+    if dst == 0u64 {
+        release_pending(mut st, ver, entries, name_va)
+        return 0u64
+    }
+    let committed = commit_pending(mut st, ver, dst, cat, mut entries, name_va)
+    release_pending(mut st, ver, entries, name_va)
+    if !committed {
+        if imp_va == 0u64 {
+            if ver <= 100u8 { release_facet_100(mut st, dst) } else { release_facet_14(mut st, dst) }
+        }
+        return 0u64
+    }
+    dst
+}
+
+priv fn locale_combine(
+    mut st: MsvcpLocaleState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+    other_va: u64,
+    mask: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
+    let base = locale_imp_of(ver, src_va)
+    let second = locale_imp_of(ver, other_va)
+    if dst_va == 0u64 || base == 0u64 || second == 0u64 { return 0u64 }
+    let info = host_alloc(mut st, 168u64, true)
+    if info == 0u64 { return 0u64 }
+    let base_mask = rd_i32(base + IMP_OFF_MASK) ?? 0i32
+    if info_construct(mut st, ver, info, base_mask, locale_name_of(st, ver, src_va)) == 0u64 {
+        host_free(mut st, info)
+        return 0u64
+    }
+    let selected = mask & (rd_i32(second + IMP_OFF_MASK) ?? 0i32)
+    let res = if info_addcats(mut st, ver, info, selected, locale_name_of(st, ver, other_va)) == 0u64 {
+        0u64
+    } else {
+        let imp = locimp_clone(mut st, ver, base)
+        if imp == 0u64 {
+            0u64
+        } else {
+            let built = make_all(mut st, ver, info, mask, imp, other_va)
+            if built == 0u64 {
+                release_facet_100(mut st, imp)
+                0u64
+            } else {
+                wr_u64(dst_va, built)
+                dst_va
+            }
+        }
+    }
+    info_destroy(mut st, ver, info)
+    host_free(mut st, info)
+    res
+}

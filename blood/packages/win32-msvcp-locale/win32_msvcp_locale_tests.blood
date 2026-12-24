@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvcp140/{locale,ctype,codecvt,messages,ctraits,locks,support}
+// unit tests and Wine 12.0-rc2 dlls/msvcp{60,90,120,140}/tests/*.c.
+// Copyright 2010-2012 Piotr Caban for CodeWeavers, 2011 Alexandre Julliard, 2016 Daniel Lehman.
+
+/// Focused unit tests for `win32_msvcp_locale`: registration counts, strict
+/// zero-overlap with `win32_msvcp`, `MsvcpLocaleLinks` aliasing, `_Facet_base`,
+/// `locale::facet`, `_Locimp`, `locale::id`, `_Locinfo`, `_Yarn`, `_Timevec`,
+/// `ctype`, `codecvt` (char/wide/UTF-16/UTF-32/legacy/VC6), `collate`,
+/// `numpunct`, `time_put`, `messages`, `ctraits`, `locks`, `support`, legacy
+/// `basic_string`, and idempotent `MsvcpLocaleState.destroy()`.
+namespace win32_msvcp_locale
+
+priv fn t_alloc_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 16384u64 } else { ps }
+    let va = (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    let _ = (try port_guest_mem.zero(va, len)).is_ok()
+    va
+}
+
+priv fn t_free_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 16384u64 } else { ps }
+    let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+priv fn t_write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { wr_u8(va + i, s.byte(i)) }
+    wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_read_ascii(va: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { b.push_byte(rd_u8(va + i) ?? 0u8) }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn t_call(
+    mut st: MsvcpLocaleState,
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    sym: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    stack_va: u64,
+    s0: u64, s1: u64, s2: u64, s3: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let resolved = (try reg.resolve_name(dll, sym)).ok()
+    assert resolved.is_some()
+    let .Some(target) = resolved else {
+        return DispatchResult { outcome: .Return(0u64) }
+    }
+    let va = match target {
+        .FnPtr(p) => p
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    if stack_va != 0u64 {
+        wr_u64(stack_va + 0u64, s0)
+        wr_u64(stack_va + 8u64, s1)
+        wr_u64(stack_va + 16u64, s2)
+        wr_u64(stack_va + 24u64, s3)
+    }
+    let args = Win64Args.from_regs(a0, a1, a2, a3, stack_va)
+    let res = dispatch_va(mut st, va, args)
+    assert res.is_some()
+    let .Some(r) = res else { return DispatchResult { outcome: .Return(0u64) } }
+    r
+}
+
+priv fn t_data(reg: win32_abi_core.DllRegistry, dll: str, sym: str) -> u64 {
+    let resolved = (try reg.resolve_name(dll, sym)).ok()
+    assert resolved.is_some()
+    let .Some(target) = resolved else { return 0u64 }
+    match target {
+        .DataPtr(p) => p
+        _ => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn t_ret(r: DispatchResult) -> u64 {
+    match r.outcome {
+        .Return(v) => v
+        _ => {
+            assert false
+            0u64
+        }
+    }
+}
+
+test "registration counts per-dll masks and validation errors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        assert !st.is_destroyed()
+        let (slab_base, slab_len) = st.data_slab_span()
+        assert slab_base != 0u64
+        assert slab_len == DATA_SLAB_BYTES
+        assert DISPATCH_BASE == 0xFFFF_4D53_4C00_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_END == DISPATCH_BASE + EXPORT_COUNT * 16u64
+        assert FN_REGISTRY_ENTRIES == 2616u64
+        assert DATA_REGISTRY_ENTRIES == 288u64
+        assert TOTAL_REGISTRY_ENTRIES == 2904u64
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_fn_exports_at(mut reg, 0u64, 16u64)).is_err()
+        assert (try register_fn_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+        assert (try register_fn_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err()
+
+        let total = register_exports(mut reg, st)
+        assert total == TOTAL_REGISTRY_ENTRIES
+        assert reg.builtin_count() == TOTAL_REGISTRY_ENTRIES
+        assert reg.dll_count() == 8u64
+
+        // Per-DLL subset registration checks.
+        let r140 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r140, st, DLL_MASK_MSVCP140) == 262u64
+        let rwin = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut rwin, st, DLL_MASK_MSVCP_WIN) == 315u64
+        let r60 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r60, st, DLL_MASK_MSVCP60) == 330u64
+        let r80 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r80, st, DLL_MASK_MSVCP80) == 530u64
+        let r90 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r90, st, DLL_MASK_MSVCP90) == 528u64
+        let r100 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r100, st, DLL_MASK_MSVCP100) == 307u64
+        let r110 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r110, st, DLL_MASK_MSVCP110) == 316u64
+        let r120 = win32_abi_core.DllRegistry.new()
+        assert register_dll_exports(mut r120, st, DLL_MASK_MSVCP120) == 316u64
+
+        assert export_name_by_id(0u32).is_some()
+        assert export_name_by_id(EXPORT_COUNT.to_u32()).is_none()
+        let .Some(fb_id) = export_id_by_name("??0_Facet_base@std@@QEAA@XZ") else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(export_token(fb_id))
+        assert is_any_token(export_token(fb_id))
+        assert !is_any_token(0u64)
+
+        let .Some(nan_id) = export_id_by_name(r#"?_Nanv@?$_Ctraits@N@std@@SAN@Z"#) else {
+            // Check with exact mangling via catalog.
+            let .Some(inf_id) = export_id_by_name(r#"?_Infv@?$_Ctr@M@std@@SAMM@Z"#) else {
+                assert false
+                return
+            }
+            assert export_uses_xmm(inf_id)
+            assert export_returns_xmm0(inf_id)
+            return
+        }
+        let _ = nan_id
+    }
+}
+
+test "strict zero overlap with win32_msvcp and locale id aliasing" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(msvcp) = (try win32_msvcp.MsvcpState.default_new()).ok() else {
+            assert false
+            return
+        }
+        defer msvcp.destroy()
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let n_msvcp = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+        let before = reg.builtin_count()
+        assert n_msvcp > 0u64
+
+        let mdata = win32_msvcp.msvcp_data_exports(msvcp)
+        let links = MsvcpLocaleLinks.from_msvcp_data(mdata.view_of())
+        let .Some(st) = (try MsvcpLocaleState.with_links(links)).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        // Verify zero collisions for every FnPtr and DataPtr across all 8 DLLs.
+        let collisions: u64 = 0u64
+        for i in 0u64..EXPORT_COUNT {
+            let sp = spec_by_id_raw(i.to_u32())
+            for d in 0u8..8u8 {
+                if (sp.dll_mask & dll_mask_for_index(d)) != 0u8 {
+                    let dll = dll_name_for_index(d)
+                    if reg.contains_direct(dll, .Name(sp.name.clone())) {
+                        collisions += 1u64
+                        dbg("FN_COLLISION: $dll!${sp.name}")
+                    }
+                }
+            }
+        }
+        let dlist = locale_data_exports(st)
+        for i in 0u64..dlist.len() {
+            let de = dlist[i]
+            if reg.contains_direct(de.dll, .Name(de.name.clone())) {
+                collisions += 1u64
+                dbg("DATA_COLLISION: ${de.dll}!${de.name}")
+            }
+        }
+        assert collisions == 0u64
+
+        let added = register_exports(mut reg, st)
+        assert added == TOTAL_REGISTRY_ENTRIES
+        assert reg.builtin_count() == before + TOTAL_REGISTRY_ENTRIES
+
+        // Confirm aliased `locale::id` VA is shared between `msvcp140` and `msvcp60..120`.
+        let ct_id = r#"?id@?$ctype@D@std@@2V0locale@2@A"#
+        let va140 = t_data(reg, "msvcp140.dll", ct_id)
+        let va100 = t_data(reg, "msvcp100.dll", ct_id)
+        assert va140 != 0u64
+        assert va140 == va100
+    }
+}
+
+test "facet_base rtti locator copy assign deleting dtor and purecall" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        st.set_type_info_vftable(0x1122_3344_5566_7788u64)
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let page = t_alloc_page()
+        defer t_free_page(page)
+
+        let a = page + 1u64 // unaligned!
+        let b = page + 17u64
+        let vptr = t_data(reg, "msvcp140.dll", "??_7_Facet_base@std@@6B@")
+        let vptr11 = t_data(reg, "msvcp110.dll", "??_7_Facet_base@std@@6B@")
+        assert vptr != vptr11
+        let loc_va = rd_u64(vptr - 8u64) ?? 0u64
+        assert loc_va != 0u64
+        assert (rd_u32(loc_va) ?? 0u32) == 1u32
+
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", "??0_Facet_base@std@@QEAA@XZ", a, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == a
+        assert (rd_u64(a) ?? 0u64) == vptr
+        wr_u64(a, 0xDEAD_BEEFu64)
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", "??0_Facet_base@std@@QEAA@AEBV01@@Z", b, a, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == b
+        assert (rd_u64(b) ?? 0u64) == vptr
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", "??4_Facet_base@std@@QEAAAEAV01@AEBV01@@Z", a, b, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == a
+        assert (rd_u64(a) ?? 0u64) == 0xDEAD_BEEFu64
+
+        // Deleting dtor (flag 0) and purecall abort on slot 1.
+        let del_fn = rd_u64(vptr) ?? 0u64
+        let dr = dispatch_va(mut st, del_fn, Win64Args.from_regs(b, 0u64, 0u64, 0u64, 0u64))
+        assert dr.is_some()
+        let pc_fn = rd_u64(vptr + 8u64) ?? 0u64
+        let .Some(pr) = dispatch_va(mut st, pc_fn, Win64Args.from_regs(b, 0u64, 0u64, 0u64, 0u64)) else {
+            assert false
+            return
+        }
+        assert pr.outcome is .Abort { .. }
+    }
+}
+
+test "locimp facet id locinfo yarn timevec and makeloc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let page = t_alloc_page()
+        defer t_free_page(page)
+
+        // _Locinfo VC14 (via msvcp_win.dll) + null name throw + bad locale name -> "*".
+        let info = page + 1u64
+        let bad = page + 256u64
+        t_write_cstr(bad, "not_a_real_locale_xyz")
+        assert t_ret(t_call(mut st, reg, "msvcp_win.dll", "??_F_Locinfo@std@@QEAAXXZ", info, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == info
+        assert st.lockit_recursion(0i32) == 1u32
+        let _ = t_call(mut st, reg, "msvcp_win.dll", "?_Addcats@_Locinfo@std@@QEAAAEAV12@HPEBD@Z", info, 1u64, bad, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp_win.dll", "?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z", info, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert st.lockit_recursion(0i32) == 0u32
+
+        let thr = t_call(mut st, reg, "msvcp_win.dll", "?_Addcats@_Locinfo@std@@QEAAAEAV12@HPEBD@Z", info, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert thr.outcome is .Throw { .. }
+
+        // VC6 _Locinfo + copy60 + classic_table60/term60.
+        let i60a = page + 512u64
+        let i60b = page + 700u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp60.dll", "??_F_Locinfo@std@@QEAAXXZ", i60a, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert t_ret(t_call(mut st, reg, "msvcp60.dll", "??0_Locinfo@std@@QEAA@AEBV01@@Z", i60b, i60a, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == i60b
+        provide { MsvcpLocaleHost.Unavailable } {
+            info_destroy(mut st, 60u8, i60a)
+            info_destroy(mut st, 60u8, i60b)
+        }
+        let ct60 = t_ret(t_call(mut st, reg, "msvcp60.dll", r#"?classic_table@?$ctype@D@std@@KAPEBFXZ"#, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert ct60 != 0u64
+        let _ = t_call(mut st, reg, "msvcp60.dll", r#"?_Term@?$ctype@D@std@@KAXXZ"#, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert (rd_u64(t_data(reg, "msvcp60.dll", r#"?_Cltab@?$ctype@D@std@@0PEBFEB"#)) ?? 1u64) == 0u64
+
+        // VC8 _Locimp + 64-bit facet refcounts + _Addfac + _Makeloc.
+        let imp = page + 1024u64
+        let fac = page + 1200u64
+        let refs: u64 = 0x1_0000_0001u64
+        assert t_ret(t_call(mut st, reg, "msvcp80.dll", "??0facet@locale@std@@IEAA@_K@Z", fac, refs, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == fac
+        assert t_ret(t_call(mut st, reg, "msvcp80.dll", "??0_Locimp@locale@std@@AEAA@_N@Z", imp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == imp
+        let _ = t_call(mut st, reg, "msvcp80.dll", "?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z", imp, fac, 44u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert (rd_u64(fac + 8u64) ?? 0u64) == refs + 1u64
+        assert (rd_u64(imp + 24u64) ?? 0u64) == 45u64
+        let _ = t_call(mut st, reg, "msvcp80.dll", "??1_Locimp@locale@std@@MEAA@XZ", imp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert (rd_u64(fac + 8u64) ?? 0u64) == refs
+
+        // _Makeloc VC14 installs owned facets cleanly and preserves mask.
+        let _ = t_ret(t_call(mut st, reg, "msvcp_win.dll", "??_F_Locinfo@std@@QEAAXXZ", info, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let made = t_ret(t_call(mut st, reg, "msvcp140.dll", "?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z", info, 0x3Fu64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert made != 0u64
+        assert (rd_i32(made + 0x20u64) ?? 0i32) == 0x3Fi32
+        let _ = t_call(mut st, reg, "msvcp_win.dll", "?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z", info, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let imp_del = rd_u64(rd_u64(made) ?? 0u64) ?? 0u64
+        let _ = dispatch_va(mut st, imp_del, Win64Args.from_regs(made, 1u64, 0u64, 0u64, 0u64))
+
+        // _Yarn + _Timevec move semantics.
+        let y = page + 1400u64
+        let tv1 = page + 1500u64
+        let tv2 = page + 1520u64
+        let _ = t_call(mut st, reg, "msvcp100.dll", r#"??0?$_Yarn@D@std@@QEAA@PEBD@Z"#, y, bad, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?empty@?$_Yarn@D@std@@QEBA_NXZ"#, y, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        let _ = t_call(mut st, reg, "msvcp100.dll", r#"?_Tidy@?$_Yarn@D@std@@AEAAXXZ"#, y, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?empty@?$_Yarn@D@std@@QEBA_NXZ"#, y, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+        let _ = t_call(mut st, reg, "msvcp140.dll", "??0_Timevec@std@@QEAA@PEAX@Z", tv1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp_win.dll", "?_Gettnames@_Locinfo@std@@QEBA?AV_Timevec@2@XZ", info, tv1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let p1 = t_ret(t_call(mut st, reg, "msvcp140.dll", "?_Getptr@_Timevec@std@@QEBAPEAXXZ", tv1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert p1 != 0u64
+        let _ = t_call(mut st, reg, "msvcp140.dll", "??0_Timevec@std@@QEAA@AEBV01@@Z", tv2, tv1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", "?_Getptr@_Timevec@std@@QEBAPEAXXZ", tv1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", "?_Getptr@_Timevec@std@@QEBAPEAXXZ", tv2, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == p1
+        let _ = t_call(mut st, reg, "msvcp140.dll", "??1_Timevec@std@@QEAA@XZ", tv2, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // locale::id counter & assignment.
+        let id1 = page + 1600u64
+        let id2 = page + 1616u64
+        let _ = t_call(mut st, reg, "msvcp_win.dll", "??_Fid@locale@std@@QEAAXXZ", id1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp_win.dll", "??_Fid@locale@std@@QEAAXXZ", id2, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let n1 = t_ret(t_call(mut st, reg, "msvcp100.dll", "??Bid@locale@std@@QEAA_KXZ", id1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let n2 = t_ret(t_call(mut st, reg, "msvcp100.dll", "??Bid@locale@std@@QEAA_KXZ", id2, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert n1 != 0u64 && n2 == n1 + 1u64
+
+        // VC11/VC12 distinct _Init/_Clocptr + _New_Locimp + _Makewloc + _Makexloc + _Makeushloc + transparent fallback.
+        let g11 = t_ret(t_call(mut st, reg, "msvcp110.dll", "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let g12 = t_ret(t_call(mut st, reg, "msvcp120.dll", "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert g11 != 0u64 && g12 != 0u64 && g11 != g12
+        assert g11 == (rd_u64(t_data(reg, "msvcp110.dll", "?_Clocptr@_Locimp@locale@std@@0PEAV123@EA")) ?? 0u64)
+        let transp = t_ret(t_call(mut st, reg, "msvcp110.dll", "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z", 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert transp != 0u64
+        let _ = t_call(mut st, reg, "msvcp140.dll", "?_Makexloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z", info, 0x3Fu64, transp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp140.dll", "?_Makewloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z", info, 0x3Fu64, transp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp140.dll", "?_Makeushloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z", info, 0x3Fu64, transp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let tr_del = rd_u64(rd_u64(transp) ?? 0u64) ?? 0u64
+        let _ = dispatch_va(mut st, tr_del, Win64Args.from_regs(transp, 1u64, 0u64, 0u64, 0u64))
+    }
+}
+
+test "ctype classification scan_is scan_not case and vc8 secure throw" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let page = t_alloc_page()
+        defer t_free_page(page)
+        let stk = page + 3800u64
+
+        assert (rd_u64(t_data(reg, "msvcp140.dll", r#"?table_size@?$ctype@D@std@@2_KB"#)) ?? 0u64) == 256u64
+        // Narrow CTYPE: tab 0x09 is NOT _BLANK, while space 0x20 IS _BLANK.
+        assert (ctype_mask_ascii(0x09u8) & CT_BLANK) == 0u16
+        assert (ctype_mask_ascii(0x20u8) & CT_BLANK) != 0u16
+
+        let ct = page + 1u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??_F?$ctype@D@std@@QEAAXXZ"#, ct, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let s = page + 128u64
+        t_write_cstr(s, "ab3Z")
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?scan_is@?$ctype@D@std@@QEBAPEBDFPEBD0@Z"#, ct, CT_DIGIT.to_u64(), s, s + 4u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == s + 2u64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?scan_not@?$ctype@D@std@@QEBAPEBDFPEBD0@Z"#, ct, CT_LOWER.to_u64(), s, s + 4u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == s + 2u64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?tolower@?$ctype@D@std@@QEBADD@Z"#, ct, 0x5Au64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0x7Au64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?toupper@?$ctype@D@std@@QEBADD@Z"#, ct, 0x61u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0x41u64
+        let _ = t_call(mut st, reg, "msvcp140.dll", r#"??1?$ctype@D@std@@MEAA@XZ"#, ct, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // VC8 ctype<wchar_t>::_Widen_s overflow throws out_of_range.
+        let cw = page + 256u64
+        let dst = page + 512u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp80.dll", r#"??_F?$ctype@_W@std@@QEAAXXZ"#, cw, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let r = t_call(mut st, reg, "msvcp80.dll", r#"?_Widen_s@?$ctype@_W@std@@QEBAPEBDPEBD0PEA_W_K@Z"#, cw, s, s + 4u64, dst, stk, 2u64, 0u64, 0u64, 0u64)
+        assert r.outcome is .Throw { .. }
+        let _ = t_call(mut st, reg, "msvcp80.dll", r#"??1?$ctype@_W@std@@MEAA@XZ"#, cw, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+test "codecvt char wide utf16 utf32 and legacy vc6 conversions" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let page = t_alloc_page()
+        defer t_free_page(page)
+        let stk = page + 3800u64
+
+        // codecvt<char> -> always_noconv == 1.
+        let cc = page + 1u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??_F?$codecvt@DDU_Mbstatet@@@std@@QEAAXXZ"#, cc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?always_noconv@codecvt_base@std@@QEBA_NXZ"#, cc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+        // codecvt<char16_t> BOM + U+1F600 (F0 9F 98 80) -> D83D DE00 + round-trip out.
+        let u16f = page + 64u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??_F?$codecvt@_SDU_Mbstatet@@@std@@QEAAXXZ"#, u16f, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        let mbst = page + 128u64
+        let src = page + 160u64
+        let snext = page + 192u64
+        let dst = page + 224u64
+        let dnext = page + 256u64
+        wr_bytes(src, [0xEFu8, 0xBBu8, 0xBFu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+        wr_u64(mbst, 0u64)
+        let rc = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?in@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_S3AEAPEA_S@Z"#, u16f, mbst, src, src + 7u64, stk, snext, dst, dst + 4u64, dnext))
+        assert rc == 0u64
+        assert (rd_u16(dst) ?? 0u16) == 0xD83Du16
+        assert (rd_u16(dst + 2u64) ?? 0u16) == 0xDE00u16
+        assert (rd_u64(dnext) ?? 0u64) == dst + 4u64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?unshift@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z"#, u16f, mbst, src, src + 4u64, stk, dnext, 0u64, 0u64, 0u64)) == 0u64
+
+        // codecvt<char16_t> out with GENERATE_HEADER (mode = 2).
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??0?$codecvt@_SDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@KW4_Codecvt_mode@1@_K@Z"#, u16f, 0u64, 0x10FFFFu64, 2u64, stk, 0u64, 0u64, 0u64, 0u64))
+        let outb = page + 300u64
+        wr_u64(mbst, 0u64)
+        let rco = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?out@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_S1AEAPEB_SPEAD3AEAPEAD@Z"#, u16f, mbst, dst, dst + 4u64, stk, snext, outb, outb + 8u64, dnext))
+        assert rco == 0u64
+        assert (rd_u64(dnext) ?? 0u64) == outb + 7u64
+        assert (rd_u8(outb) ?? 0u8) == 0xEFu8 && (rd_u8(outb + 3u64) ?? 0u8) == 0xF0u8 && (rd_u8(outb + 6u64) ?? 0u8) == 0x80u8
+
+        // codecvt<char32_t> maxcode enforcement.
+        let u32f = page + 400u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@KW4_Codecvt_mode@1@_K@Z"#, u32f, 0u64, 0x7Fu64, 0u64, stk, 0u64, 0u64, 0u64, 0u64))
+        wr_u64(mbst, 0u64)
+        let rce = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?in@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z"#, u32f, mbst, src + 3u64, src + 7u64, stk, snext, dst, dst + 4u64, dnext))
+        assert rce == 2u64
+
+        // VC6 mbrlen / mbrtowc / wcsrtombs in C locale.
+        let cstr = page + 500u64
+        t_write_cstr(cstr, "Hi")
+        let wc_out = page + 520u64
+        assert t_ret(t_call(mut st, reg, "msvcp60.dll", "mbrtowc", wc_out, cstr, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        assert (rd_u16(wc_out) ?? 0u16) == 0x48u16
+        assert t_ret(t_call(mut st, reg, "msvcp60.dll", "mbrlen", cstr, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 1u64
+
+        // VC6 wcsrtombs + codecvt<unsigned short> do_length60 + UTF-8 codecvt<wchar_t>.
+        let ws = page + 540u64
+        let wsp = page + 560u64
+        let mbout = page + 580u64
+        wr_u16(ws + 0u64, 0x41u16)
+        wr_u16(ws + 2u64, 0x42u16)
+        wr_u16(ws + 4u64, 0u16)
+        wr_u64(wsp, ws)
+        assert t_ret(t_call(mut st, reg, "msvcp60.dll", "wcsrtombs", mbout, wsp, 8u64, mbst, 0u64, 0u64, 0u64, 0u64, 0u64)) == 2u64
+        assert t_read_ascii(mbout, 2u64) == "AB" && (rd_u64(wsp) ?? 1u64) == 0u64
+
+        let c60 = page + 600u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp60.dll", r#"??0?$codecvt@GDH@std@@QEAA@_K@Z"#, c60, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert t_ret(t_call(mut st, reg, "msvcp60.dll", r#"?length@?$codecvt@GDH@std@@QEBAHAEAHPEBG1_K@Z"#, c60, mbst, ws, ws + 4u64, stk, 1u64, 0u64, 0u64, 0u64)) == 1u64
+
+        let cw14 = page + 640u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z"#, cw14, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        // Patch frozen _Cvtvec to UTF-8 (page=65001, mb_cur_max=4, is_clocale=0).
+        wr_u32(cw14 + 16u64, 65001u32)
+        wr_u32(cw14 + 20u64, 4u32)
+        wr_i32(cw14 + 24u64, 0i32)
+        wr_bytes(src, [0xCEu8, 0xB1u8]) // U+03B1 Greek small alpha
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z"#, cw14, mbst, src, src + 2u64, stk, snext, dst, dst + 2u64, dnext)) == 0u64
+        assert (rd_u16(dst) ?? 0u16) == 0x03B1u16
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?length@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1_K@Z"#, cw14, mbst, src, src + 2u64, stk, 4u64, 0u64, 0u64, 0u64)) == 2u64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?unshift@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z"#, cw14, mbst, outb, outb + 4u64, stk, dnext, 0u64, 0u64, 0u64)) == 0u64
+    }
+}
+
+test "collate numpunct messages time_put ctraits locks support and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else {
+            assert false
+            return
+        }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let page = t_alloc_page()
+        defer t_free_page(page)
+        let stk = page + 3800u64
+
+        // collate<unsigned short> (VC9) hash / compare / transform.
+        let col = page + 1u64
+        let txt = page + 64u64
+        let out = page + 128u64
+        wr_u16(txt + 0u64, 65u16)
+        wr_u16(txt + 2u64, 0u16)
+        wr_u16(txt + 4u64, 66u16)
+        let _ = t_ret(t_call(mut st, reg, "msvcp90.dll", r#"??0?$collate@G@std@@QEAA@_K@Z"#, col, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?hash@?$collate@G@std@@QEBAJPEBG0@Z"#, col, txt, txt + 6u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0x0041_0042u64
+        assert t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?compare@?$collate@G@std@@QEBAHPEBG000@Z"#, col, txt, txt + 6u64, txt, stk, txt + 6u64, 0u64, 0u64, 0u64)) == 0u64
+        assert t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?transform@?$collate@G@std@@QEBA?AV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@PEBG0@Z"#, col, out, txt, txt + 6u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == out
+        assert old_str_len(90u8, out) == 3u64
+        let _ = t_call(mut st, reg, "msvcp90.dll", r#"??1?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QEAA@XZ"#, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // numpunct<unsigned short> (VC9) decimal_point & truename.
+        let np = page + 200u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp90.dll", r#"??0?$numpunct@G@std@@QEAA@_K@Z"#, np, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?decimal_point@?$numpunct@G@std@@QEBAGXZ"#, np, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0x2Eu64
+        let _ = t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?truename@?$numpunct@G@std@@QEBA?AV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@XZ"#, np, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert old_str_len(90u8, out) == 4u64
+        let _ = t_call(mut st, reg, "msvcp90.dll", r#"??1?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QEAA@XZ"#, out, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let np_del = rd_u64(rd_u64(np) ?? 0u64) ?? 0u64
+        let _ = dispatch_va(mut st, np_del, Win64Args.from_regs(np, 0u64, 0u64, 0u64, 0u64))
+
+        // messages<char> (VC9): open == -1, get copies fallback.
+        let msg = page + 300u64
+        let fb = page + 340u64
+        let fb_txt = page + 400u64
+        t_write_cstr(fb_txt, "fallback")
+        let _ = t_ret(t_call(mut st, reg, "msvcp90.dll", r#"??0?$messages@D@std@@QEAA@_K@Z"#, msg, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?do_open@?$messages@D@std@@MEBAHAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@AEBVlocale@2@@Z"#, msg, fb, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == i32_rax(-1i32)
+        provide { MsvcpLocaleHost.Unavailable } {
+            let _ = old_str_from_cstr(mut st, 90u8, fb, fb_txt)
+        }
+        assert t_ret(t_call(mut st, reg, "msvcp90.dll", r#"?get@?$messages@D@std@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@HHHAEBV32@@Z"#, msg, out, i32_rax(-1i32), 0u64, stk, 0u64, fb, 0u64, 0u64)) == out
+        assert t_read_ascii(old_str_unit_ptr(st, 90u8, out, 1u64), 8u64) == "fallback"
+
+        // time_put<char> (VC14) into mock BasicStreambuf.
+        let tp = page + 500u64
+        let tm = page + 540u64
+        let sb = page + 600u64
+        let pnext = page + 720u64
+        let pcnt = page + 736u64
+        let obuf = page + 768u64
+        let pat = page + 900u64
+        let it = page + 960u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??_F?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAAXXZ"#, tp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        wr_i32(tm + 0u64, 9i32)
+        wr_i32(tm + 4u64, 5i32)
+        wr_i32(tm + 8u64, 16i32)
+        wr_i32(tm + 12u64, 3i32)
+        wr_i32(tm + 16u64, 1i32)
+        wr_i32(tm + 20u64, 101i32)
+        wr_i32(tm + 24u64, 6i32)
+        wr_i32(tm + 28u64, 33i32)
+        wr_u64(pnext, obuf)
+        wr_i32(pcnt, 64i32)
+        wr_u64(sb + 0x40u64, pnext)
+        wr_u64(sb + 0x58u64, pcnt)
+        wr_u8(it, 0u8)
+        wr_u64(it + 8u64, sb)
+        t_write_cstr(pat, "%F %T %#m %a")
+        let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z"#, tp, it, it, 0u64, stk, 0x20u64, tm, pat, pat + 12u64))
+        assert (rd_u8(it) ?? 1u8) == 0u8
+        assert t_read_ascii(obuf, 25u64) == "2001-02-03 16:05:09 2 Sat"
+        let _ = t_call(mut st, reg, "msvcp140.dll", r#"??1?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ"#, tp, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // ctraits XMM0 f64 QNaN (VC6 negative vs VC8 positive) & _Isinf.
+        let .Some(id_nan60) = export_id_by_name(r#"?_Nanv@?$_Ctr@N@std@@SANN@Z"#) else {
+            assert false
+            return
+        }
+        let .Some(id_nan80) = export_id_by_name(r#"?_Nanv@?$_Ctraits@N@std@@SANN@Z"#) else {
+            assert false
+            return
+        }
+        let .Some(id_inf80) = export_id_by_name(r#"?_Isinf@?$_Ctraits@N@std@@SA_NN@Z"#) else {
+            assert false
+            return
+        }
+        provide { MsvcpLocaleHost.Unavailable } {
+            let .Some(rn60) = dispatch_by_id_xmm_with_host(mut st, id_nan60, Win64Args.default(), Win64XmmArgs.new(0u64)) else {
+            assert false
+            return
+        }
+            assert rn60.returns_xmm0 && rn60.xmm0 == 0xFFF8_0000_0000_0000u64
+            let .Some(rn80) = dispatch_by_id_xmm_with_host(mut st, id_nan80, Win64Args.default(), Win64XmmArgs.new(0u64)) else {
+            assert false
+            return
+        }
+            assert rn80.returns_xmm0 && rn80.xmm0 == 0x7FF8_0000_0000_0000u64
+            let .Some(ri) = dispatch_by_id_xmm_with_host(mut st, id_inf80, Win64Args.default(), Win64XmmArgs.new(0x7FF0_0000_0000_0000u64)) else {
+            assert false
+            return
+        }
+            assert t_ret(ri) == 1u64
+        }
+
+        // support: _Runtime_object even IDs, _Container_base12 swap, _Lockit, _Mutex, set_new_handler.
+        let rt = page + 1100u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp100.dll", "??0_Runtime_object@details@Concurrency@@QEAA@XZ", rt, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert (rd_i32(rt + 8u64) ?? -1i32) == 0i32
+        let _ = t_ret(t_call(mut st, reg, "msvcp100.dll", "??0_Runtime_object@details@Concurrency@@QEAA@XZ", rt, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert (rd_i32(rt + 8u64) ?? -1i32) == 2i32
+
+        let c1 = page + 1140u64
+        let c2 = page + 1160u64
+        let p1 = page + 1200u64
+        wr_u64(p1, c1)
+        wr_u64(c1, p1)
+        wr_u64(c2, 0u64)
+        let _ = t_call(mut st, reg, "msvcp100.dll", "?_Swap_all@_Container_base12@std@@QEAAXAEAU12@@Z", c1, c2, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert (rd_u64(p1) ?? 0u64) == c2 && (rd_u64(c1) ?? 1u64) == 0u64
+
+        let old_h = t_ret(t_call(mut st, reg, "msvcp140.dll", "?set_new_handler@std@@YAP6AXXZP6AXXZ@Z", 0x1234u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert old_h == 0u64
+        assert t_ret(t_call(mut st, reg, "msvcp_win.dll", "?get_new_handler@std@@YAP6AXXZXZ", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0x1234u64
+        assert t_ret(t_call(mut st, reg, "msvcp140.dll", "?set_new_handler@std@@YAP6AXXZP6AXXZ@Z", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0x1234u64
+
+        let mtx = page + 1240u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp90.dll", "??0_Mutex@std@@QEAA@XZ", mtx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert (rd_u64(mtx) ?? 0u64) != 0u64
+        let _ = t_call(mut st, reg, "msvcp90.dll", "?_Lock@_Mutex@std@@QEAAXXZ", mtx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp90.dll", "?_Unlock@_Mutex@std@@QEAAXXZ", mtx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = t_call(mut st, reg, "msvcp90.dll", "??1_Mutex@std@@QEAA@XZ", mtx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // _Lockit recursion, _Fpz, next_async_id, diagnostic_abort, and VC6/VC8 time_put.
+        let lk = page + 1280u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp100.dll", "??0_Lockit@std@@QEAA@H@Z", lk, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert st.lockit_recursion(2i32) == 1u32
+        let _ = t_call(mut st, reg, "msvcp100.dll", "??1_Lockit@std@@QEAA@XZ", lk, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert st.lockit_recursion(2i32) == 0u32
+
+        let fpz80 = t_ret(t_call(mut st, reg, "msvcp80.dll", "?_Fpz_func@std@@YAAEA_JXZ", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert fpz80 == t_data(reg, "msvcp80.dll", "?_Fpz@std@@3_JA")
+        assert t_ret(t_call(mut st, reg, "msvcp110.dll", "?_GetNextAsyncId@details@Concurrency@@YAIXZ", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        assert t_ret(t_call(mut st, reg, "msvcp110.dll", "?_GetNextAsyncId@details@Concurrency@@YAIXZ", 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) == 2u64
+
+        // VC8 time_put preserves 24-byte iterator prefix and uses +8 streambuf shift + guest-patched weekday.
+        let tp80 = page + 1320u64
+        let sb80 = page + 1400u64
+        let it80 = page + 1560u64
+        let out80 = page + 1600u64
+        let ob80 = page + 1664u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp80.dll", r#"??_F?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAAXXZ"#, tp80, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        wr_u64(pnext, ob80)
+        wr_i32(pcnt, 32i32)
+        wr_u64(sb80 + 8u64 + 0x40u64, pnext)
+        wr_u64(sb80 + 8u64 + 0x58u64, pcnt)
+        wr_u64(it80, 0xCAFEu64)
+        wr_u8(it80 + 8u64, 0u8)
+        wr_u64(it80 + 16u64, sb80)
+        let bang = page + 1720u64
+        t_write_cstr(bang, "!")
+        wr_u64((rd_u64(tp80 + 16u64) ?? 0u64) + 6u64 * 8u64, bang)
+        t_write_cstr(pat, "%Y:%a")
+        let _ = t_ret(t_call(mut st, reg, "msvcp80.dll", r#"?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z"#, tp80, out80, it80, 0u64, stk, 0x20u64, tm, pat, pat + 5u64))
+        assert (rd_u64(out80) ?? 0u64) == 0xCAFEu64
+        assert t_read_ascii(ob80, 6u64) == "2001:!"
+        let _ = t_call(mut st, reg, "msvcp80.dll", r#"??1?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ"#, tp80, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+        // Signed-char collate::do_hash + VC6 basic_string assign.
+        let sbytes = page + 1760u64
+        wr_u8(sbytes, 0xFFu8)
+        assert col_do_hash(false, sbytes, sbytes + 1u64) == -1i32
+        let s60 = page + 1800u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp60.dll", r#"??4?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV01@PEBD@Z"#, s60, fb_txt, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+        assert old_str_len(60u8, s60) == 8u64
+
+        // Idempotent destroy.
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
