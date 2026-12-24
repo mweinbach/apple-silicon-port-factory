@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/rdn.rs and decode.rs (X509_NAME).
+// Adapted from Wine 12.0-rc2 dlls/crypt32/{cert.c,tests/cert.c} and
+// include/wincrypt.h. Copyright 2004-2006 Juan Lang.
+
+/// `CertIsRDNAttrsInCertificateName`: matches all requested `CERT_RDN_ATTR`
+/// entries across RDN sets in any order, using the same X.509 Name value
+/// decoding semantics as `CryptDecodeObjectEx` (`X509_NAME` / `X509_UNICODE_NAME`).
+namespace win32_crypt32_c
+
+priv const CERT_UNICODE_IS_RDN_ATTRS_FLAG: u32 = 1u32
+priv const CERT_CASE_INSENSITIVE_IS_RDN_ATTRS_FLAG: u32 = 2u32
+
+priv struct DecodedRdnAttr {
+    oid: str
+    value_type: u32
+    data: Vec<u8>
+}
+
+priv fn asn1_tag_to_rdn_type(tag: u8) -> u32 {
+    match tag {
+        0x04u8 => 2u32  // CERT_RDN_OCTET_STRING
+        0x12u8 => 3u32  // CERT_RDN_NUMERIC_STRING
+        0x13u8 => 4u32  // CERT_RDN_PRINTABLE_STRING
+        0x14u8 => 5u32  // CERT_RDN_TELETEX_STRING
+        0x16u8 => 7u32  // CERT_RDN_IA5_STRING
+        0x1Au8 => 9u32  // CERT_RDN_VISIBLE_STRING
+        0x1Eu8 => 12u32 // CERT_RDN_BMP_STRING
+        0x0Cu8 => 13u32 // CERT_RDN_UTF8_STRING
+        _ => 1u32       // CERT_RDN_ENCODED_BLOB
+    }
+}
+
+priv fn decode_rdn_value(buf: [u8], it: DerItem, unicode: bool) -> (u32, Vec<u8>) {
+    let vlen = it.val_end - it.val_start
+    let rdn_ty = if it.tag == 0x1Eu8 && (vlen % 2u64) != 0u64 {
+        1u32
+    } else {
+        asn1_tag_to_rdn_type(it.tag)
+    }
+    if it.tag == 0x0Cu8 {
+        // UTF8String always decodes to UTF-16LE (even for X509_NAME).
+        let raw = vec_slice_copy(buf, it.val_start, it.val_end)
+        let s = match try std.text.from_utf8_slice(raw) {
+            .Ok(v) => v
+            .Err(_) => ""
+        }
+        return (rdn_ty, win32_rt_base.utf8_to_utf16le(s))
+    }
+    if it.tag == 0x12u8 || it.tag == 0x13u8 || it.tag == 0x14u8 || it.tag == 0x16u8 || it.tag == 0x1Au8 {
+        let raw = vec_slice_copy(buf, it.val_start, it.val_end)
+        if !unicode {
+            return (rdn_ty, move raw)
+        }
+        if it.tag == 0x14u8 {
+            match (try std.text.from_utf8_slice(raw)) {
+                .Ok(utf8) => return (rdn_ty, win32_rt_base.utf8_to_utf16le(utf8))
+                .Err(_) => {}
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity(raw.len() * 2u64)
+        for i in 0u64..raw.len() {
+            out.push_u16_le(raw[i].to_u16())
+        }
+        return (rdn_ty, move out)
+    }
+    if it.tag == 0x1Eu8 && (vlen % 2u64) == 0u64 {
+        // BMPString is big-endian UCS-2 on the wire; always UTF-16LE decoded.
+        let out: Vec<u8> = Vec.with_capacity(vlen)
+        let i = it.val_start
+        while i < it.val_end {
+            out.push_byte(buf[i + 1u64])
+            out.push_byte(buf[i])
+            i += 2u64
+        }
+        return (rdn_ty, move out)
+    }
+    if it.tag == 0x04u8 {
+        return (rdn_ty, vec_slice_copy(buf, it.val_start, it.val_end))
+    }
+    (rdn_ty, vec_slice_copy(buf, it.raw_start, it.raw_end))
+}
+
+priv fn decode_x509_name_attrs(der: [u8], unicode: bool) -> Result<Vec<DecodedRdnAttr>, u32> {
+    let .Some(root) = parse_der_item(der) else { return .Err(CRYPT_E_ASN1_EOD) }
+    if root.tag != 0x30u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let .Some(rdns) = der_children(der, root.val_start, root.val_end) else {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let out: Vec<DecodedRdnAttr> = []
+    for i in 0u64..rdns.len() {
+        let rdn = rdns[i]
+        if rdn.tag != 0x31u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+        let .Some(atvs) = der_children(der, rdn.val_start, rdn.val_end) else {
+            return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+        for j in 0u64..atvs.len() {
+            let atv = atvs[j]
+            if atv.tag != 0x30u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+            let .Some(ak) = der_children(der, atv.val_start, atv.val_end) else {
+                return .Err(CRYPT_E_ASN1_BADTAG)
+            }
+            if ak.len() < 2u64 || ak[0].tag != 0x06u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+            let oid = decode_oid_str(der, ak[0].val_start, ak[0].val_end)
+            if oid.is_empty() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            let (vty, vdata) = decode_rdn_value(der, ak[1], unicode)
+            out.push(DecodedRdnAttr { oid, value_type: vty, data: move vdata })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn rdn_equal_value(a: [u8], b: [u8], kind: u32, flags: u32) -> bool {
+    if a.len() != b.len() { return false }
+    if (flags & CERT_CASE_INSENSITIVE_IS_RDN_ATTRS_FLAG) == 0u32 || kind < 3u32 {
+        return bytes_eq(a, b)
+    }
+    if (flags & CERT_UNICODE_IS_RDN_ATTRS_FLAG) == 0u32 && kind != 12u32 && kind != 13u32 {
+        for i in 0u64..a.len() {
+            if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+        }
+        return true
+    }
+    if (a.len() % 2u64) != 0u64 { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ua = a[i].to_u16() | (a[i + 1u64].to_u16() << 8u16)
+        let ub = b[i].to_u16() | (b[i + 1u64].to_u16() << 8u16)
+        if wlower_u16(ua) != wlower_u16(ub) { return false }
+        i += 2u64
+    }
+    true
+}
+
+pub fn cert_is_rdn_attrs_in_certificate_name(
+    encoding: u32,
+    flags: u32,
+    name_va: u64,
+    rdn_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ (CERT_UNICODE_IS_RDN_ATTRS_FLAG | CERT_CASE_INSENSITIVE_IS_RDN_ATTRS_FLAG))) != 0u32
+        || !guest_readable(name_va, 16u64)
+        || !guest_readable(rdn_va, 16u64)
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(cb_name) = guest_read_u32_raw(name_va) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pb_name) = guest_read_u64_raw(name_va + 8u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(c_rdn_attr) = guest_read_u32_raw(rdn_va) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(rg_rdn_attr) = guest_read_u64_raw(rdn_va + 8u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(req_bytes) = checked_mul64(c_rdn_attr.to_u64(), 32u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if cb_name.to_u64() > MAX_BLOB_LIMIT
+        || !guest_readable(pb_name, cb_name.to_u64())
+        || !guest_readable(rg_rdn_attr, req_bytes)
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if cb_name == 0u32 { return crypt_error(CRYPT_E_ASN1_EOD) }
+    let .Some(der) = guest_read_bytes_raw(pb_name, cb_name.to_u64()) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let unicode = (flags & CERT_UNICODE_IS_RDN_ATTRS_FLAG) != 0u32
+    let attrs = match decode_x509_name_attrs(der, unicode) {
+        .Ok(v) => move v
+        .Err(code) => return crypt_error(code)
+    }
+    for i in 0u64..c_rdn_attr.to_u64() {
+        let want_va = rg_rdn_attr + i * 32u64
+        let .Some(oid_ptr) = guest_read_u64_raw(want_va) else {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let want_oid: Option<Vec<u8>> = if oid_ptr == 0u64 {
+            .None
+        } else {
+            match read_cstr_lower_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) {
+                .Ok(v) => .Some(move v)
+                .Err(e) => return crypt_error(e)
+            }
+        }
+        let matched = for j in 0u64..attrs.len() {
+            if want_oid is .Some(w) {
+                if !bytes_eq_ascii(w, ascii_lower_str(attrs[j].oid)) { continue }
+            }
+            let .Some(desired) = guest_read_u32_raw(want_va + 8u64) else {
+                return crypt_error(ERROR_INVALID_PARAMETER)
+            }
+            if desired != 0u32 && desired != attrs[j].value_type { continue }
+            let .Some(val_ptr) = guest_read_u64_raw(want_va + 24u64) else {
+                return crypt_error(ERROR_INVALID_PARAMETER)
+            }
+            if val_ptr != 0u64 {
+                let .Some(val_len) = guest_read_u32_raw(want_va + 16u64) else {
+                    return crypt_error(ERROR_INVALID_PARAMETER)
+                }
+                if val_len.to_u64() != attrs[j].data.len() { continue }
+                if !guest_readable(val_ptr, val_len.to_u64()) {
+                    return crypt_error(ERROR_INVALID_PARAMETER)
+                }
+                let .Some(vdata) = guest_read_bytes_raw(val_ptr, val_len.to_u64()) else {
+                    return crypt_error(ERROR_INVALID_PARAMETER)
+                }
+                if !rdn_equal_value(attrs[j].data, vdata, attrs[j].value_type, flags) {
+                    continue
+                }
+            }
+            break true
+        } else {
+            false
+        }
+        if !matched { return crypt_error(CRYPT_E_NO_MATCH) }
+    }
+    WIN32_TRUE
+}

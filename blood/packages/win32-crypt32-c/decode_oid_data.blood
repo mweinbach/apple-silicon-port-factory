@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/decode.rs (CryptFindOIDInfo catalog)
+// and crates/win32-rt/src/misc/crypt32.rs (CertAlgIdToOID, CertOIDToAlgId, CryptEnumOIDInfo).
+// Derived from Wine 12.0-rc2 dlls/crypt32/{oid.c,crypt32.rc} and include/wincrypt.h.
+// Copyright 2002 Mike McCormack for CodeWeavers, 2005-2006 Juan Lang and
+// 2018 Dmitry Timoshkov. LGPL-2.1-or-later.
+
+/// Static + registry-snapshot `CRYPT_OID_INFO` catalog materialized lazily into
+/// `Crypt32CState`'s owned `GuestHeap` so returned `PCCRYPT_OID_INFO` and
+/// `LPCSTR` pointers stay valid for the lifetime of `Crypt32CState`.
+namespace win32_crypt32_c
+
+pub const CRYPT_OID_INFO_OID_KEY: u32 = 1u32
+pub const CRYPT_OID_INFO_NAME_KEY: u32 = 2u32
+pub const CRYPT_OID_INFO_ALGID_KEY: u32 = 3u32
+pub const CRYPT_OID_INFO_SIGN_KEY: u32 = 4u32
+pub const CRYPT_OID_INFO_CNG_ALGID_KEY: u32 = 5u32
+pub const CRYPT_OID_INFO_CNG_SIGN_KEY: u32 = 6u32
+
+priv const CRYPT_HASH_ALG_OID_GROUP_ID: u32 = 1u32
+priv const CRYPT_ENCRYPT_ALG_OID_GROUP_ID: u32 = 2u32
+priv const CRYPT_PUBKEY_ALG_OID_GROUP_ID: u32 = 3u32
+priv const CRYPT_SIGN_ALG_OID_GROUP_ID: u32 = 4u32
+priv const CRYPT_RDN_ATTR_OID_GROUP_ID: u32 = 5u32
+priv const CRYPT_EXT_OR_ATTR_OID_GROUP_ID: u32 = 6u32
+priv const CRYPT_ENHKEY_USAGE_OID_GROUP_ID: u32 = 7u32
+priv const CRYPT_POLICY_OID_GROUP_ID: u32 = 8u32
+priv const CRYPT_KDF_OID_GROUP_ID: u32 = 10u32
+
+priv const CALG_MD5: u32 = 0x0000_8003u32
+priv const CALG_SHA1: u32 = 0x0000_8004u32
+priv const CALG_SHA_256: u32 = 0x0000_800Cu32
+priv const CALG_SHA_384: u32 = 0x0000_800Du32
+priv const CALG_SHA_512: u32 = 0x0000_800Eu32
+priv const CALG_RSA_SIGN: u32 = 0x0000_2400u32
+priv const CALG_RSA_KEYX: u32 = 0x0000_A400u32
+priv const CALG_DSS_SIGN: u32 = 0x0000_2200u32
+priv const CALG_DES: u32 = 0x0000_6601u32
+priv const CALG_RC2: u32 = 0x0000_6602u32
+priv const CALG_3DES: u32 = 0x0000_6603u32
+priv const CALG_RC4: u32 = 0x0000_6801u32
+priv const CALG_AES_128: u32 = 0x0000_660Eu32
+priv const CALG_AES_192: u32 = 0x0000_660Fu32
+priv const CALG_AES_256: u32 = 0x0000_6610u32
+priv const CALG_OID_INFO_CNG_ONLY: u32 = 0xFFFF_FFFFu32
+
+priv const CRYPT_OID_INFO_SIZE: u64 = 64u64
+priv const CRYPT_OID_INFO_BIT_LEN_MASK: u32 = 0x0FFF_0000u32
+priv const CRYPT_OID_INFO_BIT_LEN_SHIFT: u32 = 16u32
+
+priv struct OidInfoEntry {
+    oid: str
+    name: str
+    cng_alg: str
+    cng_extra: str
+    group_id: u32
+    dw_value: u32
+    extra_bytes: Vec<u8>
+    info_va: u64
+    oid_va: u64
+}
+
+priv fn u32_le_vec(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    out.push_u32_le(v)
+    move out
+}
+
+priv fn alloc_oid_entry(
+    mut state: Crypt32CState,
+    oid: str,
+    name: str,
+    group_id: u32,
+    dw_value: u32,
+    extra: [u8],
+    cng_alg: str,
+    cng_extra: str,
+) -> Option<OidInfoEntry> needs { port_guest_mem.GuestMemSys } {
+    let oid_va = heap_alloc_cstr_z(mut state, oid)
+    let name_va = heap_alloc_wstr_z(mut state, name)
+    let extra_va = if extra.is_empty() { 0u64 } else { heap_alloc_bytes(mut state, extra) }
+    let cng_va = if cng_alg.is_empty() { 0u64 } else { heap_alloc_wstr_z(mut state, cng_alg) }
+    let cnge_va = if cng_extra.is_empty() { 0u64 } else { heap_alloc_wstr_z(mut state, cng_extra) }
+    let info_va = heap_alloc_zero(mut state, CRYPT_OID_INFO_SIZE)
+    if oid_va == 0u64 || name_va == 0u64 || info_va == 0u64 {
+        return .None
+    }
+    let _ = guest_write_u32_raw(info_va, CRYPT_OID_INFO_SIZE.to_u32())
+    let _ = guest_write_u64_raw(info_va + 8u64, oid_va)
+    let _ = guest_write_u64_raw(info_va + 16u64, name_va)
+    let _ = guest_write_u32_raw(info_va + 24u64, group_id)
+    let _ = guest_write_u32_raw(info_va + 28u64, dw_value)
+    let _ = guest_write_u32_raw(info_va + 32u64, extra.len().to_u32())
+    let _ = guest_write_u64_raw(info_va + 40u64, extra_va)
+    let _ = guest_write_u64_raw(info_va + 48u64, cng_va)
+    let _ = guest_write_u64_raw(info_va + 56u64, cnge_va)
+    .Some(OidInfoEntry {
+        oid: oid.clone()
+        name: name.clone()
+        cng_alg: cng_alg.clone()
+        cng_extra: cng_extra.clone()
+        group_id
+        dw_value
+        extra_bytes: vec_from_slice(extra)
+        info_va
+        oid_va
+    })
+}
+
+priv fn push_builtin(
+    mut state: Crypt32CState,
+    mut list: Vec<OidInfoEntry>,
+    oid: str,
+    name: str,
+    group_id: u32,
+    dw_value: u32,
+    extra: [u8],
+    cng_alg: str,
+    cng_extra: str,
+) needs { port_guest_mem.GuestMemSys } {
+    if alloc_oid_entry(mut state, oid, name, group_id, dw_value, extra, cng_alg, cng_extra) is .Some(e) {
+        list.push(move e)
+    }
+}
+
+priv fn populate_builtins_algs(mut state: Crypt32CState, mut b: Vec<OidInfoEntry>)
+    needs { port_guest_mem.GuestMemSys }
+{
+    let empty: [u8; 0] = []
+    let rsa_ex = u32_le_vec(CALG_RSA_SIGN)
+    let dss_ex = u32_le_vec(CALG_DSS_SIGN)
+    let cng_ex = u32_le_vec(CALG_OID_INFO_CNG_ONLY)
+    let a128 = u32_le_vec(128u32)
+    let a192 = u32_le_vec(192u32)
+    let a256 = u32_le_vec(256u32)
+    // Hash algorithms (group 1)
+    push_builtin(mut state, mut b, "1.2.840.113549.2.2", "md2", CRYPT_HASH_ALG_OID_GROUP_ID, 0x8001u32, empty, "MD2", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.2.4", "md4", CRYPT_HASH_ALG_OID_GROUP_ID, 0x8002u32, empty, "MD4", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.2.5", "md5", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_MD5, empty, "MD5", "")
+    push_builtin(mut state, mut b, "1.3.14.3.2.26", "sha1", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_SHA1, empty, "SHA1", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.2.1", "sha256", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_SHA_256, empty, "SHA256", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.2.2", "sha384", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_SHA_384, empty, "SHA384", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.2.3", "sha512", CRYPT_HASH_ALG_OID_GROUP_ID, CALG_SHA_512, empty, "SHA512", "")
+    // Symmetric encryption algorithms (group 2)
+    push_builtin(mut state, mut b, "1.3.14.3.2.7", "des", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_DES, empty, "DES", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.3.7", "3des", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_3DES, empty, "3DES", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.3.2", "rc2", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_RC2, empty, "RC2", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.3.4", "rc4", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_RC4, empty, "RC4", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.1.2", "aes128", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_AES_128, a128, "AES", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.1.22", "aes192", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_AES_192, a192, "AES", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.1.42", "aes256", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_AES_256, a256, "AES", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.1.6", "aes128GCM", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, a128, "AES", "")
+    push_builtin(mut state, mut b, "2.16.840.1.101.3.4.1.46", "aes256GCM", CRYPT_ENCRYPT_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, a256, "AES", "")
+    // Public key algorithms (group 3)
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.1", "RSA", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_RSA_KEYX, empty, "RSA", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.1", "RSA_SIGN", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_RSA_SIGN, empty, "RSA", "")
+    push_builtin(mut state, mut b, "1.2.840.10040.4.1", "DSA", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_DSS_SIGN, empty, "DSA", "")
+    push_builtin(mut state, mut b, "1.2.840.10045.2.1", "ECC", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, empty, "ECDSA", "")
+    push_builtin(mut state, mut b, "1.2.840.10045.3.1.7", "nistP256", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, empty, "ECDSA_P256", "")
+    push_builtin(mut state, mut b, "1.3.132.0.34", "nistP384", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, empty, "ECDSA_P384", "")
+    push_builtin(mut state, mut b, "1.3.132.0.35", "nistP521", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, empty, "ECDSA_P521", "")
+    push_builtin(mut state, mut b, "1.3.101.112", "Ed25519", CRYPT_PUBKEY_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, empty, "ED25519", "")
+    // Signature algorithms (group 4)
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.4", "md5RSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_MD5, rsa_ex, "MD5", "RSA")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.5", "sha1RSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_SHA1, rsa_ex, "SHA1", "RSA")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.11", "sha256RSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_SHA_256, rsa_ex, "SHA256", "RSA")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.12", "sha384RSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_SHA_384, rsa_ex, "SHA384", "RSA")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.13", "sha512RSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_SHA_512, rsa_ex, "SHA512", "RSA")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.1.10", "RSASSA-PSS", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, cng_ex, "RSA", "")
+    push_builtin(mut state, mut b, "1.2.840.10040.4.3", "sha1DSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_SHA1, dss_ex, "SHA1", "DSA")
+    push_builtin(mut state, mut b, "1.2.840.10045.4.1", "sha1ECDSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, cng_ex, "SHA1", "ECDSA")
+    push_builtin(mut state, mut b, "1.2.840.10045.4.3.2", "sha256ECDSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, cng_ex, "SHA256", "ECDSA")
+    push_builtin(mut state, mut b, "1.2.840.10045.4.3.3", "sha384ECDSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, cng_ex, "SHA384", "ECDSA")
+    push_builtin(mut state, mut b, "1.2.840.10045.4.3.4", "sha512ECDSA", CRYPT_SIGN_ALG_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, cng_ex, "SHA512", "ECDSA")
+}
+
+priv fn populate_builtins_names(mut state: Crypt32CState, mut b: Vec<OidInfoEntry>)
+    needs { port_guest_mem.GuestMemSys }
+{
+    let e: [u8; 0] = []
+    // RDN attributes (group 5)
+    push_builtin(mut state, mut b, "2.5.4.3", "CN", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.4", "SN", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.5", "SERIALNUMBER", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.6", "C", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.7", "L", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.8", "S", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.9", "STREET", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.10", "O", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.11", "OU", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.12", "T", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.4.42", "G", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.9.1", "E", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "0.9.2342.19200300.100.1.25", "DC", CRYPT_RDN_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    // Extensions & attributes (group 6)
+    push_builtin(mut state, mut b, "2.5.29.14", "Subject Key Identifier", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.15", "Key Usage", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.17", "Subject Alternative Name", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.18", "Issuer Alternative Name", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.19", "Basic Constraints", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.31", "CRL Distribution Points", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.32", "Certificate Policies", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.35", "Authority Key Identifier", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "2.5.29.37", "Enhanced Key Usage", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.1.1", "Authority Information Access", CRYPT_EXT_OR_ATTR_OID_GROUP_ID, 0u32, e, "", "")
+    // Enhanced Key Usage (group 7)
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.1", "Server Authentication", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.2", "Client Authentication", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.3", "Code Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.4", "Secure Email", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.8", "Time Stamping", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.9", "OCSP Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.1", "Microsoft Trust List Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.2", "Microsoft Time Stamping", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.5", "IP security end system", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.6", "IP security tunnel termination", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.7.3.7", "IP security user", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.4", "Encrypting File System", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.5", "Windows Hardware Driver Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.6", "Windows System Component Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.7", "OEM Windows System Component Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.8", "Embedded Windows System Component Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.6.1", "Key Pack Licenses", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.6.2", "License Server Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.20.2.2", "Smart Card Logon", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.5.1", "Digital Rights", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.10", "Qualified Subordination", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.11", "Key Recovery", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.12", "Document Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.5.5.8.2.2", "IP security IKE intermediate", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.4.1", "File Recovery", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.9", "Root List Signer", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.12.1", "All application policies", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.21.19", "Directory Service Email Replication", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.20.2.1", "Certificate Request Agent", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.21.6", "Key Recovery Agent", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.21.5", "CA Encryption Certificate", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.3.6.1.4.1.311.10.3.13", "Lifetime Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0u32, e, "", "")
+    // Policy (group 8) and KDF (group 10)
+    push_builtin(mut state, mut b, "2.5.29.32.0", "All issuance policies", CRYPT_POLICY_OID_GROUP_ID, 0u32, e, "", "")
+    push_builtin(mut state, mut b, "1.2.840.113549.1.5.12", "PBKDF2", CRYPT_KDF_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, e, "PBKDF2", "")
+}
+
+priv fn ensure_oid_table(mut state: Crypt32CState)
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if state.oid_info_ready || state.destroyed { return }
+    let snap = reg_oid_info_snapshot(mut state)
+    let before: Vec<OidInfoEntry> = []
+    let after: Vec<OidInfoEntry> = []
+    for i in 0u64..snap.len() {
+        let r = snap[i]
+        if alloc_oid_entry(
+            mut state, r.oid, r.name, r.group, r.algid, r.extra, r.cng, r.extra_alg,
+        ) is .Some(entry) {
+            if r.before { before.push(move entry) } else { after.push(move entry) }
+        }
+    }
+    let builtins: Vec<OidInfoEntry> = []
+    populate_builtins_algs(mut state, mut builtins)
+    populate_builtins_names(mut state, mut builtins)
+    let all: Vec<OidInfoEntry> = Vec.with_capacity(before.len() + builtins.len() + after.len())
+    for i in 0u64..before.len() { all.push(before[i].duplicate()) }
+    for i in 0u64..builtins.len() { all.push(builtins[i].duplicate()) }
+    for i in 0u64..after.len() { all.push(after[i].duplicate()) }
+    state.oid_info_entries = move all
+    state.oid_info_ready = true
+}
+
+priv fn OidInfoEntry.duplicate(e: OidInfoEntry) -> OidInfoEntry {
+    OidInfoEntry {
+        oid: e.oid.clone()
+        name: e.name.clone()
+        cng_alg: e.cng_alg.clone()
+        cng_extra: e.cng_extra.clone()
+        group_id: e.group_id
+        dw_value: e.dw_value
+        extra_bytes: vec_from_slice(e.extra_bytes)
+        info_va: e.info_va
+        oid_va: e.oid_va
+    }
+}
+
+priv fn entry_extra_u32(e: OidInfoEntry) -> Option<u32> {
+    if e.extra_bytes.len() < 4u64 { return .None }
+    (try port_bytes.read_u32_le(e.extra_bytes, 0u64)).ok()
+}
+
+priv fn entry_matches_group(e: OidInfoEntry, group_filter: u32, req_bit_len: u32) -> bool {
+    if group_filter != 0u32 && e.group_id != group_filter { return false }
+    if req_bit_len != 0u32 {
+        let .Some(bits) = entry_extra_u32(e) else { return false }
+        if bits != req_bit_len { return false }
+    }
+    true
+}
+
+priv fn read_cstr_lossy_oid(va: u64) -> Option<str>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    let .Ok(raw) = read_cstr_raw_bounded(va, DEFAULT_MAX_STR_LEN) else { return .None }
+    bytes_to_str_lossy_check(raw)
+}
+
+pub fn crypt_find_oid_info(
+    mut state: Crypt32CState,
+    dw_key_type: u32,
+    pv_key: u64,
+    dw_group_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if pv_key == 0u64 || state.destroyed { return 0u64 }
+    ensure_oid_table(mut state)
+    let key_type = dw_key_type & 0x0000_FFFFu32
+    let group_filter = dw_group_id & 0x0000_FFFFu32
+    let req_bit_len = (dw_group_id & CRYPT_OID_INFO_BIT_LEN_MASK) >> CRYPT_OID_INFO_BIT_LEN_SHIFT
+    let n = state.oid_info_entries.len()
+    match key_type {
+        1u32 => {
+            let .Some(want) = read_cstr_lossy_oid(pv_key) else { return 0u64 }
+            for i in 0u64..n {
+                if entry_matches_group(state.oid_info_entries[i], group_filter, req_bit_len)
+                    && state.oid_info_entries[i].oid == want
+                {
+                    return state.oid_info_entries[i].info_va
+                }
+            }
+            0u64
+        }
+        2u32 => {
+            let .Ok(want) = read_wide_lossy(pv_key) else { return 0u64 }
+            for i in 0u64..n {
+                if entry_matches_group(state.oid_info_entries[i], group_filter, req_bit_len)
+                    && ascii_eq_ignore_case(state.oid_info_entries[i].name, want)
+                {
+                    return state.oid_info_entries[i].info_va
+                }
+            }
+            0u64
+        }
+        3u32 => {
+            if !guest_readable(pv_key, 4u64) { return 0u64 }
+            let .Some(want) = guest_read_u32_raw(pv_key) else { return 0u64 }
+            for i in 0u64..n {
+                if entry_matches_group(state.oid_info_entries[i], group_filter, req_bit_len)
+                    && state.oid_info_entries[i].dw_value == want
+                {
+                    return state.oid_info_entries[i].info_va
+                }
+            }
+            0u64
+        }
+        4u32 => {
+            if !guest_readable(pv_key, 8u64) { return 0u64 }
+            let .Some(want_hash) = guest_read_u32_raw(pv_key) else { return 0u64 }
+            let .Some(want_pub) = guest_read_u32_raw(pv_key + 4u64) else { return 0u64 }
+            for i in 0u64..n {
+                let e = state.oid_info_entries[i]
+                if entry_matches_group(e, group_filter, req_bit_len)
+                    && e.group_id == CRYPT_SIGN_ALG_OID_GROUP_ID
+                    && e.dw_value == want_hash
+                {
+                    if entry_extra_u32(e) is .Some(pub_alg) {
+                        if pub_alg == want_pub { return e.info_va }
+                    }
+                }
+            }
+            0u64
+        }
+        5u32 => {
+            let .Ok(want) = read_wide_lossy(pv_key) else { return 0u64 }
+            for i in 0u64..n {
+                let e = state.oid_info_entries[i]
+                if entry_matches_group(e, group_filter, req_bit_len)
+                    && !e.cng_alg.is_empty()
+                    && ascii_eq_ignore_case(e.cng_alg, want)
+                {
+                    return e.info_va
+                }
+            }
+            0u64
+        }
+        6u32 => {
+            if !guest_readable(pv_key, 16u64) { return 0u64 }
+            let .Some(p0) = guest_read_u64_raw(pv_key) else { return 0u64 }
+            let .Some(p1) = guest_read_u64_raw(pv_key + 8u64) else { return 0u64 }
+            if p0 == 0u64 || p1 == 0u64 { return 0u64 }
+            let .Ok(want_hash) = read_wide_lossy(p0) else { return 0u64 }
+            let .Ok(want_pub) = read_wide_lossy(p1) else { return 0u64 }
+            for i in 0u64..n {
+                let e = state.oid_info_entries[i]
+                if entry_matches_group(e, group_filter, req_bit_len)
+                    && e.group_id == CRYPT_SIGN_ALG_OID_GROUP_ID
+                    && ascii_eq_ignore_case(e.cng_alg, want_hash)
+                    && ascii_eq_ignore_case(e.cng_extra, want_pub)
+                {
+                    return e.info_va
+                }
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+pub fn cert_alg_id_to_oid(mut state: Crypt32CState, alg_id: u32) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if state.destroyed { return 0u64 }
+    ensure_oid_table(mut state)
+    for i in 0u64..state.oid_info_entries.len() {
+        if state.oid_info_entries[i].dw_value == alg_id {
+            return state.oid_info_entries[i].oid_va
+        }
+    }
+    0u64
+}
+
+pub fn cert_oid_to_alg_id(mut state: Crypt32CState, oid_va: u64) -> u32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    let info_va = crypt_find_oid_info(mut state, CRYPT_OID_INFO_OID_KEY, oid_va, 0u32)
+    if info_va == 0u64 { return 0u32 }
+    guest_read_u32_raw(info_va + 28u64) ?? 0u32
+}
+
+pub fn crypt_enum_oid_info(
+    mut state: Crypt32CState,
+    dw_group_id: u32,
+    dw_flags: u32,
+    pv_arg: u64,
+    pfn_enum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if pfn_enum == 0u64 || dw_flags != 0u32 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    ensure_oid_table(mut state)
+    let vas: Vec<u64> = []
+    for i in 0u64..state.oid_info_entries.len() {
+        if dw_group_id == 0u32 || state.oid_info_entries[i].group_id == dw_group_id {
+            vas.push(state.oid_info_entries[i].info_va)
+        }
+    }
+    for i in 0u64..vas.len() {
+        let .Some(res) = Crypt32CHost.call_guest(
+            pfn_enum,
+            GuestCallArgs { a0: vas[i], a1: pv_arg, a2: 0u64, a3: 0u64, a4: 0u64, a5: 0u64, a6: 0u64, a7: 0u64, a8: 0u64 },
+        ) else {
+            return crypt_error(ERROR_NOT_SUPPORTED)
+        }
+        if low_i32(res) == WIN32_FALSE {
+            return WIN32_FALSE
+        }
+    }
+    WIN32_TRUE
+}

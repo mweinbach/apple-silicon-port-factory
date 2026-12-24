@@ -1,0 +1,1467 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/pkcs/{data,pfx}.rs and pkcs.rs (pkcs12_kdf).
+// Adapted from Wine 12.0-rc2 dlls/crypt32/{msg,message,pfx}.c and include/wincrypt.h.
+// Copyright 2007-2008 Juan Lang, 2019 Hans Leidekker for CodeWeavers. LGPL-2.1-or-later.
+
+/// PKCS#7 `Data` / `DigestedData` message exports (`7` exports:
+/// `CryptMsgOpenToEncode`, `CryptMsgCalculateEncodedLength`, `CryptMsgControl`,
+/// `CryptDecodeMessage`, `CryptHashMessage`, `CryptVerifyMessageHash`,
+/// `CryptVerifyDetachedMessageHash`), RFC 7292 PFX exports (`3` exports:
+/// `PFXExportCertStore`, `PFXExportCertStoreEx`, `PFXVerifyPassword`), and
+/// cross-slice `HCRYPTMSG` lifecycle helpers for `port-runner`.
+namespace win32_crypt32_c
+
+priv const PFX_ROUNDS: u32 = 10_000u32
+priv const MAX_PFX_KDF_ITERATIONS: u32 = 2_000_000u32
+priv const MAX_PFX_TOTAL_KDF_ITERATIONS: u64 = 4_000_000u64
+
+priv struct HashAlgSpec {
+    digest: DigestKind
+    oid: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv struct CmsgStreamInfo {
+    length: u32
+    callback: u64
+    arg: u64
+}
+
+priv struct CmsgDeliveryChunk {
+    bytes: Vec<u8>
+    is_final: bool
+}
+
+priv struct CmsgDelivery {
+    callback: u64
+    arg: u64
+    chunks: Vec<CmsgDeliveryChunk>
+}
+
+priv struct CmsgEncoder {
+    algorithm: Option<HashAlgSpec>
+    stream: Option<CmsgStreamInfo>
+    bare_stream: bool
+    detached: bool
+    data: Vec<u8>
+    updated: bool
+    finalised: bool
+    computed: Option<Vec<u8>>
+}
+
+priv struct CmsgHashedDecoded {
+    version: u32
+    algorithm: HashAlgSpec
+    stored: Vec<u8>
+    data: Vec<u8>
+    detached: bool
+    computed: Option<Vec<u8>>
+}
+
+priv struct CmsgDecodeHashedState {
+    expected_type: u32
+    detached: bool
+    buffer: Vec<u8>
+    parsed: Option<CmsgHashedDecoded>
+    finalised: bool
+}
+
+priv enum CmsgBody {
+    Encode(CmsgEncoder)
+    DecodeHashed(CmsgDecodeHashedState)
+}
+
+priv struct CmsgEntry {
+    refs: u32
+    body: CmsgBody
+}
+
+priv struct DerEnvelope {
+    prefix: Vec<u8>
+    payload_len: u64
+    suffix: Vec<u8>
+}
+
+priv fn DerEnvelope.total_len(e: DerEnvelope) -> u64 {
+    e.prefix.len() + e.payload_len + e.suffix.len()
+}
+
+priv fn env_wrap(move e: DerEnvelope, tag: u8, fields: [u8]) -> Result<DerEnvelope, u32> {
+    let hdr = match der_header(tag, fields.len() + e.total_len()) {
+        .Ok(h) => move h
+        .Err(err) => return .Err(err)
+    }
+    let pref: Vec<u8> = Vec.with_capacity(hdr.len() + fields.len() + e.prefix.len())
+    vec_push_slice(mut pref, hdr)
+    vec_push_slice(mut pref, fields)
+    vec_push_slice(mut pref, e.prefix)
+    .Ok(DerEnvelope { prefix: move pref, payload_len: e.payload_len, suffix: move e.suffix })
+}
+
+priv fn env_content(move e: DerEnvelope, oid: [u8]) -> Result<DerEnvelope, u32> {
+    let empty: [u8; 0] = []
+    let w1 = match env_wrap(move e, 0xA0u8, empty) {
+        .Ok(v) => move v
+        .Err(err) => return .Err(err)
+    }
+    env_wrap(move w1, 0x30u8, der_oid(oid))
+}
+
+priv fn env_data(n: u64, bare: bool) -> Result<DerEnvelope, u32> {
+    let pref = match der_header(4u8, n) {
+        .Ok(h) => move h
+        .Err(err) => return .Err(err)
+    }
+    let e = DerEnvelope { prefix: move pref, payload_len: n, suffix: [] }
+    if bare { .Ok(move e) } else { env_content(move e, OID_DATA) }
+}
+
+priv fn env_hashed(
+    alg: HashAlgSpec,
+    embedded: u64,
+    updated: bool,
+    digest: [u8],
+    bare: bool,
+) -> Result<DerEnvelope, u32> {
+    let enc_alg = der_oid(alg.oid)
+    vec_push_slice(mut enc_alg, der_null_bytes())
+    let fields: Vec<u8> = [2u8, 1u8, 0u8]
+    vec_push_slice(mut fields, encode_der_tlv(0x30u8, enc_alg))
+    let frame: DerEnvelope = if embedded != 0u64 {
+        match env_data(embedded, false) {
+            .Ok(v) => move v
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        let empty: [u8; 0] = []
+        let inner = if updated { der_oid(OID_DATA) } else { der_oid(empty) }
+        DerEnvelope { prefix: encode_der_tlv(0x30u8, inner), payload_len: 0u64, suffix: [] }
+    }
+    let with_dig = DerEnvelope {
+        prefix: move frame.prefix
+        payload_len: frame.payload_len
+        suffix: der_octet(digest)
+    }
+    let wrapped = match env_wrap(move with_dig, 0x30u8, fields) {
+        .Ok(v) => move v
+        .Err(err) => return .Err(err)
+    }
+    if bare { .Ok(move wrapped) } else { env_content(move wrapped, OID_DIGESTED_DATA) }
+}
+
+priv fn env_write_out(e: DerEnvelope, payload: [u8], dest: u64, size_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if !guest_writable(size_va, 4u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let total = e.total_len()
+    if total > 0xFFFF_FFFFu64 { return crypt_error(CRYPT_E_ASN1_LARGE) }
+    let needed = total.to_u32()
+    if dest != 0u64 {
+        let cap = guest_read_u32_raw(size_va) ?? 0u32
+        if cap < needed {
+            let _ = guest_write_u32_raw(size_va, needed)
+            return crypt_error(ERROR_MORE_DATA)
+        }
+        if !guest_writable(dest, total) || e.payload_len > payload.len() {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        if !guest_write_bytes_raw(dest, e.prefix) { return crypt_error(ERROR_INVALID_PARAMETER) }
+        if e.payload_len > 0u64 {
+            let sub = vec_slice_copy(payload, 0u64, e.payload_len)
+            if !guest_write_bytes_raw(dest + e.prefix.len(), sub) {
+                return crypt_error(ERROR_INVALID_PARAMETER)
+            }
+        }
+        if !guest_write_bytes_raw(dest + e.prefix.len() + e.payload_len, e.suffix) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let _ = guest_write_u32_raw(size_va, needed)
+    WIN32_TRUE
+}
+
+priv fn read_hash_params_va(info_va: u64) -> Result<u64, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if !guest_readable(info_va, 48u64) { return .Err(E_INVALIDARG_U32) }
+    let cb = guest_read_u32_raw(info_va) ?? 0u32
+    if cb != 48u32 { return .Err(E_INVALIDARG_U32) }
+    .Ok(info_va)
+}
+
+priv fn check_default_hash_provider(info_va: u64) -> Result<(), u32>
+    needs { port_guest_mem.GuestMemSys }
+{
+    if (guest_read_u64_raw(info_va + 8u64) ?? 0u64) != 0u64 { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(())
+}
+
+priv fn hash_alg_from_params(info_va: u64) -> Result<HashAlgSpec, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if check_default_hash_provider(info_va) is .Err(e) { return .Err(e) }
+    let name_va = guest_read_u64_raw(info_va + 16u64) ?? 0u64
+    if name_va == 0u64 { return .Err(CRYPT_E_UNKNOWN_ALGO) }
+    let raw = match read_cstr_lower_bounded(name_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(s) = bytes_to_str_lossy_check(raw) else { return .Err(CRYPT_E_UNKNOWN_ALGO) }
+    let .Some(oid) = encode_oid_str(s) else { return .Err(CRYPT_E_UNKNOWN_ALGO) }
+    let .Some(digest) = digest_from_oid(oid) else { return .Err(CRYPT_E_UNKNOWN_ALGO) }
+    .Ok(HashAlgSpec { digest, oid: move oid })
+}
+
+priv fn encoder_new(
+    encoding: u32,
+    flags: u32,
+    kind: u32,
+    info_va: u64,
+    stream_va: u64,
+) -> Result<CmsgEncoder, u32> needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if (encoding & 0xFFFF_0000u32) != PKCS_7_ASN_ENCODING { return .Err(E_INVALIDARG_U32) }
+    if (flags & (0xFFFF_FFFFu32 ^ (CMSG_BARE_CONTENT_FLAG | CMSG_DETACHED_FLAG | 0x8000u32))) != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let alg: Option<HashAlgSpec> = if kind == CMSG_DATA {
+        if info_va != 0u64 { return .Err(E_INVALIDARG_U32) }
+        .None
+    } else if kind == CMSG_HASHED {
+        let p = match read_hash_params_va(info_va) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match hash_alg_from_params(p) {
+            .Ok(a) => .Some(move a)
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        return .Err(CRYPT_E_INVALID_MSG_TYPE_MSG)
+    }
+    let stream: Option<CmsgStreamInfo> = if stream_va == 0u64 {
+        .None
+    } else if guest_readable(stream_va, 24u64) {
+        .Some(CmsgStreamInfo {
+            length: guest_read_u32_raw(stream_va) ?? 0u32
+            callback: guest_read_u64_raw(stream_va + 8u64) ?? 0u64
+            arg: guest_read_u64_raw(stream_va + 16u64) ?? 0u64
+        })
+    } else {
+        return .Err(E_INVALIDARG_U32)
+    }
+    .Ok(CmsgEncoder {
+        algorithm: move alg
+        stream
+        bare_stream: (flags & CMSG_BARE_CONTENT_FLAG) != 0u32
+        detached: (flags & CMSG_DETACHED_FLAG) != 0u32
+        data: []
+        updated: false
+        finalised: false
+        computed: .None
+    })
+}
+
+priv fn encoder_encoded_len(enc: CmsgEncoder, len: u64) -> Result<u32, u32> {
+    let frame = match enc.algorithm {
+        .Some(alg) => {
+            let emb = if enc.detached { 0u64 } else { len }
+            let dummy = Vec.zeroed_u8(digest_len(alg.digest))
+            let spec = HashAlgSpec { digest: alg.digest, oid: vec_from_slice(alg.oid) }
+            match env_hashed(spec, emb, true, dummy, enc.bare_stream) {
+                .Ok(f) => move f
+                .Err(e) => return .Err(e)
+            }
+        }
+        .None => match env_data(len, enc.bare_stream) {
+            .Ok(f) => move f
+            .Err(e) => return .Err(e)
+        }
+    }
+    let total = frame.total_len()
+    if total > 0xFFFF_FFFFu64 { return .Err(CRYPT_E_ASN1_LARGE) }
+    .Ok(total.to_u32())
+}
+
+priv fn stream_make_chunks(
+    st: CmsgStreamInfo,
+    bare: bool,
+    first: bool,
+    bytes: [u8],
+    last: bool,
+) -> Result<CmsgDelivery, u32> {
+    if st.callback == 0u64 { return .Err(STATUS_ACCESS_VIOLATION_U32) }
+    let indef = st.length == 0xFFFF_FFFFu32
+    let chunks: Vec<CmsgDeliveryChunk> = []
+    if first {
+        let prefix: Vec<u8> = if bare && indef {
+            [0x24u8, 0x80u8]
+        } else if indef {
+            let h: Vec<u8> = [0x30u8, 0x80u8]
+            vec_push_slice(mut h, der_oid(OID_DATA))
+            let tail: [u8; 4] = [0xA0u8, 0x80u8, 0x24u8, 0x80u8]
+            vec_push_slice(mut h, tail)
+            move h
+        } else {
+            match env_data(st.length.to_u64(), bare) {
+                .Ok(e) => move e.prefix
+                .Err(err) => return .Err(err)
+            }
+        }
+        chunks.push(CmsgDeliveryChunk { bytes: move prefix, is_final: false })
+    }
+    if indef {
+        let ch = match der_header(4u8, bytes.len()) {
+            .Ok(h) => move h
+            .Err(err) => return .Err(err)
+        }
+        chunks.push(CmsgDeliveryChunk { bytes: move ch, is_final: false })
+    }
+    chunks.push(CmsgDeliveryChunk { bytes: vec_from_slice(bytes), is_final: last && !indef })
+    if last && indef {
+        let eoc = Vec.zeroed_u8(if bare { 2u64 } else { 6u64 })
+        chunks.push(CmsgDeliveryChunk { bytes: move eoc, is_final: true })
+    }
+    .Ok(CmsgDelivery { callback: st.callback, arg: st.arg, chunks: move chunks })
+}
+
+priv fn delivery_emit(mut state: Crypt32CState, d: CmsgDelivery) -> i32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    for i in 0u64..d.chunks.len() {
+        if !Crypt32CHost.is_valid_callback(d.callback) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let chunk = d.chunks[i]
+        let buf_va = heap_alloc_bytes(mut state, chunk.bytes)
+        if !chunk.bytes.is_empty() && buf_va == 0u64 {
+            return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let r = Crypt32CHost.call_guest(
+            d.callback,
+            GuestCallArgs {
+                a0: d.arg, a1: buf_va, a2: chunk.bytes.len(),
+                a3: if chunk.is_final { 1u64 } else { 0u64 },
+                a4: 0u64, a5: 0u64, a6: 0u64, a7: 0u64, a8: 0u64,
+            },
+        )
+        heap_free(mut state, buf_va)
+        match r {
+            .None => return crypt_error(ERROR_NOT_SUPPORTED)
+            .Some(rv) => {
+                if low_i32(rv) == WIN32_FALSE { return WIN32_FALSE }
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn append_bounded(mut dst: Vec<u8>, bytes: [u8]) -> Result<(), u32> {
+    let .Some(total) = checked_add64(dst.len(), bytes.len()) else { return .Err(CRYPT_E_ASN1_LARGE) }
+    if total > 0xFFFF_FFFFu64 { return .Err(CRYPT_E_ASN1_LARGE) }
+    if total > MAX_BLOB_LIMIT * 4u64 { return .Err(ERROR_OUTOFMEMORY) }
+    vec_push_slice(mut dst, bytes)
+    .Ok(())
+}
+
+priv fn encoder_update(mut enc: CmsgEncoder, chunk: [u8], last: bool) -> Result<Option<CmsgDelivery>, u32>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if enc.finalised { return .Err(CRYPT_E_MSG_ERROR) }
+    if enc.algorithm.is_none() {
+        if enc.stream is .Some(st) {
+            let del = match stream_make_chunks(st, enc.bare_stream, !enc.updated, chunk, last) {
+                .Ok(d) => move d
+                .Err(e) => return .Err(e)
+            }
+            enc.updated = true
+            enc.finalised = last
+            return .Ok(.Some(move del))
+        }
+    }
+    if !last && enc.stream.is_none() {
+        if enc.algorithm.is_none() && enc.detached { return .Err(E_INVALIDARG_U32) }
+        if enc.algorithm.is_none() || !enc.detached { return .Err(CRYPT_E_MSG_ERROR) }
+    }
+    if append_bounded(mut enc.data, chunk) is .Err(e) { return .Err(e) }
+    enc.updated = true
+    enc.finalised = last
+    if last {
+        if enc.algorithm is .Some(alg) {
+            let .Some(dig) = digest_hash(alg.digest, enc.data) else { return .Err(CRYPT_E_MSG_ERROR) }
+            enc.computed = .Some(move dig)
+            if enc.detached || enc.stream.is_some() { enc.data = [] }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn encoder_get_param(mut enc: CmsgEncoder, param: u32, out_va: u64, size_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
+{
+    if param == CMSG_CONTENT_PARAM || param == CMSG_BARE_CONTENT_PARAM {
+        if enc.stream.is_some() { return crypt_error(E_INVALIDARG_U32) }
+        let bare = param == CMSG_BARE_CONTENT_PARAM
+        let frame_r = match enc.algorithm {
+            .Some(alg) => {
+                let emb = if enc.detached { 0u64 } else { enc.data.len() }
+                let dig: Vec<u8> = match enc.computed {
+                    .Some(c) => vec_from_slice(c)
+                    .None => []
+                }
+                let spec = HashAlgSpec { digest: alg.digest, oid: vec_from_slice(alg.oid) }
+                env_hashed(spec, emb, enc.updated, dig, bare)
+            }
+            .None => env_data(enc.data.len(), bare)
+        }
+        return match frame_r {
+            .Ok(f) => env_write_out(f, enc.data, out_va, size_va)
+            .Err(e) => crypt_error(e)
+        }
+    }
+    if param == CMSG_COMPUTED_HASH_PARAM {
+        let .Some(alg) = enc.algorithm else { return crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG) }
+        if out_va == 0u64 {
+            return write_bytes_out(Vec.zeroed_u8(digest_len(alg.digest)), out_va, size_va)
+        }
+        let had = enc.computed.is_some()
+        if !had {
+            let .Some(dig) = digest_hash(alg.digest, enc.data) else {
+                return crypt_error(CRYPT_E_MSG_ERROR)
+            }
+            enc.computed = .Some(move dig)
+        }
+        let dig_copy: Vec<u8> = match enc.computed {
+            .Some(c) => vec_from_slice(c)
+            .None => []
+        }
+        let ok = write_bytes_out(dig_copy, out_va, size_va)
+        if ok == WIN32_TRUE {
+            enc.finalised = true
+        } else if !enc.finalised {
+            enc.computed = .None
+        }
+        return ok
+    }
+    if param == CMSG_VERSION_PARAM && enc.algorithm.is_some() {
+        if !enc.finalised { return crypt_error(CRYPT_E_MSG_ERROR) }
+        return write_bytes_out(u32_le_vec(0u32), out_va, size_va)
+    }
+    crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG)
+}
+
+priv fn ber_seq_kids(buf: [u8], it: DerItem) -> Result<Vec<DerItem>, u32> {
+    if it.tag != 0x30u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    match ber_children(buf, it.val_start, it.val_end) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+}
+
+priv fn ber_explicit_inner(buf: [u8], it: DerItem) -> Result<DerItem, u32> {
+    if it.tag != 0xA0u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let .Some(inner) = parse_ber_at(buf, it.val_start, it.val_end) else {
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    if inner.raw_end != it.val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    .Ok(inner)
+}
+
+priv fn decoded_hashed_parse(input: [u8], expected: u32, detached: bool) -> Result<Option<CmsgHashedDecoded>, u32>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if expected != 0u32 && expected != CMSG_HASHED { return .Ok(.None) }
+    let .Some(outer) = parse_ber_item(input) else {
+        if expected == CMSG_HASHED { return .Err(CRYPT_E_ASN1_EOD) }
+        return .Ok(.None)
+    }
+    let body = if expected == CMSG_HASHED {
+        outer
+    } else {
+        if outer.tag != 0x30u8 { return .Ok(.None) }
+        let .Some(oid) = parse_ber_at(input, outer.val_start, outer.val_end) else { return .Ok(.None) }
+        if oid.tag != 6u8 || !bytes_eq_sub(input, oid.val_start, oid.val_end, OID_DIGESTED_DATA) {
+            return .Ok(.None)
+        }
+        let .Some(field) = parse_ber_at(input, oid.raw_end, outer.val_end) else {
+            return .Err(CRYPT_E_ASN1_EOD)
+        }
+        if field.raw_end != outer.val_end { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        match ber_explicit_inner(input, field) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    if outer.raw_end != input.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let fields = match ber_seq_kids(input, body) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if fields.len() != 4u64 || fields[0].tag != 2u8 || fields[3].tag != 4u8 {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let .Some(version) = parse_der_u32_val(input, fields[0].val_start, fields[0].val_end) else {
+        return .Err(CRYPT_E_ASN1_CORRUPT)
+    }
+    let algo = match ber_seq_kids(input, fields[1]) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if algo.len() != 1u64
+        && !(algo.len() == 2u64 && algo[1].tag == 5u8 && der_val_len(algo[1]) == 0u64)
+    {
+        return .Err(CRYPT_E_UNKNOWN_ALGO)
+    }
+    if algo[0].tag != 6u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    let .Some(digest) = digest_from_oid_slice(input, algo[0].val_start, algo[0].val_end) else {
+        return .Err(CRYPT_E_UNKNOWN_ALGO)
+    }
+    let alg_spec = HashAlgSpec { digest, oid: vec_slice_copy(input, algo[0].val_start, algo[0].val_end) }
+    let inner = match ber_seq_kids(input, fields[2]) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if inner.is_empty() || inner[0].tag != 6u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+    if !bytes_eq_sub(input, inner[0].val_start, inner[0].val_end, OID_DATA) {
+        return .Err(CRYPT_E_INVALID_MSG_TYPE_MSG)
+    }
+    let data: Vec<u8> = if inner.len() == 1u64 {
+        []
+    } else if inner.len() == 2u64 {
+        let item = match ber_explicit_inner(input, inner[1]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if detached {
+            if item.tag != 4u8 && item.tag != 0x24u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+            []
+        } else {
+            let .Some(oct) = extract_octet_string(input, item) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+            move oct
+        }
+    } else {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let computed: Option<Vec<u8>> = if detached {
+        .None
+    } else {
+        let .Some(dig) = digest_hash(digest, data) else { return .Err(CRYPT_E_UNKNOWN_ALGO) }
+        .Some(move dig)
+    }
+    .Ok(.Some(CmsgHashedDecoded {
+        version
+        algorithm: move alg_spec
+        stored: vec_slice_copy(input, fields[3].val_start, fields[3].val_end)
+        data: move data
+        detached
+        computed: move computed
+    }))
+}
+
+priv fn decoded_hashed_verify(d: CmsgHashedDecoded) -> Result<(), u32>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(comp) = d.computed else { return .Err(CRYPT_E_MSG_ERROR) }
+    if comp.len() == d.stored.len() && consttime_bytes_eq(comp, d.stored) {
+        .Ok(())
+    } else {
+        .Err(CRYPT_E_HASH_VALUE)
+    }
+}
+
+priv fn decoded_hashed_get_param(d: CmsgHashedDecoded, param: u32, out_va: u64, size_va: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if param == CMSG_TYPE_PARAM { return write_bytes_out(u32_le_vec(CMSG_HASHED), out_va, size_va) }
+    if param == CMSG_VERSION_PARAM { return write_bytes_out(u32_le_vec(d.version), out_va, size_va) }
+    if param == CMSG_CONTENT_PARAM && !d.detached { return write_bytes_out(d.data, out_va, size_va) }
+    if param == CMSG_INNER_CONTENT_TYPE_PARAM {
+        let b: Vec<u8> = Vec.with_capacity(21u64)
+        b.push_str("1.2.840.113549.1.7.1")
+        b.push_byte(0u8)
+        return write_bytes_out(b, out_va, size_va)
+    }
+    if param == CMSG_HASH_ALGORITHM_PARAM {
+        let .Some(oid_s) = try_decode_oid_str(d.algorithm.oid, 0u64, d.algorithm.oid.len()) else {
+            return crypt_error(CRYPT_E_ASN1_CORRUPT)
+        }
+        let bytes = Vec.zeroed_u8(24u64)
+        bytes.push_str(oid_s)
+        bytes.push_byte(0u8)
+        let name_va = checked_add64(out_va, 24u64) ?? 0u64
+        let param_va = checked_add64(out_va, bytes.len()) ?? 0u64
+        bytes.put_u64_le(0u64, name_va)
+        bytes.put_u64_le(16u64, param_va)
+        return write_bytes_out(bytes, out_va, size_va)
+    }
+    if param == CMSG_HASH_DATA_PARAM { return write_bytes_out(d.stored, out_va, size_va) }
+    if param == CMSG_COMPUTED_HASH_PARAM {
+        return match d.computed {
+            .Some(c) => write_bytes_out(c, out_va, size_va)
+            .None => crypt_error(CRYPT_E_MSG_ERROR)
+        }
+    }
+    crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG)
+}
+
+// ---------------------------------------------------------------------------
+// Public cross-slice `HCRYPTMSG` helpers + `CryptMsgOpenToEncode` / `Length` / `Control`
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `h_msg` belongs to `win32_crypt32_c` (`CryptMsgOpenToEncode`
+/// or `msg_open_to_decode_hashed`).
+pub fn is_owned_msg_handle(state: Crypt32CState, h_msg: u64) -> bool {
+    state.msgs.contains(h_msg)
+}
+
+/// Open a `CMSG_HASHED` decoder handle owned by `win32_crypt32_c` (optional
+/// cross-slice bridge for `port-runner` when `CryptMsgOpenToDecode` sees `CMSG_HASHED`).
+pub fn msg_open_to_decode_hashed(mut state: Crypt32CState, encoding: u32, flags: u32, msg_type: u32) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    if (encoding & PKCS_7_ASN_ENCODING) == 0u32 {
+        set_last_error(E_INVALIDARG_U32)
+        return 0u64
+    }
+    let h = alloc_cmsg_handle(mut state)
+    if h == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let ds = CmsgDecodeHashedState {
+        expected_type: msg_type
+        detached: (flags & CMSG_DETACHED_FLAG) != 0u32
+        buffer: []
+        parsed: .None
+        finalised: false
+    }
+    state.msgs.insert(h, CmsgEntry { refs: 1u32, body: .DecodeHashed(move ds) })
+    h
+}
+
+/// Update an `HCRYPTMSG` owned by `win32_crypt32_c`.
+pub fn msg_update(mut state: Crypt32CState, h_msg: u64, pb_data: u64, cb_data: u32, f_final: i32) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
+{
+    let data = match guest_read_checked(pb_data, cb_data.to_u64(), MAX_BLOB_LIMIT * 4u64, ERROR_INVALID_PARAMETER) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let .Some(entry) = state.msgs.remove(h_msg) else { return crypt_error(ERROR_INVALID_HANDLE) }
+    let last = f_final != WIN32_FALSE
+    let refs = entry.refs
+    match move entry.body {
+        .Encode(enc) => {
+            let r = encoder_update(mut enc, data, last)
+            state.msgs.insert(h_msg, CmsgEntry { refs, body: .Encode(move enc) })
+            match r {
+                .Err(e) => crypt_error(e)
+                .Ok(.None) => WIN32_TRUE
+                .Ok(.Some(del)) => delivery_emit(mut state, del)
+            }
+        }
+        .DecodeHashed(ds) => {
+            let err_opt: Option<u32> = .None
+            let prev = move ds.parsed
+            match move prev {
+                .Some(dec) => {
+                    if dec.computed.is_some() {
+                        err_opt = .Some(CRYPT_E_MSG_ERROR)
+                    } else if append_bounded(mut dec.data, data) is .Err(e) {
+                        err_opt = .Some(e)
+                    } else if last {
+                        match digest_hash(dec.algorithm.digest, dec.data) {
+                            .Some(dig) => { dec.computed = .Some(move dig) }
+                            .None => { err_opt = .Some(CRYPT_E_MSG_ERROR) }
+                        }
+                    }
+                    ds.parsed = .Some(move dec)
+                }
+                .None => {
+                    ds.parsed = .None
+                    if append_bounded(mut ds.buffer, data) is .Err(e) {
+                        err_opt = .Some(e)
+                    } else if last {
+                        match decoded_hashed_parse(ds.buffer, ds.expected_type, ds.detached) {
+                            .Ok(.Some(dec)) => {
+                                ds.parsed = .Some(move dec)
+                                ds.finalised = true
+                            }
+                            .Ok(.None) => { err_opt = .Some(CRYPT_E_ASN1_BADTAG) }
+                            .Err(e) => { err_opt = .Some(e) }
+                        }
+                    }
+                }
+            }
+            state.msgs.insert(h_msg, CmsgEntry { refs, body: .DecodeHashed(move ds) })
+            match err_opt {
+                .Some(e) => crypt_error(e)
+                .None => WIN32_TRUE
+            }
+        }
+    }
+}
+
+/// Query a parameter on an `HCRYPTMSG` owned by `win32_crypt32_c`.
+pub fn msg_get_param(
+    mut state: Crypt32CState,
+    h_msg: u64,
+    param: u32,
+    _index: u32,
+    out_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    let .Some(entry) = state.msgs.remove(h_msg) else { return crypt_error(ERROR_INVALID_HANDLE) }
+    let refs = entry.refs
+    match move entry.body {
+        .Encode(enc) => {
+            let ok = encoder_get_param(mut enc, param, out_va, size_va)
+            state.msgs.insert(h_msg, CmsgEntry { refs, body: .Encode(move enc) })
+            ok
+        }
+        .DecodeHashed(ds) => {
+            let ok = match ds.parsed {
+                .Some(dec) => decoded_hashed_get_param(dec, param, out_va, size_va)
+                .None => crypt_error(CRYPT_E_MSG_ERROR)
+            }
+            state.msgs.insert(h_msg, CmsgEntry { refs, body: .DecodeHashed(move ds) })
+            ok
+        }
+    }
+}
+
+/// Increment the reference count of an `HCRYPTMSG` owned by `win32_crypt32_c`.
+pub fn msg_duplicate(mut state: Crypt32CState, h_msg: u64) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let .Some(entry) = state.msgs.remove(h_msg) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let next_refs = checked_add32(entry.refs, 1u32) ?? entry.refs
+    state.msgs.insert(h_msg, CmsgEntry { refs: next_refs, body: move entry.body })
+    h_msg
+}
+
+/// Release one reference to an `HCRYPTMSG` owned by `win32_crypt32_c`.
+pub fn msg_close(mut state: Crypt32CState, h_msg: u64) -> i32
+    needs { port_guest_mem.GuestMemSys }
+{
+    if h_msg == 0u64 { return WIN32_TRUE }
+    let .Some(entry) = state.msgs.remove(h_msg) else { return crypt_error(ERROR_INVALID_HANDLE) }
+    if entry.refs > 1u32 {
+        state.msgs.insert(h_msg, CmsgEntry { refs: entry.refs - 1u32, body: move entry.body })
+    }
+    WIN32_TRUE
+}
+
+pub fn crypt_msg_open_to_encode(
+    mut state: Crypt32CState,
+    encoding: u32,
+    flags: u32,
+    kind: u32,
+    info_va: u64,
+    _inner_oid_va: u64,
+    stream_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let enc = match encoder_new(encoding, flags, kind, info_va, stream_va) {
+        .Ok(e) => move e
+        .Err(err) => {
+            set_last_error(err)
+            return 0u64
+        }
+    }
+    let h = alloc_cmsg_handle(mut state)
+    if h == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    state.msgs.insert(h, CmsgEntry { refs: 1u32, body: .Encode(move enc) })
+    h
+}
+
+pub fn crypt_msg_calculate_encoded_length(
+    encoding: u32,
+    flags: u32,
+    kind: u32,
+    info_va: u64,
+    inner_oid_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if inner_oid_va != 0u64 {
+        match read_cstr_lower_bounded(inner_oid_va, DEFAULT_MAX_STR_LEN) {
+            .Ok(raw) => {
+                if !bytes_eq_ascii(raw, "1.2.840.113549.1.7.1") {
+                    set_last_error(ERROR_NOT_SUPPORTED)
+                    return 0u32
+                }
+            }
+            .Err(e) => {
+                set_last_error(e)
+                return 0u32
+            }
+        }
+    }
+    let enc = match encoder_new(encoding, flags, kind, info_va, 0u64) {
+        .Ok(e) => move e
+        .Err(err) => {
+            set_last_error(err)
+            return 0u32
+        }
+    }
+    match encoder_encoded_len(enc, len.to_u64()) {
+        .Ok(n) => n
+        .Err(err) => {
+            set_last_error(err)
+            0u32
+        }
+    }
+}
+
+pub fn crypt_msg_control(
+    state: Crypt32CState,
+    h_msg: u64,
+    _flags: u32,
+    control_type: u32,
+    _para_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    if state.msgs.get_view(h_msg) is .Some(entry) {
+        return match entry.body {
+            .Encode(_) => crypt_error(E_INVALIDARG_U32)
+            .DecodeHashed(ds) => {
+                if control_type != CMSG_CTRL_VERIFY_HASH { return crypt_error(CRYPT_E_CONTROL_TYPE) }
+                match ds.parsed {
+                    .Some(dec) => crypt_result(decoded_hashed_verify(dec))
+                    .None => crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG)
+                }
+            }
+        }
+    }
+    // Check if handle belongs to an external decoded message (e.g. `win32_crypt32`).
+    match Crypt32CHost.msg_snapshot_decoded(h_msg) {
+        .Ok(_) => {
+            if control_type != CMSG_CTRL_VERIFY_HASH {
+                crypt_error(CRYPT_E_CONTROL_TYPE)
+            } else {
+                crypt_error(CRYPT_E_INVALID_MSG_TYPE_MSG)
+            }
+        }
+        .Err(code) => crypt_error(code)
+    }
+}
+
+priv fn decode_data_or_hashed(input: [u8], allowed: u32, previous: u32) -> Result<(u32, Vec<u8>), u32>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(outer) = parse_ber_item(input) else { return .Err(CRYPT_E_ASN1_EOD) }
+    if outer.raw_end != input.len() { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    let kind: u32 = 0u32
+    let body = outer
+    if previous == 0u32 {
+        let fields = match ber_seq_kids(input, outer) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if fields.is_empty() || fields[0].tag != 6u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+        kind = if bytes_eq_sub(input, fields[0].val_start, fields[0].val_end, OID_DATA) {
+            CMSG_DATA
+        } else if bytes_eq_sub(input, fields[0].val_start, fields[0].val_end, OID_DIGESTED_DATA) {
+            CMSG_HASHED
+        } else {
+            return .Err(CRYPT_E_INVALID_MSG_TYPE_MSG)
+        }
+        if (allowed & (1u32 << kind)) == 0u32 { return .Err(CRYPT_E_INVALID_MSG_TYPE_MSG) }
+        if fields.len() == 1u64 && kind == CMSG_DATA { return .Ok((kind, [])) }
+        if fields.len() != 2u64 { return .Err(CRYPT_E_ASN1_BADTAG) }
+        body = match ber_explicit_inner(input, fields[1]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else if (previous == CMSG_DATA || previous == CMSG_HASHED) && (allowed & (1u32 << previous)) != 0u32 {
+        kind = previous
+        body = outer
+    } else {
+        return .Err(CRYPT_E_INVALID_MSG_TYPE_MSG)
+    }
+    if kind == CMSG_DATA {
+        if body.tag != 4u8 && body.tag != 0x24u8 { return .Err(CRYPT_E_ASN1_BADTAG) }
+        let .Some(oct) = extract_octet_string(input, body) else { return .Err(CRYPT_E_ASN1_CORRUPT) }
+        .Ok((kind, move oct))
+    } else {
+        let body_raw = vec_slice_copy(input, body.raw_start, body.raw_end)
+        let parsed = match decoded_hashed_parse(body_raw, CMSG_HASHED, false) {
+            .Ok(.Some(d)) => move d
+            .Ok(.None) => return .Err(CRYPT_E_INVALID_MSG_TYPE_MSG)
+            .Err(e) => return .Err(e)
+        }
+        if decoded_hashed_verify(parsed) is .Err(e) { return .Err(e) }
+        .Ok((kind, move parsed.data))
+    }
+}
+
+pub fn crypt_decode_message(
+    allowed: u32,
+    _decryption: u64,
+    _verification: u64,
+    index: u32,
+    blob_va: u64,
+    length: u32,
+    previous: u32,
+    msg_type_va: u64,
+    inner_type_va: u64,
+    out_va: u64,
+    size_va: u64,
+    exchange_va: u64,
+    signer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    if exchange_va != 0u64 {
+        if !guest_writable(exchange_va, 8u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+        let _ = guest_write_u64_raw(exchange_va, 0u64)
+    }
+    if signer_va != 0u64 {
+        if !guest_writable(signer_va, 8u64) { return crypt_error(ERROR_INVALID_PARAMETER) }
+        let _ = guest_write_u64_raw(signer_va, 0u64)
+    }
+    if index != 0u32 || (out_va != 0u64 && size_va == 0u64) { return crypt_error(E_INVALIDARG_U32) }
+    if (msg_type_va != 0u64 && !guest_writable(msg_type_va, 4u64))
+        || (inner_type_va != 0u64 && !guest_writable(inner_type_va, 4u64))
+        || (size_va != 0u64 && !guest_writable(size_va, 4u64))
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let input = match guest_read_checked(blob_va, length.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let (kind, data) = match decode_data_or_hashed(input, allowed, previous) {
+        .Ok(pair) => move pair
+        .Err(e) => return crypt_error(e)
+    }
+    if msg_type_va != 0u64 { let _ = guest_write_u32_raw(msg_type_va, kind) }
+    if inner_type_va != 0u64 { let _ = guest_write_u32_raw(inner_type_va, CMSG_DATA) }
+    if size_va == 0u64 { WIN32_TRUE } else { write_bytes_out(data, out_va, size_va) }
+}
+
+pub fn crypt_hash_message(
+    info_va: u64,
+    detached: i32,
+    count: u32,
+    buffers_va: u64,
+    lengths_va: u64,
+    blob_va: u64,
+    blob_len_va: u64,
+    digest_va: u64,
+    digest_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    if read_hash_params_va(info_va) is .Err(e) { return crypt_error(e) }
+    if (blob_len_va == 0u64 && blob_va != 0u64) || (digest_len_va == 0u64 && digest_va != 0u64) {
+        return crypt_error(E_INVALIDARG_U32)
+    }
+    if blob_len_va == 0u64 && digest_len_va == 0u64 { return WIN32_TRUE }
+    let encoding = guest_read_u32_raw(info_va + 4u64) ?? 0u32
+    let flags = if detached != WIN32_FALSE { CMSG_DETACHED_FLAG } else { 0u32 }
+    let enc = match encoder_new(encoding, flags, CMSG_HASHED, info_va, 0u64) {
+        .Ok(e) => move e
+        .Err(e) => return crypt_error(e)
+    }
+    if count != 0u32 && blob_len_va != 0u64 && blob_va == 0u64 && digest_va == 0u64 {
+        if !guest_writable(blob_len_va, 4u64)
+            || (digest_len_va != 0u64 && !guest_writable(digest_len_va, 4u64))
+        {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        if count.to_u64() > 65_536u64 || !guest_readable(buffers_va, count.to_u64() * 8u64)
+            || !guest_readable(lengths_va, count.to_u64() * 4u64)
+        {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let total: u32 = 0u32
+        for i in 0u64..count.to_u64() {
+            let bp = guest_read_u64_raw(buffers_va + i * 8u64) ?? 0u64
+            let bl = guest_read_u32_raw(lengths_va + i * 4u64) ?? 0u32
+            if bl > 0u32 && !guest_readable(bp, bl.to_u64()) {
+                return crypt_error(ERROR_INVALID_PARAMETER)
+            }
+            let .Some(nt) = checked_add32(total, bl) else { return crypt_error(CRYPT_E_ASN1_LARGE) }
+            total = nt
+        }
+        let elen = match encoder_encoded_len(enc, total.to_u64()) {
+            .Ok(n) => n
+            .Err(e) => return crypt_error(e)
+        }
+        let _ = guest_write_u32_raw(blob_len_va, elen)
+        if digest_len_va != 0u64 {
+            if enc.algorithm is .Some(alg) {
+                let _ = guest_write_u32_raw(digest_len_va, digest_len(alg.digest).to_u32())
+            }
+        }
+        return WIN32_TRUE
+    }
+    if count.to_u64() > 65_536u64 || !guest_readable(buffers_va, count.to_u64() * 8u64)
+        || !guest_readable(lengths_va, count.to_u64() * 4u64)
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    for i in 0u64..count.to_u64() {
+        let bp = guest_read_u64_raw(buffers_va + i * 8u64) ?? 0u64
+        let bl = guest_read_u32_raw(lengths_va + i * 4u64) ?? 0u32
+        let chunk = match guest_read_checked(bp, bl.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+            .Ok(v) => move v
+            .Err(e) => return crypt_error(e)
+        }
+        if encoder_update(mut enc, chunk, i + 1u64 == count.to_u64()) is .Err(e) {
+            return crypt_error(e)
+        }
+    }
+    if blob_len_va != 0u64
+        && encoder_get_param(mut enc, CMSG_CONTENT_PARAM, blob_va, blob_len_va) == WIN32_FALSE
+    {
+        return WIN32_FALSE
+    }
+    if digest_len_va != 0u64 {
+        return encoder_get_param(mut enc, CMSG_COMPUTED_HASH_PARAM, digest_va, digest_len_va)
+    }
+    WIN32_TRUE
+}
+
+priv fn verify_hash_message_inner(
+    info_va: u64,
+    blob_va: u64,
+    blob_len: u32,
+    detached: Option<(u32, u64, u64)>,
+    content_va: u64,
+    content_len_va: u64,
+    digest_va: u64,
+    digest_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    if read_hash_params_va(info_va) is .Err(e) { return crypt_error(e) }
+    let encoding = guest_read_u32_raw(info_va + 4u64) ?? 0u32
+    if (encoding & 0xFFFF_0000u32) != PKCS_7_ASN_ENCODING { return crypt_error(E_INVALIDARG_U32) }
+    if check_default_hash_provider(info_va) is .Err(e) { return crypt_error(e) }
+    let input = match guest_read_checked(blob_va, blob_len.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let dec = match decoded_hashed_parse(input, 0u32, detached.is_some()) {
+        .Ok(.Some(d)) => move d
+        .Ok(.None) => return crypt_error(if input.is_empty() { CRYPT_E_ASN1_EOD } else { CRYPT_E_ASN1_BADTAG })
+        .Err(e) => return crypt_error(e)
+    }
+    if detached is .Some((count, bufs_va, lens_va)) {
+        if count.to_u64() > 65_536u64 || !guest_readable(bufs_va, count.to_u64() * 8u64)
+            || !guest_readable(lens_va, count.to_u64() * 4u64)
+        {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        if count == 0u32 {
+            let empty: [u8; 0] = []
+            let .Some(dig) = digest_hash(dec.algorithm.digest, empty) else {
+                return crypt_error(CRYPT_E_MSG_ERROR)
+            }
+            dec.computed = .Some(move dig)
+        } else {
+            for i in 0u64..count.to_u64() {
+                if dec.computed.is_some() { return crypt_error(CRYPT_E_MSG_ERROR) }
+                let bp = guest_read_u64_raw(bufs_va + i * 8u64) ?? 0u64
+                let bl = guest_read_u32_raw(lens_va + i * 4u64) ?? 0u32
+                let chunk = match guest_read_checked(bp, bl.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+                    .Ok(v) => move v
+                    .Err(e) => return crypt_error(e)
+                }
+                if append_bounded(mut dec.data, chunk) is .Err(e) { return crypt_error(e) }
+                if i + 1u64 == count.to_u64() {
+                    let .Some(dig) = digest_hash(dec.algorithm.digest, dec.data) else {
+                        return crypt_error(CRYPT_E_MSG_ERROR)
+                    }
+                    dec.computed = .Some(move dig)
+                }
+            }
+        }
+    }
+    if decoded_hashed_verify(dec) is .Err(e) { return crypt_error(e) }
+    if content_len_va != 0u64
+        && decoded_hashed_get_param(dec, CMSG_CONTENT_PARAM, content_va, content_len_va) == WIN32_FALSE
+    {
+        return WIN32_FALSE
+    }
+    if digest_len_va != 0u64 {
+        return decoded_hashed_get_param(dec, CMSG_COMPUTED_HASH_PARAM, digest_va, digest_len_va)
+    }
+    WIN32_TRUE
+}
+
+pub fn crypt_verify_message_hash(
+    info_va: u64, blob_va: u64, blob_len: u32,
+    content_va: u64, content_len_va: u64, digest_va: u64, digest_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    verify_hash_message_inner(info_va, blob_va, blob_len, .None, content_va, content_len_va, digest_va, digest_len_va)
+}
+
+pub fn crypt_verify_detached_message_hash(
+    info_va: u64, blob_va: u64, blob_len: u32,
+    count: u32, bufs_va: u64, lens_va: u64, digest_va: u64, digest_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    verify_hash_message_inner(info_va, blob_va, blob_len, .Some((count, bufs_va, lens_va)), 0u64, 0u64, digest_va, digest_len_va)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7292 PFX (`PFXExportCertStore`, `PFXExportCertStoreEx`, `PFXVerifyPassword`)
+// ---------------------------------------------------------------------------
+
+priv fn password_to_bmp_be(pass: Option<str>) -> Vec<u8> {
+    let .Some(s) = pass else { return [] }
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let out: Vec<u8> = Vec.with_capacity((units.len() + 1u64) * 2u64)
+    for i in 0u64..units.len() { out.push_u16_be(units[i]) }
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    move out
+}
+
+priv fn repeat_pad_block(src: [u8], v: u64) -> Vec<u8> {
+    if src.is_empty() { return [] }
+    let target = v * ((src.len() + v - 1u64) / v)
+    let out: Vec<u8> = Vec.with_capacity(target)
+    while out.len() < target {
+        let rem = target - out.len()
+        let take = if rem < src.len() { rem } else { src.len() }
+        let old = out.len()
+        out.resize_u8(old + take, 0u8)
+        out.copy_from_slice(old, src, 0u64, take)
+    }
+    move out
+}
+
+priv fn pkcs12_kdf(
+    digest: DigestKind,
+    pass_bmp: [u8],
+    salt: [u8],
+    iters: u32,
+    id_byte: u8,
+    out_len: u64,
+    mut budget: u64,
+) -> Result<Vec<u8>, u32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if iters == 0u32 || iters > MAX_PFX_KDF_ITERATIONS || out_len == 0u64 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let v = digest_block_len(digest)
+    let u = digest_len(digest)
+    let c = (out_len + u - 1u64) / u
+    let work = checked_mul64(iters.to_u64(), c) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    if work == 0u64 || work > budget { return .Err(ERROR_INVALID_DATA) }
+    budget -= work
+    let d_buf = Vec.zeroed_u8(v)
+    for i in 0u64..v { d_buf[i] = id_byte }
+    let s_buf = repeat_pad_block(salt, v)
+    let p_buf = repeat_pad_block(pass_bmp, v)
+    let i_buf: Vec<u8> = Vec.with_capacity(s_buf.len() + p_buf.len())
+    vec_push_slice(mut i_buf, s_buf)
+    vec_push_slice(mut i_buf, p_buf)
+    win32_bcrypt.secure_zero(mut p_buf)
+    let derived: Vec<u8> = Vec.with_capacity(out_len + u)
+    for blk in 0u64..c {
+        let .Some(a) = digest_hash_parts(digest, d_buf, i_buf) else {
+            win32_bcrypt.secure_zero(mut i_buf)
+            return .Err(ERROR_INVALID_DATA)
+        }
+        for _ in 1u32..iters {
+            let .Some(na) = digest_hash(digest, a) else {
+                win32_bcrypt.secure_zero(mut a)
+                win32_bcrypt.secure_zero(mut i_buf)
+                return .Err(ERROR_INVALID_DATA)
+            }
+            a = move na
+        }
+        vec_push_slice(mut derived, a)
+        if blk + 1u64 == c {
+            win32_bcrypt.secure_zero(mut a)
+            break
+        }
+        let b_buf = repeat_pad_block(a, v)
+        win32_bcrypt.secure_zero(mut a)
+        let off: u64 = 0u64
+        while off + v <= i_buf.len() {
+            let carry: u16 = 1u16
+            let k = v
+            while k > 0u64 {
+                k -= 1u64
+                let sum = i_buf[off + k].to_u16() + b_buf[k].to_u16() + carry
+                i_buf[off + k] = (sum & 0xFFu16).to_u8()
+                carry = sum >> 8u16
+            }
+            off += v
+        }
+        win32_bcrypt.secure_zero(mut b_buf)
+    }
+    win32_bcrypt.secure_zero(mut i_buf)
+    .Ok(vec_slice_copy(derived, 0u64, out_len))
+}
+
+priv fn pfx_compute_mac(
+    digest: DigestKind,
+    pass_bmp: [u8],
+    salt: [u8],
+    iters: u32,
+    auth_bytes: [u8],
+    mut budget: u64,
+) -> Result<Vec<u8>, u32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let key = match pkcs12_kdf(digest, pass_bmp, salt, iters, 3u8, digest_len(digest), mut budget) {
+        .Ok(k) => move k
+        .Err(e) => return .Err(e)
+    }
+    let tag_opt = digest_hmac(digest, key, auth_bytes)
+    win32_bcrypt.secure_zero(mut key)
+    match tag_opt {
+        .Some(t) => .Ok(move t)
+        .None => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+priv fn pfx_read_password(input_va: u64) -> Result<Option<str>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if input_va == 0u64 { return .Ok(.None) }
+    let s = match read_wide_name(input_va) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if s.len() > 65_536u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(.Some(s))
+}
+
+priv fn pfx_encrypted_safe(plain: [u8], pass: str) -> Result<Vec<u8>, u32>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(salt) = crypto_random_bytes(16u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(iv) = crypto_random_bytes(16u64) else { return .Err(ERROR_INVALID_DATA) }
+    let pass_bytes = std.bytes.of_str(pass)
+    let key_opt = crypto_pbkdf2_sha256(pass_bytes, salt, PFX_ROUNDS, 32u64)
+    win32_bcrypt.secure_zero(mut pass_bytes)
+    let .Some(key) = key_opt else { return .Err(ERROR_INVALID_DATA) }
+    let ct_opt = crypto_aes_cbc_encrypt_pkcs7(key, iv, plain)
+    win32_bcrypt.secure_zero(mut key)
+    let .Some(ct) = ct_opt else { return .Err(ERROR_INVALID_DATA) }
+    let prf_p: Vec<Vec<u8>> = [der_oid(OID_HMAC_SHA256), der_null_bytes()]
+    let kdf_inner: Vec<Vec<u8>> = [der_octet(salt), encode_der_u32(PFX_ROUNDS), der_seq(prf_p)]
+    let kdf_p: Vec<Vec<u8>> = [der_oid(OID_PBKDF2), der_seq(kdf_inner)]
+    let cip_p: Vec<Vec<u8>> = [der_oid(OID_AES_256_CBC), der_octet(iv)]
+    let pbes2_inner: Vec<Vec<u8>> = [der_seq(kdf_p), der_seq(cip_p)]
+    let pbes2_p: Vec<Vec<u8>> = [der_oid(OID_PBES2), der_seq(pbes2_inner)]
+    let c_p: Vec<Vec<u8>> = [der_oid(OID_DATA), der_seq(pbes2_p), encode_der_tlv(0x80u8, ct)]
+    let ed_p: Vec<Vec<u8>> = [encode_der_u32(0u32), der_seq(c_p)]
+    .Ok(der_content_info(OID_ENCRYPTED_DATA, der_seq(ed_p)))
+}
+
+priv fn pfx_cert_bag(der: [u8], friendly: Option<Vec<u8>>) -> Result<Vec<u8>, u32> {
+    let cert = der_content_info(OID_X509_CERT_TYPE, der_octet(der))
+    let fields: Vec<Vec<u8>> = [der_oid(OID_CERT_BAG), encode_der_tlv(0xA0u8, cert)]
+    if friendly is .Some(val) {
+        if (val.len() % 2u64) != 0u64 { return .Err(ERROR_INVALID_DATA) }
+        let n = val.len() / 2u64
+        if n > 0u64 && val[(n - 1u64) * 2u64] == 0u8 && val[(n - 1u64) * 2u64 + 1u64] == 0u8 {
+            n -= 1u64
+        }
+        let bmp: Vec<u8> = Vec.with_capacity(n * 2u64)
+        for i in 0u64..n {
+            let u = val[i * 2u64].to_u16() | (val[i * 2u64 + 1u64].to_u16() << 8u16)
+            if u == 0u16 || (u >= 0xD800u16 && u <= 0xDFFFu16) { return .Err(ERROR_INVALID_DATA) }
+            bmp.push_u16_be(u)
+        }
+        let vals = encode_der_tlv(0x31u8, encode_der_tlv(0x1Eu8, bmp))
+        let ap: Vec<Vec<u8>> = [der_oid(OID_FRIENDLY_NAME), move vals]
+        fields.push(encode_der_tlv(0x31u8, der_seq(ap)))
+    }
+    .Ok(der_seq(fields))
+}
+
+priv fn pfx_export_inner(h_store: u64, pass: Option<str>, flags: u32) -> Result<Vec<u8>, u32>
+    needs { win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
+{
+    let entries = match Crypt32CHost.store_pfx_certs(h_store, flags) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let bags: Vec<Vec<u8>> = []
+    let remaining = MAX_BLOB_LIMIT - 1024u64
+    for i in 0u64..entries.len() {
+        let fr: Option<Vec<u8>> = match entries[i].friendly_name_utf16le {
+            .Some(v) => .Some(vec_from_slice(v))
+            .None => .None
+        }
+        let enc = match pfx_cert_bag(entries[i].der, fr) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        if enc.len() > remaining { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        remaining -= enc.len()
+        bags.push(move enc)
+    }
+    let contents = der_seq(bags)
+    let safe = if (flags & 0x100u32) != 0u32 {
+        der_content_info(OID_DATA, der_octet(contents))
+    } else {
+        let ps = match pass {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        match pfx_encrypted_safe(contents, ps) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    }
+    let safe_list: Vec<Vec<u8>> = [move safe]
+    let authenticated = der_seq(safe_list)
+    let .Some(salt) = crypto_random_bytes(16u64) else { return .Err(ERROR_INVALID_DATA) }
+    let bmp = password_to_bmp_be(pass)
+    let budget = MAX_PFX_TOTAL_KDF_ITERATIONS
+    let tag_r = pfx_compute_mac(.Sha256, bmp, salt, PFX_ROUNDS, authenticated, mut budget)
+    win32_bcrypt.secure_zero(mut bmp)
+    let tag = match tag_r {
+        .Ok(t) => move t
+        .Err(e) => return .Err(e)
+    }
+    let alg_p: Vec<Vec<u8>> = [der_oid(OID_SHA256), der_null_bytes()]
+    let di_p: Vec<Vec<u8>> = [der_seq(alg_p), der_octet(tag)]
+    let md_p: Vec<Vec<u8>> = [der_seq(di_p), der_octet(salt), encode_der_u32(PFX_ROUNDS)]
+    let pfx_p: Vec<Vec<u8>> = [encode_der_u32(3u32), der_content_info(OID_DATA, der_octet(authenticated)), der_seq(md_p)]
+    .Ok(der_seq(pfx_p))
+}
+
+pub fn pfx_export_cert_store_ex(
+    h_store: u64,
+    blob_va: u64,
+    pass_va: u64,
+    params_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    if h_store == 0u64 || !guest_readable(blob_va, 16u64) || !guest_writable(blob_va, 4u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if params_va != 0u64 || (flags & (0xFFFF_FFFFu32 ^ 0x357u32)) != 0u32 || (flags & 0x300u32) == 0x300u32 {
+        return crypt_error(ERROR_NOT_SUPPORTED)
+    }
+    let pass = match pfx_read_password(pass_va) {
+        .Ok(p) => p
+        .Err(e) => return crypt_error(e)
+    }
+    let data_va = guest_read_u64_raw(blob_va + 8u64) ?? 0u64
+    match pfx_export_inner(h_store, pass, flags) {
+        .Ok(bytes) => write_bytes_out(bytes, data_va, blob_va)
+        .Err(e) => crypt_error(e)
+    }
+}
+
+pub fn pfx_export_cert_store(h_store: u64, blob_va: u64, pass_va: u64, flags: u32) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
+{
+    pfx_export_cert_store_ex(h_store, blob_va, pass_va, 0u64, flags)
+}
+
+priv fn pfx_verify_inner(blob_va: u64, pass_va: u64) -> Result<(), u32>
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
+{
+    if !guest_readable(blob_va, 16u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let cb = guest_read_u32_raw(blob_va) ?? 0u32
+    let pb = guest_read_u64_raw(blob_va + 8u64) ?? 0u64
+    let bytes = match signing_input(pb, cb) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(outer) = parse_der_exact(bytes) else { return .Err(ERROR_INVALID_DATA) }
+    if outer.tag != 0x30u8 || !minimal_der_length(outer) { return .Err(ERROR_INVALID_DATA) }
+    let .Some(fields) = strict_der_children(bytes, outer.val_start, outer.val_end, 3u64) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if fields.len() != 3u64 { return .Err(ERROR_INVALID_DATA) }
+    let v3: [u8; 3] = [2u8, 1u8, 3u8]
+    if !bytes_eq_sub(bytes, fields[0].raw_start, fields[0].raw_end, v3) || fields[1].tag != 0x30u8 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some(ci) = strict_der_children(bytes, fields[1].val_start, fields[1].val_end, 2u64) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if ci.len() != 2u64 || ci[0].tag != 6u8
+        || !bytes_eq_sub(bytes, ci[0].val_start, ci[0].val_end, OID_DATA)
+        || ci[1].tag != 0xA0u8
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some(oct) = parse_der_at(bytes, ci[1].val_start, ci[1].val_end) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if oct.raw_end != ci[1].val_end { return .Err(ERROR_INVALID_DATA) }
+    let .Some(auth) = extract_octet_string(bytes, oct) else { return .Err(ERROR_INVALID_DATA) }
+    let mac_it = fields[2]
+    if mac_it.tag != 0x30u8 { return .Err(ERROR_INVALID_DATA) }
+    let .Some(mf) = strict_der_children(bytes, mac_it.val_start, mac_it.val_end, 3u64) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if mf.len() < 2u64 || mf[0].tag != 0x30u8 || mf[1].tag != 4u8 || der_val_len(mf[1]) > 65_536u64 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some(di) = strict_der_children(bytes, mf[0].val_start, mf[0].val_end, 2u64) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if di.len() != 2u64 || di[0].tag != 0x30u8 || di[1].tag != 4u8 { return .Err(ERROR_INVALID_DATA) }
+    let .Some((alg_oid, alg_param)) = parse_alg_id(bytes, di[0]) else { return .Err(ERROR_INVALID_DATA) }
+    if alg_param is .Some(ap) {
+        if !bytes_eq_sub(bytes, ap.raw_start, ap.raw_end, [5u8, 0u8]) { return .Err(ERROR_INVALID_DATA) }
+    }
+    let .Some(digest) = digest_from_oid_slice(bytes, alg_oid.val_start, alg_oid.val_end) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if der_val_len(di[1]) != digest_len(digest) { return .Err(ERROR_INVALID_DATA) }
+    let iters: u32 = if mf.len() == 2u64 {
+        1u32
+    } else if mf[2].tag == 2u8 {
+        let .Some(it) = parse_der_u32_val(bytes, mf[2].val_start, mf[2].val_end) else {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        it
+    } else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let salt = vec_slice_copy(bytes, mf[1].val_start, mf[1].val_end)
+    let expected = vec_slice_copy(bytes, di[1].val_start, di[1].val_end)
+    let pass_opt = match pfx_read_password(pass_va) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let bmp = password_to_bmp_be(pass_opt)
+    let budget = MAX_PFX_TOTAL_KDF_ITERATIONS
+    let m1 = match pfx_compute_mac(digest, bmp, salt, iters, auth, mut budget) {
+        .Ok(v) => move v
+        .Err(e) => {
+            win32_bcrypt.secure_zero(mut bmp)
+            return .Err(e)
+        }
+    }
+    let ok1 = m1.len() == expected.len() && consttime_bytes_eq(m1, expected)
+    if ok1 {
+        win32_bcrypt.secure_zero(mut bmp)
+        return .Ok(())
+    }
+    let try_alt = bmp.is_empty() || (bmp.len() == 2u64 && bmp[0] == 0u8 && bmp[1] == 0u8)
+    let alt: Vec<u8> = if bmp.is_empty() { [0u8, 0u8] } else { [] }
+    win32_bcrypt.secure_zero(mut bmp)
+    if !try_alt { return .Err(ERROR_INVALID_PASSWORD) }
+    let m2 = match pfx_compute_mac(digest, alt, salt, iters, auth, mut budget) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if m2.len() == expected.len() && consttime_bytes_eq(m2, expected) {
+        .Ok(())
+    } else {
+        .Err(ERROR_INVALID_PASSWORD)
+    }
+}
+
+pub fn pfx_verify_password(blob_va: u64, pass_va: u64, flags: u32) -> i32
+    needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost }
+{
+    if flags != 0u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    crypt_result(pfx_verify_inner(blob_va, pass_va))
+}

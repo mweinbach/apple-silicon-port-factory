@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/decode.rs (lines 1685-2095).
+// Derived from Wine 12.0-rc2 dlls/crypt32/cert.c (LGPL-2.1-or-later).
+// Copyright 2004-2006 Juan Lang, and the Wine project authors.
+
+/// Public key info comparison, bit-length query, and CAPI/CNG import exports
+/// (`CertComparePublicKeyInfo`, `CertGetPublicKeyLength`,
+/// `CryptImportPublicKeyInfo`, `CryptImportPublicKeyInfoEx`,
+/// `CryptImportPublicKeyInfoEx2`).
+namespace win32_crypt32_c
+
+priv const CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG: u32 = 0x4000_0000u32
+priv const CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG: u32 = 0x8000_0000u32
+
+priv const BCRYPT_RSA_ALG_HANDLE: u64 = 0x0000_00E1u64
+priv const BCRYPT_RSA_SIGN_ALG_HANDLE: u64 = 0x0000_0311u64
+priv const BCRYPT_ECDH_P256_ALG_HANDLE: u64 = 0x0000_02A1u64
+priv const BCRYPT_ECDH_P384_ALG_HANDLE: u64 = 0x0000_02B1u64
+priv const BCRYPT_ECDH_P521_ALG_HANDLE: u64 = 0x0000_02C1u64
+priv const BCRYPT_ECDSA_P256_ALG_HANDLE: u64 = 0x0000_02E1u64
+priv const BCRYPT_ECDSA_P384_ALG_HANDLE: u64 = 0x0000_02F1u64
+priv const BCRYPT_ECDSA_P521_ALG_HANDLE: u64 = 0x0000_0301u64
+
+priv const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345u32
+priv const BCRYPT_ECDSA_PUBLIC_P384_MAGIC: u32 = 0x3353_4345u32
+priv const BCRYPT_ECDSA_PUBLIC_P521_MAGIC: u32 = 0x3553_4345u32
+priv const BCRYPT_ECDH_PUBLIC_P256_MAGIC: u32 = 0x314B_4345u32
+priv const BCRYPT_ECDH_PUBLIC_P384_MAGIC: u32 = 0x334B_4345u32
+priv const BCRYPT_ECDH_PUBLIC_P521_MAGIC: u32 = 0x354B_4345u32
+
+priv fn is_valid_asn_encoding(enc: u32) -> bool {
+    (enc & CERT_ENCODING_TYPE_MASK) == X509_ASN_ENCODING
+        || (enc & CMSG_ENCODING_TYPE_MASK) == PKCS_7_ASN_ENCODING
+}
+
+/// Parse DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`,
+/// returning `(modulus_be, exponent_be)` with leading `0x00` sign-padding stripped.
+priv fn parse_rsa_public_key_der_raw(der: [u8]) -> Result<(Vec<u8>, Vec<u8>), u32> {
+    let root = match parse_der_expected_tag(der, 0u64, der.len(), 0x30u8) {
+        .Ok(it) => it
+        .Err(e) => return .Err(e)
+    }
+    let mod_it = match parse_der_expected_tag(der, root.val_start, root.val_end, 0x02u8) {
+        .Ok(it) => it
+        .Err(e) => return .Err(e)
+    }
+    let exp_it = match parse_der_expected_tag(der, mod_it.raw_end, root.val_end, 0x02u8) {
+        .Ok(it) => it
+        .Err(e) => return .Err(e)
+    }
+    if exp_it.raw_end != root.val_end { return .Err(CRYPT_E_ASN1_BADTAG) }
+    if der_val_len(mod_it) == 0u64 || der_val_len(exp_it) == 0u64 { return .Err(CRYPT_E_ASN1_EOD) }
+    let m = strip_leading_zero_vec(vec_slice_copy(der, mod_it.val_start, mod_it.val_end))
+    let e = strip_leading_zero_vec(vec_slice_copy(der, exp_it.val_start, exp_it.val_end))
+    .Ok((move m, move e))
+}
+
+priv fn parse_rsa_public_key_der(der: [u8]) -> Result<(Vec<u8>, Vec<u8>, u32), u32> {
+    let (m, e) = match parse_rsa_public_key_der_raw(der) {
+        .Ok(v) => move v
+        .Err(err) => return .Err(err)
+    }
+    if e.len() > 4u64 { return .Err(CRYPT_E_ASN1_LARGE) }
+    let exp: u32 = 0u32
+    for i in 0u64..e.len() {
+        exp = (exp << 8u32) | e[i].to_u32()
+    }
+    .Ok((move m, move e, exp))
+}
+
+priv fn read_public_bits(info_va: u64) -> Result<(Vec<u8>, u32), u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if !guest_readable(info_va, 48u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(cb_data) = guest_read_u32_raw(info_va + 24u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pb_data) = guest_read_u64_raw(info_va + 32u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(unused) = guest_read_u32_raw(info_va + 40u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if cb_data == 0u32 { return .Ok(([], unused)) }
+    if cb_data.to_u64() > MAX_BLOB_LIMIT || !guest_readable(pb_data, cb_data.to_u64()) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(raw) = guest_read_bytes_raw(pb_data, cb_data.to_u64()) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok((move raw, unused))
+}
+
+pub fn cert_compare_public_key_info(encoding: u32, first: u64, second: u64) -> i32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    let (a_bytes, a_unused) = match read_public_bits(first) {
+        .Ok(v) => move v
+        .Err(_) => return WIN32_FALSE
+    }
+    let (b_bytes, b_unused) = match read_public_bits(second) {
+        .Ok(v) => move v
+        .Err(_) => return WIN32_FALSE
+    }
+    if (encoding & 0xFFFFu32) == 0u32 || a_bytes.is_empty() || a_bytes[0] != 0x30u8 {
+        if a_unused == b_unused && bytes_eq(a_bytes, b_bytes) { return WIN32_TRUE }
+        return WIN32_FALSE
+    }
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    let (ma, _ea_b, ea) = match parse_rsa_public_key_der(a_bytes) {
+        .Ok(v) => move v
+        .Err(code) => return crypt_error(code)
+    }
+    let (mb, _eb_b, eb) = match parse_rsa_public_key_der(b_bytes) {
+        .Ok(v) => move v
+        .Err(code) => return crypt_error(code)
+    }
+    if ea == eb && bytes_eq(ma, mb) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn cert_get_public_key_length(encoding: u32, info_va: u64) -> u32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if (encoding & 0xFFFFu32) != X509_ASN_ENCODING {
+        set_last_error(ERROR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    let (der, _unused) = match read_public_bits(info_va) {
+        .Ok(v) => move v
+        .Err(code) => {
+            set_last_error(code)
+            return 0u32
+        }
+    }
+    let oid_ptr = guest_read_u64_raw(info_va) ?? 0u64
+    if oid_ptr != 0u64 {
+        if read_cstr_raw_bounded(oid_ptr, 256u64) is .Ok(raw) {
+            if bytes_eq_ascii(raw, "1.2.840.113549.1.3.1") {
+                set_last_error(CRYPT_E_ASN1_BADTAG)
+                return 0u32
+            }
+        }
+    }
+    let (modulus, _eb, _exp) = match parse_rsa_public_key_der(der) {
+        .Ok(v) => move v
+        .Err(code) => {
+            set_last_error(code)
+            return 0u32
+        }
+    }
+    let .Some(bits64) = checked_mul64(modulus.len(), 8u64) else {
+        set_last_error(CRYPT_E_ASN1_LARGE)
+        return 0u32
+    }
+    if bits64 > 0xFFFF_FFFFu64 {
+        set_last_error(CRYPT_E_ASN1_LARGE)
+        return 0u32
+    }
+    bits64.to_u32()
+}
+
+priv fn build_capi_rsa_public_key_blob(mod_be: [u8], exp: u32, ai_key_alg: u32) -> Vec<u8> {
+    let alg = if ai_key_alg != 0u32 { ai_key_alg } else { CALG_RSA_KEYX }
+    let out: Vec<u8> = Vec.with_capacity(20u64 + mod_be.len())
+    out.push_byte(6u8) // PUBLICKEYBLOB
+    out.push_byte(2u8) // CUR_BLOB_VERSION
+    out.push_u16_le(0u16)
+    out.push_u32_le(alg)
+    out.push_u32_le(0x3141_5352u32) // "RSA1"
+    out.push_u32_le((mod_be.len() * 8u64).to_u32())
+    out.push_u32_le(exp)
+    for i in 0u64..mod_be.len() {
+        out.push_byte(mod_be[mod_be.len() - 1u64 - i])
+    }
+    move out
+}
+
+priv fn build_cng_rsa_public_key_blob(mod_be: [u8], exp_be: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(24u64 + exp_be.len() + mod_be.len())
+    out.push_u32_le(0x3141_5352u32) // "RSA1"
+    out.push_u32_le((mod_be.len() * 8u64).to_u32())
+    out.push_u32_le(exp_be.len().to_u32())
+    out.push_u32_le(mod_be.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    vec_push_slice(mut out, exp_be)
+    vec_push_slice(mut out, mod_be)
+    move out
+}
+
+priv fn is_rsa_spki_oid(oid: str) -> bool {
+    oid == "1.2.840.113549.1.1.1"
+        || oid == "1.2.840.113549.1.1.7"
+        || oid == "1.2.840.113549.1.1.10"
+        || oid == "1.3.14.3.2.11"
+        || oid == "2.5.8.1.1"
+}
+
+priv fn is_known_non_rsa_spki_oid(oid: str) -> bool {
+    oid == "1.2.840.10040.4.1"
+        || oid == "1.3.14.3.2.12"
+        || oid == "1.2.840.113549.1.3.1"
+        || oid == "1.2.840.10046.2.1"
+        || oid == "1.3.101.112"
+        || oid == "1.3.101.110"
+}
+
+priv fn spki_to_capi_public_key_blob(p_info: u64) -> Result<Vec<u8>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if p_info == 0u64 || !guest_readable(p_info, 48u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(oid_ptr) = guest_read_u64_raw(p_info) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(cb_data) = guest_read_u32_raw(p_info + 24u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pb_data) = guest_read_u64_raw(p_info + 32u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(unused) = guest_read_u32_raw(p_info + 40u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if cb_data == 0u32 { return .Err(CRYPT_E_ASN1_EOD) }
+    if pb_data == 0u64 || unused >= 8u32 || oid_ptr == 0u64 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let oid_raw = match read_cstr_raw_bounded(oid_ptr, 256u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(oid) = bytes_to_str_lossy_check(oid_raw) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    let key_der = match guest_read_checked(pb_data, cb_data.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if is_rsa_spki_oid(oid) {
+        let (mod_be, _eb, exp) = match parse_rsa_public_key_der(key_der) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(build_capi_rsa_public_key_blob(mod_be, exp, 0u32))
+    }
+    if oid == "1.2.840.10045.2.1" {
+        match parse_rsa_public_key_der(key_der) {
+            .Err(e) => return .Err(e)
+            .Ok(_) => return .Err(NTE_BAD_ALGID)
+        }
+    }
+    if is_known_non_rsa_spki_oid(oid) { return .Err(NTE_BAD_ALGID) }
+    .Err(ERROR_FILE_NOT_FOUND)
+}
+
+pub fn crypt_import_public_key_info_ex(
+    mut state: Crypt32CState,
+    h_crypt_prov: u64,
+    dw_cert_encoding_type: u32,
+    p_info: u64,
+    ai_key_alg: u32,
+    _dw_flags: u32,
+    _pv_aux_info: u64,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if p_info == 0u64 || ph_key == 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if !is_valid_asn_encoding(dw_cert_encoding_type) { return crypt_error(ERROR_FILE_NOT_FOUND) }
+    let blob = match spki_to_capi_public_key_blob(p_info) {
+        .Ok(b) => move b
+        .Err(code) => return crypt_error(code)
+    }
+    if ai_key_alg != 0u32 && blob.len() >= 8u64 {
+        blob.put_u32_le(4u64, ai_key_alg)
+    }
+    let blob_va = heap_alloc_bytes(mut state, blob)
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if blob_va == 0u64 || out_va == 0u64 {
+        heap_free(mut state, blob_va)
+        heap_free(mut state, out_va)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let (ok, err) = Crypt32CHost.crypt_import_key(h_crypt_prov, blob_va, blob.len().to_u32(), out_va)
+    let key_h = guest_read_u64_raw(out_va) ?? 0u64
+    heap_free(mut state, blob_va)
+    heap_free(mut state, out_va)
+    if ok == WIN32_FALSE { return crypt_error(err) }
+    if !guest_writable(ph_key, 8u64) || !guest_write_u64_raw(ph_key, key_h) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+pub fn crypt_import_public_key_info(
+    mut state: Crypt32CState,
+    h_crypt_prov: u64,
+    dw_cert_encoding_type: u32,
+    p_info: u64,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    crypt_import_public_key_info_ex(
+        mut state, h_crypt_prov, dw_cert_encoding_type, p_info, 0u32, 0u32, 0u64, ph_key,
+    )
+}
+
+pub fn crypt_import_public_key_info_ex2(
+    dw_cert_encoding_type: u32,
+    p_info: u64,
+    dw_flags: u32,
+    _pv_aux_info: u64,
+    ph_key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if p_info == 0u64 || ph_key == 0u64 || !guest_readable(p_info, 48u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if !is_valid_asn_encoding(dw_cert_encoding_type) { return crypt_error(ERROR_FILE_NOT_FOUND) }
+    let .Some(oid_ptr) = guest_read_u64_raw(p_info) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(param_len) = guest_read_u32_raw(p_info + 8u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(param_ptr) = guest_read_u64_raw(p_info + 16u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(cb_data) = guest_read_u32_raw(p_info + 24u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pb_data) = guest_read_u64_raw(p_info + 32u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(unused) = guest_read_u32_raw(p_info + 40u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if oid_ptr == 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let oid_raw = match read_cstr_raw_bounded(oid_ptr, 256u64) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let .Some(oid) = bytes_to_str_lossy_check(oid_raw) else { return crypt_error(NTE_BAD_ALGID) }
+    if !is_rsa_spki_oid(oid) && oid != "1.2.840.10045.2.1" { return crypt_error(NTE_BAD_ALGID) }
+    if cb_data == 0u32 { return crypt_error(CRYPT_E_ASN1_EOD) }
+    if pb_data == 0u64 || unused >= 8u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let key_bytes = match guest_read_checked(pb_data, cb_data.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let enc_only = (dw_flags & CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG) != 0u32
+        && (dw_flags & CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG) == 0u32
+    let sign_only = (dw_flags & CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG) != 0u32
+        && (dw_flags & CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG) == 0u32
+
+    let alg_handle: u64 = 0u64
+    let blob_type: str = ""
+    let blob: Vec<u8> = []
+    if is_rsa_spki_oid(oid) {
+        let (mod_be, exp_be) = match parse_rsa_public_key_der_raw(key_bytes) {
+            .Ok(v) => move v
+            .Err(code) => return crypt_error(code)
+        }
+        alg_handle = if sign_only { BCRYPT_RSA_SIGN_ALG_HANDLE } else { BCRYPT_RSA_ALG_HANDLE }
+        blob_type = "RSAPUBLICBLOB"
+        blob = build_cng_rsa_public_key_blob(mod_be, exp_be)
+    } else {
+        if key_bytes[0] != 0x04u8 { return crypt_error(NTE_BAD_ALGID) }
+        if param_len == 0u32 { return crypt_error(CRYPT_E_ASN1_EOD) }
+        if param_ptr == 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+        let params = match guest_read_checked(param_ptr, param_len.to_u64(), MAX_BLOB_LIMIT, ERROR_INVALID_PARAMETER) {
+            .Ok(v) => move v
+            .Err(e) => return crypt_error(e)
+        }
+        let oid_item = match parse_der_expected_tag(params, 0u64, params.len(), 0x06u8) {
+            .Ok(it) => it
+            .Err(code) => return crypt_error(code)
+        }
+        let curve = decode_oid_str(params, oid_item.val_start, oid_item.val_end)
+        let magic: u32 = 0u32
+        let coord: u64 = 0u64
+        if curve == "1.2.840.10045.3.1.7" {
+            alg_handle = if enc_only { BCRYPT_ECDH_P256_ALG_HANDLE } else { BCRYPT_ECDSA_P256_ALG_HANDLE }
+            magic = if enc_only { BCRYPT_ECDH_PUBLIC_P256_MAGIC } else { BCRYPT_ECDSA_PUBLIC_P256_MAGIC }
+            coord = 32u64
+        } else if curve == "1.3.132.0.34" {
+            alg_handle = if enc_only { BCRYPT_ECDH_P384_ALG_HANDLE } else { BCRYPT_ECDSA_P384_ALG_HANDLE }
+            magic = if enc_only { BCRYPT_ECDH_PUBLIC_P384_MAGIC } else { BCRYPT_ECDSA_PUBLIC_P384_MAGIC }
+            coord = 48u64
+        } else if curve == "1.3.132.0.35" {
+            alg_handle = if enc_only { BCRYPT_ECDH_P521_ALG_HANDLE } else { BCRYPT_ECDSA_P521_ALG_HANDLE }
+            magic = if enc_only { BCRYPT_ECDH_PUBLIC_P521_MAGIC } else { BCRYPT_ECDSA_PUBLIC_P521_MAGIC }
+            coord = 66u64
+        } else {
+            return crypt_error(NTE_BAD_ALGID)
+        }
+        if key_bytes.len() != 1u64 + 2u64 * coord { return crypt_error(NTE_BAD_DATA) }
+        let eb: Vec<u8> = Vec.with_capacity(8u64 + 2u64 * coord)
+        eb.push_u32_le(magic)
+        eb.push_u32_le(coord.to_u32())
+        vec_push_slice(mut eb, vec_slice_copy(key_bytes, 1u64, key_bytes.len()))
+        blob_type = "ECCPUBLICBLOB"
+        blob = move eb
+    }
+    let key_h = match Crypt32CHost.bcrypt_import_key_pair(alg_handle, blob_type, blob) {
+        .Ok(h) => h
+        .Err(win_err) => return crypt_error(win_err)
+    }
+    if !guest_writable(ph_key, 8u64) || !guest_write_u64_raw(ph_key, key_h) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}

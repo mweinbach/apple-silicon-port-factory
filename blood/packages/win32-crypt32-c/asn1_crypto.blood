@@ -1,0 +1,965 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/{asn1,pkcs}.rs and
+// crates/win32-rt/src/misc/wintrust.rs (ASN.1 DER/BER, OID codec, X.509 helpers).
+// Derived from Wine 12.0-rc2 dlls/crypt32/ (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// 2018 Dmitry Timoshkov, 2019 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+
+/// ASN.1 DER/BER parsing and encoding, OID string <-> DER conversion, minimal
+/// X.509 certificate extraction, and `win32_bcrypt.BcryptAppleFfi`-backed
+/// cryptographic primitives (zero `std.crypto`).
+namespace win32_crypt32_c
+
+priv const MAX_BER_DEPTH: u32 = 32u32
+priv const MAX_BER_ITEMS: u32 = 65_536u32
+priv const MAX_DER_CHILDREN: u64 = 65_536u64
+priv const MAX_PFX_NESTING_DEPTH: u32 = 32u32
+
+// Common DER OID value bytes (without tag/length).
+priv const OID_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x01u8]
+priv const OID_SIGNED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x02u8]
+priv const OID_ENVELOPED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x03u8]
+priv const OID_DIGESTED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x05u8]
+priv const OID_ENCRYPTED_DATA: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x07u8, 0x06u8]
+priv const OID_CONTENT_TYPE: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x03u8]
+priv const OID_MESSAGE_DIGEST: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x04u8]
+priv const OID_COUNTERSIGN: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x06u8]
+priv const OID_RSA_ENCRYPTION: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8]
+priv const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8]
+priv const OID_ED25519: [u8; 3] = [0x2Bu8, 0x65u8, 0x70u8]
+priv const OID_SKI: [u8; 3] = [0x55u8, 0x1Du8, 0x0Eu8]
+priv const OID_CTL: [u8; 9] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x82u8, 0x37u8, 0x0Au8, 0x01u8]
+
+priv const OID_MD5: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x02u8, 0x05u8]
+priv const OID_SHA1: [u8; 5] = [0x2Bu8, 0x0Eu8, 0x03u8, 0x02u8, 0x1Au8]
+priv const OID_SHA256: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8]
+priv const OID_SHA384: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8]
+priv const OID_SHA512: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8]
+
+priv const OID_PBES2: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x05u8, 0x0Du8]
+priv const OID_PBKDF2: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x05u8, 0x0Cu8]
+priv const OID_HMAC_SHA256: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x02u8, 0x09u8]
+priv const OID_AES_128_CBC: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x01u8, 0x02u8]
+priv const OID_AES_192_CBC: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x01u8, 0x16u8]
+priv const OID_AES_256_CBC: [u8; 9] = [0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x01u8, 0x2Au8]
+priv const OID_3DES_CBC: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x03u8, 0x07u8]
+
+priv const OID_CERT_BAG: [u8; 11] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x0Cu8, 0x0Au8, 0x01u8, 0x03u8]
+priv const OID_X509_CERT_TYPE: [u8; 10] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x16u8, 0x01u8]
+priv const OID_FRIENDLY_NAME: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x14u8]
+
+priv const OID_ECDSA_SHA256: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x02u8]
+priv const OID_ECDSA_SHA384: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x03u8]
+priv const OID_ECDSA_SHA512: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x04u8]
+
+/// Offset-based parsed ASN.1 TLV span within a parent byte slice.
+@derive(Copy, Eq, Show)
+priv struct DerItem {
+    tag: u8
+    raw_start: u64
+    raw_end: u64
+    val_start: u64
+    val_end: u64
+}
+
+priv fn der_val_len(it: DerItem) -> u64 { it.val_end - it.val_start }
+priv fn der_raw_len(it: DerItem) -> u64 { it.raw_end - it.raw_start }
+
+priv fn minimal_der_length(it: DerItem) -> bool {
+    let len = it.val_end - it.val_start
+    let extra: u64 = if len < 128u64 {
+        0u64
+    } else if len <= 0xFFu64 {
+        1u64
+    } else if len <= 0xFFFFu64 {
+        2u64
+    } else if len <= 0xFF_FFFFu64 {
+        3u64
+    } else {
+        4u64
+    }
+    (it.raw_end - it.raw_start) == (2u64 + extra + len)
+}
+
+priv fn parse_der_at(buf: [u8], pos: u64, limit: u64) -> Option<DerItem> {
+    if pos + 2u64 > limit { return .None }
+    let tag = buf[pos]
+    let lb = buf[pos + 1u64]
+    let hdr: u64 = 2u64
+    let vlen: u64 = 0u64
+    if (lb & 0x80u8) == 0u8 {
+        vlen = lb.to_u64()
+    } else {
+        let n = (lb & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 || pos + 2u64 + n > limit { return .None }
+        for i in 0u64..n {
+            vlen = (vlen << 8u64) | buf[pos + 2u64 + i].to_u64()
+        }
+        hdr = 2u64 + n
+    }
+    let val_start = pos + hdr
+    if vlen > limit - val_start { return .None }
+    let val_end = val_start + vlen
+    .Some(DerItem { tag, raw_start: pos, raw_end: val_end, val_start, val_end })
+}
+
+priv fn parse_der_item(buf: [u8]) -> Option<DerItem> {
+    parse_der_at(buf, 0u64, buf.len())
+}
+
+priv fn parse_der_exact(buf: [u8]) -> Option<DerItem> {
+    let .Some(it) = parse_der_at(buf, 0u64, buf.len()) else { return .None }
+    if it.raw_end != buf.len() { return .None }
+    .Some(it)
+}
+
+priv fn parse_der_expected_tag(buf: [u8], pos: u64, limit: u64, expected: u8) -> Result<DerItem, u32> {
+    if pos >= limit { return .Err(CRYPT_E_ASN1_EOD) }
+    if buf[pos] != expected { return .Err(CRYPT_E_ASN1_BADTAG) }
+    if pos + 2u64 > limit { return .Err(CRYPT_E_ASN1_EOD) }
+    let lb = buf[pos + 1u64]
+    if lb == 0x80u8 { return .Err(CRYPT_E_ASN1_CORRUPT) }
+    if (lb & 0x80u8) != 0u8 {
+        let n = (lb & 0x7Fu8).to_u64()
+        if n > 4u64 { return .Err(CRYPT_E_ASN1_LARGE) }
+        if pos + 2u64 + n > limit { return .Err(CRYPT_E_ASN1_EOD) }
+    }
+    match parse_der_at(buf, pos, limit) {
+        .Some(it) => .Ok(it)
+        .None => .Err(CRYPT_E_ASN1_EOD)
+    }
+}
+
+priv fn der_children_bounded(buf: [u8], start: u64, end: u64, max_count: u64) -> Option<Vec<DerItem>> {
+    let out: Vec<DerItem> = []
+    let pos = start
+    while pos < end {
+        if out.len() >= max_count { return .None }
+        let .Some(it) = parse_der_at(buf, pos, end) else { return .None }
+        pos = it.raw_end
+        out.push(it)
+    }
+    .Some(move out)
+}
+
+priv fn der_children(buf: [u8], start: u64, end: u64) -> Option<Vec<DerItem>> {
+    der_children_bounded(buf, start, end, MAX_DER_CHILDREN)
+}
+
+priv fn strict_der_children(buf: [u8], start: u64, end: u64, max_count: u64) -> Option<Vec<DerItem>> {
+    let .Some(parts) = der_children_bounded(buf, start, end, max_count) else { return .None }
+    for i in 0u64..parts.len() {
+        if !minimal_der_length(parts[i]) { return .None }
+    }
+    .Some(move parts)
+}
+
+priv fn parse_ber_inner(
+    buf: [u8],
+    pos: u64,
+    limit: u64,
+    depth: u32,
+    mut budget: u32,
+) -> Option<DerItem> {
+    if depth > MAX_BER_DEPTH || budget == 0u32 || pos + 2u64 > limit { return .None }
+    budget -= 1u32
+    let tag = buf[pos]
+    let lb = buf[pos + 1u64]
+    if lb == 0x80u8 {
+        if (tag & 0x20u8) == 0u8 { return .None }
+        let cur = pos + 2u64
+        while true {
+            if cur + 2u64 > limit { return .None }
+            if buf[cur] == 0u8 && buf[cur + 1u64] == 0u8 {
+                return .Some(DerItem {
+                    tag
+                    raw_start: pos
+                    raw_end: cur + 2u64
+                    val_start: pos + 2u64
+                    val_end: cur
+                })
+            }
+            let .Some(child) = parse_ber_inner(buf, cur, limit, depth + 1u32, mut budget) else {
+                return .None
+            }
+            cur = child.raw_end
+        }
+        return .None
+    }
+    let hdr: u64 = 2u64
+    let vlen: u64 = 0u64
+    if (lb & 0x80u8) == 0u8 {
+        vlen = lb.to_u64()
+    } else {
+        let n = (lb & 0x7Fu8).to_u64()
+        if n == 0u64 || n > 4u64 || pos + 2u64 + n > limit { return .None }
+        for i in 0u64..n {
+            vlen = (vlen << 8u64) | buf[pos + 2u64 + i].to_u64()
+        }
+        hdr = 2u64 + n
+    }
+    let val_start = pos + hdr
+    if vlen > limit - val_start { return .None }
+    let val_end = val_start + vlen
+    .Some(DerItem { tag, raw_start: pos, raw_end: val_end, val_start, val_end })
+}
+
+priv fn parse_ber_at(buf: [u8], pos: u64, limit: u64) -> Option<DerItem> {
+    let budget = MAX_BER_ITEMS
+    parse_ber_inner(buf, pos, limit, 0u32, mut budget)
+}
+
+priv fn parse_ber_item(buf: [u8]) -> Option<DerItem> {
+    parse_ber_at(buf, 0u64, buf.len())
+}
+
+priv fn ber_children(buf: [u8], start: u64, end: u64) -> Option<Vec<DerItem>> {
+    let out: Vec<DerItem> = []
+    let pos = start
+    while pos < end {
+        if out.len() >= MAX_DER_CHILDREN { return .None }
+        let .Some(it) = parse_ber_at(buf, pos, end) else { return .None }
+        pos = it.raw_end
+        out.push(it)
+    }
+    .Some(move out)
+}
+
+priv fn valid_der_oid(buf: [u8], it: DerItem) -> bool {
+    if it.tag != 6u8 || it.val_end <= it.val_start || !minimal_der_length(it) { return false }
+    let first = true
+    for i in it.val_start..it.val_end {
+        let b = buf[i]
+        if first && b == 0x80u8 { return false }
+        first = (b & 0x80u8) == 0u8
+    }
+    first
+}
+
+priv fn der_header(tag: u8, length: u64) -> Result<Vec<u8>, u32> {
+    if length > 0xFFFF_FFFFu64 { return .Err(CRYPT_E_ASN1_LARGE) }
+    let n = length.to_u32()
+    if n < 128u32 {
+        let out: Vec<u8> = Vec.with_capacity(2u64)
+        out.push_byte(tag)
+        out.push_byte(n.to_u8())
+        return .Ok(move out)
+    }
+    let out: Vec<u8> = Vec.with_capacity(6u64)
+    out.push_byte(tag)
+    if n <= 0xFFu32 {
+        out.push_byte(0x81u8)
+        out.push_byte(n.to_u8())
+    } else if n <= 0xFFFFu32 {
+        out.push_byte(0x82u8)
+        out.push_u16_be(n.to_u16())
+    } else if n <= 0xFF_FFFFu32 {
+        out.push_byte(0x83u8)
+        out.push_byte(((n >> 16u32) & 0xFFu32).to_u8())
+        out.push_byte(((n >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte((n & 0xFFu32).to_u8())
+    } else {
+        out.push_byte(0x84u8)
+        out.push_u32_be(n)
+    }
+    .Ok(move out)
+}
+
+priv fn encode_der_tlv(tag: u8, val: [u8]) -> Vec<u8> {
+    let hdr = match der_header(tag, val.len()) {
+        .Ok(h) => move h
+        .Err(_) => []
+    }
+    let out: Vec<u8> = Vec.with_capacity(hdr.len() + val.len())
+    vec_push_slice(mut out, hdr)
+    vec_push_slice(mut out, val)
+    move out
+}
+
+priv fn encode_der_uint_be(be: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start + 1u64 < be.len() && be[start] == 0u8 {
+        start += 1u64
+    }
+    if start >= be.len() {
+        let z: [u8; 1] = [0u8]
+        return encode_der_tlv(2u8, z)
+    }
+    let need_pad = (be[start] & 0x80u8) != 0u8
+    let vlen = (be.len() - start) + if need_pad { 1u64 } else { 0u64 }
+    let v: Vec<u8> = Vec.with_capacity(vlen)
+    if need_pad { v.push_byte(0u8) }
+    for i in start..be.len() {
+        v.push_byte(be[i])
+    }
+    encode_der_tlv(2u8, v)
+}
+
+priv fn encode_der_u32(n: u32) -> Vec<u8> {
+    let be: [u8; 4] = [
+        ((n >> 24u32) & 0xFFu32).to_u8()
+        ((n >> 16u32) & 0xFFu32).to_u8()
+        ((n >> 8u32) & 0xFFu32).to_u8()
+        (n & 0xFFu32).to_u8()
+    ]
+    encode_der_uint_be(be)
+}
+
+priv fn der_seq(items: [Vec<u8>]) -> Vec<u8> {
+    encode_der_tlv(0x30u8, concat_byte_vecs(items))
+}
+
+priv fn der_set(items: [Vec<u8>]) -> Vec<u8> {
+    encode_der_tlv(0x31u8, concat_byte_vecs(items))
+}
+
+priv fn der_oid(oid: [u8]) -> Vec<u8> {
+    encode_der_tlv(0x06u8, oid)
+}
+
+priv fn der_octet(bytes: [u8]) -> Vec<u8> {
+    encode_der_tlv(0x04u8, bytes)
+}
+
+priv fn der_content_info(oid: [u8], value: [u8]) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [der_oid(oid), encode_der_tlv(0xA0u8, value)]
+    der_seq(parts)
+}
+
+priv fn der_null_bytes() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(2u64)
+    v.push_byte(0x05u8)
+    v.push_byte(0x00u8)
+    move v
+}
+
+priv fn is_empty_or_der_null(buf: [u8], start: u64, end: u64) -> bool {
+    if start == end { return true }
+    (end - start) == 2u64 && buf[start] == 0x05u8 && buf[start + 1u64] == 0x00u8
+}
+
+priv fn parse_der_u32_val(buf: [u8], start: u64, end: u64) -> Option<u32> {
+    let s = start
+    while s + 1u64 < end && buf[s] == 0u8 {
+        s += 1u64
+    }
+    let len = end - s
+    if len == 0u64 || len > 4u64 { return .None }
+    let v: u32 = 0u32
+    for i in s..end {
+        v = (v << 8u32) | buf[i].to_u32()
+    }
+    .Some(v)
+}
+
+priv fn strip_leading_zero_vec(src: [u8]) -> Vec<u8> {
+    let s: u64 = 0u64
+    while s + 1u64 < src.len() && src[s] == 0u8 {
+        s += 1u64
+    }
+    vec_slice_copy(src, s, src.len())
+}
+
+priv fn parse_alg_id(buf: [u8], it: DerItem) -> Option<(DerItem, Option<DerItem>)> {
+    if it.tag != 0x30u8 { return .None }
+    let .Some(kids) = der_children_bounded(buf, it.val_start, it.val_end, 8u64) else {
+        return .None
+    }
+    if kids.is_empty() || kids[0].tag != 0x06u8 { return .None }
+    let param: Option<DerItem> = if kids.len() >= 2u64 { .Some(kids[1]) } else { .None }
+    .Some((kids[0], param))
+}
+
+priv fn extract_octet_inner(
+    buf: [u8],
+    it: DerItem,
+    depth: u32,
+    mut out: Vec<u8>,
+) -> bool {
+    if depth > MAX_PFX_NESTING_DEPTH { return false }
+    if it.tag == 0x04u8 {
+        let len = it.val_end - it.val_start
+        if out.len() + len > MAX_BLOB_LIMIT { return false }
+        let old = out.len()
+        out.resize_u8(old + len, 0u8)
+        out.copy_from_slice(old, buf, it.val_start, len)
+        return true
+    }
+    if it.tag == 0x24u8 {
+        let .Some(kids) = ber_children(buf, it.val_start, it.val_end) else { return false }
+        for i in 0u64..kids.len() {
+            if !extract_octet_inner(buf, kids[i], depth + 1u32, mut out) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn extract_octet_string(buf: [u8], it: DerItem) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if !extract_octet_inner(buf, it, 0u32, mut out) { return .None }
+    .Some(move out)
+}
+
+priv fn push_base128(mut out: Vec<u8>, val: u64) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let len: u64 = 0u64
+    let v = val
+    tmp[0] = (v & 0x7Fu64).to_u8()
+    len = 1u64
+    v = v >> 7u64
+    while v > 0u64 {
+        tmp[len] = (v & 0x7Fu64).to_u8()
+        len += 1u64
+        v = v >> 7u64
+    }
+    for i in 0u64..len {
+        let idx = len - 1u64 - i
+        let b = if idx > 0u64 { tmp[idx] | 0x80u8 } else { tmp[idx] }
+        out.push_byte(b)
+    }
+}
+
+/// Encode dotted OID text (e.g. `"1.2.840.113549.1.7.1"`) into DER OID value bytes.
+priv fn encode_oid_str(s: str) -> Option<Vec<u8>> {
+    if s.is_empty() { return .None }
+    let parts: Vec<u64> = []
+    let cur: u64 = 0u64
+    let has_digit = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 { // '.'
+            if !has_digit { return .None }
+            parts.push(cur)
+            cur = 0u64
+            has_digit = false
+        } else if b >= 48u8 && b <= 57u8 {
+            let .Some(t) = checked_mul64(cur, 10u64) else { return .None }
+            let .Some(t2) = checked_add64(t, (b - 48u8).to_u64()) else { return .None }
+            cur = t2
+            has_digit = true
+        } else {
+            return .None
+        }
+    }
+    if !has_digit { return .None }
+    parts.push(cur)
+    if parts.len() < 2u64 { return .None }
+    let a = parts[0]
+    let b = parts[1]
+    if a > 2u64 { return .None }
+    if a < 2u64 && b >= 40u64 { return .None }
+    let .Some(first) = checked_add64(a * 40u64, b) else { return .None }
+    let out: Vec<u8> = []
+    push_base128(mut out, first)
+    for i in 2u64..parts.len() {
+        push_base128(mut out, parts[i])
+    }
+    .Some(move out)
+}
+
+/// Decode DER OID value bytes strictly into dotted ASCII string.
+priv fn try_decode_oid_str(buf: [u8], start: u64, end: u64) -> Option<str> {
+    if end <= start { return .None }
+    let out: Vec<u8> = []
+    let pos = start
+    let first_arc = true
+    while pos < end {
+        let b0 = buf[pos]
+        if b0 == 0x80u8 { return .None }
+        let acc: u64 = 0u64
+        let done = false
+        while pos < end {
+            let b = buf[pos]
+            pos += 1u64
+            if (acc >> 57u64) != 0u64 { return .None }
+            acc = (acc << 7u64) | (b & 0x7Fu8).to_u64()
+            if (b & 0x80u8) == 0u8 {
+                done = true
+                break
+            }
+        }
+        if !done { return .None }
+        if first_arc {
+            first_arc = false
+            if acc < 40u64 {
+                out.push_u64(0u64)
+                out.push_byte(46u8)
+                out.push_u64(acc)
+            } else if acc < 80u64 {
+                out.push_u64(1u64)
+                out.push_byte(46u8)
+                out.push_u64(acc - 40u64)
+            } else {
+                out.push_u64(2u64)
+                out.push_byte(46u8)
+                out.push_u64(acc - 80u64)
+            }
+        } else {
+            out.push_byte(46u8)
+            out.push_u64(acc)
+        }
+    }
+    (try Vec.into_str(move out)).ok()
+}
+
+priv fn decode_oid_str(buf: [u8], start: u64, end: u64) -> str {
+    try_decode_oid_str(buf, start, end) ?? ""
+}
+
+priv fn push_2digits(mut out: Vec<u8>, v: i64) {
+    let u = v.cast_unsigned()
+    out.push_byte((48u64 + (u / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + u % 10u64).to_u8())
+}
+
+priv fn push_4digits(mut out: Vec<u8>, v: i64) {
+    let u = v.cast_unsigned()
+    out.push_byte((48u64 + (u / 1000u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (u / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (u / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + u % 10u64).to_u8())
+}
+
+priv fn encode_der_filetime(ft: u64) -> Option<Vec<u8>> {
+    let epoch_diff: i64 = 11_644_473_600
+    let secs_u = ft / 10_000_000u64
+    let total_secs = secs_u.cast_signed() - epoch_diff
+    let days = if total_secs >= 0 {
+        total_secs / 86_400
+    } else {
+        (total_secs - 86_399) / 86_400
+    }
+    let sod = total_secs - days * 86_400
+    let hour = sod / 3600
+    let min = (sod % 3600) / 60
+    let sec = sod % 60
+    // Howard Hinnant civil_from_days.
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = mp + if mp < 10 { 3 } else { -9 }
+    let year = y + if month <= 2 { 1 } else { 0 }
+    if year >= 1950 && year <= 2049 {
+        let s: Vec<u8> = Vec.with_capacity(13u64)
+        push_2digits(mut s, year % 100)
+        push_2digits(mut s, month)
+        push_2digits(mut s, day)
+        push_2digits(mut s, hour)
+        push_2digits(mut s, min)
+        push_2digits(mut s, sec)
+        s.push_byte(90u8) // 'Z'
+        return .Some(encode_der_tlv(0x17u8, s))
+    }
+    if year >= 0 && year <= 9999 {
+        let s: Vec<u8> = Vec.with_capacity(15u64)
+        push_4digits(mut s, year)
+        push_2digits(mut s, month)
+        push_2digits(mut s, day)
+        push_2digits(mut s, hour)
+        push_2digits(mut s, min)
+        push_2digits(mut s, sec)
+        s.push_byte(90u8) // 'Z'
+        return .Some(encode_der_tlv(0x18u8, s))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// X.509 certificate extraction & SPKI DER encoding
+// ---------------------------------------------------------------------------
+
+priv struct CertDerParts {
+    spki_alg_inner: Vec<u8>
+    spki_key_bits: Vec<u8>
+    ski_ext_val: Option<Vec<u8>>
+}
+
+priv fn parse_cert_der_parts(der: [u8]) -> Option<CertDerParts> {
+    let .Some(cert_seq) = parse_der_item(der) else { return .None }
+    if cert_seq.tag != 0x30u8 { return .None }
+    let .Some(top) = der_children(der, cert_seq.val_start, cert_seq.val_end) else { return .None }
+    if top.len() < 3u64 || top[0].tag != 0x30u8 || top[1].tag != 0x30u8
+        || top[2].tag != 0x03u8 || der_val_len(top[2]) == 0u64
+    {
+        return .None
+    }
+    let .Some(kids) = der_children(der, top[0].val_start, top[0].val_end) else { return .None }
+    let idx: u64 = 0u64
+    if idx < kids.len() && kids[idx].tag == 0xA0u8 { idx += 1u64 }
+    if idx + 5u64 >= kids.len() { return .None }
+    let issuer = kids[idx + 2u64]
+    let subject = kids[idx + 4u64]
+    let spki = kids[idx + 5u64]
+    if issuer.tag != 0x30u8 || subject.tag != 0x30u8 || spki.tag != 0x30u8 { return .None }
+    let .Some(sk) = der_children(der, spki.val_start, spki.val_end) else { return .None }
+    if sk.len() < 2u64 || sk[0].tag != 0x30u8 || sk[1].tag != 0x03u8 || der_val_len(sk[1]) == 0u64 {
+        return .None
+    }
+    let ski: Option<Vec<u8>> = .None
+    let k = idx + 6u64
+    while k < kids.len() {
+        if kids[k].tag == 0xA3u8 {
+            if parse_der_at(der, kids[k].val_start, kids[k].val_end) is .Some(ext_seq) {
+                if ext_seq.tag == 0x30u8 {
+                    if der_children(der, ext_seq.val_start, ext_seq.val_end) is .Some(exts) {
+                        for ei in 0u64..exts.len() {
+                            if exts[ei].tag != 0x30u8 { continue }
+                            if der_children(der, exts[ei].val_start, exts[ei].val_end) is .Some(ek) {
+                                if ek.len() >= 2u64 && ek[0].tag == 0x06u8
+                                    && bytes_eq_sub(der, ek[0].val_start, ek[0].val_end, OID_SKI)
+                                {
+                                    let val_item = if ek.len() >= 3u64 && ek[1].tag == 0x01u8 {
+                                        ek[2]
+                                    } else {
+                                        ek[1]
+                                    }
+                                    if val_item.tag == 0x04u8 && ski.is_none() {
+                                        if parse_der_at(der, val_item.val_start, val_item.val_end) is .Some(oct) {
+                                            if oct.tag == 0x04u8 {
+                                                ski = .Some(vec_slice_copy(der, oct.val_start, oct.val_end))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        k += 1u64
+    }
+    .Some(CertDerParts {
+        spki_alg_inner: vec_slice_copy(der, sk[0].val_start, sk[0].val_end)
+        spki_key_bits: vec_slice_copy(der, sk[1].val_start + 1u64, sk[1].val_end)
+        ski_ext_val: move ski
+    })
+}
+
+priv fn cert_issuer_and_serial(der: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some(seq) = parse_der_item(der) else { return .None }
+    let .Some(top) = der_children(der, seq.val_start, seq.val_end) else { return .None }
+    if top.is_empty() { return .None }
+    let .Some(kids) = der_children(der, top[0].val_start, top[0].val_end) else { return .None }
+    let idx: u64 = 0u64
+    if idx < kids.len() && kids[idx].tag == 0xA0u8 { idx += 1u64 }
+    if idx + 2u64 >= kids.len() { return .None }
+    let serial = kids[idx]
+    let issuer = kids[idx + 2u64]
+    if serial.tag != 0x02u8 || issuer.tag != 0x30u8 { return .None }
+    .Some((
+        vec_slice_copy(der, issuer.raw_start, issuer.raw_end),
+        vec_slice_copy(der, serial.val_start, serial.val_end),
+    ))
+}
+
+priv fn cert_subject_key_id(der: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let .Some(parts) = parse_cert_der_parts(der) else { return .None }
+    if parts.ski_ext_val is .Some(v) { return .Some(move v) }
+    digest_hash(.Sha1, parts.spki_key_bits)
+}
+
+/// Encode a guest `CERT_PUBLIC_KEY_INFO` (48 bytes) into DER SPKI `SEQUENCE`.
+priv fn encode_spki_from_guest(va: u64) -> Option<Vec<u8>>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if !guest_readable(va, 48u64) { return .None }
+    let .Some(oid_ptr) = guest_read_u64_raw(va) else { return .None }
+    let .Some(param_len) = guest_read_u32_raw(va + 8u64) else { return .None }
+    let .Some(param_ptr) = guest_read_u64_raw(va + 16u64) else { return .None }
+    let .Some(key_len) = guest_read_u32_raw(va + 24u64) else { return .None }
+    let .Some(key_ptr) = guest_read_u64_raw(va + 32u64) else { return .None }
+    let .Some(unused) = guest_read_u32_raw(va + 40u64) else { return .None }
+    if unused > 7u32 || (key_len == 0u32 && unused != 0u32) { return .None }
+    if param_len.to_u64() > MAX_BLOB_LIMIT || key_len.to_u64() > MAX_BLOB_LIMIT { return .None }
+    if !guest_readable(param_ptr, param_len.to_u64()) || !guest_readable(key_ptr, key_len.to_u64()) {
+        return .None
+    }
+    let oid_val: Vec<u8> = if oid_ptr == 0u64 {
+        []
+    } else {
+        let .Ok(raw) = read_cstr_raw_bounded(oid_ptr, DEFAULT_MAX_STR_LEN) else { return .None }
+        let .Some(s) = bytes_to_str_lossy_check(raw) else { return .None }
+        let .Some(enc) = encode_oid_str(s) else { return .None }
+        move enc
+    }
+    let alg_inner = der_oid(oid_val)
+    if param_ptr != 0u64 && param_len > 0u32 {
+        let .Some(p) = guest_read_bytes_raw(param_ptr, param_len.to_u64()) else { return .None }
+        vec_push_slice(mut alg_inner, p)
+    }
+    let alg_seq = encode_der_tlv(0x30u8, alg_inner)
+    let bit_val: Vec<u8> = Vec.with_capacity(1u64 + key_len.to_u64())
+    bit_val.push_byte((unused & 0xFFu32).to_u8())
+    if key_ptr != 0u64 && key_len > 0u32 {
+        let .Some(k) = guest_read_bytes_raw(key_ptr, key_len.to_u64()) else { return .None }
+        vec_push_slice(mut bit_val, k)
+    }
+    let bit_str = encode_der_tlv(0x03u8, bit_val)
+    let parts: Vec<Vec<u8>> = [move alg_seq, move bit_str]
+    .Some(der_seq(parts))
+}
+
+// ---------------------------------------------------------------------------
+// Apple `CommonCrypto` / `Security.framework` helpers via `win32_bcrypt`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum DigestKind {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+priv fn digest_len(d: DigestKind) -> u64 {
+    match d {
+        .Md5 => 16u64
+        .Sha1 => 20u64
+        .Sha256 => 32u64
+        .Sha384 => 48u64
+        .Sha512 => 64u64
+    }
+}
+
+priv fn digest_block_len(d: DigestKind) -> u64 {
+    match d {
+        .Sha384 => 128u64
+        .Sha512 => 128u64
+        _ => 64u64
+    }
+}
+
+priv fn DigestKind.shim_alg(d: DigestKind) -> i32 {
+    match d {
+        .Md5 => win32_bcrypt.SHIM_HASH_MD5
+        .Sha1 => win32_bcrypt.SHIM_HASH_SHA1
+        .Sha256 => win32_bcrypt.SHIM_HASH_SHA256
+        .Sha384 => win32_bcrypt.SHIM_HASH_SHA384
+        .Sha512 => win32_bcrypt.SHIM_HASH_SHA512
+    }
+}
+
+priv fn digest_from_oid_slice(buf: [u8], start: u64, end: u64) -> Option<DigestKind> {
+    if bytes_eq_sub(buf, start, end, OID_MD5) { return .Some(.Md5) }
+    if bytes_eq_sub(buf, start, end, OID_SHA1) { return .Some(.Sha1) }
+    if bytes_eq_sub(buf, start, end, OID_SHA256) { return .Some(.Sha256) }
+    if bytes_eq_sub(buf, start, end, OID_SHA384) { return .Some(.Sha384) }
+    if bytes_eq_sub(buf, start, end, OID_SHA512) { return .Some(.Sha512) }
+    .None
+}
+
+priv fn digest_from_oid(oid: [u8]) -> Option<DigestKind> {
+    digest_from_oid_slice(oid, 0u64, oid.len())
+}
+
+priv fn digest_hash_parts(d: DigestKind, a: [u8], b: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let dummy: [u8; 1] = [0u8]
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.hash_create(d.shim_alg(), 0, 0, dummy, 0u32, mut handle) != 0 {
+        return .None
+    }
+    let ok = true
+    if a.len() > 0u64 {
+        if a.len() > 0xFFFF_FFFFu64 {
+            ok = false
+        } else if win32_bcrypt.BcryptAppleFfi.hash_update(handle, a, a.len().to_u32()) != 0 {
+            ok = false
+        }
+    }
+    if ok && b.len() > 0u64 {
+        if b.len() > 0xFFFF_FFFFu64 {
+            ok = false
+        } else if win32_bcrypt.BcryptAppleFfi.hash_update(handle, b, b.len().to_u32()) != 0 {
+            ok = false
+        }
+    }
+    let out = Vec.zeroed_u8(digest_len(d))
+    if ok {
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(handle, mut out, digest_len(d).to_u32()) != 0 {
+            ok = false
+        }
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(handle)
+    if !ok { return .None }
+    .Some(move out)
+}
+
+priv fn digest_hash(d: DigestKind, data: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let empty: [u8; 0] = []
+    digest_hash_parts(d, data, empty)
+}
+
+priv fn digest_hmac(d: DigestKind, key: [u8], data: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if key.len() > 0xFFFF_FFFFu64 || data.len() > 0xFFFF_FFFFu64 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let k_ref: [u8] = if key.is_empty() { dummy } else { key }
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.hash_create(
+        d.shim_alg(), 1, 0, k_ref, key.len().to_u32(), mut handle,
+    ) != 0 {
+        return .None
+    }
+    let ok = true
+    if data.len() > 0u64 {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(handle, data, data.len().to_u32()) != 0 {
+            ok = false
+        }
+    }
+    let out = Vec.zeroed_u8(digest_len(d))
+    if ok {
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(handle, mut out, digest_len(d).to_u32()) != 0 {
+            ok = false
+        }
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(handle)
+    if !ok { return .None }
+    .Some(move out)
+}
+
+priv fn crypto_random_bytes(len: u64) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if len == 0u64 { return .Some([]) }
+    if len > 0xFFFF_FFFFu64 { return .None }
+    let out = Vec.zeroed_u8(len)
+    if win32_bcrypt.BcryptAppleFfi.random(mut out, len.to_u32()) != 0 {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn crypto_pbkdf2_sha256(pass: [u8], salt: [u8], rounds: u32, out_len: u64) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if out_len == 0u64 || rounds == 0u32 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let p_ref: [u8] = if pass.is_empty() { dummy } else { pass }
+    let s_ref: [u8] = if salt.is_empty() { dummy } else { salt }
+    let out = Vec.zeroed_u8(out_len)
+    if win32_bcrypt.BcryptAppleFfi.pbkdf2(
+        win32_bcrypt.SHIM_HASH_SHA256,
+        p_ref,
+        pass.len().to_u32(),
+        s_ref,
+        salt.len().to_u32(),
+        rounds.to_u64(),
+        mut out,
+        out_len.to_u32(),
+    ) != 0 {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn crypto_aes_cbc_encrypt_pkcs7(key: [u8], iv: [u8], plain: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    let kl = key.len()
+    if (kl != 16u64 && kl != 24u64 && kl != 32u64) || iv.len() != 16u64 { return .None }
+    if plain.len() > MAX_BLOB_LIMIT { return .None }
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.cipher_create(
+        win32_bcrypt.SHIM_CIPHER_AES,
+        win32_bcrypt.SHIM_MODE_CBC,
+        key,
+        kl.to_u32(),
+        mut handle,
+    ) != 0 {
+        return .None
+    }
+    let iv_work = vec_from_slice(iv)
+    let dummy: [u8; 1] = [0u8]
+    let in_ref: [u8] = if plain.is_empty() { dummy } else { plain }
+    let cap = plain.len() + 16u64
+    let out = Vec.zeroed_u8(cap)
+    let out_len: u32 = 0u32
+    let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+        handle,
+        1,
+        1,
+        0,
+        mut iv_work,
+        16u32,
+        in_ref,
+        plain.len().to_u32(),
+        mut out,
+        cap.to_u32(),
+        mut out_len,
+    )
+    let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(handle)
+    win32_bcrypt.secure_zero(mut iv_work)
+    if rc != 0 || out_len.to_u64() > cap { return .None }
+    .Some(vec_slice_copy(out, 0u64, out_len.to_u64()))
+}
+
+// RFC 8017 §9.2 DER `DigestInfo` prefix for MD5 (`1.2.840.113549.2.5`).
+priv const MD5_DIGEST_INFO_PREFIX: [u8; 18] = [
+    0x30u8, 0x20u8, 0x30u8, 0x0Cu8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8,
+    0x86u8, 0xF7u8, 0x0Du8, 0x02u8, 0x05u8, 0x05u8, 0x00u8, 0x04u8, 0x10u8,
+]
+
+/// Verify an RSA PKCS#1 v1.5 signature against a DER PKCS#1 `RSAPublicKey`
+/// (`SEQUENCE { modulus, publicExponent }`) via Apple `Security.framework`.
+/// Returns `1` if valid, `0` if invalid signature, `-1` if unsupported/bad key.
+priv fn rsa_verify_pkcs1_der(
+    pubkey_der: [u8],
+    mod_be_raw: [u8],
+    d: DigestKind,
+    data: [u8],
+    sig: [u8],
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi } {
+    if pubkey_der.is_empty() || sig.is_empty() { return 0 }
+    let mod_s = strip_leading_zero_vec(mod_be_raw)
+    if mod_s.is_empty() || mod_s[0] == 0u8 { return -1 }
+    let lead = mod_s[0]
+    let top_bits: u32 = 32u32 - lead.to_u32().leading_zeros()
+    let key_bits = ((mod_s.len() - 1u64) * 8u64).to_u32() + top_bits
+    if key_bits < 512u32 || key_bits > 16_384u32 { return -1 }
+    let .Some(digest) = digest_hash(d, data) else { return -1 }
+    let handle: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.rsa_pub_create(
+        key_bits, pubkey_der, pubkey_der.len().to_u32(), mut handle,
+    ) != 0 {
+        return -1
+    }
+    let rc: i32 = match d {
+        .Md5 => {
+            let di: Vec<u8> = Vec.with_capacity(34u64)
+            vec_push_slice(mut di, MD5_DIGEST_INFO_PREFIX)
+            vec_push_slice(mut di, digest)
+            win32_bcrypt.BcryptAppleFfi.rsa_verify(
+                handle, win32_bcrypt.SHIM_PAD_PKCS1, win32_bcrypt.SHIM_HASH_NONE,
+                0u32, di, 34u32, sig, sig.len().to_u32(),
+            )
+        }
+        _ => win32_bcrypt.BcryptAppleFfi.rsa_verify(
+            handle, win32_bcrypt.SHIM_PAD_PKCS1, d.shim_alg(),
+            0u32, digest, digest.len().to_u32(), sig, sig.len().to_u32(),
+        )
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.rsa_destroy(handle)
+    if rc == win32_bcrypt.SHIM_OK { return 1 }
+    if rc == win32_bcrypt.SHIM_ERR_UNSUPPORTED { return -1 }
+    0
+}
+
+priv fn consttime_bytes_eq(a: [u8], b: [u8]) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
+    win32_bcrypt.consttime_eq(a, b)
+}

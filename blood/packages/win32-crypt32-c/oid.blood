@@ -1,0 +1,1121 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/oid.rs and oid/defaults.rs.
+// Adapted from Wine 12.0-rc2 dlls/crypt32/{oid,encode,decode}.c,
+// dlls/wintrust/register.c and include/{wincrypt,wintrust}.h.
+// Copyright 2002 Mike McCormack for CodeWeavers, 2005-2009 Juan Lang,
+// 2006 Paul Vriens and 2018 Dmitry Timoshkov. LGPL-2.1-or-later.
+
+/// Local OID function sets, default OID queries, and `wintrust.dll` software
+/// publisher / catalog codec registration metadata (`8` exports:
+/// `CryptInitOIDFunctionSet`, `CryptInstallOIDFunctionAddress`,
+/// `CryptGetOIDFunctionAddress`, `CryptFreeOIDFunctionAddress`,
+/// `CryptGetOIDFunctionValue`, `CryptEnumOIDFunction`,
+/// `CryptGetDefaultOIDDllList`, `CryptGetDefaultOIDFunctionAddress`), plus
+/// public cross-slice dispatch helpers (`oid_encode`, `oid_decode`, `oid_format`).
+namespace win32_crypt32_c
+
+priv const OID_FUNC_ENCODE: str = "cryptdllencodeobject"
+priv const OID_FUNC_DECODE: str = "cryptdlldecodeobject"
+priv const OID_FUNC_ENCODE_EX: str = "cryptdllencodeobjectex"
+priv const OID_FUNC_DECODE_EX: str = "cryptdlldecodeobjectex"
+priv const OID_FUNC_FORMAT: str = "cryptdllformatobject"
+priv const CRYPT_ALLOC_FLAG: u32 = 0x8000u32
+priv const LMEM_LPTR: u32 = 0x0040u32
+
+priv const WINTRUST_REG_COUNT: u64 = 13u64
+priv const WINTRUST_REG_IDS: [u16; 13] = [
+    2000u16, 2001u16, 2002u16, 2003u16, 2004u16, 2005u16, 2006u16,
+    2007u16, 2008u16, 2009u16, 2130u16, 2221u16, 2222u16,
+]
+priv const WINTRUST_REG_OIDS: [str; 13] = [
+    "1.3.6.1.4.1.311.2.1.10"
+    "1.3.6.1.4.1.311.2.1.26"
+    "1.3.6.1.4.1.311.2.1.27"
+    "1.3.6.1.4.1.311.2.1.4"
+    "1.3.6.1.4.1.311.2.1.15"
+    "1.3.6.1.4.1.311.2.1.28"
+    "1.3.6.1.4.1.311.2.1.11"
+    "1.3.6.1.4.1.311.2.1.12"
+    "1.3.6.1.4.1.311.2.1.25"
+    "1.3.6.1.4.1.311.2.1.20"
+    "1.3.6.1.4.1.311.2.1.30"
+    "1.3.6.1.4.1.311.12.2.1"
+    "1.3.6.1.4.1.311.12.2.2"
+]
+
+priv struct WintrustCodec {
+    encode_name: str
+    decode_name: str
+}
+
+priv fn wintrust_codec_for_number(num: u16) -> Option<WintrustCodec> {
+    match num {
+        2000u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcSpAgencyInfoEncode", decode_name: "WVTAsn1SpcSpAgencyInfoDecode" })
+        2001u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcMinimalCriteriaInfoEncode", decode_name: "WVTAsn1SpcMinimalCriteriaInfoDecode" })
+        2002u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcFinancialCriteriaInfoEncode", decode_name: "WVTAsn1SpcFinancialCriteriaInfoDecode" })
+        2003u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcIndirectDataContentEncode", decode_name: "WVTAsn1SpcIndirectDataContentDecode" })
+        2004u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcPeImageDataEncode", decode_name: "WVTAsn1SpcPeImageDataDecode" })
+        2005u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcLinkEncode", decode_name: "WVTAsn1SpcLinkDecode" })
+        2006u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcStatementTypeEncode", decode_name: "WVTAsn1SpcStatementTypeDecode" })
+        2007u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcSpOpusInfoEncode", decode_name: "WVTAsn1SpcSpOpusInfoDecode" })
+        2008u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcLinkEncode", decode_name: "WVTAsn1SpcLinkDecode" })
+        2009u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcLinkEncode", decode_name: "WVTAsn1SpcLinkDecode" })
+        2130u16 => .Some(WintrustCodec { encode_name: "WVTAsn1SpcSigInfoEncode", decode_name: "WVTAsn1SpcSigInfoDecode" })
+        2221u16 => .Some(WintrustCodec { encode_name: "WVTAsn1CatNameValueEncode", decode_name: "WVTAsn1CatNameValueDecode" })
+        2222u16 => .Some(WintrustCodec { encode_name: "WVTAsn1CatMemberInfoEncode", decode_name: "WVTAsn1CatMemberInfoDecode" })
+        _ => .None
+    }
+}
+
+priv enum OidKey {
+    Number(u16)
+    Text(Vec<u8>)
+}
+
+priv fn OidKey.duplicate(k: OidKey) -> OidKey {
+    match k {
+        .Number(n) => .Number(n)
+        .Text(v) => .Text(vec_from_slice(v))
+    }
+}
+
+priv fn OidKey.equals(a: OidKey, b: OidKey) -> bool {
+    match a {
+        .Number(na) => match b {
+            .Number(nb) => na == nb
+            .Text(_) => false
+        }
+        .Text(va) => match b {
+            .Number(_) => false
+            .Text(vb) => bytes_eq(va, vb)
+        }
+    }
+}
+
+priv fn OidKey.is_default(k: OidKey) -> bool {
+    match k {
+        .Text(v) => bytes_eq_ascii(v, "default")
+        .Number(_) => false
+    }
+}
+
+priv fn oid_key_read(ptr: u64) -> Result<OidKey, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if ptr <= 65_535u64 {
+        return .Ok(.Number(ptr.to_u16()))
+    }
+    match read_cstr_lower_bounded(ptr, DEFAULT_MAX_STR_LEN) {
+        .Ok(v) => .Ok(.Text(move v))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn oid_key_name(k: OidKey) -> Result<str, u32> {
+    match k {
+        .Number(id) => .Ok("#$id")
+        .Text(v) => match bytes_to_str_lossy_check(v) {
+            .Some(s) => .Ok(s)
+            .None => .Err(E_INVALIDARG_U32)
+        }
+    }
+}
+
+priv fn oid_key_wintrust_provider(k: OidKey, encoding: u32) -> Option<WintrustCodec> {
+    if (encoding & 0xFFFFu32) != 1u32 { return .None }
+    let num: u16 = match k {
+        .Number(n) => n
+        .Text(v) => {
+            if v.is_empty() { return .None }
+            let .Some(s) = bytes_to_str_lossy_check(v) else { return .None }
+            if s.starts_with("#") {
+                let tail = s[1u64..s.len()].clone()
+                let .Some(n) = parse_u16_decimal(tail) else { return .None }
+                n
+            } else {
+                let found = false
+                let val: u16 = 0u16
+                for i in 0u64..WINTRUST_REG_COUNT {
+                    if WINTRUST_REG_OIDS[i] == s {
+                        val = WINTRUST_REG_IDS[i]
+                        found = true
+                        break
+                    }
+                }
+                if !found { return .None }
+                val
+            }
+        }
+    }
+    wintrust_codec_for_number(num)
+}
+
+priv fn oid_key_is_builtin_codec(k: OidKey, encoding: u32, is_decode: bool) -> bool {
+    if (encoding & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0u32 { return false }
+    match k {
+        .Text(v) => {
+            let .Some(s) = bytes_to_str_lossy_check(v) else { return false }
+            if s == "2.5.29.14" || s == "2.5.29.15" || s == "2.5.29.17" || s == "2.5.29.18"
+                || s == "2.5.29.19" || s == "2.5.29.28" || s == "2.5.29.31"
+                || s == "2.5.29.35" || s == "2.5.29.37"
+            {
+                return true
+            }
+            if is_decode && (s == "2.5.29.32" || s == "1.3.6.1.5.5.7.1.1" || s == "1.3.6.1.5.5.7.1.11") {
+                return true
+            }
+            false
+        }
+        .Number(n) => match n {
+            1u16 => true   // X509_CERT
+            2u16 => true   // X509_CERT_TO_BE_SIGNED
+            3u16 => is_decode // X509_CERT_CRL_TO_BE_SIGNED
+            5u16 => true   // X509_EXTENSIONS
+            6u16 => true   // X509_ANY_STRING
+            7u16 => true   // X509_NAME
+            8u16 => true   // X509_PUBLIC_KEY_INFO
+            9u16 => is_decode // X509_AUTHORITY_KEY_ID
+            12u16 => true  // X509_ALTERNATE_NAME
+            13u16 => is_decode // X509_BASIC_CONSTRAINTS
+            14u16 => true  // X509_KEY_USAGE
+            15u16 => true  // X509_BASIC_CONSTRAINTS2
+            16u16 => is_decode // X509_CERT_POLICIES
+            17u16 => true  // PKCS_UTC_TIME
+            19u16 => true  // RSA_CSP_PUBLICKEYBLOB
+            20u16 => true  // X509_UNICODE_NAME
+            22u16 => true  // PKCS_ATTRIBUTE
+            24u16 => true  // X509_UNICODE_ANY_STRING
+            25u16 => true  // X509_OCTET_STRING
+            26u16 => true  // X509_BITS
+            27u16 => true  // X509_INTEGER
+            28u16 => true  // X509_MULTI_BYTE_INTEGER
+            29u16 => true  // X509_ENUMERATED
+            30u16 => true  // X509_CHOICE_OF_TIME
+            31u16 => true  // X509_AUTHORITY_KEY_ID2
+            32u16 => is_decode // X509_AUTHORITY_INFO_ACCESS
+            33u16 => true  // PKCS_CONTENT_INFO
+            34u16 => true  // X509_SEQUENCE_OF_ANY
+            35u16 => true  // X509_CRL_DIST_POINTS
+            36u16 => true  // X509_ENHANCED_KEY_USAGE
+            37u16 => true  // X509_MULTI_BYTE_UINT
+            40u16 => is_decode // X509_DSS_SIGNATURE
+            44u16 => is_decode // PKCS_PRIVATE_KEY_INFO
+            45u16 => is_decode // PKCS_ENCRYPTED_PRIVATE_KEY_INFO
+            47u16 => true  // X509_ECC_SIGNATURE
+            48u16 => true  // PKCS_ATTRIBUTES
+            54u16 => true  // X509_ISSUING_DIST_POINT
+            72u16 => true  // CNG_RSA_PUBLIC_KEY_BLOB
+            73u16 => true  // X509_OBJECT_IDENTIFIER
+            74u16 => true  // X509_ALGORITHM_IDENTIFIER
+            500u16 => is_decode // PKCS7_SIGNER_INFO
+            _ => false
+        }
+    }
+}
+
+priv struct OidInstalledEntry {
+    encoding: u16
+    key: OidKey
+    address: u64
+}
+
+priv struct OidFunctionSet {
+    name: str
+    installed: Vec<OidInstalledEntry>
+}
+
+priv struct OidDefaultCursor {
+    handle: u64
+    encoding: u16
+    entries: Vec<u64>
+    pos: u64
+}
+
+priv fn oid_set_find(set: OidFunctionSet, encoding: u32, key: OidKey) -> Option<u64> {
+    let enc = low_u16(encoding.to_u64())
+    for i in 0u64..set.installed.len() {
+        if set.installed[i].encoding == enc && set.installed[i].key.equals(key) {
+            return .Some(set.installed[i].address)
+        }
+    }
+    .None
+}
+
+priv fn oid_intern_set(mut state: Crypt32CState, lower_name: str) -> u64 {
+    if state.oid_set_names.lookup(lower_name) is .Some(existing) {
+        return existing
+    }
+    let h = alloc_oid_set_handle(mut state)
+    if h == 0u64 { return 0u64 }
+    state.oid_set_names.insert(lower_name.clone(), h)
+    state.oid_sets.insert(h, OidFunctionSet { name: lower_name.clone(), installed: [] })
+    h
+}
+
+priv fn oid_find_installed(state: Crypt32CState, group_lower: str, encoding: u32, key: OidKey) -> Option<u64> {
+    let .Some(h) = state.oid_set_names.lookup(group_lower) else { return .None }
+    let .Some(set) = state.oid_sets.get_view(h) else { return .None }
+    oid_set_find(set, encoding, key)
+}
+
+pub fn crypt_init_oid_function_set(mut state: Crypt32CState, name_va: u64, _flags: u32) -> u64
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let raw = match read_cstr_lower_bounded(name_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(v) => move v
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let .Some(s) = bytes_to_str_lossy_check(raw) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    oid_intern_set(mut state, s)
+}
+
+pub fn crypt_install_oid_function_address(
+    mut state: Crypt32CState,
+    _h_module: u64,
+    encoding: u32,
+    name_va: u64,
+    count: u32,
+    entries_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let .Some(total) = checked_mul64(count.to_u64(), 16u64) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if count.to_u64() > 65_536u64 || !guest_readable(entries_va, total) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let raw_name = match read_cstr_lower_bounded(name_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(v) => move v
+        .Err(code) => return crypt_error(code)
+    }
+    let .Some(name_s) = bytes_to_str_lossy_check(raw_name) else {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let batch: Vec<OidInstalledEntry> = Vec.with_capacity(count.to_u64())
+    let enc = low_u16(encoding.to_u64())
+    for i in 0u64..count.to_u64() {
+        let ev = entries_va + i * 16u64
+        let .Some(oid_ptr) = guest_read_u64_raw(ev) else {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let .Some(addr) = guest_read_u64_raw(ev + 8u64) else {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        if addr == 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+        let key = match oid_key_read(oid_ptr) {
+            .Ok(k) => move k
+            .Err(code) => return crypt_error(code)
+        }
+        batch.push(OidInstalledEntry { encoding: enc, key: move key, address: addr })
+    }
+    let h = oid_intern_set(mut state, name_s)
+    if h == 0u64 { return crypt_error(ERROR_INVALID_HANDLE) }
+    let .Some(old_set) = state.oid_sets.remove(h) else {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    let new_list: Vec<OidInstalledEntry> = Vec.with_capacity(old_set.installed.len() + batch.len())
+    if (flags & 1u32) != 0u32 {
+        for i in 0u64..batch.len() {
+            new_list.push(OidInstalledEntry {
+                encoding: batch[i].encoding
+                key: batch[i].key.duplicate()
+                address: batch[i].address
+            })
+        }
+        for i in 0u64..old_set.installed.len() {
+            new_list.push(OidInstalledEntry {
+                encoding: old_set.installed[i].encoding
+                key: old_set.installed[i].key.duplicate()
+                address: old_set.installed[i].address
+            })
+        }
+    } else {
+        for i in 0u64..old_set.installed.len() {
+            new_list.push(OidInstalledEntry {
+                encoding: old_set.installed[i].encoding
+                key: old_set.installed[i].key.duplicate()
+                address: old_set.installed[i].address
+            })
+        }
+        for i in 0u64..batch.len() {
+            new_list.push(OidInstalledEntry {
+                encoding: batch[i].encoding
+                key: batch[i].key.duplicate()
+                address: batch[i].address
+            })
+        }
+    }
+    state.oid_sets.insert(h, OidFunctionSet { name: old_set.name.clone(), installed: move new_list })
+    WIN32_TRUE
+}
+
+pub fn crypt_get_oid_function_address(
+    mut state: Crypt32CState,
+    handle: u64,
+    encoding: u32,
+    oid_va: u64,
+    flags: u32,
+    output_va: u64,
+    ref_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || !guest_writable(output_va, 8u64) || !guest_writable(ref_va, 8u64) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u64_raw(output_va, 0u64)
+    let key = match oid_key_read(oid_va) {
+        .Ok(k) => move k
+        .Err(code) => return crypt_error(code)
+    }
+    let found_set = state.oid_sets.get_view(handle)
+    let .Some(set_view) = found_set else { return crypt_error(ERROR_INVALID_HANDLE) }
+    let inst = oid_set_find(set_view, encoding, key)
+    let set_name = set_view.name.clone()
+    if inst is .Some(addr) {
+        let _ = guest_write_u64_raw(ref_va, 0u64)
+        let _ = guest_write_u64_raw(output_va, addr)
+        return WIN32_TRUE
+    }
+    if (flags & 1u32) != 0u32 { return crypt_error(ERROR_FILE_NOT_FOUND) }
+    let .Some(prov) = reg_oid_provider(mut state, set_name, encoding, key) else {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    let sym = if set_name == OID_FUNC_ENCODE {
+        prov.encode_name
+    } else if set_name == OID_FUNC_DECODE {
+        prov.decode_name
+    } else {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    let .Some(fn_va) = Crypt32CHost.resolve_builtin_va("wintrust.dll", sym) else {
+        return crypt_error(ERROR_FILE_NOT_FOUND)
+    }
+    let tok = alloc_oid_addr_handle(mut state)
+    if tok == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+    state.oid_addrs.insert(tok, .None)
+    let _ = guest_write_u64_raw(ref_va, tok)
+    let _ = guest_write_u64_raw(output_va, fn_va)
+    WIN32_TRUE
+}
+
+pub fn crypt_free_oid_function_address(
+    mut state: Crypt32CState,
+    reference: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if reference == 0u64 || state.oid_addrs.remove(reference).is_some() {
+        WIN32_TRUE
+    } else {
+        crypt_error(ERROR_INVALID_HANDLE)
+    }
+}
+
+pub fn crypt_get_oid_function_value(
+    mut state: Crypt32CState,
+    encoding: u32,
+    name_va: u64,
+    oid_va: u64,
+    field_va: u64,
+    value_type_va: u64,
+    output_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if name_va == 0u64 || field_va == 0u64 || oid_va == 0u64
+        || !guest_writable(size_va, 4u64)
+        || (value_type_va != 0u64 && !guest_writable(value_type_va, 4u64))
+    {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let key = match oid_key_read(oid_va) {
+        .Ok(k) => move k
+        .Err(code) => return crypt_error(code)
+    }
+    let prov_opt = oid_key_wintrust_provider(key, encoding)
+    if prov_opt is .Some(prov) {
+        let raw_name = match read_cstr_lower_bounded(name_va, DEFAULT_MAX_STR_LEN) {
+            .Ok(v) => move v
+            .Err(code) => return crypt_error(code)
+        }
+        let .Some(ns) = bytes_to_str_lossy_check(raw_name) else {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        if ns == OID_FUNC_ENCODE || ns == OID_FUNC_DECODE {
+            let func_name = if ns == OID_FUNC_ENCODE { prov.encode_name } else { prov.decode_name }
+            let label = if wide_matches_ascii(field_va, "Dll") {
+                "WINTRUST.DLL"
+            } else if wide_matches_ascii(field_va, "FuncName") {
+                func_name
+            } else {
+                return crypt_error(ERROR_FILE_NOT_FOUND)
+            }
+            let bytes = encode_utf8_to_utf16le_z(label)
+            if value_type_va != 0u64 { let _ = guest_write_u32_raw(value_type_va, 1u32) }
+            return write_bytes_out(bytes, output_va, size_va)
+        }
+    }
+    reg_oid_value(mut state, encoding, name_va, key, field_va, value_type_va, output_va, size_va)
+}
+
+priv fn checked_multi_sz_list(data: [u16]) -> Result<Vec<u16>, u32> {
+    let all_zero = for i in 0u64..data.len() {
+        if data[i] != 0u16 { break false }
+    } else {
+        true
+    }
+    if all_zero {
+        let z: Vec<u16> = [0u16]
+        return .Ok(move z)
+    }
+    let n = data.len()
+    if data[0] == 0u16 || n < 2u64 || data[n - 1u64] != 0u16 || data[n - 2u64] != 0u16 {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    for i in 0u64..(n - 2u64) {
+        if data[i] == 0u16 && data[i + 1u64] == 0u16 {
+            return .Err(ERROR_INVALID_DATA)
+        }
+    }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(data[i]) }
+    .Ok(move out)
+}
+
+priv fn oid_default_dll_units(mut state: Crypt32CState, name: str, encoding: u32) -> Result<Vec<u16>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if name.is_empty() || name.contains("/") || name.contains("\\") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let enc = low_u16(encoding.to_u64())
+    let sub = "Software\\Microsoft\\Cryptography\\OID\\EncodingType $enc\\$name\\DEFAULT"
+    match reg_read_multi_sz(mut state, sub, "Dll") {
+        .Ok(.Some(units)) => checked_multi_sz_list(units)
+        .Ok(.None) => .Ok([0u16])
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn crypt_get_default_oid_dll_list(
+    mut state: Crypt32CState,
+    handle: u64,
+    encoding: u32,
+    output_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if !guest_writable(size_va, 4u64) || (output_va != 0u64 && !guest_readable(size_va, 4u64)) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(set_view) = state.oid_sets.get_view(handle) else {
+        return crypt_error(ERROR_INVALID_HANDLE)
+    }
+    let name = set_view.name.clone()
+    let units = match oid_default_dll_units(mut state, name, encoding) {
+        .Ok(u) => move u
+        .Err(code) => return crypt_error(code)
+    }
+    let required = units.len().to_u32()
+    if output_va != 0u64 {
+        let cap = guest_read_u32_raw(size_va) ?? 0u32
+        if cap < required {
+            let _ = guest_write_u32_raw(size_va, required)
+            return crypt_error(ERROR_MORE_DATA)
+        }
+        let bytes = units.len() * 2u64
+        let size_end = checked_add64(size_va, 4u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+        let out_end = checked_add64(output_va, bytes) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+        if !guest_writable(output_va, bytes) || (output_va < size_end && size_va < out_end) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+        let raw: Vec<u8> = Vec.with_capacity(bytes)
+        for i in 0u64..units.len() { raw.push_u16_le(units[i]) }
+        if !guest_write_bytes_raw(output_va, raw) {
+            return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let _ = guest_write_u32_raw(size_va, required)
+    WIN32_TRUE
+}
+
+priv fn oid_wintrust_codec_by_func(name_lower: str, encoding: u32) -> Option<str> {
+    for i in 0u64..WINTRUST_REG_COUNT {
+        if oid_key_wintrust_provider(.Number(WINTRUST_REG_IDS[i]), encoding) is .Some(p) {
+            if ascii_eq_ignore_case(p.encode_name, name_lower) { return .Some(p.encode_name) }
+            if ascii_eq_ignore_case(p.decode_name, name_lower) { return .Some(p.decode_name) }
+        }
+    }
+    .None
+}
+
+pub fn crypt_get_default_oid_function_address(
+    mut state: Crypt32CState,
+    handle: u64,
+    encoding: u32,
+    dll_va: u64,
+    flags: u32,
+    output_va: u64,
+    ref_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if !guest_writable(ref_va, 8u64) || (dll_va == 0u64 && !guest_readable(ref_va, 8u64)) {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let previous = if dll_va == 0u64 { guest_read_u64_raw(ref_va) ?? 0u64 } else { 0u64 }
+    let _ = guest_write_u64_raw(ref_va, 0u64)
+    let cursor_opt: Option<OidDefaultCursor> = if previous == 0u64 {
+        .None
+    } else {
+        match state.oid_addrs.remove(previous) {
+            .Some(inner) => move inner
+            .None => .None
+        }
+    }
+    let diff = if ref_va >= output_va { ref_va - output_va } else { output_va - ref_va }
+    if !guest_writable(output_va, 8u64) || diff < 8u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_write_u64_raw(output_va, 0u64)
+    if flags != 0u32 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if dll_va == 0u64 {
+        let enc = low_u16(encoding.to_u64())
+        let cur_init: Option<OidDefaultCursor> = if previous == 0u64 {
+            match state.oid_sets.get_view(handle) {
+                .None => .None
+                .Some(sv) => {
+                    let entries: Vec<u64> = []
+                    for i in 0u64..sv.installed.len() {
+                        if sv.installed[i].encoding == enc && sv.installed[i].key.is_default() {
+                            entries.push(sv.installed[i].address)
+                        }
+                    }
+                    .Some(OidDefaultCursor { handle, encoding: enc, entries: move entries, pos: 0u64 })
+                }
+            }
+        } else {
+            move cursor_opt
+        }
+        let .Some(cur) = cur_init else { return crypt_error(ERROR_INVALID_HANDLE) }
+        if cur.handle != handle || cur.encoding != enc { return crypt_error(ERROR_INVALID_HANDLE) }
+        if cur.pos >= cur.entries.len() { return crypt_error(ERROR_FILE_NOT_FOUND) }
+        let guest_fn = cur.entries[cur.pos]
+        let next_cur = OidDefaultCursor {
+            handle: cur.handle
+            encoding: cur.encoding
+            entries: move cur.entries
+            pos: cur.pos + 1u64
+        }
+        let tok = alloc_oid_addr_handle(mut state)
+        if tok == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+        state.oid_addrs.insert(tok, .Some(move next_cur))
+        let _ = guest_write_u64_raw(ref_va, tok)
+        let _ = guest_write_u64_raw(output_va, guest_fn)
+        WIN32_TRUE
+    } else {
+        let .Some(sv) = state.oid_sets.get_view(handle) else {
+            return crypt_error(ERROR_INVALID_HANDLE)
+        }
+        let set_name = sv.name.clone()
+        if !wide_matches_ascii(dll_va, "wintrust.dll") {
+            return crypt_error(ERROR_FILE_NOT_FOUND)
+        }
+        let .Some(sym) = oid_wintrust_codec_by_func(set_name, encoding) else {
+            return crypt_error(ERROR_FILE_NOT_FOUND)
+        }
+        let .Some(fn_va) = Crypt32CHost.resolve_builtin_va("wintrust.dll", sym) else {
+            return crypt_error(ERROR_FILE_NOT_FOUND)
+        }
+        let tok = alloc_oid_addr_handle(mut state)
+        if tok == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+        state.oid_addrs.insert(tok, .None)
+        let _ = guest_write_u64_raw(ref_va, tok)
+        let _ = guest_write_u64_raw(output_va, fn_va)
+        WIN32_TRUE
+    }
+}
+
+pub fn crypt_enum_oid_function(
+    mut state: Crypt32CState,
+    encoding: u32,
+    name_va: u64,
+    oid_va: u64,
+    flags: u32,
+    arg_va: u64,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if flags != 0u32 || !Crypt32CHost.is_valid_callback(callback) || encoding == 0u32 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let wanted_name: Option<str> = if name_va == 0u64 {
+        .None
+    } else {
+        let raw = match read_cstr_lower_bounded(name_va, DEFAULT_MAX_STR_LEN) {
+            .Ok(v) => move v
+            .Err(e) => return crypt_error(e)
+        }
+        match bytes_to_str_lossy_check(raw) {
+            .Some(s) => .Some(s)
+            .None => return crypt_error(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let wanted_key: Option<OidKey> = if oid_va == 0u64 {
+        .None
+    } else {
+        match oid_key_read(oid_va) {
+            .Ok(k) => .Some(move k)
+            .Err(e) => return crypt_error(e)
+        }
+    }
+    let filter_str: Option<str> = match wanted_key {
+        .None => .None
+        .Some(k) => match oid_key_name(k) {
+            .Ok(s) => .Some(s)
+            .Err(e) => return crypt_error(e)
+        }
+    }
+    let reg_res = reg_oid_enumerate(mut state, encoding, wanted_name, filter_str, arg_va, callback)
+    match reg_res {
+        .Err(code) => return crypt_error(code)
+        .Ok(cont) => {
+            if cont == WIN32_FALSE { return WIN32_FALSE }
+        }
+    }
+    if encoding != 0xFFFF_FFFFu32 && (encoding & 0xFFFFu32) != 1u32 { return WIN32_TRUE }
+    let fn_func_va = heap_alloc_wstr_z(mut state, "FuncName")
+    let fn_dll_va = heap_alloc_wstr_z(mut state, "Dll")
+    let dll_bytes = encode_utf8_to_utf16le_z("WINTRUST.DLL")
+    let dll_va = heap_alloc_bytes(mut state, dll_bytes)
+    let fnames_va = heap_alloc_zero(mut state, 16u64)
+    let types_va = heap_alloc_zero(mut state, 8u64)
+    let vals_va = heap_alloc_zero(mut state, 16u64)
+    let sizes_va = heap_alloc_zero(mut state, 8u64)
+    let g_enc_va = heap_alloc_cstr_z(mut state, "CryptDllEncodeObject")
+    let g_dec_va = heap_alloc_cstr_z(mut state, "CryptDllDecodeObject")
+    if fn_func_va == 0u64 || fn_dll_va == 0u64 || dll_va == 0u64 || fnames_va == 0u64
+        || types_va == 0u64 || vals_va == 0u64 || sizes_va == 0u64 || g_enc_va == 0u64 || g_dec_va == 0u64
+    {
+        heap_free(mut state, fn_func_va)
+        heap_free(mut state, fn_dll_va)
+        heap_free(mut state, dll_va)
+        heap_free(mut state, fnames_va)
+        heap_free(mut state, types_va)
+        heap_free(mut state, vals_va)
+        heap_free(mut state, sizes_va)
+        heap_free(mut state, g_enc_va)
+        heap_free(mut state, g_dec_va)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = guest_write_u64_raw(fnames_va, fn_func_va)
+    let _ = guest_write_u64_raw(fnames_va + 8u64, fn_dll_va)
+    let _ = guest_write_u32_raw(types_va, 1u32)
+    let _ = guest_write_u32_raw(types_va + 4u64, 1u32)
+    let _ = guest_write_u64_raw(vals_va + 8u64, dll_va)
+    let _ = guest_write_u32_raw(sizes_va + 4u64, dll_bytes.len().to_u32())
+    let rc_out: i32 = WIN32_TRUE
+    let stopped = false
+    for i in 0u64..WINTRUST_REG_COUNT {
+        if stopped { break }
+        let number = WINTRUST_REG_IDS[i]
+        let dotted = WINTRUST_REG_OIDS[i]
+        let .Some(prov) = wintrust_codec_for_number(number) else { continue }
+        for gi in 0u64..2u64 {
+            if stopped { break }
+            let group_l = if gi == 0u64 { OID_FUNC_ENCODE } else { OID_FUNC_DECODE }
+            let group_va = if gi == 0u64 { g_enc_va } else { g_dec_va }
+            let func_s = if gi == 0u64 { prov.encode_name } else { prov.decode_name }
+            if wanted_name is .Some(wn) {
+                if wn != group_l { continue }
+            }
+            let sym_bytes = encode_utf8_to_utf16le_z(func_s)
+            let sym_va = heap_alloc_bytes(mut state, sym_bytes)
+            if sym_va == 0u64 {
+                set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                rc_out = WIN32_FALSE
+                stopped = true
+                break
+            }
+            let _ = guest_write_u64_raw(vals_va, sym_va)
+            let _ = guest_write_u32_raw(sizes_va, sym_bytes.len().to_u32())
+            for ni in 0u64..2u64 {
+                if stopped { break }
+                let is_num = ni == 1u64
+                let key_s: str = ""
+                let matched = match wanted_key {
+                    .None => true
+                    .Some(.Number(id)) => is_num && id == number
+                    .Some(.Text(tb)) => {
+                        if is_num {
+                            key_s = "#$number"
+                            bytes_eq_ascii(tb, key_s)
+                        } else {
+                            bytes_eq_ascii(tb, dotted)
+                        }
+                    }
+                }
+                if !matched { continue }
+                let key_va = if is_num {
+                    if key_s.is_empty() { key_s = "#$number" }
+                    heap_alloc_cstr_z(mut state, key_s)
+                } else {
+                    heap_alloc_cstr_z(mut state, dotted)
+                }
+                if key_va == 0u64 {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                    rc_out = WIN32_FALSE
+                    stopped = true
+                    break
+                }
+                let call_r = Crypt32CHost.call_guest(
+                    callback,
+                    GuestCallArgs {
+                        a0: 1u64, a1: group_va, a2: key_va, a3: 2u64, a4: types_va,
+                        a5: fnames_va, a6: vals_va, a7: sizes_va, a8: arg_va,
+                    },
+                )
+                heap_free(mut state, key_va)
+                match call_r {
+                    .None => {
+                        set_last_error(ERROR_NOT_SUPPORTED)
+                        rc_out = WIN32_FALSE
+                        stopped = true
+                    }
+                    .Some(rv) => {
+                        if low_i32(rv) == WIN32_FALSE {
+                            rc_out = WIN32_FALSE
+                            stopped = true
+                        }
+                    }
+                }
+            }
+            heap_free(mut state, sym_va)
+        }
+    }
+    heap_free(mut state, fn_func_va)
+    heap_free(mut state, fn_dll_va)
+    heap_free(mut state, dll_va)
+    heap_free(mut state, fnames_va)
+    heap_free(mut state, types_va)
+    heap_free(mut state, vals_va)
+    heap_free(mut state, sizes_va)
+    heap_free(mut state, g_enc_va)
+    heap_free(mut state, g_dec_va)
+    rc_out
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice `oid_encode` / `oid_decode` / `oid_format` helpers
+// ---------------------------------------------------------------------------
+
+priv fn oid_prepare(flags: u32, output_va: u64, size_va: u64) -> bool
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if (output_va == 0u64 && size_va == 0u64) || (size_va != 0u64 && !guest_writable(size_va, 4u64)) {
+        return false
+    }
+    if (flags & CRYPT_ALLOC_FLAG) != 0u32 {
+        if !guest_writable(output_va, 8u64) { return false }
+        let _ = guest_write_u64_raw(output_va, 0u64)
+    }
+    true
+}
+
+priv fn oid_read_alloc_para(para_va: u64) -> Result<(u64, u64), u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if para_va == 0u64 { return .Ok((0u64, 0u64)) }
+    if !guest_readable(para_va, 24u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(cb) = guest_read_u32_raw(para_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(palloc) = guest_read_u64_raw(para_va + 8u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(pfree) = guest_read_u64_raw(para_va + 16u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if cb != 24u32
+        || (palloc != 0u64 && !Crypt32CHost.is_valid_callback(palloc))
+        || (pfree != 0u64 && !Crypt32CHost.is_valid_callback(pfree))
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok((palloc, pfree))
+}
+
+priv fn oid_alloc_guest_buf(local_flags: u32, palloc: u64, count: u64) -> u64
+    needs { Crypt32CHost }
+{
+    if palloc == 0u64 {
+        Crypt32CHost.local_alloc(local_flags, count)
+    } else {
+        Crypt32CHost.call_guest(
+            palloc,
+            GuestCallArgs { a0: count, a1: 0u64, a2: 0u64, a3: 0u64, a4: 0u64, a5: 0u64, a6: 0u64, a7: 0u64, a8: 0u64 },
+        ) ?? 0u64
+    }
+}
+
+priv fn oid_free_guest_buf(pfree: u64, ptr: u64) needs { Crypt32CHost } {
+    if pfree == 0u64 {
+        Crypt32CHost.local_free(ptr)
+    } else {
+        let _ = Crypt32CHost.call_guest(
+            pfree,
+            GuestCallArgs { a0: ptr, a1: 0u64, a2: 0u64, a3: 0u64, a4: 0u64, a5: 0u64, a6: 0u64, a7: 0u64, a8: 0u64 },
+        )
+    }
+}
+
+priv fn oid_call_codec_once(
+    target_va: u64,
+    is_decode: bool,
+    encoding: u32,
+    oid_va: u64,
+    in_va: u64,
+    in_len: u32,
+    cb_flags: u32,
+    buf_va: u64,
+    sz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    let args = if is_decode {
+        GuestCallArgs {
+            a0: encoding.to_u64(), a1: oid_va, a2: in_va, a3: in_len.to_u64(),
+            a4: cb_flags.to_u64(), a5: buf_va, a6: sz_va, a7: 0u64, a8: 0u64,
+        }
+    } else {
+        GuestCallArgs {
+            a0: encoding.to_u64(), a1: oid_va, a2: in_va, a3: buf_va,
+            a4: sz_va, a5: 0u64, a6: 0u64, a7: 0u64, a8: 0u64,
+        }
+    }
+    match Crypt32CHost.call_guest(target_va, args) {
+        .Some(rv) => low_i32(rv)
+        .None => crypt_error(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn oid_invoke_alloc(
+    mut state: Crypt32CState,
+    local_flags: u32,
+    flags: u32,
+    para_va: u64,
+    output_va: u64,
+    size_va: u64,
+    target_va: u64,
+    is_decode: bool,
+    encoding: u32,
+    oid_va: u64,
+    in_va: u64,
+    in_len: u32,
+    cb_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if (flags & CRYPT_ALLOC_FLAG) == 0u32 {
+        return oid_call_codec_once(
+            target_va, is_decode, encoding, oid_va, in_va, in_len, cb_flags, output_va, size_va,
+        )
+    }
+    let (palloc, pfree) = match oid_read_alloc_para(para_va) {
+        .Ok(v) => v
+        .Err(e) => return crypt_error(e)
+    }
+    let tmp_sz = if size_va == 0u64 { heap_alloc_zero(mut state, 4u64) } else { 0u64 }
+    let sizing = if size_va == 0u64 { tmp_sz } else { size_va }
+    if sizing == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+    if oid_call_codec_once(
+        target_va, is_decode, encoding, oid_va, in_va, in_len, cb_flags, 0u64, sizing,
+    ) == WIN32_FALSE {
+        heap_free(mut state, tmp_sz)
+        return WIN32_FALSE
+    }
+    let needed = guest_read_u32_raw(sizing) ?? 0u32
+    let count = if needed == 0u32 { 1u64 } else { needed.to_u64() }
+    let buf = oid_alloc_guest_buf(local_flags, palloc, count)
+    if buf == 0u64 {
+        heap_free(mut state, tmp_sz)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let need_slot = heap_alloc_zero(mut state, 4u64)
+    if need_slot == 0u64 {
+        oid_free_guest_buf(pfree, buf)
+        heap_free(mut state, tmp_sz)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = guest_write_u32_raw(need_slot, needed)
+    let res = if guest_writable(buf, count) {
+        oid_call_codec_once(
+            target_va, is_decode, encoding, oid_va, in_va, in_len, cb_flags, buf, need_slot,
+        )
+    } else {
+        crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    let final_sz = guest_read_u32_raw(need_slot) ?? needed
+    heap_free(mut state, need_slot)
+    heap_free(mut state, tmp_sz)
+    if size_va != 0u64 { let _ = guest_write_u32_raw(size_va, final_sz) }
+    if res == WIN32_FALSE {
+        let err = win32_rt_base.tls_get_last_error()
+        oid_free_guest_buf(pfree, buf)
+        return crypt_error(err)
+    }
+    let _ = guest_write_u64_raw(output_va, buf)
+    WIN32_TRUE
+}
+
+/// Dispatch installed/registered non-builtin `CryptDllEncodeObject{,Ex}` hooks.
+/// Returns `.None` when the caller (`win32_crypt32_core`) should run built-in
+/// ASN.1 encoding.
+pub fn oid_encode(
+    mut state: Crypt32CState,
+    extended: bool,
+    encoding: u32,
+    oid_va: u64,
+    info_va: u64,
+    flags: u32,
+    para_va: u64,
+    output_va: u64,
+    size_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    let key = match oid_key_read(oid_va) {
+        .Ok(k) => move k
+        .Err(code) => return .Some(crypt_error(code))
+    }
+    if oid_key_is_builtin_codec(key, encoding, false) { return .None }
+    let legacy = oid_find_installed(state, OID_FUNC_ENCODE, encoding, key)
+    let prov = reg_oid_provider(mut state, OID_FUNC_ENCODE, encoding, key)
+    if extended || (legacy.is_none() && prov.is_none()) {
+        if oid_find_installed(state, OID_FUNC_ENCODE_EX, encoding, key) is .Some(cb) {
+            if !oid_prepare(flags, output_va, size_va) || !Crypt32CHost.is_valid_callback(cb) {
+                return .Some(crypt_error(ERROR_INVALID_PARAMETER))
+            }
+            let r = Crypt32CHost.call_guest(
+                cb,
+                GuestCallArgs {
+                    a0: encoding.to_u64(), a1: oid_va, a2: info_va, a3: flags.to_u64(),
+                    a4: para_va, a5: output_va, a6: size_va, a7: 0u64, a8: 0u64,
+                },
+            )
+            return .Some(match r {
+                .Some(rv) => low_i32(rv)
+                .None => crypt_error(ERROR_NOT_SUPPORTED)
+            })
+        }
+    }
+    if legacy.is_none() && prov.is_none() { return .None }
+    if !oid_prepare(flags, output_va, size_va) {
+        return .Some(crypt_error(ERROR_INVALID_PARAMETER))
+    }
+    let target: u64 = if legacy is .Some(cb) {
+        if !Crypt32CHost.is_valid_callback(cb) { return .Some(crypt_error(ERROR_INVALID_PARAMETER)) }
+        cb
+    } else if prov is .Some(p) {
+        let .Some(va) = Crypt32CHost.resolve_builtin_va("wintrust.dll", p.encode_name) else {
+            return .Some(crypt_error(ERROR_FILE_NOT_FOUND))
+        }
+        va
+    } else {
+        return .Some(crypt_error(ERROR_FILE_NOT_FOUND))
+    }
+    .Some(oid_invoke_alloc(
+        mut state, 0u32, flags, para_va, output_va, size_va, target,
+        false, encoding, oid_va, info_va, 0u32, 0u32,
+    ))
+}
+
+/// Dispatch installed/registered non-builtin `CryptDllDecodeObject{,Ex}` hooks.
+pub fn oid_decode(
+    mut state: Crypt32CState,
+    encoding: u32,
+    oid_va: u64,
+    encoded_va: u64,
+    len: u32,
+    flags: u32,
+    para_va: u64,
+    output_va: u64,
+    size_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    let key = match oid_key_read(oid_va) {
+        .Ok(k) => move k
+        .Err(code) => return .Some(crypt_error(code))
+    }
+    if oid_key_is_builtin_codec(key, encoding, true) { return .None }
+    let ext = oid_find_installed(state, OID_FUNC_DECODE_EX, encoding, key)
+    let legacy = oid_find_installed(state, OID_FUNC_DECODE, encoding, key)
+    let prov = reg_oid_provider(mut state, OID_FUNC_DECODE, encoding, key)
+    if ext.is_none() && legacy.is_none() && prov.is_none() { return .None }
+    if len > 0x0400_0000u32 { return .Some(crypt_error(CRYPT_E_ASN1_LARGE)) }
+    if !oid_prepare(flags, output_va, size_va) || !guest_readable(encoded_va, len.to_u64()) {
+        return .Some(crypt_error(ERROR_INVALID_PARAMETER))
+    }
+    if ext is .Some(cb) {
+        if !Crypt32CHost.is_valid_callback(cb) { return .Some(crypt_error(ERROR_INVALID_PARAMETER)) }
+        let r = Crypt32CHost.call_guest(
+            cb,
+            GuestCallArgs {
+                a0: encoding.to_u64(), a1: oid_va, a2: encoded_va, a3: len.to_u64(),
+                a4: flags.to_u64(), a5: para_va, a6: output_va, a7: size_va, a8: 0u64,
+            },
+        )
+        return .Some(match r {
+            .Some(rv) => low_i32(rv)
+            .None => crypt_error(ERROR_NOT_SUPPORTED)
+        })
+    }
+    let target: u64 = if legacy is .Some(cb) {
+        if !Crypt32CHost.is_valid_callback(cb) { return .Some(crypt_error(ERROR_INVALID_PARAMETER)) }
+        cb
+    } else if prov is .Some(p) {
+        let .Some(va) = Crypt32CHost.resolve_builtin_va("wintrust.dll", p.decode_name) else {
+            return .Some(crypt_error(ERROR_FILE_NOT_FOUND))
+        }
+        va
+    } else {
+        return .Some(crypt_error(ERROR_FILE_NOT_FOUND))
+    }
+    let cb_flags = if legacy.is_some() { flags } else { flags & (0xFFFF_FFFFu32 ^ CRYPT_ALLOC_FLAG) }
+    .Some(oid_invoke_alloc(
+        mut state, LMEM_LPTR, flags, para_va, output_va, size_va, target,
+        true, encoding, oid_va, encoded_va, len, cb_flags,
+    ))
+}
+
+/// Dispatch installed `CryptDllFormatObject` hook (for `win32_crypt32_core`).
+pub fn oid_format(
+    state: Crypt32CState,
+    encoding: u32,
+    format_type: u32,
+    flags: u32,
+    para_va: u64,
+    oid_va: u64,
+    input_va: u64,
+    len: u32,
+    output_va: u64,
+    size_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    let key = match oid_key_read(oid_va) {
+        .Ok(k) => move k
+        .Err(code) => return .Some(crypt_error(code))
+    }
+    let .Some(cb) = oid_find_installed(state, OID_FUNC_FORMAT, encoding, key) else {
+        return .None
+    }
+    if !Crypt32CHost.is_valid_callback(cb) || !guest_readable(input_va, len.to_u64()) {
+        return .Some(crypt_error(ERROR_INVALID_PARAMETER))
+    }
+    let r = Crypt32CHost.call_guest(
+        cb,
+        GuestCallArgs {
+            a0: encoding.to_u64(), a1: format_type.to_u64(), a2: flags.to_u64(),
+            a3: para_va, a4: oid_va, a5: input_va, a6: len.to_u64(), a7: output_va, a8: size_va,
+        },
+    )
+    .Some(match r {
+        .Some(rv) => low_i32(rv)
+        .None => crypt_error(ERROR_NOT_SUPPORTED)
+    })
+}

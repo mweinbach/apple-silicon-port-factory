@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12.0-rc2 dlls/crypt32/crypt32.spec (cross-checked against
+// db/win32_apis.tsv) and crates/win32-rt/src/misc/crypt32.rs.
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// 2006 Paul Vriens, 2018 Dmitry Timoshkov, 2019 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+
+/// `DllRegistry` registration and Win64 ABI dispatch for `win32_crypt32_c`
+/// (`crypt32.dll`, slot `0x15`, `64` ASCII-sorted `FnPtr` exports: `49` `real`
+/// + `15` `partial`, `0` ordinals, `0` data exports, `0` forwarders).
+///
+/// Exact disjoint partition of `db/win32_apis.tsv` `crypt32.dll` `impl` (`243`):
+/// `45` (`win32_crypt32`) + `53` (`win32_crypt32_core`, `0x13`) + `81`
+/// (`win32_crypt32_b`, `0x14`) + `64` (`win32_crypt32_c`, `0x15`) = `243`.
+namespace win32_crypt32_c
+
+/// Exact ASCII-sorted Win32 export names registered under `crypt32.dll` (`0..64`).
+pub const EXPORT_NAMES: [str; 64] = [
+    "CertAlgIdToOID"
+    "CertComparePublicKeyInfo"
+    "CertGetPublicKeyLength"
+    "CertIsRDNAttrsInCertificateName"
+    "CertOIDToAlgId"
+    "CryptDecodeMessage"
+    "CryptEncryptMessage"
+    "CryptEnumOIDFunction"
+    "CryptEnumOIDInfo"
+    "CryptEnumProvidersU"
+    "CryptFindOIDInfo"
+    "CryptFreeOIDFunctionAddress"
+    "CryptGetDefaultOIDDllList"
+    "CryptGetDefaultOIDFunctionAddress"
+    "CryptGetOIDFunctionAddress"
+    "CryptGetOIDFunctionValue"
+    "CryptHashMessage"
+    "CryptImportPublicKeyInfo"
+    "CryptImportPublicKeyInfoEx"
+    "CryptImportPublicKeyInfoEx2"
+    "CryptInitOIDFunctionSet"
+    "CryptInstallOIDFunctionAddress"
+    "CryptMsgCalculateEncodedLength"
+    "CryptMsgControl"
+    "CryptMsgCountersign"
+    "CryptMsgEncodeAndSignCTL"
+    "CryptMsgGetAndVerifySigner"
+    "CryptMsgOpenToEncode"
+    "CryptMsgSignCTL"
+    "CryptMsgVerifyCountersignatureEncoded"
+    "CryptMsgVerifyCountersignatureEncodedEx"
+    "CryptRegisterDefaultOIDFunction"
+    "CryptRegisterOIDFunction"
+    "CryptRegisterOIDInfo"
+    "CryptSIPAddProvider"
+    "CryptSIPLoad"
+    "CryptSIPRemoveProvider"
+    "CryptSetOIDFunctionValue"
+    "CryptSetProviderU"
+    "CryptSignHashU"
+    "CryptSignMessage"
+    "CryptUnregisterDefaultOIDFunction"
+    "CryptUnregisterOIDFunction"
+    "CryptUnregisterOIDInfo"
+    "CryptVerifyCertificateSignature"
+    "CryptVerifyCertificateSignatureEx"
+    "CryptVerifyDetachedMessageHash"
+    "CryptVerifyDetachedMessageSignature"
+    "CryptVerifyMessageHash"
+    "CryptVerifyMessageSignature"
+    "CryptVerifyMessageSignatureWithKey"
+    "CryptVerifySignatureU"
+    "PFXExportCertStore"
+    "PFXExportCertStoreEx"
+    "PFXVerifyPassword"
+    "RegCreateHKCUKeyExU"
+    "RegCreateKeyExU"
+    "RegDeleteValueU"
+    "RegEnumValueU"
+    "RegOpenHKCUKeyExU"
+    "RegOpenKeyExU"
+    "RegQueryInfoKeyU"
+    "RegQueryValueExU"
+    "RegSetValueExU"
+]
+
+/// Return the exact symbol name for dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the dispatch slot `id` matching `name` (case-sensitive).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for dispatch slot `id` (`crypt32.dll` has none).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return all data exports owned by this slice (empty).
+pub fn data_exports() -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a VA relative to `(base, stride)` back into its export slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` is a default-band public export token.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Return `true` iff `va` is any default-band dispatch token owned by this slice.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va)
+}
+
+priv fn validate_band(base: u64, stride: u64) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+}
+
+/// Validate `(base, stride)` and register all `64` `crypt32.dll` exports at
+/// `base + i * stride`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_band(base, stride)?
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(DLL_CRYPT32, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+    }
+}
+
+/// Register all `64` `crypt32.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+priv fn sarg(a: Win64Args, idx: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    a.arg(idx)
+}
+
+priv fn dispatch_id_0_31(
+    mut state: Crypt32CState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    match id {
+        0u32 => .Some(cert_alg_id_to_oid(mut state, low_u32(a.rcx)))
+        1u32 => .Some(bool_to_rax(cert_compare_public_key_info(low_u32(a.rcx), a.rdx, a.r8)))
+        2u32 => .Some(cert_get_public_key_length(low_u32(a.rcx), a.rdx).to_u64())
+        3u32 => .Some(bool_to_rax(cert_is_rdn_attrs_in_certificate_name(low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9)))
+        4u32 => .Some(cert_oid_to_alg_id(mut state, a.rcx).to_u64())
+        5u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(0u64) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(0u64) }
+            let .Some(s10) = sarg(a, 10u64) else { return .Some(0u64) }
+            let .Some(s11) = sarg(a, 11u64) else { return .Some(0u64) }
+            let .Some(s12) = sarg(a, 12u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_decode_message(
+                low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), s4, low_u32(s5),
+                low_u32(s6), s7, s8, s9, s10, s11, s12,
+            )))
+        }
+        6u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_encrypt_message(
+                a.rcx, low_u32(a.rdx), a.r8, a.r9, low_u32(s4), s5, s6,
+            )))
+        }
+        7u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_enum_oid_function(
+                mut state, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        8u32 => .Some(bool_to_rax(crypt_enum_oid_info(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9)))
+        9u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_enum_providers_u(
+                mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, s4, s5,
+            )))
+        }
+        10u32 => .Some(crypt_find_oid_info(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8)))
+        11u32 => .Some(bool_to_rax(crypt_free_oid_function_address(mut state, a.rcx, low_u32(a.rdx))))
+        12u32 => .Some(bool_to_rax(crypt_get_default_oid_dll_list(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        13u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_get_default_oid_function_address(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        14u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_get_oid_function_address(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        15u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_get_oid_function_value(
+                mut state, low_u32(a.rcx), a.rdx, a.r8, a.r9, s4, s5, s6,
+            )))
+        }
+        16u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_hash_message(
+                a.rcx, low_i32(a.rdx), low_u32(a.r8), a.r9, s4, s5, s6, s7, s8,
+            )))
+        }
+        17u32 => .Some(bool_to_rax(crypt_import_public_key_info(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        18u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_import_public_key_info_ex(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(s4), s5, s6,
+            )))
+        }
+        19u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_import_public_key_info_ex2(
+                low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, s4,
+            )))
+        }
+        20u32 => .Some(crypt_init_oid_function_set(mut state, a.rcx, low_u32(a.rdx)))
+        21u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_install_oid_function_address(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, low_u32(s5),
+            )))
+        }
+        22u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(crypt_msg_calculate_encoded_length(
+                low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, s4, low_u32(s5),
+            ).to_u64())
+        }
+        23u32 => .Some(bool_to_rax(crypt_msg_control(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        24u32 => .Some(bool_to_rax(crypt_msg_countersign(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)))
+        25u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_msg_encode_and_sign_ctl(
+                low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        26u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_msg_get_and_verify_signer(
+                state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        27u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(crypt_msg_open_to_encode(
+                mut state, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, s4, s5,
+            ))
+        }
+        28u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_msg_sign_ctl(
+                low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, low_u32(s4), s5, s6,
+            )))
+        }
+        29u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_msg_verify_countersignature_encoded(
+                a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, low_u32(s5), s6,
+            )))
+        }
+        30u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(0u64) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(0u64) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_msg_verify_countersignature_encoded_ex(
+                a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, low_u32(s5),
+                low_u32(s6), s7, low_u32(s8), s9,
+            )))
+        }
+        31u32 => .Some(bool_to_rax(crypt_register_default_oid_function(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_id_32_63(
+    mut state: Crypt32CState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    match id {
+        32u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_register_oid_function(mut state, low_u32(a.rcx), a.rdx, a.r8, a.r9, s4)))
+        }
+        33u32 => .Some(bool_to_rax(crypt_register_oid_info(mut state, a.rcx, low_u32(a.rdx))))
+        34u32 => .Some(bool_to_rax(crypt_sip_add_provider(mut state, a.rcx)))
+        35u32 => .Some(bool_to_rax(crypt_sip_load(mut state, a.rcx, low_u32(a.rdx), a.r8)))
+        36u32 => .Some(bool_to_rax(crypt_sip_remove_provider(mut state, a.rcx)))
+        37u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_set_oid_function_value(
+                mut state, low_u32(a.rcx), a.rdx, a.r8, a.r9, low_u32(s4), s5, low_u32(s6),
+            )))
+        }
+        38u32 => .Some(bool_to_rax(crypt_set_provider_u(mut state, a.rcx, low_u32(a.rdx))))
+        39u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_sign_hash_u(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        40u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_sign_message(
+                a.rcx, low_i32(a.rdx), low_u32(a.r8), a.r9, s4, s5, s6,
+            )))
+        }
+        41u32 => .Some(bool_to_rax(crypt_unregister_default_oid_function(mut state, low_u32(a.rcx), a.rdx, a.r8)))
+        42u32 => .Some(bool_to_rax(crypt_unregister_oid_function(mut state, low_u32(a.rcx), a.rdx, a.r8)))
+        43u32 => .Some(bool_to_rax(crypt_unregister_oid_info(mut state, a.rcx)))
+        44u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_certificate_signature(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4,
+            )))
+        }
+        45u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_certificate_signature_ex(
+                a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(s4), s5, low_u32(s6), s7,
+            )))
+        }
+        46u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_detached_message_hash(
+                a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), s4, s5, s6, s7,
+            )))
+        }
+        47u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_detached_message_signature(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(s4), s5, s6, s7,
+            )))
+        }
+        48u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_message_hash(
+                a.rcx, a.rdx, low_u32(a.r8), a.r9, s4, s5, s6,
+            )))
+        }
+        49u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_message_signature(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), s4, s5, s6,
+            )))
+        }
+        50u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_message_signature_with_key(
+                a.rcx, a.rdx, a.r8, low_u32(a.r9), s4, s5,
+            )))
+        }
+        51u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(crypt_verify_signature_u(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, s4, low_u32(s5),
+            )))
+        }
+        52u32 => .Some(bool_to_rax(pfx_export_cert_store(a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+        53u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(0u64) }
+            .Some(bool_to_rax(pfx_export_cert_store_ex(a.rcx, a.rdx, a.r8, a.r9, low_u32(s4))))
+        }
+        54u32 => .Some(bool_to_rax(pfx_verify_password(a.rcx, a.rdx, low_u32(a.r8))))
+        55u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_create_hkcu_key_ex_u(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(s4), low_u32(s5), s6, s7, s8,
+            ).to_u64())
+        }
+        56u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_create_key_ex_u(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(s4), low_u32(s5), s6, s7, s8,
+            ).to_u64())
+        }
+        57u32 => .Some(reg_delete_value_u(mut state, a.rcx, a.rdx).to_u64())
+        58u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_enum_value_u(
+                mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, s4, s5, s6, s7,
+            ).to_u64())
+        }
+        59u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_open_hkcu_key_ex_u(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), s4,
+            ).to_u64())
+        }
+        60u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_open_key_ex_u(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), s4,
+            ).to_u64())
+        }
+        61u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s6) = sarg(a, 6u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s7) = sarg(a, 7u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s8) = sarg(a, 8u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s9) = sarg(a, 9u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s10) = sarg(a, 10u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s11) = sarg(a, 11u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_query_info_key_u(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, s4, s5, s6, s7, s8, s9, s10, s11,
+            ).to_u64())
+        }
+        62u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_query_value_ex_u(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, s4, s5,
+            ).to_u64())
+        }
+        63u32 => {
+            let .Some(s4) = sarg(a, 4u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            let .Some(s5) = sarg(a, 5u64) else { return .Some(ERROR_INVALID_PARAMETER.to_u64()) }
+            .Some(reg_set_value_ex_u(
+                mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), s4, low_u32(s5),
+            ).to_u64())
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch export slot `id` (`0..EXPORT_COUNT`) with caller-provided `Crypt32CHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Crypt32CState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    if state.destroyed { return .None }
+    if id < 32u32 { return dispatch_id_0_31(mut state, id, a) }
+    if id.to_u64() < EXPORT_COUNT { return dispatch_id_32_63(mut state, id, a) }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `Crypt32CHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Crypt32CState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a default-band synthetic VA using `Crypt32CHost`.
+pub fn dispatch_va_with_host(
+    mut state: Crypt32CState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the fail-closed
+/// default `Crypt32CHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: Crypt32CState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { Crypt32CHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using the fail-closed default
+/// `Crypt32CHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Crypt32CState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// with `Crypt32CHost`.
+pub fn dispatch_token_with_host(
+    mut state: Crypt32CState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, Crypt32CHost } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Convenience default-band dispatcher taking raw Win64 `HostCall` registers
+/// using the fail-closed default `Crypt32CHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: Crypt32CState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va(mut state, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}

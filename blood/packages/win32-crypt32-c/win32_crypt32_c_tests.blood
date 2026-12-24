@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for win32_crypt32_c (crypt32.dll, slot 0x15).
+// Derived from Wine 12.0-rc2 dlls/crypt32/tests/ and
+// crates/win32-rt/src/misc/crypt32/ (LGPL-2.1-or-later).
+// Copyright 2002 Mike McCormack for CodeWeavers, 2004-2009 Juan Lang,
+// 2006 Paul Vriens, 2018 Dmitry Timoshkov, 2019 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+
+/// Unit tests covering `win32_crypt32_c`: registration contract, zero overlap
+/// with `win32_crypt32` (45) and `CryptFindLocalizedName`, `Crypt32CState`
+/// idempotent `.destroy()`, `.Unavailable` fail-closed defaults, OID info &
+/// algorithm lookups, public-key compare/length/import, RDN name matching,
+/// OID function sets & registry & SIP, `capi102` `*U` wrappers (incl. unaligned
+/// guest VAs and Win64 stack-arg dispatch), PKCS#7 `Data`/`DigestedData` &
+/// `HCRYPTMSG` lifecycle, RFC 7292 PFX export/verify roundtrip, hash-only
+/// certificate signature checks, and CMS signing/enveloping/CTL/countersign.
+namespace win32_crypt32_c
+
+priv const MOCK_CB_OID_INFO: u64 = 0x7100_0010u64
+priv const MOCK_CB_OID_FUNC: u64 = 0x7100_0020u64
+priv const MOCK_CB_CODEC_ENC: u64 = 0x7100_0030u64
+priv const MOCK_CB_CODEC_DEC: u64 = 0x7100_0040u64
+priv const MOCK_CB_CODEC_FMT: u64 = 0x7100_0050u64
+priv const MOCK_HKCU_HANDLE: u64 = 0x0000_0000_0000_2001u64
+priv const MOCK_STORE_HANDLE: u64 = 0x0000_0000_0000_3001u64
+priv const MOCK_PROV_HANDLE: u64 = 0x0000_0000_0000_4001u64
+priv const MOCK_KEY_HANDLE: u64 = 0x0000_0000_0000_5001u64
+
+priv struct MockRegVal {
+    kind: u32
+    data: Vec<u8>
+}
+
+priv struct MockHostState {
+    next_hkey: u64
+    open_keys: Map<u64, str>
+    reg_keys: Set<str>
+    reg_vals: Map<str, Map<str, MockRegVal>>
+    enum_info_count: u64
+    enum_info_stop_at: u64
+    enum_func_count: u64
+    last_capi_provider: str
+    last_capi_type: u32
+    last_import_blob_len: u32
+    last_bcrypt_blob_type: str
+    pfx_certs: Vec<PfxCertEntry>
+    store_certs: Vec<Vec<u8>>
+    allow_rsa_encrypt: bool
+    allow_capi_sign: bool
+    ecdsa_verify_rc: i32
+    last_commit_signer: u32
+    commit_count: u64
+    resolve_sip: bool
+    unreadable_va: u64
+}
+
+priv fn mock_state_new() -> MockHostState {
+    let keys: Set<str> = Set.new()
+    let _ = keys.insert("hklm")
+    let _ = keys.insert("hkcu")
+    MockHostState {
+        next_hkey: 0x0000_0000_0000_8000u64
+        open_keys: Map.new()
+        reg_keys: move keys
+        reg_vals: Map.new()
+        enum_info_count: 0u64
+        enum_info_stop_at: 0u64
+        enum_func_count: 0u64
+        last_capi_provider: ""
+        last_capi_type: 0u32
+        last_import_blob_len: 0u32
+        last_bcrypt_blob_type: ""
+        pfx_certs: []
+        store_certs: []
+        allow_rsa_encrypt: false
+        allow_capi_sign: false
+        ecdsa_verify_rc: -1
+        last_commit_signer: 0u32
+        commit_count: 0u64
+        resolve_sip: true
+        unreadable_va: 0u64
+    }
+}
+
+priv fn release_mock_host(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn mock_read_wstr_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let u = guest_read_u16_raw(va + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    let raw: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for k in 0u64..units.len() { raw.push_u16_le(units[k]) }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw)).ok() ?? ""
+}
+
+priv fn mock_key_path(m: MockHostState, h_key: u64, sub: str) -> Option<str> {
+    let base: str = if h_key == HKEY_LOCAL_MACHINE {
+        "hklm"
+    } else if h_key == MOCK_HKCU_HANDLE || h_key == 0xFFFF_FFFF_8000_0001u64 {
+        "hkcu"
+    } else {
+        match (try m.open_keys.get(h_key)).ok() {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    let sl = ascii_lower_str(sub)
+    if sl.is_empty() { return .Some(base) }
+    .Some("$base\\$sl")
+}
+
+priv fn mock_ensure_key(mut m: MockHostState, full: str) {
+    let parts = full.split("\\")
+    let acc: str = ""
+    for i in 0u64..parts.len() {
+        if i == 0u64 { acc = parts[i].clone() } else { acc = "$acc\\${parts[i]}" }
+        let _ = m.reg_keys.insert(acc.clone())
+    }
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockHostState>>): Crypt32CHost
+    needs { port_guest_mem.GuestMemSys }
+{
+    defer release_mock_host(move sh)
+
+    fn is_readable(addr: u64, len: u64) -> bool {
+        let bad = std.sync.Shared.with_mutex(sh) { m => m.unreadable_va }
+        if bad != 0u64 && addr == bad { return false }
+        default_va_accessible(addr, len)
+    }
+    fn is_writable(addr: u64, len: u64) -> bool {
+        let bad = std.sync.Shared.with_mutex(sh) { m => m.unreadable_va }
+        if bad != 0u64 && addr == bad { return false }
+        default_va_accessible(addr, len)
+    }
+    fn is_valid_callback(va: u64) -> bool {
+        va == MOCK_CB_OID_INFO || va == MOCK_CB_OID_FUNC
+            || va == MOCK_CB_CODEC_ENC || va == MOCK_CB_CODEC_DEC || va == MOCK_CB_CODEC_FMT
+    }
+    fn call_guest(fn_va: u64, args: GuestCallArgs) -> Option<u64> {
+        if fn_va == MOCK_CB_OID_INFO {
+            let cont = std.sync.Shared.with_mutex(sh) { mut m =>
+                m.enum_info_count += 1u64
+                m.enum_info_stop_at == 0u64 || m.enum_info_count < m.enum_info_stop_at
+            }
+            return .Some(if cont { 1u64 } else { 0u64 })
+        }
+        if fn_va == MOCK_CB_OID_FUNC {
+            std.sync.Shared.with_mutex(sh) { mut m => m.enum_func_count += 1u64 }
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_CODEC_ENC {
+            // (encoding, oid, info, output, pcb) -> emit 3 bytes [0xAA, 0xBB, 0xCC].
+            let out_va = args.a3
+            let sz_va = args.a4
+            let payload: [u8; 3] = [0xAAu8, 0xBBu8, 0xCCu8]
+            if out_va != 0u64 {
+                let cap = guest_read_u32_raw(sz_va) ?? 0u32
+                if cap < 3u32 {
+                    let _ = guest_write_u32_raw(sz_va, 3u32)
+                    set_last_error(ERROR_MORE_DATA)
+                    return .Some(0u64)
+                }
+                let _ = guest_write_bytes_raw(out_va, payload)
+            }
+            let _ = guest_write_u32_raw(sz_va, 3u32)
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_CODEC_DEC {
+            // (encoding, oid, encoded, cb, flags, out, pcb) -> echo 2 bytes [0x11, 0x22].
+            let out_va = args.a5
+            let sz_va = args.a6
+            let payload: [u8; 2] = [0x11u8, 0x22u8]
+            if out_va != 0u64 {
+                let _ = guest_write_bytes_raw(out_va, payload)
+            }
+            let _ = guest_write_u32_raw(sz_va, 2u32)
+            return .Some(1u64)
+        }
+        if fn_va == MOCK_CB_CODEC_FMT {
+            // (encoding, fmt_type, flags, para, oid, in, cb, out, pcb) -> UTF-16LE "OK\0".
+            let out_va = args.a7
+            let sz_va = args.a8
+            let ok_w = win32_rt_base.utf8_to_utf16le_z("OK")
+            if out_va != 0u64 {
+                let _ = guest_write_bytes_raw(out_va, ok_w)
+            }
+            let _ = guest_write_u32_raw(sz_va, ok_w.len().to_u32())
+            return .Some(1u64)
+        }
+        .None
+    }
+    fn local_alloc(_flags: u32, size: u64) -> u64 {
+        let req = if size == 0u64 { 4096u64 } else { size }
+        port_guest_mem.GuestMemSys.vm_alloc(0u64, req, port_guest_mem.PROT_RW, 0i32)
+    }
+    fn local_free(ptr: u64) {
+        if ptr != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(ptr, 4096u64)
+        }
+    }
+    fn resolve_builtin_va(dll: str, symbol: str) -> Option<u64> {
+        let ok = std.sync.Shared.with_mutex(sh) { m => m.resolve_sip }
+        if !ok { return .None }
+        if ascii_eq_ignore_case(dll, "crypt32.dll") && symbol.starts_with("CryptSIP") {
+            return .Some(0xFFFF_4000_1300_0000u64 + symbol.len() * 16u64)
+        }
+        if ascii_eq_ignore_case(dll, "wintrust.dll") {
+            return .Some(0xFFFF_4000_1300_0800u64 + symbol.len() * 16u64)
+        }
+        .None
+    }
+
+    fn reg_open_current_user(_sam: u32, out_hkey_va: u64) -> u32 {
+        let _ = guest_write_u64_raw(out_hkey_va, MOCK_HKCU_HANDLE)
+        ERROR_SUCCESS
+    }
+    fn reg_close_key(h_key: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.open_keys.remove(h_key)
+        }
+        ERROR_SUCCESS
+    }
+    fn reg_create_key_ex_w(args: RegCreateArgs) -> u32 {
+        let sub = mock_read_wstr_z(args.sub_key_va)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(full) = mock_key_path(m, args.h_key, sub) else {
+                return ERROR_INVALID_HANDLE
+            }
+            let existed = m.reg_keys.contains(full)
+            mock_ensure_key(mut m, full)
+            let h = m.next_hkey
+            m.next_hkey += 4u64
+            m.open_keys.insert(h, full)
+            let _ = guest_write_u64_raw(args.out_key_va, h)
+            if args.out_disp_va != 0u64 {
+                let _ = guest_write_u32_raw(args.out_disp_va, if existed { 2u32 } else { 1u32 })
+            }
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_open_key_ex_w(
+        h_key: u64, sub_key_va: u64, _options: u32, _sam: u32, out_key_va: u64,
+    ) -> u32 {
+        let sub = mock_read_wstr_z(sub_key_va)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(full) = mock_key_path(m, h_key, sub) else {
+                return ERROR_INVALID_HANDLE
+            }
+            if !m.reg_keys.contains(full) { return ERROR_FILE_NOT_FOUND }
+            let h = m.next_hkey
+            m.next_hkey += 4u64
+            m.open_keys.insert(h, full)
+            let _ = guest_write_u64_raw(out_key_va, h)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_delete_key_w(h_key: u64, sub_key_va: u64) -> u32 {
+        let sub = mock_read_wstr_z(sub_key_va)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(full) = mock_key_path(m, h_key, sub) else {
+                return ERROR_INVALID_HANDLE
+            }
+            if !m.reg_keys.contains(full) { return ERROR_FILE_NOT_FOUND }
+            let _ = m.reg_keys.remove(full)
+            let _ = m.reg_vals.remove(full)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_delete_value_w(h_key: u64, value_name_va: u64) -> u32 {
+        let vn = ascii_lower_str(mock_read_wstr_z(value_name_va))
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(full) = mock_key_path(m, h_key, "") else {
+                return ERROR_INVALID_HANDLE
+            }
+            let .Some(bucket) = m.reg_vals.remove(full) else { return ERROR_FILE_NOT_FOUND }
+            let had = bucket.remove(vn).is_some()
+            m.reg_vals.insert(full, move bucket)
+            if had { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_query_value_ex_w(
+        h_key: u64, value_name_va: u64, type_va: u64, data_va: u64, cb_data_va: u64,
+    ) -> u32 {
+        let vn = ascii_lower_str(mock_read_wstr_z(value_name_va))
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(full) = mock_key_path(m, h_key, "") else {
+                return ERROR_INVALID_HANDLE
+            }
+            let .Some(bucket) = m.reg_vals.get_view(full) else { return ERROR_FILE_NOT_FOUND }
+            let .Some(rv) = bucket.get_view(vn) else { return ERROR_FILE_NOT_FOUND }
+            if type_va != 0u64 { let _ = guest_write_u32_raw(type_va, rv.kind) }
+            let need = rv.data.len().to_u32()
+            if cb_data_va != 0u64 {
+                if data_va != 0u64 {
+                    let cap = guest_read_u32_raw(cb_data_va) ?? 0u32
+                    let _ = guest_write_u32_raw(cb_data_va, need)
+                    if cap < need { return ERROR_MORE_DATA }
+                    let _ = guest_write_bytes_raw(data_va, rv.data)
+                } else {
+                    let _ = guest_write_u32_raw(cb_data_va, need)
+                }
+            }
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_set_value_ex_w(
+        h_key: u64, value_name_va: u64, _reserved: u32, value_type: u32, data_va: u64, cb_data: u32,
+    ) -> u32 {
+        let vn = ascii_lower_str(mock_read_wstr_z(value_name_va))
+        let bytes = if cb_data == 0u32 || data_va == 0u64 {
+            []
+        } else {
+            guest_read_bytes_raw(data_va, cb_data.to_u64()) ?? []
+        }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(full) = mock_key_path(m, h_key, "") else {
+                return ERROR_INVALID_HANDLE
+            }
+            let bucket = match m.reg_vals.remove(full) {
+                .Some(b) => move b
+                .None => Map.new()
+            }
+            bucket.insert(vn, MockRegVal { kind: value_type, data: move bytes })
+            m.reg_vals.insert(full, move bucket)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_enum_value_w(args: RegEnumValueArgs) -> u32 {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(full) = mock_key_path(m, args.h_key, "") else {
+                return ERROR_INVALID_HANDLE
+            }
+            let .Some(bucket) = m.reg_vals.get_view(full) else { return ERROR_NO_MORE_ITEMS }
+            let keys = bucket.keys_view()
+            let idx = args.index.to_u64()
+            if idx >= keys.len() { return ERROR_NO_MORE_ITEMS }
+            let nm = keys[idx]
+            let nm_w = win32_rt_base.utf8_to_utf16le_z(nm)
+            let cap_cch = guest_read_u32_raw(args.cch_name_va) ?? 0u32
+            let need_cch = (nm_w.len() / 2u64).to_u32()
+            if cap_cch < need_cch {
+                let _ = guest_write_u32_raw(args.cch_name_va, need_cch - 1u32)
+                return ERROR_MORE_DATA
+            }
+            let _ = guest_write_bytes_raw(args.name_va, nm_w)
+            let _ = guest_write_u32_raw(args.cch_name_va, need_cch - 1u32)
+            let .Some(rv) = bucket.get_view(nm) else { return ERROR_NO_MORE_ITEMS }
+            if args.type_va != 0u64 { let _ = guest_write_u32_raw(args.type_va, rv.kind) }
+            if args.cb_data_va != 0u64 {
+                let need = rv.data.len().to_u32()
+                if args.data_va != 0u64 {
+                    let cap = guest_read_u32_raw(args.cb_data_va) ?? 0u32
+                    let _ = guest_write_u32_raw(args.cb_data_va, need)
+                    if cap < need { return ERROR_MORE_DATA }
+                    let _ = guest_write_bytes_raw(args.data_va, rv.data)
+                } else {
+                    let _ = guest_write_u32_raw(args.cb_data_va, need)
+                }
+            }
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_enum_key_ex_w(h_key: u64, index: u32, name_va: u64, cch_name_va: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(full) = mock_key_path(m, h_key, "") else {
+                return ERROR_INVALID_HANDLE
+            }
+            let prefix = "$full\\"
+            let all = m.reg_keys.items_view()
+            let children: Vec<str> = []
+            for i in 0u64..all.len() {
+                let k = all[i]
+                if k.starts_with(prefix) {
+                    let rest = k[prefix.len()..k.len()].clone()
+                    if !rest.contains("\\") && !rest.is_empty() {
+                        children.push(rest)
+                    }
+                }
+            }
+            let idx = index.to_u64()
+            if idx >= children.len() { return ERROR_NO_MORE_ITEMS }
+            let cw = win32_rt_base.utf8_to_utf16le_z(children[idx])
+            let cap = guest_read_u32_raw(cch_name_va) ?? 0u32
+            let need = (cw.len() / 2u64).to_u32()
+            if cap < need { return ERROR_MORE_DATA }
+            let _ = guest_write_bytes_raw(name_va, cw)
+            let _ = guest_write_u32_raw(cch_name_va, need - 1u32)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_query_info_key_w(args: RegQueryInfoArgs) -> u32 {
+        std.sync.Shared.with_mutex(sh) { m =>
+            let .Some(full) = mock_key_path(m, args.h_key, "") else {
+                return ERROR_INVALID_HANDLE
+            }
+            let val_cnt: u32 = match m.reg_vals.get_view(full) {
+                .Some(b) => b.len().to_u32()
+                .None => 0u32
+            }
+            if args.sub_keys_va != 0u64 { let _ = guest_write_u32_raw(args.sub_keys_va, 0u32) }
+            if args.max_sub_key_va != 0u64 { let _ = guest_write_u32_raw(args.max_sub_key_va, 0u32) }
+            if args.max_class_va != 0u64 { let _ = guest_write_u32_raw(args.max_class_va, 0u32) }
+            if args.values_va != 0u64 { let _ = guest_write_u32_raw(args.values_va, val_cnt) }
+            if args.max_val_name_va != 0u64 { let _ = guest_write_u32_raw(args.max_val_name_va, 16u32) }
+            if args.max_val_len_va != 0u64 { let _ = guest_write_u32_raw(args.max_val_len_va, 64u32) }
+            if args.sec_desc_va != 0u64 { let _ = guest_write_u32_raw(args.sec_desc_va, 0u32) }
+            if args.last_write_va != 0u64 { let _ = guest_write_u64_raw(args.last_write_va, 0x1122_3344_5566_7788u64) }
+            if args.cch_class_va != 0u64 {
+                if args.class_va != 0u64 {
+                    let _ = guest_write_u32_raw(args.cch_class_va, 0u32)
+                }
+            }
+            ERROR_SUCCESS
+        }
+    }
+
+    fn crypt_enum_providers_w(
+        index: u32, _flags: u32, prov_type_va: u64, name_va: u64, cb_name_va: u64,
+    ) -> (i32, u32) {
+        if index > 0u32 { return (WIN32_FALSE, ERROR_NO_MORE_ITEMS) }
+        let _ = guest_write_u32_raw(prov_type_va, 24u32)
+        let nw = win32_rt_base.utf8_to_utf16le_z("MockCSP")
+        let need = nw.len().to_u32()
+        if name_va != 0u64 {
+            let cap = guest_read_u32_raw(cb_name_va) ?? 0u32
+            let _ = guest_write_u32_raw(cb_name_va, need)
+            if cap < need { return (WIN32_FALSE, ERROR_MORE_DATA) }
+            let _ = guest_write_bytes_raw(name_va, nw)
+        } else {
+            let _ = guest_write_u32_raw(cb_name_va, need)
+        }
+        (WIN32_TRUE, ERROR_SUCCESS)
+    }
+    fn crypt_set_provider_w(name_va: u64, prov_type: u32) -> (i32, u32) {
+        let nm = mock_read_wstr_z(name_va)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_capi_provider = nm
+            m.last_capi_type = prov_type
+        }
+        (WIN32_TRUE, ERROR_SUCCESS)
+    }
+    fn crypt_sign_hash_w(
+        _h_hash: u64, _key_spec: u32, _desc_va: u64, _flags: u32, sig_va: u64, sig_len_va: u64,
+    ) -> (i32, u32) {
+        let sig: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        if sig_va != 0u64 {
+            let cap = guest_read_u32_raw(sig_len_va) ?? 0u32
+            let _ = guest_write_u32_raw(sig_len_va, 4u32)
+            if cap < 4u32 { return (WIN32_FALSE, ERROR_MORE_DATA) }
+            let _ = guest_write_bytes_raw(sig_va, sig)
+        } else {
+            let _ = guest_write_u32_raw(sig_len_va, 4u32)
+        }
+        (WIN32_TRUE, ERROR_SUCCESS)
+    }
+    fn crypt_verify_signature_w(
+        _h_hash: u64, sig_va: u64, sig_len: u32, _h_pub_key: u64, _desc_va: u64, _flags: u32,
+    ) -> (i32, u32) {
+        if sig_len == 4u32 && (guest_read_u32_raw(sig_va) ?? 0u32) == 0xEFBE_ADDEu32 {
+            (WIN32_TRUE, ERROR_SUCCESS)
+        } else {
+            (WIN32_FALSE, NTE_BAD_SIGNATURE)
+        }
+    }
+    fn crypt_get_prov_param_name(h_prov: u64) -> (i32, u32) {
+        if h_prov == MOCK_PROV_HANDLE { (WIN32_TRUE, ERROR_SUCCESS) }
+        else { (WIN32_FALSE, ERROR_INVALID_HANDLE) }
+    }
+    fn crypt_import_key(
+        h_prov: u64, _blob_va: u64, blob_len: u32, out_key_va: u64,
+    ) -> (i32, u32) {
+        if h_prov != MOCK_PROV_HANDLE { return (WIN32_FALSE, ERROR_INVALID_HANDLE) }
+        std.sync.Shared.with_mutex(sh) { mut m => m.last_import_blob_len = blob_len }
+        let _ = guest_write_u64_raw(out_key_va, MOCK_KEY_HANDLE)
+        (WIN32_TRUE, ERROR_SUCCESS)
+    }
+    fn bcrypt_import_key_pair(
+        _alg_handle: u64, blob_type: str, _blob: [u8],
+    ) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.last_bcrypt_blob_type = blob_type.clone() }
+        .Ok(MOCK_KEY_HANDLE + 16u64)
+    }
+    fn cert_acquire_signing_key(_cert_ctx_va: u64) -> Result<SigningKeyRef, u32> {
+        let ok = std.sync.Shared.with_mutex(sh) { m => m.allow_capi_sign }
+        if !ok { return .Err(ERROR_NOT_SUPPORTED) }
+        .Ok(SigningKeyRef { h_prov: MOCK_PROV_HANDLE, key_spec: 1u32, caller_free: false })
+    }
+    fn crypt_release_context(_h_prov: u64) {}
+    fn capi_key_is_rsa(h_prov: u64, _key_spec: u32) -> Result<bool, u32> {
+        if h_prov == MOCK_PROV_HANDLE { .Ok(true) } else { .Err(ERROR_INVALID_HANDLE) }
+    }
+    fn capi_sign_bytes(
+        h_prov: u64, _key_spec: u32, _sig_oid: str, _data: [u8],
+    ) -> Result<Vec<u8>, u32> {
+        let ok = std.sync.Shared.with_mutex(sh) { m => m.allow_capi_sign }
+        if !ok || h_prov != MOCK_PROV_HANDLE { return .Err(ERROR_NOT_SUPPORTED) }
+        let sig: Vec<u8> = [0x51u8, 0x52u8, 0x53u8, 0x54u8]
+        .Ok(move sig)
+    }
+
+    fn create_cert_context_from_der(_der: [u8]) -> u64 { 0u64 }
+    fn free_cert_context(_ctx_va: u64) {}
+    fn store_open_memory() -> u64 { MOCK_STORE_HANDLE }
+    fn store_add_encoded_cert(_h_store: u64, _encoding: u32, _der: [u8], _disp: u32) -> bool { true }
+    fn store_close(_h_store: u64) {}
+    fn store_certs_der(h_store: u64) -> Result<Vec<Vec<u8>>, u32> {
+        if h_store != MOCK_STORE_HANDLE { return .Err(ERROR_INVALID_HANDLE) }
+        std.sync.Shared.with_mutex(sh) { m =>
+            let out: Vec<Vec<u8>> = []
+            for i in 0u64..m.store_certs.len() { out.push(vec_from_slice(m.store_certs[i])) }
+            .Ok(move out)
+        }
+    }
+    fn store_pfx_certs(h_store: u64, _flags: u32) -> Result<Vec<PfxCertEntry>, u32> {
+        if h_store != MOCK_STORE_HANDLE { return .Err(ERROR_INVALID_HANDLE) }
+        std.sync.Shared.with_mutex(sh) { m =>
+            let out: Vec<PfxCertEntry> = []
+            for i in 0u64..m.pfx_certs.len() {
+                let fr: Option<Vec<u8>> = match m.pfx_certs[i].friendly_name_utf16le {
+                    .Some(f) => .Some(vec_from_slice(f))
+                    .None => .None
+                }
+                out.push(PfxCertEntry { der: vec_from_slice(m.pfx_certs[i].der), friendly_name_utf16le: move fr })
+            }
+            .Ok(move out)
+        }
+    }
+    fn msg_snapshot_decoded(_h_msg: u64) -> Result<ExternalDecodedMsg, u32> {
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn msg_commit_countersign(commit: CountersignCommit) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_commit_signer = commit.signer_index
+            m.commit_count += 1u64
+        }
+        ERROR_SUCCESS
+    }
+    fn verify_asymmetric_signature(_req: AsymmetricVerifyReq) -> i32 {
+        std.sync.Shared.with_mutex(sh) { m => m.ecdsa_verify_rc }
+    }
+    fn encrypt_3des_cbc(_key: [u8], _iv: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+    fn rsa_encrypt_pkcs1(_n_be: [u8], _e_be: [u8], plain: [u8]) -> Option<Vec<u8>> {
+        let ok = std.sync.Shared.with_mutex(sh) { m => m.allow_rsa_encrypt }
+        if !ok { return .None }
+        let out = Vec.with_capacity(plain.len() + 2u64)
+        out.push_byte(0x7Fu8)
+        vec_push_slice(mut out, plain)
+        out.push_byte(0xEEu8)
+        .Some(move out)
+    }
+}
+
+priv fn alloc_test_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, 65_536u64, port_guest_mem.PROT_RW, 0i32)
+    assert va != 0u64
+    va
+}
+
+priv fn free_test_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    assert port_guest_mem.GuestMemSys.vm_free(va, 65_536u64) == 0
+}
+
+priv fn read_cstr_test(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    let raw: Vec<u8> = []
+    for i in 0u64..512u64 {
+        let b = guest_read_u8_raw(va + i) ?? 0u8
+        if b == 0u8 { break }
+        raw.push_byte(b)
+    }
+    (try std.text.from_utf8(raw)).ok() ?? ""
+}
+
+test "registration_contract_and_zero_overlap" {
+    assert DISPATCH_BASE == 0xFFFF_4000_1500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 64u64
+    assert DISPATCH_END == DISPATCH_BASE + 64u64 * 16u64
+    assert DISPATCH_END <= DISPATCH_BAND_LIMIT
+    assert data_exports().is_empty()
+    assert export_name_by_id(64u32) == .None
+    assert export_token(64u32) == .None
+    assert !is_export_va(DISPATCH_BASE - 16u64)
+    assert !is_export_va(DISPATCH_BASE + 1u64)
+    assert !is_export_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    // ASCII-sorted, unique, bidirectional, zero ordinals, excludes CryptFindLocalizedName (0x13).
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let nm = export_name_by_id(id) ?? ""
+        assert !nm.is_empty()
+        assert nm != "CryptFindLocalizedName"
+        assert export_id_by_name(nm) == .Some(id)
+        assert ordinal_for_id(id) == .None
+        let va = export_token(id) ?? 0u64
+        assert va == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        if i > 0u64 {
+            let prev = export_name_by_id((i - 1u64).to_u32()) ?? ""
+            assert prev < nm
+        }
+    }
+
+    // Band validation errors leave registry untouched.
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+    assert bad.builtin_count() == 0u64
+
+    // Pre-seed all 45 existing win32_crypt32 exports; verify zero overlap.
+    let existing: [str; 45] = [
+        "CryptStringToBinaryA", "CryptStringToBinaryW", "CryptBinaryToStringA", "CryptBinaryToStringW",
+        "CertOpenStore", "CertOpenSystemStoreA", "CertOpenSystemStoreW", "CertCloseStore",
+        "CertAddEncodedCertificateToStore", "CertAddCertificateContextToStore", "CertDeleteCertificateFromStore",
+        "CertCreateCertificateContext", "CertDuplicateCertificateContext", "CertFreeCertificateContext",
+        "CertEnumCertificatesInStore", "CertFindCertificateInStore", "CertGetNameStringA", "CertGetNameStringW",
+        "CertGetCertificateChain", "CertFreeCertificateChain", "CertVerifyCertificateChainPolicy",
+        "CryptProtectData", "CryptUnprotectData", "CertGetCertificateContextProperty",
+        "CertSetCertificateContextProperty", "CertEnumCertificateContextProperties", "CryptQueryObject",
+        "CryptMsgOpenToDecode", "CryptMsgUpdate", "CryptMsgGetParam", "CryptMsgClose",
+        "CertFindExtension", "CertNameToStrA", "CertNameToStrW", "CertStrToNameA", "CertStrToNameW",
+        "CertGetEnhancedKeyUsage", "CertControlStore", "CryptDecodeObject", "CryptDecodeObjectEx",
+        "CryptEncodeObjectEx", "PFXImportCertStore", "CertCreateCertificateChainEngine",
+        "CertFreeCertificateChainEngine", "CertCompareIntegerBlob",
+    ]
+    let reg = win32_abi_core.DllRegistry.new()
+    let sentinel = 0xBEEF_0000u64
+    for i in 0u64..45u64 {
+        reg.register_export(DLL_CRYPT32, .Name(existing[i].clone()), .FnPtr(sentinel + i))
+    }
+    register_exports(mut reg)
+    assert reg.builtin_count() == 45u64 + 64u64
+    for i in 0u64..45u64 {
+        assert (try reg.resolve_name(DLL_CRYPT32, existing[i])).ok() == .Some(.FnPtr(sentinel + i))
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let nm = export_name_by_id(i.to_u32()) ?? ""
+        let va = export_token(i.to_u32()) ?? 0u64
+        assert (try reg.resolve_name(DLL_CRYPT32, nm)).ok() == .Some(.FnPtr(va))
+    }
+}
+
+test "state_lifecycle_and_unavailable_fail_closed" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = new()
+        assert !st.is_destroyed()
+        let page = alloc_test_page()
+        defer free_test_page(page)
+
+        // Dispatch before destroy works; .Unavailable fails closed for host-backed ops.
+        let alg_va = export_token(0u32) ?? 0u64 // CertAlgIdToOID
+        let oid_ptr = dispatch_va(mut st, alg_va, Win64Args { rcx: 0x0000_800Cu64 }) ?? 0u64
+        assert oid_ptr != 0u64
+        assert read_cstr_test(oid_ptr) == "2.16.840.1.101.3.4.2.1"
+
+        // RegDeleteValueU returns ERROR_NOT_SUPPORTED when .Unavailable.
+        let del_va = export_token(export_id_by_name("RegDeleteValueU") ?? 0u32) ?? 0u64
+        let rc = dispatch_va(mut st, del_va, Win64Args { rcx: HKEY_LOCAL_MACHINE, rdx: 0u64 }) ?? 0u64
+        assert rc == ERROR_NOT_SUPPORTED.to_u64()
+
+        // Unknown VA returns .None.
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args {}) == .None
+
+        // Idempotent destroy; dispatch returns .None afterwards.
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, alg_va, Win64Args { rcx: 0x0000_800Cu64 }) == .None
+        provide { Crypt32CHost.Unavailable } {
+            assert crypt_msg_open_to_encode(mut st, PKCS_7_ASN_ENCODING, 0u32, CMSG_DATA, 0u64, 0u64, 0u64) == 0u64
+            assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_HANDLE
+        }
+    }
+}
+
+test "oid_info_lookup_and_enum_and_pubkey" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_view = sh.share()
+        defer release_mock_host(move sh_view)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy()
+            let page = alloc_test_page()
+            defer free_test_page(page)
+
+            // CertAlgIdToOID / CertOIDToAlgId roundtrip for SHA-256 (0x800C) and RSA (0xA400).
+            let sha_oid_va = cert_alg_id_to_oid(mut st, 0x0000_800Cu32)
+            assert read_cstr_test(sha_oid_va) == "2.16.840.1.101.3.4.2.1"
+            assert cert_oid_to_alg_id(mut st, sha_oid_va) == 0x0000_800Cu32
+            assert cert_alg_id_to_oid(mut st, 0xDEADu32) == 0u64
+            let unk_va = heap_alloc_cstr_z(mut st, "1.2.3.4.5.6.7.8.9")
+            assert cert_oid_to_alg_id(mut st, unk_va) == 0u32
+
+            // CryptFindOIDInfo by OID (1), NAME (2), ALGID (3), SIGN (4), CNG_ALGID (5), CNG_SIGN (6).
+            let info_oid = crypt_find_oid_info(mut st, 1u32, sha_oid_va, 0u32)
+            assert info_oid != 0u64
+            assert (guest_read_u32_raw(info_oid + 28u64) ?? 0u32) == 0x0000_800Cu32
+            let sha_name_va = heap_alloc_wstr_z(mut st, "sha256")
+            assert crypt_find_oid_info(mut st, 2u32, sha_name_va, 1u32) == info_oid
+            let alg_buf = page + 0x10u64
+            let _ = guest_write_u32_raw(alg_buf, 0x0000_800Cu32)
+            assert crypt_find_oid_info(mut st, 3u32, alg_buf, 1u32) == info_oid
+            let cng_va = heap_alloc_wstr_z(mut st, "SHA256")
+            assert crypt_find_oid_info(mut st, 5u32, cng_va, 0u32) != 0u64
+            // Group mismatch returns null.
+            assert crypt_find_oid_info(mut st, 1u32, sha_oid_va, 2u32) == 0u64
+
+            // CryptEnumOIDInfo with early stop at 3 entries.
+            std.sync.Shared.with_mutex(sh_view) { mut m => m.enum_info_stop_at = 3u64 }
+            assert crypt_enum_oid_info(mut st, 1u32, 0u32, 0u64, MOCK_CB_OID_INFO) == WIN32_FALSE
+            let seen = std.sync.Shared.with_mutex(sh_view) { m => m.enum_info_count }
+            assert seen == 3u64
+
+            // Build a 1024-bit RSA PKCS#1 RSAPublicKey DER (modulus = 0x80 || 127 zeros, e = 65537).
+            let mod_be = Vec.zeroed_u8(128u64)
+            mod_be[0] = 0x80u8
+            let exp_be: [u8; 3] = [0x01u8, 0x00u8, 0x01u8]
+            let rsa_parts: Vec<Vec<u8>> = [encode_der_uint_be(mod_be), encode_der_uint_be(exp_be)]
+            let rsa_der = der_seq(rsa_parts)
+            let rsa_der_va = page + 0x200u64
+            let _ = guest_write_bytes_raw(rsa_der_va, rsa_der)
+            let rsa_oid_va = heap_alloc_cstr_z(mut st, "1.2.840.113549.1.1.1")
+            let spki1 = page + 0x100u64
+            let _ = guest_write_u64_raw(spki1, rsa_oid_va)
+            let _ = guest_write_u32_raw(spki1 + 8u64, 0u32)
+            let _ = guest_write_u64_raw(spki1 + 16u64, 0u64)
+            let _ = guest_write_u32_raw(spki1 + 24u64, rsa_der.len().to_u32())
+            let _ = guest_write_u64_raw(spki1 + 32u64, rsa_der_va)
+            let _ = guest_write_u32_raw(spki1 + 40u64, 0u32)
+            assert cert_compare_public_key_info(X509_ASN_ENCODING, spki1, spki1) == WIN32_TRUE
+            assert cert_get_public_key_length(X509_ASN_ENCODING, spki1) == 1024u32
+
+            // CryptImportPublicKeyInfo (CAPI) and CryptImportPublicKeyInfoEx2 (CNG).
+            let hkey_out = page + 0x400u64
+            assert crypt_import_public_key_info(mut st, MOCK_PROV_HANDLE, X509_ASN_ENCODING, spki1, hkey_out) == WIN32_TRUE
+            assert (guest_read_u64_raw(hkey_out) ?? 0u64) == MOCK_KEY_HANDLE
+            let hkey_out2 = page + 0x408u64
+            assert crypt_import_public_key_info_ex2(X509_ASN_ENCODING, spki1, 0u32, 0u64, hkey_out2) == WIN32_TRUE
+            assert (guest_read_u64_raw(hkey_out2) ?? 0u64) == MOCK_KEY_HANDLE + 16u64
+            let bt = std.sync.Shared.with_mutex(sh_view) { m => m.last_bcrypt_blob_type.clone() }
+            assert bt == "RSAPUBLICBLOB"
+
+            // Invalid encoding fails.
+            assert cert_get_public_key_length(0u32, spki1) == 0u32
+        }
+    }
+}
+
+test "rdn_name_matching" {
+    provide { port_guest_mem.GuestMemSys, Crypt32CHost.Unavailable } {
+        let st = new()
+        defer st.destroy()
+        let page = alloc_test_page()
+        defer free_test_page(page)
+
+        // Build X.509 Name: SEQUENCE { SET { SEQ { CN(2.5.4.3), UTF8String "TestHost" } } }.
+        let cn_oid: [u8; 3] = [0x55u8, 0x04u8, 0x03u8]
+        let cn_val = std.bytes.of_str("TestHost")
+        let atv_parts: Vec<Vec<u8>> = [der_oid(cn_oid), encode_der_tlv(0x0Cu8, cn_val)]
+        let rdn_set = encode_der_tlv(0x31u8, der_seq(atv_parts))
+        let name_der = encode_der_tlv(0x30u8, rdn_set)
+        let name_va = page + 0x100u64
+        let _ = guest_write_bytes_raw(name_va, name_der)
+        let name_blob = page + 0x10u64
+        let _ = guest_write_u32_raw(name_blob, name_der.len().to_u32())
+        let _ = guest_write_u64_raw(name_blob + 8u64, name_va)
+
+        let oid_va = heap_alloc_cstr_z(mut st, "2.5.4.3")
+        let want_w = win32_rt_base.utf8_to_utf16le("testhost")
+        let want_w_va = page + 0x200u64
+        let _ = guest_write_bytes_raw(want_w_va, want_w)
+        let attr_va = page + 0x30u64
+        let _ = guest_write_u64_raw(attr_va, oid_va)
+        let _ = guest_write_u32_raw(attr_va + 8u64, 0u32) // any value type
+        let _ = guest_write_u32_raw(attr_va + 16u64, want_w.len().to_u32())
+        let _ = guest_write_u64_raw(attr_va + 24u64, want_w_va)
+        let rdn_va = page + 0x60u64
+        let _ = guest_write_u32_raw(rdn_va, 1u32)
+        let _ = guest_write_u64_raw(rdn_va + 8u64, attr_va)
+
+        // Unicode case-sensitive fails, Unicode case-insensitive succeeds.
+        assert cert_is_rdn_attrs_in_certificate_name(X509_ASN_ENCODING, 1u32, name_blob, rdn_va) == WIN32_FALSE
+        assert win32_rt_base.tls_get_last_error() == CRYPT_E_NO_MATCH
+        assert cert_is_rdn_attrs_in_certificate_name(X509_ASN_ENCODING, 3u32, name_blob, rdn_va) == WIN32_TRUE
+        // Unknown flag -> E_INVALIDARG.
+        assert cert_is_rdn_attrs_in_certificate_name(X509_ASN_ENCODING, 4u32, name_blob, rdn_va) == WIN32_FALSE
+    }
+}
+
+test "oid_sets_registry_sip_and_codecs" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_view = sh.share()
+        defer release_mock_host(move sh_view)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy()
+            let page = alloc_test_page()
+            defer free_test_page(page)
+
+            // OID function set init (case-insensitive idempotent), install (append & prepend), get, free.
+            let enc_name = heap_alloc_cstr_z(mut st, "CryptDllEncodeObject")
+            let h1 = crypt_init_oid_function_set(mut st, enc_name, 0u32)
+            let enc_name_lo = heap_alloc_cstr_z(mut st, "cryptdllencodeobject")
+            let h2 = crypt_init_oid_function_set(mut st, enc_name_lo, 0u32)
+            assert h1 != 0u64 && h1 == h2
+
+            let oid_va = heap_alloc_cstr_z(mut st, "1.3.6.1.4.1.99999.1")
+            let entries = page + 0x100u64
+            let _ = guest_write_u64_raw(entries, oid_va)
+            let _ = guest_write_u64_raw(entries + 8u64, MOCK_CB_CODEC_ENC)
+            assert crypt_install_oid_function_address(mut st, 0u64, X509_ASN_ENCODING, enc_name, 1u32, entries, 0u32) == WIN32_TRUE
+            // Bad flag rejected.
+            assert crypt_install_oid_function_address(mut st, 0u64, X509_ASN_ENCODING, enc_name, 1u32, entries, 2u32) == WIN32_FALSE
+
+            let fn_out = page + 0x120u64
+            let ref_out = page + 0x128u64
+            assert crypt_get_oid_function_address(mut st, h1, X509_ASN_ENCODING, oid_va, 0u32, fn_out, ref_out) == WIN32_TRUE
+            assert (guest_read_u64_raw(fn_out) ?? 0u64) == MOCK_CB_CODEC_ENC
+            // Installed function addresses return a NULL *phFuncAddr (freed trivially as a no-op).
+            let href = guest_read_u64_raw(ref_out) ?? 1u64
+            assert href == 0u64
+            assert crypt_free_oid_function_address(mut st, href, 0u32) == WIN32_TRUE
+            // DLL-resolved WINTRUST.DLL entry returns a non-null handle; second free rejects it.
+            assert crypt_get_oid_function_address(mut st, h1, X509_ASN_ENCODING, 2000u64, 0u32, fn_out, ref_out) == WIN32_TRUE
+            let href_wt = guest_read_u64_raw(ref_out) ?? 0u64
+            assert href_wt != 0u64
+            assert crypt_free_oid_function_address(mut st, href_wt, 0u32) == WIN32_TRUE
+            assert crypt_free_oid_function_address(mut st, href_wt, 0u32) == WIN32_FALSE
+
+            // Cross-slice oid_encode / oid_decode / oid_format invoke installed callbacks.
+            let enc_buf = page + 0x200u64
+            let enc_sz = page + 0x210u64
+            let _ = guest_write_u32_raw(enc_sz, 16u32)
+            assert oid_encode(mut st, false, X509_ASN_ENCODING, oid_va, page, 0u32, 0u64, enc_buf, enc_sz) == .Some(WIN32_TRUE)
+            assert (guest_read_u32_raw(enc_sz) ?? 0u32) == 3u32
+            assert (guest_read_u8_raw(enc_buf) ?? 0u8) == 0xAAu8
+
+            let dec_name = heap_alloc_cstr_z(mut st, "CryptDllDecodeObject")
+            let _ = guest_write_u64_raw(entries + 8u64, MOCK_CB_CODEC_DEC)
+            assert crypt_install_oid_function_address(mut st, 0u64, X509_ASN_ENCODING, dec_name, 1u32, entries, 0u32) == WIN32_TRUE
+            let _ = guest_write_u32_raw(enc_sz, 16u32)
+            assert oid_decode(mut st, X509_ASN_ENCODING, oid_va, enc_buf, 3u32, 0u32, 0u64, enc_buf + 4u64, enc_sz) == .Some(WIN32_TRUE)
+            assert (guest_read_u32_raw(enc_sz) ?? 0u32) == 2u32
+
+            let fmt_name = heap_alloc_cstr_z(mut st, "CryptDllFormatObject")
+            let _ = guest_write_u64_raw(entries + 8u64, MOCK_CB_CODEC_FMT)
+            assert crypt_install_oid_function_address(mut st, 0u64, X509_ASN_ENCODING, fmt_name, 1u32, entries, 0u32) == WIN32_TRUE
+            let _ = guest_write_u32_raw(enc_sz, 16u32)
+            assert oid_format(st, X509_ASN_ENCODING, 0u32, 0u32, 0u64, oid_va, enc_buf, 3u32, enc_buf + 8u64, enc_sz) == .Some(WIN32_TRUE)
+            assert mock_read_wstr_z(enc_buf + 8u64) == "OK"
+
+            // Builtin WINTRUST.DLL CryptGetOIDFunctionValue + CryptEnumOIDFunction.
+            let field_dll = heap_alloc_wstr_z(mut st, "Dll")
+            let vt_va = page + 0x240u64
+            let val_va = page + 0x250u64
+            let vsz_va = page + 0x244u64
+            let _ = guest_write_u32_raw(vsz_va, 64u32)
+            // SPC_INDIRECT_DATA_OBJID (#2000).
+            assert crypt_get_oid_function_value(mut st, X509_ASN_ENCODING, enc_name, 2000u64, field_dll, vt_va, val_va, vsz_va) == WIN32_TRUE
+            assert mock_read_wstr_z(val_va) == "WINTRUST.DLL"
+            assert crypt_enum_oid_function(mut st, X509_ASN_ENCODING, enc_name, 2000u64, 0u32, 0u64, MOCK_CB_OID_FUNC) == WIN32_TRUE
+            let fc = std.sync.Shared.with_mutex(sh_view) { m => m.enum_func_count }
+            assert fc >= 1u64
+
+            // Registry OID function & default DLL list roundtrip.
+            let custom_dll = heap_alloc_wstr_z(mut st, "custom_oid.dll")
+            let custom_fn = heap_alloc_cstr_z(mut st, "MyEncode")
+            let reg_oid = heap_alloc_cstr_z(mut st, "1.3.6.1.4.1.99999.2")
+            assert crypt_register_oid_function(mut st, X509_ASN_ENCODING, enc_name, reg_oid, custom_dll, custom_fn) == WIN32_TRUE
+            let _ = guest_write_u32_raw(vsz_va, 64u32)
+            assert crypt_get_oid_function_value(mut st, X509_ASN_ENCODING, enc_name, reg_oid, field_dll, vt_va, val_va, vsz_va) == WIN32_TRUE
+            assert mock_read_wstr_z(val_va) == "custom_oid.dll"
+            let extra_field = heap_alloc_wstr_z(mut st, "CustomTag")
+            let dw_va = page + 0x290u64
+            let _ = guest_write_u32_raw(dw_va, 42u32)
+            assert crypt_set_oid_function_value(mut st, X509_ASN_ENCODING, enc_name, reg_oid, extra_field, 4u32, dw_va, 4u32) == WIN32_TRUE
+            assert crypt_unregister_oid_function(mut st, X509_ASN_ENCODING, enc_name, reg_oid) == WIN32_TRUE
+
+            assert crypt_register_default_oid_function(mut st, X509_ASN_ENCODING, enc_name, 0u32, custom_dll) == WIN32_TRUE
+            let list_sz = page + 0x294u64
+            let _ = guest_write_u32_raw(list_sz, 64u32)
+            assert crypt_get_default_oid_dll_list(mut st, h1, X509_ASN_ENCODING, page + 0x300u64, list_sz) == WIN32_TRUE
+            assert crypt_unregister_default_oid_function(mut st, X509_ASN_ENCODING, enc_name, custom_dll) == WIN32_TRUE
+
+            // Builtin PE SIP GUID loads cleanly on an unaligned (+1) output pointer and resists removal.
+            // WINTRUST_ACTION / CRYPT_SUBJTYPE_PE_IMAGE = {C689AAB8-8E78-11D0-8C47-00C04FC295EE}
+            let pe_guid: [u8; 16] = [
+                0xB8u8, 0xAAu8, 0x89u8, 0xC6u8, 0x78u8, 0x8Eu8, 0xD0u8, 0x11u8,
+                0x8Cu8, 0x47u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+            ]
+            let g_va = page + 0x401u64
+            let _ = guest_write_bytes_raw(g_va, pe_guid)
+            let tbl_va = page + 0x421u64
+            let _ = guest_write_u32_raw(tbl_va, 56u32)
+            assert crypt_sip_load(mut st, g_va, 0u32, tbl_va) == WIN32_TRUE
+            assert (guest_read_u64_raw(tbl_va + 16u64) ?? 0u64) != 0u64
+            assert crypt_sip_remove_provider(mut st, g_va) == WIN32_FALSE
+            assert win32_rt_base.tls_get_last_error() == ERROR_ACCESS_DENIED
+        }
+    }
+}
+
+test "capi102_unaligned_and_stack_dispatch" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_view = sh.share()
+        defer release_mock_host(move sh_view)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy()
+            let page = alloc_test_page()
+            defer free_test_page(page)
+
+            // 9-arg RegCreateHKCUKeyExU via Win64 stack dispatch with odd (+3) output pointer.
+            let sub_va = heap_alloc_wstr_z(mut st, "Software\\TestApp")
+            let h_out = page + 0x103u64
+            let disp_out = page + 0x113u64
+            let rsp = page + 0x800u64
+            let _ = guest_write_u64_raw(rsp + 0x20u64, 0u64)      // dwOptions
+            let _ = guest_write_u64_raw(rsp + 0x28u64, 0xF003Fu64) // samDesired
+            let _ = guest_write_u64_raw(rsp + 0x30u64, 0u64)      // lpSecurityAttributes
+            let _ = guest_write_u64_raw(rsp + 0x38u64, h_out)     // phkResult
+            let _ = guest_write_u64_raw(rsp + 0x40u64, disp_out)  // lpdwDisposition
+            let create_va = export_token(export_id_by_name("RegCreateHKCUKeyExU") ?? 0u32) ?? 0u64
+            let rc = dispatch_va_with_host(
+                mut st, create_va, Win64Args.from_host_call(0xFFFF_FFFF_8000_0001u64, sub_va, 0u64, 0u64, rsp),
+            ) ?? 99u64
+            assert rc == ERROR_SUCCESS.to_u64()
+            let hk = guest_read_u64_raw(h_out) ?? 0u64
+            assert hk != 0u64
+            assert (guest_read_u32_raw(disp_out) ?? 0u32) == 1u32
+
+            // RegSetValueExU / RegQueryValueExU / RegEnumValueU / RegQueryInfoKeyU / RegDeleteValueU.
+            let vn_va = heap_alloc_wstr_z(mut st, "Val1")
+            let vd_va = page + 0x121u64
+            let _ = guest_write_u32_raw(vd_va, 0x1234_5678u32)
+            assert reg_set_value_ex_u(mut st, hk, vn_va, 0u32, 4u32, vd_va, 4u32) == ERROR_SUCCESS
+
+            let qtype = page + 0x131u64
+            let qdata = page + 0x141u64
+            let qcb = page + 0x151u64
+            let _ = guest_write_u32_raw(qcb, 4u32)
+            assert reg_query_value_ex_u(mut st, hk, vn_va, 0u64, qtype, qdata, qcb) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(qtype) ?? 0u32) == 4u32
+            assert (guest_read_u32_raw(qdata) ?? 0u32) == 0x1234_5678u32
+
+            let val_cnt_va = page + 0x161u64
+            let ft_va = page + 0x171u64
+            assert reg_query_info_key_u(mut st, hk, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, val_cnt_va, 0u64, 0u64, 0u64, ft_va) == ERROR_SUCCESS
+            assert (guest_read_u32_raw(val_cnt_va) ?? 0u32) == 1u32
+            assert (guest_read_u64_raw(ft_va) ?? 0u64) == 0x1122_3344_5566_7788u64
+
+            let ev_name = page + 0x181u64
+            let ev_cch = page + 0x1A1u64
+            let _ = guest_write_u32_raw(ev_cch, 16u32)
+            assert reg_enum_value_u(mut st, hk, 0u32, ev_name, ev_cch, 0u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS
+            assert ascii_eq_ignore_case(mock_read_wstr_z(ev_name), "val1")
+
+            assert reg_delete_value_u(mut st, hk, vn_va) == ERROR_SUCCESS
+            let _ = Crypt32CHost.reg_close_key(hk)
+
+            // Unreadable pointer triggers ERROR_NOACCESS.
+            std.sync.Shared.with_mutex(sh_view) { mut m => m.unreadable_va = page + 0x900u64 }
+            assert reg_open_key_ex_u(mut st, HKEY_LOCAL_MACHINE, page + 0x900u64, 0u32, 0u32, h_out) == ERROR_NOACCESS
+            std.sync.Shared.with_mutex(sh_view) { mut m => m.unreadable_va = 0u64 }
+
+            // CryptEnumProvidersU / CryptSetProviderU / CryptSignHashU / CryptVerifySignatureU.
+            let pt_va = page + 0x201u64
+            let pn_va = page + 0x211u64
+            let pcb_va = page + 0x241u64
+            let _ = guest_write_u32_raw(pcb_va, 48u32)
+            assert crypt_enum_providers_u(mut st, 0u32, 0u64, 0u32, pt_va, pn_va, pcb_va) == WIN32_TRUE
+            assert (guest_read_u32_raw(pt_va) ?? 0u32) == 24u32
+            assert mock_read_wstr_z(pn_va) == "MockCSP"
+            assert crypt_set_provider_u(mut st, pn_va, 24u32) == WIN32_TRUE
+            let sig_va = page + 0x251u64
+            let slen_va = page + 0x261u64
+            let _ = guest_write_u32_raw(slen_va, 16u32)
+            assert crypt_sign_hash_u(mut st, 1u64, 1u32, 0u64, 0u32, sig_va, slen_va) == WIN32_TRUE
+            assert crypt_verify_signature_u(mut st, 1u64, sig_va, 4u32, 2u64, 0u64, 0u32) == WIN32_TRUE
+            let _ = guest_write_u32_raw(sig_va, 0u32)
+            assert crypt_verify_signature_u(mut st, 1u64, sig_va, 4u32, 2u64, 0u64, 0u32) == WIN32_FALSE
+        }
+    }
+}
+
+test "pkcs7_hash_data_msg_lifecycle_and_pfx_roundtrip" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_view = sh.share()
+        defer release_mock_host(move sh_view)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy()
+            let page = alloc_test_page()
+            defer free_test_page(page)
+
+            // CRYPT_HASH_MESSAGE_PARA (48B) with SHA-256.
+            let sha_oid = heap_alloc_cstr_z(mut st, "2.16.840.1.101.3.4.2.1")
+            let hpara = page + 0x10u64
+            let _ = guest_write_u32_raw(hpara, 48u32)
+            let _ = guest_write_u32_raw(hpara + 4u64, PKCS_7_ASN_ENCODING)
+            let _ = guest_write_u64_raw(hpara + 8u64, 0u64)
+            let _ = guest_write_u64_raw(hpara + 16u64, sha_oid)
+            let _ = guest_write_u32_raw(hpara + 24u64, 0u32)
+            let _ = guest_write_u64_raw(hpara + 32u64, 0u64)
+            let _ = guest_write_u64_raw(hpara + 40u64, 0u64)
+
+            let msg = std.bytes.of_str("port-factory-hash-msg")
+            let msg_va = page + 0x100u64
+            let _ = guest_write_bytes_raw(msg_va, msg)
+            let ptrs_va = page + 0x80u64
+            let lens_va = page + 0x90u64
+            let _ = guest_write_u64_raw(ptrs_va, msg_va)
+            let _ = guest_write_u32_raw(lens_va, msg.len().to_u32())
+
+            // Attached CryptHashMessage + CryptVerifyMessageHash + CryptDecodeMessage.
+            let blob_va = page + 0x200u64
+            let blob_len_va = page + 0xA0u64
+            let dig_va = page + 0x400u64
+            let dig_len_va = page + 0xA4u64
+            let _ = guest_write_u32_raw(blob_len_va, 512u32)
+            let _ = guest_write_u32_raw(dig_len_va, 64u32)
+            assert crypt_hash_message(hpara, WIN32_FALSE, 1u32, ptrs_va, lens_va, blob_va, blob_len_va, dig_va, dig_len_va) == WIN32_TRUE
+            let blen = guest_read_u32_raw(blob_len_va) ?? 0u32
+            assert blen > 0u32
+            assert (guest_read_u32_raw(dig_len_va) ?? 0u32) == 32u32
+
+            let out_va = page + 0x500u64
+            let out_len_va = page + 0xA8u64
+            let _ = guest_write_u32_raw(out_len_va, 128u32)
+            assert crypt_verify_message_hash(hpara, blob_va, blen, out_va, out_len_va, 0u64, 0u64) == WIN32_TRUE
+            let olen = (guest_read_u32_raw(out_len_va) ?? 0u32).to_u64()
+            assert bytes_eq_ascii(guest_read_bytes_raw(out_va, olen) ?? [], "port-factory-hash-msg")
+
+            let mt_va = page + 0xACu64
+            let it_va = page + 0xB0u64
+            let _ = guest_write_u32_raw(out_len_va, 128u32)
+            // CMSG_HASHED_FLAG = 1 << CMSG_HASHED (1 << 5 = 0x20).
+            assert crypt_decode_message(0x20u32, 0u64, 0u64, 0u32, blob_va, blen, 0u32, mt_va, it_va, out_va, out_len_va, 0u64, 0u64) == WIN32_TRUE
+            assert (guest_read_u32_raw(mt_va) ?? 0u32) == CMSG_HASHED
+            assert (guest_read_u32_raw(it_va) ?? 0u32) == CMSG_DATA
+
+            // Detached CryptHashMessage + CryptVerifyDetachedMessageHash (valid & tampered).
+            let _ = guest_write_u32_raw(blob_len_va, 512u32)
+            assert crypt_hash_message(hpara, WIN32_TRUE, 1u32, ptrs_va, lens_va, blob_va, blob_len_va, 0u64, 0u64) == WIN32_TRUE
+            let dlen = guest_read_u32_raw(blob_len_va) ?? 0u32
+            assert crypt_verify_detached_message_hash(hpara, blob_va, dlen, 1u32, ptrs_va, lens_va, 0u64, 0u64) == WIN32_TRUE
+            let _ = (try port_guest_mem.wr_u8(msg_va, 0x58u8)).is_ok()
+            assert crypt_verify_detached_message_hash(hpara, blob_va, dlen, 1u32, ptrs_va, lens_va, 0u64, 0u64) == WIN32_FALSE
+            assert win32_rt_base.tls_get_last_error() == CRYPT_E_HASH_VALUE
+
+            // CryptMsgOpenToEncode (CMSG_HASHED) + msg_update + msg_get_param + msg_duplicate + msg_close
+            // + msg_open_to_decode_hashed + CryptMsgControl(CMSG_CTRL_VERIFY_HASH).
+            let h_enc = crypt_msg_open_to_encode(mut st, PKCS_7_ASN_ENCODING, 0u32, CMSG_HASHED, hpara, 0u64, 0u64)
+            assert h_enc != 0u64 && is_owned_msg_handle(st, h_enc)
+            assert msg_duplicate(mut st, h_enc) == h_enc
+            assert msg_update(mut st, h_enc, msg_va, msg.len().to_u32(), WIN32_TRUE) == WIN32_TRUE
+            let calc_len = crypt_msg_calculate_encoded_length(PKCS_7_ASN_ENCODING, 0u32, CMSG_HASHED, hpara, 0u64, msg.len().to_u32())
+            let _ = guest_write_u32_raw(blob_len_va, 512u32)
+            assert msg_get_param(mut st, h_enc, CMSG_CONTENT_PARAM, 0u32, blob_va, blob_len_va) == WIN32_TRUE
+            let elen = guest_read_u32_raw(blob_len_va) ?? 0u32
+            assert elen == calc_len
+            // First close drops refcount 2 -> 1; handle remains valid until second close.
+            assert msg_close(mut st, h_enc) == WIN32_TRUE
+            assert is_owned_msg_handle(st, h_enc)
+            assert msg_close(mut st, h_enc) == WIN32_TRUE
+            assert !is_owned_msg_handle(st, h_enc)
+
+            // `dwMsgType = 0` decodes a full PKCS#7 ContentInfo-wrapped DigestedData.
+            let h_dec = msg_open_to_decode_hashed(mut st, PKCS_7_ASN_ENCODING, 0u32, 0u32)
+            assert h_dec != 0u64
+            assert msg_update(mut st, h_dec, blob_va, elen, WIN32_TRUE) == WIN32_TRUE
+            assert crypt_msg_control(st, h_dec, 0u32, CMSG_CTRL_VERIFY_HASH, 0u64) == WIN32_TRUE
+            assert crypt_msg_control(st, h_dec, 0u32, 99u32, 0u64) == WIN32_FALSE
+            assert msg_close(mut st, h_dec) == WIN32_TRUE
+
+            // PFXExportCertStoreEx roundtrip (encrypted + empty/null password equivalence).
+            let dummy_cert: [u8; 4] = [0x30u8, 0x02u8, 0x05u8, 0x00u8]
+            std.sync.Shared.with_mutex(sh_view) { mut m =>
+                m.pfx_certs.push(PfxCertEntry {
+                    der: vec_from_slice(dummy_cert)
+                    friendly_name_utf16le: .Some(win32_rt_base.utf8_to_utf16le_z("MyCert"))
+                })
+            }
+            let pfx_blob = page + 0x600u64
+            let pfx_buf = page + 0x1000u64
+            let pw = heap_alloc_wstr_z(mut st, "s3cr3t")
+            let pw_bad = heap_alloc_wstr_z(mut st, "nope")
+            let _ = guest_write_u32_raw(pfx_blob, 8192u32)
+            let _ = guest_write_u64_raw(pfx_blob + 8u64, pfx_buf)
+            assert pfx_export_cert_store_ex(MOCK_STORE_HANDLE, pfx_blob, pw, 0u64, 0u32) == WIN32_TRUE
+            assert pfx_verify_password(pfx_blob, pw, 0u32) == WIN32_TRUE
+            assert pfx_verify_password(pfx_blob, pw_bad, 0u32) == WIN32_FALSE
+            assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PASSWORD
+
+            // Unencrypted (0x100) + empty password matches NULL password too.
+            let pw_empty = heap_alloc_wstr_z(mut st, "")
+            let _ = guest_write_u32_raw(pfx_blob, 8192u32)
+            assert pfx_export_cert_store(MOCK_STORE_HANDLE, pfx_blob, pw_empty, 0x100u32) == WIN32_TRUE
+            assert pfx_verify_password(pfx_blob, pw_empty, 0u32) == WIN32_TRUE
+            assert pfx_verify_password(pfx_blob, 0u64, 0u32) == WIN32_TRUE
+            // Invalid flag rejected.
+            assert pfx_export_cert_store_ex(MOCK_STORE_HANDLE, pfx_blob, pw, 0u64, 0x8000u32) == WIN32_FALSE
+
+            // Hash-only CryptVerifyCertificateSignatureEx (SHA-256).
+            let tbs: [u8; 5] = [0x30u8, 0x03u8, 0x02u8, 0x01u8, 0x01u8]
+            let tbs_dig = digest_hash(.Sha256, tbs) ?? []
+            let sha_alg = encode_der_tlv(0x30u8, der_oid(OID_SHA256))
+            let sig_bits = Vec.with_capacity(1u64 + tbs_dig.len())
+            sig_bits.push_byte(0u8)
+            vec_push_slice(mut sig_bits, tbs_dig)
+            let signed_parts: Vec<Vec<u8>> = [vec_from_slice(tbs), move sha_alg, encode_der_tlv(0x03u8, sig_bits)]
+            let signed_der = der_seq(signed_parts)
+            let s_va = page + 0x3000u64
+            let _ = guest_write_bytes_raw(s_va, signed_der)
+            let s_blob = page + 0x3200u64
+            let _ = guest_write_u32_raw(s_blob, signed_der.len().to_u32())
+            let _ = guest_write_u64_raw(s_blob + 8u64, s_va)
+            assert crypt_verify_certificate_signature_ex(0u64, X509_ASN_ENCODING, 1u32, s_blob, 4u32, 0u64, 0u32, 0u64) == WIN32_TRUE
+        }
+    }
+}
+
+test "cms_sign_encrypt_ctl_and_countersign_validation" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let sh = std.sync.Shared.new_mutex(mock_state_new())
+        let sh_view = sh.share()
+        defer release_mock_host(move sh_view)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy()
+            let page = alloc_test_page()
+            defer free_test_page(page)
+
+            // CryptEncryptMessage fails closed when rsa_encrypt_pkcs1 is unavailable, and succeeds
+            // for AES-256-CBC when the mock host supplies RSA PKCS#1 v1.5 key wrapping.
+            let ca_va = page + 0x1000u64
+            let _ = guest_write_bytes_raw(ca_va, TV_RSA2048_CA_DER)
+            let ca_ctx = page + 0x100u64
+            let _ = guest_write_u32_raw(ca_ctx, X509_ASN_ENCODING)
+            let _ = guest_write_u64_raw(ca_ctx + 8u64, ca_va)
+            let _ = guest_write_u32_raw(ca_ctx + 16u64, TV_RSA2048_CA_DER.len().to_u32())
+            let recips_va = page + 0x140u64
+            let _ = guest_write_u64_raw(recips_va, ca_ctx)
+
+            let aes_oid = heap_alloc_cstr_z(mut st, "2.16.840.1.101.3.4.1.42")
+            let epara = page + 0x200u64
+            let _ = guest_write_u32_raw(epara, 56u32)
+            let _ = guest_write_u32_raw(epara + 4u64, PKCS_7_ASN_ENCODING | X509_ASN_ENCODING)
+            let _ = guest_write_u64_raw(epara + 8u64, 0u64)
+            let _ = guest_write_u64_raw(epara + 16u64, aes_oid)
+            let plain = std.bytes.of_str("secret-cms-payload")
+            let p_va = page + 0x300u64
+            let _ = guest_write_bytes_raw(p_va, plain)
+            let out_va = page + 0x2000u64
+            let sz_va = page + 0x380u64
+            let _ = guest_write_u32_raw(sz_va, 4096u32)
+            assert crypt_encrypt_message(epara, 1u32, recips_va, p_va, plain.len().to_u32(), out_va, sz_va) == WIN32_FALSE
+            std.sync.Shared.with_mutex(sh_view) { mut m => m.allow_rsa_encrypt = true }
+            let _ = guest_write_u32_raw(sz_va, 4096u32)
+            assert crypt_encrypt_message(epara, 1u32, recips_va, p_va, plain.len().to_u32(), out_va, sz_va) == WIN32_TRUE
+            assert (guest_read_u32_raw(sz_va) ?? 0u32) > 0u32
+            // 3DES-CBC fails closed when encrypt_3des_cbc is unavailable.
+            let tdes_oid = heap_alloc_cstr_z(mut st, "1.2.840.113549.3.7")
+            let _ = guest_write_u64_raw(epara + 16u64, tdes_oid)
+            let _ = guest_write_u32_raw(sz_va, 4096u32)
+            assert crypt_encrypt_message(epara, 1u32, recips_va, p_va, plain.len().to_u32(), out_va, sz_va) == WIN32_FALSE
+
+            // CryptSignMessage fails closed without signing key, succeeds when mock enables signing.
+            let sha_oid = heap_alloc_cstr_z(mut st, "2.16.840.1.101.3.4.2.1")
+            let spara = page + 0x400u64
+            let _ = guest_write_u32_raw(spara, 120u32)
+            let _ = guest_write_u32_raw(spara + 4u64, PKCS_7_ASN_ENCODING | X509_ASN_ENCODING)
+            let _ = guest_write_u64_raw(spara + 8u64, ca_ctx)
+            let _ = guest_write_u64_raw(spara + 16u64, sha_oid)
+            let ptrs = page + 0x390u64
+            let lens = page + 0x3A0u64
+            let _ = guest_write_u64_raw(ptrs, p_va)
+            let _ = guest_write_u32_raw(lens, plain.len().to_u32())
+            let _ = guest_write_u32_raw(sz_va, 4096u32)
+            assert crypt_sign_message(spara, WIN32_FALSE, 1u32, ptrs, lens, out_va, sz_va) == WIN32_FALSE
+            std.sync.Shared.with_mutex(sh_view) { mut m => m.allow_capi_sign = true }
+            let _ = guest_write_u32_raw(sz_va, 4096u32)
+            assert crypt_sign_message(spara, WIN32_FALSE, 1u32, ptrs, lens, out_va, sz_va) == WIN32_TRUE
+            let slen = guest_read_u32_raw(sz_va) ?? 0u32
+            assert slen > 0u32
+
+            // CryptMsgSignCTL with 0 signers produces a valid SignedData wrapping the CTL payload.
+            let ctl_para = page + 0x500u64
+            let _ = guest_write_u32_raw(ctl_para, 48u32)
+            let _ = guest_write_u32_raw(ctl_para + 4u64, 0u32) // cSigners
+            let _ = guest_write_u64_raw(ctl_para + 8u64, 0u64)
+            let _ = guest_write_u32_raw(ctl_para + 16u64, 0u32) // cCertEncoded
+            let _ = guest_write_u32_raw(ctl_para + 32u64, 0u32) // cCrlEncoded
+            let _ = guest_write_u32_raw(sz_va, 4096u32)
+            assert crypt_msg_sign_ctl(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, p_va, plain.len().to_u32(), ctl_para, 0u32, out_va, sz_va) == WIN32_TRUE
+            assert (guest_read_u32_raw(sz_va) ?? 0u32) > 0u32
+
+            // CryptMsgCountersign / CryptMsgVerifyCountersignatureEncoded / CryptMsgGetAndVerifySigner reject invalid handles/inputs.
+            assert crypt_msg_countersign(st, 0x1234u64, 0u32, 0u32, 0u64) == WIN32_FALSE
+            assert crypt_msg_verify_countersignature_encoded(0u64, PKCS_7_ASN_ENCODING, 0u64, 0u32, 0u64, 0u32, 0u64) == WIN32_FALSE
+            assert crypt_msg_get_and_verify_signer(st, 0x1234u64, 0u32, 0u64, 0u32, 0u64, 0u64) == WIN32_FALSE
+            assert crypt_verify_detached_message_signature(mut st, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64, 0u64, 0u64) == WIN32_FALSE
+            assert crypt_verify_message_signature_with_key(0u64, 0u64, 0u64, 0u32, 0u64, 0u64) == WIN32_FALSE
+            assert crypt_msg_encode_and_sign_ctl(0u32, 0u64, 0u64, 0u32, 0u64, 0u64) == WIN32_FALSE
+        }
+    }
+}

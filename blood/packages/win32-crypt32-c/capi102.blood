@@ -1,0 +1,952 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/crypt32/capi102.rs (legacy Unicode `*U`
+// CryptoAPI and Registry helper exports for `crypt32.dll`, Wine 12 `crypt32.spec`
+// / Win64 compatibility, LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/crypt32/capi102.rs and Wine 12.0-rc2
+// dlls/crypt32/crypt32.spec. Copyright 2002 Mike McCormack for CodeWeavers,
+// 2004-2009 Juan Lang, and the Wine project authors.
+
+/// Legacy Unicode (`*U`) CryptoAPI and Registry helper exports (`13` exports:
+/// `CryptEnumProvidersU`, `CryptSetProviderU`, `CryptSignHashU`,
+/// `CryptVerifySignatureU`, `RegCreateKeyExU`, `RegCreateHKCUKeyExU`,
+/// `RegOpenKeyExU`, `RegOpenHKCUKeyExU`, `RegDeleteValueU`, `RegQueryValueExU`,
+/// `RegSetValueExU`, `RegEnumValueU`, `RegQueryInfoKeyU`).
+///
+/// Validates all guest pointers and bounds upfront, stages aligned buffers in
+/// `Crypt32CState`'s scratch `GuestHeap` (freed before returning), delegates to
+/// `Crypt32CHost`, and writes results back via unaligned-safe `port_guest_mem`.
+namespace win32_crypt32_c
+
+priv const HKEY_CURRENT_USER_LO: u32 = 0x8000_0001u32
+priv const MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+priv const SECURITY_ATTRIBUTES_SIZE: u64 = 24u64
+priv const MAX_CAPI_WIDE_UNITS: u64 = 32_768u64
+priv const MAX_REG_VALUE_NAME_UNITS: u64 = 16_384u64
+
+priv fn is_hkey_current_user(key: u64) -> bool {
+    let hi = (key >> 32u64).to_u32()
+    (hi == 0u32 || hi == 0xFFFF_FFFFu32) && low_u32(key) == HKEY_CURRENT_USER_LO
+}
+
+priv fn capi_guest_read_ok(va: u64, len: u64) -> bool needs { Crypt32CHost } {
+    if len == 0u64 { return true }
+    if va == 0u64 || len > 0x7FFF_FFFF_FFFF_FFFFu64 { return false }
+    guest_readable(va, len)
+}
+
+priv fn capi_guest_write_ok(va: u64, len: u64) -> bool needs { Crypt32CHost } {
+    if len == 0u64 { return true }
+    if va == 0u64 || len > 0x7FFF_FFFF_FFFF_FFFFu64 { return false }
+    guest_writable(va, len)
+}
+
+priv fn read_opt_wide_units(va: u64, max_units: u64) -> Result<Option<Vec<u16>>, u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if va == 0u64 { return .Ok(.None) }
+    match read_wide_units_checked(va, max_units) {
+        .Ok(u) => .Ok(.Some(move u))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn stage_opt_wide(mut state: Crypt32CState, opt: Option<Vec<u16>>) -> Result<u64, u32>
+    needs { port_guest_mem.GuestMemSys }
+{
+    match opt {
+        .None => .Ok(0u64)
+        .Some(units) => {
+            let p = heap_alloc_u16_z(mut state, units)
+            if p == 0u64 { .Err(ERROR_NOT_ENOUGH_MEMORY) } else { .Ok(p) }
+        }
+    }
+}
+
+priv fn resolve_hkcu_root(mut state: Crypt32CState, h_key: u64) -> Result<(u64, bool), u32>
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    if !is_hkey_current_user(h_key) { return .Ok((h_key, false)) }
+    let out_va = heap_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let rc = Crypt32CHost.reg_open_current_user(MAXIMUM_ALLOWED, out_va)
+    let hkcu = guest_read_u64_raw(out_va) ?? 0u64
+    heap_free(mut state, out_va)
+    if rc != ERROR_SUCCESS { return .Err(rc) }
+    let should_close = hkcu != 0u64 && !is_hkey_current_user(hkcu)
+    .Ok((hkcu, should_close))
+}
+
+priv fn reg_create_key_ex_u_inner(
+    mut state: Crypt32CState,
+    h_key: u64,
+    lp_sub_key: u64,
+    reserved: u32,
+    lp_class: u64,
+    dw_options: u32,
+    sam_desired: u32,
+    lp_sec_attr: u64,
+    phk_result: u64,
+    lpdw_disposition: u64,
+    resolve_hkcu: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if phk_result == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    if !capi_guest_write_ok(phk_result, 8u64) { return ERROR_NOACCESS }
+    if lpdw_disposition != 0u64 && !capi_guest_write_ok(lpdw_disposition, 4u64) {
+        return ERROR_NOACCESS
+    }
+    if lp_sec_attr != 0u64 && !capi_guest_read_ok(lp_sec_attr, SECURITY_ATTRIBUTES_SIZE) {
+        return ERROR_NOACCESS
+    }
+    let sub = match read_opt_wide_units(lp_sub_key, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let cls = match read_opt_wide_units(lp_class, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let sub_va = match stage_opt_wide(mut state, sub) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let cls_va = match stage_opt_wide(mut state, cls) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free(mut state, sub_va)
+            return e
+        }
+    }
+    let out_h_va = heap_alloc_zero(mut state, 8u64)
+    let out_d_va = if lpdw_disposition != 0u64 { heap_alloc_zero(mut state, 4u64) } else { 0u64 }
+    if out_h_va == 0u64 || (lpdw_disposition != 0u64 && out_d_va == 0u64) {
+        heap_free(mut state, sub_va)
+        heap_free(mut state, cls_va)
+        heap_free(mut state, out_h_va)
+        heap_free(mut state, out_d_va)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let rc: u32 = if resolve_hkcu {
+        match resolve_hkcu_root(mut state, h_key) {
+            .Ok((root, close_root)) => {
+                let r = Crypt32CHost.reg_create_key_ex_w(RegCreateArgs {
+                    h_key: root
+                    sub_key_va: sub_va
+                    reserved: 0u32
+                    class_va: cls_va
+                    options: dw_options
+                    sam: sam_desired
+                    sec_attr_va: lp_sec_attr
+                    out_key_va: out_h_va
+                    out_disp_va: out_d_va
+                })
+                if close_root { let _ = Crypt32CHost.reg_close_key(root) }
+                r
+            }
+            .Err(e) => e
+        }
+    } else {
+        Crypt32CHost.reg_create_key_ex_w(RegCreateArgs {
+            h_key
+            sub_key_va: sub_va
+            reserved: 0u32
+            class_va: cls_va
+            options: dw_options
+            sam: sam_desired
+            sec_attr_va: lp_sec_attr
+            out_key_va: out_h_va
+            out_disp_va: out_d_va
+        })
+    }
+    let out_h = guest_read_u64_raw(out_h_va) ?? 0u64
+    let out_d = if out_d_va != 0u64 { guest_read_u32_raw(out_d_va) ?? 0u32 } else { 0u32 }
+    heap_free(mut state, sub_va)
+    heap_free(mut state, cls_va)
+    heap_free(mut state, out_h_va)
+    heap_free(mut state, out_d_va)
+    let _ = guest_write_u64_raw(phk_result, out_h)
+    if lpdw_disposition != 0u64 {
+        let _ = guest_write_u32_raw(lpdw_disposition, out_d)
+    }
+    rc
+}
+
+priv fn reg_open_key_ex_u_inner(
+    mut state: Crypt32CState,
+    h_key: u64,
+    lp_sub_key: u64,
+    ul_options: u32,
+    sam_desired: u32,
+    phk_result: u64,
+    resolve_hkcu: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if phk_result == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !capi_guest_write_ok(phk_result, 8u64) { return ERROR_NOACCESS }
+    let sub = match read_opt_wide_units(lp_sub_key, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let sub_va = match stage_opt_wide(mut state, sub) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let out_h_va = heap_alloc_zero(mut state, 8u64)
+    if out_h_va == 0u64 {
+        heap_free(mut state, sub_va)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let rc: u32 = if resolve_hkcu {
+        match resolve_hkcu_root(mut state, h_key) {
+            .Ok((root, close_root)) => {
+                let r = Crypt32CHost.reg_open_key_ex_w(root, sub_va, ul_options, sam_desired, out_h_va)
+                if close_root { let _ = Crypt32CHost.reg_close_key(root) }
+                r
+            }
+            .Err(e) => e
+        }
+    } else {
+        Crypt32CHost.reg_open_key_ex_w(h_key, sub_va, ul_options, sam_desired, out_h_va)
+    }
+    let out_h = guest_read_u64_raw(out_h_va) ?? 0u64
+    heap_free(mut state, sub_va)
+    heap_free(mut state, out_h_va)
+    let _ = guest_write_u64_raw(phk_result, out_h)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// CAPI 1.0 Unicode (`*U`) Exports
+// ---------------------------------------------------------------------------
+
+pub fn crypt_enum_providers_u(
+    mut state: Crypt32CState,
+    dw_index: u32,
+    pdw_reserved: u64,
+    dw_flags: u32,
+    pdw_prov_type: u64,
+    psz_prov_name: u64,
+    pcb_prov_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if pdw_reserved != 0u64 || pdw_prov_type == 0u64 || pcb_prov_name == 0u64 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if !capi_guest_write_ok(pdw_prov_type, 4u64) || !capi_guest_write_ok(pcb_prov_name, 4u64) {
+        return crypt_error(ERROR_NOACCESS)
+    }
+    if psz_prov_name != 0u64 && !capi_guest_read_ok(pcb_prov_name, 4u64) {
+        return crypt_error(ERROR_NOACCESS)
+    }
+    let scratch = heap_alloc_zero(mut state, 8u64)
+    if scratch == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+    let pt_va = scratch
+    let cb_va = scratch + 4u64
+    let (ok1, err1) = Crypt32CHost.crypt_enum_providers_w(dw_index, dw_flags, pt_va, 0u64, cb_va)
+    if ok1 == WIN32_FALSE {
+        heap_free(mut state, scratch)
+        return crypt_error(err1)
+    }
+    let prov_type = guest_read_u32_raw(pt_va) ?? 0u32
+    let need_bytes = guest_read_u32_raw(cb_va) ?? 0u32
+    if psz_prov_name == 0u64 {
+        heap_free(mut state, scratch)
+        let _ = guest_write_u32_raw(pdw_prov_type, prov_type)
+        let _ = guest_write_u32_raw(pcb_prov_name, need_bytes)
+        return WIN32_TRUE
+    }
+    let cap = guest_read_u32_raw(pcb_prov_name) ?? 0u32
+    if cap < need_bytes {
+        heap_free(mut state, scratch)
+        if cap > 0u32 && !capi_guest_write_ok(psz_prov_name, cap.to_u64()) {
+            return crypt_error(ERROR_NOACCESS)
+        }
+        let _ = guest_write_u32_raw(pdw_prov_type, prov_type)
+        let _ = guest_write_u32_raw(pcb_prov_name, need_bytes)
+        return crypt_error(ERROR_MORE_DATA)
+    }
+    let need_u = need_bytes.to_u64()
+    if !capi_guest_write_ok(psz_prov_name, need_u) {
+        heap_free(mut state, scratch)
+        return crypt_error(ERROR_NOACCESS)
+    }
+    let alloc_bytes = ((need_u + 1u64) / 2u64) * 2u64
+    let buf_bytes = if alloc_bytes < 2u64 { 2u64 } else { alloc_bytes }
+    let local_va = heap_alloc_zero(mut state, buf_bytes)
+    if local_va == 0u64 {
+        heap_free(mut state, scratch)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = guest_write_u32_raw(cb_va, buf_bytes.to_u32())
+    let (ok2, err2) = Crypt32CHost.crypt_enum_providers_w(dw_index, dw_flags, pt_va, local_va, cb_va)
+    if ok2 == WIN32_FALSE {
+        heap_free(mut state, local_va)
+        heap_free(mut state, scratch)
+        return crypt_error(err2)
+    }
+    let pt2 = guest_read_u32_raw(pt_va) ?? prov_type
+    let local_cb = guest_read_u32_raw(cb_va) ?? 0u32
+    if local_cb > cap {
+        heap_free(mut state, local_va)
+        heap_free(mut state, scratch)
+        let _ = guest_write_u32_raw(pdw_prov_type, pt2)
+        let _ = guest_write_u32_raw(pcb_prov_name, local_cb)
+        return crypt_error(ERROR_MORE_DATA)
+    }
+    let copy_len = local_cb.to_u64()
+    if !capi_guest_write_ok(psz_prov_name, copy_len) {
+        heap_free(mut state, local_va)
+        heap_free(mut state, scratch)
+        return crypt_error(ERROR_NOACCESS)
+    }
+    if copy_len > 0u64 && copy_len <= buf_bytes {
+        if guest_read_bytes_raw(local_va, copy_len) is .Some(raw) {
+            let _ = guest_write_bytes_raw(psz_prov_name, raw)
+        }
+    }
+    heap_free(mut state, local_va)
+    heap_free(mut state, scratch)
+    let _ = guest_write_u32_raw(pdw_prov_type, pt2)
+    let _ = guest_write_u32_raw(pcb_prov_name, local_cb)
+    WIN32_TRUE
+}
+
+pub fn crypt_set_provider_u(
+    mut state: Crypt32CState,
+    psz_prov_name: u64,
+    dw_prov_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if psz_prov_name == 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    let wide = match read_wide_units_checked(psz_prov_name, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let name_va = heap_alloc_u16_z(mut state, wide)
+    if name_va == 0u64 { return crypt_error(ERROR_NOT_ENOUGH_MEMORY) }
+    let (ok, err) = Crypt32CHost.crypt_set_provider_w(name_va, dw_prov_type)
+    heap_free(mut state, name_va)
+    if ok == WIN32_FALSE { return crypt_error(err) }
+    ok
+}
+
+pub fn crypt_sign_hash_u(
+    mut state: Crypt32CState,
+    h_hash: u64,
+    dw_key_spec: u32,
+    s_description: u64,
+    dw_flags: u32,
+    pb_signature: u64,
+    pdw_sig_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if pdw_sig_len == 0u64 { return crypt_error(ERROR_INVALID_PARAMETER) }
+    if !capi_guest_write_ok(pdw_sig_len, 4u64) { return crypt_error(ERROR_NOACCESS) }
+    if pb_signature != 0u64 && !capi_guest_read_ok(pdw_sig_len, 4u64) {
+        return crypt_error(ERROR_NOACCESS)
+    }
+    let desc = match read_opt_wide_units(s_description, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let desc_va = match stage_opt_wide(mut state, desc) {
+        .Ok(v) => v
+        .Err(e) => return crypt_error(e)
+    }
+    let len_va = heap_alloc_zero(mut state, 4u64)
+    if len_va == 0u64 {
+        heap_free(mut state, desc_va)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let (ok1, err1) = Crypt32CHost.crypt_sign_hash_w(h_hash, dw_key_spec, desc_va, dw_flags, 0u64, len_va)
+    if ok1 == WIN32_FALSE {
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        return crypt_error(err1)
+    }
+    let need = guest_read_u32_raw(len_va) ?? 0u32
+    if pb_signature == 0u64 {
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        let _ = guest_write_u32_raw(pdw_sig_len, need)
+        return WIN32_TRUE
+    }
+    let cap = guest_read_u32_raw(pdw_sig_len) ?? 0u32
+    if cap < need {
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        if cap > 0u32 && !capi_guest_write_ok(pb_signature, cap.to_u64()) {
+            return crypt_error(ERROR_NOACCESS)
+        }
+        let _ = guest_write_u32_raw(pdw_sig_len, need)
+        return crypt_error(ERROR_MORE_DATA)
+    }
+    if !capi_guest_write_ok(pb_signature, need.to_u64()) {
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        return crypt_error(ERROR_NOACCESS)
+    }
+    let sig_va = heap_alloc_zero(mut state, need.to_u64())
+    if sig_va == 0u64 {
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let _ = guest_write_u32_raw(len_va, need)
+    let (ok2, err2) = Crypt32CHost.crypt_sign_hash_w(h_hash, dw_key_spec, desc_va, dw_flags, sig_va, len_va)
+    if ok2 == WIN32_FALSE {
+        heap_free(mut state, sig_va)
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        return crypt_error(err2)
+    }
+    let sig_len = guest_read_u32_raw(len_va) ?? 0u32
+    if sig_len > cap {
+        heap_free(mut state, sig_va)
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        let _ = guest_write_u32_raw(pdw_sig_len, sig_len)
+        return crypt_error(ERROR_MORE_DATA)
+    }
+    if !capi_guest_write_ok(pb_signature, sig_len.to_u64()) {
+        heap_free(mut state, sig_va)
+        heap_free(mut state, desc_va)
+        heap_free(mut state, len_va)
+        return crypt_error(ERROR_NOACCESS)
+    }
+    if sig_len > 0u32 && sig_len <= need {
+        if guest_read_bytes_raw(sig_va, sig_len.to_u64()) is .Some(raw) {
+            let _ = guest_write_bytes_raw(pb_signature, raw)
+        }
+    }
+    heap_free(mut state, sig_va)
+    heap_free(mut state, desc_va)
+    heap_free(mut state, len_va)
+    let _ = guest_write_u32_raw(pdw_sig_len, sig_len)
+    WIN32_TRUE
+}
+
+pub fn crypt_verify_signature_u(
+    mut state: Crypt32CState,
+    h_hash: u64,
+    pb_signature: u64,
+    dw_sig_len: u32,
+    h_pub_key: u64,
+    s_description: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if pb_signature == 0u64 || dw_sig_len == 0u32 {
+        return crypt_error(ERROR_INVALID_PARAMETER)
+    }
+    if dw_sig_len.to_u64() > MAX_BLOB_LIMIT || !capi_guest_read_ok(pb_signature, dw_sig_len.to_u64()) {
+        return crypt_error(ERROR_NOACCESS)
+    }
+    let desc = match read_opt_wide_units(s_description, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return crypt_error(e)
+    }
+    let .Some(sig) = guest_read_bytes_raw(pb_signature, dw_sig_len.to_u64()) else {
+        return crypt_error(ERROR_NOACCESS)
+    }
+    let desc_va = match stage_opt_wide(mut state, desc) {
+        .Ok(v) => v
+        .Err(e) => return crypt_error(e)
+    }
+    let sig_va = heap_alloc_bytes(mut state, sig)
+    if sig_va == 0u64 {
+        heap_free(mut state, desc_va)
+        return crypt_error(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let (ok, err) = Crypt32CHost.crypt_verify_signature_w(
+        h_hash, sig_va, dw_sig_len, h_pub_key, desc_va, dw_flags,
+    )
+    heap_free(mut state, sig_va)
+    heap_free(mut state, desc_va)
+    if ok == WIN32_FALSE { return crypt_error(err) }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Registry Unicode (`*U`) Exports
+// ---------------------------------------------------------------------------
+
+pub fn reg_create_key_ex_u(
+    mut state: Crypt32CState,
+    h_key: u64, lp_sub_key: u64, reserved: u32, lp_class: u64,
+    dw_options: u32, sam_desired: u32, lp_sec_attr: u64, phk_result: u64, lpdw_disp: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    reg_create_key_ex_u_inner(
+        mut state, h_key, lp_sub_key, reserved, lp_class, dw_options,
+        sam_desired, lp_sec_attr, phk_result, lpdw_disp, false,
+    )
+}
+
+pub fn reg_create_hkcu_key_ex_u(
+    mut state: Crypt32CState,
+    h_key: u64, lp_sub_key: u64, reserved: u32, lp_class: u64,
+    dw_options: u32, sam_desired: u32, lp_sec_attr: u64, phk_result: u64, lpdw_disp: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    reg_create_key_ex_u_inner(
+        mut state, h_key, lp_sub_key, reserved, lp_class, dw_options,
+        sam_desired, lp_sec_attr, phk_result, lpdw_disp, true,
+    )
+}
+
+pub fn reg_open_key_ex_u(
+    mut state: Crypt32CState,
+    h_key: u64, lp_sub_key: u64, ul_options: u32, sam_desired: u32, phk_result: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    reg_open_key_ex_u_inner(mut state, h_key, lp_sub_key, ul_options, sam_desired, phk_result, false)
+}
+
+pub fn reg_open_hkcu_key_ex_u(
+    mut state: Crypt32CState,
+    h_key: u64, lp_sub_key: u64, ul_options: u32, sam_desired: u32, phk_result: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    reg_open_key_ex_u_inner(mut state, h_key, lp_sub_key, ul_options, sam_desired, phk_result, true)
+}
+
+pub fn reg_delete_value_u(mut state: Crypt32CState, h_key: u64, lp_value_name: u64) -> u32
+    needs { port_guest_mem.GuestMemSys, Crypt32CHost }
+{
+    let name = match read_opt_wide_units(lp_value_name, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let name_va = match stage_opt_wide(mut state, name) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let rc = Crypt32CHost.reg_delete_value_w(h_key, name_va)
+    heap_free(mut state, name_va)
+    rc
+}
+
+pub fn reg_query_value_ex_u(
+    mut state: Crypt32CState,
+    h_key: u64,
+    lp_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if lp_reserved != 0u64 || (lp_data != 0u64 && lpcb_data == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if lp_type != 0u64 && !capi_guest_write_ok(lp_type, 4u64) { return ERROR_NOACCESS }
+    if lpcb_data != 0u64 && !capi_guest_write_ok(lpcb_data, 4u64) { return ERROR_NOACCESS }
+    if lp_data != 0u64 && !capi_guest_read_ok(lpcb_data, 4u64) { return ERROR_NOACCESS }
+    let name = match read_opt_wide_units(lp_value_name, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let name_va = match stage_opt_wide(mut state, name) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let scratch = heap_alloc_zero(mut state, 8u64)
+    if scratch == 0u64 {
+        heap_free(mut state, name_va)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let ty_va = scratch
+    let cb_va = scratch + 4u64
+    let rc = Crypt32CHost.reg_query_value_ex_w(h_key, name_va, ty_va, 0u64, cb_va)
+    if rc != ERROR_SUCCESS {
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        return rc
+    }
+    let out_ty = guest_read_u32_raw(ty_va) ?? 0u32
+    let need = guest_read_u32_raw(cb_va) ?? 0u32
+    if lp_data == 0u64 {
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, out_ty) }
+        if lpcb_data != 0u64 { let _ = guest_write_u32_raw(lpcb_data, need) }
+        return ERROR_SUCCESS
+    }
+    let cap = guest_read_u32_raw(lpcb_data) ?? 0u32
+    if cap < need {
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        if cap > 0u32 && !capi_guest_write_ok(lp_data, cap.to_u64()) { return ERROR_NOACCESS }
+        if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, out_ty) }
+        let _ = guest_write_u32_raw(lpcb_data, need)
+        return ERROR_MORE_DATA
+    }
+    if !capi_guest_write_ok(lp_data, need.to_u64()) {
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        return ERROR_NOACCESS
+    }
+    let local_va = if need > 0u32 { heap_alloc_zero(mut state, need.to_u64()) } else { 0u64 }
+    if need > 0u32 && local_va == 0u64 {
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_write_u32_raw(cb_va, need)
+    let pass_va = if need > 0u32 { local_va } else { scratch }
+    let rc2 = Crypt32CHost.reg_query_value_ex_w(h_key, name_va, ty_va, pass_va, cb_va)
+    let ty2 = guest_read_u32_raw(ty_va) ?? out_ty
+    let got = guest_read_u32_raw(cb_va) ?? 0u32
+    if rc2 == ERROR_MORE_DATA {
+        heap_free(mut state, local_va)
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, ty2) }
+        let _ = guest_write_u32_raw(lpcb_data, got)
+        return ERROR_MORE_DATA
+    }
+    if rc2 != ERROR_SUCCESS {
+        heap_free(mut state, local_va)
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        return rc2
+    }
+    if got > cap {
+        heap_free(mut state, local_va)
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, ty2) }
+        let _ = guest_write_u32_raw(lpcb_data, got)
+        return ERROR_MORE_DATA
+    }
+    if !capi_guest_write_ok(lp_data, got.to_u64()) {
+        heap_free(mut state, local_va)
+        heap_free(mut state, name_va)
+        heap_free(mut state, scratch)
+        return ERROR_NOACCESS
+    }
+    if got > 0u32 && got <= need {
+        if guest_read_bytes_raw(local_va, got.to_u64()) is .Some(raw) {
+            let _ = guest_write_bytes_raw(lp_data, raw)
+        }
+    }
+    heap_free(mut state, local_va)
+    heap_free(mut state, name_va)
+    heap_free(mut state, scratch)
+    if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, ty2) }
+    let _ = guest_write_u32_raw(lpcb_data, got)
+    ERROR_SUCCESS
+}
+
+pub fn reg_set_value_ex_u(
+    mut state: Crypt32CState,
+    h_key: u64,
+    lp_value_name: u64,
+    reserved: u32,
+    dw_type: u32,
+    lp_data: u64,
+    cb_data: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if cb_data > 0u32 && !capi_guest_read_ok(lp_data, cb_data.to_u64()) {
+        return ERROR_NOACCESS
+    }
+    let name = match read_opt_wide_units(lp_value_name, MAX_CAPI_WIDE_UNITS) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let data_va: u64 = if cb_data > 0u32 {
+        let .Some(raw) = guest_read_bytes_raw(lp_data, cb_data.to_u64()) else {
+            return ERROR_NOACCESS
+        }
+        let p = heap_alloc_bytes(mut state, raw)
+        if p == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+        p
+    } else {
+        0u64
+    }
+    let name_va = match stage_opt_wide(mut state, name) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free(mut state, data_va)
+            return e
+        }
+    }
+    let rc = Crypt32CHost.reg_set_value_ex_w(h_key, name_va, reserved, dw_type, data_va, cb_data)
+    heap_free(mut state, name_va)
+    heap_free(mut state, data_va)
+    rc
+}
+
+pub fn reg_enum_value_u(
+    mut state: Crypt32CState,
+    h_key: u64,
+    dw_index: u32,
+    lp_value_name: u64,
+    lpcch_value_name: u64,
+    lp_reserved: u64,
+    lp_type: u64,
+    lp_data: u64,
+    lpcb_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if lp_reserved != 0u64 || lp_value_name == 0u64 || lpcch_value_name == 0u64
+        || (lp_data != 0u64 && lpcb_data == 0u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !capi_guest_read_ok(lpcch_value_name, 4u64) || !capi_guest_write_ok(lpcch_value_name, 4u64) {
+        return ERROR_NOACCESS
+    }
+    if lp_type != 0u64 && !capi_guest_write_ok(lp_type, 4u64) { return ERROR_NOACCESS }
+    if lpcb_data != 0u64 && !capi_guest_write_ok(lpcb_data, 4u64) { return ERROR_NOACCESS }
+    if lp_data != 0u64 && !capi_guest_read_ok(lpcb_data, 4u64) { return ERROR_NOACCESS }
+    let name_cap = guest_read_u32_raw(lpcch_value_name) ?? 0u32
+    let data_cap = if lp_data != 0u64 { guest_read_u32_raw(lpcb_data) ?? 0u32 } else { 0u32 }
+    let name_buf_va = heap_alloc_zero(mut state, MAX_REG_VALUE_NAME_UNITS * 2u64)
+    let meta_va = heap_alloc_zero(mut state, 12u64)
+    if name_buf_va == 0u64 || meta_va == 0u64 {
+        heap_free(mut state, name_buf_va)
+        heap_free(mut state, meta_va)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let cch_va = meta_va
+    let ty_va = meta_va + 4u64
+    let cb_va = meta_va + 8u64
+    let _ = guest_write_u32_raw(cch_va, MAX_REG_VALUE_NAME_UNITS.to_u32())
+    let rc = Crypt32CHost.reg_enum_value_w(RegEnumValueArgs {
+        h_key, index: dw_index, name_va: name_buf_va, cch_name_va: cch_va,
+        type_va: ty_va, data_va: 0u64, cb_data_va: cb_va,
+    })
+    if rc != ERROR_SUCCESS {
+        heap_free(mut state, name_buf_va)
+        heap_free(mut state, meta_va)
+        return rc
+    }
+    let local_cch = guest_read_u32_raw(cch_va) ?? 0u32
+    let out_ty = guest_read_u32_raw(ty_va) ?? 0u32
+    let need_data = guest_read_u32_raw(cb_va) ?? 0u32
+    if name_cap <= local_cch {
+        heap_free(mut state, name_buf_va)
+        heap_free(mut state, meta_va)
+        if name_cap > 0u32 && !capi_guest_write_ok(lp_value_name, 2u64) { return ERROR_NOACCESS }
+        return ERROR_MORE_DATA
+    }
+    let name_bytes = (local_cch.to_u64() + 1u64) * 2u64
+    if !capi_guest_write_ok(lp_value_name, name_bytes) {
+        heap_free(mut state, name_buf_va)
+        heap_free(mut state, meta_va)
+        return ERROR_NOACCESS
+    }
+    if lp_data != 0u64 {
+        if data_cap < need_data {
+            if data_cap > 0u32 && !capi_guest_write_ok(lp_data, data_cap.to_u64()) {
+                heap_free(mut state, name_buf_va)
+                heap_free(mut state, meta_va)
+                return ERROR_NOACCESS
+            }
+            if guest_read_bytes_raw(name_buf_va, name_bytes) is .Some(nr) {
+                let _ = guest_write_bytes_raw(lp_value_name, nr)
+            }
+            heap_free(mut state, name_buf_va)
+            heap_free(mut state, meta_va)
+            let _ = guest_write_u32_raw(lpcch_value_name, local_cch)
+            if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, out_ty) }
+            let _ = guest_write_u32_raw(lpcb_data, need_data)
+            return ERROR_MORE_DATA
+        }
+        if !capi_guest_write_ok(lp_data, need_data.to_u64()) {
+            heap_free(mut state, name_buf_va)
+            heap_free(mut state, meta_va)
+            return ERROR_NOACCESS
+        }
+        let data_buf_va: u64 = if need_data > 0u32 {
+            let p = heap_alloc_zero(mut state, need_data.to_u64())
+            if p == 0u64 {
+                heap_free(mut state, name_buf_va)
+                heap_free(mut state, meta_va)
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            p
+        } else {
+            0u64
+        }
+        let got_data = need_data
+        let cur_cch = local_cch
+        let cur_ty = out_ty
+        if need_data > 0u32 {
+            let _ = guest_write_u32_raw(cch_va, MAX_REG_VALUE_NAME_UNITS.to_u32())
+            let _ = guest_write_u32_raw(cb_va, need_data)
+            let rc2 = Crypt32CHost.reg_enum_value_w(RegEnumValueArgs {
+                h_key, index: dw_index, name_va: name_buf_va, cch_name_va: cch_va,
+                type_va: ty_va, data_va: data_buf_va, cb_data_va: cb_va,
+            })
+            cur_cch = guest_read_u32_raw(cch_va) ?? cur_cch
+            cur_ty = guest_read_u32_raw(ty_va) ?? cur_ty
+            got_data = guest_read_u32_raw(cb_va) ?? 0u32
+            if rc2 == ERROR_MORE_DATA {
+                if name_cap <= cur_cch {
+                    heap_free(mut state, data_buf_va)
+                    heap_free(mut state, name_buf_va)
+                    heap_free(mut state, meta_va)
+                    return ERROR_MORE_DATA
+                }
+                let nb2 = (cur_cch.to_u64() + 1u64) * 2u64
+                if !capi_guest_write_ok(lp_value_name, nb2) {
+                    heap_free(mut state, data_buf_va)
+                    heap_free(mut state, name_buf_va)
+                    heap_free(mut state, meta_va)
+                    return ERROR_NOACCESS
+                }
+                if guest_read_bytes_raw(name_buf_va, nb2) is .Some(nr) {
+                    let _ = guest_write_bytes_raw(lp_value_name, nr)
+                }
+                heap_free(mut state, data_buf_va)
+                heap_free(mut state, name_buf_va)
+                heap_free(mut state, meta_va)
+                let _ = guest_write_u32_raw(lpcch_value_name, cur_cch)
+                if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, cur_ty) }
+                let _ = guest_write_u32_raw(lpcb_data, got_data)
+                return ERROR_MORE_DATA
+            }
+            if rc2 != ERROR_SUCCESS {
+                heap_free(mut state, data_buf_va)
+                heap_free(mut state, name_buf_va)
+                heap_free(mut state, meta_va)
+                return rc2
+            }
+        }
+        let nbf = (cur_cch.to_u64() + 1u64) * 2u64
+        if name_cap <= cur_cch {
+            heap_free(mut state, data_buf_va)
+            heap_free(mut state, name_buf_va)
+            heap_free(mut state, meta_va)
+            return ERROR_MORE_DATA
+        }
+        if !capi_guest_write_ok(lp_value_name, nbf) || !capi_guest_write_ok(lp_data, got_data.to_u64()) {
+            heap_free(mut state, data_buf_va)
+            heap_free(mut state, name_buf_va)
+            heap_free(mut state, meta_va)
+            return ERROR_NOACCESS
+        }
+        if guest_read_bytes_raw(name_buf_va, nbf) is .Some(nr) {
+            let _ = guest_write_bytes_raw(lp_value_name, nr)
+        }
+        if got_data > 0u32 && got_data <= need_data {
+            if guest_read_bytes_raw(data_buf_va, got_data.to_u64()) is .Some(dr) {
+                let _ = guest_write_bytes_raw(lp_data, dr)
+            }
+        }
+        heap_free(mut state, data_buf_va)
+        heap_free(mut state, name_buf_va)
+        heap_free(mut state, meta_va)
+        let _ = guest_write_u32_raw(lpcch_value_name, cur_cch)
+        if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, cur_ty) }
+        let _ = guest_write_u32_raw(lpcb_data, got_data)
+        return ERROR_SUCCESS
+    }
+    if guest_read_bytes_raw(name_buf_va, name_bytes) is .Some(nr) {
+        let _ = guest_write_bytes_raw(lp_value_name, nr)
+    }
+    heap_free(mut state, name_buf_va)
+    heap_free(mut state, meta_va)
+    let _ = guest_write_u32_raw(lpcch_value_name, local_cch)
+    if lp_type != 0u64 { let _ = guest_write_u32_raw(lp_type, out_ty) }
+    if lpcb_data != 0u64 { let _ = guest_write_u32_raw(lpcb_data, need_data) }
+    ERROR_SUCCESS
+}
+
+pub fn reg_query_info_key_u(
+    mut state: Crypt32CState,
+    h_key: u64,
+    lp_class: u64,
+    lpcch_class: u64,
+    lp_reserved: u64,
+    lpc_sub_keys: u64,
+    lpcb_max_sub_key: u64,
+    lpcb_max_class: u64,
+    lpc_values: u64,
+    lpcb_max_val_name: u64,
+    lpcb_max_val_len: u64,
+    lpcb_sec_desc: u64,
+    lpft_last_write: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Crypt32CHost } {
+    if lp_reserved != 0u64 || (lp_class != 0u64 && lpcch_class == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let ptrs: [u64; 8] = [
+        lpcch_class, lpc_sub_keys, lpcb_max_sub_key, lpcb_max_class,
+        lpc_values, lpcb_max_val_name, lpcb_max_val_len, lpcb_sec_desc,
+    ]
+    for i in 0u64..8u64 {
+        if ptrs[i] != 0u64 && !capi_guest_write_ok(ptrs[i], 4u64) { return ERROR_NOACCESS }
+    }
+    if lp_class != 0u64 && !capi_guest_read_ok(lpcch_class, 4u64) { return ERROR_NOACCESS }
+    if lpft_last_write != 0u64 && !capi_guest_write_ok(lpft_last_write, 8u64) {
+        return ERROR_NOACCESS
+    }
+    let s = heap_alloc_zero(mut state, 40u64)
+    if s == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let rc = Crypt32CHost.reg_query_info_key_w(RegQueryInfoArgs {
+        h_key, class_va: 0u64, cch_class_va: s, sub_keys_va: s + 4u64,
+        max_sub_key_va: s + 8u64, max_class_va: s + 12u64, values_va: s + 16u64,
+        max_val_name_va: s + 20u64, max_val_len_va: s + 24u64, sec_desc_va: s + 28u64,
+        last_write_va: s + 32u64,
+    })
+    if rc != ERROR_SUCCESS {
+        heap_free(mut state, s)
+        return rc
+    }
+    let class_len = guest_read_u32_raw(s) ?? 0u32
+    let short = false
+    if lp_class != 0u64 {
+        let cap = guest_read_u32_raw(lpcch_class) ?? 0u32
+        if cap <= class_len {
+            if cap > 0u32 && !capi_guest_write_ok(lp_class, 2u64) {
+                heap_free(mut state, s)
+                return ERROR_NOACCESS
+            }
+            short = true
+        } else {
+            let class_bytes = (class_len.to_u64() + 1u64) * 2u64
+            if !capi_guest_write_ok(lp_class, class_bytes) {
+                heap_free(mut state, s)
+                return ERROR_NOACCESS
+            }
+            let cbuf = heap_alloc_zero(mut state, class_bytes)
+            if cbuf == 0u64 {
+                heap_free(mut state, s)
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            let _ = guest_write_u32_raw(s, class_len + 1u32)
+            let rc2 = Crypt32CHost.reg_query_info_key_w(RegQueryInfoArgs {
+                h_key, class_va: cbuf, cch_class_va: s, sub_keys_va: s + 4u64,
+                max_sub_key_va: s + 8u64, max_class_va: s + 12u64, values_va: s + 16u64,
+                max_val_name_va: s + 20u64, max_val_len_va: s + 24u64, sec_desc_va: s + 28u64,
+                last_write_va: s + 32u64,
+            })
+            let local_cch = guest_read_u32_raw(s) ?? 0u32
+            if rc2 == ERROR_MORE_DATA || (rc2 == ERROR_SUCCESS && cap <= local_cch) {
+                heap_free(mut state, cbuf)
+                short = true
+            } else if rc2 != ERROR_SUCCESS {
+                heap_free(mut state, cbuf)
+                heap_free(mut state, s)
+                return rc2
+            } else {
+                let copy_bytes = (local_cch.to_u64() + 1u64) * 2u64
+                if !capi_guest_write_ok(lp_class, copy_bytes) {
+                    heap_free(mut state, cbuf)
+                    heap_free(mut state, s)
+                    return ERROR_NOACCESS
+                }
+                if copy_bytes <= class_bytes {
+                    if guest_read_bytes_raw(cbuf, copy_bytes) is .Some(cr) {
+                        let _ = guest_write_bytes_raw(lp_class, cr)
+                    }
+                }
+                heap_free(mut state, cbuf)
+            }
+        }
+    }
+    for i in 0u64..8u64 {
+        if ptrs[i] != 0u64 {
+            let v = guest_read_u32_raw(s + i * 4u64) ?? 0u32
+            let _ = guest_write_u32_raw(ptrs[i], v)
+        }
+    }
+    if lpft_last_write != 0u64 {
+        let ft = guest_read_u64_raw(s + 32u64) ?? 0u64
+        let _ = guest_write_u64_raw(lpft_last_write, ft)
+    }
+    heap_free(mut state, s)
+    if short { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
