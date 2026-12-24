@@ -2152,12 +2152,14 @@ priv fn compute_leaf_body_liveness(
 }
 
 /// Emit a single optimized basic block (`compile_block_outcome` when `opts.opt_region == true`,
-/// and fallback for `compile_region_outcome_with_stats`).
-priv fn compile_single_block_opt_with_stats(
+/// and fallback for `compile_region_outcome_with_stats`), optionally recording per-instruction
+/// cold-path PC trace spans when `trace.enabled`.
+priv fn compile_single_block_opt_with_trace(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
     exit_live_flags: u8,
     stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
 ) -> CompileRegionOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
@@ -2178,6 +2180,9 @@ priv fn compile_single_block_opt_with_stats(
             emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
         } else {
             emit_prologue(mut em)
+        }
+        if trace.enabled {
+            pc_trace_reset(mut trace, entry_rip, em.a.pos(), em.budget_debited_at_entry, PC_TRACE_KIND_SINGLE_OPT)
         }
 
         let facts = opt_facts_top()
@@ -2215,6 +2220,8 @@ priv fn compile_single_block_opt_with_stats(
                 && (count == 0u32 || ins.ip == expected_rip)
             {
                 if eval_jcc_const(facts.flags, jcc) is .Some(taken) {
+                    let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+                    let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
                     let target = ins.op(0u8).imm
                     let fall = ins.next_ip()
                     let total = count + 1u32
@@ -2224,6 +2231,9 @@ priv fn compile_single_block_opt_with_stats(
                         emit_static_exit(mut em, target, .CondBranch, .CondTaken)
                     } else {
                         emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+                    }
+                    if trace.enabled {
+                        pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
                     }
                     stats.branches_folded += 1u32
                     guest_bytes += ilen
@@ -2272,9 +2282,16 @@ priv fn compile_single_block_opt_with_stats(
                 let ins2 = cur_slice[i + 1u64]
                 let ilen2 = ins2.len.to_u32()
                 if ilen <= std.u32.MAX - ilen2 && guest_bytes <= std.u32.MAX - (ilen + ilen2) {
+                    let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+                    let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
                     if try_lower_fused_zero_jcc(mut em, ins, ins2, count) is .Some(step2) {
                         match step2 {
                             .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                                if trace.enabled {
+                                    pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
+                                    trace.last_insn_rip = ins2.ip
+                                    trace.last_insn_idx = count + 1u32
+                                }
                                 guest_bytes += ilen + ilen2
                                 count += 2u32
                                 terminated = true
@@ -2289,6 +2306,9 @@ priv fn compile_single_block_opt_with_stats(
                 }
             }
 
+            let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+            let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
+            let gb_before = if trace.enabled { em.guarded_call_bails.len() } else { 0u64 }
             let step = opt_emit_non_term(
                 mut em,
                 ins,
@@ -2301,6 +2321,9 @@ priv fn compile_single_block_opt_with_stats(
             )
             match step {
                 .Continue => {
+                    if trace.enabled {
+                        pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
+                    }
                     count += 1u32
                     guest_bytes += ilen
                     let nxt = ins.next_ip()
@@ -2310,6 +2333,15 @@ priv fn compile_single_block_opt_with_stats(
                     }
                 }
                 .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                    if trace.enabled {
+                        let has_gb = em.guarded_call_bails.len() > gb_before
+                        let gb_pos = if has_gb {
+                            em.guarded_call_bails[em.guarded_call_bails.len() - 1u64].cbz_pos
+                        } else {
+                            0u64
+                        }
+                        pc_trace_push_guarded_split(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before, has_gb, gb_pos)
+                    }
                     guest_bytes += ilen
                     count += 1u32
                     terminated = true
@@ -2367,6 +2399,28 @@ priv fn compile_single_block_opt_with_stats(
     }
 }
 
+priv fn compile_single_block_opt_entry_with_trace(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+) -> CompileStubOutcome fails { JitError } {
+    let single_len = find_single_block_len(insns, opts.max_insns)
+    if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
+        let single_slice = insns[0u64..single_len]
+        if detect_counted_loop(single_slice, opts) is .Some(plan) {
+            if move compile_counted_loop_with_trace(single_slice, plan, opts, exit_live_flags, stub_opts, mut trace) is .Some(cr) {
+                return .Compiled(move cr.stub_block)
+            }
+        }
+    }
+    match move compile_single_block_opt_with_trace(insns, opts, exit_live_flags, stub_opts, mut trace)? {
+        .Compiled(cr) => .Compiled(move cr.stub_block)
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+    }
+}
+
 /// Entry hook invoked by `compile_block_outcome_impl` when `opts.opt_region == true`.
 priv fn compile_single_block_opt_entry(
     insns: [x86_ir.DecodedInsn],
@@ -2374,19 +2428,8 @@ priv fn compile_single_block_opt_entry(
     exit_live_flags: u8,
     stub_opts: StubCompileOptions,
 ) -> CompileStubOutcome fails { JitError } {
-    let single_len = find_single_block_len(insns, opts.max_insns)
-    if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
-        let single_slice = insns[0u64..single_len]
-        if detect_counted_loop(single_slice, opts) is .Some(plan) {
-            if move compile_counted_loop(single_slice, plan, opts, exit_live_flags, stub_opts) is .Some(cr) {
-                return .Compiled(move cr.stub_block)
-            }
-        }
-    }
-    match move compile_single_block_opt_with_stats(insns, opts, exit_live_flags, stub_opts)? {
-        .Compiled(cr) => .Compiled(move cr.stub_block)
-        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
-    }
+    let no_trace = pc_trace_log_disabled()
+    compile_single_block_opt_entry_with_trace(insns, opts, exit_live_flags, stub_opts, mut no_trace)?
 }
 
 priv fn find_next_live_block(
@@ -2406,11 +2449,13 @@ priv fn find_next_live_block(
 }
 
 /// Internal multi-block DAG compiler. Returns `.None` to signal a clean fallback to
-/// single-block compilation of `region.blocks[0]`.
-priv fn try_compile_multi_block_region(
+/// single-block compilation of `region.blocks[0]`. Records cold-path per-instruction
+/// PC trace spans when `trace.enabled`.
+priv fn try_compile_multi_block_region_with_trace(
     reg: Region,
     opts: JitOptions,
     stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
 ) -> Option<CompiledRegion> {
     let nb = reg.blocks.len()
     if nb == 0u64 || nb > OPT_REGION_MAX_BLOCKS {
@@ -2590,6 +2635,9 @@ priv fn try_compile_multi_block_region(
     } else {
         emit_prologue(mut em)
     }
+    if trace.enabled {
+        pc_trace_reset(mut trace, entry_rip, em.a.pos(), em.budget_debited_at_entry, PC_TRACE_KIND_MULTI)
+    }
 
     let blk_pos: Vec<u64> = Vec.filled(nb, 0u64)
     let blk_emitted: Vec<bool> = Vec.filled(nb, false)
@@ -2728,6 +2776,8 @@ priv fn try_compile_multi_block_region(
                 }
             }
             let d_done = bail_done_for(em, max_path, rem_max[bi], i.to_u32())
+            let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+            let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
             let step = opt_emit_non_term(
                 mut em,
                 ins,
@@ -2740,6 +2790,9 @@ priv fn try_compile_multi_block_region(
             )
             if step != .Continue {
                 return .None
+            }
+            if trace.enabled {
+                pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, d_done, fs_before)
             }
             exp_rip = ins.next_ip()
         }
@@ -2755,6 +2808,8 @@ priv fn try_compile_multi_block_region(
                 // Constant-branch folding wins over `CCMP`!
                 let skip_cmp = live[k_len] == 0u8
                 let d_done = bail_done_for(em, max_path, rem_max[bi], (body_end - 1u64).to_u32())
+                let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+                let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
                 let step = opt_emit_non_term(
                     mut em,
                     cmp1,
@@ -2768,8 +2823,13 @@ priv fn try_compile_multi_block_region(
                 if step != .Continue {
                     return .None
                 }
+                if trace.enabled {
+                    pc_trace_push(mut trace, start_w, em.a.pos(), cmp1.ip, d_done, fs_before)
+                }
             } else {
                 let cmp1_done = bail_done_for(em, max_path, rem_max[bi], (body_end - 1u64).to_u32())
+                let cmp1_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                let cmp1_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
                 em.cur_live_out = F_NZCV
                 em.rsp_alias_mask = 0u16
                 let step = lower_one_insn(
@@ -2781,6 +2841,9 @@ priv fn try_compile_multi_block_region(
                 if step != .Continue {
                     return .None
                 }
+                if trace.enabled {
+                    pc_trace_push(mut trace, cmp1_start, em.a.pos(), cmp1.ip, cmp1_done, cmp1_fs)
+                }
                 facts_update(mut facts, cmp1)
                 let ec1 = eval_cond_live(mut em, cc1, R_T2)
                 if ec1 is .Host(a64_cc1) && a64_cc1 < 14u32 {
@@ -2791,6 +2854,8 @@ priv fn try_compile_multi_block_region(
                     let a64_cc2 = sub_cond_code(cc2)
                     let nzcv_target_cc = if ccmp_shared_taken { a64_cc2 } else { a64_cc2 ^ 1u32 }
                     let nzcv_imm = nzcv_making_true(nzcv_target_cc)
+                    let cmp2_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                    let cmp2_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
                     let exact_bud = !(em.opts.pin_regs && em.opts.budget_light)
                     if exact_bud {
                         if em.opts.pin_regs && em.budget_debited_at_entry {
@@ -2805,6 +2870,10 @@ priv fn try_compile_multi_block_region(
                         }
                     }
                     emit_ccmp_for_cmp2(mut em, cmp2, nzcv_imm, inv_cc1)
+                    if trace.enabled {
+                        let cmp2_done = bail_done_for(em, max_path, rem_max[bi], k_len.to_u32())
+                        pc_trace_push(mut trace, cmp2_start, em.a.pos(), cmp2.ip, cmp2_done, cmp2_fs)
+                    }
                     em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
                     facts.flags = flag_known_none()
                     blk_consumed[bj] = true
@@ -2861,6 +2930,7 @@ priv fn try_compile_multi_block_region(
                         }
                     }
 
+                    let jcc2_start = if trace.enabled { em.a.pos() } else { 0u64 }
                     let common_bud = if delta_f == delta_t { delta_f } else { 0i64 }
                     emit_budget_adjust(mut em, common_bud)
                     let rem_df = delta_f - common_bud
@@ -2877,6 +2947,10 @@ priv fn try_compile_multi_block_region(
                     } else {
                         let next_after = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
                         emit_region_goto(mut em, taken2, dt_opt, next_after, 0u8, rem_dt, .CondBranch, .CondTaken, mut pending)
+                    }
+                    if trace.enabled {
+                        let jcc2_done = bail_done_for(em, max_path, rem_max[bi], k_len.to_u32() + 1u32)
+                        pc_trace_push(mut trace, jcc2_start, em.a.pos(), bj_insns[1u64].ip, jcc2_done, flag_state_mem_all())
                     }
                     continue
                 }
@@ -2939,9 +3013,17 @@ priv fn try_compile_multi_block_region(
                 }
                 let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
                 let delta = edge_budget_delta(em, rem_max[bi], k32, rm)
+                let jmp_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                let jmp_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
                 emit_region_goto(mut em, target, d_opt, next_emit, fl, delta, .DirectBranch, .DirectBranch, mut pending)
+                if trace.enabled {
+                    let jmp_done = bail_done_for(em, max_path, rem_max[bi], (k_len - 1u64).to_u32())
+                    pc_trace_push(mut trace, jmp_start, em.a.pos(), insns[k_len - 1u64].ip, jmp_done, jmp_fs)
+                }
             }
             .Cond { cc, fall_rip, taken_rip } => {
+                let cond_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                let cond_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
                 let const_dir = eval_jcc_const(facts.flags, cc)
                 let ec = match const_dir {
                     .Some(v) => {
@@ -3047,6 +3129,10 @@ priv fn try_compile_multi_block_region(
                         }
                     }
                 }
+                if trace.enabled {
+                    let cond_done = bail_done_for(em, max_path, rem_max[bi], (k_len - 1u64).to_u32())
+                    pc_trace_push(mut trace, cond_start, em.a.pos(), insns[k_len - 1u64].ip, cond_done, cond_fs)
+                }
             }
             .Call { ret_rip, .. } => {
                 let li = inline_leaf[bi]
@@ -3064,6 +3150,8 @@ priv fn try_compile_multi_block_region(
                     let leaf_live = compute_leaf_body_liveness(leaf_insns, opts, ret_live)
                     for lj in 0u64..leaf_body_n {
                         let lins = leaf_insns[lj]
+                        let l_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                        let l_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
                         let step = opt_emit_non_term(
                             mut em,
                             lins,
@@ -3076,6 +3164,10 @@ priv fn try_compile_multi_block_region(
                         )
                         if step != .Continue {
                             return .None
+                        }
+                        if trace.enabled {
+                            let l_done = bail_done_for(em, max_path, rem_max[bi], k_len.to_u32() + lj.to_u32())
+                            pc_trace_push(mut trace, l_start, em.a.pos(), lins.ip, l_done, l_fs)
                         }
                     }
                     stats.leaves_inlined += 1u32
@@ -3100,7 +3192,13 @@ priv fn try_compile_multi_block_region(
                     }
                     let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
                     let delta = edge_budget_delta(em, rem_max[bi], k32, rm_r)
+                    let lret_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                    let lret_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
                     emit_region_goto(mut em, ret_rip, dr_opt, next_emit, ret_live, delta, .Fallthrough, .Fallthrough, mut pending)
+                    if trace.enabled {
+                        let lret_done = bail_done_for(em, max_path, rem_max[bi], k_len.to_u32() + leaf_body_n.to_u32())
+                        pc_trace_push(mut trace, lret_start, em.a.pos(), leaf_insns[leaf_body_n].ip, lret_done, lret_fs)
+                    }
                 } else {
                     facts.rsp_alias_mask = 0u16
                     em.rsp_alias_mask = 0u16
@@ -3111,9 +3209,21 @@ priv fn try_compile_multi_block_region(
                     if em.opts.pin_regs && em.budget_debited_at_entry && rem_max[bi] > k32 {
                         emit_budget_adjust(mut em, (rem_max[bi] - k32).to_i64())
                     }
+                    let t_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                    let t_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
+                    let gb_before = if trace.enabled { em.guarded_call_bails.len() } else { 0u64 }
                     let step = lower_one_insn(mut em, tins, td, if k_len == 1u64 { tins.ip } else { exp_rip })
                     if !(step is .Terminated { .. }) {
                         return .None
+                    }
+                    if trace.enabled {
+                        let has_gb = em.guarded_call_bails.len() > gb_before
+                        let gb_pos = if has_gb {
+                            em.guarded_call_bails[em.guarded_call_bails.len() - 1u64].cbz_pos
+                        } else {
+                            0u64
+                        }
+                        pc_trace_push_guarded_split(mut trace, t_start, em.a.pos(), tins.ip, td, t_fs, has_gb, gb_pos)
                     }
                 }
             }
@@ -3125,9 +3235,21 @@ priv fn try_compile_multi_block_region(
                 if em.opts.pin_regs && em.budget_debited_at_entry && rem_max[bi] > k32 {
                     emit_budget_adjust(mut em, (rem_max[bi] - k32).to_i64())
                 }
+                let t_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                let t_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
+                let gb_before = if trace.enabled { em.guarded_call_bails.len() } else { 0u64 }
                 let step = lower_one_insn(mut em, tins, td, if k_len == 1u64 { tins.ip } else { exp_rip })
                 if !(step is .Terminated { .. }) {
                     return .None
+                }
+                if trace.enabled {
+                    let has_gb = em.guarded_call_bails.len() > gb_before
+                    let gb_pos = if has_gb {
+                        em.guarded_call_bails[em.guarded_call_bails.len() - 1u64].cbz_pos
+                    } else {
+                        0u64
+                    }
+                    pc_trace_push_guarded_split(mut trace, t_start, em.a.pos(), tins.ip, td, t_fs, has_gb, gb_pos)
                 }
             }
         }
@@ -3163,13 +3285,11 @@ priv fn try_compile_multi_block_region(
     })
 }
 
-/// Compile a `Region` with explicit `StubCompileOptions`, returning both the compiled
-/// block and `RegionStats`. When `opts.opt_region == false`, compiles only `region.blocks[0]`
-/// via the baseline `compile_block_outcome_with_stubs` path.
-pub fn compile_region_outcome_with_stats(
+priv fn compile_region_outcome_with_trace(
     reg: Region,
     opts: JitOptions,
     stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
 ) -> CompileRegionOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
@@ -3193,23 +3313,143 @@ pub fn compile_region_outcome_with_stats(
     if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
         let single_slice = entry[0u64..single_len]
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
-            if move compile_counted_loop(single_slice, plan, opts, reg.exit_live_flags, eff_stub) is .Some(cr) {
+            if move compile_counted_loop_with_trace(single_slice, plan, opts, reg.exit_live_flags, eff_stub, mut trace) is .Some(cr) {
                 return .Compiled(move cr)
             }
         }
     }
     if reg.blocks.len() == 1u64 && reg.leaf_callees.is_empty() {
-        return compile_single_block_opt_with_stats(entry, opts, reg.exit_live_flags, eff_stub)?
+        return compile_single_block_opt_with_trace(entry, opts, reg.exit_live_flags, eff_stub, mut trace)?
     }
-    if move try_compile_multi_block_region(reg, opts, eff_stub) is .Some(cr) {
+    if move try_compile_multi_block_region_with_trace(reg, opts, eff_stub, mut trace) is .Some(cr) {
         return .Compiled(move cr)
     }
-    compile_single_block_opt_with_stats(
+    compile_single_block_opt_with_trace(
         reg.blocks[0u64].insns.view_of(),
         opts,
         reg.exit_live_flags,
         eff_stub,
+        mut trace,
     )?
+}
+
+/// Cold-path re-emission of `reg` (matching `compile_region_outcome_with_stats`
+/// byte-for-byte across baseline, single-block `opt_region`, multi-block forward
+/// DAG merging with leaf-call inlining, and `opt_loops` 2x unrolling) returning
+/// the resolved `BlockPcTrace`, exact unpatched `words`, and per-instruction spans.
+pub fn trace_region_pc(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    pc_word_off: u64,
+) -> Option<RegionPcTrace> {
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 || reg.blocks.is_empty() || reg.blocks[0u64].insns.is_empty() {
+        return .None
+    }
+    let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    if !opts.opt_region {
+        return trace_baseline_block_pc_with_words(
+            reg.blocks[0u64].insns.view_of(),
+            opts,
+            reg.exit_live_flags,
+            eff_stub,
+            pc_word_off,
+        )
+    }
+    let entry_rip = reg.blocks[0u64].insns[0u64].ip
+    let log = pc_trace_log_enabled()
+    let cr = match move (try compile_region_outcome_with_trace(reg, opts, eff_stub, mut log)) {
+        .Ok(.Compiled(c)) => move c
+        _ => return .None
+    }
+    let bic = cr.stub_block.block.insn_count
+    let words = move cr.stub_block.block.aot_words
+    let total_words = words.len()
+    if total_words == 0u64 || total_words > (std.u32.MAX / 4u32).to_u64() {
+        return .None
+    }
+    let tr = resolve_block_pc_trace(
+        log.spans.view_of(),
+        entry_rip,
+        total_words,
+        log.body_start_w,
+        log.last_insn_rip,
+        log.last_insn_idx,
+        log.budget_debited_at_entry,
+        pc_word_off,
+    )
+    .Some(RegionPcTrace {
+        trace: tr
+        words: move words
+        spans: move log.spans
+        block_insn_count: bic
+        is_opt_region: true
+        is_counted_loop: log.kind == PC_TRACE_KIND_LOOP
+        is_multi_block: log.kind == PC_TRACE_KIND_MULTI
+    })
+}
+
+/// Cold-path re-emission of a single decoded block `insns` (matching
+/// `compile_block_outcome_impl` across baseline, single-block `opt_region`, and
+/// `opt_loops` 2x unrolling) returning `BlockPcTrace`, exact unpatched `words`,
+/// and per-instruction spans.
+pub fn trace_opt_block_pc(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    pc_word_off: u64,
+) -> Option<RegionPcTrace> {
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 || insns.is_empty() {
+        return .None
+    }
+    let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    if !opts.opt_region {
+        return trace_baseline_block_pc_with_words(insns, opts, exit_live_flags, eff_stub, pc_word_off)
+    }
+    let entry_rip = insns[0u64].ip
+    let log = pc_trace_log_enabled()
+    let sb = match move (try compile_single_block_opt_entry_with_trace(insns, opts, exit_live_flags, eff_stub, mut log)) {
+        .Ok(.Compiled(s)) => move s
+        _ => return .None
+    }
+    let bic = sb.block.insn_count
+    let words = move sb.block.aot_words
+    let total_words = words.len()
+    if total_words == 0u64 || total_words > (std.u32.MAX / 4u32).to_u64() {
+        return .None
+    }
+    let tr = resolve_block_pc_trace(
+        log.spans.view_of(),
+        entry_rip,
+        total_words,
+        log.body_start_w,
+        log.last_insn_rip,
+        log.last_insn_idx,
+        log.budget_debited_at_entry,
+        pc_word_off,
+    )
+    .Some(RegionPcTrace {
+        trace: tr
+        words: move words
+        spans: move log.spans
+        block_insn_count: bic
+        is_opt_region: true
+        is_counted_loop: log.kind == PC_TRACE_KIND_LOOP
+        is_multi_block: false
+    })
+}
+
+/// Compile a `Region` with explicit `StubCompileOptions`, returning both the compiled
+/// block and `RegionStats`. When `opts.opt_region == false`, compiles only `region.blocks[0]`
+/// via the baseline `compile_block_outcome_with_stubs` path.
+pub fn compile_region_outcome_with_stats(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+) -> CompileRegionOutcome fails { JitError } {
+    let no_trace = pc_trace_log_disabled()
+    compile_region_outcome_with_trace(reg, opts, stub_opts, mut no_trace)?
 }
 
 /// Compile a `Region` with explicit `StubCompileOptions` (convenience wrapper for `x86_aot_cache`).

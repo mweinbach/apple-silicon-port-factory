@@ -998,24 +998,220 @@ priv fn encode_flag_src(src: FlagSrc) -> u8 {
     }
 }
 
-/// Pure cold-path re-emission of `insns` (matching `compile_block_outcome_impl`)
-/// that maps ARM64 instruction word offset `pc_word_off` relative to block start
-/// to the exact faulting guest instruction RIP and the `FlagState` live in `NZCV`
-/// at that point. Zero `MAP_JIT` access; returns `.None` if `insns` is empty,
-/// `opts` is invalid, or compilation overflows/bails on instruction 0.
-pub fn trace_block_pc(
+/// One recorded ARM64 instruction word span `[word_start, word_end)` emitted for
+/// a single guest instruction during cold-path PC tracing (`24` B, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PcTraceSpan {
+    pub word_start: u32
+    pub word_end: u32
+    pub guest_rip: u64
+    pub insn_index: u32
+    pub flag_src: u8
+    pub flag_host: u8
+    pub flag_mem: u8
+}
+
+/// Cold-path PC trace paired with the exact unpatched ARM64 machine-code words
+/// and per-instruction word spans emitted for a baseline block, optimized
+/// single/multi-block `Region`, or 2x unrolled counted loop.
+pub struct RegionPcTrace {
+    pub trace: BlockPcTrace
+    pub words: Vec<u32>
+    pub spans: Vec<PcTraceSpan>
+    /// `CompiledBlock.insn_count` (`max_path` for multi-block regions, loop `n`
+    /// for 2x unrolled counted loops, entry-block count for single-block paths).
+    pub block_insn_count: u32
+    pub is_opt_region: bool
+    pub is_counted_loop: bool
+    pub is_multi_block: bool
+}
+
+/// Return the emitted ARM64 instruction word at `word_off`, or `.None` if out of range.
+pub fn RegionPcTrace.word_at(tr: RegionPcTrace, word_off: u64) -> Option<u32> {
+    if word_off < tr.words.len() {
+        .Some(tr.words[word_off])
+    } else {
+        .None
+    }
+}
+
+priv const PC_TRACE_KIND_BASELINE: u8 = 0u8
+priv const PC_TRACE_KIND_SINGLE_OPT: u8 = 1u8
+priv const PC_TRACE_KIND_LOOP: u8 = 2u8
+priv const PC_TRACE_KIND_MULTI: u8 = 3u8
+
+/// Internal cold-path span collector passed to `opt_region` / `opt_loops` emitters.
+/// When `enabled` is `false`, `spans` remains an empty zero-allocation `Vec` and
+/// no recording occurs.
+priv struct PcTraceLog {
+    enabled: bool
+    kind: u8
+    budget_debited_at_entry: bool
+    body_start_w: u64
+    last_insn_rip: u64
+    last_insn_idx: u32
+    spans: Vec<PcTraceSpan>
+}
+
+priv fn pc_trace_log_disabled() -> PcTraceLog {
+    PcTraceLog {
+        enabled: false
+        kind: PC_TRACE_KIND_BASELINE
+        budget_debited_at_entry: false
+        body_start_w: 0u64
+        last_insn_rip: 0u64
+        last_insn_idx: 0u32
+        spans: []
+    }
+}
+
+priv fn pc_trace_log_enabled() -> PcTraceLog {
+    PcTraceLog {
+        enabled: true
+        kind: PC_TRACE_KIND_BASELINE
+        budget_debited_at_entry: false
+        body_start_w: 0u64
+        last_insn_rip: 0u64
+        last_insn_idx: 0u32
+        spans: []
+    }
+}
+
+priv fn pc_trace_reset(
+    mut log: PcTraceLog,
+    entry_rip: u64,
+    body_start_w: u64,
+    budget_debited_at_entry: bool,
+    kind: u8,
+) {
+    if !log.enabled {
+        return
+    }
+    log.spans.clear()
+    log.kind = kind
+    log.budget_debited_at_entry = budget_debited_at_entry
+    log.body_start_w = body_start_w
+    log.last_insn_rip = entry_rip
+    log.last_insn_idx = 0u32
+}
+
+priv fn pc_trace_push(
+    mut log: PcTraceLog,
+    start_w: u64,
+    end_w: u64,
+    guest_rip: u64,
+    insn_index: u32,
+    fs: FlagState,
+) {
+    if !log.enabled {
+        return
+    }
+    log.last_insn_rip = guest_rip
+    log.last_insn_idx = insn_index
+    if end_w <= start_w || end_w > std.u32.MAX.to_u64() {
+        return
+    }
+    log.spans.push(PcTraceSpan {
+        word_start: start_w.to_u32()
+        word_end: end_w.to_u32()
+        guest_rip
+        insn_index
+        flag_src: encode_flag_src(fs.src)
+        flag_host: fs.host
+        flag_mem: fs.mem
+    })
+}
+
+priv fn pc_trace_push_guarded_split(
+    mut log: PcTraceLog,
+    start_w: u64,
+    end_w: u64,
+    guest_rip: u64,
+    insn_index: u32,
+    fs_before: FlagState,
+    has_new_guarded: bool,
+    cbz_pos: u64,
+) {
+    if !log.enabled {
+        return
+    }
+    // After a guarded indirect call invokes `stub_probe_only`, flags were
+    // already flushed to `Cpu` and `NZCV` holds the probe comparison.
+    if has_new_guarded && cbz_pos > start_w && cbz_pos < end_w {
+        pc_trace_push(mut log, start_w, cbz_pos, guest_rip, insn_index, fs_before)
+        pc_trace_push(mut log, cbz_pos, end_w, guest_rip, insn_index, flag_state_mem_all())
+    } else if has_new_guarded && cbz_pos <= start_w {
+        pc_trace_push(mut log, start_w, end_w, guest_rip, insn_index, flag_state_mem_all())
+    } else {
+        pc_trace_push(mut log, start_w, end_w, guest_rip, insn_index, fs_before)
+    }
+}
+
+priv fn resolve_block_pc_trace(
+    spans: [PcTraceSpan],
+    entry_rip: u64,
+    total_words: u64,
+    body_start_w: u64,
+    last_insn_rip: u64,
+    last_insn_idx: u32,
+    budget_debited_at_entry: bool,
+    pc_word_off: u64,
+) -> BlockPcTrace {
+    let last_end_w = body_start_w
+    let n = spans.len()
+    let i: u64 = 0u64
+    while i < n {
+        let sp = spans[i]
+        let sw = sp.word_start.to_u64()
+        let ew = sp.word_end.to_u64()
+        if ew > last_end_w {
+            last_end_w = ew
+        }
+        if pc_word_off >= sw && pc_word_off < ew {
+            return BlockPcTrace {
+                guest_rip: sp.guest_rip
+                insn_index: sp.insn_index
+                total_words: total_words.to_u32()
+                flag_src: sp.flag_src
+                flag_host: sp.flag_host
+                flag_mem: sp.flag_mem
+                budget_debited_at_entry
+                matched_insn: true
+            }
+        }
+        i += 1u64
+    }
+    let mem_fs = flag_state_mem_all()
+    let at_tail = pc_word_off >= last_end_w
+    BlockPcTrace {
+        guest_rip: if at_tail { last_insn_rip } else { entry_rip }
+        insn_index: if at_tail { last_insn_idx } else { 0u32 }
+        total_words: total_words.to_u32()
+        flag_src: encode_flag_src(mem_fs.src)
+        flag_host: mem_fs.host
+        flag_mem: mem_fs.mem
+        budget_debited_at_entry
+        matched_insn: false
+    }
+}
+
+/// Pure cold-path baseline re-emission of `insns` (matching
+/// `compile_block_outcome_impl` with `opts.opt_region == false` and applying
+/// `Emitter.finish_block`'s entry budget-sub patch) returning `RegionPcTrace`.
+priv fn trace_baseline_block_pc_with_words(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
     exit_live_flags: u8,
     stub_opts: StubCompileOptions,
     pc_word_off: u64,
-) -> Option<BlockPcTrace> {
+) -> Option<RegionPcTrace> {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 || insns.is_empty() {
         return .None
     }
     let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
     let exit_mask = exit_live_flags & F_ALL
     let slice_len = insns.len()
+    let log = pc_trace_log_enabled()
     loop {
         let cur_slice = insns[0u64..slice_len]
         let entry_rip = cur_slice[0u64].ip
@@ -1028,20 +1224,15 @@ pub fn trace_block_pc(
         } else {
             emit_prologue(mut em)
         }
+        let body_start_w = em.a.pos()
+        pc_trace_reset(mut log, entry_rip, body_start_w, em.budget_debited_at_entry, PC_TRACE_KIND_BASELINE)
 
         let count: u32 = 0u32
         let guest_bytes: u32 = 0u32
         let expected_rip = entry_rip
         let terminated = false
         let retry_prefix = false
-
-        let hit = false
-        let hit_rip = entry_rip
-        let hit_idx: u32 = 0u32
-        let hit_fs = flag_state_mem_all()
-        let last_end_w = em.a.pos()
         let last_insn_rip = entry_rip
-        let body_start_w = em.a.pos()
 
         let i: u64 = 0u64
         while i < slice_len && count < opts.max_insns {
@@ -1069,13 +1260,7 @@ pub fn trace_block_pc(
                     let fs_before = em.flags
                     if try_lower_fused_zero_jcc(mut em, ins, ins2, count) is .Some(.Terminated { .. }) {
                         let end_w = em.a.pos()
-                        if !hit && pc_word_off >= start_w && pc_word_off < end_w {
-                            hit = true
-                            hit_rip = ins.ip
-                            hit_idx = count
-                            hit_fs = fs_before
-                        }
-                        last_end_w = end_w
+                        pc_trace_push(mut log, start_w, end_w, ins.ip, count, fs_before)
                         last_insn_rip = ins2.ip
                         guest_bytes += ilen + ilen2
                         count += 2u32
@@ -1093,13 +1278,7 @@ pub fn trace_block_pc(
             let end_w = em.a.pos()
             match step {
                 .Continue => {
-                    if !hit && pc_word_off >= start_w && pc_word_off < end_w {
-                        hit = true
-                        hit_rip = ins.ip
-                        hit_idx = count
-                        hit_fs = fs_before
-                    }
-                    last_end_w = end_w
+                    pc_trace_push(mut log, start_w, end_w, ins.ip, count, fs_before)
                     last_insn_rip = ins.ip
                     count += 1u32
                     guest_bytes += ilen
@@ -1110,17 +1289,13 @@ pub fn trace_block_pc(
                     }
                 }
                 .Terminated { .. } => {
-                    if !hit && pc_word_off >= start_w && pc_word_off < end_w {
-                        hit = true
-                        hit_rip = ins.ip
-                        hit_idx = count
-                        // After a guarded indirect call invokes `stub_probe_only`, flags were
-                        // already flushed to `Cpu` and `NZCV` holds the probe comparison.
-                        let after_probe = em.guarded_call_bails.len() > gb_before
-                            && pc_word_off >= em.guarded_call_bails[em.guarded_call_bails.len() - 1u64].cbz_pos
-                        hit_fs = if after_probe { flag_state_mem_all() } else { fs_before }
+                    let has_gb = em.guarded_call_bails.len() > gb_before
+                    let gb_pos = if has_gb {
+                        em.guarded_call_bails[em.guarded_call_bails.len() - 1u64].cbz_pos
+                    } else {
+                        0u64
                     }
-                    last_end_w = end_w
+                    pc_trace_push_guarded_split(mut log, start_w, end_w, ins.ip, count, fs_before, has_gb, gb_pos)
                     last_insn_rip = ins.ip
                     guest_bytes += ilen
                     count += 1u32
@@ -1160,37 +1335,62 @@ pub fn trace_block_pc(
         if em.a.overflow() {
             return .None
         }
-        let total_words = em.a.pos()
-        if total_words > std.u32.MAX.to_u64() {
+        let debited = em.budget_debited_at_entry
+        let budget_patch = debited && !em.budget_far_head && em.budget_sub_word != A64_NOP
+        let budget_pos = em.budget_sub_pos
+        let budget_word = em.budget_sub_word
+        let words = em.a.into_words()
+        let total_words = words.len()
+        if total_words == 0u64 || total_words > (std.u32.MAX / 4u32).to_u64() {
             return .None
         }
-        let out_rip = if hit {
-            hit_rip
-        } else if pc_word_off < body_start_w {
-            entry_rip
-        } else if pc_word_off >= last_end_w {
-            last_insn_rip
-        } else {
-            entry_rip
+        if budget_patch && budget_pos < total_words {
+            words[budget_pos] = budget_word
         }
-        let out_idx = if hit {
-            hit_idx
-        } else if pc_word_off >= last_end_w {
-            count - 1u32
-        } else {
-            0u32
-        }
-        let out_fs = if hit { hit_fs } else { flag_state_mem_all() }
-        return .Some(BlockPcTrace {
-            guest_rip: out_rip
-            insn_index: out_idx
-            total_words: total_words.to_u32()
-            flag_src: encode_flag_src(out_fs.src)
-            flag_host: out_fs.host
-            flag_mem: out_fs.mem
-            budget_debited_at_entry: em.budget_debited_at_entry
-            matched_insn: hit
+        let tr = resolve_block_pc_trace(
+            log.spans.view_of(),
+            entry_rip,
+            total_words,
+            body_start_w,
+            last_insn_rip,
+            count - 1u32,
+            debited,
+            pc_word_off,
+        )
+        return .Some(RegionPcTrace {
+            trace: tr
+            words: move words
+            spans: move log.spans
+            block_insn_count: count
+            is_opt_region: false
+            is_counted_loop: false
+            is_multi_block: false
         })
+    }
+}
+
+/// Pure cold-path re-emission of `insns` (matching `compile_block_outcome_impl`,
+/// including `opts.opt_region == true` single-block optimization and `opt_loops`
+/// 2x unrolling) that maps ARM64 instruction word offset `pc_word_off` relative
+/// to block start to the exact faulting guest instruction RIP and the `FlagState`
+/// live in `NZCV` at that point. Zero `MAP_JIT` access; returns `.None` if `insns`
+/// is empty, `opts` is invalid, or compilation overflows/bails on instruction 0.
+pub fn trace_block_pc(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    pc_word_off: u64,
+) -> Option<BlockPcTrace> {
+    if opts.opt_region {
+        return match move trace_opt_block_pc(insns, opts, exit_live_flags, stub_opts, pc_word_off) {
+            .Some(r) => .Some(r.trace)
+            .None => .None
+        }
+    }
+    match move trace_baseline_block_pc_with_words(insns, opts, exit_live_flags, stub_opts, pc_word_off) {
+        .Some(r) => .Some(r.trace)
+        .None => .None
     }
 }
 

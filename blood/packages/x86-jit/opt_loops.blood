@@ -499,7 +499,7 @@ priv fn emit_trips_ge2_check(mut em: Emitter, plan: CountedLoopPlan) -> u64 {
 
 /// Emit the body instructions `0..n-1` of a counted loop, skipping indices in `skip_mask`.
 /// Returns `false` if any instruction unexpectedly fails to lower (triggering fallback).
-priv fn emit_loop_body_copy(
+priv fn emit_loop_body_copy_with_trace(
     mut em: Emitter,
     insns: [x86_ir.DecodedInsn],
     n: u64,
@@ -507,6 +507,7 @@ priv fn emit_loop_body_copy(
     skip_mask: u16,
     mut facts: OptFacts,
     mut stats: RegionStats,
+    mut trace: PcTraceLog,
 ) -> bool {
     if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() || live.len() < n {
         return false
@@ -518,6 +519,8 @@ priv fn emit_loop_body_copy(
             continue
         }
         let ins = insns[i]
+        let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+        let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
         let step = opt_emit_non_term(
             mut em,
             ins,
@@ -531,18 +534,23 @@ priv fn emit_loop_body_copy(
         if step != .Continue {
             return false
         }
+        if trace.enabled {
+            pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, i.to_u32(), fs_before)
+        }
     }
     true
 }
 
-/// Compile a detected single-block counted self-loop into a safe 2x unrolled ARM64 block.
+/// Compile a detected single-block counted self-loop into a safe 2x unrolled ARM64 block,
+/// optionally recording per-instruction cold-path PC trace spans when `trace.enabled`.
 /// Returns `.None` on any unexpected bailout/overflow so the caller falls back cleanly.
-priv fn compile_counted_loop(
+priv fn compile_counted_loop_with_trace(
     insns: [x86_ir.DecodedInsn],
     plan: CountedLoopPlan,
     opts: JitOptions,
     exit_live_flags: u8,
     stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
 ) -> Option<CompiledRegion> {
     let n = plan.insn_count.to_u64()
     if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() || n > opts.max_insns.to_u64() {
@@ -550,7 +558,8 @@ priv fn compile_counted_loop(
     }
     let n32 = n.to_u32()
     let entry_rip = insns[0u64].ip
-    let fall_rip = insns[n - 1u64].next_ip()
+    let jcc_ins = insns[n - 1u64]
+    let fall_rip = jcc_ins.next_ip()
     let guest_bytes = insns_byte_span(insns, n)
     if guest_bytes > std.u32.MAX.to_u64() {
         return .None
@@ -575,6 +584,9 @@ priv fn compile_counted_loop(
     } else {
         emit_prologue(mut em)
     }
+    if trace.enabled {
+        pc_trace_reset(mut trace, entry_rip, em.a.pos(), em.budget_debited_at_entry, PC_TRACE_KIND_LOOP)
+    }
 
     let stats = RegionStats {}
     let hoist_facts = opt_facts_top()
@@ -584,9 +596,14 @@ priv fn compile_counted_loop(
             let bit: u16 = 1u16 << i.to_u16()
             if (plan.hoist_mask & bit) != 0u16 {
                 let ins = insns[i]
+                let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+                let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
                 let step = opt_emit_non_term(mut em, ins, F_ALL, false, i.to_u32(), ins.ip, mut hoist_facts, mut stats)
                 if step != .Continue {
                     return .None
+                }
+                if trace.enabled {
+                    pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, i.to_u32(), fs_before)
                 }
             }
         }
@@ -612,7 +629,7 @@ priv fn compile_counted_loop(
     // 3. Unrolled iteration 0 (omits `jcc`; `cmp` is also elided when `entry_live_in == 0`).
     let f0 = clone_facts(hoist_facts)
     f0.flags = flag_known_none()
-    if !emit_loop_body_copy(mut em, insns, n, iter0_live.view_of(), plan.hoist_mask, mut f0, mut stats) {
+    if !emit_loop_body_copy_with_trace(mut em, insns, n, iter0_live.view_of(), plan.hoist_mask, mut f0, mut stats, mut trace) {
         return .None
     }
     // Commit iter 0's budget (and pre-debit iter 1's budget in pinned mode) without touching `NZCV`.
@@ -624,17 +641,22 @@ priv fn compile_counted_loop(
 
     // 4. Unrolled iteration 1 (also skips any later loop-invariant reloads in `inv_mask`).
     let f1 = clone_facts(f0)
-    if !emit_loop_body_copy(mut em, insns, n, iter1_live.view_of(), plan.inv_mask, mut f1, mut stats) {
+    if !emit_loop_body_copy_with_trace(mut em, insns, n, iter1_live.view_of(), plan.inv_mask, mut f1, mut stats, mut trace) {
         return .None
     }
 
     // Evaluate loop continuation condition after iter 1.
+    let jcc1_start = if trace.enabled { em.a.pos() } else { 0u64 }
+    let jcc1_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
     let ec1 = eval_cond_live(mut em, plan.cc, R_T2)
     let exit_fall_br1: u64 = match ec1 {
         .Host(a64_cc) => em.a.bcond(a64_cc ^ 1u32)
         .Reg { reg, inv } => if inv { em.a.cbnz(false, reg) } else { em.a.cbz(false, reg) }
         .Const(true) => std.u64.MAX
         .Const(false) => em.a.b()
+    }
+    if trace.enabled {
+        pc_trace_push(mut trace, jcc1_start, em.a.pos(), jcc_ins.ip, n32 - 1u32, jcc1_fs)
     }
     let iter1_flag_snap = em.flags
     let back_exit_br: u64 = if ec1 != .Const(false) {
@@ -694,9 +716,11 @@ priv fn compile_counted_loop(
     em.ymm_clean_mask = 0u16
     let fs = clone_facts(hoist_facts)
     fs.flags = flag_known_none()
-    if !emit_loop_body_copy(mut em, insns, n, iter1_live.view_of(), plan.hoist_mask, mut fs, mut stats) {
+    if !emit_loop_body_copy_with_trace(mut em, insns, n, iter1_live.view_of(), plan.hoist_mask, mut fs, mut stats, mut trace) {
         return .None
     }
+    let jccs_start = if trace.enabled { em.a.pos() } else { 0u64 }
+    let jccs_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
     let ecs = eval_cond_live(mut em, plan.cc, R_T2)
     let scalar_flag_snap = em.flags
     let taken_br_s: u64 = match ecs {
@@ -704,6 +728,9 @@ priv fn compile_counted_loop(
         .Reg { reg, inv } => if inv { em.a.cbz(false, reg) } else { em.a.cbnz(false, reg) }
         .Const(true) => em.a.b()
         .Const(false) => std.u64.MAX
+    }
+    if trace.enabled {
+        pc_trace_push(mut trace, jccs_start, em.a.pos(), jcc_ins.ip, n32 - 1u32, jccs_fs)
     }
     if ecs != .Const(true) {
         flush_and_clobber_nzcv(mut em, exit_mask)
