@@ -478,6 +478,8 @@ priv fn emit_barrier(
         }
     } else if b.shared || b.uav {
         out.push_str("  atomic_thread_fence($flags, memory_order_seq_cst, $scope);\n")
+    } else {
+        out.push_str("  // Barrier(0, 0) requests neither ordering nor synchronization.\n")
     }
 }
 
@@ -570,7 +572,7 @@ priv fn emit_buffer_op(
     mut st: EmitState,
 ) fails { EmitError } {
     let a = inst.args
-    let is_load = op == 58u32 || op == 59u32 || op == 68u32 || op == 139u32
+    let is_load = op == 59u32 || op == 68u32 || op == 139u32
     let ro_const = is_load && is_read_only_constant_buf(plan, cfg, r)
     out.push_str("  { // ${inst.loc.to_string()} buffer\n")
     emit_buffer_bind(mut out, r, ro_const, mut st)?
@@ -588,14 +590,7 @@ priv fn emit_buffer_op(
 
     let struct_stride: Option<(u32, str)> = .None
     let base_expr: str = match r.kind {
-        .ConstantBuffer { .. } => {
-            let idx = value_str(shader, a[1])?
-            if op == 58u32 {
-                "ulong($idx)"
-            } else {
-                "ulong($idx) * 16ul"
-            }
-        }
+        .ConstantBuffer { .. } => "ulong(${value_str(shader, a[1])?}) * 16ul"
         .Raw => "ulong(${value_str(shader, a[1])?})"
         .Structured { stride } => {
             let idx = value_str(shader, a[1])?
@@ -606,14 +601,6 @@ priv fn emit_buffer_op(
         _ => fail .Invalid("non-buffer binding for buffer opcode $op")
     }
     out.push_str("    ulong base = $base_expr;\n")
-
-    if op == 58u32 {
-        let .Some(id) = inst.result else { fail .Invalid("cbufferLoad missing result") }
-        let comp = if ty == dxil_parse.FLOAT { "float" } else { "uint" }
-        out.push_str("    v$id = as_type<$comp>(${prefix}_load(p, size, base));\n")
-        out.push_str("  }\n")
-        return
-    }
 
     if is_load {
         let .Some(id) = inst.result else { fail .Invalid("buffer load missing result") }

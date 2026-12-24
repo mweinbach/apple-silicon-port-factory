@@ -1,0 +1,3201 @@
+namespace shader_types
+
+// Structured `AW2SHC04` v4 native binding types, validation contracts, and
+// byte-exact little-endian wire codecs for DXIL (tags 1, 3..=12, 15..=20),
+// DXBC (tag 2), Vulkan single-stage (tags 16, 17), and Vulkan multi-stage
+// program (tag 18) metadata.
+//
+// Mirrors `crates/dxil-metal/src/wire/bindings.rs`,
+// `crates/dxil-metal/src/wire.rs`,
+// `crates/dxil-metal/src/spirv_metal/vulkan.rs`, and
+// `crates/dxil-metal/src/spirv_metal/vulkan_program.rs`.
+//
+// Pure `caps: []`, zero FFI, 100% game-agnostic.
+
+// ---- Binding wire tag constants (producer-scoped in `AW2SHC04`) ----
+
+pub const BINDING_TAG_DXIL_V1: u8 = 1
+pub const BINDING_TAG_DXBC_V1: u8 = 2
+pub const BINDING_TAG_DXIL_V2: u8 = 3
+pub const BINDING_TAG_DXIL_V3: u8 = 4
+pub const BINDING_TAG_DXIL_V4: u8 = 5
+pub const BINDING_TAG_DXIL_V5: u8 = 6
+pub const BINDING_TAG_DXIL_V6: u8 = 7
+pub const BINDING_TAG_DXIL_V7: u8 = 8
+pub const BINDING_TAG_DXIL_V8: u8 = 9
+pub const BINDING_TAG_DXIL_INDEXED_RAW: u8 = 10
+pub const BINDING_TAG_DXIL_INDEXED_TEXTURE: u8 = 11
+pub const BINDING_TAG_DXIL_INACTIVE_GROUPS: u8 = 12
+pub const BINDING_TAG_DXIL_INDEXED_DRAW: u8 = 15
+pub const BINDING_TAG_DXIL_HEAP_LOD: u8 = 16
+pub const BINDING_TAG_DXIL_CUBE_FILTER: u8 = 17
+pub const BINDING_TAG_DXIL_VIEW_LOD: u8 = 18
+pub const BINDING_TAG_DXIL_PACKED_FILTER: u8 = 19
+pub const BINDING_TAG_DXIL_INDEXED_HEAP: u8 = 20
+
+/// `D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | DATA_VOLATILE`.
+pub const RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV: u32 = 3u32
+/// `D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE`.
+pub const RANGE_FLAG_V1_0_DEFAULT_SAMPLER: u32 = 1u32
+/// `D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE`.
+pub const ROOT_DESCRIPTOR_FLAG_V1_0_DEFAULT: u32 = 2u32
+
+priv const SAMPLER_WITH_LIMITS: u8 = 17
+priv const SAMPLER_WITH_FOOTPRINT: u8 = 18
+priv const FOOTPRINT_BIT: u8 = 128
+priv const DIMENSIONAL_PARAM: u32 = 1
+priv const ALL_LOD_OPS: u8 = 4 | 8 | 16
+priv const MIP_BYTES: u64 = 4 + 9 + 9
+priv const INACTIVE_BYTES: u64 = 4 + 4 + 4 + 1
+priv const GROUP_BYTES: u64 = 1 + 4 * 4
+priv const HEAP_LOD_IMAGE: u8 = 19
+priv const CUBE_IMAGE: u8 = 20
+priv const VIEW_LOD_IMAGE: u8 = 21
+priv const PACKED_IMAGE: u8 = 22
+priv const WITH_FLOOR: u32 = 1u32 << 8
+priv const WITH_HALF: u32 = 1u32 << 31
+priv const WITH_FRACTIONAL_LOD: u32 = 1u32 << 30
+priv const GUARDED_HEAP_LOCATION: u8 = 6
+priv const MIP_LEVEL_LIMIT: u32 = 16
+priv const ORDERED_MAX_SLOTS: u32 = 1_000_000
+priv const RAY_DISPATCH_ENTRY: str = "pf_dispatch_rays"
+
+// ---- Shared descriptor range class (`D3D12_DESCRIPTOR_RANGE_TYPE`) ----
+
+/// `D3D12_DESCRIPTOR_RANGE_TYPE` serialized as a `u32` in DXIL/DXBC binding rows.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BindingRangeType {
+    Srv
+    Uav
+    Cbv
+    Sampler
+}
+
+pub fn BindingRangeType.from_raw(v: u32) -> Option<BindingRangeType> {
+    match v {
+        0 => .Some(.Srv)
+        1 => .Some(.Uav)
+        2 => .Some(.Cbv)
+        3 => .Some(.Sampler)
+        _ => .None
+    }
+}
+
+pub fn BindingRangeType.to_raw(c: BindingRangeType) -> u32 {
+    match c {
+        .Srv => 0u32
+        .Uav => 1u32
+        .Cbv => 2u32
+        .Sampler => 3u32
+    }
+}
+
+// ---- DXIL binding types ----
+
+/// DXIL resource shape and component/stride/size detail in `AW2SHC04`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxilResourceKind {
+    Texture1d { component: u32 }
+    Texture2d { component: u32 }
+    Texture3d { component: u32 }
+    TextureCube { component: u32 }
+    Texture1dArray { component: u32 }
+    Texture2dArray { component: u32 }
+    TextureCubeArray { component: u32 }
+    TypedBuffer { component: u32 }
+    Raw
+    Structured { stride: u32 }
+    ConstantBuffer { bytes: u32 }
+    Sampler
+    AccelerationStructure
+}
+
+pub fn DxilResourceKind.texture_component(k: DxilResourceKind) -> Option<u32> {
+    match k {
+        .Texture1d { component }
+        | .Texture2d { component }
+        | .Texture3d { component }
+        | .TextureCube { component }
+        | .Texture1dArray { component }
+        | .Texture2dArray { component }
+        | .TextureCubeArray { component } => .Some(component)
+        _ => .None
+    }
+}
+
+pub fn DxilResourceKind.supports_depth(k: DxilResourceKind) -> bool {
+    match k {
+        .Texture1d { component: 9 }
+        | .Texture1dArray { component: 9 }
+        | .Texture2d { component: 9 }
+        | .Texture2dArray { component: 9 } => true
+        _ => false
+    }
+}
+
+/// Root-argument or descriptor-heap binding location for a DXIL row.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxilBindingLocation {
+    Root { offset: u32 }
+    Constants { offset: u32, words: u32 }
+    Table { offset: u32, index: u32 }
+    StaticSampler { offset: u32, index: u32 }
+    Heap { index: u32 }
+}
+
+/// Proven sampler LOD usage class (`native_dxil::SamplerLod`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxilSamplerLod {
+    Unknown
+    Explicit
+    Implicit
+    InstructionBias
+    Gradient
+    ImplicitGradient
+    BiasedGradient
+    DimensionAware
+}
+
+pub fn DxilSamplerLod.has_footprint(l: DxilSamplerLod) -> bool {
+    match l {
+        .Gradient | .ImplicitGradient | .BiasedGradient | .DimensionAware => true
+        _ => false
+    }
+}
+
+/// Inline root-constant selector proof (`native_dxil::RootIndex`).
+@derive(Copy, Eq, Hash, Show)
+pub struct DxilRootIndex {
+    pub offset: u32
+    pub shift: u8
+    pub mask: u32
+    pub add: u32
+}
+
+pub fn DxilRootIndex.is_valid(p: DxilRootIndex) -> bool {
+    (p.offset % 4u32) == 0u32 && p.shift < 32u8 && p.mask <= (std.u32.MAX >> p.shift.to_u32())
+}
+
+pub fn DxilRootIndex.has_source(p: DxilRootIndex, stage: [DxilBinding]) -> bool {
+    if !p.is_valid() {
+        return false
+    }
+    for i in 0u64..stage.len() {
+        let r = stage[i]
+        let .Constants { offset, words } = r.binding else { continue }
+        let .ConstantBuffer { bytes } = r.kind else { continue }
+        if r.class == .Cbv && r.read && (offset % 4u32) == 0u32 && p.offset >= offset {
+            let delta = (p.offset - offset) / 4u32
+            if delta < words && delta < bytes / 4u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Level source for a DXIL v7 (tag 8) mip projection guard.
+@derive(Copy, Eq, Hash, Show)
+pub enum DxilMipLevel {
+    Fixed(u32)
+    RootCbv { offset: u32, word: u32 }
+}
+
+/// Link between a sampled SRV, its sampler, and its mip level source (tag 8).
+@derive(Copy, Eq, Hash, Show)
+pub struct DxilMipGuard {
+    pub sampler: DxilBindingLocation
+    pub level: DxilMipLevel
+}
+
+/// Predicate kind for an inactive-SRV guard (tags 9 and 12).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxilInactivePredicate {
+    Zero
+    Nonzero
+    FloatZero
+}
+
+/// Table-CBV guard selecting when a fixed SRV row is inactive (tags 9 and 12).
+@derive(Copy, Eq, Hash, Show)
+pub struct DxilInactiveGuard {
+    pub group: u32
+    pub offset: u32
+    pub index: u32
+    pub word: u32
+    pub predicate: DxilInactivePredicate
+}
+
+/// One typed DXIL resource requirement row (`native_dxil::ResourceAccess`).
+@derive(Eq, Show)
+pub struct DxilBinding {
+    pub class: BindingRangeType
+    pub space: u32
+    pub register: u32
+    pub kind: DxilResourceKind
+    pub binding: DxilBindingLocation
+    pub count: Option<u32> = .Some(1u32)
+    pub index_value: Option<u32> = .None
+    pub root_index: Option<DxilRootIndex> = .None
+    pub mip_guard: Option<DxilMipGuard> = .None
+    pub inactive: Option<DxilInactiveGuard> = .None
+    pub guarded_raw: bool = false
+    pub guarded_texture: bool = false
+    pub indexed_draw: Option<ShaderStage> = .None
+    pub nonuniform: bool = false
+    pub flags: u32 = 0u32
+    pub read: bool = false
+    pub write: bool = false
+    pub sampled: bool = false
+    pub texel_load: bool = false
+    pub comparison: bool = false
+    pub zero_bias: bool = false
+    pub sampler_lod: DxilSamplerLod = .Unknown
+    pub instruction_clamp: Option<bool> = .None
+    pub heap_lod_samplers: Vec<u32> = []
+    pub fractional_lod: bool = false
+    pub cube_samplers: Option<Vec<u32>> = .None
+    pub packed_samplers: Option<Vec<u32>> = .None
+    pub float16_filter: bool = false
+    pub atomic: bool = false
+    pub counter: bool = false
+    pub globally_coherent: bool = false
+    pub raster_ordered: bool = false
+}
+
+pub fn DxilBinding.guarded_index(b: DxilBinding) -> bool {
+    b.guarded_raw || b.guarded_texture
+}
+
+pub fn DxilBinding.guarded_heap(b: DxilBinding) -> bool {
+    b.guarded_texture && (b.binding is .Heap { .. })
+}
+
+// ---- DXBC binding types (tag 2) ----
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxbcScalar {
+    Float
+    Int
+    Uint
+}
+
+pub fn DxbcScalar.to_raw(s: DxbcScalar) -> u32 {
+    match s {
+        .Float => 0u32
+        .Int => 1u32
+        .Uint => 2u32
+    }
+}
+
+pub fn DxbcScalar.from_raw(v: u32) -> Option<DxbcScalar> {
+    match v {
+        0 => .Some(.Float)
+        1 => .Some(.Int)
+        2 => .Some(.Uint)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxbcResourceKind {
+    ConstantBuffer { vectors: u32 }
+    RawBuffer
+    StructuredBuffer { stride: u32 }
+    TypedBuffer(DxbcScalar)
+    Texture2D(DxbcScalar)
+    Texture2DArray(DxbcScalar)
+    TextureCube(DxbcScalar)
+    Sampler
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DxbcBindingLocation {
+    RootDescriptor { offset: u32 }
+    Constants { offset: u32, words: u32 }
+    Table { offset: u32, index: u32 }
+    StaticSampler { offset: u32, index: u32 }
+    Linear { offset: u32 }
+}
+
+/// One typed DXBC SM 4/5 resource requirement row (`native_dxbc::Binding`, tag 2).
+@derive(Copy, Eq, Hash, Show)
+pub struct DxbcBinding {
+    pub class: BindingRangeType
+    pub register: u32
+    pub resource: DxbcResourceKind
+    pub location: DxbcBindingLocation
+    pub read: bool = false
+    pub write: bool = false
+    pub counter: bool = false
+    pub comparison: bool = false
+    pub atomic: bool = false
+    pub filter_samplers: Option<u16> = .None
+}
+
+// ---- Vulkan stage & program metadata types (tags 16, 17, 18 under producer `Naga`) ----
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VulkanResourceKind {
+    Buffer
+    Texture
+    Sampler
+    CombinedImageSampler
+    AccelerationStructure
+}
+
+pub fn VulkanResourceKind.to_raw(k: VulkanResourceKind) -> u8 {
+    match k {
+        .Buffer => 1u8
+        .Texture => 2u8
+        .Sampler => 3u8
+        .CombinedImageSampler => 4u8
+        .AccelerationStructure => 5u8
+    }
+}
+
+pub fn VulkanResourceKind.from_raw(v: u8, v2: bool) -> Option<VulkanResourceKind> {
+    match v {
+        1 => .Some(.Buffer)
+        2 => .Some(.Texture)
+        3 => .Some(.Sampler)
+        4 => .Some(.CombinedImageSampler)
+        5 if v2 => .Some(.AccelerationStructure)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanResourceBinding {
+    pub set: u32
+    pub binding: u32
+    pub kind: VulkanResourceKind
+    pub slot: u8
+    pub sampler_slot: Option<u8> = .None
+    pub writable: bool = false
+    pub min_bytes: u32 = 0u32
+    pub size_index: Option<u32> = .None
+}
+
+/// Self-contained encoder/link metadata for one native Vulkan SPIR-V stage
+/// (`spirv_metal::vulkan::StageMetadata`, tags 16 and 17).
+@derive(Eq, Hash, Show)
+pub struct VulkanStageMetadata {
+    pub build: Option<VulkanBuild> = .None
+    pub original_hash: Hash128
+    pub entry: str
+    pub specialization: Vec<VulkanSpecEntry> = []
+    pub flags: u8 = 0u8
+    pub resources: Vec<VulkanResourceBinding> = []
+    pub push_constant_size: Option<u32> = .None
+    pub sizes_words: u32 = 0u32
+    pub threadgroup: Vec<ThreadgroupBinding> = []
+    pub workgroup_size: [u32; 3] = [0u32, 0u32, 0u32]
+    pub task_payload_bytes: u32 = 0u32
+    pub used_vertex_locations: Vec<u32> = []
+    pub max_buffer_slot: Option<u8> = .None
+    pub physical_storage_buffer: bool = false
+    pub descriptor_arrays_json: Option<str> = .None
+    pub ray_query_json: Option<str> = .None
+    pub sparse_images_json: Option<str> = .None
+}
+
+pub fn VulkanStageMetadata.options(m: VulkanStageMetadata) -> VulkanStageOptions {
+    VulkanStageOptions {
+        entry: m.entry.clone()
+        specialization: m.specialization.clone()
+        optimize: (m.flags & VULKAN_FLAG_OPTIMIZE) != 0u8
+        flip_y: (m.flags & VULKAN_FLAG_FLIP_Y) != 0u8
+        point_size: (m.flags & VULKAN_FLAG_POINT_SIZE) != 0u8
+    }
+}
+
+pub fn VulkanStageMetadata.has_extensions(m: VulkanStageMetadata) -> bool {
+    if m.task_payload_bytes != 0u32
+        || m.physical_storage_buffer
+        || m.descriptor_arrays_json.is_some()
+        || m.ray_query_json.is_some()
+        || m.sparse_images_json.is_some()
+    {
+        return true
+    }
+    for r in m.resources {
+        if r.kind == .AccelerationStructure {
+            return true
+        }
+    }
+    false
+}
+
+/// Self-contained metadata for a linked Vulkan multi-stage program
+/// (`spirv_metal::vulkan_program::ProgramMetadata`, tag 18).
+@derive(Eq, Hash, Show)
+pub struct VulkanProgramMetadata {
+    pub build: Option<VulkanBuild> = .None
+    pub kind: VulkanProgramKind
+    pub request_hash: Hash128
+    pub functions_json: str
+    pub interface_json: str
+}
+
+// ---- Common wire & validation helpers ----
+
+priv fn u32_vec_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn u32_strictly_sorted(xs: [u32]) -> bool {
+    for i in 1u64..xs.len() {
+        if xs[i - 1u64] >= xs[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn put_dxbc_location(mut w: std.bytes.Bytes, loc: DxbcBindingLocation) {
+    let (tag, offset, index): (u8, u32, u32) = match loc {
+        .RootDescriptor { offset } => (0u8, offset, 0u32)
+        .Constants { offset, words } => (1u8, offset, words)
+        .Table { offset, index } => (2u8, offset, index)
+        .StaticSampler { offset, index } => (3u8, offset, index)
+        .Linear { offset } => (4u8, offset, 0u32)
+    }
+    w.push_byte(tag)
+    port_bytes.append_u32_le(mut w, offset)
+    port_bytes.append_u32_le(mut w, index)
+}
+
+priv fn decode_dxbc_location(tag: u8, offset: u32, index: u32) -> DxbcBindingLocation fails { ShaderError } {
+    match tag {
+        0 if index == 0u32 => .RootDescriptor { offset }
+        1 => .Constants { offset, words: index }
+        2 => .Table { offset, index }
+        3 => .StaticSampler { offset, index }
+        4 if index == 0u32 => .Linear { offset }
+        _ => fail wire_bad("binding location")
+    }
+}
+
+priv fn get_dxbc_location(mut r: port_bytes.Reader) -> DxbcBindingLocation fails { ShaderError } {
+    let tag = wire_u8(mut r)?
+    let offset = wire_u32(mut r)?
+    let index = wire_u32(mut r)?
+    decode_dxbc_location(tag, offset, index)?
+}
+
+priv fn get_range_type(mut r: port_bytes.Reader) -> BindingRangeType fails { ShaderError } {
+    let .Some(c) = BindingRangeType.from_raw(wire_u32(mut r)?) else {
+        fail wire_bad("binding class")
+    }
+    c
+}
+
+priv fn token_filter(kind: u8, stage: ShaderStage, mask: u16) -> u32 {
+    let echo: u16 = (~mask) ^ (kind.to_u16() << 8u16) ^ stage.to_raw().to_u16()
+    mask.to_u32() | (echo.to_u32() << 16u32)
+}
+
+// ---- DXIL contract helpers ----
+
+priv fn dxil_singleton(a: DxilBinding) -> bool {
+    a.count == .Some(1u32) && a.index_value.is_none() && a.root_index.is_none() && !a.nonuniform
+}
+
+priv fn dxil_floor_stage(stage: ShaderStage, rows: [DxilBinding]) -> u32 {
+    for a in rows {
+        if a.heap_lod_samplers.is_empty() {
+            continue
+        }
+        if a.fractional_lod || stage != .Fragment {
+            return stage.to_raw()
+        }
+        if a.binding is .Heap { .. } {
+            for si in a.heap_lod_samplers {
+                let idx = si.to_u64()
+                if idx < rows.len()
+                    && (rows[idx].sampler_lod == .Explicit || rows[idx].sampler_lod == .Gradient)
+                {
+                    return stage.to_raw()
+                }
+            }
+        }
+    }
+    0u32
+}
+
+priv fn dxil_packed_param(e: DxilBinding, stage_word: u32) -> u32 {
+    let shape_tag: u32 = match e.kind {
+        .Texture1d { .. } => 1u32
+        .Texture2d { .. } => 2u32
+        .Texture3d { .. } => 4u32
+        .TextureCube { .. } => 5u32
+        .Texture1dArray { .. } => 6u32
+        .Texture2dArray { .. } => 7u32
+        .TextureCubeArray { .. } => 9u32
+        _ => return 0u32
+    }
+    let .Some(comp) = e.kind.texture_component() else { return 0u32 }
+    if comp != 9u32 && comp != 13u32 && comp != 14u32 {
+        return 0u32
+    }
+    let shape = shape_tag | (comp << 4u32) | (if e.float16_filter { WITH_HALF } else { 0u32 })
+    if e.cube_samplers.is_some() {
+        return 0u32
+    }
+    if e.heap_lod_samplers.is_empty() {
+        return shape
+    }
+    if e.packed_samplers is .Some(ps) && u32_vec_eq(ps.view_of(), e.heap_lod_samplers.view_of()) {
+        let floor = WITH_FLOOR | (stage_word << 9u32)
+        return shape | floor | (if e.fractional_lod { WITH_FRACTIONAL_LOD } else { 0u32 })
+    }
+    0u32
+}
+
+priv fn dxil_link_tag(rows: [DxilBinding]) -> Option<u8> {
+    for r in rows {
+        if r.packed_samplers.is_some() {
+            return .Some(BINDING_TAG_DXIL_PACKED_FILTER)
+        }
+    }
+    let tag: Option<u8> = .None
+    for img in rows {
+        if img.cube_samplers.is_some() {
+            tag = .Some(BINDING_TAG_DXIL_CUBE_FILTER)
+        }
+        if img.heap_lod_samplers.is_empty() {
+            continue
+        }
+        let all_heap = img.binding is .Heap { .. }
+        if all_heap {
+            for si in img.heap_lod_samplers {
+                let idx = si.to_u64()
+                if idx >= rows.len() || !(rows[idx].binding is .Heap { .. }) {
+                    all_heap = false
+                    break
+                }
+            }
+        }
+        if !all_heap {
+            return .Some(BINDING_TAG_DXIL_VIEW_LOD)
+        }
+        if tag.is_none() {
+            tag = .Some(BINDING_TAG_DXIL_HEAP_LOD)
+        }
+    }
+    tag
+}
+
+priv fn dxil_lod_image_kind(wrapper: Option<u8>) -> u8 {
+    if wrapper == .Some(BINDING_TAG_DXIL_VIEW_LOD) { VIEW_LOD_IMAGE } else { HEAP_LOD_IMAGE }
+}
+
+priv fn dxil_inactive_tag(entries: [DxilBinding]) -> Option<u8> {
+    let first: Option<DxilInactiveGuard> = .None
+    for e in entries {
+        let .Some(g) = e.inactive else { continue }
+        match first {
+            .None => first = .Some(g)
+            .Some(prev) => {
+                if prev != g {
+                    return .Some(BINDING_TAG_DXIL_INACTIVE_GROUPS)
+                }
+            }
+        }
+    }
+    let .Some(g) = first else { return .None }
+    if g.group == 0u32 && g.predicate != .FloatZero {
+        .Some(BINDING_TAG_DXIL_V8)
+    } else {
+        .Some(BINDING_TAG_DXIL_INACTIVE_GROUPS)
+    }
+}
+
+priv fn dxil_check_uav_requirements(a: DxilBinding) fails { ShaderError } {
+    if (a.globally_coherent || a.counter) && a.class != .Uav {
+        fail wire_bad("DXIL UAV requirements")
+    }
+    if a.counter {
+        let .Structured { stride } = a.kind else {
+            fail wire_bad("DXIL UAV requirements")
+        }
+        if stride == 256u32 || stride < 4u32 || stride > 2048u32 || (stride % 4u32) != 0u32 {
+            fail wire_bad("DXIL UAV requirements")
+        }
+        if !(a.binding is .Table { .. } | .Heap { .. }) {
+            fail wire_bad("DXIL UAV requirements")
+        }
+    }
+    if a.globally_coherent {
+        let allowed_kind = match a.kind {
+            .Raw | .Structured { .. } | .Texture2d { .. } | .Texture2dArray { .. } => true
+            _ => false
+        }
+        if a.counter || !allowed_kind {
+            fail wire_bad("DXIL UAV requirements")
+        }
+        if !(a.binding is .Root { .. } | .Table { .. } | .Heap { .. }) {
+            fail wire_bad("DXIL UAV requirements")
+        }
+        if a.kind.texture_component().is_some() {
+            if a.binding is .Root { .. } {
+                fail wire_bad("DXIL UAV requirements")
+            }
+            if a.atomic {
+                let comp = a.kind.texture_component() ?? 0u32
+                if (comp != 4u32 && comp != 5u32) || !a.read || !a.write || a.sampled {
+                    fail wire_bad("DXIL UAV requirements")
+                }
+            }
+        }
+    }
+}
+
+priv fn dxil_indexed_dynamic_read(a: DxilBinding) -> bool {
+    a.class == .Srv
+        && a.read
+        && !a.write
+        && !a.atomic
+        && !a.comparison
+        && !a.zero_bias
+        && a.sampler_lod == .Unknown
+        && a.instruction_clamp.is_none()
+        && a.index_value.is_some()
+        && a.root_index.is_none()
+}
+
+priv fn dxil_indexed_descriptor_span_ok(a: DxilBinding) -> bool {
+    let first: u32 = match a.binding {
+        .Table { offset: _, index } | .StaticSampler { offset: _, index } | .Heap { index } => index
+        _ => return false
+    }
+    let .Some(n) = a.count else { return false }
+    if n == 0u32 {
+        return false
+    }
+    first.to_u64() + n.to_u64() <= std.u32.MAX.to_u64()
+}
+
+priv fn dxil_indexed_candidate(a: DxilBinding) -> bool {
+    let off_ok = match a.binding {
+        .Table { offset, index: _ } => (offset % 8u32) == 0u32
+        _ => false
+    }
+    let cnt_ok = match a.count {
+        .Some(n) => n != 0u32 && a.register.to_u64() + (n - 1u32).to_u64() <= std.u32.MAX.to_u64()
+        .None => false
+    }
+    let kind_ok = match a.kind {
+        .Raw => !a.sampled && !a.texel_load
+        .Texture2d { component: 4 | 5 } => !a.sampled
+        .Texture2d { component: 9 | 13 | 14 } => true
+        _ => false
+    }
+    dxil_indexed_dynamic_read(a) && off_ok && cnt_ok && dxil_indexed_descriptor_span_ok(a) && kind_ok
+}
+
+priv fn dxil_indexed_ordinary(a: DxilBinding) -> bool {
+    !(a.kind is .AccelerationStructure | .TypedBuffer { .. })
+        && !a.counter
+        && !a.globally_coherent
+        && !a.raster_ordered
+        && a.mip_guard.is_none()
+        && a.inactive.is_none()
+}
+
+priv fn dxil_indexed_same_dir(a: DxilBinding, b: DxilBinding) -> bool {
+    let .Table { offset: x, index: i } = a.binding else { return false }
+    let .Table { offset: y, index: j } = b.binding else { return false }
+    let .Some(n32) = a.count else { return false }
+    let .Some(m32) = b.count else { return false }
+    let n = n32.to_u64()
+    let m = m32.to_u64()
+    a.space == b.space
+        && a.kind == b.kind
+        && a.flags == b.flags
+        && x == y
+        && a.register.to_u64() + n == b.register.to_u64() + m
+        && i.to_u64() + n == j.to_u64() + m
+        && (a.kind != .Raw || n == m)
+}
+
+priv fn dxil_indexed_heap_candidate(a: DxilBinding) -> bool {
+    let sampler_ok = if a.sampled {
+        match a.packed_samplers {
+            .Some(ps) => a.float16_filter && !ps.is_empty()
+            .None => false
+        }
+    } else {
+        !a.float16_filter && a.packed_samplers.is_none()
+    }
+    dxil_indexed_dynamic_read(a)
+        && a.kind == .Texture3d { component: 9u32 }
+        && a.binding == .Heap { index: 0u32 }
+        && a.space == std.u32.MAX
+        && a.register == std.u32.MAX
+        && a.flags == RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+        && a.count.is_none()
+        && a.heap_lod_samplers.is_empty()
+        && a.cube_samplers.is_none()
+        && sampler_ok
+}
+
+priv fn dxil_indexed_heap_compatible(a: DxilBinding) -> bool {
+    a.kind != .AccelerationStructure
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+        && !a.raster_ordered
+        && !(a.class == .Uav && a.read)
+        && a.mip_guard.is_none()
+        && a.inactive.is_none()
+        && a.indexed_draw.is_none()
+        && !a.guarded_raw
+}
+
+/// Validate the indexed-SRV directory contract; returns the index of the first
+/// guarded row (raw before texture, or first guarded heap row), or `.None`.
+priv fn dxil_indexed_contract(rows: [DxilBinding]) -> Option<u64> fails { ShaderError } {
+    for i in 0u64..rows.len() {
+        if rows[i].guarded_heap() {
+            for a in rows {
+                if !dxil_indexed_heap_compatible(a) || a.guarded_texture != dxil_indexed_heap_candidate(a) {
+                    fail wire_bad("DXIL indexed heap contract")
+                }
+            }
+            return .Some(i)
+        }
+    }
+    let stage: Option<ShaderStage> = .None
+    for a in rows {
+        if a.indexed_draw.is_some() && !a.guarded_index() {
+            fail wire_bad("DXIL indexed contract")
+        }
+        if stage.is_none() && a.indexed_draw.is_some() {
+            stage = a.indexed_draw
+        }
+    }
+    let raw_idx: Option<u64> = .None
+    let tex_idx: Option<u64> = .None
+    for i in 0u64..rows.len() {
+        let a = rows[i]
+        if !a.guarded_index() {
+            continue
+        }
+        if !dxil_indexed_candidate(a)
+            || a.indexed_draw != stage
+            || a.guarded_raw != (a.kind == .Raw)
+            || a.guarded_texture == a.guarded_raw
+        {
+            fail wire_bad("DXIL indexed contract")
+        }
+        if a.guarded_raw {
+            match raw_idx {
+                .None => raw_idx = .Some(i)
+                .Some(prev) => {
+                    if !dxil_indexed_same_dir(a, rows[prev]) {
+                        fail wire_bad("DXIL indexed contract")
+                    }
+                }
+            }
+        } else {
+            match tex_idx {
+                .None => tex_idx = .Some(i)
+                .Some(prev) => {
+                    if !dxil_indexed_same_dir(a, rows[prev]) {
+                        fail wire_bad("DXIL indexed contract")
+                    }
+                }
+            }
+        }
+    }
+    let first: Option<u64> = if raw_idx.is_some() { raw_idx } else { tex_idx }
+    if first.is_some() {
+        for a in rows {
+            if !dxil_indexed_ordinary(a) {
+                fail wire_bad("DXIL indexed contract")
+            }
+        }
+    }
+    first
+}
+
+priv fn dxil_mip_candidate(a: DxilBinding) -> bool {
+    let off_ok = match a.binding {
+        .Table { offset, index: _ } => (offset % 8u32) == 0u32
+        _ => false
+    }
+    let kind_ok = a.kind == .Texture2d { component: 9u32 } || a.kind == .Texture2dArray { component: 9u32 }
+    a.class == .Srv
+        && off_ok
+        && kind_ok
+        && dxil_singleton(a)
+        && a.read
+        && a.sampled
+        && !a.texel_load
+        && !a.comparison
+        && !a.write
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+}
+
+priv fn dxil_mip_contract(rows: [DxilBinding]) fails { ShaderError } {
+    let found: Option<(u64, DxilMipGuard)> = .None
+    for i in 0u64..rows.len() {
+        if rows[i].raster_ordered {
+            if found.is_some() {
+                fail wire_bad("DXIL mip projection contract")
+            }
+        }
+        if rows[i].mip_guard is .Some(g) {
+            if found.is_some() {
+                fail wire_bad("DXIL mip projection contract")
+            }
+            found = .Some((i, g))
+        }
+    }
+    let .Some((ri, g)) = found else { return }
+    for r in rows {
+        if r.raster_ordered {
+            fail wire_bad("DXIL mip projection contract")
+        }
+    }
+    let r = rows[ri]
+    let smp_loc_ok = g.sampler is .Table { .. } | .StaticSampler { .. }
+    let smp_ok = false
+    if smp_loc_ok {
+        for a in rows {
+            if a.binding == g.sampler
+                && a.class == .Sampler
+                && a.kind == .Sampler
+                && dxil_singleton(a)
+                && a.read
+                && !a.comparison
+            {
+                smp_ok = true
+                break
+            }
+        }
+    }
+    let src_ok = match g.level {
+        .Fixed(n) => n < MIP_LEVEL_LIMIT
+        .RootCbv { offset, word } => {
+            if (offset % 8u32) != 0u32 {
+                false
+            } else {
+                for a in rows {
+                    let in_cbv = match a.kind {
+                        .ConstantBuffer { bytes } => word < bytes / 4u32
+                        _ => false
+                    }
+                    let is_root = match a.binding {
+                        .Root { offset: o } => o == offset
+                        _ => false
+                    }
+                    if is_root
+                        && a.class == .Cbv
+                        && dxil_singleton(a)
+                        && a.read
+                        && in_cbv
+                    {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    if !dxil_mip_candidate(r) || !smp_ok || !src_ok {
+        fail wire_bad("DXIL mip projection contract")
+    }
+}
+
+priv fn dxil_inactive_eligible(a: DxilBinding) -> bool {
+    let supported = match a.kind {
+        .Texture2d { component } | .Texture2dArray { component } => {
+            component == 4u32 || component == 5u32 || component == 9u32 || component == 13u32 || component == 14u32
+        }
+        .Structured { stride } => stride >= 4u32 && stride <= 2048u32 && (stride % 4u32) == 0u32
+        _ => false
+    }
+    let off_ok = match a.binding {
+        .Table { offset, index: _ } => (offset % 8u32) == 0u32
+        _ => false
+    }
+    supported
+        && a.class == .Srv
+        && off_ok
+        && dxil_singleton(a)
+        && a.read
+        && !a.write
+        && !a.comparison
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+}
+
+priv fn dxil_inactive_source_match(g: DxilInactiveGuard, a: DxilBinding) -> bool {
+    let .ConstantBuffer { bytes } = a.kind else { return false }
+    a.binding == .Table { offset: g.offset, index: g.index }
+        && a.class == .Cbv
+        && dxil_singleton(a)
+        && a.read
+        && !a.write
+        && bytes <= 65536u32
+        && g.word < bytes / 4u32
+}
+
+priv fn dxil_inactive_contract(rows: [DxilBinding]) fails { ShaderError } {
+    let ordered: Vec<DxilInactiveGuard> = []
+    for a in rows {
+        let .Some(g) = a.inactive else { continue }
+        let matched_idx: Option<u32> = .None
+        for k in 0u64..ordered.len() {
+            let o = ordered[k]
+            if o.offset == g.offset && o.index == g.index && o.word == g.word && o.predicate == g.predicate {
+                matched_idx = .Some(k.to_u32())
+                break
+            }
+        }
+        let expected_group = match matched_idx {
+            .Some(idx) => idx
+            .None => ordered.len().to_u32()
+        }
+        if g.group != expected_group {
+            fail wire_bad("DXIL inactive SRV contract")
+        }
+        if matched_idx.is_none() {
+            ordered.push(g)
+        }
+    }
+    if ordered.is_empty() {
+        return
+    }
+    for a in rows {
+        if a.mip_guard.is_some()
+            || a.guarded_index()
+            || a.raster_ordered
+            || (a.inactive.is_some() && !dxil_inactive_eligible(a))
+        {
+            fail wire_bad("DXIL inactive SRV contract")
+        }
+    }
+    for g in ordered {
+        if (g.offset % 8u32) != 0u32 {
+            fail wire_bad("DXIL inactive SRV contract")
+        }
+        let hits: u64 = 0u64
+        for a in rows {
+            if dxil_inactive_source_match(g, a) {
+                hits += 1u64
+            }
+        }
+        if hits != 1u64 {
+            fail wire_bad("DXIL inactive SRV contract")
+        }
+    }
+}
+
+priv fn dxil_heap_lod_selection(a: DxilBinding) -> bool {
+    let fixed = a.count == .Some(1u32) && a.index_value.is_none() && a.root_index.is_none()
+    let bound = match a.binding {
+        .Heap { .. } => {
+            a.register == std.u32.MAX
+                && a.space == std.u32.MAX
+                && a.flags == RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+        }
+        .Table { .. } => fixed || a.class == .Sampler
+        .StaticSampler { .. } => fixed && a.class == .Sampler && a.flags == 0u32
+        _ => false
+    }
+    bound
+        && a.read
+        && !a.write
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+        && !a.raster_ordered
+        && !a.comparison
+        && !a.zero_bias
+        && !a.texel_load
+        && !a.nonuniform
+        && !a.guarded_index()
+        && a.indexed_draw.is_none()
+        && a.inactive.is_none()
+        && a.mip_guard.is_none()
+}
+
+priv fn dxil_heap_lod_image(a: DxilBinding) -> bool {
+    a.class == .Srv
+        && (a.kind == .Texture2d { component: 9u32 } || a.kind == .Texture2dArray { component: 9u32 })
+        && dxil_heap_lod_selection(a)
+        && a.sampled
+        && a.sampler_lod == .Unknown
+        && a.instruction_clamp.is_none()
+}
+
+priv fn dxil_heap_lod_sampler(img: DxilBinding, a: DxilBinding) -> bool {
+    if a.class != .Sampler
+        || a.kind != .Sampler
+        || !dxil_heap_lod_selection(a)
+        || a.sampled
+        || a.instruction_clamp != .Some(false)
+    {
+        return false
+    }
+    match a.sampler_lod {
+        .ImplicitGradient | .BiasedGradient | .DimensionAware => true
+        .Explicit | .Gradient => (img.binding is .Table { .. }) || img.packed_samplers.is_some()
+        _ => false
+    }
+}
+
+priv fn dxil_heap_lod_contract(rows: [DxilBinding]) fails { ShaderError } {
+    let fractional = for a in rows {
+        if a.fractional_lod {
+            break true
+        }
+    } else {
+        false
+    }
+    for a in rows {
+        let linked = !a.heap_lod_samplers.is_empty()
+        let same_packed = match a.packed_samplers {
+            .Some(ps) => u32_vec_eq(ps.view_of(), a.heap_lod_samplers.view_of())
+            .None => false
+        }
+        if a.fractional_lod != (fractional && linked)
+            || (a.fractional_lod && (!a.float16_filter || !same_packed))
+        {
+            fail wire_bad("DXIL resource minimum links")
+        }
+        if !linked {
+            continue
+        }
+        if !dxil_heap_lod_image(a) || !u32_strictly_sorted(a.heap_lod_samplers.view_of()) {
+            fail wire_bad("DXIL resource minimum links")
+        }
+        for si in a.heap_lod_samplers {
+            let idx = si.to_u64()
+            if idx >= rows.len() || !dxil_heap_lod_sampler(a, rows[idx]) {
+                fail wire_bad("DXIL resource minimum links")
+            }
+        }
+    }
+}
+
+priv fn dxil_packed_float_cube(a: DxilBinding) -> bool {
+    a.class == .Srv
+        && !a.comparison
+        && (a.kind == .TextureCube { component: 9u32 } || a.kind == .TextureCubeArray { component: 9u32 })
+}
+
+priv fn dxil_packed_ordinary(a: DxilBinding) -> bool {
+    a.class == .Srv
+        && !a.comparison
+        && match a.kind {
+            .Texture1d { component: 9 }
+            | .Texture1dArray { component: 9 }
+            | .Texture2d { component: 9 }
+            | .Texture2dArray { component: 9 }
+            | .Texture3d { component: 9 } => true
+            _ => false
+        }
+}
+
+priv fn dxil_packed_image(a: DxilBinding) -> bool {
+    let comp = a.kind.texture_component() ?? 0u32
+    a.class == .Srv
+        && !a.comparison
+        && (comp == 9u32 || comp == 13u32 || comp == 14u32)
+        && a.sampled
+        && a.read
+        && (a.binding is .Table { .. } | .Heap { .. })
+}
+
+priv fn dxil_packed_half_sample(a: DxilBinding) -> bool {
+    match a.packed_samplers {
+        .Some(ps) => (dxil_packed_ordinary(a) || dxil_packed_float_cube(a)) && !ps.is_empty()
+        .None => false
+    }
+}
+
+priv fn dxil_packed_sampler(a: DxilBinding) -> bool {
+    a.class == .Sampler
+        && a.kind == .Sampler
+        && a.read
+        && !a.write
+        && !a.comparison
+        && a.instruction_clamp.is_some()
+        && a.sampler_lod != .Unknown
+        && (a.binding is .Table { .. } | .Heap { .. } | .StaticSampler { .. })
+}
+
+priv fn dxil_packed_filter_contract(rows: [DxilBinding]) fails { ShaderError } {
+    let current = false
+    let half = false
+    for a in rows {
+        if a.packed_samplers.is_some() { current = true }
+        if a.float16_filter { half = true }
+    }
+    for a in rows {
+        if current && (a.cube_samplers.is_some() || a.packed_samplers.is_some() != dxil_packed_image(a)) {
+            fail wire_bad("DXIL packed filter links")
+        }
+        if a.float16_filter != (half && dxil_packed_half_sample(a)) {
+            fail wire_bad("DXIL packed filter links")
+        }
+        let has_links = a.packed_samplers.is_some() || a.cube_samplers.is_some()
+        if !has_links {
+            continue
+        }
+        let links: [u32] = match a.packed_samplers {
+            .Some(ps) => ps.view_of()
+            .None => match a.cube_samplers {
+                .Some(cs) => cs.view_of()
+                .None => continue
+            }
+        }
+        if !dxil_packed_image(a)
+            || (!current && !dxil_packed_float_cube(a))
+            || a.write
+            || (!a.heap_lod_samplers.is_empty() && !u32_vec_eq(a.heap_lod_samplers.view_of(), links))
+            || !u32_strictly_sorted(links)
+        {
+            fail wire_bad("DXIL packed filter links")
+        }
+        for si in links {
+            let idx = si.to_u64()
+            if idx >= rows.len() || !dxil_packed_sampler(rows[idx]) {
+                fail wire_bad("DXIL packed filter links")
+            }
+        }
+    }
+}
+
+priv fn dxil_uses_ordered_arg(a: DxilBinding, stage: [DxilBinding]) -> bool {
+    let is_heap = a.binding is .Heap { .. }
+    if is_heap && a.class == .Sampler {
+        return false
+    }
+    for r in stage {
+        if r.raster_ordered && (r.binding is .Heap { .. }) == is_heap {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dxil_needs_tex_rw(a: DxilBinding, stage: [DxilBinding]) -> bool {
+    if a.class != .Uav {
+        return false
+    }
+    if a.raster_ordered || a.globally_coherent {
+        return a.kind.texture_component().is_some()
+    }
+    if a.kind.texture_component().is_none() {
+        return false
+    }
+    if a.atomic {
+        return true
+    }
+    for other in stage {
+        if other.class == .Uav
+            && other.kind.texture_component().is_some()
+            && ((a.write && (other.texel_load || other.atomic)) || (a.texel_load && other.write))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dxil_ordered_member_ty(r: DxilBinding, stage: [DxilBinding]) -> str fails { ShaderError } {
+    match r.kind {
+        .Raw | .Structured { .. } | .ConstantBuffer { .. } => {
+            if r.raster_ordered { "PFOrderedBuffer" } else { "PFBuffer" }
+        }
+        .Sampler => "PFSampler"
+        .TypedBuffer { component } if r.class == .Srv && !r.write => {
+            match component {
+                4 => "pf_tb::Slot<int, access::read>"
+                5 => "pf_tb::Slot<uint, access::read>"
+                9 | 13 | 14 => "pf_tb::Slot<float, access::read>"
+                _ => fail wire_bad("DXIL raster order contract")
+            }
+        }
+        .Texture2d { component } if r.raster_ordered => {
+            match component {
+                4 => "PFOrderedTexture<int>"
+                5 => "PFOrderedTexture<uint>"
+                9 => "PFOrderedTexture<float>"
+                _ => fail wire_bad("DXIL raster order contract")
+            }
+        }
+        k if k.texture_component().is_some() => {
+            if r.comparison {
+                if !k.supports_depth() {
+                    fail wire_bad("DXIL raster order contract")
+                }
+                let arr = k is .Texture1dArray { .. } | .Texture2dArray { .. }
+                return if arr { "PFTexture<depth2d_array<float, access::sample>>" } else { "PFTexture<depth2d<float, access::sample>>" }
+            }
+            let shape: str = match k {
+                .Texture1d { .. } | .Texture2d { .. } => "texture2d"
+                .Texture1dArray { .. } | .Texture2dArray { .. } => "texture2d_array"
+                .Texture3d { .. } => "texture3d"
+                .TextureCube { .. } => "texturecube"
+                .TextureCubeArray { .. } => "texturecube_array"
+                _ => fail wire_bad("DXIL raster order contract")
+            }
+            let comp_str: str = match k.texture_component() {
+                .Some(4) => "int"
+                .Some(5) => "uint"
+                .Some(9) | .Some(13) | .Some(14) => "float"
+                _ => fail wire_bad("DXIL raster order contract")
+            }
+            let rw = dxil_needs_tex_rw(r, stage)
+            let acc: str = if rw || (r.write && (r.texel_load || r.atomic)) {
+                "read_write"
+            } else if r.sampled {
+                "sample"
+            } else if r.write {
+                "write"
+            } else {
+                "read"
+            }
+            let coh = if r.globally_coherent { ", memory_coherence_device" } else { "" }
+            "PFTexture<$shape<$comp_str, access::$acc$coh>>"
+        }
+        _ => fail wire_bad("DXIL raster order contract")
+    }
+}
+
+@derive(Eq)
+priv struct OrderedField {
+    pub first: u32
+    pub end: u32
+    pub ty: str
+}
+
+priv fn ordered_table_add(
+    mut fields: Vec<OrderedField>,
+    index: u32,
+    count: Option<u32>,
+    ty: str,
+) fails { ShaderError } {
+    let .Some(n) = count else {
+        fail wire_bad("DXIL raster order contract")
+    }
+    if n == 0u32 {
+        fail wire_bad("DXIL raster order contract")
+    }
+    let end64 = index.to_u64() + n.to_u64()
+    if end64 > ORDERED_MAX_SLOTS.to_u64() {
+        fail wire_bad("DXIL raster order contract")
+    }
+    let end = end64.to_u32()
+    if !fields.is_empty() {
+        let last_i = fields.len() - 1u64
+        if index < fields[last_i].end && fields[last_i].ty != ty {
+            fail wire_bad("DXIL raster order contract")
+        }
+        if index <= fields[last_i].end && fields[last_i].ty == ty {
+            if end > fields[last_i].end {
+                fields[last_i].end = end
+            }
+            return
+        }
+    }
+    fields.push(OrderedField { first: index, end, ty: ty.clone() })
+}
+
+@derive(Eq)
+priv enum OrderedRootEntry {
+    Words(bool)
+    Constants(u32)
+    Table(Vec<OrderedField>)
+}
+
+priv fn dxil_validate_ordered_bindings(access: [DxilBinding]) fails { ShaderError } {
+    for r in access {
+        if r.atomic || r.counter || r.globally_coherent {
+            fail wire_bad("DXIL raster order contract")
+        }
+        if r.raster_ordered {
+            if r.class != .Uav || r.comparison || r.sampled || r.zero_bias {
+                fail wire_bad("DXIL raster order contract")
+            }
+            match r.kind {
+                .Raw | .Texture2d { component: 4 | 5 | 9 } => {}
+                .Structured { stride } => {
+                    if stride < 4u32 || stride > 2048u32 || (stride % 4u32) != 0u32 {
+                        fail wire_bad("DXIL raster order contract")
+                    }
+                }
+                _ => fail wire_bad("DXIL raster order contract")
+            }
+            if r.texel_load && (!r.read || r.kind.texture_component().is_none()) {
+                fail wire_bad("DXIL raster order contract")
+            }
+            if !(r.binding is .Heap { .. } | .Root { .. } | .Table { .. }) {
+                fail wire_bad("DXIL raster order contract")
+            }
+        }
+    }
+    let indices: Vec<u64> = []
+    for i in 0u64..access.len() {
+        if dxil_uses_ordered_arg(access[i], access) {
+            indices.push(i)
+        }
+    }
+    indices.sort_by_key { i =>
+        match access[i].binding {
+            .Table { offset: _, index } | .Heap { index } | .StaticSampler { offset: _, index } => index
+            _ => 0u32
+        }
+    }
+    let textures: u64 = 0u64
+    let samplers: u64 = 0u64
+    let heap_fields: Vec<OrderedField> = []
+    let root_map: Map<u32, OrderedRootEntry> = Map.new()
+    for i in indices {
+        let r = access[i]
+        let ty = dxil_ordered_member_ty(r, access)?
+        if r.count is .Some(n) {
+            if r.kind.texture_component().is_some() || (r.kind is .TypedBuffer { .. }) {
+                textures += n.to_u64()
+            } else if r.kind == .Sampler {
+                samplers += n.to_u64()
+            }
+            if textures > ORDERED_MAX_SLOTS.to_u64() || samplers > 500_000u64 {
+                fail wire_bad("DXIL raster order contract")
+            }
+        }
+        match r.binding {
+            .Heap { index } => ordered_table_add(mut heap_fields, index, r.count, ty)?
+            .Table { offset, index } | .StaticSampler { offset, index } if (offset % 8u32) == 0u32 => {
+                let tbl: Vec<OrderedField> = match root_map.remove(offset) {
+                    .None => []
+                    .Some(.Table(f)) => move f
+                    .Some(_) => fail wire_bad("DXIL raster order contract")
+                }
+                ordered_table_add(mut tbl, index, r.count, ty)?
+                root_map.insert(offset, .Table(move tbl))
+            }
+            .Root { offset }
+                if (offset % 8u32) == 0u32
+                    && r.count == .Some(1u32)
+                    && (r.kind is .Raw | .Structured { .. } | .ConstantBuffer { .. }) =>
+            {
+                match root_map.lookup(offset) {
+                    .None => root_map.insert(offset, .Words(r.raster_ordered))
+                    .Some(.Words(o)) if o == r.raster_ordered => {}
+                    _ => fail wire_bad("DXIL raster order contract")
+                }
+            }
+            .Constants { offset, words }
+                if (offset % 4u32) == 0u32
+                    && words >= 1u32
+                    && words <= 64u32
+                    && (r.kind is .ConstantBuffer { .. }) =>
+            {
+                match root_map.lookup(offset) {
+                    .None => root_map.insert(offset, .Constants(words))
+                    .Some(.Constants(n)) if n == words => {}
+                    _ => fail wire_bad("DXIL raster order contract")
+                }
+            }
+            _ => fail wire_bad("DXIL raster order contract")
+        }
+    }
+    let offs: Vec<u32> = []
+    for k in root_map.keys_view() {
+        offs.push(k)
+    }
+    offs.sort_unstable()
+    let cursor: u64 = 0u64
+    for offset in offs {
+        if offset.to_u64() < cursor || offset > 64u32 * 8u32 {
+            fail wire_bad("DXIL raster order contract")
+        }
+        let span: u64 = match root_map.lookup(offset) {
+            .Some(.Constants(n)) => 4u64 * n.to_u64()
+            _ => 8u64
+        }
+        cursor = offset.to_u64() + span
+    }
+}
+
+priv fn dxil_ordinary_stage(stage: ShaderStage, reflection: ShaderReflection) -> bool {
+    if reflection.stage != stage {
+        return false
+    }
+    match (stage, reflection.info) {
+        (.Compute, .Compute { .. })
+        | (.Vertex, .Vertex { .. })
+        | (.Geometry, .Geometry { .. })
+        | (.Hull, .Hull { .. })
+        | (.Domain, .Domain { .. })
+        | (.Mesh, .Mesh { .. })
+        | (.Amplification, .Amplification { .. })
+        | (
+            .Fragment,
+            .Fragment { .. }
+                | .LinkedFragment { .. }
+                | .StandaloneFragment { .. }
+                | .OrderedStandaloneFragment { .. },
+        ) => true
+        _ => false
+    }
+}
+
+priv fn dxil_draw_independent(stage: ShaderStage, a: DxilBinding) -> bool {
+    if !dxil_indexed_ordinary(a) || a.atomic {
+        return false
+    }
+    if stage == .Vertex {
+        let ok = match (a.class, a.kind) {
+            (.Srv, .Raw | .Structured { .. }) | (.Cbv, .ConstantBuffer { .. }) => true
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+    }
+    if a.class == .Uav {
+        return stage == .Fragment && a.write && !a.read && (a.kind is .Texture2d { .. })
+    }
+    true
+}
+
+priv fn dxil_check_shader_entry(shader: CompiledShader, rows: [DxilBinding]) fails { ShaderError } {
+    for a in rows {
+        if a.guarded_index() && shader.stage != shader.reflection.stage {
+            fail wire_bad("indexed SRV stage mismatch")
+        }
+    }
+    if dxil_indexed_contract(rows)? is .Some(fi) {
+        let first = rows[fi]
+        match first.indexed_draw {
+            .Some(s) if s == shader.stage => {
+                let stage_ok = match (shader.stage, shader.reflection.info) {
+                    (.Vertex, .Vertex { .. })
+                    | (.Mesh, .Mesh { .. })
+                    | (
+                        .Fragment,
+                        .LinkedFragment { .. } | .StandaloneFragment { .. } | .Fragment { .. },
+                    ) => true
+                    _ => false
+                }
+                if !stage_ok {
+                    fail wire_bad("indexed SRV entry")
+                }
+                for a in rows {
+                    if !dxil_draw_independent(shader.stage, a) {
+                        fail wire_bad("indexed SRV entry")
+                    }
+                }
+            }
+            .None if shader.stage == .Compute && (shader.reflection.info is .Compute { .. }) => {}
+            _ => fail wire_bad("indexed SRV entry")
+        }
+    }
+    let has_packed_or_cube = false
+    let has_heap_lod = false
+    let has_compute_guard = false
+    for a in rows {
+        if a.cube_samplers.is_some() || a.packed_samplers.is_some() || a.float16_filter {
+            has_packed_or_cube = true
+        }
+        if a.fractional_lod || !a.heap_lod_samplers.is_empty() {
+            has_heap_lod = true
+        }
+        if a.mip_guard.is_some() || a.inactive.is_some() {
+            has_compute_guard = true
+        }
+    }
+    if has_packed_or_cube {
+        let is_ray_dispatch = shader.stage == .Compute
+            && shader.reflection.stage == .Compute
+            && (shader.reflection.info is .None)
+            && shader.reflection.function_name == RAY_DISPATCH_ENTRY
+        if !is_ray_dispatch && !dxil_ordinary_stage(shader.stage, shader.reflection) {
+            fail wire_bad("packed filter entry")
+        }
+        dxil_packed_filter_contract(rows)?
+    }
+    if has_heap_lod {
+        if !dxil_ordinary_stage(shader.stage, shader.reflection) {
+            fail wire_bad("direct heap resource minimum entry")
+        }
+        dxil_heap_lod_contract(rows)?
+        if shader.stage != .Fragment {
+            for a in rows {
+                if a.heap_lod_samplers.is_empty() {
+                    continue
+                }
+                let same = match a.packed_samplers {
+                    .Some(ps) => u32_vec_eq(ps.view_of(), a.heap_lod_samplers.view_of())
+                    .None => false
+                }
+                if !same {
+                    fail wire_bad("direct heap resource minimum entry")
+                }
+                for si in a.heap_lod_samplers {
+                    let lod = rows[si.to_u64()].sampler_lod
+                    if !(lod is .Explicit | .Gradient | .DimensionAware) {
+                        fail wire_bad("direct heap resource minimum entry")
+                    }
+                }
+            }
+        }
+    }
+    if has_compute_guard
+        && (shader.stage != .Compute
+            || shader.reflection.stage != .Compute
+            || !(shader.reflection.info is .Compute { .. }))
+    {
+        fail wire_bad("guarded dispatch requires native compute reflection")
+    }
+}
+
+// ---- DXIL wire encode / decode ----
+
+priv fn put_dxil_group(mut w: std.bytes.Bytes, guard: Option<DxilInactiveGuard>) {
+    let (kind, group, offset, index, word): (u8, u32, u32, u32, u32) = match guard {
+        .None => (0u8, 0u32, 0u32, 0u32, 0u32)
+        .Some(g) => {
+            let k: u8 = match g.predicate {
+                .Nonzero => 1u8
+                .Zero => 2u8
+                .FloatZero => 3u8
+            }
+            (k, g.group, g.offset, g.index, g.word)
+        }
+    }
+    w.push_byte(kind)
+    port_bytes.append_u32_le(mut w, group)
+    port_bytes.append_u32_le(mut w, offset)
+    port_bytes.append_u32_le(mut w, index)
+    port_bytes.append_u32_le(mut w, word)
+}
+
+priv fn get_dxil_group(mut r: port_bytes.Reader) -> Option<DxilInactiveGuard> fails { ShaderError } {
+    let kind = wire_u8(mut r)?
+    let group = wire_u32(mut r)?
+    let offset = wire_u32(mut r)?
+    let index = wire_u32(mut r)?
+    let word = wire_u32(mut r)?
+    let predicate: DxilInactivePredicate = match kind {
+        0 if group == 0u32 && offset == 0u32 && index == 0u32 && word == 0u32 => return .None
+        1 => .Nonzero
+        2 => .Zero
+        3 => .FloatZero
+        _ => fail wire_bad("DXIL inactive group predicate")
+    }
+    .Some(DxilInactiveGuard { group, offset, index, word, predicate })
+}
+
+priv fn put_dxil_bindings(mut w: std.bytes.Bytes, stage: ShaderStage, entries: [DxilBinding]) {
+    let fstage = dxil_floor_stage(stage, entries)
+    let links = std.bytes.Bytes.new()
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let states_opt: Option<[u32]> = match e.packed_samplers {
+            .Some(ps) => .Some(ps.view_of())
+            .None => match e.cube_samplers {
+                .Some(cs) => .Some(cs.view_of())
+                .None => if !e.heap_lod_samplers.is_empty() {
+                    .Some(e.heap_lod_samplers.view_of())
+                } else {
+                    .None
+                }
+            }
+        }
+        if states_opt is .Some(states) {
+            port_bytes.append_u64_le(mut links, i)
+            port_bytes.append_u64_le(mut links, states.len())
+            if e.packed_samplers.is_some() {
+                port_bytes.append_u32_le(mut links, ~dxil_packed_param(e, fstage))
+            }
+            for s in states {
+                port_bytes.append_u32_le(mut links, s)
+                port_bytes.append_u32_le(mut links, ~s)
+            }
+        }
+    }
+    let wrapper = dxil_link_tag(entries)
+    if wrapper is .Some(wtag) {
+        w.push_byte(wtag)
+        put_bytes(mut w, links.view_of())
+    }
+    let any_draw = false
+    let any_gheap = false
+    let any_gtex = false
+    let any_graw = false
+    let any_mip = false
+    let any_rov = false
+    let any_ridx = false
+    let any_v4 = false
+    for e in entries {
+        if e.indexed_draw.is_some() { any_draw = true }
+        if e.guarded_heap() { any_gheap = true }
+        if e.guarded_texture { any_gtex = true }
+        if e.guarded_raw { any_graw = true }
+        if e.mip_guard.is_some() { any_mip = true }
+        if e.raster_ordered { any_rov = true }
+        if e.root_index.is_some() { any_ridx = true }
+        if e.counter || e.globally_coherent { any_v4 = true }
+    }
+    let tag: u8 = if any_draw {
+        BINDING_TAG_DXIL_INDEXED_DRAW
+    } else if dxil_inactive_tag(entries) is .Some(itag) {
+        itag
+    } else if any_gheap {
+        BINDING_TAG_DXIL_INDEXED_HEAP
+    } else if any_gtex {
+        BINDING_TAG_DXIL_INDEXED_TEXTURE
+    } else if any_graw {
+        BINDING_TAG_DXIL_INDEXED_RAW
+    } else if any_mip {
+        BINDING_TAG_DXIL_V7
+    } else if any_rov {
+        BINDING_TAG_DXIL_V6
+    } else if any_ridx {
+        BINDING_TAG_DXIL_V5
+    } else if any_v4 {
+        BINDING_TAG_DXIL_V4
+    } else {
+        BINDING_TAG_DXIL_V3
+    }
+    w.push_byte(tag)
+    port_bytes.append_u64_le(mut w, entries.len())
+    for e in entries {
+        let conflicting = (e.guarded_raw && e.kind != .Raw)
+            || (e.float16_filter && e.packed_samplers.is_none())
+            || (e.fractional_lod && (e.packed_samplers.is_none() || e.heap_lod_samplers.is_empty()))
+            || (tag == BINDING_TAG_DXIL_INDEXED_DRAW && e.inactive.is_some())
+            || (tag != BINDING_TAG_DXIL_V7 && e.mip_guard.is_some())
+        let (kind, param): (u8, u32) = if conflicting {
+            (0u8, 0u32)
+        } else if e.packed_samplers.is_some() {
+            (PACKED_IMAGE, dxil_packed_param(e, fstage))
+        } else if e.cube_samplers.is_some() {
+            if !e.heap_lod_samplers.is_empty() {
+                (0u8, 0u32)
+            } else {
+                match e.kind {
+                    .TextureCube { component: 9 } => (CUBE_IMAGE, 5u32)
+                    .TextureCubeArray { component: 9 } => (CUBE_IMAGE, 9u32)
+                    _ => (0u8, 0u32)
+                }
+            }
+        } else if !e.heap_lod_samplers.is_empty() {
+            match e.kind {
+                .Texture2d { component: 9 } => (dxil_lod_image_kind(wrapper), 2u32)
+                .Texture2dArray { component: 9 } => (dxil_lod_image_kind(wrapper), 7u32)
+                _ => (0u8, 0u32)
+            }
+        } else {
+            match e.kind {
+                .Texture1d { component } => (1u8, component)
+                .Texture2d { component } => (2u8, component)
+                .Texture3d { component } => (4u8, component)
+                .TextureCube { component } => (5u8, component)
+                .Texture1dArray { component } => (6u8, component)
+                .Texture2dArray { component } => (7u8, component)
+                .TextureCubeArray { component } => (9u8, component)
+                .TypedBuffer { component } => (10u8, component)
+                .Raw => (11u8, if e.guarded_raw { 1u32 } else { 0u32 })
+                .Structured { stride } => (12u8, stride)
+                .ConstantBuffer { bytes } => (13u8, bytes)
+                .Sampler if e.sampler_lod == .DimensionAware => (SAMPLER_WITH_FOOTPRINT, DIMENSIONAL_PARAM)
+                .Sampler if e.sampler_lod.has_footprint() => (SAMPLER_WITH_FOOTPRINT, 0u32)
+                .Sampler if e.instruction_clamp.is_some() => (SAMPLER_WITH_LIMITS, 0u32)
+                .Sampler => (14u8, 0u32)
+                .AccelerationStructure => (16u8, 0u32)
+            }
+        }
+        port_bytes.append_u32_le(mut w, e.class.to_raw())
+        port_bytes.append_u32_le(mut w, e.space)
+        port_bytes.append_u32_le(mut w, e.register)
+        w.push_byte(kind)
+        port_bytes.append_u32_le(mut w, param)
+        match e.binding {
+            .Root { offset } => put_dxbc_location(mut w, .RootDescriptor { offset })
+            .Constants { offset, words } => put_dxbc_location(mut w, .Constants { offset, words })
+            .Table { offset, index } => put_dxbc_location(mut w, .Table { offset, index })
+            .StaticSampler { offset, index } => put_dxbc_location(mut w, .StaticSampler { offset, index })
+            .Heap { index } => {
+                w.push_byte(if e.guarded_heap() { GUARDED_HEAP_LOCATION } else { 5u8 })
+                port_bytes.append_u32_le(mut w, 0u32)
+                port_bytes.append_u32_le(mut w, index)
+            }
+        }
+        let access: u8 = (if e.read { 1u8 } else { 0u8 })
+            | (if e.write { 2u8 } else { 0u8 })
+            | (if e.sampled { 4u8 } else { 0u8 })
+            | (if e.texel_load { 8u8 } else { 0u8 })
+            | (if e.index_value.is_some() { 16u8 } else { 0u8 })
+            | (if e.nonuniform { 32u8 } else { 0u8 })
+            | (if e.atomic { 64u8 } else { 0u8 })
+            | (if e.guarded_texture { 128u8 } else { 0u8 })
+        w.push_byte(access)
+        port_bytes.append_u32_le(mut w, e.count ?? 0u32)
+        port_bytes.append_u32_le(mut w, e.index_value ?? 0u32)
+        port_bytes.append_u32_le(mut w, e.flags)
+        let clamp_bits: u8 = match e.instruction_clamp {
+            .None => 0u8
+            .Some(false) => 32u8
+            .Some(true) => 64u8
+        }
+        let lod_bits: u8 = match e.sampler_lod {
+            .Unknown => 0u8
+            .Explicit => 4u8
+            .Implicit => 8u8
+            .InstructionBias => 16u8
+            .Gradient => FOOTPRINT_BIT | 4u8
+            .ImplicitGradient => FOOTPRINT_BIT | 8u8
+            .BiasedGradient => FOOTPRINT_BIT | 16u8
+            .DimensionAware => FOOTPRINT_BIT | ALL_LOD_OPS
+        }
+        let reqs: u8 = (if e.comparison { 1u8 } else { 0u8 })
+            | (if e.zero_bias { 2u8 } else { 0u8 })
+            | clamp_bits
+            | lod_bits
+        w.push_byte(reqs)
+        if tag >= BINDING_TAG_DXIL_V4 {
+            let directory: u8 = if tag == BINDING_TAG_DXIL_INDEXED_TEXTURE
+                || tag == BINDING_TAG_DXIL_INDEXED_DRAW
+                || tag == BINDING_TAG_DXIL_INDEXED_HEAP
+            {
+                (if e.guarded_raw { 8u8 } else { 0u8 }) | (if e.guarded_texture { 16u8 } else { 0u8 })
+            } else {
+                0u8
+            }
+            let draw: u8 = match e.indexed_draw {
+                .None => 0u8
+                .Some(.Mesh) => 1u8
+                .Some(.Fragment) => 2u8
+                .Some(.Vertex) => 3u8
+                .Some(_) => 7u8
+            }
+            let uav: u8 = (if e.counter { 1u8 } else { 0u8 })
+                | (if e.globally_coherent { 2u8 } else { 0u8 })
+                | (if e.raster_ordered { 4u8 } else { 0u8 })
+                | directory
+                | (draw << 5u8)
+            w.push_byte(uav)
+        }
+        if tag >= BINDING_TAG_DXIL_V5 {
+            match e.root_index {
+                .Some(p) => {
+                    port_bytes.append_u32_le(mut w, p.offset)
+                    w.push_byte(p.shift)
+                    port_bytes.append_u32_le(mut w, p.mask)
+                    port_bytes.append_u32_le(mut w, p.add)
+                }
+                .None => {
+                    port_bytes.append_u32_le(mut w, std.u32.MAX)
+                    w.push_byte(0u8)
+                    port_bytes.append_u32_le(mut w, 0u32)
+                    port_bytes.append_u32_le(mut w, 0u32)
+                }
+            }
+        }
+    }
+    if tag == BINDING_TAG_DXIL_V8 {
+        let g_opt: Option<DxilInactiveGuard> = .None
+        for e in entries {
+            if e.inactive is .Some(g) {
+                g_opt = .Some(g)
+                break
+            }
+        }
+        if g_opt is .Some(g) {
+            port_bytes.append_u32_le(mut w, g.offset)
+            port_bytes.append_u32_le(mut w, g.index)
+            port_bytes.append_u32_le(mut w, g.word)
+            w.push_byte(if g.predicate == .Zero { 1u8 } else { 0u8 })
+            for e in entries {
+                w.push_byte(if e.inactive.is_some() { 1u8 } else { 0u8 })
+            }
+        }
+    }
+    if tag == BINDING_TAG_DXIL_INACTIVE_GROUPS {
+        for e in entries {
+            put_dxil_group(mut w, e.inactive)
+        }
+    }
+    if tag == BINDING_TAG_DXIL_V7 {
+        for i in 0u64..entries.len() {
+            let .Some(g) = entries[i].mip_guard else { continue }
+            port_bytes.append_u32_le(mut w, i.to_u32())
+            match g.sampler {
+                .Table { offset, index } => put_dxbc_location(mut w, .Table { offset, index })
+                .StaticSampler { offset, index } => put_dxbc_location(mut w, .StaticSampler { offset, index })
+                _ => {
+                    w.push_byte(255u8)
+                    port_bytes.append_u32_le(mut w, 0u32)
+                    port_bytes.append_u32_le(mut w, 0u32)
+                }
+            }
+            match g.level {
+                .Fixed(n) => {
+                    w.push_byte(0u8)
+                    port_bytes.append_u32_le(mut w, 0u32)
+                    port_bytes.append_u32_le(mut w, n)
+                }
+                .RootCbv { offset, word } => {
+                    w.push_byte(1u8)
+                    port_bytes.append_u32_le(mut w, offset)
+                    port_bytes.append_u32_le(mut w, word)
+                }
+            }
+        }
+    }
+}
+
+priv fn get_dxil_row(
+    mut r: port_bytes.Reader,
+    version: u8,
+    row: u64,
+    wrapper: Option<u8>,
+    mut links: port_bytes.Reader,
+    mut floor_stage_opt: Option<u32>,
+) -> DxilBinding fails { ShaderError } {
+    let class = get_range_type(mut r)?
+    let space = wire_u32(mut r)?
+    let register = wire_u32(mut r)?
+    let kind_tag = wire_u8(mut r)?
+    let param = wire_u32(mut r)?
+    let heap_lod_samplers: Vec<u32> = []
+    let cube_samplers: Option<Vec<u32>> = .None
+    let packed_samplers: Option<Vec<u32>> = .None
+    let float16_filter = false
+    let fractional_lod = false
+
+    let is_linked_img = version >= BINDING_TAG_DXIL_V3
+        && (((kind_tag == HEAP_LOD_IMAGE || kind_tag == VIEW_LOD_IMAGE) && (param == 2u32 || param == 7u32))
+            || (kind_tag == CUBE_IMAGE && (param == 5u32 || param == 9u32))
+            || kind_tag == PACKED_IMAGE)
+
+    let kind: DxilResourceKind = if is_linked_img {
+        if (kind_tag == PACKED_IMAGE) != (wrapper == .Some(BINDING_TAG_DXIL_PACKED_FILTER)) {
+            fail wire_bad("DXIL packed image marker")
+        }
+        if kind_tag != CUBE_IMAGE && kind_tag != PACKED_IMAGE && kind_tag != dxil_lod_image_kind(wrapper) {
+            fail wire_bad("DXIL resource minimum marker")
+        }
+        if wire_u64(mut links)? != row {
+            fail wire_bad("DXIL linked image row")
+        }
+        let n = wire_u64(mut links)?
+        if kind_tag == PACKED_IMAGE && wire_u32(mut links)? != ~param {
+            fail wire_bad("DXIL packed image shape")
+        }
+        let floor = kind_tag == PACKED_IMAGE && (param & WITH_FLOOR) != 0u32
+        float16_filter = kind_tag == PACKED_IMAGE && (param & WITH_HALF) != 0u32
+        fractional_lod = kind_tag == PACKED_IMAGE && (param & WITH_FRACTIONAL_LOD) != 0u32
+        let st = (param & (~(WITH_HALF | WITH_FRACTIONAL_LOD))) >> 9u32
+        if floor {
+            if floor_stage_opt is .Some(old) && old != st {
+                fail wire_bad("DXIL resource minimum stage")
+            }
+            floor_stage_opt = .Some(st)
+        } else if st != 0u32 {
+            fail wire_bad("DXIL resource minimum stage")
+        }
+        if (n == 0u64 && (floor || (kind_tag != CUBE_IMAGE && kind_tag != PACKED_IMAGE)))
+            || n > links.remaining() / 8u64
+        {
+            fail wire_bad("DXIL sampler link count")
+        }
+        let states: Vec<u32> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let s = wire_u32(mut links)?
+            if wire_u32(mut links)? != ~s {
+                fail wire_bad("DXIL sampler link row")
+            }
+            states.push(s)
+        }
+        if kind_tag == PACKED_IMAGE {
+            if floor {
+                heap_lod_samplers = states.clone()
+            }
+            packed_samplers = .Some(move states)
+        } else if kind_tag == CUBE_IMAGE {
+            cube_samplers = .Some(move states)
+        } else {
+            heap_lod_samplers = move states
+        }
+        let comp: u32 = if kind_tag == PACKED_IMAGE {
+            let c = (param >> 4u32) & 15u32
+            if c != 9u32 && c != 13u32 && c != 14u32 {
+                fail wire_bad("DXIL packed image component")
+            }
+            c
+        } else {
+            9u32
+        }
+        match param & 15u32 {
+            1 => .Texture1d { component: comp }
+            2 => .Texture2d { component: comp }
+            4 => .Texture3d { component: comp }
+            5 => .TextureCube { component: comp }
+            6 => .Texture1dArray { component: comp }
+            7 => .Texture2dArray { component: comp }
+            9 => .TextureCubeArray { component: comp }
+            _ => fail wire_bad("DXIL packed image kind")
+        }
+    } else {
+        match (kind_tag, param) {
+            (1, component) if version >= BINDING_TAG_DXIL_V3 => .Texture1d { component }
+            (2, component) => .Texture2d { component }
+            (4, component) => .Texture3d { component }
+            (5, component) => .TextureCube { component }
+            (6, component) if version >= BINDING_TAG_DXIL_V3 => .Texture1dArray { component }
+            (7, component) => .Texture2dArray { component }
+            (9, component) => .TextureCubeArray { component }
+            (10, component) => .TypedBuffer { component }
+            (11, 0) => .Raw
+            (11, 1)
+                if version == BINDING_TAG_DXIL_INDEXED_RAW
+                    || version == BINDING_TAG_DXIL_INDEXED_TEXTURE
+                    || version == BINDING_TAG_DXIL_INDEXED_DRAW =>
+            {
+                .Raw
+            }
+            (12, stride) => .Structured { stride }
+            (13, bytes) => .ConstantBuffer { bytes }
+            (14, 0) => .Sampler
+            (SAMPLER_WITH_LIMITS | SAMPLER_WITH_FOOTPRINT, 0) if version >= BINDING_TAG_DXIL_V3 => .Sampler
+            (SAMPLER_WITH_FOOTPRINT, DIMENSIONAL_PARAM) if version >= BINDING_TAG_DXIL_V3 => .Sampler
+            (16, 0) => .AccelerationStructure
+            _ => fail wire_bad("DXIL binding kind")
+        }
+    }
+
+    let loc_tag = wire_u8(mut r)?
+    let loc_off = wire_u32(mut r)?
+    let loc_idx = wire_u32(mut r)?
+    let binding: DxilBindingLocation = if version != BINDING_TAG_DXIL_V1
+        && (loc_tag == 5u8 || loc_tag == GUARDED_HEAP_LOCATION)
+        && loc_off == 0u32
+    {
+        .Heap { index: loc_idx }
+    } else {
+        match decode_dxbc_location(loc_tag, loc_off, loc_idx)? {
+            .RootDescriptor { offset } => .Root { offset }
+            .Constants { offset, words } => .Constants { offset, words }
+            .Table { offset, index } => .Table { offset, index }
+            .StaticSampler { offset, index } => .StaticSampler { offset, index }
+            .Linear { .. } => fail wire_bad("linear DXIL binding")
+        }
+    }
+
+    let access = wire_u8(mut r)?
+    let atomic = (access & 64u8) != 0u8
+    let allowed: u8 = if version == BINDING_TAG_DXIL_V1 {
+        15u8
+    } else if version == BINDING_TAG_DXIL_INDEXED_TEXTURE
+        || version == BINDING_TAG_DXIL_INDEXED_DRAW
+        || version == BINDING_TAG_DXIL_INDEXED_HEAP
+    {
+        255u8
+    } else {
+        127u8
+    }
+    if (access & (~allowed)) != 0u8 || (atomic && (class != .Uav || (access & 3u8) != 3u8)) {
+        fail wire_bad("DXIL access flags")
+    }
+
+    let (count, index_value, flags): (Option<u32>, Option<u32>, u32) = if version == BINDING_TAG_DXIL_V1 {
+        let f: u32 = match binding {
+            .Root { .. } => ROOT_DESCRIPTOR_FLAG_V1_0_DEFAULT
+            .Table { .. } if class == .Sampler => RANGE_FLAG_V1_0_DEFAULT_SAMPLER
+            .Table { .. } => RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+            _ => 0u32
+        }
+        (.Some(1u32), .None, f)
+    } else {
+        let n = wire_u32(mut r)?
+        let val = wire_u32(mut r)?
+        let f = wire_u32(mut r)?
+        let cnt: Option<u32> = if n != 0u32 { .Some(n) } else { .None }
+        let idx_val: Option<u32> = if (access & 16u8) != 0u8 { .Some(val) } else { .None }
+        if idx_val.is_none() && (val != 0u32 || (cnt != .Some(1u32) && (access & 15u8) != 0u8)) {
+            fail wire_bad("DXIL constant selection")
+        }
+        if cnt is .Some(cn) && loc_idx.to_u64() + (cn - 1u32).to_u64() > std.u32.MAX.to_u64() {
+            fail wire_bad("DXIL descriptor span")
+        }
+        if binding is .Heap { .. } {
+            if space != std.u32.MAX
+                || register != std.u32.MAX
+                || f != RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+            {
+                fail wire_bad("DXIL direct heap")
+            }
+        } else {
+            let reg_overflow = match cnt {
+                .Some(cn) => register.to_u64() + (cn - 1u32).to_u64() > std.u32.MAX.to_u64()
+                .None => false
+            }
+            if reg_overflow || (!(binding is .Table { .. }) && (cnt != .Some(1u32) || idx_val.is_some())) {
+                fail wire_bad("DXIL register span")
+            }
+        }
+        (cnt, idx_val, f)
+    }
+
+    let reqs: u8 = if version >= BINDING_TAG_DXIL_V3 { wire_u8(mut r)? } else { 0u8 }
+    let comparison = (reqs & 1u8) != 0u8
+    let zero_bias = (reqs & 2u8) != 0u8
+    let is_sampler = class == .Sampler && kind == .Sampler
+    let is_depth = class == .Srv && kind.supports_depth()
+    let sampler_lod: DxilSamplerLod = match ((reqs & FOOTPRINT_BIT) != 0u8, reqs & ALL_LOD_OPS) {
+        (false, 0) => .Unknown
+        (false, 4) if is_sampler => .Explicit
+        (false, 8) if is_sampler => .Implicit
+        (false, 16) if is_sampler && !comparison => .InstructionBias
+        (true, 4) if is_sampler && !comparison => .Gradient
+        (true, 8) if is_sampler => .ImplicitGradient
+        (true, 16) if is_sampler && !comparison => .BiasedGradient
+        (true, 28) if is_sampler => .DimensionAware
+        _ => fail wire_bad("DXIL sampler LOD requirement")
+    }
+    let instruction_clamp: Option<bool> = match reqs & 96u8 {
+        0 => .None
+        32 if sampler_lod != .Unknown => .Some(false)
+        64 if sampler_lod != .Unknown && !comparison && (sampler_lod != .Explicit || zero_bias) => .Some(true)
+        _ => fail wire_bad("DXIL instruction clamp requirement")
+    }
+    let has_limit_tag = kind_tag == SAMPLER_WITH_LIMITS || kind_tag == SAMPLER_WITH_FOOTPRINT
+    if has_limit_tag != instruction_clamp.is_some()
+        || (kind_tag == SAMPLER_WITH_FOOTPRINT) != sampler_lod.has_footprint()
+        || (kind_tag == SAMPLER_WITH_FOOTPRINT && param == DIMENSIONAL_PARAM) != (sampler_lod == .DimensionAware)
+        || (comparison && !(is_sampler || is_depth))
+        || (zero_bias && (!is_sampler || comparison || sampler_lod.has_footprint()))
+    {
+        fail wire_bad("DXIL sampling requirements")
+    }
+
+    let uav: u8 = if version >= BINDING_TAG_DXIL_V4 { wire_u8(mut r)? } else { 0u8 }
+    let guarded_raw = kind_tag == 11u8 && param == 1u32
+    let guarded_texture = (access & 128u8) != 0u8
+    if (loc_tag == GUARDED_HEAP_LOCATION) != (guarded_texture && (binding is .Heap { .. }))
+        || (loc_tag == GUARDED_HEAP_LOCATION && version != BINDING_TAG_DXIL_INDEXED_HEAP)
+    {
+        fail wire_bad("DXIL guarded heap location")
+    }
+    let indexed_draw: Option<ShaderStage> = match (version, guarded_raw || guarded_texture, uav >> 5u8) {
+        (BINDING_TAG_DXIL_INDEXED_DRAW, true, 1) => .Some(.Mesh)
+        (BINDING_TAG_DXIL_INDEXED_DRAW, true, 2) => .Some(.Fragment)
+        (BINDING_TAG_DXIL_INDEXED_DRAW, true, 3) => .Some(.Vertex)
+        (BINDING_TAG_DXIL_INDEXED_DRAW, true, _) => fail wire_bad("missing indexed draw stage")
+        (_, _, 0) => .None
+        _ => fail wire_bad("unexpected indexed draw stage")
+    }
+    let directory: u8 = if version == BINDING_TAG_DXIL_INDEXED_TEXTURE
+        || version == BINDING_TAG_DXIL_INDEXED_DRAW
+        || version == BINDING_TAG_DXIL_INDEXED_HEAP
+    {
+        (if guarded_raw { 8u8 } else { 0u8 }) | (if guarded_texture { 16u8 } else { 0u8 })
+    } else {
+        0u8
+    }
+    let uav_mask: u8 = if version >= BINDING_TAG_DXIL_V6 { 7u8 } else { 3u8 }
+    if ((uav & (~uav_mask)) & 31u8) != directory {
+        fail wire_bad("DXIL UAV flags")
+    }
+
+    let root_index: Option<DxilRootIndex> = if version >= BINDING_TAG_DXIL_V5 {
+        let ro = wire_u32(mut r)?
+        let rs = wire_u8(mut r)?
+        let rm = wire_u32(mut r)?
+        let ra = wire_u32(mut r)?
+        if ro == std.u32.MAX && rs == 0u8 && rm == 0u32 && ra == 0u32 {
+            .None
+        } else {
+            let p = DxilRootIndex { offset: ro, shift: rs, mask: rm, add: ra }
+            if !p.is_valid() || index_value.is_none() || !(binding is .Table { .. } | .Heap { .. }) {
+                fail wire_bad("DXIL root index")
+            }
+            .Some(p)
+        }
+    } else {
+        .None
+    }
+
+    let record = DxilBinding {
+        class
+        space
+        register
+        kind
+        binding
+        count
+        index_value
+        root_index
+        mip_guard: .None
+        inactive: .None
+        guarded_raw
+        guarded_texture
+        indexed_draw
+        nonuniform: (access & 32u8) != 0u8
+        flags
+        read: (access & 1u8) != 0u8
+        write: (access & 2u8) != 0u8
+        sampled: (access & 4u8) != 0u8
+        texel_load: (access & 8u8) != 0u8
+        comparison
+        zero_bias
+        sampler_lod
+        instruction_clamp
+        heap_lod_samplers
+        fractional_lod
+        cube_samplers
+        packed_samplers
+        float16_filter
+        atomic
+        counter: (uav & 1u8) != 0u8
+        globally_coherent: (uav & 2u8) != 0u8
+        raster_ordered: (uav & 4u8) != 0u8
+    }
+
+    match kind {
+        .Texture1d { component } | .Texture1dArray { component } => {
+            let is_srv = class == .Srv
+            let comp_ok = component == 4u32 || component == 5u32 || component == 9u32 || component == 13u32 || component == 14u32
+            let int_comp = component == 4u32 || component == 5u32
+            let fp_comp = component == 9u32 || component == 13u32 || component == 14u32
+            if !comp_ok
+                || !(binding is .Table { .. } | .Heap { .. })
+                || !(is_srv || class == .Uav)
+                || (atomic && !int_comp)
+                || (is_srv && record.write)
+                || (record.sampled && (!is_srv || !fp_comp))
+                || ((record.sampled || record.texel_load) && !record.read)
+                || (comparison && !record.sampled)
+            {
+                fail wire_bad("DXIL 1D texture contract")
+            }
+        }
+        _ => {}
+    }
+    dxil_check_uav_requirements(record)?
+    record
+}
+
+// ---- DXBC wire encode / decode (tag 2) ----
+
+priv fn dxbc_float_image(b: DxbcBinding) -> bool {
+    b.class == .Srv
+        && b.read
+        && !b.write
+        && !b.comparison
+        && match b.resource {
+            .Texture2D(.Float) | .Texture2DArray(.Float) | .TextureCube(.Float) => true
+            _ => false
+        }
+}
+
+priv fn put_dxbc_bindings(mut w: std.bytes.Bytes, stage: ShaderStage, entries: [DxbcBinding]) {
+    w.push_byte(BINDING_TAG_DXBC_V1)
+    port_bytes.append_u64_le(mut w, entries.len())
+    for e in entries {
+        let (base_kind, base_param): (u8, u32) = match e.resource {
+            .ConstantBuffer { vectors } => (0u8, vectors)
+            .RawBuffer => (1u8, 0u32)
+            .StructuredBuffer { stride } => (2u8, stride)
+            .TypedBuffer(t) => (3u8, t.to_raw())
+            .Texture2D(t) => (4u8, t.to_raw())
+            .Texture2DArray(t) => (5u8, t.to_raw())
+            .TextureCube(t) => (7u8, t.to_raw())
+            .Sampler => (6u8, 0u32)
+        }
+        let (kind, param): (u8, u32) = match e.filter_samplers {
+            .Some(mask) => {
+                if base_param == 0u32 && (base_kind == 4u8 || base_kind == 5u8 || base_kind == 7u8) {
+                    let k: u8 = if base_kind == 7u8 { 10u8 } else { base_kind + 4u8 }
+                    (k, token_filter(k, stage, mask))
+                } else {
+                    (255u8, 0u32)
+                }
+            }
+            .None => (base_kind, base_param)
+        }
+        port_bytes.append_u32_le(mut w, e.class.to_raw())
+        port_bytes.append_u32_le(mut w, e.register)
+        w.push_byte(kind)
+        port_bytes.append_u32_le(mut w, param)
+        put_dxbc_location(mut w, e.location)
+        let flags: u8 = (if e.read { 1u8 } else { 0u8 })
+            | (if e.write { 2u8 } else { 0u8 })
+            | (if e.counter { 4u8 } else { 0u8 })
+            | (if e.comparison { 8u8 } else { 0u8 })
+            | (if e.atomic { 16u8 } else { 0u8 })
+        w.push_byte(flags)
+    }
+}
+
+priv fn get_dxbc_scalar(v: u32) -> DxbcScalar fails { ShaderError } {
+    let .Some(s) = DxbcScalar.from_raw(v) else {
+        fail wire_bad("binding scalar")
+    }
+    s
+}
+
+priv fn get_dxbc_row(mut r: port_bytes.Reader, stage: ShaderStage) -> DxbcBinding fails { ShaderError } {
+    let class = get_range_type(mut r)?
+    let register = wire_u32(mut r)?
+    let kind_tag = wire_u8(mut r)?
+    let param = wire_u32(mut r)?
+    let filter_samplers: Option<u16> = .None
+    let resource: DxbcResourceKind = match kind_tag {
+        0 => .ConstantBuffer { vectors: param }
+        1 if param == 0u32 => .RawBuffer
+        2 => .StructuredBuffer { stride: param }
+        3 => .TypedBuffer(get_dxbc_scalar(param)?)
+        4 => .Texture2D(get_dxbc_scalar(param)?)
+        5 => .Texture2DArray(get_dxbc_scalar(param)?)
+        6 if param == 0u32 => .Sampler
+        7 => .TextureCube(get_dxbc_scalar(param)?)
+        8 | 9 | 10 => {
+            if param != token_filter(kind_tag, stage, param.to_u16()) {
+                fail wire_bad("DXBC binding kind")
+            }
+            filter_samplers = .Some(param.to_u16())
+            if kind_tag == 8u8 {
+                .Texture2D(.Float)
+            } else if kind_tag == 9u8 {
+                .Texture2DArray(.Float)
+            } else {
+                .TextureCube(.Float)
+            }
+        }
+        _ => fail wire_bad("DXBC binding kind")
+    }
+    let location = get_dxbc_location(mut r)?
+    let flags = wire_u8(mut r)?
+    if (flags & (~31u8)) != 0u8 {
+        fail wire_bad("DXBC access flags")
+    }
+    let read = (flags & 1u8) != 0u8
+    let write = (flags & 2u8) != 0u8
+    let counter = (flags & 4u8) != 0u8
+    let comparison = (flags & 8u8) != 0u8
+    let atomic = (flags & 16u8) != 0u8
+    if counter {
+        let stage_ok = stage == .Compute || stage == .Vertex || stage == .Fragment
+        let res_ok = match resource {
+            .StructuredBuffer { stride } => stride >= 4u32 && stride <= 2048u32 && (stride % 4u32) == 0u32 && stride != 256u32
+            _ => false
+        }
+        let loc_ok = location is .Table { .. } | .Linear { .. }
+        if !stage_ok || class != .Uav || !res_ok || !loc_ok || !(read || write) {
+            fail wire_bad("DXBC UAV counter contract")
+        }
+    }
+    if comparison {
+        let is_smp = class == .Sampler && resource == .Sampler
+        let is_tex = class == .Srv
+            && match resource {
+                .Texture2D(.Float) | .Texture2DArray(.Float) | .TextureCube(.Float) => true
+                _ => false
+            }
+        if !read || write || filter_samplers.is_some() || !(is_smp || is_tex) {
+            fail wire_bad("DXBC comparison sampling contract")
+        }
+    }
+    if atomic {
+        let is_buf = resource is .RawBuffer | .StructuredBuffer { .. }
+        if class != .Uav || !is_buf || !read || !write {
+            fail wire_bad("DXBC atomic buffer contract")
+        }
+    }
+    DxbcBinding {
+        class
+        register
+        resource
+        location
+        read
+        write
+        counter
+        comparison
+        atomic
+        filter_samplers
+    }
+}
+
+priv fn dxbc_check_filter_links(rows: [DxbcBinding]) fails { ShaderError } {
+    let any = for b in rows {
+        if b.filter_samplers.is_some() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any {
+        return
+    }
+    let seen: u16 = 0u16
+    let samplers: u16 = 0u16
+    for b in rows {
+        if b.class != .Sampler && b.resource != .Sampler {
+            continue
+        }
+        if b.register >= 16u32 || b.class != .Sampler || b.resource != .Sampler || !b.read || b.write {
+            fail wire_bad("DXBC filter links")
+        }
+        let bit: u16 = 1u16 << b.register.to_u16()
+        if (seen & bit) != 0u16 {
+            fail wire_bad("DXBC filter links")
+        }
+        seen |= bit
+        if !b.comparison {
+            samplers |= bit
+        }
+    }
+    for b in rows {
+        let bad_mask = match b.filter_samplers {
+            .Some(mask) => (mask & (~samplers)) != 0u16 || samplers == 0u16
+            .None => false
+        }
+        if b.filter_samplers.is_some() != dxbc_float_image(b) || bad_mask {
+            fail wire_bad("DXBC filter links")
+        }
+    }
+}
+
+// ---- Vulkan metadata validation & wire codecs (tags 16, 17, 18) ----
+
+priv fn vk_invalid(msg: str) -> ShaderError {
+    invalid_input("Vulkan SPIR-V: $msg")
+}
+
+priv fn vk_decline(msg: str) -> ShaderError {
+    unsupported_err("Vulkan SPIR-V: $msg")
+}
+
+priv fn vk_flag(mut r: port_bytes.Reader) -> bool fails { ShaderError } {
+    match wire_u8(mut r)? {
+        0 => false
+        1 => true
+        _ => fail vk_invalid("bad metadata bool")
+    }
+}
+
+priv fn vk_check_u8_cursor(c: std.json.Cursor, label: str) -> u8 fails { ShaderError } {
+    let v = try { c.as_u64()? } catch { _ => fail vk_invalid(label) }
+    if v > 255u64 {
+        fail vk_invalid(label)
+    }
+    v.to_u8()
+}
+
+priv fn vk_check_u32_cursor(c: std.json.Cursor, label: str) -> u32 fails { ShaderError } {
+    let v = try { c.as_u64()? } catch { _ => fail vk_invalid(label) }
+    if v > std.u32.MAX.to_u64() {
+        fail vk_invalid(label)
+    }
+    v.to_u32()
+}
+
+priv fn vk_validate_descriptor_arrays_json(
+    json: str,
+    sizes_words: u32,
+    mut buffers: Set<u8>,
+    mut max_buf: Option<u8>,
+) fails { ShaderError } {
+    let raw: [u8] = json
+    let root = std.json.Cursor.new(raw)
+    let tables = try { root.field("tables")? } catch { _ => fail vk_invalid("descriptor_arrays: invalid JSON") }
+    let _ = try { root.field("non_uniform_ids")? } catch { _ => fail vk_invalid("descriptor_arrays: invalid JSON") }
+    loop {
+        let next = try { tables.next_elem()? } catch { _ => fail vk_invalid("descriptor_arrays: invalid tables") }
+        let .Some(tbl) = next else { break }
+        let buf_c = try { tbl.field("buffer")? } catch { _ => fail vk_invalid("descriptor_arrays: missing buffer") }
+        let buf = vk_check_u8_cursor(buf_c, "descriptor_arrays: invalid buffer")?
+        if buf >= VULKAN_MAX_GENERAL_BUFFERS || !buffers.insert(buf) {
+            fail vk_invalid("invalid or overlapping descriptor array buffer slot")
+        }
+        let len_opt = try { tbl.opt_field("lengths")? } catch { _ => fail vk_invalid("descriptor_arrays: invalid lengths") }
+        if len_opt is .Some(lc) {
+            let sw_c = try { lc.field("size_word")? } catch { _ => fail vk_invalid("descriptor_arrays: missing size_word") }
+            let sw = vk_check_u32_cursor(sw_c, "descriptor_arrays: invalid size_word")?
+            if sw.to_u64() + 2u64 > sizes_words.to_u64() {
+                fail vk_invalid("descriptor array length slot out of bounds")
+            }
+        }
+        max_buf = match max_buf {
+            .Some(prev) => .Some(if buf > prev { buf } else { prev })
+            .None => .Some(buf)
+        }
+    }
+}
+
+priv fn vk_validate_ray_query_json(json: str) fails { ShaderError } {
+    let raw: [u8] = json
+    let root = std.json.Cursor.new(raw)
+    let descs = try { root.field("descriptors")? } catch { _ => fail vk_invalid("ray_query: invalid JSON") }
+    let layout_c = try { root.field("layout")? } catch { _ => fail vk_invalid("ray_query: missing layout") }
+    let layout = try { layout_c.as_str()? } catch { _ => fail vk_invalid("ray_query: invalid layout") }
+    if layout != "static_tlas64" {
+        fail vk_invalid("ray_query: unsupported layout")
+    }
+    loop {
+        let next = try { descs.next_elem()? } catch { _ => fail vk_invalid("ray_query: invalid descriptors") }
+        let .Some(d) = next else { break }
+        let buf_c = try { d.field("buffer")? } catch { _ => fail vk_invalid("ray_query: missing buffer") }
+        let buf = vk_check_u8_cursor(buf_c, "ray_query: invalid buffer")?
+        if buf >= VULKAN_MAX_GENERAL_BUFFERS {
+            fail vk_invalid("invalid ray_query TLAS buffer slot")
+        }
+    }
+}
+
+priv fn vk_validate_sparse_images_json(json: str) fails { ShaderError } {
+    let raw: [u8] = json
+    let root = std.json.Cursor.new(raw)
+    let res = try { root.field("residency")?.as_str()? } catch { _ => fail vk_invalid("sparse_images: invalid JSON") }
+    let nonres = try { root.field("nonresident")?.as_str()? } catch { _ => fail vk_invalid("sparse_images: invalid JSON") }
+    let code = try { root.field("code")?.as_str()? } catch { _ => fail vk_invalid("sparse_images: invalid JSON") }
+    if res != "native-metal-tiles" || nonres != "non-strict" || code != "32-bit-zero-resident-one-miss" {
+        fail vk_invalid("unsupported sparse texture requirements")
+    }
+    let imgs = try { root.field("images")? } catch { _ => fail vk_invalid("sparse_images: missing images") }
+    let count: u64 = 0u64
+    let tex_slots: Map<u8, (u32, u32)> = Map.new()
+    let tex_src: Map<(u32, u32), u8> = Map.new()
+    let smp_slots: Map<u8, (u32, u32)> = Map.new()
+    let smp_src: Map<(u32, u32), u8> = Map.new()
+    loop {
+        let next = try { imgs.next_elem()? } catch { _ => fail vk_invalid("sparse_images: invalid images") }
+        let .Some(im) = next else { break }
+        count += 1u64
+        let set = vk_check_u32_cursor(try { im.field("set")? } catch { _ => fail vk_invalid("sparse_images: bad set") }, "sparse_images: bad set")?
+        let binding = vk_check_u32_cursor(try { im.field("binding")? } catch { _ => fail vk_invalid("sparse_images: bad binding") }, "sparse_images: bad binding")?
+        let tex = vk_check_u8_cursor(try { im.field("texture")? } catch { _ => fail vk_invalid("sparse_images: bad texture") }, "sparse_images: bad texture")?
+        let sset = vk_check_u32_cursor(try { im.field("sampler_set")? } catch { _ => fail vk_invalid("sparse_images: bad sampler_set") }, "sparse_images: bad sampler_set")?
+        let sbind = vk_check_u32_cursor(try { im.field("sampler_binding")? } catch { _ => fail vk_invalid("sparse_images: bad sampler_binding") }, "sparse_images: bad sampler_binding")?
+        let smp = vk_check_u8_cursor(try { im.field("sampler")? } catch { _ => fail vk_invalid("sparse_images: bad sampler") }, "sparse_images: bad sampler")?
+        if tex >= VULKAN_MAX_TEXTURES {
+            fail vk_invalid("invalid sparse texture slot")
+        }
+        if tex_slots.lookup(tex) is .Some(prev) && prev != (set, binding) {
+            fail vk_invalid("invalid sparse texture slot")
+        }
+        tex_slots.insert(tex, (set, binding))
+        if tex_src.lookup((set, binding)) is .Some(prev) && prev != tex {
+            fail vk_invalid("invalid sparse texture slot")
+        }
+        tex_src.insert((set, binding), tex)
+        if smp >= VULKAN_MAX_SAMPLERS {
+            fail vk_invalid("invalid sparse sampler slot")
+        }
+        if smp_slots.lookup(smp) is .Some(prev) && prev != (sset, sbind) {
+            fail vk_invalid("invalid sparse sampler slot")
+        }
+        smp_slots.insert(smp, (sset, sbind))
+        if smp_src.lookup((sset, sbind)) is .Some(prev) && prev != smp {
+            fail vk_invalid("invalid sparse sampler slot")
+        }
+        smp_src.insert((sset, sbind), smp)
+    }
+    if count == 0u64 {
+        fail vk_invalid("unsupported sparse texture requirements")
+    }
+}
+
+pub fn VulkanStageMetadata.validate(m: VulkanStageMetadata, stage: ShaderStage) fails { ShaderError } {
+    if !(stage is .Vertex | .Fragment | .Compute | .Amplification | .Mesh) {
+        fail vk_decline("unsupported Vulkan stage ${stage.as_str()}")
+    }
+    let allowed: u8 = VULKAN_FLAG_OPTIMIZE | VULKAN_FLAG_FLIP_Y | VULKAN_FLAG_POINT_SIZE
+    if (m.flags & (~allowed)) != 0u8 {
+        fail vk_invalid("unknown Vulkan stage metadata flags")
+    }
+    m.options().validate()?
+    let seen_vk: Set<(u32, u32)> = Set.new()
+    let buffers: Set<u8> = Set.new()
+    let textures: Set<u8> = Set.new()
+    let samplers: Set<u8> = Set.new()
+    let max_buf: Option<u8> = .None
+    for r in m.resources {
+        if !seen_vk.insert((r.set, r.binding)) {
+            fail vk_invalid("duplicate Vulkan descriptor binding in metadata")
+        }
+        match r.kind {
+            .Buffer | .AccelerationStructure => {
+                if r.slot >= VULKAN_MAX_GENERAL_BUFFERS || r.sampler_slot.is_some() || !buffers.insert(r.slot) {
+                    fail vk_invalid("invalid Vulkan buffer slot in metadata")
+                }
+                if r.size_index is .Some(idx) && (r.kind == .AccelerationStructure || idx >= m.sizes_words) {
+                    fail vk_invalid("runtime array size index out of bounds")
+                }
+                max_buf = match max_buf {
+                    .Some(prev) => .Some(if r.slot > prev { r.slot } else { prev })
+                    .None => .Some(r.slot)
+                }
+            }
+            .Texture => {
+                if r.slot >= VULKAN_MAX_TEXTURES || r.sampler_slot.is_some() || r.size_index.is_some() || !textures.insert(r.slot) {
+                    fail vk_invalid("invalid Vulkan texture slot in metadata")
+                }
+            }
+            .Sampler => {
+                if r.slot >= VULKAN_MAX_SAMPLERS || r.sampler_slot.is_some() || r.size_index.is_some() || !samplers.insert(r.slot) {
+                    fail vk_invalid("invalid Vulkan sampler slot in metadata")
+                }
+            }
+            .CombinedImageSampler => {
+                let .Some(s) = r.sampler_slot else {
+                    fail vk_invalid("combined image sampler missing sampler slot")
+                }
+                if r.slot >= VULKAN_MAX_TEXTURES
+                    || s >= VULKAN_MAX_SAMPLERS
+                    || r.size_index.is_some()
+                    || !textures.insert(r.slot)
+                    || !samplers.insert(s)
+                {
+                    fail vk_invalid("invalid combined image sampler slot in metadata")
+                }
+            }
+        }
+    }
+    if m.descriptor_arrays_json is .Some(json) {
+        vk_validate_descriptor_arrays_json(json, m.sizes_words, mut buffers, mut max_buf)?
+    }
+    if m.ray_query_json is .Some(json) {
+        vk_validate_ray_query_json(json)?
+    }
+    if m.sparse_images_json is .Some(json) {
+        vk_validate_sparse_images_json(json)?
+    }
+    if m.max_buffer_slot != max_buf {
+        fail vk_invalid("inconsistent max_buffer_slot in metadata")
+    }
+    if m.push_constant_size is .Some(sz) && (sz == 0u32 || sz > 4096u32) {
+        fail vk_invalid("invalid push constant size in metadata")
+    }
+    if m.sizes_words > 1024u32 {
+        fail vk_invalid("sizes buffer exceeds limit")
+    }
+    let tg_slots: Set<u8> = Set.new()
+    for tg in m.threadgroup {
+        if tg.index >= 31u8 || !tg_slots.insert(tg.index) || tg.length == 0u32 {
+            fail vk_invalid("invalid threadgroup memory slot in metadata")
+        }
+    }
+    if stage is .Compute | .Amplification | .Mesh {
+        if m.workgroup_size[0] == 0u32 || m.workgroup_size[1] == 0u32 || m.workgroup_size[2] == 0u32 {
+            fail vk_invalid("compute/task/mesh stage missing workgroup size")
+        }
+        if !m.used_vertex_locations.is_empty() {
+            fail vk_invalid("compute/task/mesh stage cannot have vertex locations")
+        }
+    } else if m.workgroup_size[0] != 0u32 || m.workgroup_size[1] != 0u32 || m.workgroup_size[2] != 0u32 {
+        fail vk_invalid("non-compute stage cannot have workgroup size")
+    }
+    if stage != .Vertex && !m.used_vertex_locations.is_empty() {
+        fail vk_invalid("non-vertex stage cannot have vertex locations")
+    }
+    for i in 0u64..m.used_vertex_locations.len() {
+        let v = m.used_vertex_locations[i]
+        if v >= VULKAN_MAX_VERTEX_LOCATIONS || (i > 0u64 && m.used_vertex_locations[i - 1u64] >= v) {
+            fail vk_invalid("invalid vertex input locations in metadata")
+        }
+    }
+}
+
+priv fn put_vulkan_build(mut w: std.bytes.Bytes, build: Option<VulkanBuild>) {
+    put_bool(mut w, build.is_some())
+    if build is .Some(b) {
+        put_str(mut w, b.ns)
+        put_str(mut w, b.compiler)
+        b.tools_hash.append_le(mut w)
+        put_str(mut w, b.target)
+        b.library_hash.append_le(mut w)
+    }
+}
+
+priv fn get_vulkan_build(mut r: port_bytes.Reader, strict_bool: bool) -> Option<VulkanBuild> fails { ShaderError } {
+    let present = if strict_bool { vk_flag(mut r)? } else { wire_bool(mut r)? }
+    if !present {
+        return .None
+    }
+    .Some(VulkanBuild {
+        ns: wire_string(mut r)?
+        compiler: wire_string(mut r)?
+        tools_hash: wire_u128(mut r)?
+        target: wire_string(mut r)?
+        library_hash: wire_u128(mut r)?
+    })
+}
+
+pub fn put_vulkan_metadata_v1(mut w: std.bytes.Bytes, m: VulkanStageMetadata) {
+    put_vulkan_build(mut w, m.build)
+    m.original_hash.append_le(mut w)
+    put_str(mut w, m.entry)
+    w.push_byte(m.flags)
+    port_bytes.append_u32_le(mut w, m.specialization.len().to_u32())
+    for sp in m.specialization {
+        port_bytes.append_u32_le(mut w, sp.spec_id)
+        port_bytes.append_u32_le(mut w, sp.bits)
+    }
+    port_bytes.append_u32_le(mut w, m.resources.len().to_u32())
+    for r in m.resources {
+        port_bytes.append_u32_le(mut w, r.set)
+        port_bytes.append_u32_le(mut w, r.binding)
+        w.push_byte(r.kind.to_raw())
+        w.push_byte(r.slot)
+        put_bool(mut w, r.sampler_slot.is_some())
+        if r.sampler_slot is .Some(s) {
+            w.push_byte(s)
+        }
+        put_bool(mut w, r.writable)
+        port_bytes.append_u32_le(mut w, r.min_bytes)
+        put_bool(mut w, r.size_index.is_some())
+        if r.size_index is .Some(idx) {
+            port_bytes.append_u32_le(mut w, idx)
+        }
+    }
+    put_bool(mut w, m.push_constant_size.is_some())
+    if m.push_constant_size is .Some(sz) {
+        port_bytes.append_u32_le(mut w, sz)
+    }
+    port_bytes.append_u32_le(mut w, m.sizes_words)
+    port_bytes.append_u32_le(mut w, m.threadgroup.len().to_u32())
+    for tg in m.threadgroup {
+        w.push_byte(tg.index)
+        port_bytes.append_u32_le(mut w, tg.length)
+    }
+    put_u32x3(mut w, m.workgroup_size)
+    port_bytes.append_u32_le(mut w, m.used_vertex_locations.len().to_u32())
+    for loc in m.used_vertex_locations {
+        port_bytes.append_u32_le(mut w, loc)
+    }
+    put_bool(mut w, m.max_buffer_slot.is_some())
+    if m.max_buffer_slot is .Some(mb) {
+        w.push_byte(mb)
+    }
+}
+
+pub fn put_vulkan_metadata_v2(mut w: std.bytes.Bytes, m: VulkanStageMetadata) {
+    put_vulkan_metadata_v1(mut w, m)
+    port_bytes.append_u32_le(mut w, m.task_payload_bytes)
+    put_bool(mut w, m.physical_storage_buffer)
+    put_opt_str(mut w, m.descriptor_arrays_json)
+    put_opt_str(mut w, m.ray_query_json)
+    put_opt_str(mut w, m.sparse_images_json)
+}
+
+pub fn get_vulkan_metadata(
+    mut r: port_bytes.Reader,
+    stage: ShaderStage,
+    v2: bool,
+) -> VulkanStageMetadata fails { ShaderError } {
+    let build = get_vulkan_build(mut r, true)?
+    let original_hash = wire_u128(mut r)?
+    let entry = wire_string(mut r)?
+    let flags = wire_u8(mut r)?
+    let spec_count = wire_u32(mut r)?.to_u64()
+    if spec_count > VULKAN_MAX_SPEC_CONSTANTS {
+        fail vk_invalid("specialization count exceeds limit")
+    }
+    let specialization: Vec<VulkanSpecEntry> = Vec.with_capacity(spec_count)
+    for _ in 0u64..spec_count {
+        specialization.push(VulkanSpecEntry {
+            spec_id: wire_u32(mut r)?
+            bits: wire_u32(mut r)?
+        })
+    }
+    let res_count = wire_u32(mut r)?.to_u64()
+    if res_count > 512u64 {
+        fail vk_invalid("resource binding count exceeds limit")
+    }
+    let resources: Vec<VulkanResourceBinding> = Vec.with_capacity(res_count)
+    for _ in 0u64..res_count {
+        let set = wire_u32(mut r)?
+        let binding = wire_u32(mut r)?
+        let raw_kind = wire_u8(mut r)?
+        let .Some(kind) = VulkanResourceKind.from_raw(raw_kind, v2) else {
+            fail vk_invalid("unknown Vulkan resource kind $raw_kind")
+        }
+        let slot = wire_u8(mut r)?
+        let sampler_slot: Option<u8> = if vk_flag(mut r)? { .Some(wire_u8(mut r)?) } else { .None }
+        let writable = vk_flag(mut r)?
+        let min_bytes = wire_u32(mut r)?
+        let size_index: Option<u32> = if vk_flag(mut r)? { .Some(wire_u32(mut r)?) } else { .None }
+        resources.push(VulkanResourceBinding {
+            set
+            binding
+            kind
+            slot
+            sampler_slot
+            writable
+            min_bytes
+            size_index
+        })
+    }
+    let push_constant_size: Option<u32> = if vk_flag(mut r)? { .Some(wire_u32(mut r)?) } else { .None }
+    let sizes_words = wire_u32(mut r)?
+    let tg_count = wire_u32(mut r)?.to_u64()
+    if tg_count > 31u64 {
+        fail vk_invalid("threadgroup count exceeds limit")
+    }
+    let threadgroup: Vec<ThreadgroupBinding> = Vec.with_capacity(tg_count)
+    for _ in 0u64..tg_count {
+        threadgroup.push(ThreadgroupBinding {
+            index: wire_u8(mut r)?
+            length: wire_u32(mut r)?
+        })
+    }
+    let workgroup_size = wire_u32x3(mut r)?
+    let loc_count = wire_u32(mut r)?.to_u64()
+    if loc_count > VULKAN_MAX_VERTEX_LOCATIONS.to_u64() {
+        fail vk_invalid("vertex location count exceeds limit")
+    }
+    let used_vertex_locations: Vec<u32> = Vec.with_capacity(loc_count)
+    for _ in 0u64..loc_count {
+        used_vertex_locations.push(wire_u32(mut r)?)
+    }
+    let max_buffer_slot: Option<u8> = if vk_flag(mut r)? { .Some(wire_u8(mut r)?) } else { .None }
+    let (task_payload_bytes, physical_storage_buffer, descriptor_arrays_json, ray_query_json, sparse_images_json): (
+        u32,
+        bool,
+        Option<str>,
+        Option<str>,
+        Option<str>,
+    ) = if v2 {
+        let payload = wire_u32(mut r)?
+        let psb = vk_flag(mut r)?
+        let da: Option<str> = if vk_flag(mut r)? { .Some(wire_string(mut r)?) } else { .None }
+        let rq: Option<str> = if vk_flag(mut r)? { .Some(wire_string(mut r)?) } else { .None }
+        let sp: Option<str> = if vk_flag(mut r)? { .Some(wire_string(mut r)?) } else { .None }
+        (payload, psb, da, rq, sp)
+    } else {
+        (0u32, false, .None, .None, .None)
+    }
+    let meta = VulkanStageMetadata {
+        build
+        original_hash
+        entry
+        specialization
+        flags
+        resources
+        push_constant_size
+        sizes_words
+        threadgroup
+        workgroup_size
+        task_payload_bytes
+        used_vertex_locations
+        max_buffer_slot
+        physical_storage_buffer
+        descriptor_arrays_json
+        ray_query_json
+        sparse_images_json
+    }
+    meta.validate(stage)?
+    meta
+}
+
+pub fn put_vulkan_program_metadata(mut w: std.bytes.Bytes, m: VulkanProgramMetadata) {
+    put_vulkan_build(mut w, m.build)
+    w.push_byte(m.kind.to_u8())
+    m.request_hash.append_le(mut w)
+    put_str(mut w, m.functions_json)
+    put_str(mut w, m.interface_json)
+}
+
+pub fn get_vulkan_program_metadata(mut r: port_bytes.Reader) -> VulkanProgramMetadata fails { ShaderError } {
+    let build = get_vulkan_build(mut r, false)?
+    let kind = VulkanProgramKind.from_u8(wire_u8(mut r)?)?
+    let request_hash = wire_u128(mut r)?
+    let functions_json = wire_string(mut r)?
+    let interface_json = wire_string(mut r)?
+    VulkanProgramMetadata { build, kind, request_hash, functions_json, interface_json }
+}
+
+pub fn CompiledShader.vulkan_metadata(s: CompiledShader) -> VulkanStageMetadata fails { ShaderError } {
+    let meta = match s.native_bindings {
+        .Some(.Vulkan(boxed)) => boxed.get()
+        _ => fail vk_invalid("missing Vulkan stage metadata")
+    }
+    if s.producer != .Naga
+        || s.stage != s.reflection.stage
+        || s.function_name.is_empty()
+        || s.function_name != s.reflection.function_name
+    {
+        fail vk_invalid("incompatible Vulkan stage artifact")
+    }
+    meta.validate(s.stage)?
+    meta
+}
+
+pub fn CompiledShader.validate_vulkan_artifact(s: CompiledShader) -> VulkanStageMetadata fails { ShaderError } {
+    let meta = s.vulkan_metadata()?
+    let .Some(b) = meta.build else {
+        fail vk_invalid("missing Vulkan build identity")
+    }
+    let .Some(policy) = CompilerPolicy.from_namespace(b.ns) else {
+        fail vk_invalid("unknown Vulkan shader namespace")
+    }
+    let opts = meta.options()
+    if (policy == .Native && b.ns != recorded_native_namespace(b.compiler, b.tools_hash))
+        || s.key != vulkan_request_key(b.ns, meta.original_hash, s.stage, opts)
+        || hash128(s.metallib) != b.library_hash
+    {
+        fail vk_invalid("inconsistent Vulkan library, build identity or request key")
+    }
+    let target = parse_target(b.target, .None)?
+    target.check_deployment(s.metallib)?
+    meta
+}
+
+pub fn CompiledShader.validate_vulkan_program_artifact(s: CompiledShader) -> VulkanProgramMetadata fails { ShaderError } {
+    let meta = match s.native_bindings {
+        .Some(.VulkanProgram(boxed)) => boxed.get()
+        _ => fail vk_invalid("missing Vulkan program metadata")
+    }
+    if s.producer != .Naga
+        || s.stage != meta.kind.artifact_stage()
+        || s.stage != s.reflection.stage
+        || s.function_name.is_empty()
+        || s.function_name != s.reflection.function_name
+    {
+        fail vk_invalid("incompatible Vulkan program artifact")
+    }
+    let .Some(b) = meta.build else {
+        fail vk_invalid("missing Vulkan program build identity")
+    }
+    let .Some(policy) = CompilerPolicy.from_namespace(b.ns) else {
+        fail vk_invalid("unknown Vulkan program namespace")
+    }
+    if (policy == .Native && b.ns != recorded_native_namespace(b.compiler, b.tools_hash))
+        || s.key != vulkan_program_key(b.ns, meta.kind, meta.request_hash)
+        || hash128(s.metallib) != b.library_hash
+    {
+        fail vk_invalid("inconsistent Vulkan program library, build identity or request key")
+    }
+    let target = parse_target(b.target, .None)?
+    target.check_deployment(s.metallib)?
+    meta
+}
+
+// ---- Top-level structured native-binding wire dispatch ----
+
+/// Encode `b` (including its leading version/producer tag) into `w` matching
+/// `crates/dxil-metal/src/wire/bindings.rs::put`.
+pub fn put_native_bindings(mut w: std.bytes.Bytes, stage: ShaderStage, b: NativeBindings) {
+    match b {
+        .Sm13(meta) => {
+            w.push_byte(BINDING_TAG_SM13_V1)
+            put_sm13_metadata(mut w, meta.view())
+        }
+        .OpenGl(meta) => {
+            w.push_byte(BINDING_TAG_OPENGL_V1)
+            put_opengl_metadata(mut w, meta.view())
+        }
+        .Vulkan(meta) => {
+            let m = meta.view()
+            if m.has_extensions() {
+                w.push_byte(BINDING_TAG_VULKAN_V2)
+                put_vulkan_metadata_v2(mut w, m)
+            } else {
+                w.push_byte(BINDING_TAG_VULKAN_V1)
+                put_vulkan_metadata_v1(mut w, m)
+            }
+        }
+        .VulkanProgram(meta) => {
+            w.push_byte(BINDING_TAG_VULKAN_PROGRAM_V1)
+            put_vulkan_program_metadata(mut w, meta.view())
+        }
+        .Dxil(entries) => put_dxil_bindings(mut w, stage, entries.view_of())
+        .Dxbc(entries) => put_dxbc_bindings(mut w, stage, entries.view_of())
+        .Raw { tag, payload } => {
+            w.push_byte(tag)
+            w.push_bytes(payload)
+        }
+    }
+}
+
+/// Decode and validate a tagged `AW2SHC04` binding tail from `r` matching
+/// `crates/dxil-metal/src/wire/bindings.rs::get`.
+pub fn get_native_bindings(
+    mut r: port_bytes.Reader,
+    producer: ShaderProducer,
+    stage: ShaderStage,
+) -> NativeBindings fails { ShaderError } {
+    let raw_tag = wire_u8(mut r)?
+    if raw_tag == BINDING_TAG_SM13_V1 && producer == .NativeSm13 {
+        return .Sm13(Box.new(get_sm13_metadata(mut r)?))
+    }
+    if raw_tag == BINDING_TAG_OPENGL_V1 && producer == .Naga {
+        return .OpenGl(Box.new(get_opengl_metadata(mut r)?))
+    }
+    if (raw_tag == BINDING_TAG_VULKAN_V1 || raw_tag == BINDING_TAG_VULKAN_V2) && producer == .Naga {
+        return .Vulkan(Box.new(get_vulkan_metadata(mut r, stage, raw_tag == BINDING_TAG_VULKAN_V2)?))
+    }
+    if raw_tag == BINDING_TAG_VULKAN_PROGRAM_V1 && producer == .Naga {
+        return .VulkanProgram(Box.new(get_vulkan_program_metadata(mut r)?))
+    }
+
+    let is_wrapper = producer == .NativeDxil
+        && (raw_tag == BINDING_TAG_DXIL_HEAP_LOD
+            || raw_tag == BINDING_TAG_DXIL_CUBE_FILTER
+            || raw_tag == BINDING_TAG_DXIL_VIEW_LOD
+            || raw_tag == BINDING_TAG_DXIL_PACKED_FILTER)
+    let wrapper: Option<u8> = if is_wrapper { .Some(raw_tag) } else { .None }
+    let links_vec: Vec<u8> = []
+    let tag: u8 = if is_wrapper {
+        let len = wire_u64(mut r)?
+        let slice = try { r.take(len)? } catch { _ => fail wire_bad("truncated") }
+        if slice.is_empty() {
+            fail wire_bad("empty DXIL sampler links")
+        }
+        for i in 0u64..slice.len() {
+            links_vec.push(slice[i])
+        }
+        wire_u8(mut r)?
+    } else {
+        raw_tag
+    }
+    let links = port_bytes.Reader.new(links_vec.view_of())
+    let n = wire_u64(mut r)?
+    let size: u64 = match (tag, producer) {
+        (BINDING_TAG_DXIL_V1, .NativeDxil) => 27u64
+        (BINDING_TAG_DXIL_V2, .NativeDxil) => 39u64
+        (BINDING_TAG_DXIL_V3, .NativeDxil) => 40u64
+        (BINDING_TAG_DXIL_V4, .NativeDxil) => 41u64
+        (
+            BINDING_TAG_DXIL_V5
+                | BINDING_TAG_DXIL_V6
+                | BINDING_TAG_DXIL_V7
+                | BINDING_TAG_DXIL_INDEXED_RAW
+                | BINDING_TAG_DXIL_INDEXED_TEXTURE
+                | BINDING_TAG_DXIL_INDEXED_DRAW
+                | BINDING_TAG_DXIL_INDEXED_HEAP,
+            .NativeDxil,
+        ) => 54u64
+        (BINDING_TAG_DXIL_V8, .NativeDxil) => 55u64
+        (BINDING_TAG_DXIL_INACTIVE_GROUPS, .NativeDxil) => 54u64 + GROUP_BYTES
+        (BINDING_TAG_DXBC_V1, .NativeDxbc) => 23u64
+        _ => fail wire_bad("binding producer")
+    }
+    let extra: u64 = if tag == BINDING_TAG_DXIL_V7 {
+        MIP_BYTES
+    } else if tag == BINDING_TAG_DXIL_V8 {
+        INACTIVE_BYTES
+    } else {
+        0u64
+    }
+    let prod = try { port_bytes.checked_mul_u64(n, size)? } catch {
+        _ => fail wire_bad("binding record length")
+    }
+    let expected_len = try { port_bytes.checked_add_u64(prod, extra)? } catch {
+        _ => fail wire_bad("binding record length")
+    }
+    if expected_len != r.remaining() {
+        fail wire_bad("binding record length")
+    }
+
+    if tag == BINDING_TAG_DXBC_V1 {
+        let rows: Vec<DxbcBinding> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            rows.push(get_dxbc_row(mut r, stage)?)
+        }
+        dxbc_check_filter_links(rows.view_of())?
+        return .Dxbc(move rows)
+    }
+
+    let stored_stage: Option<u32> = .None
+    let entries: Vec<DxilBinding> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        entries.push(get_dxil_row(mut r, tag, i, wrapper, mut links, mut stored_stage)?)
+    }
+    if tag == BINDING_TAG_DXIL_INDEXED_RAW {
+        let first = try { dxil_indexed_contract(entries.view_of())? } catch {
+            _ => fail wire_bad("DXIL indexed raw contract")
+        }
+        let .Some(fi) = first else { fail wire_bad("DXIL indexed raw contract") }
+        if !entries[fi].guarded_raw {
+            fail wire_bad("DXIL indexed raw contract")
+        }
+    }
+    if tag == BINDING_TAG_DXIL_INDEXED_TEXTURE {
+        let _ = try { dxil_indexed_contract(entries.view_of())? } catch {
+            _ => fail wire_bad("DXIL indexed texture contract")
+        }
+        let any_tex = for a in entries {
+            if a.guarded_texture {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_tex {
+            fail wire_bad("DXIL indexed texture contract")
+        }
+    }
+    if tag == BINDING_TAG_DXIL_INDEXED_DRAW {
+        let first = try { dxil_indexed_contract(entries.view_of())? } catch {
+            _ => fail wire_bad("DXIL indexed draw contract")
+        }
+        if first.is_none() {
+            fail wire_bad("DXIL indexed draw contract")
+        }
+    }
+    if tag == BINDING_TAG_DXIL_INDEXED_HEAP {
+        if stage != .Compute {
+            fail wire_bad("DXIL indexed heap contract")
+        }
+        let first = try { dxil_indexed_contract(entries.view_of())? } catch {
+            _ => fail wire_bad("DXIL indexed heap contract")
+        }
+        let .Some(fi) = first else { fail wire_bad("DXIL indexed heap contract") }
+        if !entries[fi].guarded_heap() {
+            fail wire_bad("DXIL indexed heap contract")
+        }
+    }
+    if tag == BINDING_TAG_DXIL_V7 {
+        let row = wire_u32(mut r)?.to_u64()
+        let sampler: DxilBindingLocation = match get_dxbc_location(mut r)? {
+            .Table { offset, index } => .Table { offset, index }
+            .StaticSampler { offset, index } => .StaticSampler { offset, index }
+            _ => fail wire_bad("DXIL mip sampler")
+        }
+        let ltag = wire_u8(mut r)?
+        let la = wire_u32(mut r)?
+        let lb = wire_u32(mut r)?
+        let level: DxilMipLevel = match (ltag, la, lb) {
+            (0, 0, lv) => .Fixed(lv)
+            (1, offset, word) => .RootCbv { offset, word }
+            _ => fail wire_bad("DXIL mip level")
+        }
+        if row >= entries.len() {
+            fail wire_bad("DXIL mip row")
+        }
+        entries[row].mip_guard = .Some(DxilMipGuard { sampler, level })
+        dxil_mip_contract(entries.view_of())?
+    }
+    if tag == BINDING_TAG_DXIL_V8 {
+        let offset = wire_u32(mut r)?
+        let index = wire_u32(mut r)?
+        let word = wire_u32(mut r)?
+        let predicate: DxilInactivePredicate = match wire_u8(mut r)? {
+            0 => .Nonzero
+            1 => .Zero
+            _ => fail wire_bad("DXIL inactive predicate")
+        }
+        let g = DxilInactiveGuard { group: 0u32, offset, index, word, predicate }
+        for i in 0u64..entries.len() {
+            entries[i].inactive = match wire_u8(mut r)? {
+                0 => .None
+                1 => .Some(g)
+                _ => fail wire_bad("DXIL inactive membership")
+            }
+        }
+    }
+    if tag == BINDING_TAG_DXIL_INACTIVE_GROUPS {
+        for i in 0u64..entries.len() {
+            entries[i].inactive = get_dxil_group(mut r)?
+        }
+    }
+    if (tag == BINDING_TAG_DXIL_V8 || tag == BINDING_TAG_DXIL_INACTIVE_GROUPS) {
+        if dxil_inactive_tag(entries.view_of()) != .Some(tag) {
+            fail wire_bad("DXIL inactive SRV contract")
+        }
+        dxil_inactive_contract(entries.view_of())?
+    }
+    if tag == BINDING_TAG_DXIL_V4 {
+        let any_uav = for e in entries {
+            if e.counter || e.globally_coherent {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_uav {
+            fail wire_bad("empty DXIL UAV requirements")
+        }
+    }
+    if tag == BINDING_TAG_DXIL_V6 {
+        let any_rov = for e in entries {
+            if e.raster_ordered {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_rov {
+            fail wire_bad("empty DXIL raster order contract")
+        }
+        dxil_validate_ordered_bindings(entries.view_of())?
+    }
+    if tag >= BINDING_TAG_DXIL_V5 {
+        let any_proof = false
+        for e in entries {
+            if e.root_index is .Some(p) {
+                any_proof = true
+                if !p.has_source(entries.view_of()) {
+                    fail wire_bad("missing DXIL inline root index source")
+                }
+            }
+        }
+        if tag == BINDING_TAG_DXIL_V5 && !any_proof {
+            fail wire_bad("missing DXIL inline root index source")
+        }
+    }
+    if !links.is_empty()
+        || wrapper != dxil_link_tag(entries.view_of())
+        || (stored_stage ?? 0u32) != dxil_floor_stage(stage, entries.view_of())
+    {
+        fail wire_bad("DXIL resource minimum links")
+    }
+    dxil_heap_lod_contract(entries.view_of())?
+    dxil_packed_filter_contract(entries.view_of())?
+    .Dxil(move entries)
+}
+
+/// Encode `b` to a standalone byte vector using the canonical `AW2SHC04` binding tail codec.
+pub fn encode_native_bindings(stage: ShaderStage, b: NativeBindings) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    put_native_bindings(mut w, stage, b)
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode and validate a standalone `AW2SHC04` binding tail, rejecting trailing bytes.
+pub fn decode_native_bindings(
+    bytes: [u8],
+    producer: ShaderProducer,
+    stage: ShaderStage,
+) -> NativeBindings fails { ShaderError } {
+    let r = port_bytes.Reader.new(bytes)
+    let b = get_native_bindings(mut r, producer, stage)?
+    if !r.is_empty() {
+        fail wire_bad("trailing bytes")
+    }
+    b
+}
+
+/// Hash the exact typed `AW2SHC04` wire representation of `s.native_bindings`, if present.
+pub fn native_binding_hash(s: CompiledShader) -> Option<Hash128> {
+    let .Some(b) = s.native_bindings else { return .None }
+    let w = std.bytes.Bytes.new()
+    put_native_bindings(mut w, s.stage, b)
+    .Some(hash128(w.view_of()))
+}

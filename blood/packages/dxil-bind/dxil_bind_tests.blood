@@ -627,9 +627,16 @@ test "excluded stages and features fail honestly with Unsupported" {
     assert default_entry_name(.Geometry) == "port_geometry"
 
     let opts = shader_types.CompileOptions.default()
-    // SM 6.7 rejected.
+    // SM 6.7 and SM 6.8 accepted; SM 6.9 and SM 5.1 rejected with SM 6.0-6.8 message.
     let sm67 = make_cs(7u8, [1u32, 1u32, 1u32])
-    assert (try plan_shader(sm67, .None, opts)) is .Err(.Unsupported(_))
+    assert (try plan_shader(sm67, .None, opts)).is_ok()
+    let sm68 = make_cs(8u8, [1u32, 1u32, 1u32])
+    assert (try plan_shader(sm68, .None, opts)).is_ok()
+    let sm69 = make_cs(9u8, [1u32, 1u32, 1u32])
+    assert (try plan_shader(sm69, .None, opts)) is .Err(.Unsupported(m)) && m.contains("SM 6.0-6.8")
+    let sm51 = make_cs(1u8, [1u32, 1u32, 1u32])
+    sm51.wave.profile = .Some(make_profile(.Compute, 5u8, 1u8))
+    assert (try plan_shader(sm51, .None, opts)) is .Err(.Unsupported(m)) && m.contains("SM 6.0-6.8")
 
     // Bare raytracing tier 1.1 flag without TLAS or RayQuery op stays rejected.
     let rq = make_cs(6u8, [1u32, 1u32, 1u32])
@@ -684,9 +691,12 @@ test "excluded stages and features fail honestly with Unsupported" {
     wv_ps_sz.blocks.push(dxil_parse.Block.empty())
     assert (try plan_shader(wv_ps_sz, .None, opts)) is .Err(.Unsupported(_))
 
-    let bad_wave_ops: [u32; 5] = [165u32, 166u32, 167u32, 221u32, 222u32]
-    for bop in bad_wave_ops {
-        let wv_op = make_cs(6u8, [32u32, 1u32, 1u32])
+    // Partitioned wave ops (165-167), IsHelperLane (221), and QuadVote (222) are
+    // lowered rather than excluded at bind time; check valid stage acceptance and
+    // SM 6.8 barriers (244-245 accepted, 246 node barrier still rejected).
+    let ext_wave_ops: [u32; 4] = [165u32, 166u32, 167u32, 222u32]
+    for wop in ext_wave_ops {
+        let wv_op = make_cs(8u8, [32u32, 1u32, 1u32])
         wv_op.shader_flags = SHADER_FLAG_WAVE_OPS
         wv_op.wave.declared = true
         let f_id = push_val(mut wv_op, .Other, .Function("dx.op.wave"))
@@ -695,12 +705,63 @@ test "excluded stages and features fail honestly with Unsupported" {
             code: [dxil_parse.Inst {
                 loc: dxil_parse.Location { block: 0u64, instruction: 0u64 }
                 result: .Some(r_id)
-                op: .Dx { opcode: bop, callee: f_id }
+                op: .Dx { opcode: wop, callee: f_id }
                 args: []
             }]
             exit: .Return
         }
-        assert (try check_excluded_features(wv_op)) is .Err(.Unsupported(m)) && m.contains("wave")
+        assert (try check_excluded_features(wv_op)).is_ok()
+    }
+    let ps_hl = dxil_parse.Shader.new()
+    ps_hl.entry = "ps_hl"
+    ps_hl.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 6u8)), size: .None, declared: false }
+    ps_hl.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    let f_hl = push_val(mut ps_hl, .Other, .Function("dx.op.isHelperLane"))
+    let r_hl = push_val(mut ps_hl, dxil_parse.BOOL, .Result)
+    ps_hl.blocks.push(dxil_parse.Block {
+        code: [dxil_parse.Inst { loc: loc0(0), result: .Some(r_hl), op: .Dx { opcode: 221u32, callee: f_hl }, args: [] }]
+        exit: .Return
+    })
+    assert (try check_excluded_features(ps_hl)).is_ok()
+
+    for bop in [244u32, 245u32] {
+        let bsh = make_cs(8u8, [32u32, 1u32, 1u32])
+        let s_dev_sync = push_val(mut bsh, dxil_parse.UINT, .Bits(5u64)) // sync (1) | device (4)
+        let code: Vec<dxil_parse.Inst> = []
+        let arg0: u64 = if bop == 244u32 {
+            push_val(mut bsh, dxil_parse.UINT, .Bits(1u64)) // UAV memory
+        } else {
+            bsh.resources.push(make_resource(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "u0"))
+            let fn_ch = push_val(mut bsh, .Other, .Function("dx.op.createHandle"))
+            let cl_uav = push_val(mut bsh, dxil_parse.BYTE, .Bits(1u64))
+            let c0 = push_val(mut bsh, dxil_parse.UINT, .Zero)
+            let cf = push_val(mut bsh, dxil_parse.BOOL, .Zero)
+            let h = push_val(mut bsh, .Handle, .Result)
+            code.push(dxil_parse.Inst { loc: loc0(0), result: .Some(h), op: .Dx { opcode: 57u32, callee: fn_ch }, args: [cl_uav, c0, c0, cf] })
+            h
+        }
+        let fb = push_val(mut bsh, .Other, .Function(if bop == 244u32 { "dx.op.barrierByMemoryType" } else { "dx.op.barrierByMemoryHandle" }))
+        code.push(dxil_parse.Inst { loc: loc0(code.len()), result: .None, op: .Dx { opcode: bop, callee: fb }, args: [arg0, s_dev_sync] })
+        bsh.blocks[0] = dxil_parse.Block { code, exit: .Return }
+        assert (try check_excluded_features(bsh)).is_ok()
+        let brs: Option<dxbc_core.RootSignatureDesc> = if bop == 245u32 { .Some(covering_root_signature(bsh, 0u32)?) } else { .None }
+        let bplan = plan_shader(bsh, brs, opts)?
+        assert bplan.memory.group_sync && bplan.memory.has_device_fence
+    }
+    let b246 = make_cs(8u8, [32u32, 1u32, 1u32])
+    let fb246 = push_val(mut b246, .Other, .Function("dx.op.barrierByNodeRecordHandle"))
+    b246.blocks[0] = dxil_parse.Block {
+        code: [dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: 246u32, callee: fb246 }, args: [] }]
+        exit: .Return
+    }
+    assert (try check_excluded_features(b246)) is .Err(.Unsupported(_))
+
+    // SM 6.7 and SM 6.8 RayQuery TLAS SRV remain accepted.
+    for minor in [7u8, 8u8] {
+        let tlas_hi = make_cs(minor, [1u32, 1u32, 1u32])
+        tlas_hi.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .AccelerationStructure, "scene"))
+        let rs_hi = covering_root_signature(tlas_hi, 0u32)?
+        assert (try plan_shader(tlas_hi, .Some(rs_hi), opts)).is_ok()
     }
 
     // raster_order flag rejected.

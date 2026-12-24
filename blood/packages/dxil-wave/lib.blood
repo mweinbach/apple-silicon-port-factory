@@ -87,6 +87,9 @@ pub const COMP_UNORM_F32: u32 = 14
 
 pub const MSL_LANE_INDEX_PARAM: str = "pf_lane_idx"
 pub const MSL_LANE_COUNT_PARAM: str = "pf_lane_cnt"
+pub const MSL_QUAD_LANE_PARAM: str = "pf_q_lane"
+pub const MSL_QUAD_INDEX_PARAM: str = "pf_quad"
+pub const MSL_SIMD_INDEX_PARAM: str = "pf_simd"
 
 // --- Typed error ---
 
@@ -381,9 +384,20 @@ pub fn component_is_float(component: u32) -> bool {
 pub struct StageInputFlags {
     pub needs_lane_index: bool = false
     pub needs_lane_count: bool = false
+    pub needs_quad_lane_index: bool = false
     pub needs_simdgroup_ballot_helper: bool = false
     pub needs_all_equal_helper: bool = false
     pub needs_all_equal_fp_safe: bool = false
+    pub needs_read_lane_at_helper: bool = false
+    pub needs_fp_extreme_helper: bool = false
+    pub needs_prefix_sum_fp_helper: bool = false
+    pub needs_quad_clamp_native_helper: bool = false
+    pub needs_quad_clamp_simd_helper: bool = false
+    pub needs_quad_vote_simd_helper: bool = false
+    pub needs_wave_match_helper: bool = false
+    pub needs_wave_multi_prefix_u32_helper: bool = false
+    pub needs_wave_multi_prefix_fp_helper: bool = false
+    pub needs_wave_multi_prefix_bit_count_helper: bool = false
     pub needs_tex_layer_helper: bool = false
     pub needs_tex_dims_1d: bool = false
     pub needs_tex_dims_1d_array: bool = false
@@ -410,9 +424,20 @@ pub fn StageInputFlags.none() -> StageInputFlags {
 pub fn StageInputFlags.merge(mut f: StageInputFlags, other: StageInputFlags) {
     f.needs_lane_index = f.needs_lane_index || other.needs_lane_index
     f.needs_lane_count = f.needs_lane_count || other.needs_lane_count
+    f.needs_quad_lane_index = f.needs_quad_lane_index || other.needs_quad_lane_index
     f.needs_simdgroup_ballot_helper = f.needs_simdgroup_ballot_helper || other.needs_simdgroup_ballot_helper
     f.needs_all_equal_helper = f.needs_all_equal_helper || other.needs_all_equal_helper
     f.needs_all_equal_fp_safe = f.needs_all_equal_fp_safe || other.needs_all_equal_fp_safe
+    f.needs_read_lane_at_helper = f.needs_read_lane_at_helper || other.needs_read_lane_at_helper
+    f.needs_fp_extreme_helper = f.needs_fp_extreme_helper || other.needs_fp_extreme_helper
+    f.needs_prefix_sum_fp_helper = f.needs_prefix_sum_fp_helper || other.needs_prefix_sum_fp_helper
+    f.needs_quad_clamp_native_helper = f.needs_quad_clamp_native_helper || other.needs_quad_clamp_native_helper
+    f.needs_quad_clamp_simd_helper = f.needs_quad_clamp_simd_helper || other.needs_quad_clamp_simd_helper
+    f.needs_quad_vote_simd_helper = f.needs_quad_vote_simd_helper || other.needs_quad_vote_simd_helper
+    f.needs_wave_match_helper = f.needs_wave_match_helper || other.needs_wave_match_helper
+    f.needs_wave_multi_prefix_u32_helper = f.needs_wave_multi_prefix_u32_helper || other.needs_wave_multi_prefix_u32_helper
+    f.needs_wave_multi_prefix_fp_helper = f.needs_wave_multi_prefix_fp_helper || other.needs_wave_multi_prefix_fp_helper
+    f.needs_wave_multi_prefix_bit_count_helper = f.needs_wave_multi_prefix_bit_count_helper || other.needs_wave_multi_prefix_bit_count_helper
     f.needs_tex_layer_helper = f.needs_tex_layer_helper || other.needs_tex_layer_helper
     f.needs_tex_dims_1d = f.needs_tex_dims_1d || other.needs_tex_dims_1d
     f.needs_tex_dims_1d_array = f.needs_tex_dims_1d_array || other.needs_tex_dims_1d_array
@@ -441,12 +466,19 @@ pub fn stage_input_parameters(flags: StageInputFlags) -> Vec<str> {
     if flags.needs_lane_count {
         out.push("uint $MSL_LANE_COUNT_PARAM [[threads_per_simdgroup]]")
     }
+    if flags.needs_quad_lane_index {
+        out.push("uint $MSL_QUAD_LANE_PARAM [[thread_index_in_quadgroup]]")
+    }
     out
 }
 
 /// Return `true` iff any helper with NaN/signed-zero FP sensitivity is enabled.
 pub fn StageInputFlags.has_fp_sensitive_helpers(f: StageInputFlags) -> bool {
-    f.needs_all_equal_fp_safe || f.needs_tex_layer_helper
+    f.needs_all_equal_fp_safe
+        || f.needs_fp_extreme_helper
+        || f.needs_prefix_sum_fp_helper
+        || f.needs_wave_multi_prefix_fp_helper
+        || f.needs_tex_layer_helper
 }
 
 /// Emit minimal, deterministic MSL 4.0 inline helper definitions for every
@@ -460,20 +492,50 @@ pub fn emit_preamble(flags: StageInputFlags, fast_math: bool) -> str fails { Wav
     if guard_fp {
         out.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
     }
-    if flags.needs_simdgroup_ballot_helper {
-        out.push_str(WAVE_BALLOT_MSL)
-    }
-    if flags.needs_all_equal_helper {
-        out.push_str(WAVE_ALL_EQUAL_INT_MSL)
-    }
     if flags.needs_all_equal_fp_safe {
         out.push_str(WAVE_ALL_EQUAL_FP_MSL)
+    }
+    if flags.needs_fp_extreme_helper {
+        out.push_str(WAVE_FP_EXTREME_MSL)
+    }
+    if flags.needs_prefix_sum_fp_helper {
+        out.push_str(WAVE_PREFIX_SUM_FP_MSL)
+    }
+    if flags.needs_wave_multi_prefix_fp_helper {
+        out.push_str(WAVE_MULTI_PREFIX_FP_MSL)
     }
     if flags.needs_tex_layer_helper {
         out.push_str(TEX_LAYER_MSL)
     }
     if guard_fp {
         out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
+    }
+    if flags.needs_simdgroup_ballot_helper {
+        out.push_str(WAVE_BALLOT_MSL)
+    }
+    if flags.needs_all_equal_helper {
+        out.push_str(WAVE_ALL_EQUAL_INT_MSL)
+    }
+    if flags.needs_read_lane_at_helper {
+        out.push_str(WAVE_READ_LANE_AT_MSL)
+    }
+    if flags.needs_quad_clamp_native_helper {
+        out.push_str(WAVE_QUAD_CLAMP_NATIVE_MSL)
+    }
+    if flags.needs_quad_clamp_simd_helper {
+        out.push_str(WAVE_QUAD_CLAMP_SIMD_MSL)
+    }
+    if flags.needs_quad_vote_simd_helper {
+        out.push_str(WAVE_QUAD_VOTE_SIMD_MSL)
+    }
+    if flags.needs_wave_match_helper {
+        out.push_str(WAVE_MATCH_MSL)
+    }
+    if flags.needs_wave_multi_prefix_u32_helper {
+        out.push_str(WAVE_MULTI_PREFIX_U32_MSL)
+    }
+    if flags.needs_wave_multi_prefix_bit_count_helper {
+        out.push_str(WAVE_MULTI_PREFIX_BIT_COUNT_MSL)
     }
     if flags.needs_tex_dims_1d {
         out.push_str(TEX_DIMS_1D_MSL)

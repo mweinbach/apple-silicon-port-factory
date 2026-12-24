@@ -607,7 +607,6 @@ test "emits textures, typed buffers, depth compare, gather, calculateLOD, and te
     let r_sl = push_val(mut sh, .Resource(.F32), .Result)
     let r_cmp = push_val(mut sh, .Resource(.F32), .Result)
     let r_gat = push_val(mut sh, .Resource(.F32), .Result)
-    let r_gcmp = push_val(mut sh, .Resource(.F32), .Result)
     let r_tld = push_val(mut sh, .Resource(.F32), .Result)
     let r_dim = push_val(mut sh, .Dimensions, .Result)
     let r_tbld = push_val(mut sh, .Resource(.F32), .Result)
@@ -618,14 +617,13 @@ test "emits textures, typed buffers, depth compare, gather, calculateLOD, and te
             inst_of(0, 0, .Some(r_sl), .Dx { opcode: 62u32, callee: fn_any }, [h_t2d, h_smp, f0, f0, fu, fu, uu, uu, uu, f1]),
             inst_of(0, 1, .Some(r_cmp), .Dx { opcode: 65u32, callee: fn_any }, [h_dep, h_csmp, f0, f0, fu, fu, uu, uu, uu, f1]),
             inst_of(0, 2, .Some(r_gat), .Dx { opcode: 73u32, callee: fn_any }, [h_t2d, h_smp, f0, f0, fu, fu, uu, uu, u1]),
-            inst_of(0, 3, .Some(r_gcmp), .Dx { opcode: 74u32, callee: fn_any }, [h_dep, h_csmp, f0, f0, fu, fu, uu, uu, u0, f1]),
-            inst_of(0, 4, .Some(r_tld), .Dx { opcode: 66u32, callee: fn_any }, [h_u2d, uu, u0, u0, uu, uu, uu, uu]),
-            inst_of(0, 5, .None, .Dx { opcode: 67u32, callee: fn_any }, [h_u2d, u0, u0, uu, f0, f1, f0, f1, b15]),
-            inst_of(0, 6, .None, .Dx { opcode: 67u32, callee: fn_any }, [h_u2d, u1, u0, uu, f0, f1, f0, f1, b15]),
-            inst_of(0, 7, .Some(r_dim), .Dx { opcode: 72u32, callee: fn_any }, [h_t2d, u0]),
-            inst_of(0, 8, .Some(r_tbld), .Dx { opcode: 68u32, callee: fn_any }, [h_tb, u0, uu]),
-            inst_of(0, 9, .None, .Dx { opcode: 69u32, callee: fn_any }, [h_utb, u0, uu, f0, f1, f0, f1, b15]),
-            inst_of(0, 10, .Some(r_tbdim), .Dx { opcode: 72u32, callee: fn_any }, [h_tb, uu]),
+            inst_of(0, 3, .Some(r_tld), .Dx { opcode: 66u32, callee: fn_any }, [h_u2d, uu, u0, u0, uu, uu, uu, uu]),
+            inst_of(0, 4, .None, .Dx { opcode: 67u32, callee: fn_any }, [h_u2d, u0, u0, uu, f0, f1, f0, f1, b15]),
+            inst_of(0, 5, .None, .Dx { opcode: 67u32, callee: fn_any }, [h_u2d, u1, u0, uu, f0, f1, f0, f1, b15]),
+            inst_of(0, 6, .Some(r_dim), .Dx { opcode: 72u32, callee: fn_any }, [h_t2d, u0]),
+            inst_of(0, 7, .Some(r_tbld), .Dx { opcode: 68u32, callee: fn_any }, [h_tb, u0, uu]),
+            inst_of(0, 8, .None, .Dx { opcode: 69u32, callee: fn_any }, [h_utb, u0, uu, f0, f1, f0, f1, b15]),
+            inst_of(0, 9, .Some(r_tbdim), .Dx { opcode: 72u32, callee: fn_any }, [h_tb, uu]),
         ]
         exit: .Return
     }
@@ -662,8 +660,8 @@ test "emits textures, typed buffers, depth compare, gather, calculateLOD, and te
     handles.insert(h_utb, 6u64)
     let plan = make_manual_plan(.Compute, sh, [a_t2d, a_u2d, a_dep, a_smp, a_csmp, a_tb, a_utb], move handles)
     let hints = dxil_bind.OptHints.empty()
-    hints.mark_terminal_write(loc(0, 6))
-    hints.mark_terminal_write(loc(0, 9))
+    hints.mark_terminal_write(loc(0, 5))
+    hints.mark_terminal_write(loc(0, 8))
     let cfg = plan.config.clone()
     let emitted = emit_shader(sh, plan, hints, cfg)?
     assert emitted.msl.contains("t.tex.sample(smp.state,")
@@ -671,7 +669,6 @@ test "emits textures, typed buffers, depth compare, gather, calculateLOD, and te
     assert emitted.msl.contains("t.tex.sample_compare(smp.state,")
     assert emitted.msl.contains("pf_gather_coord(")
     assert emitted.msl.contains("component::y")
-    assert emitted.msl.contains("gather_compare(")
     assert emitted.msl.contains("get_num_mip_levels()")
     assert emitted.msl.contains("namespace pf_tb")
     assert emitted.msl.contains("pf_tb::load(")
@@ -779,9 +776,8 @@ test "emits vertex and pixel stages with semantics, interpolation, int_rt_mask, 
     let pbf = push_val(mut ps, dxil_parse.BOOL, .Zero)
     let inv_w = push_val(mut ps, dxil_parse.FLOAT, .Result)
     let ff = push_val(mut ps, dxil_parse.UINT, .Result)
-    let ev_s = push_val(mut ps, dxil_parse.FLOAT, .Result)
-    let ev_i = push_val(mut ps, dxil_parse.FLOAT, .Result)
-    let ev_c = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let tc0 = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let tc1 = push_val(mut ps, dxil_parse.FLOAT, .Result)
     let ddx = push_val(mut ps, dxil_parse.FLOAT, .Result)
     let ddy = push_val(mut ps, dxil_parse.FLOAT, .Result)
     let cov_in = push_val(mut ps, dxil_parse.UINT, .Result)
@@ -789,18 +785,17 @@ test "emits vertex and pixel stages with semantics, interpolation, int_rt_mask, 
         code: [
             inst_of(0, 0, .Some(inv_w), .Dx { opcode: 4u32, callee: pf_any }, [pu0, pu0, pb3, puu]),
             inst_of(0, 1, .Some(ff), .Dx { opcode: 4u32, callee: pf_any }, [pu2, pu0, pb0, puu]),
-            inst_of(0, 2, .Some(ev_s), .Dx { opcode: 87u32, callee: pf_any }, [pu1, pu0, pb0, pu1, pu2]),
-            inst_of(0, 3, .Some(ev_i), .Dx { opcode: 88u32, callee: pf_any }, [pu1, pu0, pb1, pu0]),
-            inst_of(0, 4, .Some(ev_c), .Dx { opcode: 89u32, callee: pf_any }, [pu1, pu0, pb0]),
-            inst_of(0, 5, .Some(ddx), .Dx { opcode: 83u32, callee: pf_any }, [ev_s]),
-            inst_of(0, 6, .Some(ddy), .Dx { opcode: 86u32, callee: pf_any }, [ev_c]),
-            inst_of(0, 7, .Some(cov_in), .Dx { opcode: 91u32, callee: pf_any }, []),
-            inst_of(0, 8, .None, .Dx { opcode: 82u32, callee: pf_any }, [pbf]),
-            inst_of(0, 9, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb0, inv_w]),
-            inst_of(0, 10, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb1, ev_i]),
-            inst_of(0, 11, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb2, ddx]),
-            inst_of(0, 12, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb3, ddy]),
-            inst_of(0, 13, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu1, pu0, pb0, inv_w]),
+            inst_of(0, 2, .Some(tc0), .Dx { opcode: 4u32, callee: pf_any }, [pu1, pu0, pb0, puu]),
+            inst_of(0, 3, .Some(tc1), .Dx { opcode: 4u32, callee: pf_any }, [pu1, pu0, pb1, puu]),
+            inst_of(0, 4, .Some(ddx), .Dx { opcode: 83u32, callee: pf_any }, [tc0]),
+            inst_of(0, 5, .Some(ddy), .Dx { opcode: 86u32, callee: pf_any }, [tc1]),
+            inst_of(0, 6, .Some(cov_in), .Dx { opcode: 91u32, callee: pf_any }, []),
+            inst_of(0, 7, .None, .Dx { opcode: 82u32, callee: pf_any }, [pbf]),
+            inst_of(0, 8, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb0, inv_w]),
+            inst_of(0, 9, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb1, tc1]),
+            inst_of(0, 10, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb2, ddx]),
+            inst_of(0, 11, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb3, ddy]),
+            inst_of(0, 12, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu1, pu0, pb0, inv_w]),
         ]
         exit: .Return
     }]
@@ -812,10 +807,6 @@ test "emits vertex and pixel stages with semantics, interpolation, int_rt_mask, 
     let ps_em = emit_shader(ps, ps_plan, dxil_bind.OptHints.empty(), ps_cfg)?
     assert ps_em.entry_name == "custom_ps"
     assert ps_em.msl.contains("[[host_name(\"custom_ps\")]]")
-    assert ps_em.msl.contains("interpolant<float2, interpolation::perspective>")
-    assert ps_em.msl.contains("interpolate_at_offset(")
-    assert ps_em.msl.contains("interpolate_at_sample(")
-    assert ps_em.msl.contains("interpolate_at_centroid(")
     assert ps_em.msl.contains("(1.0f / pf_position.w)")
     assert ps_em.msl.contains("(pf_front ? ~0u : 0u)")
     assert ps_em.msl.contains("[[render_target_array_index]]")
@@ -845,10 +836,36 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
         assert res is .Err(.Unsupported(_))
     }
 
-    // SM 6.7
+    // SM 6.7 and SM 6.8 accepted; SM 6.9 rejected.
     let sh67 = make_cs(7u8, [1u32, 1u32, 1u32])
     let p67 = make_manual_plan(.Compute, sh67, [], Map.new())
-    assert (try emit_shader(sh67, p67, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+    assert (try emit_shader(sh67, p67, dxil_bind.OptHints.empty(), default_config())).is_ok()
+    let sh68 = make_cs(8u8, [1u32, 1u32, 1u32])
+    let p68 = make_manual_plan(.Compute, sh68, [], Map.new())
+    assert (try emit_shader(sh68, p68, dxil_bind.OptHints.empty(), default_config())).is_ok()
+    let sh69 = make_cs(9u8, [1u32, 1u32, 1u32])
+    let p69 = make_manual_plan(.Compute, sh69, [], Map.new())
+    assert (try emit_shader(sh69, p69, dxil_bind.OptHints.empty(), default_config()))
+        is .Err(.Unsupported(m)) && m.contains("SM 6.0-6.8")
+
+    // Guarded/removed dead DXIL opcodes (58, 74, 81, 87-89, 138) fail closed with Unsupported.
+    let dead_ops: [u32; 7] = [58u32, 74u32, 81u32, 87u32, 88u32, 89u32, 138u32]
+    for dop in dead_ops {
+        let dsh = make_cs(6u8, [1u32, 1u32, 1u32])
+        let dfn = push_val(mut dsh, .Other, .Function("dx.op.dead"))
+        let dres = push_val(mut dsh, dxil_parse.FLOAT, .Result)
+        dsh.blocks[0] = dxil_parse.Block {
+            code: [inst_of(0, 0, .Some(dres), .Dx { opcode: dop, callee: dfn }, [])]
+            exit: .Return
+        }
+        let dplan = make_manual_plan(.Compute, dsh, [], Map.new())
+        let r = try emit_shader(dsh, dplan, dxil_bind.OptHints.empty(), default_config())
+        if dop == 74u32 {
+            assert r is .Err(.Unsupported(m)) && m.contains("comparison gather")
+        } else {
+            assert r is .Err(.Unsupported(_))
+        }
+    }
 
     // WaveSize > 32 and vertex wave ops rejected; supported compute wave flag accepted.
     let sh_wave_ok = make_cs(6u8, [32u32, 1u32, 1u32])
@@ -971,19 +988,18 @@ test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and resi
     assert (try emit_shader(sh_rd, rplan, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
 }
 
-test "emits pixel calculateLOD, cbufferLoad, fptoi64, fcmp nsz vs nnan, and typed buffer atomic" {
-    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+test "emits fptoi64, fcmp nsz vs nnan, typed buffer atomic, and SM 6.8 barriers" {
+    let sh = make_cs(8u8, [8u32, 4u32, 1u32])
     let cf = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x4120_0000u64))
-    let h_cb = push_val(mut sh, .Handle, .Result)
+    let cf2 = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x3F80_0000u64))
     let h_tb = push_val(mut sh, .Handle, .Result)
     let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
     let u1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
-    let u8_ = push_val(mut sh, dxil_parse.UINT, .Bits(8u64))
+    let u2 = push_val(mut sh, dxil_parse.UINT, .Bits(2u64))
     let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
     let fn_any = push_val(mut sh, .Other, .Function("dx.op.any"))
     let r_i64 = push_val(mut sh, dxil_parse.ULONG, .Result)
     let r_u64 = push_val(mut sh, dxil_parse.ULONG, .Result)
-    let r_cbl = push_val(mut sh, dxil_parse.FLOAT, .Result)
     let r_tba = push_val(mut sh, dxil_parse.UINT, .Result)
     let r_nsz = push_val(mut sh, dxil_parse.BOOL, .Result)
     let r_nnan = push_val(mut sh, dxil_parse.BOOL, .Result)
@@ -991,34 +1007,34 @@ test "emits pixel calculateLOD, cbufferLoad, fptoi64, fcmp nsz vs nnan, and type
         code: [
             inst_of(0, 0, .Some(r_i64), .Cast(4u32), [cf]),
             inst_of(0, 1, .Some(r_u64), .Cast(3u32), [cf]),
-            inst_of(0, 2, .Some(r_cbl), .Dx { opcode: 58u32, callee: fn_any }, [h_cb, u8_]),
-            inst_of(0, 3, .Some(r_tba), .Dx { opcode: 78u32, callee: fn_any }, [h_tb, u0, u0, uu, uu, u1]),
-            inst_of(0, 4, .Some(r_nsz), .Compare { predicate: 6u32, flags: 8u32 }, [cf, r_cbl]),
-            inst_of(0, 5, .Some(r_nnan), .Compare { predicate: 6u32, flags: 2u32 }, [cf, r_cbl]),
+            inst_of(0, 2, .Some(r_tba), .Dx { opcode: 78u32, callee: fn_any }, [h_tb, u0, u0, uu, uu, u1]),
+            inst_of(0, 3, .Some(r_nsz), .Compare { predicate: 6u32, flags: 8u32 }, [cf, cf2]),
+            inst_of(0, 4, .Some(r_nnan), .Compare { predicate: 6u32, flags: 2u32 }, [cf, cf2]),
+            inst_of(0, 5, .None, .Dx { opcode: 244u32, callee: fn_any }, [u2, u1]),
+            inst_of(0, 6, .None, .Dx { opcode: 245u32, callee: fn_any }, [h_tb, u1]),
+            inst_of(0, 7, .None, .Dx { opcode: 244u32, callee: fn_any }, [u0, u0]),
         ]
         exit: .Return
     }
-    let a_cb = table_access(.Cbv, .ConstantBuffer { bytes: 64u32 }, 0u32)
-    a_cb.read = true
     let a_tb = table_access(.Uav, .TypedBuffer { component: 5u32 }, 1u32)
     a_tb.read = true
     a_tb.write = true
     a_tb.atomic = true
     let hm: Map<u64, u64> = Map.new()
-    hm.insert(h_cb, 0u64)
-    hm.insert(h_tb, 1u64)
-    let plan = make_manual_plan(.Compute, sh, [a_cb, a_tb], move hm)
+    hm.insert(h_tb, 0u64)
+    let plan = make_manual_plan(.Compute, sh, [a_tb], move hm)
     let cfg = default_config()
+    assert cfg.target == shader_types.MetalTarget.macos(27u16, 0u16)
     cfg.fast_math = true
     let em = emit_shader(sh, plan, dxil_bind.OptHints.empty(), cfg)?
     assert em.msl.contains("pf_ftoi64(")
     assert em.msl.contains("pf_ftou64(")
-    assert em.msl.contains("ulong(8u)")
     assert em.msl.contains("slot.meta >> 32")
     assert em.msl.contains("v$r_nsz = (!(isnan(")
-    assert em.msl.contains("v$r_nnan = (as_type<float>(0x41200000u) != v$r_cbl);")
+    assert em.msl.contains("v$r_nnan = (as_type<float>(0x41200000u) != as_type<float>(0x3f800000u));")
+    assert em.msl.contains("threadgroup_barrier(")
 
-    // Pixel shader calculateLOD succeeds; compute calculateLOD is rejected.
+    // calculateLOD (op 81) rejected on both pixel and compute.
     let ps = dxil_parse.Shader.new()
     ps.entry = "ps_lod"
     ps.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 0u8)), size: .None, declared: false }
@@ -1043,8 +1059,7 @@ test "emits pixel calculateLOD, cbufferLoad, fptoi64, fcmp nsz vs nnan, and type
     phm.insert(ph_t, 0u64)
     phm.insert(ph_s, 1u64)
     let pplan = make_manual_plan(.Fragment, ps, [pt, psmp], move phm)
-    let pem = emit_shader(ps, pplan, dxil_bind.OptHints.empty(), default_config())?
-    assert pem.msl.contains("calculate_clamped_lod(")
+    assert (try emit_shader(ps, pplan, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
 
     // calculateLOD rejected on compute.
     let cs_lod = make_cs(6u8, [1u32, 1u32, 1u32])
@@ -1130,10 +1145,12 @@ test "lowers compute and fragment wave and quad ops via dxil_wave with helper gu
     assert cem.msl.contains("v$r116_x = v$r116[0];")
     assert cem.msl.contains("v$r119_smin = as_type<uint>(simd_min(as_type<int>(7u)));")
     assert cem.msl.contains("v$r119_umin = simd_min(as_type<uint>(7u));")
+    assert cem.msl.contains("v$r110 = (pf_lane_idx == simd_broadcast_first(pf_lane_idx));")
+    assert cem.msl.contains("pf_wave_clamp_lane(uint(2u), pf_lane_idx, pf_lane_cnt)")
     assert cem.msl.contains("simd_xor(as_type<uint>(7u))")
     assert cem.msl.contains("simd_prefix_exclusive_sum(as_type<uint>(7u))")
-    assert cem.msl.contains("quad_shuffle(as_type<uint>(7u), ushort(2u))")
-    assert cem.msl.contains("quad_shuffle_xor(as_type<uint>(7u), ushort(2u))")
+    assert cem.msl.contains("pf_quad_clamp_lane_simd(uint(2u), pf_lane_idx)")
+    assert cem.msl.contains("pf_quad_clamp_lane_simd((pf_lane_idx & 3u) ^ 2u, pf_lane_idx)")
     assert !cem.msl.contains("simd_is_helper_thread()")
 
     // Fragment: collective wave ops guarded by `!simd_is_helper_thread()`, while
@@ -1164,7 +1181,8 @@ test "lowers compute and fragment wave and quad ops via dxil_wave with helper gu
     assert !pem.msl.contains("pf_lane_cnt")
     assert pem.msl.contains("v$p_idx = pf_lane_idx;")
     assert pem.msl.contains("v$p_smin = 0u; if (!simd_is_helper_thread()) { v$p_smin = as_type<uint>(simd_min(as_type<int>(3u))); }")
-    assert pem.msl.contains("v$p_quad = quad_shuffle_xor(as_type<uint>(3u), ushort(1u));")
+    assert pem.msl.contains("v$p_quad = quad_shuffle(as_type<uint>(3u), pf_quad_clamp_lane_native(pf_q_lane ^ 1u, pf_q_lane));")
+    assert pem.msl.contains("uint pf_q_lane [[thread_index_in_quadgroup]]")
 
     // Irreducible CFG forcing `BlockSelector` must reject wave ops honestly.
     let irr = make_cs(6u8, [32u32, 1u32, 1u32])
@@ -1194,6 +1212,59 @@ test "lowers compute and fragment wave and quad ops via dxil_wave with helper gu
     assert !plain_em.msl.contains("pf_wave_")
     assert !plain_em.msl.contains("PFRayQuery")
     assert !plain_em.msl.contains("PFGsMesh")
+
+    // SM 6.7/6.8 compute [8,4,1] remaps entry IDs and lowers 165-167 and 222; fragment lowers 221.
+    let cs68 = make_cs(8u8, [8u32, 4u32, 1u32])
+    cs68.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    cs68.wave.declared = true
+    let fw = push_val(mut cs68, .Other, .Function("dx.op.wave"))
+    let c0 = push_val(mut cs68, dxil_parse.UINT, .Zero)
+    let c1 = push_val(mut cs68, dxil_parse.UINT, .Bits(1u64))
+    let b0 = push_val(mut cs68, dxil_parse.BYTE, .Bits(0u64))
+    let bt = push_val(mut cs68, dxil_parse.BOOL, .Bits(1u64))
+    let tid_x = push_val(mut cs68, dxil_parse.UINT, .Result)
+    let lid_x = push_val(mut cs68, dxil_parse.UINT, .Result)
+    let lidx = push_val(mut cs68, dxil_parse.UINT, .Result)
+    let wm = push_val(mut cs68, .Mask, .Result)
+    let wmp = push_val(mut cs68, dxil_parse.UINT, .Result)
+    let wmb = push_val(mut cs68, dxil_parse.UINT, .Result)
+    let qv = push_val(mut cs68, dxil_parse.BOOL, .Result)
+    cs68.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(tid_x), .Dx { opcode: 93u32, callee: fw }, [c0]),
+            inst_of(0, 1, .Some(lid_x), .Dx { opcode: 95u32, callee: fw }, [c0]),
+            inst_of(0, 2, .Some(lidx), .Dx { opcode: 96u32, callee: fw }, []),
+            inst_of(0, 3, .Some(wm), .Dx { opcode: 165u32, callee: fw }, [c1]),
+            inst_of(0, 4, .Some(wmp), .Dx { opcode: 166u32, callee: fw }, [c1, c1, c0, c0, c0, b0, b0]),
+            inst_of(0, 5, .Some(wmb), .Dx { opcode: 167u32, callee: fw }, [bt, c1, c0, c0, c0]),
+            inst_of(0, 6, .Some(qv), .Dx { opcode: 222u32, callee: fw }, [bt, b0]),
+        ]
+        exit: .Return
+    }
+    let cs68_plan = make_manual_plan(.Compute, cs68, [], Map.new())
+    let cs68_em = emit_shader(cs68, cs68_plan, dxil_bind.OptHints.empty(), default_config())?
+    assert cs68_em.msl.contains("uint pf_simd [[simdgroup_index_in_threadgroup]]")
+    assert cs68_em.msl.contains("uint3 local_id = uint3((pf_quad % 4u) * 2u")
+    assert cs68_em.msl.contains("uint local_index = local_id.x + 8u * (local_id.y + 4u * local_id.z);")
+    assert cs68_em.msl.contains("uint3 tid = group * uint3(8u, 4u, 1u) + local_id;")
+    assert cs68_em.msl.contains("pf_wave_match_u32(")
+    assert cs68_em.msl.contains("pf_wave_multi_prefix_u32(")
+    assert cs68_em.msl.contains("pf_wave_multi_prefix_bit_count(")
+    assert cs68_em.msl.contains("pf_quad_any_simd(")
+
+    let ps66 = dxil_parse.Shader.new()
+    ps66.entry = "ps_hl"
+    ps66.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 6u8)), size: .None, declared: false }
+    ps66.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    let fhl = push_val(mut ps66, .Other, .Function("dx.op.isHelperLane"))
+    let rhl = push_val(mut ps66, dxil_parse.BOOL, .Result)
+    ps66.blocks = [dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(rhl), .Dx { opcode: 221u32, callee: fhl }, [])]
+        exit: .Return
+    }]
+    let ps66_plan = make_manual_plan(.Fragment, ps66, [], Map.new())
+    let ps66_em = emit_shader(ps66, ps66_plan, dxil_bind.OptHints.empty(), default_config())?
+    assert ps66_em.msl.contains("v$rhl = simd_is_helper_thread();")
 }
 
 test "emits geometry signed-int input bitcast and rejects forged RayQuery handle" {

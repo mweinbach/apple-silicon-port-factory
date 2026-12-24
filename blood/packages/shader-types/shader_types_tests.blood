@@ -363,15 +363,32 @@ test "fragment options reflection and aw2s wire roundtrip" {
     corrupted[10] = corrupted[10] ^ 1u8
     assert (try decode_aw2s(corrupted)).is_err()
 
-    // .aw2s v4 with raw DXIL native bindings preserves tag and payload verbatim.
-    let raw_bindings: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
-    shader.native_bindings = .Some(.Raw { tag: 7u8, payload: raw_bindings })
+    // .aw2s v4 with structured DXIL native bindings roundtrips strictly; corrupt tag 7 fails closed.
+    let dxil_row = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: .Raw
+        binding: .Table { offset: 0u32, index: 0u32 }
+        flags: RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+        read: true
+    }
+    shader.native_bindings = .Some(.Dxil([dxil_row]))
     let enc4 = encode_aw2s(shader)
     assert entry_version(enc4) == .Some(4)
     let rt4 = decode_aw2s(enc4)?
     assert rt4 == shader
     let (info, exports) = inspect_aw2s(enc4)?
     assert info.version == 4u8 && info.producer == .NativeDxil && exports.len() == 1
+
+    // Corrupt 3-byte tag 7 (DXIL_V6) fails closed on decode; `.Raw` stays source-compatible for unknown tags.
+    let raw_bindings: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    shader.native_bindings = .Some(.Raw { tag: 7u8, payload: raw_bindings.clone() })
+    let bad_enc4 = encode_aw2s(shader)
+    assert (try decode_aw2s(bad_enc4)).is_err()
+    let unknown_raw = encode_native_bindings(.Compute, .Raw { tag: 250u8, payload: raw_bindings })
+    assert unknown_raw == [250u8, 0x01u8, 0x02u8, 0x03u8]
+    assert (try decode_native_bindings(unknown_raw, .NativeDxil, .Compute)).is_err()
 
     // .aw2s v4 with typed OpenGL metadata validates namespace, key, digest, and deployment.
     let tools_h = Hash128.from_u64(0x77)
@@ -520,4 +537,611 @@ test "cache config stats snapshots and source compilation policy" {
     assert source_compilation_disabled(CompilePolicyState { initialized_backend: .Some(.CacheOnly) })
     assert shader_validation_env_requested(.Some("1"))
     assert !shader_validation_env_requested(.Some("0"))
+}
+
+priv fn dxil_srv_tex2d(reg: u32, offset: u32, index: u32) -> DxilBinding {
+    DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: reg
+        kind: .Texture2d { component: 9u32 }
+        binding: .Table { offset, index }
+        flags: RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+        read: true
+        sampled: true
+    }
+}
+
+priv fn dxil_sampler_row(reg: u32, binding: DxilBindingLocation, lod: DxilSamplerLod, clamp: Option<bool>) -> DxilBinding {
+    let flags: u32 = match binding {
+        .Heap { .. } => RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+        .Table { .. } => RANGE_FLAG_V1_0_DEFAULT_SAMPLER
+        _ => 0u32
+    }
+    let space: u32 = if binding is .Heap { .. } { std.u32.MAX } else { 0u32 }
+    let r: u32 = if binding is .Heap { .. } { std.u32.MAX } else { reg }
+    DxilBinding {
+        class: .Sampler
+        space
+        register: r
+        kind: .Sampler
+        binding
+        flags
+        read: true
+        sampler_lod: lod
+        instruction_clamp: clamp
+    }
+}
+
+test "aw2shc04 v4 structured binding codecs roundtrip and match Rust wire bytes" {
+    // Tag 1 (DXIL_V1): 27 bytes/row, decode-only with v1.0 default flags, re-encodes as tag 4 (DXIL_V3).
+    let v1 = std.bytes.Bytes.new()
+    v1.push_byte(BINDING_TAG_DXIL_V1)
+    port_bytes.append_u64_le(mut v1, 2u64)
+    // Row 0: SRV s0 t3 Raw Table(0, 2) read
+    port_bytes.append_u32_le(mut v1, 0u32)
+    port_bytes.append_u32_le(mut v1, 0u32)
+    port_bytes.append_u32_le(mut v1, 3u32)
+    v1.push_byte(11u8)
+    port_bytes.append_u32_le(mut v1, 0u32)
+    v1.push_byte(2u8)
+    port_bytes.append_u32_le(mut v1, 0u32)
+    port_bytes.append_u32_le(mut v1, 2u32)
+    v1.push_byte(1u8)
+    // Row 1: Sampler s0 s1 Sampler Table(8, 0) read
+    port_bytes.append_u32_le(mut v1, 3u32)
+    port_bytes.append_u32_le(mut v1, 0u32)
+    port_bytes.append_u32_le(mut v1, 1u32)
+    v1.push_byte(14u8)
+    port_bytes.append_u32_le(mut v1, 0u32)
+    v1.push_byte(2u8)
+    port_bytes.append_u32_le(mut v1, 8u32)
+    port_bytes.append_u32_le(mut v1, 0u32)
+    v1.push_byte(1u8)
+    let v1_bytes = std.bytes.Bytes.into_vec(move v1)
+    assert v1_bytes.len() == 1u64 + 8u64 + 2u64 * 27u64
+    let .Dxil(v1_rows) = decode_native_bindings(v1_bytes, .NativeDxil, .Compute)? else { assert false; return }
+    assert v1_rows.len() == 2u64
+    assert v1_rows[0].count == .Some(1u32) && v1_rows[0].flags == RANGE_FLAG_V1_0_DEFAULT_CBV_SRV_UAV
+    assert v1_rows[1].flags == RANGE_FLAG_V1_0_DEFAULT_SAMPLER
+    let v1_re = encode_native_bindings(.Compute, .Dxil(v1_rows))
+    assert v1_re[0] == BINDING_TAG_DXIL_V3 && v1_re.len() == 1u64 + 8u64 + 2u64 * 40u64
+    assert (try decode_native_bindings(v1_re, .NativeDxbc, .Compute)).is_err()
+
+    // Tag 2 (DXBC_V1): 23 bytes/row, including stage-bound filter token echo on Texture2D(.Float).
+    // Fragment.to_raw() == 2, kind == 8, mask == 1 -> echo = (!1) ^ (8<<8) ^ 2 = 0xF7FC -> param = 0xF7FC_0001.
+    let dxbc_rows: Vec<DxbcBinding> = [
+        DxbcBinding {
+            class: .Srv
+            register: 0u32
+            resource: .Texture2D(.Float)
+            location: .Table { offset: 0u32, index: 0u32 }
+            read: true
+            filter_samplers: .Some(1u16)
+        }
+        DxbcBinding {
+            class: .Sampler
+            register: 0u32
+            resource: .Sampler
+            location: .Table { offset: 8u32, index: 0u32 }
+            read: true
+        }
+        DxbcBinding {
+            class: .Uav
+            register: 1u32
+            resource: .StructuredBuffer { stride: 16u32 }
+            location: .Linear { offset: 16u32 }
+            read: true
+            write: true
+            counter: true
+            atomic: true
+        }
+    ]
+    let b2 = encode_native_bindings(.Fragment, .Dxbc(dxbc_rows.clone()))
+    assert b2[0] == BINDING_TAG_DXBC_V1 && b2.len() == 1u64 + 8u64 + 3u64 * 23u64
+    assert b2[9 + 8] == 8u8 && port_bytes.read_u32_le(b2, 9 + 9)? == 0xF7FC_0001u32
+    assert b2[9 + 22] == 1u8 && b2[9 + 2 * 23 + 22] == (1u8 | 2u8 | 4u8 | 16u8)
+    assert decode_native_bindings(b2, .NativeDxbc, .Fragment)? == .Dxbc(dxbc_rows)
+    // Wrong stage breaks token_filter echo and must reject.
+    assert (try decode_native_bindings(b2, .NativeDxbc, .Compute)).is_err()
+
+    // Tag 3 (DXIL_V2): 39 bytes/row, decode-only, re-encodes as tag 4 (DXIL_V3).
+    let v2 = std.bytes.Bytes.new()
+    v2.push_byte(BINDING_TAG_DXIL_V2)
+    port_bytes.append_u64_le(mut v2, 1u64)
+    port_bytes.append_u32_le(mut v2, 2u32) // Cbv
+    port_bytes.append_u32_le(mut v2, 0u32)
+    port_bytes.append_u32_le(mut v2, 0u32)
+    v2.push_byte(13u8) // ConstantBuffer
+    port_bytes.append_u32_le(mut v2, 64u32)
+    v2.push_byte(0u8) // Root
+    port_bytes.append_u32_le(mut v2, 0u32)
+    port_bytes.append_u32_le(mut v2, 0u32)
+    v2.push_byte(1u8) // read
+    port_bytes.append_u32_le(mut v2, 1u32) // count
+    port_bytes.append_u32_le(mut v2, 0u32) // index_value
+    port_bytes.append_u32_le(mut v2, 2u32) // flags
+    let v2_bytes = std.bytes.Bytes.into_vec(move v2)
+    assert v2_bytes.len() == 1u64 + 8u64 + 39u64
+    let .Dxil(v2_rows) = decode_native_bindings(v2_bytes, .NativeDxil, .Compute)? else { assert false; return }
+    assert v2_rows[0].kind == .ConstantBuffer { bytes: 64u32 } && v2_rows[0].flags == 2u32
+    let v2_re = encode_native_bindings(.Compute, .Dxil(v2_rows))
+    assert v2_re[0] == BINDING_TAG_DXIL_V3 && v2_re.len() == 1u64 + 8u64 + 40u64
+
+    // Tag 4 (DXIL_V3): 40 bytes/row — 1D texture + depth + DimensionAware sampler (kind 18, param 1).
+    let v3_rows: Vec<DxilBinding> = [
+        DxilBinding {
+            class: .Srv
+            space: 0u32
+            register: 0u32
+            kind: .Texture1d { component: 9u32 }
+            binding: .Table { offset: 0u32, index: 0u32 }
+            flags: 3u32
+            read: true
+            sampled: true
+            comparison: true
+        }
+        dxil_sampler_row(0u32, .Table { offset: 8u32, index: 0u32 }, .DimensionAware, .Some(false))
+    ]
+    let b4 = encode_native_bindings(.Fragment, .Dxil(v3_rows.clone()))
+    assert b4[0] == BINDING_TAG_DXIL_V3 && b4.len() == 1u64 + 8u64 + 2u64 * 40u64
+    assert b4[9 + 12] == 1u8 && b4[9 + 39] == 1u8 // Texture1d + comparison
+    assert b4[9 + 40 + 12] == 18u8 && port_bytes.read_u32_le(b4, 9 + 40 + 13)? == 1u32 // SAMPLER_WITH_FOOTPRINT + DIMENSIONAL
+    assert b4[9 + 40 + 39] == (128u8 | 28u8 | 32u8)
+    assert decode_native_bindings(b4, .NativeDxil, .Fragment)? == .Dxil(v3_rows)
+
+    // Tag 5 (DXIL_V4): 41 bytes/row — counter & globally_coherent UAVs.
+    let v4_rows: Vec<DxilBinding> = [
+        DxilBinding {
+            class: .Uav
+            space: 0u32
+            register: 0u32
+            kind: .Structured { stride: 16u32 }
+            binding: .Table { offset: 0u32, index: 0u32 }
+            flags: 3u32
+            read: true
+            write: true
+            counter: true
+        }
+        DxilBinding {
+            class: .Uav
+            space: 0u32
+            register: 1u32
+            kind: .Raw
+            binding: .Root { offset: 8u32 }
+            flags: 2u32
+            read: true
+            write: true
+            globally_coherent: true
+        }
+    ]
+    let b5 = encode_native_bindings(.Compute, .Dxil(v4_rows.clone()))
+    assert b5[0] == BINDING_TAG_DXIL_V4 && b5.len() == 1u64 + 8u64 + 2u64 * 41u64
+    assert b5[9 + 40] == 1u8 && b5[9 + 41 + 40] == 2u8
+    assert decode_native_bindings(b5, .NativeDxil, .Compute)? == .Dxil(v4_rows)
+    // Clearing both counter & globally_coherent on tag 5 must reject ("empty DXIL UAV requirements").
+    let b5_bad = b5.clone()
+    b5_bad[9 + 40] = 0u8
+    b5_bad[9 + 41 + 40] = 0u8
+    assert (try decode_native_bindings(b5_bad, .NativeDxil, .Compute)).is_err()
+
+    // Tag 6 (DXIL_V5): 54 bytes/row — inline root_index selector backed by root Constants CBV.
+    let v5_rows: Vec<DxilBinding> = [
+        DxilBinding {
+            class: .Cbv
+            space: 0u32
+            register: 0u32
+            kind: .ConstantBuffer { bytes: 16u32 }
+            binding: .Constants { offset: 0u32, words: 4u32 }
+            read: true
+        }
+        DxilBinding {
+            class: .Srv
+            space: 0u32
+            register: 0u32
+            kind: .Raw
+            binding: .Table { offset: 16u32, index: 0u32 }
+            count: .Some(4u32)
+            index_value: .Some(7u32)
+            root_index: .Some(DxilRootIndex { offset: 4u32, shift: 1u8, mask: 3u32, add: 0u32 })
+            flags: 3u32
+            read: true
+        }
+    ]
+    let b6 = encode_native_bindings(.Compute, .Dxil(v5_rows.clone()))
+    assert b6[0] == BINDING_TAG_DXIL_V5 && b6.len() == 1u64 + 8u64 + 2u64 * 54u64
+    assert port_bytes.read_u32_le(b6, 9 + 41)? == std.u32.MAX
+    assert port_bytes.read_u32_le(b6, 9 + 54 + 41)? == 4u32 && b6[9 + 54 + 45] == 1u8
+    assert port_bytes.read_u32_le(b6, 9 + 54 + 46)? == 3u32 && port_bytes.read_u32_le(b6, 9 + 54 + 50)? == 0u32
+    assert decode_native_bindings(b6, .NativeDxil, .Compute)? == .Dxil(v5_rows)
+
+    // Tag 7 (DXIL_V6): 54 bytes/row — raster_ordered UAV + fragment entry reflection guard in AW2SHC04.
+    let v6_rows: Vec<DxilBinding> = [
+        DxilBinding {
+            class: .Uav
+            space: 0u32
+            register: 0u32
+            kind: .Texture2d { component: 9u32 }
+            binding: .Table { offset: 0u32, index: 0u32 }
+            flags: 3u32
+            read: true
+            write: true
+            raster_ordered: true
+        }
+    ]
+    let b7 = encode_native_bindings(.Fragment, .Dxil(v6_rows.clone()))
+    assert b7[0] == BINDING_TAG_DXIL_V6 && b7.len() == 1u64 + 8u64 + 54u64 && b7[9 + 40] == 4u8
+    assert decode_native_bindings(b7, .NativeDxil, .Fragment)? == .Dxil(v6_rows.clone())
+    // Ordered bindings inside an AW2SHC04 entry require Fragment stage + native fragment StageInfo.
+    let ord_mtlb = make_test_mtlb(.MacOS, 27, 0, "ps_main", 1)
+    let ord_shader = CompiledShader {
+        producer: .NativeDxil
+        native_bindings: .Some(.Dxil(v6_rows.clone()))
+        metallib: ord_mtlb.clone()
+        function_name: "ps_main"
+        stage: .Compute
+        reflection: ShaderReflection {
+            stage: .Compute
+            function_name: "ps_main"
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: .Compute { threadgroup_size: [1u32, 1u32, 1u32] }
+            json: ""
+        }
+        key: Hash128.from_u64(0x700)
+    }
+    assert (try decode_aw2s(encode_aw2s(ord_shader))).is_err()
+    ord_shader.stage = .Fragment
+    ord_shader.reflection.stage = .Fragment
+    ord_shader.reflection.info = .Fragment { num_render_targets: 0i32, rt_index_int: 0u8, discards: false }
+    assert decode_aw2s(encode_aw2s(ord_shader))? == ord_shader
+
+    // Tag 8 (DXIL_V7): 54 bytes/row + 22-byte mip_guard (Fixed and RootCbv).
+    let mip_tex = dxil_srv_tex2d(0u32, 0u32, 0u32)
+    mip_tex.mip_guard = .Some(DxilMipGuard {
+        sampler: .Table { offset: 8u32, index: 0u32 }
+        level: .RootCbv { offset: 16u32, word: 2u32 }
+    })
+    let v7_rows: Vec<DxilBinding> = [
+        mip_tex
+        dxil_sampler_row(0u32, .Table { offset: 8u32, index: 0u32 }, .Unknown, .None)
+        DxilBinding {
+            class: .Cbv
+            space: 0u32
+            register: 0u32
+            kind: .ConstantBuffer { bytes: 32u32 }
+            binding: .Root { offset: 16u32 }
+            flags: 2u32
+            read: true
+        }
+    ]
+    let b8 = encode_native_bindings(.Fragment, .Dxil(v7_rows.clone()))
+    assert b8[0] == BINDING_TAG_DXIL_V7 && b8.len() == 1u64 + 8u64 + 3u64 * 54u64 + 22u64
+    let moff = 9u64 + 3u64 * 54u64
+    assert port_bytes.read_u32_le(b8, moff)? == 0u32 && b8[moff + 4] == 2u8
+    assert b8[moff + 13] == 1u8 && port_bytes.read_u32_le(b8, moff + 14)? == 16u32 && port_bytes.read_u32_le(b8, moff + 18)? == 2u32
+    assert decode_native_bindings(b8, .NativeDxil, .Fragment)? == .Dxil(v7_rows)
+
+    let mip_fix = dxil_srv_tex2d(0u32, 0u32, 0u32)
+    mip_fix.mip_guard = .Some(DxilMipGuard {
+        sampler: .StaticSampler { offset: 8u32, index: 0u32 }
+        level: .Fixed(3u32)
+    })
+    let v7_fix: Vec<DxilBinding> = [
+        mip_fix
+        dxil_sampler_row(0u32, .StaticSampler { offset: 8u32, index: 0u32 }, .Unknown, .None)
+    ]
+    let b8f = encode_native_bindings(.Fragment, .Dxil(v7_fix.clone()))
+    assert b8f[0] == BINDING_TAG_DXIL_V7 && b8f[9 + 2 * 54 + 13] == 0u8 && port_bytes.read_u32_le(b8f, 9 + 2 * 54 + 18)? == 3u32
+    assert decode_native_bindings(b8f, .NativeDxil, .Fragment)? == .Dxil(v7_fix)
+
+    // Tag 9 (DXIL_V8): 54*n + 13 + n bytes — single group 0 Zero predicate.
+    let g0 = DxilInactiveGuard { group: 0u32, offset: 0u32, index: 0u32, word: 1u32, predicate: .Zero }
+    let in_tex = dxil_srv_tex2d(0u32, 8u32, 0u32)
+    in_tex.inactive = .Some(g0)
+    let in_cbv = DxilBinding {
+        class: .Cbv
+        space: 0u32
+        register: 0u32
+        kind: .ConstantBuffer { bytes: 64u32 }
+        binding: .Table { offset: 0u32, index: 0u32 }
+        flags: 3u32
+        read: true
+    }
+    let v8_rows: Vec<DxilBinding> = [in_cbv.clone(), in_tex]
+    let b9 = encode_native_bindings(.Compute, .Dxil(v8_rows.clone()))
+    assert b9[0] == BINDING_TAG_DXIL_V8 && b9.len() == 1u64 + 8u64 + 2u64 * 55u64 + 13u64
+    let ioff = 9u64 + 2u64 * 54u64
+    assert port_bytes.read_u32_le(b9, ioff + 8)? == 1u32 && b9[ioff + 12] == 1u8 && b9[ioff + 13] == 0u8 && b9[ioff + 14] == 1u8
+    assert decode_native_bindings(b9, .NativeDxil, .Compute)? == .Dxil(v8_rows)
+
+    // Tag 10 (DXIL_INDEXED_RAW): 54 bytes/row — Raw param = 1.
+    let raw_idx_row = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: .Raw
+        binding: .Table { offset: 0u32, index: 0u32 }
+        count: .Some(4u32)
+        index_value: .Some(1u32)
+        guarded_raw: true
+        flags: 3u32
+        read: true
+    }
+    let b10 = encode_native_bindings(.Compute, .Dxil([raw_idx_row.clone()]))
+    assert b10[0] == BINDING_TAG_DXIL_INDEXED_RAW && b10.len() == 1u64 + 8u64 + 54u64
+    assert b10[9 + 12] == 11u8 && port_bytes.read_u32_le(b10, 9 + 13)? == 1u32
+    assert decode_native_bindings(b10, .NativeDxil, .Compute)? == .Dxil([raw_idx_row.clone()])
+    // Downgrading tag 10 -> tag 6 must reject guarded raw param=1.
+    let b10_bad = b10.clone()
+    b10_bad[0] = BINDING_TAG_DXIL_V5
+    assert (try decode_native_bindings(b10_bad, .NativeDxil, .Compute)).is_err()
+
+    // Tag 11 (DXIL_INDEXED_TEXTURE): 54 bytes/row — access bit 7 + uav bit 4.
+    let tex_idx_row = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: .Texture2d { component: 9u32 }
+        binding: .Table { offset: 0u32, index: 0u32 }
+        count: .Some(4u32)
+        index_value: .Some(2u32)
+        guarded_texture: true
+        flags: 3u32
+        read: true
+        sampled: true
+    }
+    let b11 = encode_native_bindings(.Compute, .Dxil([tex_idx_row.clone()]))
+    assert b11[0] == BINDING_TAG_DXIL_INDEXED_TEXTURE && b11.len() == 1u64 + 8u64 + 54u64
+    assert (b11[9 + 26] & 128u8) != 0u8 && (b11[9 + 40] & 16u8) != 0u8
+    assert decode_native_bindings(b11, .NativeDxil, .Compute)? == .Dxil([tex_idx_row.clone()])
+
+    // Tag 12 (DXIL_INACTIVE_GROUPS): 71 bytes/row — FloatZero + 2 distinct groups.
+    let ig0 = dxil_srv_tex2d(0u32, 8u32, 0u32)
+    ig0.inactive = .Some(DxilInactiveGuard { group: 0u32, offset: 0u32, index: 0u32, word: 0u32, predicate: .FloatZero })
+    let ig1 = dxil_srv_tex2d(1u32, 8u32, 1u32)
+    ig1.inactive = .Some(DxilInactiveGuard { group: 1u32, offset: 0u32, index: 0u32, word: 2u32, predicate: .Nonzero })
+    let v12_rows: Vec<DxilBinding> = [in_cbv, ig0, ig1]
+    let b12 = encode_native_bindings(.Compute, .Dxil(v12_rows.clone()))
+    assert b12[0] == BINDING_TAG_DXIL_INACTIVE_GROUPS && b12.len() == 1u64 + 8u64 + 3u64 * 71u64
+    let goff = 9u64 + 3u64 * 54u64
+    assert b12[goff] == 0u8 && b12[goff + 17] == 3u8 && b12[goff + 34] == 1u8
+    assert port_bytes.read_u32_le(b12, goff + 35)? == 1u32
+    assert decode_native_bindings(b12, .NativeDxil, .Compute)? == .Dxil(v12_rows)
+
+    // Tag 15 (DXIL_INDEXED_DRAW): 54 bytes/row — Vertex (3), Fragment (2), Mesh (1) in uav >> 5.
+    let draw_cases: [(ShaderStage, u8); 3] = [(.Vertex, 3u8), (.Fragment, 2u8), (.Mesh, 1u8)]
+    for dc in draw_cases {
+        let dr = tex_idx_row.clone()
+        dr.indexed_draw = .Some(dc.0)
+        let b15 = encode_native_bindings(dc.0, .Dxil([dr.clone()]))
+        assert b15[0] == BINDING_TAG_DXIL_INDEXED_DRAW && b15.len() == 1u64 + 8u64 + 54u64
+        assert (b15[9 + 40] >> 5u8) == dc.1
+        assert decode_native_bindings(b15, .NativeDxil, dc.0)? == .Dxil([dr])
+    }
+
+    // Tag 16 (NativeDxil -> DXIL_HEAP_LOD wrapper, kind 19).
+    let heap_img = DxilBinding {
+        class: .Srv
+        space: std.u32.MAX
+        register: std.u32.MAX
+        kind: .Texture2d { component: 9u32 }
+        binding: .Heap { index: 2u32 }
+        flags: 3u32
+        read: true
+        sampled: true
+        heap_lod_samplers: [1u32]
+    }
+    let heap_smp = dxil_sampler_row(0u32, .Heap { index: 5u32 }, .ImplicitGradient, .Some(false))
+    let b16_dx = encode_native_bindings(.Fragment, .Dxil([heap_img, heap_smp.clone()]))
+    assert b16_dx[0] == BINDING_TAG_DXIL_HEAP_LOD
+    let l16 = port_bytes.read_u64_le(b16_dx, 1u64)?
+    assert l16 == 8u64 + 8u64 + 8u64 && port_bytes.read_u32_le(b16_dx, 1 + 8 + 16)? == 1u32
+    assert port_bytes.read_u32_le(b16_dx, 1 + 8 + 20)? == ~1u32
+    assert b16_dx[9 + l16] == BINDING_TAG_DXIL_V3 && b16_dx[9 + l16 + 9 + 12] == 19u8
+    assert decode_native_bindings(b16_dx, .NativeDxil, .Fragment)? == .Dxil([
+        DxilBinding {
+            class: .Srv, space: std.u32.MAX, register: std.u32.MAX, kind: .Texture2d { component: 9u32 },
+            binding: .Heap { index: 2u32 }, flags: 3u32, read: true, sampled: true, heap_lod_samplers: [1u32]
+        }
+        heap_smp
+    ])
+
+    // Tag 17 (NativeDxil -> DXIL_CUBE_FILTER wrapper, kind 20).
+    let cube_img = DxilBinding {
+        class: .Srv
+        space: 0u32
+        register: 0u32
+        kind: .TextureCube { component: 9u32 }
+        binding: .Table { offset: 0u32, index: 0u32 }
+        flags: 3u32
+        read: true
+        sampled: true
+        cube_samplers: .Some([1u32])
+    }
+    let tbl_smp = dxil_sampler_row(0u32, .Table { offset: 8u32, index: 0u32 }, .ImplicitGradient, .Some(false))
+    let b17_dx = encode_native_bindings(.Fragment, .Dxil([cube_img.clone(), tbl_smp.clone()]))
+    assert b17_dx[0] == BINDING_TAG_DXIL_CUBE_FILTER
+    let l17 = port_bytes.read_u64_le(b17_dx, 1u64)?
+    assert b17_dx[9 + l17 + 9 + 12] == 20u8 && port_bytes.read_u32_le(b17_dx, 9 + l17 + 9 + 13)? == 5u32
+    assert decode_native_bindings(b17_dx, .NativeDxil, .Fragment)? == .Dxil([cube_img, tbl_smp.clone()])
+
+    // Tag 18 (NativeDxil -> DXIL_VIEW_LOD wrapper, kind 21).
+    let view_img = dxil_srv_tex2d(0u32, 0u32, 0u32)
+    view_img.heap_lod_samplers = [1u32]
+    let b18_dx = encode_native_bindings(.Fragment, .Dxil([view_img.clone(), tbl_smp.clone()]))
+    assert b18_dx[0] == BINDING_TAG_DXIL_VIEW_LOD
+    let l18 = port_bytes.read_u64_le(b18_dx, 1u64)?
+    assert b18_dx[9 + l18 + 9 + 12] == 21u8
+    assert decode_native_bindings(b18_dx, .NativeDxil, .Fragment)? == .Dxil([view_img, tbl_smp.clone()])
+
+    // Tag 19 (NativeDxil -> DXIL_PACKED_FILTER wrapper, kind 22, float16_filter + fractional_lod + stage echo).
+    let pk_img = dxil_srv_tex2d(0u32, 0u32, 0u32)
+    pk_img.heap_lod_samplers = [1u32]
+    pk_img.packed_samplers = .Some([1u32])
+    pk_img.float16_filter = true
+    pk_img.fractional_lod = true
+    let b19_dx = encode_native_bindings(.Compute, .Dxil([pk_img.clone(), tbl_smp.clone()]))
+    assert b19_dx[0] == BINDING_TAG_DXIL_PACKED_FILTER
+    let l19 = port_bytes.read_u64_le(b19_dx, 1u64)?
+    let expected_pk_param: u32 = 2u32 | (9u32 << 4u32) | (1u32 << 8u32) | (8u32 << 9u32) | (1u32 << 30u32) | (1u32 << 31u32)
+    assert b19_dx[9 + l19 + 9 + 12] == 22u8 && port_bytes.read_u32_le(b19_dx, 9 + l19 + 9 + 13)? == expected_pk_param
+    assert port_bytes.read_u32_le(b19_dx, 1 + 8 + 16)? == ~expected_pk_param
+    assert decode_native_bindings(b19_dx, .NativeDxil, .Compute)? == .Dxil([pk_img, tbl_smp])
+    // Wrong stage rejects fractional_lod stage echo.
+    assert (try decode_native_bindings(b19_dx, .NativeDxil, .Fragment)).is_err()
+
+    // Tag 20 (NativeDxil -> DXIL_INDEXED_HEAP, loc_tag = 6, Texture3d unbounded on Heap 0).
+    let ih_img = DxilBinding {
+        class: .Srv
+        space: std.u32.MAX
+        register: std.u32.MAX
+        kind: .Texture3d { component: 9u32 }
+        binding: .Heap { index: 0u32 }
+        count: .None
+        index_value: .Some(0u32)
+        guarded_texture: true
+        flags: 3u32
+        read: true
+        texel_load: true
+    }
+    let b20_dx = encode_native_bindings(.Compute, .Dxil([ih_img.clone()]))
+    assert b20_dx[0] == BINDING_TAG_DXIL_INDEXED_HEAP && b20_dx.len() == 1u64 + 8u64 + 54u64
+    assert b20_dx[9 + 17] == 6u8 // GUARDED_HEAP_LOCATION
+    assert decode_native_bindings(b20_dx, .NativeDxil, .Compute)? == .Dxil([ih_img])
+    assert (try decode_native_bindings(b20_dx, .NativeDxil, .Fragment)).is_err()
+
+    // Tag 16 (Naga -> VULKAN_V1) + validate_vulkan_artifact in AW2SHC04.
+    let tools_h = Hash128.from_u64(0x99)
+    let vk_ns = recorded_native_namespace("build-1", tools_h)
+    let vk_mtlb = make_test_mtlb(.MacOS, 27, 0, "main0", 2)
+    let vk_orig = hash128(b"spirv-bytes")
+    let vk_opts = VulkanStageOptions { entry: "main", specialization: [VulkanSpecEntry { spec_id: 0u32, bits: 42u32 }], optimize: true, flip_y: false, point_size: false }
+    let vk_key = vulkan_request_key(vk_ns, vk_orig, .Compute, vk_opts)
+    let vk1_meta = VulkanStageMetadata {
+        build: .Some(VulkanBuild {
+            ns: vk_ns.clone()
+            compiler: "build-1"
+            tools_hash: tools_h
+            target: "macos-27.0"
+            library_hash: hash128(vk_mtlb)
+        })
+        original_hash: vk_orig
+        entry: "main"
+        specialization: [VulkanSpecEntry { spec_id: 0u32, bits: 42u32 }]
+        flags: VULKAN_FLAG_OPTIMIZE
+        resources: [VulkanResourceBinding { set: 0u32, binding: 0u32, kind: .Buffer, slot: 0u8, writable: true, min_bytes: 16u32 }]
+        push_constant_size: .Some(16u32)
+        workgroup_size: [8u32, 1u32, 1u32]
+        max_buffer_slot: .Some(0u8)
+    }
+    let b16_vk = encode_native_bindings(.Compute, .Vulkan(Box.new(vk1_meta.clone())))
+    assert b16_vk[0] == BINDING_TAG_VULKAN_V1
+    assert decode_native_bindings(b16_vk, .Naga, .Compute)? == .Vulkan(Box.new(vk1_meta.clone()))
+    let vk_shader = CompiledShader {
+        producer: .Naga
+        native_bindings: .Some(.Vulkan(Box.new(vk1_meta)))
+        metallib: vk_mtlb.clone()
+        function_name: "main0"
+        stage: .Compute
+        reflection: ShaderReflection {
+            stage: .Compute
+            function_name: "main0"
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: .Compute { threadgroup_size: [8u32, 1u32, 1u32] }
+            json: "{}"
+        }
+        key: vk_key
+    }
+    assert decode_aw2s(encode_aw2s(vk_shader))? == vk_shader
+    assert native_binding_hash(vk_shader) == .Some(hash128(b16_vk))
+
+    // Tag 17 (Naga -> VULKAN_V2) with extensions & JSON validation.
+    let vk2_meta = VulkanStageMetadata {
+        build: .Some(VulkanBuild {
+            ns: vk_ns.clone()
+            compiler: "build-1"
+            tools_hash: tools_h
+            target: "macos-27.0"
+            library_hash: hash128(vk_mtlb)
+        })
+        original_hash: vk_orig
+        entry: "main"
+        flags: VULKAN_FLAG_OPTIMIZE
+        resources: [VulkanResourceBinding { set: 0u32, binding: 0u32, kind: .AccelerationStructure, slot: 0u8 }]
+        sizes_words: 4u32
+        workgroup_size: [8u32, 1u32, 1u32]
+        max_buffer_slot: .Some(1u8)
+        physical_storage_buffer: true
+        descriptor_arrays_json: .Some("{\"tables\":[{\"buffer\":1,\"lengths\":{\"size_word\":0}}],\"non_uniform_ids\":[]}")
+        ray_query_json: .Some("{\"layout\":\"static_tlas64\",\"descriptors\":[{\"buffer\":0}]}")
+        sparse_images_json: .Some("{\"residency\":\"native-metal-tiles\",\"nonresident\":\"non-strict\",\"code\":\"32-bit-zero-resident-one-miss\",\"images\":[{\"set\":1,\"binding\":0,\"texture\":0,\"sampler_set\":1,\"sampler_binding\":1,\"sampler\":0}]}")
+    }
+    let b17_vk = encode_native_bindings(.Compute, .Vulkan(Box.new(vk2_meta.clone())))
+    assert b17_vk[0] == BINDING_TAG_VULKAN_V2
+    assert decode_native_bindings(b17_vk, .Naga, .Compute)? == .Vulkan(Box.new(vk2_meta))
+    // Invalid ray_query layout must reject.
+    let vk2_bad = VulkanStageMetadata {
+        original_hash: vk_orig
+        entry: "main"
+        workgroup_size: [1u32, 1u32, 1u32]
+        ray_query_json: .Some("{\"layout\":\"bad\",\"descriptors\":[]}")
+    }
+    assert (try decode_native_bindings(encode_native_bindings(.Compute, .Vulkan(Box.new(vk2_bad))), .Naga, .Compute)).is_err()
+
+    // Tag 18 (Naga -> VULKAN_PROGRAM_V1) + validate_vulkan_program_artifact in AW2SHC04.
+    let req_h = Hash128.from_u64(0x1818)
+    let prog_kind = VulkanProgramKind.Tessellation
+    let prog_stage = prog_kind.artifact_stage()
+    let prog_mtlb = make_test_mtlb(.MacOS, 27, 0, "vs_main", 0)
+    let prog_key = vulkan_program_key(vk_ns, prog_kind, req_h)
+    let prog_meta = VulkanProgramMetadata {
+        build: .Some(VulkanBuild {
+            ns: vk_ns
+            compiler: "build-1"
+            tools_hash: tools_h
+            target: "macos-27.0"
+            library_hash: hash128(prog_mtlb)
+        })
+        kind: prog_kind
+        request_hash: req_h
+        functions_json: "[\"vs_main\",\"fs_main\"]"
+        interface_json: "{}"
+    }
+    let b18_vk = encode_native_bindings(prog_stage, .VulkanProgram(Box.new(prog_meta.clone())))
+    assert b18_vk[0] == BINDING_TAG_VULKAN_PROGRAM_V1
+    assert decode_native_bindings(b18_vk, .Naga, prog_stage)? == .VulkanProgram(Box.new(prog_meta))
+    let prog_shader = CompiledShader {
+        producer: .Naga
+        native_bindings: .Some(.VulkanProgram(Box.new(VulkanProgramMetadata {
+            build: .Some(VulkanBuild {
+                ns: recorded_native_namespace("build-1", tools_h)
+                compiler: "build-1"
+                tools_hash: tools_h
+                target: "macos-27.0"
+                library_hash: hash128(prog_mtlb)
+            })
+            kind: prog_kind
+            request_hash: req_h
+            functions_json: "[\"vs_main\",\"fs_main\"]"
+            interface_json: "{}"
+        })))
+        metallib: prog_mtlb
+        function_name: "vs_main"
+        stage: prog_stage
+        reflection: ShaderReflection {
+            stage: prog_stage
+            function_name: "vs_main"
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: .None
+            json: "{}"
+        }
+        key: prog_key
+    }
+    assert decode_aw2s(encode_aw2s(prog_shader))? == prog_shader
 }

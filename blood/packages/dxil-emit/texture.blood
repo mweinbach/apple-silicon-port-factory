@@ -432,7 +432,7 @@ priv fn emit_texture_op(
         emit_atomic_texture_load_store(mut out, shader, inst, r, op)?
         return
     }
-    let is_implicit = op == 60u32 || op == 61u32 || op == 64u32 || op == 81u32
+    let is_implicit = op == 60u32 || op == 61u32 || op == 64u32
     if is_implicit {
         let is_ps = if shader.geometry.is_none() && shader.graphics is .Some(g) { !g.vertex } else { false }
         if !is_ps {
@@ -468,8 +468,6 @@ priv fn emit_texture_op(
     if inst.result is .Some(id) {
         if op == 72u32 {
             out.push_str("    v$id = uint4(0u);\n")
-        } else if op == 81u32 {
-            out.push_str("    v$id = 0.0f;\n")
         } else {
             out.push_str("    v$id = $vec_ty(0);\n")
         }
@@ -563,39 +561,6 @@ priv fn emit_texture_op(
             _ => fail .Invalid("gather channel out of range")
         }
         out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args, component::$ch));\n")
-    } else if op == 74u32 {
-        if !r.kind.supports_depth() || !r.comparison {
-            fail .Unsupported("textureGatherCmp requires a comparison depth view")
-        }
-        let .Some(id) = inst.result else { fail .Invalid("textureGatherCmp missing result") }
-        let sidx = lookup_resource_idx(plan, a[1])?
-        let smp_slot = table_expr(plan.access[sidx], "PFSampler")?
-        let compat = cfg.is_compat()
-        let cmp_val = value_str(shader, a[9])?
-        let coords = fmt_sample_spatial(sh, shader, a[2..6])?
-        if sh.array {
-            coords.push(", ${fmt_sample_layer(sh, shader, a[2..6], compat, mut st)?}")
-        }
-        let off_suffix: str = if static_gather_offset(shader, inst) is .Some((ox, oy)) {
-            if ox == 0i32 && oy == 0i32 { "" } else { ", int2($ox, $oy)" }
-        } else {
-            fail .Unsupported("textureGatherCmp dynamic offset")
-        }
-        out.push_str("      v$id = t.tex.gather_compare($smp_slot.state, $coords, $cmp_val$off_suffix);\n")
-    } else if op == 81u32 {
-        if a.len() < 6u64 { fail .Invalid("calculateLOD expects 6 operands") }
-        let .Some(id) = inst.result else { fail .Invalid("calculateLOD missing result") }
-        let sidx = lookup_resource_idx(plan, a[1])?
-        let smp_slot = table_expr(plan.access[sidx], "PFSampler")?
-        let sp = fmt_sample_spatial(sh, shader, a[2..5])?
-        let clamped_id = a[5]
-        if (try shader.uint(clamped_id)) is .Ok(cv) {
-            let fn_name = if cv != 0u32 { "calculate_clamped_lod" } else { "calculate_unclamped_lod" }
-            out.push_str("      v$id = t.tex.$fn_name($smp_slot.state, $sp);\n")
-        } else {
-            let cstr = value_str(shader, clamped_id)?
-            out.push_str("      v$id = ($cstr) ? t.tex.calculate_clamped_lod($smp_slot.state, $sp) : t.tex.calculate_unclamped_lod($smp_slot.state, $sp);\n")
-        }
     } else {
         fail .Unsupported("texture opcode $op")
     }

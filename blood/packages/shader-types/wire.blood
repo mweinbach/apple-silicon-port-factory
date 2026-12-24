@@ -1244,52 +1244,6 @@ pub fn get_sm13_metadata(mut r: port_bytes.Reader) -> Sm13StageMetadata fails { 
 
 // ---- `.aw2s` (v2/v3/v4) and `.aw2e` (v3) cache entry codecs ----
 
-priv fn raw_tag_allowed_for_producer(tag: u8, producer: ShaderProducer) -> bool {
-    match producer {
-        .NativeDxil => (tag >= 1u8 && tag <= 12u8 && tag != 2u8) || (tag >= 15u8 && tag <= 20u8)
-        .NativeDxbc => tag == 2u8
-        .Naga => tag == BINDING_TAG_VULKAN_V1 || tag == BINDING_TAG_VULKAN_V2 || tag == BINDING_TAG_VULKAN_PROGRAM_V1
-        _ => false
-    }
-}
-
-priv fn put_native_bindings(mut w: std.bytes.Bytes, b: NativeBindings) {
-    match b {
-        .Sm13(meta) => {
-            w.push_byte(BINDING_TAG_SM13_V1)
-            put_sm13_metadata(mut w, meta.view())
-        }
-        .OpenGl(meta) => {
-            w.push_byte(BINDING_TAG_OPENGL_V1)
-            put_opengl_metadata(mut w, meta.view())
-        }
-        .Raw { tag, payload } => {
-            w.push_byte(tag)
-            w.push_bytes(payload)
-        }
-    }
-}
-
-priv fn get_native_bindings(mut r: port_bytes.Reader, producer: ShaderProducer) -> NativeBindings fails { ShaderError } {
-    let tag = wire_u8(mut r)?
-    if tag == BINDING_TAG_SM13_V1 && producer == .NativeSm13 {
-        return .Sm13(Box.new(get_sm13_metadata(mut r)?))
-    }
-    if tag == BINDING_TAG_OPENGL_V1 && producer == .Naga {
-        return .OpenGl(Box.new(get_opengl_metadata(mut r)?))
-    }
-    if !raw_tag_allowed_for_producer(tag, producer) {
-        fail wire_bad("binding producer")
-    }
-    let rem = r.remaining()
-    let slice = try { r.take(rem)? } catch { _ => fail wire_bad("truncated") }
-    let payload: Vec<u8> = Vec.with_capacity(rem)
-    for i in 0u64..slice.len() {
-        payload.push(slice[i])
-    }
-    .Raw { tag, payload }
-}
-
 /// Encode a `CompiledShader` as a `.aw2s` v3 or v4 cache entry (with trailing `hash128`).
 pub fn encode_shader_entry(s: CompiledShader) -> Vec<u8> {
     let cap = s.metallib.len() + s.reflection.json.len() + 512
@@ -1306,7 +1260,7 @@ pub fn encode_shader_entry(s: CompiledShader) -> Vec<u8> {
     put_reflection(mut w, s.reflection)
     put_bytes(mut w, s.metallib)
     if s.native_bindings is .Some(b) {
-        put_native_bindings(mut w, b)
+        put_native_bindings(mut w, s.stage, b)
     }
     let digest = hash128(w.view_of())
     digest.append_le(mut w)
@@ -1343,7 +1297,7 @@ pub fn decode_shader_entry(bytes: [u8], key: Hash128) -> CompiledShader fails { 
     let reflection = get_reflection(mut r)?
     let metallib = wire_bytes_vec(mut r)?
     let native_bindings: Option<NativeBindings> = if version != 2u8 && !r.is_empty() {
-        .Some(get_native_bindings(mut r, producer)?)
+        .Some(get_native_bindings(mut r, producer, stage)?)
     } else {
         .None
     }
@@ -1358,21 +1312,49 @@ pub fn decode_shader_entry(bytes: [u8], key: Hash128) -> CompiledShader fails { 
     {
         fail wire_bad("standalone fragment adaptations require a native DXIL pixel shader")
     }
+    let shader = CompiledShader { producer, native_bindings, metallib, function_name, stage, reflection, key }
     if version != 2u8 {
-        let partner = reflection.info.standalone_ordered_inputs().is_some()
+        let ordered = false
+        if shader.native_bindings is .Some(.Dxil(rows)) {
+            dxil_check_shader_entry(shader, rows.view_of())?
+            for a in rows {
+                if a.raster_ordered {
+                    ordered = true
+                    break
+                }
+            }
+        }
+        let partner = shader.reflection.info.standalone_ordered_inputs().is_some()
         let names_entry = producer == .NativeDxil
-            && (function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY
-                || reflection.function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY)
-        if partner != names_entry || (partner && function_name != STANDALONE_ORDERED_FRAGMENT_ENTRY) {
-            fail wire_bad("standalone ordered entry requires its exact ABI")
+            && (shader.function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY
+                || shader.reflection.function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY)
+        if partner != names_entry
+            || (partner && (!ordered || shader.function_name != STANDALONE_ORDERED_FRAGMENT_ENTRY))
+        {
+            fail wire_bad("standalone ordered entry requires its exact ABI and ordered DXIL bindings")
+        }
+        if ordered
+            && (shader.stage != .Fragment
+                || shader.reflection.stage != .Fragment
+                || !(shader.reflection.info is .LinkedFragment { .. }
+                    | .StandaloneFragment { .. }
+                    | .OrderedStandaloneFragment { .. }
+                    | .Fragment { .. }))
+        {
+            fail wire_bad("ordered bindings require native fragment reflection")
         }
     }
-    let shader = CompiledShader { producer, native_bindings, metallib, function_name, stage, reflection, key }
     if version != 2u8 && producer == .NativeSm13 {
         shader.validate_sm13()?
     }
     if version != 2u8 && (shader.native_bindings is .Some(.OpenGl(_))) {
         let _ = shader.validate_opengl_artifact()?
+    }
+    if version != 2u8 && (shader.native_bindings is .Some(.Vulkan(_))) {
+        let _ = shader.validate_vulkan_artifact()?
+    }
+    if version != 2u8 && (shader.native_bindings is .Some(.VulkanProgram(_))) {
+        let _ = shader.validate_vulkan_program_artifact()?
     }
     shader
 }

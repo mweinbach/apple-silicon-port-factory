@@ -91,10 +91,10 @@ test "wave lane queries and votes lower with minimal stage flags" {
 
     let r_first = lower_wave_op(cfg, .IsFirstLane, mut flags)?
     assert r_first.opcode == 110u32
-    assert r_first.expr == "simd_is_first()"
+    assert r_first.expr == "(pf_lane_idx == simd_broadcast_first(pf_lane_idx))"
     assert r_first.result_type == .Scalar(.Bool)
     assert !r_first.needs_helper_guard
-    assert !flags.needs_lane_index && !flags.needs_lane_count
+    assert flags.needs_lane_index && !flags.needs_lane_count
     assert emit_preamble(flags, false)?.is_empty()
 
     let r_any = lower_wave_op(cfg, .AnyTrue { cond: "c0" }, mut flags)?
@@ -162,15 +162,16 @@ test "wave shuffle broadcast reductions bits prefix and quad ops" {
     let flags = StageInputFlags.none()
 
     assert lower_wave_op(cfg, .ReadLaneAt { value: "b", lane: "l", ty: .Bool }, mut flags)?.expr
-        == "bool(simd_shuffle(uint(b), ushort(l)))"
+        == "bool(simd_shuffle(uint(b), pf_wave_clamp_lane(uint(l), pf_lane_idx, pf_lane_cnt)))"
     assert lower_wave_op(cfg, .ReadLaneAt { value: "f", lane: "l", ty: .F32 }, mut flags)?.expr
-        == "simd_shuffle(f, ushort(l))"
+        == "as_type<float>(simd_shuffle(as_type<uint>(f), pf_wave_clamp_lane(uint(l), pf_lane_idx, pf_lane_cnt)))"
     assert lower_wave_op(cfg, .ReadLaneAt { value: "h", lane: "l", ty: .F16 }, mut flags)?.expr
-        == "simd_shuffle(h, ushort(l))"
+        == "as_type<half>(simd_shuffle(as_type<ushort>(h), pf_wave_clamp_lane(uint(l), pf_lane_idx, pf_lane_cnt)))"
     assert lower_wave_op(cfg, .ReadLaneAt { value: "s", lane: "l", ty: .I32 }, mut flags)?.expr
-        == "simd_shuffle(as_type<int>(s), ushort(l))"
+        == "simd_shuffle(as_type<int>(s), pf_wave_clamp_lane(uint(l), pf_lane_idx, pf_lane_cnt))"
     assert lower_wave_op(cfg, .ReadLaneAt { value: "u", lane: "l", ty: .U32 }, mut flags)?.expr
-        == "simd_shuffle(as_type<uint>(u), ushort(l))"
+        == "simd_shuffle(as_type<uint>(u), pf_wave_clamp_lane(uint(l), pf_lane_idx, pf_lane_cnt))"
+    assert flags.needs_read_lane_at_helper && flags.needs_lane_index && flags.needs_lane_count
 
     assert lower_wave_op(cfg, .ReadLaneFirst { value: "b", ty: .Bool }, mut flags)?.expr
         == "bool(simd_broadcast_first(uint(b)))"
@@ -187,37 +188,58 @@ test "wave shuffle broadcast reductions bits prefix and quad ops" {
         == "simd_max(as_type<uint>(v))"
     assert lower_wave_op(cfg, .ActiveOp { value: "f", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr
         == "simd_sum(f)"
+    assert lower_wave_op(cfg, .ActiveOp { value: "f", ty: .F32, op: .Min, sign: .Signed }, mut flags)?.expr
+        == "pf_wave_fmin(float(f))"
     assert lower_wave_op(cfg, .ActiveOp { value: "h", ty: .F16, op: .Max, sign: .Signed }, mut flags)?.expr
-        == "simd_max(h)"
+        == "pf_wave_fmax(half(h))"
+    assert flags.needs_fp_extreme_helper
 
     assert lower_wave_op(cfg, .ActiveBit { value: "v", ty: .U32, op: .And }, mut flags)?.expr == "simd_and(as_type<uint>(v))"
     assert lower_wave_op(cfg, .ActiveBit { value: "v", ty: .I32, op: .Or }, mut flags)?.expr == "simd_or(as_type<int>(v))"
     assert lower_wave_op(cfg, .ActiveBit { value: "v", ty: .U32, op: .Xor }, mut flags)?.expr == "simd_xor(as_type<uint>(v))"
 
     assert lower_wave_op(cfg, .PrefixOp { value: "f", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr
-        == "simd_prefix_exclusive_sum(f)"
+        == "pf_wave_prefix_fsum(float(f), pf_lane_idx)"
+    assert lower_wave_op(cfg, .PrefixOp { value: "h", ty: .F16, op: .Sum, sign: .Signed }, mut flags)?.expr
+        == "pf_wave_prefix_fsum(half(h), pf_lane_idx)"
+    assert flags.needs_prefix_sum_fp_helper
     assert lower_wave_op(cfg, .PrefixOp { value: "v", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr
         == "simd_prefix_exclusive_product(as_type<uint>(v))"
     assert lower_wave_op(cfg, .PrefixOp { value: "v", ty: .I32, op: .Sum, sign: .Signed }, mut flags)?.expr
         == "as_type<int>(simd_prefix_exclusive_sum(as_type<uint>(v)))"
 
+    // Default compute config (`threads = [0, 0, 0]`) uses native quadgroup shuffles with clamped lanes.
     assert lower_wave_op(cfg, .QuadReadLaneAt { value: "f", lane: "2u", lane_const: .Some(2u32), ty: .F32 }, mut flags)?.expr
-        == "quad_shuffle(f, ushort(2u))"
+        == "as_type<float>(quad_shuffle(as_type<uint>(f), pf_quad_clamp_lane_native(uint(2u), pf_q_lane)))"
     assert lower_wave_op(cfg, .QuadReadLaneAt { value: "b", lane: "1u", lane_const: .Some(1u32), ty: .Bool }, mut flags)?.expr
-        == "bool(quad_shuffle(uint(b), ushort(1u)))"
+        == "bool(quad_shuffle(uint(b), pf_quad_clamp_lane_native(uint(1u), pf_q_lane)))"
     assert lower_wave_op(cfg, .QuadOp { value: "f", ty: .F32, dir: .ReadAcrossX }, mut flags)?.expr
-        == "quad_shuffle_xor(f, ushort(1u))"
+        == "as_type<float>(quad_shuffle(as_type<uint>(f), pf_quad_clamp_lane_native(pf_q_lane ^ 1u, pf_q_lane)))"
     assert lower_wave_op(cfg, .QuadOp { value: "f", ty: .F32, dir: .ReadAcrossY }, mut flags)?.expr
-        == "quad_shuffle_xor(f, ushort(2u))"
+        == "as_type<float>(quad_shuffle(as_type<uint>(f), pf_quad_clamp_lane_native(pf_q_lane ^ 2u, pf_q_lane)))"
     assert lower_wave_op(cfg, .QuadOp { value: "b", ty: .Bool, dir: .ReadAcrossDiagonal }, mut flags)?.expr
-        == "bool(quad_shuffle_xor(uint(b), ushort(3u)))"
+        == "bool(quad_shuffle(uint(b), pf_quad_clamp_lane_native(pf_q_lane ^ 3u, pf_q_lane)))"
+    assert flags.needs_quad_clamp_native_helper && flags.needs_quad_lane_index
 
-    // Fragment helper-lane guard applies to collective wave ops, not lane index/count or quad ops.
+    // Full-wave compute config (`threads = [32, 1, 1]`) lowers quad ops via SIMD shuffles with clamped lanes.
+    let fw_cfg = WaveConfig.for_shader(.Compute, [32u32, 1u32, 1u32], 7u8)
+    let fw_flags = StageInputFlags.none()
+    assert lower_wave_op(fw_cfg, .QuadReadLaneAt { value: "u", lane: "2u", lane_const: .Some(2u32), ty: .U32 }, mut fw_flags)?.expr
+        == "simd_shuffle(as_type<uint>(u), pf_quad_clamp_lane_simd(uint(2u), pf_lane_idx))"
+    assert lower_wave_op(fw_cfg, .QuadOp { value: "u", ty: .U32, dir: .ReadAcrossY }, mut fw_flags)?.expr
+        == "simd_shuffle(as_type<uint>(u), pf_quad_clamp_lane_simd((pf_lane_idx & 3u) ^ 2u, pf_lane_idx))"
+    assert lower_wave_op(fw_cfg, .QuadVote { cond: "c", all: false }, mut fw_flags)?.expr
+        == "pf_quad_any_simd(c, pf_lane_idx)"
+    assert lower_wave_op(fw_cfg, .QuadVote { cond: "c", all: true }, mut fw_flags)?.expr
+        == "!(pf_quad_any_simd(!(c), pf_lane_idx))"
+    assert fw_flags.needs_quad_clamp_simd_helper && fw_flags.needs_quad_vote_simd_helper && fw_flags.needs_lane_index && !fw_flags.needs_quad_lane_index
+
+    // Fragment helper-lane guard applies to collective wave ops, not lane index/count, IsHelperLane, or quad ops.
     let fcfg = WaveConfig.for_stage(.Fragment)
     let ff = StageInputFlags.none()
     let f_first = lower_wave_op(fcfg, .IsFirstLane, mut ff)?
     assert f_first.needs_helper_guard
-    assert format_wave_assign("v0", f_first)? == "v0 = false; if (!simd_is_helper_thread()) { v0 = simd_is_first(); }"
+    assert format_wave_assign("v0", f_first)? == "v0 = false; if (!simd_is_helper_thread()) { v0 = (pf_lane_idx == simd_broadcast_first(pf_lane_idx)); }"
     let f_idx = lower_wave_op(fcfg, .GetLaneIndex, mut ff)?
     assert !f_idx.needs_helper_guard
     assert format_wave_assign("v1", f_idx)? == "v1 = pf_lane_idx;"
@@ -260,7 +282,8 @@ test "wave validation rejects unsupported widths stages types and opcodes" {
     assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Hull), .QuadReadLaneAt { value: "x", lane: "0u", lane_const: .Some(0u32), ty: .F32 }, mut flags), "hull quadReadLaneAt")
 
     // Mesh wave op allowed.
-    assert lower_wave_op(WaveConfig.for_stage(.Mesh), .IsFirstLane, mut flags)?.expr == "simd_is_first()"
+    assert lower_wave_op(WaveConfig.for_stage(.Mesh), .IsFirstLane, mut flags)?.expr
+        == "(pf_lane_idx == simd_broadcast_first(pf_lane_idx))"
 
     // Include helper lanes rejected on Fragment.
     let inc = WaveConfig { stage: .Fragment, lane_width: 32u32, include_helper_lanes: true }
@@ -279,13 +302,53 @@ test "wave validation rejects unsupported widths stages types and opcodes" {
     assert_unsupported(try lower_wave_op(cs, .PrefixOp { value: "v", ty: .U32, op: .Min, sign: .Unsigned }, mut flags), "prefix Min")
     assert_unsupported(try lower_wave_op(cs, .PrefixOp { value: "v", ty: .U32, op: .Max, sign: .Signed }, mut flags), "prefix Max")
     assert_invalid(try lower_wave_op(cs, .QuadReadLaneAt { value: "x", lane: "4u", lane_const: .Some(4u32), ty: .U32 }, mut flags), "quad lane 4")
-    assert_unsupported(try lower_wave_op(cs, .Match { value: "x", ty: .U32 }, mut flags), "waveMatch")
-    assert_unsupported(try lower_wave_op(cs, .MultiPrefixOp { value: "x", ty: .U32 }, mut flags), "waveMultiPrefixOp")
-    assert_unsupported(try lower_wave_op(cs, .MultiPrefixBitCount { cond: "c" }, mut flags), "waveMultiPrefixBitCount")
-    assert_unsupported(try lower_wave_op(cs, .QuadVote { cond: "c", all: false }, mut flags), "quadVote")
+
+    // Partitioned wave ops (165-167), IsHelperLane (221), and QuadVote (222) validation + lowering.
+    let cs64 = WaveConfig.for_shader(.Compute, [32u32, 1u32, 1u32], 4u8)
+    let cs66 = WaveConfig.for_shader(.Compute, [32u32, 1u32, 1u32], 6u8)
+    let ps65 = WaveConfig.for_shader(.Fragment, [0u32, 0u32, 0u32], 5u8)
+    let ps66 = WaveConfig.for_shader(.Fragment, [0u32, 0u32, 0u32], 6u8)
+    let ps67 = WaveConfig.for_shader(.Fragment, [0u32, 0u32, 0u32], 7u8)
+    assert_invalid(try lower_wave_op(cs64, .Match { value: "x", ty: .U32 }, mut flags), "waveMatch SM 6.4")
+    assert_invalid(try lower_wave_op(cs, .Match { value: "b", ty: .Bool }, mut flags), "waveMatch bool")
+    assert_unsupported(try lower_wave_op(cs, .Match { value: "f", ty: .F32 }, mut flags), "waveMatch f32")
+    assert_unsupported(try lower_wave_op(cs, .Match { value: "h", ty: .F16 }, mut flags), "waveMatch f16")
+    assert_invalid(try lower_wave_op(cs64, .MultiPrefixOp { value: "x", mask_lo: "m0", mask_hi: "m1", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags), "multiPrefix SM 6.4")
+    assert_invalid(try lower_wave_op(cs, .MultiPrefixOp { value: "b", mask_lo: "m0", mask_hi: "m1", ty: .Bool, op: .Sum, sign: .Unsigned }, mut flags), "multiPrefix bool")
+    assert_invalid(try lower_wave_op(cs, .MultiPrefixOp { value: "f", mask_lo: "m0", mask_hi: "m1", ty: .F32, op: .Sum, sign: .Unsigned }, mut flags), "multiPrefix f32 unsigned")
+    assert_invalid(try lower_wave_op(cs, .MultiPrefixOp { value: "f", mask_lo: "m0", mask_hi: "m1", ty: .F32, op: .And, sign: .Signed }, mut flags), "multiPrefix f32 and")
+    assert_invalid(try lower_wave_op(cs64, .MultiPrefixBitCount { cond: "c", mask_lo: "m0", mask_hi: "m1" }, mut flags), "multiPrefixBitCount SM 6.4")
+    assert_invalid(try lower_wave_op(cs, .IsHelperLane, mut flags), "isHelperLane CS")
+    assert_invalid(try lower_wave_op(ps65, .IsHelperLane, mut flags), "isHelperLane SM 6.5")
+    assert_invalid(try lower_wave_op(cs66, .QuadVote { cond: "c", all: false }, mut flags), "quadVote SM 6.6")
+
+    let pf_hl = StageInputFlags.none()
+    let hl = lower_wave_op(ps66, .IsHelperLane, mut pf_hl)?
+    assert hl.opcode == 221u32 && hl.expr == "simd_is_helper_thread()" && !hl.needs_helper_guard
+    assert !pf_hl.needs_lane_index && !pf_hl.needs_lane_count && !pf_hl.needs_quad_lane_index
+    let qv_ps = lower_wave_op(ps67, .QuadVote { cond: "c", all: true }, mut pf_hl)?
+    assert qv_ps.opcode == 222u32 && qv_ps.expr == "!(quad_any(!(c)))" && !qv_ps.needs_helper_guard
+
+    let pm_flags = StageInputFlags.none()
+    assert lower_wave_op(cs66, .Match { value: "x", ty: .U32 }, mut pm_flags)?.expr
+        == "pf_wave_match_u32(as_type<uint>(x), pf_lane_cnt)"
+    assert lower_wave_op(cs66, .MultiPrefixOp { value: "x", mask_lo: "m0", mask_hi: "m1", ty: .I32, op: .Xor, sign: .Signed }, mut pm_flags)?.expr
+        == "as_type<int>(pf_wave_multi_prefix_u32(as_type<uint>(x), uint(m0), uint(m1), pf_lane_idx, pf_lane_cnt, 3u))"
+    assert lower_wave_op(cs66, .MultiPrefixOp { value: "f", mask_lo: "m0", mask_hi: "m1", ty: .F32, op: .Sum, sign: .Signed }, mut pm_flags)?.expr
+        == "pf_wave_multi_prefix_f32(float(f), uint(m0), uint(m1), pf_lane_idx, pf_lane_cnt, false)"
+    assert lower_wave_op(cs66, .MultiPrefixOp { value: "h", mask_lo: "m0", mask_hi: "m1", ty: .F16, op: .Product, sign: .Signed }, mut pm_flags)?.expr
+        == "pf_wave_multi_prefix_f16(half(h), uint(m0), uint(m1), pf_lane_idx, pf_lane_cnt, true)"
+    assert lower_wave_op(cs66, .MultiPrefixBitCount { cond: "c", mask_lo: "m0", mask_hi: "m1" }, mut pm_flags)?.expr
+        == "pf_wave_multi_prefix_bit_count(c, uint(m0), uint(m1), pf_lane_idx)"
+    let pm_pre = emit_preamble(pm_flags, true)?
+    assert pm_pre.contains("pf_wave_match_u32") && pm_pre.contains("pf_wave_multi_prefix_u32")
+    assert pm_pre.contains("pf_wave_multi_prefix_f32") && pm_pre.contains("pf_wave_multi_prefix_bit_count")
+    assert pm_pre.contains("math_mode(safe)")
 
     assert is_lowered_wave_opcode(110u32) && is_lowered_wave_opcode(123u32) && is_lowered_wave_opcode(135u32) && is_lowered_wave_opcode(136u32)
-    assert !is_lowered_wave_opcode(165u32) && is_wave_opcode(165u32) && is_wave_opcode(166u32) && is_wave_opcode(167u32)
+    assert is_lowered_wave_opcode(165u32) && is_lowered_wave_opcode(166u32) && is_lowered_wave_opcode(167u32)
+    assert is_lowered_wave_opcode(221u32) && is_lowered_wave_opcode(222u32)
+    assert is_wave_opcode(165u32) && is_wave_opcode(166u32) && is_wave_opcode(167u32) && is_wave_opcode(221u32) && is_wave_opcode(222u32)
     assert_invalid(try WaveSignedness.from_dxil(2u32), "bad sign")
     assert_invalid(try WaveReduceOp.from_dxil(4u32), "bad reduce")
     assert_invalid(try WaveBitOp.from_dxil(3u32), "bad bit")
@@ -652,11 +715,63 @@ priv fn build_quad_compute_kernel() -> str fails { WaveError } {
     push_line(mut body, "  si[1] = ${lower_wave_op(cfg, .QuadReadLaneAt { value: "sv", lane: "2u", lane_const: .Some(2u32), ty: .I32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "sv", ty: .I32, dir: .ReadAcrossY }, mut flags)?.expr};")
     push_line(mut body, "  ui[1] = ${lower_wave_op(cfg, .QuadReadLaneAt { value: "uv", lane: "3u", lane_const: .Some(3u32), ty: .U32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "uv", ty: .U32, dir: .ReadAcrossDiagonal }, mut flags)?.expr};")
     push_line(mut body, "  ui[2] = uint(${lower_wave_op(cfg, .QuadReadLaneAt { value: "bv", lane: "0u", lane_const: .Some(0u32), ty: .Bool }, mut flags)?.expr}) + uint(${lower_wave_op(cfg, .QuadOp { value: "bv", ty: .Bool, dir: .ReadAcrossX }, mut flags)?.expr});")
+    let params: Vec<str> = [
+        "device uint* ui [[buffer(0)]]",
+        "device int* si [[buffer(1)]]",
+        "device float* f [[buffer(2)]]",
+        "device half* h [[buffer(3)]]",
+    ]
+    for sp in stage_input_parameters(flags) {
+        params.push(sp.clone())
+    }
     let out = std.bytes.Bytes.new()
     push_line(mut out, "#include <metal_stdlib>")
     push_line(mut out, "using namespace metal;")
     out.push_str(emit_preamble(flags, false)?)
-    push_line(mut out, "kernel void k_quad(device uint* ui [[buffer(0)]], device int* si [[buffer(1)]], device float* f [[buffer(2)]], device half* h [[buffer(3)]]) {")
+    push_line(mut out, "kernel void k_quad(${join_comma(params)}) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave_sm67_compute_kernel(fast_math: bool) -> str fails { WaveError } {
+    let threads: [u32; 3] = [8u32, 4u32, 1u32]
+    let cfg = WaveConfig.for_shader(.Compute, threads, 8u8)
+    let layout = compute_quad_layout(.Compute, 8u8, threads, ComputeWaveUsage { has_wave: true, has_quad: true })
+    let flags = StageInputFlags.none()
+    let entry_ids = emit_compute_entry_ids(layout, ComputeEntryIdNeeds { grid: true, local: true, index: true }, mut flags)
+    let body = std.bytes.Bytes.new()
+    body.push_str(entry_ids)
+    push_line(mut body, "  uint uv = ui[local_index]; int sv = si[local_index]; float fv = f[local_index]; half hv = h[local_index];")
+    push_line(mut body, "  bool cond = (uv & 1u) != 0u;")
+    push_line(mut body, "  uint4 m = ${lower_wave_op(cfg, .Match { value: "uv", ty: .U32 }, mut flags)?.expr};")
+    push_line(mut body, "  ui[local_index] = tid.x + ${lower_wave_op(cfg, .MultiPrefixOp { value: "uv", mask_lo: "m.x", mask_hi: "m.y", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .MultiPrefixBitCount { cond: "cond", mask_lo: "m.x", mask_hi: "m.y" }, mut flags)?.expr} + uint(${lower_wave_op(cfg, .QuadVote { cond: "cond", all: true }, mut flags)?.expr});")
+    push_line(mut body, "  si[local_index] = ${lower_wave_op(cfg, .MultiPrefixOp { value: "sv", mask_lo: "m.x", mask_hi: "m.y", ty: .I32, op: .Xor, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  f[local_index] = ${lower_wave_op(cfg, .MultiPrefixOp { value: "fv", mask_lo: "m.x", mask_hi: "m.y", ty: .F32, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .QuadOp { value: "fv", ty: .F32, dir: .ReadAcrossX }, mut flags)?.expr};")
+    push_line(mut body, "  h[local_index] = ${lower_wave_op(cfg, .MultiPrefixOp { value: "hv", mask_lo: "m.x", mask_hi: "m.y", ty: .F16, op: .Sum, sign: .Signed }, mut flags)?.expr};")
+    let params: Vec<str> = [
+        "device uint* ui [[buffer(0)]]",
+        "device int* si [[buffer(1)]]",
+        "device float* f [[buffer(2)]]",
+        "device half* h [[buffer(3)]]",
+        "uint3 group [[threadgroup_position_in_grid]]",
+    ]
+    if !entry_ids.is_empty() {
+        params.push(compute_quad_parameter(layout))
+    }
+    for sp in stage_input_parameters(flags) {
+        params.push(sp.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    if fast_math {
+        push_line(mut out, "#pragma METAL fp math_mode(fast)")
+    } else {
+        push_line(mut out, "#pragma METAL fp math_mode(safe)")
+    }
+    out.push_str(emit_preamble(flags, fast_math)?)
+    push_line(mut out, "kernel void k_wave_sm67(${join_comma(params)}) {")
     out.push_bytes(body.view_of())
     push_line(mut out, "}")
     finish_str(move out)?
@@ -673,7 +788,10 @@ priv fn build_wave_quad_fragment_kernel() -> str fails { WaveError } {
     push_line(mut body, "  ${format_wave_assign("lc", lower_wave_op(cfg, .GetLaneCount, mut flags)?)?}")
     push_line(mut body, "  ${format_wave_assign("qx", lower_wave_op(cfg, .QuadOp { value: "pos.x", ty: .F32, dir: .ReadAcrossX }, mut flags)?)?}")
     push_line(mut body, "  ${format_wave_assign("sumf", lower_wave_op(cfg, .ActiveOp { value: "pos.y", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?)?}")
-    push_line(mut body, "  return float4(float(is_first) + qx, sumf, float(bal.x + li), float(lc));")
+    push_line(mut body, "  bool hl; bool qv;")
+    push_line(mut body, "  ${format_wave_assign("hl", lower_wave_op(cfg, .IsHelperLane, mut flags)?)?}")
+    push_line(mut body, "  ${format_wave_assign("qv", lower_wave_op(cfg, .QuadVote { cond: "pos.x > 0.0f", all: false }, mut flags)?)?}")
+    push_line(mut body, "  return float4(float(is_first) + qx + float(hl), sumf, float(bal.x + li + uint(qv)), float(lc));")
     let params: Vec<str> = ["float4 pos [[position]]"]
     for sp in stage_input_parameters(flags) {
         params.push(sp.clone())
@@ -951,10 +1069,44 @@ priv fn build_wave_ballot_only_kernel() -> str fails { WaveError } {
     finish_str(move out)?
 }
 
+test "compute 2x2 quad layout classification and entry ID remapping" {
+    let both = ComputeWaveUsage { has_wave: true, has_quad: true, has_non_quad_non_count: true }
+    let quad_only = ComputeWaveUsage { has_quad: true }
+    let sp = compute_quad_layout(.Compute, 6u8, [8u32, 4u32, 1u32], both)
+    assert sp.remap && !sp.uses_native && sp.spatial
+    check_compute_quad_layout(.Compute, 6u8, [8u32, 4u32, 1u32], both)?
+    assert compute_quad_parameter(sp) == "uint pf_simd [[simdgroup_index_in_threadgroup]]"
+    let sp_flags = StageInputFlags.none()
+    let sp_ids = emit_compute_entry_ids(sp, ComputeEntryIdNeeds { grid: true, local: true, index: true }, mut sp_flags)
+    assert sp_ids.contains("uint pf_quad = (pf_simd * pf_lane_cnt + pf_lane_idx) >> 2;")
+    assert sp_ids.contains("uint3 local_id = uint3((pf_quad % 4u) * 2u")
+    assert sp_ids.contains("uint local_index = local_id.x + 8u * (local_id.y + 4u * local_id.z);")
+    assert sp_ids.contains("uint3 tid = group * uint3(8u, 4u, 1u) + local_id;")
+    assert sp_flags.needs_lane_index && sp_flags.needs_lane_count && !sp_flags.needs_quad_lane_index
+
+    let lin = compute_quad_layout(.Compute, 6u8, [32u32, 1u32, 1u32], quad_only)
+    assert lin.remap && !lin.uses_native && !lin.spatial
+    check_compute_quad_layout(.Compute, 6u8, [32u32, 1u32, 1u32], quad_only)?
+
+    let part = compute_quad_layout(.Compute, 6u8, [4u32, 1u32, 1u32], both)
+    assert part.remap && part.uses_native && !part.spatial
+    assert compute_quad_parameter(part) == "uint pf_quad [[quadgroup_index_in_threadgroup]]"
+    check_compute_quad_layout(.Compute, 6u8, [4u32, 1u32, 1u32], quad_only)?
+    assert_unsupported(try check_compute_quad_layout(.Compute, 6u8, [4u32, 1u32, 1u32], both), "mixed wave+quad partial")
+    assert_unsupported(try check_compute_quad_layout(.Compute, 6u8, [6u32, 1u32, 1u32], quad_only), "non-quad 6x1x1")
+    assert_unsupported(try check_compute_quad_layout(.Compute, 6u8, [5u32, 2u32, 1u32], quad_only), "non-quad 5x2x1")
+    let part_flags = StageInputFlags.none()
+    let part_ids = emit_compute_entry_ids(part, ComputeEntryIdNeeds { index: true }, mut part_flags)
+    assert part_ids.contains("uint local_index = pf_quad * 4u + pf_q_lane;")
+    assert part_flags.needs_quad_lane_index && !part_flags.needs_lane_index
+}
+
 test "live metal4 compilation of all lowered wave texture buffer atomic kernels" {
     let kernels: Vec<(str, str)> = [
         ("wave_compute_safe", build_wave_compute_kernel(false)?),
         ("wave_compute_fast", build_wave_compute_kernel(true)?),
+        ("wave_sm67_compute_safe", build_wave_sm67_compute_kernel(false)?),
+        ("wave_sm67_compute_fast", build_wave_sm67_compute_kernel(true)?),
         ("quad_compute", build_quad_compute_kernel()?),
         ("wave_quad_fragment", build_wave_quad_fragment_kernel()?),
         ("wave_ballot_minimal", build_wave_ballot_only_kernel()?),
@@ -964,7 +1116,7 @@ test "live metal4 compilation of all lowered wave texture buffer atomic kernels"
         ("atomics_compute", build_atomics_compute_kernel()?),
         ("indexed_handles_compute", build_indexed_handles_compute_kernel()?),
     ]
-    assert kernels.len() == 10u64
+    assert kernels.len() == 12u64
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let require_metal = match std.sys.Env.var_non_empty("DXIL_WAVE_REQUIRE_METAL") {
             .Some(v) => v == "1"
@@ -995,7 +1147,7 @@ test "live metal4 compilation of all lowered wave texture buffer atomic kernels"
                     let (bad_ok, _) = compile_msl_file(dir, "neg_ballot", bad)?
                     assert !bad_ok
                 }?
-                compiled == 10u64
+                compiled == 12u64
             }
         }
         assert ok

@@ -3,15 +3,14 @@ namespace dxil_bind
 // Top-level facade, typed errors, deferred stage/feature gates, and decoupling
 // side-structs (`StageEmitConfig`, `PhiRefinement`, `OptHints`) for `dxil_bind`.
 //
-// Scope: SM 6.0-6.6 Compute, Vertex, Pixel (Fragment), and single-stream
-// non-adjacency Geometry stages, plus inline `RayQuery` (DXR 1.1, SM 6.5-6.6).
+// Scope: SM 6.0-6.8 Compute, Vertex, Pixel (Fragment), and single-stream
+// non-adjacency Geometry stages, plus inline `RayQuery` (DXR 1.1, SM 6.5-6.8).
 // Excluded stages (Hull, Domain, Mesh, Amplification, Library, Node,
 // raytracing stages), adjacency/multi-stream geometry, and excluded features
-// (DXR raytracing library ops, SM 6.9 SER/DXR 1.2, unsupported wave/quad ops
-// such as WaveMatch/WaveMultiPrefix*/IsHelperLane/QuadVote or
-// vertex/geometry/incompatible-WaveSize wave ops, raster_order, 64-bit
-// UAV/shared atomics, indexed/packed_filter metadata) are rejected honestly
-// with `BindError.Unsupported`.
+// (DXR raytracing library ops, SM 6.9 SER/DXR 1.2, vertex/geometry or
+// incompatible-WaveSize wave ops, raster_order, 64-bit UAV/shared atomics,
+// indexed/packed_filter metadata) are rejected honestly with
+// `BindError.Unsupported`.
 //
 // Pure `caps: []`, zero FFI, 100% game-agnostic.
 
@@ -171,7 +170,7 @@ pub const SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP: u64 = 1u64 << 31
 /// DXIL `ResourceProperties.Basic` raster-order bit (bit 13).
 pub const RESOURCE_PROP_RASTER_ORDER: u32 = 1u32 << 13
 
-/// Allowed `shader_types.CompileOptions.compatibility_flags` bits for minimal SM 6.0-6.6.
+/// Allowed `shader_types.CompileOptions.compatibility_flags` bits for SM 6.0-6.8.
 pub const ALLOWED_COMPAT_FLAGS: u32 = dxbc_core.COMPAT_BOUNDS_CHECK
     | dxbc_core.COMPAT_VERTEX_POSITION_INF_TO_NAN
     | dxbc_core.COMPAT_DISABLE_NAN_INF_OPTIMIZATION
@@ -538,12 +537,12 @@ pub fn stage_visibility(stage: shader_types.ShaderStage) -> u32 fails { BindErro
     }
 }
 
-/// Determine and validate the stage and SM 6.0-6.6 version of a decoded `Shader`.
+/// Determine and validate the stage and SM 6.0-6.8 version of a decoded `Shader`.
 pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
     let stage: shader_types.ShaderStage = if shader.wave.profile is .Some(prof) {
         let st = check_program_kind(prof.kind)?
-        if prof.major != 6u8 || prof.minor > 6u8 {
-            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
+        if prof.major != 6u8 || prof.minor > 8u8 {
+            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.8)")
         }
         st
     } else if shader.geometry.is_some() {
@@ -594,7 +593,7 @@ pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStag
     stage
 }
 
-/// Validate `shader_types.CompileOptions` against the supported SM 6.0-6.6 scope.
+/// Validate `shader_types.CompileOptions` against the supported SM 6.0-6.8 scope.
 pub fn validate_compile_options(
     stage: shader_types.ShaderStage,
     opts: shader_types.CompileOptions,
@@ -777,9 +776,6 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
                     fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
                 }
             }
-            if opcode == 244u32 || opcode == 245u32 {
-                fail .Unsupported("excluded feature: SM 6.8 extended barrier (opcode $opcode)")
-            }
             if callee_name_opt(shader, callee) is .Some(name) {
                 if dxil_ray.classify_unsupported_ray_op_name(name) is .Some(reason) {
                     fail .Unsupported("excluded feature: raytracing / ray_query ($reason)")
@@ -807,10 +803,12 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             e => fail bind_err_from_ray(e)
         }
         if shader.wave.profile is .Some(prof) {
-            try {
-                dxil_ray.validate_shader_model(prof.major, prof.minor, true)?
-            } catch {
-                e => fail bind_err_from_ray(e)
+            if !(prof.major == 6u8 && prof.minor >= 5u8 && prof.minor <= 8u8) {
+                try {
+                    dxil_ray.validate_shader_model(prof.major, prof.minor, true)?
+                } catch {
+                    e => fail bind_err_from_ray(e)
+                }
             }
         }
     }
@@ -828,8 +826,8 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
         } catch {
             e => fail bind_err_from_wave(e)
         }
-        if shader.wave.profile is .Some(prof) && (prof.major != 6u8 || prof.minor > 6u8) {
-            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
+        if shader.wave.profile is .Some(prof) && (prof.major != 6u8 || prof.minor > 8u8) {
+            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.8)")
         }
     }
 }

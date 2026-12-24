@@ -1,37 +1,37 @@
 namespace dxil_wave
 
-// DXIL SM 6.0+ wave and quad intrinsic lowering to MSL 4.0 simdgroup and
-// quadgroup builtins.
+// DXIL SM 6.0-6.8 wave, partitioned wave (SM 6.5+), helper-lane (SM 6.6+), and
+// quad (SM 6.0-6.7+) intrinsic lowering to MSL 4.0+ simdgroup and quadgroup
+// builtins, matching `crates/dxil-metal/src/native_dxil/wave{,/partition,/quad}.rs`.
 //
-// Supported opcodes (16 lowered):
-//   110 waveIsFirstLane      -> simd_is_first()
-//   111 waveGetLaneIndex     -> pf_lane_idx ([[thread_index_in_simdgroup]])
-//   112 waveGetLaneCount     -> pf_lane_cnt ([[threads_per_simdgroup]])
-//   113 waveAnyTrue          -> simd_any(cond)
-//   114 waveAllTrue          -> simd_all(cond)
-//   115 waveActiveAllEqual   -> pf_wave_all_equal(val) (f32/f16/i32/u32/bool)
-//   116 waveActiveBallot     -> uint4(pf_wave_ballot_u32(cond, pf_lane_cnt), 0u, 0u, 0u)
-//   117 waveReadLaneAt       -> simd_shuffle(val, ushort(lane))
-//   118 waveReadLaneFirst    -> simd_broadcast_first(val)
-//   119 waveActiveOp         -> simd_{sum,product,min,max}
-//   120 waveActiveBit        -> simd_{and,or,xor}
-//   121 wavePrefixOp         -> simd_prefix_exclusive_{sum,product}
-//   122 quadReadLaneAt       -> quad_shuffle(val, ushort(lane))
-//   123 quadOp               -> quad_shuffle_xor(val, ushort(1u|2u|3u))
-//   135 waveAllBitCount      -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt))
-//   136 wavePrefixBitCount   -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt) & ((1u << pf_lane_idx) - 1u))
+// Supported opcodes (all 21 lowered):
+//   110 waveIsFirstLane         -> (pf_lane_idx == simd_broadcast_first(pf_lane_idx))
+//   111 waveGetLaneIndex        -> pf_lane_idx ([[thread_index_in_simdgroup]])
+//   112 waveGetLaneCount        -> pf_lane_cnt ([[threads_per_simdgroup]])
+//   113 waveAnyTrue             -> simd_any(cond)
+//   114 waveAllTrue             -> simd_all(cond)
+//   115 waveActiveAllEqual      -> pf_wave_all_equal(val) (f32/f16/i32/u32/bool)
+//   116 waveActiveBallot        -> uint4(pf_wave_ballot_u32(cond, pf_lane_cnt), 0u, 0u, 0u)
+//   117 waveReadLaneAt          -> simd_shuffle(bits, pf_wave_clamp_lane(lane, pf_lane_idx, pf_lane_cnt))
+//   118 waveReadLaneFirst       -> simd_broadcast_first(bits)
+//   119 waveActiveOp            -> simd_{sum,product,min,max} (NaN-safe sortable keys for f32/f16 min/max)
+//   120 waveActiveBit           -> simd_{and,or,xor}
+//   121 wavePrefixOp            -> simd_prefix_exclusive_{sum,product} (+0.0 empty prefix for f32/f16 sum)
+//   122 quadReadLaneAt          -> clamped quad_shuffle (native) or simd_shuffle (full-wave compute remap)
+//   123 quadOp                  -> clamped XOR quad_shuffle (native) or simd_shuffle (full-wave compute remap)
+//   135 waveAllBitCount         -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt))
+//   136 wavePrefixBitCount      -> popcount(pf_wave_ballot_u32(cond, pf_lane_cnt) & ((1u << pf_lane_idx) - 1u))
+//   165 waveMatch               -> pf_wave_match_u32(x, pf_lane_cnt) (SM 6.5+, i32/u32)
+//   166 waveMultiPrefixOp       -> pf_wave_multi_prefix_{u32,f32,f16}(...) (SM 6.5+)
+//   167 waveMultiPrefixBitCount -> pf_wave_multi_prefix_bit_count(cond, lo, hi, pf_lane_idx) (SM 6.5+)
+//   221 isHelperLane            -> simd_is_helper_thread() (PS SM 6.6+, unguarded)
+//   222 quadVote                -> quad_any / pf_quad_any_simd (SM 6.7+, unguarded)
 //
-// Explicitly rejected with `WaveError.Unsupported`:
-//   165 waveMatch, 166 waveMultiPrefixOp, 167 waveMultiPrefixBitCount, 222 quadVote,
-//   target lane width > 32, f64 operands, vertex/hull/domain/geometry/RT wave ops,
-//   quad ops outside pixel (Fragment) or compute stages, and wavePrefixOp Min/Max.
-//
-// Note on `simd_ballot` in MSL 4.0:
-//   `simd_ballot` returns `metal::simd_vote` (an opaque 64-bit wrapper), so
-//   `as_type<uint>(simd_ballot(cond))` is rejected by Apple's Metal compiler.
-//   `pf_wave_ballot_u32` extracts `uint(simd_vote::vote_t(simd_ballot(cond)))`
-//   and clears any unspecified bits at or above `lane_count` (guarded for
-//   `lane_count <= 32` with zero shift UB).
+// Explicitly rejected with `WaveError.Unsupported` / `WaveError.Invalid`:
+//   target lane width > 32, f64 operands, floating WaveMatch (signed zero/NaN),
+//   vertex/hull/domain/geometry/RT wave ops, quad ops outside Fragment/Compute,
+//   IsHelperLane outside Fragment or SM < 6.6, partitioned ops on SM < 6.5 or i1,
+//   QuadVote on SM < 6.7, unproved compute quad layouts, and wavePrefixOp Min/Max.
 
 // MSL 4.0 helper snippets emitted on demand by `emit_preamble`.
 priv const WAVE_BALLOT_MSL: str = r#"inline uint pf_wave_ballot_u32(bool cond, uint lane_count) {
@@ -67,9 +67,172 @@ inline bool pf_wave_all_equal(half x) {
 }
 "#
 
+// DXIL leaves reads outside the active set undefined. Redirect out-of-bounds or
+// inactive source lanes to the calling lane so Metal always reads an active lane.
+priv const WAVE_READ_LANE_AT_MSL: str = r#"inline ushort pf_wave_clamp_lane(uint src, uint lane, uint width) {
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask()));
+    if (src >= width || (active & (1ul << (src & 63u))) == 0ul) src = lane;
+    return ushort(src);
+}
+"#
+
+// DXIL min/max ignore NaNs when any number is present. Reduce sortable unsigned
+// keys so -0 sorts before +0, infinities survive, and NaN sits outside the
+// numeric range; an all-NaN wave decodes the sentinel back to NaN.
+priv const WAVE_FP_EXTREME_MSL: str = r#"inline float pf_wave_fmin(float x) {
+    uint bits = as_type<uint>(x);
+    uint key = bits ^ ((bits >> 31) != 0u ? ~0u : 0x80000000u);
+    uint best = simd_min((bits & 0x7fffffffu) > 0x7f800000u ? ~0u : key);
+    return as_type<float>(best ^ ((best >> 31) != 0u ? 0x80000000u : ~0u));
+}
+inline float pf_wave_fmax(float x) {
+    uint bits = as_type<uint>(x);
+    uint key = bits ^ ((bits >> 31) != 0u ? ~0u : 0x80000000u);
+    uint best = simd_max((bits & 0x7fffffffu) > 0x7f800000u ? 0u : key);
+    return as_type<float>(best ^ ((best >> 31) != 0u ? 0x80000000u : ~0u));
+}
+inline half pf_wave_fmin(half x) {
+    ushort bits = as_type<ushort>(x);
+    ushort key = ushort(bits ^ ((bits >> 15) != 0u ? 0xffffu : 0x8000u));
+    ushort best = simd_min((bits & 0x7fffu) > 0x7c00u ? ushort(0xffffu) : key);
+    return as_type<half>(ushort(best ^ ((best >> 15) != 0u ? 0x8000u : 0xffffu)));
+}
+inline half pf_wave_fmax(half x) {
+    ushort bits = as_type<ushort>(x);
+    ushort key = ushort(bits ^ ((bits >> 15) != 0u ? 0xffffu : 0x8000u));
+    ushort best = simd_max((bits & 0x7fffu) > 0x7c00u ? ushort(0u) : key);
+    return as_type<half>(ushort(best ^ ((best >> 15) != 0u ? 0x8000u : 0xffffu)));
+}
+"#
+
+// Metal can use -0.0 as its exclusive-sum additive identity; DXIL's empty prefix
+// is +0.0. Always run the collective before selecting on the lowest active lane.
+priv const WAVE_PREFIX_SUM_FP_MSL: str = r#"inline float pf_wave_prefix_fsum(float x, uint lane) {
+    float sum = simd_prefix_exclusive_sum(x);
+    return (lane == simd_broadcast_first(lane)) ? 0.0f : sum;
+}
+inline half pf_wave_prefix_fsum(half x, uint lane) {
+    half sum = simd_prefix_exclusive_sum(x);
+    return (lane == simd_broadcast_first(lane)) ? half(0.0h) : sum;
+}
+"#
+
+// Native quadgroup lane clamping for pixel shaders and partial-wave compute.
+priv const WAVE_QUAD_CLAMP_NATIVE_MSL: str = r#"inline ushort pf_quad_clamp_lane_native(uint src, uint qlane) {
+    uint active = uint(quad_vote::vote_t(quad_active_threads_mask()));
+    if (src >= 4u || (active & (1u << (src & 3u))) == 0u) src = qlane;
+    return ushort(src);
+}
+"#
+
+// SIMD-backed quad lane clamping for remapped full-wave compute shaders so quad
+// shuffles align with consecutive 4-lane slices inside the Metal simdgroup.
+priv const WAVE_QUAD_CLAMP_SIMD_MSL: str = r#"inline ushort pf_quad_clamp_lane_simd(uint src, uint lane) {
+    uint qlane = lane & 3u;
+    uint base = lane & ~3u;
+    uint active = uint(ulong(simd_vote::vote_t(simd_active_threads_mask())) >> base);
+    if (src >= 4u || (active & (1u << (src & 3u))) == 0u) src = qlane;
+    return ushort(base | src);
+}
+"#
+
+priv const WAVE_QUAD_VOTE_SIMD_MSL: str = r#"inline bool pf_quad_any_simd(bool cond, uint lane) {
+    return ((ulong(simd_vote::vote_t(simd_ballot(cond))) >> (lane & ~3u)) & 15ul) != 0ul;
+}
+"#
+
+// SM 6.5 WaveMatch: retire one whole equivalence class per iteration so every
+// active lane stays converged on `simd_broadcast` and `simd_ballot`.
+priv const WAVE_MATCH_MSL: str = r#"inline uint4 pf_wave_match_u32(uint x, uint width) {
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask())) & (~0ul >> (64u - width));
+    ulong remaining = active;
+    ulong mine = 0ul;
+    while (remaining != 0ul) {
+        bool same = x == simd_broadcast(x, ushort(ctz(remaining)));
+        ulong peers = remaining & ulong(simd_vote::vote_t(simd_ballot(same)));
+        if (same) mine = peers;
+        remaining &= ~peers;
+    }
+    return uint4(uint(mine), uint(mine >> 32), 0u, 0u);
+}
+"#
+
+// SM 6.5 WaveMultiPrefixOp: converged pointer-jumping inclusive prefix over
+// disjoint active partitions, reading `prev`'s final prefix to avoid folding an
+// extra identity into nonempty floating prefixes (preserving a single `-0.0`).
+priv const WAVE_MULTI_PREFIX_U32_MSL: str = r#"inline uint pf_wave_multi_prefix_u32(uint x, uint mask_lo, uint mask_hi, uint lane, uint width, uint op) {
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask())) & (~0ul >> (64u - width));
+    ulong prior = (ulong(mask_lo) | (ulong(mask_hi) << 32)) & ((1ul << lane) - 1ul) & active;
+    uint prev = prior == 0ul ? width : 63u - uint(clz(prior));
+    uint parent = prev;
+    uint acc = x;
+    for (uint step = 1u; step < width; step <<= 1u) {
+        ushort src = ushort(parent < width ? parent : lane);
+        uint earlier = simd_shuffle(acc, src);
+        uint before = simd_shuffle(parent, src);
+        if (parent < width) {
+            if (op == 0u) acc = earlier + acc;
+            else if (op == 1u) acc = earlier & acc;
+            else if (op == 2u) acc = earlier | acc;
+            else if (op == 3u) acc = earlier ^ acc;
+            else acc = earlier * acc;
+            parent = before;
+        }
+    }
+    uint prefix = simd_shuffle(acc, ushort(prev < width ? prev : lane));
+    uint identity = op == 1u ? ~0u : (op == 4u ? 1u : 0u);
+    return prev < width ? prefix : identity;
+}
+"#
+
+priv const WAVE_MULTI_PREFIX_FP_MSL: str = r#"inline float pf_wave_multi_prefix_f32(float x, uint mask_lo, uint mask_hi, uint lane, uint width, bool is_prod) {
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask())) & (~0ul >> (64u - width));
+    ulong prior = (ulong(mask_lo) | (ulong(mask_hi) << 32)) & ((1ul << lane) - 1ul) & active;
+    uint prev = prior == 0ul ? width : 63u - uint(clz(prior));
+    uint parent = prev;
+    float acc = x;
+    for (uint step = 1u; step < width; step <<= 1u) {
+        ushort src = ushort(parent < width ? parent : lane);
+        float earlier = as_type<float>(simd_shuffle(as_type<uint>(acc), src));
+        uint before = simd_shuffle(parent, src);
+        if (parent < width) {
+            acc = is_prod ? (earlier * acc) : (earlier + acc);
+            parent = before;
+        }
+    }
+    float prefix = as_type<float>(simd_shuffle(as_type<uint>(acc), ushort(prev < width ? prev : lane)));
+    return prev < width ? prefix : (is_prod ? 1.0f : 0.0f);
+}
+inline half pf_wave_multi_prefix_f16(half x, uint mask_lo, uint mask_hi, uint lane, uint width, bool is_prod) {
+    ulong active = ulong(simd_vote::vote_t(simd_active_threads_mask())) & (~0ul >> (64u - width));
+    ulong prior = (ulong(mask_lo) | (ulong(mask_hi) << 32)) & ((1ul << lane) - 1ul) & active;
+    uint prev = prior == 0ul ? width : 63u - uint(clz(prior));
+    uint parent = prev;
+    half acc = x;
+    for (uint step = 1u; step < width; step <<= 1u) {
+        ushort src = ushort(parent < width ? parent : lane);
+        half earlier = as_type<half>(simd_shuffle(as_type<ushort>(acc), src));
+        uint before = simd_shuffle(parent, src);
+        if (parent < width) {
+            acc = is_prod ? (earlier * acc) : (earlier + acc);
+            parent = before;
+        }
+    }
+    half prefix = as_type<half>(simd_shuffle(as_type<ushort>(acc), ushort(prev < width ? prev : lane)));
+    return prev < width ? prefix : (is_prod ? half(1.0h) : half(0.0h));
+}
+"#
+
+priv const WAVE_MULTI_PREFIX_BIT_COUNT_MSL: str = r#"inline uint pf_wave_multi_prefix_bit_count(bool cond, uint mask_lo, uint mask_hi, uint lane) {
+    ulong prior = (ulong(mask_lo) | (ulong(mask_hi) << 32)) & ((1ul << lane) - 1ul);
+    return uint(popcount(ulong(simd_vote::vote_t(simd_ballot(cond))) & prior));
+}
+"#
+
 // --- Enums & configuration ---
 
-/// Signedness flag (`sop`) carried by `dx.op.waveActiveOp` and `dx.op.wavePrefixOp`.
+/// Signedness flag (`sop`) carried by `dx.op.waveActiveOp`, `wavePrefixOp`,
+/// and `waveMultiPrefixOp`.
 @derive(Copy, Eq, Hash, Show)
 pub enum WaveSignedness {
     /// `0` in DXIL (required for floating-point overloads).
@@ -147,14 +310,47 @@ pub fn WavePrefixKind.from_dxil(code: u32) -> WavePrefixKind fails { WaveError }
     }
 }
 
+/// Partitioned exclusive prefix operator for `dx.op.waveMultiPrefixOp` (166, SM 6.5+).
+@derive(Copy, Eq, Hash, Show)
+pub enum WaveMultiPrefixKind {
+    Sum
+    And
+    Or
+    Xor
+    Product
+}
+
+/// Decode a DXIL `WaveMultiPrefixOpKind` immediate (`0..=4`).
+pub fn WaveMultiPrefixKind.from_dxil(code: u32) -> WaveMultiPrefixKind fails { WaveError } {
+    match code {
+        0 => .Sum
+        1 => .And
+        2 => .Or
+        3 => .Xor
+        4 => .Product
+        _ => fail .Invalid("DXIL waveMultiPrefixOp kind $code outside 0..=4")
+    }
+}
+
+/// Return the canonical DXIL opcode tag (`0..=4`) for `k`.
+pub fn WaveMultiPrefixKind.to_dxil(k: WaveMultiPrefixKind) -> u32 {
+    match k {
+        .Sum => 0u32
+        .And => 1u32
+        .Or => 2u32
+        .Xor => 3u32
+        .Product => 4u32
+    }
+}
+
 /// Neighbor direction for `dx.op.quadOp` (123).
 @derive(Copy, Eq, Hash, Show)
 pub enum QuadDir {
-    /// `0` in DXIL (`quad_shuffle_xor(val, ushort(1u))`).
+    /// `0` in DXIL (XOR lane mask `1`).
     ReadAcrossX
-    /// `1` in DXIL (`quad_shuffle_xor(val, ushort(2u))`).
+    /// `1` in DXIL (XOR lane mask `2`).
     ReadAcrossY
-    /// `2` in DXIL (`quad_shuffle_xor(val, ushort(3u))`).
+    /// `2` in DXIL (XOR lane mask `3`).
     ReadAcrossDiagonal
 }
 
@@ -177,7 +373,8 @@ pub fn QuadDir.xor_mask(d: QuadDir) -> u32 {
     }
 }
 
-/// Stage and hardware wave-width configuration passed to wave/quad lowering.
+/// Stage, threadgroup geometry, shader model minor, and hardware wave-width
+/// configuration passed to wave/quad lowering.
 @derive(Copy, Eq, Show)
 pub struct WaveConfig {
     pub stage: shader_types.ShaderStage
@@ -185,11 +382,205 @@ pub struct WaveConfig {
     pub lane_width: u32 = APPLE_SIMDGROUP_WIDTH
     /// Whether DXIL `WaveOpsIncludeHelperLanes` is requested (unsupported on Metal).
     pub include_helper_lanes: bool = false
+    /// Declared threadgroup dimensions (`[0, 0, 0]` when unspecified / non-group stage).
+    pub threads: [u32; 3] = [0u32, 0u32, 0u32]
+    /// DXIL SM 6.x minor version (e.g. `5`..=`8`).
+    pub sm_minor: u8 = 8u8
 }
 
 /// Construct a default 32-lane `WaveConfig` for `stage`.
 pub fn WaveConfig.for_stage(stage: shader_types.ShaderStage) -> WaveConfig {
-    WaveConfig { stage, lane_width: APPLE_SIMDGROUP_WIDTH, include_helper_lanes: false }
+    WaveConfig {
+        stage
+        lane_width: APPLE_SIMDGROUP_WIDTH
+        include_helper_lanes: false
+        threads: [0u32, 0u32, 0u32]
+        sm_minor: 8u8
+    }
+}
+
+/// Construct a 32-lane `WaveConfig` from stage, threadgroup dimensions, and SM 6.x minor.
+pub fn WaveConfig.for_shader(
+    stage: shader_types.ShaderStage,
+    threads: [u32; 3],
+    sm_minor: u8,
+) -> WaveConfig {
+    WaveConfig {
+        stage
+        lane_width: APPLE_SIMDGROUP_WIDTH
+        include_helper_lanes: false
+        threads
+        sm_minor
+    }
+}
+
+/// Compute/group-stage quad-remapping decision matching `wave/quad.rs`.
+@derive(Copy, Eq, Show)
+pub struct ComputeQuadLayout {
+    pub threads: [u32; 3]
+    pub sm_minor: u8
+    /// True when logical `local_id`, `local_index`, and `tid` must be remapped from
+    /// quadgroup/simdgroup coordinates at entry instead of taken directly as params.
+    pub remap: bool
+    /// True when Metal's native `quad_*` builtins and `quadgroup_index_in_threadgroup`
+    /// are used (pixel stage or partial-wave compute). False for full-wave compute
+    /// remapped onto consecutive 4-lane simdgroup slices.
+    pub uses_native: bool
+    /// True when SM 6.6+ 2x2 spatial quad ordering applies (`x % 2 == 0 && y % 2 == 0`).
+    pub spatial: bool
+}
+
+priv fn threads_product(threads: [u32; 3]) -> u32 {
+    std.u32.saturating_mul(std.u32.saturating_mul(threads[0], threads[1]), threads[2])
+}
+
+priv fn is_group_stage(stage: shader_types.ShaderStage) -> bool {
+    stage == .Compute || stage == .Mesh || stage == .Amplification
+}
+
+priv fn quad_is_spatial(sm_minor: u8, threads: [u32; 3]) -> bool {
+    sm_minor >= 6u8 && (threads[0] % 2u32) == 0u32 && (threads[1] % 2u32) == 0u32
+}
+
+priv fn quad_has_layout(sm_minor: u8, threads: [u32; 3]) -> bool {
+    (threads[1] == 1u32 && threads[2] == 1u32 && (threads[0] % 4u32) == 0u32)
+        || quad_is_spatial(sm_minor, threads)
+}
+
+priv fn quad_uses_native_cfg(cfg: WaveConfig) -> bool {
+    if cfg.stage == .Fragment {
+        return true
+    }
+    let prod = threads_product(cfg.threads)
+    prod == 0u32 || (prod % APPLE_SIMDGROUP_WIDTH) != 0u32
+}
+
+/// Wave/quad opcode usage summary for compute quad-layout validation.
+@derive(Copy, Eq, Show)
+pub struct ComputeWaveUsage {
+    /// True iff any wave/quad opcode other than `IsHelperLane` (221) executes.
+    pub has_wave: bool = false
+    /// True iff any of `122`, `123`, or `222` executes.
+    pub has_quad: bool = false
+    /// True iff any non-quad wave opcode other than `GetLaneCount` (112) executes.
+    pub has_non_quad_non_count: bool = false
+}
+
+/// Which logical thread-ID declarations a remapped compute entry requires.
+@derive(Copy, Eq, Show)
+pub struct ComputeEntryIdNeeds {
+    pub grid: bool = false
+    pub local: bool = false
+    pub index: bool = false
+}
+
+/// Compute the logical quad/wave entry-ID remapping plan for a stage.
+pub fn compute_quad_layout(
+    stage: shader_types.ShaderStage,
+    sm_minor: u8,
+    threads: [u32; 3],
+    usage: ComputeWaveUsage,
+) -> ComputeQuadLayout {
+    if stage == .Fragment {
+        return ComputeQuadLayout {
+            threads
+            sm_minor
+            remap: false
+            uses_native: true
+            spatial: false
+        }
+    }
+    let spatial = quad_is_spatial(sm_minor, threads)
+    let has_lay = quad_has_layout(sm_minor, threads)
+    let remap = usage.has_quad || (is_group_stage(stage) && sm_minor >= 6u8 && has_lay && usage.has_wave)
+    let prod = threads_product(threads)
+    let uses_native = prod == 0u32 || (prod % APPLE_SIMDGROUP_WIDTH) != 0u32
+    ComputeQuadLayout { threads, sm_minor, remap, uses_native, spatial }
+}
+
+/// Validate a group-stage quad layout, matching `wave/quad.rs::check_layout`.
+pub fn check_compute_quad_layout(
+    stage: shader_types.ShaderStage,
+    sm_minor: u8,
+    threads: [u32; 3],
+    usage: ComputeWaveUsage,
+) fails { WaveError } {
+    if stage == .Fragment {
+        return
+    }
+    let layout = compute_quad_layout(stage, sm_minor, threads, usage)
+    if !layout.remap {
+        return
+    }
+    if !is_group_stage(stage) {
+        fail .Unsupported("quad layout outside group or pixel stages")
+    }
+    let prod = threads_product(threads)
+    if prod == 0u32 || (prod % 4u32) != 0u32 || (sm_minor >= 6u8 && !quad_has_layout(sm_minor, threads)) {
+        fail .Unsupported(
+            "unproven ${stage.as_str()} quad layout [${threads[0]}, ${threads[1]}, ${threads[2]}]",
+        )
+    }
+    if layout.uses_native && usage.has_non_quad_non_count {
+        fail .Unsupported("observable wave and quad ordering needs complete SIMD groups")
+    }
+}
+
+/// Return the Metal entry-point group index parameter required when remapping
+/// compute thread IDs (`pf_quad` for native partial-wave, `pf_simd` for full-wave).
+pub fn compute_quad_parameter(layout: ComputeQuadLayout) -> str {
+    if layout.uses_native {
+        "uint $MSL_QUAD_INDEX_PARAM [[quadgroup_index_in_threadgroup]]"
+    } else {
+        "uint $MSL_SIMD_INDEX_PARAM [[simdgroup_index_in_threadgroup]]"
+    }
+}
+
+/// Emit the logical `local_id`, `local_index`, and `tid` declarations at the top
+/// of a remapped compute kernel (matching `wave/quad.rs::emit_ids`), setting any
+/// required `StageInputFlags` on `flags`.
+pub fn emit_compute_entry_ids(
+    layout: ComputeQuadLayout,
+    needs: ComputeEntryIdNeeds,
+    mut flags: StageInputFlags,
+) -> str {
+    if !layout.remap {
+        return ""
+    }
+    let xyz = needs.local || needs.grid || (needs.index && layout.spatial)
+    let linear = needs.index || (xyz && !layout.spatial)
+    if !xyz && !linear {
+        return ""
+    }
+    let x = layout.threads[0]
+    let y = layout.threads[1]
+    let z = layout.threads[2]
+    let out: str = ""
+    if layout.uses_native {
+        flags.needs_quad_lane_index = true
+    } else {
+        flags.needs_lane_index = true
+        flags.needs_lane_count = true
+        out.push("  uint $MSL_QUAD_INDEX_PARAM = ($MSL_SIMD_INDEX_PARAM * $MSL_LANE_COUNT_PARAM + $MSL_LANE_INDEX_PARAM) >> 2;\n")
+        out.push("  uint $MSL_QUAD_LANE_PARAM = $MSL_LANE_INDEX_PARAM & 3u;\n")
+    }
+    if layout.spatial {
+        let row = x / 2u32
+        let plane = row * (y / 2u32)
+        out.push("  uint3 local_id = uint3(($MSL_QUAD_INDEX_PARAM % ${row}u) * 2u + ($MSL_QUAD_LANE_PARAM & 1u), ($MSL_QUAD_INDEX_PARAM % ${plane}u / ${row}u) * 2u + ($MSL_QUAD_LANE_PARAM >> 1), $MSL_QUAD_INDEX_PARAM / ${plane}u);\n")
+        if linear {
+            out.push("  uint local_index = local_id.x + ${x}u * (local_id.y + ${y}u * local_id.z);\n")
+        }
+    } else {
+        out.push("  uint local_index = $MSL_QUAD_INDEX_PARAM * 4u + $MSL_QUAD_LANE_PARAM;\n")
+        if xyz {
+            out.push("  uint3 local_id = uint3(local_index % ${x}u, local_index / ${x}u % ${y}u, local_index / ${x * y}u);\n")
+        }
+    }
+    if needs.grid {
+        out.push("  uint3 tid = group * uint3(${x}u, ${y}u, ${z}u) + local_id;\n")
+    }
+    out
 }
 
 /// Structured wave or quad intrinsic invocation to lower.
@@ -212,8 +603,9 @@ pub enum WaveOp {
     AllBitCount { cond: str }
     PrefixBitCount { cond: str }
     Match { value: str, ty: ScalarType }
-    MultiPrefixOp { value: str, ty: ScalarType }
-    MultiPrefixBitCount { cond: str }
+    MultiPrefixOp { value: str, mask_lo: str, mask_hi: str, ty: ScalarType, op: WaveMultiPrefixKind, sign: WaveSignedness }
+    MultiPrefixBitCount { cond: str, mask_lo: str, mask_hi: str }
+    IsHelperLane
     QuadVote { cond: str, all: bool }
 }
 
@@ -239,11 +631,12 @@ pub fn WaveOp.opcode(op: WaveOp) -> u32 {
         .Match { .. } => OP_WAVE_MATCH
         .MultiPrefixOp { .. } => OP_WAVE_MULTI_PREFIX_OP
         .MultiPrefixBitCount { .. } => OP_WAVE_MULTI_PREFIX_BIT_COUNT
+        .IsHelperLane => OP_IS_HELPER_LANE
         .QuadVote { .. } => OP_QUAD_VOTE
     }
 }
 
-/// Return `true` iff `opcode` is a DXIL SM 6.0-6.7 wave or quad opcode.
+/// Return `true` iff `opcode` is a DXIL SM 6.0-6.8 wave or quad opcode.
 pub fn is_wave_opcode(opcode: u32) -> bool {
     (opcode >= OP_WAVE_IS_FIRST_LANE && opcode <= OP_QUAD_OP)
         || opcode == OP_WAVE_ALL_BIT_COUNT
@@ -253,25 +646,24 @@ pub fn is_wave_opcode(opcode: u32) -> bool {
         || opcode == OP_QUAD_VOTE
 }
 
-/// Return `true` iff `opcode` is one of the 16 lowered wave/quad opcodes.
+/// Return `true` iff `opcode` is one of the 21 lowered wave/quad opcodes.
 pub fn is_lowered_wave_opcode(opcode: u32) -> bool {
-    (opcode >= OP_WAVE_IS_FIRST_LANE && opcode <= OP_QUAD_OP)
-        || opcode == OP_WAVE_ALL_BIT_COUNT
-        || opcode == OP_WAVE_PREFIX_BIT_COUNT
+    is_wave_opcode(opcode)
 }
 
 /// Result of lowering a single wave or quad intrinsic.
 @derive(Eq, Show)
 pub struct LoweredWave {
     pub opcode: u32
-    /// Exact MSL 4.0 expression evaluating the intrinsic.
+    /// Exact MSL 4.0+ expression evaluating the intrinsic.
     pub expr: str
     /// MSL result type of `expr`.
     pub result_type: WaveValueType
     /// Stage inputs and preamble helpers required solely by this expression.
     pub flags: StageInputFlags
     /// True in fragment shaders when default DXIL semantics exclude helper lanes
-    /// (`if (!simd_is_helper_thread())`). False for lane index/count and quad ops.
+    /// (`if (!simd_is_helper_thread())`). False for lane index/count, `IsHelperLane`,
+    /// and quad ops.
     pub needs_helper_guard: bool
 }
 
@@ -315,6 +707,12 @@ priv fn validate_wave_stage(stage: shader_types.ShaderStage, opcode: u32, is_qua
     if stage == .Invalid {
         fail .Invalid("invalid shader stage for wave opcode $opcode")
     }
+    if opcode == OP_IS_HELPER_LANE {
+        if stage != .Fragment {
+            fail .Invalid("IsHelperLane needs a pixel shader of SM 6.6 or newer")
+        }
+        return
+    }
     if is_quad {
         if stage != .Compute && stage != .Fragment {
             fail .Unsupported(
@@ -339,13 +737,14 @@ priv fn reject_f64(ty: ScalarType, what: str) fails { WaveError } {
     }
 }
 
-priv fn shuffle_expr(builtin: str, value: str, lane_arg: str, ty: ScalarType) -> str fails { WaveError } {
+priv fn shuffle_bits_expr(builtin: str, value: str, lane_arg: str, ty: ScalarType) -> str fails { WaveError } {
     reject_f64(ty, builtin)?
     match ty {
         .Bool => "bool($builtin(uint($value), $lane_arg))"
         .I32 => "$builtin(as_type<int>($value), $lane_arg)"
         .U32 => "$builtin(as_type<uint>($value), $lane_arg)"
-        .F16 | .F32 => "$builtin($value, $lane_arg)"
+        .F16 => "as_type<half>($builtin(as_type<ushort>($value), $lane_arg))"
+        .F32 => "as_type<float>($builtin(as_type<uint>($value), $lane_arg))"
         .F64 => fail .Unsupported("$builtin does not support f64 operands in MSL 4.0")
     }
 }
@@ -380,7 +779,7 @@ priv fn check_arith_type(
     }
 }
 
-/// Lower a single DXIL wave or quad intrinsic into an exact MSL 4.0 expression,
+/// Lower a single DXIL wave or quad intrinsic into an exact MSL 4.0+ expression,
 /// merging any required stage inputs and preamble helpers into `flags`.
 pub fn lower_wave_op(
     cfg: WaveConfig,
@@ -391,7 +790,7 @@ pub fn lower_wave_op(
     let is_quad = opcode == OP_QUAD_READ_LANE_AT || opcode == OP_QUAD_OP || opcode == OP_QUAD_VOTE
     validate_lane_width(cfg.lane_width)?
     validate_wave_stage(cfg.stage, opcode, is_quad)?
-    if cfg.include_helper_lanes && cfg.stage == .Fragment && !is_quad {
+    if cfg.include_helper_lanes && cfg.stage == .Fragment && !is_quad && opcode != OP_IS_HELPER_LANE {
         fail .Unsupported("WaveOpsIncludeHelperLanes is not supported on MSL 4.0")
     }
 
@@ -400,9 +799,14 @@ pub fn lower_wave_op(
         && !is_quad
         && opcode != OP_WAVE_GET_LANE_INDEX
         && opcode != OP_WAVE_GET_LANE_COUNT
+        && opcode != OP_IS_HELPER_LANE
+    let native_quad = quad_uses_native_cfg(cfg)
 
     let (expr, rty): (str, WaveValueType) = match op {
-        .IsFirstLane => ("simd_is_first()", .Scalar(.Bool))
+        .IsFirstLane => {
+            local.needs_lane_index = true
+            ("($MSL_LANE_INDEX_PARAM == simd_broadcast_first($MSL_LANE_INDEX_PARAM))", .Scalar(.Bool))
+        }
         .GetLaneIndex => {
             local.needs_lane_index = true
             (MSL_LANE_INDEX_PARAM.clone(), .Scalar(.U32))
@@ -456,7 +860,12 @@ pub fn lower_wave_op(
         .ReadLaneAt { value, lane, ty } => {
             require_expr(value, "waveReadLaneAt value")?
             require_expr(lane, "waveReadLaneAt lane")?
-            (shuffle_expr("simd_shuffle", value, "ushort($lane)", ty)?, .Scalar(ty))
+            reject_f64(ty, "waveReadLaneAt")?
+            local.needs_read_lane_at_helper = true
+            local.needs_lane_index = true
+            local.needs_lane_count = true
+            let clamped = "pf_wave_clamp_lane(uint($lane), $MSL_LANE_INDEX_PARAM, $MSL_LANE_COUNT_PARAM)"
+            (shuffle_bits_expr("simd_shuffle", value, clamped, ty)?, .Scalar(ty))
         }
         .ReadLaneFirst { value, ty } => {
             require_expr(value, "waveReadLaneFirst value")?
@@ -472,12 +881,18 @@ pub fn lower_wave_op(
                 .Max => "simd_max"
             }
             if is_fp {
-                ("$builtin($value)", .Scalar(ty))
+                match rop {
+                    .Min | .Max => {
+                        local.needs_fp_extreme_helper = true
+                        let fn_name = if rop == .Min { "pf_wave_fmin" } else { "pf_wave_fmax" }
+                        let cast = if ty == .F16 { "half($value)" } else { "float($value)" }
+                        ("$fn_name($cast)", .Scalar(ty))
+                    }
+                    .Sum | .Product => ("$builtin($value)", .Scalar(ty))
+                }
             } else if is_uint {
                 ("$builtin(as_type<uint>($value))", .Scalar(.U32))
             } else {
-                // Use unsigned reduction for Sum/Product so two's-complement wrap
-                // has zero signed-overflow UB; use signed int for Min/Max.
                 let e: str = match rop {
                     .Sum | .Product => "as_type<int>($builtin(as_type<uint>($value)))"
                     .Min | .Max => "$builtin(as_type<int>($value))"
@@ -509,7 +924,14 @@ pub fn lower_wave_op(
             }
             let (is_fp, is_uint) = check_arith_type(ty, sign, "wavePrefixOp")?
             if is_fp {
-                ("$builtin($value)", .Scalar(ty))
+                if pop == .Sum {
+                    local.needs_prefix_sum_fp_helper = true
+                    local.needs_lane_index = true
+                    let cast = if ty == .F16 { "half($value)" } else { "float($value)" }
+                    ("pf_wave_prefix_fsum($cast, $MSL_LANE_INDEX_PARAM)", .Scalar(ty))
+                } else {
+                    ("$builtin($value)", .Scalar(ty))
+                }
             } else if is_uint {
                 ("$builtin(as_type<uint>($value))", .Scalar(.U32))
             } else {
@@ -519,15 +941,37 @@ pub fn lower_wave_op(
         .QuadReadLaneAt { value, lane, lane_const, ty } => {
             require_expr(value, "quadReadLaneAt value")?
             require_expr(lane, "quadReadLaneAt lane")?
+            reject_f64(ty, "quadReadLaneAt")?
             if lane_const is .Some(lc) && lc > 3u32 {
                 fail .Invalid("quadReadLaneAt lane index $lc outside 0..=3")
             }
-            (shuffle_expr("quad_shuffle", value, "ushort($lane)", ty)?, .Scalar(ty))
+            if native_quad {
+                local.needs_quad_clamp_native_helper = true
+                local.needs_quad_lane_index = true
+                let clamped = "pf_quad_clamp_lane_native(uint($lane), $MSL_QUAD_LANE_PARAM)"
+                (shuffle_bits_expr("quad_shuffle", value, clamped, ty)?, .Scalar(ty))
+            } else {
+                local.needs_quad_clamp_simd_helper = true
+                local.needs_lane_index = true
+                let clamped = "pf_quad_clamp_lane_simd(uint($lane), $MSL_LANE_INDEX_PARAM)"
+                (shuffle_bits_expr("simd_shuffle", value, clamped, ty)?, .Scalar(ty))
+            }
         }
         .QuadOp { value, ty, dir } => {
             require_expr(value, "quadOp value")?
+            reject_f64(ty, "quadOp")?
             let mask = dir.xor_mask()
-            (shuffle_expr("quad_shuffle_xor", value, "ushort(${mask}u)", ty)?, .Scalar(ty))
+            if native_quad {
+                local.needs_quad_clamp_native_helper = true
+                local.needs_quad_lane_index = true
+                let clamped = "pf_quad_clamp_lane_native($MSL_QUAD_LANE_PARAM ^ ${mask}u, $MSL_QUAD_LANE_PARAM)"
+                (shuffle_bits_expr("quad_shuffle", value, clamped, ty)?, .Scalar(ty))
+            } else {
+                local.needs_quad_clamp_simd_helper = true
+                local.needs_lane_index = true
+                let clamped = "pf_quad_clamp_lane_simd(($MSL_LANE_INDEX_PARAM & 3u) ^ ${mask}u, $MSL_LANE_INDEX_PARAM)"
+                (shuffle_bits_expr("simd_shuffle", value, clamped, ty)?, .Scalar(ty))
+            }
         }
         .AllBitCount { cond } => {
             require_expr(cond, "waveAllBitCount condition")?
@@ -545,17 +989,95 @@ pub fn lower_wave_op(
                 .Scalar(.U32),
             )
         }
-        .Match { .. } => {
-            fail .Unsupported("waveMatch (dx.op $OP_WAVE_MATCH) is not lowered in dxil_wave")
+        .Match { value, ty } => {
+            if cfg.sm_minor < 5u8 {
+                fail .Invalid("partitioned wave operations require SM 6.5")
+            }
+            require_expr(value, "waveMatch value")?
+            match ty {
+                .Bool => fail .Invalid("partitioned wave operation on i1")
+                .F16 | .F32 | .F64 => fail .Unsupported("floating WaveMatch for signed zero and NaN")
+                .I32 | .U32 => {
+                    local.needs_wave_match_helper = true
+                    local.needs_lane_count = true
+                    ("pf_wave_match_u32(as_type<uint>($value), $MSL_LANE_COUNT_PARAM)", .Uint4)
+                }
+            }
         }
-        .MultiPrefixOp { .. } => {
-            fail .Unsupported("waveMultiPrefixOp (dx.op $OP_WAVE_MULTI_PREFIX_OP) is not lowered in dxil_wave")
+        .MultiPrefixOp { value, mask_lo, mask_hi, ty, op: mpop, sign } => {
+            if cfg.sm_minor < 5u8 {
+                fail .Invalid("partitioned wave operations require SM 6.5")
+            }
+            require_expr(value, "waveMultiPrefixOp value")?
+            require_expr(mask_lo, "waveMultiPrefixOp mask_lo")?
+            require_expr(mask_hi, "waveMultiPrefixOp mask_hi")?
+            match ty {
+                .Bool => fail .Invalid("partitioned wave operation on i1")
+                .F64 => fail .Unsupported("waveMultiPrefixOp does not support f64 operands in MSL 4.0")
+                .F16 | .F32 => {
+                    if sign != .Signed || !(mpop is .Sum | .Product) {
+                        fail .Invalid("invalid floating multi-prefix operation")
+                    }
+                    local.needs_wave_multi_prefix_fp_helper = true
+                    local.needs_lane_index = true
+                    local.needs_lane_count = true
+                    let is_prod = if mpop == .Product { "true" } else { "false" }
+                    let fn_name = if ty == .F16 { "pf_wave_multi_prefix_f16" } else { "pf_wave_multi_prefix_f32" }
+                    let cast = if ty == .F16 { "half($value)" } else { "float($value)" }
+                    (
+                        "$fn_name($cast, uint($mask_lo), uint($mask_hi), $MSL_LANE_INDEX_PARAM, $MSL_LANE_COUNT_PARAM, $is_prod)",
+                        .Scalar(ty),
+                    )
+                }
+                .I32 | .U32 => {
+                    local.needs_wave_multi_prefix_u32_helper = true
+                    local.needs_lane_index = true
+                    local.needs_lane_count = true
+                    let code = mpop.to_dxil()
+                    let call = "pf_wave_multi_prefix_u32(as_type<uint>($value), uint($mask_lo), uint($mask_hi), $MSL_LANE_INDEX_PARAM, $MSL_LANE_COUNT_PARAM, ${code}u)"
+                    if ty == .I32 {
+                        ("as_type<int>($call)", .Scalar(.I32))
+                    } else {
+                        (call, .Scalar(.U32))
+                    }
+                }
+            }
         }
-        .MultiPrefixBitCount { .. } => {
-            fail .Unsupported("waveMultiPrefixBitCount (dx.op $OP_WAVE_MULTI_PREFIX_BIT_COUNT) is not lowered in dxil_wave")
+        .MultiPrefixBitCount { cond, mask_lo, mask_hi } => {
+            if cfg.sm_minor < 5u8 {
+                fail .Invalid("partitioned wave operations require SM 6.5")
+            }
+            require_expr(cond, "waveMultiPrefixBitCount condition")?
+            require_expr(mask_lo, "waveMultiPrefixBitCount mask_lo")?
+            require_expr(mask_hi, "waveMultiPrefixBitCount mask_hi")?
+            local.needs_wave_multi_prefix_bit_count_helper = true
+            local.needs_lane_index = true
+            (
+                "pf_wave_multi_prefix_bit_count($cond, uint($mask_lo), uint($mask_hi), $MSL_LANE_INDEX_PARAM)",
+                .Scalar(.U32),
+            )
         }
-        .QuadVote { .. } => {
-            fail .Unsupported("quadVote (dx.op $OP_QUAD_VOTE, SM 6.7) is not lowered in dxil_wave")
+        .IsHelperLane => {
+            if cfg.sm_minor < 6u8 {
+                fail .Invalid("IsHelperLane needs a pixel shader of SM 6.6 or newer")
+            }
+            ("simd_is_helper_thread()", .Scalar(.Bool))
+        }
+        .QuadVote { cond, all } => {
+            if cfg.sm_minor < 7u8 {
+                fail .Invalid("QuadVote requires SM 6.7")
+            }
+            require_expr(cond, "quadVote condition")?
+            let vote = if all { "!($cond)" } else { cond.clone() }
+            let any_expr: str = if native_quad {
+                "quad_any($vote)"
+            } else {
+                local.needs_quad_vote_simd_helper = true
+                local.needs_lane_index = true
+                "pf_quad_any_simd($vote, $MSL_LANE_INDEX_PARAM)"
+            }
+            let final_expr = if all { "!($any_expr)" } else { any_expr }
+            (final_expr, .Scalar(.Bool))
         }
     }
 

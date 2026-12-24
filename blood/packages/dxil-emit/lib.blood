@@ -1,14 +1,13 @@
 namespace dxil_emit
 
 // Top-level facade, typed errors, shared emitter state, formatting helpers, and
-// descriptor-table indexing for the SM 6.0-6.6 CS/VS/PS/GS DXIL-to-MSL 4
-// emitter (including inline `RayQuery` SM 6.5-6.6 via `dxil_ray`).
+// descriptor-table indexing for the SM 6.0-6.8 CS/VS/PS/GS DXIL-to-MSL 4
+// emitter (including inline `RayQuery` SM 6.5-6.8 via `dxil_ray`).
 //
 // Consumes `dxil_parse.Shader`, `dxil_bind.BindingPlan`, `dxil_bind.OptHints`,
 // and `dxil_bind.StageEmitConfig` without depending on any optimizer package.
 // Out-of-scope stages (HS/DS/MS/AS/Library/Node/raytracing), adjacency or
-// multi-stream geometry, SM 6.7+, DXR raytracing library ops, unsupported
-// wave/quad ops (WaveMatch, WaveMultiPrefix*, IsHelperLane, QuadVote), 64-bit
+// multi-stream geometry, SM 6.9+, DXR raytracing library ops, 64-bit
 // UAV/shared atomics, raster order views, tiled/sparse residency, packed
 // filter, and heap LOD fail honestly with `EmitError.Unsupported`.
 //
@@ -128,13 +127,13 @@ pub struct EmittedShader {
     pub warnings: Vec<str>
 }
 
-/// Return a strict default `dxil_bind.StageEmitConfig` targeting macOS Metal 4.0
+/// Return a strict default `dxil_bind.StageEmitConfig` targeting macOS 27.0 (MSL 4.1)
 /// with an empty `function_name` so `translate_unoptimized` picks the canonical
 /// per-stage entry name (`port_compute`, `port_vertex`, or `port_fragment`).
 pub fn default_config() -> dxil_bind.StageEmitConfig {
     dxil_bind.StageEmitConfig {
         sample_mask: .None
-        target: shader_types.MetalTarget.macos(26u16, 0u16)
+        target: shader_types.MetalTarget.macos(27u16, 0u16)
         profile: .Strict
         compatibility_flags: 0u32
         root_flags: .None
@@ -155,8 +154,6 @@ priv struct EmitState {
     pub flags: HelperFlags
     pub wave_flags: dxil_wave.StageInputFlags
     pub warnings: Vec<str>
-    /// Fragment input `(id, row)` fields consumed by `evalSnapped`/`evalSampleIndex`/`evalCentroid`.
-    pub interpolants: Set<(u32, u32)>
     /// Promoted small (`2..=4` word) private allocas with verified constant-offset stores.
     pub scalar_allocas: Map<u64, u32>
     /// Constant word offsets `(ptr_id -> word)` for accesses into `scalar_allocas`.
@@ -176,7 +173,6 @@ priv fn EmitState.new(native_half: bool) -> EmitState {
         flags: helper_flags_none()
         wave_flags: dxil_wave.StageInputFlags.none()
         warnings: []
-        interpolants: Set.new()
         scalar_allocas: Map.new()
         scalar_offsets: Map.new()
         pixel_plan: .None
@@ -388,8 +384,8 @@ priv fn validate_stage_and_features(
 ) -> shader_types.ShaderStage fails { EmitError } {
     if shader.wave.profile is .Some(prof) {
         let _ = try { dxil_bind.check_program_kind(prof.kind)? } catch { e => fail EmitError.from_bind(e) }
-        if prof.major != 6u8 || prof.minor > 6u8 {
-            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
+        if prof.major != 6u8 || prof.minor > 8u8 {
+            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.8)")
         }
     }
     try { dxil_bind.check_excluded_features(shader)? } catch { e => fail EmitError.from_bind(e) }
@@ -427,8 +423,23 @@ priv fn validate_stage_and_features(
                         }
                     }
                 }
+                .Dx { opcode: 58, callee: _ } => {
+                    fail EmitError.Unsupported("cbufferLoad (opcode 58)").at(inst.loc.to_string())
+                }
                 .Dx { opcode: 71, callee: _ } => {
                     fail EmitError.Unsupported("tiled/sparse residency (checkAccessFullyMapped)").at(inst.loc.to_string())
+                }
+                .Dx { opcode: 74, callee: _ } => {
+                    fail EmitError.Unsupported("comparison gather requires D3D denormal handling on both reference and depth texels").at(inst.loc.to_string())
+                }
+                .Dx { opcode: 81, callee: _ } => {
+                    fail EmitError.Unsupported("calculateLOD (opcode 81)").at(inst.loc.to_string())
+                }
+                .Dx { opcode: 87 | 88 | 89, callee: _ } => {
+                    fail EmitError.Unsupported("eval interpolation intrinsic (opcode 87..=89)").at(inst.loc.to_string())
+                }
+                .Dx { opcode: 138, callee: _ } => {
+                    fail EmitError.Unsupported("viewID (opcode 138)").at(inst.loc.to_string())
                 }
                 .Dx { opcode: 223, callee: _ } => {
                     fail EmitError.Unsupported("raw texture gather").at(inst.loc.to_string())
@@ -461,22 +472,20 @@ priv fn check_depth_sampling(shader: dxil_parse.Shader, plan: dxil_bind.BindingP
             let .Dx { opcode, callee: _ } = inst.op else { continue }
             let is_tex_op = opcode == 60u32 || opcode == 61u32 || opcode == 62u32
                 || opcode == 63u32 || opcode == 64u32 || opcode == 65u32
-                || opcode == 66u32 || opcode == 67u32 || opcode == 73u32 || opcode == 74u32
+                || opcode == 66u32 || opcode == 67u32 || opcode == 73u32
             if !is_tex_op || inst.args.is_empty() {
                 continue
             }
             if plan.handles.get_cloned(inst.args[0]) is .Some(n) && n < plan.access.len() && plan.access[n].comparison {
                 let is_color_sample = opcode == 60u32 || opcode == 61u32
                 let is_allowed = opcode == 62u32 || opcode == 63u32 || opcode == 64u32
-                    || opcode == 65u32 || opcode == 66u32 || opcode == 74u32
+                    || opcode == 65u32 || opcode == 66u32
                 let is_1d = plan.access[n].kind is .Texture1d { .. } || plan.access[n].kind is .Texture1dArray { .. }
                 if !(is_allowed || (is_color_sample && is_1d)) {
                     fail EmitError.Unsupported("operation on a comparison depth view").at(inst.loc.to_string())
                 }
-                if opcode != 74u32 {
-                    if inst.result is .Some(rid) && rid < scalar_depth.len() {
-                        scalar_depth[rid] = true
-                    }
+                if inst.result is .Some(rid) && rid < scalar_depth.len() {
+                    scalar_depth[rid] = true
                 }
             }
         }
@@ -657,7 +666,6 @@ priv fn emit_common_body(
     let uses_wave = shader_uses_wave(shader)
     let convergent = plan.memory.group_sync
         || dxil_bind.shader_uses_derivatives(shader)
-        || dxil_bind.shader_uses_opcode(shader, 81u32)
         || uses_wave
     let flow_mode: FlowMode = if has_masked_grad { .MaskedQuad } else { .Normal }
     let cf = emit_control_flow(
@@ -675,9 +683,7 @@ priv fn emit_common_body(
         if plan.memory.group_sync {
             fail .Unsupported("group synchronization requires structured control flow")
         }
-        if dxil_bind.shader_uses_derivatives(shader)
-            || dxil_bind.shader_uses_opcode(shader, 81u32)
-        {
+        if dxil_bind.shader_uses_derivatives(shader) {
             fail .Unsupported("fragment derivatives require structured control flow")
         }
         if uses_wave {
@@ -819,14 +825,14 @@ priv fn emit_dx_op(
         return
     }
     if plan.stage == .Geometry
-        && (op == 4u32 || op == 5u32 || (op >= 97u32 && op <= 100u32) || op == 108u32 || op == 138u32)
+        && (op == 4u32 || op == 5u32 || (op >= 97u32 && op <= 100u32) || op == 108u32)
     {
         emit_geometry_intrinsic(mut out, shader, inst, op, st)?
         return
     }
     if op == 4u32 || op == 5u32 || op == 82u32 || op == 83u32 || op == 84u32
-        || op == 85u32 || op == 86u32 || op == 87u32 || op == 88u32 || op == 89u32
-        || op == 90u32 || op == 91u32 || op == 108u32 || op == 256u32 || op == 257u32
+        || op == 85u32 || op == 86u32 || op == 90u32 || op == 91u32 || op == 108u32
+        || op == 256u32 || op == 257u32
     {
         emit_graphics_intrinsic(mut out, shader, inst, op, st)?
         return
@@ -839,17 +845,17 @@ priv fn emit_dx_op(
         emit_interlocked(mut out, shader, plan, hints, inst, op, mut st)?
         return
     }
-    if op == 80u32 {
+    if op == 80u32 || op == 244u32 || op == 245u32 {
         emit_barrier(mut out, shader, plan, inst, op)?
         return
     }
-    if op == 244u32 || op == 245u32 || op == 246u32 {
-        fail .Unsupported("SM 6.8 extended barrier (opcode $op)")
+    if op == 246u32 {
+        fail .Unsupported("SM 6.8 node record barrier (opcode 246)")
     }
     if op == 71u32 {
         fail .Unsupported("tiled/sparse residency (checkAccessFullyMapped)")
     }
-    if op == 58u32 || op == 59u32 || op == 68u32 || op == 69u32 || op == 139u32 || op == 140u32 {
+    if op == 59u32 || op == 68u32 || op == 69u32 || op == 139u32 || op == 140u32 {
         if inst.args.len() < 2u64 { fail .Invalid("short buffer intrinsic (opcode $op)") }
         let ridx = lookup_resource_idx(plan, inst.args[0])?
         let r = plan.access[ridx]
@@ -872,8 +878,7 @@ priv fn emit_dx_op(
         return
     }
     if op == 60u32 || op == 61u32 || op == 62u32 || op == 63u32 || op == 64u32
-        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32 || op == 74u32
-        || op == 81u32
+        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32
     {
         if inst.args.is_empty() { fail .Invalid("short texture intrinsic (opcode $op)") }
         emit_texture_op(mut out, shader, plan, hints, cfg, inst, op, mut st)?
@@ -1150,9 +1155,62 @@ priv fn emit_wave_op(
             if a.len() != 1u64 { fail .Invalid("wavePrefixBitCount expects 1 operand") }
             .PrefixBitCount { cond: value_for(shader, a[0], false)? }
         }
+        165 => {
+            if a.len() != 1u64 { fail .Invalid("waveMatch expects 1 operand") }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            .Match { value: value_for(shader, a[0], nh)?, ty: wty }
+        }
+        166 => {
+            if a.len() != 7u64 { fail .Invalid("waveMultiPrefixOp expects 7 operands") }
+            let kind_code = shader_uint(shader, a[5])?
+            let sign_code = shader_uint(shader, a[6])?
+            let mpop = try {
+                dxil_wave.WaveMultiPrefixKind.from_dxil(kind_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let sign = try {
+                dxil_wave.WaveSignedness.from_dxil(sign_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let wty = wave_scalar_for(shader, a[0], sign == .Signed, nh)?
+            .MultiPrefixOp {
+                value: value_for(shader, a[0], nh)?
+                mask_lo: value_for(shader, a[1], false)?
+                mask_hi: value_for(shader, a[2], false)?
+                ty: wty
+                op: mpop
+                sign
+            }
+        }
+        167 => {
+            if a.len() != 5u64 { fail .Invalid("waveMultiPrefixBitCount expects 5 operands") }
+            .MultiPrefixBitCount {
+                cond: value_for(shader, a[0], false)?
+                mask_lo: value_for(shader, a[1], false)?
+                mask_hi: value_for(shader, a[2], false)?
+            }
+        }
+        221 => {
+            if !a.is_empty() { fail .Invalid("isHelperLane expects 0 operands") }
+            .IsHelperLane
+        }
+        222 => {
+            if a.len() != 2u64 { fail .Invalid("quadVote expects 2 operands") }
+            let kind_code = shader_uint(shader, a[1])?
+            if kind_code > 1u32 {
+                fail .Invalid("quadVote kind $kind_code outside 0..=1")
+            }
+            .QuadVote { cond: value_for(shader, a[0], false)?, all: kind_code == 1u32 }
+        }
         _ => fail .Unsupported("excluded feature: wave opcode $op")
     }
-    let wcfg = dxil_wave.WaveConfig.for_stage(stage)
+    let sm_minor: u8 = match shader.wave.profile {
+        .Some(prof) => prof.minor
+        .None => 8u8
+    }
+    let wcfg = dxil_wave.WaveConfig.for_shader(stage, shader.threads, sm_minor)
     let lw = try {
         dxil_wave.lower_wave_op(wcfg, wop, mut st.wave_flags)?
     } catch {
