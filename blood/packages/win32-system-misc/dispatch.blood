@@ -191,6 +191,37 @@ pub fn vtable_slot_va_moniker(slot: u32) -> Option<u64> {
     .Some(VTBL_IMONIKER_BASE + slot.to_u64() * DISPATCH_STRIDE)
 }
 
+/// Return the synthetic thunk VA for `IDXCoreAdapterFactory1` vtable `slot` (`0..9`).
+pub fn vtable_slot_va_dxcore_factory(slot: u32) -> Option<u64> {
+    if slot >= IDXCORE_FACTORY_VTABLE_SLOTS { return .None }
+    .Some(VTBL_IDXCORE_FACTORY_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for `IDXCoreAdapterList` vtable `slot` (`0..10`).
+pub fn vtable_slot_va_dxcore_list(slot: u32) -> Option<u64> {
+    if slot >= IDXCORE_LIST_VTABLE_SLOTS { return .None }
+    .Some(VTBL_IDXCORE_LIST_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for `IDXCoreAdapter` vtable `slot` (`0..13`).
+pub fn vtable_slot_va_dxcore_adapter(slot: u32) -> Option<u64> {
+    if slot >= IDXCORE_ADAPTER_VTABLE_SLOTS { return .None }
+    .Some(VTBL_IDXCORE_ADAPTER_BASE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Return `true` iff `va` is a synthetic export or COM vtable thunk belonging to `win32_system_misc`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    if va < DISPATCH_BASE || va >= DISPATCH_END {
+        return false
+    }
+    decode_slot(va, DISPATCH_BASE, EXPORT_COUNT).is_some()
+        || decode_slot(va, VTBL_IPROPERTYSTORE_BASE, IPROPERTYSTORE_VTABLE_SLOTS.to_u64()).is_some()
+        || decode_slot(va, VTBL_IMONIKER_BASE, IMONIKER_VTABLE_SLOTS.to_u64()).is_some()
+        || decode_slot(va, VTBL_IDXCORE_FACTORY_BASE, IDXCORE_FACTORY_VTABLE_SLOTS.to_u64()).is_some()
+        || decode_slot(va, VTBL_IDXCORE_LIST_BASE, IDXCORE_LIST_VTABLE_SLOTS.to_u64()).is_some()
+        || decode_slot(va, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64()).is_some()
+}
+
 /// Register all 82 exports across the 7 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     for i in 0u64..EXPORT_COUNT {
@@ -436,7 +467,7 @@ priv fn dispatch_export_index(
         85 => hr_to_rax(wer_report_submit(args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9))
         86 => hr_to_rax(wer_report_close_handle(args.rcx))
         // dxcore.dll (87..88)
-        87 => hr_to_rax(dxcore_create_adapter_factory(args.rcx, args.rdx))
+        87 => hr_to_rax(dxcore_create_adapter_factory_on(mut state, args.rcx, args.rdx))
         _ => hr_to_rax(E_NOTIMPL)
     }
 }
@@ -514,6 +545,15 @@ pub fn dispatch_system_misc(
     }
     if decode_slot(id, VTBL_IMONIKER_BASE, IMONIKER_VTABLE_SLOTS.to_u64()) is .Some(slot) {
         return .Some(dispatch_moniker_slot(mut state, slot, args))
+    }
+    if decode_slot(id, VTBL_IDXCORE_FACTORY_BASE, IDXCORE_FACTORY_VTABLE_SLOTS.to_u64()) is .Some(slot) {
+        return .Some(dispatch_dxcore_factory_slot(mut state, slot, args))
+    }
+    if decode_slot(id, VTBL_IDXCORE_LIST_BASE, IDXCORE_LIST_VTABLE_SLOTS.to_u64()) is .Some(slot) {
+        return .Some(dispatch_dxcore_list_slot(mut state, slot, args))
+    }
+    if decode_slot(id, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64()) is .Some(slot) {
+        return .Some(dispatch_dxcore_adapter_slot(mut state, slot, args))
     }
     .None
 }

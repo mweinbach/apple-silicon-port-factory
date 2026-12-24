@@ -14,9 +14,15 @@ pub const D3D11_DLL: str = "d3d11.dll"
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
 /// Exact `d3d11.dll` export names in canonical dispatch order (`0..D3D11_EXPORT_COUNT`).
-pub const D3D11_EXPORT_NAMES: [str; 2] = [
+pub const D3D11_EXPORT_NAMES: [str; 8] = [
     "D3D11CreateDevice"
     "D3D11CreateDeviceAndSwapChain"
+    "D3D11On12CreateDevice"
+    "D3D11CoreCreateDevice"
+    "D3D11CoreGetLayeredDeviceSize"
+    "D3D11CoreCreateLayeredDevice"
+    "D3D11CoreRegisterLayers"
+    "CreateDirect3D11DeviceFromDXGIDevice"
 ]
 
 /// Errors returned when registering `d3d11.dll` exports at an invalid target base.
@@ -43,6 +49,26 @@ pub struct Win64Args {
 
 pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
     Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u32, xmm1: 0u32, xmm2: 0u32, xmm3: 0u32 }
+}
+
+/// Construct `Win64Args` preserving the low 32-bit float lanes of `xmm0..xmm3`
+/// (required for `ClearDepthStencilView` `Depth` in `xmm3` and `SetResourceMinLOD` in `xmm2`).
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    xmm0: u32, xmm1: u32, xmm2: u32, xmm3: u32,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Read the `f32` argument in Win64 register slot `index` (`0..=3` from `xmm0..xmm3`).
+pub fn Win64Args.f32(a: Win64Args, index: u64) -> f32 {
+    match index {
+        0u64 => std.f32.from_bits(a.xmm0)
+        1u64 => std.f32.from_bits(a.xmm1)
+        2u64 => std.f32.from_bits(a.xmm2)
+        3u64 => std.f32.from_bits(a.xmm3)
+        _ => 0.0f32
+    }
 }
 
 pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
@@ -188,17 +214,21 @@ priv fn dispatch_device(
         10u64 => device_create_dsv(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
         11u64 => device_create_input_layout(mut st, args.rcx, args.rdx, args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)).to_u64()
         12u64 => device_create_vertex_shader(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
-        13u64 => device_not_impl_out(mut st, args.rcx, args.arg(4u64)).to_u64()
+        13u64 => device_create_geometry_shader(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
         14u64 => device_not_impl_out(mut st, args.rcx, args.arg(9u64)).to_u64()
         15u64 => device_create_pixel_shader(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
-        16u64 | 17u64 => device_not_impl_out(mut st, args.rcx, args.arg(4u64)).to_u64()
+        16u64 => device_create_hull_shader(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
+        17u64 => device_create_domain_shader(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
         18u64 => device_create_compute_shader(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
         19u64 => device_not_impl_out(mut st, args.rcx, args.rdx).to_u64()
         20u64 => device_create_blend_state(mut st, args.rcx, args.rdx, args.r8).to_u64()
         21u64 => device_create_depth_stencil_state(mut st, args.rcx, args.rdx, args.r8).to_u64()
         22u64 => device_create_rasterizer_state(mut st, args.rcx, args.rdx, args.r8).to_u64()
         23u64 => device_create_sampler_state(mut st, args.rcx, args.rdx, args.r8).to_u64()
-        24u64 | 25u64 | 26u64 | 27u64 => device_not_impl_out(mut st, args.rcx, args.r8).to_u64()
+        24u64 => device_create_query(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        25u64 => device_create_predicate(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        26u64 => device_not_impl_out(mut st, args.rcx, args.r8).to_u64()
+        27u64 => device_create_deferred_context(mut st, args.rcx, args.u32(1u64), args.r8).to_u64()
         28u64 => device_not_impl_out(mut st, args.rcx, args.r9).to_u64()
         29u64 => device_check_format_support(st, args.rcx, args.u32(1u64), args.r8).to_u64()
         30u64 => device_check_multisample_quality_levels(st, args.rcx, args.u32(1u64), args.u32(2u64), args.r9).to_u64()
@@ -211,9 +241,18 @@ priv fn dispatch_device(
         37u64 => device_get_feature_level(st, args.rcx).to_u64()
         38u64 => device_get_creation_flags(st, args.rcx).to_u64()
         39u64 => device_get_device_removed_reason(st, args.rcx).to_u64()
-        40u64 => { device_get_immediate_context(mut st, args.rcx, args.rdx); 0u64 }
+        40u64 | 43u64 => { device_get_immediate_context(mut st, args.rcx, args.rdx); 0u64 }
         41u64 => device_set_exception_mode(mut st, args.rcx, args.u32(1u64)).to_u64()
         42u64 => device_get_exception_mode(st, args.rcx).to_u64()
+        44u64 => device_create_deferred_context(mut st, args.rcx, args.u32(1u64), args.r8).to_u64()
+        45u64 => device_create_blend_state1(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        46u64 => device_create_rasterizer_state1(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        47u64 => device_create_device_context_state(
+            mut st, args.rcx, args.u32(1u64), args.r8, args.u32(3u64),
+            args.u32(4u64), args.arg(5u64), args.arg(6u64), args.arg(7u64),
+        ).to_u64()
+        48u64 => device_not_impl_out(mut st, args.rcx, args.r9).to_u64()
+        49u64 => device_not_impl_out(mut st, args.rcx, args.arg(4u64)).to_u64()
         _ => E_NOTIMPL.to_u64()
     }
 }
@@ -221,6 +260,9 @@ priv fn dispatch_device(
 priv fn dispatch_context(
     mut st: D3d11State, slot: u64, args: Win64Args,
 ) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.is_live_kind(args.rcx, .DeferredContext) {
+        return dispatch_deferred_context(mut st, slot, args)
+    }
     if slot < DEVICE_CHILD_VTABLE_LEN {
         return dispatch_device_child(mut st, slot, args)
     }
@@ -240,14 +282,31 @@ priv fn dispatch_context(
         19u64 => { ctx_ia_set_index_buffer(mut st, args.rcx, args.rdx, args.u32(2u64), args.u32(3u64)); 0u64 }
         20u64 => { ctx_draw_indexed_instanced(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.u32(3u64), args.u32(4u64).to_i32(), args.u32(5u64)); 0u64 }
         21u64 => { ctx_draw_instanced(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.u32(3u64), args.u32(4u64)); 0u64 }
+        22u64 => { ctx_set_cbs(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        23u64 => { ctx_set_shader(mut st, args.rcx, 3u32, args.rdx, args.u32(3u64)); 0u64 }
         24u64 => { ctx_ia_set_primitive_topology(mut st, args.rcx, args.u32(1u64)); 0u64 }
         25u64 => { ctx_set_srvs(mut st, args.rcx, 0u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         26u64 => { ctx_set_samplers(mut st, args.rcx, 0u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
-        29u64 => { st.record_error(E_NOTIMPL); E_NOTIMPL.to_u64() }
+        27u64 => { ctx_begin(mut st, args.rcx, args.rdx); 0u64 }
+        28u64 => { ctx_end(mut st, args.rcx, args.rdx); 0u64 }
+        29u64 => ctx_get_data(mut st, args.rcx, args.rdx, args.r8, args.u32(3u64), args.u32(4u64)).to_u64()
+        30u64 => { ctx_set_predication(mut st, args.rcx, args.rdx, args.u32(2u64)); 0u64 }
+        31u64 => { ctx_set_srvs(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        32u64 => { ctx_set_samplers(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         33u64 => { ctx_om_set_render_targets(mut st, args.rcx, args.u32(1u64), args.r8, args.r9); 0u64 }
+        34u64 => {
+            ctx_om_set_render_targets_and_uavs(
+                mut st, args.rcx, args.u32(1u64), args.r8, args.r9,
+                args.u32(4u64), args.u32(5u64), args.arg(6u64), args.arg(7u64),
+            )
+            0u64
+        }
         35u64 => { ctx_om_set_blend_state(mut st, args.rcx, args.rdx, args.r8, args.u32(3u64)); 0u64 }
         36u64 => { ctx_om_set_depth_stencil_state(mut st, args.rcx, args.rdx, args.u32(2u64)); 0u64 }
+        39u64 => { ctx_draw_indexed_instanced_indirect(mut st, args.rcx, args.rdx, args.u32(2u64)); 0u64 }
+        40u64 => { ctx_draw_instanced_indirect(mut st, args.rcx, args.rdx, args.u32(2u64)); 0u64 }
         41u64 => { ctx_dispatch(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.u32(3u64)); 0u64 }
+        42u64 => { ctx_dispatch_indirect(mut st, args.rcx, args.rdx, args.u32(2u64)); 0u64 }
         43u64 => { ctx_rs_set_state(mut st, args.rcx, args.rdx); 0u64 }
         44u64 => { ctx_rs_set_viewports(mut st, args.rcx, args.u32(1u64), args.r8); 0u64 }
         45u64 => { ctx_rs_set_scissor_rects(mut st, args.rcx, args.u32(1u64), args.r8); 0u64 }
@@ -267,6 +326,7 @@ priv fn dispatch_context(
             )
             0u64
         }
+        49u64 => { ctx_copy_structure_count(mut st, args.rcx, args.rdx, args.u32(2u64), args.r9); 0u64 }
         50u64 => { ctx_clear_rtv(mut st, args.rcx, args.rdx, args.r8); 0u64 }
         51u64 => { ctx_clear_uav_uint(mut st, args.rcx, args.rdx, args.r8); 0u64 }
         52u64 => { ctx_clear_uav_float(mut st, args.rcx, args.rdx, args.r8); 0u64 }
@@ -276,9 +336,21 @@ priv fn dispatch_context(
             ctx_clear_dsv(mut st, args.rcx, args.rdx, args.u32(2u64), depth, stencil)
             0u64
         }
-        56u64 => { st.record_error(E_NOTIMPL); 0u64 }
+        54u64 => { ctx_generate_mips(mut st, args.rcx, args.rdx); 0u64 }
+        55u64 => { ctx_set_resource_min_lod(mut st, args.rcx, args.rdx, std.f32.from_bits(args.xmm2)); 0u64 }
+        56u64 => std.f32.to_bits(ctx_get_resource_min_lod(st, args.rcx, args.rdx)).to_u64()
+        57u64 => { ctx_resolve_subresource(mut st, args.rcx, args.rdx, args.u32(2u64), args.r9, args.u32(4u64), args.u32(5u64)); 0u64 }
+        58u64 => { ctx_execute_command_list(mut st, args.rcx, args.rdx, args.u32(2u64)); 0u64 }
+        59u64 => { ctx_set_srvs(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        60u64 => { ctx_set_shader(mut st, args.rcx, 4u32, args.rdx, args.u32(3u64)); 0u64 }
+        61u64 => { ctx_set_samplers(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        62u64 => { ctx_set_cbs(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        63u64 => { ctx_set_srvs(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        64u64 => { ctx_set_shader(mut st, args.rcx, 5u32, args.rdx, args.u32(3u64)); 0u64 }
+        65u64 => { ctx_set_samplers(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        66u64 => { ctx_set_cbs(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         67u64 => { ctx_set_srvs(mut st, args.rcx, 2u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
-        68u64 => { ctx_cs_set_uavs(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        68u64 => { ctx_cs_set_uavs_with_counts(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64)); 0u64 }
         69u64 => { ctx_set_shader(mut st, args.rcx, 2u32, args.rdx, args.u32(3u64)); 0u64 }
         70u64 => { ctx_set_samplers(mut st, args.rcx, 2u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         71u64 => { ctx_set_cbs(mut st, args.rcx, 2u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
@@ -291,15 +363,35 @@ priv fn dispatch_context(
         78u64 => { ctx_ia_get_input_layout(mut st, args.rcx, args.rdx); 0u64 }
         79u64 => { ctx_ia_get_vertex_buffers(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
         80u64 => { ctx_ia_get_index_buffer(mut st, args.rcx, args.rdx, args.r8, args.r9); 0u64 }
+        81u64 => { ctx_get_cbs(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        82u64 => { ctx_get_shader(mut st, args.rcx, 3u32, args.rdx, args.r9); 0u64 }
         83u64 => { ctx_ia_get_primitive_topology(st, args.rcx, args.rdx); 0u64 }
         84u64 => { ctx_get_srvs(mut st, args.rcx, 0u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         85u64 => { ctx_get_samplers(mut st, args.rcx, 0u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        86u64 => { ctx_get_predication(mut st, args.rcx, args.rdx, args.r8); 0u64 }
+        87u64 => { ctx_get_srvs(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        88u64 => { ctx_get_samplers(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         89u64 => { ctx_om_get_render_targets(mut st, args.rcx, args.u32(1u64), args.r8, args.r9); 0u64 }
+        90u64 => {
+            ctx_om_get_render_targets_and_uavs(
+                mut st, args.rcx, args.u32(1u64), args.r8, args.r9,
+                args.u32(4u64), args.u32(5u64), args.arg(6u64),
+            )
+            0u64
+        }
         91u64 => { ctx_om_get_blend_state(mut st, args.rcx, args.rdx, args.r8, args.r9); 0u64 }
         92u64 => { ctx_om_get_depth_stencil_state(mut st, args.rcx, args.rdx, args.r8); 0u64 }
         94u64 => { ctx_rs_get_state(mut st, args.rcx, args.rdx); 0u64 }
         95u64 => { ctx_rs_get_viewports(st, args.rcx, args.rdx, args.r8); 0u64 }
         96u64 => { ctx_rs_get_scissor_rects(st, args.rcx, args.rdx, args.r8); 0u64 }
+        97u64 => { ctx_get_srvs(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        98u64 => { ctx_get_shader(mut st, args.rcx, 4u32, args.rdx, args.r9); 0u64 }
+        99u64 => { ctx_get_samplers(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        100u64 => { ctx_get_cbs(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        101u64 => { ctx_get_srvs(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        102u64 => { ctx_get_shader(mut st, args.rcx, 5u32, args.rdx, args.r9); 0u64 }
+        103u64 => { ctx_get_samplers(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
+        104u64 => { ctx_get_cbs(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         105u64 => { ctx_get_srvs(mut st, args.rcx, 2u32, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         106u64 => { ctx_cs_get_uavs(mut st, args.rcx, args.u32(1u64), args.u32(2u64), args.r9); 0u64 }
         107u64 => { ctx_get_shader(mut st, args.rcx, 2u32, args.rdx, args.r9); 0u64 }
@@ -309,8 +401,40 @@ priv fn dispatch_context(
         111u64 => { ctx_flush(mut st, args.rcx); 0u64 }
         112u64 => ctx_get_type(st, args.rcx).to_u64()
         113u64 => ctx_get_context_flags(st, args.rcx).to_u64()
-        114u64 => ctx_finish_command_list(mut st, args.rcx, args.r8).to_u64()
-        // Deferred HS/DS/GS/SO/indirect/query/predication/mips/resolve/cmdlist slots:
+        114u64 => ctx_finish_command_list_ex(mut st, args.rcx, args.u32(1u64), args.r8).to_u64()
+        115u64 => {
+            ctx_copy_subresource_region1(
+                mut st, args.rcx, args.rdx, args.u32(2u64),
+                args.u32(3u64), args.u32(4u64), args.u32(5u64),
+                args.arg(6u64), args.u32(7u64), args.arg(8u64), args.u32(9u64),
+            )
+            0u64
+        }
+        116u64 => {
+            ctx_update_subresource1(
+                mut st, args.rcx, args.rdx, args.u32(2u64),
+                args.r9, args.arg(4u64), args.u32(5u64), args.u32(6u64), args.u32(7u64),
+            )
+            0u64
+        }
+        117u64 => { ctx_discard_resource(mut st, args.rcx, args.rdx); 0u64 }
+        118u64 => { ctx_discard_view(mut st, args.rcx, args.rdx); 0u64 }
+        119u64 => { ctx_set_cbs1(mut st, args.rcx, 0u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        120u64 => { ctx_set_cbs1(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        121u64 => { ctx_set_cbs1(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        122u64 => { ctx_set_cbs1(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        123u64 => { ctx_set_cbs1(mut st, args.rcx, 1u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        124u64 => { ctx_set_cbs1(mut st, args.rcx, 2u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        125u64 => { ctx_get_cbs1(mut st, args.rcx, 0u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        126u64 => { ctx_get_cbs1(mut st, args.rcx, 4u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        127u64 => { ctx_get_cbs1(mut st, args.rcx, 5u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        128u64 => { ctx_get_cbs1(mut st, args.rcx, 3u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        129u64 => { ctx_get_cbs1(mut st, args.rcx, 1u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        130u64 => { ctx_get_cbs1(mut st, args.rcx, 2u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64)); 0u64 }
+        131u64 => { ctx_swap_device_context_state(mut st, args.rcx, args.rdx, args.r8); 0u64 }
+        132u64 => { ctx_clear_view(mut st, args.rcx, args.rdx, args.r8, args.r9, args.u32(4u64)); 0u64 }
+        133u64 => { ctx_discard_view1(mut st, args.rcx, args.rdx, args.r8, args.u32(3u64)); 0u64 }
+        // Stream-output / DrawAuto / remaining deferred slots:
         _ => { st.record_error(E_NOTIMPL); 0u64 }
     }
 }
@@ -351,8 +475,34 @@ priv fn dispatch_state_obj(
     }
     match slot {
         7u64 => { state_get_desc(st, args.rcx, args.rdx); 0u64 }
+        8u64 => { state1_get_desc1(st, args.rcx, args.rdx); 0u64 }
         _ => E_NOTIMPL.to_u64()
     }
+}
+
+priv fn dispatch_query(
+    mut st: D3d11State, slot: u64, args: Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if slot < DEVICE_CHILD_VTABLE_LEN {
+        return dispatch_device_child(mut st, slot, args)
+    }
+    match slot {
+        7u64 => query_get_data_size(st, args.rcx).to_u64()
+        8u64 => { query_get_desc(st, args.rcx, args.rdx); 0u64 }
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_cmdlist(
+    mut st: D3d11State, slot: u64, args: Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if slot < DEVICE_CHILD_VTABLE_LEN {
+        return dispatch_device_child(mut st, slot, args)
+    }
+    if slot == 7u64 {
+        return cmdlist_get_context_flags(st, args.rcx).to_u64()
+    }
+    E_NOTIMPL.to_u64()
 }
 
 priv fn dispatch_dxgi_device(
@@ -373,6 +523,12 @@ priv fn dispatch_dxgi_device(
         9u64 => { st.record_error(E_NOTIMPL); E_NOTIMPL.to_u64() }
         10u64 => dxgi_device_set_gpu_priority(mut st, args.rcx, args.u32(1u64).to_i32()).to_u64()
         11u64 => dxgi_device_get_gpu_priority(st, args.rcx, args.rdx).to_u64()
+        12u64 => dxgi_device_set_max_frame_latency(mut st, args.rcx, args.u32(1u64)).to_u64()
+        13u64 => dxgi_device_get_max_frame_latency(st, args.rcx, args.rdx).to_u64()
+        14u64 => dxgi_device_offer_resources(st, args.rcx, args.u32(1u64), args.r8, args.u32(3u64)).to_u64()
+        15u64 => dxgi_device_reclaim_resources(st, args.rcx, args.u32(1u64), args.r8, args.r9).to_u64()
+        16u64 => dxgi_device_enqueue_set_event(mut st, args.rcx, args.rdx).to_u64()
+        17u64 => { dxgi_device_trim(mut st, args.rcx); 0u64 }
         _ => E_NOTIMPL.to_u64()
     }
 }
@@ -385,28 +541,54 @@ pub fn dispatch_va(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    provide { win32_dxgi.DxgiSurfaceHook.Headless } {
+        dispatch_va_with_surface(mut st, va, args)
+    }
+}
+
+/// Dispatch a synthetic `d3d11.dll` export or COM vtable thunk `va` using the
+/// caller-provided `win32_dxgi.DxgiSurfaceHook` (for windowed `D3D11CreateDeviceAndSwapChain`).
+pub fn dispatch_va_with_surface(
+    mut st: D3d11State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook } {
     if !st.is_d3d11_va(va) {
         return .None
     }
     let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
     if mid < METHOD_DEVICE_BASE {
-        let ret: u32 = match mid {
+        let ret: u64 = match mid {
             0u64 => d3d11_create_device(
                 mut st,
                 args.rcx, args.u32(1u64), args.r8, args.u32(3u64),
                 args.arg(4u64), args.u32(5u64), args.u32(6u64),
                 args.arg(7u64), args.arg(8u64), args.arg(9u64),
-            )
-            1u64 => d3d11_create_device_and_swap_chain(
+            ).to_u64()
+            1u64 => d3d11_create_device_and_swap_chain_with_surface(
                 mut st,
                 args.rcx, args.u32(1u64), args.r8, args.u32(3u64),
                 args.arg(4u64), args.u32(5u64), args.u32(6u64),
                 args.arg(7u64), args.arg(8u64), args.arg(9u64),
                 args.arg(10u64), args.arg(11u64),
-            )
-            _ => E_NOTIMPL
+            ).to_u64()
+            2u64 => d3d11_on_12_create_device(
+                mut st,
+                args.rcx, args.u32(1u64), args.r8, args.u32(3u64),
+                args.arg(4u64), args.u32(5u64), args.u32(6u64),
+                args.arg(7u64), args.arg(8u64), args.arg(9u64),
+            ).to_u64()
+            3u64 => d3d11_core_create_device(
+                mut st,
+                args.rcx, args.rdx, args.u32(2u64), args.r9, args.u32(4u64), args.arg(5u64),
+            ).to_u64()
+            4u64 => d3d11_core_get_layered_device_size(args.rcx, args.rdx)
+            5u64 => d3d11_core_create_layered_device(args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)).to_u64()
+            6u64 => d3d11_core_register_layers().to_u64()
+            7u64 => create_direct3d11_device_from_dxgi_device(mut st, args.rcx, args.rdx).to_u64()
+            _ => E_NOTIMPL.to_u64()
         }
-        return .Some(ret.to_u64())
+        return .Some(ret)
     }
     if mid < METHOD_CONTEXT_BASE { return .Some(dispatch_device(mut st, mid - METHOD_DEVICE_BASE, args)) }
     if mid < METHOD_BUFFER_BASE { return .Some(dispatch_context(mut st, mid - METHOD_CONTEXT_BASE, args)) }
@@ -420,27 +602,108 @@ pub fn dispatch_va(
     if mid < METHOD_VS_BASE { return .Some(dispatch_view(mut st, mid - METHOD_DSV_BASE, args)) }
     if mid < METHOD_PS_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_VS_BASE, args)) }
     if mid < METHOD_CS_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_PS_BASE, args)) }
-    if mid < METHOD_IL_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_CS_BASE, args)) }
+    if mid < METHOD_GS_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_CS_BASE, args)) }
+    if mid < METHOD_HS_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_GS_BASE, args)) }
+    if mid < METHOD_DS_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_HS_BASE, args)) }
+    if mid < METHOD_IL_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_DS_BASE, args)) }
     if mid < METHOD_BLEND_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_IL_BASE, args)) }
-    if mid < METHOD_DSS_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_BLEND_BASE, args)) }
+    if mid < METHOD_BLEND1_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_BLEND_BASE, args)) }
+    if mid < METHOD_DSS_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_BLEND1_BASE, args)) }
     if mid < METHOD_RAST_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_DSS_BASE, args)) }
-    if mid < METHOD_SAMPLER_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_RAST_BASE, args)) }
-    if mid < METHOD_DXGI_DEV_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_SAMPLER_BASE, args)) }
-    .Some(dispatch_dxgi_device(mut st, mid - METHOD_DXGI_DEV_BASE, args))
+    if mid < METHOD_RAST1_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_RAST_BASE, args)) }
+    if mid < METHOD_SAMPLER_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_RAST1_BASE, args)) }
+    if mid < METHOD_QUERY_BASE { return .Some(dispatch_state_obj(mut st, mid - METHOD_SAMPLER_BASE, args)) }
+    if mid < METHOD_CMDLIST_BASE { return .Some(dispatch_query(mut st, mid - METHOD_QUERY_BASE, args)) }
+    if mid < METHOD_CTX_STATE_BASE { return .Some(dispatch_cmdlist(mut st, mid - METHOD_CMDLIST_BASE, args)) }
+    if mid < METHOD_DXGI_DEV_BASE { return .Some(dispatch_device_child(mut st, mid - METHOD_CTX_STATE_BASE, args)) }
+    if mid < METHOD_DXGI_RES1_BASE { return .Some(dispatch_dxgi_device(mut st, mid - METHOD_DXGI_DEV_BASE, args)) }
+    if mid < METHOD_DXGI_SURF2_BASE { return .Some(dispatch_dxgi_resource1(mut st, mid - METHOD_DXGI_RES1_BASE, args)) }
+    if mid < METHOD_DXGI_KM_BASE { return .Some(dispatch_dxgi_surface2(mut st, mid - METHOD_DXGI_SURF2_BASE, args)) }
+    if mid < METHOD_INTEROP_DEV_BASE { return .Some(dispatch_dxgi_keyed_mutex(mut st, mid - METHOD_DXGI_KM_BASE, args)) }
+    if mid < METHOD_DXGI_ACCESS_BASE { return .Some(dispatch_interop_device(mut st, mid - METHOD_INTEROP_DEV_BASE, args)) }
+    .Some(dispatch_dxgi_access(mut st, mid - METHOD_DXGI_ACCESS_BASE, args))
 }
 
-/// Forward a thunk VA belonging to the embedded headless `win32_dxgi.DxgiState`
+/// Forward a thunk VA belonging to the embedded `win32_dxgi.DxgiState`
 /// (such as `IDXGISwapChain` methods returned by `D3D11CreateDeviceAndSwapChain`).
 pub fn dispatch_dxgi_va(
     mut st: D3d11State,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    provide { win32_dxgi.DxgiSurfaceHook.Headless } {
+        dispatch_dxgi_va_with_surface(mut st, va, args)
+    }
+}
+
+/// Forward a thunk VA belonging to the embedded `win32_dxgi.DxgiState` using the
+/// caller-provided `win32_dxgi.DxgiSurfaceHook`, flushing pending D3D11 work on
+/// `Present`, rotating the 3-slice descriptor ring, wrapping `ID3D11Texture2D`
+/// back buffers on `GetBuffer`, syncing external back-buffer refs before
+/// `ResizeBuffers`, and retaining owning devices queued by `GetDevice`.
+pub fn dispatch_dxgi_va_with_surface(
+    mut st: D3d11State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook } {
     if !st.dxgi.is_dxgi_va(va) {
         return .None
     }
+    let mid = (va - st.dxgi.dispatch_base) / win32_dxgi.DISPATCH_STRIDE
+    let is_sc = mid >= win32_dxgi.METHOD_SWAPCHAIN_BASE && mid < win32_dxgi.METHOD_PROXY_BASE
+    let sc_slot = if is_sc { mid - win32_dxgi.METHOD_SWAPCHAIN_BASE } else { 0xFFFFu64 }
+    let is_present = is_sc && (sc_slot == win32_dxgi.SC_PRESENT || sc_slot == win32_dxgi.SC_PRESENT1)
+    if is_present {
+        st.flush_cmds(false)
+    }
+    if is_sc && (sc_slot == win32_dxgi.SC_RESIZE_BUFFERS || sc_slot == win32_dxgi.SC_RESIZE_BUFFERS1) {
+        if st.dxgi.swapchain_id(args.rcx) is .Some(sc_id) {
+            sync_swapchain_external_refs(mut st, sc_id.to_raw())
+        }
+    }
+    if is_sc && sc_slot == win32_dxgi.SC_GET_BUFFER {
+        let index = args.u32(1u64)
+        let riid_va = args.r8
+        let pp_surf = args.r9
+        if pp_surf != 0u64 && win32_dxgi.Guid.read_guest(riid_va) is .Some(riid) {
+            let want_d3d11 = win32_dxgi.Guid.eq(riid, iid_id3d11_texture2d())
+                || win32_dxgi.Guid.eq(riid, iid_id3d11_resource())
+                || win32_dxgi.Guid.eq(riid, iid_idxgi_surface())
+                || win32_dxgi.Guid.eq(riid, iid_idxgi_surface1())
+                || win32_dxgi.Guid.eq(riid, iid_idxgi_surface2())
+                || win32_dxgi.Guid.eq(riid, iid_idxgi_resource())
+                || win32_dxgi.Guid.eq(riid, iid_idxgi_resource1())
+            if want_d3d11 {
+                if st.dxgi.swapchain_id(args.rcx) is .Some(sc_id) {
+                    let _ = guest_wr_u64(pp_surf, 0u64)
+                    match wrap_swapchain_back_buffer_tex2d(mut st, sc_id, index) {
+                        .Ok(tex_va) => {
+                            let hr = if win32_dxgi.Guid.eq(riid, iid_id3d11_texture2d()) || win32_dxgi.Guid.eq(riid, iid_id3d11_resource()) {
+                                let _ = guest_wr_u64(pp_surf, tex_va)
+                                S_OK
+                            } else {
+                                let qhr = com_query_interface(mut st, tex_va, riid_va, pp_surf)
+                                let _ = com_release(mut st, tex_va)
+                                qhr
+                            }
+                            return .Some(hr.to_u64())
+                        }
+                        .Err(hr) => return .Some(hr.to_u64())
+                    }
+                }
+            }
+        }
+    }
     let dx_args = win32_dxgi.Win64Args.from_host_call(args.rcx, args.rdx, args.r8, args.r9, args.rsp)
-    provide { win32_dxgi.DxgiSurfaceHook.Headless, win32_dxgi.DxgiResourceHook.Standalone } {
+    let res = provide { win32_dxgi.DxgiResourceHook.Standalone } {
         win32_dxgi.dispatch_va(mut st.dxgi, mut st.dev, va, dx_args)
     }
+    let addrefs = st.dxgi.drain_pending_device_addrefs()
+    for i in 0u64..addrefs.len() {
+        let _ = com_add_ref(mut st, addrefs[i])
+    }
+    if is_present && (args.u32(2u64) & win32_dxgi.DXGI_PRESENT_TEST) == 0u32 {
+        st.advance_descriptor_ring_frame()
+    }
+    res
 }

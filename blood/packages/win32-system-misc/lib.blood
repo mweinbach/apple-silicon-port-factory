@@ -30,13 +30,22 @@ pub const EXPORT_COUNT: u64 = 88
 /// Exact COM vtable slot counts verified against Microsoft SDK `propsys.h` / `objidl.h`.
 pub const IPROPERTYSTORE_VTABLE_SLOTS: u32 = 8
 pub const IMONIKER_VTABLE_SLOTS: u32 = 23
+pub const IDXCORE_FACTORY_VTABLE_SLOTS: u32 = 9
+pub const IDXCORE_LIST_VTABLE_SLOTS: u32 = 10
+pub const IDXCORE_ADAPTER_VTABLE_SLOTS: u32 = 13
 
 /// Synthetic dispatch thunk VA base for `IPropertyStore` (8 slots).
 pub const VTBL_IPROPERTYSTORE_BASE: u64 = DISPATCH_BASE + 0x1000
 /// Synthetic dispatch thunk VA base for `IMoniker` (23 slots).
 pub const VTBL_IMONIKER_BASE: u64 = DISPATCH_BASE + 0x1100
+/// Synthetic dispatch thunk VA base for `IDXCoreAdapterFactory1` (9 slots).
+pub const VTBL_IDXCORE_FACTORY_BASE: u64 = DISPATCH_BASE + 0x1300
+/// Synthetic dispatch thunk VA base for `IDXCoreAdapterList` (10 slots).
+pub const VTBL_IDXCORE_LIST_BASE: u64 = DISPATCH_BASE + 0x1400
+/// Synthetic dispatch thunk VA base for `IDXCoreAdapter` (13 slots).
+pub const VTBL_IDXCORE_ADAPTER_BASE: u64 = DISPATCH_BASE + 0x1500
 /// Exclusive upper bound of the default dispatch token range (exports + COM thunks).
-pub const DISPATCH_END: u64 = VTBL_IMONIKER_BASE + (IMONIKER_VTABLE_SLOTS.to_u64() * DISPATCH_STRIDE)
+pub const DISPATCH_END: u64 = VTBL_IDXCORE_ADAPTER_BASE + (IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64() * DISPATCH_STRIDE)
 
 /// Default game-agnostic local account name.
 pub const DEFAULT_USER_NAME: str = "user"
@@ -113,6 +122,14 @@ pub const INET_E_INVALID_URL: i32 = -0x7FF3_FFFE
 pub const INET_E_DOWNLOAD_FAILURE: i32 = -0x7FF3_FFF8
 /// `INET_E_DEFAULT_ACTION` (`0x800C_0011`).
 pub const INET_E_DEFAULT_ACTION: i32 = -0x7FF3_FFEF
+/// `DXGI_ERROR_INVALID_CALL` (`0x887A_0001`).
+pub const DXGI_ERROR_INVALID_CALL: i32 = -0x7785_FFFF
+/// `DXGI_ERROR_NOT_FOUND` (`0x887A_0002`).
+pub const DXGI_ERROR_NOT_FOUND: i32 = -0x7785_FFFE
+/// `DXGI_ERROR_MORE_DATA` (`0x887A_0003`).
+pub const DXGI_ERROR_MORE_DATA: i32 = -0x7785_FFFD
+/// `DXGI_ERROR_UNSUPPORTED` (`0x887A_0004`).
+pub const DXGI_ERROR_UNSUPPORTED: i32 = -0x7785_FFFC
 
 /// `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
 pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
@@ -130,11 +147,14 @@ priv const DEFAULT_PAGE_SIZE: u64 = 4096
 priv const VTABLE_PAGE_MIN_BYTES: u64 = 4096
 priv const VTABLE_OFF_IPROPERTYSTORE: u64 = 0x000 // 8 * 8 = 64 bytes
 priv const VTABLE_OFF_IMONIKER: u64 = 0x080 // 23 * 8 = 184 bytes
+priv const VTABLE_OFF_IDXCORE_FACTORY: u64 = 0x180 // 9 * 8 = 72 bytes
+priv const VTABLE_OFF_IDXCORE_LIST: u64 = 0x200 // 10 * 8 = 80 bytes
+priv const VTABLE_OFF_IDXCORE_ADAPTER: u64 = 0x280 // 13 * 8 = 104 bytes
 
 // Guest-visible 32-byte COM object header layout in `PROT_RW` slab pages:
 //   +0x00: lpVtbl   (u64)
 //   +0x08: magic    (u32) = COM_HEADER_MAGIC ("CSYM")
-//   +0x0C: kind     (u32) = COM_KIND_PROPSTORE (1) or COM_KIND_MONIKER (2)
+//   +0x0C: kind     (u32) = COM_KIND_* (1..=5)
 //   +0x10: slot     (u32)
 //   +0x14: gen      (u32)
 //   +0x18: reserved (u64) = 0
@@ -142,6 +162,9 @@ priv const COM_HEADER_SIZE: u64 = 32
 priv const COM_HEADER_MAGIC: u32 = 0x4D59_5343u32
 priv const COM_KIND_PROPSTORE: u32 = 1u32
 priv const COM_KIND_MONIKER: u32 = 2u32
+priv const COM_KIND_DXCORE_FACTORY: u32 = 3u32
+priv const COM_KIND_DXCORE_LIST: u32 = 4u32
+priv const COM_KIND_DXCORE_ADAPTER: u32 = 5u32
 priv const RETIRED_VA_QUARANTINE: u64 = 1024
 
 @derive(Copy, Eq)
@@ -213,6 +236,17 @@ pub struct SystemMiscState {
     priv free_monikers: Vec<u32>
     priv live_com_objects: u32
     priv iuri_urls: Map<u64, str>
+    priv dxcore_info: DxCoreAdapterInfo
+    priv dxcore_local_reservation: u64
+    priv dxcore_non_local_reservation: u64
+    priv dxcore_factories: Vec<DxCoreFactorySlot>
+    priv free_dxcore_factories: Vec<u32>
+    priv dxcore_lists: Vec<DxCoreListSlot>
+    priv free_dxcore_lists: Vec<u32>
+    priv dxcore_adapters: Vec<DxCoreAdapterSlot>
+    priv free_dxcore_adapters: Vec<u32>
+    priv dxcore_next_cookie: u32
+    priv dxcore_cookies: Set<u32>
 }
 
 /// Create a fresh `SystemMiscState` with `config` (pure; mappings are lazy).
@@ -243,6 +277,17 @@ pub fn SystemMiscState.with_config(move config: SystemMiscConfig) -> SystemMiscS
         free_monikers: Vec.new()
         live_com_objects: 0u32
         iuri_urls: Map.new()
+        dxcore_info: DxCoreAdapterInfo.default_adapter()
+        dxcore_local_reservation: 0u64
+        dxcore_non_local_reservation: 0u64
+        dxcore_factories: Vec.new()
+        free_dxcore_factories: Vec.new()
+        dxcore_lists: Vec.new()
+        free_dxcore_lists: Vec.new()
+        dxcore_adapters: Vec.new()
+        free_dxcore_adapters: Vec.new()
+        dxcore_next_cookie: 1u32
+        dxcore_cookies: Set.new()
     }
 }
 
@@ -369,6 +414,16 @@ pub fn SystemMiscState.destroy(mut state: SystemMiscState) needs { port_guest_me
     state.free_monikers.clear()
     state.live_com_objects = 0u32
     state.iuri_urls.clear()
+    state.dxcore_local_reservation = 0u64
+    state.dxcore_non_local_reservation = 0u64
+    state.dxcore_factories.clear()
+    state.free_dxcore_factories.clear()
+    state.dxcore_lists.clear()
+    state.free_dxcore_lists.clear()
+    state.dxcore_adapters.clear()
+    state.free_dxcore_adapters.clear()
+    state.dxcore_next_cookie = 1u32
+    state.dxcore_cookies.clear()
     let prev = std.mem.replace(mut state.heap, .None)
     if move prev is .Some(h) {
         let _ = (try h.destroy()).is_ok()
@@ -515,6 +570,9 @@ priv fn ensure_vtable_page(mut state: SystemMiscState) -> bool needs { port_gues
     let .Some((va, len)) = alloc_rw_page(VTABLE_PAGE_MIN_BYTES) else { return false }
     let ok = populate_vtable(va + VTABLE_OFF_IPROPERTYSTORE, VTBL_IPROPERTYSTORE_BASE, IPROPERTYSTORE_VTABLE_SLOTS)
         && populate_vtable(va + VTABLE_OFF_IMONIKER, VTBL_IMONIKER_BASE, IMONIKER_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_IDXCORE_FACTORY, VTBL_IDXCORE_FACTORY_BASE, IDXCORE_FACTORY_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_IDXCORE_LIST, VTBL_IDXCORE_LIST_BASE, IDXCORE_LIST_VTABLE_SLOTS)
+        && populate_vtable(va + VTABLE_OFF_IDXCORE_ADAPTER, VTBL_IDXCORE_ADAPTER_BASE, IDXCORE_ADAPTER_VTABLE_SLOTS)
     if !ok {
         let _ = free_rw_page(va, len)
         return false
@@ -590,6 +648,15 @@ priv fn resolve_com_handle(state: SystemMiscState, this_va: u64, expect_kind: u3
     } else if expect_kind == COM_KIND_MONIKER {
         if idx >= state.monikers.len() { return .None }
         if !state.monikers[idx].alive || state.monikers[idx].gen != h.gen { return .None }
+    } else if expect_kind == COM_KIND_DXCORE_FACTORY {
+        if idx >= state.dxcore_factories.len() { return .None }
+        if !state.dxcore_factories[idx].alive || state.dxcore_factories[idx].gen != h.gen { return .None }
+    } else if expect_kind == COM_KIND_DXCORE_LIST {
+        if idx >= state.dxcore_lists.len() { return .None }
+        if !state.dxcore_lists[idx].alive || state.dxcore_lists[idx].gen != h.gen { return .None }
+    } else if expect_kind == COM_KIND_DXCORE_ADAPTER {
+        if idx >= state.dxcore_adapters.len() { return .None }
+        if !state.dxcore_adapters[idx].alive || state.dxcore_adapters[idx].gen != h.gen { return .None }
     } else {
         return .None
     }

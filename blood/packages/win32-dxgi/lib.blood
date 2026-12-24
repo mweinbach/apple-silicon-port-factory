@@ -52,6 +52,66 @@ pub layer DxgiResourceHook.Standalone: DxgiResourceHook {
     fn resolve_queue_device(queue_va: u64) -> bool { queue_va != 0 }
 }
 
+/// Unique top-byte handle tag (`0x64 << 56`, ASCII `'d'`) for swapchain frame-latency
+/// waitable object tokens issued when no external kernel semaphore is registered.
+pub const DXGI_WAITABLE_HANDLE_TAG: u64 = 0x6400_0000_0000_0000
+
+/// Return `true` iff `handle` carries `DXGI_WAITABLE_HANDLE_TAG` with a non-zero token.
+pub fn is_waitable_handle(handle: u64) -> bool {
+    (handle & 0xFF00_0000_0000_0000u64) == DXGI_WAITABLE_HANDLE_TAG
+        && (handle & 0x00FF_FFFF_FFFF_FFFFu64) != 0u64
+}
+
+/// Queued host window resize request emitted by `IDXGISwapChain::ResizeTarget` (32 B).
+@derive(Copy, Default, Eq, Show)
+pub struct PendingResizeRequest {
+    pub swapchain_id: u64 = 0
+    pub hwnd: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub refresh_num: u32 = 0
+    pub refresh_den: u32 = 0
+}
+
+/// Queued waitable frame-latency object creation recorded when a guest calls
+/// `GetFrameLatencyWaitableObject` without an external `DxgiExtHook` handle (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct WaitableEventRequest {
+    pub swapchain_id: u64 = 0
+    pub handle: u64 = 0
+    pub max_latency: u32 = 1
+    pub reserved: u32 = 0
+}
+
+/// Optional additive host hook for extended DXGI swapchain/output operations
+/// (preserves existing `DxgiSurfaceHook` and `DxgiResourceHook` signatures).
+pub service DxgiExtHook default DxgiExtHook.Default {
+    /// Allocate a real Win32 waitable semaphore/event handle for `swapchain_id`
+    /// with `max_latency` initial count; return `0` to use a tagged DXGI token.
+    fn create_waitable_event(swapchain_id: u64, max_latency: u32) -> u64
+    /// Close a previously issued waitable handle on swapchain destruction.
+    fn close_waitable_event(handle: u64)
+    /// Return the count of live externally wrapped back-buffer COM references.
+    fn external_buffer_ref_count(swapchain_id: u64) -> u32
+    /// Request the host window system to resize `hwnd` to `(width, height)`.
+    fn resize_target_window(swapchain_id: u64, hwnd: u64, width: u32, height: u32)
+    /// Pace or wait for the next vblank on `output_index` at `refresh_hz`.
+    fn wait_for_vblank(output_index: u32, refresh_hz: u32) -> bool
+    /// Retain (`AddRef`) an external owning device returned by `GetDevice`.
+    /// Return `false` to enqueue `device_va` in `pending_device_addrefs`.
+    fn retain_owner_device(device_va: u64) -> bool
+}
+
+/// Default no-op layer for `DxgiExtHook`.
+pub layer DxgiExtHook.Default: DxgiExtHook {
+    fn create_waitable_event(_swapchain_id: u64, _max_latency: u32) -> u64 { 0u64 }
+    fn close_waitable_event(_handle: u64) {}
+    fn external_buffer_ref_count(_swapchain_id: u64) -> u32 { 0u32 }
+    fn resize_target_window(_swapchain_id: u64, _hwnd: u64, _width: u32, _height: u32) {}
+    fn wait_for_vblank(_output_index: u32, _refresh_hz: u32) -> bool { false }
+    fn retain_owner_device(_device_va: u64) -> bool { false }
+}
+
 // ---------------------------------------------------------------------------
 // Adapter, output & display-mode descriptors
 // ---------------------------------------------------------------------------
@@ -271,6 +331,14 @@ pub struct DxgiState {
     pub mwa_map: Map<u64, MwaEntry>
     pub output_owners: Vec<OutputOwnership>
     pub owned_device: Option<d3d12_resources.D3d12Device>
+    pub next_waitable_token: u64
+    pub waitable_handles: Map<u64, u64>
+    pub pending_waitable_creates: Vec<WaitableEventRequest>
+    pub pending_waitable_closes: Vec<u64>
+    pub pending_resizes: Vec<PendingResizeRequest>
+    pub pending_device_addrefs: Vec<u64>
+    pub external_buffer_refs: Map<u64, u32>
+    pub use_live_memory_footprint: bool
 }
 
 /// Create a `DxgiState` using the default `DISPATCH_BASE`.
@@ -314,6 +382,14 @@ pub fn DxgiState.new_at(
         mwa_map: Map.new()
         output_owners: []
         owned_device: .None
+        next_waitable_token: 1u64
+        waitable_handles: Map.new()
+        pending_waitable_creates: []
+        pending_waitable_closes: []
+        pending_resizes: []
+        pending_device_addrefs: []
+        external_buffer_refs: Map.new()
+        use_live_memory_footprint: true
     }
 }
 
@@ -403,6 +479,111 @@ pub fn DxgiState.ref_count(st: DxgiState, this_va: u64) -> u64 needs { port_gues
     }
 }
 
+/// Associate an externally created Win32 waitable handle with `swapchain_id`.
+pub fn DxgiState.register_waitable_handle(mut st: DxgiState, swapchain_id: u64, handle: u64) {
+    if handle == 0u64 {
+        let _ = st.waitable_handles.remove(swapchain_id)
+    } else {
+        st.waitable_handles.insert(swapchain_id, handle)
+    }
+}
+
+/// Return the waitable handle registered or issued for `swapchain_id` (`0` if none).
+pub fn DxgiState.swapchain_waitable_handle(st: DxgiState, swapchain_id: u64) -> u64 {
+    st.waitable_handles.lookup(swapchain_id) ?? 0u64
+}
+
+/// Drain newly issued waitable-event token requests queued by `GetFrameLatencyWaitableObject`.
+pub fn DxgiState.drain_pending_waitables(mut st: DxgiState) -> Vec<WaitableEventRequest> {
+    std.mem.replace(mut st.pending_waitable_creates, [])
+}
+
+/// Drain waitable handles queued for closure when their owning swapchains were released.
+pub fn DxgiState.drain_pending_waitable_closes(mut st: DxgiState) -> Vec<u64> {
+    std.mem.replace(mut st.pending_waitable_closes, [])
+}
+
+/// Drain pending host window resize requests queued by `IDXGISwapChain::ResizeTarget`.
+pub fn DxgiState.drain_pending_resizes(mut st: DxgiState) -> Vec<PendingResizeRequest> {
+    std.mem.replace(mut st.pending_resizes, [])
+}
+
+/// Return the number of queued host window resize requests awaiting drain.
+pub fn DxgiState.pending_resize_count(st: DxgiState) -> u64 {
+    st.pending_resizes.len()
+}
+
+/// Drain owning device COM pointers returned by `GetDevice` that need an `AddRef`.
+pub fn DxgiState.drain_pending_device_addrefs(mut st: DxgiState) -> Vec<u64> {
+    std.mem.replace(mut st.pending_device_addrefs, [])
+}
+
+/// Record the number of live externally wrapped back-buffer COM references for `swapchain_id`.
+pub fn DxgiState.set_external_buffer_refs(mut st: DxgiState, swapchain_id: u64, count: u32) {
+    if count == 0u32 {
+        let _ = st.external_buffer_refs.remove(swapchain_id)
+    } else {
+        st.external_buffer_refs.insert(swapchain_id, count)
+    }
+}
+
+/// Return the recorded external back-buffer reference count for `swapchain_id`.
+pub fn DxgiState.external_buffer_refs_for(st: DxgiState, swapchain_id: u64) -> u32 {
+    st.external_buffer_refs.lookup(swapchain_id) ?? 0u32
+}
+
+/// Override the owning device COM pointer returned by `IDXGISwapChain::GetDevice`.
+pub fn DxgiState.set_swapchain_device(
+    mut st: DxgiState,
+    sc_va: u64,
+    device_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(sc_va) else { return false }
+    let .Some(entry) = com_take_entry(mut st, h) else { return false }
+    let ok = false
+    let next_payload = match move entry.payload {
+        .SwapChain(sc_in) => {
+            let sc = move sc_in
+            sc.owner_device_va = device_va
+            ok = true
+            ComPayload.SwapChain(move sc)
+        }
+        other => move other
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st, h, move entry)
+    ok
+}
+
+/// Replace the adapter's logical output list (keeps the default `1920x1080@60Hz`
+/// primary output when `outputs` is empty).
+pub fn DxgiState.set_outputs(mut st: DxgiState, move outputs: Vec<OutputInfo>) {
+    if outputs.is_empty() {
+        st.adapter.outputs = [OutputInfo.default_primary()]
+    } else {
+        st.adapter.outputs = move outputs
+    }
+}
+
+/// Return the number of outputs currently exposed by the adapter.
+pub fn DxgiState.output_count(st: DxgiState) -> u64 {
+    st.adapter.outputs.len()
+}
+
+/// Refresh `st.adapter.current_usage` from `metal_core.device.process_phys_footprint()`.
+pub fn DxgiState.refresh_memory_usage(mut st: DxgiState) -> u64 needs { metal_core.GpuSys } {
+    let live = metal_core.device.process_phys_footprint()
+    if live > 0u64 {
+        st.adapter.current_usage = live
+    }
+    st.adapter.current_usage
+}
+
+/// Enable or disable live `process_phys_footprint()` sampling inside `QueryVideoMemoryInfo`.
+pub fn DxgiState.set_live_memory_footprint(mut st: DxgiState, enabled: bool) {
+    st.use_live_memory_footprint = enabled
+}
+
 priv fn DxgiState.drain_live_swapchains_on(
     mut st: DxgiState,
     mut dev: d3d12_resources.D3d12Device,
@@ -474,6 +655,12 @@ pub fn DxgiState.destroy(
     st.mwa_map = move empty_mwa
     let empty_owners: Vec<OutputOwnership> = []
     st.output_owners = move empty_owners
+    st.waitable_handles = Map.new()
+    st.pending_waitable_creates = []
+    st.pending_waitable_closes = []
+    st.pending_resizes = []
+    st.pending_device_addrefs = []
+    st.external_buffer_refs = Map.new()
     st.live_objects = 0
 
     let arenas = std.mem.replace(mut st.object_arenas, [])

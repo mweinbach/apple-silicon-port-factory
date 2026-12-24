@@ -62,9 +62,9 @@ pub fn wer_report_close_handle(handle: u64) -> i32 {
     if handle == 0u64 { S_OK } else { E_NOTIMPL }
 }
 
-/// `dxcore.dll!DXCoreCreateAdapterFactory(riid, ppvFactory)`.
-/// Returns `E_POINTER` when `ppvFactory` is null; otherwise zeroes `*ppvFactory`
-/// and returns `E_NOINTERFACE` honestly.
+/// Legacy stateless `dxcore.dll!DXCoreCreateAdapterFactory(riid, ppvFactory)`
+/// signature preserved for source compatibility; `dispatch_system_misc` calls
+/// `dxcore_create_adapter_factory_on`.
 pub fn dxcore_create_adapter_factory(
     _riid_va: u64,
     ppv_factory_va: u64,
@@ -74,4 +74,912 @@ pub fn dxcore_create_adapter_factory(
     }
     let _ = guest_write_u64(ppv_factory_va, 0u64)
     E_NOINTERFACE
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room `dxcore.dll` (`IDXCoreAdapterFactory1`, `IDXCoreAdapterList`, `IDXCoreAdapter`)
+// ---------------------------------------------------------------------------
+
+/// `IDXCoreAdapterFactory` (`{78ee5945-c36e-4b13-a669-005dd11c0f06}`).
+pub const IID_IDXCORE_ADAPTER_FACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x78EE_5945u32
+    data2: 0xC36Eu16
+    data3: 0x4B13u16
+    data4: [0xA6u8, 0x69, 0x00, 0x5D, 0xD1, 0x1C, 0x0F, 0x06]
+}
+
+/// `IDXCoreAdapterFactory1` (`{d5682e19-6d21-401c-827a-9a51a4ea35d7}`).
+pub const IID_IDXCORE_ADAPTER_FACTORY1: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD568_2E19u32
+    data2: 0x6D21u16
+    data3: 0x401Cu16
+    data4: [0x82u8, 0x7A, 0x9A, 0x51, 0xA4, 0xEA, 0x35, 0xD7]
+}
+
+/// `IDXCoreAdapterList` (`{526c7776-40e9-459b-b711-f32ad76dfc28}`).
+pub const IID_IDXCORE_ADAPTER_LIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x526C_7776u32
+    data2: 0x40E9u16
+    data3: 0x459Bu16
+    data4: [0xB7u8, 0x11, 0xF3, 0x2A, 0xD7, 0x6D, 0xFC, 0x28]
+}
+
+/// `IDXCoreAdapter` (`{f0db4c7f-fe5a-42a2-bd62-f2a6cf6fc83e}`).
+pub const IID_IDXCORE_ADAPTER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF0DB_4C7Fu32
+    data2: 0xFE5Au16
+    data3: 0x42A2u16
+    data4: [0xBDu8, 0x62, 0xF2, 0xA6, 0xCF, 0x6F, 0xC8, 0x3E]
+}
+
+/// `DXCORE_ADAPTER_ATTRIBUTE_D3D11_GRAPHICS` (`{8c47866b-7583-450d-f0f0-6bada895af4b}`).
+pub const DXCORE_ATTR_D3D11_GRAPHICS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8C47_866Bu32
+    data2: 0x7583u16
+    data3: 0x450Du16
+    data4: [0xF0u8, 0xF0, 0x6B, 0xAD, 0xA8, 0x95, 0xAF, 0x4B]
+}
+
+/// `DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS` (`{0c9ece4d-2f6e-4f01-8c96-e89e331b47b1}`).
+pub const DXCORE_ATTR_D3D12_GRAPHICS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C9E_CE4Du32
+    data2: 0x2F6Eu16
+    data3: 0x4F01u16
+    data4: [0x8Cu8, 0x96, 0xE8, 0x9E, 0x33, 0x1B, 0x47, 0xB1]
+}
+
+/// `DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE` (`{248e2800-a793-4724-abaa-23a6de1be090}`).
+pub const DXCORE_ATTR_D3D12_CORE_COMPUTE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x248E_2800u32
+    data2: 0xA793u16
+    data3: 0x4724u16
+    data4: [0xABu8, 0xAA, 0x23, 0xA6, 0xDE, 0x1B, 0xE0, 0x90]
+}
+
+// `DXCoreAdapterProperty` values (public Microsoft DXCore specification).
+pub const DXCORE_PROP_INSTANCE_LUID: u32 = 0
+pub const DXCORE_PROP_DRIVER_VERSION: u32 = 1
+pub const DXCORE_PROP_DRIVER_DESCRIPTION: u32 = 2
+pub const DXCORE_PROP_HARDWARE_ID: u32 = 3
+pub const DXCORE_PROP_KMD_MODEL_VERSION: u32 = 4
+pub const DXCORE_PROP_COMPUTE_PREEMPTION_GRANULARITY: u32 = 5
+pub const DXCORE_PROP_GRAPHICS_PREEMPTION_GRANULARITY: u32 = 6
+pub const DXCORE_PROP_DEDICATED_ADAPTER_MEMORY: u32 = 7
+pub const DXCORE_PROP_DEDICATED_SYSTEM_MEMORY: u32 = 8
+pub const DXCORE_PROP_SHARED_SYSTEM_MEMORY: u32 = 9
+pub const DXCORE_PROP_ACG_COMPATIBLE: u32 = 10
+pub const DXCORE_PROP_IS_HARDWARE: u32 = 11
+pub const DXCORE_PROP_IS_INTEGRATED: u32 = 12
+pub const DXCORE_PROP_IS_DETACHABLE: u32 = 13
+pub const DXCORE_PROP_HARDWARE_ID_PARTS: u32 = 14
+
+// `DXCoreAdapterState` values.
+pub const DXCORE_STATE_IS_DRIVER_UPDATE_IN_PROGRESS: u32 = 0
+pub const DXCORE_STATE_ADAPTER_MEMORY_BUDGET: u32 = 1
+
+// `DXCoreHardwareTypeFilterFlags` values.
+pub const DXCORE_HW_FILTER_NONE: u32 = 0
+pub const DXCORE_HW_FILTER_GPU: u32 = 1
+
+/// Adapter metadata surfaced by `dxcore.dll` (configurable by the host runner
+/// without importing GPU/device crates into `win32_system_misc`).
+@derive(Eq, Show)
+pub struct DxCoreAdapterInfo {
+    pub description: str
+    pub instance_luid: u64
+    pub driver_version: u64
+    pub vendor_id: u32
+    pub device_id: u32
+    pub sub_sys_id: u32
+    pub sub_vendor_id: u32
+    pub revision: u32
+    pub kmd_model_version: u32
+    pub compute_preemption: u16
+    pub graphics_preemption: u16
+    pub dedicated_adapter_memory: u64
+    pub dedicated_system_memory: u64
+    pub shared_system_memory: u64
+    pub current_usage: u64
+    pub acg_compatible: bool
+    pub is_hardware: bool
+    pub is_integrated: bool
+    pub is_detachable: bool
+    pub present: bool
+}
+
+/// Construct the default Apple Silicon GPU adapter descriptor for DXCore.
+pub fn DxCoreAdapterInfo.default_adapter() -> DxCoreAdapterInfo {
+    DxCoreAdapterInfo {
+        description: "Apple Silicon Display Adapter"
+        instance_luid: 1u64
+        driver_version: (32u64 << 48) | (15u64 << 16) | 4000u64
+        vendor_id: 0x106Bu32
+        device_id: 1u32
+        sub_sys_id: 0x106B_0001u32
+        sub_vendor_id: 0x106Bu32
+        revision: 1u32
+        kmd_model_version: 3200u32
+        compute_preemption: 100u16
+        graphics_preemption: 200u16
+        dedicated_adapter_memory: 8u64 << 30
+        dedicated_system_memory: 0u64
+        shared_system_memory: 8u64 << 30
+        current_usage: 0u64
+        acg_compatible: true
+        is_hardware: true
+        is_integrated: true
+        is_detachable: false
+        present: true
+    }
+}
+
+/// Replace the GPU adapter metadata reported by `dxcore.dll` on `state`.
+pub fn SystemMiscState.set_dxcore_adapter(mut state: SystemMiscState, move info: DxCoreAdapterInfo) {
+    state.dxcore_info = move info
+}
+
+/// Borrow the current GPU adapter metadata reported by `dxcore.dll`.
+pub fn SystemMiscState.dxcore_adapter(state: SystemMiscState) -> view DxCoreAdapterInfo from { state } {
+    state.dxcore_info
+}
+
+/// Update the live local-memory usage figure returned by DXCore `AdapterMemoryBudget`.
+pub fn SystemMiscState.set_dxcore_memory_usage(mut state: SystemMiscState, bytes: u64) {
+    state.dxcore_info.current_usage = bytes
+}
+
+@derive(Copy, Eq)
+priv struct DxCoreFactorySlot {
+    alive: bool
+    gen: u32
+    ref_count: u32
+    va: u64
+}
+
+@derive(Copy, Eq)
+priv struct DxCoreListSlot {
+    alive: bool
+    gen: u32
+    ref_count: u32
+    va: u64
+    factory_va: u64
+    adapter_count: u32
+}
+
+@derive(Copy, Eq)
+priv struct DxCoreAdapterSlot {
+    alive: bool
+    gen: u32
+    ref_count: u32
+    va: u64
+    factory_va: u64
+}
+
+priv fn dxcore_guid_eq(a: port_bytes.Guid, b: port_bytes.Guid) -> bool {
+    a.data1 == b.data1
+        && a.data2 == b.data2
+        && a.data3 == b.data3
+        && a.data4[0] == b.data4[0]
+        && a.data4[1] == b.data4[1]
+        && a.data4[2] == b.data4[2]
+        && a.data4[3] == b.data4[3]
+        && a.data4[4] == b.data4[4]
+        && a.data4[5] == b.data4[5]
+        && a.data4[6] == b.data4[6]
+        && a.data4[7] == b.data4[7]
+}
+
+priv fn dxcore_is_supported_attr(g: port_bytes.Guid) -> bool {
+    dxcore_guid_eq(g, DXCORE_ATTR_D3D11_GRAPHICS)
+        || dxcore_guid_eq(g, DXCORE_ATTR_D3D12_GRAPHICS)
+        || dxcore_guid_eq(g, DXCORE_ATTR_D3D12_CORE_COMPUTE)
+}
+
+priv fn dxcore_spawn_factory(mut state: SystemMiscState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtable_page(mut state) { return .None }
+    let .Some(va) = alloc_com_header_va(mut state) else { return .None }
+    let (idx, gen): (u32, u32) = match (try state.free_dxcore_factories.pop()) {
+        .Ok(r) => {
+            let g = next_gen(state.dxcore_factories[r.to_u64()].gen)
+            state.dxcore_factories[r.to_u64()] = DxCoreFactorySlot { alive: true, gen: g, ref_count: 1u32, va }
+            (r, g)
+        }
+        .Err(_) => {
+            let len = state.dxcore_factories.len()
+            if len >= std.u32.MAX.to_u64() {
+                retire_com_header(mut state, va)
+                return .None
+            }
+            state.dxcore_factories.push(DxCoreFactorySlot { alive: true, gen: 1u32, ref_count: 1u32, va })
+            (len.to_u32(), 1u32)
+        }
+    }
+    let vtbl = state.vtable_page_va + VTABLE_OFF_IDXCORE_FACTORY
+    if !write_com_header(va, vtbl, COM_KIND_DXCORE_FACTORY, idx, gen) {
+        state.dxcore_factories[idx.to_u64()].alive = false
+        state.free_dxcore_factories.push(idx)
+        retire_com_header(mut state, va)
+        return .None
+    }
+    state.va_to_handle.insert(va, ComHandle { kind: COM_KIND_DXCORE_FACTORY, slot_idx: idx, gen })
+    state.live_com_objects += 1u32
+    .Some(va)
+}
+
+priv fn dxcore_spawn_list(
+    mut state: SystemMiscState,
+    factory_va: u64,
+    adapter_count: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtable_page(mut state) { return .None }
+    let .Some(va) = alloc_com_header_va(mut state) else { return .None }
+    let (idx, gen): (u32, u32) = match (try state.free_dxcore_lists.pop()) {
+        .Ok(r) => {
+            let g = next_gen(state.dxcore_lists[r.to_u64()].gen)
+            state.dxcore_lists[r.to_u64()] = DxCoreListSlot { alive: true, gen: g, ref_count: 1u32, va, factory_va, adapter_count }
+            (r, g)
+        }
+        .Err(_) => {
+            let len = state.dxcore_lists.len()
+            if len >= std.u32.MAX.to_u64() {
+                retire_com_header(mut state, va)
+                return .None
+            }
+            state.dxcore_lists.push(DxCoreListSlot { alive: true, gen: 1u32, ref_count: 1u32, va, factory_va, adapter_count })
+            (len.to_u32(), 1u32)
+        }
+    }
+    let vtbl = state.vtable_page_va + VTABLE_OFF_IDXCORE_LIST
+    if !write_com_header(va, vtbl, COM_KIND_DXCORE_LIST, idx, gen) {
+        state.dxcore_lists[idx.to_u64()].alive = false
+        state.free_dxcore_lists.push(idx)
+        retire_com_header(mut state, va)
+        return .None
+    }
+    state.va_to_handle.insert(va, ComHandle { kind: COM_KIND_DXCORE_LIST, slot_idx: idx, gen })
+    state.live_com_objects += 1u32
+    let _ = dxcore_factory_add_ref(mut state, factory_va)
+    .Some(va)
+}
+
+priv fn dxcore_spawn_adapter(
+    mut state: SystemMiscState,
+    factory_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtable_page(mut state) { return .None }
+    let .Some(va) = alloc_com_header_va(mut state) else { return .None }
+    let (idx, gen): (u32, u32) = match (try state.free_dxcore_adapters.pop()) {
+        .Ok(r) => {
+            let g = next_gen(state.dxcore_adapters[r.to_u64()].gen)
+            state.dxcore_adapters[r.to_u64()] = DxCoreAdapterSlot { alive: true, gen: g, ref_count: 1u32, va, factory_va }
+            (r, g)
+        }
+        .Err(_) => {
+            let len = state.dxcore_adapters.len()
+            if len >= std.u32.MAX.to_u64() {
+                retire_com_header(mut state, va)
+                return .None
+            }
+            state.dxcore_adapters.push(DxCoreAdapterSlot { alive: true, gen: 1u32, ref_count: 1u32, va, factory_va })
+            (len.to_u32(), 1u32)
+        }
+    }
+    let vtbl = state.vtable_page_va + VTABLE_OFF_IDXCORE_ADAPTER
+    if !write_com_header(va, vtbl, COM_KIND_DXCORE_ADAPTER, idx, gen) {
+        state.dxcore_adapters[idx.to_u64()].alive = false
+        state.free_dxcore_adapters.push(idx)
+        retire_com_header(mut state, va)
+        return .None
+    }
+    state.va_to_handle.insert(va, ComHandle { kind: COM_KIND_DXCORE_ADAPTER, slot_idx: idx, gen })
+    state.live_com_objects += 1u32
+    let _ = dxcore_factory_add_ref(mut state, factory_va)
+    .Some(va)
+}
+
+priv fn dxcore_factory_supports(iid: port_bytes.Guid) -> bool {
+    dxcore_guid_eq(iid, IID_IUNKNOWN)
+        || dxcore_guid_eq(iid, IID_IDXCORE_ADAPTER_FACTORY)
+        || dxcore_guid_eq(iid, IID_IDXCORE_ADAPTER_FACTORY1)
+}
+
+priv fn dxcore_factory_add_ref(mut state: SystemMiscState, this_va: u64) -> u32 {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY) else { return 0u32 }
+    let i = h.slot_idx.to_u64()
+    let cur = state.dxcore_factories[i].ref_count
+    let next = if cur < std.u32.MAX { cur + 1u32 } else { cur }
+    state.dxcore_factories[i].ref_count = next
+    next
+}
+
+priv fn dxcore_factory_release(mut state: SystemMiscState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY) else { return 0u32 }
+    let i = h.slot_idx.to_u64()
+    let cur = state.dxcore_factories[i].ref_count
+    if cur > 1u32 {
+        state.dxcore_factories[i].ref_count = cur - 1u32
+        return cur - 1u32
+    }
+    let va = state.dxcore_factories[i].va
+    state.dxcore_factories[i].alive = false
+    state.dxcore_factories[i].ref_count = 0u32
+    state.free_dxcore_factories.push(h.slot_idx)
+    if state.live_com_objects > 0u32 { state.live_com_objects -= 1u32 }
+    retire_com_header(mut state, va)
+    0u32
+}
+
+priv fn dxcore_list_add_ref(mut state: SystemMiscState, this_va: u64) -> u32 {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST) else { return 0u32 }
+    let i = h.slot_idx.to_u64()
+    let cur = state.dxcore_lists[i].ref_count
+    let next = if cur < std.u32.MAX { cur + 1u32 } else { cur }
+    state.dxcore_lists[i].ref_count = next
+    next
+}
+
+priv fn dxcore_list_release(mut state: SystemMiscState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST) else { return 0u32 }
+    let i = h.slot_idx.to_u64()
+    let cur = state.dxcore_lists[i].ref_count
+    if cur > 1u32 {
+        state.dxcore_lists[i].ref_count = cur - 1u32
+        return cur - 1u32
+    }
+    let va = state.dxcore_lists[i].va
+    let fac_va = state.dxcore_lists[i].factory_va
+    state.dxcore_lists[i].alive = false
+    state.dxcore_lists[i].ref_count = 0u32
+    state.free_dxcore_lists.push(h.slot_idx)
+    if state.live_com_objects > 0u32 { state.live_com_objects -= 1u32 }
+    retire_com_header(mut state, va)
+    let _ = dxcore_factory_release(mut state, fac_va)
+    0u32
+}
+
+priv fn dxcore_adapter_add_ref(mut state: SystemMiscState, this_va: u64) -> u32 {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER) else { return 0u32 }
+    let i = h.slot_idx.to_u64()
+    let cur = state.dxcore_adapters[i].ref_count
+    let next = if cur < std.u32.MAX { cur + 1u32 } else { cur }
+    state.dxcore_adapters[i].ref_count = next
+    next
+}
+
+priv fn dxcore_adapter_release(mut state: SystemMiscState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER) else { return 0u32 }
+    let i = h.slot_idx.to_u64()
+    let cur = state.dxcore_adapters[i].ref_count
+    if cur > 1u32 {
+        state.dxcore_adapters[i].ref_count = cur - 1u32
+        return cur - 1u32
+    }
+    let va = state.dxcore_adapters[i].va
+    let fac_va = state.dxcore_adapters[i].factory_va
+    state.dxcore_adapters[i].alive = false
+    state.dxcore_adapters[i].ref_count = 0u32
+    state.free_dxcore_adapters.push(h.slot_idx)
+    if state.live_com_objects > 0u32 { state.live_com_objects -= 1u32 }
+    retire_com_header(mut state, va)
+    let _ = dxcore_factory_release(mut state, fac_va)
+    0u32
+}
+
+/// `dxcore.dll!DXCoreCreateAdapterFactory(riid, ppvFactory)` backed by `state`.
+pub fn dxcore_create_adapter_factory_on(
+    mut state: SystemMiscState,
+    riid_va: u64,
+    ppv_factory_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_factory_va == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv_factory_va, 0u64)
+    let .Some(riid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !dxcore_factory_supports(riid) {
+        return E_NOINTERFACE
+    }
+    let .Some(va) = dxcore_spawn_factory(mut state) else { return E_OUTOFMEMORY }
+    if !guest_write_u64(ppv_factory_va, va) {
+        let _ = dxcore_factory_release(mut state, va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn dxcore_get_factory(
+    mut state: SystemMiscState,
+    factory_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_write_u64(ppv_va, 0u64)
+    let .Some(riid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !dxcore_factory_supports(riid) { return E_NOINTERFACE }
+    if resolve_com_handle(state, factory_va, COM_KIND_DXCORE_FACTORY).is_none() {
+        return E_FAIL
+    }
+    let _ = dxcore_factory_add_ref(mut state, factory_va)
+    if !guest_write_u64(ppv_va, factory_va) {
+        let _ = dxcore_factory_release(mut state, factory_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn dxcore_prop_size(info: DxCoreAdapterInfo, prop: u32) -> Option<u64> {
+    match prop {
+        DXCORE_PROP_INSTANCE_LUID => .Some(8u64)
+        DXCORE_PROP_DRIVER_VERSION => .Some(8u64)
+        DXCORE_PROP_DRIVER_DESCRIPTION => .Some(info.description.len() + 1u64)
+        DXCORE_PROP_HARDWARE_ID => .Some(16u64)
+        DXCORE_PROP_KMD_MODEL_VERSION => .Some(4u64)
+        DXCORE_PROP_COMPUTE_PREEMPTION_GRANULARITY => .Some(2u64)
+        DXCORE_PROP_GRAPHICS_PREEMPTION_GRANULARITY => .Some(2u64)
+        DXCORE_PROP_DEDICATED_ADAPTER_MEMORY => .Some(8u64)
+        DXCORE_PROP_DEDICATED_SYSTEM_MEMORY => .Some(8u64)
+        DXCORE_PROP_SHARED_SYSTEM_MEMORY => .Some(8u64)
+        DXCORE_PROP_ACG_COMPATIBLE => .Some(1u64)
+        DXCORE_PROP_IS_HARDWARE => .Some(1u64)
+        DXCORE_PROP_IS_INTEGRATED => .Some(1u64)
+        DXCORE_PROP_IS_DETACHABLE => .Some(1u64)
+        DXCORE_PROP_HARDWARE_ID_PARTS => .Some(20u64)
+        _ => .None
+    }
+}
+
+priv fn dxcore_write_prop(
+    info: DxCoreAdapterInfo,
+    prop: u32,
+    buf_size: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(needed) = dxcore_prop_size(info, prop) else { return DXGI_ERROR_UNSUPPORTED }
+    if out_va == 0u64 { return E_POINTER }
+    if buf_size < needed { return E_INVALIDARG }
+    let ok = match prop {
+        DXCORE_PROP_INSTANCE_LUID => guest_write_u64(out_va, info.instance_luid)
+        DXCORE_PROP_DRIVER_VERSION => guest_write_u64(out_va, info.driver_version)
+        DXCORE_PROP_DRIVER_DESCRIPTION => {
+            let bytes = std.bytes.of_str(info.description)
+            let w_ok = guest_write_exact(out_va, bytes.view_of()) && guest_write_u8(out_va + bytes.len(), 0u8)
+            w_ok
+        }
+        DXCORE_PROP_HARDWARE_ID =>
+            guest_write_u32(out_va, info.vendor_id)
+                && guest_write_u32(out_va + 4u64, info.device_id)
+                && guest_write_u32(out_va + 8u64, info.sub_sys_id)
+                && guest_write_u32(out_va + 12u64, info.revision)
+        DXCORE_PROP_KMD_MODEL_VERSION => guest_write_u32(out_va, info.kmd_model_version)
+        DXCORE_PROP_COMPUTE_PREEMPTION_GRANULARITY => guest_write_u16(out_va, info.compute_preemption)
+        DXCORE_PROP_GRAPHICS_PREEMPTION_GRANULARITY => guest_write_u16(out_va, info.graphics_preemption)
+        DXCORE_PROP_DEDICATED_ADAPTER_MEMORY => guest_write_u64(out_va, info.dedicated_adapter_memory)
+        DXCORE_PROP_DEDICATED_SYSTEM_MEMORY => guest_write_u64(out_va, info.dedicated_system_memory)
+        DXCORE_PROP_SHARED_SYSTEM_MEMORY => guest_write_u64(out_va, info.shared_system_memory)
+        DXCORE_PROP_ACG_COMPATIBLE => guest_write_u8(out_va, if info.acg_compatible { 1u8 } else { 0u8 })
+        DXCORE_PROP_IS_HARDWARE => guest_write_u8(out_va, if info.is_hardware { 1u8 } else { 0u8 })
+        DXCORE_PROP_IS_INTEGRATED => guest_write_u8(out_va, if info.is_integrated { 1u8 } else { 0u8 })
+        DXCORE_PROP_IS_DETACHABLE => guest_write_u8(out_va, if info.is_detachable { 1u8 } else { 0u8 })
+        DXCORE_PROP_HARDWARE_ID_PARTS =>
+            guest_write_u32(out_va, info.vendor_id)
+                && guest_write_u32(out_va + 4u64, info.device_id)
+                && guest_write_u32(out_va + 8u64, info.sub_sys_id)
+                && guest_write_u32(out_va + 12u64, info.sub_vendor_id)
+                && guest_write_u32(out_va + 16u64, info.revision)
+        _ => false
+    }
+    if ok { S_OK } else { E_INVALIDARG }
+}
+
+priv fn dxcore_query_state(
+    state: SystemMiscState,
+    kind: u32,
+    in_size: u64,
+    in_va: u64,
+    out_size: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    if kind == DXCORE_STATE_IS_DRIVER_UPDATE_IN_PROGRESS {
+        if in_size != 0u64 || out_size < 1u64 { return E_INVALIDARG }
+        return if guest_write_u8(out_va, 0u8) { S_OK } else { E_INVALIDARG }
+    }
+    if kind == DXCORE_STATE_ADAPTER_MEMORY_BUDGET {
+        if in_size < 8u64 || in_va == 0u64 || out_size < 32u64 { return E_INVALIDARG }
+        let .Some(node_idx) = guest_read_u32(in_va) else { return E_INVALIDARG }
+        let .Some(seg_group) = guest_read_u32(in_va + 4u64) else { return E_INVALIDARG }
+        if node_idx != 0u32 || seg_group > 1u32 { return E_INVALIDARG }
+        let info = state.dxcore_info
+        let (budget, usage, avail, resv): (u64, u64, u64, u64) = if seg_group == 0u32 {
+            let b = info.dedicated_adapter_memory
+            let u = std.num.min(info.current_usage, b)
+            (b, u, b / 2u64, state.dxcore_local_reservation)
+        } else if info.is_integrated {
+            (0u64, 0u64, 0u64, 0u64)
+        } else {
+            let b = info.shared_system_memory
+            (b, 0u64, b / 2u64, state.dxcore_non_local_reservation)
+        }
+        let ok = guest_write_u64(out_va, budget)
+            && guest_write_u64(out_va + 8u64, usage)
+            && guest_write_u64(out_va + 16u64, avail)
+            && guest_write_u64(out_va + 24u64, resv)
+        return if ok { S_OK } else { E_INVALIDARG }
+    }
+    DXGI_ERROR_UNSUPPORTED
+}
+
+priv fn dxcore_set_state(
+    mut state: SystemMiscState,
+    kind: u32,
+    in_size: u64,
+    in_va: u64,
+    data_size: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if kind != DXCORE_STATE_ADAPTER_MEMORY_BUDGET {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+    if in_size < 8u64 || in_va == 0u64 || data_size < 8u64 || data_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(node_idx) = guest_read_u32(in_va) else { return E_INVALIDARG }
+    let .Some(seg_group) = guest_read_u32(in_va + 4u64) else { return E_INVALIDARG }
+    let .Some(resv) = guest_read_u64(data_va) else { return E_INVALIDARG }
+    if node_idx != 0u32 || seg_group > 1u32 { return E_INVALIDARG }
+    if seg_group == 0u32 {
+        if resv > state.dxcore_info.dedicated_adapter_memory / 2u64 { return E_INVALIDARG }
+        state.dxcore_local_reservation = resv
+        return S_OK
+    }
+    if state.dxcore_info.is_integrated {
+        if resv != 0u64 { return E_INVALIDARG }
+        state.dxcore_non_local_reservation = 0u64
+        return S_OK
+    }
+    if resv > state.dxcore_info.shared_system_memory / 2u64 { return E_INVALIDARG }
+    state.dxcore_non_local_reservation = resv
+    S_OK
+}
+
+priv fn dispatch_dxcore_factory_slot(
+    mut state: SystemMiscState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        0 => {
+            let ppv = args.r8
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            let .Some(riid) = guest_read_guid(args.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if !dxcore_factory_supports(riid) { return hr_to_rax(E_NOINTERFACE) }
+            let _ = dxcore_factory_add_ref(mut state, this_va)
+            let _ = guest_write_u64(ppv, this_va)
+            hr_to_rax(S_OK)
+        }
+        1 => dxcore_factory_add_ref(mut state, this_va).to_u64()
+        2 => dxcore_factory_release(mut state, this_va).to_u64()
+        // CreateAdapterList(numAttributes, filterAttributes, riid, ppvAdapterList)
+        3 => {
+            let num_attrs = low_u32(args.rdx)
+            let attrs_va = args.r8
+            let riid_va = args.r9
+            let ppv = args.arg(4)
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if num_attrs > 0u32 && attrs_va == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if num_attrs > 256u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(riid) = guest_read_guid(riid_va) else { return hr_to_rax(E_INVALIDARG) }
+            if !dxcore_guid_eq(riid, IID_IUNKNOWN) && !dxcore_guid_eq(riid, IID_IDXCORE_ADAPTER_LIST) {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let matched = state.dxcore_info.present
+            for i in 0u64..num_attrs.to_u64() {
+                let .Some(g) = guest_read_guid(attrs_va + i * 16u64) else {
+                    return hr_to_rax(E_INVALIDARG)
+                }
+                if !dxcore_is_supported_attr(g) {
+                    matched = false
+                }
+            }
+            let cnt = if matched { 1u32 } else { 0u32 }
+            let .Some(list_va) = dxcore_spawn_list(mut state, this_va, cnt) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_write_u64(ppv, list_va)
+            hr_to_rax(S_OK)
+        }
+        // GetAdapterByLuid(adapterLUID, riid, ppvAdapter)
+        4 => {
+            let ppv = args.r9
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(luid) = guest_read_u64(args.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            let .Some(riid) = guest_read_guid(args.r8) else { return hr_to_rax(E_INVALIDARG) }
+            if !dxcore_guid_eq(riid, IID_IUNKNOWN) && !dxcore_guid_eq(riid, IID_IDXCORE_ADAPTER) {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            if !state.dxcore_info.present || luid != state.dxcore_info.instance_luid {
+                return hr_to_rax(DXGI_ERROR_NOT_FOUND)
+            }
+            let .Some(adp_va) = dxcore_spawn_adapter(mut state, this_va) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_write_u64(ppv, adp_va)
+            hr_to_rax(S_OK)
+        }
+        // IsNotificationTypeSupported(notificationType) -> bool
+        5 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return 0u64
+            }
+            let ntype = low_u32(args.rdx)
+            if ntype <= 3u32 { 1u64 } else { 0u64 }
+        }
+        // RegisterEventNotification(dxCoreObject, notificationType, callbackFunction, callbackContext, eventCookie)
+        6 => {
+            let obj_va = args.rdx
+            let ntype = low_u32(args.r8)
+            let cb_va = args.r9
+            let cookie_va = args.arg(5)
+            if cookie_va != 0u64 { let _ = guest_write_u32(cookie_va, 0u32) }
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if obj_va == 0u64 || cb_va == 0u64 || cookie_va == 0u64 || ntype > 3u32 {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let valid_obj = resolve_com_handle(state, obj_va, COM_KIND_DXCORE_LIST).is_some()
+                || resolve_com_handle(state, obj_va, COM_KIND_DXCORE_ADAPTER).is_some()
+            if !valid_obj {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let cookie = state.dxcore_next_cookie
+            state.dxcore_next_cookie = next_gen(cookie)
+            let _ = state.dxcore_cookies.insert(cookie)
+            let _ = guest_write_u32(cookie_va, cookie)
+            hr_to_rax(S_OK)
+        }
+        // UnregisterEventNotification(eventCookie)
+        7 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let cookie = low_u32(args.rdx)
+            if cookie == 0u32 || !state.dxcore_cookies.remove(cookie) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(S_OK)
+        }
+        // IDXCoreAdapterFactory1::CreateAdapterListByWorkload(workload, runtimeFilter, hwFilter, riid, ppvAdapterList)
+        8 => {
+            let workload = low_u32(args.rdx)
+            let _runtime_filter = low_u32(args.r8)
+            let hw_filter = low_u32(args.r9)
+            let riid_va = args.arg(4)
+            let ppv = args.arg(5)
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_FACTORY).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if workload > 3u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(riid) = guest_read_guid(riid_va) else { return hr_to_rax(E_INVALIDARG) }
+            if !dxcore_guid_eq(riid, IID_IUNKNOWN) && !dxcore_guid_eq(riid, IID_IDXCORE_ADAPTER_LIST) {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let hw_ok = hw_filter == DXCORE_HW_FILTER_NONE || (hw_filter & DXCORE_HW_FILTER_GPU) != 0u32
+            let wl_ok = workload <= 1u32
+            let cnt = if state.dxcore_info.present && hw_ok && wl_ok { 1u32 } else { 0u32 }
+            let .Some(list_va) = dxcore_spawn_list(mut state, this_va, cnt) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_write_u64(ppv, list_va)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dxcore_list_slot(
+    mut state: SystemMiscState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        0 => {
+            let ppv = args.r8
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            let .Some(riid) = guest_read_guid(args.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if !dxcore_guid_eq(riid, IID_IUNKNOWN) && !dxcore_guid_eq(riid, IID_IDXCORE_ADAPTER_LIST) {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let _ = dxcore_list_add_ref(mut state, this_va)
+            let _ = guest_write_u64(ppv, this_va)
+            hr_to_rax(S_OK)
+        }
+        1 => dxcore_list_add_ref(mut state, this_va).to_u64()
+        2 => dxcore_list_release(mut state, this_va).to_u64()
+        // GetAdapter(index, riid, ppvAdapter)
+        3 => {
+            let index = low_u32(args.rdx)
+            let riid_va = args.r8
+            let ppv = args.r9
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST) else {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(riid) = guest_read_guid(riid_va) else { return hr_to_rax(E_INVALIDARG) }
+            if !dxcore_guid_eq(riid, IID_IUNKNOWN) && !dxcore_guid_eq(riid, IID_IDXCORE_ADAPTER) {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let entry = state.dxcore_lists[h.slot_idx.to_u64()]
+            if index >= entry.adapter_count || !state.dxcore_info.present {
+                return hr_to_rax(DXGI_ERROR_NOT_FOUND)
+            }
+            let .Some(adp_va) = dxcore_spawn_adapter(mut state, entry.factory_va) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_write_u64(ppv, adp_va)
+            hr_to_rax(S_OK)
+        }
+        // GetAdapterCount() -> uint32_t
+        4 => {
+            let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST) else { return 0u64 }
+            state.dxcore_lists[h.slot_idx.to_u64()].adapter_count.to_u64()
+        }
+        // IsStale() -> bool
+        5 => 0u64
+        // GetFactory(riid, ppvFactory)
+        6 => {
+            let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST) else {
+                if args.r8 != 0u64 { let _ = guest_write_u64(args.r8, 0u64) }
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let fac_va = state.dxcore_lists[h.slot_idx.to_u64()].factory_va
+            hr_to_rax(dxcore_get_factory(mut state, fac_va, args.rdx, args.r8))
+        }
+        // Sort(numPreferences, preferences)
+        7 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let num = low_u32(args.rdx)
+            let prefs_va = args.r8
+            if num > 0u32 && prefs_va == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            if num > 16u32 { return hr_to_rax(E_INVALIDARG) }
+            for i in 0u64..num.to_u64() {
+                let .Some(p) = guest_read_u32(prefs_va + i * 4u64) else { return hr_to_rax(E_INVALIDARG) }
+                if p > 2u32 { return hr_to_rax(E_INVALIDARG) }
+            }
+            hr_to_rax(S_OK)
+        }
+        // IsAdapterPreferenceSupported(preference) -> bool
+        8 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_LIST).is_none() { return 0u64 }
+            if low_u32(args.rdx) <= 2u32 { 1u64 } else { 0u64 }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dxcore_adapter_slot(
+    mut state: SystemMiscState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this_va = args.rcx
+    match slot {
+        0 => {
+            let ppv = args.r8
+            if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(ppv, 0u64)
+            let .Some(riid) = guest_read_guid(args.rdx) else { return hr_to_rax(E_INVALIDARG) }
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if !dxcore_guid_eq(riid, IID_IUNKNOWN) && !dxcore_guid_eq(riid, IID_IDXCORE_ADAPTER) {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            let _ = dxcore_adapter_add_ref(mut state, this_va)
+            let _ = guest_write_u64(ppv, this_va)
+            hr_to_rax(S_OK)
+        }
+        1 => dxcore_adapter_add_ref(mut state, this_va).to_u64()
+        2 => dxcore_adapter_release(mut state, this_va).to_u64()
+        // IsValid() -> bool
+        3 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() { return 0u64 }
+            if state.dxcore_info.present { 1u64 } else { 0u64 }
+        }
+        // IsAttributeSupported(attributeGUID) -> bool
+        4 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() { return 0u64 }
+            let .Some(g) = guest_read_guid(args.rdx) else { return 0u64 }
+            if state.dxcore_info.present && dxcore_is_supported_attr(g) { 1u64 } else { 0u64 }
+        }
+        // IsPropertySupported(property) -> bool
+        5 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() { return 0u64 }
+            if dxcore_prop_size(state.dxcore_info, low_u32(args.rdx)).is_some() { 1u64 } else { 0u64 }
+        }
+        // GetProperty(property, bufferSize, propertyData)
+        6 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(dxcore_write_prop(state.dxcore_info, low_u32(args.rdx), args.r8, args.r9))
+        }
+        // GetPropertySize(property, bufferSize)
+        7 => {
+            let out_va = args.r8
+            if out_va == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_u64(out_va, 0u64)
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(sz) = dxcore_prop_size(state.dxcore_info, low_u32(args.rdx)) else {
+                return hr_to_rax(DXGI_ERROR_UNSUPPORTED)
+            }
+            let _ = guest_write_u64(out_va, sz)
+            hr_to_rax(S_OK)
+        }
+        // IsQueryStateSupported(property) -> bool
+        8 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() { return 0u64 }
+            let k = low_u32(args.rdx)
+            if k == DXCORE_STATE_IS_DRIVER_UPDATE_IN_PROGRESS || k == DXCORE_STATE_ADAPTER_MEMORY_BUDGET {
+                1u64
+            } else {
+                0u64
+            }
+        }
+        // QueryState(state, inputStateDetailsSize, inputStateDetails, outputBufferSize, outputBuffer)
+        9 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(dxcore_query_state(state, low_u32(args.rdx), args.r8, args.r9, args.arg(4), args.arg(5)))
+        }
+        // IsSetStateSupported(property) -> bool
+        10 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() { return 0u64 }
+            if low_u32(args.rdx) == DXCORE_STATE_ADAPTER_MEMORY_BUDGET { 1u64 } else { 0u64 }
+        }
+        // SetState(state, inputStateDetailsSize, inputStateDetails, inputDataSize, inputData)
+        11 => {
+            if resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER).is_none() {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            hr_to_rax(dxcore_set_state(mut state, low_u32(args.rdx), args.r8, args.r9, args.arg(4), args.arg(5)))
+        }
+        // GetFactory(riid, ppvFactory)
+        12 => {
+            let .Some(h) = resolve_com_handle(state, this_va, COM_KIND_DXCORE_ADAPTER) else {
+                if args.r8 != 0u64 { let _ = guest_write_u64(args.r8, 0u64) }
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let fac_va = state.dxcore_adapters[h.slot_idx.to_u64()].factory_va
+            hr_to_rax(dxcore_get_factory(mut state, fac_va, args.rdx, args.r8))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
 }

@@ -33,7 +33,7 @@ pub const DISPATCH_STRIDE: u64 = 16
 pub const DISPATCH_BASE: u64 = 0xFFFF_5744_5800_0000
 
 /// Number of `dxgi.dll` exports in `DXGI_EXPORT_NAMES`.
-pub const DXGI_EXPORT_COUNT: u64 = 5
+pub const DXGI_EXPORT_COUNT: u64 = 7
 
 /// Exact Windows x64 COM vtable slot counts.
 pub const IUNKNOWN_VTABLE_LEN: u64 = 3
@@ -165,7 +165,7 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
                 || Guid.eq(iid, iid_idxgi_swap_chain3())
                 || Guid.eq(iid, iid_idxgi_swap_chain4())
         .BackBufferProxy =>
-            Guid.eq(iid, iid_id3d12_resource())
+            is_back_buffer_iid(iid)
     }
 }
 
@@ -205,6 +205,8 @@ pub struct OutputData {
 pub struct SwapChainData {
     pub sc_id: d3d12_resources.SwapchainId
     pub queue_va: u64
+    pub owner_device_va: u64
+    pub waitable_handle: u64
     pub hwnd: u64
     pub restrict_output_va: u64
     pub fs_target_va: u64
@@ -579,6 +581,17 @@ priv fn com_finalize_entry(
             }
             if sc.restrict_output_va != 0 {
                 to_release.push(sc.restrict_output_va)
+            }
+            let sc_raw = sc.sc_id.to_raw()
+            let _ = st.external_buffer_refs.remove(sc_raw)
+            let removed_h = st.waitable_handles.remove(sc_raw)
+            let wh = if sc.waitable_handle != 0u64 {
+                sc.waitable_handle
+            } else {
+                removed_h ?? 0u64
+            }
+            if wh != 0u64 {
+                st.pending_waitable_closes.push(wh)
             }
             if !dev.is_destroyed() {
                 match (try dev.destroy_swapchain(sc.sc_id)) {

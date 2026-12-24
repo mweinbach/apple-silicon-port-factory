@@ -274,6 +274,8 @@ priv fn create_swapchain_core(
     let data = SwapChainData {
         sc_id
         queue_va
+        owner_device_va: queue_va
+        waitable_handle: 0u64
         hwnd
         restrict_output_va
         fs_target_va: 0
@@ -314,9 +316,7 @@ priv fn create_swapchain_core(
 // IDXGIDeviceSubObject (slot 7) & IDXGISwapChain..IDXGISwapChain4 (slots 8..=40)
 // ---------------------------------------------------------------------------
 
-/// `IDXGIDeviceSubObject::GetDevice` (slot 7).
-/// Returns honest `E_NOTIMPL` because `queue_va` is owned externally and cannot
-/// be queried/retained without guest re-entry.
+/// `IDXGIDeviceSubObject::GetDevice` (slot 7) — legacy 3-argument signature preserved.
 pub fn swapchain_get_device(st: DxgiState, this_va: u64, pp_device_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if pp_device_va != 0 {
         let _ = write_guest_u64(pp_device_va, 0)
@@ -325,6 +325,63 @@ pub fn swapchain_get_device(st: DxgiState, this_va: u64, pp_device_va: u64) -> u
         return E_INVALIDARG
     }
     E_NOTIMPL
+}
+
+priv fn swapchain_get_device_core(
+    mut st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    pp_device_va: u64,
+    use_hook: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, DxgiExtHook } {
+    if pp_device_va == 0 || !write_guest_u64(pp_device_va, 0) {
+        return E_POINTER
+    }
+    let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let owner_opt: Option<u64> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(if sc.owner_device_va != 0u64 { sc.owner_device_va } else { sc.queue_va })
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(owner) = owner_opt else { return E_INVALIDARG }
+    if !is_device_iid(riid) {
+        return E_NOINTERFACE
+    }
+    if owner == 0u64 {
+        return E_NOINTERFACE
+    }
+    let retained = if use_hook { DxgiExtHook.retain_owner_device(owner) } else { false }
+    if !retained {
+        st.pending_device_addrefs.push(owner)
+    }
+    let _ = write_guest_u64(pp_device_va, owner)
+    S_OK
+}
+
+/// `IDXGIDeviceSubObject::GetDevice` (slot 7) validating `riid` and returning the
+/// owning device COM pointer (or `E_NOINTERFACE` for non-device IIDs).
+pub fn swapchain_get_device_for_iid(
+    mut st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    pp_device_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    provide { DxgiExtHook.Default } {
+        swapchain_get_device_core(mut st, this_va, riid_va, pp_device_va, false)
+    }
+}
+
+/// `IDXGIDeviceSubObject::GetDevice` (slot 7) using `DxgiExtHook.retain_owner_device`.
+pub fn swapchain_get_device_ext(
+    mut st: DxgiState,
+    this_va: u64,
+    riid_va: u64,
+    pp_device_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DxgiExtHook } {
+    swapchain_get_device_core(mut st, this_va, riid_va, pp_device_va, true)
 }
 
 /// `IDXGISwapChain::Present` (slot 8).
@@ -420,6 +477,9 @@ pub fn swapchain_get_buffer(
         .None => .None
     }
     let .Some(sc_id) = sc_id_opt else { return E_INVALIDARG }
+    if !is_back_buffer_iid(riid) {
+        return E_NOINTERFACE
+    }
     let res_id = match (try dev.swapchain_get_buffer(sc_id, index)) {
         .Ok(r) => r
         .Err(e) => return map_d3d12_swapchain_error(e)
@@ -428,9 +488,6 @@ pub fn swapchain_get_buffer(
     if hooked_va != 0 {
         let _ = write_guest_u64(pp_surface_va, hooked_va)
         return S_OK
-    }
-    if !ComKind.BackBufferProxy.supports_iid(riid) {
-        return E_NOINTERFACE
     }
     let proxy_payload = ComPayload.BackBufferProxy(BackBufferProxyData {
         swapchain_handle: h
@@ -604,6 +661,17 @@ pub fn swapchain_resize_buffers(
     flags: u32,
 ) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook } {
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let sc_raw_opt: Option<u64> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some(sc.sc_id.to_raw())
+            _ => .None
+        }
+        .None => .None
+    }
+    let ext_refs = match sc_raw_opt {
+        .Some(raw) => st.external_buffer_refs_for(raw)
+        .None => 0u32
+    }
     let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
     let hr: u32 = E_INVALIDARG
     let next_payload = match move entry.payload {
@@ -620,7 +688,7 @@ pub fn swapchain_resize_buffers(
             }
             if ((flags ^ sc.desc.flags) & DXGI_SWAP_CHAIN_IMMUTABLE_RESIZE_FLAGS) != 0 {
                 hr = E_INVALIDARG
-            } else if sc.live_proxies > 0 {
+            } else if sc.live_proxies > 0 || ext_refs > 0u32 {
                 hr = DXGI_ERROR_INVALID_CALL
             } else if eff_count < d3d12_resources.SWAPCHAIN_MIN_BUFFERS
                 || eff_count > d3d12_resources.SWAPCHAIN_MAX_BUFFERS
@@ -688,6 +756,25 @@ pub fn swapchain_resize_buffers1(
     swapchain_resize_buffers(mut st, mut dev, this_va, buffer_count, width, height, new_format, flags)
 }
 
+/// `IDXGISwapChain::ResizeBuffers` (slot 13) also querying `DxgiExtHook.external_buffer_ref_count`.
+pub fn swapchain_resize_buffers_ext(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    new_format: u32,
+    flags: u32,
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiExtHook } {
+    if st.swapchain_id(this_va) is .Some(sc_id) {
+        if DxgiExtHook.external_buffer_ref_count(sc_id.to_raw()) > 0u32 {
+            return DXGI_ERROR_INVALID_CALL
+        }
+    }
+    swapchain_resize_buffers(mut st, mut dev, this_va, buffer_count, width, height, new_format, flags)
+}
+
 /// `IDXGISwapChain::ResizeTarget` (slot 14).
 pub fn swapchain_resize_target(
     mut st: DxgiState,
@@ -698,6 +785,7 @@ pub fn swapchain_resize_target(
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
     let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
     let hr: u32 = E_INVALIDARG
+    let req_opt: Option<PendingResizeRequest> = .None
     let next_payload = match move entry.payload {
         .SwapChain(sc_in) => {
             let sc = move sc_in
@@ -711,6 +799,16 @@ pub fn swapchain_resize_target(
             if mode.scaling != 0 {
                 sc.fs.scaling = mode.scaling
             }
+            if mode.width > 0u32 && mode.height > 0u32 {
+                req_opt = .Some(PendingResizeRequest {
+                    swapchain_id: sc.sc_id.to_raw()
+                    hwnd: sc.hwnd
+                    width: mode.width
+                    height: mode.height
+                    refresh_num: mode.refresh_num
+                    refresh_den: mode.refresh_den
+                })
+            }
             hr = S_OK
             ComPayload.SwapChain(move sc)
         }
@@ -718,6 +816,24 @@ pub fn swapchain_resize_target(
     }
     entry.payload = move next_payload
     com_put_entry(mut st,h, move entry)
+    if req_opt is .Some(req) {
+        st.pending_resizes.push(req)
+    }
+    hr
+}
+
+/// `IDXGISwapChain::ResizeTarget` (slot 14) also notifying `DxgiExtHook.resize_target_window`.
+pub fn swapchain_resize_target_ext(
+    mut st: DxgiState,
+    this_va: u64,
+    p_mode_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DxgiExtHook } {
+    let before = st.pending_resizes.len()
+    let hr = swapchain_resize_target(mut st, this_va, p_mode_va)
+    if hr == S_OK && st.pending_resizes.len() > before {
+        let req = st.pending_resizes[st.pending_resizes.len() - 1u64]
+        DxgiExtHook.resize_target_window(req.swapchain_id, req.hwnd, req.width, req.height)
+    }
     hr
 }
 
@@ -1074,9 +1190,88 @@ pub fn swapchain_get_max_frame_latency(st: DxgiState, this_va: u64, p_latency_va
     if write_guest_u32(p_latency_va, lat) { S_OK } else { E_INVALIDARG }
 }
 
-/// `IDXGISwapChain2::GetFrameLatencyWaitableObject` (slot 33).
-/// Returns `0` (`NULL`) because `win32_dxgi` does not allocate kernel semaphore handles.
+/// Legacy stateless `IDXGISwapChain2::GetFrameLatencyWaitableObject` (slot 33) signature.
 pub fn swapchain_get_frame_latency_waitable_object() -> u64 { 0 }
+
+priv fn swapchain_get_waitable_core(
+    mut st: DxgiState,
+    this_va: u64,
+    use_hook: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, DxgiExtHook } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0u64 }
+    let info: Option<(u64, u32, u32, u64)> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .SwapChain(sc) => .Some((sc.sc_id.to_raw(), sc.desc.flags, sc.max_latency, sc.waitable_handle))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((sc_raw, flags, max_lat, existing)) = info else { return 0u64 }
+    if (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0u32 {
+        return 0u64
+    }
+    if existing != 0u64 {
+        return existing
+    }
+    let reg = st.swapchain_waitable_handle(sc_raw)
+    let chosen: u64 = if reg != 0u64 {
+        reg
+    } else {
+        let hooked = if use_hook { DxgiExtHook.create_waitable_event(sc_raw, max_lat) } else { 0u64 }
+        if hooked != 0u64 {
+            hooked
+        } else {
+            let tok = st.next_waitable_token
+            st.next_waitable_token = std.u64.wrapping_add(tok, 1u64) & 0x00FF_FFFF_FFFF_FFFFu64
+            if st.next_waitable_token == 0u64 {
+                st.next_waitable_token = 1u64
+            }
+            let tagged = DXGI_WAITABLE_HANDLE_TAG | (tok & 0x00FF_FFFF_FFFF_FFFFu64)
+            st.pending_waitable_creates.push(WaitableEventRequest {
+                swapchain_id: sc_raw
+                handle: tagged
+                max_latency: max_lat
+                reserved: 0u32
+            })
+            tagged
+        }
+    }
+    st.waitable_handles.insert(sc_raw, chosen)
+    if com_take_entry(mut st, h) is .Some(entry) {
+        let updated = match move entry.payload {
+            .SwapChain(sc_in) => {
+                let sc = move sc_in
+                sc.waitable_handle = chosen
+                ComPayload.SwapChain(move sc)
+            }
+            other => move other
+        }
+        entry.payload = move updated
+        com_put_entry(mut st, h, move entry)
+    }
+    chosen
+}
+
+/// `IDXGISwapChain2::GetFrameLatencyWaitableObject` (slot 33).
+/// Returns `0` when `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` is not set;
+/// otherwise returns the registered handle or a unique `DXGI_WAITABLE_HANDLE_TAG` token
+/// (and queues a `WaitableEventRequest` for the host to bind a Win32 semaphore/event).
+pub fn swapchain_get_frame_latency_waitable_object_for(
+    mut st: DxgiState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { DxgiExtHook.Default } {
+        swapchain_get_waitable_core(mut st, this_va, false)
+    }
+}
+
+/// `IDXGISwapChain2::GetFrameLatencyWaitableObject` (slot 33) delegating to `DxgiExtHook`.
+pub fn swapchain_get_frame_latency_waitable_object_ext(
+    mut st: DxgiState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DxgiExtHook } {
+    swapchain_get_waitable_core(mut st, this_va, true)
+}
 
 /// `IDXGISwapChain2::SetMatrixTransform` (slot 34).
 pub fn swapchain_set_matrix_transform(mut st: DxgiState, this_va: u64, p_matrix_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {

@@ -15,12 +15,14 @@ pub const DXGI_DLL: str = "dxgi.dll"
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
 /// Exact `dxgi.dll` export names in canonical dispatch order (`0..DXGI_EXPORT_COUNT`).
-pub const DXGI_EXPORT_NAMES: [str; 5] = [
+pub const DXGI_EXPORT_NAMES: [str; 7] = [
     "CreateDXGIFactory"
     "CreateDXGIFactory1"
     "CreateDXGIFactory2"
     "DXGIDeclareAdapterRemovalSupport"
     "DXGIGetDebugInterface1"
+    "DXGID3D10CreateDevice"
+    "DXGID3D10RegisterLayers"
 ]
 
 /// Errors returned when registering `dxgi.dll` exports at an invalid target base.
@@ -265,7 +267,7 @@ priv fn dispatch_adapter(
         11 => adapter_get_desc2(st, args.rcx, args.rdx).to_u64()
         12 => adapter_register_event_not_impl(st, args.rcx, args.r8).to_u64()
         13 => 0
-        14 => adapter_query_video_memory_info(st, dev, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
+        14 => adapter_query_video_memory_info_live(mut st, dev, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
         15 => adapter_set_video_memory_reservation(mut st, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
         16 => adapter_register_event_not_impl(st, args.rcx, args.r8).to_u64()
         17 => 0
@@ -318,7 +320,7 @@ priv fn dispatch_swapchain(
         return dispatch_dxgi_object(mut st, mut dev, slot, args)
     }
     match slot {
-        7 => swapchain_get_device(st, args.rcx, args.r8).to_u64()
+        7 => swapchain_get_device_for_iid(mut st, args.rcx, args.rdx, args.r8).to_u64()
         8 => swapchain_present(mut st, mut dev, args.rcx, args.u32(1), args.u32(2)).to_u64()
         9 => swapchain_get_buffer(mut st, dev, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
         10 => swapchain_set_fullscreen_state(mut st, mut dev, args.rcx, args.u32(1), args.r8).to_u64()
@@ -347,7 +349,7 @@ priv fn dispatch_swapchain(
         30 => swapchain_get_source_size(st, args.rcx, args.rdx, args.r8).to_u64()
         31 => swapchain_set_max_frame_latency(mut st, args.rcx, args.u32(1)).to_u64()
         32 => swapchain_get_max_frame_latency(st, args.rcx, args.rdx).to_u64()
-        33 => swapchain_get_frame_latency_waitable_object()
+        33 => swapchain_get_frame_latency_waitable_object_for(mut st, args.rcx)
         34 => swapchain_set_matrix_transform(mut st, args.rcx, args.rdx).to_u64()
         35 => swapchain_get_matrix_transform(st, args.rcx, args.rdx).to_u64()
         36 => swapchain_get_current_back_buffer_index(st, dev, args.rcx).to_u64()
@@ -381,6 +383,8 @@ pub fn dispatch_va(
             2 => create_dxgi_factory2(mut st, args.u32(0), args.rdx, args.r8)
             3 => dxgi_declare_adapter_removal_support(mut st)
             4 => dxgi_get_debug_interface1(args.u32(0), args.rdx, args.r8)
+            5 => dxgi_d3d10_create_device(args.rcx, args.rdx, args.r8, args.u32(3), args.arg(4), args.arg(5))
+            6 => dxgi_d3d10_register_layers(args.rcx, args.u32(1))
             _ => E_NOTIMPL
         }
         return .Some(ret.to_u64())
@@ -398,4 +402,53 @@ pub fn dispatch_va(
         return .Some(dispatch_swapchain(mut st, mut dev, method_id - METHOD_SWAPCHAIN_BASE, args))
     }
     .Some(dispatch_iunknown(mut st, mut dev, method_id - METHOD_PROXY_BASE, args))
+}
+
+/// Extended dispatcher forwarding waitable handles, external back-buffer ref checks,
+/// resize-target notifications, vblank pacing, and device retains to `DxgiExtHook`.
+pub fn dispatch_va_ext(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook, DxgiExtHook } {
+    if !st.is_dxgi_va(va) {
+        return .None
+    }
+    let method_id = (va - st.dispatch_base) / DISPATCH_STRIDE
+    let res: Option<u64> = if method_id >= METHOD_OUTPUT_BASE && method_id < METHOD_SWAPCHAIN_BASE {
+        let slot = method_id - METHOD_OUTPUT_BASE
+        if slot == OUT_WAIT_FOR_VBLANK {
+            .Some(output_wait_for_vblank_ext(st, args.rcx).to_u64())
+        } else {
+            dispatch_va(mut st, mut dev, va, args)
+        }
+    } else if method_id >= METHOD_SWAPCHAIN_BASE && method_id < METHOD_PROXY_BASE {
+        let slot = method_id - METHOD_SWAPCHAIN_BASE
+        match slot {
+            7 => .Some(swapchain_get_device_ext(mut st, args.rcx, args.rdx, args.r8).to_u64())
+            13 => .Some(swapchain_resize_buffers_ext(
+                mut st, mut dev,
+                args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.u32(5),
+            ).to_u64())
+            14 => .Some(swapchain_resize_target_ext(mut st, args.rcx, args.rdx).to_u64())
+            33 => .Some(swapchain_get_frame_latency_waitable_object_ext(mut st, args.rcx))
+            39 => {
+                if st.swapchain_id(args.rcx) is .Some(sc_id) {
+                    if DxgiExtHook.external_buffer_ref_count(sc_id.to_raw()) > 0u32 {
+                        return .Some(DXGI_ERROR_INVALID_CALL.to_u64())
+                    }
+                }
+                dispatch_va(mut st, mut dev, va, args)
+            }
+            _ => dispatch_va(mut st, mut dev, va, args)
+        }
+    } else {
+        dispatch_va(mut st, mut dev, va, args)
+    }
+    let closes = st.drain_pending_waitable_closes()
+    for i in 0u64..closes.len() {
+        DxgiExtHook.close_waitable_event(closes[i])
+    }
+    res
 }

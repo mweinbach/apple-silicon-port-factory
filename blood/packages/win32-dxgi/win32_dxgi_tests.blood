@@ -735,8 +735,8 @@ test "swapchain headless lifecycle present resize colorspace and parent" {
         assert st.ref_count(fac) == 3
         assert com_release(mut st, mut dev, fac) == 2
 
-        // GetDevice / GetCoreWindow return honest E_NOTIMPL; GetRestrictToOutput returns E_FAIL.
-        assert call_vtbl(mut st, mut dev, sc, SC_GET_DEVICE, iid_va, out_va, 0, rsp) == E_NOTIMPL.to_u64()
+        // GetDevice rejects non-device IID (factory) with E_NOINTERFACE; GetCoreWindow returns E_NOTIMPL; GetRestrictToOutput returns E_FAIL.
+        assert call_vtbl(mut st, mut dev, sc, SC_GET_DEVICE, iid_va, out_va, 0, rsp) == E_NOINTERFACE.to_u64()
         assert call_vtbl(mut st, mut dev, sc, SC_GET_CORE_WINDOW, iid_va, out_va, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, mut dev, sc, SC_GET_RESTRICT_TO_OUTPUT, out_va, 0, 0, rsp) == E_FAIL.to_u64()
 
@@ -817,7 +817,8 @@ test "swapchain state accessors containing output legacy create and ownership" {
         assert read_guest_u32(buf_va) == .Some(1)
         assert call_vtbl(mut st, mut dev, sc, SC_SET_MAXIMUM_FRAME_LATENCY, 0, 0, 0, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
         assert call_vtbl(mut st, mut dev, sc, SC_SET_MAXIMUM_FRAME_LATENCY, 2, 0, 0, rsp) == S_OK.to_u64()
-        assert call_vtbl(mut st, mut dev, sc, SC_GET_FRAME_LATENCY_WAITABLE_OBJECT, 0, 0, 0, rsp) == 0
+        let wait_h = call_vtbl(mut st, mut dev, sc, SC_GET_FRAME_LATENCY_WAITABLE_OBJECT, 0, 0, 0, rsp)
+        assert is_waitable_handle(wait_h)
 
         assert call_vtbl(mut st, mut dev, sc, SC_SET_HDR_META_DATA, 0, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, mut dev, sc, SC_SET_HDR_META_DATA, 1, 12, buf_va, rsp) == E_INVALIDARG.to_u64()
@@ -951,5 +952,138 @@ test "custom surface and resource hooks plus idempotent owned destroy" {
         st.destroy()
         st.destroy()
         assert st.destroyed
+    }
+}
+
+priv layer TestExtHook: DxgiExtHook {
+    fn create_waitable_event(swapchain_id: u64, _max_latency: u32) -> u64 {
+        0x7100_0000_0000_0000u64 | (swapchain_id & 0xFFFFu64)
+    }
+    fn close_waitable_event(_handle: u64) {}
+    fn external_buffer_ref_count(_swapchain_id: u64) -> u32 { 0u32 }
+    fn resize_target_window(_swapchain_id: u64, _hwnd: u64, _width: u32, _height: u32) {}
+    fn wait_for_vblank(_output_index: u32, _refresh_hz: u32) -> bool { true }
+    fn retain_owner_device(_device_va: u64) -> bool { true }
+}
+
+priv layer TestRejectWrapHook: DxgiResourceHook {
+    fn wrap_back_buffer(_swapchain_id: u64, _index: u32, _res_id: u64) -> u64 {
+        assert false
+        0u64
+    }
+    fn resolve_queue_device(queue_va: u64) -> bool { queue_va != 0u64 }
+}
+
+test "dxgi waitable handle get device get buffer riid resize target outputs and d3d10 exports" {
+    assert DXGI_EXPORT_COUNT == 7u64
+    assert DXGI_EXPORT_NAMES[5] == "DXGID3D10CreateDevice"
+    assert DXGI_EXPORT_NAMES[6] == "DXGID3D10RegisterLayers"
+
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, TestRejectWrapHook, TestExtHook } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(1)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10
+        let out_va = mem + 0x40
+        let desc_va = mem + 0x80
+        let rsp = mem + 0x800
+
+        // DXGID3D10CreateDevice & DXGID3D10RegisterLayers.
+        assert write_guest_u64(out_va, 0x9999u64)
+        make_stack_args(rsp, [0u64, out_va])
+        assert dispatch_va(mut st, mut dev, export_va(5u64), Win64Args.from_host_call(0, 0, 0, 0, rsp)) == .Some(E_NOTIMPL.to_u64())
+        assert read_guest_u64(out_va) == .Some(0u64)
+        assert dxgi_d3d10_create_device(0, 0, 0, 0, 0, 0) == E_INVALIDARG
+        assert dxgi_d3d10_register_layers(0, 0) == S_OK
+        assert dxgi_d3d10_register_layers(0, 1) == E_INVALIDARG
+        assert dispatch_va(mut st, mut dev, export_va(6u64), Win64Args.from_host_call(mem, 1, 0, 0, rsp)) == .Some(E_NOTIMPL.to_u64())
+
+        // Multi-output configuration.
+        let o1 = OutputInfo.default_primary()
+        let o2 = OutputInfo.default_primary()
+        o2.device_name = r"\\.\DISPLAY2"
+        o2.desktop_rect = d3d12_types.Rect { left: 1920, top: 0, right: 4480, bottom: 1440 }
+        st.set_outputs([move o1, move o2])
+        assert st.output_count() == 2u64
+
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTERS, 0, out_va, 0, rsp) == S_OK.to_u64()
+        let .Some(adp) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, adp, ADP_ENUM_OUTPUTS, 1, out_va, 0, rsp) == S_OK.to_u64()
+        let .Some(out1) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, adp, ADP_ENUM_OUTPUTS, 2, out_va, 0, rsp) == DXGI_ERROR_NOT_FOUND.to_u64()
+        assert dispatch_va_ext(mut st, mut dev, com_slot_va(.Output, OUT_WAIT_FOR_VBLANK), Win64Args.from_host_call(out1, 0, 0, 0, rsp)) == .Some(S_OK.to_u64())
+        assert next_vblank_wait_ns(60u32) <= 16_666_667u64
+        let _ = com_release(mut st, mut dev, out1)
+        let _ = com_release(mut st, mut dev, adp)
+
+        // Dynamic QueryVideoMemoryInfo refresh.
+        let usage = st.refresh_memory_usage()
+        assert usage > 0u64
+
+        // Swapchain without waitable flag returns 0.
+        let d_plain = SwapChainDesc1 {
+            width: 64, height: 64, format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_count: 1, buffer_count: 2, swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        }
+        assert d_plain.write_guest(desc_va)
+        make_stack_args(rsp, [0, 0, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, 0x3000, 0x42, desc_va, rsp) == S_OK.to_u64()
+        let .Some(sc_plain) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_GET_FRAME_LATENCY_WAITABLE_OBJECT, 0, 0, 0, rsp) == 0u64
+
+        // GetBuffer rejects invalid IID before invoking wrap_back_buffer hook.
+        assert iid_idxgi_factory().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_GET_BUFFER, 0, iid_va, out_va, rsp) == E_NOINTERFACE.to_u64()
+
+        // GetDevice returns owning device for ID3D12Device / ID3D11Device, rejects factory.
+        assert st.set_swapchain_device(sc_plain, 0x4444_0000u64)
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_GET_DEVICE, iid_va, out_va, 0, rsp) == E_NOINTERFACE.to_u64()
+        assert iid_id3d12_device().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_GET_DEVICE, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u64(out_va) == .Some(0x4444_0000u64)
+        let addrefs = st.drain_pending_device_addrefs()
+        assert addrefs.len() == 1u64 && addrefs[0] == 0x4444_0000u64
+
+        // ResizeBuffers fails when external buffer refs are outstanding.
+        let .Some(sc_id) = st.swapchain_id(sc_plain) else { assert false; return }
+        st.set_external_buffer_refs(sc_id.to_raw(), 2u32)
+        make_stack_args(rsp, [0u64, 0u64])
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_RESIZE_BUFFERS, 2, 128, 128, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        st.set_external_buffer_refs(sc_id.to_raw(), 0u32)
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_RESIZE_BUFFERS, 2, 128, 128, rsp) == S_OK.to_u64()
+
+        // ResizeTarget queues a PendingResizeRequest.
+        let target_mode = ModeDesc { width: 800, height: 600, refresh_num: 120, refresh_den: 1 }
+        assert target_mode.write_guest(mem + 0x200)
+        assert call_vtbl(mut st, mut dev, sc_plain, SC_RESIZE_TARGET, mem + 0x200, 0, 0, rsp) == S_OK.to_u64()
+        let resizes = st.drain_pending_resizes()
+        assert resizes.len() == 1u64 && resizes[0].width == 800u32 && resizes[0].height == 600u32 && resizes[0].hwnd == 0x42u64
+
+        // Waitable swapchain via dispatch_va_ext uses TestExtHook; default path uses tagged sentinel.
+        let d_wait = SwapChainDesc1 {
+            width: 64, height: 64, format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_count: 1, buffer_count: 2, swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        }
+        assert d_wait.write_guest(desc_va)
+        make_stack_args(rsp, [0, 0, out_va])
+        assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, 0x3000, 0x43, desc_va, rsp) == S_OK.to_u64()
+        let .Some(sc_wait) = read_guest_u64(out_va) else { assert false; return }
+        let wh = dispatch_va_ext(mut st, mut dev, com_slot_va(.SwapChain, SC_GET_FRAME_LATENCY_WAITABLE_OBJECT), Win64Args.from_host_call(sc_wait, 0, 0, 0, rsp)) ?? 0u64
+        assert (wh & 0xFFFF_0000_0000_0000u64) == 0x7100_0000_0000_0000u64
+
+        let _ = com_release(mut st, mut dev, sc_wait)
+        let closes = st.drain_pending_waitable_closes()
+        assert closes.len() == 1u64 && closes[0] == wh
+        let _ = com_release(mut st, mut dev, sc_plain)
+        let _ = com_release(mut st, mut dev, fac)
     }
 }

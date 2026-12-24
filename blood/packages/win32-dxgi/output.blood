@@ -381,11 +381,40 @@ pub fn output_find_closest_matching_mode1(
     output_find_closest_impl(st, this_va, p_want_va, p_out_va, concerned_device_va, true)
 }
 
+/// Estimate nanoseconds remaining until the next synthetic vblank interval at `refresh_hz`.
+pub fn next_vblank_wait_ns(refresh_hz: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let hz = std.num.max(refresh_hz, 1u32).to_u64()
+    let period_ns = 1_000_000_000u64 / hz
+    let freq = port_guest_mem.GuestMemSys.cntfrq()
+    if freq == 0u64 || period_ns == 0u64 {
+        return period_ns
+    }
+    let ticks = port_guest_mem.GuestMemSys.cntvct()
+    let rem_ticks = ticks % freq
+    let now_ns = (rem_ticks * 1_000_000_000u64) / freq
+    let phase = now_ns % period_ns
+    if phase == 0u64 { period_ns } else { period_ns - phase }
+}
+
 /// `IDXGIOutput::WaitForVBlank` (slot 10).
 pub fn output_wait_for_vblank(st: DxgiState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(this_va, .Output) {
         return E_INVALIDARG
     }
+    S_OK
+}
+
+/// `IDXGIOutput::WaitForVBlank` (slot 10) delegating pacing to `DxgiExtHook` when attached.
+pub fn output_wait_for_vblank_ext(
+    st: DxgiState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DxgiExtHook } {
+    let .Some(od) = resolve_output_data(st, this_va) else { return E_INVALIDARG }
+    let hz: u32 = match output_info_for(st, od.output_index) {
+        .Some(info) => info.refresh_hz()
+        .None => 60u32
+    }
+    let _ = DxgiExtHook.wait_for_vblank(od.output_index, hz)
     S_OK
 }
 

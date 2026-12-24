@@ -14,13 +14,30 @@ pub const DISPATCH_BASE: u64 = 0xFFFF_4431_3100_0000
 /// Byte stride between adjacent synthetic dispatch thunk VAs.
 pub const DISPATCH_STRIDE: u64 = 16
 
-priv const CPU_SRV_UAV_CAPACITY: u32 = 2048
+priv const CPU_SRV_UAV_CAPACITY: u32 = 4096
 priv const CPU_SAMPLER_CAPACITY: u32 = 1024
-priv const GPU_SRV_UAV_CAPACITY: u32 = 4096
-priv const GPU_SAMPLER_CAPACITY: u32 = 2048
+pub const GPU_SRV_UAV_CAPACITY: u32 = 65536
+pub const GPU_SAMPLER_CAPACITY: u32 = 2048
+pub const DESC_RING_SLICES: u32 = 3
 priv const RTV_HEAP_CAPACITY: u32 = 1024
 priv const DSV_HEAP_CAPACITY: u32 = 1024
-priv const ALLOCATOR_RING_LEN: u64 = 2
+priv const ALLOCATOR_RING_LEN: u64 = 3
+priv const OCC_QUERY_HEAP_CAPACITY: u32 = 1024
+priv const TS_QUERY_HEAP_CAPACITY: u32 = 1024
+
+// Dirty-tracking bitmask flags for immediate-context descriptor tables & state.
+pub const DIRTY_VS_RES: u32 = 0x001
+pub const DIRTY_VS_SMP: u32 = 0x002
+pub const DIRTY_PS_RES: u32 = 0x004
+pub const DIRTY_PS_SMP: u32 = 0x008
+pub const DIRTY_CS_RES: u32 = 0x010
+pub const DIRTY_CS_SMP: u32 = 0x020
+pub const DIRTY_GFX_PSO: u32 = 0x040
+pub const DIRTY_CS_PSO: u32 = 0x080
+pub const DIRTY_IA: u32 = 0x100
+pub const DIRTY_RS: u32 = 0x200
+pub const DIRTY_OM: u32 = 0x400
+pub const DIRTY_ALL: u32 = 0x7FF
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -100,6 +117,45 @@ pub struct RetiredResource {
     pub fence_value: u64
 }
 
+/// 3-slice fence-tracked ring allocator for a shader-visible descriptor heap (52 B).
+@derive(Copy, Eq, Show)
+pub struct GpuDescriptorRing {
+    pub slice_fences: [u64; 3]
+    pub slice_size: u32
+    pub active_slice: u32
+    pub cursor: u32
+    pub capacity: u32
+    pub wrap_count: u32
+    pub fence_wait_count: u32
+    pub full_stall_count: u32
+}
+
+pub fn GpuDescriptorRing.new(capacity: u32) -> GpuDescriptorRing {
+    let slice_size = std.num.max(capacity / DESC_RING_SLICES, 1u32)
+    GpuDescriptorRing {
+        slice_fences: [0u64; 3]
+        slice_size
+        active_slice: 0u32
+        cursor: 0u32
+        capacity
+        wrap_count: 0u32
+        fence_wait_count: 0u32
+        full_stall_count: 0u32
+    }
+}
+
+pub fn GpuDescriptorRing.absolute_cursor(r: GpuDescriptorRing) -> u32 {
+    r.active_slice * r.slice_size + r.cursor
+}
+
+/// Record of an `ID3D11Texture2D` wrapper mapped over an embedded DXGI swapchain back buffer (24 B).
+@derive(Copy, Eq)
+pub struct SwapchainTexEntry {
+    pub swapchain_id: u64
+    pub res_id: u64
+    pub tex_va: u64
+}
+
 // ---------------------------------------------------------------------------
 // Cached PSO entries (<= 64 B each, `Copy`)
 // ---------------------------------------------------------------------------
@@ -149,25 +205,48 @@ pub struct BoundVertexBuffer {
 pub struct StageBindings {
     pub shader_va: u64
     pub cbs: Vec<u64>
+    pub cb_first: Vec<u32>
+    pub cb_count: Vec<u32>
     pub srvs: Vec<u64>
     pub samplers: Vec<u64>
 }
 
 pub fn StageBindings.new() -> StageBindings {
     let cbs: Vec<u64> = Vec.with_capacity(D3D11_CB_SLOT_COUNT)
-    for _ in 0u64..D3D11_CB_SLOT_COUNT { cbs.push(0u64) }
+    let cb_first: Vec<u32> = Vec.with_capacity(D3D11_CB_SLOT_COUNT)
+    let cb_count: Vec<u32> = Vec.with_capacity(D3D11_CB_SLOT_COUNT)
+    for _ in 0u64..D3D11_CB_SLOT_COUNT {
+        cbs.push(0u64)
+        cb_first.push(0u32)
+        cb_count.push(0u32)
+    }
     let srvs: Vec<u64> = Vec.with_capacity(D3D11_SRV_SLOT_COUNT)
     for _ in 0u64..D3D11_SRV_SLOT_COUNT { srvs.push(0u64) }
     let samplers: Vec<u64> = Vec.with_capacity(D3D11_SAMPLER_SLOT_COUNT)
     for _ in 0u64..D3D11_SAMPLER_SLOT_COUNT { samplers.push(0u64) }
-    StageBindings { shader_va: 0u64, cbs, srvs, samplers }
+    StageBindings { shader_va: 0u64, cbs, cb_first, cb_count, srvs, samplers }
+}
+
+pub fn StageBindings.clone_data(s: StageBindings) -> StageBindings {
+    StageBindings {
+        shader_va: s.shader_va
+        cbs: s.cbs.clone()
+        cb_first: s.cb_first.clone()
+        cb_count: s.cb_count.clone()
+        srvs: s.srvs.clone()
+        samplers: s.samplers.clone()
+    }
 }
 
 pub struct ContextBindings {
     pub vs: StageBindings
     pub ps: StageBindings
     pub cs: StageBindings
+    pub gs: StageBindings
+    pub hs: StageBindings
+    pub ds: StageBindings
     pub cs_uavs: Vec<u64>
+    pub om_uavs: Vec<u64>
     pub input_layout_va: u64
     pub vertex_buffers: Vec<BoundVertexBuffer>
     pub index_buffer_va: u64
@@ -184,11 +263,17 @@ pub struct ContextBindings {
     pub sample_mask: u32
     pub depth_stencil_va: u64
     pub stencil_ref: u32
+    pub predication_va: u64
+    pub predication_value: bool
 }
 
 pub fn ContextBindings.new() -> ContextBindings {
     let cs_uavs: Vec<u64> = Vec.with_capacity(D3D11_UAV_SLOT_COUNT)
-    for _ in 0u64..D3D11_UAV_SLOT_COUNT { cs_uavs.push(0u64) }
+    let om_uavs: Vec<u64> = Vec.with_capacity(D3D11_UAV_SLOT_COUNT)
+    for _ in 0u64..D3D11_UAV_SLOT_COUNT {
+        cs_uavs.push(0u64)
+        om_uavs.push(0u64)
+    }
     let vbs: Vec<BoundVertexBuffer> = Vec.with_capacity(D3D11_IA_VB_SLOT_COUNT)
     for _ in 0u64..D3D11_IA_VB_SLOT_COUNT { vbs.push(BoundVertexBuffer {}) }
     let rtvs: Vec<u64> = Vec.with_capacity(D3D11_RTV_SLOT_COUNT)
@@ -197,7 +282,11 @@ pub fn ContextBindings.new() -> ContextBindings {
         vs: StageBindings.new()
         ps: StageBindings.new()
         cs: StageBindings.new()
+        gs: StageBindings.new()
+        hs: StageBindings.new()
+        ds: StageBindings.new()
         cs_uavs
+        om_uavs
         input_layout_va: 0u64
         vertex_buffers: vbs
         index_buffer_va: 0u64
@@ -214,6 +303,39 @@ pub fn ContextBindings.new() -> ContextBindings {
         sample_mask: 0xFFFF_FFFFu32
         depth_stencil_va: 0u64
         stencil_ref: 0u32
+        predication_va: 0u64
+        predication_value: false
+    }
+}
+
+pub fn ContextBindings.clone_data(c: ContextBindings) -> ContextBindings {
+    ContextBindings {
+        vs: c.vs.clone_data()
+        ps: c.ps.clone_data()
+        cs: c.cs.clone_data()
+        gs: c.gs.clone_data()
+        hs: c.hs.clone_data()
+        ds: c.ds.clone_data()
+        cs_uavs: c.cs_uavs.clone()
+        om_uavs: c.om_uavs.clone()
+        input_layout_va: c.input_layout_va
+        vertex_buffers: c.vertex_buffers.clone()
+        index_buffer_va: c.index_buffer_va
+        index_format: c.index_format
+        index_offset: c.index_offset
+        topology: c.topology
+        rasterizer_va: c.rasterizer_va
+        viewports: c.viewports.clone()
+        scissors: c.scissors.clone()
+        rtvs: c.rtvs.clone()
+        dsv_va: c.dsv_va
+        blend_va: c.blend_va
+        blend_factor: c.blend_factor
+        sample_mask: c.sample_mask
+        depth_stencil_va: c.depth_stencil_va
+        stencil_ref: c.stencil_ref
+        predication_va: c.predication_va
+        predication_value: c.predication_value
     }
 }
 
@@ -254,6 +376,34 @@ pub struct D3d11State {
     pub dsv_pool: SlotPool
     pub gpu_srv_uav_cursor: u32
     pub gpu_sampler_cursor: u32
+    pub srv_uav_ring: GpuDescriptorRing
+    pub sampler_ring: GpuDescriptorRing
+    pub alloc_fences: Vec<u64>
+    pub dirty: u32
+    pub vs_res_gpu: Option<d3d12_resources.GpuDescriptorHandle>
+    pub vs_smp_gpu: Option<d3d12_resources.GpuDescriptorHandle>
+    pub ps_res_gpu: Option<d3d12_resources.GpuDescriptorHandle>
+    pub ps_smp_gpu: Option<d3d12_resources.GpuDescriptorHandle>
+    pub cs_res_gpu: Option<d3d12_resources.GpuDescriptorHandle>
+    pub cs_smp_gpu: Option<d3d12_resources.GpuDescriptorHandle>
+    pub last_gfx_root_sig: Option<d3d12_pipeline.RootSigId>
+    pub last_gfx_pso: Option<d3d12_pipeline.GraphicsPsoId>
+    pub last_cs_root_sig: Option<d3d12_pipeline.RootSigId>
+    pub last_cs_pso: Option<d3d12_pipeline.ComputePsoId>
+    pub table_write_count: u64
+    pub table_skip_count: u64
+    pub occ_query_heap: Option<d3d12_extras.QueryHeap>
+    pub ts_query_heap: Option<d3d12_extras.QueryHeap>
+    pub occ_query_pool: SlotPool
+    pub ts_query_pool: SlotPool
+    pub ind_draw_sig: Option<d3d12_extras.CommandSignature>
+    pub ind_draw_idx_sig: Option<d3d12_extras.CommandSignature>
+    pub ind_dispatch_sig: Option<d3d12_extras.CommandSignature>
+    pub max_frame_latency: u32
+    pub active_ctx_state_va: u64
+    pub pending_dxgi_events: Vec<u64>
+    pub swapchain_tex_entries: Vec<SwapchainTexEntry>
+    pub shared_device: bool
     pub pending_staging: Vec<d3d12_resources.ResourceId>
     pub retired_resources: Vec<RetiredResource>
     pub gfx_pso_cache: Map<shader_types.Hash128, CachedGfxPso>
@@ -286,20 +436,103 @@ pub fn D3d11State.new() -> D3d11State needs { d3d12_resources.GpuSys, port_guest
 pub fn D3d11State.new_at(
     dispatch_base: u64,
 ) -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    let dev = match (try d3d12_resources.D3d12Device.open()) {
+        .Ok(d) => move d
+        .Err(e) => fail err_res(e)
+    }
+    let adapter = match (try win32_dxgi.AdapterInfo.from_device(dev)) {
+        .Ok(a) => move a
+        .Err(e) => {
+            dev.destroy()
+            fail err_res(e)
+        }
+    }
+    D3d11State.init_from_device(dispatch_base, win32_dxgi.DISPATCH_BASE, move dev, move adapter, false)?
+}
+
+/// Open a live `D3d11State` sharing the process-wide GPU device singleton via
+/// `D3d12Device.open_shared()`.
+pub fn D3d11State.new_shared() -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    D3d11State.new_shared_at(DISPATCH_BASE, win32_dxgi.DISPATCH_BASE)?
+}
+
+/// Open a live `D3d11State` sharing the process-wide GPU device singleton with
+/// explicit D3D11 and embedded DXGI dispatch bases.
+pub fn D3d11State.new_shared_at(
+    dispatch_base: u64,
+    dxgi_dispatch_base: u64,
+) -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    let dev = match (try d3d12_resources.D3d12Device.open_shared()) {
+        .Ok(d) => move d
+        .Err(e) => fail err_res(e)
+    }
+    let adapter = match (try win32_dxgi.AdapterInfo.from_device(dev)) {
+        .Ok(a) => move a
+        .Err(e) => {
+            dev.destroy()
+            fail err_res(e)
+        }
+    }
+    D3d11State.init_from_device(dispatch_base, dxgi_dispatch_base, move dev, move adapter, true)?
+}
+
+/// Open a `D3d11State` wrapping an existing `D3d12Device` (pair with
+/// `dispatch_va_with_surface` / `dispatch_dxgi_va_with_surface` to supply an
+/// external `win32_dxgi.DxgiSurfaceHook` for windowed swapchains).
+pub fn D3d11State.new_with_shared_device(
+    move dev: d3d12_resources.D3d12Device,
+) -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    let adapter = match (try win32_dxgi.AdapterInfo.from_device(dev)) {
+        .Ok(a) => move a
+        .Err(e) => {
+            dev.destroy()
+            fail err_res(e)
+        }
+    }
+    D3d11State.init_from_device(DISPATCH_BASE, win32_dxgi.DISPATCH_BASE, move dev, move adapter, true)?
+}
+
+/// Open a `D3d11State` wrapping an existing `D3d12Device` and `AdapterInfo` at
+/// explicit D3D11 and embedded DXGI dispatch bases.
+pub fn D3d11State.new_with_shared_device_at(
+    dispatch_base: u64,
+    dxgi_dispatch_base: u64,
+    move dev: d3d12_resources.D3d12Device,
+    move adapter: win32_dxgi.AdapterInfo,
+) -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    D3d11State.init_from_device(dispatch_base, dxgi_dispatch_base, move dev, move adapter, true)?
+}
+
+priv fn D3d11State.init_from_device(
+    dispatch_base: u64,
+    dxgi_dispatch_base: u64,
+    move dev: d3d12_resources.D3d12Device,
+    move adapter: win32_dxgi.AdapterInfo,
+    shared_device: bool,
+) -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
     if dispatch_base == 0u64 {
+        dev.destroy()
         fail .InvalidArgument { message: "dispatch_base must be non-zero" }
     }
     let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
     let _ = try { port_bytes.checked_add_u64(dispatch_base, span)? } catch {
-        _ => fail .InvalidArgument { message: "dispatch_base range overflow" }
+        _ => {
+            dev.destroy()
+            fail .InvalidArgument { message: "dispatch_base range overflow" }
+        }
     }
-    let (vtbl_chunk, vtables, vtbl_sealed) = try { alloc_vtable_page(dispatch_base)? } catch {
-        e => fail err_mem(e)
+    let (vtbl_chunk, vtables, vtbl_sealed) = match (try alloc_vtable_page(dispatch_base)) {
+        .Ok(v) => v
+        .Err(e) => {
+            dev.destroy()
+            fail err_mem(e)
+        }
     }
     let page_sz = std.num.max(port_guest_mem.page_size(), 4096u64)
     let scratch_base = match (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)) {
         .Ok(p) => p
         .Err(e) => {
+            dev.destroy()
             free_arena_chunk(vtbl_chunk)
             fail err_mem(e)
         }
@@ -307,14 +540,6 @@ pub fn D3d11State.new_at(
     port_guest_mem.GuestMemSys.zero(scratch_base, page_sz)
     let scratch_chunk = ArenaChunk { base: scratch_base, len: page_sz, used: 0u64 }
 
-    let dev = match (try d3d12_resources.D3d12Device.open()) {
-        .Ok(d) => d
-        .Err(e) => {
-            free_arena_chunk(scratch_chunk)
-            free_arena_chunk(vtbl_chunk)
-            fail err_res(e)
-        }
-    }
     let psos_res: Result<d3d12_pipeline.PipelineStore, D3d11Error> = try {
         let mtl = try { dev.mtl_device()? } catch { e => fail err_res(e) }
         try { d3d12_pipeline.PipelineStore.new(mtl)? } catch { e => fail err_pipe(e) }
@@ -328,18 +553,7 @@ pub fn D3d11State.new_at(
             fail e
         }
     }
-    let adapter_res = try win32_dxgi.AdapterInfo.from_device(dev)
-    let adapter = match adapter_res {
-        .Ok(a) => a
-        .Err(e) => {
-            psos.destroy()
-            dev.destroy()
-            free_arena_chunk(scratch_chunk)
-            free_arena_chunk(vtbl_chunk)
-            fail err_res(e)
-        }
-    }
-    let dxgi = match (try win32_dxgi.DxgiState.new(move adapter)) {
+    let dxgi = match (try win32_dxgi.DxgiState.new_at(dxgi_dispatch_base, move adapter)) {
         .Ok(dx) => dx
         .Err(e) => {
             psos.destroy()
@@ -355,6 +569,7 @@ pub fn D3d11State.new_at(
         let qid = try { rt.create_command_queue(dev, q_desc, "d3d11-immediate-queue")? } catch { e => fail err_cmd(e) }
         let a0 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
         let a1 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
+        let a2 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
         let cid = try { rt.create_command_list(dev, .Direct, a0, .None)? } catch { e => fail err_cmd(e) }
         let fid = try { dev.create_fence(0u64, d3d12_resources.FENCE_FLAG_NONE)? } catch { e => fail err_res(e) }
         let cpu_res_h = try {
@@ -405,9 +620,9 @@ pub fn D3d11State.new_at(
                 node_mask: 0u32
             }, "d3d11-dsv-heap")?
         } catch { e => fail err_res(e) }
-        (qid, a0, a1, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h)
+        (qid, a0, a1, a2, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h)
     }
-    let (qid, a0, a1, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h) = match init_res {
+    let (qid, a0, a1, a2, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h) = match init_res {
         .Ok(v) => v
         .Err(e) => {
             rt.destroy()
@@ -430,7 +645,7 @@ pub fn D3d11State.new_at(
         rt: move rt
         dxgi: move dxgi
         queue_id: qid
-        allocators: [a0, a1]
+        allocators: [a0, a1, a2]
         active_alloc: 0u64
         cmdlist_id: cid
         cmd_open: true
@@ -450,6 +665,34 @@ pub fn D3d11State.new_at(
         dsv_pool: SlotPool.new(DSV_HEAP_CAPACITY)
         gpu_srv_uav_cursor: 0u32
         gpu_sampler_cursor: 0u32
+        srv_uav_ring: GpuDescriptorRing.new(GPU_SRV_UAV_CAPACITY)
+        sampler_ring: GpuDescriptorRing.new(GPU_SAMPLER_CAPACITY)
+        alloc_fences: [0u64, 0u64, 0u64]
+        dirty: DIRTY_ALL
+        vs_res_gpu: .None
+        vs_smp_gpu: .None
+        ps_res_gpu: .None
+        ps_smp_gpu: .None
+        cs_res_gpu: .None
+        cs_smp_gpu: .None
+        last_gfx_root_sig: .None
+        last_gfx_pso: .None
+        last_cs_root_sig: .None
+        last_cs_pso: .None
+        table_write_count: 0u64
+        table_skip_count: 0u64
+        occ_query_heap: .None
+        ts_query_heap: .None
+        occ_query_pool: SlotPool.new(OCC_QUERY_HEAP_CAPACITY)
+        ts_query_pool: SlotPool.new(TS_QUERY_HEAP_CAPACITY)
+        ind_draw_sig: .None
+        ind_draw_idx_sig: .None
+        ind_dispatch_sig: .None
+        max_frame_latency: 3u32
+        active_ctx_state_va: 0u64
+        pending_dxgi_events: []
+        swapchain_tex_entries: []
+        shared_device
         pending_staging: []
         retired_resources: []
         gfx_pso_cache: Map.new()
@@ -479,6 +722,58 @@ pub fn D3d11State.active_allocator(st: D3d11State) -> d3d12_cmdlist.AllocatorId 
         return d3d12_cmdlist.AllocatorId.null()
     }
     st.allocators[st.active_alloc % st.allocators.len()]
+}
+
+/// Return `true` iff `va` lies inside `st`'s embedded DXGI dispatch band.
+pub fn D3d11State.owns_dxgi_va(st: D3d11State, va: u64) -> bool {
+    st.dxgi.is_dxgi_va(va)
+}
+
+/// Return `true` iff `obj_va` is a live COM object owned by `st`'s embedded `DxgiState`
+/// (such as a swapchain created by `D3D11CreateDeviceAndSwapChain`).
+pub fn D3d11State.owns_dxgi_object(st: D3d11State, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    st.dxgi.resolve_handle(obj_va).is_some()
+}
+
+/// Return the underlying `d3d12_resources.SwapchainId` for a D3D11-created swapchain VA.
+pub fn D3d11State.swapchain_id(st: D3d11State, sc_va: u64) -> Option<d3d12_resources.SwapchainId> needs { port_guest_mem.GuestMemSys } {
+    st.dxgi.swapchain_id(sc_va)
+}
+
+/// Return `(queue_va, hwnd)` for a D3D11-created swapchain VA.
+pub fn D3d11State.swapchain_queue_and_hwnd(st: D3d11State, sc_va: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    st.dxgi.swapchain_queue_and_hwnd(sc_va)
+}
+
+/// Snapshot the 3-slice CBV/SRV/UAV shader-visible descriptor ring state.
+pub fn D3d11State.srv_uav_ring_stats(st: D3d11State) -> GpuDescriptorRing {
+    st.srv_uav_ring
+}
+
+/// Snapshot the 3-slice sampler shader-visible descriptor ring state.
+pub fn D3d11State.sampler_ring_stats(st: D3d11State) -> GpuDescriptorRing {
+    st.sampler_ring
+}
+
+/// Drain Win32 event handles queued via `IDXGIDevice2::EnqueueSetEvent`.
+pub fn D3d11State.drain_pending_dxgi_events(mut st: D3d11State) -> Vec<u64> {
+    std.mem.replace(mut st.pending_dxgi_events, [])
+}
+
+/// Reset cached root-signature, PSO, and bound descriptor-table handles so the
+/// next draw/dispatch re-emits them.
+pub fn D3d11State.reset_dirty_cache(mut st: D3d11State) {
+    st.dirty = DIRTY_ALL
+    st.vs_res_gpu = .None
+    st.vs_smp_gpu = .None
+    st.ps_res_gpu = .None
+    st.ps_smp_gpu = .None
+    st.cs_res_gpu = .None
+    st.cs_smp_gpu = .None
+    st.last_gfx_root_sig = .None
+    st.last_gfx_pso = .None
+    st.last_cs_root_sig = .None
+    st.last_cs_pso = .None
 }
 
 pub fn D3d11State.record_error(mut st: D3d11State, hr: u32) {
@@ -588,8 +883,15 @@ pub fn D3d11State.wait_gpu_idle(
     let _ = st.rt.reap_completed()
     st.reap_retired_up_to(std.u64.MAX)
     if !st.has_pending_cmds {
+        st.srv_uav_ring.slice_fences = [0u64; 3]
+        st.srv_uav_ring.active_slice = 0u32
+        st.srv_uav_ring.cursor = 0u32
+        st.sampler_ring.slice_fences = [0u64; 3]
+        st.sampler_ring.active_slice = 0u32
+        st.sampler_ring.cursor = 0u32
         st.gpu_srv_uav_cursor = 0u32
         st.gpu_sampler_cursor = 0u32
+        st.reset_dirty_cache()
     }
 }
 
@@ -651,6 +953,20 @@ pub fn D3d11State.flush_cmds(
     }
     st.has_pending_cmds = false
     st.heaps_bound = false
+    st.reset_dirty_cache()
+    if submitted_ok {
+        if st.active_alloc < st.alloc_fences.len() {
+            st.alloc_fences[st.active_alloc] = st.fence_value
+        }
+        let s_idx = st.srv_uav_ring.active_slice.to_u64()
+        if st.srv_uav_ring.cursor > 0u32 {
+            st.srv_uav_ring.slice_fences[s_idx] = std.num.max(st.srv_uav_ring.slice_fences[s_idx], st.fence_value)
+        }
+        let m_idx = st.sampler_ring.active_slice.to_u64()
+        if st.sampler_ring.cursor > 0u32 {
+            st.sampler_ring.slice_fences[m_idx] = std.num.max(st.sampler_ring.slice_fences[m_idx], st.fence_value)
+        }
+    }
 
     let _ = st.rt.reap_completed()
     if wait_idle {
@@ -662,13 +978,28 @@ pub fn D3d11State.flush_cmds(
         }
         st.reap_retired_up_to(done)
         if done >= st.fence_value {
-            st.gpu_srv_uav_cursor = 0u32
-            st.gpu_sampler_cursor = 0u32
+            st.srv_uav_ring.slice_fences = [0u64; 3]
+            st.srv_uav_ring.cursor = 0u32
+            st.sampler_ring.slice_fences = [0u64; 3]
+            st.sampler_ring.cursor = 0u32
+            st.gpu_srv_uav_cursor = st.srv_uav_ring.absolute_cursor()
+            st.gpu_sampler_cursor = st.sampler_ring.absolute_cursor()
         }
     }
 
     let next_idx = (st.active_alloc + 1u64) % ALLOCATOR_RING_LEN
     let next_alloc = st.allocators[next_idx]
+    let next_fence = if next_idx < st.alloc_fences.len() { st.alloc_fences[next_idx] } else { 0u64 }
+    if next_fence > 0u64 {
+        let done_now = match (try st.dev.fence_completed_value(st.fence_id)) { .Ok(v) => v, .Err(_) => 0u64 }
+        if done_now < next_fence {
+            match (try st.dev.fence_wait_forever(st.fence_id, next_fence)) {
+                .Ok(_) => {}
+                .Err(e) => { st.record_error(e.to_hresult()) }
+            }
+            let _ = st.rt.reap_completed()
+        }
+    }
     let busy = match (try st.rt.allocator_info(next_alloc)) {
         .Ok(info) => info.in_flight_count > 0u64
         .Err(_) => true
@@ -736,18 +1067,101 @@ pub fn D3d11State.ensure_shader_visible_heaps_bound(
     }
 }
 
+priv fn wait_ring_slice_fence(
+    mut st: D3d11State,
+    mut ring: GpuDescriptorRing,
+    next_slice: u32,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let target = ring.slice_fences[next_slice.to_u64()]
+    if target == 0u64 {
+        return
+    }
+    let completed = match (try st.dev.fence_completed_value(st.fence_id)) {
+        .Ok(v) => v
+        .Err(_) => 0u64
+    }
+    if completed >= target {
+        return
+    }
+    if target > st.fence_value {
+        // All 3 ring slices were filled inside one un-flushed command list; submit non-blocking
+        // so the fence is signaled, then wait only on the oldest slice's fence.
+        st.flush_cmds(false)
+        let after = match (try st.dev.fence_completed_value(st.fence_id)) { .Ok(v) => v, .Err(_) => 0u64 }
+        if after >= target {
+            return
+        }
+    }
+    match (try st.dev.fence_wait_forever(st.fence_id, target)) {
+        .Ok(_) => {
+            ring.fence_wait_count += 1u32
+            let _ = st.rt.reap_completed()
+        }
+        .Err(e) => {
+            st.record_error(e.to_hresult())
+            st.wait_gpu_idle()
+            ring.full_stall_count += 1u32
+        }
+    }
+}
+
+/// Rotate both shader-visible descriptor rings onto the next frame slice (call at `Present`).
+pub fn D3d11State.advance_descriptor_ring_frame(
+    mut st: D3d11State,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let tag = if st.has_pending_cmds { st.fence_value + 1u64 } else { st.fence_value }
+    let sr = st.srv_uav_ring
+    sr.slice_fences[sr.active_slice.to_u64()] = std.num.max(sr.slice_fences[sr.active_slice.to_u64()], tag)
+    let next_s = (sr.active_slice + 1u32) % DESC_RING_SLICES
+    wait_ring_slice_fence(mut st, mut sr, next_s)
+    sr.active_slice = next_s
+    sr.cursor = 0u32
+    sr.wrap_count += 1u32
+    st.srv_uav_ring = sr
+    st.gpu_srv_uav_cursor = sr.absolute_cursor()
+
+    let mr = st.sampler_ring
+    mr.slice_fences[mr.active_slice.to_u64()] = std.num.max(mr.slice_fences[mr.active_slice.to_u64()], tag)
+    let next_m = (mr.active_slice + 1u32) % DESC_RING_SLICES
+    wait_ring_slice_fence(mut st, mut mr, next_m)
+    mr.active_slice = next_m
+    mr.cursor = 0u32
+    mr.wrap_count += 1u32
+    st.sampler_ring = mr
+    st.gpu_sampler_cursor = mr.absolute_cursor()
+    st.dirty |= DIRTY_VS_RES | DIRTY_VS_SMP | DIRTY_PS_RES | DIRTY_PS_SMP | DIRTY_CS_RES | DIRTY_CS_SMP
+    st.vs_res_gpu = .None
+    st.vs_smp_gpu = .None
+    st.ps_res_gpu = .None
+    st.ps_smp_gpu = .None
+    st.cs_res_gpu = .None
+    st.cs_smp_gpu = .None
+}
+
 pub fn D3d11State.alloc_gpu_srv_uav_range(
     mut st: D3d11State,
     count: u32,
 ) -> Option<u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    if count == 0u32 { return .Some(st.gpu_srv_uav_cursor) }
-    if count > GPU_SRV_UAV_CAPACITY { return .None }
-    if st.gpu_srv_uav_cursor.to_u64() + count.to_u64() > GPU_SRV_UAV_CAPACITY.to_u64() {
-        st.flush_cmds(true)
-        st.gpu_srv_uav_cursor = 0u32
+    let r = st.srv_uav_ring
+    if count == 0u32 { return .Some(r.absolute_cursor()) }
+    if count > r.slice_size { return .None }
+    if r.cursor + count > r.slice_size {
+        let out_tag = if st.has_pending_cmds { st.fence_value + 1u64 } else { st.fence_value }
+        r.slice_fences[r.active_slice.to_u64()] = std.num.max(r.slice_fences[r.active_slice.to_u64()], out_tag)
+        let next = (r.active_slice + 1u32) % DESC_RING_SLICES
+        wait_ring_slice_fence(mut st, mut r, next)
+        r.active_slice = next
+        r.cursor = 0u32
+        r.wrap_count += 1u32
+        st.dirty |= DIRTY_VS_RES | DIRTY_PS_RES | DIRTY_CS_RES
+        st.vs_res_gpu = .None
+        st.ps_res_gpu = .None
+        st.cs_res_gpu = .None
     }
-    let start = st.gpu_srv_uav_cursor
-    st.gpu_srv_uav_cursor = start + count
+    let start = r.active_slice * r.slice_size + r.cursor
+    r.cursor += count
+    st.srv_uav_ring = r
+    st.gpu_srv_uav_cursor = r.absolute_cursor()
     .Some(start)
 }
 
@@ -755,14 +1169,26 @@ pub fn D3d11State.alloc_gpu_sampler_range(
     mut st: D3d11State,
     count: u32,
 ) -> Option<u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    if count == 0u32 { return .Some(st.gpu_sampler_cursor) }
-    if count > GPU_SAMPLER_CAPACITY { return .None }
-    if st.gpu_sampler_cursor.to_u64() + count.to_u64() > GPU_SAMPLER_CAPACITY.to_u64() {
-        st.flush_cmds(true)
-        st.gpu_sampler_cursor = 0u32
+    let r = st.sampler_ring
+    if count == 0u32 { return .Some(r.absolute_cursor()) }
+    if count > r.slice_size { return .None }
+    if r.cursor + count > r.slice_size {
+        let out_tag = if st.has_pending_cmds { st.fence_value + 1u64 } else { st.fence_value }
+        r.slice_fences[r.active_slice.to_u64()] = std.num.max(r.slice_fences[r.active_slice.to_u64()], out_tag)
+        let next = (r.active_slice + 1u32) % DESC_RING_SLICES
+        wait_ring_slice_fence(mut st, mut r, next)
+        r.active_slice = next
+        r.cursor = 0u32
+        r.wrap_count += 1u32
+        st.dirty |= DIRTY_VS_SMP | DIRTY_PS_SMP | DIRTY_CS_SMP
+        st.vs_smp_gpu = .None
+        st.ps_smp_gpu = .None
+        st.cs_smp_gpu = .None
     }
-    let start = st.gpu_sampler_cursor
-    st.gpu_sampler_cursor = start + count
+    let start = r.active_slice * r.slice_size + r.cursor
+    r.cursor += count
+    st.sampler_ring = r
+    st.gpu_sampler_cursor = r.absolute_cursor()
     .Some(start)
 }
 
@@ -782,7 +1208,18 @@ pub fn D3d11State.destroy(
     st.cmd_open = false
     st.has_pending_cmds = false
 
-    // 2. Destroy any live DXGI swapchains/COM objects on `st.dev`.
+    // 2. Destroy query heaps and any live DXGI swapchains/COM objects on `st.dev`.
+    if std.mem.replace(mut st.occ_query_heap, .None) is .Some(qh) {
+        qh.destroy(mut st.dev)
+    }
+    if std.mem.replace(mut st.ts_query_heap, .None) is .Some(qh) {
+        qh.destroy(mut st.dev)
+    }
+    st.ind_draw_sig = .None
+    st.ind_draw_idx_sig = .None
+    st.ind_dispatch_sig = .None
+    st.swapchain_tex_entries = []
+    st.pending_dxgi_events = []
     st.dxgi.destroy_with_device(mut st.dev)
 
     // 3. Destroy cached D3D12 PSOs & root signatures, then the D3D12 device.

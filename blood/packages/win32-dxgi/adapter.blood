@@ -159,6 +159,22 @@ pub fn adapter_get_desc3(st: DxgiState, this_va: u64, p_desc_va: u64) -> u32 nee
     if d.write_desc3_guest(p_desc_va) { S_OK } else { E_INVALIDARG }
 }
 
+/// `IDXGIAdapter3::QueryVideoMemoryInfo` (slot 14, 32 bytes), refreshing the live
+/// process physical memory footprint when `st.use_live_memory_footprint` is enabled.
+pub fn adapter_query_video_memory_info_live(
+    mut st: DxgiState,
+    dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    node_index: u32,
+    segment_group: u32,
+    p_info_va: u64,
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.use_live_memory_footprint && segment_group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL {
+        let _ = st.refresh_memory_usage()
+    }
+    adapter_query_video_memory_info(st, dev, this_va, node_index, segment_group, p_info_va)
+}
+
 /// `IDXGIAdapter3::QueryVideoMemoryInfo` (slot 14, 32 bytes).
 pub fn adapter_query_video_memory_info(
     st: DxgiState,

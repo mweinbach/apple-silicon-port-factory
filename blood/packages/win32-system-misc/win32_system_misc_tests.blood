@@ -1009,5 +1009,161 @@ test "wer and dxcore honest unimplemented exports" {
         assert rd_u64(out_ppv) == 0u64
         assert dispatch_system_misc_name(mut st, "DXCoreCreateAdapterFactory", Win64Args.from_regs(base, 0, 0, 0, 0))
             == .Some(e_ptr)
+        st.destroy()
+    }
+}
+
+test "dxcore adapter factory list and adapter properties" {
+    provide { port_guest_mem.GuestMemSys, SurfaceBlitHook.Unavailable } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+        let st = SystemMiscState.new()
+        defer st.destroy()
+
+        let s_ok = S_OK.cast_unsigned().to_u64()
+        let e_noiface = E_NOINTERFACE.cast_unsigned().to_u64()
+        let e_inv = E_INVALIDARG.cast_unsigned().to_u64()
+        let dxgi_not_found = DXGI_ERROR_NOT_FOUND.cast_unsigned().to_u64()
+        let dxgi_unsup = DXGI_ERROR_UNSUPPORTED.cast_unsigned().to_u64()
+
+        let iid_va = base + 0x20u64
+        let out_va = base + 0x40u64
+        let attr_va = base + 0x80u64
+        let buf_va = base + 0x100u64
+        let rsp = base + 0x800u64
+
+        assert guest_write_guid(iid_va, IID_IDXCORE_ADAPTER_FACTORY1)
+        assert dispatch_system_misc_name(mut st, "DXCoreCreateAdapterFactory", Win64Args.from_regs(iid_va, out_va, 0, 0, rsp))
+            == .Some(s_ok)
+        let fac = rd_u64(out_va)
+        assert fac != 0u64
+        assert is_dispatch_va(VTBL_IDXCORE_FACTORY_BASE)
+        assert is_dispatch_va(VTBL_IDXCORE_LIST_BASE)
+        assert is_dispatch_va(VTBL_IDXCORE_ADAPTER_BASE)
+
+        // CreateAdapterList filtered by D3D12_GRAPHICS + D3D12_CORE_COMPUTE.
+        assert guest_write_guid(attr_va, DXCORE_ATTR_D3D12_GRAPHICS)
+        assert guest_write_guid(attr_va + 16u64, DXCORE_ATTR_D3D12_CORE_COMPUTE)
+        assert guest_write_guid(iid_va, IID_IDXCORE_ADAPTER_LIST)
+        assert guest_write_u64(rsp + 0x20u64, out_va)
+        let .Some(fac_create_list) = vtable_slot_va_dxcore_factory(3u32) else { assert false; return }
+        assert dispatch_system_misc(mut st, fac_create_list, Win64Args.from_regs(fac, 2u64, attr_va, iid_va, rsp))
+            == .Some(s_ok)
+        let list = rd_u64(out_va)
+        assert list != 0u64
+
+        let .Some(list_count) = vtable_slot_va_dxcore_list(4u32) else { assert false; return }
+        assert dispatch_system_misc(mut st, list_count, Win64Args.from_regs(list, 0, 0, 0, rsp)) == .Some(1u64)
+
+        // Unknown attribute yields empty list.
+        assert guest_write_guid(attr_va, IID_IUNKNOWN)
+        assert dispatch_system_misc(mut st, fac_create_list, Win64Args.from_regs(fac, 1u64, attr_va, iid_va, rsp))
+            == .Some(s_ok)
+        let empty_list = rd_u64(out_va)
+        assert dispatch_system_misc(mut st, list_count, Win64Args.from_regs(empty_list, 0, 0, 0, rsp)) == .Some(0u64)
+        let .Some(list_rel) = vtable_slot_va_dxcore_list(2u32) else { assert false; return }
+        assert dispatch_system_misc(mut st, list_rel, Win64Args.from_regs(empty_list, 0, 0, 0, rsp)) == .Some(0u64)
+
+        // CreateAdapterListByWorkload (slot 8).
+        assert guest_write_u64(rsp + 0x20u64, iid_va)
+        assert guest_write_u64(rsp + 0x28u64, out_va)
+        let .Some(fac_by_wl) = vtable_slot_va_dxcore_factory(8u32) else { assert false; return }
+        assert dispatch_system_misc(mut st, fac_by_wl, Win64Args.from_regs(fac, 0u64, 2u64, DXCORE_HW_FILTER_GPU.to_u64(), rsp))
+            == .Some(s_ok)
+        let wl_list = rd_u64(out_va)
+        assert dispatch_system_misc(mut st, list_count, Win64Args.from_regs(wl_list, 0, 0, 0, rsp)) == .Some(1u64)
+        assert dispatch_system_misc(mut st, list_rel, Win64Args.from_regs(wl_list, 0, 0, 0, rsp)) == .Some(0u64)
+
+        // GetAdapter(0) + out-of-range(1) + bad IID.
+        let .Some(list_get) = vtable_slot_va_dxcore_list(3u32) else { assert false; return }
+        assert guest_write_guid(iid_va, IID_IDXCORE_ADAPTER)
+        assert dispatch_system_misc(mut st, list_get, Win64Args.from_regs(list, 1u64, iid_va, out_va, rsp))
+            == .Some(dxgi_not_found)
+        assert dispatch_system_misc(mut st, list_get, Win64Args.from_regs(list, 0u64, iid_va, out_va, rsp))
+            == .Some(s_ok)
+        let adp = rd_u64(out_va)
+        assert adp != 0u64
+
+        assert guest_write_guid(iid_va, IID_IDXCORE_ADAPTER_LIST)
+        assert dispatch_system_misc(mut st, list_get, Win64Args.from_regs(list, 0u64, iid_va, out_va, rsp))
+            == .Some(e_noiface)
+
+        // Adapter properties: IsValid, IsAttributeSupported, InstanceLuid, IsHardware, DriverDescription, Memory.
+        let .Some(adp_valid) = vtable_slot_va_dxcore_adapter(3u32) else { assert false; return }
+        let .Some(adp_attr) = vtable_slot_va_dxcore_adapter(4u32) else { assert false; return }
+        let .Some(adp_prop_sup) = vtable_slot_va_dxcore_adapter(5u32) else { assert false; return }
+        let .Some(adp_get_prop) = vtable_slot_va_dxcore_adapter(6u32) else { assert false; return }
+        let .Some(adp_get_sz) = vtable_slot_va_dxcore_adapter(7u32) else { assert false; return }
+        let .Some(adp_query_st) = vtable_slot_va_dxcore_adapter(9u32) else { assert false; return }
+        let .Some(adp_set_st) = vtable_slot_va_dxcore_adapter(11u32) else { assert false; return }
+        let .Some(adp_rel) = vtable_slot_va_dxcore_adapter(2u32) else { assert false; return }
+
+        assert dispatch_system_misc(mut st, adp_valid, Win64Args.from_regs(adp, 0, 0, 0, rsp)) == .Some(1u64)
+        assert guest_write_guid(attr_va, DXCORE_ATTR_D3D12_GRAPHICS)
+        assert dispatch_system_misc(mut st, adp_attr, Win64Args.from_regs(adp, attr_va, 0, 0, rsp)) == .Some(1u64)
+        assert dispatch_system_misc(mut st, adp_prop_sup, Win64Args.from_regs(adp, DXCORE_PROP_IS_HARDWARE.to_u64(), 0, 0, rsp)) == .Some(1u64)
+        assert dispatch_system_misc(mut st, adp_prop_sup, Win64Args.from_regs(adp, 99u64, 0, 0, rsp)) == .Some(0u64)
+
+        assert dispatch_system_misc(mut st, adp_get_sz, Win64Args.from_regs(adp, DXCORE_PROP_INSTANCE_LUID.to_u64(), out_va, 0, rsp)) == .Some(s_ok)
+        assert rd_u64(out_va) == 8u64
+        assert dispatch_system_misc(mut st, adp_get_prop, Win64Args.from_regs(adp, DXCORE_PROP_INSTANCE_LUID.to_u64(), 8u64, buf_va, rsp)) == .Some(s_ok)
+        assert rd_u64(buf_va) == 1u64
+
+        assert dispatch_system_misc(mut st, adp_get_prop, Win64Args.from_regs(adp, DXCORE_PROP_IS_HARDWARE.to_u64(), 1u64, buf_va, rsp)) == .Some(s_ok)
+        let hw_byte: [u8; 1] = [0u8; 1]
+        assert guest_read_exact(buf_va, mut hw_byte) && hw_byte[0] == 1u8
+
+        assert dispatch_system_misc(mut st, adp_get_sz, Win64Args.from_regs(adp, DXCORE_PROP_DRIVER_DESCRIPTION.to_u64(), out_va, 0, rsp)) == .Some(s_ok)
+        let desc_sz = rd_u64(out_va)
+        assert desc_sz > 1u64
+        assert dispatch_system_misc(mut st, adp_get_prop, Win64Args.from_regs(adp, DXCORE_PROP_DRIVER_DESCRIPTION.to_u64(), 2u64, buf_va, rsp)) == .Some(e_inv)
+        assert dispatch_system_misc(mut st, adp_get_prop, Win64Args.from_regs(adp, DXCORE_PROP_DRIVER_DESCRIPTION.to_u64(), desc_sz, buf_va, rsp)) == .Some(s_ok)
+        assert guest_read_str_a(buf_va) == .Some("Apple Silicon Display Adapter")
+
+        assert dispatch_system_misc(mut st, adp_get_prop, Win64Args.from_regs(adp, DXCORE_PROP_DEDICATED_ADAPTER_MEMORY.to_u64(), 8u64, buf_va, rsp)) == .Some(s_ok)
+        assert rd_u64(buf_va) == (8u64 << 30)
+        assert dispatch_system_misc(mut st, adp_get_prop, Win64Args.from_regs(adp, 99u64, 8u64, buf_va, rsp)) == .Some(dxgi_unsup)
+
+        // QueryState / SetState for AdapterMemoryBudget.
+        st.set_dxcore_memory_usage(128u64 << 20)
+        assert guest_write_u32(buf_va, 0u32)
+        assert guest_write_u32(buf_va + 4u64, 0u32)
+        assert guest_write_u64(buf_va + 16u64, 256u64 << 20)
+        assert guest_write_u64(rsp + 0x20u64, 8u64)
+        assert guest_write_u64(rsp + 0x28u64, buf_va + 16u64)
+        assert dispatch_system_misc(mut st, adp_set_st, Win64Args.from_regs(adp, DXCORE_STATE_ADAPTER_MEMORY_BUDGET.to_u64(), 8u64, buf_va, rsp)) == .Some(s_ok)
+
+        assert guest_write_u64(rsp + 0x20u64, 32u64)
+        assert guest_write_u64(rsp + 0x28u64, buf_va + 32u64)
+        assert dispatch_system_misc(mut st, adp_query_st, Win64Args.from_regs(adp, DXCORE_STATE_ADAPTER_MEMORY_BUDGET.to_u64(), 8u64, buf_va, rsp)) == .Some(s_ok)
+        assert rd_u64(buf_va + 32u64) == (8u64 << 30)
+        assert rd_u64(buf_va + 40u64) == (128u64 << 20)
+        assert rd_u64(buf_va + 56u64) == (256u64 << 20)
+
+        // GetAdapterByLuid + Register/UnregisterEventNotification.
+        let .Some(fac_by_luid) = vtable_slot_va_dxcore_factory(4u32) else { assert false; return }
+        assert guest_write_u64(buf_va, 1u64)
+        assert guest_write_guid(iid_va, IID_IDXCORE_ADAPTER)
+        assert dispatch_system_misc(mut st, fac_by_luid, Win64Args.from_regs(fac, buf_va, iid_va, out_va, rsp)) == .Some(s_ok)
+        let adp2 = rd_u64(out_va)
+        assert adp2 != 0u64
+        assert dispatch_system_misc(mut st, adp_rel, Win64Args.from_regs(adp2, 0, 0, 0, rsp)) == .Some(0u64)
+
+        let .Some(fac_reg) = vtable_slot_va_dxcore_factory(6u32) else { assert false; return }
+        let .Some(fac_unreg) = vtable_slot_va_dxcore_factory(7u32) else { assert false; return }
+        assert guest_write_u64(rsp + 0x20u64, 0u64)
+        assert guest_write_u64(rsp + 0x28u64, out_va)
+        assert dispatch_system_misc(mut st, fac_reg, Win64Args.from_regs(fac, adp, 2u64, 0x1000u64, rsp)) == .Some(s_ok)
+        let cookie = rd_u32(out_va)
+        assert cookie != 0u32
+        assert dispatch_system_misc(mut st, fac_unreg, Win64Args.from_regs(fac, cookie.to_u64(), 0, 0, rsp)) == .Some(s_ok)
+        assert dispatch_system_misc(mut st, fac_unreg, Win64Args.from_regs(fac, cookie.to_u64(), 0, 0, rsp)) == .Some(e_inv)
+
+        // Release all and verify zero live COM objects.
+        let .Some(fac_rel) = vtable_slot_va_dxcore_factory(2u32) else { assert false; return }
+        assert dispatch_system_misc(mut st, adp_rel, Win64Args.from_regs(adp, 0, 0, 0, rsp)) == .Some(0u64)
+        assert dispatch_system_misc(mut st, list_rel, Win64Args.from_regs(list, 0, 0, 0, rsp)) == .Some(0u64)
+        assert dispatch_system_misc(mut st, fac_rel, Win64Args.from_regs(fac, 0, 0, 0, rsp)) == .Some(0u64)
+        assert st.live_com_object_count() == 0u32
     }
 }
