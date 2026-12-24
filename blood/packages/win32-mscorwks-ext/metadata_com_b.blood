@@ -1,0 +1,1010 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/clr53.rs (lines 7221..8864).
+
+/// `IMDInternalImport` COM slots `55..107` and exported runtime metadata bridge
+/// functions (`GetMetaDataInternalInterface`,
+/// `GetMetaDataInternalInterfaceFromPublic`,
+/// `GetMetaDataPublicInterfaceFromInternal`).
+namespace win32_mscorwks_ext
+
+priv fn write_asm_meta_internal(
+    d: InternalMdData,
+    empty_c: u64,
+    row: MdAssemblyRow,
+    p_meta: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if p_meta == 0u64 { return S_OK }
+    if !writable_ptr(p_meta, MD_ASM_META_SIZE) { return E_POINTER }
+    guest_wr_u16(p_meta, row.v0)
+    guest_wr_u16(p_meta + 2u64, row.v1)
+    guest_wr_u16(p_meta + 4u64, row.v2)
+    guest_wr_u16(p_meta + 6u64, row.v3)
+    guest_wr_u64(p_meta + 8u64, md_string_va(d, empty_c, row.culture))
+    // Preserve r_processor (+0x10) and r_os (+0x20); zero counts only.
+    guest_wr_u32(p_meta + 0x18u64, 0u32)
+    guest_wr_u32(p_meta + 0x28u64, 0u32)
+    S_OK
+}
+
+priv fn imd_find_method_def_cmp(
+    mut state: MscorwksExtState,
+    id: u32,
+    classdef: u32,
+    sz_name: u64,
+    pv_sig: u64,
+    cb_sig: u32,
+    p_cmp: u64,
+    p_args: u64,
+    pmd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u32(pmd, 0u32) != S_OK { return E_POINTER }
+    let want_name = match read_cstr_opt(sz_name) {
+        .Ok(.Some(s)) => if s.is_empty() { return E_INVALIDARG } else { s }
+        .Ok(.None) => return E_INVALIDARG
+        .Err(hr) => return hr
+    }
+    let has_sig = pv_sig != 0u64 && cb_sig > 0u32
+    let expected_sig: Vec<u8> = if has_sig {
+        let sz = cb_sig.to_u64()
+        if !readable_ptr(pv_sig, sz) { return E_POINTER }
+        guest_read_bytes(pv_sig, sz)
+    } else {
+        []
+    }
+    let td_rid = if classdef == 0u32 {
+        1u32
+    } else if (classdef >> 24u32) == 0x02u32 {
+        classdef & 0x00FF_FFFFu32
+    } else {
+        return E_INVALIDARG
+    }
+    let (s, e) = match state.internal_mds.get_view(id) {
+        .Some(o) => md_type_method_range(o.data, td_rid)
+        .None => return E_INVALIDARG
+    }
+    for rid in s..e {
+        let cand_info: Option<MdBlobInfo> = match state.internal_mds.get_view(id) {
+            .Some(o) => {
+                let idx = (rid - 1u32).to_u64()
+                if idx >= o.data.method_defs.len() {
+                    .None
+                } else {
+                    let row = o.data.method_defs[idx]
+                    if md_string_str(o.data, row.name) != want_name {
+                        .None
+                    } else if !has_sig {
+                        .Some(MdBlobInfo { va: 0u64, pos: 0u64, len: 0u32 })
+                    } else {
+                        md_blob_info(o.data, row.signature)
+                    }
+                }
+            }
+            .None => return E_INVALIDARG
+        }
+        let .Some(bi) = cand_info else { continue }
+        if has_sig {
+            let matched = if p_cmp != 0u64 {
+                if MscorwksExtHost.is_code_ptr(p_cmp) is .Some(false) {
+                    false
+                } else {
+                    match call_fn_raw(
+                        mut state, p_cmp, bi.va, bi.len.to_u64(), pv_sig, cb_sig.to_u64(), p_args, 0u64, 0u64, 0u64,
+                    ) {
+                        .Some(v) => low_u32(v) != 0u32
+                        .None => false
+                    }
+                }
+            } else {
+                match state.internal_mds.get_view(id) {
+                    .Some(o) => {
+                        if bi.len.to_u64() != expected_sig.len() {
+                            false
+                        } else {
+                            for k in 0u64..expected_sig.len() {
+                                if o.data.blob_heap[bi.pos + k] != expected_sig[k] { break false }
+                            } else {
+                                true
+                            }
+                        }
+                    }
+                    .None => false
+                }
+            }
+            if !matched { continue }
+        }
+        guest_wr_u32(pmd, 0x0600_0000u32 | rid)
+        return S_OK
+    }
+    CLDB_E_RECORD_NOTFOUND
+}
+
+priv fn dispatch_imd_part1(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let ec = empty_cstr_va(state)
+    let ew = empty_wstr_va(state)
+    let id_opt = lookup_face_exact(state, a.rcx, KIND_INTERNAL_MD, 0u32)
+    match slot {
+        55u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let ptd = a.arg(4u64)
+            if write_out_u32(ptd, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let want_ns = match read_cstr_opt(a.rdx) { .Ok(s) => s ?? "", .Err(hr) => return hr_ret(hr) }
+            let want_nm = match read_cstr_opt(a.r8) {
+                .Ok(.Some(s)) => if s.is_empty() { return hr_ret(E_INVALIDARG) } else { s }
+                .Ok(.None) => return hr_ret(E_INVALIDARG)
+                .Err(hr) => return hr_ret(hr)
+            }
+            let want_enc = low_u32(a.r9) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.type_defs.len() {
+                let rid = i.to_u32() + 1u32
+                let enc: u32 = 0u32
+                for j in 0u64..o.data.nested_classes.len() {
+                    if o.data.nested_classes[j].nested_rid == rid {
+                        enc = o.data.nested_classes[j].enclosing_rid
+                        break
+                    }
+                }
+                let r = o.data.type_defs[i]
+                if enc == want_enc && md_string_str(o.data, r.name) == want_nm && md_string_str(o.data, r.namespace_idx) == want_ns {
+                    guest_wr_u32(ptd, 0x0200_0000u32 | rid)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        56u64 => {
+            let .Some(id) = id_opt else {
+                let _ = write_opt_u64(a.r8, 0u64); let _ = write_opt_u32(a.r9, 0u32); return ec
+            }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else {
+                let _ = write_opt_u64(a.r8, 0u64); let _ = write_opt_u32(a.r9, 0u32); return ec
+            }
+            if rid == 0u32 || rid.to_u64() > o.data.member_refs.len() {
+                let _ = write_opt_u64(a.r8, 0u64); let _ = write_opt_u32(a.r9, 0u32); return ec
+            }
+            let row = o.data.member_refs[(rid - 1u32).to_u64()]
+            let (sp, sl) = match md_blob_info(o.data, row.signature) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            let _ = write_opt_u64(a.r8, sp)
+            let _ = write_opt_u32(a.r9, sl)
+            md_string_va(o.data, ec, row.name)
+        }
+        57u64 => {
+            let .Some(id) = id_opt else { return 0u64 }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            match state.internal_mds.get_view(id) {
+                .Some(o) => if rid > 0u32 && rid.to_u64() <= o.data.member_refs.len() {
+                    o.data.member_refs[(rid - 1u32).to_u64()].class_tok.to_u64()
+                } else { 0u64 }
+                .None => 0u64
+            }
+        }
+        58u64 => {
+            let .Some(id) = id_opt else {
+                let _ = write_opt_u16(a.r8, 0u16); let _ = write_opt_u32(a.r9, 0u32); return ec
+            }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else {
+                let _ = write_opt_u16(a.r8, 0u16); let _ = write_opt_u32(a.r9, 0u32); return ec
+            }
+            if rid == 0u32 || rid.to_u64() > o.data.params.len() {
+                let _ = write_opt_u16(a.r8, 0u16); let _ = write_opt_u32(a.r9, 0u32); return ec
+            }
+            let row = o.data.params[(rid - 1u32).to_u64()]
+            let _ = write_opt_u16(a.r8, row.sequence)
+            let _ = write_opt_u32(a.r9, row.flags.to_u32())
+            md_string_va(o.data, ec, row.name)
+        }
+        59u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let md_rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.method_semantics.len() {
+                let r = o.data.method_semantics[i]
+                if r.method_rid == md_rid && (r.association >> 24u32) == 0x17u32 {
+                    let prid = r.association & 0x00FF_FFFFu32
+                    let np = if prid > 0u32 && prid.to_u64() <= o.data.properties.len() {
+                        md_string_va(o.data, ec, o.data.properties[(prid - 1u32).to_u64()].name)
+                    } else { ec }
+                    if write_opt_u32(a.r8, r.association) != S_OK
+                        || write_opt_u64(a.r9, np) != S_OK
+                        || write_opt_u32(a.arg(4u64), r.semantics.to_u32()) != S_OK
+                    {
+                        return hr_ret(E_POINTER)
+                    }
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(S_FALSE)
+        }
+        60u64 | 61u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r8, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.class_layouts.len() {
+                let r = o.data.class_layouts[i]
+                if r.parent_rid == rid {
+                    let val = if slot == 60u64 { r.packing_size.to_u32() } else { r.class_size }
+                    guest_wr_u32(a.r8, val)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        62u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if !writable_ptr(a.r8, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let (s, e) = md_type_field_range(o.data, low_u32(a.rdx) & 0x00FF_FFFFu32)
+            guest_wr_u32(a.r8, s)
+            guest_wr_u32(a.r8 + 4u64, e)
+            hr_ret(S_OK)
+        }
+        63u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if !writable_ptr(a.rdx, 8u64) || !readable_ptr(a.rdx, 8u64)
+                || !writable_ptr(a.r8, 4u64) || !writable_ptr(a.r9, 4u64)
+            {
+                return hr_ret(E_POINTER)
+            }
+            let cur = guest_rd_u32(a.rdx)
+            let end = guest_rd_u32(a.rdx + 4u64)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            while cur < end {
+                let frid = cur
+                cur += 1u32
+                for i in 0u64..o.data.field_layouts.len() {
+                    if o.data.field_layouts[i].field_rid == frid {
+                        guest_wr_u32(a.rdx, cur)
+                        guest_wr_u32(a.r8, 0x0400_0000u32 | frid)
+                        guest_wr_u32(a.r9, o.data.field_layouts[i].offset)
+                        return hr_ret(S_OK)
+                    }
+                }
+            }
+            guest_wr_u32(a.rdx, cur)
+            guest_wr_u32(a.r8, 0u32)
+            guest_wr_u32(a.r9, 0u32)
+            hr_ret(S_FALSE)
+        }
+        64u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_opt_u64(a.r8, 0u64) != S_OK || write_opt_u32(a.r9, 0u32) != S_OK {
+                return hr_ret(E_POINTER)
+            }
+            let fd = low_u32(a.rdx)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.field_marshals.len() {
+                if o.data.field_marshals[i].parent == fd {
+                    let .Some(bi) = md_blob_info(o.data, o.data.field_marshals[i].native_type) else {
+                        return hr_ret(CLDB_E_FILE_CORRUPT)
+                    }
+                    let _ = write_opt_u64(a.r8, bi.va)
+                    let _ = write_opt_u32(a.r9, bi.len)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        65u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r9, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let want = match read_cstr_opt(a.r8) {
+                .Ok(.Some(s)) => if s.is_empty() { return hr_ret(E_INVALIDARG) } else { s }
+                .Ok(.None) => return hr_ret(E_INVALIDARG)
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let (s, e) = md_type_property_range(o.data, low_u32(a.rdx) & 0x00FF_FFFFu32)
+            for rid in s..e {
+                let idx = (rid - 1u32).to_u64()
+                if idx < o.data.properties.len() && md_string_str(o.data, o.data.properties[idx].name) == want {
+                    guest_wr_u32(a.r9, 0x1700_0000u32 | rid)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        66u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.properties.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.properties[(rid - 1u32).to_u64()]
+            let (sp, sl) = match md_blob_info(o.data, r.sig) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            if write_opt_u64(a.r8, md_string_va(o.data, ec, r.name)) != S_OK
+                || write_opt_u32(a.r9, r.flags.to_u32()) != S_OK
+                || write_opt_u64(a.arg(4u64), sp) != S_OK
+                || write_opt_u32(a.arg(5u64), sl) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        67u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r9, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let want = match read_cstr_opt(a.r8) {
+                .Ok(.Some(s)) => if s.is_empty() { return hr_ret(E_INVALIDARG) } else { s }
+                .Ok(.None) => return hr_ret(E_INVALIDARG)
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let (s, e) = md_type_event_range(o.data, low_u32(a.rdx) & 0x00FF_FFFFu32)
+            for rid in s..e {
+                let idx = (rid - 1u32).to_u64()
+                if idx < o.data.events.len() && md_string_str(o.data, o.data.events[idx].name) == want {
+                    guest_wr_u32(a.r9, 0x1400_0000u32 | rid)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        68u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.events.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.events[(rid - 1u32).to_u64()]
+            if write_opt_u64(a.r8, md_string_va(o.data, ec, r.name)) != S_OK
+                || write_opt_u32(a.r9, r.flags.to_u32()) != S_OK
+                || write_opt_u32(a.arg(4u64), r.event_type) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        69u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r9, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let evprop = low_u32(a.rdx)
+            let assoc = low_u32(a.r8)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.method_semantics.len() {
+                let r = o.data.method_semantics[i]
+                if r.association == evprop && r.semantics.to_u32() == assoc {
+                    guest_wr_u32(a.r9, 0x0600_0000u32 | r.method_rid)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        70u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let evprop = low_u32(a.rdx)
+            let indices: Vec<u32> = []
+            if state.internal_mds.get_view(id) is .Some(o) {
+                for i in 0u64..o.data.method_semantics.len() {
+                    if o.data.method_semantics[i].association == evprop { indices.push(i.to_u32()) }
+                }
+            }
+            hr_ret(imd_write_dyn_enum(mut state, id, a.r8, 0x1800_0000u32, move indices))
+        }
+        71u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let e = match read_henum(a.rdx) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+            if e.ul_count == 0u32 { return hr_ret(S_OK) }
+            let c_rec = low_u32(a.r9).to_u64()
+            let take = if e.ul_count.to_u64() < c_rec { e.ul_count.to_u64() } else { c_rec }
+            if take > 0u64 {
+                let .Some(bytes) = checked_mul64(take, 8u64) else { return hr_ret(E_POINTER) }
+                if !writable_ptr(a.r8, bytes) { return hr_ret(E_POINTER) }
+            }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(indices) = o.dyn_enums.get_view(e.dyn_key) else { return hr_ret(S_OK) }
+            let lim = if take < indices.len() { take } else { indices.len() }
+            for i in 0u64..lim {
+                let si = indices[i].to_u64()
+                if si < o.data.method_semantics.len() {
+                    let r = o.data.method_semantics[si]
+                    guest_wr_u32(a.r8 + i * 8u64, 0x0600_0000u32 | r.method_rid)
+                    guest_wr_u32(a.r8 + i * 8u64 + 4u64, r.semantics.to_u32())
+                }
+            }
+            hr_ret(S_OK)
+        }
+        72u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.decl_securities.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.decl_securities[(rid - 1u32).to_u64()]
+            let (p, l) = match md_blob_info(o.data, r.permission_set) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            if write_opt_u32(a.r8, r.action.to_u32()) != S_OK
+                || write_opt_u64(a.r9, p) != S_OK
+                || write_opt_u32(a.arg(4u64), l) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        73u64 => {
+            let .Some(id) = id_opt else {
+                let _ = write_opt_u32(a.r8, 0u32)
+                if a.r9 != 0u64 { let _ = write_out_bool(a.r9, false) }
+                return 0u64
+            }
+            let off = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else {
+                let _ = write_opt_u32(a.r8, 0u32)
+                if a.r9 != 0u64 { let _ = write_out_bool(a.r9, false) }
+                return 0u64
+            }
+            let .Some(ue) = md_us_entry(o.data, ew, off) else {
+                let _ = write_opt_u32(a.r8, 0u32)
+                if a.r9 != 0u64 { let _ = write_out_bool(a.r9, false) }
+                return 0u64
+            }
+            let _ = write_opt_u32(a.r8, ue.chars)
+            if a.r9 != 0u64 { let _ = write_out_bool(a.r9, ue.is_80_plus) }
+            ue.va
+        }
+        74u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let tk = low_u32(a.rdx)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.impl_maps.len() {
+                let r = o.data.impl_maps[i]
+                if r.member_forwarded == tk {
+                    if write_opt_u32(a.r8, r.mapping_flags.to_u32()) != S_OK
+                        || write_opt_u64(a.r9, md_string_va(o.data, ec, r.import_name)) != S_OK
+                        || write_opt_u32(a.arg(4u64), 0x1A00_0000u32 | r.import_scope_rid) != S_OK
+                    {
+                        return hr_ret(E_POINTER)
+                    }
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        75u64 | 86u64 | 88u64 => hr_ret(E_NOTIMPL)
+        76u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.assemblies.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.assemblies[(rid - 1u32).to_u64()]
+            let (pkp, pkl) = match md_blob_info(o.data, r.public_key) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            let fl = r.flags | (if pkl != 0u32 { 1u32 } else { 0u32 })
+            if write_opt_u64(a.r8, pkp) != S_OK
+                || write_opt_u32(a.r9, pkl) != S_OK
+                || write_opt_u32(a.arg(4u64), r.hash_alg) != S_OK
+                || write_opt_u64(a.arg(5u64), md_string_va(o.data, ec, r.name)) != S_OK
+                || write_asm_meta_internal(o.data, ec, r, a.arg(6u64)) != S_OK
+                || write_opt_u32(a.arg(7u64), fl) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        77u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.assembly_refs.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.assembly_refs[(rid - 1u32).to_u64()]
+            let (pkp, pkl) = match md_blob_info(o.data, r.public_key) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            let (hp, hl) = match md_blob_info(o.data, r.hash_value) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            if write_opt_u64(a.r8, pkp) != S_OK
+                || write_opt_u32(a.r9, pkl) != S_OK
+                || write_opt_u64(a.arg(4u64), md_string_va(o.data, ec, r.name)) != S_OK
+                || write_asm_meta_internal(o.data, ec, r, a.arg(5u64)) != S_OK
+                || write_opt_u64(a.arg(6u64), hp) != S_OK
+                || write_opt_u32(a.arg(7u64), hl) != S_OK
+                || write_opt_u32(a.arg(8u64), r.flags) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        78u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.files.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.files[(rid - 1u32).to_u64()]
+            let (hp, hl) = match md_blob_info(o.data, r.hash_value) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            if write_opt_u64(a.r8, md_string_va(o.data, ec, r.name)) != S_OK
+                || write_opt_u64(a.r9, hp) != S_OK
+                || write_opt_u32(a.arg(4u64), hl) != S_OK
+                || write_opt_u32(a.arg(5u64), r.flags) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        79u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.exported_types.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.exported_types[(rid - 1u32).to_u64()]
+            if write_opt_u64(a.r8, md_string_va(o.data, ec, r.namespace_idx)) != S_OK
+                || write_opt_u64(a.r9, md_string_va(o.data, ec, r.name)) != S_OK
+                || write_opt_u32(a.arg(4u64), r.implementation) != S_OK
+                || write_opt_u32(a.arg(5u64), r.type_def_id) != S_OK
+                || write_opt_u32(a.arg(6u64), r.flags) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        80u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.manifest_resources.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.manifest_resources[(rid - 1u32).to_u64()]
+            if write_opt_u64(a.r8, md_string_va(o.data, ec, r.name)) != S_OK
+                || write_opt_u32(a.r9, r.implementation) != S_OK
+                || write_opt_u32(a.arg(4u64), r.offset) != S_OK
+                || write_opt_u32(a.arg(5u64), r.flags) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        81u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let pmct = a.arg(4u64)
+            if write_out_u32(pmct, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let want_ns = match read_cstr_opt(a.rdx) { .Ok(s) => s ?? "", .Err(hr) => return hr_ret(hr) }
+            let want_nm = match read_cstr_opt(a.r8) {
+                .Ok(.Some(s)) => if s.is_empty() { return hr_ret(E_INVALIDARG) } else { s }
+                .Ok(.None) => return hr_ret(E_INVALIDARG)
+                .Err(hr) => return hr_ret(hr)
+            }
+            let want_enc = low_u32(a.r9)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.exported_types.len() {
+                let r = o.data.exported_types[i]
+                let par = if (r.implementation >> 24u32) == 0x27u32 { r.implementation } else { 0u32 }
+                if par == want_enc && md_string_str(o.data, r.name) == want_nm && md_string_str(o.data, r.namespace_idx) == want_ns {
+                    guest_wr_u32(pmct, 0x2700_0000u32 | (i.to_u32() + 1u32))
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        82u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r8, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let want = match read_cstr_opt(a.rdx) {
+                .Ok(.Some(s)) => if s.is_empty() { return hr_ret(E_INVALIDARG) } else { s }
+                .Ok(.None) => return hr_ret(E_INVALIDARG)
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.manifest_resources.len() {
+                if md_string_str(o.data, o.data.manifest_resources[i].name) == want {
+                    guest_wr_u32(a.r8, 0x2800_0000u32 | (i.to_u32() + 1u32))
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        83u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.rdx, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if o.data.table_counts[MDT_ASSEMBLY.to_u64()] == 0u32 { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            guest_wr_u32(a.rdx, 0x2000_0001u32)
+            hr_ret(S_OK)
+        }
+        84u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let pcb = a.arg(4u64)
+            if write_opt_u64(a.r9, 0u64) != S_OK || write_opt_u32(pcb, 0u32) != S_OK {
+                return hr_ret(E_POINTER)
+            }
+            let want = match read_cstr_opt(a.r8) {
+                .Ok(.Some(s)) => if s.is_empty() { return hr_ret(E_INVALIDARG) } else { s }
+                .Ok(.None) => return hr_ret(E_INVALIDARG)
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let .Some(row) = md_find_ca_by_name(o.data, low_u32(a.rdx), want) else { return hr_ret(S_FALSE) }
+            let (p, l) = match md_blob_info(o.data, row.value) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            let _ = write_opt_u64(a.r9, p)
+            let _ = write_opt_u32(pcb, l)
+            hr_ret(S_OK)
+        }
+        85u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.type_specs.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let .Some(bi) = md_blob_info(o.data, o.data.type_specs[(rid - 1u32).to_u64()]) else {
+                return hr_ret(CLDB_E_FILE_CORRUPT)
+            }
+            if write_opt_u64(a.r8, bi.va) != S_OK || write_opt_u32(a.r9, bi.len) != S_OK {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        87u64 => {
+            let .Some(id) = id_opt else { return 0u64 }
+            let .Some(o) = state.internal_mds.get_view(id) else { return 0u64 }
+            if md_is_valid_token(o.data, ew, low_u32(a.rdx)) { 1u64 } else { 0u64 }
+        }
+        89u64 | 90u64 | 92u64 => 0u64
+        91u64 => hr_ret(E_FAIL)
+        93u64 => hr_ret(S_OK)
+        94u64 => 0x0000_0001u64
+        95u64 => match id_opt {
+            .Some(id) => hr_ret(imd_find_method_def_cmp(
+                mut state, id, low_u32(a.rdx), a.r8, a.r9,
+                low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            ))
+            .None => hr_ret(E_INVALIDARG)
+        }
+        96u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r8, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..o.data.field_layouts.len() {
+                if o.data.field_layouts[i].field_rid == rid {
+                    guest_wr_u32(a.r8, o.data.field_layouts[i].offset)
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(CLDB_E_RECORD_NOTFOUND)
+        }
+        97u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.method_specs.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.method_specs[(rid - 1u32).to_u64()]
+            let (p, l) = match md_blob_info(o.data, r.instantiation) {
+                .Some(bi) => (bi.va, bi.len)
+                .None => (0u64, 0u32)
+            }
+            if write_opt_u32(a.r8, r.method) != S_OK
+                || write_opt_u64(a.r9, p) != S_OK
+                || write_opt_u32(a.arg(4u64), l) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        98u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if !writable_ptr(a.r8, 8u64) || !writable_ptr(a.r9, 8u64) { return hr_ret(E_INVALIDARG) }
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let (p, l) = if idx < 45u64 {
+                let sp = o.data.table_spans[idx]
+                if sp.len == 0u64 || sat_add64(sp.start, sp.len) > o.data.tables_len {
+                    (0u64, 0u64)
+                } else {
+                    (o.data.slab_va + o.data.tables_off + sp.start, sp.len)
+                }
+            } else if idx == 45u64 {
+                (o.data.slab_va + o.data.strings_off, o.data.strings_raw_len)
+            } else if idx == 46u64 {
+                (o.data.slab_va + o.data.blob_off, o.data.blob_heap.len())
+            } else if idx == 47u64 {
+                if o.data.guid_heap.is_empty() { (0u64, 0u64) }
+                else { (o.data.slab_va + o.data.guid_off, o.data.guid_heap.len()) }
+            } else if idx == 48u64 {
+                (o.data.slab_va + o.data.us_off, o.data.us_heap.len())
+            } else {
+                return hr_ret(E_INVALIDARG)
+            }
+            guest_wr_u64(a.r8, p)
+            guest_wr_u64(a.r9, l)
+            hr_ret(S_OK)
+        }
+        99u64 => {
+            if a.r9 != 0u64 { let _ = write_out_u64(a.r9, 0u64) }
+            hr_ret(E_NOTIMPL)
+        }
+        100u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.generic_params.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let r = o.data.generic_params[(rid - 1u32).to_u64()]
+            if write_opt_u32(a.r8, r.number.to_u32()) != S_OK
+                || write_opt_u32(a.r9, r.flags.to_u32()) != S_OK
+                || write_opt_u32(a.arg(4u64), r.owner) != S_OK
+                || write_opt_u32(a.arg(5u64), 0u32) != S_OK
+                || write_opt_u64(a.arg(6u64), md_string_va(o.data, ec, r.name)) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        101u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.generic_param_constraints.len() {
+                return hr_ret(CLDB_E_RECORD_NOTFOUND)
+            }
+            let r = o.data.generic_param_constraints[(rid - 1u32).to_u64()]
+            if write_opt_u32(a.r8, 0x2A00_0000u32 | r.owner_rid) != S_OK
+                || write_opt_u32(a.r9, r.constraint) != S_OK
+            {
+                return hr_ret(E_POINTER)
+            }
+            hr_ret(S_OK)
+        }
+        102u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if !writable_ptr(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            guest_wr_u64(a.rdx, o.data.slab_va + o.data.ver_off)
+            hr_ret(S_OK)
+        }
+        103u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let par = low_u32(a.rdx)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let has_any = for i in 0u64..o.data.custom_attrs.len() {
+                if o.data.custom_attrs[i].parent == par { break true }
+            } else {
+                false
+            }
+            let e = HEnumInternal {
+                tk_kind: 0x0C00_0000u32, ul_count: 0u32, enum_type: MD_ENUM_CUSTOM,
+                ul_start: if has_any { 1u32 } else { 0u32 },
+                ul_end: if has_any { o.data.custom_attrs.len().to_u32() + 1u32 } else { 0u32 },
+                ul_cur: if has_any { 1u32 } else { 0u32 },
+                dyn_key: 0u64
+            }
+            let hr = write_henum_full(a.r9, e)
+            hr_ret(if hr < 0i32 { hr } else if has_any { S_OK } else { S_FALSE })
+        }
+        104u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            let e = match read_henum(a.r9) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+            let md_attr = a.arg(4u64)
+            if write_out_u32(md_attr, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let want = match read_cstr_opt(a.r8) { .Ok(s) => s, .Err(hr) => return hr_ret(hr) }
+            let par = low_u32(a.rdx)
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let cur = e.ul_cur
+            while cur < e.ul_end {
+                let rid = cur
+                cur += 1u32
+                let idx = (rid - 1u32).to_u64()
+                if idx < o.data.custom_attrs.len() {
+                    let r = o.data.custom_attrs[idx]
+                    if r.parent == par {
+                        let ok = match want {
+                            .None => true
+                            .Some(n) => if n.is_empty() { true } else {
+                                match md_ca_type_full_name(o.data, r.attr_type) {
+                                    .Some(got) => got == n
+                                    .None => false
+                                }
+                            }
+                        }
+                        if ok {
+                            let _ = write_henum_full(a.r9, HEnumInternal {
+                                tk_kind: e.tk_kind, ul_count: e.ul_count, enum_type: e.enum_type,
+                                ul_start: e.ul_start, ul_end: e.ul_end, ul_cur: cur, dyn_key: e.dyn_key
+                            })
+                            guest_wr_u32(md_attr, 0x0C00_0000u32 | rid)
+                            return hr_ret(S_OK)
+                        }
+                    }
+                }
+            }
+            let _ = write_henum_full(a.r9, HEnumInternal {
+                tk_kind: e.tk_kind, ul_count: e.ul_count, enum_type: e.enum_type,
+                ul_start: e.ul_start, ul_end: e.ul_end, ul_cur: cur, dyn_key: e.dyn_key
+            })
+            hr_ret(S_FALSE)
+        }
+        105u64 => {
+            let .Some(id) = id_opt else { return hr_ret(E_INVALIDARG) }
+            if write_out_u32(a.r8, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let rid = low_u32(a.rdx) & 0x00FF_FFFFu32
+            let .Some(o) = state.internal_mds.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            if rid == 0u32 || rid.to_u64() > o.data.type_specs.len() { return hr_ret(CLDB_E_RECORD_NOTFOUND) }
+            let .Some(bi) = md_blob_info(o.data, o.data.type_specs[(rid - 1u32).to_u64()]) else {
+                return hr_ret(CLDB_E_FILE_CORRUPT)
+            }
+            let pos = bi.pos
+            let bend = bi.pos + bi.len.to_u64()
+            while pos < bend {
+                let et = o.data.blob_heap[pos]
+                pos += 1u64
+                if et == 0x1Fu8 || et == 0x20u8 {
+                    let .Some(c) = read_compressed_uint(o.data.blob_heap, pos) else { return hr_ret(S_FALSE) }
+                    if c.next_pos > bend { return hr_ret(S_FALSE) }
+                    pos = c.next_pos
+                } else if et == 0x45u8 || et == 0x15u8 {
+                    continue
+                } else if et == 0x11u8 || et == 0x12u8 {
+                    let .Some(c) = read_compressed_uint(o.data.blob_heap, pos) else { return hr_ret(S_FALSE) }
+                    if c.next_pos > bend { return hr_ret(S_FALSE) }
+                    let tok = decode_type_def_or_ref_coded(c.value)
+                    let tbl = tok >> 24u32
+                    if tbl == 0x01u32 || tbl == 0x02u32 {
+                        guest_wr_u32(a.r8, tok)
+                        return hr_ret(S_OK)
+                    }
+                    return hr_ret(S_FALSE)
+                } else {
+                    return hr_ret(S_FALSE)
+                }
+            }
+            hr_ret(S_FALSE)
+        }
+        106u64 => match id_opt {
+            .Some(id) => match state.internal_mds.get_view(id) {
+                .Some(o) => o.data.stream_version.to_u64()
+                .None => 0u64
+            }
+            .None => 0u64
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_imd(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if slot < 55u64 { dispatch_imd_part0(mut state, slot, a) }
+    else { dispatch_imd_part1(mut state, slot, a) }
+}
+
+// ---------------------------------------------------------------------------
+// Exported runtime metadata bridge functions
+// ---------------------------------------------------------------------------
+
+priv fn publish_internal_md(
+    mut state: MscorwksExtState,
+    scope_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let .Some(root) = MscorwksExtHost.md_import_root(scope_va) else {
+        com_release(mut state, scope_va)
+        return E_NOINTERFACE
+    }
+    let data = match parse_internal_md(root) {
+        .Ok(d) => d
+        .Err(hr) => {
+            com_release(mut state, scope_va)
+            return hr
+        }
+    }
+    let slab_va = data.slab_va
+    let slab_len = data.slab_len
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_INTERNAL_MD, id, [VT_IMD_BASE]) else {
+        if slab_va != 0u64 && slab_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(slab_va, slab_len)).is_ok()
+        }
+        com_release(mut state, scope_va)
+        return E_OUTOFMEMORY
+    }
+    state.internal_mds.insert(id, InternalMdObj {
+        refs: 1u32, base_va, slab_va, slab_len, public_scope_va: scope_va,
+        data: move data, dyn_enums: Map.new(), next_enum_key: 1u64
+    })
+    let hr = write_out_u64(out_va, base_va)
+    if hr < 0i32 { let _ = imd_release(mut state, base_va) }
+    hr
+}
+
+priv fn fn_get_md_internal_interface(
+    mut state: MscorwksExtState,
+    data_va: u64,
+    cb_data: u32,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if data_va == 0u64 || cb_data == 0u32 || (flags & (MD_READ_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return E_INVALIDARG
+    }
+    let sz = cb_data.to_u64()
+    if sz > MAX_MD_BYTES { return E_OUTOFMEMORY }
+    if !readable_ptr(data_va, sz) { return E_POINTER }
+    let bytes = guest_read_bytes(data_va, sz)
+    let r = MscorwksExtHost.open_md_scope_from_bytes(bytes, "<memory>", IID_IMETA_DATA_IMPORT)
+    if r.hr < 0i32 || r.ptr == 0u64 {
+        return if r.hr < 0i32 { r.hr } else { E_FAIL }
+    }
+    if iid != IID_IUNKNOWN && iid != IID_IMD_INTERNAL_IMPORT {
+        com_release(mut state, r.ptr)
+        return E_NOINTERFACE
+    }
+    publish_internal_md(mut state, r.ptr, ppv_va)
+}
+
+priv fn fn_get_md_internal_from_public(
+    mut state: MscorwksExtState,
+    pv_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if pv_va == 0u64 { return E_INVALIDARG }
+    if iid != IID_IUNKNOWN && iid != IID_IMD_INTERNAL_IMPORT { return E_NOINTERFACE }
+    match com_qi_checked(mut state, pv_va, IID_IMETA_DATA_IMPORT) {
+        .Ok(scope_va) => publish_internal_md(mut state, scope_va, ppv_va)
+        .Err(hr) => hr
+    }
+}
+
+priv fn fn_get_md_public_from_internal(
+    mut state: MscorwksExtState,
+    pv_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if pv_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = lookup_face_exact(state, pv_va, KIND_INTERNAL_MD, 0u32) else {
+        return E_INVALIDARG
+    }
+    let .Some(o) = state.internal_mds.remove(id) else { return E_INVALIDARG }
+    if o.refs == 0u32 {
+        imd_reinsert(mut state, id, 0u32, move o)
+        return E_INVALIDARG
+    }
+    // Pin across outbound QueryInterface so a re-entrant Release cannot free `o`.
+    let pub_ptr = o.public_scope_va
+    imd_reinsert(mut state, id, sat_add32(o.refs, 1u32), move o)
+    let res = com_qi_checked(mut state, pub_ptr, iid)
+    let _ = imd_release(mut state, pv_va)
+    match res {
+        .Ok(iface) => {
+            let hr = write_out_u64(ppv_va, iface)
+            if hr != S_OK { com_release(mut state, iface) }
+            hr
+        }
+        .Err(hr) => hr
+    }
+}

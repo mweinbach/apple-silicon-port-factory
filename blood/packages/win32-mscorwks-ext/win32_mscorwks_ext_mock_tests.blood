@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Mock `MscorwksExtHost` layer, test-only SHA-1 (RFC 3174), and in-guest COM /
+// BSJB metadata fixtures for `win32_mscorwks_ext` tests.
+
+namespace win32_mscorwks_ext
+
+priv const T_SLAB_BYTES: u64 = 262_144u64
+priv const T_ARENA_START: u64 = 0x2000u64
+
+// Offsets inside the `cfg_va` 256 KiB guest test slab.
+priv const CFG_CURSOR: u64 = 0x0000u64
+priv const CFG_ALLOC_MODE: u64 = 0x0008u64      // 0=bump, 1=OOM(.Some(0)), 2=fallback(.None)
+priv const CFG_FREE_COUNT: u64 = 0x0010u64
+priv const CFG_CLR_LOAD_VA: u64 = 0x0018u64
+priv const CFG_CLR_FREE_VA: u64 = 0x0020u64
+priv const CFG_HEAP_ALLOCS: u64 = 0x0028u64
+priv const CFG_HEAP_FREES: u64 = 0x0030u64
+priv const CFG_HEAP_BLOCK_PTR: u64 = 0x0038u64
+priv const CFG_HEAP_BLOCK_LEN: u64 = 0x0040u64
+priv const CFG_GEN_WATCH_PTR: u64 = 0x0048u64
+priv const CFG_GEN_VAL: u64 = 0x0050u64
+priv const CFG_ZAP_FAIL_ONCE: u64 = 0x0058u64
+priv const CFG_ZAP_CREATED: u64 = 0x0060u64
+priv const CFG_ZAP_RELEASED: u64 = 0x0068u64
+priv const CFG_ZAP_DISPLAYED: u64 = 0x0070u64
+priv const CFG_CB_CALLS: u64 = 0x0078u64
+priv const CFG_CB_LINE: u64 = 0x0080u64
+priv const CFG_CB_HR: u64 = 0x0088u64
+priv const CFG_ID_LIVE: u64 = 0x0090u64
+priv const CFG_APPID_LIVE: u64 = 0x0098u64
+priv const CFG_ENUM_LIVE: u64 = 0x00A0u64
+priv const CFG_MD_LIVE: u64 = 0x00A8u64
+priv const CFG_CMP_CALLS: u64 = 0x00B0u64
+priv const CFG_CMP_MATCH: u64 = 0x00B8u64
+priv const CFG_SHADOW_MODE: u64 = 0x00C0u64
+priv const CFG_SH_RETIRED: u64 = 0x00C8u64
+priv const CFG_SH_PRUNED: u64 = 0x00D0u64
+priv const CFG_SH_OPEN_DIRS: u64 = 0x00D8u64
+priv const CFG_SH_OPEN_PINS: u64 = 0x00E0u64
+priv const CFG_SH_SHA1_OFF: u64 = 0x00E8u64
+priv const CFG_SH_BAD_DOS: u64 = 0x00F0u64
+priv const CFG_SH_NO_MOUNT: u64 = 0x00F8u64
+
+priv const CFG_VTBL_LIFE: u64 = 0x0400u64       // 2 slots
+priv const CFG_VTBL_LIFE_BAD: u64 = 0x0420u64   // 2 slots (tampered)
+priv const CFG_VTBL_ERRCB: u64 = 0x0440u64      // 4 slots
+priv const CFG_VTBL_ID: u64 = 0x0480u64         // 4 slots
+priv const CFG_VTBL_APPID: u64 = 0x04C0u64      // 8 slots
+priv const CFG_VTBL_ENUM: u64 = 0x0520u64       // 4 slots
+priv const CFG_VTBL_MD: u64 = 0x0560u64         // 3 slots
+
+// Synthetic mock function VAs (top byte 0x00, outside slot 0x81).
+priv const MFN_LIFE_LOCK: u64 = 0x0000_0000_3100_0000u64
+priv const MFN_LIFE_UNLOCK: u64 = 0x0000_0000_3100_0010u64
+priv const MFN_ERRCB_QI: u64 = 0x0000_0000_3100_0020u64
+priv const MFN_ERRCB_ADD: u64 = 0x0000_0000_3100_0030u64
+priv const MFN_ERRCB_REL: u64 = 0x0000_0000_3100_0040u64
+priv const MFN_ERRCB_ONERR: u64 = 0x0000_0000_3100_0050u64
+priv const MFN_ID_QI: u64 = 0x0000_0000_3100_0060u64
+priv const MFN_ID_ADD: u64 = 0x0000_0000_3100_0070u64
+priv const MFN_ID_REL: u64 = 0x0000_0000_3100_0080u64
+priv const MFN_ID_GETATTR: u64 = 0x0000_0000_3100_0090u64
+priv const MFN_APPID_QI: u64 = 0x0000_0000_3100_00A0u64
+priv const MFN_APPID_ADD: u64 = 0x0000_0000_3100_00B0u64
+priv const MFN_APPID_REL: u64 = 0x0000_0000_3100_00C0u64
+priv const MFN_APPID_CODEBASE: u64 = 0x0000_0000_3100_00D0u64
+priv const MFN_APPID_ENUM: u64 = 0x0000_0000_3100_00E0u64
+priv const MFN_ENUM_QI: u64 = 0x0000_0000_3100_00F0u64
+priv const MFN_ENUM_ADD: u64 = 0x0000_0000_3100_0100u64
+priv const MFN_ENUM_REL: u64 = 0x0000_0000_3100_0110u64
+priv const MFN_ENUM_NEXT: u64 = 0x0000_0000_3100_0120u64
+priv const MFN_MD_QI: u64 = 0x0000_0000_3100_0130u64
+priv const MFN_MD_ADD: u64 = 0x0000_0000_3100_0140u64
+priv const MFN_MD_REL: u64 = 0x0000_0000_3100_0150u64
+priv const MFN_SIG_CMP: u64 = 0x0000_0000_3100_0160u64
+priv const MFN_NOOP: u64 = 0x0000_0000_3100_01F0u64
+
+priv const IID_T_UNKNOWN_OTHER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEAD_BEEFu32, data2: 0x1234u16, data3: 0x5678u16
+    data4: [0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+}
+
+priv fn t_rd64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+priv fn t_wr64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+
+priv fn t_inc64(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    t_wr64(addr, t_rd64(addr) + 1u64)
+}
+
+priv fn t_dec64(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    t_wr64(addr, t_rd64(addr) - 1u64)
+}
+
+priv fn t_slab_new() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, T_SLAB_BYTES, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va > 0xFFFFu64
+    t_wr64(va + CFG_CURSOR, T_ARENA_START)
+    t_wr64(va + CFG_GEN_VAL, 1u64)
+
+    t_wr64(va + CFG_VTBL_LIFE, MFN_LIFE_LOCK)
+    t_wr64(va + CFG_VTBL_LIFE + 8u64, MFN_LIFE_UNLOCK)
+    t_wr64(va + CFG_VTBL_LIFE_BAD, MFN_LIFE_LOCK)
+    t_wr64(va + CFG_VTBL_LIFE_BAD + 8u64, MFN_LIFE_LOCK)
+
+    t_wr64(va + CFG_VTBL_ERRCB, MFN_ERRCB_QI)
+    t_wr64(va + CFG_VTBL_ERRCB + 8u64, MFN_ERRCB_ADD)
+    t_wr64(va + CFG_VTBL_ERRCB + 16u64, MFN_ERRCB_REL)
+    t_wr64(va + CFG_VTBL_ERRCB + 24u64, MFN_ERRCB_ONERR)
+
+    t_wr64(va + CFG_VTBL_ID, MFN_ID_QI)
+    t_wr64(va + CFG_VTBL_ID + 8u64, MFN_ID_ADD)
+    t_wr64(va + CFG_VTBL_ID + 16u64, MFN_ID_REL)
+    t_wr64(va + CFG_VTBL_ID + 24u64, MFN_ID_GETATTR)
+
+    t_wr64(va + CFG_VTBL_APPID, MFN_APPID_QI)
+    t_wr64(va + CFG_VTBL_APPID + 8u64, MFN_APPID_ADD)
+    t_wr64(va + CFG_VTBL_APPID + 16u64, MFN_APPID_REL)
+    t_wr64(va + CFG_VTBL_APPID + 24u64, MFN_NOOP)
+    t_wr64(va + CFG_VTBL_APPID + 32u64, MFN_NOOP)
+    t_wr64(va + CFG_VTBL_APPID + 40u64, MFN_APPID_CODEBASE)
+    t_wr64(va + CFG_VTBL_APPID + 48u64, MFN_NOOP)
+    t_wr64(va + CFG_VTBL_APPID + 56u64, MFN_APPID_ENUM)
+
+    t_wr64(va + CFG_VTBL_ENUM, MFN_ENUM_QI)
+    t_wr64(va + CFG_VTBL_ENUM + 8u64, MFN_ENUM_ADD)
+    t_wr64(va + CFG_VTBL_ENUM + 16u64, MFN_ENUM_REL)
+    t_wr64(va + CFG_VTBL_ENUM + 24u64, MFN_ENUM_NEXT)
+
+    t_wr64(va + CFG_VTBL_MD, MFN_MD_QI)
+    t_wr64(va + CFG_VTBL_MD + 8u64, MFN_MD_ADD)
+    t_wr64(va + CFG_VTBL_MD + 16u64, MFN_MD_REL)
+    va
+}
+
+priv fn t_slab_free(cfg_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(cfg_va, T_SLAB_BYTES)).is_ok()
+}
+
+priv fn t_bump(cfg_va: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = t_rd64(cfg_va + CFG_CURSOR)
+    let sz = if bytes == 0u64 { 8u64 } else { bytes }
+    let aligned = (sz + 7u64) & (7u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert cur + aligned <= T_SLAB_BYTES
+    t_wr64(cfg_va + CFG_CURSOR, cur + aligned)
+    cfg_va + cur
+}
+
+priv fn t_cstr_z(cfg_va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_bump(cfg_va, s.len() + 1u64)
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(p + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(p + s.len(), 0u8)
+    p
+}
+
+priv fn t_wstr_z(cfg_va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_bump(cfg_va, (s.len() + 1u64) * 2u64)
+    let off: u64 = 0u64
+    for ch in s.chars() {
+        port_guest_mem.GuestMemSys.wr_u16(p + off, ch.to_u16())
+        off += 2u64
+    }
+    port_guest_mem.GuestMemSys.wr_u16(p + off, 0u16)
+    p
+}
+
+priv fn t_rd_cstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 512u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn t_rd_wstr(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 512u64 {
+        let u = port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64)
+        if u == 0u16 { break }
+        b.push_u16_le(u)
+        i += 1u64
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(std.bytes.Bytes.into_vec(move b))).ok() ?? ""
+}
+
+priv fn t_rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    port_bytes.Guid.from_le_bytes(raw)
+}
+
+priv fn t_guid(cfg_va: u64, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_bump(cfg_va, 16u64)
+    write_guid(p, g)
+    p
+}
+
+priv fn t_bytes(cfg_va: u64, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_bump(cfg_va, data.len())
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    p
+}
+
+priv fn t_stack(cfg_va: u64, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_bump(cfg_va, vals.len() * 8u64)
+    for i in 0u64..vals.len() {
+        t_wr64(p + i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_slot(obj_va: u64, idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = t_rd64(obj_va)
+    t_rd64(vt + idx * 8u64)
+}
+
+priv fn t_call(
+    mut state: MscorwksExtState,
+    obj_va: u64,
+    slot: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    st: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let fn_va = t_slot(obj_va, slot)
+    let .Some(ret) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj_va, r1, r2, r3, st)) else {
+        assert false
+        return 0u64
+    }
+    ret
+}
+
+priv fn t_rel(
+    mut state: MscorwksExtState,
+    obj_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    t_call(mut state, obj_va, 2u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn t_exp(
+    mut state: MscorwksExtState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va_by_id(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(ret) = dispatch_va_with_host(mut state, va, a) else {
+        assert false
+        return 0u64
+    }
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// Pure test-only RFC 3174 SHA-1 (no std.crypto; used only to back mock host)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn t_wadd(a: u32, b: u32) -> u32 { a + b }
+
+priv fn t_rotl(x: u32, n: u32) -> u32 { (x << n) | (x >> (32u32 - n)) }
+
+priv fn t_sha1(data: [u8]) -> [u8; 20] {
+    let msg = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_be(data.len() * 8u64)
+    let raw = std.bytes.Bytes.into_vec(move msg)
+
+    let h0: u32 = 0x6745_2301u32
+    let h1: u32 = 0xEFCD_AB89u32
+    let h2: u32 = 0x98BA_DCFEu32
+    let h3: u32 = 0x1032_5476u32
+    let h4: u32 = 0xC3D2_E1F0u32
+    let w: [u32; 80] = [0u32; 80]
+
+    let off: u64 = 0u64
+    while off < raw.len() {
+        for i in 0u64..16u64 {
+            let p = off + i * 4u64
+            w[i] = (raw[p].to_u32() << 24u32)
+                | (raw[p + 1u64].to_u32() << 16u32)
+                | (raw[p + 2u64].to_u32() << 8u32)
+                | raw[p + 3u64].to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = t_rotl(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0u64..80u64 {
+            let f: u32 = if i < 20u64 {
+                (b & c) | ((b ^ 0xFFFF_FFFFu32) & d)
+            } else if i < 40u64 {
+                b ^ c ^ d
+            } else if i < 60u64 {
+                (b & c) | (b & d) | (c & d)
+            } else {
+                b ^ c ^ d
+            }
+            let k: u32 = if i < 20u64 {
+                0x5A82_7999u32
+            } else if i < 40u64 {
+                0x6ED9_EBA1u32
+            } else if i < 60u64 {
+                0x8F1B_BCDCu32
+            } else {
+                0xCA62_C1D6u32
+            }
+            let tmp = t_wadd(t_wadd(t_wadd(t_rotl(a, 5u32), f), t_wadd(e, k)), w[i])
+            e = d
+            d = c
+            c = t_rotl(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = t_wadd(h0, a)
+        h1 = t_wadd(h1, b)
+        h2 = t_wadd(h2, c)
+        h3 = t_wadd(h3, d)
+        h4 = t_wadd(h4, e)
+        off += 64u64
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0u64..5u64 {
+        out[i * 4u64] = ((hs[i] >> 24u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 1u64] = ((hs[i] >> 16u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 2u64] = ((hs[i] >> 8u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 3u64] = (hs[i] & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn t_encode_shadow_meta(display: str, url: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for ch in display.chars() { b.push_u16_le(ch.to_u16()) }
+    b.push_u16_le(0u16)
+    for ch in url.chars() { b.push_u16_le(ch.to_u16()) }
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// Mock COM object constructors
+// ---------------------------------------------------------------------------
+
+priv fn t_new_id(
+    cfg_va: u64,
+    attrs: [StrPair],
+    is_def: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = t_bump(cfg_va, 32u64 + attrs.len() * 16u64)
+    t_wr64(obj, cfg_va + CFG_VTBL_ID)
+    t_wr64(obj + 8u64, 1u64)
+    t_wr64(obj + 16u64, if is_def { 1u64 } else { 0u64 })
+    t_wr64(obj + 24u64, attrs.len())
+    for i in 0u64..attrs.len() {
+        t_wr64(obj + 32u64 + i * 16u64, t_cstr_z(cfg_va, attrs[i].key))
+        t_wr64(obj + 40u64 + i * 16u64, t_cstr_z(cfg_va, attrs[i].value))
+    }
+    t_inc64(cfg_va + CFG_ID_LIVE)
+    obj
+}
+
+priv fn t_new_appid(
+    cfg_va: u64,
+    codebase: str,
+    comps: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = t_bump(cfg_va, 32u64 + comps.len() * 8u64)
+    t_wr64(obj, cfg_va + CFG_VTBL_APPID)
+    t_wr64(obj + 8u64, 1u64)
+    t_wr64(obj + 16u64, t_cstr_z(cfg_va, codebase))
+    t_wr64(obj + 24u64, comps.len())
+    for i in 0u64..comps.len() {
+        t_wr64(obj + 32u64 + i * 8u64, comps[i])
+        t_inc64(comps[i] + 8u64)
+    }
+    t_inc64(cfg_va + CFG_APPID_LIVE)
+    obj
+}
+
+priv fn t_new_md_scope(cfg_va: u64, root: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let buf = t_bytes(cfg_va, root)
+    let obj = t_bump(cfg_va, 32u64)
+    t_wr64(obj, cfg_va + CFG_VTBL_MD)
+    t_wr64(obj + 8u64, 1u64)
+    t_wr64(obj + 16u64, buf)
+    t_wr64(obj + 24u64, root.len())
+    t_inc64(cfg_va + CFG_MD_LIVE)
+    obj
+}
+
+// ---------------------------------------------------------------------------
+// Text fixtures (exact matches for clr53.rs tests)
+// ---------------------------------------------------------------------------
+
+priv fn t_manifest_xml() -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    // Constructed via Bytes below in helper to keep string literal concise.
+}
+
+priv fn t_manifest_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(t_manifest_xml())
+    b.push_str("<assembly manifestVersion=\"1.0\" xmlns=\"urn:schemas-microsoft-com:asm.v1\">\n")
+    b.push_str("  <assemblyIdentity name=\"DemoApp\" version=\"2.1.0.0\" processorArchitecture=\"amd64\" publicKeyToken=\"0123456789abcdef\" language=\"neutral\" />\n")
+    b.push_str("  <file name=\"helper.dll\" size=\"4096\" hashalg=\"SHA1\" />\n")
+    b.push_str("  <dependency><dependentAssembly codebase=\"CoreLib.dll\" size=\"8192\">\n")
+    b.push_str("    <assemblyIdentity name=\"CoreLib\" version=\"1.5.0.0\" publicKeyToken=\"b77a5c561934e089\" processorArchitecture=\"msil\" language=\"neutral\" />\n")
+    b.push_str("  </dependentAssembly></dependency>\n")
+    b.push_str("  <entryPoint name=\"MainEntry\"><commandLine file=\"DemoApp.exe\" parameters=\"--run\" /></entryPoint>\n")
+    b.push_str("  <trustInfo><security><requestedPrivileges>\n")
+    b.push_str("    <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\" />\n")
+    b.push_str("  </requestedPrivileges></security></trustInfo>\n")
+    b.push_str("</assembly>")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_history_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[Header]\r\n")
+    b.push_str("ApplicationName=HistApp\r\n")
+    b.push_str("ExeModulePath=C:\\HistApp\\HistApp.exe\r\n")
+    b.push_str("NumSnapshots=1\r\n")
+    b.push_str("Snapshot_1=1d9a0001.00002020\r\n\r\n")
+    b.push_str("[1d9a0001.00002020]\r\n")
+    b.push_str("URTVersion=v2.0.50727\r\n")
+    b.push_str("NumAssemblies=1\r\n")
+    b.push_str("Asm_1=SampleLib,b77a5c561934e089,neutral,1.0.0.0\r\n\r\n")
+    b.push_str("[1d9a0001.00002020_SampleLib,b77a5c561934e089,neutral,1.0.0.0]\r\n")
+    b.push_str("VerAppCfg=1.1.0.0\r\n")
+    b.push_str("VerPubCfg=1.2.0.0\r\n")
+    b.push_str("VerAdminCfg=1.3.0.0\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal BSJB metadata root builder (all 2-byte heap/table/coded indices)
+// ---------------------------------------------------------------------------
+
+priv fn t_add_str(mut b: std.bytes.Bytes, s: str) -> u16 {
+    let off = b.len().to_u16()
+    b.push_str(s)
+    b.push_byte(0u8)
+    off
+}
+
+priv fn t_add_blob(mut b: std.bytes.Bytes, data: [u8]) -> u16 {
+    let off = b.len().to_u16()
+    b.push_byte(data.len().to_u8())
+    b.push_bytes(data)
+    off
+}
+
+priv fn t_pad4(mut b: std.bytes.Bytes) {
+    while (b.len() % 4u64) != 0u64 { b.push_byte(0u8) }
+}
+
+priv fn t_push_stream_hdr(mut b: std.bytes.Bytes, off: u32, sz: u32, name: str) {
+    b.push_u32_le(off)
+    b.push_u32_le(sz)
+    b.push_str(name)
+    b.push_byte(0u8)
+    t_pad4(mut b)
+}
+
+priv fn t_build_md_probe(reopened: bool) -> Vec<u8> {
+    let strs = std.bytes.Bytes.new()
+    strs.push_byte(0u8)
+    let us = std.bytes.Bytes.new()
+    us.push_byte(0u8)
+    let guid = std.bytes.Bytes.new()
+    for i in 0u8..16u8 { guid.push_byte(i + 1u8) }
+    let blob = std.bytes.Bytes.new()
+    blob.push_byte(0u8)
+    let tbl = std.bytes.Bytes.new()
+
+    if reopened {
+        let s_mod = t_add_str(mut strs, "Reopened.dll")
+        let s_m = t_add_str(mut strs, "<Module>")
+        let s_asm = t_add_str(mut strs, "Reopened")
+        tbl.push_u32_le(0u32)
+        tbl.push_byte(2u8); tbl.push_byte(0u8); tbl.push_byte(0u8); tbl.push_byte(1u8)
+        let valid: u64 = (1u64 << 0u64) | (1u64 << 2u64) | (1u64 << 0x20u64)
+        tbl.push_u64_le(valid)
+        tbl.push_u64_le(0u64)
+        tbl.push_u32_le(1u32); tbl.push_u32_le(1u32); tbl.push_u32_le(1u32)
+        // Module[1]
+        tbl.push_u16_le(0u16); tbl.push_u16_le(s_mod); tbl.push_u16_le(1u16)
+        tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+        // TypeDef[1]
+        tbl.push_u32_le(0u32); tbl.push_u16_le(s_m); tbl.push_u16_le(0u16)
+        tbl.push_u16_le(0u16); tbl.push_u16_le(1u16); tbl.push_u16_le(1u16)
+        // Assembly[1]
+        tbl.push_u32_le(0x8004u32)
+        tbl.push_u16_le(2u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+        tbl.push_u32_le(0u32); tbl.push_u16_le(0u16); tbl.push_u16_le(s_asm); tbl.push_u16_le(0u16)
+    } else {
+        let s_mod = t_add_str(mut strs, "MetaProbe.dll")
+        let s_m = t_add_str(mut strs, "<Module>")
+        let s_sys = t_add_str(mut strs, "System")
+        let s_obj = t_add_str(mut strs, "Object")
+        let s_interop = t_add_str(mut strs, "System.Runtime.InteropServices")
+        let s_guid_attr = t_add_str(mut strs, "GuidAttribute")
+        let s_ns = t_add_str(mut strs, "Demo.Ns")
+        let s_widget = t_add_str(mut strs, "Widget")
+        let s_cnt = t_add_str(mut strs, "Count")
+        let s_getv = t_add_str(mut strs, "get_Value")
+        let s_tick = t_add_str(mut strs, "GetTick")
+        let s_ctor = t_add_str(mut strs, ".ctor")
+        let s_val = t_add_str(mut strs, "Value")
+        let s_k32 = t_add_str(mut strs, "kernel32.dll")
+        let s_gtc = t_add_str(mut strs, "GetTickCount")
+        let s_asm = t_add_str(mut strs, "MetaProbe")
+        let s_mscor = t_add_str(mut strs, "mscorlib")
+
+        // #US offset 1 -> "HelloMD" (7 UTF-16LE chars + terminal 0 byte = 15 bytes).
+        us.push_byte(15u8)
+        let hello = "HelloMD"
+        for i in 0u64..hello.len() { us.push_u16_le(hello.byte(i).to_u16()) }
+        us.push_byte(0u8)
+
+        let b_fsig = t_add_blob(mut blob, [0x06u8, 0x08u8])
+        let b_getsig = t_add_blob(mut blob, [0x20u8, 0x00u8, 0x08u8])
+        let b_pinvsig = t_add_blob(mut blob, [0x00u8, 0x00u8, 0x08u8])
+        let b_ctorsig = t_add_blob(mut blob, [0x20u8, 0x00u8, 0x01u8])
+        let b_gctorsig = t_add_blob(mut blob, [0x20u8, 0x01u8, 0x01u8, 0x0Eu8])
+        let b_const42 = t_add_blob(mut blob, [0x2Au8, 0x00u8, 0x00u8, 0x00u8])
+        let gtxt = "11223344-5566-7788-99aa-bbccddeeff00"
+        let ca_g = std.bytes.Bytes.new()
+        ca_g.push_u16_le(1u16)
+        ca_g.push_byte(gtxt.len().to_u8())
+        ca_g.push_str(gtxt)
+        ca_g.push_u16_le(0u16)
+        let b_caguid = t_add_blob(mut blob, std.bytes.Bytes.into_vec(move ca_g))
+        let b_sas = t_add_blob(mut blob, [0x07u8, 0x01u8, 0x08u8])
+        let b_propsig = t_add_blob(mut blob, [0x28u8, 0x00u8, 0x08u8])
+        let b_tspec = t_add_blob(mut blob, [0x12u8, 0x05u8]) // CLASS TypeRef[1] (coded 5)
+
+        let valid: u64 = (1u64 << 0x00u64) | (1u64 << 0x01u64) | (1u64 << 0x02u64)
+            | (1u64 << 0x04u64) | (1u64 << 0x06u64) | (1u64 << 0x0Au64)
+            | (1u64 << 0x0Bu64) | (1u64 << 0x0Cu64) | (1u64 << 0x11u64)
+            | (1u64 << 0x15u64) | (1u64 << 0x17u64) | (1u64 << 0x18u64)
+            | (1u64 << 0x1Au64) | (1u64 << 0x1Bu64) | (1u64 << 0x1Cu64)
+            | (1u64 << 0x20u64) | (1u64 << 0x23u64)
+        tbl.push_u32_le(0u32)
+        tbl.push_byte(2u8); tbl.push_byte(0u8); tbl.push_byte(0u8); tbl.push_byte(1u8)
+        tbl.push_u64_le(valid)
+        tbl.push_u64_le(0u64)
+        let cnts: [u32; 17] = [
+            1u32, 2u32, 2u32, 1u32, 2u32, 2u32, 1u32, 1u32, 1u32,
+            1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+        ]
+        for i in 0u64..17u64 { tbl.push_u32_le(cnts[i]) }
+
+        // Module[1]
+        tbl.push_u16_le(0u16); tbl.push_u16_le(s_mod); tbl.push_u16_le(1u16)
+        tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+        // TypeRef[1..2] (ResolutionScope: AssemblyRef[1] = (1<<2)|3 = 7)
+        tbl.push_u16_le(7u16); tbl.push_u16_le(s_obj); tbl.push_u16_le(s_sys)
+        tbl.push_u16_le(7u16); tbl.push_u16_le(s_guid_attr); tbl.push_u16_le(s_interop)
+        // TypeDef[1..2] (extends: TypeRef[1] = (1<<2)|1 = 5)
+        tbl.push_u32_le(0u32); tbl.push_u16_le(s_m); tbl.push_u16_le(0u16)
+        tbl.push_u16_le(0u16); tbl.push_u16_le(1u16); tbl.push_u16_le(1u16)
+        tbl.push_u32_le(0x0010_0001u32); tbl.push_u16_le(s_widget); tbl.push_u16_le(s_ns)
+        tbl.push_u16_le(5u16); tbl.push_u16_le(1u16); tbl.push_u16_le(1u16)
+        // Field[1]
+        tbl.push_u16_le(0x0006u16); tbl.push_u16_le(s_cnt); tbl.push_u16_le(b_fsig)
+        // MethodDef[1..2]
+        tbl.push_u32_le(0x2050u32); tbl.push_u16_le(0u16); tbl.push_u16_le(0x0086u16)
+        tbl.push_u16_le(s_getv); tbl.push_u16_le(b_getsig); tbl.push_u16_le(1u16)
+        tbl.push_u32_le(0u32); tbl.push_u16_le(0x0080u16); tbl.push_u16_le(0x2016u16)
+        tbl.push_u16_le(s_tick); tbl.push_u16_le(b_pinvsig); tbl.push_u16_le(1u16)
+        // MemberRef[1..2] (MemberRefParent: TypeRef[r] = (r<<3)|1)
+        tbl.push_u16_le(9u16); tbl.push_u16_le(s_ctor); tbl.push_u16_le(b_ctorsig)
+        tbl.push_u16_le(17u16); tbl.push_u16_le(s_ctor); tbl.push_u16_le(b_gctorsig)
+        // Constant[1] (HasConstant: Field[1] = (1<<2)|0 = 4)
+        tbl.push_byte(0x08u8); tbl.push_byte(0u8); tbl.push_u16_le(4u16); tbl.push_u16_le(b_const42)
+        // CustomAttribute[1] (HasCustomAttribute: TypeDef[2] = (2<<5)|3 = 67; Type: MemberRef[2] = (2<<3)|3 = 19)
+        tbl.push_u16_le(67u16); tbl.push_u16_le(19u16); tbl.push_u16_le(b_caguid)
+        // StandAloneSig[1]
+        tbl.push_u16_le(b_sas)
+        // PropertyMap[1]
+        tbl.push_u16_le(2u16); tbl.push_u16_le(1u16)
+        // Property[1]
+        tbl.push_u16_le(0u16); tbl.push_u16_le(s_val); tbl.push_u16_le(b_propsig)
+        // MethodSemantics[1] (HasSemantics: Property[1] = (1<<1)|1 = 3)
+        tbl.push_u16_le(2u16); tbl.push_u16_le(1u16); tbl.push_u16_le(3u16)
+        // ModuleRef[1]
+        tbl.push_u16_le(s_k32)
+        // TypeSpec[1]
+        tbl.push_u16_le(b_tspec)
+        // ImplMap[1] (MemberForwarded: MethodDef[2] = (2<<1)|1 = 5)
+        tbl.push_u16_le(0x0001u16); tbl.push_u16_le(5u16); tbl.push_u16_le(s_gtc); tbl.push_u16_le(1u16)
+        // Assembly[1]
+        tbl.push_u32_le(0x8004u32)
+        tbl.push_u16_le(1u16); tbl.push_u16_le(2u16); tbl.push_u16_le(3u16); tbl.push_u16_le(4u16)
+        tbl.push_u32_le(0u32); tbl.push_u16_le(0u16); tbl.push_u16_le(s_asm); tbl.push_u16_le(0u16)
+        // AssemblyRef[1]
+        tbl.push_u16_le(4u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+        tbl.push_u32_le(0u32); tbl.push_u16_le(0u16); tbl.push_u16_le(s_mscor)
+        tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+    }
+
+    t_pad4(mut tbl); t_pad4(mut strs); t_pad4(mut us); t_pad4(mut guid); t_pad4(mut blob)
+    let tv = std.bytes.Bytes.into_vec(move tbl)
+    let sv = std.bytes.Bytes.into_vec(move strs)
+    let uv = std.bytes.Bytes.into_vec(move us)
+    let gv = std.bytes.Bytes.into_vec(move guid)
+    let bv = std.bytes.Bytes.into_vec(move blob)
+
+    // Root header: 16 + 12 ("v4.0.30319\0\0") + 4 = 32 bytes.
+    // Stream headers: "#~"(12) + "#Strings"(20) + "#US"(12) + "#GUID"(16) + "#Blob"(16) = 76 bytes.
+    let o_tbl = 108u32
+    let o_str = o_tbl + tv.len().to_u32()
+    let o_us = o_str + sv.len().to_u32()
+    let o_guid = o_us + uv.len().to_u32()
+    let o_blob = o_guid + gv.len().to_u32()
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x424A_5342u32) // BSJB
+    out.push_u16_le(1u16); out.push_u16_le(1u16); out.push_u32_le(0u32)
+    out.push_u32_le(12u32)
+    out.push_str("v4.0.30319"); out.push_byte(0u8); out.push_byte(0u8)
+    out.push_u16_le(0u16); out.push_u16_le(5u16)
+    t_push_stream_hdr(mut out, o_tbl, tv.len().to_u32(), "#~")
+    t_push_stream_hdr(mut out, o_str, sv.len().to_u32(), "#Strings")
+    t_push_stream_hdr(mut out, o_us, uv.len().to_u32(), "#US")
+    t_push_stream_hdr(mut out, o_guid, gv.len().to_u32(), "#GUID")
+    t_push_stream_hdr(mut out, o_blob, bv.len().to_u32(), "#Blob")
+    out.push_bytes(tv); out.push_bytes(sv); out.push_bytes(uv); out.push_bytes(gv); out.push_bytes(bv)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Configurable `TestMscorwksExtHost` layer
+// ---------------------------------------------------------------------------
+
+priv layer TestMscorwksExtHost(cfg_va: u64): MscorwksExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        if addr <= 0xFFFFu64 { return .Some(false) }
+        .Some(checked_add64(addr, len).is_some())
+    }
+    fn heap_block_size(ptr: u64) -> Option<u64> {
+        let p = t_rd64(cfg_va + CFG_HEAP_BLOCK_PTR)
+        if p != 0u64 && ptr == p { .Some(t_rd64(cfg_va + CFG_HEAP_BLOCK_LEN)) } else { .None }
+    }
+    fn allocation_generation(addr: u64) -> Option<u64> {
+        let p = t_rd64(cfg_va + CFG_GEN_WATCH_PTR)
+        if p != 0u64 && addr == p { .Some(t_rd64(cfg_va + CFG_GEN_VAL)) } else { .Some(1u64) }
+    }
+    fn is_code_ptr(addr: u64) -> Option<bool> {
+        .Some(addr >= 0x0000_0000_3100_0000u64 && addr <= 0x0000_0000_3100_0200u64)
+    }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == MFN_LIFE_LOCK {
+            t_inc64(a0 + 8u64)
+            let inv = t_rd64(a0 + 16u64)
+            if inv != 0u64 {
+                t_wr64(a0 + 16u64, 0u64)
+                t_inc64(cfg_va + CFG_GEN_VAL)
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_LIFE_UNLOCK {
+            t_dec64(a0 + 8u64)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_ERRCB_QI {
+            if a2 != 0u64 { t_wr64(a2, 0u64) }
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_ERRCB_ADD || fn_va == MFN_ERRCB_REL { return .Some(1u64) }
+        if fn_va == MFN_ERRCB_ONERR {
+            t_inc64(cfg_va + CFG_CB_CALLS)
+            t_wr64(cfg_va + CFG_CB_LINE, a1)
+            t_wr64(cfg_va + CFG_CB_HR, a4)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_ID_QI {
+            let iid = t_rd_guid(a1)
+            let is_def = t_rd64(a0 + 16u64) != 0u64
+            let want = if is_def { IID_IDEFINITION_IDENTITY } else { IID_IREFERENCE_IDENTITY }
+            if iid == IID_IUNKNOWN || iid == want {
+                t_inc64(a0 + 8u64)
+                t_wr64(a2, a0)
+                return .Some(0u64)
+            }
+            t_wr64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_ID_ADD {
+            t_inc64(a0 + 8u64)
+            return .Some(t_rd64(a0 + 8u64))
+        }
+        if fn_va == MFN_ID_REL {
+            let r = t_rd64(a0 + 8u64) - 1u64
+            t_wr64(a0 + 8u64, r)
+            if r == 0u64 { t_dec64(cfg_va + CFG_ID_LIVE) }
+            return .Some(r)
+        }
+        if fn_va == MFN_ID_GETATTR {
+            let want = t_rd_wstr(a2)
+            let cnt = t_rd64(a0 + 24u64)
+            t_wr64(a3, 0u64)
+            for i in 0u64..cnt {
+                let k = t_rd_cstr(t_rd64(a0 + 32u64 + i * 16u64))
+                if eq_ascii_ci(k, want) {
+                    let v = t_rd_cstr(t_rd64(a0 + 40u64 + i * 16u64))
+                    t_wr64(a3, t_wstr_z(cfg_va, v))
+                    return .Some(0u64)
+                }
+            }
+            return .Some(0u64)
+        }
+        if fn_va == MFN_APPID_QI {
+            let iid = t_rd_guid(a1)
+            if iid == IID_IUNKNOWN || iid == IID_IDEFINITION_APP_ID {
+                t_inc64(a0 + 8u64)
+                t_wr64(a2, a0)
+                return .Some(0u64)
+            }
+            t_wr64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_APPID_ADD {
+            t_inc64(a0 + 8u64)
+            return .Some(t_rd64(a0 + 8u64))
+        }
+        if fn_va == MFN_APPID_REL {
+            let r = t_rd64(a0 + 8u64) - 1u64
+            t_wr64(a0 + 8u64, r)
+            if r == 0u64 {
+                t_dec64(cfg_va + CFG_APPID_LIVE)
+                let cnt = t_rd64(a0 + 24u64)
+                for i in 0u64..cnt {
+                    let c = t_rd64(a0 + 32u64 + i * 8u64)
+                    let cr = t_rd64(c + 8u64) - 1u64
+                    t_wr64(c + 8u64, cr)
+                    if cr == 0u64 { t_dec64(cfg_va + CFG_ID_LIVE) }
+                }
+            }
+            return .Some(r)
+        }
+        if fn_va == MFN_APPID_CODEBASE {
+            let cb = t_rd_cstr(t_rd64(a0 + 16u64))
+            t_wr64(a1, t_wstr_z(cfg_va, cb))
+            return .Some(0u64)
+        }
+        if fn_va == MFN_APPID_ENUM {
+            let cnt = t_rd64(a0 + 24u64)
+            let en = t_bump(cfg_va, 32u64 + cnt * 8u64)
+            t_wr64(en, cfg_va + CFG_VTBL_ENUM)
+            t_wr64(en + 8u64, 1u64)
+            t_wr64(en + 16u64, 0u64)
+            t_wr64(en + 24u64, cnt)
+            for i in 0u64..cnt {
+                let c = t_rd64(a0 + 32u64 + i * 8u64)
+                t_wr64(en + 32u64 + i * 8u64, c)
+                t_inc64(c + 8u64)
+            }
+            t_inc64(cfg_va + CFG_ENUM_LIVE)
+            t_wr64(a1, en)
+            return .Some(0u64)
+        }
+        if fn_va == MFN_ENUM_QI {
+            if a2 != 0u64 { t_wr64(a2, 0u64) }
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_ENUM_ADD {
+            t_inc64(a0 + 8u64)
+            return .Some(t_rd64(a0 + 8u64))
+        }
+        if fn_va == MFN_ENUM_REL {
+            let r = t_rd64(a0 + 8u64) - 1u64
+            t_wr64(a0 + 8u64, r)
+            if r == 0u64 {
+                t_dec64(cfg_va + CFG_ENUM_LIVE)
+                let cnt = t_rd64(a0 + 24u64)
+                for i in 0u64..cnt {
+                    let c = t_rd64(a0 + 32u64 + i * 8u64)
+                    let cr = t_rd64(c + 8u64) - 1u64
+                    t_wr64(c + 8u64, cr)
+                    if cr == 0u64 { t_dec64(cfg_va + CFG_ID_LIVE) }
+                }
+            }
+            return .Some(r)
+        }
+        if fn_va == MFN_ENUM_NEXT {
+            let pos = t_rd64(a0 + 16u64)
+            let cnt = t_rd64(a0 + 24u64)
+            let got: u64 = 0u64
+            while got < a1 && pos + got < cnt {
+                let c = t_rd64(a0 + 32u64 + (pos + got) * 8u64)
+                t_inc64(c + 8u64)
+                t_wr64(a2 + got * 8u64, c)
+                got += 1u64
+            }
+            t_wr64(a0 + 16u64, pos + got)
+            if a3 != 0u64 { t_wr64(a3, got) }
+            return .Some(if got == a1 { 0u64 } else { 1u64 })
+        }
+        if fn_va == MFN_MD_QI {
+            let iid = t_rd_guid(a1)
+            if iid == IID_IUNKNOWN || iid == IID_IMETA_DATA_IMPORT {
+                t_inc64(a0 + 8u64)
+                t_wr64(a2, a0)
+                return .Some(0u64)
+            }
+            t_wr64(a2, 0u64)
+            return .Some(hr_ret(E_NOINTERFACE))
+        }
+        if fn_va == MFN_MD_ADD {
+            t_inc64(a0 + 8u64)
+            return .Some(t_rd64(a0 + 8u64))
+        }
+        if fn_va == MFN_MD_REL {
+            let r = t_rd64(a0 + 8u64) - 1u64
+            t_wr64(a0 + 8u64, r)
+            if r == 0u64 { t_dec64(cfg_va + CFG_MD_LIVE) }
+            return .Some(r)
+        }
+        if fn_va == MFN_SIG_CMP {
+            t_inc64(cfg_va + CFG_CMP_CALLS)
+            return .Some(t_rd64(cfg_va + CFG_CMP_MATCH))
+        }
+        .None
+    }
+
+    fn task_alloc(bytes: u64) -> Option<u64> {
+        let mode = t_rd64(cfg_va + CFG_ALLOC_MODE)
+        if mode == 2u64 { return .None }
+        if mode == 1u64 { return .Some(0u64) }
+        .Some(t_bump(cfg_va, bytes))
+    }
+    fn task_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return false }
+        t_inc64(cfg_va + CFG_FREE_COUNT)
+        ptr >= cfg_va && ptr < cfg_va + T_SLAB_BYTES
+    }
+    fn process_heap_alloc(_flags: u32, bytes: u64) -> u64 {
+        t_inc64(cfg_va + CFG_HEAP_ALLOCS)
+        t_bump(cfg_va, bytes)
+    }
+    fn process_heap_free(_flags: u32, ptr: u64) -> u32 {
+        t_inc64(cfg_va + CFG_HEAP_FREES)
+        if ptr >= cfg_va && ptr < cfg_va + T_SLAB_BYTES { 1u32 } else { 0u32 }
+    }
+    fn clr_load_library_ex_va() -> Option<u64> {
+        let v = t_rd64(cfg_va + CFG_CLR_LOAD_VA)
+        if v == 0u64 { .None } else { .Some(v) }
+    }
+    fn clr_free_library_va() -> Option<u64> {
+        let v = t_rd64(cfg_va + CFG_CLR_FREE_VA)
+        if v == 0u64 { .None } else { .Some(v) }
+    }
+
+    fn set_priority_class_current(class: u32) -> i32 {
+        if class == 0x20u32 || class == 0x40u32 || class == 0x4000u32 || class == 0x8000u32 {
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+    fn zap_create_default() -> HostPtrResult {
+        if t_rd64(cfg_va + CFG_ZAP_FAIL_ONCE) != 0u64 {
+            t_wr64(cfg_va + CFG_ZAP_FAIL_ONCE, 0u64)
+            return HostPtrResult { hr: E_OUTOFMEMORY, ptr: 0u64 }
+        }
+        t_inc64(cfg_va + CFG_ZAP_CREATED)
+        HostPtrResult { hr: S_OK, ptr: 0x0000_0000_0000_0055u64 }
+    }
+    fn zap_display(zapper_handle: u64, _name_va: u64) -> i32 {
+        if zapper_handle == 0x55u64 {
+            t_inc64(cfg_va + CFG_ZAP_DISPLAYED)
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+    fn zap_release(zapper_handle: u64) {
+        if zapper_handle == 0x55u64 { t_inc64(cfg_va + CFG_ZAP_RELEASED) }
+    }
+
+    fn read_guest_file_bounded(path: str, _max_bytes: u64) -> Result<Vec<u8>, i32> {
+        if path == "C:\\test\\DemoApp.manifest" { return .Ok(t_manifest_bytes()) }
+        if path == "C:\\test\\app.ini" { return .Ok(t_history_bytes()) }
+        if path == "C:\\test\\empty.xml" { return .Ok([]) }
+        if path == "C:\\test\\missing.ini" { return .Err(hresult_from_win32(ERROR_FILE_NOT_FOUND)) }
+        .Err(E_NOT_FOUND)
+    }
+    fn create_manifest_identity(attrs: [StrPair], is_definition: bool) -> HostPtrResult {
+        HostPtrResult { hr: S_OK, ptr: t_new_id(cfg_va, attrs, is_definition) }
+    }
+    fn open_md_scope_from_bytes(bytes: [u8], _name: str, riid: port_bytes.Guid) -> HostPtrResult {
+        if riid != IID_IMETA_DATA_IMPORT {
+            return HostPtrResult { hr: E_NOINTERFACE, ptr: 0u64 }
+        }
+        HostPtrResult { hr: S_OK, ptr: t_new_md_scope(cfg_va, bytes) }
+    }
+    fn md_import_root(import_va: u64) -> Option<Vec<u8>> {
+        if import_va <= 0xFFFFu64 { return .None }
+        if t_rd64(import_va) != cfg_va + CFG_VTBL_MD { return .None }
+        let buf = t_rd64(import_va + 16u64)
+        let len = t_rd64(import_va + 24u64)
+        .Some(guest_read_bytes(buf, len))
+    }
+
+    fn shadow_heap_on() -> bool { t_rd64(cfg_va + CFG_SHADOW_MODE) == 6u64 }
+    fn guest_dos_target(dir: str) -> HostPathLookup {
+        if t_rd64(cfg_va + CFG_SH_BAD_DOS) != 0u64 { return .Found("Z:\\other") }
+        .Found(dir.clone())
+    }
+    fn fixed_mount_root(_base: str) -> HostPathLookup {
+        if t_rd64(cfg_va + CFG_SH_NO_MOUNT) != 0u64 { return .NotFound }
+        .Found("/mock/mount")
+    }
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]> {
+        if t_rd64(cfg_va + CFG_SH_SHA1_OFF) != 0u64 { return .None }
+        .Some(t_sha1(data))
+    }
+    fn shadow_dir_open(guest_path: str, _mount_root: str) -> HostHandleResult {
+        let mode = t_rd64(cfg_va + CFG_SHADOW_MODE)
+        if mode == 0u64 || guest_path != "Q:\\fusionok\\Test\\assembly\\dl3" {
+            return HostHandleResult { win32_err: ERROR_FILE_NOT_FOUND, handle: 0u64 }
+        }
+        t_inc64(cfg_va + CFG_SH_OPEN_DIRS)
+        HostHandleResult { win32_err: 0u32, handle: 10u64 }
+    }
+    fn shadow_dir_child(parent_handle: u64, name: str) -> HostHandleResult {
+        let mode = t_rd64(cfg_va + CFG_SHADOW_MODE)
+        if parent_handle == 10u64 {
+            let want = if mode == 4u64 || mode == 5u64 { "11111111" } else { "b659a0d7" }
+            if name == want {
+                t_inc64(cfg_va + CFG_SH_OPEN_DIRS)
+                return HostHandleResult { win32_err: 0u32, handle: 20u64 }
+            }
+        }
+        if parent_handle == 20u64 && name == "01234567_01d00000" {
+            t_inc64(cfg_va + CFG_SH_OPEN_DIRS)
+            return HostHandleResult { win32_err: 0u32, handle: 30u64 }
+        }
+        HostHandleResult { win32_err: ERROR_FILE_NOT_FOUND, handle: 0u64 }
+    }
+    fn shadow_dir_entries(dir_handle: u64, budget: u64) -> HostEntriesResult {
+        let mode = t_rd64(cfg_va + CFG_SHADOW_MODE)
+        let retired = t_rd64(cfg_va + CFG_SH_RETIRED) != 0u64
+        let list: Vec<str> = if dir_handle == 10u64 {
+            if retired {
+                ["note"]
+            } else if mode == 4u64 || mode == 5u64 {
+                ["11111111", "note"]
+            } else {
+                ["b659a0d7", "note"]
+            }
+        } else if dir_handle == 20u64 {
+            if retired { [] } else { ["01234567_01d00000"] }
+        } else if dir_handle == 30u64 {
+            if mode == 2u64 {
+                ["__AssemblyInfo__.ini", "Sample.dll", "note"]
+            } else if mode == 5u64 {
+                ["__AssemblyInfo__.ini"]
+            } else {
+                ["__AssemblyInfo__.ini", "Sample.dll"]
+            }
+        } else {
+            []
+        }
+        let rem = if budget > list.len() { budget - list.len() } else { 0u64 }
+        HostEntriesResult { win32_err: 0u32, entries: move list, remaining_budget: rem }
+    }
+    fn shadow_dir_pin_child(dir_handle: u64, name: str) -> HostHandleResult {
+        if dir_handle == 30u64 && name == "__AssemblyInfo__.ini" {
+            t_inc64(cfg_va + CFG_SH_OPEN_PINS)
+            return HostHandleResult { win32_err: 0u32, handle: 100u64 }
+        }
+        if dir_handle == 30u64 && name == "Sample.dll" {
+            t_inc64(cfg_va + CFG_SH_OPEN_PINS)
+            return HostHandleResult { win32_err: 0u32, handle: 101u64 }
+        }
+        HostHandleResult { win32_err: ERROR_FILE_NOT_FOUND, handle: 0u64 }
+    }
+    fn shadow_pin_read_all(pin_handle: u64, _max_bytes: u64) -> HostBytesResult {
+        if pin_handle == 100u64 {
+            let meta = t_encode_shadow_meta("Sample,1.2.3.4,,", "file:///C:/App/Sample.dll")
+            return HostBytesResult { win32_err: 0u32, bytes: move meta }
+        }
+        HostBytesResult { win32_err: ERROR_FILE_NOT_FOUND, bytes: [] }
+    }
+    fn shadow_pin_close(_pin_handle: u64) {
+        t_dec64(cfg_va + CFG_SH_OPEN_PINS)
+    }
+    fn shadow_dir_retire_pair(
+        _parent_handle: u64,
+        child_dir_handle: u64,
+        payload_pin_handle: u64,
+        metadata_pin_handle: u64,
+    ) -> u32 {
+        assert child_dir_handle == 30u64
+        assert payload_pin_handle == 101u64
+        assert metadata_pin_handle == 100u64
+        t_dec64(cfg_va + CFG_SH_OPEN_DIRS)
+        t_dec64(cfg_va + CFG_SH_OPEN_PINS)
+        t_dec64(cfg_va + CFG_SH_OPEN_PINS)
+        if t_rd64(cfg_va + CFG_SHADOW_MODE) == 3u64 {
+            return ERROR_SHARING_VIOLATION
+        }
+        t_wr64(cfg_va + CFG_SH_RETIRED, 1u64)
+        0u32
+    }
+    fn shadow_dir_prune_empty(dir_handle: u64) -> u32 {
+        assert dir_handle == 20u64
+        t_wr64(cfg_va + CFG_SH_PRUNED, 1u64)
+        0u32
+    }
+    fn shadow_dir_close(_dir_handle: u64) {
+        t_dec64(cfg_va + CFG_SH_OPEN_DIRS)
+    }
+}

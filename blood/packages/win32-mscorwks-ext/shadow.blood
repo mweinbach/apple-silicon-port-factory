@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/shadow562.rs,
+// crates/win32-rt/src/misc/mscorwks/shadow562/metadata.rs, and
+// crates/win32-rt/src/misc/mscoree/fusion_ctx.rs (`cache_directory`).
+
+/// Workstation Fusion 2.0 shadow-copy cache scavenger (`DeleteShadowCache`) and
+/// checked `__AssemblyInfo__.ini` metadata parser, plus public cross-slice
+/// display-name and argument helpers shared with `win32-mscorwks-core` (`zap573`).
+namespace win32_mscorwks_ext
+
+priv const SHADOW_INFO_FILE: str = "__AssemblyInfo__.ini"
+priv const SHADOW_MAX_ENTRY_WCHARS: u64 = 0x823u64
+priv const SHADOW_MAX_METADATA_BYTES: u64 = (SHADOW_MAX_ENTRY_WCHARS + 1u64) * 4u64
+priv const SHADOW_MAX_HASH_INPUT_WCHARS: u64 = 0x928u64
+priv const SHADOW_MAX_SIMPLE_NAME_LEN: u64 = 200u64
+priv const SHADOW_MAX_CULTURE_LEN: u64 = 32u64
+priv const SHADOW_MAX_PATH_WCHARS: u64 = 260u64
+
+priv fn win32_hr_plain(code: u32) -> i32 {
+    (0x8007_0000u32 | code).cast_signed()
+}
+
+/// Read a required non-empty UTF-16LE guest path/argument capped at 260 WCHARs
+/// including NUL (matching `shadow562::argument` / `RecordInput::wide_bytes(260)`).
+/// Returns `E_INSUFFICIENT_BUFFER` (`0x8007007A`) if unterminated within 260 units,
+/// or `E_INVALIDARG` on null, empty, inaccessible, or invalid UTF-16 input.
+pub fn read_wide_argument(
+    ptr: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    let raw = match read_wide_bounded_raw(ptr, 260u64, E_INSUFFICIENT_BUFFER, E_INVALIDARG) {
+        .Ok(b) => b
+        .Err(hr) => return .Err(hr)
+    }
+    if raw.is_empty() { return .Err(E_INVALIDARG) }
+    let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw)) else { return .Err(E_INVALIDARG) }
+    .Ok(move s)
+}
+
+priv fn strip_trailing_backslash(path: str) -> str {
+    let n = path.len()
+    if n == 1u64 && path.byte(0u64) == '\\' { return path.clone() }
+    if n == 3u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == ':' && path.byte(2u64) == '\\' {
+        return path.clone()
+    }
+    if n > 0u64 && path.byte(n - 1u64) == '\\' {
+        return str_slice(path, 0u64, n - 1u64)
+    }
+    path.clone()
+}
+
+/// Join `base` and `app` with `PathRemoveBackslashW` semantics and the `MAX_PATH`
+/// (260 UTF-16 code units including NUL) limit from `fusion_ctx::cache_directory`.
+pub fn cache_directory(base: str, app: str) -> Result<str, i32> {
+    let trimmed = strip_trailing_backslash(base)
+    let combined_units = sat_add64(
+        sat_add64(win32_rt_base.utf16_code_unit_len(trimmed), 1u64),
+        win32_rt_base.utf16_code_unit_len(app),
+    )
+    if combined_units >= SHADOW_MAX_PATH_WCHARS {
+        return .Err(E_INSUFFICIENT_BUFFER)
+    }
+    .Ok("$trimmed\\$app")
+}
+
+/// Validate a restricted safe ASCII assembly simple name (no path separators,
+/// reserved DOS device names, leading/trailing dots, `..`, or `.dll`/`.exe` suffix).
+pub fn validate_simple_name(name: str) -> Result<(), i32> {
+    if name.is_empty() || name.len() > SHADOW_MAX_SIMPLE_NAME_LEN {
+        return .Err(E_BAD_FORMAT)
+    }
+    if name.byte(0u64) == '.' || name.byte(name.len() - 1u64) == '.' || name.contains("..") {
+        return .Err(E_BAD_FORMAT)
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' {
+            return .Err(E_BAD_FORMAT)
+        }
+    }
+    if is_windows_reserved_device_name(name) {
+        return .Err(E_BAD_FORMAT)
+    }
+    if ends_with_ascii_ci(name, ".dll") || ends_with_ascii_ci(name, ".exe") {
+        return .Err(E_BAD_FORMAT)
+    }
+    .Ok(())
+}
+
+priv fn validate_version(version: str) -> Result<(), i32> {
+    let parts = version.split(".")
+    if parts.len() != 4u64 { return .Err(E_BAD_FORMAT) }
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 5u64 { return .Err(E_BAD_FORMAT) }
+        if parse_dec_u16(p).is_none() { return .Err(E_BAD_FORMAT) }
+    }
+    .Ok(())
+}
+
+priv fn validate_culture(culture: str) -> Result<(), i32> {
+    if culture.is_empty() { return .Ok(()) }
+    if culture.len() > SHADOW_MAX_CULTURE_LEN { return .Err(E_BAD_FORMAT) }
+    let subs = culture.split("-")
+    for i in 0u64..subs.len() {
+        let sub = subs[i]
+        if sub.is_empty() || sub.len() > 8u64 { return .Err(E_BAD_FORMAT) }
+        for j in 0u64..sub.len() {
+            if !is_ascii_alnum(sub.byte(j)) { return .Err(E_BAD_FORMAT) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_public_key_token(token: str) -> Result<(), i32> {
+    if token.is_empty() { return .Ok(()) }
+    if token.len() != 16u64 { return .Err(E_BAD_FORMAT) }
+    for i in 0u64..16u64 {
+        if !is_ascii_hexdigit(token.byte(i)) { return .Err(E_BAD_FORMAT) }
+    }
+    .Ok(())
+}
+
+priv fn validate_processor_architecture(arch: str) -> Result<(), i32> {
+    if eq_ascii_ci(arch, "MSIL")
+        || eq_ascii_ci(arch, "x86")
+        || eq_ascii_ci(arch, "IA64")
+        || eq_ascii_ci(arch, "AMD64")
+    {
+        .Ok(())
+    } else {
+        .Err(E_BAD_FORMAT)
+    }
+}
+
+/// Parse `Name,Major.Minor.Build.Revision,Culture,PublicKeyToken[,ProcessorArchitecture]`
+/// and return the verified assembly simple name.
+pub fn parse_custom_display_name(display_name: str) -> Result<str, i32> {
+    let parts = display_name.split(",")
+    if parts.len() != 4u64 && parts.len() != 5u64 {
+        return .Err(E_BAD_FORMAT)
+    }
+    let name = parts[0u64]
+    if validate_simple_name(name) is .Err(e) { return .Err(e) }
+    if validate_version(parts[1u64]) is .Err(e) { return .Err(e) }
+    if validate_culture(parts[2u64]) is .Err(e) { return .Err(e) }
+    if validate_public_key_token(parts[3u64]) is .Err(e) { return .Err(e) }
+    if parts.len() == 5u64 {
+        if validate_processor_architecture(parts[4u64]) is .Err(e) { return .Err(e) }
+    }
+    .Ok(name.clone())
+}
+
+priv fn validate_url_segment(segment: str) -> Result<(), i32> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return .Err(E_BAD_FORMAT)
+    }
+    let first = segment.byte(0u64)
+    let last = segment.byte(segment.len() - 1u64)
+    if first == ' ' || last == ' ' || last == '.' {
+        return .Err(E_BAD_FORMAT)
+    }
+    for i in 0u64..segment.len() {
+        let b = segment.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != ' ' {
+            return .Err(E_BAD_FORMAT)
+        }
+    }
+    if is_windows_reserved_device_name(segment) {
+        return .Err(E_BAD_FORMAT)
+    }
+    .Ok(())
+}
+
+priv fn validate_codebase_url(url: str) -> Result<(), i32> {
+    if url.len() <= 11u64 { return .Err(E_BAD_FORMAT) }
+    if !eq_ascii_ci(str_slice(url, 0u64, 8u64), "file:///") { return .Err(E_BAD_FORMAT) }
+    if !is_ascii_alpha(url.byte(8u64)) || url.byte(9u64) != ':' || url.byte(10u64) != '/' {
+        return .Err(E_BAD_FORMAT)
+    }
+    let rest = str_slice(url, 11u64, url.len())
+    let segs = rest.split("/")
+    for i in 0u64..segs.len() {
+        if validate_url_segment(segs[i]) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn decode_printable_ascii_units(units: [u16], start: u64, end: u64) -> Result<str, i32> {
+    let len = if end > start { end - start } else { 0u64 }
+    if len == 0u64 || len > SHADOW_MAX_ENTRY_WCHARS { return .Err(E_BAD_FORMAT) }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in start..end {
+        let u = units[i]
+        if u < 0x20u16 || u > 0x7Eu16 { return .Err(E_BAD_FORMAT) }
+        out.push_byte(u.to_u8())
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    let .Ok(s) = (try std.text.from_utf8(raw)) else { return .Err(E_BAD_FORMAT) }
+    .Ok(move s)
+}
+
+priv fn parse_metadata_strings(metadata: [u8]) -> Result<StrPair, i32> {
+    let n = metadata.len()
+    if n == 0u64 || n > SHADOW_MAX_METADATA_BYTES || (n % 2u64) != 0u64 {
+        return .Err(E_BAD_FORMAT)
+    }
+    let ucount = n / 2u64
+    let units: Vec<u16> = Vec.with_capacity(ucount)
+    for i in 0u64..ucount {
+        units.push(std.bytes.load_u16_le(metadata, i * 2u64))
+    }
+    if units[0u64] == 0xFEFFu16 || units[0u64] == 0xFFFEu16 {
+        return .Err(E_BAD_FORMAT)
+    }
+    let first_nul = ucount
+    for i in 0u64..ucount {
+        if units[i] == 0u16 { first_nul = i; break }
+    }
+    if first_nul == ucount { return .Err(E_BAD_FORMAT) }
+    let second_start = first_nul + 1u64
+    let second_nul = ucount
+    for i in second_start..ucount {
+        if units[i] == 0u16 { second_nul = i; break }
+    }
+    if second_nul == ucount || second_nul + 1u64 != ucount {
+        return .Err(E_BAD_FORMAT)
+    }
+    let display_name = match decode_printable_ascii_units(units, 0u64, first_nul) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let codebase_url = match decode_printable_ascii_units(units, second_start, second_nul) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    .Ok(StrPair { key: move display_name, value: move codebase_url })
+}
+
+priv fn compute_parent_hash(
+    app_dir: str,
+    codebase_url: str,
+) -> Result<str, i32> needs { MscorwksExtHost } {
+    let .Some(combined) = checked_add64(app_dir.len(), codebase_url.len()) else {
+        return .Err(E_BAD_FORMAT)
+    }
+    let .Some(total_wchars) = checked_add64(combined, 1u64) else { return .Err(E_BAD_FORMAT) }
+    let .Some(byte_len) = checked_mul64(total_wchars, 2u64) else { return .Err(E_BAD_FORMAT) }
+    let utf16le = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..app_dir.len() {
+        utf16le.push_byte(ascii_lower_byte(app_dir.byte(i)))
+        utf16le.push_byte(0u8)
+    }
+    for i in 0u64..codebase_url.len() {
+        utf16le.push_byte(ascii_lower_byte(codebase_url.byte(i)))
+        utf16le.push_byte(0u8)
+    }
+    utf16le.push_byte(0u8)
+    utf16le.push_byte(0u8)
+    let raw = std.bytes.Bytes.into_vec(move utf16le)
+    let .Some(digest) = MscorwksExtHost.sha1_digest(raw) else { return .Err(E_NOTIMPL) }
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u64..4u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(hex_chars.byte((b >> 4u64) & 0xFu64))
+        out.push_byte(hex_chars.byte(b & 0xFu64))
+    }
+    let hraw = std.bytes.Bytes.into_vec(move out)
+    let .Ok(hs) = (try std.text.from_utf8(hraw)) else { return .Err(E_BAD_FORMAT) }
+    .Ok(move hs)
+}
+
+/// Validate a Fusion download/shadow-copy cache entry's directory components and
+/// `__AssemblyInfo__.ini` bytes. Returns the verified simple assembly name and
+/// whether `parent` matches the `GetDLParentDir` SHA-1 prefix.
+pub fn shadow_entry(
+    app_dir: str,
+    parent: str,
+    leaf: str,
+    metadata: [u8],
+) -> Result<ShadowEntryResult, i32> needs { MscorwksExtHost } {
+    if app_dir.is_empty() || app_dir.len() > SHADOW_MAX_HASH_INPUT_WCHARS {
+        return .Err(E_BAD_FORMAT)
+    }
+    for i in 0u64..app_dir.len() {
+        if !is_printable_ascii(app_dir.byte(i)) { return .Err(E_BAD_FORMAT) }
+    }
+    if parent.len() != 8u64 { return .Err(E_BAD_FORMAT) }
+    for i in 0u64..8u64 {
+        if !is_ascii_hexdigit(parent.byte(i)) { return .Err(E_BAD_FORMAT) }
+    }
+    if leaf.len() != 17u64 || leaf.byte(8u64) != '_' { return .Err(E_BAD_FORMAT) }
+    for i in 0u64..8u64 {
+        if !is_ascii_hexdigit(leaf.byte(i)) { return .Err(E_BAD_FORMAT) }
+        if !is_ascii_hexdigit(leaf.byte(9u64 + i)) { return .Err(E_BAD_FORMAT) }
+    }
+    let pair = match parse_metadata_strings(metadata) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let simple_name = match parse_custom_display_name(pair.key) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if validate_codebase_url(pair.value) is .Err(e) { return .Err(e) }
+    let .Some(combined_len) = checked_add64(app_dir.len(), pair.value.len()) else {
+        return .Err(E_BAD_FORMAT)
+    }
+    if combined_len > SHADOW_MAX_HASH_INPUT_WCHARS { return .Err(E_BAD_FORMAT) }
+    let expected = match compute_parent_hash(app_dir, pair.value) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    .Ok(ShadowEntryResult {
+        simple_name: move simple_name
+        matches_hash: eq_ascii_ci(parent, expected)
+    })
+}
+
+priv fn shadow_component(name: str) -> bool {
+    if name.is_empty() { return false }
+    let last = name.byte(name.len() - 1u64)
+    if last == '.' || last == ' ' { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != ' ' && b != '_' && b != '-' && b != '(' && b != ')' {
+            return false
+        }
+    }
+    !is_windows_reserved_device_name(name)
+}
+
+priv fn shadow_app_directory(base: str, app: str) -> Result<str, i32> needs { MscorwksExtHost } {
+    let trimmed = if !base.is_empty() && base.byte(base.len() - 1u64) == '\\' {
+        str_slice(base, 0u64, base.len() - 1u64)
+    } else {
+        base.clone()
+    }
+    if trimmed.len() < 3u64 { return .Err(E_INVALIDARG) }
+    let drive = trimmed.byte(0u64)
+    if !is_ascii_alpha(drive) || ascii_lower_byte(drive) == 'z' { return .Err(E_INVALIDARG) }
+    if trimmed.byte(1u64) != ':' || trimmed.byte(2u64) != '\\' { return .Err(E_INVALIDARG) }
+    let tail = str_slice(trimmed, 3u64, trimmed.len())
+    let segs = tail.split("\\")
+    for i in 0u64..segs.len() {
+        if !shadow_component(segs[i]) { return .Err(E_INVALIDARG) }
+    }
+    if !shadow_component(app) { return .Err(E_INVALIDARG) }
+    let dir = match cache_directory(base, app) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    match MscorwksExtHost.guest_dos_target(dir) {
+        .Found(target) => {
+            if !eq_ascii_ci(target, dir) { return .Err(E_INVALIDARG) }
+            .Ok(move dir)
+        }
+        .NotFound => .Err(E_INVALIDARG)
+        .Unavailable => .Err(E_NOTIMPL)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SweepEntryOut {
+    hr: i32
+    changed: bool
+    budget: u64
+}
+
+priv fn sweep_entry(
+    app: str,
+    hash: str,
+    parent_h: u64,
+    leaf: str,
+    budget_in: u64,
+) -> SweepEntryOut needs { MscorwksExtHost } {
+    let child_res = MscorwksExtHost.shadow_dir_child(parent_h, leaf)
+    if child_res.win32_err != 0u32 {
+        return SweepEntryOut { hr: win32_hr_plain(child_res.win32_err), changed: false, budget: budget_in }
+    }
+    let dir_h = child_res.handle
+    let ent_res = MscorwksExtHost.shadow_dir_entries(dir_h, budget_in)
+    if ent_res.win32_err != 0u32 {
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: win32_hr_plain(ent_res.win32_err), changed: false, budget: ent_res.remaining_budget }
+    }
+    let budget = ent_res.remaining_budget
+    let files = ent_res.entries
+    let info_name: Option<str> = .None
+    for i in 0u64..files.len() {
+        if eq_ascii_ci(files[i], SHADOW_INFO_FILE) {
+            info_name = .Some(files[i].clone())
+            break
+        }
+    }
+    let .Some(info) = info_name else {
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: S_OK, changed: false, budget }
+    }
+    let meta_pin_res = MscorwksExtHost.shadow_dir_pin_child(dir_h, info)
+    if meta_pin_res.win32_err != 0u32 {
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: win32_hr_plain(meta_pin_res.win32_err), changed: false, budget }
+    }
+    let meta_pin = meta_pin_res.handle
+    let read_res = MscorwksExtHost.shadow_pin_read_all(meta_pin, SHADOW_MAX_METADATA_BYTES)
+    if read_res.win32_err == ERROR_NOT_ENOUGH_MEMORY {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: S_OK, changed: false, budget }
+    }
+    if read_res.win32_err != 0u32 {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: win32_hr_plain(read_res.win32_err), changed: false, budget }
+    }
+    let parsed = match shadow_entry(app, hash, leaf, read_res.bytes) {
+        .Ok(r) => r
+        .Err(e) => {
+            MscorwksExtHost.shadow_pin_close(meta_pin)
+            MscorwksExtHost.shadow_dir_close(dir_h)
+            let out_hr = if e == E_BAD_FORMAT { S_OK } else { e }
+            return SweepEntryOut { hr: out_hr, changed: false, budget }
+        }
+    }
+    let payload_name: Option<str> = .None
+    for i in 0u64..files.len() {
+        let f = files[i]
+        if rfind_byte(f, '.') is .Some(dot) {
+            let stem = str_slice(f, 0u64, dot)
+            let ext = str_slice(f, dot + 1u64, f.len())
+            if eq_ascii_ci(stem, parsed.simple_name) && (eq_ascii_ci(ext, "dll") || eq_ascii_ci(ext, "exe")) {
+                payload_name = .Some(f.clone())
+                break
+            }
+        }
+    }
+    let .Some(file) = payload_name else {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: S_OK, changed: false, budget }
+    }
+    if !parsed.matches_hash {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: S_FALSE, changed: false, budget }
+    }
+    if files.len() != 2u64 || !shadow_component(file) {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: E_NOTIMPL, changed: false, budget }
+    }
+    let max_name = if file.len() > SHADOW_INFO_FILE.len() { file.len() } else { SHADOW_INFO_FILE.len() }
+    if app.len() + 14u64 + hash.len() + leaf.len() + max_name + 2u64 >= 260u64 {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: E_INSUFFICIENT_BUFFER, changed: false, budget }
+    }
+    let pay_pin_res = MscorwksExtHost.shadow_dir_pin_child(dir_h, file)
+    if pay_pin_res.win32_err != 0u32 {
+        MscorwksExtHost.shadow_pin_close(meta_pin)
+        MscorwksExtHost.shadow_dir_close(dir_h)
+        return SweepEntryOut { hr: win32_hr_plain(pay_pin_res.win32_err), changed: false, budget }
+    }
+    let retire_err = MscorwksExtHost.shadow_dir_retire_pair(parent_h, dir_h, pay_pin_res.handle, meta_pin)
+    if retire_err != 0u32 {
+        return SweepEntryOut { hr: win32_hr_plain(retire_err), changed: false, budget }
+    }
+    SweepEntryOut { hr: S_OK, changed: true, budget }
+}
+
+priv fn shadow_sweep(base: str, app: str) -> i32 needs { MscorwksExtHost } {
+    let dir = match shadow_app_directory(base, app) {
+        .Ok(d) => d
+        .Err(e) => return e
+    }
+    let root = match MscorwksExtHost.fixed_mount_root(base) {
+        .Found(r) => r
+        .NotFound => return E_INVALIDARG
+        .Unavailable => return E_NOTIMPL
+    }
+    let cache = "$dir\\assembly\\dl3"
+    let dl3_res = MscorwksExtHost.shadow_dir_open(cache, root)
+    if dl3_res.win32_err == ERROR_FILE_NOT_FOUND || dl3_res.win32_err == ERROR_PATH_NOT_FOUND {
+        return S_OK
+    }
+    if dl3_res.win32_err != 0u32 {
+        return win32_hr_plain(dl3_res.win32_err)
+    }
+    let dl3_h = dl3_res.handle
+    let top_res = MscorwksExtHost.shadow_dir_entries(dl3_h, 4096u64)
+    if top_res.win32_err != 0u32 {
+        MscorwksExtHost.shadow_dir_close(dl3_h)
+        return win32_hr_plain(top_res.win32_err)
+    }
+    let budget = top_res.remaining_budget
+    let hashes = top_res.entries
+    let pending = false
+    for i in 0u64..hashes.len() {
+        let hash = hashes[i]
+        if hash.len() != 8u64 { continue }
+        let hex_ok = for j in 0u64..8u64 {
+            if !is_ascii_hexdigit(hash.byte(j)) { break false }
+        } else {
+            true
+        }
+        if !hex_ok { continue }
+        let parent_res = MscorwksExtHost.shadow_dir_child(dl3_h, hash)
+        if parent_res.win32_err != 0u32 {
+            MscorwksExtHost.shadow_dir_close(dl3_h)
+            return win32_hr_plain(parent_res.win32_err)
+        }
+        let parent_h = parent_res.handle
+        let leaves_res = MscorwksExtHost.shadow_dir_entries(parent_h, budget)
+        if leaves_res.win32_err != 0u32 {
+            MscorwksExtHost.shadow_dir_close(parent_h)
+            MscorwksExtHost.shadow_dir_close(dl3_h)
+            return win32_hr_plain(leaves_res.win32_err)
+        }
+        budget = leaves_res.remaining_budget
+        let leaves = leaves_res.entries
+        let removed = false
+        for j in 0u64..leaves.len() {
+            let leaf = leaves[j]
+            if !shadow_component(leaf) || leaf.len() < 17u64 || leaf.len() > 23u64 || leaf.byte(8u64) != '_' {
+                continue
+            }
+            let r = sweep_entry(dir, hash, parent_h, leaf, budget)
+            budget = r.budget
+            if r.hr == S_OK {
+                if r.changed { removed = true }
+            } else if r.hr == win32_hr_plain(ERROR_SHARING_VIOLATION)
+                || r.hr == win32_hr_plain(ERROR_ACCESS_DENIED)
+                || r.hr == win32_hr_plain(ERROR_WRITE_PROTECT)
+            {
+                pending = true
+            } else {
+                MscorwksExtHost.shadow_dir_close(parent_h)
+                MscorwksExtHost.shadow_dir_close(dl3_h)
+                return r.hr
+            }
+        }
+        if removed {
+            let _ = MscorwksExtHost.shadow_dir_prune_empty(parent_h)
+        }
+        MscorwksExtHost.shadow_dir_close(parent_h)
+    }
+    MscorwksExtHost.shadow_dir_close(dl3_h)
+    if pending { S_FALSE } else { S_OK }
+}
+
+priv fn fn_delete_shadow_cache(
+    base_va: u64,
+    app_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if MscorwksExtHost.shadow_heap_on() { return E_NOTIMPL }
+    let base = match read_wide_argument(base_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    let app = match read_wide_argument(app_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    shadow_sweep(base, app)
+}

@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/clr53.rs (lines 2709..3693).
+
+/// `CreateActContext`, `CreateActContextInternal`, `IEnumDefinitionIdentity` (7),
+/// and `IActContext` (21).
+namespace win32_mscorwks_ext
+
+priv const ACTCTX_FLAG_CUSTOM_STORE_LIST: u32 = 0x01u32
+priv const ACTCTX_FLAG_CULTURE_LIST: u32 = 0x02u32
+priv const ACTCTX_FLAG_PROC_ARCH_LIST: u32 = 0x04u32
+priv const ACTCTX_FLAG_PROC_ARCH: u32 = 0x08u32
+priv const ACTCTX_FLAG_SOURCE: u32 = 0x10u32
+priv const ACTCTX_FLAG_COMPONENT_STORE_TYPE: u32 = 0x20u32
+priv const ACTCTX_FLAG_ALL: u32 = 0x3Fu32
+
+priv const ACTCTX_SOURCE_DEFINITION: u32 = 1u32
+priv const ACTCTX_SOURCE_REFERENCE: u32 = 2u32
+
+priv struct ActCtxComponent {
+    id_va: u64
+    parsed: ParsedIdentity
+}
+
+priv struct ActContextObj {
+    refs: u32
+    base_va: u64
+    app_id_va: u64
+    app_base_path: Option<str>
+    custom_store_list: Option<str>
+    culture_list: Option<str>
+    proc_arch_list: Option<str>
+    components: Vec<ActCtxComponent>
+    running_state: u32
+    ever_ran: bool
+    prepared: bool
+}
+
+priv struct ActEnumDefObj {
+    refs: u32
+    base_va: u64
+    items: Vec<u64>
+    pos: u64
+}
+
+priv fn alloc_act_enum_def(
+    mut state: MscorwksExtState,
+    move items: Vec<u64>,
+    pos: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ACT_ENUM_DEF, id, [VT_ACT_ENUM_DEF_BASE]) else {
+        return .None
+    }
+    state.act_enums.insert(id, ActEnumDefObj { refs: 1u32, base_va, items: move items, pos })
+    .Some(base_va)
+}
+
+priv fn dispatch_act_enum_def(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_IENUM_DEFINITION_IDENTITY {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(o) = state.act_enums.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.act_enums.insert(id, ActEnumDefObj {
+                refs: sat_add32(o.refs, 1u32), base_va: o.base_va, items: o.items, pos: o.pos
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else { return 0u64 }
+            let .Some(o) = state.act_enums.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            state.act_enums.insert(id, ActEnumDefObj {
+                refs: next, base_va: o.base_va, items: o.items, pos: o.pos
+            })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else { return 0u64 }
+            let .Some(o) = state.act_enums.remove(id) else { return 0u64 }
+            if o.refs > 1u32 {
+                let next = o.refs - 1u32
+                state.act_enums.insert(id, ActEnumDefObj {
+                    refs: next, base_va: o.base_va, items: o.items, pos: o.pos
+                })
+                return next.to_u64()
+            }
+            free_com_faces(mut state, o.base_va, 1u64)
+            for i in 0u64..o.items.len() { com_release(mut state, o.items[i]) }
+            0u64
+        }
+        3u64 => {
+            let celt = a.rdx
+            let rg_out = a.r8
+            let pcelt_written = a.r9
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if write_out_u64(pcelt_written, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            if celt > 0u64 {
+                let .Some(bytes) = checked_mul64(celt, 8u64) else { return hr_ret(E_INVALIDARG) }
+                if !writable_ptr(rg_out, bytes) { return hr_ret(E_POINTER) }
+            }
+            let written: u64 = 0u64
+            while written < celt {
+                let next_item: Option<u64> = match state.act_enums.get_view(id) {
+                    .Some(o) => if o.pos < o.items.len() { .Some(o.items[o.pos]) } else { .None }
+                    .None => .None
+                }
+                let .Some(iv) = next_item else { break }
+                if com_add_ref(mut state, iv) is .Err(hr) { return hr_ret(hr) }
+                guest_wr_u64(rg_out + written * 8u64, iv)
+                let .Some(o) = state.act_enums.remove(id) else { break }
+                state.act_enums.insert(id, ActEnumDefObj {
+                    refs: o.refs, base_va: o.base_va, items: o.items, pos: o.pos + 1u64
+                })
+                written += 1u64
+            }
+            guest_wr_u64(pcelt_written, written)
+            hr_ret(if written == celt { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let celt = a.rdx
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.act_enums.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let total = o.items.len()
+            let rem = if total > o.pos { total - o.pos } else { 0u64 }
+            let ok = celt <= rem
+            let new_pos = if ok { o.pos + celt } else { total }
+            state.act_enums.insert(id, ActEnumDefObj {
+                refs: o.refs, base_va: o.base_va, items: o.items, pos: new_pos
+            })
+            hr_ret(if ok { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.act_enums.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.act_enums.insert(id, ActEnumDefObj {
+                refs: o.refs, base_va: o.base_va, items: o.items, pos: 0u64
+            })
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if write_out_u64(a.rdx, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_ENUM_DEF, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let snap: Vec<u64> = []
+            let cur: u64 = 0u64
+            if state.act_enums.get_view(id) is .Some(o) {
+                cur = o.pos
+                for i in 0u64..o.items.len() { snap.push(o.items[i]) }
+            }
+            let cloned: Vec<u64> = Vec.with_capacity(snap.len())
+            for i in 0u64..snap.len() {
+                if com_add_ref(mut state, snap[i]) is .Err(hr) {
+                    for j in 0u64..cloned.len() { com_release(mut state, cloned[j]) }
+                    return hr_ret(hr)
+                }
+                cloned.push(snap[i])
+            }
+            let .Some(va) = alloc_act_enum_def(mut state, move cloned, cur) else {
+                for j in 0u64..snap.len() { com_release(mut state, snap[j]) }
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            guest_wr_u64(a.rdx, va)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn normalize_base_path(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let low = ascii_lower(s)
+    let stripped = if low.starts_with("file:///") {
+        str_slice(s, 8u64, s.len())
+    } else if low.starts_with("file://") {
+        str_slice(s, 7u64, s.len())
+    } else {
+        s
+    }
+    let win_path = stripped.replace("/", "\\")
+    if win_path.is_empty() { return .None }
+    if win_path.byte(win_path.len() - 1u64) == '\\' {
+        return .Some(move win_path)
+    }
+    if rfind_byte(win_path, '\\') is .Some(sep) {
+        let leaf = str_slice(win_path, sep + 1u64, win_path.len())
+        if leaf.contains(".") {
+            return .Some(str_slice(win_path, 0u64, sep + 1u64))
+        }
+    }
+    .Some("$win_path\\")
+}
+
+priv fn act_enum_empty_cats(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    flags: u32,
+    riid_va: u64,
+    pp_enum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(pp_enum, 0u64) != S_OK { return E_POINTER }
+    if lookup_face_exact(state, this_va, KIND_ACT_CTX, 0u32).is_none() || flags != 0u32 {
+        return E_INVALIDARG
+    }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if iid != IID_IUNKNOWN && iid != IID_IENUM_UNKNOWN { return E_NOINTERFACE }
+    let .Some(en_va) = alloc_enum_unknown(mut state, [], 0u64) else { return E_OUTOFMEMORY }
+    guest_wr_u64(pp_enum, en_va)
+    S_OK
+}
+
+priv fn act_find_components_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    flags: u32,
+    count: u64,
+    p_ids: u64,
+    p_indices: u64,
+    p_disps: u64,
+    expected_iid: port_bytes.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_ACT_CTX, 0u32) else {
+        return E_INVALIDARG
+    }
+    if flags != 0u32 { return E_INVALIDARG }
+    if count == 0u64 { return S_OK }
+    let .Some(id_bytes) = checked_mul64(count, 8u64) else { return E_INVALIDARG }
+    let .Some(disp_bytes) = checked_mul64(count, 4u64) else { return E_INVALIDARG }
+    if !readable_ptr(p_ids, id_bytes) || !writable_ptr(p_indices, id_bytes) || !writable_ptr(p_disps, disp_bytes) {
+        return E_POINTER
+    }
+    for i in 0u64..count {
+        let id_ptr = guest_rd_u64(p_ids + i * 8u64) ?? 0u64
+        let query = match read_identity_via_com(mut state, id_ptr, expected_iid) {
+            .Ok(q) => q
+            .Err(hr) => return hr
+        }
+        let found: Option<u64> = .None
+        if state.act_ctxs.get_view(id) is .Some(o) {
+            for j in 0u64..o.components.len() {
+                if identity_matches_ref(o.components[j].parsed, query) {
+                    found = .Some(j)
+                    break
+                }
+            }
+        }
+        if found is .Some(idx) {
+            guest_wr_u64(p_indices + i * 8u64, idx)
+            guest_wr_u32(p_disps + i * 4u64, 1u32)
+        } else {
+            guest_wr_u64(p_indices + i * 8u64, 0u64)
+            guest_wr_u32(p_disps + i * 4u64, 0u32)
+        }
+    }
+    S_OK
+}
+
+priv fn act_reinsert(
+    mut state: MscorwksExtState,
+    id: u32,
+    refs: u32,
+    move o: ActContextObj,
+    running_state: u32,
+    ever_ran: bool,
+    prepared: bool,
+) {
+    state.act_ctxs.insert(id, ActContextObj {
+        refs, base_va: o.base_va, app_id_va: o.app_id_va,
+        app_base_path: o.app_base_path, custom_store_list: o.custom_store_list,
+        culture_list: o.culture_list, proc_arch_list: o.proc_arch_list,
+        components: o.components, running_state, ever_ran, prepared
+    })
+}
+
+priv fn dispatch_act_ctx(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_IACT_CONTEXT { return hr_ret(E_NOINTERFACE) }
+            let .Some(o) = state.act_ctxs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let rs = o.running_state
+            let er = o.ever_ran
+            let pr = o.prepared
+            act_reinsert(mut state, id, sat_add32(o.refs, 1u32), move o, rs, er, pr)
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else { return 0u64 }
+            let .Some(o) = state.act_ctxs.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            let rs = o.running_state
+            let er = o.ever_ran
+            let pr = o.prepared
+            act_reinsert(mut state, id, next, move o, rs, er, pr)
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else { return 0u64 }
+            let .Some(o) = state.act_ctxs.remove(id) else { return 0u64 }
+            if o.refs > 1u32 {
+                let next = o.refs - 1u32
+                let rs = o.running_state
+                let er = o.ever_ran
+                let pr = o.prepared
+                act_reinsert(mut state, id, next, move o, rs, er, pr)
+                return next.to_u64()
+            }
+            free_com_faces(mut state, o.base_va, 1u64)
+            if o.app_id_va != 0u64 { com_release(mut state, o.app_id_va) }
+            for i in 0u64..o.components.len() { com_release(mut state, o.components[i].id_va) }
+            0u64
+        }
+        3u64 => {
+            if write_out_u64(a.rdx, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let app_va = match state.act_ctxs.get_view(id) {
+                .Some(o) => o.app_id_va
+                .None => 0u64
+            }
+            if app_va == 0u64 { return hr_ret(E_NOT_FOUND) }
+            if com_add_ref(mut state, app_va) is .Err(hr) { return hr_ret(hr) }
+            guest_wr_u64(a.rdx, app_va)
+            hr_ret(S_OK)
+        }
+        4u64 => hr_ret(act_enum_empty_cats(mut state, a.rcx, low_u32(a.rdx), a.r9, a.arg(4u64)))
+        5u64 | 6u64 => hr_ret(act_enum_empty_cats(mut state, a.rcx, low_u32(a.rdx), a.arg(4u64), a.arg(5u64)))
+        7u64 => {
+            let out_va = a.arg(4u64)
+            if write_out_u64(out_va, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let culture = match read_wide_optional(a.r8) {
+                .Ok(c) => c
+                .Err(hr) => return hr_ret(hr)
+            }
+            let pattern = match read_wide_required(a.r9) {
+                .Ok(p) => p
+                .Err(hr) => return hr_ret(hr)
+            }
+            let fallback_cult: Option<str> = match state.act_ctxs.get_view(id) {
+                .Some(o) => clone_opt_str(o.culture_list)
+                .None => .None
+            }
+            let eff = match culture {
+                .Some(c) => c
+                .None => fallback_cult ?? "en-US"
+            }
+            let r1 = pattern.replace("$(runtime.windows)", "C:\\Windows")
+            let r2 = r1.replace("$(runtime.system32)", "C:\\Windows\\System32")
+            let r3 = r2.replace("$(runtime.culture)", eff)
+            hr_ret(write_cotask_wide_out(mut state, out_va, .Some(move r3)))
+        }
+        8u64 => {
+            if lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32).is_none() || low_u32(a.rdx) != 0u32 {
+                return hr_ret(E_INVALIDARG)
+            }
+            let count = low_u32(a.r9).to_u64()
+            if count == 0u64 { return hr_ret(S_OK) }
+            let p_src = a.arg(4u64)
+            let p_dst = a.arg(5u64)
+            let .Some(bytes) = checked_mul64(count, 8u64) else { return hr_ret(E_INVALIDARG) }
+            if !readable_ptr(p_src, bytes) || !writable_ptr(p_dst, bytes) { return hr_ret(E_POINTER) }
+            for i in 0u64..count {
+                let s = match read_wide_required(guest_rd_u64(p_src + i * 8u64) ?? 0u64) {
+                    .Ok(v) => v
+                    .Err(hr) => return hr_ret(hr)
+                }
+                match alloc_cotask_wide(mut state, s) {
+                    .Ok(w) => guest_wr_u64(p_dst + i * 8u64, w)
+                    .Err(hr) => return hr_ret(hr)
+                }
+            }
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let c_props = a.r8
+            if c_props == 0u64 { return hr_ret(S_OK) }
+            let p_names = a.r9
+            let p_values = a.arg(4u64)
+            let p_indices = a.arg(5u64)
+            let .Some(bytes) = checked_mul64(c_props, 8u64) else { return hr_ret(E_INVALIDARG) }
+            if !readable_ptr(p_names, bytes) || !writable_ptr(p_values, bytes) {
+                return hr_ret(E_POINTER)
+            }
+            if p_indices != 0u64 && !writable_ptr(p_indices, bytes) { return hr_ret(E_POINTER) }
+            let (bp, cs, cl, pa) = match state.act_ctxs.get_view(id) {
+                .Some(o) => (
+                    clone_opt_str(o.app_base_path), clone_opt_str(o.custom_store_list),
+                    clone_opt_str(o.culture_list), clone_opt_str(o.proc_arch_list),
+                )
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            for i in 0u64..c_props {
+                let nm = match read_wide_required(guest_rd_u64(p_names + i * 8u64) ?? 0u64) {
+                    .Ok(n) => ascii_lower(n)
+                    .Err(hr) => return hr_ret(hr)
+                }
+                let val: Option<str> = if nm == "applicationbasepath" {
+                    clone_opt_str(bp)
+                } else if nm == "customstorelist" {
+                    clone_opt_str(cs)
+                } else if nm == "culturefallbacklist" || nm == "culture" {
+                    clone_opt_str(cl)
+                } else if nm == "processorarchitecturelist" {
+                    clone_opt_str(pa)
+                } else {
+                    .None
+                }
+                if val is .Some(v) {
+                    match alloc_cotask_wide(mut state, v) {
+                        .Ok(w) => guest_wr_u64(p_values + i * 8u64, w)
+                        .Err(hr) => return hr_ret(hr)
+                    }
+                } else {
+                    guest_wr_u64(p_values + i * 8u64, 0u64)
+                }
+                if p_indices != 0u64 { guest_wr_u64(p_indices + i * 8u64, 0u64) }
+            }
+            hr_ret(S_OK)
+        }
+        10u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let bp: Option<str> = match state.act_ctxs.get_view(id) {
+                .Some(o) => clone_opt_str(o.app_base_path)
+                .None => .None
+            }
+            let .Some(base) = bp else { return hr_ret(E_NOT_FOUND) }
+            hr_ret(write_cotask_wide_out(mut state, a.r8, .Some(base)))
+        }
+        11u64 => {
+            let pp_manifest = a.arg(4u64)
+            if write_out_u64(pp_manifest, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 || a.r8 == 0u64 { return hr_ret(E_INVALIDARG) }
+            if read_guid_checked(a.r9) is .Err(_) { return hr_ret(E_POINTER) }
+            let bp: Option<str> = match state.act_ctxs.get_view(id) {
+                .Some(o) => clone_opt_str(o.app_base_path)
+                .None => .None
+            }
+            let .Some(base) = bp else { return hr_ret(E_NOT_FOUND) }
+            let parsed = match read_identity_via_com(mut state, a.r8, IID_IDEFINITION_IDENTITY) {
+                .Ok(p) => p
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(name) = identity_get(parsed, "name") else { return hr_ret(E_INVALIDARG) }
+            let bt = trim_end_slashes(base)
+            let cands: [str; 3] = [
+                "$bt\\$name.manifest",
+                "$bt\\$name.exe.manifest",
+                "$bt\\$name.dll.manifest",
+            ]
+            for i in 0u64..3u64 {
+                if read_guest_file_checked(cands[i], MAX_MANIFEST_BYTES) is .Ok(bytes) {
+                    return hr_ret(create_cms_from_bytes(
+                        mut state, bytes, .Some(cands[i].clone()), 0u64, a.r9, pp_manifest,
+                    ))
+                }
+            }
+            hr_ret(E_NOT_FOUND)
+        }
+        12u64 => {
+            if write_out_u64(a.r9, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 || a.r8 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let bp: Option<str> = match state.act_ctxs.get_view(id) {
+                .Some(o) => clone_opt_str(o.app_base_path)
+                .None => .None
+            }
+            let .Some(base) = bp else { return hr_ret(E_NOT_FOUND) }
+            let parsed = match read_identity_via_com(mut state, a.r8, IID_IDEFINITION_IDENTITY) {
+                .Ok(p) => p
+                .Err(hr) => return hr_ret(hr)
+            }
+            let matched = match state.act_ctxs.get_view(id) {
+                .Some(o) => {
+                    if o.components.is_empty() {
+                        true
+                    } else {
+                        for i in 0u64..o.components.len() {
+                            if identity_matches_ref(o.components[i].parsed, parsed) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+                .None => false
+            }
+            if !matched { return hr_ret(E_NOT_FOUND) }
+            hr_ret(write_cotask_wide_out(mut state, a.r9, .Some(base)))
+        }
+        13u64 => {
+            if write_out_u64(a.r9, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 || a.r8 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let query = match read_identity_via_com(mut state, a.r8, IID_IREFERENCE_IDENTITY) {
+                .Ok(q) => q
+                .Err(hr) => return hr_ret(hr)
+            }
+            let found_va: u64 = 0u64
+            if state.act_ctxs.get_view(id) is .Some(o) {
+                for i in 0u64..o.components.len() {
+                    if identity_matches_ref(o.components[i].parsed, query) {
+                        found_va = o.components[i].id_va
+                        break
+                    }
+                }
+            }
+            if found_va == 0u64 { return hr_ret(E_NOT_FOUND) }
+            if com_add_ref(mut state, found_va) is .Err(hr) { return hr_ret(hr) }
+            guest_wr_u64(a.r9, found_va)
+            hr_ret(S_OK)
+        }
+        14u64 => {
+            if write_out_u64(a.r9, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            hr_ret(E_NOTIMPL)
+        }
+        15u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let snap: Vec<u64> = []
+            if state.act_ctxs.get_view(id) is .Some(o) {
+                for i in 0u64..o.components.len() { snap.push(o.components[i].id_va) }
+            }
+            let items: Vec<u64> = Vec.with_capacity(snap.len())
+            for i in 0u64..snap.len() {
+                if com_add_ref(mut state, snap[i]) is .Err(hr) {
+                    for j in 0u64..items.len() { com_release(mut state, items[j]) }
+                    return hr_ret(hr)
+                }
+                items.push(snap[i])
+            }
+            let .Some(en_va) = alloc_act_enum_def(mut state, move items, 0u64) else {
+                for j in 0u64..snap.len() { com_release(mut state, snap[j]) }
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            guest_wr_u64(a.r8, en_va)
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if a.rdx != 0u64 && !readable_ptr(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+            if a.r8 != 0u64 && !writable_ptr(a.r8, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(o) = state.act_ctxs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let refs = o.refs
+            let rs = o.running_state
+            let er = o.ever_ran
+            act_reinsert(mut state, id, refs, move o, rs, er, true)
+            hr_ret(S_OK)
+        }
+        17u64 => {
+            if write_out_u32(a.r9, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let ul_state = low_u32(a.r8)
+            if low_u32(a.rdx) != 0u32 || ul_state < 1u32 || ul_state > 3u32 {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.act_ctxs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let prev = o.running_state
+            let ever_ran = o.ever_ran
+            let refs = o.refs
+            let pr = o.prepared
+            let disp: u32 = if prev == ul_state {
+                1u32
+            } else if ul_state == 2u32 {
+                2u32
+            } else if ul_state == 3u32 {
+                if !ever_ran { ever_ran = true; 5u32 } else { 4u32 }
+            } else {
+                1u32
+            }
+            act_reinsert(mut state, id, refs, move o, ul_state, ever_ran, pr)
+            guest_wr_u32(a.r9, disp)
+            hr_ret(S_OK)
+        }
+        18u64 => {
+            let out_va = a.arg(4u64)
+            if write_out_u64(out_va, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ACT_CTX, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) != 0u32 { return hr_ret(E_INVALIDARG) }
+            let bp: Option<str> = match state.act_ctxs.get_view(id) {
+                .Some(o) => clone_opt_str(o.app_base_path)
+                .None => .None
+            }
+            let .Some(base) = bp else { return hr_ret(E_NOT_FOUND) }
+            let bt = trim_end_slashes(base)
+            hr_ret(write_cotask_wide_out(mut state, out_va, .Some("$bt\\State")))
+        }
+        19u64 => hr_ret(act_find_components_common(
+            mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64), IID_IDEFINITION_IDENTITY,
+        ))
+        20u64 => hr_ret(act_find_components_common(
+            mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64), IID_IREFERENCE_IDENTITY,
+        ))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv struct ExtractedAppId {
+    app_id_va: u64
+    codebase: Option<str>
+    components: Vec<ActCtxComponent>
+}
+
+priv fn extract_appid_components(
+    mut state: MscorwksExtState,
+    app_id_raw: u64,
+    expected_iid: port_bytes.Guid,
+) -> Result<ExtractedAppId, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let app_id = match com_qi_checked(mut state, app_id_raw, expected_iid) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let codebase: Option<str> = .None
+    if com_method_target(state, app_id, 5u64) is .Ok(get_cb) {
+        if scratch_alloc(mut state, 8u64) is .Ok(slot_va) {
+            let hr = match call_fn_raw(mut state, get_cb, app_id, slot_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                .Some(v) => u32_to_hr(v)
+                .None => E_NOTIMPL
+            }
+            let cb_w = guest_rd_u64(slot_va) ?? 0u64
+            heap_free_raw(mut state, slot_va)
+            if hr >= 0i32 && cb_w != 0u64 {
+                if read_wide_required(cb_w) is .Ok(s) { codebase = normalize_base_path(s) }
+                task_free(mut state, cb_w)
+            }
+        }
+    }
+    let components: Vec<ActCtxComponent> = []
+    let comp_iid = if expected_iid == IID_IDEFINITION_APP_ID {
+        IID_IDEFINITION_IDENTITY
+    } else {
+        IID_IREFERENCE_IDENTITY
+    }
+    if com_method_target(state, app_id, 7u64) is .Ok(enum_fn) {
+        if scratch_alloc(mut state, 16u64) is .Ok(sc) {
+            let hr = match call_fn_raw(mut state, enum_fn, app_id, sc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                .Some(v) => u32_to_hr(v)
+                .None => E_NOTIMPL
+            }
+            let enum_va = guest_rd_u64(sc) ?? 0u64
+            if hr >= 0i32 && enum_va != 0u64 {
+                if com_method_target(state, enum_va, 3u64) is .Ok(next_fn) {
+                    for _ in 0u64..256u64 {
+                        guest_wr_u64(sc, 0u64)
+                        guest_wr_u64(sc + 8u64, 0u64)
+                        let nhr = match call_fn_raw(
+                            mut state, next_fn, enum_va, 1u64, sc, sc + 8u64, 0u64, 0u64, 0u64, 0u64,
+                        ) {
+                            .Some(v) => u32_to_hr(v)
+                            .None => E_NOTIMPL
+                        }
+                        let item_va = guest_rd_u64(sc) ?? 0u64
+                        let fetched = guest_rd_u64(sc + 8u64) ?? 0u64
+                        if nhr < 0i32 || fetched == 0u64 || item_va == 0u64 { break }
+                        if read_identity_via_com(mut state, item_va, comp_iid) is .Ok(parsed) {
+                            components.push(ActCtxComponent { id_va: item_va, parsed: move parsed })
+                        } else {
+                            com_release(mut state, item_va)
+                        }
+                    }
+                }
+                com_release(mut state, enum_va)
+            }
+            heap_free_raw(mut state, sc)
+        }
+    }
+    .Ok(ExtractedAppId { app_id_va: app_id, codebase: move codebase, components: move components })
+}
+
+priv fn fn_create_act_context(
+    mut state: MscorwksExtState,
+    params_va: u64,
+    pp_act_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(pp_act_ctx, 0u64) != S_OK { return E_POINTER }
+    if params_va == 0u64 { return E_INVALIDARG }
+    if !readable_ptr(params_va, 8u64) { return E_POINTER }
+    let cb_size = guest_rd_u32(params_va).to_u64()
+    let flags = guest_rd_u32(params_va + 4u64)
+    if cb_size < 8u64 || cb_size > 4096u64 || (flags & (ACTCTX_FLAG_ALL ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return E_INVALIDARG
+    }
+    if !readable_ptr(params_va, cb_size) { return E_POINTER }
+
+    let custom_store_list: Option<str> = .None
+    if (flags & ACTCTX_FLAG_CUSTOM_STORE_LIST) != 0u32 {
+        if cb_size < 0x10u64 { return E_INVALIDARG }
+        let p = guest_rd_u64(params_va + 0x08u64) ?? 0u64
+        custom_store_list = match read_wide_optional(p) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+    }
+    let culture_list: Option<str> = .None
+    if (flags & ACTCTX_FLAG_CULTURE_LIST) != 0u32 {
+        if cb_size < 0x18u64 { return E_INVALIDARG }
+        let p = guest_rd_u64(params_va + 0x10u64) ?? 0u64
+        culture_list = match read_wide_optional(p) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+    }
+    let proc_arch_list: Option<str> = .None
+    if (flags & ACTCTX_FLAG_PROC_ARCH_LIST) != 0u32 {
+        if cb_size < 0x20u64 { return E_INVALIDARG }
+        let p = guest_rd_u64(params_va + 0x18u64) ?? 0u64
+        proc_arch_list = match read_wide_optional(p) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+    }
+    if (flags & ACTCTX_FLAG_PROC_ARCH) != 0u32 && cb_size < 0x2Au64 { return E_INVALIDARG }
+    if (flags & ACTCTX_FLAG_COMPONENT_STORE_TYPE) != 0u32 && cb_size < 0x30u64 { return E_INVALIDARG }
+
+    let app_id_va: u64 = 0u64
+    let app_base_path: Option<str> = .None
+    let components: Vec<ActCtxComponent> = []
+
+    if (flags & ACTCTX_FLAG_SOURCE) != 0u32 {
+        if cb_size < 0x28u64 { return E_INVALIDARG }
+        let src_ptr = guest_rd_u64(params_va + 0x20u64) ?? 0u64
+        if src_ptr == 0u64 { return E_INVALIDARG }
+        if !readable_ptr(src_ptr, 0x0Cu64) { return E_POINTER }
+        let src_size = guest_rd_u32(src_ptr).to_u64()
+        let src_flags = guest_rd_u32(src_ptr + 4u64)
+        let src_type = guest_rd_u32(src_ptr + 8u64)
+        if src_size < 0x18u64 || src_size > 4096u64 || src_flags != 0u32 { return E_INVALIDARG }
+        if !readable_ptr(src_ptr, src_size) { return E_POINTER }
+        let expected_iid = if src_type == ACTCTX_SOURCE_DEFINITION {
+            IID_IDEFINITION_APP_ID
+        } else if src_type == ACTCTX_SOURCE_REFERENCE {
+            IID_IREFERENCE_APP_ID
+        } else {
+            return E_INVALIDARG
+        }
+        let data_ptr = guest_rd_u64(src_ptr + 0x10u64) ?? 0u64
+        if data_ptr == 0u64 { return E_INVALIDARG }
+        if !readable_ptr(data_ptr, 0x10u64) { return E_POINTER }
+        let data_size = guest_rd_u32(data_ptr).to_u64()
+        let data_flags = guest_rd_u32(data_ptr + 4u64)
+        let raw_appid = guest_rd_u64(data_ptr + 8u64) ?? 0u64
+        if data_size < 0x10u64 || data_flags != 0u32 || raw_appid == 0u64 { return E_INVALIDARG }
+        match extract_appid_components(mut state, raw_appid, expected_iid) {
+            .Ok(ext) => {
+                app_id_va = ext.app_id_va
+                app_base_path = ext.codebase
+                components = ext.components
+            }
+            .Err(hr) => return hr
+        }
+    }
+
+    if app_base_path.is_none() {
+        if custom_store_list is .Some(store) {
+            let semi = find_byte_from(store, ';', 0u64) ?? store.len()
+            app_base_path = normalize_base_path(str_slice(store, 0u64, semi))
+        }
+    }
+
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ACT_CTX, id, [VT_ACT_CTX_BASE]) else {
+        if app_id_va != 0u64 { com_release(mut state, app_id_va) }
+        for i in 0u64..components.len() { com_release(mut state, components[i].id_va) }
+        return E_OUTOFMEMORY
+    }
+    state.act_ctxs.insert(id, ActContextObj {
+        refs: 1u32, base_va, app_id_va,
+        app_base_path: move app_base_path,
+        custom_store_list: move custom_store_list,
+        culture_list: move culture_list,
+        proc_arch_list: move proc_arch_list,
+        components: move components,
+        running_state: 1u32,
+        ever_ran: false,
+        prepared: false
+    })
+    guest_wr_u64(pp_act_ctx, base_va)
+    S_OK
+}

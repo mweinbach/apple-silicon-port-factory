@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/clr53.rs (lines 429..1231).
+
+/// Pure XML assembly-manifest parser, identity model, `store_manifest` helper
+/// (exposed for sibling `win32-mscorwks-core` `store372`), and COM identity /
+/// `IManifestParseErrorCallback` helpers.
+namespace win32_mscorwks_ext
+
+@derive(Copy, Eq, Show)
+priv struct XmlParseErr {
+    line: u32
+    col: u32
+    cch: u32
+    hr: i32
+}
+
+priv struct ParsedIdentity {
+    /// Sorted by ASCII-lowercased `key` (unique keys, matching `BTreeMap`).
+    attrs: Vec<StrPair>
+}
+
+priv fn identity_empty() -> ParsedIdentity {
+    ParsedIdentity { attrs: [] }
+}
+
+priv fn identity_clone(id: ParsedIdentity) -> ParsedIdentity {
+    let out: Vec<StrPair> = Vec.with_capacity(id.attrs.len())
+    for i in 0u64..id.attrs.len() {
+        out.push(StrPair { key: id.attrs[i].key.clone(), value: id.attrs[i].value.clone() })
+    }
+    ParsedIdentity { attrs: move out }
+}
+
+priv fn identity_insert(mut id: ParsedIdentity, raw_key: str, val: str) {
+    let k = ascii_lower(raw_key)
+    for i in 0u64..id.attrs.len() {
+        if id.attrs[i].key == k {
+            id.attrs[i] = StrPair { key: move k, value: val.clone() }
+            return
+        }
+    }
+    id.attrs.push(StrPair { key: move k, value: val.clone() })
+    // Keep sorted ascending by key (attribute counts are tiny).
+    let n = id.attrs.len()
+    let j = if n > 0u64 { n - 1u64 } else { 0u64 }
+    while j > 0u64 {
+        if id.attrs[j].key < id.attrs[j - 1u64].key {
+            let a = StrPair { key: id.attrs[j - 1u64].key.clone(), value: id.attrs[j - 1u64].value.clone() }
+            let b = StrPair { key: id.attrs[j].key.clone(), value: id.attrs[j].value.clone() }
+            id.attrs[j - 1u64] = move b
+            id.attrs[j] = move a
+            j -= 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn identity_from_xml_attrs(attrs: [StrPair]) -> ParsedIdentity {
+    let id = identity_empty()
+    for i in 0u64..attrs.len() {
+        let local = local_xml_name(attrs[i].key)
+        identity_insert(mut id, local, attrs[i].value)
+    }
+    id
+}
+
+priv fn identity_get(id: ParsedIdentity, key: str) -> Option<str> {
+    let k = ascii_lower(key)
+    for i in 0u64..id.attrs.len() {
+        if id.attrs[i].key == k {
+            return .Some(id.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn identity_display_text(id: ParsedIdentity) -> Option<str> {
+    let .Some(name) = identity_get(id, "name") else { return .None }
+    if name.is_empty() { return .None }
+    let out = name
+    let keys: [str; 6] = ["version", "culture", "language", "publickeytoken", "processorarchitecture", "type"]
+    let labels: [str; 6] = ["Version", "Culture", "Culture", "PublicKeyToken", "ProcessorArchitecture", "Type"]
+    let has_culture = identity_get(id, "culture").is_some()
+    for i in 0u64..6u64 {
+        if i == 2u64 && has_culture { continue }
+        if identity_get(id, keys[i]) is .Some(v) {
+            if !v.is_empty() {
+                let lbl = labels[i]
+                out.push(", $lbl=$v")
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn normalize_culture(c: str) -> str {
+    let low = ascii_lower(c.trim())
+    if low.is_empty() || low == "neutral" { "neutral" } else { low }
+}
+
+priv fn identity_matches_ref(def: ParsedIdentity, reference: ParsedIdentity) -> bool {
+    let .Some(ref_name) = identity_get(reference, "name") else { return false }
+    let .Some(def_name) = identity_get(def, "name") else { return false }
+    if !eq_ascii_ci(def_name, ref_name) { return false }
+    let keys: [str; 4] = ["version", "publickeytoken", "processorarchitecture", "type"]
+    for i in 0u64..4u64 {
+        if identity_get(reference, keys[i]) is .Some(rv) {
+            if !rv.is_empty() && rv != "*" {
+                let .Some(dv) = identity_get(def, keys[i]) else { return false }
+                if !eq_ascii_ci(dv, rv) { return false }
+            }
+        }
+    }
+    let ref_cult: Option<str> = match identity_get(reference, "culture") {
+        .Some(v) => .Some(v)
+        .None => identity_get(reference, "language")
+    }
+    if ref_cult is .Some(rc) {
+        let r_norm = normalize_culture(rc)
+        if !r_norm.is_empty() && r_norm != "*" {
+            let def_cult = match identity_get(def, "culture") {
+                .Some(v) => v
+                .None => identity_get(def, "language") ?? "neutral"
+            }
+            if normalize_culture(def_cult) != r_norm { return false }
+        }
+    }
+    true
+}
+
+priv struct ParsedFileEntry {
+    name: str
+    hash_alg: u32
+    load_from: Option<str>
+    source_path: Option<str>
+    import_path: Option<str>
+    source_name: Option<str>
+    location: Option<str>
+    size: u64
+    group: Option<str>
+    flags: u32
+    writable_type: u32
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn file_entry_clone(f: ParsedFileEntry) -> ParsedFileEntry {
+    ParsedFileEntry {
+        name: f.name.clone()
+        hash_alg: f.hash_alg
+        load_from: clone_opt_str(f.load_from)
+        source_path: clone_opt_str(f.source_path)
+        import_path: clone_opt_str(f.import_path)
+        source_name: clone_opt_str(f.source_name)
+        location: clone_opt_str(f.location)
+        size: f.size
+        group: clone_opt_str(f.group)
+        flags: f.flags
+        writable_type: f.writable_type
+    }
+}
+
+priv struct ParsedAsmRefEntry {
+    identity: ParsedIdentity
+    codebase: Option<str>
+    size: u64
+}
+
+priv struct ParsedEntryPoint {
+    name: str
+    command_file: Option<str>
+    command_params: Option<str>
+    identity: Option<ParsedIdentity>
+}
+
+priv struct ParsedManifest {
+    local_path: Option<str>
+    identity: Option<ParsedIdentity>
+    files: Vec<ParsedFileEntry>
+    asm_refs: Vec<ParsedAsmRefEntry>
+    entry_points: Vec<ParsedEntryPoint>
+    strings: Vec<StrPair>
+    prog_ids: Vec<StrPair>
+    com_classes: Vec<StrPair>
+    clr_surrogates: Vec<StrPair>
+    window_classes: Vec<str>
+    default_perm_set_id: Option<str>
+    requested_exec_level: Option<str>
+    requested_ui_access: bool
+    runtime_image_version: Option<str>
+    content_type: Option<str>
+    manifest_flags: u32
+}
+
+priv fn manifest_empty(local_path: Option<str>) -> ParsedManifest {
+    ParsedManifest {
+        local_path: clone_opt_str(local_path)
+        identity: .None
+        files: []
+        asm_refs: []
+        entry_points: []
+        strings: []
+        prog_ids: []
+        com_classes: []
+        clr_surrogates: []
+        window_classes: []
+        default_perm_set_id: .None
+        requested_exec_level: .None
+        requested_ui_access: false
+        runtime_image_version: .None
+        content_type: .None
+        manifest_flags: 0u32
+    }
+}
+
+priv fn local_xml_name(qname: str) -> str {
+    if rfind_byte(qname, ':') is .Some(pos) {
+        str_slice(qname, pos + 1u64, qname.len())
+    } else {
+        qname.clone()
+    }
+}
+
+priv fn unescape_xml(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        let .Some(amp) = find_byte_from(raw, '&', pos) else {
+            out.push_str(str_slice(raw, pos, n))
+            break
+        }
+        if amp > pos {
+            out.push_str(str_slice(raw, pos, amp))
+        }
+        let .Some(semi) = find_byte_from(raw, ';', amp + 1u64) else {
+            out.push_byte('&')
+            out.push_str(str_slice(raw, amp + 1u64, n))
+            break
+        }
+        let ent = str_slice(raw, amp + 1u64, semi)
+        if ent == "amp" {
+            out.push_byte('&')
+        } else if ent == "lt" {
+            out.push_byte('<')
+        } else if ent == "gt" {
+            out.push_byte('>')
+        } else if ent == "quot" {
+            out.push_byte('"')
+        } else if ent == "apos" {
+            out.push_byte('\'')
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            if parse_hex_u32(str_slice(ent, 2u64, ent.len())) is .Some(cp) {
+                push_utf8_cp(mut out, cp)
+            }
+        } else if ent.starts_with("#") {
+            if parse_dec_u32(str_slice(ent, 1u64, ent.len())) is .Some(cp) {
+                push_utf8_cp(mut out, cp)
+            }
+        } else {
+            out.push_byte('&')
+            out.push_str(ent)
+            out.push_byte(';')
+        }
+        pos = semi + 1u64
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    (try std.text.from_utf8(bytes)).ok() ?? ""
+}
+
+priv fn make_xml_err(text: str, byte_pos: u64, cch: u64) -> XmlParseErr {
+    let lim = if byte_pos > text.len() { text.len() } else { byte_pos }
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    for i in 0u64..lim {
+        let b = text.byte(i)
+        if b == '\n' {
+            line = sat_add32(line, 1u32)
+            col = 1u32
+        } else if b != '\r' {
+            col = sat_add32(col, 1u32)
+        }
+    }
+    let eff_cch = if cch == 0u64 { 1u32 } else if cch > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cch.to_u32() }
+    XmlParseErr { line, col, cch: eff_cch, hr: E_SXS_MANIFEST_PARSE_ERROR }
+}
+
+priv fn parse_hash_alg(s: str) -> u32 {
+    let low = ascii_lower(s.trim())
+    if low == "sha1" || low == "sha-1" || low == "http://www.w3.org/2000/09/xmldsig#sha1" {
+        return 0x8004u32
+    }
+    if low == "sha256" || low == "sha-256" || low == "http://www.w3.org/2000/09/xmldsig#sha256" {
+        return 0x800Cu32
+    }
+    if low == "sha384" || low == "sha-384" { return 0x800Du32 }
+    if low == "sha512" || low == "sha-512" { return 0x800Eu32 }
+    if low == "md5" { return 0x8003u32 }
+    0u32
+}
+
+priv fn parse_xml_attributes(text: str, slice_start: u64, raw: str) -> Result<Vec<StrPair>, XmlParseErr> {
+    let n = raw.len()
+    let i: u64 = 0u64
+    let attrs: Vec<StrPair> = []
+    while i < n {
+        while i < n && is_ascii_ws(raw.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let name_start = i
+        while i < n {
+            let b = raw.byte(i)
+            if is_ascii_ws(b) || b == '=' || b == '/' || b == '>' { break }
+            i += 1u64
+        }
+        if i == name_start { return .Err(make_xml_err(text, slice_start + i, 1u64)) }
+        let attr_name = str_slice(raw, name_start, i)
+        while i < n && is_ascii_ws(raw.byte(i)) { i += 1u64 }
+        if i >= n || raw.byte(i) != '=' {
+            return .Err(make_xml_err(text, slice_start + name_start, attr_name.len()))
+        }
+        i += 1u64
+        while i < n && is_ascii_ws(raw.byte(i)) { i += 1u64 }
+        if i >= n || (raw.byte(i) != '"' && raw.byte(i) != '\'') {
+            return .Err(make_xml_err(text, slice_start + i, 1u64))
+        }
+        let quote = raw.byte(i)
+        i += 1u64
+        let val_start = i
+        while i < n && raw.byte(i) != quote { i += 1u64 }
+        if i >= n { return .Err(make_xml_err(text, slice_start + val_start, 1u64)) }
+        let attr_val = unescape_xml(str_slice(raw, val_start, i))
+        i += 1u64
+        attrs.push(StrPair { key: move attr_name, value: move attr_val })
+    }
+    .Ok(move attrs)
+}
+
+priv fn find_attr(attrs: [StrPair], local: str) -> Option<str> {
+    for i in 0u64..attrs.len() {
+        if eq_ascii_ci(local_xml_name(attrs[i].key), local) {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn slice_starts_with(text: str, pos: u64, pat: str) -> bool {
+    if pos + pat.len() > text.len() { return false }
+    for i in 0u64..pat.len() {
+        if text.byte(pos + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_ascii_ws_range(text: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if !is_ascii_ws(text.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_manifest_xml(text: str, local_path: Option<str>) -> Result<ParsedManifest, XmlParseErr> {
+    let n = text.len()
+    let i: u64 = 0u64
+    let stack: Vec<str> = []
+    let saw_root = false
+    let manifest = manifest_empty(local_path)
+
+    let cur_dep_codebase: Option<str> = .None
+    let cur_dep_size: u64 = 0u64
+    let has_ep = false
+    let ep_name: str = ""
+    let ep_cmd_file: Option<str> = .None
+    let ep_cmd_params: Option<str> = .None
+    let ep_identity: Option<ParsedIdentity> = .None
+    let text_target: u32 = 0u32 // 0=none, 1=windowClass, 2=progid
+    let text_buf = std.bytes.Bytes.new()
+
+    while i < n {
+        let .Some(lt) = find_byte_from(text, '<', i) else {
+            if !stack.is_empty() { return .Err(make_xml_err(text, n, 1u64)) }
+            if !is_ascii_ws_range(text, i, n) { return .Err(make_xml_err(text, i, 1u64)) }
+            break
+        }
+        if text_target != 0u32 {
+            if lt > i { text_buf.push_str(str_slice(text, i, lt)) }
+        } else if stack.is_empty() && !is_ascii_ws_range(text, i, lt) {
+            return .Err(make_xml_err(text, i, 1u64))
+        }
+        i = lt
+
+        if slice_starts_with(text, i, "<!--") {
+            let .Ok(end_pos) = (try text.find_from("-->", i + 4u64)) else {
+                return .Err(make_xml_err(text, i, 4u64))
+            }
+            i = end_pos + 3u64
+            continue
+        }
+        if slice_starts_with(text, i, "<?") {
+            let .Ok(end_pos) = (try text.find_from("?>", i + 2u64)) else {
+                return .Err(make_xml_err(text, i, 2u64))
+            }
+            i = end_pos + 2u64
+            continue
+        }
+        if slice_starts_with(text, i, "<![CDATA[") {
+            let .Ok(end_pos) = (try text.find_from("]]>", i + 9u64)) else {
+                return .Err(make_xml_err(text, i, 9u64))
+            }
+            if text_target != 0u32 && end_pos > i + 9u64 {
+                text_buf.push_str(str_slice(text, i + 9u64, end_pos))
+            }
+            i = end_pos + 3u64
+            continue
+        }
+
+        let j = i + 1u64
+        let in_quote: u8 = 0u8
+        while j < n {
+            let b = text.byte(j)
+            if in_quote != 0u8 {
+                if b == in_quote { in_quote = 0u8 }
+            } else if b == '"' || b == '\'' {
+                in_quote = b
+            } else if b == '>' {
+                break
+            }
+            j += 1u64
+        }
+        if j >= n { return .Err(make_xml_err(text, i, 1u64)) }
+
+        let raw_inner = str_slice(text, i + 1u64, j)
+        let inner_offset = i + 1u64 + trim_ascii_start_off(raw_inner)
+        let inner = raw_inner.trim()
+        i = j + 1u64
+        if inner.is_empty() { return .Err(make_xml_err(text, lt, 2u64)) }
+
+        if inner.byte(0u64) == '/' {
+            let close_name = str_slice(inner, 1u64, inner.len()).trim()
+            let .Ok(open_name) = (try stack.pop()) else {
+                return .Err(make_xml_err(text, lt, close_name.len()))
+            }
+            if open_name != close_name {
+                return .Err(make_xml_err(text, lt, close_name.len()))
+            }
+            let local = local_xml_name(open_name)
+            if text_target != 0u32 {
+                let raw_t = (try text_buf.to_str()).ok() ?? ""
+                let val = unescape_xml(raw_t.trim())
+                text_buf.clear()
+                if !val.is_empty() {
+                    if text_target == 1u32 {
+                        manifest.window_classes.push(move val)
+                    } else if text_target == 2u32 {
+                        manifest.prog_ids.push(StrPair { key: move val, value: "" })
+                    }
+                }
+                text_target = 0u32
+            }
+            if local == "dependentAssembly" {
+                cur_dep_codebase = .None
+                cur_dep_size = 0u64
+            } else if local == "entryPoint" && has_ep {
+                has_ep = false
+                let taken_id = std.mem.replace(mut ep_identity, .None)
+                manifest.entry_points.push(ParsedEntryPoint {
+                    name: ep_name.clone()
+                    command_file: clone_opt_str(ep_cmd_file)
+                    command_params: clone_opt_str(ep_cmd_params)
+                    identity: move taken_id
+                })
+                ep_name = ""
+                ep_cmd_file = .None
+                ep_cmd_params = .None
+            }
+            continue
+        }
+
+        let self_closing = inner.byte(inner.len() - 1u64) == '/'
+        let tag_body = if self_closing {
+            str_slice(inner, 0u64, inner.len() - 1u64).trim()
+        } else {
+            inner.clone()
+        }
+        let split_pos: u64 = 0u64
+        while split_pos < tag_body.len() && !is_ascii_ws(tag_body.byte(split_pos)) {
+            split_pos += 1u64
+        }
+        let tag_qname = str_slice(tag_body, 0u64, split_pos)
+        if tag_qname.is_empty() { return .Err(make_xml_err(text, lt, 1u64)) }
+        for k in 0u64..tag_qname.len() {
+            let b = tag_qname.byte(k)
+            if !is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != ':' {
+                return .Err(make_xml_err(text, lt, tag_qname.len()))
+            }
+        }
+        let attr_raw = str_slice(tag_body, split_pos, tag_body.len())
+        let attrs = match parse_xml_attributes(text, inner_offset + split_pos, attr_raw) {
+            .Ok(a) => a
+            .Err(e) => return .Err(e)
+        }
+        let local = local_xml_name(tag_qname)
+
+        if stack.is_empty() {
+            if saw_root || local != "assembly" {
+                return .Err(make_xml_err(text, lt, tag_qname.len()))
+            }
+            saw_root = true
+            if find_attr(attrs, "manifestVersion") is .Some(ver) {
+                if ver != "1.0" { return .Err(make_xml_err(text, lt, ver.len())) }
+            }
+        }
+
+        let parent_local = if stack.is_empty() {
+            ""
+        } else {
+            local_xml_name(stack[stack.len() - 1u64])
+        }
+
+        if local == "assemblyIdentity" {
+            let id = identity_from_xml_attrs(attrs)
+            let name_ok = match identity_get(id, "name") {
+                .Some(nm) => !nm.is_empty()
+                .None => false
+            }
+            if !name_ok { return .Err(make_xml_err(text, lt, tag_qname.len())) }
+            if parent_local == "assembly" {
+                manifest.identity = .Some(move id)
+            } else if parent_local == "dependentAssembly" {
+                manifest.asm_refs.push(ParsedAsmRefEntry {
+                    identity: move id
+                    codebase: clone_opt_str(cur_dep_codebase)
+                    size: cur_dep_size
+                })
+            } else if parent_local == "entryPoint" && has_ep {
+                if ep_name.is_empty() {
+                    if identity_get(id, "name") is .Some(nm) { ep_name = move nm }
+                }
+                ep_identity = .Some(move id)
+            }
+        } else if local == "dependentAssembly" {
+            cur_dep_codebase = find_attr(attrs, "codebase")
+            cur_dep_size = match find_attr(attrs, "size") {
+                .Some(s) => parse_dec_u64(s) ?? 0u64
+                .None => 0u64
+            }
+        } else if local == "file" {
+            if find_attr(attrs, "name") is .Some(fname) {
+                if !fname.is_empty() {
+                    let alg = match find_attr(attrs, "hashalg") {
+                        .Some(s) => parse_hash_alg(s)
+                        .None => 0u32
+                    }
+                    let fsz = match find_attr(attrs, "size") {
+                        .Some(s) => parse_dec_u64(s) ?? 0u64
+                        .None => 0u64
+                    }
+                    manifest.files.push(ParsedFileEntry {
+                        name: move fname
+                        hash_alg: alg
+                        load_from: find_attr(attrs, "loadFrom")
+                        source_path: find_attr(attrs, "sourcePath")
+                        import_path: find_attr(attrs, "importPath")
+                        source_name: find_attr(attrs, "sourceName")
+                        location: find_attr(attrs, "location")
+                        size: fsz
+                        group: find_attr(attrs, "group")
+                        flags: 0u32
+                        writable_type: 0u32
+                    })
+                }
+            }
+        } else if local == "entryPoint" {
+            let nm = find_attr(attrs, "name") ?? ""
+            if self_closing {
+                manifest.entry_points.push(ParsedEntryPoint {
+                    name: move nm
+                    command_file: .None
+                    command_params: .None
+                    identity: .None
+                })
+            } else {
+                has_ep = true
+                ep_name = move nm
+                ep_cmd_file = .None
+                ep_cmd_params = .None
+                ep_identity = .None
+            }
+        } else if local == "commandLine" && has_ep {
+            let cf = find_attr(attrs, "file")
+            let cp = find_attr(attrs, "parameters")
+            if ep_name.is_empty() {
+                if cf is .Some(f) { ep_name = f.clone() }
+            }
+            ep_cmd_file = move cf
+            ep_cmd_params = move cp
+        } else if local == "string" {
+            if find_attr(attrs, "id") is .Some(sid) {
+                if find_attr(attrs, "value") is .Some(sval) {
+                    manifest.strings.push(StrPair { key: move sid, value: move sval })
+                }
+            }
+        } else if local == "comClass" {
+            if find_attr(attrs, "clsid") is .Some(clsid) {
+                let progid = find_attr(attrs, "progid") ?? ""
+                if !progid.is_empty() {
+                    manifest.prog_ids.push(StrPair { key: progid.clone(), value: clsid.clone() })
+                }
+                manifest.com_classes.push(StrPair { key: move clsid, value: move progid })
+            }
+        } else if local == "clrClass" || local == "clrSurrogate" {
+            if find_attr(attrs, "clsid") is .Some(clsid) {
+                let nm = find_attr(attrs, "name") ?? ""
+                if find_attr(attrs, "runtimeVersion") is .Some(rtv) {
+                    manifest.runtime_image_version = .Some(move rtv)
+                }
+                manifest.clr_surrogates.push(StrPair { key: move clsid, value: move nm })
+            }
+        } else if local == "requestedExecutionLevel" {
+            if find_attr(attrs, "level") is .Some(lvl) {
+                manifest.requested_exec_level = .Some(move lvl)
+            }
+            if find_attr(attrs, "uiAccess") is .Some(ui) {
+                manifest.requested_ui_access = eq_ascii_ci(ui, "true")
+            }
+        } else if local == "defaultAssemblyRequest" {
+            if find_attr(attrs, "permissionSetReference") is .Some(ps) {
+                manifest.default_perm_set_id = .Some(move ps)
+            }
+        } else if local == "deployment" {
+            if find_attr(attrs, "install") is .Some(v) {
+                if eq_ascii_ci(v, "true") { manifest.manifest_flags = manifest.manifest_flags | 1u32 }
+            }
+        } else if local == "windowClass" && !self_closing {
+            text_target = 1u32
+            text_buf.clear()
+        } else if local == "progid" && !self_closing {
+            text_target = 2u32
+            text_buf.clear()
+        }
+
+        if !self_closing {
+            if stack.len() >= MAX_XML_DEPTH { return .Err(make_xml_err(text, lt, 1u64)) }
+            stack.push(move tag_qname)
+        } else if local == "dependentAssembly" {
+            cur_dep_codebase = .None
+            cur_dep_size = 0u64
+        }
+    }
+
+    if !saw_root || !stack.is_empty() {
+        return .Err(make_xml_err(text, n, 1u64))
+    }
+    .Ok(move manifest)
+}
+
+/// Parse an XML assembly manifest preserving original identity attributes (without
+/// folding `Language` into `Culture`) for sibling `win32-mscorwks-core` `store372`.
+pub fn store_manifest(bytes: [u8]) -> Result<StoreManifestResult, i32> {
+    let text = match decode_text_bytes(bytes) {
+        .Ok(t) => t
+        .Err(hr) => return .Err(hr)
+    }
+    let manifest = match parse_manifest_xml(text, .None) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e.hr)
+    }
+    let .Some(id) = manifest.identity else { return .Err(E_SXS_MANIFEST_PARSE_ERROR) }
+    let files: Vec<str> = Vec.with_capacity(manifest.files.len())
+    for i in 0u64..manifest.files.len() {
+        files.push(manifest.files[i].name.clone())
+    }
+    .Ok(StoreManifestResult { attrs: id.attrs, files: move files })
+}
+
+priv fn invoke_parse_error_cb(
+    mut state: MscorwksExtState,
+    cb_va: u64,
+    err: XmlParseErr,
+    host_file: Option<str>,
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if cb_va == 0u64 { return }
+    let .Ok(on_error) = com_method_target(state, cb_va, 3u64) else { return }
+    let host_ptr = match host_file {
+        .Some(hf) => (match scratch_wstr_z(mut state, hf) {
+            .Ok(p) => p
+            .Err(_) => 0u64
+        })
+        .None => 0u64
+    }
+    let _ = call_fn_raw(
+        mut state,
+        on_error,
+        cb_va,
+        err.line.to_u64(),
+        err.col.to_u64(),
+        err.cch.to_u64(),
+        hr_ret(err.hr),
+        host_ptr,
+        0u64,
+        0u64,
+    )
+    if host_ptr != 0u64 { heap_free_raw(mut state, host_ptr) }
+}
+
+priv fn build_isolation_identity(
+    id: ParsedIdentity,
+    is_definition: bool,
+) -> Result<u64, i32> needs { MscorwksExtHost } {
+    let r = MscorwksExtHost.create_manifest_identity(id.attrs, is_definition)
+    if r.hr < 0i32 { return .Err(r.hr) }
+    if r.ptr == 0u64 { return .Err(E_FAIL) }
+    .Ok(r.ptr)
+}
+
+priv fn read_identity_via_com(
+    mut state: MscorwksExtState,
+    obj_va: u64,
+    expected_iid: port_bytes.Guid,
+) -> Result<ParsedIdentity, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if obj_va == 0u64 { return .Err(E_INVALIDARG) }
+    let iface = match com_qi_checked(mut state, obj_va, expected_iid) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let get_attr = match com_method_target(state, iface, 3u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            com_release(mut state, iface)
+            return .Err(hr)
+        }
+    }
+    let out_slot = match scratch_alloc(mut state, 8u64) {
+        .Ok(p) => p
+        .Err(hr) => {
+            com_release(mut state, iface)
+            return .Err(hr)
+        }
+    }
+    let id = identity_empty()
+    let names: [str; 7] = [
+        "Name", "Version", "Culture", "Language",
+        "PublicKeyToken", "ProcessorArchitecture", "Type",
+    ]
+    for i in 0u64..7u64 {
+        let nm = names[i]
+        let .Ok(nm_va) = scratch_wstr_z(mut state, nm) else { continue }
+        guest_wr_u64(out_slot, 0u64)
+        let hr = match call_fn_raw(mut state, get_attr, iface, 0u64, nm_va, out_slot, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => u32_to_hr(v)
+            .None => E_NOTIMPL
+        }
+        heap_free_raw(mut state, nm_va)
+        let out_w = guest_rd_u64(out_slot) ?? 0u64
+        if hr >= 0i32 && out_w != 0u64 {
+            if read_wide_required(out_w) is .Ok(val) {
+                if !val.is_empty() { identity_insert(mut id, nm, val) }
+            }
+            task_free(mut state, out_w)
+        }
+    }
+    heap_free_raw(mut state, out_slot)
+    com_release(mut state, iface)
+    .Ok(move id)
+}

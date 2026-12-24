@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/worker593.rs.
+
+/// `NGenCreateNGenWorker` and the 9-slot `ICorSvcWorker` COM interface,
+/// including `MethodWatch<2>` vtable-tamper detection on the non-`IUnknown`
+/// two-method lifetime object and `allocation_generation` output rollback.
+namespace win32_mscorwks_ext
+
+@derive(Copy, Eq, Show)
+priv struct MethodWatch2 {
+    obj_va: u64
+    vtbl_va: u64
+    slot0: u64
+    slot1: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct WorkerObj {
+    refs: u32
+    base_va: u64
+    watch: MethodWatch2
+    zapper_handle: u64
+}
+
+priv fn watch_capture(
+    state: MscorwksExtState,
+    obj_va: u64,
+) -> Option<MethodWatch2> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if !readable_ptr(obj_va, 8u64) { return .None }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if !readable_ptr(vtbl, 16u64) { return .None }
+    let s0 = port_guest_mem.GuestMemSys.rd_u64(vtbl)
+    let s1 = port_guest_mem.GuestMemSys.rd_u64(vtbl + 8u64)
+    if s0 == 0u64 || s1 == 0u64 { return .None }
+    let is_self0 = vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, s0).is_some()
+    let is_self1 = vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, s1).is_some()
+    if !is_self0 && (MscorwksExtHost.is_code_ptr(s0) is .Some(false)) { return .None }
+    if !is_self1 && (MscorwksExtHost.is_code_ptr(s1) is .Some(false)) { return .None }
+    .Some(MethodWatch2 { obj_va, vtbl_va: vtbl, slot0: s0, slot1: s1 })
+}
+
+priv fn watch_overlaps(w: MethodWatch2, addr: u64, len: u64) -> bool {
+    ranges_overlap(w.obj_va, 8u64, addr, len) || ranges_overlap(w.vtbl_va, 16u64, addr, len)
+}
+
+priv fn watch_target(
+    w: MethodWatch2,
+    slot: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if !readable_ptr(w.obj_va, 8u64) { return .None }
+    if port_guest_mem.GuestMemSys.rd_u64(w.obj_va) != w.vtbl_va { return .None }
+    let off = if slot == 0u32 { 0u64 } else { 8u64 }
+    let .Some(entry) = checked_add64(w.vtbl_va, off) else { return .None }
+    if !readable_ptr(entry, 8u64) { return .None }
+    let expected = if slot == 0u32 { w.slot0 } else { w.slot1 }
+    let cur = port_guest_mem.GuestMemSys.rd_u64(entry)
+    if cur != expected || cur == 0u64 { return .None }
+    .Some(cur)
+}
+
+priv fn worker_overlaps_any(state: MscorwksExtState, addr: u64, len: u64) -> bool {
+    for w in state.workers.values_view() {
+        if ranges_overlap(w.base_va, 8u64, addr, len) { return true }
+    }
+    false
+}
+
+priv fn worker_output_ok(
+    state: MscorwksExtState,
+    out_va: u64,
+) -> bool needs { MscorwksExtHost } {
+    out_va > 0xFFFFu64
+        && checked_add64(out_va, 8u64).is_some()
+        && !worker_overlaps_any(state, out_va, 8u64)
+        && writable_ptr(out_va, 8u64)
+}
+
+priv fn worker_invoke_unlock(
+    w: MethodWatch2,
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if watch_target(w, 1u32) is .Some(unlock) {
+        let _ = MscorwksExtHost.call_guest8(unlock, w.obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn worker_qi(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_WORKER, 0u32) else {
+        return E_INVALIDARG
+    }
+    let .Some(watch) = (match state.workers.get_view(id) {
+        .Some(w) => .Some(w.watch)
+        .None => .None
+    }) else { return E_INVALIDARG }
+    if !worker_output_ok(state, out_va) || watch_overlaps(watch, out_va, 8u64) {
+        return E_POINTER
+    }
+    let iid_res = read_guid_checked(riid_va)
+    let matched = match iid_res {
+        .Ok(g) => g == IID_IUNKNOWN || g == IID_ICOR_SVC_WORKER
+        .Err(_) => false
+    }
+    if !matched {
+        if !worker_output_ok(state, out_va) { return E_POINTER }
+        guest_wr_u64(out_va, 0u64)
+        return if iid_res is .Err(_) { E_POINTER } else { E_NOINTERFACE }
+    }
+    let .Some(w) = state.workers.remove(id) else { return E_INVALIDARG }
+    let next_refs = sat_add32(w.refs, 1u32)
+    let base_va = w.base_va
+    let zap = w.zapper_handle
+    state.workers.insert(id, WorkerObj { refs: next_refs, base_va, watch, zapper_handle: zap })
+    if !worker_output_ok(state, out_va) {
+        let _ = worker_release(mut state, this_va)
+        return E_POINTER
+    }
+    guest_wr_u64(out_va, this_va)
+    S_OK
+}
+
+priv fn worker_add_ref(mut state: MscorwksExtState, this_va: u64) -> u64 {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_WORKER, 0u32) else { return 0u64 }
+    let .Some(w) = state.workers.remove(id) else { return 0u64 }
+    let next = sat_add32(w.refs, 1u32)
+    state.workers.insert(id, WorkerObj {
+        refs: next
+        base_va: w.base_va
+        watch: w.watch
+        zapper_handle: w.zapper_handle
+    })
+    next.to_u64()
+}
+
+priv fn worker_release(
+    mut state: MscorwksExtState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_WORKER, 0u32) else { return 0u64 }
+    let .Some(w) = state.workers.remove(id) else { return 0u64 }
+    if w.refs > 1u32 {
+        let next = w.refs - 1u32
+        state.workers.insert(id, WorkerObj {
+            refs: next
+            base_va: w.base_va
+            watch: w.watch
+            zapper_handle: w.zapper_handle
+        })
+        return next.to_u64()
+    }
+    free_com_faces(mut state, w.base_va, 1u64)
+    if w.zapper_handle != 0u64 {
+        MscorwksExtHost.zap_release(w.zapper_handle)
+    }
+    worker_invoke_unlock(w.watch)
+    0u64
+}
+
+priv fn worker_set_priority(
+    state: MscorwksExtState,
+    this_va: u64,
+    class: u32,
+) -> i32 needs { MscorwksExtHost } {
+    if lookup_face_exact(state, this_va, KIND_WORKER, 0u32).is_none() {
+        return E_INVALIDARG
+    }
+    if class == 0x0010_0000u32 || class == 0x0020_0000u32 {
+        return E_NOTIMPL
+    }
+    MscorwksExtHost.set_priority_class_current(class)
+}
+
+priv fn worker_display(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    name_va: u64,
+) -> i32 needs { MscorwksExtHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_WORKER, 0u32) else {
+        return E_INVALIDARG
+    }
+    let zap = match state.workers.get_view(id) {
+        .Some(w) => w.zapper_handle
+        .None => return E_INVALIDARG
+    }
+    let eff_zap = if zap == 0u64 {
+        // Initialize outside storage so failure remains retryable.
+        let r = MscorwksExtHost.zap_create_default()
+        if r.hr < 0i32 || r.ptr == 0u64 {
+            return if r.hr < 0i32 { r.hr } else { E_FAIL }
+        }
+        let .Some(w) = state.workers.remove(id) else {
+            MscorwksExtHost.zap_release(r.ptr)
+            return E_INVALIDARG
+        }
+        state.workers.insert(id, WorkerObj {
+            refs: w.refs
+            base_va: w.base_va
+            watch: w.watch
+            zapper_handle: r.ptr
+        })
+        r.ptr
+    } else {
+        zap
+    }
+    MscorwksExtHost.zap_display(eff_zap, name_va)
+}
+
+priv fn dispatch_worker(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(worker_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => worker_add_ref(mut state, a.rcx)
+        2u64 => worker_release(mut state, a.rcx)
+        3u64 => hr_ret(worker_set_priority(state, a.rcx, low_u32(a.rdx)))
+        4u64 => hr_ret(E_NOTIMPL)
+        5u64 => hr_ret(E_NOTIMPL)
+        6u64 => hr_ret(worker_display(mut state, a.rcx, a.rdx))
+        7u64 => hr_ret(E_NOTIMPL)
+        8u64 => hr_ret(if lookup_face_exact(state, a.rcx, KIND_WORKER, 0u32).is_none() {
+            E_INVALIDARG
+        } else {
+            S_OK
+        })
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn fn_ngen_create_ngen_worker(
+    mut state: MscorwksExtState,
+    out_va: u64,
+    lifetime_va: u64,
+    logger_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if !worker_output_ok(state, out_va) { return E_POINTER }
+    let out_gen = MscorwksExtHost.allocation_generation(out_va)
+    if logger_va != 0u64 { return E_NOTIMPL }
+    let .Some(watch) = watch_capture(state, lifetime_va) else { return E_POINTER }
+    if watch_overlaps(watch, out_va, 8u64) { return E_POINTER }
+    let .Some(lock_fn) = watch_target(watch, 0u32) else { return E_POINTER }
+    if call_fn_raw(mut state, lock_fn, lifetime_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+        return E_NOTIMPL
+    }
+    if watch_target(watch, 1u32).is_none() {
+        return E_POINTER
+    }
+    if state.workers.len() >= MAX_LIVE_WORKERS {
+        worker_invoke_unlock(watch)
+        return E_OUTOFMEMORY
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_WORKER, id, [VT_WORKER_BASE]) else {
+        worker_invoke_unlock(watch)
+        return E_OUTOFMEMORY
+    }
+    state.workers.insert(id, WorkerObj { refs: 1u32, base_va, watch, zapper_handle: 0u64 })
+    let gen_after = MscorwksExtHost.allocation_generation(out_va)
+    if !worker_output_ok(state, out_va) || gen_after != out_gen {
+        let _ = worker_release(mut state, base_va)
+        return E_POINTER
+    }
+    guest_wr_u64(out_va, base_va)
+    S_OK
+}

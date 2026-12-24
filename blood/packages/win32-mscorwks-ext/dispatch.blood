@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks.rs (authoritative 2-way split
+// per board #853, sha256_12 = 52e7eb372b92).
+
+/// Export table registration and Win64 ABI dispatch for all `15` assigned
+/// `mscorwks.dll` exports (`0` `real`, `15` `partial`, `0` fixed ordinals,
+/// `0` `-noname`, `0` data exports, `0` forwards), `2` internal `GetCLRFunction`
+/// helper thunks, and `273` synthetic COM vtable slots in `win32_mscorwks_ext`
+/// (Wave W5 slot `0x81`).
+namespace win32_mscorwks_ext
+
+/// Canonical ASCII-sorted named `mscorwks.dll` exports (`0..EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 15] = [
+    "CreateActContext",
+    "CreateActContextInternal",
+    "CreateCMSFromXml",
+    "CreateCMSFromXmlInternal",
+    "CreateHistoryReader",
+    "DeleteShadowCache",
+    "GetAddrOfContractShutoffFlag",
+    "GetCLRFunction",
+    "GetMetaDataInternalInterface",
+    "GetMetaDataInternalInterfaceFromPublic",
+    "GetMetaDataPublicInterfaceFromInternal",
+    "LookupHistoryAssembly",
+    "NGenCreateNGenWorker",
+    "ParseManifest",
+    "ParseManifestInternal",
+]
+
+/// Return the exact `mscorwks.dll` export name for slot ID `0..EXPORT_COUNT`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= NAMED_EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up a slot ID (`0..EXPORT_COUNT`) by exact case-sensitive name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..NAMED_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for slot ID `0..EXPORT_COUNT` (always `.None`;
+/// `mscorwks.dll` has zero fixed ordinals and zero `-noname` entries).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_state: MscorwksExtState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for slot ID `0..EXPORT_COUNT`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode an internal helper thunk ID (`0..THUNK_COUNT`) from `va` at `(base, stride)`.
+pub fn thunk_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < THUNK_BASE_INDEX || idx >= THUNK_END_INDEX { return .None }
+    .Some((idx - THUNK_BASE_INDEX).to_u32())
+}
+
+/// Decode an internal helper thunk ID from default-band `va`.
+pub fn thunk_id_from_va(va: u64) -> Option<u32> {
+    thunk_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from `va` at `(base, stride)`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+/// Decode a synthetic COM vtable slot from default-band `va`.
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Return `true` iff `va` is a default-band primary export token.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` is a default-band internal `GetCLRFunction` thunk token.
+pub fn is_thunk_va(va: u64) -> bool {
+    thunk_id_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` is a default-band synthetic COM vtable slot token.
+pub fn is_vtable_va(va: u64) -> bool {
+    vtable_slot_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` is any default-band export, thunk, or COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || is_thunk_va(va) || is_vtable_va(va)
+}
+
+/// Alias for `is_dispatch_va`.
+pub fn is_any_token(va: u64) -> bool {
+    is_dispatch_va(va)
+}
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    let .Ok(res) = (try reg.resolve_detailed(MSCORWKS_DLL, key)) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) | .DataPtr(_) => true
+        _ => false
+    }
+}
+
+/// Validate `(base, stride)` and register all `15` `mscorwks.dll` exports into `reg`.
+/// Preserves existing 0-hop `.FnPtr`/`.DataPtr` entries while upgrading `.WineStub`/`.Forward`.
+/// Returns the number of inserted registry keys (`15` on a clean registry).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let inserted: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let va = base + i * stride
+        if export_name_by_id(id) is .Some(name) {
+            if !has_direct_concrete(reg, .Name(name.clone())) {
+                reg.register_export(MSCORWKS_DLL, .Name(name), .FnPtr(va))
+                inserted += 1u64
+            }
+        }
+    }
+    inserted
+}
+
+/// Register all `15` `mscorwks.dll` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Returns the number of inserted registry keys (`15` on a clean registry).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Export, thunk, and synthetic COM vtable dispatch
+// ---------------------------------------------------------------------------
+
+/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `MscorwksExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: MscorwksExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if state.destroyed { return .None }
+    match id {
+        0u32 => .Some(hr_ret(fn_create_act_context(mut state, a.rcx, a.rdx)))
+        1u32 => .Some(hr_ret(fn_create_act_context(mut state, a.rcx, a.rdx)))
+        2u32 => .Some(hr_ret(fn_create_cms_from_xml(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        3u32 => .Some(hr_ret(fn_create_cms_from_xml(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64))))
+        4u32 => .Some(hr_ret(fn_create_history_reader(mut state, a.rcx, a.rdx)))
+        5u32 => .Some(hr_ret(fn_delete_shadow_cache(a.rcx, a.rdx)))
+        6u32 => .Some(fn_get_addr_of_contract_shutoff_flag(mut state))
+        7u32 => .Some(fn_get_clr_function(state, a.rcx))
+        8u32 => .Some(hr_ret(fn_get_md_internal_interface(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64))))
+        9u32 => .Some(hr_ret(fn_get_md_internal_from_public(mut state, a.rcx, a.rdx, a.r8)))
+        10u32 => .Some(hr_ret(fn_get_md_public_from_internal(mut state, a.rcx, a.rdx, a.r8)))
+        11u32 => .Some(hr_ret(fn_lookup_history_assembly(mut state, a)))
+        12u32 => .Some(hr_ret(fn_ngen_create_ngen_worker(mut state, a.rcx, a.rdx, a.r8)))
+        13u32 => .Some(hr_ret(fn_parse_manifest(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        14u32 => .Some(hr_ret(fn_parse_manifest(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_thunk_id(
+    state: MscorwksExtState,
+    thunk_id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { MscorwksExtHost } {
+    if state.destroyed { return .None }
+    match thunk_id {
+        THUNK_ID_EE_HEAP_ALLOC => .Some(thunk_ee_heap_alloc(low_u32(a.rcx), a.rdx))
+        THUNK_ID_EE_HEAP_FREE => .Some(thunk_ee_heap_free(state, low_u32(a.rcx), a.rdx))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vtable_slot(
+    mut state: MscorwksExtState,
+    vslot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if state.destroyed { return .None }
+    let s = vslot.to_u64()
+    if s < VT_ENUM_UNK_BASE { return .Some(dispatch_worker(mut state, s - VT_WORKER_BASE, a)) }
+    if s < VT_FILE_ENTRY_BASE { return .Some(dispatch_enum_unk(mut state, s - VT_ENUM_UNK_BASE, a)) }
+    if s < VT_FILE_ENTRY_SE_BASE { return .Some(dispatch_file_entry(mut state, s - VT_FILE_ENTRY_BASE, a)) }
+    if s < VT_GEN_ENTRY_BASE { return .Some(dispatch_file_entry_se(mut state, s - VT_FILE_ENTRY_SE_BASE, a)) }
+    if s < VT_META_ENTRY_BASE { return .Some(dispatch_gen_entry(mut state, s - VT_GEN_ENTRY_BASE, a)) }
+    if s < VT_META_ENTRY_SE_BASE { return .Some(dispatch_meta_entry(mut state, s - VT_META_ENTRY_BASE, a)) }
+    if s < VT_SECTION_BASE { return .Some(dispatch_meta_entry_se(mut state, s - VT_META_ENTRY_SE_BASE, a)) }
+    if s < VT_SECTION_STR_BASE { return .Some(dispatch_section(mut state, s - VT_SECTION_BASE, a)) }
+    if s < VT_SECTION_REF_BASE { return .Some(dispatch_section_str(mut state, s - VT_SECTION_STR_BASE, a)) }
+    if s < VT_CMS_BASE { return .Some(dispatch_section_ref(mut state, s - VT_SECTION_REF_BASE, a)) }
+    if s < VT_ACT_ENUM_DEF_BASE { return .Some(dispatch_cms(mut state, s - VT_CMS_BASE, a)) }
+    if s < VT_ACT_CTX_BASE { return .Some(dispatch_act_enum_def(mut state, s - VT_ACT_ENUM_DEF_BASE, a)) }
+    if s < VT_HIST_ASM_BASE { return .Some(dispatch_act_ctx(mut state, s - VT_ACT_CTX_BASE, a)) }
+    if s < VT_HIST_READER_BASE { return .Some(dispatch_hist_asm(mut state, s - VT_HIST_ASM_BASE, a)) }
+    if s < VT_IMD_BASE { return .Some(dispatch_hist_reader(mut state, s - VT_HIST_READER_BASE, a)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_imd(mut state, s - VT_IMD_BASE, a)) }
+    .None
+}
+
+/// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`
+/// with active `MscorwksExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: MscorwksExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, a)
+    }
+    if thunk_id_from_va_at(base, stride, va) is .Some(tid) {
+        return dispatch_thunk_id(state, tid, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot(mut state, vslot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if thunk_id_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(tid) {
+            return dispatch_thunk_id(state, tid, a)
+        }
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot(mut state, vslot, a)
+        }
+    }
+    .None
+}
+
+/// Dispatch at `(base, stride)` using fail-closed `MscorwksExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: MscorwksExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch in the default band with active `MscorwksExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: MscorwksExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch in the default band using fail-closed `MscorwksExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: MscorwksExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscorwksExtHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: MscorwksExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: MscorwksExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name using `MscorwksExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: MscorwksExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_va(mut state, DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE, a)
+}

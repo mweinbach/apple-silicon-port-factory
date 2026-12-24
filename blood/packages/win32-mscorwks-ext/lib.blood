@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Owned state container and synthetic COM face manager for `win32_mscorwks_ext`.
+
+/// Owned `MscorwksExtState` container with lazy sealed `PROT_READ` synthetic COM
+/// vtable page, lazy private `GetAddrOfContractShutoffFlag` RW page, lazy owned
+/// `GuestHeap`, dense `u32`-indexed COM object tables, and idempotent `.destroy()`
+/// / `.destroy_with_host()` lifecycle.
+///
+/// Zero process globals, zero new `port_guest_mem` TLS or global slots, and zero
+/// `*_TAG: u64` top-byte handle constants. Every guest-visible COM interface
+/// pointer maps through `MscorwksExtState.objects` by exact guest VA.
+namespace win32_mscorwks_ext
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+    face: u32
+}
+
+/// Owned, global-free state backing all `15` `mscorwks.dll` exports, `2` helper
+/// thunks, and `273` synthetic COM vtable slots in `win32_mscorwks_ext`.
+pub struct MscorwksExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv shutoff_flag_va: u64
+    priv shutoff_flag_len: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_id: u32
+    priv call_depth: u32
+    priv objects: Map<u64, ComFace>
+    priv local_allocs: Set<u64>
+    priv workers: Map<u32, WorkerObj>
+    priv enum_unks: Map<u32, EnumUnknownObj>
+    priv file_entries: Map<u32, FileEntryObj>
+    priv gen_entries: Map<u32, GenericEntryObj>
+    priv meta_entries: Map<u32, MetaEntryObj>
+    priv sections: Map<u32, SectionObj>
+    priv cms_objs: Map<u32, CmsObj>
+    priv act_enums: Map<u32, ActEnumDefObj>
+    priv act_ctxs: Map<u32, ActContextObj>
+    priv hist_asms: Map<u32, HistoryAsmObj>
+    priv hist_readers: Map<u32, HistoryReaderObj>
+    priv internal_mds: Map<u32, InternalMdObj>
+    priv destroyed: bool
+}
+
+/// Top-level constructor matching the uniform `win32-*` package contract.
+pub fn new() -> MscorwksExtState {
+    MscorwksExtState.new()
+}
+
+/// Construct a fresh, lazy `MscorwksExtState` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+/// Maps zero guest pages until the first export requiring backing memory runs.
+pub fn MscorwksExtState.new() -> MscorwksExtState {
+    MscorwksExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, lazy `MscorwksExtState` with explicit `(dispatch_base, dispatch_stride)`.
+pub fn MscorwksExtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> MscorwksExtState {
+    MscorwksExtState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: 0u64
+        static_page_len: 0u64
+        shutoff_flag_va: 0u64
+        shutoff_flag_len: 0u64
+        heap: .None
+        next_id: 1u32
+        call_depth: 0u32
+        objects: Map.new()
+        local_allocs: Set.new()
+        workers: Map.new()
+        enum_unks: Map.new()
+        file_entries: Map.new()
+        gen_entries: Map.new()
+        meta_entries: Map.new()
+        sections: Map.new()
+        cms_objs: Map.new()
+        act_enums: Map.new()
+        act_ctxs: Map.new()
+        hist_asms: Map.new()
+        hist_readers: Map.new()
+        internal_mds: Map.new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `destroy()` or `destroy_with_host()` has run.
+pub fn MscorwksExtState.is_destroyed(state: MscorwksExtState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live guest-visible COM interface face VAs.
+pub fn MscorwksExtState.live_face_count(state: MscorwksExtState) -> u64 {
+    state.objects.len()
+}
+
+/// Free `ptr` if it was allocated from the local `MscorwksExtState` heap fallback
+/// when `MscorwksExtHost.task_alloc` returned `.None`. Wire from `CoTaskMemFree`
+/// if fallback allocations can escape. Never frees the shutoff-flag cell.
+pub fn try_free_alloc(
+    mut state: MscorwksExtState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return false }
+    if state.shutoff_flag_va != 0u64 && ptr == state.shutoff_flag_va { return false }
+    if state.local_allocs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Release held external COM pointers, `Zapper` handles, and worker lifetime
+/// locks via `MscorwksExtHost`, then unmap all guest pages and destroy the owned
+/// heap. Idempotent.
+pub fn MscorwksExtState.destroy_with_host(
+    mut state: MscorwksExtState,
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if state.destroyed { return }
+    let release_coms: Vec<u64> = []
+    let release_zaps: Vec<u64> = []
+    let unlock_watches: Vec<MethodWatch2> = []
+    let self_faces: Set<u64> = Set.new()
+
+    for k in state.objects.keys_view() {
+        let _ = self_faces.insert(k)
+    }
+    for w in state.workers.values_view() {
+        if w.zapper_handle != 0u64 { release_zaps.push(w.zapper_handle) }
+        unlock_watches.push(w.watch)
+    }
+    for ac in state.act_ctxs.values_view() {
+        if ac.app_id_va != 0u64 && !self_faces.contains(ac.app_id_va) {
+            release_coms.push(ac.app_id_va)
+        }
+        for i in 0u64..ac.components.len() {
+            let cv = ac.components[i].id_va
+            if cv != 0u64 && !self_faces.contains(cv) {
+                release_coms.push(cv)
+            }
+        }
+    }
+    for ae in state.act_enums.values_view() {
+        for i in 0u64..ae.items.len() {
+            let iv = ae.items[i]
+            if iv != 0u64 && !self_faces.contains(iv) {
+                release_coms.push(iv)
+            }
+        }
+    }
+    for eu in state.enum_unks.values_view() {
+        for i in 0u64..eu.items.len() {
+            let iv = eu.items[i]
+            if iv != 0u64 && !self_faces.contains(iv) {
+                release_coms.push(iv)
+            }
+        }
+    }
+    for md in state.internal_mds.values_view() {
+        if md.public_scope_va != 0u64 && !self_faces.contains(md.public_scope_va) {
+            release_coms.push(md.public_scope_va)
+        }
+    }
+
+    // Clear and unmap local state before invoking external callbacks so nothing can re-enter.
+    state.destroy()
+
+    for i in 0u64..release_zaps.len() {
+        MscorwksExtHost.zap_release(release_zaps[i])
+    }
+    for i in 0u64..unlock_watches.len() {
+        worker_invoke_unlock(unlock_watches[i])
+    }
+    for i in 0u64..release_coms.len() {
+        external_release_only(release_coms[i])
+    }
+}
+
+/// Unmap all guest pages (static vtable page, shutoff-flag cell, metadata slabs)
+/// and destroy the owned `GuestHeap` without invoking external callbacks. Idempotent.
+pub fn MscorwksExtState.destroy(
+    mut state: MscorwksExtState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    for md in state.internal_mds.values_view() {
+        if md.slab_va != 0u64 && md.slab_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(md.slab_va, md.slab_len)).is_ok()
+        }
+    }
+    state.objects.clear()
+    state.local_allocs.clear()
+    state.workers.clear()
+    state.enum_unks.clear()
+    state.file_entries.clear()
+    state.gen_entries.clear()
+    state.meta_entries.clear()
+    state.sections.clear()
+    state.cms_objs.clear()
+    state.act_enums.clear()
+    state.act_ctxs.clear()
+    state.hist_asms.clear()
+    state.hist_readers.clear()
+    state.internal_mds.clear()
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    if state.shutoff_flag_va != 0u64 && state.shutoff_flag_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.shutoff_flag_va, state.shutoff_flag_len)).is_ok()
+        state.shutoff_flag_va = 0u64
+        state.shutoff_flag_len = 0u64
+    }
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let mut_h = h
+        let _ = (try mut_h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal lazy-backing and COM face helpers
+// ---------------------------------------------------------------------------
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.page_size()
+    if raw == 0u64 { 4096u64 } else { raw }
+}
+
+priv fn ensure_static_page(mut state: MscorwksExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.static_page_va != 0u64 { return true }
+    if state.dispatch_base == 0u64 || state.dispatch_stride == 0u64 { return false }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, state.dispatch_stride) else { return false }
+    if checked_add64(state.dispatch_base, span).is_none() { return false }
+    let page_sz = host_page_size()
+    let page_len = (try port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)).ok() ?? 0u64
+    if page_len == 0u64 { return false }
+    let page_va = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if page_va == 0u64 { return false }
+    for i in 0u64..VTABLE_SLOT_COUNT {
+        let token = state.dispatch_base + (VTABLE_BASE_INDEX + i) * state.dispatch_stride
+        port_guest_mem.GuestMemSys.wr_u64(page_va + i * 8u64, token)
+    }
+    port_guest_mem.GuestMemSys.wr_u8(page_va + STATIC_OFF_EMPTY_CSTR, 0u8)
+    port_guest_mem.GuestMemSys.wr_u16(page_va + STATIC_OFF_EMPTY_WSTR, 0u16)
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+    state.static_page_va = page_va
+    state.static_page_len = page_len
+    true
+}
+
+priv fn ensure_shutoff_flag(mut state: MscorwksExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    if state.shutoff_flag_va != 0u64 { return state.shutoff_flag_va }
+    let page_sz = host_page_size()
+    let va = (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if va == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u8(va, 0u8)
+    state.shutoff_flag_va = va
+    state.shutoff_flag_len = page_sz
+    va
+}
+
+priv fn empty_cstr_va(state: MscorwksExtState) -> u64 {
+    if state.static_page_va == 0u64 { 0u64 } else { state.static_page_va + STATIC_OFF_EMPTY_CSTR }
+}
+
+priv fn empty_wstr_va(state: MscorwksExtState) -> u64 {
+    if state.static_page_va == 0u64 { 0u64 } else { state.static_page_va + STATIC_OFF_EMPTY_WSTR }
+}
+
+priv fn alloc_id(mut state: MscorwksExtState) -> u32 {
+    let id = state.next_id
+    state.next_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: MscorwksExtState, base: u64) -> u64 {
+    state.static_page_va + base * 8u64
+}
+
+priv fn heap_alloc_zero(mut state: MscorwksExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let cur = std.mem.replace(mut state.heap, .None)
+    let h = match cur {
+        .Some(existing) => existing
+        .None => {
+            let ps = host_page_size()
+            let .Ok(created) = (try win32_rt_base.GuestHeap.create(0u32, ps, 0u64)) else {
+                return 0u64
+            }
+            created
+        }
+    }
+    let ptr = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz)).ok() ?? 0u64
+    state.heap = .Some(move h)
+    ptr
+}
+
+priv fn heap_free_raw(mut state: MscorwksExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return }
+    let cur = std.mem.replace(mut state.heap, .None)
+    if cur is .Some(h) {
+        let _ = (try h.free(ptr)).is_ok()
+        state.heap = .Some(move h)
+    }
+}
+
+priv fn alloc_com_faces(
+    mut state: MscorwksExtState,
+    kind: u32,
+    id: u32,
+    vtbl_bases: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = vtbl_bases.len()
+    if n == 0u64 || !ensure_static_page(mut state) { return .None }
+    let base_va = heap_alloc_zero(mut state, n * 8u64)
+    if base_va == 0u64 { return .None }
+    for i in 0u64..n {
+        let face_va = base_va + i * 8u64
+        port_guest_mem.GuestMemSys.wr_u64(face_va, vtbl_va(state, vtbl_bases[i]))
+        state.objects.insert(face_va, ComFace { kind, id, face: i.to_u32() })
+    }
+    .Some(base_va)
+}
+
+priv fn free_com_faces(
+    mut state: MscorwksExtState,
+    base_va: u64,
+    face_count: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    for i in 0u64..face_count {
+        let _ = state.objects.remove(base_va + i * 8u64)
+    }
+    heap_free_raw(mut state, base_va)
+}
+
+priv fn lookup_face(state: MscorwksExtState, this_va: u64, kind: u32) -> Option<ComFace> {
+    if this_va == 0u64 { return .None }
+    let .Some(f) = state.objects.lookup(this_va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f)
+}
+
+priv fn lookup_face_exact(state: MscorwksExtState, this_va: u64, kind: u32, face: u32) -> Option<u32> {
+    let .Some(f) = lookup_face(state, this_va, kind) else { return .None }
+    if f.face != face { return .None }
+    .Some(f.id)
+}

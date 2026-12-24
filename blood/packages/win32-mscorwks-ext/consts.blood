@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/{clr53,functions343,shadow562,worker593}.rs.
+
+/// Public ABI constants, Wave W5 slot `0x81` dispatch-band bounds, HRESULT and
+/// Win32 error codes, COM IIDs, synthetic vtable slot bases, `Win64Args`, and
+/// public exchange structs for `win32_mscorwks_ext`.
+namespace win32_mscorwks_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module name registered into `DllRegistry`.
+pub const MSCORWKS_DLL: str = "mscorwks.dll"
+
+/// Reserved Wave W5 slot `0x81` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8100_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x81` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_8200_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of ASCII-sorted named `mscorwks.dll` exports in this slice (`0..15`).
+pub const NAMED_EXPORT_COUNT: u64 = 15u64
+/// Number of ordinal-only exports in this slice (`0`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 0u64
+/// Total number of `mscorwks.dll` function exports registered (`15`).
+pub const EXPORT_COUNT: u64 = 15u64
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary `mscorwks.dll` export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting slot index for internal `GetCLRFunction` helper thunks.
+pub const THUNK_BASE_INDEX: u64 = 0x40u64
+/// Number of internal helper thunks (`EEHeapAllocInProcessHeap`, `EEHeapFreeInProcessHeap`).
+pub const THUNK_COUNT: u64 = 2u64
+/// Exclusive upper index of internal helper thunks.
+pub const THUNK_END_INDEX: u64 = THUNK_BASE_INDEX + THUNK_COUNT
+/// Starting VA of internal helper thunks.
+pub const THUNK_BASE: u64 = DISPATCH_BASE + (THUNK_BASE_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound of internal helper thunks.
+pub const THUNK_END: u64 = DISPATCH_BASE + (THUNK_END_INDEX * DISPATCH_STRIDE)
+
+priv const THUNK_ID_EE_HEAP_ALLOC: u32 = 0u32
+priv const THUNK_ID_EE_HEAP_FREE: u32 = 1u32
+
+/// Starting slot index for synthetic COM interface vtable method tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x100u64
+/// Starting VA of synthetic COM interface vtable method tokens.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Contiguous synthetic vtable slot ranges (`0..VTABLE_SLOT_COUNT`, total 273).
+pub const VT_WORKER_BASE: u64 = 0u64            // ICorSvcWorker (9)
+pub const VT_ENUM_UNK_BASE: u64 = 9u64          // IEnumUnknown (7)
+pub const VT_FILE_ENTRY_BASE: u64 = 16u64       // IFileEntry (18)
+pub const VT_FILE_ENTRY_SE_BASE: u64 = 34u64    // FileEntry::ISectionEntry (5)
+pub const VT_GEN_ENTRY_BASE: u64 = 39u64        // GenericEntry::ISectionEntry (5)
+pub const VT_META_ENTRY_BASE: u64 = 44u64       // IMetadataSectionEntry (26)
+pub const VT_META_ENTRY_SE_BASE: u64 = 70u64    // MetadataSectionEntry::ISectionEntry (5)
+pub const VT_SECTION_BASE: u64 = 75u64          // ISection (7)
+pub const VT_SECTION_STR_BASE: u64 = 82u64      // ISectionWithStringKey (5)
+pub const VT_SECTION_REF_BASE: u64 = 87u64      // ISectionWithReferenceIdentityKey (4)
+pub const VT_CMS_BASE: u64 = 91u64              // ICMS (25)
+pub const VT_ACT_ENUM_DEF_BASE: u64 = 116u64    // IEnumDefinitionIdentity (7)
+pub const VT_ACT_CTX_BASE: u64 = 123u64         // IActContext (21)
+pub const VT_HIST_ASM_BASE: u64 = 144u64        // IHistoryAssembly (11)
+pub const VT_HIST_READER_BASE: u64 = 155u64     // IHistoryReader (11)
+pub const VT_IMD_BASE: u64 = 166u64             // IMDInternalImport (107)
+
+/// Total number of synthetic COM vtable method slots.
+pub const VTABLE_SLOT_COUNT: u64 = 273u64
+/// Exclusive upper bound token index across exports, thunks, and vtable slots.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Exclusive upper bound of synthetic COM vtable tokens.
+pub const VTABLE_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound of all active synthetic dispatch tokens in slot `0x81`.
+pub const DISPATCH_END: u64 = VTABLE_END
+
+// Byte offsets on the sealed `PROT_READ` static page (`273 * 8 = 2184`).
+priv const STATIC_OFF_EMPTY_CSTR: u64 = 2192u64
+priv const STATIC_OFF_EMPTY_WSTR: u64 = 2200u64
+priv const STATIC_PAGE_MIN_BYTES: u64 = 2208u64
+
+// Dense `u32` internal COM object kind discriminants (zero top-byte tags).
+priv const KIND_WORKER: u32 = 1u32
+priv const KIND_ENUM_UNK: u32 = 2u32
+priv const KIND_FILE_ENTRY: u32 = 3u32
+priv const KIND_GEN_ENTRY: u32 = 4u32
+priv const KIND_META_ENTRY: u32 = 5u32
+priv const KIND_SECTION: u32 = 6u32
+priv const KIND_CMS: u32 = 7u32
+priv const KIND_ACT_ENUM_DEF: u32 = 8u32
+priv const KIND_ACT_CTX: u32 = 9u32
+priv const KIND_HIST_ASM: u32 = 10u32
+priv const KIND_HIST_READER: u32 = 11u32
+priv const KIND_INTERNAL_MD: u32 = 12u32
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+priv const WIN64_HOST_CALL_STACK_OFF: u64 = 0x20u64
+priv const MAX_CALL_DEPTH: u32 = 64u32
+priv const MAX_MANIFEST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_HISTORY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_MD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_XML_DEPTH: u64 = 64u64
+priv const MAX_STR_CHARS: u64 = 32_768u64
+priv const MAX_LIVE_WORKERS: u64 = 128u64
+priv const MD_READ_FLAGS: u32 = 0x1092u32 // 0x0002 | 0x0010 | 0x0080 | 0x1000
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+/// `HRESULT_FROM_WIN32(ERROR_BAD_FORMAT)` (`0x8007_000B`).
+pub const E_BAD_FORMAT: i32 = -0x7FF8_FFF5i32
+/// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` (`0x8007_007A`).
+pub const E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86i32
+/// `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` (`0x8007_0490`).
+pub const E_NOT_FOUND: i32 = -0x7FF8_FB70i32
+/// `HRESULT_FROM_WIN32(ERROR_SXS_MANIFEST_PARSE_ERROR)` (`0x8007_36B6`).
+pub const E_SXS_MANIFEST_PARSE_ERROR: i32 = -0x7FF8_C94Ai32
+/// `CLDB_E_FILE_CORRUPT` (`0x8013_110E`).
+pub const CLDB_E_FILE_CORRUPT: i32 = -0x7FEC_EEF2i32
+/// `CLDB_E_RECORD_NOTFOUND` (`0x8013_1130`).
+pub const CLDB_E_RECORD_NOTFOUND: i32 = -0x7FEC_EED0i32
+
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_WRITE_PROTECT: u32 = 19u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// Corroborated COM IIDs
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IENUM_UNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0100u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IREFERENCE_IDENTITY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6EAF_5ACEu32, data2: 0x7917u16, data3: 0x4F3Cu16
+    data4: [0xB1u8, 0x29u8, 0xE0u8, 0x46u8, 0xA9u8, 0x70u8, 0x47u8, 0x66u8]
+}
+pub const IID_IDEFINITION_IDENTITY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x587B_F538u32, data2: 0x4D90u16, data3: 0x4A3Cu16
+    data4: [0x9Eu8, 0xF1u8, 0x58u8, 0xA2u8, 0x00u8, 0xA8u8, 0xA9u8, 0xE7u8]
+}
+pub const IID_IDEFINITION_APP_ID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD91E_12D8u32, data2: 0x98EDu16, data3: 0x47FAu16
+    data4: [0x99u8, 0x36u8, 0x39u8, 0x42u8, 0x12u8, 0x83u8, 0xD5u8, 0x9Bu8]
+}
+pub const IID_IREFERENCE_APP_ID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x054F_0BEFu32, data2: 0x9E45u16, data3: 0x4363u16
+    data4: [0x8Fu8, 0x5Au8, 0x2Fu8, 0x8Eu8, 0x14u8, 0x2Du8, 0x9Au8, 0x3Bu8]
+}
+pub const IID_IENUM_DEFINITION_IDENTITY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF354_9D9Cu32, data2: 0xFC73u16, data3: 0x4793u16
+    data4: [0x9Cu8, 0x00u8, 0x1Cu8, 0xD2u8, 0x04u8, 0x25u8, 0x4Cu8, 0x0Cu8]
+}
+pub const IID_IACT_CONTEXT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0AF5_7545u32, data2: 0xA72Au16, data3: 0x4FBEu16
+    data4: [0x81u8, 0x3Cu8, 0x85u8, 0x54u8, 0xEDu8, 0x7Du8, 0x45u8, 0x28u8]
+}
+pub const IID_ICMS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA504_E5B0u32, data2: 0x8CCFu16, data3: 0x4CB4u16
+    data4: [0x99u8, 0x02u8, 0xC9u8, 0xD1u8, 0xB9u8, 0xABu8, 0xD0u8, 0x33u8]
+}
+pub const IID_ISECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x285A_8862u32, data2: 0xC84Au16, data3: 0x11D7u16
+    data4: [0x85u8, 0x0Fu8, 0x00u8, 0x5Cu8, 0xD0u8, 0x62u8, 0x46u8, 0x4Fu8]
+}
+pub const IID_ISECTION_ENTRY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x285A_8861u32, data2: 0xC84Au16, data3: 0x11D7u16
+    data4: [0x85u8, 0x0Fu8, 0x00u8, 0x5Cu8, 0xD0u8, 0x62u8, 0x46u8, 0x4Fu8]
+}
+pub const IID_ISECTION_WITH_STRING_KEY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x285A_8871u32, data2: 0xC84Au16, data3: 0x11D7u16
+    data4: [0x85u8, 0x0Fu8, 0x00u8, 0x5Cu8, 0xD0u8, 0x62u8, 0x46u8, 0x4Fu8]
+}
+pub const IID_ISECTION_WITH_REF_ID_KEY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x285A_8876u32, data2: 0xC84Au16, data3: 0x11D7u16
+    data4: [0x85u8, 0x0Fu8, 0x00u8, 0x5Cu8, 0xD0u8, 0x62u8, 0x46u8, 0x4Fu8]
+}
+pub const IID_IMETADATA_SECTION_ENTRY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAB1E_D79Fu32, data2: 0x943Eu16, data3: 0x407Du16
+    data4: [0xA8u8, 0x0Bu8, 0x07u8, 0x44u8, 0xE3u8, 0xA9u8, 0x5Bu8, 0x28u8]
+}
+pub const IID_IFILE_ENTRY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA2A5_5FADu32, data2: 0x349Bu16, data3: 0x469Bu16
+    data4: [0xBFu8, 0x12u8, 0xADu8, 0xC3u8, 0x3Du8, 0x14u8, 0xA9u8, 0x37u8]
+}
+pub const IID_IHISTORY_READER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1D23_DF4Du32, data2: 0xA1E2u16, data3: 0x4B8Bu16
+    data4: [0x93u8, 0xD6u8, 0x6Eu8, 0xA3u8, 0xDCu8, 0x28u8, 0x5Au8, 0x54u8]
+}
+pub const IID_IHISTORY_ASSEMBLY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE609_6A07u32, data2: 0xE188u16, data3: 0x4A49u16
+    data4: [0x8Du8, 0x50u8, 0x2Au8, 0x01u8, 0x72u8, 0xA0u8, 0xD2u8, 0x05u8]
+}
+pub const IID_IMD_INTERNAL_IMPORT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCE0F_34EDu32, data2: 0xBBC6u16, data3: 0x11D2u16
+    data4: [0x94u8, 0x1Eu8, 0x00u8, 0x00u8, 0xF8u8, 0x08u8, 0x34u8, 0x60u8]
+}
+pub const IID_IMETA_DATA_IMPORT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7DAC_8207u32, data2: 0xD3AEu16, data3: 0x4C75u16
+    data4: [0x9Bu8, 0x67u8, 0x92u8, 0x80u8, 0x1Au8, 0x49u8, 0x7Du8, 0x44u8]
+}
+pub const IID_ICOR_SVC_WORKER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD104_7BC2u32, data2: 0x67C0u16, data3: 0x400Cu16
+    data4: [0xA9u8, 0x4Cu8, 0xE6u8, 0x44u8, 0x46u8, 0xA6u8, 0x7Fu8, 0xBEu8]
+}
+
+// ---------------------------------------------------------------------------
+// Public ABI types, errors, and Win64 argument reader
+// ---------------------------------------------------------------------------
+
+/// Uniform `.DataPtr` export descriptor (always empty for `win32_mscorwks_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Owned `(key, value)` string pair used in identity and manifest-store exchange.
+@derive(Eq, Show)
+pub struct StrPair {
+    pub key: str
+    pub value: str
+}
+
+/// Result of `store_manifest` (exposed for sibling `win32-mscorwks-core` `store372`).
+/// `attrs` holds ASCII-lowercased attribute keys sorted in ascending order.
+@derive(Eq, Show)
+pub struct StoreManifestResult {
+    pub attrs: Vec<StrPair>
+    pub files: Vec<str>
+}
+
+/// Result of `shadow_entry` metadata validation.
+@derive(Eq, Show)
+pub struct ShadowEntryResult {
+    pub simple_name: str
+    pub matches_hash: bool
+}
+
+/// Result envelope for host calls returning `(HRESULT, ptr)`.
+@derive(Copy, Eq, Show)
+pub struct HostPtrResult {
+    pub hr: i32
+    pub ptr: u64
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument reader supporting arbitrary stack arguments.
+/// All 15 exports, 2 thunks, and 273 vtable slots use integer/pointer registers
+/// only (zero XMM; max 10 args on `IMDInternalImport::TranslateSigWithScope`,
+/// max 9 read args on `IMDInternalImport::GetAssemblyRefProps`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of the 5th argument (`index == 4`, i.e. `[rsp + 0x20]` on HostCall).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Build `Win64Args` from a Win64 `HostCall` register snapshot.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFF) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Build `Win64Args` from explicit register values and optional stack-arg pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the 0-based Win64 integer/pointer argument (unaligned-safe for stack slots).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}

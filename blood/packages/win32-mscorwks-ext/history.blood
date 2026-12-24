@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/clr53.rs (lines 3694..4257).
+
+/// Fusion application history reader (`CreateHistoryReader`,
+/// `LookupHistoryAssembly`, 11-slot `IHistoryReader`, 11-slot `IHistoryAssembly`).
+namespace win32_mscorwks_ext
+
+@derive(Copy, Eq, Show)
+priv struct FileTime {
+    low: u32
+    high: u32
+}
+
+priv fn ft_to_u64(ft: FileTime) -> u64 {
+    (ft.high.to_u64() << 32u64) | ft.low.to_u64()
+}
+
+priv fn write_out_filetime(
+    out: u64,
+    ft: FileTime,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if !writable_ptr(out, 8u64) { return E_POINTER }
+    guest_wr_u32(out, ft.low)
+    guest_wr_u32(out + 4u64, ft.high)
+    S_OK
+}
+
+priv fn read_filetime_u64(
+    addr: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if !readable_ptr(addr, 8u64) { return .Err(E_POINTER) }
+    let lo = guest_rd_u32(addr)
+    let hi = guest_rd_u32(addr + 4u64)
+    .Ok((hi.to_u64() << 32u64) | lo.to_u64())
+}
+
+priv struct HistoryAsmRecord {
+    asm_name: str
+    public_key_token: str
+    culture: str
+    ver_ref: str
+    activation_date: FileTime
+    ver_app_cfg: str
+    ver_pub_cfg: str
+    ver_admin_cfg: str
+}
+
+priv fn hist_rec_clone(r: HistoryAsmRecord) -> HistoryAsmRecord {
+    HistoryAsmRecord {
+        asm_name: r.asm_name.clone()
+        public_key_token: r.public_key_token.clone()
+        culture: r.culture.clone()
+        ver_ref: r.ver_ref.clone()
+        activation_date: r.activation_date
+        ver_app_cfg: r.ver_app_cfg.clone()
+        ver_pub_cfg: r.ver_pub_cfg.clone()
+        ver_admin_cfg: r.ver_admin_cfg.clone()
+    }
+}
+
+priv struct HistorySnapshot {
+    activation_date: FileTime
+    runtime_version: str
+    assemblies: Vec<HistoryAsmRecord>
+}
+
+priv struct HistoryDoc {
+    file_path: str
+    app_name: str
+    exe_path: str
+    snapshots: Vec<HistorySnapshot>
+}
+
+priv struct HistoryAsmObj {
+    refs: u32
+    base_va: u64
+    rec: HistoryAsmRecord
+}
+
+priv struct HistoryReaderObj {
+    refs: u32
+    base_va: u64
+    doc: HistoryDoc
+}
+
+priv fn strip_hex_prefix(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("0x") || t.starts_with("0X") {
+        str_slice(t, 2u64, t.len())
+    } else {
+        t
+    }
+}
+
+priv fn parse_filetime_tag(tag: str) -> Option<FileTime> {
+    let t = tag.trim()
+    let .Some(dot) = find_byte_from(t, '.', 0u64) else { return .None }
+    let hi_s = strip_hex_prefix(str_slice(t, 0u64, dot))
+    let lo_s = strip_hex_prefix(str_slice(t, dot + 1u64, t.len()))
+    let .Some(hi) = parse_hex_u32(hi_s) else { return .None }
+    let .Some(lo) = parse_hex_u32(lo_s) else { return .None }
+    .Some(FileTime { low: lo, high: hi })
+}
+
+priv struct IniSection {
+    name: str
+    pairs: Vec<StrPair>
+}
+
+priv fn parse_ini_sections(text: str) -> Vec<IniSection> {
+    let sections: Vec<IniSection> = []
+    let cur_idx: Option<u64> = .None
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.byte(0u64) == ';' || line.byte(0u64) == '#' {
+            continue
+        }
+        if line.len() >= 2u64 && line.byte(0u64) == '[' && line.byte(line.len() - 1u64) == ']' {
+            let nm = ascii_lower(str_slice(line, 1u64, line.len() - 1u64).trim())
+            let found: Option<u64> = .None
+            for j in 0u64..sections.len() {
+                if sections[j].name == nm { found = .Some(j); break }
+            }
+            if found is .Some(idx) {
+                cur_idx = .Some(idx)
+            } else {
+                cur_idx = .Some(sections.len())
+                sections.push(IniSection { name: move nm, pairs: [] })
+            }
+            continue
+        }
+        if find_byte_from(line, '=', 0u64) is .Some(eq) {
+            let k = str_slice(line, 0u64, eq).trim()
+            let v = str_slice(line, eq + 1u64, line.len()).trim()
+            if cur_idx.is_none() {
+                cur_idx = .Some(sections.len())
+                sections.push(IniSection { name: "", pairs: [] })
+            }
+            if cur_idx is .Some(idx) {
+                sections[idx].pairs.push(StrPair { key: move k, value: move v })
+            }
+        }
+    }
+    sections
+}
+
+priv fn find_ini_section(sections: [IniSection], name_lower: str) -> Option<u64> {
+    for i in 0u64..sections.len() {
+        if sections[i].name == name_lower { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ini_get(pairs: [StrPair], key: str) -> Option<str> {
+    for i in 0u64..pairs.len() {
+        if eq_ascii_ci(pairs[i].key, key) { return .Some(pairs[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn ini_get_sec(sections: [IniSection], sec_idx: Option<u64>, key: str) -> Option<str> {
+    let .Some(i) = sec_idx else { return .None }
+    ini_get(sections[i].pairs, key)
+}
+
+priv fn ini_get_or(pairs: [StrPair], k1: str, k2: str) -> Option<str> {
+    match ini_get(pairs, k1) {
+        .Some(v) => .Some(move v)
+        .None => ini_get(pairs, k2)
+    }
+}
+
+priv fn ini_get_sec_or(
+    sections: [IniSection],
+    sec_idx: Option<u64>,
+    k1: str,
+    k2: str,
+) -> Option<str> {
+    let .Some(i) = sec_idx else { return .None }
+    ini_get_or(sections[i].pairs, k1, k2)
+}
+
+priv fn parse_history_ini(file_path: str, text: str) -> Result<HistoryDoc, i32> {
+    let sections = parse_ini_sections(text)
+    let .Some(hdr_idx) = find_ini_section(sections, "header") else { return .Err(E_INVALIDARG) }
+    let app_name = ini_get_or(sections[hdr_idx].pairs, "ApplicationName", "AppName") ?? ""
+    let exe_path = ini_get_or(sections[hdr_idx].pairs, "ExeModulePath", "EXEModulePath") ?? ""
+
+    let snap_tags: Vec<str> = []
+    let decl_str = ini_get_or(sections[hdr_idx].pairs, "NumSnapshots", "NumActivations")
+    let decl_cnt: Option<u64> = match decl_str {
+        .Some(s) => parse_dec_u64(s)
+        .None => .None
+    }
+    if decl_cnt is .Some(n) {
+        let cap = if n > 1024u64 { 1024u64 } else { n }
+        if cap > 0u64 {
+            for idx in 1u64..=cap {
+                let num = u64_to_dec(idx)
+                let tag = ini_get_or(sections[hdr_idx].pairs, "Snapshot_$num", "Activation_$num")
+                if tag is .Some(t) { snap_tags.push(move t) }
+            }
+        }
+    } else {
+        for i in 0u64..sections[hdr_idx].pairs.len() {
+            let low = ascii_lower(sections[hdr_idx].pairs[i].key)
+            if low.starts_with("snapshot_") || low.starts_with("activation_") {
+                snap_tags.push(sections[hdr_idx].pairs[i].value.clone())
+            }
+        }
+    }
+
+    let snapshots: Vec<HistorySnapshot> = []
+    for i in 0u64..snap_tags.len() {
+        let tag = snap_tags[i]
+        let .Some(ft) = parse_filetime_tag(tag) else { continue }
+        let sec_key = ascii_lower(tag)
+        let sp_idx = find_ini_section(sections, sec_key)
+        let runtime_version = ini_get_sec_or(sections, sp_idx, "URTVersion", "RunTimeVersion") ?? ""
+        let asm_keys: Vec<str> = []
+        if sp_idx is .Some(si) {
+            let ac_str = ini_get_or(sections[si].pairs, "NumAssemblies", "NumAsms")
+            let ac_cnt: Option<u64> = match ac_str {
+                .Some(s) => parse_dec_u64(s)
+                .None => .None
+            }
+            if ac_cnt is .Some(n) {
+                let cap = if n > 4096u64 { 4096u64 } else { n }
+                if cap > 0u64 {
+                    for idx in 1u64..=cap {
+                        let num = u64_to_dec(idx)
+                        if ini_get(sections[si].pairs, "Asm_$num") is .Some(ak) {
+                            asm_keys.push(move ak)
+                        }
+                    }
+                }
+            } else {
+                for j in 0u64..sections[si].pairs.len() {
+                    if ascii_lower(sections[si].pairs[j].key).starts_with("asm_") {
+                        asm_keys.push(sections[si].pairs[j].value.clone())
+                    }
+                }
+            }
+        }
+        let assemblies: Vec<HistoryAsmRecord> = []
+        for j in 0u64..asm_keys.len() {
+            let ak = asm_keys[j]
+            let parts = ak.split(",")
+            if parts.len() < 4u64 { continue }
+            let asm_name = parts[0u64].trim()
+            let pkt = parts[1u64].trim()
+            let culture = parts[2u64].trim()
+            let ver_ref = parts[3u64].trim()
+            let ak_low = ascii_lower(ak)
+            let asm_sec: Option<u64> = match find_ini_section(sections, "${sec_key}_${ak_low}") {
+                .Some(k) => .Some(k)
+                .None => find_ini_section(sections, ak_low)
+            }
+            let ver_app = ini_get_sec(sections, asm_sec, "VerAppCfg") ?? ver_ref.clone()
+            let ver_pub = ini_get_sec(sections, asm_sec, "VerPubCfg") ?? ver_app.clone()
+            let ver_adm = ini_get_sec(sections, asm_sec, "VerAdminCfg") ?? ver_pub.clone()
+            assemblies.push(HistoryAsmRecord {
+                asm_name: move asm_name
+                public_key_token: move pkt
+                culture: move culture
+                ver_ref: move ver_ref
+                activation_date: ft
+                ver_app_cfg: move ver_app
+                ver_pub_cfg: move ver_pub
+                ver_admin_cfg: move ver_adm
+            })
+        }
+        snapshots.push(HistorySnapshot {
+            activation_date: ft
+            runtime_version: move runtime_version
+            assemblies: move assemblies
+        })
+    }
+    .Ok(HistoryDoc {
+        file_path: file_path.clone()
+        app_name: move app_name
+        exe_path: move exe_path
+        snapshots: move snapshots
+    })
+}
+
+priv fn alloc_hist_asm(
+    mut state: MscorwksExtState,
+    move rec: HistoryAsmRecord,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_HIST_ASM, id, [VT_HIST_ASM_BASE]) else {
+        return .None
+    }
+    state.hist_asms.insert(id, HistoryAsmObj { refs: 1u32, base_va, rec: move rec })
+    .Some(base_va)
+}
+
+priv fn dispatch_hist_asm(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_ASM, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_IHISTORY_ASSEMBLY { return hr_ret(E_NOINTERFACE) }
+            let .Some(o) = state.hist_asms.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.hist_asms.insert(id, HistoryAsmObj {
+                refs: sat_add32(o.refs, 1u32), base_va: o.base_va, rec: o.rec
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_ASM, 0u32) else { return 0u64 }
+            let .Some(o) = state.hist_asms.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            state.hist_asms.insert(id, HistoryAsmObj { refs: next, base_va: o.base_va, rec: o.rec })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_ASM, 0u32) else { return 0u64 }
+            let .Some(o) = state.hist_asms.remove(id) else { return 0u64 }
+            if o.refs > 1u32 {
+                let next = o.refs - 1u32
+                state.hist_asms.insert(id, HistoryAsmObj { refs: next, base_va: o.base_va, rec: o.rec })
+                return next.to_u64()
+            }
+            free_com_faces(mut state, o.base_va, 1u64)
+            0u64
+        }
+        _ => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_ASM, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.hist_asms.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let hr = match slot {
+                3u64 => write_counted_wide(o.rec.asm_name, a.rdx, a.r8)
+                4u64 => write_counted_wide(o.rec.public_key_token, a.rdx, a.r8)
+                5u64 => write_counted_wide(o.rec.culture, a.rdx, a.r8)
+                6u64 => write_counted_wide(o.rec.ver_ref, a.rdx, a.r8)
+                7u64 => write_out_filetime(a.rdx, o.rec.activation_date)
+                8u64 => write_counted_wide(o.rec.ver_app_cfg, a.rdx, a.r8)
+                9u64 => write_counted_wide(o.rec.ver_pub_cfg, a.rdx, a.r8)
+                10u64 => write_counted_wide(o.rec.ver_admin_cfg, a.rdx, a.r8)
+                _ => E_NOTIMPL
+            }
+            hr_ret(hr)
+        }
+    }
+}
+
+priv fn find_snap_idx(doc: HistoryDoc, ft_u64: u64) -> Option<u64> {
+    for i in 0u64..doc.snapshots.len() {
+        if ft_to_u64(doc.snapshots[i].activation_date) == ft_u64 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dispatch_hist_reader(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_READER, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_IHISTORY_READER { return hr_ret(E_NOINTERFACE) }
+            let .Some(o) = state.hist_readers.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.hist_readers.insert(id, HistoryReaderObj {
+                refs: sat_add32(o.refs, 1u32), base_va: o.base_va, doc: o.doc
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_READER, 0u32) else { return 0u64 }
+            let .Some(o) = state.hist_readers.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            state.hist_readers.insert(id, HistoryReaderObj { refs: next, base_va: o.base_va, doc: o.doc })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_READER, 0u32) else { return 0u64 }
+            let .Some(o) = state.hist_readers.remove(id) else { return 0u64 }
+            if o.refs > 1u32 {
+                let next = o.refs - 1u32
+                state.hist_readers.insert(id, HistoryReaderObj { refs: next, base_va: o.base_va, doc: o.doc })
+                return next.to_u64()
+            }
+            free_com_faces(mut state, o.base_va, 1u64)
+            0u64
+        }
+        10u64 => {
+            if write_out_u64(a.r9, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_READER, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let ft_u64 = match read_filetime_u64(a.rdx) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            let dw_idx = low_u32(a.r8).to_u64()
+            let rec_res: Result<HistoryAsmRecord, i32> = match state.hist_readers.get_view(id) {
+                .Some(o) => match find_snap_idx(o.doc, ft_u64) {
+                    .Some(si) => {
+                        let snap = o.doc.snapshots[si]
+                        if dw_idx == 0u64 || dw_idx > snap.assemblies.len() {
+                            .Err(E_INVALIDARG)
+                        } else {
+                            .Ok(hist_rec_clone(snap.assemblies[dw_idx - 1u64]))
+                        }
+                    }
+                    .None => .Err(E_NOT_FOUND)
+                }
+                .None => .Err(E_INVALIDARG)
+            }
+            let rec = match rec_res {
+                .Ok(r) => r
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(va) = alloc_hist_asm(mut state, move rec) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(a.r9, va)
+            hr_ret(S_OK)
+        }
+        _ => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_HIST_READER, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.hist_readers.get_view(id) else { return hr_ret(E_INVALIDARG) }
+            let hr = match slot {
+                3u64 => write_counted_wide(o.doc.file_path, a.rdx, a.r8)
+                4u64 => write_counted_wide(o.doc.app_name, a.rdx, a.r8)
+                5u64 => write_counted_wide(o.doc.exe_path, a.rdx, a.r8)
+                6u64 => write_out_u32(a.rdx, o.doc.snapshots.len().to_u32())
+                7u64 => {
+                    let idx = low_u32(a.rdx).to_u64()
+                    if idx == 0u64 || idx > o.doc.snapshots.len() {
+                        E_INVALIDARG
+                    } else {
+                        write_out_filetime(a.r8, o.doc.snapshots[idx - 1u64].activation_date)
+                    }
+                }
+                8u64 => match read_filetime_u64(a.rdx) {
+                    .Ok(ft) => match find_snap_idx(o.doc, ft) {
+                        .Some(si) => write_counted_wide(o.doc.snapshots[si].runtime_version, a.r8, a.r9)
+                        .None => E_NOT_FOUND
+                    }
+                    .Err(e) => e
+                }
+                9u64 => match read_filetime_u64(a.rdx) {
+                    .Ok(ft) => match find_snap_idx(o.doc, ft) {
+                        .Some(si) => write_out_u32(a.r8, o.doc.snapshots[si].assemblies.len().to_u32())
+                        .None => E_NOT_FOUND
+                    }
+                    .Err(e) => e
+                }
+                _ => E_NOTIMPL
+            }
+            hr_ret(hr)
+        }
+    }
+}
+
+priv fn fn_create_history_reader(
+    mut state: MscorwksExtState,
+    file_path_va: u64,
+    pp_reader: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(pp_reader, 0u64) != S_OK { return E_POINTER }
+    let path = match read_wide_required(file_path_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if path.is_empty() { return E_INVALIDARG }
+    let bytes = match read_guest_file_checked(path, MAX_HISTORY_BYTES) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let text = match decode_text_bytes(bytes) {
+        .Ok(t) => t
+        .Err(_) => return E_INVALIDARG
+    }
+    let doc = match parse_history_ini(path, text) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_HIST_READER, id, [VT_HIST_READER_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.hist_readers.insert(id, HistoryReaderObj { refs: 1u32, base_va, doc: move doc })
+    guest_wr_u64(pp_reader, base_va)
+    S_OK
+}
+
+priv fn fn_lookup_history_assembly(
+    mut state: MscorwksExtState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let pp_hist_asm = a.arg(6u64)
+    if write_out_u64(pp_hist_asm, 0u64) != S_OK { return E_POINTER }
+    let ft = match read_filetime_u64(a.rdx) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let path = match read_wide_required(a.rcx) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if path.is_empty() { return E_INVALIDARG }
+    let target_name = match read_wide_required(a.r8) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    if target_name.is_empty() { return E_INVALIDARG }
+    let target_pkt = match read_wide_required(a.r9) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    let target_culture = match read_wide_optional(a.arg(4u64)) {
+        .Ok(opt) => normalize_culture(opt ?? "neutral")
+        .Err(hr) => return hr
+    }
+    let target_ver = match read_wide_required(a.arg(5u64)) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    if target_ver.is_empty() { return E_INVALIDARG }
+
+    let bytes = match read_guest_file_checked(path, MAX_HISTORY_BYTES) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let text = match decode_text_bytes(bytes) {
+        .Ok(t) => t
+        .Err(_) => return E_INVALIDARG
+    }
+    let doc = match parse_history_ini(path, text) {
+        .Ok(d) => d
+        .Err(hr) => return hr
+    }
+    let .Some(si) = find_snap_idx(doc, ft) else { return E_NOT_FOUND }
+    let snap = doc.snapshots[si]
+    let found: Option<HistoryAsmRecord> = .None
+    for i in 0u64..snap.assemblies.len() {
+        let rec = snap.assemblies[i]
+        if eq_ascii_ci(rec.asm_name, target_name)
+            && eq_ascii_ci(rec.public_key_token, target_pkt)
+            && normalize_culture(rec.culture) == target_culture
+            && eq_ascii_ci(rec.ver_ref, target_ver)
+        {
+            found = .Some(hist_rec_clone(rec))
+            break
+        }
+    }
+    let .Some(matched) = found else { return E_NOT_FOUND }
+    let .Some(va) = alloc_hist_asm(mut state, move matched) else { return E_OUTOFMEMORY }
+    guest_wr_u64(pp_hist_asm, va)
+    S_OK
+}

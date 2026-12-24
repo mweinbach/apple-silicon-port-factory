@@ -1,0 +1,1261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/clr53.rs (lines 1232..2708).
+
+/// `CreateCMSFromXml`, `CreateCMSFromXmlInternal`, `ParseManifest`,
+/// `ParseManifestInternal`, and the synthetic COM interfaces `IEnumUnknown` (7),
+/// `IFileEntry` (18) + `ISectionEntry` (5), generic `ISectionEntry` (5),
+/// `IMetadataSectionEntry` (26) + `ISectionEntry` (5), `ISection` (7) +
+/// `ISectionWithStringKey` (5) + `ISectionWithReferenceIdentityKey` (4),
+/// and `ICMS` (25).
+namespace win32_mscorwks_ext
+
+// ---------------------------------------------------------------------------
+// IEnumUnknown (7 slots)
+// ---------------------------------------------------------------------------
+
+priv struct EnumUnknownObj {
+    refs: u32
+    base_va: u64
+    items: Vec<u64>
+    pos: u64
+}
+
+priv fn alloc_enum_unknown(
+    mut state: MscorwksExtState,
+    move items: Vec<u64>,
+    pos: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_ENUM_UNK, id, [VT_ENUM_UNK_BASE]) else {
+        return .None
+    }
+    state.enum_unks.insert(id, EnumUnknownObj { refs: 1u32, base_va, items: move items, pos })
+    .Some(base_va)
+}
+
+priv fn dispatch_enum_unk(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_IENUM_UNKNOWN { return hr_ret(E_NOINTERFACE) }
+            let .Some(obj) = state.enum_unks.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let next = sat_add32(obj.refs, 1u32)
+            state.enum_unks.insert(id, EnumUnknownObj {
+                refs: next, base_va: obj.base_va, items: obj.items, pos: obj.pos
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else { return 0u64 }
+            let .Some(obj) = state.enum_unks.remove(id) else { return 0u64 }
+            let next = sat_add32(obj.refs, 1u32)
+            state.enum_unks.insert(id, EnumUnknownObj {
+                refs: next, base_va: obj.base_va, items: obj.items, pos: obj.pos
+            })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else { return 0u64 }
+            let .Some(obj) = state.enum_unks.remove(id) else { return 0u64 }
+            if obj.refs > 1u32 {
+                let next = obj.refs - 1u32
+                state.enum_unks.insert(id, EnumUnknownObj {
+                    refs: next, base_va: obj.base_va, items: obj.items, pos: obj.pos
+                })
+                return next.to_u64()
+            }
+            free_com_faces(mut state, obj.base_va, 1u64)
+            for i in 0u64..obj.items.len() {
+                com_release(mut state, obj.items[i])
+            }
+            0u64
+        }
+        3u64 => {
+            let celt = low_u32(a.rdx).to_u64()
+            let rgelt = a.r8
+            let pcelt = a.r9
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if celt > 1u64 && pcelt == 0u64 { return hr_ret(E_INVALIDARG) }
+            if pcelt != 0u64 && write_out_u32(pcelt, 0u32) != S_OK { return hr_ret(E_POINTER) }
+            if celt > 0u64 {
+                let .Some(bytes) = checked_mul64(celt, 8u64) else { return hr_ret(E_INVALIDARG) }
+                if !writable_ptr(rgelt, bytes) { return hr_ret(E_POINTER) }
+            }
+            let fetched: u64 = 0u64
+            while fetched < celt {
+                let next_item: Option<u64> = match state.enum_unks.get_view(id) {
+                    .Some(o) => if o.pos < o.items.len() { .Some(o.items[o.pos]) } else { .None }
+                    .None => .None
+                }
+                let .Some(item_va) = next_item else { break }
+                if com_add_ref(mut state, item_va) is .Err(hr) { return hr_ret(hr) }
+                guest_wr_u64(rgelt + fetched * 8u64, item_va)
+                let .Some(o) = state.enum_unks.remove(id) else { break }
+                state.enum_unks.insert(id, EnumUnknownObj {
+                    refs: o.refs, base_va: o.base_va, items: o.items, pos: o.pos + 1u64
+                })
+                fetched += 1u64
+            }
+            if pcelt != 0u64 { guest_wr_u32(pcelt, fetched.to_u32()) }
+            hr_ret(if fetched == celt { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let celt = low_u32(a.rdx).to_u64()
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.enum_unks.remove(id) else { return hr_ret(E_INVALIDARG) }
+            let total = o.items.len()
+            let rem = if total > o.pos { total - o.pos } else { 0u64 }
+            let ok = celt <= rem
+            let new_pos = if ok { o.pos + celt } else { total }
+            state.enum_unks.insert(id, EnumUnknownObj {
+                refs: o.refs, base_va: o.base_va, items: o.items, pos: new_pos
+            })
+            hr_ret(if ok { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(o) = state.enum_unks.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.enum_unks.insert(id, EnumUnknownObj {
+                refs: o.refs, base_va: o.base_va, items: o.items, pos: 0u64
+            })
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if write_out_u64(a.rdx, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_UNK, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let snap: Vec<u64> = []
+            let cur: u64 = 0u64
+            if state.enum_unks.get_view(id) is .Some(o) {
+                cur = o.pos
+                for i in 0u64..o.items.len() { snap.push(o.items[i]) }
+            }
+            let cloned: Vec<u64> = Vec.with_capacity(snap.len())
+            for i in 0u64..snap.len() {
+                if com_add_ref(mut state, snap[i]) is .Err(hr) {
+                    for j in 0u64..cloned.len() { com_release(mut state, cloned[j]) }
+                    return hr_ret(hr)
+                }
+                cloned.push(snap[i])
+            }
+            let .Some(va) = alloc_enum_unknown(mut state, move cloned, cur) else {
+                for j in 0u64..snap.len() { com_release(mut state, snap[j]) }
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            guest_wr_u64(a.rdx, va)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IFileEntry (18 slots, face 0) + ISectionEntry (5 slots, face 1)
+// ---------------------------------------------------------------------------
+
+priv struct FileEntryObj {
+    refs: u32
+    base_va: u64
+    data: ParsedFileEntry
+}
+
+priv fn alloc_file_entry(
+    mut state: MscorwksExtState,
+    move data: ParsedFileEntry,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_FILE_ENTRY, id, [VT_FILE_ENTRY_BASE, VT_FILE_ENTRY_SE_BASE]) else {
+        return .None
+    }
+    state.file_entries.insert(id, FileEntryObj { refs: 1u32, base_va, data: move data })
+    .Some(base_va)
+}
+
+priv fn fe_qi_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    expected_face: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_FILE_ENTRY, expected_face) else {
+        return E_INVALIDARG
+    }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let target_face = if iid == IID_IUNKNOWN || iid == IID_IFILE_ENTRY {
+        0u64
+    } else if iid == IID_ISECTION_ENTRY {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(o) = state.file_entries.remove(id) else { return E_INVALIDARG }
+    let iface = o.base_va + target_face * 8u64
+    state.file_entries.insert(id, FileEntryObj {
+        refs: sat_add32(o.refs, 1u32), base_va: o.base_va, data: o.data
+    })
+    guest_wr_u64(ppv_va, iface)
+    S_OK
+}
+
+priv fn fe_addref_common(mut state: MscorwksExtState, this_va: u64, expected_face: u32) -> u64 {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_FILE_ENTRY, expected_face) else { return 0u64 }
+    let .Some(o) = state.file_entries.remove(id) else { return 0u64 }
+    let next = sat_add32(o.refs, 1u32)
+    state.file_entries.insert(id, FileEntryObj { refs: next, base_va: o.base_va, data: o.data })
+    next.to_u64()
+}
+
+priv fn fe_release_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    expected_face: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_FILE_ENTRY, expected_face) else { return 0u64 }
+    let .Some(o) = state.file_entries.remove(id) else { return 0u64 }
+    if o.refs > 1u32 {
+        let next = o.refs - 1u32
+        state.file_entries.insert(id, FileEntryObj { refs: next, base_va: o.base_va, data: o.data })
+        return next.to_u64()
+    }
+    free_com_faces(mut state, o.base_va, 2u64)
+    0u64
+}
+
+priv fn dispatch_file_entry(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(fe_qi_common(mut state, a.rcx, a.rdx, a.r8, 0u32))
+        1u64 => fe_addref_common(mut state, a.rcx, 0u32)
+        2u64 => fe_release_common(mut state, a.rcx, 0u32)
+        3u64 => hr_ret(E_NOTIMPL)
+        11u64 => hr_ret(write_out_u64(a.rdx, 0u64))
+        12u64 => hr_ret(write_out_u32(a.rdx, 0u32))
+        17u64 => hr_ret(write_out_u64(a.rdx, 0u64))
+        _ => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILE_ENTRY, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let .Some(d) = (match state.file_entries.get_view(id) {
+                .Some(o) => .Some(file_entry_clone(o.data))
+                .None => .None
+            }) else { return hr_ret(E_INVALIDARG) }
+            let hr = match slot {
+                4u64 => write_cotask_wide_out(mut state, a.rdx, .Some(d.name))
+                5u64 => write_out_u32(a.rdx, d.hash_alg)
+                6u64 => write_cotask_wide_out(mut state, a.rdx, d.load_from)
+                7u64 => write_cotask_wide_out(mut state, a.rdx, d.source_path)
+                8u64 => write_cotask_wide_out(mut state, a.rdx, d.import_path)
+                9u64 => write_cotask_wide_out(mut state, a.rdx, d.source_name)
+                10u64 => write_cotask_wide_out(mut state, a.rdx, d.location)
+                13u64 => write_out_u64(a.rdx, d.size)
+                14u64 => write_cotask_wide_out(mut state, a.rdx, d.group)
+                15u64 => write_out_u32(a.rdx, d.flags)
+                16u64 => write_out_u32(a.rdx, d.writable_type)
+                _ => E_NOTIMPL
+            }
+            hr_ret(hr)
+        }
+    }
+}
+
+priv fn dispatch_file_entry_se(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(fe_qi_common(mut state, a.rcx, a.rdx, a.r8, 1u32))
+        1u64 => fe_addref_common(mut state, a.rcx, 1u32)
+        2u64 => fe_release_common(mut state, a.rcx, 1u32)
+        3u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            hr_ret(E_NOT_FOUND)
+        }
+        4u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILE_ENTRY, 1u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let fid = low_u32(a.rdx)
+            let val: Option<str> = match state.file_entries.get_view(id) {
+                .Some(o) => match fid {
+                    0u32 => .Some(o.data.name.clone())
+                    1u32 => clone_opt_str(o.data.load_from)
+                    2u32 => clone_opt_str(o.data.source_path)
+                    _ => return hr_ret(E_NOT_FOUND)
+                }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_cotask_wide_out(mut state, a.r8, val))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic ISectionEntry (5 slots)
+// ---------------------------------------------------------------------------
+
+priv struct GenericEntryObj {
+    refs: u32
+    base_va: u64
+    fields: Vec<StrPair>
+    identity: Option<ParsedIdentity>
+}
+
+priv fn alloc_generic_entry(
+    mut state: MscorwksExtState,
+    move fields: Vec<StrPair>,
+    move identity: Option<ParsedIdentity>,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_GEN_ENTRY, id, [VT_GEN_ENTRY_BASE]) else {
+        return .None
+    }
+    state.gen_entries.insert(id, GenericEntryObj {
+        refs: 1u32, base_va, fields: move fields, identity: move identity
+    })
+    .Some(base_va)
+}
+
+priv fn dispatch_gen_entry(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_GEN_ENTRY, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_ISECTION_ENTRY { return hr_ret(E_NOINTERFACE) }
+            let .Some(o) = state.gen_entries.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.gen_entries.insert(id, GenericEntryObj {
+                refs: sat_add32(o.refs, 1u32), base_va: o.base_va, fields: o.fields, identity: o.identity
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_GEN_ENTRY, 0u32) else { return 0u64 }
+            let .Some(o) = state.gen_entries.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            state.gen_entries.insert(id, GenericEntryObj {
+                refs: next, base_va: o.base_va, fields: o.fields, identity: o.identity
+            })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_GEN_ENTRY, 0u32) else { return 0u64 }
+            let .Some(o) = state.gen_entries.remove(id) else { return 0u64 }
+            if o.refs > 1u32 {
+                let next = o.refs - 1u32
+                state.gen_entries.insert(id, GenericEntryObj {
+                    refs: next, base_va: o.base_va, fields: o.fields, identity: o.identity
+                })
+                return next.to_u64()
+            }
+            free_com_faces(mut state, o.base_va, 1u64)
+            0u64
+        }
+        3u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_GEN_ENTRY, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if low_u32(a.rdx) == 0u32 {
+                let opt_id: Option<ParsedIdentity> = match state.gen_entries.get_view(id) {
+                    .Some(o) => match o.identity {
+                        .Some(pid) => .Some(identity_clone(pid))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                if opt_id is .Some(pid) {
+                    return match build_isolation_identity(pid, false) {
+                        .Ok(va) => { guest_wr_u64(a.r8, va); hr_ret(S_OK) }
+                        .Err(hr) => hr_ret(hr)
+                    }
+                }
+            }
+            hr_ret(E_NOT_FOUND)
+        }
+        4u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_GEN_ENTRY, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let fid = low_u32(a.rdx).to_u64()
+            let val: Option<str> = match state.gen_entries.get_view(id) {
+                .Some(o) => if fid < o.fields.len() { .Some(o.fields[fid].value.clone()) } else { .None }
+                .None => .None
+            }
+            let .Some(v) = val else { return hr_ret(E_NOT_FOUND) }
+            hr_ret(write_cotask_wide_out(mut state, a.r8, .Some(v)))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMetadataSectionEntry (26 slots, face 0) + ISectionEntry (5 slots, face 1)
+// ---------------------------------------------------------------------------
+
+priv struct MetaEntryObj {
+    refs: u32
+    base_va: u64
+    local_path: Option<str>
+    content_type: Option<str>
+    runtime_version: Option<str>
+    default_perm_set_id: Option<str>
+    exec_level: Option<str>
+    ui_access: bool
+    manifest_flags: u32
+}
+
+priv fn mse_qi_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    expected_face: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_META_ENTRY, expected_face) else {
+        return E_INVALIDARG
+    }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let tf = if iid == IID_IUNKNOWN || iid == IID_IMETADATA_SECTION_ENTRY {
+        0u64
+    } else if iid == IID_ISECTION_ENTRY {
+        1u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(o) = state.meta_entries.remove(id) else { return E_INVALIDARG }
+    let iface = o.base_va + tf * 8u64
+    state.meta_entries.insert(id, MetaEntryObj {
+        refs: sat_add32(o.refs, 1u32), base_va: o.base_va,
+        local_path: o.local_path, content_type: o.content_type,
+        runtime_version: o.runtime_version, default_perm_set_id: o.default_perm_set_id,
+        exec_level: o.exec_level, ui_access: o.ui_access, manifest_flags: o.manifest_flags
+    })
+    guest_wr_u64(ppv_va, iface)
+    S_OK
+}
+
+priv fn mse_addref_common(mut state: MscorwksExtState, this_va: u64, expected_face: u32) -> u64 {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_META_ENTRY, expected_face) else { return 0u64 }
+    let .Some(o) = state.meta_entries.remove(id) else { return 0u64 }
+    let next = sat_add32(o.refs, 1u32)
+    state.meta_entries.insert(id, MetaEntryObj {
+        refs: next, base_va: o.base_va,
+        local_path: o.local_path, content_type: o.content_type,
+        runtime_version: o.runtime_version, default_perm_set_id: o.default_perm_set_id,
+        exec_level: o.exec_level, ui_access: o.ui_access, manifest_flags: o.manifest_flags
+    })
+    next.to_u64()
+}
+
+priv fn mse_release_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    expected_face: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_META_ENTRY, expected_face) else { return 0u64 }
+    let .Some(o) = state.meta_entries.remove(id) else { return 0u64 }
+    if o.refs > 1u32 {
+        let next = o.refs - 1u32
+        state.meta_entries.insert(id, MetaEntryObj {
+            refs: next, base_va: o.base_va,
+            local_path: o.local_path, content_type: o.content_type,
+            runtime_version: o.runtime_version, default_perm_set_id: o.default_perm_set_id,
+            exec_level: o.exec_level, ui_access: o.ui_access, manifest_flags: o.manifest_flags
+        })
+        return next.to_u64()
+    }
+    free_com_faces(mut state, o.base_va, 2u64)
+    0u64
+}
+
+priv fn dispatch_meta_entry(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(mse_qi_common(mut state, a.rcx, a.rdx, a.r8, 0u32))
+        1u64 => mse_addref_common(mut state, a.rcx, 0u32)
+        2u64 => mse_release_common(mut state, a.rcx, 0u32)
+        3u64 => hr_ret(E_NOTIMPL)
+        4u64 => hr_ret(write_out_u32(a.rdx, 1u32))
+        6u64 | 9u64 | 11u64 | 15u64 => hr_ret(write_out_u32(a.rdx, 0u32))
+        7u64 | 10u64 | 14u64 | 16u64 | 17u64 | 18u64 | 22u64 | 23u64 | 24u64 | 25u64 => {
+            hr_ret(write_out_u64(a.rdx, 0u64))
+        }
+        _ => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_META_ENTRY, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            if slot == 5u64 {
+                let mf = match state.meta_entries.get_view(id) {
+                    .Some(o) => o.manifest_flags
+                    .None => return hr_ret(E_INVALIDARG)
+                }
+                return hr_ret(write_out_u32(a.rdx, mf))
+            }
+            if slot == 21u64 {
+                let ui = match state.meta_entries.get_view(id) {
+                    .Some(o) => o.ui_access
+                    .None => return hr_ret(E_INVALIDARG)
+                }
+                return hr_ret(write_out_bool(a.rdx, ui))
+            }
+            let val: Option<str> = match state.meta_entries.get_view(id) {
+                .Some(o) => match slot {
+                    8u64 => clone_opt_str(o.local_path)
+                    12u64 => clone_opt_str(o.content_type)
+                    13u64 => clone_opt_str(o.runtime_version)
+                    19u64 => clone_opt_str(o.default_perm_set_id)
+                    20u64 => clone_opt_str(o.exec_level)
+                    _ => return hr_ret(E_NOTIMPL)
+                }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_cotask_wide_out(mut state, a.rdx, val))
+        }
+    }
+}
+
+priv fn dispatch_meta_entry_se(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(mse_qi_common(mut state, a.rcx, a.rdx, a.r8, 1u32))
+        1u64 => mse_addref_common(mut state, a.rcx, 1u32)
+        2u64 => mse_release_common(mut state, a.rcx, 1u32)
+        3u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            hr_ret(E_NOT_FOUND)
+        }
+        4u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_META_ENTRY, 1u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let fid = low_u32(a.rdx)
+            let val: Option<str> = match state.meta_entries.get_view(id) {
+                .Some(o) => match fid {
+                    0u32 => clone_opt_str(o.local_path)
+                    1u32 => clone_opt_str(o.exec_level)
+                    2u32 => clone_opt_str(o.default_perm_set_id)
+                    _ => return hr_ret(E_NOT_FOUND)
+                }
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_cotask_wide_out(mut state, a.r8, val))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISection (7, face 0) + ISectionWithStringKey (5, face 1) + RefIdKey (4, face 2)
+// ---------------------------------------------------------------------------
+
+priv enum SectionItem {
+    StrKeyed { key: str, obj_va: u64 }
+    RefKeyed { id: ParsedIdentity, obj_va: u64 }
+}
+
+priv fn section_item_va(it: SectionItem) -> u64 {
+    match it {
+        .StrKeyed { obj_va, .. } => obj_va
+        .RefKeyed { obj_va, .. } => obj_va
+    }
+}
+
+priv struct SectionObj {
+    refs: u32
+    base_va: u64
+    section_id: u32
+    section_name: str
+    supports_str_key: bool
+    supports_ref_key: bool
+    items: Vec<SectionItem>
+}
+
+priv fn alloc_section(
+    mut state: MscorwksExtState,
+    section_id: u32,
+    section_name: str,
+    supports_str_key: bool,
+    supports_ref_key: bool,
+    move items: Vec<SectionItem>,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(
+        mut state,
+        KIND_SECTION,
+        id,
+        [VT_SECTION_BASE, VT_SECTION_STR_BASE, VT_SECTION_REF_BASE],
+    ) else {
+        release_section_items(mut state, move items)
+        return .None
+    }
+    state.sections.insert(id, SectionObj {
+        refs: 1u32, base_va, section_id, section_name: section_name.clone(),
+        supports_str_key, supports_ref_key, items: move items
+    })
+    .Some(base_va)
+}
+
+priv fn sec_qi_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    expected_face: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_SECTION, expected_face) else {
+        return E_INVALIDARG
+    }
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    let (sup_s, sup_r) = match state.sections.get_view(id) {
+        .Some(o) => (o.supports_str_key, o.supports_ref_key)
+        .None => return E_INVALIDARG
+    }
+    let tf = if iid == IID_IUNKNOWN || iid == IID_ISECTION {
+        0u64
+    } else if iid == IID_ISECTION_WITH_STRING_KEY && sup_s {
+        1u64
+    } else if iid == IID_ISECTION_WITH_REF_ID_KEY && sup_r {
+        2u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(o) = state.sections.remove(id) else { return E_INVALIDARG }
+    let iface = o.base_va + tf * 8u64
+    state.sections.insert(id, SectionObj {
+        refs: sat_add32(o.refs, 1u32), base_va: o.base_va, section_id: o.section_id,
+        section_name: o.section_name, supports_str_key: o.supports_str_key,
+        supports_ref_key: o.supports_ref_key, items: o.items
+    })
+    guest_wr_u64(ppv_va, iface)
+    S_OK
+}
+
+priv fn sec_addref_common(mut state: MscorwksExtState, this_va: u64, expected_face: u32) -> u64 {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_SECTION, expected_face) else { return 0u64 }
+    let .Some(o) = state.sections.remove(id) else { return 0u64 }
+    let next = sat_add32(o.refs, 1u32)
+    state.sections.insert(id, SectionObj {
+        refs: next, base_va: o.base_va, section_id: o.section_id,
+        section_name: o.section_name, supports_str_key: o.supports_str_key,
+        supports_ref_key: o.supports_ref_key, items: o.items
+    })
+    next.to_u64()
+}
+
+priv fn sec_release_common(
+    mut state: MscorwksExtState,
+    this_va: u64,
+    expected_face: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let .Some(id) = lookup_face_exact(state, this_va, KIND_SECTION, expected_face) else { return 0u64 }
+    let .Some(o) = state.sections.remove(id) else { return 0u64 }
+    if o.refs > 1u32 {
+        let next = o.refs - 1u32
+        state.sections.insert(id, SectionObj {
+            refs: next, base_va: o.base_va, section_id: o.section_id,
+            section_name: o.section_name, supports_str_key: o.supports_str_key,
+            supports_ref_key: o.supports_ref_key, items: o.items
+        })
+        return next.to_u64()
+    }
+    free_com_faces(mut state, o.base_va, 3u64)
+    for i in 0u64..o.items.len() {
+        com_release(mut state, section_item_va(o.items[i]))
+    }
+    0u64
+}
+
+priv fn release_section_items(
+    mut state: MscorwksExtState,
+    move items: Vec<SectionItem>,
+) needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    for i in 0u64..items.len() {
+        com_release(mut state, section_item_va(items[i]))
+    }
+}
+
+priv fn dispatch_section(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(sec_qi_common(mut state, a.rcx, a.rdx, a.r8, 0u32))
+        1u64 => sec_addref_common(mut state, a.rcx, 0u32)
+        2u64 => sec_release_common(mut state, a.rcx, 0u32)
+        3u64 => {
+            if write_out_u64(a.rdx, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SECTION, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let snap: Vec<u64> = []
+            if state.sections.get_view(id) is .Some(o) {
+                for i in 0u64..o.items.len() { snap.push(section_item_va(o.items[i])) }
+            }
+            let cloned: Vec<u64> = Vec.with_capacity(snap.len())
+            for i in 0u64..snap.len() {
+                if com_add_ref(mut state, snap[i]) is .Err(hr) {
+                    for j in 0u64..cloned.len() { com_release(mut state, cloned[j]) }
+                    return hr_ret(hr)
+                }
+                cloned.push(snap[i])
+            }
+            let .Some(en_va) = alloc_enum_unknown(mut state, move cloned, 0u64) else {
+                for j in 0u64..snap.len() { com_release(mut state, snap[j]) }
+                return hr_ret(E_OUTOFMEMORY)
+            }
+            guest_wr_u64(a.rdx, en_va)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SECTION, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let cnt = match state.sections.get_view(id) {
+                .Some(o) => o.items.len().to_u32()
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_out_u32(a.rdx, cnt))
+        }
+        5u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SECTION, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let sid = match state.sections.get_view(id) {
+                .Some(o) => o.section_id
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_out_u32(a.rdx, sid))
+        }
+        6u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SECTION, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let nm = match state.sections.get_view(id) {
+                .Some(o) => o.section_name.clone()
+                .None => return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_cotask_wide_out(mut state, a.rdx, .Some(nm)))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_section_str(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(sec_qi_common(mut state, a.rcx, a.rdx, a.r8, 1u32))
+        1u64 => sec_addref_common(mut state, a.rcx, 1u32)
+        2u64 => sec_release_common(mut state, a.rcx, 1u32)
+        3u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SECTION, 1u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let key = match read_wide_required(a.rdx) {
+                .Ok(k) => k
+                .Err(hr) => return hr_ret(hr)
+            }
+            let found_va: u64 = 0u64
+            if state.sections.get_view(id) is .Some(o) {
+                for i in 0u64..o.items.len() {
+                    if o.items[i] is .StrKeyed { key: k, obj_va } {
+                        if eq_ascii_ci(k, key) { found_va = obj_va; break }
+                    }
+                }
+            }
+            if found_va == 0u64 { return hr_ret(E_NOT_FOUND) }
+            if com_add_ref(mut state, found_va) is .Err(hr) { return hr_ret(hr) }
+            guest_wr_u64(a.r8, found_va)
+            hr_ret(S_OK)
+        }
+        4u64 => hr_ret(write_out_bool(a.rdx, true))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_section_ref(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => hr_ret(sec_qi_common(mut state, a.rcx, a.rdx, a.r8, 2u32))
+        1u64 => sec_addref_common(mut state, a.rcx, 2u32)
+        2u64 => sec_release_common(mut state, a.rcx, 2u32)
+        3u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SECTION, 2u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let target = match read_identity_via_com(mut state, a.rdx, IID_IREFERENCE_IDENTITY) {
+                .Ok(t) => t
+                .Err(hr) => return hr_ret(hr)
+            }
+            let found_va: u64 = 0u64
+            if state.sections.get_view(id) is .Some(o) {
+                for i in 0u64..o.items.len() {
+                    if o.items[i] is .RefKeyed { id: item_id, obj_va } {
+                        if identity_matches_ref(item_id, target) { found_va = obj_va; break }
+                    }
+                }
+            }
+            if found_va == 0u64 { return hr_ret(E_NOT_FOUND) }
+            if com_add_ref(mut state, found_va) is .Err(hr) { return hr_ret(hr) }
+            guest_wr_u64(a.r8, found_va)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ICMS (25 slots)
+// ---------------------------------------------------------------------------
+
+priv struct CmsObj {
+    refs: u32
+    base_va: u64
+    manifest: ParsedManifest
+}
+
+priv fn cms_make_empty_section(
+    mut state: MscorwksExtState,
+    sec_id: u32,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let name = match sec_id {
+        2u32 => "CategoryMembershipSection"
+        10u32 => "PermissionSetSection"
+        12u32 => "AssemblyRequestSection"
+        13u32 => "RegistryKeySection"
+        14u32 => "DirectorySection"
+        15u32 => "FileAssociationSection"
+        16u32 => "CompatibleFrameworksSection"
+        17u32 => "EventSection"
+        18u32 => "EventMapSection"
+        19u32 => "EventTagSection"
+        20u32 => "CounterSetSection"
+        21u32 => "CounterSection"
+        _ => "Section"
+    }
+    let .Some(va) = alloc_section(mut state, sec_id, name, true, false, []) else {
+        return E_OUTOFMEMORY
+    }
+    guest_wr_u64(ppv, va)
+    S_OK
+}
+
+priv fn cms_get_section_slot(
+    mut state: MscorwksExtState,
+    id: u32,
+    slot: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if slot == 3u64 {
+        let opt_id: Option<ParsedIdentity> = match state.cms_objs.get_view(id) {
+            .Some(o) => match o.manifest.identity {
+                .Some(pid) => .Some(identity_clone(pid))
+                .None => .None
+            }
+            .None => return E_INVALIDARG
+        }
+        let .Some(pid) = opt_id else { return S_OK }
+        return match build_isolation_identity(pid, true) {
+            .Ok(va) => { guest_wr_u64(ppv, va); S_OK }
+            .Err(hr) => hr
+        }
+    }
+    if slot == 4u64 {
+        let files: Vec<ParsedFileEntry> = []
+        if state.cms_objs.get_view(id) is .Some(o) {
+            for i in 0u64..o.manifest.files.len() {
+                files.push(file_entry_clone(o.manifest.files[i]))
+            }
+        }
+        let items: Vec<SectionItem> = []
+        for i in 0u64..files.len() {
+            let f = file_entry_clone(files[i])
+            let key = f.name.clone()
+            let .Some(ev) = alloc_file_entry(mut state, move f) else {
+                release_section_items(mut state, move items)
+                return E_OUTOFMEMORY
+            }
+            items.push(.StrKeyed { key: move key, obj_va: ev })
+        }
+        let .Some(va) = alloc_section(mut state, 1u32, "FileSection", true, false, move items) else {
+            return E_OUTOFMEMORY
+        }
+        guest_wr_u64(ppv, va)
+        return S_OK
+    }
+    if slot == 9u64 {
+        let refs: Vec<ParsedAsmRefEntry> = []
+        if state.cms_objs.get_view(id) is .Some(o) {
+            for i in 0u64..o.manifest.asm_refs.len() {
+                refs.push(ParsedAsmRefEntry {
+                    identity: identity_clone(o.manifest.asm_refs[i].identity)
+                    codebase: clone_opt_str(o.manifest.asm_refs[i].codebase)
+                    size: o.manifest.asm_refs[i].size
+                })
+            }
+        }
+        let items: Vec<SectionItem> = []
+        for i in 0u64..refs.len() {
+            let fields: Vec<StrPair> = []
+            if identity_display_text(refs[i].identity) is .Some(disp) {
+                fields.push(StrPair { key: "Identity", value: move disp })
+            }
+            if refs[i].codebase is .Some(cb) {
+                fields.push(StrPair { key: "Codebase", value: cb.clone() })
+            }
+            fields.push(StrPair { key: "Size", value: u64_to_dec(refs[i].size) })
+            let rid = identity_clone(refs[i].identity)
+            let rid2 = identity_clone(refs[i].identity)
+            let .Some(ev) = alloc_generic_entry(mut state, move fields, .Some(move rid)) else {
+                release_section_items(mut state, move items)
+                return E_OUTOFMEMORY
+            }
+            items.push(.RefKeyed { id: move rid2, obj_va: ev })
+        }
+        let .Some(va) = alloc_section(mut state, 6u32, "AssemblyReferenceSection", false, true, move items) else {
+            return E_OUTOFMEMORY
+        }
+        guest_wr_u64(ppv, va)
+        return S_OK
+    }
+    if slot == 12u64 {
+        let eps: Vec<ParsedEntryPoint> = []
+        if state.cms_objs.get_view(id) is .Some(o) {
+            for i in 0u64..o.manifest.entry_points.len() {
+                let eid: Option<ParsedIdentity> = match o.manifest.entry_points[i].identity {
+                    .Some(pid) => .Some(identity_clone(pid))
+                    .None => .None
+                }
+                eps.push(ParsedEntryPoint {
+                    name: o.manifest.entry_points[i].name.clone()
+                    command_file: clone_opt_str(o.manifest.entry_points[i].command_file)
+                    command_params: clone_opt_str(o.manifest.entry_points[i].command_params)
+                    identity: move eid
+                })
+            }
+        }
+        let items: Vec<SectionItem> = []
+        for i in 0u64..eps.len() {
+            let fields: Vec<StrPair> = [StrPair { key: "Name", value: eps[i].name.clone() }]
+            if eps[i].command_file is .Some(f) { fields.push(StrPair { key: "CommandFile", value: f.clone() }) }
+            if eps[i].command_params is .Some(p) { fields.push(StrPair { key: "CommandParameters", value: p.clone() }) }
+            let eid: Option<ParsedIdentity> = match eps[i].identity {
+                .Some(pid) => .Some(identity_clone(pid))
+                .None => .None
+            }
+            let .Some(ev) = alloc_generic_entry(mut state, move fields, move eid) else {
+                release_section_items(mut state, move items)
+                return E_OUTOFMEMORY
+            }
+            items.push(.StrKeyed { key: eps[i].name.clone(), obj_va: ev })
+        }
+        let .Some(va) = alloc_section(mut state, 9u32, "EntryPointSection", true, false, move items) else {
+            return E_OUTOFMEMORY
+        }
+        guest_wr_u64(ppv, va)
+        return S_OK
+    }
+    if slot == 14u64 {
+        let mid = alloc_id(mut state)
+        let .Some(mva) = alloc_com_faces(mut state, KIND_META_ENTRY, mid, [VT_META_ENTRY_BASE, VT_META_ENTRY_SE_BASE]) else {
+            return E_OUTOFMEMORY
+        }
+        let .Some(o) = state.cms_objs.get_view(id) else {
+            free_com_faces(mut state, mva, 2u64)
+            return E_INVALIDARG
+        }
+        let ct: Option<str> = match o.manifest.content_type {
+            .Some(s) => .Some(s.clone())
+            .None => .Some("application/x-ms-manifest")
+        }
+        state.meta_entries.insert(mid, MetaEntryObj {
+            refs: 1u32, base_va: mva,
+            local_path: clone_opt_str(o.manifest.local_path),
+            content_type: move ct,
+            runtime_version: clone_opt_str(o.manifest.runtime_image_version),
+            default_perm_set_id: clone_opt_str(o.manifest.default_perm_set_id),
+            exec_level: clone_opt_str(o.manifest.requested_exec_level),
+            ui_access: o.manifest.requested_ui_access,
+            manifest_flags: o.manifest.manifest_flags
+        })
+        guest_wr_u64(ppv, mva)
+        return S_OK
+    }
+    // Pair/string-backed sections: 6=com, 7=progid, 8=clr_surrogate, 10=window_class, 11=string.
+    let pairs: Vec<StrPair> = []
+    if state.cms_objs.get_view(id) is .Some(o) {
+        if slot == 6u64 {
+            for i in 0u64..o.manifest.com_classes.len() {
+                pairs.push(StrPair { key: o.manifest.com_classes[i].key.clone(), value: o.manifest.com_classes[i].value.clone() })
+            }
+        } else if slot == 7u64 {
+            for i in 0u64..o.manifest.prog_ids.len() {
+                pairs.push(StrPair { key: o.manifest.prog_ids[i].key.clone(), value: o.manifest.prog_ids[i].value.clone() })
+            }
+        } else if slot == 8u64 {
+            for i in 0u64..o.manifest.clr_surrogates.len() {
+                pairs.push(StrPair { key: o.manifest.clr_surrogates[i].key.clone(), value: o.manifest.clr_surrogates[i].value.clone() })
+            }
+        } else if slot == 10u64 {
+            for i in 0u64..o.manifest.window_classes.len() {
+                pairs.push(StrPair { key: o.manifest.window_classes[i].clone(), value: "" })
+            }
+        } else if slot == 11u64 {
+            for i in 0u64..o.manifest.strings.len() {
+                pairs.push(StrPair { key: o.manifest.strings[i].key.clone(), value: o.manifest.strings[i].value.clone() })
+            }
+        }
+    }
+    let items: Vec<SectionItem> = []
+    for i in 0u64..pairs.len() {
+        let fields: Vec<StrPair> = if slot == 6u64 {
+            [StrPair { key: "Clsid", value: pairs[i].key.clone() }, StrPair { key: "ProgId", value: pairs[i].value.clone() }]
+        } else if slot == 7u64 {
+            [StrPair { key: "ProgId", value: pairs[i].key.clone() }, StrPair { key: "Clsid", value: pairs[i].value.clone() }]
+        } else if slot == 8u64 {
+            [StrPair { key: "Clsid", value: pairs[i].key.clone() }, StrPair { key: "Name", value: pairs[i].value.clone() }]
+        } else if slot == 10u64 {
+            [StrPair { key: "ClassName", value: pairs[i].key.clone() }]
+        } else {
+            [StrPair { key: "Value", value: pairs[i].value.clone() }]
+        }
+        let .Some(ev) = alloc_generic_entry(mut state, move fields, .None) else {
+            release_section_items(mut state, move items)
+            return E_OUTOFMEMORY
+        }
+        items.push(.StrKeyed { key: pairs[i].key.clone(), obj_va: ev })
+    }
+    let (sec_id, sec_name) = match slot {
+        6u64 => (3u32, "COMRedirectionSection")
+        7u64 => (4u32, "ProgIdRedirectionSection")
+        8u64 => (5u32, "CLRSurrogateSection")
+        10u64 => (7u32, "WindowClassSection")
+        _ => (8u32, "StringSection")
+    }
+    let .Some(va) = alloc_section(mut state, sec_id, sec_name, true, false, move items) else {
+        return E_OUTOFMEMORY
+    }
+    guest_wr_u64(ppv, va)
+    S_OK
+}
+
+priv fn dispatch_cms(
+    mut state: MscorwksExtState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    match slot {
+        0u64 => {
+            if write_out_u64(a.r8, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_CMS, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let iid = match read_guid_checked(a.rdx) {
+                .Ok(g) => g
+                .Err(hr) => return hr_ret(hr)
+            }
+            if iid != IID_IUNKNOWN && iid != IID_ICMS { return hr_ret(E_NOINTERFACE) }
+            let .Some(o) = state.cms_objs.remove(id) else { return hr_ret(E_INVALIDARG) }
+            state.cms_objs.insert(id, CmsObj {
+                refs: sat_add32(o.refs, 1u32), base_va: o.base_va, manifest: o.manifest
+            })
+            guest_wr_u64(a.r8, a.rcx)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_CMS, 0u32) else { return 0u64 }
+            let .Some(o) = state.cms_objs.remove(id) else { return 0u64 }
+            let next = sat_add32(o.refs, 1u32)
+            state.cms_objs.insert(id, CmsObj { refs: next, base_va: o.base_va, manifest: o.manifest })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_CMS, 0u32) else { return 0u64 }
+            let .Some(o) = state.cms_objs.remove(id) else { return 0u64 }
+            if o.refs > 1u32 {
+                let next = o.refs - 1u32
+                state.cms_objs.insert(id, CmsObj { refs: next, base_va: o.base_va, manifest: o.manifest })
+                return next.to_u64()
+            }
+            free_com_faces(mut state, o.base_va, 1u64)
+            0u64
+        }
+        _ => {
+            if write_out_u64(a.rdx, 0u64) != S_OK { return hr_ret(E_POINTER) }
+            let .Some(id) = lookup_face_exact(state, a.rcx, KIND_CMS, 0u32) else {
+                return hr_ret(E_INVALIDARG)
+            }
+            let hr = match slot {
+                3u64 | 4u64 | 6u64 | 7u64 | 8u64 | 9u64 | 10u64 | 11u64 | 12u64 | 14u64 => {
+                    cms_get_section_slot(mut state, id, slot, a.rdx)
+                }
+                5u64 => cms_make_empty_section(mut state, 2u32, a.rdx)
+                13u64 => cms_make_empty_section(mut state, 10u32, a.rdx)
+                15u64 => cms_make_empty_section(mut state, 12u32, a.rdx)
+                16u64 => cms_make_empty_section(mut state, 13u32, a.rdx)
+                17u64 => cms_make_empty_section(mut state, 14u32, a.rdx)
+                18u64 => cms_make_empty_section(mut state, 15u32, a.rdx)
+                19u64 => cms_make_empty_section(mut state, 16u32, a.rdx)
+                20u64 => cms_make_empty_section(mut state, 17u32, a.rdx)
+                21u64 => cms_make_empty_section(mut state, 18u32, a.rdx)
+                22u64 => cms_make_empty_section(mut state, 19u32, a.rdx)
+                23u64 => cms_make_empty_section(mut state, 20u32, a.rdx)
+                24u64 => cms_make_empty_section(mut state, 21u32, a.rdx)
+                _ => E_NOTIMPL
+            }
+            hr_ret(hr)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported CMS & manifest entry points
+// ---------------------------------------------------------------------------
+
+priv fn create_cms_from_bytes(
+    mut state: MscorwksExtState,
+    bytes: [u8],
+    local_path: Option<str>,
+    error_cb: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    let iid = match read_guid_checked(riid_va) {
+        .Ok(g) => g
+        .Err(hr) => return hr
+    }
+    if error_cb != 0u64 {
+        if com_method_target(state, error_cb, 3u64) is .Err(hr) { return hr }
+    }
+    let text = match decode_text_bytes(bytes) {
+        .Ok(t) => t
+        .Err(hr) => {
+            invoke_parse_error_cb(
+                mut state,
+                error_cb,
+                XmlParseErr { line: 1u32, col: 1u32, cch: 1u32, hr },
+                clone_opt_str(local_path),
+            )
+            return hr
+        }
+    }
+    let manifest = match parse_manifest_xml(text, clone_opt_str(local_path)) {
+        .Ok(m) => m
+        .Err(err) => {
+            invoke_parse_error_cb(mut state, error_cb, err, clone_opt_str(local_path))
+            return err.hr
+        }
+    }
+    if iid != IID_IUNKNOWN && iid != IID_ICMS { return E_NOINTERFACE }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_CMS, id, [VT_CMS_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.cms_objs.insert(id, CmsObj { refs: 1u32, base_va, manifest: move manifest })
+    guest_wr_u64(ppv_va, base_va)
+    S_OK
+}
+
+priv fn fn_create_cms_from_xml(
+    mut state: MscorwksExtState,
+    buffer_va: u64,
+    buffer_size: u32,
+    error_cb: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    if buffer_va == 0u64 || buffer_size == 0u32 { return E_INVALIDARG }
+    let sz = buffer_size.to_u64()
+    if sz > MAX_MANIFEST_BYTES { return E_OUTOFMEMORY }
+    if !readable_ptr(buffer_va, sz) { return E_POINTER }
+    let bytes = guest_read_bytes(buffer_va, sz)
+    create_cms_from_bytes(mut state, bytes, .None, error_cb, riid_va, ppv_va)
+}
+
+priv fn fn_parse_manifest(
+    mut state: MscorwksExtState,
+    manifest_path_va: u64,
+    error_cb: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscorwksExtHost } {
+    if write_out_u64(ppv_va, 0u64) != S_OK { return E_POINTER }
+    let path = match read_wide_required(manifest_path_va) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    if path.is_empty() { return E_INVALIDARG }
+    if read_guid_checked(riid_va) is .Err(_) { return E_POINTER }
+    if error_cb != 0u64 {
+        if com_method_target(state, error_cb, 3u64) is .Err(hr) { return hr }
+    }
+    let bytes = match read_guest_file_checked(path, MAX_MANIFEST_BYTES) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    create_cms_from_bytes(mut state, bytes, .Some(move path), error_cb, riid_va, ppv_va)
+}

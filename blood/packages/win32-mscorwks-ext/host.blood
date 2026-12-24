@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Host service boundary for `win32_mscorwks_ext` (Wave W5 slot `0x81`).
+
+/// Decoupled host service bridging `win32_mscorwks_ext` to `port-runner`,
+/// `win32-mscorwks-core` (`0x80`, `zap573`), `mscoree` (`isolation`),
+/// `rometadata`, `ole32` (`CoTaskMem*`), `kernel32` (process heap, module
+/// lookup, priority class, bounded VFS reads), `win32-bcrypt` (SHA-1 via
+/// Apple `CommonCrypto`), and confined `FixedDirectory` shadow-cache I/O.
+///
+/// The default `MscorwksExtHost.Unavailable` layer fails closed without faking
+/// success. `task_alloc` returns `.None` when unavailable (falling back to the
+/// owned `MscorwksExtState` heap for caller-returned buffers, tracked for
+/// `try_free_alloc` and released on `.destroy()`); returning `.Some(0)` from a
+/// wired host injects a real `E_OUTOFMEMORY` without fallback.
+namespace win32_mscorwks_ext
+
+/// Result of a host `FixedDirectory` operation returning a `u64` handle or Win32 error code.
+@derive(Copy, Eq, Show)
+pub struct HostHandleResult {
+    pub win32_err: u32
+    pub handle: u64
+}
+
+/// Result of a host `FixedDirectory::entries` call.
+@derive(Eq, Show)
+pub struct HostEntriesResult {
+    pub win32_err: u32
+    pub entries: Vec<str>
+    pub remaining_budget: u64
+}
+
+/// Result of a host `PinnedFile::read_all` call.
+@derive(Eq, Show)
+pub struct HostBytesResult {
+    pub win32_err: u32
+    pub bytes: Vec<u8>
+}
+
+/// Result of a host `guest_dos_target` / `fixed_mount_root` lookup.
+@derive(Eq, Show)
+pub enum HostPathLookup {
+    Found(str)
+    NotFound
+    Unavailable
+}
+
+/// External runtime service consumed by `win32_mscorwks_ext`.
+pub service MscorwksExtHost default MscorwksExtHost.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probing, code validation, and outbound Win64 dispatch
+    // -----------------------------------------------------------------------
+
+    /// Probe whether `[addr, addr + len)` is accessible for read (`write=false`)
+    /// or write (`write=true`). `.None` means host probing is unavailable.
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Optional remaining heap-block size starting at `ptr` (for bounded reads).
+    fn heap_block_size(ptr: u64) -> Option<u64>
+
+    /// Optional allocation generation token for `addr` (detects retirement across callbacks).
+    fn allocation_generation(addr: u64) -> Option<u64>
+
+    /// Verify whether `addr` is a valid callable guest/thunk code pointer.
+    fn is_code_ptr(addr: u64) -> Option<bool>
+
+    /// Invoke a Win64 callable guest/host VA with up to 8 integer/pointer arguments.
+    /// Returns `.None` when callback dispatch is unavailable.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // CoTaskMem & process heap / module lookup (`functions343`)
+    // -----------------------------------------------------------------------
+
+    /// `CoTaskMemAlloc`. `.None` falls back to the local heap; `.Some(0)` injects OOM.
+    fn task_alloc(bytes: u64) -> Option<u64>
+    /// `CoTaskMemFree`. Returns `true` if freed by the host allocator.
+    fn task_free(ptr: u64) -> bool
+
+    /// `HeapAlloc(GetProcessHeap(), flags, bytes)` for `EEHeapAllocInProcessHeap`.
+    fn process_heap_alloc(flags: u32, bytes: u64) -> u64
+    /// `HeapFree(GetProcessHeap(), flags, ptr)` for `EEHeapFreeInProcessHeap`.
+    fn process_heap_free(flags: u32, ptr: u64) -> u32
+
+    /// Exact synthetic/guest VA of `kernel32!LoadLibraryExW` for `GetCLRFunction`.
+    fn clr_load_library_ex_va() -> Option<u64>
+    /// Exact synthetic/guest VA of `kernel32!FreeLibrary` for `GetCLRFunction`.
+    fn clr_free_library_va() -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // Process priority & sibling `zap573` bridge (`worker593`)
+    // -----------------------------------------------------------------------
+
+    /// `SetPriorityClass(CURRENT_PROCESS, class)` mapped to `HRESULT`.
+    fn set_priority_class_current(class: u32) -> i32
+    /// Acquire a default `Zapper` handle from sibling `win32-mscorwks-core` (`zap573`).
+    fn zap_create_default() -> HostPtrResult
+    /// Invoke `zap573::display(zapper_handle, name_va)` returning `HRESULT`.
+    fn zap_display(zapper_handle: u64, name_va: u64) -> i32
+    /// Release a previously acquired `Zapper` handle.
+    fn zap_release(zapper_handle: u64)
+
+    // -----------------------------------------------------------------------
+    // Bounded guest file read & isolation / metadata bridges (`clr53`)
+    // -----------------------------------------------------------------------
+
+    /// Read a guest VFS file strictly bounded by `max_bytes`.
+    /// Empty files return `.Err(E_INVALIDARG)`; oversized files `.Err(E_OUTOFMEMORY)`;
+    /// OS errors return `HRESULT_FROM_WIN32(err)`.
+    fn read_guest_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, i32>
+
+    /// Construct an `IDefinitionIdentity` (`is_definition=true`) or `IReferenceIdentity`
+    /// (`false`) COM object from sorted lowercase manifest identity attributes.
+    fn create_manifest_identity(attrs: [StrPair], is_definition: bool) -> HostPtrResult
+
+    /// Open a read-only `rometadata` scope from raw PE/`BSJB` bytes and return `riid`.
+    fn open_md_scope_from_bytes(bytes: [u8], name: str, riid: port_bytes.Guid) -> HostPtrResult
+
+    /// Extract the pinned raw `BSJB` metadata root bytes from a verified `IMetaDataImport` VA.
+    /// Returns `.None` if `import_va` is not a live `rometadata` scope.
+    fn md_import_root(import_va: u64) -> Option<Vec<u8>>
+
+    // -----------------------------------------------------------------------
+    // Shadow-cache VFS & SHA-1 (`shadow562`, backed by CommonCrypto)
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` when shadow-heap mode is active (`DeleteShadowCache` returns `E_NOTIMPL`).
+    fn shadow_heap_on() -> bool
+    /// Canonical `guest_dos_target(dir)` string (or `.Unavailable`).
+    fn guest_dos_target(dir: str) -> HostPathLookup
+    /// Canonical `fixed_mount_root(base)` string (`.NotFound` -> `E_INVALIDARG`).
+    fn fixed_mount_root(base: str) -> HostPathLookup
+    /// Compute the 20-byte SHA-1 digest of `data` (via Apple `CommonCrypto`, never `std.crypto`).
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]>
+    /// `FixedDirectory::open(guest_path, mount_root)`.
+    fn shadow_dir_open(guest_path: str, mount_root: str) -> HostHandleResult
+    /// `FixedDirectory::child(parent_handle, name)`.
+    fn shadow_dir_child(parent_handle: u64, name: str) -> HostHandleResult
+    /// `FixedDirectory::entries(dir_handle, budget)`.
+    fn shadow_dir_entries(dir_handle: u64, budget: u64) -> HostEntriesResult
+    /// `FixedDirectory::pin_child(dir_handle, name)`.
+    fn shadow_dir_pin_child(dir_handle: u64, name: str) -> HostHandleResult
+    /// `PinnedFile::read_all(pin_handle, max_bytes)`.
+    fn shadow_pin_read_all(pin_handle: u64, max_bytes: u64) -> HostBytesResult
+    /// Close a pinned file handle (only when not consumed by `shadow_dir_retire_pair`).
+    fn shadow_pin_close(pin_handle: u64)
+    /// `FixedDirectory::retire_pair(parent, child_dir, payload_pin, metadata_pin)`.
+    /// Consumes `child_dir`, `payload_pin`, and `metadata_pin` regardless of outcome.
+    fn shadow_dir_retire_pair(
+        parent_handle: u64,
+        child_dir_handle: u64,
+        payload_pin_handle: u64,
+        metadata_pin_handle: u64,
+    ) -> u32
+    /// `FixedDirectory::prune_empty(dir_handle)`.
+    fn shadow_dir_prune_empty(dir_handle: u64) -> u32
+    /// Close a `FixedDirectory` handle (only when not consumed by `shadow_dir_retire_pair`).
+    fn shadow_dir_close(dir_handle: u64)
+}
+
+/// Fail-closed default `MscorwksExtHost` layer used by `dispatch_va`.
+pub layer MscorwksExtHost.Unavailable: MscorwksExtHost {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn heap_block_size(_p: u64) -> Option<u64> { .None }
+    fn allocation_generation(_a: u64) -> Option<u64> { .None }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn task_alloc(_b: u64) -> Option<u64> { .None }
+    fn task_free(_p: u64) -> bool { false }
+    fn process_heap_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn process_heap_free(_flags: u32, _ptr: u64) -> u32 { 0u32 }
+    fn clr_load_library_ex_va() -> Option<u64> { .None }
+    fn clr_free_library_va() -> Option<u64> { .None }
+
+    fn set_priority_class_current(_class: u32) -> i32 { E_NOTIMPL }
+    fn zap_create_default() -> HostPtrResult { HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn zap_display(_z: u64, _n: u64) -> i32 { E_NOTIMPL }
+    fn zap_release(_z: u64) {}
+
+    fn read_guest_file_bounded(_p: str, _m: u64) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn create_manifest_identity(_a: [StrPair], _d: bool) -> HostPtrResult {
+        HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn open_md_scope_from_bytes(_b: [u8], _n: str, _r: port_bytes.Guid) -> HostPtrResult {
+        HostPtrResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn md_import_root(_i: u64) -> Option<Vec<u8>> { .None }
+
+    fn shadow_heap_on() -> bool { false }
+    fn guest_dos_target(_d: str) -> HostPathLookup { .Unavailable }
+    fn fixed_mount_root(_b: str) -> HostPathLookup { .Unavailable }
+    fn sha1_digest(_d: [u8]) -> Option<[u8; 20]> { .None }
+    fn shadow_dir_open(_p: str, _r: str) -> HostHandleResult {
+        HostHandleResult { win32_err: 120u32, handle: 0u64 }
+    }
+    fn shadow_dir_child(_p: u64, _n: str) -> HostHandleResult {
+        HostHandleResult { win32_err: 120u32, handle: 0u64 }
+    }
+    fn shadow_dir_entries(_d: u64, b: u64) -> HostEntriesResult {
+        HostEntriesResult { win32_err: 120u32, entries: [], remaining_budget: b }
+    }
+    fn shadow_dir_pin_child(_d: u64, _n: str) -> HostHandleResult {
+        HostHandleResult { win32_err: 120u32, handle: 0u64 }
+    }
+    fn shadow_pin_read_all(_p: u64, _m: u64) -> HostBytesResult {
+        HostBytesResult { win32_err: 120u32, bytes: [] }
+    }
+    fn shadow_pin_close(_p: u64) {}
+    fn shadow_dir_retire_pair(_p: u64, _c: u64, _a: u64, _b: u64) -> u32 { 120u32 }
+    fn shadow_dir_prune_empty(_d: u64) -> u32 { 120u32 }
+    fn shadow_dir_close(_d: u64) {}
+}

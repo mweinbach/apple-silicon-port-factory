@@ -1,0 +1,1137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/mscorwks/clr53.rs (lines 4260..5726)
+// and crates/win32-rt/src/misc/clr/metadata.rs (`parse_metadata_streams`,
+// `read_compressed_uint`, `decode_type_def_or_ref_coded`).
+
+/// ECMA-335 `BSJB` metadata stream parser, 45-table reader, sealed `PROT_READ`
+/// guest-slab materializer, and `InternalMdData` query helpers for
+/// `IMDInternalImport`.
+namespace win32_mscorwks_ext
+
+priv const COR_GLOBAL_PARENT_TOKEN: u32 = 0x0200_0001u32
+priv const MD_ENUM_SIMPLE: u32 = 0u32
+priv const MD_ENUM_DYNARRAY: u32 = 2u32
+priv const MD_ENUM_CUSTOM: u32 = 3u32
+
+// ECMA-335 table IDs (II.22).
+priv const MDT_MODULE: u8 = 0x00u8
+priv const MDT_TYPE_REF: u8 = 0x01u8
+priv const MDT_TYPE_DEF: u8 = 0x02u8
+priv const MDT_FIELD_PTR: u8 = 0x03u8
+priv const MDT_FIELD: u8 = 0x04u8
+priv const MDT_METHOD_PTR: u8 = 0x05u8
+priv const MDT_METHOD_DEF: u8 = 0x06u8
+priv const MDT_PARAM_PTR: u8 = 0x07u8
+priv const MDT_PARAM: u8 = 0x08u8
+priv const MDT_INTERFACE_IMPL: u8 = 0x09u8
+priv const MDT_MEMBER_REF: u8 = 0x0Au8
+priv const MDT_CONSTANT: u8 = 0x0Bu8
+priv const MDT_CUSTOM_ATTRIBUTE: u8 = 0x0Cu8
+priv const MDT_FIELD_MARSHAL: u8 = 0x0Du8
+priv const MDT_DECL_SECURITY: u8 = 0x0Eu8
+priv const MDT_CLASS_LAYOUT: u8 = 0x0Fu8
+priv const MDT_FIELD_LAYOUT: u8 = 0x10u8
+priv const MDT_STAND_ALONE_SIG: u8 = 0x11u8
+priv const MDT_EVENT_MAP: u8 = 0x12u8
+priv const MDT_EVENT_PTR: u8 = 0x13u8
+priv const MDT_EVENT: u8 = 0x14u8
+priv const MDT_PROPERTY_MAP: u8 = 0x15u8
+priv const MDT_PROPERTY_PTR: u8 = 0x16u8
+priv const MDT_PROPERTY: u8 = 0x17u8
+priv const MDT_METHOD_SEMANTICS: u8 = 0x18u8
+priv const MDT_METHOD_IMPL: u8 = 0x19u8
+priv const MDT_MODULE_REF: u8 = 0x1Au8
+priv const MDT_TYPE_SPEC: u8 = 0x1Bu8
+priv const MDT_IMPL_MAP: u8 = 0x1Cu8
+priv const MDT_FIELD_RVA: u8 = 0x1Du8
+priv const MDT_ENC_LOG: u8 = 0x1Eu8
+priv const MDT_ENC_MAP: u8 = 0x1Fu8
+priv const MDT_ASSEMBLY: u8 = 0x20u8
+priv const MDT_ASSEMBLY_PROCESSOR: u8 = 0x21u8
+priv const MDT_ASSEMBLY_OS: u8 = 0x22u8
+priv const MDT_ASSEMBLY_REF: u8 = 0x23u8
+priv const MDT_ASSEMBLY_REF_PROCESSOR: u8 = 0x24u8
+priv const MDT_ASSEMBLY_REF_OS: u8 = 0x25u8
+priv const MDT_FILE: u8 = 0x26u8
+priv const MDT_EXPORTED_TYPE: u8 = 0x27u8
+priv const MDT_MANIFEST_RESOURCE: u8 = 0x28u8
+priv const MDT_NESTED_CLASS: u8 = 0x29u8
+priv const MDT_GENERIC_PARAM: u8 = 0x2Au8
+priv const MDT_METHOD_SPEC: u8 = 0x2Bu8
+priv const MDT_GENERIC_PARAM_CONSTRAINT: u8 = 0x2Cu8
+
+priv const CODED_TYPE_DEF_OR_REF: [u8; 3] = [MDT_TYPE_DEF, MDT_TYPE_REF, MDT_TYPE_SPEC]
+priv const CODED_HAS_CONSTANT: [u8; 3] = [MDT_FIELD, MDT_PARAM, MDT_PROPERTY]
+priv const CODED_HAS_CUSTOM_ATTR: [u8; 22] = [
+    MDT_METHOD_DEF, MDT_FIELD, MDT_TYPE_REF, MDT_TYPE_DEF, MDT_PARAM, MDT_INTERFACE_IMPL,
+    MDT_MEMBER_REF, MDT_MODULE, MDT_DECL_SECURITY, MDT_PROPERTY, MDT_EVENT, MDT_STAND_ALONE_SIG,
+    MDT_MODULE_REF, MDT_TYPE_SPEC, MDT_ASSEMBLY, MDT_ASSEMBLY_REF, MDT_FILE, MDT_EXPORTED_TYPE,
+    MDT_MANIFEST_RESOURCE, MDT_GENERIC_PARAM, MDT_GENERIC_PARAM_CONSTRAINT, MDT_METHOD_SPEC,
+]
+priv const CODED_HAS_FIELD_MARSHAL: [u8; 2] = [MDT_FIELD, MDT_PARAM]
+priv const CODED_HAS_DECL_SECURITY: [u8; 3] = [MDT_TYPE_DEF, MDT_METHOD_DEF, MDT_ASSEMBLY]
+priv const CODED_MEMBER_REF_PARENT: [u8; 5] = [
+    MDT_TYPE_DEF, MDT_TYPE_REF, MDT_MODULE_REF, MDT_METHOD_DEF, MDT_TYPE_SPEC,
+]
+priv const CODED_HAS_SEMANTICS: [u8; 2] = [MDT_EVENT, MDT_PROPERTY]
+priv const CODED_METHOD_DEF_OR_REF: [u8; 2] = [MDT_METHOD_DEF, MDT_MEMBER_REF]
+priv const CODED_MEMBER_FORWARDED: [u8; 2] = [MDT_FIELD, MDT_METHOD_DEF]
+priv const CODED_IMPLEMENTATION: [u8; 3] = [MDT_FILE, MDT_ASSEMBLY_REF, MDT_EXPORTED_TYPE]
+priv const CODED_CUSTOM_ATTR_TYPE: [u8; 5] = [0xFFu8, 0xFFu8, MDT_METHOD_DEF, MDT_MEMBER_REF, 0xFFu8]
+priv const CODED_RESOLUTION_SCOPE: [u8; 4] = [
+    MDT_MODULE, MDT_MODULE_REF, MDT_ASSEMBLY_REF, MDT_TYPE_REF,
+]
+priv const CODED_TYPE_OR_METHOD_DEF: [u8; 2] = [MDT_TYPE_DEF, MDT_METHOD_DEF]
+
+@derive(Copy, Eq, Show)
+priv struct MdSpan { start: u64, len: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct MdModuleRow { name: u32, mvid: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdTypeRefRow { resolution_scope: u32, name: u32, namespace_idx: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdTypeDefRow { flags: u32, name: u32, namespace_idx: u32, extends: u32, field_list: u32, method_list: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdFieldRow { flags: u16, name: u32, signature: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdMethodDefRow { rva: u32, impl_flags: u16, flags: u16, name: u32, signature: u32, param_list: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdParamRow { flags: u16, sequence: u16, name: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdInterfaceImplRow { class_rid: u32, interface: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdMemberRefRow { class_tok: u32, name: u32, signature: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdConstantRow { elem_type: u8, parent: u32, value: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdCustomAttrRow { parent: u32, attr_type: u32, value: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdFieldMarshalRow { parent: u32, native_type: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdDeclSecurityRow { action: u16, parent: u32, permission_set: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdClassLayoutRow { packing_size: u16, class_size: u32, parent_rid: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdFieldLayoutRow { offset: u32, field_rid: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdEventMapRow { parent_rid: u32, event_list: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdEventRow { flags: u16, name: u32, event_type: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdPropertyMapRow { parent_rid: u32, property_list: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdPropertyRow { flags: u16, name: u32, sig: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdMethodSemanticsRow { semantics: u16, method_rid: u32, association: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdMethodImplRow { class_rid: u32, method_body: u32, method_decl: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdImplMapRow { mapping_flags: u16, member_forwarded: u32, import_name: u32, import_scope_rid: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdFieldRvaRow { rva: u32, field_rid: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdAssemblyRow { hash_alg: u32, v0: u16, v1: u16, v2: u16, v3: u16, flags: u32, public_key: u32, name: u32, culture: u32, hash_value: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdFileRow { flags: u32, name: u32, hash_value: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdExportedTypeRow { flags: u32, type_def_id: u32, name: u32, namespace_idx: u32, implementation: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdManifestResourceRow { offset: u32, flags: u32, name: u32, implementation: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdNestedClassRow { nested_rid: u32, enclosing_rid: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdGenericParamRow { number: u16, flags: u16, owner: u32, name: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdMethodSpecRow { method: u32, instantiation: u32 }
+@derive(Copy, Eq, Show)
+priv struct MdGenericParamConstraintRow { owner_rid: u32, constraint: u32 }
+
+priv struct InternalMdData {
+    slab_va: u64
+    slab_len: u64
+    ver_off: u64
+    tables_off: u64
+    tables_len: u64
+    strings_off: u64
+    strings_raw_len: u64
+    us_off: u64
+    guid_off: u64
+    blob_off: u64
+    stream_version: u32
+    table_spans: [MdSpan; 45]
+    table_counts: [u32; 45]
+    strings_heap: Vec<u8>
+    us_heap: Vec<u8>
+    guid_heap: Vec<u8>
+    blob_heap: Vec<u8>
+    modules: Vec<MdModuleRow>
+    type_refs: Vec<MdTypeRefRow>
+    type_defs: Vec<MdTypeDefRow>
+    fields: Vec<MdFieldRow>
+    method_defs: Vec<MdMethodDefRow>
+    params: Vec<MdParamRow>
+    interface_impls: Vec<MdInterfaceImplRow>
+    member_refs: Vec<MdMemberRefRow>
+    constants: Vec<MdConstantRow>
+    custom_attrs: Vec<MdCustomAttrRow>
+    field_marshals: Vec<MdFieldMarshalRow>
+    decl_securities: Vec<MdDeclSecurityRow>
+    class_layouts: Vec<MdClassLayoutRow>
+    field_layouts: Vec<MdFieldLayoutRow>
+    stand_alone_sigs: Vec<u32>
+    event_maps: Vec<MdEventMapRow>
+    events: Vec<MdEventRow>
+    property_maps: Vec<MdPropertyMapRow>
+    properties: Vec<MdPropertyRow>
+    method_semantics: Vec<MdMethodSemanticsRow>
+    method_impls: Vec<MdMethodImplRow>
+    module_refs: Vec<u32>
+    type_specs: Vec<u32>
+    impl_maps: Vec<MdImplMapRow>
+    field_rvas: Vec<MdFieldRvaRow>
+    assemblies: Vec<MdAssemblyRow>
+    assembly_refs: Vec<MdAssemblyRow>
+    files: Vec<MdFileRow>
+    exported_types: Vec<MdExportedTypeRow>
+    manifest_resources: Vec<MdManifestResourceRow>
+    nested_classes: Vec<MdNestedClassRow>
+    generic_params: Vec<MdGenericParamRow>
+    method_specs: Vec<MdMethodSpecRow>
+    generic_param_constraints: Vec<MdGenericParamConstraintRow>
+}
+
+priv struct InternalMdObj {
+    refs: u32
+    base_va: u64
+    slab_va: u64
+    slab_len: u64
+    public_scope_va: u64
+    data: InternalMdData
+    dyn_enums: Map<u64, Vec<u32>>
+    next_enum_key: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct MdCompressed {
+    value: u32
+    next_pos: u64
+}
+
+priv fn read_compressed_uint(b: [u8], pos: u64) -> Option<MdCompressed> {
+    let n = b.len()
+    if pos >= n { return .None }
+    let b0 = b[pos]
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some(MdCompressed { value: b0.to_u32(), next_pos: pos + 1u64 })
+    }
+    if (b0 & 0xC0u8) == 0x80u8 {
+        if pos + 2u64 > n { return .None }
+        let v = (((b0 & 0x3Fu8).to_u32()) << 8u32) | b[pos + 1u64].to_u32()
+        return .Some(MdCompressed { value: v, next_pos: pos + 2u64 })
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 {
+        if pos + 4u64 > n { return .None }
+        let v = (((b0 & 0x1Fu8).to_u32()) << 24u32)
+            | (b[pos + 1u64].to_u32() << 16u32)
+            | (b[pos + 2u64].to_u32() << 8u32)
+            | b[pos + 3u64].to_u32()
+        return .Some(MdCompressed { value: v, next_pos: pos + 4u64 })
+    }
+    .None
+}
+
+priv fn md_decode_coded(raw: u32, tag_bits: u32, tables: [u8]) -> u32 {
+    if raw == 0u32 { return 0u32 }
+    let mask = (1u32 << tag_bits) - 1u32
+    let tag = (raw & mask).to_u64()
+    let rid = raw >> tag_bits
+    if rid == 0u32 || tag >= tables.len() { return 0u32 }
+    let t = tables[tag]
+    if t == 0xFFu8 { 0u32 } else { (t.to_u32() << 24u32) | rid }
+}
+
+priv fn decode_type_def_or_ref_coded(coded: u32) -> u32 {
+    md_decode_coded(coded, 2u32, CODED_TYPE_DEF_OR_REF)
+}
+
+priv fn md_rd_u8(b: [u8], o: u64) -> Result<u8, i32> {
+    if o < b.len() { .Ok(b[o]) } else { .Err(CLDB_E_FILE_CORRUPT) }
+}
+
+priv fn md_rd_u16(b: [u8], o: u64) -> Result<u16, i32> {
+    let .Some(end) = checked_add64(o, 2u64) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    if end <= b.len() { .Ok(std.bytes.load_u16_le(b, o)) } else { .Err(CLDB_E_FILE_CORRUPT) }
+}
+
+priv fn md_rd_u32(b: [u8], o: u64) -> Result<u32, i32> {
+    let .Some(end) = checked_add64(o, 4u64) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    if end <= b.len() { .Ok(std.bytes.load_u32_le(b, o)) } else { .Err(CLDB_E_FILE_CORRUPT) }
+}
+
+priv fn md_rd_u64(b: [u8], o: u64) -> Result<u64, i32> {
+    let .Some(end) = checked_add64(o, 8u64) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    if end <= b.len() { .Ok(std.bytes.load_u64_le(b, o)) } else { .Err(CLDB_E_FILE_CORRUPT) }
+}
+
+priv fn md_rd_idx(b: [u8], mut cur: u64, wide: bool) -> Result<u32, i32> {
+    if wide {
+        let v = match md_rd_u32(b, cur) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        cur += 4u64
+        .Ok(v)
+    } else {
+        let v = match md_rd_u16(b, cur) {
+            .Ok(x) => x.to_u32()
+            .Err(e) => return .Err(e)
+        }
+        cur += 2u64
+        .Ok(v)
+    }
+}
+
+priv struct MdStreams {
+    version_z: Vec<u8>
+    tables: Vec<u8>
+    strings: Vec<u8>
+    us: Vec<u8>
+    guid: Vec<u8>
+    blob: Vec<u8>
+}
+
+priv fn copy_slice(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { out.push_byte(src[start + i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_metadata_streams(md: [u8]) -> Result<MdStreams, i32> {
+    let n = md.len()
+    if n < 16u64 { return .Err(CLDB_E_FILE_CORRUPT) }
+    let sig = std.bytes.load_u32_le(md, 0u64)
+    if sig != 0x424A_5342u32 { return .Err(CLDB_E_FILE_CORRUPT) }
+    let ver_len = std.bytes.load_u32_le(md, 12u64).to_u64()
+    let .Some(ver_end) = checked_add64(16u64, ver_len) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    if ver_end > n { return .Err(CLDB_E_FILE_CORRUPT) }
+    let ver_nul = ver_end
+    for i in 16u64..ver_end {
+        if md[i] == 0u8 { ver_nul = i; break }
+    }
+    let ver_str = decode_utf8_lossy_slice(md, 16u64, ver_nul)
+    let ver_buf = std.bytes.Bytes.with_capacity(ver_str.len() + 1u64)
+    ver_buf.push_str(ver_str)
+    ver_buf.push_byte(0u8)
+    let version_z = std.bytes.Bytes.into_vec(move ver_buf)
+
+    let .Some(aligned) = (try port_bytes.align_up_u64(ver_end, 4u64)).ok() else {
+        return .Err(CLDB_E_FILE_CORRUPT)
+    }
+    let num_streams = match md_rd_u16(md, aligned + 2u64) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    let cur = aligned + 4u64
+    let tables: Vec<u8> = []
+    let strings: Vec<u8> = []
+    let us: Vec<u8> = []
+    let guid: Vec<u8> = []
+    let blob: Vec<u8> = []
+    let ranges: Vec<MdSpan> = []
+
+    for _ in 0u64..num_streams {
+        let .Some(hdr_end) = checked_add64(cur, 8u64) else { return .Err(CLDB_E_FILE_CORRUPT) }
+        if hdr_end > n { return .Err(CLDB_E_FILE_CORRUPT) }
+        let s_off = std.bytes.load_u32_le(md, cur).to_u64()
+        let s_size = std.bytes.load_u32_le(md, cur + 4u64).to_u64()
+        cur = hdr_end
+        let nul = n
+        let k = cur
+        while k < n {
+            if md[k] == 0u8 { nul = k; break }
+            k += 1u64
+        }
+        if nul == n { return .Err(CLDB_E_FILE_CORRUPT) }
+        let name = decode_utf8_lossy_slice(md, cur, nul)
+        let .Some(step) = (try port_bytes.align_up_u64((nul - cur) + 1u64, 4u64)).ok() else {
+            return .Err(CLDB_E_FILE_CORRUPT)
+        }
+        let .Some(next_cur) = checked_add64(cur, step) else { return .Err(CLDB_E_FILE_CORRUPT) }
+        if next_cur > n { return .Err(CLDB_E_FILE_CORRUPT) }
+        cur = next_cur
+        let .Some(s_end) = checked_add64(s_off, s_size) else { return .Err(CLDB_E_FILE_CORRUPT) }
+        if s_end > n { return .Err(CLDB_E_FILE_CORRUPT) }
+        if s_size != 0u64 {
+            ranges.push(MdSpan { start: s_off, len: s_size })
+        }
+        if name == "#~" || name == "#-" {
+            tables = copy_slice(md, s_off, s_size)
+        } else if name == "#Strings" {
+            strings = copy_slice(md, s_off, s_size)
+        } else if name == "#US" {
+            us = copy_slice(md, s_off, s_size)
+        } else if name == "#GUID" {
+            guid = copy_slice(md, s_off, s_size)
+        } else if name == "#Blob" {
+            blob = copy_slice(md, s_off, s_size)
+        }
+    }
+
+    // Insertion-sort non-empty stream ranges and reject header/stream overlaps.
+    for i in 1u64..ranges.len() {
+        let j = i
+        while j > 0u64 && ranges[j].start < ranges[j - 1u64].start {
+            let tmp = ranges[j - 1u64]
+            ranges[j - 1u64] = ranges[j]
+            ranges[j] = tmp
+            j -= 1u64
+        }
+    }
+    if !ranges.is_empty() && ranges[0u64].start < cur {
+        return .Err(CLDB_E_FILE_CORRUPT)
+    }
+    for i in 1u64..ranges.len() {
+        let prev_end = ranges[i - 1u64].start + ranges[i - 1u64].len
+        if prev_end > ranges[i].start { return .Err(CLDB_E_FILE_CORRUPT) }
+    }
+    .Ok(MdStreams {
+        version_z: move version_z, tables: move tables, strings: move strings,
+        us: move us, guid: move guid, blob: move blob
+    })
+}
+
+priv fn sz_tbl_wide(counts: [u32; 45], t: u8) -> bool {
+    let idx = t.to_u64()
+    if idx < 45u64 { counts[idx] >= 65_536u32 } else { false }
+}
+
+priv fn sz_tbl_sz(counts: [u32; 45], t: u8) -> u64 {
+    if sz_tbl_wide(counts, t) { 4u64 } else { 2u64 }
+}
+
+priv fn sz_coded_wide(counts: [u32; 45], tag_bits: u32, tables: [u8]) -> bool {
+    let limit = 1u32 << (16u32 - tag_bits)
+    for i in 0u64..tables.len() {
+        let t = tables[i]
+        if t != 0xFFu8 && t.to_u64() < 45u64 && counts[t.to_u64()] >= limit {
+            return true
+        }
+    }
+    false
+}
+
+priv fn md_data_empty() -> InternalMdData {
+    InternalMdData {
+        slab_va: 0u64, slab_len: 0u64, ver_off: 0u64, tables_off: 0u64, tables_len: 0u64,
+        strings_off: 0u64, strings_raw_len: 1u64, us_off: 0u64, guid_off: 0u64, blob_off: 0u64,
+        stream_version: 0x0002_0000u32,
+        table_spans: [MdSpan { start: 0u64, len: 0u64 }; 45],
+        table_counts: [0u32; 45],
+        strings_heap: [0u8], us_heap: [0u8], guid_heap: [], blob_heap: [0u8],
+        modules: [], type_refs: [], type_defs: [], fields: [], method_defs: [], params: [],
+        interface_impls: [], member_refs: [], constants: [], custom_attrs: [], field_marshals: [],
+        decl_securities: [], class_layouts: [], field_layouts: [], stand_alone_sigs: [],
+        event_maps: [], events: [], property_maps: [], properties: [], method_semantics: [],
+        method_impls: [], module_refs: [], type_specs: [], impl_maps: [], field_rvas: [],
+        assemblies: [], assembly_refs: [], files: [], exported_types: [], manifest_resources: [],
+        nested_classes: [], generic_params: [], method_specs: [], generic_param_constraints: [],
+    }
+}
+
+priv fn md_corrupt() -> Result<(), i32> { .Err(CLDB_E_FILE_CORRUPT) }
+
+priv fn md_skip_rows(t_len: u64, cur: u64, n: u64, row_sz: u64) -> Result<u64, i32> {
+    let .Some(bytes) = checked_mul64(n, row_sz) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    let .Some(next) = checked_add64(cur, bytes) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    if next > t_len { .Err(CLDB_E_FILE_CORRUPT) } else { .Ok(next) }
+}
+
+priv fn md_parse_tables(mut d: InternalMdData, t: [u8]) -> Result<(), i32> {
+    let t_len = t.len()
+    if t_len < 24u64 { return .Err(CLDB_E_FILE_CORRUPT) }
+    let major = t[4u64].to_u32()
+    let minor = t[5u64].to_u32()
+    d.stream_version = (major << 16u32) | minor
+    let heap_sizes = t[6u64]
+    let valid = std.bytes.load_u64_le(t, 8u64)
+    let cur: u64 = 24u64
+    let counts: [u32; 45] = [0u32; 45]
+    for i in 0u64..64u64 {
+        if (valid & (1u64 << i)) != 0u64 {
+            let c = match md_rd_u32(t, cur) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            cur += 4u64
+            if c > 0x00FF_FFFFu32 { return .Err(CLDB_E_FILE_CORRUPT) }
+            if i < 45u64 {
+                counts[i] = c
+            } else if c != 0u32 {
+                return .Err(CLDB_E_FILE_CORRUPT)
+            }
+        }
+    }
+    if (heap_sizes & 0x40u8) != 0u8 { cur += 4u64 }
+    if cur > t_len { return .Err(CLDB_E_FILE_CORRUPT) }
+    d.table_counts = counts
+    let str_w = (heap_sizes & 0x01u8) != 0u8
+    let guid_w = (heap_sizes & 0x02u8) != 0u8
+    let blob_w = (heap_sizes & 0x04u8) != 0u8
+    let guid_sz: u64 = if guid_w { 4u64 } else { 2u64 }
+
+    for ti in 0u64..45u64 {
+        let tid = ti.to_u8()
+        let n = counts[ti].to_u64()
+        let start_off = cur
+        if n == 0u64 {
+            d.table_spans[ti] = MdSpan { start: start_off, len: 0u64 }
+            continue
+        }
+        match tid {
+                MDT_MODULE => {
+                    for _ in 0u64..n {
+                        cur += 2u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let mvid = md_rd_idx(t, mut cur, guid_w)?
+                        cur += guid_sz * 2u64
+                        if cur > t_len { md_corrupt()? }
+                        d.modules.push(MdModuleRow { name, mvid })
+                    }
+                }
+                MDT_TYPE_REF => {
+                    let rs_w = sz_coded_wide(counts, 2u32, CODED_RESOLUTION_SCOPE)
+                    for _ in 0u64..n {
+                        let rs = md_decode_coded(md_rd_idx(t, mut cur, rs_w)?, 2u32, CODED_RESOLUTION_SCOPE)
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let ns = md_rd_idx(t, mut cur, str_w)?
+                        d.type_refs.push(MdTypeRefRow { resolution_scope: rs, name, namespace_idx: ns })
+                    }
+                }
+                MDT_TYPE_DEF => {
+                    let ext_w = sz_coded_wide(counts, 2u32, CODED_TYPE_DEF_OR_REF)
+                    let f_w = sz_tbl_wide(counts, MDT_FIELD)
+                    let m_w = sz_tbl_wide(counts, MDT_METHOD_DEF)
+                    for _ in 0u64..n {
+                        let flags = md_rd_u32(t, cur)?; cur += 4u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let ns = md_rd_idx(t, mut cur, str_w)?
+                        let ext = md_decode_coded(md_rd_idx(t, mut cur, ext_w)?, 2u32, CODED_TYPE_DEF_OR_REF)
+                        let fl = md_rd_idx(t, mut cur, f_w)?
+                        let ml = md_rd_idx(t, mut cur, m_w)?
+                        d.type_defs.push(MdTypeDefRow { flags, name, namespace_idx: ns, extends: ext, field_list: fl, method_list: ml })
+                    }
+                }
+                MDT_FIELD_PTR => { cur = md_skip_rows(t_len, cur, n, sz_tbl_sz(counts, MDT_FIELD))? }
+                MDT_FIELD => {
+                    for _ in 0u64..n {
+                        let flags = md_rd_u16(t, cur)?; cur += 2u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let sig = md_rd_idx(t, mut cur, blob_w)?
+                        d.fields.push(MdFieldRow { flags, name, signature: sig })
+                    }
+                }
+                MDT_METHOD_PTR => { cur = md_skip_rows(t_len, cur, n, sz_tbl_sz(counts, MDT_METHOD_DEF))? }
+                MDT_METHOD_DEF => {
+                    let p_w = sz_tbl_wide(counts, MDT_PARAM)
+                    for _ in 0u64..n {
+                        let rva = md_rd_u32(t, cur)?
+                        let impl_flags = md_rd_u16(t, cur + 4u64)?
+                        let flags = md_rd_u16(t, cur + 6u64)?
+                        cur += 8u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let sig = md_rd_idx(t, mut cur, blob_w)?
+                        let pl = md_rd_idx(t, mut cur, p_w)?
+                        d.method_defs.push(MdMethodDefRow { rva, impl_flags, flags, name, signature: sig, param_list: pl })
+                    }
+                }
+                MDT_PARAM_PTR => { cur = md_skip_rows(t_len, cur, n, sz_tbl_sz(counts, MDT_PARAM))? }
+                MDT_PARAM => {
+                    for _ in 0u64..n {
+                        let flags = md_rd_u16(t, cur)?
+                        let seq = md_rd_u16(t, cur + 2u64)?
+                        cur += 4u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        d.params.push(MdParamRow { flags, sequence: seq, name })
+                    }
+                }
+                MDT_INTERFACE_IMPL => {
+                    let td_w = sz_tbl_wide(counts, MDT_TYPE_DEF)
+                    let if_w = sz_coded_wide(counts, 2u32, CODED_TYPE_DEF_OR_REF)
+                    for _ in 0u64..n {
+                        let cr = md_rd_idx(t, mut cur, td_w)?
+                        let iface = md_decode_coded(md_rd_idx(t, mut cur, if_w)?, 2u32, CODED_TYPE_DEF_OR_REF)
+                        d.interface_impls.push(MdInterfaceImplRow { class_rid: cr, interface: iface })
+                    }
+                }
+                MDT_MEMBER_REF => {
+                    let p_w = sz_coded_wide(counts, 3u32, CODED_MEMBER_REF_PARENT)
+                    for _ in 0u64..n {
+                        let ct = md_decode_coded(md_rd_idx(t, mut cur, p_w)?, 3u32, CODED_MEMBER_REF_PARENT)
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let sig = md_rd_idx(t, mut cur, blob_w)?
+                        d.member_refs.push(MdMemberRefRow { class_tok: ct, name, signature: sig })
+                    }
+                }
+                MDT_CONSTANT => {
+                    let p_w = sz_coded_wide(counts, 2u32, CODED_HAS_CONSTANT)
+                    for _ in 0u64..n {
+                        let et = md_rd_u8(t, cur)?; cur += 2u64
+                        let par = md_decode_coded(md_rd_idx(t, mut cur, p_w)?, 2u32, CODED_HAS_CONSTANT)
+                        let val = md_rd_idx(t, mut cur, blob_w)?
+                        d.constants.push(MdConstantRow { elem_type: et, parent: par, value: val })
+                    }
+                }
+                MDT_CUSTOM_ATTRIBUTE => {
+                    let p_w = sz_coded_wide(counts, 5u32, CODED_HAS_CUSTOM_ATTR)
+                    let ty_w = sz_coded_wide(counts, 3u32, CODED_CUSTOM_ATTR_TYPE)
+                    for _ in 0u64..n {
+                        let par = md_decode_coded(md_rd_idx(t, mut cur, p_w)?, 5u32, CODED_HAS_CUSTOM_ATTR)
+                        let at = md_decode_coded(md_rd_idx(t, mut cur, ty_w)?, 3u32, CODED_CUSTOM_ATTR_TYPE)
+                        let val = md_rd_idx(t, mut cur, blob_w)?
+                        d.custom_attrs.push(MdCustomAttrRow { parent: par, attr_type: at, value: val })
+                    }
+                }
+                MDT_FIELD_MARSHAL => {
+                    let p_w = sz_coded_wide(counts, 1u32, CODED_HAS_FIELD_MARSHAL)
+                    for _ in 0u64..n {
+                        let par = md_decode_coded(md_rd_idx(t, mut cur, p_w)?, 1u32, CODED_HAS_FIELD_MARSHAL)
+                        let nt = md_rd_idx(t, mut cur, blob_w)?
+                        d.field_marshals.push(MdFieldMarshalRow { parent: par, native_type: nt })
+                    }
+                }
+                MDT_DECL_SECURITY => {
+                    let p_w = sz_coded_wide(counts, 2u32, CODED_HAS_DECL_SECURITY)
+                    for _ in 0u64..n {
+                        let act = md_rd_u16(t, cur)?; cur += 2u64
+                        let par = md_decode_coded(md_rd_idx(t, mut cur, p_w)?, 2u32, CODED_HAS_DECL_SECURITY)
+                        let ps = md_rd_idx(t, mut cur, blob_w)?
+                        d.decl_securities.push(MdDeclSecurityRow { action: act, parent: par, permission_set: ps })
+                    }
+                }
+                MDT_CLASS_LAYOUT => {
+                    let td_w = sz_tbl_wide(counts, MDT_TYPE_DEF)
+                    for _ in 0u64..n {
+                        let pack = md_rd_u16(t, cur)?
+                        let csz = md_rd_u32(t, cur + 2u64)?
+                        cur += 6u64
+                        let pr = md_rd_idx(t, mut cur, td_w)?
+                        d.class_layouts.push(MdClassLayoutRow { packing_size: pack, class_size: csz, parent_rid: pr })
+                    }
+                }
+                MDT_FIELD_LAYOUT => {
+                    let f_w = sz_tbl_wide(counts, MDT_FIELD)
+                    for _ in 0u64..n {
+                        let off = md_rd_u32(t, cur)?; cur += 4u64
+                        let fr = md_rd_idx(t, mut cur, f_w)?
+                        d.field_layouts.push(MdFieldLayoutRow { offset: off, field_rid: fr })
+                    }
+                }
+                MDT_STAND_ALONE_SIG => {
+                    for _ in 0u64..n { d.stand_alone_sigs.push(md_rd_idx(t, mut cur, blob_w)?) }
+                }
+                MDT_EVENT_MAP => {
+                    let td_w = sz_tbl_wide(counts, MDT_TYPE_DEF)
+                    let ev_w = sz_tbl_wide(counts, MDT_EVENT)
+                    for _ in 0u64..n {
+                        let pr = md_rd_idx(t, mut cur, td_w)?
+                        let el = md_rd_idx(t, mut cur, ev_w)?
+                        d.event_maps.push(MdEventMapRow { parent_rid: pr, event_list: el })
+                    }
+                }
+                MDT_EVENT_PTR => { cur = md_skip_rows(t_len, cur, n, sz_tbl_sz(counts, MDT_EVENT))? }
+                MDT_EVENT => {
+                    let ty_w = sz_coded_wide(counts, 2u32, CODED_TYPE_DEF_OR_REF)
+                    for _ in 0u64..n {
+                        let flags = md_rd_u16(t, cur)?; cur += 2u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let et = md_decode_coded(md_rd_idx(t, mut cur, ty_w)?, 2u32, CODED_TYPE_DEF_OR_REF)
+                        d.events.push(MdEventRow { flags, name, event_type: et })
+                    }
+                }
+                MDT_PROPERTY_MAP => {
+                    let td_w = sz_tbl_wide(counts, MDT_TYPE_DEF)
+                    let pr_w = sz_tbl_wide(counts, MDT_PROPERTY)
+                    for _ in 0u64..n {
+                        let pr = md_rd_idx(t, mut cur, td_w)?
+                        let pl = md_rd_idx(t, mut cur, pr_w)?
+                        d.property_maps.push(MdPropertyMapRow { parent_rid: pr, property_list: pl })
+                    }
+                }
+                MDT_PROPERTY_PTR => { cur = md_skip_rows(t_len, cur, n, sz_tbl_sz(counts, MDT_PROPERTY))? }
+                MDT_PROPERTY => {
+                    for _ in 0u64..n {
+                        let flags = md_rd_u16(t, cur)?; cur += 2u64
+                        let name = md_rd_idx(t, mut cur, str_w)?
+                        let sig = md_rd_idx(t, mut cur, blob_w)?
+                        d.properties.push(MdPropertyRow { flags, name, sig })
+                    }
+                }
+                MDT_METHOD_SEMANTICS => {
+                    let m_w = sz_tbl_wide(counts, MDT_METHOD_DEF)
+                    let a_w = sz_coded_wide(counts, 1u32, CODED_HAS_SEMANTICS)
+                    for _ in 0u64..n {
+                        let sem = md_rd_u16(t, cur)?; cur += 2u64
+                        let mr = md_rd_idx(t, mut cur, m_w)?
+                        let assoc = md_decode_coded(md_rd_idx(t, mut cur, a_w)?, 1u32, CODED_HAS_SEMANTICS)
+                        d.method_semantics.push(MdMethodSemanticsRow { semantics: sem, method_rid: mr, association: assoc })
+                    }
+                }
+                MDT_METHOD_IMPL => {
+                    let td_w = sz_tbl_wide(counts, MDT_TYPE_DEF)
+                    let mr_w = sz_coded_wide(counts, 1u32, CODED_METHOD_DEF_OR_REF)
+                    for _ in 0u64..n {
+                        let cr = md_rd_idx(t, mut cur, td_w)?
+                        let body = md_decode_coded(md_rd_idx(t, mut cur, mr_w)?, 1u32, CODED_METHOD_DEF_OR_REF)
+                        let decl = md_decode_coded(md_rd_idx(t, mut cur, mr_w)?, 1u32, CODED_METHOD_DEF_OR_REF)
+                        d.method_impls.push(MdMethodImplRow { class_rid: cr, method_body: body, method_decl: decl })
+                    }
+                }
+                MDT_MODULE_REF => {
+                    for _ in 0u64..n { d.module_refs.push(md_rd_idx(t, mut cur, str_w)?) }
+                }
+                MDT_TYPE_SPEC => {
+                    for _ in 0u64..n { d.type_specs.push(md_rd_idx(t, mut cur, blob_w)?) }
+                }
+                MDT_IMPL_MAP => {
+                    let mf_w = sz_coded_wide(counts, 1u32, CODED_MEMBER_FORWARDED)
+                    let mr_w = sz_tbl_wide(counts, MDT_MODULE_REF)
+                    for _ in 0u64..n {
+                        let mf = md_rd_u16(t, cur)?; cur += 2u64
+                        let fwd = md_decode_coded(md_rd_idx(t, mut cur, mf_w)?, 1u32, CODED_MEMBER_FORWARDED)
+                        let nm = md_rd_idx(t, mut cur, str_w)?
+                        let sr = md_rd_idx(t, mut cur, mr_w)?
+                        d.impl_maps.push(MdImplMapRow { mapping_flags: mf, member_forwarded: fwd, import_name: nm, import_scope_rid: sr })
+                    }
+                }
+                MDT_FIELD_RVA => {
+                    let f_w = sz_tbl_wide(counts, MDT_FIELD)
+                    for _ in 0u64..n {
+                        let rva = md_rd_u32(t, cur)?; cur += 4u64
+                        let fr = md_rd_idx(t, mut cur, f_w)?
+                        d.field_rvas.push(MdFieldRvaRow { rva, field_rid: fr })
+                    }
+                }
+                MDT_ENC_LOG => { cur = md_skip_rows(t_len, cur, n, 8u64)? }
+                MDT_ENC_MAP => { cur = md_skip_rows(t_len, cur, n, 4u64)? }
+                MDT_ASSEMBLY | MDT_ASSEMBLY_REF => {
+                    let is_ref = tid == MDT_ASSEMBLY_REF
+                    for _ in 0u64..n {
+                        let ha = if is_ref { 0u32 } else { let x = md_rd_u32(t, cur)?; cur += 4u64; x }
+                        let v0 = md_rd_u16(t, cur)?; let v1 = md_rd_u16(t, cur + 2u64)?
+                        let v2 = md_rd_u16(t, cur + 4u64)?; let v3 = md_rd_u16(t, cur + 6u64)?
+                        cur += 8u64
+                        let flags = md_rd_u32(t, cur)?; cur += 4u64
+                        let pk = md_rd_idx(t, mut cur, blob_w)?
+                        let nm = md_rd_idx(t, mut cur, str_w)?
+                        let cu = md_rd_idx(t, mut cur, str_w)?
+                        let hv = if is_ref { md_rd_idx(t, mut cur, blob_w)? } else { 0u32 }
+                        let row = MdAssemblyRow { hash_alg: ha, v0, v1, v2, v3, flags, public_key: pk, name: nm, culture: cu, hash_value: hv }
+                        if is_ref { d.assembly_refs.push(row) } else { d.assemblies.push(row) }
+                    }
+                }
+                MDT_ASSEMBLY_PROCESSOR => { cur = md_skip_rows(t_len, cur, n, 4u64)? }
+                MDT_ASSEMBLY_OS => { cur = md_skip_rows(t_len, cur, n, 12u64)? }
+                MDT_ASSEMBLY_REF_PROCESSOR => { cur = md_skip_rows(t_len, cur, n, 4u64 + sz_tbl_sz(counts, MDT_ASSEMBLY_REF))? }
+                MDT_ASSEMBLY_REF_OS => { cur = md_skip_rows(t_len, cur, n, 12u64 + sz_tbl_sz(counts, MDT_ASSEMBLY_REF))? }
+                MDT_FILE => {
+                    for _ in 0u64..n {
+                        let flags = md_rd_u32(t, cur)?; cur += 4u64
+                        let nm = md_rd_idx(t, mut cur, str_w)?
+                        let hv = md_rd_idx(t, mut cur, blob_w)?
+                        d.files.push(MdFileRow { flags, name: nm, hash_value: hv })
+                    }
+                }
+                MDT_EXPORTED_TYPE => {
+                    let imp_w = sz_coded_wide(counts, 2u32, CODED_IMPLEMENTATION)
+                    for _ in 0u64..n {
+                        let flags = md_rd_u32(t, cur)?; let tdid = md_rd_u32(t, cur + 4u64)?; cur += 8u64
+                        let nm = md_rd_idx(t, mut cur, str_w)?
+                        let ns = md_rd_idx(t, mut cur, str_w)?
+                        let imp = md_decode_coded(md_rd_idx(t, mut cur, imp_w)?, 2u32, CODED_IMPLEMENTATION)
+                        d.exported_types.push(MdExportedTypeRow { flags, type_def_id: tdid, name: nm, namespace_idx: ns, implementation: imp })
+                    }
+                }
+                MDT_MANIFEST_RESOURCE => {
+                    let imp_w = sz_coded_wide(counts, 2u32, CODED_IMPLEMENTATION)
+                    for _ in 0u64..n {
+                        let off = md_rd_u32(t, cur)?; let flags = md_rd_u32(t, cur + 4u64)?; cur += 8u64
+                        let nm = md_rd_idx(t, mut cur, str_w)?
+                        let imp = md_decode_coded(md_rd_idx(t, mut cur, imp_w)?, 2u32, CODED_IMPLEMENTATION)
+                        d.manifest_resources.push(MdManifestResourceRow { offset: off, flags, name: nm, implementation: imp })
+                    }
+                }
+                MDT_NESTED_CLASS => {
+                    let td_w = sz_tbl_wide(counts, MDT_TYPE_DEF)
+                    for _ in 0u64..n {
+                        let nr = md_rd_idx(t, mut cur, td_w)?
+                        let er = md_rd_idx(t, mut cur, td_w)?
+                        d.nested_classes.push(MdNestedClassRow { nested_rid: nr, enclosing_rid: er })
+                    }
+                }
+                MDT_GENERIC_PARAM => {
+                    let ow_w = sz_coded_wide(counts, 1u32, CODED_TYPE_OR_METHOD_DEF)
+                    for _ in 0u64..n {
+                        let num = md_rd_u16(t, cur)?; let flags = md_rd_u16(t, cur + 2u64)?; cur += 4u64
+                        let ow = md_decode_coded(md_rd_idx(t, mut cur, ow_w)?, 1u32, CODED_TYPE_OR_METHOD_DEF)
+                        let nm = md_rd_idx(t, mut cur, str_w)?
+                        d.generic_params.push(MdGenericParamRow { number: num, flags, owner: ow, name: nm })
+                    }
+                }
+                MDT_METHOD_SPEC => {
+                    let mr_w = sz_coded_wide(counts, 1u32, CODED_METHOD_DEF_OR_REF)
+                    for _ in 0u64..n {
+                        let meth = md_decode_coded(md_rd_idx(t, mut cur, mr_w)?, 1u32, CODED_METHOD_DEF_OR_REF)
+                        let inst = md_rd_idx(t, mut cur, blob_w)?
+                        d.method_specs.push(MdMethodSpecRow { method: meth, instantiation: inst })
+                    }
+                }
+                MDT_GENERIC_PARAM_CONSTRAINT => {
+                    let gp_w = sz_tbl_wide(counts, MDT_GENERIC_PARAM)
+                    let c_w = sz_coded_wide(counts, 2u32, CODED_TYPE_DEF_OR_REF)
+                    for _ in 0u64..n {
+                        let orid = md_rd_idx(t, mut cur, gp_w)?
+                        let ct = md_decode_coded(md_rd_idx(t, mut cur, c_w)?, 2u32, CODED_TYPE_DEF_OR_REF)
+                        d.generic_param_constraints.push(MdGenericParamConstraintRow { owner_rid: orid, constraint: ct })
+                    }
+                }
+                _ => md_corrupt()?
+        }
+        if cur > t_len { return .Err(CLDB_E_FILE_CORRUPT) }
+        d.table_spans[ti] = MdSpan { start: start_off, len: cur - start_off }
+    }
+    .Ok(())
+}
+
+priv fn align4_up(v: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(v, 4u64)).ok()
+}
+
+priv fn parse_internal_md(
+    root: [u8],
+) -> Result<InternalMdData, i32> needs { port_guest_mem.GuestMemSys } {
+    let streams = match parse_metadata_streams(root) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let strings = streams.strings
+    let strings_raw_len = strings.len()
+    if strings.is_empty() || strings[strings.len() - 1u64] != 0u8 {
+        strings.push(0u8)
+    }
+    let us = streams.us
+    if us.is_empty() { us.push(0u8) }
+    let blob = streams.blob
+    if blob.is_empty() { blob.push(0u8) }
+    let ver_z = streams.version_z
+    let tables = streams.tables
+    let guid = streams.guid
+
+    let d = md_data_empty()
+    d.strings_raw_len = strings_raw_len
+    d.tables_len = tables.len()
+    if !tables.is_empty() {
+        if md_parse_tables(mut d, tables) is .Err(e) { return .Err(e) }
+    }
+    let any_row = for i in 0u64..45u64 {
+        if d.table_counts[i] != 0u32 { break true }
+    } else {
+        false
+    }
+    if !any_row || d.assemblies.len() > 1u64 { return .Err(CLDB_E_FILE_CORRUPT) }
+
+    // Materialize a single sealed `PROT_READ` guest slab for raw pointers returned to callers.
+    let ver_off: u64 = 0u64
+    let .Some(tables_off) = align4_up(ver_off + ver_z.len()) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(strings_off) = align4_up(sat_add64(tables_off, tables.len())) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(us_off) = align4_up(sat_add64(strings_off, strings.len())) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(guid_off) = align4_up(sat_add64(us_off, us.len())) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(blob_off) = align4_up(sat_add64(guid_off, guid.len())) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(total) = checked_add64(blob_off, blob.len()) else { return .Err(E_OUTOFMEMORY) }
+    let min_sz = if total == 0u64 { 1u64 } else { total }
+    let slab_len = (try port_bytes.align_up_u64(min_sz, host_page_size())).ok() ?? 0u64
+    if slab_len == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let slab_va = (try port_guest_mem.vm_alloc(0u64, slab_len, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if slab_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_bytes(slab_va + ver_off, ver_z)
+    guest_write_bytes(slab_va + tables_off, tables)
+    guest_write_bytes(slab_va + strings_off, strings)
+    guest_write_bytes(slab_va + us_off, us)
+    guest_write_bytes(slab_va + guid_off, guid)
+    guest_write_bytes(slab_va + blob_off, blob)
+    let _ = (try port_guest_mem.vm_protect(slab_va, slab_len, port_guest_mem.PROT_READ)).is_ok()
+
+    d.slab_va = slab_va
+    d.slab_len = slab_len
+    d.ver_off = ver_off
+    d.tables_off = tables_off
+    d.strings_off = strings_off
+    d.us_off = us_off
+    d.guid_off = guid_off
+    d.blob_off = blob_off
+    d.strings_heap = move strings
+    d.us_heap = move us
+    d.guid_heap = move guid
+    d.blob_heap = move blob
+    .Ok(move d)
+}
+
+// ---------------------------------------------------------------------------
+// InternalMdData query helpers
+// ---------------------------------------------------------------------------
+
+priv fn md_string_va(d: InternalMdData, empty_c: u64, idx: u32) -> u64 {
+    let i = idx.to_u64()
+    if i < d.strings_heap.len() { d.slab_va + d.strings_off + i } else { empty_c }
+}
+
+priv fn md_string_str(d: InternalMdData, idx: u32) -> str {
+    let i = idx.to_u64()
+    let n = d.strings_heap.len()
+    if i >= n { return "" }
+    let end = i
+    while end < n && d.strings_heap[end] != 0u8 { end += 1u64 }
+    let raw = copy_slice(d.strings_heap, i, end - i)
+    (try std.text.from_utf8(raw)).ok() ?? ""
+}
+
+@derive(Copy, Eq, Show)
+priv struct MdBlobInfo {
+    va: u64
+    pos: u64
+    len: u32
+}
+
+priv fn md_blob_info(d: InternalMdData, idx: u32) -> Option<MdBlobInfo> {
+    if idx == 0u32 { return .Some(MdBlobInfo { va: 0u64, pos: 0u64, len: 0u32 }) }
+    let .Some(c) = read_compressed_uint(d.blob_heap, idx.to_u64()) else { return .None }
+    let .Some(end) = checked_add64(c.next_pos, c.value.to_u64()) else { return .None }
+    if end > d.blob_heap.len() { return .None }
+    .Some(MdBlobInfo { va: d.slab_va + d.blob_off + c.next_pos, pos: c.next_pos, len: c.value })
+}
+
+priv fn md_guid_at(d: InternalMdData, idx_1based: u32) -> Option<port_bytes.Guid> {
+    if idx_1based == 0u32 { return .None }
+    let .Some(off) = checked_mul64((idx_1based - 1u32).to_u64(), 16u64) else { return .None }
+    let .Some(end) = checked_add64(off, 16u64) else { return .None }
+    if end > d.guid_heap.len() { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { raw[i] = d.guid_heap[off + i] }
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+@derive(Copy, Eq, Show)
+priv struct MdUsEntry {
+    va: u64
+    chars: u32
+    is_80_plus: bool
+}
+
+priv fn md_us_entry(d: InternalMdData, empty_w: u64, off: u32) -> Option<MdUsEntry> {
+    let p = off.to_u64()
+    if p == 0u64 || p >= d.us_heap.len() { return .None }
+    let .Some(c) = read_compressed_uint(d.us_heap, p) else { return .None }
+    let blen = c.value.to_u64()
+    let .Some(end) = checked_add64(c.next_pos, blen) else { return .None }
+    if end > d.us_heap.len() { return .None }
+    let chars = (blen / 2u64).to_u32()
+    let is_80 = (blen & 1u64) != 0u64 && d.us_heap[end - 1u64] != 0u8
+    let va = if chars == 0u32 { empty_w } else { d.slab_va + d.us_off + c.next_pos }
+    .Some(MdUsEntry { va, chars, is_80_plus: is_80 })
+}
+
+priv fn clamp_rid_range(raw_start: u32, raw_end: u32, max_end: u32) -> (u32, u32) {
+    let s = if raw_start < 1u32 { 1u32 } else { raw_start }
+    let e = if raw_end < max_end { raw_end } else { max_end }
+    if s <= e { (s, e) } else { (s, s) }
+}
+
+priv fn md_type_field_range(d: InternalMdData, td_rid: u32) -> (u32, u32) {
+    if td_rid == 0u32 || td_rid.to_u64() > d.type_defs.len() { return (1u32, 1u32) }
+    let row = d.type_defs[(td_rid - 1u32).to_u64()]
+    let max_end = d.fields.len().to_u32() + 1u32
+    let next = if td_rid.to_u64() < d.type_defs.len() { d.type_defs[td_rid.to_u64()].field_list } else { max_end }
+    clamp_rid_range(row.field_list, next, max_end)
+}
+
+priv fn md_type_method_range(d: InternalMdData, td_rid: u32) -> (u32, u32) {
+    if td_rid == 0u32 || td_rid.to_u64() > d.type_defs.len() { return (1u32, 1u32) }
+    let row = d.type_defs[(td_rid - 1u32).to_u64()]
+    let max_end = d.method_defs.len().to_u32() + 1u32
+    let next = if td_rid.to_u64() < d.type_defs.len() { d.type_defs[td_rid.to_u64()].method_list } else { max_end }
+    clamp_rid_range(row.method_list, next, max_end)
+}
+
+priv fn md_method_param_range(d: InternalMdData, md_rid: u32) -> (u32, u32) {
+    if md_rid == 0u32 || md_rid.to_u64() > d.method_defs.len() { return (1u32, 1u32) }
+    let row = d.method_defs[(md_rid - 1u32).to_u64()]
+    let max_end = d.params.len().to_u32() + 1u32
+    let next = if md_rid.to_u64() < d.method_defs.len() { d.method_defs[md_rid.to_u64()].param_list } else { max_end }
+    clamp_rid_range(row.param_list, next, max_end)
+}
+
+priv fn md_type_property_range(d: InternalMdData, td_rid: u32) -> (u32, u32) {
+    for i in 0u64..d.property_maps.len() {
+        if d.property_maps[i].parent_rid == td_rid {
+            let max_end = d.properties.len().to_u32() + 1u32
+            let next = if i + 1u64 < d.property_maps.len() { d.property_maps[i + 1u64].property_list } else { max_end }
+            return clamp_rid_range(d.property_maps[i].property_list, next, max_end)
+        }
+    }
+    (1u32, 1u32)
+}
+
+priv fn md_type_event_range(d: InternalMdData, td_rid: u32) -> (u32, u32) {
+    for i in 0u64..d.event_maps.len() {
+        if d.event_maps[i].parent_rid == td_rid {
+            let max_end = d.events.len().to_u32() + 1u32
+            let next = if i + 1u64 < d.event_maps.len() { d.event_maps[i + 1u64].event_list } else { max_end }
+            return clamp_rid_range(d.event_maps[i].event_list, next, max_end)
+        }
+    }
+    (1u32, 1u32)
+}
+
+priv fn md_owner_of_method(d: InternalMdData, md_rid: u32) -> Option<u32> {
+    for i in 0u64..d.type_defs.len() {
+        let td_rid = i.to_u32() + 1u32
+        let (s, e) = md_type_method_range(d, td_rid)
+        if md_rid >= s && md_rid < e { return .Some(0x0200_0000u32 | td_rid) }
+    }
+    .None
+}
+
+priv fn md_owner_of_field(d: InternalMdData, fd_rid: u32) -> Option<u32> {
+    for i in 0u64..d.type_defs.len() {
+        let td_rid = i.to_u32() + 1u32
+        let (s, e) = md_type_field_range(d, td_rid)
+        if fd_rid >= s && fd_rid < e { return .Some(0x0200_0000u32 | td_rid) }
+    }
+    .None
+}
+
+priv fn md_owner_of_param(d: InternalMdData, pd_rid: u32) -> Option<u32> {
+    for i in 0u64..d.method_defs.len() {
+        let md_rid = i.to_u32() + 1u32
+        let (s, e) = md_method_param_range(d, md_rid)
+        if pd_rid >= s && pd_rid < e { return .Some(0x0600_0000u32 | md_rid) }
+    }
+    .None
+}
+
+priv fn md_owner_of_property(d: InternalMdData, prop_rid: u32) -> Option<u32> {
+    for i in 0u64..d.property_maps.len() {
+        let pr = d.property_maps[i].parent_rid
+        let (s, e) = md_type_property_range(d, pr)
+        if prop_rid >= s && prop_rid < e { return .Some(0x0200_0000u32 | pr) }
+    }
+    .None
+}
+
+priv fn md_owner_of_event(d: InternalMdData, ev_rid: u32) -> Option<u32> {
+    for i in 0u64..d.event_maps.len() {
+        let pr = d.event_maps[i].parent_rid
+        let (s, e) = md_type_event_range(d, pr)
+        if ev_rid >= s && ev_rid < e { return .Some(0x0200_0000u32 | pr) }
+    }
+    .None
+}
+
+priv fn md_ca_type_full_name(d: InternalMdData, attr_type_tok: u32) -> Option<str> {
+    let tbl = attr_type_tok >> 24u32
+    let rid = attr_type_tok & 0x00FF_FFFFu32
+    let parent_type = if tbl == 0x06u32 {
+        let .Some(p) = md_owner_of_method(d, rid) else { return .None }
+        p
+    } else if tbl == 0x0Au32 {
+        if rid == 0u32 || rid.to_u64() > d.member_refs.len() { return .None }
+        d.member_refs[(rid - 1u32).to_u64()].class_tok
+    } else {
+        return .None
+    }
+    let ptbl = parent_type >> 24u32
+    let prid = parent_type & 0x00FF_FFFFu32
+    let (ns, name) = if ptbl == 0x01u32 {
+        if prid == 0u32 || prid.to_u64() > d.type_refs.len() { return .None }
+        let r = d.type_refs[(prid - 1u32).to_u64()]
+        (md_string_str(d, r.namespace_idx), md_string_str(d, r.name))
+    } else if ptbl == 0x02u32 {
+        if prid == 0u32 || prid.to_u64() > d.type_defs.len() { return .None }
+        let r = d.type_defs[(prid - 1u32).to_u64()]
+        (md_string_str(d, r.namespace_idx), md_string_str(d, r.name))
+    } else {
+        return .None
+    }
+    if ns.is_empty() { .Some(move name) } else { .Some("$ns.$name") }
+}
+
+priv fn md_find_ca_by_name(d: InternalMdData, parent: u32, name: str) -> Option<MdCustomAttrRow> {
+    for i in 0u64..d.custom_attrs.len() {
+        let row = d.custom_attrs[i]
+        if row.parent == parent {
+            if md_ca_type_full_name(d, row.attr_type) is .Some(full) {
+                if full == name { return .Some(row) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn md_is_valid_token(d: InternalMdData, empty_w: u64, tk: u32) -> bool {
+    let tbl = (tk >> 24u32).to_u64()
+    let rid = tk & 0x00FF_FFFFu32
+    if tbl == 0x70u64 {
+        md_us_entry(d, empty_w, rid).is_some()
+    } else if tbl < 45u64 {
+        rid >= 1u32 && rid <= d.table_counts[tbl]
+    } else {
+        false
+    }
+}
+
+priv fn md_get_iface_type(d: InternalMdData, classdef: u32) -> Option<u32> {
+    let .Some(row) = md_find_ca_by_name(d, classdef, "System.Runtime.InteropServices.InterfaceTypeAttribute") else {
+        return .None
+    }
+    let .Some(bi) = md_blob_info(d, row.value) else { return .None }
+    if bi.len < 4u32 { return .None }
+    let v = std.bytes.load_u16_le(d.blob_heap, bi.pos + 2u64).to_u32() & 0x3u32
+    .Some(v)
+}
+
+priv fn parse_guid_text(s: str) -> Option<port_bytes.Guid> {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return .None }
+    }
+    let t = s.trim()
+    let start: u64 = 0u64
+    let end = t.len()
+    while start < end && t.byte(start) == '{' { start += 1u64 }
+    while end > start && t.byte(end - 1u64) == '}' { end -= 1u64 }
+    let clean = str_slice(t, start, end)
+    let parts = clean.split("-")
+    if parts.len() != 5u64
+        || parts[0u64].len() != 8u64
+        || parts[1u64].len() != 4u64
+        || parts[2u64].len() != 4u64
+        || parts[3u64].len() != 4u64
+        || parts[4u64].len() != 12u64
+    {
+        return .None
+    }
+    let .Some(d1) = parse_hex_u32(parts[0u64]) else { return .None }
+    let .Some(d2u) = parse_hex_u32(parts[1u64]) else { return .None }
+    let .Some(d3u) = parse_hex_u32(parts[2u64]) else { return .None }
+    let d4: [u8; 8] = [0u8; 8]
+    let .Some(b0) = parse_hex_u32(str_slice(parts[3u64], 0u64, 2u64)) else { return .None }
+    let .Some(b1) = parse_hex_u32(str_slice(parts[3u64], 2u64, 4u64)) else { return .None }
+    d4[0u64] = b0.to_u8()
+    d4[1u64] = b1.to_u8()
+    for i in 0u64..6u64 {
+        let .Some(bi) = parse_hex_u32(str_slice(parts[4u64], i * 2u64, i * 2u64 + 2u64)) else {
+            return .None
+        }
+        d4[2u64 + i] = bi.to_u8()
+    }
+    .Some(port_bytes.Guid { data1: d1, data2: d2u.to_u16(), data3: d3u.to_u16(), data4: d4 })
+}
