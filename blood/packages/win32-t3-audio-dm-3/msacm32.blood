@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msacm32.rs and
+// crates/win32-rt/src/misc/msacm32/codecs.rs (ADPCM block helpers & coefs).
+// Ported from Wine 11.23 dlls/msacm32/, dlls/imaadp32.acm/, dlls/msadp32.acm/,
+// and dlls/msg711.acm/ (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `msacm32.dll` companion slice: the 23 `db/win32_apis.tsv` `real` exports not
+/// already provided by `win32-media-extra` (which covers the other 19; union
+/// 42/42 `real`, 0 overlap; non-impl `stub` `acmMessage32` omitted).
+///
+/// Uses `#pragma pack(1)` Win64 struct sizes matching `msacm.h` and
+/// `crates/win32-rt/src/misc/msacm32.rs`:
+/// - `ACMFORMATTAGDETAILSA` = 72, `W` = 120
+/// - `ACMFORMATDETAILSA` = 156, `W` = 284
+/// - `ACMFILTERTAGDETAILSA` = 72, `W` = 120
+/// - `ACMFILTERDETAILSA` = 156, `W` = 284
+namespace win32_t3_audio_dm_3
+
+pub const ACMDRIVERDETAILS_SUPPORTF_CODEC: u32 = 0x0000_0001u32
+pub const ACMDRIVERDETAILS_SUPPORTF_CONVERTER: u32 = 0x0000_0002u32
+pub const ACMDRIVERDETAILS_SUPPORTF_HARDWARE: u32 = 0x0000_0008u32
+pub const ACMDRIVERDETAILS_SUPPORTF_LOCAL: u32 = 0x4000_0000u32
+pub const ACMDRIVERDETAILS_SUPPORTF_DISABLED: u32 = 0x8000_0000u32
+
+pub const ACM_DRIVERADDF_NAME: u32 = 0x0000_0001u32
+pub const ACM_DRIVERADDF_FUNCTION: u32 = 0x0000_0003u32
+pub const ACM_DRIVERADDF_NOTIFYHWND: u32 = 0x0000_0004u32
+pub const ACM_DRIVERADDF_TYPEMASK: u32 = 0x0000_0007u32
+pub const ACM_DRIVERADDF_GLOBAL: u32 = 0x0000_0008u32
+
+pub const ACM_DRIVERPRIORITYF_ENABLE: u32 = 0x0000_0001u32
+pub const ACM_DRIVERPRIORITYF_DISABLE: u32 = 0x0000_0002u32
+pub const ACM_DRIVERPRIORITYF_BEGIN: u32 = 0x0001_0000u32
+pub const ACM_DRIVERPRIORITYF_END: u32 = 0x0002_0000u32
+
+pub const ACM_FORMATENUMF_WFORMATTAG: u32 = 0x0001_0000u32
+pub const ACM_FORMATENUMF_NCHANNELS: u32 = 0x0002_0000u32
+pub const ACM_FORMATENUMF_NSAMPLESPERSEC: u32 = 0x0004_0000u32
+pub const ACM_FORMATENUMF_WBITSPERSAMPLE: u32 = 0x0008_0000u32
+pub const ACM_FORMATENUMF_CONVERT: u32 = 0x0010_0000u32
+pub const ACM_FORMATENUMF_SUGGEST: u32 = 0x0020_0000u32
+pub const ACM_FORMATENUMF_HARDWARE: u32 = 0x0040_0000u32
+pub const ACM_FORMATENUMF_INPUT: u32 = 0x0080_0000u32
+pub const ACM_FORMATENUMF_OUTPUT: u32 = 0x0100_0000u32
+
+pub const ACM_DRIVER_ID_PCM: u64 = 0x0041_0004u64
+pub const ACM_DRIVER_ID_G711: u64 = 0x0041_0008u64
+pub const ACM_DRIVER_ID_IMA_ADPCM: u64 = 0x0041_000Cu64
+pub const ACM_DRIVER_ID_MS_ADPCM: u64 = 0x0041_0010u64
+
+pub const ACM_FMT_TAG_DETAILS_A_SIZE: u32 = 72u32
+pub const ACM_FMT_TAG_DETAILS_W_SIZE: u32 = 120u32
+pub const ACM_FMT_DETAILS_A_SIZE: u32 = 156u32
+pub const ACM_FMT_DETAILS_W_SIZE: u32 = 284u32
+
+priv const PCM_WFX_SZ: u32 = 16u32
+priv const WFX_SZ: u32 = 18u32
+priv const IMA_WFX_SZ: u32 = 20u32
+priv const MSADPCM_WFX_SZ: u32 = 50u32
+
+priv const DRV_KIND_PCM: u32 = 0u32
+priv const DRV_KIND_G711: u32 = 1u32
+priv const DRV_KIND_IMA: u32 = 2u32
+priv const DRV_KIND_MSADPCM: u32 = 3u32
+priv const DRV_KIND_LOCAL: u32 = 4u32
+
+@derive(Copy)
+pub struct AcmDriverEntry {
+    pub id: u64
+    pub kind: u32
+    pub proc_addr: u64
+    pub fdw_support: u32
+}
+
+pub fn default_acm_drivers() -> Vec<AcmDriverEntry> {
+    let v: Vec<AcmDriverEntry> = []
+    v.push(AcmDriverEntry { id: ACM_DRIVER_ID_PCM, kind: DRV_KIND_PCM, proc_addr: 0u64, fdw_support: ACMDRIVERDETAILS_SUPPORTF_CONVERTER })
+    v.push(AcmDriverEntry { id: ACM_DRIVER_ID_G711, kind: DRV_KIND_G711, proc_addr: 0u64, fdw_support: ACMDRIVERDETAILS_SUPPORTF_CODEC })
+    v.push(AcmDriverEntry { id: ACM_DRIVER_ID_IMA_ADPCM, kind: DRV_KIND_IMA, proc_addr: 0u64, fdw_support: ACMDRIVERDETAILS_SUPPORTF_CODEC })
+    v.push(AcmDriverEntry { id: ACM_DRIVER_ID_MS_ADPCM, kind: DRV_KIND_MSADPCM, proc_addr: 0u64, fdw_support: ACMDRIVERDETAILS_SUPPORTF_CODEC })
+    v
+}
+
+@derive(Copy)
+priv struct AcmStdFmt {
+    channels: u16
+    bits: u16
+    rate: u32
+}
+
+priv const ACM_PCM_RATES: [u32; 6] = [8000u32, 11025u32, 22050u32, 44100u32, 48000u32, 96000u32]
+priv const ACM_PCM_BITS: [u16; 3] = [8u16, 16u16, 24u16]
+priv const ACM_CODEC_RATES: [u32; 4] = [8000u32, 11025u32, 22050u32, 44100u32]
+priv const MSADPCM_COEF1: [i16; 7] = [256i16, 512i16, 0i16, 192i16, 240i16, 460i16, 392i16]
+priv const MSADPCM_COEF2: [i16; 7] = [0i16, -256i16, 0i16, 64i16, 0i16, -208i16, -232i16]
+
+priv fn acm_pcm_std_fmt(idx: u64) -> AcmStdFmt {
+    let r = idx / 6u64
+    let rem = idx % 6u64
+    let b = rem / 2u64
+    let ch = (rem % 2u64) + 1u64
+    AcmStdFmt { channels: ch.to_u16(), bits: ACM_PCM_BITS[b], rate: ACM_PCM_RATES[r] }
+}
+
+priv fn acm_g711_std_fmt(idx: u64, bits: u16) -> AcmStdFmt {
+    let r = idx / 2u64
+    let ch = (idx % 2u64) + 1u64
+    AcmStdFmt { channels: ch.to_u16(), bits, rate: ACM_CODEC_RATES[r] }
+}
+
+priv fn acm_adpcm_pcm_std_fmt(idx: u64) -> AcmStdFmt {
+    let r = idx / 4u64
+    let rem = idx % 4u64
+    let bits = if rem < 2u64 { 8u16 } else { 16u16 }
+    let ch = (rem % 2u64) + 1u64
+    AcmStdFmt { channels: ch.to_u16(), bits, rate: ACM_CODEC_RATES[r] }
+}
+
+@derive(Copy)
+priv struct AcmTagDesc {
+    tag: u16
+    cb_size: u32
+    c_std: u32
+    table_id: u32 // 0=PCM36, 1=G711PCM8, 2=G711LAW8, 3=ADPCM_PCM16, 4=ADPCM4_8
+}
+
+priv fn acm_tag_name(tag: u16) -> str {
+    match tag {
+        WAVE_FORMAT_PCM => "PCM"
+        WAVE_FORMAT_ALAW => "CCITT A-Law"
+        WAVE_FORMAT_MULAW => "CCITT u-Law"
+        WAVE_FORMAT_IMA_ADPCM => "IMA ADPCM"
+        WAVE_FORMAT_ADPCM => "Microsoft ADPCM"
+        _ => ""
+    }
+}
+
+priv fn acm_driver_tags(kind: u32) -> Vec<AcmTagDesc> {
+    let out: Vec<AcmTagDesc> = []
+    match kind {
+        DRV_KIND_PCM => {
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_PCM, cb_size: PCM_WFX_SZ, c_std: 36u32, table_id: 0u32 })
+        }
+        DRV_KIND_G711 => {
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_PCM, cb_size: PCM_WFX_SZ, c_std: 8u32, table_id: 1u32 })
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_ALAW, cb_size: WFX_SZ, c_std: 8u32, table_id: 2u32 })
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_MULAW, cb_size: WFX_SZ, c_std: 8u32, table_id: 2u32 })
+        }
+        DRV_KIND_IMA => {
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_PCM, cb_size: PCM_WFX_SZ, c_std: 16u32, table_id: 3u32 })
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_IMA_ADPCM, cb_size: IMA_WFX_SZ, c_std: 8u32, table_id: 4u32 })
+        }
+        DRV_KIND_MSADPCM => {
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_PCM, cb_size: PCM_WFX_SZ, c_std: 16u32, table_id: 3u32 })
+            out.push(AcmTagDesc { tag: WAVE_FORMAT_ADPCM, cb_size: MSADPCM_WFX_SZ, c_std: 8u32, table_id: 4u32 })
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn acm_driver_max_fmt_size(kind: u32) -> u32 {
+    match kind {
+        DRV_KIND_PCM => PCM_WFX_SZ
+        DRV_KIND_G711 => WFX_SZ
+        DRV_KIND_IMA => IMA_WFX_SZ
+        DRV_KIND_MSADPCM => MSADPCM_WFX_SZ
+        _ => 0u32
+    }
+}
+
+priv fn acm_std_fmt_at(table_id: u32, idx: u64) -> AcmStdFmt {
+    match table_id {
+        0u32 => acm_pcm_std_fmt(idx)
+        1u32 => acm_g711_std_fmt(idx, 16u16)
+        2u32 => acm_g711_std_fmt(idx, 8u16)
+        3u32 => acm_adpcm_pcm_std_fmt(idx)
+        _ => acm_g711_std_fmt(idx, 4u16)
+    }
+}
+
+priv fn ima_default_spb(block_align: u16, channels: u16) -> u16 {
+    let ch = if channels == 0u16 { 1u32 } else { channels.to_u32() }
+    let ba = block_align.to_u32()
+    let hdr = 4u32 * ch
+    if ba <= hdr { return 1u16 }
+    (((ba - hdr) * 2u32) / ch + 1u32).to_u16()
+}
+
+priv fn msadpcm_default_spb(block_align: u16, channels: u16) -> u16 {
+    let ch = if channels == 0u16 { 1u32 } else { channels.to_u32() }
+    let s = (block_align.to_u32() * 2u32) / ch
+    if s <= 14u32 { 2u16 } else { (s - 12u32).to_u16() }
+}
+
+priv fn default_adpcm_ba(rate: u32, channels: u16) -> u16 {
+    let base = if rate <= 11025u32 { 256u16 } else if rate <= 22050u32 { 512u16 } else { 1024u16 }
+    let ch = if channels == 0u16 { 1u16 } else { channels }
+    base * ch
+}
+
+priv fn acm_write_std_format(
+    dst_va: u64,
+    cbwfx: u32,
+    tag: u16,
+    ch: u16,
+    bits: u16,
+    rate: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match tag {
+        WAVE_FORMAT_PCM => {
+            if cbwfx < PCM_WFX_SZ { return MMSYSERR_INVALPARAM }
+            if !write_pcm_wfx(dst_va, ch, rate, bits) { return MMSYSERR_INVALPARAM }
+            if cbwfx >= WFX_SZ { let _ = guest_wr_u16(dst_va + 16u64, 0u16) }
+            MMSYSERR_NOERROR
+        }
+        WAVE_FORMAT_ALAW | WAVE_FORMAT_MULAW => {
+            if cbwfx < WFX_SZ { return ACMERR_NOTPOSSIBLE }
+            let _ = guest_wr_u16(dst_va, tag)
+            let _ = guest_wr_u16(dst_va + 2u64, ch)
+            let _ = guest_wr_u32(dst_va + 4u64, rate)
+            let _ = guest_wr_u32(dst_va + 8u64, rate * ch.to_u32())
+            let _ = guest_wr_u16(dst_va + 12u64, ch)
+            let _ = guest_wr_u16(dst_va + 14u64, 8u16)
+            let _ = guest_wr_u16(dst_va + 16u64, 0u16)
+            MMSYSERR_NOERROR
+        }
+        WAVE_FORMAT_IMA_ADPCM => {
+            if cbwfx < IMA_WFX_SZ { return ACMERR_NOTPOSSIBLE }
+            let ba = default_adpcm_ba(rate, ch)
+            let spb = ima_default_spb(ba, ch)
+            let avg = if spb > 0u16 { ((rate.to_u64() * ba.to_u64()) / spb.to_u64()).to_u32() } else { 0u32 }
+            let _ = guest_wr_u16(dst_va, WAVE_FORMAT_IMA_ADPCM)
+            let _ = guest_wr_u16(dst_va + 2u64, ch)
+            let _ = guest_wr_u32(dst_va + 4u64, rate)
+            let _ = guest_wr_u32(dst_va + 8u64, avg)
+            let _ = guest_wr_u16(dst_va + 12u64, ba)
+            let _ = guest_wr_u16(dst_va + 14u64, 4u16)
+            let _ = guest_wr_u16(dst_va + 16u64, 2u16)
+            let _ = guest_wr_u16(dst_va + 18u64, spb)
+            MMSYSERR_NOERROR
+        }
+        WAVE_FORMAT_ADPCM => {
+            if cbwfx < MSADPCM_WFX_SZ { return ACMERR_NOTPOSSIBLE }
+            let ba = default_adpcm_ba(rate, ch)
+            let spb = msadpcm_default_spb(ba, ch)
+            let avg = if spb > 0u16 { ((rate.to_u64() * ba.to_u64()) / spb.to_u64()).to_u32() } else { 0u32 }
+            let _ = guest_wr_u16(dst_va, WAVE_FORMAT_ADPCM)
+            let _ = guest_wr_u16(dst_va + 2u64, ch)
+            let _ = guest_wr_u32(dst_va + 4u64, rate)
+            let _ = guest_wr_u32(dst_va + 8u64, avg)
+            let _ = guest_wr_u16(dst_va + 12u64, ba)
+            let _ = guest_wr_u16(dst_va + 14u64, 4u16)
+            let _ = guest_wr_u16(dst_va + 16u64, 32u16)
+            let _ = guest_wr_u16(dst_va + 18u64, spb)
+            let _ = guest_wr_u16(dst_va + 20u64, 7u16)
+            for i in 0u64..7u64 {
+                let _ = guest_wr_u16(dst_va + 22u64 + i * 4u64, (MSADPCM_COEF1[i].to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+                let _ = guest_wr_u16(dst_va + 24u64 + i * 4u64, (MSADPCM_COEF2[i].to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+            }
+            MMSYSERR_NOERROR
+        }
+        _ => ACMERR_NOTPOSSIBLE
+    }
+}
+
+priv fn acm_fmt_desc_str(rate: u32, bits: u16, channels: u16) -> str {
+    let ch_s = match channels {
+        1u16 => "Mono"
+        2u16 => "Stereo"
+        _ => "Multi"
+    }
+    if bits > 0u16 {
+        "$rate Hz; $bits bits; $ch_s"
+    } else {
+        "$rate Hz; $ch_s"
+    }
+}
+
+priv fn acm_find_driver_pos(st: AudioDm3State, id: u64) -> Option<u64> {
+    for i in 0u64..st.acm_drivers.len() {
+        if st.acm_drivers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn acm_resolve_open_driver(st: AudioDm3State, had: u64) -> Option<AcmDriverEntry> needs { AudioDm3Host } {
+    if had == 0u64 { return .None }
+    if AudioDm3Host.acm_host_is_open_driver(had) {
+        let did = AudioDm3Host.acm_host_driver_id_of_obj(had) ?? ACM_DRIVER_ID_PCM
+        if acm_find_driver_pos(st, did) is .Some(pos) {
+            return .Some(st.acm_drivers[pos])
+        }
+        return .Some(AcmDriverEntry { id: did, kind: DRV_KIND_PCM, proc_addr: 0u64, fdw_support: ACMDRIVERDETAILS_SUPPORTF_CONVERTER })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 23 Missing `msacm32.dll` exports
+// ---------------------------------------------------------------------------
+
+pub fn acm_driver_id(st: AudioDm3State, hao: u64, phadid: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if fdw != 0u32 { return MMSYSERR_INVALFLAG }
+    let did = if hao != 0u64 && acm_find_driver_pos(st, hao).is_some() {
+        hao
+    } else if AudioDm3Host.acm_host_driver_id_of_obj(hao) is .Some(host_id) {
+        host_id
+    } else {
+        return MMSYSERR_INVALHANDLE
+    }
+    if phadid == 0u64 { return MMSYSERR_INVALPARAM }
+    let _ = guest_wr_u64(phadid, did)
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_driver_add(
+    mut st: AudioDm3State,
+    phadid: u64,
+    _hinst: u64,
+    l_param: i64,
+    _dw_priority: u32,
+    fdw_add: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if phadid == 0u64 { return MMSYSERR_INVALPARAM }
+    let allowed = ACM_DRIVERADDF_FUNCTION | ACM_DRIVERADDF_NOTIFYHWND | ACM_DRIVERADDF_GLOBAL
+    if (fdw_add & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 { return MMSYSERR_INVALFLAG }
+    if (fdw_add & ACM_DRIVERADDF_FUNCTION) != 0u32 && (fdw_add & ACM_DRIVERADDF_NOTIFYHWND) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    match fdw_add & ACM_DRIVERADDF_TYPEMASK {
+        ACM_DRIVERADDF_FUNCTION => {
+            if l_param == 0i64 { return MMSYSERR_INVALPARAM }
+            let .Some(id) = alloc_acm_handle(mut st) else { return MMSYSERR_ERROR }
+            let entry = AcmDriverEntry {
+                id
+                kind: DRV_KIND_LOCAL
+                proc_addr: l_param.cast_unsigned()
+                fdw_support: ACMDRIVERDETAILS_SUPPORTF_LOCAL
+            }
+            if (try st.acm_drivers.insert(0u64, entry)).is_err() { return MMSYSERR_ERROR }
+            let _ = guest_wr_u64(phadid, id)
+            MMSYSERR_NOERROR
+        }
+        ACM_DRIVERADDF_NOTIFYHWND => {
+            if l_param == 0i64 { return MMSYSERR_INVALPARAM }
+            let .Some(id) = alloc_acm_handle(mut st) else { return MMSYSERR_ERROR }
+            let _ = st.acm_notify_handles.insert(id)
+            let _ = guest_wr_u64(phadid, id)
+            MMSYSERR_NOERROR
+        }
+        ACM_DRIVERADDF_NAME => {
+            if l_param == 0i64 { MMSYSERR_INVALPARAM } else { MMSYSERR_NODRIVER }
+        }
+        _ => MMSYSERR_INVALFLAG
+    }
+}
+
+pub fn acm_driver_remove(mut st: AudioDm3State, hadid: u64, fdw_remove: u32) -> u32 {
+    if fdw_remove != 0u32 { return MMSYSERR_INVALFLAG }
+    if acm_find_driver_pos(st, hadid) is .Some(pos) {
+        if (try st.acm_drivers.remove(pos)).is_err() { return MMSYSERR_ERROR }
+        return MMSYSERR_NOERROR
+    }
+    if st.acm_notify_handles.remove(hadid) { return MMSYSERR_NOERROR }
+    MMSYSERR_INVALHANDLE
+}
+
+pub fn acm_driver_priority(mut st: AudioDm3State, hadid: u64, dw_priority: u32, fdw: u32) -> u32 {
+    let allowed = ACM_DRIVERPRIORITYF_ENABLE | ACM_DRIVERPRIORITYF_DISABLE
+        | ACM_DRIVERPRIORITYF_BEGIN | ACM_DRIVERPRIORITYF_END
+    if (fdw & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 { return MMSYSERR_INVALFLAG }
+    if (fdw & ACM_DRIVERPRIORITYF_ENABLE) != 0u32 && (fdw & ACM_DRIVERPRIORITYF_DISABLE) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if (fdw & ACM_DRIVERPRIORITYF_BEGIN) != 0u32 && (fdw & ACM_DRIVERPRIORITYF_END) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if (fdw & (ACM_DRIVERPRIORITYF_BEGIN | ACM_DRIVERPRIORITYF_END)) != 0u32 {
+        if (fdw & ((ACM_DRIVERPRIORITYF_BEGIN | ACM_DRIVERPRIORITYF_END) ^ 0xFFFF_FFFFu32)) != 0u32
+            || dw_priority != 0u32
+            || hadid != 0u64
+        {
+            return MMSYSERR_INVALPARAM
+        }
+        return MMSYSERR_NOERROR
+    }
+    let .Some(pos) = acm_find_driver_pos(st, hadid) else { return MMSYSERR_INVALHANDLE }
+    if dw_priority != 0u32 {
+        if (st.acm_drivers[pos].fdw_support & ACMDRIVERDETAILS_SUPPORTF_LOCAL) != 0u32 {
+            return MMSYSERR_NOTSUPPORTED
+        }
+        let .Ok(drv) = (try st.acm_drivers.remove(pos)) else { return MMSYSERR_INVALHANDLE }
+        if dw_priority.cast_signed() < 0i32 {
+            st.acm_drivers.push(drv)
+        } else {
+            let ins = st.acm_drivers.len()
+            for i in 0u64..st.acm_drivers.len() {
+                if (st.acm_drivers[i].fdw_support & ACMDRIVERDETAILS_SUPPORTF_LOCAL) == 0u32 {
+                    ins = i
+                    break
+                }
+            }
+            if (try st.acm_drivers.insert(ins, drv)).is_err() { return MMSYSERR_ERROR }
+        }
+    }
+    if acm_find_driver_pos(st, hadid) is .Some(p2) {
+        let e = st.acm_drivers[p2]
+        if (fdw & ACM_DRIVERPRIORITYF_DISABLE) != 0u32 {
+            e.fdw_support = e.fdw_support | ACMDRIVERDETAILS_SUPPORTF_DISABLED
+        } else if (fdw & ACM_DRIVERPRIORITYF_ENABLE) != 0u32 {
+            e.fdw_support = e.fdw_support & (ACMDRIVERDETAILS_SUPPORTF_DISABLED ^ 0xFFFF_FFFFu32)
+        }
+        st.acm_drivers[p2] = e
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_driver_message(
+    st: AudioDm3State,
+    had: u64,
+    u_msg: u32,
+    l_param1: i64,
+    l_param2: i64,
+) -> i64 needs { AudioDm3Host } {
+    if had == 0u64 { return MMSYSERR_INVALHANDLE.to_i64() }
+    let target: Option<AcmDriverEntry> = if acm_find_driver_pos(st, had) is .Some(pos) {
+        .Some(st.acm_drivers[pos])
+    } else if AudioDm3Host.acm_host_is_open_driver(had) {
+        .Some(AcmDriverEntry { id: had, kind: DRV_KIND_PCM, proc_addr: 0u64, fdw_support: ACMDRIVERDETAILS_SUPPORTF_CONVERTER })
+    } else {
+        .None
+    }
+    match target {
+        .None => MMSYSERR_INVALHANDLE.to_i64()
+        .Some(d) => {
+            if d.kind == DRV_KIND_LOCAL && d.proc_addr != 0u64 {
+                match AudioDm3Host.call_guest(d.proc_addr, 0u64, had, u_msg.to_u64(), l_param1.cast_unsigned(), l_param2.cast_unsigned()) {
+                    .Some(r) => r.cast_signed()
+                    .None => MMSYSERR_NOTSUPPORTED.to_i64()
+                }
+            } else {
+                MMSYSERR_NOTSUPPORTED.to_i64()
+            }
+        }
+    }
+}
+
+priv fn acm_format_tag_enum_impl(
+    st: AudioDm3State,
+    had: u64,
+    paftd: u64,
+    fn_cb: u64,
+    dw_inst: u64,
+    fdw_enum: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if paftd == 0u64 || fn_cb == 0u64 { return MMSYSERR_INVALPARAM }
+    let min_sz = if wide { ACM_FMT_TAG_DETAILS_W_SIZE } else { ACM_FMT_TAG_DETAILS_A_SIZE }
+    let .Some(cb) = guest_rd_u32(paftd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_sz { return MMSYSERR_INVALPARAM }
+    if fdw_enum != 0u32 { return MMSYSERR_INVALFLAG }
+    let drivers: Vec<AcmDriverEntry> = []
+    if had != 0u64 {
+        let .Some(d) = acm_resolve_open_driver(st, had) else { return MMSYSERR_INVALHANDLE }
+        drivers.push(d)
+    } else {
+        for i in 0u64..st.acm_drivers.len() {
+            let d = st.acm_drivers[i]
+            if (d.fdw_support & ACMDRIVERDETAILS_SUPPORTF_DISABLED) == 0u32 {
+                drivers.push(d)
+            }
+        }
+    }
+    let pcm_done = false
+    for di in 0u64..drivers.len() {
+        let drv = drivers[di]
+        let tags = acm_driver_tags(drv.kind)
+        for ti in 0u64..tags.len() {
+            let t = tags[ti]
+            if had == 0u64 && t.tag == WAVE_FORMAT_PCM {
+                if pcm_done { continue }
+                pcm_done = true
+            }
+            let _ = guest_wr_u32(paftd + 4u64, ti.to_u32())
+            let _ = guest_wr_u32(paftd + 8u64, t.tag.to_u32())
+            let _ = guest_wr_u32(paftd + 12u64, t.cb_size)
+            let _ = guest_wr_u32(paftd + 16u64, drv.fdw_support)
+            let _ = guest_wr_u32(paftd + 20u64, t.c_std)
+            if wide {
+                let _ = write_wide_fixed_guest(paftd + 24u64, 48u64, acm_tag_name(t.tag))
+            } else {
+                let _ = write_ansi_fixed_guest(paftd + 24u64, 48u64, acm_tag_name(t.tag))
+            }
+            let .Some(cont) = AudioDm3Host.call_guest(fn_cb, drv.id, paftd, dw_inst, drv.fdw_support.to_u64(), 0u64) else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+            if low_u32(cont) == 0u32 { return MMSYSERR_NOERROR }
+        }
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_format_tag_enum_a(st: AudioDm3State, had: u64, paftd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_format_tag_enum_impl(st, had, paftd, cb, inst, fdw, false)
+}
+
+pub fn acm_format_tag_enum_w(st: AudioDm3State, had: u64, paftd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_format_tag_enum_impl(st, had, paftd, cb, inst, fdw, true)
+}
+
+priv fn acm_format_enum_impl(
+    st: AudioDm3State,
+    had: u64,
+    pafd: u64,
+    fn_cb: u64,
+    dw_inst: u64,
+    fdw_enum: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if pafd == 0u64 || fn_cb == 0u64 { return MMSYSERR_INVALPARAM }
+    let min_sz = if wide { ACM_FMT_DETAILS_W_SIZE } else { ACM_FMT_DETAILS_A_SIZE }
+    let .Some(cb) = guest_rd_u32(pafd) else { return MMSYSERR_INVALPARAM }
+    let .Some(dw_tag) = guest_rd_u32(pafd + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_sup) = guest_rd_u32(pafd + 12u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx) = guest_rd_u64(pafd + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx) = guest_rd_u32(pafd + 24u64) else { return MMSYSERR_INVALPARAM }
+    if cb < min_sz || fdw_sup != 0u32 || pwfx == 0u64 || cbwfx < PCM_WFX_SZ {
+        return MMSYSERR_INVALPARAM
+    }
+    if (fdw_enum & ACM_FORMATENUMF_HARDWARE) != 0u32
+        && (fdw_enum & (ACM_FORMATENUMF_INPUT | ACM_FORMATENUMF_OUTPUT)) == 0u32
+    {
+        return MMSYSERR_INVALPARAM
+    }
+    let need_ref = (fdw_enum & (ACM_FORMATENUMF_WFORMATTAG | ACM_FORMATENUMF_NCHANNELS
+        | ACM_FORMATENUMF_NSAMPLESPERSEC | ACM_FORMATENUMF_WBITSPERSAMPLE
+        | ACM_FORMATENUMF_CONVERT | ACM_FORMATENUMF_SUGGEST)) != 0u32
+    let wfx_ref = if need_ref { read_wfx_bounded(pwfx, cbwfx) ?? WfxParsed.default() } else { WfxParsed.default() }
+    if (fdw_enum & ACM_FORMATENUMF_WFORMATTAG) != 0u32 && dw_tag != wfx_ref.tag.to_u32() {
+        return MMSYSERR_INVALPARAM
+    }
+    let drivers: Vec<AcmDriverEntry> = []
+    let max_sz = 0u32
+    if had != 0u64 {
+        let .Some(d) = acm_resolve_open_driver(st, had) else { return MMSYSERR_INVALHANDLE }
+        max_sz = acm_driver_max_fmt_size(d.kind)
+        drivers.push(d)
+    } else {
+        let any_enabled = false
+        for i in 0u64..st.acm_drivers.len() {
+            let d = st.acm_drivers[i]
+            if (d.fdw_support & ACMDRIVERDETAILS_SUPPORTF_DISABLED) == 0u32 {
+                any_enabled = true
+                let ms = acm_driver_max_fmt_size(d.kind)
+                if ms > max_sz { max_sz = ms }
+                drivers.push(d)
+            }
+        }
+        if !any_enabled { max_sz = WFX_SZ }
+    }
+    if cbwfx < max_sz { return MMSYSERR_INVALPARAM }
+    for di in 0u64..drivers.len() {
+        let drv = drivers[di]
+        if (fdw_enum & ACM_FORMATENUMF_HARDWARE) != 0u32
+            && (drv.fdw_support & ACMDRIVERDETAILS_SUPPORTF_HARDWARE) == 0u32
+        {
+            continue
+        }
+        let tags = acm_driver_tags(drv.kind)
+        for ti in 0u64..tags.len() {
+            let t = tags[ti]
+            if (fdw_enum & ACM_FORMATENUMF_WFORMATTAG) != 0u32 && t.tag != wfx_ref.tag {
+                continue
+            }
+            for fi in 0u64..t.c_std.to_u64() {
+                let fmt = acm_std_fmt_at(t.table_id, fi)
+                if (fdw_enum & ACM_FORMATENUMF_NCHANNELS) != 0u32 && fmt.channels != wfx_ref.channels { continue }
+                if (fdw_enum & ACM_FORMATENUMF_NSAMPLESPERSEC) != 0u32 && fmt.rate != wfx_ref.sample_rate { continue }
+                if (fdw_enum & ACM_FORMATENUMF_WBITSPERSAMPLE) != 0u32 && fmt.bits != wfx_ref.bits_per_sample { continue }
+                if acm_write_std_format(pwfx, cbwfx, t.tag, fmt.channels, fmt.bits, fmt.rate) != MMSYSERR_NOERROR {
+                    continue
+                }
+                let _ = guest_wr_u32(pafd + 4u64, fi.to_u32())
+                let _ = guest_wr_u32(pafd + 8u64, t.tag.to_u32())
+                let _ = guest_wr_u32(pafd + 12u64, drv.fdw_support)
+                let desc = acm_fmt_desc_str(fmt.rate, fmt.bits, fmt.channels)
+                if wide {
+                    let _ = write_wide_fixed_guest(pafd + 28u64, 128u64, desc)
+                } else {
+                    let _ = write_ansi_fixed_guest(pafd + 28u64, 128u64, desc)
+                }
+                let .Some(cont) = AudioDm3Host.call_guest(fn_cb, drv.id, pafd, dw_inst, drv.fdw_support.to_u64(), 0u64) else {
+                    return MMSYSERR_NOTSUPPORTED
+                }
+                if low_u32(cont) == 0u32 { return MMSYSERR_NOERROR }
+            }
+        }
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_format_enum_a(st: AudioDm3State, had: u64, pafd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_format_enum_impl(st, had, pafd, cb, inst, fdw, false)
+}
+
+pub fn acm_format_enum_w(st: AudioDm3State, had: u64, pafd: u64, cb: u64, inst: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_format_enum_impl(st, had, pafd, cb, inst, fdw, true)
+}
+
+pub fn acm_stream_message(has: u64, _u_msg: u32, _lp1: i64, _lp2: i64) -> u32 needs { AudioDm3Host } {
+    if has == 0u64 || !AudioDm3Host.acm_host_is_open_stream(has) {
+        return MMSYSERR_INVALHANDLE
+    }
+    MMSYSERR_NOTSUPPORTED
+}
+
+priv fn acm_filter_tag_details(had: u64, paftd: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if paftd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cb) = guest_rd_u32(paftd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_sz { return MMSYSERR_INVALPARAM }
+    if fdw > 2u32 { return MMSYSERR_INVALFLAG }
+    if had != 0u64 && !AudioDm3Host.acm_host_is_open_driver(had) { return MMSYSERR_INVALHANDLE }
+    ACMERR_NOTPOSSIBLE
+}
+
+priv fn acm_filter_tag_enum(had: u64, paftd: u64, cb_fn: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if paftd == 0u64 || cb_fn == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cb) = guest_rd_u32(paftd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_sz { return MMSYSERR_INVALPARAM }
+    if fdw != 0u32 { return MMSYSERR_INVALFLAG }
+    if had != 0u64 && !AudioDm3Host.acm_host_is_open_driver(had) { return MMSYSERR_INVALHANDLE }
+    MMSYSERR_NOERROR
+}
+
+priv fn acm_filter_details(had: u64, pafd: u64, fdw: u32, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if pafd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cb) = guest_rd_u32(pafd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_sz { return MMSYSERR_INVALPARAM }
+    if fdw > 1u32 { return MMSYSERR_INVALFLAG }
+    if had != 0u64 && !AudioDm3Host.acm_host_is_open_driver(had) { return MMSYSERR_INVALHANDLE }
+    ACMERR_NOTPOSSIBLE
+}
+
+priv fn acm_filter_enum(had: u64, pafd: u64, cb_fn: u64, min_sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if pafd == 0u64 || cb_fn == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cb) = guest_rd_u32(pafd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_sz { return MMSYSERR_INVALPARAM }
+    if had != 0u64 && !AudioDm3Host.acm_host_is_open_driver(had) { return MMSYSERR_INVALHANDLE }
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_filter_tag_details_a(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_tag_details(had, p, fdw, ACM_FMT_TAG_DETAILS_A_SIZE)
+}
+pub fn acm_filter_tag_details_w(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_tag_details(had, p, fdw, ACM_FMT_TAG_DETAILS_W_SIZE)
+}
+pub fn acm_filter_tag_enum_a(had: u64, p: u64, cb: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_tag_enum(had, p, cb, fdw, ACM_FMT_TAG_DETAILS_A_SIZE)
+}
+pub fn acm_filter_tag_enum_w(had: u64, p: u64, cb: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_tag_enum(had, p, cb, fdw, ACM_FMT_TAG_DETAILS_W_SIZE)
+}
+pub fn acm_filter_details_a(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_details(had, p, fdw, ACM_FMT_DETAILS_A_SIZE)
+}
+pub fn acm_filter_details_w(had: u64, p: u64, fdw: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_details(had, p, fdw, ACM_FMT_DETAILS_W_SIZE)
+}
+pub fn acm_filter_enum_a(had: u64, p: u64, cb: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_enum(had, p, cb, ACM_FMT_DETAILS_A_SIZE)
+}
+pub fn acm_filter_enum_w(had: u64, p: u64, cb: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    acm_filter_enum(had, p, cb, ACM_FMT_DETAILS_W_SIZE)
+}
+
+pub fn acm_choose_dialog(ptr_va: u64) -> u32 {
+    if ptr_va == 0u64 { MMSYSERR_INVALPARAM } else { ACMERR_CANCELED }
+}

@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dmband,dmusic,dsdmo,dswave,hrtfapo,
+// l3codeca_acm,midimap,msacm32}.rs and crates/win32-rt/src/misc/dmusic/common.rs,
+// plus layout constants from crates/win32-rt/src/misc/{msdmo,xapofx1_5}.rs.
+// Upstream Wine 11.23 / 12.0-rc2:
+// Copyright (C) 2003-2004 Rok Mandeljc, 2003 Michael Günnewig and
+// CodeWeavers Inc. (Ulrich Czekalla), 2004 Raphael Junqueira,
+// 2012 Christian Costa, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Dispatch band constants (slot `0x9B`), canonical DLL keys, COM vtable slot
+/// layout (`31` interfaces), HRESULT/Win32/MMRESULT/ACMERR codes, and GUIDs
+/// for `win32_t3_audio_dm_3`.
+namespace win32_t3_audio_dm_3
+
+pub const ABI_VERSION: u32 = 1u32
+
+// Exclusive 16 MiB synthetic dispatch band (`0x9B`)
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9B00_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_9C00_0000u64
+
+pub const EXPORT_COUNT: u64 = 48u64
+pub const FIXED_ORDINAL_COUNT: u64 = 23u64
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+// Internal COM vtable thunk band (`0x1000` bytes = 256 slots per interface)
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+pub const COM_VTABLE_IFACE_COUNT: u32 = 31u32
+pub const COM_VTABLE_END: u64 =
+    COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+pub const GUID_SIZE: u64 = 16u64
+
+// Canonical lowercase DLL keys (`port_manifest.dll_map.canonical_dll` / `db/win32_apis.tsv`)
+pub const DLL_DMBAND: str = "dmband.dll"
+pub const DLL_DMUSIC: str = "dmusic.dll"
+pub const DLL_DSDMO: str = "dsdmo.dll"
+pub const DLL_DSWAVE: str = "dswave.dll"
+pub const DLL_HRTFAPO: str = "hrtfapo.dll"
+/// Canonical key for PE import `l3codeca.acm` (`canonical_dll("l3codeca.acm")`).
+pub const DLL_L3CODECA_ACM: str = "l3codeca_acm.dll"
+/// Original PE32+ import DLL name mapped to `DLL_L3CODECA_ACM`.
+pub const PE_DLL_L3CODECA_ACM: str = "l3codeca.acm"
+pub const DLL_MIDIMAP: str = "midimap.dll"
+pub const DLL_MSACM32: str = "msacm32.dll"
+
+/// Built-in DLL names not yet listed in `port-runner`'s `BUILTIN_DLL_NAMES`
+/// (`msacm32.dll` is already present in `BUILTIN_DLL_NAMES`).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 7] = [
+    "dmband.dll",
+    "dmusic.dll",
+    "dsdmo.dll",
+    "dswave.dll",
+    "hrtfapo.dll",
+    "l3codeca_acm.dll",
+    "midimap.dll",
+]
+
+// Dense COM vtable interface indices (`0..31`)
+pub const VT_DM_CF: u32 = 0u32
+pub const VT_REF_CLOCK: u32 = 1u32
+pub const VT_DM_TRACK: u32 = 2u32
+pub const VT_DM_TRACK_PS: u32 = 3u32
+pub const VT_MEM_STREAM: u32 = 4u32
+pub const VT_DM_BAND: u32 = 5u32
+pub const VT_DM_BAND_OBJ: u32 = 6u32
+pub const VT_DM_BAND_PS: u32 = 7u32
+pub const VT_DS_WAVE_OBJ: u32 = 8u32
+pub const VT_DS_WAVE_PS: u32 = 9u32
+pub const VT_DM_MAIN: u32 = 10u32
+pub const VT_DM_BUFFER: u32 = 11u32
+pub const VT_DM_PORT: u32 = 12u32
+pub const VT_DM_PORT_DL: u32 = 13u32
+pub const VT_DM_PORT_THRU: u32 = 14u32
+pub const VT_DM_DOWNLOAD: u32 = 15u32
+pub const VT_DM_INSTRUMENT: u32 = 16u32
+pub const VT_DM_DL_INSTRUMENT: u32 = 17u32
+pub const VT_DM_COLLECTION: u32 = 18u32
+pub const VT_DM_COL_OBJ: u32 = 19u32
+pub const VT_DM_COL_PS: u32 = 20u32
+pub const VT_HRTF_XAPO: u32 = 21u32
+pub const VT_HRTF_PARAMS: u32 = 22u32
+pub const VT_DMO_CF: u32 = 23u32
+pub const VT_DMO_UNK: u32 = 24u32
+pub const VT_DMO_MO: u32 = 25u32
+pub const VT_DMO_INPLACE: u32 = 26u32
+pub const VT_DMO_PARAMS: u32 = 27u32
+pub const VT_DMO_PINFO: u32 = 28u32
+pub const VT_DMO_FX_STD: u32 = 29u32
+pub const VT_DMO_FX_I3DL2: u32 = 30u32
+
+pub const VTABLE_SLOT_COUNTS: [u32; 31] = [
+    5u32,  // 0: DM IClassFactory
+    7u32,  // 1: IReferenceClock
+    18u32, // 2: IDirectMusicTrack8
+    8u32,  // 3: Track IPersistStream
+    14u32, // 4: MemStream IStream
+    6u32,  // 5: IDirectMusicBand
+    6u32,  // 6: Band IDirectMusicObject
+    8u32,  // 7: Band IPersistStream
+    6u32,  // 8: Wave IDirectMusicObject
+    8u32,  // 9: Wave IPersistStream
+    13u32, // 10: IDirectMusic8
+    16u32, // 11: IDirectMusicBuffer
+    20u32, // 12: IDirectMusicPort
+    9u32,  // 13: IDirectMusicPortDownload
+    4u32,  // 14: IDirectMusicThru
+    4u32,  // 15: IDirectMusicDownload
+    5u32,  // 16: IDirectMusicInstrument
+    3u32,  // 17: IDirectMusicDownloadedInstrument
+    5u32,  // 18: IDirectMusicCollection
+    6u32,  // 19: Collection IDirectMusicObject
+    8u32,  // 20: Collection IPersistStream
+    13u32, // 21: HRTF IXAPO
+    7u32,  // 22: IXAPOHrtfParameters
+    5u32,  // 23: DMO IClassFactory
+    3u32,  // 24: DMO inner IUnknown
+    24u32, // 25: IMediaObject
+    6u32,  // 26: IMediaObjectInPlace
+    8u32,  // 27: IMediaParams
+    9u32,  // 28: IMediaParamInfo
+    5u32,  // 29: IDirectSoundFX*
+    9u32,  // 30: IDirectSoundFXI3DL2Reverb
+]
+
+// Dense `u32` COM object kind discriminants (zero top-byte tag constants)
+pub const KIND_DM_CF: u32 = 1u32
+pub const KIND_REF_CLOCK: u32 = 2u32
+pub const KIND_DM_TRACK: u32 = 3u32
+pub const KIND_MEM_STREAM: u32 = 4u32
+pub const KIND_DM_BAND: u32 = 5u32
+pub const KIND_DS_WAVE: u32 = 6u32
+pub const KIND_DM_MAIN: u32 = 7u32
+pub const KIND_DM_BUFFER: u32 = 8u32
+pub const KIND_DM_PORT: u32 = 9u32
+pub const KIND_DM_DOWNLOAD: u32 = 10u32
+pub const KIND_DM_INSTRUMENT: u32 = 11u32
+pub const KIND_DM_DL_INSTRUMENT: u32 = 12u32
+pub const KIND_DM_COLLECTION: u32 = 13u32
+pub const KIND_HRTF: u32 = 14u32
+pub const KIND_DMO_CF: u32 = 15u32
+pub const KIND_DMO_EFFECT: u32 = 16u32
+
+// Standard Win32 / COM HRESULTs
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFBFEF0 // 0x80040110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFBFEEF // 0x80040111
+pub const XAPO_E_FORMAT_UNSUPPORTED: i32 = -0x7768FFFF // 0x88970001
+pub const DMO_E_INVALIDSTREAMINDEX: i32 = -0x7FFBFDFF // 0x80040201
+pub const DMO_E_INVALIDTYPE: i32 = -0x7FFBFDFE // 0x80040202
+pub const DMO_E_TYPE_NOT_SET: i32 = -0x7FFBFDFD // 0x80040203
+pub const DMO_E_NOTACCEPTING: i32 = -0x7FFBFDFC // 0x80040204
+pub const DMO_E_TYPE_NOT_ACCEPTED: i32 = -0x7FFBFDFB // 0x80040205
+pub const DMO_E_NO_MORE_ITEMS: i32 = -0x7FFBFDFA // 0x80040206
+
+pub const DMUS_S_END: i32 = 0x08781202
+pub const DMUS_S_STRING_TRUNCATED: i32 = 0x08781210
+pub const DMUS_E_CANNOTWRITE: i32 = -0x7787EEEA // 0x88781116
+pub const DMUS_E_INVALIDPATCH: i32 = -0x7787EEEC // 0x88781114
+pub const DMUS_E_INVALID_DOWNLOADID: i32 = -0x7787EEE7 // 0x88781119
+pub const DMUS_E_SET_UNSUPPORTED: i32 = -0x7787EEDD // 0x88781123
+pub const DMUS_E_GET_UNSUPPORTED: i32 = -0x7787EEDC // 0x88781124
+pub const DMUS_E_CANNOTREAD: i32 = -0x7787EECD // 0x88781133
+pub const DMUS_E_BUFFER_FULL: i32 = -0x7787EECA // 0x88781136
+pub const DMUS_E_UNSUPPORTED_STREAM: i32 = -0x7787EEB0 // 0x88781150
+pub const DMUS_E_NOT_FOUND: i32 = -0x7787EE9F // 0x88781161
+pub const DMUS_E_TYPE_UNSUPPORTED: i32 = -0x7787EE9C // 0x88781164
+pub const DMUS_E_NO_MASTER_CLOCK: i32 = -0x7787EE90 // 0x88781170
+pub const DMUS_E_OUT_OF_RANGE: i32 = -0x7787EDFE // 0x88781202
+
+// Shared MMSYSERR / ACMERR / WAVE_FORMAT constants
+pub const MMSYSERR_NOERROR: u32 = 0u32
+pub const MMSYSERR_ERROR: u32 = 1u32
+pub const MMSYSERR_BADDEVICEID: u32 = 2u32
+pub const MMSYSERR_INVALHANDLE: u32 = 5u32
+pub const MMSYSERR_NODRIVER: u32 = 6u32
+pub const MMSYSERR_NOTSUPPORTED: u32 = 8u32
+pub const MMSYSERR_INVALFLAG: u32 = 10u32
+pub const MMSYSERR_INVALPARAM: u32 = 11u32
+
+pub const MIDIERR_UNPREPARED: u32 = 64u32
+pub const MIDIERR_STILLPLAYING: u32 = 65u32
+
+pub const ACMERR_NOTPOSSIBLE: u32 = 512u32
+pub const ACMERR_BUSY: u32 = 513u32
+pub const ACMERR_UNPREPARED: u32 = 514u32
+pub const ACMERR_CANCELED: u32 = 515u32
+
+pub const WAVE_FORMAT_UNKNOWN: u16 = 0x0000u16
+pub const WAVE_FORMAT_PCM: u16 = 0x0001u16
+pub const WAVE_FORMAT_ADPCM: u16 = 0x0002u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003u16
+pub const WAVE_FORMAT_ALAW: u16 = 0x0006u16
+pub const WAVE_FORMAT_MULAW: u16 = 0x0007u16
+pub const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011u16
+pub const WAVE_FORMAT_MPEG: u16 = 0x0050u16
+pub const WAVE_FORMAT_MPEGLAYER3: u16 = 0x0055u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+// Shared COM / DirectMusic / DMO / XAPO GUIDs
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ISEQUENTIALSTREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0C73_3A30u32, data2: 0x2A1Cu16, data3: 0x11CEu16, data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8] }
+pub const IID_ISTREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Cu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Cu32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSISTSTREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0109u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IREFERENCECLOCK: port_bytes.Guid = port_bytes.Guid { data1: 0x56A8_6897u32, data2: 0x0AD4u16, data3: 0x11CEu16, data4: [0xB0u8, 0x3Au8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8] }
+
+// DirectMusic CLSIDs
+pub const CLSID_DIRECTMUSIC: port_bytes.Guid = port_bytes.Guid { data1: 0x636B_9F10u32, data2: 0x0C7Du16, data3: 0x11D1u16, data4: [0x95u8, 0xB2u8, 0x00u8, 0x20u8, 0xAFu8, 0xDCu8, 0x74u8, 0x21u8] }
+pub const CLSID_DIRECTMUSICCOLLECTION: port_bytes.Guid = port_bytes.Guid { data1: 0x480F_F4B0u32, data2: 0x28B2u16, data3: 0x11D1u16, data4: [0xBEu8, 0xF7u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xBFu8, 0x8Fu8, 0xEFu8] }
+pub const CLSID_DIRECTMUSICSYNTH: port_bytes.Guid = port_bytes.Guid { data1: 0x58C2_B4D0u32, data2: 0x46E7u16, data3: 0x11D1u16, data4: [0x89u8, 0xACu8, 0x00u8, 0xA0u8, 0xC9u8, 0x05u8, 0x41u8, 0x29u8] }
+pub const CLSID_DIRECTMUSICTEMPOTRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_2885u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const CLSID_DIRECTMUSICTIMESIGTRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_2888u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const CLSID_DIRECTMUSICWAVETRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xEED3_6461u32, data2: 0x9EA5u16, data3: 0x11D3u16, data4: [0x9Bu8, 0xD1u8, 0x00u8, 0x80u8, 0xC7u8, 0x15u8, 0x0Au8, 0x74u8] }
+pub const CLSID_DIRECTMUSICBAND: port_bytes.Guid = port_bytes.Guid { data1: 0x79BA_9E00u32, data2: 0xB6EEu16, data3: 0x11D1u16, data4: [0x86u8, 0xBEu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xBFu8, 0x8Fu8, 0xEFu8] }
+pub const CLSID_DIRECTMUSICBANDTRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_2894u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const CLSID_DIRECTMUSICCHORDTRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_288Bu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const CLSID_DIRECTMUSICCOMMANDTRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_288Cu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const CLSID_DIRECTMUSICSTYLETRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_288Du32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const CLSID_DIRECTSOUNDWAVE: port_bytes.Guid = port_bytes.Guid { data1: 0x8A66_7154u32, data2: 0xF9CBu16, data3: 0x11D2u16, data4: [0xADu8, 0x8Au8, 0x00u8, 0x60u8, 0xB0u8, 0x57u8, 0x5Au8, 0xBCu8] }
+
+// DirectMusic IIDs & parameter GUIDs
+pub const IID_IDIRECTMUSIC: port_bytes.Guid = port_bytes.Guid { data1: 0x6536_115Au32, data2: 0x7B2Du16, data3: 0x11D2u16, data4: [0xBAu8, 0x18u8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0xACu8, 0x12u8] }
+pub const IID_IDIRECTMUSIC2: port_bytes.Guid = port_bytes.Guid { data1: 0x6FC2_CAE1u32, data2: 0xBC78u16, data3: 0x11D2u16, data4: [0xAFu8, 0xA6u8, 0x00u8, 0xAAu8, 0x00u8, 0x24u8, 0xD8u8, 0xB6u8] }
+pub const IID_IDIRECTMUSIC8: port_bytes.Guid = port_bytes.Guid { data1: 0x2D36_29F7u32, data2: 0x813Du16, data3: 0x4939u16, data4: [0x85u8, 0x08u8, 0xF0u8, 0x5Cu8, 0x6Bu8, 0x75u8, 0xFDu8, 0x97u8] }
+pub const IID_IDIRECTMUSICBUFFER: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_2878u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICCOLLECTION: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_287Cu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICDOWNLOAD: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_287Bu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICDOWNLOADEDINSTRUMENT: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_287Eu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICINSTRUMENT: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_287Du32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICPORT: port_bytes.Guid = port_bytes.Guid { data1: 0x08F2_D8C9u32, data2: 0x37C2u16, data3: 0x11D2u16, data4: [0xB9u8, 0xF9u8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0xACu8, 0x12u8] }
+pub const IID_IDIRECTMUSICPORTDOWNLOAD: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_287Au32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICTHRU: port_bytes.Guid = port_bytes.Guid { data1: 0xCED1_53E7u32, data2: 0x3606u16, data3: 0x11D2u16, data4: [0xB9u8, 0xF9u8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0xACu8, 0x12u8] }
+pub const IID_IDIRECTMUSICBAND: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28C0u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28B5u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICSEGMENT: port_bytes.Guid = port_bytes.Guid { data1: 0xF960_29A2u32, data2: 0x4282u16, data3: 0x11D2u16, data4: [0x87u8, 0x17u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICTRACK: port_bytes.Guid = port_bytes.Guid { data1: 0xF960_29A1u32, data2: 0x4282u16, data3: 0x11D2u16, data4: [0x87u8, 0x17u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const IID_IDIRECTMUSICTRACK8: port_bytes.Guid = port_bytes.Guid { data1: 0x0E67_4304u32, data2: 0x3B05u16, data3: 0x11D3u16, data4: [0x9Bu8, 0xD1u8, 0xF9u8, 0xE7u8, 0xF0u8, 0xA0u8, 0x15u8, 0x36u8] }
+
+pub const GUID_STANDARDMIDIFILE: port_bytes.Guid = port_bytes.Guid { data1: 0x0662_1075u32, data2: 0xE92Eu16, data3: 0x11D1u16, data4: [0xA8u8, 0xC5u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x72u8, 0x6Eu8] }
+pub const GUID_SYSTEMCLOCK: port_bytes.Guid = port_bytes.Guid { data1: 0x58D5_8419u32, data2: 0x71B4u16, data3: 0x11D1u16, data4: [0xA7u8, 0x4Cu8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0xACu8, 0x12u8] }
+pub const GUID_DIRECTSOUNDCLOCK: port_bytes.Guid = port_bytes.Guid { data1: 0x58D5_8420u32, data2: 0x71B4u16, data3: 0x11D1u16, data4: [0xA7u8, 0x4Cu8, 0x00u8, 0x00u8, 0xF8u8, 0x75u8, 0xACu8, 0x12u8] }
+pub const GUID_BANDPARAM: port_bytes.Guid = port_bytes.Guid { data1: 0x02BB_1938u32, data2: 0xCB8Bu16, data3: 0x11D2u16, data4: [0x8Bu8, 0xB9u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xB6u8] }
+pub const GUID_CHORDPARAM: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_289Eu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_COMMANDPARAM: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_289Du32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_TEMPOPARAM: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28A5u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_TIMESIGNATURE: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28A4u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_DOWNLOAD: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28A7u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_UNLOAD: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28A8u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_DOWNLOADTOAUDIOPATH: port_bytes.Guid = port_bytes.Guid { data1: 0x9F2C_0341u32, data2: 0xC5C4u16, data3: 0x11D3u16, data4: [0x9Bu8, 0xD1u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8] }
+pub const GUID_UNLOADFROMAUDIOPATH: port_bytes.Guid = port_bytes.Guid { data1: 0x9F2C_0342u32, data2: 0xC5C4u16, data3: 0x11D3u16, data4: [0x9Bu8, 0xD1u8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8] }
+pub const GUID_CLEAR_ALL_BANDS: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28ABu32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_ENABLETEMPO: port_bytes.Guid = port_bytes.Guid { data1: 0x45FC_707Eu32, data2: 0x1DB4u16, data3: 0x11D2u16, data4: [0xBCu8, 0xACu8, 0x00u8, 0xA0u8, 0xC9u8, 0x22u8, 0xE6u8, 0xEBu8] }
+pub const GUID_ENABLETIMESIG: port_bytes.Guid = port_bytes.Guid { data1: 0x45FC_707Cu32, data2: 0x1DB4u16, data3: 0x11D2u16, data4: [0xBCu8, 0xACu8, 0x00u8, 0xA0u8, 0xC9u8, 0x22u8, 0xE6u8, 0xEBu8] }
+pub const GUID_IDIRECTMUSICSTYLE: port_bytes.Guid = port_bytes.Guid { data1: 0xD2AC_28A1u32, data2: 0xB39Bu16, data3: 0x11D1u16, data4: [0x87u8, 0x04u8, 0x00u8, 0x60u8, 0x08u8, 0x93u8, 0xB1u8, 0xBDu8] }
+pub const GUID_KSDATAFORMAT_SUBTYPE_MIDI: port_bytes.Guid = port_bytes.Guid { data1: 0x1D26_2760u32, data2: 0xE957u16, data3: 0x11CFu16, data4: [0xA5u8, 0xD6u8, 0x28u8, 0xDBu8, 0x04u8, 0xC1u8, 0x00u8, 0x00u8] }
+
+// HRTF / XAPO GUIDs
+pub const IID_IXAPO: port_bytes.Guid = port_bytes.Guid { data1: 0xA410_B984u32, data2: 0x9839u16, data3: 0x4819u16, data4: [0xA0u8, 0xBEu8, 0x28u8, 0x56u8, 0xAEu8, 0x6Bu8, 0x3Au8, 0xDBu8] }
+pub const IID_IXAPOHRTF_PARAMETERS: port_bytes.Guid = port_bytes.Guid { data1: 0x15B3_CD66u32, data2: 0xE9DEu16, data3: 0x4464u16, data4: [0xB6u8, 0xE6u8, 0x2Bu8, 0xC3u8, 0xCFu8, 0x63u8, 0xD4u8, 0x55u8] }
+pub const CLSID_HRTF_APO: port_bytes.Guid = port_bytes.Guid { data1: 0xA53A_F4B7u32, data2: 0x7C53u16, data3: 0x4A5Eu16, data4: [0x92u8, 0x9Cu8, 0x6Cu8, 0x41u8, 0x68u8, 0x9Bu8, 0x90u8, 0x51u8] }
+
+// DirectSound DMO CLSIDs & IIDs
+pub const GUID_DSFX_STANDARD_GARGLE: port_bytes.Guid = port_bytes.Guid { data1: 0xDAFD_8210u32, data2: 0x5711u16, data3: 0x4B91u16, data4: [0x9Fu8, 0xE3u8, 0xF7u8, 0x5Bu8, 0x7Au8, 0xE2u8, 0x79u8, 0xBFu8] }
+pub const GUID_DSFX_STANDARD_CHORUS: port_bytes.Guid = port_bytes.Guid { data1: 0xEFE6_629Cu32, data2: 0x81F7u16, data3: 0x4281u16, data4: [0xBDu8, 0x91u8, 0xC9u8, 0xD6u8, 0x04u8, 0xA9u8, 0x5Au8, 0xF6u8] }
+pub const GUID_DSFX_STANDARD_FLANGER: port_bytes.Guid = port_bytes.Guid { data1: 0xEFCA_3D92u32, data2: 0xDFD8u16, data3: 0x4672u16, data4: [0xA6u8, 0x03u8, 0x74u8, 0x20u8, 0x89u8, 0x4Bu8, 0xADu8, 0x98u8] }
+pub const GUID_DSFX_STANDARD_ECHO: port_bytes.Guid = port_bytes.Guid { data1: 0xEF3E_932Cu32, data2: 0xD40Bu16, data3: 0x4F51u16, data4: [0x8Cu8, 0xCFu8, 0x3Fu8, 0x98u8, 0xF1u8, 0xB2u8, 0x9Du8, 0x5Du8] }
+pub const GUID_DSFX_STANDARD_DISTORTION: port_bytes.Guid = port_bytes.Guid { data1: 0xEF11_4C90u32, data2: 0xCD1Du16, data3: 0x484Eu16, data4: [0x96u8, 0xE5u8, 0x09u8, 0xCFu8, 0xAFu8, 0x91u8, 0x2Au8, 0x21u8] }
+pub const GUID_DSFX_STANDARD_COMPRESSOR: port_bytes.Guid = port_bytes.Guid { data1: 0xEF01_1F79u32, data2: 0x4000u16, data3: 0x406Du16, data4: [0x87u8, 0xAFu8, 0xBFu8, 0xFBu8, 0x3Fu8, 0xC3u8, 0x9Du8, 0x57u8] }
+pub const GUID_DSFX_STANDARD_PARAMEQ: port_bytes.Guid = port_bytes.Guid { data1: 0x120C_ED89u32, data2: 0x3BF4u16, data3: 0x4173u16, data4: [0xA1u8, 0x32u8, 0x3Cu8, 0xB4u8, 0x06u8, 0xCFu8, 0x32u8, 0x31u8] }
+pub const GUID_DSFX_STANDARD_I3DL2REVERB: port_bytes.Guid = port_bytes.Guid { data1: 0xEF98_5E71u32, data2: 0xD5C7u16, data3: 0x42D4u16, data4: [0xBAu8, 0x4Du8, 0x2Du8, 0x07u8, 0x3Eu8, 0x2Eu8, 0x96u8, 0xF4u8] }
+pub const GUID_DSFX_WAVES_REVERB: port_bytes.Guid = port_bytes.Guid { data1: 0x87FC_0268u32, data2: 0x9A55u16, data3: 0x4360u16, data4: [0x95u8, 0xAAu8, 0x00u8, 0x4Au8, 0x1Du8, 0x9Du8, 0xE2u8, 0x6Cu8] }
+
+pub const IID_IMEDIAOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0xD8AD_0F58u32, data2: 0x5494u16, data3: 0x4102u16, data4: [0x97u8, 0xC5u8, 0xECu8, 0x79u8, 0x8Eu8, 0x59u8, 0xBCu8, 0xF4u8] }
+pub const IID_IMEDIAOBJECTINPLACE: port_bytes.Guid = port_bytes.Guid { data1: 0x651B_9AD0u32, data2: 0x0FC7u16, data3: 0x4AA9u16, data4: [0x95u8, 0x38u8, 0xD8u8, 0x99u8, 0x31u8, 0x01u8, 0x07u8, 0x41u8] }
+pub const IID_IMEDIAPARAMINFO: port_bytes.Guid = port_bytes.Guid { data1: 0x6D6C_BB60u32, data2: 0xA223u16, data3: 0x44AAu16, data4: [0x84u8, 0x2Fu8, 0xA2u8, 0xF0u8, 0x67u8, 0x50u8, 0xBEu8, 0x6Du8] }
+pub const IID_IMEDIAPARAMS: port_bytes.Guid = port_bytes.Guid { data1: 0x6D6C_BB61u32, data2: 0xA223u16, data3: 0x44AAu16, data4: [0x84u8, 0x2Fu8, 0xA2u8, 0xF0u8, 0x67u8, 0x50u8, 0xBEu8, 0x6Eu8] }
+pub const GUID_TIME_REFERENCE: port_bytes.Guid = port_bytes.Guid { data1: 0x93AD_712Bu32, data2: 0xDAA0u16, data3: 0x4FFEu16, data4: [0xBCu8, 0x81u8, 0xB0u8, 0x23u8, 0x00u8, 0x97u8, 0x45u8, 0x52u8] }
+pub const DMOCATEGORY_AUDIO_EFFECT: port_bytes.Guid = port_bytes.Guid { data1: 0xF360_2B3Fu32, data2: 0x0592u16, data3: 0x48DFu16, data4: [0xA4u8, 0xCDu8, 0x67u8, 0x47u8, 0x21u8, 0xE7u8, 0xEBu8, 0xEBu8] }
+pub const MEDIATYPE_AUDIO: port_bytes.Guid = port_bytes.Guid { data1: 0x7364_7561u32, data2: 0x0000u16, data3: 0x0010u16, data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const MEDIASUBTYPE_PCM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0010u16, data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const MEDIASUBTYPE_IEEE_FLOAT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0003u32, data2: 0x0000u16, data3: 0x0010u16, data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const FORMAT_WAVEFORMATEX: port_bytes.Guid = port_bytes.Guid { data1: 0x0558_9F81u32, data2: 0xC356u16, data3: 0x11CEu16, data4: [0xBFu8, 0x01u8, 0x00u8, 0xAAu8, 0x00u8, 0x55u8, 0x59u8, 0x5Au8] }
+
+pub const IID_IDIRECTSOUNDFXGARGLE: port_bytes.Guid = port_bytes.Guid { data1: 0xD616_F352u32, data2: 0xD622u16, data3: 0x11CEu16, data4: [0xAAu8, 0xC5u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0x99u8, 0xA3u8] }
+pub const IID_IDIRECTSOUNDFXCHORUS: port_bytes.Guid = port_bytes.Guid { data1: 0x8808_42E3u32, data2: 0x145Fu16, data3: 0x43E6u16, data4: [0xA9u8, 0x34u8, 0xA7u8, 0x18u8, 0x06u8, 0xE5u8, 0x05u8, 0x47u8] }
+pub const IID_IDIRECTSOUNDFXFLANGER: port_bytes.Guid = port_bytes.Guid { data1: 0x903E_9878u32, data2: 0x2C92u16, data3: 0x4072u16, data4: [0x9Bu8, 0x2Cu8, 0xEAu8, 0x68u8, 0xF5u8, 0x39u8, 0x67u8, 0x83u8] }
+pub const IID_IDIRECTSOUNDFXECHO: port_bytes.Guid = port_bytes.Guid { data1: 0x8BD2_8EDFu32, data2: 0x50DBu16, data3: 0x4E92u16, data4: [0xA2u8, 0xBDu8, 0x44u8, 0x54u8, 0x88u8, 0xD1u8, 0xEDu8, 0x42u8] }
+pub const IID_IDIRECTSOUNDFXDISTORTION: port_bytes.Guid = port_bytes.Guid { data1: 0x8ECF_4326u32, data2: 0x455Fu16, data3: 0x4D8Bu16, data4: [0xBDu8, 0xA9u8, 0x8Du8, 0x5Du8, 0x3Eu8, 0x9Eu8, 0x3Eu8, 0x0Bu8] }
+pub const IID_IDIRECTSOUNDFXCOMPRESSOR: port_bytes.Guid = port_bytes.Guid { data1: 0x4BBD_1154u32, data2: 0x62F6u16, data3: 0x4E2Cu16, data4: [0xA1u8, 0x5Cu8, 0xD3u8, 0xB6u8, 0xC4u8, 0x17u8, 0xF7u8, 0xA0u8] }
+pub const IID_IDIRECTSOUNDFXPARAMEQ: port_bytes.Guid = port_bytes.Guid { data1: 0xC03C_A9FEu32, data2: 0xFE90u16, data3: 0x4204u16, data4: [0x80u8, 0x78u8, 0x82u8, 0x33u8, 0x4Cu8, 0xD1u8, 0x77u8, 0xDAu8] }
+pub const IID_IDIRECTSOUNDFXWAVESREVERB: port_bytes.Guid = port_bytes.Guid { data1: 0x4685_8C3Au32, data2: 0x0DC6u16, data3: 0x45E3u16, data4: [0xB7u8, 0x60u8, 0xD4u8, 0xEEu8, 0xF1u8, 0x6Cu8, 0xB3u8, 0x25u8] }
+pub const IID_IDIRECTSOUNDFXI3DL2REVERB: port_bytes.Guid = port_bytes.Guid { data1: 0x4B16_6A6Au32, data2: 0x0D66u16, data3: 0x43F3u16, data4: [0x80u8, 0xE3u8, 0xEEu8, 0x62u8, 0x80u8, 0xDEu8, 0xE1u8, 0xA4u8] }

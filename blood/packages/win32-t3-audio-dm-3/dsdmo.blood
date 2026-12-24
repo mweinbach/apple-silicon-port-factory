@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dsdmo.rs and
+// crates/win32-rt/src/misc/msdmo.rs (DMO_MEDIA_TYPE layout & constants).
+// Ported from Wine 11.23 / 12.0-rc2 dlls/dsdmo/, dlls/msdmo/, include/dsound.h,
+// include/mediaobj.idl, and include/medparam.idl (LGPL-2.1-or-later).
+// Copyright (C) 2003 Michael Günnewig and CodeWeavers Inc. (Ulrich Czekalla)
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `dsdmo.dll`: DirectSoundFX DMO COM server (`DllGetClassObject`,
+/// `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer`).
+///
+/// Serves all 9 standard DirectSoundFX CLSIDs with COM aggregation and 6
+/// interfaces: `IUnknown` (3), `IMediaObject` (24), `IMediaObjectInPlace` (6),
+/// `IMediaParams` (8; slot 4 `SetParam(this, u32 idx, f32 val)` reads `xmm2`),
+/// `IMediaParamInfo` (9), and `IDirectSoundFX*` (5) / `IDirectSoundFXI3DL2Reverb` (9).
+namespace win32_t3_audio_dm_3
+
+priv const DMO_SET_TYPEF_TEST_ONLY: u32 = 1u32
+priv const DMO_SET_TYPEF_CLEAR: u32 = 2u32
+priv const DMO_INPUT_STATUSF_ACCEPT_DATA: u32 = 1u32
+priv const DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT: u32 = 1u32
+priv const DMO_OUTPUT_STREAMF_WHOLE_SAMPLES: u32 = 1u32
+priv const DMO_INPLACE_ZERO: u32 = 1u32
+@derive(Copy)
+pub struct DmoFactoryObj {
+    pub refs: u32
+    pub base: u64
+    pub kind: u32
+}
+
+priv fn alloc_dmo_effect(mut st: AudioDm3State, kind: u32, outer: u64) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_id(mut st) else { return .None }
+    let fx_vt = if kind == FX_I3DL2_REVERB { VT_DMO_FX_I3DL2 } else { VT_DMO_FX_STD }
+    let views: [u32; 6] = [VT_DMO_UNK, VT_DMO_MO, VT_DMO_INPLACE, VT_DMO_PARAMS, VT_DMO_PINFO, fx_vt]
+    let .Some(base) = alloc_com_header(mut st, KIND_DMO_EFFECT, id, views) else { return .None }
+    let eff_outer = if outer == 0u64 { base } else { outer }
+    st.dmo_effects.insert(id, DmoEffectObj {
+        refs: 1u32
+        base
+        outer: eff_outer
+        kind
+        fmt: DmoWaveFmt.default()
+        output_set: false
+        params: dmo_params_default(kind)
+        time_format: GUID_TIME_REFERENCE
+        time_data: 10_000_000u32
+        phase: 0.0f64
+        env: 0.0f32
+        biquad_z1: [0.0f32; 2]
+        biquad_z2: [0.0f32; 2]
+        delay_l: []
+        delay_r: []
+        delay_idx: 0u64
+        pending_buf: []
+    })
+    st.dmo_active_objects += 1u32
+    .Some((id, base))
+}
+
+priv fn dmo_inner_addref(mut st: AudioDm3State, id: u32) -> u32 {
+    let .Some(o) = st.dmo_effects.remove(id) else { return 0u32 }
+    if o.refs < std.u32.MAX { o.refs += 1u32 }
+    let r = o.refs
+    st.dmo_effects.insert(id, move o)
+    r
+}
+
+priv fn dmo_inner_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.dmo_effects.remove(id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        if st.dmo_active_objects > 0u32 { st.dmo_active_objects -= 1u32 }
+        free_com_header(mut st, o.base, 6u32)
+        0u32
+    } else {
+        o.refs -= 1u32
+        let r = o.refs
+        st.dmo_effects.insert(id, move o)
+        r
+    }
+}
+
+priv fn dmo_outer_of(mut st: AudioDm3State, id: u32) -> Option<(u64, u64)> {
+    let .Some(o) = st.dmo_effects.remove(id) else { return .None }
+    let res = (o.base, o.outer)
+    st.dmo_effects.insert(id, move o)
+    .Some(res)
+}
+
+priv fn dmo_outer_addref(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some((base, outer)) = dmo_outer_of(mut st, id) else { return 0u32 }
+    if outer == base {
+        dmo_inner_addref(mut st, id)
+    } else {
+        low_u32(com_call_slot(mut st, outer, 1u32, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+    }
+}
+
+priv fn dmo_outer_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some((base, outer)) = dmo_outer_of(mut st, id) else { return 0u32 }
+    if outer == base {
+        dmo_inner_release(mut st, id)
+    } else {
+        low_u32(com_call_slot(mut st, outer, 2u32, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+    }
+}
+
+priv fn dmo_inner_qi(
+    mut st: AudioDm3State,
+    id: u32,
+    base: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    let .Some(o) = st.dmo_effects.remove(id) else { return E_INVALIDARG }
+    let fx_iid = fx_iface_iid(o.kind)
+    st.dmo_effects.insert(id, move o)
+    let target = if iid == IID_IUNKNOWN { base }
+        else if iid == IID_IMEDIAOBJECT { base + 8u64 }
+        else if iid == IID_IMEDIAOBJECTINPLACE { base + 16u64 }
+        else if iid == IID_IMEDIAPARAMS { base + 24u64 }
+        else if iid == IID_IMEDIAPARAMINFO { base + 32u64 }
+        else if iid == fx_iid { base + 40u64 }
+        else { return E_NOINTERFACE }
+    if iid == IID_IUNKNOWN {
+        let _ = dmo_inner_addref(mut st, id)
+    } else {
+        let _ = dmo_outer_addref(mut st, id)
+    }
+    let _ = guest_wr_u64(ppv_va, target)
+    S_OK
+}
+
+priv fn dmo_outer_qi(
+    mut st: AudioDm3State,
+    id: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some((base, outer)) = dmo_outer_of(mut st, id) else {
+        write_null_out(ppv_va)
+        return E_INVALIDARG
+    }
+    if outer == base {
+        dmo_inner_qi(mut st, id, base, riid_va, ppv_va)
+    } else {
+        safe_com_qi(mut st, outer, riid_va, ppv_va)
+    }
+}
+
+pub fn dispatch_dmo_unk_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        return 0u64
+    }
+    match slot {
+        0u32 => hr_to_rax(dmo_inner_qi(mut st, e.id, e.base, a.rdx, a.r8))
+        1u32 => dmo_inner_addref(mut st, e.id).to_u64()
+        2u32 => dmo_inner_release(mut st, e.id).to_u64()
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn validate_dmo_type(pmt: u64) -> Result<DmoWaveFmt, i32> needs { port_guest_mem.GuestMemSys } {
+    if pmt == 0u64 { return .Err(E_POINTER) }
+    let .Some(major) = read_guid(pmt) else { return .Err(E_POINTER) }
+    let .Some(sub) = read_guid(pmt + 16u64) else { return .Err(E_POINTER) }
+    let .Some(ftype) = read_guid(pmt + 44u64) else { return .Err(E_POINTER) }
+    let cb_fmt = guest_rd_u32(pmt + 72u64) ?? 0u32
+    let pb_fmt = guest_rd_u64(pmt + 80u64) ?? 0u64
+    if major != MEDIATYPE_AUDIO
+        || (sub != MEDIASUBTYPE_PCM && sub != MEDIASUBTYPE_IEEE_FLOAT)
+        || ftype != FORMAT_WAVEFORMATEX
+        || pb_fmt == 0u64
+        || cb_fmt < 18u32
+    {
+        return .Err(DMO_E_TYPE_NOT_ACCEPTED)
+    }
+    let tag = guest_rd_u16(pb_fmt) ?? 0u16
+    let ch = guest_rd_u16(pb_fmt + 2u64) ?? 0u16
+    let sr = guest_rd_u32(pb_fmt + 4u64) ?? 0u32
+    let avg = guest_rd_u32(pb_fmt + 8u64) ?? 0u32
+    let ba = guest_rd_u16(pb_fmt + 12u64) ?? 0u16
+    let bits = guest_rd_u16(pb_fmt + 14u64) ?? 0u16
+    let cb = guest_rd_u16(pb_fmt + 16u64) ?? 0u16
+    let ok = if tag == WAVE_FORMAT_PCM { bits == 8u16 || bits == 16u16 }
+        else if tag == WAVE_FORMAT_IEEE_FLOAT { bits == 32u16 }
+        else { false }
+    if !ok || (ch != 1u16 && ch != 2u16) || sr == 0u32 { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    .Ok(DmoWaveFmt { valid: true, tag, channels: ch, sample_rate: sr, avg_bytes: avg, block_align: ba, bits, cb_size: cb })
+}
+
+pub fn dispatch_dmo_mo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(dmo_outer_qi(mut st, e.id, a.rdx, a.r8))
+        1u32 => dmo_outer_addref(mut st, e.id).to_u64()
+        2u32 => dmo_outer_release(mut st, e.id).to_u64()
+        3u32 => { // GetStreamCount
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            let _ = guest_wr_u32(a.r8, 1u32)
+            hr_to_rax(S_OK)
+        }
+        4u32 | 5u32 => { // GetInput/OutputStreamInfo
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let _ = guest_wr_u32(a.r8, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES)
+            hr_to_rax(S_OK)
+        }
+        6u32 | 7u32 => { // GetInput/OutputType
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let tidx = low_u32(a.r8)
+            if tidx >= 2u32 { return hr_to_rax(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hr_to_rax(S_OK) }
+            let _ = guest_zero(a.r9, 88u64)
+            let _ = write_guid(a.r9, MEDIATYPE_AUDIO)
+            let _ = write_guid(a.r9 + 16u64, if tidx == 0u32 { MEDIASUBTYPE_IEEE_FLOAT } else { MEDIASUBTYPE_PCM })
+            let _ = guest_wr_i32(a.r9 + 32u64, 1i32)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // SetInputType
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let flags = low_u32(a.r9)
+            if (flags & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                if st.dmo_effects.remove(e.id) is .Some(o) {
+                    o.fmt = DmoWaveFmt.default()
+                    o.output_set = false
+                    dmo_effect_flush(mut o)
+                    st.dmo_effects.insert(e.id, move o)
+                }
+                return hr_to_rax(S_OK)
+            }
+            let wfx = match validate_dmo_type(a.r8) { .Ok(f) => f, .Err(hr) => return hr_to_rax(hr) }
+            if (flags & DMO_SET_TYPEF_TEST_ONLY) != 0u32 { return hr_to_rax(S_OK) }
+            if st.dmo_effects.remove(e.id) is .Some(o) {
+                o.fmt = wfx
+                dmo_effect_flush(mut o)
+                st.dmo_effects.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // SetOutputType
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let flags = low_u32(a.r9)
+            if (flags & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                if st.dmo_effects.remove(e.id) is .Some(o) {
+                    o.output_set = false
+                    st.dmo_effects.insert(e.id, move o)
+                }
+                return hr_to_rax(S_OK)
+            }
+            let wfx = match validate_dmo_type(a.r8) { .Ok(f) => f, .Err(hr) => return hr_to_rax(hr) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let matches = o.fmt.valid && dmo_fmt_eq(o.fmt, wfx)
+            if matches && (flags & DMO_SET_TYPEF_TEST_ONLY) == 0u32 { o.output_set = true }
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(if matches { S_OK } else { DMO_E_TYPE_NOT_ACCEPTED })
+        }
+        10u32 | 11u32 => { // GetInput/OutputCurrentType
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let fmt = o.fmt
+            st.dmo_effects.insert(e.id, move o)
+            if !fmt.valid { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let mem = AudioDm3Host.co_task_mem_alloc(18u64)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u16(mem, fmt.tag)
+            let _ = guest_wr_u16(mem + 2u64, fmt.channels)
+            let _ = guest_wr_u32(mem + 4u64, fmt.sample_rate)
+            let _ = guest_wr_u32(mem + 8u64, fmt.avg_bytes)
+            let _ = guest_wr_u16(mem + 12u64, fmt.block_align)
+            let _ = guest_wr_u16(mem + 14u64, fmt.bits)
+            let _ = guest_wr_u16(mem + 16u64, fmt.cb_size)
+            let _ = guest_zero(a.r8, 88u64)
+            let _ = write_guid(a.r8, MEDIATYPE_AUDIO)
+            let _ = write_guid(a.r8 + 16u64, if fmt.tag == WAVE_FORMAT_IEEE_FLOAT { MEDIASUBTYPE_IEEE_FLOAT } else { MEDIASUBTYPE_PCM })
+            let _ = guest_wr_i32(a.r8 + 32u64, 1i32)
+            let _ = guest_wr_u32(a.r8 + 40u64, fmt.block_align.to_u32())
+            let _ = write_guid(a.r8 + 44u64, FORMAT_WAVEFORMATEX)
+            let _ = guest_wr_u32(a.r8 + 72u64, 18u32)
+            let _ = guest_wr_u64(a.r8 + 80u64, mem)
+            hr_to_rax(S_OK)
+        }
+        12u32 => { // GetInputSizeInfo
+            let al = a.arg(4u64)
+            if a.r8 == 0u64 || a.r9 == 0u64 || al == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let fmt = o.fmt
+            st.dmo_effects.insert(e.id, move o)
+            if !fmt.valid { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.r8, fmt.block_align.to_u32())
+            let _ = guest_wr_u32(a.r9, 0u32)
+            let _ = guest_wr_u32(al, 1u32)
+            hr_to_rax(S_OK)
+        }
+        13u32 => { // GetOutputSizeInfo
+            if a.r8 == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let fmt = o.fmt
+            st.dmo_effects.insert(e.id, move o)
+            if !fmt.valid { return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            let _ = guest_wr_u32(a.r8, fmt.block_align.to_u32())
+            let _ = guest_wr_u32(a.r9, 1u32)
+            hr_to_rax(S_OK)
+        }
+        14u32 => { // GetInputMaxLatency
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            hr_to_rax(S_OK)
+        }
+        15u32 | 17u32 => hr_to_rax(if low_u32(a.rdx) != 0u32 { DMO_E_INVALIDSTREAMINDEX } else { S_OK })
+        16u32 => { // Flush
+            if st.dmo_effects.remove(e.id) is .Some(o) {
+                dmo_effect_flush(mut o)
+                st.dmo_effects.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        18u32 | 19u32 | 23u32 => hr_to_rax(S_OK)
+        20u32 => { // GetInputStatus
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let empty = o.pending_buf.is_empty()
+            st.dmo_effects.insert(e.id, move o)
+            let _ = guest_wr_u32(a.r8, if empty { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_to_rax(S_OK)
+        }
+        21u32 => { // ProcessInput
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(DMO_E_INVALIDSTREAMINDEX) }
+            let sc = heap_alloc(mut st, 16u64)
+            if sc == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let .Some(r) = com_call_slot(mut st, a.r8, 5u32, sc, sc + 8u64, 0u64, 0u64) else {
+                heap_free(mut st, sc)
+                return hr_to_rax(E_NOTIMPL)
+            }
+            let hr = low_u32(r).cast_signed()
+            let ptr_va = guest_rd_u64(sc) ?? 0u64
+            let n = (guest_rd_u32(sc + 8u64) ?? 0u32).to_u64()
+            heap_free(mut st, sc)
+            if hr < 0i32 { return hr_to_rax(hr) }
+            let bytes = if ptr_va == 0u64 || n == 0u64 { [] } else { guest_read_vec(ptr_va, n) ?? [] }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            if !o.fmt.valid { st.dmo_effects.insert(e.id, move o); return hr_to_rax(DMO_E_TYPE_NOT_SET) }
+            if !o.pending_buf.is_empty() { st.dmo_effects.insert(e.id, move o); return hr_to_rax(DMO_E_NOTACCEPTING) }
+            dmo_process_bytes_in_place(mut o, mut bytes, false)
+            o.pending_buf = move bytes
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        22u32 => { // ProcessOutput
+            let cnt = low_u32(a.r8)
+            let bufs = a.r9
+            let status_va = a.arg(4u64)
+            if bufs == 0u64 { return hr_to_rax(E_POINTER) }
+            if cnt != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            if status_va != 0u64 { let _ = guest_wr_u32(status_va, 0u32) }
+            let p_buf = guest_rd_u64(bufs) ?? 0u64
+            if p_buf == 0u64 {
+                let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+                let had = !o.pending_buf.is_empty()
+                o.pending_buf.clear()
+                st.dmo_effects.insert(e.id, move o)
+                return hr_to_rax(if had { S_OK } else { S_FALSE })
+            }
+            let sc = heap_alloc(mut st, 24u64)
+            if sc == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = com_call_slot(mut st, p_buf, 4u32, sc, 0u64, 0u64, 0u64)
+            let max_len = (guest_rd_u32(sc) ?? 0u32).to_u64()
+            let .Some(r) = com_call_slot(mut st, p_buf, 5u32, sc + 8u64, sc + 16u64, 0u64, 0u64) else {
+                heap_free(mut st, sc)
+                return hr_to_rax(E_NOTIMPL)
+            }
+            let hr = low_u32(r).cast_signed()
+            let dst_va = guest_rd_u64(sc + 8u64) ?? 0u64
+            heap_free(mut st, sc)
+            if hr < 0i32 { return hr_to_rax(hr) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let take = min_u64(max_len, o.pending_buf.len())
+            let chunk = o.pending_buf.slice(0u64, take)
+            o.pending_buf = o.pending_buf.slice(take, o.pending_buf.len())
+            st.dmo_effects.insert(e.id, move o)
+            if take > 0u64 && dst_va != 0u64 { let _ = guest_write_slice(dst_va, chunk.view_of()) }
+            let _ = com_call_slot(mut st, p_buf, 3u32, take, 0u64, 0u64, 0u64)
+            let _ = guest_wr_u32(bufs + 8u64, if take == 0u64 { 0u32 } else { DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT })
+            hr_to_rax(if take == 0u64 { S_FALSE } else { S_OK })
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dmo_inplace_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(dmo_outer_qi(mut st, e.id, a.rdx, a.r8))
+        1u32 => dmo_outer_addref(mut st, e.id).to_u64()
+        2u32 => dmo_outer_release(mut st, e.id).to_u64()
+        3u32 => { // Process
+            let sz = low_u32(a.rdx).to_u64()
+            let p_data = a.r8
+            let flags = a.u32_arg(4u64)
+            if sz > 0u64 && p_data == 0u64 { return hr_to_rax(E_POINTER) }
+            if sz == 0u64 { return hr_to_rax(S_OK) }
+            let .Some(bytes) = guest_read_vec(p_data, sz) else { return hr_to_rax(E_POINTER) }
+            if st.dmo_effects.remove(e.id) is .Some(o) {
+                dmo_process_bytes_in_place(mut o, mut bytes, (flags & DMO_INPLACE_ZERO) != 0u32)
+                st.dmo_effects.insert(e.id, move o)
+            }
+            let _ = guest_write_slice(p_data, bytes.view_of())
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // Clone
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some(src) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let kind = src.kind
+            let fmt = src.fmt
+            let out_set = src.output_set
+            let params = src.params.clone()
+            let tf = src.time_format
+            let td = src.time_data
+            let ph = src.phase
+            let env = src.env
+            let z1 = src.biquad_z1
+            let z2 = src.biquad_z2
+            let dl = src.delay_l.slice(0u64, src.delay_l.len())
+            let dr = src.delay_r.slice(0u64, src.delay_r.len())
+            let di = src.delay_idx
+            let pb = src.pending_buf.slice(0u64, src.pending_buf.len())
+            st.dmo_effects.insert(e.id, move src)
+            let .Some((cid, cbase)) = alloc_dmo_effect(mut st, kind, 0u64) else { return hr_to_rax(E_OUTOFMEMORY) }
+            if st.dmo_effects.remove(cid) is .Some(dst) {
+                dst.fmt = fmt; dst.output_set = out_set; dst.params = params
+                dst.time_format = tf; dst.time_data = td; dst.phase = ph; dst.env = env
+                dst.biquad_z1 = z1; dst.biquad_z2 = z2
+                dst.delay_l = move dl; dst.delay_r = move dr; dst.delay_idx = di; dst.pending_buf = move pb
+                st.dmo_effects.insert(cid, move dst)
+            }
+            let _ = guest_wr_u64(a.rdx, cbase + 16u64)
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // GetLatency
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dmo_params_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(dmo_outer_qi(mut st, e.id, a.rdx, a.r8))
+        1u32 => dmo_outer_addref(mut st, e.id).to_u64()
+        2u32 => dmo_outer_release(mut st, e.id).to_u64()
+        3u32 => { // GetParam
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let val = dmo_get_param_f32(o.params, low_u32(a.rdx))
+            st.dmo_effects.insert(e.id, move o)
+            if val is .Some(v) { let _ = guest_wr_f32(a.r8, v); hr_to_rax(S_OK) } else { hr_to_rax(E_INVALIDARG) }
+        }
+        4u32 => { // SetParam(this, u32 index, f32 value in xmm2)
+            let val = a.f32_arg(2u64)
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let ok = dmo_set_param_f32(mut o.params, low_u32(a.rdx), val)
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(if ok { S_OK } else { E_INVALIDARG })
+        }
+        5u32 => { // AddEnvelope
+            let cnt = low_u32(a.r8)
+            if cnt > 0u32 && a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let ok = low_u32(a.rdx) < dmo_param_count(o.kind)
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(if ok { S_OK } else { E_INVALIDARG })
+        }
+        6u32 => { // FlushEnvelope
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let ok = low_u32(a.rdx) < dmo_param_count(o.kind)
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(if ok { S_OK } else { E_INVALIDARG })
+        }
+        7u32 => { // SetTimeFormat
+            let .Some(g) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if st.dmo_effects.remove(e.id) is .Some(o) {
+                o.time_format = g
+                o.time_data = low_u32(a.r8)
+                st.dmo_effects.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dmo_pinfo_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(dmo_outer_qi(mut st, e.id, a.rdx, a.r8))
+        1u32 => dmo_outer_addref(mut st, e.id).to_u64()
+        2u32 => dmo_outer_release(mut st, e.id).to_u64()
+        3u32 => { // GetParamCount
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let c = dmo_param_count(o.kind)
+            st.dmo_effects.insert(e.id, move o)
+            let _ = guest_wr_u32(a.rdx, c)
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // GetParamInfo (148 bytes)
+            let idx = low_u32(a.rdx)
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let val = dmo_get_param_f32(o.params, idx)
+            st.dmo_effects.insert(e.id, move o)
+            let .Some(nv) = val else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_zero(a.r8, 148u64)
+            let _ = guest_wr_u32(a.r8, 1u32) // MPT_FLOAT
+            let _ = guest_wr_u32(a.r8 + 4u64, 0x1Fu32)
+            let _ = guest_wr_f32(a.r8 + 8u64, -10000.0f32)
+            let _ = guest_wr_f32(a.r8 + 12u64, 20000.0f32)
+            let _ = guest_wr_f32(a.r8 + 16u64, nv)
+            let _ = write_wide_fixed_guest(a.r8 + 84u64, 32u64, "Param$idx")
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // GetParamText
+            let idx = low_u32(a.rdx)
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let ok = idx < dmo_param_count(o.kind)
+            st.dmo_effects.insert(e.id, move o)
+            if !ok { return hr_to_rax(E_INVALIDARG) }
+            let raw = win32_rt_base.utf8_to_utf16le("Param$idx")
+            let mem = AudioDm3Host.co_task_mem_alloc(raw.len() + 4u64)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_write_slice(mem, raw.view_of())
+            let _ = guest_wr_u32(mem + raw.len(), 0u32)
+            let _ = guest_wr_u64(a.r8, mem)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetNumTimeFormats
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 1u32)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // GetSupportedTimeFormat
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(E_INVALIDARG) }
+            let _ = write_guid(a.r8, GUID_TIME_REFERENCE)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetCurrentTimeFormat
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let tf = o.time_format
+            let td = o.time_data
+            st.dmo_effects.insert(e.id, move o)
+            let _ = write_guid(a.rdx, tf)
+            let _ = guest_wr_u32(a.r8, td)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dmo_fx_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_EFFECT) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(dmo_outer_qi(mut st, e.id, a.rdx, a.r8))
+        1u32 => dmo_outer_addref(mut st, e.id).to_u64()
+        2u32 => dmo_outer_release(mut st, e.id).to_u64()
+        3u32 => { // SetAllParameters
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let hr = dmo_read_all_params(mut o.params, a.rdx)
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        4u32 => { // GetAllParameters
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let hr = dmo_write_all_params(o.params, a.rdx)
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        5u32 => { // SetPreset
+            let pr = low_u32(a.rdx)
+            if pr >= 30u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            if o.kind != FX_I3DL2_REVERB { st.dmo_effects.insert(e.id, move o); return hr_to_rax(E_NOINTERFACE) }
+            o.params.i3dl2 = I3DL2_PRESETS[pr.to_u64()]
+            o.params.preset = pr
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // GetPreset
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            if o.kind != FX_I3DL2_REVERB { st.dmo_effects.insert(e.id, move o); return hr_to_rax(E_NOINTERFACE) }
+            let pr = o.params.preset
+            st.dmo_effects.insert(e.id, move o)
+            let _ = guest_wr_u32(a.rdx, pr)
+            hr_to_rax(S_OK)
+        }
+        7u32 => { // SetQuality
+            let q = low_u32(a.rdx).cast_signed()
+            if q < 0i32 || q > 3i32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            if o.kind != FX_I3DL2_REVERB { st.dmo_effects.insert(e.id, move o); return hr_to_rax(E_NOINTERFACE) }
+            o.params.quality = q
+            st.dmo_effects.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        8u32 => { // GetQuality
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dmo_effects.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            if o.kind != FX_I3DL2_REVERB { st.dmo_effects.insert(e.id, move o); return hr_to_rax(E_NOINTERFACE) }
+            let q = o.params.quality
+            st.dmo_effects.insert(e.id, move o)
+            let _ = guest_wr_i32(a.rdx, q)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dmo_cf_slot(mut st: AudioDm3State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_DMO_CF) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 3u32 { write_null_out(a.r9); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_INVALIDARG)
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(iid) = read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+                if st.dmo_cfs.remove(e.id) is .Some(o) {
+                    let item = o
+                    if item.refs < std.u32.MAX { item.refs += 1u32 }
+                    st.dmo_cfs.insert(e.id, item)
+                }
+                let _ = guest_wr_u64(a.r8, e.base)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(E_NOINTERFACE)
+            }
+        }
+        1u32 => {
+            let .Some(o) = st.dmo_cfs.remove(e.id) else { return 0u64 }
+            if o.refs < std.u32.MAX { o.refs += 1u32 }
+            let r = o.refs
+            st.dmo_cfs.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(o) = st.dmo_cfs.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 { free_com_header(mut st, o.base, 1u32); 0u64 }
+            else { o.refs -= 1u32; let r = o.refs; st.dmo_cfs.insert(e.id, move o); r.to_u64() }
+        }
+        3u32 => { // CreateInstance
+            let outer = a.rdx
+            let riid_va = a.r8
+            let ppv_va = a.r9
+            if ppv_va == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(ppv_va)
+            let .Some(iid) = read_guid(riid_va) else { return hr_to_rax(E_POINTER) }
+            if outer != 0u64 && iid != IID_IUNKNOWN { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(o) = st.dmo_cfs.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let kind = o.kind
+            st.dmo_cfs.insert(e.id, move o)
+            let .Some((eid, ebase)) = alloc_dmo_effect(mut st, kind, outer) else { return hr_to_rax(E_OUTOFMEMORY) }
+            let hr = dmo_inner_qi(mut st, eid, ebase, riid_va, ppv_va)
+            let _ = dmo_inner_release(mut st, eid)
+            hr_to_rax(hr)
+        }
+        4u32 => { // LockServer
+            if low_u32(a.rdx) != 0u32 {
+                if st.dmo_server_locks < std.u32.MAX { st.dmo_server_locks += 1u32 }
+            } else if st.dmo_server_locks > 0u32 {
+                st.dmo_server_locks -= 1u32
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn effect_kind_for_clsid(clsid: port_bytes.Guid) -> Option<u32> {
+    if clsid == GUID_DSFX_STANDARD_CHORUS { .Some(FX_CHORUS) }
+    else if clsid == GUID_DSFX_STANDARD_COMPRESSOR { .Some(FX_COMPRESSOR) }
+    else if clsid == GUID_DSFX_STANDARD_DISTORTION { .Some(FX_DISTORTION) }
+    else if clsid == GUID_DSFX_STANDARD_ECHO { .Some(FX_ECHO) }
+    else if clsid == GUID_DSFX_STANDARD_FLANGER { .Some(FX_FLANGER) }
+    else if clsid == GUID_DSFX_STANDARD_GARGLE { .Some(FX_GARGLE) }
+    else if clsid == GUID_DSFX_STANDARD_PARAMEQ { .Some(FX_PARAMEQ) }
+    else if clsid == GUID_DSFX_WAVES_REVERB { .Some(FX_WAVES_REVERB) }
+    else if clsid == GUID_DSFX_STANDARD_I3DL2REVERB { .Some(FX_I3DL2_REVERB) }
+    else { .None }
+}
+
+pub fn dsdmo_dll_get_class_object(mut st: AudioDm3State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = read_guid(rclsid_va) else { return E_POINTER }
+    let .Some(kind) = effect_kind_for_clsid(clsid) else { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_DMO_CF]
+    let .Some(base) = alloc_com_header(mut st, KIND_DMO_CF, id, views) else { return E_OUTOFMEMORY }
+    st.dmo_cfs.insert(id, DmoFactoryObj { refs: 1u32, base, kind })
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+pub fn dsdmo_dll_can_unload_now(st: AudioDm3State) -> i32 {
+    if st.dmo_active_objects == 0u32 && st.dmo_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv const ALL_DMO_NAMES: [str; 9] = [
+    "DirectSound Chorus DMO",
+    "DirectSound Compressor DMO",
+    "DirectSound Distortion DMO",
+    "DirectSound Echo DMO",
+    "DirectSound Flanger DMO",
+    "DirectSound Gargle DMO",
+    "DirectSound ParamEq DMO",
+    "DirectSound WavesReverb DMO",
+    "DirectSound I3DL2Reverb DMO",
+]
+
+priv const ALL_DMO_CLSIDS: [port_bytes.Guid; 9] = [
+    GUID_DSFX_STANDARD_CHORUS,
+    GUID_DSFX_STANDARD_COMPRESSOR,
+    GUID_DSFX_STANDARD_DISTORTION,
+    GUID_DSFX_STANDARD_ECHO,
+    GUID_DSFX_STANDARD_FLANGER,
+    GUID_DSFX_STANDARD_GARGLE,
+    GUID_DSFX_STANDARD_PARAMEQ,
+    GUID_DSFX_WAVES_REVERB,
+    GUID_DSFX_STANDARD_I3DL2REVERB,
+]
+
+pub fn dsdmo_dll_register_server() -> i32 needs { AudioDm3Host } {
+    for i in 0u64..9u64 {
+        let hr = AudioDm3Host.dmo_register(ALL_DMO_NAMES[i], ALL_DMO_CLSIDS[i], DMOCATEGORY_AUDIO_EFFECT)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+pub fn dsdmo_dll_unregister_server() -> i32 needs { AudioDm3Host } {
+    for i in 0u64..9u64 {
+        let hr = AudioDm3Host.dmo_unregister(ALL_DMO_CLSIDS[i], DMOCATEGORY_AUDIO_EFFECT)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}

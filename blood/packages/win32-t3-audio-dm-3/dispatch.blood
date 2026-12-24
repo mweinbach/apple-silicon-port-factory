@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{dmband,dmusic,
+// dsdmo,dswave,hrtfapo,l3codeca_acm,midimap,msacm32}.rs.
+// Upstream Wine 11.23 / 12.0-rc2: Copyright (C) the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Authoritative export table (`48` new `.FnPtr` exports across `8` canonical
+/// DLLs, `23` fixed `.Ordinal` aliases on `msacm32.dll`, `0` ordinal-only, `0`
+/// `.DataPtr`, `0` `.Forward`, `0` overlap with `win32-media-extra`),
+/// `DllRegistry` registration preserving existing direct concrete entries and
+/// upgrading `.WineStub`/`.Forward`, VA/vtable decoding, and Win64 ABI dispatch.
+namespace win32_t3_audio_dm_3
+
+pub const EXPORT_NAMES: [str; 48] = [
+    // dmband.dll (0..4)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // dmusic.dll (4..8)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // dsdmo.dll (8..12)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // dswave.dll (12..16)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // hrtfapo.dll (16..21)
+    "CreateHrtfApo",
+    "CreateHrtfApoWithDatasetType",
+    "CreateHrtfEngineFactory",
+    "GetHrtfEngineMinFrameCount",
+    "IsHrtfApoAvailable",
+    // l3codeca_acm.dll (21..22; PE import `l3codeca.acm`)
+    "DriverProc",
+    // midimap.dll (22..25)
+    "DriverProc",
+    "modMessage",
+    "modmCallback",
+    // msacm32.dll (25..48; 23 missing real exports, all with fixed ordinals)
+    "acmDriverAddA",
+    "acmDriverAddW",
+    "acmDriverID",
+    "acmDriverMessage",
+    "acmDriverPriority",
+    "acmDriverRemove",
+    "acmFilterChooseA",
+    "acmFilterChooseW",
+    "acmFilterDetailsA",
+    "acmFilterDetailsW",
+    "acmFilterEnumA",
+    "acmFilterEnumW",
+    "acmFilterTagDetailsA",
+    "acmFilterTagDetailsW",
+    "acmFilterTagEnumA",
+    "acmFilterTagEnumW",
+    "acmFormatChooseA",
+    "acmFormatChooseW",
+    "acmFormatEnumA",
+    "acmFormatEnumW",
+    "acmFormatTagEnumA",
+    "acmFormatTagEnumW",
+    "acmStreamMessage",
+]
+
+pub const EXPORT_ORDINALS: [u16; 48] = [
+    0u16, 0u16, 0u16, 0u16, // dmband.dll
+    0u16, 0u16, 0u16, 0u16, // dmusic.dll
+    0u16, 0u16, 0u16, 0u16, // dsdmo.dll
+    0u16, 0u16, 0u16, 0u16, // dswave.dll
+    0u16, 0u16, 0u16, 0u16, 0u16, // hrtfapo.dll
+    0u16, // l3codeca_acm.dll
+    0u16, 0u16, 0u16, // midimap.dll
+    1u16, 2u16, 7u16, 8u16, 10u16, 11u16, // msacm32.dll
+    12u16, 13u16, 14u16, 15u16, 16u16, 17u16,
+    18u16, 19u16, 20u16, 21u16, 22u16, 23u16,
+    26u16, 27u16, 31u16, 32u16, 37u16,
+]
+
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+pub fn export_dll_by_id(id: u64) -> Option<str> {
+    if id < 4u64 { return .Some(DLL_DMBAND) }
+    if id < 8u64 { return .Some(DLL_DMUSIC) }
+    if id < 12u64 { return .Some(DLL_DSDMO) }
+    if id < 16u64 { return .Some(DLL_DSWAVE) }
+    if id < 21u64 { return .Some(DLL_HRTFAPO) }
+    if id < 22u64 { return .Some(DLL_L3CODECA_ACM) }
+    if id < 25u64 { return .Some(DLL_MIDIMAP) }
+    if id < 48u64 { return .Some(DLL_MSACM32) }
+    .None
+}
+
+pub fn export_entry_by_id(id: u64) -> Option<(str, str)> {
+    let .Some(dll) = export_dll_by_id(id) else { return .None }
+    let .Some(name) = export_name_by_id(id) else { return .None }
+    .Some((move dll, move name))
+}
+
+pub fn ordinal_for_id(id: u64) -> Option<u16> {
+    if id >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[id]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+priv fn match_canonical_dll(dll: str, canonical: str) -> bool {
+    if std.text.eq_ignore_ascii_case(dll, canonical) { return true }
+    canonical == DLL_L3CODECA_ACM && std.text.eq_ignore_ascii_case(dll, PE_DLL_L3CODECA_ACM)
+}
+
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if export_dll_by_id(i) is .Some(d) {
+            if match_canonical_dll(dll, d) && EXPORT_NAMES[i] == name {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Look up first matching export ID by exact symbol name.
+/// Note: COM server exports (`Dll*`) and `DriverProc` repeat across DLLs;
+/// prefer `export_id_by_dll_name`.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn export_va(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id * DISPATCH_STRIDE)
+}
+
+pub fn export_va_by_id(id: u64) -> Option<u64> { export_va(id) }
+pub fn export_token(id: u64) -> Option<u64> { export_va(id) }
+
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u64> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    let iface = (rel / COM_VTABLE_IFACE_STRIDE).to_u32()
+    let rem = rel % COM_VTABLE_IFACE_STRIDE
+    if (rem % DISPATCH_STRIDE) != 0u64 { return .None }
+    let slot = (rem / DISPATCH_STRIDE).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT || slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+pub fn is_export_va(va: u64) -> bool { export_id_from_va(va).is_some() }
+pub fn is_vtable_va(va: u64) -> bool { decode_vtable_va(va).is_some() }
+pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_vtable_va(va) }
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    move key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+/// Atomically validate `(base, stride)` and register all `48` `.FnPtr` exports
+/// across the 8 canonical DLLs plus the `23` fixed `.Ordinal(N)` aliases on
+/// `msacm32.dll`. Preserves any existing direct concrete `.FnPtr`/`.DataPtr`
+/// and upgrades `.WineStub`/`.Forward`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = export_dll_by_id(i) else { continue }
+        let name = EXPORT_NAMES[i]
+        let va = base + i * stride
+        if has_direct_concrete(reg, dll, .Name(name.clone())) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(dll, .Name(name.clone()), .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            if has_direct_concrete(reg, dll, .Ordinal(ord)) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
+                stats.ord_added += 1u64
+            }
+        }
+    }
+    stats
+}
+
+/// Register all `48` `.FnPtr` exports and `23` fixed `.Ordinal(N)` aliases at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI dispatch (`48` exports + `31` COM vtable interfaces)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_export_id(
+    mut st: AudioDm3State,
+    id: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    match id {
+        // dmband.dll
+        0u64 => hr_to_rax(S_FALSE)
+        1u64 => hr_to_rax(dmband_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        2u64 | 3u64 => hr_to_rax(S_OK)
+        // dmusic.dll
+        4u64 => hr_to_rax(S_FALSE)
+        5u64 => hr_to_rax(dmusic_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        6u64 | 7u64 => hr_to_rax(S_OK)
+        // dsdmo.dll
+        8u64 => hr_to_rax(dsdmo_dll_can_unload_now(st))
+        9u64 => hr_to_rax(dsdmo_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        10u64 => hr_to_rax(dsdmo_dll_register_server())
+        11u64 => hr_to_rax(dsdmo_dll_unregister_server())
+        // dswave.dll
+        12u64 => hr_to_rax(S_FALSE)
+        13u64 => hr_to_rax(dswave_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        14u64 | 15u64 => hr_to_rax(S_OK)
+        // hrtfapo.dll
+        16u64 => hr_to_rax(hrtf_create_apo_with_dataset(mut st, a.rcx, 0u32, a.rdx))
+        17u64 => hr_to_rax(hrtf_create_apo_with_dataset(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        18u64 => { write_null_out(a.rdx); hr_to_rax(CLASS_E_CLASSNOTAVAILABLE) }
+        19u64 => HRTF_MIN_FRAME_COUNT.to_u64()
+        20u64 => WIN32_TRUE.cast_unsigned().to_u64()
+        // l3codeca_acm.dll
+        21u64 => i64_to_rax(l3codeca_driver_proc(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9.cast_signed(), a.i64_arg(4u64)))
+        // midimap.dll
+        22u64 => i64_to_rax(midimap_driver_proc(a.rcx, a.rdx, low_u32(a.r8), a.r9.cast_signed(), a.i64_arg(4u64)))
+        23u64 => midimap_mod_message(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)).to_u64()
+        24u64 => { midimap_modm_callback(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)); 0u64 }
+        // msacm32.dll (23 missing real exports)
+        25u64 | 26u64 => acm_driver_add(mut st, a.rcx, a.rdx, a.r8.cast_signed(), low_u32(a.r9), a.u32_arg(4u64)).to_u64()
+        27u64 => acm_driver_id(st, a.rcx, a.rdx, low_u32(a.r8)).to_u64()
+        28u64 => i64_to_rax(acm_driver_message(st, a.rcx, low_u32(a.rdx), a.r8.cast_signed(), a.r9.cast_signed()))
+        29u64 => acm_driver_priority(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64()
+        30u64 => acm_driver_remove(mut st, a.rcx, low_u32(a.rdx)).to_u64()
+        31u64 | 32u64 | 41u64 | 42u64 => acm_choose_dialog(a.rcx).to_u64()
+        33u64 => acm_filter_details_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64()
+        34u64 => acm_filter_details_w(a.rcx, a.rdx, low_u32(a.r8)).to_u64()
+        35u64 => acm_filter_enum_a(a.rcx, a.rdx, a.r8).to_u64()
+        36u64 => acm_filter_enum_w(a.rcx, a.rdx, a.r8).to_u64()
+        37u64 => acm_filter_tag_details_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64()
+        38u64 => acm_filter_tag_details_w(a.rcx, a.rdx, low_u32(a.r8)).to_u64()
+        39u64 => acm_filter_tag_enum_a(a.rcx, a.rdx, a.r8, a.u32_arg(4u64)).to_u64()
+        40u64 => acm_filter_tag_enum_w(a.rcx, a.rdx, a.r8, a.u32_arg(4u64)).to_u64()
+        43u64 => acm_format_enum_a(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64()
+        44u64 => acm_format_enum_w(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64()
+        45u64 => acm_format_tag_enum_a(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64()
+        46u64 => acm_format_tag_enum_w(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64)).to_u64()
+        47u64 => acm_stream_message(a.rcx, low_u32(a.rdx), a.r8.cast_signed(), a.r9.cast_signed()).to_u64()
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_com_vtable(
+    mut st: AudioDm3State,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if st.destroyed { return hr_to_rax(E_INVALIDARG) }
+    match iface {
+        VT_DM_CF => dispatch_dm_cf_slot(mut st, slot, a)
+        VT_REF_CLOCK => dispatch_ref_clock_slot(mut st, slot, a)
+        VT_DM_TRACK => dispatch_dm_track_slot(mut st, slot, a)
+        VT_DM_TRACK_PS => dispatch_dm_track_ps_slot(mut st, slot, a)
+        VT_MEM_STREAM => dispatch_mem_stream_slot(mut st, slot, a)
+        VT_DM_BAND => dispatch_dm_band_slot(mut st, slot, a)
+        VT_DM_BAND_OBJ => dispatch_dm_band_obj_slot(mut st, slot, a)
+        VT_DM_BAND_PS => dispatch_dm_band_ps_slot(mut st, slot, a)
+        VT_DS_WAVE_OBJ => dispatch_ds_wave_obj_slot(mut st, slot, a)
+        VT_DS_WAVE_PS => dispatch_ds_wave_ps_slot(mut st, slot, a)
+        VT_DM_MAIN => dispatch_dm_main_slot(mut st, slot, a)
+        VT_DM_BUFFER => dispatch_dm_buffer_slot(mut st, slot, a)
+        VT_DM_PORT => dispatch_dm_port_slot(mut st, slot, a)
+        VT_DM_PORT_DL => dispatch_dm_port_dl_slot(mut st, slot, a)
+        VT_DM_PORT_THRU => dispatch_dm_port_thru_slot(mut st, slot, a)
+        VT_DM_DOWNLOAD => dispatch_dm_download_slot(mut st, slot, a)
+        VT_DM_INSTRUMENT => dispatch_dm_instrument_slot(mut st, slot, a)
+        VT_DM_DL_INSTRUMENT => dispatch_dm_dl_instrument_slot(mut st, slot, a)
+        VT_DM_COLLECTION => dispatch_dm_col_slot(mut st, slot, a)
+        VT_DM_COL_OBJ => dispatch_dm_col_obj_slot(mut st, slot, a)
+        VT_DM_COL_PS => dispatch_dm_col_ps_slot(mut st, slot, a)
+        VT_HRTF_XAPO => dispatch_hrtf_xapo_slot(mut st, slot, a)
+        VT_HRTF_PARAMS => dispatch_hrtf_params_slot(mut st, slot, a)
+        VT_DMO_CF => dispatch_dmo_cf_slot(mut st, slot, a)
+        VT_DMO_UNK => dispatch_dmo_unk_slot(mut st, slot, a)
+        VT_DMO_MO => dispatch_dmo_mo_slot(mut st, slot, a)
+        VT_DMO_INPLACE => dispatch_dmo_inplace_slot(mut st, slot, a)
+        VT_DMO_PARAMS => dispatch_dmo_params_slot(mut st, slot, a)
+        VT_DMO_PINFO => dispatch_dmo_pinfo_slot(mut st, slot, a)
+        VT_DMO_FX_STD | VT_DMO_FX_I3DL2 => dispatch_dmo_fx_slot(mut st, slot, a)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_by_id_with_host(
+    mut st: AudioDm3State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if st.destroyed || id >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
+pub fn dispatch_by_id(
+    mut st: AudioDm3State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm3Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: AudioDm3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return .Some(dispatch_export_id(mut st, id, a))
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: AudioDm3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm3Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: AudioDm3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: AudioDm3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_token_with_host(
+    mut st: AudioDm3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: AudioDm3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+pub fn dispatch_by_dll_name_with_host(
+    mut st: AudioDm3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(id) = export_id_by_dll_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_context_with_host(
+    mut st: AudioDm3State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+pub fn dispatch_context(
+    mut st: AudioDm3State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm3Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+pub fn dispatch_frame_with_host(
+    mut st: AudioDm3State,
+    va: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_call_frame(frame, rsp)) else {
+        return false
+    }
+    frame.gpr[0] = rax
+    true
+}
+
+pub fn dispatch_frame(
+    mut st: AudioDm3State,
+    va: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm3Host.Unavailable } {
+        dispatch_frame_with_host(mut st, va, rsp, mut frame)
+    }
+}

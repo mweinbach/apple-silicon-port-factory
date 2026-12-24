@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unit tests for `win32_t3_audio_dm_3` (slot `0x9B`: 8 audio/ACM/DirectMusic modules).
+
+namespace win32_t3_audio_dm_3
+
+// ---------------------------------------------------------------------------
+// 19 `msacm32.dll` exports already owned by sibling `win32-media-extra`
+// ---------------------------------------------------------------------------
+
+priv const MEDIA_EXTRA_MSACM_EXPORTS: [str; 19] = [
+    "acmDriverClose",
+    "acmDriverDetailsA",
+    "acmDriverDetailsW",
+    "acmDriverEnum",
+    "acmDriverOpen",
+    "acmFormatDetailsA",
+    "acmFormatDetailsW",
+    "acmFormatSuggest",
+    "acmFormatTagDetailsA",
+    "acmFormatTagDetailsW",
+    "acmGetVersion",
+    "acmMetrics",
+    "acmStreamClose",
+    "acmStreamConvert",
+    "acmStreamOpen",
+    "acmStreamPrepareHeader",
+    "acmStreamReset",
+    "acmStreamSize",
+    "acmStreamUnprepareHeader",
+]
+
+priv const TEST_DMO_CLSIDS: [port_bytes.Guid; 9] = [
+    GUID_DSFX_STANDARD_GARGLE,
+    GUID_DSFX_STANDARD_CHORUS,
+    GUID_DSFX_STANDARD_FLANGER,
+    GUID_DSFX_STANDARD_ECHO,
+    GUID_DSFX_STANDARD_DISTORTION,
+    GUID_DSFX_STANDARD_COMPRESSOR,
+    GUID_DSFX_STANDARD_PARAMEQ,
+    GUID_DSFX_STANDARD_I3DL2REVERB,
+    GUID_DSFX_WAVES_REVERB,
+]
+
+// ---------------------------------------------------------------------------
+// Mock `AudioDm3Host` layer for testing host-delegated success paths
+// ---------------------------------------------------------------------------
+
+priv struct MockHostData {
+    clock_ticks: u64
+    clock_step: u64
+    alloc_va: u64
+    alloc_calls: u32
+    dmo_reg_count: u32
+    dmo_unreg_count: u32
+    seg_fake_ptr: u64
+    guest_calls: u32
+    guest_stop_after: u32
+    last_cb_fn: u64
+    last_cb_a0: u64
+    mp3_decoded_bytes: Vec<u8>
+    open_driver_handle: u64
+    open_driver_id: u64
+    open_stream_handle: u64
+}
+
+priv fn mock_host_new() -> MockHostData {
+    MockHostData {
+        clock_ticks: 10_000u64
+        clock_step: 0u64
+        alloc_va: 0u64
+        alloc_calls: 0u32
+        dmo_reg_count: 0u32
+        dmo_unreg_count: 0u32
+        seg_fake_ptr: 0u64
+        guest_calls: 0u32
+        guest_stop_after: 1u32
+        last_cb_fn: 0u64
+        last_cb_a0: 0u64
+        mp3_decoded_bytes: []
+        open_driver_handle: 0u64
+        open_driver_id: 0u64
+        open_stream_handle: 0u64
+    }
+}
+
+priv fn make_mock() -> std.sync.Shared<std.sync.Mutex<MockHostData>> {
+    let d = mock_host_new()
+    std.sync.Shared.new_mutex(move d)
+}
+
+priv fn release_mock_host(move shared: std.sync.Shared<std.sync.Mutex<MockHostData>>) {
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv layer MockAudioHost(move shared: std.sync.Shared<std.sync.Mutex<MockHostData>>): AudioDm3Host {
+    defer release_mock_host(move shared)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr != 0u64 && checked_add_u64(addr, len).is_some()
+    }
+
+    fn call_guest(fn_va: u64, a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.guest_calls += 1u32
+            s.last_cb_fn = fn_va
+            s.last_cb_a0 = a0
+            if s.guest_stop_after > 0u32 && s.guest_calls >= s.guest_stop_after {
+                .Some(0u64)
+            } else {
+                .Some(1u64)
+            }
+        }
+    }
+
+    fn set_event(_h_event: u64) -> bool { true }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> bool { true }
+
+    fn interrupt_time_100ns() -> u64 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let t = s.clock_ticks
+            s.clock_ticks += s.clock_step
+            t
+        }
+    }
+
+    fn co_task_mem_alloc(size: u64) -> u64 {
+        if size == 0u64 { return 0u64 }
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.alloc_calls += 1u32
+            s.alloc_va
+        }
+    }
+
+    fn dm_create_segment(_riid: port_bytes.Guid, ppv_va: u64) -> i32 {
+        let ptr = std.sync.Shared.with_mutex(shared) { mut s => s.seg_fake_ptr }
+        if ptr == 0u64 || ppv_va == 0u64 { return CLASS_E_CLASSNOTAVAILABLE }
+        S_OK
+    }
+
+    fn dmo_register(_name: str, _clsid: port_bytes.Guid, _category: port_bytes.Guid) -> i32 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.dmo_reg_count += 1u32 }
+        S_OK
+    }
+
+    fn dmo_unregister(_clsid: port_bytes.Guid, _category: port_bytes.Guid) -> i32 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.dmo_unreg_count += 1u32 }
+        S_OK
+    }
+
+    fn decode_mp3_packet_pcm16(_packet: [u8], _target_channels: u32) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.mp3_decoded_bytes.is_empty() {
+                Option.None
+            } else {
+                Option.Some(s.mp3_decoded_bytes.clone())
+            }
+        }
+    }
+
+    fn acm_host_driver_id_of_obj(hao: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if hao != 0u64 && (hao == s.open_driver_handle || hao == s.open_stream_handle) {
+                Option.Some(s.open_driver_id)
+            } else {
+                Option.None
+            }
+        }
+    }
+
+    fn acm_host_is_open_driver(had: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => had != 0u64 && had == s.open_driver_handle }
+    }
+
+    fn acm_host_is_open_stream(has: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => has != 0u64 && has == s.open_stream_handle }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn put_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    assert guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + k * 8u64, val)
+}
+
+priv fn call_export(
+    mut st: AudioDm3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(r) = dispatch_by_dll_name_with_host(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_vt(
+    mut st: AudioDm3State,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(vtbl) = guest_rd_u64(obj_va) else { assert false; return 0u64 }
+    let .Some(fn_va) = guest_rd_u64(vtbl + slot * 8u64) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else { assert false; return 0u64 }
+    r
+}
+
+priv fn call_vt_hr(
+    mut st: AudioDm3State,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    low_u32(call_vt(mut st, obj_va, slot, a)).cast_signed()
+}
+
+priv fn com_qi_obj(
+    mut st: AudioDm3State,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+    scratch: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    assert write_guid(scratch, iid)
+    assert guest_wr_u64(scratch + 16u64, 0u64)
+    let hr = call_vt_hr(mut st, obj_va, 0u64, Win64Args.from_host_call(obj_va, scratch, scratch + 16u64, 0u64, 0u64))
+    if hr != S_OK { return .None }
+    guest_rd_u64(scratch + 16u64)
+}
+
+priv fn com_create_via_dll(
+    mut st: AudioDm3State,
+    dll: str,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    scratch: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    assert write_guid(scratch, clsid)
+    assert write_guid(scratch + 16u64, IID_ICLASSFACTORY)
+    assert guest_wr_u64(scratch + 32u64, 0u64)
+    let hr_cf = low_u32(call_export(
+        mut st,
+        dll,
+        "DllGetClassObject",
+        Win64Args.from_host_call(scratch, scratch + 16u64, scratch + 32u64, 0u64, 0u64),
+    )).cast_signed()
+    if hr_cf != S_OK { return .None }
+    let .Some(cf) = guest_rd_u64(scratch + 32u64) else { return .None }
+    assert write_guid(scratch + 48u64, iid)
+    assert guest_wr_u64(scratch + 64u64, 0u64)
+    let hr_ci = call_vt_hr(mut st, cf, 3u64, Win64Args.from_host_call(cf, 0u64, scratch + 48u64, scratch + 64u64, 0u64))
+    let _ = call_vt(mut st, cf, 2u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))
+    if hr_ci != S_OK { return .None }
+    guest_rd_u64(scratch + 64u64)
+}
+
+priv fn write_wfx_f32(va: u64, channels: u16, rate: u32) needs { port_guest_mem.GuestMemSys } {
+    let ba = channels * 4u16
+    assert guest_wr_u16(va, WAVE_FORMAT_IEEE_FLOAT)
+    assert guest_wr_u16(va + 2u64, channels)
+    assert guest_wr_u32(va + 4u64, rate)
+    assert guest_wr_u32(va + 8u64, rate * ba.to_u32())
+    assert guest_wr_u16(va + 12u64, ba)
+    assert guest_wr_u16(va + 14u64, 32u16)
+    assert guest_wr_u16(va + 16u64, 0u16)
+}
+
+priv fn build_tiny_wav() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(40u32)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(44100u32)
+    b.push_u32_le(88200u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(4u32)
+    b.push_u16_le(0x1234u16)
+    b.push_u16_le(0x5678u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn free_page(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    assert (try port_guest_mem.vm_free(va, len)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Constants, export table, ordinals, and DllRegistry semantics
+// ---------------------------------------------------------------------------
+
+test "dispatch constants export table and media extra disjointness" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_9B00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_9C00_0000u64
+    assert EXPORT_COUNT == 48u64
+    assert FIXED_ORDINAL_COUNT == 23u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 48u64 * 16u64
+    assert COM_VTABLE_BASE >= DISPATCH_END
+    assert COM_VTABLE_END <= DISPATCH_BAND_END
+    assert NEW_BUILTIN_DLL_NAMES.len() == 7u64
+
+    let st = new()
+    assert data_exports(st).is_empty()
+    assert !st.is_destroyed()
+
+    let seen_pairs: Set<str> = Set.new()
+    let ord_count = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = export_dll_by_id(i) else { assert false; break }
+        let .Some(name) = export_name_by_id(i) else { assert false; break }
+        assert seen_pairs.insert("$dll!$name")
+        assert export_id_by_dll_name(dll, name) == .Some(i)
+        let .Some(va) = export_va(i) else { assert false; break }
+        assert va == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_id_from_va(va) == .Some(i)
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        if ordinal_for_id(i).is_some() {
+            assert dll == DLL_MSACM32
+            ord_count += 1u64
+        }
+    }
+    assert ord_count == 23u64
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert export_dll_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 4u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_id_by_dll_name("l3codeca.acm", "DriverProc") == .Some(21u64)
+    assert export_id_by_dll_name("L3CODECA.ACM", "DriverProc") == .Some(21u64)
+
+    for existing in MEDIA_EXTRA_MSACM_EXPORTS {
+        assert export_id_by_dll_name("msacm32.dll", existing).is_none()
+    }
+}
+
+test "register exports preserves concrete entries upgrades stubs and registers ordinals" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
+    assert (try reg.resolve_name("dmband.dll", "DllCanUnloadNow")).is_err()
+
+    let fresh = register_exports(mut reg)
+    assert fresh.fn_added == 48u64
+    assert fresh.ord_added == 23u64
+    assert fresh.fwd_added == 0u64
+    assert fresh.skipped_existing == 0u64
+
+    // Never register `#N` as a string name.
+    assert !reg.contains_direct("msacm32.dll", .Name("#1"))
+    assert !reg.contains_direct("msacm32.dll", .Name("#37"))
+    assert (try reg.resolve_detailed("msacm32.dll", .Ordinal(1u16))).is_ok()
+    assert (try reg.resolve_detailed("msacm32.dll", .Ordinal(37u16))).is_ok()
+    // Sibling ordinal 33 (acmGetVersion) is untouched.
+    assert !reg.contains_direct("msacm32.dll", .Ordinal(33u16))
+
+    let again = register_exports(mut reg)
+    assert again.fn_added == 0u64
+    assert again.ord_added == 0u64
+    assert again.skipped_existing == 71u64
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    let pinned_fn = 0xFFFF_1234_0000_0010u64
+    let pinned_data = 0x0000_0001_0000_4000u64
+    let pinned_ord = 0xFFFF_1234_0000_0020u64
+    reg2.register_export("msacm32.dll", .Name("acmDriverAddA"), .FnPtr(pinned_fn))
+    reg2.register_export("hrtfapo.dll", .Name("IsHrtfApoAvailable"), .DataPtr(pinned_data))
+    reg2.register_export("msacm32.dll", .Ordinal(2u16), .FnPtr(pinned_ord))
+    reg2.register_export(
+        "midimap.dll",
+        .Name("modMessage"),
+        .WineStub { module: "midimap.dll", key: .Name("modMessage"), syscall: false },
+    )
+    reg2.register_forward("msacm32.dll", .Name("acmStreamMessage"), "other.dll", .Name("acmStreamMessage"))
+
+    let s2 = register_exports(mut reg2)
+    assert s2.fn_added == 46u64
+    assert s2.ord_added == 22u64
+    assert s2.skipped_existing == 3u64
+    assert (try reg2.resolve_name("msacm32.dll", "acmDriverAddA")) == .Ok(.FnPtr(pinned_fn))
+    assert (try reg2.resolve_name("hrtfapo.dll", "IsHrtfApoAvailable")) == .Ok(.DataPtr(pinned_data))
+    let .Ok(ord2) = (try reg2.resolve_detailed("msacm32.dll", .Ordinal(2u16))) else { assert false; return }
+    assert ord2.target == .FnPtr(pinned_ord)
+    let .Some(mm_id) = export_id_by_dll_name("midimap.dll", "modMessage") else { assert false; return }
+    assert (try reg2.resolve_name("midimap.dll", "modMessage")) == .Ok(.FnPtr(DISPATCH_BASE + mm_id * 16u64))
+    let .Some(sm_id) = export_id_by_dll_name("msacm32.dll", "acmStreamMessage") else { assert false; return }
+    assert (try reg2.resolve_name("msacm32.dll", "acmStreamMessage")) == .Ok(.FnPtr(DISPATCH_BASE + sm_id * 16u64))
+}
+
+test "state lifecycle destroy is idempotent and stops dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert dispatch_va(mut st, DISPATCH_BASE + 19u64 * 16u64, Win64Args.zero()) == .Some(1024u64)
+        let _ = heap_alloc(mut st, 64u64)
+        assert ensure_vtables(mut st)
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.teardown_error_count() == 0u32
+        assert dispatch_va(mut st, DISPATCH_BASE + 19u64 * 16u64, Win64Args.zero()).is_none()
+        assert dispatch_va(mut st, COM_VTABLE_BASE, Win64Args.zero()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. DirectMusic: dmband.dll, dswave.dll, dmusic.dll
+// ---------------------------------------------------------------------------
+
+test "dmband dswave and dmusic com lifecycle clock buffer port and wave" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer free_page(page, 16384u64)
+        let st = new()
+        defer st.destroy()
+
+        let mock = make_mock()
+        defer release_mock_host(move mock)
+        let rsp = page + 14336u64
+        provide { MockAudioHost(mock.share()) } {
+            // dmband: unknown CLSID fails, band & band track instantiate
+            assert com_create_via_dll(mut st, "dmband.dll", CLSID_DIRECTSOUNDWAVE, IID_IUNKNOWN, page).is_none()
+            let .Some(band) = com_create_via_dll(mut st, "dmband.dll", CLSID_DIRECTMUSICBAND, IID_IDIRECTMUSICBAND, page) else {
+                assert false; return
+            }
+            let .Some(btrk) = com_create_via_dll(mut st, "dmband.dll", CLSID_DIRECTMUSICBANDTRACK, IID_IDIRECTMUSICTRACK8, page) else {
+                assert false; return
+            }
+            // CreateSegment fails closed when seg_fake_ptr == 0
+            assert call_vt_hr(mut st, band, 3u64, Win64Args.from_host_call(band, page + 256u64, 0u64, 0u64, 0u64)) == CLASS_E_CLASSNOTAVAILABLE
+            assert call_vt_hr(mut st, band, 4u64, Win64Args.from_host_call(band, page + 256u64, 0u64, 0u64, 0u64)) == S_OK
+            assert call_vt_hr(mut st, band, 5u64, Win64Args.from_host_call(band, page + 256u64, 0u64, 0u64, 0u64)) == S_OK
+            let _ = call_vt(mut st, btrk, 2u64, Win64Args.from_host_call(btrk, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, band, 2u64, Win64Args.from_host_call(band, 0u64, 0u64, 0u64, 0u64))
+
+            // dswave: RIFF WAVE load/save/size/clsid via memory IStream
+            let .Some(wave_ps) = com_create_via_dll(mut st, "dswave.dll", CLSID_DIRECTSOUNDWAVE, IID_IPERSISTSTREAM, page) else {
+                assert false; return
+            }
+            let wav = build_tiny_wav()
+            let wav_len = wav.len()
+            let stm_in = create_memory_istream(mut st, move wav)
+            assert stm_in != 0u64
+            assert call_vt_hr(mut st, wave_ps, 5u64, Win64Args.from_host_call(wave_ps, stm_in, 0u64, 0u64, 0u64)) == S_OK
+            assert call_vt_hr(mut st, wave_ps, 3u64, Win64Args.from_host_call(wave_ps, page + 512u64, 0u64, 0u64, 0u64)) == S_OK
+            assert read_guid(page + 512u64) == .Some(CLSID_DIRECTSOUNDWAVE)
+            assert call_vt_hr(mut st, wave_ps, 7u64, Win64Args.from_host_call(wave_ps, page + 528u64, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u64(page + 528u64) == .Some(wav_len)
+            let stm_out = create_memory_istream(mut st, [])
+            assert call_vt_hr(mut st, wave_ps, 6u64, Win64Args.from_host_call(wave_ps, stm_out, 1u64, 0u64, 0u64)) == S_OK
+            assert call_vt_hr(mut st, wave_ps, 4u64, Win64Args.from_host_call(wave_ps, 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            let _ = call_vt(mut st, stm_in, 2u64, Win64Args.from_host_call(stm_in, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, stm_out, 2u64, Win64Args.from_host_call(stm_out, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, wave_ps, 2u64, Win64Args.from_host_call(wave_ps, 0u64, 0u64, 0u64, 0u64))
+
+            // dmusic: EnumMasterClock (7 & 8), GetMasterClock (S_OK then S_FALSE), SetMasterClock, Buffer, Port
+            let .Some(dm) = com_create_via_dll(mut st, "dmusic.dll", CLSID_DIRECTMUSIC, IID_IDIRECTMUSIC8, page) else {
+                assert false; return
+            }
+            let clk_info = page + 1024u64
+            assert guest_wr_u32(clk_info, 280u32)
+            assert call_vt_hr(mut st, dm, 6u64, Win64Args.from_host_call(dm, 0u64, clk_info, 0u64, 0u64)) == S_OK
+            assert read_guid(clk_info + 8u64) == .Some(GUID_SYSTEMCLOCK)
+            assert guest_wr_u32(clk_info, 284u32)
+            assert call_vt_hr(mut st, dm, 6u64, Win64Args.from_host_call(dm, 1u64, clk_info, 0u64, 0u64)) == S_OK
+            assert read_guid(clk_info + 8u64) == .Some(GUID_DIRECTSOUNDCLOCK)
+            assert call_vt_hr(mut st, dm, 6u64, Win64Args.from_host_call(dm, 2u64, clk_info, 0u64, 0u64)) == S_FALSE
+
+            let g_va = page + 1536u64
+            let p_clk = page + 1552u64
+            assert call_vt_hr(mut st, dm, 7u64, Win64Args.from_host_call(dm, g_va, p_clk, 0u64, 0u64)) == S_OK
+            let .Some(clk) = guest_rd_u64(p_clk) else { assert false; return }
+            assert call_vt_hr(mut st, clk, 3u64, Win64Args.from_host_call(clk, page + 1568u64, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u64(page + 1568u64) == .Some(10_000u64)
+            assert call_vt_hr(mut st, clk, 3u64, Win64Args.from_host_call(clk, page + 1568u64, 0u64, 0u64, 0u64)) == S_FALSE
+            let _ = call_vt(mut st, clk, 2u64, Win64Args.from_host_call(clk, 0u64, 0u64, 0u64, 0u64))
+
+            assert write_guid(g_va, GUID_DIRECTSOUNDCLOCK)
+            assert call_vt_hr(mut st, dm, 8u64, Win64Args.from_host_call(dm, g_va, 0u64, 0u64, 0u64)) == DMUS_E_NO_MASTER_CLOCK
+            assert write_guid(g_va, GUID_SYSTEMCLOCK)
+            assert call_vt_hr(mut st, dm, 8u64, Win64Args.from_host_call(dm, g_va, 0u64, 0u64, 0u64)) == S_OK
+
+            // CreateMusicBuffer + PackStructured + GetRawBufferPtr
+            let bdesc = page + 2048u64
+            assert guest_zero(bdesc, 32u64)
+            assert guest_wr_u32(bdesc, 32u32)
+            assert guest_wr_u32(bdesc + 24u64, 512u32)
+            assert call_vt_hr(mut st, dm, 4u64, Win64Args.from_host_call(dm, bdesc, page + 2080u64, 0u64, 0u64)) == S_OK
+            let .Some(mbuf) = guest_rd_u64(page + 2080u64) else { assert false; return }
+            assert call_vt_hr(mut st, mbuf, 5u64, Win64Args.from_host_call(mbuf, 100u64, 1u64, 0x0040_3C90u64, 0u64)) == S_OK
+            assert call_vt_hr(mut st, mbuf, 9u64, Win64Args.from_host_call(mbuf, page + 2096u64, 0u64, 0u64, 0u64)) == S_OK
+            assert (guest_rd_u64(page + 2096u64) ?? 0u64) != 0u64
+            let _ = call_vt(mut st, mbuf, 2u64, Win64Args.from_host_call(mbuf, 0u64, 0u64, 0u64, 0u64))
+
+            // CreatePort + QI IDirectMusicPortDownload
+            put_stack(rsp, 0u64, 0u64)
+            assert call_vt_hr(mut st, dm, 5u64, Win64Args.from_host_call(dm, 0u64, 0u64, page + 2112u64, rsp)) == S_OK
+            let .Some(port) = guest_rd_u64(page + 2112u64) else { assert false; return }
+            let .Some(pdl) = com_qi_obj(mut st, port, IID_IDIRECTMUSICPORTDOWNLOAD, page + 2128u64) else {
+                assert false; return
+            }
+            let _ = call_vt(mut st, pdl, 2u64, Win64Args.from_host_call(pdl, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, port, 2u64, Win64Args.from_host_call(port, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, dm, 2u64, Win64Args.from_host_call(dm, 0u64, 0u64, 0u64, 0u64))
+
+            // Collection exposes default 128 GM instruments; index 128 -> S_FALSE
+            let .Some(col) = com_create_via_dll(mut st, "dmusic.dll", CLSID_DIRECTMUSICCOLLECTION, IID_IDIRECTMUSICCOLLECTION, page) else {
+                assert false; return
+            }
+            put_stack(rsp, 0u64, 32u64)
+            assert call_vt_hr(mut st, col, 4u64, Win64Args.from_host_call(col, 0u64, page + 2200u64, page + 2208u64, rsp)) == S_OK
+            assert guest_rd_u32(page + 2200u64) == .Some(0u32)
+            assert call_vt_hr(mut st, col, 4u64, Win64Args.from_host_call(col, 128u64, page + 2200u64, page + 2208u64, rsp)) == S_FALSE
+            assert call_vt_hr(mut st, col, 3u64, Win64Args.from_host_call(col, 5u64, page + 2280u64, 0u64, 0u64)) == S_OK
+            let .Some(inst) = guest_rd_u64(page + 2280u64) else { assert false; return }
+            let _ = call_vt(mut st, inst, 2u64, Win64Args.from_host_call(inst, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, col, 2u64, Win64Args.from_host_call(col, 0u64, 0u64, 0u64, 0u64))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. hrtfapo.dll: exports, xmm1 SetSourceGain, panning DSP, fail-closed alloc
+// ---------------------------------------------------------------------------
+
+test "hrtfapo exports xmm1 gain binaural panning and fail closed registration" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer free_page(page, 16384u64)
+        let st = new()
+        defer st.destroy()
+
+        let rsp = page + 14336u64
+        provide { AudioDm3Host.Unavailable } {
+            assert call_export(mut st, "hrtfapo.dll", "GetHrtfEngineMinFrameCount", Win64Args.zero()) == 1024u64
+            assert call_export(mut st, "hrtfapo.dll", "IsHrtfApoAvailable", Win64Args.zero()) == 1u64
+            let hr_f = low_u32(call_export(
+                mut st,
+                "hrtfapo.dll",
+                "CreateHrtfEngineFactory",
+                Win64Args.from_host_call(0u64, page, 0u64, 0u64, 0u64),
+            )).cast_signed()
+            assert hr_f == CLASS_E_CLASSNOTAVAILABLE
+
+            let pp_xapo = page + 16u64
+            let hr_c = low_u32(call_export(
+                mut st,
+                "hrtfapo.dll",
+                "CreateHrtfApo",
+                Win64Args.from_host_call(0u64, pp_xapo, 0u64, 0u64, 0u64),
+            )).cast_signed()
+            assert hr_c == S_OK
+            let .Some(xapo) = guest_rd_u64(pp_xapo) else { assert false; return }
+
+            // GetRegistrationProperties fails closed under Unavailable (co_task_mem_alloc == 0)
+            assert call_vt_hr(mut st, xapo, 3u64, Win64Args.from_host_call(xapo, page + 32u64, 0u64, 0u64, 0u64)) == E_OUTOFMEMORY
+
+            let .Some(hp) = com_qi_obj(mut st, xapo, IID_IXAPOHRTF_PARAMETERS, page + 64u64) else {
+                assert false; return
+            }
+            // SetSourceGain reads xmm1 (index 1)
+            assert call_vt_hr(mut st, hp, 5u64, Win64Args.from_host_call_f32(hp, 0u64, 0u64, 0u64, 0u64, 0.0f32, -6.0f32, 0.0f32, 0.0f32)) == S_OK
+            assert call_vt_hr(mut st, hp, 5u64, Win64Args.from_host_call_f32(hp, 0u64, 0u64, 0u64, 0u64, 0.0f32, -100.0f32, 0.0f32, 0.0f32)) == E_INVALIDARG
+            assert call_vt_hr(mut st, hp, 5u64, Win64Args.from_host_call_f32(hp, 0u64, 0u64, 0u64, 0u64, 0.0f32, std.f32.NAN, 0.0f32, 0.0f32)) == E_INVALIDARG
+
+            // Place source to the right (+X) and process 64 frames mono 48k -> stereo 48k
+            let pos_va = page + 128u64
+            assert guest_wr_f32(pos_va, 2.0f32)
+            assert guest_wr_f32(pos_va + 4u64, 0.0f32)
+            assert guest_wr_f32(pos_va + 8u64, 0.0f32)
+            assert call_vt_hr(mut st, hp, 3u64, Win64Args.from_host_call(hp, pos_va, 0u64, 0u64, 0u64)) == S_OK
+
+            let fmt_in = page + 256u64
+            let fmt_out = page + 320u64
+            write_wfx_f32(fmt_in, 1u16, 48000u32)
+            write_wfx_f32(fmt_out, 2u16, 48000u32)
+            let lock_in = page + 384u64
+            let lock_out = page + 400u64
+            assert guest_wr_u64(lock_in, fmt_in)
+            assert guest_wr_u64(lock_out, fmt_out)
+            put_stack(rsp, 0u64, lock_out)
+            assert call_vt_hr(mut st, xapo, 8u64, Win64Args.from_host_call(xapo, 1u64, lock_in, 1u64, rsp)) == S_OK
+
+            let in_buf = page + 1024u64
+            let out_buf = page + 2048u64
+            for f in 0u64..64u64 {
+                assert guest_wr_f32(in_buf + f * 4u64, if f == 0u64 { 0.8f32 } else { 0.4f32 })
+            }
+            let p_in = page + 512u64
+            let p_out = page + 544u64
+            assert guest_wr_u64(p_in, in_buf)
+            assert guest_wr_u32(p_in + 8u64, XAPO_BUFFER_VALID)
+            assert guest_wr_u32(p_in + 12u64, 64u32)
+            assert guest_wr_u64(p_out, out_buf)
+            assert guest_wr_u32(p_out + 8u64, 0u32)
+            assert guest_wr_u32(p_out + 12u64, 0u32)
+            put_stack(rsp, 0u64, p_out)
+            put_stack(rsp, 1u64, 1u64)
+            let _ = call_vt(mut st, xapo, 10u64, Win64Args.from_host_call(xapo, 1u64, p_in, 1u64, rsp))
+            assert guest_rd_u32(p_out + 8u64) == .Some(XAPO_BUFFER_VALID)
+            let sum_l = 0.0f32
+            let sum_r = 0.0f32
+            for f in 0u64..64u64 {
+                sum_l += std.f32.abs(guest_rd_f32(out_buf + f * 8u64) ?? 0.0f32)
+                sum_r += std.f32.abs(guest_rd_f32(out_buf + f * 8u64 + 4u64) ?? 0.0f32)
+            }
+            assert sum_r > sum_l
+
+            // Host-backed co_task_mem_alloc succeeds
+            let mock = make_mock()
+            defer release_mock_host(move mock)
+            std.sync.Shared.with_mutex(mock) { mut s => s.alloc_va = page + 4096u64 }
+            provide { MockAudioHost(mock.share()) } {
+                assert call_vt_hr(mut st, xapo, 3u64, Win64Args.from_host_call(xapo, page + 32u64, 0u64, 0u64, 0u64)) == S_OK
+                assert guest_rd_u64(page + 32u64) == .Some(page + 4096u64)
+            }
+
+            let _ = call_vt(mut st, hp, 2u64, Win64Args.from_host_call(hp, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, xapo, 2u64, Win64Args.from_host_call(xapo, 0u64, 0u64, 0u64, 0u64))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. dsdmo.dll: all 9 CLSIDs, unload count, xmm2 SetParam, I3DL2, DSP, reg
+// ---------------------------------------------------------------------------
+
+test "dsdmo nine clsids unload lock xmm2 setparam i3dl2 preset and register" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer free_page(page, 16384u64)
+        let st = new()
+        defer st.destroy()
+        let rsp = page + 14336u64
+
+        provide { AudioDm3Host.Unavailable } {
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllCanUnloadNow", Win64Args.zero())).cast_signed() == S_OK
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllRegisterServer", Win64Args.zero())).cast_signed() == E_NOTIMPL
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllUnregisterServer", Win64Args.zero())).cast_signed() == E_NOTIMPL
+
+            for clsid in TEST_DMO_CLSIDS {
+                let .Some(mo) = com_create_via_dll(mut st, "dsdmo.dll", clsid, IID_IMEDIAOBJECT, page) else {
+                    assert false; return
+                }
+                assert low_u32(call_export(mut st, "dsdmo.dll", "DllCanUnloadNow", Win64Args.zero())).cast_signed() == S_FALSE
+                let _ = call_vt(mut st, mo, 2u64, Win64Args.from_host_call(mo, 0u64, 0u64, 0u64, 0u64))
+            }
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllCanUnloadNow", Win64Args.zero())).cast_signed() == S_OK
+
+            // Distortion: SetInputType + IMediaParams::SetParam (xmm2) + GetParam + Process
+            let .Some(mo) = com_create_via_dll(mut st, "dsdmo.dll", GUID_DSFX_STANDARD_DISTORTION, IID_IMEDIAOBJECT, page) else {
+                assert false; return
+            }
+            let .Some(mp) = com_qi_obj(mut st, mo, IID_IMEDIAPARAMS, page + 128u64) else { assert false; return }
+            assert call_vt_hr(mut st, mp, 4u64, Win64Args.from_host_call_f32(mp, 0u64, 0u64, 0u64, 0u64, 0.0f32, 0.0f32, -12.0f32, 0.0f32)) == S_OK
+            assert call_vt_hr(mut st, mp, 3u64, Win64Args.from_host_call(mp, 0u64, page + 160u64, 0u64, 0u64)) == S_OK
+            assert std.f32.abs((guest_rd_f32(page + 160u64) ?? 0.0f32) - -12.0f32) < 0.001f32
+
+            let wfx = page + 256u64
+            write_wfx_f32(wfx, 1u16, 48000u32)
+            let mt = page + 320u64
+            assert guest_zero(mt, 88u64)
+            assert write_guid(mt, MEDIATYPE_AUDIO)
+            assert write_guid(mt + 16u64, MEDIASUBTYPE_IEEE_FLOAT)
+            assert guest_wr_i32(mt + 32u64, 1i32)
+            assert guest_wr_u32(mt + 40u64, 4u32)
+            assert write_guid(mt + 44u64, FORMAT_WAVEFORMATEX)
+            assert guest_wr_u32(mt + 72u64, 18u32)
+            assert guest_wr_u64(mt + 80u64, wfx)
+            assert call_vt_hr(mut st, mo, 8u64, Win64Args.from_host_call(mo, 0u64, mt, 0u64, 0u64)) == S_OK
+
+            let .Some(ip) = com_qi_obj(mut st, mo, IID_IMEDIAOBJECTINPLACE, page + 128u64) else { assert false; return }
+            let buf = page + 512u64
+            assert guest_wr_f32(buf, 0.75f32)
+            assert guest_wr_f32(buf + 4u64, -0.75f32)
+            put_stack(rsp, 0u64, 0u64)
+            assert call_vt_hr(mut st, ip, 3u64, Win64Args.from_host_call(ip, 8u64, buf, 0u64, rsp)) == S_OK
+            let out0 = guest_rd_f32(buf) ?? 0.0f32
+            assert std.f32.is_finite(out0) && std.f32.abs(out0 - 0.75f32) > 0.05f32
+            let _ = call_vt(mut st, ip, 2u64, Win64Args.from_host_call(ip, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, mp, 2u64, Win64Args.from_host_call(mp, 0u64, 0u64, 0u64, 0u64))
+            let _ = call_vt(mut st, mo, 2u64, Win64Args.from_host_call(mo, 0u64, 0u64, 0u64, 0u64))
+
+            // I3DL2Reverb preset 23 (underwater) & quality 3
+            let .Some(rev) = com_create_via_dll(mut st, "dsdmo.dll", GUID_DSFX_STANDARD_I3DL2REVERB, IID_IDIRECTSOUNDFXI3DL2REVERB, page) else {
+                assert false; return
+            }
+            assert call_vt_hr(mut st, rev, 5u64, Win64Args.from_host_call(rev, 23u64, 0u64, 0u64, 0u64)) == S_OK
+            assert call_vt_hr(mut st, rev, 6u64, Win64Args.from_host_call(rev, page + 600u64, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_u32(page + 600u64) == .Some(23u32)
+            assert call_vt_hr(mut st, rev, 7u64, Win64Args.from_host_call(rev, 3u64, 0u64, 0u64, 0u64)) == S_OK
+            assert call_vt_hr(mut st, rev, 8u64, Win64Args.from_host_call(rev, page + 604u64, 0u64, 0u64, 0u64)) == S_OK
+            assert guest_rd_i32(page + 604u64) == .Some(3i32)
+            let _ = call_vt(mut st, rev, 2u64, Win64Args.from_host_call(rev, 0u64, 0u64, 0u64, 0u64))
+        }
+
+        // LockServer & host-backed registration
+        let mock = make_mock()
+        defer release_mock_host(move mock)
+        provide { MockAudioHost(mock.share()) } {
+            assert write_guid(page, GUID_DSFX_STANDARD_ECHO)
+            assert write_guid(page + 16u64, IID_ICLASSFACTORY)
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllGetClassObject", Win64Args.from_host_call(page, page + 16u64, page + 32u64, 0u64, 0u64))).cast_signed() == S_OK
+            let .Some(cf) = guest_rd_u64(page + 32u64) else { assert false; return }
+            assert call_vt_hr(mut st, cf, 4u64, Win64Args.from_host_call(cf, 1u64, 0u64, 0u64, 0u64)) == S_OK
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllCanUnloadNow", Win64Args.zero())).cast_signed() == S_FALSE
+            assert call_vt_hr(mut st, cf, 4u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllCanUnloadNow", Win64Args.zero())).cast_signed() == S_OK
+            let _ = call_vt(mut st, cf, 2u64, Win64Args.from_host_call(cf, 0u64, 0u64, 0u64, 0u64))
+
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllRegisterServer", Win64Args.zero())).cast_signed() == S_OK
+            assert low_u32(call_export(mut st, "dsdmo.dll", "DllUnregisterServer", Win64Args.zero())).cast_signed() == S_OK
+        }
+        let (rc, uc) = std.sync.Shared.with_mutex(mock) { mut s => (s.dmo_reg_count, s.dmo_unreg_count) }
+        assert rc == 9u32 && uc == 9u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. midimap.dll: DriverProc, modMessage lifecycle, 44B MIDIHDR sentinel
+// ---------------------------------------------------------------------------
+
+test "midimap driver proc modmessage and packed midihdr boundary" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer free_page(page, 8192u64)
+        let st = new()
+        defer st.destroy()
+        let rsp = page + 6144u64
+
+        provide { AudioDm3Host.Unavailable } {
+            assert call_export(mut st, "midimap.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, DRV_LOAD.to_u64(), 0u64, rsp)) == 1u64
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, DRVM_INIT.to_u64(), 0u64, 0u64, rsp))) == 1u32
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, DRVM_INIT.to_u64(), 0u64, 0u64, rsp))) == 0u32
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_GETNUMDEVS.to_u64(), 0u64, 0u64, rsp))) == 1u32
+            put_stack(rsp, 0u64, MIDIOUTCAPSW_SIZE)
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_GETDEVCAPS.to_u64(), 0u64, page, rsp))) == MMSYSERR_NOERROR
+
+            let p_user = page + 128u64
+            let desc = page + 160u64
+            assert guest_zero(desc, 48u64)
+            assert guest_wr_u64(desc, 0x1111u64)
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_OPEN.to_u64(), p_user, desc, rsp))) == MMSYSERR_NOERROR
+            let .Some(user) = guest_rd_u64(p_user) else { assert false; return }
+
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_DATA.to_u64(), user, 0x0040_3C90u64, rsp))) == MMSYSERR_NOERROR
+
+            let hdr = page + 256u64
+            assert guest_zero(hdr, 64u64)
+            assert guest_wr_u64(hdr, page + 512u64)
+            assert guest_wr_u32(hdr + 8u64, 8u32)
+            assert guest_wr_u8(hdr + 44u64, 0xA5u8)
+            put_stack(rsp, 0u64, MIDIHDR_MIN_SIZE)
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_PREPARE.to_u64(), user, hdr, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_LONGDATA.to_u64(), user, hdr, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_UNPREPARE.to_u64(), user, hdr, rsp))) == MMSYSERR_NOERROR
+            assert guest_rd_u8(hdr + 44u64) == .Some(0xA5u8)
+
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_SETVOLUME.to_u64(), user, 0x8000_4000u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_GETVOLUME.to_u64(), user, page + 320u64, rsp))) == MMSYSERR_NOERROR
+            assert guest_rd_u32(page + 320u64) == .Some(0x8000_4000u32)
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_RESET.to_u64(), user, 0u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, MODM_CLOSE.to_u64(), user, 0u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, DRVM_EXIT.to_u64(), 0u64, 0u64, rsp))) == 1u32
+            assert low_u32(call_export(mut st, "midimap.dll", "modMessage", Win64Args.from_host_call(0u64, DRVM_EXIT.to_u64(), 0u64, 0u64, rsp))) == 0u32
+            assert call_export(mut st, "midimap.dll", "modmCallback", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. l3codeca_acm.dll: details, suggest, stream lifecycle, fail-closed & host decode
+// ---------------------------------------------------------------------------
+
+test "l3codeca acm driver proc details stream and host decode" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer free_page(page, 16384u64)
+        let st = new()
+        defer st.destroy()
+        let rsp = page + 14336u64
+
+        let det = page + 64u64
+        assert guest_zero(det, 1808u64)
+        assert guest_wr_u32(det, 1804u32)
+        put_stack(rsp, 0u64, 0u64)
+        provide { AudioDm3Host.Unavailable } {
+            assert call_export(mut st, "l3codeca.acm", "DriverProc", Win64Args.from_host_call(0u64, 0u64, DRV_LOAD.to_u64(), 0u64, rsp)) == 1u64
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_DRIVER_DETAILS.to_u64(), det, rsp))) == MMSYSERR_NOERROR
+            assert guest_rd_u32(det + 4u64) == .Some(0x6364_7561u32)
+
+            let ftd = page + 2048u64
+            assert guest_zero(ftd, 128u64)
+            assert guest_wr_u32(ftd, 120u32)
+            assert guest_wr_u32(ftd + 4u64, 0u32)
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_FORMATTAG_DETAILS.to_u64(), ftd, rsp))) == MMSYSERR_NOERROR
+
+            let src_wfx = page + 2304u64
+            let dst_wfx = page + 2368u64
+            assert guest_zero(src_wfx, 32u64)
+            assert guest_wr_u16(src_wfx, WAVE_FORMAT_MPEGLAYER3)
+            assert guest_wr_u16(src_wfx + 2u64, 2u16)
+            assert guest_wr_u32(src_wfx + 4u64, 44100u32)
+            assert guest_wr_u32(src_wfx + 8u64, 16000u32)
+            assert guest_wr_u16(src_wfx + 12u64, 1u16)
+            assert guest_wr_u16(src_wfx + 14u64, 0u16)
+            assert guest_wr_u16(src_wfx + 16u64, 12u16)
+            assert guest_wr_u16(src_wfx + 18u64, 1u16)
+            assert write_pcm_wfx(dst_wfx, 2u16, 44100u32, 16u16)
+
+            let sug = page + 2432u64
+            let sug_dst = page + 2496u64
+            assert guest_zero(sug, 40u64)
+            assert guest_zero(sug_dst, 32u64)
+            assert guest_wr_u32(sug, 40u32)
+            assert guest_wr_u64(sug + 8u64, src_wfx)
+            assert guest_wr_u32(sug + 16u64, 30u32)
+            assert guest_wr_u64(sug + 24u64, sug_dst)
+            assert guest_wr_u32(sug + 32u64, 18u32)
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_FORMAT_SUGGEST.to_u64(), sug, rsp))) == MMSYSERR_NOERROR
+            assert guest_rd_u16(sug_dst) == .Some(WAVE_FORMAT_PCM)
+
+            let adsi = page + 2560u64
+            assert guest_zero(adsi, 72u64)
+            assert guest_wr_u32(adsi, 72u32)
+            assert guest_wr_u64(adsi + 8u64, src_wfx)
+            assert guest_wr_u64(adsi + 16u64, dst_wfx)
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_STREAM_OPEN.to_u64(), adsi, rsp))) == MMSYSERR_NOERROR
+            assert (guest_rd_u64(adsi + 56u64) ?? 0u64) != 0u64
+
+            let adss = page + 2688u64
+            assert guest_zero(adss, 16u64)
+            assert guest_wr_u32(adss, 16u32)
+            assert guest_wr_u32(adss + 8u64, 417u32)
+            put_stack(rsp, 0u64, adss)
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_STREAM_SIZE.to_u64(), adsi, rsp))) == MMSYSERR_NOERROR
+            assert (guest_rd_u32(adss + 12u64) ?? 0u32) >= 4608u32
+
+            // Valid MPEG-1 Layer III 128 kbps 44100 Hz stereo frame (417 bytes)
+            let mp3_in = page + 4096u64
+            let pcm_out = page + 5120u64
+            assert guest_zero(mp3_in, 417u64)
+            assert guest_wr_u8(mp3_in, 0xFFu8)
+            assert guest_wr_u8(mp3_in + 1u64, 0xFBu8)
+            assert guest_wr_u8(mp3_in + 2u64, 0x90u8)
+            assert guest_wr_u8(mp3_in + 3u64, 0x00u8)
+
+            let adsh = page + 2816u64
+            assert guest_zero(adsh, 128u64)
+            assert guest_wr_u32(adsh, 124u32)
+            assert guest_wr_u64(adsh + 16u64, mp3_in)
+            assert guest_wr_u32(adsh + 24u64, 417u32)
+            assert guest_wr_u64(adsh + 40u64, pcm_out)
+            assert guest_wr_u32(adsh + 48u64, 16u32)
+            put_stack(rsp, 0u64, adsh)
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_STREAM_CONVERT.to_u64(), adsi, rsp))) == ACMERR_NOTPOSSIBLE
+            assert guest_rd_u32(adsh + 28u64) == .Some(0u32)
+            assert guest_rd_u32(adsh + 52u64) == .Some(0u32)
+
+            let mock = make_mock()
+            defer release_mock_host(move mock)
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.mp3_decoded_bytes = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            }
+            provide { MockAudioHost(mock.share()) } {
+                assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_STREAM_CONVERT.to_u64(), adsi, rsp))) == MMSYSERR_NOERROR
+                assert guest_rd_u32(adsh + 28u64) == .Some(417u32)
+                assert guest_rd_u32(adsh + 52u64) == .Some(4u32)
+                assert guest_rd_u32(pcm_out) == .Some(0x4433_2211u32)
+            }
+
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "l3codeca_acm.dll", "DriverProc", Win64Args.from_host_call(0u64, 0u64, ACMDM_STREAM_CLOSE.to_u64(), adsi, rsp))) == MMSYSERR_NOERROR
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. msacm32.dll: all 23 missing exports
+// ---------------------------------------------------------------------------
+
+test "msacm32 driver add remove priority id message enums filters and dialogs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 8192u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer free_page(page, 8192u64)
+        let st = new()
+        defer st.destroy()
+        let rsp = page + 6144u64
+
+        provide { AudioDm3Host.Unavailable } {
+            let p_id = page + 16u64
+            put_stack(rsp, 0u64, ACM_DRIVERADDF_FUNCTION.to_u64())
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverAddA", Win64Args.from_host_call(p_id, 0u64, 0x0000_0001_4000_1000u64, 0u64, rsp))) == MMSYSERR_NOERROR
+            let .Some(fn_id) = guest_rd_u64(p_id) else { assert false; return }
+
+            put_stack(rsp, 0u64, ACM_DRIVERADDF_NOTIFYHWND.to_u64())
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverAddW", Win64Args.from_host_call(p_id, 0u64, 0x100u64, 0u64, rsp))) == MMSYSERR_NOERROR
+            let .Some(nw_id) = guest_rd_u64(p_id) else { assert false; return }
+
+            put_stack(rsp, 0u64, ACM_DRIVERADDF_NAME.to_u64())
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverAddA", Win64Args.from_host_call(p_id, 0u64, 0x200u64, 0u64, rsp))) == MMSYSERR_NODRIVER
+
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverID", Win64Args.from_host_call(fn_id, p_id, 0u64, 0u64, 0u64))) == MMSYSERR_NOERROR
+            assert guest_rd_u64(p_id) == .Some(fn_id)
+            assert call_export(mut st, "msacm32.dll", "acmDriverMessage", Win64Args.from_host_call(fn_id, 1u64, 0u64, 0u64, 0u64)) == MMSYSERR_NOTSUPPORTED.to_u64()
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverPriority", Win64Args.from_host_call(ACM_DRIVER_ID_PCM, 0u64, ACM_DRIVERPRIORITYF_DISABLE.to_u64(), 0u64, 0u64))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverPriority", Win64Args.from_host_call(ACM_DRIVER_ID_PCM, 0u64, ACM_DRIVERPRIORITYF_ENABLE.to_u64(), 0u64, 0u64))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverRemove", Win64Args.from_host_call(fn_id, 0u64, 0u64, 0u64, 0u64))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverRemove", Win64Args.from_host_call(nw_id, 0u64, 0u64, 0u64, 0u64))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverRemove", Win64Args.from_host_call(nw_id, 0u64, 0u64, 0u64, 0u64))) == MMSYSERR_INVALHANDLE
+
+            let ftd = page + 128u64
+            assert guest_zero(ftd, 128u64)
+            assert guest_wr_u32(ftd, ACM_FMT_TAG_DETAILS_W_SIZE)
+            put_stack(rsp, 0u64, 0u64)
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatTagEnumW", Win64Args.from_host_call(0u64, ftd, 0x1000u64, 0x77u64, rsp))) == MMSYSERR_NOTSUPPORTED
+
+            let fd = page + 512u64
+            let wfx = page + 1024u64
+            assert guest_zero(fd, 300u64)
+            assert guest_zero(wfx, 64u64)
+            assert guest_wr_u32(fd, ACM_FMT_DETAILS_A_SIZE)
+            assert guest_wr_u64(fd + 16u64, wfx)
+            assert guest_wr_u32(fd + 24u64, 64u32)
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatEnumA", Win64Args.from_host_call(0u64, fd, 0x1000u64, 0x88u64, rsp))) == MMSYSERR_NOTSUPPORTED
+            assert guest_wr_u32(fd, ACM_FMT_DETAILS_W_SIZE)
+            assert guest_wr_u32(fd + 12u64, 0u32)
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatEnumW", Win64Args.from_host_call(0u64, fd, 0x1000u64, 0x88u64, rsp))) == MMSYSERR_NOTSUPPORTED
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatTagEnumA", Win64Args.from_host_call(0u64, ftd, 0x1000u64, 0x77u64, rsp))) == MMSYSERR_NOTSUPPORTED
+
+            // Filters & chooser dialogs & stream message
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterTagDetailsA", Win64Args.from_host_call(0u64, ftd, 0u64, 0u64, 0u64))) == ACMERR_NOTPOSSIBLE
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterTagDetailsW", Win64Args.from_host_call(0u64, ftd, 0u64, 0u64, 0u64))) == ACMERR_NOTPOSSIBLE
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterDetailsA", Win64Args.from_host_call(0u64, fd, 0u64, 0u64, 0u64))) == ACMERR_NOTPOSSIBLE
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterDetailsW", Win64Args.from_host_call(0u64, fd, 0u64, 0u64, 0u64))) == ACMERR_NOTPOSSIBLE
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterTagEnumA", Win64Args.from_host_call(0u64, ftd, 0x1000u64, 0u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterTagEnumW", Win64Args.from_host_call(0u64, ftd, 0x1000u64, 0u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterEnumA", Win64Args.from_host_call(0u64, fd, 0x1000u64, 0u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterEnumW", Win64Args.from_host_call(0u64, fd, 0x1000u64, 0u64, rsp))) == MMSYSERR_NOERROR
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatChooseA", Win64Args.from_host_call(page, 0u64, 0u64, 0u64, 0u64))) == ACMERR_CANCELED
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatChooseW", Win64Args.from_host_call(page, 0u64, 0u64, 0u64, 0u64))) == ACMERR_CANCELED
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterChooseA", Win64Args.from_host_call(page, 0u64, 0u64, 0u64, 0u64))) == ACMERR_CANCELED
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmFilterChooseW", Win64Args.from_host_call(page, 0u64, 0u64, 0u64, 0u64))) == ACMERR_CANCELED
+            assert low_u32(call_export(mut st, "msacm32.dll", "acmStreamMessage", Win64Args.from_host_call(0x9999u64, 1u64, 0u64, 0u64, 0u64))) == MMSYSERR_INVALHANDLE
+
+            // With mock host: enum callback stops after 1 and host stream handle is recognized
+            let mock = make_mock()
+            defer release_mock_host(move mock)
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.guest_stop_after = 1u32
+                s.open_stream_handle = 0x9999u64
+                s.open_driver_id = ACM_DRIVER_ID_PCM
+            }
+            provide { MockAudioHost(mock.share()) } {
+                assert low_u32(call_export(mut st, "msacm32.dll", "acmFormatTagEnumW", Win64Args.from_host_call(0u64, ftd, 0x1000u64, 0x77u64, rsp))) == MMSYSERR_NOERROR
+                assert guest_rd_u32(ftd + 8u64) == .Some(WAVE_FORMAT_PCM.to_u32())
+                assert low_u32(call_export(mut st, "msacm32.dll", "acmDriverID", Win64Args.from_host_call(0x9999u64, p_id, 0u64, 0u64, 0u64))) == MMSYSERR_NOERROR
+                assert guest_rd_u64(p_id) == .Some(ACM_DRIVER_ID_PCM)
+                assert low_u32(call_export(mut st, "msacm32.dll", "acmStreamMessage", Win64Args.from_host_call(0x9999u64, 1u64, 0u64, 0u64, 0u64))) == MMSYSERR_NOTSUPPORTED
+            }
+            assert std.sync.Shared.with_mutex(mock) { mut s => s.guest_calls == 1u32 }
+        }
+    }
+}

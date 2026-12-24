@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/hrtfapo.rs and
+// crates/win32-rt/src/misc/xapofx1_5.rs (XAPO struct layouts).
+// Ported from Wine 11.23 dlls/hrtfapo/, dlls/xapofx1_5/, and include/hrtfapoapi.idl
+// (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `hrtfapo.dll`: Windows HRTF spatialization XAPO (`CreateHrtfApo`,
+/// `CreateHrtfApoWithDatasetType`, `CreateHrtfEngineFactory`,
+/// `GetHrtfEngineMinFrameCount`, `IsHrtfApoAvailable`).
+///
+/// Dual-interface COM object: `IXAPO` (13 slots) + `IXAPOHrtfParameters`
+/// (7 slots; slot 5 `SetSourceGain(this, f32 gain)` reads `xmm1`).
+/// Allocates `CoTaskMem` outputs via `AudioDm3Host.co_task_mem_alloc`
+/// (fail-closed `E_OUTOFMEMORY` when unavailable).
+namespace win32_t3_audio_dm_3
+
+pub const HRTF_SAMPLE_RATE: u32 = 48000u32
+pub const HRTF_MIN_FRAME_COUNT: u32 = 1024u32
+pub const HRTF_MAX_GAIN_LIMIT: f32 = 12.0f32
+pub const HRTF_MIN_GAIN_LIMIT: f32 = -96.0f32
+pub const HRTF_MIN_UNITY_GAIN_DISTANCE: f32 = 0.05f32
+pub const HRTF_DEFAULT_UNITY_GAIN_DISTANCE: f32 = 1.0f32
+
+pub const HRTF_DIRECTIVITY_OMNI: u32 = 0u32
+pub const HRTF_DIRECTIVITY_CARDIOID: u32 = 1u32
+pub const HRTF_DIRECTIVITY_CONE: u32 = 2u32
+
+pub const HRTF_ENV_SMALL: u32 = 0u32
+pub const HRTF_ENV_MEDIUM: u32 = 1u32
+pub const HRTF_ENV_LARGE: u32 = 2u32
+pub const HRTF_ENV_OUTDOORS: u32 = 3u32
+
+pub const HRTF_DECAY_NATURAL: u32 = 0u32
+pub const HRTF_DECAY_CUSTOM: u32 = 1u32
+
+pub const XAPO_BUFFER_SILENT: u32 = 0u32
+pub const XAPO_BUFFER_VALID: u32 = 1u32
+priv const XAPO_REG_PROPS_SIZE: u64 = 1068u64
+priv const HRTF_FRAC_PI_4: f32 = 0.785_398_2f32
+pub struct HrtfObj {
+    pub refs: u32
+    pub base: u64
+    pub dataset_type: u32
+    pub decay_type: u32
+    pub max_gain: f32
+    pub min_gain: f32
+    pub unity_dist: f32
+    pub cutoff_dist: f32
+    pub dir_type: u32
+    pub dir_scaling: f32
+    pub dir_order: f32
+    pub dir_inner: f32
+    pub dir_outer: f32
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub ori: [f32; 9]
+    pub source_gain_db: f32
+    pub environment: u32
+    pub locked: bool
+    pub delay_buf: [f32; 128]
+    pub write_pos: u64
+    pub lp_left: f32
+    pub lp_right: f32
+    pub refl_buf: Vec<f32>
+    pub refl_pos: u64
+}
+
+priv fn make_f32_zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+priv fn hrtf_reset_state(mut o: HrtfObj) {
+    for i in 0u64..128u64 { o.delay_buf[i] = 0.0f32 }
+    o.write_pos = 0u64
+    o.lp_left = 0.0f32
+    o.lp_right = 0.0f32
+    for elem in mut o.refl_buf { elem = 0.0f32 }
+    o.refl_pos = 0u64
+}
+
+priv fn hrtf_db_to_linear(db: f32) -> f32 {
+    if db <= HRTF_MIN_GAIN_LIMIT { 0.0f32 } else { std.f32.pow(10.0f32, db / 20.0f32) }
+}
+
+priv fn hrtf_read_delay_frac(o: HrtfObj, delay: f32) -> f32 {
+    let d = std.f32.clamp(delay, 0.0f32, 126.0f32)
+    let d0 = std.f32.floor(d).to_u64()
+    let frac = d - d0.to_f32()
+    let i0 = (o.write_pos + 128u64 - 1u64 - d0) % 128u64
+    let i1 = (o.write_pos + 128u64 - 2u64 - d0) % 128u64
+    o.delay_buf[i0] + (o.delay_buf[i1] - o.delay_buf[i0]) * frac
+}
+
+priv fn hrtf_process_frames(
+    mut o: HrtfObj,
+    src_va: u64,
+    dst_va: u64,
+    frames: u64,
+    in_silent: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if frames == 0u64 { return false }
+    let px = o.pos_x
+    let py = o.pos_y
+    let pz = o.pos_z
+    let dist = std.f32.sqrt(px * px + py * py + pz * pz)
+    let dist_gain = if dist > o.cutoff_dist {
+        0.0f32
+    } else {
+        let d = std.f32.max(dist, HRTF_MIN_UNITY_GAIN_DISTANCE)
+        let unity = std.f32.max(o.unity_dist, HRTF_MIN_UNITY_GAIN_DISTANCE)
+        let ratio = std.f32.max(unity / d, 1.0e-6f32)
+        let raw_db = 20.0f32 * std.f32.log10(ratio)
+        let db = if o.decay_type == HRTF_DECAY_CUSTOM {
+            std.f32.clamp(raw_db, o.min_gain, o.max_gain)
+        } else {
+            std.f32.clamp(raw_db, HRTF_MIN_GAIN_LIMIT, HRTF_MAX_GAIN_LIMIT)
+        }
+        hrtf_db_to_linear(db)
+    }
+    let dir_gain = if dist > 1.0e-5f32 {
+        let tlx = -px / dist
+        let tly = -py / dist
+        let tlz = -pz / dist
+        let fx = -o.ori[2]
+        let fy = -o.ori[5]
+        let fz = -o.ori[8]
+        let flen = std.f32.max(std.f32.sqrt(fx * fx + fy * fy + fz * fz), 1.0e-6f32)
+        let cos_t = std.f32.clamp((tlx * fx + tly * fy + tlz * fz) / flen, -1.0f32, 1.0f32)
+        if o.dir_type == HRTF_DIRECTIVITY_CARDIOID {
+            let s = std.f32.clamp(o.dir_scaling, 0.0f32, 1.0f32)
+            let pat = std.f32.pow(std.f32.max(0.5f32 * (1.0f32 + cos_t), 0.0f32), std.f32.max(o.dir_order, 0.01f32))
+            (1.0f32 - s) + s * pat
+        } else if o.dir_type == HRTF_DIRECTIVITY_CONE {
+            let angle = std.f32.acos(cos_t) * 2.0f32
+            let s = std.f32.clamp(o.dir_scaling, 0.0f32, 1.0f32)
+            if angle <= o.dir_inner {
+                1.0f32
+            } else if angle >= o.dir_outer || o.dir_outer <= o.dir_inner {
+                1.0f32 - s
+            } else {
+                1.0f32 - s * ((angle - o.dir_inner) / (o.dir_outer - o.dir_inner))
+            }
+        } else {
+            1.0f32
+        }
+    } else {
+        1.0f32
+    }
+    let master = dist_gain * dir_gain * hrtf_db_to_linear(o.source_gain_db)
+    let az = if dist > 1.0e-5f32 { std.f32.clamp(px / dist, -1.0f32, 1.0f32) } else { 0.0f32 }
+    let elev = if dist > 1.0e-5f32 { std.f32.clamp(py / dist, -1.0f32, 1.0f32) } else { 0.0f32 }
+    let pan = (az + 1.0f32) * HRTF_FRAC_PI_4
+    let gain_l = master * std.f32.cos(pan)
+    let gain_r = master * std.f32.sin(pan)
+    let delay_l = if az > 0.0f32 { az * 31.0f32 } else { 0.0f32 }
+    let delay_r = if az < 0.0f32 { -az * 31.0f32 } else { 0.0f32 }
+    let shadow_l = std.f32.clamp(1.0f32 - std.f32.max(az, 0.0f32) * 0.65f32 + elev * 0.08f32, 0.2f32, 1.0f32)
+    let shadow_r = std.f32.clamp(1.0f32 - std.f32.max(-az, 0.0f32) * 0.65f32 + elev * 0.08f32, 0.2f32, 1.0f32)
+    let (refl_delay, refl_gain) = match o.environment {
+        HRTF_ENV_SMALL => (380u64, 0.14f32)
+        HRTF_ENV_MEDIUM => (760u64, 0.18f32)
+        HRTF_ENV_LARGE => (1440u64, 0.22f32)
+        _ => (0u64, 0.0f32)
+    }
+    if refl_delay > 0u64 && o.refl_buf.is_empty() {
+        o.refl_buf = make_f32_zeros(2048u64)
+    }
+    let peak = 0.0f32
+    let rlen = o.refl_buf.len()
+    for f in 0u64..frames {
+        let x = if in_silent {
+            0.0f32
+        } else {
+            let v = guest_rd_f32(src_va + f * 4u64) ?? 0.0f32
+            if std.f32.is_finite(v) { v } else { 0.0f32 }
+        }
+        o.delay_buf[o.write_pos] = x
+        o.write_pos = (o.write_pos + 1u64) % 128u64
+        let dl = hrtf_read_delay_frac(o, delay_l) * gain_l
+        let dr = hrtf_read_delay_frac(o, delay_r) * gain_r
+        o.lp_left = o.lp_left + shadow_l * (dl - o.lp_left)
+        o.lp_right = o.lp_right + shadow_r * (dr - o.lp_right)
+        let refl = if refl_delay > 0u64 && rlen >= 2048u64 {
+            let r_idx = (o.refl_pos + rlen - refl_delay) % rlen
+            let r = o.refl_buf[r_idx] * refl_gain
+            o.refl_buf[o.refl_pos] = x * (gain_l + gain_r) * 0.5f32 + r * 0.35f32
+            o.refl_pos = (o.refl_pos + 1u64) % rlen
+            r
+        } else {
+            0.0f32
+        }
+        let out_l = o.lp_left + refl
+        let out_r = o.lp_right + refl
+        peak = std.f32.max(peak, std.f32.max(std.f32.abs(out_l), std.f32.abs(out_r)))
+        let _ = guest_wr_f32(dst_va + f * 8u64, out_l)
+        let _ = guest_wr_f32(dst_va + f * 8u64 + 4u64, out_r)
+    }
+    peak > 1.0e-7f32
+}
+
+priv fn check_hrtf_format(
+    req_va: u64,
+    expected_ch: u16,
+    pp_supported: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    write_null_out(pp_supported)
+    if req_va == 0u64 { return E_POINTER }
+    if read_wfx_safe(req_va) is .Some(wfx) {
+        let is_f32 = if wfx.tag == WAVE_FORMAT_IEEE_FLOAT && wfx.bits_per_sample == 32u16 {
+            true
+        } else if wfx.tag == WAVE_FORMAT_EXTENSIBLE && wfx.bits_per_sample == 32u16 && wfx.cb_size >= 22u16 {
+            let valid_bits = guest_rd_u16(req_va + 18u64) ?? 0u16
+            let sub_ok = match read_guid(req_va + 24u64) {
+                .Some(g) => g == MEDIASUBTYPE_IEEE_FLOAT
+                .None => false
+            }
+            valid_bits == 32u16 && sub_ok
+        } else {
+            false
+        }
+        if is_f32 && wfx.channels == expected_ch && wfx.sample_rate == HRTF_SAMPLE_RATE {
+            return S_OK
+        }
+    }
+    if pp_supported != 0u64 {
+        let mem = AudioDm3Host.co_task_mem_alloc(18u64)
+        if mem != 0u64 {
+            let ba = expected_ch * 4u16
+            let _ = guest_wr_u16(mem, WAVE_FORMAT_IEEE_FLOAT)
+            let _ = guest_wr_u16(mem + 2u64, expected_ch)
+            let _ = guest_wr_u32(mem + 4u64, HRTF_SAMPLE_RATE)
+            let _ = guest_wr_u32(mem + 8u64, HRTF_SAMPLE_RATE * ba.to_u32())
+            let _ = guest_wr_u16(mem + 12u64, ba)
+            let _ = guest_wr_u16(mem + 14u64, 32u16)
+            let _ = guest_wr_u16(mem + 16u64, 0u16)
+            let _ = guest_wr_u64(pp_supported, mem)
+        }
+    }
+    XAPO_E_FORMAT_UNSUPPORTED
+}
+
+priv fn hrtf_addref(mut st: AudioDm3State, id: u32) -> u32 {
+    let .Some(o) = st.hrtfs.remove(id) else { return 0u32 }
+    if o.refs < std.u32.MAX { o.refs += 1u32 }
+    let r = o.refs
+    st.hrtfs.insert(id, move o)
+    r
+}
+
+priv fn hrtf_release(mut st: AudioDm3State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.hrtfs.remove(id) else { return 0u32 }
+    if o.refs <= 1u32 {
+        free_com_header(mut st, o.base, 2u32)
+        0u32
+    } else {
+        o.refs -= 1u32
+        let r = o.refs
+        st.hrtfs.insert(id, move o)
+        r
+    }
+}
+
+priv fn hrtf_qi(mut st: AudioDm3State, id: u32, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IXAPO {
+        let _ = hrtf_addref(mut st, id)
+        let _ = guest_wr_u64(ppv_va, base)
+        S_OK
+    } else if iid == IID_IXAPOHRTF_PARAMETERS {
+        let _ = hrtf_addref(mut st, id)
+        let _ = guest_wr_u64(ppv_va, base + 8u64)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub fn dispatch_hrtf_xapo_slot(
+    mut st: AudioDm3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_HRTF) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        if slot == 7u32 || slot == 9u32 || slot == 10u32 { return 0u64 }
+        if slot == 11u32 || slot == 12u32 { return low_u32(a.rdx).to_u64() }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(hrtf_qi(mut st, e.id, e.base, a.rdx, a.r8))
+        1u32 => hrtf_addref(mut st, e.id).to_u64()
+        2u32 => hrtf_release(mut st, e.id).to_u64()
+        3u32 => { // GetRegistrationProperties
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let mem = AudioDm3Host.co_task_mem_alloc(XAPO_REG_PROPS_SIZE)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let buf: Vec<u8> = Vec.with_capacity(XAPO_REG_PROPS_SIZE)
+            buf.resize_u8(XAPO_REG_PROPS_SIZE, 0u8)
+            put_bytes_at(mut buf, 0u64, CLSID_HRTF_APO.to_le_bytes())
+            put_wide_fixed_buf(mut buf, 16u64, 256u64, "HRTF Spatial Audio APO")
+            put_wide_fixed_buf(mut buf, 528u64, 256u64, "Builtin HRTF XAPO")
+            put_u32_le(mut buf, 1040u64, 1u32)
+            put_u32_le(mut buf, 1044u64, 0u32)
+            put_u32_le(mut buf, 1048u64, 0x0000_000Eu32)
+            put_u32_le(mut buf, 1052u64, 1u32)
+            put_u32_le(mut buf, 1056u64, 1u32)
+            put_u32_le(mut buf, 1060u64, 1u32)
+            put_u32_le(mut buf, 1064u64, 1u32)
+            let _ = guest_write_slice(mem, buf.view_of())
+            let _ = guest_wr_u64(a.rdx, mem)
+            hr_to_rax(S_OK)
+        }
+        4u32 => hr_to_rax(check_hrtf_format(a.r8, 1u16, a.r9)) // IsInputFormatSupported
+        5u32 => hr_to_rax(check_hrtf_format(a.r8, 2u16, a.r9)) // IsOutputFormatSupported
+        6u32 => hr_to_rax(S_OK) // Initialize
+        7u32 => { // Reset
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                hrtf_reset_state(mut o)
+                st.hrtfs.insert(e.id, move o)
+            }
+            0u64
+        }
+        8u32 => { // LockForProcess
+            let in_cnt = low_u32(a.rdx)
+            let p_in = a.r8
+            let out_cnt = low_u32(a.r9)
+            let p_out = a.arg(4u64)
+            if p_in == 0u64 || p_out == 0u64 { return hr_to_rax(E_POINTER) }
+            if in_cnt != 1u32 || out_cnt != 1u32 { return hr_to_rax(E_INVALIDARG) }
+            let in_fmt = guest_rd_u64(p_in) ?? 0u64
+            let out_fmt = guest_rd_u64(p_out) ?? 0u64
+            if check_hrtf_format(in_fmt, 1u16, 0u64) != S_OK { return hr_to_rax(XAPO_E_FORMAT_UNSUPPORTED) }
+            if check_hrtf_format(out_fmt, 2u16, 0u64) != S_OK { return hr_to_rax(XAPO_E_FORMAT_UNSUPPORTED) }
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                hrtf_reset_state(mut o)
+                o.locked = true
+                st.hrtfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => { // UnlockForProcess
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                o.locked = false
+                st.hrtfs.insert(e.id, move o)
+            }
+            0u64
+        }
+        10u32 => { // Process
+            let in_cnt = low_u32(a.rdx)
+            let p_in = a.r8
+            let out_cnt = low_u32(a.r9)
+            let p_out = a.arg(4u64)
+            let enabled = a.i32_arg(5u64) != 0i32
+            if in_cnt == 0u32 || out_cnt == 0u32 || p_in == 0u64 || p_out == 0u64 { return 0u64 }
+            let in_buf = guest_rd_u64(p_in) ?? 0u64
+            let in_flags = guest_rd_u32(p_in + 8u64) ?? 0u32
+            let frames_u32 = guest_rd_u32(p_in + 12u64) ?? 0u32
+            let out_buf = guest_rd_u64(p_out) ?? 0u64
+            let frames = frames_u32.to_u64()
+            let in_silent = in_flags == XAPO_BUFFER_SILENT
+            let out_valid = if frames == 0u64 || out_buf == 0u64 || (!in_silent && in_buf == 0u64) {
+                false
+            } else if !enabled {
+                for f in 0u64..frames {
+                    let v = if in_silent { 0.0f32 } else { guest_rd_f32(in_buf + f * 4u64) ?? 0.0f32 }
+                    let _ = guest_wr_f32(out_buf + f * 8u64, v)
+                    let _ = guest_wr_f32(out_buf + f * 8u64 + 4u64, v)
+                }
+                !in_silent
+            } else if st.hrtfs.remove(e.id) is .Some(o) {
+                let valid = hrtf_process_frames(mut o, in_buf, out_buf, frames, in_silent)
+                st.hrtfs.insert(e.id, move o)
+                valid
+            } else {
+                false
+            }
+            let _ = guest_wr_u32(p_out + 8u64, if out_valid { XAPO_BUFFER_VALID } else { XAPO_BUFFER_SILENT })
+            let _ = guest_wr_u32(p_out + 12u64, frames_u32)
+            0u64
+        }
+        11u32 | 12u32 => low_u32(a.rdx).to_u64()
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_hrtf_params_slot(
+    mut st: AudioDm3State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, a.rcx, KIND_HRTF) else {
+        if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
+        if slot == 1u32 || slot == 2u32 { return 0u64 }
+        return hr_to_rax(E_POINTER)
+    }
+    match slot {
+        0u32 => hr_to_rax(hrtf_qi(mut st, e.id, e.base, a.rdx, a.r8))
+        1u32 => hrtf_addref(mut st, e.id).to_u64()
+        2u32 => hrtf_release(mut st, e.id).to_u64()
+        3u32 => { // SetSourcePosition
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let x = guest_rd_f32(a.rdx) ?? std.f32.NAN
+            let y = guest_rd_f32(a.rdx + 4u64) ?? std.f32.NAN
+            let z = guest_rd_f32(a.rdx + 8u64) ?? std.f32.NAN
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                o.pos_x = x
+                o.pos_y = y
+                o.pos_z = z
+                st.hrtfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        4u32 => { // SetSourceOrientation
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let ori: [f32; 9] = [0.0f32; 9]
+            for i in 0u64..9u64 {
+                let v = guest_rd_f32(a.rdx + i * 4u64) ?? std.f32.NAN
+                if !std.f32.is_finite(v) { return hr_to_rax(E_INVALIDARG) }
+                ori[i] = v
+            }
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                o.ori = ori
+                st.hrtfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        5u32 => { // SetSourceGain(this, f32 gain in xmm1)
+            let gain = a.f32_arg(1u64)
+            if !f32_in_range(gain, HRTF_MIN_GAIN_LIMIT, HRTF_MAX_GAIN_LIMIT) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                o.source_gain_db = gain
+                st.hrtfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        6u32 => { // SetEnvironment
+            let env = low_u32(a.rdx)
+            if env > HRTF_ENV_OUTDOORS { return hr_to_rax(E_INVALIDARG) }
+            if st.hrtfs.remove(e.id) is .Some(o) {
+                o.environment = env
+                st.hrtfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn hrtf_create_apo_with_dataset(
+    mut st: AudioDm3State,
+    init_va: u64,
+    dataset_type: u32,
+    pp_xapo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_xapo == 0u64 { return E_POINTER }
+    write_null_out(pp_xapo)
+    if dataset_type > 2u32 { return E_INVALIDARG }
+    let decay_type = HRTF_DECAY_NATURAL
+    let max_gain = HRTF_MAX_GAIN_LIMIT
+    let min_gain = HRTF_MIN_GAIN_LIMIT
+    let unity_dist = HRTF_DEFAULT_UNITY_GAIN_DISTANCE
+    let cutoff_dist = std.f32.MAX
+    let dir_type = HRTF_DIRECTIVITY_OMNI
+    let dir_scaling = 0.0f32
+    let dir_order = 1.0f32
+    let dir_inner = 0.0f32
+    let dir_outer = std.f32.TAU
+    if init_va != 0u64 {
+        let p_decay = guest_rd_u64(init_va) ?? 0u64
+        let p_dir = guest_rd_u64(init_va + 8u64) ?? 0u64
+        if p_decay != 0u64 {
+            let dt = guest_rd_u32(p_decay) ?? 99u32
+            let mx = guest_rd_f32(p_decay + 4u64) ?? std.f32.NAN
+            let mn = guest_rd_f32(p_decay + 8u64) ?? std.f32.NAN
+            let ud = guest_rd_f32(p_decay + 12u64) ?? std.f32.NAN
+            let cd = guest_rd_f32(p_decay + 16u64) ?? std.f32.NAN
+            if dt > HRTF_DECAY_CUSTOM
+                || !std.f32.is_finite(mx) || !std.f32.is_finite(mn)
+                || !std.f32.is_finite(ud) || !std.f32.is_finite(cd)
+                || mn > mx || mx > HRTF_MAX_GAIN_LIMIT || mn < HRTF_MIN_GAIN_LIMIT
+                || ud < HRTF_MIN_UNITY_GAIN_DISTANCE || cd < HRTF_MIN_UNITY_GAIN_DISTANCE
+            {
+                return E_INVALIDARG
+            }
+            decay_type = dt
+            max_gain = mx
+            min_gain = mn
+            unity_dist = ud
+            cutoff_dist = cd
+        }
+        if p_dir != 0u64 {
+            let ty = guest_rd_u32(p_dir) ?? 99u32
+            let sc = guest_rd_f32(p_dir + 4u64) ?? std.f32.NAN
+            if !f32_in_range(sc, 0.0f32, 1.0f32) { return E_INVALIDARG }
+            if ty == HRTF_DIRECTIVITY_OMNI {
+                dir_type = HRTF_DIRECTIVITY_OMNI
+            } else if ty == HRTF_DIRECTIVITY_CARDIOID {
+                let ord = guest_rd_f32(p_dir + 8u64) ?? std.f32.NAN
+                if !std.f32.is_finite(ord) || ord <= 0.0f32 || ord > 32.0f32 { return E_INVALIDARG }
+                dir_type = HRTF_DIRECTIVITY_CARDIOID
+                dir_scaling = sc
+                dir_order = ord
+            } else if ty == HRTF_DIRECTIVITY_CONE {
+                let inn = guest_rd_f32(p_dir + 8u64) ?? std.f32.NAN
+                let out_a = guest_rd_f32(p_dir + 12u64) ?? std.f32.NAN
+                if !std.f32.is_finite(inn) || !std.f32.is_finite(out_a)
+                    || inn < 0.0f32 || out_a < inn || out_a > std.f32.TAU
+                {
+                    return E_INVALIDARG
+                }
+                dir_type = HRTF_DIRECTIVITY_CONE
+                dir_scaling = sc
+                dir_inner = inn
+                dir_outer = out_a
+            } else {
+                return E_INVALIDARG
+            }
+        }
+    }
+    let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 2] = [VT_HRTF_XAPO, VT_HRTF_PARAMS]
+    let .Some(base) = alloc_com_header(mut st, KIND_HRTF, id, views) else { return E_OUTOFMEMORY }
+    st.hrtfs.insert(id, HrtfObj {
+        refs: 1u32
+        base
+        dataset_type
+        decay_type
+        max_gain
+        min_gain
+        unity_dist
+        cutoff_dist
+        dir_type
+        dir_scaling
+        dir_order
+        dir_inner
+        dir_outer
+        pos_x: 0.0f32
+        pos_y: 0.0f32
+        pos_z: -1.0f32
+        ori: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        source_gain_db: 0.0f32
+        environment: HRTF_ENV_SMALL
+        locked: false
+        delay_buf: [0.0f32; 128]
+        write_pos: 0u64
+        lp_left: 0.0f32
+        lp_right: 0.0f32
+        refl_buf: []
+        refl_pos: 0u64
+    })
+    let _ = guest_wr_u64(pp_xapo, base)
+    S_OK
+}

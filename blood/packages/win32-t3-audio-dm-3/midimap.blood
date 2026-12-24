@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/midimap.rs.
+// Ported from Wine 11.23 dlls/midimap/ (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `midimap.dll`: Windows MIDI Mapper multimedia driver (`DriverProc`,
+/// `modMessage`, `modmCallback`).
+///
+/// Exact Win64 `pack(1)` layouts (`mmsystem.h` / `mmddk.h`):
+/// - `MIDIOUTCAPSW`: 84 bytes
+/// - `MIDIOPENDESC`: 42 bytes
+/// - `MIDIHDR`: `MIDIHDR_MIN_SIZE = 44` bytes (`offset_of!(dwOffset)`)
+namespace win32_t3_audio_dm_3
+
+pub const DRVM_INIT: u32 = 100u32
+pub const DRVM_EXIT: u32 = 101u32
+pub const DRVM_DISABLE: u32 = 102u32
+pub const DRVM_ENABLE: u32 = 103u32
+
+pub const MODM_GETNUMDEVS: u32 = 1u32
+pub const MODM_GETDEVCAPS: u32 = 2u32
+pub const MODM_OPEN: u32 = 3u32
+pub const MODM_CLOSE: u32 = 4u32
+pub const MODM_PREPARE: u32 = 5u32
+pub const MODM_UNPREPARE: u32 = 6u32
+pub const MODM_DATA: u32 = 7u32
+pub const MODM_LONGDATA: u32 = 8u32
+pub const MODM_RESET: u32 = 9u32
+pub const MODM_GETVOLUME: u32 = 10u32
+pub const MODM_SETVOLUME: u32 = 11u32
+pub const MODM_CACHEPATCHES: u32 = 12u32
+pub const MODM_CACHEDRUMPATCHES: u32 = 13u32
+
+pub const DRV_LOAD: u32 = 0x0001u32
+pub const DRV_ENABLE: u32 = 0x0002u32
+pub const DRV_OPEN: u32 = 0x0003u32
+pub const DRV_CLOSE: u32 = 0x0004u32
+pub const DRV_DISABLE: u32 = 0x0005u32
+pub const DRV_FREE: u32 = 0x0006u32
+pub const DRV_CONFIGURE: u32 = 0x0007u32
+pub const DRV_QUERYCONFIGURE: u32 = 0x0008u32
+pub const DRV_INSTALL: u32 = 0x0009u32
+pub const DRV_REMOVE: u32 = 0x000Au32
+pub const DRV_EXITSESSION: u32 = 0x000Bu32
+pub const DRV_POWER: u32 = 0x000Fu32
+pub const DRV_USER: u32 = 0x4000u32
+pub const DRVCNF_OK: i64 = 1i64
+pub const DRVCNF_RESTART: i64 = 2i64
+
+priv const MOD_MAPPER: u16 = 5u16
+priv const MIDICAPS_VOLUME: u32 = 0x0001u32
+priv const MIDICAPS_LRVOLUME: u32 = 0x0002u32
+priv const MIDICAPS_STREAM: u32 = 0x0008u32
+
+priv const MHDR_DONE: u32 = 0x0000_0001u32
+priv const MHDR_PREPARED: u32 = 0x0000_0002u32
+priv const MHDR_INQUEUE: u32 = 0x0000_0004u32
+
+priv const CALLBACK_TYPEMASK: u32 = 0x0007_0000u32
+priv const CALLBACK_NULL: u32 = 0x0000_0000u32
+priv const CALLBACK_WINDOW: u32 = 0x0001_0000u32
+priv const CALLBACK_FUNCTION: u32 = 0x0003_0000u32
+priv const CALLBACK_EVENT: u32 = 0x0005_0000u32
+
+priv const MOM_OPEN: u32 = 0x3C7u32
+priv const MOM_CLOSE: u32 = 0x3C8u32
+priv const MOM_DONE: u32 = 0x3C9u32
+
+pub const MIDIOUTCAPSW_SIZE: u64 = 84u64
+pub const MIDIHDR_MIN_SIZE: u64 = 44u64
+pub struct MidiMapInstance {
+    pub h_midi: u64
+    pub callback: u64
+    pub instance: u64
+    pub cb_type: u32
+    pub running_status: u8
+    pub channel_map: [u8; 16]
+    pub programs: [u8; 16]
+    pub volume: u32
+    pub short_msgs_sent: u64
+    pub sysex_bytes_sent: u64
+}
+
+priv fn midi_notify_client(
+    callback: u64,
+    cb_type: u32,
+    h_midi: u64,
+    msg: u32,
+    instance: u64,
+    param1: u64,
+    param2: u64,
+) needs { AudioDm3Host } {
+    if callback == 0u64 || cb_type == CALLBACK_NULL { return }
+    match cb_type {
+        CALLBACK_EVENT => {
+            let _ = AudioDm3Host.set_event(callback)
+        }
+        CALLBACK_FUNCTION => {
+            let _ = AudioDm3Host.call_guest(callback, h_midi, msg.to_u64(), instance, param1, param2)
+        }
+        CALLBACK_WINDOW => {
+            let _ = AudioDm3Host.post_message_w(callback, msg, h_midi, param1.cast_signed())
+        }
+        _ => {}
+    }
+}
+
+priv fn midi_mod_open(
+    mut st: AudioDm3State,
+    lp_user: u64,
+    lp_desc: u64,
+    flags: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if lp_user == 0u64 || lp_desc == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(h_midi) = guest_rd_u64(lp_desc) else { return MMSYSERR_INVALPARAM }
+    let .Some(callback) = guest_rd_u64(lp_desc + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(instance) = guest_rd_u64(lp_desc + 16u64) else { return MMSYSERR_INVALPARAM }
+    let cb_type = low_u32(flags) & CALLBACK_TYPEMASK
+    let .Some(id) = alloc_midi_id(mut st) else { return MMSYSERR_ERROR }
+    let inst = MidiMapInstance {
+        h_midi
+        callback
+        instance
+        cb_type
+        running_status: 0u8
+        channel_map: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+        programs: [0u8; 16]
+        volume: st.midi_global_volume
+        short_msgs_sent: 0u64
+        sysex_bytes_sent: 0u64
+    }
+    if !guest_wr_u64(lp_user, id) { return MMSYSERR_INVALPARAM }
+    st.midi_instances.insert(id, move inst)
+    midi_notify_client(callback, cb_type, h_midi, MOM_OPEN, instance, 0u64, 0u64)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_close(mut st: AudioDm3State, user: u64) -> u32 needs { AudioDm3Host } {
+    let .Some(inst) = st.midi_instances.remove(user) else { return MMSYSERR_ERROR }
+    midi_notify_client(inst.callback, inst.cb_type, inst.h_midi, MOM_CLOSE, inst.instance, 0u64, 0u64)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_data(mut st: AudioDm3State, user: u64, raw_msg: u64) -> u32 {
+    let .Some(inst) = st.midi_instances.remove(user) else { return MMSYSERR_ERROR }
+    let msg = raw_msg
+    let status = (msg & 0xFFu64).to_u8()
+    if status < 0x80u8 {
+        if inst.running_status == 0u8 {
+            st.midi_instances.insert(user, move inst)
+            return MMSYSERR_NOERROR
+        }
+        status = inst.running_status
+        msg = ((msg & 0xFFFFu64) << 8u64) | status.to_u64()
+    }
+    let chn = (status & 0x0Fu8).to_u64()
+    match status & 0xF0u8 {
+        0x80u8 | 0x90u8 | 0xA0u8 | 0xB0u8 | 0xC0u8 | 0xD0u8 | 0xE0u8 => {
+            let mapped = (inst.channel_map[chn] & 0x0Fu8).to_u64()
+            if (status & 0xF0u8) == 0xC0u8 {
+                inst.programs[mapped] = ((msg >> 8u64) & 0x7Fu64).to_u8()
+            }
+            inst.running_status = status
+            inst.short_msgs_sent = sat_add_u64(inst.short_msgs_sent, 1u64)
+        }
+        0xF0u8 => {
+            if status <= 0xF7u8 {
+                inst.running_status = 0u8
+            }
+            inst.short_msgs_sent = sat_add_u64(inst.short_msgs_sent, 1u64)
+        }
+        _ => {}
+    }
+    st.midi_instances.insert(user, move inst)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_prepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.midi_instances.contains(user) { return MMSYSERR_ERROR }
+    if lp_hdr == 0u64 || size < MIDIHDR_MIN_SIZE { return MMSYSERR_INVALPARAM }
+    let .Some(lp_data) = guest_rd_u64(lp_hdr) else { return MMSYSERR_INVALPARAM }
+    if lp_data == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(flags) = guest_rd_u32(lp_hdr + 24u64) else { return MMSYSERR_INVALPARAM }
+    if (flags & MHDR_PREPARED) == 0u32 {
+        let next = (flags | MHDR_PREPARED) & ((MHDR_DONE | MHDR_INQUEUE) ^ 0xFFFF_FFFFu32)
+        let _ = guest_wr_u32(lp_hdr + 24u64, next)
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_unprepare(st: AudioDm3State, user: u64, lp_hdr: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.midi_instances.contains(user) { return MMSYSERR_ERROR }
+    if lp_hdr == 0u64 || size < MIDIHDR_MIN_SIZE { return MMSYSERR_INVALPARAM }
+    let .Some(lp_data) = guest_rd_u64(lp_hdr) else { return MMSYSERR_INVALPARAM }
+    if lp_data == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(flags) = guest_rd_u32(lp_hdr + 24u64) else { return MMSYSERR_INVALPARAM }
+    if (flags & MHDR_PREPARED) == 0u32 { return MMSYSERR_NOERROR }
+    if (flags & MHDR_INQUEUE) != 0u32 { return MIDIERR_STILLPLAYING }
+    let _ = guest_wr_u32(lp_hdr + 24u64, flags & (MHDR_PREPARED ^ 0xFFFF_FFFFu32))
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_long_data(
+    mut st: AudioDm3State,
+    user: u64,
+    lp_hdr: u64,
+    size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if lp_hdr == 0u64 || size < MIDIHDR_MIN_SIZE { return MMSYSERR_INVALPARAM }
+    let .Some(flags) = guest_rd_u32(lp_hdr + 24u64) else { return MMSYSERR_INVALPARAM }
+    if (flags & MHDR_PREPARED) == 0u32 { return MIDIERR_UNPREPARED }
+    if (flags & MHDR_INQUEUE) != 0u32 { return MIDIERR_STILLPLAYING }
+    let .Some(buf_len) = guest_rd_u32(lp_hdr + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(inst) = st.midi_instances.remove(user) else { return MMSYSERR_ERROR }
+    let cb = inst.callback
+    let cb_type = inst.cb_type
+    let h_midi = inst.h_midi
+    let dw_inst = inst.instance
+    inst.running_status = 0u8
+    inst.sysex_bytes_sent = sat_add_u64(inst.sysex_bytes_sent, buf_len.to_u64())
+    st.midi_instances.insert(user, move inst)
+    let _ = guest_wr_u32(lp_hdr + 24u64, (flags & (MHDR_INQUEUE ^ 0xFFFF_FFFFu32)) | MHDR_DONE)
+    midi_notify_client(cb, cb_type, h_midi, MOM_DONE, dw_inst, lp_hdr, 0u64)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_reset(mut st: AudioDm3State, user: u64) -> u32 {
+    let .Some(inst) = st.midi_instances.remove(user) else { return MMSYSERR_ERROR }
+    inst.running_status = 0u8
+    st.midi_instances.insert(user, move inst)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_get_dev_caps(dev_id: u32, lp_caps: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_caps == 0u64 { return MMSYSERR_INVALPARAM }
+    if dev_id > 0u32 && dev_id != std.u32.MAX { return MMSYSERR_BADDEVICEID }
+    let buf: Vec<u8> = Vec.with_capacity(MIDIOUTCAPSW_SIZE)
+    buf.resize_u8(MIDIOUTCAPSW_SIZE, 0u8)
+    put_u16_le(mut buf, 0u64, 0x00FFu16)
+    put_u16_le(mut buf, 2u64, 0x0001u16)
+    put_u32_le(mut buf, 4u64, 0x0100u32)
+    put_wide_fixed_buf(mut buf, 8u64, 32u64, "Microsoft MIDI Mapper")
+    put_u16_le(mut buf, 72u64, MOD_MAPPER)
+    put_u16_le(mut buf, 78u64, 0xFFFFu16)
+    put_u32_le(mut buf, 80u64, MIDICAPS_VOLUME | MIDICAPS_LRVOLUME | MIDICAPS_STREAM)
+    let n = min_u64(size, MIDIOUTCAPSW_SIZE)
+    if n > 0u64 {
+        let part = buf.slice(0u64, n)
+        if !guest_write_slice(lp_caps, part.view_of()) { return MMSYSERR_INVALPARAM }
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_get_volume(st: AudioDm3State, user: u64, lp_vol: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_vol == 0u64 { return MMSYSERR_INVALPARAM }
+    let vol = match st.midi_instances.get_view(user) {
+        .Some(inst) => inst.volume
+        .None => st.midi_global_volume
+    }
+    let _ = guest_wr_u32(lp_vol, vol)
+    MMSYSERR_NOERROR
+}
+
+priv fn midi_mod_set_volume(mut st: AudioDm3State, user: u64, vol: u32) -> u32 {
+    st.midi_global_volume = vol
+    if st.midi_instances.remove(user) is .Some(inst) {
+        inst.volume = vol
+        st.midi_instances.insert(user, move inst)
+    }
+    MMSYSERR_NOERROR
+}
+
+pub fn midimap_mod_message(
+    mut st: AudioDm3State,
+    w_dev_id: u32,
+    w_msg: u32,
+    dw_user: u64,
+    dw_param1: u64,
+    dw_param2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    match w_msg {
+        DRVM_INIT => {
+            let was = st.midi_drv_initialized
+            st.midi_drv_initialized = true
+            if was { 0u32 } else { 1u32 }
+        }
+        DRVM_EXIT => {
+            let was = st.midi_drv_initialized
+            st.midi_drv_initialized = false
+            if was { 1u32 } else { 0u32 }
+        }
+        DRVM_ENABLE | DRVM_DISABLE => 0u32
+        MODM_GETNUMDEVS => 1u32
+        MODM_GETDEVCAPS => midi_mod_get_dev_caps(w_dev_id, dw_param1, dw_param2)
+        MODM_OPEN => midi_mod_open(mut st, dw_user, dw_param1, dw_param2)
+        MODM_CLOSE => midi_mod_close(mut st, dw_user)
+        MODM_DATA => midi_mod_data(mut st, dw_user, dw_param1)
+        MODM_LONGDATA => midi_mod_long_data(mut st, dw_user, dw_param1, dw_param2)
+        MODM_PREPARE => midi_mod_prepare(st, dw_user, dw_param1, dw_param2)
+        MODM_UNPREPARE => midi_mod_unprepare(st, dw_user, dw_param1, dw_param2)
+        MODM_RESET => midi_mod_reset(mut st, dw_user)
+        MODM_GETVOLUME => midi_mod_get_volume(st, dw_user, dw_param1)
+        MODM_SETVOLUME => midi_mod_set_volume(mut st, dw_user, low_u32(dw_param1))
+        MODM_CACHEPATCHES | MODM_CACHEDRUMPATCHES => MMSYSERR_NOERROR
+        _ => MMSYSERR_NOTSUPPORTED
+    }
+}
+
+pub fn midimap_driver_proc(
+    _dw_dev_id: u64,
+    _h_driv: u64,
+    w_msg: u32,
+    _l_param1: i64,
+    _l_param2: i64,
+) -> i64 {
+    match w_msg {
+        DRV_LOAD | DRV_FREE | DRV_OPEN | DRV_CLOSE | DRV_ENABLE | DRV_DISABLE
+        | DRV_QUERYCONFIGURE | DRV_CONFIGURE => 1i64
+        DRV_INSTALL | DRV_REMOVE => DRVCNF_RESTART
+        _ => 0i64
+    }
+}
+
+pub fn midimap_modm_callback(
+    _h_midi: u64,
+    _w_msg: u32,
+    _dw_instance: u64,
+    _dw_param1: u64,
+    _dw_param2: u64,
+) {}

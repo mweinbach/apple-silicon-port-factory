@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/l3codeca_acm.rs,
+// crates/win32-rt/src/misc/imaadp32_acm/acm_drv.rs, and
+// crates/win32-rt/src/misc/mp3dmod.rs (parse_mpeg_frame_header).
+// Ported from Wine 11.23 dlls/l3codeca.acm/, dlls/mp3dmod/, include/msacmdrv.h,
+// and include/mmreg.h (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `l3codeca_acm.dll` (PE import `l3codeca.acm`): Fraunhofer IIS MPEG Layer-3
+/// ACM codec driver (`DriverProc`).
+///
+/// Decodes MPEG frames via `AudioDm3Host.decode_mp3_packet_pcm16`. When no host
+/// decoder is attached, `ACMDM_STREAM_CONVERT` restores unconsumed input,
+/// zeroes `cbSrcLengthUsed`/`cbDstLengthUsed`, and returns `ACMERR_NOTPOSSIBLE`.
+namespace win32_t3_audio_dm_3
+
+pub const ACMDM_BASE: u32 = DRV_USER + 0x2000u32
+pub const ACMDM_DRIVER_NOTIFY: u32 = ACMDM_BASE + 1u32
+pub const ACMDM_DRIVER_DETAILS: u32 = ACMDM_BASE + 10u32
+pub const ACMDM_DRIVER_ABOUT: u32 = ACMDM_BASE + 11u32
+pub const ACMDM_HARDWARE_WAVE_CAPS_INPUT: u32 = ACMDM_BASE + 20u32
+pub const ACMDM_HARDWARE_WAVE_CAPS_OUTPUT: u32 = ACMDM_BASE + 21u32
+pub const ACMDM_FORMATTAG_DETAILS: u32 = ACMDM_BASE + 25u32
+pub const ACMDM_FORMAT_DETAILS: u32 = ACMDM_BASE + 26u32
+pub const ACMDM_FORMAT_SUGGEST: u32 = ACMDM_BASE + 27u32
+pub const ACMDM_FILTERTAG_DETAILS: u32 = ACMDM_BASE + 50u32
+pub const ACMDM_FILTER_DETAILS: u32 = ACMDM_BASE + 51u32
+pub const ACMDM_STREAM_OPEN: u32 = ACMDM_BASE + 76u32
+pub const ACMDM_STREAM_CLOSE: u32 = ACMDM_BASE + 77u32
+pub const ACMDM_STREAM_SIZE: u32 = ACMDM_BASE + 78u32
+pub const ACMDM_STREAM_CONVERT: u32 = ACMDM_BASE + 79u32
+pub const ACMDM_STREAM_RESET: u32 = ACMDM_BASE + 80u32
+pub const ACMDM_STREAM_PREPARE: u32 = ACMDM_BASE + 81u32
+pub const ACMDM_STREAM_UNPREPARE: u32 = ACMDM_BASE + 82u32
+
+priv const MM_FRAUNHOFER_IIS: u16 = 0x00ACu16
+priv const MM_FHGIIS_MPEGLAYER3_DECODE: u16 = 0x0009u16
+priv const MPEGLAYER3_WFX_SIZE: u32 = 30u32
+priv const MPEG1_WFX_SIZE: u32 = 40u32
+priv const MPEGLAYER3_WFX_EXTRA_BYTES: u16 = 12u16
+priv const MPEGLAYER3_ID_MPEG: u16 = 1u16
+
+priv const ACMDRIVERDETAILSW_SIZE: u64 = 1804u64
+priv const ACM_FCCTYPE_AUDIOCODEC: u32 = 0x6364_7561u32 // 'audc'
+
+priv const ACM_FORMATTAGDETAILSF_INDEX: u32 = 0u32
+priv const ACM_FORMATTAGDETAILSF_FORMATTAG: u32 = 1u32
+priv const ACM_FORMATTAGDETAILSF_LARGESTSIZE: u32 = 2u32
+priv const ACM_FORMATDETAILSF_INDEX: u32 = 0u32
+priv const ACM_FORMATDETAILSF_FORMAT: u32 = 1u32
+
+priv const ACM_FORMATSUGGESTF_WFORMATTAG: u32 = 0x0001_0000u32
+priv const ACM_FORMATSUGGESTF_NCHANNELS: u32 = 0x0002_0000u32
+priv const ACM_FORMATSUGGESTF_NSAMPLESPERSEC: u32 = 0x0004_0000u32
+priv const ACM_FORMATSUGGESTF_WBITSPERSAMPLE: u32 = 0x0008_0000u32
+
+priv const ACM_STREAMOPENF_QUERY: u32 = 0x0000_0001u32
+priv const ACM_STREAMOPENF_ASYNC: u32 = 0x0000_0002u32
+priv const ACM_STREAMSIZEF_SOURCE: u32 = 0x0000_0000u32
+priv const ACM_STREAMSIZEF_DESTINATION: u32 = 0x0000_0001u32
+priv const ACM_STREAMSIZEF_QUERYMASK: u32 = 0x0000_000Fu32
+priv const ACM_STREAMCONVERTF_START: u32 = 0x0000_0010u32
+
+@derive(Copy)
+priv struct L3StdFmt {
+    channels: u16
+    bits: u16
+    rate: u32
+}
+
+priv const L3_PCM_FORMATS: [L3StdFmt; 36] = [
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 8000u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 8000u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 8000u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 8000u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 11025u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 11025u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 11025u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 11025u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 12000u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 12000u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 12000u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 12000u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 16000u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 16000u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 16000u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 16000u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 22050u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 22050u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 22050u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 22050u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 24000u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 24000u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 24000u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 24000u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 32000u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 32000u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 32000u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 32000u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 44100u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 44100u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 44100u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 44100u32 },
+    L3StdFmt { channels: 1u16, bits: 8u16, rate: 48000u32 },
+    L3StdFmt { channels: 2u16, bits: 8u16, rate: 48000u32 },
+    L3StdFmt { channels: 1u16, bits: 16u16, rate: 48000u32 },
+    L3StdFmt { channels: 2u16, bits: 16u16, rate: 48000u32 },
+]
+
+priv const L3_MPEG3_FORMATS: [L3StdFmt; 18] = [
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 8000u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 8000u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 11025u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 11025u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 12000u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 12000u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 16000u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 16000u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 22050u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 22050u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 24000u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 24000u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 32000u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 32000u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 44100u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 44100u32 },
+    L3StdFmt { channels: 1u16, bits: 0u16, rate: 48000u32 },
+    L3StdFmt { channels: 2u16, bits: 0u16, rate: 48000u32 },
+]
+
+@derive(Copy, Default)
+pub struct WfxParsed {
+    pub tag: u16 = 0u16
+    pub channels: u16 = 0u16
+    pub sample_rate: u32 = 0u32
+    pub avg_bytes_per_sec: u32 = 0u32
+    pub block_align: u16 = 0u16
+    pub bits_per_sample: u16 = 0u16
+    pub cb_size: u16 = 0u16
+}
+
+pub fn read_wfx_safe(addr: u64) -> Option<WfxParsed> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Some(tag) = guest_rd_u16(addr) else { return .None }
+    let .Some(channels) = guest_rd_u16(addr + 2u64) else { return .None }
+    let .Some(sample_rate) = guest_rd_u32(addr + 4u64) else { return .None }
+    let .Some(avg_bytes_per_sec) = guest_rd_u32(addr + 8u64) else { return .None }
+    let .Some(block_align) = guest_rd_u16(addr + 12u64) else { return .None }
+    let .Some(bits_per_sample) = guest_rd_u16(addr + 14u64) else { return .None }
+    let cb_size = if tag == WAVE_FORMAT_PCM {
+        0u16
+    } else {
+        guest_rd_u16(addr + 16u64) ?? 0u16
+    }
+    .Some(WfxParsed { tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, cb_size })
+}
+
+pub fn read_wfx_bounded(addr: u64, cb_bytes: u32) -> Option<WfxParsed> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || cb_bytes < 16u32 { return .None }
+    let .Some(tag) = guest_rd_u16(addr) else { return .None }
+    let .Some(channels) = guest_rd_u16(addr + 2u64) else { return .None }
+    let .Some(sample_rate) = guest_rd_u32(addr + 4u64) else { return .None }
+    let .Some(avg_bytes_per_sec) = guest_rd_u32(addr + 8u64) else { return .None }
+    let .Some(block_align) = guest_rd_u16(addr + 12u64) else { return .None }
+    let .Some(bits_per_sample) = guest_rd_u16(addr + 14u64) else { return .None }
+    let cb_size = if tag == WAVE_FORMAT_PCM || cb_bytes < 18u32 {
+        0u16
+    } else {
+        guest_rd_u16(addr + 16u64) ?? 0u16
+    }
+    .Some(WfxParsed { tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, cb_size })
+}
+
+pub fn write_pcm_wfx(addr: u64, channels: u16, rate: u32, bits: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let ba = channels * (bits / 8u16)
+    let avg = min_u64(sat_mul_u64(rate.to_u64(), ba.to_u64()), std.u32.MAX.to_u64()).to_u32()
+    let buf: Vec<u8> = Vec.with_capacity(16u64)
+    buf.resize_u8(16u64, 0u8)
+    put_u16_le(mut buf, 0u64, WAVE_FORMAT_PCM)
+    put_u16_le(mut buf, 2u64, channels)
+    put_u32_le(mut buf, 4u64, rate)
+    put_u32_le(mut buf, 8u64, avg)
+    put_u16_le(mut buf, 12u64, ba)
+    put_u16_le(mut buf, 14u64, bits)
+    guest_write_slice(addr, buf.view_of())
+}
+pub struct Mp3StreamState {
+    pub channels: u32
+    pub pending_in: Vec<u8>
+    pub pending_out: Vec<u8>
+    pub pending_out_pos: u64
+}
+
+priv fn l3_get_format_index(wfx: WfxParsed) -> Option<u32> {
+    if wfx.tag == WAVE_FORMAT_PCM {
+        for i in 0u64..36u64 {
+            let f = L3_PCM_FORMATS[i]
+            if wfx.channels == f.channels && wfx.sample_rate == f.rate && wfx.bits_per_sample == f.bits {
+                return .Some(i.to_u32())
+            }
+        }
+    } else if wfx.tag == WAVE_FORMAT_MPEG || wfx.tag == WAVE_FORMAT_MPEGLAYER3 {
+        for i in 0u64..18u64 {
+            let f = L3_MPEG3_FORMATS[i]
+            if wfx.channels == f.channels && wfx.sample_rate == f.rate {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct MpegFrameHeader {
+    pub sample_rate: u32
+    pub channels: u32
+    pub bitrate_kbps: u32
+    pub frame_bytes: u64
+    pub samples_per_frame: u64
+}
+
+priv const SR_V1: [u32; 3] = [44100u32, 48000u32, 32000u32]
+priv const SR_V2: [u32; 3] = [22050u32, 24000u32, 16000u32]
+priv const SR_V25: [u32; 3] = [11025u32, 12000u32, 8000u32]
+priv const BR_V1_L1: [u32; 16] = [0u32, 32u32, 64u32, 96u32, 128u32, 160u32, 192u32, 224u32, 256u32, 288u32, 320u32, 352u32, 384u32, 416u32, 448u32, 0u32]
+priv const BR_V1_L2: [u32; 16] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 384u32, 0u32]
+priv const BR_V1_L3: [u32; 16] = [0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 0u32]
+priv const BR_V2_L1: [u32; 16] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 176u32, 192u32, 224u32, 256u32, 0u32]
+priv const BR_V2_L23: [u32; 16] = [0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 0u32]
+
+/// Parse an MPEG-1/2/2.5 Layer I/II/III frame header at `off` in `data`.
+pub fn parse_mpeg_frame_header(data: [u8], off: u64) -> Option<MpegFrameHeader> {
+    if off + 4u64 > data.len() { return .None }
+    let hdr = std.bytes.load_u32_be(data, off)
+    if (hdr & 0xFFE0_0000u32) != 0xFFE0_0000u32 { return .None }
+    let ver = (hdr >> 19u32) & 3u32
+    let layer = (hdr >> 17u32) & 3u32
+    let br_idx = ((hdr >> 12u32) & 0x0Fu32).to_u64()
+    let sr_idx = ((hdr >> 10u32) & 3u32).to_u64()
+    let pad = ((hdr >> 9u32) & 1u32).to_u64()
+    let ch_mode = (hdr >> 6u32) & 3u32
+    if ver == 1u32 || layer == 0u32 || br_idx == 0u64 || br_idx == 15u64 || sr_idx == 3u64 {
+        return .None
+    }
+    let sr = match ver {
+        3u32 => SR_V1[sr_idx]
+        2u32 => SR_V2[sr_idx]
+        _ => SR_V25[sr_idx]
+    }
+    let is_v1 = ver == 3u32
+    let br = if is_v1 && layer == 3u32 { BR_V1_L1[br_idx] }
+        else if is_v1 && layer == 2u32 { BR_V1_L2[br_idx] }
+        else if is_v1 && layer == 1u32 { BR_V1_L3[br_idx] }
+        else if layer == 3u32 { BR_V2_L1[br_idx] }
+        else { BR_V2_L23[br_idx] }
+    if br == 0u32 { return .None }
+    let br_u64 = br.to_u64()
+    let sr_u64 = sr.to_u64()
+    let (spf, fbytes) = if layer == 3u32 {
+        (384u64, ((12u64 * br_u64 * 1000u64) / sr_u64 + pad) * 4u64)
+    } else if layer == 2u32 || is_v1 {
+        (1152u64, (144u64 * br_u64 * 1000u64) / sr_u64 + pad)
+    } else {
+        (576u64, (72u64 * br_u64 * 1000u64) / sr_u64 + pad)
+    }
+    .Some(MpegFrameHeader {
+        sample_rate: sr
+        channels: if ch_mode == 3u32 { 1u32 } else { 2u32 }
+        bitrate_kbps: br
+        frame_bytes: fbytes
+        samples_per_frame: spf
+    })
+}
+
+priv fn l3_fill_driver_details_w(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if padd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(req_sz) = guest_rd_u32(padd) else { return MMSYSERR_INVALPARAM }
+    if req_sz != 0u32 && req_sz < 4u32 { return MMSYSERR_INVALPARAM }
+    let copy_len = if req_sz == 0u32 { ACMDRIVERDETAILSW_SIZE } else { min_u64(req_sz.to_u64(), ACMDRIVERDETAILSW_SIZE) }
+    let buf: Vec<u8> = Vec.with_capacity(ACMDRIVERDETAILSW_SIZE)
+    buf.resize_u8(ACMDRIVERDETAILSW_SIZE, 0u8)
+    put_u32_le(mut buf, 0u64, copy_len.to_u32())
+    put_u32_le(mut buf, 4u64, ACM_FCCTYPE_AUDIOCODEC)
+    put_u32_le(mut buf, 8u64, 0u32)
+    put_u16_le(mut buf, 12u64, MM_FRAUNHOFER_IIS)
+    put_u16_le(mut buf, 14u64, MM_FHGIIS_MPEGLAYER3_DECODE)
+    put_u32_le(mut buf, 16u64, 0x0100_0000u32)
+    put_u32_le(mut buf, 20u64, 0x0100_0000u32)
+    put_u32_le(mut buf, 24u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    put_u32_le(mut buf, 28u64, 3u32)
+    put_u32_le(mut buf, 32u64, 0u32)
+    put_wide_fixed_buf(mut buf, 44u64, 32u64, "MPEG Layer-3 Codec")
+    put_wide_fixed_buf(mut buf, 108u64, 128u64, "Fraunhofer IIS MPEG Layer-3 Codec")
+    put_wide_fixed_buf(mut buf, 364u64, 80u64, "Builtin ACM Audio Codec")
+    put_wide_fixed_buf(mut buf, 524u64, 128u64, "LGPL-2.1-or-later")
+    let part = buf.slice(0u64, copy_len)
+    if !guest_write_slice(padd, part.view_of()) { return MMSYSERR_INVALPARAM }
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if paftd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cur_idx) = guest_rd_u32(paftd + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cur_tag_u32) = guest_rd_u32(paftd + 8u64) else { return MMSYSERR_INVALPARAM }
+    let cur_tag = (cur_tag_u32 & 0xFFFFu32).to_u16()
+    let idx = match dw_query {
+        ACM_FORMATTAGDETAILSF_INDEX => {
+            if cur_idx > 2u32 { return ACMERR_NOTPOSSIBLE }
+            cur_idx
+        }
+        ACM_FORMATTAGDETAILSF_LARGESTSIZE => match cur_tag {
+            WAVE_FORMAT_UNKNOWN | WAVE_FORMAT_MPEG => 2u32
+            WAVE_FORMAT_PCM => 0u32
+            WAVE_FORMAT_MPEGLAYER3 => 1u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        ACM_FORMATTAGDETAILSF_FORMATTAG => match cur_tag {
+            WAVE_FORMAT_PCM => 0u32
+            WAVE_FORMAT_MPEGLAYER3 => 1u32
+            WAVE_FORMAT_MPEG => 2u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    let _ = guest_wr_u32(paftd + 4u64, idx)
+    let _ = guest_wr_u32(paftd + 16u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    if idx == 0u32 {
+        let _ = guest_wr_u32(paftd + 8u64, WAVE_FORMAT_PCM.to_u32())
+        let _ = guest_wr_u32(paftd + 12u64, 16u32)
+        let _ = guest_wr_u32(paftd + 20u64, 36u32)
+        let _ = write_wide_fixed_guest(paftd + 24u64, 48u64, "PCM")
+    } else if idx == 1u32 {
+        let _ = guest_wr_u32(paftd + 8u64, WAVE_FORMAT_MPEGLAYER3.to_u32())
+        let _ = guest_wr_u32(paftd + 12u64, MPEGLAYER3_WFX_SIZE)
+        let _ = guest_wr_u32(paftd + 20u64, 0u32)
+        let _ = write_wide_fixed_guest(paftd + 24u64, 48u64, "MPeg3")
+    } else {
+        let _ = guest_wr_u32(paftd + 8u64, WAVE_FORMAT_MPEG.to_u32())
+        let _ = guest_wr_u32(paftd + 12u64, MPEG1_WFX_SIZE)
+        let _ = guest_wr_u32(paftd + 20u64, 0u32)
+        let _ = write_wide_fixed_guest(paftd + 24u64, 48u64, "MPeg")
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pafd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(fmt_idx) = guest_rd_u32(pafd + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fmt_tag_u32) = guest_rd_u32(pafd + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx) = guest_rd_u64(pafd + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx) = guest_rd_u32(pafd + 24u64) else { return MMSYSERR_INVALPARAM }
+    if pwfx == 0u64 { return MMSYSERR_INVALPARAM }
+    match dw_query {
+        ACM_FORMATDETAILSF_FORMAT => {
+            let .Some(wfx) = read_wfx_bounded(pwfx, cbwfx) else { return ACMERR_NOTPOSSIBLE }
+            if l3_get_format_index(wfx).is_none() { return ACMERR_NOTPOSSIBLE }
+        }
+        ACM_FORMATDETAILSF_INDEX => match (fmt_tag_u32 & 0xFFFFu32).to_u16() {
+            WAVE_FORMAT_PCM => {
+                if cbwfx < 16u32 || fmt_idx >= 36u32 { return ACMERR_NOTPOSSIBLE }
+                let f = L3_PCM_FORMATS[fmt_idx.to_u64()]
+                if !write_pcm_wfx(pwfx, f.channels, f.rate, f.bits) { return MMSYSERR_INVALPARAM }
+            }
+            WAVE_FORMAT_MPEGLAYER3 | WAVE_FORMAT_MPEG => return ACMERR_NOTPOSSIBLE
+            _ => return MMSYSERR_INVALPARAM
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    let _ = guest_wr_u32(pafd + 12u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    let _ = guest_zero(pafd + 28u64, 256u64)
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if padfs == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_suggest) = guest_rd_u32(padfs + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx_src) = guest_rd_u64(padfs + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx_src) = guest_rd_u32(padfs + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx_dst) = guest_rd_u64(padfs + 24u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx_dst) = guest_rd_u32(padfs + 32u64) else { return MMSYSERR_INVALPARAM }
+    if pwfx_src == 0u64 || pwfx_dst == 0u64 || cbwfx_src < 16u32 || cbwfx_dst < 16u32 {
+        return ACMERR_NOTPOSSIBLE
+    }
+    let .Some(src) = read_wfx_bounded(pwfx_src, cbwfx_src) else { return ACMERR_NOTPOSSIBLE }
+    if l3_get_format_index(src).is_none() { return ACMERR_NOTPOSSIBLE }
+    let dst_cur = read_wfx_bounded(pwfx_dst, cbwfx_dst) ?? WfxParsed.default()
+    let dst_ch = if (fdw_suggest & ACM_FORMATSUGGESTF_NCHANNELS) != 0u32 { dst_cur.channels } else { src.channels }
+    let dst_rate = if (fdw_suggest & ACM_FORMATSUGGESTF_NSAMPLESPERSEC) != 0u32 { dst_cur.sample_rate } else { src.sample_rate }
+    let dst_bits = if (fdw_suggest & ACM_FORMATSUGGESTF_WBITSPERSAMPLE) != 0u32 { dst_cur.bits_per_sample } else { 16u16 }
+    let dst_tag = if (fdw_suggest & ACM_FORMATSUGGESTF_WFORMATTAG) != 0u32 {
+        dst_cur.tag
+    } else if src.tag == WAVE_FORMAT_PCM {
+        return ACMERR_NOTPOSSIBLE
+    } else {
+        WAVE_FORMAT_PCM
+    }
+    if dst_tag != WAVE_FORMAT_PCM || dst_ch != src.channels || dst_rate != src.sample_rate {
+        return ACMERR_NOTPOSSIBLE
+    }
+    let check = WfxParsed {
+        tag: WAVE_FORMAT_PCM
+        channels: dst_ch
+        sample_rate: dst_rate
+        avg_bytes_per_sec: 0u32
+        block_align: dst_ch * (dst_bits / 8u16)
+        bits_per_sample: dst_bits
+        cb_size: 0u16
+    }
+    if l3_get_format_index(check).is_none() { return ACMERR_NOTPOSSIBLE }
+    if !write_pcm_wfx(pwfx_dst, dst_ch, dst_rate, dst_bits) { return MMSYSERR_INVALPARAM }
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_stream_open(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx_src) = guest_rd_u64(adsi + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx_dst) = guest_rd_u64(adsi + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_open) = guest_rd_u32(adsi + 48u64) else { return MMSYSERR_INVALPARAM }
+    if (fdw_open & ACM_STREAMOPENF_ASYNC) != 0u32 { return ACMERR_NOTPOSSIBLE }
+    let .Some(src) = read_wfx_safe(pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = read_wfx_safe(pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    if l3_get_format_index(src).is_none() || l3_get_format_index(dst).is_none() {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if dst.tag != WAVE_FORMAT_PCM { return MMSYSERR_NOTSUPPORTED }
+    if src.tag != WAVE_FORMAT_MPEGLAYER3 && src.tag != WAVE_FORMAT_MPEG {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    if src.tag == WAVE_FORMAT_MPEGLAYER3 {
+        if src.cb_size < MPEGLAYER3_WFX_EXTRA_BYTES { return ACMERR_NOTPOSSIBLE }
+        let .Some(w_id) = guest_rd_u16(pwfx_src + 18u64) else { return ACMERR_NOTPOSSIBLE }
+        if w_id != MPEGLAYER3_ID_MPEG { return ACMERR_NOTPOSSIBLE }
+    }
+    if src.sample_rate != dst.sample_rate || src.channels != dst.channels || dst.bits_per_sample != 16u16 {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    if (fdw_open & ACM_STREAMOPENF_QUERY) != 0u32 { return MMSYSERR_NOERROR }
+    let .Some(id) = alloc_id(mut st) else { return MMSYSERR_ERROR }
+    let ch = if dst.channels == 0u16 { 1u32 } else { dst.channels.to_u32() }
+    st.mp3_streams.insert(id, Mp3StreamState { channels: ch, pending_in: [], pending_out: [], pending_out_pos: 0u64 })
+    let _ = guest_wr_u64(adsi + 56u64, id.to_u64())
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_stream_close(mut st: AudioDm3State, adsi: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(dw_driver) = guest_rd_u64(adsi + 56u64) else { return MMSYSERR_INVALPARAM }
+    if dw_driver != 0u64 && dw_driver <= std.u32.MAX.to_u64() {
+        let _ = st.mp3_streams.remove(dw_driver.to_u32())
+        let _ = guest_wr_u64(adsi + 56u64, 0u64)
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_stream_size(adsi: u64, adss: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi == 0u64 || adss == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx_src) = guest_rd_u64(adsi + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx_dst) = guest_rd_u64(adsi + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_size) = guest_rd_u32(adss + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_rd_u32(adss + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_rd_u32(adss + 12u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(src) = read_wfx_safe(pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = read_wfx_safe(pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    let src_mpeg = src.tag == WAVE_FORMAT_MPEGLAYER3 || src.tag == WAVE_FORMAT_MPEG
+    let dst_mpeg = dst.tag == WAVE_FORMAT_MPEGLAYER3 || dst.tag == WAVE_FORMAT_MPEG
+    let out_src = cb_src
+    let out_dst = cb_dst
+    match fdw_size & ACM_STREAMSIZEF_QUERYMASK {
+        ACM_STREAMSIZEF_DESTINATION => {
+            if src_mpeg && dst.tag == WAVE_FORMAT_PCM {
+                let pcm_frame = sat_mul_u64(dst.block_align.to_u64(), 1152u64)
+                if pcm_frame == 0u64 || src.sample_rate == 0u32 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_dst.to_u64() / pcm_frame
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let mp3_frame = max_u64(sat_mul_u64(src.avg_bytes_per_sec.to_u64(), 1152u64) / src.sample_rate.to_u64(), 1u64)
+                out_src = min_u64(sat_mul_u64(nblocks, mp3_frame), std.u32.MAX.to_u64()).to_u32()
+            } else if src.tag == WAVE_FORMAT_PCM && dst_mpeg {
+                if dst.sample_rate == 0u32 || cb_dst <= 3000u32 { return ACMERR_NOTPOSSIBLE }
+                let mp3_frame = sat_mul_u64(dst.avg_bytes_per_sec.to_u64(), 1152u64) / dst.sample_rate.to_u64()
+                if mp3_frame == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = (cb_dst - 3000u32).to_u64() / mp3_frame
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                out_src = min_u64(sat_mul_u64(sat_mul_u64(nblocks, 1152u64), src.block_align.to_u64()), std.u32.MAX.to_u64()).to_u32()
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        ACM_STREAMSIZEF_SOURCE => {
+            if src_mpeg && dst.tag == WAVE_FORMAT_PCM {
+                if src.sample_rate == 0u32 { return ACMERR_NOTPOSSIBLE }
+                let mp3_frame = sat_mul_u64(src.avg_bytes_per_sec.to_u64(), 1152u64) / src.sample_rate.to_u64()
+                if mp3_frame == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_src.to_u64() / mp3_frame
+                if (cb_src.to_u64() % mp3_frame) != 0u64 { nblocks = sat_add_u64(nblocks, 1u64) }
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                out_dst = min_u64(sat_mul_u64(sat_mul_u64(nblocks, 1152u64), dst.block_align.to_u64()), std.u32.MAX.to_u64()).to_u32()
+            } else if src.tag == WAVE_FORMAT_PCM && dst_mpeg {
+                let pcm_frame = sat_mul_u64(src.block_align.to_u64(), 1152u64)
+                if pcm_frame == 0u64 || dst.sample_rate == 0u32 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_src.to_u64() / pcm_frame
+                if (cb_src.to_u64() % pcm_frame) != 0u64 { nblocks = sat_add_u64(nblocks, 1u64) }
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let mp3_frame = sat_mul_u64(dst.avg_bytes_per_sec.to_u64(), 1152u64) / dst.sample_rate.to_u64()
+                out_dst = min_u64(sat_add_u64(3000u64, sat_mul_u64(nblocks, mp3_frame)), std.u32.MAX.to_u64()).to_u32()
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    let _ = guest_wr_u32(adss + 8u64, out_src)
+    let _ = guest_wr_u32(adss + 12u64, out_dst)
+    MMSYSERR_NOERROR
+}
+
+priv fn l3_stream_convert(
+    mut st: AudioDm3State,
+    adsi: u64,
+    adsh: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if adsi == 0u64 || adsh == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(dw_driver) = guest_rd_u64(adsi + 56u64) else { return MMSYSERR_INVALPARAM }
+    if dw_driver == 0u64 || dw_driver > std.u32.MAX.to_u64() { return MMSYSERR_INVALHANDLE }
+    let id = dw_driver.to_u32()
+    let .Some(pb_src) = guest_rd_u64(adsh + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_rd_u32(adsh + 24u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_dst) = guest_rd_u64(adsh + 40u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_rd_u32(adsh + 48u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_convert) = guest_rd_u32(adsh + 64u64) else { return MMSYSERR_INVALPARAM }
+    let src_len = cb_src.to_u64()
+    let dst_len = cb_dst.to_u64()
+    let _ = guest_wr_u32(adsh + 28u64, 0u32)
+    let _ = guest_wr_u32(adsh + 52u64, 0u32)
+    if (src_len > 0u64 && pb_src == 0u64) || (dst_len > 0u64 && pb_dst == 0u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(ms) = st.mp3_streams.remove(id) else { return MMSYSERR_INVALHANDLE }
+    if (fdw_convert & ACM_STREAMCONVERTF_START) != 0u32 {
+        ms.pending_in.clear()
+        ms.pending_out.clear()
+        ms.pending_out_pos = 0u64
+    }
+    let prev_pending_in = ms.pending_in.len()
+    let src_used = 0u32
+    if src_len > 0u64 {
+        let .Some(incoming) = guest_read_vec(pb_src, src_len) else {
+            st.mp3_streams.insert(id, move ms)
+            return MMSYSERR_INVALPARAM
+        }
+        ms.pending_in.push_bytes(incoming.view_of())
+        src_used = cb_src
+    }
+    if !ms.pending_in.is_empty() {
+        let consumed = 0u64
+        let decoded_any = false
+        while consumed + 4u64 <= ms.pending_in.len() {
+            let rem = ms.pending_in.len() - consumed
+            if parse_mpeg_frame_header(ms.pending_in.view_of(), consumed) is .Some(fh) {
+                if fh.frame_bytes == 0u64 || fh.frame_bytes > rem { break }
+                let pkt = ms.pending_in.slice(consumed, consumed + fh.frame_bytes)
+                if AudioDm3Host.decode_mp3_packet_pcm16(pkt.view_of(), ms.channels) is .Some(pcm) {
+                    ms.pending_out.push_bytes(pcm.view_of())
+                    consumed += fh.frame_bytes
+                    decoded_any = true
+                } else if decoded_any {
+                    break
+                } else {
+                    ms.pending_in.truncate(prev_pending_in)
+                    st.mp3_streams.insert(id, move ms)
+                    let _ = guest_wr_u32(adsh + 28u64, 0u32)
+                    let _ = guest_wr_u32(adsh + 52u64, 0u32)
+                    return ACMERR_NOTPOSSIBLE
+                }
+            } else {
+                consumed += 1u64
+            }
+        }
+        if consumed > 0u64 {
+            ms.pending_in = ms.pending_in.slice(consumed, ms.pending_in.len())
+        }
+    }
+    let dst_used = 0u32
+    let avail_out = sat_sub_u64(ms.pending_out.len(), ms.pending_out_pos)
+    if dst_len > 0u64 && avail_out > 0u64 {
+        let n = min_u64(dst_len, avail_out)
+        let chunk = ms.pending_out.slice(ms.pending_out_pos, ms.pending_out_pos + n)
+        if !guest_write_slice(pb_dst, chunk.view_of()) {
+            st.mp3_streams.insert(id, move ms)
+            return MMSYSERR_INVALPARAM
+        }
+        ms.pending_out_pos += n
+        if ms.pending_out_pos >= ms.pending_out.len() {
+            ms.pending_out.clear()
+            ms.pending_out_pos = 0u64
+        } else if ms.pending_out_pos >= 65536u64 {
+            ms.pending_out = ms.pending_out.slice(ms.pending_out_pos, ms.pending_out.len())
+            ms.pending_out_pos = 0u64
+        }
+        dst_used = n.to_u32()
+    }
+    st.mp3_streams.insert(id, move ms)
+    let _ = guest_wr_u32(adsh + 28u64, src_used)
+    let _ = guest_wr_u32(adsh + 52u64, dst_used)
+    MMSYSERR_NOERROR
+}
+
+pub fn l3codeca_driver_proc(
+    mut st: AudioDm3State,
+    _dw_dev_id: u64,
+    _h_driv: u64,
+    w_msg: u32,
+    l_param1: i64,
+    l_param2: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, AudioDm3Host } {
+    if w_msg == DRV_LOAD || w_msg == DRV_FREE || w_msg == DRV_OPEN || w_msg == DRV_CLOSE
+        || w_msg == DRV_ENABLE || w_msg == DRV_DISABLE || w_msg == DRV_QUERYCONFIGURE
+        || w_msg == DRV_CONFIGURE || w_msg == DRV_EXITSESSION || w_msg == DRV_POWER
+    {
+        DRVCNF_OK
+    } else if w_msg == DRV_INSTALL || w_msg == DRV_REMOVE {
+        DRVCNF_RESTART
+    } else if w_msg == ACMDM_DRIVER_NOTIFY || w_msg == ACMDM_STREAM_PREPARE || w_msg == ACMDM_STREAM_UNPREPARE {
+        MMSYSERR_NOERROR.to_i64()
+    } else if w_msg == ACMDM_DRIVER_ABOUT || w_msg == ACMDM_HARDWARE_WAVE_CAPS_INPUT
+        || w_msg == ACMDM_HARDWARE_WAVE_CAPS_OUTPUT || w_msg == ACMDM_FILTERTAG_DETAILS
+        || w_msg == ACMDM_FILTER_DETAILS || w_msg == ACMDM_STREAM_RESET
+    {
+        MMSYSERR_NOTSUPPORTED.to_i64()
+    } else if w_msg == ACMDM_DRIVER_DETAILS {
+        l3_fill_driver_details_w(l_param1.cast_unsigned()).to_i64()
+    } else if w_msg == ACMDM_FORMATTAG_DETAILS {
+        l3_format_tag_details(l_param1.cast_unsigned(), low_u32(l_param2.cast_unsigned())).to_i64()
+    } else if w_msg == ACMDM_FORMAT_DETAILS {
+        l3_format_details(l_param1.cast_unsigned(), low_u32(l_param2.cast_unsigned())).to_i64()
+    } else if w_msg == ACMDM_FORMAT_SUGGEST {
+        l3_format_suggest(l_param1.cast_unsigned()).to_i64()
+    } else if w_msg == ACMDM_STREAM_OPEN {
+        l3_stream_open(mut st, l_param1.cast_unsigned()).to_i64()
+    } else if w_msg == ACMDM_STREAM_CLOSE {
+        l3_stream_close(mut st, l_param1.cast_unsigned()).to_i64()
+    } else if w_msg == ACMDM_STREAM_SIZE {
+        l3_stream_size(l_param1.cast_unsigned(), l_param2.cast_unsigned()).to_i64()
+    } else if w_msg == ACMDM_STREAM_CONVERT {
+        l3_stream_convert(mut st, l_param1.cast_unsigned(), l_param2.cast_unsigned()).to_i64()
+    } else {
+        0i64
+    }
+}
