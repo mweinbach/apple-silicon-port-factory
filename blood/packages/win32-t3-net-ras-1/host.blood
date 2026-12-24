@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{npptools,nsi,qmgr,srvsvc,traffic,websocket}.rs
+// and crates/win32-rt/src/misc/nsi/*.rs (Wine 11.23 / 12.0-rc2; Copyright 2003, 2006,
+// 2011 Juan Lang, 2007-2008 Google (Roy Shea, Dan Hipschman), 2021 Huw Davies,
+// 2022 Dmitry Timoshkov, 2023 Vijay Kiran Kamuju, and the Wine project authors).
+
+/// Fail-closed host hook service `NetRas1Host` and shared host exchange types
+/// decoupling `win32_t3_net_ras_1` (slot `0xA4`) from:
+/// - Guest memory accessibility, allocation generation, callback validation,
+///   and guest Win64 callback invocation (`call_guest`).
+/// - Process heap and `CoTaskMemAlloc` / `CoTaskMemFree` allocators.
+/// - Host network interface snapshots, Darwin `PF_ROUTE` / protocol `sysctl`
+///   queries, guest TCP/UDP socket endpoints, and IP Helper active-store hooks.
+/// - Virtual guest filesystem (for `npptools` blob files and `qmgr` staging)
+///   and Win32 registry (for `npptools` and `nsi` persistent-with-mask tables).
+/// - Security descriptor access checks (`advapi32` / effective guest token).
+/// - HTTP/HTTPS downloads (for `qmgr` BITS transfers via `winhttp`).
+/// - `netapi32` `NetShareEnum` / `NetServerGetInfo` / `NetApiBuffer*` (for
+///   `srvsvc` `NetShareCheck` and `NetServerDiskEnum`).
+/// - NSI async `OVERLAPPED` device handle / event / IOCP completion bridge.
+/// - SHA-1 and CSPRNG (for `websocket.dll` RFC 6455 handshake/masking; wired
+///   by `port-runner` to `win32_bcrypt` / `CommonCrypto` + `arc4random_buf`,
+///   not unaudited Blood crypto or TLS packages).
+///
+/// The default `NetRas1Host.Unavailable` layer fails closed without faking
+/// success on any unavailable host operation.
+namespace win32_t3_net_ras_1
+
+// ---------------------------------------------------------------------------
+// Host exchange types
+// ---------------------------------------------------------------------------
+
+/// IPv4 address assigned to a `HostInterface` (`addr`/`mask` in network byte order).
+@derive(Copy, Default, Eq, Show)
+pub struct HostIpv4 {
+    pub addr: [u8; 4] = [0u8; 4]
+    pub mask: [u8; 4] = [0u8; 4]
+    pub prefix_len: u8 = 0u8
+}
+
+/// IPv6 address assigned to a `HostInterface` (`addr` in network byte order).
+@derive(Copy, Default, Eq, Show)
+pub struct HostIpv6 {
+    pub addr: [u8; 16] = [0u8; 16]
+    pub scope_id: u32 = 0u32
+    pub prefix_len: u8 = 0u8
+    pub contiguous_mask: bool = true
+}
+
+/// Read-only interface snapshot (`counters` matches `MIB_IF_ROW2` 18-`u64` order).
+pub struct HostInterface {
+    pub name: str
+    pub index: u32
+    pub flags: u32
+    pub mac: [u8; 32]
+    pub mac_len: u64
+    pub if_type: u32
+    pub mtu: u32
+    pub speed: u64
+    pub counters: [u64; 18]
+    pub ipv4: Vec<HostIpv4>
+    pub ipv6: Vec<HostIpv6>
+}
+
+pub fn HostInterface.luid(iface: HostInterface) -> u64 {
+    make_luid(iface.if_type, iface.index)
+}
+
+pub fn HostInterface.guid(iface: HostInterface) -> port_bytes.Guid {
+    nsi_if_guid(iface.name, iface.index)
+}
+
+pub fn HostInterface.is_up(iface: HostInterface) -> bool {
+    (iface.flags & IFF_UP) != 0u32
+}
+
+pub fn HostInterface.connected(iface: HostInterface) -> bool {
+    iface.is_up() && (iface.flags & IFF_RUNNING) != 0u32
+}
+
+pub fn HostInterface.is_loopback(iface: HostInterface) -> bool {
+    (iface.flags & IFF_LOOPBACK) != 0u32 || iface.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+}
+
+/// Return `(ndis_medium, ndis_physical_medium, net_if_access_type)`.
+pub fn HostInterface.media(iface: HostInterface) -> (u32, u32, u32) {
+    match iface.if_type {
+        IF_TYPE_SOFTWARE_LOOPBACK => (17u32, 0u32, NET_IF_ACCESS_LOOPBACK)
+        IF_TYPE_PPP => (3u32, 0u32, NET_IF_ACCESS_POINT_TO_POINT)
+        IF_TYPE_IEEE80211 => (16u32, 9u32, NET_IF_ACCESS_BROADCAST)
+        _ => (0u32, 0u32, NET_IF_ACCESS_BROADCAST)
+    }
+}
+
+pub fn HostInterface.metric(iface: HostInterface) -> u32 {
+    if iface.is_loopback() { 75u32 } else { 25u32 }
+}
+
+/// Host or guest IPv4 routing entry.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRouteV4 {
+    pub prefix: [u8; 4] = [0u8; 4]
+    pub prefix_len: u8 = 0u8
+    pub next_hop: [u8; 4] = [0u8; 4]
+    pub if_index: u32 = 0u32
+    pub luid: u64 = 0u64
+    pub is_gateway: bool = false
+    pub is_loopback: bool = false
+    pub metric: u32 = 0u32
+}
+
+/// Host or guest IPv6 routing entry.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRouteV6 {
+    pub prefix: [u8; 16] = [0u8; 16]
+    pub prefix_len: u8 = 0u8
+    pub next_hop: [u8; 16] = [0u8; 16]
+    pub if_index: u32 = 0u32
+    pub luid: u64 = 0u64
+    pub is_gateway: bool = false
+    pub is_loopback: bool = false
+    pub metric: u32 = 0u32
+}
+
+/// Guest-local IPv4 neighbour overlay entry.
+pub struct GuestNeighbour {
+    pub luid: u64
+    pub ip: [u8; 4]
+    pub physical: Vec<u8>
+    pub permanent: bool
+}
+
+/// Guest TCP or UDP endpoint snapshot (`local`/`remote` are 28-byte `SOCKADDR_INET`).
+@derive(Default, Eq, Show)
+pub struct TransportEndpoint {
+    pub local: [u8; 28] = [0u8; 28]
+    pub remote: [u8; 28] = [0u8; 28]
+    pub state: u32 = 0u32
+    pub pid: u32 = 0u32
+    pub created: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub module: u64 = 0u64
+}
+
+/// Registry-backed security descriptor snapshot (`path` + raw self-relative SD).
+@derive(Eq, Show)
+pub struct RegSecuritySnapshot {
+    pub path: str
+    pub descriptor: Vec<u8>
+}
+
+pub fn RegSecuritySnapshot.clone_snap(s: RegSecuritySnapshot) -> RegSecuritySnapshot {
+    let d: Vec<u8> = Vec.with_capacity(s.descriptor.len())
+    for i in 0u64..s.descriptor.len() {
+        d.push(s.descriptor[i])
+    }
+    RegSecuritySnapshot { path: s.path.clone(), descriptor: move d }
+}
+
+pub fn opt_reg_snap_eq(a: Option<RegSecuritySnapshot>, b: Option<RegSecuritySnapshot>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x.path == y.path && bytes_eq(x.descriptor.view_of(), y.descriptor.view_of())
+        _ => false
+    }
+}
+
+/// Result of a host HTTP/HTTPS file download for `qmgr`.
+@derive(Copy, Eq, Show)
+pub enum HttpDownloadResult {
+    /// Download succeeded and wrote `bytes` to the staging path.
+    Ok(u64)
+    /// Server responded with a non-2xx HTTP status code.
+    HttpStatus(u32)
+    /// Transport/URL/I/O error (`HRESULT`).
+    Failed(i32)
+    /// No HTTP backend is wired (fail closed).
+    Unavailable
+}
+
+/// IP Helper guest-table mutation operation discriminants (matches `iphlpapi::tables::Operation`).
+pub const NET_TABLE_OP_CREATE: u32 = 1u32
+pub const NET_TABLE_OP_CREATE_OR_SET: u32 = 2u32
+pub const NET_TABLE_OP_DELETE: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// `NetRas1Host` service (default fail-closed `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+pub service NetRas1Host default NetRas1Host.Unavailable {
+    // --- Guest memory, clock, PID, TID, and callback execution ---
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn same_allocation_generation(a: u64, b: u64) -> bool
+    fn is_valid_callback(addr: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn now_filetime() -> u64
+    fn current_pid() -> u32
+    fn current_thread_id() -> u32
+
+    // --- Shared process heap & COM task allocator ---
+    /// `.None` = host allocator not wired (falls back to owned `GuestHeap`);
+    /// `.Some(0)` = host OOM.
+    fn heap_alloc(flags: u32, size: u64) -> Option<u64>
+    fn heap_realloc(flags: u32, ptr: u64, size: u64) -> Option<u64>
+    fn heap_free(flags: u32, ptr: u64) -> Option<bool>
+    fn heap_size(flags: u32, ptr: u64) -> Option<u64>
+    fn co_task_mem_alloc(size: u64) -> Option<u64>
+
+    // --- Crypto / CSPRNG (wired to `win32_bcrypt` / Apple `CommonCrypto` + `arc4random_buf`) ---
+    fn random_bytes(count: u64) -> Option<Vec<u8>>
+    fn sha1(data: [u8]) -> Option<[u8; 20]>
+
+    // --- Host network snapshots & Darwin `sysctl` (`nsi`, `traffic`) ---
+    fn enumerate_interfaces(with_stats: bool) -> Result<Vec<HostInterface>, u32>
+    fn sysctl_query(mib: [i32], limit: u64) -> Result<Vec<u8>, u32>
+    fn read_tcp_endpoints(table: u32) -> Result<Vec<TransportEndpoint>, u32>
+    fn read_udp_endpoints() -> Result<Vec<TransportEndpoint>, u32>
+    fn endpoint_counts(tcp: bool) -> Result<(u32, u32), u32>
+    fn tcp_abort_loopback(local: [u8; 28], remote: [u8; 28]) -> u32
+
+    // --- IP Helper guest-local overlay hooks (`nsi`) ---
+    fn ipv4_default_ttl() -> Option<u8>
+    fn set_ipv4_default_ttl_local(ttl: u8) -> u32
+    fn set_interface_status_local(luid: u64, up: bool) -> u32
+    fn apply_guest_route_v4(route: HostRouteV4, op: u32) -> u32
+    fn apply_guest_neighbour_v4(
+        luid: u64,
+        ip: [u8; 4],
+        physical: [u8],
+        permanent: bool,
+        op: u32,
+    ) -> u32
+    fn overlay_ipv4_routes(routes: [HostRouteV4]) -> Option<Vec<HostRouteV4>>
+    fn guest_neighbours_v4() -> Vec<GuestNeighbour>
+
+    // --- Security descriptors & effective guest token (`nsi/security215`) ---
+    fn machine_security_snapshot(subkeys: [str]) -> Option<RegSecuritySnapshot>
+    /// Evaluate access check of `desired` against self-relative `sd_bytes`.
+    /// Returns `.Some(0)` if allowed, `.Some(win32_err)` if denied/error, or
+    /// `.None` if unavailable (treated as fail-closed `ERROR_ACCESS_DENIED`).
+    fn access_check(sd_bytes: [u8], desired: u32, generic_mapping: [u32; 4]) -> Option<u32>
+    fn token_user_sid() -> Option<Vec<u8>>
+    fn can_write_net() -> bool
+
+    // --- NSI async `OVERLAPPED` notification hooks (`nsi/notify`) ---
+    fn event_validate_modify(event_h: u64) -> u32
+    fn event_reset(event_h: u64)
+    fn open_nsi_async_device() -> Result<u64, u32>
+    fn publish_io_completion(
+        device_h: u64,
+        event_h: u64,
+        ov_for_port: u64,
+        ntstatus: u64,
+        bytes_transferred: u64,
+    ) -> bool
+    fn wait_sync_change(ticket: u64) -> u32
+
+    // --- Virtual filesystem (`npptools`, `qmgr`) ---
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, u32>
+    fn vfs_write_file(win_path: str, data: [u8]) -> u32
+    fn vfs_copy_file(src_win: str, dst_win: str) -> Result<u64, u32>
+    fn vfs_rename_or_copy(src_win: str, dst_win: str) -> u32
+    fn vfs_remove_file(win_path: str) -> u32
+    fn vfs_stage_path(local_win: str, pid: u32, seq: u32) -> Option<str>
+
+    // --- Win32 registry (`npptools`, `nsi/retail`) ---
+    fn reg_create_key(hkey: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_open_key(hkey: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32>
+    fn reg_set_value(hkey: u64, name: Option<str>, val_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_delete_tree(hkey: u64, subkey: str) -> u32
+    fn reg_enum_value(hkey: u64, index: u32) -> Result<(str, u32, Vec<u8>), u32>
+
+    // --- HTTP download (`qmgr` via `winhttp`) ---
+    fn http_download_to_file(
+        url: str,
+        dst_stage_path: str,
+        custom_headers: Option<str>,
+    ) -> HttpDownloadResult
+
+    // --- `netapi32` bridge (`srvsvc` `NetShareCheck` & `NetServerDiskEnum`) ---
+    fn net_share_enum_l2(server_va: u64) -> Result<Vec<(str, u32)>, u32>
+    fn net_server_validate_l100(server_va: u64) -> u32
+    fn net_api_buffer_allocate(bytes: u32) -> Result<u64, u32>
+}
+
+/// Fail-closed default `NetRas1Host` layer used when no host is wired.
+pub layer NetRas1Host.Unavailable: NetRas1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn same_allocation_generation(_a: u64, _b: u64) -> bool { true }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn now_filetime() -> u64 { 0u64 }
+    fn current_pid() -> u32 { 0u32 }
+    fn current_thread_id() -> u32 { 0u32 }
+
+    fn heap_alloc(_flags: u32, _size: u64) -> Option<u64> { .None }
+    fn heap_realloc(_flags: u32, _ptr: u64, _size: u64) -> Option<u64> { .None }
+    fn heap_free(_flags: u32, _ptr: u64) -> Option<bool> { .None }
+    fn heap_size(_flags: u32, _ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_size: u64) -> Option<u64> { .None }
+
+    fn random_bytes(_count: u64) -> Option<Vec<u8>> { .None }
+    fn sha1(_data: [u8]) -> Option<[u8; 20]> { .None }
+
+    fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<HostInterface>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn sysctl_query(_mib: [i32], _limit: u64) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn read_tcp_endpoints(_table: u32) -> Result<Vec<TransportEndpoint>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn read_udp_endpoints() -> Result<Vec<TransportEndpoint>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn endpoint_counts(_tcp: bool) -> Result<(u32, u32), u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn tcp_abort_loopback(_local: [u8; 28], _remote: [u8; 28]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+
+    fn ipv4_default_ttl() -> Option<u8> { .None }
+    fn set_ipv4_default_ttl_local(_ttl: u8) -> u32 { ERROR_NOT_SUPPORTED }
+    fn set_interface_status_local(_luid: u64, _up: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn apply_guest_route_v4(_route: HostRouteV4, _op: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn apply_guest_neighbour_v4(
+        _luid: u64,
+        _ip: [u8; 4],
+        _physical: [u8],
+        _permanent: bool,
+        _op: u32,
+    ) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn overlay_ipv4_routes(_routes: [HostRouteV4]) -> Option<Vec<HostRouteV4>> { .None }
+    fn guest_neighbours_v4() -> Vec<GuestNeighbour> { [] }
+
+    fn machine_security_snapshot(_subkeys: [str]) -> Option<RegSecuritySnapshot> { .None }
+    fn access_check(_sd_bytes: [u8], _desired: u32, _generic_mapping: [u32; 4]) -> Option<u32> {
+        .None
+    }
+    fn token_user_sid() -> Option<Vec<u8>> { .None }
+    fn can_write_net() -> bool { false }
+
+    fn event_validate_modify(_event_h: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn event_reset(_event_h: u64) {}
+    fn open_nsi_async_device() -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn publish_io_completion(
+        _device_h: u64,
+        _event_h: u64,
+        _ov_for_port: u64,
+        _ntstatus: u64,
+        _bytes_transferred: u64,
+    ) -> bool {
+        false
+    }
+    fn wait_sync_change(_ticket: u64) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn vfs_read_file(_win_path: str) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn vfs_copy_file(_src_win: str, _dst_win: str) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn vfs_rename_or_copy(_src_win: str, _dst_win: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn vfs_remove_file(_win_path: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn vfs_stage_path(_local_win: str, _pid: u32, _seq: u32) -> Option<str> { .None }
+
+    fn reg_create_key(_hkey: u64, _subkey: str, _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_open_key(_hkey: u64, _subkey: str, _access: u32) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: Option<str>) -> Result<(u32, Vec<u8>), u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value(_hkey: u64, _name: Option<str>, _val_type: u32, _data: [u8]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree(_hkey: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_value(_hkey: u64, _index: u32) -> Result<(str, u32, Vec<u8>), u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+
+    fn http_download_to_file(
+        _url: str,
+        _dst_stage_path: str,
+        _custom_headers: Option<str>,
+    ) -> HttpDownloadResult {
+        .Unavailable
+    }
+
+    fn net_share_enum_l2(_server_va: u64) -> Result<Vec<(str, u32)>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn net_server_validate_l100(_server_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn net_api_buffer_allocate(_bytes: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+}

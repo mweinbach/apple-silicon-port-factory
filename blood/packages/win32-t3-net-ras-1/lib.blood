@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{nddeapi,npptools,nsi,qmgr,srvsvc,traffic,websocket}.rs
+// and crates/win32-rt/src/misc/nsi/*.rs (Wine 11.23 / 12.0-rc2; Copyright 2006 Benjamin Arai
+// (Google), 2007-2008 Google (Roy Shea, Dan Hipschman), 2009 Austin English, 2021 Huw Davies,
+// 2022 Dmitry Timoshkov, 2023 Vijay Kiran Kamuju, and the Wine project authors).
+
+/// Core slot `0xA4` dispatch band bounds, `Win64Args` (GPR + Win64 stack),
+/// uniform descriptor structs, caller-owned `Win32T3NetRas1State` with
+/// idempotent `.destroy()` / `.destroy_with_host()`, and `GuestHeap` helpers.
+namespace win32_t3_net_ras_1
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0xA4`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A400_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xA4` band.
+pub const BAND_END: u64 = 0xFFFF_4000_A500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `FnPtr` exports in `[DISPATCH_BASE, EXPORT_DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 164u64
+/// Total `.Forward` exports (`srvsvc.dll -> netapi32.dll`).
+pub const FORWARD_COUNT: u64 = 13u64
+/// Total fixed-ordinal exports (`nddeapi.dll` 500..=507, 509..=513, 600..=607, 609..=613).
+pub const ORDINAL_EXPORT_COUNT: u64 = 26u64
+/// Total `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of populated public export tokens (`0xFFFF_4000_A400_0A40`).
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting token index for internal `qmgr.dll` BITS COM vtable method tokens.
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal COM vtable method tokens (`0xFFFF_4000_A401_0000`).
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Number of distinct `qmgr.dll` COM interface vtables.
+pub const COM_IFACE_COUNT: u64 = 8u64
+/// Total internal COM vtable method tokens (`3` shared `IUnknown` + `84` per-interface).
+pub const COM_METHOD_COUNT: u64 = 87u64
+/// Exclusive upper bound of internal COM vtable tokens (`0xFFFF_4000_A401_0570`).
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of all populated synthetic tokens in slot `0xA4`.
+pub const DISPATCH_END: u64 = COM_DISPATCH_END
+
+/// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public error & descriptor types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + HostCall stack; 0 XMM/float args)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_callee_entry(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !accessible_bytes(va, 8u64, false) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.arg_u32(
+    a: Win64Args,
+    index: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.arg_u16(
+    a: Win64Args,
+    index: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.arg_u8(
+    a: Win64Args,
+    index: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    low_u8(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned state across all 7 DLLs (zero globals / zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct Win32T3NetRas1State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    /// Tracks fallback allocations served out of `heap` when `NetRas1Host.heap_alloc` is `.None`.
+    pub local_heap_allocs: Set<u64>
+
+    // --- `traffic.dll` (dense `u32` handles starting at `0x5443_0001`) ---
+    pub tc_next_handle: u32
+    pub tc_clients: Map<u32, TcClient>
+    pub tc_interfaces: Map<u32, TcInterface>
+    pub tc_flows: Map<u32, TcFlow>
+    pub tc_filters: Map<u32, TcFilter>
+
+    // --- `websocket.dll` (dense `u32` handles starting at `0x5753_0001`, step 4) ---
+    pub ws_next_handle: u32
+    pub ws_next_action_ctx: u32
+    pub ws_sessions: Map<u32, WsSession>
+
+    // --- `npptools.dll` (dense `u32` blob handles starting at `0x5D00_0001`) ---
+    pub npp_next_handle: u32
+    pub npp_heap_max_size: u32
+    pub npp_blobs: Map<u32, NppBlob>
+
+    // --- `qmgr.dll` BITS COM state ---
+    pub qmgr_vtables_ready: bool
+    pub qmgr_vtable_vas: Vec<u64>
+    pub qmgr_slot_map: Vec<u32>
+    pub qmgr_next_obj_id: u32
+    pub qmgr_next_job_id: u32
+    pub qmgr_next_file_id: u32
+    pub qmgr_temp_seq: u32
+    pub qmgr_guid_seq: u64
+    pub qmgr_active_objects: u32
+    pub qmgr_server_locks: u32
+    pub qmgr_com_depth: u32
+    pub qmgr_objs: Map<u32, QmgrComObj>
+    pub qmgr_ifaces: Map<u64, QmgrIfaceEntry>
+    pub qmgr_jobs: Map<u32, QmgrJobData>
+    pub qmgr_files: Map<u32, QmgrFileData>
+    pub qmgr_errors: Map<u32, QmgrErrorObj>
+    pub qmgr_enum_jobs: Map<u32, QmgrEnumObj>
+    pub qmgr_enum_files: Map<u32, QmgrEnumObj>
+    pub qmgr_manager_jobs: Vec<u32>
+
+    // --- `nsi.dll` security, one-shot notify, and `change137` state ---
+    pub nsi_fp_seed: u64
+    pub nsi_sec_store: Map<u64, NsiStoredSecurity>
+    pub nsi_all_route_changes: u64
+    pub nsi_subset_route_changes: u64
+    pub nsi_notify_next_ticket: u64
+    pub nsi_pending_notifies: Vec<NsiPendingNotify>
+    pub nsi_chg_next_handle: u32
+    pub nsi_chg_dispatch_depth: u32
+    pub nsi_chg_active: Map<u32, NsiChangeSub>
+    pub nsi_chg_deregistering: Map<u32, NsiChangeSub>
+}
+
+/// Construct a fresh `Win32T3NetRas1State` at the default dispatch band.
+pub fn new() -> Win32T3NetRas1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3NetRas1State.new()?
+}
+
+pub fn Win32T3NetRas1State.new() -> Win32T3NetRas1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3NetRas1State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn Win32T3NetRas1State.with_band(
+    base: u64,
+    stride: u64,
+) -> Win32T3NetRas1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let seed = wrap_mul64(
+        port_guest_mem.cntvct() ^ 0xCBF2_9CE4_8422_2325u64,
+        0x9E37_79B9_7F4A_7C15u64,
+    )
+    Win32T3NetRas1State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        local_heap_allocs: Set.new()
+
+        tc_next_handle: 0x5443_0001u32
+        tc_clients: Map.new()
+        tc_interfaces: Map.new()
+        tc_flows: Map.new()
+        tc_filters: Map.new()
+
+        ws_next_handle: 0x5753_0001u32
+        ws_next_action_ctx: 0x4143_0001u32
+        ws_sessions: Map.new()
+
+        npp_next_handle: 0x5D00_0001u32
+        npp_heap_max_size: std.u32.MAX
+        npp_blobs: Map.new()
+
+        qmgr_vtables_ready: false
+        qmgr_vtable_vas: []
+        qmgr_slot_map: []
+        qmgr_next_obj_id: 1u32
+        qmgr_next_job_id: 1u32
+        qmgr_next_file_id: 1u32
+        qmgr_temp_seq: 1u32
+        qmgr_guid_seq: 1u64
+        qmgr_active_objects: 0u32
+        qmgr_server_locks: 0u32
+        qmgr_com_depth: 0u32
+        qmgr_objs: Map.new()
+        qmgr_ifaces: Map.new()
+        qmgr_jobs: Map.new()
+        qmgr_files: Map.new()
+        qmgr_errors: Map.new()
+        qmgr_enum_jobs: Map.new()
+        qmgr_enum_files: Map.new()
+        qmgr_manager_jobs: []
+
+        nsi_fp_seed: seed
+        nsi_sec_store: Map.new()
+        nsi_all_route_changes: 0u64
+        nsi_subset_route_changes: 0u64
+        nsi_notify_next_ticket: 1u64
+        nsi_pending_notifies: []
+        nsi_chg_next_handle: 0x4E53_0008u32
+        nsi_chg_dispatch_depth: 0u32
+        nsi_chg_active: Map.new()
+        nsi_chg_deregistering: Map.new()
+    }
+}
+
+pub fn Win32T3NetRas1State.is_destroyed(st: Win32T3NetRas1State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, clearing all tracked tables and releasing the
+/// owned `GuestHeap` (and calling `Release` on any retained external `qmgr`
+/// callback pointers when a host is wired).
+pub fn Win32T3NetRas1State.destroy_with_host(
+    mut st: Win32T3NetRas1State,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.destroyed { return }
+    let cbs: Vec<u64> = []
+    for j in st.qmgr_jobs.values_view() {
+        if j.callback_va != 0u64 {
+            cbs.push(j.callback_va)
+        }
+    }
+    st.tc_clients.clear()
+    st.tc_interfaces.clear()
+    st.tc_flows.clear()
+    st.tc_filters.clear()
+    st.ws_sessions.clear()
+    st.npp_blobs.clear()
+    st.qmgr_objs.clear()
+    st.qmgr_ifaces.clear()
+    st.qmgr_jobs.clear()
+    st.qmgr_files.clear()
+    st.qmgr_errors.clear()
+    st.qmgr_enum_jobs.clear()
+    st.qmgr_enum_files.clear()
+    st.qmgr_manager_jobs.clear()
+    st.qmgr_vtable_vas.clear()
+    st.qmgr_slot_map.clear()
+    st.qmgr_vtables_ready = false
+    st.qmgr_active_objects = 0u32
+    st.qmgr_server_locks = 0u32
+    st.qmgr_com_depth = 0u32
+    st.nsi_sec_store.clear()
+    st.nsi_pending_notifies.clear()
+    st.nsi_chg_active.clear()
+    st.nsi_chg_deregistering.clear()
+    st.nsi_chg_dispatch_depth = 0u32
+    st.local_heap_allocs.clear()
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+    for i in 0u64..cbs.len() {
+        let cb = cbs[i]
+        if accessible_bytes(cb, 8u64, false) {
+            let vtbl = rd_u64(cb)
+            if accessible_bytes(vtbl, 24u64, false) {
+                let rel = rd_u64(vtbl + 16u64)
+                if rel != 0u64 && !is_dispatch_va_at(st.dispatch_base, st.dispatch_stride, rel) {
+                    let _ = NetRas1Host.call_guest(rel, [cb, 0u64, 0u64, 0u64])
+                }
+            }
+        }
+    }
+}
+
+/// Idempotently destroy `st` under `NetRas1Host.Unavailable`.
+pub fn Win32T3NetRas1State.destroy(
+    mut st: Win32T3NetRas1State,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `GuestHeap` & host-delegated process-heap / CoTaskMem helpers
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(
+    mut st: Win32T3NetRas1State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { HEAP_ZERO_MEMORY } else { 0u32 }
+    (try st.heap.alloc(flags, sz)).ok() ?? 0u64
+}
+
+pub fn state_heap_free(
+    mut st: Win32T3NetRas1State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn state_alloc_bytes(
+    mut st: Win32T3NetRas1State,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, data.len(), data.is_empty())
+    if va != 0u64 && !data.is_empty() {
+        wr_bytes(va, data)
+    }
+    va
+}
+
+pub fn shared_heap_alloc(
+    mut st: Win32T3NetRas1State,
+    flags: u32,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.destroyed { return 0u64 }
+    if NetRas1Host.heap_alloc(flags, size) is .Some(va) {
+        return va
+    }
+    let va = state_heap_alloc(mut st, size, (flags & HEAP_ZERO_MEMORY) != 0u32)
+    if va != 0u64 {
+        let _ = st.local_heap_allocs.insert(va)
+    }
+    va
+}
+
+pub fn shared_heap_realloc(
+    mut st: Win32T3NetRas1State,
+    flags: u32,
+    ptr: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.destroyed { return 0u64 }
+    if ptr != 0u64 && st.local_heap_allocs.contains(ptr) {
+        let sz = if size == 0u64 { 1u64 } else { size }
+        let .Ok(next) = (try st.heap.realloc(flags, ptr, sz)) else { return 0u64 }
+        if next != ptr {
+            let _ = st.local_heap_allocs.remove(ptr)
+            let _ = st.local_heap_allocs.insert(next)
+        }
+        return next
+    }
+    if NetRas1Host.heap_realloc(flags, ptr, size) is .Some(va) {
+        return va
+    }
+    0u64
+}
+
+pub fn shared_heap_free(
+    mut st: Win32T3NetRas1State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.destroyed || ptr == 0u64 { return }
+    if st.local_heap_allocs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    let _ = NetRas1Host.heap_free(0u32, ptr)
+}
+
+pub fn shared_heap_size(
+    st: Win32T3NetRas1State,
+    ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.destroyed || ptr == 0u64 { return 0u64 }
+    if st.local_heap_allocs.contains(ptr) {
+        return (try st.heap.size(ptr)).ok() ?? 0u64
+    }
+    match NetRas1Host.heap_size(0u32, ptr) {
+        .Some(sz) => if sz == std.u64.MAX { 0u64 } else { sz }
+        .None => 0u64
+    }
+}
+
+pub fn alloc_co_task(
+    mut st: Win32T3NetRas1State,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.destroyed { return 0u64 }
+    if NetRas1Host.co_task_mem_alloc(bytes) is .Some(va) {
+        return va
+    }
+    state_heap_alloc(mut st, bytes, false)
+}
+
+pub fn co_dup_wide(
+    mut st: Win32T3NetRas1State,
+    text: str,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_INVALIDARG }
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let p = alloc_co_task(mut st, raw.len())
+    if p == 0u64 {
+        wr_u64(out_va, 0u64)
+        return E_OUTOFMEMORY
+    }
+    wr_bytes(p, raw.view_of())
+    wr_u64(out_va, p)
+    S_OK
+}

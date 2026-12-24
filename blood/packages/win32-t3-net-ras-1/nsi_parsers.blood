@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/nsi/{routes,neighbours,stats,endpoints,interfaces}.rs
+// (Wine 12.0-rc2 dlls/nsiproxy.sys/{ndis,ip,tcp,udp}.c and include/wine/nsi.h;
+// Copyright (C) 2003, 2006, 2011 Juan Lang, 2007 TransGaming Technologies Inc.,
+// 2021 Huw Davies, and the Wine project authors).
+
+/// Pure-Blood Darwin `PF_ROUTE` / `sysctl` parsers and exact Win64 NSI table
+/// struct byte encoders (routes, neighbours, ICMP/IP/TCP/UDP stats, and
+/// `IF_COUNTED_STRING` / `IF_PHYSICAL_ADDRESS` helpers) for `nsi.dll`.
+namespace win32_t3_net_ras_1
+
+// Darwin MIB constants (macOS/iOS XNU `sys/socket.h`, `netinet/in.h`, `net/route.h`).
+pub const DARWIN_CTL_NET: i32 = 4i32
+pub const DARWIN_PF_INET: i32 = 2i32
+pub const DARWIN_PF_ROUTE: i32 = 17i32
+pub const DARWIN_PF_INET6: i32 = 30i32
+pub const DARWIN_IPPROTO_IP: i32 = 0i32
+pub const DARWIN_IPPROTO_ICMP: i32 = 1i32
+pub const DARWIN_IPPROTO_TCP: i32 = 6i32
+pub const DARWIN_IPPROTO_UDP: i32 = 17i32
+pub const DARWIN_IPPROTO_IPV6: i32 = 41i32
+pub const DARWIN_IPPROTO_ICMPV6: i32 = 58i32
+pub const DARWIN_NET_RT_DUMP: i32 = 1i32
+pub const DARWIN_NET_RT_FLAGS: i32 = 2i32
+
+pub const DARWIN_RT_MSGHDR_LEN: u64 = 92u64
+pub const DARWIN_RTM_VERSION: u8 = 5u8
+pub const DARWIN_RTM_GET: u8 = 4u8
+pub const DARWIN_RTF_UP: i32 = 0x1i32
+pub const DARWIN_RTF_GATEWAY: i32 = 0x2i32
+pub const DARWIN_RTF_HOST: i32 = 0x4i32
+pub const DARWIN_RTF_REJECT: i32 = 0x8i32
+pub const DARWIN_RTF_LLINFO: i32 = 0x400i32
+pub const DARWIN_RTF_BLACKHOLE: i32 = 0x1000i32
+pub const DARWIN_RTF_WASCLONED: i32 = 0x2_0000i32
+pub const DARWIN_RTF_MULTICAST: i32 = 0x80_0000i32
+pub const DARWIN_RTF_IFSCOPE: i32 = 0x100_0000i32
+pub const DARWIN_RTF_ROUTER: i32 = 0x1000_0000i32
+pub const DARWIN_RTA_DST: i32 = 0x1i32
+pub const DARWIN_RTA_GATEWAY: i32 = 0x2i32
+pub const DARWIN_RTA_NETMASK: i32 = 0x4i32
+pub const DARWIN_AF_INET: u8 = 2u8
+pub const DARWIN_AF_LINK: u8 = 18u8
+pub const DARWIN_AF_INET6: u8 = 30u8
+priv const DARWIN_HOP_COUNT_OFF: u64 = 44u64
+priv const DARWIN_EXPIRE_OFF: u64 = 48u64
+priv const DARWIN_SIN_ROUTER: u16 = 2u16
+
+priv const NLNS_UNREACHABLE: u32 = 0u32
+priv const NLNS_REACHABLE: u32 = 5u32
+priv const NLNS_PERMANENT: u32 = 6u32
+
+pub struct NsiTableRow {
+    pub key: Vec<u8>
+    pub rw: Vec<u8>
+    pub dynamic: Vec<u8>
+    pub static_data: Vec<u8>
+}
+
+pub fn darwin_sa_step(sa_len: u8) -> u64 {
+    let n = sa_len.to_u64()
+    if n == 0u64 { 4u64 } else { (n + 3u64) & ~3u64 }
+}
+
+priv fn darwin_take_addr(buf: [u8], pos: u64) -> Result<(u64, u64, u64), u32> {
+    if pos >= buf.len() { return .Err(ERROR_INVALID_DATA) }
+    let len = buf[pos]
+    let step = darwin_sa_step(len)
+    let .Some(next) = checked_add64(pos, step) else { return .Err(ERROR_INVALID_DATA) }
+    if next > buf.len() { return .Err(ERROR_INVALID_DATA) }
+    .Ok((pos, pos + len.to_u64(), next))
+}
+
+priv fn leading_ones_u8(b: u8) -> u32 {
+    let c: u32 = 0u32
+    let m: u8 = 0x80u8
+    while m != 0u8 && (b & m) != 0u8 {
+        c += 1u32
+        m = m >> 1u8
+    }
+    c
+}
+
+priv fn count_ones_u8(b: u8) -> u32 {
+    let v = b
+    let c: u32 = 0u32
+    while v != 0u8 {
+        c += (v & 1u8).to_u32()
+        v = v >> 1u8
+    }
+    c
+}
+
+priv fn bytes_all_zero(b: [u8]) -> bool {
+    for i in 0u64..b.len() {
+        if b[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn sysctl_rt_query(af: i32, op: i32, flags: i32) -> Result<Vec<u8>, u32> needs { NetRas1Host } {
+    NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_ROUTE, 0i32, af, op, flags], std.u64.MAX)
+}
+
+priv fn nsi_read_route_dump(af: i32, allow_on_link: bool) -> Result<Option<Vec<u8>>, u32> needs { NetRas1Host } {
+    match sysctl_rt_query(af, DARWIN_NET_RT_DUMP, 0i32) {
+        .Ok(b) => .Ok(.Some(move b))
+        .Err(e) => {
+            if allow_on_link && (e == ERROR_ACCESS_DENIED || e == ERROR_NOT_SUPPORTED) {
+                .Ok(.None)
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+priv fn find_iface_idx_by_os_index(ifaces: [HostInterface], index: u32) -> Option<u64> {
+    if index == 0u32 { return .None }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_v4_routes_dump(ifaces: [HostInterface], dump: [u8]) -> Result<Vec<HostRouteV4>, u32> {
+    let rows: Vec<HostRouteV4> = []
+    let pos: u64 = 0u64
+    let hidden = DARWIN_RTF_REJECT | DARWIN_RTF_BLACKHOLE | DARWIN_RTF_WASCLONED
+    let required = DARWIN_RTA_DST | DARWIN_RTA_GATEWAY
+    while pos < dump.len() {
+        if dump.len() - pos < DARWIN_RT_MSGHDR_LEN || dump[pos + 2u64] != DARWIN_RTM_VERSION {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let rlen = slice_u16_le(dump, pos).to_u64()
+        if rlen < DARWIN_RT_MSGHDR_LEN || rlen > dump.len() - pos { return .Err(ERROR_INVALID_DATA) }
+        let rec = dump[pos..(pos + rlen)]
+        pos += rlen
+        let index = slice_u16_le(rec, 4u64).to_u32()
+        let flags = slice_u32_le(rec, 8u64).cast_signed()
+        let addrs = slice_u32_le(rec, 12u64).cast_signed()
+        if rec[3u64] != DARWIN_RTM_GET
+            || (flags & DARWIN_RTF_UP) == 0i32
+            || (flags & hidden) != 0i32
+            || (flags & (DARWIN_RTF_GATEWAY | DARWIN_RTF_MULTICAST)) == (DARWIN_RTF_GATEWAY | DARWIN_RTF_MULTICAST)
+            || (addrs & required) != required
+        {
+            continue
+        }
+        let .Some(ii) = find_iface_idx_by_os_index(ifaces, index) else { continue }
+        let (ds, de, p1) = match darwin_take_addr(rec, DARWIN_RT_MSGHDR_LEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let (gs, ge, p2) = match darwin_take_addr(rec, p1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let has_mask = (addrs & DARWIN_RTA_NETMASK) != 0i32
+        let ms: u64 = 0u64
+        let me: u64 = 0u64
+        if has_mask {
+            let mv = match darwin_take_addr(rec, p2) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            ms = mv.0
+            me = mv.1
+        }
+        if de - ds < 2u64 || ge - gs < 2u64 { return .Err(ERROR_INVALID_DATA) }
+        if rec[ds + 1u64] != DARWIN_AF_INET { continue }
+        if de - ds < 8u64 { return .Err(ERROR_INVALID_DATA) }
+        if (flags & DARWIN_RTF_IFSCOPE) != 0i32 { continue }
+        let prefix: [u8; 4] = [rec[ds + 4u64], rec[ds + 5u64], rec[ds + 6u64], rec[ds + 7u64]]
+        let width: u8 = 0u8
+        if (flags & DARWIN_RTF_HOST) != 0i32 {
+            width = 32u8
+        } else if !has_mask {
+            if !bytes_all_zero(prefix) { continue }
+            width = 0u8
+        } else {
+            let is_def = bytes_all_zero(prefix)
+            let w: u32 = 0u32
+            let bad = for k in 0u64..4u64 {
+                let m = if 4u64 + k < me - ms { rec[ms + 4u64 + k] } else { 0u8 }
+                let ones = leading_ones_u8(m)
+                if count_ones_u8(m) != ones || (m != 0u8 && w != low_u32(k) * 8u32) {
+                    break true
+                }
+                w += ones
+                prefix[k] = prefix[k] & m
+            } else {
+                false
+            }
+            if bad || (w == 0u32 && !is_def) { continue }
+            width = low_u8(w.to_u64())
+        }
+        let next_hop: [u8; 4] = [0u8; 4]
+        let gw_fam = rec[gs + 1u64]
+        if (flags & DARWIN_RTF_GATEWAY) != 0i32 {
+            if gw_fam != DARWIN_AF_INET { continue }
+            if ge - gs < 8u64 { return .Err(ERROR_INVALID_DATA) }
+            next_hop = [rec[gs + 4u64], rec[gs + 5u64], rec[gs + 6u64], rec[gs + 7u64]]
+            if bytes_all_zero(next_hop) { continue }
+        } else if gw_fam != DARWIN_AF_INET && gw_fam != DARWIN_AF_LINK {
+            continue
+        }
+        let metric = slice_u32_le(rec, DARWIN_HOP_COUNT_OFF)
+        let dup_idx: Option<u64> = .None
+        for r in 0u64..rows.len() {
+            let cur = rows[r]
+            if cur.if_index == index && cur.prefix == prefix && cur.prefix_len == width && cur.next_hop == next_hop {
+                dup_idx = .Some(r)
+                break
+            }
+        }
+        if dup_idx is .Some(di) {
+            if metric < rows[di].metric { rows[di].metric = metric }
+        } else {
+            rows.push(HostRouteV4 {
+                prefix
+                prefix_len: width
+                next_hop
+                if_index: index
+                luid: ifaces[ii].luid()
+                is_gateway: !bytes_all_zero(next_hop)
+                is_loopback: ifaces[ii].is_loopback()
+                metric
+            })
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn parse_v6_routes_dump(ifaces: [HostInterface], dump: [u8]) -> Result<Vec<HostRouteV6>, u32> {
+    let rows: Vec<HostRouteV6> = []
+    let pos: u64 = 0u64
+    let hidden = DARWIN_RTF_REJECT | DARWIN_RTF_BLACKHOLE | DARWIN_RTF_WASCLONED
+    let required = DARWIN_RTA_DST | DARWIN_RTA_GATEWAY
+    while pos < dump.len() {
+        if dump.len() - pos < DARWIN_RT_MSGHDR_LEN || dump[pos + 2u64] != DARWIN_RTM_VERSION {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let rlen = slice_u16_le(dump, pos).to_u64()
+        if rlen < DARWIN_RT_MSGHDR_LEN || rlen > dump.len() - pos { return .Err(ERROR_INVALID_DATA) }
+        let rec = dump[pos..(pos + rlen)]
+        pos += rlen
+        let index = slice_u16_le(rec, 4u64).to_u32()
+        let flags = slice_u32_le(rec, 8u64).cast_signed()
+        let addrs = slice_u32_le(rec, 12u64).cast_signed()
+        if rec[3u64] != DARWIN_RTM_GET
+            || (flags & DARWIN_RTF_UP) == 0i32
+            || (flags & hidden) != 0i32
+            || (flags & (DARWIN_RTF_GATEWAY | DARWIN_RTF_MULTICAST)) == (DARWIN_RTF_GATEWAY | DARWIN_RTF_MULTICAST)
+            || (addrs & required) != required
+        {
+            continue
+        }
+        let .Some(ii) = find_iface_idx_by_os_index(ifaces, index) else { continue }
+        let (ds, de, p1) = match darwin_take_addr(rec, DARWIN_RT_MSGHDR_LEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let (gs, ge, p2) = match darwin_take_addr(rec, p1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let has_mask = (addrs & DARWIN_RTA_NETMASK) != 0i32
+        let ms: u64 = 0u64
+        let me: u64 = 0u64
+        if has_mask {
+            let mv = match darwin_take_addr(rec, p2) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            ms = mv.0
+            me = mv.1
+        }
+        if de - ds < 2u64 || ge - gs < 2u64 { return .Err(ERROR_INVALID_DATA) }
+        if rec[ds + 1u64] != DARWIN_AF_INET6 { continue }
+        if de - ds < 24u64 { return .Err(ERROR_INVALID_DATA) }
+        let prefix: [u8; 16] = [0u8; 16]
+        for k in 0u64..16u64 { prefix[k] = rec[ds + 8u64 + k] }
+        if prefix[0u64] == 0xFEu8 && (prefix[1u64] & 0xC0u8) == 0x80u8 {
+            prefix[2u64] = 0u8
+            prefix[3u64] = 0u8
+        }
+        let width: u8 = 0u8
+        if (flags & DARWIN_RTF_HOST) != 0i32 {
+            width = 128u8
+        } else if !has_mask {
+            if !bytes_all_zero(prefix) { continue }
+            width = 0u8
+        } else {
+            let is_def = bytes_all_zero(prefix)
+            let w: u32 = 0u32
+            let bad = for k in 0u64..16u64 {
+                let m = if 8u64 + k < me - ms { rec[ms + 8u64 + k] } else { 0u8 }
+                let ones = leading_ones_u8(m)
+                if count_ones_u8(m) != ones || (m != 0u8 && w != low_u32(k) * 8u32) {
+                    break true
+                }
+                w += ones
+                prefix[k] = prefix[k] & m
+            } else {
+                false
+            }
+            if bad || (w == 0u32 && !is_def) { continue }
+            width = low_u8(w.to_u64())
+        }
+        if (flags & DARWIN_RTF_IFSCOPE) != 0i32
+            && !(width >= 10u8 && prefix[0u64] == 0xFEu8 && (prefix[1u64] & 0x80u8) != 0u8)
+        {
+            continue
+        }
+        let next_hop: [u8; 16] = [0u8; 16]
+        let gw_fam = rec[gs + 1u64]
+        if (flags & DARWIN_RTF_GATEWAY) != 0i32 {
+            if gw_fam != DARWIN_AF_INET6 { continue }
+            if ge - gs < 24u64 { return .Err(ERROR_INVALID_DATA) }
+            for k in 0u64..16u64 { next_hop[k] = rec[gs + 8u64 + k] }
+            if next_hop[0u64] == 0xFEu8 && (next_hop[1u64] & 0xC0u8) == 0x80u8 {
+                next_hop[2u64] = 0u8
+                next_hop[3u64] = 0u8
+            }
+            if bytes_all_zero(next_hop) { continue }
+        } else if gw_fam != DARWIN_AF_INET6 && gw_fam != DARWIN_AF_LINK {
+            continue
+        }
+        let metric = slice_u32_le(rec, DARWIN_HOP_COUNT_OFF)
+        let dup_idx: Option<u64> = .None
+        for r in 0u64..rows.len() {
+            let cur = rows[r]
+            if cur.if_index == index && cur.prefix == prefix && cur.prefix_len == width && cur.next_hop == next_hop {
+                dup_idx = .Some(r)
+                break
+            }
+        }
+        if dup_idx is .Some(di) {
+            if metric < rows[di].metric { rows[di].metric = metric }
+        } else {
+            rows.push(HostRouteV6 {
+                prefix
+                prefix_len: width
+                next_hop
+                if_index: index
+                luid: ifaces[ii].luid()
+                is_gateway: !bytes_all_zero(next_hop)
+                is_loopback: ifaces[ii].is_loopback()
+                metric
+            })
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn nsi_read_ipv4_routes(
+    ifaces: [HostInterface],
+    allow_on_link: bool,
+) -> Result<Vec<HostRouteV4>, u32> needs { NetRas1Host } {
+    let dump_opt = match nsi_read_route_dump(DARWIN_PF_INET, allow_on_link) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let rows: Vec<HostRouteV4> = match dump_opt {
+        .Some(buf) => match parse_v4_routes_dump(ifaces, buf.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        .None => {
+            let out: Vec<HostRouteV4> = []
+            for i in 0u64..ifaces.len() {
+                if !ifaces[i].is_up() { continue }
+                for j in 0u64..ifaces[i].ipv4.len() {
+                    let ip = ifaces[i].ipv4[j]
+                    let w: u32 = 0u32
+                    let bad = false
+                    let pref: [u8; 4] = [0u8; 4]
+                    for k in 0u64..4u64 {
+                        let ones = leading_ones_u8(ip.mask[k])
+                        if count_ones_u8(ip.mask[k]) != ones || (ip.mask[k] != 0u8 && w != low_u32(k) * 8u32) {
+                            bad = true
+                            break
+                        }
+                        w += ones
+                        pref[k] = ip.addr[k] & ip.mask[k]
+                    }
+                    if bad || w == 0u32 || w != ip.prefix_len.to_u32() { continue }
+                    let cand = HostRouteV4 {
+                        prefix: pref
+                        prefix_len: ip.prefix_len
+                        next_hop: [0u8; 4]
+                        if_index: ifaces[i].index
+                        luid: ifaces[i].luid()
+                        is_gateway: false
+                        is_loopback: ifaces[i].is_loopback()
+                        metric: 0u32
+                    }
+                    if !out.contains(cand) { out.push(cand) }
+                }
+            }
+            move out
+        }
+    }
+    if NetRas1Host.overlay_ipv4_routes(rows.view_of()) is .Some(merged) {
+        return .Ok(move merged)
+    }
+    .Ok(move rows)
+}
+
+pub fn nsi_read_ipv6_routes(
+    ifaces: [HostInterface],
+    allow_on_link: bool,
+) -> Result<Vec<HostRouteV6>, u32> needs { NetRas1Host } {
+    let dump_opt = match nsi_read_route_dump(DARWIN_PF_INET6, allow_on_link) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    match dump_opt {
+        .Some(buf) => parse_v6_routes_dump(ifaces, buf.view_of())
+        .None => {
+            let out: Vec<HostRouteV6> = []
+            for i in 0u64..ifaces.len() {
+                if !ifaces[i].is_up() { continue }
+                for j in 0u64..ifaces[i].ipv6.len() {
+                    let ip = ifaces[i].ipv6[j]
+                    if !ip.contiguous_mask || ip.prefix_len == 0u8 || ip.prefix_len > 128u8 { continue }
+                    let pref: [u8; 16] = [0u8; 16]
+                    let rem = ip.prefix_len.to_u32()
+                    for k in 0u64..16u64 {
+                        if rem >= 8u32 {
+                            pref[k] = ip.addr[k]
+                            rem -= 8u32
+                        } else if rem > 0u32 {
+                            let mask = low_u8((0xFFu32 << (8u32 - rem)).to_u64())
+                            pref[k] = ip.addr[k] & mask
+                            rem = 0u32
+                        }
+                    }
+                    let cand = HostRouteV6 {
+                        prefix: pref
+                        prefix_len: ip.prefix_len
+                        next_hop: [0u8; 16]
+                        if_index: ifaces[i].index
+                        luid: ifaces[i].luid()
+                        is_gateway: false
+                        is_loopback: ifaces[i].is_loopback()
+                        metric: 0u32
+                    }
+                    if !out.contains(cand) { out.push(cand) }
+                }
+            }
+            .Ok(move out)
+        }
+    }
+}
+
+priv fn nsi_make_neighbour_row(
+    luid: u64,
+    ip: [u8],
+    mac: [u8],
+    state: u32,
+    router: bool,
+) -> NsiTableRow {
+    let key = if ip.len() == 4u64 {
+        let k = Vec.zeroed_u8(24u64)
+        put_u64_le(mut k, 0u64, luid)
+        put_u64_le(mut k, 8u64, luid)
+        put_slice(mut k, 16u64, ip)
+        move k
+    } else {
+        let k = Vec.zeroed_u8(32u64)
+        put_u64_le(mut k, 0u64, luid)
+        put_u64_le(mut k, 8u64, luid)
+        put_slice(mut k, 16u64, ip)
+        move k
+    }
+    let rw = Vec.zeroed_u8(32u64)
+    let mlen = min_u64(mac.len(), 32u64)
+    if mlen > 0u64 { put_slice(mut rw, 0u64, mac[0u64..mlen]) }
+    let dyn_b = Vec.zeroed_u8(16u64)
+    put_u32_le(mut dyn_b, 0u64, state)
+    dyn_b[8u64] = if router { 1u8 } else { 0u8 }
+    dyn_b[9u64] = if state == NLNS_UNREACHABLE { 1u8 } else { 0u8 }
+    put_u16_le(mut dyn_b, 10u64, low_u16(mlen))
+    NsiTableRow { key: move key, rw: move rw, dynamic: move dyn_b, static_data: [] }
+}
+
+pub fn nsi_neighbour_snapshot(is_v6: bool) -> Result<Vec<NsiTableRow>, u32> needs { NetRas1Host } {
+    let family: u8 = if is_v6 { DARWIN_AF_INET6 } else { DARWIN_AF_INET }
+    let dump = match sysctl_rt_query(family.to_i32(), DARWIN_NET_RT_FLAGS, DARWIN_RTF_LLINFO) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if ifaces.is_empty() { return .Err(ERROR_NOT_FOUND) }
+    let dv = dump.view_of()
+    let rows: Vec<NsiTableRow> = []
+    let seen_mcast: Set<(u64, u8)> = Set.new()
+    let pos: u64 = 0u64
+    let needed = DARWIN_RTA_DST | DARWIN_RTA_GATEWAY
+    while pos < dv.len() {
+        if dv.len() - pos < DARWIN_RT_MSGHDR_LEN || dv[pos + 2u64] != DARWIN_RTM_VERSION {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let rlen = slice_u16_le(dv, pos).to_u64()
+        if rlen < DARWIN_RT_MSGHDR_LEN || rlen > dv.len() - pos { return .Err(ERROR_INVALID_DATA) }
+        let rec = dv[pos..(pos + rlen)]
+        pos += rlen
+        let flags = slice_u32_le(rec, 8u64).cast_signed()
+        let addrs = slice_u32_le(rec, 12u64).cast_signed()
+        if (flags & DARWIN_RTF_LLINFO) == 0i32 || (addrs & needed) != needed { continue }
+        let (ds, de, p1) = match darwin_take_addr(rec, DARWIN_RT_MSGHDR_LEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let (ls, le, _) = match darwin_take_addr(rec, p1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if de - ds < 2u64 || le - ls < 2u64 { return .Err(ERROR_INVALID_DATA) }
+        if rec[ds + 1u64] != family || rec[ls + 1u64] != DARWIN_AF_LINK { continue }
+        if le - ls < 8u64 { return .Err(ERROR_INVALID_DATA) }
+        let idx = slice_u16_le(rec, ls + 2u64).to_u32()
+        let .Some(ii) = find_iface_idx_by_os_index(ifaces.view_of(), idx) else { continue }
+        let luid = ifaces[ii].luid()
+        let start = 8u64 + rec[ls + 5u64].to_u64()
+        let mac_len = rec[ls + 6u64].to_u64()
+        if start + mac_len > le - ls { return .Err(ERROR_INVALID_DATA) }
+        if mac_len == 0u64 || mac_len > 32u64 { continue }
+        let mac = rec[(ls + start)..(ls + start + mac_len)]
+        let expire = slice_u32_le(rec, DARWIN_EXPIRE_OFF).cast_signed()
+        let state = if (flags & DARWIN_RTF_REJECT) != 0i32 {
+            NLNS_UNREACHABLE
+        } else if expire == 0i32 {
+            NLNS_PERMANENT
+        } else {
+            NLNS_REACHABLE
+        }
+        let router = (flags & DARWIN_RTF_ROUTER) != 0i32
+        if !is_v6 {
+            if de - ds < 8u64 { return .Err(ERROR_INVALID_DATA) }
+            let ip: [u8; 4] = [rec[ds + 4u64], rec[ds + 5u64], rec[ds + 6u64], rec[ds + 7u64]]
+            if de - ds >= 16u64 && (slice_u16_le(rec, ds + 14u64) & DARWIN_SIN_ROUTER) != 0u16 {
+                router = true
+            }
+            if ip == [224u8, 0u8, 0u8, 22u8] {
+                let _ = seen_mcast.insert((luid, 0u8))
+                state = NLNS_PERMANENT
+                router = false
+            } else if ip == [239u8, 255u8, 255u8, 250u8] {
+                let _ = seen_mcast.insert((luid, 1u8))
+                state = NLNS_PERMANENT
+                router = false
+            }
+            rows.push(nsi_make_neighbour_row(luid, ip, mac, state, router))
+        } else {
+            if de - ds < 24u64 { return .Err(ERROR_INVALID_DATA) }
+            let ip: [u8; 16] = [0u8; 16]
+            for k in 0u64..16u64 { ip[k] = rec[ds + 8u64 + k] }
+            if ip[0u64] == 0xFEu8 && (ip[1u64] & 0xC0u8) == 0x80u8 {
+                ip[2u64] = 0u8
+                ip[3u64] = 0u8
+            }
+            rows.push(nsi_make_neighbour_row(luid, ip, mac, state, router))
+        }
+    }
+    if !is_v6 {
+        let mc0: [u8; 4] = [224u8, 0u8, 0u8, 22u8]
+        let mc1: [u8; 4] = [239u8, 255u8, 255u8, 250u8]
+        for i in 0u64..ifaces.len() {
+            let luid = ifaces[i].luid()
+            if !seen_mcast.contains((luid, 0u8)) {
+                rows.push(nsi_make_neighbour_row(luid, mc0, [], NLNS_PERMANENT, false))
+            }
+            if !seen_mcast.contains((luid, 1u8)) {
+                rows.push(nsi_make_neighbour_row(luid, mc1, [], NLNS_PERMANENT, false))
+            }
+        }
+        let gneigh = NetRas1Host.guest_neighbours_v4()
+        for g in 0u64..gneigh.len() {
+            let item = gneigh[g]
+            let exists = for i in 0u64..ifaces.len() {
+                if ifaces[i].luid() == item.luid { break true }
+            } else {
+                false
+            }
+            if !exists { continue }
+            let st_v = if item.permanent { NLNS_PERMANENT } else { NLNS_REACHABLE }
+            let entry = nsi_make_neighbour_row(item.luid, item.ip, item.physical.view_of(), st_v, false)
+            let filtered: Vec<NsiTableRow> = Vec.with_capacity(rows.len() + 1u64)
+            for r in move rows {
+                if !bytes_eq(r.key.view_of(), entry.key.view_of()) { filtered.push(move r) }
+            }
+            filtered.push(move entry)
+            rows = move filtered
+        }
+    }
+    .Ok(move rows)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol statistics decoders (Darwin `sysctl` -> NSI byte layout)
+// ---------------------------------------------------------------------------
+
+priv fn sum_u32_range(raw: [u8], start_word: u64, count: u64, is_u64_words: bool) -> u32 {
+    let acc: u32 = 0u32
+    for i in 0u64..count {
+        let w = if is_u64_words {
+            low_u32(slice_u64_le(raw, (start_word + i) * 8u64))
+        } else {
+            slice_u32_le(raw, (start_word + i) * 4u64)
+        }
+        acc = wrap_add32(acc, w)
+    }
+    acc
+}
+
+pub fn nsi_read_icmp_stats(ipv4: bool) -> Result<Vec<u8>, u32> needs { NetRas1Host } {
+    let raw = if ipv4 {
+        match NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_INET, DARWIN_IPPROTO_ICMP, 2i32], std.u64.MAX) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_INET6, DARWIN_IPPROTO_ICMPV6, 1i32], std.u64.MAX) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+    }
+    let rv = raw.view_of()
+    let types: u64 = if ipv4 { 41u64 } else { 256u64 }
+    let need = if ipv4 { 90u64 * 4u64 } else { 521u64 * 8u64 }
+    if rv.len() < need { return .Err(ERROR_INVALID_DATA) }
+    let wide = !ipv4
+    let nd_err = if ipv4 { 0u32 } else { low_u32(slice_u64_le(rv, 520u64 * 8u64)) }
+    let in_err = wrap_add32(sum_u32_range(rv, 3u64 + types, 4u64, wide), nd_err)
+    let out_err = sum_u32_range(rv, 1u64, 2u64, wide)
+    let in_msgs = wrap_add32(sum_u32_range(rv, 8u64 + types, types, wide), in_err)
+    let out_msgs = wrap_add32(sum_u32_range(rv, 3u64, types, wide), out_err)
+    let out = Vec.zeroed_u8(2064u64)
+    put_u32_le(mut out, 0u64, in_msgs)
+    put_u32_le(mut out, 4u64, in_err)
+    put_u32_le(mut out, 1032u64, out_msgs)
+    put_u32_le(mut out, 1036u64, out_err)
+    for t in 0u64..types {
+        let iv = if wide { low_u32(slice_u64_le(rv, (8u64 + types + t) * 8u64)) } else { slice_u32_le(rv, (8u64 + types + t) * 4u64) }
+        let ov = if wide { low_u32(slice_u64_le(rv, (3u64 + t) * 8u64)) } else { slice_u32_le(rv, (3u64 + t) * 4u64) }
+        put_u32_le(mut out, 8u64 + t * 4u64, iv)
+        put_u32_le(mut out, 1040u64 + t * 4u64, ov)
+    }
+    .Ok(move out)
+}
+
+pub fn nsi_read_ip_stats(ipv4: bool) -> Result<(Vec<u8>, Vec<u8>), u32> needs { NetRas1Host } {
+    let dyn_b = Vec.zeroed_u8(216u64)
+    let stat_b = Vec.zeroed_u8(4u64)
+    if ipv4 {
+        let raw = match NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_INET, DARWIN_IPPROTO_IP, 12i32], std.u64.MAX) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let rv = raw.view_of()
+        if rv.len() < 29u64 * 4u64 { return .Err(ERROR_INVALID_DATA) }
+        let s0 = slice_u32_le(rv, 0u64)
+        let s1 = slice_u32_le(rv, 4u64)
+        let s2 = slice_u32_le(rv, 8u64)
+        let s4 = slice_u32_le(rv, 16u64)
+        let s5 = slice_u32_le(rv, 20u64)
+        let s6 = slice_u32_le(rv, 24u64)
+        let s7 = slice_u32_le(rv, 28u64)
+        let s8 = slice_u32_le(rv, 32u64)
+        let s9 = slice_u32_le(rv, 36u64)
+        let s11 = slice_u32_le(rv, 44u64)
+        let s13 = slice_u32_le(rv, 52u64)
+        let s14 = slice_u32_le(rv, 56u64)
+        let s15 = slice_u32_le(rv, 60u64)
+        let s16 = slice_u32_le(rv, 64u64)
+        let s17 = slice_u32_le(rv, 68u64)
+        let s18 = slice_u32_le(rv, 72u64)
+        let s19 = slice_u32_le(rv, 76u64)
+        let s20 = slice_u32_le(rv, 80u64)
+        let s21 = slice_u32_le(rv, 84u64)
+        let s22 = slice_u32_le(rv, 88u64)
+        let s23 = slice_u32_le(rv, 92u64)
+        let s26 = slice_u32_le(rv, 104u64)
+        let s28 = slice_u32_le(rv, 112u64)
+        put_u64_le(mut dyn_b, 16u64, s0.to_u64())
+        put_u64_le(mut dyn_b, 32u64, s9.to_u64())
+        put_u64_le(mut dyn_b, 40u64, s14.to_u64())
+        put_u64_le(mut dyn_b, 48u64, s15.to_u64())
+        let hdr_e = wrap_add32(wrap_add32(wrap_add32(s4, s1), wrap_add32(s2, s5)), wrap_add32(s23, s21))
+        put_u64_le(mut dyn_b, 128u64, hdr_e.to_u64())
+        put_u32_le(mut dyn_b, 136u64, wrap_add32(wrap_add32(s11, s28), s26))
+        put_u32_le(mut dyn_b, 140u64, s13)
+        put_u32_le(mut dyn_b, 148u64, s6)
+        put_u32_le(mut dyn_b, 152u64, s17)
+        put_u32_le(mut dyn_b, 156u64, wrap_sub32(s6, s17))
+        put_u32_le(mut dyn_b, 160u64, s7)
+        put_u32_le(mut dyn_b, 164u64, s22)
+        put_u32_le(mut dyn_b, 168u64, s16)
+        put_u32_le(mut dyn_b, 176u64, s18)
+        put_u32_le(mut dyn_b, 180u64, s20)
+        put_u32_le(mut dyn_b, 184u64, s19)
+        put_u32_le(mut stat_b, 0u64, s8)
+    } else {
+        let raw = match NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_INET6, DARWIN_IPPROTO_IPV6, 6i32], std.u64.MAX) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let rv = raw.view_of()
+        if rv.len() < 318u64 * 8u64 { return .Err(ERROR_INVALID_DATA) }
+        let s0 = slice_u64_le(rv, 0u64)
+        let s1 = slice_u64_le(rv, 8u64)
+        let s2 = slice_u64_le(rv, 16u64)
+        let s3 = slice_u64_le(rv, 24u64)
+        let s4 = slice_u64_le(rv, 32u64)
+        let s5 = slice_u64_le(rv, 40u64)
+        let s7 = slice_u64_le(rv, 56u64)
+        let s8 = low_u32(slice_u64_le(rv, 64u64))
+        let s10 = slice_u64_le(rv, 80u64)
+        let s11 = slice_u64_le(rv, 88u64)
+        let s12 = low_u32(slice_u64_le(rv, 96u64))
+        let s13 = low_u32(slice_u64_le(rv, 104u64))
+        let s15 = low_u32(slice_u64_le(rv, 120u64))
+        let s16 = low_u32(slice_u64_le(rv, 128u64))
+        let s17 = low_u32(slice_u64_le(rv, 136u64))
+        let s18 = slice_u64_le(rv, 144u64)
+        let s19 = low_u32(slice_u64_le(rv, 152u64))
+        let s20 = slice_u64_le(rv, 160u64)
+        let s22 = low_u32(slice_u64_le(rv, 176u64))
+        let s23 = low_u32(slice_u64_le(rv, 184u64))
+        let s315 = slice_u64_le(rv, 315u64 * 8u64)
+        let s317 = slice_u64_le(rv, 317u64 * 8u64)
+        put_u64_le(mut dyn_b, 16u64, s0)
+        put_u64_le(mut dyn_b, 32u64, s7)
+        put_u64_le(mut dyn_b, 40u64, s10)
+        put_u64_le(mut dyn_b, 48u64, s11)
+        let hdr_e = wrap_add64(wrap_add64(wrap_add64(s1, s2), wrap_add64(s20, s18)), wrap_add64(s315, s317))
+        put_u64_le(mut dyn_b, 128u64, hdr_e)
+        put_u32_le(mut dyn_b, 136u64, wrap_add32(wrap_add32(s8, s22), s23))
+        put_u32_le(mut dyn_b, 148u64, low_u32(s3))
+        put_u32_le(mut dyn_b, 152u64, s13)
+        put_u32_le(mut dyn_b, 156u64, wrap_sub32(low_u32(s3), s13))
+        put_u32_le(mut dyn_b, 160u64, low_u32(s4))
+        put_u32_le(mut dyn_b, 164u64, s19)
+        put_u32_le(mut dyn_b, 168u64, s12)
+        put_u32_le(mut dyn_b, 176u64, s15)
+        put_u32_le(mut dyn_b, 180u64, s17)
+        put_u32_le(mut dyn_b, 184u64, s16)
+        put_u32_le(mut stat_b, 0u64, low_u32(s5))
+    }
+    .Ok((move dyn_b, move stat_b))
+}
+
+pub fn nsi_read_tcp_stats_rows() -> Result<Vec<NsiTableRow>, u32> needs { NetRas1Host } {
+    let raw = match NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_INET, DARWIN_IPPROTO_TCP, 4i32], std.u64.MAX) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let rv = raw.view_of()
+    if rv.len() < 32u64 * 4u64 { return .Err(ERROR_INVALID_DATA) }
+    let (c4, c6) = match NetRas1Host.endpoint_counts(true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let stat_b = Vec.zeroed_u8(20u64)
+    put_u32_le(mut stat_b, 0u64, 4u32) // MIB_TCP_RTO_VANJ
+    put_u32_le(mut stat_b, 4u64, 2u32)
+    put_u32_le(mut stat_b, 8u64, 128u32)
+    put_u32_le(mut stat_b, 12u64, std.u32.MAX)
+    let fams: [u16; 2] = [2u16, 23u16]
+    let cnts: [u32; 2] = [c4, c6]
+    let rows: Vec<NsiTableRow> = []
+    for i in 0u64..2u64 {
+        let key = Vec.zeroed_u8(2u64)
+        put_u16_le(mut key, 0u64, fams[i])
+        let dyn_b = Vec.zeroed_u8(104u64)
+        put_u32_le(mut dyn_b, 0u64, slice_u32_le(rv, 0u64))
+        put_u32_le(mut dyn_b, 4u64, slice_u32_le(rv, 4u64))
+        put_u32_le(mut dyn_b, 8u64, slice_u32_le(rv, 16u64))
+        put_u32_le(mut dyn_b, 12u64, slice_u32_le(rv, 12u64))
+        put_u32_le(mut dyn_b, 16u64, cnts[i])
+        let s15 = slice_u32_le(rv, 60u64)
+        let s18 = slice_u32_le(rv, 72u64)
+        let s24 = slice_u32_le(rv, 96u64)
+        let s25 = slice_u32_le(rv, 100u64)
+        let s5 = slice_u32_le(rv, 20u64)
+        put_u64_le(mut dyn_b, 24u64, s25.to_u64())
+        put_u64_le(mut dyn_b, 32u64, wrap_sub32(s15, s18).to_u64())
+        put_u32_le(mut dyn_b, 40u64, s18)
+        put_u32_le(mut dyn_b, 44u64, wrap_sub32(s24, s5))
+        put_u32_le(mut dyn_b, 48u64, sum_u32_range(rv, 28u64, 4u64, false))
+        put_u32_le(mut dyn_b, 52u64, slice_u32_le(rv, 8u64))
+        rows.push(NsiTableRow {
+            key: move key
+            rw: []
+            dynamic: move dyn_b
+            static_data: clone_bytes(stat_b.view_of())
+        })
+    }
+    .Ok(move rows)
+}
+
+pub fn nsi_read_udp_stats_rows() -> Result<Vec<NsiTableRow>, u32> needs { NetRas1Host } {
+    let raw = match NetRas1Host.sysctl_query([DARWIN_CTL_NET, DARWIN_PF_INET, DARWIN_IPPROTO_UDP, 2i32], std.u64.MAX) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let rv = raw.view_of()
+    if rv.len() < 10u64 * 4u64 { return .Err(ERROR_INVALID_DATA) }
+    let (c4, c6) = match NetRas1Host.endpoint_counts(false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let fams: [u16; 2] = [2u16, 23u16]
+    let cnts: [u32; 2] = [c4, c6]
+    let rows: Vec<NsiTableRow> = []
+    for i in 0u64..2u64 {
+        let key = Vec.zeroed_u8(2u64)
+        put_u16_le(mut key, 0u64, fams[i])
+        let dyn_b = Vec.zeroed_u8(48u64)
+        put_u64_le(mut dyn_b, 0u64, slice_u32_le(rv, 0u64).to_u64())
+        put_u32_le(mut dyn_b, 8u64, slice_u32_le(rv, 16u64))
+        let in_err = wrap_add32(
+            wrap_add32(slice_u32_le(rv, 4u64), slice_u32_le(rv, 8u64)),
+            wrap_add32(slice_u32_le(rv, 24u64), slice_u32_le(rv, 12u64)),
+        )
+        put_u32_le(mut dyn_b, 12u64, in_err)
+        put_u64_le(mut dyn_b, 16u64, slice_u32_le(rv, 36u64).to_u64())
+        put_u32_le(mut dyn_b, 24u64, cnts[i])
+        rows.push(NsiTableRow { key: move key, rw: [], dynamic: move dyn_b, static_data: [] })
+    }
+    .Ok(move rows)
+}

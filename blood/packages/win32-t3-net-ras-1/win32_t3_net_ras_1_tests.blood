@@ -1,0 +1,1061 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/{nddeapi,npptools,nsi,qmgr,srvsvc,traffic,websocket}.rs
+// test contracts (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Comprehensive unit tests for `win32_t3_net_ras_1` (Wave W5 slot `0xA4`):
+/// registration/ordinals/forwards/upgrade/preserve/lifecycle, `nddeapi.dll`,
+/// `srvsvc.dll`, `traffic.dll`, `websocket.dll`, `npptools.dll`, and `qmgr.dll`.
+namespace win32_t3_net_ras_1
+
+// ---------------------------------------------------------------------------
+// Shared mock `NetRas1Host` & test helpers
+// ---------------------------------------------------------------------------
+
+priv struct MockHost {
+    tid: u32
+    pid: u32
+    now_ft: u64
+    ws_crypto_on: bool
+    ws_rand_seq: u32
+    ifaces_on: bool
+    eth0_mtu: u32
+    eth0_flags: u32
+    reverse_ifaces: bool
+    sysctl_v4_routes: Vec<u8>
+    sysctl_v6_routes: Vec<u8>
+    tcp_on: bool
+    udp_on: bool
+    last_ttl: u8
+    last_if_luid: u64
+    last_if_up: bool
+    last_route_op: u32
+    last_neigh_op: u32
+    tcp_abort_count: u32
+    sec_mode: u32 // 0 = allow, non-zero = return error code, 0xFFFF_FFFF = .None
+    sec_can_write: bool
+    sec_owner_sid: Vec<u8>
+    sec_reg_snap: Option<RegSecuritySnapshot>
+    sec_last_desired: u32
+    sec_last_sd: Vec<u8>
+    ev_valid: Set<u64>
+    ev_resets: Vec<u64>
+    dev_h: u64
+    completions: Vec<(u64, u64, u64, u64)>
+    sync_wait_rc: u32
+    valid_cbs: Set<u64>
+    cb_calls: Vec<(u64, u64, u64)> // (fn_va, a0, a3)
+    cb_last_key: Vec<u8>
+    cb_last_param_type: u32
+    cb_last_param_off: u32
+    cb_last_param_u32: u32
+    vfs_on: bool
+    vfs: Map<str, Vec<u8>>
+    reg_on: bool
+    reg_next: u64
+    reg_handles: Map<u64, str>
+    reg_keys: Set<str>
+    reg_vals: Map<str, (u32, Vec<u8>)>
+    reg_names: Map<str, str>
+    http_mode: u32 // 0 = Unavailable, 200 = Ok, else HttpStatus
+    http_last_hdrs: str
+    srv_on: bool
+    netapi_buf_va: u64
+}
+
+priv fn mock_host_new() -> MockHost {
+    let evs: Set<u64> = Set.new()
+    let cbs: Set<u64> = Set.new()
+    MockHost {
+        tid: 77u32
+        pid: 1234u32
+        now_ft: 133_000_000_000_000_000u64
+        ws_crypto_on: true
+        ws_rand_seq: 0u32
+        ifaces_on: true
+        eth0_mtu: 1500u32
+        eth0_flags: IFF_UP | IFF_RUNNING
+        reverse_ifaces: false
+        sysctl_v4_routes: []
+        sysctl_v6_routes: []
+        tcp_on: true
+        udp_on: true
+        last_ttl: 64u8
+        last_if_luid: 0u64
+        last_if_up: false
+        last_route_op: 0u32
+        last_neigh_op: 0u32
+        tcp_abort_count: 0u32
+        sec_mode: 0u32
+        sec_can_write: true
+        sec_owner_sid: [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+        sec_reg_snap: .None
+        sec_last_desired: 0u32
+        sec_last_sd: []
+        ev_valid: move evs
+        ev_resets: []
+        dev_h: 0x0000_1234u64
+        completions: []
+        sync_wait_rc: ERROR_NOT_SUPPORTED
+        valid_cbs: move cbs
+        cb_calls: []
+        cb_last_key: []
+        cb_last_param_type: 0u32
+        cb_last_param_off: 0u32
+        cb_last_param_u32: 0u32
+        vfs_on: true
+        vfs: Map.new()
+        reg_on: true
+        reg_next: 0x200u64
+        reg_handles: Map.new()
+        reg_keys: Set.new()
+        reg_vals: Map.new()
+        reg_names: Map.new()
+        http_mode: 200u32
+        http_last_hdrs: ""
+        srv_on: true
+        netapi_buf_va: 0u64
+    }
+}
+
+priv fn mock_reg_path(sub: str) -> str { to_ascii_lower(sub) }
+
+priv fn mock_reg_vkey(sub: str, val: str) -> str {
+    let k = to_ascii_lower(sub)
+    k.push("\t")
+    k.push(to_ascii_lower(val))
+    k
+}
+
+priv fn mock_build_ifaces(mtu: u32, flags: u32, rev: bool) -> Vec<HostInterface> {
+    let mac_eth: [u8; 32] = [0u8; 32]
+    mac_eth[0u64] = 0xAAu8
+    mac_eth[1u64] = 0xBBu8
+    mac_eth[2u64] = 0xCCu8
+    mac_eth[3u64] = 0x01u8
+    mac_eth[4u64] = 0x02u8
+    mac_eth[5u64] = 0x03u8
+    let eth0 = HostInterface {
+        name: "en0"
+        index: 4u32
+        flags
+        mac: mac_eth
+        mac_len: 6u64
+        if_type: IF_TYPE_ETHERNET_CSMACD
+        mtu
+        speed: 1_000_000_000u64
+        counters: [0u64; 18]
+        ipv4: [HostIpv4 { addr: [10u8, 0u8, 0u8, 2u8], mask: [255u8, 255u8, 255u8, 0u8], prefix_len: 24u8 }]
+        ipv6: [HostIpv6 { addr: [0xFEu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8], scope_id: 4u32, prefix_len: 64u8, contiguous_mask: true }]
+    }
+    let lo0 = HostInterface {
+        name: "lo0"
+        index: 1u32
+        flags: IFF_UP | IFF_RUNNING | IFF_LOOPBACK
+        mac: [0u8; 32]
+        mac_len: 0u64
+        if_type: IF_TYPE_SOFTWARE_LOOPBACK
+        mtu: 16384u32
+        speed: 0u64
+        counters: [0u64; 18]
+        ipv4: [HostIpv4 { addr: [127u8, 0u8, 0u8, 1u8], mask: [255u8, 0u8, 0u8, 0u8], prefix_len: 8u8 }]
+        ipv6: []
+    }
+    if rev { [move lo0, move eth0] } else { [move eth0, move lo0] }
+}
+
+priv fn mock_release(move sh: std.sync.Shared<std.sync.Mutex<MockHost>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockNetRas1Host(
+    move sh: std.sync.Shared<std.sync.Mutex<MockHost>>,
+): NetRas1Host needs { port_guest_mem.GuestMemSys } {
+    defer mock_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn same_allocation_generation(_a: u64, _b: u64) -> bool { true }
+    fn is_valid_callback(addr: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut s => s.valid_cbs.contains(addr) }
+    }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        let a0 = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let a2 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let a3 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            s.cb_calls.push((fn_va, a0, a3))
+            if a1 != 0u64 && is_valid_guest_span(a1, 16u64) {
+                let kp = rd_u64(a1)
+                let kl = rd_u32(a1 + 8u64).to_u64()
+                if kp != 0u64 && kl > 0u64 && kl <= 80u64 {
+                    s.cb_last_key = rd_bytes(kp, kl)
+                }
+            }
+            if a2 != 0u64 && is_valid_guest_span(a2, 24u64) {
+                let pt = rd_u32(a2)
+                let pp = rd_u64(a2 + 8u64)
+                let pl = rd_u32(a2 + 16u64).to_u64()
+                let po = rd_u32(a2 + 20u64)
+                if pp != 0u64 && pl >= 4u64 {
+                    s.cb_last_param_type = pt
+                    s.cb_last_param_off = po
+                    s.cb_last_param_u32 = rd_u32(pp)
+                }
+            }
+        }
+        .Some(0u64)
+    }
+    fn now_filetime() -> u64 { std.sync.Shared.with_mutex(sh) { mut s => s.now_ft } }
+    fn current_pid() -> u32 { std.sync.Shared.with_mutex(sh) { mut s => s.pid } }
+    fn current_thread_id() -> u32 { std.sync.Shared.with_mutex(sh) { mut s => s.tid } }
+
+    fn heap_alloc(_flags: u32, _size: u64) -> Option<u64> { .None }
+    fn heap_realloc(_flags: u32, _ptr: u64, _size: u64) -> Option<u64> { .None }
+    fn heap_free(_flags: u32, _ptr: u64) -> Option<bool> { .None }
+    fn heap_size(_flags: u32, _ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_size: u64) -> Option<u64> { .None }
+
+    fn random_bytes(count: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.ws_crypto_on { return .None }
+            let seq = s.ws_rand_seq
+            s.ws_rand_seq += 1u32
+            if count == 16u64 && seq == 0u32 {
+                // "the sample nonce" -> Base64 "dGhlIHNhbXBsZSBub25jZQ==" (RFC 6455)
+                return .Some([
+                    0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8, 0x61u8, 0x6Du8, 0x70u8
+                    0x6Cu8, 0x65u8, 0x20u8, 0x6Eu8, 0x6Fu8, 0x6Eu8, 0x63u8, 0x65u8
+                ])
+            }
+            if count == 4u64 {
+                return .Some([0x37u8, 0xFAu8, 0x21u8, 0x3Du8])
+            }
+            let out = Vec.zeroed_u8(count)
+            for i in 0u64..count { out[i] = low_u8(i + 1u64) }
+            .Some(move out)
+        }
+    }
+    fn sha1(data: [u8]) -> Option<[u8; 20]> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.ws_crypto_on { return .None }
+            let vec = std.bytes.of_str("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+            if bytes_eq(data, vec.view_of()) {
+                // RFC 6455 Section 1.3 canonical digest -> "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+                return .Some([
+                    0xB3u8, 0x7Au8, 0x4Fu8, 0x2Cu8, 0xC0u8, 0x62u8, 0x4Fu8, 0x16u8, 0x90u8, 0xF6u8
+                    0x46u8, 0x06u8, 0xCFu8, 0x38u8, 0x59u8, 0x45u8, 0xB2u8, 0xBEu8, 0xC4u8, 0xEAu8
+                ])
+            }
+            .Some([0x11u8; 20])
+        }
+    }
+
+    fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<HostInterface>, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.ifaces_on { return .Err(ERROR_NOT_SUPPORTED) }
+            .Ok(mock_build_ifaces(s.eth0_mtu, s.eth0_flags, s.reverse_ifaces))
+        }
+    }
+    fn sysctl_query(mib: [i32], _limit: u64) -> Result<Vec<u8>, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if mib.len() == 6u64 && mib[1u64] == DARWIN_PF_ROUTE {
+                if mib[3u64] == DARWIN_PF_INET { return .Ok(clone_bytes(s.sysctl_v4_routes.view_of())) }
+                if mib[3u64] == DARWIN_PF_INET6 { return .Ok(clone_bytes(s.sysctl_v6_routes.view_of())) }
+            }
+            .Err(ERROR_NOT_SUPPORTED)
+        }
+    }
+    fn read_tcp_endpoints(_table: u32) -> Result<Vec<TransportEndpoint>, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.tcp_on { return .Err(ERROR_NOT_SUPPORTED) }
+            .Ok([])
+        }
+    }
+    fn read_udp_endpoints() -> Result<Vec<TransportEndpoint>, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.udp_on { return .Err(ERROR_NOT_SUPPORTED) }
+            .Ok([])
+        }
+    }
+    fn endpoint_counts(_tcp: bool) -> Result<(u32, u32), u32> { .Ok((0u32, 0u32)) }
+    fn tcp_abort_loopback(_local: [u8; 28], _remote: [u8; 28]) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s => s.tcp_abort_count += 1u32 }
+        ERROR_SUCCESS
+    }
+
+    fn ipv4_default_ttl() -> Option<u8> { std.sync.Shared.with_mutex(sh) { mut s => .Some(s.last_ttl) } }
+    fn set_ipv4_default_ttl_local(ttl: u8) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s => s.last_ttl = ttl }
+        ERROR_SUCCESS
+    }
+    fn set_interface_status_local(luid: u64, up: bool) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            s.last_if_luid = luid
+            s.last_if_up = up
+        }
+        ERROR_SUCCESS
+    }
+    fn apply_guest_route_v4(_route: HostRouteV4, op: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s => s.last_route_op = op }
+        ERROR_SUCCESS
+    }
+    fn apply_guest_neighbour_v4(
+        _luid: u64, _ip: [u8; 4], _physical: [u8], _permanent: bool, op: u32,
+    ) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s => s.last_neigh_op = op }
+        ERROR_SUCCESS
+    }
+    fn overlay_ipv4_routes(_routes: [HostRouteV4]) -> Option<Vec<HostRouteV4>> { .None }
+    fn guest_neighbours_v4() -> Vec<GuestNeighbour> { [] }
+
+    fn machine_security_snapshot(_subkeys: [str]) -> Option<RegSecuritySnapshot> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            match s.sec_reg_snap {
+                .Some(ref_v) => .Some(ref_v.clone_snap())
+                .None => .None
+            }
+        }
+    }
+    fn access_check(sd_bytes: [u8], desired: u32, _generic_mapping: [u32; 4]) -> Option<u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            s.sec_last_desired = desired
+            s.sec_last_sd = clone_bytes(sd_bytes)
+            if s.sec_mode == std.u32.MAX { return .None }
+            .Some(s.sec_mode)
+        }
+    }
+    fn token_user_sid() -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(sh) { mut s => .Some(clone_bytes(s.sec_owner_sid.view_of())) }
+    }
+    fn can_write_net() -> bool { std.sync.Shared.with_mutex(sh) { mut s => s.sec_can_write } }
+
+    fn event_validate_modify(event_h: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if s.ev_valid.contains(event_h) { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+        }
+    }
+    fn event_reset(event_h: u64) {
+        std.sync.Shared.with_mutex(sh) { mut s => s.ev_resets.push(event_h) }
+    }
+    fn open_nsi_async_device() -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s => .Ok(s.dev_h) }
+    }
+    fn publish_io_completion(
+        device_h: u64, event_h: u64, ov_for_port: u64, ntstatus: u64, _bytes: u64,
+    ) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            s.completions.push((device_h, event_h, ov_for_port, ntstatus))
+        }
+        true
+    }
+    fn wait_sync_change(_ticket: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s => s.sync_wait_rc }
+    }
+
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.vfs_on { return .Err(ERROR_NOT_SUPPORTED) }
+            let k = to_ascii_lower(win_path)
+            match s.vfs.get_view(k) {
+                .Some(b) => .Ok(clone_bytes(b.view_of()))
+                .None => .Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn vfs_write_file(win_path: str, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.vfs_on { return ERROR_NOT_SUPPORTED }
+            s.vfs.insert(to_ascii_lower(win_path), clone_bytes(data))
+            ERROR_SUCCESS
+        }
+    }
+    fn vfs_copy_file(src_win: str, dst_win: str) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.vfs_on { return .Err(ERROR_NOT_SUPPORTED) }
+            let data = match s.vfs.get_view(to_ascii_lower(src_win)) {
+                .Some(b) => clone_bytes(b.view_of())
+                .None => return .Err(ERROR_FILE_NOT_FOUND)
+            }
+            let n = data.len()
+            s.vfs.insert(to_ascii_lower(dst_win), move data)
+            .Ok(n)
+        }
+    }
+    fn vfs_rename_or_copy(src_win: str, dst_win: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.vfs_on { return ERROR_NOT_SUPPORTED }
+            let .Some(data) = s.vfs.remove(to_ascii_lower(src_win)) else { return ERROR_FILE_NOT_FOUND }
+            s.vfs.insert(to_ascii_lower(dst_win), move data)
+            ERROR_SUCCESS
+        }
+    }
+    fn vfs_remove_file(win_path: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.vfs_on { return ERROR_NOT_SUPPORTED }
+            if s.vfs.remove(to_ascii_lower(win_path)).is_some() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn vfs_stage_path(local_win: str, pid: u32, seq: u32) -> Option<str> {
+        let out = local_win.clone()
+        out.push(".tmp.")
+        std.text.push_u64(mut out, pid.to_u64())
+        out.push(".")
+        std.text.push_u64(mut out, seq.to_u64())
+        .Some(out)
+    }
+
+    fn reg_create_key(_hkey: u64, subkey: str, _access: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.reg_on { return .Err(ERROR_NOT_SUPPORTED) }
+            let p = mock_reg_path(subkey)
+            let _ = s.reg_keys.insert(p.clone())
+            let h = s.reg_next
+            s.reg_next += 4u64
+            s.reg_handles.insert(h, move p)
+            .Ok(h)
+        }
+    }
+    fn reg_open_key(_hkey: u64, subkey: str, _access: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.reg_on { return .Err(ERROR_NOT_SUPPORTED) }
+            let p = mock_reg_path(subkey)
+            if !s.reg_keys.contains(p) { return .Err(ERROR_FILE_NOT_FOUND) }
+            let h = s.reg_next
+            s.reg_next += 4u64
+            s.reg_handles.insert(h, move p)
+            .Ok(h)
+        }
+    }
+    fn reg_close_key(hkey: u64) {
+        std.sync.Shared.with_mutex(sh) { mut s => let _ = s.reg_handles.remove(hkey) }
+    }
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            let sub = match s.reg_handles.lookup(hkey) {
+                .Some(p) => move p
+                .None => return .Err(ERROR_INVALID_HANDLE)
+            }
+            let vn = match name { .Some(n) => n.clone(), .None => "" }
+            let vk = mock_reg_vkey(sub, vn)
+            match s.reg_vals.get_view(vk) {
+                .Some(pair) => .Ok((pair.0, clone_bytes(pair.1.view_of())))
+                .None => .Err(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn reg_set_value(hkey: u64, name: Option<str>, val_type: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            let sub = match s.reg_handles.lookup(hkey) {
+                .Some(p) => move p
+                .None => return ERROR_INVALID_HANDLE
+            }
+            let vn = match name { .Some(n) => n.clone(), .None => "" }
+            let vk = mock_reg_vkey(sub, vn)
+            s.reg_vals.insert(vk.clone(), (val_type, clone_bytes(data)))
+            s.reg_names.insert(move vk, move vn)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            let sub = match s.reg_handles.lookup(hkey) {
+                .Some(p) => move p
+                .None => return ERROR_INVALID_HANDLE
+            }
+            let vk = mock_reg_vkey(sub, name)
+            let _ = s.reg_names.remove(vk)
+            if s.reg_vals.remove(vk).is_some() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_delete_tree(_hkey: u64, subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            let p = mock_reg_path(subkey)
+            let _ = s.reg_keys.remove(p)
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_enum_value(hkey: u64, index: u32) -> Result<(str, u32, Vec<u8>), u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            let sub = match s.reg_handles.lookup(hkey) {
+                .Some(p) => move p
+                .None => return .Err(ERROR_INVALID_HANDLE)
+            }
+            let prefix = "$sub\t"
+            let seen: u32 = 0u32
+            let keys = s.reg_vals.keys_view()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k.starts_with(prefix) {
+                    if seen == index {
+                        let orig = match s.reg_names.lookup(k) { .Some(n) => move n, .None => "" }
+                        if s.reg_vals.get_view(k) is .Some(pair) {
+                            return .Ok((move orig, pair.0, clone_bytes(pair.1.view_of())))
+                        }
+                    }
+                    seen += 1u32
+                }
+            }
+            .Err(ERROR_NO_MORE_ITEMS)
+        }
+    }
+
+    fn http_download_to_file(
+        _url: str, dst_stage_path: str, custom_headers: Option<str>,
+    ) -> HttpDownloadResult {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            s.http_last_hdrs = match custom_headers { .Some(h) => h.clone(), .None => "" }
+            if s.http_mode == 0u32 { return .Unavailable }
+            if s.http_mode != 200u32 { return .HttpStatus(s.http_mode) }
+            s.vfs.insert(to_ascii_lower(dst_stage_path), [1u8, 2u8, 3u8, 4u8])
+            .Ok(4u64)
+        }
+    }
+
+    fn net_share_enum_l2(_server_va: u64) -> Result<Vec<(str, u32)>, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if !s.srv_on { return .Err(ERROR_NOT_SUPPORTED) }
+            .Ok([("C:\\Public", 0u32)])
+        }
+    }
+    fn net_server_validate_l100(_server_va: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if s.srv_on { ERROR_SUCCESS } else { ERROR_NOT_SUPPORTED }
+        }
+    }
+    fn net_api_buffer_allocate(_bytes: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut s =>
+            if s.netapi_buf_va == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            .Ok(s.netapi_buf_va)
+        }
+    }
+}
+
+priv fn t_cstr(mut st: Win32T3NetRas1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    let p = state_heap_alloc(mut st, b.len() + 1u64, true)
+    wr_bytes(p, b.view_of())
+    p
+}
+
+priv fn t_wstr(mut st: Win32T3NetRas1State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = state_heap_alloc(mut st, b.len(), true)
+    wr_bytes(p, b.view_of())
+    p
+}
+
+priv fn t_args(mut st: Win32T3NetRas1State, vals: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let rcx = if vals.len() > 0u64 { vals[0u64] } else { 0u64 }
+    let rdx = if vals.len() > 1u64 { vals[1u64] } else { 0u64 }
+    let r8 = if vals.len() > 2u64 { vals[2u64] } else { 0u64 }
+    let r9 = if vals.len() > 3u64 { vals[3u64] } else { 0u64 }
+    if vals.len() <= 4u64 {
+        return Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    }
+    let rsp = state_heap_alloc(mut st, WIN64_STACK_ARG_OFFSET + (vals.len() - 4u64) * 8u64, true)
+    for i in 4u64..vals.len() {
+        wr_u64(rsp + WIN64_STACK_ARG_OFFSET + (i - 4u64) * 8u64, vals[i])
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+priv fn t_call_exp(
+    mut st: Win32T3NetRas1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, dll, name, a) else {
+        assert false
+        return 0xDEAD_BEEF_DEAD_BEEFu64
+    }
+    r
+}
+
+priv fn t_call_com(
+    mut st: Win32T3NetRas1State,
+    obj: u64,
+    slot: u64,
+    vals: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let vtbl = rd_u64(obj)
+    let tok = rd_u64(vtbl + slot * 8u64)
+    let full: Vec<u64> = [obj]
+    for i in 0u64..vals.len() { full.push(vals[i]) }
+    let a = t_args(mut st, full.view_of())
+    let .Some(r) = dispatch_va_with_host(mut st, tok, a) else {
+        assert false
+        return 0xDEAD_BEEF_DEAD_BEEFu64
+    }
+    r
+}
+
+priv fn t_make_mod(mut st: Win32T3NetRas1State, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = state_heap_alloc(mut st, NPI_MODULE_ID_SIZE, true)
+    wr_u16(p, low_u16(NPI_MODULE_ID_SIZE))
+    wr_u32(p + 4u64, MIT_GUID)
+    wr_guid(p + 8u64, nsi_module_guid(kind))
+    p
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration, ordinals, forwards, upgrade/preserve, and lifecycle
+// ---------------------------------------------------------------------------
+
+test "registration counts, ordinals, forwards, upgrade/preserve, and errors" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_A400_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 164u64
+    assert FORWARD_COUNT == 13u64
+    assert ORDINAL_EXPORT_COUNT == 26u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == COM_DISPATCH_END
+    assert DISPATCH_END <= BAND_END
+    assert data_exports().is_empty()
+    assert forward_exports().len() == 13u64
+    assert ordinal_exports().len() == 26u64
+    assert all_internal_dispatch_vas().len() == 87u64
+    assert SLICE_DLL_NAMES.len() == 7u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 7u64
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+    assert !bad_reg.contains_direct("nsi.dll", .Name("NsiFreeTable"))
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let written = register_exports(mut reg)
+    assert written == 203u64
+    assert register_exports(mut reg) == 0u64
+
+    // `nsi.dll!NsiObjectSecurity` is a Wine stub and must stay untouched.
+    assert !reg.contains_direct("nsi.dll", .Name("NsiObjectSecurity"))
+
+    // Fixed ordinals on `nddeapi.dll` (508/608 absent; SpecialCommand named-only).
+    let .Some(add_a_id) = export_id_by_name("NDDEAPI.DLL", "NDdeShareAddA") else { assert false; return }
+    assert ordinal_for_id(add_a_id) == .Some(500u16)
+    assert export_id_by_ordinal("nddeapi.dll", 500u16) == .Some(add_a_id)
+    assert export_id_by_ordinal("nddeapi.dll", 508u16) is .None
+    assert export_id_by_ordinal("nddeapi.dll", 608u16) is .None
+    let .Some(spec_id) = export_id_by_name("nddeapi.dll", "NDdeSpecialCommandA") else { assert false; return }
+    assert ordinal_for_id(spec_id) is .None
+    let .Ok(ord_res) = (try reg.resolve_detailed("nddeapi.dll", .Ordinal(500u16))) else { assert false; return }
+    assert ord_res.target == .FnPtr(DISPATCH_BASE + add_a_id.to_u64() * 16u64)
+
+    // `srvsvc.dll` sticky forwarders -> `netapi32.dll`.
+    reg.register_export("netapi32.dll", .Name("NetShareDel"), .FnPtr(0x1111_0000u64))
+    let .Ok(fwd_res) = (try reg.resolve_detailed("srvsvc.dll", .Name("NetShareDelSticky"))) else { assert false; return }
+    assert fwd_res.hops == 1u64
+    assert fwd_res.target == .FnPtr(0x1111_0000u64)
+
+    // Preserve concrete FnPtr/DataPtr; upgrade WineStub/Forward.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export("traffic.dll", .Name("TcAddClassMap"), .FnPtr(0x2222_0000u64))
+    reg2.register_export("nsi.dll", .Name("NsiFreeTable"), .DataPtr(0x3333_0000u64))
+    reg2.register_export("websocket.dll", .Name("WebSocketGetGlobalProperty"), .WineStub { module: "websocket", key: .Name("WebSocketGetGlobalProperty"), syscall: false })
+    reg2.register_forward("qmgr.dll", .Name("DllCanUnloadNow"), "other.dll", .Name("X"))
+    reg2.register_export("srvsvc.dll", .Name("NetShareAdd"), .WineStub { module: "srvsvc", key: .Name("NetShareAdd"), syscall: false })
+    reg2.register_forward("srvsvc.dll", .Name("NetShareDel"), "custom.dll", .Name("Keep"))
+    let _ = register_exports(mut reg2)
+    let .Ok(r_fn) = (try reg2.resolve_detailed("traffic.dll", .Name("TcAddClassMap"))) else { assert false; return }
+    assert r_fn.target == .FnPtr(0x2222_0000u64)
+    let .Ok(r_dp) = (try reg2.resolve_detailed("nsi.dll", .Name("NsiFreeTable"))) else { assert false; return }
+    assert r_dp.target == .DataPtr(0x3333_0000u64)
+    let .Ok(r_ws) = (try reg2.resolve_detailed("websocket.dll", .Name("WebSocketGetGlobalProperty"))) else { assert false; return }
+    assert r_ws.target is .FnPtr(_)
+    let .Ok(r_qm) = (try reg2.resolve_detailed("qmgr.dll", .Name("DllCanUnloadNow"))) else { assert false; return }
+    assert r_qm.hops == 0u64 && (r_qm.target is .FnPtr(_))
+
+    // Table metadata & VA helpers.
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        assert export_name_by_id(id).is_some()
+        assert export_dll_by_id(id).is_some()
+        let .Some(va) = export_va(id) else { assert false; return }
+        assert export_id_from_va(va) == .Some(id)
+        assert is_dispatch_va(va)
+    }
+    assert export_id_from_va(DISPATCH_BASE + 1u64) is .None
+    assert com_slot_from_va(COM_DISPATCH_BASE) == .Some(0u32)
+    assert is_dispatch_va(COM_DISPATCH_BASE + 86u64 * 16u64)
+    assert !is_dispatch_va(COM_DISPATCH_END)
+}
+
+// ---------------------------------------------------------------------------
+// 2. `nddeapi.dll` & `srvsvc.dll` & lifecycle
+// ---------------------------------------------------------------------------
+
+test "nddeapi, srvsvc, and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
+        assert !st.is_destroyed()
+        for i in 0u32..28u32 {
+            let .Some(r) = dispatch_by_id(mut st, i, Win64Args.default()) else { assert false; return }
+            let want: u64 = if i >= 6u32 && i <= 9u32 { 0u64 } else { NDDE_NOT_IMPLEMENTED.to_u64() }
+            assert r == want
+        }
+        // Fail-closed under Unavailable for NetShareCheck / NetServerDiskEnum.
+        let type_out = state_heap_alloc(mut st, 4u64, true)
+        let dev_w = t_wstr(mut st, "C:\\Public")
+        assert dispatch_by_name(mut st, "srvsvc.dll", "NetShareCheck", t_args(mut st, [0u64, dev_w, type_out])) == .Some(ERROR_NOT_SUPPORTED.to_u64())
+        assert dispatch_by_name(mut st, "srvsvc.dll", "NetFileClose", Win64Args.default()) == .Some(ERROR_FILE_NOT_FOUND.to_u64())
+        assert dispatch_by_name(mut st, "srvsvc.dll", "ServiceMain", Win64Args.default()) == .Some(0u64)
+
+        let mh = mock_host_new()
+        mh.netapi_buf_va = state_heap_alloc(mut st, 128u64, true)
+        let sh = std.sync.Shared.new_mutex(move mh)
+        let sh_l = sh.share()
+        provide { MockNetRas1Host(move sh_l) } {
+            assert t_call_exp(mut st, "srvsvc.dll", "NetShareCheck", t_args(mut st, [0u64, dev_w, type_out])) == NERR_SUCCESS.to_u64()
+            assert rd_u32(type_out) == 0u32
+            let buf_pp = state_heap_alloc(mut st, 8u64, true)
+            let read_p = state_heap_alloc(mut st, 4u64, true)
+            let tot_p = state_heap_alloc(mut st, 4u64, true)
+            let rc = t_call_exp(mut st, "srvsvc.dll", "NetServerDiskEnum", t_args(mut st, [0u64, 0u64, buf_pp, std.u32.MAX.to_u64(), read_p, tot_p, 0u64]))
+            assert rc == NERR_SUCCESS.to_u64()
+            assert rd_u64(buf_pp) != 0u64
+        }
+        mock_release(move sh)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `traffic.dll`
+// ---------------------------------------------------------------------------
+
+test "traffic.dll client/interface/flow/filter lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
+        let ch_va = state_heap_alloc(mut st, 8u64, true)
+        let handlers_va = state_heap_alloc(mut st, 32u64, true)
+        assert dispatch_by_name(mut st, "traffic.dll", "TcAddClassMap", Win64Args.default()) == .Some(ERROR_NOT_SUPPORTED.to_u64())
+        assert dispatch_by_name(mut st, "traffic.dll", "TcRegisterClient", t_args(mut st, [99u64, 0u64, handlers_va, ch_va])) == .Some(ERROR_INCOMPATIBLE_TCI_VERSION.to_u64())
+        assert dispatch_by_name(mut st, "traffic.dll", "TcRegisterClient", t_args(mut st, [2u64, 0u64, handlers_va, ch_va])) == .Some(NO_ERROR.to_u64())
+        let ch = rd_u64(ch_va)
+        assert ch != 0u64 && (ch >> 32u64) == 0u64
+
+        // Fail-closed enumeration under Unavailable.
+        let bsz = state_heap_alloc(mut st, 4u64, true)
+        assert dispatch_by_name(mut st, "traffic.dll", "TcEnumerateInterfaces", t_args(mut st, [ch, bsz, 0u64])) == .Some(ERROR_NOT_SUPPORTED.to_u64())
+
+        let sh = std.sync.Shared.new_mutex(mock_host_new())
+        let sh_l = sh.share()
+        provide { MockNetRas1Host(move sh_l) } {
+            assert t_call_exp(mut st, "traffic.dll", "TcEnumerateInterfaces", t_args(mut st, [ch, bsz, 0u64])) == ERROR_INSUFFICIENT_BUFFER.to_u64()
+            let need = rd_u32(bsz).to_u64()
+            assert need > 0u64
+            let ibuf = state_heap_alloc(mut st, need, true)
+            assert t_call_exp(mut st, "traffic.dll", "TcEnumerateInterfaces", t_args(mut st, [ch, bsz, ibuf])) == NO_ERROR.to_u64()
+
+            let ih_va = state_heap_alloc(mut st, 8u64, true)
+            let if_w = t_wstr(mut st, "en0")
+            assert t_call_exp(mut st, "traffic.dll", "TcOpenInterfaceW", t_args(mut st, [if_w, ch, 0u64, ih_va])) == NO_ERROR.to_u64()
+            let ih = rd_u64(ih_va)
+            assert ih != 0u64 && (ih >> 32u64) == 0u64
+
+            let fh_va = state_heap_alloc(mut st, 8u64, true)
+            let spec = state_heap_alloc(mut st, 72u64, true)
+            assert t_call_exp(mut st, "traffic.dll", "TcAddFlow", t_args(mut st, [ih, 0u64, 0u64, spec, fh_va])) == NO_ERROR.to_u64()
+            let fh = rd_u64(fh_va)
+            let fname = state_heap_alloc(mut st, 128u64, true)
+            assert t_call_exp(mut st, "traffic.dll", "TcGetFlowNameW", t_args(mut st, [fh, 64u64, fname])) == NO_ERROR.to_u64()
+            assert t_call_exp(mut st, "traffic.dll", "TcModifyFlow", t_args(mut st, [fh, spec])) == NO_ERROR.to_u64()
+
+            let flth_va = state_heap_alloc(mut st, 8u64, true)
+            let flt = state_heap_alloc(mut st, 32u64, true)
+            assert t_call_exp(mut st, "traffic.dll", "TcAddFilter", t_args(mut st, [fh, flt, flth_va])) == NO_ERROR.to_u64()
+            let flth = rd_u64(flth_va)
+            assert t_call_exp(mut st, "traffic.dll", "TcDeleteFilter", t_args(mut st, [flth])) == NO_ERROR.to_u64()
+            assert t_call_exp(mut st, "traffic.dll", "TcDeleteFlow", t_args(mut st, [fh])) == NO_ERROR.to_u64()
+            assert t_call_exp(mut st, "traffic.dll", "TcCloseInterface", t_args(mut st, [ih])) == NO_ERROR.to_u64()
+            assert t_call_exp(mut st, "traffic.dll", "TcDeregisterClient", t_args(mut st, [ch])) == NO_ERROR.to_u64()
+        }
+        mock_release(move sh)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `websocket.dll`
+// ---------------------------------------------------------------------------
+
+test "websocket.dll fail-closed crypto and RFC 6455 handshake/frame round-trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
+        let ver_va = state_heap_alloc(mut st, 4u64, true)
+        let vsz_va = state_heap_alloc(mut st, 4u64, true)
+        wr_u32(vsz_va, 4u32)
+        assert dispatch_by_name(mut st, "websocket.dll", "WebSocketGetGlobalProperty", t_args(mut st, [WS_PROP_SUPPORTED_VERSIONS.to_u64(), ver_va, vsz_va])) == .Some(ret_i32(S_OK))
+        assert rd_u32(ver_va) == 13u32
+
+        let hc_va = state_heap_alloc(mut st, 8u64, true)
+        let hs_va = state_heap_alloc(mut st, 8u64, true)
+        assert dispatch_by_name(mut st, "websocket.dll", "WebSocketCreateClientHandle", t_args(mut st, [0u64, 0u64, hc_va])) == .Some(ret_i32(S_OK))
+        let hc = rd_u64(hc_va)
+        assert (hc >> 32u64) == 0u64
+        let out_h = state_heap_alloc(mut st, 8u64, true)
+        let out_n = state_heap_alloc(mut st, 4u64, true)
+        // Fail closed when NetRas1Host.random_bytes is unavailable.
+        let rc_fail = dispatch_by_name(mut st, "websocket.dll", "WebSocketBeginClientHandshake", t_args(mut st, [hc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, out_h, out_n]))
+        assert rc_fail == .Some(ret_i32(E_NOTIMPL))
+
+        let sh = std.sync.Shared.new_mutex(mock_host_new())
+        let sh_l = sh.share()
+        provide { MockNetRas1Host(move sh_l) } {
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketBeginClientHandshake", t_args(mut st, [hc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, out_h, out_n])) == ret_i32(S_OK)
+            let req_h = rd_u64(out_h)
+            let req_n = rd_u32(out_n).to_u64()
+            assert req_n == 4u64
+
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketCreateServerHandle", t_args(mut st, [0u64, 0u64, hs_va])) == ret_i32(S_OK)
+            let hs = rd_u64(hs_va)
+            let resp_h_va = state_heap_alloc(mut st, 8u64, true)
+            let resp_n_va = state_heap_alloc(mut st, 4u64, true)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketBeginServerHandshake", t_args(mut st, [hs, 0u64, 0u64, 0u64, req_h, req_n, resp_h_va, resp_n_va])) == ret_i32(S_OK)
+            let resp_h = rd_u64(resp_h_va)
+            let resp_n = rd_u32(resp_n_va).to_u64()
+            assert resp_n == 3u64
+            // Check canonical RFC 6455 Sec-WebSocket-Accept header.
+            let acc_v = rd_u64(resp_h + 2u64 * 32u64 + 16u64)
+            let acc_l = rd_u32(resp_h + 2u64 * 32u64 + 24u64).to_u64()
+            assert (try std.text.from_utf8_slice(rd_bytes(acc_v, acc_l).view_of())).ok() == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketEndClientHandshake", t_args(mut st, [hc, resp_h, resp_n, 0u64, 0u64, 0u64])) == ret_i32(S_OK)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketEndServerHandshake", t_args(mut st, [hs])) == ret_i32(S_OK)
+
+            // Client sends "hello" (masked).
+            let msg_va = t_cstr(mut st, "hello")
+            let sbuf = state_heap_alloc(mut st, 16u64, true)
+            wr_u64(sbuf, msg_va)
+            wr_u32(sbuf + 8u64, 5u32)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketSend", t_args(mut st, [hc, WS_BUF_UTF8_MESSAGE.to_u64(), sbuf, 0xCAFEu64])) == ret_i32(S_OK)
+
+            let abuf = state_heap_alloc(mut st, 16u64, true)
+            let acnt = state_heap_alloc(mut st, 4u64, true)
+            let aact = state_heap_alloc(mut st, 4u64, true)
+            let abty = state_heap_alloc(mut st, 4u64, true)
+            let aapp = state_heap_alloc(mut st, 8u64, true)
+            let actx = state_heap_alloc(mut st, 8u64, true)
+            wr_u32(acnt, 1u32)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketGetAction", t_args(mut st, [hc, WS_QUEUE_SEND.to_u64(), abuf, acnt, aact, abty, aapp, actx])) == ret_i32(S_OK)
+            assert rd_u32(aact) == WS_ACTION_SEND_TO_NETWORK
+            let wptr = rd_u64(abuf)
+            let wlen = rd_u32(abuf + 8u64).to_u64()
+            assert wlen == 11u64 // 2 hdr + 4 mask + 5 payload
+            let wire = rd_bytes(wptr, wlen)
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketCompleteAction", t_args(mut st, [hc, rd_u64(actx), low_u32(wlen).to_u64()]))
+            wr_u32(acnt, 1u32)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketGetAction", t_args(mut st, [hc, WS_QUEUE_SEND.to_u64(), abuf, acnt, aact, abty, aapp, actx])) == ret_i32(S_OK)
+            assert rd_u32(aact) == WS_ACTION_INDICATE_SEND_COMPLETE
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketCompleteAction", t_args(mut st, [hc, rd_u64(actx), 0u64]))
+
+            // Server receives wire bytes.
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketReceive", t_args(mut st, [hs, 0u64, 0xBEEFu64])) == ret_i32(S_OK)
+            wr_u32(acnt, 1u32)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketGetAction", t_args(mut st, [hs, WS_QUEUE_RECEIVE.to_u64(), abuf, acnt, aact, abty, aapp, actx])) == ret_i32(S_OK)
+            assert rd_u32(aact) == WS_ACTION_RECEIVE_FROM_NETWORK
+            wr_bytes(rd_u64(abuf), wire.view_of())
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketCompleteAction", t_args(mut st, [hs, rd_u64(actx), low_u32(wlen).to_u64()]))
+            wr_u32(acnt, 1u32)
+            assert t_call_exp(mut st, "websocket.dll", "WebSocketGetAction", t_args(mut st, [hs, WS_QUEUE_RECEIVE.to_u64(), abuf, acnt, aact, abty, aapp, actx])) == ret_i32(S_OK)
+            assert rd_u32(aact) == WS_ACTION_INDICATE_RECEIVE_COMPLETE
+            assert rd_u32(abty) == WS_BUF_UTF8_MESSAGE
+            assert rd_u32(abuf + 8u64) == 5u32
+            assert (try std.text.from_utf8_slice(rd_bytes(rd_u64(abuf), 5u64).view_of())).ok() == .Some("hello")
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketCompleteAction", t_args(mut st, [hs, rd_u64(actx), 0u64]))
+
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketAbortHandle", t_args(mut st, [hc]))
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketDeleteHandle", t_args(mut st, [hc]))
+            let _ = t_call_exp(mut st, "websocket.dll", "WebSocketDeleteHandle", t_args(mut st, [hs]))
+        }
+        mock_release(move sh)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `npptools.dll`
+// ---------------------------------------------------------------------------
+
+test "npptools.dll heap, blob CRUD, marshal, file/reg fail-closed and mock" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
+        assert dispatch_by_name(mut st, "npptools.dll", "NmHeapSetMaxSize", t_args(mut st, [64u64])) == .Some(std.u32.MAX.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "NmHeapAllocate", t_args(mut st, [128u64])) == .Some(0u64)
+        let .Some(hp) = dispatch_by_name(mut st, "npptools.dll", "NmHeapAllocate", t_args(mut st, [32u64])) else { assert false; return }
+        assert hp != 0u64
+        let .Some(hsz) = dispatch_by_name(mut st, "npptools.dll", "NmHeapSize", t_args(mut st, [hp])) else { assert false; return }
+        assert hsz >= 32u64
+        let _ = dispatch_by_name(mut st, "npptools.dll", "NmHeapFree", t_args(mut st, [hp]))
+        assert dispatch_by_name(mut st, "npptools.dll", "NmHeapSetMaxSize", t_args(mut st, [1048576u64])) == .Some(64u64)
+
+        let hb_va = state_heap_alloc(mut st, 8u64, true)
+        assert dispatch_by_name(mut st, "npptools.dll", "CreateBlob", t_args(mut st, [hb_va])) == .Some(NMERR_SUCCESS.to_u64())
+        let hb = rd_u64(hb_va)
+        assert hb != 0u64 && (hb >> 32u64) == 0u64
+        let own = t_cstr(mut st, "NPP")
+        let cat = t_cstr(mut st, "Config")
+        let tag = t_cstr(mut st, "Mode")
+        let val = t_cstr(mut st, "Fast")
+        assert dispatch_by_name(mut st, "npptools.dll", "SetStringInBlob", t_args(mut st, [hb, own, cat, tag, val])) == .Some(NMERR_SUCCESS.to_u64())
+        let out_s = state_heap_alloc(mut st, 8u64, true)
+        assert dispatch_by_name(mut st, "npptools.dll", "GetStringFromBlob", t_args(mut st, [hb, own, cat, tag, out_s])) == .Some(NMERR_SUCCESS.to_u64())
+        assert (try win32_rt_base.read_cstr_u8_lossy(rd_u64(out_s), 64u64)).ok() == .Some("Fast")
+
+        let tag_d = t_cstr(mut st, "Count")
+        let out_d = state_heap_alloc(mut st, 4u64, true)
+        assert dispatch_by_name(mut st, "npptools.dll", "SetDwordInBlob", t_args(mut st, [hb, own, cat, tag_d, 42u64])) == .Some(NMERR_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "GetDwordFromBlob", t_args(mut st, [hb, own, cat, tag_d, out_d])) == .Some(NMERR_SUCCESS.to_u64())
+        assert rd_u32(out_d) == 42u32
+
+        let tag_b = t_cstr(mut st, "Enabled")
+        let out_b = state_heap_alloc(mut st, 4u64, true)
+        assert dispatch_by_name(mut st, "npptools.dll", "SetBoolInBlob", t_args(mut st, [hb, own, cat, tag_b, 1u64])) == .Some(NMERR_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "GetBoolFromBlob", t_args(mut st, [hb, own, cat, tag_b, out_b])) == .Some(NMERR_SUCCESS.to_u64())
+        assert rd_u32(out_b) == 1u32
+
+        // Lock blocks mutation; unlock restores.
+        assert dispatch_by_name(mut st, "npptools.dll", "LockBlob", t_args(mut st, [hb])) == .Some(NMERR_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "SetDwordInBlob", t_args(mut st, [hb, own, cat, tag_d, 99u64])) == .Some(NMERR_BLOB_LOCKED.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "UnlockBlob", t_args(mut st, [hb])) == .Some(NMERR_SUCCESS.to_u64())
+
+        // Marshal / UnMarshal round-trip.
+        let msz_va = state_heap_alloc(mut st, 4u64, true)
+        let mbuf_va = state_heap_alloc(mut st, 8u64, true)
+        assert dispatch_by_name(mut st, "npptools.dll", "MarshalBlob", t_args(mut st, [hb, msz_va, mbuf_va])) == .Some(NMERR_SUCCESS.to_u64())
+        let hb2_va = state_heap_alloc(mut st, 8u64, true)
+        assert dispatch_by_name(mut st, "npptools.dll", "CreateBlob", t_args(mut st, [hb2_va])) == .Some(NMERR_SUCCESS.to_u64())
+        let hb2 = rd_u64(hb2_va)
+        assert dispatch_by_name(mut st, "npptools.dll", "UnMarshalBlob", t_args(mut st, [hb2, rd_u32(msz_va).to_u64(), rd_u64(mbuf_va)])) == .Some(NMERR_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "GetDwordFromBlob", t_args(mut st, [hb2, own, cat, tag_d, out_d])) == .Some(NMERR_SUCCESS.to_u64())
+        assert rd_u32(out_d) == 42u32
+        assert dispatch_by_name(mut st, "npptools.dll", "RemoveFromBlob", t_args(mut st, [hb2, own, cat, tag_d])) == .Some(NMERR_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "npptools.dll", "GetDwordFromBlob", t_args(mut st, [hb2, own, cat, tag_d, out_d])) == .Some(NMERR_BLOB_ENTRY_DOES_NOT_EXIST.to_u64())
+        let _ = dispatch_by_name(mut st, "npptools.dll", "NmHeapFree", t_args(mut st, [rd_u64(mbuf_va)]))
+        assert dispatch_by_name(mut st, "npptools.dll", "DestroyBlob", t_args(mut st, [hb2])) == .Some(NMERR_SUCCESS.to_u64())
+
+        // Fail-closed file write under Unavailable, succeeds under mock.
+        let fp = t_cstr(mut st, "C:\\test.blob")
+        assert dispatch_by_name(mut st, "npptools.dll", "WriteBlobToFile", t_args(mut st, [hb, fp])) == .Some(NMERR_INVALID_FILE.to_u64())
+
+        let sh = std.sync.Shared.new_mutex(mock_host_new())
+        let sh_l = sh.share()
+        provide { MockNetRas1Host(move sh_l) } {
+            assert t_call_exp(mut st, "npptools.dll", "WriteBlobToFile", t_args(mut st, [hb, fp])) == NMERR_SUCCESS.to_u64()
+            let hb3_va = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_exp(mut st, "npptools.dll", "ReadBlobFromFile", t_args(mut st, [hb3_va, fp])) == NMERR_SUCCESS.to_u64()
+            let hb3 = rd_u64(hb3_va)
+            assert t_call_exp(mut st, "npptools.dll", "GetDwordFromBlob", t_args(mut st, [hb3, own, cat, tag_d, out_d])) == NMERR_SUCCESS.to_u64()
+            assert rd_u32(out_d) == 42u32
+            assert t_call_exp(mut st, "npptools.dll", "DestroyBlob", t_args(mut st, [hb3])) == NMERR_SUCCESS.to_u64()
+
+            let rk = t_cstr(mut st, "Software\\TestNpp")
+            assert t_call_exp(mut st, "npptools.dll", "RegCreateBlobKey", t_args(mut st, [HKEY_LOCAL_MACHINE, rk, hb])) == NMERR_SUCCESS.to_u64()
+            let hb4_va = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_exp(mut st, "npptools.dll", "RegOpenBlobKey", t_args(mut st, [HKEY_LOCAL_MACHINE, rk, hb4_va])) == NMERR_SUCCESS.to_u64()
+            assert t_call_exp(mut st, "npptools.dll", "DestroyBlob", t_args(mut st, [rd_u64(hb4_va)])) == NMERR_SUCCESS.to_u64()
+        }
+        mock_release(move sh)
+        assert dispatch_by_name(mut st, "npptools.dll", "DestroyBlob", t_args(mut st, [hb])) == .Some(NMERR_SUCCESS.to_u64())
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `qmgr.dll` (BITS 1.0–3.0 COM lifecycle)
+// ---------------------------------------------------------------------------
+
+test "qmgr.dll exports, manager, job, local transfer, HTTP error, and release" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try Win32T3NetRas1State.new() else { assert false; return }
+        assert dispatch_by_name(mut st, "qmgr.dll", "DllCanUnloadNow", Win64Args.default()) == .Some(ret_i32(S_OK))
+        assert dispatch_by_name(mut st, "qmgr.dll", "DllRegisterServer", Win64Args.default()) == .Some(ret_i32(S_OK))
+        assert dispatch_by_name(mut st, "qmgr.dll", "DllUnregisterServer", Win64Args.default()) == .Some(ret_i32(S_OK))
+        assert dispatch_by_name(mut st, "qmgr.dll", "ServiceMain", Win64Args.default()) == .Some(0u64)
+
+        let mh = mock_host_new()
+        mh.vfs.insert("c:\\src.bin", [9u8, 8u8, 7u8])
+        let sh = std.sync.Shared.new_mutex(move mh)
+        let sh_l = sh.share()
+        provide { MockNetRas1Host(move sh_l) } {
+            let clsid_va = state_heap_alloc(mut st, 16u64, true)
+            let iid_cf_va = state_heap_alloc(mut st, 16u64, true)
+            let iid_mgr_va = state_heap_alloc(mut st, 16u64, true)
+            let iid_http_va = state_heap_alloc(mut st, 16u64, true)
+            wr_guid(clsid_va, CLSID_BACKGROUND_COPY_MANAGER3_0)
+            wr_guid(iid_cf_va, IID_ICLASSFACTORY)
+            wr_guid(iid_mgr_va, IID_IBACKGROUND_COPY_MANAGER)
+            wr_guid(iid_http_va, IID_IBACKGROUND_COPY_JOB_HTTP_OPTIONS)
+
+            let cf_pp = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_exp(mut st, "qmgr.dll", "DllGetClassObject", t_args(mut st, [clsid_va, iid_cf_va, cf_pp])) == ret_i32(S_OK)
+            let cf = rd_u64(cf_pp)
+            assert t_call_exp(mut st, "qmgr.dll", "DllCanUnloadNow", Win64Args.default()) == ret_i32(S_FALSE)
+
+            let mgr_pp = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, cf, 3u64, [0u64, iid_mgr_va, mgr_pp]) == ret_i32(S_OK)
+            let mgr = rd_u64(mgr_pp)
+            let _ = t_call_com(mut st, cf, 2u64, [])
+
+            // Create local download job.
+            let jname = t_wstr(mut st, "PatchJob")
+            let jguid = state_heap_alloc(mut st, 16u64, true)
+            let job_pp = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, mgr, 3u64, [jname, 0u64, jguid, job_pp]) == ret_i32(S_OK)
+            let job = rd_u64(job_pp)
+
+            // Dual interface `IBackgroundCopyJobHttpOptions`.
+            let http_pp = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, job, 0u64, [iid_http_va, http_pp]) == ret_i32(S_OK)
+            let http_obj = rd_u64(http_pp)
+            let hdr_w = t_wstr(mut st, "X-Test: 1\r\n")
+            assert t_call_com(mut st, http_obj, 7u64, [hdr_w]) == ret_i32(S_OK)
+            let _ = t_call_com(mut st, http_obj, 2u64, [])
+
+            // AddFile & Resume & Complete.
+            let src_w = t_wstr(mut st, "C:\\src.bin")
+            let dst_w = t_wstr(mut st, "C:\\dst.bin")
+            assert t_call_com(mut st, job, 4u64, [src_w, dst_w]) == ret_i32(S_OK)
+            assert t_call_com(mut st, job, 7u64, []) == ret_i32(S_OK)
+            let jst_va = state_heap_alloc(mut st, 4u64, true)
+            assert t_call_com(mut st, job, 14u64, [jst_va]) == ret_i32(S_OK)
+            assert rd_u32(jst_va) == BG_JOB_STATE_TRANSFERRED
+            assert t_call_com(mut st, job, 9u64, []) == ret_i32(S_OK)
+            assert t_call_com(mut st, job, 14u64, [jst_va]) == ret_i32(S_OK)
+            assert rd_u32(jst_va) == BG_JOB_STATE_ACKNOWLEDGED
+            let _ = t_call_com(mut st, job, 2u64, [])
+
+            // HTTP 404 job -> BG_JOB_STATE_ERROR + Cancel.
+            std.sync.Shared.with_mutex(sh) { mut s => s.http_mode = 404u32 }
+            let job2_pp = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, mgr, 3u64, [jname, 0u64, jguid, job2_pp]) == ret_i32(S_OK)
+            let job2 = rd_u64(job2_pp)
+            let url_w = t_wstr(mut st, "https://example.invalid/missing")
+            let dst2_w = t_wstr(mut st, "C:\\dst2.bin")
+            assert t_call_com(mut st, job2, 4u64, [url_w, dst2_w]) == ret_i32(S_OK)
+            assert t_call_com(mut st, job2, 7u64, []) == ret_i32(S_OK)
+            assert t_call_com(mut st, job2, 14u64, [jst_va]) == ret_i32(S_OK)
+            assert rd_u32(jst_va) == BG_JOB_STATE_ERROR
+            let err_pp = state_heap_alloc(mut st, 8u64, true)
+            assert t_call_com(mut st, job2, 15u64, [err_pp]) == ret_i32(S_OK)
+            let _ = t_call_com(mut st, rd_u64(err_pp), 2u64, [])
+            assert t_call_com(mut st, job2, 8u64, []) == ret_i32(S_OK)
+            let _ = t_call_com(mut st, job2, 2u64, [])
+
+            let _ = t_call_com(mut st, mgr, 2u64, [])
+            assert t_call_exp(mut st, "qmgr.dll", "DllCanUnloadNow", Win64Args.default()) == ret_i32(S_OK)
+        }
+        let copied = std.sync.Shared.with_mutex(sh) { mut s =>
+            match s.vfs.get_view("c:\\dst.bin") { .Some(b) => clone_bytes(b.view_of()), .None => [] }
+        }
+        assert copied.len() == 3u64 && copied[0u64] == 9u8
+        mock_release(move sh)
+        st.destroy()
+    }
+}

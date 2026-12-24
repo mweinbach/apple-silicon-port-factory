@@ -1,0 +1,1126 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/nsi/{set,retail}.rs (Wine 12.0-rc2
+// include/wine/nsi.h and dlls/nsi/nsi.c; Copyright (C) 2021 Huw Davies and
+// the Wine project authors).
+
+/// `nsi.dll` active-store mutations (`NsiSetAllParameters{,Ex}`,
+/// `NsiSetParameter{,Ex}`) backed by `NetRas1Host` guest-local IP Helper hooks,
+/// plus the 5 retail persistent-with-mask exports
+/// (`NsiFreePersistentDataWithMaskTable`, `NsiSetAllPersistentParametersWithMask`,
+/// `NsiGetAllPersistentParametersWithMask`,
+/// `NsiEnumerateObjectsAllPersistentParametersWithMask`,
+/// `NsiAllocateAndGetPersistentDataWithMaskTable`) backed by guest registry
+/// `HKLM\System\CurrentControlSet\Control\Nsi\{guid}\{table}` (`REG_BINARY`
+/// `[rw || mask]`).
+namespace win32_t3_net_ras_1
+
+pub const NSI_STORE_PERSISTENT: u32 = 0u32
+pub const NSI_STORE_ACTIVE: u32 = 1u32
+pub const NSI_STORE_BOTH: u32 = 2u32
+pub const NSI_STORE_CURRENT: u32 = 3u32
+
+pub const NSI_SET_DEFAULT: u32 = 0u32
+pub const NSI_SET_CREATE_ONLY: u32 = 1u32
+pub const NSI_SET_CREATE_OR_SET: u32 = 2u32
+pub const NSI_SET_DELETE: u32 = 3u32
+pub const NSI_SET_RESET: u32 = 4u32
+
+priv const WIN_AF_INET: u16 = 2u16
+priv const WIN_AF_INET6: u16 = 23u16
+
+priv const KEY_QUERY_VALUE: u32 = 0x0001u32
+priv const KEY_SET_VALUE: u32 = 0x0002u32
+priv const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008u32
+priv const KEY_READ_NSI: u32 = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS
+priv const KEY_WRITE_NSI: u32 = KEY_QUERY_VALUE | KEY_SET_VALUE
+priv const REG_BINARY: u32 = 3u32
+priv const NSI_PERSISTENT_REG_ROOT: str = "System\\CurrentControlSet\\Control\\Nsi"
+
+// ---------------------------------------------------------------------------
+// Active-store mutations (`NsiSetAllParameters{,Ex}`, `NsiSetParameter{,Ex}`)
+// ---------------------------------------------------------------------------
+
+priv fn validate_store_and_action(store: u32, action: u32) -> Result<(), u32> {
+    if store == NSI_STORE_ACTIVE || store == NSI_STORE_CURRENT {
+        if action > NSI_SET_RESET { return .Err(ERROR_INVALID_PARAMETER) }
+        return .Ok(())
+    }
+    if store == NSI_STORE_PERSISTENT || store == NSI_STORE_BOTH {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn apply_compartment_rw(
+    mut st: Win32T3NetRas1State,
+    key: [u8],
+    rw_bytes: [u8],
+    offset: u64,
+    action: u32,
+) -> u32 needs { NetRas1Host } {
+    if action != NSI_SET_DEFAULT && action != NSI_SET_CREATE_OR_SET {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !key.is_empty() {
+        if key.len() != 4u64 { return ERROR_INVALID_PARAMETER }
+        if slice_u32_le(key, 0u64) != 1u32 { return ERROR_NOT_FOUND }
+    }
+    let .Some(end) = checked_add64(offset, rw_bytes.len()) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if rw_bytes.is_empty() || end > 16u64 || (offset % 4u64) != 0u64 || (rw_bytes.len() % 4u64) != 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let merged = Vec.zeroed_u8(16u64)
+    for i in 0u64..16u64 { merged[i] = 0xFFu8 }
+    put_slice(mut merged, offset, rw_bytes)
+    let not_fwd = slice_u32_le(merged.view_of(), 0u64)
+    let default_ttl = slice_u32_le(merged.view_of(), 8u64)
+    if (not_fwd != 0u32 && not_fwd != 1u32 && not_fwd != std.u32.MAX)
+        || (default_ttl == 0u32 || (default_ttl > 255u32 && default_ttl != std.u32.MAX))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if nsi_sec_check_write(mut st, NSI_MOD_IPV4, NSI_IP_COMPARTMENT_TABLE, false) is .Err(code) {
+        return code
+    }
+    if default_ttl == std.u32.MAX && not_fwd == std.u32.MAX {
+        return ERROR_NOT_SUPPORTED
+    }
+    if not_fwd == 0u32 {
+        return ERROR_NOT_SUPPORTED
+    }
+    if default_ttl != std.u32.MAX {
+        return NetRas1Host.set_ipv4_default_ttl_local(low_u8(default_ttl.to_u64()))
+    }
+    ERROR_SUCCESS
+}
+
+priv fn apply_ndis_ifinfo_rw(
+    mut st: Win32T3NetRas1State,
+    key: [u8],
+    rw_bytes: [u8],
+    offset: u64,
+    action: u32,
+) -> u32 needs { NetRas1Host } {
+    if action != NSI_SET_DEFAULT && action != NSI_SET_CREATE_OR_SET {
+        return ERROR_INVALID_PARAMETER
+    }
+    if key.len() != 8u64 { return ERROR_INVALID_PARAMETER }
+    let luid = slice_u64_le(key, 0u64)
+    let .Some(end) = checked_add64(offset, rw_bytes.len()) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if rw_bytes.is_empty() || end > NSI_NDIS_IFINFO_RW_SIZE {
+        return ERROR_INVALID_PARAMETER
+    }
+    if offset > NSI_NDIS_IFINFO_RW_ADMIN_OFF || end < NSI_NDIS_IFINFO_RW_ADMIN_OFF + 4u64 {
+        return ERROR_NOT_SUPPORTED
+    }
+    let status = slice_u32_le(rw_bytes, NSI_NDIS_IFINFO_RW_ADMIN_OFF - offset)
+    if status != NET_IF_ADMIN_STATUS_UP && status != NET_IF_ADMIN_STATUS_DOWN {
+        return ERROR_INVALID_PARAMETER
+    }
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(rows) => move rows
+        .Err(code) => return code
+    }
+    let found = false
+    let is_lb = false
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].luid() == luid {
+            found = true
+            is_lb = ifaces[i].is_loopback()
+            break
+        }
+    }
+    if !found { return ERROR_FILE_NOT_FOUND }
+    if is_lb { return ERROR_NOT_SUPPORTED }
+    if nsi_sec_check_write(mut st, NSI_MOD_NDIS, NSI_NDIS_IFINFO_TABLE, false) is .Err(code) {
+        return code
+    }
+    NetRas1Host.set_interface_status_local(luid, status == NET_IF_ADMIN_STATUS_UP)
+}
+
+priv fn action_to_table_op(action: u32) -> Option<u32> {
+    match action {
+        NSI_SET_CREATE_ONLY => .Some(NET_TABLE_OP_CREATE)
+        NSI_SET_DEFAULT | NSI_SET_CREATE_OR_SET => .Some(NET_TABLE_OP_CREATE_OR_SET)
+        NSI_SET_DELETE => .Some(NET_TABLE_OP_DELETE)
+        _ => .None
+    }
+}
+
+priv fn apply_ipv4_forward(
+    mut st: Win32T3NetRas1State,
+    key: [u8],
+    rw_bytes: [u8],
+    action: u32,
+) -> u32 needs { NetRas1Host } {
+    let .Some(op) = action_to_table_op(action) else { return ERROR_NOT_SUPPORTED }
+    if key.len() != 48u64 { return ERROR_INVALID_PARAMETER }
+    let prefix: [u8; 4] = [key[4u64], key[5u64], key[6u64], key[7u64]]
+    let prefix_len = key[8u64]
+    let k_luid = slice_u64_le(key, 24u64)
+    let k_luid2 = slice_u64_le(key, 32u64)
+    let next_hop: [u8; 4] = [key[40u64], key[41u64], key[42u64], key[43u64]]
+    if prefix_len > 32u8 || prefix[0u64] >= 224u8 || next_hop[0u64] >= 224u8 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let mask: u32 = if prefix_len == 0u8 {
+        0u32
+    } else {
+        std.u32.MAX << (32u32 - prefix_len.to_u32())
+    }
+    if (slice_u32_be(prefix, 0u64) & ~mask) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let metric: u32 = if op == NET_TABLE_OP_DELETE {
+        0u32
+    } else {
+        if rw_bytes.len() < 24u64 || rw_bytes.len() > 32u64 {
+            return ERROR_INVALID_PARAMETER
+        }
+        slice_u32_le(rw_bytes, 12u64)
+    }
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(rows) => move rows
+        .Err(code) => return code
+    }
+    let luid = if k_luid != 0u64 { k_luid } else { k_luid2 }
+    let found = false
+    let if_index: u32 = 0u32
+    let is_lb = false
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].luid() == luid {
+            found = true
+            if_index = ifaces[i].index
+            is_lb = ifaces[i].is_loopback()
+            break
+        }
+    }
+    if !found { return ERROR_FILE_NOT_FOUND }
+    if nsi_sec_check_write(mut st, NSI_MOD_IPV4, NSI_IP_FORWARD_TABLE, action == NSI_SET_RESET) is .Err(code) {
+        return code
+    }
+    let is_gw = next_hop[0u64] != 0u8 || next_hop[1u64] != 0u8 || next_hop[2u64] != 0u8 || next_hop[3u64] != 0u8
+    let row = HostRouteV4 {
+        prefix
+        prefix_len
+        next_hop
+        if_index
+        luid
+        is_gateway: is_gw
+        is_loopback: is_lb
+        metric
+    }
+    NetRas1Host.apply_guest_route_v4(row, op)
+}
+
+priv fn apply_ipv4_neighbour(
+    mut st: Win32T3NetRas1State,
+    key: [u8],
+    rw_bytes: [u8],
+    action: u32,
+) -> u32 needs { NetRas1Host } {
+    let .Some(op) = action_to_table_op(action) else { return ERROR_NOT_SUPPORTED }
+    if key.len() != 24u64 { return ERROR_INVALID_PARAMETER }
+    let k_luid = slice_u64_le(key, 0u64)
+    let k_luid2 = slice_u64_le(key, 8u64)
+    let addr: [u8; 4] = [key[16u64], key[17u64], key[18u64], key[19u64]]
+    if addr[0u64] == 0u8 || addr[0u64] >= 224u8 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let physical: Vec<u8> = if op == NET_TABLE_OP_DELETE {
+        []
+    } else {
+        if rw_bytes.len() != 32u64 { return ERROR_INVALID_PARAMETER }
+        let any_nz = false
+        let mac: Vec<u8> = Vec.with_capacity(6u64)
+        for i in 0u64..6u64 {
+            if rw_bytes[i] != 0u8 { any_nz = true }
+            mac.push(rw_bytes[i])
+        }
+        if !any_nz { return ERROR_INVALID_PARAMETER }
+        move mac
+    }
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(rows) => move rows
+        .Err(code) => return code
+    }
+    let luid = if k_luid != 0u64 { k_luid } else { k_luid2 }
+    let found = for i in 0u64..ifaces.len() {
+        if ifaces[i].luid() == luid { break true }
+    } else {
+        false
+    }
+    if !found { return ERROR_FILE_NOT_FOUND }
+    if nsi_sec_check_write(mut st, NSI_MOD_IPV4, NSI_IP_NEIGHBOUR_TABLE, action == NSI_SET_RESET) is .Err(code) {
+        return code
+    }
+    NetRas1Host.apply_guest_neighbour_v4(luid, addr, physical.view_of(), true, op)
+}
+
+priv fn apply_tcp_delete(
+    mut st: Win32T3NetRas1State,
+    key: [u8],
+    action: u32,
+    table: u32,
+) -> u32 needs { NetRas1Host } {
+    if table == NSI_TCP_ALL_TABLE && action != NSI_SET_DELETE {
+        return ERROR_NOT_SUPPORTED
+    }
+    if action != NSI_SET_DEFAULT && action != NSI_SET_CREATE_OR_SET && action != NSI_SET_DELETE {
+        return ERROR_INVALID_PARAMETER
+    }
+    if key.len() != 56u64 { return ERROR_INVALID_PARAMETER }
+    let local_af = slice_u16_le(key, 0u64)
+    let remote_af = slice_u16_le(key, 28u64)
+    if local_af != remote_af || (local_af != WIN_AF_INET && local_af != WIN_AF_INET6) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if nsi_sec_check_write(mut st, NSI_MOD_TCP, table, false) is .Err(code) {
+        return code
+    }
+    let local: [u8; 28] = [0u8; 28]
+    let remote: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        local[i] = key[i]
+        remote[i] = key[28u64 + i]
+    }
+    NetRas1Host.tcp_abort_loopback(local, remote)
+}
+
+priv fn read_set_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if len == 0u64 { return .Ok([]) }
+    if addr == 0u64 || !accessible_bytes(addr, len, false) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(rd_bytes(addr, len))
+}
+
+priv fn nsi_set_all_impl(
+    mut st: Win32T3NetRas1State,
+    store: u32,
+    action: u32,
+    mod_va: u64,
+    table_raw: u64,
+    key_va: u64,
+    key_size: u64,
+    rw_va: u64,
+    rw_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if validate_store_and_action(store, action) is .Err(c) { return c }
+    let mod_bytes = match read_set_bytes(mod_va, NPI_MODULE_ID_SIZE) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    let mtype = slice_u32_le(mod_bytes.view_of(), 4u64)
+    let g = (try port_bytes.Guid.from_le_slice(mod_bytes.view_of()[8u64..24u64])).ok() ?? port_bytes.Guid.nil()
+    let .Some(module) = nsi_identify_module(mtype, g) else { return ERROR_NOT_SUPPORTED }
+    if table_raw > std.u32.MAX.to_u64() { return ERROR_INVALID_PARAMETER }
+    let table = low_u32(table_raw)
+    let key = match read_set_bytes(key_va, key_size) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    let rw = match read_set_bytes(rw_va, rw_size) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    if module == NSI_MOD_IPV4 && table == NSI_IP_COMPARTMENT_TABLE {
+        return apply_compartment_rw(mut st, key.view_of(), rw.view_of(), 0u64, action)
+    }
+    if module == NSI_MOD_NDIS && table == NSI_NDIS_IFINFO_TABLE {
+        return apply_ndis_ifinfo_rw(mut st, key.view_of(), rw.view_of(), 0u64, action)
+    }
+    if module == NSI_MOD_IPV4 && table == NSI_IP_FORWARD_TABLE {
+        return apply_ipv4_forward(mut st, key.view_of(), rw.view_of(), action)
+    }
+    if module == NSI_MOD_IPV4 && table == NSI_IP_NEIGHBOUR_TABLE {
+        return apply_ipv4_neighbour(mut st, key.view_of(), rw.view_of(), action)
+    }
+    if module == NSI_MOD_TCP && (table == NSI_TCP_CLOSING_TABLE || table == NSI_TCP_ALL_TABLE) {
+        return apply_tcp_delete(mut st, key.view_of(), action, table)
+    }
+    ERROR_NOT_SUPPORTED
+}
+
+pub fn nsi_set_all_params_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 || !accessible_bytes(params_va, 72u64, false) {
+        return ERROR_INVALID_PARAMETER
+    }
+    nsi_set_all_impl(
+        mut st,
+        rd_u32(params_va + 0x20u64),
+        rd_u32(params_va + 0x24u64),
+        rd_u64(params_va + 0x10u64),
+        rd_u64(params_va + 0x18u64),
+        rd_u64(params_va + 0x28u64),
+        rd_u32(params_va + 0x30u64).to_u64(),
+        rd_u64(params_va + 0x38u64),
+        rd_u32(params_va + 0x40u64).to_u64(),
+    )
+}
+
+pub fn nsi_set_all_params(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_set_all_impl(
+        mut st,
+        low_u32(a.rcx),
+        low_u32(a.rdx),
+        a.r8,
+        low_u32(a.r9).to_u64(),
+        a.arg(4u64),
+        a.arg_u32(5u64).to_u64(),
+        a.arg(6u64),
+        a.arg_u32(7u64).to_u64(),
+    )
+}
+
+priv fn nsi_set_param_impl(
+    mut st: Win32T3NetRas1State,
+    store: u32,
+    action: u32,
+    mod_va: u64,
+    table_raw: u64,
+    key_va: u64,
+    key_size: u64,
+    param_type: u64,
+    data_va: u64,
+    data_size: u64,
+    data_offset: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if validate_store_and_action(store, action) is .Err(c) { return c }
+    if param_type != NSI_PARAM_TYPE_RW.to_u64() || data_size == 0u64 || data_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let mod_bytes = match read_set_bytes(mod_va, NPI_MODULE_ID_SIZE) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    let mtype = slice_u32_le(mod_bytes.view_of(), 4u64)
+    let g = (try port_bytes.Guid.from_le_slice(mod_bytes.view_of()[8u64..24u64])).ok() ?? port_bytes.Guid.nil()
+    let .Some(module) = nsi_identify_module(mtype, g) else { return ERROR_NOT_SUPPORTED }
+    if table_raw > std.u32.MAX.to_u64() { return ERROR_INVALID_PARAMETER }
+    let table = low_u32(table_raw)
+    let key = match read_set_bytes(key_va, key_size) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    let data = match read_set_bytes(data_va, data_size) {
+        .Ok(b) => move b
+        .Err(c) => return c
+    }
+    if module == NSI_MOD_IPV4 && table == NSI_IP_COMPARTMENT_TABLE {
+        return apply_compartment_rw(mut st, key.view_of(), data.view_of(), data_offset, action)
+    }
+    if module == NSI_MOD_NDIS && table == NSI_NDIS_IFINFO_TABLE {
+        return apply_ndis_ifinfo_rw(mut st, key.view_of(), data.view_of(), data_offset, action)
+    }
+    ERROR_NOT_SUPPORTED
+}
+
+pub fn nsi_set_param_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 || !accessible_bytes(params_va, 80u64, false) {
+        return ERROR_INVALID_PARAMETER
+    }
+    nsi_set_param_impl(
+        mut st,
+        rd_u32(params_va + 0x20u64),
+        rd_u32(params_va + 0x24u64),
+        rd_u64(params_va + 0x10u64),
+        rd_u64(params_va + 0x18u64),
+        rd_u64(params_va + 0x28u64),
+        rd_u32(params_va + 0x30u64).to_u64(),
+        rd_u64(params_va + 0x38u64),
+        rd_u64(params_va + 0x40u64),
+        rd_u32(params_va + 0x48u64).to_u64(),
+        rd_u32(params_va + 0x4Cu64).to_u64(),
+    )
+}
+
+pub fn nsi_set_param(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_set_param_impl(
+        mut st,
+        low_u32(a.rcx),
+        low_u32(a.rdx),
+        a.r8,
+        low_u32(a.r9).to_u64(),
+        a.arg(4u64),
+        a.arg_u32(5u64).to_u64(),
+        a.arg_u32(6u64).to_u64(),
+        a.arg(7u64),
+        a.arg_u32(8u64).to_u64(),
+        a.arg_u32(9u64).to_u64(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Retail persistent-with-mask exports (5 exports)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PersistentSchema {
+    key_size: u64
+    rw0: u64
+    rw1: u64
+    rw2: u64
+    rw_count: u8
+    not_found_err: u32
+}
+
+priv fn PersistentSchema.canonical_rw(s: PersistentSchema) -> u64 {
+    if s.rw_count == 3u8 {
+        s.rw2
+    } else if s.rw_count == 2u8 {
+        s.rw1
+    } else {
+        s.rw0
+    }
+}
+
+priv fn PersistentSchema.allows_rw(s: PersistentSchema, sz: u64) -> bool {
+    if sz == s.rw0 { return true }
+    if s.rw_count >= 2u8 && sz == s.rw1 { return true }
+    if s.rw_count >= 3u8 && sz == s.rw2 { return true }
+    false
+}
+
+priv fn persistent_schema(module: u8, table: u32) -> Option<PersistentSchema> {
+    if module == NSI_MOD_NDIS && table == NSI_NDIS_IFINFO_TABLE {
+        return .Some(PersistentSchema {
+            key_size: 8u64
+            rw0: NSI_NDIS_IFINFO_RW_NAME2_OFF
+            rw1: NSI_NDIS_IFINFO_RW_UNK_OFF
+            rw2: NSI_NDIS_IFINFO_RW_SIZE
+            rw_count: 3u8
+            not_found_err: ERROR_FILE_NOT_FOUND
+        })
+    }
+    if module == NSI_MOD_IPV4 || module == NSI_MOD_IPV6 {
+        let is_v4 = module == NSI_MOD_IPV4
+        match table {
+            NSI_IP_COMPARTMENT_TABLE => return .Some(PersistentSchema {
+                key_size: 4u64, rw0: 12u64, rw1: 16u64, rw2: 0u64, rw_count: 2u8, not_found_err: ERROR_NOT_FOUND
+            })
+            NSI_IP_INTERFACE_TABLE => return .Some(PersistentSchema {
+                key_size: 8u64, rw0: 240u64, rw1: 0u64, rw2: 0u64, rw_count: 1u8, not_found_err: ERROR_NOT_FOUND
+            })
+            NSI_IP_UNICAST_TABLE => return .Some(PersistentSchema {
+                key_size: if is_v4 { 16u64 } else { 24u64 }
+                rw0: 20u64, rw1: 24u64, rw2: 28u64, rw_count: 3u8, not_found_err: ERROR_NOT_FOUND
+            })
+            NSI_IP_NEIGHBOUR_TABLE => return .Some(PersistentSchema {
+                key_size: if is_v4 { 24u64 } else { 32u64 }
+                rw0: 32u64, rw1: 0u64, rw2: 0u64, rw_count: 1u8, not_found_err: ERROR_NOT_FOUND
+            })
+            NSI_IP_FORWARD_TABLE => return .Some(PersistentSchema {
+                key_size: if is_v4 { 48u64 } else { 72u64 }
+                rw0: 24u64, rw1: 28u64, rw2: 32u64, rw_count: 3u8, not_found_err: ERROR_NOT_FOUND
+            })
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn retail_table_subkey(g: port_bytes.Guid, table: u32) -> str {
+    let gs = format_guid_braced(g, false)
+    let out: str = NSI_PERSISTENT_REG_ROOT.clone()
+    out.push("\\")
+    out.push(gs)
+    out.push("\\")
+    std.text.push_u64(mut out, table.to_u64())
+    out
+}
+
+priv fn retail_read_module_schema(
+    mod_va: u64,
+    table: u32,
+) -> Result<(u8, port_bytes.Guid, PersistentSchema), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let (kind, g) = match nsi_read_module_id(mod_va, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(schema) = persistent_schema(kind, table) else {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok((kind, g, schema))
+}
+
+priv fn retail_read_guest(va: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if len == 0u64 { return .Ok([]) }
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !accessible_bytes(va, len, false) { return .Err(ERROR_NOACCESS) }
+    .Ok(rd_bytes(va, len))
+}
+
+priv fn retail_check_writable(va: u64, len: u64) -> Result<(), u32> needs { NetRas1Host } {
+    if len == 0u64 { return .Ok(()) }
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !accessible_bytes(va, len, true) { return .Err(ERROR_NOACCESS) }
+    .Ok(())
+}
+
+priv fn retail_alloc_capacity(count: u32) -> u32 {
+    let shifted = count >> 3u32
+    let slack = if shifted > 10u32 { shifted } else { 10u32 }
+    sat_add32(count, slack)
+}
+
+priv fn retail_checked_alloc_bytes(cap: u32, width: u64) -> Result<u64, u32> {
+    let .Some(bytes) = checked_mul64(cap.to_u64(), width) else {
+        return .Err(ERROR_ARITHMETIC_OVERFLOW)
+    }
+    if bytes > std.u32.MAX.to_u64() {
+        return .Err(ERROR_ARITHMETIC_OVERFLOW)
+    }
+    .Ok(bytes)
+}
+
+priv struct PersistentEntry {
+    key: Vec<u8>
+    rw: Vec<u8>
+    mask: Vec<u8>
+}
+
+priv fn retail_reg_read_entry(
+    subkey: str,
+    val_name: str,
+    canon_rw: u64,
+    not_found_err: u32,
+) -> Result<(Vec<u8>, Vec<u8>), u32> needs { NetRas1Host } {
+    let hk = match NetRas1Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_QUERY_VALUE) {
+        .Ok(h) => h
+        .Err(rc) => return .Err(if rc == ERROR_FILE_NOT_FOUND { not_found_err } else { rc })
+    }
+    let res = NetRas1Host.reg_query_value(hk, .Some(val_name.clone()))
+    NetRas1Host.reg_close_key(hk)
+    let (ty, payload) = match res {
+        .Ok(p) => move p
+        .Err(rc) => return .Err(if rc == ERROR_FILE_NOT_FOUND { not_found_err } else { rc })
+    }
+    let .Some(expected) = checked_mul64(canon_rw, 2u64) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if ty != REG_BINARY || payload.len() != expected {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let rw = clone_bytes(payload.view_of()[0u64..canon_rw])
+    let mask = clone_bytes(payload.view_of()[canon_rw..expected])
+    .Ok((move rw, move mask))
+}
+
+priv fn retail_reg_enum_entries(
+    subkey: str,
+    schema: PersistentSchema,
+) -> Result<Vec<PersistentEntry>, u32> needs { NetRas1Host } {
+    let hk = match NetRas1Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ_NSI) {
+        .Ok(h) => h
+        .Err(rc) => {
+            if rc == ERROR_FILE_NOT_FOUND { return .Ok([]) }
+            return .Err(rc)
+        }
+    }
+    let canon_rw = schema.canonical_rw()
+    let .Some(expected) = checked_mul64(canon_rw, 2u64) else {
+        NetRas1Host.reg_close_key(hk)
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let entries: Vec<PersistentEntry> = []
+    let idx: u32 = 0u32
+    loop {
+        match NetRas1Host.reg_enum_value(hk, idx) {
+            .Ok((name, ty, data)) => {
+                idx = wrap_add32(idx, 1u32)
+                if ty == REG_BINARY && data.len() == expected {
+                    if decode_hex_str(name, schema.key_size) is .Some(kb) {
+                        let rw = clone_bytes(data.view_of()[0u64..canon_rw])
+                        let mask = clone_bytes(data.view_of()[canon_rw..expected])
+                        entries.push(PersistentEntry { key: move kb, rw: move rw, mask: move mask })
+                    }
+                }
+            }
+            .Err(rc) => {
+                if rc == ERROR_NO_MORE_ITEMS { break }
+                if rc == ERROR_MORE_DATA {
+                    idx = wrap_add32(idx, 1u32)
+                    continue
+                }
+                NetRas1Host.reg_close_key(hk)
+                return .Err(rc)
+            }
+        }
+    }
+    NetRas1Host.reg_close_key(hk)
+    // Insertion sort ascending by key bytes for deterministic ordering.
+    let n = entries.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cmp = bytes_cmp(entries[j - 1u64].key.view_of(), entries[j].key.view_of())
+            if cmp == .Greater {
+                let a_k = clone_bytes(entries[j - 1u64].key.view_of())
+                let a_r = clone_bytes(entries[j - 1u64].rw.view_of())
+                let a_m = clone_bytes(entries[j - 1u64].mask.view_of())
+                let b_k = clone_bytes(entries[j].key.view_of())
+                let b_r = clone_bytes(entries[j].rw.view_of())
+                let b_m = clone_bytes(entries[j].mask.view_of())
+                entries[j - 1u64] = PersistentEntry { key: move b_k, rw: move b_r, mask: move b_m }
+                entries[j] = PersistentEntry { key: move a_k, rw: move a_r, mask: move a_m }
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    .Ok(move entries)
+}
+
+priv fn retail_reg_write_entry(
+    subkey: str,
+    val_name: str,
+    rw: [u8],
+    mask: [u8],
+) -> Result<(), u32> needs { NetRas1Host } {
+    let hk = match NetRas1Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey, KEY_WRITE_NSI) {
+        .Ok(h) => h
+        .Err(rc) => return .Err(rc)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(rw.len() + mask.len())
+    for i in 0u64..rw.len() { payload.push(rw[i]) }
+    for i in 0u64..mask.len() { payload.push(mask[i]) }
+    let rc = NetRas1Host.reg_set_value(hk, .Some(val_name.clone()), REG_BINARY, payload.view_of())
+    NetRas1Host.reg_close_key(hk)
+    if rc == ERROR_SUCCESS { .Ok(()) } else { .Err(rc) }
+}
+
+priv fn retail_reg_delete_entry(
+    subkey: str,
+    val_name: str,
+    not_found_err: u32,
+) -> Result<(), u32> needs { NetRas1Host } {
+    let hk = match NetRas1Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_WRITE_NSI) {
+        .Ok(h) => h
+        .Err(rc) => return .Err(if rc == ERROR_FILE_NOT_FOUND { not_found_err } else { rc })
+    }
+    let rc = NetRas1Host.reg_delete_value(hk, val_name)
+    NetRas1Host.reg_close_key(hk)
+    if rc == ERROR_FILE_NOT_FOUND { return .Err(not_found_err) }
+    if rc == ERROR_SUCCESS { .Ok(()) } else { .Err(rc) }
+}
+
+priv fn copy_persistent_rows(
+    entries: [PersistentEntry],
+    count: u64,
+    key_va: u64,
+    key_len: u64,
+    rw_va: u64,
+    mask_va: u64,
+    rw_len: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count {
+        if key_len > 0u64 && key_va != 0u64 {
+            wr_bytes(key_va + i * key_len, entries[i].key.view_of()[0u64..key_len])
+        }
+        if rw_len > 0u64 && rw_va != 0u64 {
+            wr_bytes(rw_va + i * rw_len, entries[i].rw.view_of()[0u64..rw_len])
+        }
+        if rw_len > 0u64 && mask_va != 0u64 {
+            wr_bytes(mask_va + i * rw_len, entries[i].mask.view_of()[0u64..rw_len])
+        }
+    }
+}
+
+pub fn nsi_free_persistent_with_mask_table(
+    mut st: Win32T3NetRas1State,
+    key_table: u64,
+    rw_table: u64,
+    mask_table: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let cols: [u64; 3] = [key_table, rw_table, mask_table]
+    for i in 0u64..3u64 {
+        let p = cols[i]
+        if p == 0u64 { continue }
+        let dup = for j in 0u64..i {
+            if cols[j] == p { break true }
+        } else {
+            false
+        }
+        if !dup { shared_heap_free(mut st, p) }
+    }
+}
+
+pub fn nsi_set_persistent_with_mask(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let action = low_u32(a.rcx)
+    let mod_va = a.rdx
+    let table = low_u32(a.r8)
+    let key_va = a.r9
+    let key_len = a.arg_u32(4u64).to_u64()
+    let rw_va = a.arg(5u64)
+    let mask_va = a.arg(6u64)
+    let rw_len = a.arg_u32(7u64).to_u64()
+
+    if action > NSI_SET_RESET { return ERROR_INVALID_PARAMETER }
+    let (kind, g, schema) = match retail_read_module_schema(mod_va, table) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    if key_len != schema.key_size { return ERROR_INVALID_PARAMETER }
+    let key_bytes = match retail_read_guest(key_va, key_len) {
+        .Ok(b) => move b
+        .Err(rc) => return rc
+    }
+    let canon_rw = schema.canonical_rw()
+    let rw_padded: Vec<u8> = []
+    let mask_padded: Vec<u8> = []
+
+    if action == NSI_SET_DEFAULT || action == NSI_SET_CREATE_ONLY || action == NSI_SET_CREATE_OR_SET {
+        if !schema.allows_rw(rw_len) || rw_va == 0u64 || mask_va == 0u64 {
+            return ERROR_INVALID_PARAMETER
+        }
+        let rw_in = match retail_read_guest(rw_va, rw_len) {
+            .Ok(b) => move b
+            .Err(rc) => return rc
+        }
+        let mask_in = match retail_read_guest(mask_va, rw_len) {
+            .Ok(b) => move b
+            .Err(rc) => return rc
+        }
+        let rf = Vec.zeroed_u8(canon_rw)
+        let mf = Vec.zeroed_u8(canon_rw)
+        put_slice(mut rf, 0u64, rw_in.view_of())
+        put_slice(mut mf, 0u64, mask_in.view_of())
+        rw_padded = move rf
+        mask_padded = move mf
+    } else if action == NSI_SET_DELETE {
+        if rw_len != 0u64 {
+            if !schema.allows_rw(rw_len) { return ERROR_INVALID_PARAMETER }
+            if rw_va != 0u64 {
+                if retail_read_guest(rw_va, rw_len) is .Err(rc) { return rc }
+            }
+            if mask_va != 0u64 {
+                if retail_read_guest(mask_va, rw_len) is .Err(rc) { return rc }
+            }
+        }
+    } else {
+        // NSI_SET_RESET
+        if rw_len == 0u64 {
+            if rw_va != 0u64 || mask_va != 0u64 { return ERROR_INVALID_PARAMETER }
+        } else {
+            if !schema.allows_rw(rw_len) || mask_va == 0u64 { return ERROR_INVALID_PARAMETER }
+            if rw_va != 0u64 {
+                if retail_read_guest(rw_va, rw_len) is .Err(rc) { return rc }
+            }
+            let mask_in = match retail_read_guest(mask_va, rw_len) {
+                .Ok(b) => move b
+                .Err(rc) => return rc
+            }
+            let mf = Vec.zeroed_u8(canon_rw)
+            put_slice(mut mf, 0u64, mask_in.view_of())
+            mask_padded = move mf
+        }
+    }
+
+    if nsi_sec_check_write(mut st, kind, table, action == NSI_SET_RESET) is .Err(rc) {
+        return rc
+    }
+    let subkey = retail_table_subkey(g, table)
+    let val_name = encode_hex(key_bytes.view_of(), false)
+
+    if action == NSI_SET_CREATE_ONLY {
+        match retail_reg_read_entry(subkey, val_name, canon_rw, schema.not_found_err) {
+            .Ok(_) => return ERROR_OBJECT_ALREADY_EXISTS
+            .Err(rc) => {
+                if rc != schema.not_found_err { return rc }
+            }
+        }
+        let rw_out = Vec.zeroed_u8(canon_rw)
+        for i in 0u64..canon_rw { rw_out[i] = rw_padded[i] & mask_padded[i] }
+        return match retail_reg_write_entry(subkey, val_name, rw_out.view_of(), mask_padded.view_of()) {
+            .Ok(()) => ERROR_SUCCESS
+            .Err(rc) => rc
+        }
+    }
+    if action == NSI_SET_DEFAULT || action == NSI_SET_CREATE_OR_SET {
+        let (ex_rw, ex_mask) = match retail_reg_read_entry(subkey, val_name, canon_rw, schema.not_found_err) {
+            .Ok(pair) => move pair
+            .Err(rc) => {
+                if rc != schema.not_found_err { return rc }
+                (Vec.zeroed_u8(canon_rw), Vec.zeroed_u8(canon_rw))
+            }
+        }
+        for i in 0u64..canon_rw {
+            let m = mask_padded[i]
+            ex_rw[i] = (ex_rw[i] & ~m) | (rw_padded[i] & m)
+            ex_mask[i] = ex_mask[i] | m
+        }
+        return match retail_reg_write_entry(subkey, val_name, ex_rw.view_of(), ex_mask.view_of()) {
+            .Ok(()) => ERROR_SUCCESS
+            .Err(rc) => rc
+        }
+    }
+    if action == NSI_SET_DELETE {
+        return match retail_reg_delete_entry(subkey, val_name, schema.not_found_err) {
+            .Ok(()) => ERROR_SUCCESS
+            .Err(rc) => rc
+        }
+    }
+    // NSI_SET_RESET
+    let (ex_rw, ex_mask) = match retail_reg_read_entry(subkey, val_name, canon_rw, schema.not_found_err) {
+        .Ok(pair) => move pair
+        .Err(rc) => return rc
+    }
+    if rw_len == 0u64 {
+        return match retail_reg_delete_entry(subkey, val_name, schema.not_found_err) {
+            .Ok(()) => ERROR_SUCCESS
+            .Err(rc) => rc
+        }
+    }
+    let all_zero = true
+    for i in 0u64..canon_rw {
+        let keep = ~mask_padded[i]
+        ex_rw[i] = ex_rw[i] & keep
+        ex_mask[i] = ex_mask[i] & keep
+        if ex_mask[i] != 0u8 { all_zero = false }
+    }
+    if all_zero {
+        return match retail_reg_delete_entry(subkey, val_name, schema.not_found_err) {
+            .Ok(()) => ERROR_SUCCESS
+            .Err(rc) => rc
+        }
+    }
+    match retail_reg_write_entry(subkey, val_name, ex_rw.view_of(), ex_mask.view_of()) {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(rc) => rc
+    }
+}
+
+pub fn nsi_get_persistent_with_mask(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let mod_va = a.rcx
+    let table = low_u32(a.rdx)
+    let key_va = a.r8
+    let key_len = low_u32(a.r9).to_u64()
+    let rw_va = a.arg(4u64)
+    let mask_va = a.arg(5u64)
+    let rw_len = a.arg_u32(6u64).to_u64()
+
+    let (kind, g, schema) = match retail_read_module_schema(mod_va, table) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    if key_len != schema.key_size { return ERROR_INVALID_PARAMETER }
+    let key_bytes = match retail_read_guest(key_va, key_len) {
+        .Ok(b) => move b
+        .Err(rc) => return rc
+    }
+    if rw_len == 0u64 {
+        if rw_va != 0u64 || mask_va != 0u64 { return ERROR_INVALID_PARAMETER }
+    } else {
+        if !schema.allows_rw(rw_len) || (rw_va == 0u64 && mask_va == 0u64) {
+            return ERROR_INVALID_PARAMETER
+        }
+        if rw_va != 0u64 && mask_va != 0u64 && spans_overlap(rw_va, rw_len, mask_va, rw_len) {
+            return ERROR_INVALID_PARAMETER
+        }
+        if rw_va != 0u64 {
+            if retail_check_writable(rw_va, rw_len) is .Err(rc) { return rc }
+        }
+        if mask_va != 0u64 {
+            if retail_check_writable(mask_va, rw_len) is .Err(rc) { return rc }
+        }
+    }
+    if nsi_sec_check_read(mut st, kind, table) is .Err(rc) { return rc }
+    let subkey = retail_table_subkey(g, table)
+    let val_name = encode_hex(key_bytes.view_of(), false)
+    let (stored_rw, stored_mask) = match retail_reg_read_entry(subkey, val_name, schema.canonical_rw(), schema.not_found_err) {
+        .Ok(pair) => move pair
+        .Err(rc) => return rc
+    }
+    if rw_len > 0u64 {
+        if rw_va != 0u64 { wr_bytes(rw_va, stored_rw.view_of()[0u64..rw_len]) }
+        if mask_va != 0u64 { wr_bytes(mask_va, stored_mask.view_of()[0u64..rw_len]) }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn nsi_enumerate_persistent_with_mask(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let flags = low_u32(a.rcx)
+    let mod_va = a.rdx
+    let table = low_u32(a.r8)
+    let key_va = a.r9
+    let key_len = a.arg_u32(4u64).to_u64()
+    let rw_va = a.arg(5u64)
+    let mask_va = a.arg(6u64)
+    let rw_len = a.arg_u32(7u64).to_u64()
+    let count_va = a.arg(8u64)
+
+    if count_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(count_va, 4u64, true) { return ERROR_NOACCESS }
+    if flags > 1u32 { return ERROR_INVALID_PARAMETER }
+
+    let (kind, g, schema) = match retail_read_module_schema(mod_va, table) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    if (key_len != 0u64 && key_len != schema.key_size)
+        || (key_len != 0u64 && key_va == 0u64)
+        || (key_len == 0u64 && key_va != 0u64)
+        || (rw_len != 0u64 && !schema.allows_rw(rw_len))
+        || (rw_len != 0u64 && rw_va == 0u64 && mask_va == 0u64)
+        || (rw_len == 0u64 && (rw_va != 0u64 || mask_va != 0u64))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if nsi_sec_check_read(mut st, kind, table) is .Err(rc) { return rc }
+
+    let caller_cap = rd_u32(count_va).to_u64()
+    let entries = match retail_reg_enum_entries(retail_table_subkey(g, table), schema) {
+        .Ok(v) => move v
+        .Err(rc) => return rc
+    }
+    let total = entries.len()
+    if key_len == 0u64 && rw_len == 0u64 {
+        if total > std.u32.MAX.to_u64() { return ERROR_OUTOFMEMORY }
+        wr_u32(count_va, low_u32(total))
+        return ERROR_SUCCESS
+    }
+    let copy_count = min_u64(total, caller_cap)
+    let .Some(key_bytes) = checked_mul64(key_len, copy_count) else { return ERROR_ARITHMETIC_OVERFLOW }
+    let .Some(rw_bytes) = checked_mul64(if rw_va != 0u64 { rw_len } else { 0u64 }, copy_count) else {
+        return ERROR_ARITHMETIC_OVERFLOW
+    }
+    let .Some(mask_bytes) = checked_mul64(if mask_va != 0u64 { rw_len } else { 0u64 }, copy_count) else {
+        return ERROR_ARITHMETIC_OVERFLOW
+    }
+    let spans: [(u64, u64); 4] = [
+        (count_va, 4u64)
+        (key_va, key_bytes)
+        (rw_va, rw_bytes)
+        (mask_va, mask_bytes)
+    ]
+    if !distinct_spans(spans) { return ERROR_INVALID_PARAMETER }
+    if retail_check_writable(key_va, key_bytes) is .Err(rc) { return rc }
+    if retail_check_writable(rw_va, rw_bytes) is .Err(rc) { return rc }
+    if retail_check_writable(mask_va, mask_bytes) is .Err(rc) { return rc }
+
+    copy_persistent_rows(entries.view_of(), copy_count, key_va, key_len, rw_va, mask_va, rw_len)
+    wr_u32(count_va, low_u32(copy_count))
+    if copy_count < total { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+pub fn nsi_alloc_get_persistent_with_mask_table(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let mod_va = a.rcx
+    let table = low_u32(a.rdx)
+    let key_table_va = a.r8
+    let key_len = low_u32(a.r9).to_u64()
+    let rw_table_va = a.arg(4u64)
+    let mask_table_va = a.arg(5u64)
+    let rw_len = a.arg_u32(6u64).to_u64()
+    let count_va = a.arg(7u64)
+
+    if count_va == 0u64
+        || (key_len > 0u64 && key_table_va == 0u64)
+        || (rw_len > 0u64 && (rw_table_va == 0u64 || mask_table_va == 0u64))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let out_spans: [(u64, u64); 4] = [
+        (count_va, 4u64)
+        (key_table_va, if key_len > 0u64 { 8u64 } else { 0u64 })
+        (rw_table_va, if rw_len > 0u64 { 8u64 } else { 0u64 })
+        (mask_table_va, if rw_len > 0u64 { 8u64 } else { 0u64 })
+    ]
+    if !distinct_spans(out_spans) { return ERROR_INVALID_PARAMETER }
+    if retail_check_writable(count_va, 4u64) is .Err(rc) { return rc }
+    if key_len > 0u64 {
+        if retail_check_writable(key_table_va, 8u64) is .Err(rc) { return rc }
+    }
+    if rw_len > 0u64 {
+        if retail_check_writable(rw_table_va, 8u64) is .Err(rc) { return rc }
+        if retail_check_writable(mask_table_va, 8u64) is .Err(rc) { return rc }
+    }
+    let (kind, g, schema) = match retail_read_module_schema(mod_va, table) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    if (key_len != 0u64 && key_len != schema.key_size) || (rw_len != 0u64 && !schema.allows_rw(rw_len)) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if nsi_sec_check_read(mut st, kind, table) is .Err(rc) { return rc }
+
+    let entries = match retail_reg_enum_entries(retail_table_subkey(g, table), schema) {
+        .Ok(v) => move v
+        .Err(rc) => return rc
+    }
+    if entries.len() > std.u32.MAX.to_u64() { return ERROR_ARITHMETIC_OVERFLOW }
+    let total = low_u32(entries.len())
+    let cap = retail_alloc_capacity(total)
+
+    let key_bytes: u64 = if key_len > 0u64 {
+        match retail_checked_alloc_bytes(cap, key_len) {
+            .Ok(n) => n
+            .Err(rc) => return rc
+        }
+    } else {
+        0u64
+    }
+    let rw_bytes: u64 = if rw_len > 0u64 {
+        match retail_checked_alloc_bytes(cap, rw_len) {
+            .Ok(n) => n
+            .Err(rc) => return rc
+        }
+    } else {
+        0u64
+    }
+
+    let key_buf: u64 = 0u64
+    let rw_buf: u64 = 0u64
+    let mask_buf: u64 = 0u64
+    if key_len > 0u64 {
+        key_buf = shared_heap_alloc(mut st, HEAP_ZERO_MEMORY, key_bytes)
+        if key_buf == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    }
+    if rw_len > 0u64 {
+        rw_buf = shared_heap_alloc(mut st, HEAP_ZERO_MEMORY, rw_bytes)
+        if rw_buf == 0u64 {
+            nsi_free_persistent_with_mask_table(mut st, key_buf, 0u64, 0u64)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        mask_buf = shared_heap_alloc(mut st, HEAP_ZERO_MEMORY, rw_bytes)
+        if mask_buf == 0u64 {
+            nsi_free_persistent_with_mask_table(mut st, key_buf, rw_buf, 0u64)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+    }
+    copy_persistent_rows(entries.view_of(), entries.len(), key_buf, key_len, rw_buf, mask_buf, rw_len)
+    wr_u32(count_va, total)
+    if key_buf != 0u64 { wr_u64(key_table_va, key_buf) }
+    if rw_buf != 0u64 { wr_u64(rw_table_va, rw_buf) }
+    if mask_buf != 0u64 { wr_u64(mask_table_va, mask_buf) }
+    ERROR_SUCCESS
+}

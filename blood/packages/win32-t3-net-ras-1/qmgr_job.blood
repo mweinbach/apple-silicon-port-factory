@@ -1,0 +1,928 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/qmgr.rs (Wine 11.23 / 12.0-rc2 dlls/qmgr/
+// and include/bits*.idl; Copyright 2007, 2008 Google (Roy Shea, Dan Hipschman),
+// Copyright 2013 Nikolay Sivov for CodeWeavers, Copyright 2015 Hans Leidekker
+// for CodeWeavers, Copyright 2020 Aaron Hill, and the Wine project authors).
+
+/// `IBackgroundCopyJob`..`IBackgroundCopyJob4` (slots `3..53`),
+/// `IBackgroundCopyJobHttpOptions` (slots `3..11`), and synchronous transfer
+/// execution (`qmgr_execute_job_transfers`) for `qmgr.dll`.
+namespace win32_t3_net_ras_1
+
+priv const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -2147024894i32 // 0x8007_0002
+
+priv fn qmgr_remove_manager_job(mut st: Win32T3NetRas1State, target_jid: u32) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let kept: Vec<u32> = Vec.with_capacity(st.qmgr_manager_jobs.len())
+    let removed = false
+    for i in 0u64..st.qmgr_manager_jobs.len() {
+        if st.qmgr_manager_jobs[i] == target_jid {
+            removed = true
+        } else {
+            kept.push(st.qmgr_manager_jobs[i])
+        }
+    }
+    st.qmgr_manager_jobs = move kept
+    if removed { qmgr_job_dec(mut st, target_jid) }
+}
+
+priv fn qmgr_execute_job_transfers(
+    mut st: Win32T3NetRas1State,
+    job_va: u64,
+    jid: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let (file_ids, custom_headers) = match st.qmgr_jobs.get_view(jid) {
+        .Some(j) => {
+            let ids: Vec<u32> = Vec.with_capacity(j.file_ids.len())
+            for i in 0u64..j.file_ids.len() { ids.push(j.file_ids[i]) }
+            (move ids, j.custom_headers.clone())
+        }
+        .None => return
+    }
+
+    for idx in 0u64..file_ids.len() {
+        let fid = file_ids[idx]
+        if st.qmgr_jobs.get_view(jid) is .Some(j) {
+            if qmgr_job_is_done(j) || j.state == BG_JOB_STATE_SUSPENDED || j.state == BG_JOB_STATE_ERROR {
+                return
+            }
+        } else {
+            return
+        }
+        let (remote, local, done) = match st.qmgr_files.get_view(fid) {
+            .Some(f) => (f.remote_name.clone(), f.local_name.clone(), f.completed)
+            .None => continue
+        }
+        if done { continue }
+
+        let seq = st.qmgr_temp_seq
+        st.qmgr_temp_seq = wrap_add32(st.qmgr_temp_seq, 1u32)
+        let pid = NetRas1Host.current_pid()
+        let stage_path = match NetRas1Host.vfs_stage_path(local, pid, seq) {
+            .Some(p) => move p
+            .None => {
+                // Record error when host staging is unavailable.
+                qmgr_record_job_error(mut st, job_va, jid, fid, BG_ERROR_CONTEXT_LOCAL_FILE, E_NOTIMPL)
+                return
+            }
+        }
+        let is_http = starts_with_icase(remote, "http://") || starts_with_icase(remote, "https://")
+        if st.qmgr_jobs.remove(jid) is .Some(j) {
+            if qmgr_job_is_done(j) || j.state == BG_JOB_STATE_SUSPENDED || j.state == BG_JOB_STATE_ERROR {
+                st.qmgr_jobs.insert(jid, move j)
+                return
+            }
+            j.state = if is_http { BG_JOB_STATE_CONNECTING } else { BG_JOB_STATE_TRANSFERRING }
+            st.qmgr_jobs.insert(jid, move j)
+        }
+
+        let ok_bytes: u64 = 0u64
+        let failed = false
+        let err_ctx: u32 = BG_ERROR_CONTEXT_LOCAL_FILE
+        let err_hr: i32 = E_FAIL
+
+        if is_http {
+            if st.qmgr_jobs.remove(jid) is .Some(j) {
+                j.state = BG_JOB_STATE_TRANSFERRING
+                st.qmgr_jobs.insert(jid, move j)
+            }
+            match NetRas1Host.http_download_to_file(remote, stage_path, custom_headers) {
+                .Ok(n) => {
+                    ok_bytes = n
+                    if st.qmgr_jobs.remove(jid) is .Some(j) {
+                        j.bytes_transferred = sat_add64(j.bytes_transferred, n)
+                        st.qmgr_jobs.insert(jid, move j)
+                    }
+                }
+                .HttpStatus(code) => {
+                    let hr = bits_hr_from_http_status(code)
+                    if hr < 0i32 {
+                        failed = true
+                        err_ctx = BG_ERROR_CONTEXT_REMOTE_FILE
+                        err_hr = hr
+                    }
+                }
+                .Failed(hr) => {
+                    failed = true
+                    err_ctx = BG_ERROR_CONTEXT_REMOTE_FILE
+                    err_hr = hr
+                }
+                .Unavailable => {
+                    failed = true
+                    err_ctx = BG_ERROR_CONTEXT_REMOTE_FILE
+                    err_hr = E_NOTIMPL
+                }
+            }
+        } else {
+            let src_win = if starts_with_icase(remote, "file://") {
+                remote[7u64..remote.len()].clone()
+            } else {
+                remote.clone()
+            }
+            match NetRas1Host.vfs_copy_file(src_win, stage_path) {
+                .Ok(n) => {
+                    ok_bytes = n
+                    if st.qmgr_jobs.remove(jid) is .Some(j) {
+                        j.bytes_transferred = sat_add64(j.bytes_transferred, n)
+                        st.qmgr_jobs.insert(jid, move j)
+                    }
+                }
+                .Err(_) => {
+                    failed = true
+                    err_ctx = BG_ERROR_CONTEXT_LOCAL_FILE
+                    err_hr = HRESULT_ERROR_FILE_NOT_FOUND
+                }
+            }
+        }
+
+        if failed {
+            let _ = NetRas1Host.vfs_remove_file(stage_path)
+            qmgr_record_job_error(mut st, job_va, jid, fid, err_ctx, err_hr)
+            return
+        }
+
+        if st.qmgr_jobs.get_view(jid) is .Some(j) && qmgr_job_is_done(j) {
+            let _ = NetRas1Host.vfs_remove_file(stage_path)
+            return
+        }
+        if st.qmgr_files.remove(fid) is .Some(f) {
+            f.temp_stage_path = .Some(move stage_path)
+            f.bytes_total = ok_bytes
+            f.bytes_transferred = ok_bytes
+            f.completed = true
+            st.qmgr_files.insert(fid, move f)
+        }
+        let cb_v2: u64 = 0u64
+        if st.qmgr_jobs.remove(jid) is .Some(j) {
+            if qmgr_job_is_done(j) {
+                st.qmgr_jobs.insert(jid, move j)
+                return
+            }
+            j.files_transferred = wrap_add32(j.files_transferred, 1u32)
+            j.modification_time = NetRas1Host.now_filetime()
+            if j.callback_is_v2
+                && (j.notify_flags & BG_NOTIFY_DISABLE) == 0u32
+                && (j.notify_flags & BG_NOTIFY_FILE_TRANSFERRED) != 0u32
+            {
+                cb_v2 = j.callback_va
+            }
+            st.qmgr_jobs.insert(jid, move j)
+        }
+        if cb_v2 != 0u64 {
+            if qmgr_create_file_obj(mut st, fid) is .Some((foid, fva)) {
+                let _ = qmgr_com_call_slot(mut st, cb_v2, 6u64, job_va, fva, 0u64)
+                let _ = qmgr_release_id(mut st, foid)
+            }
+        }
+    }
+
+    let cb_done: u64 = 0u64
+    let cur_fids: Vec<u32> = match st.qmgr_jobs.get_view(jid) {
+        .Some(j) => {
+            let v: Vec<u32> = Vec.with_capacity(j.file_ids.len())
+            for i in 0u64..j.file_ids.len() { v.push(j.file_ids[i]) }
+            move v
+        }
+        .None => return
+    }
+    let all_done = !cur_fids.is_empty()
+    let total_bytes: u64 = 0u64
+    let any_unknown = false
+    for i in 0u64..cur_fids.len() {
+        if st.qmgr_files.get_view(cur_fids[i]) is .Some(f) {
+            if !f.completed { all_done = false }
+            if f.bytes_total == BG_SIZE_UNKNOWN {
+                any_unknown = true
+            } else if !any_unknown {
+                match checked_add64(total_bytes, f.bytes_total) {
+                    .Some(s) if s != BG_SIZE_UNKNOWN => total_bytes = s
+                    _ => any_unknown = true
+                }
+            }
+        }
+    }
+    if st.qmgr_jobs.remove(jid) is .Some(j) {
+        if qmgr_job_is_done(j) || j.state == BG_JOB_STATE_SUSPENDED || j.state == BG_JOB_STATE_ERROR {
+            st.qmgr_jobs.insert(jid, move j)
+            return
+        }
+        j.bytes_total = if any_unknown { BG_SIZE_UNKNOWN } else { total_bytes }
+        if !all_done {
+            j.state = BG_JOB_STATE_QUEUED
+            st.qmgr_jobs.insert(jid, move j)
+            return
+        }
+        j.state = BG_JOB_STATE_TRANSFERRED
+        let now = NetRas1Host.now_filetime()
+        j.modification_time = now
+        j.completion_time = now
+        if (j.notify_flags & BG_NOTIFY_DISABLE) == 0u32
+            && (j.notify_flags & BG_NOTIFY_JOB_TRANSFERRED) != 0u32
+        {
+            cb_done = j.callback_va
+        }
+        st.qmgr_jobs.insert(jid, move j)
+    }
+    if cb_done != 0u64 {
+        let _ = qmgr_com_call_slot(mut st, cb_done, 3u64, job_va, 0u64, 0u64)
+    }
+}
+
+priv fn qmgr_record_job_error(
+    mut st: Win32T3NetRas1State,
+    job_va: u64,
+    jid: u32,
+    fid: u32,
+    ctx: u32,
+    hr: i32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let cb_err: u64 = 0u64
+    let old_efid: u32 = 0u32
+    if st.qmgr_jobs.remove(jid) is .Some(j) {
+        if qmgr_job_is_done(j) {
+            st.qmgr_jobs.insert(jid, move j)
+            return
+        }
+        j.state = BG_JOB_STATE_ERROR
+        j.error_count = wrap_add32(j.error_count, 1u32)
+        j.err_context = ctx
+        j.err_code = hr
+        old_efid = j.err_file_id
+        j.err_file_id = fid
+        j.modification_time = NetRas1Host.now_filetime()
+        if (j.notify_flags & BG_NOTIFY_DISABLE) == 0u32
+            && (j.notify_flags & BG_NOTIFY_JOB_ERROR) != 0u32
+        {
+            cb_err = j.callback_va
+        }
+        st.qmgr_jobs.insert(jid, move j)
+    }
+    qmgr_file_inc(mut st, fid)
+    qmgr_file_dec(mut st, old_efid)
+    if cb_err != 0u64 {
+        if qmgr_create_error_obj(mut st, ctx, hr, fid) is .Some((eoid, eva)) {
+            let _ = qmgr_com_call_slot(mut st, cb_err, 4u64, job_va, eva, 0u64)
+            let _ = qmgr_release_id(mut st, eoid)
+        }
+    }
+}
+
+priv fn qmgr_add_file_pairs(
+    mut st: Win32T3NetRas1State,
+    jid: u32,
+    pairs: [(str, str)],
+    ranges: [QmgrFileRange],
+) -> i32 needs { NetRas1Host } {
+    if st.qmgr_jobs.get_view(jid) is .Some(j) {
+        if qmgr_job_is_done(j) { return BG_E_INVALID_STATE }
+    } else {
+        return E_INVALIDARG
+    }
+    let added: Vec<u32> = Vec.with_capacity(pairs.len())
+    for i in 0u64..pairs.len() {
+        let fid = st.qmgr_next_file_id
+        st.qmgr_next_file_id = wrap_add32(st.qmgr_next_file_id, 1u32)
+        if st.qmgr_next_file_id == 0u32 { st.qmgr_next_file_id = 1u32 }
+        let rvec: Vec<QmgrFileRange> = Vec.with_capacity(ranges.len())
+        for k in 0u64..ranges.len() { rvec.push(ranges[k]) }
+        st.qmgr_files.insert(
+            fid,
+            QmgrFileData {
+                refs: 1u32
+                remote_name: pairs[i].0.clone()
+                local_name: pairs[i].1.clone()
+                temp_stage_path: .None
+                bytes_total: BG_SIZE_UNKNOWN
+                bytes_transferred: 0u64
+                completed: false
+                ranges: move rvec
+            },
+        )
+        added.push(fid)
+    }
+    let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+    for i in 0u64..added.len() {
+        j.file_ids.push(added[i])
+        j.files_total = wrap_add32(j.files_total, 1u32)
+        j.bytes_total = BG_SIZE_UNKNOWN
+    }
+    j.modification_time = NetRas1Host.now_filetime()
+    st.qmgr_jobs.insert(jid, move j)
+    S_OK
+}
+
+priv fn qmgr_job_set_notify_interface(
+    mut st: Win32T3NetRas1State,
+    jid: u32,
+    cb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.qmgr_jobs.get_view(jid) is .Some(j) {
+        if qmgr_job_is_done(j) { return BG_E_INVALID_STATE }
+    } else {
+        return E_INVALIDARG
+    }
+    let new_cb: u64 = 0u64
+    let is_v2 = false
+    if cb_va != 0u64 {
+        let out_slot = state_heap_alloc(mut st, 8u64, true)
+        if out_slot == 0u64 { return E_OUTOFMEMORY }
+        let hr2 = qmgr_com_call_qi(mut st, cb_va, IID_IBACKGROUND_COPY_CALLBACK2, out_slot)
+        let p2 = rd_u64(out_slot)
+        if hr2 >= 0i32 && p2 != 0u64 {
+            new_cb = p2
+            is_v2 = true
+        } else {
+            wr_u64(out_slot, 0u64)
+            let hr1 = qmgr_com_call_qi(mut st, cb_va, IID_IBACKGROUND_COPY_CALLBACK, out_slot)
+            let p1 = rd_u64(out_slot)
+            state_heap_free(mut st, out_slot)
+            if hr1 < 0i32 || p1 == 0u64 {
+                return if hr1 < 0i32 { hr1 } else { E_NOINTERFACE }
+            }
+            new_cb = p1
+            is_v2 = false
+        }
+        if is_v2 { state_heap_free(mut st, out_slot) }
+    }
+    let prev: u64 = 0u64
+    if st.qmgr_jobs.remove(jid) is .Some(j) {
+        prev = j.callback_va
+        j.callback_va = new_cb
+        j.callback_is_v2 = is_v2
+        st.qmgr_jobs.insert(jid, move j)
+    }
+    if prev != 0u64 { let _ = qmgr_com_call_release(mut st, prev) }
+    S_OK
+}
+
+pub fn dispatch_qmgr_job(
+    mut st: Win32T3NetRas1State,
+    job_va: u64,
+    jid: u32,
+    m: u16,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if m < 25u16 {
+        return match m {
+            3u16 => { // AddFileSet
+                let count = low_u32(a.rdx).to_u64()
+                let set_va = a.r8
+                if (count > 0u64 && set_va == 0u64) || count > 65536u64 { return E_INVALIDARG }
+                if count > 0u64 && !accessible_units(set_va, count, 16u64, false) { return E_INVALIDARG }
+                let pairs: Vec<(str, str)> = Vec.with_capacity(count)
+                for i in 0u64..count {
+                    let rv = rd_u64(set_va + i * 16u64)
+                    let lv = rd_u64(set_va + i * 16u64 + 8u64)
+                    if rv == 0u64 || lv == 0u64 { return E_INVALIDARG }
+                    let rs = read_wide_z_lossy(rv, DEFAULT_MAX_STR_LEN)
+                    let ls = read_wide_z_lossy(lv, DEFAULT_MAX_STR_LEN)
+                    if rs.is_empty() || ls.is_empty() { return E_INVALIDARG }
+                    pairs.push((move rs, move ls))
+                }
+                qmgr_add_file_pairs(mut st, jid, pairs.view_of(), [])
+            }
+            4u16 => { // AddFile
+                if a.rdx == 0u64 || a.r8 == 0u64 { return E_INVALIDARG }
+                let rs = read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)
+                let ls = read_wide_z_lossy(a.r8, DEFAULT_MAX_STR_LEN)
+                if rs.is_empty() || ls.is_empty() { return E_INVALIDARG }
+                qmgr_add_file_pairs(mut st, jid, [(move rs, move ls)], [])
+            }
+            5u16 => { // EnumFiles
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return E_INVALIDARG }
+                let fids: Vec<u32> = match st.qmgr_jobs.get_view(jid) {
+                    .Some(j) => {
+                        let v: Vec<u32> = Vec.with_capacity(j.file_ids.len())
+                        for i in 0u64..j.file_ids.len() { v.push(j.file_ids[i]) }
+                        move v
+                    }
+                    .None => return E_INVALIDARG
+                }
+                let .Some(va) = qmgr_create_enum_files(mut st, fids.view_of(), 0u64) else {
+                    return E_OUTOFMEMORY
+                }
+                wr_u64(a.rdx, va)
+                S_OK
+            }
+            6u16 => { // Suspend
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                let hr = if qmgr_job_is_done(j) {
+                    BG_E_INVALID_STATE
+                } else {
+                    j.state = BG_JOB_STATE_SUSPENDED
+                    j.modification_time = NetRas1Host.now_filetime()
+                    S_OK
+                }
+                st.qmgr_jobs.insert(jid, move j)
+                hr
+            }
+            7u16 => { // Resume
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                if qmgr_job_is_done(j) {
+                    st.qmgr_jobs.insert(jid, move j)
+                    return BG_E_INVALID_STATE
+                }
+                if j.files_transferred == j.files_total {
+                    st.qmgr_jobs.insert(jid, move j)
+                    return BG_E_EMPTY
+                }
+                let old_efid = j.err_file_id
+                j.state = BG_JOB_STATE_QUEUED
+                j.err_context = BG_ERROR_CONTEXT_NONE
+                j.err_code = S_OK
+                j.err_file_id = 0u32
+                st.qmgr_jobs.insert(jid, move j)
+                qmgr_file_dec(mut st, old_efid)
+                qmgr_execute_job_transfers(mut st, job_va, jid)
+                S_OK
+            }
+            8u16 => { // Cancel
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                if qmgr_job_is_done(j) {
+                    st.qmgr_jobs.insert(jid, move j)
+                    return BG_E_INVALID_STATE
+                }
+                j.state = BG_JOB_STATE_CANCELLED
+                let fids: Vec<u32> = Vec.with_capacity(j.file_ids.len())
+                for i in 0u64..j.file_ids.len() { fids.push(j.file_ids[i]) }
+                st.qmgr_jobs.insert(jid, move j)
+                let hr = S_OK
+                for i in 0u64..fids.len() {
+                    if st.qmgr_files.remove(fids[i]) is .Some(f) {
+                        let stage_opt = f.temp_stage_path.clone()
+                        if stage_opt is .Some(tp) {
+                            f.temp_stage_path = .None
+                            let rc = NetRas1Host.vfs_remove_file(tp)
+                            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                                hr = BG_S_UNABLE_TO_DELETE_FILES
+                            }
+                        }
+                        st.qmgr_files.insert(fids[i], move f)
+                    }
+                }
+                qmgr_remove_manager_job(mut st, jid)
+                hr
+            }
+            9u16 => { // Complete
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                if qmgr_job_is_done(j) {
+                    st.qmgr_jobs.insert(jid, move j)
+                    return BG_E_INVALID_STATE
+                }
+                j.state = BG_JOB_STATE_ACKNOWLEDGED
+                let fids: Vec<u32> = Vec.with_capacity(j.file_ids.len())
+                for i in 0u64..j.file_ids.len() { fids.push(j.file_ids[i]) }
+                st.qmgr_jobs.insert(jid, move j)
+                let hr = S_OK
+                for i in 0u64..fids.len() {
+                    if st.qmgr_files.remove(fids[i]) is .Some(f) {
+                        let tmp = f.temp_stage_path.clone()
+                        f.temp_stage_path = .None
+                        let done = f.completed
+                        let local = f.local_name.clone()
+                        st.qmgr_files.insert(fids[i], move f)
+                        if done {
+                            if tmp is .Some(tp) {
+                                if NetRas1Host.vfs_rename_or_copy(tp, local) != ERROR_SUCCESS {
+                                    hr = BG_S_PARTIAL_COMPLETE
+                                }
+                            } else {
+                                hr = BG_S_PARTIAL_COMPLETE
+                            }
+                        } else {
+                            if tmp is .Some(tp) { let _ = NetRas1Host.vfs_remove_file(tp) }
+                            hr = BG_S_PARTIAL_COMPLETE
+                        }
+                    }
+                }
+                qmgr_remove_manager_job(mut st, jid)
+                hr
+            }
+            10u16 => { // GetId
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 16u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_guid(a.rdx, j.guid)
+                S_OK
+            }
+            11u16 => { // GetType
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_u32(a.rdx, j.job_type)
+                S_OK
+            }
+            12u16 => { // GetProgress (24 bytes)
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 24u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_u64(a.rdx, j.bytes_total)
+                wr_u64(a.rdx + 8u64, j.bytes_transferred)
+                wr_u32(a.rdx + 16u64, j.files_total)
+                wr_u32(a.rdx + 20u64, j.files_transferred)
+                S_OK
+            }
+            13u16 => { // GetTimes (24 bytes)
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 24u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_u64(a.rdx, j.creation_time)
+                wr_u64(a.rdx + 8u64, j.modification_time)
+                wr_u64(a.rdx + 16u64, j.completion_time)
+                S_OK
+            }
+            14u16 => { // GetState
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_u32(a.rdx, j.state)
+                S_OK
+            }
+            15u16 => { // GetError
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return E_INVALIDARG }
+                wr_u64(a.rdx, 0u64)
+                let (ctx, code, efid) = match st.qmgr_jobs.get_view(jid) {
+                    .Some(j) => (j.err_context, j.err_code, j.err_file_id)
+                    .None => return E_INVALIDARG
+                }
+                if ctx == BG_ERROR_CONTEXT_NONE { return BG_E_ERROR_INFORMATION_UNAVAILABLE }
+                let .Some((_, va)) = qmgr_create_error_obj(mut st, ctx, code, efid) else {
+                    return E_OUTOFMEMORY
+                }
+                wr_u64(a.rdx, va)
+                S_OK
+            }
+            16u16 => co_dup_wide(mut st, "S-1-5-21-0-0-0-1000", a.rdx) // GetOwner
+            17u16 => { // SetDisplayName
+                if a.rdx == 0u64 { return E_INVALIDARG }
+                let s = read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)
+                if win32_rt_base.utf16_code_unit_len(s) > 256u64 { return BG_E_STRING_TOO_LONG }
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                let hr = if qmgr_job_is_done(j) { BG_E_INVALID_STATE } else { j.display_name = move s; S_OK }
+                st.qmgr_jobs.insert(jid, move j)
+                hr
+            }
+            18u16 => { // GetDisplayName
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                let s = j.display_name.clone()
+                co_dup_wide(mut st, s, a.rdx)
+            }
+            19u16 => { // SetDescription
+                if a.rdx == 0u64 { return E_INVALIDARG }
+                let s = read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)
+                if win32_rt_base.utf16_code_unit_len(s) > 1024u64 { return BG_E_STRING_TOO_LONG }
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                let hr = if qmgr_job_is_done(j) { BG_E_INVALID_STATE } else { j.description = move s; S_OK }
+                st.qmgr_jobs.insert(jid, move j)
+                hr
+            }
+            20u16 => { // GetDescription
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                let s = j.description.clone()
+                co_dup_wide(mut st, s, a.rdx)
+            }
+            21u16 => { // SetPriority
+                let prio = low_u32(a.rdx)
+                if prio > 3u32 { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                let hr = if qmgr_job_is_done(j) { BG_E_INVALID_STATE } else { j.priority = prio; S_OK }
+                st.qmgr_jobs.insert(jid, move j)
+                hr
+            }
+            22u16 => { // GetPriority
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_u32(a.rdx, j.priority)
+                S_OK
+            }
+            23u16 => { // SetNotifyFlags
+                let flags = low_u32(a.rdx)
+                if (flags & ~BG_NOTIFY_VALID_MASK) != 0u32 { return E_NOTIMPL }
+                let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+                let hr = if qmgr_job_is_done(j) { BG_E_INVALID_STATE } else { j.notify_flags = flags; S_OK }
+                st.qmgr_jobs.insert(jid, move j)
+                hr
+            }
+            _ => { // 24: GetNotifyFlags
+                if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+                let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+                wr_u32(a.rdx, j.notify_flags)
+                S_OK
+            }
+        }
+    }
+    match m {
+        25u16 => qmgr_job_set_notify_interface(mut st, jid, a.rdx)
+        26u16 => { // GetNotifyInterface
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return E_INVALIDARG }
+            wr_u64(a.rdx, 0u64)
+            let cb = match st.qmgr_jobs.get_view(jid) {
+                .Some(j) => j.callback_va
+                .None => return E_INVALIDARG
+            }
+            if cb != 0u64 {
+                let _ = qmgr_com_call_add_ref(mut st, cb)
+                wr_u64(a.rdx, cb)
+            }
+            S_OK
+        }
+        27u16 => { // SetMinimumRetryDelay
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.min_retry_delay = low_u32(a.rdx)
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        28u16 => { // GetMinimumRetryDelay
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.min_retry_delay)
+            S_OK
+        }
+        29u16 => { // SetNoProgressTimeout
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.no_progress_timeout = low_u32(a.rdx)
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        30u16 => { // GetNoProgressTimeout
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.no_progress_timeout)
+            S_OK
+        }
+        31u16 => { // GetErrorCount
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.error_count)
+            S_OK
+        }
+        32u16 => { // SetProxySettings
+            let plist: Option<str> = if a.r8 != 0u64 { .Some(read_wide_z_lossy(a.r8, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let blist: Option<str> = if a.r9 != 0u64 { .Some(read_wide_z_lossy(a.r9, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.proxy_usage = low_u32(a.rdx)
+            j.proxy_list = move plist
+            j.proxy_bypass_list = move blist
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        33u16 => { // GetProxySettings
+            let u_va = a.rdx
+            let p_va = a.r8
+            let b_va = a.r9
+            if u_va == 0u64 || p_va == 0u64 || b_va == 0u64 { return E_INVALIDARG }
+            if !accessible_bytes(u_va, 4u64, true)
+                || !accessible_bytes(p_va, 8u64, true)
+                || !accessible_bytes(b_va, 8u64, true)
+            {
+                return E_INVALIDARG
+            }
+            let (usage, plist, blist) = match st.qmgr_jobs.get_view(jid) {
+                .Some(j) => (j.proxy_usage, j.proxy_list.clone(), j.proxy_bypass_list.clone())
+                .None => return E_INVALIDARG
+            }
+            wr_u32(u_va, usage)
+            wr_u64(p_va, 0u64)
+            wr_u64(b_va, 0u64)
+            if plist is .Some(s) {
+                let hr = co_dup_wide(mut st, s, p_va)
+                if hr < 0i32 { return hr }
+            }
+            if blist is .Some(s) {
+                let hr = co_dup_wide(mut st, s, b_va)
+                if hr < 0i32 { return hr }
+            }
+            S_OK
+        }
+        34u16 => S_OK // TakeOwnership
+        35u16 => { // SetNotifyCmdLine
+            let prog: Option<str> = if a.rdx != 0u64 { .Some(read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let params: Option<str> = if a.r8 != 0u64 { .Some(read_wide_z_lossy(a.r8, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.notify_prog = move prog
+            j.notify_params = move params
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        36u16 => { // GetNotifyCmdLine
+            let p_va = a.rdx
+            let q_va = a.r8
+            if p_va == 0u64 || q_va == 0u64
+                || !accessible_bytes(p_va, 8u64, true)
+                || !accessible_bytes(q_va, 8u64, true)
+            {
+                return E_INVALIDARG
+            }
+            wr_u64(p_va, 0u64)
+            wr_u64(q_va, 0u64)
+            let (prog, params) = match st.qmgr_jobs.get_view(jid) {
+                .Some(j) => (j.notify_prog.clone(), j.notify_params.clone())
+                .None => return E_INVALIDARG
+            }
+            if prog is .Some(s) {
+                let hr = co_dup_wide(mut st, s, p_va)
+                if hr < 0i32 { return hr }
+            }
+            if params is .Some(s) {
+                let hr = co_dup_wide(mut st, s, q_va)
+                if hr < 0i32 { return hr }
+            }
+            S_OK
+        }
+        37u16 => { // GetReplyProgress (16 bytes)
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 16u64, true) { return E_INVALIDARG }
+            wr_zero(a.rdx, 16u64)
+            S_OK
+        }
+        38u16 => { // GetReplyData
+            write_null_out(a.rdx)
+            if a.r8 != 0u64 && accessible_bytes(a.r8, 8u64, true) { wr_u64(a.r8, 0u64) }
+            E_NOTIMPL
+        }
+        39u16 => { // SetReplyFileName
+            let val: Option<str> = if a.rdx != 0u64 { .Some(read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.reply_file_name = move val
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        40u16 => { // GetReplyFileName
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return E_INVALIDARG }
+            wr_u64(a.rdx, 0u64)
+            let name = match st.qmgr_jobs.get_view(jid) {
+                .Some(j) => j.reply_file_name.clone()
+                .None => return E_INVALIDARG
+            }
+            match name {
+                .Some(s) => co_dup_wide(mut st, s, a.rdx)
+                .None => S_OK
+            }
+        }
+        41u16 => { // SetCredentials (24 bytes)
+            let cp = a.rdx
+            if cp == 0u64 || !accessible_bytes(cp, 24u64, false) { return E_INVALIDARG }
+            let target = rd_u32(cp)
+            let scheme = rd_u32(cp + 4u64)
+            if target < BG_AUTH_TARGET_SERVER || target > BG_AUTH_TARGET_PROXY {
+                return BG_E_INVALID_AUTH_TARGET
+            }
+            if scheme < BG_AUTH_SCHEME_BASIC || scheme > BG_AUTH_SCHEME_PASSPORT {
+                return BG_E_INVALID_AUTH_SCHEME
+            }
+            let u_va = rd_u64(cp + 8u64)
+            let p_va = rd_u64(cp + 16u64)
+            let user: Option<str> = if u_va != 0u64 { .Some(read_wide_z_lossy(u_va, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let pass: Option<str> = if p_va != 0u64 { .Some(read_wide_z_lossy(p_va, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let slot = (target - 1u32).to_u64() * 5u64 + (scheme - 1u32).to_u64()
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.creds[slot] = QmgrCredPair { user: move user, pass: move pass }
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        42u16 => { // RemoveCredentials
+            let target = low_u32(a.rdx)
+            let scheme = low_u32(a.r8)
+            if target < BG_AUTH_TARGET_SERVER || target > BG_AUTH_TARGET_PROXY {
+                return BG_E_INVALID_AUTH_TARGET
+            }
+            if scheme < BG_AUTH_SCHEME_BASIC || scheme > BG_AUTH_SCHEME_PASSPORT {
+                return BG_E_INVALID_AUTH_SCHEME
+            }
+            let slot = (target - 1u32).to_u64() * 5u64 + (scheme - 1u32).to_u64()
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.creds[slot] = QmgrCredPair { user: .None, pass: .None }
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        43u16 => { // ReplaceRemotePrefix
+            if a.rdx == 0u64 || a.r8 == 0u64 { return E_INVALIDARG }
+            let old_s = read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)
+            let new_s = read_wide_z_lossy(a.r8, DEFAULT_MAX_STR_LEN)
+            if old_s.is_empty() { return E_INVALIDARG }
+            let fids: Vec<u32> = match st.qmgr_jobs.get_view(jid) {
+                .Some(j) => {
+                    let v: Vec<u32> = Vec.with_capacity(j.file_ids.len())
+                    for i in 0u64..j.file_ids.len() { v.push(j.file_ids[i]) }
+                    move v
+                }
+                .None => return E_INVALIDARG
+            }
+            let replaced = false
+            for i in 0u64..fids.len() {
+                if st.qmgr_files.remove(fids[i]) is .Some(f) {
+                    if starts_with_icase(f.remote_name, old_s) && f.remote_name.is_char_boundary(old_s.len()) {
+                        let next = new_s.clone()
+                        next.push(f.remote_name[old_s.len()..f.remote_name.len()])
+                        f.remote_name = move next
+                        replaced = true
+                    }
+                    st.qmgr_files.insert(fids[i], move f)
+                }
+            }
+            if replaced { S_OK } else { S_FALSE }
+        }
+        44u16 => { // AddFileWithRanges
+            let rv = a.rdx
+            let lv = a.r8
+            let rcnt = low_u32(a.r9).to_u64()
+            let rva = a.arg(4u64)
+            if rv == 0u64 || lv == 0u64 || (rcnt > 0u64 && rva == 0u64) || rcnt > 65536u64 {
+                return E_INVALIDARG
+            }
+            if rcnt > 0u64 && !accessible_units(rva, rcnt, 16u64, false) { return E_INVALIDARG }
+            let rs = read_wide_z_lossy(rv, DEFAULT_MAX_STR_LEN)
+            let ls = read_wide_z_lossy(lv, DEFAULT_MAX_STR_LEN)
+            if rs.is_empty() || ls.is_empty() { return E_INVALIDARG }
+            let ranges: Vec<QmgrFileRange> = Vec.with_capacity(rcnt)
+            for i in 0u64..rcnt {
+                ranges.push(QmgrFileRange {
+                    initial_offset: rd_u64(rva + i * 16u64)
+                    length: rd_u64(rva + i * 16u64 + 8u64)
+                })
+            }
+            qmgr_add_file_pairs(mut st, jid, [(move rs, move ls)], ranges.view_of())
+        }
+        45u16 => { // SetFileACLFlags
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.acl_flags = low_u32(a.rdx)
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        46u16 => { // GetFileACLFlags
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.acl_flags)
+            S_OK
+        }
+        47u16 => { // SetPeerCachingFlags
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.peer_caching_flags = low_u32(a.rdx)
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        48u16 => { // GetPeerCachingFlags
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.peer_caching_flags)
+            S_OK
+        }
+        49u16 => { // GetOwnerIntegrityLevel
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            wr_u32(a.rdx, 0x2000u32) // SECURITY_MANDATORY_MEDIUM_RID
+            S_OK
+        }
+        50u16 => { // GetOwnerElevationState
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            wr_u32(a.rdx, 0u32)
+            S_OK
+        }
+        51u16 => { // SetMaximumDownloadTime
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.max_download_time = low_u32(a.rdx)
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        _ => { // 52: GetMaximumDownloadTime
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.max_download_time)
+            S_OK
+        }
+    }
+}
+
+pub fn dispatch_qmgr_http_opts(
+    mut st: Win32T3NetRas1State,
+    jid: u32,
+    m: u16,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    match m {
+        3u16 | 4u16 | 5u16 | 6u16 => E_NOTIMPL // client cert methods
+        7u16 => { // SetCustomHeaders
+            let val: Option<str> = if a.rdx != 0u64 { .Some(read_wide_z_lossy(a.rdx, DEFAULT_MAX_STR_LEN)) } else { .None }
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.custom_headers = move val
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        8u16 => { // GetCustomHeaders
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 8u64, true) { return E_INVALIDARG }
+            wr_u64(a.rdx, 0u64)
+            let hdr = match st.qmgr_jobs.get_view(jid) {
+                .Some(j) => j.custom_headers.clone()
+                .None => return E_INVALIDARG
+            }
+            match hdr {
+                .Some(s) => co_dup_wide(mut st, s, a.rdx)
+                .None => S_FALSE
+            }
+        }
+        9u16 => { // SetSecurityFlags
+            let .Some(j) = st.qmgr_jobs.remove(jid) else { return E_INVALIDARG }
+            j.security_flags = low_u32(a.rdx)
+            st.qmgr_jobs.insert(jid, move j)
+            S_OK
+        }
+        _ => { // 10: GetSecurityFlags
+            if a.rdx == 0u64 || !accessible_bytes(a.rdx, 4u64, true) { return E_INVALIDARG }
+            let .Some(j) = st.qmgr_jobs.get_view(jid) else { return E_INVALIDARG }
+            wr_u32(a.rdx, j.security_flags)
+            S_OK
+        }
+    }
+}

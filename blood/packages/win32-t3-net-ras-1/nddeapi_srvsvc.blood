@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/nddeapi.rs and crates/win32-rt/src/misc/srvsvc.rs
+// (Wine 11.23 / 12.0-rc2 dlls/nddeapi/ and dlls/srvsvc/; Copyright 2006 Benjamin Arai
+// (Google), 2022 Dmitry Timoshkov, and the Wine project authors).
+
+/// `nddeapi.dll` (28 exports, 26 fixed dual ordinals `500..=507`, `509..=513`,
+/// `600..=607`, `609..=613`) and `srvsvc.dll` (11 concrete `FnPtr` exports;
+/// the remaining 13 pure pass-throughs are registered as `.Forward` entries
+/// targeting `netapi32.dll` in `tables.blood`).
+namespace win32_t3_net_ras_1
+
+// ---------------------------------------------------------------------------
+// `nddeapi.dll` constants (removed in Windows Vista+)
+// ---------------------------------------------------------------------------
+
+pub const NDDE_NO_ERROR: u32 = 0u32
+pub const NDDE_NOT_IMPLEMENTED: u32 = 14u32
+
+// ---------------------------------------------------------------------------
+// `srvsvc.dll` concrete exports
+// ---------------------------------------------------------------------------
+
+pub fn srvsvc_net_share_check(
+    servername_va: u64,
+    device_va: u64,
+    share_type_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if device_va == 0u64 || share_type_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(share_type_va, 4u64, true) {
+        return ERROR_NOACCESS
+    }
+    let dev = read_wide_z_lossy(device_va, DEFAULT_MAX_STR_LEN)
+    if dev.is_empty() {
+        return ERROR_INVALID_PARAMETER
+    }
+    let shares = match NetRas1Host.net_share_enum_l2(servername_va) {
+        .Ok(list) => move list
+        .Err(rc) => return rc
+    }
+    let norm_dev = trim_end_backslashes(dev)
+    for i in 0u64..shares.len() {
+        let p = trim_end_backslashes(shares[i].0)
+        if std.text.eq_ignore_ascii_case(p, norm_dev) {
+            wr_u32(share_type_va, shares[i].1)
+            return NERR_SUCCESS
+        }
+    }
+    NERR_NET_NAME_NOT_FOUND
+}
+
+pub fn srvsvc_net_share_set_info(
+    netname_va: u64,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if parm_err_va != 0u64 && accessible_bytes(parm_err_va, 4u64, true) {
+        wr_u32(parm_err_va, 0u32)
+    }
+    if netname_va == 0u64 || buf_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_ACCESS_DENIED
+}
+
+pub fn srvsvc_net_server_set_info(
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if parm_err_va != 0u64 && accessible_bytes(parm_err_va, 4u64, true) {
+        wr_u32(parm_err_va, 0u32)
+    }
+    if buf_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_ACCESS_DENIED
+}
+
+pub fn srvsvc_net_server_disk_enum(
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let servername_va = a.rcx
+    let level = low_u32(a.rdx)
+    let bufptr_va = a.r8
+    let entries_va = a.arg(4u64)
+    let total_va = a.arg(5u64)
+    if bufptr_va == 0u64 || entries_va == 0u64 || total_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(bufptr_va, 8u64, true)
+        || !accessible_bytes(entries_va, 4u64, true)
+        || !accessible_bytes(total_va, 4u64, true)
+    {
+        return ERROR_NOACCESS
+    }
+    wr_u64(bufptr_va, 0u64)
+    wr_u32(entries_va, 0u32)
+    wr_u32(total_va, 0u32)
+    if level != 0u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    let rc = NetRas1Host.net_server_validate_l100(servername_va)
+    if rc != NERR_SUCCESS {
+        return rc
+    }
+    // 3 WCHARs ("C:\0") + terminating NUL = 4 u16 = 8 bytes.
+    let raw = match NetRas1Host.net_api_buffer_allocate(8u32) {
+        .Ok(ptr) => ptr
+        .Err(st) => return st
+    }
+    if raw == 0u64 {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    wr_u16(raw, 67u16)         // 'C'
+    wr_u16(raw + 2u64, 58u16)  // ':'
+    wr_u16(raw + 4u64, 0u16)
+    wr_u16(raw + 6u64, 0u16)
+    wr_u64(bufptr_va, raw)
+    wr_u32(entries_va, 1u32)
+    wr_u32(total_va, 1u32)
+    NERR_SUCCESS
+}
+
+pub fn srvsvc_net_session_get_info(
+    unc_client_va: u64,
+    username_va: u64,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    write_null_out(bufptr_va)
+    if unc_client_va == 0u64 || username_va == 0u64 || bufptr_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_NET_NAME_NOT_FOUND
+}
+
+pub fn srvsvc_net_session_del(unc_client_va: u64, username_va: u64) -> u32 {
+    if unc_client_va == 0u64 && username_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    NERR_NET_NAME_NOT_FOUND
+}
+
+pub fn srvsvc_net_connection_enum(
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let qualifier_va = a.rdx
+    let level = low_u32(a.r8)
+    let bufptr_va = a.r9
+    let entries_va = a.arg(5u64)
+    let total_va = a.arg(6u64)
+    write_null_out(bufptr_va)
+    if entries_va != 0u64 && accessible_bytes(entries_va, 4u64, true) {
+        wr_u32(entries_va, 0u32)
+    }
+    if total_va != 0u64 && accessible_bytes(total_va, 4u64, true) {
+        wr_u32(total_va, 0u32)
+    }
+    if qualifier_va == 0u64 || bufptr_va == 0u64 || entries_va == 0u64 || total_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if level != 0u32 && level != 1u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    NERR_SUCCESS
+}
+
+pub fn srvsvc_net_file_enum(
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let level = low_u32(a.r9)
+    let bufptr_va = a.arg(4u64)
+    let entries_va = a.arg(6u64)
+    let total_va = a.arg(7u64)
+    write_null_out(bufptr_va)
+    if entries_va != 0u64 && accessible_bytes(entries_va, 4u64, true) {
+        wr_u32(entries_va, 0u32)
+    }
+    if total_va != 0u64 && accessible_bytes(total_va, 4u64, true) {
+        wr_u32(total_va, 0u32)
+    }
+    if bufptr_va == 0u64 || entries_va == 0u64 || total_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if level != 2u32 && level != 3u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    NERR_SUCCESS
+}
+
+pub fn srvsvc_net_file_get_info(
+    level: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    write_null_out(bufptr_va)
+    if bufptr_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if level != 2u32 && level != 3u32 {
+        return ERROR_INVALID_LEVEL
+    }
+    ERROR_FILE_NOT_FOUND
+}

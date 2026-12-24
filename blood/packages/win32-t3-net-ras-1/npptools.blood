@@ -1,0 +1,1292 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/npptools.rs (Wine 11.23 / 12.0-rc2
+// dlls/npptools/npptools.spec; Copyright the Wine project authors).
+
+/// `npptools.dll`: Microsoft Network Monitor NPP Blob, Heap, & Registry Utility
+/// Library (all 60 exports).
+///
+/// Returned `LPCSTR` pointers from `GetStringFromBlob` / `GetStringsFromBlob`
+/// are allocated inside the owned `GuestHeap` (packed NUL-terminated buffer per
+/// entry) so they remain valid across unrelated insertions until replaced,
+/// removed, or destroyed. File I/O and registry APIs delegate to `NetRas1Host`
+/// and fail closed when unavailable.
+namespace win32_t3_net_ras_1
+
+pub const NMERR_SUCCESS: u32 = 0u32
+pub const NMERR_INVALID_PARAMETER: u32 = 47u32
+pub const NMERR_OUT_OF_MEMORY: u32 = 64u32
+pub const NMERR_NO_NPPS: u32 = 1003u32
+pub const NMERR_BLOB_ENTRY_DOES_NOT_EXIST: u32 = 1007u32
+pub const NMERR_BLOB_ENTRY_ALREADY_EXISTS: u32 = 1008u32
+pub const NMERR_BLOB_NOT_INITIALIZED: u32 = 1011u32
+pub const NMERR_INVALID_HBLOB: u32 = 1012u32
+pub const NMERR_UPLEVEL_BLOB: u32 = 1014u32
+pub const NMERR_BLOB_LOCKED: u32 = 1015u32
+pub const NMERR_INVALID_FILE: u32 = 1020u32
+pub const NMERR_NOT_IMPLEMENTED: u32 = 1021u32
+
+priv const NPP_KEY_READ: u32 = 0x0002_0019u32
+priv const NPP_KEY_WRITE: u32 = 0x0002_0006u32
+priv const NPP_REG_SZ: u32 = 1u32
+priv const NPP_REG_BINARY: u32 = 3u32
+priv const NETWORKINFO_SIZE: u64 = 114u64
+priv const NPP_MAX_DESER_ENTRIES: u64 = 65536u64
+
+pub struct NppBlobEntry {
+    pub owner: str
+    pub category: str
+    pub tag: str
+    pub value: str
+    pub owner_va: u64
+    pub category_va: u64
+    pub tag_va: u64
+    pub value_va: u64
+}
+
+pub struct NppBlob {
+    pub locked: bool
+    pub entries: Vec<NppBlobEntry>
+    pub binary_sections: Map<str, Vec<u8>>
+}
+
+priv fn npp_handle_id(raw: u64) -> Option<u32> {
+    if raw == 0u64 || (raw >> 32u64) != 0u64 { return .None }
+    .Some(low_u32(raw))
+}
+
+priv fn npp_alloc_handle(mut st: Win32T3NetRas1State) -> u32 {
+    let h = st.npp_next_handle
+    st.npp_next_handle = wrap_add32(st.npp_next_handle, 1u32)
+    if st.npp_next_handle == 0u32 { st.npp_next_handle = 0x5D00_0001u32 }
+    h
+}
+
+priv struct NppKeyVal {
+    owner: str
+    category: str
+    tag: str
+    value: str
+}
+
+priv fn npp_alloc_entry(
+    mut st: Win32T3NetRas1State,
+    move kv: NppKeyVal,
+) -> Option<NppBlobEntry> needs { port_guest_mem.GuestMemSys } {
+    let ob = std.bytes.of_str(kv.owner)
+    let cb = std.bytes.of_str(kv.category)
+    let tb = std.bytes.of_str(kv.tag)
+    let vb = std.bytes.of_str(kv.value)
+    let total = ob.len() + 1u64 + cb.len() + 1u64 + tb.len() + 1u64 + vb.len() + 1u64
+    let base = state_heap_alloc(mut st, total, true)
+    if base == 0u64 { return .None }
+    let o_va = base
+    wr_bytes(o_va, ob.view_of())
+    let c_va = o_va + ob.len() + 1u64
+    wr_bytes(c_va, cb.view_of())
+    let t_va = c_va + cb.len() + 1u64
+    wr_bytes(t_va, tb.view_of())
+    let v_va = t_va + tb.len() + 1u64
+    wr_bytes(v_va, vb.view_of())
+    .Some(NppBlobEntry {
+        owner: move kv.owner
+        category: move kv.category
+        tag: move kv.tag
+        value: move kv.value
+        owner_va: o_va
+        category_va: c_va
+        tag_va: t_va
+        value_va: v_va
+    })
+}
+
+priv fn npp_free_blob_strings(
+    mut st: Win32T3NetRas1State,
+    blob: NppBlob,
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..blob.entries.len() {
+        state_heap_free(mut st, blob.entries[i].owner_va)
+    }
+}
+
+priv fn npp_key_matches(e: NppBlobEntry, o: str, c: str, t: str) -> bool {
+    std.text.eq_ignore_ascii_case(e.owner, o)
+        && std.text.eq_ignore_ascii_case(e.category, c)
+        && std.text.eq_ignore_ascii_case(e.tag, t)
+}
+
+priv fn npp_blob_find_idx(b: NppBlob, o: str, c: str, t: str) -> Option<u64> {
+    for i in 0u64..b.entries.len() {
+        if npp_key_matches(b.entries[i], o, c, t) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn npp_blob_set_str(
+    mut st: Win32T3NetRas1State,
+    mut b: NppBlob,
+    move kv: NppKeyVal,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let existing = npp_blob_find_idx(b, kv.owner, kv.category, kv.tag)
+    let .Some(entry) = npp_alloc_entry(mut st, move kv) else {
+        return false
+    }
+    if existing is .Some(idx) {
+        let old_va = b.entries[idx].owner_va
+        b.entries[idx] = move entry
+        state_heap_free(mut st, old_va)
+    } else {
+        b.entries.push(move entry)
+    }
+    true
+}
+
+priv fn npp_push_lp_str(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    out.push_u32_le(low_u32(raw.len()))
+    out.push_bytes(raw.view_of())
+}
+
+priv fn npp_blob_serialize(b: NppBlob) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("NPPB")
+    out.push_u32_le(low_u32(b.entries.len()))
+    for i in 0u64..b.entries.len() {
+        let e = b.entries[i]
+        npp_push_lp_str(mut out, e.owner)
+        npp_push_lp_str(mut out, e.category)
+        npp_push_lp_str(mut out, e.tag)
+        npp_push_lp_str(mut out, e.value)
+    }
+    let keys: Vec<str> = []
+    for k in b.binary_sections.keys_view() { keys.push(k.clone()) }
+    let sorted = sort_strs(move keys)
+    out.push_u32_le(low_u32(sorted.len()))
+    for i in 0u64..sorted.len() {
+        let k = sorted[i]
+        if b.binary_sections.get_view_str(k) is .Some(vb) {
+            npp_push_lp_str(mut out, k)
+            out.push_u32_le(low_u32(vb.len()))
+            out.push_bytes(vb.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn npp_deser_u32(bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    let .Some(end) = checked_add64(pos, 4u64) else { return .None }
+    if end > bytes.len() { return .None }
+    .Some((slice_u32_le(bytes, pos), end))
+}
+
+priv fn npp_deser_bytes(bytes: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let .Some((len, p1)) = npp_deser_u32(bytes, pos) else { return .None }
+    let .Some(end) = checked_add64(p1, len.to_u64()) else { return .None }
+    if end > bytes.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len.to_u64())
+    for i in p1..end { out.push(bytes[i]) }
+    .Some((move out, end))
+}
+
+priv fn npp_blob_deserialize(
+    mut st: Win32T3NetRas1State,
+    bytes: [u8],
+) -> Option<NppBlob> needs { port_guest_mem.GuestMemSys } {
+    if bytes.len() < 8u64
+        || bytes[0u64] != 78u8
+        || bytes[1u64] != 80u8
+        || bytes[2u64] != 80u8
+        || bytes[3u64] != 66u8
+    {
+        return .None
+    }
+    let .Some((count, off)) = npp_deser_u32(bytes, 4u64) else { return .None }
+    if count.to_u64() > NPP_MAX_DESER_ENTRIES { return .None }
+    let blob = NppBlob { locked: false, entries: [], binary_sections: Map.new() }
+    for _ in 0u32..count {
+        let .Some((ob, p1)) = npp_deser_bytes(bytes, off) else {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        let .Some((cb, p2)) = npp_deser_bytes(bytes, p1) else {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        let .Some((tb, p3)) = npp_deser_bytes(bytes, p2) else {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        let .Some((vb, p4)) = npp_deser_bytes(bytes, p3) else {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        off = p4
+        let .Some(entry) = npp_alloc_entry(
+            mut st,
+            NppKeyVal {
+                owner: std.text.from_utf8_lossy(ob.view_of())
+                category: std.text.from_utf8_lossy(cb.view_of())
+                tag: std.text.from_utf8_lossy(tb.view_of())
+                value: std.text.from_utf8_lossy(vb.view_of())
+            },
+        ) else {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        blob.entries.push(move entry)
+    }
+    if off < bytes.len() {
+        let .Some((bin_count, p1)) = npp_deser_u32(bytes, off) else {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        if bin_count.to_u64() > NPP_MAX_DESER_ENTRIES {
+            npp_free_blob_strings(mut st, blob)
+            return .None
+        }
+        off = p1
+        for _ in 0u32..bin_count {
+            let .Some((kb, p2)) = npp_deser_bytes(bytes, off) else {
+                npp_free_blob_strings(mut st, blob)
+                return .None
+            }
+            let .Some((vb, p3)) = npp_deser_bytes(bytes, p2) else {
+                npp_free_blob_strings(mut st, blob)
+                return .None
+            }
+            off = p3
+            blob.binary_sections.insert(std.text.from_utf8_lossy(kb.view_of()), move vb)
+        }
+    }
+    .Some(move blob)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Network Monitor Heap APIs
+// ---------------------------------------------------------------------------
+
+pub fn npp_heap_alloc(
+    mut st: Win32T3NetRas1State,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if size > st.npp_heap_max_size { return 0u64 }
+    let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+    shared_heap_alloc(mut st, HEAP_ZERO_MEMORY, req)
+}
+
+pub fn npp_heap_realloc(
+    mut st: Win32T3NetRas1State,
+    ptr: u64,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ptr == 0u64 { return npp_heap_alloc(mut st, size) }
+    if size == 0u32 {
+        npp_heap_free(mut st, ptr)
+        return 0u64
+    }
+    if size > st.npp_heap_max_size { return 0u64 }
+    shared_heap_realloc(mut st, HEAP_ZERO_MEMORY, ptr, size.to_u64())
+}
+
+pub fn npp_heap_free(
+    mut st: Win32T3NetRas1State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ptr != 0u64 { shared_heap_free(mut st, ptr) }
+}
+
+pub fn npp_heap_size(
+    st: Win32T3NetRas1State,
+    ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    low_u32(shared_heap_size(st, ptr))
+}
+
+pub fn npp_heap_set_max_size(mut st: Win32T3NetRas1State, max_size: u32) -> u32 {
+    let prev = st.npp_heap_max_size
+    st.npp_heap_max_size = if max_size == 0u32 { std.u32.MAX } else { max_size }
+    prev
+}
+
+// ---------------------------------------------------------------------------
+// 2. Blob Lifecycle, Locking, Merging & Removal
+// ---------------------------------------------------------------------------
+
+pub fn npp_create_blob(
+    mut st: Win32T3NetRas1State,
+    ph_blob_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ph_blob_va == 0u64 || !accessible_bytes(ph_blob_va, 8u64, true) {
+        return NMERR_INVALID_PARAMETER
+    }
+    let h = npp_alloc_handle(mut st)
+    st.npp_blobs.insert(h, NppBlob { locked: false, entries: [], binary_sections: Map.new() })
+    wr_u64(ph_blob_va, h.to_u64())
+    NMERR_SUCCESS
+}
+
+pub fn npp_destroy_blob(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.remove(id) else { return NMERR_INVALID_HBLOB }
+    npp_free_blob_strings(mut st, blob)
+    NMERR_SUCCESS
+}
+
+pub fn npp_duplicate_blob(
+    mut st: Win32T3NetRas1State,
+    h_src: u64,
+    ph_dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ph_dst_va == 0u64 || !accessible_bytes(ph_dst_va, 8u64, true) {
+        return NMERR_INVALID_PARAMETER
+    }
+    wr_u64(ph_dst_va, 0u64)
+    let .Some(sid) = npp_handle_id(h_src) else { return NMERR_INVALID_HBLOB }
+    let .Some(src) = st.npp_blobs.get_view(sid) else { return NMERR_INVALID_HBLOB }
+    let raw = npp_blob_serialize(src)
+    let .Some(cloned) = npp_blob_deserialize(mut st, raw.view_of()) else {
+        return NMERR_OUT_OF_MEMORY
+    }
+    cloned.locked = false
+    let h = npp_alloc_handle(mut st)
+    st.npp_blobs.insert(h, move cloned)
+    wr_u64(ph_dst_va, h.to_u64())
+    NMERR_SUCCESS
+}
+
+pub fn npp_set_locked(mut st: Win32T3NetRas1State, h_blob: u64, locked: bool) -> u32 {
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.remove(id) else { return NMERR_INVALID_HBLOB }
+    blob.locked = locked
+    st.npp_blobs.insert(id, move blob)
+    NMERR_SUCCESS
+}
+
+pub fn npp_merge_blob(
+    mut st: Win32T3NetRas1State,
+    h_dst: u64,
+    h_src: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sid) = npp_handle_id(h_src) else { return NMERR_INVALID_HBLOB }
+    let .Some(did) = npp_handle_id(h_dst) else { return NMERR_INVALID_HBLOB }
+    let .Some(src_view) = st.npp_blobs.get_view(sid) else { return NMERR_INVALID_HBLOB }
+    let raw = npp_blob_serialize(src_view)
+    let .Some(dst) = st.npp_blobs.remove(did) else { return NMERR_INVALID_HBLOB }
+    if dst.locked {
+        st.npp_blobs.insert(did, move dst)
+        return NMERR_BLOB_LOCKED
+    }
+    let .Some(src) = npp_blob_deserialize(mut st, raw.view_of()) else {
+        st.npp_blobs.insert(did, move dst)
+        return NMERR_OUT_OF_MEMORY
+    }
+    for i in 0u64..src.entries.len() {
+        let e = src.entries[i]
+        let _ = npp_blob_set_str(
+            mut st,
+            mut dst,
+            NppKeyVal { owner: e.owner.clone(), category: e.category.clone(), tag: e.tag.clone(), value: e.value.clone() },
+        )
+    }
+    for k in src.binary_sections.keys_view() {
+        if src.binary_sections.get_view_str(k) is .Some(v) {
+            dst.binary_sections.insert(k.clone(), clone_bytes(v.view_of()))
+        }
+    }
+    npp_free_blob_strings(mut st, src)
+    st.npp_blobs.insert(did, move dst)
+    NMERR_SUCCESS
+}
+
+pub fn npp_remove_from_blob(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let o = read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN)
+    let c = read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN)
+    let t = read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN)
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.remove(id) else { return NMERR_INVALID_HBLOB }
+    if blob.locked {
+        st.npp_blobs.insert(id, move blob)
+        return NMERR_BLOB_LOCKED
+    }
+    let kept: Vec<NppBlobEntry> = Vec.with_capacity(blob.entries.len())
+    let removed = false
+    for e in move blob.entries {
+        if npp_key_matches(e, o, c, t) {
+            state_heap_free(mut st, e.owner_va)
+            removed = true
+        } else {
+            kept.push(move e)
+        }
+    }
+    blob.entries = move kept
+    st.npp_blobs.insert(id, move blob)
+    if removed { NMERR_SUCCESS } else { NMERR_BLOB_ENTRY_DOES_NOT_EXIST }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Typed Blob Getters & Setters
+// ---------------------------------------------------------------------------
+
+priv fn npp_set_str_vals(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    move kv: NppKeyVal,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.remove(id) else { return NMERR_INVALID_HBLOB }
+    if blob.locked {
+        st.npp_blobs.insert(id, move blob)
+        return NMERR_BLOB_LOCKED
+    }
+    let ok = npp_blob_set_str(mut st, mut blob, move kv)
+    st.npp_blobs.insert(id, move blob)
+    if ok { NMERR_SUCCESS } else { NMERR_OUT_OF_MEMORY }
+}
+
+priv fn npp_get_str_val(st: Win32T3NetRas1State, h_blob: u64, o: str, c: str, t: str) -> Result<(str, u64), u32> {
+    let .Some(id) = npp_handle_id(h_blob) else { return .Err(NMERR_INVALID_HBLOB) }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return .Err(NMERR_INVALID_HBLOB) }
+    let .Some(idx) = npp_blob_find_idx(blob, o, c, t) else { return .Err(NMERR_BLOB_ENTRY_DOES_NOT_EXIST) }
+    .Ok((blob.entries[idx].value.clone(), blob.entries[idx].value_va))
+}
+
+pub fn npp_set_string(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    val_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 || val_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    npp_set_str_vals(
+        mut st,
+        h_blob,
+        NppKeyVal {
+            owner: read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN)
+            category: read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN)
+            tag: read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN)
+            value: read_ansi_z_lossy(val_va, DEFAULT_MAX_STR_LEN)
+        },
+    )
+}
+
+pub fn npp_get_string(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    pp_str_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    write_null_out(pp_str_va)
+    if owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 || pp_str_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(pp_str_va, 8u64, true) { return NMERR_INVALID_PARAMETER }
+    match npp_get_str_val(
+        st,
+        h_blob,
+        read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN),
+    ) {
+        .Ok((_, va)) => {
+            wr_u64(pp_str_va, va)
+            NMERR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+pub fn npp_get_strings(
+    st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_blob = a.rcx
+    let req_o_va = a.rdx
+    let req_c_va = a.r8
+    let req_t_va = a.r9
+    let pp_o = a.arg(4u64)
+    let pp_c = a.arg(5u64)
+    let pp_t = a.arg(6u64)
+    let pp_s = a.arg(7u64)
+    let p_key = a.arg(8u64)
+    if p_key == 0u64 || !accessible_bytes(p_key, 4u64, true) { return NMERR_INVALID_PARAMETER }
+    let req_o: Option<str> = if req_o_va != 0u64 { .Some(read_ansi_z_lossy(req_o_va, DEFAULT_MAX_STR_LEN)) } else { .None }
+    let req_c: Option<str> = if req_c_va != 0u64 { .Some(read_ansi_z_lossy(req_c_va, DEFAULT_MAX_STR_LEN)) } else { .None }
+    let req_t: Option<str> = if req_t_va != 0u64 { .Some(read_ansi_z_lossy(req_t_va, DEFAULT_MAX_STR_LEN)) } else { .None }
+    let start = rd_u32(p_key).to_u64()
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    for idx in start..blob.entries.len() {
+        let e = blob.entries[idx]
+        let ok_o = match req_o { .Some(r) => std.text.eq_ignore_ascii_case(e.owner, r), .None => true }
+        let ok_c = match req_c { .Some(r) => std.text.eq_ignore_ascii_case(e.category, r), .None => true }
+        let ok_t = match req_t { .Some(r) => std.text.eq_ignore_ascii_case(e.tag, r), .None => true }
+        if ok_o && ok_c && ok_t {
+            if pp_o != 0u64 && accessible_bytes(pp_o, 8u64, true) { wr_u64(pp_o, e.owner_va) }
+            if pp_c != 0u64 && accessible_bytes(pp_c, 8u64, true) { wr_u64(pp_c, e.category_va) }
+            if pp_t != 0u64 && accessible_bytes(pp_t, 8u64, true) { wr_u64(pp_t, e.tag_va) }
+            if pp_s != 0u64 && accessible_bytes(pp_s, 8u64, true) { wr_u64(pp_s, e.value_va) }
+            wr_u32(p_key, low_u32(idx + 1u64))
+            return NMERR_SUCCESS
+        }
+    }
+    NMERR_BLOB_ENTRY_DOES_NOT_EXIST
+}
+
+pub fn npp_set_bool(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    val: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    npp_set_str_vals(
+        mut st,
+        h_blob,
+        NppKeyVal {
+            owner: read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN)
+            category: read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN)
+            tag: read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN)
+            value: if val != 0u32 { "TRUE" } else { "FALSE" }
+        },
+    )
+}
+
+priv fn npp_get_bool_by_name(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    o: str,
+    c: str,
+    t: str,
+) -> Result<u32, u32> {
+    let raw = match npp_get_str_val(st, h_blob, o, c, t) {
+        .Ok((s, _)) => move s
+        .Err(rc) => return .Err(rc)
+    }
+    match to_ascii_upper(raw.trim()) {
+        "TRUE" | "1" | "YES" => .Ok(1u32)
+        "FALSE" | "0" | "NO" => .Ok(0u32)
+        _ => .Err(NMERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn npp_get_bool(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(out_va, 4u64, true) { return NMERR_INVALID_PARAMETER }
+    match npp_get_bool_by_name(
+        st,
+        h_blob,
+        read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN),
+    ) {
+        .Ok(v) => {
+            wr_u32(out_va, v)
+            NMERR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+pub fn npp_set_dword(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    val: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let s: str = ""
+    std.text.push_u64(mut s, val.to_u64())
+    npp_set_str_vals(
+        mut st,
+        h_blob,
+        NppKeyVal {
+            owner: read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN)
+            category: read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN)
+            tag: read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN)
+            value: s
+        },
+    )
+}
+
+priv fn npp_get_dword_by_name(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    o: str,
+    c: str,
+    t: str,
+) -> Result<u32, u32> {
+    let raw = match npp_get_str_val(st, h_blob, o, c, t) {
+        .Ok((s, _)) => move s
+        .Err(rc) => return .Err(rc)
+    }
+    let tr = raw.trim()
+    let parsed = if tr.starts_with("0x") || tr.starts_with("0X") {
+        parse_u32_radix(tr[2u64..tr.len()].clone(), 16u32)
+    } else {
+        parse_u32_radix(tr, 10u32)
+    }
+    match parsed {
+        .Some(v) => .Ok(v)
+        .None => .Err(NMERR_INVALID_PARAMETER)
+    }
+}
+
+pub fn npp_get_dword(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(out_va, 4u64, true) { return NMERR_INVALID_PARAMETER }
+    match npp_get_dword_by_name(
+        st,
+        h_blob,
+        read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN),
+    ) {
+        .Ok(v) => {
+            wr_u32(out_va, v)
+            NMERR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+pub fn npp_set_class_id(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    clsid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if clsid_va == 0u64 || owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    let .Some(g) = rd_checked_guid(clsid_va) else { return NMERR_INVALID_PARAMETER }
+    npp_set_str_vals(
+        mut st,
+        h_blob,
+        NppKeyVal {
+            owner: read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN)
+            category: read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN)
+            tag: read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN)
+            value: format_guid_braced(g, true)
+        },
+    )
+}
+
+pub fn npp_get_class_id(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(out_va, 16u64, true) { return NMERR_INVALID_PARAMETER }
+    let raw = match npp_get_str_val(
+        st,
+        h_blob,
+        read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN),
+    ) {
+        .Ok((s, _)) => move s
+        .Err(rc) => return rc
+    }
+    let .Ok(g) = (try port_bytes.Guid.parse(raw.trim())) else { return NMERR_INVALID_PARAMETER }
+    wr_guid(out_va, g)
+    NMERR_SUCCESS
+}
+
+pub fn npp_set_mac_address(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    mac_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if mac_va == 0u64 || owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(mac_va, 6u64, false) { return NMERR_INVALID_PARAMETER }
+    let mac = rd_bytes(mac_va, 6u64)
+    npp_set_str_vals(
+        mut st,
+        h_blob,
+        NppKeyVal {
+            owner: read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN)
+            category: read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN)
+            tag: read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN)
+            value: encode_hex(mac.view_of(), true)
+        },
+    )
+}
+
+pub fn npp_get_mac_address(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+    tag_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || owner_va == 0u64 || cat_va == 0u64 || tag_va == 0u64 {
+        return NMERR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(out_va, 6u64, true) { return NMERR_INVALID_PARAMETER }
+    let raw = match npp_get_str_val(
+        st,
+        h_blob,
+        read_ansi_z_lossy(owner_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(cat_va, DEFAULT_MAX_STR_LEN),
+        read_ansi_z_lossy(tag_va, DEFAULT_MAX_STR_LEN),
+    ) {
+        .Ok((s, _)) => move s
+        .Err(rc) => return rc
+    }
+    let hex = std.bytes.Bytes.with_capacity(12u64)
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if hex_nibble_u8(b).is_some() { hex.push_byte(b) }
+    }
+    let hs = (try hex.to_str()).ok() ?? ""
+    let .Some(mac) = decode_hex_str(hs, 6u64) else { return NMERR_INVALID_PARAMETER }
+    wr_bytes(out_va, mac.view_of())
+    NMERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 4. NetworkInfo, Filters, Triggers & Discovery
+// ---------------------------------------------------------------------------
+
+pub fn npp_set_network_info(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if info_va == 0u64 || !accessible_bytes(info_va, NETWORKINFO_SIZE, false) {
+        return NMERR_INVALID_PARAMETER
+    }
+    let raw = rd_bytes(info_va, NETWORKINFO_SIZE)
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.remove(id) else { return NMERR_INVALID_HBLOB }
+    if blob.locked {
+        st.npp_blobs.insert(id, move blob)
+        return NMERR_BLOB_LOCKED
+    }
+    blob.binary_sections.insert("NetworkInfo", move raw)
+    st.npp_blobs.insert(id, move blob)
+    NMERR_SUCCESS
+}
+
+pub fn npp_get_network_info(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if info_va == 0u64 || !accessible_bytes(info_va, NETWORKINFO_SIZE, true) {
+        return NMERR_INVALID_PARAMETER
+    }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    let .Some(raw) = blob.binary_sections.get_view_str("NetworkInfo") else {
+        return NMERR_BLOB_ENTRY_DOES_NOT_EXIST
+    }
+    let n = min_u64(raw.len(), NETWORKINFO_SIZE)
+    wr_bytes(info_va, raw.view_of()[0u64..n])
+    NMERR_SUCCESS
+}
+
+pub fn npp_get_mac_type_as_number(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || !accessible_bytes(out_va, 4u64, true) { return NMERR_INVALID_PARAMETER }
+    match npp_get_dword_by_name(st, h_blob, "NPP", "Config", "MacType") {
+        .Ok(v) => {
+            wr_u32(out_va, v)
+            NMERR_SUCCESS
+        }
+        .Err(rc) => {
+            wr_u32(out_va, 0u32)
+            rc
+        }
+    }
+}
+
+pub fn npp_is_remote(st: Win32T3NetRas1State, h_blob: u64) -> u32 {
+    (npp_get_bool_by_name(st, h_blob, "NPP", "Config", "IsRemote")).ok() ?? 0u32
+}
+
+pub fn npp_set_unimpl_filter(st: Win32T3NetRas1State, h_blob: u64, ptr_va: u64) -> u32 {
+    if ptr_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    if blob.locked { NMERR_BLOB_LOCKED } else { NMERR_NOT_IMPLEMENTED }
+}
+
+pub fn npp_get_unimpl_filter(st: Win32T3NetRas1State, h_blob: u64, ptr_va: u64) -> u32 {
+    if ptr_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    if !st.npp_blobs.contains(id) { NMERR_INVALID_HBLOB } else { NMERR_NOT_IMPLEMENTED }
+}
+
+pub fn npp_set_etype_sap_filter(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_blob = a.rcx
+    let n_saps = low_u16(a.rdx)
+    let n_etypes = low_u16(a.r8)
+    let sap_va = a.r9
+    let etype_va = a.arg(4u64)
+    let flags = a.arg_u32(5u64)
+    if (n_saps > 0u16 && sap_va == 0u64) || (n_etypes > 0u16 && etype_va == 0u64) {
+        return NMERR_INVALID_PARAMETER
+    }
+    let sap_bytes = n_saps.to_u64()
+    let etype_bytes = n_etypes.to_u64() * 2u64
+    if (sap_bytes > 0u64 && !accessible_bytes(sap_va, sap_bytes, false))
+        || (etype_bytes > 0u64 && !accessible_bytes(etype_va, etype_bytes, false))
+    {
+        return NMERR_INVALID_PARAMETER
+    }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.remove(id) else { return NMERR_INVALID_HBLOB }
+    if blob.locked {
+        st.npp_blobs.insert(id, move blob)
+        return NMERR_BLOB_LOCKED
+    }
+    let payload = std.bytes.Bytes.with_capacity(8u64 + sap_bytes + etype_bytes)
+    payload.push_u16_le(n_saps)
+    payload.push_u16_le(n_etypes)
+    payload.push_u32_le(flags)
+    if sap_bytes > 0u64 { payload.push_bytes(rd_bytes(sap_va, sap_bytes).view_of()) }
+    if etype_bytes > 0u64 { payload.push_bytes(rd_bytes(etype_va, etype_bytes).view_of()) }
+    blob.binary_sections.insert("EtypeSapFilter", std.bytes.Bytes.into_vec(move payload))
+    st.npp_blobs.insert(id, move blob)
+    NMERR_SUCCESS
+}
+
+pub fn npp_get_etype_sap_filter(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_blob = a.rcx
+    let pn_saps = a.rdx
+    let pn_etypes = a.r8
+    let pp_sap = a.r9
+    let pp_etype = a.arg(4u64)
+    let p_flags = a.arg(5u64)
+    if pn_saps != 0u64 && accessible_bytes(pn_saps, 2u64, true) { wr_u16(pn_saps, 0u16) }
+    if pn_etypes != 0u64 && accessible_bytes(pn_etypes, 2u64, true) { wr_u16(pn_etypes, 0u16) }
+    write_null_out(pp_sap)
+    write_null_out(pp_etype)
+    if p_flags != 0u64 && accessible_bytes(p_flags, 4u64, true) { wr_u32(p_flags, 0u32) }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    let .Some(data) = blob.binary_sections.get_view_str("EtypeSapFilter") else {
+        return NMERR_BLOB_ENTRY_DOES_NOT_EXIST
+    }
+    let payload = clone_bytes(data.view_of())
+    let pv = payload.view_of()
+    if pv.len() < 8u64 { return NMERR_BLOB_ENTRY_DOES_NOT_EXIST }
+    let n_saps = slice_u16_le(pv, 0u64)
+    let n_etypes = slice_u16_le(pv, 2u64)
+    let flags = slice_u32_le(pv, 4u64)
+    let sap_bytes = n_saps.to_u64()
+    let etype_bytes = n_etypes.to_u64() * 2u64
+    if pv.len() != 8u64 + sap_bytes + etype_bytes { return NMERR_BLOB_ENTRY_DOES_NOT_EXIST }
+
+    let sap_out: u64 = 0u64
+    if sap_bytes > 0u64 && pp_sap != 0u64 {
+        sap_out = npp_heap_alloc(mut st, low_u32(sap_bytes))
+        if sap_out == 0u64 { return NMERR_OUT_OF_MEMORY }
+        wr_bytes(sap_out, pv[8u64..(8u64 + sap_bytes)])
+    }
+    let etype_out: u64 = 0u64
+    if etype_bytes > 0u64 && pp_etype != 0u64 {
+        etype_out = npp_heap_alloc(mut st, low_u32(etype_bytes))
+        if etype_out == 0u64 {
+            if sap_out != 0u64 { npp_heap_free(mut st, sap_out) }
+            return NMERR_OUT_OF_MEMORY
+        }
+        wr_bytes(etype_out, pv[(8u64 + sap_bytes)..(8u64 + sap_bytes + etype_bytes)])
+    }
+    if pn_saps != 0u64 && accessible_bytes(pn_saps, 2u64, true) { wr_u16(pn_saps, n_saps) }
+    if pn_etypes != 0u64 && accessible_bytes(pn_etypes, 2u64, true) { wr_u16(pn_etypes, n_etypes) }
+    if p_flags != 0u64 && accessible_bytes(p_flags, 4u64, true) { wr_u32(p_flags, flags) }
+    if pp_sap != 0u64 && accessible_bytes(pp_sap, 8u64, true) { wr_u64(pp_sap, sap_out) }
+    if pp_etype != 0u64 && accessible_bytes(pp_etype, 8u64, true) { wr_u64(pp_etype, etype_out) }
+    NMERR_SUCCESS
+}
+
+pub fn npp_get_blob_table(pp_table_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if pp_table_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    write_null_out(pp_table_va)
+    NMERR_NO_NPPS
+}
+
+pub fn npp_destroy_blob_table(
+    mut st: Win32T3NetRas1State,
+    table_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if table_va != 0u64 { npp_heap_free(mut st, table_va) }
+    NMERR_SUCCESS
+}
+
+pub fn npp_filter_blob(st: Win32T3NetRas1State, h_blob: u64, h_filter: u64) -> u32 {
+    let .Some(a) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(b) = npp_handle_id(h_filter) else { return NMERR_INVALID_HBLOB }
+    if !st.npp_blobs.contains(a) || !st.npp_blobs.contains(b) {
+        NMERR_INVALID_HBLOB
+    } else {
+        NMERR_SUCCESS
+    }
+}
+
+pub fn npp_select_blob_from_table(ph_blob_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    write_null_out(ph_blob_va)
+    NMERR_NO_NPPS
+}
+
+pub fn npp_get_blob_from_ui(ph_blob_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    write_null_out(ph_blob_va)
+    NMERR_NO_NPPS
+}
+
+pub fn npp_create_interface(ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    write_null_out(ppv_va)
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// 5. Marshaling, File I/O & Validation Helpers
+// ---------------------------------------------------------------------------
+
+pub fn npp_marshal_blob(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    p_size_va: u64,
+    pp_bytes_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if p_size_va != 0u64 && accessible_bytes(p_size_va, 4u64, true) { wr_u32(p_size_va, 0u32) }
+    write_null_out(pp_bytes_va)
+    if p_size_va == 0u64 || pp_bytes_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    let bytes = npp_blob_serialize(blob)
+    let mem = npp_heap_alloc(mut st, low_u32(bytes.len()))
+    if mem == 0u64 { return NMERR_OUT_OF_MEMORY }
+    wr_bytes(mem, bytes.view_of())
+    if accessible_bytes(p_size_va, 4u64, true) { wr_u32(p_size_va, low_u32(bytes.len())) }
+    if accessible_bytes(pp_bytes_va, 8u64, true) { wr_u64(pp_bytes_va, mem) }
+    NMERR_SUCCESS
+}
+
+pub fn npp_unmarshal_blob(
+    mut st: Win32T3NetRas1State,
+    h_blob: u64,
+    size: u32,
+    bytes_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if bytes_va == 0u64 || size < 8u32 { return NMERR_INVALID_PARAMETER }
+    if !accessible_bytes(bytes_va, size.to_u64(), false) { return NMERR_INVALID_PARAMETER }
+    let raw = rd_bytes(bytes_va, size.to_u64())
+    let .Some(parsed) = npp_blob_deserialize(mut st, raw.view_of()) else {
+        return NMERR_UPLEVEL_BLOB
+    }
+    let .Some(id) = npp_handle_id(h_blob) else {
+        npp_free_blob_strings(mut st, parsed)
+        return NMERR_INVALID_HBLOB
+    }
+    let .Some(old) = st.npp_blobs.remove(id) else {
+        npp_free_blob_strings(mut st, parsed)
+        return NMERR_INVALID_HBLOB
+    }
+    if old.locked {
+        st.npp_blobs.insert(id, move old)
+        npp_free_blob_strings(mut st, parsed)
+        return NMERR_BLOB_LOCKED
+    }
+    npp_free_blob_strings(mut st, old)
+    st.npp_blobs.insert(id, move parsed)
+    NMERR_SUCCESS
+}
+
+pub fn npp_write_blob_to_file(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    filename_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if filename_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let name = read_ansi_z_lossy(filename_va, DEFAULT_MAX_STR_LEN)
+    if name.is_empty() { return NMERR_INVALID_FILE }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    let bytes = npp_blob_serialize(blob)
+    if NetRas1Host.vfs_write_file(name, bytes.view_of()) == ERROR_SUCCESS {
+        NMERR_SUCCESS
+    } else {
+        NMERR_INVALID_FILE
+    }
+}
+
+pub fn npp_read_blob_from_file(
+    mut st: Win32T3NetRas1State,
+    ph_blob_va: u64,
+    filename_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ph_blob_va == 0u64 || filename_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    if !accessible_bytes(ph_blob_va, 8u64, true) { return NMERR_INVALID_PARAMETER }
+    wr_u64(ph_blob_va, 0u64)
+    let name = read_ansi_z_lossy(filename_va, DEFAULT_MAX_STR_LEN)
+    if name.is_empty() { return NMERR_INVALID_FILE }
+    let bytes = match NetRas1Host.vfs_read_file(name) {
+        .Ok(b) => move b
+        .Err(_) => return NMERR_INVALID_FILE
+    }
+    let .Some(parsed) = npp_blob_deserialize(mut st, bytes.view_of()) else {
+        return NMERR_UPLEVEL_BLOB
+    }
+    let h = npp_alloc_handle(mut st)
+    st.npp_blobs.insert(h, move parsed)
+    wr_u64(ph_blob_va, h.to_u64())
+    NMERR_SUCCESS
+}
+
+pub fn npp_write_cracked_blob_to_file(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    filename_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if filename_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let name = read_ansi_z_lossy(filename_va, DEFAULT_MAX_STR_LEN)
+    if name.is_empty() { return NMERR_INVALID_FILE }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..blob.entries.len() {
+        let e = blob.entries[i]
+        out.push_str(e.owner)
+        out.push_str(" : ")
+        out.push_str(e.category)
+        out.push_str(" : ")
+        out.push_str(e.tag)
+        out.push_str(" = ")
+        out.push_str(e.value)
+        out.push_byte(10u8)
+    }
+    if NetRas1Host.vfs_write_file(name, out.view_of()) == ERROR_SUCCESS {
+        NMERR_SUCCESS
+    } else {
+        NMERR_INVALID_FILE
+    }
+}
+
+pub fn npp_find_one_of(
+    sz_str_va: u64,
+    sz_chars_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if sz_str_va == 0u64 || sz_chars_va == 0u64 { return 0u64 }
+    let needles: Vec<u8> = []
+    for j in 0u64..DEFAULT_MAX_STR_LEN {
+        let .Some(p) = checked_add64(sz_chars_va, j) else { break }
+        if !accessible_bytes(p, 1u64, false) { break }
+        let b = rd_u8(p)
+        if b == 0u8 { break }
+        needles.push(b)
+    }
+    for i in 0u64..DEFAULT_MAX_STR_LEN {
+        let .Some(p) = checked_add64(sz_str_va, i) else { return 0u64 }
+        if !accessible_bytes(p, 1u64, false) { return 0u64 }
+        let b = rd_u8(p)
+        if b == 0u8 { return 0u64 }
+        for k in 0u64..needles.len() {
+            if needles[k] == b { return p }
+        }
+    }
+    0u64
+}
+
+pub fn npp_find_unknown_categories(st: Win32T3NetRas1State, h_blob: u64, owner_va: u64) -> u32 {
+    if owner_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    if !st.npp_blobs.contains(id) { NMERR_INVALID_HBLOB } else { NMERR_SUCCESS }
+}
+
+pub fn npp_find_unknown_tags(
+    st: Win32T3NetRas1State,
+    h_blob: u64,
+    owner_va: u64,
+    cat_va: u64,
+) -> u32 {
+    if owner_va == 0u64 || cat_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    if !st.npp_blobs.contains(id) { NMERR_INVALID_HBLOB } else { NMERR_SUCCESS }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Registry Utilities (delegated to `NetRas1Host`, fail closed)
+// ---------------------------------------------------------------------------
+
+pub fn npp_reg_create_blob_key(
+    st: Win32T3NetRas1State,
+    h_key: u64,
+    name_va: u64,
+    h_blob: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_key == 0u64 || name_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let .Some(id) = npp_handle_id(h_blob) else { return NMERR_INVALID_HBLOB }
+    let .Some(blob) = st.npp_blobs.get_view(id) else { return NMERR_INVALID_HBLOB }
+    let bytes = npp_blob_serialize(blob)
+    let subname = read_ansi_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let sub = match NetRas1Host.reg_create_key(h_key, subname, NPP_KEY_WRITE) {
+        .Ok(h) => h
+        .Err(_) => return NMERR_BLOB_NOT_INITIALIZED
+    }
+    let rc = NetRas1Host.reg_set_value(sub, .Some("BlobData"), NPP_REG_BINARY, bytes.view_of())
+    NetRas1Host.reg_close_key(sub)
+    if rc == ERROR_SUCCESS { NMERR_SUCCESS } else { NMERR_BLOB_NOT_INITIALIZED }
+}
+
+pub fn npp_reg_open_blob_key(
+    mut st: Win32T3NetRas1State,
+    h_key: u64,
+    name_va: u64,
+    ph_blob_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_key == 0u64 || name_va == 0u64 || ph_blob_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    if !accessible_bytes(ph_blob_va, 8u64, true) { return NMERR_INVALID_PARAMETER }
+    wr_u64(ph_blob_va, 0u64)
+    let subname = read_ansi_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let sub = match NetRas1Host.reg_open_key(h_key, subname, NPP_KEY_READ) {
+        .Ok(h) => h
+        .Err(_) => return NMERR_BLOB_ENTRY_DOES_NOT_EXIST
+    }
+    let res = NetRas1Host.reg_query_value(sub, .Some("BlobData"))
+    NetRas1Host.reg_close_key(sub)
+    let data = match res {
+        .Ok((_, b)) if !b.is_empty() => move b
+        _ => return NMERR_BLOB_ENTRY_DOES_NOT_EXIST
+    }
+    let .Some(parsed) = npp_blob_deserialize(mut st, data.view_of()) else {
+        return NMERR_UPLEVEL_BLOB
+    }
+    let h = npp_alloc_handle(mut st)
+    st.npp_blobs.insert(h, move parsed)
+    wr_u64(ph_blob_va, h.to_u64())
+    NMERR_SUCCESS
+}
+
+pub fn npp_subkey_exists(
+    path_va: u64,
+    subkey_va: u64,
+    h_root: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_root == 0u64 { return 0u32 }
+    let p = if path_va != 0u64 { read_ansi_z_lossy(path_va, DEFAULT_MAX_STR_LEN) } else { "" }
+    let s = if subkey_va != 0u64 { read_ansi_z_lossy(subkey_va, DEFAULT_MAX_STR_LEN) } else { "" }
+    let full = if !p.is_empty() && !s.is_empty() {
+        let tmp = p.clone()
+        tmp.push("\\")
+        tmp.push(s)
+        tmp
+    } else if !p.is_empty() {
+        move p
+    } else if !s.is_empty() {
+        move s
+    } else {
+        return 0u32
+    }
+    match NetRas1Host.reg_open_key(h_root, full, NPP_KEY_READ) {
+        .Ok(h) => {
+            NetRas1Host.reg_close_key(h)
+            1u32
+        }
+        .Err(_) => 0u32
+    }
+}
+
+pub fn npp_recursive_delete_key(
+    h_parent: u64,
+    child_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_parent == 0u64 || child_va == 0u64 { return NMERR_INVALID_PARAMETER }
+    let child = read_ansi_z_lossy(child_va, DEFAULT_MAX_STR_LEN)
+    NetRas1Host.reg_delete_tree(h_parent, child)
+}
+
+pub fn npp_set_key_and_value(
+    key_va: u64,
+    subkey_va: u64,
+    val_va: u64,
+    h_root: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_root == 0u64 || key_va == 0u64 { return 0u32 }
+    let key_s = read_ansi_z_lossy(key_va, DEFAULT_MAX_STR_LEN)
+    let sub_s = if subkey_va != 0u64 { read_ansi_z_lossy(subkey_va, DEFAULT_MAX_STR_LEN) } else { "" }
+    let full = if !sub_s.is_empty() {
+        let tmp = key_s.clone()
+        tmp.push("\\")
+        tmp.push(sub_s)
+        tmp
+    } else {
+        move key_s
+    }
+    let hkey = match NetRas1Host.reg_create_key(h_root, full, NPP_KEY_WRITE) {
+        .Ok(h) => h
+        .Err(_) => return 0u32
+    }
+    let ok = true
+    if val_va != 0u64 {
+        let val = read_ansi_z_lossy(val_va, DEFAULT_MAX_STR_LEN)
+        let b = std.bytes.Bytes.with_capacity(val.len() + 1u64)
+        b.push_str(val)
+        b.push_byte(0u8)
+        ok = NetRas1Host.reg_set_value(hkey, .None, NPP_REG_SZ, b.view_of()) == ERROR_SUCCESS
+    }
+    NetRas1Host.reg_close_key(hkey)
+    if ok { 1u32 } else { 0u32 }
+}

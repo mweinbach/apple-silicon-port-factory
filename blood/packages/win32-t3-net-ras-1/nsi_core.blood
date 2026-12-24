@@ -1,0 +1,872 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/nsi.rs (Wine 11.23 / 12.0-rc2 dlls/nsi/
+// and dlls/nsiproxy.sys/; Copyright (C) 2021 Huw Davies and the Wine project authors).
+
+/// `nsi.dll`: Network Store Interface (NSI) module IDs, table IDs, Win64 struct
+/// sizes/encoders, and the 8 core query/enumeration exports
+/// (`NsiEnumerateObjectsAllParameters{,Ex}`, `NsiAllocateAndGetTable`,
+/// `NsiFreeTable`, `NsiGetAllParameters{,Ex}`, `NsiGetParameter{,Ex}`).
+namespace win32_t3_net_ras_1
+
+// ---------------------------------------------------------------------------
+// NPI module IDs & NSI table constants
+// ---------------------------------------------------------------------------
+
+pub const MIT_GUID: u32 = 1u32
+pub const NSI_PARAM_TYPE_RW: u32 = 0u32
+pub const NSI_PARAM_TYPE_DYNAMIC: u32 = 1u32
+pub const NSI_PARAM_TYPE_STATIC: u32 = 2u32
+
+pub const NSI_MOD_NDIS: u8 = 0u8
+pub const NSI_MOD_IPV4: u8 = 1u8
+pub const NSI_MOD_IPV6: u8 = 2u8
+pub const NSI_MOD_TCP: u8 = 3u8
+pub const NSI_MOD_UDP: u8 = 4u8
+
+pub const NSI_NDIS_IFINFO_TABLE: u32 = 0u32
+pub const NSI_NDIS_INDEX_LUID_TABLE: u32 = 2u32
+
+pub const NSI_IP_COMPARTMENT_TABLE: u32 = 2u32
+pub const NSI_IP_ICMPSTATS_TABLE: u32 = 3u32
+pub const NSI_IP_IPSTATS_TABLE: u32 = 6u32
+pub const NSI_IP_INTERFACE_TABLE: u32 = 7u32
+pub const NSI_IP_UNICAST_TABLE: u32 = 10u32
+pub const NSI_IP_NEIGHBOUR_TABLE: u32 = 11u32
+pub const NSI_IP_FORWARD_TABLE: u32 = 16u32
+
+pub const NSI_TCP_STATS_TABLE: u32 = 0u32
+pub const NSI_TCP_ALL_TABLE: u32 = 3u32
+pub const NSI_TCP_ESTAB_TABLE: u32 = 4u32
+pub const NSI_TCP_LISTEN_TABLE: u32 = 5u32
+pub const NSI_TCP_CLOSING_TABLE: u32 = 16u32
+
+pub const NSI_UDP_STATS_TABLE: u32 = 0u32
+pub const NSI_UDP_ENDPOINT_TABLE: u32 = 1u32
+
+pub const NET_IF_ADMIN_STATUS_UP: u32 = 1u32
+pub const NET_IF_ADMIN_STATUS_DOWN: u32 = 2u32
+priv const NET_IF_OPER_STATUS_UP: u32 = 1u32
+priv const NET_IF_OPER_STATUS_DOWN: u32 = 2u32
+priv const MEDIA_CONNECT_STATE_CONNECTED: u32 = 1u32
+priv const MEDIA_CONNECT_STATE_DISCONNECTED: u32 = 2u32
+priv const NET_IF_CONNECTION_DEDICATED: u32 = 1u32
+
+priv const IP_PREFIX_ORIGIN_MANUAL: u32 = 1u32
+priv const IP_PREFIX_ORIGIN_WELL_KNOWN: u32 = 2u32
+priv const IP_SUFFIX_ORIGIN_MANUAL: u32 = 1u32
+priv const IP_SUFFIX_ORIGIN_WELL_KNOWN: u32 = 2u32
+priv const IP_DAD_STATE_PREFERRED: u32 = 4u32
+priv const NLRO_MANUAL: u32 = 0u32
+priv const NLRO_WELL_KNOWN: u32 = 1u32
+priv const MIB_IPPROTO_LOCAL: u32 = 2u32
+priv const MIB_IPPROTO_NETMGMT: u32 = 3u32
+priv const ROUTER_DISCOVERY_DHCP: u32 = 2u32
+priv const LINK_LOCAL_DELAYED: u32 = 1u32
+
+// Verified Win64 `#[repr(C)]` struct sizes.
+pub const NPI_MODULE_ID_SIZE: u64 = 24u64
+pub const NSI_NDIS_IFINFO_RW_SIZE: u64 = 1092u64
+pub const NSI_NDIS_IFINFO_RW_NAME2_OFF: u64 = 572u64
+pub const NSI_NDIS_IFINFO_RW_UNK_OFF: u64 = 1088u64
+pub const NSI_NDIS_IFINFO_RW_ADMIN_OFF: u64 = 16u64
+pub const NSI_NDIS_IFINFO_DYN_SIZE: u64 = 216u64
+pub const NSI_NDIS_IFINFO_STAT_SIZE: u64 = 600u64
+
+pub fn nsi_module_guid(kind: u8) -> port_bytes.Guid {
+    let suffix: u32 = match kind {
+        NSI_MOD_IPV4 => 0x00u32
+        NSI_MOD_IPV6 => 0x01u32
+        NSI_MOD_UDP => 0x02u32
+        NSI_MOD_TCP => 0x03u32
+        _ => 0x11u32
+    }
+    make_guid(
+        0xEB00_4A00u32 + suffix, 0x9B1Au16, 0x11D4u16,
+        [0x91u8, 0x23u8, 0x00u8, 0x50u8, 0x04u8, 0x77u8, 0x59u8, 0xBCu8],
+    )
+}
+
+pub fn nsi_identify_module(mod_type: u32, g: port_bytes.Guid) -> Option<u8> {
+    if mod_type != MIT_GUID { return .None }
+    if g.data2 != 0x9B1Au16
+        || g.data3 != 0x11D4u16
+        || g.data4 != [0x91u8, 0x23u8, 0x00u8, 0x50u8, 0x04u8, 0x77u8, 0x59u8, 0xBCu8]
+    {
+        return .None
+    }
+    match g.data1 {
+        0xEB00_4A00u32 => .Some(NSI_MOD_IPV4)
+        0xEB00_4A01u32 => .Some(NSI_MOD_IPV6)
+        0xEB00_4A02u32 => .Some(NSI_MOD_UDP)
+        0xEB00_4A03u32 => .Some(NSI_MOD_TCP)
+        0xEB00_4A11u32 => .Some(NSI_MOD_NDIS)
+        _ => .None
+    }
+}
+
+pub fn nsi_read_module_id(
+    mod_va: u64,
+    check_len: bool,
+) -> Result<(u8, port_bytes.Guid), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if mod_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !accessible_bytes(mod_va, NPI_MODULE_ID_SIZE, false) { return .Err(ERROR_NOACCESS) }
+    let len = rd_u16(mod_va)
+    let mtype = rd_u32(mod_va + 4u64)
+    let g = rd_guid(mod_va + 8u64)
+    if check_len && len.to_u64() != NPI_MODULE_ID_SIZE {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if check_len && mtype != MIT_GUID {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(kind) = nsi_identify_module(mtype, g) else { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok((kind, g))
+}
+
+// ---------------------------------------------------------------------------
+// Table validation & encoding
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum NsiQuery {
+    Enumerate([u64; 4])
+    Row([u64; 4])
+    Field { key_size: u64, kind: u64, end: u64 }
+}
+
+priv struct NsiTableSpec {
+    not_found_err: u32
+    rows: Vec<NsiTableRow>
+}
+
+priv fn size_in_list(req: u64, allowed: [u64]) -> bool {
+    if req == 0u64 { return true }
+    for i in 0u64..allowed.len() {
+        if allowed[i] == req { return true }
+    }
+    false
+}
+
+priv fn query_check(q: NsiQuery, key: u64, rw: [u64], dyn_s: [u64], fixed: [u64]) -> Result<(), u32> {
+    let ok = match q {
+        .Enumerate(w) => {
+            (w[0u64] == key || w[0u64] == 0u64)
+                && size_in_list(w[1u64], rw)
+                && size_in_list(w[2u64], dyn_s)
+                && size_in_list(w[3u64], fixed)
+        }
+        .Row(w) => {
+            w[0u64] == key
+                && size_in_list(w[1u64], rw)
+                && size_in_list(w[2u64], dyn_s)
+                && size_in_list(w[3u64], fixed)
+        }
+        .Field { key_size, kind, end } => {
+            if kind > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_PARAMETER) }
+            let sizes: [u64] = match low_u32(kind) {
+                NSI_PARAM_TYPE_RW => rw
+                NSI_PARAM_TYPE_DYNAMIC => dyn_s
+                NSI_PARAM_TYPE_STATIC => fixed
+                _ => return .Err(ERROR_INVALID_PARAMETER)
+            }
+            let fits = for i in 0u64..sizes.len() {
+                if end <= sizes[i] { break true }
+            } else {
+                false
+            }
+            key_size == key && fits
+        }
+    }
+    if ok { .Ok(()) } else { .Err(ERROR_INVALID_PARAMETER) }
+}
+
+priv fn encode_if_counted_string(mut dst: Vec<u8>, off: u64, text: str) {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let n = min_u64(units.len(), 256u64)
+    put_u16_le(mut dst, off, low_u16(n * 2u64))
+    for i in 0u64..n {
+        put_u16_le(mut dst, off + 2u64 + i * 2u64, units[i])
+    }
+    put_u16_le(mut dst, off + 2u64 + n * 2u64, 0u16)
+}
+
+priv fn encode_if_phys_addr(mut dst: Vec<u8>, off: u64, mac: [u8; 32], mac_len: u64) {
+    let n = min_u64(mac_len, 32u64)
+    put_u16_le(mut dst, off, low_u16(n))
+    for i in 0u64..n {
+        dst[off + 2u64 + i] = mac[i]
+    }
+}
+
+priv fn build_ndis_ifinfo_row(iface: HostInterface) -> NsiTableRow {
+    let key = Vec.zeroed_u8(8u64)
+    put_u64_le(mut key, 0u64, iface.luid())
+
+    let rw = Vec.zeroed_u8(NSI_NDIS_IFINFO_RW_SIZE)
+    put_slice(mut rw, 0u64, nsi_network_guid(iface.name, iface.index).to_le_bytes())
+    put_u32_le(mut rw, 16u64, if iface.is_up() { NET_IF_ADMIN_STATUS_UP } else { NET_IF_ADMIN_STATUS_DOWN })
+    encode_if_counted_string(mut rw, 20u64, iface.name)
+    encode_if_phys_addr(mut rw, 536u64, iface.mac, iface.mac_len)
+    encode_if_counted_string(mut rw, 572u64, iface.name)
+
+    let conn = iface.connected()
+    let dyn_b = Vec.zeroed_u8(NSI_NDIS_IFINFO_DYN_SIZE)
+    put_u32_le(mut dyn_b, 0u64, if conn { NET_IF_OPER_STATUS_UP } else { NET_IF_OPER_STATUS_DOWN })
+    put_u32_le(mut dyn_b, 4u64, if conn { 0u32 } else { 2u32 })
+    put_u32_le(mut dyn_b, 8u64, if conn { MEDIA_CONNECT_STATE_CONNECTED } else { MEDIA_CONNECT_STATE_DISCONNECTED })
+    put_u32_le(mut dyn_b, 16u64, iface.mtu)
+    put_u64_le(mut dyn_b, 24u64, iface.speed)
+    put_u64_le(mut dyn_b, 32u64, iface.speed)
+    put_u64_le(mut dyn_b, 64u64, iface.counters[3u64])
+    put_u64_le(mut dyn_b, 72u64, iface.counters[4u64])
+    put_u64_le(mut dyn_b, 80u64, iface.counters[0u64])
+    put_u64_le(mut dyn_b, 88u64, iface.counters[1u64])
+    put_u64_le(mut dyn_b, 96u64, iface.counters[2u64])
+    put_u64_le(mut dyn_b, 112u64, iface.counters[9u64])
+    put_u64_le(mut dyn_b, 120u64, iface.counters[10u64])
+    put_u64_le(mut dyn_b, 128u64, iface.counters[11u64])
+    put_u64_le(mut dyn_b, 144u64, iface.counters[13u64])
+    put_u64_le(mut dyn_b, 152u64, iface.counters[12u64])
+
+    let (media_type, phys_media, access_type) = iface.media()
+    let stat_b = Vec.zeroed_u8(NSI_NDIS_IFINFO_STAT_SIZE)
+    put_u32_le(mut stat_b, 0u64, iface.index)
+    encode_if_counted_string(mut stat_b, 4u64, iface.name)
+    put_u32_le(mut stat_b, 520u64, iface.if_type)
+    put_u32_le(mut stat_b, 524u64, access_type)
+    put_u32_le(mut stat_b, 532u64, NET_IF_CONNECTION_DEDICATED)
+    put_slice(mut stat_b, 536u64, iface.guid().to_le_bytes())
+    put_u16_le(mut stat_b, 552u64, if iface.is_loopback() { 0u16 } else { 1u16 })
+    encode_if_phys_addr(mut stat_b, 554u64, iface.mac, iface.mac_len)
+    put_u32_le(mut stat_b, 588u64, if iface.is_loopback() { 0u32 } else { 1u32 })
+    put_u32_le(mut stat_b, 592u64, media_type)
+    put_u32_le(mut stat_b, 596u64, phys_media)
+
+    NsiTableRow { key: move key, rw: move rw, dynamic: move dyn_b, static_data: move stat_b }
+}
+
+priv fn encode_fwd_rw(metric: u32, is_gw: bool, is_lb: bool) -> Vec<u8> {
+    let rw = Vec.zeroed_u8(32u64)
+    put_u32_le(mut rw, 4u64, std.u32.MAX)
+    put_u32_le(mut rw, 8u64, std.u32.MAX)
+    put_u32_le(mut rw, 12u64, metric)
+    put_u32_le(mut rw, 16u64, if is_gw { MIB_IPPROTO_NETMGMT } else { MIB_IPPROTO_LOCAL })
+    rw[20u64] = if is_lb { 1u8 } else { 0u8 }
+    rw[21u64] = 1u8
+    rw[23u64] = 1u8
+    move rw
+}
+
+priv fn encode_fwd_stat(is_gw: bool, if_index: u32) -> Vec<u8> {
+    let s = Vec.zeroed_u8(8u64)
+    put_u32_le(mut s, 0u64, if is_gw { NLRO_MANUAL } else { NLRO_WELL_KNOWN })
+    put_u32_le(mut s, 4u64, if_index)
+    move s
+}
+
+priv fn build_nsi_table(
+    module: u8,
+    table: u32,
+    q: NsiQuery,
+) -> Result<NsiTableSpec, u32> needs { NetRas1Host } {
+    if module == NSI_MOD_NDIS {
+        if table == NSI_NDIS_IFINFO_TABLE {
+            if query_check(q, 8u64, [572u64, 1088u64, 1092u64], [216u64], [600u64]) is .Err(e) { return .Err(e) }
+            let want_dyn = match q {
+                .Enumerate(w) | .Row(w) => w[2u64] != 0u64
+                .Field { kind, .. } => kind == NSI_PARAM_TYPE_DYNAMIC.to_u64()
+            }
+            let ifaces = match NetRas1Host.enumerate_interfaces(want_dyn) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = Vec.with_capacity(ifaces.len())
+            for i in 0u64..ifaces.len() { rows.push(build_ndis_ifinfo_row(ifaces[i])) }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_FILE_NOT_FOUND, rows: move rows })
+        }
+        if table == NSI_NDIS_INDEX_LUID_TABLE {
+            if query_check(q, 4u64, [], [], [8u64]) is .Err(e) { return .Err(e) }
+            let ifaces = match NetRas1Host.enumerate_interfaces(false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = Vec.with_capacity(ifaces.len())
+            for i in 0u64..ifaces.len() {
+                let k = Vec.zeroed_u8(4u64)
+                put_u32_le(mut k, 0u64, ifaces[i].index)
+                let s = Vec.zeroed_u8(8u64)
+                put_u64_le(mut s, 0u64, ifaces[i].luid())
+                rows.push(NsiTableRow { key: move k, rw: [], dynamic: [], static_data: move s })
+            }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_FILE_NOT_FOUND, rows: move rows })
+        }
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+
+    if module == NSI_MOD_IPV4 || module == NSI_MOD_IPV6 {
+        let is_v4 = module == NSI_MOD_IPV4
+        if table == NSI_IP_COMPARTMENT_TABLE {
+            if query_check(q, 4u64, [12u64, 16u64], [16u64], []) is .Err(e) { return .Err(e) }
+            let ifaces = match NetRas1Host.enumerate_interfaces(false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let num_addrs: u32 = 0u32
+            for i in 0u64..ifaces.len() {
+                num_addrs += low_u32(if is_v4 { ifaces[i].ipv4.len() } else { ifaces[i].ipv6.len() })
+            }
+            let num_routes: u32 = if is_v4 {
+                match nsi_read_ipv4_routes(ifaces.view_of(), true) { .Ok(v) => low_u32(v.len()), .Err(e) => return .Err(e) }
+            } else {
+                match nsi_read_ipv6_routes(ifaces.view_of(), true) { .Ok(v) => low_u32(v.len()), .Err(e) => return .Err(e) }
+            }
+            let key = Vec.zeroed_u8(4u64)
+            put_u32_le(mut key, 0u64, 1u32)
+            let rw = Vec.zeroed_u8(16u64)
+            put_u32_le(mut rw, 0u64, 1u32)
+            let ttl: u32 = if is_v4 { (NetRas1Host.ipv4_default_ttl() ?? 64u8).to_u32() } else { 64u32 }
+            put_u32_le(mut rw, 8u64, ttl)
+            let dyn_b = Vec.zeroed_u8(16u64)
+            put_u32_le(mut dyn_b, 0u64, low_u32(ifaces.len()))
+            put_u32_le(mut dyn_b, 4u64, num_routes)
+            put_u32_le(mut dyn_b, 12u64, num_addrs)
+            return .Ok(NsiTableSpec {
+                not_found_err: ERROR_NOT_FOUND
+                rows: [NsiTableRow { key: move key, rw: move rw, dynamic: move dyn_b, static_data: [] }]
+            })
+        }
+        if table == NSI_IP_ICMPSTATS_TABLE {
+            if query_check(q, 0u64, [], [2064u64], []) is .Err(e) { return .Err(e) }
+            let dyn_b = match nsi_read_icmp_stats(is_v4) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+            return .Ok(NsiTableSpec {
+                not_found_err: ERROR_NOT_FOUND
+                rows: [NsiTableRow { key: [], rw: [], dynamic: move dyn_b, static_data: [] }]
+            })
+        }
+        if table == NSI_IP_IPSTATS_TABLE {
+            if query_check(q, 0u64, [], [216u64], [4u64]) is .Err(e) { return .Err(e) }
+            let (dyn_b, stat_b) = match nsi_read_ip_stats(is_v4) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+            return .Ok(NsiTableSpec {
+                not_found_err: ERROR_NOT_FOUND
+                rows: [NsiTableRow { key: [], rw: [], dynamic: move dyn_b, static_data: move stat_b }]
+            })
+        }
+        if table == NSI_IP_INTERFACE_TABLE {
+            if query_check(q, 8u64, [240u64], [88u64], [32u64]) is .Err(e) { return .Err(e) }
+            let ifaces = match NetRas1Host.enumerate_interfaces(false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = Vec.with_capacity(ifaces.len())
+            for i in 0u64..ifaces.len() {
+                let k = Vec.zeroed_u8(8u64)
+                put_u64_le(mut k, 0u64, ifaces[i].luid())
+                let rw = Vec.zeroed_u8(240u64)
+                put_u32_le(mut rw, 20u64, ROUTER_DISCOVERY_DHCP)
+                put_u32_le(mut rw, 28u64, ifaces[i].metric())
+                put_u32_le(mut rw, 32u64, 30_000u32)
+                put_u32_le(mut rw, 36u64, 1_000u32)
+                put_u32_le(mut rw, 40u64, 600_000u32)
+                put_u32_le(mut rw, 44u64, if is_v4 { 3u32 } else { 1u32 })
+                put_u32_le(mut rw, 48u64, LINK_LOCAL_DELAYED)
+                put_u32_le(mut rw, 56u64, ifaces[i].index)
+                put_u32_le(mut rw, 60u64, ifaces[i].index)
+                put_u32_le(mut rw, 64u64, ifaces[i].index)
+                put_u32_le(mut rw, 120u64, ifaces[i].mtu)
+                let dyn_b = Vec.zeroed_u8(88u64)
+                put_u32_le(mut dyn_b, 0u64, ifaces[i].index)
+                put_u32_le(mut dyn_b, 12u64, 30_000u32)
+                put_u32_le(mut dyn_b, 16u64, if ifaces[i].connected() { 1u32 } else { 0u32 })
+                rows.push(NsiTableRow { key: move k, rw: move rw, dynamic: move dyn_b, static_data: Vec.zeroed_u8(32u64) })
+            }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        if table == NSI_IP_UNICAST_TABLE {
+            let ksz: u64 = if is_v4 { 16u64 } else { 24u64 }
+            if query_check(q, ksz, [20u64, 24u64, 28u64], [8u64], [8u64]) is .Err(e) { return .Err(e) }
+            let ifaces = match NetRas1Host.enumerate_interfaces(false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = []
+            for i in 0u64..ifaces.len() {
+                let lb = ifaces[i].is_loopback()
+                let luid = ifaces[i].luid()
+                if is_v4 {
+                    for j in 0u64..ifaces[i].ipv4.len() {
+                        let v4 = ifaces[i].ipv4[j]
+                        let k = Vec.zeroed_u8(16u64)
+                        put_u64_le(mut k, 0u64, luid)
+                        put_slice(mut k, 8u64, v4.addr)
+                        let rw = Vec.zeroed_u8(28u64)
+                        put_u32_le(mut rw, 0u64, std.u32.MAX)
+                        put_u32_le(mut rw, 4u64, std.u32.MAX)
+                        put_u32_le(mut rw, 8u64, if lb { IP_PREFIX_ORIGIN_WELL_KNOWN } else { IP_PREFIX_ORIGIN_MANUAL })
+                        put_u32_le(mut rw, 12u64, if lb { IP_SUFFIX_ORIGIN_WELL_KNOWN } else { IP_SUFFIX_ORIGIN_MANUAL })
+                        put_u32_le(mut rw, 16u64, v4.prefix_len.to_u32())
+                        let dyn_b = Vec.zeroed_u8(8u64)
+                        put_u32_le(mut dyn_b, 4u64, IP_DAD_STATE_PREFERRED)
+                        rows.push(NsiTableRow { key: move k, rw: move rw, dynamic: move dyn_b, static_data: Vec.zeroed_u8(8u64) })
+                    }
+                } else {
+                    for j in 0u64..ifaces[i].ipv6.len() {
+                        let v6 = ifaces[i].ipv6[j]
+                        let is_ll = v6.addr[0u64] == 0xFEu8 && (v6.addr[1u64] & 0xC0u8) == 0x80u8
+                        let wk = lb || is_ll
+                        let k = Vec.zeroed_u8(24u64)
+                        put_u64_le(mut k, 0u64, luid)
+                        put_slice(mut k, 8u64, v6.addr)
+                        let rw = Vec.zeroed_u8(28u64)
+                        put_u32_le(mut rw, 0u64, std.u32.MAX)
+                        put_u32_le(mut rw, 4u64, std.u32.MAX)
+                        put_u32_le(mut rw, 8u64, if wk { IP_PREFIX_ORIGIN_WELL_KNOWN } else { IP_PREFIX_ORIGIN_MANUAL })
+                        put_u32_le(mut rw, 12u64, if wk { IP_SUFFIX_ORIGIN_WELL_KNOWN } else { IP_SUFFIX_ORIGIN_MANUAL })
+                        put_u32_le(mut rw, 16u64, v6.prefix_len.to_u32())
+                        let dyn_b = Vec.zeroed_u8(8u64)
+                        put_u32_le(mut dyn_b, 0u64, v6.scope_id)
+                        put_u32_le(mut dyn_b, 4u64, IP_DAD_STATE_PREFERRED)
+                        rows.push(NsiTableRow { key: move k, rw: move rw, dynamic: move dyn_b, static_data: Vec.zeroed_u8(8u64) })
+                    }
+                }
+            }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        if table == NSI_IP_NEIGHBOUR_TABLE {
+            let ksz: u64 = if is_v4 { 24u64 } else { 32u64 }
+            if query_check(q, ksz, [32u64], [16u64], []) is .Err(e) { return .Err(e) }
+            let rows = match nsi_neighbour_snapshot(!is_v4) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        if table == NSI_IP_FORWARD_TABLE {
+            let ksz: u64 = if is_v4 { 48u64 } else { 72u64 }
+            let dsz: [u64; 2] = if is_v4 { [8u64, 20u64] } else { [20u64, 32u64] }
+            if query_check(q, ksz, [24u64, 28u64, 32u64], dsz, [8u64]) is .Err(e) { return .Err(e) }
+            let ifaces = match NetRas1Host.enumerate_interfaces(false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = []
+            if is_v4 {
+                let rts = match nsi_read_ipv4_routes(ifaces.view_of(), true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                for i in 0u64..rts.len() {
+                    let r = rts[i]
+                    let k = Vec.zeroed_u8(48u64)
+                    put_slice(mut k, 4u64, r.prefix)
+                    k[8u64] = r.prefix_len
+                    put_u64_le(mut k, 24u64, r.luid)
+                    put_u64_le(mut k, 32u64, r.luid)
+                    put_slice(mut k, 40u64, r.next_hop)
+                    let d = Vec.zeroed_u8(20u64)
+                    put_slice(mut d, 16u64, r.prefix)
+                    rows.push(NsiTableRow {
+                        key: move k
+                        rw: encode_fwd_rw(r.metric, r.is_gateway, r.is_loopback)
+                        dynamic: move d
+                        static_data: encode_fwd_stat(r.is_gateway, r.if_index)
+                    })
+                }
+            } else {
+                let rts = match nsi_read_ipv6_routes(ifaces.view_of(), true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                for i in 0u64..rts.len() {
+                    let r = rts[i]
+                    let k = Vec.zeroed_u8(72u64)
+                    put_slice(mut k, 4u64, r.prefix)
+                    k[20u64] = r.prefix_len
+                    put_u64_le(mut k, 40u64, r.luid)
+                    put_u64_le(mut k, 48u64, r.luid)
+                    put_slice(mut k, 56u64, r.next_hop)
+                    let d = Vec.zeroed_u8(32u64)
+                    put_slice(mut d, 16u64, r.prefix)
+                    rows.push(NsiTableRow {
+                        key: move k
+                        rw: encode_fwd_rw(r.metric, r.is_gateway, r.is_loopback)
+                        dynamic: move d
+                        static_data: encode_fwd_stat(r.is_gateway, r.if_index)
+                    })
+                }
+            }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+
+    if module == NSI_MOD_TCP {
+        if table == NSI_TCP_STATS_TABLE {
+            if query_check(q, 2u64, [], [104u64], [20u64]) is .Err(e) { return .Err(e) }
+            let rows = match nsi_read_tcp_stats_rows() { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        if table == NSI_TCP_ALL_TABLE || table == NSI_TCP_ESTAB_TABLE || table == NSI_TCP_LISTEN_TABLE {
+            if query_check(q, 56u64, [], [24u64], [32u64]) is .Err(e) { return .Err(e) }
+            let eps = match NetRas1Host.read_tcp_endpoints(table) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = Vec.with_capacity(eps.len())
+            for i in 0u64..eps.len() {
+                let ep = eps[i]
+                let k = Vec.zeroed_u8(56u64)
+                put_slice(mut k, 0u64, ep.local)
+                put_slice(mut k, 28u64, ep.remote)
+                let d = Vec.zeroed_u8(24u64)
+                put_u32_le(mut d, 0u64, ep.state)
+                let s = Vec.zeroed_u8(32u64)
+                put_u32_le(mut s, 12u64, ep.pid)
+                put_u64_le(mut s, 16u64, ep.created)
+                put_u64_le(mut s, 24u64, ep.module)
+                rows.push(NsiTableRow { key: move k, rw: [], dynamic: move d, static_data: move s })
+            }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+
+    if module == NSI_MOD_UDP {
+        if table == NSI_UDP_STATS_TABLE {
+            if query_check(q, 2u64, [], [48u64], []) is .Err(e) { return .Err(e) }
+            let rows = match nsi_read_udp_stats_rows() { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+        if table == NSI_UDP_ENDPOINT_TABLE {
+            if query_check(q, 28u64, [], [], [32u64]) is .Err(e) { return .Err(e) }
+            let eps = match NetRas1Host.read_udp_endpoints() { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let rows: Vec<NsiTableRow> = Vec.with_capacity(eps.len())
+            for i in 0u64..eps.len() {
+                let ep = eps[i]
+                let k = Vec.zeroed_u8(28u64)
+                put_slice(mut k, 0u64, ep.local)
+                let s = Vec.zeroed_u8(32u64)
+                put_u32_le(mut s, 0u64, ep.pid)
+                put_u64_le(mut s, 8u64, ep.created)
+                put_u32_le(mut s, 16u64, ep.flags)
+                put_u64_le(mut s, 24u64, ep.module)
+                rows.push(NsiTableRow { key: move k, rw: [], dynamic: [], static_data: move s })
+            }
+            return .Ok(NsiTableSpec { not_found_err: ERROR_NOT_FOUND, rows: move rows })
+        }
+    }
+    .Err(ERROR_NOT_SUPPORTED)
+}
+
+priv fn query_nsi_table(
+    mut st: Win32T3NetRas1State,
+    mod_va: u64,
+    table_raw: u64,
+    q: NsiQuery,
+) -> Result<NsiTableSpec, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if mod_va == 0u64 || table_raw > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_PARAMETER) }
+    let table = low_u32(table_raw)
+    let (kind, _) = match nsi_read_module_id(mod_va, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if nsi_sec_check_read(mut st, kind, table) is .Err(e) { return .Err(e) }
+    build_nsi_table(kind, table, q)
+}
+
+priv fn write_slice_padded(
+    dst: u64,
+    req_size: u64,
+    src: [u8],
+) needs { port_guest_mem.GuestMemSys } {
+    let n = min_u64(req_size, src.len())
+    if n > 0u64 { wr_bytes(dst, src[0u64..n]) }
+    if req_size > n { wr_zero(dst + n, req_size - n) }
+}
+
+priv fn copy_nsi_rows(
+    rows: [NsiTableRow],
+    count: u64,
+    cols: [u64; 4],
+    widths: [u64; 4],
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..count {
+        let r = rows[i]
+        if widths[0u64] > 0u64 { write_slice_padded(cols[0u64] + widths[0u64] * i, widths[0u64], r.key.view_of()) }
+        if widths[1u64] > 0u64 { write_slice_padded(cols[1u64] + widths[1u64] * i, widths[1u64], r.rw.view_of()) }
+        if widths[2u64] > 0u64 { write_slice_padded(cols[2u64] + widths[2u64] * i, widths[2u64], r.dynamic.view_of()) }
+        if widths[3u64] > 0u64 { write_slice_padded(cols[3u64] + widths[3u64] * i, widths[3u64], r.static_data.view_of()) }
+    }
+}
+
+priv fn find_nsi_row(spec: NsiTableSpec, key_bytes: [u8]) -> Result<u64, u32> {
+    for i in 0u64..spec.rows.len() {
+        if bytes_eq(spec.rows[i].key.view_of(), key_bytes) { return .Ok(i) }
+    }
+    .Err(spec.not_found_err)
+}
+
+// ---------------------------------------------------------------------------
+// 8 exported query / enumeration APIs
+// ---------------------------------------------------------------------------
+
+priv fn nsi_enum_impl(
+    mut st: Win32T3NetRas1State,
+    mod_va: u64,
+    table_raw: u64,
+    cols: [u64; 4],
+    widths: [u64; 4],
+    cap: u64,
+) -> Result<(u64, bool), u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    for c in 0u64..4u64 {
+        if widths[c] > 0u64 && cols[c] == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    let spec = match query_nsi_table(mut st, mod_va, table_raw, .Enumerate(widths)) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let total = spec.rows.len()
+    let all_zero = widths[0u64] == 0u64 && widths[1u64] == 0u64 && widths[2u64] == 0u64 && widths[3u64] == 0u64
+    let count = if all_zero { total } else { min_u64(total, cap) }
+    if !all_zero {
+        for c in 0u64..4u64 {
+            if widths[c] > 0u64 && !accessible_units(cols[c], count, widths[c], true) {
+                return .Err(ERROR_NOACCESS)
+            }
+        }
+        copy_nsi_rows(spec.rows.view_of(), count, cols, widths)
+    }
+    .Ok((count, count < total))
+}
+
+pub fn nsi_enumerate_all_params_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(params_va, 112u64, true) { return ERROR_NOACCESS }
+    let mod_va = rd_u64(params_va + 0x10u64)
+    let table_raw = rd_u64(params_va + 0x18u64)
+    let cols: [u64; 4] = [
+        rd_u64(params_va + 0x28u64)
+        rd_u64(params_va + 0x38u64)
+        rd_u64(params_va + 0x48u64)
+        rd_u64(params_va + 0x58u64)
+    ]
+    let widths: [u64; 4] = [
+        rd_u32(params_va + 0x30u64).to_u64()
+        rd_u32(params_va + 0x40u64).to_u64()
+        rd_u32(params_va + 0x50u64).to_u64()
+        rd_u32(params_va + 0x60u64).to_u64()
+    ]
+    let cap = rd_u64(params_va + 0x68u64)
+    match nsi_enum_impl(mut st, mod_va, table_raw, cols, widths, cap) {
+        .Ok((cnt, more)) => {
+            wr_u64(params_va + 0x68u64, cnt)
+            if more { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn nsi_enumerate_all_params(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let count_va = a.arg(12u64)
+    if count_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(count_va, 4u64, true) { return ERROR_NOACCESS }
+    let cols: [u64; 4] = [a.arg(4u64), a.arg(6u64), a.arg(8u64), a.arg(10u64)]
+    let widths: [u64; 4] = [
+        a.arg_u32(5u64).to_u64()
+        a.arg_u32(7u64).to_u64()
+        a.arg_u32(9u64).to_u64()
+        a.arg_u32(11u64).to_u64()
+    ]
+    let cap = rd_u32(count_va).to_u64()
+    match nsi_enum_impl(mut st, a.r8, low_u32(a.r9).to_u64(), cols, widths, cap) {
+        .Ok((cnt, more)) => {
+            wr_u32(count_va, low_u32(cnt))
+            if more { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn nsi_allocate_and_get_table(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let mod_va = a.rdx
+    let table = low_u32(a.r8)
+    let outs: [u64; 4] = [a.r9, a.arg(5u64), a.arg(7u64), a.arg(9u64)]
+    let widths: [u64; 4] = [
+        a.arg_u32(4u64).to_u64()
+        a.arg_u32(6u64).to_u64()
+        a.arg_u32(8u64).to_u64()
+        a.arg_u32(10u64).to_u64()
+    ]
+    let count_va = a.arg(11u64)
+    let spans: [(u64, u64); 5] = [
+        (count_va, 4u64)
+        (outs[0u64], if widths[0u64] > 0u64 { 8u64 } else { 0u64 })
+        (outs[1u64], if widths[1u64] > 0u64 { 8u64 } else { 0u64 })
+        (outs[2u64], if widths[2u64] > 0u64 { 8u64 } else { 0u64 })
+        (outs[3u64], if widths[3u64] > 0u64 { 8u64 } else { 0u64 })
+    ]
+    if count_va == 0u64 || !distinct_spans(spans) { return ERROR_INVALID_PARAMETER }
+    let spec = match query_nsi_table(mut st, mod_va, table.to_u64(), .Enumerate(widths)) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if spec.rows.len() > std.u32.MAX.to_u64() { return ERROR_OUTOFMEMORY }
+    let total = low_u32(spec.rows.len())
+    let alloc_rows = max_u64(spec.rows.len(), 1u64)
+    let data: [u64; 4] = [0u64; 4]
+    for i in 0u64..4u64 {
+        if widths[i] > 0u64 {
+            let .Some(bytes) = checked_mul64(widths[i], alloc_rows) else {
+                nsi_free_table(mut st, data[0u64], data[1u64], data[2u64], data[3u64])
+                return ERROR_OUTOFMEMORY
+            }
+            let p = shared_heap_alloc(mut st, HEAP_ZERO_MEMORY, bytes)
+            if p == 0u64 {
+                nsi_free_table(mut st, data[0u64], data[1u64], data[2u64], data[3u64])
+                return ERROR_OUTOFMEMORY
+            }
+            data[i] = p
+        }
+    }
+    copy_nsi_rows(spec.rows.view_of(), spec.rows.len(), data, widths)
+    for i in 0u64..4u64 {
+        if widths[i] > 0u64 && accessible_bytes(outs[i], 8u64, true) {
+            wr_u64(outs[i], data[i])
+        }
+    }
+    if accessible_bytes(count_va, 4u64, true) { wr_u32(count_va, total) }
+    ERROR_SUCCESS
+}
+
+pub fn nsi_free_table(
+    mut st: Win32T3NetRas1State,
+    k: u64,
+    rw: u64,
+    d: u64,
+    s: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let cols: [u64; 4] = [k, rw, d, s]
+    for i in 0u64..4u64 {
+        let p = cols[i]
+        if p == 0u64 { continue }
+        let dup = for j in 0u64..i {
+            if cols[j] == p { break true }
+        } else {
+            false
+        }
+        if !dup { shared_heap_free(mut st, p) }
+    }
+}
+
+priv fn nsi_get_all_impl(
+    mut st: Win32T3NetRas1State,
+    mod_va: u64,
+    table_raw: u64,
+    key_va: u64,
+    widths: [u64; 4],
+    cols: [u64; 4],
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if widths[0u64] > 0u64 && key_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    for c in 1u64..4u64 {
+        if widths[c] > 0u64 && cols[c] == 0u64 { return ERROR_INVALID_PARAMETER }
+    }
+    let spec = match query_nsi_table(mut st, mod_va, table_raw, .Row(widths)) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if widths[0u64] > 0u64 && !accessible_bytes(key_va, widths[0u64], false) { return ERROR_NOACCESS }
+    let kb = if widths[0u64] > 0u64 { rd_bytes(key_va, widths[0u64]) } else { [] }
+    let ridx = match find_nsi_row(spec, kb.view_of()) { .Ok(i) => i, .Err(e) => return e }
+    for c in 1u64..4u64 {
+        if widths[c] > 0u64 && !accessible_bytes(cols[c], widths[c], true) {
+            return ERROR_NOACCESS
+        }
+    }
+    let r = spec.rows[ridx]
+    if widths[1u64] > 0u64 { write_slice_padded(cols[1u64], widths[1u64], r.rw.view_of()) }
+    if widths[2u64] > 0u64 { write_slice_padded(cols[2u64], widths[2u64], r.dynamic.view_of()) }
+    if widths[3u64] > 0u64 { write_slice_padded(cols[3u64], widths[3u64], r.static_data.view_of()) }
+    ERROR_SUCCESS
+}
+
+pub fn nsi_get_all_params_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(params_va, 104u64, false) { return ERROR_NOACCESS }
+    let widths: [u64; 4] = [
+        rd_u32(params_va + 0x30u64).to_u64()
+        rd_u32(params_va + 0x40u64).to_u64()
+        rd_u32(params_va + 0x50u64).to_u64()
+        rd_u32(params_va + 0x60u64).to_u64()
+    ]
+    let cols: [u64; 4] = [
+        0u64
+        rd_u64(params_va + 0x38u64)
+        rd_u64(params_va + 0x48u64)
+        rd_u64(params_va + 0x58u64)
+    ]
+    nsi_get_all_impl(mut st, rd_u64(params_va + 0x10u64), rd_u64(params_va + 0x18u64), rd_u64(params_va + 0x28u64), widths, cols)
+}
+
+pub fn nsi_get_all_params(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let widths: [u64; 4] = [
+        a.arg_u32(4u64).to_u64()
+        a.arg_u32(6u64).to_u64()
+        a.arg_u32(8u64).to_u64()
+        a.arg_u32(10u64).to_u64()
+    ]
+    let cols: [u64; 4] = [0u64, a.arg(5u64), a.arg(7u64), a.arg(9u64)]
+    nsi_get_all_impl(mut st, a.rdx, low_u32(a.r8).to_u64(), a.r9, widths, cols)
+}
+
+priv fn nsi_get_param_impl(
+    mut st: Win32T3NetRas1State,
+    mod_va: u64,
+    table_raw: u64,
+    key_va: u64,
+    key_size: u64,
+    param_type: u64,
+    data_va: u64,
+    data_size: u32,
+    data_offset: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if data_va == 0u64 || data_size == 0u32 || (key_size > 0u64 && key_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(end) = checked_add32(data_offset, data_size) else { return ERROR_INVALID_PARAMETER }
+    let q = NsiQuery.Field { key_size, kind: param_type, end: end.to_u64() }
+    let spec = match query_nsi_table(mut st, mod_va, table_raw, q) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if key_size > 0u64 && !accessible_bytes(key_va, key_size, false) { return ERROR_NOACCESS }
+    let kb = if key_size > 0u64 { rd_bytes(key_va, key_size) } else { [] }
+    let ridx = match find_nsi_row(spec, kb.view_of()) { .Ok(i) => i, .Err(e) => return e }
+    let src: [u8] = match low_u32(param_type) {
+        NSI_PARAM_TYPE_RW => spec.rows[ridx].rw.view_of()
+        NSI_PARAM_TYPE_DYNAMIC => spec.rows[ridx].dynamic.view_of()
+        NSI_PARAM_TYPE_STATIC => spec.rows[ridx].static_data.view_of()
+        _ => return ERROR_INVALID_PARAMETER
+    }
+    let off = data_offset.to_u64()
+    if end.to_u64() > src.len() { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(data_va, data_size.to_u64(), true) { return ERROR_NOACCESS }
+    wr_bytes(data_va, src[off..end.to_u64()])
+    ERROR_SUCCESS
+}
+
+pub fn nsi_get_param_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(params_va, 80u64, false) { return ERROR_NOACCESS }
+    nsi_get_param_impl(
+        mut st,
+        rd_u64(params_va + 0x10u64),
+        rd_u64(params_va + 0x18u64),
+        rd_u64(params_va + 0x28u64),
+        rd_u32(params_va + 0x30u64).to_u64(),
+        rd_u64(params_va + 0x38u64),
+        rd_u64(params_va + 0x40u64),
+        rd_u32(params_va + 0x48u64),
+        rd_u32(params_va + 0x4Cu64),
+    )
+}
+
+pub fn nsi_get_param(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_get_param_impl(
+        mut st,
+        a.rdx,
+        low_u32(a.r8).to_u64(),
+        a.r9,
+        a.arg_u32(4u64).to_u64(),
+        a.arg_u32(5u64).to_u64(),
+        a.arg(6u64),
+        a.arg_u32(7u64),
+        a.arg_u32(8u64),
+    )
+}

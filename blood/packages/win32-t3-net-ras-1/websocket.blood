@@ -1,0 +1,1248 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/websocket.rs (Wine 11.23 / 12.0-rc2
+// dlls/websocket/ and include/websocket.h; Copyright 2023 Vijay Kiran Kamuju
+// and the Wine project authors).
+
+/// `websocket.dll`: Windows WebSocket Protocol Component (RFC 6455, all 13 exports).
+///
+/// SHA-1 (`Sec-WebSocket-Accept`) and CSPRNG (16-byte client nonce and 4-byte
+/// RFC 6455 masking keys) are delegated strictly to `NetRas1Host.sha1` and
+/// `NetRas1Host.random_bytes` (no Blood crypto or TLS packages; fail-closed
+/// with `E_NOTIMPL` when unavailable). All guest-visible buffers returned to
+/// callers (handshake headers, outbound wire frames, receive staging, and
+/// delivered payload buffers) live in the owned `GuestHeap` so pointers stay
+/// valid and are freed deterministically on completion, handle deletion, or
+/// `Win32T3NetRas1State.destroy()`.
+namespace win32_t3_net_ras_1
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const E_WEB_SOCKET_PROTOCOL_ERROR: i32 = -2089418750i32 // 0x8376_0002
+pub const E_WEB_SOCKET_INVALID_HEADER: i32 = -2089418749i32 // 0x8376_0003
+pub const E_WEB_SOCKET_ABORTED: i32 = E_ABORT               // 0x8000_4004
+
+pub const WS_PROP_RECEIVE_BUFFER_SIZE: u32 = 0u32
+pub const WS_PROP_SEND_BUFFER_SIZE: u32 = 1u32
+pub const WS_PROP_DISABLE_MASKING: u32 = 2u32
+pub const WS_PROP_ALLOCATED_BUFFER: u32 = 3u32
+pub const WS_PROP_DISABLE_UTF8_VERIFICATION: u32 = 4u32
+pub const WS_PROP_KEEPALIVE_INTERVAL: u32 = 5u32
+pub const WS_PROP_SUPPORTED_VERSIONS: u32 = 6u32
+
+pub const WS_BUF_UTF8_MESSAGE: u32 = 0x8000_0000u32
+pub const WS_BUF_UTF8_FRAGMENT: u32 = 0x8000_0001u32
+pub const WS_BUF_BINARY_MESSAGE: u32 = 0x8000_0002u32
+pub const WS_BUF_BINARY_FRAGMENT: u32 = 0x8000_0003u32
+pub const WS_BUF_CLOSE: u32 = 0x8000_0004u32
+pub const WS_BUF_PING_PONG: u32 = 0x8000_0005u32
+pub const WS_BUF_UNSOLICITED_PONG: u32 = 0x8000_0006u32
+
+pub const WS_QUEUE_SEND: u32 = 0x1u32
+pub const WS_QUEUE_RECEIVE: u32 = 0x2u32
+
+pub const WS_ACTION_NONE: u32 = 0u32
+pub const WS_ACTION_SEND_TO_NETWORK: u32 = 1u32
+pub const WS_ACTION_INDICATE_SEND_COMPLETE: u32 = 2u32
+pub const WS_ACTION_RECEIVE_FROM_NETWORK: u32 = 3u32
+pub const WS_ACTION_INDICATE_RECEIVE_COMPLETE: u32 = 4u32
+
+priv const WS_STATE_CREATED: u8 = 0u8
+priv const WS_STATE_BEGIN: u8 = 1u8
+priv const WS_STATE_CONNECTED: u8 = 2u8
+priv const WS_STATE_ABORTED: u8 = 3u8
+
+priv const WS_MAX_HEADERS: u64 = 256u64
+priv const WS_MAX_HEADER_LEN: u64 = 64u64 * 1024u64
+priv const WS_MAX_PAYLOAD_LEN: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct WsPendingSend {
+    pub wire_va: u64
+    pub wire_len: u64
+    pub sent_offset: u64
+    pub in_flight: bool
+    pub app_context: u64
+    pub buffer_type: u32
+    pub internal: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct WsPendingRecv {
+    pub caller_buf_va: u64
+    pub caller_buf_cap: u64
+    pub app_context: u64
+}
+
+pub struct WsDecodedFrame {
+    pub buffer_type: u32
+    pub payload: Vec<u8>
+    pub close_status: u16
+}
+
+pub struct WsSession {
+    pub is_server: bool
+    pub state: u8
+    pub disable_masking: bool
+    pub disable_utf8_check: bool
+    pub recv_buf_size: u64
+    pub send_buf_size: u64
+    pub client_key: Option<str>
+    pub offered_subprotocols: Vec<str>
+    pub handshake_alloc_va: u64
+
+    pub send_queue: Vec<WsPendingSend>
+    pub active_send_action: u32
+    pub send_frag_kind: u8
+    pub send_utf8_tail: Vec<u8>
+
+    pub recv_queue: Vec<WsPendingRecv>
+    pub recv_staging_va: u64
+    pub recv_staging_len: u64
+    pub recv_wire_in_flight: bool
+    pub active_recv_action: u32
+    pub wire_in: Vec<u8>
+    pub decoded_frames: Vec<WsDecodedFrame>
+    pub active_msg_opcode: u8
+    pub delivered_va: u64
+}
+
+priv fn ws_handle_id(raw: u64) -> Option<u32> {
+    if raw == 0u64 || (raw >> 32u64) != 0u64 { return .None }
+    .Some(low_u32(raw))
+}
+
+priv fn ws_next_ctx(mut st: Win32T3NetRas1State, is_send: bool) -> u32 {
+    let raw = st.ws_next_action_ctx
+    st.ws_next_action_ctx = wrap_add32(st.ws_next_action_ctx, 2u32)
+    if st.ws_next_action_ctx < 4u32 { st.ws_next_action_ctx = 0x4143_0001u32 }
+    if is_send { raw | 1u32 } else { (raw & ~1u32) }
+}
+
+priv fn ws_compute_accept(client_key: str) -> Result<str, i32> needs { NetRas1Host } {
+    let trimmed = client_key.trim()
+    let combined = std.bytes.Bytes.with_capacity(trimmed.len() + WS_GUID.len())
+    combined.push_str(trimmed)
+    combined.push_str(WS_GUID)
+    let .Some(digest) = NetRas1Host.sha1(combined.view_of()) else { return .Err(E_NOTIMPL) }
+    .Ok(base64_encode(digest))
+}
+
+priv fn ws_validate_utf8_stream(tail: [u8], chunk: [u8], fin: bool) -> Result<Vec<u8>, i32> {
+    let combined = std.bytes.Bytes.with_capacity(tail.len() + chunk.len())
+    combined.push_bytes(tail)
+    combined.push_bytes(chunk)
+    let view = combined.view_of()
+    let .Ok(valid_up_to) = utf8_scan_prefix(view) else {
+        return .Err(E_WEB_SOCKET_PROTOCOL_ERROR)
+    }
+    if valid_up_to == view.len() {
+        return .Ok([])
+    }
+    if fin {
+        return .Err(E_WEB_SOCKET_PROTOCOL_ERROR)
+    }
+    let rem: Vec<u8> = Vec.with_capacity(view.len() - valid_up_to)
+    for i in valid_up_to..view.len() { rem.push(view[i]) }
+    .Ok(move rem)
+}
+
+priv fn ws_pop_front_send(mut q: Vec<WsPendingSend>) -> Option<WsPendingSend> {
+    if q.is_empty() { return .None }
+    let first = q[0u64]
+    let rest: Vec<WsPendingSend> = Vec.with_capacity(q.len() - 1u64)
+    for i in 1u64..q.len() { rest.push(q[i]) }
+    q = move rest
+    .Some(first)
+}
+
+priv fn ws_pop_front_recv(mut q: Vec<WsPendingRecv>) -> Option<WsPendingRecv> {
+    if q.is_empty() { return .None }
+    let first = q[0u64]
+    let rest: Vec<WsPendingRecv> = Vec.with_capacity(q.len() - 1u64)
+    for i in 1u64..q.len() { rest.push(q[i]) }
+    q = move rest
+    .Some(first)
+}
+
+priv fn ws_pop_front_frame(mut q: Vec<WsDecodedFrame>) -> Option<WsDecodedFrame> {
+    if q.is_empty() { return .None }
+    let out: Option<WsDecodedFrame> = .None
+    let rest: Vec<WsDecodedFrame> = Vec.with_capacity(q.len() - 1u64)
+    let idx: u64 = 0u64
+    let taken = std.mem.take(mut q)
+    for item in move taken {
+        if idx == 0u64 {
+            out = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+        idx += 1u64
+    }
+    q = move rest
+    move out
+}
+
+priv fn ws_push_front_frame(mut q: Vec<WsDecodedFrame>, move frame: WsDecodedFrame) {
+    let next: Vec<WsDecodedFrame> = Vec.with_capacity(q.len() + 1u64)
+    next.push(move frame)
+    let taken = std.mem.take(mut q)
+    for item in move taken { next.push(move item) }
+    q = move next
+}
+
+priv fn ws_drain_wire_prefix(mut wire: Vec<u8>, n: u64) {
+    if n >= wire.len() {
+        wire.clear()
+        return
+    }
+    let rest: Vec<u8> = Vec.with_capacity(wire.len() - n)
+    for i in n..wire.len() { rest.push(wire[i]) }
+    wire = move rest
+}
+
+priv fn ws_encode_frame(
+    mut sess: WsSession,
+    buffer_type: u32,
+    payload: [u8],
+    close_status: u16,
+) -> Result<Vec<u8>, i32> needs { NetRas1Host } {
+    let fin = true
+    let opcode: u8 = 0u8
+    let full = std.bytes.Bytes.new()
+    let next_frag = sess.send_frag_kind
+    let next_tail = clone_bytes(sess.send_utf8_tail.view_of())
+
+    match buffer_type {
+        WS_BUF_UTF8_MESSAGE => {
+            if sess.send_frag_kind == 2u8 { return .Err(E_INVALIDARG) }
+            if !sess.disable_utf8_check {
+                next_tail = match ws_validate_utf8_stream(next_tail.view_of(), payload, true) {
+                    .Ok(t) => move t
+                    .Err(hr) => return .Err(hr)
+                }
+            } else {
+                next_tail.clear()
+            }
+            opcode = if sess.send_frag_kind == 1u8 { 0u8 } else { 1u8 }
+            next_frag = 0u8
+            fin = true
+            full.push_bytes(payload)
+        }
+        WS_BUF_UTF8_FRAGMENT => {
+            if sess.send_frag_kind == 2u8 { return .Err(E_INVALIDARG) }
+            if !sess.disable_utf8_check {
+                next_tail = match ws_validate_utf8_stream(next_tail.view_of(), payload, false) {
+                    .Ok(t) => move t
+                    .Err(hr) => return .Err(hr)
+                }
+            }
+            opcode = if sess.send_frag_kind == 1u8 { 0u8 } else { 1u8 }
+            next_frag = 1u8
+            fin = false
+            full.push_bytes(payload)
+        }
+        WS_BUF_BINARY_MESSAGE => {
+            if sess.send_frag_kind == 1u8 { return .Err(E_INVALIDARG) }
+            opcode = if sess.send_frag_kind == 2u8 { 0u8 } else { 2u8 }
+            next_frag = 0u8
+            fin = true
+            full.push_bytes(payload)
+        }
+        WS_BUF_BINARY_FRAGMENT => {
+            if sess.send_frag_kind == 1u8 { return .Err(E_INVALIDARG) }
+            opcode = if sess.send_frag_kind == 2u8 { 0u8 } else { 2u8 }
+            next_frag = 2u8
+            fin = false
+            full.push_bytes(payload)
+        }
+        WS_BUF_CLOSE => {
+            if close_status != 0u16 || !payload.is_empty() {
+                let code = if close_status == 0u16 { 1000u16 } else { close_status }
+                full.push_u16_be(code)
+                full.push_bytes(payload)
+            }
+            if full.len() > 125u64 { return .Err(E_INVALIDARG) }
+            opcode = 8u8
+            fin = true
+        }
+        WS_BUF_PING_PONG => {
+            if payload.len() > 125u64 { return .Err(E_INVALIDARG) }
+            opcode = 9u8
+            fin = true
+            full.push_bytes(payload)
+        }
+        WS_BUF_UNSOLICITED_PONG => {
+            if payload.len() > 125u64 { return .Err(E_INVALIDARG) }
+            opcode = 0xAu8
+            fin = true
+            full.push_bytes(payload)
+        }
+        _ => return .Err(E_INVALIDARG)
+    }
+
+    let masked = !sess.is_server && !sess.disable_masking
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        let .Some(rb) = NetRas1Host.random_bytes(4u64) else { return .Err(E_NOTIMPL) }
+        if rb.len() < 4u64 { return .Err(E_NOTIMPL) }
+        mask_key = [rb[0u64], rb[1u64], rb[2u64], rb[3u64]]
+    }
+
+    let fv = full.view_of()
+    let plen = fv.len()
+    let frame = std.bytes.Bytes.with_capacity(14u64 + plen)
+    frame.push_byte((if fin { 0x80u8 } else { 0u8 }) | (opcode & 0x0Fu8))
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0u8 }
+    if plen <= 125u64 {
+        frame.push_byte(mask_bit | low_u8(plen))
+    } else if plen <= 65535u64 {
+        frame.push_byte(mask_bit | 126u8)
+        frame.push_u16_be(low_u16(plen))
+    } else {
+        frame.push_byte(mask_bit | 127u8)
+        frame.push_u64_be(plen)
+    }
+    if masked {
+        frame.push_bytes(mask_key)
+        for i in 0u64..plen {
+            frame.push_byte(fv[i] ^ mask_key[i & 3u64])
+        }
+    } else {
+        frame.push_bytes(fv)
+    }
+
+    sess.send_frag_kind = next_frag
+    sess.send_utf8_tail = move next_tail
+    .Ok(std.bytes.Bytes.into_vec(move frame))
+}
+
+priv fn ws_parse_wire_frames(
+    mut st: Win32T3NetRas1State,
+    mut sess: WsSession,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    while sess.wire_in.len() >= 2u64 {
+        let w = sess.wire_in.view_of()
+        let b0 = w[0u64]
+        let b1 = w[1u64]
+        let fin = (b0 & 0x80u8) != 0u8
+        if (b0 & 0x70u8) != 0u8 { return .Err(E_WEB_SOCKET_PROTOCOL_ERROR) }
+        let opcode = b0 & 0x0Fu8
+        let masked = (b1 & 0x80u8) != 0u8
+        let len7 = (b1 & 0x7Fu8).to_u64()
+        let off: u64 = 2u64
+        let payload_len: u64 = if len7 <= 125u64 {
+            len7
+        } else if len7 == 126u64 {
+            if w.len() < off + 2u64 { return .Ok(()) }
+            let n = slice_u16_be(w, off).to_u64()
+            off += 2u64
+            n
+        } else {
+            if w.len() < off + 8u64 { return .Ok(()) }
+            let n = slice_u64_be(w, off)
+            off += 8u64
+            if n > WS_MAX_PAYLOAD_LEN { return .Err(E_WEB_SOCKET_PROTOCOL_ERROR) }
+            n
+        }
+        let mask_key: [u8; 4] = [0u8; 4]
+        if masked {
+            if w.len() < off + 4u64 { return .Ok(()) }
+            mask_key = [w[off], w[off + 1u64], w[off + 2u64], w[off + 3u64]]
+            off += 4u64
+        }
+        if w.len() < off + payload_len { return .Ok(()) }
+
+        let payload: Vec<u8> = Vec.with_capacity(payload_len)
+        for i in 0u64..payload_len {
+            let b = w[off + i]
+            payload.push(if masked { b ^ mask_key[i & 3u64] } else { b })
+        }
+        ws_drain_wire_prefix(mut sess.wire_in, off + payload_len)
+
+        match opcode {
+            1u8 => {
+                if !fin {
+                    sess.active_msg_opcode = 1u8
+                } else {
+                    sess.active_msg_opcode = 0u8
+                    if !sess.disable_utf8_check {
+                        match utf8_scan_prefix(payload.view_of()) {
+                            .Ok(n) if n == payload.len() => {}
+                            _ => return .Err(E_WEB_SOCKET_PROTOCOL_ERROR)
+                        }
+                    }
+                }
+                sess.decoded_frames.push(WsDecodedFrame {
+                    buffer_type: if fin { WS_BUF_UTF8_MESSAGE } else { WS_BUF_UTF8_FRAGMENT }
+                    payload: move payload
+                    close_status: 0u16
+                })
+            }
+            2u8 => {
+                sess.active_msg_opcode = if fin { 0u8 } else { 2u8 }
+                sess.decoded_frames.push(WsDecodedFrame {
+                    buffer_type: if fin { WS_BUF_BINARY_MESSAGE } else { WS_BUF_BINARY_FRAGMENT }
+                    payload: move payload
+                    close_status: 0u16
+                })
+            }
+            0u8 => {
+                let kind = if sess.active_msg_opcode == 0u8 { 2u8 } else { sess.active_msg_opcode }
+                if fin { sess.active_msg_opcode = 0u8 }
+                let bt = if kind == 1u8 {
+                    if fin { WS_BUF_UTF8_MESSAGE } else { WS_BUF_UTF8_FRAGMENT }
+                } else if fin {
+                    WS_BUF_BINARY_MESSAGE
+                } else {
+                    WS_BUF_BINARY_FRAGMENT
+                }
+                sess.decoded_frames.push(WsDecodedFrame {
+                    buffer_type: bt
+                    payload: move payload
+                    close_status: 0u16
+                })
+            }
+            8u8 => {
+                if payload.len() >= 2u64 {
+                    let code = slice_u16_be(payload.view_of(), 0u64)
+                    let reason: Vec<u8> = Vec.with_capacity(payload.len() - 2u64)
+                    for i in 2u64..payload.len() { reason.push(payload[i]) }
+                    sess.decoded_frames.push(WsDecodedFrame {
+                        buffer_type: WS_BUF_CLOSE
+                        payload: move reason
+                        close_status: code
+                    })
+                } else {
+                    sess.decoded_frames.push(WsDecodedFrame {
+                        buffer_type: WS_BUF_CLOSE
+                        payload: []
+                        close_status: 1005u16
+                    })
+                }
+            }
+            9u8 => {
+                // Auto-queue internal Pong without emitting a spurious SEND_COMPLETE.
+                if ws_encode_frame(mut sess, WS_BUF_UNSOLICITED_PONG, payload.view_of(), 0u16) is .Ok(pw) {
+                    let wva = state_alloc_bytes(mut st, pw.view_of())
+                    if wva != 0u64 {
+                        sess.send_queue.push(WsPendingSend {
+                            wire_va: wva
+                            wire_len: pw.len()
+                            sent_offset: 0u64
+                            in_flight: false
+                            app_context: 0u64
+                            buffer_type: WS_BUF_UNSOLICITED_PONG
+                            internal: true
+                        })
+                    }
+                }
+            }
+            0xAu8 => {}
+            _ => return .Err(E_WEB_SOCKET_PROTOCOL_ERROR)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ws_read_headers(
+    headers_va: u64,
+    count: u32,
+) -> Result<Vec<(str, str)>, i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let n = count.to_u64()
+    if n > 0u64 && headers_va == 0u64 { return .Err(E_INVALIDARG) }
+    if n > WS_MAX_HEADERS { return .Err(E_INVALIDARG) }
+    if n > 0u64 && !accessible_units(headers_va, n, 32u64, false) { return .Err(E_INVALIDARG) }
+    let out: Vec<(str, str)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let base = headers_va + i * 32u64
+        let k_va = rd_u64(base)
+        let k_len = rd_u32(base + 8u64).to_u64()
+        let v_va = rd_u64(base + 16u64)
+        let v_len = rd_u32(base + 24u64).to_u64()
+        if k_va == 0u64 || v_va == 0u64 { return .Err(E_INVALIDARG) }
+        if k_len > WS_MAX_HEADER_LEN || v_len > WS_MAX_HEADER_LEN { return .Err(E_INVALIDARG) }
+        if (k_len > 0u64 && !accessible_bytes(k_va, k_len, false))
+            || (v_len > 0u64 && !accessible_bytes(v_va, v_len, false))
+        {
+            return .Err(E_INVALIDARG)
+        }
+        let kb = rd_bytes(k_va, k_len)
+        let vb = rd_bytes(v_va, v_len)
+        out.push((std.text.from_utf8_lossy(kb.view_of()), std.text.from_utf8_lossy(vb.view_of())))
+    }
+    .Ok(move out)
+}
+
+/// Pack `pairs` as `[WEB_SOCKET_HTTP_HEADER; n]` followed by NUL-terminated
+/// UTF-8 name/value strings inside a single `GuestHeap` allocation.
+priv fn ws_alloc_headers(
+    mut st: Win32T3NetRas1State,
+    pairs: [(str, str)],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = pairs.len()
+    let arr_bytes = n * 32u64
+    let str_bytes: u64 = 0u64
+    for i in 0u64..n {
+        str_bytes += pairs[i].0.len() + 1u64 + pairs[i].1.len() + 1u64
+    }
+    let base = state_heap_alloc(mut st, arr_bytes + str_bytes, true)
+    if base == 0u64 { return 0u64 }
+    let cur = base + arr_bytes
+    for i in 0u64..n {
+        let kb = std.bytes.of_str(pairs[i].0)
+        let vb = std.bytes.of_str(pairs[i].1)
+        let k_va = cur
+        wr_bytes(k_va, kb.view_of())
+        wr_u8(k_va + kb.len(), 0u8)
+        cur += kb.len() + 1u64
+        let v_va = cur
+        wr_bytes(v_va, vb.view_of())
+        wr_u8(v_va + vb.len(), 0u8)
+        cur += vb.len() + 1u64
+        let h = base + i * 32u64
+        wr_u64(h, k_va)
+        wr_u32(h + 8u64, low_u32(kb.len()))
+        wr_u64(h + 16u64, v_va)
+        wr_u32(h + 24u64, low_u32(vb.len()))
+    }
+    base
+}
+
+priv fn ws_free_session_buffers(
+    mut st: Win32T3NetRas1State,
+    mut sess: WsSession,
+) needs { port_guest_mem.GuestMemSys } {
+    if sess.handshake_alloc_va != 0u64 {
+        state_heap_free(mut st, sess.handshake_alloc_va)
+        sess.handshake_alloc_va = 0u64
+    }
+    for i in 0u64..sess.send_queue.len() {
+        state_heap_free(mut st, sess.send_queue[i].wire_va)
+    }
+    sess.send_queue.clear()
+    if sess.recv_staging_va != 0u64 {
+        state_heap_free(mut st, sess.recv_staging_va)
+        sess.recv_staging_va = 0u64
+    }
+    if sess.delivered_va != 0u64 {
+        state_heap_free(mut st, sess.delivered_va)
+        sess.delivered_va = 0u64
+    }
+}
+
+priv fn ws_write_buf_struct(
+    dst_va: u64,
+    ptr_va: u64,
+    len: u64,
+    status: u16,
+) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(dst_va, ptr_va)
+    wr_u32(dst_va + 8u64, low_u32(len))
+    wr_u16(dst_va + 12u64, status)
+    wr_u16(dst_va + 14u64, 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// 13 exported `websocket.dll` APIs
+// ---------------------------------------------------------------------------
+
+pub fn ws_create_handle(
+    mut st: Win32T3NetRas1State,
+    is_server: bool,
+    props_va: u64,
+    prop_count: u32,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_handle_va == 0u64 || !accessible_bytes(out_handle_va, 8u64, true) { return E_INVALIDARG }
+    wr_u64(out_handle_va, 0u64)
+    if prop_count > 0u32 && (props_va == 0u64 || !accessible_units(props_va, prop_count.to_u64(), 24u64, false)) {
+        return E_INVALIDARG
+    }
+    let recv_sz: u64 = 4096u64
+    let send_sz: u64 = 4096u64
+    let disable_mask = false
+    let disable_utf8 = false
+    for i in 0u64..prop_count.to_u64() {
+        let p = props_va + i * 24u64
+        let ptype = rd_u32(p)
+        let pv = rd_u64(p + 8u64)
+        let psz = rd_u32(p + 16u64)
+        if pv == 0u64 { return E_INVALIDARG }
+        if ptype == WS_PROP_RECEIVE_BUFFER_SIZE && psz == 4u32 {
+            if !accessible_bytes(pv, 4u64, false) { return E_INVALIDARG }
+            recv_sz = clamp_u64(rd_u32(pv).to_u64(), 256u64, 16u64 * 1024u64 * 1024u64)
+        } else if ptype == WS_PROP_SEND_BUFFER_SIZE && psz == 4u32 {
+            if !accessible_bytes(pv, 4u64, false) { return E_INVALIDARG }
+            send_sz = clamp_u64(rd_u32(pv).to_u64(), 256u64, 16u64 * 1024u64 * 1024u64)
+        } else if ptype == WS_PROP_DISABLE_MASKING && psz == 4u32 {
+            if !accessible_bytes(pv, 4u64, false) { return E_INVALIDARG }
+            disable_mask = rd_u32(pv) != 0u32
+        } else if ptype == WS_PROP_DISABLE_UTF8_VERIFICATION && psz == 4u32 {
+            if !accessible_bytes(pv, 4u64, false) { return E_INVALIDARG }
+            disable_utf8 = rd_u32(pv) != 0u32
+        } else if ptype == WS_PROP_ALLOCATED_BUFFER || ptype == WS_PROP_KEEPALIVE_INTERVAL {
+            // Accepted for compatibility.
+        } else {
+            return E_INVALIDARG
+        }
+    }
+    let staging = state_heap_alloc(mut st, recv_sz, true)
+    if staging == 0u64 { return E_OUTOFMEMORY }
+    let h = st.ws_next_handle
+    st.ws_next_handle = wrap_add32(st.ws_next_handle, 4u32)
+    if st.ws_next_handle == 0u32 { st.ws_next_handle = 0x5753_0001u32 }
+    st.ws_sessions.insert(
+        h,
+        WsSession {
+            is_server
+            state: WS_STATE_CREATED
+            disable_masking: disable_mask
+            disable_utf8_check: disable_utf8
+            recv_buf_size: recv_sz
+            send_buf_size: send_sz
+            client_key: .None
+            offered_subprotocols: []
+            handshake_alloc_va: 0u64
+            send_queue: []
+            active_send_action: 0u32
+            send_frag_kind: 0u8
+            send_utf8_tail: []
+            recv_queue: []
+            recv_staging_va: staging
+            recv_staging_len: recv_sz
+            recv_wire_in_flight: false
+            active_recv_action: 0u32
+            wire_in: []
+            decoded_frames: []
+            active_msg_opcode: 0u8
+            delivered_va: 0u64
+        },
+    )
+    wr_u64(out_handle_va, h.to_u64())
+    S_OK
+}
+
+pub fn ws_delete_handle(
+    mut st: Win32T3NetRas1State,
+    h_ws: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = ws_handle_id(h_ws) else { return }
+    if st.ws_sessions.remove(id) is .Some(sess) {
+        ws_free_session_buffers(mut st, mut sess)
+    }
+}
+
+pub fn ws_abort_handle(
+    mut st: Win32T3NetRas1State,
+    h_ws: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = ws_handle_id(h_ws) else { return }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return }
+    sess.state = WS_STATE_ABORTED
+    for i in 0u64..sess.send_queue.len() {
+        state_heap_free(mut st, sess.send_queue[i].wire_va)
+    }
+    sess.send_queue.clear()
+    sess.recv_queue.clear()
+    st.ws_sessions.insert(id, move sess)
+}
+
+pub fn ws_get_global_property(
+    prop_type: u32,
+    pv_value: u64,
+    p_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if p_size_va == 0u64 || !accessible_bytes(p_size_va, 4u64, true) { return E_INVALIDARG }
+    let val = match prop_type {
+        WS_PROP_SUPPORTED_VERSIONS => 13u32
+        WS_PROP_KEEPALIVE_INTERVAL => 30_000u32
+        _ => return E_INVALIDARG
+    }
+    let cap = rd_u32(p_size_va)
+    wr_u32(p_size_va, 4u32)
+    if pv_value == 0u64 || cap < 4u32 { return E_OUTOFMEMORY }
+    if !accessible_bytes(pv_value, 4u64, true) { return E_INVALIDARG }
+    wr_u32(pv_value, val)
+    S_OK
+}
+
+priv fn ws_read_ansi_ptr_list(
+    arr_va: u64,
+    count: u32,
+) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let n = count.to_u64()
+    if (n > 0u64 && arr_va == 0u64) || n > WS_MAX_HEADERS { return .Err(E_INVALIDARG) }
+    if n > 0u64 && !accessible_units(arr_va, n, 8u64, false) { return .Err(E_INVALIDARG) }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = rd_u64(arr_va + i * 8u64)
+        if p == 0u64 { return .Err(E_INVALIDARG) }
+        out.push(read_ansi_z_lossy(p, 256u64))
+    }
+    .Ok(move out)
+}
+
+pub fn ws_begin_client_handshake(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_ws = a.rcx
+    let sub_va = a.rdx
+    let sub_cnt = low_u32(a.r8)
+    let ext_va = a.r9
+    let ext_cnt = a.arg_u32(4u64)
+    let init_va = a.arg(5u64)
+    let init_cnt = a.arg_u32(6u64)
+    let out_hdrs_va = a.arg(7u64)
+    let out_cnt_va = a.arg(8u64)
+    if h_ws == 0u64 || out_hdrs_va == 0u64 || out_cnt_va == 0u64 { return E_INVALIDARG }
+    if !accessible_bytes(out_hdrs_va, 8u64, true) || !accessible_bytes(out_cnt_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    if ws_read_headers(init_va, init_cnt) is .Err(hr) { return hr }
+    let subprotos = match ws_read_ansi_ptr_list(sub_va, sub_cnt) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let exts = match ws_read_ansi_ptr_list(ext_va, ext_cnt) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if sess.is_server || sess.state != WS_STATE_CREATED {
+        st.ws_sessions.insert(id, move sess)
+        return E_INVALIDARG
+    }
+    let .Some(nonce) = NetRas1Host.random_bytes(16u64) else {
+        st.ws_sessions.insert(id, move sess)
+        return E_NOTIMPL
+    }
+    if nonce.len() != 16u64 {
+        st.ws_sessions.insert(id, move sess)
+        return E_NOTIMPL
+    }
+    let key = base64_encode(nonce.view_of())
+    let pairs: Vec<(str, str)> = [
+        ("Connection", "Upgrade")
+        ("Upgrade", "websocket")
+        ("Sec-WebSocket-Key", key.clone())
+        ("Sec-WebSocket-Version", "13")
+    ]
+    if !subprotos.is_empty() {
+        pairs.push(("Sec-WebSocket-Protocol", std.text.join(subprotos, ", ")))
+    }
+    if !exts.is_empty() {
+        pairs.push(("Sec-WebSocket-Extensions", std.text.join(exts, ", ")))
+    }
+    let alloc_va = ws_alloc_headers(mut st, pairs.view_of())
+    if alloc_va == 0u64 {
+        st.ws_sessions.insert(id, move sess)
+        return E_OUTOFMEMORY
+    }
+    if sess.handshake_alloc_va != 0u64 {
+        state_heap_free(mut st, sess.handshake_alloc_va)
+    }
+    sess.client_key = .Some(move key)
+    sess.offered_subprotocols = move subprotos
+    sess.handshake_alloc_va = alloc_va
+    sess.state = WS_STATE_BEGIN
+    st.ws_sessions.insert(id, move sess)
+    wr_u64(out_hdrs_va, alloc_va)
+    wr_u32(out_cnt_va, low_u32(pairs.len()))
+    S_OK
+}
+
+pub fn ws_end_client_handshake(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_ws = a.rcx
+    let resp_va = a.rdx
+    let resp_cnt = low_u32(a.r8)
+    let out_ext_cnt_va = a.arg(4u64)
+    let out_sub_va = a.arg(5u64)
+    if h_ws == 0u64 { return E_INVALIDARG }
+    let resp_headers = match ws_read_headers(resp_va, resp_cnt) {
+        .Ok(h) => move h
+        .Err(hr) => return hr
+    }
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if sess.is_server || sess.state != WS_STATE_BEGIN {
+        st.ws_sessions.insert(id, move sess)
+        return E_INVALIDARG
+    }
+    let .Some(key) = sess.client_key.clone() else {
+        st.ws_sessions.insert(id, move sess)
+        return E_FAIL
+    }
+    let has_upgrade = false
+    let has_connection = false
+    let accept_val: Option<str> = .None
+    let chosen_proto: Option<str> = .None
+    for i in 0u64..resp_headers.len() {
+        let k = resp_headers[i].0
+        let v = resp_headers[i].1
+        if std.text.eq_ignore_ascii_case(k, "upgrade") && std.text.eq_ignore_ascii_case(v, "websocket") {
+            has_upgrade = true
+        } else if std.text.eq_ignore_ascii_case(k, "connection") && to_ascii_lower(v).contains("upgrade") {
+            has_connection = true
+        } else if std.text.eq_ignore_ascii_case(k, "sec-websocket-accept") {
+            accept_val = .Some(v.trim())
+        } else if std.text.eq_ignore_ascii_case(k, "sec-websocket-protocol") {
+            chosen_proto = .Some(v.trim())
+        }
+    }
+    let expected = match ws_compute_accept(key) {
+        .Ok(s) => move s
+        .Err(hr) => {
+            st.ws_sessions.insert(id, move sess)
+            return hr
+        }
+    }
+    if !has_upgrade || !has_connection || accept_val != .Some(expected) {
+        st.ws_sessions.insert(id, move sess)
+        return E_WEB_SOCKET_INVALID_HEADER
+    }
+    if chosen_proto is .Some(proto) {
+        let found: Option<u32> = .None
+        for i in 0u64..sess.offered_subprotocols.len() {
+            if std.text.eq_ignore_ascii_case(sess.offered_subprotocols[i], proto) {
+                found = .Some(low_u32(i))
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            st.ws_sessions.insert(id, move sess)
+            return E_WEB_SOCKET_INVALID_HEADER
+        }
+        if out_sub_va != 0u64 && accessible_bytes(out_sub_va, 4u64, true) {
+            wr_u32(out_sub_va, idx)
+        }
+    }
+    if out_ext_cnt_va != 0u64 && accessible_bytes(out_ext_cnt_va, 4u64, true) {
+        wr_u32(out_ext_cnt_va, 0u32)
+    }
+    if sess.handshake_alloc_va != 0u64 {
+        state_heap_free(mut st, sess.handshake_alloc_va)
+        sess.handshake_alloc_va = 0u64
+    }
+    sess.state = WS_STATE_CONNECTED
+    st.ws_sessions.insert(id, move sess)
+    S_OK
+}
+
+pub fn ws_begin_server_handshake(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_ws = a.rcx
+    let sub_sel_va = a.rdx
+    let req_va = a.arg(4u64)
+    let req_cnt = a.arg_u32(5u64)
+    let out_hdrs_va = a.arg(6u64)
+    let out_cnt_va = a.arg(7u64)
+    if h_ws == 0u64 || out_hdrs_va == 0u64 || out_cnt_va == 0u64 { return E_INVALIDARG }
+    if !accessible_bytes(out_hdrs_va, 8u64, true) || !accessible_bytes(out_cnt_va, 4u64, true) {
+        return E_INVALIDARG
+    }
+    let req_headers = match ws_read_headers(req_va, req_cnt) {
+        .Ok(h) => move h
+        .Err(hr) => return hr
+    }
+    let has_upgrade = false
+    let has_connection = false
+    let version_ok = false
+    let key_val: Option<str> = .None
+    for i in 0u64..req_headers.len() {
+        let k = req_headers[i].0
+        let v = req_headers[i].1
+        if std.text.eq_ignore_ascii_case(k, "upgrade") && std.text.eq_ignore_ascii_case(v, "websocket") {
+            has_upgrade = true
+        } else if std.text.eq_ignore_ascii_case(k, "connection") && to_ascii_lower(v).contains("upgrade") {
+            has_connection = true
+        } else if std.text.eq_ignore_ascii_case(k, "sec-websocket-version") && v.trim() == "13" {
+            version_ok = true
+        } else if std.text.eq_ignore_ascii_case(k, "sec-websocket-key") {
+            key_val = .Some(v.trim())
+        }
+    }
+    let .Some(client_key) = key_val else { return E_WEB_SOCKET_INVALID_HEADER }
+    if !has_upgrade || !has_connection || !version_ok || client_key.is_empty() {
+        return E_WEB_SOCKET_INVALID_HEADER
+    }
+    let accept = match ws_compute_accept(client_key) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let pairs: Vec<(str, str)> = [
+        ("Upgrade", "websocket")
+        ("Connection", "Upgrade")
+        ("Sec-WebSocket-Accept", move accept)
+    ]
+    if sub_sel_va != 0u64 {
+        let sub = read_ansi_z_lossy(sub_sel_va, 256u64)
+        if !sub.is_empty() { pairs.push(("Sec-WebSocket-Protocol", move sub)) }
+    }
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if !sess.is_server || sess.state != WS_STATE_CREATED {
+        st.ws_sessions.insert(id, move sess)
+        return E_INVALIDARG
+    }
+    let alloc_va = ws_alloc_headers(mut st, pairs.view_of())
+    if alloc_va == 0u64 {
+        st.ws_sessions.insert(id, move sess)
+        return E_OUTOFMEMORY
+    }
+    if sess.handshake_alloc_va != 0u64 {
+        state_heap_free(mut st, sess.handshake_alloc_va)
+    }
+    sess.handshake_alloc_va = alloc_va
+    sess.state = WS_STATE_BEGIN
+    st.ws_sessions.insert(id, move sess)
+    wr_u64(out_hdrs_va, alloc_va)
+    wr_u32(out_cnt_va, low_u32(pairs.len()))
+    S_OK
+}
+
+pub fn ws_end_server_handshake(
+    mut st: Win32T3NetRas1State,
+    h_ws: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if !sess.is_server || sess.state != WS_STATE_BEGIN {
+        st.ws_sessions.insert(id, move sess)
+        return E_INVALIDARG
+    }
+    if sess.handshake_alloc_va != 0u64 {
+        state_heap_free(mut st, sess.handshake_alloc_va)
+        sess.handshake_alloc_va = 0u64
+    }
+    sess.state = WS_STATE_CONNECTED
+    st.ws_sessions.insert(id, move sess)
+    S_OK
+}
+
+pub fn ws_send(
+    mut st: Win32T3NetRas1State,
+    h_ws: u64,
+    buffer_type: u32,
+    p_buf_va: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_ws == 0u64 { return E_INVALIDARG }
+    let payload: Vec<u8> = []
+    let close_status: u16 = 0u16
+    if p_buf_va != 0u64 {
+        if !accessible_bytes(p_buf_va, 16u64, false) { return E_INVALIDARG }
+        let pb = rd_u64(p_buf_va)
+        let len = rd_u32(p_buf_va + 8u64).to_u64()
+        close_status = rd_u16(p_buf_va + 12u64)
+        if len > WS_MAX_PAYLOAD_LEN { return E_OUTOFMEMORY }
+        if len > 0u64 {
+            if pb == 0u64 || !accessible_bytes(pb, len, false) { return E_INVALIDARG }
+            payload = rd_bytes(pb, len)
+        }
+    }
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if sess.state == WS_STATE_ABORTED {
+        st.ws_sessions.insert(id, move sess)
+        return E_WEB_SOCKET_ABORTED
+    }
+    if sess.state != WS_STATE_CONNECTED {
+        st.ws_sessions.insert(id, move sess)
+        return E_INVALIDARG
+    }
+    let wire = match ws_encode_frame(mut sess, buffer_type, payload.view_of(), close_status) {
+        .Ok(w) => move w
+        .Err(hr) => {
+            st.ws_sessions.insert(id, move sess)
+            return hr
+        }
+    }
+    let wva = state_alloc_bytes(mut st, wire.view_of())
+    if wva == 0u64 {
+        st.ws_sessions.insert(id, move sess)
+        return E_OUTOFMEMORY
+    }
+    sess.send_queue.push(WsPendingSend {
+        wire_va: wva
+        wire_len: wire.len()
+        sent_offset: 0u64
+        in_flight: false
+        app_context: context
+        buffer_type
+        internal: false
+    })
+    st.ws_sessions.insert(id, move sess)
+    S_OK
+}
+
+pub fn ws_receive(
+    mut st: Win32T3NetRas1State,
+    h_ws: u64,
+    p_buf_va: u64,
+    context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if h_ws == 0u64 { return E_INVALIDARG }
+    let c_va: u64 = 0u64
+    let c_cap: u64 = 0u64
+    if p_buf_va != 0u64 {
+        if !accessible_bytes(p_buf_va, 16u64, false) { return E_INVALIDARG }
+        c_va = rd_u64(p_buf_va)
+        c_cap = rd_u32(p_buf_va + 8u64).to_u64()
+        if c_va == 0u64 || c_cap == 0u64 { return E_INVALIDARG }
+    }
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if sess.state == WS_STATE_ABORTED {
+        st.ws_sessions.insert(id, move sess)
+        return E_WEB_SOCKET_ABORTED
+    }
+    if sess.state != WS_STATE_CONNECTED {
+        st.ws_sessions.insert(id, move sess)
+        return E_INVALIDARG
+    }
+    sess.recv_queue.push(WsPendingRecv {
+        caller_buf_va: c_va
+        caller_buf_cap: c_cap
+        app_context: context
+    })
+    st.ws_sessions.insert(id, move sess)
+    S_OK
+}
+
+pub fn ws_get_action(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let h_ws = a.rcx
+    let queue_mask = low_u32(a.rdx)
+    let bufs_va = a.r8
+    let p_cnt_va = a.r9
+    let p_act_va = a.arg(4u64)
+    let p_btype_va = a.arg(5u64)
+    let p_app_ctx_va = a.arg(6u64)
+    let p_act_ctx_va = a.arg(7u64)
+    if h_ws == 0u64 || p_cnt_va == 0u64 || p_act_va == 0u64 || p_act_ctx_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if !accessible_bytes(p_cnt_va, 4u64, true)
+        || !accessible_bytes(p_act_va, 4u64, true)
+        || !accessible_bytes(p_act_ctx_va, 8u64, true)
+    {
+        return E_INVALIDARG
+    }
+    let max_bufs = rd_u32(p_cnt_va)
+    wr_u32(p_act_va, WS_ACTION_NONE)
+    wr_u32(p_cnt_va, 0u32)
+    wr_u64(p_act_ctx_va, 0u64)
+    write_null_out(p_app_ctx_va)
+
+    let .Some(id) = ws_handle_id(h_ws) else { return E_INVALIDARG }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return E_INVALIDARG }
+    if sess.state == WS_STATE_ABORTED {
+        st.ws_sessions.insert(id, move sess)
+        return E_WEB_SOCKET_ABORTED
+    }
+
+    let check_send = (queue_mask & WS_QUEUE_SEND) != 0u32
+    let check_recv = (queue_mask & WS_QUEUE_RECEIVE) != 0u32
+
+    if check_send && sess.active_send_action == 0u32 {
+        while !sess.send_queue.is_empty()
+            && sess.send_queue[0u64].internal
+            && sess.send_queue[0u64].sent_offset >= sess.send_queue[0u64].wire_len
+        {
+            if ws_pop_front_send(mut sess.send_queue) is .Some(done_item) {
+                state_heap_free(mut st, done_item.wire_va)
+            }
+        }
+        if !sess.send_queue.is_empty() {
+            let front = sess.send_queue[0u64]
+            if front.sent_offset < front.wire_len {
+                if max_bufs < 1u32 || bufs_va == 0u64 || !accessible_bytes(bufs_va, 16u64, true) {
+                    st.ws_sessions.insert(id, move sess)
+                    return E_INVALIDARG
+                }
+                let act_ctx = ws_next_ctx(mut st, true)
+                let rem = front.wire_len - front.sent_offset
+                ws_write_buf_struct(bufs_va, front.wire_va + front.sent_offset, rem, 0u16)
+                wr_u32(p_cnt_va, 1u32)
+                wr_u32(p_act_va, WS_ACTION_SEND_TO_NETWORK)
+                if p_btype_va != 0u64 && accessible_bytes(p_btype_va, 4u64, true) {
+                    wr_u32(p_btype_va, front.buffer_type)
+                }
+                if p_app_ctx_va != 0u64 && accessible_bytes(p_app_ctx_va, 8u64, true) {
+                    wr_u64(p_app_ctx_va, front.app_context)
+                }
+                wr_u64(p_act_ctx_va, act_ctx.to_u64())
+                front.in_flight = true
+                sess.send_queue[0u64] = front
+                sess.active_send_action = act_ctx
+                st.ws_sessions.insert(id, move sess)
+                return S_OK
+            } else {
+                let act_ctx = ws_next_ctx(mut st, true)
+                wr_u32(p_act_va, WS_ACTION_INDICATE_SEND_COMPLETE)
+                if p_btype_va != 0u64 && accessible_bytes(p_btype_va, 4u64, true) {
+                    wr_u32(p_btype_va, front.buffer_type)
+                }
+                if p_app_ctx_va != 0u64 && accessible_bytes(p_app_ctx_va, 8u64, true) {
+                    wr_u64(p_app_ctx_va, front.app_context)
+                }
+                wr_u64(p_act_ctx_va, act_ctx.to_u64())
+                sess.active_send_action = act_ctx
+                st.ws_sessions.insert(id, move sess)
+                return S_OK
+            }
+        }
+    }
+
+    if check_recv && sess.active_recv_action == 0u32 && !sess.recv_queue.is_empty() {
+        if ws_pop_front_frame(mut sess.decoded_frames) is .Some(frame) {
+            let .Some(req) = ws_pop_front_recv(mut sess.recv_queue) else {
+                st.ws_sessions.insert(id, move sess)
+                return E_FAIL
+            }
+            let delivered_type = frame.buffer_type
+            let out_ptr: u64 = 0u64
+            let out_len: u64 = 0u64
+            if req.caller_buf_va != 0u64 {
+                if frame.payload.len() > req.caller_buf_cap {
+                    let cap = req.caller_buf_cap
+                    if cap > 0u64 && accessible_bytes(req.caller_buf_va, cap, true) {
+                        wr_bytes(req.caller_buf_va, frame.payload.view_of()[0u64..cap])
+                    }
+                    let rem: Vec<u8> = Vec.with_capacity(frame.payload.len() - cap)
+                    for i in cap..frame.payload.len() { rem.push(frame.payload[i]) }
+                    let orig_type = frame.buffer_type
+                    delivered_type = if orig_type == WS_BUF_UTF8_MESSAGE {
+                        WS_BUF_UTF8_FRAGMENT
+                    } else if orig_type == WS_BUF_BINARY_MESSAGE {
+                        WS_BUF_BINARY_FRAGMENT
+                    } else {
+                        orig_type
+                    }
+                    ws_push_front_frame(
+                        mut sess.decoded_frames,
+                        WsDecodedFrame {
+                            buffer_type: orig_type
+                            payload: move rem
+                            close_status: frame.close_status
+                        },
+                    )
+                    out_ptr = req.caller_buf_va
+                    out_len = cap
+                } else {
+                    let n = frame.payload.len()
+                    if n > 0u64 && accessible_bytes(req.caller_buf_va, n, true) {
+                        wr_bytes(req.caller_buf_va, frame.payload.view_of())
+                    }
+                    out_ptr = req.caller_buf_va
+                    out_len = n
+                }
+            } else {
+                if sess.delivered_va != 0u64 {
+                    state_heap_free(mut st, sess.delivered_va)
+                    sess.delivered_va = 0u64
+                }
+                if !frame.payload.is_empty() {
+                    let dva = state_alloc_bytes(mut st, frame.payload.view_of())
+                    if dva == 0u64 {
+                        st.ws_sessions.insert(id, move sess)
+                        return E_OUTOFMEMORY
+                    }
+                    sess.delivered_va = dva
+                    out_ptr = dva
+                    out_len = frame.payload.len()
+                }
+            }
+            let act_ctx = ws_next_ctx(mut st, false)
+            if max_bufs >= 1u32 && bufs_va != 0u64 && accessible_bytes(bufs_va, 16u64, true) {
+                ws_write_buf_struct(bufs_va, out_ptr, out_len, frame.close_status)
+                wr_u32(p_cnt_va, 1u32)
+            }
+            wr_u32(p_act_va, WS_ACTION_INDICATE_RECEIVE_COMPLETE)
+            if p_btype_va != 0u64 && accessible_bytes(p_btype_va, 4u64, true) {
+                wr_u32(p_btype_va, delivered_type)
+            }
+            if p_app_ctx_va != 0u64 && accessible_bytes(p_app_ctx_va, 8u64, true) {
+                wr_u64(p_app_ctx_va, req.app_context)
+            }
+            wr_u64(p_act_ctx_va, act_ctx.to_u64())
+            sess.active_recv_action = act_ctx
+            sess.recv_wire_in_flight = false
+            st.ws_sessions.insert(id, move sess)
+            return S_OK
+        }
+
+        if max_bufs < 1u32 || bufs_va == 0u64 || !accessible_bytes(bufs_va, 16u64, true) {
+            st.ws_sessions.insert(id, move sess)
+            return E_INVALIDARG
+        }
+        let act_ctx = ws_next_ctx(mut st, false)
+        ws_write_buf_struct(bufs_va, sess.recv_staging_va, sess.recv_staging_len, 0u16)
+        wr_u32(p_cnt_va, 1u32)
+        wr_u32(p_act_va, WS_ACTION_RECEIVE_FROM_NETWORK)
+        wr_u64(p_act_ctx_va, act_ctx.to_u64())
+        sess.active_recv_action = act_ctx
+        sess.recv_wire_in_flight = true
+        st.ws_sessions.insert(id, move sess)
+        return S_OK
+    }
+
+    st.ws_sessions.insert(id, move sess)
+    S_OK
+}
+
+pub fn ws_complete_action(
+    mut st: Win32T3NetRas1State,
+    h_ws: u64,
+    action_ctx_raw: u64,
+    bytes_transferred: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let .Some(id) = ws_handle_id(h_ws) else { return }
+    let .Some(ctx) = ws_handle_id(action_ctx_raw) else { return }
+    let .Some(sess) = st.ws_sessions.remove(id) else { return }
+    if sess.active_send_action == ctx {
+        sess.active_send_action = 0u32
+        if !sess.send_queue.is_empty() {
+            let front = sess.send_queue[0u64]
+            let should_pop = if front.in_flight {
+                front.sent_offset = min_u64(sat_add64(front.sent_offset, bytes_transferred.to_u64()), front.wire_len)
+                front.in_flight = false
+                sess.send_queue[0u64] = front
+                front.internal && front.sent_offset >= front.wire_len
+            } else {
+                true
+            }
+            if should_pop {
+                if ws_pop_front_send(mut sess.send_queue) is .Some(done_item) {
+                    state_heap_free(mut st, done_item.wire_va)
+                }
+            }
+        }
+        st.ws_sessions.insert(id, move sess)
+        return
+    }
+    if sess.active_recv_action == ctx {
+        sess.active_recv_action = 0u32
+        if sess.recv_wire_in_flight {
+            sess.recv_wire_in_flight = false
+            let n = min_u64(bytes_transferred.to_u64(), sess.recv_staging_len)
+            if n > 0u64 {
+                let chunk = rd_bytes(sess.recv_staging_va, n)
+                for i in 0u64..chunk.len() { sess.wire_in.push(chunk[i]) }
+                if ws_parse_wire_frames(mut st, mut sess) is .Err(_) {
+                    sess.state = WS_STATE_ABORTED
+                }
+            }
+        }
+    }
+    st.ws_sessions.insert(id, move sess)
+}

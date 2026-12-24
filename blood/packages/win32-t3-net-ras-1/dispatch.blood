@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{nddeapi,npptools,nsi,qmgr,srvsvc,traffic,websocket}.rs
+// (Wine 11.23 / 12.0-rc2; Copyright 2006 Benjamin Arai (Google), 2007-2008 Google (Roy Shea,
+// Dan Hipschman), 2009 Austin English, 2021 Huw Davies, 2022 Dmitry Timoshkov,
+// 2023 Vijay Kiran Kamuju, and the Wine project authors).
+
+/// Top-level public export dispatch (`0..164`, partitioned by DLL so every
+/// `match` has at most `61` arms, strictly `<= 128`), internal `qmgr.dll` COM
+/// vtable slot dispatch (`0..87`), and uniform VA / token / name / context /
+/// `HostCall` entry points for `win32_t3_net_ras_1` (slot `0xA4`).
+namespace win32_t3_net_ras_1
+
+priv fn dispatch_nddeapi(id: u32) -> u64 {
+    match id {
+        6u32 | 7u32 | 8u32 | 9u32 => 0u64 // NDdeIsValidAppTopicList{A,W}, NDdeIsValidShareName{A,W} -> FALSE
+        _ => ret_u32(NDDE_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_npptools(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    match id {
+        28u32 => 0u64 // ClearEventData
+        29u32 => ret_u32(npp_create_blob(mut st, a.rcx))
+        30u32 => ret_i32(npp_create_interface(a.r8))
+        31u32 => ret_u32(npp_destroy_blob(mut st, a.rcx))
+        32u32 => ret_u32(npp_destroy_blob_table(mut st, a.rcx))
+        33u32 => ret_u32(npp_duplicate_blob(mut st, a.rcx, a.rdx))
+        34u32 => ret_u32(npp_filter_blob(st, a.rcx, a.rdx))
+        35u32 => npp_find_one_of(a.rcx, a.rdx)
+        36u32 => ret_u32(npp_find_unknown_categories(st, a.rcx, a.rdx))
+        37u32 => ret_u32(npp_find_unknown_tags(st, a.rcx, a.rdx, a.r8))
+        38u32 => ret_u32(npp_get_bool(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        39u32 => ret_u32(npp_get_class_id(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        40u32 => ret_u32(npp_get_dword(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        41u32 => ret_u32(npp_get_mac_address(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        42u32 => ret_u32(npp_get_unimpl_filter(st, a.rcx, a.rdx))
+        43u32 => ret_u32(npp_get_blob_from_ui(a.r8))
+        44u32 => ret_u32(npp_get_blob_table(a.rdx))
+        45u32 => ret_u32(npp_get_etype_sap_filter(mut st, a))
+        46u32 => ret_u32(npp_get_mac_type_as_number(st, a.rcx, a.rdx))
+        47u32 => ret_u32(npp_get_unimpl_filter(st, a.rcx, a.rdx))
+        48u32 => ret_u32(npp_get_unimpl_filter(st, a.rcx, a.rdx))
+        49u32 => ret_u32(npp_get_network_info(st, a.rcx, a.rdx))
+        50u32 => ret_u32(npp_get_string(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        51u32 => ret_u32(npp_get_strings(st, a))
+        52u32 => ret_u32(npp_is_remote(st, a.rcx))
+        53u32 => ret_u32(npp_set_locked(mut st, a.rcx, true))
+        54u32 => ret_u32(npp_marshal_blob(mut st, a.rcx, a.rdx, a.r8))
+        55u32 => ret_u32(npp_merge_blob(mut st, a.rcx, a.rdx))
+        56u32 => ret_u32(NMERR_SUCCESS) // NmAddUsedEntry
+        57u32 => npp_heap_alloc(mut st, low_u32(a.rcx))
+        58u32 => {
+            npp_heap_free(mut st, a.rcx)
+            0u64
+        }
+        59u32 => npp_heap_realloc(mut st, a.rcx, low_u32(a.rdx))
+        60u32 => ret_u32(npp_heap_set_max_size(mut st, low_u32(a.rcx)))
+        61u32 => ret_u32(npp_heap_size(st, a.rcx))
+        62u32 => ret_u32(NMERR_SUCCESS) // NmRemoveUsedEntry
+        63u32 => 0u64 // RaiseNMEvent -> FALSE
+        64u32 => ret_u32(npp_read_blob_from_file(mut st, a.rcx, a.rdx))
+        65u32 => ret_u32(npp_reg_create_blob_key(st, a.rcx, a.rdx, a.r8))
+        66u32 => ret_u32(npp_reg_open_blob_key(mut st, a.rcx, a.rdx, a.r8))
+        67u32 => 0u64 // ReleaseEventSystem
+        68u32 => ret_u32(npp_remove_from_blob(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        69u32 => ret_u32(npp_select_blob_from_table(a.r8))
+        70u32 => ret_u32(NMERR_NOT_IMPLEMENTED) // SendEvent
+        71u32 => ret_u32(npp_set_bool(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg_u32(4u64)))
+        72u32 => ret_u32(npp_set_class_id(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        73u32 => ret_u32(npp_set_dword(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg_u32(4u64)))
+        74u32 => ret_u32(npp_set_mac_address(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        75u32 => ret_u32(npp_set_unimpl_filter(st, a.rcx, a.rdx))
+        76u32 => ret_u32(npp_set_etype_sap_filter(mut st, a))
+        77u32 => ret_u32(npp_set_unimpl_filter(st, a.rcx, a.rdx))
+        78u32 => ret_u32(npp_set_unimpl_filter(st, a.rcx, a.rdx))
+        79u32 => ret_u32(npp_set_network_info(mut st, a.rcx, a.rdx))
+        80u32 => ret_u32(npp_set_string(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        81u32 => ret_u32(npp_subkey_exists(a.rcx, a.rdx, a.r8))
+        82u32 => ret_u32(npp_unmarshal_blob(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        83u32 => ret_u32(npp_set_locked(mut st, a.rcx, false))
+        84u32 => ret_u32(npp_write_blob_to_file(st, a.rcx, a.rdx))
+        85u32 => ret_u32(npp_write_cracked_blob_to_file(st, a.rcx, a.rdx))
+        86u32 => ret_u32(npp_recursive_delete_key(a.rcx, a.rdx))
+        _ => ret_u32(npp_set_key_and_value(a.rcx, a.rdx, a.r8, a.r9)) // 87
+    }
+}
+
+priv fn dispatch_nsi(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    match id {
+        88u32 => ret_u32(nsi_alloc_get_persistent_with_mask_table(mut st, a))
+        89u32 => ret_u32(nsi_allocate_and_get_table(mut st, a))
+        90u32 => ret_u32(nsi_cancel_change_notification(mut st, a.rcx))
+        91u32 => ret_u32(nsi_deregister_change_notification(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        92u32 => ret_u32(nsi_deregister_change_notification_ex(mut st, a.rcx))
+        93u32 => ret_u32(nsi_enumerate_all_params(mut st, a))
+        94u32 => ret_u32(nsi_enumerate_all_params_ex(mut st, a.rcx))
+        95u32 => ret_u32(nsi_enumerate_persistent_with_mask(mut st, a))
+        96u32 => {
+            nsi_free_persistent_with_mask_table(mut st, a.rcx, a.rdx, a.r8)
+            0u64
+        }
+        97u32 => {
+            nsi_free_table(mut st, a.rcx, a.rdx, a.r8, a.r9)
+            0u64
+        }
+        98u32 => ret_u32(nsi_get_all_params(mut st, a))
+        99u32 => ret_u32(nsi_get_all_params_ex(mut st, a.rcx))
+        100u32 => ret_u32(nsi_get_persistent_with_mask(mut st, a))
+        101u32 => ret_u32(nsi_get_object_security(mut st, a.rcx))
+        102u32 => ret_u32(nsi_get_param(mut st, a))
+        103u32 => ret_u32(nsi_get_param_ex(mut st, a.rcx))
+        104u32 => ret_u32(nsi_register_change_notification(mut st, a))
+        105u32 => ret_u32(nsi_register_change_notification_ex(mut st, a.rcx))
+        106u32 => ret_u32(nsi_request_change_notification(mut st, a))
+        107u32 => ret_u32(nsi_request_change_notification_ex(mut st, a.rcx))
+        108u32 => ret_u32(nsi_set_all_params(mut st, a))
+        109u32 => ret_u32(nsi_set_all_params_ex(mut st, a.rcx))
+        110u32 => ret_u32(nsi_set_persistent_with_mask(mut st, a))
+        111u32 => ret_u32(nsi_set_object_security(mut st, a.rcx))
+        112u32 => ret_u32(nsi_set_param(mut st, a))
+        _ => ret_u32(nsi_set_param_ex(mut st, a.rcx)) // 113
+    }
+}
+
+priv fn dispatch_qmgr_srvsvc(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    match id {
+        114u32 => ret_i32(qmgr_dll_can_unload_now(st))
+        115u32 => ret_i32(qmgr_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        116u32 => ret_i32(S_OK) // qmgr!DllRegisterServer
+        117u32 => ret_i32(S_OK) // qmgr!DllUnregisterServer
+        118u32 => 0u64 // qmgr!ServiceMain
+        119u32 => ret_u32(srvsvc_net_connection_enum(a))
+        120u32 => ret_u32(ERROR_FILE_NOT_FOUND) // NetFileClose
+        121u32 => ret_u32(srvsvc_net_file_enum(a))
+        122u32 => ret_u32(srvsvc_net_file_get_info(low_u32(a.r8), a.r9))
+        123u32 => ret_u32(srvsvc_net_server_disk_enum(a))
+        124u32 => ret_u32(srvsvc_net_server_set_info(a.r8, a.r9))
+        125u32 => ret_u32(srvsvc_net_session_del(a.rdx, a.r8))
+        126u32 => ret_u32(srvsvc_net_session_get_info(a.rdx, a.r8, a.arg(4u64)))
+        127u32 => ret_u32(srvsvc_net_share_check(a.rcx, a.rdx, a.r8))
+        128u32 => ret_u32(srvsvc_net_share_set_info(a.rdx, a.r9, a.arg(4u64)))
+        _ => 0u64 // 129: srvsvc!ServiceMain
+    }
+}
+
+priv fn dispatch_traffic_websocket(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    match id {
+        130u32 => ret_u32(ERROR_NOT_SUPPORTED) // TcAddClassMap
+        131u32 => ret_u32(tc_add_filter(mut st, a.rcx, a.rdx, a.r8))
+        132u32 => ret_u32(tc_add_flow(mut st, a.rcx, a.r9, a.arg(4u64)))
+        133u32 => ret_u32(tc_close_interface(mut st, a.rcx))
+        134u32 => ret_u32(tc_delete_filter(mut st, a.rcx))
+        135u32 => ret_u32(tc_delete_flow(mut st, a.rcx))
+        136u32 => ret_u32(tc_deregister_client(mut st, a.rcx))
+        137u32 => ret_u32(tc_enumerate_flows(st, a.rcx, a.rdx, a.r8, a.r9))
+        138u32 => ret_u32(tc_enumerate_interfaces(st, a.rcx, a.rdx, a.r8))
+        139u32 => ret_u32(tc_get_flow_name_a(st, a.rcx, low_u32(a.rdx), a.r8))
+        140u32 => ret_u32(tc_get_flow_name_w(st, a.rcx, low_u32(a.rdx), a.r8))
+        141u32 => ret_u32(tc_modify_flow(st, a.rcx, a.rdx))
+        142u32 => ret_u32(tc_open_interface_a(mut st, a.rcx, a.rdx, a.r9))
+        143u32 => ret_u32(tc_open_interface_w(mut st, a.rcx, a.rdx, a.r9))
+        144u32 => ret_u32(tc_query_flow_a(st, a.rcx, a.rdx, a.r8, a.r9))
+        145u32 => ret_u32(tc_query_flow_w(st, a.rcx, a.rdx, a.r8, a.r9))
+        146u32 => ret_u32(tc_query_interface(st, a.rcx, a.rdx, a.r9, a.arg(4u64)))
+        147u32 => ret_u32(tc_register_client(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9))
+        148u32 => ret_u32(tc_set_flow_a(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        149u32 => ret_u32(tc_set_flow_w(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        150u32 => ret_u32(tc_set_interface(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        151u32 => {
+            ws_abort_handle(mut st, a.rcx)
+            0u64
+        }
+        152u32 => ret_i32(ws_begin_client_handshake(mut st, a))
+        153u32 => ret_i32(ws_begin_server_handshake(mut st, a))
+        154u32 => {
+            ws_complete_action(mut st, a.rcx, a.rdx, low_u32(a.r8))
+            0u64
+        }
+        155u32 => ret_i32(ws_create_handle(mut st, false, a.rcx, low_u32(a.rdx), a.r8))
+        156u32 => ret_i32(ws_create_handle(mut st, true, a.rcx, low_u32(a.rdx), a.r8))
+        157u32 => {
+            ws_delete_handle(mut st, a.rcx)
+            0u64
+        }
+        158u32 => ret_i32(ws_end_client_handshake(mut st, a))
+        159u32 => ret_i32(ws_end_server_handshake(mut st, a.rcx))
+        160u32 => ret_i32(ws_get_action(mut st, a))
+        161u32 => ret_i32(ws_get_global_property(low_u32(a.rcx), a.rdx, a.r8))
+        162u32 => ret_i32(ws_receive(mut st, a.rcx, a.rdx, a.r8))
+        _ => ret_i32(ws_send(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // 163
+    }
+}
+
+/// Dispatch a public export by dense slot ID (`0..164`) under an active `NetRas1Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if id.to_u64() >= EXPORT_COUNT || st.destroyed { return .None }
+    if id < 28u32 { return .Some(dispatch_nddeapi(id)) }
+    if id < 88u32 { return .Some(dispatch_npptools(mut st, id, a)) }
+    if id < 114u32 { return .Some(dispatch_nsi(mut st, id, a)) }
+    if id < 130u32 { return .Some(dispatch_qmgr_srvsvc(mut st, id, a)) }
+    .Some(dispatch_traffic_websocket(mut st, id, a))
+}
+
+/// Dispatch a public export by dense slot ID under `NetRas1Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3NetRas1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a public export or internal `qmgr.dll` COM vtable VA relative to `(base, stride)`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3NetRas1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return qmgr_dispatch_com_slot(mut st, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: Win32T3NetRas1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: Win32T3NetRas1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    dispatch_va_at_with_host(mut st, st.dispatch_base, st.dispatch_stride, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: Win32T3NetRas1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_token_with_host(mut st, token, a)
+    }
+}
+
+pub fn dispatch_host_call_with_host(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    dispatch_va_at_with_host(
+        mut st,
+        st.dispatch_base,
+        st.dispatch_stride,
+        va,
+        Win64Args.from_host_call(rcx, rdx, r8, r9, rsp),
+    )
+}
+
+pub fn dispatch_host_call(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_host_call_with_host(mut st, va, rcx, rdx, r8, r9, rsp)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3NetRas1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_name(
+    mut st: Win32T3NetRas1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
+
+pub fn dispatch_context_with_host(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_context(
+    mut st: Win32T3NetRas1State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas1Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, ctx)
+    }
+}

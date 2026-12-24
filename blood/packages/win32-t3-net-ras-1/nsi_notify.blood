@@ -1,0 +1,1170 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/nsi/{changes,notify,change137}.rs
+// (Wine 12.0-rc2 dlls/nsi/nsi.c and dlls/iphlpapi/iphlpapi_main.c;
+// Copyright (C) 2003, 2006 Juan Lang, 2021 Huw Davies, and the Wine project authors).
+
+/// `nsi.dll` one-shot `OVERLAPPED` change notifications
+/// (`NsiRequestChangeNotification{,Ex}`, `NsiCancelChangeNotification`),
+/// persistent callback registrations
+/// (`NsiRegisterChangeNotification{,Ex}`, `NsiDeregisterChangeNotification{,Ex}`),
+/// snapshot fingerprinting (`nsi_address_fingerprint`, `nsi_route_fingerprint`),
+/// and internal runtime mutation hooks exported for `port-runner` /
+/// `win32-iphlpapi-ext` wiring.
+namespace win32_t3_net_ras_1
+
+pub const NSI_PARAMETER_NOTIFICATION: u32 = 0u32
+pub const NSI_ADD_INSTANCE: u32 = 1u32
+pub const NSI_DELETE_INSTANCE: u32 = 2u32
+pub const NSI_INITIAL_NOTIFICATION: u32 = 3u32
+
+priv const AF_UNSPEC: u16 = 0u16
+priv const AF_INET: u16 = 2u16
+priv const AF_INET6: u16 = 23u16
+
+priv const SCOPE_INTERFACES: u8 = 0u8
+priv const SCOPE_ADDRESSES4: u8 = 1u8
+priv const SCOPE_ADDRESSES6: u8 = 2u8
+priv const SCOPE_ROUTES4: u8 = 3u8
+priv const SCOPE_ROUTES6: u8 = 4u8
+priv const SCOPE_LEGACY_ROUTES: u8 = 5u8
+priv const SCOPE_LEGACY_SUBSET: u8 = 6u8
+
+priv const OVERLAPPED_SIZE: u64 = 32u64
+priv const NSI_REQ_EX_SIZE: u64 = 0x28u64
+priv const NSI_REG_EX_SIZE: u64 = 0x48u64
+priv const NSI_DEREG_EX_SIZE: u64 = 0x28u64
+priv const MAX_PENDING_NOTIFIES: u64 = 4096u64
+
+priv const NSI_COMPARTMENT_SCOPE_UNSPECIFIED: u32 = 0u32
+priv const NSI_COMPARTMENT_SCOPE_DEFAULT: u32 = 1u32
+priv const NSI_COMPARTMENT_SCOPE_ALL: u32 = 0xFFFF_FFFFu32
+priv const NSI_COMPARTMENT_ID_UNSPECIFIED: u32 = 0u32
+priv const NSI_COMPARTMENT_ID_DEFAULT: u32 = 1u32
+
+priv const MAX_CHANGE_REGISTRATIONS: u64 = 256u64
+priv const MAX_REENTRY_DEPTH: u32 = 8u32
+priv const HANDLE_STEP: u32 = 8u32
+priv const CALLBACK_SCRATCH_BYTES: u64 = 184u64
+
+/// Pending one-shot `OVERLAPPED` (or synchronous ticket) change notification.
+@derive(Copy, Eq, Show)
+pub struct NsiPendingNotify {
+    pub ticket: u64
+    pub scope: u8
+    pub baseline: u64
+    pub route_gen: u64
+    pub device_h: u64
+    pub ov: u64
+    pub event_h: u64
+    pub suppress_port: bool
+    pub tid: u32
+}
+
+/// Active or draining `change137` callback subscription (dense `u32` handle, `0x00` top byte).
+pub struct NsiChangeSub {
+    pub module: u8
+    pub table: u32
+    pub callback: u64
+    pub caller_context: u64
+    pub compartment_scope: u32
+    pub compartment_id: u32
+    pub in_flight: u32
+    pub invoking_threads: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Order-independent keyed snapshot fingerprints (`changes.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn sort_byte_vecs(move rows: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let n = rows.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            if bytes_cmp(rows[j - 1u64].view_of(), rows[j].view_of()) == .Greater {
+                let a = clone_bytes(rows[j - 1u64].view_of())
+                let b = clone_bytes(rows[j].view_of())
+                rows[j - 1u64] = move b
+                rows[j] = move a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    move rows
+}
+
+priv fn digest_sorted_rows(seed: u64, move rows: Vec<Vec<u8>>) -> u64 {
+    let sorted = sort_byte_vecs(move rows)
+    let h = fnv_mix_u64(seed, sorted.len())
+    for i in 0u64..sorted.len() {
+        h = fnv_mix_u64(h, sorted[i].len())
+        h = fnv_mix_bytes(h, sorted[i].view_of())
+    }
+    h
+}
+
+priv fn interfaces_fingerprint(seed: u64) -> Result<u64, u32> needs { NetRas1Host } {
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let rows: Vec<Vec<u8>> = []
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        let name_b = std.bytes.of_str(iface.name)
+        let out = Vec.zeroed_u8(68u64 + name_b.len())
+        put_u64_le(mut out, 0u64, iface.luid())
+        put_u32_le(mut out, 8u64, iface.index)
+        put_u32_le(mut out, 12u64, iface.flags)
+        put_u32_le(mut out, 16u64, iface.mtu)
+        put_u64_le(mut out, 20u64, iface.mac_len)
+        put_slice(mut out, 28u64, iface.mac)
+        put_u64_le(mut out, 60u64, iface.speed)
+        put_slice(mut out, 68u64, name_b.view_of())
+        rows.push(move out)
+    }
+    .Ok(digest_sorted_rows(seed ^ 0x1111_0001u64, move rows))
+}
+
+priv fn unicast_snapshot_fingerprint(seed: u64, family: u16, include_meta: bool) -> Result<u64, u32> needs { NetRas1Host } {
+    if family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let rows: Vec<Vec<u8>> = []
+    for i in 0u64..ifaces.len() {
+        let luid = ifaces[i].luid()
+        let idx = ifaces[i].index
+        if family != AF_INET6 {
+            for j in 0u64..ifaces[i].ipv4.len() {
+                let ip = ifaces[i].ipv4[j]
+                let rec = Vec.zeroed_u8(21u64)
+                rec[0u64] = 4u8
+                put_slice(mut rec, 1u64, ip.addr)
+                if include_meta {
+                    put_u64_le(mut rec, 5u64, luid)
+                    put_u32_le(mut rec, 13u64, idx)
+                    put_slice(mut rec, 17u64, ip.mask)
+                }
+                rows.push(move rec)
+            }
+        }
+        if family != AF_INET {
+            for j in 0u64..ifaces[i].ipv6.len() {
+                let ip = ifaces[i].ipv6[j]
+                let rec = Vec.zeroed_u8(35u64)
+                rec[0u64] = 6u8
+                put_slice(mut rec, 1u64, ip.addr)
+                put_u32_le(mut rec, 17u64, ip.scope_id)
+                if include_meta {
+                    put_u64_le(mut rec, 21u64, luid)
+                    put_u32_le(mut rec, 29u64, idx)
+                    rec[33u64] = ip.prefix_len
+                    rec[34u64] = if ip.contiguous_mask { 1u8 } else { 0u8 }
+                }
+                rows.push(move rec)
+            }
+        }
+    }
+    let tag: u64 = if include_meta { 0x1111_0002u64 } else { 0x1111_0003u64 }
+    .Ok(digest_sorted_rows(seed ^ tag, move rows))
+}
+
+/// Order-independent keyed digest of unicast addresses + scope IDs (matches `nsi::address_fingerprint`).
+pub fn nsi_address_fingerprint(
+    st: Win32T3NetRas1State,
+    family: u16,
+) -> Result<u64, u32> needs { NetRas1Host } {
+    unicast_snapshot_fingerprint(st.nsi_fp_seed, family, false)
+}
+
+/// Order-independent keyed digest of local routes (matches `nsi::route_fingerprint`).
+pub fn nsi_route_fingerprint(
+    st: Win32T3NetRas1State,
+    family: u16,
+) -> Result<u64, u32> needs { NetRas1Host } {
+    if family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let rows: Vec<Vec<u8>> = []
+    if family != AF_INET6 {
+        let rts = match nsi_read_ipv4_routes(ifaces.view_of(), false) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        for i in 0u64..rts.len() {
+            let r = rts[i]
+            let rec = Vec.zeroed_u8(26u64)
+            rec[0u64] = 4u8
+            put_u64_le(mut rec, 1u64, r.luid)
+            put_u32_le(mut rec, 9u64, r.if_index)
+            put_slice(mut rec, 13u64, r.prefix)
+            rec[17u64] = r.prefix_len
+            put_slice(mut rec, 18u64, r.next_hop)
+            put_u32_le(mut rec, 22u64, r.metric)
+            rows.push(move rec)
+        }
+    }
+    if family != AF_INET {
+        let rts = match nsi_read_ipv6_routes(ifaces.view_of(), false) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        for i in 0u64..rts.len() {
+            let r = rts[i]
+            let rec = Vec.zeroed_u8(50u64)
+            rec[0u64] = 6u8
+            put_u64_le(mut rec, 1u64, r.luid)
+            put_u32_le(mut rec, 9u64, r.if_index)
+            put_slice(mut rec, 13u64, r.prefix)
+            rec[29u64] = r.prefix_len
+            put_slice(mut rec, 30u64, r.next_hop)
+            put_u32_le(mut rec, 46u64, r.metric)
+            rows.push(move rec)
+        }
+    }
+    .Ok(digest_sorted_rows(st.nsi_fp_seed ^ 0x1111_0004u64, move rows))
+}
+
+// ---------------------------------------------------------------------------
+// One-shot `OVERLAPPED` change notifications (`notify.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn route_gen_changed(st: Win32T3NetRas1State, scope: u8, baseline: u64, route_gen: u64) -> bool {
+    if scope == SCOPE_LEGACY_ROUTES { return baseline != st.nsi_all_route_changes }
+    if scope == SCOPE_LEGACY_SUBSET { return baseline != st.nsi_subset_route_changes }
+    if scope == SCOPE_ROUTES4 { return route_gen != st.nsi_all_route_changes }
+    false
+}
+
+priv fn sample_scope(st: Win32T3NetRas1State, scope: u8) -> Result<u64, u32> needs { NetRas1Host } {
+    match scope {
+        SCOPE_INTERFACES => interfaces_fingerprint(st.nsi_fp_seed)
+        SCOPE_ADDRESSES4 => unicast_snapshot_fingerprint(st.nsi_fp_seed, AF_INET, true)
+        SCOPE_ADDRESSES6 => unicast_snapshot_fingerprint(st.nsi_fp_seed, AF_INET6, true)
+        SCOPE_ROUTES4 => {
+            let gen = st.nsi_all_route_changes
+            match nsi_route_fingerprint(st, AF_INET) {
+                .Ok(fp) => .Ok(fnv_mix_u64(fnv_mix_u64(st.nsi_fp_seed, fp), gen))
+                .Err(e) => .Err(e)
+            }
+        }
+        SCOPE_ROUTES6 => nsi_route_fingerprint(st, AF_INET6)
+        SCOPE_LEGACY_ROUTES => .Ok(st.nsi_all_route_changes)
+        _ => .Ok(st.nsi_subset_route_changes)
+    }
+}
+
+priv fn publish_one_notify(
+    req: NsiPendingNotify,
+    ntstatus: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if req.ov == 0u64 { return }
+    if accessible_bytes(req.ov, 8u64, true) {
+        wr_u64(req.ov, ntstatus)
+    }
+    let ov_port = if req.suppress_port { 0u64 } else { req.ov }
+    let _ = NetRas1Host.publish_io_completion(req.device_h, req.event_h, ov_port, ntstatus, 0u64)
+}
+
+priv fn complete_pending_batch(
+    mut st: Win32T3NetRas1State,
+    move claimed: Vec<(NsiPendingNotify, u64)>,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if claimed.is_empty() { return false }
+    let _ = st.destroyed
+    for i in 0u64..claimed.len() {
+        publish_one_notify(claimed[i].0, claimed[i].1)
+    }
+    true
+}
+
+/// Signal that a guest IPv4 route changed, completing matching one-shot watches.
+pub fn nsi_route_changed(
+    mut st: Win32T3NetRas1State,
+    restricted: bool,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    st.nsi_all_route_changes = wrap_add64(st.nsi_all_route_changes, 1u64)
+    if !restricted {
+        st.nsi_subset_route_changes = wrap_add64(st.nsi_subset_route_changes, 1u64)
+    }
+    let keep: Vec<NsiPendingNotify> = []
+    let claimed: Vec<(NsiPendingNotify, u64)> = []
+    for i in 0u64..st.nsi_pending_notifies.len() {
+        let r = st.nsi_pending_notifies[i]
+        if route_gen_changed(st, r.scope, r.baseline, r.route_gen) {
+            claimed.push((r, STATUS_SUCCESS))
+        } else {
+            keep.push(r)
+        }
+    }
+    st.nsi_pending_notifies = move keep
+    let _ = complete_pending_batch(mut st, move claimed)
+}
+
+/// Poll all armed one-shot watches and complete any whose snapshot changed or errored.
+pub fn nsi_poll_one_shot_watches(
+    mut st: Win32T3NetRas1State,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if st.nsi_pending_notifies.is_empty() { return 0u32 }
+    let has_sample: [bool; 7] = [false; 7]
+    let sample_ok: [bool; 7] = [false; 7]
+    let sample_val: [u64; 7] = [0u64; 7]
+    let sample_err: [u32; 7] = [0u32; 7]
+
+    let keep: Vec<NsiPendingNotify> = []
+    let claimed: Vec<(NsiPendingNotify, u64)> = []
+    for i in 0u64..st.nsi_pending_notifies.len() {
+        let r = st.nsi_pending_notifies[i]
+        let si = r.scope.to_u64()
+        if !has_sample[si] {
+            has_sample[si] = true
+            match sample_scope(st, r.scope) {
+                .Ok(v) => {
+                    sample_ok[si] = true
+                    sample_val[si] = v
+                }
+                .Err(e) => {
+                    sample_ok[si] = false
+                    sample_err[si] = e
+                }
+            }
+        }
+        if sample_ok[si] {
+            if sample_val[si] != r.baseline {
+                claimed.push((r, STATUS_SUCCESS))
+            } else {
+                keep.push(r)
+            }
+        } else {
+            claimed.push((r, win32_to_ntstatus(sample_err[si])))
+        }
+    }
+    st.nsi_pending_notifies = move keep
+    let n = low_u32(claimed.len())
+    let _ = complete_pending_batch(mut st, move claimed)
+    n
+}
+
+/// Cancel hook for `CancelIo` / `CancelIoEx` / device handle close (`port-runner`).
+pub fn nsi_cancel_io(
+    mut st: Win32T3NetRas1State,
+    device_h: u64,
+    ov_va: u64,
+    ex: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let tid = effective_tid()
+    let keep: Vec<NsiPendingNotify> = []
+    let claimed: Vec<(NsiPendingNotify, u64)> = []
+    for i in 0u64..st.nsi_pending_notifies.len() {
+        let r = st.nsi_pending_notifies[i]
+        let matches = if ex {
+            ov_va == 0u64 || (r.ov != 0u64 && r.ov == ov_va)
+        } else {
+            r.tid == tid
+        }
+        if r.device_h == device_h && matches {
+            claimed.push((r, STATUS_CANCELLED))
+        } else {
+            keep.push(r)
+        }
+    }
+    st.nsi_pending_notifies = move keep
+    complete_pending_batch(mut st, move claimed)
+}
+
+pub fn nsi_cancel_change_notification(
+    mut st: Win32T3NetRas1State,
+    ov_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ov_va == 0u64 { return ERROR_NOT_FOUND }
+    let keep: Vec<NsiPendingNotify> = []
+    let claimed: Vec<(NsiPendingNotify, u64)> = []
+    for i in 0u64..st.nsi_pending_notifies.len() {
+        let r = st.nsi_pending_notifies[i]
+        if r.ov == ov_va {
+            claimed.push((r, STATUS_CANCELLED))
+        } else {
+            keep.push(r)
+        }
+    }
+    st.nsi_pending_notifies = move keep
+    if complete_pending_batch(mut st, move claimed) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_NOT_FOUND
+    }
+}
+
+priv fn remove_ticket(mut st: Win32T3NetRas1State, ticket: u64) {
+    let keep: Vec<NsiPendingNotify> = []
+    for i in 0u64..st.nsi_pending_notifies.len() {
+        let r = st.nsi_pending_notifies[i]
+        if r.ticket != ticket { keep.push(r) }
+    }
+    st.nsi_pending_notifies = move keep
+}
+
+priv fn check_ov_conflicts(st: Win32T3NetRas1State, ov: u64, out: u64) -> bool {
+    if out != 0u64 && spans_overlap(ov, OVERLAPPED_SIZE, out, 8u64) { return false }
+    for i in 0u64..st.nsi_pending_notifies.len() {
+        let prev = st.nsi_pending_notifies[i].ov
+        if prev == 0u64 { continue }
+        if spans_overlap(prev, OVERLAPPED_SIZE, ov, OVERLAPPED_SIZE) { return false }
+        if out != 0u64 && spans_overlap(prev, OVERLAPPED_SIZE, out, 8u64) { return false }
+    }
+    true
+}
+
+priv fn arm_notify(
+    mut st: Win32T3NetRas1State,
+    scope: u8,
+    ov_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if ov_va == 0u64 {
+        let route_gen = st.nsi_all_route_changes
+        let baseline = match sample_scope(st, scope) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let device_h = match NetRas1Host.open_nsi_async_device() {
+            .Ok(h) => h
+            .Err(e) => return e
+        }
+        if st.nsi_pending_notifies.len() >= MAX_PENDING_NOTIFIES {
+            return ERROR_OUTOFMEMORY
+        }
+        if route_gen_changed(st, scope, baseline, route_gen) {
+            return ERROR_SUCCESS
+        }
+        let ticket = st.nsi_notify_next_ticket
+        st.nsi_notify_next_ticket = wrap_add64(ticket, 1u64)
+        st.nsi_pending_notifies.push(NsiPendingNotify {
+            ticket
+            scope
+            baseline
+            route_gen
+            device_h
+            ov: 0u64
+            event_h: 0u64
+            suppress_port: false
+            tid: effective_tid()
+        })
+        let rc = NetRas1Host.wait_sync_change(ticket)
+        remove_ticket(mut st, ticket)
+        return rc
+    }
+
+    let .Some(ov_end) = checked_add64(ov_va, OVERLAPPED_SIZE) else { return ERROR_NOACCESS }
+    if !NetRas1Host.same_allocation_generation(ov_va, ov_end - 1u64) { return ERROR_NOACCESS }
+    if !accessible_bytes(ov_va, OVERLAPPED_SIZE, true) { return ERROR_NOACCESS }
+    if out_va != 0u64 && !accessible_bytes(out_va, 8u64, true) { return ERROR_NOACCESS }
+    if !check_ov_conflicts(st, ov_va, out_va) { return ERROR_INVALID_PARAMETER }
+
+    let raw_event = rd_u64(ov_va + 24u64)
+    let event_h = raw_event & ~1u64
+    let suppress_port = (raw_event & 1u64) != 0u64
+    if event_h != 0u64 {
+        let ev_rc = NetRas1Host.event_validate_modify(event_h)
+        if ev_rc != ERROR_SUCCESS { return ev_rc }
+    }
+    let route_gen = st.nsi_all_route_changes
+    let baseline = match sample_scope(st, scope) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let device_h = match NetRas1Host.open_nsi_async_device() {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    if !check_ov_conflicts(st, ov_va, out_va) { return ERROR_INVALID_PARAMETER }
+    if st.nsi_pending_notifies.len() >= MAX_PENDING_NOTIFIES { return ERROR_OUTOFMEMORY }
+
+    wr_u64(ov_va, STATUS_PENDING)
+    wr_u64(ov_va + 8u64, 0u64)
+    if out_va != 0u64 { wr_u64(out_va, device_h) }
+    if event_h != 0u64 { NetRas1Host.event_reset(event_h) }
+
+    let ticket = st.nsi_notify_next_ticket
+    st.nsi_notify_next_ticket = wrap_add64(ticket, 1u64)
+    let pending = NsiPendingNotify {
+        ticket
+        scope
+        baseline
+        route_gen
+        device_h
+        ov: ov_va
+        event_h
+        suppress_port
+        tid: effective_tid()
+    }
+    if route_gen_changed(st, scope, baseline, route_gen) {
+        publish_one_notify(pending, STATUS_SUCCESS)
+    } else {
+        st.nsi_pending_notifies.push(pending)
+    }
+    ERROR_IO_PENDING
+}
+
+/// Legacy `iphlpapi!NotifyRouteChange` bridge for `win32-iphlpapi-ext` / `port-runner`.
+pub fn nsi_legacy_route_change(
+    mut st: Win32T3NetRas1State,
+    out_va: u64,
+    ov_va: u64,
+    subset: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let scope = if subset { SCOPE_LEGACY_SUBSET } else { SCOPE_LEGACY_ROUTES }
+    let status = match nsi_sec_check_read(mut st, NSI_MOD_IPV4, NSI_IP_FORWARD_TABLE) {
+        .Err(code) => code
+        .Ok(()) => {
+            let eff_ov = if out_va == 0u64 { 0u64 } else { ov_va }
+            let rc = arm_notify(mut st, scope, eff_ov, out_va)
+            if rc == ERROR_NOACCESS { ERROR_INVALID_PARAMETER } else { rc }
+        }
+    }
+    if status != ERROR_SUCCESS {
+        let _ = win32_rt_base.tls_set_last_error(status)
+    }
+    status
+}
+
+priv fn nsi_request_impl(
+    mut st: Win32T3NetRas1State,
+    mod_va: u64,
+    table_raw: u64,
+    ov_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let (module, _) = match nsi_read_module_id(mod_va, false) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if table_raw > std.u32.MAX.to_u64() { return ERROR_INVALID_PARAMETER }
+    let table = low_u32(table_raw)
+    let scope: u8 = if module == NSI_MOD_NDIS && table == NSI_NDIS_IFINFO_TABLE {
+        SCOPE_INTERFACES
+    } else if module == NSI_MOD_IPV4 && table == NSI_IP_UNICAST_TABLE {
+        SCOPE_ADDRESSES4
+    } else if module == NSI_MOD_IPV6 && table == NSI_IP_UNICAST_TABLE {
+        SCOPE_ADDRESSES6
+    } else if module == NSI_MOD_IPV4 && table == NSI_IP_FORWARD_TABLE {
+        SCOPE_ROUTES4
+    } else if module == NSI_MOD_IPV6 && table == NSI_IP_FORWARD_TABLE {
+        SCOPE_ROUTES6
+    } else if module == NSI_MOD_NDIS && table == NSI_NDIS_INDEX_LUID_TABLE {
+        return ERROR_INVALID_PARAMETER
+    } else {
+        return ERROR_NOT_SUPPORTED
+    }
+    if nsi_sec_check_read(mut st, module, table) is .Err(status) {
+        let _ = win32_rt_base.tls_set_last_error(status)
+        return status
+    }
+    let status = arm_notify(mut st, scope, ov_va, out_va)
+    if status != ERROR_SUCCESS {
+        let _ = win32_rt_base.tls_set_last_error(status)
+    }
+    status
+}
+
+pub fn nsi_request_change_notification_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(params_va, NSI_REQ_EX_SIZE, false) { return ERROR_NOACCESS }
+    nsi_request_impl(
+        mut st,
+        rd_u64(params_va + 0x08u64),
+        rd_u64(params_va + 0x10u64),
+        rd_u64(params_va + 0x18u64),
+        rd_u64(params_va + 0x20u64),
+    )
+}
+
+pub fn nsi_request_change_notification(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_request_impl(mut st, a.rdx, low_u32(a.r8).to_u64(), a.r9, a.arg(4u64))
+}
+
+// ---------------------------------------------------------------------------
+// Persistent callback registrations (`change137.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn supports_change_notification(module: u8, table: u32) -> bool {
+    if module == NSI_MOD_NDIS { return table == NSI_NDIS_IFINFO_TABLE }
+    if module == NSI_MOD_IPV4 || module == NSI_MOD_IPV6 {
+        return match table {
+            NSI_IP_COMPARTMENT_TABLE
+            | NSI_IP_INTERFACE_TABLE
+            | NSI_IP_UNICAST_TABLE
+            | NSI_IP_NEIGHBOUR_TABLE
+            | NSI_IP_FORWARD_TABLE => true
+            _ => false
+        }
+    }
+    false
+}
+
+priv fn chg_resolve_module_table(
+    module_handle: u32,
+    module_va: u64,
+    table: u32,
+) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if module_handle != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    let (module, _) = match nsi_read_module_id(module_va, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !supports_change_notification(module, table) { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(module)
+}
+
+priv fn normalize_compartment(scope: u32, id: u32) -> Result<(u32, u32), u32> {
+    if scope == NSI_COMPARTMENT_SCOPE_UNSPECIFIED || scope == NSI_COMPARTMENT_SCOPE_DEFAULT {
+        if id == NSI_COMPARTMENT_ID_UNSPECIFIED || id == NSI_COMPARTMENT_ID_DEFAULT {
+            return .Ok((NSI_COMPARTMENT_SCOPE_DEFAULT, NSI_COMPARTMENT_ID_DEFAULT))
+        }
+        return .Err(ERROR_NOT_FOUND)
+    }
+    if scope == NSI_COMPARTMENT_SCOPE_ALL {
+        if id == NSI_COMPARTMENT_ID_UNSPECIFIED || id == NSI_COMPARTMENT_ID_DEFAULT {
+            return .Ok((NSI_COMPARTMENT_SCOPE_ALL, id))
+        }
+        return .Err(ERROR_NOT_FOUND)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn remove_one_tid(tids: Vec<u32>, tid: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(tids.len())
+    let dropped = false
+    for i in 0u64..tids.len() {
+        if !dropped && tids[i] == tid {
+            dropped = true
+        } else {
+            out.push(tids[i])
+        }
+    }
+    move out
+}
+
+priv fn chg_release_in_flight(mut st: Win32T3NetRas1State, handle: u32, tid: u32) {
+    if st.nsi_chg_active.remove(handle) is .Some(sub) {
+        let next_if = if sub.in_flight > 0u32 { sub.in_flight - 1u32 } else { 0u32 }
+        let next_tids = remove_one_tid(clone_u32_vec(sub.invoking_threads.view_of()), tid)
+        st.nsi_chg_active.insert(
+            handle,
+            NsiChangeSub {
+                module: sub.module
+                table: sub.table
+                callback: sub.callback
+                caller_context: sub.caller_context
+                compartment_scope: sub.compartment_scope
+                compartment_id: sub.compartment_id
+                in_flight: next_if
+                invoking_threads: move next_tids
+            },
+        )
+        return
+    }
+    if st.nsi_chg_deregistering.remove(handle) is .Some(sub) {
+        let next_if = if sub.in_flight > 0u32 { sub.in_flight - 1u32 } else { 0u32 }
+        if next_if > 0u32 {
+            let next_tids = remove_one_tid(clone_u32_vec(sub.invoking_threads.view_of()), tid)
+            st.nsi_chg_deregistering.insert(
+                handle,
+                NsiChangeSub {
+                    module: sub.module
+                    table: sub.table
+                    callback: sub.callback
+                    caller_context: sub.caller_context
+                    compartment_scope: sub.compartment_scope
+                    compartment_id: sub.compartment_id
+                    in_flight: next_if
+                    invoking_threads: move next_tids
+                },
+            )
+        }
+    }
+}
+
+priv fn chg_invoke_one(
+    mut st: Win32T3NetRas1State,
+    handle: u32,
+    callback: u64,
+    caller_context: u64,
+    key_bytes: [u8],
+    has_param: bool,
+    param_type: u32,
+    param_bytes: [u8],
+    param_offset: u32,
+    notification: u32,
+    tid: u32,
+    prev_depth: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    st.nsi_chg_dispatch_depth = prev_depth + 1u32
+    if NetRas1Host.is_valid_callback(callback) {
+        let scratch = state_heap_alloc(mut st, CALLBACK_SCRATCH_BYTES, true)
+        if scratch != 0u64 {
+            let key_desc_va = scratch + 80u64
+            let param_desc_va = scratch + 160u64
+            if !key_bytes.is_empty() {
+                let klen = min_u64(key_bytes.len(), 80u64)
+                wr_bytes(scratch, key_bytes[0u64..klen])
+                wr_u64(key_desc_va, scratch)
+                wr_u32(key_desc_va + 8u64, low_u32(klen))
+            }
+            if has_param {
+                wr_u32(param_desc_va, param_type)
+                wr_u32(param_desc_va + 20u64, param_offset)
+                if !param_bytes.is_empty() {
+                    let plen = min_u64(param_bytes.len(), 64u64)
+                    wr_bytes(scratch + 96u64, param_bytes[0u64..plen])
+                    wr_u64(param_desc_va + 8u64, scratch + 96u64)
+                    wr_u32(param_desc_va + 16u64, low_u32(plen))
+                }
+            }
+            let _ = NetRas1Host.call_guest(
+                callback,
+                [caller_context, key_desc_va, param_desc_va, notification.to_u64()],
+            )
+            state_heap_free(mut st, scratch)
+        }
+    }
+    st.nsi_chg_dispatch_depth = prev_depth
+    chg_release_in_flight(mut st, handle, tid)
+}
+
+priv fn dispatch_table_change(
+    mut st: Win32T3NetRas1State,
+    module: u8,
+    table: u32,
+    compartment_id: u32,
+    notification: u32,
+    key_bytes: [u8],
+    has_param: bool,
+    param_type: u32,
+    param_bytes: [u8],
+    param_offset: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let prev_depth = st.nsi_chg_dispatch_depth
+    if prev_depth >= MAX_REENTRY_DEPTH || st.nsi_chg_active.is_empty() { return }
+    let keys = st.nsi_chg_active.keys_view()
+    let candidates: Vec<u32> = []
+    for i in 0u64..keys.len() {
+        let h = keys[i]
+        if st.nsi_chg_active.get_view(h) is .Some(sub) {
+            let comp_ok = sub.compartment_scope == NSI_COMPARTMENT_SCOPE_ALL
+                || compartment_id == 0u32
+                || sub.compartment_id == compartment_id
+            if sub.module == module && sub.table == table && comp_ok {
+                candidates.push(h)
+            }
+        }
+    }
+    if candidates.is_empty() { return }
+    // Sort ascending for deterministic invocation order (matching BTreeMap).
+    for i in 1u64..candidates.len() {
+        let j = i
+        while j > 0u64 && candidates[j - 1u64] > candidates[j] {
+            let tmp = candidates[j - 1u64]
+            candidates[j - 1u64] = candidates[j]
+            candidates[j] = tmp
+            j -= 1u64
+        }
+    }
+    let tid = effective_tid()
+    for i in 0u64..candidates.len() {
+        let h = candidates[i]
+        let ok = false
+        let cb: u64 = 0u64
+        let ctx: u64 = 0u64
+        if st.nsi_chg_active.remove(h) is .Some(sub) {
+            let can_call = accessible_bytes(sub.callback, 1u64, false)
+            let next_tids = clone_u32_vec(sub.invoking_threads.view_of())
+            let next_if = sub.in_flight
+            if can_call {
+                ok = true
+                cb = sub.callback
+                ctx = sub.caller_context
+                next_if += 1u32
+                next_tids.push(tid)
+            }
+            st.nsi_chg_active.insert(
+                h,
+                NsiChangeSub {
+                    module: sub.module
+                    table: sub.table
+                    callback: sub.callback
+                    caller_context: sub.caller_context
+                    compartment_scope: sub.compartment_scope
+                    compartment_id: sub.compartment_id
+                    in_flight: next_if
+                    invoking_threads: move next_tids
+                },
+            )
+        }
+        if ok {
+            chg_invoke_one(
+                mut st, h, cb, ctx, key_bytes, has_param, param_type, param_bytes, param_offset,
+                notification, tid, prev_depth,
+            )
+        }
+    }
+}
+
+priv fn nsi_register_impl(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+    mod_h: u32,
+    mod_va: u64,
+    table: u32,
+    callback: u64,
+    init_notif: u8,
+    caller_ctx: u64,
+    comp_scope: u32,
+    comp_id: u32,
+    flags: u32,
+    out_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_handle_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(out_handle_va, 8u64, true) { return ERROR_NOACCESS }
+    if params_va != 0u64 && spans_overlap(out_handle_va, 8u64, params_va, NSI_REG_EX_SIZE) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if mod_va != 0u64 && spans_overlap(out_handle_va, 8u64, mod_va, NPI_MODULE_ID_SIZE) {
+        return ERROR_INVALID_PARAMETER
+    }
+    wr_u64(out_handle_va, 0u64)
+
+    if callback == 0u64 || flags != 0u32 { return ERROR_INVALID_PARAMETER }
+    if !NetRas1Host.is_valid_callback(callback) { return ERROR_NOACCESS }
+    let module = match chg_resolve_module_table(mod_h, mod_va, table) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    let (norm_scope, norm_id) = match normalize_compartment(comp_scope, comp_id) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    if nsi_sec_check_read(mut st, module, table) is .Err(e) { return e }
+    let want_initial = init_notif != 0u8
+    let prev_depth = st.nsi_chg_dispatch_depth
+    if want_initial && prev_depth >= MAX_REENTRY_DEPTH {
+        return ERROR_NO_SYSTEM_RESOURCES
+    }
+    if st.nsi_chg_active.len() + st.nsi_chg_deregistering.len() >= MAX_CHANGE_REGISTRATIONS {
+        return ERROR_NO_SYSTEM_RESOURCES
+    }
+    let handle = st.nsi_chg_next_handle
+    let .Some(next_h) = checked_add32(handle, HANDLE_STEP) else {
+        return ERROR_NO_SYSTEM_RESOURCES
+    }
+    st.nsi_chg_next_handle = next_h
+
+    let tid = effective_tid()
+    let tids: Vec<u32> = []
+    if want_initial { tids.push(tid) }
+    st.nsi_chg_active.insert(
+        handle,
+        NsiChangeSub {
+            module
+            table
+            callback
+            caller_context: caller_ctx
+            compartment_scope: norm_scope
+            compartment_id: norm_id
+            in_flight: if want_initial { 1u32 } else { 0u32 }
+            invoking_threads: move tids
+        },
+    )
+    wr_u64(out_handle_va, handle.to_u64())
+
+    if want_initial {
+        let empty: [u8; 0] = []
+        chg_invoke_one(
+            mut st, handle, callback, caller_ctx, empty, false, 0u32, empty, 0u32,
+            NSI_INITIAL_NOTIFICATION, tid, prev_depth,
+        )
+    }
+    ERROR_SUCCESS
+}
+
+pub fn nsi_register_change_notification_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(params_va, NSI_REG_EX_SIZE, false) { return ERROR_NOACCESS }
+    nsi_register_impl(
+        mut st,
+        params_va,
+        rd_u32(params_va),
+        rd_u64(params_va + 0x08u64),
+        rd_u32(params_va + 0x10u64),
+        rd_u64(params_va + 0x18u64),
+        rd_u8(params_va + 0x20u64),
+        rd_u64(params_va + 0x28u64),
+        rd_u32(params_va + 0x30u64),
+        rd_u32(params_va + 0x34u64),
+        rd_u32(params_va + 0x38u64),
+        rd_u64(params_va + 0x40u64),
+    )
+}
+
+pub fn nsi_register_change_notification(
+    mut st: Win32T3NetRas1State,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_register_impl(
+        mut st,
+        0u64,
+        0u32,
+        a.rcx,
+        low_u32(a.rdx),
+        a.r8,
+        low_u8(a.r9),
+        a.arg(4u64),
+        NSI_COMPARTMENT_SCOPE_UNSPECIFIED,
+        NSI_COMPARTMENT_ID_UNSPECIFIED,
+        0u32,
+        a.arg(5u64),
+    )
+}
+
+priv fn nsi_deregister_impl(
+    mut st: Win32T3NetRas1State,
+    mod_h: u32,
+    mod_va: u64,
+    table: u32,
+    raw_handle: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if raw_handle == 0u64 || flags != 0u32 { return ERROR_INVALID_PARAMETER }
+    let module = match chg_resolve_module_table(mod_h, mod_va, table) {
+        .Ok(m) => m
+        .Err(e) => return e
+    }
+    if raw_handle > std.u32.MAX.to_u64() { return ERROR_INVALID_PARAMETER }
+    let handle = low_u32(raw_handle)
+    let matches = match st.nsi_chg_active.get_view(handle) {
+        .Some(sub) => sub.module == module && sub.table == table
+        .None => false
+    }
+    if !matches { return ERROR_INVALID_PARAMETER }
+    if st.nsi_chg_active.remove(handle) is .Some(sub) {
+        if sub.in_flight > 0u32 {
+            st.nsi_chg_deregistering.insert(handle, move sub)
+        }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn nsi_deregister_change_notification_ex(
+    mut st: Win32T3NetRas1State,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if params_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(params_va, NSI_DEREG_EX_SIZE, false) { return ERROR_NOACCESS }
+    nsi_deregister_impl(
+        mut st,
+        rd_u32(params_va),
+        rd_u64(params_va + 0x08u64),
+        rd_u32(params_va + 0x10u64),
+        rd_u64(params_va + 0x18u64),
+        rd_u32(params_va + 0x20u64),
+    )
+}
+
+pub fn nsi_deregister_change_notification(
+    mut st: Win32T3NetRas1State,
+    mod_va: u64,
+    table: u32,
+    raw_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_deregister_impl(mut st, 0u32, mod_va, table, raw_handle, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Public runtime mutation hooks (for `port-runner` / `win32-iphlpapi-ext`)
+// ---------------------------------------------------------------------------
+
+pub fn nsi_notify_ipv4_unicast(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    addr: [u8; 4],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(16u64)
+    put_u64_le(mut key, 0u64, luid)
+    put_slice(mut key, 8u64, addr)
+    let empty: [u8; 0] = []
+    dispatch_table_change(mut st, NSI_MOD_IPV4, NSI_IP_UNICAST_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+pub fn nsi_notify_ipv6_unicast(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    addr: [u8; 16],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(24u64)
+    put_u64_le(mut key, 0u64, luid)
+    put_slice(mut key, 8u64, addr)
+    let empty: [u8; 0] = []
+    dispatch_table_change(mut st, NSI_MOD_IPV6, NSI_IP_UNICAST_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+priv fn dispatch_ipv4_route_chg(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    prefix: [u8; 4],
+    prefix_len: u8,
+    next_hop: [u8; 4],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(48u64)
+    put_slice(mut key, 4u64, prefix)
+    key[8u64] = prefix_len
+    put_u64_le(mut key, 24u64, luid)
+    put_u64_le(mut key, 32u64, luid)
+    put_slice(mut key, 40u64, next_hop)
+    let empty: [u8; 0] = []
+    dispatch_table_change(mut st, NSI_MOD_IPV4, NSI_IP_FORWARD_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+pub fn nsi_notify_ipv4_route(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    prefix: [u8; 4],
+    prefix_len: u8,
+    next_hop: [u8; 4],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_route_changed(mut st, false)
+    dispatch_ipv4_route_chg(mut st, luid, prefix, prefix_len, next_hop, notification)
+}
+
+pub fn nsi_notify_ipv4_route_restricted(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    prefix: [u8; 4],
+    prefix_len: u8,
+    next_hop: [u8; 4],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    nsi_route_changed(mut st, true)
+    dispatch_ipv4_route_chg(mut st, luid, prefix, prefix_len, next_hop, notification)
+}
+
+pub fn nsi_notify_ipv6_route(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    prefix: [u8; 16],
+    prefix_len: u8,
+    next_hop: [u8; 16],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(72u64)
+    put_slice(mut key, 4u64, prefix)
+    key[20u64] = prefix_len
+    put_u64_le(mut key, 40u64, luid)
+    put_u64_le(mut key, 48u64, luid)
+    put_slice(mut key, 56u64, next_hop)
+    let empty: [u8; 0] = []
+    dispatch_table_change(mut st, NSI_MOD_IPV6, NSI_IP_FORWARD_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+pub fn nsi_notify_ipv4_neighbour(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    addr: [u8; 4],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(24u64)
+    put_u64_le(mut key, 0u64, luid)
+    put_u64_le(mut key, 8u64, luid)
+    put_slice(mut key, 16u64, addr)
+    let empty: [u8; 0] = []
+    dispatch_table_change(mut st, NSI_MOD_IPV4, NSI_IP_NEIGHBOUR_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+pub fn nsi_notify_ipv6_neighbour(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    addr: [u8; 16],
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(32u64)
+    put_u64_le(mut key, 0u64, luid)
+    put_u64_le(mut key, 8u64, luid)
+    put_slice(mut key, 16u64, addr)
+    let empty: [u8; 0] = []
+    dispatch_table_change(mut st, NSI_MOD_IPV6, NSI_IP_NEIGHBOUR_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+pub fn nsi_notify_ip_interface(
+    mut st: Win32T3NetRas1State,
+    ipv6: bool,
+    luid: u64,
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(8u64)
+    put_u64_le(mut key, 0u64, luid)
+    let empty: [u8; 0] = []
+    let module = if ipv6 { NSI_MOD_IPV6 } else { NSI_MOD_IPV4 }
+    dispatch_table_change(mut st, module, NSI_IP_INTERFACE_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification, key.view_of(), false, 0u32, empty, 0u32)
+}
+
+pub fn nsi_notify_ndis_interface(
+    mut st: Win32T3NetRas1State,
+    luid: u64,
+    admin_status: u32,
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(8u64)
+    put_u64_le(mut key, 0u64, luid)
+    let val = Vec.zeroed_u8(4u64)
+    put_u32_le(mut val, 0u64, admin_status)
+    dispatch_table_change(
+        mut st, NSI_MOD_NDIS, NSI_NDIS_IFINFO_TABLE, NSI_COMPARTMENT_ID_DEFAULT, notification,
+        key.view_of(), true, NSI_PARAM_TYPE_RW, val.view_of(), low_u32(NSI_NDIS_IFINFO_RW_ADMIN_OFF),
+    )
+}
+
+pub fn nsi_notify_ip_compartment(
+    mut st: Win32T3NetRas1State,
+    ipv6: bool,
+    compartment_id: u32,
+    default_ttl: u32,
+    notification: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let key = Vec.zeroed_u8(4u64)
+    put_u32_le(mut key, 0u64, compartment_id)
+    let val = Vec.zeroed_u8(4u64)
+    put_u32_le(mut val, 0u64, default_ttl)
+    let module = if ipv6 { NSI_MOD_IPV6 } else { NSI_MOD_IPV4 }
+    dispatch_table_change(
+        mut st, module, NSI_IP_COMPARTMENT_TABLE, compartment_id, notification,
+        key.view_of(), true, NSI_PARAM_TYPE_RW, val.view_of(), 8u32,
+    )
+}

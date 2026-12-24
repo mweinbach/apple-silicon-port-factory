@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/traffic.rs (Wine 11.23 / 12.0-rc2
+// dlls/traffic/ and include/traffic.h; Copyright 2009 Austin English,
+// Copyright (c) 2009 Stefan Leichter, and the Wine project authors).
+
+/// `traffic.dll`: Windows Traffic Control (TC) API (all 21 exports).
+///
+/// Uses dense `u32` handle IDs starting at `0x5443_0001` (top byte `0x00`).
+/// `TcEnumerateInterfaces` queries `NetRas1Host.enumerate_interfaces(false)`
+/// and fails closed when unavailable (never fabricating an interface).
+namespace win32_t3_net_ras_1
+
+pub const ERROR_INCOMPATIBLE_TCI_VERSION: u32 = 7501u32
+priv const CURRENT_TCI_VERSION: u32 = 2u32
+priv const TC_IFC_HEADER_SIZE: u64 = 40u64
+priv const TC_MAX_PARAM_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub struct TcClient {
+    pub cl_reg_ctx: u64
+    pub interfaces: Vec<u32>
+}
+
+pub struct TcInterface {
+    pub client_id: u32
+    pub name: str
+    pub flows: Vec<u32>
+    pub params: Map<port_bytes.Guid, Vec<u8>>
+}
+
+pub struct TcFlow {
+    pub interface_id: u32
+    pub name: str
+    pub filters: Vec<u32>
+    pub params: Map<port_bytes.Guid, Vec<u8>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TcFilter {
+    pub flow_id: u32
+}
+
+priv fn tc_alloc_handle(mut st: Win32T3NetRas1State) -> u32 {
+    let h = st.tc_next_handle
+    st.tc_next_handle = wrap_add32(st.tc_next_handle, 1u32)
+    if st.tc_next_handle == 0u32 { st.tc_next_handle = 0x5443_0001u32 }
+    h
+}
+
+priv fn tc_handle_id(raw: u64) -> Option<u32> {
+    if raw == 0u64 || (raw >> 32u64) != 0u64 { return .None }
+    .Some(low_u32(raw))
+}
+
+priv fn tc_remove_u32(src: [u32], target: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        if src[i] != target { out.push(src[i]) }
+    }
+    move out
+}
+
+pub fn tc_register_client(
+    mut st: Win32T3NetRas1State,
+    tci_version: u32,
+    cl_reg_ctx: u64,
+    handler_list_va: u64,
+    out_handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_handle_va == 0u64 || handler_list_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(out_handle_va, 8u64, true) {
+        return ERROR_NOACCESS
+    }
+    if tci_version != CURRENT_TCI_VERSION {
+        wr_u64(out_handle_va, 0u64)
+        return ERROR_INCOMPATIBLE_TCI_VERSION
+    }
+    let id = tc_alloc_handle(mut st)
+    st.tc_clients.insert(id, TcClient { cl_reg_ctx, interfaces: [] })
+    wr_u64(out_handle_va, id.to_u64())
+    NO_ERROR
+}
+
+pub fn tc_deregister_client(mut st: Win32T3NetRas1State, client_h: u64) -> u32 {
+    let .Some(cid) = tc_handle_id(client_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(client) = st.tc_clients.remove(cid) else { return ERROR_INVALID_HANDLE }
+    for i in 0u64..client.interfaces.len() {
+        if st.tc_interfaces.remove(client.interfaces[i]) is .Some(ifc) {
+            for j in 0u64..ifc.flows.len() {
+                if st.tc_flows.remove(ifc.flows[j]) is .Some(flow) {
+                    for k in 0u64..flow.filters.len() {
+                        let _ = st.tc_filters.remove(flow.filters[k])
+                    }
+                }
+            }
+        }
+    }
+    NO_ERROR
+}
+
+pub fn tc_enumerate_interfaces(
+    st: Win32T3NetRas1State,
+    client_h: u64,
+    p_buf_size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
+    let .Some(cid) = tc_handle_id(client_h) else { return ERROR_INVALID_HANDLE }
+    if !st.tc_clients.contains(cid) { return ERROR_INVALID_HANDLE }
+
+    let ifaces = match NetRas1Host.enumerate_interfaces(false) {
+        .Ok(list) => move list
+        .Err(rc) => return rc
+    }
+    let seen: Set<str> = Set.new()
+    let raw_names: Vec<str> = []
+    for i in 0u64..ifaces.len() {
+        let nm = ifaces[i].name.clone()
+        if !nm.is_empty() && seen.insert(nm.clone()) {
+            raw_names.push(move nm)
+        }
+    }
+    let names = sort_strs(move raw_names)
+
+    let wide_names: Vec<Vec<u8>> = Vec.with_capacity(names.len())
+    let wide_ids: Vec<Vec<u8>> = Vec.with_capacity(names.len())
+    let rec_lens: Vec<u64> = Vec.with_capacity(names.len())
+    let total_bytes: u64 = 0u64
+    for i in 0u64..names.len() {
+        let nm = names[i].clone()
+        let wn = win32_rt_base.utf8_to_utf16le_z(nm)
+        let id_str: str = "\\DEVICE\\TCPIP_"
+        id_str.push(nm)
+        let wi = win32_rt_base.utf8_to_utf16le_z(id_str)
+        let rec_len = (TC_IFC_HEADER_SIZE + wn.len() + wi.len() + 7u64) & ~7u64
+        total_bytes += rec_len
+        wide_names.push(move wn)
+        wide_ids.push(move wi)
+        rec_lens.push(rec_len)
+    }
+
+    let avail = rd_u32(p_buf_size_va).to_u64()
+    wr_u32(p_buf_size_va, low_u32(total_bytes))
+    if buf_va == 0u64 || avail < total_bytes {
+        return if total_bytes == 0u64 && buf_va != 0u64 { NO_ERROR } else { ERROR_INSUFFICIENT_BUFFER }
+    }
+    if total_bytes > 0u64 && !accessible_bytes(buf_va, total_bytes, true) {
+        return ERROR_NOACCESS
+    }
+
+    let offset: u64 = 0u64
+    for i in 0u64..names.len() {
+        let base = buf_va + offset
+        let rec_len = rec_lens[i]
+        wr_zero(base, rec_len)
+        let name_va = base + TC_IFC_HEADER_SIZE
+        let wn_len = wide_names[i].len()
+        wr_bytes(name_va, wide_names[i].view_of())
+        let id_va = name_va + wn_len
+        wr_bytes(id_va, wide_ids[i].view_of())
+        // TcIfcDescriptorHeader: length@0 (u32), pad@4, p_interface_name@8, p_interface_id@16,
+        // address_list_desc@24 (16 bytes, zeroed = NdisMedium802_3, 0 addresses).
+        wr_u32(base, low_u32(rec_len))
+        wr_u64(base + 8u64, name_va)
+        wr_u64(base + 16u64, id_va)
+        offset += rec_len
+    }
+    NO_ERROR
+}
+
+priv fn tc_open_interface_impl(
+    mut st: Win32T3NetRas1State,
+    move name: str,
+    client_h: u64,
+    out_ifc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_ifc_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(out_ifc_va, 8u64, true) { return ERROR_NOACCESS }
+    let .Some(cid) = tc_handle_id(client_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(client) = st.tc_clients.remove(cid) else { return ERROR_INVALID_HANDLE }
+    let ifc_id = tc_alloc_handle(mut st)
+    client.interfaces.push(ifc_id)
+    st.tc_clients.insert(cid, move client)
+    st.tc_interfaces.insert(
+        ifc_id,
+        TcInterface { client_id: cid, name: move name, flows: [], params: Map.new() },
+    )
+    wr_u64(out_ifc_va, ifc_id.to_u64())
+    NO_ERROR
+}
+
+pub fn tc_open_interface_a(
+    mut st: Win32T3NetRas1State,
+    name_va: u64,
+    client_h: u64,
+    out_ifc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_ansi_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    tc_open_interface_impl(mut st, move name, client_h, out_ifc_va)
+}
+
+pub fn tc_open_interface_w(
+    mut st: Win32T3NetRas1State,
+    name_va: u64,
+    client_h: u64,
+    out_ifc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let name = read_wide_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    tc_open_interface_impl(mut st, move name, client_h, out_ifc_va)
+}
+
+pub fn tc_close_interface(mut st: Win32T3NetRas1State, ifc_h: u64) -> u32 {
+    let .Some(ifc_id) = tc_handle_id(ifc_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(ifc) = st.tc_interfaces.remove(ifc_id) else { return ERROR_INVALID_HANDLE }
+    if st.tc_clients.remove(ifc.client_id) is .Some(client) {
+        client.interfaces = tc_remove_u32(client.interfaces.view_of(), ifc_id)
+        st.tc_clients.insert(ifc.client_id, move client)
+    }
+    for i in 0u64..ifc.flows.len() {
+        if st.tc_flows.remove(ifc.flows[i]) is .Some(flow) {
+            for j in 0u64..flow.filters.len() {
+                let _ = st.tc_filters.remove(flow.filters[j])
+            }
+        }
+    }
+    NO_ERROR
+}
+
+priv fn tc_write_param_out(
+    data: [u8],
+    p_buf_size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let needed = low_u32(data.len())
+    let avail = rd_u32(p_buf_size_va)
+    wr_u32(p_buf_size_va, needed)
+    if buf_va == 0u64 || avail < needed {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !data.is_empty() {
+        if !accessible_bytes(buf_va, data.len(), true) { return ERROR_NOACCESS }
+        wr_bytes(buf_va, data)
+    }
+    NO_ERROR
+}
+
+pub fn tc_query_interface(
+    st: Win32T3NetRas1State,
+    ifc_h: u64,
+    guid_va: u64,
+    p_buf_size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if guid_va == 0u64 || p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
+    if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
+    let .Some(ifc_id) = tc_handle_id(ifc_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(ifc) = st.tc_interfaces.get_view(ifc_id) else { return ERROR_INVALID_HANDLE }
+    let .Some(data) = ifc.params.get_view(guid) else { return ERROR_NOT_FOUND }
+    tc_write_param_out(data.view_of(), p_buf_size_va, buf_va)
+}
+
+pub fn tc_set_interface(
+    mut st: Win32T3NetRas1State,
+    ifc_h: u64,
+    guid_va: u64,
+    buf_size: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if guid_va == 0u64 || (buf_va == 0u64 && buf_size > 0u32) { return ERROR_INVALID_PARAMETER }
+    if buf_size.to_u64() > TC_MAX_PARAM_BYTES { return ERROR_OUTOFMEMORY }
+    let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
+    if buf_size > 0u32 && !accessible_bytes(buf_va, buf_size.to_u64(), false) {
+        return ERROR_NOACCESS
+    }
+    let data = if buf_size > 0u32 { rd_bytes(buf_va, buf_size.to_u64()) } else { [] }
+    let .Some(ifc_id) = tc_handle_id(ifc_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(ifc) = st.tc_interfaces.remove(ifc_id) else { return ERROR_INVALID_HANDLE }
+    ifc.params.insert(guid, move data)
+    st.tc_interfaces.insert(ifc_id, move ifc)
+    NO_ERROR
+}
+
+pub fn tc_add_flow(
+    mut st: Win32T3NetRas1State,
+    ifc_h: u64,
+    generic_flow_va: u64,
+    out_flow_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if generic_flow_va == 0u64 || out_flow_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(out_flow_va, 8u64, true) { return ERROR_NOACCESS }
+    let .Some(ifc_id) = tc_handle_id(ifc_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(ifc) = st.tc_interfaces.remove(ifc_id) else { return ERROR_INVALID_HANDLE }
+    let flow_id = tc_alloc_handle(mut st)
+    let nb = std.bytes.Bytes.new()
+    nb.push_str(ifc.name)
+    nb.push_str("_flow_")
+    push_hex_u32_lower(mut nb, flow_id)
+    let flow_name = (try nb.to_str()).ok() ?? "flow"
+    ifc.flows.push(flow_id)
+    st.tc_interfaces.insert(ifc_id, move ifc)
+    st.tc_flows.insert(
+        flow_id,
+        TcFlow { interface_id: ifc_id, name: move flow_name, filters: [], params: Map.new() },
+    )
+    wr_u64(out_flow_va, flow_id.to_u64())
+    NO_ERROR
+}
+
+pub fn tc_modify_flow(st: Win32T3NetRas1State, flow_h: u64, generic_flow_va: u64) -> u32 {
+    if generic_flow_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
+    if !st.tc_flows.contains(fid) { return ERROR_INVALID_HANDLE }
+    NO_ERROR
+}
+
+pub fn tc_delete_flow(mut st: Win32T3NetRas1State, flow_h: u64) -> u32 {
+    let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(flow) = st.tc_flows.remove(fid) else { return ERROR_INVALID_HANDLE }
+    if st.tc_interfaces.remove(flow.interface_id) is .Some(ifc) {
+        ifc.flows = tc_remove_u32(ifc.flows.view_of(), fid)
+        st.tc_interfaces.insert(flow.interface_id, move ifc)
+    }
+    for i in 0u64..flow.filters.len() {
+        let _ = st.tc_filters.remove(flow.filters[i])
+    }
+    NO_ERROR
+}
+
+pub fn tc_get_flow_name_a(
+    st: Win32T3NetRas1State,
+    flow_h: u64,
+    str_size: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || str_size == 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(flow) = st.tc_flows.get_view(fid) else { return ERROR_INVALID_HANDLE }
+    let raw = std.bytes.of_str(flow.name)
+    if str_size.to_u64() < raw.len() + 1u64 { return ERROR_INSUFFICIENT_BUFFER }
+    if !accessible_bytes(out_va, raw.len() + 1u64, true) { return ERROR_NOACCESS }
+    wr_bytes(out_va, raw.view_of())
+    wr_u8(out_va + raw.len(), 0u8)
+    NO_ERROR
+}
+
+pub fn tc_get_flow_name_w(
+    st: Win32T3NetRas1State,
+    flow_h: u64,
+    str_size: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if out_va == 0u64 || str_size == 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(flow) = st.tc_flows.get_view(fid) else { return ERROR_INVALID_HANDLE }
+    let raw = win32_rt_base.utf8_to_utf16le_z(flow.name)
+    let units = raw.len() / 2u64
+    if str_size.to_u64() < units { return ERROR_INSUFFICIENT_BUFFER }
+    if !accessible_bytes(out_va, raw.len(), true) { return ERROR_NOACCESS }
+    wr_bytes(out_va, raw.view_of())
+    NO_ERROR
+}
+
+pub fn tc_enumerate_flows(
+    st: Win32T3NetRas1State,
+    ifc_h: u64,
+    p_token_va: u64,
+    p_count_va: u64,
+    p_buf_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if p_token_va == 0u64 || p_count_va == 0u64 || p_buf_size_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !accessible_bytes(p_token_va, 8u64, true)
+        || !accessible_bytes(p_count_va, 4u64, true)
+        || !accessible_bytes(p_buf_size_va, 4u64, true)
+    {
+        return ERROR_NOACCESS
+    }
+    let .Some(ifc_id) = tc_handle_id(ifc_h) else { return ERROR_INVALID_HANDLE }
+    if !st.tc_interfaces.contains(ifc_id) { return ERROR_INVALID_HANDLE }
+    wr_u32(p_count_va, 0u32)
+    wr_u32(p_buf_size_va, 0u32)
+    wr_u64(p_token_va, 0u64)
+    NO_ERROR
+}
+
+priv fn tc_find_flow_by_name(st: Win32T3NetRas1State, name: str) -> Option<u32> {
+    for k in st.tc_flows.keys_view() {
+        if st.tc_flows.get_view(k) is .Some(f) && f.name == name {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn tc_query_flow_impl(
+    st: Win32T3NetRas1State,
+    name: str,
+    guid: port_bytes.Guid,
+    p_buf_size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    let .Some(fid) = tc_find_flow_by_name(st, name) else { return ERROR_NOT_FOUND }
+    let .Some(flow) = st.tc_flows.get_view(fid) else { return ERROR_NOT_FOUND }
+    let .Some(data) = flow.params.get_view(guid) else { return ERROR_NOT_FOUND }
+    tc_write_param_out(data.view_of(), p_buf_size_va, buf_va)
+}
+
+priv fn tc_set_flow_impl(
+    mut st: Win32T3NetRas1State,
+    name: str,
+    guid: port_bytes.Guid,
+    move data: Vec<u8>,
+) -> u32 {
+    let .Some(fid) = tc_find_flow_by_name(st, name) else { return ERROR_NOT_FOUND }
+    let .Some(flow) = st.tc_flows.remove(fid) else { return ERROR_NOT_FOUND }
+    flow.params.insert(guid, move data)
+    st.tc_flows.insert(fid, move flow)
+    NO_ERROR
+}
+
+pub fn tc_query_flow_a(
+    st: Win32T3NetRas1State,
+    name_va: u64,
+    guid_va: u64,
+    p_buf_size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if name_va == 0u64 || guid_va == 0u64 || p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
+    if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
+    let name = read_ansi_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    tc_query_flow_impl(st, name, guid, p_buf_size_va, buf_va)
+}
+
+pub fn tc_query_flow_w(
+    st: Win32T3NetRas1State,
+    name_va: u64,
+    guid_va: u64,
+    p_buf_size_va: u64,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if name_va == 0u64 || guid_va == 0u64 || p_buf_size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
+    if !accessible_bytes(p_buf_size_va, 4u64, true) { return ERROR_NOACCESS }
+    let name = read_wide_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    tc_query_flow_impl(st, name, guid, p_buf_size_va, buf_va)
+}
+
+pub fn tc_set_flow_a(
+    mut st: Win32T3NetRas1State,
+    name_va: u64,
+    guid_va: u64,
+    buf_size: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if name_va == 0u64 || guid_va == 0u64 || (buf_va == 0u64 && buf_size > 0u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if buf_size.to_u64() > TC_MAX_PARAM_BYTES { return ERROR_OUTOFMEMORY }
+    let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
+    if buf_size > 0u32 && !accessible_bytes(buf_va, buf_size.to_u64(), false) { return ERROR_NOACCESS }
+    let name = read_ansi_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let data = if buf_size > 0u32 { rd_bytes(buf_va, buf_size.to_u64()) } else { [] }
+    tc_set_flow_impl(mut st, name, guid, move data)
+}
+
+pub fn tc_set_flow_w(
+    mut st: Win32T3NetRas1State,
+    name_va: u64,
+    guid_va: u64,
+    buf_size: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if name_va == 0u64 || guid_va == 0u64 || (buf_va == 0u64 && buf_size > 0u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if buf_size.to_u64() > TC_MAX_PARAM_BYTES { return ERROR_OUTOFMEMORY }
+    let .Some(guid) = rd_checked_guid(guid_va) else { return ERROR_NOACCESS }
+    if buf_size > 0u32 && !accessible_bytes(buf_va, buf_size.to_u64(), false) { return ERROR_NOACCESS }
+    let name = read_wide_z_lossy(name_va, DEFAULT_MAX_STR_LEN)
+    let data = if buf_size > 0u32 { rd_bytes(buf_va, buf_size.to_u64()) } else { [] }
+    tc_set_flow_impl(mut st, name, guid, move data)
+}
+
+pub fn tc_add_filter(
+    mut st: Win32T3NetRas1State,
+    flow_h: u64,
+    generic_filter_va: u64,
+    out_filter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas1Host } {
+    if generic_filter_va == 0u64 || out_filter_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !accessible_bytes(out_filter_va, 8u64, true) { return ERROR_NOACCESS }
+    let .Some(fid) = tc_handle_id(flow_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(flow) = st.tc_flows.remove(fid) else { return ERROR_INVALID_HANDLE }
+    let flt_id = tc_alloc_handle(mut st)
+    flow.filters.push(flt_id)
+    st.tc_flows.insert(fid, move flow)
+    st.tc_filters.insert(flt_id, TcFilter { flow_id: fid })
+    wr_u64(out_filter_va, flt_id.to_u64())
+    NO_ERROR
+}
+
+pub fn tc_delete_filter(mut st: Win32T3NetRas1State, filter_h: u64) -> u32 {
+    let .Some(flt_id) = tc_handle_id(filter_h) else { return ERROR_INVALID_HANDLE }
+    let .Some(flt) = st.tc_filters.remove(flt_id) else { return ERROR_INVALID_HANDLE }
+    if st.tc_flows.remove(flt.flow_id) is .Some(flow) {
+        flow.filters = tc_remove_u32(flow.filters.view_of(), flt_id)
+        st.tc_flows.insert(flt.flow_id, move flow)
+    }
+    NO_ERROR
+}
