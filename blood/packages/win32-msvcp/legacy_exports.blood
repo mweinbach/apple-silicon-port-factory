@@ -1851,3 +1851,102 @@ pub fn dispatch_msvcp_any_token(
         dispatch_msvcp_any_frame(mut state, token, mut frame, stack_args_va)
     }
 }
+
+priv fn try_dispatch_stateless_op(
+    op: u16,
+    aux: u8,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let es = elem_bytes(aux)
+    let a1_i32 = (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let a2_i32 = (r8 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    match op {
+        OP_IOS_RDSTATE => ret_i32(ios_rdstate(rcx)).to_rax()
+        OP_IOS_EXCEPT_GET => ret_i32(ios_except(rcx)).to_rax()
+        OP_IOS_FLAGS_GET => ret_i32(ios_flags_get(rcx)).to_rax()
+        OP_IOS_FLAGS_SET => ret_i32(ios_flags_set(rcx, a1_i32)).to_rax()
+        OP_IOS_SETF1 => ret_i32(ios_flags_set(rcx, ios_flags_get(rcx) | a1_i32)).to_rax()
+        OP_IOS_SETF2 => {
+            let old = ios_flags_get(rcx)
+            let nf = (old & (-1 ^ a2_i32)) | (a1_i32 & a2_i32)
+            ret_i32(ios_flags_set(rcx, nf)).to_rax()
+        }
+        OP_IOS_UNSETF => {
+            let _ = ios_flags_set(rcx, ios_flags_get(rcx) & (-1 ^ a1_i32))
+            .Some(0u64)
+        }
+        OP_IOS_WIDTH_GET => .Some(ios_width_get(rcx).cast_unsigned())
+        OP_IOS_WIDTH_SET => .Some(ios_width_set(rcx, rdx.cast_signed()).cast_unsigned())
+        OP_IOS_PREC_GET => .Some(ios_prec_get(rcx).cast_unsigned())
+        OP_IOS_PREC_SET => .Some(ios_prec_set(rcx, rdx.cast_signed()).cast_unsigned())
+        OP_IOS_GOOD => ret_bool(ios_rdstate(rcx) == 0).to_rax()
+        OP_IOS_EOF => ret_bool((ios_rdstate(rcx) & IOS_EOFBIT) != 0).to_rax()
+        OP_IOS_FAIL => ret_bool((ios_rdstate(rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0).to_rax()
+        OP_IOS_BAD => ret_bool((ios_rdstate(rcx) & IOS_BADBIT) != 0).to_rax()
+        OP_IOS_NOT => ret_bool((ios_rdstate(rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0).to_rax()
+        OP_IOS_BOOL => ret_bool((ios_rdstate(rcx) & (IOS_FAILBIT | IOS_BADBIT)) == 0).to_rax()
+        OP_BIOS_RDBUF_GET => .Some(basic_ios_rdbuf(rcx))
+        OP_BIOS_SET_RDBUF => {
+            if rcx != 0u64 { let _ = guest_write_u64(rcx + IOS_OFF_STRBUF, rdx) }
+            .Some(0u64)
+        }
+        OP_BIOS_FILL_GET => .Some(basic_ios_fill_get(rcx, es))
+        OP_BIOS_FILL_SET => .Some(basic_ios_fill_set(rcx, rdx, es))
+        OP_BIOS_TIE_GET => .Some(guest_read_u64(rcx + IOS_OFF_TIE) ?? 0u64)
+        OP_BIOS_TIE_SET => {
+            let old = guest_read_u64(rcx + IOS_OFF_TIE) ?? 0u64
+            if rcx != 0u64 { let _ = guest_write_u64(rcx + IOS_OFF_TIE, rdx) }
+            .Some(old)
+        }
+        OP_SB_GPTR => .Some(sb_gptr(rcx))
+        OP_SB_EGPTR => .Some(sb_egptr(rcx, es))
+        OP_SB_EBACK => .Some(sb_eback(rcx))
+        OP_SB_PPTR => .Some(sb_pptr(rcx))
+        OP_SB_EPPTR => .Some(sb_epptr(rcx, es))
+        OP_SB_PBASE => .Some(sb_pbase(rcx))
+        OP_IS_GCOUNT => .Some((guest_read_i64(rcx + 8u64) ?? 0).cast_unsigned())
+        OP_EP_CREATE => {
+            exception_ptr_create(rcx)
+            .Some(0u64)
+        }
+        OP_EP_TO_BOOL => ret_bool(exception_ptr_to_bool(rcx)).to_rax()
+        OP_EP_COMPARE => ret_bool(exception_ptr_compare(rcx, rdx)).to_rax()
+        OP_EP_SWAP => {
+            exception_ptr_swap(rcx, rdx)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+/// Lock-free fallback dispatcher for pure guest-memory `win32_msvcp` exports
+/// (such as `ios_base::rdstate`, `basic_ios::rdbuf`, `basic_istream::gcount`,
+/// and `basic_streambuf` buffer pointers across `msvcp140.dll`, `msvcp_win.dll`,
+/// and legacy `msvcp{60..120}.dll`) that require no `MsvcpState`. Runners can
+/// invoke this when `MsvcpState` is already borrowed on the calling thread by a
+/// virtual callback (e.g. `basic_streambuf::_Unlock` calling `ios_base::rdstate`
+/// during `basic_istream::readsome`).
+pub fn try_dispatch_msvcp_stateless(
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if export_id_from_token(token) is .Some(id) {
+        if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
+            let entry = CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()]
+            return try_dispatch_stateless_op(entry.op, entry.aux, rcx, rdx, r8)
+        }
+        return .None
+    }
+    if legacy_index_from_token(token) is .Some(idx) {
+        let specs = legacy_export_list()
+        if idx < specs.len() {
+            let spec = specs[idx]
+            return try_dispatch_stateless_op(spec.op, spec.aux, rcx, rdx, r8)
+        }
+    }
+    .None
+}

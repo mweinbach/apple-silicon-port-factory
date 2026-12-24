@@ -1448,12 +1448,43 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
         defer port_metal4.release(comp.handle())
 
+        // MS/HS/DS/GS fixtures now lower via `native-dxil` and therefore fail
+        // `ComputePipeline.create` with an honest stage-mismatch `InvalidArgument`
+        // (both via `.Dxil` and DXBC-wrapped `.Dxbc`).
+        let stage_mismatch_fixtures = [
+            ("../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil", "Mesh")
+            ("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil", "Hull")
+            ("../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil", "Domain")
+            ("../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil", "Geometry")
+        ]
+        for pair in stage_mismatch_fixtures {
+            let rel = pair.0
+            let expected_msg = "expected Compute shader, got ${pair.1} DXIL"
+            let data = read_dxil_fixture(rel)?
+            match (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+                shader: .Dxil { bytes: data.clone() }
+            })) {
+                .Err(e) => {
+                    assert e is .InvalidArgument { message } && message == expected_msg
+                    assert e.to_hresult() == HRESULT_E_INVALIDARG
+                }
+                .Ok(p) => { p.close(); assert false }
+            }
+            match (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+                shader: .Dxbc { bytes: data }
+            })) {
+                .Err(e) => {
+                    assert e is .InvalidArgument { message } && message == expected_msg
+                    assert e.to_hresult() == HRESULT_E_INVALIDARG
+                }
+                .Ok(p) => { p.close(); assert false }
+            }
+        }
+
+        // Genuinely unsupported fixtures (DXR library stage, SM 6.7 raw gather,
+        // and floating-point `waveMatch.f32`) remain `Unsupported`.
         let unsupported_fixtures = [
-            "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil"
             "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
-            "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil"
-            "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil"
-            "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil"
             "../crates/dxil-metal/src/native_dxil/fixtures/match.dxil"
         ]
@@ -1493,16 +1524,30 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         })?
         vs68_dxbc_pso.close()
 
-        // Patched Amplification (14) and RayGeneration (7) also return Unsupported.
+        // Amplification (14) is now wired in `native-dxil`, so patching a Compute
+        // container's program header to Amplification fails validation as
+        // `ShaderLower`; RayGeneration (7) remains `Unsupported`.
         let cs = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
         let amp = patch_dxil_shader_kind(cs.view_of(), 14u16)
-        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+        match (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
             shader: .Dxil { bytes: amp }
-        })) is .Err(.Unsupported { .. })
+        })) {
+            .Err(e) => {
+                assert e is .ShaderLower { message } && message == "program header disagrees with DXIL metadata"
+                assert e.to_hresult() == HRESULT_E_FAIL
+            }
+            .Ok(p) => { p.close(); assert false }
+        }
         let raygen = patch_dxil_shader_kind(cs.view_of(), 7u16)
-        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+        match (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
             vs: .Dxil { bytes: raygen }
-        })) is .Err(.Unsupported { .. })
+        })) {
+            .Err(e) => {
+                assert e is .Unsupported { .. }
+                assert e.to_hresult() == HRESULT_DXGI_ERROR_UNSUPPORTED
+            }
+            .Ok(p) => { p.close(); assert false }
+        }
 
         // Truncated valid DXIL container fails honestly as ShaderLower.
         let trunc = cs.slice(0u64, 64u64)

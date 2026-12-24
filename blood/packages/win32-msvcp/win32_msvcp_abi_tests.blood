@@ -1046,3 +1046,66 @@ test "legacy ios_base failure RTTI chains sliced copy_ctor canaries and vc6 strs
         }
     }
 }
+
+test "try_dispatch_msvcp_stateless handles pure iostream queries across msvcp140 and msvcp_win" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        let ios = page + 1
+        let stream = page + 129
+        let sb = page + 257
+        let _ = guest_write_i32(ios + IOS_OFF_STATE, 3)
+        let _ = guest_write_i32(ios + IOS_OFF_EXCEPT, 2)
+        let _ = guest_write_u64(ios + IOS_OFF_STRBUF, sb)
+        let _ = guest_write_i64(stream + 8u64, 7)
+
+        let dlls = ["msvcp140.dll", "msvcp_win.dll"]
+        for dll in dlls {
+            let .Ok(.FnPtr(rd_tok)) = (try reg.resolve_name(dll, "?rdstate@ios_base@std@@QEBAHXZ")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(rd_tok, ios, 0, 0) == .Some(3u64)
+            let .Ok(.FnPtr(good_tok)) = (try reg.resolve_name(dll, "?good@ios_base@std@@QEBA_NXZ")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(good_tok, ios, 0, 0) == .Some(0u64)
+            let .Ok(.FnPtr(eof_tok)) = (try reg.resolve_name(dll, "?eof@ios_base@std@@QEBA_NXZ")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(eof_tok, ios, 0, 0) == .Some(1u64)
+            let .Ok(.FnPtr(fail_tok)) = (try reg.resolve_name(dll, "?fail@ios_base@std@@QEBA_NXZ")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(fail_tok, ios, 0, 0) == .Some(1u64)
+            let .Ok(.FnPtr(ex_tok)) = (try reg.resolve_name(dll, "?exceptions@ios_base@std@@QEBAHXZ")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(ex_tok, ios, 0, 0) == .Some(2u64)
+            let .Ok(.FnPtr(gc_tok)) = (try reg.resolve_name(dll, r#"?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ"#)) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(gc_tok, stream, 0, 0) == .Some(7u64)
+            // Potentially throwing/stateful exports decline stateless dispatch.
+            let .Ok(.FnPtr(clr_tok)) = (try reg.resolve_name(dll, "?clear@ios_base@std@@QEAAXH@Z")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_msvcp_stateless(clr_tok, ios, 0, 0).is_none()
+        }
+        assert try_dispatch_msvcp_stateless(0xDEADu64, 0, 0, 0).is_none()
+    }
+}

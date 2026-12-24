@@ -871,3 +871,162 @@ test "fh3 catch-funclet unwind limit, rethrow resolution, ESTypeList, fh4 typed 
         }
     }
 }
+
+test "fh3 state override consumed once, sibling target_state refinement, catch bridges, and owned exceptions" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { CrtAllocator.GuestHeap, CrtStdio.Buffered, CrtCallbackRunner.Unavailable, x86_eh.ChainHooks.Default } {
+            let ps = port_guest_mem.page_size()
+            let page = port_guest_mem.GuestMemSys.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, 0)
+            assert page != 0u64
+            defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, ps * 2) }
+            let state = CrtState.default_state()?
+            defer state.destroy()
+            defer x86_eh.fh4_clear_state_override()
+
+            // Catch-bridge lifecycle: rethrow, replace, and normal unregister.
+            let obj1 = 0xCAFE_0001u64
+            let obj2 = 0xCAFE_0002u64
+            let b1 = 0xF000_1000u64
+            let b2 = 0xF000_2000u64
+            crt_cxx_push_active_exception(mut state, obj1, 0x10u64, 0x20u64, 0xE1u64, 0xC1u64)
+            crt_cxx_register_catch_bridge(mut state, b1, 0, 8, obj1)
+            assert crt_cxx_cross_catch_bridge_search(mut state, b1, win32_abi_core.CXX_EXCEPTION, obj2) == .Some(8)
+            assert crt_cxx_cross_catch_bridge_search(mut state, b1, win32_abi_core.CXX_EXCEPTION, obj1) == .Some(8)
+            assert crt_cxx_cross_catch_bridge_unwind(mut state, b1) == .Some((0, true))
+            // Second unwind crossing is a no-op; defer unregister reports already consumed.
+            assert crt_cxx_cross_catch_bridge_unwind(mut state, b1).is_none()
+            assert !crt_cxx_unregister_catch_bridge(mut state, b1)
+            assert crt_cxx_pop_and_check_destroy(mut state, true) is .Some((_, false))
+
+            // Replacing exception clears rethrown and allows immediate destruction on unwind pop.
+            crt_cxx_push_active_exception(mut state, obj1, 0x10u64, 0x20u64, 0xE1u64, 0xC1u64)
+            crt_cxx_register_catch_bridge(mut state, b1, 0, 8, obj1)
+            assert crt_cxx_cross_catch_bridge_search(mut state, b1, win32_abi_core.CXX_EXCEPTION, obj2) == .Some(8)
+            assert crt_cxx_cross_catch_bridge_unwind(mut state, b1) == .Some((0, false))
+            assert crt_cxx_pop_and_check_destroy(mut state, false) is .Some((_, true))
+
+            // Normal exit unregisters bridge once and returns `true`.
+            crt_cxx_register_catch_bridge(mut state, b2, 4, 8, obj2)
+            assert crt_cxx_unregister_catch_bridge(mut state, b2)
+            assert !crt_cxx_unregister_catch_bridge(mut state, b2)
+
+            // Owned exception object tracking: MSVCP (`1`) and CRT synthetic `std::bad_alloc` (`2`).
+            let raw_obj = CrtAllocator.alloc(32, true)
+            assert raw_obj != 0u64
+            assert !crt_cxx_free_owned_exception_object(mut state, raw_obj)
+            crt_cxx_register_owned_exception_object(mut state, raw_obj)
+            assert crt_cxx_free_owned_exception_object(mut state, raw_obj)
+            assert !crt_cxx_free_owned_exception_object(mut state, raw_obj)
+
+            crt_set_std_exception_thunks(mut state, StdExceptionThunks {
+                dtor_va: 0xFFFF_1001u64
+                what_va: 0xFFFF_1002u64
+                copy_va: 0xFFFF_1003u64
+                type_info_vftable_va: 0u64
+            })
+            let ba = crt_raise_bad_alloc(mut state)
+            assert ba is .RaiseException(rt_ba)
+                && crt_cxx_resolve_synth_copy_va(state, rt_ba.param3) == 0xFFFF_1003u64
+                && crt_cxx_free_owned_exception_object(mut state, rt_ba.param1)
+                && !crt_cxx_free_owned_exception_object(mut state, rt_ba.param1)
+            assert crt_cxx_resolve_synth_copy_va(state, 0x1234u64) == 0u64
+
+            // FH3 sibling-state unwind map: state 4 -> -1 (0x740), state 5 -> 4 (0x750, sibling),
+            // state 6 -> 4 (0, try[1] entry), state 7 -> 6 (0x770, inside try[1]).
+            let img = page
+            let log_va = page + 0x1000
+            let frame_va = page + 0x1400
+            let exc_va = page + 0x1600
+            let dc_va = page + 0x1800
+            let rf_va = page + 0x1880
+            let hd_va = page + 0x18A0
+            let _ = guest_write_u64(frame_va + 0x40, x86_eh.FH3_STATE_UNINITIALIZED.to_i64().cast_unsigned())
+            for s in 0u64..4u64 {
+                t_wr_i32(img + 0x100 + s * 8, -1)
+                t_wr_i32(img + 0x104 + s * 8, 0)
+            }
+            t_wr_i32(img + 0x100 + 4 * 8, -1)
+            t_wr_i32(img + 0x104 + 4 * 8, 0x740)
+            t_wr_i32(img + 0x100 + 5 * 8, 4)
+            t_wr_i32(img + 0x104 + 5 * 8, 0x750)
+            t_wr_i32(img + 0x100 + 6 * 8, 4)
+            t_wr_i32(img + 0x104 + 6 * 8, 0)
+            t_wr_i32(img + 0x100 + 7 * 8, 6)
+            t_wr_i32(img + 0x104 + 7 * 8, 0x770)
+
+            // Catch-all handler at 0x880 for try[0]: low=6, high=7, catch_high=8.
+            let _ = guest_write_u32(img + 0x180 + 0x00, 0u32)
+            t_wr_i32(img + 0x180 + 0x04, 0)
+            t_wr_i32(img + 0x180 + 0x08, 0)
+            t_wr_i32(img + 0x180 + 0x0C, 0x880)
+            let _ = guest_write_u32(img + 0x180 + 0x10, 0u32)
+            t_wr_i32(img + 0x1A0 + 0x00, 6)
+            t_wr_i32(img + 0x1A0 + 0x04, 7)
+            t_wr_i32(img + 0x1A0 + 0x08, 8)
+            t_wr_i32(img + 0x1A0 + 0x0C, 1)
+            t_wr_i32(img + 0x1A0 + 0x10, 0x180)
+            t_wr_i32(img + 0x1C0, 0x500)
+            t_wr_i32(img + 0x1C4, 7)
+
+            let _ = guest_write_u32(img + 0x040 + 0x00, x86_eh.EH_MAGIC_NUMBER3)
+            t_wr_i32(img + 0x040 + 0x04, 8)
+            t_wr_i32(img + 0x040 + 0x08, 0x100)
+            let _ = guest_write_u32(img + 0x040 + 0x0C, 1u32)
+            t_wr_i32(img + 0x040 + 0x10, 0x1A0)
+            let _ = guest_write_u32(img + 0x040 + 0x14, 1u32)
+            t_wr_i32(img + 0x040 + 0x18, 0x1C0)
+            t_wr_i32(img + 0x040 + 0x1C, 0x40)
+            let _ = guest_write_u32(rf_va + 0, 0x500u32)
+            let _ = guest_write_u32(rf_va + 4, 0x600u32)
+            let _ = guest_write_u32(hd_va, 0x040u32)
+            let exc = win32_abi_core.ExceptionRecord.for_guest(
+                win32_abi_core.CXX_EXCEPTION,
+                img + 0x510,
+                [CXX_THROW_MAGIC, obj1, 0x10u64, img],
+            )
+            assert (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+            let dc = win32_abi_core.DispatcherContext {
+                control_pc: img + 0x510
+                image_base: img
+                function_entry: rf_va
+                establisher_frame: frame_va
+                handler_data: hd_va
+            }
+            assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+
+            provide { EhRttiRecDispatch(log_va) } {
+                // Early return still consumes stale state override.
+                x86_eh.fh4_set_state_override(8)
+                assert crt_cxx_frame_handler3_stateless(0u64, frame_va, 0u64, 0u64) == .ContinueSearch
+                assert x86_eh.fh4_peek_state_override().is_none()
+
+                // Search at state 7 matches try[0] and refines target_state 5 -> 4 (skipping sibling 5).
+                let act = crt_cxx_frame_handler3_stateless(exc_va, frame_va, 0u64, dc_va)
+                assert act is .UnwindToCatch(p) && p.target_state == 4 && p.unwind_help_va == frame_va + 0x40
+
+                // Search with override 8 (catch_high) skips try[0] (6..=7) and consumes override.
+                x86_eh.fh4_set_state_override(8)
+                assert crt_cxx_frame_handler3_stateless(exc_va, frame_va, 0u64, dc_va) == .ContinueSearch
+                assert x86_eh.fh4_peek_state_override().is_none()
+
+                // Unwind with override 4 runs only state 4 (0x740), skipping 7 and unconstructed sibling 5.
+                let uexc = win32_abi_core.ExceptionRecord.for_guest(
+                    win32_abi_core.CXX_EXCEPTION,
+                    img + 0x510,
+                    [CXX_THROW_MAGIC, obj1, 0x10u64, img],
+                )
+                uexc.flags = win32_abi_core.EXCEPTION_UNWINDING
+                assert (try x86_eh.write_exception_record_raw(exc_va, uexc)).is_ok()
+                x86_eh.fh4_set_state_override(4)
+                assert crt_cxx_frame_handler3_stateless(exc_va, frame_va, 0u64, dc_va) == .ContinueSearch
+                assert x86_eh.fh4_peek_state_override().is_none()
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == img + 0x740
+
+                // Normal catch exit resets UnwindHelp to [-2, -1].
+                crt_cxx_reset_unwind_help(frame_va + 0x40)
+                assert guest_read_u64(frame_va + 0x40) == .Some(0xFFFF_FFFF_FFFF_FFFEu64)
+            }
+        }
+    }
+}

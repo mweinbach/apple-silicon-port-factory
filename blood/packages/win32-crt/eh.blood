@@ -466,6 +466,16 @@ pub struct ActiveCxxException {
     pub rethrown: bool = false
 }
 
+/// Active catch-consolidate bridge metadata tracked while a catch funclet runs
+/// on a cooperative unwind callback frame (24 bytes, `<= 64 B`).
+@derive(Copy, Default, Eq, Show)
+priv struct CxxCatchBridge {
+    unwind_state: i32 = x86_eh.FH3_STATE_EMPTY
+    catch_high: i32 = x86_eh.FH3_STATE_EMPTY
+    exc_obj_va: u64 = 0
+    rethrown: bool = false
+}
+
 /// Complete catch-transfer and `STATUS_UNWIND_CONSOLIDATE` plan produced by
 /// `crt_cxx_frame_handler3_action` / `crt_cxx_frame_handler4_action`.
 /// Intentionally omits `Copy` because the payload exceeds 64 bytes.
@@ -505,6 +515,9 @@ pub struct CxxCatchPlan {
     pub is_simple_type: bool = false
     pub is_catch_all: bool = false
     pub is_rethrow: bool = false
+    /// Primary-frame Win64 FH3 `UnwindHelp` slot VA (`0` for catch funclets,
+    /// FH4, or functions without `disp_unwind_help`).
+    pub unwind_help_va: u64 = 0
 }
 
 /// Pack `p`'s boolean match flags into a 64-bit bitmask for `STATUS_UNWIND_CONSOLIDATE`.
@@ -749,6 +762,9 @@ pub fn crt_cxx_frame_handler4_stateless_with_active(
     active_throw_base: u64,
     fallback_throw_base: u64,
 ) -> CxxFrameAction needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    // Consume any single-frame catch-bridge state override before early returns
+    // so it can never leak into enclosing frames or nested dispatches.
+    let override_state = x86_eh.fh4_take_state_override()
     if exc_rec_va == 0 || disp_ctx_va == 0 { return .ContinueSearch }
     let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return .ContinueSearch }
     let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return .ContinueSearch }
@@ -770,7 +786,6 @@ pub fn crt_cxx_frame_handler4_stateless_with_active(
     } else {
         return .ContinueSearch
     }
-    let override_state = x86_eh.fh4_peek_state_override()
     let cur_state = x86_eh.fh4_select_current_state(dc.scope_index, override_state, ip_state)
 
     if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
@@ -915,6 +930,9 @@ pub fn crt_cxx_frame_handler3_stateless_with_active(
     active_throw_base: u64,
     fallback_throw_base: u64,
 ) -> CxxFrameAction needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    // Consume any single-frame catch-bridge state override before early returns
+    // so it applies strictly to this frame.
+    let override_state = x86_eh.fh4_take_state_override()
     if exc_rec_va == 0u64 || disp_ctx_va == 0u64 { return .ContinueSearch }
     let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return .ContinueSearch }
     let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return .ContinueSearch }
@@ -962,6 +980,8 @@ pub fn crt_cxx_frame_handler3_stateless_with_active(
     if is_unwinding {
         let cur_state: i32 = if dc.scope_index != 0u32 {
             std.u32.wrapping_sub(dc.scope_index, 2u32).cast_signed()
+        } else if override_state is .Some(ov) {
+            ov
         } else if unwind_help_va != 0u64 {
             let uh = (guest_read_u32(unwind_help_va) ?? x86_eh.FH3_STATE_UNINITIALIZED.cast_unsigned()).cast_signed()
             if uh != x86_eh.FH3_STATE_UNINITIALIZED && uh >= x86_eh.FH3_STATE_EMPTY && uh < fi.max_state {
@@ -1017,7 +1037,7 @@ pub fn crt_cxx_frame_handler3_stateless_with_active(
     let cur_state = if dc.scope_index != 0u32 {
         std.u32.wrapping_sub(dc.scope_index, 2u32).cast_signed()
     } else {
-        x86_eh.fh4_peek_state_override() ?? ip_state
+        override_state ?? ip_state
     }
     let (is_cxx, exc_obj, throw_info, throw_base, is_rethrow) = resolve_thrown_params(
         exc,
@@ -1048,6 +1068,22 @@ pub fn crt_cxx_frame_handler3_stateless_with_active(
                 throw_base,
                 is_rethrow,
             ) is .Some(plan) {
+                plan.unwind_help_va = unwind_help_va
+                // When `try_low`'s unwind entry jumps past sibling states outside
+                // the `try` block, record its actual enclosing parent state so a
+                // later throw escaping the catch never unwinds unconstructed siblings.
+                if fi.max_state > 0 && fi.disp_unwind_map != 0 && matched.try_low >= 0 && matched.try_low < fi.max_state {
+                    let uw_base = add_disp_i32(dc.image_base, fi.disp_unwind_map)
+                    let uw_off = matched.try_low.cast_unsigned().to_u64() * x86_eh.UNWIND_MAP_ENTRY3_SIZE
+                    if checked_add64(uw_base, uw_off) is .Some(uw_entry_va) {
+                        if guest_read_u32(uw_entry_va) is .Some(raw_to) {
+                            let to_s = raw_to.cast_signed()
+                            if to_s >= x86_eh.FH3_STATE_EMPTY && to_s < plan.target_state {
+                                plan.target_state = to_s
+                            }
+                        }
+                    }
+                }
                 return .UnwindToCatch(move plan)
             }
         }
@@ -1452,6 +1488,150 @@ pub fn crt_is_exception_object_to_be_destroyed(
         }
     }
     1
+}
+
+/// Reset a primary-frame Win64 FH3 `[i32; 2]` `UnwindHelp` slot to `[-2, -1]`
+/// after a catch funclet returns normally so subsequent sequential or looped
+/// `try` blocks unwind from their live IP state instead of the prior state.
+pub fn crt_cxx_reset_unwind_help(
+    unwind_help_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if unwind_help_va == 0u64 {
+        return
+    }
+    let _ = guest_write_u64(unwind_help_va, 0xFFFF_FFFF_FFFF_FFFEu64)
+}
+
+/// Register the catch-consolidate bridge keyed by `bridge_ctx_va` while a
+/// catch funclet executes under cooperative unwinding.
+pub fn crt_cxx_register_catch_bridge(
+    mut state: CrtState,
+    bridge_ctx_va: u64,
+    unwind_state: i32,
+    catch_high: i32,
+    exc_obj_va: u64,
+) {
+    if state.destroyed || bridge_ctx_va == 0u64 {
+        return
+    }
+    state.eh_catch_bridges.insert(bridge_ctx_va, CxxCatchBridge {
+        unwind_state
+        catch_high
+        exc_obj_va
+        rethrown: false
+    })
+}
+
+/// Record an exception search crossing `bridge_ctx_va`: returns `.Some(catch_high)`
+/// when `bridge_ctx_va` names an active catch-consolidate bridge, and records
+/// whether the escaping C++ exception rethrows that bridge's own exception object.
+pub fn crt_cxx_cross_catch_bridge_search(
+    mut state: CrtState,
+    bridge_ctx_va: u64,
+    exc_code: u32,
+    exc_obj_va: u64,
+) -> Option<i32> {
+    if state.destroyed || bridge_ctx_va == 0u64 {
+        return .None
+    }
+    let .Some(b) = state.eh_catch_bridges.remove(bridge_ctx_va) else {
+        return .None
+    }
+    b.rethrown = exc_code == win32_abi_core.CXX_EXCEPTION
+        && b.exc_obj_va != 0u64
+        && exc_obj_va == b.exc_obj_va
+    let ch = b.catch_high
+    state.eh_catch_bridges.insert(bridge_ctx_va, b)
+    .Some(ch)
+}
+
+/// Consume an active catch-consolidate bridge when unwinding past it into an
+/// enclosing frame. Returns `.Some((unwind_state, rethrown))` if the bridge was
+/// still active (caller must pop/destroy the active C++ exception before
+/// installing `unwind_state` as the state override for the enclosing frame).
+pub fn crt_cxx_cross_catch_bridge_unwind(
+    mut state: CrtState,
+    bridge_ctx_va: u64,
+) -> Option<(i32, bool)> {
+    if state.destroyed || bridge_ctx_va == 0u64 {
+        return .None
+    }
+    let .Some(b) = state.eh_catch_bridges.remove(bridge_ctx_va) else {
+        return .None
+    }
+    .Some((b.unwind_state, b.rethrown))
+}
+
+/// Remove `bridge_ctx_va` on exit from a catch-consolidate callback. Returns
+/// `true` iff it had not already been consumed by an unwind crossing.
+pub fn crt_cxx_unregister_catch_bridge(
+    mut state: CrtState,
+    bridge_ctx_va: u64,
+) -> bool {
+    if state.destroyed || bridge_ctx_va == 0u64 {
+        return true
+    }
+    state.eh_catch_bridges.remove(bridge_ctx_va).is_some()
+}
+
+/// Pop the calling thread's innermost active C++ exception frame and report
+/// whether its thrown object should be destroyed (when `!in_use`, non-null,
+/// and no remaining active catch frame still references it).
+pub fn crt_cxx_pop_and_check_destroy(
+    mut state: CrtState,
+    in_use: bool,
+) -> Option<(ActiveCxxException, bool)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = crt_cxx_pop_active_exception(mut state) else {
+        return .None
+    }
+    let do_destroy = !in_use
+        && entry.exc_obj_va != 0u64
+        && crt_is_exception_object_to_be_destroyed(state, entry.exc_obj_va) != 0
+    .Some((entry, do_destroy))
+}
+
+/// Record a heap-allocated C++ exception object (e.g. `win32-msvcp`
+/// `MsvcpPendingException.owns_object`) so `crt_cxx_free_owned_exception_object`
+/// releases it after `ThrowInfo.pmfnUnwind` runs.
+pub fn crt_cxx_register_owned_exception_object(mut state: CrtState, obj_va: u64) {
+    if state.destroyed || obj_va == 0u64 {
+        return
+    }
+    state.eh_owned_exc_objs.insert(obj_va, 1u8)
+}
+
+/// Release a previously registered heap-allocated C++ exception object after
+/// `ThrowInfo.pmfnUnwind` runs. For synthetic CRT `std::exception` objects
+/// (whose `ThrowInfo.pmfnUnwind` is `0`), destroys the embedded
+/// `__std_exception_data` (`obj_va + 8`) before freeing `obj_va`.
+pub fn crt_cxx_free_owned_exception_object(
+    mut state: CrtState,
+    obj_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if state.destroyed || obj_va == 0u64 {
+        return false
+    }
+    let .Some(kind) = state.eh_owned_exc_objs.remove(obj_va) else {
+        return false
+    }
+    if kind == 2u8 {
+        crt_std_exception_destroy(obj_va + 8u64)
+    }
+    crt_free(obj_va)
+    true
+}
+
+/// Return the runner-supplied synthetic `std::exception` copy-constructor thunk
+/// when `throw_image_base` matches `state`'s synthetic RTTI metadata slab.
+pub fn crt_cxx_resolve_synth_copy_va(state: CrtState, throw_image_base: u64) -> u64 {
+    if state.destroyed || !state.rtti_meta_ready || state.rtti_meta_base == 0u64 {
+        return 0u64
+    }
+    if throw_image_base == state.rtti_meta_base {
+        state.std_exc_thunks.copy_va
+    } else {
+        0u64
+    }
 }
 
 /// MSVC `_CxxThrowException(exception_object, throw_info)` with explicit
