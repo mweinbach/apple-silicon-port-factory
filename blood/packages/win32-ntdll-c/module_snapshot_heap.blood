@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/{module_snapshot,rtl_heap_ext}.rs.
+// Wine 12.0-rc2 dlls/ntdll/debugbuffer.c (Copyright 2004 Raphael Junqueira),
+// dlls/ntdll/tests/rtl.c and include/winternl.h; PHNT ntrtl.h; ReactOS
+// sdk/lib/rtl/heap.c.
+
+/// `RTL_DEBUG_INFORMATION` query buffers (5 exports: `RtlCreateQueryDebugBuffer`,
+/// `RtlDestroyQueryDebugBuffer`, `RtlQueryProcessDebugInformation`,
+/// `RtlQueryProcessHeapInformation`, `RtlQueryProcessLockInformation`) and RTL
+/// heap tagging / usage / zero-check helpers (4 exports: `RtlCreateTagHeap`,
+/// `RtlQueryTagHeap`, `RtlUsageHeap`, `RtlZeroHeap`).
+namespace win32_ntdll_c
+
+// ---------------------------------------------------------------------------
+// Module / Heap / Lock debug query buffers (module_snapshot.rs)
+// ---------------------------------------------------------------------------
+
+pub const PDI_MODULES: u32 = 0x01u32
+pub const PDI_BACKTRACES: u32 = 0x02u32
+pub const PDI_HEAPS: u32 = 0x04u32
+pub const PDI_LOCKS: u32 = 0x20u32
+priv const DBG_PAGE: u64 = 0x1000u64
+priv const DBG_DEFAULT_VIEW: u64 = 0x40_0000u64
+priv const DBG_HEADER_SIZE: u64 = 0xD0u64
+priv const DBG_MODULE_ROW_SIZE: u64 = 0x128u64
+priv const DBG_HEAP_ROW_SIZE: u64 = 88u64
+priv const DBG_LOCK_ROW_SIZE: u64 = 48u64
+
+@derive(Copy, Eq, Show)
+pub struct DebugView {
+    pub base: u64
+    pub reserved: u64
+    pub committed: u64
+    pub generation: u64
+    /// Non-zero iff backed by direct `port_guest_mem.vm_alloc` (when host VM unavailable).
+    pub local_size: u64
+}
+
+priv fn dbg_write_header(
+    base: u64,
+    target: u64,
+    pid: u64,
+    flags: u32,
+    free_off: u64,
+    committed: u64,
+    reserved: u64,
+    modules: u64,
+    backtraces: u64,
+    heaps: u64,
+    locks: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let hdr = zero_vec(DBG_HEADER_SIZE)
+    vec_put_u64_le(mut hdr, 0x08u64, base) // Client
+    vec_put_u64_le(mut hdr, 0x10u64, target) // Target
+    vec_put_u64_le(mut hdr, 0x30u64, pid) // Pid
+    vec_put_u32_le(mut hdr, 0x40u64, flags) // Flags
+    vec_put_u64_le(mut hdr, 0x48u64, free_off) // OffsetFree
+    vec_put_u64_le(mut hdr, 0x50u64, committed) // CommitSize
+    vec_put_u64_le(mut hdr, 0x58u64, reserved) // ViewSize
+    vec_put_u64_le(mut hdr, 0x60u64, modules) // Modules
+    vec_put_u64_le(mut hdr, 0x68u64, backtraces) // BackTraces
+    vec_put_u64_le(mut hdr, 0x70u64, heaps) // Heaps
+    vec_put_u64_le(mut hdr, 0x78u64, locks) // Locks
+    wr_bytes_raw(base, hdr.view_of())
+}
+
+pub fn rtl_create_query_debug_buffer(
+    mut st: NtdllCState,
+    max_commit: u32,
+    use_event_pair: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let reserved = if max_commit == 0u32 {
+        DBG_DEFAULT_VIEW
+    } else {
+        align_up64(max_commit.to_u64(), DBG_PAGE) ?? 0xFFFF_FFFFu64
+    }
+    if use_event_pair != 0u8 || reserved > 0x7FFF_FFFFu64 { return 0u64 }
+    let view: DebugView = match try NtdllCHost.vm_alloc_region(reserved, 0u64, false, 4u32) {
+        .Ok(alloc) => {
+            if NtdllCHost.vm_commit_region(alloc.base, DBG_PAGE, 4u32) != STATUS_SUCCESS {
+                let _ = NtdllCHost.vm_free_region(alloc.base)
+                return 0u64
+            }
+            DebugView {
+                base: alloc.base
+                reserved: alloc.size
+                committed: DBG_PAGE
+                generation: alloc.generation
+                local_size: 0u64
+            }
+        }
+        .Err(.Unavailable) => {
+            let ps = port_guest_mem.page_size()
+            let eff = if ps == 0u64 { DBG_PAGE } else { ps }
+            let map_len = align_up64(reserved, eff) ?? return 0u64
+            let .Ok(base) = (try port_guest_mem.vm_reserve(0u64, map_len, false)) else {
+                return 0u64
+            }
+            let init_commit = align_up64(DBG_PAGE, eff) ?? eff
+            if (try port_guest_mem.vm_commit(base, init_commit, port_guest_mem.PROT_RW)).is_err() {
+                let _ = (try port_guest_mem.vm_free(base, map_len)).is_ok()
+                return 0u64
+            }
+            DebugView {
+                base
+                reserved
+                committed: DBG_PAGE
+                generation: 0u64
+                local_size: map_len
+            }
+        }
+        .Err(_) => return 0u64
+    }
+    if !probe_write(view.base, DBG_HEADER_SIZE) {
+        if view.local_size != 0u64 {
+            let _ = (try port_guest_mem.vm_free(view.base, view.local_size)).is_ok()
+        } else {
+            let _ = NtdllCHost.vm_free_region(view.base)
+        }
+        return 0u64
+    }
+    dbg_write_header(
+        view.base, 0u64, 0u64, 0u32, DBG_HEADER_SIZE,
+        view.committed, view.reserved, 0u64, 0u64, 0u64, 0u64,
+    )
+    st.debug_bufs.insert(view.base, view)
+    view.base
+}
+
+pub fn rtl_destroy_query_debug_buffer(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if buf_va == 0u64 { return STATUS_SUCCESS }
+    let .Some(view) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
+    let rc: u32 = if view.local_size != 0u64 {
+        let _ = (try port_guest_mem.vm_free(view.base, view.local_size)).is_ok()
+        STATUS_SUCCESS
+    } else {
+        let r = NtdllCHost.vm_free_region(view.base)
+        if r == STATUS_SUCCESS || r == STATUS_INVALID_PARAMETER { r } else { return STATUS_UNSUCCESSFUL }
+    }
+    let _ = st.debug_bufs.remove(buf_va)
+    rc
+}
+
+/// Publish a serialized payload (`PDI_MODULES`, `PDI_BACKTRACES`, `PDI_HEAPS`,
+/// or `PDI_LOCKS`) into a buffer allocated by `RtlCreateQueryDebugBuffer`.
+pub fn debug_buffer_publish(
+    mut st: NtdllCState,
+    buf_va: u64,
+    expected_gen: u64,
+    pid: u64,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(view_val) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
+    let view = view_val
+    if view.local_size == 0u64 {
+        if NtdllCHost.vm_generation(buf_va) is .Some(g) {
+            if g != expected_gen { return STATUS_INVALID_PARAMETER }
+        }
+    }
+    let .Some(used) = checked_add64(DBG_HEADER_SIZE, payload.len()) else { return STATUS_NO_MEMORY }
+    if used > view.reserved { return STATUS_NO_MEMORY }
+    if used > view.committed {
+        if !probe_write(view.base, view.committed) { return STATUS_ACCESS_VIOLATION }
+        let .Some(end) = align_up64(used, DBG_PAGE) else { return STATUS_NO_MEMORY }
+        if view.local_size == 0u64 {
+            let rc = NtdllCHost.vm_commit_region(view.base + view.committed, end - view.committed, 4u32)
+            if rc != STATUS_SUCCESS {
+                return if rc == STATUS_ACCESS_VIOLATION { STATUS_ACCESS_VIOLATION } else { STATUS_NO_MEMORY }
+            }
+        } else {
+            let ps = port_guest_mem.page_size()
+            let eff = if ps == 0u64 { DBG_PAGE } else { ps }
+            let c_start = align_up64(view.committed, eff) ?? end
+            let c_end = align_up64(end, eff) ?? end
+            if c_end > c_start {
+                if (try port_guest_mem.vm_commit(view.base + c_start, c_end - c_start, port_guest_mem.PROT_RW)).is_err() {
+                    return STATUS_NO_MEMORY
+                }
+            }
+        }
+        view.committed = end
+        st.debug_bufs.insert(buf_va, view)
+    }
+    if !probe_write(view.base, used) { return STATUS_ACCESS_VIOLATION }
+    let list = view.base + DBG_HEADER_SIZE
+    wr_bytes_raw(list, payload)
+    dbg_write_header(
+        view.base,
+        view.base,
+        pid,
+        flags,
+        used,
+        view.committed,
+        view.reserved,
+        if flags == PDI_MODULES { list } else { 0u64 },
+        if flags == PDI_BACKTRACES { list } else { 0u64 },
+        if flags == PDI_HEAPS { list } else { 0u64 },
+        if flags == PDI_LOCKS { list } else { 0u64 },
+    )
+    STATUS_SUCCESS
+}
+
+/// Look up the generation of a tracked debug buffer (for `RtlQueryProcessBackTraceInformation`).
+pub fn debug_buffer_generation(st: NtdllCState, buf_va: u64) -> Option<u64> {
+    if st.debug_bufs.lookup(buf_va) is .Some(v) { .Some(v.generation) } else { .None }
+}
+
+pub fn rtl_query_process_heap_information(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
+    let rows = NtdllCHost.heap_enumerate()
+    let total = 8u64 + rows.len() * DBG_HEAP_ROW_SIZE
+    let out = zero_vec(total)
+    vec_put_u32_le(mut out, 0u64, rows.len().to_u32())
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let off = 8u64 + i * DBG_HEAP_ROW_SIZE
+        vec_put_u64_le(mut out, off, r.handle)
+        vec_put_u32_le(mut out, off + 8u64, r.flags)
+        vec_put_u16_le(mut out, off + 12u64, r.entry_overhead)
+        vec_put_u64_le(mut out, off + 16u64, r.allocated)
+        vec_put_u64_le(mut out, off + 24u64, r.committed)
+    }
+    debug_buffer_publish(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_HEAPS, out.view_of())
+}
+
+pub fn rtl_query_process_lock_information(mut st: NtdllCState, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
+    let snaps = NtdllCHost.snapshot_locks()
+    let count = snaps.len()
+    if count > 0xFFFF_FFFFu64 { return STATUS_NO_MEMORY }
+    let .Some(arr_bytes) = checked_mul64(count, DBG_LOCK_ROW_SIZE) else { return STATUS_NO_MEMORY }
+    let .Some(total) = checked_add64(8u64, arr_bytes) else { return STATUS_NO_MEMORY }
+    let out = zero_vec(total)
+    vec_put_u32_le(mut out, 0u64, count.to_u32())
+    for i in 0u64..count {
+        let s = snaps[i]
+        let off = 8u64 + i * DBG_LOCK_ROW_SIZE
+        vec_put_u64_le(mut out, off, s.address)
+        vec_put_u16_le(mut out, off + 0x08u64, s.lock_type)
+        vec_put_u16_le(mut out, off + 0x0Au64, s.creator_backtrace_index)
+        vec_put_u64_le(mut out, off + 0x10u64, s.owning_thread)
+        vec_put_u32_le(mut out, off + 0x18u64, s.lock_count.cast_unsigned())
+        vec_put_u32_le(mut out, off + 0x1Cu64, s.contention_count)
+        vec_put_u32_le(mut out, off + 0x20u64, s.entry_count)
+        vec_put_u32_le(mut out, off + 0x24u64, s.recursion_count.cast_unsigned())
+        vec_put_u32_le(mut out, off + 0x28u64, s.waiting_shared)
+        vec_put_u32_le(mut out, off + 0x2Cu64, s.waiting_exclusive)
+    }
+    debug_buffer_publish(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_LOCKS, out.view_of())
+}
+
+pub fn rtl_query_process_debug_information(
+    mut st: NtdllCState,
+    process_id: u64,
+    flags: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if process_id != NtdllCHost.process_id().to_u64() { return STATUS_INVALID_CID }
+    if flags == PDI_BACKTRACES { return NtdllCHost.query_backtraces(buf_va) }
+    if flags == PDI_HEAPS { return rtl_query_process_heap_information(mut st, buf_va) }
+    if flags == PDI_LOCKS { return rtl_query_process_lock_information(mut st, buf_va) }
+    if flags != PDI_MODULES { return STATUS_NOT_SUPPORTED }
+    let .Some(owner) = st.debug_bufs.lookup(buf_va) else { return STATUS_INVALID_PARAMETER }
+    let mods = match try NtdllCHost.capture_modules() {
+        .Ok(m) => m
+        .Err(.Unavailable) => return STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => return rc
+        .Err(.Win32(ec)) => return win32_to_ntstatus(ec)
+    }
+    let .Some(arr) = checked_mul64(mods.len(), DBG_MODULE_ROW_SIZE) else { return STATUS_NO_MEMORY }
+    let .Some(total) = checked_add64(8u64, arr) else { return STATUS_NO_MEMORY }
+    let out = zero_vec(total)
+    vec_put_u32_le(mut out, 0u64, mods.len().to_u32())
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        let off = 8u64 + i * DBG_MODULE_ROW_SIZE
+        vec_put_u64_le(mut out, off + 0x08u64, m.base)
+        vec_put_u64_le(mut out, off + 0x10u64, m.base)
+        vec_put_u32_le(mut out, off + 0x18u64, m.size)
+        vec_put_u32_le(mut out, off + 0x1Cu64, m.flags)
+        vec_put_u16_le(mut out, off + 0x20u64, m.load_index)
+        vec_put_u16_le(mut out, off + 0x24u64, m.load_count)
+        let lim = if m.path.len() < 255u64 { m.path.len() } else { 255u64 }
+        let end = m.path.floor_char_boundary(lim)
+        let base_off: u16 = 0u16
+        for j in 0u64..end {
+            let b = m.path.byte(j)
+            out[off + 0x28u64 + j] = b
+            if b == 92u8 || b == 47u8 { base_off = (j + 1u64).to_u16() }
+        }
+        vec_put_u16_le(mut out, off + 0x26u64, base_off)
+    }
+    debug_buffer_publish(mut st, buf_va, owner.generation, process_id, PDI_MODULES, out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// RTL heap tagging, usage reporting & zero-free validation (rtl_heap_ext.rs)
+// ---------------------------------------------------------------------------
+
+priv const HEAP_LABEL_SHIFT: u32 = 18u32
+priv const HEAP_MAX_LABEL_INDEX: u16 = 0x0FFFu16
+priv const MAX_LABEL_CHARS: u64 = 24u64
+priv const MAX_LABELS_PER_CALL: u64 = 256u64
+priv const HEAP_USAGE_ALLOCATED_BLOCKS: u32 = 0x0000_0010u32
+priv const HEAP_USAGE_FREE_BUFFER: u32 = 0x0000_0008u32
+priv const HEAP_NO_SERIALIZE_FLAG: u32 = 0x0000_0001u32
+priv const RTL_HEAP_USAGE_SIZE: u64 = 128u64
+priv const RTL_HEAP_USAGE_ENTRY_SIZE: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+priv struct HeapLabelRec {
+    /// Guest VA of NUL-terminated UTF-16 name in `st.heap`.
+    name_va: u64
+    allocs: u32
+    frees: u32
+    bytes: u64
+}
+
+priv struct HeapLabelTable {
+    records: Vec<HeapLabelRec>
+    default_allocs: u32
+    default_frees: u32
+    default_bytes: u64
+    blocks: Map<u64, (u16, u64)>
+}
+
+pub struct HeapExtState {
+    priv tables: Map<u64, HeapLabelTable>
+    priv usage_buffers: Map<u64, u64>
+    priv empty_name_va: u64
+}
+
+pub fn heap_ext_state_new() -> HeapExtState {
+    HeapExtState { tables: Map.new(), usage_buffers: Map.new(), empty_name_va: 0u64 }
+}
+
+priv fn heap_label_index(flags: u32) -> u16 {
+    ((flags >> HEAP_LABEL_SHIFT) & 0xFFFFu32).to_u16() & HEAP_MAX_LABEL_INDEX
+}
+
+priv fn heap_ext_empty_table() -> HeapLabelTable {
+    HeapLabelTable {
+        records: []
+        default_allocs: 0u32
+        default_frees: 0u32
+        default_bytes: 0u64
+        blocks: Map.new()
+    }
+}
+
+/// Record a private-heap allocation for heap tag accounting.
+pub fn heap_ext_on_alloc(mut st: NtdllCState, handle: u64, ptr: u64, size: u64, flags: u32) needs { NtdllCHost } {
+    if ptr == 0u64 || (NtdllCHost.process_heap() != 0u64 && handle == NtdllCHost.process_heap()) {
+        return
+    }
+    let tbl = st.heap_ext.tables.remove(handle) ?? heap_ext_empty_table()
+    let raw = heap_label_index(flags)
+    let idx = if raw != 0u16 && raw.to_u64() <= tbl.records.len() { raw } else { 0u16 }
+    if idx == 0u16 {
+        tbl.default_allocs = std.u32.wrapping_add(tbl.default_allocs, 1u32)
+        tbl.default_bytes = sat_add64(tbl.default_bytes, size)
+    } else {
+        let r = tbl.records[idx.to_u64() - 1u64]
+        tbl.records[idx.to_u64() - 1u64] = HeapLabelRec {
+            name_va: r.name_va
+            allocs: std.u32.wrapping_add(r.allocs, 1u32)
+            frees: r.frees
+            bytes: sat_add64(r.bytes, size)
+        }
+    }
+    tbl.blocks.insert(ptr, (idx, size))
+    st.heap_ext.tables.insert(handle, move tbl)
+}
+
+/// Record a private-heap reallocation for heap tag accounting.
+pub fn heap_ext_on_realloc(
+    mut st: NtdllCState,
+    handle: u64,
+    old_ptr: u64,
+    new_ptr: u64,
+    old_size: u64,
+    new_size: u64,
+    flags: u32,
+) needs { NtdllCHost } {
+    if new_ptr == 0u64 || (NtdllCHost.process_heap() != 0u64 && handle == NtdllCHost.process_heap()) {
+        return
+    }
+    let tbl = st.heap_ext.tables.remove(handle) ?? heap_ext_empty_table()
+    let (old_idx, prev_size) = tbl.blocks.remove(old_ptr) ?? (0u16, old_size)
+    let req = heap_label_index(flags)
+    let nrecs = tbl.records.len()
+    let new_idx = if req != 0u16 && req.to_u64() <= nrecs {
+        req
+    } else if old_idx != 0u16 && old_idx.to_u64() <= nrecs {
+        old_idx
+    } else {
+        0u16
+    }
+    if old_idx == new_idx {
+        if new_idx == 0u16 {
+            tbl.default_bytes = sat_add64(sat_sub64(tbl.default_bytes, prev_size), new_size)
+        } else {
+            let r = tbl.records[new_idx.to_u64() - 1u64]
+            tbl.records[new_idx.to_u64() - 1u64] = HeapLabelRec {
+                name_va: r.name_va
+                allocs: r.allocs
+                frees: r.frees
+                bytes: sat_add64(sat_sub64(r.bytes, prev_size), new_size)
+            }
+        }
+    } else {
+        if old_idx == 0u16 {
+            tbl.default_frees = std.u32.wrapping_add(tbl.default_frees, 1u32)
+            tbl.default_bytes = sat_sub64(tbl.default_bytes, prev_size)
+        } else if old_idx.to_u64() <= nrecs {
+            let r = tbl.records[old_idx.to_u64() - 1u64]
+            tbl.records[old_idx.to_u64() - 1u64] = HeapLabelRec {
+                name_va: r.name_va
+                allocs: r.allocs
+                frees: std.u32.wrapping_add(r.frees, 1u32)
+                bytes: sat_sub64(r.bytes, prev_size)
+            }
+        }
+        if new_idx == 0u16 {
+            tbl.default_allocs = std.u32.wrapping_add(tbl.default_allocs, 1u32)
+            tbl.default_bytes = sat_add64(tbl.default_bytes, new_size)
+        } else {
+            let r = tbl.records[new_idx.to_u64() - 1u64]
+            tbl.records[new_idx.to_u64() - 1u64] = HeapLabelRec {
+                name_va: r.name_va
+                allocs: std.u32.wrapping_add(r.allocs, 1u32)
+                frees: r.frees
+                bytes: sat_add64(r.bytes, new_size)
+            }
+        }
+    }
+    tbl.blocks.insert(new_ptr, (new_idx, new_size))
+    st.heap_ext.tables.insert(handle, move tbl)
+}
+
+/// Record a private-heap free for heap tag accounting.
+pub fn heap_ext_on_free(mut st: NtdllCState, handle: u64, ptr: u64) needs { NtdllCHost } {
+    if ptr == 0u64 || (NtdllCHost.process_heap() != 0u64 && handle == NtdllCHost.process_heap()) {
+        return
+    }
+    let .Some(tbl_val) = st.heap_ext.tables.remove(handle) else { return }
+    let tbl = tbl_val
+    if tbl.blocks.remove(ptr) is .Some((idx, size)) {
+        if idx == 0u16 {
+            tbl.default_frees = std.u32.wrapping_add(tbl.default_frees, 1u32)
+            tbl.default_bytes = sat_sub64(tbl.default_bytes, size)
+        } else if idx.to_u64() <= tbl.records.len() {
+            let r = tbl.records[idx.to_u64() - 1u64]
+            tbl.records[idx.to_u64() - 1u64] = HeapLabelRec {
+                name_va: r.name_va
+                allocs: r.allocs
+                frees: std.u32.wrapping_add(r.frees, 1u32)
+                bytes: sat_sub64(r.bytes, size)
+            }
+        }
+    }
+    st.heap_ext.tables.insert(handle, move tbl)
+}
+
+/// Purge tag definitions when a private heap is destroyed.
+pub fn heap_ext_on_destroy(mut st: NtdllCState, handle: u64) needs { NtdllCHost } {
+    if NtdllCHost.process_heap() != 0u64 && handle == NtdllCHost.process_heap() { return }
+    let _ = st.heap_ext.tables.remove(handle)
+}
+
+priv fn heap_ext_is_valid(handle: u64) -> bool needs { NtdllCHost } {
+    if handle == 0u64 { return false }
+    NtdllCHost.heap_is_valid(handle) || (NtdllCHost.process_heap() != 0u64 && handle == NtdllCHost.process_heap())
+}
+
+pub fn rtl_create_tag_heap(
+    mut st: NtdllCState,
+    handle: u64,
+    _flags: u32,
+    prefix_va: u64,
+    names_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !heap_ext_is_valid(handle) || names_va == 0u64 { return 0u32 }
+    let raw_prefix: Vec<u16> = if prefix_va == 0u64 {
+        []
+    } else {
+        match rd_wide_z_checked(prefix_va, 256u64) {
+            .Ok(v) => v
+            .Err(_) => return 0u32
+        }
+    }
+    let raw_names: Vec<Vec<u16>> = []
+    let cursor = names_va
+    while raw_names.len() < MAX_LABELS_PER_CALL {
+        let item = match rd_wide_z_checked(cursor, 256u64) {
+            .Ok(v) => v
+            .Err(_) => return 0u32
+        }
+        if item.is_empty() { break }
+        let .Some(next) = checked_add64(cursor, (item.len() + 1u64) * 2u64) else { return 0u32 }
+        cursor = next
+        raw_names.push(move item)
+    }
+    if raw_names.is_empty() { return 0u32 }
+
+    let reset = false
+    let start_idx: u64 = 0u64
+    let first_trimmed: Vec<u16> = []
+    if raw_names[0u64][0u64] == 33u16 {
+        reset = true
+        for j in 1u64..raw_names[0u64].len() { first_trimmed.push(raw_names[0u64][j]) }
+        if first_trimmed.is_empty() {
+            let tbl = st.heap_ext.tables.remove(handle) ?? heap_ext_empty_table()
+            tbl.records = []
+            let kept: Map<u64, (u16, u64)> = Map.new()
+            for bk in tbl.blocks.keys_view() {
+                if tbl.blocks.lookup(bk) is .Some((t, sz)) {
+                    if t == 0u16 { kept.insert(bk, (t, sz)) }
+                }
+            }
+            tbl.blocks = move kept
+            st.heap_ext.tables.insert(handle, move tbl)
+            return 0u32
+        }
+        raw_names[0u64] = move first_trimmed
+    }
+    let tbl = st.heap_ext.tables.remove(handle) ?? heap_ext_empty_table()
+    if reset {
+        tbl.records = []
+        let kept: Map<u64, (u16, u64)> = Map.new()
+        for bk in tbl.blocks.keys_view() {
+            if tbl.blocks.lookup(bk) is .Some((t, sz)) {
+                if t == 0u16 { kept.insert(bk, (t, sz)) }
+            }
+        }
+        tbl.blocks = move kept
+    }
+    let first_index = tbl.records.len() + 1u64
+    if first_index + (raw_names.len() - start_idx) - 1u64 > HEAP_MAX_LABEL_INDEX.to_u64() {
+        st.heap_ext.tables.insert(handle, move tbl)
+        return 0u32
+    }
+    for i in start_idx..raw_names.len() {
+        let nm_u: Vec<u16> = []
+        for u in raw_prefix {
+            if nm_u.len() >= MAX_LABEL_CHARS { break }
+            nm_u.push(u)
+        }
+        for u in raw_names[i] {
+            if nm_u.len() >= MAX_LABEL_CHARS { break }
+            nm_u.push(u)
+        }
+        nm_u.push(0u16)
+        let nva = heap_alloc_local_only(mut st, nm_u.len() * 2u64, false)
+        if nva == 0u64 {
+            st.heap_ext.tables.insert(handle, move tbl)
+            return 0u32
+        }
+        let raw_b = u16_slice_to_le_bytes(nm_u.view_of())
+        wr_bytes_raw(nva, raw_b.view_of())
+        tbl.records.push(HeapLabelRec { name_va: nva, allocs: 0u32, frees: 0u32, bytes: 0u64 })
+    }
+    st.heap_ext.tables.insert(handle, move tbl)
+    first_index.to_u32() << HEAP_LABEL_SHIFT
+}
+
+priv fn heap_ext_empty_name_va(mut st: NtdllCState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.heap_ext.empty_name_va == 0u64 {
+        let p = heap_alloc_local_only(mut st, 2u64, true)
+        st.heap_ext.empty_name_va = p
+    }
+    st.heap_ext.empty_name_va
+}
+
+pub fn rtl_query_tag_heap(
+    mut st: NtdllCState,
+    handle: u64,
+    _flags: u32,
+    tag_index: u16,
+    reset_counters: u8,
+    info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !heap_ext_is_valid(handle) { return 0u64 }
+    if info_va != 0u64 && !probe_write(info_va, 16u64) { return 0u64 }
+    let proc_h = NtdllCHost.process_heap()
+    if tag_index == 0u16 {
+        let empty = heap_ext_empty_name_va(mut st)
+        if proc_h != 0u64 && handle == proc_h {
+            if info_va != 0u64 {
+                let alloc_b = if NtdllCHost.heap_summary(handle, 0u32) is .Some(s) { s.allocated } else { 0u64 }
+                wr_u32_raw(info_va, 0u32)
+                wr_u32_raw(info_va + 4u64, 0u32)
+                wr_u64_raw(info_va + 8u64, alloc_b)
+            }
+            return empty
+        }
+        let (allocs, frees, bytes): (u32, u32, u64) = if st.heap_ext.tables.remove(handle) is .Some(tbl_val) {
+            let tbl = tbl_val
+            let snap = (tbl.default_allocs, tbl.default_frees, tbl.default_bytes)
+            if reset_counters != 0u8 {
+                tbl.default_allocs = 0u32
+                tbl.default_frees = 0u32
+                tbl.default_bytes = 0u64
+            }
+            st.heap_ext.tables.insert(handle, move tbl)
+            snap
+        } else {
+            (0u32, 0u32, 0u64)
+        }
+        if info_va != 0u64 {
+            wr_u32_raw(info_va, allocs)
+            wr_u32_raw(info_va + 4u64, frees)
+            wr_u64_raw(info_va + 8u64, bytes)
+        }
+        return empty
+    }
+    let .Some(tbl_val) = st.heap_ext.tables.remove(handle) else { return 0u64 }
+    let tbl = tbl_val
+    let idx = tag_index.to_u64() - 1u64
+    if idx >= tbl.records.len() {
+        st.heap_ext.tables.insert(handle, move tbl)
+        return 0u64
+    }
+    let rec = tbl.records[idx]
+    if info_va != 0u64 {
+        wr_u32_raw(info_va, rec.allocs)
+        wr_u32_raw(info_va + 4u64, rec.frees)
+        wr_u64_raw(info_va + 8u64, rec.bytes)
+    }
+    if reset_counters != 0u8 {
+        tbl.records[idx] = HeapLabelRec { name_va: rec.name_va, allocs: 0u32, frees: 0u32, bytes: 0u64 }
+    }
+    st.heap_ext.tables.insert(handle, move tbl)
+    rec.name_va
+}
+
+priv fn heap_ext_free_usage_chain(mut st: NtdllCState, head: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if head == 0u64 { return }
+    if st.heap_ext.usage_buffers.remove(head).is_some() {
+        let _ = heap_free_bytes(mut st, head)
+    }
+}
+
+pub fn rtl_usage_heap(
+    mut st: NtdllCState,
+    handle: u64,
+    flags: u32,
+    usage_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if usage_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !probe_write(usage_va, RTL_HEAP_USAGE_SIZE) { return STATUS_ACCESS_VIOLATION }
+    if rd_u32_raw(usage_va).to_u64() != RTL_HEAP_USAGE_SIZE { return STATUS_INVALID_PARAMETER }
+    if !heap_ext_is_valid(handle) { return STATUS_INVALID_HANDLE }
+    if (flags & HEAP_USAGE_FREE_BUFFER) != 0u32 {
+        let existing = rd_u64_raw(usage_va + 40u64)
+        heap_ext_free_usage_chain(mut st, existing)
+        wr_u64_raw(usage_va + 40u64, 0u64)
+        wr_u64_raw(usage_va + 48u64, 0u64)
+        wr_u64_raw(usage_va + 56u64, 0u64)
+        return STATUS_SUCCESS
+    }
+    let .Some(sum) = NtdllCHost.heap_summary(handle, flags & HEAP_NO_SERIALIZE_FLAG) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let prior = rd_u64_raw(usage_va + 40u64)
+    heap_ext_free_usage_chain(mut st, prior)
+    wr_u64_raw(usage_va + 40u64, 0u64)
+    let head: u64 = 0u64
+    let proc_h = NtdllCHost.process_heap()
+    if (flags & HEAP_USAGE_ALLOCATED_BLOCKS) != 0u32 && handle != proc_h {
+        let blocks = NtdllCHost.heap_walk_blocks(handle)
+        if !blocks.is_empty() {
+            let .Some(total_b) = checked_mul64(blocks.len(), RTL_HEAP_USAGE_ENTRY_SIZE) else {
+                return STATUS_NO_MEMORY
+            }
+            let raw = heap_alloc_bytes(mut st, total_b, true)
+            if raw == 0u64 { return STATUS_NO_MEMORY }
+            for i in 0u64..blocks.len() {
+                let blk = blocks[i]
+                let next = if i + 1u64 < blocks.len() {
+                    raw + (i + 1u64) * RTL_HEAP_USAGE_ENTRY_SIZE
+                } else {
+                    0u64
+                }
+                let t_idx: u16 = if st.heap_ext.tables.get_view(handle) is .Some(t) {
+                    if t.blocks.lookup(blk.addr) is .Some((ti, _)) { ti } else { 0u16 }
+                } else {
+                    0u16
+                }
+                let e_va = raw + i * RTL_HEAP_USAGE_ENTRY_SIZE
+                wr_u64_raw(e_va, next)
+                wr_u64_raw(e_va + 8u64, blk.addr)
+                wr_u64_raw(e_va + 16u64, blk.size)
+                wr_u16_raw(e_va + 24u64, 0u16)
+                wr_u16_raw(e_va + 26u64, t_idx)
+            }
+            head = raw
+            st.heap_ext.usage_buffers.insert(raw, blocks.len())
+        }
+    }
+    wr_u64_raw(usage_va + 8u64, sum.allocated)
+    wr_u64_raw(usage_va + 16u64, sum.committed)
+    wr_u64_raw(usage_va + 24u64, sum.committed)
+    wr_u64_raw(usage_va + 32u64, sum.committed)
+    wr_u64_raw(usage_va + 40u64, head)
+    wr_u64_raw(usage_va + 48u64, 0u64)
+    wr_u64_raw(usage_va + 56u64, 0u64)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_zero_heap(handle: u64, flags: u32) -> u8 needs { NtdllCHost } {
+    if handle == 0u64 { return 0u8 }
+    let proc_h = NtdllCHost.process_heap()
+    if proc_h != 0u64 && handle == proc_h { return 1u8 }
+    match NtdllCHost.heap_zero_check(handle, flags & HEAP_NO_SERIALIZE_FLAG) {
+        .Some(ok) => if ok { 1u8 } else { 0u8 }
+        .None => 0u8
+    }
+}

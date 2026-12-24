@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/rtl_locale.rs (Wine 12.0-rc2
+// dlls/ntdll/locale.c, Copyright 2004, 2019 Alexandre Julliard).
+
+/// Native locale names, preferred UI languages (keyed by guest TID with zero
+/// new TLS slots), resource language search order, Unicode normalization, and
+/// IDN/Punycode conversions (15 exports).
+namespace win32_ntdll_c
+
+priv const MUI_LANGUAGE_ID: u32 = 4u32
+priv const MUI_LANGUAGE_NAME: u32 = 8u32
+priv const MUI_MERGE_SYSTEM: u32 = 0x10u32
+priv const MUI_MERGE_USER: u32 = 0x20u32
+priv const MUI_THREAD_LANGUAGES: u32 = 0x40u32
+priv const MUI_MACHINE_SETTINGS: u32 = 0x400u32
+priv const MAX_PREF_LANGUAGES: u64 = 5u64
+
+/// Owned process- and thread-local preferred UI language lists.
+pub struct LocalePrefState {
+    pub process_prefs: Vec<HostLocale>
+    pub thread_prefs: Map<u64, Vec<HostLocale>>
+}
+
+pub fn locale_pref_state_new() -> LocalePrefState {
+    LocalePrefState {
+        process_prefs: []
+        thread_prefs: Map.new()
+    }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+priv fn is_neutral_locale(loc: HostLocale) -> bool {
+    if loc.invariant { return false }
+    let parts = loc.bcp47.split("-")
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p.len() == 2u64 || (p.len() == 3u64 && is_ascii_digits(p)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn locale_by_id(id: u32) -> Option<HostLocale> needs { NtdllCHost } {
+    if id == 0u32 || id == 0x1000u32 || id > 0x000F_FFFFu32 { return .None }
+    if id == 0x1400u32 { return NtdllCHost.resolve_lcid(0x0400u32) }
+    if id == 9u32 { return NtdllCHost.resolve_locale_tag("en") }
+    NtdllCHost.resolve_lcid(id)
+}
+
+priv fn locale_by_name(units: [u16]) -> Option<HostLocale> needs { NtdllCHost } {
+    let .Some(tag) = decode_utf16_units_strict(units) else { return .None }
+    if tag.trim() != tag || tag.starts_with("!") { return .None }
+    NtdllCHost.resolve_locale_tag(tag)
+}
+
+pub fn rtl_is_valid_locale_name(name_va: u64, flags: u32) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if name_va == 0u64 { return 0u8 }
+    let units = rd_wide_z_trunc(name_va, DEFAULT_MAX_STR_LEN)
+    let .Some(loc) = locale_by_name(units.view_of()) else { return 0u8 }
+    if (flags & 2u32) != 0u32 || !is_neutral_locale(loc) { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_locale_name_to_lcid(
+    name_va: u64,
+    id_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if name_va == 0u64 { return STATUS_INVALID_PARAMETER_1 }
+    let units = rd_wide_z_trunc(name_va, DEFAULT_MAX_STR_LEN)
+    let .Some(loc) = locale_by_name(units.view_of()) else { return STATUS_INVALID_PARAMETER_1 }
+    if (flags & 2u32) == 0u32 && is_neutral_locale(loc) { return STATUS_INVALID_PARAMETER_1 }
+    if id_va == 0u64 { return STATUS_INVALID_PARAMETER_2 }
+    if !wr_u32_checked(id_va, loc.lcid) { return STATUS_ACCESS_VIOLATION }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_lcid_to_locale_name(
+    mut st: NtdllCState,
+    id: u32,
+    out_va: u64,
+    flags: u32,
+    allocate: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if out_va == 0u64 { return STATUS_INVALID_PARAMETER_2 }
+    let .Some(loc) = locale_by_id(id) else { return STATUS_INVALID_PARAMETER_1 }
+    if (flags & 2u32) == 0u32 && is_neutral_locale(loc) { return STATUS_INVALID_PARAMETER_1 }
+    let wide = encode_utf16le_z(loc.bcp47)
+    let needed = wide.len().to_u16()
+    let .Some(desc) = rd_unicode_desc(out_va) else { return STATUS_ACCESS_VIOLATION }
+    let buf_va = if (allocate & 0xFFu32) != 0u32 {
+        let p = heap_alloc_bytes(mut st, needed.to_u64(), false)
+        if p == 0u64 { return STATUS_NO_MEMORY }
+        if !wr_u64_checked(out_va + 8u64, p) || !wr_u16_checked(out_va + 2u64, needed) {
+            let _ = heap_free_bytes(mut st, p)
+            return STATUS_ACCESS_VIOLATION
+        }
+        p
+    } else {
+        if desc.max < needed { return STATUS_BUFFER_TOO_SMALL }
+        if desc.buf == 0u64 { return STATUS_INVALID_PARAMETER_2 }
+        desc.buf
+    }
+    if !wr_bytes_checked(buf_va, wide.view_of()) || !wr_u16_checked(out_va, needed - 2u16) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+priv fn normalize_status(error: u32) -> u32 {
+    match error {
+        0u32 => STATUS_SUCCESS
+        122u32 => STATUS_BUFFER_TOO_SMALL
+        8u32 => STATUS_NO_MEMORY
+        50u32 => STATUS_NOT_SUPPORTED
+        1113u32 => STATUS_NO_UNICODE_TRANSLATION
+        123u32 => STATUS_INVALID_IDN_NORMALIZATION
+        _ => STATUS_INVALID_PARAMETER
+    }
+}
+
+priv fn check_norm_form(form: u32) -> u32 {
+    match form {
+        1u32 | 2u32 | 5u32 | 6u32 => STATUS_SUCCESS
+        0u32 => STATUS_INVALID_PARAMETER
+        13u32 => STATUS_NOT_SUPPORTED
+        _ => STATUS_OBJECT_NAME_NOT_FOUND
+    }
+}
+
+priv fn read_norm_src(src_va: u64, len: i32) -> Result<(Vec<u16>, bool), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if src_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if len < 0i32 {
+        match rd_wide_z_checked(src_va, DEFAULT_MAX_STR_LEN) {
+            .Ok(u) => .Ok((move u, true))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        let n = len.cast_unsigned().to_u64()
+        let .Some(u) = rd_wide_units(src_va, n) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        .Ok((move u, false))
+    }
+}
+
+priv fn map_host_err_norm(e: HostError) -> u32 {
+    match e {
+        .Unavailable => STATUS_NOT_SUPPORTED
+        .Win32(c) => normalize_status(c)
+        .NtStatus(s) => s
+    }
+}
+
+pub fn rtl_is_normalized_string(
+    form: u32,
+    src_va: u64,
+    len: i32,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let fs = check_norm_form(form)
+    if fs != STATUS_SUCCESS { return fs }
+    if result_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = get_last_error()
+    let status = match read_norm_src(src_va, len) {
+        .Err(e) => e
+        .Ok((src, nul_term)) => {
+            match try NtdllCHost.is_normalized_string(form.cast_signed(), src.view_of(), nul_term) {
+                .Ok(res) => {
+                    if res.err == 0u32 {
+                        if !wr_u8_checked(result_va, if res.ret != 0i32 { 1u8 } else { 0u8 }) {
+                            set_last_error(saved)
+                            return STATUS_ACCESS_VIOLATION
+                        }
+                    }
+                    normalize_status(res.err)
+                }
+                .Err(e) => map_host_err_norm(e)
+            }
+        }
+    }
+    set_last_error(saved)
+    status
+}
+
+pub fn rtl_normalize_string(
+    form: u32,
+    src_va: u64,
+    len: i32,
+    dst_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let fs = check_norm_form(form)
+    if fs != STATUS_SUCCESS { return fs }
+    if length_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(cap) = rd_i32_checked(length_va) else { return STATUS_ACCESS_VIOLATION }
+    if cap < 0i32 || (cap != 0i32 && dst_va == 0u64) { return STATUS_INVALID_PARAMETER }
+    let saved = get_last_error()
+    let status = match read_norm_src(src_va, len) {
+        .Err(e) => e
+        .Ok((src, nul_term)) => {
+            match try NtdllCHost.normalize_string(form.cast_signed(), src.view_of(), nul_term, cap) {
+                .Ok((out_units, res)) => {
+                    let st_code = normalize_status(res.err)
+                    let abs_ret = if res.ret == std.i32.MIN {
+                        std.i32.MAX
+                    } else if res.ret < 0i32 {
+                        0i32 - res.ret
+                    } else {
+                        res.ret
+                    }
+                    if st_code == STATUS_SUCCESS && cap > 0i32 && !out_units.is_empty() {
+                        let raw = u16_slice_to_le_bytes(out_units.view_of())
+                        if raw.len() > cap.cast_unsigned().to_u64() * 2u64 {
+                            set_last_error(saved)
+                            return STATUS_BUFFER_TOO_SMALL
+                        }
+                        if !wr_bytes_checked(dst_va, raw.view_of()) {
+                            set_last_error(saved)
+                            return STATUS_ACCESS_VIOLATION
+                        }
+                    }
+                    if st_code == STATUS_SUCCESS || st_code == STATUS_BUFFER_TOO_SMALL || st_code == STATUS_NO_UNICODE_TRANSLATION {
+                        if !wr_u32_checked(length_va, abs_ret.cast_unsigned()) {
+                            set_last_error(saved)
+                            return STATUS_ACCESS_VIOLATION
+                        }
+                    }
+                    st_code
+                }
+                .Err(e) => map_host_err_norm(e)
+            }
+        }
+    }
+    set_last_error(saved)
+    status
+}
+
+/// `op`: `0` = Ascii, `1` = Unicode, `2` = Nameprep.
+pub fn rtl_idn_convert(
+    op: u32,
+    flags: u32,
+    src_va: u64,
+    len: i32,
+    dst_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if (flags & (3u32 ^ 0xFFFF_FFFFu32)) != 0u32 || length_va == 0u64 || src_va == 0u64 || len < -1i32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(cap) = rd_i32_checked(length_va) else { return STATUS_ACCESS_VIOLATION }
+    if cap < 0i32 || (cap > 0i32 && dst_va == 0u64) { return STATUS_INVALID_PARAMETER }
+    let data: Vec<u16> = []
+    let n: u64 = 0u64
+    let terminated = false
+    let limit = if len == -1i32 { 257u64 } else { len.cast_unsigned().to_u64() }
+    while len == -1i32 || n < limit {
+        let .Some(ch) = rd_u16_checked(src_va + n * 2u64) else { return STATUS_ACCESS_VIOLATION }
+        if ch == 0u16 {
+            if len != -1i32 && (n + 1u64) != limit {
+                return STATUS_INVALID_IDN_NORMALIZATION
+            }
+            terminated = true
+            break
+        }
+        if n == 256u64 { return STATUS_INVALID_IDN_NORMALIZATION }
+        data.push(ch)
+        n += 1u64
+    }
+    let term_n: u64 = if terminated { 1u64 } else { 0u64 }
+    if n == 0u64 || (n + term_n) > 256u64 { return STATUS_INVALID_IDN_NORMALIZATION }
+
+    let saved = get_last_error()
+    let call_res = try NtdllCHost.idn_convert(op, flags, data.view_of())
+    set_last_error(saved)
+    match call_res {
+        .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(s)) => s
+        .Err(.Win32(_)) => STATUS_INVALID_IDN_NORMALIZATION
+        .Ok((converted, res)) => {
+            if res.err != 0u32 || res.ret <= 0i32 { return STATUS_INVALID_IDN_NORMALIZATION }
+            let written = res.ret.cast_unsigned().to_u64()
+            let needed = written + term_n
+            if needed > 256u64 || converted.len() < written {
+                return STATUS_INVALID_IDN_NORMALIZATION
+            }
+            let out = Vec.with_capacity(needed)
+            let all_ascii = op != 1u32 && written == n
+            if all_ascii {
+                for i in 0u64..n {
+                    let u = data[i]
+                    if u < 32u16 || u >= 127u16 {
+                        all_ascii = false
+                        break
+                    }
+                }
+            }
+            if all_ascii {
+                for i in 0u64..n { out.push(data[i]) }
+            } else {
+                for i in 0u64..written { out.push(converted[i]) }
+            }
+            if terminated { out.push(0u16) }
+            if !wr_u32_checked(length_va, needed.to_u32()) { return STATUS_ACCESS_VIOLATION }
+            if cap == 0i32 { return STATUS_SUCCESS }
+            if cap.cast_unsigned().to_u64() < needed { return STATUS_BUFFER_TOO_SMALL }
+            let raw = u16_slice_to_le_bytes(out.view_of())
+            if !wr_bytes_checked(dst_va, raw.view_of()) { return STATUS_ACCESS_VIOLATION }
+            STATUS_SUCCESS
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preferred UI languages & resource language order
+// ---------------------------------------------------------------------------
+
+priv fn clone_locale(loc: HostLocale) -> HostLocale {
+    HostLocale { lcid: loc.lcid, bcp47: loc.bcp47.clone(), invariant: loc.invariant }
+}
+
+priv fn append_unique_locale(mut list: Vec<HostLocale>, loc: HostLocale) {
+    for i in 0u64..list.len() {
+        if eq_ascii_icase(list[i].bcp47, loc.bcp47) { return }
+    }
+    list.push(clone_locale(loc))
+}
+
+priv fn merge_locales(mut list: Vec<HostLocale>, items: Vec<HostLocale>, parents: bool) needs { NtdllCHost } {
+    for i in 0u64..items.len() {
+        append_unique_locale(mut list, items[i])
+        if parents {
+            let tag = items[i].bcp47.clone()
+            while true {
+                let .Some(dash) = str_rfind_byte(tag, 45u8) else { break }
+                let parent = str_slice_copy(tag, 0u64, dash)
+                if NtdllCHost.resolve_locale_tag(parent) is .Some(ploc) {
+                    append_unique_locale(mut list, ploc)
+                }
+                tag = move parent
+            }
+        }
+    }
+}
+
+priv fn clone_locale_vec(src: [HostLocale]) -> Vec<HostLocale> {
+    let out: Vec<HostLocale> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(clone_locale(src[i]))
+    }
+    out
+}
+
+priv fn vec_contains_u16(v: [u16], needle: u16) -> bool {
+    for u in v {
+        if u == needle { return true }
+    }
+    false
+}
+
+/// Resource lookup language order matching `ntdll/rtl_locale.rs::resource_language_order`.
+pub fn rtl_resource_language_order(
+    st: NtdllCState,
+    tid: u64,
+    lcid: u32,
+) -> Vec<u16> needs { NtdllCHost } {
+    let id = (lcid & 0xFFFFu32).to_u16()
+    let primary = id & 0x03FFu16
+    let merged: Vec<HostLocale> = []
+    let order: Vec<u16> = []
+    if primary != 0u16 {
+        order.push(id)
+        if locale_by_id(lcid) is .Some(sel) {
+            let one: Vec<HostLocale> = [move sel]
+            merge_locales(mut merged, one, true)
+        }
+    } else {
+        order.push(0u16)
+        if st.locale.thread_prefs.get_view(tid) is .Some(tp) {
+            merge_locales(mut merged, clone_locale_vec(tp.view_of()), true)
+        }
+        merge_locales(mut merged, clone_locale_vec(st.locale.process_prefs.view_of()), true)
+        let def_id: u32 = if (id >> 10u16) == 2u16 { 0x0800u32 } else { 0x0400u32 }
+        if NtdllCHost.resolve_lcid(def_id) is .Some(dloc) {
+            let one: Vec<HostLocale> = [move dloc]
+            merge_locales(mut merged, one, true)
+        }
+    }
+    for i in 0u64..merged.len() {
+        let lang = (merged[i].lcid & 0xFFFFu32).to_u16()
+        if lang != 0u16 && !vec_contains_u16(order.view_of(), lang) {
+            order.push(lang)
+        }
+    }
+    if primary != 0u16 {
+        if order.len() == 1u64 && primary != id {
+            order.push(primary)
+        }
+        order.push(0u16)
+    } else if !vec_contains_u16(order.view_of(), 0x0409u16) {
+        order.push(0x0409u16)
+    }
+    order
+}
+
+priv fn set_preferred(
+    mut st: NtdllCState,
+    thread: bool,
+    flags: u32,
+    buf_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let langs: Vec<HostLocale> = []
+    if buf_va != 0u64 {
+        let .Some(first) = rd_u16_checked(buf_va) else { return STATUS_ACCESS_VIOLATION }
+        if first != 0u16 {
+            let p = buf_va
+            while langs.len() < MAX_PREF_LANGUAGES {
+                let .Some(c) = rd_u16_checked(p) else { return STATUS_ACCESS_VIOLATION }
+                if c == 0u16 { break }
+                let item = rd_wide_z_trunc(p, DEFAULT_MAX_STR_LEN)
+                p = p + (item.len() + 1u64) * 2u64
+                let loc_opt: Option<HostLocale> = if (flags & MUI_LANGUAGE_ID) != 0u32 {
+                    match decode_utf16_units_strict(item.view_of()) {
+                        .Some(s) => match parse_hex_u32(s) {
+                            .Some(id) => locale_by_id(id)
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    locale_by_name(item.view_of())
+                }
+                if loc_opt is .Some(loc) {
+                    append_unique_locale(mut langs, loc)
+                }
+            }
+            if langs.is_empty() { return STATUS_UNSUCCESSFUL }
+            if count_va != 0u64 {
+                if !wr_u32_checked(count_va, langs.len().to_u32()) { return STATUS_ACCESS_VIOLATION }
+            }
+        }
+    }
+    if thread {
+        let tid = current_tid()
+        st.locale.thread_prefs.insert(tid, move langs)
+    } else {
+        st.locale.process_prefs = move langs
+    }
+    STATUS_SUCCESS
+}
+
+priv fn get_preferred(
+    items: [HostLocale],
+    flags: u32,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if size_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(cap) = rd_u32_checked(size_va) else { return STATUS_ACCESS_VIOLATION }
+    if cap != 0u32 && buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let data: Vec<u16> = []
+    for i in 0u64..items.len() {
+        let text = if (flags & MUI_LANGUAGE_ID) != 0u32 {
+            format_hex4_upper((items[i].lcid & 0xFFFFu32).to_u16())
+        } else {
+            items[i].bcp47.clone()
+        }
+        let units = encode_utf16_units_z(text)
+        for u in units { data.push(u) }
+    }
+    if data.is_empty() { data.push(0u16) }
+    data.push(0u16)
+    if !wr_u32_checked(size_va, data.len().to_u32()) { return STATUS_ACCESS_VIOLATION }
+    if buf_va != 0u64 {
+        if cap.to_u64() < data.len() { return STATUS_BUFFER_TOO_SMALL }
+        let raw = u16_slice_to_le_bytes(data.view_of())
+        if !wr_bytes_checked(buf_va, raw.view_of()) { return STATUS_ACCESS_VIOLATION }
+    }
+    if count_va != 0u64 {
+        if !wr_u32_checked(count_va, items.len().to_u32()) { return STATUS_ACCESS_VIOLATION }
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_set_process_preferred_ui_languages(
+    mut st: NtdllCState,
+    flags: u32,
+    buf_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    set_preferred(mut st, false, flags, buf_va, count_va)
+}
+
+pub fn rtl_set_thread_preferred_ui_languages(
+    mut st: NtdllCState,
+    flags: u32,
+    buf_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    set_preferred(mut st, true, flags, buf_va, count_va)
+}
+
+pub fn rtl_get_process_preferred_ui_languages(
+    st: NtdllCState,
+    flags: u32,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    get_preferred(st.locale.process_prefs.view_of(), flags, count_va, buf_va, size_va)
+}
+
+pub fn rtl_get_thread_preferred_ui_languages(
+    st: NtdllCState,
+    flags: u32,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if (flags & (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)) == (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let filter = flags & (MUI_MERGE_SYSTEM | MUI_MERGE_USER | MUI_THREAD_LANGUAGES)
+    let tid = current_tid()
+    let thread_items = if st.locale.thread_prefs.get_view(tid) is .Some(tp) {
+        clone_locale_vec(tp.view_of())
+    } else {
+        []
+    }
+    if filter == MUI_THREAD_LANGUAGES {
+        return get_preferred(thread_items.view_of(), flags, count_va, buf_va, size_va)
+    }
+    if (filter & MUI_THREAD_LANGUAGES) != 0u32 { return STATUS_INVALID_PARAMETER }
+    let parents = (filter & MUI_MERGE_SYSTEM) != 0u32
+    let items: Vec<HostLocale> = []
+    merge_locales(mut items, thread_items, parents)
+    merge_locales(mut items, clone_locale_vec(st.locale.process_prefs.view_of()), parents)
+    if NtdllCHost.resolve_lcid(0x0400u32) is .Some(dloc) {
+        let one: Vec<HostLocale> = [move dloc]
+        merge_locales(mut items, one, true)
+    }
+    get_preferred(items.view_of(), flags, count_va, buf_va, size_va)
+}
+
+pub fn rtl_get_user_preferred_ui_languages(
+    flags: u32,
+    _reserved: u32,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let allowed = MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || flags == allowed {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(dloc) = NtdllCHost.resolve_lcid(0x0400u32) else { return STATUS_UNSUCCESSFUL }
+    let one: Vec<HostLocale> = [move dloc]
+    get_preferred(one.view_of(), flags, count_va, buf_va, size_va)
+}
+
+pub fn rtl_get_system_preferred_ui_languages(
+    flags: u32,
+    _reserved: u32,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let allowed = MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID | MUI_MACHINE_SETTINGS
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32
+        || (flags & (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)) == (MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(dloc) = NtdllCHost.resolve_lcid(0x0800u32) else { return STATUS_UNSUCCESSFUL }
+    let one: Vec<HostLocale> = [move dloc]
+    get_preferred(one.view_of(), flags, count_va, buf_va, size_va)
+}
+
+pub fn rtlp_query_default_ui_language(
+    out_va: u64,
+    system: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let id: u32 = if (system & 0xFFu32) != 0u32 { 0x0800u32 } else { 0x0400u32 }
+    let .Some(dloc) = NtdllCHost.resolve_lcid(id) else { return STATUS_UNSUCCESSFUL }
+    if !wr_u16_checked(out_va, (dloc.lcid & 0xFFFFu32).to_u16()) { return STATUS_ACCESS_VIOLATION }
+    STATUS_SUCCESS
+}

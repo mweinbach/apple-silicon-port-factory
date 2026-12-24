@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and its slice 0x1E submodules
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors;
+// ReactOS sdk/lib/rtl/rxact.c, Copyright 2014 Timo Kreuzer).
+
+/// Sorted export table (`186` canonical `ntdll.dll` exports), `60` paired
+/// `Zw*` syscall alias generator (excluding `NtGetTickCount` and `Ntdll*`),
+/// synthetic token decoders, empty `data_exports()`, and `DllRegistry`
+/// registration for `win32_ntdll_c` (Wave W2 slice `0x1E`).
+namespace win32_ntdll_c
+
+/// Number of distinct canonical `ntdll.dll` exports owned by slice `0x1E`.
+pub const EXPORT_COUNT: u64 = 186u64
+/// Number of `Zw*` syscall aliases sharing the exact `FnPtr` token VA of their `Nt*` twin.
+/// Excludes `NtGetTickCount` (non-syscall helper) and `Ntdll{DefWindowProc,DialogWndProc}_{A,W}`.
+pub const ZW_ALIAS_COUNT: u64 = 60u64
+/// Exclusive upper bound of the canonical export token range (`DISPATCH_BASE + 186 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of `.DataPtr` exports owned by slice `0x1E` (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Strictly ASCII-sorted canonical export names owned by `win32_ntdll_c` (`0x1E`).
+pub const EXPORT_NAMES: [str; 186] = [
+    "LdrSetDllManifestProber",
+    "NtAcceptConnectPort",
+    "NtAllocateReserveObject",
+    "NtAllocateUuids",
+    "NtAlpcAcceptConnectPort",
+    "NtAlpcConnectPort",
+    "NtAlpcCreatePort",
+    "NtAlpcDisconnectPort",
+    "NtAlpcImpersonateClientOfPort",
+    "NtAlpcSendWaitReceivePort",
+    "NtAssignProcessToJobObject",
+    "NtCallbackReturn",
+    "NtCompleteConnectPort",
+    "NtConnectPort",
+    "NtCreateDirectoryObject",
+    "NtCreateIoCompletion",
+    "NtCreateJobObject",
+    "NtCreatePort",
+    "NtCreateProcessEx",
+    "NtCreateSymbolicLinkObject",
+    "NtCreateThread",
+    "NtEnumerateValueKey",
+    "NtGetNlsSectionPtr",
+    "NtGetTickCount",
+    "NtImpersonateClientOfPort",
+    "NtInitializeNlsFiles",
+    "NtIsProcessInJob",
+    "NtListenPort",
+    "NtLockFile",
+    "NtMakePermanentObject",
+    "NtMakeTemporaryObject",
+    "NtOpenDirectoryObject",
+    "NtOpenIoCompletion",
+    "NtOpenJobObject",
+    "NtOpenPrivateNamespace",
+    "NtOpenSymbolicLinkObject",
+    "NtQueryDirectoryObject",
+    "NtQueryEaFile",
+    "NtQueryInformationJobObject",
+    "NtQueryMultipleValueKey",
+    "NtQuerySymbolicLinkObject",
+    "NtQueryValueKey",
+    "NtQueryVolumeInformationFile",
+    "NtQueryWnfStateData",
+    "NtReadRequestData",
+    "NtRegisterThreadTerminatePort",
+    "NtRemoveIoCompletionEx",
+    "NtReplyPort",
+    "NtReplyWaitReceivePort",
+    "NtReplyWaitReceivePortEx",
+    "NtRequestWaitReplyPort",
+    "NtSecureConnectPort",
+    "NtSetDefaultLocale",
+    "NtSetDefaultUILanguage",
+    "NtSetEaFile",
+    "NtSetInformationJobObject",
+    "NtSetIoCompletion",
+    "NtSetIoCompletionEx",
+    "NtSetVolumeInformationFile",
+    "NtTerminateJobObject",
+    "NtUnlockFile",
+    "NtWriteRequestData",
+    "NtdllDefWindowProc_A",
+    "NtdllDefWindowProc_W",
+    "NtdllDialogWndProc_A",
+    "NtdllDialogWndProc_W",
+    "RtlAbortRXact",
+    "RtlAcquirePebLock",
+    "RtlAddActionToRXact",
+    "RtlAddAttributeActionToRXact",
+    "RtlApplyRXact",
+    "RtlApplyRXactNoFlush",
+    "RtlBarrier",
+    "RtlConsoleMultiByteToUnicodeN",
+    "RtlCopyContext",
+    "RtlCopyExtendedContext",
+    "RtlCreateEnvironment",
+    "RtlCreateProcessParameters",
+    "RtlCreateProcessParametersEx",
+    "RtlCreateQueryDebugBuffer",
+    "RtlCreateTagHeap",
+    "RtlCreateUserStack",
+    "RtlCreateUserThread",
+    "RtlCutoverTimeToSystemTime",
+    "RtlDeNormalizeProcessParams",
+    "RtlDeleteBarrier",
+    "RtlDestroyEnvironment",
+    "RtlDestroyProcessParameters",
+    "RtlDestroyQueryDebugBuffer",
+    "RtlExpandEnvironmentStrings",
+    "RtlExpandEnvironmentStrings_U",
+    "RtlFirstEntrySList",
+    "RtlFreeUserStack",
+    "RtlGenerate8dot3Name",
+    "RtlGetEnabledExtendedFeatures",
+    "RtlGetExtendedContextLength",
+    "RtlGetExtendedContextLength2",
+    "RtlGetExtendedFeaturesMask",
+    "RtlGetLocaleFileMappingAddress",
+    "RtlGetProcessPreferredUILanguages",
+    "RtlGetSystemPreferredUILanguages",
+    "RtlGetSystemTimePrecise",
+    "RtlGetThreadPreferredUILanguages",
+    "RtlGetUserPreferredUILanguages",
+    "RtlIdnToAscii",
+    "RtlIdnToNameprepUnicode",
+    "RtlIdnToUnicode",
+    "RtlInitBarrier",
+    "RtlInitializeConditionVariable",
+    "RtlInitializeContext",
+    "RtlInitializeExtendedContext",
+    "RtlInitializeExtendedContext2",
+    "RtlInitializeNtUserPfn",
+    "RtlInitializeRXact",
+    "RtlInitializeSListHead",
+    "RtlInterlockedFlushSList",
+    "RtlInterlockedPopEntrySList",
+    "RtlInterlockedPushEntrySList",
+    "RtlInterlockedPushListSList",
+    "RtlInterlockedPushListSListEx",
+    "RtlIsCriticalSectionLocked",
+    "RtlIsNormalizedString",
+    "RtlIsValidLocaleName",
+    "RtlLcidToLocaleName",
+    "RtlLocalTimeToSystemTime",
+    "RtlLocaleNameToLcid",
+    "RtlLocateExtendedFeature",
+    "RtlLocateExtendedFeature2",
+    "RtlLocateLegacyContext",
+    "RtlNormalizeProcessParams",
+    "RtlNormalizeString",
+    "RtlQueryDepthSList",
+    "RtlQueryDynamicTimeZoneInformation",
+    "RtlQueryEnvironmentVariable",
+    "RtlQueryEnvironmentVariable_U",
+    "RtlQueryProcessDebugInformation",
+    "RtlQueryProcessHeapInformation",
+    "RtlQueryProcessLockInformation",
+    "RtlQueryRegistryValues",
+    "RtlQueryRegistryValuesEx",
+    "RtlQueryTagHeap",
+    "RtlQueryTimeZoneInformation",
+    "RtlQueryUnbiasedInterruptTime",
+    "RtlReleasePebLock",
+    "RtlResetNtUserPfn",
+    "RtlResetRtlTranslations",
+    "RtlRetrieveNtUserPfn",
+    "RtlRunOnceBeginInitialize",
+    "RtlRunOnceComplete",
+    "RtlRunOnceExecuteOnce",
+    "RtlRunOnceInitialize",
+    "RtlSecondsSince1970ToTime",
+    "RtlSecondsSince1980ToTime",
+    "RtlSetCriticalSectionSpinCount",
+    "RtlSetCurrentEnvironment",
+    "RtlSetEnvironmentVariable",
+    "RtlSetExtendedFeaturesMask",
+    "RtlSetProcessPreferredUILanguages",
+    "RtlSetThreadPreferredUILanguages",
+    "RtlSetTimeZoneInformation",
+    "RtlSleepConditionVariableCS",
+    "RtlSleepConditionVariableSRW",
+    "RtlStartRXact",
+    "RtlSystemTimeToLocalTime",
+    "RtlTimeFieldsToTime",
+    "RtlTimeToElapsedTimeFields",
+    "RtlTimeToSecondsSince1970",
+    "RtlTimeToSecondsSince1980",
+    "RtlTimeToTimeFields",
+    "RtlUnicodeStringToCountedOemString",
+    "RtlUsageHeap",
+    "RtlWaitOnAddress",
+    "RtlWakeAddressAll",
+    "RtlWakeAddressSingle",
+    "RtlWakeAllConditionVariable",
+    "RtlWakeConditionVariable",
+    "RtlWow64GetCpuAreaInfo",
+    "RtlZeroHeap",
+    "RtlpNtQueryValueKey",
+    "RtlpQueryDefaultUILanguage",
+    "WinSqmEndSession",
+    "WinSqmIncrementDWORD",
+    "WinSqmIsOptedIn",
+    "WinSqmSetDWORD",
+    "WinSqmSetIfMaxDWORD",
+    "WinSqmStartSession",
+]
+
+/// Return the canonical export name for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id.to_u64()].clone())
+}
+
+/// Binary-search `EXPORT_NAMES` for an exact case-sensitive canonical export name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match str_cmp_bytes(EXPORT_NAMES[mid], name) {
+            .Equal => return .Some(mid.to_u32())
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for slot `id` (`ntdll.dll` has no fixed ordinals).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return all `.DataPtr` exports owned by `win32_ntdll_c` (empty).
+pub fn data_exports(_st: NtdllCState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the paired `Zw*` syscall alias for a canonical `Nt[A-Z]*` export,
+/// excluding `NtGetTickCount` and `Ntdll*` helpers.
+pub fn zw_alias_for_name(name: str) -> Option<str> {
+    if name.len() <= 2u64
+        || name.byte(0u64) != 78u8
+        || name.byte(1u64) != 116u8
+        || name.byte(2u64) < 65u8
+        || name.byte(2u64) > 90u8
+        || name == "NtGetTickCount"
+    {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    out.push_byte(90u8)
+    out.push_byte(119u8)
+    for i in 2u64..name.len() {
+        out.push_byte(name.byte(i))
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+/// Return the default synthetic dispatch VA for canonical slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic export VA relative to `(base, stride)` into slot `id` (`0..EXPORT_COUNT`).
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a synthetic export VA relative to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// True iff `va` lies on a default-band export token or internal `NtUser` routing thunk.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+        || ntuser_thunk_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    if !reg.contains_direct(NTDLL_DLL, .Name(name.clone())) { return false }
+    match try reg.resolve_detailed(NTDLL_DLL, .Name(name.clone())) {
+        .Ok(res) => {
+            if res.hops != 0u64 { return false }
+            match res.target {
+                .FnPtr(_) | .DataPtr(_) => true
+                _ => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn register_if_unclaimed(mut reg: win32_abi_core.DllRegistry, name: str, va: u64) -> u64 {
+    if has_direct_concrete(reg, name) { return 0u64 }
+    reg.register_export(NTDLL_DLL, .Name(name.clone()), .FnPtr(va))
+    1u64
+}
+
+/// Register all `186` canonical `ntdll.dll` exports and `60` paired shared-VA
+/// `Zw*` aliases at `[base, base + EXPORT_COUNT * stride)`. Preserves any
+/// pre-existing direct 0-hop `.FnPtr`/`.DataPtr` and upgrades `.WineStub`s.
+/// Returns the total number of entries newly registered (`246` on a clean registry).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let last_slot = NTUSER_THUNK_BASE_INDEX + NTUSER_THUNK_COUNT
+    let .Some(span) = checked_mul64(last_slot, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let added: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        let name = EXPORT_NAMES[i]
+        added += register_if_unclaimed(mut reg, name, va)
+        if zw_alias_for_name(name) is .Some(zw) {
+            added += register_if_unclaimed(mut reg, zw, va)
+        }
+    }
+    added
+}
+
+/// Register all `186` canonical `ntdll.dll` exports and `60` paired shared-VA
+/// `Zw*` aliases at `[DISPATCH_BASE, DISPATCH_END)`. Returns newly registered
+/// entries (`246` on a clean registry).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    let added: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        let name = EXPORT_NAMES[i]
+        added += register_if_unclaimed(mut reg, name, va)
+        if zw_alias_for_name(name) is .Some(zw) {
+            added += register_if_unclaimed(mut reg, zw, va)
+        }
+    }
+    added
+}

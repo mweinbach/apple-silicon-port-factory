@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/user_thread.rs (Wine 12.0-rc2
+// dlls/ntdll/{thread,unix/thread,unix/process,unix/virtual}.c,
+// dlls/ntdll/tests/virtual.c, dlls/ntdll/ntdll.spec, include/winternl.h;
+// Copyright 1996-1998 Marcus Meissner, 1996, 1997, 2000, 2003, 2018-2020
+// Alexandre Julliard, 2002 Andriy Palamarchuk and Wine contributors).
+
+/// Native user-thread creation and guest user-stack allocation (4 exports):
+/// `RtlCreateUserStack`, `RtlFreeUserStack`, `RtlCreateUserThread`,
+/// `NtCreateThread`.
+namespace win32_ntdll_c
+
+priv const UT_GUEST_PAGE: u64 = 0x1000u64
+priv const UT_ALLOC_GRAN: u64 = 0x1_0000u64
+priv const UT_MIN_RESERVE: u64 = 0x10_0000u64
+priv const UT_MAX_REQUEST: u64 = 0x7FFF_FFFE_0000u64
+priv const UT_INITIAL_TEB_SIZE: u64 = 40u64
+priv const UT_CLIENT_ID_SIZE: u64 = 16u64
+priv const UT_OA_SIZE: u64 = 48u64
+priv const UT_CONTEXT_SIZE: u64 = 0x4D0u64
+priv const UT_CONTEXT_ARCH_MASK: u32 = 0x007F_0000u32
+priv const UT_CONTEXT_AMD64: u32 = 0x0010_0000u32
+priv const UT_CONTEXT_CONTROL: u32 = 0x0010_0001u32
+priv const UT_CONTEXT_CTRL_INT: u32 = 0x0010_0003u32
+priv const UT_ACCESS_SYS_SEC: u32 = 0x0100_0000u32
+priv const UT_VALID_ACCESS: u32 = 0xF31F_FFFFu32
+priv const UT_PAGE_RW: u32 = 0x04u32
+priv const UT_PAGE_GUARD: u32 = 0x100u32
+
+priv fn round_up_ut(val: u64, align: u64) -> Result<u64, u32> {
+    match align_up64(val, align) {
+        .Some(v) => .Ok(v)
+        .None => .Err(STATUS_INVALID_PARAMETER)
+    }
+}
+
+priv fn leading_zeros_u32(v: u32) -> u32 {
+    if v == 0u32 { return 32u32 }
+    let n: u32 = 0u32
+    let x = v
+    while (x & 0x8000_0000u32) == 0u32 {
+        x = x << 1u32
+        n += 1u32
+    }
+    n
+}
+
+priv fn zero_bits_limit(zero_bits: u32) -> Result<u64, u32> {
+    if zero_bits == 0u32 { return .Ok(0u64) }
+    if zero_bits > 21u32 && zero_bits < 32u32 { return .Err(STATUS_INVALID_PARAMETER_3) }
+    let shift = if zero_bits < 32u32 { zero_bits } else { leading_zeros_u32(zero_bits) }
+    let limit = (0xFFFF_FFFFu32 >> shift).to_u64()
+    if limit < UT_ALLOC_GRAN { return .Err(STATUS_INVALID_PARAMETER_3) }
+    .Ok(limit)
+}
+
+priv fn pe_stack_defaults() -> (u64, u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let peb = current_peb_va()
+    if peb != 0u64 {
+        if checked_add64(peb, win32_abi_core.PEB_IMAGE_BASE) is .Some(ib_addr) {
+            if rd_u64_checked(ib_addr) is .Some(base) {
+                if base != 0u64 && rd_bytes_checked(base, 64u64) is .Some(dos) {
+                    if sl_u16_le(dos.view_of(), 0u64) == 0x5A4Du16 {
+                        let lfanew = sl_u32_le(dos.view_of(), 60u64).cast_signed()
+                        if lfanew >= 0i32 {
+                            if checked_add64(base, lfanew.cast_unsigned().to_u64()) is .Some(nt) {
+                                if rd_bytes_checked(nt, 26u64) is .Some(hdr) {
+                                    if sl_u32_le(hdr.view_of(), 0u64) == 0x0000_4550u32 {
+                                        let opt_sz = sl_u16_le(hdr.view_of(), 20u64).to_u64()
+                                        let magic = sl_u16_le(hdr.view_of(), 24u64)
+                                        if magic == 0x020Bu16 && opt_sz >= 0x58u64 {
+                                            if rd_bytes_checked(nt + 0x60u64, 16u64) is .Some(sz) {
+                                                let r = sl_u64_le(sz.view_of(), 0u64)
+                                                let c = sl_u64_le(sz.view_of(), 8u64)
+                                                return (
+                                                    if r != 0u64 { r } else { UT_MIN_RESERVE },
+                                                    if c != 0u64 { c } else { UT_GUEST_PAGE },
+                                                )
+                                            }
+                                        } else if magic == 0x010Bu16 && opt_sz >= 0x50u64 {
+                                            if rd_bytes_checked(nt + 0x60u64, 8u64) is .Some(sz) {
+                                                let r = sl_u32_le(sz.view_of(), 0u64).to_u64()
+                                                let c = sl_u32_le(sz.view_of(), 4u64).to_u64()
+                                                return (
+                                                    if r != 0u64 { r } else { UT_MIN_RESERVE },
+                                                    if c != 0u64 { c } else { UT_GUEST_PAGE },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (UT_MIN_RESERVE, UT_GUEST_PAGE)
+}
+
+priv fn check_local_process(st: NtdllCState, proc_h: u64) -> Result<(), u32> needs { NtdllCHost } {
+    if proc_h == CURRENT_PROCESS_HANDLE { return .Ok(()) }
+    match NtdllCHost.classify_handle(proc_h) {
+        .ProcessSelf => .Ok(())
+        .ProcessChild => .Err(STATUS_ACCESS_DENIED)
+        .Unknown => if has_live_handle(st, proc_h) { .Err(STATUS_OBJECT_TYPE_MISMATCH) } else { .Err(STATUS_INVALID_HANDLE) }
+        _ => .Err(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+}
+
+priv fn validate_thread_sd(sd_va: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if sd_va == 0u64 { return .Ok(()) }
+    let .Some(hdr) = rd_bytes_checked(sd_va, 20u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let control = sl_u16_le(hdr.view_of(), 2u64)
+    if (control & 0x8000u16) == 0u16 {
+        if !probe_read(sd_va, 40u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    }
+    if NtdllCHost.is_valid_security_descriptor(sd_va) is .Some(false) {
+        return .Err(STATUS_INVALID_SECURITY_DESCR)
+    }
+    .Err(STATUS_NOT_SUPPORTED)
+}
+
+priv fn validate_thread_attrs(st: NtdllCState, attr_va: u64) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if attr_va == 0u64 { return .Ok(false) }
+    let .Some(b) = rd_bytes_checked(attr_va, UT_OA_SIZE) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if sl_u32_le(b.view_of(), 0u64) != UT_OA_SIZE.to_u32() { return .Err(STATUS_INVALID_PARAMETER) }
+    let root = sl_u64_le(b.view_of(), 8u64)
+    let name_va = sl_u64_le(b.view_of(), 16u64)
+    let flags = sl_u32_le(b.view_of(), 24u64)
+    let sd = sl_u64_le(b.view_of(), 32u64)
+    let sqos = sl_u64_le(b.view_of(), 40u64)
+    let allowed = OBJ_CASE_INSENSITIVE | OBJ_INHERIT
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(STATUS_INVALID_PARAMETER) }
+    if root != 0u64 {
+        if name_va == 0u64 { return .Err(STATUS_OBJECT_NAME_INVALID) }
+        if directory_check_base_root(st, root, true) is .Err(e) { return .Err(e) }
+    }
+    let name = if name_va == 0u64 {
+        ""
+    } else {
+        match read_counted_unicode(name_va, false) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+    }
+    if root != 0u64 && name.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    if !name.is_empty() { return .Err(STATUS_NOT_SUPPORTED) }
+    if validate_thread_sd(sd) is .Err(e) { return .Err(e) }
+    if sqos != 0u64 { return .Err(STATUS_NOT_SUPPORTED) }
+    .Ok((flags & OBJ_INHERIT) != 0u32)
+}
+
+priv fn validate_thread_access(access: u32) -> Result<(), u32> needs { NtdllCHost } {
+    if (access & UT_ACCESS_SYS_SEC) != 0u32 {
+        match NtdllCHost.has_se_security_privilege() {
+            .Some(true) => {}
+            .Some(false) | .None => return .Err(STATUS_PRIVILEGE_NOT_HELD)
+        }
+    }
+    if (access & (UT_VALID_ACCESS ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(STATUS_ACCESS_DENIED) }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+priv struct InitialStack {
+    allocation: u64
+    base: u64
+    limit: u64
+}
+
+priv fn validate_initial_teb(raw_va: u64) -> Result<InitialStack, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(b) = rd_bytes_checked(raw_va, UT_INITIAL_TEB_SIZE) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let old_base = sl_u64_le(b.view_of(), 0u64)
+    let old_limit = sl_u64_le(b.view_of(), 8u64)
+    let stack_base = sl_u64_le(b.view_of(), 16u64)
+    let stack_limit = sl_u64_le(b.view_of(), 24u64)
+    let dealloc = sl_u64_le(b.view_of(), 32u64)
+    if old_base == 0u64 && old_limit == 0u64 {
+        if dealloc == 0u64 || stack_limit == 0u64 || stack_base == 0u64
+            || dealloc > stack_limit || stack_limit >= stack_base
+            || ((dealloc | stack_limit | stack_base) & (UT_GUEST_PAGE - 1u64)) != 0u64
+        {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let .Some(bi) = NtdllCHost.vm_query(dealloc) else { return .Err(STATUS_INVALID_PARAMETER) }
+        let .Some(li) = NtdllCHost.vm_query(stack_limit) else { return .Err(STATUS_INVALID_PARAMETER) }
+        let .Some(ti) = NtdllCHost.vm_query(stack_base - 1u64) else { return .Err(STATUS_INVALID_PARAMETER) }
+        if bi.allocation_base != dealloc || li.allocation_base != dealloc || ti.allocation_base != dealloc
+            || !probe_write(stack_limit, stack_base - stack_limit)
+        {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        return .Ok(InitialStack { allocation: dealloc, base: stack_base, limit: stack_limit })
+    }
+    if stack_base == 0u64 && stack_limit == 0u64 && dealloc == 0u64 {
+        if old_limit == 0u64 || old_base == 0u64 || old_limit >= old_base
+            || ((old_limit | old_base) & (UT_GUEST_PAGE - 1u64)) != 0u64
+            || !probe_write(old_limit, old_base - old_limit)
+        {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        return .Ok(InitialStack { allocation: old_limit, base: old_base, limit: old_limit })
+    }
+    .Err(STATUS_INVALID_PARAMETER)
+}
+
+pub fn rtl_create_user_stack(
+    mut st: NtdllCState,
+    commit: u64,
+    reserve: u64,
+    zero_bits: u32,
+    commit_align: u64,
+    reserve_align: u64,
+    stack_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !is_pow2_u64(commit_align) || !is_pow2_u64(reserve_align) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !probe_write(stack_va, UT_INITIAL_TEB_SIZE) { return STATUS_ACCESS_VIOLATION }
+    let .Ok(limit) = zero_bits_limit(zero_bits) else { return STATUS_INVALID_PARAMETER_3 }
+
+    let (def_res, def_com) = if commit == 0u64 || reserve == 0u64 {
+        pe_stack_defaults()
+    } else {
+        (0u64, 0u64)
+    }
+    let com_align = if commit_align > UT_GUEST_PAGE { commit_align } else { UT_GUEST_PAGE }
+    let .Ok(commit_size) = round_up_ut(if commit == 0u64 { def_com } else { commit }, com_align) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Ok(reserve_size) = round_up_ut(if reserve == 0u64 { def_res } else { reserve }, reserve_align) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if reserve_size < commit_size { reserve_size = commit_size }
+    if reserve_size < UT_MIN_RESERVE { reserve_size = UT_MIN_RESERVE }
+    let .Ok(r_aligned) = round_up_ut(reserve_size, UT_ALLOC_GRAN) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    reserve_size = r_aligned
+    if reserve_size > UT_MAX_REQUEST { return STATUS_NO_MEMORY }
+    if limit != 0u64 {
+        if limit < UT_MIN_RESERVE - 1u64 { return STATUS_INVALID_PARAMETER_3 }
+        if sat_sub64(limit + 1u64, UT_ALLOC_GRAN) < reserve_size {
+            return STATUS_CONFLICTING_ADDRESSES
+        }
+    }
+
+    match try NtdllCHost.vm_alloc_region(reserve_size, limit, false, UT_PAGE_RW) {
+        .Ok(alloc) => {
+            let base = alloc.base
+            let stack_base = base + alloc.size
+            let stack_limit = stack_base - commit_size
+            if stack_limit > base {
+                let gst = NtdllCHost.vm_commit_region(stack_limit - UT_GUEST_PAGE, UT_GUEST_PAGE, UT_PAGE_RW | UT_PAGE_GUARD)
+                if gst != STATUS_SUCCESS {
+                    let _ = NtdllCHost.vm_free_region(base)
+                    return gst
+                }
+            }
+            let cst = NtdllCHost.vm_commit_region(stack_limit, commit_size, UT_PAGE_RW)
+            if cst != STATUS_SUCCESS {
+                let _ = NtdllCHost.vm_free_region(base)
+                return cst
+            }
+            let iteb = zero_vec(UT_INITIAL_TEB_SIZE)
+            vec_put_u64_le(mut iteb, 16u64, stack_base)
+            vec_put_u64_le(mut iteb, 24u64, stack_limit)
+            vec_put_u64_le(mut iteb, 32u64, base)
+            if !wr_bytes_checked(stack_va, iteb.view_of()) {
+                let _ = NtdllCHost.vm_free_region(base)
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        .Err(.Unavailable) => {
+            if limit != 0u64 { return STATUS_NO_MEMORY }
+            let .Ok(base) = (try port_guest_mem.vm_reserve(0u64, reserve_size, false)) else {
+                return STATUS_NO_MEMORY
+            }
+            let stack_base = base + reserve_size
+            let stack_limit = stack_base - commit_size
+            // Align commit down to 16 KiB host page boundary on Apple Silicon.
+            let host_com_base = stack_limit & 0xFFFF_FFFF_FFFF_C000u64
+            let host_com_len = stack_base - host_com_base
+            if (try port_guest_mem.vm_commit(host_com_base, host_com_len, port_guest_mem.PROT_RW)).is_err() {
+                let _ = (try port_guest_mem.vm_free(base, reserve_size)).is_ok()
+                return STATUS_NO_MEMORY
+            }
+            let iteb = zero_vec(UT_INITIAL_TEB_SIZE)
+            vec_put_u64_le(mut iteb, 16u64, stack_base)
+            vec_put_u64_le(mut iteb, 24u64, stack_limit)
+            vec_put_u64_le(mut iteb, 32u64, base)
+            if !wr_bytes_checked(stack_va, iteb.view_of()) {
+                let _ = (try port_guest_mem.vm_free(base, reserve_size)).is_ok()
+                return STATUS_ACCESS_VIOLATION
+            }
+            st.local_user_stacks.insert(base, reserve_size)
+            STATUS_SUCCESS
+        }
+        .Err(.NtStatus(s)) => s
+        .Err(.Win32(c)) => win32_to_ntstatus(c)
+    }
+}
+
+pub fn rtl_free_user_stack(mut st: NtdllCState, stack_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if stack_va == 0u64 { return }
+    if st.local_user_stacks.remove(stack_va) is .Some(sz) {
+        let _ = (try port_guest_mem.vm_free(stack_va, sz)).is_ok()
+        return
+    }
+    let _ = NtdllCHost.vm_free_region(stack_va)
+}
+
+pub fn rtl_create_user_thread(
+    st: NtdllCState,
+    proc_h: u64,
+    sd_va: u64,
+    suspended: u8,
+    zero_bits: u32,
+    stack_reserve: u64,
+    stack_commit: u64,
+    start_addr: u64,
+    start_param: u64,
+    thread_out: u64,
+    cid_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let saved = get_last_error()
+    let status = rtl_create_user_thread_inner(
+        st, proc_h, sd_va, suspended, zero_bits, stack_reserve, stack_commit,
+        start_addr, start_param, thread_out, cid_out,
+    )
+    set_last_error(saved)
+    status
+}
+
+priv fn rtl_create_user_thread_inner(
+    st: NtdllCState,
+    proc_h: u64,
+    sd_va: u64,
+    suspended: u8,
+    zero_bits: u32,
+    stack_reserve: u64,
+    stack_commit: u64,
+    start_addr: u64,
+    start_param: u64,
+    thread_out: u64,
+    cid_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if check_local_process(st, proc_h) is .Err(e) { return e }
+    if validate_thread_sd(sd_va) is .Err(e) { return e }
+    if thread_out != 0u64 && !probe_write(thread_out, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if cid_out != 0u64 && !probe_write(cid_out, UT_CLIENT_ID_SIZE) { return STATUS_ACCESS_VIOLATION }
+    if !NtdllCHost.is_valid_callback(start_addr) { return STATUS_INVALID_PARAMETER }
+    let .Ok(limit) = zero_bits_limit(zero_bits) else { return STATUS_INVALID_PARAMETER_3 }
+    let requested = if stack_reserve > stack_commit { stack_reserve } else { stack_commit }
+    if requested > UT_MAX_REQUEST { return STATUS_NO_MEMORY }
+    if limit != 0u64 {
+        let (def_res, _) = pe_stack_defaults()
+        let eff0 = if requested > def_res { requested } else { def_res }
+        let eff1 = if eff0 > UT_MIN_RESERVE { eff0 } else { UT_MIN_RESERVE }
+        let .Ok(eff) = round_up_ut(eff1, UT_ALLOC_GRAN) else { return STATUS_INVALID_PARAMETER }
+        if limit < UT_MIN_RESERVE - 1u64 { return STATUS_INVALID_PARAMETER_3 }
+        if sat_sub64(limit + 1u64, UT_ALLOC_GRAN) < eff { return STATUS_CONFLICTING_ADDRESSES }
+        return STATUS_NO_MEMORY
+    }
+    let stack_size = if requested == 0u64 { NtdllCHost.default_stack_size() } else { requested }
+    let actctx = NtdllCHost.get_active_actctx()
+    match try NtdllCHost.spawn_user_thread(start_addr, start_param, stack_size, suspended != 0u8, actctx) {
+        .Err(_) => {
+            if actctx != 0u64 { NtdllCHost.release_actctx(actctx) }
+            STATUS_NO_MEMORY
+        }
+        .Ok(info) => {
+            if cid_out != 0u64 {
+                let cid = zero_vec(UT_CLIENT_ID_SIZE)
+                vec_put_u64_le(mut cid, 0u64, NtdllCHost.process_id().to_u64())
+                vec_put_u64_le(mut cid, 8u64, info.tid)
+                if !wr_bytes_checked(cid_out, cid.view_of()) {
+                    NtdllCHost.close_handle(info.handle)
+                    return STATUS_ACCESS_VIOLATION
+                }
+            }
+            if thread_out != 0u64 {
+                if !wr_u64_checked(thread_out, info.handle) {
+                    NtdllCHost.close_handle(info.handle)
+                    return STATUS_ACCESS_VIOLATION
+                }
+            } else {
+                NtdllCHost.close_handle(info.handle)
+            }
+            STATUS_SUCCESS
+        }
+    }
+}
+
+pub fn nt_create_thread(
+    st: NtdllCState,
+    thread_out: u64,
+    desired_access: u32,
+    attr_va: u64,
+    proc_h: u64,
+    cid_out: u64,
+    ctx_va: u64,
+    initial_teb_va: u64,
+    suspended: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(thread_out, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if cid_out != 0u64 && !probe_write(cid_out, UT_CLIENT_ID_SIZE) { return STATUS_ACCESS_VIOLATION }
+    let inherit = match validate_thread_attrs(st, attr_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if check_local_process(st, proc_h) is .Err(e) { return e }
+    if validate_thread_access(desired_access) is .Err(e) { return e }
+    let .Some(ctx) = rd_bytes_checked(ctx_va, UT_CONTEXT_SIZE) else { return STATUS_ACCESS_VIOLATION }
+    let flags = sl_u32_le(ctx.view_of(), 0x30u64)
+    if (flags & UT_CONTEXT_ARCH_MASK) != UT_CONTEXT_AMD64 || (flags & UT_CONTEXT_CONTROL) != UT_CONTEXT_CONTROL {
+        return STATUS_INVALID_PARAMETER
+    }
+    let rsp = sl_u64_le(ctx.view_of(), 0x98u64)
+    let rip = sl_u64_le(ctx.view_of(), 0xF8u64)
+    if !NtdllCHost.is_valid_callback(rip) || rsp == 0u64 { return STATUS_INVALID_PARAMETER }
+    let stack = match validate_initial_teb(initial_teb_va) {
+        .Ok(s) => s
+        .Err(e) => return e
+    }
+    if rsp <= stack.limit || rsp > stack.base { return STATUS_INVALID_PARAMETER }
+    if !NtdllCHost.has_guest_context_runner() { return STATUS_NOT_SUPPORTED }
+    if flags != UT_CONTEXT_CTRL_INT
+        || (desired_access != 0x001F_FFFFu32 && desired_access != 0x1000_0000u32)
+        || !NtdllCHost.is_guest_pe_code(rip)
+        || (rsp - stack.limit) < 0x1_1000u64
+        || (stack.base - rsp) < 8u64
+        || !probe_write(stack.limit, stack.base - stack.limit)
+        || inherit
+    {
+        return STATUS_NOT_SUPPORTED
+    }
+    // Zero unused XMM_SAVE_AREA32 (`flt_save` at 0x100..0x300).
+    for i in 0x100u64..0x300u64 { ctx[i] = 0u8 }
+    match try NtdllCHost.spawn_context_thread(ctx.view_of(), stack.allocation, stack.limit, stack.base, suspended != 0u8) {
+        .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(s)) => s
+        .Err(.Win32(_)) => STATUS_NO_MEMORY
+        .Ok(info) => {
+            if cid_out != 0u64 {
+                let cid = zero_vec(UT_CLIENT_ID_SIZE)
+                vec_put_u64_le(mut cid, 0u64, NtdllCHost.process_id().to_u64())
+                vec_put_u64_le(mut cid, 8u64, info.tid)
+                if !wr_bytes_checked(cid_out, cid.view_of()) {
+                    NtdllCHost.close_handle(info.handle)
+                    return STATUS_ACCESS_VIOLATION
+                }
+            }
+            if !wr_u64_checked(thread_out, info.handle) {
+                NtdllCHost.close_handle(info.handle)
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+    }
+}

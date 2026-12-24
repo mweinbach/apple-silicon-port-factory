@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and its slice 0x1E submodules
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors;
+// ReactOS sdk/lib/rtl/rxact.c, Copyright 2014 Timo Kreuzer).
+
+/// Core constants, `NTSTATUS` definitions, `0x00`-top-byte handle prefixes,
+/// `Win64Args`, `NtdllCState` (owned state with idempotent `.destroy()`), and
+/// cross-package lifecycle hooks (`try_close_handle`, `query_object_info`,
+/// `on_thread_exit`) for `win32_ntdll_c` (`ntdll.dll` slice `0x1E`).
+namespace win32_ntdll_c
+
+/// Package ABI contract version for `win32_ntdll_c`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const NTDLL_DLL: str = "ntdll.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slice `0x1E`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1E00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB Wave W2 band.
+pub const BAND_END: u64 = 0xFFFF_4000_1F00_0000u64
+
+/// Starting index for internal `RtlRetrieveNtUserPfn` routing thunks (`0xFFFF_4000_1E01_0000`).
+pub const NTUSER_THUNK_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal `NtUser` routing thunks (17 ANSI + 17 WIDE slots).
+pub const NTUSER_THUNK_BASE: u64 = DISPATCH_BASE + (NTUSER_THUNK_BASE_INDEX * DISPATCH_STRIDE)
+/// Number of internal `NtUser` routing thunk slots (0..17 ANSI, 17..34 WIDE).
+pub const NTUSER_THUNK_COUNT: u64 = 34u64
+/// Exclusive upper bound of internal `NtUser` routing thunks.
+pub const NTUSER_THUNK_END: u64 = NTUSER_THUNK_BASE + (NTUSER_THUNK_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+// Opaque handle prefixes using `0x00` top byte (slice `0x1E` + 2-byte kind code)
+// so this package defines zero `*_TAG: u64` top-byte constants.
+pub const HANDLE_KIND_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+pub const HANDLE_ID_MASK: u64 = 0x0000_0000_FFFF_FFFFu64
+pub const HANDLE_PREFIX_IOCP: u64 = 0x001E_494F_0000_0000u64
+pub const HANDLE_PREFIX_RESERVE: u64 = 0x001E_5253_0000_0000u64
+pub const HANDLE_PREFIX_DIRECTORY: u64 = 0x001E_4452_0000_0000u64
+pub const HANDLE_PREFIX_SYMLINK: u64 = 0x001E_534C_0000_0000u64
+pub const HANDLE_PREFIX_PORT: u64 = 0x001E_4C50_0000_0000u64
+pub const HANDLE_PREFIX_PASSIVE_SEC: u64 = 0x001E_5053_0000_0000u64
+pub const HANDLE_PREFIX_PASSIVE_PROC: u64 = 0x001E_5050_0000_0000u64
+
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const INVALID_HANDLE_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// NTSTATUS constants (Win64 / Wine 12.0-rc2 include/ntstatus.h).
+pub const STATUS_SUCCESS: u32 = 0x0000_0000u32
+pub const STATUS_TIMEOUT: u32 = 0x0000_0102u32
+pub const STATUS_PENDING: u32 = 0x0000_0103u32
+pub const STATUS_MORE_ENTRIES: u32 = 0x0000_0105u32
+pub const STATUS_SOME_NOT_MAPPED: u32 = 0x0000_0107u32
+pub const STATUS_RXACT_COMMITTED: u32 = 0x0000_010Au32
+pub const STATUS_PROCESS_NOT_IN_JOB: u32 = 0x0000_0123u32
+pub const STATUS_PROCESS_IN_JOB: u32 = 0x0000_0124u32
+pub const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000u32
+pub const STATUS_RXACT_STATE_CREATED: u32 = 0x4000_0004u32
+pub const RPC_NT_UUID_LOCAL_ONLY: u32 = 0x4002_0056u32
+pub const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002u32
+pub const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005u32
+pub const STATUS_NO_MORE_FILES: u32 = 0x8000_0006u32
+pub const STATUS_NO_MORE_EAS: u32 = 0x8000_0012u32
+pub const STATUS_INVALID_EA_NAME: u32 = 0x8000_0013u32
+pub const STATUS_EA_LIST_INCONSISTENT: u32 = 0x8000_0014u32
+pub const STATUS_INVALID_EA_FLAG: u32 = 0x8000_0015u32
+pub const STATUS_RXACT_COMMIT_NECESSARY: u32 = 0x8000_0018u32
+pub const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001Au32
+pub const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001u32
+pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002u32
+pub const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003u32
+pub const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004u32
+pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005u32
+pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008u32
+pub const STATUS_INVALID_CID: u32 = 0xC000_000Bu32
+pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32
+pub const STATUS_NO_SUCH_FILE: u32 = 0xC000_000Fu32
+pub const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xC000_0010u32
+pub const STATUS_NO_MEMORY: u32 = 0xC000_0017u32
+pub const STATUS_CONFLICTING_ADDRESSES: u32 = 0xC000_0018u32
+pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022u32
+pub const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023u32
+pub const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024u32
+pub const STATUS_PORT_MESSAGE_TOO_LONG: u32 = 0xC000_002Fu32
+pub const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033u32
+pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034u32
+pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035u32
+pub const STATUS_PORT_DISCONNECTED: u32 = 0xC000_0037u32
+pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003Au32
+pub const STATUS_OBJECT_PATH_SYNTAX_BAD: u32 = 0xC000_003Bu32
+pub const STATUS_DATA_OVERRUN: u32 = 0xC000_003Cu32
+pub const STATUS_PORT_CONNECTION_REFUSED: u32 = 0xC000_0041u32
+pub const STATUS_INVALID_PORT_HANDLE: u32 = 0xC000_0042u32
+pub const STATUS_SHARING_VIOLATION: u32 = 0xC000_0043u32
+pub const STATUS_QUOTA_EXCEEDED: u32 = 0xC000_0044u32
+pub const STATUS_SECTION_NOT_IMAGE: u32 = 0xC000_0049u32
+pub const STATUS_EA_TOO_LARGE: u32 = 0xC000_0050u32
+pub const STATUS_NONEXISTENT_EA_ENTRY: u32 = 0xC000_0051u32
+pub const STATUS_NO_EAS_ON_FILE: u32 = 0xC000_0052u32
+pub const STATUS_LOCK_NOT_GRANTED: u32 = 0xC000_0055u32
+pub const STATUS_UNKNOWN_REVISION: u32 = 0xC000_0058u32
+pub const STATUS_REVISION_MISMATCH: u32 = 0xC000_0059u32
+pub const STATUS_INVALID_OWNER: u32 = 0xC000_005Au32
+pub const STATUS_INVALID_PRIMARY_GROUP: u32 = 0xC000_005Bu32
+pub const STATUS_NO_IMPERSONATION_TOKEN: u32 = 0xC000_005Cu32
+pub const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xC000_0061u32
+pub const STATUS_INVALID_ACL: u32 = 0xC000_0077u32
+pub const STATUS_INVALID_SID: u32 = 0xC000_0078u32
+pub const STATUS_INVALID_SECURITY_DESCR: u32 = 0xC000_0079u32
+pub const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xC000_007Bu32
+pub const STATUS_NO_TOKEN: u32 = 0xC000_007Cu32
+pub const STATUS_RANGE_NOT_LOCKED: u32 = 0xC000_007Eu32
+pub const STATUS_INVALID_VOLUME_LABEL: u32 = 0xC000_0086u32
+pub const STATUS_RESOURCE_DATA_NOT_FOUND: u32 = 0xC000_0089u32
+pub const STATUS_RESOURCE_TYPE_NOT_FOUND: u32 = 0xC000_008Au32
+pub const STATUS_RESOURCE_NAME_NOT_FOUND: u32 = 0xC000_008Bu32
+pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009Au32
+pub const STATUS_ALLOTTED_SPACE_EXCEEDED: u32 = 0xC000_0099u32
+pub const STATUS_BAD_IMPERSONATION_LEVEL: u32 = 0xC000_00A5u32
+pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32
+pub const STATUS_BAD_DESCRIPTOR_FORMAT: u32 = 0xC000_00E7u32
+pub const STATUS_GENERIC_NOT_MAPPED: u32 = 0xC000_00E6u32
+pub const STATUS_INVALID_PARAMETER_1: u32 = 0xC000_00EFu32
+pub const STATUS_INVALID_PARAMETER_2: u32 = 0xC000_00F0u32
+pub const STATUS_INVALID_PARAMETER_3: u32 = 0xC000_00F1u32
+pub const STATUS_INVALID_PARAMETER_4: u32 = 0xC000_00F2u32
+pub const STATUS_VARIABLE_NOT_FOUND: u32 = 0xC000_0100u32
+pub const STATUS_DIRECTORY_NOT_EMPTY: u32 = 0xC000_0101u32
+pub const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103u32
+pub const STATUS_NAME_TOO_LONG: u32 = 0xC000_0106u32
+pub const STATUS_PROCESS_IS_TERMINATING: u32 = 0xC000_010Au32
+pub const STATUS_CANNOT_IMPERSONATE: u32 = 0xC000_010Du32
+pub const STATUS_RXACT_INVALID_STATE: u32 = 0xC000_011Cu32
+pub const STATUS_CANCELLED: u32 = 0xC000_0120u32
+pub const STATUS_CANNOT_DELETE: u32 = 0xC000_0121u32
+pub const STATUS_INVALID_IMAGE_NOT_MZ: u32 = 0xC000_012Fu32
+pub const STATUS_UNMAPPABLE_CHARACTER: u32 = 0xC000_0162u32
+pub const STATUS_KEY_DELETED: u32 = 0xC000_017Cu32
+pub const STATUS_CHILD_MUST_BE_VOLATILE: u32 = 0xC000_0181u32
+pub const STATUS_RESOURCE_LANG_NOT_FOUND: u32 = 0xC000_0204u32
+pub const STATUS_REPLY_MESSAGE_MISMATCH: u32 = 0xC000_021Fu32
+pub const STATUS_NO_CALLBACK_ACTIVE: u32 = 0xC000_0258u32
+pub const STATUS_FILE_SYSTEM_LIMITATION: u32 = 0xC000_0427u32
+pub const STATUS_LPC_RECEIVE_BUFFER_EXPECTED: u32 = 0xC000_0705u32
+pub const STATUS_LPC_REQUESTS_NOT_ALLOWED: u32 = 0xC000_0707u32
+pub const STATUS_INVALID_IDN_NORMALIZATION: u32 = 0xC000_0716u32
+pub const STATUS_NO_UNICODE_TRANSLATION: u32 = 0xC000_0717u32
+
+// OBJECT_ATTRIBUTES flags.
+pub const OBJ_INHERIT: u32 = 0x0000_0002u32
+pub const OBJ_PERMANENT: u32 = 0x0000_0010u32
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32
+pub const OBJ_OPENIF: u32 = 0x0000_0080u32
+pub const OBJ_OPENLINK: u32 = 0x0000_0100u32
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for a `.DataPtr` export (empty for `win32_ntdll_c`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` frame.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the 0-based Win64 argument `index` (returns `0` on null/overflow stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+/// Metadata summary returned by `query_object_info` for handles owned by `win32_ntdll_c`.
+@derive(Eq, Show)
+pub struct OwnedObjectInfo {
+    pub type_name: str
+    pub name: Option<str>
+    pub granted_access: u32
+    pub handle_count: u32
+    pub pointer_count: u32
+    pub flags: u32
+}
+
+/// Owned per-process state for `win32_ntdll_c` (zero process-global slots).
+/// Always call `.destroy()` when tearing down the guest process; repeated
+/// calls are safe no-ops.
+pub struct NtdllCState {
+    pub destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv heap_ptrs: Set<u64>
+    priv next_handle_id: u32
+    priv handle_flags: Map<u64, u32>
+    priv completion: CompletionState
+    priv directory: DirectoryState
+    priv ea: EaState
+    priv language: LanguageState
+    priv lpc: LpcState
+    priv prober: ProberState
+    priv debug_bufs: Map<u64, DebugView>
+    priv native_user: NativeUserState
+    priv passive: PassiveState
+    priv heap_ext: HeapExtState
+    priv locale: LocalePrefState
+    priv stereo_wnf: u64
+    priv active_env_va: u64
+    priv active_env_size: u64
+    priv owned_envs: Map<u64, u64>
+    priv local_env: Vec<EnvPair>
+    priv local_env_initialized: bool
+    priv local_user_stacks: Map<u64, u64>
+    priv local_vm_allocs: Map<u64, u64>
+}
+
+/// Key/value pair in the fallback local process environment table.
+@derive(Eq, Show)
+pub struct EnvPair {
+    pub name: str
+    pub value: str
+}
+
+/// Construct a fresh, empty `NtdllCState` without allocating guest memory eagerly.
+pub fn NtdllCState.new() -> NtdllCState {
+    NtdllCState {
+        destroyed: false
+        heap: .None
+        heap_ptrs: Set.new()
+        next_handle_id: 1u32
+        handle_flags: Map.new()
+        completion: completion_state_new()
+        directory: directory_state_new()
+        ea: ea_state_new()
+        language: language_state_new()
+        lpc: lpc_state_new()
+        prober: prober_state_new()
+        debug_bufs: Map.new()
+        native_user: native_user_state_new()
+        passive: passive_state_new()
+        heap_ext: heap_ext_state_new()
+        locale: locale_pref_state_new()
+        stereo_wnf: 0u64
+        active_env_va: 0u64
+        active_env_size: 0u64
+        owned_envs: Map.new()
+        local_env: []
+        local_env_initialized: false
+        local_user_stacks: Map.new()
+        local_vm_allocs: Map.new()
+    }
+}
+
+/// Idempotently release all owned guest memory mappings, lazy heap segments,
+/// and internal object tables belonging to `st`.
+pub fn NtdllCState.destroy(mut st: NtdllCState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    // Release locally mapped debug buffers and stacks/VM buffers.
+    let dbg_keys = st.debug_bufs.keys_view()
+    let dbg_list: Vec<u64> = []
+    for k in dbg_keys { dbg_list.push(k) }
+    for base in dbg_list {
+        if st.debug_bufs.remove(base) is .Some(v) {
+            if v.local_size != 0u64 {
+                let _ = (try port_guest_mem.vm_free(base, v.local_size)).is_ok()
+            }
+        }
+    }
+
+    let vm_keys = st.local_vm_allocs.keys_view()
+    let vm_list: Vec<u64> = []
+    for k in vm_keys { vm_list.push(k) }
+    for base in vm_list {
+        if st.local_vm_allocs.remove(base) is .Some(sz) {
+            if sz != 0u64 {
+                let _ = (try port_guest_mem.vm_free(base, sz)).is_ok()
+            }
+        }
+    }
+
+    let stk_keys = st.local_user_stacks.keys_view()
+    let stk_list: Vec<u64> = []
+    for k in stk_keys { stk_list.push(k) }
+    for base in stk_list {
+        if st.local_user_stacks.remove(base) is .Some(sz) {
+            if sz != 0u64 {
+                let _ = (try port_guest_mem.vm_free(base, sz)).is_ok()
+            }
+        }
+    }
+
+    st.heap_ptrs = Set.new()
+    st.handle_flags = Map.new()
+    st.completion = completion_state_new()
+    st.directory = directory_state_new()
+    st.ea = ea_state_new()
+    st.language = language_state_new()
+    st.lpc = lpc_state_new()
+    st.prober = prober_state_new()
+    st.native_user = native_user_state_new()
+    st.passive = passive_state_new()
+    st.heap_ext = heap_ext_state_new()
+    st.locale = locale_pref_state_new()
+    st.stereo_wnf = 0u64
+    st.active_env_va = 0u64
+    st.active_env_size = 0u64
+    st.owned_envs = Map.new()
+    st.local_env = []
+    st.local_env_initialized = false
+
+    let maybe_heap = std.mem.take(mut st.heap)
+    if maybe_heap is .Some(h_val) {
+        let h = h_val
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Return true iff `handle` carries one of `win32_ntdll_c`'s `0x001E_*` prefixes.
+pub fn is_owned_handle(handle: u64) -> bool {
+    let prefix = handle & HANDLE_KIND_MASK
+    prefix == HANDLE_PREFIX_IOCP
+        || prefix == HANDLE_PREFIX_RESERVE
+        || prefix == HANDLE_PREFIX_DIRECTORY
+        || prefix == HANDLE_PREFIX_SYMLINK
+        || prefix == HANDLE_PREFIX_PORT
+        || prefix == HANDLE_PREFIX_PASSIVE_SEC
+        || prefix == HANDLE_PREFIX_PASSIVE_PROC
+}
+
+/// True iff `handle` is currently live inside `st` (used for `STATUS_OBJECT_TYPE_MISMATCH`).
+pub fn has_live_handle(st: NtdllCState, handle: u64) -> bool {
+    let prefix = handle & HANDLE_KIND_MASK
+    if prefix == HANDLE_PREFIX_IOCP { return st.completion.port_handles.contains(handle) }
+    if prefix == HANDLE_PREFIX_RESERVE { return st.completion.reserves.contains(handle) }
+    if prefix == HANDLE_PREFIX_DIRECTORY || prefix == HANDLE_PREFIX_SYMLINK {
+        return st.directory.handles.contains(handle)
+    }
+    if prefix == HANDLE_PREFIX_PORT { return st.lpc.handles.contains(handle) }
+    if prefix == HANDLE_PREFIX_PASSIVE_SEC || prefix == HANDLE_PREFIX_PASSIVE_PROC {
+        return st.passive.grants.contains(handle)
+    }
+    false
+}
+
+/// Close a handle owned by `win32_ntdll_c`. Returns `true` if the handle was owned and closed.
+pub fn try_close_handle(mut st: NtdllCState, handle: u64) -> bool {
+    if st.destroyed { return false }
+    let prefix = handle & HANDLE_KIND_MASK
+    let closed = if prefix == HANDLE_PREFIX_IOCP || prefix == HANDLE_PREFIX_RESERVE {
+        completion_close_handle(mut st, handle)
+    } else if prefix == HANDLE_PREFIX_DIRECTORY || prefix == HANDLE_PREFIX_SYMLINK {
+        directory_close_handle(mut st, handle)
+    } else if prefix == HANDLE_PREFIX_PORT {
+        lpc_close_handle(mut st, handle)
+    } else if prefix == HANDLE_PREFIX_PASSIVE_SEC || prefix == HANDLE_PREFIX_PASSIVE_PROC {
+        passive_close_handle(mut st, handle)
+    } else {
+        false
+    }
+    if closed {
+        let _ = st.handle_flags.remove(handle)
+    }
+    closed
+}
+
+/// Query object metadata for `NtQueryObject` integration in `win32-ntdll-core` / `port-runner`.
+pub fn query_object_info(st: NtdllCState, handle: u64) -> Option<OwnedObjectInfo> {
+    if st.destroyed { return .None }
+    let flags = st.handle_flags.lookup(handle) ?? 0u32
+    let prefix = handle & HANDLE_KIND_MASK
+    if prefix == HANDLE_PREFIX_IOCP || prefix == HANDLE_PREFIX_RESERVE {
+        return completion_query_object(st, handle, flags)
+    }
+    if prefix == HANDLE_PREFIX_DIRECTORY || prefix == HANDLE_PREFIX_SYMLINK {
+        return directory_query_object(st, handle, flags)
+    }
+    if prefix == HANDLE_PREFIX_PORT {
+        return lpc_query_object(st, handle, flags)
+    }
+    if prefix == HANDLE_PREFIX_PASSIVE_SEC || prefix == HANDLE_PREFIX_PASSIVE_PROC {
+        return passive_query_object(st, handle, flags)
+    }
+    .None
+}
+
+/// Deliver `LPC_CLIENT_DIED` notices and drop thread-local UI language preferences
+/// for exiting guest thread `tid`.
+pub fn on_thread_exit(mut st: NtdllCState, tid: u64) {
+    if st.destroyed { return }
+    lpc_on_thread_exit(mut st, tid)
+    let _ = st.locale.thread_prefs.remove(tid)
+}
+
+/// Allocate the next unique handle under `prefix` (non-zero lower 32 bits).
+priv fn alloc_handle(mut st: NtdllCState, prefix: u64, flags: u32) -> u64 {
+    let id = st.next_handle_id
+    if id == 0xFFFF_FFFFu32 {
+        st.next_handle_id = 1u32
+    } else {
+        st.next_handle_id = id + 1u32
+    }
+    let h = prefix | id.to_u64()
+    if flags != 0u32 {
+        st.handle_flags.insert(h, flags)
+    }
+    h
+}

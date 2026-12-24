@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/rxact.rs.
+// NT RTL Registry Transaction (RXact) backend over the in-process guest hive.
+// Corroborated Win64 layouts, operation codes and recovery protocol follow:
+// - ReactOS Runtime Library `sdk/lib/rtl/rxact.c` (MIT, Copyright 2014 Timo Kreuzer)
+// - ReactOS `dll/ntdll/def/ntdll.spec` and System Informer `phnt/include/ntrtl.h`
+// - Wine 12.0-rc2 `include/ntstatus.h` (`STATUS_RXACT_*` constants)
+
+/// NT RTL Registry Transaction (RXact) backend (7 exports: `RtlInitializeRXact`,
+/// `RtlStartRXact`, `RtlAbortRXact`, `RtlAddActionToRXact`,
+/// `RtlAddAttributeActionToRXact`, `RtlApplyRXact`, `RtlApplyRXactNoFlush`).
+namespace win32_ntdll_c
+
+priv const RXACT_REVISION: u32 = 1u32
+priv const RXACT_INFO_SIZE: u64 = 12u64
+priv const RXACT_DATA_SIZE: u64 = 12u64
+priv const RXACT_CONTEXT_SIZE: u64 = 32u64
+priv const RXACT_ACTION_SIZE: u64 = 64u64
+priv const RXACT_DELETE_KEY: u32 = 1u32
+priv const RXACT_SET_VALUE_KEY: u32 = 2u32
+priv const RXACT_DEFAULT_BUF_SIZE: u64 = 16384u64
+priv const RXACT_MAX_LOG_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const RXACT_MAX_ACTIONS: u32 = 4096u32
+priv const RXACT_MAX_VALUE_NAME_BYTES: u64 = 16383u64 * 2u64
+priv const RXACT_MAX_VALUE_DATA_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const RXACT_KEY_ACCESS: u32 = 0x0002_0019u32 | 0x0002_0006u32 | 0x0001_0000u32
+priv const RXACT_KEY_SET_VALUE: u32 = 0x0002u32
+
+@derive(Copy, Eq, Show)
+priv struct RxactCtx {
+    root_dir: u64
+    key_handle: u64
+    can_use_handles: u8
+    data: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct RxactHdr {
+    action_count: u32
+    buffer_size: u32
+    current_size: u32
+}
+
+priv fn rxact_rd_ctx(ptr: u64) -> Result<RxactCtx, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if ptr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(b) = rd_bytes_checked(ptr, RXACT_CONTEXT_SIZE) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if !probe_write(ptr, RXACT_CONTEXT_SIZE) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let s = b.view_of()
+    .Ok(RxactCtx {
+        root_dir: sl_u64_le(s, 0u64)
+        key_handle: sl_u64_le(s, 8u64)
+        can_use_handles: s[16u64]
+        data: sl_u64_le(s, 24u64)
+    })
+}
+
+priv fn rxact_wr_ctx(ptr: u64, c: RxactCtx) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let b = zero_vec(RXACT_CONTEXT_SIZE)
+    vec_put_u64_le(mut b, 0u64, c.root_dir)
+    vec_put_u64_le(mut b, 8u64, c.key_handle)
+    b[16u64] = c.can_use_handles
+    vec_put_u64_le(mut b, 24u64, c.data)
+    wr_bytes_checked(ptr, b.view_of())
+}
+
+priv fn rxact_rd_hdr(ptr: u64) -> Result<RxactHdr, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if ptr == 0u64 { return .Err(STATUS_RXACT_INVALID_STATE) }
+    let .Some(b) = rd_bytes_checked(ptr, RXACT_DATA_SIZE) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let s = b.view_of()
+    .Ok(RxactHdr {
+        action_count: sl_u32_le(s, 0u64)
+        buffer_size: sl_u32_le(s, 4u64)
+        current_size: sl_u32_le(s, 8u64)
+    })
+}
+
+priv fn rxact_wr_hdr(ptr: u64, h: RxactHdr) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let b = zero_vec(RXACT_DATA_SIZE)
+    vec_put_u32_le(mut b, 0u64, h.action_count)
+    vec_put_u32_le(mut b, 4u64, h.buffer_size)
+    vec_put_u32_le(mut b, 8u64, h.current_size)
+    wr_bytes_checked(ptr, b.view_of())
+}
+
+priv fn rxact_validate_subkey(sub: str) -> u32 {
+    if sub.starts_with("\\") || str_contains_byte(sub, 47u8) || sub.contains("\\\\") || str_contains_byte(sub, 0u8) {
+        return STATUS_OBJECT_NAME_INVALID
+    }
+    let trimmed = if sub.ends_with("\\") { str_slice_copy(sub, 0u64, sub.len() - 1u64) } else { sub.clone() }
+    if !trimmed.is_empty() {
+        for part in trimmed.split("\\") {
+            if win32_rt_base.utf16_code_unit_len(part) > 255u64 {
+                return STATUS_NAME_TOO_LONG
+            }
+        }
+    }
+    STATUS_SUCCESS
+}
+
+priv fn rxact_trim_trailing_nuls(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0u8 { end -= 1u64 }
+    if end == s.len() { s.clone() } else { str_slice_copy(s, 0u64, end) }
+}
+
+priv fn rxact_read_unicode_raw(va: u64, is_value: bool) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(d) = rd_unicode_desc(va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let len = d.len.to_u64()
+    let max = d.max.to_u64()
+    if (len & 1u64) != 0u64 || (max & 1u64) != 0u64 || len > max {
+        return .Err(STATUS_OBJECT_NAME_INVALID)
+    }
+    if is_value && len > RXACT_MAX_VALUE_NAME_BYTES { return .Err(STATUS_INVALID_PARAMETER) }
+    if len == 0u64 { return .Ok([]) }
+    if d.buf == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(raw) = rd_bytes_checked(d.buf, len) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(text) = decode_utf16le_strict(raw.view_of()) else { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    if is_value {
+        let trimmed = rxact_trim_trailing_nuls(text)
+        if str_contains_byte(trimmed, 0u8) { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    } else {
+        let rc = rxact_validate_subkey(text)
+        if rc != STATUS_SUCCESS { return .Err(rc) }
+    }
+    .Ok(move raw)
+}
+
+priv fn rxact_parse_log(raw: [u8]) -> Result<Vec<HostRxactAction>, u32> {
+    if raw.len() < RXACT_DATA_SIZE || raw.len() > RXACT_MAX_LOG_BYTES {
+        return .Err(STATUS_RXACT_INVALID_STATE)
+    }
+    let count = sl_u32_le(raw, 0u64)
+    let buf_sz = sl_u32_le(raw, 4u64).to_u64()
+    let cur_sz = sl_u32_le(raw, 8u64).to_u64()
+    if count > RXACT_MAX_ACTIONS || cur_sz < RXACT_DATA_SIZE || buf_sz < cur_sz
+        || buf_sz > RXACT_MAX_LOG_BYTES || cur_sz > raw.len()
+    {
+        return .Err(STATUS_RXACT_INVALID_STATE)
+    }
+    let actions: Vec<HostRxactAction> = Vec.with_capacity(count.to_u64())
+    let off = RXACT_DATA_SIZE
+    for _ in 0u32..count {
+        let .Some(hdr_end) = checked_add64(off, RXACT_ACTION_SIZE) else {
+            return .Err(STATUS_RXACT_INVALID_STATE)
+        }
+        if hdr_end > cur_sz { return .Err(STATUS_RXACT_INVALID_STATE) }
+        let rec_sz = sl_u32_le(raw, off).to_u64()
+        let act_ty = sl_u32_le(raw, off + 4u64)
+        if rec_sz < RXACT_ACTION_SIZE || (rec_sz & 3u64) != 0u64 {
+            return .Err(STATUS_RXACT_INVALID_STATE)
+        }
+        let .Some(rec_end) = checked_add64(off, rec_sz) else {
+            return .Err(STATUS_RXACT_INVALID_STATE)
+        }
+        if rec_end > cur_sz { return .Err(STATUS_RXACT_INVALID_STATE) }
+
+        let k_len = sl_u16_le(raw, off + 8u64).to_u64()
+        let k_max = sl_u16_le(raw, off + 10u64).to_u64()
+        let k_off = sl_u64_le(raw, off + 16u64)
+        if (k_len & 1u64) != 0u64 || (k_max & 1u64) != 0u64 || k_len > k_max {
+            return .Err(STATUS_RXACT_INVALID_STATE)
+        }
+        let key_name = if k_len == 0u64 {
+            ""
+        } else {
+            let .Some(k_end) = checked_add64(k_off, k_len) else {
+                return .Err(STATUS_RXACT_INVALID_STATE)
+            }
+            if k_off < hdr_end || k_end > rec_end { return .Err(STATUS_RXACT_INVALID_STATE) }
+            let .Some(t) = decode_utf16le_strict(raw[k_off..k_end]) else {
+                return .Err(STATUS_RXACT_INVALID_STATE)
+            }
+            if rxact_validate_subkey(t) != STATUS_SUCCESS {
+                return .Err(STATUS_RXACT_INVALID_STATE)
+            }
+            t
+        }
+
+        let v_len = sl_u16_le(raw, off + 24u64).to_u64()
+        let v_max = sl_u16_le(raw, off + 26u64).to_u64()
+        let v_off = sl_u64_le(raw, off + 32u64)
+        if (v_len & 1u64) != 0u64 || (v_max & 1u64) != 0u64 || v_len > v_max || v_len > RXACT_MAX_VALUE_NAME_BYTES {
+            return .Err(STATUS_RXACT_INVALID_STATE)
+        }
+        let value_name = if v_len == 0u64 {
+            ""
+        } else {
+            let .Some(v_end) = checked_add64(v_off, v_len) else {
+                return .Err(STATUS_RXACT_INVALID_STATE)
+            }
+            if v_off < hdr_end || v_end > rec_end { return .Err(STATUS_RXACT_INVALID_STATE) }
+            let .Some(t) = decode_utf16le_strict(raw[v_off..v_end]) else {
+                return .Err(STATUS_RXACT_INVALID_STATE)
+            }
+            let trimmed = rxact_trim_trailing_nuls(t)
+            if str_contains_byte(trimmed, 0u8) { return .Err(STATUS_RXACT_INVALID_STATE) }
+            trimmed
+        }
+
+        let key_handle = sl_u64_le(raw, off + 40u64)
+        let value_type = sl_u32_le(raw, off + 48u64)
+        let vd_size = sl_u32_le(raw, off + 52u64).to_u64()
+        let vd_off = sl_u64_le(raw, off + 56u64)
+        if act_ty == RXACT_DELETE_KEY {
+            actions.push(HostRxactAction {
+                action_type: RXACT_DELETE_KEY
+                key_name: move key_name
+                key_handle
+                value_name: ""
+                value_type: 0u32
+                value_data: []
+            })
+        } else if act_ty == RXACT_SET_VALUE_KEY {
+            if vd_size > RXACT_MAX_VALUE_DATA_BYTES { return .Err(STATUS_RXACT_INVALID_STATE) }
+            let vd: Vec<u8> = if vd_size > 0u64 {
+                let .Some(vd_end) = checked_add64(vd_off, vd_size) else {
+                    return .Err(STATUS_RXACT_INVALID_STATE)
+                }
+                if vd_off < hdr_end || vd_end > rec_end { return .Err(STATUS_RXACT_INVALID_STATE) }
+                let copy = zero_vec(vd_size)
+                vec_copy_at(mut copy, 0u64, raw[vd_off..vd_end])
+                move copy
+            } else {
+                []
+            }
+            actions.push(HostRxactAction {
+                action_type: RXACT_SET_VALUE_KEY
+                key_name: move key_name
+                key_handle
+                value_name: move value_name
+                value_type
+                value_data: move vd
+            })
+        } else {
+            return .Err(STATUS_RXACT_INVALID_STATE)
+        }
+        off = rec_end
+    }
+    if off != cur_sz { return .Err(STATUS_RXACT_INVALID_STATE) }
+    .Ok(move actions)
+}
+
+priv fn rxact_map_commit_err(st: NtdllCState, e: HostRxactError) -> u32 needs { NtdllCHost } {
+    match e {
+        .Win32(h, code) => map_registry_error(st, h, code)
+        .CannotDelete => STATUS_CANNOT_DELETE
+        .Unavailable => STATUS_NOT_SUPPORTED
+    }
+}
+
+priv fn rxact_set_val(st: NtdllCState, key: u64, name: str, ty: u32, data: [u8]) -> u32 needs { NtdllCHost } {
+    let ac = NtdllCHost.reg_check_access(key, RXACT_KEY_SET_VALUE)
+    if ac != 0u32 { return map_registry_error(st, key, ac) }
+    let code = NtdllCHost.reg_set_value(key, name, ty, data)
+    if code == 0u32 { STATUS_SUCCESS } else { map_registry_error(st, key, code) }
+}
+
+priv fn rxact_del_val(key: u64, name: str) needs { NtdllCHost } {
+    if NtdllCHost.reg_check_access(key, RXACT_KEY_SET_VALUE) == 0u32 {
+        let _ = NtdllCHost.reg_delete_value(key, name)
+    }
+}
+
+pub fn rtl_initialize_rxact(
+    mut st: NtdllCState,
+    root_dir: u64,
+    commit: u8,
+    out_ctx_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if out_ctx_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !wr_u64_checked(out_ctx_va, 0u64) { return STATUS_ACCESS_VIOLATION }
+    if root_dir == 0u64 || root_dir == INVALID_HANDLE_VAL { return STATUS_INVALID_HANDLE }
+    let rk = match try NtdllCHost.reg_create_native_key(root_dir, "RXACT", RXACT_KEY_ACCESS) {
+        .Ok(v) => v
+        .Err(.Unavailable) => return STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => return rc
+        .Err(.Win32(ec)) => return map_registry_error(st, root_dir, ec)
+    }
+    let is_new = rk.disposition == 1u32
+    let ctx_ptr = heap_alloc_bytes(mut st, RXACT_CONTEXT_SIZE, true)
+    if ctx_ptr == 0u64 {
+        if is_new { let _ = NtdllCHost.reg_delete_key(rk.handle) }
+        NtdllCHost.close_handle(rk.handle)
+        return STATUS_NO_MEMORY
+    }
+    let ctx = RxactCtx { root_dir, key_handle: rk.handle, can_use_handles: 1u8, data: 0u64 }
+    if !rxact_wr_ctx(ctx_ptr, ctx) {
+        if is_new { let _ = NtdllCHost.reg_delete_key(rk.handle) }
+        NtdllCHost.close_handle(rk.handle)
+        let _ = heap_free_bytes(mut st, ctx_ptr)
+        return STATUS_ACCESS_VIOLATION
+    }
+    if is_new {
+        let info = zero_vec(RXACT_INFO_SIZE)
+        vec_put_u32_le(mut info, 0u64, RXACT_REVISION)
+        let rc = rxact_set_val(st, rk.handle, "", REG_NONE, info.view_of())
+        if rc != STATUS_SUCCESS || !wr_u64_checked(out_ctx_va, ctx_ptr) {
+            let _ = NtdllCHost.reg_delete_key(rk.handle)
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return if rc != STATUS_SUCCESS { rc } else { STATUS_ACCESS_VIOLATION }
+        }
+        return STATUS_RXACT_STATE_CREATED
+    }
+    let info_val = match try NtdllCHost.reg_value_info(rk.handle, .Some(""), 0u32) {
+        .Ok(v) => v
+        .Err(.Unavailable) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return STATUS_NOT_SUPPORTED
+        }
+        .Err(.NtStatus(rc)) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return rc
+        }
+        .Err(.Win32(ec)) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return map_registry_error(st, rk.handle, ec)
+        }
+    }
+    if info_val.data.len() != RXACT_INFO_SIZE || sl_u32_le(info_val.data.view_of(), 0u64) != RXACT_REVISION {
+        NtdllCHost.close_handle(rk.handle)
+        let _ = heap_free_bytes(mut st, ctx_ptr)
+        return STATUS_UNKNOWN_REVISION
+    }
+    let log_val = match try NtdllCHost.reg_value_info(rk.handle, .Some("Log"), 0u32) {
+        .Ok(v) => v
+        .Err(.Win32(2u32)) => {
+            if !wr_u64_checked(out_ctx_va, ctx_ptr) {
+                NtdllCHost.close_handle(rk.handle)
+                let _ = heap_free_bytes(mut st, ctx_ptr)
+                return STATUS_ACCESS_VIOLATION
+            }
+            return STATUS_SUCCESS
+        }
+        .Err(.NtStatus(STATUS_OBJECT_NAME_NOT_FOUND)) => {
+            if !wr_u64_checked(out_ctx_va, ctx_ptr) {
+                NtdllCHost.close_handle(rk.handle)
+                let _ = heap_free_bytes(mut st, ctx_ptr)
+                return STATUS_ACCESS_VIOLATION
+            }
+            return STATUS_SUCCESS
+        }
+        .Err(.Unavailable) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return STATUS_NOT_SUPPORTED
+        }
+        .Err(.NtStatus(rc)) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return rc
+        }
+        .Err(.Win32(ec)) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return map_registry_error(st, rk.handle, ec)
+        }
+    }
+    if commit == 0u8 {
+        NtdllCHost.close_handle(rk.handle)
+        let _ = heap_free_bytes(mut st, ctx_ptr)
+        return STATUS_RXACT_COMMIT_NECESSARY
+    }
+    if log_val.ty != REG_BINARY {
+        NtdllCHost.close_handle(rk.handle)
+        let _ = heap_free_bytes(mut st, ctx_ptr)
+        return STATUS_RXACT_INVALID_STATE
+    }
+    let actions = match rxact_parse_log(log_val.data.view_of()) {
+        .Ok(a) => a
+        .Err(rc) => {
+            NtdllCHost.close_handle(rk.handle)
+            let _ = heap_free_bytes(mut st, ctx_ptr)
+            return rc
+        }
+    }
+    if NtdllCHost.reg_rxact_commit(root_dir, false, actions) is .Some(err) {
+        NtdllCHost.close_handle(rk.handle)
+        let _ = heap_free_bytes(mut st, ctx_ptr)
+        return rxact_map_commit_err(st, err)
+    }
+    rxact_del_val(rk.handle, "Log")
+    if !wr_u64_checked(out_ctx_va, ctx_ptr) {
+        NtdllCHost.close_handle(rk.handle)
+        let _ = heap_free_bytes(mut st, ctx_ptr)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_RXACT_COMMITTED
+}
+
+pub fn rtl_start_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let ctx = match rxact_rd_ctx(ctx_va) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if ctx.data != 0u64 { return STATUS_RXACT_INVALID_STATE }
+    let r1 = NtdllCHost.reg_check_access(ctx.root_dir, 0u32)
+    if r1 != 0u32 { return map_registry_error(st, ctx.root_dir, r1) }
+    let r2 = NtdllCHost.reg_check_access(ctx.key_handle, 0u32)
+    if r2 != 0u32 { return map_registry_error(st, ctx.key_handle, r2) }
+    let buf = heap_alloc_bytes(mut st, RXACT_DEFAULT_BUF_SIZE, true)
+    if buf == 0u64 { return STATUS_NO_MEMORY }
+    let hdr = RxactHdr {
+        action_count: 0u32
+        buffer_size: RXACT_DEFAULT_BUF_SIZE.to_u32()
+        current_size: RXACT_DATA_SIZE.to_u32()
+    }
+    if !rxact_wr_hdr(buf, hdr) {
+        let _ = heap_free_bytes(mut st, buf)
+        return STATUS_ACCESS_VIOLATION
+    }
+    ctx.data = buf
+    if !rxact_wr_ctx(ctx_va, ctx) {
+        let _ = heap_free_bytes(mut st, buf)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_abort_rxact(mut st: NtdllCState, ctx_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let ctx = match rxact_rd_ctx(ctx_va) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if ctx.data == 0u64 { return STATUS_RXACT_INVALID_STATE }
+    let old = ctx.data
+    ctx.can_use_handles = 1u8
+    ctx.data = 0u64
+    if !rxact_wr_ctx(ctx_va, ctx) { return STATUS_ACCESS_VIOLATION }
+    let _ = heap_free_bytes(mut st, old)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_add_attribute_action_to_rxact(
+    mut st: NtdllCState,
+    ctx_va: u64,
+    action_type: u32,
+    key_name_va: u64,
+    key_handle: u64,
+    has_value_name: bool,
+    val_name_va: u64,
+    val_type: u32,
+    val_data_va: u64,
+    val_data_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if action_type != RXACT_DELETE_KEY && action_type != RXACT_SET_VALUE_KEY {
+        return STATUS_INVALID_PARAMETER
+    }
+    let ctx = match rxact_rd_ctx(ctx_va) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if ctx.data == 0u64 { return STATUS_RXACT_INVALID_STATE }
+    let key_raw = match rxact_read_unicode_raw(key_name_va, false) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let val_raw: Vec<u8> = if has_value_name {
+        if val_name_va == 0u64 {
+            if action_type == RXACT_DELETE_KEY { [] } else { return STATUS_INVALID_PARAMETER }
+        } else {
+            match rxact_read_unicode_raw(val_name_va, true) {
+                .Ok(v) => v
+                .Err(e) => return e
+            }
+        }
+    } else {
+        []
+    }
+    let data_raw: Vec<u8> = if action_type == RXACT_SET_VALUE_KEY {
+        let sz = val_data_size.to_u64()
+        if sz == 0u64 {
+            []
+        } else if sz > RXACT_MAX_VALUE_DATA_BYTES {
+            return STATUS_INSUFFICIENT_RESOURCES
+        } else if val_data_va == 0u64 {
+            return STATUS_INVALID_PARAMETER
+        } else {
+            let .Some(b) = rd_bytes_checked(val_data_va, sz) else { return STATUS_ACCESS_VIOLATION }
+            move b
+        }
+    } else {
+        []
+    }
+    let hdr = match rxact_rd_hdr(ctx.data) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    let cur_sz = hdr.current_size.to_u64()
+    let buf_sz = hdr.buffer_size.to_u64()
+    if cur_sz < RXACT_DATA_SIZE || buf_sz < cur_sz || buf_sz > RXACT_MAX_LOG_BYTES {
+        return STATUS_RXACT_INVALID_STATE
+    }
+    if hdr.action_count >= RXACT_MAX_ACTIONS { return STATUS_NO_MEMORY }
+    if !probe_write(ctx.data, buf_sz) { return STATUS_ACCESS_VIOLATION }
+    let .Some(k_al) = align_up4(key_raw.len()) else { return STATUS_NO_MEMORY }
+    let .Some(v_al) = align_up4(val_raw.len()) else { return STATUS_NO_MEMORY }
+    let d_al = if action_type == RXACT_SET_VALUE_KEY {
+        align_up4(data_raw.len()) ?? return STATUS_NO_MEMORY
+    } else {
+        0u64
+    }
+    let act_sz = RXACT_ACTION_SIZE + k_al + v_al + d_al
+    let req_sz = cur_sz + act_sz
+    if req_sz > RXACT_MAX_LOG_BYTES { return STATUS_NO_MEMORY }
+    if req_sz > buf_sz {
+        let new_sz = if buf_sz < RXACT_DEFAULT_BUF_SIZE { RXACT_DEFAULT_BUF_SIZE } else { buf_sz }
+        while new_sz < req_sz {
+            let doubled = new_sz * 2u64
+            new_sz = if doubled <= RXACT_MAX_LOG_BYTES { doubled } else { RXACT_MAX_LOG_BYTES }
+        }
+        let new_buf = heap_alloc_bytes(mut st, new_sz, true)
+        if new_buf == 0u64 { return STATUS_NO_MEMORY }
+        let .Some(existing) = rd_bytes_checked(ctx.data, cur_sz) else {
+            let _ = heap_free_bytes(mut st, new_buf)
+            return STATUS_ACCESS_VIOLATION
+        }
+        wr_bytes_raw(new_buf, existing.view_of())
+        hdr.buffer_size = new_sz.to_u32()
+        let _ = rxact_wr_hdr(new_buf, hdr)
+        let old = ctx.data
+        ctx.data = new_buf
+        if !rxact_wr_ctx(ctx_va, ctx) {
+            let _ = heap_free_bytes(mut st, new_buf)
+            return STATUS_ACCESS_VIOLATION
+        }
+        let _ = heap_free_bytes(mut st, old)
+    }
+    let key_off = cur_sz + RXACT_ACTION_SIZE
+    let val_off = key_off + k_al
+    let data_off = val_off + v_al
+    let rec = zero_vec(RXACT_ACTION_SIZE)
+    vec_put_u32_le(mut rec, 0u64, act_sz.to_u32())
+    vec_put_u32_le(mut rec, 4u64, action_type)
+    vec_put_u16_le(mut rec, 8u64, key_raw.len().to_u16())
+    vec_put_u16_le(mut rec, 10u64, key_raw.len().to_u16())
+    vec_put_u64_le(mut rec, 16u64, key_off)
+    vec_put_u16_le(mut rec, 24u64, val_raw.len().to_u16())
+    vec_put_u16_le(mut rec, 26u64, val_raw.len().to_u16())
+    vec_put_u64_le(mut rec, 32u64, val_off)
+    vec_put_u64_le(mut rec, 40u64, key_handle)
+    if action_type == RXACT_SET_VALUE_KEY {
+        vec_put_u32_le(mut rec, 48u64, val_type)
+        vec_put_u32_le(mut rec, 52u64, data_raw.len().to_u32())
+        vec_put_u64_le(mut rec, 56u64, data_off)
+    }
+    let base = ctx.data
+    wr_bytes_raw(base + cur_sz, rec.view_of())
+    if !key_raw.is_empty() { wr_bytes_raw(base + key_off, key_raw.view_of()) }
+    if k_al > key_raw.len() { port_guest_mem.GuestMemSys.zero(base + key_off + key_raw.len(), k_al - key_raw.len()) }
+    if !val_raw.is_empty() { wr_bytes_raw(base + val_off, val_raw.view_of()) }
+    if v_al > val_raw.len() { port_guest_mem.GuestMemSys.zero(base + val_off + val_raw.len(), v_al - val_raw.len()) }
+    if action_type == RXACT_SET_VALUE_KEY {
+        if !data_raw.is_empty() { wr_bytes_raw(base + data_off, data_raw.view_of()) }
+        if d_al > data_raw.len() { port_guest_mem.GuestMemSys.zero(base + data_off + data_raw.len(), d_al - data_raw.len()) }
+    }
+    hdr.current_size = req_sz.to_u32()
+    hdr.action_count += 1u32
+    let _ = rxact_wr_hdr(base, hdr)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_apply_rxact(mut st: NtdllCState, ctx_va: u64, flush: bool) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let ctx = match rxact_rd_ctx(ctx_va) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if ctx.data == 0u64 { return STATUS_RXACT_INVALID_STATE }
+    let hdr = match rxact_rd_hdr(ctx.data) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    let cur_sz = hdr.current_size.to_u64()
+    let buf_sz = hdr.buffer_size.to_u64()
+    if hdr.action_count > RXACT_MAX_ACTIONS || cur_sz < RXACT_DATA_SIZE
+        || buf_sz < cur_sz || buf_sz > RXACT_MAX_LOG_BYTES
+    {
+        return STATUS_RXACT_INVALID_STATE
+    }
+    let .Some(raw_log) = rd_bytes_checked(ctx.data, cur_sz) else { return STATUS_ACCESS_VIOLATION }
+    let actions = match rxact_parse_log(raw_log.view_of()) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if flush {
+        let rc = rxact_set_val(st, ctx.key_handle, "Log", REG_BINARY, raw_log.view_of())
+        if rc != STATUS_SUCCESS { return rc }
+        let frc = NtdllCHost.reg_flush_key(ctx.key_handle)
+        if frc != STATUS_SUCCESS {
+            rxact_del_val(ctx.key_handle, "Log")
+            return frc
+        }
+    }
+    if NtdllCHost.reg_rxact_commit(ctx.root_dir, ctx.can_use_handles != 0u8, actions) is .Some(err) {
+        if flush { rxact_del_val(ctx.key_handle, "Log") }
+        return rxact_map_commit_err(st, err)
+    }
+    if flush { rxact_del_val(ctx.key_handle, "Log") }
+    let old = ctx.data
+    ctx.can_use_handles = 1u8
+    ctx.data = 0u64
+    if !rxact_wr_ctx(ctx_va, ctx) { return STATUS_ACCESS_VIOLATION }
+    let _ = heap_free_bytes(mut st, old)
+    STATUS_SUCCESS
+}

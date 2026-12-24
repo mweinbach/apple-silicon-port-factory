@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/completion.rs.
+// Win64 completion ports and reserve objects adapted from Wine 12.0-rc2
+// dlls/ntdll/unix/{sync,server}.c, server/completion.c and tests/file.c.
+// Copyright 1996-1998 Marcus Meissner, 1997, 1999 Alexandre Julliard,
+// 1999-2000 Juergen Schmied, 2003 Eric Pouech and Wine contributors.
+
+/// Win64 I/O completion ports and reserve objects (`NtCreateIoCompletion`,
+/// `NtOpenIoCompletion`, `NtAllocateReserveObject`, `NtSetIoCompletion`,
+/// `NtSetIoCompletionEx`, `NtRemoveIoCompletionEx`), plus `pub` hooks for
+/// `NtRemoveIoCompletion`, `NtQueryObject`, and `NtClose`.
+namespace win32_ntdll_c
+
+priv struct IocpQueue {
+    name: Option<str>
+    open_handles: u32
+    packets: Vec<HostIocpPacket>
+}
+
+@derive(Copy, Eq, Show)
+priv struct IocpHandle {
+    queue_id: u32
+    rights: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ReserveObj {
+    kind: u32
+    p0: u64
+    p1: u64
+    p2: u64
+    p3: u64
+}
+
+pub struct CompletionState {
+    priv next_queue_id: u32
+    priv queues: Map<u32, IocpQueue>
+    pub port_handles: Map<u64, IocpHandle>
+    pub reserves: Map<u64, ReserveObj>
+    priv named: Map<str, u32>
+}
+
+pub fn completion_state_new() -> CompletionState {
+    CompletionState {
+        next_queue_id: 1u32
+        queues: Map.new()
+        port_handles: Map.new()
+        reserves: Map.new()
+        named: Map.new()
+    }
+}
+
+priv fn completion_find_named(st: NtdllCState, name: str, ignore_case: bool) -> Option<u32> {
+    if !ignore_case {
+        return st.completion.named.lookup(name)
+    }
+    for k in st.completion.named.keys_view() {
+        if eq_ascii_icase(k, name) {
+            return st.completion.named.lookup(k)
+        }
+    }
+    .None
+}
+
+pub fn completion_close_handle(mut st: NtdllCState, handle: u64) -> bool {
+    if (handle & HANDLE_KIND_MASK) == HANDLE_PREFIX_RESERVE {
+        return st.completion.reserves.remove(handle).is_some()
+    }
+    let .Some(hh) = st.completion.port_handles.remove(handle) else { return false }
+    if st.completion.queues.remove(hh.queue_id) is .Some(q_val) {
+        let q = q_val
+        if q.open_handles > 1u32 {
+            q.open_handles -= 1u32
+            st.completion.queues.insert(hh.queue_id, move q)
+        } else if q.name is .Some(nm) {
+            if st.completion.named.lookup(nm) == .Some(hh.queue_id) {
+                let _ = st.completion.named.remove(nm)
+            }
+        }
+    }
+    true
+}
+
+pub fn completion_query_object(st: NtdllCState, handle: u64, flags: u32) -> Option<OwnedObjectInfo> {
+    if (handle & HANDLE_KIND_MASK) == HANDLE_PREFIX_RESERVE {
+        let .Some(r) = st.completion.reserves.lookup(handle) else { return .None }
+        let tn = if r.kind == 0u32 { "UserApcReserve" } else { "IoCompletionReserve" }
+        return .Some(OwnedObjectInfo {
+            type_name: tn
+            name: .None
+            granted_access: 0x001F_0003u32
+            handle_count: 1u32
+            pointer_count: 1u32
+            flags
+        })
+    }
+    let .Some(hh) = st.completion.port_handles.lookup(handle) else { return .None }
+    let .Some(q) = st.completion.queues.get_view(hh.queue_id) else { return .None }
+    let full_name: Option<str> = match q.name {
+        .Some(nm) => .Some(str_concat("\\BaseNamedObjects\\", nm))
+        .None => .None
+    }
+    .Some(OwnedObjectInfo {
+        type_name: "IoCompletionPort"
+        name: move full_name
+        granted_access: hh.rights
+        handle_count: q.open_handles
+        pointer_count: q.open_handles
+        flags
+    })
+}
+
+/// Expose named local IOCPs under `\BaseNamedObjects` for `NtQueryDirectoryObject`.
+pub fn completion_list_named(st: NtdllCState, mut out: Vec<HostNamedObject>) {
+    for k in st.completion.named.keys_view() {
+        out.push(HostNamedObject { name: k.clone(), type_name: "IoCompletion" })
+    }
+}
+
+priv fn completion_connect(
+    mut st: NtdllCState,
+    out_va: u64,
+    access: u32,
+    attr_va: u64,
+    create: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if !create && attr_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if (access & 0x0100_0000u32) != 0u32 { return STATUS_PRIVILEGE_NOT_HELD }
+    let attr = match parse_sync_object_attrs(st, attr_va, create) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    let hflags = handle_inherit_flag(attr.flags)
+    let rights: u32 = access & 3u32
+    if (access & 0x1200_0000u32) != 0u32 { rights = 3u32 }
+    if (access & 0x8000_0000u32) != 0u32 { rights = rights | 1u32 }
+    if (access & 0x4000_0000u32) != 0u32 { rights = rights | 2u32 }
+
+    if attr.name is .None {
+        if !create { return STATUS_OBJECT_PATH_SYNTAX_BAD }
+        if NtdllCHost.host_iocp_create_or_open(true, access, .None, attr.flags) is .Some(res) {
+            let (hh, status) = res
+            if status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_EXISTS {
+                return status
+            }
+            if !wr_u64_checked(out_va, hh) {
+                NtdllCHost.close_handle(hh)
+                return STATUS_ACCESS_VIOLATION
+            }
+            return status
+        }
+        let qid = st.completion.next_queue_id
+        st.completion.next_queue_id += 1u32
+        st.completion.queues.insert(qid, IocpQueue { name: .None, open_handles: 1u32, packets: [] })
+        let h = alloc_handle(mut st, HANDLE_PREFIX_IOCP, hflags)
+        st.completion.port_handles.insert(h, IocpHandle { queue_id: qid, rights })
+        if !wr_u64_checked(out_va, h) {
+            let _ = try_close_handle(mut st, h)
+            return STATUS_ACCESS_VIOLATION
+        }
+        return STATUS_SUCCESS
+    }
+
+    let .Some(nm) = attr.name else { return STATUS_INVALID_PARAMETER }
+    let ignore_case = (attr.flags & OBJ_CASE_INSENSITIVE) != 0u32
+    if directory_base_named_exists(st, nm, ignore_case) || lpc_base_named_exists(st, nm, ignore_case) {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    if NtdllCHost.host_named_object_exists(nm, ignore_case) is .Some(kind) {
+        if kind != "IoCompletionPort" && kind != "IoCompletion" {
+            return STATUS_OBJECT_TYPE_MISMATCH
+        }
+    }
+    if NtdllCHost.host_iocp_create_or_open(create, access, .Some(nm.clone()), attr.flags) is .Some(res) {
+        let (hh, status) = res
+        if status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_EXISTS {
+            return status
+        }
+        if !wr_u64_checked(out_va, hh) {
+            NtdllCHost.close_handle(hh)
+            return STATUS_ACCESS_VIOLATION
+        }
+        return status
+    }
+
+    if completion_find_named(st, nm, ignore_case) is .Some(qid) {
+        if create && (attr.flags & OBJ_OPENIF) == 0u32 {
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+        let .Some(q_val) = st.completion.queues.remove(qid) else { return STATUS_INVALID_HANDLE }
+        let q = q_val
+        q.open_handles += 1u32
+        st.completion.queues.insert(qid, move q)
+        let h = alloc_handle(mut st, HANDLE_PREFIX_IOCP, hflags)
+        st.completion.port_handles.insert(h, IocpHandle { queue_id: qid, rights })
+        if !wr_u64_checked(out_va, h) {
+            let _ = try_close_handle(mut st, h)
+            return STATUS_ACCESS_VIOLATION
+        }
+        return if create { STATUS_OBJECT_NAME_EXISTS } else { STATUS_SUCCESS }
+    }
+
+    if !create { return STATUS_OBJECT_NAME_NOT_FOUND }
+    let qid = st.completion.next_queue_id
+    st.completion.next_queue_id += 1u32
+    st.completion.queues.insert(qid, IocpQueue { name: .Some(nm.clone()), open_handles: 1u32, packets: [] })
+    st.completion.named.insert(nm, qid)
+    let h = alloc_handle(mut st, HANDLE_PREFIX_IOCP, hflags)
+    st.completion.port_handles.insert(h, IocpHandle { queue_id: qid, rights })
+    if !wr_u64_checked(out_va, h) {
+        let _ = try_close_handle(mut st, h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn nt_create_io_completion(
+    mut st: NtdllCState,
+    out_va: u64,
+    access: u32,
+    attr_va: u64,
+    _concurrency: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    completion_connect(mut st, out_va, access, attr_va, true)
+}
+
+pub fn nt_open_io_completion(
+    mut st: NtdllCState,
+    out_va: u64,
+    access: u32,
+    attr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    completion_connect(mut st, out_va, access, attr_va, false)
+}
+
+pub fn nt_allocate_reserve_object(
+    mut st: NtdllCState,
+    out_va: u64,
+    attr_va: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if kind > 1u32 { return STATUS_INVALID_PARAMETER }
+    let attr = match parse_sync_object_attrs(st, attr_va, true) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if attr.name.is_some() { return STATUS_NOT_SUPPORTED }
+    let h = alloc_handle(mut st, HANDLE_PREFIX_RESERVE, handle_inherit_flag(attr.flags))
+    st.completion.reserves.insert(h, ReserveObj { kind, p0: 0u64, p1: 0u64, p2: 0u64, p3: 0u64 })
+    if !wr_u64_checked(out_va, h) {
+        let _ = try_close_handle(mut st, h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// Stage a 4-word packet into a reserve object (`kind == 0` APC, `kind == 1` IOCP).
+pub fn completion_stage_reserve(
+    mut st: NtdllCState,
+    handle: u64,
+    kind: u32,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> Result<(u64, u64, u64, u64), u32> needs { NtdllCHost } {
+    let .Some(r_val) = st.completion.reserves.lookup(handle) else {
+        return .Err(invalid_or_mismatch_handle(st, handle))
+    }
+    if r_val.kind != kind {
+        return .Err(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    let updated = ReserveObj { kind, p0, p1, p2, p3 }
+    st.completion.reserves.insert(handle, updated)
+    .Ok((p0, p1, p2, p3))
+}
+
+priv fn completion_post(
+    mut st: NtdllCState,
+    handle: u64,
+    reserve_opt: Option<u64>,
+    key: u64,
+    value: u64,
+    status: u32,
+    bytes: u64,
+) -> u32 needs { NtdllCHost } {
+    let pkt = HostIocpPacket {
+        key
+        overlapped: value
+        internal_status: status.to_u64()
+        bytes
+    }
+    if reserve_opt is .Some(rh) {
+        match completion_stage_reserve(mut st, rh, 1u32, pkt.key, pkt.overlapped, pkt.internal_status, pkt.bytes) {
+            .Ok(_) => {}
+            .Err(e) => return e
+        }
+    }
+    if st.completion.port_handles.lookup(handle) is .Some(hh) {
+        if (hh.rights & 2u32) != 2u32 { return STATUS_ACCESS_DENIED }
+        let .Some(q_val) = st.completion.queues.remove(hh.queue_id) else { return STATUS_INVALID_HANDLE }
+        let q = q_val
+        q.packets.push(pkt)
+        st.completion.queues.insert(hh.queue_id, move q)
+        return STATUS_SUCCESS
+    }
+    if NtdllCHost.host_iocp_post(handle, pkt) is .Some(rc) {
+        return rc
+    }
+    invalid_or_mismatch_handle(st, handle)
+}
+
+pub fn nt_set_io_completion(
+    mut st: NtdllCState,
+    handle: u64,
+    key: u64,
+    value: u64,
+    status: u32,
+    bytes: u64,
+) -> u32 needs { NtdllCHost } {
+    completion_post(mut st, handle, .None, key, value, status, bytes)
+}
+
+pub fn nt_set_io_completion_ex(
+    mut st: NtdllCState,
+    handle: u64,
+    reserve: u64,
+    key: u64,
+    value: u64,
+    status: u32,
+    bytes: u64,
+) -> u32 needs { NtdllCHost } {
+    if reserve == 0u64 { return STATUS_INVALID_HANDLE }
+    completion_post(mut st, handle, .Some(reserve), key, value, status, bytes)
+}
+
+/// Dequeue up to `count` packets from a local IOCP (used by `NtRemoveIoCompletionEx`
+/// and exported for `win32-ntdll-core`'s `NtRemoveIoCompletion`).
+pub fn completion_dequeue_local(
+    mut st: NtdllCState,
+    handle: u64,
+    count: u32,
+) -> Option<Result<Vec<HostIocpPacket>, u32>> {
+    let .Some(hh) = st.completion.port_handles.lookup(handle) else { return .None }
+    if (hh.rights & 2u32) != 2u32 { return .Some(.Err(STATUS_ACCESS_DENIED)) }
+    let .Some(q_val) = st.completion.queues.remove(hh.queue_id) else {
+        return .Some(.Err(STATUS_INVALID_HANDLE))
+    }
+    let q = q_val
+    let avail = q.packets.len()
+    if avail == 0u64 {
+        st.completion.queues.insert(hh.queue_id, move q)
+        return .Some(.Ok([]))
+    }
+    let take_n = if avail < count.to_u64() { avail } else { count.to_u64() }
+    let taken: Vec<HostIocpPacket> = Vec.with_capacity(take_n)
+    let rest: Vec<HostIocpPacket> = Vec.with_capacity(avail - take_n)
+    for i in 0u64..avail {
+        if i < take_n {
+            taken.push(q.packets[i])
+        } else {
+            rest.push(q.packets[i])
+        }
+    }
+    q.packets = move rest
+    st.completion.queues.insert(hh.queue_id, move q)
+    .Some(.Ok(move taken))
+}
+
+pub fn nt_remove_io_completion_ex(
+    mut st: NtdllCState,
+    handle: u64,
+    info_va: u64,
+    count: u32,
+    written_va: u64,
+    timeout_va: u64,
+    alertable: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if count == 0u32 { return STATUS_INVALID_PARAMETER }
+    let delay = match checked_wait_timeout_100ns(timeout_va) {
+        .Ok(d) => d
+        .Err(e) => return e
+    }
+    let total_bytes = count.to_u64() * 32u64
+    if !probe_write(written_va, 4u64) || !probe_write(info_va, total_bytes) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    // Wine 12.0-rc2 and Windows write 1 into `*written` on an empty dequeue / timeout.
+    let completed: u32 = 1u32
+    let status: u32 = if completion_dequeue_local(mut st, handle, count) is .Some(res) {
+        match res {
+            .Err(e) => e
+            .Ok(pkts) => {
+                if pkts.is_empty() {
+                    STATUS_TIMEOUT
+                } else {
+                    completed = pkts.len().to_u32()
+                    let entry = zero_vec(32u64)
+                    for i in 0u64..pkts.len() {
+                        let p = pkts[i]
+                        vec_put_u64_le(mut entry, 0u64, p.key)
+                        vec_put_u64_le(mut entry, 8u64, p.overlapped)
+                        vec_put_u64_le(mut entry, 16u64, p.internal_status)
+                        vec_put_u64_le(mut entry, 24u64, p.bytes)
+                        if !wr_bytes_checked(info_va + i * 32u64, entry.view_of()) {
+                            return STATUS_ACCESS_VIOLATION
+                        }
+                    }
+                    STATUS_SUCCESS
+                }
+            }
+        }
+    } else {
+        let host_timeout: Option<i64> = if delay is .Some(d) {
+            if d > 0x7FFF_FFFF_FFFF_FFFFu64 { .Some(0x7FFF_FFFF_FFFF_FFFFi64) } else { .Some(d.cast_signed()) }
+        } else {
+            .None
+        }
+        match NtdllCHost.host_iocp_dequeue(handle, count, host_timeout, alertable != 0u8) {
+            .NotOwned => invalid_or_mismatch_handle(st, handle)
+            .Status(e) => e
+            .Timeout => STATUS_TIMEOUT
+            .Alerted => NtdllCHost.alert_status()
+            .Packets(pkts) => {
+                if pkts.is_empty() {
+                    STATUS_TIMEOUT
+                } else {
+                    completed = pkts.len().to_u32()
+                    let entry = zero_vec(32u64)
+                    for i in 0u64..pkts.len() {
+                        let p = pkts[i]
+                        vec_put_u64_le(mut entry, 0u64, p.key)
+                        vec_put_u64_le(mut entry, 8u64, p.overlapped)
+                        vec_put_u64_le(mut entry, 16u64, p.internal_status)
+                        vec_put_u64_le(mut entry, 24u64, p.bytes)
+                        if !wr_bytes_checked(info_va + i * 32u64, entry.view_of()) {
+                            return STATUS_ACCESS_VIOLATION
+                        }
+                    }
+                    STATUS_SUCCESS
+                }
+            }
+        }
+    }
+    if !wr_u32_checked(written_va, completed) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}

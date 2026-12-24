@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/{counted_cp,counters,short_name,
+// volume,wnf682}.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{locale.c,locale_private.h,rtlstr.c,
+// unix/security.c,unix/sync.c,unix/file.c}, include/{winternl,winioctl}.h.
+// Copyright 1993 Erik Bos, 1996-1998 Marcus Meissner, 2000, 2004, 2019, 2022
+// Alexandre Julliard, 2003 Eric Pouech, 2003 Thomas Mertes, 2007 Jeff Latimer
+// and Andrey Turkin, 2008 Jeff Zaroyko, 2011 Dmitry Timoshkov and Wine authors.
+// `RtlGenerate8dot3Name` contract from WDK `ntifs.h`.
+
+/// Counted code-page conversions (`RtlConsoleMultiByteToUnicodeN`,
+/// `RtlUnicodeStringToCountedOemString`), UUID counter allocation
+/// (`NtAllocateUuids`), DOS 8.3 short-name generation (`RtlGenerate8dot3Name`),
+/// volume queries (`NtQueryVolumeInformationFile`), and guest stereo WNF state
+/// (`NtQueryWnfStateData`).
+namespace win32_ntdll_c
+
+// ---------------------------------------------------------------------------
+// Counted code-page conversions (counted_cp.rs)
+// ---------------------------------------------------------------------------
+
+/// Decode UTF-8 bytes into UTF-16 code units (used when ACP == 65001 and no
+/// custom NLS table is installed), writing at most `cap_units` units.
+priv fn decode_utf8_to_utf16_units(src: [u8], cap_units: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n && out.len() < cap_units {
+        let b0 = src[i]
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n && (src[i + 1u64] & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (src[i + 1u64] & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 {
+                out.push(cp.to_u16())
+                i += 2u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n
+            && (src[i + 1u64] & 0xC0u8) == 0x80u8
+            && (src[i + 2u64] & 0xC0u8) == 0x80u8
+        {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((src[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+                | (src[i + 2u64] & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                out.push(cp.to_u16())
+                i += 3u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n
+            && (src[i + 1u64] & 0xC0u8) == 0x80u8
+            && (src[i + 2u64] & 0xC0u8) == 0x80u8
+            && (src[i + 3u64] & 0xC0u8) == 0x80u8
+        {
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((src[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((src[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+                | (src[i + 3u64] & 0x3Fu8).to_u32()
+            if cp >= 0x1_0000u32 && cp <= 0x10_FFFFu32 {
+                if out.len() + 2u64 > cap_units { break }
+                let u = cp - 0x1_0000u32
+                out.push((0xD800u32 | (u >> 10u32)).to_u16())
+                out.push((0xDC00u32 | (u & 0x3FFu32)).to_u16())
+                i += 4u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn rtl_console_multi_byte_to_unicode_n(
+    st: NtdllCState,
+    dst_va: u64,
+    capacity: u32,
+    written_va: u64,
+    src_va: u64,
+    bytes: u32,
+    special_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if special_va == 0u64 || (dst_va == 0u64 && capacity != 0u32) || (src_va == 0u64 && bytes != 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let cap_units = (capacity / 2u32).to_u64()
+    let bound = (if cap_units < bytes.to_u64() { cap_units } else { bytes.to_u64() }) * 2u64
+    if !probe_write(special_va, 4u64)
+        || (written_va != 0u64 && !probe_write(written_va, 4u64))
+        || (bound != 0u64 && !probe_read(src_va, bytes.to_u64()))
+        || (bound != 0u64 && (!probe_write(dst_va, bound) || !probe_read(dst_va, bound)))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let used: u32 = if bound == 0u64 {
+        0u32
+    } else if language_decode_ansi_opt(st, dst_va, capacity, src_va, bytes) is .Some(n) {
+        n
+    } else {
+        let .Some(raw) = rd_bytes_checked(src_va, bytes.to_u64()) else { return STATUS_ACCESS_VIOLATION }
+        match try NtdllCHost.mb_to_unicode_n(raw.view_of(), capacity) {
+            .Ok((units, rc)) => {
+                if rc != STATUS_SUCCESS { return rc }
+                let raw_out = u16_slice_to_le_bytes(units.view_of())
+                if !wr_bytes_checked(dst_va, raw_out.view_of()) { return STATUS_ACCESS_VIOLATION }
+                (units.len() * 2u64).to_u32()
+            }
+            .Err(.Unavailable) => {
+                // Default runtime ACP is UTF-8 (65001) before RtlResetRtlTranslations.
+                let units = decode_utf8_to_utf16_units(raw.view_of(), cap_units)
+                let raw_out = u16_slice_to_le_bytes(units.view_of())
+                if !wr_bytes_checked(dst_va, raw_out.view_of()) { return STATUS_ACCESS_VIOLATION }
+                (units.len() * 2u64).to_u32()
+            }
+            .Err(.NtStatus(rc)) => return rc
+            .Err(.Win32(ec)) => return win32_to_ntstatus(ec)
+        }
+    }
+    let has_control = false
+    let emitted = (used / 2u32).to_u64()
+    for i in 0u64..emitted {
+        if rd_u16_raw(dst_va + i * 2u64) < 0x20u16 {
+            has_control = true
+            break
+        }
+    }
+    if written_va != 0u64 {
+        wr_u32_raw(written_va, used)
+    }
+    wr_u32_raw(special_va, if has_control { 1u32 } else { 0u32 })
+    STATUS_SUCCESS
+}
+
+pub fn rtl_unicode_string_to_counted_oem_string(
+    mut st: NtdllCState,
+    dst_va: u64,
+    src_va: u64,
+    allocate: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !probe_read(src_va, 16u64)
+        || !probe_write(dst_va, 16u64)
+        || (allocate == 0u8 && !probe_read(dst_va, 16u64))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(s) = rd_unicode_desc(src_va) else { return STATUS_ACCESS_VIOLATION }
+    if s.len > s.max || (s.len & 1u16) != 0u16 || (s.len != 0u16 && s.buf == 0u64) {
+        return STATUS_INVALID_PARAMETER_2
+    }
+    let src_bytes = s.len.to_u64()
+    if !probe_read(s.buf, src_bytes) { return STATUS_ACCESS_VIOLATION }
+
+    let has_oem_codec = language_has_oem_codec(st)
+    let encoded_utf8: Vec<u8> = []
+    let need: u64 = if has_oem_codec {
+        let .Some(sz) = language_oem_strict_size(st, s.buf, s.len.to_u32()) else {
+            return STATUS_UNMAPPABLE_CHARACTER
+        }
+        sz.to_u64()
+    } else if s.len != 0u16 {
+        let .Some(raw) = rd_bytes_checked(s.buf, src_bytes) else { return STATUS_ACCESS_VIOLATION }
+        let .Some(utf8) = decode_utf16le_strict(raw.view_of()) else {
+            return STATUS_UNMAPPABLE_CHARACTER
+        }
+        encoded_utf8 = std.bytes.of_str(utf8)
+        encoded_utf8.len()
+    } else {
+        0u64
+    }
+    if need > 0xFFFFu64 { return STATUS_INVALID_PARAMETER_2 }
+    let len16 = need.to_u16()
+    let output_va = if allocate != 0u8 {
+        let p = heap_alloc_bytes(mut st, need, false)
+        if p == 0u64 { return STATUS_NO_MEMORY }
+        p
+    } else {
+        let dst_max = rd_u16_raw(dst_va + 2u64)
+        if dst_max < len16 { return STATUS_BUFFER_OVERFLOW }
+        let p = rd_u64_raw(dst_va + 8u64)
+        if p == 0u64 && len16 != 0u16 { return STATUS_INVALID_PARAMETER }
+        if !probe_write(p, need) { return STATUS_ACCESS_VIOLATION }
+        p
+    }
+    let used: u64 = if has_oem_codec {
+        language_oem_encode(st, output_va, need.to_u32(), s.buf, s.len.to_u32()).to_u64()
+    } else if need == 0u64 {
+        0u64
+    } else {
+        let .Some(units) = rd_wide_units(s.buf, src_bytes / 2u64) else {
+            if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+            return STATUS_ACCESS_VIOLATION
+        }
+        match try NtdllCHost.unicode_to_oem_n(units.view_of(), need.to_u32()) {
+            .Ok((out_b, rc)) => {
+                if rc != STATUS_SUCCESS {
+                    if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+                    return rc
+                }
+                if !wr_bytes_checked(output_va, out_b.view_of()) {
+                    if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+                    return STATUS_ACCESS_VIOLATION
+                }
+                out_b.len()
+            }
+            .Err(.Unavailable) => {
+                if !wr_bytes_checked(output_va, encoded_utf8.view_of()) {
+                    if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+                    return STATUS_ACCESS_VIOLATION
+                }
+                encoded_utf8.len()
+            }
+            .Err(.NtStatus(rc)) => {
+                if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+                return rc
+            }
+            .Err(.Win32(ec)) => {
+                if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+                return win32_to_ntstatus(ec)
+            }
+        }
+    }
+    if used != need {
+        if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
+        return STATUS_BUFFER_OVERFLOW
+    }
+    if allocate != 0u8 {
+        wr_u64_raw(dst_va + 8u64, output_va)
+        wr_u16_raw(dst_va + 2u64, len16)
+    }
+    wr_u16_raw(dst_va, len16)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// UUID counter allocation (counters.rs)
+// ---------------------------------------------------------------------------
+
+pub fn nt_allocate_uuids(
+    time_va: u64,
+    range_va: u64,
+    sequence_va: u64,
+    seed_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if time_va == 0u64 || range_va == 0u64 || sequence_va == 0u64 || seed_va == 0u64 {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if !probe_write(time_va, 8u64)
+        || !probe_write(range_va, 4u64)
+        || !probe_write(sequence_va, 4u64)
+        || !probe_write(seed_va, 6u64)
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Ok(u) = (try NtdllCHost.uuid_create_sequential()) else {
+        return STATUS_UNSUCCESSFUL
+    }
+    if u.bytes.len() < 16u64 || (u.status != 0u32 && u.status != 1824u32) {
+        return STATUS_UNSUCCESSFUL
+    }
+    let s = u.bytes.view_of()
+    let ticks = sl_u64_le(s, 0u64) & ((1u64 << 60u64) - 1u64)
+    let timestamp = std.u64.wrapping_sub(ticks, 5_748_192_000_000_000u64)
+    let seq = (((s[8u64].to_u16() << 8u16) | s[9u64].to_u16()) & 0x3FFFu16).to_u32()
+    let node: [u8; 6] = [s[10u64], s[11u64], s[12u64], s[13u64], s[14u64], s[15u64]]
+    if !wr_u64_checked(time_va, timestamp)
+        || !wr_u32_checked(range_va, 1u32)
+        || !wr_u32_checked(sequence_va, seq)
+        || !wr_bytes_checked(seed_va, node)
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if u.status == 1824u32 { RPC_NT_UUID_LOCAL_ONLY } else { STATUS_SUCCESS }
+}
+
+// ---------------------------------------------------------------------------
+// DOS 8.3 short-name generation (short_name.rs)
+// ---------------------------------------------------------------------------
+
+priv const DOT_U16: u16 = 46u16
+
+priv fn sn_is_skip(cp: u32) -> bool {
+    cp <= 0x20u32
+        || cp == 46u32 || cp == 34u32 || cp == 42u32 || cp == 47u32
+        || cp == 60u32 || cp == 62u32 || cp == 63u32 || cp == 92u32 || cp == 124u32
+}
+
+priv fn sn_is_underscore(cp: u32) -> bool {
+    cp == 58u32 || cp == 59u32 || cp == 44u32 || cp == 43u32
+        || cp == 61u32 || cp == 91u32 || cp == 93u32
+}
+
+priv fn sn_utf8_len_and_lead(cp: u32) -> (u64, u8) {
+    if cp < 0x80u32 { (1u64, cp.to_u8()) }
+    else if cp < 0x800u32 { (2u64, (0xC0u32 | (cp >> 6u32)).to_u8()) }
+    else if cp < 0x1_0000u32 { (3u64, (0xE0u32 | (cp >> 12u32)).to_u8()) }
+    else { (4u64, (0xF0u32 | (cp >> 18u32)).to_u8()) }
+}
+
+priv fn sn_component(st: NtdllCState, src: [u16], start: u64, end: u64, max_bytes: u64, extended: bool) -> Vec<u16> needs { NtdllCHost } {
+    let out: Vec<u16> = []
+    let remaining = max_bytes
+    let i = start
+    while i < end && remaining > 0u64 {
+        let w = src[i]
+        let cp: u32 = if w >= 0xD800u16 && w <= 0xDBFFu16 {
+            if i + 1u64 < end && src[i + 1u64] >= 0xDC00u16 && src[i + 1u64] <= 0xDFFFu16 {
+                let hi = (w - 0xD800u16).to_u32()
+                let lo = (src[i + 1u64] - 0xDC00u16).to_u32()
+                i += 2u64
+                0x1_0000u32 + (hi << 10u32) + lo
+            } else {
+                i += 1u64
+                continue
+            }
+        } else if w >= 0xDC00u16 && w <= 0xDFFFu16 {
+            i += 1u64
+            continue
+        } else {
+            i += 1u64
+            w.to_u32()
+        }
+        if sn_is_skip(cp) { continue }
+        let mapped = if sn_is_underscore(cp) {
+            95u32
+        } else if !extended && cp >= 0x80u32 {
+            continue
+        } else if cp < 0x1_0000u32 {
+            let up = upcase_unit_any(st, cp.to_u16())
+            up.to_u32()
+        } else {
+            cp
+        }
+        let (blen, lead) = sn_utf8_len_and_lead(mapped)
+        if lead == 0xE5u8 { continue }
+        if blen > remaining { break }
+        remaining -= blen
+        if mapped < 0x1_0000u32 {
+            out.push(mapped.to_u16())
+        } else {
+            let u = mapped - 0x1_0000u32
+            out.push((0xD800u32 | (u >> 10u32)).to_u16())
+            out.push((0xDC00u32 | (u & 0x3FFu32)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn sn_checksum(units: [u16]) -> u16 {
+    let hash: u16 = 0u16
+    for c in units {
+        hash = std.u16.wrapping_add(std.u16.wrapping_mul(hash, 37u16), c)
+    }
+    let prod = std.u32.wrapping_mul(hash.to_u32(), 314_159_269u32).cast_signed()
+    let mag = if prod < 0i32 { std.u32.wrapping_neg(prod.cast_unsigned()) } else { prod.cast_unsigned() }
+    ((mag % 1_000_000_007u32) & 0xFFFFu32).to_u16()
+}
+
+pub fn rtl_generate_8dot3_name(
+    st: NtdllCState,
+    name_va: u64,
+    allow_extended: u8,
+    ctx_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if name_va == 0u64 || ctx_va == 0u64 || out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(input) = rd_unicode_desc(name_va) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(output) = rd_unicode_desc(out_va) else { return STATUS_ACCESS_VIOLATION }
+    if input.buf == 0u64
+        || input.len == 0u16
+        || (input.len & 1u16) != 0u16
+        || input.len > input.max
+        || output.buf == 0u64
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if output.max < 24u16 { return STATUS_BUFFER_TOO_SMALL }
+    let .Some(ctx_raw) = rd_bytes_checked(ctx_va, 36u64) else { return STATUS_ACCESS_VIOLATION }
+    let cs = ctx_raw.view_of()
+    let csum = sl_u16_le(cs, 0u64)
+    let csum_ins = cs[2u64]
+    let name_len = cs[3u64]
+    let name_arr: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 { name_arr[i] = sl_u16_le(cs, 4u64 + i * 2u64) }
+    let ext_len = sl_u32_le(cs, 20u64)
+    let ext_arr: [u16; 4] = [0u16; 4]
+    for i in 0u64..4u64 { ext_arr[i] = sl_u16_le(cs, 24u64 + i * 2u64) }
+    let last_index = sl_u32_le(cs, 32u64)
+    if name_len > 8u8 || ext_len > 4u32 { return STATUS_INVALID_PARAMETER }
+    if last_index >= 999_999u32 { return STATUS_FILE_SYSTEM_LIMITATION }
+
+    let ext_flag = allow_extended != 0u8
+    if name_len == 0u8 || (csum_ins == 0u8 && last_index >= 4u32) {
+        let .Some(units) = rd_wide_units(input.buf, (input.len / 2u16).to_u64()) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let us = units.view_of()
+        if name_len == 0u8 {
+            let start: u64 = 0u64
+            while start < us.len() && us[start] == DOT_U16 { start += 1u64 }
+            let dot = us.len()
+            let j = us.len()
+            while j > start {
+                j -= 1u64
+                if us[j] == DOT_U16 {
+                    dot = j
+                    break
+                }
+            }
+            let stem = sn_component(st, us, start, dot, 6u64, ext_flag)
+            name_arr = [0u16; 8]
+            for i in 0u64..stem.len() { name_arr[i] = stem[i] }
+            name_len = stem.len().to_u8()
+            if dot < us.len() {
+                let ext = sn_component(st, us, dot + 1u64, us.len(), 3u64, ext_flag)
+                if !ext.is_empty() {
+                    ext_arr = [0u16; 4]
+                    ext_arr[0u64] = DOT_U16
+                    for i in 0u64..ext.len() { ext_arr[i + 1u64] = ext[i] }
+                    ext_len = (ext.len() + 1u64).to_u32()
+                }
+            }
+        }
+        if name_len <= 2u8 || last_index >= 4u32 {
+            let cur_v: Vec<u16> = []
+            for i in 0u64..name_len.to_u64() { cur_v.push(name_arr[i]) }
+            let pref = sn_component(st, cur_v.view_of(), 0u64, cur_v.len(), 2u64, true)
+            let stem: [u16; 8] = [0u16; 8]
+            for i in 0u64..pref.len() { stem[i] = pref[i] }
+            csum = sn_checksum(us)
+            let hex: str = "0123456789ABCDEF"
+            for i in 0u64..4u64 {
+                let d = ((csum >> (4u16 * i.to_u16())) & 15u16).to_u64()
+                stem[pref.len() + i] = hex.byte(d).to_u16()
+            }
+            name_arr = stem
+            name_len = (pref.len() + 4u64).to_u8()
+            csum_ins = 1u8
+            last_index = 0u32
+        }
+    }
+    last_index += 1u32
+
+    let result: [u16; 12] = [0u16; 12]
+    let pos: u64 = 8u64
+    let idx = last_index
+    while idx != 0u32 {
+        pos -= 1u64
+        result[pos] = 48u16 + (idx % 10u32).to_u16()
+        idx /= 10u32
+    }
+    pos -= 1u64
+    result[pos] = 126u16 // '~'
+    let cur_v: Vec<u16> = []
+    for i in 0u64..name_len.to_u64() { cur_v.push(name_arr[i]) }
+    let pref = sn_component(st, cur_v.view_of(), 0u64, cur_v.len(), pos, true)
+    let n = pref.len()
+    for i in 0u64..n { result[i] = pref[i] }
+    let suf_len = 8u64 - pos
+    for i in 0u64..suf_len { result[n + i] = result[pos + i] }
+    let total_len = n + suf_len
+    for i in 0u64..ext_len.to_u64() { result[total_len + i] = ext_arr[i] }
+    total_len += ext_len.to_u64()
+
+    if !probe_write(output.buf, total_len * 2u64) || !probe_write(out_va, 2u64) || !probe_write(ctx_va, 36u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    for i in 0u64..total_len {
+        wr_u16_raw(output.buf + i * 2u64, result[i])
+    }
+    wr_u16_raw(out_va, (total_len * 2u64).to_u16())
+    let out_ctx = zero_vec(36u64)
+    vec_put_u16_le(mut out_ctx, 0u64, csum)
+    out_ctx[2u64] = csum_ins
+    out_ctx[3u64] = name_len
+    for i in 0u64..8u64 { vec_put_u16_le(mut out_ctx, 4u64 + i * 2u64, name_arr[i]) }
+    vec_put_u32_le(mut out_ctx, 20u64, ext_len)
+    for i in 0u64..4u64 { vec_put_u16_le(mut out_ctx, 24u64 + i * 2u64, ext_arr[i]) }
+    vec_put_u32_le(mut out_ctx, 32u64, last_index)
+    wr_bytes_raw(ctx_va, out_ctx.view_of())
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Volume queries (volume.rs)
+// ---------------------------------------------------------------------------
+
+pub fn nt_query_volume_information_file(
+    st: NtdllCState,
+    handle: u64,
+    iosb_va: u64,
+    info_va: u64,
+    len: u32,
+    class: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if iosb_va == 0u64 || !probe_write(iosb_va, 16u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let count: u64 = 0u64
+    let status: u32 = if NtdllCHost.file_info(handle) is .Some(_) {
+        let size: u64 = match class {
+            3u32 => 24u64 // FileFsSizeInformation
+            4u32 => 8u64 // FileFsDeviceInformation
+            7u32 => 32u64 // FileFsFullSizeInformation
+            14u32 => 96u64 // FileFsFullSizeInformationEx
+            _ => {
+                if class >= 1u32 && class <= 14u32 { 0u64 } else { 1u64 }
+            }
+        }
+        if size == 0u64 {
+            STATUS_NOT_SUPPORTED
+        } else if size == 1u64 {
+            STATUS_INVALID_PARAMETER
+        } else if len.to_u64() < size {
+            STATUS_BUFFER_TOO_SMALL
+        } else {
+            match try NtdllCHost.volume_geometry(handle) {
+                .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+                .Err(.NtStatus(rc)) => rc
+                .Err(.Win32(ec)) => if ec == 13u32 { STATUS_UNSUCCESSFUL } else { win32_file_to_ntstatus(ec) }
+                .Ok(g) => {
+                    let snap = zero_vec(size)
+                    let rec_status: u32 = if class == 4u32 {
+                        match try NtdllCHost.volume_device(handle) {
+                            .Ok(d) => {
+                                vec_put_u32_le(mut snap, 0u64, d.device_type)
+                                vec_put_u32_le(mut snap, 4u64, d.characteristics)
+                                STATUS_SUCCESS
+                            }
+                            .Err(.NtStatus(rc)) => rc
+                            .Err(.Win32(ec)) => win32_file_to_ntstatus(ec)
+                            .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+                        }
+                    } else if g.total < g.free {
+                        STATUS_UNSUCCESSFUL
+                    } else {
+                        let used = g.total - g.free
+                        match checked_add64(used, g.available) {
+                            .None => STATUS_UNSUCCESSFUL
+                            .Some(caller) => {
+                                if class == 3u32 {
+                                    vec_put_u64_le(mut snap, 0u64, g.total)
+                                    vec_put_u64_le(mut snap, 8u64, g.available)
+                                } else if class == 7u32 {
+                                    vec_put_u64_le(mut snap, 0u64, g.total)
+                                    vec_put_u64_le(mut snap, 8u64, g.available)
+                                    vec_put_u64_le(mut snap, 16u64, g.free)
+                                } else {
+                                    vec_put_u64_le(mut snap, 0u64, g.total)
+                                    vec_put_u64_le(mut snap, 8u64, g.free)
+                                    vec_put_u64_le(mut snap, 24u64, caller)
+                                    vec_put_u64_le(mut snap, 32u64, g.available)
+                                    vec_put_u64_le(mut snap, 48u64, used)
+                                }
+                                vec_put_u32_le(mut snap, size - 8u64, g.sectors_per_cluster)
+                                vec_put_u32_le(mut snap, size - 4u64, g.bytes_per_sector)
+                                STATUS_SUCCESS
+                            }
+                        }
+                    }
+                    if rec_status != STATUS_SUCCESS {
+                        rec_status
+                    } else if info_va == 0u64 || !wr_bytes_checked(info_va, snap.view_of()) {
+                        STATUS_ACCESS_VIOLATION
+                    } else {
+                        count = size
+                        STATUS_SUCCESS
+                    }
+                }
+            }
+        }
+    } else {
+        invalid_or_mismatch_handle(st, handle)
+    }
+    if status != STATUS_INVALID_HANDLE && status != STATUS_OBJECT_TYPE_MISMATCH {
+        if !wr_u64_checked(iosb_va + 8u64, count) {
+            status = STATUS_ACCESS_VIOLATION
+        }
+    }
+    if !wr_u32_checked(iosb_va, status) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Stereo WNF state (wnf682.rs)
+// ---------------------------------------------------------------------------
+
+pub const WNF_DX_STEREO_CONFIG: u64 = 0x41C6_1629_A3BC_0C75u64
+
+/// Update the stereo preference WNF state (called by `DxgkSetStereoEnabled`).
+pub fn wnf_set_stereo(mut st: NtdllCState, enabled: bool) {
+    let old_stamp = (st.stereo_wnf & 0xFFFF_FFFFu64).to_u32()
+    let next_stamp = std.u32.wrapping_add(old_stamp, 1u32)
+    let stamp = if next_stamp == 0u32 { 1u32 } else { next_stamp }
+    let val: u64 = if enabled { 1u64 } else { 0u64 }
+    st.stereo_wnf = stamp.to_u64() | (val << 32u64)
+}
+
+pub fn nt_query_wnf_state_data(
+    st: NtdllCState,
+    name_va: u64,
+    type_id_va: u64,
+    scope_va: u64,
+    stamp_va: u64,
+    buffer_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(name) = rd_u64_checked(name_va) else { return STATUS_ACCESS_VIOLATION }
+    let decoded = name ^ 0x41C6_4E6D_A3BC_0074u64
+    let data_scope = (decoded >> 6u64) & 15u64
+    if (decoded & 15u64) != 1u64 || data_scope > 5u64
+        || ((decoded & 0x400u64) != 0u64 && data_scope != 0u64 && data_scope != 2u64 && data_scope != 4u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if type_id_va != 0u64 && !probe_read(type_id_va, 16u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if !probe_write(stamp_va, 4u64) || !probe_write(length_va, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(capacity) = rd_u32_checked(length_va) else { return STATUS_ACCESS_VIOLATION }
+    if capacity != 0u32 && !probe_write(buffer_va, capacity.to_u64()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if (data_scope == 0u64 || data_scope == 4u64 || data_scope == 5u64) && scope_va != 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if name != WNF_DX_STEREO_CONFIG {
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    let snap = st.stereo_wnf
+    let serial = (snap & 0xFFFF_FFFFu64).to_u32()
+    let required: u32 = if snap == 0u64 { 0u32 } else { 4u32 }
+    if required == 0u32 || capacity < required {
+        if !wr_u32_checked(stamp_va, serial) || !wr_u32_checked(length_va, required) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        return if required == 0u32 { STATUS_SUCCESS } else { STATUS_BUFFER_TOO_SMALL }
+    }
+    let val = (snap >> 32u64).to_u32()
+    if !wr_u32_checked(stamp_va, serial)
+        || !wr_u32_checked(length_va, required)
+        || !wr_u32_checked(buffer_va, val)
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}

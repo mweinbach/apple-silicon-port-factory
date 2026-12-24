@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/{jobs,native_user,manifest_prober}.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{rtl,misc,loader,actctx,unix/sync,
+// unix/signal_x86_64}.c, include/{winnt,ntuser,winternl}.h.
+// Copyright 1996-1998, 2010 Marcus Meissner, 1997, 1999, 2005 Alexandre
+// Julliard, 1999 Alex Korobka, 1999-2000 Juergen Schmied, 2003 Eric Pouech,
+// 2003 Thomas Mertes, 2025 Zhiyi Zhang for CodeWeavers and Wine contributors.
+
+/// Guest job objects (7 exports: `NtCreateJobObject`, `NtOpenJobObject`,
+/// `NtAssignProcessToJobObject`, `NtIsProcessInJob`,
+/// `NtQueryInformationJobObject`, `NtSetInformationJobObject`,
+/// `NtTerminateJobObject`), `NtUser` PFN tables & disabled SQM (14 exports:
+/// `NtCallbackReturn`, `NtdllDefWindowProc_{A,W}`, `NtdllDialogWndProc_{A,W}`,
+/// `RtlInitializeNtUserPfn`, `RtlResetNtUserPfn`, `RtlRetrieveNtUserPfn`,
+/// `WinSqm*`), and DLL manifest prober (1 export: `LdrSetDllManifestProber`).
+namespace win32_ntdll_c
+
+// ---------------------------------------------------------------------------
+// Jobs (jobs.rs)
+// ---------------------------------------------------------------------------
+
+pub fn nt_is_process_in_job(st: NtdllCState, proc_h: u64, job_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let pkind = NtdllCHost.classify_handle(proc_h)
+    let is_self = proc_h == CURRENT_PROCESS_HANDLE || pkind == .ProcessSelf
+    if !is_self && pkind != .ProcessChild {
+        return invalid_or_mismatch_handle(st, proc_h)
+    }
+    let saved = get_last_error()
+    let res = try NtdllCHost.job_is_process_in(proc_h, job_h)
+    set_last_error(saved)
+    match res {
+        .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => rc
+        .Err(.Win32(ec)) => if ec == 6u32 { invalid_or_mismatch_handle(st, job_h) } else { win32_to_ntstatus(ec) }
+        .Ok(call) => {
+            if call.ret < 0i32 {
+                if call.err == 6u32 { invalid_or_mismatch_handle(st, job_h) } else { win32_to_ntstatus(call.err) }
+            } else if call.ret == 0i32 {
+                STATUS_PROCESS_NOT_IN_JOB
+            } else {
+                STATUS_PROCESS_IN_JOB
+            }
+        }
+    }
+}
+
+pub fn nt_query_information_job_object(
+    st: NtdllCState,
+    job_h: u64,
+    class: u32,
+    info_va: u64,
+    len: u32,
+    returned_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let minimum: u32 = match class {
+        1u32 => 48u32
+        2u32 => 64u32
+        3u32 => 16u32
+        4u32 => 4u32
+        9u32 => 144u32
+        11u32 => 2u32
+        14u32 => 16u32
+        _ => {
+            if class >= 53u32 { return STATUS_INVALID_PARAMETER }
+            return STATUS_NOT_SUPPORTED
+        }
+    }
+    if len < minimum { return STATUS_INFO_LENGTH_MISMATCH }
+    if returned_va != 0u64 && !probe_write(returned_va, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let cap: u32 = if len < 144u32 { len } else { 144u32 }
+    while true {
+        let saved = get_last_error()
+        let res = try NtdllCHost.job_query_info(job_h, class, cap)
+        set_last_error(saved)
+        let (bytes, written, call) = match res {
+            .Ok(v) => v
+            .Err(.Unavailable) => return STATUS_NOT_SUPPORTED
+            .Err(.NtStatus(rc)) => return rc
+            .Err(.Win32(ec)) => return match ec {
+                0u32 => STATUS_UNSUCCESSFUL
+                6u32 => invalid_or_mismatch_handle(st, job_h)
+                24u32 => STATUS_INFO_LENGTH_MISMATCH
+                _ => win32_to_ntstatus(ec)
+            }
+        }
+        let status: u32 = if call.ret != 0i32 {
+            STATUS_SUCCESS
+        } else if call.err == 234u32 && (class == 3u32 || class == 11u32 || class == 14u32) {
+            let needed = if class == 3u32 && bytes.len() >= 4u64 {
+                let count = sl_u32_le(bytes.view_of(), 0u64).to_u64()
+                let total = count * 8u64 + 8u64
+                if total > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { total.to_u32() }
+            } else {
+                written
+            }
+            let next = if needed < len { needed } else { len }
+            if next > cap {
+                cap = next
+                continue
+            }
+            if class != 3u32 { return STATUS_INFO_LENGTH_MISMATCH }
+            STATUS_MORE_ENTRIES
+        } else {
+            return match call.err {
+                0u32 => STATUS_UNSUCCESSFUL
+                6u32 => invalid_or_mismatch_handle(st, job_h)
+                24u32 => STATUS_INFO_LENGTH_MISMATCH
+                _ => win32_to_ntstatus(call.err)
+            }
+        }
+        if written.to_u64() > bytes.len() { return STATUS_UNSUCCESSFUL }
+        if !wr_bytes_checked(info_va, bytes.view_of()[0u64..written.to_u64()]) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        if returned_va != 0u64 && !wr_u32_checked(returned_va, written) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        return status
+    }
+    STATUS_UNSUCCESSFUL
+}
+
+priv fn job_connect(
+    st: NtdllCState,
+    out_va: u64,
+    access: u32,
+    attr_va: u64,
+    create: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !wr_u64_checked(out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
+    if !create && attr_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if access != 0x001F_003Fu32 && access != 0x1000_0000u32 && access != 0x0200_0000u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let attr = match parse_sync_object_attrs(st, attr_va, create) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    if !create && attr.name.is_none() { return STATUS_OBJECT_PATH_SYNTAX_BAD }
+    let inherit = (attr.flags & OBJ_INHERIT) != 0u32
+    let saved = get_last_error()
+    let res = if create {
+        try NtdllCHost.job_create(access, attr.name, inherit)
+    } else {
+        let .Some(nm) = attr.name else {
+            set_last_error(saved)
+            return STATUS_OBJECT_PATH_SYNTAX_BAD
+        }
+        try NtdllCHost.job_open(access, nm, inherit)
+    }
+    set_last_error(saved)
+    let (handle, error) = match res {
+        .Ok(v) => v
+        .Err(.Unavailable) => return STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => return rc
+        .Err(.Win32(ec)) => (0u64, ec)
+    }
+    if handle == 0u64 {
+        return match error {
+            2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+            6u32 => STATUS_OBJECT_TYPE_MISMATCH
+            0u32 => STATUS_UNSUCCESSFUL
+            _ => win32_to_ntstatus(error)
+        }
+    }
+    let status: u32 = if create && error == 183u32 {
+        if (attr.flags & OBJ_OPENIF) == 0u32 {
+            NtdllCHost.close_handle(handle)
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    }
+    if create && inherit {
+        let hf = win32_rt_base.HANDLE_FLAG_INHERIT
+        NtdllCHost.set_handle_flags(handle, hf, hf)
+    }
+    if !wr_u64_checked(out_va, handle) {
+        NtdllCHost.close_handle(handle)
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+pub fn nt_create_job_object(st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    job_connect(st, out_va, access, attr_va, true)
+}
+
+pub fn nt_open_job_object(st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    job_connect(st, out_va, access, attr_va, false)
+}
+
+priv fn job_map_call(call: HostWin32Call) -> u32 {
+    if call.ret != 0i32 { return STATUS_SUCCESS }
+    match call.err {
+        0u32 => STATUS_UNSUCCESSFUL
+        24u32 => STATUS_INFO_LENGTH_MISMATCH
+        1816u32 => STATUS_QUOTA_EXCEEDED
+        _ => win32_to_ntstatus(call.err)
+    }
+}
+
+pub fn nt_assign_process_to_job_object(st: NtdllCState, job_h: u64, proc_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let pkind = NtdllCHost.classify_handle(proc_h)
+    let is_self = proc_h == CURRENT_PROCESS_HANDLE || pkind == .ProcessSelf
+    if !is_self {
+        if pkind == .ProcessChild { return STATUS_ACCESS_DENIED }
+        return invalid_or_mismatch_handle(st, proc_h)
+    }
+    if NtdllCHost.classify_handle(job_h) != .Job {
+        return invalid_or_mismatch_handle(st, job_h)
+    }
+    let saved = get_last_error()
+    let res = try NtdllCHost.job_assign_process(job_h, proc_h)
+    set_last_error(saved)
+    match res {
+        .Ok(call) => job_map_call(call)
+        .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => rc
+        .Err(.Win32(ec)) => job_map_call(HostWin32Call { ret: 0i32, err: ec })
+    }
+}
+
+pub fn nt_terminate_job_object(st: NtdllCState, job_h: u64, status: u32) -> u32 needs { NtdllCHost } {
+    if NtdllCHost.classify_handle(job_h) != .Job {
+        return invalid_or_mismatch_handle(st, job_h)
+    }
+    NtdllCHost.job_terminate(job_h, status)
+}
+
+pub fn nt_set_information_job_object(
+    st: NtdllCState,
+    job_h: u64,
+    class: u32,
+    info_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let valid = match class {
+        2u32 => len == 64u32
+        4u32 | 6u32 => len == 4u32
+        7u32 => len == 16u32
+        9u32 => len == 144u32
+        11u32 => len != 0u32 && (len % 2u32) == 0u32
+        12u32 => len == 72u32
+        14u32 => len != 0u32 && (len % 16u32) == 0u32
+        15u32 => len == 8u32
+        _ => {
+            if class >= 53u32 { return STATUS_INVALID_PARAMETER }
+            return STATUS_NOT_SUPPORTED
+        }
+    }
+    if !valid { return STATUS_INFO_LENGTH_MISMATCH }
+    if (class == 11u32 && len / 2u32 > 65536u32) || (class == 14u32 && len / 16u32 > 65536u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(bytes) = rd_bytes_checked(info_va, len.to_u64()) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if (class == 2u32 || class == 9u32) && (sl_u32_le(bytes.view_of(), 16u64) & 0x2000u32) != 0u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    if NtdllCHost.classify_handle(job_h) != .Job {
+        return invalid_or_mismatch_handle(st, job_h)
+    }
+    let saved = get_last_error()
+    let res = try NtdllCHost.job_set_info(job_h, class, bytes.view_of())
+    set_last_error(saved)
+    match res {
+        .Ok(call) => job_map_call(call)
+        .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => rc
+        .Err(.Win32(ec)) => job_map_call(HostWin32Call { ret: 0i32, err: ec })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native USER procedure tables & SQM (native_user.rs)
+// ---------------------------------------------------------------------------
+
+priv const NTUSER_PROCS: u64 = 17u64
+priv const NTUSER_WORKERS: u64 = 11u64
+
+@derive(Copy, Eq, Show)
+priv enum NtUserMode {
+    Builtin
+    Reset
+    Custom
+}
+
+pub struct NativeUserState {
+    priv mode: NtUserMode
+    priv ansi: [u64; 17]
+    priv wide: [u64; 17]
+    priv workers: [u64; 11]
+    priv published_va: u64
+    priv published_vas: Vec<u64>
+}
+
+pub fn native_user_state_new() -> NativeUserState {
+    NativeUserState {
+        mode: .Builtin
+        ansi: [0u64; 17]
+        wide: [0u64; 17]
+        workers: [0u64; 11]
+        published_va: 0u64
+        published_vas: []
+    }
+}
+
+pub fn nt_callback_return(_result: u64, _length: u32, _status: u32) -> u32 {
+    STATUS_NO_CALLBACK_ACTIVE
+}
+
+pub fn win_sqm_is_opted_in() -> u32 { 0u32 }
+pub fn win_sqm_start_session(_guid: u64, _id: u32, _flags: u32) -> u64 { INVALID_HANDLE_VAL }
+pub fn win_sqm_end_session(_session: u64) -> u32 { STATUS_NOT_IMPLEMENTED }
+
+priv fn ntuser_size_ok(bytes: u32, cap: u64) -> bool {
+    let n = bytes.to_u64()
+    (n % 8u64) == 0u64 && n <= cap * 8u64
+}
+
+pub fn rtl_initialize_nt_user_pfn(
+    mut st: NtdllCState,
+    ansi_va: u64,
+    ansi_size: u32,
+    wide_va: u64,
+    wide_size: u32,
+    workers_va: u64,
+    workers_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !ntuser_size_ok(ansi_size, NTUSER_PROCS)
+        || !ntuser_size_ok(wide_size, NTUSER_PROCS)
+        || !ntuser_size_ok(workers_size, NTUSER_WORKERS)
+        || st.native_user.mode != .Reset
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let a: [u64; 17] = [0u64; 17]
+    let w: [u64; 17] = [0u64; 17]
+    let k: [u64; 11] = [0u64; 11]
+    if ansi_size != 0u32 {
+        if !probe_read(ansi_va, ansi_size.to_u64()) { return STATUS_ACCESS_VIOLATION }
+        for i in 0u64..(ansi_size.to_u64() / 8u64) { a[i] = rd_u64_raw(ansi_va + i * 8u64) }
+    }
+    if wide_size != 0u32 {
+        if !probe_read(wide_va, wide_size.to_u64()) { return STATUS_ACCESS_VIOLATION }
+        for i in 0u64..(wide_size.to_u64() / 8u64) { w[i] = rd_u64_raw(wide_va + i * 8u64) }
+    }
+    if workers_size != 0u32 {
+        if !probe_read(workers_va, workers_size.to_u64()) { return STATUS_ACCESS_VIOLATION }
+        for i in 0u64..(workers_size.to_u64() / 8u64) { k[i] = rd_u64_raw(workers_va + i * 8u64) }
+    }
+    st.native_user.ansi = a
+    st.native_user.wide = w
+    st.native_user.workers = k
+    st.native_user.mode = .Custom
+    STATUS_SUCCESS
+}
+
+pub fn rtl_reset_nt_user_pfn(mut st: NtdllCState) -> u32 {
+    if st.native_user.mode == .Reset { return STATUS_INVALID_PARAMETER }
+    st.native_user.mode = .Reset
+    STATUS_SUCCESS
+}
+
+pub fn is_ntuser_thunk_va(va: u64) -> bool {
+    if va < NTUSER_THUNK_BASE || va >= NTUSER_THUNK_END { return false }
+    ((va - NTUSER_THUNK_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+pub fn ntuser_thunk_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(t_off) = checked_mul64(NTUSER_THUNK_BASE_INDEX, stride) else { return .None }
+    let .Some(t_base) = checked_add64(base, t_off) else { return .None }
+    if va < t_base { return .None }
+    let delta = va - t_base
+    if (delta % stride) != 0u64 { return .None }
+    let slot = delta / stride
+    if slot >= NTUSER_THUNK_COUNT { return .None }
+    .Some(slot.to_u32())
+}
+
+priv fn ntuser_is_published_va(st: NtdllCState, addr: u64) -> bool {
+    if is_ntuser_thunk_va(addr) { return true }
+    for v in st.native_user.published_vas {
+        if v == addr { return true }
+    }
+    false
+}
+
+pub fn ntuser_route(
+    st: NtdllCState,
+    wide: bool,
+    index: u32,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { NtdllCHost } {
+    if index.to_u64() >= NTUSER_PROCS || index == 6u32 { return 0u64 }
+    let target: u64 = match st.native_user.mode {
+        .Reset => return 0u64
+        .Custom => {
+            let p = if wide { st.native_user.wide[index.to_u64()] } else { st.native_user.ansi[index.to_u64()] }
+            if p == 0u64 || ntuser_is_published_va(st, p) { return 0u64 }
+            p
+        }
+        .Builtin => NtdllCHost.builtin_wndproc_target(wide, index)
+    }
+    if target == 0u64 { return 0u64 }
+    NtdllCHost.dispatch_wndproc(target, hwnd, msg, wp, lp)
+}
+
+pub fn dispatch_ntuser_thunk(st: NtdllCState, slot: u32, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { NtdllCHost } {
+    if slot < 17u32 {
+        ntuser_route(st, false, slot, hwnd, msg, wp, lp)
+    } else if slot < 34u32 {
+        ntuser_route(st, true, slot - 17u32, hwnd, msg, wp, lp)
+    } else {
+        0u64
+    }
+}
+
+priv fn ntuser_resolve_slot_va(wide: bool, i: u64) -> u64 needs { NtdllCHost } {
+    if i == 6u64 { return 0u64 }
+    let pub_name: Option<str> = if i == 4u64 {
+        .Some(if wide { "NtdllDefWindowProc_W" } else { "NtdllDefWindowProc_A" })
+    } else if i == 10u64 {
+        .Some(if wide { "NtdllDialogWndProc_W" } else { "NtdllDialogWndProc_A" })
+    } else {
+        .None
+    }
+    if pub_name is .Some(nm) {
+        let pe_va = NtdllCHost.get_ntdll_export_va(nm)
+        if pe_va != 0u64 { return pe_va }
+    }
+    let slot = if wide { 17u64 + i } else { i }
+    NTUSER_THUNK_BASE + slot * DISPATCH_STRIDE
+}
+
+pub fn rtl_retrieve_nt_user_pfn(
+    mut st: NtdllCState,
+    ansi_out: u64,
+    wide_out: u64,
+    workers_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if st.native_user.mode == .Reset { return STATUS_INVALID_PARAMETER }
+    if !probe_write(ansi_out, 8u64) || !probe_write(wide_out, 8u64) || !probe_write(workers_out, 8u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if st.native_user.published_va == 0u64 {
+        let total = (NTUSER_PROCS + NTUSER_PROCS + NTUSER_WORKERS) * 8u64
+        let base = heap_alloc_local_only(mut st, total, true)
+        if base == 0u64 { return STATUS_NO_MEMORY }
+        let vas: Vec<u64> = []
+        for i in 0u64..NTUSER_PROCS {
+            let va_a = ntuser_resolve_slot_va(false, i)
+            wr_u64_raw(base + i * 8u64, va_a)
+            if va_a != 0u64 { vas.push(va_a) }
+        }
+        let w_base = base + NTUSER_PROCS * 8u64
+        for i in 0u64..NTUSER_PROCS {
+            let va_w = ntuser_resolve_slot_va(true, i)
+            wr_u64_raw(w_base + i * 8u64, va_w)
+            if va_w != 0u64 { vas.push(va_w) }
+        }
+        st.native_user.published_va = base
+        st.native_user.published_vas = move vas
+    }
+    let base = st.native_user.published_va
+    wr_u64_raw(ansi_out, base)
+    wr_u64_raw(wide_out, base + NTUSER_PROCS * 8u64)
+    wr_u64_raw(workers_out, base + (NTUSER_PROCS * 2u64) * 8u64)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// DLL manifest prober (manifest_prober.rs)
+// ---------------------------------------------------------------------------
+
+priv const LDR_ENTRY_ACTCTX_OFFSET: u64 = 0x88u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct ProberCallbacks {
+    pub prober: u64 = 0u64
+    pub create_actctx_language: u64 = 0u64
+    pub release_actctx: u64 = 0u64
+}
+
+pub struct ProberState {
+    pub callbacks: ProberCallbacks
+    priv active_probes: Vec<u64>
+}
+
+pub fn prober_state_new() -> ProberState {
+    ProberState { callbacks: ProberCallbacks {}, active_probes: [] }
+}
+
+priv fn prober_is_benign(status: u32) -> bool {
+    status == STATUS_NO_SUCH_FILE
+        || status == STATUS_RESOURCE_DATA_NOT_FOUND
+        || status == STATUS_RESOURCE_TYPE_NOT_FOUND
+        || status == STATUS_RESOURCE_NAME_NOT_FOUND
+        || status == STATUS_RESOURCE_LANG_NOT_FOUND
+        || status == STATUS_NOT_SUPPORTED
+}
+
+priv fn prober_release_ctx(actctx: u64, release_cb: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if actctx == 0u64 || actctx == INVALID_HANDLE_VAL { return }
+    if release_cb != 0u64 && NtdllCHost.is_valid_callback(release_cb) {
+        let saved = get_last_error()
+        let _ = NtdllCHost.call_guest8(release_cb, actctx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        set_last_error(saved)
+    } else {
+        NtdllCHost.release_actctx(actctx)
+    }
+}
+
+pub fn ldr_set_dll_manifest_prober(
+    mut st: NtdllCState,
+    prober: u64,
+    create_lang: u64,
+    release: u64,
+) needs { NtdllCHost } {
+    if (prober != 0u64 && !NtdllCHost.is_valid_callback(prober))
+        || (create_lang != 0u64 && !NtdllCHost.is_valid_callback(create_lang))
+        || (release != 0u64 && !NtdllCHost.is_valid_callback(release))
+    {
+        return
+    }
+    st.prober.callbacks = ProberCallbacks {
+        prober
+        create_actctx_language: create_lang
+        release_actctx: release
+    }
+}
+
+/// Loader hook: probe a newly loaded DLL using the registered manifest prober.
+pub fn manifest_probe_module(mut st: NtdllCState, base: u64, path: str) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if base == 0u64 { return STATUS_INVALID_PARAMETER }
+    let cbs = st.prober.callbacks
+    if cbs.prober == 0u64 || !NtdllCHost.is_valid_callback(cbs.prober) {
+        return STATUS_SUCCESS
+    }
+    for b in st.prober.active_probes {
+        if b == base { return STATUS_SUCCESS }
+    }
+    st.prober.active_probes.push(base)
+    let wide = encode_utf16le_z(path)
+    let scratch = heap_alloc_local_only(mut st, wide.len() + 8u64, true)
+    let status: u32 = if scratch == 0u64 {
+        STATUS_NO_MEMORY
+    } else {
+        let out_va = scratch
+        let path_va = scratch + 8u64
+        wr_bytes_raw(path_va, wide.view_of())
+        let saved = get_last_error()
+        let raw_opt = NtdllCHost.call_guest8(cbs.prober, base, path_va, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        set_last_error(saved)
+        let actctx = rd_u64_raw(out_va)
+        let _ = try_free_alloc(mut st, scratch)
+        match raw_opt {
+            .None => STATUS_NOT_SUPPORTED
+            .Some(raw) => {
+                let rc = (raw & 0xFFFF_FFFFu64).to_u32()
+                if nt_is_error(rc) {
+                    if prober_is_benign(rc) { STATUS_SUCCESS } else { rc }
+                } else if actctx == 0u64 || actctx == INVALID_HANDLE_VAL {
+                    STATUS_SUCCESS
+                } else if !NtdllCHost.is_valid_actctx(actctx) {
+                    STATUS_INVALID_HANDLE
+                } else {
+                    let entry = NtdllCHost.find_ldr_entry(base)
+                    if entry != 0u64 {
+                        if checked_add64(entry, LDR_ENTRY_ACTCTX_OFFSET) is .Some(addr) {
+                            let _ = wr_u64_checked(addr, actctx)
+                        }
+                    }
+                    if NtdllCHost.set_module_actctx(base, actctx, entry, cbs.release_actctx) is .Some((prev, rel)) {
+                        prober_release_ctx(prev, rel)
+                    }
+                    STATUS_SUCCESS
+                }
+            }
+        }
+    }
+    let next: Vec<u64> = []
+    let removed = false
+    for b in st.prober.active_probes {
+        if !removed && b == base {
+            removed = true
+        } else {
+            next.push(b)
+        }
+    }
+    st.prober.active_probes = move next
+    status
+}
+
+/// Loader hook: release a module's probed activation context on unload.
+pub fn manifest_release_module(base: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some((ctx, ldr_entry, rel)) = NtdllCHost.take_module_actctx(base) else { return }
+    if ldr_entry != 0u64 {
+        if checked_add64(ldr_entry, LDR_ENTRY_ACTCTX_OFFSET) is .Some(addr) {
+            let _ = wr_u64_checked(addr, 0u64)
+        }
+    }
+    prober_release_ctx(ctx, rel)
+}

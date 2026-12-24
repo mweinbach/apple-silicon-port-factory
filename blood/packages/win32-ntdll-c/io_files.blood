@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/io_files.rs.
+// Guest file byte-range locking, extended attributes and volume label updates.
+// ABI, struct layouts and status conventions verified against Wine 12.0-rc2
+// include/{winternl,winioctl,ntstatus}.h, dlls/ntdll/{unix/file.c,
+// unix/syscall.c}, server/{fd,file}.c, dlls/kernelbase/file.c.
+// Copyright 1993 Erik Bos, 1996, 2000, 2003, 2004 Alexandre Julliard,
+// 2003 Eric Pouech and the Wine project authors.
+
+/// Guest file byte-range locking, process-local extended attributes, and
+/// virtual volume label updates (5 exports: `NtLockFile`, `NtUnlockFile`,
+/// `NtQueryEaFile`, `NtSetEaFile`, `NtSetVolumeInformationFile`).
+/// Note: `NtDeleteFile` is already exported by `win32-ntdll`.
+namespace win32_ntdll_c
+
+priv const GENERIC_ALL: u32 = 0x1000_0000u32
+priv const GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const GENERIC_READ: u32 = 0x8000_0000u32
+priv const FILE_READ_DATA: u32 = 0x0000_0001u32
+priv const FILE_WRITE_DATA: u32 = 0x0000_0002u32
+priv const FILE_READ_EA: u32 = 0x0000_0008u32
+priv const FILE_WRITE_EA: u32 = 0x0000_0010u32
+
+priv const LOCK_ACCESS: u32 = GENERIC_ALL | GENERIC_READ | GENERIC_WRITE | FILE_READ_DATA | FILE_WRITE_DATA
+priv const READ_EA_ACCESS: u32 = GENERIC_ALL | GENERIC_READ | FILE_READ_EA
+priv const WRITE_EA_ACCESS: u32 = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_EA
+priv const SET_VOLUME_LABEL_ACCESS: u32 = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA
+
+priv const FILE_NEED_EA: u8 = 0x80u8
+priv const MAX_EA_TOTAL_BYTES: u64 = 65_535u64
+
+priv struct EaEntry {
+    flags: u8
+    name: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct EaRecord {
+    birth_sec: u64
+    birth_nsec: u32
+    entries: Vec<EaEntry>
+}
+
+pub struct EaState {
+    priv store: Map<(u64, u64), EaRecord>
+    priv cursors: Map<u64, u64>
+}
+
+pub fn ea_state_new() -> EaState {
+    EaState { store: Map.new(), cursors: Map.new() }
+}
+
+priv fn ea_clone_entry(e: EaEntry) -> EaEntry {
+    let nm = zero_vec(e.name.len())
+    vec_copy_at(mut nm, 0u64, e.name.view_of())
+    let vl = zero_vec(e.value.len())
+    vec_copy_at(mut vl, 0u64, e.value.view_of())
+    EaEntry { flags: e.flags, name: move nm, value: move vl }
+}
+
+priv fn ea_clone_list(src: [EaEntry]) -> Vec<EaEntry> {
+    let out: Vec<EaEntry> = Vec.with_capacity(src.len())
+    for e in src { out.push(ea_clone_entry(e)) }
+    out
+}
+
+priv fn ea_entry_unpadded_len(name_len: u64, value_len: u64) -> u64 {
+    8u64 + name_len + 1u64 + value_len
+}
+
+priv fn ea_align4(n: u64) -> u64 {
+    (n + 3u64) & (3u64 ^ std.u64.MAX)
+}
+
+priv fn ea_total_packed_size(entries: [EaEntry]) -> u64 {
+    let total: u64 = 0u64
+    let n = entries.len()
+    for i in 0u64..n {
+        let raw = ea_entry_unpadded_len(entries[i].name.len(), entries[i].value.len())
+        total += if i + 1u64 < n { ea_align4(raw) } else { raw }
+    }
+    total
+}
+
+/// Remove stored EAs when a file/directory loses its final link (`NtDeleteFile` hook).
+pub fn ea_forget_identity(mut st: NtdllCState, dev: u64, ino: u64) {
+    let _ = st.ea.store.remove((dev, ino))
+}
+
+/// Remove per-open-file EA enumeration cursor on final file-object close.
+pub fn ea_forget_cursor(mut st: NtdllCState, object_id: u64) {
+    let _ = st.ea.cursors.remove(object_id)
+}
+
+/// Query packed EA byte size for `FileEaInformation` / `FileAllInformation`.
+pub fn ea_size_for_identity(st: NtdllCState, id: HostFileIdentity) -> u32 {
+    let .Some(rec) = st.ea.store.get_view((id.dev, id.ino)) else { return 0u32 }
+    if rec.birth_sec != id.birth_sec || rec.birth_nsec != id.birth_nsec {
+        return 0u32
+    }
+    ea_total_packed_size(rec.entries.view_of()).to_u32()
+}
+
+priv fn io_lookup_file(st: NtdllCState, handle: u64) -> Result<HostFileInfo, u32> needs { NtdllCHost } {
+    if NtdllCHost.file_info(handle) is .Some(info) {
+        .Ok(move info)
+    } else {
+        .Err(invalid_or_mismatch_handle(st, handle))
+    }
+}
+
+priv fn io_is_guest_fs(f: HostFileInfo) -> bool {
+    (f.kind == .FileDisk || f.kind == .FileDir) && f.has_host_path && !f.win_path.is_empty()
+}
+
+priv fn io_read_lock_params(
+    iosb_va: u64,
+    offset_va: u64,
+    len_va: u64,
+    key_va: u64,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if iosb_va == 0u64 || !probe_write(iosb_va, 16u64) { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(start) = rd_u64_checked(offset_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(len) = rd_u64_checked(len_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if key_va != 0u64 {
+        let .Some(kv) = rd_u32_checked(key_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        if kv != 0u32 { return .Err(STATUS_NOT_SUPPORTED) }
+    }
+    .Ok((start, len))
+}
+
+priv fn io_validate_lock_target(st: NtdllCState, handle: u64, start: u64, len: u64) -> Result<(), u32> needs { NtdllCHost } {
+    let f = match io_lookup_file(st, handle) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if f.kind != .FileDisk { return .Err(STATUS_INVALID_DEVICE_REQUEST) }
+    if (f.access & LOCK_ACCESS) == 0u32 { return .Err(STATUS_ACCESS_DENIED) }
+    let span = if len == 0u64 { 1u64 } else { len }
+    if span > (std.u64.MAX - start) {
+        // `(start + max(len, 1)) > 2^64` iff `start > 0 && span - 1 > u64::MAX - start`.
+        if start > 0u64 && (span - 1u64) > (std.u64.MAX - start) {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    .Ok(())
+}
+
+pub fn nt_lock_file(
+    st: NtdllCState,
+    handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    iosb_va: u64,
+    offset_va: u64,
+    len_va: u64,
+    key_va: u64,
+    fail_immediately: u8,
+    exclusive_lock: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let (start, len) = match io_read_lock_params(iosb_va, offset_va, len_va, key_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if io_validate_lock_target(st, handle, start, len) is .Err(e) { return e }
+    if apc_routine != 0u64 { return STATUS_NOT_SUPPORTED }
+    if event != 0u64 && NtdllCHost.classify_handle(event) != .Event {
+        return invalid_or_mismatch_handle(st, event)
+    }
+    let flags: u32 = (if exclusive_lock != 0u8 { 2u32 } else { 0u32 })
+        | (if fail_immediately != 0u8 { 1u32 } else { 0u32 })
+    let saved = get_last_error()
+    let res = NtdllCHost.file_lock(handle, event, iosb_va, apc_context, start, len, flags)
+    set_last_error(saved)
+    match res {
+        .Success => STATUS_SUCCESS
+        .Pending => STATUS_PENDING
+        .Unavailable => STATUS_NOT_SUPPORTED
+        .Win32Error(code) => match code {
+            33u32 => write_iosb(iosb_va, STATUS_LOCK_NOT_GRANTED, 0u64)
+            995u32 => write_iosb(iosb_va, STATUS_CANCELLED, 0u64)
+            5u32 => STATUS_ACCESS_DENIED
+            6u32 => STATUS_INVALID_HANDLE
+            1u32 => STATUS_INVALID_DEVICE_REQUEST
+            50u32 => STATUS_NOT_SUPPORTED
+            87u32 => STATUS_INVALID_PARAMETER
+            8u32 => STATUS_NO_MEMORY
+            997u32 => STATUS_PENDING
+            _ => write_iosb(iosb_va, win32_file_to_ntstatus(code), 0u64)
+        }
+    }
+}
+
+pub fn nt_unlock_file(
+    st: NtdllCState,
+    handle: u64,
+    iosb_va: u64,
+    offset_va: u64,
+    len_va: u64,
+    key_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let (start, len) = match io_read_lock_params(iosb_va, offset_va, len_va, key_va) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if io_validate_lock_target(st, handle, start, len) is .Err(e) { return e }
+    let saved = get_last_error()
+    let res = NtdllCHost.file_unlock(handle, start, len)
+    set_last_error(saved)
+    match res {
+        .Success => write_iosb(iosb_va, STATUS_SUCCESS, 0u64)
+        .Pending => STATUS_PENDING
+        .Unavailable => STATUS_NOT_SUPPORTED
+        .Win32Error(code) => match code {
+            158u32 => write_iosb(iosb_va, STATUS_RANGE_NOT_LOCKED, 0u64)
+            5u32 => STATUS_ACCESS_DENIED
+            6u32 => STATUS_INVALID_HANDLE
+            1u32 => STATUS_INVALID_DEVICE_REQUEST
+            50u32 => STATUS_NOT_SUPPORTED
+            87u32 => STATUS_INVALID_PARAMETER
+            _ => write_iosb(iosb_va, win32_file_to_ntstatus(code), 0u64)
+        }
+    }
+}
+
+priv fn ea_valid_name(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return false }
+    for b in bytes {
+        if b < 0x20u8 || b >= 0x7Fu8 { return false }
+        if b == 34u8 || b == 47u8 || b == 92u8 || b == 91u8 || b == 93u8
+            || b == 58u8 || b == 124u8 || b == 61u8 || b == 44u8 || b == 43u8
+            || b == 42u8 || b == 63u8 || b == 60u8 || b == 62u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ea_eq_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_upper_u8(a[i]) != ascii_upper_u8(b[i]) { return false }
+    }
+    true
+}
+
+priv fn ea_to_upper_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { out.push(ascii_upper_u8(b)) }
+    out
+}
+
+priv fn ea_parse_full_list(buf: [u8]) -> Result<Vec<EaEntry>, (u32, u64)> {
+    let blen = buf.len()
+    if blen == 0u64 { return .Err((STATUS_EA_LIST_INCONSISTENT, 0u64)) }
+    let out: Vec<EaEntry> = []
+    let off: u64 = 0u64
+    while true {
+        let .Some(hdr_end) = checked_add64(off, 8u64) else {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        if hdr_end > blen { return .Err((STATUS_EA_LIST_INCONSISTENT, off)) }
+        let next = sl_u32_le(buf, off).to_u64()
+        let flags = buf[off + 4u64]
+        let name_len = buf[off + 5u64].to_u64()
+        let val_len = sl_u16_le(buf, off + 6u64).to_u64()
+        if (flags & (FILE_NEED_EA ^ 0xFFu8)) != 0u8 {
+            return .Err((STATUS_INVALID_EA_FLAG, off))
+        }
+        let req = ea_entry_unpadded_len(name_len, val_len)
+        let .Some(rec_end) = checked_add64(off, req) else {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        if rec_end > blen { return .Err((STATUS_EA_LIST_INCONSISTENT, off)) }
+        if name_len == 0u64 { return .Err((STATUS_INVALID_EA_NAME, off)) }
+        let name_start = off + 8u64
+        let name_end = name_start + name_len
+        if buf[name_end] != 0u8 { return .Err((STATUS_EA_LIST_INCONSISTENT, off)) }
+        let raw_name = buf[name_start..name_end]
+        if !ea_valid_name(raw_name) { return .Err((STATUS_INVALID_EA_NAME, off)) }
+        let val_start = name_end + 1u64
+        let value = zero_vec(val_len)
+        if val_len > 0u64 {
+            vec_copy_at(mut value, 0u64, buf[val_start..(val_start + val_len)])
+        }
+        out.push(EaEntry { flags, name: ea_to_upper_vec(raw_name), value: move value })
+        if next == 0u64 { break }
+        let aligned = ea_align4(req)
+        let .Some(next_off) = checked_add64(off, next) else {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        if (next & 3u64) != 0u64 || next != aligned || next_off >= blen {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        off = next_off
+    }
+    .Ok(move out)
+}
+
+priv fn ea_parse_get_list(buf: [u8]) -> Result<Vec<Vec<u8>>, (u32, u64)> {
+    let blen = buf.len()
+    if blen == 0u64 { return .Err((STATUS_EA_LIST_INCONSISTENT, 0u64)) }
+    let names: Vec<Vec<u8>> = []
+    let off: u64 = 0u64
+    while true {
+        let .Some(hdr_end) = checked_add64(off, 5u64) else {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        if hdr_end > blen { return .Err((STATUS_EA_LIST_INCONSISTENT, off)) }
+        let next = sl_u32_le(buf, off).to_u64()
+        let name_len = buf[off + 4u64].to_u64()
+        let req = 5u64 + name_len + 1u64
+        let .Some(rec_end) = checked_add64(off, req) else {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        if rec_end > blen { return .Err((STATUS_EA_LIST_INCONSISTENT, off)) }
+        if name_len == 0u64 { return .Err((STATUS_INVALID_EA_NAME, off)) }
+        let name_start = off + 5u64
+        let name_end = name_start + name_len
+        if buf[name_end] != 0u8 { return .Err((STATUS_EA_LIST_INCONSISTENT, off)) }
+        let raw_name = buf[name_start..name_end]
+        if !ea_valid_name(raw_name) { return .Err((STATUS_INVALID_EA_NAME, off)) }
+        names.push(ea_to_upper_vec(raw_name))
+        if next == 0u64 { break }
+        let aligned = ea_align4(req)
+        let .Some(next_off) = checked_add64(off, next) else {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        if (next & 3u64) != 0u64 || next != aligned || next_off >= blen {
+            return .Err((STATUS_EA_LIST_INCONSISTENT, off))
+        }
+        off = next_off
+    }
+    .Ok(move names)
+}
+
+priv fn ea_serialize(
+    entries: [EaEntry],
+    start: u64,
+    cap: u64,
+    single: bool,
+) -> Result<(Vec<u8>, u64, bool), u32> {
+    let total_avail = entries.len()
+    if start >= total_avail { return .Ok(([], 0u64, false)) }
+    let first_len = ea_entry_unpadded_len(entries[start].name.len(), entries[start].value.len())
+    if first_len > cap { return .Err(STATUS_BUFFER_TOO_SMALL) }
+    let out: Vec<u8> = []
+    let count: u64 = 0u64
+    let limit = if single { start + 1u64 } else { total_avail }
+    let prev_start: u64 = 0u64
+    let prev_raw: u64 = 0u64
+    for i in start..limit {
+        let e = entries[i]
+        let raw_len = ea_entry_unpadded_len(e.name.len(), e.value.len())
+        if count == 0u64 {
+            prev_start = 0u64
+            prev_raw = raw_len
+        } else {
+            let prev_aligned = ea_align4(prev_raw)
+            let next_start = prev_start + prev_aligned
+            if next_start + raw_len > cap {
+                return .Ok((move out, count, true))
+            }
+            vec_put_u32_le(mut out, prev_start, prev_aligned.to_u32())
+            if next_start > out.len() { out.resize_u8(next_start, 0u8) }
+            prev_start = next_start
+            prev_raw = raw_len
+        }
+        vec_push_u32_le(mut out, 0u32)
+        out.push(e.flags)
+        out.push(e.name.len().to_u8())
+        vec_push_u16_le(mut out, e.value.len().to_u16())
+        vec_extend_bytes(mut out, e.name.view_of())
+        out.push(0u8)
+        vec_extend_bytes(mut out, e.value.view_of())
+        count += 1u64
+    }
+    let more = !single && (start + count) < total_avail
+    .Ok((move out, count, more))
+}
+
+priv fn io_file_identity(handle: u64) -> Result<HostFileIdentity, u32> needs { NtdllCHost } {
+    match try NtdllCHost.file_identity(handle) {
+        .Ok(id) => .Ok(id)
+        .Err(.Unavailable) => .Err(STATUS_NOT_SUPPORTED)
+        .Err(.NtStatus(rc)) => .Err(rc)
+        .Err(.Win32(ec)) => .Err(win32_file_to_ntstatus(ec))
+    }
+}
+
+pub fn nt_set_ea_file(
+    mut st: NtdllCState,
+    handle: u64,
+    iosb_va: u64,
+    buf_va: u64,
+    length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if iosb_va == 0u64 || !probe_write(iosb_va, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let f = match io_lookup_file(st, handle) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !io_is_guest_fs(f) { return STATUS_INVALID_DEVICE_REQUEST }
+    if (f.access & WRITE_EA_ACCESS) == 0u32 || f.protected { return STATUS_ACCESS_DENIED }
+    if length == 0u32 { return STATUS_INVALID_PARAMETER }
+    if length.to_u64() > MAX_EA_TOTAL_BYTES + 4u64 {
+        if !probe_read(buf_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+        return write_iosb(iosb_va, STATUS_EA_TOO_LARGE, 0u64)
+    }
+    let .Some(raw) = rd_bytes_checked(buf_va, length.to_u64()) else { return STATUS_ACCESS_VIOLATION }
+    let updates = match ea_parse_full_list(raw.view_of()) {
+        .Ok(v) => v
+        .Err((rc, err_off)) => return write_iosb(iosb_va, rc, err_off)
+    }
+    let id = match io_file_identity(handle) {
+        .Ok(v) => v
+        .Err(rc) => return write_iosb(iosb_va, rc, 0u64)
+    }
+    let key = (id.dev, id.ino)
+    let next_entries: Vec<EaEntry> = match st.ea.store.get_view(key) {
+        .Some(rec) => {
+            if rec.birth_sec == id.birth_sec && rec.birth_nsec == id.birth_nsec {
+                ea_clone_list(rec.entries.view_of())
+            } else {
+                []
+            }
+        }
+        .None => []
+    }
+    for item in updates {
+        let pos_opt: Option<u64> = .None
+        for i in 0u64..next_entries.len() {
+            if ea_eq_icase(next_entries[i].name.view_of(), item.name.view_of()) {
+                pos_opt = .Some(i)
+                break
+            }
+        }
+        match pos_opt {
+            .Some(pos) => {
+                if item.value.is_empty() {
+                    let filtered: Vec<EaEntry> = []
+                    for i in 0u64..next_entries.len() {
+                        if i != pos { filtered.push(ea_clone_entry(next_entries[i])) }
+                    }
+                    next_entries = move filtered
+                } else {
+                    next_entries[pos] = ea_clone_entry(item)
+                }
+            }
+            .None => {
+                if !item.value.is_empty() {
+                    next_entries.push(ea_clone_entry(item))
+                }
+            }
+        }
+    }
+    if ea_total_packed_size(next_entries.view_of()) > MAX_EA_TOTAL_BYTES {
+        return write_iosb(iosb_va, STATUS_EA_TOO_LARGE, 0u64)
+    }
+    if next_entries.is_empty() {
+        let _ = st.ea.store.remove(key)
+    } else {
+        st.ea.store.insert(key, EaRecord {
+            birth_sec: id.birth_sec
+            birth_nsec: id.birth_nsec
+            entries: move next_entries
+        })
+    }
+    write_iosb(iosb_va, STATUS_SUCCESS, 0u64)
+}
+
+pub fn nt_query_ea_file(
+    mut st: NtdllCState,
+    handle: u64,
+    iosb_va: u64,
+    buf_va: u64,
+    length: u32,
+    return_single: u8,
+    ea_list_va: u64,
+    ea_list_len: u32,
+    ea_index_va: u64,
+    restart_scan: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if iosb_va == 0u64 || !probe_write(iosb_va, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let f = match io_lookup_file(st, handle) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !io_is_guest_fs(f) { return STATUS_INVALID_DEVICE_REQUEST }
+    if (f.access & READ_EA_ACCESS) == 0u32 || f.protected { return STATUS_ACCESS_DENIED }
+    let explicit_index: Option<u32> = if ea_index_va != 0u64 {
+        let .Some(v) = rd_u32_checked(ea_index_va) else { return STATUS_ACCESS_VIOLATION }
+        .Some(v)
+    } else {
+        .None
+    }
+    if ea_list_va == 0u64 && ea_list_len != 0u32 { return STATUS_ACCESS_VIOLATION }
+    let req_names: Option<Vec<Vec<u8>>> = if ea_list_va != 0u64 && ea_list_len > 0u32 {
+        if ea_list_len.to_u64() > MAX_EA_TOTAL_BYTES + 4u64 {
+            if !probe_read(ea_list_va, 5u64) { return STATUS_ACCESS_VIOLATION }
+            return write_iosb(iosb_va, STATUS_EA_LIST_INCONSISTENT, 0u64)
+        }
+        let .Some(raw_list) = rd_bytes_checked(ea_list_va, ea_list_len.to_u64()) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        match ea_parse_get_list(raw_list.view_of()) {
+            .Ok(v) => .Some(move v)
+            .Err((rc, err_off)) => return write_iosb(iosb_va, rc, err_off)
+        }
+    } else {
+        .None
+    }
+    let out_len = length.to_u64()
+    if out_len > 0u64 && !probe_write(buf_va, out_len) { return STATUS_ACCESS_VIOLATION }
+    let id = match io_file_identity(handle) {
+        .Ok(v) => v
+        .Err(rc) => return write_iosb(iosb_va, rc, 0u64)
+    }
+    let stored: Vec<EaEntry> = match st.ea.store.get_view((id.dev, id.ino)) {
+        .Some(rec) => {
+            if rec.birth_sec == id.birth_sec && rec.birth_nsec == id.birth_nsec {
+                ea_clone_list(rec.entries.view_of())
+            } else {
+                []
+            }
+        }
+        .None => []
+    }
+    if stored.is_empty() {
+        if !wr_zero_checked(buf_va, out_len) { return STATUS_ACCESS_VIOLATION }
+        return STATUS_NO_EAS_ON_FILE
+    }
+    let single = return_single != 0u8
+    if req_names is .Some(names) {
+        let resolved: Vec<EaEntry> = []
+        for wanted in names {
+            let found: Option<EaEntry> = .None
+            for e in stored {
+                if ea_eq_icase(e.name.view_of(), wanted.view_of()) {
+                    found = .Some(ea_clone_entry(e))
+                    break
+                }
+            }
+            match found {
+                .Some(fe) => resolved.push(move fe)
+                .None => {
+                    let nm = zero_vec(wanted.len())
+                    vec_copy_at(mut nm, 0u64, wanted.view_of())
+                    resolved.push(EaEntry { flags: 0u8, name: move nm, value: [] })
+                }
+            }
+        }
+        return match ea_serialize(resolved.view_of(), 0u64, out_len, single) {
+            .Ok((bytes, _, overflow)) => {
+                if !wr_bytes_checked(buf_va, bytes.view_of()) { return STATUS_ACCESS_VIOLATION }
+                let rc = if overflow { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS }
+                write_iosb(iosb_va, rc, bytes.len())
+            }
+            .Err(rc) => write_iosb(iosb_va, rc, 0u64)
+        }
+    }
+    let start_index: u64 = if explicit_index is .Some(one_based) {
+        if one_based == 0u32 || one_based.to_u64() > stored.len() {
+            return write_iosb(iosb_va, STATUS_NONEXISTENT_EA_ENTRY, 0u64)
+        }
+        (one_based - 1u32).to_u64()
+    } else if restart_scan != 0u8 {
+        0u64
+    } else {
+        st.ea.cursors.lookup(f.object_id) ?? 0u64
+    }
+    if start_index >= stored.len() {
+        return write_iosb(iosb_va, STATUS_NO_MORE_EAS, 0u64)
+    }
+    match ea_serialize(stored.view_of(), start_index, out_len, single) {
+        .Err(rc) => write_iosb(iosb_va, rc, 0u64)
+        .Ok((bytes, emitted, overflow)) => {
+            if !wr_bytes_checked(buf_va, bytes.view_of()) { return STATUS_ACCESS_VIOLATION }
+            st.ea.cursors.insert(f.object_id, start_index + emitted)
+            let rc = if overflow { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS }
+            write_iosb(iosb_va, rc, bytes.len())
+        }
+    }
+}
+
+priv fn io_volume_root(win_path: str) -> Option<str> {
+    let raw = if win_path.starts_with("\\\\.\\") || win_path.starts_with("\\\\?\\") {
+        str_slice_copy(win_path, 4u64, win_path.len())
+    } else {
+        win_path.clone()
+    }
+    if raw.len() < 2u64 { return .None }
+    let c0 = raw.byte(0u64)
+    let is_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    if !is_alpha || raw.byte(1u64) != 58u8 { return .None }
+    let b = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte(ascii_upper_u8(c0))
+    b.push_byte(58u8)
+    b.push_byte(92u8)
+    (try std.bytes.Bytes.into_str(move b)).ok()
+}
+
+pub fn nt_set_volume_information_file(
+    st: NtdllCState,
+    handle: u64,
+    iosb_va: u64,
+    info_va: u64,
+    length: u32,
+    class: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if iosb_va == 0u64 || !probe_write(iosb_va, 16u64) { return STATUS_ACCESS_VIOLATION }
+    let f = match io_lookup_file(st, handle) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let root = if (f.kind == .FileDisk || f.kind == .FileDir) && f.has_host_path {
+        if f.protected { return STATUS_ACCESS_DENIED }
+        let .Some(r) = io_volume_root(f.win_path) else { return STATUS_INVALID_DEVICE_REQUEST }
+        r
+    } else if f.kind == .FileDevice {
+        let .Some(r) = io_volume_root(f.win_path) else { return STATUS_INVALID_DEVICE_REQUEST }
+        r
+    } else {
+        return STATUS_INVALID_DEVICE_REQUEST
+    }
+    if class == 6u32 || class == 8u32 {
+        return write_iosb(iosb_va, STATUS_NOT_SUPPORTED, 0u64)
+    }
+    if class != 2u32 {
+        return write_iosb(iosb_va, STATUS_INVALID_INFO_CLASS, 0u64)
+    }
+    if (f.access & SET_VOLUME_LABEL_ACCESS) == 0u32 { return STATUS_ACCESS_DENIED }
+    if length < 4u32 { return write_iosb(iosb_va, STATUS_INFO_LENGTH_MISMATCH, 0u64) }
+    let .Some(label_bytes_u32) = rd_u32_checked(info_va) else { return STATUS_ACCESS_VIOLATION }
+    let label_bytes = label_bytes_u32.to_u64()
+    if (label_bytes & 1u64) != 0u64 {
+        return write_iosb(iosb_va, STATUS_INVALID_VOLUME_LABEL, 0u64)
+    }
+    if checked_add64(4u64, label_bytes) is .Some(need) {
+        if need > length.to_u64() {
+            return write_iosb(iosb_va, STATUS_INFO_LENGTH_MISMATCH, 0u64)
+        }
+    } else {
+        return write_iosb(iosb_va, STATUS_INFO_LENGTH_MISMATCH, 0u64)
+    }
+    if label_bytes / 2u64 > 32u64 {
+        return write_iosb(iosb_va, STATUS_INVALID_VOLUME_LABEL, 0u64)
+    }
+    let .Some(raw) = rd_bytes_checked(info_va + 4u64, label_bytes) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(label) = decode_utf16le_strict(raw.view_of()) else {
+        return write_iosb(iosb_va, STATUS_INVALID_VOLUME_LABEL, 0u64)
+    }
+    for i in 0u64..label.len() {
+        let c = label.byte(i)
+        if c < 32u8 || c == 92u8 || c == 47u8 || c == 58u8 || c == 42u8
+            || c == 63u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8
+        {
+            return write_iosb(iosb_va, STATUS_INVALID_VOLUME_LABEL, 0u64)
+        }
+    }
+    let saved = get_last_error()
+    let res = try NtdllCHost.set_volume_label(root, label)
+    set_last_error(saved)
+    let status: u32 = match res {
+        .Ok(0u32) => STATUS_SUCCESS
+        .Ok(code) => match code {
+            1299u32 => STATUS_INVALID_VOLUME_LABEL
+            123u32 => STATUS_OBJECT_NAME_INVALID
+            2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+            87u32 => STATUS_INVALID_PARAMETER
+            _ => win32_file_to_ntstatus(code)
+        }
+        .Err(.Unavailable) => STATUS_NOT_SUPPORTED
+        .Err(.NtStatus(rc)) => rc
+        .Err(.Win32(code)) => win32_file_to_ntstatus(code)
+    }
+    write_iosb(iosb_va, status, 0u64)
+}

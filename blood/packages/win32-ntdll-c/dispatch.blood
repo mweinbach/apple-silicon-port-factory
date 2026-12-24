@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and its slice 0x1E submodules
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors;
+// ReactOS sdk/lib/rtl/rxact.c, Copyright 2014 Timo Kreuzer).
+
+/// Win64 ABI dispatch for all `186` canonical `ntdll.dll` slice `0x1E` exports
+/// (split across 3 bands of `<= 64` `match` arms) plus `34` internal `NtUser`
+/// routing thunks (`RtlRetrieveNtUserPfn`). Returns `.None` once `st.destroyed`.
+namespace win32_ntdll_c
+
+priv fn dispatch_band_0(
+    mut st: NtdllCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    match id {
+        0u32 => {
+            ldr_set_dll_manifest_prober(mut st, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        1u32 => .Some(ret_u32(nt_accept_connect_port(mut st, a.rcx, a.rdx, a.r8, a.u8(3u64), a.arg(4u64), a.arg(5u64))))
+        2u32 => .Some(ret_u32(nt_allocate_reserve_object(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        3u32 => .Some(ret_u32(nt_allocate_uuids(a.rcx, a.rdx, a.r8, a.r9)))
+        4u32 => .Some(ret_u32(nt_alpc_accept_connect_port(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u8(8u64))))
+        5u32 => .Some(ret_u32(nt_alpc_connect_port(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64))))
+        6u32 => .Some(ret_u32(nt_alpc_create_port(mut st, a.rcx, a.rdx, a.r8)))
+        7u32 => .Some(ret_u32(nt_alpc_disconnect_port(mut st, a.rcx, a.u32(1u64))))
+        8u32 => .Some(ret_u32(nt_alpc_impersonate_client_of_port(st, a.rcx, a.rdx, a.r8)))
+        9u32 => .Some(ret_u32(nt_alpc_send_wait_receive_port(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))))
+        10u32 => .Some(ret_u32(nt_assign_process_to_job_object(st, a.rcx, a.rdx)))
+        11u32 => .Some(ret_u32(nt_callback_return(a.rcx, a.u32(1u64), a.u32(2u64))))
+        12u32 => .Some(ret_u32(nt_complete_connect_port(mut st, a.rcx)))
+        13u32 => .Some(ret_u32(nt_connect_port(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64))))
+        14u32 => .Some(ret_u32(nt_create_directory_object(mut st, a.rcx, a.u32(1u64), a.r8)))
+        15u32 => .Some(ret_u32(nt_create_io_completion(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))
+        16u32 => .Some(ret_u32(nt_create_job_object(st, a.rcx, a.u32(1u64), a.r8)))
+        17u32 => .Some(ret_u32(nt_create_port(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.u32(4u64))))
+        18u32 => .Some(ret_u32(nt_create_process_ex(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64))))
+        19u32 => .Some(ret_u32(nt_create_symbolic_link_object(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        20u32 => .Some(ret_u32(nt_create_thread(st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u8(7u64))))
+        21u32 => .Some(ret_u32(nt_enumerate_value_key(st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64))))
+        22u32 => .Some(ret_u32(nt_get_nls_section_ptr(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
+        23u32 => .Some(ret_u32(nt_get_tick_count()))
+        24u32 => .Some(ret_u32(nt_impersonate_client_of_port(st, a.rcx, a.rdx)))
+        25u32 => .Some(ret_u32(nt_initialize_nls_files(mut st, a.rcx, a.rdx, a.r8)))
+        26u32 => .Some(ret_u32(nt_is_process_in_job(st, a.rcx, a.rdx)))
+        27u32 => .Some(ret_u32(nt_listen_port(mut st, a.rcx, a.rdx)))
+        28u32 => .Some(ret_u32(nt_lock_file(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u8(8u64), a.u8(9u64))))
+        29u32 => .Some(ret_u32(nt_make_permanent_object(st, a.rcx)))
+        30u32 => .Some(ret_u32(nt_make_temporary_object(st, a.rcx)))
+        31u32 => .Some(ret_u32(nt_open_directory_object(mut st, a.rcx, a.u32(1u64), a.r8)))
+        32u32 => .Some(ret_u32(nt_open_io_completion(mut st, a.rcx, a.u32(1u64), a.r8)))
+        33u32 => .Some(ret_u32(nt_open_job_object(st, a.rcx, a.u32(1u64), a.r8)))
+        34u32 => .Some(ret_u32(nt_open_private_namespace(st, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        35u32 => .Some(ret_u32(nt_open_symbolic_link_object(mut st, a.rcx, a.u32(1u64), a.r8)))
+        36u32 => .Some(ret_u32(nt_query_directory_object(st, a.rcx, a.rdx, a.u32(2u64), a.u8(3u64), a.u8(4u64), a.arg(5u64), a.arg(6u64))))
+        37u32 => .Some(ret_u32(nt_query_ea_file(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u8(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64), a.u8(8u64))))
+        38u32 => .Some(ret_u32(nt_query_information_job_object(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
+        39u32 => .Some(ret_u32(nt_query_multiple_value_key(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        40u32 => .Some(ret_u32(nt_query_symbolic_link_object(st, a.rcx, a.rdx, a.r8)))
+        41u32 => .Some(ret_u32(nt_query_value_key(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64))))
+        42u32 => .Some(ret_u32(nt_query_volume_information_file(st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64))))
+        43u32 => .Some(ret_u32(nt_query_wnf_state_data(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        44u32 => .Some(ret_u32(nt_read_request_data(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        45u32 => .Some(ret_u32(nt_register_thread_terminate_port(mut st, a.rcx)))
+        46u32 => .Some(ret_u32(nt_remove_io_completion_ex(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.u8(5u64))))
+        47u32 => .Some(ret_u32(nt_reply_port(mut st, a.rcx, a.rdx)))
+        48u32 => .Some(ret_u32(nt_reply_wait_receive_port(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        49u32 => .Some(ret_u32(nt_reply_wait_receive_port_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        50u32 => .Some(ret_u32(nt_request_wait_reply_port(mut st, a.rcx, a.rdx, a.r8)))
+        51u32 => .Some(ret_u32(nt_secure_connect_port(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))))
+        52u32 => .Some(ret_u32(nt_set_default_locale(mut st, a.u8(0u64), a.u32(1u64))))
+        53u32 => .Some(ret_u32(nt_set_default_ui_language(mut st, a.u16(0u64))))
+        54u32 => .Some(ret_u32(nt_set_ea_file(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        55u32 => .Some(ret_u32(nt_set_information_job_object(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))
+        56u32 => .Some(ret_u32(nt_set_io_completion(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64))))
+        57u32 => .Some(ret_u32(nt_set_io_completion_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64))))
+        58u32 => .Some(ret_u32(nt_set_volume_information_file(st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64))))
+        59u32 => .Some(ret_u32(nt_terminate_job_object(st, a.rcx, a.u32(1u64))))
+        60u32 => .Some(ret_u32(nt_unlock_file(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        61u32 => .Some(ret_u32(nt_write_request_data(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        62u32 => .Some(ntuser_route(st, false, 4u32, a.rcx, a.u32(1u64), a.r8, a.r9))
+        63u32 => .Some(ntuser_route(st, true, 4u32, a.rcx, a.u32(1u64), a.r8, a.r9))
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: NtdllCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    match id {
+        64u32 => .Some(ntuser_route(st, false, 10u32, a.rcx, a.u32(1u64), a.r8, a.r9))
+        65u32 => .Some(ntuser_route(st, true, 10u32, a.rcx, a.u32(1u64), a.r8, a.r9))
+        66u32 => .Some(ret_u32(rtl_abort_rxact(mut st, a.rcx)))
+        67u32 => {
+            rtl_acquire_peb_lock()
+            .Some(0u64)
+        }
+        68u32 => .Some(ret_u32(rtl_add_attribute_action_to_rxact(mut st, a.rcx, a.u32(1u64), a.r8, INVALID_HANDLE_VAL, false, 0u64, a.u32(3u64), a.arg(4u64), a.u32(5u64))))
+        69u32 => .Some(ret_u32(rtl_add_attribute_action_to_rxact(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, true, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.u32(7u64))))
+        70u32 => .Some(ret_u32(rtl_apply_rxact(mut st, a.rcx, true)))
+        71u32 => .Some(ret_u32(rtl_apply_rxact(mut st, a.rcx, false)))
+        72u32 => .Some(ret_u8(rtl_barrier(a.rcx, a.u32(1u64))))
+        73u32 => .Some(ret_u32(rtl_console_multi_byte_to_unicode_n(st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64), a.arg(5u64))))
+        74u32 => .Some(ret_u32(rtl_copy_context(a.rcx, a.u32(1u64), a.r8)))
+        75u32 => .Some(ret_u32(rtl_copy_extended_context(a.rcx, a.u32(1u64), a.r8)))
+        76u32 => .Some(ret_u32(rtl_create_environment(mut st, a.u8(0u64), a.rdx)))
+        77u32 => .Some(ret_u32(rtl_create_process_parameters(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64))))
+        78u32 => .Some(ret_u32(rtl_create_process_parameters_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.u32(10u64))))
+        79u32 => .Some(rtl_create_query_debug_buffer(mut st, a.u32(0u64), a.u8(1u64)))
+        80u32 => .Some(ret_u32(rtl_create_tag_heap(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        81u32 => .Some(ret_u32(rtl_create_user_stack(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        82u32 => .Some(ret_u32(rtl_create_user_thread(st, a.rcx, a.rdx, a.u8(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64))))
+        83u32 => .Some(ret_u8(rtl_cutover_time_to_system_time(a.rcx, a.rdx, a.r8, a.u8(3u64))))
+        84u32 => .Some(rtl_denormalize_process_params(a.rcx))
+        85u32 => {
+            rtl_delete_barrier(a.rcx)
+            .Some(0u64)
+        }
+        86u32 => .Some(ret_u32(rtl_destroy_environment(mut st, a.rcx)))
+        87u32 => {
+            rtl_destroy_process_parameters(mut st, a.rcx)
+            .Some(0u64)
+        }
+        88u32 => .Some(ret_u32(rtl_destroy_query_debug_buffer(mut st, a.rcx)))
+        89u32 => .Some(ret_u32(rtl_expand_environment_strings(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        90u32 => .Some(ret_u32(rtl_expand_environment_strings_u(st, a.rcx, a.rdx, a.r8, a.r9)))
+        91u32 => .Some(rtl_first_entry_slist(a.rcx))
+        92u32 => {
+            rtl_free_user_stack(mut st, a.rcx)
+            .Some(0u64)
+        }
+        93u32 => .Some(ret_u32(rtl_generate_8dot3_name(st, a.rcx, a.u8(1u64), a.r8, a.r9)))
+        94u32 => .Some(rtl_get_enabled_extended_features(a.rcx))
+        95u32 => .Some(ret_u32(rtl_get_extended_context_length(a.u32(0u64), a.rdx)))
+        96u32 => .Some(ret_u32(rtl_get_extended_context_length2(a.u32(0u64), a.rdx, a.r8)))
+        97u32 => .Some(rtl_get_extended_features_mask(a.rcx))
+        98u32 => .Some(ret_u32(rtl_get_locale_file_mapping_address(mut st, a.rcx, a.rdx, a.r8)))
+        99u32 => .Some(ret_u32(rtl_get_process_preferred_ui_languages(st, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        100u32 => .Some(ret_u32(rtl_get_system_preferred_ui_languages(a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
+        101u32 => .Some(rtl_get_system_time_precise().cast_unsigned())
+        102u32 => .Some(ret_u32(rtl_get_thread_preferred_ui_languages(st, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        103u32 => .Some(ret_u32(rtl_get_user_preferred_ui_languages(a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
+        104u32 => .Some(ret_u32(rtl_idn_convert(0u32, a.u32(0u64), a.rdx, a.i32(2u64), a.r9, a.arg(4u64))))
+        105u32 => .Some(ret_u32(rtl_idn_convert(2u32, a.u32(0u64), a.rdx, a.i32(2u64), a.r9, a.arg(4u64))))
+        106u32 => .Some(ret_u32(rtl_idn_convert(1u32, a.u32(0u64), a.rdx, a.i32(2u64), a.r9, a.arg(4u64))))
+        107u32 => .Some(ret_u32(rtl_init_barrier(a.rcx, a.i32(1u64), a.i32(2u64))))
+        108u32 => {
+            rtl_initialize_condition_variable(a.rcx)
+            .Some(0u64)
+        }
+        109u32 => {
+            rtl_initialize_context(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            .Some(0u64)
+        }
+        110u32 => .Some(ret_u32(rtl_initialize_extended_context(a.rcx, a.u32(1u64), a.r8)))
+        111u32 => .Some(ret_u32(rtl_initialize_extended_context2(a.rcx, a.u32(1u64), a.r8, a.r9)))
+        112u32 => .Some(ret_u32(rtl_initialize_nt_user_pfn(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64))))
+        113u32 => .Some(ret_u32(rtl_initialize_rxact(mut st, a.rcx, a.u8(1u64), a.r8)))
+        114u32 => {
+            rtl_initialize_slist_head(a.rcx)
+            .Some(0u64)
+        }
+        115u32 => .Some(rtl_interlocked_flush_slist(a.rcx))
+        116u32 => .Some(rtl_interlocked_pop_entry_slist(a.rcx))
+        117u32 => .Some(rtl_interlocked_push_entry_slist(a.rcx, a.rdx))
+        118u32 => .Some(rtl_interlocked_push_list_slist_ex(a.rcx, a.rdx, a.r8, a.u32(3u64)))
+        119u32 => .Some(rtl_interlocked_push_list_slist_ex(a.rcx, a.rdx, a.r8, a.u32(3u64)))
+        120u32 => .Some(ret_i32(rtl_is_critical_section_locked(a.rcx)))
+        121u32 => .Some(ret_u32(rtl_is_normalized_string(a.u32(0u64), a.rdx, a.i32(2u64), a.r9)))
+        122u32 => .Some(ret_u8(rtl_is_valid_locale_name(a.rcx, a.u32(1u64))))
+        123u32 => .Some(ret_u32(rtl_lcid_to_locale_name(mut st, a.u32(0u64), a.rdx, a.u32(2u64), a.u32(3u64))))
+        124u32 => .Some(ret_u32(rtl_local_time_to_system_time(a.rcx, a.rdx)))
+        125u32 => .Some(ret_u32(rtl_locale_name_to_lcid(a.rcx, a.rdx, a.u32(2u64))))
+        126u32 => .Some(rtl_locate_extended_feature(a.rcx, a.u32(1u64), a.r8))
+        127u32 => .Some(rtl_locate_extended_feature2(a.rcx, a.u32(1u64), a.r8, a.r9))
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: NtdllCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    match id {
+        128u32 => .Some(rtl_locate_legacy_context(a.rcx, a.rdx))
+        129u32 => .Some(rtl_normalize_process_params(a.rcx))
+        130u32 => .Some(ret_u32(rtl_normalize_string(a.u32(0u64), a.rdx, a.i32(2u64), a.r9, a.arg(4u64))))
+        131u32 => .Some(ret_u16(rtl_query_depth_slist(a.rcx)))
+        132u32 => .Some(ret_u32(rtl_query_dynamic_time_zone_information(a.rcx)))
+        133u32 => .Some(ret_u32(rtl_query_environment_variable(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        134u32 => .Some(ret_u32(rtl_query_environment_variable_u(st, a.rcx, a.rdx, a.r8)))
+        135u32 => .Some(ret_u32(rtl_query_process_debug_information(mut st, a.rcx, a.u32(1u64), a.r8)))
+        136u32 => .Some(ret_u32(rtl_query_process_heap_information(mut st, a.rcx)))
+        137u32 => .Some(ret_u32(rtl_query_process_lock_information(mut st, a.rcx)))
+        138u32 => .Some(ret_u32(rtl_query_registry_values(mut st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))))
+        139u32 => .Some(ret_u32(rtl_query_registry_values(mut st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64))))
+        140u32 => .Some(rtl_query_tag_heap(mut st, a.rcx, a.u32(1u64), a.u16(2u64), a.u8(3u64), a.arg(4u64)))
+        141u32 => .Some(ret_u32(rtl_query_time_zone_information(a.rcx)))
+        142u32 => .Some(ret_u8(rtl_query_unbiased_interrupt_time(a.rcx)))
+        143u32 => {
+            rtl_release_peb_lock()
+            .Some(0u64)
+        }
+        144u32 => .Some(ret_u32(rtl_reset_nt_user_pfn(mut st)))
+        145u32 => {
+            rtl_reset_rtl_translations(mut st, a.rcx)
+            .Some(0u64)
+        }
+        146u32 => .Some(ret_u32(rtl_retrieve_nt_user_pfn(mut st, a.rcx, a.rdx, a.r8)))
+        147u32 => .Some(ret_u32(rtl_run_once_begin_initialize(a.rcx, a.u32(1u64), a.r8)))
+        148u32 => .Some(ret_u32(rtl_run_once_complete(a.rcx, a.u32(1u64), a.r8)))
+        149u32 => .Some(ret_u32(rtl_run_once_execute_once(a.rcx, a.rdx, a.r8, a.r9)))
+        150u32 => {
+            rtl_run_once_initialize(a.rcx)
+            .Some(0u64)
+        }
+        151u32 => {
+            rtl_seconds_since_1970_to_time(a.u32(0u64), a.rdx)
+            .Some(0u64)
+        }
+        152u32 => {
+            rtl_seconds_since_1980_to_time(a.u32(0u64), a.rdx)
+            .Some(0u64)
+        }
+        153u32 => .Some(ret_u32(rtl_set_critical_section_spin_count(a.rcx, a.u32(1u64))))
+        154u32 => {
+            rtl_set_current_environment(mut st, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        155u32 => .Some(ret_u32(rtl_set_environment_variable(mut st, a.rcx, a.rdx, a.r8)))
+        156u32 => {
+            rtl_set_extended_features_mask(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        157u32 => .Some(ret_u32(rtl_set_process_preferred_ui_languages(mut st, a.u32(0u64), a.rdx, a.r8)))
+        158u32 => .Some(ret_u32(rtl_set_thread_preferred_ui_languages(mut st, a.u32(0u64), a.rdx, a.r8)))
+        159u32 => .Some(ret_u32(rtl_set_time_zone_information(a.rcx)))
+        160u32 => .Some(ret_u32(rtl_sleep_condition_variable_cs(a.rcx, a.rdx, a.r8)))
+        161u32 => .Some(ret_u32(rtl_sleep_condition_variable_srw(a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        162u32 => .Some(ret_u32(rtl_start_rxact(mut st, a.rcx)))
+        163u32 => .Some(ret_u32(rtl_system_time_to_local_time(a.rcx, a.rdx)))
+        164u32 => .Some(ret_u8(rtl_time_fields_to_time(a.rcx, a.rdx)))
+        165u32 => {
+            rtl_time_to_elapsed_time_fields(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        166u32 => .Some(ret_u8(rtl_time_to_seconds_since_1970(a.rcx, a.rdx)))
+        167u32 => .Some(ret_u8(rtl_time_to_seconds_since_1980(a.rcx, a.rdx)))
+        168u32 => {
+            rtl_time_to_time_fields(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        169u32 => .Some(ret_u32(rtl_unicode_string_to_counted_oem_string(mut st, a.rcx, a.rdx, a.u8(2u64))))
+        170u32 => .Some(ret_u32(rtl_usage_heap(mut st, a.rcx, a.u32(1u64), a.r8)))
+        171u32 => .Some(ret_u32(rtl_wait_on_address(a.rcx, a.rdx, a.r8, a.r9)))
+        172u32 => {
+            rtl_wake_address_all(a.rcx)
+            .Some(0u64)
+        }
+        173u32 => {
+            rtl_wake_address_single(a.rcx)
+            .Some(0u64)
+        }
+        174u32 => {
+            rtl_wake_all_condition_variable(a.rcx)
+            .Some(0u64)
+        }
+        175u32 => {
+            rtl_wake_condition_variable(a.rcx)
+            .Some(0u64)
+        }
+        176u32 => .Some(ret_u32(rtl_wow64_get_cpu_area_info(a.rcx, a.u32(1u64), a.r8)))
+        177u32 => .Some(ret_u8(rtl_zero_heap(a.rcx, a.u32(1u64))))
+        178u32 => .Some(ret_u32(rtlp_nt_query_value_key(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        179u32 => .Some(ret_u32(rtlp_query_default_ui_language(a.rcx, a.u32(1u64))))
+        180u32 => .Some(ret_u32(win_sqm_end_session(a.rcx)))
+        181u32 => .Some(0u64)
+        182u32 => .Some(ret_u32(win_sqm_is_opted_in()))
+        183u32 => .Some(0u64)
+        184u32 => .Some(0u64)
+        185u32 => .Some(win_sqm_start_session(a.rcx, a.u32(1u64), a.u32(2u64)))
+        _ => .None
+    }
+}
+
+/// Dispatch canonical export slot `id` (`0..EXPORT_COUNT`) with the active `NtdllCHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: NtdllCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if st.destroyed { return .None }
+    if id < 64u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 128u32 { return dispatch_band_1(mut st, id, a) }
+    if id < 186u32 { return dispatch_band_2(mut st, id, a) }
+    .None
+}
+
+/// Dispatch canonical export slot `id` (`0..EXPORT_COUNT`) under fail-closed `NtdllCHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: NtdllCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllCHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic export VA or internal `NtUser` routing thunk relative to
+/// `(base, stride)` using the active `NtdllCHost`.
+pub fn dispatch_va_with_host(
+    mut st: NtdllCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if ntuser_thunk_from_va(base, stride, va) is .Some(slot) {
+        return .Some(dispatch_ntuser_thunk(st, slot, a.rcx, a.u32(1u64), a.r8, a.r9))
+    }
+    .None
+}
+
+/// Dispatch a synthetic export VA or internal `NtUser` routing thunk relative to
+/// `(base, stride)` under fail-closed `NtdllCHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: NtdllCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllCHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active `NtdllCHost`.
+pub fn dispatch_token_with_host(
+    mut st: NtdllCState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) under `NtdllCHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: NtdllCState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an exact case-sensitive canonical export name (or paired `Zw*` alias)
+/// with the active `NtdllCHost`.
+pub fn dispatch_by_name_with_host(
+    mut st: NtdllCState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if export_id_by_name(name) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if name.len() > 2u64
+        && name.byte(0u64) == 90u8
+        && name.byte(1u64) == 119u8
+        && name.byte(2u64) >= 65u8
+        && name.byte(2u64) <= 90u8
+    {
+        let out = std.bytes.Bytes.with_capacity(name.len())
+        out.push_byte(78u8)
+        out.push_byte(116u8)
+        for i in 2u64..name.len() { out.push_byte(name.byte(i)) }
+        if (try std.bytes.Bytes.into_str(move out)).ok() is .Some(nt_name) {
+            if nt_name != "NtGetTickCount" {
+                if export_id_by_name(nt_name) is .Some(id) {
+                    return dispatch_by_id_with_host(mut st, id, a)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Dispatch an exact case-sensitive canonical export name (or paired `Zw*` alias)
+/// under `NtdllCHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: NtdllCState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllCHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, a)
+    }
+}

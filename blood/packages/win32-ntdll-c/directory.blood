@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/directory.rs.
+// NT object directories and symbolic links in the guest namespace.
+// Record contracts and enumeration semantics from Wine 12.0-rc2
+// dlls/ntdll/unix/sync.c, tests/om.c and include/winternl.h.
+// Copyright 1996-1998 Marcus Meissner, 1997, 1999 Alexandre Julliard,
+// 1999-2000 Juergen Schmied, 2003 Eric Pouech and the Wine authors.
+
+/// NT object directories and symbolic links in the guest-local namespace
+/// (9 exports: `NtCreateDirectoryObject`, `NtOpenDirectoryObject`,
+/// `NtCreateSymbolicLinkObject`, `NtOpenSymbolicLinkObject`,
+/// `NtQuerySymbolicLinkObject`, `NtQueryDirectoryObject`,
+/// `NtMakePermanentObject`, `NtMakeTemporaryObject`, `NtOpenPrivateNamespace`),
+/// plus `pub` namespace helpers for `completion`, `lpc`, `user_thread`, and
+/// `NtQueryObject`.
+namespace win32_ntdll_c
+
+priv const DIR_BASE: str = "\\BaseNamedObjects"
+priv const DIR_SESSION_BASE: str = "\\Sessions\\1\\BaseNamedObjects"
+priv const DIRECTORY_QUERY: u32 = 1u32
+priv const DIRECTORY_TRAVERSE: u32 = 2u32
+priv const DIRECTORY_CREATE_OBJECT: u32 = 4u32
+priv const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 8u32
+
+priv struct DirNode {
+    full: str
+    target: Option<str>
+    fixed: bool
+    parent_id: u32
+    references: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct DirHandle {
+    node_id: u32
+    grant: u32
+}
+
+pub struct DirectoryState {
+    priv next_node_id: u32
+    priv next_anon_id: u64
+    priv nodes: Map<u32, DirNode>
+    priv named: Map<str, u32>
+    pub handles: Map<u64, DirHandle>
+}
+
+pub fn directory_state_new() -> DirectoryState {
+    DirectoryState {
+        next_node_id: 1u32
+        next_anon_id: 0u64
+        nodes: Map.new()
+        named: Map.new()
+        handles: Map.new()
+    }
+}
+
+priv fn dir_key(full: str) -> str {
+    if full.starts_with("\\BaseNamedObjects\\") {
+        str_slice_copy(full, 18u64, full.len())
+    } else {
+        full.clone()
+    }
+}
+
+priv fn dir_join(parent: str, leaf: str) -> str {
+    let base = str_trim_end_backslash(parent)
+    let out = base.clone()
+    out.push("\\")
+    out.push(leaf)
+    out
+}
+
+priv fn dir_eq(a: str, b: str, ignore_case: bool) -> bool {
+    if ignore_case { eq_ascii_icase(a, b) } else { a == b }
+}
+
+priv fn dir_find_named(st: NtdllCState, key: str, ignore_case: bool) -> Option<u32> {
+    if !ignore_case {
+        return st.directory.named.lookup(key)
+    }
+    for k in st.directory.named.keys_view() {
+        if eq_ascii_icase(k, key) {
+            return st.directory.named.lookup(k)
+        }
+    }
+    .None
+}
+
+pub fn directory_base_named_exists(st: NtdllCState, short_name: str, ignore_case: bool) -> bool {
+    dir_find_named(st, short_name, ignore_case).is_some()
+}
+
+priv fn dir_lookup_fixed(full: str, ignore_case: bool) -> Option<(str, Option<str>)> {
+    if dir_eq(full, "\\", ignore_case) { return .Some(("\\", .None)) }
+    if dir_eq(full, DIR_BASE, ignore_case) { return .Some((DIR_BASE, .None)) }
+    if dir_eq(full, "\\Sessions", ignore_case) { return .Some(("\\Sessions", .None)) }
+    if dir_eq(full, "\\Sessions\\1", ignore_case) { return .Some(("\\Sessions\\1", .None)) }
+    if dir_eq(full, DIR_SESSION_BASE, ignore_case) { return .Some((DIR_BASE, .None)) }
+    if dir_eq(full, "\\BaseNamedObjects\\Local", ignore_case) {
+        return .Some(("\\BaseNamedObjects\\Local", .Some(DIR_SESSION_BASE)))
+    }
+    if dir_eq(full, "\\BaseNamedObjects\\Global", ignore_case) {
+        return .Some(("\\BaseNamedObjects\\Global", .Some(DIR_BASE)))
+    }
+    .None
+}
+
+priv fn dir_ensure_node_for_fixed(mut st: NtdllCState, full: str, move target: Option<str>) -> u32 {
+    let k = dir_key(full)
+    if st.directory.named.lookup(k) is .Some(id) {
+        return id
+    }
+    let id = st.directory.next_node_id
+    st.directory.next_node_id += 1u32
+    st.directory.nodes.insert(id, DirNode {
+        full: full.clone()
+        target
+        fixed: true
+        parent_id: 0u32
+        references: 0u32
+    })
+    st.directory.named.insert(k, id)
+    id
+}
+
+priv fn dir_resolve_node(
+    mut st: NtdllCState,
+    full: str,
+    ignore_case: bool,
+) -> Result<Option<u32>, u32> needs { NtdllCHost } {
+    if dir_lookup_fixed(full, ignore_case) is .Some((canon, target)) {
+        return .Ok(.Some(dir_ensure_node_for_fixed(mut st, canon, move target)))
+    }
+    let k = dir_key(full)
+    if dir_find_named(st, k, ignore_case) is .Some(id) {
+        return .Ok(.Some(id))
+    }
+    if completion_find_named(st, k, ignore_case).is_some()
+        || lpc_base_named_exists(st, k, ignore_case)
+        || NtdllCHost.host_named_object_exists(k, ignore_case).is_some()
+    {
+        return .Err(STATUS_OBJECT_TYPE_MISMATCH)
+    }
+    .Ok(.None)
+}
+
+priv fn dir_inc_refs(mut st: NtdllCState, start_id: u32) {
+    let cur = start_id
+    while cur != 0u32 {
+        let .Some(n_val) = st.directory.nodes.remove(cur) else { break }
+        let n = n_val
+        let next = n.parent_id
+        n.references += 1u32
+        st.directory.nodes.insert(cur, move n)
+        cur = next
+    }
+}
+
+priv fn dir_dec_refs(mut st: NtdllCState, start_id: u32) {
+    let cur = start_id
+    while cur != 0u32 {
+        let .Some(n_val) = st.directory.nodes.remove(cur) else { break }
+        let n = n_val
+        let next = n.parent_id
+        if n.references > 0u32 {
+            n.references -= 1u32
+        }
+        if n.references == 0u32 && !n.fixed {
+            let k = dir_key(n.full)
+            if st.directory.named.lookup(k) == .Some(cur) {
+                let _ = st.directory.named.remove(k)
+            }
+        } else {
+            st.directory.nodes.insert(cur, move n)
+        }
+        cur = next
+    }
+}
+
+pub fn directory_close_handle(mut st: NtdllCState, handle: u64) -> bool {
+    let .Some(hh) = st.directory.handles.remove(handle) else { return false }
+    dir_dec_refs(mut st, hh.node_id)
+    true
+}
+
+pub fn directory_query_object(st: NtdllCState, handle: u64, flags: u32) -> Option<OwnedObjectInfo> {
+    let .Some(hh) = st.directory.handles.lookup(handle) else { return .None }
+    let .Some(n) = st.directory.nodes.get_view(hh.node_id) else { return .None }
+    let tn = if n.target.is_some() { "SymbolicLink" } else { "Directory" }
+    let nm: Option<str> = if !n.full.is_empty() && n.full.byte(0u64) == 0u8 {
+        .None
+    } else {
+        .Some(n.full.clone())
+    }
+    .Some(OwnedObjectInfo {
+        type_name: tn
+        name: move nm
+        granted_access: hh.grant
+        handle_count: n.references
+        pointer_count: n.references
+        flags
+    })
+}
+
+priv fn dir_get(st: NtdllCState, h: u64, link: bool, right: u32) -> Result<DirHandle, u32> needs { NtdllCHost } {
+    let .Some(hh) = st.directory.handles.lookup(h) else {
+        return .Err(invalid_or_mismatch_handle(st, h))
+    }
+    let .Some(n) = st.directory.nodes.get_view(hh.node_id) else {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    if n.target.is_some() != link { return .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+    if (hh.grant & right) != right { return .Err(STATUS_ACCESS_DENIED) }
+    .Ok(hh)
+}
+
+/// Validate that `root` is `\BaseNamedObjects` with create or traverse rights.
+pub fn directory_check_base_root(st: NtdllCState, root: u64, create: bool) -> Result<(), u32> needs { NtdllCHost } {
+    let right = if create { DIRECTORY_CREATE_OBJECT } else { DIRECTORY_TRAVERSE }
+    let hh = match dir_get(st, root, false, right) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(n) = st.directory.nodes.get_view(hh.node_id) else { return .Err(STATUS_INVALID_HANDLE) }
+    if n.full != DIR_BASE { return .Err(STATUS_NOT_SUPPORTED) }
+    .Ok(())
+}
+
+priv struct DirAttrs {
+    flags: u32
+    root_handle: Option<DirHandle>
+    text: str
+}
+
+priv fn dir_parse_attrs(st: NtdllCState, attr_va: u64) -> Result<DirAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if attr_va == 0u64 {
+        return .Ok(DirAttrs { flags: 0u32, root_handle: .None, text: "" })
+    }
+    let .Some(bytes) = rd_bytes_checked(attr_va, 48u64) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let s = bytes.view_of()
+    if sl_u32_le(s, 0u64) != 48u32 { return .Err(STATUS_INVALID_PARAMETER) }
+    let flags = sl_u32_le(s, 24u64)
+    if (flags & OBJ_PERMANENT) != 0u32 { return .Err(STATUS_PRIVILEGE_NOT_HELD) }
+    let allowed = OBJ_OPENIF | OBJ_INHERIT | OBJ_CASE_INSENSITIVE | OBJ_OPENLINK
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32
+        || sl_u64_le(s, 32u64) != 0u64
+        || sl_u64_le(s, 40u64) != 0u64
+    {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let name_va = sl_u64_le(s, 16u64)
+    let text = if name_va == 0u64 {
+        ""
+    } else {
+        match read_counted_unicode(name_va, false) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+    }
+    if str_contains_byte(text, 0u8) { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    let root = sl_u64_le(s, 8u64)
+    let root_handle: Option<DirHandle> = if root == 0u64 {
+        if !text.is_empty() && !text.starts_with("\\") {
+            return .Err(STATUS_OBJECT_PATH_SYNTAX_BAD)
+        }
+        .None
+    } else {
+        if text.starts_with("\\") { return .Err(STATUS_OBJECT_PATH_SYNTAX_BAD) }
+        match dir_get(st, root, false, 0u32) {
+            .Ok(hh) => .Some(hh)
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(DirAttrs { flags, root_handle, text: move text })
+}
+
+priv fn dir_node_full(st: NtdllCState, id: u32) -> str {
+    if st.directory.nodes.get_view(id) is .Some(n) { n.full.clone() } else { "" }
+}
+
+priv fn dir_node_target(st: NtdllCState, id: u32) -> Option<str> {
+    if st.directory.nodes.get_view(id) is .Some(n) {
+        if n.target is .Some(t) { .Some(t.clone()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn dir_follow(
+    mut st: NtdllCState,
+    target: str,
+    ignore_case: bool,
+    links: u32,
+) -> Result<(u32, u32), u32> needs { NtdllCHost } {
+    let depth = links
+    let cur_target = target.clone()
+    while true {
+        if depth >= 16u32 || !cur_target.starts_with("\\") {
+            return .Err(STATUS_OBJECT_PATH_NOT_FOUND)
+        }
+        depth += 1u32
+        if cur_target == "\\" {
+            let root_id = match dir_resolve_node(mut st, "\\", false) {
+                .Ok(.Some(id)) => id
+                .Ok(.None) => return .Err(STATUS_OBJECT_PATH_NOT_FOUND)
+                .Err(e) => return .Err(e)
+            }
+            return .Ok((root_id, depth))
+        }
+        let (parent_id, leaf, next_depth) = match dir_parent_and_leaf(mut st, .None, cur_target, ignore_case, depth) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        depth = next_depth
+        let full = dir_join(dir_node_full(st, parent_id), leaf)
+        let entry_id = match dir_resolve_node(mut st, full, ignore_case) {
+            .Ok(.Some(id)) => id
+            .Ok(.None) => return .Err(STATUS_OBJECT_NAME_NOT_FOUND)
+            .Err(e) => return .Err(e)
+        }
+        match dir_node_target(st, entry_id) {
+            .Some(next_t) => cur_target = move next_t
+            .None => return .Ok((entry_id, depth))
+        }
+    }
+    .Err(STATUS_OBJECT_PATH_NOT_FOUND)
+}
+
+priv fn dir_parent_and_leaf(
+    mut st: NtdllCState,
+    root_id: Option<u32>,
+    text: str,
+    ignore_case: bool,
+    links: u32,
+) -> Result<(u32, str, u32), u32> needs { NtdllCHost } {
+    let parent_id: u32 = match root_id {
+        .Some(id) => id
+        .None => match dir_resolve_node(mut st, "\\", false) {
+            .Ok(.Some(id)) => id
+            .Ok(.None) => return .Err(STATUS_OBJECT_PATH_NOT_FOUND)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let body = if root_id.is_some() {
+        text.clone()
+    } else if text.starts_with("\\") {
+        str_slice_copy(text, 1u64, text.len())
+    } else {
+        return .Err(STATUS_OBJECT_PATH_SYNTAX_BAD)
+    }
+    let parts = body.split("\\")
+    if parts.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    let last_idx = parts.len() - 1u64
+    let depth = links
+    for i in 0u64..last_idx {
+        let seg = parts[i]
+        if seg.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+        let full = dir_join(dir_node_full(st, parent_id), seg)
+        let child_id = match dir_resolve_node(mut st, full, ignore_case) {
+            .Ok(.Some(id)) => id
+            .Ok(.None) => return .Err(STATUS_OBJECT_PATH_NOT_FOUND)
+            .Err(e) => return .Err(e)
+        }
+        if dir_node_target(st, child_id) is .Some(t) {
+            match dir_follow(mut st, t, ignore_case, depth) {
+                .Ok((resolved, d2)) => {
+                    child_id = resolved
+                    depth = d2
+                }
+                .Err(e) => return .Err(e)
+            }
+        }
+        parent_id = child_id
+    }
+    let leaf = parts[last_idx].clone()
+    if leaf.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    .Ok((parent_id, move leaf, depth))
+}
+
+priv fn dir_count_backslashes(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == 92u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn dir_acquire(
+    mut st: NtdllCState,
+    attrs: DirAttrs,
+    access: u32,
+    create: bool,
+    link: bool,
+    move target: Option<str>,
+) -> Result<(u64, u32), u32> needs { NtdllCHost } {
+    if (access & 0x0100_0000u32) != 0u32 { return .Err(STATUS_PRIVILEGE_NOT_HELD) }
+    let all: u32 = if link { 0x000F_0001u32 } else { 0x000F_000Fu32 }
+    let grant: u32 = access & all
+    if (access & 0x1200_0000u32) != 0u32 { grant = all }
+    if (access & 0x8000_0000u32) != 0u32 { grant = grant | 0x0002_0001u32 }
+    if (access & 0x4000_0000u32) != 0u32 {
+        grant = grant | (if link { 0x0002_0000u32 } else { 0x0002_000Cu32 })
+    }
+    if (access & 0x2000_0000u32) != 0u32 {
+        grant = grant | (if link { 0x0002_0001u32 } else { 0x0002_0002u32 })
+    }
+    let ignore_case = (attrs.flags & OBJ_CASE_INSENSITIVE) != 0u32
+    let parent_id: u32 = 0u32
+    let full: str = ""
+    let found: Option<u32> = .None
+    if attrs.text.is_empty() {
+        if attrs.root_handle is .Some(rh) {
+            full = dir_node_full(st, rh.node_id)
+            found = .Some(rh.node_id)
+        } else if create {
+            let aid = st.directory.next_anon_id
+            st.directory.next_anon_id += 1u64
+            let b = std.bytes.Bytes.new()
+            b.push_byte(0u8)
+            b.push_u64(aid)
+            full = (try std.bytes.Bytes.into_str(move b)).ok() ?? ""
+        } else {
+            return .Err(STATUS_OBJECT_PATH_SYNTAX_BAD)
+        }
+    } else if attrs.text == "\\" {
+        full = "\\"
+        match dir_resolve_node(mut st, "\\", false) {
+            .Ok(v) => found = v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        let root_nid: Option<u32> = if attrs.root_handle is .Some(rh) { .Some(rh.node_id) } else { .None }
+        let (pid, leaf, _) = match dir_parent_and_leaf(mut st, root_nid, attrs.text, ignore_case, 0u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        parent_id = pid
+        full = dir_join(dir_node_full(st, pid), leaf)
+        if win32_rt_base.utf16_code_unit_len(full) > 32766u64 || dir_count_backslashes(full) > 256u64 {
+            return .Err(STATUS_NAME_TOO_LONG)
+        }
+        let entry = match dir_resolve_node(mut st, full, ignore_case) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if !link && (attrs.flags & OBJ_OPENLINK) == 0u32 {
+            if entry is .Some(eid) {
+                if dir_node_target(st, eid) is .Some(t) {
+                    match dir_follow(mut st, t, ignore_case, 0u32) {
+                        .Ok((res_id, _)) => entry = .Some(res_id)
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+        if create && entry.is_none() {
+            let req = if link { DIRECTORY_CREATE_OBJECT } else { DIRECTORY_CREATE_SUBDIRECTORY }
+            if attrs.root_handle is .Some(rh) {
+                if (rh.grant & req) == 0u32 { return .Err(STATUS_ACCESS_DENIED) }
+            }
+        }
+        found = entry
+    }
+
+    let (node_id, status): (u32, u32) = if found is .Some(nid) {
+        let is_link = dir_node_target(st, nid).is_some()
+        if is_link != link { return .Err(STATUS_OBJECT_TYPE_MISMATCH) }
+        if create && (attrs.flags & OBJ_OPENIF) == 0u32 {
+            return .Err(STATUS_OBJECT_NAME_COLLISION)
+        }
+        (nid, if create { STATUS_OBJECT_NAME_EXISTS } else { STATUS_SUCCESS })
+    } else {
+        if !create { return .Err(STATUS_OBJECT_NAME_NOT_FOUND) }
+        let nid = st.directory.next_node_id
+        st.directory.next_node_id += 1u32
+        let is_named = parent_id != 0u32
+        let k = dir_key(full)
+        st.directory.nodes.insert(nid, DirNode {
+            full: full.clone()
+            target
+            fixed: false
+            parent_id
+            references: 0u32
+        })
+        if is_named {
+            st.directory.named.insert(k, nid)
+        }
+        (nid, STATUS_SUCCESS)
+    }
+
+    let prefix = if link { HANDLE_PREFIX_SYMLINK } else { HANDLE_PREFIX_DIRECTORY }
+    let h = alloc_handle(mut st, prefix, handle_inherit_flag(attrs.flags))
+    dir_inc_refs(mut st, node_id)
+    st.directory.handles.insert(h, DirHandle { node_id, grant })
+    .Ok((h, status))
+}
+
+priv fn dir_connect(
+    mut st: NtdllCState,
+    out_va: u64,
+    access: u32,
+    attr_va: u64,
+    create: bool,
+    link: bool,
+    target_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if !create && attr_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let attrs = match dir_parse_attrs(st, attr_va) {
+        .Ok(a) => a
+        .Err(e) => return e
+    }
+    let target: Option<str> = if create && link {
+        match read_counted_unicode(target_va, false) {
+            .Err(e) => return e
+            .Ok(v) => {
+                if v.is_empty() || str_contains_byte(v, 0u8) {
+                    return STATUS_INVALID_PARAMETER
+                }
+                .Some(move v)
+            }
+        }
+    } else {
+        .None
+    }
+    let (h, status) = match dir_acquire(mut st, attrs, access, create, link, move target) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !wr_u64_checked(out_va, h) {
+        let _ = try_close_handle(mut st, h)
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+pub fn nt_create_directory_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    dir_connect(mut st, out_va, access, attr_va, true, false, 0u64)
+}
+
+pub fn nt_open_directory_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    dir_connect(mut st, out_va, access, attr_va, false, false, 0u64)
+}
+
+pub fn nt_create_symbolic_link_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64, target_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    dir_connect(mut st, out_va, access, attr_va, true, true, target_va)
+}
+
+pub fn nt_open_symbolic_link_object(mut st: NtdllCState, out_va: u64, access: u32, attr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    dir_connect(mut st, out_va, access, attr_va, false, true, 0u64)
+}
+
+pub fn nt_query_symbolic_link_object(
+    st: NtdllCState,
+    handle: u64,
+    target_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(desc) = rd_unicode_desc(target_va) else { return STATUS_ACCESS_VIOLATION }
+    let hh = match dir_get(st, handle, true, 1u32) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(tgt) = dir_node_target(st, hh.node_id) else { return STATUS_OBJECT_TYPE_MISMATCH }
+    let bytes = encode_utf16le_z(tgt)
+    let len16 = (bytes.len() - 2u64).to_u16()
+    if length_va != 0u64 && !wr_u32_checked(length_va, bytes.len().to_u32()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if desc.max.to_u64() < bytes.len() {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !probe_write(target_va, 2u64)
+        || !wr_bytes_checked(desc.buf, bytes.view_of())
+        || !wr_u16_checked(target_va, len16)
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+priv fn dir_insert_child(parent_trimmed: str, full: str, kind: str, mut entries: Map<str, str>) {
+    let .Some(slash) = str_rfind_byte(full, 92u8) else { return }
+    let leaf = str_slice_copy(full, slash + 1u64, full.len())
+    if leaf.is_empty() { return }
+    let dir_part = str_slice_copy(full, 0u64, slash)
+    if dir_part == parent_trimmed {
+        entries.insert(move leaf, kind.clone())
+    }
+}
+
+priv fn dir_collect_children(st: NtdllCState, parent: str) -> Vec<(str, str)> needs { NtdllCHost } {
+    let pt = str_trim_end_backslash(parent)
+    let entries: Map<str, str> = Map.new()
+    dir_insert_child(pt, DIR_BASE, "Directory", mut entries)
+    dir_insert_child(pt, "\\Sessions", "Directory", mut entries)
+    dir_insert_child(pt, "\\Sessions\\1", "Directory", mut entries)
+    dir_insert_child(pt, DIR_SESSION_BASE, "Directory", mut entries)
+    dir_insert_child(pt, "\\BaseNamedObjects\\Local", "SymbolicLink", mut entries)
+    dir_insert_child(pt, "\\BaseNamedObjects\\Global", "SymbolicLink", mut entries)
+
+    for k in st.directory.named.keys_view() {
+        if st.directory.named.lookup(k) is .Some(nid) {
+            if st.directory.nodes.get_view(nid) is .Some(n) {
+                if n.fixed || n.references > 0u32 {
+                    let tn = if n.target.is_some() { "SymbolicLink" } else { "Directory" }
+                    dir_insert_child(pt, n.full, tn, mut entries)
+                }
+            }
+        }
+    }
+
+    if parent == DIR_BASE {
+        let extras: Vec<HostNamedObject> = NtdllCHost.list_base_named_objects()
+        completion_list_named(st, mut extras)
+        lpc_list_base_named(st, mut extras)
+        for item in extras {
+            if !item.name.is_empty()
+                && !str_contains_byte(item.name, 92u8)
+                && !str_contains_byte(item.name, 0u8)
+                && win32_rt_base.utf16_code_unit_len(item.name) <= 32766u64
+            {
+                entries.insert(item.name.clone(), item.type_name.clone())
+            }
+        }
+    }
+
+    let keys: Vec<str> = []
+    for k in entries.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Vec<(str, str)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if entries.lookup(k) is .Some(kind) {
+            out.push((k.clone(), move kind))
+        }
+    }
+    out
+}
+
+pub fn nt_query_directory_object(
+    st: NtdllCState,
+    handle: u64,
+    output_va: u64,
+    size: u32,
+    single: u8,
+    restart: u8,
+    ctx_va: u64,
+    returned_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let hh = match dir_get(st, handle, false, DIRECTORY_QUERY) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if !probe_write(ctx_va, 4u64) || (returned_va != 0u64 && !probe_write(returned_va, 4u64)) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let index: u64 = if restart != 0u8 {
+        0u64
+    } else {
+        let .Some(v) = rd_u32_checked(ctx_va) else { return STATUS_ACCESS_VIOLATION }
+        v.to_u64()
+    }
+    let parent_full = dir_node_full(st, hh.node_id)
+    let entries = dir_collect_children(st, parent_full)
+    let rec_names: Vec<Vec<u8>> = []
+    let rec_kinds: Vec<Vec<u8>> = []
+    let used: u64 = 32u64
+    let status: u32 = if index >= entries.len() { STATUS_NO_MORE_ENTRIES } else { STATUS_SUCCESS }
+    let cap = size.to_u64()
+    let needed: Option<u64> = .None
+    let i = index
+    while i < entries.len() {
+        let (nm, kd) = (entries[i].0.clone(), entries[i].1.clone())
+        let nb = encode_utf16le_z(nm)
+        let kb = encode_utf16le_z(kd)
+        let next = used + 32u64 + nb.len() + kb.len()
+        if next > cap {
+            if single != 0u8 {
+                needed = .Some(next)
+                status = STATUS_BUFFER_TOO_SMALL
+            } else {
+                status = STATUS_MORE_ENTRIES
+            }
+            break
+        }
+        rec_names.push(move nb)
+        rec_kinds.push(move kb)
+        used = next
+        if single != 0u8 { break }
+        i += 1u64
+    }
+    let rec_count = rec_names.len()
+    if cap >= 32u64 {
+        if !probe_write(output_va, used) { return STATUS_ACCESS_VIOLATION }
+        let buf = zero_vec(used)
+        let pool = (rec_count + 1u64) * 32u64
+        for r in 0u64..rec_count {
+            let nb = rec_names[r].view_of()
+            let kb = rec_kinds[r].view_of()
+            let off_n = r * 32u64
+            vec_put_u16_le(mut buf, off_n, (nb.len() - 2u64).to_u16())
+            vec_put_u16_le(mut buf, off_n + 2u64, nb.len().to_u16())
+            vec_put_u64_le(mut buf, off_n + 8u64, output_va + pool)
+            vec_copy_at(mut buf, pool, nb)
+            pool += nb.len()
+            let off_k = off_n + 16u64
+            vec_put_u16_le(mut buf, off_k, (kb.len() - 2u64).to_u16())
+            vec_put_u16_le(mut buf, off_k + 2u64, kb.len().to_u16())
+            vec_put_u64_le(mut buf, off_k + 8u64, output_va + pool)
+            vec_copy_at(mut buf, pool, kb)
+            pool += kb.len()
+        }
+        if !wr_bytes_checked(output_va, buf.view_of()) { return STATUS_ACCESS_VIOLATION }
+    }
+    if returned_va != 0u64 {
+        let rep = (needed ?? used).to_u32()
+        if !wr_u32_checked(returned_va, rep) { return STATUS_ACCESS_VIOLATION }
+    }
+    if nt_is_success_or_info(status) {
+        if !wr_u32_checked(ctx_va, (index + rec_count).to_u32()) {
+            return STATUS_ACCESS_VIOLATION
+        }
+    }
+    status
+}
+
+pub fn nt_make_permanent_object(st: NtdllCState, handle: u64) -> u32 needs { NtdllCHost } {
+    if !has_live_handle(st, handle) {
+        match NtdllCHost.classify_handle(handle) {
+            .Unknown => return STATUS_INVALID_HANDLE
+            _ => {}
+        }
+    }
+    STATUS_PRIVILEGE_NOT_HELD
+}
+
+pub fn nt_make_temporary_object(st: NtdllCState, handle: u64) -> u32 needs { NtdllCHost } {
+    if st.directory.handles.lookup(handle) is .Some(hh) {
+        let is_fixed = if st.directory.nodes.get_view(hh.node_id) is .Some(n) { n.fixed } else { true }
+        if is_fixed || (hh.grant & 0x0001_0000u32) == 0u32 {
+            return STATUS_ACCESS_DENIED
+        }
+        return STATUS_SUCCESS
+    }
+    if has_live_handle(st, handle) { return STATUS_NOT_SUPPORTED }
+    match NtdllCHost.classify_handle(handle) {
+        .Unknown => STATUS_INVALID_HANDLE
+        _ => STATUS_NOT_SUPPORTED
+    }
+}
+
+pub fn nt_open_private_namespace(
+    st: NtdllCState,
+    out_va: u64,
+    _access: u32,
+    attr_va: u64,
+    desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if dir_parse_attrs(st, attr_va) is .Err(e) { return e }
+    let .Some(hdr) = rd_bytes_checked(desc_va, 16u64) else { return STATUS_ACCESS_VIOLATION }
+    let s = hdr.view_of()
+    let version = sl_u32_le(s, 0u64)
+    let count = sl_u32_le(s, 4u64)
+    let size = sl_u32_le(s, 8u64)
+    let flags = sl_u32_le(s, 12u64)
+    if version != 1u32 || (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 || size < 16u32 || count > (size - 16u32) / 8u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !probe_read(desc_va, size.to_u64()) { return STATUS_ACCESS_VIOLATION }
+    STATUS_OBJECT_NAME_NOT_FOUND
+}

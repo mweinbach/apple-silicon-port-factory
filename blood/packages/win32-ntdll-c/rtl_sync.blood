@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/rtl_sync.rs and the SList/InitOnce/
+// Barrier helpers in crates/win32-rt/src/sync.rs (Wine 12.0-rc2
+// dlls/ntdll/sync.c and dlls/ntdll/tests/sync.c; Copyright 1996-1998 Marcus
+// Meissner, 1997-1999 Alexandre Julliard, 1999-2000 Juergen Schmied,
+// 2003 Eric Pouech, 2020 Zebediah Figura).
+
+/// NT synchronization primitives (25 exports): `SLIST_HEADER` (128-bit CAS when
+/// 16-byte aligned, unaligned fallback otherwise), condition variables, address
+/// waits, synchronization barriers, `RTL_RUN_ONCE`, and critical-section lock /
+/// spin-count queries. (`RtlInitializeCriticalSectionEx` and
+/// `RtlTryAcquireSRWLock{Exclusive,Shared}` live in `win32-ntdll`.)
+namespace win32_ntdll_c
+
+priv const INIT_ONCE_CHECK_ONLY: u32 = 1u32
+priv const INIT_ONCE_ASYNC: u32 = 2u32
+priv const INIT_ONCE_INIT_FAILED: u32 = 4u32
+priv const WAIT_INFINITE_MS: u32 = 0xFFFF_FFFFu32
+priv const WAIT_SLICE_MAX_MS: u64 = 0xFFFF_FFFEu64
+
+// ---------------------------------------------------------------------------
+// Win64 SLIST_HEADER (16 bytes: lo = depth[15:0] | seq[63:16], hi = next & !0xF)
+// ---------------------------------------------------------------------------
+
+priv fn slist_depth(lo: u64) -> u16 { (lo & 0xFFFFu64).to_u16() }
+priv fn slist_seq(lo: u64) -> u64 { lo >> 16u64 }
+priv fn slist_next(hi: u64) -> u64 { (hi >> 4u64) << 4u64 }
+
+priv fn slist_pack(next: u64, depth: u16, seq: u64) -> port_guest_mem.U128 {
+    let lo = depth.to_u64() | (seq << 16u64)
+    let hi = (next >> 4u64) << 4u64
+    port_guest_mem.U128.new(lo, hi)
+}
+
+priv fn slist_load128_aligned(h: u64) -> port_guest_mem.U128 needs { port_guest_mem.GuestMemSys } {
+    let zero = port_guest_mem.U128.new(0u64, 0u64)
+    match try port_guest_mem.atomic_cas_u128(h, zero, zero) {
+        .Ok(r) => r.previous
+        .Err(_) => port_guest_mem.U128.new(rd_u64_raw(h), rd_u64_raw(h + 8u64))
+    }
+}
+
+pub fn rtl_initialize_slist_head(h: u64) needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return }
+    if (h & 15u64) == 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(h, 0u64, .Release)).is_ok()
+        let _ = (try port_guest_mem.atomic_store_u64(h + 8u64, 0u64, .Release)).is_ok()
+    } else {
+        wr_u64_raw(h, 0u64)
+        wr_u64_raw(h + 8u64, 0u64)
+    }
+}
+
+pub fn rtl_first_entry_slist(h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return 0u64 }
+    let hi = if (h & 15u64) == 0u64 {
+        (try port_guest_mem.atomic_load_u64(h + 8u64, .Acquire)).ok() ?? rd_u64_raw(h + 8u64)
+    } else {
+        rd_u64_raw(h + 8u64)
+    }
+    slist_next(hi)
+}
+
+pub fn rtl_query_depth_slist(h: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return 0u16 }
+    let lo = if (h & 15u64) == 0u64 {
+        (try port_guest_mem.atomic_load_u64(h, .Acquire)).ok() ?? rd_u64_raw(h)
+    } else {
+        rd_u64_raw(h)
+    }
+    slist_depth(lo)
+}
+
+pub fn rtl_interlocked_push_entry_slist(h: u64, entry: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || entry == 0u64 { return 0u64 }
+    if (h & 15u64) == 0u64 {
+        let cur = slist_load128_aligned(h)
+        while true {
+            let old = slist_next(cur.hi)
+            wr_u64_raw(entry, old)
+            let desired = slist_pack(
+                entry,
+                std.u16.wrapping_add(slist_depth(cur.lo), 1u16),
+                std.u64.wrapping_add(slist_seq(cur.lo), 1u64),
+            )
+            match try port_guest_mem.atomic_cas_u128(h, cur, desired) {
+                .Ok(r) => {
+                    if r.exchanged { return old }
+                    cur = r.previous
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    let lo = rd_u64_raw(h)
+    let hi = rd_u64_raw(h + 8u64)
+    let old = slist_next(hi)
+    wr_u64_raw(entry, old)
+    let desired = slist_pack(
+        entry,
+        std.u16.wrapping_add(slist_depth(lo), 1u16),
+        std.u64.wrapping_add(slist_seq(lo), 1u64),
+    )
+    wr_u64_raw(h, desired.lo)
+    wr_u64_raw(h + 8u64, desired.hi)
+    old
+}
+
+pub fn rtl_interlocked_push_list_slist_ex(
+    h: u64,
+    first: u64,
+    last: u64,
+    count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || first == 0u64 || last == 0u64 { return 0u64 }
+    let delta = (count & 0xFFFFu32).to_u16()
+    if (h & 15u64) == 0u64 {
+        let cur = slist_load128_aligned(h)
+        while true {
+            let old = slist_next(cur.hi)
+            wr_u64_raw(last, old)
+            let desired = slist_pack(
+                first,
+                std.u16.wrapping_add(slist_depth(cur.lo), delta),
+                std.u64.wrapping_add(slist_seq(cur.lo), 1u64),
+            )
+            match try port_guest_mem.atomic_cas_u128(h, cur, desired) {
+                .Ok(r) => {
+                    if r.exchanged { return old }
+                    cur = r.previous
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    let lo = rd_u64_raw(h)
+    let hi = rd_u64_raw(h + 8u64)
+    let old = slist_next(hi)
+    wr_u64_raw(last, old)
+    let desired = slist_pack(
+        first,
+        std.u16.wrapping_add(slist_depth(lo), delta),
+        std.u64.wrapping_add(slist_seq(lo), 1u64),
+    )
+    wr_u64_raw(h, desired.lo)
+    wr_u64_raw(h + 8u64, desired.hi)
+    old
+}
+
+pub fn rtl_interlocked_pop_entry_slist(h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return 0u64 }
+    if (h & 15u64) == 0u64 {
+        let cur = slist_load128_aligned(h)
+        while true {
+            let first = slist_next(cur.hi)
+            if first == 0u64 { return 0u64 }
+            let next = rd_u64_raw(first)
+            let desired = slist_pack(
+                next,
+                std.u16.wrapping_sub(slist_depth(cur.lo), 1u16),
+                std.u64.wrapping_add(slist_seq(cur.lo), 1u64),
+            )
+            match try port_guest_mem.atomic_cas_u128(h, cur, desired) {
+                .Ok(r) => {
+                    if r.exchanged { return first }
+                    cur = r.previous
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    let lo = rd_u64_raw(h)
+    let hi = rd_u64_raw(h + 8u64)
+    let first = slist_next(hi)
+    if first == 0u64 { return 0u64 }
+    let next = rd_u64_raw(first)
+    let desired = slist_pack(
+        next,
+        std.u16.wrapping_sub(slist_depth(lo), 1u16),
+        std.u64.wrapping_add(slist_seq(lo), 1u64),
+    )
+    wr_u64_raw(h, desired.lo)
+    wr_u64_raw(h + 8u64, desired.hi)
+    first
+}
+
+pub fn rtl_interlocked_flush_slist(h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return 0u64 }
+    if (h & 15u64) == 0u64 {
+        let cur = slist_load128_aligned(h)
+        while true {
+            let first = slist_next(cur.hi)
+            if first == 0u64 { return 0u64 }
+            let desired = slist_pack(0u64, 0u16, std.u64.wrapping_add(slist_seq(cur.lo), 1u64))
+            match try port_guest_mem.atomic_cas_u128(h, cur, desired) {
+                .Ok(r) => {
+                    if r.exchanged { return first }
+                    cur = r.previous
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    let lo = rd_u64_raw(h)
+    let hi = rd_u64_raw(h + 8u64)
+    let first = slist_next(hi)
+    if first == 0u64 { return 0u64 }
+    let desired = slist_pack(0u64, 0u16, std.u64.wrapping_add(slist_seq(lo), 1u64))
+    wr_u64_raw(h, desired.lo)
+    wr_u64_raw(h + 8u64, desired.hi)
+    first
+}
+
+// ---------------------------------------------------------------------------
+// Critical sections, condition variables, barriers, address waits
+// ---------------------------------------------------------------------------
+
+pub fn rtl_is_critical_section_locked(cs: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cs == 0u64 { return 0i32 }
+    let rec = rd_u32_raw(cs + win32_rt_base.CRITSEC_OFF_RECURSION_COUNT).cast_signed()
+    if rec != 0i32 { 1i32 } else { 0i32 }
+}
+
+pub fn rtl_set_critical_section_spin_count(cs: u64, spin: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cs == 0u64 { return 0u32 }
+    let p = cs + win32_rt_base.CRITSEC_OFF_SPIN_COUNT
+    let old = (rd_u64_raw(p) & 0xFFFF_FFFFu64).to_u32()
+    wr_u64_raw(p, spin.to_u64())
+    old
+}
+
+pub fn rtl_initialize_condition_variable(cv: u64) needs { port_guest_mem.GuestMemSys } {
+    if cv == 0u64 { return }
+    wr_u64_raw(cv, 0u64)
+}
+
+pub fn rtl_wake_condition_variable(cv: u64) needs { NtdllCHost } {
+    if cv != 0u64 { NtdllCHost.wake_cv(cv, false) }
+}
+
+pub fn rtl_wake_all_condition_variable(cv: u64) needs { NtdllCHost } {
+    if cv != 0u64 { NtdllCHost.wake_cv(cv, true) }
+}
+
+pub fn rtl_wake_address_single(addr: u64) needs { NtdllCHost } {
+    if addr != 0u64 { NtdllCHost.wake_by_address(addr, false) }
+}
+
+pub fn rtl_wake_address_all(addr: u64) needs { NtdllCHost } {
+    if addr != 0u64 { NtdllCHost.wake_by_address(addr, true) }
+}
+
+pub fn rtl_init_barrier(barrier: u64, threads: i32, spin: i32) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if NtdllCHost.barrier_init(barrier, threads, spin) is .Some(st_code) {
+        return st_code
+    }
+    if barrier == 0u64 { return STATUS_INVALID_PARAMETER }
+    wr_u32_raw(barrier + 0u64, spin.cast_unsigned())
+    wr_u32_raw(barrier + 4u64, threads.cast_unsigned())
+    wr_u64_raw(barrier + 8u64, 0u64)
+    wr_u64_raw(barrier + 16u64, 0u64)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_barrier(barrier: u64, flags: u32) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if NtdllCHost.barrier_enter(barrier, flags) is .Some(r) {
+        return r
+    }
+    if barrier == 0u64 { return 0u8 }
+    let total = rd_u32_raw(barrier + 4u64)
+    let cycle = rd_u64_raw(barrier + 8u64)
+    let arrivals = std.u32.wrapping_add((cycle & 0xFFFF_FFFFu64).to_u32(), 1u32)
+    if arrivals == total {
+        let next_gen = std.u64.wrapping_add(cycle & 0xFFFF_FFFF_0000_0000u64, 0x0000_0001_0000_0000u64)
+        wr_u64_raw(barrier + 8u64, next_gen)
+        return 1u8
+    }
+    0u8
+}
+
+pub fn rtl_delete_barrier(barrier: u64) needs { NtdllCHost } {
+    if barrier != 0u64 { NtdllCHost.barrier_delete(barrier) }
+}
+
+priv fn map_wait_call(res: HostWin32Call) -> u32 {
+    if res.ret != 0i32 { return STATUS_SUCCESS }
+    match res.err {
+        1460u32 => STATUS_TIMEOUT
+        87u32 => STATUS_INVALID_PARAMETER
+        50u32 => STATUS_NOT_SUPPORTED
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+priv fn timeout_to_ms_opt(timeout_va: u64) -> Result<Option<u64>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    match checked_wait_timeout_100ns(timeout_va) {
+        .Err(e) => .Err(e)
+        .Ok(.None) => .Ok(.None)
+        .Ok(.Some(t100)) => {
+            let ms = if t100 == 0u64 {
+                0u64
+            } else {
+                let q = t100 / 10_000u64
+                if (t100 % 10_000u64) != 0u64 { q + 1u64 } else { q }
+            }
+            .Ok(.Some(ms))
+        }
+    }
+}
+
+priv fn addr_equals(addr: u64, cmp: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    match size {
+        1u64 => rd_u8_raw(addr) == rd_u8_raw(cmp)
+        2u64 => rd_u16_raw(addr) == rd_u16_raw(cmp)
+        4u64 => rd_u32_raw(addr) == rd_u32_raw(cmp)
+        _ => rd_u64_raw(addr) == rd_u64_raw(cmp)
+    }
+}
+
+pub fn rtl_wait_on_address(
+    addr: u64,
+    cmp: u64,
+    size: u64,
+    timeout_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if (size != 1u64 && size != 2u64 && size != 4u64 && size != 8u64) || addr == 0u64 || cmp == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !probe_read(addr, size) || !probe_read(cmp, size) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let saved = get_last_error()
+    if !addr_equals(addr, cmp, size) {
+        set_last_error(saved)
+        return STATUS_SUCCESS
+    }
+    let status = match timeout_to_ms_opt(timeout_va) {
+        .Err(e) => e
+        .Ok(.None) => map_wait_call(NtdllCHost.wait_on_address(addr, cmp, size, WAIT_INFINITE_MS))
+        .Ok(.Some(rem)) => {
+            if rem == 0u64 {
+                STATUS_TIMEOUT
+            } else {
+                let left = rem
+                let out: u32 = STATUS_TIMEOUT
+                while true {
+                    let ms = if left > WAIT_SLICE_MAX_MS { WAIT_SLICE_MAX_MS.to_u32() } else { left.to_u32() }
+                    out = map_wait_call(NtdllCHost.wait_on_address(addr, cmp, size, ms))
+                    left -= ms.to_u64()
+                    if out != STATUS_TIMEOUT || left == 0u64 { break }
+                }
+                out
+            }
+        }
+    }
+    set_last_error(saved)
+    status
+}
+
+pub fn rtl_sleep_condition_variable_cs(
+    cv: u64,
+    cs: u64,
+    timeout_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if cv == 0u64 || cs == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = get_last_error()
+    let status = match timeout_to_ms_opt(timeout_va) {
+        .Err(e) => e
+        .Ok(.None) => map_wait_call(NtdllCHost.sleep_cv_cs(cv, cs, WAIT_INFINITE_MS))
+        .Ok(.Some(rem)) => {
+            let left = rem
+            let out: u32 = STATUS_TIMEOUT
+            while true {
+                let ms = if left > WAIT_SLICE_MAX_MS { WAIT_SLICE_MAX_MS.to_u32() } else { left.to_u32() }
+                out = map_wait_call(NtdllCHost.sleep_cv_cs(cv, cs, ms))
+                left -= ms.to_u64()
+                if out != STATUS_TIMEOUT || left == 0u64 { break }
+            }
+            out
+        }
+    }
+    set_last_error(saved)
+    status
+}
+
+pub fn rtl_sleep_condition_variable_srw(
+    cv: u64,
+    srw: u64,
+    timeout_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if cv == 0u64 || srw == 0u64 || (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let saved = get_last_error()
+    let status = match timeout_to_ms_opt(timeout_va) {
+        .Err(e) => e
+        .Ok(.None) => map_wait_call(NtdllCHost.sleep_cv_srw(cv, srw, WAIT_INFINITE_MS, flags))
+        .Ok(.Some(rem)) => {
+            let left = rem
+            let out: u32 = STATUS_TIMEOUT
+            while true {
+                let ms = if left > WAIT_SLICE_MAX_MS { WAIT_SLICE_MAX_MS.to_u32() } else { left.to_u32() }
+                out = map_wait_call(NtdllCHost.sleep_cv_srw(cv, srw, ms, flags))
+                left -= ms.to_u64()
+                if out != STATUS_TIMEOUT || left == 0u64 { break }
+            }
+            out
+        }
+    }
+    set_last_error(saved)
+    status
+}
+
+// ---------------------------------------------------------------------------
+// RTL_RUN_ONCE (states: 0 = uninit, 1 = sync pending, 2 = done, 3 = async)
+// ---------------------------------------------------------------------------
+
+priv fn once_load(once: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (once & 7u64) == 0u64 {
+        (try port_guest_mem.atomic_load_u64(once, .Acquire)).ok() ?? rd_u64_raw(once)
+    } else {
+        rd_u64_raw(once)
+    }
+}
+
+priv fn once_cas(once: u64, expected: u64, desired: u64) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    if (once & 7u64) == 0u64 {
+        if (try port_guest_mem.atomic_cas_u64(once, expected, desired, .AcqRel, .Acquire)) is .Ok(r) {
+            return (r.exchanged, r.previous)
+        }
+    }
+    let cur = rd_u64_raw(once)
+    if cur == expected {
+        wr_u64_raw(once, desired)
+        (true, cur)
+    } else {
+        (false, cur)
+    }
+}
+
+pub fn rtl_run_once_initialize(once: u64) needs { port_guest_mem.GuestMemSys } {
+    if once == 0u64 { return }
+    if (once & 7u64) == 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u64(once, 0u64, .Release)).is_ok()
+    } else {
+        wr_u64_raw(once, 0u64)
+    }
+}
+
+pub fn rtl_run_once_begin_initialize(
+    once: u64,
+    flags: u32,
+    ctx_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let saved = get_last_error()
+    if NtdllCHost.init_once_begin(once, flags, ctx_out) is .Some((ok, pending, err)) {
+        set_last_error(saved)
+        if ok {
+            return if pending { STATUS_PENDING } else { STATUS_SUCCESS }
+        }
+        return map_wait_call(HostWin32Call { ret: 0i32, err })
+    }
+    let allowed = INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC
+    if once == 0u64 || (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || (flags & allowed) == allowed {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let val = once_load(once)
+    while true {
+        let state = val & 3u64
+        if state == 2u64 {
+            if ctx_out != 0u64 {
+                wr_u64_raw(ctx_out, val & 0xFFFF_FFFF_FFFF_FFFCu64)
+            }
+            set_last_error(saved)
+            return STATUS_SUCCESS
+        }
+        if (flags & INIT_ONCE_CHECK_ONLY) != 0u32 {
+            set_last_error(saved)
+            return STATUS_UNSUCCESSFUL
+        }
+        if (flags & INIT_ONCE_ASYNC) != 0u32 {
+            if state == 0u64 {
+                let (ok, prev) = once_cas(once, 0u64, 3u64)
+                if ok {
+                    set_last_error(saved)
+                    return STATUS_PENDING
+                }
+                val = prev
+                continue
+            }
+            if state == 3u64 {
+                set_last_error(saved)
+                return STATUS_PENDING
+            }
+            set_last_error(saved)
+            return STATUS_INVALID_PARAMETER
+        }
+        if state == 0u64 {
+            let (ok, prev) = once_cas(once, 0u64, 1u64)
+            if ok {
+                set_last_error(saved)
+                return STATUS_PENDING
+            }
+            val = prev
+            continue
+        }
+        if state == 3u64 {
+            set_last_error(saved)
+            return STATUS_INVALID_PARAMETER
+        }
+        // Another thread owns synchronous initialization; cannot park without a host waiter.
+        set_last_error(saved)
+        return STATUS_UNSUCCESSFUL
+    }
+    STATUS_UNSUCCESSFUL
+}
+
+pub fn rtl_run_once_complete(
+    once: u64,
+    flags: u32,
+    ctx: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let allowed = INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED
+    if once == 0u64
+        || (ctx & 3u64) != 0u64
+        || (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32
+        || ((flags & INIT_ONCE_INIT_FAILED) != 0u32 && ((flags & INIT_ONCE_ASYNC) != 0u32 || ctx != 0u64))
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let state = once_load(once) & 3u64
+    if state == 0u64 || state == 2u64 { return STATUS_UNSUCCESSFUL }
+    if state == 3u64 && (flags & INIT_ONCE_ASYNC) == 0u32 { return STATUS_INVALID_PARAMETER }
+    let eff = if state == 1u64 { flags & (INIT_ONCE_ASYNC ^ 0xFFFF_FFFFu32) } else { flags }
+    let saved = get_last_error()
+    if NtdllCHost.init_once_complete(once, eff, ctx) is .Some(res) {
+        set_last_error(saved)
+        return map_wait_call(res)
+    }
+    let status = if (eff & INIT_ONCE_ASYNC) != 0u32 {
+        let done = (ctx & 0xFFFF_FFFF_FFFF_FFFCu64) | 2u64
+        let (ok, _) = once_cas(once, 3u64, done)
+        if ok { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+    } else if (eff & INIT_ONCE_INIT_FAILED) != 0u32 {
+        let (ok, _) = once_cas(once, 1u64, 0u64)
+        if ok { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+    } else {
+        let done = (ctx & 0xFFFF_FFFF_FFFF_FFFCu64) | 2u64
+        let (ok, _) = once_cas(once, 1u64, done)
+        if ok { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+    }
+    set_last_error(saved)
+    status
+}
+
+pub fn rtl_run_once_execute_once(
+    once: u64,
+    callback: u64,
+    param: u64,
+    ctx_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let st_code = rtl_run_once_begin_initialize(once, 0u32, ctx_out)
+    if st_code != STATUS_PENDING { return st_code }
+    let ok = match NtdllCHost.call_guest8(callback, once, param, ctx_out, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => (v & 0xFFFF_FFFFu64) != 0u64
+        .None => false
+    }
+    if !ok {
+        let _ = rtl_run_once_complete(once, INIT_ONCE_INIT_FAILED, 0u64)
+        return STATUS_UNSUCCESSFUL
+    }
+    let val = if ctx_out == 0u64 { 0u64 } else { rd_u64_raw(ctx_out) }
+    rtl_run_once_complete(once, 0u32, val)
+}

@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/language/{charmaps,locale,pages}.rs
+// (Wine 12.0-rc2 dlls/ntdll/locale_private.h, dlls/kernelbase/locale.c,
+// include/winternl.h, tools/make_unicode; Copyright (C) Alexandre Julliard
+// and the Wine project authors).
+
+/// Binary NLS table serializers (`l_intl.nls` reversible case map, `c_NNN.nls`
+/// SBCS/DBCS code-page tables, and `locale.nls` character types, locale/calendar
+/// records, 1:1 charmaps, and geography records) fed exclusively by `NtdllCHost`.
+namespace win32_ntdll_c
+
+priv const LCTYPE_NO_OVERRIDES: u32 = 0x8000_0000u32
+priv const LCTYPE_GENITIVE: u32 = 0x1000_0000u32
+priv const LOCALE_INVARIANT_ID: u32 = 0x007Fu32
+priv const LOCALE_RECORD_SIZE: u64 = 0x148u64
+priv const CALENDAR_RECORD_SIZE: u64 = 0x48u64
+priv const LOCALE_HEADER_SIZE: u64 = 0x4Cu64
+
+/// Packed 16-word key for interning 8:4:4 case/mapping trie leaves.
+@derive(Copy, Eq, Hash)
+priv struct Row16 {
+    w0: u64
+    w1: u64
+    w2: u64
+    w3: u64
+}
+
+/// Packed 16-byte key for interning `locale.nls` C1/C2/C3 character-type blocks.
+@derive(Copy, Eq, Hash)
+priv struct Block16 {
+    lo: u64
+    hi: u64
+}
+
+priv fn pack_row16(r: [u16; 16]) -> Row16 {
+    let w0 = r[0].to_u64() | (r[1].to_u64() << 16u64) | (r[2].to_u64() << 32u64) | (r[3].to_u64() << 48u64)
+    let w1 = r[4].to_u64() | (r[5].to_u64() << 16u64) | (r[6].to_u64() << 32u64) | (r[7].to_u64() << 48u64)
+    let w2 = r[8].to_u64() | (r[9].to_u64() << 16u64) | (r[10].to_u64() << 32u64) | (r[11].to_u64() << 48u64)
+    let w3 = r[12].to_u64() | (r[13].to_u64() << 16u64) | (r[14].to_u64() << 32u64) | (r[15].to_u64() << 48u64)
+    Row16 { w0, w1, w2, w3 }
+}
+
+priv fn pack_block16(src: [u8], base: u64) -> Block16 {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        lo = lo | (src[base + i].to_u64() << (i * 8u64))
+        hi = hi | (src[base + 8u64 + i].to_u64() << (i * 8u64))
+    }
+    Block16 { lo, hi }
+}
+
+priv fn nls_short(n: u64) -> Result<u16, u32> {
+    if n > 0xFFFFu64 { return .Err(STATUS_UNSUCCESSFUL) }
+    .Ok(n.to_u16())
+}
+
+priv fn add_u16_words(mut out: Vec<u8>, words: [u16]) {
+    for w in words {
+        vec_push_u16_le(mut out, w)
+    }
+}
+
+priv fn downcase_u16_basic(u: u16) -> u16 {
+    if u >= 65u16 && u <= 90u16 { u + 32u16 } else { u }
+}
+
+priv fn host_or_ascii_upper(u: u16) -> u16 needs { NtdllCHost } {
+    NtdllCHost.unicode_upper(u) ?? upcase_u16_basic(u)
+}
+
+priv fn host_or_ascii_lower(u: u16) -> u16 needs { NtdllCHost } {
+    NtdllCHost.unicode_lower(u) ?? downcase_u16_basic(u)
+}
+
+/// Reversible single-WCHAR uppercase mapping matching `ntdll/language/pages.rs`.
+priv fn reversible_upper(unit: u16) -> u16 needs { NtdllCHost } {
+    if (unit >= 0x1F80u16 && unit <= 0x1F87u16)
+        || (unit >= 0x1F90u16 && unit <= 0x1F97u16)
+        || (unit >= 0x1FA0u16 && unit <= 0x1FA7u16)
+    {
+        return unit + 8u16
+    }
+    if unit == 0x1FB3u16 || unit == 0x1FC3u16 || unit == 0x1FF3u16 {
+        return unit + 9u16
+    }
+    if unit == 0x0277u16 { return 0xA7DDu16 }
+    if unit == 0x027Cu16 { return 0xA7E2u16 }
+    if unit == 0xAB4Bu16 || unit == 0xAB4Cu16 { return unit + 0x21u16 }
+    let up = host_or_ascii_upper(unit)
+    if up == unit || host_or_ascii_lower(up) == unit { up } else { unit }
+}
+
+/// Compress a 65,536-entry BMP `u16 -> u16` table into a Wine 8:4:4 offset/delta trie.
+pub fn compress_case_table(mapping: [u16]) -> Vec<u16> {
+    let data = Vec.with_capacity(4096u64)
+    for _ in 0u64..256u64 { data.push(0u16) }
+    let known: Map<Row16, u16> = Map.new()
+    for high in 0u64..256u64 {
+        let row: [u16; 16] = [0u16; 16]
+        for mid in 0u64..16u64 {
+            let base = (high << 8u64) | (mid << 4u64)
+            let deltas: [u16; 16] = [0u16; 16]
+            for low in 0u64..16u64 {
+                let ch = (base + low).to_u16()
+                deltas[low] = std.u16.wrapping_sub(mapping[base + low], ch)
+            }
+            let dk = pack_row16(deltas)
+            let off = match known.lookup(dk) {
+                .Some(idx) => idx
+                .None => {
+                    let idx = data.len().to_u16()
+                    for low in 0u64..16u64 { data.push(deltas[low]) }
+                    known.insert(dk, idx)
+                    idx
+                }
+            }
+            row[mid] = off
+        }
+        let rk = pack_row16(row)
+        let roff = match known.lookup(rk) {
+            .Some(idx) => idx
+            .None => {
+                let idx = data.len().to_u16()
+                for mid in 0u64..16u64 { data.push(row[mid]) }
+                known.insert(rk, idx)
+                idx
+            }
+        }
+        data[high] = roff
+    }
+    data
+}
+
+/// Build the `l_intl.nls` reversible uppercase/lowercase case-mapping binary.
+pub fn build_case_map_bytes() -> Vec<u8> needs { NtdllCHost } {
+    let lower = Vec.with_capacity(65536u64)
+    let upper = Vec.with_capacity(65536u64)
+    for i in 0u64..65536u64 {
+        lower.push(i.to_u16())
+        upper.push(i.to_u16())
+    }
+    for i in 0u64..65536u64 {
+        let u = i.to_u16()
+        let r = reversible_upper(u)
+        upper[i] = r
+        if r != u {
+            lower[r.to_u64()] = u
+        }
+    }
+    let out: Vec<u8> = []
+    vec_push_u16_le(mut out, 1u16)
+    let up_entries = compress_case_table(upper.view_of())
+    vec_push_u16_le(mut out, (up_entries.len() + 1u64).to_u16())
+    add_u16_words(mut out, up_entries.view_of())
+    let lo_entries = compress_case_table(lower.view_of())
+    vec_push_u16_le(mut out, (lo_entries.len() + 1u64).to_u16())
+    add_u16_words(mut out, lo_entries.view_of())
+    out
+}
+
+priv fn decode_cp_one(cp: u32, raw: [u8], repl: u16) -> u16 needs { NtdllCHost } {
+    NtdllCHost.decode_cp_strict(cp, raw) ?? repl
+}
+
+/// Build a `c_NNN.nls` SBCS/DBCS code-page file from `NtdllCHost`.
+pub fn build_code_page_bytes(cp: u32) -> Result<Vec<u8>, u32> needs { NtdllCHost } {
+    if cp < 4u32 || cp > 65535u32 || !NtdllCHost.is_valid_code_page(cp) {
+        return .Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    let .Some(info) = NtdllCHost.get_cp_info(cp) else {
+        return .Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    let max_bytes = info.max_bytes
+    let def_ch = info.default_char
+    let repl = info.unicode_default
+    let lead_raw: [u8; 12] = [0u8; 12]
+    let lb_len = if info.lead_bytes.len() < 12u64 { info.lead_bytes.len() } else { 12u64 }
+    for i in 0u64..lb_len { lead_raw[i] = info.lead_bytes[i] }
+    let ranges: u64 = 0u64
+    while ranges < 6u64 && lead_raw[ranges * 2u64] != 0u8 {
+        ranges += 1u64
+    }
+    let shape_ok = (max_bytes == 1u32 && ranges == 0u64)
+        || (max_bytes == 2u32 && ranges >= 1u64 && ranges <= 6u64)
+    if !shape_ok {
+        return .Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    let lead: [bool; 256] = [false; 256]
+    for r in 0u64..ranges {
+        let lo = lead_raw[r * 2u64].to_u64()
+        let hi = lead_raw[r * 2u64 + 1u64].to_u64()
+        let b = lo
+        while b <= hi {
+            lead[b] = true
+            b += 1u64
+        }
+    }
+    let unicode = Vec.with_capacity(65536u64)
+    for i in 0u64..65536u64 { unicode.push(i.to_u16()) }
+    let .Some(encoded) = NtdllCHost.wide_to_mb(cp, unicode.view_of()) else {
+        return .Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    if encoded.is_empty() { return .Err(STATUS_OBJECT_NAME_NOT_FOUND) }
+    let wide = Vec.with_capacity(65536u64)
+    let pos: u64 = 0u64
+    let elen = encoded.len()
+    for _ in 0u64..65536u64 {
+        if pos >= elen { return .Err(STATUS_UNSUCCESSFUL) }
+        let first = encoded[pos]
+        pos += 1u64
+        if lead[first.to_u64()] {
+            if pos >= elen { return .Err(STATUS_UNSUCCESSFUL) }
+            let second = encoded[pos]
+            pos += 1u64
+            wide.push((first.to_u16() << 8u16) | second.to_u16())
+        } else {
+            wide.push(first.to_u16())
+        }
+    }
+    if pos != elen { return .Err(STATUS_UNSUCCESSFUL) }
+
+    let table: Vec<u16> = []
+    table.push(13u16)
+    table.push(cp.to_u16())
+    table.push(max_bytes.to_u16())
+    table.push(def_ch.to_u16())
+    table.push(repl)
+    let def_arr: [u8; 1] = [def_ch]
+    table.push(decode_cp_one(cp, def_arr, repl))
+    table.push(wide[repl.to_u64()])
+    for r in 0u64..6u64 {
+        let p = lead_raw[r * 2u64].to_u16() | (lead_raw[r * 2u64 + 1u64].to_u16() << 8u16)
+        table.push(p)
+    }
+    table.push(0u16)
+    let start = table.len()
+    for b in 0u64..256u64 {
+        if lead[b] {
+            table.push(0u16)
+        } else {
+            let one: [u8; 1] = [b.to_u8()]
+            table.push(decode_cp_one(cp, one, repl))
+        }
+    }
+    table.push(0u16)
+    table.push(ranges.to_u16())
+    if ranges != 0u64 {
+        let idx_base = table.len()
+        for _ in 0u64..256u64 { table.push(0u16) }
+        for first in 0u64..256u64 {
+            if !lead[first] { continue }
+            table[idx_base + first] = (table.len() - idx_base).to_u16()
+            for second in 0u64..256u64 {
+                let pair: [u8; 2] = [first.to_u8(), second.to_u8()]
+                table.push(decode_cp_one(cp, pair, repl))
+            }
+        }
+    }
+    table.push(if ranges == 0u64 { 0u16 } else { 4u16 })
+    let .Ok(wide_off) = nls_short(table.len() - start) else {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    table[13] = wide_off
+
+    let out = Vec.with_capacity(table.len() * 2u64 + elen)
+    add_u16_words(mut out, table.view_of())
+    if ranges == 0u64 {
+        for w in wide { out.push(w.to_u8()) }
+    } else {
+        add_u16_words(mut out, wide.view_of())
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// `locale.nls` builder (character types, locales, calendars, charmaps, geoids)
+// ---------------------------------------------------------------------------
+
+priv fn append_charmap_types(mut data: Vec<u8>) -> Result<(), u32> needs { NtdllCHost } {
+    let units = Vec.with_capacity(65536u64)
+    for i in 0u64..65536u64 { units.push(i.to_u16()) }
+    let .Some(c1) = NtdllCHost.get_string_type_w(1u32, units.view_of()) else {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    let .Some(c2) = NtdllCHost.get_string_type_w(2u32, units.view_of()) else {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    let .Some(c3) = NtdllCHost.get_string_type_w(4u32, units.view_of()) else {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    if c1.len() < 65536u64 || c2.len() < 65536u64 || c3.len() < 65536u64 {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    let types: Vec<u8> = []
+    let known: Map<u64, u64> = Map.new()
+    let indices = Vec.with_capacity(65536u64)
+    for ch in 0u64..65536u64 {
+        let key = c1[ch].to_u64() | (c2[ch].to_u64() << 16u64) | (c3[ch].to_u64() << 32u64)
+        let idx = match known.lookup(key) {
+            .Some(v) => v
+            .None => {
+                let v = types.len() / 6u64
+                vec_push_u16_le(mut types, c1[ch])
+                vec_push_u16_le(mut types, c2[ch])
+                vec_push_u16_le(mut types, c3[ch])
+                known.insert(key, v)
+                v
+            }
+        }
+        if idx > 255u64 { return .Err(STATUS_UNSUCCESSFUL) }
+        indices.push(idx.to_u8())
+    }
+    let bytes = zero_vec(512u64)
+    let blocks: Map<Block16, u64> = Map.new()
+    let rows: Map<Row16, u64> = Map.new()
+    for page in 0u64..256u64 {
+        let row: [u16; 16] = [0u16; 16]
+        for slot in 0u64..16u64 {
+            let base = page * 256u64 + slot * 16u64
+            let bk = pack_block16(indices.view_of(), base)
+            let at = match blocks.lookup(bk) {
+                .Some(v) => v
+                .None => {
+                    let v = bytes.len()
+                    for j in 0u64..16u64 { bytes.push(indices[base + j]) }
+                    blocks.insert(bk, v)
+                    v
+                }
+            }
+            let .Ok(s) = nls_short(at) else { return .Err(STATUS_UNSUCCESSFUL) }
+            row[slot] = s
+        }
+        let rk = pack_row16(row)
+        let rat = match rows.lookup(rk) {
+            .Some(v) => v
+            .None => {
+                let v = bytes.len()
+                for j in 0u64..16u64 { vec_push_u16_le(mut bytes, row[j]) }
+                rows.insert(rk, v)
+                v
+            }
+        }
+        let .Ok(rs) = nls_short(rat) else { return .Err(STATUS_UNSUCCESSFUL) }
+        vec_put_u16_le(mut bytes, page * 2u64, rs)
+    }
+    let .Ok(h0) = nls_short(4u64 + types.len() + bytes.len()) else { return .Err(STATUS_UNSUCCESSFUL) }
+    let .Ok(h1) = nls_short(2u64 + types.len()) else { return .Err(STATUS_UNSUCCESSFUL) }
+    vec_push_u16_le(mut data, h0)
+    vec_push_u16_le(mut data, h1)
+    vec_extend_bytes(mut data, types.view_of())
+    vec_extend_bytes(mut data, bytes.view_of())
+    while (data.len() & 7u64) != 0u64 { data.push(0u8) }
+    .Ok(())
+}
+
+priv fn emit_compressed_map(mut data: Vec<u8>, mapped: [u16]) -> Result<(), u32> {
+    let words = compress_case_table(mapped)
+    let .Ok(sz) = nls_short(words.len() + 1u64) else { return .Err(STATUS_UNSUCCESSFUL) }
+    vec_push_u16_le(mut data, sz)
+    add_u16_words(mut data, words.view_of())
+    .Ok(())
+}
+
+priv fn project_range(mut mapped: Vec<u16>, flags: u32, lo: u32, hi: u32) -> Result<(), u32> needs { NtdllCHost } {
+    let sep: u16 = if 0x000Au32 >= lo && 0x000Au32 <= hi { 0u16 } else { 0x000Au16 }
+    let src = Vec.with_capacity(((hi - lo) + 1u32).to_u64() * 2u64)
+    let ch = lo
+    while ch <= hi {
+        src.push(ch.to_u16())
+        src.push(sep)
+        ch += 1u32
+    }
+    let .Some(dst) = NtdllCHost.fold_or_map_string_w(flags, src.view_of()) else {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    let pos: u64 = 0u64
+    let dlen = dst.len()
+    let cur = lo
+    while cur <= hi {
+        let start = pos
+        while pos < dlen && dst[pos] != sep { pos += 1u64 }
+        if pos >= dlen { return .Err(STATUS_UNSUCCESSFUL) }
+        if (pos - start) == 1u64 {
+            mapped[cur.to_u64()] = dst[start]
+        }
+        pos += 1u64
+        cur += 1u32
+    }
+    if pos != dlen { return .Err(STATUS_UNSUCCESSFUL) }
+    .Ok(())
+}
+
+priv fn identity_u16_vec() -> Vec<u16> {
+    let v = Vec.with_capacity(65536u64)
+    for i in 0u64..65536u64 { v.push(i.to_u16()) }
+    v
+}
+
+priv fn append_charmaps(mut data: Vec<u8>) -> Result<(), u32> needs { NtdllCHost } {
+    let digits = identity_u16_vec()
+    if project_range(mut digits, 0x80u32, 1u32, 0xD7FFu32) is .Err(e) { return .Err(e) }
+    if project_range(mut digits, 0x80u32, 0xE000u32, 0xFFFFu32) is .Err(e) { return .Err(e) }
+    if emit_compressed_map(mut data, digits.view_of()) is .Err(e) { return .Err(e) }
+
+    let compat = identity_u16_vec()
+    if project_range(mut compat, 0x10u32, 0xF900u32, 0xFAFFu32) is .Err(e) { return .Err(e) }
+    if emit_compressed_map(mut data, compat.view_of()) is .Err(e) { return .Err(e) }
+
+    let hira = identity_u16_vec()
+    let kata = identity_u16_vec()
+    for ch in 0x3041u64..=0x3096u64 {
+        hira[ch + 0x60u64] = ch.to_u16()
+        kata[ch] = (ch + 0x60u64).to_u16()
+    }
+    for ch in 0x309Du64..=0x309Eu64 {
+        hira[ch + 0x60u64] = ch.to_u16()
+        kata[ch] = (ch + 0x60u64).to_u16()
+    }
+    if emit_compressed_map(mut data, hira.view_of()) is .Err(e) { return .Err(e) }
+    if emit_compressed_map(mut data, kata.view_of()) is .Err(e) { return .Err(e) }
+
+    let half = identity_u16_vec()
+    let full = identity_u16_vec()
+    let r_lo: [u32; 4] = [0x20u32, 0x2000u32, 0x3000u32, 0xFF01u32]
+    let r_hi: [u32; 4] = [0x7Eu32, 0x26FFu32, 0x31FFu32, 0xFFEFu32]
+    for i in 0u64..4u64 {
+        if project_range(mut half, 0x0040_0000u32, r_lo[i], r_hi[i]) is .Err(e) { return .Err(e) }
+        if project_range(mut full, 0x0080_0000u32, r_lo[i], r_hi[i]) is .Err(e) { return .Err(e) }
+    }
+    half[0x2018] = 0x27u16
+    half[0x2019] = 0x27u16
+    half[0x201C] = 0x22u16
+    half[0x201D] = 0x22u16
+    half[0x309B] = 0xFF9Eu16
+    half[0x309C] = 0xFF9Fu16
+    full[0x309B] = 0x3099u16
+    full[0x309C] = 0x309Au16
+    if emit_compressed_map(mut data, half.view_of()) is .Err(e) { return .Err(e) }
+    if emit_compressed_map(mut data, full.view_of()) is .Err(e) { return .Err(e) }
+
+    let cjk_flags: [u32; 2] = [0x0400_0000u32, 0x0200_0000u32]
+    for fi in 0u64..2u64 {
+        let mapped = identity_u16_vec()
+        if project_range(mut mapped, cjk_flags[fi], 0x3400u32, 0x4DBFu32) is .Err(e) { return .Err(e) }
+        if project_range(mut mapped, cjk_flags[fi], 0x4E00u32, 0x9FFFu32) is .Err(e) { return .Err(e) }
+        if project_range(mut mapped, cjk_flags[fi], 0xF900u32, 0xFAFFu32) is .Err(e) { return .Err(e) }
+        if emit_compressed_map(mut data, mapped.view_of()) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv struct WordPool {
+    words: Vec<u16>
+    // Hash-bucketed indices `(start, len)` for collision-free dedup without `Vec: Hash`.
+    buckets: Map<u64, Vec<u64>>
+}
+
+priv fn word_pool_new() -> WordPool {
+    WordPool { words: [0u16, 0u16], buckets: Map.new() }
+}
+
+priv fn hash_u16_slice(w: [u16]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = std.u64.wrapping_mul(h ^ w.len(), 0x100_0000_01B3u64)
+    for u in w {
+        h = std.u64.wrapping_mul(h ^ u.to_u64(), 0x100_0000_01B3u64)
+    }
+    h
+}
+
+priv fn word_pool_add(mut pool: WordPool, item: [u16]) -> u32 {
+    let h = hash_u16_slice(item)
+    let n = item.len()
+    if pool.buckets.get_view(h) is .Some(bkt) {
+        let bv = bkt.view_of()
+        for packed in bv {
+            let start = packed & 0xFFFF_FFFFu64
+            let slen = packed >> 32u64
+            if slen != n { continue }
+            let eq = for i in 0u64..n {
+                if pool.words[start + i] != item[i] { break false }
+            } else {
+                true
+            }
+            if eq { return start.to_u32() }
+        }
+    }
+    let idx = pool.words.len()
+    for u in item { pool.words.push(u) }
+    let packed = (idx & 0xFFFF_FFFFu64) | (n << 32u64)
+    let list = pool.buckets.remove(h) ?? []
+    list.push(packed)
+    pool.buckets.insert(h, move list)
+    idx.to_u32()
+}
+
+priv fn word_pool_binary(mut pool: WordPool, contents: [u16]) -> u32 {
+    if contents.is_empty() { return 0u32 }
+    let words: Vec<u16> = Vec.with_capacity(contents.len() + 2u64)
+    words.push(contents.len().to_u16())
+    for u in contents { words.push(u) }
+    words.push(0u16)
+    word_pool_add(mut pool, words.view_of())
+}
+
+priv fn word_pool_text(mut pool: WordPool, s: str) -> u32 {
+    let units = encode_utf16_units(s)
+    word_pool_binary(mut pool, units.view_of())
+}
+
+priv fn word_pool_strings(mut pool: WordPool, items: Vec<str>) -> u32 {
+    if items.is_empty() { return 0u32 }
+    let words: Vec<u16> = Vec.with_capacity(1u64 + items.len() * 2u64)
+    words.push(items.len().to_u16())
+    for i in 0u64..items.len() {
+        let off = word_pool_text(mut pool, items[i])
+        words.push((off & 0xFFFFu32).to_u16())
+        words.push((off >> 16u32).to_u16())
+    }
+    word_pool_add(mut pool, words.view_of())
+}
+
+priv fn loc_field(lcid: u32, ty: u32) -> Option<str> needs { NtdllCHost } {
+    NtdllCHost.locale_info_for(lcid, ty | LCTYPE_NO_OVERRIDES)
+}
+
+priv fn build_locale_record(
+    mut pool: WordPool,
+    locale: HostLocale,
+    numeric: [u8],
+    mut geoids: Vec<i32>,
+) -> Vec<u8> needs { NtdllCHost } {
+    let entry = zero_vec(LOCALE_RECORD_SIZE)
+    let copy_n = if numeric.len() < LOCALE_RECORD_SIZE { numeric.len() } else { LOCALE_RECORD_SIZE }
+    for i in 0u64..copy_n { entry[i] = numeric[i] }
+    vec_put_u32_le(mut entry, 0u64, word_pool_text(mut pool, locale.bcp47))
+    vec_put_u16_le(mut entry, 0x0Au64, locale.lcid.to_u16())
+    entry[0x7A] = 6u8
+    entry[0x7B] = 22u8
+    let str_offs: [u64; 38] = [
+        0x04u64, 0x2Cu64, 0x30u64, 0x34u64, 0x38u64, 0x3Cu64, 0x40u64, 0x44u64,
+        0x48u64, 0x4Cu64, 0x50u64, 0x80u64, 0x84u64, 0x88u64, 0x8Cu64, 0x90u64,
+        0x94u64, 0x98u64, 0x9Cu64, 0xA0u64, 0xA4u64, 0xA8u64, 0xB0u64, 0xB4u64,
+        0xB8u64, 0xECu64, 0xF0u64, 0xF4u64, 0xF8u64, 0xFCu64, 0x100u64, 0x114u64,
+        0x124u64, 0x128u64, 0x12Cu64, 0x130u64, 0x138u64, 0x13Cu64,
+    ]
+    let str_tys: [u32; 38] = [
+        0x7Au32, 0x0Cu32, 0x0Eu32, 0x0Fu32, 0x14u32, 0x16u32, 0x17u32, 0x50u32,
+        0x51u32, 0x28u32, 0x29u32, 0x03u32, 0x59u32, 0x1001u32, 0x04u32, 0x1002u32,
+        0x08u32, 0x07u32, 0x5Au32, 0x15u32, 0x1007u32, 0x1008u32, 0x67u32, 0x68u32,
+        0x6Du32, 0x72u32, 0x73u32, 0x76u32, 0x69u32, 0x6Au32, 0x6Bu32, 0x6Eu32,
+        0x7Bu32, 0x5Eu32, 0x6Cu32, 0x7Cu32, 0x7Eu32, 0x7Fu32,
+    ]
+    for i in 0u64..38u64 {
+        if loc_field(locale.lcid, str_tys[i]) is .Some(t) {
+            vec_put_u32_le(mut entry, str_offs[i], word_pool_text(mut pool, t))
+        }
+    }
+    let w_offs: [u64; 3] = [0x78u64, 0xDCu64, 0xDEu64]
+    let w_tys: [u32; 3] = [0x100Au32, 0x74u32, 0x75u32]
+    for i in 0u64..3u64 {
+        if loc_field(locale.lcid, w_tys[i]) is .Some(s) {
+            if parse_dec_u32(s) is .Some(v) {
+                if v <= 0xFFFFu32 { vec_put_u16_le(mut entry, w_offs[i], v.to_u16()) }
+            }
+        }
+    }
+    if loc_field(locale.lcid, 0x5Bu32) is .Some(s) {
+        if parse_dec_u32(s) is .Some(v) {
+            if v != 0u32 { geoids.push(v.cast_signed()) }
+            vec_put_u16_le(mut entry, 0x76u64, v.to_u16())
+            vec_put_u32_le(mut entry, 0x134u64, v)
+        }
+    }
+    let g_offs: [u64; 2] = [0x24u64, 0x28u64]
+    let g_tys: [u32; 2] = [0x10u32, 0x18u32]
+    for i in 0u64..2u64 {
+        if loc_field(locale.lcid, g_tys[i]) is .Some(groups) {
+            let parts = groups.split(";")
+            let gw: Vec<u16> = []
+            for pi in 0u64..parts.len() {
+                if parse_dec_u32(parts[pi]) is .Some(v) {
+                    if v == 0u32 { break }
+                    if v <= 0xFFFFu32 { gw.push(v.to_u16()) }
+                }
+            }
+            vec_put_u32_le(mut entry, g_offs[i], word_pool_binary(mut pool, gw.view_of()))
+        }
+    }
+    if loc_field(locale.lcid, 0x13u32) is .Some(digits) {
+        let ds: Vec<str> = []
+        let pos: u64 = 0u64
+        while pos < digits.len() {
+            let dec = std.text.decode_char(digits, pos)
+            let step = dec.len
+            if step == 0u64 { break }
+            ds.push(str_slice_copy(digits, pos, pos + step))
+            pos += step
+        }
+        vec_put_u32_le(mut entry, 0x54u64, word_pool_strings(mut pool, ds))
+    }
+    let f_offs: [u64; 7] = [0x58u64, 0x5Cu64, 0x60u64, 0x64u64, 0x68u64, 0x118u64, 0x140u64]
+    let f_tys: [u32; 7] = [0x1003u32, 0x1Fu32, 0x20u32, 0x1006u32, 0x5Du32, 0x79u32, 0x78u32]
+    for i in 0u64..7u64 {
+        if loc_field(locale.lcid, f_tys[i]) is .Some(fmt) {
+            let one: Vec<str> = [move fmt]
+            vec_put_u32_le(mut entry, f_offs[i], word_pool_strings(mut pool, one))
+        }
+    }
+    let n_offs: [u64; 7] = [0xBCu64, 0xC0u64, 0x11Cu64, 0xC4u64, 0xC8u64, 0xCCu64, 0xD0u64]
+    let n_first: [u32; 7] = [0x2Au32, 0x31u32, 0x60u32, 0x38u32, 0x44u32, LCTYPE_GENITIVE | 0x38u32, LCTYPE_GENITIVE | 0x44u32]
+    let n_cnt: [u32; 7] = [7u32, 7u32, 7u32, 12u32, 12u32, 12u32, 12u32]
+    for i in 0u64..7u64 {
+        let names: Vec<str> = []
+        let any_nonempty = false
+        for k in 0u32..n_cnt[i] {
+            let item = loc_field(locale.lcid, n_first[i] + k) ?? ""
+            if !item.is_empty() { any_nonempty = true }
+            names.push(move item)
+        }
+        if !any_nonempty { continue }
+        if n_cnt[i] == 12u32 { names.push("") }
+        vec_put_u32_le(mut entry, n_offs[i], word_pool_strings(mut pool, names))
+    }
+    if NtdllCHost.calendar_info(locale.lcid, 2u32) is .Some(cname) {
+        let cal1: [u16; 1] = [1u16]
+        vec_put_u32_le(mut entry, 0x7Cu64, word_pool_binary(mut pool, cal1))
+        let one: Vec<str> = [move cname]
+        vec_put_u32_le(mut entry, 0xD4u64, word_pool_strings(mut pool, one))
+    }
+    let e_offs: [u64; 2] = [0x108u64, 0x10Cu64]
+    let e_tys: [u32; 2] = [4u32, 0x39u32]
+    for i in 0u64..2u64 {
+        if NtdllCHost.calendar_info(locale.lcid, e_tys[i]) is .Some(era) {
+            vec_put_u32_le(mut entry, e_offs[i], word_pool_text(mut pool, era))
+        }
+    }
+    entry
+}
+
+priv fn build_common_calendar(mut pool: WordPool, inv_row: [u8]) -> Vec<u8> needs { NtdllCHost } {
+    let data = zero_vec(CALENDAR_RECORD_SIZE)
+    vec_put_u16_le(mut data, 0u64, 1u16)
+    if NtdllCHost.calendar_info(LOCALE_INVARIANT_ID, 0x30u32) is .Some(s) {
+        if parse_dec_u32(s) is .Some(v) {
+            if v <= 0xFFFFu32 { vec_put_u16_le(mut data, 2u64, v.to_u16()) }
+        }
+    }
+    let dst_offs: [u64; 10] = [4u64, 8u64, 0xCu64, 0x18u64, 0x1Cu64, 0x20u64, 0x24u64, 0x2Cu64, 0x34u64, 0x38u64]
+    let src_offs: [u64; 10] = [0x5Cu64, 0x64u64, 0x60u64, 0xBCu64, 0xC0u64, 0xC4u64, 0xC8u64, 0x140u64, 0x11Cu64, 0x130u64]
+    for i in 0u64..10u64 {
+        for b in 0u64..4u64 {
+            data[dst_offs[i] + b] = inv_row[src_offs[i] + b]
+        }
+    }
+    if NtdllCHost.calendar_info(LOCALE_INVARIANT_ID, 2u32) is .Some(cname) {
+        vec_put_u32_le(mut data, 0x28u64, word_pool_text(mut pool, cname))
+    }
+    let e_offs: [u64; 2] = [0x10u64, 0x30u64]
+    let e_tys: [u32; 2] = [4u32, 0x39u32]
+    for i in 0u64..2u64 {
+        if NtdllCHost.calendar_info(LOCALE_INVARIANT_ID, e_tys[i]) is .Some(era) {
+            let one: Vec<str> = [move era]
+            vec_put_u32_le(mut data, e_offs[i], word_pool_strings(mut pool, one))
+        }
+    }
+    data
+}
+
+priv struct LocaleEntry {
+    id: u32
+    locale: HostLocale
+    numeric: Vec<u8>
+    name_off: u16
+    sort_key: str
+}
+
+priv fn locale_sort_key(bcp47: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(bcp47.len())
+    for i in 0u64..bcp47.len() {
+        let c = bcp47.byte(i)
+        if c == 95u8 { b.push_byte(45u8) } else { b.push_byte(ascii_upper_u8(c)) }
+    }
+    (try std.bytes.Bytes.into_str(move b)).ok() ?? bcp47.clone()
+}
+
+priv fn str_cmp_bytes(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn append_locales(mut data: Vec<u8>, mut geoids: Vec<i32>) -> Result<(), u32> needs { NtdllCHost } {
+    let queue: Vec<u32> = NtdllCHost.language_group_lcids()
+    queue.push(LOCALE_INVARIANT_ID)
+    let seen_ids: Set<u32> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    let pool = word_pool_new()
+    let entries: Vec<LocaleEntry> = []
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let id = queue[qi]
+        qi += 1u64
+        if seen_ids.contains(id) { continue }
+        if id == 0u32 || id == 0x400u32 || id == 0x800u32 || id == 0xC00u32 || id == 0x1000u32 || id == 0x1400u32 {
+            continue
+        }
+        let .Some(loc) = NtdllCHost.resolve_lcid(id) else { continue }
+        if loc.lcid != id { continue }
+        let key = locale_sort_key(loc.bcp47)
+        if seen_names.contains(key) { continue }
+        let .Some(numeric) = NtdllCHost.locale_numeric_record(id) else { continue }
+        let off_u32 = word_pool_text(mut pool, loc.bcp47)
+        if off_u32 > 0xFFFFu32 { return .Err(STATUS_UNSUCCESSFUL) }
+        if loc_field(id, 0x6Du32) is .Some(parent_tag) {
+            if NtdllCHost.resolve_locale_tag(parent_tag) is .Some(ploc) {
+                if !seen_ids.contains(ploc.lcid) { queue.push(ploc.lcid) }
+            }
+        }
+        let _ = seen_ids.insert(id)
+        let _ = seen_names.insert(key.clone())
+        entries.push(LocaleEntry {
+            id
+            locale: move loc
+            numeric: move numeric
+            name_off: off_u32.to_u16()
+            sort_key: move key
+        })
+    }
+    if !seen_ids.contains(LOCALE_INVARIANT_ID) || !seen_ids.contains(0x0409u32) {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    if entries.len() > 0xFFFFu64 { return .Err(STATUS_UNSUCCESSFUL) }
+    let count = entries.len()
+
+    // Sort indices by LCID and by uppercase `-`-folded BCP-47 key.
+    let by_id: Vec<u64> = []
+    for i in 0u64..count { by_id.push(i) }
+    by_id.sort_by { a, b =>
+        let ia = entries[a].id
+        let ib = entries[b].id
+        if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+    }
+    let row_index_of: Map<u32, u64> = Map.new()
+    for pos in 0u64..count {
+        row_index_of.insert(entries[by_id[pos]].id, pos)
+    }
+    let by_name: Vec<u64> = []
+    for i in 0u64..count { by_name.push(i) }
+    by_name.sort_by { a, b => str_cmp_bytes(entries[a].sort_key, entries[b].sort_key) }
+
+    let table = zero_vec(LOCALE_HEADER_SIZE)
+    vec_put_u32_le(mut table, 0u64, 8u32)
+    vec_put_u32_le(mut table, 8u64, 7u32)
+    vec_put_u32_le(mut table, 12u64, 0x5344_534Eu32)
+    vec_put_u16_le(mut table, 0x1Eu64, count.to_u16())
+    vec_put_u16_le(mut table, 0x20u64, count.to_u16())
+    vec_put_u16_le(mut table, 0x22u64, LOCALE_RECORD_SIZE.to_u16())
+    vec_put_u16_le(mut table, 0x28u64, count.to_u16())
+    vec_put_u16_le(mut table, 0x38u64, 1u16)
+    vec_put_u16_le(mut table, 0x3Au64, CALENDAR_RECORD_SIZE.to_u16())
+
+    vec_put_u32_le(mut table, 0x2Cu64, table.len().to_u32())
+    for pos in 0u64..count {
+        let ei = by_id[pos]
+        vec_push_u32_le(mut table, entries[ei].id)
+        vec_push_u16_le(mut table, pos.to_u16())
+        vec_push_u16_le(mut table, entries[ei].name_off)
+    }
+    vec_put_u32_le(mut table, 0x30u64, table.len().to_u32())
+    for pos in 0u64..count {
+        let ei = by_name[pos]
+        let rpos = row_index_of.lookup(entries[ei].id) ?? 0u64
+        vec_push_u16_le(mut table, entries[ei].name_off)
+        vec_push_u16_le(mut table, rpos.to_u16())
+        vec_push_u32_le(mut table, entries[ei].id)
+    }
+    vec_put_u32_le(mut table, 0x24u64, table.len().to_u32())
+    let common_cal: Option<Vec<u8>> = .None
+    for pos in 0u64..count {
+        let ei = by_id[pos]
+        let row = build_locale_record(mut pool, entries[ei].locale, entries[ei].numeric.view_of(), mut geoids)
+        if entries[ei].id == LOCALE_INVARIANT_ID {
+            common_cal = .Some(build_common_calendar(mut pool, row.view_of()))
+        }
+        vec_extend_bytes(mut table, row.view_of())
+    }
+    let .Some(cal) = common_cal else { return .Err(STATUS_UNSUCCESSFUL) }
+    vec_put_u32_le(mut table, 0x3Cu64, table.len().to_u32())
+    vec_extend_bytes(mut table, cal.view_of())
+    vec_put_u32_le(mut table, 0x40u64, table.len().to_u32())
+    add_u16_words(mut table, pool.words.view_of())
+    vec_extend_bytes(mut data, table.view_of())
+    while (data.len() & 3u64) != 0u64 { data.push(0u8) }
+    .Ok(())
+}
+
+priv fn write_fixed_wide(mut dst: Vec<u8>, off: u64, end: u64, s: str) {
+    let units = encode_utf16_units(s)
+    let slots = (end - off) / 2u64
+    let n = if units.len() < slots { units.len() } else { slots }
+    for i in 0u64..n {
+        vec_put_u16_le(mut dst, off + i * 2u64, units[i])
+    }
+}
+
+priv struct GeoEntry {
+    id: i32
+    name: str
+    bytes: Vec<u8>
+}
+
+priv struct GeoNameRow {
+    name: str
+    index: u32
+}
+
+priv fn append_geoids(mut data: Vec<u8>, mut queue: Vec<i32>) needs { NtdllCHost } {
+    let seen: Set<i32> = Set.new()
+    let entries: Vec<GeoEntry> = []
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let id = queue[qi]
+        qi += 1u64
+        if seen.contains(id) { continue }
+        let name = NtdllCHost.geo_info(id, 17u32) ?? ""
+        if name.is_empty() { continue }
+        let parent_s = NtdllCHost.geo_info(id, 13u32) ?? ""
+        let parent = parse_dec_u32(parent_s) ?? 0u32
+        let g1 = NtdllCHost.geo_info(id, 1u32) ?? ""
+        let cls: u32 = if g1.is_empty() { 14u32 } else { 16u32 }
+        let entry = zero_vec(104u64)
+        vec_put_u32_le(mut entry, 0u64, id.cast_unsigned())
+        vec_put_u32_le(mut entry, 52u64, cls)
+        vec_put_u32_le(mut entry, 56u64, parent)
+        let f_off: [u64; 6] = [4u64, 28u64, 60u64, 68u64, 80u64, 88u64]
+        let f_end: [u64; 6] = [28u64, 52u64, 68u64, 76u64, 88u64, 104u64]
+        let f_ty: [u32; 6] = [2u32, 3u32, 4u32, 5u32, 15u32, 16u32]
+        for i in 0u64..6u64 {
+            let val = NtdllCHost.geo_info(id, f_ty[i]) ?? ""
+            write_fixed_wide(mut entry, f_off[i], f_end[i], val)
+        }
+        let w_off: [u64; 2] = [76u64, 78u64]
+        let w_ty: [u32; 2] = [12u32, 14u32]
+        for i in 0u64..2u64 {
+            if NtdllCHost.geo_info(id, w_ty[i]) is .Some(s) {
+                if parse_dec_u32(s) is .Some(n) {
+                    if n <= 0xFFFFu32 { vec_put_u16_le(mut entry, w_off[i], n.to_u16()) }
+                }
+            }
+        }
+        let _ = seen.insert(id)
+        entries.push(GeoEntry { id, name: move name, bytes: move entry })
+        if parent != 0u32 && !seen.contains(parent.cast_signed()) {
+            queue.push(parent.cast_signed())
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0u64..entries.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let ia = entries[a].id
+        let ib = entries[b].id
+        if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+    }
+    let table = zero_vec(28u64)
+    write_fixed_wide(mut table, 0u64, 8u64, "geo")
+    vec_put_u32_le(mut table, 12u64, 28u32)
+    vec_put_u32_le(mut table, 16u64, order.len().to_u32())
+    let names: Vec<GeoNameRow> = []
+    for pos in 0u64..order.len() {
+        let ei = order[pos]
+        if entries[ei].name == "001" {
+            names.push(GeoNameRow { name: "XX", index: pos.to_u32() })
+        }
+        names.push(GeoNameRow { name: entries[ei].name.clone(), index: pos.to_u32() })
+        vec_extend_bytes(mut table, entries[ei].bytes.view_of())
+    }
+    let norder: Vec<u64> = []
+    for i in 0u64..names.len() { norder.push(i) }
+    norder.sort_by { a, b => str_cmp_bytes(names[a].name, names[b].name) }
+    // Deduplicate sorted name rows (last wins, matching BTreeMap).
+    let dedup: Vec<u64> = []
+    for i in 0u64..norder.len() {
+        let cur = norder[i]
+        if !dedup.is_empty() && names[dedup[dedup.len() - 1u64]].name == names[cur].name {
+            dedup[dedup.len() - 1u64] = cur
+        } else {
+            dedup.push(cur)
+        }
+    }
+    vec_put_u32_le(mut table, 20u64, table.len().to_u32())
+    vec_put_u32_le(mut table, 24u64, dedup.len().to_u32())
+    for i in 0u64..dedup.len() {
+        let row_i = dedup[i]
+        let tbuf = zero_vec(8u64)
+        write_fixed_wide(mut tbuf, 0u64, 8u64, names[row_i].name)
+        vec_extend_bytes(mut table, tbuf.view_of())
+        vec_push_u32_le(mut table, names[row_i].index)
+    }
+    vec_put_u32_le(mut data, 8u64, data.len().to_u32())
+    vec_extend_bytes(mut data, table.view_of())
+}
+
+/// Build the full `locale.nls` image using `NtdllCHost` providers.
+pub fn build_locale_nls_bytes() -> Result<Vec<u8>, u32> needs { NtdllCHost } {
+    let data = zero_vec(32u64)
+    let geoids: Vec<i32> = []
+    vec_put_u32_le(mut data, 0u64, data.len().to_u32())
+    if append_charmap_types(mut data) is .Err(e) { return .Err(e) }
+    vec_put_u32_le(mut data, 16u64, data.len().to_u32())
+    if append_locales(mut data, mut geoids) is .Err(e) { return .Err(e) }
+    vec_put_u32_le(mut data, 20u64, data.len().to_u32())
+    if append_charmaps(mut data) is .Err(e) { return .Err(e) }
+    vec_put_u32_le(mut data, 24u64, data.len().to_u32())
+    append_geoids(mut data, mut geoids)
+    vec_put_u32_le(mut data, 28u64, data.len().to_u32())
+    .Ok(data)
+}

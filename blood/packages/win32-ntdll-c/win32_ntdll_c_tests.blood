@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and slice 0x1E unit tests
+// (Wine 12.0-rc2 dlls/ntdll/tests/, Copyright 1993-2026 the Wine project authors).
+// Standalone unit tests for `win32_ntdll_c` (Wave W2 slice `0x1E`):
+// registration (186 canonical + 60 shared-VA `Zw*`), dispatch contract,
+// unaligned pointers, fail-closed `NtdllCHost.Unavailable`, and idempotent
+// `NtdllCState.destroy()`.
+
+namespace win32_ntdll_c
+
+priv fn make_minimal_pe64() -> Vec<u8> {
+    let raw = zero_vec(0x400u64)
+    // DOS header
+    raw[0u64] = 77u8
+    raw[1u64] = 90u8
+    vec_put_u32_le(mut raw, 0x3Cu64, 0x40u32)
+    // PE\0\0 + COFF
+    raw[0x40u64] = 80u8
+    raw[0x41u64] = 69u8
+    vec_put_u16_le(mut raw, 0x44u64, 0x8664u16)
+    vec_put_u16_le(mut raw, 0x46u64, 1u16)
+    vec_put_u16_le(mut raw, 0x54u64, 0xF0u16)
+    vec_put_u16_le(mut raw, 0x56u64, 0x0022u16)
+    // Optional header PE32+ at 0x58
+    let opt: u64 = 0x58u64
+    vec_put_u16_le(mut raw, opt, 0x020Bu16)
+    vec_put_u32_le(mut raw, opt + 4u64, 0x200u32)
+    vec_put_u32_le(mut raw, opt + 16u64, 0x1000u32)
+    vec_put_u64_le(mut raw, opt + 24u64, 0x0000_0001_4000_0000u64)
+    vec_put_u32_le(mut raw, opt + 32u64, 0x1000u32)
+    vec_put_u32_le(mut raw, opt + 36u64, 0x200u32)
+    vec_put_u16_le(mut raw, opt + 40u64, 6u16)
+    vec_put_u16_le(mut raw, opt + 48u64, 6u16)
+    vec_put_u32_le(mut raw, opt + 56u64, 0x2000u32)
+    vec_put_u32_le(mut raw, opt + 60u64, 0x200u32)
+    vec_put_u16_le(mut raw, opt + 68u64, 3u16)
+    vec_put_u64_le(mut raw, opt + 72u64, 0x10_0000u64)
+    vec_put_u64_le(mut raw, opt + 80u64, 0x1000u64)
+    vec_put_u32_le(mut raw, opt + 108u64, 16u32)
+    // Section header .text at 0x148
+    let sec: u64 = 0x148u64
+    vec_copy_at(mut raw, sec, [46u8, 116u8, 101u8, 120u8, 116u8, 0u8, 0u8, 0u8])
+    vec_put_u32_le(mut raw, sec + 8u64, 0x10u32)
+    vec_put_u32_le(mut raw, sec + 12u64, 0x1000u32)
+    vec_put_u32_le(mut raw, sec + 16u64, 0x200u32)
+    vec_put_u32_le(mut raw, sec + 20u64, 0x200u32)
+    vec_put_u32_le(mut raw, sec + 36u64, 0x6000_0020u32)
+    raw[0x200u64] = 0xC3u8
+    raw[0x201u64] = 0x90u8
+    raw
+}
+
+priv fn mk_write_oa(oa_va: u64, root: u64, us_va: u64, attrs: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(oa_va, 48u64)
+    wr_u32_raw(oa_va, 48u32)
+    wr_u64_raw(oa_va + 8u64, root)
+    wr_u64_raw(oa_va + 16u64, us_va)
+    wr_u32_raw(oa_va + 24u64, attrs)
+}
+
+test "win32_ntdll_c registration, Zw aliases, contract, and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_1E00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 186u64
+    assert ZW_ALIAS_COUNT == 60u64
+    assert DISPATCH_END == 0xFFFF_4000_1E00_0BA0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert NTUSER_THUNK_END < BAND_END
+
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-existing WineStub gets upgraded; pre-existing concrete FnPtr is preserved.
+    reg.register_export(NTDLL_DLL, .Name("NtCreatePort"), .WineStub { module: "ntdll", key: .Name("NtCreatePort"), syscall: true })
+    assert register_exports(mut reg) == 246u64
+    assert register_exports(mut reg) == 0u64
+
+    let zw_count: u64 = 0u64
+    let prev: str = ""
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else { assert false; return }
+        if i > 0u64 { assert str_cmp_bytes(prev, nm) == .Less }
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        assert ordinal_for_id(i.to_u32()).is_none()
+        let .Some(va) = export_token(i.to_u32()) else { assert false; return }
+        assert is_dispatch_va(va)
+        assert export_id_from_va(va) == .Some(i.to_u32())
+        assert (try reg.resolve_name(NTDLL_DLL, nm)) == .Ok(.FnPtr(va))
+        if zw_alias_for_name(nm) is .Some(zw) {
+            zw_count += 1u64
+            assert (try reg.resolve_name(NTDLL_DLL, zw)) == .Ok(.FnPtr(va))
+        }
+        prev = move nm
+    }
+    assert zw_count == 60u64
+    assert export_name_by_id(186u32).is_none()
+    assert export_token(186u32).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(NTUSER_THUNK_BASE)
+    assert !is_dispatch_va(NTUSER_THUNK_END)
+
+    // Excluded Zw* aliases: NtGetTickCount and Ntdll*WndProc_*.
+    let excluded: [str; 5] = [
+        "ZwGetTickCount",
+        "ZwdllDefWindowProc_A",
+        "ZwdllDefWindowProc_W",
+        "ZwdllDialogWndProc_A",
+        "ZwdllDialogWndProc_W",
+    ]
+    for ex in excluded {
+        assert (try reg.resolve_name(NTDLL_DLL, ex)).is_err()
+    }
+
+    // register_exports_at error validation.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+    // Preserve direct concrete FnPtr.
+    reg2.register_export(NTDLL_DLL, .Name("NtCreatePort"), .FnPtr(0x1234_5678u64))
+    assert (try register_exports_at(mut reg2, 0x2000_0000u64, 16u64)) == .Ok(245u64)
+    assert (try reg2.resolve_name(NTDLL_DLL, "NtCreatePort")) == .Ok(.FnPtr(0x1234_5678u64))
+
+    let st = NtdllCState.new()
+    assert data_exports(st).is_empty()
+    let .Some(tok_sqm) = export_token(182u32) else { assert false; return }
+    provide { port_guest_mem.GuestMemSys } {
+        assert dispatch_token(mut st, tok_sqm, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        st.destroy()
+        assert st.destroyed
+        st.destroy()
+        assert dispatch_token(mut st, tok_sqm, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}
+
+test "win32_ntdll_c standalone: IOCP, reserve objects, and CONTEXT_EX" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (buf, buf_len) = mk_alloc(4u64)
+    let st = NtdllCState.new()
+    provide { NtdllCHost.Unavailable } {
+        // IOCP create (unaligned out ptr), open, reserve, post, dequeue, timeout.
+        let us = buf + 16u64
+        mk_write_us(us, buf + 48u64, "\\BaseNamedObjects\\TestIocp")
+        let oa = buf + 128u64
+        mk_write_oa(oa, 0u64, us, OBJ_CASE_INSENSITIVE)
+        assert nt_create_io_completion(mut st, buf + 1u64, 0x001F_0003u32, oa, 1u32) == STATUS_SUCCESS
+        let h1 = rd_u64_raw(buf + 1u64)
+        assert is_owned_handle(h1)
+        assert query_object_info(st, h1).is_some()
+        assert nt_open_io_completion(mut st, buf + 192u64, 0x001F_0003u32, oa) == STATUS_SUCCESS
+        let h2 = rd_u64_raw(buf + 192u64)
+        assert nt_allocate_reserve_object(mut st, buf + 200u64, 0u64, 1u32) == STATUS_SUCCESS
+        let rsv = rd_u64_raw(buf + 200u64)
+        assert nt_set_io_completion(mut st, h1, 0xAAu64, 0xBBu64, 0u32, 12u64) == STATUS_SUCCESS
+        assert nt_set_io_completion_ex(mut st, h2, rsv, 0xCCu64, 0xDDu64, 0u32, 34u64) == STATUS_SUCCESS
+        let info = buf + 256u64
+        let written = buf + 400u64
+        let zero_to = buf + 408u64
+        wr_u64_raw(zero_to, 0u64)
+        assert nt_remove_io_completion_ex(mut st, h1, info, 4u32, written, zero_to, 0u8) == STATUS_SUCCESS
+        assert rd_u32_raw(written) == 2u32
+        assert rd_u64_raw(info) == 0xAAu64
+        assert rd_u64_raw(info + 32u64) == 0xCCu64
+        // Empty queue timeout sets *written = 1.
+        assert nt_remove_io_completion_ex(mut st, h1, info, 4u32, written, zero_to, 0u8) == STATUS_TIMEOUT
+        assert rd_u32_raw(written) == 1u32
+        assert try_close_handle(mut st, rsv)
+        assert try_close_handle(mut st, h1)
+        assert try_close_handle(mut st, h2)
+        assert !try_close_handle(mut st, h2)
+
+        // CONTEXT / CONTEXT_EX
+        let len_va = buf + 512u64
+        let flags: u32 = 0x0010_004Bu32
+        assert rtl_get_extended_context_length(flags, len_va) == STATUS_SUCCESS
+        let clen = rd_u32_raw(len_va)
+        assert clen >= 0x4D0u32
+        let raw_ctx = buf + 4096u64
+        let ex_out = buf + 520u64
+        assert rtl_initialize_extended_context(raw_ctx, flags, ex_out) == STATUS_SUCCESS
+        let ex_va = rd_u64_raw(ex_out)
+        assert ex_va != 0u64
+        let leg = rtl_locate_legacy_context(ex_va, len_va)
+        assert leg != 0u64
+        rtl_initialize_context(0u64, leg, 0x111u64, 0x222u64, 0x10000u64)
+        assert rd_u64_raw(leg + 0x80u64) == 0x111u64
+        assert rd_u64_raw(leg + 0xF8u64) == 0x222u64
+        rtl_set_extended_features_mask(ex_va, 0x7u64)
+        assert rtl_get_extended_features_mask(ex_va) == 0x4u64
+        assert rtl_locate_extended_feature(ex_va, 0u32, 0u64) == 0u64
+        assert rtl_locate_extended_feature(ex_va, 2u32, 0u64) != 0u64
+        let raw_ctx2 = buf + 8192u64
+        let ex_out2 = buf + 528u64
+        assert rtl_initialize_extended_context2(raw_ctx2, flags, ex_out2, 0u64) == STATUS_SUCCESS
+        let ex_va2 = rd_u64_raw(ex_out2)
+        assert rtl_copy_extended_context(ex_va2, flags, ex_va) == STATUS_SUCCESS
+        let leg2 = rtl_locate_legacy_context(ex_va2, 0u64)
+        assert rd_u64_raw(leg2 + 0xF8u64) == 0x222u64
+        let dst_ctx = buf + 12288u64
+        wr_u32_raw(dst_ctx + 0x30u64, 0x0010_0000u32)
+        assert rtl_copy_context(dst_ctx, 0x0010_0001u32, leg) == STATUS_SUCCESS
+        assert rd_u64_raw(dst_ctx + 0xF8u64) == 0x222u64
+        let cpu = buf + 600u64
+        let cpu_info = buf + 640u64
+        wr_u32_raw(cpu, 0u32)
+        wr_u32_raw(cpu + 4u32.to_u64(), 0x8664u32)
+        let _ = rtl_wow64_get_cpu_area_info(cpu, 0u32, cpu_info)
+    }
+    st.destroy()
+    mk_free(buf, buf_len)
+    }
+}
+
+test "win32_ntdll_c standalone: directory, env, params, 8dot3, wnf, passive582, ntuser, debug" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (buf, buf_len) = mk_alloc(4u64)
+    let st = NtdllCState.new()
+    provide { NtdllCHost.Unavailable } {
+        // Directory & symlink & pagination
+        let us_dir = buf + 16u64
+        mk_write_us(us_dir, buf + 48u64, "\\BaseNamedObjects\\SubDir")
+        let oa_dir = buf + 128u64
+        mk_write_oa(oa_dir, 0u64, us_dir, OBJ_CASE_INSENSITIVE)
+        assert nt_create_directory_object(mut st, buf + 200u64, 0x000F_000Fu32, oa_dir) == STATUS_SUCCESS
+        let dh = rd_u64_raw(buf + 200u64)
+        let us_lnk = buf + 224u64
+        mk_write_us(us_lnk, buf + 256u64, "MyLink")
+        let oa_lnk = buf + 320u64
+        mk_write_oa(oa_lnk, dh, us_lnk, OBJ_CASE_INSENSITIVE)
+        let us_tgt = buf + 384u64
+        mk_write_us(us_tgt, buf + 416u64, "\\Device\\Null")
+        assert nt_create_symbolic_link_object(mut st, buf + 480u64, 0x000F_0001u32, oa_lnk, us_tgt) == STATUS_SUCCESS
+        let lh = rd_u64_raw(buf + 480u64)
+        let q_us = buf + 512u64
+        wr_u16_raw(q_us, 0u16)
+        wr_u16_raw(q_us + 2u64, 64u16)
+        wr_u64_raw(q_us + 8u64, buf + 544u64)
+        assert nt_query_symbolic_link_object(st, lh, q_us, buf + 496u64) == STATUS_SUCCESS
+        assert rd_u16_raw(q_us) == 24u16
+        let ctx_va = buf + 640u64
+        wr_u32_raw(ctx_va, 0u32)
+        let qdir = nt_query_directory_object(st, dh, buf + 768u64, 512u32, 0u8, 1u8, ctx_va, buf + 644u64)
+        assert qdir == STATUS_SUCCESS
+        assert nt_make_temporary_object(st, lh) == STATUS_SUCCESS
+        assert nt_make_permanent_object(st, lh) == STATUS_PRIVILEGE_NOT_HELD
+        assert try_close_handle(mut st, lh)
+        assert try_close_handle(mut st, dh)
+
+        // Environment create, set, query, expand, destroy
+        let env_ptr = buf + 1400u64
+        assert rtl_create_environment(mut st, 0u8, env_ptr) == STATUS_SUCCESS
+        let env_n = buf + 1424u64
+        mk_write_us(env_n, buf + 1456u64, "GREET")
+        let env_v = buf + 1488u64
+        mk_write_us(env_v, buf + 1520u64, "hello")
+        assert rtl_set_environment_variable(mut st, env_ptr, env_n, env_v) == STATUS_SUCCESS
+        let env_va = rd_u64_raw(env_ptr)
+        let out_us = buf + 1552u64
+        wr_u16_raw(out_us, 0u16)
+        wr_u16_raw(out_us + 2u64, 32u16)
+        wr_u64_raw(out_us + 8u64, buf + 1600u64)
+        assert rtl_query_environment_variable_u(st, env_va, env_n, out_us) == STATUS_SUCCESS
+        assert rd_u16_raw(out_us) == 10u16
+        let src_exp = buf + 1664u64
+        let _ = mk_write_wz(src_exp, "[%GREET%]")
+        assert rtl_expand_environment_strings(st, env_va, src_exp, 9u64, buf + 1728u64, 32u64, buf + 1700u64) == STATUS_SUCCESS
+        assert mk_read_wz(buf + 1728u64) == "[hello]"
+        assert rtl_destroy_environment(mut st, env_va) == STATUS_SUCCESS
+
+        // Process parameters create, normalize, denormalize, destroy
+        rtl_acquire_peb_lock()
+        rtl_release_peb_lock()
+        let img_us = buf + 1800u64
+        mk_write_us(img_us, buf + 1832u64, "C:\\app.exe")
+        let pp_out = buf + 1900u64
+        assert rtl_create_process_parameters(mut st, pp_out, img_us, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == STATUS_SUCCESS
+        let pp = rd_u64_raw(pp_out)
+        assert rtl_denormalize_process_params(pp) == pp
+        assert rtl_normalize_process_params(pp) == pp
+        rtl_destroy_process_parameters(mut st, pp)
+
+        // DOS 8.3 name generation & collision checksum
+        let long_us = buf + 2000u64
+        mk_write_us(long_us, buf + 2032u64, "VeryLongFilename.txt")
+        let s_ctx = buf + 2100u64
+        port_guest_mem.GuestMemSys.zero(s_ctx, 32u64)
+        let s_out = buf + 2144u64
+        wr_u16_raw(s_out, 0u16)
+        wr_u16_raw(s_out + 2u64, 24u16)
+        wr_u64_raw(s_out + 8u64, buf + 2176u64)
+        for _ in 0u64..6u64 {
+            assert rtl_generate_8dot3_name(st, long_us, 0u8, s_ctx, s_out) == STATUS_SUCCESS
+        }
+        assert rd_u16_raw(s_out) == 24u16
+
+        // NtCallbackReturn, WinSqm*, NtUserPfn
+        assert nt_callback_return(0u64, 0u32, 0u32) == STATUS_NO_CALLBACK_ACTIVE
+        assert win_sqm_is_opted_in() == 0u32
+        let sqm = win_sqm_start_session(0u64, 1u32, 2u32)
+        assert win_sqm_end_session(sqm) == STATUS_NOT_IMPLEMENTED
+        assert rtl_reset_nt_user_pfn(mut st) == STATUS_SUCCESS
+        assert rtl_retrieve_nt_user_pfn(mut st, buf + 2240u64, buf + 2248u64, buf + 2256u64) == STATUS_INVALID_PARAMETER
+        assert rtl_initialize_nt_user_pfn(mut st, 0u64, 0u32, 0u64, 0u32, 0u64, 0u32) == STATUS_SUCCESS
+        assert rtl_retrieve_nt_user_pfn(mut st, buf + 2240u64, buf + 2248u64, buf + 2256u64) == STATUS_SUCCESS
+        let ansi_tbl = rd_u64_raw(buf + 2240u64)
+        assert ansi_tbl != 0u64 && rd_u64_raw(ansi_tbl) == NTUSER_THUNK_BASE
+
+        // WNF stereo state
+        wr_u64_raw(buf + 2700u64, WNF_DX_STEREO_CONFIG)
+        wr_u32_raw(buf + 2712u64, 4u32)
+        assert nt_query_wnf_state_data(st, buf + 2700u64, 0u64, 0u64, buf + 2708u64, buf + 2716u64, buf + 2712u64) == STATUS_SUCCESS
+        assert rd_u32_raw(buf + 2708u64) == 0u32
+        wnf_set_stereo(mut st, true)
+        wr_u32_raw(buf + 2712u64, 4u32)
+        assert nt_query_wnf_state_data(st, buf + 2700u64, 0u64, 0u64, buf + 2708u64, buf + 2716u64, buf + 2712u64) == STATUS_SUCCESS
+        assert rd_u32_raw(buf + 2708u64) == 1u32
+        assert rd_u32_raw(buf + 2716u64) == 1u32
+
+        // Passive process section & NtCreateProcessEx
+        let pe = make_minimal_pe64()
+        let .Ok(sec_h) = passive_create_section_from_bytes(mut st, 0x000F_001Fu32, pe.view_of(), 0u32) else {
+            assert false
+            return
+        }
+        assert nt_create_process_ex(mut st, buf + 2800u64, 0x001F_FFFFu32, 0u64, CURRENT_PROCESS_HANDLE, 0u32, sec_h, 0u64, 0u64, 0u32) == STATUS_SUCCESS
+        let proc_h = rd_u64_raw(buf + 2800u64)
+        assert passive_read_snapshot(st, proc_h, 0x0000_0001_4000_1000u64, buf + 2816u64, 2u64, buf + 2824u64) == .Some(STATUS_SUCCESS)
+        assert rd_u8_raw(buf + 2816u64) == 0xC3u8
+        assert passive_terminate(mut st, proc_h, 0x55u32) == .Some(STATUS_SUCCESS)
+        assert try_close_handle(mut st, proc_h)
+        assert try_close_handle(mut st, sec_h)
+    }
+    st.destroy()
+    mk_free(buf, buf_len)
+    }
+}
+
+test "win32_ntdll_c standalone: language/NLS and LPC/ALPC lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (buf, buf_len) = mk_alloc(8u64)
+    let st = NtdllCState.new()
+    provide { NtdllCHost.Unavailable } {
+        assert nt_set_default_locale(mut st, 1u8, 0x0407u32) == STATUS_SUCCESS
+        assert language_default_locale(st, true) == 0x0407u32
+        assert nt_set_default_ui_language(mut st, 0x0411u16) == STATUS_SUCCESS
+        assert language_default_ui(st) == 0x0411u16
+        assert nt_get_nls_section_ptr(mut st, 99u32, 0u32, 0u64, buf, buf + 8u64) == STATUS_INVALID_PARAMETER_1
+        assert nt_get_nls_section_ptr(mut st, 10u32, 0u32, 0u64, buf + 16u64, buf + 24u64) == STATUS_SUCCESS
+        let case_base = rd_u64_raw(buf + 16u64)
+        let case_sz = rd_u64_raw(buf + 24u64)
+        assert case_base != 0u64 && case_sz >= 4096u64
+        assert rd_u16_raw(case_base) == 1u16
+
+        // Install minimal valid UTF-8/SBCS NlsTableInfo via RtlResetRtlTranslations.
+        let mb_va = buf + 1024u64
+        let wc_va = buf + 4096u64
+        for i in 0u64..256u64 {
+            wr_u16_raw(mb_va + i * 2u64, i.to_u16())
+            wr_u8_raw(wc_va + i, i.to_u8())
+        }
+        // Replace 'a' -> 'Z' in upper case trie from l_intl layout at offset 4.
+        let up_ptr = case_base + 4u64
+        let up_words = rd_u16_raw(case_base + 2u64).to_u64()
+        let lo_ptr = case_base + 2u64 + up_words * 2u64 + 2u64
+        let nls = buf + 256u64
+        port_guest_mem.GuestMemSys.zero(nls, 144u64)
+        // OEM @ 0 (cp 437 SBCS)
+        wr_u16_raw(nls + 0u64, 437u16)
+        wr_u16_raw(nls + 2u64, 1u16)
+        wr_u64_raw(nls + 32u64, mb_va)
+        wr_u64_raw(nls + 40u64, wc_va)
+        // ANSI @ 64 (cp 1252 SBCS)
+        wr_u16_raw(nls + 64u64, 1252u16)
+        wr_u16_raw(nls + 66u64, 1u16)
+        wr_u64_raw(nls + 96u64, mb_va)
+        wr_u64_raw(nls + 104u64, wc_va)
+        wr_u64_raw(nls + 128u64, up_ptr)
+        wr_u64_raw(nls + 136u64, lo_ptr)
+        rtl_reset_rtl_translations(mut st, nls)
+        assert language_has_oem_codec(st)
+        assert language_case_unit(st, 97u16, true) == .Some(65u16)
+
+        wr_bytes_raw(buf + 512u64, [65u8, 66u8])
+        assert rtl_console_multi_byte_to_unicode_n(st, buf + 528u64, 16u32, buf + 544u64, buf + 512u64, 2u32, buf + 548u64) == STATUS_SUCCESS
+        assert rd_u32_raw(buf + 544u64) == 4u32
+        assert rd_u16_raw(buf + 528u64) == 65u16
+
+        let us_in = buf + 560u64
+        mk_write_us(us_in, buf + 592u64, "hi")
+        let oem_out = buf + 624u64
+        wr_u16_raw(oem_out, 0u16)
+        wr_u16_raw(oem_out + 2u64, 8u16)
+        wr_u64_raw(oem_out + 8u64, buf + 656u64)
+        assert rtl_unicode_string_to_counted_oem_string(mut st, oem_out, us_in, 0u8) == STATUS_SUCCESS
+        assert rd_u16_raw(oem_out) == 2u16
+        assert rd_u8_raw(buf + 656u64) == 104u8
+
+        // LPC / ALPC: bit-20 rejection zeroes out before returning INVALID_PARAMETER.
+        let pa = buf + 70000u64
+        port_guest_mem.GuestMemSys.zero(pa, 72u64)
+        wr_u32_raw(pa, 0x10_0000u32)
+        wr_u64_raw(buf + 70100u64, 0xDEADu64)
+        assert nt_alpc_create_port(mut st, buf + 70100u64, 0u64, pa) == STATUS_INVALID_PARAMETER
+        assert rd_u64_raw(buf + 70100u64) == 0u64
+
+        // Named ALPC listener -> cooperative connect -> accept -> datagram -> receive -> disconnect.
+        let us_p = buf + 70200u64
+        mk_write_us(us_p, buf + 70232u64, "\\RPC Control\\TestAlpc")
+        let oa_p = buf + 70300u64
+        mk_write_oa(oa_p, 0u64, us_p, OBJ_CASE_INSENSITIVE)
+        assert nt_alpc_create_port(mut st, buf + 70360u64, oa_p, 0u64) == STATUS_SUCCESS
+        let lst = rd_u64_raw(buf + 70360u64)
+        assert nt_alpc_create_port(mut st, buf + 70368u64, oa_p, 0u64) == STATUS_OBJECT_NAME_COLLISION
+        let .Ok(cid) = lpc_begin_connect(mut st, us_p, true, 1024u64, [1u8, 2u8]) else { assert false; return }
+        let creq = buf + 70400u64
+        assert nt_listen_port(mut st, lst, creq) == STATUS_SUCCESS
+        assert nt_alpc_accept_connect_port(mut st, buf + 70600u64, lst, 0u32, 0u64, 0u64, 0xBEEFu64, creq, 0u64, 1u8) == STATUS_SUCCESS
+        let srv = rd_u64_raw(buf + 70600u64)
+        let .Ok((cli, _)) = lpc_finish_connect(mut st, cid, 0u32) else { assert false; return }
+
+        // Datagram send + receive + ALPC context attribute
+        let dmsg = buf + 70700u64
+        port_guest_mem.GuestMemSys.zero(dmsg, 44u64)
+        wr_u16_raw(dmsg, 4u16)
+        wr_u16_raw(dmsg + 2u64, 44u16)
+        wr_u32_raw(dmsg + 40u64, 0xCAFE_BABEu32)
+        assert nt_alpc_send_wait_receive_port(mut st, cli, 0u32, dmsg, 0u64, 0u64, 0u64, 0u64, 0u64) == STATUS_SUCCESS
+        let rmsg = buf + 70800u64
+        wr_u64_raw(buf + 70792u64, 128u64)
+        let rattr = buf + 71000u64
+        wr_u32_raw(rattr, 0x2000_0000u32)
+        assert nt_alpc_send_wait_receive_port(mut st, srv, 0u32, 0u64, 0u64, rmsg, buf + 70792u64, rattr, 0u64) == STATUS_SUCCESS
+        assert rd_u32_raw(rmsg + 40u64) == 0xCAFE_BABEu32
+        assert rd_u64_raw(rattr + 8u64) == 0xBEEFu64
+
+        // Legacy LPC connect + DataEntry read/write + impersonate + reply + death notice
+        let us_l = buf + 71200u64
+        mk_write_us(us_l, buf + 71232u64, "\\BaseNamedObjects\\TestLpc")
+        let oa_l = buf + 71300u64
+        mk_write_oa(oa_l, 0u64, us_l, OBJ_CASE_INSENSITIVE)
+        assert nt_create_port(mut st, buf + 71360u64, oa_l, 64u32, 256u32, 0u32) == STATUS_SUCCESS
+        let llst = rd_u64_raw(buf + 71360u64)
+        let .Ok(lcid) = lpc_begin_connect(mut st, us_l, false, 0u64, [9u8]) else { assert false; return }
+        let lcreq = buf + 71400u64
+        assert nt_listen_port(mut st, llst, lcreq) == STATUS_SUCCESS
+        assert nt_accept_connect_port(mut st, buf + 71600u64, 0u64, lcreq, 1u8, 0u64, 0u64) == STATUS_SUCCESS
+        let lsrv = rd_u64_raw(buf + 71600u64)
+        assert nt_complete_connect_port(mut st, lsrv) == STATUS_SUCCESS
+        let .Ok((lcli, _)) = lpc_finish_connect(mut st, lcid, 0u32) else { assert false; return }
+
+        // Request with 1 heap DataEntry
+        let hdata = heap_alloc_bytes(mut st, 16u64, true)
+        assert hdata != 0u64
+        wr_u32_raw(hdata, 0x1122_3344u32)
+        let req = buf + 71700u64
+        port_guest_mem.GuestMemSys.zero(req, 64u64)
+        wr_u16_raw(req, 0u16)
+        wr_u16_raw(req + 2u64, 64u16)
+        wr_u16_raw(req + 6u64, 40u16)
+        wr_u32_raw(req + 40u64, 1u32)
+        wr_u64_raw(req + 48u64, hdata)
+        wr_u32_raw(req + 56u64, 4u32)
+        let .Ok(rid) = lpc_begin_request(mut st, lcli, req, true) else { assert false; return }
+        let sreq = buf + 71800u64
+        assert nt_reply_wait_receive_port_ex(mut st, lsrv, 0u64, 0u64, sreq, 0u64) == STATUS_SUCCESS
+        assert nt_read_request_data(st, lsrv, sreq, 0u32, buf + 71900u64, 4u64, buf + 71908u64) == STATUS_SUCCESS
+        assert rd_u32_raw(buf + 71900u64) == 0x1122_3344u32
+        wr_u32_raw(buf + 71900u64, 0x5566_7788u32)
+        assert nt_write_request_data(st, lsrv, sreq, 0u32, buf + 71900u64, 4u64, 0u64) == STATUS_SUCCESS
+        assert rd_u32_raw(hdata) == 0x5566_7788u32
+        assert nt_impersonate_client_of_port(st, lsrv, sreq) == STATUS_CANNOT_IMPERSONATE
+        assert nt_reply_port(mut st, lsrv, sreq) == STATUS_INVALID_PARAMETER
+        wr_u16_raw(sreq + 6u64, 0u16)
+        assert nt_reply_port(mut st, lsrv, sreq) == STATUS_SUCCESS
+        assert lpc_finish_request(mut st, rid).is_ok()
+        assert try_free_alloc(mut st, hdata)
+
+        // Thread terminate notice + disconnect
+        assert nt_register_thread_terminate_port(mut st, lcli) == STATUS_SUCCESS
+        on_thread_exit(mut st, current_tid())
+        assert nt_reply_wait_receive_port_ex(mut st, lsrv, 0u64, 0u64, sreq, 0u64) == STATUS_SUCCESS
+        assert (rd_u16_raw(sreq + 4u64) & 0xFFu16) == 6u16
+        assert nt_alpc_disconnect_port(mut st, cli, 0u32) == STATUS_SUCCESS
+        assert nt_alpc_disconnect_port(mut st, cli, 0u32) == STATUS_PORT_DISCONNECTED
+        assert try_close_handle(mut st, cli)
+        assert try_close_handle(mut st, srv)
+        assert try_close_handle(mut st, lst)
+        assert try_close_handle(mut st, lcli)
+        assert try_close_handle(mut st, lsrv)
+        assert try_close_handle(mut st, llst)
+    }
+    st.destroy()
+    mk_free(buf, buf_len)
+    }
+}
+
+test "win32_ntdll_c standalone: rtl_sync, rtl_time, user_stack, and fail-closed host ops" {
+    provide { port_guest_mem.GuestMemSys } {
+    let (buf, buf_len) = mk_alloc(2u64)
+    let st = NtdllCState.new()
+    provide { NtdllCHost.Unavailable } {
+        // SList aligned (buf + 0) and unaligned (buf + 17)
+        let ea = buf + 256u64
+        let eb = buf + 272u64
+        let ec = buf + 288u64
+        for off in [0u64, 17u64] {
+            let h = buf + off
+            rtl_initialize_slist_head(h)
+            assert rtl_first_entry_slist(h) == 0u64
+            assert rtl_interlocked_push_entry_slist(h, ea) == 0u64
+            assert rtl_interlocked_push_entry_slist(h, eb) == ea
+            assert rtl_query_depth_slist(h) == 2u16
+            assert rtl_interlocked_pop_entry_slist(h) == eb
+            wr_u64_raw(ec, eb)
+            assert rtl_interlocked_push_list_slist_ex(h, ec, eb, 2u32) == ea
+            assert rtl_query_depth_slist(h) == 3u16
+            assert rtl_interlocked_flush_slist(h) == ec
+            assert rtl_query_depth_slist(h) == 0u16
+        }
+
+        // Barrier & CS & WaitOnAddress (unaligned)
+        let bar = buf + 65u64
+        assert rtl_init_barrier(0u64, 1i32, 0i32) == STATUS_INVALID_PARAMETER
+        assert rtl_init_barrier(bar, 1i32, 0i32) == STATUS_SUCCESS
+        assert rtl_barrier(bar, 0u32) == 1u8
+        rtl_delete_barrier(bar)
+        let cs = buf + 129u64
+        port_guest_mem.GuestMemSys.zero(cs, 40u64)
+        assert rtl_set_critical_section_spin_count(cs, 23u32) == 0u32
+        assert rtl_set_critical_section_spin_count(cs, 5u32) == 23u32
+        assert rtl_is_critical_section_locked(cs) == 0i32
+        wr_u32_raw(cs + 12u64, 1u32)
+        assert rtl_is_critical_section_locked(cs) == 1i32
+        wr_u32_raw(buf + 200u64, 1u32)
+        wr_u32_raw(buf + 204u64, 2u32)
+        wr_u64_raw(buf + 208u64, 0u64)
+        assert rtl_wait_on_address(buf + 200u64, buf + 204u64, 3u64, 0u64) == STATUS_INVALID_PARAMETER
+        assert rtl_wait_on_address(buf + 200u64, buf + 204u64, 4u64, 0u64) == STATUS_SUCCESS
+        assert rtl_wait_on_address(buf + 200u64, buf + 200u64, 4u64, buf + 208u64) == STATUS_TIMEOUT
+
+        // RtlRunOnce unaligned: check-only, pending, failed, retry, done, async, mixed
+        let once = buf + 321u64
+        let ctx = buf + 337u64
+        rtl_run_once_initialize(once)
+        assert rtl_run_once_begin_initialize(once, 1u32, ctx) == STATUS_UNSUCCESSFUL
+        assert rtl_run_once_begin_initialize(once, 3u32, ctx) == STATUS_INVALID_PARAMETER
+        assert rtl_run_once_begin_initialize(once, 0u32, ctx) == STATUS_PENDING
+        assert rtl_run_once_complete(once, 4u32, 0u64) == STATUS_SUCCESS
+        assert rtl_run_once_begin_initialize(once, 0u32, ctx) == STATUS_PENDING
+        assert rtl_run_once_complete(once, 0u32, 42u64) == STATUS_INVALID_PARAMETER
+        assert rtl_run_once_complete(once, 0u32, 0x1000u64) == STATUS_SUCCESS
+        assert rtl_run_once_begin_initialize(once, 1u32, ctx) == STATUS_SUCCESS
+        assert rd_u64_raw(ctx) == 0x1000u64
+        assert rtl_run_once_complete(once, 0u32, 0x1000u64) == STATUS_UNSUCCESSFUL
+        rtl_run_once_initialize(once)
+        assert rtl_run_once_begin_initialize(once, 2u32, 0u64) == STATUS_PENDING
+        assert rtl_run_once_begin_initialize(once, 0u32, 0u64) == STATUS_INVALID_PARAMETER
+        assert rtl_run_once_complete(once, 0u32, 0x1000u64) == STATUS_INVALID_PARAMETER
+        assert rtl_run_once_complete(once, 2u32, 0x1000u64) == STATUS_SUCCESS
+
+        // rtl_time unaligned epochs, leap day, negative, elapsed, cutover
+        let tv = buf + 401u64
+        let sv = buf + 417u64
+        wr_u8_raw(buf + 400u64, 0xA5u8)
+        wr_u8_raw(buf + 409u64, 0xA5u8)
+        rtl_seconds_since_1970_to_time(0u32, tv)
+        assert rd_u64_raw(tv) == 116_444_736_000_000_000u64
+        assert rtl_time_to_seconds_since_1980(tv, sv) == 0u8
+        rtl_seconds_since_1980_to_time(0u32, tv)
+        assert rtl_time_to_seconds_since_1970(tv, sv) == 1u8
+        assert rd_u32_raw(sv) == 315_532_800u32
+        assert rd_u8_raw(buf + 400u64) == 0xA5u8 && rd_u8_raw(buf + 409u64) == 0xA5u8
+
+        let tf = buf + 433u64
+        wr_u16_raw(tf + 0u64, 2000u16)
+        wr_u16_raw(tf + 2u64, 2u16)
+        wr_u16_raw(tf + 4u64, 29u16)
+        wr_u16_raw(tf + 6u64, 23u16)
+        wr_u16_raw(tf + 8u64, 59u16)
+        wr_u16_raw(tf + 10u64, 59u16)
+        wr_u16_raw(tf + 12u64, 999u16)
+        wr_u16_raw(tf + 14u64, 0xFFFFu16)
+        assert rtl_time_fields_to_time(tf, tv) == 1u8
+        rtl_time_to_time_fields(tv, tf)
+        assert rd_u16_raw(tf + 14u64) == 2u16
+        wr_u16_raw(tf + 0u64, 1900u16)
+        assert rtl_time_fields_to_time(tf, tv) == 0u8
+
+        // Negative RtlTimeToTimeFields keeps signed sub-day components
+        wr_u64_raw(tv, std.u64.wrapping_neg(10_000_000u64))
+        rtl_time_to_time_fields(tv, tf)
+        assert rd_u16_raw(tf + 0u64) == 1601u16 && rd_u16_raw(tf + 10u64) == 0xFFFFu16
+
+        // Cutover: 2nd Sunday of March 02:03:04.567 (2024-03-10 -> 2025-03-09)
+        wr_u16_raw(tf + 0u64, 0u16)
+        wr_u16_raw(tf + 2u64, 3u16)
+        wr_u16_raw(tf + 4u64, 2u16)
+        wr_u16_raw(tf + 6u64, 2u16)
+        wr_u16_raw(tf + 8u64, 3u16)
+        wr_u16_raw(tf + 10u64, 4u16)
+        wr_u16_raw(tf + 12u64, 567u16)
+        wr_u16_raw(tf + 14u64, 0u16)
+        let mar2024: u64 = 133_545_097_845_670_000u64
+        wr_u64_raw(tv, mar2024 + 1u64)
+        assert rtl_cutover_time_to_system_time(tf, buf + 464u64, tv, 1u8) == 1u8
+        assert rd_u64_raw(buf + 464u64) == mar2024
+        assert rtl_cutover_time_to_system_time(tf, buf + 464u64, tv, 0u8) == 1u8
+        assert rd_u64_raw(buf + 464u64) == 133_859_593_845_670_000u64
+
+        // Elapsed preserves weekday (offset 14)
+        wr_u16_raw(tf + 14u64, 15u16)
+        wr_u64_raw(tv, 90_061u64 * 10_000_000u64 + 7_650_123u64)
+        rtl_time_to_elapsed_time_fields(tv, tf)
+        assert rd_u16_raw(tf + 4u64) == 1u16 && rd_u16_raw(tf + 12u64) == 765u16 && rd_u16_raw(tf + 14u64) == 15u16
+
+        // RtlCreateUserStack / RtlFreeUserStack
+        let iteb = buf + 512u64
+        assert rtl_create_user_stack(mut st, 0u64, 0u64, 25u32, 0x1000u64, 0x1_0000u64, iteb) == STATUS_INVALID_PARAMETER_3
+        assert rtl_create_user_stack(mut st, 0x4000u64, 0x10_0000u64, 0u32, 0x1000u64, 0x1_0000u64, iteb) == STATUS_SUCCESS
+        let s_base = rd_u64_raw(iteb + 16u64)
+        let s_limit = rd_u64_raw(iteb + 24u64)
+        let s_dealloc = rd_u64_raw(iteb + 32u64)
+        assert s_dealloc != 0u64 && s_base - s_limit == 0x4000u64 && s_base - s_dealloc == 0x10_0000u64
+        wr_u64_raw(s_limit, 0xABCDu64)
+        assert rd_u64_raw(s_limit) == 0xABCDu64
+        rtl_free_user_stack(mut st, s_dealloc)
+
+        // Fail-closed under NtdllCHost.Unavailable
+        assert nt_allocate_uuids(buf + 600u64, buf + 608u64, buf + 612u64, buf + 616u64) == STATUS_UNSUCCESSFUL
+        assert nt_create_job_object(st, buf + 632u64, 0x001F_003Fu32, 0u64) == STATUS_NOT_SUPPORTED
+        assert nt_lock_file(st, 0x999u64, 0u64, 0u64, 0u64, buf + 640u64, buf + 656u64, buf + 664u64, 0u64, 1u8, 1u8) == STATUS_INVALID_HANDLE
+        assert rtl_query_unbiased_interrupt_time(buf + 672u64) == 0u8
+        assert rtl_system_time_to_local_time(tv, buf + 680u64) == STATUS_NOT_SUPPORTED
+        assert rtl_query_time_zone_information(buf + 688u64) == STATUS_NOT_SUPPORTED
+        assert rtl_is_normalized_string(1u32, buf + 700u64, 1i32, buf + 704u64) == STATUS_NOT_SUPPORTED
+        wr_u16_raw(buf + 700u64, 65u16)
+        wr_u32_raw(buf + 704u64, 8u32)
+        assert rtl_idn_convert(0u32, 0u32, buf + 700u64, 1i32, buf + 720u64, buf + 704u64) == STATUS_NOT_SUPPORTED
+        assert nt_create_thread(st, buf + 736u64, 0x001F_FFFFu32, 0u64, CURRENT_PROCESS_HANDLE, 0u64, buf + 1024u64, buf + 800u64, 0u8) == STATUS_INVALID_PARAMETER
+        assert rtl_initialize_rxact(mut st, 0x999u64, 0u8, buf + 744u64) == STATUS_NOT_SUPPORTED
+    }
+    st.destroy()
+    mk_free(buf, buf_len)
+    }
+}

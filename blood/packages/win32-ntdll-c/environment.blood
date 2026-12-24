@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/{environment,parameters}.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{env.c,tests/env.c} and
+// include/winternl.h.
+// Copyright (C) 1996, 1998 Alexandre Julliard, 2003 Eric Pouech and the Wine project.
+
+/// Private/process environment blocks (8 exports: `RtlCreateEnvironment`,
+/// `RtlDestroyEnvironment`, `RtlExpandEnvironmentStrings`,
+/// `RtlExpandEnvironmentStrings_U`, `RtlQueryEnvironmentVariable`,
+/// `RtlQueryEnvironmentVariable_U`, `RtlSetCurrentEnvironment`,
+/// `RtlSetEnvironmentVariable`) and caller-owned `RTL_USER_PROCESS_PARAMETERS`
+/// / PEB fast lock (7 exports: `RtlAcquirePebLock`, `RtlReleasePebLock`,
+/// `RtlCreateProcessParameters`, `RtlCreateProcessParametersEx`,
+/// `RtlDestroyProcessParameters`, `RtlNormalizeProcessParams`,
+/// `RtlDeNormalizeProcessParams`).
+namespace win32_ntdll_c
+
+priv const ENV_EQ: u16 = 61u16
+priv const ENV_PCT: u16 = 37u16
+
+priv fn env_get_vars(st: NtdllCState) -> Vec<EnvPair> needs { NtdllCHost } {
+    if NtdllCHost.env_vars() is .Some(v) {
+        return v
+    }
+    if st.local_env_initialized {
+        let out: Vec<EnvPair> = Vec.with_capacity(st.local_env.len())
+        for p in st.local_env {
+            out.push(EnvPair { name: p.name.clone(), value: p.value.clone() })
+        }
+        return out
+    }
+    []
+}
+
+priv fn env_process_block_units(st: NtdllCState) -> Vec<u16> needs { NtdllCHost } {
+    let vars = env_get_vars(st)
+    let data: Vec<u16> = []
+    for p in vars {
+        for u in encode_utf16_units(p.name) { data.push(u) }
+        data.push(ENV_EQ)
+        for u in encode_utf16_units(p.value) { data.push(u) }
+        data.push(0u16)
+    }
+    data.push(0u16)
+    data
+}
+
+priv fn env_row_matches(st: NtdllCState, row: [u16], key: [u16]) -> bool needs { NtdllCHost } {
+    let klen = key.len()
+    if klen == 0u64 || row.len() <= klen || row[klen] != ENV_EQ { return false }
+    for i in 1u64..klen {
+        if key[i] == ENV_EQ { return false }
+    }
+    for i in 0u64..klen {
+        if upcase_unit_any(st, row[i]) != upcase_unit_any(st, key[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn env_find_value_in_units(st: NtdllCState, block: [u16], key: [u16]) -> Option<Vec<u16>> needs { NtdllCHost } {
+    if key.is_empty() { return .None }
+    let pos: u64 = 0u64
+    let n = block.len()
+    while pos < n && block[pos] != 0u16 {
+        let start = pos
+        while pos < n && block[pos] != 0u16 && (pos - start) < DEFAULT_MAX_STR_LEN {
+            pos += 1u64
+        }
+        let rlen = pos - start
+        if rlen == DEFAULT_MAX_STR_LEN { return .None }
+        let row: Vec<u16> = Vec.with_capacity(rlen)
+        for i in start..pos { row.push(block[i]) }
+        if env_row_matches(st, row.view_of(), key) {
+            let val: Vec<u16> = []
+            for i in (key.len() + 1u64)..rlen { val.push(row[i]) }
+            return .Some(move val)
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn env_find_value(st: NtdllCState, env_va: u64, key: [u16]) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if key.is_empty() { return .None }
+    if env_va == 0u64 {
+        let snap = env_process_block_units(st)
+        return env_find_value_in_units(st, snap.view_of(), key)
+    }
+    let cur = env_va
+    while true {
+        let .Some(first) = rd_u16_checked(cur) else { return .None }
+        if first == 0u16 { return .None }
+        let row = rd_wide_z_trunc(cur, DEFAULT_MAX_STR_LEN)
+        if row.len() == DEFAULT_MAX_STR_LEN { return .None }
+        if env_row_matches(st, row.view_of(), key) {
+            let val: Vec<u16> = []
+            for i in (key.len() + 1u64)..row.len() { val.push(row[i]) }
+            return .Some(move val)
+        }
+        let .Some(next) = checked_add64(cur, (row.len() + 1u64) * 2u64) else { return .None }
+        cur = next
+    }
+    .None
+}
+
+priv fn env_read_counted_u16(desc_va: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if desc_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(d) = rd_unicode_desc(desc_va) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if (d.len & 1u16) != 0u16 || (d.len != 0u16 && d.buf == 0u64) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let .Some(units) = rd_wide_units(d.buf, (d.len / 2u16).to_u64()) else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(move units)
+}
+
+pub fn rtl_create_environment(mut st: NtdllCState, inherit: u8, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let data: Vec<u16> = if inherit != 0u8 {
+        env_process_block_units(st)
+    } else {
+        [0u16]
+    }
+    let byte_len = data.len() * 2u64
+    let p = heap_alloc_bytes(mut st, byte_len, false)
+    if !wr_u64_checked(out_va, p) {
+        if p != 0u64 { let _ = heap_free_bytes(mut st, p) }
+        return STATUS_ACCESS_VIOLATION
+    }
+    if p == 0u64 { return STATUS_NO_MEMORY }
+    let raw = u16_slice_to_le_bytes(data.view_of())
+    wr_bytes_raw(p, raw.view_of())
+    STATUS_SUCCESS
+}
+
+pub fn rtl_destroy_environment(mut st: NtdllCState, env_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if env_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if env_va == st.active_env_va {
+        st.active_env_va = 0u64
+        st.active_env_size = 0u64
+    }
+    let _ = st.owned_envs.remove(env_va)
+    if heap_free_bytes(mut st, env_va) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+}
+
+priv fn env_decode_block(block_va: u64, bytes: u64) -> Option<Vec<EnvPair>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if bytes < 2u64 || !probe_read(block_va, bytes) { return .None }
+    let units = bytes / 2u64
+    let vars: Vec<EnvPair> = []
+    let pos: u64 = 0u64
+    while pos < units {
+        let start = pos
+        while pos < units && rd_u16_raw(block_va + pos * 2u64) != 0u16 {
+            pos += 1u64
+        }
+        if pos == units { return .None }
+        if pos == start { return .Some(move vars) }
+        let rlen = pos - start
+        let row = rd_wide_units(block_va + start * 2u64, rlen) ?? []
+        if row.len() != rlen || rlen < 2u64 { return .None }
+        let sep_opt: Option<u64> = .None
+        for i in 1u64..rlen {
+            if row[i] == ENV_EQ {
+                sep_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(sep) = sep_opt else { return .None }
+        let nm_u: Vec<u16> = []
+        for i in 0u64..sep { nm_u.push(row[i]) }
+        let vl_u: Vec<u16> = []
+        for i in (sep + 1u64)..rlen { vl_u.push(row[i]) }
+        let .Some(name) = decode_utf16_units_strict(nm_u.view_of()) else { return .None }
+        let .Some(value) = decode_utf16_units_strict(vl_u.view_of()) else { return .None }
+        vars.push(EnvPair { name: move name, value: move value })
+        pos += 1u64
+    }
+    .None
+}
+
+pub fn rtl_set_current_environment(mut st: NtdllCState, new_va: u64, old_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(bytes) = heap_size_in_process(st, new_va) else { return }
+    if old_va != 0u64 {
+        let overlaps = old_va < sat_add64(new_va, bytes) && sat_add64(old_va, 8u64) > new_va
+        if !probe_write(old_va, 8u64) || overlaps { return }
+    }
+    let .Some(vars) = env_decode_block(new_va, bytes) else { return }
+    let prev = st.active_env_va
+    if prev == 0u64 && old_va != 0u64 {
+        // Synthesize a snapshot of the previous process environment if none was tracked yet.
+        let snap = env_process_block_units(st)
+        let sz = snap.len() * 2u64
+        let p = heap_alloc_bytes(mut st, sz, false)
+        if p == 0u64 { return }
+        let raw = u16_slice_to_le_bytes(snap.view_of())
+        wr_bytes_raw(p, raw.view_of())
+        prev = p
+    }
+    if old_va != 0u64 {
+        wr_u64_raw(old_va, prev)
+    } else if prev != 0u64 && prev != new_va {
+        let _ = heap_free_bytes(mut st, prev)
+    }
+    st.active_env_va = new_va
+    st.active_env_size = bytes
+    st.owned_envs.insert(new_va, bytes)
+    st.local_env = move vars
+    st.local_env_initialized = true
+}
+
+pub fn rtl_set_environment_variable(
+    mut st: NtdllCState,
+    env_ptr_va: u64,
+    name_va: u64,
+    value_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if name_va == 0u64 { return STATUS_INVALID_PARAMETER_1 }
+    let key = match env_read_counted_u16(name_va) {
+        .Ok(k) => k
+        .Err(_) => return STATUS_INVALID_PARAMETER_1
+    }
+    if key.is_empty() { return STATUS_INVALID_PARAMETER_1 }
+    for i in 0u64..key.len() {
+        if key[i] == 0u16 { return STATUS_INVALID_PARAMETER }
+        if i >= 1u64 && key[i] == ENV_EQ { return STATUS_INVALID_PARAMETER }
+    }
+    let val_opt: Option<Vec<u16>> = if value_va == 0u64 {
+        .None
+    } else {
+        match env_read_counted_u16(value_va) {
+            .Ok(v) => {
+                for u in v {
+                    if u == 0u16 { return STATUS_INVALID_PARAMETER }
+                }
+                .Some(move v)
+            }
+            .Err(_) => return STATUS_INVALID_PARAMETER
+        }
+    }
+    if env_ptr_va == 0u64 {
+        let .Some(nm) = decode_utf16_units_strict(key.view_of()) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        let vl_str: Option<str> = match val_opt {
+            .None => .None
+            .Some(v) => match decode_utf16_units_strict(v.view_of()) {
+                .Some(s) => .Some(move s)
+                .None => return STATUS_INVALID_PARAMETER
+            }
+        }
+        if NtdllCHost.set_env_var(nm, vl_str) is .Some(ok) {
+            return if ok { STATUS_SUCCESS } else { STATUS_NO_MEMORY }
+        }
+        // Maintain local fallback environment map when host env is unavailable.
+        let vl_copy: Option<str> = match value_va {
+            0u64 => .None
+            _ => match env_read_counted_u16(value_va) {
+                .Ok(v) => decode_utf16_units_strict(v.view_of())
+                .Err(_) => .None
+            }
+        }
+        st.local_env_initialized = true
+        let found_idx: Option<u64> = .None
+        for i in 0u64..st.local_env.len() {
+            if eq_ascii_icase(st.local_env[i].name, nm) {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match vl_copy {
+            .Some(val) => match found_idx {
+                .Some(idx) => st.local_env[idx] = EnvPair { name: nm.clone(), value: move val }
+                .None => st.local_env.push(EnvPair { name: nm.clone(), value: move val })
+            }
+            .None => match found_idx {
+                .Some(idx) => {
+                    let next: Vec<EnvPair> = []
+                    for i in 0u64..st.local_env.len() {
+                        if i != idx {
+                            next.push(EnvPair {
+                                name: st.local_env[i].name.clone()
+                                value: st.local_env[i].value.clone()
+                            })
+                        }
+                    }
+                    st.local_env = move next
+                }
+                .None => {}
+            }
+        }
+        return STATUS_SUCCESS
+    }
+    let .Some(block_va) = rd_u64_checked(env_ptr_va) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(bytes) = heap_size_bytes(st, block_va) else { return STATUS_INVALID_PARAMETER }
+    let units = bytes / 2u64
+    let start: u64 = 0u64
+    let replaced: Option<u64> = .None
+    let rows: Vec<u16> = []
+    while true {
+        let first = start
+        while start < units && rd_u16_raw(block_va + start * 2u64) != 0u16 {
+            start += 1u64
+        }
+        if start == units { return STATUS_INVALID_PARAMETER }
+        if start == first { break }
+        let row = rd_wide_units(block_va + first * 2u64, start - first) ?? []
+        if replaced.is_none() && env_row_matches(st, row.view_of(), key.view_of()) {
+            replaced = .Some(rows.len())
+        } else {
+            for u in row { rows.push(u) }
+            rows.push(0u16)
+        }
+        start += 1u64
+    }
+    let final_rows: Vec<u16> = if val_opt is .Some(val) {
+        let ins = replaced ?? rows.len()
+        let merged: Vec<u16> = []
+        for i in 0u64..ins { merged.push(rows[i]) }
+        for u in key { merged.push(u) }
+        merged.push(ENV_EQ)
+        for u in val { merged.push(u) }
+        merged.push(0u16)
+        for i in ins..rows.len() { merged.push(rows[i]) }
+        merged
+    } else {
+        if replaced.is_none() { return STATUS_SUCCESS }
+        move rows
+    }
+    final_rows.push(0u16)
+    let dest = if final_rows.len() > units {
+        let np = heap_realloc_bytes(mut st, block_va, final_rows.len() * 2u64, false)
+        if np == 0u64 { return STATUS_NO_MEMORY }
+        wr_u64_raw(env_ptr_va, np)
+        np
+    } else {
+        block_va
+    }
+    let raw = u16_slice_to_le_bytes(final_rows.view_of())
+    wr_bytes_raw(dest, raw.view_of())
+    STATUS_SUCCESS
+}
+
+priv fn env_write_u16_value(value: [u16], out_va: u64, cap: u64) needs { port_guest_mem.GuestMemSys } {
+    if !value.is_empty() {
+        let raw = u16_slice_to_le_bytes(value)
+        wr_bytes_raw(out_va, raw.view_of())
+    }
+    if cap > value.len() {
+        wr_u16_raw(out_va + value.len() * 2u64, 0u16)
+    }
+}
+
+pub fn rtl_query_environment_variable(
+    st: NtdllCState,
+    env_va: u64,
+    name_va: u64,
+    name_len: u64,
+    value_va: u64,
+    cap: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let max_units: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+    if len_va == 0u64
+        || (name_va == 0u64 && name_len != 0u64)
+        || (cap != 0u64 && value_va == 0u64)
+        || name_len > max_units
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if name_len == 0u64 { return STATUS_VARIABLE_NOT_FOUND }
+    let .Some(key) = rd_wide_units(name_va, name_len) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(found) = env_find_value(st, env_va, key.view_of()) else {
+        wr_u64_raw(len_va, 0u64)
+        return STATUS_VARIABLE_NOT_FOUND
+    }
+    if cap < found.len() {
+        wr_u64_raw(len_va, found.len() + 1u64)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    env_write_u16_value(found.view_of(), value_va, cap)
+    wr_u64_raw(len_va, found.len())
+    STATUS_SUCCESS
+}
+
+pub fn rtl_query_environment_variable_u(
+    st: NtdllCState,
+    env_va: u64,
+    name_va: u64,
+    value_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if value_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let key = match env_read_counted_u16(name_va) {
+        .Ok(k) => k
+        .Err(_) => return STATUS_INVALID_PARAMETER
+    }
+    let .Some(out) = rd_unicode_desc(value_va) else { return STATUS_ACCESS_VIOLATION }
+    wr_u16_raw(value_va, 0u16)
+    let .Some(found) = env_find_value(st, env_va, key.view_of()) else {
+        return STATUS_VARIABLE_NOT_FOUND
+    }
+    let req_bytes = found.len() * 2u64
+    if req_bytes > 0xFFFFu64 { return STATUS_BUFFER_TOO_SMALL }
+    let req16 = req_bytes.to_u16()
+    wr_u16_raw(value_va, req16)
+    if req16 > out.max { return STATUS_BUFFER_TOO_SMALL }
+    if out.max != 0u16 && out.buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    env_write_u16_value(found.view_of(), out.buf, (out.max / 2u16).to_u64())
+    STATUS_SUCCESS
+}
+
+/// Core UTF-16 environment expansion (also reused by `RtlQueryRegistryValues`).
+pub fn env_expand_units(
+    st: NtdllCState,
+    env_va: u64,
+    input: [u16],
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let out: Vec<u16> = []
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos < n {
+        if input[pos] == ENV_PCT {
+            let close: Option<u64> = .None
+            for j in (pos + 1u64)..n {
+                if input[j] == ENV_PCT {
+                    close = .Some(j)
+                    break
+                }
+            }
+            if close is .Some(end) {
+                let key: Vec<u16> = []
+                for j in (pos + 1u64)..end { key.push(input[j]) }
+                if env_find_value(st, env_va, key.view_of()) is .Some(rep) {
+                    for u in rep { out.push(u) }
+                } else {
+                    for j in pos..(end + 1u64) { out.push(input[j]) }
+                }
+                pos = end + 1u64
+                continue
+            }
+        }
+        out.push(input[pos])
+        pos += 1u64
+    }
+    .Ok(move out)
+}
+
+pub fn rtl_expand_environment_strings(
+    st: NtdllCState,
+    env_va: u64,
+    src_va: u64,
+    src_len: u64,
+    dst_va: u64,
+    cap: u64,
+    required_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let max_units: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+    if (src_va == 0u64 && src_len != 0u64) || src_len > max_units {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(input) = rd_wide_units(src_va, src_len) else { return STATUS_ACCESS_VIOLATION }
+    let pos: u64 = 0u64
+    let n = input.len()
+    let total: u64 = 1u64
+    let written: u64 = 0u64
+    let available: u64 = cap
+    while pos < n {
+        let rep_opt: Option<Vec<u16>> = .None
+        let consume: u64 = 0u64
+        if input[pos] == ENV_PCT {
+            let close: Option<u64> = .None
+            for j in (pos + 1u64)..n {
+                if input[j] == ENV_PCT {
+                    close = .Some(j)
+                    break
+                }
+            }
+            if close is .Some(end) {
+                let key: Vec<u16> = []
+                for j in (pos + 1u64)..end { key.push(input[j]) }
+                rep_opt = env_find_value(st, env_va, key.view_of())
+                consume = (end + 1u64) - pos
+            } else {
+                consume = n - pos
+            }
+        } else {
+            let next_pct = n
+            for j in pos..n {
+                if input[j] == ENV_PCT {
+                    next_pct = j
+                    break
+                }
+            }
+            consume = next_pct - pos
+        }
+        let is_rep = rep_opt.is_some()
+        let part_len = if rep_opt is .Some(r) { r.len() } else { consume }
+        let .Some(next_total) = checked_add64(total, part_len) else {
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        total = next_total
+        if available != 0u64 && dst_va != 0u64 {
+            let copy_n = if is_rep && part_len >= available {
+                0u64
+            } else {
+                let lim = available - 1u64
+                if part_len < lim { part_len } else { lim }
+            }
+            if copy_n != 0u64 {
+                if rep_opt is .Some(r) {
+                    for k in 0u64..copy_n {
+                        wr_u16_raw(dst_va + (written + k) * 2u64, r[k])
+                    }
+                } else {
+                    for k in 0u64..copy_n {
+                        wr_u16_raw(dst_va + (written + k) * 2u64, input[pos + k])
+                    }
+                }
+                written += copy_n
+            }
+            if is_rep {
+                wr_u16_raw(dst_va + written * 2u64, 0u16)
+            }
+            available = sat_sub64(available, part_len)
+        }
+        pos += consume
+    }
+    if required_va != 0u64 {
+        wr_u64_raw(required_va, total)
+    }
+    if cap < total || dst_va == 0u64 {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    wr_u16_raw(dst_va + written * 2u64, 0u16)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_expand_environment_strings_u(
+    st: NtdllCState,
+    env_va: u64,
+    src_va: u64,
+    dst_va: u64,
+    required_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if src_va == 0u64 || dst_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(input) = rd_unicode_desc(src_va) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(output) = rd_unicode_desc(dst_va) else { return STATUS_ACCESS_VIOLATION }
+    let .Some(units) = rd_wide_units(input.buf, (input.len / 2u16).to_u64()) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let cap = (output.max / 2u16).to_u64()
+    let pos: u64 = 0u64
+    let n = units.len()
+    let total: u64 = 1u64
+    let written: u64 = 0u64
+    let available: u64 = cap
+    while pos < n {
+        let rep_opt: Option<Vec<u16>> = .None
+        let consume: u64 = 0u64
+        if units[pos] == ENV_PCT {
+            let close: Option<u64> = .None
+            for j in (pos + 1u64)..n {
+                if units[j] == ENV_PCT {
+                    close = .Some(j)
+                    break
+                }
+            }
+            if close is .Some(end) {
+                let key: Vec<u16> = []
+                for j in (pos + 1u64)..end { key.push(units[j]) }
+                rep_opt = env_find_value(st, env_va, key.view_of())
+                consume = (end + 1u64) - pos
+            } else {
+                consume = n - pos
+            }
+        } else {
+            let next_pct = n
+            for j in pos..n {
+                if units[j] == ENV_PCT {
+                    next_pct = j
+                    break
+                }
+            }
+            consume = next_pct - pos
+        }
+        let is_rep = rep_opt.is_some()
+        let part_len = if rep_opt is .Some(r) { r.len() } else { consume }
+        let .Some(next_total) = checked_add64(total, part_len) else {
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        total = next_total
+        if available != 0u64 && output.buf != 0u64 {
+            let copy_n = if is_rep && part_len >= available {
+                0u64
+            } else {
+                let lim = available - 1u64
+                if part_len < lim { part_len } else { lim }
+            }
+            if copy_n != 0u64 {
+                if rep_opt is .Some(r) {
+                    for k in 0u64..copy_n {
+                        wr_u16_raw(output.buf + (written + k) * 2u64, r[k])
+                    }
+                } else {
+                    for k in 0u64..copy_n {
+                        wr_u16_raw(output.buf + (written + k) * 2u64, units[pos + k])
+                    }
+                }
+                written += copy_n
+            }
+            if is_rep {
+                wr_u16_raw(output.buf + written * 2u64, 0u16)
+            }
+            available = sat_sub64(available, part_len)
+        }
+        pos += consume
+    }
+    if required_va != 0u64 {
+        let req_bytes = checked_mul64(total, 2u64) ?? std.u64.MAX
+        let req32 = if req_bytes > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { req_bytes.to_u32() }
+        wr_u32_raw(required_va, req32)
+    }
+    if cap < total || output.buf == 0u64 {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    wr_u16_raw(output.buf + written * 2u64, 0u16)
+    wr_u16_raw(dst_va, ((total - 1u64) * 2u64).to_u16())
+    STATUS_SUCCESS
+}

@@ -1,0 +1,977 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ntdll/{registry,sync_objects,user_security,
+// user_process,alpc_attributes}.rs (Wine 12.0-rc2 dlls/ntdll/, Copyright
+// 1996-1998 Marcus Meissner, 1999 Juergen Schmied, 1999-2004 Alexandre
+// Julliard, 2003 CodeWeavers Inc., 2005 Ivan Leo Puoti and Laurent Pinchart,
+// 2026 Zhiyi Zhang for CodeWeavers).
+
+/// Checked arithmetic, unaligned-safe `port_guest_mem` (`align 1`) memory
+/// accessors, UTF-16/ASCII string helpers, `UNICODE_STRING` / `OBJECT_ATTRIBUTES`
+/// / `IO_STATUS_BLOCK` codecs, lazy fallback `GuestHeap` management, Win32-to-
+/// `NTSTATUS` error translation, and `ALPC_MESSAGE_ATTRIBUTES` sizing.
+namespace win32_ntdll_c
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 32768u64
+pub const MAX_GUEST_USER_ADDR: u64 = 0x0000_7FFF_FFFF_0000u64
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & return-value encoding
+// ---------------------------------------------------------------------------
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+pub fn align_up32(val: u32, align: u32) -> Option<u32> {
+    (try port_bytes.align_up_u32(val, align)).ok()
+}
+
+pub fn align_up4(val: u64) -> Option<u64> {
+    align_up64(val, 4u64)
+}
+
+pub fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+pub fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn is_pow2_u64(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+pub fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+pub fn ret_u32(v: u32) -> u64 { v.to_u64() }
+pub fn ret_i32(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn ret_u16(v: u16) -> u64 { v.to_u64() }
+pub fn ret_u8(v: u8) -> u64 { v.to_u64() }
+
+pub fn nt_is_success_or_info(status: u32) -> bool {
+    (status & 0x8000_0000u32) == 0u32
+}
+
+pub fn nt_is_error(status: u32) -> bool {
+    (status & 0x8000_0000u32) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// LastError & TEB/PEB (reuses win32_rt_base TLS slots 0 & 3 — zero new slots)
+// ---------------------------------------------------------------------------
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn current_teb_va() -> u64 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_teb()
+}
+
+pub fn current_peb_va() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb = current_teb_va()
+    if teb == 0u64 { return 0u64 }
+    let .Some(addr) = checked_add64(teb, win32_abi_core.TEB_PEB) else { return 0u64 }
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+pub fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let teb = current_teb_va()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(addr) {
+            let tid = port_guest_mem.GuestMemSys.rd_u64(addr)
+            if tid != 0u64 { return tid }
+        }
+    }
+    let h = NtdllCHost.current_thread_id()
+    if h != 0u64 { h } else { 1u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory probing & reads/writes (`align 1`)
+// ---------------------------------------------------------------------------
+
+pub fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    addr != 0u64 && checked_add64(addr, len).is_some()
+}
+
+pub fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { NtdllCHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    match NtdllCHost.is_accessible(addr, len, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+pub fn probe_read(addr: u64, len: u64) -> bool needs { NtdllCHost } {
+    guest_accessible(addr, len, false)
+}
+
+pub fn probe_write(addr: u64, len: u64) -> bool needs { NtdllCHost } {
+    guest_accessible(addr, len, true)
+}
+
+pub fn rd_u8_raw(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+
+pub fn rd_u16_raw(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+
+pub fn rd_u32_raw(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+
+pub fn rd_u64_raw(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+pub fn wr_u8_raw(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+
+pub fn wr_u16_raw(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+
+pub fn wr_u32_raw(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+
+pub fn wr_u64_raw(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+
+pub fn rd_u16_checked(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_read(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn rd_u32_checked(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_read(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn rd_i32_checked(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if rd_u32_checked(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn rd_u64_checked(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_read(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn rd_i64_checked(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if rd_u64_checked(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn wr_u8_checked(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(addr, 1u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn wr_u16_checked(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn wr_u32_checked(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn wr_u64_checked(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !probe_write(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn wr_i64_checked(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    wr_u64_checked(addr, v.cast_unsigned())
+}
+
+pub fn rd_bytes_checked(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if len == 0u64 { return .Some([]) }
+    if !probe_read(addr, len) { return .None }
+    let buf = std.bytes.Bytes.zeroed(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.slice_mut(0u64, len), len)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn wr_bytes_checked(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !probe_write(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+pub fn wr_bytes_raw(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+}
+
+pub fn wr_zero_checked(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if len == 0u64 { return true }
+    if !probe_write(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+pub fn zero_vec(len: u64) -> Vec<u8> {
+    if len == 0u64 { return [] }
+    std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(len))
+}
+
+// ---------------------------------------------------------------------------
+// Slice/Vec little-endian helpers
+// ---------------------------------------------------------------------------
+
+pub fn sl_u16_le(b: [u8], off: u64) -> u16 {
+    let lo = b[off].to_u16()
+    let hi = b[off + 1u64].to_u16()
+    lo | (hi << 8u16)
+}
+
+pub fn sl_u32_le(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn sl_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = sl_u32_le(b, off).to_u64()
+    let hi = sl_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn vec_put_u16_le(mut v: Vec<u8>, off: u64, val: u16) {
+    v[off] = (val & 0xFFu16).to_u8()
+    v[off + 1u64] = (val >> 8u16).to_u8()
+}
+
+pub fn vec_put_u32_le(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off] = (val & 0xFFu32).to_u8()
+    v[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn vec_put_u64_le(mut v: Vec<u8>, off: u64, val: u64) {
+    vec_put_u32_le(mut v, off, (val & 0xFFFF_FFFFu64).to_u32())
+    vec_put_u32_le(mut v, off + 4u64, (val >> 32u64).to_u32())
+}
+
+pub fn vec_push_u16_le(mut v: Vec<u8>, val: u16) {
+    v.push((val & 0xFFu16).to_u8())
+    v.push((val >> 8u16).to_u8())
+}
+
+pub fn vec_push_u32_le(mut v: Vec<u8>, val: u32) {
+    v.push((val & 0xFFu32).to_u8())
+    v.push(((val >> 8u32) & 0xFFu32).to_u8())
+    v.push(((val >> 16u32) & 0xFFu32).to_u8())
+    v.push(((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn vec_push_u64_le(mut v: Vec<u8>, val: u64) {
+    vec_push_u32_le(mut v, (val & 0xFFFF_FFFFu64).to_u32())
+    vec_push_u32_le(mut v, (val >> 32u64).to_u32())
+}
+
+pub fn vec_extend_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for b in src { dst.push(b) }
+}
+
+pub fn vec_copy_at(mut dst: Vec<u8>, off: u64, src: [u8]) {
+    let n = src.len()
+    for i in 0u64..n {
+        dst[off + i] = src[i]
+    }
+}
+
+pub fn u16_slice_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity(units.len() * 2u64)
+    for u in units {
+        vec_push_u16_le(mut out, u)
+    }
+    out
+}
+
+pub fn le_bytes_to_u16_vec(bytes: [u8]) -> Vec<u16> {
+    let n = bytes.len() / 2u64
+    let out = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(sl_u16_le(bytes, i * 2u64))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// String / UTF-16 / ASCII helpers
+// ---------------------------------------------------------------------------
+
+pub fn ascii_upper_u8(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn upcase_u16_basic(u: u16) -> u16 {
+    if u >= 97u16 && u <= 122u16 { u - 32u16 } else { u }
+}
+
+pub fn eq_ascii_icase(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0u64..n {
+        if ascii_upper_u8(a.byte(i)) != ascii_upper_u8(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn str_to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        b.push_byte(ascii_upper_u8(s.byte(i)))
+    }
+    (try std.bytes.Bytes.into_str(move b)).ok() ?? s.clone()
+}
+
+pub fn str_starts_with_icase(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_upper_u8(s.byte(i)) != ascii_upper_u8(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn str_contains_byte(s: str, needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+pub fn str_trim_end_backslash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 92u8 {
+        end -= 1u64
+    }
+    if end == s.len() { s.clone() } else { str_slice_copy(s, 0u64, end) }
+}
+
+pub fn str_slice_copy(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    (try std.bytes.Bytes.into_str(move b)).ok() ?? ""
+}
+
+pub fn str_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn str_concat(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+pub fn decode_utf16le_strict(bytes: [u8]) -> Option<str> {
+    if (bytes.len() & 1u64) != 0u64 { return .None }
+    (try win32_rt_base.utf16le_to_utf8(bytes)).ok()
+}
+
+pub fn decode_utf16_units_strict(units: [u16]) -> Option<str> {
+    let raw = u16_slice_to_le_bytes(units)
+    decode_utf16le_strict(raw.view_of())
+}
+
+pub fn encode_utf16le(s: str) -> Vec<u8> {
+    win32_rt_base.utf8_to_utf16le(s)
+}
+
+pub fn encode_utf16le_z(s: str) -> Vec<u8> {
+    win32_rt_base.utf8_to_utf16le_z(s)
+}
+
+pub fn encode_utf16_units(s: str) -> Vec<u16> {
+    win32_rt_base.utf8_to_utf16_units(s)
+}
+
+pub fn encode_utf16_units_z(s: str) -> Vec<u16> {
+    let out = win32_rt_base.utf8_to_utf16_units(s)
+    out.push(0u16)
+    out
+}
+
+/// Read `count` raw UTF-16 code units from `addr` (unaligned).
+pub fn rd_wide_units(addr: u64, count: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if count == 0u64 { return .Some([]) }
+    let .Some(nbytes) = checked_mul64(count, 2u64) else { return .None }
+    let .Some(raw) = rd_bytes_checked(addr, nbytes) else { return .None }
+    .Some(le_bytes_to_u16_vec(raw.view_of()))
+}
+
+/// Read a NUL-terminated UTF-16 string up to `max_units` (excluding NUL).
+/// Returns `.Ok(units)` or `.Err(STATUS_ACCESS_VIOLATION | STATUS_BUFFER_TOO_SMALL)`.
+pub fn rd_wide_z_checked(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if addr == 0u64 { return .Err(STATUS_ACCESS_VIOLATION) }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        let .Some(ch) = rd_u16_checked(p) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        if ch == 0u16 { return .Ok(out) }
+        out.push(ch)
+        i += 1u64
+    }
+    .Err(STATUS_BUFFER_TOO_SMALL)
+}
+
+/// Read a NUL-terminated UTF-16 string up to `max_units`, returning what was read
+/// if truncated (matches `strings::read_wide_units_z`).
+pub fn rd_wide_z_trunc(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if addr == 0u64 { return [] }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { break }
+        let .Some(ch) = rd_u16_checked(p) else { break }
+        if ch == 0u16 { break }
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+pub fn format_hex4_upper(v: u16) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(hex.byte(((v >> 12u16) & 0xFu16).to_u64()))
+    b.push_byte(hex.byte(((v >> 8u16) & 0xFu16).to_u64()))
+    b.push_byte(hex.byte(((v >> 4u16) & 0xFu16).to_u64()))
+    b.push_byte(hex.byte((v & 0xFu16).to_u64()))
+    (try std.bytes.Bytes.into_str(move b)).ok() ?? "0000"
+}
+
+pub fn parse_hex_u32(s: str) -> Option<u32> {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i == n { return .None }
+    let acc: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+        if acc > 0xFFFF_FFFFu64 { return .None }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// UNICODE_STRING, IO_STATUS_BLOCK, OBJECT_ATTRIBUTES, ALPC headers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct UnicodeDesc {
+    pub len: u16 = 0u16
+    pub max: u16 = 0u16
+    pub buf: u64 = 0u64
+}
+
+pub fn rd_unicode_desc(addr: u64) -> Option<UnicodeDesc> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(b) = rd_bytes_checked(addr, 16u64) else { return .None }
+    .Some(UnicodeDesc {
+        len: sl_u16_le(b.view_of(), 0u64)
+        max: sl_u16_le(b.view_of(), 2u64)
+        buf: sl_u64_le(b.view_of(), 8u64)
+    })
+}
+
+/// Read an output `UNICODE_STRING` descriptor matching `ntdll::output_unicode`
+/// (clears `len`/`max` to 0 when `buf == 0` is handled by callers; returns raw fields).
+pub fn read_counted_unicode(addr: u64, is_value: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(desc) = rd_unicode_desc(addr) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let len = desc.len.to_u64()
+    if (len & 1u64) != 0u64 { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    if is_value && len > 16383u64 * 2u64 { return .Err(STATUS_OBJECT_NAME_NOT_FOUND) }
+    if len == 0u64 { return .Ok("") }
+    let .Some(raw) = rd_bytes_checked(desc.buf, len) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(text) = decode_utf16le_strict(raw.view_of()) else { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    .Ok(text)
+}
+
+pub fn write_iosb(iosb: u64, status: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if !wr_u64_checked(iosb + 8u64, info) || !wr_u32_checked(iosb, status) {
+        STATUS_ACCESS_VIOLATION
+    } else {
+        status
+    }
+}
+
+pub fn alpc_header_size(flags: u32) -> u64 {
+    let sizes: [u64; 7] = [24u64, 32u64, 32u64, 24u64, 24u64, 8u64, 8u64]
+    let total: u64 = 8u64
+    for i in 0u64..7u64 {
+        let bit = 0x8000_0000u32 >> i.to_u32()
+        if (flags & bit) != 0u32 {
+            total += sizes[i]
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Wait timeout parsing (`nt_timeout_to_100ns` / `checked_wait_timeout`)
+// ---------------------------------------------------------------------------
+
+/// Parse a Win64 `PLARGE_INTEGER` timeout into a relative non-negative 100 ns count.
+/// `.Ok(.None)` means infinite; `.Ok(.Some(0))` means poll immediately.
+pub fn checked_wait_timeout_100ns(timeout_va: u64) -> Result<Option<u64>, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if timeout_va == 0u64 { return .Ok(.None) }
+    let .Some(raw) = rd_i64_checked(timeout_va) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if raw <= 0i64 {
+        let mag = if raw == std.i64.MIN {
+            0x8000_0000_0000_0000u64
+        } else {
+            std.u64.wrapping_neg(raw.cast_unsigned())
+        }
+        return .Ok(.Some(mag))
+    }
+    let now = NtdllCHost.now_filetime() ?? 0i64
+    if raw <= now {
+        .Ok(.Some(0u64))
+    } else {
+        .Ok(.Some((raw - now).cast_unsigned()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win32 error <-> NTSTATUS mapping
+// ---------------------------------------------------------------------------
+
+pub fn win32_to_ntstatus(code: u32) -> u32 {
+    match code {
+        0u32 => STATUS_SUCCESS
+        2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+        5u32 => STATUS_ACCESS_DENIED
+        6u32 => STATUS_INVALID_HANDLE
+        8u32 | 14u32 => STATUS_NO_MEMORY
+        50u32 => STATUS_NOT_SUPPORTED
+        87u32 => STATUS_INVALID_PARAMETER
+        122u32 => STATUS_BUFFER_TOO_SMALL
+        998u32 => STATUS_ACCESS_VIOLATION
+        1008u32 => STATUS_NO_TOKEN
+        1305u32 => STATUS_UNKNOWN_REVISION
+        1306u32 => STATUS_REVISION_MISMATCH
+        1307u32 => STATUS_INVALID_OWNER
+        1308u32 => STATUS_INVALID_PRIMARY_GROUP
+        1309u32 => STATUS_NO_IMPERSONATION_TOKEN
+        1314u32 => STATUS_PRIVILEGE_NOT_HELD
+        1336u32 => STATUS_INVALID_ACL
+        1337u32 => STATUS_INVALID_SID
+        1338u32 => STATUS_INVALID_SECURITY_DESCR
+        1344u32 => STATUS_ALLOTTED_SPACE_EXCEEDED
+        1346u32 => STATUS_BAD_IMPERSONATION_LEVEL
+        1360u32 => STATUS_GENERIC_NOT_MAPPED
+        1361u32 => STATUS_BAD_DESCRIPTOR_FORMAT
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+pub fn win32_file_to_ntstatus(code: u32) -> u32 {
+    match code {
+        0u32 => STATUS_SUCCESS
+        1u32 => STATUS_INVALID_DEVICE_REQUEST
+        2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+        3u32 => STATUS_OBJECT_PATH_NOT_FOUND
+        5u32 => STATUS_ACCESS_DENIED
+        6u32 => STATUS_INVALID_HANDLE
+        8u32 | 14u32 => STATUS_NO_MEMORY
+        32u32 => STATUS_SHARING_VIOLATION
+        33u32 => STATUS_LOCK_NOT_GRANTED
+        50u32 => STATUS_NOT_SUPPORTED
+        87u32 => STATUS_INVALID_PARAMETER
+        122u32 => STATUS_BUFFER_TOO_SMALL
+        123u32 => STATUS_OBJECT_NAME_INVALID
+        145u32 => STATUS_DIRECTORY_NOT_EMPTY
+        158u32 => STATUS_RANGE_NOT_LOCKED
+        267u32 => STATUS_NOT_A_DIRECTORY
+        995u32 => STATUS_CANCELLED
+        998u32 => STATUS_ACCESS_VIOLATION
+        1299u32 => STATUS_INVALID_VOLUME_LABEL
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+pub fn is_pseudo_handle(h: u64) -> bool {
+    h == CURRENT_PROCESS_HANDLE || h == CURRENT_THREAD_HANDLE
+}
+
+pub fn invalid_or_mismatch_handle(st: NtdllCState, h: u64) -> u32 needs { NtdllCHost } {
+    if is_pseudo_handle(h) || has_live_handle(st, h) {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    }
+    match NtdllCHost.classify_handle(h) {
+        .Unknown => STATUS_INVALID_HANDLE
+        _ => STATUS_OBJECT_TYPE_MISMATCH
+    }
+}
+
+pub fn map_registry_error(st: NtdllCState, key: u64, code: u32) -> u32 needs { NtdllCHost } {
+    match code {
+        3u32 => STATUS_OBJECT_PATH_NOT_FOUND
+        6u32 => invalid_or_mismatch_handle(st, key)
+        259u32 => STATUS_NO_MORE_ENTRIES
+        1018u32 => STATUS_KEY_DELETED
+        1021u32 => STATUS_CHILD_MUST_BE_VOLATILE
+        _ => win32_to_ntstatus(code)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned lazy `GuestHeap` fallback + host heap forwarding
+// ---------------------------------------------------------------------------
+
+priv fn ensure_local_heap(mut st: NtdllCState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.heap.is_some() { return true }
+    let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)) else {
+        return false
+    }
+    st.heap = .Some(move h)
+    true
+}
+
+/// Allocate from `NtdllCHost.heap_alloc` when wired, else fall back to `st.heap`.
+pub fn heap_alloc_bytes(mut st: NtdllCState, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let host_p = NtdllCHost.heap_alloc(size, zero)
+    if host_p != 0u64 { return host_p }
+    if !ensure_local_heap(mut st) { return 0u64 }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let maybe_h = std.mem.take(mut st.heap)
+    let .Some(h_val) = maybe_h else { return 0u64 }
+    let h = h_val
+    let ptr = (try h.alloc(flags, size)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    if ptr != 0u64 {
+        let _ = st.heap_ptrs.insert(ptr)
+    }
+    ptr
+}
+
+pub fn heap_alloc_local_only(mut st: NtdllCState, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_local_heap(mut st) { return 0u64 }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let maybe_h = std.mem.take(mut st.heap)
+    let .Some(h_val) = maybe_h else { return 0u64 }
+    let h = h_val
+    let ptr = (try h.alloc(flags, size)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    if ptr != 0u64 {
+        let _ = st.heap_ptrs.insert(ptr)
+    }
+    ptr
+}
+
+pub fn heap_size_bytes(st: NtdllCState, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if ptr == 0u64 { return .None }
+    if st.heap_ptrs.contains(ptr) {
+        if st.heap is .Some(h) {
+            return (try h.size(ptr)).ok()
+        }
+        return .None
+    }
+    NtdllCHost.heap_size(ptr)
+}
+
+pub fn heap_size_in_process(st: NtdllCState, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if ptr == 0u64 { return .None }
+    if st.heap_ptrs.contains(ptr) {
+        if st.heap is .Some(h) {
+            return (try h.size(ptr)).ok()
+        }
+        return .None
+    }
+    NtdllCHost.heap_size_in_process(ptr)
+}
+
+pub fn heap_realloc_bytes(mut st: NtdllCState, ptr: u64, new_size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if st.heap_ptrs.contains(ptr) {
+        let maybe_h = std.mem.take(mut st.heap)
+        let .Some(h_val) = maybe_h else { return 0u64 }
+        let h = h_val
+        let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+        let np = (try h.realloc(flags, ptr, new_size)).ok() ?? 0u64
+        st.heap = .Some(move h)
+        if np != 0u64 {
+            let _ = st.heap_ptrs.remove(ptr)
+            let _ = st.heap_ptrs.insert(np)
+        }
+        return np
+    }
+    NtdllCHost.heap_realloc(ptr, new_size, zero)
+}
+
+pub fn heap_free_bytes(mut st: NtdllCState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if ptr == 0u64 { return true }
+    if st.heap_ptrs.contains(ptr) {
+        let maybe_h = std.mem.take(mut st.heap)
+        let .Some(h_val) = maybe_h else { return false }
+        let h = h_val
+        let ok = (try h.free(ptr)).is_ok()
+        st.heap = .Some(move h)
+        if ok {
+            let _ = st.heap_ptrs.remove(ptr)
+        }
+        return ok
+    }
+    NtdllCHost.heap_free(ptr)
+}
+
+/// Check if `ptr` was allocated from `win32_ntdll_c`'s fallback local heap and free it.
+pub fn try_free_alloc(mut st: NtdllCState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || !st.heap_ptrs.contains(ptr) { return false }
+    let maybe_h = std.mem.take(mut st.heap)
+    let .Some(h_val) = maybe_h else { return false }
+    let h = h_val
+    let ok = (try h.free(ptr)).is_ok()
+    st.heap = .Some(move h)
+    if ok { let _ = st.heap_ptrs.remove(ptr) }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Sync OBJECT_ATTRIBUTES parser (`sync_objects::Attributes::parse_for`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SyncObjAttrs {
+    pub flags: u32
+    pub name: Option<str>
+}
+
+pub fn parse_sync_object_attrs(
+    st: NtdllCState,
+    attr_va: u64,
+    create: bool,
+) -> Result<SyncObjAttrs, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if attr_va == 0u64 {
+        return .Ok(SyncObjAttrs { flags: 0u32, name: .None })
+    }
+    let .Some(bytes) = rd_bytes_checked(attr_va, 48u64) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    if sl_u32_le(bytes.view_of(), 0u64) != 48u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let root = sl_u64_le(bytes.view_of(), 8u64)
+    let name_va = sl_u64_le(bytes.view_of(), 16u64)
+    let flags = sl_u32_le(bytes.view_of(), 24u64)
+    let sd = sl_u64_le(bytes.view_of(), 32u64)
+    let sqos = sl_u64_le(bytes.view_of(), 40u64)
+    let allowed = OBJ_INHERIT | OBJ_CASE_INSENSITIVE | OBJ_OPENIF
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || sd != 0u64 || sqos != 0u64 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    if root != 0u64 {
+        if name_va == 0u64 { return .Err(STATUS_OBJECT_NAME_INVALID) }
+        if directory_check_base_root(st, root, create) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if name_va == 0u64 {
+        return .Ok(SyncObjAttrs { flags, name: .None })
+    }
+    let .Some(us) = rd_bytes_checked(name_va, 16u64) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let len = sl_u16_le(us.view_of(), 0u64).to_u64()
+    if len == 0u64 {
+        return .Ok(SyncObjAttrs { flags, name: .None })
+    }
+    if (len & 1u64) != 0u64 || len > 65532u64 {
+        return .Err(STATUS_OBJECT_NAME_INVALID)
+    }
+    let buf_va = sl_u64_le(us.view_of(), 8u64)
+    let .Some(raw) = rd_bytes_checked(buf_va, len) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let .Some(text) = decode_utf16le_strict(raw.view_of()) else {
+        return .Err(STATUS_OBJECT_NAME_INVALID)
+    }
+    if str_contains_byte(text, 0u8) {
+        return .Err(STATUS_OBJECT_NAME_INVALID)
+    }
+    let ignore_case = (flags & OBJ_CASE_INSENSITIVE) != 0u32
+    let short_name = if root != 0u64 {
+        if str_contains_byte(text, 92u8) {
+            return .Err(STATUS_OBJECT_NAME_INVALID)
+        }
+        text
+    } else if !text.starts_with("\\") {
+        return .Err(STATUS_OBJECT_PATH_SYNTAX_BAD)
+    } else if matches_prefix(text, "\\BaseNamedObjects\\", ignore_case) {
+        let rest = str_slice_copy(text, 18u64, text.len())
+        if rest.is_empty() || str_contains_byte(rest, 92u8) {
+            return .Err(STATUS_OBJECT_NAME_INVALID)
+        }
+        rest
+    } else if matches_prefix(text, "\\Sessions\\1\\BaseNamedObjects\\", ignore_case) {
+        let rest = str_slice_copy(text, 29u64, text.len())
+        if rest.is_empty() || str_contains_byte(rest, 92u8) {
+            return .Err(STATUS_OBJECT_NAME_INVALID)
+        }
+        rest
+    } else {
+        let rest = str_slice_copy(text, 1u64, text.len())
+        if rest.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+        if str_contains_byte(rest, 92u8) { return .Err(STATUS_OBJECT_PATH_NOT_FOUND) }
+        text
+    }
+    .Ok(SyncObjAttrs { flags, name: .Some(move short_name) })
+}
+
+pub fn matches_prefix(text: str, prefix: str, ignore_case: bool) -> bool {
+    if ignore_case {
+        str_starts_with_icase(text, prefix)
+    } else {
+        text.starts_with(prefix)
+    }
+}
+
+pub fn handle_inherit_flag(obj_flags: u32) -> u32 {
+    if (obj_flags & OBJ_INHERIT) != 0u32 { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+}
+
+/// Map `desired` process access rights matching `ntdll/user_process.rs::map_process_access`.
+pub fn map_process_access(desired: u32) -> Result<u32, u32> {
+    if (desired & 0x0100_0000u32) != 0u32 {
+        return .Err(STATUS_PRIVILEGE_NOT_HELD)
+    }
+    let all: u32 = 0x001F_FFFFu32
+    let valid: u32 = 0xF200_0000u32 | all
+    if (desired & (valid ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    let mapped: u32 = desired & all
+    if (desired & 0x1200_0000u32) != 0u32 {
+        mapped = all
+    } else {
+        if (desired & 0x8000_0000u32) != 0u32 {
+            mapped = mapped | 0x0002_0000u32 | 0x0010u32 | 0x0400u32
+        }
+        if (desired & 0x4000_0000u32) != 0u32 {
+            mapped = mapped | 0x0002_0000u32 | 0x0002u32 | 0x0008u32 | 0x0020u32 | 0x0040u32 | 0x0080u32 | 0x0200u32
+        }
+        if (desired & 0x2000_0000u32) != 0u32 {
+            mapped = mapped | 0x0002_0000u32 | 0x0010_0000u32 | 0x1000u32 | 0x0001u32
+        }
+    }
+    if (mapped & 0x0400u32) != 0u32 { mapped = mapped | 0x1000u32 }
+    if (mapped & 0x0200u32) != 0u32 { mapped = mapped | 0x2000u32 }
+    .Ok(mapped)
+}
+
+/// Validate unnamed `OBJECT_ATTRIBUTES` for `NtCreateProcessEx` (`user_process::unnamed_handle_flags`).
+pub fn parse_unnamed_handle_flags(attr_va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if attr_va == 0u64 { return .Ok(0u32) }
+    let .Some(b) = rd_bytes_checked(attr_va, 48u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    if sl_u32_le(b.view_of(), 0u64) != 48u32 { return .Err(STATUS_INVALID_PARAMETER) }
+    let root = sl_u64_le(b.view_of(), 8u64)
+    let name_va = sl_u64_le(b.view_of(), 16u64)
+    let flags = sl_u32_le(b.view_of(), 24u64)
+    let sd = sl_u64_le(b.view_of(), 32u64)
+    let sqos = sl_u64_le(b.view_of(), 40u64)
+    let allowed = OBJ_INHERIT | OBJ_CASE_INSENSITIVE
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || sd != 0u64 || sqos != 0u64 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    if root != 0u64 { return .Err(STATUS_NOT_SUPPORTED) }
+    if name_va != 0u64 {
+        let name = read_counted_unicode(name_va, false)
+        match name {
+            .Err(e) => return .Err(e)
+            .Ok(s) => {
+                if !s.is_empty() { return .Err(STATUS_NOT_SUPPORTED) }
+            }
+        }
+    }
+    .Ok(handle_inherit_flag(flags))
+}

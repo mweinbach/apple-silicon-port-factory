@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll.rs and its slice 0x1E submodules
+// (Wine 12.0-rc2 dlls/ntdll/, Copyright 1993-2026 the Wine project authors;
+// ReactOS sdk/lib/rtl/rxact.c, Copyright 2014 Timo Kreuzer).
+
+/// Fail-closed `NtdllCHost` service contract and default `.Unavailable` layer
+/// connecting `win32_ntdll_c` to `port-runner` (process heap, guest VM probing,
+/// shared kernel handle/object table, files/VFS/locks/volume, jobs, registry,
+/// NLS/ICU/normaliz/codepages, loader modules/backtraces, sync primitives,
+/// clocks/timezones, UUID generator, `user32` window procedures, and guest
+/// callback invocation).
+namespace win32_ntdll_c
+
+/// Error returned by host operations that are unavailable or failed without
+/// a specific Win32/NTSTATUS code.
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    Unavailable
+    Win32(u32)
+    NtStatus(u32)
+}
+
+/// Host handle classification for distinguishing `INVALID_HANDLE` from `OBJECT_TYPE_MISMATCH`.
+@derive(Copy, Eq, Show)
+pub enum HostHandleKind {
+    Unknown
+    Event
+    FileDisk
+    FileDir
+    FileDevice
+    FileOther
+    Job
+    ProcessSelf
+    ProcessChild
+    Section
+    Other
+}
+
+/// File object metadata snapshot from the host `FileObj` table.
+@derive(Eq, Show)
+pub struct HostFileInfo {
+    pub kind: HostHandleKind
+    pub access: u32
+    pub has_host_path: bool
+    pub protected: bool
+    pub win_path: str
+    /// Stable per-file-object identity key (for EA enumeration cursors).
+    pub object_id: u64
+}
+
+/// Backing file inode/device/birth-time identity for guest-local EA storage.
+@derive(Copy, Eq, Show)
+pub struct HostFileIdentity {
+    pub dev: u64
+    pub ino: u64
+    pub birth_sec: u64
+    pub birth_nsec: u32
+}
+
+/// Volume geometry returned by the host VFS (`total`, `available`, `free`, `sectors`, `bytes`).
+@derive(Copy, Eq, Show)
+pub struct HostVolumeGeom {
+    pub total: u64
+    pub available: u64
+    pub free: u64
+    pub sectors_per_cluster: u32
+    pub bytes_per_sector: u32
+}
+
+/// Volume device classification (`FileFsDeviceInformation`).
+@derive(Copy, Eq, Show)
+pub struct HostVolumeDevice {
+    pub device_type: u32
+    pub characteristics: u32
+}
+
+/// Result of a host `NtLockFile` / `NtUnlockFile` request.
+@derive(Copy, Eq, Show)
+pub enum HostLockResult {
+    Success
+    Pending
+    Win32Error(u32)
+    Unavailable
+}
+
+/// Completion packet passed across `NtdllCHost` when sharing `kernel32` IOCPs.
+@derive(Copy, Eq, Show)
+pub struct HostIocpPacket {
+    pub key: u64
+    pub overlapped: u64
+    pub internal_status: u64
+    pub bytes: u64
+}
+
+/// Outcome of dequeuing from a host-owned IOCP.
+@derive(Eq, Show)
+pub enum HostIocpDequeue {
+    Packets(Vec<HostIocpPacket>)
+    Timeout
+    Alerted
+    Status(u32)
+    NotOwned
+}
+
+/// Resolved locale record matching `kernel32::string::ResolvedLocale`.
+@derive(Eq, Show)
+pub struct HostLocale {
+    pub lcid: u32
+    pub bcp47: str
+    pub invariant: bool
+}
+
+/// Win32 call outcome `(return_value, last_error)` for APIs that report via `LastError`.
+@derive(Copy, Eq, Show)
+pub struct HostWin32Call {
+    pub ret: i32
+    pub err: u32
+}
+
+/// Registry value `(name, ty, data)`.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub name: str
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Registry key create/open result `(handle, disposition)`.
+@derive(Copy, Eq, Show)
+pub struct HostRegKey {
+    pub handle: u64
+    pub disposition: u32
+}
+
+/// Committed RXact action handed to the host atomic registry backend.
+@derive(Eq, Show)
+pub struct HostRxactAction {
+    /// `1` = delete key, `2` = set value key.
+    pub action_type: u32
+    pub key_name: str
+    pub key_handle: u64
+    pub value_name: str
+    pub value_type: u32
+    pub value_data: Vec<u8>
+}
+
+/// RXact commit failure matching `advapi32::RxactCommitError`.
+@derive(Copy, Eq, Show)
+pub enum HostRxactError {
+    Win32(u64, u32)
+    CannotDelete
+    Unavailable
+}
+
+/// Guest VM region summary (`VirtualQuery`).
+@derive(Copy, Eq, Show)
+pub struct HostVmQuery {
+    pub base_address: u64
+    pub allocation_base: u64
+    pub region_size: u64
+    pub state: u32
+    pub protect: u32
+}
+
+/// Guest VM reservation/allocation result.
+@derive(Copy, Eq, Show)
+pub struct HostVmAlloc {
+    pub base: u64
+    pub size: u64
+    pub generation: u64
+}
+
+/// Loaded module snapshot entry for `RtlQueryProcessDebugInformation(PDI_MODULES)`.
+@derive(Eq, Show)
+pub struct HostModuleInfo {
+    pub base: u64
+    pub size: u32
+    pub flags: u32
+    pub load_index: u16
+    pub load_count: u16
+    pub path: str
+}
+
+/// Heap summary for `RtlQueryProcessHeapInformation` and `RtlUsageHeap`.
+@derive(Copy, Eq, Show)
+pub struct HostHeapSummary {
+    pub handle: u64
+    pub flags: u32
+    pub entry_overhead: u16
+    pub allocated: u64
+    pub committed: u64
+}
+
+/// Single live block emitted by host heap walk (`RtlUsageHeap`).
+@derive(Copy, Eq, Show)
+pub struct HostHeapBlock {
+    pub addr: u64
+    pub size: u64
+}
+
+/// Critical section snapshot entry for `RtlQueryProcessLockInformation`.
+@derive(Copy, Eq, Show)
+pub struct HostLockSnapshot {
+    pub address: u64
+    pub lock_type: u16
+    pub creator_backtrace_index: u16
+    pub owning_thread: u64
+    pub lock_count: i32
+    pub contention_count: u32
+    pub entry_count: u32
+    pub recursion_count: i32
+    pub waiting_shared: u32
+    pub waiting_exclusive: u32
+}
+
+/// Named host object entry exposed under `\BaseNamedObjects` in `NtQueryDirectoryObject`.
+@derive(Eq, Show)
+pub struct HostNamedObject {
+    pub name: str
+    pub type_name: str
+}
+
+/// Code-page metadata for generating `c_NNN.nls` in `NtGetNlsSectionPtr`.
+@derive(Eq, Show)
+pub struct HostCodePageInfo {
+    pub max_bytes: u32
+    pub default_char: u8
+    pub unicode_default: u16
+    /// Up to 6 `(lo, hi)` lead-byte pairs (12 bytes total, zero-terminated).
+    pub lead_bytes: Vec<u8>
+}
+
+/// Outcome of reading a read-only NLS file from the guest VFS.
+@derive(Eq, Show)
+pub enum HostNlsFile {
+    Bytes(Vec<u8>)
+    NotFound
+    Status(u32)
+}
+
+/// Sequential UUID result `(bytes16, rpc_status)` (`0` or `1824` = `RPC_S_UUID_LOCAL_ONLY`).
+@derive(Eq, Show)
+pub struct HostUuid {
+    pub bytes: Vec<u8>
+    pub status: u32
+}
+
+/// Spawned guest thread descriptor `(handle, tid)`.
+@derive(Copy, Eq, Show)
+pub struct HostThreadInfo {
+    pub handle: u64
+    pub tid: u64
+}
+
+/// Decoupled host hook service for `win32_ntdll_c`.
+/// Default `.Unavailable` fails closed without faking success.
+pub service NtdllCHost default NtdllCHost.Unavailable {
+    // --- Guest memory probing & VM reservations ---
+    /// Return `.Some(true/false)` if the host tracks page protections, or `.None`
+    /// when standalone (helpers fall back to non-null, non-overflowing span check).
+    fn is_accessible(addr: u64, len: u64, write: bool) -> Option<bool>
+    /// Return `.Some(true/false)` if `addr` lies in tracked guest VM mappings.
+    fn is_guest_vm_addr(addr: u64) -> Option<bool>
+    fn vm_query(addr: u64) -> Option<HostVmQuery>
+    fn vm_alloc_region(size: u64, max_addr: u64, commit: bool, protect: u32) -> HostVmAlloc fails { HostError }
+    fn vm_commit_region(addr: u64, size: u64, protect: u32) -> u32
+    fn vm_free_region(base: u64) -> u32
+    fn vm_protect_region(base: u64, size: u64, protect: u32) -> u32
+    fn vm_generation(base: u64) -> Option<u64>
+
+    // --- Process heap & private heaps ---
+    fn process_heap() -> u64
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_realloc(ptr: u64, new_size: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn heap_size_in_process(ptr: u64) -> Option<u64>
+    fn heap_is_valid(handle: u64) -> bool
+    fn heap_summary(handle: u64, flags: u32) -> Option<HostHeapSummary>
+    fn heap_enumerate() -> Vec<HostHeapSummary>
+    fn heap_walk_blocks(handle: u64) -> Vec<HostHeapBlock>
+    fn heap_zero_check(handle: u64, flags: u32) -> Option<bool>
+
+    // --- Process / thread identity, environment, TEB/PEB, callbacks ---
+    fn process_id() -> u32
+    fn current_thread_id() -> u64
+    fn current_thread_created_100ns() -> u64
+    fn is_current_terminate_requested() -> bool
+    fn num_cpus() -> u32
+    fn process_affinity_mask() -> u64
+    fn default_stack_size() -> u64
+    fn cwd() -> Option<str>
+    fn env_vars() -> Option<Vec<EnvPair>>
+    fn set_env_var(name: str, value: Option<str>) -> Option<bool>
+    fn is_valid_callback(addr: u64) -> bool
+    fn is_guest_pe_code(addr: u64) -> bool
+    fn has_guest_context_runner() -> bool
+    fn callback_generation(addr: u64) -> u64
+    fn call_guest8(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64>
+    fn is_valid_security_descriptor(addr: u64) -> Option<bool>
+    fn has_se_security_privilege() -> Option<bool>
+    fn spawn_user_thread(start: u64, param: u64, stack_size: u64, suspended: bool, actctx: u64) -> HostThreadInfo fails { HostError }
+    fn spawn_context_thread(ctx_bytes: [u8], alloc_base: u64, stack_limit: u64, stack_base: u64, suspended: bool) -> HostThreadInfo fails { HostError }
+
+    // --- Loader / modules / activation contexts / backtraces / locks ---
+    fn get_ntdll_export_va(name: str) -> u64
+    fn find_ldr_entry(base: u64) -> u64
+    fn capture_modules() -> Vec<HostModuleInfo> fails { HostError }
+    fn query_backtraces(buf_va: u64) -> u32
+    fn snapshot_locks() -> Vec<HostLockSnapshot>
+    fn is_valid_actctx(actctx: u64) -> bool
+    fn get_active_actctx() -> u64
+    fn release_actctx(actctx: u64)
+    fn set_module_actctx(base: u64, actctx: u64, ldr_entry: u64, release_cb: u64) -> Option<(u64, u64)>
+    fn activate_module_actctx(base: u64) -> Option<u64>
+    fn deactivate_module_actctx(cookie: u64)
+    fn take_module_actctx(base: u64) -> Option<(u64, u64, u64)>
+
+    // --- Shared kernel handles & named object table ---
+    fn classify_handle(handle: u64) -> HostHandleKind
+    fn close_handle(handle: u64)
+    fn set_handle_flags(handle: u64, mask: u32, flags: u32)
+    fn process_granted_access(handle: u64) -> Option<u32>
+    fn section_access_rights(handle: u64) -> Option<u32>
+    fn list_base_named_objects() -> Vec<HostNamedObject>
+    fn host_named_object_exists(name: str, ignore_case: bool) -> Option<str>
+    fn alert_status() -> u32
+
+    // --- Host-backed IOCP delegation (optional; .None / .NotOwned falls through to local queue) ---
+    fn host_iocp_post(handle: u64, pkt: HostIocpPacket) -> Option<u32>
+    fn host_iocp_dequeue(handle: u64, max_count: u32, timeout_100ns: Option<i64>, alertable: bool) -> HostIocpDequeue
+    fn host_iocp_create_or_open(create: bool, access: u32, name: Option<str>, flags: u32) -> Option<(u64, u32)>
+
+    // --- Files, locks, volume ---
+    fn file_info(handle: u64) -> Option<HostFileInfo>
+    fn file_identity(handle: u64) -> HostFileIdentity fails { HostError }
+    fn file_lock(handle: u64, event: u64, iosb: u64, apc_ctx: u64, start: u64, len: u64, flags: u32) -> HostLockResult
+    fn file_unlock(handle: u64, start: u64, len: u64) -> HostLockResult
+    fn volume_geometry(handle: u64) -> HostVolumeGeom fails { HostError }
+    fn volume_device(handle: u64) -> HostVolumeDevice fails { HostError }
+    fn set_volume_label(root: str, label: str) -> u32 fails { HostError }
+
+    // --- Jobs (shared with kernel32) ---
+    fn job_create(access: u32, name: Option<str>, inherit: bool) -> (u64, u32) fails { HostError }
+    fn job_open(access: u32, name: str, inherit: bool) -> (u64, u32) fails { HostError }
+    fn job_is_process_in(proc_h: u64, job_h: u64) -> HostWin32Call fails { HostError }
+    fn job_assign_process(job_h: u64, proc_h: u64) -> HostWin32Call fails { HostError }
+    fn job_query_info(job_h: u64, class: u32, cap: u32) -> (Vec<u8>, u32, HostWin32Call) fails { HostError }
+    fn job_set_info(job_h: u64, class: u32, data: [u8]) -> HostWin32Call fails { HostError }
+    fn job_terminate(job_h: u64, exit_status: u32) -> u32
+
+    // --- Registry (shared with advapi32 / win32-registry) ---
+    fn reg_current_user_sid() -> Option<str>
+    fn reg_open_key(root: u64, sub: str, access: u32) -> u64 fails { HostError }
+    fn reg_create_native_key(root: u64, sub: str, access: u32) -> HostRegKey fails { HostError }
+    fn reg_key_valid(key: u64) -> u32
+    fn reg_check_access(key: u64, access: u32) -> u32
+    fn reg_delete_key(key: u64) -> u32
+    fn reg_flush_key(key: u64) -> u32
+    fn reg_value_info(key: u64, name: Option<str>, index: u32) -> HostRegValue fails { HostError }
+    fn reg_value_batch(key: u64, names: Vec<str>) -> Vec<HostRegValue> fails { HostError }
+    fn reg_values_snapshot(key: u64, name: Option<str>, max_values: u64, max_bytes: u64) -> Vec<HostRegValue> fails { HostError }
+    fn reg_set_value(key: u64, name: str, ty: u32, data: [u8]) -> u32
+    fn reg_delete_value(key: u64, name: str) -> u32
+    fn reg_rxact_commit(root: u64, can_use_handles: bool, actions: Vec<HostRxactAction>) -> Option<HostRxactError>
+
+    // --- Codepage / NLS / Locale / Normaliz ---
+    fn mb_to_unicode_n(src: [u8], max_out_bytes: u32) -> (Vec<u16>, u32) fails { HostError }
+    fn unicode_to_oem_n(src: [u16], max_out_bytes: u32) -> (Vec<u8>, u32) fails { HostError }
+    fn bump_nls_cache_update()
+    fn read_nls_file(win_path: str) -> HostNlsFile
+    fn nls_table_notify(ansi_cp: u32, ansi_dbcs: u8, oem_dbcs: u8)
+    fn resolve_lcid(lcid: u32) -> Option<HostLocale>
+    fn resolve_locale_tag(tag: str) -> Option<HostLocale>
+    fn is_valid_code_page(cp: u32) -> bool
+    fn get_cp_info(cp: u32) -> Option<HostCodePageInfo>
+    fn wide_to_mb(cp: u32, units: [u16]) -> Option<Vec<u8>>
+    fn decode_cp_strict(cp: u32, bytes: [u8]) -> Option<u16>
+    fn language_group_lcids() -> Vec<u32>
+    fn locale_numeric_record(lcid: u32) -> Option<Vec<u8>>
+    fn locale_info_for(lcid: u32, lctype: u32) -> Option<str>
+    fn calendar_info(lcid: u32, caltype: u32) -> Option<str>
+    fn geo_info(geoid: i32, geotype: u32) -> Option<str>
+    fn get_string_type_w(info_type: u32, units: [u16]) -> Option<Vec<u16>>
+    fn fold_or_map_string_w(flags: u32, units: [u16]) -> Option<Vec<u16>>
+    fn unicode_upper(unit: u16) -> Option<u16>
+    fn unicode_lower(unit: u16) -> Option<u16>
+    fn is_normalized_string(form: i32, src: [u16], nul_term: bool) -> HostWin32Call fails { HostError }
+    fn normalize_string(form: i32, src: [u16], nul_term: bool, cap: i32) -> (Vec<u16>, HostWin32Call) fails { HostError }
+    /// `op`: `0` = Ascii, `1` = Unicode, `2` = Nameprep.
+    fn idn_convert(op: u32, flags: u32, src: [u16]) -> (Vec<u16>, HostWin32Call) fails { HostError }
+
+    // --- Sync primitives & waits ---
+    fn init_cs_ex(cs: u64, spin: u32, flags: u32) -> bool
+    fn enter_cs(cs: u64)
+    fn leave_cs(cs: u64)
+    fn is_cs_locked_by_thread(cs: u64, tid: u64) -> Option<bool>
+    fn set_cs_spin_count(cs: u64, spin: u32) -> u32
+    fn wait_on_address(addr: u64, cmp: u64, size: u64, timeout_ms: u32) -> HostWin32Call
+    fn wake_by_address(addr: u64, all: bool)
+    fn sleep_cv_cs(cv: u64, cs: u64, timeout_ms: u32) -> HostWin32Call
+    fn sleep_cv_srw(cv: u64, srw: u64, timeout_ms: u32, flags: u32) -> HostWin32Call
+    fn wake_cv(cv: u64, all: bool)
+    fn barrier_init(barrier: u64, threads: i32, spin: i32) -> Option<u32>
+    fn barrier_enter(barrier: u64, flags: u32) -> Option<u8>
+    fn barrier_delete(barrier: u64)
+    fn init_once_begin(once: u64, flags: u32, ctx_out: u64) -> Option<(bool, bool, u32)>
+    fn init_once_complete(once: u64, flags: u32, ctx: u64) -> Option<HostWin32Call>
+    fn notify_port_waiters()
+
+    // --- Time, timezone, UUID, user32 ---
+    fn now_filetime() -> Option<i64>
+    fn tick_count_ms() -> Option<u32>
+    fn unbiased_interrupt_time() -> Option<u64>
+    fn filetime_to_local(ft: i64) -> Option<i64>
+    fn local_to_filetime(ft: i64) -> Option<i64>
+    fn get_tz_info(out_va: u64, dynamic: bool) -> Option<u32>
+    fn set_tz_info(info_va: u64) -> u32
+    fn uuid_create_sequential() -> HostUuid fails { HostError }
+    fn dispatch_wndproc(target: u64, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    /// Builtin `user32` WNDPROC sentinel for `(wide, index)` (`0` if unwired).
+    fn builtin_wndproc_target(wide: bool, index: u32) -> u64
+}
+
+/// Fail-closed default `NtdllCHost` layer used when no host is attached.
+pub layer NtdllCHost.Unavailable: NtdllCHost {
+    fn is_accessible(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_guest_vm_addr(_a: u64) -> Option<bool> { .None }
+    fn vm_query(_a: u64) -> Option<HostVmQuery> { .None }
+    fn vm_alloc_region(_s: u64, _m: u64, _c: bool, _p: u32) -> HostVmAlloc fails { HostError } { fail .Unavailable }
+    fn vm_commit_region(_a: u64, _s: u64, _p: u32) -> u32 { STATUS_NOT_SUPPORTED }
+    fn vm_free_region(_b: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn vm_protect_region(_b: u64, _s: u64, _p: u32) -> u32 { STATUS_NOT_SUPPORTED }
+    fn vm_generation(_b: u64) -> Option<u64> { .None }
+
+    fn process_heap() -> u64 { 0u64 }
+    fn heap_alloc(_s: u64, _z: bool) -> u64 { 0u64 }
+    fn heap_realloc(_p: u64, _s: u64, _z: bool) -> u64 { 0u64 }
+    fn heap_free(_p: u64) -> bool { false }
+    fn heap_size(_p: u64) -> Option<u64> { .None }
+    fn heap_size_in_process(_p: u64) -> Option<u64> { .None }
+    fn heap_is_valid(_h: u64) -> bool { false }
+    fn heap_summary(_h: u64, _f: u32) -> Option<HostHeapSummary> { .None }
+    fn heap_enumerate() -> Vec<HostHeapSummary> { [] }
+    fn heap_walk_blocks(_h: u64) -> Vec<HostHeapBlock> { [] }
+    fn heap_zero_check(_h: u64, _f: u32) -> Option<bool> { .None }
+
+    fn process_id() -> u32 { 1000u32 }
+    fn current_thread_id() -> u64 { 1u64 }
+    fn current_thread_created_100ns() -> u64 { 0u64 }
+    fn is_current_terminate_requested() -> bool { false }
+    fn num_cpus() -> u32 { 1u32 }
+    fn process_affinity_mask() -> u64 { 1u64 }
+    fn default_stack_size() -> u64 { 0x10_0000u64 }
+    fn cwd() -> Option<str> { .None }
+    fn env_vars() -> Option<Vec<EnvPair>> { .None }
+    fn set_env_var(_n: str, _v: Option<str>) -> Option<bool> { .None }
+    fn is_valid_callback(_a: u64) -> bool { false }
+    fn is_guest_pe_code(_a: u64) -> bool { false }
+    fn has_guest_context_runner() -> bool { false }
+    fn callback_generation(_a: u64) -> u64 { 0u64 }
+    fn call_guest8(_a: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> { .None }
+    fn is_valid_security_descriptor(_a: u64) -> Option<bool> { .None }
+    fn has_se_security_privilege() -> Option<bool> { .None }
+    fn spawn_user_thread(_st: u64, _p: u64, _sz: u64, _su: bool, _ac: u64) -> HostThreadInfo fails { HostError } { fail .Unavailable }
+    fn spawn_context_thread(_c: [u8], _ab: u64, _sl: u64, _sb: u64, _su: bool) -> HostThreadInfo fails { HostError } { fail .Unavailable }
+
+    fn get_ntdll_export_va(_n: str) -> u64 { 0u64 }
+    fn find_ldr_entry(_b: u64) -> u64 { 0u64 }
+    fn capture_modules() -> Vec<HostModuleInfo> fails { HostError } { fail .Unavailable }
+    fn query_backtraces(_b: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn snapshot_locks() -> Vec<HostLockSnapshot> { [] }
+    fn is_valid_actctx(_a: u64) -> bool { false }
+    fn get_active_actctx() -> u64 { 0u64 }
+    fn release_actctx(_a: u64) {}
+    fn set_module_actctx(_b: u64, _a: u64, _l: u64, _r: u64) -> Option<(u64, u64)> { .None }
+    fn activate_module_actctx(_b: u64) -> Option<u64> { .None }
+    fn deactivate_module_actctx(_c: u64) {}
+    fn take_module_actctx(_b: u64) -> Option<(u64, u64, u64)> { .None }
+
+    fn classify_handle(_h: u64) -> HostHandleKind { .Unknown }
+    fn close_handle(_h: u64) {}
+    fn set_handle_flags(_h: u64, _m: u32, _f: u32) {}
+    fn process_granted_access(_h: u64) -> Option<u32> { .None }
+    fn section_access_rights(_h: u64) -> Option<u32> { .None }
+    fn list_base_named_objects() -> Vec<HostNamedObject> { [] }
+    fn host_named_object_exists(_n: str, _i: bool) -> Option<str> { .None }
+    fn alert_status() -> u32 { 0x0000_00C0u32 }
+
+    fn host_iocp_post(_h: u64, _p: HostIocpPacket) -> Option<u32> { .None }
+    fn host_iocp_dequeue(_h: u64, _m: u32, _t: Option<i64>, _a: bool) -> HostIocpDequeue { .NotOwned }
+    fn host_iocp_create_or_open(_c: bool, _ac: u32, _n: Option<str>, _f: u32) -> Option<(u64, u32)> { .None }
+
+    fn file_info(_h: u64) -> Option<HostFileInfo> { .None }
+    fn file_identity(_h: u64) -> HostFileIdentity fails { HostError } { fail .Unavailable }
+    fn file_lock(_h: u64, _e: u64, _i: u64, _a: u64, _s: u64, _l: u64, _f: u32) -> HostLockResult { .Unavailable }
+    fn file_unlock(_h: u64, _s: u64, _l: u64) -> HostLockResult { .Unavailable }
+    fn volume_geometry(_h: u64) -> HostVolumeGeom fails { HostError } { fail .Unavailable }
+    fn volume_device(_h: u64) -> HostVolumeDevice fails { HostError } { fail .Unavailable }
+    fn set_volume_label(_r: str, _l: str) -> u32 fails { HostError } { fail .Unavailable }
+
+    fn job_create(_a: u32, _n: Option<str>, _i: bool) -> (u64, u32) fails { HostError } { fail .Unavailable }
+    fn job_open(_a: u32, _n: str, _i: bool) -> (u64, u32) fails { HostError } { fail .Unavailable }
+    fn job_is_process_in(_p: u64, _j: u64) -> HostWin32Call fails { HostError } { fail .Unavailable }
+    fn job_assign_process(_j: u64, _p: u64) -> HostWin32Call fails { HostError } { fail .Unavailable }
+    fn job_query_info(_j: u64, _c: u32, _cap: u32) -> (Vec<u8>, u32, HostWin32Call) fails { HostError } { fail .Unavailable }
+    fn job_set_info(_j: u64, _c: u32, _d: [u8]) -> HostWin32Call fails { HostError } { fail .Unavailable }
+    fn job_terminate(_j: u64, _s: u32) -> u32 { STATUS_NOT_SUPPORTED }
+
+    fn reg_current_user_sid() -> Option<str> { .None }
+    fn reg_open_key(_r: u64, _s: str, _a: u32) -> u64 fails { HostError } { fail .Unavailable }
+    fn reg_create_native_key(_r: u64, _s: str, _a: u32) -> HostRegKey fails { HostError } { fail .Unavailable }
+    fn reg_key_valid(_k: u64) -> u32 { 50u32 }
+    fn reg_check_access(_k: u64, _a: u32) -> u32 { 50u32 }
+    fn reg_delete_key(_k: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn reg_flush_key(_k: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn reg_value_info(_k: u64, _n: Option<str>, _i: u32) -> HostRegValue fails { HostError } { fail .Unavailable }
+    fn reg_value_batch(_k: u64, _ns: Vec<str>) -> Vec<HostRegValue> fails { HostError } { fail .Unavailable }
+    fn reg_values_snapshot(_k: u64, _n: Option<str>, _mv: u64, _mb: u64) -> Vec<HostRegValue> fails { HostError } { fail .Unavailable }
+    fn reg_set_value(_k: u64, _n: str, _t: u32, _d: [u8]) -> u32 { 50u32 }
+    fn reg_delete_value(_k: u64, _n: str) -> u32 { 50u32 }
+    fn reg_rxact_commit(_r: u64, _c: bool, _a: Vec<HostRxactAction>) -> Option<HostRxactError> { .Some(.Unavailable) }
+
+    fn mb_to_unicode_n(_s: [u8], _m: u32) -> (Vec<u16>, u32) fails { HostError } { fail .Unavailable }
+    fn unicode_to_oem_n(_s: [u16], _m: u32) -> (Vec<u8>, u32) fails { HostError } { fail .Unavailable }
+    fn bump_nls_cache_update() {}
+    fn read_nls_file(_p: str) -> HostNlsFile { .NotFound }
+    fn nls_table_notify(_a: u32, _ad: u8, _od: u8) {}
+    fn resolve_lcid(_id: u32) -> Option<HostLocale> { .None }
+    fn resolve_locale_tag(_t: str) -> Option<HostLocale> { .None }
+    fn is_valid_code_page(_cp: u32) -> bool { false }
+    fn get_cp_info(_cp: u32) -> Option<HostCodePageInfo> { .None }
+    fn wide_to_mb(_cp: u32, _u: [u16]) -> Option<Vec<u8>> { .None }
+    fn decode_cp_strict(_cp: u32, _b: [u8]) -> Option<u16> { .None }
+    fn language_group_lcids() -> Vec<u32> { [] }
+    fn locale_numeric_record(_id: u32) -> Option<Vec<u8>> { .None }
+    fn locale_info_for(_id: u32, _ty: u32) -> Option<str> { .None }
+    fn calendar_info(_id: u32, _ty: u32) -> Option<str> { .None }
+    fn geo_info(_id: i32, _ty: u32) -> Option<str> { .None }
+    fn get_string_type_w(_ty: u32, _u: [u16]) -> Option<Vec<u16>> { .None }
+    fn fold_or_map_string_w(_fl: u32, _u: [u16]) -> Option<Vec<u16>> { .None }
+    fn unicode_upper(_u: u16) -> Option<u16> { .None }
+    fn unicode_lower(_u: u16) -> Option<u16> { .None }
+    fn is_normalized_string(_f: i32, _s: [u16], _nt: bool) -> HostWin32Call fails { HostError } { fail .Unavailable }
+    fn normalize_string(_f: i32, _s: [u16], _nt: bool, _cap: i32) -> (Vec<u16>, HostWin32Call) fails { HostError } { fail .Unavailable }
+    fn idn_convert(_op: u32, _fl: u32, _s: [u16]) -> (Vec<u16>, HostWin32Call) fails { HostError } { fail .Unavailable }
+
+    fn init_cs_ex(_cs: u64, _sp: u32, _fl: u32) -> bool { false }
+    fn enter_cs(_cs: u64) {}
+    fn leave_cs(_cs: u64) {}
+    fn is_cs_locked_by_thread(_cs: u64, _tid: u64) -> Option<bool> { .None }
+    fn set_cs_spin_count(_cs: u64, _sp: u32) -> u32 { 0u32 }
+    fn wait_on_address(_a: u64, _c: u64, _s: u64, _ms: u32) -> HostWin32Call {
+        HostWin32Call { ret: 0i32, err: 1460u32 }
+    }
+    fn wake_by_address(_a: u64, _all: bool) {}
+    fn sleep_cv_cs(_cv: u64, _cs: u64, _ms: u32) -> HostWin32Call {
+        HostWin32Call { ret: 0i32, err: 50u32 }
+    }
+    fn sleep_cv_srw(_cv: u64, _srw: u64, _ms: u32, _fl: u32) -> HostWin32Call {
+        HostWin32Call { ret: 0i32, err: 50u32 }
+    }
+    fn wake_cv(_cv: u64, _all: bool) {}
+    fn barrier_init(_b: u64, _t: i32, _s: i32) -> Option<u32> { .None }
+    fn barrier_enter(_b: u64, _f: u32) -> Option<u8> { .None }
+    fn barrier_delete(_b: u64) {}
+    fn init_once_begin(_o: u64, _f: u32, _c: u64) -> Option<(bool, bool, u32)> { .None }
+    fn init_once_complete(_o: u64, _f: u32, _c: u64) -> Option<HostWin32Call> { .None }
+    fn notify_port_waiters() {}
+
+    fn now_filetime() -> Option<i64> { .None }
+    fn tick_count_ms() -> Option<u32> { .None }
+    fn unbiased_interrupt_time() -> Option<u64> { .None }
+    fn filetime_to_local(_ft: i64) -> Option<i64> { .None }
+    fn local_to_filetime(_ft: i64) -> Option<i64> { .None }
+    fn get_tz_info(_out: u64, _dyn: bool) -> Option<u32> { .None }
+    fn set_tz_info(_info: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn uuid_create_sequential() -> HostUuid fails { HostError } { fail .Unavailable }
+    fn dispatch_wndproc(_t: u64, _h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn builtin_wndproc_target(_w: bool, _i: u32) -> u64 { 0u64 }
+}
