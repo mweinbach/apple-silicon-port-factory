@@ -1,0 +1,836 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/svrapi.rs
+// (adapted from Wine 11.23 dlls/svrapi/ and include/svrapi.h).
+// Copyright 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `svrapi.dll`: Legacy LAN Manager / Win9x Server API (20 exports).
+/// Exact `#pragma pack(1)` caller-buffer layouts from `svrapi.h` with standard
+/// Win9x LANMan 2.0 `LmBuffer` packing (structs up from bottom, strings down
+/// from top).
+namespace win32_t3_net_ras_4
+
+priv const NERR_SUCCESS: u32 = 0u32
+priv const NERR_DUPLICATE_SHARE: u32 = 2118u32
+priv const NERR_BUF_TOO_SMALL: u32 = 2123u32
+priv const NERR_RESOURCE_NOT_FOUND: u32 = 2231u32
+priv const NERR_RESOURCE_EXISTS: u32 = 2232u32
+priv const NERR_NET_NAME_NOT_FOUND: u32 = 2310u32
+priv const NERR_CLIENT_NAME_NOT_FOUND: u32 = 2312u32
+priv const NERR_FILE_ID_NOT_FOUND: u32 = 2314u32
+
+priv const SVR_STYPE_DISKTREE: u16 = 0u16
+priv const SVR_STYPE_IPC: u16 = 3u16
+priv const SVR_STYPE_SPECIAL: u32 = 0x8000_0000u32
+priv const SVR_SV_TYPE_WORKSTATION: u32 = 0x0000_0001u32
+priv const SVR_SV_TYPE_NT: u32 = 0x0000_1000u32
+
+priv const SHI50F_FULL: u16 = 0x0002u16
+priv const SHI50F_PERSIST: u16 = 0x0100u16
+priv const SHI50F_SYSTEM: u16 = 0x0200u16
+
+priv const ACCESS_NONE: u16 = 0x0000u16
+priv const ACCESS_ALL: u16 = 0x007Fu16
+priv const SEC_SECURITY_SHARE: u32 = 0u32
+priv const SEC_SECURITY_WINNT: u16 = 1u16
+
+// `#pragma pack(1)` struct sizes (Win64).
+priv const SZ_SHARE_INFO_0: u64 = 13u64
+priv const SZ_SHARE_INFO_1: u64 = 24u64
+priv const SZ_SHARE_INFO_50: u64 = 50u64
+priv const SZ_SERVER_INFO_0: u64 = 16u64
+priv const SZ_SERVER_INFO_1: u64 = 30u64
+priv const SZ_SERVER_INFO_50: u64 = 58u64
+priv const SZ_SECURITY_INFO_1: u64 = 28u64
+priv const SZ_ACCESS_INFO_0: u64 = 8u64
+priv const SZ_ACCESS_INFO_1: u64 = 12u64
+priv const SZ_ACCESS_LIST: u64 = 10u64
+
+priv fn svr_clone_share(r: SvrShareRecord) -> SvrShareRecord {
+    SvrShareRecord {
+        live: r.live
+        key: r.key.clone()
+        netname: r.netname.clone()
+        share_type: r.share_type
+        flags: r.flags
+        remark: r.remark.clone()
+        path: r.path.clone()
+        rw_password: r.rw_password
+        ro_password: r.ro_password
+    }
+}
+
+priv fn svr_clone_acl(a: SvrResourceAcl) -> SvrResourceAcl {
+    let entries: Vec<SvrAclEntry> = Vec.with_capacity(a.entries.len())
+    for i in 0u64..a.entries.len() {
+        entries.push(SvrAclEntry {
+            ugname: a.entries[i].ugname.clone()
+            access: a.entries[i].access
+        })
+    }
+    SvrResourceAcl {
+        live: a.live
+        key: a.key.clone()
+        resource: a.resource.clone()
+        attr: a.attr
+        entries: move entries
+    }
+}
+
+priv fn svr_insert_share(mut st: NetRas4State, move rec: SvrShareRecord) {
+    let key = rec.key.clone()
+    let idx = st.svr_shares.len()
+    st.svr_shares.push(move rec)
+    st.svr_share_map.insert(move key, idx)
+}
+
+priv fn svr_ensure_seeded(mut st: NetRas4State) needs { NetRas4Host } {
+    if st.svr_seeded { return }
+    st.svr_seeded = true
+    if NetRas4Host.netapi_local_shares() is .Some(list) {
+        for item in move list {
+            if item.netname.is_empty() { continue }
+            let is_spec = (item.share_type & SVR_STYPE_SPECIAL) != 0u32
+            let flags = SHI50F_FULL | SHI50F_PERSIST | (if is_spec { SHI50F_SYSTEM } else { 0u16 })
+            let key = ascii_upper(item.netname)
+            if st.svr_share_map.lookup(key) is .Some(old) {
+                st.svr_shares[old].live = false
+            }
+            svr_insert_share(mut st, SvrShareRecord {
+                live: true
+                key: move key
+                netname: item.netname
+                share_type: low_u16(item.share_type.to_u64())
+                flags
+                remark: item.remark
+                path: item.path
+                rw_password: [0u8; 9]
+                ro_password: [0u8; 9]
+            })
+        }
+    }
+    if st.svr_share_map.len() == 0u64 {
+        svr_insert_share(mut st, SvrShareRecord {
+            live: true
+            key: r"IPC$"
+            netname: r"IPC$"
+            share_type: SVR_STYPE_IPC
+            flags: SHI50F_SYSTEM
+            remark: "Remote IPC"
+            path: ""
+            rw_password: [0u8; 9]
+            ro_password: [0u8; 9]
+        })
+        svr_insert_share(mut st, SvrShareRecord {
+            live: true
+            key: r"C$"
+            netname: r"C$"
+            share_type: SVR_STYPE_DISKTREE
+            flags: SHI50F_FULL | SHI50F_SYSTEM | SHI50F_PERSIST
+            remark: "Default share"
+            path: r"C:\"
+            rw_password: [0u8; 9]
+            ro_password: [0u8; 9]
+        })
+    }
+}
+
+priv fn svr_local_computer_name() -> str needs { NetRas4Host } {
+    if NetRas4Host.netapi_computer_name() is .Some(name) {
+        if !name.is_empty() { return name }
+    }
+    "WORKSTATION"
+}
+
+priv fn svr_validate_server_a(
+    psz_server: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if psz_server == 0u64 { return .Ok(()) }
+    let trimmed = trim_ascii(read_ansi_z(psz_server))
+    if trimmed.is_empty() { return .Ok(()) }
+    let stripped = if trimmed.starts_with(r"\\") { trimmed[2u64..trimmed.len()].clone() } else { move trimmed }
+    let local = svr_local_computer_name()
+    if ascii_eq_ci(stripped, local)
+        || ascii_eq_ci(stripped, "localhost")
+        || stripped == "127.0.0.1"
+        || stripped == "."
+    {
+        .Ok(())
+    } else {
+        .Err(ERROR_BAD_NETPATH)
+    }
+}
+
+@derive(Copy)
+priv struct LmBuf {
+    base: u64
+    head: u64
+    tail: u64
+}
+
+priv fn lm_push_str(
+    mut b: LmBuf,
+    s: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let need = s.len() + 1u64
+    if b.tail < b.head + need { return .None }
+    b.tail -= need
+    let dst = b.base + b.tail
+    let raw = std.bytes.Bytes.with_capacity(need)
+    raw.push_str(s)
+    raw.push_byte(0u8)
+    let _ = guest_write_bytes(dst, raw.view_of())
+    .Some(dst)
+}
+
+priv fn lm_push_bytes(
+    mut b: LmBuf,
+    raw: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if b.head + raw.len() > b.tail { return .None }
+    let dst = b.base + b.head
+    let _ = guest_write_bytes(dst, raw)
+    b.head += raw.len()
+    .Some(dst)
+}
+
+priv fn write_fixed_into(mut buf: Vec<u8>, off: u64, cap: u64, s: str) {
+    let n = min64(s.len(), sat_sub64(cap, 1u64))
+    for i in 0u64..n { buf[off + i] = s.byte(i) }
+}
+
+priv fn svr_share_size(level: i16, r: SvrShareRecord) -> Option<u64> {
+    match level {
+        0i16 => .Some(SZ_SHARE_INFO_0)
+        1i16 => .Some(SZ_SHARE_INFO_1 + r.remark.len() + 1u64)
+        50i16 => .Some(SZ_SHARE_INFO_50 + r.remark.len() + 1u64 + r.path.len() + 1u64)
+        _ => .None
+    }
+}
+
+priv fn svr_pack_share(
+    mut b: LmBuf,
+    level: i16,
+    r: SvrShareRecord,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    match level {
+        0i16 => {
+            let v = alloc_zero_vec_u8(SZ_SHARE_INFO_0)
+            write_fixed_into(mut v, 0u64, 13u64, r.netname)
+            lm_push_bytes(mut b, v.view_of()).is_some()
+        }
+        1i16 => {
+            let .Some(rp) = lm_push_str(mut b, r.remark) else { return false }
+            let v = alloc_zero_vec_u8(SZ_SHARE_INFO_1)
+            write_fixed_into(mut v, 0u64, 13u64, r.netname)
+            put_u16_le(mut v, 14u64, r.share_type)
+            put_u64_le(mut v, 16u64, rp)
+            lm_push_bytes(mut b, v.view_of()).is_some()
+        }
+        50i16 => {
+            let .Some(rp) = lm_push_str(mut b, r.remark) else { return false }
+            let .Some(pp) = lm_push_str(mut b, r.path) else { return false }
+            let v = alloc_zero_vec_u8(SZ_SHARE_INFO_50)
+            write_fixed_into(mut v, 0u64, 13u64, r.netname)
+            v[13u64] = low_u8(r.share_type.to_u64())
+            put_u16_le(mut v, 14u64, r.flags)
+            put_u64_le(mut v, 16u64, rp)
+            put_u64_le(mut v, 24u64, pp)
+            for i in 0u64..9u64 { v[32u64 + i] = r.rw_password[i] }
+            for i in 0u64..9u64 { v[41u64 + i] = r.ro_password[i] }
+            lm_push_bytes(mut b, v.view_of()).is_some()
+        }
+        _ => false
+    }
+}
+
+priv fn svr_acl_size(level: i16, a: SvrResourceAcl) -> Option<u64> {
+    match level {
+        0i16 => .Some(SZ_ACCESS_INFO_0 + a.resource.len() + 1u64)
+        1i16 => {
+            let total = SZ_ACCESS_INFO_1 + a.resource.len() + 1u64
+            for i in 0u64..a.entries.len() {
+                total += SZ_ACCESS_LIST + a.entries[i].ugname.len() + 1u64
+            }
+            .Some(total)
+        }
+        _ => .None
+    }
+}
+
+priv fn svr_sorted_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for k in keys { out.push(k.clone()) }
+    out.sort()
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Exports (all 20 `svrapi.dll` functions)
+// ---------------------------------------------------------------------------
+
+priv fn svr_net_share_enum(
+    mut st: NetRas4State,
+    server: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+    pc_read: u64,
+    pc_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
+    if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
+    if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    svr_ensure_seeded(mut st)
+
+    let keys = svr_sorted_keys(st.svr_share_map.keys_view())
+    let total = low_u16(min64(keys.len(), 65535u64))
+    let _ = guest_wr_u16(pc_total, total)
+    if keys.is_empty() { return NERR_SUCCESS }
+    if buf == 0u64 || cb_buf == 0u16 { return ERROR_MORE_DATA }
+
+    let packer = LmBuf { base: buf, head: 0u64, tail: cb_buf.to_u64() }
+    let written: u16 = 0u16
+    for k in keys {
+        let .Some(idx) = st.svr_share_map.lookup(k) else { continue }
+        let rec = svr_clone_share(st.svr_shares[idx])
+        if !svr_pack_share(mut packer, level, rec) { break }
+        if written < 65535u16 { written += 1u16 }
+    }
+    let _ = guest_wr_u16(pc_read, written)
+    if written < total {
+        if written == 0u16 { NERR_BUF_TOO_SMALL } else { ERROR_MORE_DATA }
+    } else {
+        NERR_SUCCESS
+    }
+}
+
+priv fn svr_net_share_get_info(
+    mut st: NetRas4State,
+    server: u64,
+    net_name: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+    pcb_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
+    if net_name == 0u64 || pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    svr_ensure_seeded(mut st)
+
+    let key = ascii_upper(read_ansi_z(net_name))
+    let .Some(idx) = st.svr_share_map.lookup(key) else { return NERR_NET_NAME_NOT_FOUND }
+    let rec = svr_clone_share(st.svr_shares[idx])
+    let needed = svr_share_size(level, rec) ?? 0u64
+    let _ = guest_wr_u16(pcb_total, low_u16(min64(needed, 65535u64)))
+    if buf == 0u64 || cb_buf.to_u64() < needed { return NERR_BUF_TOO_SMALL }
+    let packer = LmBuf { base: buf, head: 0u64, tail: cb_buf.to_u64() }
+    if !svr_pack_share(mut packer, level, rec) { return NERR_BUF_TOO_SMALL }
+    NERR_SUCCESS
+}
+
+priv fn svr_read_pw9(addr: u64) -> [u8; 9] needs { port_guest_mem.GuestMemSys } {
+    let out: [u8; 9] = [0u8; 9]
+    for i in 0u64..9u64 { out[i] = guest_rd_u8(addr + i) ?? 0u8 }
+    out
+}
+
+priv fn svr_net_share_add(
+    mut st: NetRas4State,
+    server: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if buf == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 50i16 { return ERROR_INVALID_LEVEL }
+    if cb_buf.to_u64() < SZ_SHARE_INFO_50 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    svr_ensure_seeded(mut st)
+
+    let netname = read_fixed_ansi_guest(buf, 13u64)
+    if netname.is_empty() { return ERROR_INVALID_PARAMETER }
+    let stype = (guest_rd_u8(buf + 13u64) ?? 0u8).to_u16()
+    let flags = guest_rd_u16(buf + 14u64) ?? 0u16
+    let remark = read_ansi_z(guest_rd_u64(buf + 16u64) ?? 0u64)
+    let path = read_ansi_z(guest_rd_u64(buf + 24u64) ?? 0u64)
+    let rw_pw = svr_read_pw9(buf + 32u64)
+    let ro_pw = svr_read_pw9(buf + 41u64)
+    let key = ascii_upper(netname)
+    if st.svr_share_map.contains(key) { return NERR_DUPLICATE_SHARE }
+    svr_insert_share(mut st, SvrShareRecord {
+        live: true
+        key: move key
+        netname: move netname
+        share_type: stype
+        flags
+        remark: move remark
+        path: move path
+        rw_password: rw_pw
+        ro_password: ro_pw
+    })
+    NERR_SUCCESS
+}
+
+priv fn svr_net_share_del(
+    mut st: NetRas4State,
+    server: u64,
+    net_name: u64,
+    reserved: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if net_name == 0u64 || reserved != 0u16 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    svr_ensure_seeded(mut st)
+    let key = ascii_upper(read_ansi_z(net_name))
+    let .Some(idx) = st.svr_share_map.remove(key) else { return NERR_NET_NAME_NOT_FOUND }
+    st.svr_shares[idx].live = false
+    NERR_SUCCESS
+}
+
+priv fn svr_net_share_set_info(
+    mut st: NetRas4State,
+    server: u64,
+    net_name: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if net_name == 0u64 || buf == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 50i16 { return ERROR_INVALID_LEVEL }
+    if cb_buf.to_u64() < SZ_SHARE_INFO_50 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    svr_ensure_seeded(mut st)
+
+    let key = ascii_upper(read_ansi_z(net_name))
+    let .Some(idx) = st.svr_share_map.lookup(key) else { return NERR_NET_NAME_NOT_FOUND }
+    let stype = (guest_rd_u8(buf + 13u64) ?? 0u8).to_u16()
+    let flags = guest_rd_u16(buf + 14u64) ?? 0u16
+    let remark_p = guest_rd_u64(buf + 16u64) ?? 0u64
+    let path_p = guest_rd_u64(buf + 24u64) ?? 0u64
+    st.svr_shares[idx].share_type = stype
+    st.svr_shares[idx].flags = flags
+    if remark_p != 0u64 { st.svr_shares[idx].remark = read_ansi_z(remark_p) }
+    if path_p != 0u64 { st.svr_shares[idx].path = read_ansi_z(path_p) }
+    st.svr_shares[idx].rw_password = svr_read_pw9(buf + 32u64)
+    st.svr_shares[idx].ro_password = svr_read_pw9(buf + 41u64)
+    NERR_SUCCESS
+}
+
+priv fn svr_net_server_get_info(
+    server: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+    pcb_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
+    if pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+
+    let comp = svr_local_computer_name()
+    let container = "WORKGROUP"
+    let sv_type = SVR_SV_TYPE_WORKSTATION | SVR_SV_TYPE_NT
+    let needed = match level {
+        0i16 => SZ_SERVER_INFO_0
+        1i16 => SZ_SERVER_INFO_1 + 1u64
+        _ => SZ_SERVER_INFO_50 + 1u64 + container.len() + 1u64 + 1u64 + 1u64
+    }
+    let _ = guest_wr_u16(pcb_total, low_u16(min64(needed, 65535u64)))
+    if buf == 0u64 || cb_buf.to_u64() < needed { return NERR_BUF_TOO_SMALL }
+    let packer = LmBuf { base: buf, head: 0u64, tail: cb_buf.to_u64() }
+    match level {
+        0i16 => {
+            let v = alloc_zero_vec_u8(SZ_SERVER_INFO_0)
+            write_fixed_into(mut v, 0u64, 16u64, comp)
+            if lm_push_bytes(mut packer, v.view_of()).is_none() { return NERR_BUF_TOO_SMALL }
+        }
+        1i16 => {
+            let .Some(cp) = lm_push_str(mut packer, "") else { return NERR_BUF_TOO_SMALL }
+            let v = alloc_zero_vec_u8(SZ_SERVER_INFO_1)
+            write_fixed_into(mut v, 0u64, 16u64, comp)
+            v[16u64] = 10u8
+            v[17u64] = 0u8
+            put_u32_le(mut v, 18u64, sv_type)
+            put_u64_le(mut v, 22u64, cp)
+            if lm_push_bytes(mut packer, v.view_of()).is_none() { return NERR_BUF_TOO_SMALL }
+        }
+        _ => {
+            let .Some(cp) = lm_push_str(mut packer, "") else { return NERR_BUF_TOO_SMALL }
+            let .Some(ctp) = lm_push_str(mut packer, container) else { return NERR_BUF_TOO_SMALL }
+            let .Some(sp) = lm_push_str(mut packer, "") else { return NERR_BUF_TOO_SMALL }
+            let .Some(dp) = lm_push_str(mut packer, "") else { return NERR_BUF_TOO_SMALL }
+            let v = alloc_zero_vec_u8(SZ_SERVER_INFO_50)
+            write_fixed_into(mut v, 0u64, 16u64, comp)
+            v[16u64] = 10u8
+            v[17u64] = 0u8
+            put_u32_le(mut v, 18u64, sv_type)
+            put_u64_le(mut v, 22u64, cp)
+            put_u16_le(mut v, 30u64, SEC_SECURITY_WINNT)
+            put_u16_le(mut v, 32u64, 0u16)
+            put_u64_le(mut v, 34u64, ctp)
+            put_u64_le(mut v, 42u64, sp)
+            put_u64_le(mut v, 50u64, dp)
+            if lm_push_bytes(mut packer, v.view_of()).is_none() { return NERR_BUF_TOO_SMALL }
+        }
+    }
+    NERR_SUCCESS
+}
+
+priv fn svr_net_security_get_info(
+    server: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+    pcb_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
+    if pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 1i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    let container = "WORKGROUP"
+    let needed = SZ_SECURITY_INFO_1 + container.len() + 3u64
+    let _ = guest_wr_u16(pcb_total, low_u16(needed))
+    if buf == 0u64 || cb_buf.to_u64() < needed { return NERR_BUF_TOO_SMALL }
+    let packer = LmBuf { base: buf, head: 0u64, tail: cb_buf.to_u64() }
+    let .Some(ctp) = lm_push_str(mut packer, container) else { return NERR_BUF_TOO_SMALL }
+    let .Some(sp) = lm_push_str(mut packer, "") else { return NERR_BUF_TOO_SMALL }
+    let .Some(dp) = lm_push_str(mut packer, "") else { return NERR_BUF_TOO_SMALL }
+    let v = alloc_zero_vec_u8(SZ_SECURITY_INFO_1)
+    put_u32_le(mut v, 0u64, SEC_SECURITY_SHARE)
+    put_u64_le(mut v, 4u64, ctp)
+    put_u64_le(mut v, 12u64, sp)
+    put_u64_le(mut v, 20u64, dp)
+    if lm_push_bytes(mut packer, v.view_of()).is_none() { return NERR_BUF_TOO_SMALL }
+    NERR_SUCCESS
+}
+
+priv fn svr_is_session_level(level: i16) -> bool {
+    level == 0i16 || level == 1i16 || level == 2i16 || level == 10i16 || level == 50i16
+}
+
+priv fn svr_net_session_enum(
+    server: u64,
+    level: i16,
+    pc_read: u64,
+    pc_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
+    if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
+    if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !svr_is_session_level(level) { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    NERR_SUCCESS
+}
+
+priv fn svr_net_session_get_info(
+    server: u64,
+    client: u64,
+    level: i16,
+    pcb_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
+    if client == 0u64 || pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !svr_is_session_level(level) { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    NERR_CLIENT_NAME_NOT_FOUND
+}
+
+priv fn svr_net_session_del(
+    server: u64,
+    client: u64,
+    reserved: i16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if client == 0u64 || reserved != 0i16 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    NERR_CLIENT_NAME_NOT_FOUND
+}
+
+priv fn svr_net_conn_enum(
+    server: u64,
+    qualifier: u64,
+    level: i16,
+    pc_read: u64,
+    pc_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
+    if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
+    if qualifier == 0u64 || pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    NERR_SUCCESS
+}
+
+priv fn svr_net_file_enum(
+    server: u64,
+    level: i16,
+    pc_read: u64,
+    pc_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
+    if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
+    if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    NERR_SUCCESS
+}
+
+priv fn svr_net_file_close(server: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    NERR_FILE_ID_NOT_FOUND
+}
+
+priv fn svr_read_acl_entries(
+    buf: u64,
+    cb_buf: u16,
+    count_i: i16,
+) -> Option<Vec<SvrAclEntry>> needs { port_guest_mem.GuestMemSys } {
+    if count_i < 0i16 { return .None }
+    let count = i16_to_u16(count_i).to_u64()
+    if cb_buf.to_u64() < SZ_ACCESS_INFO_1 + count * SZ_ACCESS_LIST { return .None }
+    let out: Vec<SvrAclEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = buf + SZ_ACCESS_INFO_1 + i * SZ_ACCESS_LIST
+        let ug = read_ansi_z(guest_rd_u64(base) ?? 0u64)
+        let acc = guest_rd_u16(base + 8u64) ?? 0u16
+        out.push(SvrAclEntry { ugname: move ug, access: acc })
+    }
+    .Some(move out)
+}
+
+priv fn svr_net_access_add(
+    mut st: NetRas4State,
+    server: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if buf == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 1i16 { return ERROR_INVALID_LEVEL }
+    if cb_buf.to_u64() < SZ_ACCESS_INFO_1 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    let res_p = guest_rd_u64(buf) ?? 0u64
+    let attr = u16_to_i16(guest_rd_u16(buf + 8u64) ?? 0u16)
+    let count_i = u16_to_i16(guest_rd_u16(buf + 10u64) ?? 0u16)
+    if res_p == 0u64 || count_i < 0i16 { return ERROR_INVALID_PARAMETER }
+    let resource = read_ansi_z(res_p)
+    if resource.is_empty() { return ERROR_INVALID_PARAMETER }
+    let .Some(entries) = svr_read_acl_entries(buf, cb_buf, count_i) else { return ERROR_INVALID_PARAMETER }
+    let key = ascii_upper(resource)
+    if st.svr_acl_map.contains(key) { return NERR_RESOURCE_EXISTS }
+    let idx = st.svr_acls.len()
+    st.svr_acls.push(SvrResourceAcl {
+        live: true
+        key: key.clone()
+        resource: move resource
+        attr
+        entries: move entries
+    })
+    st.svr_acl_map.insert(move key, idx)
+    NERR_SUCCESS
+}
+
+priv fn svr_net_access_del(
+    mut st: NetRas4State,
+    server: u64,
+    resource: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if resource == 0u64 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    let key = ascii_upper(read_ansi_z(resource))
+    let .Some(idx) = st.svr_acl_map.remove(key) else { return NERR_RESOURCE_NOT_FOUND }
+    st.svr_acls[idx].live = false
+    NERR_SUCCESS
+}
+
+priv fn svr_pack_acl_entry(
+    mut packer: LmBuf,
+    level: i16,
+    acl: SvrResourceAcl,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if level == 0i16 {
+        let .Some(rp) = lm_push_str(mut packer, acl.resource) else { return false }
+        let v = alloc_zero_vec_u8(SZ_ACCESS_INFO_0)
+        put_u64_le(mut v, 0u64, rp)
+        return lm_push_bytes(mut packer, v.view_of()).is_some()
+    }
+    let .Some(need) = svr_acl_size(1i16, acl) else { return false }
+    if packer.head + need > packer.tail { return false }
+    let .Some(rp) = lm_push_str(mut packer, acl.resource) else { return false }
+    let hdr = alloc_zero_vec_u8(SZ_ACCESS_INFO_1)
+    put_u64_le(mut hdr, 0u64, rp)
+    put_u16_le(mut hdr, 8u64, i16_to_u16(acl.attr))
+    put_u16_le(mut hdr, 10u64, low_u16(min64(acl.entries.len(), 32767u64)))
+    if lm_push_bytes(mut packer, hdr.view_of()).is_none() { return false }
+    for i in 0u64..acl.entries.len() {
+        let .Some(up) = lm_push_str(mut packer, acl.entries[i].ugname) else { return false }
+        let item = alloc_zero_vec_u8(SZ_ACCESS_LIST)
+        put_u64_le(mut item, 0u64, up)
+        put_u16_le(mut item, 8u64, acl.entries[i].access)
+        if lm_push_bytes(mut packer, item.view_of()).is_none() { return false }
+    }
+    true
+}
+
+priv fn svr_net_access_get_info(
+    st: NetRas4State,
+    server: u64,
+    resource: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+    pcb_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
+    if resource == 0u64 || pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    let key = ascii_upper(read_ansi_z(resource))
+    let .Some(idx) = st.svr_acl_map.lookup(key) else { return NERR_RESOURCE_NOT_FOUND }
+    let acl = svr_clone_acl(st.svr_acls[idx])
+    let needed = svr_acl_size(level, acl) ?? 0u64
+    let _ = guest_wr_u16(pcb_total, low_u16(min64(needed, 65535u64)))
+    if buf == 0u64 || cb_buf.to_u64() < needed { return NERR_BUF_TOO_SMALL }
+    let packer = LmBuf { base: buf, head: 0u64, tail: cb_buf.to_u64() }
+    if !svr_pack_acl_entry(mut packer, level, acl) { return NERR_BUF_TOO_SMALL }
+    NERR_SUCCESS
+}
+
+priv fn svr_net_access_set_info(
+    mut st: NetRas4State,
+    server: u64,
+    resource: u64,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if resource == 0u64 || buf == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 1i16 { return ERROR_INVALID_LEVEL }
+    if cb_buf.to_u64() < SZ_ACCESS_INFO_1 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    let attr = u16_to_i16(guest_rd_u16(buf + 8u64) ?? 0u16)
+    let count_i = u16_to_i16(guest_rd_u16(buf + 10u64) ?? 0u16)
+    let .Some(entries) = svr_read_acl_entries(buf, cb_buf, count_i) else { return ERROR_INVALID_PARAMETER }
+    let key = ascii_upper(read_ansi_z(resource))
+    let .Some(idx) = st.svr_acl_map.lookup(key) else { return NERR_RESOURCE_NOT_FOUND }
+    st.svr_acls[idx].attr = attr
+    st.svr_acls[idx].entries = move entries
+    NERR_SUCCESS
+}
+
+priv fn svr_net_access_enum(
+    st: NetRas4State,
+    server: u64,
+    base_path: u64,
+    recursive: i16,
+    level: i16,
+    buf: u64,
+    cb_buf: u16,
+    pc_read: u64,
+    pc_total: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
+    if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
+    if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
+    if level != 0i16 && level != 1i16 { return ERROR_INVALID_LEVEL }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+
+    let prefix = if base_path == 0u64 { "" } else { ascii_upper(read_ansi_z(base_path)) }
+    let keys = svr_sorted_keys(st.svr_acl_map.keys_view())
+    let matched: Vec<u64> = []
+    for k in keys {
+        let keep = if prefix.is_empty() {
+            true
+        } else if recursive != 0i16 {
+            k.starts_with(prefix)
+        } else {
+            k == prefix
+        }
+        if keep {
+            if st.svr_acl_map.lookup(k) is .Some(idx) { matched.push(idx) }
+        }
+    }
+    let total = low_u16(min64(matched.len(), 65535u64))
+    let _ = guest_wr_u16(pc_total, total)
+    if matched.is_empty() { return NERR_SUCCESS }
+    if buf == 0u64 || cb_buf == 0u16 { return ERROR_MORE_DATA }
+
+    let packer = LmBuf { base: buf, head: 0u64, tail: cb_buf.to_u64() }
+    let written: u16 = 0u16
+    for idx in matched {
+        let acl = svr_clone_acl(st.svr_acls[idx])
+        if !svr_pack_acl_entry(mut packer, level, acl) { break }
+        if written < 65535u16 { written += 1u16 }
+    }
+    let _ = guest_wr_u16(pc_read, written)
+    if written < total {
+        if written == 0u16 { NERR_BUF_TOO_SMALL } else { ERROR_MORE_DATA }
+    } else {
+        NERR_SUCCESS
+    }
+}
+
+priv fn svr_net_access_get_user_perms(
+    st: NetRas4State,
+    server: u64,
+    ug_name: u64,
+    resource: u64,
+    pus_perms: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if pus_perms != 0u64 { let _ = guest_wr_u16(pus_perms, ACCESS_NONE) }
+    if ug_name == 0u64 || resource == 0u64 || pus_perms == 0u64 { return ERROR_INVALID_PARAMETER }
+    if svr_validate_server_a(server) is .Err(e) { return e }
+    let user = read_ansi_z(ug_name)
+    let key = ascii_upper(read_ansi_z(resource))
+    let perms = match st.svr_acl_map.lookup(key) {
+        .Some(idx) => {
+            let mask: u16 = ACCESS_NONE
+            for i in 0u64..st.svr_acls[idx].entries.len() {
+                let n = st.svr_acls[idx].entries[i].ugname
+                if ascii_eq_ci(n, user) || ascii_eq_ci(n, "USERS") || ascii_eq_ci(n, "EVERYONE") {
+                    mask |= st.svr_acls[idx].entries[i].access
+                }
+            }
+            mask
+        }
+        .None => ACCESS_ALL
+    }
+    let _ = guest_wr_u16(pus_perms, perms)
+    NERR_SUCCESS
+}
+
+priv fn svr_net_access_check(
+    st: NetRas4State,
+    reserved: u64,
+    user_name: u64,
+    resource: u64,
+    operation: u16,
+    pus_result: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pus_result != 0u64 { let _ = guest_wr_u16(pus_result, low_u16(ERROR_ACCESS_DENIED.to_u64())) }
+    if reserved != 0u64 || user_name == 0u64 || resource == 0u64 || pus_result == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let user = read_ansi_z(user_name)
+    let key = ascii_upper(read_ansi_z(resource))
+    let perms = match st.svr_acl_map.lookup(key) {
+        .Some(idx) => {
+            let mask: u16 = ACCESS_NONE
+            for i in 0u64..st.svr_acls[idx].entries.len() {
+                let n = st.svr_acls[idx].entries[i].ugname
+                if ascii_eq_ci(n, user) || ascii_eq_ci(n, "USERS") || ascii_eq_ci(n, "EVERYONE") {
+                    mask |= st.svr_acls[idx].entries[i].access
+                }
+            }
+            mask
+        }
+        .None => ACCESS_ALL
+    }
+    let res = if (perms & operation) == operation { 0u16 } else { low_u16(ERROR_ACCESS_DENIED.to_u64()) }
+    let _ = guest_wr_u16(pus_result, res)
+    NERR_SUCCESS
+}

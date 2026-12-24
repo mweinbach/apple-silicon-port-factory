@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/webservices/xml.rs and
+// crates/win32-rt/src/misc/webservices.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/webservices/).
+// Copyright 2015-2017 Hans Leidekker for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Internal XML parser/serializer, UTF-8/UTF-16 decoder, Base64 codec, NCName
+/// validator, and URL percent codec backing `webservices.dll`.
+namespace win32_t3_net_ras_4
+
+priv const WS_XML_NODE_TYPE_ELEMENT: u32 = 1u32
+priv const WS_XML_NODE_TYPE_TEXT: u32 = 2u32
+priv const WS_XML_NODE_TYPE_END_ELEMENT: u32 = 3u32
+priv const WS_XML_NODE_TYPE_COMMENT: u32 = 4u32
+priv const WS_XML_NODE_TYPE_CDATA: u32 = 6u32
+priv const WS_XML_NODE_TYPE_END_CDATA: u32 = 7u32
+priv const WS_XML_NODE_TYPE_EOF: u32 = 8u32
+priv const WS_XML_NODE_TYPE_BOF: u32 = 9u32
+
+priv const WS_URL_HTTP_SCHEME_TYPE: u32 = 0u32
+priv const WS_URL_HTTPS_SCHEME_TYPE: u32 = 1u32
+priv const WS_URL_NETTCP_SCHEME_TYPE: u32 = 2u32
+priv const WS_URL_SOAPUDP_SCHEME_TYPE: u32 = 3u32
+priv const WS_URL_NETPIPE_SCHEME_TYPE: u32 = 4u32
+priv const WS_URL_FLAGS_ZERO_TERMINATE: u32 = 0x4u32
+
+priv fn ws_simple_event(kind: u32) -> WsXmlEvent {
+    WsXmlEvent { kind, prefix: "", local_name: "", ns: "", attrs: [], is_empty: false, text: "" }
+}
+
+priv fn ws_text_event(kind: u32, move text: str) -> WsXmlEvent {
+    WsXmlEvent { kind, prefix: "", local_name: "", ns: "", attrs: [], is_empty: false, text: move text }
+}
+
+priv fn ws_clone_attr(a: WsParsedAttr) -> WsParsedAttr {
+    WsParsedAttr {
+        prefix: a.prefix.clone()
+        local_name: a.local_name.clone()
+        ns: a.ns.clone()
+        value: a.value.clone()
+        is_xmlns: a.is_xmlns
+        single_quote: a.single_quote
+    }
+}
+
+priv fn ws_clone_event(e: WsXmlEvent) -> WsXmlEvent {
+    let attrs: Vec<WsParsedAttr> = Vec.with_capacity(e.attrs.len())
+    for i in 0u64..e.attrs.len() { attrs.push(ws_clone_attr(e.attrs[i])) }
+    WsXmlEvent {
+        kind: e.kind
+        prefix: e.prefix.clone()
+        local_name: e.local_name.clone()
+        ns: e.ns.clone()
+        attrs: move attrs
+        is_empty: e.is_empty
+        text: e.text.clone()
+    }
+}
+
+priv fn ws_clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in m.keys_view() {
+        if m.get_view(k) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    move out
+}
+
+priv fn ws_xml_escape_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x26u8 { out.push_str("&amp;") }
+        else if b == 0x3Cu8 { out.push_str("&lt;") }
+        else if b == 0x3Eu8 { out.push_str("&gt;") }
+        else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ws_xml_escape_attr(s: str, single_quote: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x26u8 { out.push_str("&amp;") }
+        else if b == 0x3Cu8 { out.push_str("&lt;") }
+        else if b == 0x3Eu8 { out.push_str("&gt;") }
+        else if b == 0x22u8 && !single_quote { out.push_str("&quot;") }
+        else if b == 0x27u8 && single_quote { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ws_xml_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let .Some(amp) = find_byte_from(s, 0x26u8, pos) else {
+            out.push_str(s[pos..n])
+            break
+        }
+        out.push_str(s[pos..amp])
+        let after_amp = amp + 1u64
+        let .Some(semi) = find_byte_from(s, 0x3Bu8, after_amp) else {
+            out.push_byte(0x26u8)
+            out.push_str(s[after_amp..n])
+            break
+        }
+        let ent = s[after_amp..semi].clone()
+        pos = semi + 1u64
+        if ent == "amp" { out.push_byte(0x26u8) }
+        else if ent == "lt" { out.push_byte(0x3Cu8) }
+        else if ent == "gt" { out.push_byte(0x3Eu8) }
+        else if ent == "quot" { out.push_byte(0x22u8) }
+        else if ent == "apos" { out.push_byte(0x27u8) }
+        else if ent.starts_with("#x") || ent.starts_with("#X") {
+            if parse_hex_u32(ent[2u64..ent.len()].clone()) is .Some(cp) && is_valid_unicode_scalar(cp) {
+                push_utf8_char(mut out, cp)
+            }
+        } else if ent.starts_with("#") {
+            if parse_u32_dec(ent[1u64..ent.len()].clone()) is .Some(cp) && is_valid_unicode_scalar(cp) {
+                push_utf8_char(mut out, cp)
+            }
+        } else {
+            out.push_byte(0x26u8)
+            out.push_str(ent)
+            out.push_byte(0x3Bu8)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ws_split_qname(qname: str) -> (str, str) {
+    match split_once_byte(qname, 0x3Au8) {
+        .Some((p, l)) => (move p, move l)
+        .None => ("", qname.clone())
+    }
+}
+
+priv fn ws_decode_utf16_be(raw: [u8], start: u64) -> Option<str> {
+    let len = raw.len() - start
+    if len % 2u64 != 0u64 { return .None }
+    let swapped: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        swapped.push(raw[start + i + 1u64])
+        swapped.push(raw[start + i])
+        i += 2u64
+    }
+    (try win32_rt_base.utf16le_to_utf8(swapped.view_of())).ok()
+}
+
+priv fn ws_decode_xml_bytes(bytes: [u8], charset: u32) -> Option<str> {
+    let n = bytes.len()
+    if n == 0u64 { return .Some("") }
+    let has_le_bom = n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8
+    let has_be_bom = n >= 2u64 && bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8
+    let has_u8_bom = n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8
+    let eff = if charset == 0u32 {
+        if has_le_bom { 2u32 }
+        else if has_be_bom { 3u32 }
+        else if has_u8_bom { 1u32 }
+        else if n >= 2u64 && bytes[1u64] == 0u8 { 2u32 }
+        else if n >= 2u64 && bytes[0u64] == 0u8 { 3u32 }
+        else { 1u32 }
+    } else {
+        charset
+    }
+    if eff == 2u32 {
+        let start = if has_le_bom { 2u64 } else { 0u64 }
+        if (n - start) % 2u64 != 0u64 { return .None }
+        let sl: Vec<u8> = Vec.with_capacity(n - start)
+        for i in start..n { sl.push(bytes[i]) }
+        return (try win32_rt_base.utf16le_to_utf8(sl.view_of())).ok()
+    }
+    if eff == 3u32 {
+        let start = if has_be_bom { 2u64 } else { 0u64 }
+        return ws_decode_utf16_be(bytes, start)
+    }
+    let start = if has_u8_bom { 3u64 } else { 0u64 }
+    let sl: Vec<u8> = Vec.with_capacity(n - start)
+    for i in start..n { sl.push(bytes[i]) }
+    (try std.text.from_utf8(sl)).ok()
+}
+
+priv fn ws_scan_start_tag(input: str, pos: u64) -> Option<(str, u64)> {
+    let i = pos + 1u64
+    let n = input.len()
+    let quote: u8 = 0u8
+    while i < n {
+        let b = input.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 0x22u8 || b == 0x27u8 {
+            quote = b
+        } else if b == 0x3Eu8 {
+            return .Some((input[(pos + 1u64)..i].clone(), i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ws_parse_tag_and_attrs(s: str) -> Option<(str, Vec<(str, str, bool)>)> {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && ascii_is_ws(s.byte(i)) { i += 1u64 }
+    let ns = i
+    while i < n && !ascii_is_ws(s.byte(i)) { i += 1u64 }
+    if i == ns { return .None }
+    let qname = s[ns..i].clone()
+    let attrs: Vec<(str, str, bool)> = []
+    while i < n {
+        while i < n && ascii_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let ks = i
+        while i < n && !ascii_is_ws(s.byte(i)) && s.byte(i) != 0x3Du8 { i += 1u64 }
+        let key = s[ks..i].clone()
+        while i < n && ascii_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n || s.byte(i) != 0x3Du8 { return .None }
+        i += 1u64
+        while i < n && ascii_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n || (s.byte(i) != 0x22u8 && s.byte(i) != 0x27u8) { return .None }
+        let q = s.byte(i)
+        i += 1u64
+        let vs = i
+        while i < n && s.byte(i) != q { i += 1u64 }
+        if i >= n { return .None }
+        let val = ws_xml_unescape(s[vs..i].clone())
+        i += 1u64
+        attrs.push((move key, move val, q == 0x27u8))
+    }
+    .Some((move qname, move attrs))
+}
+
+priv fn ws_starts_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() { return false }
+    for i in 0u64..lit.len() {
+        if s.byte(pos + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ws_parse_xml_events(input: str) -> Option<Vec<WsXmlEvent>> {
+    let events: Vec<WsXmlEvent> = [ws_simple_event(WS_XML_NODE_TYPE_BOF)]
+    let ns_stack: Vec<Map<str, str>> = [Map.new()]
+    let open_tags: Vec<str> = []
+    let n = input.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if input.byte(pos) == 0x3Cu8 {
+            if ws_starts_at(input, pos, "<!--") {
+                let .Ok(end) = (try input.find_from("-->", pos + 4u64)) else { return .None }
+                events.push(ws_text_event(WS_XML_NODE_TYPE_COMMENT, input[(pos + 4u64)..end].clone()))
+                pos = end + 3u64
+            } else if ws_starts_at(input, pos, "<![CDATA[") {
+                let .Ok(end) = (try input.find_from("]]>", pos + 9u64)) else { return .None }
+                let data = input[(pos + 9u64)..end].clone()
+                events.push(ws_simple_event(WS_XML_NODE_TYPE_CDATA))
+                if !data.is_empty() { events.push(ws_text_event(WS_XML_NODE_TYPE_TEXT, move data)) }
+                events.push(ws_simple_event(WS_XML_NODE_TYPE_END_CDATA))
+                pos = end + 3u64
+            } else if ws_starts_at(input, pos, "<?") {
+                let .Ok(end) = (try input.find_from("?>", pos + 2u64)) else { return .None }
+                pos = end + 2u64
+            } else if ws_starts_at(input, pos, "<!") {
+                let .Some(end) = find_byte_from(input, 0x3Eu8, pos + 2u64) else { return .None }
+                pos = end + 1u64
+            } else if ws_starts_at(input, pos, "</") {
+                let .Some(end) = find_byte_from(input, 0x3Eu8, pos + 2u64) else { return .None }
+                let tag = trim_ascii(input[(pos + 2u64)..end].clone())
+                let .Ok(expected) = (try open_tags.pop()) else { return .None }
+                if expected != tag { return .None }
+                let _ = (try ns_stack.pop()).ok()
+                events.push(ws_simple_event(WS_XML_NODE_TYPE_END_ELEMENT))
+                pos = end + 1u64
+            } else {
+                let .Some((tag_str, next_pos)) = ws_scan_start_tag(input, pos) else { return .None }
+                pos = next_pos
+                let inner0 = trim_ascii(tag_str)
+                let (inner, is_empty) = if inner0.ends_with("/") {
+                    (trim_ascii_end(inner0[0u64..(inner0.len() - 1u64)].clone()), true)
+                } else {
+                    (move inner0, false)
+                }
+                let .Some((qname, raw_attrs)) = ws_parse_tag_and_attrs(inner) else { return .None }
+                let scope = if ns_stack.is_empty() {
+                    Map.new()
+                } else {
+                    ws_clone_str_map(ns_stack[ns_stack.len() - 1u64])
+                }
+                let parsed_attrs: Vec<WsParsedAttr> = Vec.with_capacity(raw_attrs.len())
+                for i in 0u64..raw_attrs.len() {
+                    let an = raw_attrs[i].0
+                    let av = raw_attrs[i].1
+                    let sq = raw_attrs[i].2
+                    if an == "xmlns" {
+                        scope.insert("", av.clone())
+                        parsed_attrs.push(WsParsedAttr {
+                            prefix: "", local_name: "", ns: "", value: av.clone(), is_xmlns: true, single_quote: sq
+                        })
+                    } else if an.starts_with("xmlns:") {
+                        let pfx = an[6u64..an.len()].clone()
+                        scope.insert(pfx.clone(), av.clone())
+                        parsed_attrs.push(WsParsedAttr {
+                            prefix: move pfx, local_name: "", ns: "", value: av.clone(), is_xmlns: true, single_quote: sq
+                        })
+                    }
+                }
+                for i in 0u64..raw_attrs.len() {
+                    let an = raw_attrs[i].0
+                    let av = raw_attrs[i].1
+                    let sq = raw_attrs[i].2
+                    if an == "xmlns" || an.starts_with("xmlns:") { continue }
+                    let (apfx, alocal) = ws_split_qname(an)
+                    let ans = if apfx.is_empty() {
+                        ""
+                    } else if apfx == "xml" {
+                        "http://www.w3.org/XML/1998/namespace"
+                    } else {
+                        match scope.get_view(apfx) {
+                            .Some(v) => v.to_owned()
+                            .None => ""
+                        }
+                    }
+                    parsed_attrs.push(WsParsedAttr {
+                        prefix: move apfx, local_name: move alocal, ns: move ans, value: av.clone(), is_xmlns: false, single_quote: sq
+                    })
+                }
+                let (epfx, elocal) = ws_split_qname(qname)
+                let ens = match scope.get_view(epfx) {
+                    .Some(v) => v.to_owned()
+                    .None => ""
+                }
+                events.push(WsXmlEvent {
+                    kind: WS_XML_NODE_TYPE_ELEMENT
+                    prefix: move epfx
+                    local_name: move elocal
+                    ns: move ens
+                    attrs: move parsed_attrs
+                    is_empty
+                    text: ""
+                })
+                if is_empty {
+                    events.push(ws_simple_event(WS_XML_NODE_TYPE_END_ELEMENT))
+                } else {
+                    open_tags.push(move qname)
+                    ns_stack.push(move scope)
+                }
+            }
+        } else {
+            let next_lt = find_byte_from(input, 0x3Cu8, pos) ?? n
+            let raw_text = input[pos..next_lt].clone()
+            pos = next_lt
+            if !raw_text.is_empty() {
+                let text = ws_xml_unescape(raw_text)
+                if !open_tags.is_empty() || !text.trim().is_empty() {
+                    events.push(ws_text_event(WS_XML_NODE_TYPE_TEXT, move text))
+                }
+            }
+        }
+    }
+    if !open_tags.is_empty() { return .None }
+    events.push(ws_simple_event(WS_XML_NODE_TYPE_EOF))
+    .Some(move events)
+}
+
+priv fn ws_push_parsed_attr(mut out: Vec<u8>, a: WsParsedAttr) {
+    let q = if a.single_quote { 0x27u8 } else { 0x22u8 }
+    if a.is_xmlns {
+        if a.prefix.is_empty() {
+            ws_push_str_bytes(mut out, " xmlns=")
+        } else {
+            ws_push_str_bytes(mut out, " xmlns:")
+            ws_push_str_bytes(mut out, a.prefix)
+            out.push(0x3Du8)
+        }
+    } else {
+        out.push(0x20u8)
+        if !a.prefix.is_empty() {
+            ws_push_str_bytes(mut out, a.prefix)
+            out.push(0x3Au8)
+        }
+        ws_push_str_bytes(mut out, a.local_name)
+        out.push(0x3Du8)
+    }
+    out.push(q)
+    ws_push_str_bytes(mut out, ws_xml_escape_attr(a.value, a.single_quote))
+    out.push(q)
+}
+
+priv fn ws_push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn ws_serialize_events(events: [WsXmlEvent]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let stack: Vec<str> = []
+    for i in 0u64..events.len() {
+        let k = events[i].kind
+        if k == WS_XML_NODE_TYPE_ELEMENT {
+            let tag = if events[i].prefix.is_empty() {
+                events[i].local_name.clone()
+            } else {
+                let s = events[i].prefix.clone()
+                s.push(":")
+                s.push(events[i].local_name)
+                move s
+            }
+            out.push(0x3Cu8)
+            ws_push_str_bytes(mut out, tag)
+            for j in 0u64..events[i].attrs.len() {
+                ws_push_parsed_attr(mut out, events[i].attrs[j])
+            }
+            out.push(0x3Eu8)
+            stack.push(move tag)
+        } else if k == WS_XML_NODE_TYPE_END_ELEMENT {
+            if (try stack.pop()) is .Ok(tag) {
+                ws_push_str_bytes(mut out, "</")
+                ws_push_str_bytes(mut out, tag)
+                out.push(0x3Eu8)
+            }
+        } else if k == WS_XML_NODE_TYPE_TEXT {
+            ws_push_str_bytes(mut out, ws_xml_escape_text(events[i].text))
+        } else if k == WS_XML_NODE_TYPE_COMMENT {
+            ws_push_str_bytes(mut out, "<!--")
+            ws_push_str_bytes(mut out, events[i].text)
+            ws_push_str_bytes(mut out, "-->")
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Base64 codec, NCName validator & URL codec
+// ---------------------------------------------------------------------------
+
+priv const B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn ws_base64_encode(input: [u8]) -> str {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = input[i].to_u32()
+        let b1 = if i + 1u64 < n { input[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { input[i + 2u64].to_u32() } else { 0u32 }
+        let t = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(B64_ALPHA.byte(((t >> 18u32) & 0x3Fu32).to_u64()))
+        out.push_byte(B64_ALPHA.byte(((t >> 12u32) & 0x3Fu32).to_u64()))
+        out.push_byte(if i + 1u64 < n { B64_ALPHA.byte(((t >> 6u32) & 0x3Fu32).to_u64()) } else { 0x3Du8 })
+        out.push_byte(if i + 2u64 < n { B64_ALPHA.byte((t & 0x3Fu32).to_u64()) } else { 0x3Du8 })
+        i += 3u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn ws_base64_decode(input: str) -> Option<Vec<u8>> {
+    let vals: Vec<u8> = Vec.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        if ascii_is_ws(b) { continue }
+        let v = if b >= 0x41u8 && b <= 0x5Au8 { b - 0x41u8 }
+            else if b >= 0x61u8 && b <= 0x7Au8 { b - 0x61u8 + 26u8 }
+            else if b >= 0x30u8 && b <= 0x39u8 { b - 0x30u8 + 52u8 }
+            else if b == 0x2Bu8 { 62u8 }
+            else if b == 0x2Fu8 { 63u8 }
+            else if b == 0x3Du8 { 64u8 }
+            else { return .None }
+        vals.push(v)
+    }
+    if vals.len() % 4u64 != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity((vals.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let c0 = vals[i]
+        let c1 = vals[i + 1u64]
+        let c2 = vals[i + 2u64]
+        let c3 = vals[i + 3u64]
+        if c0 == 64u8 || c1 == 64u8 { return .None }
+        out.push((c0 << 2u8) | (c1 >> 4u8))
+        if c2 != 64u8 {
+            out.push(((c1 & 0x0Fu8) << 4u8) | (c2 >> 2u8))
+            if c3 != 64u8 {
+                out.push(((c2 & 0x03u8) << 6u8) | c3)
+            }
+        }
+        i += 4u64
+    }
+    .Some(move out)
+}
+
+priv fn ws_is_valid_ncname(s: str) -> bool {
+    let first_seen = false
+    for cp in s.chars() {
+        if !first_seen {
+            first_seen = true
+            let ok = (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+                || cp == 0x5Fu32 || cp >= 0xC0u32
+            if !ok { return false }
+        } else {
+            if cp == 0x3Au32 { return false }
+            let ok = (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+                || (cp >= 0x30u32 && cp <= 0x39u32) || cp == 0x5Fu32 || cp == 0x2Du32
+                || cp == 0x2Eu32 || cp >= 0xB7u32
+            if !ok { return false }
+        }
+    }
+    first_seen
+}
+
+priv fn ws_scheme_from_str(s: str) -> Option<u32> {
+    if ascii_eq_ci(s, "http") { return .Some(WS_URL_HTTP_SCHEME_TYPE) }
+    if ascii_eq_ci(s, "https") { return .Some(WS_URL_HTTPS_SCHEME_TYPE) }
+    if ascii_eq_ci(s, "net.tcp") { return .Some(WS_URL_NETTCP_SCHEME_TYPE) }
+    if ascii_eq_ci(s, "soap.udp") { return .Some(WS_URL_SOAPUDP_SCHEME_TYPE) }
+    if ascii_eq_ci(s, "net.pipe") { return .Some(WS_URL_NETPIPE_SCHEME_TYPE) }
+    .None
+}
+
+priv fn ws_scheme_to_str(scheme: u32) -> Option<str> {
+    match scheme {
+        0u32 => .Some("http")
+        1u32 => .Some("https")
+        2u32 => .Some("net.tcp")
+        3u32 => .Some("soap.udp")
+        4u32 => .Some("net.pipe")
+        _ => .None
+    }
+}
+
+priv fn ws_default_port(scheme: u32) -> u16 {
+    match scheme {
+        0u32 => 80u16
+        1u32 => 443u16
+        2u32 => 808u16
+        3u32 | 4u32 => 65535u16
+        _ => 0u16
+    }
+}
+
+priv fn ws_percent_decode(s: str) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 0x25u8 && i + 2u64 < n {
+            if hex_nibble(s.byte(i + 1u64)) is .Some(hi) {
+                if hex_nibble(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+priv fn ws_percent_encode(s: str, keep_slash: bool, keep_q: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = ascii_is_alnum(b)
+            || (keep_slash && b == 0x2Fu8) || (keep_q && b == 0x3Fu8)
+            || b == 0x2Du8 || b == 0x5Fu8 || b == 0x2Eu8 || b == 0x7Eu8
+            || b == 0x21u8 || b == 0x24u8 || b == 0x26u8 || b == 0x27u8
+            || b == 0x28u8 || b == 0x29u8 || b == 0x2Au8 || b == 0x2Bu8
+            || b == 0x2Cu8 || b == 0x3Bu8 || b == 0x3Du8 || b == 0x3Au8 || b == 0x40u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8)
+            out.push_byte(hex_upper_digit(b >> 4u8))
+            out.push_byte(hex_upper_digit(b))
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}

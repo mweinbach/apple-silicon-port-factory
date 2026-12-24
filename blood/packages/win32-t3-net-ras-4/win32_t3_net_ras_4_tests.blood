@@ -1,0 +1,917 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_t3_net_ras_4` (Wave W5 slot `0xA7`): dispatch table and
+// registry invariants, 48 fixed ordinals on `rasapi32.dll`, lifecycle and
+// idempotent teardown, fail-closed `NetRas4Host.Unavailable` behavior, and
+// end-to-end coverage across all 9 DLLs.
+// Derived from crates/win32-rt/src/misc/{httpapi,netcfgx,qmgrprxy,rasapi32,
+// rasdlg,snmpapi,svrapi,webservices,wlanui}.rs and submodules
+// (Wine 11.23 / 12.0-rc2).
+// Copyright 1993-2026 the Wine project authors, 2002 Patrik Stridvall,
+// 2007 Hans Leidekker, and 2015-2017 Hans Leidekker for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_t3_net_ras_4
+
+priv const T_CFG_BIND_MODE: u64 = 0x00u64 // 0=unavailable, 1=ok, 2=err(5)
+priv const T_CFG_BIND_CNT: u64 = 0x04u64
+priv const T_CFG_UNBIND_CNT: u64 = 0x08u64
+priv const T_CFG_POLL_MODE: u64 = 0x0Cu64 // 0=unavailable, 1=shutdown
+priv const T_CFG_MONO_MS: u64 = 0x10u64
+priv const T_CFG_RO_ADDR: u64 = 0x18u64
+priv const T_CFG_RO_LEN: u64 = 0x20u64
+priv const T_CFG_ETC_MODE: u64 = 0x28u64 // 1=provide hosts+services
+priv const T_CFG_SHARES_MODE: u64 = 0x2Cu64 // 0=none(fallback), 1=custom
+priv const T_CFG_EVENT_OK: u64 = 0x30u64
+priv const T_CFG_EVENT_SET_CNT: u64 = 0x34u64
+priv const T_CFG_TCP_WRITE_CNT: u64 = 0x38u64
+priv const T_CFG_TCP_CLOSE_CNT: u64 = 0x3Cu64
+
+priv fn t_r32(va: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(va + off)).ok() ?? 0u32
+}
+
+priv fn t_w32(va: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u32(va + off, v)).is_ok()
+}
+
+priv fn t_r16(va: u64, off: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(va + off)).ok() ?? 0u16
+}
+
+priv fn t_w16(va: u64, off: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u16(va + off, v)).is_ok()
+}
+
+priv fn t_r64(va: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(va + off)).ok() ?? 0u64
+}
+
+priv fn t_w64(va: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u64(va + off, v)).is_ok()
+}
+
+priv fn t_inc32(va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    t_w32(va, off, t_r32(va, off) + 1u32)
+}
+
+priv fn t_wr_ansi(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok() }
+    let _ = (try port_guest_mem.wr_u8(va + raw.len(), 0u8)).is_ok()
+}
+
+priv fn t_wr_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+}
+
+priv fn t_alloc_pages(n: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0u64 { 4096u64 } else { ps }
+    let sz = unit * n
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return (0u64, 0u64)
+    }
+    let _ = (try port_guest_mem.zero(va, sz)).is_ok()
+    (va, sz)
+}
+
+priv fn t_free_pages(va: u64, sz: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && sz != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, sz)).is_ok()
+    }
+}
+
+priv fn t_zero_range(va: u64, sz: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.zero(va, sz)).is_ok()
+}
+
+priv fn t_args(rcx: u64, rdx: u64, r8: u64, r9: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: 0u64 }
+}
+
+priv fn t_args_stk(rcx: u64, rdx: u64, r8: u64, r9: u64, stk: u64, extras: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extras.len() { t_w64(stk, i * 8u64, extras[i]) }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stk }
+}
+
+priv fn t_call(
+    mut st: NetRas4State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let .Some(id) = export_id_by_name(dll, name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_by_id_with_host(mut st, id, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_i32(
+    mut st: NetRas4State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    low_u32(t_call(mut st, dll, name, a)).cast_signed()
+}
+
+priv fn t_call_u32(
+    mut st: NetRas4State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    low_u32(t_call(mut st, dll, name, a))
+}
+
+priv fn t_call_vt(
+    mut st: NetRas4State,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let vtbl = t_r64(obj_va, 0u64)
+    let fn_va = t_r64(vtbl, slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_new_state() -> Option<NetRas4State> needs { port_guest_mem.GuestMemSys } {
+    (try NetRas4State.new()).ok()
+}
+
+priv fn t_mk_ws_str(struct_va: u64, data_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = (try port_guest_mem.write_from(data_va, raw.view_of())).is_ok()
+    let units = if raw.len() >= 2u64 { (raw.len() - 2u64) / 2u64 } else { 0u64 }
+    t_w32(struct_va, 0u64, low_u32(units))
+    t_w32(struct_va, 4u64, 0u32)
+    t_w64(struct_va, 8u64, data_va)
+}
+
+priv fn t_mk_ws_xml_str(struct_va: u64, data_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { let _ = (try port_guest_mem.write_from(data_va, raw.view_of())).is_ok() }
+    t_w32(struct_va, 0u64, low_u32(raw.len()))
+    t_w32(struct_va, 4u64, 0u32)
+    t_w64(struct_va, 8u64, data_va)
+    t_w64(struct_va, 16u64, 0u64)
+    t_w32(struct_va, 24u64, 0u32)
+    t_w32(struct_va, 28u64, 0u32)
+}
+
+priv layer MockNetRas4Host(cfg: u64): NetRas4Host needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> {
+        let ro_a = t_r64(cfg, T_CFG_RO_ADDR)
+        let ro_l = t_r64(cfg, T_CFG_RO_LEN)
+        if write && ro_a != 0u64 && ro_l != 0u64 && len > 0u64 {
+            let a_end = addr + len
+            let r_end = ro_a + ro_l
+            if addr < r_end && ro_a < a_end {
+                return .Some(.Some(addr))
+            }
+        }
+        .Some(.None)
+    }
+    fn process_heap_alloc(_z: bool, _b: u64) -> Option<u64> { .None }
+    fn process_heap_realloc(_p: u64, _b: u64) -> Option<u64> { .None }
+    fn process_heap_free(_p: u64) -> bool { false }
+    fn co_task_mem_alloc(_b: u64) -> Option<u64> { .None }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn monotonic_ms() -> Option<u64> { .Some(t_r64(cfg, T_CFG_MONO_MS)) }
+    fn system_time_utc() -> Option<HostSystemTime> {
+        .Some(HostSystemTime { year: 2026u16, month: 12u16, day_of_week: 4u16, day: 24u16, hour: 12u16, minute: 0u16, second: 0u16 })
+    }
+    fn read_guest_etc_text(win_path: str) -> Option<str> {
+        if t_r32(cfg, T_CFG_ETC_MODE) == 0u32 { return .None }
+        if win_path == GUEST_HOSTS_PATH {
+            return .Some("# comment\n10.20.30.40 trapbox.local alias1\n2001:db8::9 v6box.local\n")
+        }
+        if win_path == GUEST_SERVICES_PATH {
+            return .Some("snmp 161/udp\nsnmp-trap 1162/udp snmptrap\n")
+        }
+        .None
+    }
+    fn netapi_local_shares() -> Option<Vec<HostShareInfo>> {
+        if t_r32(cfg, T_CFG_SHARES_MODE) == 0u32 { return .None }
+        .Some([
+            HostShareInfo { netname: "DATA", share_type: 0u32, remark: "User data", path: r"C:\Data" },
+            HostShareInfo { netname: r"IPC$", share_type: 0x8000_0003u32, remark: "Remote IPC", path: "" },
+        ])
+    }
+    fn netapi_computer_name() -> Option<str> { .Some("TESTHOST") }
+    fn http_listener_bind(_k: str, _s: str, _p: u16) -> Option<u32> {
+        t_inc32(cfg, T_CFG_BIND_CNT)
+        let m = t_r32(cfg, T_CFG_BIND_MODE)
+        if m == 0u32 { return .None }
+        if m == 1u32 { return .Some(ERROR_SUCCESS) }
+        .Some(ERROR_ACCESS_DENIED)
+    }
+    fn http_listener_unbind(_k: str) { t_inc32(cfg, T_CFG_UNBIND_CNT) }
+    fn http_queue_wait_request(_q: u64) -> HostHttpPoll {
+        if t_r32(cfg, T_CFG_POLL_MODE) == 1u32 { return .Shutdown }
+        .Unavailable
+    }
+    fn http_tcp_write(_c: u64, _d: [u8], _cl: bool) -> Option<u32> {
+        t_inc32(cfg, T_CFG_TCP_WRITE_CNT)
+        .Some(ERROR_SUCCESS)
+    }
+    fn http_tcp_close(_c: u64) { t_inc32(cfg, T_CFG_TCP_CLOSE_CNT) }
+    fn http_wait_for_demand_start(_q: u64, _o: u64) -> Option<u32> { .None }
+    fn event_verify_modify(_h: u64) -> Option<bool> { .Some(t_r32(cfg, T_CFG_EVENT_OK) != 0u32) }
+    fn event_set(_h: u64) -> bool { t_inc32(cfg, T_CFG_EVENT_SET_CNT); true }
+    fn file_read_at(_h: u64, _o: u64, _m: u64) -> Option<HostFileReadResult> { .None }
+}
+
+test "dispatch contract, 480 exports, 48 rasapi32 ordinals, registry preserve and upgrade" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_A700_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_A800_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 480u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 48u64
+    assert ORDINAL_ONLY_EXPORT_COUNT == 0u64
+    assert TOTAL_REGISTRY_BINDINGS == 528u64
+    assert DISPATCH_END == DISPATCH_BASE + 480u64 * 16u64
+    assert VTABLE_BASE == DISPATCH_BASE + 0x200u64 * 16u64
+    assert VTABLE_END == VTABLE_BASE + 35u64 * 16u64
+    assert VTABLE_END < DISPATCH_BAND_LIMIT
+    assert MAX_ARITY == 14u64
+    assert SLICE_DLL_NAMES.len() == 9u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 9u64
+    assert data_exports().is_empty()
+
+    let ords = ordinal_exports()
+    assert ords.len() == 48u64
+    for i in 0u64..ords.len() {
+        assert ords[i].dll == DLL_RASAPI32
+        assert !ords[i].ordinal_only
+        assert ords[i].name.is_some()
+        let o = ords[i].ordinal
+        assert (o >= 500u16 && o <= 537u16) || (o >= 560u16 && o <= 569u16)
+        assert export_id_by_ordinal(DLL_RASAPI32, o) == .Some(ords[i].id)
+    }
+
+    // Per-DLL counts and non-empty unique names, VA round-trips.
+    let c_http: u64 = 0u64
+    let c_nc: u64 = 0u64
+    let c_qm: u64 = 0u64
+    let c_ra: u64 = 0u64
+    let c_rd: u64 = 0u64
+    let c_sn: u64 = 0u64
+    let c_sv: u64 = 0u64
+    let c_ws: u64 = 0u64
+    let c_wl: u64 = 0u64
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        assert !is_ordinal_only(id)
+        let .Some(nm) = export_name_by_id(id) else { assert false; continue }
+        let .Some(dll) = export_dll_by_id(id) else { assert false; continue }
+        assert !nm.is_empty()
+        let key = "$dll!$nm"
+        assert !seen.contains(key)
+        seen.insert(move key)
+        assert export_id_by_name(dll, nm) == .Some(id)
+        let .Some(va) = export_va_by_id(id) else { assert false; continue }
+        assert export_id_from_va(va) == .Some(id)
+        assert is_dispatch_va(va)
+        if dll == DLL_HTTPAPI { c_http += 1u64 }
+        else if dll == DLL_NETCFGX { c_nc += 1u64 }
+        else if dll == DLL_QMGRPRXY { c_qm += 1u64 }
+        else if dll == DLL_RASAPI32 { c_ra += 1u64 }
+        else if dll == DLL_RASDLG { c_rd += 1u64 }
+        else if dll == DLL_SNMPAPI { c_sn += 1u64 }
+        else if dll == DLL_SVRAPI { c_sv += 1u64 }
+        else if dll == DLL_WEBSERVICES { c_ws += 1u64 }
+        else if dll == DLL_WLANUI { c_wl += 1u64 }
+        else { assert false }
+    }
+    assert c_http == 37u64 && c_nc == 16u64 && c_qm == 5u64
+    assert c_ra == 128u64 && c_rd == 36u64 && c_sn == 38u64
+    assert c_sv == 20u64 && c_ws == 193u64 && c_wl == 7u64
+    assert export_name_by_id(480u32).is_none()
+    assert export_id_from_va(DISPATCH_END).is_none()
+    assert export_id_from_va(DISPATCH_BASE + 1u64).is_none()
+    // Withheld snmpapi Wine 12 stub rows are NOT registered.
+    assert export_id_by_name(DLL_SNMPAPI, "SnmpSvcEncodeMessage").is_none()
+    assert export_id_by_name(DLL_SNMPAPI, "SnmpSvcDecodeMessage").is_none()
+
+    // Vtable tokens round-trip cleanly.
+    let vts = all_internal_dispatch_vas(DISPATCH_BASE, DISPATCH_STRIDE)
+    assert vts.len() == 35u64
+    for s in 0u64..35u64 {
+        assert vtable_slot_from_va(vts[s]) == .Some(low_u32(s))
+        assert is_dispatch_va(vts[s])
+    }
+    assert vtable_slot_from_va(VTABLE_END).is_none()
+
+    // Atomic validation of register_exports_at before mutating reg.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg.builtin_count() == 0u64
+    assert register_exports(mut reg) == 528u64
+    assert register_exports(mut reg) == 0u64
+
+    // Preserve direct .FnPtr/.DataPtr; upgrade .WineStub/.Forward.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(DLL_HTTPAPI, .Name("HttpInitialize"), .FnPtr(0x1111u64))
+    reg2.register_export(DLL_WLANUI, .Name("DllCanUnloadNow"), .DataPtr(0x2222u64))
+    reg2.register_export(DLL_SNMPAPI, .Name("SnmpUtilMemAlloc"), .WineStub { module: DLL_SNMPAPI, key: .Name("SnmpUtilMemAlloc"), syscall: false })
+    reg2.register_forward(DLL_RASAPI32, .Ordinal(500u16), "other.dll", .Name("Other"))
+    assert register_exports(mut reg2) == 526u64
+    assert (try reg2.resolve_name(DLL_HTTPAPI, "HttpInitialize")) == .Ok(.FnPtr(0x1111u64))
+    assert (try reg2.resolve_name(DLL_WLANUI, "DllCanUnloadNow")) == .Ok(.DataPtr(0x2222u64))
+    let .Some(id_alloc) = export_id_by_name(DLL_SNMPAPI, "SnmpUtilMemAlloc") else { assert false; return }
+    assert (try reg2.resolve_name(DLL_SNMPAPI, "SnmpUtilMemAlloc")) == .Ok(.FnPtr(DISPATCH_BASE + id_alloc.to_u64() * 16u64))
+    let .Some(id_500) = export_id_by_ordinal(DLL_RASAPI32, 500u16) else { assert false; return }
+    assert (try reg2.resolve_ordinal(DLL_RASAPI32, 500u16)) == .Ok(.FnPtr(DISPATCH_BASE + id_500.to_u64() * 16u64))
+}
+
+test "state lifecycle, invalid dispatch bases, idempotent destroy and unbind" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert (try NetRas4State.with_dispatch_base(0u64, 16u64)) is .Err(.NullDispatchBase)
+        assert (try NetRas4State.with_dispatch_base(DISPATCH_BASE, 0u64)) is .Err(.ZeroDispatchStride)
+        assert (try NetRas4State.with_dispatch_base(std.u64.MAX - 16u64, 16u64)) is .Err(.DispatchOverflow)
+
+        let (cfg, cfg_sz) = t_alloc_pages(1u64)
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        t_w32(cfg, T_CFG_BIND_MODE, 1u32)
+        let .Some(st) = t_new_state() else { assert false; return }
+        assert !st.is_destroyed()
+
+        provide { MockNetRas4Host(cfg) } {
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCreateHttpHandle", t_args(mem, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            let qh = t_r64(mem, 0u64)
+            assert qh != 0u64
+            t_wr_wide(mem + 0x100u64, "http://127.0.0.1:18080/test/")
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpAddUrl", t_args(qh, mem + 0x100u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_r32(cfg, T_CFG_BIND_CNT) == 1u32
+            st.destroy_with_host()
+            assert st.is_destroyed()
+            assert t_r32(cfg, T_CFG_UNBIND_CNT) == 1u32
+            // Idempotent second destroy does not double-unbind.
+            st.destroy_with_host()
+            st.destroy()
+            assert t_r32(cfg, T_CFG_UNBIND_CNT) == 1u32
+        }
+        assert dispatch_va(mut st, DISPATCH_BASE, t_args(0u64, 0u64, 0u64, 0u64)).is_none()
+        t_free_pages(mem, mem_sz)
+        t_free_pages(cfg, cfg_sz)
+    }
+}
+
+test "fail-closed defaults under NetRas4Host.Unavailable" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { NetRas4Host.Unavailable } {
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCreateHttpHandle", t_args(mem, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            let qh = t_r64(mem, 0u64)
+            t_wr_wide(mem + 0x100u64, "http://127.0.0.1:18081/api/")
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpAddUrl", t_args(qh, mem + 0x100u64, 0u64, 0u64)) == ERROR_NOT_SUPPORTED
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveHttpRequest", t_args_stk(qh, 0u64, 0u64, mem + 0x400u64, mem + 0x300u64, [1024u64, mem + 0x20u64, 0u64])) == ERROR_NOT_SUPPORTED
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpWaitForDemandStart", t_args(qh, 0u64, 0u64, 0u64)) == ERROR_NOT_ENOUGH_MEMORY
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpWaitForDemandStart", t_args(qh, mem + 0x200u64, 0u64, 0u64)) == ERROR_CALL_NOT_IMPLEMENTED
+
+            t_wr_ansi(mem + 0x380u64, "unknown.invalid")
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpSvcAddrToSocket", t_args(mem + 0x380u64, mem + 0x3C0u64, 0u64, 0u64)) == WIN32_FALSE
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+    }
+}
+
+test "wlanui, qmgrprxy, and netcfgx COM lifecycle and dual-interface QI" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { NetRas4Host.Unavailable } {
+            // wlanui
+            assert t_call_i32(mut st, DLL_WLANUI, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_i32(mut st, DLL_WLANUI, "DllGetClassObject", t_args(mem, mem + 16u64, mem + 32u64, 0u64)) == CLASS_E_CLASSNOTAVAILABLE
+            t_wr_wide(mem + 0x100u64, "MyWifi")
+            assert t_call_u32(mut st, DLL_WLANUI, "WlanUIEditProfile", t_args_stk(2u64, mem + 0x100u64, mem, 0u64, mem + 0x80u64, [0u64, 0u64, mem + 0x40u64])) == ERROR_NOT_SUPPORTED
+            assert t_call_i32(mut st, DLL_WLANUI, "WLInvokeProfileUI", t_args(0u64, 0u64, mem + 0x100u64, 0u64)) == E_INVALIDARG
+            assert t_call_i32(mut st, DLL_WLANUI, "WLInvokeProfileUIFromXMLFile", t_args(0u64, mem + 0x100u64, 0u64, 0u64)) == E_NOTIMPL
+            let p = t_call(mut st, DLL_SNMPAPI, "SnmpUtilMemAlloc", t_args(32u64, 0u64, 0u64, 0u64))
+            assert st.owns_local_heap(p)
+            let _ = t_call(mut st, DLL_WLANUI, "WLFreeProfile", t_args(p, 0u64, 0u64, 0u64))
+            assert !st.owns_local_heap(p)
+
+            // qmgrprxy
+            assert t_call_i32(mut st, DLL_QMGRPRXY, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_OK
+            let _ = t_call(mut st, DLL_QMGRPRXY, "GetProxyDllInfo", t_args(mem, mem + 8u64, 0u64, 0u64))
+            let p_list = t_r64(mem, 0u64)
+            let p_clsid = t_r64(mem, 8u64)
+            assert p_list != 0u64 && t_r64(p_list, 0u64) == 0u64
+            assert read_guid(p_clsid) == .Some(clsid_qmgr_ps_factory_buffer())
+
+            let _ = write_guid(mem, clsid_qmgr_ps_factory_buffer())
+            let _ = write_guid(mem + 16u64, iid_iclass_factory())
+            assert t_call_i32(mut st, DLL_QMGRPRXY, "DllGetClassObject", t_args(mem, mem + 16u64, mem + 32u64, 0u64)) == S_OK
+            let cf = t_r64(mem, 32u64)
+            assert st.owns_object_va(cf)
+            assert t_call_i32(mut st, DLL_QMGRPRXY, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            assert low_u32(t_call_vt(mut st, cf, 4u64, t_args(cf, 1u64, 0u64, 0u64))).cast_signed() == S_OK
+            let _ = write_guid(mem + 16u64, iid_ips_factory_buffer())
+            assert low_u32(t_call_vt(mut st, cf, 3u64, t_args(cf, 0u64, mem + 16u64, mem + 40u64))).cast_signed() == S_OK
+            let fb = t_r64(mem, 40u64)
+            assert low_u32(t_call_vt(mut st, fb, 4u64, t_args(fb, 0u64, 0u64, mem + 48u64))).cast_signed() == E_NOTIMPL
+            assert low_u32(t_call_vt(mut st, fb, 2u64, t_args(fb, 0u64, 0u64, 0u64))) == 0u32
+            assert low_u32(t_call_vt(mut st, cf, 4u64, t_args(cf, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, cf, 2u64, t_args(cf, 0u64, 0u64, 0u64))) == 0u32
+            assert t_call_i32(mut st, DLL_QMGRPRXY, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_OK
+
+            // netcfgx: factory is untracked (matches Rust); CNetCfg exposes INetCfg + INetCfgLock
+            let _ = write_guid(mem, clsid_cnetcfg())
+            let _ = write_guid(mem + 16u64, iid_iclass_factory())
+            assert t_call_i32(mut st, DLL_NETCFGX, "DllGetClassObject", t_args(mem, mem + 16u64, mem + 32u64, 0u64)) == S_OK
+            let nccf = t_r64(mem, 32u64)
+            assert t_call_i32(mut st, DLL_NETCFGX, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_OK
+            let _ = write_guid(mem + 16u64, iid_inetcfg())
+            assert low_u32(t_call_vt(mut st, nccf, 3u64, t_args(nccf, 0u64, mem + 16u64, mem + 40u64))).cast_signed() == S_OK
+            let nc = t_r64(mem, 40u64)
+            assert t_call_i32(mut st, DLL_NETCFGX, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_FALSE
+            assert low_u32(t_call_vt(mut st, nc, 5u64, t_args(nc, 0u64, 0u64, 0u64))).cast_signed() == NETCFG_E_NOT_INITIALIZED
+            assert low_u32(t_call_vt(mut st, nc, 3u64, t_args(nc, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, nc, 3u64, t_args(nc, 0u64, 0u64, 0u64))).cast_signed() == NETCFG_E_ALREADY_INITIALIZED
+
+            // QI to INetCfgLock (base + 8), acquire/is_locked/apply/release_write
+            let _ = write_guid(mem + 16u64, iid_inetcfg_lock())
+            assert low_u32(t_call_vt(mut st, nc, 0u64, t_args(nc, mem + 16u64, mem + 48u64, 0u64))).cast_signed() == S_OK
+            let ncl = t_r64(mem, 48u64)
+            assert ncl == nc + 8u64
+            t_wr_wide(mem + 0x200u64, "SetupApp")
+            assert low_u32(t_call_vt(mut st, ncl, 3u64, t_args(ncl, 500u64, mem + 0x200u64, mem + 56u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, ncl, 5u64, t_args(ncl, mem + 56u64, 0u64, 0u64))).cast_signed() == S_OK
+            let holder = t_r64(mem, 56u64)
+            assert read_wide_z(holder) == "SetupApp"
+            assert st.owns_task_mem(holder) && st.free_task_mem(holder)
+            assert low_u32(t_call_vt(mut st, nc, 5u64, t_args(nc, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, ncl, 4u64, t_args(ncl, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+
+            // FindComponent & EnumComponents
+            t_wr_wide(mem + 0x240u64, "ms_tcpip")
+            assert low_u32(t_call_vt(mut st, nc, 8u64, t_args(nc, mem + 0x240u64, mem + 64u64, 0u64))).cast_signed() == S_OK
+            let comp = t_r64(mem, 64u64)
+            assert low_u32(t_call_vt(mut st, comp, 6u64, t_args(comp, mem + 72u64, 0u64, 0u64))).cast_signed() == S_OK
+            let id_w = t_r64(mem, 72u64)
+            assert ascii_eq_ci(read_wide_z(id_w), "ms_tcpip")
+            assert st.free_task_mem(id_w)
+            assert low_u32(t_call_vt(mut st, comp, 2u64, t_args(comp, 0u64, 0u64, 0u64))) == 0u32
+
+            assert low_u32(t_call_vt(mut st, nc, 4u64, t_args(nc, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, ncl, 2u64, t_args(ncl, 0u64, 0u64, 0u64))) == 1u32
+            assert low_u32(t_call_vt(mut st, nc, 2u64, t_args(nc, 0u64, 0u64, 0u64))) == 0u32
+            assert low_u32(t_call_vt(mut st, nccf, 2u64, t_args(nccf, 0u64, 0u64, 0u64))) == 0u32
+            assert t_call_i32(mut st, DLL_NETCFGX, "DllCanUnloadNow", t_args(0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_i32(mut st, DLL_NETCFGX, "RasCountBindings", t_args(0u64, mem + 80u64, 0u64, 0u64)) == S_OK
+            assert t_r32(mem, 80u64) == 0u32
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+    }
+}
+
+test "rasdlg packed struct sizes, dwError offsets, manual dial, and RasSrv" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { NetRas4Host.Unavailable } {
+            assert t_call_u32(mut st, DLL_RASDLG, "GetRasDialOutProtocols", t_args(0u64, 0u64, 0u64, 0u64)) == 4u32
+            assert t_call_u32(mut st, DLL_RASDLG, "RasWizQueryMaxPageCount", t_args(0u64, 0u64, 0u64, 0u64)) == 1u32
+
+            t_w32(mem, 0u64, 560u32)
+            assert t_call_i32(mut st, DLL_RASDLG, "RasEntryDlgW", t_args(0u64, 0u64, mem, 0u64)) == WIN32_FALSE
+            assert t_r32(mem, 540u64) == ERROR_NOT_SUPPORTED
+            assert win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED
+
+            t_w32(mem, 0u64, 300u32) // invalid size for RasEntryDlgA (expects 304)
+            assert t_call_i32(mut st, DLL_RASDLG, "RasEntryDlgA", t_args(0u64, 0u64, mem, 0u64)) == WIN32_FALSE
+            assert win32_rt_base.tls_get_last_error() == 632u32
+
+            t_w32(mem, 0u64, 48u32)
+            assert t_call_i32(mut st, DLL_RASDLG, "RasDialDlgA", t_args(0u64, 0u64, 0u64, mem)) == WIN32_FALSE
+            assert t_r32(mem, 28u64) == ERROR_NOT_SUPPORTED
+
+            t_w32(mem, 0u64, 60u32)
+            assert t_call_i32(mut st, DLL_RASDLG, "RasPhonebookDlgW", t_args(0u64, 0u64, mem, 0u64)) == WIN32_FALSE
+            assert t_r32(mem, 40u64) == ERROR_NOT_SUPPORTED
+
+            assert t_call_u32(mut st, DLL_RASDLG, "RasUserEnableManualDial", t_args(0u64, 7u64, 1u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_RASDLG, "RasUserGetManualDial", t_args(0u64, 7u64, mem + 0x400u64, 0u64)) == ERROR_SUCCESS
+            assert t_r32(mem, 0x400u64) == 1u32
+
+            assert t_call_u32(mut st, DLL_RASDLG, "RasSrvInitializeService", t_args(0u64, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_RASDLG, "RasSrvIsServiceRunning", t_args(mem + 0x400u64, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_r32(mem, 0x400u64) == 1u32
+            assert t_call_u32(mut st, DLL_RASDLG, "RasSrvCleanupService", t_args(0u64, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_RASDLG, "RasSrvIsServiceRunning", t_args(mem + 0x400u64, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_r32(mem, 0x400u64) == 0u32
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+    }
+}
+
+test "rasapi32 phonebook, dial params, credentials, autodial, errors, and ordinals" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { NetRas4Host.Unavailable } {
+            let name_a = mem + 0x000u64
+            let name_b = mem + 0x080u64
+            let props = mem + 0x100u64
+            let stk = mem + 0x200u64
+            let dp = mem + 0x400u64
+            let out = mem + 0x900u64
+            t_wr_ansi(name_a, "CorpVPN")
+            t_wr_ansi(name_b, "OfficeVPN")
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasValidateEntryNameA", t_args(0u64, name_a, 0u64, 0u64)) == ERROR_SUCCESS
+            t_wr_ansi(props, "PAYLOAD")
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasSetEntryPropertiesA", t_args_stk(0u64, name_a, props, 8u64, stk, [0u64, 0u64])) == ERROR_SUCCESS
+
+            // EnumEntriesA V1 (size 264)
+            t_w32(out, 0u64, 264u32)
+            t_w32(out, 0x200u64, 264u32)
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasEnumEntriesA", t_args_stk(0u64, 0u64, out, out + 0x200u64, stk, [out + 0x204u64])) == ERROR_SUCCESS
+            assert t_r32(out, 0x204u64) == 1u32
+            assert read_ansi_z(out + 4u64) == "CorpVPN"
+
+            // DialParams A V1 (1052) + remove_password
+            t_w32(dp, 0u64, 1052u32)
+            t_wr_ansi(dp + 4u64, "CorpVPN")
+            t_wr_ansi(dp + 261u64, "555-0100")
+            t_wr_ansi(dp + 519u64, "alice")
+            t_wr_ansi(dp + 776u64, "s3cr3t")
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasSetEntryDialParamsA", t_args(0u64, dp, 0u64, 0u64)) == ERROR_SUCCESS
+            t_zero_range(dp, 1052u64)
+            t_w32(dp, 0u64, 1052u32)
+            t_wr_ansi(dp + 4u64, "CorpVPN")
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasGetEntryDialParamsA", t_args(0u64, dp, out + 0x208u64, 0u64)) == ERROR_SUCCESS
+            assert t_r32(out, 0x208u64) == 1u32
+            assert read_ansi_z(dp + 519u64) == "alice"
+            assert read_ansi_z(dp + 776u64) == "s3cr3t"
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasSetEntryDialParamsA", t_args(0u64, dp, 1u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasGetEntryDialParamsA", t_args(0u64, dp, out + 0x208u64, 0u64)) == ERROR_SUCCESS
+            assert t_r32(out, 0x208u64) == 0u32
+
+            // Rename & delete
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasRenameEntryA", t_args(0u64, name_a, name_b, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasDeleteEntryA", t_args(0u64, name_b, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasDeleteEntryA", t_args(0u64, name_b, 0u64, 0u64)) == RAS_ERROR_CANNOT_FIND_ENTRY
+
+            // Error string & legacy ordinal 500
+            assert t_call_u32(mut st, DLL_RASAPI32, "RasGetErrorStringA", t_args(623u64, out, 128u64, 0u64)) == ERROR_SUCCESS
+            assert !read_ansi_z(out).is_empty()
+            let .Some(id_500) = export_id_by_ordinal(DLL_RASAPI32, 500u16) else { assert false; return }
+            assert dispatch_by_id(mut st, id_500, t_args(0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_NOT_SUPPORTED.to_u64())
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+    }
+}
+
+test "snmpapi OID self-append, signed IdsToA, enterprise OID, and SnmpSvcAddrToSocket" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (cfg, cfg_sz) = t_alloc_pages(1u64)
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        t_w64(cfg, T_CFG_MONO_MS, 1000u64)
+        t_w32(cfg, T_CFG_ETC_MODE, 1u32)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { MockNetRas4Host(cfg) } {
+            // Enterprise OID: 1.3.6.1.4.1.311.1.1.3.1.1
+            let ent = t_call(mut st, DLL_SNMPAPI, "SnmpSvcGetEnterpriseOID", t_args(0u64, 0u64, 0u64, 0u64))
+            assert ent == t_call(mut st, DLL_SNMPAPI, "SnmpUtilGetEnterpriseOID", t_args(0u64, 0u64, 0u64, 0u64))
+            assert t_r32(ent, 0u64) == 12u32
+            assert t_r32(t_r64(ent, 4u64), 6u64 * 4u64) == 311u32
+
+            // OID copy + self-aliasing append (1.3 -> 1.3.1.3)
+            let ids_src = mem
+            t_w32(ids_src, 0u64, 1u32)
+            t_w32(ids_src, 4u64, 3u32)
+            let o_src = mem + 0x20u64
+            let o_dst = mem + 0x40u64
+            t_w32(o_src, 0u64, 2u32)
+            t_w64(o_src, 4u64, ids_src)
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpUtilOidCpy", t_args(o_dst, o_src, 0u64, 0u64)) == SNMPAPI_NOERROR
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpUtilOidAppend", t_args(o_dst, o_dst, 0u64, 0u64)) == SNMPAPI_NOERROR
+            assert t_r32(o_dst, 0u64) == 4u32
+            let s_ptr = t_call(mut st, DLL_SNMPAPI, "SnmpUtilOidToA", t_args(o_dst, 0u64, 0u64, 0u64))
+            assert read_ansi_z(s_ptr) == "1.3.1.3"
+            let _ = t_call(mut st, DLL_SNMPAPI, "SnmpUtilOidFree", t_args(o_dst, 0u64, 0u64, 0u64))
+
+            // Signed decimal IdsToA (0xFFFFFFFF -> "-1")
+            t_w32(ids_src, 0u64, 0xFFFF_FFFFu32)
+            assert read_ansi_z(t_call(mut st, DLL_SNMPAPI, "SnmpUtilIdsToA", t_args(ids_src, 1u64, 0u64, 0u64))) == "-1"
+            assert read_ansi_z(t_call(mut st, DLL_SNMPAPI, "SnmpUtilOidToA", t_args(0u64, 0u64, 0u64, 0u64))) == "<null oid>"
+
+            // Buffer reverse
+            t_wr_ansi(mem + 0x80u64, "ABCD")
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpSvcBufRevInPlace", t_args(mem + 0x80u64, 4u64, 0u64, 0u64)) == WIN32_TRUE
+            assert read_ansi_z(mem + 0x80u64) == "DCBA"
+
+            // Uptime (1000ms -> 2500ms => 150 centiseconds)
+            assert t_call_u32(mut st, DLL_SNMPAPI, "SnmpSvcInitUptime", t_args(0u64, 0u64, 0u64, 0u64)) == 0u32
+            t_w64(cfg, T_CFG_MONO_MS, 2500u64)
+            assert t_call_u32(mut st, DLL_SNMPAPI, "SnmpSvcGetUptime", t_args(0u64, 0u64, 0u64, 0u64)) == 150u32
+
+            // SnmpSvcAddrToSocket: IPX, IPv4, IPv6, mocked guest hosts/services (port 1162 = 0x048A)
+            let txt = mem + 0x100u64
+            let sa = mem + 0x200u64
+            t_wr_ansi(txt, "01020304.aabbccddeeff")
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpSvcAddrToSocket", t_args(txt, sa, 0u64, 0u64)) == WIN32_TRUE
+            assert t_r16(sa, 0u64) == AF_IPX_SNMP
+
+            t_wr_ansi(txt, "trapbox.local")
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpSvcAddrToSocket", t_args(txt, sa, 0u64, 0u64)) == WIN32_TRUE
+            assert t_r16(sa, 0u64) == AF_INET_SNMP
+            assert (try port_guest_mem.rd_u8(sa + 2u64)).ok() == .Some(0x04u8)
+            assert (try port_guest_mem.rd_u8(sa + 3u64)).ok() == .Some(0x8Au8)
+            assert (try port_guest_mem.rd_u8(sa + 4u64)).ok() == .Some(10u8)
+
+            t_wr_ansi(txt, "fe80::1%5")
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpSvcAddrToSocket", t_args(txt, sa, 0u64, 0u64)) == WIN32_TRUE
+            assert t_r16(sa, 0u64) == AF_INET6_SNMP
+            assert t_r32(sa, 24u64) == 5u32
+
+            // Read-only output guard
+            t_w64(cfg, T_CFG_RO_ADDR, sa)
+            t_w64(cfg, T_CFG_RO_LEN, 64u64)
+            t_wr_ansi(txt, "127.0.0.1")
+            assert t_call_i32(mut st, DLL_SNMPAPI, "SnmpSvcAddrToSocket", t_args(txt, sa, 0u64, 0u64)) == WIN32_FALSE
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+        t_free_pages(cfg, cfg_sz)
+    }
+}
+
+test "svrapi packed shares, server info, ACLs, and remote rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_sz) = t_alloc_pages(1u64)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { NetRas4Host.Unavailable } {
+            let buf = mem + 0x100u64
+            let stk = mem + 0x80u64
+            let cnt = mem + 0x00u64
+            // Default seeded fallback: C$, IPC$ (sorted)
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetShareEnum", t_args_stk(0u64, 0u64, buf, 256u64, stk, [cnt, cnt + 2u64])) == NERR_SUCCESS
+            assert t_r16(cnt, 0u64) == 2u16 && t_r16(cnt, 2u64) == 2u16
+            assert read_ansi_z(buf) == r"C$"
+            assert read_ansi_z(buf + 13u64) == r"IPC$"
+
+            // Add SHARE_INFO_50 (50 bytes)
+            let si = mem + 0x300u64
+            t_wr_ansi(si, "GAMES")
+            let _ = (try port_guest_mem.wr_u8(si + 13u64, 0u8)).is_ok()
+            t_w16(si, 14u64, SHI50F_FULL)
+            t_wr_ansi(mem + 0x380u64, "Game share")
+            t_wr_ansi(mem + 0x3C0u64, r"C:\Games")
+            t_w64(si, 16u64, mem + 0x380u64)
+            t_w64(si, 24u64, mem + 0x3C0u64)
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetShareAdd", t_args(0u64, 50u64, si, 50u64)) == NERR_SUCCESS
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetShareAdd", t_args(0u64, 50u64, si, 50u64)) == NERR_DUPLICATE_SHARE
+
+            t_wr_ansi(mem + 0x400u64, "games")
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetShareGetInfo", t_args_stk(0u64, mem + 0x400u64, 50u64, buf, stk, [256u64, cnt])) == NERR_SUCCESS
+            assert read_ansi_z(t_r64(buf, 16u64)) == "Game share"
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetShareDel", t_args(0u64, mem + 0x400u64, 0u64, 0u64)) == NERR_SUCCESS
+
+            // Server info level 1 (30 bytes)
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetServerGetInfo", t_args_stk(0u64, 1u64, buf, 256u64, stk, [cnt])) == NERR_SUCCESS
+            assert !read_ansi_z(buf).is_empty()
+
+            // Remote server rejection
+            t_wr_ansi(mem + 0x420u64, r"\\OTHERHOST")
+            assert t_call_u32(mut st, DLL_SVRAPI, "NetShareEnum", t_args_stk(mem + 0x420u64, 0u64, buf, 256u64, stk, [cnt, cnt + 2u64])) == ERROR_BAD_NETPATH
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+    }
+}
+
+test "httpapi sessions, URL groups, fragment cache, and local622 request/response" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (cfg, cfg_sz) = t_alloc_pages(1u64)
+        let (mem, mem_sz) = t_alloc_pages(2u64)
+        t_w32(cfg, T_CFG_BIND_MODE, 1u32)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { MockNetRas4Host(cfg) } {
+            let stk = mem + 0x00u64
+            let out = mem + 0x80u64
+            let ver2: u64 = 2u64
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpInitialize", t_args(ver2, 3u64, 0u64, 0u64)) == ERROR_SUCCESS
+            t_wr_wide(mem + 0x100u64, "MyQueue")
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCreateRequestQueue", t_args_stk(ver2, mem + 0x100u64, 0u64, 0u64, stk, [out])) == ERROR_SUCCESS
+            let qh = t_r64(out, 0u64)
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCreateRequestQueue", t_args_stk(ver2, mem + 0x100u64, 0u64, HTTP_CREATE_REQUEST_QUEUE_FLAG_OPEN_EXISTING.to_u64(), stk, [out + 8u64])) == ERROR_SUCCESS
+            assert t_r64(out, 8u64) == qh
+
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCreateServerSession", t_args(ver2, out + 16u64, 0u64, 0u64)) == ERROR_SUCCESS
+            let sid = t_r64(out, 16u64)
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCreateUrlGroup", t_args(sid, out + 24u64, 0u64, 0u64)) == ERROR_SUCCESS
+            let gid = t_r64(out, 24u64)
+            t_wr_wide(mem + 0x180u64, "http://127.0.0.1:45123/cb/")
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpAddUrlToUrlGroup", t_args(gid, mem + 0x180u64, 0xCAFEu64, 0u64)) == ERROR_SUCCESS
+
+            // Session property set & query (ERROR_MORE_DATA -> ERROR_SUCCESS)
+            t_w32(mem + 0x1F0u64, 0u64, 0x1234_5678u32)
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpSetServerSessionProperty", t_args(sid, HTTP_SERVER_TIMEOUTS_PROPERTY.to_u64(), mem + 0x1F0u64, 4u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpQueryServerSessionProperty", t_args_stk(sid, HTTP_SERVER_TIMEOUTS_PROPERTY.to_u64(), 0u64, 0u64, stk, [out + 48u64])) == ERROR_MORE_DATA
+            assert t_r32(out, 48u64) == 4u32
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpQueryServerSessionProperty", t_args_stk(sid, HTTP_SERVER_TIMEOUTS_PROPERTY.to_u64(), mem + 0x1F4u64, 4u64, stk, [out + 48u64])) == ERROR_SUCCESS
+            assert t_r32(mem, 0x1F4u64) == 0x1234_5678u32
+
+            // Bind URL group to queue
+            t_w32(mem + 0x200u64, 0u64, 1u32)
+            t_w64(mem + 0x200u64, 8u64, qh)
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpSetUrlGroupProperty", t_args(gid, HTTP_SERVER_BINDING_PROPERTY.to_u64(), mem + 0x200u64, 16u64)) == ERROR_SUCCESS
+
+            // Enqueue local622 POST request
+            let body_in: Vec<u8> = [0x68u8, 0x69u8] // "hi"
+            let .Ok((local_id, req_id)) = http_enqueue_local_request(mut st, "http://127.0.0.1:45123/cb/ok?x=1", .Some(body_in)) else {
+                assert false
+                return
+            }
+
+            // Overlapping buffer & bytes_received rejected with ERROR_NOACCESS
+            let rbuf = mem + 0x1000u64
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveHttpRequest", t_args_stk(qh, 0u64, 0u64, rbuf, stk, [4096u64, rbuf + 8u64, 0u64])) == ERROR_NOACCESS
+
+            // Below HTTP_REQUEST_V1_SIZE -> ERROR_INSUFFICIENT_BUFFER; V2-sized -> ERROR_MORE_DATA; full -> ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveHttpRequest", t_args_stk(qh, 0u64, 0u64, rbuf, stk, [64u64, out + 32u64, 0u64])) == ERROR_INSUFFICIENT_BUFFER
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveHttpRequest", t_args_stk(qh, 0u64, 0u64, rbuf, stk, [HTTP_REQUEST_V2_SIZE, out + 32u64, 0u64])) == ERROR_MORE_DATA
+            assert t_r64(rbuf, 16u64) == req_id
+            let need = t_r32(out, 32u64)
+            assert need.to_u64() > HTTP_REQUEST_V2_SIZE
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveHttpRequest", t_args_stk(qh, req_id, 0u64, rbuf, stk, [4096u64, out + 32u64, 0u64])) == ERROR_SUCCESS
+            assert t_r64(rbuf, 16u64) == req_id
+            assert t_r64(rbuf, 24u64) == 0xCAFEu64
+
+            // Receive entity body
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveRequestEntityBody", t_args_stk(qh, req_id, 0u64, mem + 0x400u64, stk, [64u64, out + 36u64, 0u64])) == ERROR_SUCCESS
+            assert t_r32(out, 36u64) == 2u32
+
+            // Send 200 OK with body "OK!"
+            let resp = mem + 0x500u64
+            let chunk = mem + 0x800u64
+            t_wr_ansi(mem + 0x840u64, "OK!")
+            t_w32(chunk, 0u64, HTTP_DATA_CHUNK_FROM_MEMORY)
+            t_w64(chunk, 8u64, mem + 0x840u64)
+            t_w64(chunk, 16u64, 3u64)
+            t_w16(resp, 4u64, 1u16)
+            t_w16(resp, 6u64, 1u16)
+            t_w16(resp, 8u64, 200u16)
+            t_w16(resp, 536u64, 1u16)
+            t_w64(resp, 544u64, chunk)
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpSendHttpResponse", t_args_stk(qh, req_id, 0u64, resp, stk, [0u64, out + 40u64, 0u64, 0u64, 0u64, 0u64])) == ERROR_SUCCESS
+            match http_take_local_reply(mut st, local_id) {
+                .Ok { status, body } => {
+                    assert status == 200u16 && body.len() == 3u64 && body[0u64] == 0x4Fu8
+                }
+                _ => assert false
+            }
+
+            // Second local622 request: HttpSendResponseEntityBody aborts with ERROR_NOT_SUPPORTED
+            let .Ok((local_id2, req_id2)) = http_enqueue_local_request(mut st, "http://127.0.0.1:45123/cb/two", .None) else {
+                assert false
+                return
+            }
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReceiveHttpRequest", t_args_stk(qh, 0u64, 0u64, rbuf, stk, [4096u64, out + 32u64, 0u64])) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpSendResponseEntityBody", t_args_stk(qh, req_id2, 0u64, 0u64, stk, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64])) == ERROR_NOT_SUPPORTED
+            assert http_take_local_reply(mut st, local_id2) is .Err(ERROR_NOT_SUPPORTED)
+
+            // Fragment cache add & read
+            t_wr_wide(mem + 0x900u64, "http://127.0.0.1:45123/cb/frag")
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpAddFragmentToCache", t_args_stk(qh, mem + 0x900u64, chunk, 0u64, stk, [0u64])) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpReadFragmentFromCache", t_args_stk(qh, mem + 0x900u64, 0u64, mem + 0x980u64, stk, [16u64, out + 44u64, 0u64])) == ERROR_SUCCESS
+            assert t_r32(out, 44u64) == 3u32
+
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCloseServerSession", t_args(sid, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpCloseRequestQueue", t_args(qh, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            assert t_call_u32(mut st, DLL_HTTPAPI, "HttpTerminate", t_args(3u64, 0u64, 0u64, 0u64)) == ERROR_SUCCESS
+            st.destroy_with_host()
+        }
+        t_free_pages(mem, mem_sz)
+        t_free_pages(cfg, cfg_sz)
+    }
+}
+
+test "webservices heap, error, datetime, URL, dictionary, XML writer/reader, and objects" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_sz) = t_alloc_pages(2u64)
+        let .Some(st) = t_new_state() else { assert false; return }
+        provide { NetRas4Host.Unavailable } {
+            let stk = mem + 0x00u64
+            let out = mem + 0x80u64
+            // Heap quota + reset
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateHeap", t_args_stk(2048u64, 0u64, 0u64, 0u64, stk, [out, 0u64])) == S_OK
+            let heap = t_r64(out, 0u64)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsAlloc", t_args(heap, 64u64, out + 8u64, 0u64)) == S_OK
+            assert t_r64(out, 8u64) != 0u64
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsAlloc", t_args(heap, 4096u64, out + 8u64, 0u64)) == WS_E_QUOTA_EXCEEDED
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsResetHeap", t_args(heap, 0u64, 0u64, 0u64)) == S_OK
+
+            // Error + copy + fault action
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateError", t_args(0u64, 0u64, out + 16u64, 0u64)) == S_OK
+            let err = t_r64(out, 16u64)
+            t_mk_ws_str(mem + 0x100u64, mem + 0x140u64, "Boom!")
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsAddErrorString", t_args(err, mem + 0x100u64, 0u64, 0u64)) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsGetErrorString", t_args(err, 0u64, mem + 0x120u64, 0u64)) == S_OK
+            assert t_r32(mem + 0x120u64, 0u64) == 5u32
+            assert read_wide_len_lossy(t_r64(mem + 0x120u64, 8u64), 5u64) == "Boom!"
+
+            // DateTime <-> FileTime
+            t_w64(mem + 0x200u64, 0u64, WS_TICKS_1601_01_01 + 12345u64)
+            t_w32(mem + 0x200u64, 8u64, WS_DATETIME_FORMAT_UTC)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsDateTimeToFileTime", t_args(mem + 0x200u64, mem + 0x210u64, 0u64, 0u64)) == S_OK
+            assert t_r32(mem + 0x210u64, 0u64) == 12345u32
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsFileTimeToDateTime", t_args(mem + 0x210u64, mem + 0x220u64, 0u64, 0u64)) == S_OK
+            assert t_r64(mem + 0x220u64, 0u64) == WS_TICKS_1601_01_01 + 12345u64
+
+            // URL decode & encode
+            t_mk_ws_str(mem + 0x240u64, mem + 0x280u64, "https://example.com:8443/v1/item?a=1")
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsDecodeUrl", t_args_stk(mem + 0x240u64, WS_URL_FLAGS_ZERO_TERMINATE.to_u64(), heap, out + 24u64, stk, [0u64])) == S_OK
+            let url_p = t_r64(out, 24u64)
+            assert t_r32(url_p, 0u64) == WS_URL_HTTPS_SCHEME_TYPE
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsEncodeUrl", t_args_stk(url_p, 0u64, heap, mem + 0x260u64, stk, [0u64])) == S_OK
+            assert read_wide_len_lossy(t_r64(mem + 0x260u64, 8u64), t_r32(mem + 0x260u64, 0u64).to_u64()) == "https://example.com:8443/v1/item?a=1"
+
+            // Binary XML dictionary (488 strings, GUID, back-pointer, is_const == 1)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsGetDictionary", t_args(1u64, out + 32u64, 0u64, 0u64)) == S_OK
+            let dict = t_r64(out, 32u64)
+            assert read_guid(dict) == .Some(guid_ws_binary_dict())
+            assert t_r32(dict, 24u64) == 488u32
+            assert t_r32(dict, 28u64) == 1u32
+            let ents = t_r64(dict, 16u64)
+            assert t_r64(ents, 16u64) == dict
+            assert t_r32(ents, 24u64) == 0u32
+
+            // NCName validation
+            t_mk_ws_xml_str(mem + 0x300u64, mem + 0x340u64, "goodName")
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsVerifyXmlNCName", t_args(mem + 0x300u64, 0u64, 0u64, 0u64)) == S_OK
+            t_mk_ws_xml_str(mem + 0x300u64, mem + 0x340u64, "bad:name")
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsVerifyXmlNCName", t_args(mem + 0x300u64, 0u64, 0u64, 0u64)) == WS_E_INVALID_FORMAT
+
+            // Writer -> XmlBuffer -> Reader round-trip
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateXmlBuffer", t_args_stk(heap, 0u64, 0u64, out + 40u64, stk, [0u64])) == S_OK
+            let xbuf = t_r64(out, 40u64)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateWriter", t_args(0u64, 0u64, out + 48u64, 0u64)) == S_OK
+            let wtr = t_r64(out, 48u64)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsSetOutputToBuffer", t_args_stk(wtr, xbuf, 0u64, 0u64, stk, [0u64])) == S_OK
+            t_mk_ws_xml_str(mem + 0x400u64, mem + 0x480u64, "root")
+            t_mk_ws_xml_str(mem + 0x420u64, mem + 0x4A0u64, "")
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsWriteStartElement", t_args_stk(wtr, 0u64, mem + 0x400u64, mem + 0x420u64, stk, [0u64])) == S_OK
+            t_w32(mem + 0x4C0u64, 0u64, 42u32)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsWriteValue", t_args_stk(wtr, 3u64, mem + 0x4C0u64, 4u64, stk, [0u64])) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsWriteEndElement", t_args(wtr, 0u64, 0u64, 0u64)) == S_OK
+
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateReader", t_args(0u64, 0u64, out + 56u64, 0u64)) == S_OK
+            let rdr = t_r64(out, 56u64)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsSetInputToBuffer", t_args_stk(rdr, xbuf, 0u64, 0u64, stk, [0u64])) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsReadToStartElement", t_args_stk(rdr, mem + 0x400u64, mem + 0x420u64, out + 64u64, stk, [0u64])) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsGetReaderNode", t_args(rdr, out + 72u64, 0u64, 0u64)) == S_OK
+            assert t_r32(t_r64(out, 72u64), 0u64) == WS_XML_NODE_TYPE_ELEMENT
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsReadStartElement", t_args(rdr, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsReadValue", t_args_stk(rdr, 3u64, mem + 0x4D0u64, 4u64, stk, [0u64])) == S_OK
+            assert t_r32(mem + 0x4D0u64, 0u64) == 42u32
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsReadEndElement", t_args(rdr, 0u64, 0u64, 0u64)) == S_OK
+
+            // Channel / listener / message / proxy state transitions + stubs
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateChannel", t_args_stk(1u64, 0u64, 0u64, 0u64, stk, [0u64, out + 80u64, 0u64])) == S_OK
+            let ch = t_r64(out, 80u64)
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsOpenChannel", t_args(ch, 0u64, 0u64, 0u64)) == E_INVALIDARG
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsOpenChannel", t_args(ch, mem + 0x500u64, 0u64, 0u64)) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateMessageForChannel", t_args_stk(ch, 0u64, 0u64, out + 88u64, stk, [0u64])) == S_OK
+            assert t_r64(out, 88u64) != 0u64
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCloseChannel", t_args(ch, 0u64, 0u64, 0u64)) == S_OK
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsRequestReply", t_args(0u64, 0u64, 0u64, 0u64)) == WS_E_NOT_SUPPORTED
+            assert t_call_i32(mut st, DLL_WEBSERVICES, "WsCreateServiceHost", t_args(0u64, 0u64, 0u64, 0u64)) == E_NOTIMPL
+
+            let _ = t_call(mut st, DLL_WEBSERVICES, "WsFreeMessage", t_args(t_r64(out, 88u64), 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, DLL_WEBSERVICES, "WsFreeChannel", t_args(ch, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, DLL_WEBSERVICES, "WsFreeReader", t_args(rdr, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, DLL_WEBSERVICES, "WsFreeWriter", t_args(wtr, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, DLL_WEBSERVICES, "WsFreeError", t_args(err, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, DLL_WEBSERVICES, "WsFreeHeap", t_args(heap, 0u64, 0u64, 0u64))
+        }
+        st.destroy()
+        t_free_pages(mem, mem_sz)
+    }
+}

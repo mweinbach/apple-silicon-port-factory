@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{wlanui,qmgrprxy,netcfgx}.rs
+// (adapted from Wine 11.23 dlls/{wlanui,qmgrprxy,netcfgx}/ and include/netcfgx.idl).
+// Copyright 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wlanui.dll` (7 exports), `qmgrprxy.dll` (5 exports + COM), and `netcfgx.dll`
+/// (16 exports + COM `CNetCfg`, `INetCfg`, `INetCfgLock`, `IEnumNetCfgComponent`,
+/// `INetCfgComponent`).
+namespace win32_t3_net_ras_4
+
+// ===========================================================================
+// wlanui.dll (7 exports)
+// ===========================================================================
+
+priv fn wlanui_dll_get_class_object(
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn wlanui_free_profile(
+    mut st: NetRas4State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if ptr != 0u64 { proc_heap_free(mut st, ptr) }
+}
+
+priv fn wlanui_invoke_profile_ui(iface_guid: u64, profile_name: u64) -> i32 {
+    if iface_guid == 0u64 || profile_name == 0u64 { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+priv fn wlanui_invoke_profile_ui_from_xml(xml_file: u64) -> i32 {
+    if xml_file == 0u64 { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+priv fn wlanui_edit_profile(
+    client_ver: u32,
+    profile_name: u64,
+    iface_guid: u64,
+    reserved: u64,
+    reason_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reason_out != 0u64 { let _ = guest_wr_u32(reason_out, 0u32) }
+    if profile_name == 0u64 || iface_guid == 0u64 || reserved != 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if client_ver != 1u32 && client_ver != 2u32 { return ERROR_NOT_SUPPORTED }
+    ERROR_NOT_SUPPORTED
+}
+
+// ===========================================================================
+// qmgrprxy.dll (5 exports + IPSFactoryBuffer / IClassFactory)
+// ===========================================================================
+
+priv fn qmgr_create_fb(mut st: NetRas4State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    com_alloc_obj(mut st, COM_GRP_QMGR, true, .PsFb, 0u32, [IFACE_PSFB])
+}
+
+priv fn qmgr_create_cf(mut st: NetRas4State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    com_alloc_obj(mut st, COM_GRP_QMGR, true, .PsCf, 0u32, [IFACE_PSCF])
+}
+
+priv fn vt_pscf_create_instance(
+    mut st: NetRas4State,
+    outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let fb = qmgr_create_fb(mut st)
+    if fb == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi(mut st, fb, riid, ppv)
+    let _ = com_release(mut st, fb)
+    hr
+}
+
+priv fn vt_pscf_lock_server(mut st: NetRas4State, lock: i32) -> i32 {
+    if lock != WIN32_FALSE {
+        st.qmgr_locks += 1u32
+    } else if st.qmgr_locks > 0u32 {
+        st.qmgr_locks -= 1u32
+    }
+    S_OK
+}
+
+priv fn qmgr_dll_get_class_object(
+    mut st: NetRas4State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != clsid_qmgr_ps_factory_buffer() { return CLASS_E_CLASSNOTAVAILABLE }
+    if read_guid(riid) == .Some(iid_ips_factory_buffer()) {
+        let fb = qmgr_create_fb(mut st)
+        if fb == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_qi(mut st, fb, riid, ppv)
+        let _ = com_release(mut st, fb)
+        return hr
+    }
+    let cf = qmgr_create_cf(mut st)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi(mut st, cf, riid, ppv)
+    let _ = com_release(mut st, cf)
+    hr
+}
+
+priv fn qmgr_dll_can_unload_now(st: NetRas4State) -> i32 {
+    if st.qmgr_active == 0u32 && st.qmgr_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn qmgr_get_proxy_dll_info(
+    st: NetRas4State,
+    pp_info: u64,
+    pp_id: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pp_info != 0u64 {
+        let _ = guest_wr_u64(pp_info, st.static_page_va + STATIC_OFF_QMGR_PROXY_LIST)
+    }
+    if pp_id != 0u64 {
+        let _ = guest_wr_u64(pp_id, st.static_page_va + STATIC_OFF_QMGR_CLSID)
+    }
+}
+
+// ===========================================================================
+// netcfgx.dll (16 exports + CNetCfg COM hierarchy)
+// ===========================================================================
+
+priv fn nc_default_components() -> Vec<NcCompInfo> {
+    [
+        NcCompInfo {
+            id: "ms_tcpip"
+            display_name: "Internet Protocol Version 4 (TCP/IPv4)"
+            help_text: "Transmission Control Protocol/Internet Protocol."
+            bind_name: "Tcpip"
+            class_guid: guid_devclass_nettrans()
+            instance_guid: Guid.new(0x1111_1111u32, 0x2222u16, 0x3333u16, [0x44u8, 0x44u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x00u8, 0x01u8])
+            characteristics: 0x0000_00A0u32
+        }
+        NcCompInfo {
+            id: "ms_tcpip6"
+            display_name: "Internet Protocol Version 6 (TCP/IPv6)"
+            help_text: "Internet Protocol Version 6."
+            bind_name: "Tcpip6"
+            class_guid: guid_devclass_nettrans()
+            instance_guid: Guid.new(0x1111_1111u32, 0x2222u16, 0x3333u16, [0x44u8, 0x44u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x00u8, 0x02u8])
+            characteristics: 0x0000_00A0u32
+        }
+        NcCompInfo {
+            id: "ms_msclient"
+            display_name: "Client for Microsoft Networks"
+            help_text: "Allows your computer to access resources on a Microsoft network."
+            bind_name: "LanmanWorkstation"
+            class_guid: guid_devclass_netclient()
+            instance_guid: Guid.new(0x1111_1111u32, 0x2222u16, 0x3333u16, [0x44u8, 0x44u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x00u8, 0x03u8])
+            characteristics: 0x0000_0080u32
+        }
+    ]
+}
+
+priv fn nc_create_component(
+    mut st: NetRas4State,
+    move info: NcCompInfo,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = low_u32(st.nc_comps.len())
+    st.nc_comps.push(NcCompData { live: true, info: move info })
+    let va = com_alloc_obj(mut st, COM_GRP_NETCFG, true, .NcComp, did, [IFACE_COMP])
+    if va == 0u64 { st.nc_comps[did.to_u64()].live = false }
+    va
+}
+
+priv fn nc_create_enum(
+    mut st: NetRas4State,
+    move items: Vec<NcCompInfo>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let did = low_u32(st.nc_enums.len())
+    st.nc_enums.push(NcEnumData { live: true, items: move items, pos })
+    let va = com_alloc_obj(mut st, COM_GRP_NETCFG, true, .NcEnum, did, [IFACE_ENUM_COMP])
+    if va == 0u64 { st.nc_enums[did.to_u64()].live = false }
+    va
+}
+
+priv fn nc_comp_id(st: NetRas4State, this_va: u64) -> Option<u64> {
+    let .Some(r) = com_resolve(st, this_va) else { return .None }
+    let slot = st.com_objs[r.obj_id.to_u64()]
+    if slot.kind != .NcComp { return .None }
+    let did = slot.data_id.to_u64()
+    if did >= st.nc_comps.len() || !st.nc_comps[did].live { return .None }
+    .Some(did)
+}
+
+priv fn nc_enum_id(st: NetRas4State, this_va: u64) -> Option<u64> {
+    let .Some(r) = com_resolve(st, this_va) else { return .None }
+    let slot = st.com_objs[r.obj_id.to_u64()]
+    if slot.kind != .NcEnum { return .None }
+    let did = slot.data_id.to_u64()
+    if did >= st.nc_enums.len() || !st.nc_enums[did].live { return .None }
+    .Some(did)
+}
+
+priv fn nc_obj_id(st: NetRas4State, this_va: u64) -> Option<u64> {
+    let .Some(r) = com_resolve(st, this_va) else { return .None }
+    let slot = st.com_objs[r.obj_id.to_u64()]
+    if slot.kind != .NetCfg { return .None }
+    let did = slot.data_id.to_u64()
+    if did >= st.nc_objs.len() || !st.nc_objs[did].live { return .None }
+    .Some(did)
+}
+
+// INetCfgComponent methods
+priv fn vt_ncc_get_str(
+    mut st: NetRas4State,
+    this_va: u64,
+    field: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = nc_comp_id(st, this_va) else { return E_INVALIDARG }
+    let s = match field {
+        0u32 => st.nc_comps[did].info.display_name.clone()
+        1u32 => st.nc_comps[did].info.help_text.clone()
+        2u32 => st.nc_comps[did].info.id.clone()
+        _ => st.nc_comps[did].info.bind_name.clone()
+    }
+    let p = cotask_alloc_wstr(mut st, s)
+    if p == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out, p)
+    S_OK
+}
+
+priv fn vt_ncc_set_display_name(
+    mut st: NetRas4State,
+    this_va: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(did) = nc_comp_id(st, this_va) else { return E_INVALIDARG }
+    st.nc_comps[did].info.display_name = read_wide_z(name_va)
+    S_OK
+}
+
+priv fn vt_ncc_get_chars(st: NetRas4State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = nc_comp_id(st, this_va) else { return E_INVALIDARG }
+    let _ = guest_wr_u32(out, st.nc_comps[did].info.characteristics)
+    S_OK
+}
+
+priv fn vt_ncc_get_guid(
+    st: NetRas4State,
+    this_va: u64,
+    is_class: bool,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = nc_comp_id(st, this_va) else { return E_INVALIDARG }
+    let g = if is_class { st.nc_comps[did].info.class_guid } else { st.nc_comps[did].info.instance_guid }
+    let _ = write_guid(out, g)
+    S_OK
+}
+
+priv fn vt_ncc_get_dev_status(st: NetRas4State, this_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    if nc_comp_id(st, this_va).is_none() { return E_INVALIDARG }
+    let _ = guest_wr_u32(out, 0u32)
+    S_OK
+}
+
+// IEnumNetCfgComponent methods
+priv fn vt_nce_next(
+    mut st: NetRas4State,
+    this_va: u64,
+    celt: u32,
+    rgelt: u64,
+    fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rgelt == 0u64 && celt > 0u32 { return E_POINTER }
+    let .Some(did) = nc_enum_id(st, this_va) else { return E_INVALIDARG }
+    let pos = st.nc_enums[did].pos
+    let total = st.nc_enums[did].items.len()
+    let n = min64(sat_sub64(total, pos), celt.to_u64())
+    let batch: Vec<NcCompInfo> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        batch.push(clone_nc_comp(st.nc_enums[did].items[pos + i]))
+    }
+    st.nc_enums[did].pos = pos + n
+    let written: u64 = 0u64
+    for c in move batch {
+        let ptr = nc_create_component(mut st, move c)
+        let _ = guest_wr_u64(rgelt + written * 8u64, ptr)
+        written += 1u64
+    }
+    if fetched != 0u64 { let _ = guest_wr_u32(fetched, low_u32(n)) }
+    if n == celt.to_u64() { S_OK } else { S_FALSE }
+}
+
+priv fn vt_nce_skip(mut st: NetRas4State, this_va: u64, celt: u32) -> i32 {
+    let .Some(did) = nc_enum_id(st, this_va) else { return E_INVALIDARG }
+    let pos = st.nc_enums[did].pos
+    let total = st.nc_enums[did].items.len()
+    let n = min64(sat_sub64(total, pos), celt.to_u64())
+    st.nc_enums[did].pos = pos + n
+    if n == celt.to_u64() { S_OK } else { S_FALSE }
+}
+
+priv fn vt_nce_reset(mut st: NetRas4State, this_va: u64) -> i32 {
+    let .Some(did) = nc_enum_id(st, this_va) else { return E_INVALIDARG }
+    st.nc_enums[did].pos = 0u64
+    S_OK
+}
+
+priv fn vt_nce_clone(
+    mut st: NetRas4State,
+    this_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let .Some(did) = nc_enum_id(st, this_va) else { return E_INVALIDARG }
+    let pos = st.nc_enums[did].pos
+    let copy: Vec<NcCompInfo> = Vec.with_capacity(st.nc_enums[did].items.len())
+    for i in 0u64..st.nc_enums[did].items.len() {
+        copy.push(clone_nc_comp(st.nc_enums[did].items[i]))
+    }
+    let ptr = nc_create_enum(mut st, move copy, pos)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out, ptr)
+    S_OK
+}
+
+// INetCfg / INetCfgLock methods
+priv fn vt_nc_init(mut st: NetRas4State, this_va: u64) -> i32 {
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if st.nc_objs[did].initialized { return NETCFG_E_ALREADY_INITIALIZED }
+    st.nc_objs[did].initialized = true
+    S_OK
+}
+
+priv fn vt_nc_uninit(mut st: NetRas4State, this_va: u64) -> i32 {
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if !st.nc_objs[did].initialized { return NETCFG_E_NOT_INITIALIZED }
+    st.nc_objs[did].initialized = false
+    S_OK
+}
+
+priv fn vt_nc_apply_or_cancel(st: NetRas4State, this_va: u64) -> i32 {
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if !st.nc_objs[did].initialized { return NETCFG_E_NOT_INITIALIZED }
+    if st.nc_objs[did].write_lock_client.is_none() { return NETCFG_E_NO_WRITE_LOCK }
+    S_OK
+}
+
+priv fn vt_nc_enum_comp(
+    mut st: NetRas4State,
+    this_va: u64,
+    pguid_class: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    let filter = read_guid(pguid_class)
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if !st.nc_objs[did].initialized { return NETCFG_E_NOT_INITIALIZED }
+    let list: Vec<NcCompInfo> = []
+    for i in 0u64..st.nc_objs[did].components.len() {
+        let keep = match filter {
+            .None => true
+            .Some(g) => g == st.nc_objs[did].components[i].class_guid
+        }
+        if keep {
+            list.push(clone_nc_comp(st.nc_objs[did].components[i]))
+        }
+    }
+    let ptr = nc_create_enum(mut st, move list, 0u64)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out, ptr)
+    S_OK
+}
+
+priv fn vt_nc_find_comp(
+    mut st: NetRas4State,
+    this_va: u64,
+    inf_id_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    if inf_id_va == 0u64 { return E_INVALIDARG }
+    let target = read_wide_z(inf_id_va)
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if !st.nc_objs[did].initialized { return NETCFG_E_NOT_INITIALIZED }
+    let found: Option<NcCompInfo> = .None
+    for i in 0u64..st.nc_objs[did].components.len() {
+        if ascii_eq_ci(st.nc_objs[did].components[i].id, target) {
+            found = .Some(clone_nc_comp(st.nc_objs[did].components[i]))
+            break
+        }
+    }
+    match found {
+        .Some(info) => {
+            let ptr = nc_create_component(mut st, move info)
+            if ptr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(out, ptr)
+            S_OK
+        }
+        .None => S_FALSE
+    }
+}
+
+priv fn vt_ncl_acquire(
+    mut st: NetRas4State,
+    this_va: u64,
+    client_desc_va: u64,
+    out_holder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    write_null_out(out_holder)
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    let desc = read_wide_z(client_desc_va)
+    if st.nc_objs[did].write_lock_client is .Some(existing) {
+        let holder = existing.clone()
+        if out_holder != 0u64 {
+            let _ = guest_wr_u64(out_holder, cotask_alloc_wstr(mut st, holder))
+        }
+        return S_FALSE
+    }
+    st.nc_objs[did].write_lock_client = .Some(if desc.is_empty() { "Client" } else { desc })
+    S_OK
+}
+
+priv fn vt_ncl_release_write(mut st: NetRas4State, this_va: u64) -> i32 {
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if st.nc_objs[did].write_lock_client.is_some() {
+        st.nc_objs[did].write_lock_client = .None
+        S_OK
+    } else {
+        NETCFG_E_NO_WRITE_LOCK
+    }
+}
+
+priv fn vt_ncl_is_locked(
+    mut st: NetRas4State,
+    this_va: u64,
+    out_holder: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    write_null_out(out_holder)
+    let .Some(did) = nc_obj_id(st, this_va) else { return E_INVALIDARG }
+    if st.nc_objs[did].write_lock_client is .Some(existing) {
+        let holder = existing.clone()
+        if out_holder != 0u64 {
+            let _ = guest_wr_u64(out_holder, cotask_alloc_wstr(mut st, holder))
+        }
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+priv fn vt_nccf_create_instance(
+    mut st: NetRas4State,
+    outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    let did = low_u32(st.nc_objs.len())
+    st.nc_objs.push(NcObjData {
+        live: true
+        initialized: false
+        write_lock_client: .None
+        components: nc_default_components()
+    })
+    let obj = com_alloc_obj(mut st, COM_GRP_NETCFG, true, .NetCfg, did, [IFACE_NETCFG, IFACE_NETCFG_LOCK])
+    if obj == 0u64 {
+        st.nc_objs[did.to_u64()].live = false
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi(mut st, obj, riid, ppv)
+    let _ = com_release(mut st, obj)
+    hr
+}
+
+priv fn vt_nccf_lock_server(mut st: NetRas4State, lock: i32) -> i32 {
+    if lock != WIN32_FALSE {
+        st.netcfg_locks += 1u32
+    } else if st.netcfg_locks > 0u32 {
+        st.netcfg_locks -= 1u32
+    }
+    S_OK
+}
+
+priv fn netcfg_dll_get_class_object(
+    mut st: NetRas4State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != clsid_cnetcfg() { return CLASS_E_CLASSNOTAVAILABLE }
+    // Matches Rust netcfgx.rs: class factory is not counted in ACTIVE_OBJECTS.
+    let cf = com_alloc_obj(mut st, COM_GRP_NETCFG, false, .NcCf, 0u32, [IFACE_NCCF])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi(mut st, cf, riid, ppv)
+    let _ = com_release(mut st, cf)
+    hr
+}
+
+priv fn netcfg_dll_can_unload_now(st: NetRas4State) -> i32 {
+    if st.netcfg_active == 0u32 && st.netcfg_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn netcfg_ras_count_bindings(out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out != 0u64 { let _ = guest_wr_u32(out, 0u32) }
+    S_OK
+}

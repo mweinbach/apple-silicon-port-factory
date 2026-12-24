@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{httpapi,netcfgx,qmgrprxy,rasapi32,
+// rasdlg,snmpapi,svrapi,webservices,wlanui}.rs and submodules
+// (Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 1993-2026 the Wine project authors, 2002 Patrik Stridvall,
+// 2007 Hans Leidekker, and 2015-2017 Hans Leidekker for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Primary export dispatcher (`0..EXPORT_COUNT`, 480 exports across 9 DLLs)
+/// and internal COM vtable method dispatcher (`0..VTABLE_SLOT_COUNT`, 35 slots)
+/// for `win32_t3_net_ras_4` (slot `0xA7`). Every `match` has strictly `<= 65` arms.
+namespace win32_t3_net_ras_4
+
+priv fn i32_some(v: i32) -> Option<u64> { .Some(i32_to_rax(v)) }
+priv fn u32_some(v: u32) -> Option<u64> { .Some(v.to_u64()) }
+
+priv fn dispatch_httpapi(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        0u32 => u32_some(http_add_fragment(mut st, a.rcx, a.rdx, a.r8)) // HttpAddFragmentToCache
+        1u32 => u32_some(http_add_url(mut st, a.rcx, a.rdx, a.r8)) // HttpAddUrl
+        2u32 => u32_some(http_add_url_to_group(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))) // HttpAddUrlToUrlGroup
+        3u32 => u32_some(http_cancel_request(mut st, a.rcx, a.rdx)) // HttpCancelHttpRequest
+        4u32 => u32_some(http_close_request_queue(mut st, a.rcx)) // HttpCloseRequestQueue
+        5u32 => u32_some(http_close_server_session(mut st, a.rcx)) // HttpCloseServerSession
+        6u32 => u32_some(http_close_url_group(mut st, a.rcx)) // HttpCloseUrlGroup
+        7u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // HttpControlService
+        8u32 => u32_some(http_create_http_handle(mut st, a.rcx, a.u32(1u64))) // HttpCreateHttpHandle
+        9u32 => u32_some(http_create_request_queue(mut st, a.u32(0u64), a.rdx, a.u32(3u64), a.arg(4u64))) // HttpCreateRequestQueue
+        10u32 => u32_some(http_create_server_session(mut st, a.u32(0u64), a.rdx, a.u32(2u64))) // HttpCreateServerSession
+        11u32 => u32_some(http_create_url_group(mut st, a.rcx, a.rdx, a.u32(2u64))) // HttpCreateUrlGroup
+        12u32 => u32_some(http_delete_service_config(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))) // HttpDeleteServiceConfiguration
+        13u32 => u32_some(http_flush_cache(mut st, a.rcx, a.rdx, a.u32(2u64))) // HttpFlushResponseCache
+        14u32 => u32_some(ERROR_CALL_NOT_IMPLEMENTED) // HttpGetCounters
+        15u32 => u32_some(http_initialize(mut st, a.u32(0u64), a.u32(1u64), a.r8)) // HttpInitialize
+        16u32 => u32_some(http_query_queue_property(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64))) // HttpQueryRequestQueueProperty
+        17u32 => u32_some(http_query_session_property(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))) // HttpQueryServerSessionProperty
+        18u32 => u32_some(http_query_service_config(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64))) // HttpQueryServiceConfiguration
+        19u32 => u32_some(http_query_url_group_property(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))) // HttpQueryUrlGroupProperty
+        20u32 => u32_some(http_read_fragment(st, a.rcx, a.rdx, a.r9, a.u32(4u64), a.arg(5u64))) // HttpReadFragmentFromCache
+        21u32 => u32_some(ERROR_FILE_NOT_FOUND) // HttpReceiveClientCertificate
+        22u32 => u32_some(http_receive_request(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64))) // HttpReceiveHttpRequest
+        23u32 => u32_some(http_receive_entity_body(mut st, a.rcx, a.rdx, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64))) // HttpReceiveRequestEntityBody
+        24u32 => u32_some(http_remove_url(mut st, a.rcx, a.rdx)) // HttpRemoveUrl
+        25u32 => u32_some(http_remove_url_from_group(mut st, a.rcx, a.rdx, a.u32(2u64))) // HttpRemoveUrlFromUrlGroup
+        26u32 => u32_some(http_send_response(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64))) // HttpSendHttpResponse
+        27u32 => u32_some(http_send_entity_body(mut st, a.rcx, a.rdx, a.u32(2u64), a.u16(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), a.arg(8u64))) // HttpSendResponseEntityBody
+        28u32 => u32_some(http_set_queue_property(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64))) // HttpSetRequestQueueProperty
+        29u32 => u32_some(http_set_session_property(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // HttpSetServerSessionProperty
+        30u32 => u32_some(http_set_service_config(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))) // HttpSetServiceConfiguration
+        31u32 => u32_some(http_set_url_group_property(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // HttpSetUrlGroupProperty
+        32u32 => u32_some(http_shutdown_request_queue(mut st, a.rcx)) // HttpShutdownRequestQueue
+        33u32 => u32_some(http_terminate(mut st, a.u32(0u64), a.rdx)) // HttpTerminate
+        34u32 => u32_some(http_wait_demand_start(st, a.rcx, a.rdx)) // HttpWaitForDemandStart
+        35u32 => u32_some(http_wait_disconnect(st, a.rcx, a.rdx)) // HttpWaitForDisconnect
+        36u32 => u32_some(http_wait_disconnect(st, a.rcx, a.rdx)) // HttpWaitForDisconnectEx
+        _ => .None
+    }
+}
+
+priv fn dispatch_com_dlls(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        37u32 => i32_some(netcfg_dll_can_unload_now(st)) // DllCanUnloadNow
+        38u32 => i32_some(netcfg_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        39u32 => i32_some(S_OK) // DllRegisterServer
+        40u32 => i32_some(S_OK) // DllUnregisterServer
+        41u32 => i32_some(E_NOTIMPL) // HrDiAddComponentToINetCfg
+        42u32 => u32_some(ERROR_NOT_SUPPORTED) // LanaCfgFromCommandArgs
+        43u32 => .Some(0u64) // ModemClassCoInstaller
+        44u32 => u32_some(ERROR_NOT_SUPPORTED) // NetCfgDiagFromCommandArgs
+        45u32 => u32_some(ERROR_NOT_SUPPORTED) // NetCfgDiagRepairRegistryBindings
+        46u32 => u32_some(ERROR_NOT_SUPPORTED) // NetClassInstaller
+        47u32 => i32_some(WIN32_FALSE) // NetPropPageProvider
+        48u32 => i32_some(E_NOTIMPL) // RasAddBindings
+        49u32 => i32_some(netcfg_ras_count_bindings(a.rdx)) // RasCountBindings
+        50u32 => i32_some(E_NOTIMPL) // RasRemoveBindings
+        51u32 => i32_some(E_NOTIMPL) // SvchostChangeSvchostGroup
+        52u32 => i32_some(E_NOTIMPL) // UpdateLanaConfigUsingAnswerfile
+        53u32 => i32_some(qmgr_dll_can_unload_now(st)) // DllCanUnloadNow
+        54u32 => i32_some(qmgr_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        55u32 => i32_some(S_OK) // DllRegisterServer
+        56u32 => i32_some(S_OK) // DllUnregisterServer
+        57u32 => { // GetProxyDllInfo
+            qmgr_get_proxy_dll_info(st, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_rasapi32_a(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        58u32 => u32_some(ERROR_NOT_SUPPORTED) // DialEngineRequest
+        59u32 => u32_some(ERROR_NOT_SUPPORTED) // DialInMessage
+        60u32 => u32_some(ERROR_NOT_SUPPORTED) // RasAutodialAddressToNetwork
+        61u32 => u32_some(ERROR_NOT_SUPPORTED) // RasAutodialEntryToNetwork
+        62u32 => u32_some(ras_hang_up(a.rcx)) // RasClearConnectionStatistics
+        63u32 => u32_some(ras_connection_notification(a.rdx)) // RasConnectionNotificationA
+        64u32 => u32_some(ras_connection_notification(a.rdx)) // RasConnectionNotificationW
+        65u32 => u32_some(ERROR_NOT_SUPPORTED) // RasCreatePhonebookEntryA
+        66u32 => u32_some(ERROR_NOT_SUPPORTED) // RasCreatePhonebookEntryW
+        67u32 => u32_some(ras_delete_entry(mut st, a.rcx, a.rdx, false)) // RasDeleteEntryA
+        68u32 => u32_some(ras_delete_entry(mut st, a.rcx, a.rdx, true)) // RasDeleteEntryW
+        69u32 => u32_some(ras_delete_sub_entry(mut st, a.rcx, a.rdx, a.u32(2u64), false)) // RasDeleteSubEntryA
+        70u32 => u32_some(ras_delete_sub_entry(mut st, a.rcx, a.rdx, a.u32(2u64), true)) // RasDeleteSubEntryW
+        71u32 => u32_some(ERROR_NOT_SUPPORTED) // RasDial16
+        72u32 => u32_some(ras_dial(a.r8, a.arg(5u64))) // RasDialA
+        73u32 => u32_some(ras_dial(a.r8, a.arg(5u64))) // RasDialW
+        74u32 => u32_some(ERROR_NOT_SUPPORTED) // RasDialWow
+        75u32 => u32_some(ERROR_NOT_SUPPORTED) // RasEditPhonebookEntryA
+        76u32 => u32_some(ERROR_NOT_SUPPORTED) // RasEditPhonebookEntryW
+        77u32 => u32_some(ras_enum_connections(a.rdx, a.r8)) // RasEnumAutodialAddressesA
+        78u32 => u32_some(ras_enum_connections(a.rdx, a.r8)) // RasEnumAutodialAddressesW
+        79u32 => u32_some(ras_enum_connections(a.rdx, a.r8)) // RasEnumConnectionsA
+        80u32 => u32_some(ras_enum_connections(a.rdx, a.r8)) // RasEnumConnectionsW
+        81u32 => u32_some(ras_enum_connections(a.rdx, a.r8)) // RasEnumConnectionsWow
+        82u32 => u32_some(ras_enum_devices(a.rcx, a.rdx, a.r8, false)) // RasEnumDevicesA
+        83u32 => u32_some(ras_enum_devices(a.rcx, a.rdx, a.r8, true)) // RasEnumDevicesW
+        84u32 => u32_some(ras_enum_entries(st, a.rdx, a.r8, a.r9, a.arg(4u64), false)) // RasEnumEntriesA
+        85u32 => u32_some(ras_enum_entries(st, a.rdx, a.r8, a.r9, a.arg(4u64), true)) // RasEnumEntriesW
+        86u32 => u32_some(ras_enum_entries(st, a.rdx, a.r8, a.r9, a.arg(4u64), false)) // RasEnumEntriesWow
+        87u32 => u32_some(ras_get_autodial_address(a.rcx, a.r9, a.arg(4u64))) // RasGetAutodialAddressA
+        88u32 => u32_some(ras_get_autodial_address(a.rcx, a.r9, a.arg(4u64))) // RasGetAutodialAddressW
+        89u32 => u32_some(ras_get_autodial_enable(st, a.u32(0u64), a.rdx)) // RasGetAutodialEnableA
+        90u32 => u32_some(ras_get_autodial_enable(st, a.u32(0u64), a.rdx)) // RasGetAutodialEnableW
+        91u32 => u32_some(ras_get_autodial_param(st, a.u32(0u64), a.rdx, a.r8)) // RasGetAutodialParamA
+        92u32 => u32_some(ras_get_autodial_param(st, a.u32(0u64), a.rdx, a.r8)) // RasGetAutodialParamW
+        93u32 => u32_some(ERROR_NOT_SUPPORTED) // RasGetConnectResponse
+        94u32 => u32_some(ras_get_connect_status(a.rcx, a.rdx, false)) // RasGetConnectStatusA
+        95u32 => u32_some(ras_get_connect_status(a.rcx, a.rdx, true)) // RasGetConnectStatusW
+        96u32 => u32_some(ras_get_connect_status(a.rcx, a.rdx, false)) // RasGetConnectStatusWow
+        97u32 => u32_some(ras_get_connection_statistics(a.rcx, a.rdx)) // RasGetConnectionStatistics
+        98u32 => u32_some(ras_get_country_info(a.rdx)) // RasGetCountryInfoA
+        99u32 => u32_some(ras_get_country_info(a.rdx)) // RasGetCountryInfoW
+        100u32 => u32_some(ras_get_credentials(st, a.rcx, a.rdx, a.r8, false)) // RasGetCredentialsA
+        101u32 => u32_some(ras_get_credentials(st, a.rcx, a.rdx, a.r8, true)) // RasGetCredentialsW
+        102u32 => u32_some(ras_get_entry_dial_params(st, a.rcx, a.rdx, a.r8, false)) // RasGetEntryDialParamsA
+        103u32 => u32_some(ras_get_entry_dial_params(st, a.rcx, a.rdx, a.r8, true)) // RasGetEntryDialParamsW
+        104u32 => u32_some(ras_get_entry_properties(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), false)) // RasGetEntryPropertiesA
+        105u32 => u32_some(ras_get_entry_properties(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), true)) // RasGetEntryPropertiesW
+        106u32 => u32_some(ras_get_error_string(a.u32(0u64), a.rdx, a.u32(2u64), false)) // RasGetErrorStringA
+        107u32 => u32_some(ras_get_error_string(a.u32(0u64), a.rdx, a.u32(2u64), true)) // RasGetErrorStringW
+        108u32 => u32_some(ras_get_error_string(a.u32(0u64), a.rdx, a.u32(2u64), false)) // RasGetErrorStringWow
+        109u32 => .Some(0u64) // RasGetHport
+        110u32 => u32_some(ras_get_connection_statistics(a.rcx, a.r8)) // RasGetLinkStatistics
+        111u32 => u32_some(ras_get_projection_info(a.rcx, a.r9)) // RasGetProjectionInfoA
+        112u32 => u32_some(ras_get_projection_info(a.rcx, a.r9)) // RasGetProjectionInfoW
+        113u32 => u32_some(ras_get_sub_entry_handle(a.rcx, a.r8)) // RasGetSubEntryHandleA
+        114u32 => u32_some(ras_get_sub_entry_handle(a.rcx, a.r8)) // RasGetSubEntryHandleW
+        115u32 => u32_some(ras_get_sub_entry_properties(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), false)) // RasGetSubEntryPropertiesA
+        116u32 => u32_some(ras_get_sub_entry_properties(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), true)) // RasGetSubEntryPropertiesW
+        117u32 => u32_some(ras_hang_up(a.rcx)) // RasHangUpA
+        118u32 => u32_some(ras_hang_up(a.rcx)) // RasHangUpW
+        119u32 => u32_some(ras_hang_up(a.rcx)) // RasHangUpWow
+        120u32 => u32_some(ras_rename_entry(mut st, a.rcx, a.rdx, a.r8, false)) // RasRenameEntryA
+        121u32 => u32_some(ras_rename_entry(mut st, a.rcx, a.rdx, a.r8, true)) // RasRenameEntryW
+        _ => .None
+    }
+}
+
+priv fn dispatch_rasapi32_b(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        122u32 => u32_some(ras_set_autodial_address(mut st, a.rcx, a.r8, a.u32(4u64), false)) // RasSetAutodialAddressA
+        123u32 => u32_some(ras_set_autodial_address(mut st, a.rcx, a.r8, a.u32(4u64), true)) // RasSetAutodialAddressW
+        124u32 => u32_some(ras_set_autodial_enable(mut st, a.u32(0u64), a.i32(1u64))) // RasSetAutodialEnableA
+        125u32 => u32_some(ras_set_autodial_enable(mut st, a.u32(0u64), a.i32(1u64))) // RasSetAutodialEnableW
+        126u32 => u32_some(ras_set_autodial_param(mut st, a.u32(0u64), a.rdx, a.u32(2u64))) // RasSetAutodialParamA
+        127u32 => u32_some(ras_set_autodial_param(mut st, a.u32(0u64), a.rdx, a.u32(2u64))) // RasSetAutodialParamW
+        128u32 => u32_some(ras_set_credentials(mut st, a.rcx, a.rdx, a.r8, a.i32(3u64), false)) // RasSetCredentialsA
+        129u32 => u32_some(ras_set_credentials(mut st, a.rcx, a.rdx, a.r8, a.i32(3u64), true)) // RasSetCredentialsW
+        130u32 => u32_some(ras_set_custom_auth_data(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), false)) // RasSetCustomAuthDataA
+        131u32 => u32_some(ras_set_custom_auth_data(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), true)) // RasSetCustomAuthDataW
+        132u32 => u32_some(ras_set_entry_dial_params(mut st, a.rcx, a.rdx, a.i32(2u64), false)) // RasSetEntryDialParamsA
+        133u32 => u32_some(ras_set_entry_dial_params(mut st, a.rcx, a.rdx, a.i32(2u64), true)) // RasSetEntryDialParamsW
+        134u32 => u32_some(ras_set_entry_properties(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), false)) // RasSetEntryPropertiesA
+        135u32 => u32_some(ras_set_entry_properties(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), true)) // RasSetEntryPropertiesW
+        136u32 => u32_some(RAS_ERROR_UNKNOWN) // RasSetOldPassword
+        137u32 => u32_some(ras_set_sub_entry_properties(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), false)) // RasSetSubEntryPropertiesA
+        138u32 => u32_some(ras_set_sub_entry_properties(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), true)) // RasSetSubEntryPropertiesW
+        139u32 => u32_some(ras_validate_entry_name(a.rdx, false)) // RasValidateEntryNameA
+        140u32 => u32_some(ras_validate_entry_name(a.rdx, true)) // RasValidateEntryNameW
+        141u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaActivateEngine
+        142u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaBuildDevConfig
+        143u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaCloseMac
+        144u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaComplete
+        145u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaDeactivateEngine
+        146u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaDeleteConnEntry
+        147u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaDevConfigDlg
+        148u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaEngineRequest
+        149u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaEnumConnEntries
+        150u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaEnumCountryInfo
+        151u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaEnumDevices
+        152u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaEnumerateMacNames
+        153u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaFindDriver
+        154u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaFreeConnEntry
+        155u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaFreeDevConfig
+        156u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetAreaCodeList
+        157u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetConnEntry
+        158u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetDefaultDevConfig
+        159u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetDeviceInfo
+        160u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetDevicePort
+        161u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetDialSettings
+        162u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetIPInfo
+        163u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaGetUserProfile
+        164u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaImplicitDial
+        165u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaInstallDriver
+        166u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaOpenMac
+        167u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaRenameConnEntry
+        168u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaSMMInfoDialog
+        169u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaSaveConnEntry
+        170u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaSessInitialize
+        171u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaSetDialSettings
+        172u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaSetIPInfo
+        173u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaStartCallback
+        174u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaTerminate
+        175u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaUICallbackDialog
+        176u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaUIDial
+        177u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaUIUsernamePassword
+        178u32 => u32_some(ERROR_NOT_SUPPORTED) // RnaValidateEntryName
+        179u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvDeInitialize
+        180u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvEnumAccessInfo
+        181u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvGetAccessInfo
+        182u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvGetAdminConfig
+        183u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvInitialize
+        184u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvRequest
+        185u32 => u32_some(ERROR_NOT_SUPPORTED) // SuprvSetAccessInfo
+        _ => .None
+    }
+}
+
+priv fn dispatch_rasdlg(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        186u32 => u32_some(ERROR_NOT_SUPPORTED) // DwTerminalDlg
+        187u32 => .Some(4u64) // GetRasDialOutProtocols
+        188u32 => i32_some(rasdlg_fail_unsupported_bool()) // RasAutodialDisableDlgA
+        189u32 => i32_some(rasdlg_fail_unsupported_bool()) // RasAutodialDisableDlgW
+        190u32 => i32_some(rasdlg_fail_unsupported_bool()) // RasAutodialQueryDlgA
+        191u32 => i32_some(rasdlg_fail_unsupported_bool()) // RasAutodialQueryDlgW
+        192u32 => i32_some(rasdlg_fail_with_dw_error(a.r9, RASDIALDLG_SIZE, RASDIALDLG_ERR_OFF)) // RasDialDlgA
+        193u32 => i32_some(rasdlg_fail_with_dw_error(a.r9, RASDIALDLG_SIZE, RASDIALDLG_ERR_OFF)) // RasDialDlgW
+        194u32 => i32_some(rasdlg_fail_with_dw_error(a.r8, RASENTRYDLGA_SIZE, RASENTRYDLGA_ERR_OFF)) // RasEntryDlgA
+        195u32 => i32_some(rasdlg_fail_with_dw_error(a.r8, RASENTRYDLGW_SIZE, RASENTRYDLGW_ERR_OFF)) // RasEntryDlgW
+        196u32 => i32_some(rasdlg_fail_with_dw_error(a.rdx, RASMONITORDLG_SIZE, RASMONITORDLG_ERR_OFF)) // RasMonitorDlgA
+        197u32 => i32_some(rasdlg_fail_with_dw_error(a.rdx, RASMONITORDLG_SIZE, RASMONITORDLG_ERR_OFF)) // RasMonitorDlgW
+        198u32 => i32_some(rasdlg_fail_with_dw_error(a.r8, RASPBDLG_SIZE, RASPBDLG_ERR_OFF)) // RasPhonebookDlgA
+        199u32 => i32_some(rasdlg_fail_with_dw_error(a.r8, RASPBDLG_SIZE, RASPBDLG_ERR_OFF)) // RasPhonebookDlgW
+        200u32 => u32_some(ERROR_NOT_SUPPORTED) // RasSrvAddPropPages
+        201u32 => u32_some(ERROR_NOT_SUPPORTED) // RasSrvAddWizPages
+        202u32 => u32_some(rasdlg_write_bool_out(a.rcx, false)) // RasSrvAllowConnectionsConfig
+        203u32 => { // RasSrvCleanupService
+            st.rasdlg_srv_running = false
+            .Some(0u64)
+        }
+        204u32 => u32_some(rasdlg_srv_enum_connections(a.rdx, a.r8)) // RasSrvEnumConnections
+        205u32 => u32_some(ERROR_NOT_SUPPORTED) // RasSrvHangupConnection
+        206u32 => { // RasSrvInitializeService
+            st.rasdlg_srv_running = true
+            .Some(0u64)
+        }
+        207u32 => u32_some(rasdlg_write_bool_out(a.rdx, false)) // RasSrvIsConnectionConnected
+        208u32 => u32_some(rasdlg_write_bool_out(a.rcx, st.rasdlg_srv_running)) // RasSrvIsServiceRunning
+        209u32 => u32_some(rasdlg_write_bool_out(a.rcx, st.rasdlg_srv_show_icon)) // RasSrvQueryShowIcon
+        210u32 => u32_some(rasdlg_user_enable_manual_dial(mut st, a.i32(1u64), a.i32(2u64))) // RasUserEnableManualDial
+        211u32 => u32_some(rasdlg_user_get_manual_dial(st, a.i32(1u64), a.r8)) // RasUserGetManualDial
+        212u32 => u32_some(ERROR_NOT_SUPPORTED) // RasUserPrefsDlg
+        213u32 => u32_some(ERROR_NOT_SUPPORTED) // RasWizCreateNewEntry
+        214u32 => u32_some(rasdlg_wiz_get_ncc_flags(a.r8)) // RasWizGetNCCFlags
+        215u32 => u32_some(rasdlg_wiz_get_suggested_entry_name(a.r8)) // RasWizGetSuggestedEntryName
+        216u32 => u32_some(ERROR_NOT_SUPPORTED) // RasWizGetUserInputConnectionName
+        217u32 => u32_some(rasdlg_write_bool_out(a.r8, true)) // RasWizIsEntryRenamable
+        218u32 => .Some(1u64) // RasWizQueryMaxPageCount
+        219u32 => u32_some(ERROR_NOT_SUPPORTED) // RasWizSetEntryName
+        220u32 => i32_some(rasdlg_fail_with_dw_error(a.r9, RASENTRYDLGA_SIZE, RASENTRYDLGA_ERR_OFF)) // RouterEntryDlgA
+        221u32 => i32_some(rasdlg_fail_with_dw_error(a.r9, RASENTRYDLGW_SIZE, RASENTRYDLGW_ERR_OFF)) // RouterEntryDlgW
+        _ => .None
+    }
+}
+
+priv fn dispatch_snmpapi(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        222u32 => i32_some(WIN32_FALSE) // SnmpSvcAddrIsIpx
+        223u32 => i32_some(snmp_addr_to_socket(a.rcx, a.rdx)) // SnmpSvcAddrToSocket
+        224u32 => i32_some(snmp_buf_rev_and_cpy(a.rcx, a.rdx, a.u32(2u64))) // SnmpSvcBufRevAndCpy
+        225u32 => i32_some(snmp_buf_rev_in_place(a.rcx, a.u32(1u64))) // SnmpSvcBufRevInPlace
+        226u32 => i32_some(WIN32_FALSE) // SnmpSvcGenerateTrap
+        227u32 => .Some(st.static_page_va + STATIC_OFF_SNMP_ENT_OID) // SnmpSvcGetEnterpriseOID
+        228u32 => u32_some(snmp_get_uptime(mut st)) // SnmpSvcGetUptime
+        229u32 => u32_some(snmp_init_uptime(mut st)) // SnmpSvcInitUptime
+        230u32 => .Some(0u64) // SnmpSvcReportEvent
+        231u32 => { // SnmpSvcSetLogLevel
+            st.snmp_log_level = a.i32(0u64)
+            .Some(0u64)
+        }
+        232u32 => { // SnmpSvcSetLogType
+            st.snmp_log_type = a.i32(0u64)
+            .Some(0u64)
+        }
+        233u32 => i32_some(snmp_ansi_to_unicode(mut st, a.rcx, a.rdx, a.i32(2u64))) // SnmpUtilAnsiToUnicode
+        234u32 => i32_some(snmp_any_cpy(mut st, a.rcx, a.rdx)) // SnmpUtilAsnAnyCpy
+        235u32 => { // SnmpUtilAsnAnyFree
+            snmp_any_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        236u32 => .Some(0u64) // SnmpUtilDbgPrint
+        237u32 => .Some(st.static_page_va + STATIC_OFF_SNMP_ENT_OID) // SnmpUtilGetEnterpriseOID
+        238u32 => .Some(snmp_ids_to_a(mut st, a.rcx, a.u32(1u64))) // SnmpUtilIdsToA
+        239u32 => .Some(snmp_mem_alloc(mut st, a.u32(0u64))) // SnmpUtilMemAlloc
+        240u32 => { // SnmpUtilMemFree
+            snmp_mem_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        241u32 => .Some(snmp_mem_realloc(mut st, a.rcx, a.u32(1u64))) // SnmpUtilMemReAlloc
+        242u32 => i32_some(snmp_octets_cmp(a.rcx, a.rdx)) // SnmpUtilOctetsCmp
+        243u32 => i32_some(snmp_octets_cpy(mut st, a.rcx, a.rdx)) // SnmpUtilOctetsCpy
+        244u32 => { // SnmpUtilOctetsFree
+            snmp_octets_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        245u32 => i32_some(snmp_octets_ncmp(a.rcx, a.rdx, a.u32(2u64))) // SnmpUtilOctetsNCmp
+        246u32 => i32_some(snmp_oid_append(mut st, a.rcx, a.rdx)) // SnmpUtilOidAppend
+        247u32 => i32_some(snmp_oid_cmp(a.rcx, a.rdx)) // SnmpUtilOidCmp
+        248u32 => i32_some(snmp_oid_cpy(mut st, a.rcx, a.rdx)) // SnmpUtilOidCpy
+        249u32 => { // SnmpUtilOidFree
+            snmp_oid_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        250u32 => i32_some(snmp_oid_ncmp(a.rcx, a.rdx, a.u32(2u64))) // SnmpUtilOidNCmp
+        251u32 => .Some(snmp_oid_to_a(mut st, a.rcx)) // SnmpUtilOidToA
+        252u32 => .Some(0u64) // SnmpUtilPrintAsnAny
+        253u32 => .Some(0u64) // SnmpUtilPrintOid
+        254u32 => u32_some(snmp_strlen_w(a.rcx)) // SnmpUtilStrlenW
+        255u32 => i32_some(snmp_unicode_to_ansi(mut st, a.rcx, a.rdx, a.i32(2u64))) // SnmpUtilUnicodeToAnsi
+        256u32 => i32_some(snmp_varbind_cpy(mut st, a.rcx, a.rdx)) // SnmpUtilVarBindCpy
+        257u32 => { // SnmpUtilVarBindFree
+            snmp_varbind_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        258u32 => i32_some(snmp_varbind_list_cpy(mut st, a.rcx, a.rdx)) // SnmpUtilVarBindListCpy
+        259u32 => { // SnmpUtilVarBindListFree
+            snmp_varbind_list_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_svrapi(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        260u32 => u32_some(svr_net_access_add(mut st, a.rcx, a.i16(1u64), a.r8, a.u16(3u64))) // NetAccessAdd
+        261u32 => u32_some(svr_net_access_check(st, a.rcx, a.rdx, a.r8, a.u16(3u64), a.arg(4u64))) // NetAccessCheck
+        262u32 => u32_some(svr_net_access_del(mut st, a.rcx, a.rdx)) // NetAccessDel
+        263u32 => u32_some(svr_net_access_enum(st, a.rcx, a.rdx, a.i16(2u64), a.i16(3u64), a.arg(4u64), a.u16(5u64), a.arg(6u64), a.arg(7u64))) // NetAccessEnum
+        264u32 => u32_some(svr_net_access_get_info(st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.u16(4u64), a.arg(5u64))) // NetAccessGetInfo
+        265u32 => u32_some(svr_net_access_get_user_perms(st, a.rcx, a.rdx, a.r8, a.r9)) // NetAccessGetUserPerms
+        266u32 => u32_some(svr_net_access_set_info(mut st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.u16(4u64))) // NetAccessSetInfo
+        267u32 => u32_some(svr_net_conn_enum(a.rcx, a.rdx, a.i16(2u64), a.arg(5u64), a.arg(6u64))) // NetConnectionEnum
+        268u32 => u32_some(svr_net_file_close(a.rcx)) // NetFileClose
+        269u32 => u32_some(svr_net_file_enum(a.rcx, a.i16(2u64), a.arg(5u64), a.arg(6u64))) // NetFileEnum
+        270u32 => u32_some(svr_net_security_get_info(a.rcx, a.i16(1u64), a.r8, a.u16(3u64), a.arg(4u64))) // NetSecurityGetInfo
+        271u32 => u32_some(svr_net_server_get_info(a.rcx, a.i16(1u64), a.r8, a.u16(3u64), a.arg(4u64))) // NetServerGetInfo
+        272u32 => u32_some(svr_net_session_del(a.rcx, a.rdx, a.i16(2u64))) // NetSessionDel
+        273u32 => u32_some(svr_net_session_enum(a.rcx, a.i16(1u64), a.arg(4u64), a.arg(5u64))) // NetSessionEnum
+        274u32 => u32_some(svr_net_session_get_info(a.rcx, a.rdx, a.i16(2u64), a.arg(5u64))) // NetSessionGetInfo
+        275u32 => u32_some(svr_net_share_add(mut st, a.rcx, a.i16(1u64), a.r8, a.u16(3u64))) // NetShareAdd
+        276u32 => u32_some(svr_net_share_del(mut st, a.rcx, a.rdx, a.u16(2u64))) // NetShareDel
+        277u32 => u32_some(svr_net_share_enum(mut st, a.rcx, a.i16(1u64), a.r8, a.u16(3u64), a.arg(4u64), a.arg(5u64))) // NetShareEnum
+        278u32 => u32_some(svr_net_share_get_info(mut st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.u16(4u64), a.arg(5u64))) // NetShareGetInfo
+        279u32 => u32_some(svr_net_share_set_info(mut st, a.rcx, a.rdx, a.i16(2u64), a.r9, a.u16(4u64))) // NetShareSetInfo
+        _ => .None
+    }
+}
+
+priv fn dispatch_ws_0(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        280u32 => i32_some(WS_E_NOT_SUPPORTED) // WsAbandonCall
+        281u32 => i32_some(WS_E_NOT_SUPPORTED) // WsAbandonMessage
+        282u32 => i32_some(ws_set_channel_state(mut st, a.rcx, WS_CHANNEL_STATE_FAULTED)) // WsAbortChannel
+        283u32 => i32_some(ws_set_listener_state(mut st, a.rcx, 3u32)) // WsAbortListener
+        284u32 => i32_some(WS_E_NOT_SUPPORTED) // WsAbortServiceHost
+        285u32 => i32_some(ws_set_proxy_state(mut st, a.rcx, 5u32)) // WsAbortServiceProxy
+        286u32 => i32_some(WS_E_NOT_SUPPORTED) // WsAcceptChannel
+        287u32 => i32_some(WS_E_NOT_SUPPORTED) // WsAddCustomHeader
+        288u32 => i32_some(ws_add_error_string(mut st, a.rcx, a.rdx)) // WsAddErrorString
+        289u32 => i32_some(ws_add_mapped_header(mut st, a.rcx, a.rdx, a.arg(4u64), a.u32(5u64))) // WsAddMappedHeader
+        290u32 => i32_some(E_NOTIMPL) // WsAddressMessage
+        291u32 => i32_some(ws_alloc(mut st, a.rcx, a.rdx, a.r8)) // WsAlloc
+        292u32 => i32_some(WS_E_NOT_SUPPORTED) // WsAsyncExecute
+        293u32 => i32_some(WS_E_NOT_SUPPORTED) // WsCall
+        294u32 => i32_some(E_NOTIMPL) // WsCheckMustUnderstandHeaders
+        295u32 => i32_some(ws_set_channel_state(mut st, a.rcx, WS_CHANNEL_STATE_CLOSED)) // WsCloseChannel
+        296u32 => i32_some(ws_set_listener_state(mut st, a.rcx, 5u32)) // WsCloseListener
+        297u32 => i32_some(WS_E_NOT_SUPPORTED) // WsCloseServiceHost
+        298u32 => i32_some(ws_set_proxy_state(mut st, a.rcx, 4u32)) // WsCloseServiceProxy
+        299u32 => i32_some(ws_combine_url(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))) // WsCombineUrl
+        300u32 => i32_some(ws_copy_error(mut st, a.rcx, a.rdx)) // WsCopyError
+        301u32 => i32_some(ws_copy_node(mut st, a.rcx, a.rdx)) // WsCopyNode
+        302u32 => i32_some(ws_create_channel(mut st, a.u32(0u64), a.u32(1u64), a.arg(5u64))) // WsCreateChannel
+        303u32 => i32_some(ws_create_channel_for_listener(mut st, a.rcx, a.r9)) // WsCreateChannelForListener
+        304u32 => i32_some(ws_create_error(mut st, a.rcx, a.u32(1u64), a.r8)) // WsCreateError
+        305u32 => i32_some(E_NOTIMPL) // WsCreateFaultFromError
+        306u32 => i32_some(ws_create_heap(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64))) // WsCreateHeap
+        307u32 => i32_some(ws_create_listener(mut st, a.u32(0u64), a.u32(1u64), a.arg(5u64))) // WsCreateListener
+        308u32 => i32_some(ws_create_message(mut st, a.u32(0u64), a.u32(1u64), a.arg(4u64))) // WsCreateMessage
+        309u32 => if a.rcx == 0u64 { i32_some(E_INVALIDARG) } else { i32_some(ws_create_message(mut st, 2u32, 2u32, a.r9)) } // WsCreateMessageForChannel
+        310u32 => i32_some(E_NOTIMPL) // WsCreateMetadata
+        311u32 => i32_some(ws_create_reader(mut st, a.rcx, a.u32(1u64), a.r8)) // WsCreateReader
+        312u32 => i32_some(E_NOTIMPL) // WsCreateServiceEndpointFromTemplate
+        313u32 => i32_some(E_NOTIMPL) // WsCreateServiceHost
+        314u32 => i32_some(ws_create_proxy(mut st, a.arg(7u64))) // WsCreateServiceProxy
+        315u32 => i32_some(ws_create_proxy(mut st, a.arg(8u64))) // WsCreateServiceProxyFromTemplate
+        316u32 => i32_some(ws_create_writer(mut st, a.rcx, a.u32(1u64), a.r8)) // WsCreateWriter
+        317u32 => i32_some(ws_create_xml_buffer(mut st, a.rcx, a.r9)) // WsCreateXmlBuffer
+        318u32 => i32_some(E_NOTIMPL) // WsCreateXmlSecurityToken
+        319u32 => i32_some(ws_datetime_to_filetime(a.rcx, a.rdx)) // WsDateTimeToFileTime
+        320u32 => i32_some(ws_decode_url(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // WsDecodeUrl
+        321u32 => i32_some(ws_encode_url(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)) // WsEncodeUrl
+        322u32 => i32_some(E_NOTIMPL) // WsEndReaderCanonicalization
+        323u32 => i32_some(E_NOTIMPL) // WsEndWriterCanonicalization
+        324u32 => i32_some(ws_filetime_to_datetime(a.rcx, a.rdx)) // WsFileTimeToDateTime
+        325u32 => i32_some(E_NOTIMPL) // WsFillBody
+        326u32 => i32_some(ws_fill_reader(st, a.rcx)) // WsFillReader
+        327u32 => i32_some(ws_find_attribute(st, a.rcx, a.rdx, a.r8, a.i32(3u64), a.arg(4u64))) // WsFindAttribute
+        328u32 => i32_some(E_NOTIMPL) // WsFlushBody
+        329u32 => i32_some(ws_flush_writer(mut st, a.rcx)) // WsFlushWriter
+        330u32 => { // WsFreeChannel
+            ws_free_channel(mut st, a.rcx)
+            .Some(0u64)
+        }
+        331u32 => { // WsFreeError
+            ws_free_error(mut st, a.rcx)
+            .Some(0u64)
+        }
+        332u32 => { // WsFreeHeap
+            ws_free_heap(mut st, a.rcx)
+            .Some(0u64)
+        }
+        333u32 => { // WsFreeListener
+            ws_free_listener(mut st, a.rcx)
+            .Some(0u64)
+        }
+        334u32 => { // WsFreeMessage
+            ws_free_message(mut st, a.rcx)
+            .Some(0u64)
+        }
+        335u32 => .Some(0u64) // WsFreeMetadata
+        336u32 => { // WsFreeReader
+            ws_free_reader(mut st, a.rcx)
+            .Some(0u64)
+        }
+        337u32 => .Some(0u64) // WsFreeSecurityToken
+        338u32 => .Some(0u64) // WsFreeServiceHost
+        339u32 => { // WsFreeServiceProxy
+            ws_free_proxy(mut st, a.rcx)
+            .Some(0u64)
+        }
+        340u32 => { // WsFreeWriter
+            ws_free_writer(mut st, a.rcx)
+            .Some(0u64)
+        }
+        341u32 => i32_some(ws_get_channel_prop(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetChannelProperty
+        342u32 => i32_some(WS_E_NOT_SUPPORTED) // WsGetCustomHeader
+        343u32 => i32_some(ws_get_dictionary(mut st, a.u32(0u64), a.rdx)) // WsGetDictionary
+        344u32 => i32_some(ws_get_error_property(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetErrorProperty
+        _ => .None
+    }
+}
+
+priv fn dispatch_ws_1(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        345u32 => i32_some(ws_get_error_string(st, a.rcx, a.u32(1u64), a.r8)) // WsGetErrorString
+        346u32 => i32_some(E_NOTIMPL) // WsGetFaultErrorDetail
+        347u32 => i32_some(ws_get_fault_error_property(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetFaultErrorProperty
+        348u32 => i32_some(ws_get_header(st, a.rcx, a.u32(1u64), a.arg(5u64), a.u32(6u64))) // WsGetHeader
+        349u32 => i32_some(E_NOTIMPL) // WsGetHeaderAttributes
+        350u32 => i32_some(ws_get_heap_property(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetHeapProperty
+        351u32 => i32_some(ws_get_listener_prop(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetListenerProperty
+        352u32 => i32_some(ws_get_mapped_header(st, a.rcx, a.rdx, a.arg(7u64), a.u32(8u64))) // WsGetMappedHeader
+        353u32 => i32_some(ws_get_message_prop(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetMessageProperty
+        354u32 => i32_some(E_NOTIMPL) // WsGetMetadataEndpoints
+        355u32 => i32_some(E_NOTIMPL) // WsGetMetadataProperty
+        356u32 => i32_some(E_NOTIMPL) // WsGetMissingMetadataDocumentAddress
+        357u32 => i32_some(E_NOTIMPL) // WsGetNamespaceFromPrefix
+        358u32 => i32_some(E_NOTIMPL) // WsGetOperationContextProperty
+        359u32 => i32_some(E_NOTIMPL) // WsGetPolicyAlternativeCount
+        360u32 => i32_some(E_NOTIMPL) // WsGetPolicyProperty
+        361u32 => i32_some(E_NOTIMPL) // WsGetPrefixFromNamespace
+        362u32 => i32_some(ws_get_reader_node(mut st, a.rcx, a.rdx)) // WsGetReaderNode
+        363u32 => i32_some(ws_get_reader_position(st, a.rcx, a.rdx)) // WsGetReaderPosition
+        364u32 => i32_some(ws_get_reader_prop(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetReaderProperty
+        365u32 => i32_some(E_NOTIMPL) // WsGetSecurityContextProperty
+        366u32 => i32_some(E_NOTIMPL) // WsGetSecurityTokenProperty
+        367u32 => i32_some(E_NOTIMPL) // WsGetServiceHostProperty
+        368u32 => i32_some(ws_get_proxy_prop(st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetServiceProxyProperty
+        369u32 => i32_some(ws_get_writer_position(st, a.rcx, a.rdx)) // WsGetWriterPosition
+        370u32 => i32_some(ws_get_writer_prop(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsGetWriterProperty
+        371u32 => i32_some(E_NOTIMPL) // WsGetXmlAttribute
+        372u32 => i32_some(ws_init_message(mut st, a.rcx)) // WsInitializeMessage
+        373u32 => i32_some(E_NOTIMPL) // WsMarkHeaderAsUnderstood
+        374u32 => i32_some(E_NOTIMPL) // WsMatchPolicyAlternative
+        375u32 => i32_some(ws_move_reader(mut st, a.rcx, a.u32(1u64), a.r8)) // WsMoveReader
+        376u32 => i32_some(ws_move_writer(a.r8)) // WsMoveWriter
+        377u32 => if a.rcx == 0u64 || a.rdx == 0u64 { i32_some(E_INVALIDARG) } else { i32_some(ws_set_channel_state(mut st, a.rcx, WS_CHANNEL_STATE_OPEN)) } // WsOpenChannel
+        378u32 => if a.rcx == 0u64 || a.rdx == 0u64 { i32_some(E_INVALIDARG) } else { i32_some(ws_set_listener_state(mut st, a.rcx, 2u32)) } // WsOpenListener
+        379u32 => i32_some(E_NOTIMPL) // WsOpenServiceHost
+        380u32 => i32_some(ws_set_proxy_state(mut st, a.rcx, 2u32)) // WsOpenServiceProxy
+        381u32 => i32_some(E_NOTIMPL) // WsPullBytes
+        382u32 => i32_some(E_NOTIMPL) // WsPushBytes
+        383u32 => i32_some(E_NOTIMPL) // WsReadArray
+        384u32 => i32_some(E_NOTIMPL) // WsReadAttribute
+        385u32 => i32_some(E_NOTIMPL) // WsReadBody
+        386u32 => i32_some(ws_read_bytes(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)) // WsReadBytes
+        387u32 => i32_some(ws_read_chars(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)) // WsReadChars
+        388u32 => i32_some(ws_read_chars_utf8(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)) // WsReadCharsUtf8
+        389u32 => i32_some(E_NOTIMPL) // WsReadElement
+        390u32 => i32_some(ws_read_end_attribute(mut st, a.rcx)) // WsReadEndAttribute
+        391u32 => i32_some(ws_read_end_element(mut st, a.rcx)) // WsReadEndElement
+        392u32 => i32_some(E_NOTIMPL) // WsReadEndpointAddressExtension
+        393u32 => i32_some(E_NOTIMPL) // WsReadEnvelopeEnd
+        394u32 => i32_some(E_NOTIMPL) // WsReadEnvelopeStart
+        395u32 => i32_some(WS_E_NOT_SUPPORTED) // WsReadMessageEnd
+        396u32 => i32_some(WS_E_NOT_SUPPORTED) // WsReadMessageStart
+        397u32 => i32_some(E_NOTIMPL) // WsReadMetadata
+        398u32 => i32_some(ws_read_node(mut st, a.rcx)) // WsReadNode
+        399u32 => i32_some(E_NOTIMPL) // WsReadQualifiedName
+        400u32 => i32_some(ws_read_start_attribute(mut st, a.rcx, a.u32(1u64))) // WsReadStartAttribute
+        401u32 => i32_some(ws_read_start_element(mut st, a.rcx)) // WsReadStartElement
+        402u32 => i32_some(ws_read_to_start_element(mut st, a.rcx, a.rdx, a.r8, a.r9)) // WsReadToStartElement
+        403u32 => i32_some(E_NOTIMPL) // WsReadType
+        404u32 => i32_some(ws_read_value(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsReadValue
+        405u32 => i32_some(ws_read_xml_buffer(mut st, a.rcx, a.rdx, a.r8)) // WsReadXmlBuffer
+        406u32 => i32_some(ws_read_xml_buffer_from_bytes(mut st, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64))) // WsReadXmlBufferFromBytes
+        407u32 => i32_some(WS_E_NOT_SUPPORTED) // WsReceiveMessage
+        408u32 => i32_some(E_NOTIMPL) // WsRegisterOperationForCancel
+        409u32 => i32_some(E_NOTIMPL) // WsRemoveCustomHeader
+        _ => .None
+    }
+}
+
+priv fn dispatch_ws_2(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        410u32 => i32_some(ws_remove_header(mut st, a.rcx, a.u32(1u64))) // WsRemoveHeader
+        411u32 => i32_some(ws_remove_mapped_header(mut st, a.rcx, a.rdx)) // WsRemoveMappedHeader
+        412u32 => i32_some(E_NOTIMPL) // WsRemoveNode
+        413u32 => i32_some(WS_E_NOT_SUPPORTED) // WsRequestReply
+        414u32 => i32_some(E_NOTIMPL) // WsRequestSecurityToken
+        415u32 => i32_some(ws_set_channel_state(mut st, a.rcx, WS_CHANNEL_STATE_CREATED)) // WsResetChannel
+        416u32 => i32_some(ws_reset_error(mut st, a.rcx)) // WsResetError
+        417u32 => i32_some(ws_reset_heap(mut st, a.rcx)) // WsResetHeap
+        418u32 => i32_some(ws_set_listener_state(mut st, a.rcx, 0u32)) // WsResetListener
+        419u32 => i32_some(ws_reset_message(mut st, a.rcx)) // WsResetMessage
+        420u32 => i32_some(E_NOTIMPL) // WsResetMetadata
+        421u32 => i32_some(E_NOTIMPL) // WsResetServiceHost
+        422u32 => i32_some(ws_set_proxy_state(mut st, a.rcx, 0u32)) // WsResetServiceProxy
+        423u32 => i32_some(E_NOTIMPL) // WsRevokeSecurityContext
+        424u32 => i32_some(WS_E_NOT_SUPPORTED) // WsSendFaultMessageForError
+        425u32 => i32_some(WS_E_NOT_SUPPORTED) // WsSendMessage
+        426u32 => i32_some(WS_E_NOT_SUPPORTED) // WsSendReplyMessage
+        427u32 => i32_some(ws_set_channel_prop(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsSetChannelProperty
+        428u32 => i32_some(ws_set_error_property(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsSetErrorProperty
+        429u32 => i32_some(E_NOTIMPL) // WsSetFaultErrorDetail
+        430u32 => i32_some(ws_set_fault_error_property(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsSetFaultErrorProperty
+        431u32 => i32_some(ws_set_header(mut st, a.rcx, a.u32(1u64), a.arg(4u64), a.u32(5u64))) // WsSetHeader
+        432u32 => i32_some(ws_set_input(mut st, a.rcx, a.rdx, a.r8)) // WsSetInput
+        433u32 => i32_some(ws_set_input_to_buffer(mut st, a.rcx, a.rdx)) // WsSetInputToBuffer
+        434u32 => i32_some(ws_set_listener_prop(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsSetListenerProperty
+        435u32 => i32_some(ws_set_message_prop(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsSetMessageProperty
+        436u32 => i32_some(ws_set_output(mut st, a.rcx, a.rdx, a.r8)) // WsSetOutput
+        437u32 => i32_some(ws_set_output_to_buffer(mut st, a.rcx, a.rdx)) // WsSetOutputToBuffer
+        438u32 => i32_some(ws_set_reader_position(mut st, a.rcx, a.rdx)) // WsSetReaderPosition
+        439u32 => i32_some(ws_set_writer_position(mut st, a.rcx, a.rdx)) // WsSetWriterPosition
+        440u32 => i32_some(ws_set_channel_state(mut st, a.rcx, WS_CHANNEL_STATE_CLOSED)) // WsShutdownSessionChannel
+        441u32 => i32_some(ws_skip_node(mut st, a.rcx)) // WsSkipNode
+        442u32 => i32_some(E_NOTIMPL) // WsStartReaderCanonicalization
+        443u32 => i32_some(E_NOTIMPL) // WsStartWriterCanonicalization
+        444u32 => i32_some(ws_trim_xml_whitespace(a.rcx, a.u32(1u64), a.r8, a.r9)) // WsTrimXmlWhitespace
+        445u32 => i32_some(ws_verify_xml_ncname(a.rcx)) // WsVerifyXmlNCName
+        446u32 => i32_some(E_NOTIMPL) // WsWriteArray
+        447u32 => i32_some(E_NOTIMPL) // WsWriteAttribute
+        448u32 => i32_some(E_NOTIMPL) // WsWriteBody
+        449u32 => i32_some(ws_write_bytes(mut st, a.rcx, a.rdx, a.u32(2u64))) // WsWriteBytes
+        450u32 => i32_some(ws_write_chars(mut st, a.rcx, a.rdx, a.u32(2u64))) // WsWriteChars
+        451u32 => i32_some(ws_write_chars_utf8(mut st, a.rcx, a.rdx, a.u32(2u64))) // WsWriteCharsUtf8
+        452u32 => i32_some(E_NOTIMPL) // WsWriteElement
+        453u32 => i32_some(ws_write_end_attribute(mut st, a.rcx)) // WsWriteEndAttribute
+        454u32 => i32_some(ws_write_end_cdata(mut st, a.rcx)) // WsWriteEndCData
+        455u32 => i32_some(ws_write_end_element(mut st, a.rcx)) // WsWriteEndElement
+        456u32 => i32_some(ws_write_end_start_element(mut st, a.rcx)) // WsWriteEndStartElement
+        457u32 => i32_some(E_NOTIMPL) // WsWriteEnvelopeEnd
+        458u32 => i32_some(E_NOTIMPL) // WsWriteEnvelopeStart
+        459u32 => i32_some(WS_E_NOT_SUPPORTED) // WsWriteMessageEnd
+        460u32 => i32_some(WS_E_NOT_SUPPORTED) // WsWriteMessageStart
+        461u32 => i32_some(ws_write_node(mut st, a.rcx, a.rdx)) // WsWriteNode
+        462u32 => i32_some(ws_write_qualified_name(mut st, a.rcx, a.rdx, a.r8)) // WsWriteQualifiedName
+        463u32 => i32_some(ws_write_start_attribute(mut st, a.rcx, a.rdx, a.r8, a.i32(4u64))) // WsWriteStartAttribute
+        464u32 => i32_some(ws_write_start_cdata(mut st, a.rcx)) // WsWriteStartCData
+        465u32 => i32_some(ws_write_start_element(mut st, a.rcx, a.rdx, a.r8, a.r9)) // WsWriteStartElement
+        466u32 => i32_some(ws_write_text(mut st, a.rcx, a.rdx)) // WsWriteText
+        467u32 => i32_some(E_NOTIMPL) // WsWriteType
+        468u32 => i32_some(ws_write_value(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64))) // WsWriteValue
+        469u32 => i32_some(ws_write_xml_buffer(mut st, a.rcx, a.rdx)) // WsWriteXmlBuffer
+        470u32 => i32_some(ws_write_xml_buffer_to_bytes(mut st, a.rdx, a.arg(5u64), a.arg(6u64), a.arg(7u64))) // WsWriteXmlBufferToBytes
+        471u32 => i32_some(ws_write_xmlns_attribute(mut st, a.rcx, a.rdx, a.r8, a.i32(3u64))) // WsWriteXmlnsAttribute
+        472u32 => i32_some(ws_xml_string_equals(a.rcx, a.rdx)) // WsXmlStringEquals
+        _ => .None
+    }
+}
+
+priv fn dispatch_wlanui(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    match id {
+        473u32 => i32_some(S_OK) // DllCanUnloadNow
+        474u32 => i32_some(wlanui_dll_get_class_object(a.rcx, a.rdx, a.r8)) // DllGetClassObject
+        475u32 => { // WLFreeProfile
+            wlanui_free_profile(mut st, a.rcx)
+            .Some(0u64)
+        }
+        476u32 => { // WLFreeProfileXml
+            wlanui_free_profile(mut st, a.rcx)
+            .Some(0u64)
+        }
+        477u32 => i32_some(wlanui_invoke_profile_ui(a.rdx, a.r8)) // WLInvokeProfileUI
+        478u32 => i32_some(wlanui_invoke_profile_ui_from_xml(a.rdx)) // WLInvokeProfileUIFromXMLFile
+        479u32 => u32_some(wlanui_edit_profile(a.u32(0u64), a.rdx, a.r8, a.arg(5u64), a.arg(6u64))) // WlanUIEditProfile
+        _ => .None
+    }
+}
+
+/// Dispatch one of the 35 internal COM vtable method slots (`0..VTABLE_SLOT_COUNT`)
+/// with active `NetRas4Host`.
+pub fn dispatch_vtable_slot_with_host(
+    mut st: NetRas4State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if st.destroyed { return .None }
+    match slot {
+        VT_IUNK_QI => i32_some(com_qi(mut st, a.rcx, a.rdx, a.r8))
+        VT_IUNK_ADDREF => u32_some(com_add_ref(mut st, a.rcx))
+        VT_IUNK_RELEASE => u32_some(com_release(mut st, a.rcx))
+        VT_PSFB_CREATE_PROXY => {
+            write_null_out(a.r9)
+            write_null_out(a.arg(4u64))
+            i32_some(E_NOTIMPL)
+        }
+        VT_PSFB_CREATE_STUB => {
+            write_null_out(a.r9)
+            i32_some(E_NOTIMPL)
+        }
+        VT_PSCF_CREATE_INSTANCE => i32_some(vt_pscf_create_instance(mut st, a.rdx, a.r8, a.r9))
+        VT_PSCF_LOCK_SERVER => i32_some(vt_pscf_lock_server(mut st, a.i32(1u64)))
+        VT_NCCF_CREATE_INSTANCE => i32_some(vt_nccf_create_instance(mut st, a.rdx, a.r8, a.r9))
+        VT_NCCF_LOCK_SERVER => i32_some(vt_nccf_lock_server(mut st, a.i32(1u64)))
+        VT_NC_INIT => i32_some(vt_nc_init(mut st, a.rcx))
+        VT_NC_UNINIT => i32_some(vt_nc_uninit(mut st, a.rcx))
+        VT_NC_APPLY => i32_some(vt_nc_apply_or_cancel(st, a.rcx))
+        VT_NC_CANCEL => i32_some(vt_nc_apply_or_cancel(st, a.rcx))
+        VT_NC_ENUM_COMP => i32_some(vt_nc_enum_comp(mut st, a.rcx, a.rdx, a.r8))
+        VT_NC_FIND_COMP => i32_some(vt_nc_find_comp(mut st, a.rcx, a.rdx, a.r8))
+        VT_NC_QUERY_CLASS => {
+            write_null_out(a.r9)
+            i32_some(E_NOTIMPL)
+        }
+        VT_NCL_ACQUIRE => i32_some(vt_ncl_acquire(mut st, a.rcx, a.r8, a.r9))
+        VT_NCL_RELEASE_WRITE => i32_some(vt_ncl_release_write(mut st, a.rcx))
+        VT_NCL_IS_LOCKED => i32_some(vt_ncl_is_locked(mut st, a.rcx, a.rdx))
+        VT_NCE_NEXT => i32_some(vt_nce_next(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))
+        VT_NCE_SKIP => i32_some(vt_nce_skip(mut st, a.rcx, a.u32(1u64)))
+        VT_NCE_RESET => i32_some(vt_nce_reset(mut st, a.rcx))
+        VT_NCE_CLONE => i32_some(vt_nce_clone(mut st, a.rcx, a.rdx))
+        VT_NCC_GET_DISPLAY_NAME => i32_some(vt_ncc_get_str(mut st, a.rcx, 0u32, a.rdx))
+        VT_NCC_SET_DISPLAY_NAME => i32_some(vt_ncc_set_display_name(mut st, a.rcx, a.rdx))
+        VT_NCC_GET_HELP_TEXT => i32_some(vt_ncc_get_str(mut st, a.rcx, 1u32, a.rdx))
+        VT_NCC_GET_ID => i32_some(vt_ncc_get_str(mut st, a.rcx, 2u32, a.rdx))
+        VT_NCC_GET_CHARS => i32_some(vt_ncc_get_chars(st, a.rcx, a.rdx))
+        VT_NCC_GET_INST_GUID => i32_some(vt_ncc_get_guid(st, a.rcx, false, a.rdx))
+        VT_NCC_GET_PNP_ID => {
+            write_null_out(a.rdx)
+            i32_some(E_NOTIMPL)
+        }
+        VT_NCC_GET_CLASS_GUID => i32_some(vt_ncc_get_guid(st, a.rcx, true, a.rdx))
+        VT_NCC_GET_BIND_NAME => i32_some(vt_ncc_get_str(mut st, a.rcx, 3u32, a.rdx))
+        VT_NCC_GET_DEV_STATUS => i32_some(vt_ncc_get_dev_status(st, a.rcx, a.rdx))
+        VT_NCC_OPEN_PARAM_KEY => {
+            write_null_out(a.rdx)
+            i32_some(E_NOTIMPL)
+        }
+        VT_NCC_RAISE_UI => i32_some(E_NOTIMPL)
+        _ => .None
+    }
+}
+
+/// Dispatch one of the 35 internal COM vtable method slots using fail-closed
+/// `NetRas4Host.Unavailable`.
+pub fn dispatch_vtable_slot(
+    mut st: NetRas4State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas4Host.Unavailable } {
+        dispatch_vtable_slot_with_host(mut st, slot, a)
+    }
+}
+
+/// Dispatch one of the 480 primary DLL export IDs with active `NetRas4Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if st.destroyed { return .None }
+    if id < 37u32 {
+        dispatch_httpapi(mut st, id, a)
+    } else if id < 58u32 {
+        dispatch_com_dlls(mut st, id, a)
+    } else if id < 122u32 {
+        dispatch_rasapi32_a(mut st, id, a)
+    } else if id < 186u32 {
+        dispatch_rasapi32_b(mut st, id, a)
+    } else if id < 222u32 {
+        dispatch_rasdlg(mut st, id, a)
+    } else if id < 260u32 {
+        dispatch_snmpapi(mut st, id, a)
+    } else if id < 280u32 {
+        dispatch_svrapi(mut st, id, a)
+    } else if id < 345u32 {
+        dispatch_ws_0(mut st, id, a)
+    } else if id < 410u32 {
+        dispatch_ws_1(mut st, id, a)
+    } else if id < 473u32 {
+        dispatch_ws_2(mut st, id, a)
+    } else if id < 480u32 {
+        dispatch_wlanui(mut st, id, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch one of the 480 primary DLL export IDs using fail-closed
+/// `NetRas4Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: NetRas4State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas4Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a primary export or internal COM vtable VA relative to
+/// `(base, stride)` with active `NetRas4Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: NetRas4State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a primary export or internal COM vtable VA relative to
+/// `(base, stride)` using fail-closed `NetRas4Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: NetRas4State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas4Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a primary export or internal COM vtable VA using `st`'s own
+/// `(dispatch_base, dispatch_stride)` with active `NetRas4Host`.
+pub fn dispatch_va_with_host(
+    mut st: NetRas4State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host(mut st, base, stride, va, a)
+}
+
+/// Dispatch a primary export or internal COM vtable VA using `st`'s own
+/// `(dispatch_base, dispatch_stride)` and fail-closed `NetRas4Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: NetRas4State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas4Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: NetRas4State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: NetRas4State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an exact named export `(dll, name)` with active `NetRas4Host`.
+pub fn dispatch_by_name(
+    mut st: NetRas4State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}

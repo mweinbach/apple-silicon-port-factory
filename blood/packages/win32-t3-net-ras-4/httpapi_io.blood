@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/httpapi.rs and
+// crates/win32-rt/src/misc/httpapi/{completion,local622}.rs
+// (adapted from Wine 11.23 dlls/httpapi/ and include/http.h).
+// Copyright 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `httpapi.dll` constants, URL-prefix parsing, `OVERLAPPED` completion capture/
+/// publish with overlap checking, exact 864-byte `HttpRequestV2` packing,
+/// 552-byte `HttpResponseV1` parsing & HTTP/1.1 wire serialization, and
+/// restricted in-process `local622` request routing & response validation.
+namespace win32_t3_net_ras_4
+
+priv const HTTP_INITIALIZE_SERVER: u32 = 1u32
+priv const HTTP_INITIALIZE_CONFIG: u32 = 2u32
+priv const HTTP_RECEIVE_REQUEST_FLAG_COPY_BODY: u32 = 1u32
+priv const HTTP_SEND_RESPONSE_FLAG_DISCONNECT: u32 = 1u32
+priv const HTTP_SEND_RESPONSE_FLAG_MORE_DATA: u32 = 2u32
+priv const HTTP_URL_FLAG_REMOVE_ALL: u32 = 1u32
+priv const HTTP_CREATE_REQUEST_QUEUE_FLAG_OPEN_EXISTING: u32 = 1u32
+priv const HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS: u32 = 1u32
+
+priv const HTTP_DATA_CHUNK_FROM_MEMORY: u32 = 0u32
+priv const HTTP_DATA_CHUNK_FROM_FILE_HANDLE: u32 = 1u32
+priv const HTTP_DATA_CHUNK_FROM_FRAGMENT_CACHE: u32 = 2u32
+priv const HTTP_DATA_CHUNK_SIZE: u64 = 32u64
+
+priv const HTTP_SERVER_LOGGING_PROPERTY: u32 = 1u32
+priv const HTTP_SERVER_QOS_PROPERTY: u32 = 2u32
+priv const HTTP_SERVER_TIMEOUTS_PROPERTY: u32 = 3u32
+priv const HTTP_SERVER_QUEUE_LENGTH_PROPERTY: u32 = 4u32
+priv const HTTP_SERVER_STATE_PROPERTY: u32 = 5u32
+priv const HTTP_SERVER_503_VERBOSITY_PROPERTY: u32 = 6u32
+priv const HTTP_SERVER_BINDING_PROPERTY: u32 = 7u32
+
+priv const HTTP_HEADER_REQUEST_MAX: u64 = 41u64
+priv const HTTP_HEADER_RESPONSE_MAX: u64 = 30u64
+priv const HTTP_HEADER_DATE: u64 = 2u64
+priv const HTTP_HEADER_CONTENT_LENGTH: u64 = 11u64
+
+priv const HTTP_REQUEST_V1_SIZE: u64 = 848u64
+priv const HTTP_REQUEST_V2_SIZE: u64 = 864u64
+priv const HTTP_RESPONSE_V1_SIZE: u64 = 552u64
+priv const HTTP_UNKNOWN_HEADER_SIZE: u64 = 24u64
+priv const HTTP_BINDING_INFO_SIZE: u32 = 16u32
+priv const OVERLAPPED_SIZE: u64 = 32u64
+priv const OVERLAPPED_HEVENT_OFF: u64 = 24u64
+
+priv const MIN_LOCAL_HIGH_PORT: u16 = 1024u16
+priv const MAX_LOCAL_URL_LEN: u64 = 4096u64
+priv const MAX_LOCAL_BODY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_LOCAL_CHUNKS: u64 = 1024u64
+priv const MAX_LOCAL_UNKNOWN_HEADERS: u64 = 128u64
+priv const MAX_HTTP_BODY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv const HTTP_REQ_HEADERS: [str; 41] = [
+    "cache-control", "connection", "date", "keep-alive", "pragma", "trailer",
+    "transfer-encoding", "upgrade", "via", "warning", "allow", "content-length",
+    "content-type", "content-encoding", "content-language", "content-location",
+    "content-md5", "content-range", "expires", "last-modified", "accept",
+    "accept-charset", "accept-encoding", "accept-language", "authorization",
+    "cookie", "expect", "from", "host", "if-match", "if-modified-since",
+    "if-none-match", "if-range", "if-unmodified-since", "max-forwards",
+    "proxy-authorization", "referer", "range", "te", "translate", "user-agent",
+]
+
+priv const HTTP_RESP_HEADERS: [str; 30] = [
+    "Cache-Control", "Connection", "Date", "Keep-Alive", "Pragma", "Trailer",
+    "Transfer-Encoding", "Upgrade", "Via", "Warning", "Allow", "Content-Length",
+    "Content-Type", "Content-Encoding", "Content-Language", "Content-Location",
+    "Content-MD5", "Content-Range", "Expires", "Last-Modified", "Accept-Ranges",
+    "Age", "ETag", "Location", "Proxy-Authenticate", "Retry-After", "Server",
+    "Set-Cookie", "Vary", "WWW-Authenticate",
+]
+
+priv fn http_same_prefix(a: HttpPrefix, b: HttpPrefix) -> bool {
+    ascii_eq_ci(a.raw_url, b.raw_url)
+        || (a.scheme == b.scheme && a.port == b.port && ascii_eq_ci(a.host, b.host) && ascii_eq_ci(a.path, b.path))
+}
+
+priv fn http_parse_url_prefix(url: str, context: u64, owner_group: u64) -> Option<HttpPrefix> {
+    let .Some((scheme, rest)) = split_once_str(url, "://") else { return .None }
+    let scheme_l = ascii_lower(scheme)
+    if scheme_l != "http" && scheme_l != "https" { return .None }
+    let .Some(slash) = find_byte_from(rest, 0x2Fu8, 0u64) else { return .None }
+    let authority = rest[0u64..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    if !path.ends_with("/") { return .None }
+    let (host, port) = if rfind_byte(authority, 0x3Au8) is .Some(colon) {
+        let .Some(p) = parse_u16_dec(authority[(colon + 1u64)..authority.len()].clone()) else { return .None }
+        (authority[0u64..colon].clone(), p)
+    } else {
+        (move authority, if scheme_l == "https" { 443u16 } else { 80u16 })
+    }
+    if host.is_empty() { return .None }
+    .Some(HttpPrefix {
+        raw_url: url.clone()
+        scheme: move scheme_l
+        host: move host
+        port
+        path: move path
+        context
+        owner_group
+    })
+}
+
+priv fn http_bind_addr(host: str, port: u16) -> str {
+    let h = if host == "+" || host == "*" || host == "0.0.0.0" {
+        "0.0.0.0"
+    } else if host == "localhost" {
+        "127.0.0.1"
+    } else {
+        host.clone()
+    }
+    let out = h
+    out.push(":")
+    std.text.push_u64(mut out, port.to_u64())
+    move out
+}
+
+priv fn http_parse_verb(method: str) -> u32 {
+    match method {
+        "OPTIONS" => 3u32
+        "GET" => 4u32
+        "HEAD" => 5u32
+        "POST" => 6u32
+        "PUT" => 7u32
+        "DELETE" => 8u32
+        "TRACE" => 9u32
+        "CONNECT" => 10u32
+        "TRACK" => 11u32
+        "MOVE" => 12u32
+        "COPY" => 13u32
+        "PROPFIND" => 14u32
+        "PROPPATCH" => 15u32
+        "MKCOL" => 16u32
+        "LOCK" => 17u32
+        "UNLOCK" => 18u32
+        "SEARCH" => 19u32
+        _ => 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Completion capture & publish (non-overlapping writable ranges + OVERLAPPED)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct HttpCompletion {
+    buf_va: u64
+    buf_len: u64
+    has_buf: bool
+    cnt_va: u64
+    ovl_va: u64
+    event_handle: u64
+}
+
+priv fn http_ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+priv fn http_completion_capture(
+    has_buf: bool,
+    buf_va: u64,
+    buf_len: u32,
+    cnt_va: u64,
+    ovl_va: u64,
+) -> Option<HttpCompletion> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let r_start: Vec<u64> = []
+    let r_end: Vec<u64> = []
+    if has_buf {
+        let len = buf_len.to_u64()
+        let .Some(end) = checked_add64(buf_va, len) else { return .None }
+        if !is_accessible(buf_va, len, true) { return .None }
+        r_start.push(buf_va)
+        r_end.push(end)
+    }
+    if cnt_va != 0u64 {
+        let .Some(end) = checked_add64(cnt_va, 4u64) else { return .None }
+        for i in 0u64..r_start.len() {
+            if http_ranges_overlap(r_start[i], r_end[i], cnt_va, end) { return .None }
+        }
+        if !is_accessible(cnt_va, 4u64, true) { return .None }
+        r_start.push(cnt_va)
+        r_end.push(end)
+    }
+    let ev_h: u64 = 0u64
+    if ovl_va != 0u64 {
+        let .Some(end) = checked_add64(ovl_va, OVERLAPPED_SIZE) else { return .None }
+        for i in 0u64..r_start.len() {
+            if http_ranges_overlap(r_start[i], r_end[i], ovl_va, end) { return .None }
+        }
+        if !is_accessible(ovl_va, OVERLAPPED_SIZE, true) { return .None }
+        let .Some(raw_h) = guest_rd_u64(ovl_va + OVERLAPPED_HEVENT_OFF) else { return .None }
+        let h = raw_h & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 1u64)
+        if h != 0u64 {
+            match NetRas4Host.event_verify_modify(h) {
+                .Some(true) => ev_h = h
+                _ => return .None
+            }
+        }
+    }
+    .Some(HttpCompletion {
+        buf_va
+        buf_len: buf_len.to_u64()
+        has_buf
+        cnt_va
+        ovl_va
+        event_handle: ev_h
+    })
+}
+
+priv fn http_completion_publish(
+    c: HttpCompletion,
+    offset: u64,
+    data: [u8],
+    total: u32,
+    success: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if data.len() > 0u64 {
+        if !c.has_buf { return false }
+        let .Some(end_off) = checked_add64(offset, data.len()) else { return false }
+        if end_off > c.buf_len { return false }
+        if !is_accessible(c.buf_va + offset, data.len(), true) { return false }
+    }
+    if c.cnt_va != 0u64 && !is_accessible(c.cnt_va, 4u64, true) { return false }
+    if success && c.ovl_va != 0u64 && !is_accessible(c.ovl_va, 16u64, true) { return false }
+    if data.len() > 0u64 {
+        if !guest_write_bytes(c.buf_va + offset, data) { return false }
+    }
+    if c.cnt_va != 0u64 {
+        if !guest_wr_u32(c.cnt_va, total) { return false }
+    }
+    if success && c.ovl_va != 0u64 {
+        if !guest_wr_u64(c.ovl_va, 0u64) { return false }
+        if !guest_wr_u64(c.ovl_va + 8u64, total.to_u64()) { return false }
+    }
+    if success && c.event_handle != 0u64 {
+        let _ = NetRas4Host.event_set(c.event_handle)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Exact 864-byte `HttpRequestV2` packer
+// ---------------------------------------------------------------------------
+
+priv enum HttpPackResult {
+    Ok(Vec<u8>)
+    MoreData(u64)
+    NoAccess
+}
+
+priv fn http_default_sa() -> Vec<u8> { alloc_zero_vec_u8(16u64) }
+
+priv fn http_encode_loopback_sa(port: u16) -> Vec<u8> {
+    let b = alloc_zero_vec_u8(16u64)
+    put_u16_le(mut b, 0u64, 2u16)
+    put_u16_be(mut b, 2u64, port)
+    b[4u64] = 127u8
+    b[7u64] = 1u8
+    move b
+}
+
+priv fn http_pack_request(
+    req: HttpPendingReq,
+    flags: u32,
+    buf_va: u64,
+    buf_size: u64,
+) -> (HttpPackResult, bool) needs { NetRas4Host } {
+    let copy_body = (flags & HTTP_RECEIVE_REQUEST_FLAG_COPY_BODY) != 0u32 && !req.body.is_empty()
+    let full_w = win32_rt_base.utf8_to_utf16le_z(req.full_url)
+    let full_w_units = full_w.len() / 2u64
+    let scheme_prefix_len = match split_once_str(req.full_url, "://") {
+        .Some((s, _)) => s.len() + 3u64
+        .None => 0u64
+    }
+    let host_u16_off = win32_rt_base.utf16_code_unit_len(req.full_url[0u64..scheme_prefix_len].clone())
+    let host_w_len = win32_rt_base.utf16_code_unit_len(req.host)
+    let abs_u16_off = host_u16_off + host_w_len
+    let abs_w_len = win32_rt_base.utf16_code_unit_len(req.abs_path)
+    let q_w_len = win32_rt_base.utf16_code_unit_len(req.query_string)
+
+    let local_sa = if req.local_sa.is_empty() { http_default_sa() } else { req.local_sa.clone() }
+    let remote_sa = if req.remote_sa.is_empty() { http_default_sa() } else { req.remote_sa.clone() }
+
+    let needed = align8_u64(HTTP_REQUEST_V2_SIZE) + local_sa.len()
+    needed = align8_u64(needed) + remote_sa.len()
+    if req.verb_id == 1u32 { needed += req.verb_str.len() + 1u64 }
+    needed += req.raw_url.len() + 1u64
+    needed = align8_u64(needed) + full_w.len()
+    for i in 0u64..req.known_headers.len() {
+        if req.known_headers[i] is .Some(v) { needed += v.len() + 1u64 }
+    }
+    if !req.unknown_headers.is_empty() {
+        needed = align8_u64(needed) + req.unknown_headers.len() * HTTP_UNKNOWN_HEADER_SIZE
+        for i in 0u64..req.unknown_headers.len() {
+            needed += req.unknown_headers[i].0.len() + 1u64 + req.unknown_headers[i].1.len() + 1u64
+        }
+    }
+    if copy_body {
+        needed = align8_u64(needed) + HTTP_DATA_CHUNK_SIZE + req.body.len()
+    }
+    if buf_va == 0u64 || buf_size < needed {
+        return (.MoreData(needed), false)
+    }
+    let .Some(buf_end) = checked_add64(buf_va, needed) else { return (.NoAccess, false) }
+    if buf_end > 0x7FFF_FFFF_FFFF_FFFFu64 || !is_accessible(buf_va, needed, true) {
+        return (.NoAccess, false)
+    }
+
+    let staged = alloc_zero_vec_u8(needed)
+    let off = align8_u64(HTTP_REQUEST_V2_SIZE)
+    let local_ptr = buf_va + off
+    copy_slice_into(mut staged, off, local_sa.view_of())
+    off += local_sa.len()
+
+    off = align8_u64(off)
+    let remote_ptr = buf_va + off
+    copy_slice_into(mut staged, off, remote_sa.view_of())
+    off += remote_sa.len()
+
+    let p_unk_verb: u64 = 0u64
+    let unk_verb_len: u16 = 0u16
+    if req.verb_id == 1u32 {
+        p_unk_verb = buf_va + off
+        unk_verb_len = low_u16(req.verb_str.len())
+        copy_str_into(mut staged, off, req.verb_str)
+        off += req.verb_str.len() + 1u64
+    }
+
+    let p_raw_url = buf_va + off
+    copy_str_into(mut staged, off, req.raw_url)
+    off += req.raw_url.len() + 1u64
+
+    off = align8_u64(off)
+    let full_w_base = buf_va + off
+    copy_slice_into(mut staged, off, full_w.view_of())
+    off += full_w.len()
+    let q_ptr = if q_w_len > 0u64 { full_w_base + (abs_u16_off + abs_w_len) * 2u64 } else { 0u64 }
+
+    // Known headers start at offset 120 + 32 = 152 (each 16 bytes: u16 len + pad + u64 ptr).
+    for i in 0u64..req.known_headers.len() {
+        if req.known_headers[i] is .Some(val) {
+            let gp = buf_va + off
+            copy_str_into(mut staged, off, val)
+            off += val.len() + 1u64
+            let slot = 152u64 + i * 16u64
+            put_u16_le(mut staged, slot, low_u16(val.len()))
+            put_u64_le(mut staged, slot + 8u64, gp)
+        }
+    }
+
+    let p_unk_hdrs: u64 = 0u64
+    let unk_hdr_cnt: u16 = 0u16
+    if !req.unknown_headers.is_empty() {
+        off = align8_u64(off)
+        let arr_off = off
+        p_unk_hdrs = buf_va + arr_off
+        unk_hdr_cnt = low_u16(req.unknown_headers.len())
+        off += req.unknown_headers.len() * HTTP_UNKNOWN_HEADER_SIZE
+        for i in 0u64..req.unknown_headers.len() {
+            let k = req.unknown_headers[i].0
+            let v = req.unknown_headers[i].1
+            let kp = buf_va + off
+            copy_str_into(mut staged, off, k)
+            off += k.len() + 1u64
+            let vp = buf_va + off
+            copy_str_into(mut staged, off, v)
+            off += v.len() + 1u64
+            let slot = arr_off + i * HTTP_UNKNOWN_HEADER_SIZE
+            put_u16_le(mut staged, slot, low_u16(k.len()))
+            put_u16_le(mut staged, slot + 2u64, low_u16(v.len()))
+            put_u64_le(mut staged, slot + 8u64, kp)
+            put_u64_le(mut staged, slot + 16u64, vp)
+        }
+    }
+
+    let ent_cnt: u16 = 0u16
+    let p_ent: u64 = 0u64
+    let req_flags: u32 = 0u32
+    if copy_body {
+        off = align8_u64(off)
+        let chunk_off = off
+        p_ent = buf_va + chunk_off
+        off += HTTP_DATA_CHUNK_SIZE
+        let data_va = buf_va + off
+        copy_slice_into(mut staged, off, req.body.view_of())
+        put_u32_le(mut staged, chunk_off, HTTP_DATA_CHUNK_FROM_MEMORY)
+        put_u64_le(mut staged, chunk_off + 8u64, data_va)
+        put_u64_le(mut staged, chunk_off + 16u64, req.body.len())
+        ent_cnt = 1u16
+    } else if !req.body.is_empty() {
+        req_flags = HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS
+    }
+
+    // Verified HttpRequestV2 / HttpRequestV1 offsets.
+    put_u32_le(mut staged, 0u64, req_flags)
+    put_u64_le(mut staged, 8u64, req.connection_id)
+    put_u64_le(mut staged, 16u64, req.request_id)
+    put_u64_le(mut staged, 24u64, req.url_context)
+    put_u16_le(mut staged, 32u64, req.ver_major)
+    put_u16_le(mut staged, 34u64, req.ver_minor)
+    put_u32_le(mut staged, 36u64, req.verb_id)
+    put_u16_le(mut staged, 40u64, unk_verb_len)
+    put_u16_le(mut staged, 42u64, low_u16(req.raw_url.len()))
+    put_u64_le(mut staged, 48u64, p_unk_verb)
+    put_u64_le(mut staged, 56u64, p_raw_url)
+    put_u16_le(mut staged, 64u64, low_u16((full_w_units - 1u64) * 2u64))
+    put_u16_le(mut staged, 66u64, low_u16(host_w_len * 2u64))
+    put_u16_le(mut staged, 68u64, low_u16(abs_w_len * 2u64))
+    put_u16_le(mut staged, 70u64, low_u16(q_w_len * 2u64))
+    put_u64_le(mut staged, 72u64, full_w_base)
+    put_u64_le(mut staged, 80u64, full_w_base + host_u16_off * 2u64)
+    put_u64_le(mut staged, 88u64, full_w_base + abs_u16_off * 2u64)
+    put_u64_le(mut staged, 96u64, q_ptr)
+    put_u64_le(mut staged, 104u64, remote_ptr)
+    put_u64_le(mut staged, 112u64, local_ptr)
+    put_u16_le(mut staged, 120u64, unk_hdr_cnt)
+    put_u64_le(mut staged, 128u64, p_unk_hdrs)
+    put_u64_le(mut staged, 808u64, req.total_bytes_received)
+    put_u16_le(mut staged, 816u64, ent_cnt)
+    put_u64_le(mut staged, 824u64, p_ent)
+    put_u64_le(mut staged, 832u64, req.connection_id)
+    (.Ok(move staged), copy_body)
+}
+
+// ---------------------------------------------------------------------------
+// Response formatting & data-chunk collection
+// ---------------------------------------------------------------------------
+
+priv fn http_format_date() -> str needs { NetRas4Host } {
+    let t = NetRas4Host.system_time_utc() ?? HostSystemTime {
+        year: 1970u16, month: 1u16, day_of_week: 4u16, day: 1u16, hour: 0u16, minute: 0u16, second: 0u16
+    }
+    let days: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let dow = days[min64(t.day_of_week.to_u64(), 6u64)]
+    let mon = months[min64(sat_sub64(t.month.to_u64(), 1u64), 11u64)]
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str(dow)
+    b.push_str(", ")
+    push_dec_pad2(mut b, t.day)
+    b.push_byte(0x20u8)
+    b.push_str(mon)
+    b.push_byte(0x20u8)
+    push_dec_pad4(mut b, t.year)
+    b.push_byte(0x20u8)
+    push_dec_pad2(mut b, t.hour)
+    b.push_byte(0x3Au8)
+    push_dec_pad2(mut b, t.minute)
+    b.push_byte(0x3Au8)
+    push_dec_pad2(mut b, t.second)
+    b.push_str(" GMT")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn http_read_guest_checked(
+    src: u64,
+    len: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if len == 0u64 { return .Ok([]) }
+    if src == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !is_accessible(src, len, false) { return .Err(ERROR_NOACCESS) }
+    let .Some(v) = guest_read_vec(src, len) else { return .Err(ERROR_NOACCESS) }
+    .Ok(move v)
+}
+
+priv fn http_collect_chunks(
+    q: HttpQueue,
+    count: u16,
+    chunks_va: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let out: Vec<u8> = []
+    if count == 0u16 { return .Ok(move out) }
+    if chunks_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..count.to_u64() {
+        let ch = chunks_va + i * HTTP_DATA_CHUNK_SIZE
+        let ty = guest_rd_u32(ch) ?? 0u32
+        let f0 = guest_rd_u64(ch + 8u64) ?? 0u64
+        let f1 = guest_rd_u64(ch + 16u64) ?? 0u64
+        let f2 = guest_rd_u64(ch + 24u64) ?? 0u64
+        if ty == HTTP_DATA_CHUNK_FROM_MEMORY {
+            let len = f1 & 0xFFFF_FFFFu64
+            if len > 0u64 {
+                if f0 == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+                let .Some(nl) = checked_add64(out.len(), len) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                if nl > MAX_HTTP_BODY_BYTES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                let .Some(raw) = guest_read_vec(f0, len) else { return .Err(ERROR_NOACCESS) }
+                for b in raw { out.push(b) }
+            }
+        } else if ty == HTTP_DATA_CHUNK_FROM_FRAGMENT_CACHE {
+            let name_bytes = f0 & 0xFFFFu64
+            if f1 != 0u64 && name_bytes >= 2u64 {
+                let key = read_wide_len_lossy(f1, name_bytes / 2u64)
+                let .Some(data) = q.fragments.get_view(key) else { return .Err(ERROR_FILE_NOT_FOUND) }
+                let .Some(nl) = checked_add64(out.len(), data.len()) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                if nl > MAX_HTTP_BODY_BYTES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                for k in 0u64..data.len() { out.push(data[k]) }
+            }
+        } else if ty == HTTP_DATA_CHUNK_FROM_FILE_HANDLE {
+            let cap_left = sat_sub64(MAX_HTTP_BODY_BYTES, out.len())
+            let want = if f1 == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                cap_left
+            } else {
+                if f1 > cap_left { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                f1
+            }
+            let .Some(res) = NetRas4Host.file_read_at(f2, f0, want) else { return .Err(ERROR_INVALID_HANDLE) }
+            if res.status != ERROR_SUCCESS { return .Err(res.status) }
+            for b in res.data { out.push(b) }
+        } else {
+            return .Err(ERROR_CALL_NOT_IMPLEMENTED)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn http_serialize_tcp_response(
+    resp_raw: [u8],
+    flags: u32,
+    body: [u8],
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let status = (try port_bytes.read_u16_le(resp_raw, 8u64)).ok() ?? 200u16
+    let reason_len = ((try port_bytes.read_u16_le(resp_raw, 10u64)).ok() ?? 0u16).to_u64()
+    let p_reason = (try port_bytes.read_u64_le(resp_raw, 16u64)).ok() ?? 0u64
+    let reason = if reason_len > 0u64 && p_reason != 0u64 {
+        match guest_read_vec(p_reason, reason_len) {
+            .Some(v) => bytes_to_str_lossy(v.view_of())
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let wire = std.bytes.Bytes.with_capacity(512u64 + body.len())
+    wire.push_str("HTTP/1.1 ")
+    wire.push_u64(status.to_u64())
+    wire.push_byte(0x20u8)
+    wire.push_str(reason)
+    wire.push_str("\r\n")
+
+    let more_data = (flags & HTTP_SEND_RESPONSE_FLAG_MORE_DATA) != 0u32
+    // Response known headers start at offset 24 + 32 = 56.
+    for i in 0u64..HTTP_HEADER_RESPONSE_MAX {
+        let slot = 56u64 + i * 16u64
+        let vlen = ((try port_bytes.read_u16_le(resp_raw, slot)).ok() ?? 0u16).to_u64()
+        let vptr = (try port_bytes.read_u64_le(resp_raw, slot + 8u64)).ok() ?? 0u64
+        if i == HTTP_HEADER_DATE {
+            wire.push_str("Date: ")
+            wire.push_str(http_format_date())
+            wire.push_str("\r\n")
+        } else if vlen > 0u64 && vptr != 0u64 {
+            if guest_read_vec(vptr, vlen) is .Some(val) {
+                wire.push_str(HTTP_RESP_HEADERS[i])
+                wire.push_str(": ")
+                wire.push_bytes(val.view_of())
+                wire.push_str("\r\n")
+            }
+        } else if i == HTTP_HEADER_CONTENT_LENGTH && !more_data {
+            wire.push_str("Content-Length: ")
+            wire.push_u64(body.len())
+            wire.push_str("\r\n")
+        }
+    }
+    let ucnt = ((try port_bytes.read_u16_le(resp_raw, 24u64)).ok() ?? 0u16).to_u64()
+    let uptr = (try port_bytes.read_u64_le(resp_raw, 32u64)).ok() ?? 0u64
+    if ucnt > 0u64 && uptr != 0u64 {
+        for i in 0u64..ucnt {
+            let uh = uptr + i * HTTP_UNKNOWN_HEADER_SIZE
+            let nlen = (guest_rd_u16(uh) ?? 0u16).to_u64()
+            let vlen = (guest_rd_u16(uh + 2u64) ?? 0u16).to_u64()
+            let np = guest_rd_u64(uh + 8u64) ?? 0u64
+            let vp = guest_rd_u64(uh + 16u64) ?? 0u64
+            if nlen > 0u64 && np != 0u64 {
+                if guest_read_vec(np, nlen) is .Some(nm) {
+                    wire.push_bytes(nm.view_of())
+                    wire.push_str(": ")
+                    if vlen > 0u64 && vp != 0u64 {
+                        if guest_read_vec(vp, vlen) is .Some(vl) { wire.push_bytes(vl.view_of()) }
+                    }
+                    wire.push_str("\r\n")
+                }
+            }
+        }
+    }
+    wire.push_str("\r\n")
+    wire.push_bytes(body)
+    std.bytes.Bytes.into_vec(move wire)
+}
+
+// ---------------------------------------------------------------------------
+// Restricted in-process `local622` validation & routing
+// ---------------------------------------------------------------------------
+
+priv fn l622_is_clean_path_byte(b: u8) -> bool {
+    ascii_is_alnum(b) || b == 0x2Du8 || b == 0x2Eu8 || b == 0x5Fu8 || b == 0x7Eu8 || b == 0x2Fu8
+}
+
+priv fn l622_is_clean_query_byte(b: u8) -> bool {
+    ascii_is_alnum(b) || b == 0x2Du8 || b == 0x2Eu8 || b == 0x5Fu8 || b == 0x7Eu8
+        || b == 0x3Du8 || b == 0x26u8 || b == 0x2Bu8 || b == 0x2Cu8
+}
+
+priv fn l622_is_clean_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") { return false }
+    for i in 0u64..path.len() { if !l622_is_clean_path_byte(path.byte(i)) { return false } }
+    for seg in path.split("/") { if seg == "." || seg == ".." { return false } }
+    true
+}
+
+priv fn l622_parse_high_port(s: str) -> Option<u16> {
+    if s.len() < 4u64 || s.len() > 5u64 || s.byte(0u64) == 0x30u8 { return .None }
+    let .Some(p) = parse_u16_dec(s) else { return .None }
+    if p >= MIN_LOCAL_HIGH_PORT { .Some(p) } else { .None }
+}
+
+priv fn l622_exact_prefix_path(raw_url: str, expected_port: u16) -> Option<str> {
+    if raw_url.len() > MAX_LOCAL_URL_LEN { return .None }
+    for i in 0u64..raw_url.len() {
+        let b = raw_url.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 { return .None }
+        if b == 0x25u8 || b == 0x23u8 || b == 0x5Cu8 || b == 0x40u8 || b == 0x3Bu8 || b == 0x3Fu8 { return .None }
+    }
+    let .Some((scheme, rest)) = split_once_str(raw_url, "://") else { return .None }
+    if !ascii_eq_ci(scheme, "http") { return .None }
+    let .Some(slash) = find_byte_from(rest, 0x2Fu8, 0u64) else { return .None }
+    let authority = rest[0u64..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    if !authority.starts_with("127.0.0.1:") { return .None }
+    let .Some(port) = l622_parse_high_port(authority[10u64..authority.len()].clone()) else { return .None }
+    if port != expected_port || !path.ends_with("/") || !l622_is_clean_path(path) { return .None }
+    .Some(move path)
+}
+
+priv fn l622_is_alias_host(host: str) -> bool {
+    ascii_eq_ci(host, "localhost") || host == "127.0.0.1" || host == "+" || host == "*" || host == "0.0.0.0"
+}
+
+priv fn l622_allowed_status(s: u16) -> bool {
+    s == 200u16 || s == 302u16 || (s >= 400u16 && s <= 599u16 && s != 401u16 && s != 407u16 && s != 426u16)
+}
+
+priv fn l622_forbidden_unknown(name: [u8]) -> Option<u32> {
+    if bytes_eq_ascii_ci(name, "content-length") { return .Some(ERROR_INVALID_DATA) }
+    if bytes_eq_ascii_ci(name, "transfer-encoding")
+        || bytes_eq_ascii_ci(name, "content-encoding")
+        || bytes_eq_ascii_ci(name, "trailer")
+        || bytes_eq_ascii_ci(name, "upgrade")
+        || bytes_eq_ascii_ci(name, "content-range")
+        || bytes_eq_ascii_ci(name, "location")
+        || bytes_eq_ascii_ci(name, "www-authenticate")
+        || bytes_eq_ascii_ci(name, "proxy-authenticate")
+        || bytes_eq_ascii_ci(name, "te")
+    {
+        return .Some(ERROR_NOT_SUPPORTED)
+    }
+    .None
+}
+
+priv fn l622_valid_token(name: [u8]) -> bool {
+    if name.len() == 0u64 { return false }
+    for i in 0u64..name.len() {
+        let b = name[i]
+        let ok = ascii_is_alnum(b) || b == 0x21u8 || b == 0x23u8 || b == 0x24u8 || b == 0x25u8
+            || b == 0x26u8 || b == 0x27u8 || b == 0x2Au8 || b == 0x2Bu8 || b == 0x2Du8
+            || b == 0x2Eu8 || b == 0x5Eu8 || b == 0x5Fu8 || b == 0x60u8 || b == 0x7Cu8 || b == 0x7Eu8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn l622_has_ctl(val: [u8]) -> bool {
+    for i in 0u64..val.len() {
+        let b = val[i]
+        if b == 0u8 || b == 0x0Du8 || b == 0x0Au8 { return true }
+    }
+    false
+}
+
+priv fn l622_parse_cl(raw: [u8]) -> Result<u64, u32> {
+    let lo: u64 = 0u64
+    let hi = raw.len()
+    while lo < hi && (raw[lo] == 0x20u8 || raw[lo] == 0x09u8) { lo += 1u64 }
+    while hi > lo && (raw[hi - 1u64] == 0x20u8 || raw[hi - 1u64] == 0x09u8) { hi -= 1u64 }
+    if lo == hi { return .Err(ERROR_INVALID_DATA) }
+    if hi - lo > 1u64 && raw[lo] == 0x30u8 { return .Err(ERROR_INVALID_DATA) }
+    let b = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        if !ascii_is_digit(raw[i]) { return .Err(ERROR_INVALID_DATA) }
+        b.push_byte(raw[i])
+    }
+    let .Ok(s) = (try b.to_str()) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(v) = parse_u64_dec(s) else { return .Err(ERROR_INVALID_DATA) }
+    .Ok(v)
+}
+
+priv fn l622_extract_response(
+    flags: u32,
+    resp_raw: [u8],
+) -> Result<(u16, Vec<u8>, u32), u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if (flags & (0xFFFF_FFFFu32 ^ HTTP_SEND_RESPONSE_FLAG_DISCONNECT)) != 0u32 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let rflags = (try port_bytes.read_u32_le(resp_raw, 0u64)).ok() ?? 0u32
+    if rflags != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
+    let vmaj = (try port_bytes.read_u16_le(resp_raw, 4u64)).ok() ?? 0u16
+    let vmin = (try port_bytes.read_u16_le(resp_raw, 6u64)).ok() ?? 0u16
+    let ok_ver = (vmaj == 0u16 && vmin == 0u16) || (vmaj == 1u16 && (vmin == 0u16 || vmin == 1u16))
+    if !ok_ver { return .Err(ERROR_NOT_SUPPORTED) }
+    let status = (try port_bytes.read_u16_le(resp_raw, 8u64)).ok() ?? 0u16
+    if !l622_allowed_status(status) { return .Err(ERROR_NOT_SUPPORTED) }
+    let reason_len = ((try port_bytes.read_u16_le(resp_raw, 10u64)).ok() ?? 0u16).to_u64()
+    let p_reason = (try port_bytes.read_u64_le(resp_raw, 16u64)).ok() ?? 0u64
+    if reason_len > 0u64 {
+        let rb = match http_read_guest_checked(p_reason, reason_len) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        if l622_has_ctl(rb.view_of()) { return .Err(ERROR_INVALID_DATA) }
+    }
+    let trailer_cnt = (try port_bytes.read_u16_le(resp_raw, 40u64)).ok() ?? 0u16
+    if trailer_cnt != 0u16 { return .Err(ERROR_NOT_SUPPORTED) }
+
+    let declared_cl: Option<u64> = .None
+    let wire_len = 15u64 + reason_len
+    for i in 0u64..HTTP_HEADER_RESPONSE_MAX {
+        let slot = 56u64 + i * 16u64
+        let vlen = ((try port_bytes.read_u16_le(resp_raw, slot)).ok() ?? 0u16).to_u64()
+        if vlen == 0u64 { continue }
+        let vptr = (try port_bytes.read_u64_le(resp_raw, slot + 8u64)).ok() ?? 0u64
+        let val = match http_read_guest_checked(vptr, vlen) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        if l622_has_ctl(val.view_of()) { return .Err(ERROR_INVALID_DATA) }
+        if i == 5u64 || i == 6u64 || i == 7u64 || i == 13u64 || i == 17u64 || i == 23u64 || i == 24u64 || i == 29u64 {
+            return .Err(ERROR_NOT_SUPPORTED)
+        }
+        if i == HTTP_HEADER_CONTENT_LENGTH {
+            match l622_parse_cl(val.view_of()) {
+                .Ok(cl) => declared_cl = .Some(cl)
+                .Err(e) => return .Err(e)
+            }
+        }
+        wire_len += HTTP_RESP_HEADERS[i].len() + 4u64 + vlen
+    }
+
+    let ucnt = ((try port_bytes.read_u16_le(resp_raw, 24u64)).ok() ?? 0u16).to_u64()
+    if ucnt > MAX_LOCAL_UNKNOWN_HEADERS { return .Err(ERROR_NOT_SUPPORTED) }
+    let uptr = (try port_bytes.read_u64_le(resp_raw, 32u64)).ok() ?? 0u64
+    if ucnt > 0u64 {
+        if uptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(ab) = checked_mul64(ucnt, HTTP_UNKNOWN_HEADER_SIZE) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !is_accessible(uptr, ab, false) { return .Err(ERROR_NOACCESS) }
+        for i in 0u64..ucnt {
+            let uh = uptr + i * HTTP_UNKNOWN_HEADER_SIZE
+            let nlen = (guest_rd_u16(uh) ?? 0u16).to_u64()
+            let vlen = (guest_rd_u16(uh + 2u64) ?? 0u16).to_u64()
+            let np = guest_rd_u64(uh + 8u64) ?? 0u64
+            let vp = guest_rd_u64(uh + 16u64) ?? 0u64
+            if nlen == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+            let nm = match http_read_guest_checked(np, nlen) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            if !l622_valid_token(nm.view_of()) { return .Err(ERROR_INVALID_DATA) }
+            if l622_forbidden_unknown(nm.view_of()) is .Some(fe) { return .Err(fe) }
+            if vlen > 0u64 {
+                let vl = match http_read_guest_checked(vp, vlen) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                if l622_has_ctl(vl.view_of()) { return .Err(ERROR_INVALID_DATA) }
+            }
+            wire_len += nlen + 4u64 + vlen
+        }
+    }
+
+    let ccnt = ((try port_bytes.read_u16_le(resp_raw, 536u64)).ok() ?? 0u16).to_u64()
+    if ccnt > MAX_LOCAL_CHUNKS { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let cptr = (try port_bytes.read_u64_le(resp_raw, 544u64)).ok() ?? 0u64
+    let body: Vec<u8> = []
+    if ccnt > 0u64 {
+        if cptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(ab) = checked_mul64(ccnt, HTTP_DATA_CHUNK_SIZE) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !is_accessible(cptr, ab, false) { return .Err(ERROR_NOACCESS) }
+        for i in 0u64..ccnt {
+            let ch = cptr + i * HTTP_DATA_CHUNK_SIZE
+            let ty = guest_rd_u32(ch) ?? 0u32
+            if ty != HTTP_DATA_CHUNK_FROM_MEMORY { return .Err(ERROR_NOT_SUPPORTED) }
+            let f0 = guest_rd_u64(ch + 8u64) ?? 0u64
+            let f1 = (guest_rd_u64(ch + 16u64) ?? 0u64) & 0xFFFF_FFFFu64
+            if f1 == 0u64 { continue }
+            let .Some(nl) = checked_add64(body.len(), f1) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            if nl > MAX_LOCAL_BODY_BYTES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            let chunk = match http_read_guest_checked(f0, f1) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            for b in chunk { body.push(b) }
+        }
+    }
+    if declared_cl is .Some(cl) && cl != body.len() { return .Err(ERROR_INVALID_DATA) }
+    let sent = low_u32(min64(wire_len + 2u64 + body.len(), 0xFFFF_FFFFu64))
+    .Ok((status, move body, sent))
+}

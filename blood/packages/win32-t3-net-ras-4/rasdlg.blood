@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rasdlg.rs
+// (adapted from Wine 11.23 dlls/rasdlg/ and include/rasdlg.h).
+// Copyright 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `rasdlg.dll`: Remote Access Common Dialog API (36 exports).
+/// Exact `#pragma pack(push, 4)` Win64 dialog struct sizes and `dwError` offsets.
+namespace win32_t3_net_ras_4
+
+priv const RAS_ERROR_INVALID_SIZE: u32 = 632u32
+
+// `#pragma pack(push, 4)` Win64 sizes and `dwError` offsets from `rasdlg.h`.
+priv const RASENTRYDLGW_SIZE: u32 = 560u32
+priv const RASENTRYDLGW_ERR_OFF: u64 = 540u64
+priv const RASENTRYDLGA_SIZE: u32 = 304u32
+priv const RASENTRYDLGA_ERR_OFF: u64 = 284u64
+priv const RASDIALDLG_SIZE: u32 = 48u32
+priv const RASDIALDLG_ERR_OFF: u64 = 28u64
+priv const RASPBDLG_SIZE: u32 = 60u32
+priv const RASPBDLG_ERR_OFF: u64 = 40u64
+priv const RASMONITORDLG_SIZE: u32 = 48u32
+priv const RASMONITORDLG_ERR_OFF: u64 = 28u64
+
+priv fn rasdlg_fail_with_dw_error(
+    lp_info: u64,
+    expected_size: u32,
+    dw_error_off: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_info == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let dw_size = guest_rd_u32(lp_info) ?? 0u32
+    if dw_size != expected_size {
+        set_last_error(RAS_ERROR_INVALID_SIZE)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u32(lp_info + dw_error_off, ERROR_NOT_SUPPORTED)
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn rasdlg_fail_unsupported_bool() -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn rasdlg_user_enable_manual_dial(mut st: NetRas4State, f_logon: i32, f_enable: i32) -> u32 {
+    st.rasdlg_manual_dial.insert(f_logon.cast_unsigned(), f_enable != WIN32_FALSE)
+    ERROR_SUCCESS
+}
+
+priv fn rasdlg_user_get_manual_dial(
+    st: NetRas4State,
+    f_logon: i32,
+    pf_enabled: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pf_enabled == 0u64 { return ERROR_INVALID_PARAMETER }
+    let on = st.rasdlg_manual_dial.lookup(f_logon.cast_unsigned()) ?? false
+    let _ = guest_wr_i32(pf_enabled, if on { WIN32_TRUE } else { WIN32_FALSE })
+    ERROR_SUCCESS
+}
+
+priv fn rasdlg_write_bool_out(out: u64, v: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_i32(out, if v { WIN32_TRUE } else { WIN32_FALSE })
+    ERROR_SUCCESS
+}
+
+priv fn rasdlg_srv_enum_connections(
+    lpcb: u64,
+    lpc_conns: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpcb == 0u64 || lpc_conns == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(lpcb, 0u32)
+    let _ = guest_wr_u32(lpc_conns, 0u32)
+    ERROR_SUCCESS
+}
+
+priv fn rasdlg_wiz_get_ncc_flags(pdw_flags: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_flags == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(pdw_flags, 0u32)
+    ERROR_SUCCESS
+}
+
+priv fn rasdlg_wiz_get_suggested_entry_name(psz_name: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if psz_name == 0u64 { return ERROR_INVALID_PARAMETER }
+    let raw = win32_rt_base.utf8_to_utf16le_z("VPN Connection")
+    let _ = guest_write_bytes(psz_name, raw.view_of())
+    ERROR_SUCCESS
+}

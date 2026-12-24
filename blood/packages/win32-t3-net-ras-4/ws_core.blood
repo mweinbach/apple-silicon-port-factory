@@ -1,0 +1,1059 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/webservices.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/webservices/ and include/webservices.h).
+// Copyright 2015-2017 Hans Leidekker for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `webservices.dll` core subsystems: `WS_HEAP`, `WS_ERROR` (guest-heap-backed
+/// UTF-16 strings), DateTime <-> FileTime, URL codec, `WS_XML_BUFFER`,
+/// `WsXmlStringEquals`, `WsGetDictionary` (lazy sealed `PROT_READ` guest page),
+/// `WsVerifyXmlNCName`, `WsTrimXmlWhitespace`, plus `WS_MESSAGE`, `WS_CHANNEL`,
+/// `WS_LISTENER`, and `WS_SERVICE_PROXY`.
+namespace win32_t3_net_ras_4
+
+priv const WS_TICKS_1601_01_01: u64 = 0x0701_CE17_2277_0000u64
+priv const WS_TICKS_MAX: u64 = 0x2BCA_2875_F437_3FFFu64
+
+priv const WS_HEAP_PROP_MAX_SIZE: u32 = 0u32
+priv const WS_HEAP_PROP_TRIM_SIZE: u32 = 1u32
+priv const WS_HEAP_PROP_REQUESTED_SIZE: u32 = 2u32
+priv const WS_HEAP_PROP_ACTUAL_SIZE: u32 = 3u32
+
+priv const WS_ERR_PROP_STRING_COUNT: u32 = 0u32
+priv const WS_ERR_PROP_ORIG_CODE: u32 = 1u32
+priv const WS_ERR_PROP_LANGID: u32 = 2u32
+
+priv const WS_DATETIME_FORMAT_UTC: u32 = 0u32
+priv const WS_PROPERTY_SIZE: u64 = 24u64
+priv const WS_HTTP_URL_SIZE: u64 = 96u64
+priv const WS_XML_STRING_SIZE: u64 = 32u64
+priv const WS_XML_DICT_SIZE: u64 = 32u64
+
+priv const WS_CHANNEL_STATE_CREATED: u32 = 0u32
+priv const WS_CHANNEL_STATE_OPEN: u32 = 3u32
+priv const WS_CHANNEL_STATE_FAULTED: u32 = 4u32
+priv const WS_CHANNEL_STATE_CLOSED: u32 = 6u32
+priv const WS_MESSAGE_STATE_EMPTY: u32 = 1u32
+priv const WS_MESSAGE_STATE_INITIALIZED: u32 = 2u32
+
+priv fn ws_alloc_handle(mut st: NetRas4State) -> u64 {
+    let h = st.ws_next_handle
+    st.ws_next_handle = wrap_add64(st.ws_next_handle, 8u64)
+    h
+}
+
+priv fn ws_read_string(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let len = (guest_rd_u32(addr) ?? 0u32).to_u64()
+    if len == 0u64 { return .Some("") }
+    let chars = guest_rd_u64(addr + 8u64) ?? 0u64
+    if chars == 0u64 { return .None }
+    .Some(read_wide_len_lossy(chars, len))
+}
+
+priv fn ws_read_xml_string(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let len = (guest_rd_u32(addr) ?? 0u32).to_u64()
+    if len == 0u64 { return .Some("") }
+    let ptr = guest_rd_u64(addr + 8u64) ?? 0u64
+    if ptr == 0u64 { return .None }
+    let .Some(raw) = guest_read_vec(ptr, len) else { return .None }
+    .Some(bytes_to_str_lossy(raw.view_of()))
+}
+
+priv fn ws_wr_string(addr: u64, unit_len: u32, chars_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(addr, unit_len)
+    let _ = guest_wr_u32(addr + 4u64, 0u32)
+    let _ = guest_wr_u64(addr + 8u64, chars_va)
+}
+
+priv fn ws_wr_xml_string(
+    addr: u64,
+    byte_len: u32,
+    bytes_va: u64,
+    dict_va: u64,
+    id: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(addr, byte_len)
+    let _ = guest_wr_u32(addr + 4u64, 0u32)
+    let _ = guest_wr_u64(addr + 8u64, bytes_va)
+    let _ = guest_wr_u64(addr + 16u64, dict_va)
+    let _ = guest_wr_u32(addr + 24u64, id)
+    let _ = guest_wr_u32(addr + 28u64, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// WS_HEAP
+// ---------------------------------------------------------------------------
+
+priv fn ws_heap_alloc_mem(
+    mut st: NetRas4State,
+    hidx: u64,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if size > sat_sub64(st.ws_heaps[hidx].max_size, st.ws_heaps[hidx].requested_size) {
+        return .None
+    }
+    let p = state_heap_alloc_zero(mut st, max64(size, 1u64))
+    if p == 0u64 { return .None }
+    st.ws_heaps[hidx].requested_size += size
+    st.ws_heaps[hidx].blocks.push(p)
+    .Some(p)
+}
+
+priv fn ws_heap_release_blocks(
+    mut st: NetRas4State,
+    hidx: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let blocks = st.ws_heaps[hidx].blocks.clone()
+    st.ws_heaps[hidx].blocks.clear()
+    st.ws_heaps[hidx].requested_size = 0u64
+    for p in blocks { state_heap_free(mut st, p) }
+}
+
+priv fn ws_drop_buffers_for_heap(mut st: NetRas4State, heap_h: u64) {
+    let drop_keys: Vec<u64> = []
+    for k in st.ws_xml_buffer_map.keys_view() {
+        if st.ws_xml_buffer_map.lookup(k) is .Some(bi) && st.ws_xml_buffers[bi].heap_handle == heap_h {
+            drop_keys.push(k)
+        }
+    }
+    for k in drop_keys {
+        if st.ws_xml_buffer_map.remove(k) is .Some(bi) {
+            st.ws_xml_buffers[bi].live = false
+            st.ws_xml_buffers[bi].bytes.clear()
+        }
+    }
+}
+
+priv fn ws_create_heap(
+    mut st: NetRas4State,
+    max_size: u64,
+    trim_size: u64,
+    props: u64,
+    prop_cnt: u32,
+    out_heap: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_heap == 0u64 || (prop_cnt > 0u32 && props == 0u64) { return E_INVALIDARG }
+    if prop_cnt > 0u32 { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_heaps.len()
+    st.ws_heaps.push(WsHeapObj { live: true, max_size, trim_size, requested_size: 0u64, blocks: [] })
+    st.ws_heap_map.insert(h, idx)
+    let _ = guest_wr_u64(out_heap, h)
+    S_OK
+}
+
+priv fn ws_free_heap(mut st: NetRas4State, heap_h: u64) needs { port_guest_mem.GuestMemSys } {
+    if heap_h == 0u64 { return }
+    if st.ws_heap_map.remove(heap_h) is .Some(hidx) {
+        st.ws_heaps[hidx].live = false
+        ws_heap_release_blocks(mut st, hidx)
+    }
+    ws_drop_buffers_for_heap(mut st, heap_h)
+}
+
+priv fn ws_reset_heap(mut st: NetRas4State, heap_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if heap_h == 0u64 { return E_INVALIDARG }
+    let .Some(hidx) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    ws_heap_release_blocks(mut st, hidx)
+    ws_drop_buffers_for_heap(mut st, heap_h)
+    S_OK
+}
+
+priv fn ws_alloc(
+    mut st: NetRas4State,
+    heap_h: u64,
+    size: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if heap_h == 0u64 || out_ptr == 0u64 { return E_INVALIDARG }
+    let .Some(hidx) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    let .Some(mem) = ws_heap_alloc_mem(mut st, hidx, size) else { return WS_E_QUOTA_EXCEEDED }
+    let _ = guest_wr_u64(out_ptr, mem)
+    S_OK
+}
+
+priv fn ws_get_heap_property(
+    st: NetRas4State,
+    heap_h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if heap_h == 0u64 || val_va == 0u64 || val_sz != 8u32 { return E_INVALIDARG }
+    let .Some(hidx) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    let v = match id {
+        0u32 => st.ws_heaps[hidx].max_size
+        1u32 => st.ws_heaps[hidx].trim_size
+        2u32 | 3u32 => st.ws_heaps[hidx].requested_size
+        _ => return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(val_va, v)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// WS_ERROR (all string/fault-action buffers live in `st.heap` guest memory)
+// ---------------------------------------------------------------------------
+
+priv fn ws_error_free_bufs(mut st: NetRas4State, eidx: u64) needs { port_guest_mem.GuestMemSys } {
+    let strs = st.ws_errors[eidx].strings.clone()
+    st.ws_errors[eidx].strings.clear()
+    for s in strs { state_heap_free(mut st, s.guest_va) }
+    state_heap_free(mut st, st.ws_errors[eidx].fault_action_va)
+    st.ws_errors[eidx].fault_action_va = 0u64
+    st.ws_errors[eidx].fault_action_len = 0u32
+}
+
+priv fn ws_create_error(
+    mut st: NetRas4State,
+    props: u64,
+    prop_cnt: u32,
+    out_err: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_err == 0u64 || (prop_cnt > 0u32 && props == 0u64) { return E_INVALIDARG }
+    let lang_id: u16 = 0x0409u16
+    for i in 0u64..prop_cnt.to_u64() {
+        let p = props + i * WS_PROPERTY_SIZE
+        let pid = guest_rd_u32(p) ?? 0u32
+        let pval = guest_rd_u64(p + 8u64) ?? 0u64
+        let psz = guest_rd_u32(p + 16u64) ?? 0u32
+        if pval == 0u64 { return E_INVALIDARG }
+        if pid == WS_ERR_PROP_LANGID && psz == 2u32 {
+            lang_id = guest_rd_u16(pval) ?? 0x0409u16
+        } else {
+            return E_INVALIDARG
+        }
+    }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_errors.len()
+    st.ws_errors.push(WsErrorObj {
+        live: true, original_error_code: 0u32, lang_id, strings: [], fault_action_va: 0u64, fault_action_len: 0u32
+    })
+    st.ws_error_map.insert(h, idx)
+    let _ = guest_wr_u64(out_err, h)
+    S_OK
+}
+
+priv fn ws_free_error(mut st: NetRas4State, err_h: u64) needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 { return }
+    if st.ws_error_map.remove(err_h) is .Some(eidx) {
+        st.ws_errors[eidx].live = false
+        ws_error_free_bufs(mut st, eidx)
+    }
+}
+
+priv fn ws_reset_error(mut st: NetRas4State, err_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 { return E_INVALIDARG }
+    let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+    st.ws_errors[eidx].original_error_code = 0u32
+    ws_error_free_bufs(mut st, eidx)
+    S_OK
+}
+
+priv fn ws_add_error_string(
+    mut st: NetRas4State,
+    err_h: u64,
+    str_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 || str_va == 0u64 { return E_INVALIDARG }
+    let .Some(text) = ws_read_string(str_va) else { return E_INVALIDARG }
+    let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+    let raw = win32_rt_base.utf8_to_utf16le(text)
+    let ulen = low_u32(raw.len() / 2u64)
+    let gva = if raw.is_empty() {
+        0u64
+    } else {
+        let p = state_heap_alloc_zero(mut st, raw.len())
+        if p == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_write_bytes(p, raw.view_of())
+        p
+    }
+    st.ws_errors[eidx].strings.push(WsErrorStr { guest_va: gva, unit_len: ulen })
+    S_OK
+}
+
+priv fn ws_get_error_string(
+    st: NetRas4State,
+    err_h: u64,
+    index: u32,
+    out_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 || out_str == 0u64 { return E_INVALIDARG }
+    let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+    if index.to_u64() >= st.ws_errors[eidx].strings.len() { return E_INVALIDARG }
+    let es = st.ws_errors[eidx].strings[index.to_u64()]
+    ws_wr_string(out_str, es.unit_len, if es.unit_len == 0u32 { 0u64 } else { es.guest_va })
+    S_OK
+}
+
+priv fn ws_get_error_property(
+    st: NetRas4State,
+    err_h: u64,
+    id: u32,
+    buf: u64,
+    sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 || buf == 0u64 { return E_INVALIDARG }
+    let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+    if id == WS_ERR_PROP_STRING_COUNT && sz == 4u32 {
+        let _ = guest_wr_u32(buf, low_u32(st.ws_errors[eidx].strings.len()))
+        return S_OK
+    }
+    if id == WS_ERR_PROP_ORIG_CODE && sz == 4u32 {
+        let _ = guest_wr_u32(buf, st.ws_errors[eidx].original_error_code)
+        return S_OK
+    }
+    if id == WS_ERR_PROP_LANGID && sz == 2u32 {
+        let _ = guest_wr_u16(buf, st.ws_errors[eidx].lang_id)
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+priv fn ws_set_error_property(
+    mut st: NetRas4State,
+    err_h: u64,
+    id: u32,
+    val: u64,
+    sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 || val == 0u64 { return E_INVALIDARG }
+    let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+    if id == WS_ERR_PROP_ORIG_CODE && sz == 4u32 {
+        st.ws_errors[eidx].original_error_code = guest_rd_u32(val) ?? 0u32
+        return S_OK
+    }
+    if id == WS_ERR_PROP_LANGID && sz == 2u32 {
+        st.ws_errors[eidx].lang_id = guest_rd_u16(val) ?? 0u16
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+priv fn ws_copy_error(
+    mut st: NetRas4State,
+    src_h: u64,
+    dst_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_h == 0u64 || dst_h == 0u64 { return E_INVALIDARG }
+    let .Some(si) = st.ws_error_map.lookup(src_h) else { return E_INVALIDARG }
+    let .Some(di) = st.ws_error_map.lookup(dst_h) else { return E_INVALIDARG }
+    if si == di { return S_OK }
+    let code = st.ws_errors[si].original_error_code
+    let lang = st.ws_errors[si].lang_id
+    let src_strs = st.ws_errors[si].strings.clone()
+    let fa_va = st.ws_errors[si].fault_action_va
+    let fa_len = st.ws_errors[si].fault_action_len
+    let new_strs: Vec<WsErrorStr> = Vec.with_capacity(src_strs.len())
+    for es in src_strs {
+        let nb = es.unit_len.to_u64() * 2u64
+        if nb == 0u64 || es.guest_va == 0u64 {
+            new_strs.push(WsErrorStr { guest_va: 0u64, unit_len: 0u32 })
+        } else {
+            let p = state_heap_alloc_zero(mut st, nb)
+            if p == 0u64 {
+                for x in new_strs { state_heap_free(mut st, x.guest_va) }
+                return E_OUTOFMEMORY
+            }
+            let _ = guest_copy(p, es.guest_va, nb)
+            new_strs.push(WsErrorStr { guest_va: p, unit_len: es.unit_len })
+        }
+    }
+    let new_fa: u64 = if fa_len > 0u32 && fa_va != 0u64 {
+        let p = state_heap_alloc_zero(mut st, fa_len.to_u64())
+        if p == 0u64 {
+            for x in new_strs { state_heap_free(mut st, x.guest_va) }
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_copy(p, fa_va, fa_len.to_u64())
+        p
+    } else {
+        0u64
+    }
+    ws_error_free_bufs(mut st, di)
+    st.ws_errors[di].original_error_code = code
+    st.ws_errors[di].lang_id = lang
+    st.ws_errors[di].strings = move new_strs
+    st.ws_errors[di].fault_action_va = new_fa
+    st.ws_errors[di].fault_action_len = fa_len
+    S_OK
+}
+
+priv fn ws_get_fault_error_property(
+    st: NetRas4State,
+    err_h: u64,
+    id: u32,
+    buf: u64,
+    sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 || buf == 0u64 { return E_INVALIDARG }
+    let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+    if id == 1u32 && sz.to_u64() == WS_XML_STRING_SIZE {
+        let len = st.ws_errors[eidx].fault_action_len
+        let va = if len == 0u32 { 0u64 } else { st.ws_errors[eidx].fault_action_va }
+        ws_wr_xml_string(buf, len, va, 0u64, 0u32)
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+priv fn ws_set_fault_error_property(
+    mut st: NetRas4State,
+    err_h: u64,
+    id: u32,
+    val: u64,
+    sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if err_h == 0u64 || val == 0u64 { return E_INVALIDARG }
+    if id == 1u32 && sz.to_u64() == WS_XML_STRING_SIZE {
+        let .Some(s) = ws_read_xml_string(val) else { return E_INVALIDARG }
+        let .Some(eidx) = st.ws_error_map.lookup(err_h) else { return E_INVALIDARG }
+        let new_va: u64 = if s.is_empty() {
+            0u64
+        } else {
+            let p = state_heap_alloc_zero(mut st, s.len())
+            if p == 0u64 { return E_OUTOFMEMORY }
+            let raw = std.bytes.of_str(s)
+            let _ = guest_write_bytes(p, raw.view_of())
+            p
+        }
+        state_heap_free(mut st, st.ws_errors[eidx].fault_action_va)
+        st.ws_errors[eidx].fault_action_va = new_va
+        st.ws_errors[eidx].fault_action_len = low_u32(s.len())
+        return S_OK
+    }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// DateTime <-> FileTime
+// ---------------------------------------------------------------------------
+
+priv fn ws_datetime_to_filetime(dt_va: u64, ft_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dt_va == 0u64 || ft_va == 0u64 { return E_INVALIDARG }
+    let ticks = guest_rd_u64(dt_va) ?? 0u64
+    if ticks < WS_TICKS_1601_01_01 { return WS_E_INVALID_FORMAT }
+    let _ = guest_wr_u64(ft_va, ticks - WS_TICKS_1601_01_01)
+    S_OK
+}
+
+priv fn ws_filetime_to_datetime(ft_va: u64, dt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ft_va == 0u64 || dt_va == 0u64 { return E_INVALIDARG }
+    let ticks = guest_rd_u64(ft_va) ?? 0u64
+    if ticks > 0xFFFF_FFFF_FFFF_FFFFu64 - WS_TICKS_1601_01_01 { return WS_E_NUMERIC_OVERFLOW }
+    let sum = ticks + WS_TICKS_1601_01_01
+    if sum > WS_TICKS_MAX { return WS_E_INVALID_FORMAT }
+    let _ = guest_wr_u64(dt_va, sum)
+    let _ = guest_wr_u32(dt_va + 8u64, WS_DATETIME_FORMAT_UTC)
+    let _ = guest_wr_u32(dt_va + 12u64, 0u32)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// URL codec
+// ---------------------------------------------------------------------------
+
+priv fn ws_alloc_str_on_heap(
+    mut st: NetRas4State,
+    hidx: u64,
+    s: str,
+    zero_term: bool,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let raw = if zero_term { win32_rt_base.utf8_to_utf16le_z(s) } else { win32_rt_base.utf8_to_utf16le(s) }
+    let ulen = low_u32(win32_rt_base.utf16_code_unit_len(s))
+    if raw.is_empty() { return .Some((0u32, 0u64)) }
+    let .Some(p) = ws_heap_alloc_mem(mut st, hidx, raw.len()) else { return .None }
+    let _ = guest_write_bytes(p, raw.view_of())
+    .Some((ulen, p))
+}
+
+priv fn ws_find_any_byte(s: str, b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == b0 || b == b1 || b == b2 || b == b3 { return i }
+    }
+    s.len()
+}
+
+priv fn ws_decode_url(
+    mut st: NetRas4State,
+    url_str_va: u64,
+    flags: u32,
+    heap_h: u64,
+    out_url: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url_str_va == 0u64 || heap_h == 0u64 || out_url == 0u64 { return E_INVALIDARG }
+    let .Some(raw) = ws_read_string(url_str_va) else { return E_INVALIDARG }
+    if raw.is_empty() { return WS_E_INVALID_FORMAT }
+    let .Some(decoded) = ws_percent_decode(raw) else { return WS_E_INVALID_FORMAT }
+    let .Some((scheme_s, rest)) = split_once_str(decoded, "://") else { return WS_E_INVALID_FORMAT }
+    let .Some(scheme) = ws_scheme_from_str(scheme_s) else { return WS_E_INVALID_FORMAT }
+    let (host_s, after_host) = if rest.starts_with("[") {
+        let .Some(eb) = find_byte_from(rest, 0x5Du8, 1u64) else { return WS_E_INVALID_FORMAT }
+        (rest[0u64..(eb + 1u64)].clone(), rest[(eb + 1u64)..rest.len()].clone())
+    } else {
+        let e = ws_find_any_byte(rest, 0x2Fu8, 0x3Au8, 0x3Fu8, 0x23u8)
+        (rest[0u64..e].clone(), rest[e..rest.len()].clone())
+    }
+    if host_s.is_empty() { return WS_E_INVALID_FORMAT }
+    let (port_val, port_str, after_port) = if after_host.starts_with(":") {
+        let r = after_host[1u64..after_host.len()].clone()
+        let e = ws_find_any_byte(r, 0x2Fu8, 0x3Fu8, 0x23u8, 0u8)
+        let ps = r[0u64..e].clone()
+        let .Some(pv) = parse_u16_dec(ps) else { return WS_E_INVALID_FORMAT }
+        (pv, move ps, r[e..r.len()].clone())
+    } else {
+        (ws_default_port(scheme), "", move after_host)
+    }
+    let (path_s, after_path) = if after_port.starts_with("/") {
+        let e = ws_find_any_byte(after_port, 0x3Fu8, 0x23u8, 0u8, 0u8)
+        (after_port[0u64..e].clone(), after_port[e..after_port.len()].clone())
+    } else {
+        ("", move after_port)
+    }
+    let (query_s, after_query) = if after_path.starts_with("?") {
+        let r = after_path[1u64..after_path.len()].clone()
+        let e = find_byte_from(r, 0x23u8, 0u64) ?? r.len()
+        (r[0u64..e].clone(), r[e..r.len()].clone())
+    } else {
+        ("", move after_path)
+    }
+    let frag_s = if after_query.starts_with("#") { after_query[1u64..after_query.len()].clone() } else { "" }
+    let zt = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0u32
+    let .Some(hidx) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    let .Some(umem) = ws_heap_alloc_mem(mut st, hidx, WS_HTTP_URL_SIZE) else { return WS_E_QUOTA_EXCEEDED }
+    let .Some(hs) = ws_alloc_str_on_heap(mut st, hidx, host_s, zt) else { return WS_E_QUOTA_EXCEEDED }
+    let .Some(ps) = ws_alloc_str_on_heap(mut st, hidx, port_str, zt) else { return WS_E_QUOTA_EXCEEDED }
+    let .Some(pts) = ws_alloc_str_on_heap(mut st, hidx, path_s, zt) else { return WS_E_QUOTA_EXCEEDED }
+    let .Some(qs) = ws_alloc_str_on_heap(mut st, hidx, query_s, zt) else { return WS_E_QUOTA_EXCEEDED }
+    let .Some(fs) = ws_alloc_str_on_heap(mut st, hidx, frag_s, zt) else { return WS_E_QUOTA_EXCEEDED }
+    let _ = guest_wr_u32(umem, scheme)
+    ws_wr_string(umem + 8u64, hs.0, hs.1)
+    let _ = guest_wr_u16(umem + 24u64, port_val)
+    ws_wr_string(umem + 32u64, ps.0, ps.1)
+    ws_wr_string(umem + 48u64, pts.0, pts.1)
+    ws_wr_string(umem + 64u64, qs.0, qs.1)
+    ws_wr_string(umem + 80u64, fs.0, fs.1)
+    let _ = guest_wr_u64(out_url, umem)
+    S_OK
+}
+
+priv fn ws_encode_url(
+    mut st: NetRas4State,
+    url_va: u64,
+    flags: u32,
+    heap_h: u64,
+    out_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url_va == 0u64 || heap_h == 0u64 || out_str == 0u64 { return E_INVALIDARG }
+    let scheme = guest_rd_u32(url_va) ?? 0u32
+    let .Some(scheme_s) = ws_scheme_to_str(scheme) else { return WS_E_INVALID_FORMAT }
+    let host = ws_read_string(url_va + 8u64) ?? ""
+    let u_port = guest_rd_u16(url_va + 24u64) ?? 0u16
+    let port_str = ws_read_string(url_va + 32u64) ?? ""
+    let path = ws_read_string(url_va + 48u64) ?? ""
+    let query = ws_read_string(url_va + 64u64) ?? ""
+    let frag = ws_read_string(url_va + 80u64) ?? ""
+    let port = if !port_str.is_empty() {
+        let .Some(p) = parse_u16_dec(port_str) else { return WS_E_INVALID_FORMAT }
+        if u_port != 0u16 && u_port != p { return E_INVALIDARG }
+        p
+    } else {
+        u_port
+    }
+    let enc = scheme_s.clone()
+    enc.push("://")
+    if host.starts_with("[") && host.ends_with("]") {
+        enc.push(host)
+    } else {
+        enc.push(ws_percent_encode(host, false, false))
+    }
+    if port != 0u16 && port != ws_default_port(scheme) {
+        enc.push(":")
+        std.text.push_u64(mut enc, port.to_u64())
+    }
+    enc.push(ws_percent_encode(path, true, false))
+    if !query.is_empty() {
+        enc.push("?")
+        enc.push(ws_percent_encode(query, true, true))
+    }
+    if !frag.is_empty() {
+        enc.push("#")
+        enc.push(ws_percent_encode(frag, true, true))
+    }
+    let zt = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0u32
+    let .Some(hidx) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    let .Some((ulen, ptr)) = ws_alloc_str_on_heap(mut st, hidx, enc, zt) else { return WS_E_QUOTA_EXCEEDED }
+    ws_wr_string(out_str, ulen, ptr)
+    S_OK
+}
+
+priv fn ws_combine_url(
+    mut st: NetRas4State,
+    base_va: u64,
+    ref_va: u64,
+    flags: u32,
+    heap_h: u64,
+    out_str: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 || ref_va == 0u64 || heap_h == 0u64 || out_str == 0u64 { return E_INVALIDARG }
+    let .Some(base) = ws_read_string(base_va) else { return E_INVALIDARG }
+    let .Some(ref_s) = ws_read_string(ref_va) else { return E_INVALIDARG }
+    let combined = if ref_s.contains("://") {
+        move ref_s
+    } else if ref_s.starts_with("/") {
+        let origin_end = match try base.find("://") {
+            .Ok(s) => find_byte_from(base, 0x2Fu8, s + 3u64) ?? base.len()
+            .Err(_) => base.len()
+        }
+        let o = base[0u64..origin_end].clone()
+        o.push(ref_s)
+        move o
+    } else {
+        let dir_end = match rfind_byte(base, 0x2Fu8) {
+            .Some(p) => p + 1u64
+            .None => base.len()
+        }
+        let o = base[0u64..dir_end].clone()
+        o.push(ref_s)
+        move o
+    }
+    let zt = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0u32
+    let .Some(hidx) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    let .Some((ulen, ptr)) = ws_alloc_str_on_heap(mut st, hidx, combined, zt) else { return WS_E_QUOTA_EXCEEDED }
+    ws_wr_string(out_str, ulen, ptr)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// XML string / dictionary / utility exports
+// ---------------------------------------------------------------------------
+
+priv fn ws_xml_string_equals(s1: u64, s2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s1 == 0u64 || s2 == 0u64 { return E_INVALIDARG }
+    let l1 = guest_rd_u32(s1) ?? 0u32
+    let l2 = guest_rd_u32(s2) ?? 0u32
+    if l1 != l2 { return S_FALSE }
+    if l1 == 0u32 { return S_OK }
+    let b1 = guest_rd_u64(s1 + 8u64) ?? 0u64
+    let b2 = guest_rd_u64(s2 + 8u64) ?? 0u64
+    if b1 == 0u64 || b2 == 0u64 { return E_INVALIDARG }
+    for i in 0u64..l1.to_u64() {
+        if (guest_rd_u8(b1 + i) ?? 0u8) != (guest_rd_u8(b2 + i) ?? 0u8) { return S_FALSE }
+    }
+    S_OK
+}
+
+priv fn ws_ensure_dict_page(mut st: NetRas4State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.ws_dict_page_va != 0u64 { return st.ws_dict_page_va }
+    let str_bytes: u64 = 0u64
+    for i in 0u64..WS_DICT_STRING_COUNT { str_bytes += WS_DICT_STRINGS[i].len() + 1u64 }
+    let raw_len = WS_XML_DICT_SIZE + WS_DICT_STRING_COUNT * WS_XML_STRING_SIZE + str_bytes
+    let page_len = (try port_bytes.align_up_u64(raw_len, st.page_size)).ok() ?? 0u64
+    if page_len == 0u64 { return 0u64 }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)) else {
+        return 0u64
+    }
+    let _ = guest_zero(va, page_len)
+    let entries_va = va + WS_XML_DICT_SIZE
+    let mut_data_va = entries_va + WS_DICT_STRING_COUNT * WS_XML_STRING_SIZE
+    let _ = write_guid(va, guid_ws_binary_dict())
+    let _ = guest_wr_u64(va + 16u64, entries_va)
+    let _ = guest_wr_u32(va + 24u64, low_u32(WS_DICT_STRING_COUNT))
+    let _ = guest_wr_i32(va + 28u64, WIN32_TRUE)
+    for i in 0u64..WS_DICT_STRING_COUNT {
+        let s = WS_DICT_STRINGS[i]
+        let s_va = mut_data_va
+        if !s.is_empty() {
+            let raw = std.bytes.of_str(s)
+            let _ = guest_write_bytes(s_va, raw.view_of())
+        }
+        mut_data_va += s.len() + 1u64
+        ws_wr_xml_string(entries_va + i * WS_XML_STRING_SIZE, low_u32(s.len()), s_va, va, low_u32(i))
+    }
+    let _ = (try port_guest_mem.vm_protect(va, page_len, port_guest_mem.PROT_READ)).is_ok()
+    st.ws_dict_page_va = va
+    st.ws_dict_page_len = page_len
+    va
+}
+
+priv fn ws_get_dictionary(
+    mut st: NetRas4State,
+    encoding: u32,
+    out_dict: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_dict == 0u64 { return E_INVALIDARG }
+    if encoding != 0u32 && encoding != 1u32 {
+        let _ = guest_wr_u64(out_dict, 0u64)
+        return S_OK
+    }
+    let ptr = ws_ensure_dict_page(mut st)
+    if ptr == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_dict, ptr)
+    S_OK
+}
+
+priv fn ws_verify_xml_ncname(ncname_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = ws_read_xml_string(ncname_va) else { return E_INVALIDARG }
+    if ws_is_valid_ncname(s) { S_OK } else { WS_E_INVALID_FORMAT }
+}
+
+priv fn ws_trim_xml_whitespace(
+    chars: u64,
+    char_count: u32,
+    out_chars: u64,
+    out_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_chars == 0u64 || out_count == 0u64 || (char_count > 0u32 && chars == 0u64) {
+        return E_INVALIDARG
+    }
+    let start: u64 = 0u64
+    let end = char_count.to_u64()
+    while start < end {
+        let u = guest_rd_u16(chars + start * 2u64) ?? 0u16
+        if u == 0x20u16 || u == 0x09u16 || u == 0x0Au16 || u == 0x0Du16 { start += 1u64 } else { break }
+    }
+    while end > start {
+        let u = guest_rd_u16(chars + (end - 1u64) * 2u64) ?? 0u16
+        if u == 0x20u16 || u == 0x09u16 || u == 0x0Au16 || u == 0x0Du16 { end -= 1u64 } else { break }
+    }
+    let _ = guest_wr_u64(out_chars, if chars == 0u64 { 0u64 } else { chars + start * 2u64 })
+    let _ = guest_wr_u32(out_count, low_u32(end - start))
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Message / Channel / Listener / ServiceProxy lifecycle & properties
+// ---------------------------------------------------------------------------
+
+priv fn ws_get_prop_bytes(
+    props: Map<u32, Vec<u8>>,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = props.get_view(id) else { return E_INVALIDARG }
+    if b.len() != val_sz.to_u64() { return E_INVALIDARG }
+    let _ = guest_write_bytes(val_va, b.view_of())
+    S_OK
+}
+
+priv fn ws_create_message(
+    mut st: NetRas4State,
+    env_ver: u32,
+    addr_ver: u32,
+    out_msg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_msg == 0u64 { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_messages.len()
+    st.ws_messages.push(WsMessageObj {
+        live: true
+        state: WS_MESSAGE_STATE_EMPTY
+        envelope_version: env_ver
+        addressing_version: addr_ver
+        props: Map.new()
+        headers: Map.new()
+        mapped_headers: Map.new()
+    })
+    st.ws_message_map.insert(h, idx)
+    let _ = guest_wr_u64(out_msg, h)
+    S_OK
+}
+
+priv fn ws_free_message(mut st: NetRas4State, h: u64) {
+    if h != 0u64 {
+        if st.ws_message_map.remove(h) is .Some(i) { st.ws_messages[i].live = false }
+    }
+}
+
+priv fn ws_reset_message(mut st: NetRas4State, h: u64) -> i32 {
+    if h == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(h) else { return E_INVALIDARG }
+    st.ws_messages[i].state = WS_MESSAGE_STATE_EMPTY
+    st.ws_messages[i].headers.clear()
+    st.ws_messages[i].mapped_headers.clear()
+    S_OK
+}
+
+priv fn ws_init_message(mut st: NetRas4State, h: u64) -> i32 {
+    if h == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(h) else { return E_INVALIDARG }
+    st.ws_messages[i].state = WS_MESSAGE_STATE_INITIALIZED
+    S_OK
+}
+
+priv fn ws_get_message_prop(
+    st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(h) else { return E_INVALIDARG }
+    if id == 0u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_messages[i].state); return S_OK }
+    if id == 2u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_messages[i].envelope_version); return S_OK }
+    if id == 3u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_messages[i].addressing_version); return S_OK }
+    ws_get_prop_bytes(st.ws_messages[i].props, id, val_va, val_sz)
+}
+
+priv fn ws_set_message_prop(
+    mut st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(h) else { return E_INVALIDARG }
+    let b = guest_read_vec(val_va, min64(val_sz.to_u64(), 4096u64)) ?? []
+    st.ws_messages[i].props.insert(id, move b)
+    S_OK
+}
+
+priv fn ws_set_header(
+    mut st: NetRas4State,
+    msg: u64,
+    hdr_type: u32,
+    val: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if msg == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(msg) else { return E_INVALIDARG }
+    let n = min64(val_sz.to_u64(), 65536u64)
+    let b = if n > 0u64 && val != 0u64 { guest_read_vec(val, n) ?? [] } else { [] }
+    st.ws_messages[i].headers.insert(hdr_type, move b)
+    S_OK
+}
+
+priv fn ws_get_header(
+    st: NetRas4State,
+    msg: u64,
+    hdr_type: u32,
+    val: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if msg == 0u64 || val == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(msg) else { return E_INVALIDARG }
+    let .Some(b) = st.ws_messages[i].headers.get_view(hdr_type) else { return WS_E_INVALID_FORMAT }
+    if b.len() > val_sz.to_u64() { return E_OUTOFMEMORY }
+    if b.len() > 0u64 { let _ = guest_write_bytes(val, b.view_of()) }
+    S_OK
+}
+
+priv fn ws_remove_header(mut st: NetRas4State, msg: u64, hdr_type: u32) -> i32 {
+    if msg == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(msg) else { return E_INVALIDARG }
+    let _ = st.ws_messages[i].headers.remove(hdr_type)
+    S_OK
+}
+
+priv fn ws_add_mapped_header(
+    mut st: NetRas4State,
+    msg: u64,
+    name_va: u64,
+    val: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if msg == 0u64 || name_va == 0u64 { return E_INVALIDARG }
+    let .Some(nm) = ws_read_xml_string(name_va) else { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(msg) else { return E_INVALIDARG }
+    let n = min64(val_sz.to_u64(), 65536u64)
+    let b = if n > 0u64 && val != 0u64 { guest_read_vec(val, n) ?? [] } else { [] }
+    st.ws_messages[i].mapped_headers.insert(move nm, move b)
+    S_OK
+}
+
+priv fn ws_get_mapped_header(
+    st: NetRas4State,
+    msg: u64,
+    name_va: u64,
+    val: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if msg == 0u64 || name_va == 0u64 || val == 0u64 { return E_INVALIDARG }
+    let .Some(nm) = ws_read_xml_string(name_va) else { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(msg) else { return E_INVALIDARG }
+    let .Some(b) = st.ws_messages[i].mapped_headers.get_view(nm) else { return WS_E_INVALID_FORMAT }
+    if b.len() > val_sz.to_u64() { return E_OUTOFMEMORY }
+    if b.len() > 0u64 { let _ = guest_write_bytes(val, b.view_of()) }
+    S_OK
+}
+
+priv fn ws_remove_mapped_header(
+    mut st: NetRas4State,
+    msg: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if msg == 0u64 || name_va == 0u64 { return E_INVALIDARG }
+    let .Some(nm) = ws_read_xml_string(name_va) else { return E_INVALIDARG }
+    let .Some(i) = st.ws_message_map.lookup(msg) else { return E_INVALIDARG }
+    let _ = st.ws_messages[i].mapped_headers.remove(nm)
+    S_OK
+}
+
+priv fn ws_create_channel(
+    mut st: NetRas4State,
+    ct: u32,
+    cb: u32,
+    out_ch: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_ch == 0u64 { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_channels.len()
+    st.ws_channels.push(WsChannelObj {
+        live: true, state: WS_CHANNEL_STATE_CREATED, channel_type: ct, binding: cb, props: Map.new()
+    })
+    st.ws_channel_map.insert(h, idx)
+    let _ = guest_wr_u64(out_ch, h)
+    S_OK
+}
+
+priv fn ws_create_channel_for_listener(
+    mut st: NetRas4State,
+    listener_h: u64,
+    out_ch: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if listener_h == 0u64 { return E_INVALIDARG }
+    let .Some(li) = st.ws_listener_map.lookup(listener_h) else { return E_INVALIDARG }
+    let ct = st.ws_listeners[li].channel_type
+    let cb = st.ws_listeners[li].binding
+    ws_create_channel(mut st, ct, cb, out_ch)
+}
+
+priv fn ws_free_channel(mut st: NetRas4State, h: u64) {
+    if h != 0u64 {
+        if st.ws_channel_map.remove(h) is .Some(i) { st.ws_channels[i].live = false }
+    }
+}
+
+priv fn ws_set_channel_state(mut st: NetRas4State, h: u64, new_state: u32) -> i32 {
+    if h == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_channel_map.lookup(h) else { return E_INVALIDARG }
+    st.ws_channels[i].state = new_state
+    S_OK
+}
+
+priv fn ws_get_channel_prop(
+    st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_channel_map.lookup(h) else { return E_INVALIDARG }
+    if id == 8u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_channels[i].state); return S_OK }
+    if id == 34u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_channels[i].channel_type); return S_OK }
+    ws_get_prop_bytes(st.ws_channels[i].props, id, val_va, val_sz)
+}
+
+priv fn ws_set_channel_prop(
+    mut st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_channel_map.lookup(h) else { return E_INVALIDARG }
+    let b = guest_read_vec(val_va, min64(val_sz.to_u64(), 4096u64)) ?? []
+    st.ws_channels[i].props.insert(id, move b)
+    S_OK
+}
+
+priv fn ws_create_listener(
+    mut st: NetRas4State,
+    ct: u32,
+    cb: u32,
+    out_l: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_l == 0u64 { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_listeners.len()
+    st.ws_listeners.push(WsListenerObj { live: true, state: 0u32, channel_type: ct, binding: cb, props: Map.new() })
+    st.ws_listener_map.insert(h, idx)
+    let _ = guest_wr_u64(out_l, h)
+    S_OK
+}
+
+priv fn ws_free_listener(mut st: NetRas4State, h: u64) {
+    if h != 0u64 {
+        if st.ws_listener_map.remove(h) is .Some(i) { st.ws_listeners[i].live = false }
+    }
+}
+
+priv fn ws_set_listener_state(mut st: NetRas4State, h: u64, new_state: u32) -> i32 {
+    if h == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_listener_map.lookup(h) else { return E_INVALIDARG }
+    st.ws_listeners[i].state = new_state
+    S_OK
+}
+
+priv fn ws_get_listener_prop(
+    st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_listener_map.lookup(h) else { return E_INVALIDARG }
+    if id == 2u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_listeners[i].state); return S_OK }
+    if id == 4u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_listeners[i].channel_type); return S_OK }
+    if id == 5u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_listeners[i].binding); return S_OK }
+    ws_get_prop_bytes(st.ws_listeners[i].props, id, val_va, val_sz)
+}
+
+priv fn ws_set_listener_prop(
+    mut st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_listener_map.lookup(h) else { return E_INVALIDARG }
+    let b = guest_read_vec(val_va, min64(val_sz.to_u64(), 4096u64)) ?? []
+    st.ws_listeners[i].props.insert(id, move b)
+    S_OK
+}
+
+priv fn ws_create_proxy(mut st: NetRas4State, out_p: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_p == 0u64 { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_proxies.len()
+    st.ws_proxies.push(WsProxyObj { live: true, state: 0u32, props: Map.new() })
+    st.ws_proxy_map.insert(h, idx)
+    let _ = guest_wr_u64(out_p, h)
+    S_OK
+}
+
+priv fn ws_free_proxy(mut st: NetRas4State, h: u64) {
+    if h != 0u64 {
+        if st.ws_proxy_map.remove(h) is .Some(i) { st.ws_proxies[i].live = false }
+    }
+}
+
+priv fn ws_set_proxy_state(mut st: NetRas4State, h: u64, new_state: u32) -> i32 {
+    if h == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_proxy_map.lookup(h) else { return E_INVALIDARG }
+    st.ws_proxies[i].state = new_state
+    S_OK
+}
+
+priv fn ws_get_proxy_prop(
+    st: NetRas4State,
+    h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(i) = st.ws_proxy_map.lookup(h) else { return E_INVALIDARG }
+    if id == 3u32 && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_proxies[i].state); return S_OK }
+    ws_get_prop_bytes(st.ws_proxies[i].props, id, val_va, val_sz)
+}

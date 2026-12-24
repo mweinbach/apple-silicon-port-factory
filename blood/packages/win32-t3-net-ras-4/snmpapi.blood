@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/snmpapi.rs (adapted from Wine 11.23 and
+// 12.0-rc2 dlls/snmpapi/main.c, dlls/snmpapi/tests/util.c and include/snmp.h)
+// and crates/win32-rt/src/misc/snmpapi/retail51.rs (strictly guest-local subset
+// for SnmpSvcAddrToSocket).
+// Copyright 2002 Patrik Stridvall, 2007 Hans Leidekker.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `snmpapi.dll`: Windows SNMP Utility API (38 implemented exports: 37 `real` +
+/// 1 `partial` `SnmpSvcAddrToSocket`; the 8 legacy NT4 `SnmpSvc*` stub rows in
+/// `db/wine12_exports.tsv` remain Wine 12 stub thunks).
+/// Exact `#pragma pack(push, 4)` Win64 layouts from `include/snmp.h`.
+namespace win32_t3_net_ras_4
+
+priv const SNMPAPI_NOERROR: i32 = 1i32
+priv const SNMPAPI_ERROR: i32 = 0i32
+priv const SNMP_MEM_ALLOC_ERROR: u32 = 0u32
+
+priv const ASN_INTEGER32: u8 = 0x02u8
+priv const ASN_BITS: u8 = 0x03u8
+priv const ASN_OCTETSTRING: u8 = 0x04u8
+priv const ASN_NULL: u8 = 0x05u8
+priv const ASN_OBJECTIDENTIFIER: u8 = 0x06u8
+priv const ASN_SEQUENCE: u8 = 0x30u8
+priv const ASN_IPADDRESS: u8 = 0x40u8
+priv const ASN_COUNTER32: u8 = 0x41u8
+priv const ASN_GAUGE32: u8 = 0x42u8
+priv const ASN_TIMETICKS: u8 = 0x43u8
+priv const ASN_OPAQUE: u8 = 0x44u8
+priv const ASN_COUNTER64: u8 = 0x46u8
+priv const ASN_UNSIGNED32: u8 = 0x47u8
+
+priv const MAX_SNMP_COPY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const SNMP_OID_BUF_CAP: u64 = 514u64
+priv const SNMP_VARBIND_SIZE: u64 = 32u64
+
+priv const AF_INET_SNMP: u16 = 2u16
+priv const AF_IPX_SNMP: u16 = 6u16
+priv const AF_INET6_SNMP: u16 = 23u16
+priv const DEFAULT_SNMPTRAP_PORT_UDP: u16 = 162u16
+priv const DEFAULT_SNMPTRAP_PORT_IPX: u16 = 0x9010u16
+priv const MAX_SNMP_ADDR_TEXT_LEN: u64 = 1024u64
+
+priv const GUEST_SERVICES_PATH: str = r"C:\Windows\System32\drivers\etc\services"
+priv const GUEST_HOSTS_PATH: str = r"C:\Windows\System32\drivers\etc\hosts"
+
+@derive(Copy, Default, Eq, Show)
+priv struct SnmpOctet {
+    stream: u64 = 0u64
+    length: u32 = 0u32
+    dynamic: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SnmpOid {
+    id_len: u32 = 0u32
+    ids: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SnmpAny {
+    asn_type: u8 = 0x05u8
+    v0: u64 = 0u64
+    v1: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SnmpVarBindVal {
+    name: SnmpOid = SnmpOid { id_len: 0u32, ids: 0u64 }
+    value: SnmpAny = SnmpAny { asn_type: 0x05u8, v0: 0u64, v1: 0u64 }
+}
+
+priv fn snmp_is_octet_type(ty: u8) -> bool {
+    ty == ASN_OCTETSTRING || ty == ASN_BITS || ty == ASN_SEQUENCE || ty == ASN_IPADDRESS || ty == ASN_OPAQUE
+}
+
+priv fn snmp_is_u32_type(ty: u8) -> bool {
+    ty == ASN_INTEGER32 || ty == ASN_UNSIGNED32 || ty == ASN_COUNTER32 || ty == ASN_GAUGE32 || ty == ASN_TIMETICKS
+}
+
+priv fn snmp_readable_span(src: u64, bytes: u64) -> bool needs { NetRas4Host } {
+    bytes == 0u64 || (bytes <= MAX_SNMP_COPY_BYTES && src != 0u64 && is_accessible(src, bytes, false))
+}
+
+priv fn snmp_rd_octet(addr: u64) -> SnmpOctet needs { port_guest_mem.GuestMemSys } {
+    SnmpOctet {
+        stream: guest_rd_u64(addr) ?? 0u64
+        length: guest_rd_u32(addr + 8u64) ?? 0u32
+        dynamic: (guest_rd_u32(addr + 12u64) ?? 0u32).cast_signed()
+    }
+}
+
+priv fn snmp_wr_octet(addr: u64, o: SnmpOctet) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(addr, o.stream)
+    let _ = guest_wr_u32(addr + 8u64, o.length)
+    let _ = guest_wr_i32(addr + 12u64, o.dynamic)
+}
+
+priv fn snmp_rd_oid(addr: u64) -> SnmpOid needs { port_guest_mem.GuestMemSys } {
+    SnmpOid {
+        id_len: guest_rd_u32(addr) ?? 0u32
+        ids: guest_rd_u64(addr + 4u64) ?? 0u64
+    }
+}
+
+priv fn snmp_wr_oid(addr: u64, o: SnmpOid) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(addr, o.id_len)
+    let _ = guest_wr_u64(addr + 4u64, o.ids)
+}
+
+priv fn snmp_rd_any(addr: u64) -> SnmpAny needs { port_guest_mem.GuestMemSys } {
+    SnmpAny {
+        asn_type: guest_rd_u8(addr) ?? ASN_NULL
+        v0: guest_rd_u64(addr + 4u64) ?? 0u64
+        v1: guest_rd_u64(addr + 12u64) ?? 0u64
+    }
+}
+
+priv fn snmp_wr_any(addr: u64, a: SnmpAny) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u8(addr, a.asn_type)
+    let _ = guest_wr_u8(addr + 1u64, 0u8)
+    let _ = guest_wr_u8(addr + 2u64, 0u8)
+    let _ = guest_wr_u8(addr + 3u64, 0u8)
+    let _ = guest_wr_u64(addr + 4u64, a.v0)
+    let _ = guest_wr_u64(addr + 12u64, a.v1)
+}
+
+priv fn snmp_any_octet(a: SnmpAny) -> SnmpOctet {
+    SnmpOctet {
+        stream: a.v0
+        length: low_u32(a.v1)
+        dynamic: low_u32(a.v1 >> 32u64).cast_signed()
+    }
+}
+
+priv fn snmp_any_from_octet(ty: u8, o: SnmpOctet) -> SnmpAny {
+    let hi = o.length.to_u64() | (o.dynamic.cast_unsigned().to_u64() << 32u64)
+    SnmpAny { asn_type: ty, v0: o.stream, v1: hi }
+}
+
+priv fn snmp_any_oid(a: SnmpAny) -> SnmpOid {
+    // 12-byte AsnObjectIdentifier starts at offset 0 of the 16-byte value payload:
+    // bytes 0..4 = idLength, bytes 4..12 = ids (v0>>32 | (v1<<32)).
+    SnmpOid {
+        id_len: low_u32(a.v0)
+        ids: (a.v0 >> 32u64) | ((a.v1 & 0xFFFF_FFFFu64) << 32u64)
+    }
+}
+
+priv fn snmp_any_from_oid(o: SnmpOid) -> SnmpAny {
+    SnmpAny {
+        asn_type: ASN_OBJECTIDENTIFIER
+        v0: o.id_len.to_u64() | ((o.ids & 0xFFFF_FFFFu64) << 32u64)
+        v1: o.ids >> 32u64
+    }
+}
+
+priv fn snmp_binding_bytes(vb: SnmpVarBindVal) -> u64 {
+    let vbytes = if snmp_is_octet_type(vb.value.asn_type) {
+        snmp_any_octet(vb.value).length.to_u64()
+    } else if vb.value.asn_type == ASN_OBJECTIDENTIFIER {
+        snmp_any_oid(vb.value).id_len.to_u64() * 4u64
+    } else {
+        0u64
+    }
+    vbytes + vb.name.id_len.to_u64() * 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. Memory allocators
+// ---------------------------------------------------------------------------
+
+priv fn snmp_mem_alloc(
+    mut st: NetRas4State,
+    nbytes: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let p = proc_heap_alloc(mut st, true, max64(nbytes.to_u64(), 1u64))
+    if p == 0u64 { set_last_error(SNMP_MEM_ALLOC_ERROR) }
+    p
+}
+
+priv fn snmp_mem_realloc(
+    mut st: NetRas4State,
+    mem: u64,
+    nbytes: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if mem == 0u64 { return snmp_mem_alloc(mut st, nbytes) }
+    if nbytes == 0u32 {
+        proc_heap_free(mut st, mem)
+        return 0u64
+    }
+    let p = proc_heap_realloc(mut st, mem, nbytes.to_u64())
+    if p == 0u64 { set_last_error(SNMP_MEM_ALLOC_ERROR) }
+    p
+}
+
+priv fn snmp_mem_free(
+    mut st: NetRas4State,
+    mem: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    proc_heap_free(mut st, mem)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Octet strings
+// ---------------------------------------------------------------------------
+
+priv fn snmp_octets_cpy_val(
+    mut st: NetRas4State,
+    s: SnmpOctet,
+) -> Option<SnmpOctet> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let len = s.length.to_u64()
+    if !snmp_readable_span(s.stream, len) { return .None }
+    let buf = snmp_mem_alloc(mut st, s.length)
+    if buf == 0u64 { return .None }
+    if len > 0u64 { let _ = guest_copy(buf, s.stream, len) }
+    .Some(SnmpOctet { stream: buf, length: s.length, dynamic: WIN32_TRUE })
+}
+
+priv fn snmp_octets_cpy(
+    mut st: NetRas4State,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if dst == 0u64 { return SNMPAPI_ERROR }
+    if src == 0u64 {
+        snmp_wr_octet(dst, SnmpOctet { stream: 0u64, length: 0u32, dynamic: WIN32_FALSE })
+        return SNMPAPI_NOERROR
+    }
+    let s = snmp_rd_octet(src)
+    let .Some(out) = snmp_octets_cpy_val(mut st, s) else { return SNMPAPI_ERROR }
+    snmp_wr_octet(dst, out)
+    SNMPAPI_NOERROR
+}
+
+priv fn snmp_octets_free(
+    mut st: NetRas4State,
+    octets: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if octets == 0u64 { return }
+    let o = snmp_rd_octet(octets)
+    if o.dynamic != 0i32 && o.stream != 0u64 { snmp_mem_free(mut st, o.stream) }
+    snmp_wr_octet(octets, SnmpOctet { stream: 0u64, length: 0u32, dynamic: WIN32_FALSE })
+}
+
+priv fn snmp_octets_ncmp(
+    o1_va: u64,
+    o2_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if o1_va == 0u64 || o2_va == 0u64 { return 0i32 }
+    let o1 = snmp_rd_octet(o1_va)
+    let o2 = snmp_rd_octet(o2_va)
+    let n = min64(count.to_u64(), min64(o1.length.to_u64(), o2.length.to_u64()))
+    if n != 0u64 && (o1.stream == 0u64 || o2.stream == 0u64) { return 0i32 }
+    for i in 0u64..n {
+        let a = guest_rd_u8(o1.stream + i) ?? 0u8
+        let b = guest_rd_u8(o2.stream + i) ?? 0u8
+        if a != b { return a.to_i32() - b.to_i32() }
+    }
+    if n < count.to_u64() {
+        if o1.length < o2.length { return -1i32 }
+        if o1.length > o2.length { return 1i32 }
+    }
+    0i32
+}
+
+priv fn snmp_octets_cmp(o1_va: u64, o2_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if o1_va == 0u64 || o2_va == 0u64 { return 0i32 }
+    let o1 = snmp_rd_octet(o1_va)
+    let o2 = snmp_rd_octet(o2_va)
+    if o1.length < o2.length { return -1i32 }
+    if o1.length > o2.length { return 1i32 }
+    snmp_octets_ncmp(o1_va, o2_va, o1.length)
+}
+
+// ---------------------------------------------------------------------------
+// 3. OIDs
+// ---------------------------------------------------------------------------
+
+priv fn snmp_oid_cpy_val(
+    mut st: NetRas4State,
+    s: SnmpOid,
+) -> Option<SnmpOid> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let .Some(byte_len) = checked_mul32(s.id_len, 4u32) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR)
+        return .None
+    }
+    if !snmp_readable_span(s.ids, byte_len.to_u64()) { return .None }
+    let buf = snmp_mem_alloc(mut st, byte_len)
+    if buf == 0u64 { return .None }
+    if byte_len > 0u32 { let _ = guest_copy(buf, s.ids, byte_len.to_u64()) }
+    .Some(SnmpOid { id_len: s.id_len, ids: buf })
+}
+
+priv fn snmp_oid_cpy(
+    mut st: NetRas4State,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if dst == 0u64 { return SNMPAPI_ERROR }
+    if src == 0u64 {
+        snmp_wr_oid(dst, SnmpOid { id_len: 0u32, ids: 0u64 })
+        return SNMPAPI_NOERROR
+    }
+    let s = snmp_rd_oid(src)
+    let .Some(out) = snmp_oid_cpy_val(mut st, s) else { return SNMPAPI_ERROR }
+    snmp_wr_oid(dst, out)
+    SNMPAPI_NOERROR
+}
+
+priv fn snmp_oid_append(
+    mut st: NetRas4State,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if dst == 0u64 { return SNMPAPI_ERROR }
+    if src == 0u64 { return SNMPAPI_NOERROR }
+    let d = snmp_rd_oid(dst)
+    let s = snmp_rd_oid(src)
+    if s.id_len == 0u32 { return SNMPAPI_NOERROR }
+    if s.ids == 0u64 || (d.id_len != 0u32 && d.ids == 0u64) { return SNMPAPI_ERROR }
+    let .Some(new_len) = checked_add32(d.id_len, s.id_len) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR)
+        return SNMPAPI_ERROR
+    }
+    let .Some(byte_len) = checked_mul32(new_len, 4u32) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR)
+        return SNMPAPI_ERROR
+    }
+    let split = d.id_len.to_u64() * 4u64
+    let tail = byte_len.to_u64() - split
+    if byte_len.to_u64() > MAX_SNMP_COPY_BYTES || !snmp_readable_span(d.ids, split) || !snmp_readable_span(s.ids, tail) {
+        return SNMPAPI_ERROR
+    }
+    // Allocate a fresh buffer before freeing `d.ids` in case `src` aliases `dst`.
+    let new_ids = snmp_mem_alloc(mut st, byte_len)
+    if new_ids == 0u64 { return SNMPAPI_ERROR }
+    if split != 0u64 { let _ = guest_copy(new_ids, d.ids, split) }
+    let _ = guest_copy(new_ids + split, s.ids, tail)
+    snmp_mem_free(mut st, d.ids)
+    snmp_wr_oid(dst, SnmpOid { id_len: new_len, ids: new_ids })
+    SNMPAPI_NOERROR
+}
+
+priv fn snmp_oid_free(
+    mut st: NetRas4State,
+    oid: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if oid == 0u64 { return }
+    let o = snmp_rd_oid(oid)
+    if o.ids != 0u64 { snmp_mem_free(mut st, o.ids) }
+    snmp_wr_oid(oid, SnmpOid { id_len: 0u32, ids: 0u64 })
+}
+
+priv fn snmp_oid_ncmp(o1_va: u64, o2_va: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if o1_va == 0u64 || o2_va == 0u64 { return 0i32 }
+    let o1 = snmp_rd_oid(o1_va)
+    let o2 = snmp_rd_oid(o2_va)
+    let len = min64(count.to_u64(), min64(o1.id_len.to_u64(), o2.id_len.to_u64()))
+    if len != 0u64 && (o1.ids == 0u64 || o2.ids == 0u64) { return 0i32 }
+    for i in 0u64..len {
+        let a = guest_rd_u32(o1.ids + i * 4u64) ?? 0u32
+        let b = guest_rd_u32(o2.ids + i * 4u64) ?? 0u32
+        if a > b { return 1i32 }
+        if a < b { return -1i32 }
+    }
+    if len == count.to_u64() { return 0i32 }
+    if o1.id_len < o2.id_len { return -1i32 }
+    if o1.id_len > o2.id_len { return 1i32 }
+    0i32
+}
+
+priv fn snmp_oid_cmp(o1_va: u64, o2_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if o1_va == 0u64 || o2_va == 0u64 { return 0i32 }
+    let o1 = snmp_rd_oid(o1_va)
+    let o2 = snmp_rd_oid(o2_va)
+    if o1.id_len < o2.id_len { return -1i32 }
+    if o1.id_len > o2.id_len { return 1i32 }
+    snmp_oid_ncmp(o1_va, o2_va, o1.id_len)
+}
+
+// ---------------------------------------------------------------------------
+// 4. AsnAny, VarBind & VarBindList
+// ---------------------------------------------------------------------------
+
+priv fn snmp_any_cpy_val(
+    mut st: NetRas4State,
+    s: SnmpAny,
+) -> Option<SnmpAny> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if s.asn_type == ASN_NULL {
+        return .Some(SnmpAny { asn_type: ASN_NULL, v0: 0u64, v1: 0u64 })
+    }
+    if snmp_is_u32_type(s.asn_type) {
+        return .Some(SnmpAny { asn_type: s.asn_type, v0: s.v0 & 0xFFFF_FFFFu64, v1: 0u64 })
+    }
+    if s.asn_type == ASN_COUNTER64 {
+        return .Some(SnmpAny { asn_type: ASN_COUNTER64, v0: s.v0, v1: 0u64 })
+    }
+    if snmp_is_octet_type(s.asn_type) {
+        let .Some(oct) = snmp_octets_cpy_val(mut st, snmp_any_octet(s)) else { return .None }
+        return .Some(snmp_any_from_octet(s.asn_type, oct))
+    }
+    if s.asn_type == ASN_OBJECTIDENTIFIER {
+        let .Some(oid) = snmp_oid_cpy_val(mut st, snmp_any_oid(s)) else { return .None }
+        return .Some(snmp_any_from_oid(oid))
+    }
+    .None
+}
+
+priv fn snmp_any_cpy(
+    mut st: NetRas4State,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if dst == 0u64 { return SNMPAPI_ERROR }
+    if src == 0u64 {
+        snmp_wr_any(dst, SnmpAny { asn_type: ASN_NULL, v0: 0u64, v1: 0u64 })
+        return SNMPAPI_NOERROR
+    }
+    let s = snmp_rd_any(src)
+    let .Some(out) = snmp_any_cpy_val(mut st, s) else { return SNMPAPI_ERROR }
+    snmp_wr_any(dst, out)
+    SNMPAPI_NOERROR
+}
+
+priv fn snmp_any_free_val(
+    mut st: NetRas4State,
+    val: SnmpAny,
+) -> SnmpAny needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if snmp_is_octet_type(val.asn_type) {
+        let oct = snmp_any_octet(val)
+        if oct.dynamic != 0i32 {
+            snmp_mem_free(mut st, oct.stream)
+            return snmp_any_from_octet(ASN_NULL, SnmpOctet { stream: 0u64, length: oct.length, dynamic: oct.dynamic })
+        }
+        return SnmpAny { asn_type: ASN_NULL, v0: val.v0, v1: val.v1 }
+    }
+    if val.asn_type == ASN_OBJECTIDENTIFIER {
+        let oid = snmp_any_oid(val)
+        snmp_mem_free(mut st, oid.ids)
+        let cleared = snmp_any_from_oid(SnmpOid { id_len: oid.id_len, ids: 0u64 })
+        return SnmpAny { asn_type: ASN_NULL, v0: cleared.v0, v1: cleared.v1 }
+    }
+    SnmpAny { asn_type: ASN_NULL, v0: val.v0, v1: val.v1 }
+}
+
+priv fn snmp_any_free(
+    mut st: NetRas4State,
+    any_va: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if any_va == 0u64 { return }
+    let v = snmp_any_free_val(mut st, snmp_rd_any(any_va))
+    snmp_wr_any(any_va, v)
+}
+
+priv fn snmp_varbind_cpy_val(
+    mut st: NetRas4State,
+    dst: u64,
+    s: SnmpVarBindVal,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if snmp_binding_bytes(s) > MAX_SNMP_COPY_BYTES {
+        set_last_error(SNMP_MEM_ALLOC_ERROR)
+        return SNMPAPI_ERROR
+    }
+    let .Some(name) = snmp_oid_cpy_val(mut st, s.name) else { return SNMPAPI_ERROR }
+    let .Some(value) = snmp_any_cpy_val(mut st, s.value) else {
+        if name.ids != 0u64 { snmp_mem_free(mut st, name.ids) }
+        return SNMPAPI_ERROR
+    }
+    snmp_wr_oid(dst, name)
+    snmp_wr_any(dst + 12u64, value)
+    SNMPAPI_NOERROR
+}
+
+priv fn snmp_varbind_cpy(
+    mut st: NetRas4State,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if dst == 0u64 { return SNMPAPI_ERROR }
+    if src == 0u64 {
+        let _ = guest_wr_u8(dst + 12u64, ASN_NULL)
+        return SNMPAPI_NOERROR
+    }
+    let s = SnmpVarBindVal { name: snmp_rd_oid(src), value: snmp_rd_any(src + 12u64) }
+    snmp_varbind_cpy_val(mut st, dst, s)
+}
+
+priv fn snmp_varbind_free(
+    mut st: NetRas4State,
+    vb: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if vb == 0u64 { return }
+    let name = snmp_rd_oid(vb)
+    let value = snmp_rd_any(vb + 12u64)
+    let nv = snmp_any_free_val(mut st, value)
+    if name.ids != 0u64 { snmp_mem_free(mut st, name.ids) }
+    snmp_wr_oid(vb, SnmpOid { id_len: 0u32, ids: 0u64 })
+    snmp_wr_any(vb + 12u64, nv)
+}
+
+priv fn snmp_varbind_list_cpy(
+    mut st: NetRas4State,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if dst == 0u64 { return SNMPAPI_ERROR }
+    if src == 0u64 {
+        let _ = guest_wr_u64(dst, 0u64)
+        let _ = guest_wr_u32(dst + 8u64, 0u32)
+        return SNMPAPI_NOERROR
+    }
+    let s_list = guest_rd_u64(src) ?? 0u64
+    let s_len = guest_rd_u32(src + 8u64) ?? 0u32
+    if s_len == 0u32 {
+        let _ = guest_wr_u64(dst, 0u64)
+        let _ = guest_wr_u32(dst + 8u64, 0u32)
+        return SNMPAPI_NOERROR
+    }
+    if s_list == 0u64 { return SNMPAPI_ERROR }
+    let .Some(bytes) = checked_mul32(s_len, 32u32) else {
+        set_last_error(SNMP_MEM_ALLOC_ERROR)
+        return SNMPAPI_ERROR
+    }
+    if !snmp_readable_span(s_list, bytes.to_u64()) { return SNMPAPI_ERROR }
+    let budget = MAX_SNMP_COPY_BYTES - bytes.to_u64()
+    let list = snmp_mem_alloc(mut st, bytes)
+    if list == 0u64 { return SNMPAPI_ERROR }
+    for i in 0u64..s_len.to_u64() {
+        let src_entry_va = s_list + i * SNMP_VARBIND_SIZE
+        let entry = SnmpVarBindVal { name: snmp_rd_oid(src_entry_va), value: snmp_rd_any(src_entry_va + 12u64) }
+        let needed = snmp_binding_bytes(entry)
+        if needed > budget || snmp_varbind_cpy_val(mut st, list + i * SNMP_VARBIND_SIZE, entry) == SNMPAPI_ERROR {
+            for j in 0u64..i { snmp_varbind_free(mut st, list + j * SNMP_VARBIND_SIZE) }
+            snmp_mem_free(mut st, list)
+            if needed > budget { set_last_error(SNMP_MEM_ALLOC_ERROR) }
+            return SNMPAPI_ERROR
+        }
+        budget -= needed
+    }
+    let _ = guest_wr_u64(dst, list)
+    let _ = guest_wr_u32(dst + 8u64, s_len)
+    SNMPAPI_NOERROR
+}
+
+priv fn snmp_varbind_list_free(
+    mut st: NetRas4State,
+    vbl: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if vbl == 0u64 { return }
+    let list = guest_rd_u64(vbl) ?? 0u64
+    let len = guest_rd_u32(vbl + 8u64) ?? 0u32
+    if list != 0u64 {
+        for i in 0u64..len.to_u64() { snmp_varbind_free(mut st, list + i * SNMP_VARBIND_SIZE) }
+        snmp_mem_free(mut st, list)
+    }
+    let _ = guest_wr_u64(vbl, 0u64)
+    let _ = guest_wr_u32(vbl + 8u64, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// 5. OID formatting, service helpers, buffer reverse & string conversions
+// ---------------------------------------------------------------------------
+
+priv fn snmp_ensure_scratch(
+    mut st: NetRas4State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.snmp_scratch_va != 0u64 { return st.snmp_scratch_va }
+    let len = (try port_bytes.align_up_u64(SNMP_OID_BUF_CAP, st.page_size)).ok() ?? 0u64
+    if len == 0u64 { return 0u64 }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)) else {
+        return 0u64
+    }
+    let _ = guest_zero(va, len)
+    st.snmp_scratch_va = va
+    st.snmp_scratch_len = len
+    va
+}
+
+priv fn snmp_ids_to_a(
+    mut st: NetRas4State,
+    ids: u64,
+    length: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let null_va = st.static_page_va + STATIC_OFF_NULL_OID_CSTR
+    if ids == 0u64 || length == 0u32 { return null_va }
+    let scratch = snmp_ensure_scratch(mut st)
+    if scratch == 0u64 { return null_va }
+    // Legacy snmpapi uses signed decimal formatting in a 513-byte + NUL buffer.
+    let buf = alloc_zero_vec_u8(SNMP_OID_BUF_CAP)
+    let used: u64 = 0u64
+    for i in 0u64..length.to_u64() {
+        if used == SNMP_OID_BUF_CAP - 1u64 { break }
+        if i != 0u64 {
+            buf[used] = 0x2Eu8
+            used += 1u64
+        }
+        let raw = guest_rd_u32(ids + i * 4u64) ?? 0u32
+        let part = ""
+        std.text.push_i64(mut part, raw.cast_signed().to_i64())
+        if used + part.len() >= SNMP_OID_BUF_CAP { break }
+        for k in 0u64..part.len() { buf[used + k] = part.byte(k) }
+        used += part.len()
+    }
+    buf[used] = 0u8
+    let _ = guest_write_bytes(scratch, buf.view_of())
+    scratch
+}
+
+priv fn snmp_oid_to_a(
+    mut st: NetRas4State,
+    oid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if oid == 0u64 { return st.static_page_va + STATIC_OFF_NULL_OID_CSTR }
+    let o = snmp_rd_oid(oid)
+    snmp_ids_to_a(mut st, o.ids, o.id_len)
+}
+
+priv fn snmp_get_uptime(mut st: NetRas4State) -> u32 needs { NetRas4Host } {
+    let .Some(now) = NetRas4Host.monotonic_ms() else { return 0u32 }
+    let start = match st.snmp_start_ms {
+        .Some(s) => s
+        .None => {
+            st.snmp_start_ms = .Some(now)
+            now
+        }
+    }
+    low_u32(sat_sub64(now, start) / 10u64)
+}
+
+priv fn snmp_init_uptime(mut st: NetRas4State) -> u32 needs { NetRas4Host } {
+    if st.snmp_start_ms.is_none() {
+        st.snmp_start_ms = NetRas4Host.monotonic_ms()
+    }
+    0u32
+}
+
+priv fn snmp_buf_rev_in_place(p_buf: u64, n_len: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_buf == 0u64 { return WIN32_FALSE }
+    let n = n_len.to_u64()
+    for i in 0u64..(n / 2u64) {
+        let a = guest_rd_u8(p_buf + i) ?? 0u8
+        let b = guest_rd_u8(p_buf + n - 1u64 - i) ?? 0u8
+        let _ = guest_wr_u8(p_buf + i, b)
+        let _ = guest_wr_u8(p_buf + n - 1u64 - i, a)
+    }
+    WIN32_TRUE
+}
+
+priv fn snmp_buf_rev_and_cpy(p_dst: u64, p_src: u64, n_len: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_dst == 0u64 || p_src == 0u64 { return WIN32_FALSE }
+    let _ = guest_move(p_dst, p_src, n_len.to_u64())
+    snmp_buf_rev_in_place(p_dst, n_len)
+}
+
+priv fn snmp_strlen_w(uni: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if uni == 0u64 { return 0u32 }
+    let n: u64 = 0u64
+    while n < 0x1000_0000u64 {
+        let u = guest_rd_u16(uni + n * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        n += 1u64
+    }
+    low_u32(n)
+}
+
+priv fn snmp_ansi_to_unicode(
+    mut st: NetRas4State,
+    p_uni: u64,
+    ansi: u64,
+    b_alloc: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if p_uni == 0u64 || ansi == 0u64 { return -1i32 }
+    let s = read_ansi_z(ansi)
+    let w = win32_rt_base.utf8_to_utf16le_z(s)
+    if w.len() > 0xFFFF_FFFFu64 { return -1i32 }
+    let dst = if b_alloc != 0i32 {
+        let m = snmp_mem_alloc(mut st, low_u32(w.len()))
+        if m == 0u64 { return -1i32 }
+        let _ = guest_wr_u64(p_uni, m)
+        m
+    } else {
+        guest_rd_u64(p_uni) ?? 0u64
+    }
+    if dst == 0u64 { return -1i32 }
+    let _ = guest_write_bytes(dst, w.view_of())
+    0i32
+}
+
+priv fn snmp_unicode_to_ansi(
+    mut st: NetRas4State,
+    p_ansi: u64,
+    uni: u64,
+    b_alloc: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if p_ansi == 0u64 || uni == 0u64 { return -1i32 }
+    let s = read_wide_z(uni)
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let len = b.len()
+    if len > 0xFFFF_FFFFu64 { return -1i32 }
+    let dst = if b_alloc != 0i32 {
+        let m = snmp_mem_alloc(mut st, low_u32(len))
+        if m == 0u64 { return -1i32 }
+        let _ = guest_wr_u64(p_ansi, m)
+        m
+    } else {
+        guest_rd_u64(p_ansi) ?? 0u64
+    }
+    if dst == 0u64 { return -1i32 }
+    let _ = guest_write_bytes(dst, b.view_of())
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// 6. Retail guest-local `SnmpSvcAddrToSocket` (`retail51.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum SnmpParsedIp {
+    V4([u8; 4])
+    V6 { addr: [u8; 16], scope: u32 }
+}
+
+priv fn snmp_decode_hex_4(raw: [u8], off: u64) -> Option<[u8; 4]> {
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0u64..4u64 {
+        let .Some(hi) = hex_nibble(raw[off + i * 2u64]) else { return .None }
+        let .Some(lo) = hex_nibble(raw[off + i * 2u64 + 1u64]) else { return .None }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+priv fn snmp_decode_hex_6(raw: [u8], off: u64) -> Option<[u8; 6]> {
+    let out: [u8; 6] = [0u8; 6]
+    for i in 0u64..6u64 {
+        let .Some(hi) = hex_nibble(raw[off + i * 2u64]) else { return .None }
+        let .Some(lo) = hex_nibble(raw[off + i * 2u64 + 1u64]) else { return .None }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+priv fn snmp_parse_ipx(raw: [u8]) -> Option<([u8; 4], [u8; 6])> {
+    if raw.len() == 12u64 {
+        let .Some(node) = snmp_decode_hex_6(raw, 0u64) else { return .None }
+        return .Some(([0u8; 4], node))
+    }
+    if raw.len() == 21u64 && raw[8u64] == 0x2Eu8 {
+        let .Some(net) = snmp_decode_hex_4(raw, 0u64) else { return .None }
+        let .Some(node) = snmp_decode_hex_6(raw, 9u64) else { return .None }
+        return .Some((net, node))
+    }
+    .None
+}
+
+priv fn snmp_parse_ip_literal(text: str) -> Option<SnmpParsedIp> {
+    if parse_ipv4(text) is .Some(v4) { return .Some(.V4(v4)) }
+    if split_once_byte(text, 0x25u8) is .Some((addr_part, scope_part)) {
+        let .Some(scope) = parse_u32_dec(scope_part) else { return .None }
+        let .Some(v6) = parse_ipv6(addr_part) else { return .None }
+        return .Some(.V6 { addr: v6, scope })
+    }
+    if parse_ipv6(text) is .Some(v6) { return .Some(.V6 { addr: v6, scope: 0u32 }) }
+    .None
+}
+
+priv fn snmp_resolve_trap_port() -> u16 needs { NetRas4Host } {
+    let .Some(contents) = NetRas4Host.read_guest_etc_text(GUEST_SERVICES_PATH) else {
+        return DEFAULT_SNMPTRAP_PORT_UDP
+    }
+    for line in contents.lines() {
+        let active = match split_once_byte(line, 0x23u8) {
+            .Some((a, _)) => a
+            .None => line.clone()
+        }
+        let parts = split_ascii_ws(active)
+        if parts.len() < 2u64 { continue }
+        let .Some((port_str, proto)) = split_once_byte(parts[1u64], 0x2Fu8) else { continue }
+        if !ascii_eq_ci(proto, "udp") { continue }
+        let .Some(port) = parse_u16_dec(port_str) else { continue }
+        if port == 0u16 { continue }
+        let matched = ascii_eq_ci(parts[0u64], "snmptrap")
+        for i in 2u64..parts.len() {
+            if ascii_eq_ci(parts[i], "snmptrap") { matched = true }
+        }
+        if matched { return port }
+    }
+    DEFAULT_SNMPTRAP_PORT_UDP
+}
+
+priv fn snmp_resolve_guest_host(hostname: str) -> Option<SnmpParsedIp> needs { NetRas4Host } {
+    let .Some(contents) = NetRas4Host.read_guest_etc_text(GUEST_HOSTS_PATH) else { return .None }
+    for line in contents.lines() {
+        let active = match split_once_byte(line, 0x23u8) {
+            .Some((a, _)) => a
+            .None => line.clone()
+        }
+        let parts = split_ascii_ws(active)
+        if parts.len() < 2u64 { continue }
+        let matched = false
+        for i in 1u64..parts.len() {
+            if ascii_eq_ci(parts[i], hostname) { matched = true }
+        }
+        if matched {
+            if snmp_parse_ip_literal(parts[0u64]) is .Some(ip) { return .Some(ip) }
+        }
+    }
+    .None
+}
+
+priv fn snmp_checked_write(
+    addr: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if !is_accessible(addr, data.len(), true) { return WIN32_FALSE }
+    if guest_write_bytes(addr, data) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn snmp_write_ip_sockaddr(
+    addr_encoding: u64,
+    ip: SnmpParsedIp,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let port = snmp_resolve_trap_port()
+    match ip {
+        .V4(v4) => {
+            let out = alloc_zero_vec_u8(16u64)
+            put_u16_le(mut out, 0u64, AF_INET_SNMP)
+            put_u16_be(mut out, 2u64, port)
+            for i in 0u64..4u64 { out[4u64 + i] = v4[i] }
+            snmp_checked_write(addr_encoding, out.view_of())
+        }
+        .V6 { addr, scope } => {
+            let out = alloc_zero_vec_u8(28u64)
+            put_u16_le(mut out, 0u64, AF_INET6_SNMP)
+            put_u16_be(mut out, 2u64, port)
+            for i in 0u64..16u64 { out[8u64 + i] = addr[i] }
+            put_u32_le(mut out, 24u64, scope)
+            snmp_checked_write(addr_encoding, out.view_of())
+        }
+    }
+}
+
+priv fn snmp_read_checked_ansi(
+    addr: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..=MAX_SNMP_ADDR_TEXT_LEN {
+        let .Some(p) = checked_add64(addr, i) else { return .None }
+        if !is_accessible(p, 1u64, false) { return .None }
+        let .Some(b) = guest_rd_u8(p) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        if i == MAX_SNMP_ADDR_TEXT_LEN { return .None }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn snmp_addr_to_socket(
+    addr_text: u64,
+    addr_encoding: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if addr_text == 0u64 || addr_encoding == 0u64 { return WIN32_FALSE }
+    let .Some(raw) = snmp_read_checked_ansi(addr_text) else { return WIN32_FALSE }
+    if raw.is_empty() { return WIN32_FALSE }
+    let .Ok(text) = (try std.text.from_utf8_slice(raw.view_of())) else { return WIN32_FALSE }
+
+    if snmp_parse_ipx(raw.view_of()) is .Some((net, node)) {
+        if snmp_resolve_guest_host(text) is .Some(ip) {
+            return snmp_write_ip_sockaddr(addr_encoding, ip)
+        }
+        let out = alloc_zero_vec_u8(14u64)
+        put_u16_le(mut out, 0u64, AF_IPX_SNMP)
+        for i in 0u64..4u64 { out[2u64 + i] = net[i] }
+        for i in 0u64..6u64 { out[6u64 + i] = node[i] }
+        put_u16_be(mut out, 12u64, DEFAULT_SNMPTRAP_PORT_IPX)
+        return snmp_checked_write(addr_encoding, out.view_of())
+    }
+
+    if text == "255.255.255.255" {
+        return snmp_write_ip_sockaddr(addr_encoding, .V4([255u8, 255u8, 255u8, 255u8]))
+    }
+
+    if snmp_parse_ip_literal(text) is .Some(ip) {
+        return snmp_write_ip_sockaddr(addr_encoding, ip)
+    }
+    if snmp_resolve_guest_host(text) is .Some(ip) {
+        return snmp_write_ip_sockaddr(addr_encoding, ip)
+    }
+    if ascii_eq_ci(text, "localhost") {
+        return snmp_write_ip_sockaddr(addr_encoding, .V4([127u8, 0u8, 0u8, 1u8]))
+    }
+    WIN32_FALSE
+}

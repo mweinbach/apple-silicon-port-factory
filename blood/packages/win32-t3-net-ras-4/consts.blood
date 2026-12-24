@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{httpapi,netcfgx,qmgrprxy,rasapi32,
+// rasdlg,snmpapi,svrapi,webservices,wlanui}.rs (Wine 11.23 / 12.0-rc2 headers).
+// Copyright 1993-2026 the Wine project authors, 2002 Patrik Stridvall,
+// 2007 Hans Leidekker, and 2015-2017 Hans Leidekker for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Public ABI constants, slot `0xA7` dispatch-band bounds, canonical DLL keys,
+/// Win32/`HRESULT`/RAS/SNMP/NERR/WWSAPI status codes, `Guid` IIDs/CLSIDs,
+/// `Win64Args`, internal COM vtable token indices, and contract error enums for
+/// `win32_t3_net_ras_4`.
+///
+/// Defines zero `*_TAG: u64` top-byte handle constants; all internal handles
+/// and object identifiers use `0x00` top bytes or dense `u16`/`u32` IDs.
+namespace win32_t3_net_ras_4
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Dispatch-band reservation (Wave W5 slot 0xA7, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+/// Reserved Wave W5 slot `0xA7` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A700_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0xA7` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_A800_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `.FnPtr` primary exports across all 9 DLLs (`480` named).
+pub const EXPORT_COUNT: u64 = 480u64
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Total fixed-ordinal entries (`48` named+ordinal on `rasapi32.dll`, `500..=537`, `560..=569`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 48u64
+/// Ordinal-only (`-noname`) exports (`0`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 0u64
+/// Total `(dll, ExportKey)` registry bindings written on an empty `DllRegistry` (`480 + 48`).
+pub const TOTAL_REGISTRY_BINDINGS: u64 = 528u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First dense slot index reserved for internal COM vtable method tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x200u64
+/// Number of internal COM vtable method tokens (`0..35`).
+pub const VTABLE_SLOT_COUNT: u64 = 35u64
+/// Exclusive upper slot index of internal COM vtable method tokens.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Base VA of the internal COM vtable method sub-band.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper VA of the internal COM vtable method sub-band.
+pub const VTABLE_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+/// Maximum Win64 argument arity across all primary exports (`WsRequestReply` = 14).
+pub const MAX_ARITY: u64 = 14u64
+/// Offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `rsp` to the 5th Win64 argument on raw callee entry (return VA at `[rsp]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Sealed read-only static guest page layout.
+priv const STATIC_PAGE_MIN_BYTES: u64 = 4096u64
+priv const STATIC_OFF_EMPTY_WSTR: u64 = 0u64
+priv const STATIC_OFF_NULL_OID_CSTR: u64 = 8u64
+priv const STATIC_OFF_QMGR_PROXY_LIST: u64 = 24u64
+priv const STATIC_OFF_QMGR_CLSID: u64 = 32u64
+priv const STATIC_OFF_SNMP_ENT_IDS: u64 = 48u64
+priv const STATIC_OFF_SNMP_ENT_OID: u64 = 96u64
+priv const STATIC_OFF_VTABLES: u64 = 112u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `db/win32_apis.tsv` and `port_manifest.dll_map`)
+// ---------------------------------------------------------------------------
+
+pub const DLL_HTTPAPI: str = "httpapi.dll"
+pub const DLL_NETCFGX: str = "netcfgx.dll"
+pub const DLL_QMGRPRXY: str = "qmgrprxy.dll"
+pub const DLL_RASAPI32: str = "rasapi32.dll"
+pub const DLL_RASDLG: str = "rasdlg.dll"
+pub const DLL_SNMPAPI: str = "snmpapi.dll"
+pub const DLL_SVRAPI: str = "svrapi.dll"
+pub const DLL_WEBSERVICES: str = "webservices.dll"
+pub const DLL_WLANUI: str = "wlanui.dll"
+
+// ---------------------------------------------------------------------------
+// Shared Win32 / HRESULT status codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_NOTIMPL: i32 = 0x8000_4001u32.cast_signed()
+pub const E_NOINTERFACE: i32 = 0x8000_4002u32.cast_signed()
+pub const E_POINTER: i32 = 0x8000_4003u32.cast_signed()
+pub const E_FAIL: i32 = 0x8000_4005u32.cast_signed()
+pub const CLASS_E_NOAGGREGATION: i32 = 0x8004_0110u32.cast_signed()
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32.cast_signed()
+pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32.cast_signed()
+pub const E_INVALIDARG: i32 = 0x8007_0057u32.cast_signed()
+
+pub const NETCFG_E_ALREADY_INITIALIZED: i32 = 0x8004_A020u32.cast_signed()
+pub const NETCFG_E_NOT_INITIALIZED: i32 = 0x8004_A021u32.cast_signed()
+pub const NETCFG_E_NO_WRITE_LOCK: i32 = 0x8004_A024u32.cast_signed()
+
+pub const WS_S_END: i32 = 0x003D_0001i32
+pub const WS_E_INVALID_FORMAT: i32 = 0x803D_0000u32.cast_signed()
+pub const WS_E_NUMERIC_OVERFLOW: i32 = 0x803D_0002u32.cast_signed()
+pub const WS_E_INVALID_OPERATION: i32 = 0x803D_0003u32.cast_signed()
+pub const WS_E_QUOTA_EXCEEDED: i32 = 0x803D_0008u32.cast_signed()
+pub const WS_E_NOT_SUPPORTED: i32 = 0x803D_0017u32.cast_signed()
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_INVALID_LEVEL: u32 = 124u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_CONNECTION_INVALID: u32 = 1229u32
+pub const ERROR_REVISION_MISMATCH: u32 = 1306u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+
+// Default maximum string scan length (matches `win32_rt::strings::DEFAULT_MAX_STR_LEN`).
+priv const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+// Safety cap on guest blob copies inside RAS/HTTP/WS.
+priv const MAX_GUEST_BLOB_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+// Initial dense handle/ID bases (all 0x00 top byte; zero `*_TAG: u64` constants).
+priv const INITIAL_HTTP_QUEUE_HANDLE: u64 = 0x4854_0001u64
+priv const INITIAL_HTTP_SESSION_ID: u64 = 0x5345_0001u64
+priv const INITIAL_HTTP_GROUP_ID: u64 = 0x4752_0001u64
+priv const INITIAL_WS_OBJ_HANDLE: u64 = 0x5758_0001u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token indices (`0..35`)
+// ---------------------------------------------------------------------------
+
+priv const VT_IUNK_QI: u32 = 0u32
+priv const VT_IUNK_ADDREF: u32 = 1u32
+priv const VT_IUNK_RELEASE: u32 = 2u32
+priv const VT_PSFB_CREATE_PROXY: u32 = 3u32
+priv const VT_PSFB_CREATE_STUB: u32 = 4u32
+priv const VT_PSCF_CREATE_INSTANCE: u32 = 5u32
+priv const VT_PSCF_LOCK_SERVER: u32 = 6u32
+priv const VT_NCCF_CREATE_INSTANCE: u32 = 7u32
+priv const VT_NCCF_LOCK_SERVER: u32 = 8u32
+priv const VT_NC_INIT: u32 = 9u32
+priv const VT_NC_UNINIT: u32 = 10u32
+priv const VT_NC_APPLY: u32 = 11u32
+priv const VT_NC_CANCEL: u32 = 12u32
+priv const VT_NC_ENUM_COMP: u32 = 13u32
+priv const VT_NC_FIND_COMP: u32 = 14u32
+priv const VT_NC_QUERY_CLASS: u32 = 15u32
+priv const VT_NCL_ACQUIRE: u32 = 16u32
+priv const VT_NCL_RELEASE_WRITE: u32 = 17u32
+priv const VT_NCL_IS_LOCKED: u32 = 18u32
+priv const VT_NCE_NEXT: u32 = 19u32
+priv const VT_NCE_SKIP: u32 = 20u32
+priv const VT_NCE_RESET: u32 = 21u32
+priv const VT_NCE_CLONE: u32 = 22u32
+priv const VT_NCC_GET_DISPLAY_NAME: u32 = 23u32
+priv const VT_NCC_SET_DISPLAY_NAME: u32 = 24u32
+priv const VT_NCC_GET_HELP_TEXT: u32 = 25u32
+priv const VT_NCC_GET_ID: u32 = 26u32
+priv const VT_NCC_GET_CHARS: u32 = 27u32
+priv const VT_NCC_GET_INST_GUID: u32 = 28u32
+priv const VT_NCC_GET_PNP_ID: u32 = 29u32
+priv const VT_NCC_GET_CLASS_GUID: u32 = 30u32
+priv const VT_NCC_GET_BIND_NAME: u32 = 31u32
+priv const VT_NCC_GET_DEV_STATUS: u32 = 32u32
+priv const VT_NCC_OPEN_PARAM_KEY: u32 = 33u32
+priv const VT_NCC_RAISE_UI: u32 = 34u32
+
+// Static COM interface vtable indices (`0..7`).
+priv const IFACE_PSFB: u64 = 0u64
+priv const IFACE_PSCF: u64 = 1u64
+priv const IFACE_NCCF: u64 = 2u64
+priv const IFACE_NETCFG: u64 = 3u64
+priv const IFACE_NETCFG_LOCK: u64 = 4u64
+priv const IFACE_ENUM_COMP: u64 = 5u64
+priv const IFACE_COMP: u64 = 6u64
+priv const IFACE_COUNT: u64 = 7u64
+
+// ---------------------------------------------------------------------------
+// 128-bit Windows GUID (mixed-endian wire layout)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub data1: u32 = 0u32
+    pub data2: u16 = 0u16
+    pub data3: u16 = 0u16
+    pub data4: [u8; 8] = [0u8; 8]
+}
+
+/// Construct a `Guid` from canonical `(data1, data2, data3, data4)` fields.
+pub fn Guid.new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+    Guid { data1, data2, data3, data4 }
+}
+
+/// Return the all-zero `GUID_NULL`.
+pub fn Guid.zero() -> Guid {
+    Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+}
+
+pub fn iid_iunknown() -> Guid {
+    Guid.new(0x0000_0000u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+pub fn iid_iclass_factory() -> Guid {
+    Guid.new(0x0000_0001u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8])
+}
+pub fn clsid_qmgr_ps_factory_buffer() -> Guid {
+    Guid.new(0x5CE3_4C0Du32, 0x0DC9u16, 0x4C1Fu16, [0x89u8, 0x7Cu8, 0xDAu8, 0xA1u8, 0xB7u8, 0x8Cu8, 0xEEu8, 0x7Cu8])
+}
+pub fn iid_ips_factory_buffer() -> Guid {
+    Guid.new(0xD5F5_69D0u32, 0x593Bu16, 0x101Au16, [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8])
+}
+pub fn clsid_cnetcfg() -> Guid {
+    Guid.new(0x5B03_5261u32, 0x40F9u16, 0x11D1u16, [0xAAu8, 0xECu8, 0x00u8, 0x80u8, 0x5Fu8, 0xC1u8, 0x27u8, 0x0Eu8])
+}
+pub fn iid_inetcfg() -> Guid {
+    Guid.new(0xC0E8_AE93u32, 0x306Eu16, 0x11D1u16, [0xAAu8, 0xCFu8, 0x00u8, 0x80u8, 0x5Fu8, 0xC1u8, 0x27u8, 0x0Eu8])
+}
+pub fn iid_inetcfg_lock() -> Guid {
+    Guid.new(0xC0E8_AE9Fu32, 0x306Eu16, 0x11D1u16, [0xAAu8, 0xCFu8, 0x00u8, 0x80u8, 0x5Fu8, 0xC1u8, 0x27u8, 0x0Eu8])
+}
+pub fn iid_inetcfg_component() -> Guid {
+    Guid.new(0xC0E8_AE99u32, 0x306Eu16, 0x11D1u16, [0xAAu8, 0xCFu8, 0x00u8, 0x80u8, 0x5Fu8, 0xC1u8, 0x27u8, 0x0Eu8])
+}
+pub fn iid_ienum_netcfg_component() -> Guid {
+    Guid.new(0xC0E8_AE92u32, 0x306Eu16, 0x11D1u16, [0xAAu8, 0xCFu8, 0x00u8, 0x80u8, 0x5Fu8, 0xC1u8, 0x27u8, 0x0Eu8])
+}
+pub fn guid_devclass_nettrans() -> Guid {
+    Guid.new(0x4D36_E975u32, 0xE325u16, 0x11CEu16, [0xBFu8, 0xC1u8, 0x08u8, 0x00u8, 0x2Bu8, 0xE1u8, 0x03u8, 0x18u8])
+}
+pub fn guid_devclass_netclient() -> Guid {
+    Guid.new(0x4D36_E973u32, 0xE325u16, 0x11CEu16, [0xBFu8, 0xC1u8, 0x08u8, 0x00u8, 0x2Bu8, 0xE1u8, 0x03u8, 0x18u8])
+}
+pub fn guid_devclass_netservice() -> Guid {
+    Guid.new(0x4D36_E974u32, 0xE325u16, 0x11CEu16, [0xBFu8, 0xC1u8, 0x08u8, 0x00u8, 0x2Bu8, 0xE1u8, 0x03u8, 0x18u8])
+}
+pub fn guid_ws_binary_dict() -> Guid {
+    Guid.new(0xF935_78F8u32, 0x5852u16, 0x4EB7u16, [0xA6u8, 0xFCu8, 0xE7u8, 0x2Bu8, 0xB7u8, 0x1Du8, 0xB6u8, 0x22u8])
+}
+
+// ---------------------------------------------------------------------------
+// Uniform contract descriptors & Win64 argument envelope
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: Option<str>
+    pub ordinal_only: bool
+    pub id: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(low_u16(a.arg(index)))
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}

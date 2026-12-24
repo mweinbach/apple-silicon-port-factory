@@ -1,0 +1,942 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{httpapi,netcfgx,qmgrprxy,rasapi32,
+// rasdlg,snmpapi,svrapi,webservices,wlanui}.rs (adapted from Wine 11.23 /
+// 12.0-rc2 dlls/).
+// Copyright 1993-2026 the Wine project authors, 2002 Patrik Stridvall,
+// 2007 Hans Leidekker, and 2015-2017 Hans Leidekker for CodeWeavers.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Owned, global-free runtime state (`NetRas4State`), sealed `PROT_READ` static
+/// guest page (constants, `qmgrprxy` proxy descriptors, `snmpapi` enterprise OID,
+/// and 7 COM interface vtables), lazy RW `snmpapi` scratch page, lazy sealed
+/// `PROT_READ` `webservices` binary XML dictionary page, shared COM object table,
+/// and idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_net_ras_4
+
+// ---------------------------------------------------------------------------
+// Internal record types stored inside `NetRas4State`
+// ---------------------------------------------------------------------------
+
+priv const COM_GRP_QMGR: u8 = 0u8
+priv const COM_GRP_NETCFG: u8 = 1u8
+
+@derive(Copy, Eq, Show)
+priv enum ComKind {
+    Dead
+    PsFb
+    PsCf
+    NcCf
+    NetCfg
+    NcEnum
+    NcComp
+}
+
+@derive(Copy, Eq, Show)
+priv struct ComObjRef {
+    obj_id: u32
+    iface_id: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct ComObjSlot {
+    live: bool
+    refs: u32
+    group: u8
+    tracked: bool
+    kind: ComKind
+    data_id: u32
+    base_va: u64
+    iface_count: u8
+}
+
+priv struct NcCompInfo {
+    id: str
+    display_name: str
+    help_text: str
+    bind_name: str
+    class_guid: Guid
+    instance_guid: Guid
+    characteristics: u32
+}
+
+priv fn clone_nc_comp(c: NcCompInfo) -> NcCompInfo {
+    NcCompInfo {
+        id: c.id.clone()
+        display_name: c.display_name.clone()
+        help_text: c.help_text.clone()
+        bind_name: c.bind_name.clone()
+        class_guid: c.class_guid
+        instance_guid: c.instance_guid
+        characteristics: c.characteristics
+    }
+}
+
+priv struct NcCompData {
+    live: bool
+    info: NcCompInfo
+}
+
+priv struct NcEnumData {
+    live: bool
+    items: Vec<NcCompInfo>
+    pos: u64
+}
+
+priv struct NcObjData {
+    live: bool
+    initialized: bool
+    write_lock_client: Option<str>
+    components: Vec<NcCompInfo>
+}
+
+priv struct RasEntry {
+    live: bool
+    pbk_lower: str
+    name: str
+    phone_number: str
+    callback_number: str
+    user_name: str
+    password: str
+    domain: str
+    has_password: bool
+    props_blob: Vec<u8>
+    device_config: Vec<u8>
+    custom_auth: Vec<u8>
+    sub_entries: Map<u32, Vec<u8>>
+}
+
+priv struct SvrShareRecord {
+    live: bool
+    key: str
+    netname: str
+    share_type: u16
+    flags: u16
+    remark: str
+    path: str
+    rw_password: [u8; 9]
+    ro_password: [u8; 9]
+}
+
+priv struct SvrAclEntry {
+    ugname: str
+    access: u16
+}
+
+priv struct SvrResourceAcl {
+    live: bool
+    key: str
+    resource: str
+    attr: i16
+    entries: Vec<SvrAclEntry>
+}
+
+priv struct HttpPrefix {
+    raw_url: str
+    scheme: str
+    host: str
+    port: u16
+    path: str
+    context: u64
+    owner_group: u64
+}
+
+priv struct HttpPendingReq {
+    request_id: u64
+    connection_id: u64
+    url_context: u64
+    ver_major: u16
+    ver_minor: u16
+    verb_id: u32
+    verb_str: str
+    raw_url: str
+    full_url: str
+    host: str
+    abs_path: str
+    query_string: str
+    known_headers: Vec<Option<str>>
+    unknown_headers: Vec<(str, str)>
+    body: Vec<u8>
+    body_offset: u64
+    headers_delivered: bool
+    total_bytes_received: u64
+    local_sa: Vec<u8>
+    remote_sa: Vec<u8>
+    is_local: bool
+    transport_id: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct HttpActiveResp {
+    is_local: bool
+    transport_id: u64
+    disconnect_after: bool
+}
+
+priv struct HttpQueue {
+    live: bool
+    handle: u64
+    shutdown: bool
+    queue_len_limit: u32
+    pending_new: Vec<HttpPendingReq>
+    pending_by_id: Map<u64, HttpPendingReq>
+    active_responses: Map<u64, HttpActiveResp>
+    prefixes: Vec<HttpPrefix>
+    listener_keys: Vec<str>
+    fragments: Map<str, Vec<u8>>
+}
+
+priv struct HttpSession {
+    live: bool
+    groups: Vec<u64>
+    properties: Map<u32, Vec<u8>>
+}
+
+priv struct HttpUrlGroup {
+    live: bool
+    session_id: u64
+    queue: Option<u64>
+    urls: Vec<(str, u64)>
+    properties: Map<u32, Vec<u8>>
+}
+
+priv struct HttpLocalReplySlot {
+    closed: bool
+    has_result: bool
+    ok_status: u16
+    ok_body: Vec<u8>
+    err_code: u32
+}
+
+/// Result returned by `NetRas4State.take_local_http_reply`.
+@derive(Eq, Show)
+pub enum LocalHttpReply {
+    Pending
+    Ok { status: u16, body: Vec<u8> }
+    Err(u32)
+}
+
+priv struct WsHeapObj {
+    live: bool
+    max_size: u64
+    trim_size: u64
+    requested_size: u64
+    blocks: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct WsErrorStr {
+    guest_va: u64
+    unit_len: u32
+}
+
+priv struct WsErrorObj {
+    live: bool
+    original_error_code: u32
+    lang_id: u16
+    strings: Vec<WsErrorStr>
+    fault_action_va: u64
+    fault_action_len: u32
+}
+
+priv struct WsXmlBufferObj {
+    live: bool
+    heap_handle: u64
+    bytes: Vec<u8>
+}
+
+priv struct WsParsedAttr {
+    prefix: str
+    local_name: str
+    ns: str
+    value: str
+    is_xmlns: bool
+    single_quote: bool
+}
+
+priv struct WsXmlEvent {
+    kind: u32
+    prefix: str
+    local_name: str
+    ns: str
+    attrs: Vec<WsParsedAttr>
+    is_empty: bool
+    text: str
+}
+
+priv struct WsReaderObj {
+    live: bool
+    charset: u32
+    max_depth: u32
+    allow_fragment: i32
+    events: Vec<WsXmlEvent>
+    cursor: u64
+    in_attribute: Option<u64>
+    read_char_offset: u64
+    bound_buffer: Option<u64>
+    mat_root_va: u64
+    mat_allocs: Vec<u64>
+}
+
+priv struct WsOpenElem {
+    tag_name: str
+    start_open: bool
+    ns_map: Map<str, str>
+}
+
+priv struct WsWriterObj {
+    live: bool
+    charset: u32
+    max_depth: u32
+    allow_fragment: i32
+    write_declaration: i32
+    output: Vec<u8>
+    guest_out_va: u64
+    guest_out_cap: u64
+    out_bytes_view_va: u64
+    bound_buffer: Option<u64>
+    elem_stack: Vec<WsOpenElem>
+    in_attr_active: bool
+    in_attr_name: str
+    in_attr_sq: bool
+    in_attr_val: str
+    in_cdata: bool
+}
+
+priv struct WsMessageObj {
+    live: bool
+    state: u32
+    envelope_version: u32
+    addressing_version: u32
+    props: Map<u32, Vec<u8>>
+    headers: Map<u32, Vec<u8>>
+    mapped_headers: Map<str, Vec<u8>>
+}
+
+priv struct WsChannelObj {
+    live: bool
+    state: u32
+    channel_type: u32
+    binding: u32
+    props: Map<u32, Vec<u8>>
+}
+
+priv struct WsListenerObj {
+    live: bool
+    state: u32
+    channel_type: u32
+    binding: u32
+    props: Map<u32, Vec<u8>>
+}
+
+priv struct WsProxyObj {
+    live: bool
+    state: u32
+    props: Map<u32, Vec<u8>>
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned state struct
+// ---------------------------------------------------------------------------
+
+/// Owned runtime state for all 9 DLLs in `win32_t3_net_ras_4` (slot `0xA7`).
+/// Zero process-global or TLS slots are allocated; call `.destroy()` (or
+/// `.destroy_with_host()` when HTTP listeners/TCP connections were opened)
+/// when tearing down the guest session.
+pub struct NetRas4State {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv page_size: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv vtbls: Vec<u64>
+    priv heap: win32_rt_base.GuestHeap
+    priv local_heap_ptrs: Set<u64>
+    priv task_mem: Set<u64>
+    priv destroyed: bool
+
+    // COM (`qmgrprxy` + `netcfgx`)
+    priv com_objs: Vec<ComObjSlot>
+    priv com_iface_map: Map<u64, ComObjRef>
+    priv nc_comps: Vec<NcCompData>
+    priv nc_enums: Vec<NcEnumData>
+    priv nc_objs: Vec<NcObjData>
+    priv qmgr_active: u32
+    priv qmgr_locks: u32
+    priv netcfg_active: u32
+    priv netcfg_locks: u32
+
+    // `rasdlg`
+    priv rasdlg_manual_dial: Map<u32, bool>
+    priv rasdlg_srv_running: bool
+    priv rasdlg_srv_show_icon: bool
+
+    // `rasapi32`
+    priv ras_entries: Vec<RasEntry>
+    priv ras_entry_map: Map<str, u64>
+    priv ras_autodial_enabled: Map<u32, bool>
+    priv ras_autodial_params: Map<u32, Vec<u8>>
+    priv ras_autodial_addresses: Map<str, Vec<str>>
+
+    // `snmpapi`
+    priv snmp_start_ms: Option<u64>
+    priv snmp_log_level: i32
+    priv snmp_log_type: i32
+    priv snmp_scratch_va: u64
+    priv snmp_scratch_len: u64
+
+    // `svrapi`
+    priv svr_seeded: bool
+    priv svr_shares: Vec<SvrShareRecord>
+    priv svr_share_map: Map<str, u64>
+    priv svr_acls: Vec<SvrResourceAcl>
+    priv svr_acl_map: Map<str, u64>
+
+    // `httpapi`
+    priv http_init_refs: u32
+    priv http_next_queue: u64
+    priv http_next_session: u64
+    priv http_next_group: u64
+    priv http_next_req: u64
+    priv http_next_conn: u64
+    priv http_next_local: u64
+    priv http_queues: Vec<HttpQueue>
+    priv http_queue_map: Map<u64, u64>
+    priv http_named_queues: Map<str, u64>
+    priv http_sessions: Vec<HttpSession>
+    priv http_session_map: Map<u64, u64>
+    priv http_groups: Vec<HttpUrlGroup>
+    priv http_group_map: Map<u64, u64>
+    priv http_service_config: Map<u32, Vec<Vec<u8>>>
+    priv http_local_replies: Map<u64, HttpLocalReplySlot>
+    priv http_listener_refs: Map<str, u32>
+
+    // `webservices`
+    priv ws_next_handle: u64
+    priv ws_heaps: Vec<WsHeapObj>
+    priv ws_heap_map: Map<u64, u64>
+    priv ws_errors: Vec<WsErrorObj>
+    priv ws_error_map: Map<u64, u64>
+    priv ws_xml_buffers: Vec<WsXmlBufferObj>
+    priv ws_xml_buffer_map: Map<u64, u64>
+    priv ws_readers: Vec<WsReaderObj>
+    priv ws_reader_map: Map<u64, u64>
+    priv ws_writers: Vec<WsWriterObj>
+    priv ws_writer_map: Map<u64, u64>
+    priv ws_messages: Vec<WsMessageObj>
+    priv ws_message_map: Map<u64, u64>
+    priv ws_channels: Vec<WsChannelObj>
+    priv ws_channel_map: Map<u64, u64>
+    priv ws_listeners: Vec<WsListenerObj>
+    priv ws_listener_map: Map<u64, u64>
+    priv ws_proxies: Vec<WsProxyObj>
+    priv ws_proxy_map: Map<u64, u64>
+    priv ws_dict_page_va: u64
+    priv ws_dict_page_len: u64
+}
+
+// ---------------------------------------------------------------------------
+// Static read-only page initialization
+// ---------------------------------------------------------------------------
+
+priv fn vt_va(base: u64, stride: u64, slot: u32) -> u64 {
+    base + (VTABLE_BASE_INDEX + slot.to_u64()) * stride
+}
+
+priv fn write_vtbl(
+    base: u64,
+    stride: u64,
+    mut cur: u64,
+    lim: u64,
+    methods: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let start = cur
+    let need = (3u64 + methods.len()) * 8u64
+    if cur + need > lim { fail .InvalidLength }
+    port_guest_mem.wr_u64(cur, vt_va(base, stride, VT_IUNK_QI))?
+    cur += 8u64
+    port_guest_mem.wr_u64(cur, vt_va(base, stride, VT_IUNK_ADDREF))?
+    cur += 8u64
+    port_guest_mem.wr_u64(cur, vt_va(base, stride, VT_IUNK_RELEASE))?
+    cur += 8u64
+    for m in methods {
+        port_guest_mem.wr_u64(cur, vt_va(base, stride, m))?
+        cur += 8u64
+    }
+    start
+}
+
+priv fn populate_static_page(
+    base: u64,
+    stride: u64,
+    page_va: u64,
+    page_len: u64,
+) -> Result<Vec<u64>, port_guest_mem.MemError> needs { port_guest_mem.GuestMemSys } {
+    let vt: Vec<u64> = Vec.with_capacity(IFACE_COUNT)
+    for _ in 0u64..IFACE_COUNT { vt.push(0u64) }
+    let res = try {
+        // "<null oid>\0" at STATIC_OFF_NULL_OID_CSTR
+        let null_oid: [u8; 11] = [
+            0x3Cu8, 0x6Eu8, 0x75u8, 0x6Cu8, 0x6Cu8, 0x20u8,
+            0x6Fu8, 0x69u8, 0x64u8, 0x3Eu8, 0x00u8,
+        ]
+        port_guest_mem.write_from(page_va + STATIC_OFF_NULL_OID_CSTR, null_oid)?
+
+        // qmgrprxy EMPTY_PROXY_FILE_LIST = [NULL] & PS_CLSID_DATA
+        port_guest_mem.wr_u64(page_va + STATIC_OFF_QMGR_PROXY_LIST, 0u64)?
+        if !write_guid(page_va + STATIC_OFF_QMGR_CLSID, clsid_qmgr_ps_factory_buffer()) {
+            fail port_guest_mem.MemError.Fault
+        }
+
+        // snmpapi Microsoft Enterprise OID: 1.3.6.1.4.1.311.1.1.3.1.1
+        let ent: [u32; 12] = [
+            1u32, 3u32, 6u32, 1u32, 4u32, 1u32, 311u32, 1u32, 1u32, 3u32, 1u32, 1u32,
+        ]
+        for i in 0u64..12u64 {
+            port_guest_mem.wr_u32(page_va + STATIC_OFF_SNMP_ENT_IDS + i * 4u64, ent[i])?
+        }
+        // AsnObjectIdentifier (#pragma pack(push, 4)): idLength (u32), ids (*mut u32)
+        port_guest_mem.wr_u32(page_va + STATIC_OFF_SNMP_ENT_OID, 12u32)?
+        port_guest_mem.wr_u64(page_va + STATIC_OFF_SNMP_ENT_OID + 4u64, page_va + STATIC_OFF_SNMP_ENT_IDS)?
+
+        let cur = page_va + STATIC_OFF_VTABLES
+        let lim = page_va + page_len
+        vt[IFACE_PSFB] = write_vtbl(base, stride, mut cur, lim, [VT_PSFB_CREATE_PROXY, VT_PSFB_CREATE_STUB])?
+        vt[IFACE_PSCF] = write_vtbl(base, stride, mut cur, lim, [VT_PSCF_CREATE_INSTANCE, VT_PSCF_LOCK_SERVER])?
+        vt[IFACE_NCCF] = write_vtbl(base, stride, mut cur, lim, [VT_NCCF_CREATE_INSTANCE, VT_NCCF_LOCK_SERVER])?
+        vt[IFACE_NETCFG] = write_vtbl(base, stride, mut cur, lim, [
+            VT_NC_INIT, VT_NC_UNINIT, VT_NC_APPLY, VT_NC_CANCEL,
+            VT_NC_ENUM_COMP, VT_NC_FIND_COMP, VT_NC_QUERY_CLASS,
+        ])?
+        vt[IFACE_NETCFG_LOCK] = write_vtbl(base, stride, mut cur, lim, [
+            VT_NCL_ACQUIRE, VT_NCL_RELEASE_WRITE, VT_NCL_IS_LOCKED,
+        ])?
+        vt[IFACE_ENUM_COMP] = write_vtbl(base, stride, mut cur, lim, [
+            VT_NCE_NEXT, VT_NCE_SKIP, VT_NCE_RESET, VT_NCE_CLONE,
+        ])?
+        vt[IFACE_COMP] = write_vtbl(base, stride, mut cur, lim, [
+            VT_NCC_GET_DISPLAY_NAME, VT_NCC_SET_DISPLAY_NAME, VT_NCC_GET_HELP_TEXT,
+            VT_NCC_GET_ID, VT_NCC_GET_CHARS, VT_NCC_GET_INST_GUID, VT_NCC_GET_PNP_ID,
+            VT_NCC_GET_CLASS_GUID, VT_NCC_GET_BIND_NAME, VT_NCC_GET_DEV_STATUS,
+            VT_NCC_OPEN_PARAM_KEY, VT_NCC_RAISE_UI,
+        ])?
+    }
+    match res {
+        .Ok(_) => .Ok(move vt)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Construct a `NetRas4State` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn NetRas4State.new() -> NetRas4State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    NetRas4State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `NetRas4State` rooted at `(dispatch_base, dispatch_stride)`.
+pub fn NetRas4State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> NetRas4State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX, dispatch_stride) else { fail .DispatchOverflow }
+    if checked_add64(dispatch_base, span).is_none() { fail .DispatchOverflow }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+    let _ = guest_zero(page_va, page_len)
+    let vtbls = match populate_static_page(dispatch_base, dispatch_stride, page_va, page_len) {
+        .Ok(v) => move v
+        .Err(e) => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Memory(e)
+        }
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    NetRas4State {
+        dispatch_base
+        dispatch_stride
+        page_size: page_sz
+        static_page_va: page_va
+        static_page_len: page_len
+        vtbls: move vtbls
+        heap: move heap
+        local_heap_ptrs: Set.new()
+        task_mem: Set.new()
+        destroyed: false
+
+        com_objs: []
+        com_iface_map: Map.new()
+        nc_comps: []
+        nc_enums: []
+        nc_objs: []
+        qmgr_active: 0u32
+        qmgr_locks: 0u32
+        netcfg_active: 0u32
+        netcfg_locks: 0u32
+
+        rasdlg_manual_dial: Map.new()
+        rasdlg_srv_running: false
+        rasdlg_srv_show_icon: false
+
+        ras_entries: []
+        ras_entry_map: Map.new()
+        ras_autodial_enabled: Map.new()
+        ras_autodial_params: Map.new()
+        ras_autodial_addresses: Map.new()
+
+        snmp_start_ms: .None
+        snmp_log_level: 0i32
+        snmp_log_type: 0i32
+        snmp_scratch_va: 0u64
+        snmp_scratch_len: 0u64
+
+        svr_seeded: false
+        svr_shares: []
+        svr_share_map: Map.new()
+        svr_acls: []
+        svr_acl_map: Map.new()
+
+        http_init_refs: 0u32
+        http_next_queue: INITIAL_HTTP_QUEUE_HANDLE
+        http_next_session: INITIAL_HTTP_SESSION_ID
+        http_next_group: INITIAL_HTTP_GROUP_ID
+        http_next_req: 1u64
+        http_next_conn: 1u64
+        http_next_local: 1u64
+        http_queues: []
+        http_queue_map: Map.new()
+        http_named_queues: Map.new()
+        http_sessions: []
+        http_session_map: Map.new()
+        http_groups: []
+        http_group_map: Map.new()
+        http_service_config: Map.new()
+        http_local_replies: Map.new()
+        http_listener_refs: Map.new()
+
+        ws_next_handle: INITIAL_WS_OBJ_HANDLE
+        ws_heaps: []
+        ws_heap_map: Map.new()
+        ws_errors: []
+        ws_error_map: Map.new()
+        ws_xml_buffers: []
+        ws_xml_buffer_map: Map.new()
+        ws_readers: []
+        ws_reader_map: Map.new()
+        ws_writers: []
+        ws_writer_map: Map.new()
+        ws_messages: []
+        ws_message_map: Map.new()
+        ws_channels: []
+        ws_channel_map: Map.new()
+        ws_listeners: []
+        ws_listener_map: Map.new()
+        ws_proxies: []
+        ws_proxy_map: Map.new()
+        ws_dict_page_va: 0u64
+        ws_dict_page_len: 0u64
+    }
+}
+
+/// Return `true` after `.destroy()` has completed.
+pub fn NetRas4State.is_destroyed(st: NetRas4State) -> bool { st.destroyed }
+
+/// Return `true` iff `va` is a guest COM interface pointer owned by `st`.
+pub fn NetRas4State.owns_object_va(st: NetRas4State, va: u64) -> bool {
+    !st.destroyed && st.com_iface_map.contains(va)
+}
+
+/// Return `true` iff `ptr` was allocated on `st`'s fallback process heap.
+pub fn NetRas4State.owns_local_heap(st: NetRas4State, ptr: u64) -> bool {
+    !st.destroyed && st.local_heap_ptrs.contains(ptr)
+}
+
+/// Return `true` iff `ptr` was allocated on `st`'s fallback `CoTaskMem` heap.
+pub fn NetRas4State.owns_task_mem(st: NetRas4State, ptr: u64) -> bool {
+    !st.destroyed && st.task_mem.contains(ptr)
+}
+
+/// Free a fallback `CoTaskMem` allocation owned by `st`.
+pub fn NetRas4State.free_task_mem(
+    mut st: NetRas4State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 || !st.task_mem.remove(ptr) { return false }
+    (try st.heap.free(ptr)).is_ok()
+}
+
+/// Unmap all owned guest pages, destroy the owned `GuestHeap`, and release all
+/// tracked state. Idempotent.
+pub fn NetRas4State.destroy(mut st: NetRas4State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.vtbls.clear()
+    st.local_heap_ptrs.clear()
+    st.task_mem.clear()
+
+    st.com_objs.clear()
+    st.com_iface_map.clear()
+    st.nc_comps.clear()
+    st.nc_enums.clear()
+    st.nc_objs.clear()
+    st.qmgr_active = 0u32
+    st.qmgr_locks = 0u32
+    st.netcfg_active = 0u32
+    st.netcfg_locks = 0u32
+
+    st.rasdlg_manual_dial.clear()
+    st.rasdlg_srv_running = false
+    st.rasdlg_srv_show_icon = false
+
+    st.ras_entries.clear()
+    st.ras_entry_map.clear()
+    st.ras_autodial_enabled.clear()
+    st.ras_autodial_params.clear()
+    st.ras_autodial_addresses.clear()
+
+    st.snmp_start_ms = .None
+    st.snmp_log_level = 0i32
+    st.snmp_log_type = 0i32
+
+    st.svr_seeded = false
+    st.svr_shares.clear()
+    st.svr_share_map.clear()
+    st.svr_acls.clear()
+    st.svr_acl_map.clear()
+
+    st.http_init_refs = 0u32
+    st.http_queues.clear()
+    st.http_queue_map.clear()
+    st.http_named_queues.clear()
+    st.http_sessions.clear()
+    st.http_session_map.clear()
+    st.http_groups.clear()
+    st.http_group_map.clear()
+    st.http_service_config.clear()
+    st.http_local_replies.clear()
+    st.http_listener_refs.clear()
+
+    st.ws_heaps.clear()
+    st.ws_heap_map.clear()
+    st.ws_errors.clear()
+    st.ws_error_map.clear()
+    st.ws_xml_buffers.clear()
+    st.ws_xml_buffer_map.clear()
+    st.ws_readers.clear()
+    st.ws_reader_map.clear()
+    st.ws_writers.clear()
+    st.ws_writer_map.clear()
+    st.ws_messages.clear()
+    st.ws_message_map.clear()
+    st.ws_channels.clear()
+    st.ws_channel_map.clear()
+    st.ws_listeners.clear()
+    st.ws_listener_map.clear()
+    st.ws_proxies.clear()
+    st.ws_proxy_map.clear()
+
+    if st.static_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_page_va, st.static_page_len)).is_ok()
+        st.static_page_va = 0u64
+        st.static_page_len = 0u64
+    }
+    if st.snmp_scratch_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.snmp_scratch_va, st.snmp_scratch_len)).is_ok()
+        st.snmp_scratch_va = 0u64
+        st.snmp_scratch_len = 0u64
+    }
+    if st.ws_dict_page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.ws_dict_page_va, st.ws_dict_page_len)).is_ok()
+        st.ws_dict_page_va = 0u64
+        st.ws_dict_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Tear down `NetRas4State`, also unbinding any active host HTTP listeners and
+/// closing any open TCP transports via `NetRas4Host`. Idempotent.
+pub fn NetRas4State.destroy_with_host(
+    mut st: NetRas4State,
+) needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if st.destroyed { return }
+    let handles: Vec<u64> = []
+    for i in 0u64..st.http_queues.len() {
+        if st.http_queues[i].live {
+            handles.push(st.http_queues[i].handle)
+        }
+    }
+    for h in handles {
+        let _ = http_close_request_queue(mut st, h)
+    }
+    let keys: Vec<str> = []
+    for k in st.http_listener_refs.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        NetRas4Host.http_listener_unbind(k)
+    }
+    st.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Shared COM object allocation & reference counting (`qmgrprxy` / `netcfgx`)
+// ---------------------------------------------------------------------------
+
+priv fn com_alloc_obj(
+    mut st: NetRas4State,
+    group: u8,
+    tracked: bool,
+    kind: ComKind,
+    data_id: u32,
+    ifaces: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ifaces.len() == 0u64 { return 0u64 }
+    let base_va = state_heap_alloc_zero(mut st, ifaces.len() * 8u64)
+    if base_va == 0u64 { return 0u64 }
+    let obj_id = low_u32(st.com_objs.len())
+    for k in 0u64..ifaces.len() {
+        let iface_idx = ifaces[k]
+        let vtbl_va = st.vtbls[iface_idx]
+        let _ = guest_wr_u64(base_va + k * 8u64, vtbl_va)
+        st.com_iface_map.insert(base_va + k * 8u64, ComObjRef { obj_id, iface_id: low_u16(iface_idx) })
+    }
+    st.com_objs.push(ComObjSlot {
+        live: true
+        refs: 1u32
+        group
+        tracked
+        kind
+        data_id
+        base_va
+        iface_count: low_u8(ifaces.len())
+    })
+    if tracked {
+        if group == COM_GRP_QMGR { st.qmgr_active += 1u32 } else { st.netcfg_active += 1u32 }
+    }
+    base_va
+}
+
+priv fn com_resolve(st: NetRas4State, this_va: u64) -> Option<ComObjRef> {
+    if this_va == 0u64 { return .None }
+    let .Some(r) = st.com_iface_map.lookup(this_va) else { return .None }
+    let idx = r.obj_id.to_u64()
+    if idx >= st.com_objs.len() || !st.com_objs[idx].live { return .None }
+    .Some(r)
+}
+
+priv fn com_add_ref(mut st: NetRas4State, this_va: u64) -> u32 {
+    let .Some(r) = com_resolve(st, this_va) else { return 0u32 }
+    let idx = r.obj_id.to_u64()
+    st.com_objs[idx].refs += 1u32
+    st.com_objs[idx].refs
+}
+
+priv fn com_release(
+    mut st: NetRas4State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = com_resolve(st, this_va) else { return 0u32 }
+    let idx = r.obj_id.to_u64()
+    let prev = st.com_objs[idx].refs
+    if prev > 1u32 {
+        st.com_objs[idx].refs = prev - 1u32
+        return prev - 1u32
+    }
+    let slot = st.com_objs[idx]
+    st.com_objs[idx].live = false
+    st.com_objs[idx].refs = 0u32
+    for k in 0u64..slot.iface_count.to_u64() {
+        let _ = st.com_iface_map.remove(slot.base_va + k * 8u64)
+    }
+    state_heap_free(mut st, slot.base_va)
+    if slot.tracked {
+        if slot.group == COM_GRP_QMGR {
+            if st.qmgr_active > 0u32 { st.qmgr_active -= 1u32 }
+        } else if st.netcfg_active > 0u32 {
+            st.netcfg_active -= 1u32
+        }
+    }
+    let did = slot.data_id.to_u64()
+    match slot.kind {
+        .NcComp => {
+            if did < st.nc_comps.len() { st.nc_comps[did].live = false }
+        }
+        .NcEnum => {
+            if did < st.nc_enums.len() {
+                st.nc_enums[did].live = false
+                st.nc_enums[did].items.clear()
+            }
+        }
+        .NetCfg => {
+            if did < st.nc_objs.len() {
+                st.nc_objs[did].live = false
+                st.nc_objs[did].components.clear()
+                st.nc_objs[did].write_lock_client = .None
+            }
+        }
+        _ => {}
+    }
+    0u32
+}
+
+priv fn com_qi(
+    mut st: NetRas4State,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(r) = com_resolve(st, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
+    let slot = st.com_objs[r.obj_id.to_u64()]
+    let unk = iid_iunknown()
+    let target_va: u64 = match slot.kind {
+        .PsFb => {
+            if iid == unk || iid == iid_ips_factory_buffer() { slot.base_va } else { 0u64 }
+        }
+        .PsCf | .NcCf => {
+            if iid == unk || iid == iid_iclass_factory() { slot.base_va } else { 0u64 }
+        }
+        .NcComp => {
+            if iid == unk || iid == iid_inetcfg_component() { slot.base_va } else { 0u64 }
+        }
+        .NcEnum => {
+            if iid == unk || iid == iid_ienum_netcfg_component() { slot.base_va } else { 0u64 }
+        }
+        .NetCfg => {
+            if iid == unk || iid == iid_inetcfg() {
+                slot.base_va
+            } else if iid == iid_inetcfg_lock() {
+                slot.base_va + 8u64
+            } else {
+                0u64
+            }
+        }
+        .Dead => 0u64
+    }
+    if target_va == 0u64 { return E_NOINTERFACE }
+    st.com_objs[r.obj_id.to_u64()].refs += 1u32
+    let _ = guest_wr_u64(ppv_va, target_va)
+    S_OK
+}

@@ -1,0 +1,1381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/webservices.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/webservices/ and include/webservices.h).
+// Copyright 2015-2017 Hans Leidekker for CodeWeavers, and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `webservices.dll` `WS_XML_BUFFER`, `WS_XML_READER` (with guest-heap
+/// materialized `WS_XML_NODE` trees freed on cursor movement/free/destroy), and
+/// `WS_XML_WRITER` (with guest-heap-backed `WS_BYTES` / `WS_BUFFERS` views).
+namespace win32_t3_net_ras_4
+
+priv const WS_RDR_PROP_MAX_DEPTH: u32 = 0u32
+priv const WS_RDR_PROP_ALLOW_FRAG: u32 = 1u32
+priv const WS_RDR_PROP_MAX_ATTRS: u32 = 2u32
+priv const WS_RDR_PROP_CHARSET: u32 = 4u32
+priv const WS_RDR_PROP_IN_ATTR: u32 = 9u32
+
+priv const WS_WTR_PROP_MAX_DEPTH: u32 = 0u32
+priv const WS_WTR_PROP_ALLOW_FRAG: u32 = 1u32
+priv const WS_WTR_PROP_WRITE_DECL: u32 = 3u32
+priv const WS_WTR_PROP_CHARSET: u32 = 6u32
+priv const WS_WTR_PROP_BUFFERS: u32 = 7u32
+priv const WS_WTR_PROP_BYTES: u32 = 9u32
+priv const WS_WTR_PROP_IN_ATTR: u32 = 10u32
+priv const WS_WTR_PROP_BYTES_WRITTEN: u32 = 15u32
+
+// ---------------------------------------------------------------------------
+// WS_XML_BUFFER
+// ---------------------------------------------------------------------------
+
+priv fn ws_create_xml_buffer(
+    mut st: NetRas4State,
+    heap_h: u64,
+    out_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if heap_h == 0u64 || out_buf == 0u64 { return E_INVALIDARG }
+    if !st.ws_heap_map.contains(heap_h) { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_xml_buffers.len()
+    st.ws_xml_buffers.push(WsXmlBufferObj { live: true, heap_handle: heap_h, bytes: [] })
+    st.ws_xml_buffer_map.insert(h, idx)
+    let _ = guest_wr_u64(out_buf, h)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// WS_XML_READER & guest-heap node materialization
+// ---------------------------------------------------------------------------
+
+priv fn ws_rdr_clear_mat(mut st: NetRas4State, ridx: u64) needs { port_guest_mem.GuestMemSys } {
+    let allocs = st.ws_readers[ridx].mat_allocs.clone()
+    st.ws_readers[ridx].mat_allocs.clear()
+    st.ws_readers[ridx].mat_root_va = 0u64
+    for p in allocs { state_heap_free(mut st, p) }
+}
+
+priv fn ws_rdr_cur_kind(st: NetRas4State, ridx: u64) -> u32 {
+    let c = st.ws_readers[ridx].cursor
+    if c < st.ws_readers[ridx].events.len() { st.ws_readers[ridx].events[c].kind } else { WS_XML_NODE_TYPE_EOF }
+}
+
+priv fn ws_rdr_cur_text(st: NetRas4State, ridx: u64) -> Option<str> {
+    let c = st.ws_readers[ridx].cursor
+    if c >= st.ws_readers[ridx].events.len() { return .None }
+    if st.ws_readers[ridx].in_attribute is .Some(ai) {
+        if st.ws_readers[ridx].events[c].kind == WS_XML_NODE_TYPE_ELEMENT
+            && ai < st.ws_readers[ridx].events[c].attrs.len()
+        {
+            return .Some(st.ws_readers[ridx].events[c].attrs[ai].value.clone())
+        }
+        return .None
+    }
+    if st.ws_readers[ridx].events[c].kind == WS_XML_NODE_TYPE_TEXT {
+        return .Some(st.ws_readers[ridx].events[c].text.clone())
+    }
+    .None
+}
+
+priv fn ws_mat_alloc(
+    mut st: NetRas4State,
+    mut track: Vec<u64>,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = state_heap_alloc_zero(mut st, size)
+    if p != 0u64 { track.push(p) }
+    p
+}
+
+priv fn ws_mat_str_bytes(
+    mut st: NetRas4State,
+    mut track: Vec<u64>,
+    s: str,
+) -> (u64, u32) needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { return (0u64, 0u32) }
+    let p = ws_mat_alloc(mut st, mut track, s.len())
+    if p == 0u64 { return (0u64, 0u32) }
+    let raw = std.bytes.of_str(s)
+    let _ = guest_write_bytes(p, raw.view_of())
+    (p, low_u32(s.len()))
+}
+
+priv fn ws_mat_xml_string(
+    mut st: NetRas4State,
+    mut track: Vec<u64>,
+    s: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (bp, bl) = ws_mat_str_bytes(mut st, mut track, s)
+    let p = ws_mat_alloc(mut st, mut track, WS_XML_STRING_SIZE)
+    if p != 0u64 { ws_wr_xml_string(p, bl, bp, 0u64, 0u32) }
+    p
+}
+
+priv fn ws_rdr_materialize(mut st: NetRas4State, ridx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.ws_readers[ridx].mat_root_va != 0u64 { return st.ws_readers[ridx].mat_root_va }
+    let c = st.ws_readers[ridx].cursor
+    let ev = if c < st.ws_readers[ridx].events.len() {
+        ws_clone_event(st.ws_readers[ridx].events[c])
+    } else {
+        ws_simple_event(WS_XML_NODE_TYPE_EOF)
+    }
+    let track: Vec<u64> = []
+    let root: u64 = 0u64
+    if ev.kind == WS_XML_NODE_TYPE_TEXT {
+        let (bp, bl) = ws_mat_str_bytes(mut st, mut track, ev.text)
+        let ut = ws_mat_alloc(mut st, mut track, 40u64)
+        if ut != 0u64 {
+            let _ = guest_wr_u32(ut, 1u32)
+            ws_wr_xml_string(ut + 8u64, bl, bp, 0u64, 0u32)
+        }
+        let tn = ws_mat_alloc(mut st, mut track, 16u64)
+        if tn != 0u64 {
+            let _ = guest_wr_u32(tn, WS_XML_NODE_TYPE_TEXT)
+            let _ = guest_wr_u64(tn + 8u64, ut)
+        }
+        root = tn
+    } else if ev.kind == WS_XML_NODE_TYPE_COMMENT {
+        let (bp, bl) = ws_mat_str_bytes(mut st, mut track, ev.text)
+        let cn = ws_mat_alloc(mut st, mut track, 40u64)
+        if cn != 0u64 {
+            let _ = guest_wr_u32(cn, WS_XML_NODE_TYPE_COMMENT)
+            ws_wr_xml_string(cn + 8u64, bl, bp, 0u64, 0u32)
+        }
+        root = cn
+    } else if ev.kind == WS_XML_NODE_TYPE_ELEMENT {
+        let pfx = ws_mat_xml_string(mut st, mut track, ev.prefix)
+        let loc = ws_mat_xml_string(mut st, mut track, ev.local_name)
+        let ns = ws_mat_xml_string(mut st, mut track, ev.ns)
+        let ac = ev.attrs.len()
+        let arr_va: u64 = if ac > 0u64 { ws_mat_alloc(mut st, mut track, ac * 8u64) } else { 0u64 }
+        for i in 0u64..ac {
+            let ap = ws_mat_xml_string(mut st, mut track, ev.attrs[i].prefix)
+            let al = ws_mat_xml_string(mut st, mut track, ev.attrs[i].local_name)
+            let an = ws_mat_xml_string(mut st, mut track, ev.attrs[i].ns)
+            let (vp, vl) = ws_mat_str_bytes(mut st, mut track, ev.attrs[i].value)
+            let ut = ws_mat_alloc(mut st, mut track, 40u64)
+            if ut != 0u64 {
+                let _ = guest_wr_u32(ut, 1u32)
+                ws_wr_xml_string(ut + 8u64, vl, vp, 0u64, 0u32)
+            }
+            let av = ws_mat_alloc(mut st, mut track, 40u64)
+            if av != 0u64 {
+                let _ = guest_wr_u8(av, if ev.attrs[i].single_quote { 1u8 } else { 0u8 })
+                let _ = guest_wr_u8(av + 1u64, if ev.attrs[i].is_xmlns { 1u8 } else { 0u8 })
+                let _ = guest_wr_u64(av + 8u64, ap)
+                let _ = guest_wr_u64(av + 16u64, al)
+                let _ = guest_wr_u64(av + 24u64, an)
+                let _ = guest_wr_u64(av + 32u64, ut)
+            }
+            if arr_va != 0u64 { let _ = guest_wr_u64(arr_va + i * 8u64, av) }
+        }
+        let en = ws_mat_alloc(mut st, mut track, 56u64)
+        if en != 0u64 {
+            let _ = guest_wr_u32(en, WS_XML_NODE_TYPE_ELEMENT)
+            let _ = guest_wr_u64(en + 8u64, pfx)
+            let _ = guest_wr_u64(en + 16u64, loc)
+            let _ = guest_wr_u64(en + 24u64, ns)
+            let _ = guest_wr_u32(en + 32u64, low_u32(ac))
+            let _ = guest_wr_u64(en + 40u64, arr_va)
+            let _ = guest_wr_i32(en + 48u64, if ev.is_empty { WIN32_TRUE } else { WIN32_FALSE })
+        }
+        root = en
+    } else {
+        let sn = ws_mat_alloc(mut st, mut track, 4u64)
+        if sn != 0u64 { let _ = guest_wr_u32(sn, ev.kind) }
+        root = sn
+    }
+    st.ws_readers[ridx].mat_allocs = move track
+    st.ws_readers[ridx].mat_root_va = root
+    root
+}
+
+priv fn ws_create_reader(
+    mut st: NetRas4State,
+    props: u64,
+    prop_cnt: u32,
+    out_rdr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_rdr == 0u64 || (prop_cnt > 0u32 && props == 0u64) { return E_INVALIDARG }
+    let max_depth = 32u32
+    let allow_frag = WIN32_FALSE
+    for i in 0u64..prop_cnt.to_u64() {
+        let p = props + i * WS_PROPERTY_SIZE
+        let pid = guest_rd_u32(p) ?? 0u32
+        let pval = guest_rd_u64(p + 8u64) ?? 0u64
+        let psz = guest_rd_u32(p + 16u64) ?? 0u32
+        if pval == 0u64 { return E_INVALIDARG }
+        if pid == WS_RDR_PROP_MAX_DEPTH && psz == 4u32 { max_depth = guest_rd_u32(pval) ?? 32u32 }
+        else if pid == WS_RDR_PROP_ALLOW_FRAG && psz == 4u32 { allow_frag = (guest_rd_u32(pval) ?? 0u32).cast_signed() }
+    }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_readers.len()
+    st.ws_readers.push(WsReaderObj {
+        live: true
+        charset: 1u32
+        max_depth
+        allow_fragment: allow_frag
+        events: [ws_simple_event(WS_XML_NODE_TYPE_BOF), ws_simple_event(WS_XML_NODE_TYPE_EOF)]
+        cursor: 0u64
+        in_attribute: .None
+        read_char_offset: 0u64
+        bound_buffer: .None
+        mat_root_va: 0u64
+        mat_allocs: []
+    })
+    st.ws_reader_map.insert(h, idx)
+    let _ = guest_wr_u64(out_rdr, h)
+    S_OK
+}
+
+priv fn ws_free_reader(mut st: NetRas4State, h: u64) needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return }
+    if st.ws_reader_map.remove(h) is .Some(ri) {
+        st.ws_readers[ri].live = false
+        st.ws_readers[ri].events.clear()
+        ws_rdr_clear_mat(mut st, ri)
+    }
+}
+
+priv fn ws_set_input(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    enc_va: u64,
+    inp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || enc_va == 0u64 || inp_va == 0u64 { return E_INVALIDARG }
+    let enc_type = guest_rd_u32(enc_va) ?? 0u32
+    let enc_cs = guest_rd_u32(enc_va + 4u64) ?? 0u32
+    let inp_type = guest_rd_u32(inp_va) ?? 0u32
+    let data_va = guest_rd_u64(inp_va + 8u64) ?? 0u64
+    let data_sz = (guest_rd_u32(inp_va + 16u64) ?? 0u32).to_u64()
+    if inp_type != 1u32 { return E_NOTIMPL }
+    let raw: Vec<u8> = if data_sz > 0u64 {
+        if data_va == 0u64 || data_sz > MAX_GUEST_BLOB_BYTES { return E_INVALIDARG }
+        guest_read_vec(data_va, data_sz) ?? []
+    } else {
+        []
+    }
+    let charset = if enc_type == 1u32 { enc_cs } else { 1u32 }
+    let .Some(text) = ws_decode_xml_bytes(raw.view_of(), charset) else { return WS_E_INVALID_FORMAT }
+    let .Some(events) = ws_parse_xml_events(text) else { return WS_E_INVALID_FORMAT }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    ws_rdr_clear_mat(mut st, ri)
+    st.ws_readers[ri].charset = if charset == 0u32 { 1u32 } else { charset }
+    st.ws_readers[ri].events = move events
+    st.ws_readers[ri].cursor = 0u64
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    st.ws_readers[ri].bound_buffer = .None
+    S_OK
+}
+
+priv fn ws_set_input_to_buffer(mut st: NetRas4State, rdr_h: u64, buf_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || buf_h == 0u64 { return E_INVALIDARG }
+    let .Some(bi) = st.ws_xml_buffer_map.lookup(buf_h) else { return E_INVALIDARG }
+    let raw = st.ws_xml_buffers[bi].bytes.clone()
+    let .Some(text) = ws_decode_xml_bytes(raw.view_of(), 0u32) else { return WS_E_INVALID_FORMAT }
+    let .Some(events) = ws_parse_xml_events(text) else { return WS_E_INVALID_FORMAT }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    ws_rdr_clear_mat(mut st, ri)
+    st.ws_readers[ri].events = move events
+    st.ws_readers[ri].cursor = 0u64
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    st.ws_readers[ri].bound_buffer = .Some(buf_h)
+    S_OK
+}
+
+priv fn ws_get_reader_prop(
+    st: NetRas4State,
+    rdr_h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || val_va == 0u64 || val_sz != 4u32 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    match id {
+        0u32 => { let _ = guest_wr_u32(val_va, st.ws_readers[ri].max_depth); S_OK }
+        1u32 => { let _ = guest_wr_i32(val_va, st.ws_readers[ri].allow_fragment); S_OK }
+        2u32 => { let _ = guest_wr_u32(val_va, 128u32); S_OK }
+        4u32 => { let _ = guest_wr_u32(val_va, st.ws_readers[ri].charset); S_OK }
+        9u32 => {
+            let _ = guest_wr_i32(val_va, if st.ws_readers[ri].in_attribute.is_some() { WIN32_TRUE } else { WIN32_FALSE })
+            S_OK
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn ws_get_reader_node(mut st: NetRas4State, rdr_h: u64, out_node: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || out_node == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let ptr = ws_rdr_materialize(mut st, ri)
+    let _ = guest_wr_u64(out_node, ptr)
+    S_OK
+}
+
+priv fn ws_read_node(mut st: NetRas4State, rdr_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    if st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() {
+        st.ws_readers[ri].cursor += 1u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    S_OK
+}
+
+priv fn ws_rdr_skip_ws_text(mut st: NetRas4State, ri: u64) needs { port_guest_mem.GuestMemSys } {
+    while st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() {
+        let c = st.ws_readers[ri].cursor
+        if st.ws_readers[ri].events[c].kind == WS_XML_NODE_TYPE_TEXT
+            && st.ws_readers[ri].events[c].text.trim().is_empty()
+        {
+            st.ws_readers[ri].cursor += 1u64
+            ws_rdr_clear_mat(mut st, ri)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ws_read_start_element(mut st: NetRas4State, rdr_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    if ws_rdr_cur_kind(st, ri) == WS_XML_NODE_TYPE_BOF && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() {
+        st.ws_readers[ri].cursor += 1u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    if ws_rdr_cur_kind(st, ri) != WS_XML_NODE_TYPE_ELEMENT { return WS_E_INVALID_FORMAT }
+    if st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() { st.ws_readers[ri].cursor += 1u64 }
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    ws_rdr_clear_mat(mut st, ri)
+    S_OK
+}
+
+priv fn ws_read_end_element(mut st: NetRas4State, rdr_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    ws_rdr_skip_ws_text(mut st, ri)
+    if ws_rdr_cur_kind(st, ri) != WS_XML_NODE_TYPE_END_ELEMENT { return WS_E_INVALID_FORMAT }
+    if st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() { st.ws_readers[ri].cursor += 1u64 }
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    ws_rdr_clear_mat(mut st, ri)
+    S_OK
+}
+
+priv fn ws_read_to_start_element(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    loc_va: u64,
+    ns_va: u64,
+    found_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let want_n = ws_read_xml_string(loc_va)
+    let want_ns = ws_read_xml_string(ns_va)
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    if ws_rdr_cur_kind(st, ri) == WS_XML_NODE_TYPE_BOF && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() {
+        st.ws_readers[ri].cursor += 1u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    ws_rdr_skip_ws_text(mut st, ri)
+    let c = st.ws_readers[ri].cursor
+    let matched = if c < st.ws_readers[ri].events.len() && st.ws_readers[ri].events[c].kind == WS_XML_NODE_TYPE_ELEMENT {
+        let ok_n = match want_n { .Some(w) => w == st.ws_readers[ri].events[c].local_name, .None => true }
+        let ok_ns = match want_ns { .Some(w) => w == st.ws_readers[ri].events[c].ns, .None => true }
+        ok_n && ok_ns
+    } else {
+        false
+    }
+    if found_va != 0u64 {
+        let _ = guest_wr_i32(found_va, if matched { WIN32_TRUE } else { WIN32_FALSE })
+        S_OK
+    } else if matched {
+        S_OK
+    } else {
+        WS_E_INVALID_FORMAT
+    }
+}
+
+priv fn ws_skip_node(mut st: NetRas4State, rdr_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    if ws_rdr_cur_kind(st, ri) == WS_XML_NODE_TYPE_ELEMENT {
+        let depth: u64 = 1u64
+        while depth > 0u64 && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() {
+            st.ws_readers[ri].cursor += 1u64
+            let k = ws_rdr_cur_kind(st, ri)
+            if k == WS_XML_NODE_TYPE_ELEMENT { depth += 1u64 }
+            else if k == WS_XML_NODE_TYPE_END_ELEMENT { depth -= 1u64 }
+        }
+    }
+    if st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() { st.ws_readers[ri].cursor += 1u64 }
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    ws_rdr_clear_mat(mut st, ri)
+    S_OK
+}
+
+priv fn ws_move_reader(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    move_to: u32,
+    found_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let n = st.ws_readers[ri].events.len()
+    let last = sat_sub64(n, 1u64)
+    let ok = true
+    match move_to {
+        9u32 => st.ws_readers[ri].cursor = 0u64
+        10u32 => st.ws_readers[ri].cursor = last
+        8u32 => st.ws_readers[ri].cursor = min64(1u64, last)
+        0u32 => {
+            ok = false
+            for i in 0u64..n {
+                if st.ws_readers[ri].events[i].kind == WS_XML_NODE_TYPE_ELEMENT {
+                    st.ws_readers[ri].cursor = i
+                    ok = true
+                    break
+                }
+            }
+        }
+        6u32 | 11u32 => {
+            if st.ws_readers[ri].cursor + 1u64 < n { st.ws_readers[ri].cursor += 1u64 } else { ok = false }
+        }
+        7u32 => {
+            if st.ws_readers[ri].cursor > 0u64 { st.ws_readers[ri].cursor -= 1u64 } else { ok = false }
+        }
+        1u32 | 3u32 => {
+            ok = false
+            let idx = st.ws_readers[ri].cursor + 1u64
+            while idx < n {
+                if st.ws_readers[ri].events[idx].kind == WS_XML_NODE_TYPE_ELEMENT {
+                    st.ws_readers[ri].cursor = idx
+                    ok = true
+                    break
+                }
+                idx += 1u64
+            }
+        }
+        4u32 => {
+            ok = false
+            let idx = st.ws_readers[ri].cursor
+            while idx < n {
+                if st.ws_readers[ri].events[idx].kind == WS_XML_NODE_TYPE_END_ELEMENT {
+                    st.ws_readers[ri].cursor = idx
+                    ok = true
+                    break
+                }
+                idx += 1u64
+            }
+        }
+        2u32 | 5u32 => {
+            ok = false
+            let idx = st.ws_readers[ri].cursor
+            while idx > 0u64 {
+                idx -= 1u64
+                if st.ws_readers[ri].events[idx].kind == WS_XML_NODE_TYPE_ELEMENT {
+                    st.ws_readers[ri].cursor = idx
+                    ok = true
+                    break
+                }
+            }
+        }
+        _ => return E_INVALIDARG
+    }
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    ws_rdr_clear_mat(mut st, ri)
+    if found_va != 0u64 {
+        let _ = guest_wr_i32(found_va, if ok { WIN32_TRUE } else { WIN32_FALSE })
+        S_OK
+    } else if ok {
+        S_OK
+    } else {
+        WS_E_INVALID_FORMAT
+    }
+}
+
+priv fn ws_find_attribute(
+    st: NetRas4State,
+    rdr_h: u64,
+    loc_va: u64,
+    ns_va: u64,
+    required: i32,
+    out_idx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || out_idx == 0u64 { return E_INVALIDARG }
+    let want_n = ws_read_xml_string(loc_va)
+    let want_ns = ws_read_xml_string(ns_va)
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let c = st.ws_readers[ri].cursor
+    if c < st.ws_readers[ri].events.len() && st.ws_readers[ri].events[c].kind == WS_XML_NODE_TYPE_ELEMENT {
+        for i in 0u64..st.ws_readers[ri].events[c].attrs.len() {
+            if st.ws_readers[ri].events[c].attrs[i].is_xmlns { continue }
+            let ok_n = match want_n { .Some(w) => w == st.ws_readers[ri].events[c].attrs[i].local_name, .None => true }
+            let ok_ns = match want_ns { .Some(w) => w == st.ws_readers[ri].events[c].attrs[i].ns, .None => true }
+            if ok_n && ok_ns {
+                let _ = guest_wr_u32(out_idx, low_u32(i))
+                return S_OK
+            }
+        }
+    }
+    if required != 0i32 { WS_E_INVALID_FORMAT } else { S_FALSE }
+}
+
+priv fn ws_read_start_attribute(mut st: NetRas4State, rdr_h: u64, aidx: u32) -> i32 {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let c = st.ws_readers[ri].cursor
+    if c < st.ws_readers[ri].events.len()
+        && st.ws_readers[ri].events[c].kind == WS_XML_NODE_TYPE_ELEMENT
+        && aidx.to_u64() < st.ws_readers[ri].events[c].attrs.len()
+    {
+        st.ws_readers[ri].in_attribute = .Some(aidx.to_u64())
+        st.ws_readers[ri].read_char_offset = 0u64
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+priv fn ws_read_end_attribute(mut st: NetRas4State, rdr_h: u64) -> i32 {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    S_OK
+}
+
+priv fn ws_read_chars_utf8(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    bytes: u64,
+    max_cnt: u32,
+    out_cnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || out_cnt == 0u64 || (max_cnt > 0u32 && bytes == 0u64) { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let .Some(text) = ws_rdr_cur_text(st, ri) else {
+        let _ = guest_wr_u32(out_cnt, 0u32)
+        return S_OK
+    }
+    let off = st.ws_readers[ri].read_char_offset
+    let rem = sat_sub64(text.len(), off)
+    let take = min64(rem, max_cnt.to_u64())
+    if take > 0u64 {
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        for i in 0u64..take { chunk.push(text.byte(off + i)) }
+        let _ = guest_write_bytes(bytes, chunk.view_of())
+    }
+    st.ws_readers[ri].read_char_offset = off + take
+    if st.ws_readers[ri].read_char_offset >= text.len()
+        && st.ws_readers[ri].in_attribute.is_none()
+        && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len()
+    {
+        st.ws_readers[ri].cursor += 1u64
+        st.ws_readers[ri].read_char_offset = 0u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    let _ = guest_wr_u32(out_cnt, low_u32(take))
+    S_OK
+}
+
+priv fn ws_read_chars(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    chars: u64,
+    max_cnt: u32,
+    out_cnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || out_cnt == 0u64 || (max_cnt > 0u32 && chars == 0u64) { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let .Some(text) = ws_rdr_cur_text(st, ri) else {
+        let _ = guest_wr_u32(out_cnt, 0u32)
+        return S_OK
+    }
+    let raw = win32_rt_base.utf8_to_utf16le(text)
+    let total_units = raw.len() / 2u64
+    let off = st.ws_readers[ri].read_char_offset
+    let take = min64(sat_sub64(total_units, off), max_cnt.to_u64())
+    if take > 0u64 {
+        let chunk: Vec<u8> = Vec.with_capacity(take * 2u64)
+        for i in 0u64..(take * 2u64) { chunk.push(raw[off * 2u64 + i]) }
+        let _ = guest_write_bytes(chars, chunk.view_of())
+    }
+    st.ws_readers[ri].read_char_offset = off + take
+    if st.ws_readers[ri].read_char_offset >= total_units
+        && st.ws_readers[ri].in_attribute.is_none()
+        && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len()
+    {
+        st.ws_readers[ri].cursor += 1u64
+        st.ws_readers[ri].read_char_offset = 0u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    let _ = guest_wr_u32(out_cnt, low_u32(take))
+    S_OK
+}
+
+priv fn ws_read_bytes(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    bytes: u64,
+    max_cnt: u32,
+    out_cnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || out_cnt == 0u64 || (max_cnt > 0u32 && bytes == 0u64) { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let .Some(text) = ws_rdr_cur_text(st, ri) else {
+        let _ = guest_wr_u32(out_cnt, 0u32)
+        return S_OK
+    }
+    let .Some(dec) = ws_base64_decode(text) else { return WS_E_INVALID_FORMAT }
+    let off = st.ws_readers[ri].read_char_offset
+    let take = min64(sat_sub64(dec.len(), off), max_cnt.to_u64())
+    if take > 0u64 {
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        for i in 0u64..take { chunk.push(dec[off + i]) }
+        let _ = guest_write_bytes(bytes, chunk.view_of())
+    }
+    st.ws_readers[ri].read_char_offset = off + take
+    if st.ws_readers[ri].read_char_offset >= dec.len()
+        && st.ws_readers[ri].in_attribute.is_none()
+        && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len()
+    {
+        st.ws_readers[ri].cursor += 1u64
+        st.ws_readers[ri].read_char_offset = 0u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    let _ = guest_wr_u32(out_cnt, low_u32(take))
+    S_OK
+}
+
+priv fn ws_read_value(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    vtype: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let .Some(raw_text) = ws_rdr_cur_text(st, ri) else { return WS_E_INVALID_FORMAT }
+    let text = raw_text.trim()
+    let ok = match vtype {
+        0u32 if val_sz == 4u32 => {
+            if text == "true" || text == "1" { let _ = guest_wr_i32(val_va, WIN32_TRUE); S_OK }
+            else if text == "false" || text == "0" { let _ = guest_wr_i32(val_va, WIN32_FALSE); S_OK }
+            else { WS_E_INVALID_FORMAT }
+        }
+        1u32 if val_sz == 1u32 => match parse_i64_dec(text) {
+            .Some(v) if v >= -128i64 && v <= 127i64 => { let _ = guest_wr_u8(val_va, low_u8(v.cast_unsigned())); S_OK }
+            _ => WS_E_INVALID_FORMAT
+        }
+        2u32 if val_sz == 2u32 => match parse_i64_dec(text) {
+            .Some(v) if v >= -32768i64 && v <= 32767i64 => { let _ = guest_wr_u16(val_va, low_u16(v.cast_unsigned())); S_OK }
+            _ => WS_E_INVALID_FORMAT
+        }
+        3u32 if val_sz == 4u32 => match parse_i64_dec(text) {
+            .Some(v) if v >= -2147483648i64 && v <= 2147483647i64 => { let _ = guest_wr_u32(val_va, low_u32(v.cast_unsigned())); S_OK }
+            _ => WS_E_INVALID_FORMAT
+        }
+        4u32 if val_sz == 8u32 => match parse_i64_dec(text) {
+            .Some(v) => { let _ = guest_wr_u64(val_va, v.cast_unsigned()); S_OK }
+            .None => WS_E_INVALID_FORMAT
+        }
+        5u32 if val_sz == 1u32 => match parse_u64_dec(text) {
+            .Some(v) if v <= 255u64 => { let _ = guest_wr_u8(val_va, low_u8(v)); S_OK }
+            _ => WS_E_INVALID_FORMAT
+        }
+        6u32 if val_sz == 2u32 => match parse_u64_dec(text) {
+            .Some(v) if v <= 65535u64 => { let _ = guest_wr_u16(val_va, low_u16(v)); S_OK }
+            _ => WS_E_INVALID_FORMAT
+        }
+        7u32 if val_sz == 4u32 => match parse_u64_dec(text) {
+            .Some(v) if v <= 0xFFFF_FFFFu64 => { let _ = guest_wr_u32(val_va, low_u32(v)); S_OK }
+            _ => WS_E_INVALID_FORMAT
+        }
+        8u32 if val_sz == 8u32 => match parse_u64_dec(text) {
+            .Some(v) => { let _ = guest_wr_u64(val_va, v); S_OK }
+            .None => WS_E_INVALID_FORMAT
+        }
+        9u32 if val_sz == 4u32 => match try std.num.parse_f64(text) {
+            .Ok(v) => { let _ = guest_wr_u32(val_va, std.f32.to_bits(v.to_f32())); S_OK }
+            .Err(_) => WS_E_INVALID_FORMAT
+        }
+        10u32 if val_sz == 8u32 => match try std.num.parse_f64(text) {
+            .Ok(v) => { let _ = guest_wr_u64(val_va, std.f64.to_bits(v)); S_OK }
+            .Err(_) => WS_E_INVALID_FORMAT
+        }
+        _ => E_INVALIDARG
+    }
+    if ok == S_OK && st.ws_readers[ri].in_attribute.is_none()
+        && st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len()
+    {
+        st.ws_readers[ri].cursor += 1u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    ok
+}
+
+priv fn ws_get_reader_position(st: NetRas4State, rdr_h: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || pos_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let _ = guest_wr_u64(pos_va, st.ws_readers[ri].bound_buffer ?? 0u64)
+    let _ = guest_wr_u64(pos_va + 8u64, st.ws_readers[ri].cursor)
+    S_OK
+}
+
+priv fn ws_set_reader_position(mut st: NetRas4State, rdr_h: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || pos_va == 0u64 { return E_INVALIDARG }
+    let idx = guest_rd_u64(pos_va + 8u64) ?? 0u64
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    if idx >= st.ws_readers[ri].events.len() { return E_INVALIDARG }
+    st.ws_readers[ri].cursor = idx
+    st.ws_readers[ri].in_attribute = .None
+    st.ws_readers[ri].read_char_offset = 0u64
+    ws_rdr_clear_mat(mut st, ri)
+    S_OK
+}
+
+priv fn ws_fill_reader(st: NetRas4State, rdr_h: u64) -> i32 {
+    if rdr_h == 0u64 { return E_INVALIDARG }
+    if st.ws_reader_map.contains(rdr_h) { S_OK } else { E_INVALIDARG }
+}
+
+// ---------------------------------------------------------------------------
+// WS_XML_WRITER
+// ---------------------------------------------------------------------------
+
+priv fn ws_wtr_close_start_tag(mut st: NetRas4State, wi: u64) {
+    let n = st.ws_writers[wi].elem_stack.len()
+    if n > 0u64 && st.ws_writers[wi].elem_stack[n - 1u64].start_open {
+        st.ws_writers[wi].output.push(0x3Eu8)
+        st.ws_writers[wi].elem_stack[n - 1u64].start_open = false
+    }
+}
+
+priv fn ws_wtr_append_text(mut st: NetRas4State, wi: u64, text: str) {
+    if st.ws_writers[wi].in_attr_active {
+        st.ws_writers[wi].in_attr_val.push(text)
+    } else {
+        ws_wtr_close_start_tag(mut st, wi)
+        if st.ws_writers[wi].in_cdata {
+            ws_push_str_bytes(mut st.ws_writers[wi].output, text)
+        } else {
+            let esc = ws_xml_escape_text(text)
+            ws_push_str_bytes(mut st.ws_writers[wi].output, esc)
+        }
+    }
+}
+
+priv fn ws_wtr_sync_guest_out(mut st: NetRas4State, wi: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let len = st.ws_writers[wi].output.len()
+    if len == 0u64 { return 0u64 }
+    let va = st.ws_writers[wi].guest_out_va
+    let cap = st.ws_writers[wi].guest_out_cap
+    if va == 0u64 || cap < len {
+        let new_cap = max64(len, 256u64)
+        let np = state_heap_alloc_zero(mut st, new_cap)
+        if np == 0u64 { return 0u64 }
+        state_heap_free(mut st, va)
+        st.ws_writers[wi].guest_out_va = np
+        st.ws_writers[wi].guest_out_cap = new_cap
+        va = np
+    }
+    let _ = guest_write_bytes(va, st.ws_writers[wi].output.view_of())
+    va
+}
+
+priv fn ws_create_writer(
+    mut st: NetRas4State,
+    props: u64,
+    prop_cnt: u32,
+    out_wtr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_wtr == 0u64 || (prop_cnt > 0u32 && props == 0u64) { return E_INVALIDARG }
+    let max_depth = 32u32
+    let allow_frag = WIN32_FALSE
+    let write_decl = WIN32_FALSE
+    for i in 0u64..prop_cnt.to_u64() {
+        let p = props + i * WS_PROPERTY_SIZE
+        let pid = guest_rd_u32(p) ?? 0u32
+        let pval = guest_rd_u64(p + 8u64) ?? 0u64
+        let psz = guest_rd_u32(p + 16u64) ?? 0u32
+        if pval == 0u64 { return E_INVALIDARG }
+        if pid == WS_WTR_PROP_MAX_DEPTH && psz == 4u32 { max_depth = guest_rd_u32(pval) ?? 32u32 }
+        else if pid == WS_WTR_PROP_ALLOW_FRAG && psz == 4u32 { allow_frag = (guest_rd_u32(pval) ?? 0u32).cast_signed() }
+        else if pid == WS_WTR_PROP_WRITE_DECL && psz == 4u32 { write_decl = (guest_rd_u32(pval) ?? 0u32).cast_signed() }
+    }
+    let view_va = state_heap_alloc_zero(mut st, 16u64)
+    if view_va == 0u64 { return E_OUTOFMEMORY }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_writers.len()
+    st.ws_writers.push(WsWriterObj {
+        live: true
+        charset: 1u32
+        max_depth
+        allow_fragment: allow_frag
+        write_declaration: write_decl
+        output: []
+        guest_out_va: 0u64
+        guest_out_cap: 0u64
+        out_bytes_view_va: view_va
+        bound_buffer: .None
+        elem_stack: []
+        in_attr_active: false
+        in_attr_name: ""
+        in_attr_sq: false
+        in_attr_val: ""
+        in_cdata: false
+    })
+    st.ws_writer_map.insert(h, idx)
+    let _ = guest_wr_u64(out_wtr, h)
+    S_OK
+}
+
+priv fn ws_free_writer(mut st: NetRas4State, h: u64) needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 { return }
+    if st.ws_writer_map.remove(h) is .Some(wi) {
+        st.ws_writers[wi].live = false
+        st.ws_writers[wi].output.clear()
+        st.ws_writers[wi].elem_stack.clear()
+        state_heap_free(mut st, st.ws_writers[wi].guest_out_va)
+        state_heap_free(mut st, st.ws_writers[wi].out_bytes_view_va)
+        st.ws_writers[wi].guest_out_va = 0u64
+        st.ws_writers[wi].guest_out_cap = 0u64
+        st.ws_writers[wi].out_bytes_view_va = 0u64
+    }
+}
+
+priv fn ws_set_output(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    enc_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || enc_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let enc_type = guest_rd_u32(enc_va) ?? 0u32
+    let enc_cs = guest_rd_u32(enc_va + 4u64) ?? 0u32
+    if (guest_rd_u32(out_va) ?? 0u32) != 1u32 { return E_NOTIMPL }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    st.ws_writers[wi].charset = if enc_type == 1u32 && enc_cs != 0u32 { enc_cs } else { 1u32 }
+    st.ws_writers[wi].output.clear()
+    st.ws_writers[wi].elem_stack.clear()
+    st.ws_writers[wi].in_attr_active = false
+    st.ws_writers[wi].in_cdata = false
+    st.ws_writers[wi].bound_buffer = .None
+    if st.ws_writers[wi].write_declaration != 0i32 {
+        ws_push_str_bytes(mut st.ws_writers[wi].output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    }
+    S_OK
+}
+
+priv fn ws_set_output_to_buffer(mut st: NetRas4State, wtr_h: u64, buf_h: u64) -> i32 {
+    if wtr_h == 0u64 || buf_h == 0u64 { return E_INVALIDARG }
+    if !st.ws_xml_buffer_map.contains(buf_h) { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    st.ws_writers[wi].output.clear()
+    st.ws_writers[wi].elem_stack.clear()
+    st.ws_writers[wi].in_attr_active = false
+    st.ws_writers[wi].in_cdata = false
+    st.ws_writers[wi].bound_buffer = .Some(buf_h)
+    S_OK
+}
+
+priv fn ws_get_writer_prop(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    id: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    if id == WS_WTR_PROP_MAX_DEPTH && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_writers[wi].max_depth); return S_OK }
+    if id == WS_WTR_PROP_ALLOW_FRAG && val_sz == 4u32 { let _ = guest_wr_i32(val_va, st.ws_writers[wi].allow_fragment); return S_OK }
+    if id == WS_WTR_PROP_CHARSET && val_sz == 4u32 { let _ = guest_wr_u32(val_va, st.ws_writers[wi].charset); return S_OK }
+    if id == WS_WTR_PROP_IN_ATTR && val_sz == 4u32 {
+        let _ = guest_wr_i32(val_va, if st.ws_writers[wi].in_attr_active { WIN32_TRUE } else { WIN32_FALSE })
+        return S_OK
+    }
+    if id == WS_WTR_PROP_BYTES_WRITTEN && val_sz == 4u32 {
+        let _ = guest_wr_u32(val_va, low_u32(st.ws_writers[wi].output.len()))
+        return S_OK
+    }
+    if id == WS_WTR_PROP_BYTES && val_sz == 16u32 {
+        let len = st.ws_writers[wi].output.len()
+        let gva = ws_wtr_sync_guest_out(mut st, wi)
+        if len > 0u64 && gva == 0u64 { return E_OUTOFMEMORY }
+        ws_wr_string(val_va, low_u32(len), gva)
+        return S_OK
+    }
+    if id == WS_WTR_PROP_BUFFERS && val_sz == 16u32 {
+        let len = st.ws_writers[wi].output.len()
+        let gva = ws_wtr_sync_guest_out(mut st, wi)
+        if len > 0u64 && gva == 0u64 { return E_OUTOFMEMORY }
+        let view_va = st.ws_writers[wi].out_bytes_view_va
+        ws_wr_string(view_va, low_u32(len), gva)
+        ws_wr_string(val_va, if len == 0u64 { 0u32 } else { 1u32 }, if len == 0u64 { 0u64 } else { view_va })
+        return S_OK
+    }
+    E_INVALIDARG
+}
+
+priv fn ws_write_start_element_strs(mut st: NetRas4State, wi: u64, pfx: str, loc: str, ns_s: str) {
+    ws_wtr_close_start_tag(mut st, wi)
+    let sn = st.ws_writers[wi].elem_stack.len()
+    let ns_map = if sn > 0u64 { ws_clone_str_map(st.ws_writers[wi].elem_stack[sn - 1u64].ns_map) } else { Map.new() }
+    let tag = if pfx.is_empty() {
+        loc.clone()
+    } else {
+        let s = pfx.clone()
+        s.push(":")
+        s.push(loc)
+        move s
+    }
+    st.ws_writers[wi].output.push(0x3Cu8)
+    ws_push_str_bytes(mut st.ws_writers[wi].output, tag)
+    if !ns_s.is_empty() {
+        let cur = match ns_map.get_view(pfx) { .Some(v) => v == ns_s, .None => false }
+        if !cur {
+            if pfx.is_empty() {
+                ws_push_str_bytes(mut st.ws_writers[wi].output, " xmlns=\"")
+            } else {
+                ws_push_str_bytes(mut st.ws_writers[wi].output, " xmlns:")
+                ws_push_str_bytes(mut st.ws_writers[wi].output, pfx)
+                ws_push_str_bytes(mut st.ws_writers[wi].output, "=\"")
+            }
+            ws_push_str_bytes(mut st.ws_writers[wi].output, ws_xml_escape_attr(ns_s, false))
+            st.ws_writers[wi].output.push(0x22u8)
+            ns_map.insert(pfx.clone(), ns_s.clone())
+        }
+    }
+    st.ws_writers[wi].elem_stack.push(WsOpenElem { tag_name: move tag, start_open: true, ns_map: move ns_map })
+}
+
+priv fn ws_write_start_element(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    pfx_va: u64,
+    loc_va: u64,
+    ns_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || loc_va == 0u64 { return E_INVALIDARG }
+    let pfx = ws_read_xml_string(pfx_va) ?? ""
+    let .Some(loc) = ws_read_xml_string(loc_va) else { return E_INVALIDARG }
+    let ns_s = ws_read_xml_string(ns_va) ?? ""
+    if loc.is_empty() { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_write_start_element_strs(mut st, wi, pfx, loc, ns_s)
+    S_OK
+}
+
+priv fn ws_write_end_start_element(mut st: NetRas4State, wtr_h: u64) -> i32 {
+    if wtr_h == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_close_start_tag(mut st, wi)
+    S_OK
+}
+
+priv fn ws_wtr_sync_bound_buf(mut st: NetRas4State, wi: u64) {
+    if st.ws_writers[wi].bound_buffer is .Some(bh) {
+        if st.ws_xml_buffer_map.lookup(bh) is .Some(bi) {
+            let data = st.ws_writers[wi].output.clone()
+            st.ws_xml_buffers[bi].bytes = move data
+        }
+    }
+}
+
+priv fn ws_write_end_element(mut st: NetRas4State, wtr_h: u64) -> i32 {
+    if wtr_h == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    let .Ok(top) = (try st.ws_writers[wi].elem_stack.pop()) else { return WS_E_INVALID_OPERATION }
+    if top.start_open {
+        ws_push_str_bytes(mut st.ws_writers[wi].output, "/>")
+    } else {
+        ws_push_str_bytes(mut st.ws_writers[wi].output, "</")
+        ws_push_str_bytes(mut st.ws_writers[wi].output, top.tag_name)
+        st.ws_writers[wi].output.push(0x3Eu8)
+    }
+    if st.ws_writers[wi].elem_stack.is_empty() { ws_wtr_sync_bound_buf(mut st, wi) }
+    S_OK
+}
+
+priv fn ws_write_start_attribute(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    pfx_va: u64,
+    loc_va: u64,
+    sq: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || loc_va == 0u64 { return E_INVALIDARG }
+    let pfx = ws_read_xml_string(pfx_va) ?? ""
+    let .Some(loc) = ws_read_xml_string(loc_va) else { return E_INVALIDARG }
+    let name = if pfx.is_empty() { move loc } else { let s = move pfx; s.push(":"); s.push(loc); move s }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    let sn = st.ws_writers[wi].elem_stack.len()
+    if sn == 0u64 || !st.ws_writers[wi].elem_stack[sn - 1u64].start_open { return WS_E_INVALID_OPERATION }
+    st.ws_writers[wi].in_attr_active = true
+    st.ws_writers[wi].in_attr_name = move name
+    st.ws_writers[wi].in_attr_sq = sq != 0i32
+    st.ws_writers[wi].in_attr_val = ""
+    S_OK
+}
+
+priv fn ws_write_end_attribute(mut st: NetRas4State, wtr_h: u64) -> i32 {
+    if wtr_h == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    if !st.ws_writers[wi].in_attr_active { return WS_E_INVALID_OPERATION }
+    let name = st.ws_writers[wi].in_attr_name.clone()
+    let sq = st.ws_writers[wi].in_attr_sq
+    let val = st.ws_writers[wi].in_attr_val.clone()
+    st.ws_writers[wi].in_attr_active = false
+    st.ws_writers[wi].in_attr_name = ""
+    st.ws_writers[wi].in_attr_val = ""
+    let q = if sq { 0x27u8 } else { 0x22u8 }
+    st.ws_writers[wi].output.push(0x20u8)
+    ws_push_str_bytes(mut st.ws_writers[wi].output, name)
+    st.ws_writers[wi].output.push(0x3Du8)
+    st.ws_writers[wi].output.push(q)
+    ws_push_str_bytes(mut st.ws_writers[wi].output, ws_xml_escape_attr(val, sq))
+    st.ws_writers[wi].output.push(q)
+    S_OK
+}
+
+priv fn ws_write_xmlns_attribute(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    pfx_va: u64,
+    ns_va: u64,
+    sq: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || ns_va == 0u64 { return E_INVALIDARG }
+    let pfx = ws_read_xml_string(pfx_va) ?? ""
+    let .Some(ns_s) = ws_read_xml_string(ns_va) else { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    let sn = st.ws_writers[wi].elem_stack.len()
+    if sn == 0u64 || !st.ws_writers[wi].elem_stack[sn - 1u64].start_open { return WS_E_INVALID_OPERATION }
+    st.ws_writers[wi].elem_stack[sn - 1u64].ns_map.insert(pfx.clone(), ns_s.clone())
+    let is_sq = sq != 0i32
+    let q = if is_sq { 0x27u8 } else { 0x22u8 }
+    if pfx.is_empty() {
+        ws_push_str_bytes(mut st.ws_writers[wi].output, " xmlns=")
+    } else {
+        ws_push_str_bytes(mut st.ws_writers[wi].output, " xmlns:")
+        ws_push_str_bytes(mut st.ws_writers[wi].output, pfx)
+        st.ws_writers[wi].output.push(0x3Du8)
+    }
+    st.ws_writers[wi].output.push(q)
+    ws_push_str_bytes(mut st.ws_writers[wi].output, ws_xml_escape_attr(ns_s, is_sq))
+    st.ws_writers[wi].output.push(q)
+    S_OK
+}
+
+priv fn ws_write_chars_utf8(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    bytes: u64,
+    cnt: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || (cnt > 0u32 && bytes == 0u64) { return E_INVALIDARG }
+    let raw = if cnt > 0u32 { guest_read_vec(bytes, cnt.to_u64()) ?? [] } else { [] }
+    let .Ok(s) = (try std.text.from_utf8(raw)) else { return WS_E_INVALID_FORMAT }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_append_text(mut st, wi, s)
+    S_OK
+}
+
+priv fn ws_write_chars(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    chars: u64,
+    cnt: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || (cnt > 0u32 && chars == 0u64) { return E_INVALIDARG }
+    let .Some(s) = read_wide_len_strict(chars, cnt.to_u64()) else { return WS_E_INVALID_FORMAT }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_append_text(mut st, wi, s)
+    S_OK
+}
+
+priv fn ws_write_bytes(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    bytes: u64,
+    cnt: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || (cnt > 0u32 && bytes == 0u64) { return E_INVALIDARG }
+    let raw = if cnt > 0u32 { guest_read_vec(bytes, cnt.to_u64()) ?? [] } else { [] }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_append_text(mut st, wi, ws_base64_encode(raw.view_of()))
+    S_OK
+}
+
+priv fn ws_write_start_cdata(mut st: NetRas4State, wtr_h: u64) -> i32 {
+    if wtr_h == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_close_start_tag(mut st, wi)
+    ws_push_str_bytes(mut st.ws_writers[wi].output, "<![CDATA[")
+    st.ws_writers[wi].in_cdata = true
+    S_OK
+}
+
+priv fn ws_write_end_cdata(mut st: NetRas4State, wtr_h: u64) -> i32 {
+    if wtr_h == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_push_str_bytes(mut st.ws_writers[wi].output, "]]>")
+    st.ws_writers[wi].in_cdata = false
+    S_OK
+}
+
+priv fn ws_fmt_i64(v: i64) -> str { let s = ""; std.text.push_i64(mut s, v); move s }
+priv fn ws_fmt_u64(v: u64) -> str { let s = ""; std.text.push_u64(mut s, v); move s }
+
+priv fn ws_write_text(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    text_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if wtr_h == 0u64 || text_va == 0u64 { return E_INVALIDARG }
+    let ty = guest_rd_u32(text_va) ?? 0u32
+    let s = match ty {
+        1u32 => ws_read_xml_string(text_va + 8u64) ?? ""
+        2u32 => {
+            let ptr = guest_rd_u64(text_va + 8u64) ?? 0u64
+            let bcnt = (guest_rd_u32(text_va + 16u64) ?? 0u32).to_u64()
+            read_wide_len_lossy(ptr, bcnt / 2u64)
+        }
+        3u32 => {
+            let ptr = guest_rd_u64(text_va + 8u64) ?? 0u64
+            let len = guest_rd_u32(text_va + 16u64) ?? 0u32
+            return ws_write_bytes(mut st, wtr_h, ptr, len)
+        }
+        4u32 => if (guest_rd_u32(text_va + 4u64) ?? 0u32) != 0u32 { "true" } else { "false" }
+        5u32 => ws_fmt_i64((guest_rd_u32(text_va + 4u64) ?? 0u32).cast_signed().to_i64())
+        6u32 => ws_fmt_i64((guest_rd_u64(text_va + 8u64) ?? 0u64).cast_signed())
+        7u32 => ws_fmt_u64(guest_rd_u64(text_va + 8u64) ?? 0u64)
+        8u32 => std.text.show(std.f32.from_bits(guest_rd_u32(text_va + 4u64) ?? 0u32))
+        9u32 => std.text.show(std.f64.from_bits(guest_rd_u64(text_va + 8u64) ?? 0u64))
+        11u32 => match read_guid(text_va + 4u64) {
+            .Some(g) => format_guid_lower(g)
+            .None => return E_INVALIDARG
+        }
+        _ => return E_INVALIDARG
+    }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_append_text(mut st, wi, s)
+    S_OK
+}
+
+priv fn ws_write_value(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    vtype: u32,
+    val_va: u64,
+    val_sz: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if wtr_h == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let s = match vtype {
+        0u32 if val_sz == 4u32 => if (guest_rd_u32(val_va) ?? 0u32) != 0u32 { "true" } else { "false" }
+        1u32 if val_sz == 1u32 => ws_fmt_i64(u8_to_i64(guest_rd_u8(val_va) ?? 0u8))
+        2u32 if val_sz == 2u32 => ws_fmt_i64(u16_to_i64(guest_rd_u16(val_va) ?? 0u16))
+        3u32 if val_sz == 4u32 => ws_fmt_i64((guest_rd_u32(val_va) ?? 0u32).cast_signed().to_i64())
+        4u32 if val_sz == 8u32 => ws_fmt_i64((guest_rd_u64(val_va) ?? 0u64).cast_signed())
+        5u32 if val_sz == 1u32 => ws_fmt_u64((guest_rd_u8(val_va) ?? 0u8).to_u64())
+        6u32 if val_sz == 2u32 => ws_fmt_u64((guest_rd_u16(val_va) ?? 0u16).to_u64())
+        7u32 if val_sz == 4u32 => ws_fmt_u64((guest_rd_u32(val_va) ?? 0u32).to_u64())
+        8u32 if val_sz == 8u32 => ws_fmt_u64(guest_rd_u64(val_va) ?? 0u64)
+        9u32 if val_sz == 4u32 => std.text.show(std.f32.from_bits(guest_rd_u32(val_va) ?? 0u32))
+        10u32 if val_sz == 8u32 => std.text.show(std.f64.from_bits(guest_rd_u64(val_va) ?? 0u64))
+        14u32 if val_sz == 16u32 => match read_guid(val_va) {
+            .Some(g) => format_guid_lower(g)
+            .None => return E_INVALIDARG
+        }
+        _ => return E_INVALIDARG
+    }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_append_text(mut st, wi, s)
+    S_OK
+}
+
+priv fn ws_flush_writer(mut st: NetRas4State, wtr_h: u64) -> i32 {
+    if wtr_h == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_close_start_tag(mut st, wi)
+    ws_wtr_sync_bound_buf(mut st, wi)
+    S_OK
+}
+
+priv fn ws_write_xml_buffer_to_bytes(
+    mut st: NetRas4State,
+    buf_h: u64,
+    heap_h: u64,
+    out_bytes: u64,
+    out_cnt: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf_h == 0u64 || heap_h == 0u64 || out_bytes == 0u64 || out_cnt == 0u64 { return E_INVALIDARG }
+    let .Some(bi) = st.ws_xml_buffer_map.lookup(buf_h) else { return E_INVALIDARG }
+    let data = st.ws_xml_buffers[bi].bytes.clone()
+    let .Some(hi) = st.ws_heap_map.lookup(heap_h) else { return E_INVALIDARG }
+    let .Some(mem) = ws_heap_alloc_mem(mut st, hi, data.len()) else { return WS_E_QUOTA_EXCEEDED }
+    if !data.is_empty() { let _ = guest_write_bytes(mem, data.view_of()) }
+    let _ = guest_wr_u64(out_bytes, mem)
+    let _ = guest_wr_u32(out_cnt, low_u32(data.len()))
+    S_OK
+}
+
+priv fn ws_read_xml_buffer_from_bytes(
+    mut st: NetRas4State,
+    bytes: u64,
+    cnt: u32,
+    heap_h: u64,
+    out_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if heap_h == 0u64 || out_buf == 0u64 || (cnt > 0u32 && bytes == 0u64) { return E_INVALIDARG }
+    let raw = if cnt > 0u32 { guest_read_vec(bytes, cnt.to_u64()) ?? [] } else { [] }
+    if !st.ws_heap_map.contains(heap_h) { return E_INVALIDARG }
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_xml_buffers.len()
+    st.ws_xml_buffers.push(WsXmlBufferObj { live: true, heap_handle: heap_h, bytes: move raw })
+    st.ws_xml_buffer_map.insert(h, idx)
+    let _ = guest_wr_u64(out_buf, h)
+    S_OK
+}
+
+priv fn ws_write_xml_buffer(mut st: NetRas4State, wtr_h: u64, buf_h: u64) -> i32 {
+    if wtr_h == 0u64 || buf_h == 0u64 { return E_INVALIDARG }
+    let .Some(bi) = st.ws_xml_buffer_map.lookup(buf_h) else { return E_INVALIDARG }
+    let data = st.ws_xml_buffers[bi].bytes.clone()
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_close_start_tag(mut st, wi)
+    for b in data { st.ws_writers[wi].output.push(b) }
+    S_OK
+}
+
+priv fn ws_read_xml_buffer(
+    mut st: NetRas4State,
+    rdr_h: u64,
+    heap_h: u64,
+    out_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rdr_h == 0u64 || heap_h == 0u64 || out_buf == 0u64 { return E_INVALIDARG }
+    if !st.ws_heap_map.contains(heap_h) { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let ser = ws_serialize_events(st.ws_readers[ri].events.view_of())
+    let h = ws_alloc_handle(mut st)
+    let idx = st.ws_xml_buffers.len()
+    st.ws_xml_buffers.push(WsXmlBufferObj { live: true, heap_handle: heap_h, bytes: move ser })
+    st.ws_xml_buffer_map.insert(h, idx)
+    let _ = guest_wr_u64(out_buf, h)
+    S_OK
+}
+
+priv fn ws_copy_node(mut st: NetRas4State, wtr_h: u64, rdr_h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || rdr_h == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = st.ws_reader_map.lookup(rdr_h) else { return E_INVALIDARG }
+    let c = st.ws_readers[ri].cursor
+    let ev = if c < st.ws_readers[ri].events.len() {
+        ws_clone_event(st.ws_readers[ri].events[c])
+    } else {
+        ws_simple_event(WS_XML_NODE_TYPE_EOF)
+    }
+    if st.ws_readers[ri].cursor + 1u64 < st.ws_readers[ri].events.len() {
+        st.ws_readers[ri].cursor += 1u64
+        ws_rdr_clear_mat(mut st, ri)
+    }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    if ev.kind == WS_XML_NODE_TYPE_ELEMENT {
+        ws_wtr_close_start_tag(mut st, wi)
+        let tag = if ev.prefix.is_empty() { ev.local_name.clone() } else { let s = ev.prefix.clone(); s.push(":"); s.push(ev.local_name); move s }
+        st.ws_writers[wi].output.push(0x3Cu8)
+        ws_push_str_bytes(mut st.ws_writers[wi].output, tag)
+        for i in 0u64..ev.attrs.len() { ws_push_parsed_attr(mut st.ws_writers[wi].output, ev.attrs[i]) }
+        st.ws_writers[wi].elem_stack.push(WsOpenElem { tag_name: move tag, start_open: true, ns_map: Map.new() })
+    } else if ev.kind == WS_XML_NODE_TYPE_END_ELEMENT {
+        if (try st.ws_writers[wi].elem_stack.pop()) is .Ok(top) {
+            if top.start_open {
+                ws_push_str_bytes(mut st.ws_writers[wi].output, "/>")
+            } else {
+                ws_push_str_bytes(mut st.ws_writers[wi].output, "</")
+                ws_push_str_bytes(mut st.ws_writers[wi].output, top.tag_name)
+                st.ws_writers[wi].output.push(0x3Eu8)
+            }
+        }
+    } else if ev.kind == WS_XML_NODE_TYPE_TEXT {
+        ws_wtr_append_text(mut st, wi, ev.text)
+    } else if ev.kind == WS_XML_NODE_TYPE_COMMENT {
+        ws_wtr_close_start_tag(mut st, wi)
+        ws_push_str_bytes(mut st.ws_writers[wi].output, "<!--")
+        ws_push_str_bytes(mut st.ws_writers[wi].output, ev.text)
+        ws_push_str_bytes(mut st.ws_writers[wi].output, "-->")
+    }
+    S_OK
+}
+
+priv fn ws_get_writer_position(st: NetRas4State, wtr_h: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || pos_va == 0u64 { return E_INVALIDARG }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    let _ = guest_wr_u64(pos_va, st.ws_writers[wi].bound_buffer ?? 0u64)
+    let _ = guest_wr_u64(pos_va + 8u64, st.ws_writers[wi].output.len())
+    S_OK
+}
+
+priv fn ws_set_writer_position(mut st: NetRas4State, wtr_h: u64, pos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || pos_va == 0u64 { return E_INVALIDARG }
+    let target = guest_rd_u64(pos_va + 8u64) ?? 0u64
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    if target > st.ws_writers[wi].output.len() { return E_INVALIDARG }
+    while st.ws_writers[wi].output.len() > target {
+        let _ = (try st.ws_writers[wi].output.pop()).ok()
+    }
+    S_OK
+}
+
+priv fn ws_move_writer(found_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if found_va != 0u64 { let _ = guest_wr_i32(found_va, WIN32_FALSE) }
+    E_NOTIMPL
+}
+
+priv fn ws_write_node(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    node_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if wtr_h == 0u64 || node_va == 0u64 { return E_INVALIDARG }
+    let ty = guest_rd_u32(node_va) ?? 0u32
+    match ty {
+        1u32 => ws_write_start_element(
+            mut st, wtr_h,
+            guest_rd_u64(node_va + 8u64) ?? 0u64,
+            guest_rd_u64(node_va + 16u64) ?? 0u64,
+            guest_rd_u64(node_va + 24u64) ?? 0u64,
+        )
+        3u32 => ws_write_end_element(mut st, wtr_h)
+        2u32 => ws_write_text(mut st, wtr_h, guest_rd_u64(node_va + 8u64) ?? 0u64)
+        6u32 => ws_write_start_cdata(mut st, wtr_h)
+        7u32 => ws_write_end_cdata(mut st, wtr_h)
+        _ => S_OK
+    }
+}
+
+priv fn ws_write_qualified_name(
+    mut st: NetRas4State,
+    wtr_h: u64,
+    pfx_va: u64,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wtr_h == 0u64 || loc_va == 0u64 { return E_INVALIDARG }
+    let pfx = ws_read_xml_string(pfx_va) ?? ""
+    let .Some(loc) = ws_read_xml_string(loc_va) else { return E_INVALIDARG }
+    let qn = if pfx.is_empty() { move loc } else { let s = move pfx; s.push(":"); s.push(loc); move s }
+    let .Some(wi) = st.ws_writer_map.lookup(wtr_h) else { return E_INVALIDARG }
+    ws_wtr_append_text(mut st, wi, qn)
+    S_OK
+}

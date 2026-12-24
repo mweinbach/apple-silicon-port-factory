@@ -1,0 +1,1427 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/httpapi.rs and
+// crates/win32-rt/src/misc/httpapi/local622.rs
+// (adapted from Wine 11.23 dlls/httpapi/ and include/http.h).
+// Copyright 1993-2026 the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `httpapi.dll`: Windows HTTP Server API v1/v2 (37 exports) plus public
+/// in-process `local622` enqueue/take/cancel hooks on `NetRas4State`.
+/// Host TCP listener binding, blocking wait, TCP writes, event signaling, and
+/// file-handle reads route through `NetRas4Host` (fail-closed when `.Unavailable`).
+namespace win32_t3_net_ras_4
+
+priv fn http_local_abort(mut st: NetRas4State, local_id: u64, err: u32) {
+    if st.http_local_replies.remove(local_id) is .Some(slot) {
+        if !slot.closed && !slot.has_result {
+            st.http_local_replies.insert(local_id, HttpLocalReplySlot {
+                closed: false, has_result: true, ok_status: 0u16, ok_body: [], err_code: err
+            })
+        } else {
+            st.http_local_replies.insert(local_id, move slot)
+        }
+    }
+}
+
+priv fn http_local_complete(mut st: NetRas4State, local_id: u64, status: u16, move body: Vec<u8>) -> bool {
+    let .Some(slot) = st.http_local_replies.remove(local_id) else { return false }
+    if slot.closed || slot.has_result {
+        st.http_local_replies.insert(local_id, move slot)
+        return false
+    }
+    st.http_local_replies.insert(local_id, HttpLocalReplySlot {
+        closed: false, has_result: true, ok_status: status, ok_body: move body, err_code: 0u32
+    })
+    true
+}
+
+priv fn http_local_is_closed(st: NetRas4State, local_id: u64) -> bool {
+    match st.http_local_replies.get_view(local_id) {
+        .Some(s) => s.closed || s.has_result
+        .None => true
+    }
+}
+
+priv fn http_stop_queue(mut st: NetRas4State, qidx: u64) needs { NetRas4Host } {
+    st.http_queues[qidx].shutdown = true
+    st.http_queues[qidx].prefixes.clear()
+    let lkeys: Vec<str> = []
+    for i in 0u64..st.http_queues[qidx].listener_keys.len() {
+        lkeys.push(st.http_queues[qidx].listener_keys[i].clone())
+    }
+    st.http_queues[qidx].listener_keys.clear()
+    for k in lkeys { http_release_listener(mut st, k) }
+
+    let aborted_locals: Vec<u64> = []
+    let closed_tcp: Vec<u64> = []
+    for i in 0u64..st.http_queues[qidx].pending_new.len() {
+        if st.http_queues[qidx].pending_new[i].is_local {
+            aborted_locals.push(st.http_queues[qidx].pending_new[i].transport_id)
+        } else {
+            closed_tcp.push(st.http_queues[qidx].pending_new[i].transport_id)
+        }
+    }
+    st.http_queues[qidx].pending_new.clear()
+    let pids: Vec<u64> = []
+    for k in st.http_queues[qidx].pending_by_id.keys_view() { pids.push(k) }
+    for id in pids {
+        if st.http_queues[qidx].pending_by_id.remove(id) is .Some(r) {
+            if r.is_local { aborted_locals.push(r.transport_id) } else { closed_tcp.push(r.transport_id) }
+        }
+    }
+    let aids: Vec<u64> = []
+    for k in st.http_queues[qidx].active_responses.keys_view() { aids.push(k) }
+    for id in aids {
+        if st.http_queues[qidx].active_responses.remove(id) is .Some(a) {
+            if a.is_local { aborted_locals.push(a.transport_id) } else { closed_tcp.push(a.transport_id) }
+        }
+    }
+    for lid in aborted_locals { http_local_abort(mut st, lid, ERROR_OPERATION_ABORTED) }
+    for tok in closed_tcp { NetRas4Host.http_tcp_close(tok) }
+}
+
+priv fn http_acquire_listener(
+    mut st: NetRas4State,
+    bind_key: str,
+    scheme: str,
+    port: u16,
+) -> u32 needs { NetRas4Host } {
+    if st.http_listener_refs.lookup(bind_key) is .Some(cnt) {
+        if cnt > 0u32 {
+            // Another queue in this state already bound the exact bind_key -> collision.
+            return ERROR_ALREADY_EXISTS
+        }
+    }
+    match NetRas4Host.http_listener_bind(bind_key, scheme, port) {
+        .Some(0u32) => {
+            st.http_listener_refs.insert(bind_key.clone(), 1u32)
+            ERROR_SUCCESS
+        }
+        .Some(err) => err
+        .None => ERROR_NOT_SUPPORTED
+    }
+}
+
+priv fn http_release_listener(mut st: NetRas4State, bind_key: str) needs { NetRas4Host } {
+    if st.http_listener_refs.remove(bind_key) is .Some(cnt) {
+        if cnt <= 1u32 {
+            NetRas4Host.http_listener_unbind(bind_key)
+        } else {
+            st.http_listener_refs.insert(bind_key.clone(), cnt - 1u32)
+        }
+    }
+}
+
+priv fn http_release_unused_listeners(mut st: NetRas4State, qidx: u64) needs { NetRas4Host } {
+    let keep: Vec<str> = []
+    let drop_keys: Vec<str> = []
+    for i in 0u64..st.http_queues[qidx].listener_keys.len() {
+        let lk = st.http_queues[qidx].listener_keys[i].clone()
+        let used = for j in 0u64..st.http_queues[qidx].prefixes.len() {
+            if http_bind_addr(st.http_queues[qidx].prefixes[j].host, st.http_queues[qidx].prefixes[j].port) == lk {
+                break true
+            }
+        } else {
+            false
+        }
+        if used { keep.push(move lk) } else { drop_keys.push(move lk) }
+    }
+    st.http_queues[qidx].listener_keys = move keep
+    for dk in drop_keys { http_release_listener(mut st, dk) }
+}
+
+priv fn http_check_prefixes_avail(st: NetRas4State, qidx: u64, incoming: [HttpPrefix]) -> u32 {
+    if st.http_queues[qidx].shutdown { return ERROR_INVALID_HANDLE }
+    for i in 0u64..incoming.len() {
+        for j in 0u64..st.http_queues[qidx].prefixes.len() {
+            if http_same_prefix(st.http_queues[qidx].prefixes[j], incoming[i]) {
+                return ERROR_ALREADY_EXISTS
+            }
+        }
+        for j in 0u64..i {
+            if http_same_prefix(incoming[j], incoming[i]) { return ERROR_ALREADY_EXISTS }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn http_add_prefixes_atomic(
+    mut st: NetRas4State,
+    qidx: u64,
+    move incoming: Vec<HttpPrefix>,
+) -> u32 needs { NetRas4Host } {
+    let chk = http_check_prefixes_avail(st, qidx, incoming.view_of())
+    if chk != ERROR_SUCCESS { return chk }
+    let needed: Vec<(str, str, u16)> = []
+    for i in 0u64..incoming.len() {
+        let bk = http_bind_addr(incoming[i].host, incoming[i].port)
+        let in_q = for j in 0u64..st.http_queues[qidx].listener_keys.len() {
+            if st.http_queues[qidx].listener_keys[j] == bk { break true }
+        } else {
+            false
+        }
+        let has = in_q || (for j in 0u64..needed.len() {
+            if needed[j].0 == bk { break true }
+        } else {
+            false
+        })
+        if !has { needed.push((move bk, incoming[i].scheme.clone(), incoming[i].port)) }
+    }
+    let acquired: Vec<str> = []
+    for i in 0u64..needed.len() {
+        let rc = http_acquire_listener(mut st, needed[i].0, needed[i].1, needed[i].2)
+        if rc != ERROR_SUCCESS {
+            for ak in acquired { http_release_listener(mut st, ak) }
+            return rc
+        }
+        acquired.push(needed[i].0.clone())
+    }
+    for ak in move acquired { st.http_queues[qidx].listener_keys.push(move ak) }
+    for p in move incoming { st.http_queues[qidx].prefixes.push(move p) }
+    ERROR_SUCCESS
+}
+
+priv fn http_remove_group_prefixes(
+    mut st: NetRas4State,
+    qidx: u64,
+    group_id: u64,
+    only_url: Option<str>,
+) needs { NetRas4Host } {
+    let parsed: Option<HttpPrefix> = match only_url {
+        .Some(u) => http_parse_url_prefix(u, 0u64, group_id)
+        .None => .None
+    }
+    let keep: Vec<HttpPrefix> = []
+    for i in 0u64..st.http_queues[qidx].prefixes.len() {
+        let p = HttpPrefix {
+            raw_url: st.http_queues[qidx].prefixes[i].raw_url.clone()
+            scheme: st.http_queues[qidx].prefixes[i].scheme.clone()
+            host: st.http_queues[qidx].prefixes[i].host.clone()
+            port: st.http_queues[qidx].prefixes[i].port
+            path: st.http_queues[qidx].prefixes[i].path.clone()
+            context: st.http_queues[qidx].prefixes[i].context
+            owner_group: st.http_queues[qidx].prefixes[i].owner_group
+        }
+        let drop_it = if p.owner_group != group_id {
+            false
+        } else {
+            match only_url {
+                .None => true
+                .Some(u) => {
+                    let m = ascii_eq_ci(p.raw_url, u)
+                    match parsed {
+                        .Some(tp) => m || http_same_prefix(p, tp)
+                        .None => m
+                    }
+                }
+            }
+        }
+        if !drop_it { keep.push(move p) }
+    }
+    st.http_queues[qidx].prefixes = move keep
+    http_release_unused_listeners(mut st, qidx)
+}
+
+priv fn http_new_queue(mut st: NetRas4State) -> u64 {
+    let h = st.http_next_queue
+    st.http_next_queue = wrap_add64(st.http_next_queue, 4u64)
+    let idx = st.http_queues.len()
+    st.http_queues.push(HttpQueue {
+        live: true
+        handle: h
+        shutdown: false
+        queue_len_limit: 1000u32
+        pending_new: []
+        pending_by_id: Map.new()
+        active_responses: Map.new()
+        prefixes: []
+        listener_keys: []
+        fragments: Map.new()
+    })
+    st.http_queue_map.insert(h, idx)
+    h
+}
+
+priv fn http_remove_req_everywhere(
+    mut st: NetRas4State,
+    qidx: u64,
+    req_id: u64,
+    abort_err: Option<u32>,
+) -> bool needs { NetRas4Host } {
+    let hit = false
+    let keep: Vec<HttpPendingReq> = []
+    let len = st.http_queues[qidx].pending_new.len()
+    while len > 0u64 {
+        len -= 1u64
+        if (try st.http_queues[qidx].pending_new.pop()) is .Ok(r) {
+            if r.request_id == req_id {
+                hit = true
+                if r.is_local {
+                    if abort_err is .Some(e) { http_local_abort(mut st, r.transport_id, e) }
+                } else {
+                    NetRas4Host.http_tcp_close(r.transport_id)
+                }
+            } else {
+                keep.push(move r)
+            }
+        }
+    }
+    let klen = keep.len()
+    while klen > 0u64 {
+        klen -= 1u64
+        if (try keep.pop()) is .Ok(r) { st.http_queues[qidx].pending_new.push(move r) }
+    }
+    if st.http_queues[qidx].pending_by_id.remove(req_id) is .Some(r) {
+        hit = true
+        if r.is_local {
+            if abort_err is .Some(e) { http_local_abort(mut st, r.transport_id, e) }
+        } else {
+            NetRas4Host.http_tcp_close(r.transport_id)
+        }
+    }
+    if st.http_queues[qidx].active_responses.remove(req_id) is .Some(a) {
+        hit = true
+        if a.is_local {
+            if abort_err is .Some(e) { http_local_abort(mut st, a.transport_id, e) }
+        } else {
+            NetRas4Host.http_tcp_close(a.transport_id)
+        }
+    }
+    hit
+}
+
+priv fn http_pop_front_pending(mut st: NetRas4State, qidx: u64) -> Option<HttpPendingReq> {
+    if st.http_queues[qidx].pending_new.is_empty() { return .None }
+    let rev: Vec<HttpPendingReq> = []
+    while !st.http_queues[qidx].pending_new.is_empty() {
+        if (try st.http_queues[qidx].pending_new.pop()) is .Ok(r) { rev.push(move r) }
+    }
+    let first = (try rev.pop()).ok()
+    while !rev.is_empty() {
+        if (try rev.pop()) is .Ok(r) { st.http_queues[qidx].pending_new.push(move r) }
+    }
+    move first
+}
+
+priv fn http_build_pending_from_host(
+    mut st: NetRas4State,
+    qidx: u64,
+    move h: HostHttpRequest,
+) -> Option<HttpPendingReq> {
+    if st.http_queues[qidx].shutdown { return .None }
+    let (abs_path, query) = match find_byte_from(h.raw_url, 0x3Fu8, 0u64) {
+        .Some(q) => (h.raw_url[0u64..q].clone(), h.raw_url[q..h.raw_url.len()].clone())
+        .None => (h.raw_url.clone(), "")
+    }
+    let best_len: u64 = 0u64
+    let best_found = false
+    let best_ctx: u64 = 0u64
+    for i in 0u64..st.http_queues[qidx].prefixes.len() {
+        let p_port = st.http_queues[qidx].prefixes[i].port
+        let p_path = st.http_queues[qidx].prefixes[i].path
+        if p_port == h.port && (p_path == "/" || ascii_starts_with_ci(abs_path, p_path)) {
+            if !best_found || p_path.len() >= best_len {
+                best_found = true
+                best_len = p_path.len()
+                best_ctx = st.http_queues[qidx].prefixes[i].context
+            }
+        }
+    }
+    if !best_found { return .None }
+    let known: Vec<Option<str>> = Vec.with_capacity(HTTP_HEADER_REQUEST_MAX)
+    for _ in 0u64..HTTP_HEADER_REQUEST_MAX { known.push(.None) }
+    let unknown: Vec<(str, str)> = []
+    for pair in move h.headers {
+        let kl = ascii_lower(pair.0)
+        let matched_idx: Option<u64> = .None
+        for i in 0u64..HTTP_HEADER_REQUEST_MAX {
+            if HTTP_REQ_HEADERS[i] == kl { matched_idx = .Some(i); break }
+        }
+        match matched_idx {
+            .Some(idx) => known[idx] = .Some(pair.1)
+            .None => unknown.push((pair.0, pair.1))
+        }
+    }
+    let host = match known[28u64] {
+        .Some(v) => v.clone()
+        .None => {
+            let s = "localhost:"
+            std.text.push_u64(mut s, h.port.to_u64())
+            move s
+        }
+    }
+    let full = h.scheme.clone()
+    full.push("://")
+    full.push(host)
+    full.push(h.raw_url)
+    let req_id = st.http_next_req
+    st.http_next_req += 1u64
+    let conn_id = st.http_next_conn
+    st.http_next_conn += 1u64
+    let total = if h.total_bytes_received > 0u64 { h.total_bytes_received } else { h.body.len() }
+    .Some(HttpPendingReq {
+        request_id: req_id
+        connection_id: conn_id
+        url_context: best_ctx
+        ver_major: h.version_major
+        ver_minor: h.version_minor
+        verb_id: http_parse_verb(h.method)
+        verb_str: h.method
+        raw_url: h.raw_url
+        full_url: move full
+        host: move host
+        abs_path: move abs_path
+        query_string: move query
+        known_headers: move known
+        unknown_headers: move unknown
+        body: h.body
+        body_offset: 0u64
+        headers_delivered: false
+        total_bytes_received: total
+        local_sa: h.local_sockaddr
+        remote_sa: h.remote_sockaddr
+        is_local: false
+        transport_id: h.conn_token
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public `local622` in-process request enqueue / take / cancel helpers
+// ---------------------------------------------------------------------------
+
+/// Enqueue a strictly validated in-process HTTP request (`http://127.0.0.1:<high-port>/...`)
+/// onto the unique matching live `httpapi` queue. Returns `(local_id, request_id)` or a Win32 error.
+pub fn http_enqueue_local_request(
+    mut st: NetRas4State,
+    url: str,
+    post: Option<Vec<u8>>,
+) -> Result<(u64, u64), u32> {
+    if st.destroyed { return .Err(ERROR_INVALID_HANDLE) }
+    if url.is_empty() || url.len() > MAX_LOCAL_URL_LEN { return .Err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 { return .Err(ERROR_INVALID_PARAMETER) }
+        if b == 0x25u8 || b == 0x23u8 || b == 0x5Cu8 || b == 0x40u8 || b == 0x3Bu8 { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    let .Some((scheme, rest)) = split_once_str(url, "://") else { return .Err(ERROR_INVALID_PARAMETER) }
+    if !ascii_eq_ci(scheme, "http") { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(slash) = find_byte_from(rest, 0x2Fu8, 0u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let auth = rest[0u64..slash].clone()
+    let raw_url = rest[slash..rest.len()].clone()
+    if !auth.starts_with("127.0.0.1:") { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(port) = l622_parse_high_port(auth[10u64..auth.len()].clone()) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let (abs_path, query_string) = match find_byte_from(raw_url, 0x3Fu8, 0u64) {
+        .Some(qi) => {
+            let p = raw_url[0u64..qi].clone()
+            let q = raw_url[(qi + 1u64)..raw_url.len()].clone()
+            if q.is_empty() || q.contains("?") || q.contains("..") { return .Err(ERROR_INVALID_PARAMETER) }
+            for i in 0u64..q.len() { if !l622_is_clean_query_byte(q.byte(i)) { return .Err(ERROR_INVALID_PARAMETER) } }
+            (move p, raw_url[qi..raw_url.len()].clone())
+        }
+        .None => (raw_url.clone(), "")
+    }
+    if !l622_is_clean_path(abs_path) { return .Err(ERROR_INVALID_PARAMETER) }
+    let host = "127.0.0.1:"
+    std.text.push_u64(mut host, port.to_u64())
+    let full_url = "http://"
+    full_url.push(host)
+    full_url.push(raw_url)
+    if full_url.len() * 2u64 > 65535u64 { return .Err(ERROR_INVALID_PARAMETER) }
+
+    let (is_post, verb_id, verb_str, body) = match post {
+        .Some(bytes) => {
+            if bytes.len() > MAX_LOCAL_BODY_BYTES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            (true, 6u32, "POST", bytes.clone())
+        }
+        .None => (false, 4u32, "GET", Vec.new<u8>())
+    }
+
+    // Resolve unique matching live queue.
+    let match_qidx: Vec<u64> = []
+    let match_ctx: Vec<u64> = []
+    let match_len: Vec<u64> = []
+    let ambiguous = false
+    for qi in 0u64..st.http_queues.len() {
+        if !st.http_queues[qi].live || st.http_queues[qi].shutdown { continue }
+        for pi in 0u64..st.http_queues[qi].prefixes.len() {
+            if st.http_queues[qi].prefixes[pi].scheme != "http" || st.http_queues[qi].prefixes[pi].port != port {
+                continue
+            }
+            if l622_exact_prefix_path(st.http_queues[qi].prefixes[pi].raw_url, port) is .Some(cp) {
+                if ascii_starts_with_ci(abs_path, cp) {
+                    match_qidx.push(qi)
+                    match_ctx.push(st.http_queues[qi].prefixes[pi].context)
+                    match_len.push(cp.len())
+                }
+            } else if l622_is_alias_host(st.http_queues[qi].prefixes[pi].host)
+                && ascii_starts_with_ci(abs_path, st.http_queues[qi].prefixes[pi].path)
+            {
+                ambiguous = true
+            }
+        }
+    }
+    if match_qidx.is_empty() { return .Err(ERROR_FILE_NOT_FOUND) }
+    if ambiguous { return .Err(ERROR_ALREADY_EXISTS) }
+    let first_q = match_qidx[0u64]
+    let max_l: u64 = 0u64
+    for i in 0u64..match_qidx.len() {
+        if match_qidx[i] != first_q { return .Err(ERROR_ALREADY_EXISTS) }
+        if match_len[i] > max_l { max_l = match_len[i] }
+    }
+    let best_cnt: u64 = 0u64
+    let best_ctx: u64 = 0u64
+    for i in 0u64..match_len.len() {
+        if match_len[i] == max_l { best_cnt += 1u64; best_ctx = match_ctx[i] }
+    }
+    if best_cnt != 1u64 { return .Err(ERROR_ALREADY_EXISTS) }
+    let lim = max64(st.http_queues[first_q].queue_len_limit.to_u64(), 1u64)
+    if st.http_queues[first_q].pending_new.len() >= lim { return .Err(ERROR_NOT_ENOUGH_QUOTA) }
+
+    let known: Vec<Option<str>> = Vec.with_capacity(HTTP_HEADER_REQUEST_MAX)
+    for _ in 0u64..HTTP_HEADER_REQUEST_MAX { known.push(.None) }
+    known[1u64] = .Some("close")
+    known[28u64] = .Some(host.clone())
+    if is_post {
+        let cl_s = ""
+        std.text.push_u64(mut cl_s, body.len())
+        known[HTTP_HEADER_CONTENT_LENGTH] = .Some(move cl_s)
+    }
+    let hdr_bytes: u64 = 0u64
+    for i in 0u64..HTTP_HEADER_REQUEST_MAX {
+        if known[i] is .Some(v) { hdr_bytes += HTTP_REQ_HEADERS[i].len() + 4u64 + v.len() }
+    }
+    let total_rx = verb_str.len() + raw_url.len() + 14u64 + hdr_bytes + body.len()
+    let local_id = st.http_next_local
+    st.http_next_local += 1u64
+    let req_id = st.http_next_req
+    st.http_next_req += 1u64
+    let conn_id = st.http_next_conn
+    st.http_next_conn += 1u64
+    st.http_local_replies.insert(local_id, HttpLocalReplySlot {
+        closed: false, has_result: false, ok_status: 0u16, ok_body: [], err_code: 0u32
+    })
+    st.http_queues[first_q].pending_new.push(HttpPendingReq {
+        request_id: req_id
+        connection_id: conn_id
+        url_context: best_ctx
+        ver_major: 1u16
+        ver_minor: 1u16
+        verb_id
+        verb_str: move verb_str
+        raw_url: move raw_url
+        full_url: move full_url
+        host: move host
+        abs_path: move abs_path
+        query_string: move query_string
+        known_headers: move known
+        unknown_headers: []
+        body: move body
+        body_offset: 0u64
+        headers_delivered: false
+        total_bytes_received: total_rx
+        local_sa: http_encode_loopback_sa(port)
+        remote_sa: http_encode_loopback_sa(0u16)
+        is_local: true
+        transport_id: local_id
+    })
+    .Ok((local_id, req_id))
+}
+
+/// Poll/consume the completed reply for an in-process `local622` request.
+pub fn http_take_local_reply(mut st: NetRas4State, local_id: u64) -> LocalHttpReply {
+    let .Some(slot) = st.http_local_replies.remove(local_id) else {
+        return .Err(ERROR_CONNECTION_INVALID)
+    }
+    if slot.has_result {
+        if slot.err_code == 0u32 {
+            .Ok { status: slot.ok_status, body: slot.ok_body }
+        } else {
+            .Err(slot.err_code)
+        }
+    } else if slot.closed {
+        .Err(ERROR_OPERATION_ABORTED)
+    } else {
+        st.http_local_replies.insert(local_id, move slot)
+        .Pending
+    }
+}
+
+/// Cancel an in-flight in-process `local622` request (client side close).
+pub fn http_cancel_local_request(mut st: NetRas4State, local_id: u64) {
+    let _ = st.http_local_replies.remove(local_id)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `httpapi.dll` functions (37 exports)
+// ---------------------------------------------------------------------------
+
+priv fn http_initialize(mut st: NetRas4State, ver_raw: u32, flags: u32, reserved: u64) -> u32 {
+    if reserved != 0u64 || flags == 0u32 || (flags & (0xFFFF_FFFFu32 ^ (HTTP_INITIALIZE_SERVER | HTTP_INITIALIZE_CONFIG))) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let maj = low_u16(ver_raw.to_u64())
+    let min = low_u16((ver_raw >> 16u32).to_u64())
+    if (maj != 1u16 && maj != 2u16) || min != 0u16 { return ERROR_REVISION_MISMATCH }
+    st.http_init_refs += 1u32
+    ERROR_SUCCESS
+}
+
+priv fn http_terminate(mut st: NetRas4State, flags: u32, reserved: u64) -> u32 {
+    if reserved != 0u64 || flags == 0u32 || (flags & (0xFFFF_FFFFu32 ^ (HTTP_INITIALIZE_SERVER | HTTP_INITIALIZE_CONFIG))) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if st.http_init_refs > 0u32 { st.http_init_refs -= 1u32 }
+    ERROR_SUCCESS
+}
+
+priv fn http_create_http_handle(
+    mut st: NetRas4State,
+    out_h: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_h == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let h = http_new_queue(mut st)
+    let _ = guest_wr_u64(out_h, h)
+    ERROR_SUCCESS
+}
+
+priv fn http_create_request_queue(
+    mut st: NetRas4State,
+    ver_raw: u32,
+    name_va: u64,
+    flags: u32,
+    out_h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_h == 0u64 { return ERROR_INVALID_PARAMETER }
+    let maj = low_u16(ver_raw.to_u64())
+    let min = low_u16((ver_raw >> 16u32).to_u64())
+    if maj != 2u16 || min != 0u16 { return ERROR_REVISION_MISMATCH }
+    let qname = read_wide_opt(name_va)
+    if (flags & HTTP_CREATE_REQUEST_QUEUE_FLAG_OPEN_EXISTING) != 0u32 {
+        let .Some(nm) = qname else { return ERROR_INVALID_PARAMETER }
+        if st.http_named_queues.lookup(nm) is .Some(existing) {
+            let _ = guest_wr_u64(out_h, existing)
+            return ERROR_SUCCESS
+        }
+        return ERROR_FILE_NOT_FOUND
+    }
+    if qname is .Some(nm) && st.http_named_queues.contains(nm) {
+        return ERROR_ALREADY_EXISTS
+    }
+    let h = http_new_queue(mut st)
+    if qname is .Some(nm) { st.http_named_queues.insert(move nm, h) }
+    let _ = guest_wr_u64(out_h, h)
+    ERROR_SUCCESS
+}
+
+priv fn http_close_request_queue(
+    mut st: NetRas4State,
+    qh: u64,
+) -> u32 needs { NetRas4Host } {
+    if qh == 0u64 { return ERROR_INVALID_HANDLE }
+    st.http_named_queues.retain { _, v => v != qh }
+    let .Some(qidx) = st.http_queue_map.remove(qh) else { return ERROR_INVALID_HANDLE }
+    for i in 0u64..st.http_groups.len() {
+        if st.http_groups[i].live && st.http_groups[i].queue == .Some(qh) {
+            st.http_groups[i].queue = .None
+        }
+    }
+    st.http_queues[qidx].live = false
+    http_stop_queue(mut st, qidx)
+    ERROR_SUCCESS
+}
+
+priv fn http_shutdown_request_queue(mut st: NetRas4State, qh: u64) -> u32 needs { NetRas4Host } {
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    http_stop_queue(mut st, qidx)
+    ERROR_SUCCESS
+}
+
+priv fn http_create_server_session(
+    mut st: NetRas4State,
+    ver_raw: u32,
+    out_id: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_id == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let maj = low_u16(ver_raw.to_u64())
+    let min = low_u16((ver_raw >> 16u32).to_u64())
+    if (maj != 1u16 && maj != 2u16) || min != 0u16 { return ERROR_REVISION_MISMATCH }
+    let id = st.http_next_session
+    st.http_next_session += 1u64
+    let idx = st.http_sessions.len()
+    st.http_sessions.push(HttpSession { live: true, groups: [], properties: Map.new() })
+    st.http_session_map.insert(id, idx)
+    let _ = guest_wr_u64(out_id, id)
+    ERROR_SUCCESS
+}
+
+priv fn http_close_server_session(mut st: NetRas4State, sid: u64) -> u32 needs { NetRas4Host } {
+    let .Some(idx) = st.http_session_map.remove(sid) else { return ERROR_INVALID_PARAMETER }
+    st.http_sessions[idx].live = false
+    let gids = st.http_sessions[idx].groups.clone()
+    st.http_sessions[idx].groups.clear()
+    for gid in gids { let _ = http_close_url_group(mut st, gid) }
+    ERROR_SUCCESS
+}
+
+priv fn http_create_url_group(
+    mut st: NetRas4State,
+    sid: u64,
+    out_gid: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_gid == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(sidx) = st.http_session_map.lookup(sid) else { return ERROR_INVALID_PARAMETER }
+    let gid = st.http_next_group
+    st.http_next_group += 1u64
+    st.http_sessions[sidx].groups.push(gid)
+    let gidx = st.http_groups.len()
+    st.http_groups.push(HttpUrlGroup { live: true, session_id: sid, queue: .None, urls: [], properties: Map.new() })
+    st.http_group_map.insert(gid, gidx)
+    let _ = guest_wr_u64(out_gid, gid)
+    ERROR_SUCCESS
+}
+
+priv fn http_close_url_group(mut st: NetRas4State, gid: u64) -> u32 needs { NetRas4Host } {
+    let .Some(gidx) = st.http_group_map.remove(gid) else { return ERROR_INVALID_PARAMETER }
+    st.http_groups[gidx].live = false
+    let sid = st.http_groups[gidx].session_id
+    let qopt = st.http_groups[gidx].queue
+    if st.http_session_map.lookup(sid) is .Some(sidx) {
+        let keep: Vec<u64> = []
+        for i in 0u64..st.http_sessions[sidx].groups.len() {
+            let g = st.http_sessions[sidx].groups[i]
+            if g != gid { keep.push(g) }
+        }
+        st.http_sessions[sidx].groups = move keep
+    }
+    if qopt is .Some(qh) {
+        if st.http_queue_map.lookup(qh) is .Some(qidx) {
+            http_remove_group_prefixes(mut st, qidx, gid, .None)
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn http_add_url_to_group(
+    mut st: NetRas4State,
+    gid: u64,
+    url_va: u64,
+    ctx: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if url_va == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
+    let url = read_wide_z(url_va)
+    let .Some(parsed) = http_parse_url_prefix(url, ctx, gid) else { return ERROR_INVALID_PARAMETER }
+    let .Some(gidx) = st.http_group_map.lookup(gid) else { return ERROR_INVALID_PARAMETER }
+    for i in 0u64..st.http_groups[gidx].urls.len() {
+        let u = st.http_groups[gidx].urls[i].0
+        if ascii_eq_ci(u, url) { return ERROR_ALREADY_EXISTS }
+        if http_parse_url_prefix(u, 0u64, gid) is .Some(ep) && http_same_prefix(ep, parsed) {
+            return ERROR_ALREADY_EXISTS
+        }
+    }
+    let qopt = st.http_groups[gidx].queue
+    if qopt is .Some(qh) {
+        if st.http_queue_map.lookup(qh) is .Some(qidx) {
+            let rc = http_add_prefixes_atomic(mut st, qidx, [move parsed])
+            if rc != ERROR_SUCCESS { return rc }
+        }
+    }
+    st.http_groups[gidx].urls.push((move url, ctx))
+    ERROR_SUCCESS
+}
+
+priv fn http_remove_url_from_group(
+    mut st: NetRas4State,
+    gid: u64,
+    url_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    let remove_all = (flags & HTTP_URL_FLAG_REMOVE_ALL) != 0u32
+    let target: Option<str> = if remove_all {
+        .None
+    } else {
+        if url_va == 0u64 { return ERROR_INVALID_PARAMETER }
+        .Some(read_wide_z(url_va))
+    }
+    let .Some(gidx) = st.http_group_map.lookup(gid) else { return ERROR_INVALID_PARAMETER }
+    if remove_all {
+        st.http_groups[gidx].urls.clear()
+    } else if target is .Some(t) {
+        let tp = http_parse_url_prefix(t, 0u64, gid)
+        let before = st.http_groups[gidx].urls.len()
+        let keep: Vec<(str, u64)> = []
+        for i in 0u64..before {
+            let u = st.http_groups[gidx].urls[i].0.clone()
+            let c = st.http_groups[gidx].urls[i].1
+            let m = ascii_eq_ci(u, t)
+            let m2 = match tp {
+                .Some(ref_p) => match http_parse_url_prefix(u, 0u64, gid) {
+                    .Some(up) => m || http_same_prefix(up, ref_p)
+                    .None => m
+                }
+                .None => m
+            }
+            if !m2 { keep.push((move u, c)) }
+        }
+        if keep.len() == before { return ERROR_FILE_NOT_FOUND }
+        st.http_groups[gidx].urls = move keep
+    }
+    if st.http_groups[gidx].queue is .Some(qh) {
+        if st.http_queue_map.lookup(qh) is .Some(qidx) {
+            http_remove_group_prefixes(mut st, qidx, gid, if remove_all { .None } else { move target })
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn http_parse_group_urls(st: NetRas4State, gidx: u64, gid: u64) -> Vec<HttpPrefix> {
+    let out: Vec<HttpPrefix> = []
+    for i in 0u64..st.http_groups[gidx].urls.len() {
+        if http_parse_url_prefix(st.http_groups[gidx].urls[i].0, st.http_groups[gidx].urls[i].1, gid) is .Some(p) {
+            out.push(move p)
+        }
+    }
+    move out
+}
+
+priv fn http_set_url_group_property(
+    mut st: NetRas4State,
+    gid: u64,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if info_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if prop == HTTP_SERVER_BINDING_PROPERTY {
+        if info_len < HTTP_BINDING_INFO_SIZE { return ERROR_INVALID_PARAMETER }
+        let bflags = guest_rd_u32(info_va) ?? 0u32
+        let bqh = guest_rd_u64(info_va + 8u64) ?? 0u64
+        let want_qh: Option<u64> = if (bflags & 1u32) != 0u32 && bqh != 0u64 { .Some(bqh) } else { .None }
+        if want_qh is .Some(h) && st.http_queue_map.lookup(h).is_none() { return ERROR_INVALID_HANDLE }
+        let .Some(gidx) = st.http_group_map.lookup(gid) else { return ERROR_INVALID_PARAMETER }
+        let old_qh = st.http_groups[gidx].queue
+        if old_qh == want_qh {
+            if want_qh is .Some(h) {
+                if st.http_queue_map.lookup(h) is .Some(qi) && st.http_queues[qi].shutdown {
+                    return ERROR_INVALID_HANDLE
+                }
+            }
+            return ERROR_SUCCESS
+        }
+        if want_qh is .None {
+            st.http_groups[gidx].queue = .None
+            if old_qh is .Some(ph) {
+                if st.http_queue_map.lookup(ph) is .Some(pqi) {
+                    http_remove_group_prefixes(mut st, pqi, gid, .None)
+                }
+            }
+            return ERROR_SUCCESS
+        }
+        let .Some(new_h) = want_qh else { return ERROR_SUCCESS }
+        let .Some(new_qi) = st.http_queue_map.lookup(new_h) else { return ERROR_INVALID_HANDLE }
+        let parsed = http_parse_group_urls(st, gidx, gid)
+        let pre = http_check_prefixes_avail(st, new_qi, parsed.view_of())
+        if pre != ERROR_SUCCESS { return pre }
+        if old_qh is .Some(ph) {
+            if st.http_queue_map.lookup(ph) is .Some(pqi) {
+                http_remove_group_prefixes(mut st, pqi, gid, .None)
+            }
+        }
+        let rc = http_add_prefixes_atomic(mut st, new_qi, move parsed)
+        if rc == ERROR_SUCCESS {
+            st.http_groups[gidx].queue = .Some(new_h)
+            return ERROR_SUCCESS
+        }
+        // Best-effort restore on rebind failure.
+        if old_qh is .Some(ph) {
+            if st.http_queue_map.lookup(ph) is .Some(pqi) {
+                let restore = http_parse_group_urls(st, gidx, gid)
+                if http_add_prefixes_atomic(mut st, pqi, move restore) == ERROR_SUCCESS {
+                    st.http_groups[gidx].queue = .Some(ph)
+                } else {
+                    st.http_groups[gidx].queue = .None
+                }
+            } else {
+                st.http_groups[gidx].queue = .None
+            }
+        }
+        return rc
+    }
+    let n = min64(info_len.to_u64(), 4096u64)
+    let bytes = guest_read_vec(info_va, n) ?? []
+    let .Some(gidx) = st.http_group_map.lookup(gid) else { return ERROR_INVALID_PARAMETER }
+    st.http_groups[gidx].properties.insert(prop, move bytes)
+    ERROR_SUCCESS
+}
+
+priv fn http_query_prop_map(
+    props: Map<u32, Vec<u8>>,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+    ret_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(val) = props.get_view(prop) else { return ERROR_FILE_NOT_FOUND }
+    if ret_len != 0u64 { let _ = guest_wr_u32(ret_len, low_u32(val.len())) }
+    if info_va == 0u64 || info_len.to_u64() < val.len() { return ERROR_MORE_DATA }
+    let _ = guest_write_bytes(info_va, val.view_of())
+    ERROR_SUCCESS
+}
+
+priv fn http_query_url_group_property(
+    st: NetRas4State,
+    gid: u64,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+    ret_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(gi) = st.http_group_map.lookup(gid) else { return ERROR_INVALID_PARAMETER }
+    http_query_prop_map(st.http_groups[gi].properties, prop, info_va, info_len, ret_len)
+}
+
+priv fn http_query_session_property(
+    st: NetRas4State,
+    sid: u64,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+    ret_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(si) = st.http_session_map.lookup(sid) else { return ERROR_INVALID_PARAMETER }
+    http_query_prop_map(st.http_sessions[si].properties, prop, info_va, info_len, ret_len)
+}
+
+priv fn http_set_session_property(
+    mut st: NetRas4State,
+    sid: u64,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let n = min64(info_len.to_u64(), 4096u64)
+    let bytes = guest_read_vec(info_va, n) ?? []
+    let .Some(sidx) = st.http_session_map.lookup(sid) else { return ERROR_INVALID_PARAMETER }
+    st.http_sessions[sidx].properties.insert(prop, move bytes)
+    ERROR_SUCCESS
+}
+
+priv fn http_set_queue_property(
+    mut st: NetRas4State,
+    qh: u64,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+    r1: u32,
+    r2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if r1 != 0u32 || r2 != 0u64 || info_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if prop == HTTP_SERVER_QUEUE_LENGTH_PROPERTY && info_len >= 4u32 {
+        st.http_queues[qidx].queue_len_limit = guest_rd_u32(info_va) ?? 1000u32
+        return ERROR_SUCCESS
+    }
+    if prop == HTTP_SERVER_STATE_PROPERTY || prop == HTTP_SERVER_503_VERBOSITY_PROPERTY
+        || prop == HTTP_SERVER_QOS_PROPERTY || prop == HTTP_SERVER_TIMEOUTS_PROPERTY
+        || prop == HTTP_SERVER_LOGGING_PROPERTY
+    {
+        return ERROR_SUCCESS
+    }
+    ERROR_CALL_NOT_IMPLEMENTED
+}
+
+priv fn http_query_queue_property(
+    st: NetRas4State,
+    qh: u64,
+    prop: u32,
+    info_va: u64,
+    info_len: u32,
+    r1: u32,
+    ret_len: u64,
+    r2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if r1 != 0u32 || r2 != 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if prop == HTTP_SERVER_QUEUE_LENGTH_PROPERTY {
+        if ret_len != 0u64 { let _ = guest_wr_u32(ret_len, 4u32) }
+        if info_va == 0u64 || info_len < 4u32 { return ERROR_MORE_DATA }
+        let _ = guest_wr_u32(info_va, st.http_queues[qidx].queue_len_limit)
+        return ERROR_SUCCESS
+    }
+    ERROR_CALL_NOT_IMPLEMENTED
+}
+
+priv fn http_add_url(
+    mut st: NetRas4State,
+    qh: u64,
+    url_va: u64,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if reserved != 0u64 || url_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let url = read_wide_z(url_va)
+    let .Some(parsed) = http_parse_url_prefix(url, 0u64, 0u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    http_add_prefixes_atomic(mut st, qidx, [move parsed])
+}
+
+priv fn http_remove_url(
+    mut st: NetRas4State,
+    qh: u64,
+    url_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if url_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let url = read_wide_z(url_va)
+    let parsed = http_parse_url_prefix(url, 0u64, 0u64)
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    let before = st.http_queues[qidx].prefixes.len()
+    let keep: Vec<HttpPrefix> = []
+    for i in 0u64..before {
+        let p = HttpPrefix {
+            raw_url: st.http_queues[qidx].prefixes[i].raw_url.clone()
+            scheme: st.http_queues[qidx].prefixes[i].scheme.clone()
+            host: st.http_queues[qidx].prefixes[i].host.clone()
+            port: st.http_queues[qidx].prefixes[i].port
+            path: st.http_queues[qidx].prefixes[i].path.clone()
+            context: st.http_queues[qidx].prefixes[i].context
+            owner_group: st.http_queues[qidx].prefixes[i].owner_group
+        }
+        let drop_it = if p.owner_group != 0u64 {
+            false
+        } else {
+            let m = ascii_eq_ci(p.raw_url, url)
+            match parsed {
+                .Some(tp) => m || http_same_prefix(p, tp)
+                .None => m
+            }
+        }
+        if !drop_it { keep.push(move p) }
+    }
+    if keep.len() == before { return ERROR_FILE_NOT_FOUND }
+    st.http_queues[qidx].prefixes = move keep
+    http_release_unused_listeners(mut st, qidx)
+    ERROR_SUCCESS
+}
+
+priv fn http_receive_request(
+    mut st: NetRas4State,
+    qh: u64,
+    req_id: u64,
+    flags: u32,
+    buf_va: u64,
+    buf_len: u32,
+    p_rx: u64,
+    ovl_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if buf_len.to_u64() < HTTP_REQUEST_V1_SIZE { return ERROR_INSUFFICIENT_BUFFER }
+    let .Some(outputs) = http_completion_capture(true, buf_va, buf_len, p_rx, ovl_va) else {
+        return ERROR_NOACCESS
+    }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if st.http_queues[qidx].shutdown { return ERROR_OPERATION_ABORTED }
+
+    let req_opt: Option<HttpPendingReq> = if req_id != 0u64 {
+        let can_take = match st.http_queues[qidx].pending_by_id.get_view(req_id) {
+            .Some(r) => !r.headers_delivered
+            .None => false
+        }
+        if !can_take { return ERROR_CONNECTION_INVALID }
+        let .Some(r) = st.http_queues[qidx].pending_by_id.remove(req_id) else {
+            return ERROR_CONNECTION_INVALID
+        }
+        if r.is_local && http_local_is_closed(st, r.transport_id) { return ERROR_CONNECTION_INVALID }
+        .Some(move r)
+    } else {
+        let picked: Option<HttpPendingReq> = .None
+        while picked.is_none() {
+            if http_pop_front_pending(mut st, qidx) is .Some(r) {
+                if !(r.is_local && http_local_is_closed(st, r.transport_id)) {
+                    picked = .Some(move r)
+                }
+            } else {
+                break
+            }
+        }
+        if picked.is_none() {
+            match NetRas4Host.http_queue_wait_request(qh) {
+                .Request(h) => {
+                    let tok = h.conn_token
+                    picked = http_build_pending_from_host(mut st, qidx, move h)
+                    if picked.is_none() { NetRas4Host.http_tcp_close(tok) }
+                }
+                .Shutdown => return ERROR_OPERATION_ABORTED
+                .Unavailable => return ERROR_NOT_SUPPORTED
+            }
+        }
+        move picked
+    }
+    let .Some(req) = move req_opt else { return ERROR_CONNECTION_INVALID }
+    let (pack_res, copied_body) = http_pack_request(req, flags, buf_va, buf_len.to_u64())
+    match move pack_res {
+        .Ok(staged) => {
+            if st.http_queues[qidx].shutdown {
+                if req.is_local { http_local_abort(mut st, req.transport_id, ERROR_OPERATION_ABORTED) }
+                else { NetRas4Host.http_tcp_close(req.transport_id) }
+                return ERROR_OPERATION_ABORTED
+            }
+            if !http_completion_publish(outputs, 0u64, staged.view_of(), low_u32(staged.len()), true) {
+                if req.is_local { http_local_abort(mut st, req.transport_id, ERROR_NOACCESS) }
+                else { NetRas4Host.http_tcp_close(req.transport_id) }
+                return ERROR_NOACCESS
+            }
+            let rid = req.request_id
+            req.headers_delivered = true
+            if copied_body { req.body_offset = req.body.len() }
+            st.http_queues[qidx].active_responses.insert(rid, HttpActiveResp {
+                is_local: req.is_local
+                transport_id: req.transport_id
+                disconnect_after: false
+            })
+            if req.body_offset < req.body.len() {
+                st.http_queues[qidx].pending_by_id.insert(rid, move req)
+            }
+            ERROR_SUCCESS
+        }
+        .MoreData(needed) => {
+            let id_bytes = alloc_zero_vec_u8(8u64)
+            put_u64_le(mut id_bytes, 0u64, req.request_id)
+            if !http_completion_publish(outputs, 16u64, id_bytes.view_of(), low_u32(needed), false) {
+                if req.is_local { http_local_abort(mut st, req.transport_id, ERROR_NOACCESS) }
+                else { NetRas4Host.http_tcp_close(req.transport_id) }
+                return ERROR_NOACCESS
+            }
+            let rid = req.request_id
+            st.http_queues[qidx].pending_by_id.insert(rid, move req)
+            ERROR_MORE_DATA
+        }
+        .NoAccess => {
+            if req.is_local { http_local_abort(mut st, req.transport_id, ERROR_NOACCESS) }
+            else { NetRas4Host.http_tcp_close(req.transport_id) }
+            ERROR_NOACCESS
+        }
+    }
+}
+
+priv fn http_receive_entity_body(
+    mut st: NetRas4State,
+    qh: u64,
+    req_id: u64,
+    buf_va: u64,
+    buf_len: u32,
+    p_rx: u64,
+    ovl_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
+    if buf_va == 0u64 || buf_len == 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(outputs) = http_completion_capture(true, buf_va, buf_len, p_rx, ovl_va) else {
+        return ERROR_NOACCESS
+    }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if st.http_queues[qidx].shutdown { return ERROR_OPERATION_ABORTED }
+    let .Some(req) = st.http_queues[qidx].pending_by_id.remove(req_id) else {
+        return if http_completion_publish(outputs, 0u64, [], 0u32, false) { ERROR_HANDLE_EOF } else { ERROR_NOACCESS }
+    }
+    if !req.headers_delivered {
+        st.http_queues[qidx].pending_by_id.insert(req_id, move req)
+        return ERROR_CONNECTION_INVALID
+    }
+    let rem_len = sat_sub64(req.body.len(), req.body_offset)
+    let take = min64(rem_len, buf_len.to_u64())
+    let chunk: Vec<u8> = Vec.with_capacity(take)
+    for i in 0u64..take { chunk.push(req.body[req.body_offset + i]) }
+    if !http_completion_publish(outputs, 0u64, chunk.view_of(), low_u32(take), take != 0u64) {
+        st.http_queues[qidx].pending_by_id.insert(req_id, move req)
+        return ERROR_NOACCESS
+    }
+    req.body_offset += take
+    if req.body_offset < req.body.len() {
+        st.http_queues[qidx].pending_by_id.insert(req_id, move req)
+    }
+    if take == 0u64 { ERROR_HANDLE_EOF } else { ERROR_SUCCESS }
+}
+
+priv fn http_send_response(
+    mut st: NetRas4State,
+    qh: u64,
+    req_id: u64,
+    flags: u32,
+    resp_va: u64,
+    p_sent: u64,
+    r1: u64,
+    r2: u32,
+    ovl_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if r1 != 0u64 || r2 != 0u32 || resp_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
+    let .Some(outputs) = http_completion_capture(false, 0u64, 0u32, p_sent, ovl_va) else {
+        return ERROR_NOACCESS
+    }
+    let resp_raw = match http_read_guest_checked(resp_va, HTTP_RESPONSE_V1_SIZE) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if st.http_queues[qidx].shutdown { return ERROR_OPERATION_ABORTED }
+    let .Some(conn) = st.http_queues[qidx].active_responses.remove(req_id) else {
+        return ERROR_CONNECTION_INVALID
+    }
+    if conn.is_local {
+        let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+        match l622_extract_response(flags, resp_raw.view_of()) {
+            .Ok((status, body, sent)) => {
+                if !http_local_complete(mut st, conn.transport_id, status, move body) {
+                    return ERROR_CONNECTION_INVALID
+                }
+                return if http_completion_publish(outputs, 0u64, [], sent, true) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+            }
+            .Err(err) => {
+                http_local_abort(mut st, conn.transport_id, err)
+                return err
+            }
+        }
+    }
+    let ccnt = (try port_bytes.read_u16_le(resp_raw.view_of(), 536u64)).ok() ?? 0u16
+    let cptr = (try port_bytes.read_u64_le(resp_raw.view_of(), 544u64)).ok() ?? 0u64
+    let body = match http_collect_chunks(st.http_queues[qidx], ccnt, cptr) {
+        .Ok(b) => move b
+        .Err(e) => {
+            if !st.http_queues[qidx].shutdown {
+                st.http_queues[qidx].active_responses.insert(req_id, conn)
+            } else {
+                NetRas4Host.http_tcp_close(conn.transport_id)
+                let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+            }
+            return e
+        }
+    }
+    let wire = http_serialize_tcp_response(resp_raw.view_of(), flags, body.view_of())
+    let more_data = (flags & HTTP_SEND_RESPONSE_FLAG_MORE_DATA) != 0u32
+    let disc = (flags & HTTP_SEND_RESPONSE_FLAG_DISCONNECT) != 0u32
+    let wrc = NetRas4Host.http_tcp_write(conn.transport_id, wire.view_of(), !more_data && disc)
+    match wrc {
+        .Some(0u32) => {}
+        _ => {
+            let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+            return ERROR_CONNECTION_INVALID
+        }
+    }
+    if more_data && !st.http_queues[qidx].shutdown {
+        st.http_queues[qidx].active_responses.insert(req_id, HttpActiveResp {
+            is_local: false, transport_id: conn.transport_id, disconnect_after: disc
+        })
+    } else {
+        let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+    }
+    if http_completion_publish(outputs, 0u64, [], low_u32(wire.len()), true) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+}
+
+priv fn http_send_entity_body(
+    mut st: NetRas4State,
+    qh: u64,
+    req_id: u64,
+    flags: u32,
+    ccnt: u16,
+    cptr: u64,
+    p_sent: u64,
+    r1: u64,
+    r2: u32,
+    ovl_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if r1 != 0u64 || r2 != 0u32 { return ERROR_INVALID_PARAMETER }
+    if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
+    let .Some(outputs) = http_completion_capture(false, 0u64, 0u32, p_sent, ovl_va) else {
+        return ERROR_NOACCESS
+    }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if st.http_queues[qidx].shutdown { return ERROR_OPERATION_ABORTED }
+    let .Some(conn) = st.http_queues[qidx].active_responses.remove(req_id) else {
+        return ERROR_CONNECTION_INVALID
+    }
+    if conn.is_local {
+        let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+        http_local_abort(mut st, conn.transport_id, ERROR_NOT_SUPPORTED)
+        return ERROR_NOT_SUPPORTED
+    }
+    let body = match http_collect_chunks(st.http_queues[qidx], ccnt, cptr) {
+        .Ok(b) => move b
+        .Err(e) => {
+            if !st.http_queues[qidx].shutdown {
+                st.http_queues[qidx].active_responses.insert(req_id, conn)
+            } else {
+                NetRas4Host.http_tcp_close(conn.transport_id)
+                let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+            }
+            return e
+        }
+    }
+    let more_data = (flags & HTTP_SEND_RESPONSE_FLAG_MORE_DATA) != 0u32
+    if !body.is_empty() {
+        match NetRas4Host.http_tcp_write(conn.transport_id, body.view_of(), !more_data && conn.disconnect_after) {
+            .Some(0u32) => {}
+            _ => {
+                let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+                return ERROR_CONNECTION_INVALID
+            }
+        }
+    }
+    if more_data && !st.http_queues[qidx].shutdown {
+        st.http_queues[qidx].active_responses.insert(req_id, conn)
+    } else {
+        let _ = st.http_queues[qidx].pending_by_id.remove(req_id)
+    }
+    if http_completion_publish(outputs, 0u64, [], low_u32(body.len()), true) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+}
+
+priv fn http_set_service_config(
+    mut st: NetRas4State,
+    svc_h: u64,
+    cfg_id: u32,
+    info_va: u64,
+    info_len: u32,
+    ovl_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if svc_h != 0u64 || ovl_va != 0u64 || info_va == 0u64 || info_len == 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let n = min64(info_len.to_u64(), 65536u64)
+    let blob = guest_read_vec(info_va, n) ?? []
+    let list = st.http_service_config.remove(cfg_id) ?? []
+    list.push(move blob)
+    st.http_service_config.insert(cfg_id, move list)
+    ERROR_SUCCESS
+}
+
+priv fn http_query_service_config(
+    st: NetRas4State,
+    svc_h: u64,
+    cfg_id: u32,
+    in_va: u64,
+    in_len: u32,
+    out_va: u64,
+    out_len: u32,
+    ret_len: u64,
+    ovl_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if svc_h != 0u64 || ovl_va != 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(list) = st.http_service_config.get_view(cfg_id) else { return ERROR_FILE_NOT_FOUND }
+    if list.is_empty() { return ERROR_NO_MORE_ITEMS }
+    let idx: u64 = if in_va != 0u64 && in_len >= 8u32 && (guest_rd_u32(in_va) ?? 0u32) == 1u32 {
+        (guest_rd_u32(in_va + 4u64) ?? 0u32).to_u64()
+    } else {
+        0u64
+    }
+    if idx >= list.len() { return ERROR_NO_MORE_ITEMS }
+    let entry_len = list[idx].len()
+    if ret_len != 0u64 { let _ = guest_wr_u32(ret_len, low_u32(entry_len)) }
+    if out_va == 0u64 || out_len.to_u64() < entry_len { return ERROR_INSUFFICIENT_BUFFER }
+    let _ = guest_write_bytes(out_va, list[idx].view_of())
+    ERROR_SUCCESS
+}
+
+priv fn http_delete_service_config(
+    mut st: NetRas4State,
+    svc_h: u64,
+    cfg_id: u32,
+    info_va: u64,
+    info_len: u32,
+    ovl_va: u64,
+) -> u32 {
+    if svc_h != 0u64 || ovl_va != 0u64 || info_va == 0u64 || info_len == 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(list) = st.http_service_config.remove(cfg_id) else { return ERROR_FILE_NOT_FOUND }
+    if list.is_empty() {
+        st.http_service_config.insert(cfg_id, move list)
+        return ERROR_FILE_NOT_FOUND
+    }
+    let _ = (try list.pop()).ok()
+    st.http_service_config.insert(cfg_id, move list)
+    ERROR_SUCCESS
+}
+
+priv fn http_add_fragment(
+    mut st: NetRas4State,
+    qh: u64,
+    url_va: u64,
+    chunk_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+    if url_va == 0u64 || chunk_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    let key = read_wide_z(url_va)
+    let data = match http_collect_chunks(st.http_queues[qidx], 1u16, chunk_va) {
+        .Ok(d) => move d
+        .Err(e) => return e
+    }
+    st.http_queues[qidx].fragments.insert(move key, move data)
+    ERROR_SUCCESS
+}
+
+priv fn http_read_fragment(
+    st: NetRas4State,
+    qh: u64,
+    url_va: u64,
+    buf_va: u64,
+    buf_len: u32,
+    p_read: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if url_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    let key = read_wide_z(url_va)
+    let .Some(data) = st.http_queues[qidx].fragments.get_view(key) else { return ERROR_FILE_NOT_FOUND }
+    if p_read != 0u64 { let _ = guest_wr_u32(p_read, low_u32(data.len())) }
+    if buf_va == 0u64 || buf_len.to_u64() < data.len() { return ERROR_INSUFFICIENT_BUFFER }
+    let _ = guest_write_bytes(buf_va, data.view_of())
+    ERROR_SUCCESS
+}
+
+priv fn http_flush_cache(
+    mut st: NetRas4State,
+    qh: u64,
+    url_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if url_va == 0u64 {
+        st.http_queues[qidx].fragments.clear()
+    } else {
+        let pfx = read_wide_z(url_va)
+        if (flags & 1u32) != 0u32 {
+            st.http_queues[qidx].fragments.retain { k, _ => !k.starts_with(pfx) }
+        } else {
+            let _ = st.http_queues[qidx].fragments.remove(pfx)
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn http_cancel_request(
+    mut st: NetRas4State,
+    qh: u64,
+    req_id: u64,
+) -> u32 needs { NetRas4Host } {
+    if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
+    let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
+    if http_remove_req_everywhere(mut st, qidx, req_id, .Some(ERROR_OPERATION_ABORTED)) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_CONNECTION_INVALID
+    }
+}
+
+priv fn http_wait_demand_start(st: NetRas4State, qh: u64, ovl_va: u64) -> u32 needs { NetRas4Host } {
+    if st.http_queue_map.lookup(qh).is_none() { return ERROR_INVALID_HANDLE }
+    if ovl_va != 0u64 {
+        return NetRas4Host.http_wait_for_demand_start(qh, ovl_va) ?? ERROR_CALL_NOT_IMPLEMENTED
+    }
+    ERROR_NOT_ENOUGH_MEMORY
+}
+
+priv fn http_wait_disconnect(st: NetRas4State, qh: u64, conn_id: u64) -> u32 {
+    if conn_id == 0u64 { return ERROR_CONNECTION_INVALID }
+    if st.http_queue_map.lookup(qh).is_none() { return ERROR_INVALID_HANDLE }
+    ERROR_CALL_NOT_IMPLEMENTED
+}

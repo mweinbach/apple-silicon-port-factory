@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{httpapi,netcfgx,snmpapi,svrapi,wlanui}.rs
+// and crates/win32-rt/src/misc/{httpapi/completion,snmpapi/retail51}.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/).
+// Copyright 1993-2026 the Wine project authors, 2002 Patrik Stridvall,
+// and 2007 Hans Leidekker. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Decoupled `NetRas4Host` service contract and fail-closed `.Unavailable`
+/// default layer for `win32_t3_net_ras_4`. Keeps the package a strict `caps: []`
+/// leaf with zero circular dependencies on sibling `win32-*` packages, zero
+/// OS sockets, and zero host filesystem access.
+namespace win32_t3_net_ras_4
+
+/// UTC calendar timestamp matching Win32 `SYSTEMTIME` (used for HTTP `Date:`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostSystemTime {
+    pub year: u16 = 1970u16
+    pub month: u16 = 1u16
+    pub day_of_week: u16 = 4u16
+    pub day: u16 = 1u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+}
+
+/// Share descriptor returned by `netapi_local_shares` (mirrors `SHARE_INFO_2`).
+@derive(Default, Eq, Show)
+pub struct HostShareInfo {
+    pub netname: str = ""
+    pub share_type: u32 = 0u32
+    pub remark: str = ""
+    pub path: str = ""
+}
+
+/// Result of reading bytes from a guest file handle (`HTTP_DATA_CHUNK_FROM_FILE_HANDLE`).
+@derive(Default, Eq, Show)
+pub struct HostFileReadResult {
+    pub status: u32 = ERROR_INVALID_HANDLE
+    pub data: Vec<u8> = []
+}
+
+/// Inbound HTTP/1.1 request delivered from a host TCP listener to `httpapi`.
+@derive(Default, Eq, Show)
+pub struct HostHttpRequest {
+    pub conn_token: u64 = 0u64
+    pub scheme: str = "http"
+    pub port: u16 = 80u16
+    pub method: str = "GET"
+    pub raw_url: str = "/"
+    pub version_major: u16 = 1u16
+    pub version_minor: u16 = 1u16
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub total_bytes_received: u64 = 0u64
+    pub local_sockaddr: Vec<u8> = []
+    pub remote_sockaddr: Vec<u8> = []
+}
+
+/// Outcome of polling/waiting for the next host TCP HTTP request on a queue.
+@derive(Eq, Show)
+pub enum HostHttpPoll {
+    Request(HostHttpRequest)
+    Shutdown
+    Unavailable
+}
+
+/// Optional host bridge wired by `port_runner` (or test layers).
+/// Default `NetRas4Host.Unavailable` is strictly fail-closed.
+pub service NetRas4Host default NetRas4Host.Unavailable {
+    // Guest memory probing (`Some(None)` = accessible, `Some(Some(va))` = inaccessible,
+    // `None` = probe unavailable).
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>>
+
+    // Process heap & `CoTaskMem` interop (`wlanui`, `snmpapi`, `netcfgx`).
+    // Returning `.None` / `false` lets `snmpapi` and `netcfgx` fall back to the
+    // caller-owned `GuestHeap` tracked in `NetRas4State`.
+    fn process_heap_alloc(zero: bool, bytes: u64) -> Option<u64>
+    fn process_heap_realloc(ptr: u64, bytes: u64) -> Option<u64>
+    fn process_heap_free(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> Option<u64>
+    fn co_task_mem_free(ptr: u64) -> bool
+
+    // Monotonic clock in ms (`SnmpSvcGetUptime`) and UTC wall clock (`httpapi` `Date:`).
+    fn monotonic_ms() -> Option<u64>
+    fn system_time_utc() -> Option<HostSystemTime>
+
+    // Strictly guest-local, non-symlink, <= 256 KiB read of `drivers\etc\{hosts,services}`
+    // for `SnmpSvcAddrToSocket`. Must NEVER read host `/etc/*` or invoke DNS.
+    fn read_guest_etc_text(win_path: str) -> Option<str>
+
+    // Optional `netapi32` interop for `svrapi` seeding and local server name validation.
+    fn netapi_local_shares() -> Option<Vec<HostShareInfo>>
+    fn netapi_computer_name() -> Option<str>
+
+    // `httpapi` host TCP listener, request polling, TCP response I/O, event & file hooks.
+    // `http_listener_bind` returns `.Some(0)` on success, `.Some(win32_err)` on bind failure,
+    // or `.None` when host networking is unavailable (fail-closed -> `ERROR_NOT_SUPPORTED`).
+    fn http_listener_bind(bind_key: str, scheme: str, port: u16) -> Option<u32>
+    fn http_listener_unbind(bind_key: str)
+    fn http_queue_wait_request(queue_handle: u64) -> HostHttpPoll
+    fn http_tcp_write(conn_token: u64, data: [u8], close_after: bool) -> Option<u32>
+    fn http_tcp_close(conn_token: u64)
+    fn http_wait_for_demand_start(queue_handle: u64, overlapped_va: u64) -> Option<u32>
+    fn event_verify_modify(event_handle: u64) -> Option<bool>
+    fn event_set(event_handle: u64) -> bool
+    fn file_read_at(file_handle: u64, offset: u64, max_len: u64) -> Option<HostFileReadResult>
+}
+
+/// Fail-closed default `NetRas4Host` layer used by `dispatch_va`.
+pub layer NetRas4Host.Unavailable: NetRas4Host {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+    fn process_heap_alloc(_z: bool, _b: u64) -> Option<u64> { .None }
+    fn process_heap_realloc(_p: u64, _b: u64) -> Option<u64> { .None }
+    fn process_heap_free(_p: u64) -> bool { false }
+    fn co_task_mem_alloc(_b: u64) -> Option<u64> { .None }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn monotonic_ms() -> Option<u64> { .None }
+    fn system_time_utc() -> Option<HostSystemTime> { .None }
+    fn read_guest_etc_text(_p: str) -> Option<str> { .None }
+    fn netapi_local_shares() -> Option<Vec<HostShareInfo>> { .None }
+    fn netapi_computer_name() -> Option<str> { .None }
+    fn http_listener_bind(_k: str, _s: str, _p: u16) -> Option<u32> { .None }
+    fn http_listener_unbind(_k: str) {}
+    fn http_queue_wait_request(_q: u64) -> HostHttpPoll { .Unavailable }
+    fn http_tcp_write(_c: u64, _d: [u8], _cl: bool) -> Option<u32> { .None }
+    fn http_tcp_close(_c: u64) {}
+    fn http_wait_for_demand_start(_q: u64, _o: u64) -> Option<u32> { .None }
+    fn event_verify_modify(_h: u64) -> Option<bool> { .None }
+    fn event_set(_h: u64) -> bool { false }
+    fn file_read_at(_h: u64, _o: u64, _m: u64) -> Option<HostFileReadResult> { .None }
+}
