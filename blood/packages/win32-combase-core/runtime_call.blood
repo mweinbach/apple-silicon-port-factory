@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/call_context.rs,
+// crates/win32-rt/src/misc/combase/runtime.rs, and
+// crates/win32-rt/src/misc/ole32/ole98.rs (adapted from Wine 12.0-rc2
+// dlls/combase/{combase.c,rpc.c,roapi.c}, dlls/ole32/ole2.c, and
+// include/{combaseapi.h,objidlbase.idl,roregistrationapi.h}).
+// Copyright 2005 Juan Lang, 2005-2006 Robert Shearman for CodeWeavers,
+// 2014 Martin Storsjo, 2016 Michael Mueller, and the Wine project authors.
+
+/// `IServerSecurity` call-context helpers (`3`), process/runtime/activation
+/// entry points (`12` plus `CoInitializeWOW`), and `ole98` hook DLL /
+/// exception-filter / `InternalCanMakeOutCall` exports (`8`).
+namespace win32_combase_core
+
+priv const EXCEPTION_CONTINUE_SEARCH: i32 = 0
+priv const EXCEPTION_EXECUTE_HANDLER: i32 = 1
+priv const EXCEPTION_EVENT_SYSTEM_CBADF00D: u32 = 0xCBAD_F00Du32
+priv const EXCEPTION_E_FAIL: u32 = 0x8000_4005u32
+priv const CALLCAT_SYNCHRONOUS: u32 = 1u32
+priv const ISMEX_SEND: u32 = 1u32
+priv const ISMEX_REPLIED: u32 = 8u32
+
+// ---------------------------------------------------------------------------
+// call_context.rs (3 exports)
+// ---------------------------------------------------------------------------
+
+priv fn server_security_call(
+    mut state: CombaseCoreState, slot: u64, args: [u64]
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let scratch = alloc_scratch(mut state, 24u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_guid(scratch, IID_ISERVER_SECURITY)
+    let hr = co_get_call_context(mut state, scratch, scratch + 16u64)
+    let raw = guest_rd_u64(scratch + 16u64) ?? 0u64
+    free_scratch(mut state, scratch)
+    if hr < 0i32 { return hr }
+    if raw == 0u64 { return E_NOINTERFACE }
+    if com_read_slot(raw, 2u64).is_err() { return E_POINTER }
+    let out_hr = match com_read_slot(raw, slot) {
+        .Ok(target) => {
+            let full: Vec<u64> = Vec.with_capacity(1u64 + args.len())
+            full.push(raw)
+            for i in 0u64..args.len() { full.push(args[i]) }
+            match invoke_fn(mut state, target, full.view_of()) {
+                .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                .None => E_NOTIMPL
+            }
+        }
+        .Err(e) => e
+    }
+    let _ = com_call_release(mut state, raw)
+    out_hr
+}
+
+priv fn co_query_client_blanket(
+    mut state: CombaseCoreState,
+    authn_svc: u64, authz_svc: u64, principal: u64,
+    authn_lvl: u64, imp_lvl: u64, privs: u64, caps: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    server_security_call(mut state, 3u64, [authn_svc, authz_svc, principal, authn_lvl, imp_lvl, privs, caps])
+}
+
+priv fn co_impersonate_client(mut state: CombaseCoreState) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    server_security_call(mut state, 4u64, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+}
+
+priv fn co_revert_to_self(mut state: CombaseCoreState) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    server_security_call(mut state, 5u64, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+}
+
+// ---------------------------------------------------------------------------
+// runtime.rs (12 active exports; CoInitializeWOW returns CO_E_NOT_SUPPORTED)
+// ---------------------------------------------------------------------------
+
+/// Query whether `clsid` was allowed via `CoAllowUnmarshalerCLSID`.
+pub fn is_unmarshaler_allowed(state: CombaseCoreState, clsid: Guid) -> bool {
+    state.allowed_unmarshalers.contains(clsid)
+}
+
+priv fn co_allow_unmarshaler_clsid(mut state: CombaseCoreState, clsid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let .Some(id) = guest_read_guid_checked(clsid_va) else { return E_INVALIDARG }
+    let _ = state.allowed_unmarshalers.insert(id)
+    S_OK
+}
+
+priv fn push_u16_le(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn sid_bytes(kind: u8) -> Vec<u8> {
+    // 0=BA (S-1-5-32-544), 1=SY (S-1-5-18), 2=IU (S-1-5-4),
+    // 3=PS (S-1-5-10), 4=WD (S-1-1-0).
+    let b: Vec<u8> = Vec.new()
+    b.push(1u8) // revision
+    match kind {
+        0u8 => {
+            b.push(2u8)
+            for _ in 0u64..5u64 { b.push(0u8) }
+            b.push(5u8)
+            push_u32_le(mut b, 32u32)
+            push_u32_le(mut b, 544u32)
+        }
+        1u8 | 2u8 | 3u8 => {
+            b.push(1u8)
+            for _ in 0u64..5u64 { b.push(0u8) }
+            b.push(5u8)
+            let sub: u32 = if kind == 1u8 { 18u32 } else if kind == 2u8 { 4u32 } else { 10u32 }
+            push_u32_le(mut b, sub)
+        }
+        _ => {
+            b.push(1u8)
+            for _ in 0u64..5u64 { b.push(0u8) }
+            b.push(1u8)
+            push_u32_le(mut b, 0u32)
+        }
+    }
+    move b
+}
+
+priv fn push_access_allowed_ace(mut dacl: Vec<u8>, mask: u32, sid_kind: u8) {
+    let sid = sid_bytes(sid_kind)
+    let ace_len = (8u64 + sid.len()).to_u16()
+    dacl.push(0u8) // ACCESS_ALLOWED_ACE_TYPE
+    dacl.push(0u8) // AceFlags
+    push_u16_le(mut dacl, ace_len)
+    push_u32_le(mut dacl, mask)
+    for i in 0u64..sid.len() { dacl.push(sid[i]) }
+}
+
+priv fn build_self_relative_com_sd(com_sd_type: u32) -> Vec<u8> {
+    let aces: Vec<u8> = Vec.new()
+    let ace_count: u16 = match com_sd_type {
+        0u32 => {
+            push_access_allowed_ace(mut aces, 0xBu32, 0u8) // BA
+            push_access_allowed_ace(mut aces, 0xBu32, 1u8) // SY
+            push_access_allowed_ace(mut aces, 0xBu32, 2u8) // IU
+            3u16
+        }
+        1u32 => {
+            push_access_allowed_ace(mut aces, 0x3u32, 3u8) // PS
+            push_access_allowed_ace(mut aces, 0x3u32, 1u8) // SY
+            push_access_allowed_ace(mut aces, 0x3u32, 0u8) // BA
+            3u16
+        }
+        2u32 => {
+            push_access_allowed_ace(mut aces, 0xBu32, 4u8)  // WD
+            push_access_allowed_ace(mut aces, 0x1Fu32, 0u8) // BA
+            2u16
+        }
+        _ => {
+            push_access_allowed_ace(mut aces, 0x3u32, 4u8) // WD
+            push_access_allowed_ace(mut aces, 0x7u32, 0u8) // BA
+            2u16
+        }
+    }
+    let owner = sid_bytes(0u8) // BA (16 bytes)
+    let dacl_size = (8u64 + aces.len()).to_u16()
+    let dacl_off: u32 = 20u32
+    let owner_off: u32 = dacl_off + dacl_size.to_u32()
+    let group_off: u32 = owner_off + owner.len().to_u32()
+    let sd: Vec<u8> = Vec.new()
+    sd.push(1u8) // Revision = SECURITY_DESCRIPTOR_REVISION
+    sd.push(0u8) // Sbz1
+    push_u16_le(mut sd, 0x8004u16) // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    push_u32_le(mut sd, owner_off)
+    push_u32_le(mut sd, group_off)
+    push_u32_le(mut sd, 0u32) // Sacl
+    push_u32_le(mut sd, dacl_off)
+    sd.push(2u8) // ACL_REVISION
+    sd.push(0u8)
+    push_u16_le(mut sd, dacl_size)
+    push_u16_le(mut sd, ace_count)
+    push_u16_le(mut sd, 0u16)
+    for i in 0u64..aces.len() { sd.push(aces[i]) }
+    for i in 0u64..owner.len() { sd.push(owner[i]) }
+    for i in 0u64..owner.len() { sd.push(owner[i]) }
+    move sd
+}
+
+priv fn co_get_system_security_permissions(
+    mut state: CombaseCoreState, com_sd_type: u32, pp_sd_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if pp_sd_va == 0u64 || !is_accessible(pp_sd_va, 8u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u64(pp_sd_va, 0u64)
+    let sddl = match com_sd_type {
+        0u32 => "O:BAG:BAD:(A;;0xb;;;BA)(A;;0xb;;;SY)(A;;0xb;;;IU)"
+        1u32 => "O:BAG:BAD:(A;;0x3;;;PS)(A;;0x3;;;SY)(A;;0x3;;;BA)"
+        2u32 => "O:BAG:BAD:(A;;0xb;;;WD)(A;;0x1f;;;BA)"
+        3u32 => "O:BAG:BAD:(A;;0x3;;;WD)(A;;0x7;;;BA)"
+        _ => return E_INVALIDARG
+    }
+    if CombaseCoreHost.convert_sddl_to_sd(sddl) is .Handled(ptr) {
+        if ptr == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(pp_sd_va, ptr)
+        return S_OK
+    }
+    let sd = build_self_relative_com_sd(com_sd_type)
+    let mem = local_mem_alloc(mut state, sd.len())
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_bytes(mem, sd.view_of())
+    let _ = guest_wr_u64(pp_sd_va, mem)
+    S_OK
+}
+
+priv fn co_get_caller_tid(state: CombaseCoreState, thread_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if thread_va == 0u64 || !is_accessible(thread_va, 4u64, true) { return E_POINTER }
+    let .Some(apt) = current_apartment_id(state) else { return CO_E_NOTINITIALIZED }
+    let tid = if apt.is_mta { 0u32 } else { CombaseCoreHost.current_thread_id() }
+    let _ = guest_wr_u32(thread_va, tid)
+    S_OK
+}
+
+priv fn co_is_handler_connected(obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if CombaseCoreHost.registered_proxy_connected(obj_va) is .Some(conn) {
+        return if conn { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if com_read_slot(obj_va, 0u64).is_ok()
+        && com_read_slot(obj_va, 1u64).is_ok()
+        && com_read_slot(obj_va, 2u64).is_ok()
+    {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn co_is_ole1_class(clsid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let .Some(id) = guest_read_guid_checked(clsid_va) else { return WIN32_FALSE }
+    let tail_ok = id.d2 == 0u16 && id.d3 == 0u16
+        && id.d4[0u64] == 0xC0u8 && id.d4[1u64] == 0u8 && id.d4[2u64] == 0u8
+        && id.d4[3u64] == 0u8 && id.d4[4u64] == 0u8 && id.d4[5u64] == 0u8
+        && id.d4[6u64] == 0u8 && id.d4[7u64] == 0x46u8
+    if !tail_ok { return WIN32_FALSE }
+    if (id.d1 >= 0x0003_0000u32 && id.d1 <= 0x0003_0023u32)
+        || (id.d1 >= 0x0003_0025u32 && id.d1 <= 0x0003_0036u32)
+        || id.d1 == 0x0004_3AD2u32
+    {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn dll_get_activation_factory(class_hstr: u64, factory_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if factory_va == 0u64 || !is_accessible(factory_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(factory_va, 0u64)
+    let name = match read_runtime_name(class_hstr) {
+        .Ok(n) => n
+        .Err(hr) => return hr
+    }
+    if name == "Windows.Foundation.PropertyValue" || name == "Windows.Foundation.Uri" {
+        if CombaseCoreHost.create_builtin_activation_factory(name, IID_IACTIVATION_FACTORY) is .Handled { hr, ptr } {
+            if hr >= 0i32 { let _ = guest_wr_u64(factory_va, ptr) }
+            return hr
+        }
+    }
+    REGDB_E_CLASSNOTREG
+}
+
+priv fn ro_get_server_activatable_classes(
+    server_hstr: u64, classes_va: u64, count_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if classes_va == 0u64 || count_va == 0u64
+        || !is_accessible(classes_va, 8u64, true) || !is_accessible(count_va, 4u64, true)
+    {
+        return E_POINTER
+    }
+    if read_runtime_name(server_hstr) is .Err(hr) { return hr }
+    let _ = guest_wr_u64(classes_va, 0u64)
+    let _ = guest_wr_u32(count_va, 0u32)
+    REGDB_E_CLASSNOTREG
+}
+
+priv fn ro_fail_fast(hr: i32, exception_count: u32, info_va: u64) -> CombaseCoreOutcome needs {
+    CombaseCoreHost
+} {
+    CombaseCoreHost.report_error_capture(hr)
+    .FailFast { code: hr.cast_unsigned(), exception_count, info_va }
+}
+
+priv fn co_invalidate_remote_machine_bindings(machine_va: u64) -> i32 needs { CombaseCoreHost } {
+    if machine_va == 0u64 || !is_accessible(machine_va, 2u64, false) { return E_INVALIDARG }
+    let is_admin = match CombaseCoreHost.is_user_an_admin() {
+        .Handled(b) => b
+        .Unavailable => false
+    }
+    if !is_admin { return E_ACCESSDENIED }
+    CO_S_MACHINENAMENOTFOUND
+}
+
+priv fn co_query_authentication_services(count_va: u64, services_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if count_va == 0u64 || services_va == 0u64
+        || !is_accessible(count_va, 4u64, true) || !is_accessible(services_va, 8u64, true)
+    {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(count_va, 0u32)
+    let _ = guest_wr_u64(services_va, 0u64)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// ole98.rs combase exports (8 exports)
+// ---------------------------------------------------------------------------
+
+priv fn hook_target_live(hmod: u64, pfn: u64) -> bool needs { CombaseCoreHost } {
+    if pfn == 0u64 { return false }
+    if hmod != 0u64 && !CombaseCoreHost.is_module_code_live(hmod, pfn) { return false }
+    validate_fn(pfn)
+}
+
+priv fn hk_find_and_load_dll() -> Option<HookDllState> needs { CombaseCoreHost } {
+    let .Some(clsid_text) = CombaseCoreHost.reg_query_string(
+        HKEY_LOCAL_MACHINE_ID, "Software\\Microsoft\\HookOleObject", "CLSID", false, true
+    ) else { return .None }
+    let .Some(clsid) = parse_braced_guid(clsid_text) else { return .None }
+    let id = guid_to_braced_str(clsid)
+    let .Some(dll_path) = CombaseCoreHost.reg_query_string(
+        HKEY_CLASSES_ROOT_ID, "CLSID\\$id\\InprocServer32", "", true, true
+    ) else { return .None }
+    if dll_path.is_empty() { return .None }
+    let hmod = CombaseCoreHost.load_library_ex(dll_path, 0u32)
+    if hmod == 0u64 { return .None }
+    .Some(HookDllState {
+        hmod
+        pfn_init: CombaseCoreHost.get_proc_address(hmod, "InitHookOle")
+        pfn_uninit: CombaseCoreHost.get_proc_address(hmod, "UninitHookOle")
+        pfn_enable: CombaseCoreHost.get_proc_address(hmod, "EnableHookObject")
+        pfn_get_hook: CombaseCoreHost.get_proc_address(hmod, "GetHookInterface")
+        pfn_register: CombaseCoreHost.get_proc_address(hmod, "HkOleRegisterObject")
+    })
+}
+
+priv fn acquire_hook_module(mut state: CombaseCoreState, load: bool, startup: bool) -> Option<HookDllState> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if startup {
+        state.hook_users += 1u64
+        if state.hook_users != 1u64 { return .None }
+    }
+    if state.hook_dll is .Some(m) {
+        return .Some(HookDllState {
+            hmod: m.hmod, pfn_init: m.pfn_init, pfn_uninit: m.pfn_uninit,
+            pfn_enable: m.pfn_enable, pfn_get_hook: m.pfn_get_hook, pfn_register: m.pfn_register
+        })
+    }
+    if !load || state.hook_loading { return .None }
+    state.hook_loading = true
+    let epoch = state.hook_epoch
+    let loaded_opt = hk_find_and_load_dll()
+    let ok = true
+    if startup {
+        ok = match loaded_opt {
+            .Some(m) => {
+                if hook_target_live(m.hmod, m.pfn_init) {
+                    match invoke_fn(mut state, m.pfn_init, []) {
+                        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed() == S_OK
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+    }
+    if state.hook_epoch != epoch {
+        if loaded_opt is .Some(m) {
+            if m.hmod != 0u64 { CombaseCoreHost.free_library(m.hmod) }
+        }
+        return .None
+    }
+    state.hook_loading = false
+    if ok {
+        match loaded_opt {
+            .Some(m) => {
+                let copy = HookDllState {
+                    hmod: m.hmod, pfn_init: m.pfn_init, pfn_uninit: m.pfn_uninit,
+                    pfn_enable: m.pfn_enable, pfn_get_hook: m.pfn_get_hook, pfn_register: m.pfn_register
+                }
+                state.hook_dll = .Some(move m)
+                return .Some(move copy)
+            }
+            .None => return .None
+        }
+    }
+    if loaded_opt is .Some(m) {
+        if m.hmod != 0u64 { CombaseCoreHost.free_library(m.hmod) }
+    }
+    .None
+}
+
+/// Lifecycle hook for `port_runner` when a COM apartment initializes (`ole98`).
+pub fn hook_apartment_started(mut state: CombaseCoreState) needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let _ = acquire_hook_module(mut state, true, true)
+}
+
+/// Lifecycle hook for `port_runner` when a COM apartment uninitializes (`ole98`).
+pub fn hook_apartment_stopped(mut state: CombaseCoreState) needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if state.hook_users > 0u64 { state.hook_users -= 1u64 }
+    if state.hook_users != 0u64 { return }
+    state.hook_epoch = wrap_add64(state.hook_epoch, 1u64)
+    state.hook_loading = false
+    let retired = std.mem.take(mut state.hook_dll)
+    if retired is .Some(m) {
+        if m.hmod != 0u64 {
+            if hook_target_live(m.hmod, m.pfn_uninit) {
+                let _ = invoke_fn(mut state, m.pfn_uninit, [])
+            }
+            CombaseCoreHost.free_library(m.hmod)
+        }
+    }
+}
+
+priv fn enable_hook_object(mut state: CombaseCoreState, b_enable: i32, pb_prev_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if pb_prev_va != 0u64 && !is_accessible(pb_prev_va, 4u64, true) { return E_POINTER }
+    let .Some(m) = acquire_hook_module(mut state, b_enable == WIN32_TRUE, false) else { return E_UNEXPECTED }
+    if m.pfn_enable == 0u64 { return E_UNEXPECTED }
+    if pb_prev_va != 0u64 && !is_accessible(pb_prev_va, 4u64, true) { return E_POINTER }
+    if !hook_target_live(m.hmod, m.pfn_enable) { return E_POINTER }
+    match invoke_fn(mut state, m.pfn_enable, [b_enable.cast_unsigned().to_u64(), pb_prev_va]) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_UNEXPECTED
+    }
+}
+
+priv fn get_hook_interface(mut state: CombaseCoreState, pp_hook_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if pp_hook_va != 0u64 && !is_accessible(pp_hook_va, 8u64, true) { return E_POINTER }
+    let .Some(m) = acquire_hook_module(mut state, false, false) else { return E_NOINTERFACE }
+    if m.pfn_get_hook == 0u64 { return E_NOINTERFACE }
+    if !hook_target_live(m.hmod, m.pfn_get_hook) { return E_POINTER }
+    match invoke_fn(mut state, m.pfn_get_hook, [pp_hook_va]) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOINTERFACE
+    }
+}
+
+priv fn hk_ole_register_object(
+    mut state: CombaseCoreState, rclsid_va: u64, riid_va: u64, pv_obj: u64, f_new: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if rclsid_va != 0u64 && !is_accessible(rclsid_va, 16u64, false) { return E_POINTER }
+    if riid_va != 0u64 && !is_accessible(riid_va, 16u64, false) { return E_POINTER }
+    let .Some(m) = acquire_hook_module(mut state, false, false) else { return E_NOINTERFACE }
+    if m.pfn_register == 0u64 { return E_NOINTERFACE }
+    if !hook_target_live(m.hmod, m.pfn_register) { return E_POINTER }
+    match invoke_fn(mut state, m.pfn_register, [rclsid_va, riid_va, pv_obj, f_new.cast_unsigned().to_u64()]) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOINTERFACE
+    }
+}
+
+priv fn read_exception_record(lpep_va: u64) -> Option<(u64, u32)> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if lpep_va == 0u64 || !is_accessible(lpep_va, 8u64, false) { return .None }
+    let rec = port_guest_mem.GuestMemSys.rd_u64(lpep_va)
+    if rec == 0u64 || !is_accessible(rec, 4u64, false) { return .None }
+    .Some((rec, port_guest_mem.GuestMemSys.rd_u32(rec)))
+}
+
+priv fn rpc_exception_filter_default(code: u32) -> i32 needs { CombaseCoreHost } {
+    if CombaseCoreHost.rpc_exception_filter(code) is .Some(v) { return v }
+    match code {
+        0x8000_0001u32 | 0x8000_0002u32 | 0x8000_0003u32
+        | 0xC000_0005u32 | 0xC000_0006u32 | 0xC000_001Du32
+        | 0xC000_0096u32 | 0xC000_00AAu32 | 0xC000_00FDu32
+        | 0xC000_0194u32 | 0xC000_0235u32 => EXCEPTION_CONTINUE_SEARCH
+        _ => EXCEPTION_EXECUTE_HANDLER
+    }
+}
+
+priv fn server_exception_filter(lpep_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let .Some((_, code)) = read_exception_record(lpep_va) else { return EXCEPTION_CONTINUE_SEARCH }
+    rpc_exception_filter_default(code)
+}
+
+priv fn is_callframe_handled_code(code: u32) -> bool {
+    match code {
+        0x0000_0000u32 | 0x0000_000Eu32 | 0xC000_0002u32
+        | 0xC000_0017u32 | 0x0000_06F5u32 | 0xC000_0004u32
+        | 0xC003_0009u32 | 0xC000_000Du32 | 0x8000_4005u32 => true
+        _ => false
+    }
+}
+
+priv fn internal_call_frame_exception_filter(lpep_va: u64, phr_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let .Some((rec, code)) = read_exception_record(lpep_va) else { return EXCEPTION_CONTINUE_SEARCH }
+    if is_callframe_handled_code(code) {
+        if phr_va != 0u64 && is_accessible(phr_va, 4u64, true) {
+            let hr_code = code
+            if code == EXCEPTION_E_FAIL && is_accessible(rec, 0x28u64, false) {
+                if port_guest_mem.GuestMemSys.rd_u32(rec + 0x18u64) == 1u32 {
+                    hr_code = port_guest_mem.GuestMemSys.rd_u32(rec + 0x20u64)
+                }
+            }
+            let _ = guest_wr_u32(phr_va, hr_code)
+        }
+        return EXCEPTION_EXECUTE_HANDLER
+    }
+    if code == EXCEPTION_EVENT_SYSTEM_CBADF00D { return EXCEPTION_CONTINUE_SEARCH }
+    let disp = rpc_exception_filter_default(code)
+    if disp == EXCEPTION_EXECUTE_HANDLER && phr_va != 0u64 && is_accessible(phr_va, 4u64, true) {
+        let _ = guest_wr_u32(phr_va, code)
+    }
+    disp
+}
+
+priv fn internal_can_make_out_call(call_type: u32) -> i32 needs { CombaseCoreHost } {
+    let ismex = CombaseCoreHost.in_send_message_ex()
+    if call_type == CALLCAT_SYNCHRONOUS && (ismex & (ISMEX_SEND | ISMEX_REPLIED)) == ISMEX_SEND {
+        RPC_E_CANTCALLOUT_ININPUTSYNCCALL
+    } else {
+        S_OK
+    }
+}

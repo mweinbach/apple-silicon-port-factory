@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase.rs (Wine 11.23 / 12.0-rc2
+// dlls/combase/roerrorapi.c and dlls/combase/combase.c).
+// Copyright 2016 Michael Mueller, 2019-2021 Jacek Caban, and the Wine project authors.
+
+/// WinRT `IRestrictedErrorInfo` / `ILanguageExceptionErrorInfo`, error
+/// reporting exports (`RoOriginateError*`, `RoTransformError*`, `RoClearError`,
+/// `RoGetErrorReportingFlags`, `RoSetErrorReportingFlags`,
+/// `RoReportUnhandledError`, `{Get,Set}RestrictedErrorInfo`), and
+/// `IAgileReference` (`RoGetAgileReference`).
+namespace win32_combase_core
+
+priv const ROERR_TRACE_SIG: u64 = 0x3130_3052_5245_4F52u64 // "ROERR001" LE
+priv const AGILEREFERENCE_DEFAULT: u32 = 0u32
+priv const AGILEREFERENCE_DELAYEDMARSHAL: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// RestrictedErrorObj (vtbl_rei @ +0, vtbl_lei @ +8, Trace @ +24 [24 bytes])
+// ---------------------------------------------------------------------------
+
+priv fn next_ro_reference(mut state: CombaseCoreState) -> Vec<u16> {
+    let id = state.next_ro_ref_id
+    state.next_ro_ref_id += 1u64
+    let s = "RO-"
+    push_hex_upper(mut s, id, 16u64)
+    str_to_utf16(s)
+}
+
+priv fn format_default_error_desc(error: i32) -> Vec<u16> {
+    let s = "Error 0x"
+    push_hex_upper(mut s, error.cast_unsigned().to_u64(), 8u64)
+    str_to_utf16(s)
+}
+
+/// Create a live `IRestrictedErrorInfo` object (exposed for `win32_combase_c` wiring).
+pub fn create_restricted_error_info(
+    mut state: CombaseCoreState, error: i32, move message: Vec<u16>, lang_ex: u64
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    if lang_ex != 0u64 {
+        let _ = com_call_add_ref(mut state, lang_ex)
+    }
+    let desc: Vec<u16> = if message.is_empty() {
+        format_default_error_desc(error)
+    } else {
+        let copy: Vec<u16> = Vec.with_capacity(message.len())
+        for i in 0u64..message.len() { copy.push(message[i]) }
+        move copy
+    }
+    let va = alloc_scratch(mut state, 48u64)
+    if va == 0u64 {
+        if lang_ex != 0u64 { let _ = com_call_release(mut state, lang_ex) }
+        return 0u64
+    }
+    let _ = guest_wr_u64(va, state.vtables.rei)
+    let _ = guest_wr_u64(va + 8u64, state.vtables.lei)
+    let _ = guest_wr_u32(va + 16u64, 1u32)
+    let _ = guest_wr_u64(va + 24u64, ROERR_TRACE_SIG)
+    let reference = next_ro_reference(mut state)
+    state.rei_objs.insert(va, RestrictedErrorEntry {
+        refs: 1u32
+        error
+        description: move desc
+        restricted_description: move message
+        capability_sid: Vec.new()
+        reference: move reference
+        lang_exception: lang_ex
+    })
+    va
+}
+
+/// True iff `va` is a live `IRestrictedErrorInfo` object owned by `state`.
+pub fn is_live_restricted_error(state: CombaseCoreState, va: u64) -> bool {
+    state.rei_objs.contains(va)
+}
+
+/// Return the stored `HRESULT` of a live `IRestrictedErrorInfo` object.
+pub fn restricted_error_code(state: CombaseCoreState, va: u64) -> Option<i32> {
+    if state.rei_objs.get_view(va) is .Some(e) {
+        .Some(e.error)
+    } else {
+        .None
+    }
+}
+
+priv fn rei_add_ref(mut state: CombaseCoreState, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.rei_objs.remove(base) is .Some(e) {
+        let nr = wrap_add32(e.refs, 1u32)
+        e.refs = nr
+        state.rei_objs.insert(base, move e)
+        let _ = guest_wr_u32(base + 16u64, nr)
+        return nr
+    }
+    0u32
+}
+
+priv fn rei_release(mut state: CombaseCoreState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if state.rei_objs.remove(base) is .Some(e) {
+        if e.refs > 1u32 {
+            let nr = e.refs - 1u32
+            e.refs = nr
+            state.rei_objs.insert(base, move e)
+            let _ = guest_wr_u32(base + 16u64, nr)
+            return nr
+        }
+        let lang_ex = e.lang_exception
+        free_scratch(mut state, base)
+        if lang_ex != 0u64 {
+            let _ = com_call_release(mut state, lang_ex)
+        }
+        return 0u32
+    }
+    0u32
+}
+
+priv fn rei_qi(mut state: CombaseCoreState, base: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if ppv_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_read_guid_checked(riid_va) else { return E_POINTER }
+    if !state.rei_objs.contains(base) { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IRESTRICTED_ERROR_INFO || iid == IID_IAGILE_OBJECT {
+        let _ = rei_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base)
+        return S_OK
+    }
+    if iid == IID_ILANGUAGE_EXCEPTION_ERROR_INFO {
+        let _ = rei_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn rei_get_error_details(
+    mut state: CombaseCoreState, base: u64, desc_va: u64, err_va: u64, rdesc_va: u64, sid_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if desc_va == 0u64 || err_va == 0u64 || rdesc_va == 0u64 || sid_va == 0u64 { return E_POINTER }
+    let .Some(e) = state.rei_objs.remove(base) else { return E_INVALIDARG }
+    let err_code = e.error
+    let b_desc = alloc_bstr_from_units(mut state, e.description.view_of())
+    let b_rdesc = alloc_bstr_from_units(mut state, e.restricted_description.view_of())
+    let b_sid = alloc_bstr_from_units(mut state, e.capability_sid.view_of())
+    state.rei_objs.insert(base, move e)
+    let _ = guest_wr_u64(desc_va, b_desc)
+    let _ = guest_wr_i32(err_va, err_code)
+    let _ = guest_wr_u64(rdesc_va, b_rdesc)
+    let _ = guest_wr_u64(sid_va, b_sid)
+    S_OK
+}
+
+priv fn rei_get_reference(mut state: CombaseCoreState, base: u64, ref_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if ref_va == 0u64 { return E_POINTER }
+    let .Some(e) = state.rei_objs.remove(base) else { return E_INVALIDARG }
+    let b_ref = alloc_bstr_from_units(mut state, e.reference.view_of())
+    state.rei_objs.insert(base, move e)
+    let _ = guest_wr_u64(ref_va, b_ref)
+    S_OK
+}
+
+priv fn dispatch_rei_slot(
+    mut state: CombaseCoreState, slot: u64, a: Win64Args
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    match slot {
+        0u64 => res_i32(rei_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => res_u32(rei_add_ref(mut state, a.rcx))
+        2u64 => res_u32(rei_release(mut state, a.rcx))
+        3u64 => res_i32(rei_get_error_details(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        4u64 => res_i32(rei_get_reference(mut state, a.rcx, a.rdx))
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_lei_slot(
+    mut state: CombaseCoreState, slot: u64, a: Win64Args
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(rei_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(rei_add_ref(mut state, base))
+        2u64 => res_u32(rei_release(mut state, base))
+        3u64 => {
+            if a.rdx == 0u64 { return res_i32(E_POINTER) }
+            let ex: u64 = match state.rei_objs.get_view(base) {
+                .Some(e) => e.lang_exception
+                .None => return res_i32(E_INVALIDARG)
+            }
+            if ex != 0u64 { let _ = com_call_add_ref(mut state, ex) }
+            let _ = guest_wr_u64(a.rdx, ex)
+            res_i32(S_OK)
+        }
+        _ => .Unimplemented
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WinRT error reporting exports (10 exports)
+// ---------------------------------------------------------------------------
+
+priv fn originate_error_inner(
+    mut state: CombaseCoreState, error: i32, move message: Vec<u16>, lang_ex: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if error >= 0i32 { return WIN32_FALSE }
+    if (state.ro_error_flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO) == 0u32 {
+        let info = create_restricted_error_info(mut state, error, move message, lang_ex)
+        if info == 0u64 { return WIN32_FALSE }
+        let hr = set_restricted_error_info(mut state, info)
+        let _ = rei_release(mut state, info)
+        if hr < 0i32 { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+priv fn ro_originate_error(mut state: CombaseCoreState, error: i32, msg_hstr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let units = read_hstring_units(msg_hstr)
+    originate_error_inner(mut state, error, move units, 0u64)
+}
+
+priv fn ro_originate_error_w(
+    mut state: CombaseCoreState, error: i32, cch_max: u32, msg_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if error >= 0i32 { return WIN32_FALSE }
+    let units: Vec<u16> = Vec.new()
+    if msg_va != 0u64 {
+        let limit: u64 = if cch_max == 0u32 || cch_max > 512u32 { 512u64 } else { cch_max.to_u64() }
+        for i in 0u64..limit {
+            let ch = guest_rd_u16(msg_va + i * 2u64) ?? 0u16
+            if ch == 0u16 { break }
+            units.push(ch)
+        }
+    }
+    originate_error_inner(mut state, error, move units, 0u64)
+}
+
+priv fn ro_originate_language_exception(
+    mut state: CombaseCoreState, error: i32, msg_hstr: u64, lang_ex: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let units = read_hstring_units(msg_hstr)
+    originate_error_inner(mut state, error, move units, lang_ex)
+}
+
+priv fn ro_transform_error(
+    mut state: CombaseCoreState, old_err: i32, new_err: i32, msg_hstr: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if old_err == new_err || (old_err >= 0i32 && new_err >= 0i32) { return WIN32_FALSE }
+    let units = read_hstring_units(msg_hstr)
+    originate_error_inner(mut state, new_err, move units, 0u64)
+}
+
+priv fn ro_transform_error_w(
+    mut state: CombaseCoreState, old_err: i32, new_err: i32, cch_max: u32, msg_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if old_err == new_err || (old_err >= 0i32 && new_err >= 0i32) { return WIN32_FALSE }
+    ro_originate_error_w(mut state, new_err, cch_max, msg_va)
+}
+
+priv fn ro_clear_error(mut state: CombaseCoreState) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let _ = set_restricted_error_info(mut state, 0u64)
+}
+
+priv fn ro_get_error_reporting_flags(state: CombaseCoreState, pflags_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pflags_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(pflags_va, state.ro_error_flags)
+    S_OK
+}
+
+priv fn ro_set_error_reporting_flags(mut state: CombaseCoreState, flags: u32) -> i32 {
+    if (flags & (0xFFFF_FFFFu32 ^ RO_ERROR_REPORTING_VALID_MASK)) != 0u32 { return E_INVALIDARG }
+    if (flags & RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS) != 0u32
+        && (flags & RO_ERROR_REPORTING_FORCEEXCEPTIONS) != 0u32
+    {
+        return E_INVALIDARG
+    }
+    if (flags & RO_ERROR_REPORTING_USESETERRORINFO) != 0u32
+        && (flags & RO_ERROR_REPORTING_SUPPRESSSETERRORINFO) != 0u32
+    {
+        return E_INVALIDARG
+    }
+    state.ro_error_flags = flags
+    S_OK
+}
+
+priv fn ro_report_unhandled_error(mut state: CombaseCoreState, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let .Some(err_code) = restricted_error_code(state, info_va) else { return E_INVALIDARG }
+    let _ = com_call_add_ref(mut state, info_va)
+    match CombaseCoreHost.report_unhandled_error(info_va, err_code) {
+        .Handled(hr) => hr
+        .Unavailable => {
+            let _ = com_call_release(mut state, info_va)
+            S_OK
+        }
+    }
+}
+
+priv fn set_restricted_error_info(mut state: CombaseCoreState, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if info_va != 0u64 && CombaseCoreHost.thread_state_closing() { return E_UNEXPECTED }
+    if info_va != 0u64 {
+        let _ = com_call_add_ref(mut state, info_va)
+    }
+    let tid = CombaseCoreHost.current_thread_id()
+    let ts = get_thread_state(state, tid)
+    let old = ts.restricted_error
+    ts.restricted_error = info_va
+    set_thread_state(mut state, tid, ts)
+    CombaseCoreHost.ole_tls_refresh()
+    if old != 0u64 {
+        let _ = com_call_release(mut state, old)
+    }
+    S_OK
+}
+
+priv fn get_restricted_error_info(mut state: CombaseCoreState, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let tid = CombaseCoreHost.current_thread_id()
+    let ts = get_thread_state(state, tid)
+    let cur = ts.restricted_error
+    ts.restricted_error = 0u64
+    set_thread_state(mut state, tid, ts)
+    CombaseCoreHost.ole_tls_refresh()
+    let _ = guest_wr_u64(out_va, cur)
+    if cur == 0u64 { S_FALSE } else { S_OK }
+}
+
+// ---------------------------------------------------------------------------
+// IAgileReference (`RoGetAgileReference`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_agile_slot(
+    mut state: CombaseCoreState, slot: u64, a: Win64Args
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let base = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_read_guid_checked(a.rdx) else { return res_i32(E_POINTER) }
+            if !state.agile_objs.contains(base) { return res_i32(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IAGILE_REFERENCE || iid == IID_IAGILE_OBJECT {
+                if state.agile_objs.remove(base) is .Some(e) {
+                    let next = e
+                    next.refs = wrap_add32(next.refs, 1u32)
+                    state.agile_objs.insert(base, next)
+                }
+                let _ = guest_wr_u64(a.r8, base)
+                return res_i32(S_OK)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => {
+            if state.agile_objs.remove(base) is .Some(e) {
+                let next = e
+                let nr = wrap_add32(next.refs, 1u32)
+                next.refs = nr
+                state.agile_objs.insert(base, next)
+                return res_u32(nr)
+            }
+            res_u32(0u32)
+        }
+        2u64 => {
+            if state.agile_objs.remove(base) is .Some(e) {
+                if e.refs > 1u32 {
+                    let next = e
+                    let nr = next.refs - 1u32
+                    next.refs = nr
+                    state.agile_objs.insert(base, next)
+                    return res_u32(nr)
+                }
+                let obj = e.obj_va
+                free_scratch(mut state, base)
+                if obj != 0u64 { let _ = com_call_release(mut state, obj) }
+                return res_u32(0u32)
+            }
+            res_u32(0u32)
+        }
+        3u64 => {
+            if a.r8 == 0u64 { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_read_guid_checked(a.rdx) else { return res_i32(E_INVALIDARG) }
+            let obj: u64 = match state.agile_objs.get_view(base) {
+                .Some(e) => e.obj_va
+                .None => return res_i32(E_INVALIDARG)
+            }
+            if obj == 0u64 { return res_i32(E_UNEXPECTED) }
+            match com_call_qi(mut state, obj, iid) {
+                .Ok(p) => {
+                    let _ = guest_wr_u64(a.r8, p)
+                    res_i32(S_OK)
+                }
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn object_has_interface(mut state: CombaseCoreState, obj_va: u64, iid: Guid) -> bool needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    match com_call_qi(mut state, obj_va, iid) {
+        .Ok(p) => {
+            let _ = com_call_release(mut state, p)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn ro_get_agile_reference(
+    mut state: CombaseCoreState, options: u32, riid_va: u64, punk_va: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if options != AGILEREFERENCE_DEFAULT && options != AGILEREFERENCE_DELAYEDMARSHAL {
+        return E_INVALIDARG
+    }
+    if punk_va == 0u64 { return E_INVALIDARG }
+    let .Some(req_iid) = guest_read_guid_checked(riid_va) else { return E_INVALIDARG }
+    if !object_has_interface(mut state, punk_va, req_iid) { return E_NOINTERFACE }
+    if object_has_interface(mut state, punk_va, IID_INO_MARSHAL) { return CO_E_NOT_SUPPORTED }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let va = alloc_scratch(mut state, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, state.vtables.agile)
+    let _ = com_call_add_ref(mut state, punk_va)
+    state.agile_objs.insert(va, AgileRefEntry { refs: 1u32, obj_va: punk_va })
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}

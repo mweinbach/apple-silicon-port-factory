@@ -1,0 +1,1254 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase.rs and
+// crates/win32-rt/src/misc/combase/{call_context,class_info,ext485,
+// hstring_wire,instance,irot,objref124,retail,runtime,surrogate500,
+// tracing522}.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/combase/tests/).
+// Copyright 2002-2007 Robert Shearman for CodeWeavers, 2005 Juan Lang,
+// 2009 Huw D M Davies, 2014 Martin Storsjo, 2016 Michael Mueller, and
+// the Wine project authors.
+
+/// Unit tests for `win32_combase_core` (Wave W2 slot `0x16`).
+namespace win32_combase_core
+
+priv const MOCK_FN_BASE: u64 = 0x1000_0000u64
+priv const MOCK_FN_END: u64 = 0x1001_0000u64
+priv const MOCK_FN_INSPECT: u64 = 0x1000_0010u64
+priv const MOCK_FN_QI_STD: u64 = 0x1000_0020u64
+priv const MOCK_FN_ADDREF: u64 = 0x1000_0030u64
+priv const MOCK_FN_RELEASE: u64 = 0x1000_0040u64
+priv const MOCK_FN_STREAM_READ: u64 = 0x1000_0050u64
+priv const MOCK_FN_STREAM_WRITE: u64 = 0x1000_0060u64
+priv const MOCK_FN_RO_FACTORY_CB: u64 = 0x1000_0070u64
+priv const MOCK_FN_ACTIVATE_INST: u64 = 0x1000_0080u64
+priv const MOCK_FN_CTX_CB: u64 = 0x1000_0090u64
+priv const MOCK_FN_CML_SR2: u64 = 0x1000_00A0u64
+priv const MOCK_FN_MF_RETRY: u64 = 0x1000_00B0u64
+priv const MOCK_FN_AT_GCO: u64 = 0x1000_00C0u64
+priv const MOCK_FN_PFI_LOOKUP: u64 = 0x1000_00D0u64
+priv const MOCK_FN_QI_AGILE: u64 = 0x1000_00E0u64
+priv const MOCK_FN_QI_NO_ITF: u64 = 0x1000_00F0u64
+priv const MOCK_FN_QI_ACTIVE: u64 = 0x1000_0100u64
+
+priv const CTRL_TID: u64 = 0x00u64
+priv const CTRL_PID: u64 = 0x08u64
+priv const CTRL_IS_ADMIN: u64 = 0x10u64
+priv const CTRL_IN_SEND_MSG: u64 = 0x18u64
+priv const CTRL_STREAM_BUF: u64 = 0x20u64
+priv const CTRL_INSPECT_HDR: u64 = 0x28u64
+priv const CTRL_UNHANDLED_CNT: u64 = 0x30u64
+priv const CTRL_UNHANDLED_HR: u64 = 0x38u64
+priv const CTRL_CML_ATTEMPTS: u64 = 0x40u64
+priv const CTRL_CML_MF_CALLS: u64 = 0x48u64
+priv const CTRL_CML_MF_VA: u64 = 0x50u64
+priv const CTRL_AT_MODE: u64 = 0x58u64
+priv const CTRL_AT_LOCK_CNT: u64 = 0x60u64
+priv const CTRL_AT_REL_CNT: u64 = 0x68u64
+priv const CTRL_WPP_CB: u64 = 0x70u64
+priv const CTRL_WPP_TRACE_CNT: u64 = 0x78u64
+priv const CTRL_PE_MODE: u64 = 0x80u64
+priv const CTRL_VER_MS: u64 = 0x88u64
+priv const CTRL_VER_LS: u64 = 0x90u64
+priv const CTRL_FACTORY_OBJ: u64 = 0x98u64
+priv const CTRL_INSTANCE_OBJ: u64 = 0xA0u64
+priv const CTRL_NOMARSHAL_OBJ: u64 = 0xA8u64
+priv const CTRL_CTX_CB_CNT: u64 = 0xB0u64
+priv const CTRL_OBJ_REFS: u64 = 0xB8u64
+priv const CTRL_APP_CONTAINER: u64 = 0xC0u64
+priv const CTRL_FILE_EXISTS: u64 = 0xC8u64
+priv const CTRL_AT_HOST_TID: u64 = 0xD0u64
+priv const CTRL_SIZE: u64 = 0x100u64
+
+priv fn t_alloc(mut st: CombaseCoreState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = alloc_scratch(mut st, n)
+    assert(p != 0u64)
+    p
+}
+
+priv fn t_wide(mut st: CombaseCoreState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_utf16(s)
+    let p = alloc_wide_z_scratch(mut st, units.view_of())
+    assert(p != 0u64)
+    p
+}
+
+priv fn t_guid(mut st: CombaseCoreState, g: Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut st, 16u64)
+    assert(guest_write_guid(p, g))
+    p
+}
+
+priv fn t_stack(mut st: CombaseCoreState, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if extra.is_empty() { return 0u64 }
+    let p = t_alloc(mut st, extra.len() * 8u64)
+    for i in 0u64..extra.len() {
+        assert(guest_wr_u64(p + i * 8u64, extra[i]))
+    }
+    p
+}
+
+priv fn t_hstr(mut st: CombaseCoreState, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let units = str_to_utf16(s)
+    if units.is_empty() { return 0u64 }
+    let buf_out = t_alloc(mut st, 8u64)
+    let hdl_out = t_alloc(mut st, 8u64)
+    let hs_out = t_alloc(mut st, 8u64)
+    assert(t_call_i32(mut st, "WindowsPreallocateStringBuffer", Win64Args.from_regs(units.len(), buf_out, hdl_out, 0u64, 0u64)) == S_OK)
+    let buf = guest_rd_u64(buf_out) ?? 0u64
+    let hdl = guest_rd_u64(hdl_out) ?? 0u64
+    assert(buf != 0u64 && hdl != 0u64)
+    for i in 0u64..units.len() {
+        assert(guest_wr_u16(buf + i * 2u64, units[i]))
+    }
+    assert(t_call_i32(mut st, "WindowsPromoteStringBuffer", Win64Args.from_regs(hdl, hs_out, 0u64, 0u64, 0u64)) == S_OK)
+    guest_rd_u64(hs_out) ?? 0u64
+}
+
+priv fn t_make_com_obj(mut st: CombaseCoreState, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = t_alloc(mut st, slots.len() * 8u64)
+    for i in 0u64..slots.len() {
+        assert(guest_wr_u64(vtbl + i * 8u64, slots[i]))
+    }
+    let obj = t_alloc(mut st, 16u64)
+    assert(guest_wr_u64(obj, vtbl))
+    obj
+}
+
+priv fn t_call(mut st: CombaseCoreState, name: str, a: Win64Args) -> CombaseCoreOutcome needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let .Some(id) = export_id_by_name(name) else {
+        assert(false)
+        return .Unimplemented
+    }
+    let .Some(out) = dispatch_by_id_with_host(mut st, id, a) else {
+        assert(false)
+        return .Unimplemented
+    }
+    out
+}
+
+priv fn t_call_i32(mut st: CombaseCoreState, name: str, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    match t_call(mut st, name, a) {
+        .Return(v) => v.cast_signed()
+        _ => {
+            assert(false)
+            -1i32
+        }
+    }
+}
+
+priv fn t_call_u32(mut st: CombaseCoreState, name: str, a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    match t_call(mut st, name, a) {
+        .Return(v) => v
+        _ => {
+            assert(false)
+            0u32
+        }
+    }
+}
+
+priv fn t_call_u64(mut st: CombaseCoreState, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    match t_call(mut st, name, a) {
+        .Return64(v) => v
+        _ => {
+            assert(false)
+            0u64
+        }
+    }
+}
+
+priv fn t_call_exc(mut st: CombaseCoreState, name: str, a: Win64Args) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    match t_call(mut st, name, a) {
+        .RaiseException { code, fallback_rax: _ } => code
+        _ => {
+            assert(false)
+            0u32
+        }
+    }
+}
+
+priv fn t_ctrl_rd(ctrl: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    guest_rd_u64(ctrl + off) ?? 0u64
+}
+
+priv fn t_ctrl_wr(ctrl: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(ctrl + off, v)
+}
+
+priv fn mock_build_pe_bytes(machine: u16) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(128u64)
+    for _ in 0u64..128u64 { b.push(0u8) }
+    let s = b.items.slice_mut(0u64, 128u64)
+    s[0u64] = 0x4Du8
+    s[1u64] = 0x5Au8
+    s[60u64] = 64u8
+    s[64u64] = 0x50u8
+    s[65u64] = 0x45u8
+    s[68u64] = (machine & 0xFFu16).to_u8()
+    s[69u64] = ((machine >> 8u16) & 0xFFu16).to_u8()
+    move b
+}
+
+priv fn mock_build_version_blob(ms: u32, ls: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    // wLength=92, wValueLength=52, wType=0, szKey="VS_VERSION_INFO\0" (32 bytes -> offset 38 -> align 40)
+    b.push(92u8)
+    b.push(0u8)
+    b.push(52u8)
+    b.push(0u8)
+    b.push(0u8)
+    b.push(0u8)
+    let key = str_to_utf16("VS_VERSION_INFO")
+    for i in 0u64..key.len() {
+        b.push((key[i] & 0xFFu16).to_u8())
+        b.push(((key[i] >> 8u16) & 0xFFu16).to_u8())
+    }
+    b.push(0u8)
+    b.push(0u8)
+    while (b.len() % 4u64) != 0u64 { b.push(0u8) }
+    // VS_FIXEDFILEINFO (52 bytes): signature 0xFEEF04BD at +0, FileVersionMS at +8, LS at +12
+    b.push(0xBDu8)
+    b.push(0x04u8)
+    b.push(0xEFu8)
+    b.push(0xFEu8)
+    for _ in 0u64..4u64 { b.push(0u8) }
+    for sh in 0u32..4u32 { b.push(((ms >> (sh * 8u32)) & 0xFFu32).to_u8()) }
+    for sh in 0u32..4u32 { b.push(((ls >> (sh * 8u32)) & 0xFFu32).to_u8()) }
+    for _ in 0u64..36u64 { b.push(0u8) }
+    move b
+}
+
+priv layer MockCombaseHost(ctrl: u64): CombaseCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool { fn_va >= MOCK_FN_BASE && fn_va < MOCK_FN_END }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        match fn_va {
+            MOCK_FN_INSPECT => {
+                let src = t_ctrl_rd(ctrl, CTRL_INSPECT_HDR)
+                let size = args[2u64]
+                let dst = args[3u64]
+                let _ = guest_copy(dst, src, size)
+                .Some(0u64)
+            }
+            MOCK_FN_QI_STD | MOCK_FN_QI_AGILE => {
+                let this_va = args[0u64]
+                let riid_va = args[1u64]
+                let ppv_va = args[2u64]
+                let .Some(iid) = guest_read_guid(riid_va) else { return .Some(E_POINTER.cast_unsigned().to_u64()) }
+                let allow_agile = fn_va == MOCK_FN_QI_AGILE
+                let is_nm = this_va == t_ctrl_rd(ctrl, CTRL_NOMARSHAL_OBJ) && this_va != 0u64
+                if iid == IID_IUNKNOWN || iid == IID_IACTIVATION_FACTORY || iid == IID_IDISPATCH
+                    || (allow_agile && iid == IID_IAGILE_OBJECT)
+                    || (is_nm && iid == IID_INO_MARSHAL)
+                {
+                    t_ctrl_wr(ctrl, CTRL_OBJ_REFS, t_ctrl_rd(ctrl, CTRL_OBJ_REFS) + 1u64)
+                    let _ = guest_wr_u64(ppv_va, this_va)
+                    .Some(0u64)
+                } else {
+                    let _ = guest_wr_u64(ppv_va, 0u64)
+                    .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+                }
+            }
+            MOCK_FN_QI_NO_ITF => {
+                let _ = guest_wr_u64(args[2u64], 0u64)
+                .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+            }
+            MOCK_FN_QI_ACTIVE => {
+                let _ = guest_wr_u64(args[2u64], args[0u64])
+                t_ctrl_wr(ctrl, CTRL_OBJ_REFS, t_ctrl_rd(ctrl, CTRL_OBJ_REFS) + 1u64)
+                .Some(0u64)
+            }
+            MOCK_FN_ADDREF => {
+                let n = t_ctrl_rd(ctrl, CTRL_OBJ_REFS) + 1u64
+                t_ctrl_wr(ctrl, CTRL_OBJ_REFS, n)
+                .Some(n)
+            }
+            MOCK_FN_RELEASE => {
+                let cur = t_ctrl_rd(ctrl, CTRL_OBJ_REFS)
+                let n = if cur > 0u64 { cur - 1u64 } else { 0u64 }
+                t_ctrl_wr(ctrl, CTRL_OBJ_REFS, n)
+                .Some(n)
+            }
+            MOCK_FN_STREAM_READ => {
+                let sbuf = t_ctrl_rd(ctrl, CTRL_STREAM_BUF)
+                let dst = args[1u64]
+                let cb = args[2u64]
+                let pcb = args[3u64]
+                let _ = guest_copy(dst, sbuf, cb)
+                if pcb != 0u64 { let _ = guest_wr_u32(pcb, cb.to_u32()) }
+                .Some(0u64)
+            }
+            MOCK_FN_STREAM_WRITE => {
+                let sbuf = t_ctrl_rd(ctrl, CTRL_STREAM_BUF)
+                let src = args[1u64]
+                let cb = args[2u64]
+                let pcb = args[3u64]
+                let _ = guest_copy(sbuf, src, cb)
+                if pcb != 0u64 { let _ = guest_wr_u32(pcb, cb.to_u32()) }
+                .Some(0u64)
+            }
+            MOCK_FN_RO_FACTORY_CB => {
+                let fac = t_ctrl_rd(ctrl, CTRL_FACTORY_OBJ)
+                t_ctrl_wr(ctrl, CTRL_OBJ_REFS, t_ctrl_rd(ctrl, CTRL_OBJ_REFS) + 1u64)
+                let _ = guest_wr_u64(args[1u64], fac)
+                .Some(0u64)
+            }
+            MOCK_FN_ACTIVATE_INST => {
+                let inst = t_ctrl_rd(ctrl, CTRL_INSTANCE_OBJ)
+                let _ = guest_wr_u64(args[1u64], inst)
+                .Some(0u64)
+            }
+            MOCK_FN_CTX_CB => {
+                t_ctrl_wr(ctrl, CTRL_CTX_CB_CNT, t_ctrl_rd(ctrl, CTRL_CTX_CB_CNT) + 1u64)
+                .Some(0u64)
+            }
+            MOCK_FN_CML_SR2 => {
+                let n = t_ctrl_rd(ctrl, CTRL_CML_ATTEMPTS) + 1u64
+                t_ctrl_wr(ctrl, CTRL_CML_ATTEMPTS, n)
+                if n == 1u64 {
+                    let _ = guest_wr_u32(args[2u64], 0u32)
+                    .Some(RPC_E_SERVERCALL_RETRYLATER.cast_unsigned().to_u64())
+                } else {
+                    let _ = guest_wr_u32(args[2u64], 0x55u32)
+                    .Some(0u64)
+                }
+            }
+            MOCK_FN_MF_RETRY => {
+                t_ctrl_wr(ctrl, CTRL_CML_MF_CALLS, t_ctrl_rd(ctrl, CTRL_CML_MF_CALLS) + 1u64)
+                .Some(0u64) // retry immediately
+            }
+            MOCK_FN_AT_GCO => {
+                let fac = t_ctrl_rd(ctrl, CTRL_FACTORY_OBJ)
+                let _ = guest_wr_u64(args[2u64], fac)
+                .Some(0u64)
+            }
+            MOCK_FN_PFI_LOOKUP => {
+                let _ = guest_wr_i32(args[1u64], 7i32)
+                .Some(1u64)
+            }
+            _ => .None
+        }
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn local_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> bool { false }
+    fn global_size(_hmem: u64) -> HostOptU64 { .Unavailable }
+    fn global_lock(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_unlock(_hmem: u64) -> HostBoolResult { .Unavailable }
+    fn rpc_alloc(_bytes: u32) -> HostPtrResult { .Unavailable }
+    fn rpc_free(_ptr: u64) -> bool { false }
+    fn bstr_alloc_units(_units: [u16]) -> HostPtrResult { .Unavailable }
+    fn hstring_create(_src_va: u64, _len: u32) -> HostI32PtrResult { .Unavailable }
+    fn hstring_duplicate(_hstr: u64) -> HostI32PtrResult { .Unavailable }
+    fn hstring_delete(_hstr: u64) -> HostI32Result { .Unavailable }
+    fn hstring_is_tracked(_hstr: u64) -> HostBoolResult { .Unavailable }
+    fn ndr_user_marshal_window(_flags_va: u64) -> NdrWindowResult { .None }
+
+    fn current_thread_id() -> u32 {
+        let t = t_ctrl_rd(ctrl, CTRL_TID)
+        if t == 0u64 { 1u32 } else { t.to_u32() }
+    }
+    fn current_process_id() -> u32 {
+        let p = t_ctrl_rd(ctrl, CTRL_PID)
+        if p == 0u64 { 42u32 } else { p.to_u32() }
+    }
+    fn thread_state_closing() -> bool { false }
+    fn now_filetime() -> Option<u64> { .Some(0x01DB_1234_5678_9ABCu64) }
+    fn monotonic_ms() -> u64 { 100u64 }
+    fn new_guid() -> Option<Guid> { .None }
+    fn is_user_an_admin() -> HostBoolResult { .Handled(t_ctrl_rd(ctrl, CTRL_IS_ADMIN) != 0u64) }
+    fn get_computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn current_exe_path() -> Option<str> { .Some("C:\\App\\game.exe") }
+    fn is_app_container_token() -> HostI32BoolResult {
+        match t_ctrl_rd(ctrl, CTRL_APP_CONTAINER) {
+            1u64 => .Handled { hr: S_OK, value: false }
+            2u64 => .Handled { hr: S_OK, value: true }
+            _ => .Unavailable
+        }
+    }
+    fn convert_sddl_to_sd(_sddl: str) -> HostPtrResult { .Unavailable }
+
+    fn co_initialize_ex(_coinit: u32) -> HostI32Result { .Unavailable }
+    fn co_uninitialize() -> bool { false }
+    fn co_free_unused_libraries_ex(_delay_ms: u32, _reserved: u32) {}
+    fn suspend_class_objects(_suspend: bool) {}
+    fn prop_variant_clear(_pv_va: u64) -> HostI32Result { .Unavailable }
+    fn create_builtin_activation_factory(_class_name: str, _iid: Guid) -> HostI32PtrResult { .Unavailable }
+    fn ole32_ro_get_activation_factory(_hstr: u64, _iid_va: u64, _out_va: u64) -> HostI32Result { .Unavailable }
+    fn report_unhandled_error(_info_va: u64, hr: i32) -> HostI32Result {
+        t_ctrl_wr(ctrl, CTRL_UNHANDLED_CNT, t_ctrl_rd(ctrl, CTRL_UNHANDLED_CNT) + 1u64)
+        t_ctrl_wr(ctrl, CTRL_UNHANDLED_HR, hr.cast_unsigned().to_u64())
+        .Handled(S_OK)
+    }
+    fn report_error_capture(_hr: i32) {}
+    fn ole_tls_refresh() {}
+    fn ole_tls_alloc() -> HostI32Result { .Unavailable }
+    fn ole_tls_set_surrogates(_head_va: u64) -> HostBoolResult { .Handled(true) }
+    fn ctx_current_service_token() -> Option<u64> { .None }
+    fn ctx_query_active_service(_iid_va: u64, _out_va: u64) -> Option<i32> { .None }
+    fn on_apartment_retired(_apt_id: u64, _is_mta: bool) {}
+    fn registered_proxy_connected(_obj_va: u64) -> Option<bool> { .None }
+    fn rpc_exception_filter(_code: u32) -> Option<i32> { .None }
+    fn resolve_activation_filter(_is_storage: bool, _clsid: Guid) -> HostGuidResult { .Unavailable }
+    fn get_class_file(_path: str) -> HostGuidResult { .Unavailable }
+    fn read_class_stg(_stg_va: u64) -> HostGuidResult { .Unavailable }
+    fn create_resolved_instance(_clsid: Guid, _outer_va: u64, _clsctx: u32, _iid: Guid) -> HostI32PtrResult { .Unavailable }
+    fn marshal_inter_thread_in_stream(_iid: Guid, _obj_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn get_interface_and_release_stream(_stm_va: u64, _iid: Guid) -> HostI32PtrResult { .Unavailable }
+    fn release_marshal_data(_stm_va: u64) -> i32 { E_NOTIMPL }
+
+    fn reg_query_string(_hkey: u32, _subkey: str, _value_name: str, _is_default: bool, _expand: bool) -> Option<str> { .None }
+    fn reg_query_multi_string(_hkey: u32, _subkey: str, _value_name: str) -> Option<Vec<u16>> { .None }
+    fn reg_set_default_string(_hkey: u32, _subkey: str, _value: str) -> HostI32Result { .Unavailable }
+    fn reg_delete_key(_hkey: u32, _subkey: str) -> HostI32Result { .Unavailable }
+    fn reg_key_exists(_hkey: u32, _subkey: str) -> HostBoolResult { .Unavailable }
+    fn read_guest_file_at(_win_path: str, offset: u64, len: u64) -> HostFileReadResult {
+        let mode = t_ctrl_rd(ctrl, CTRL_PE_MODE)
+        if mode == 0u64 { return .Err(hresult_from_win32(ERROR_FILE_NOT_FOUND)) }
+        let img = if mode == 1u64 { mock_build_pe_bytes(0x8664u16) }
+            else if mode == 2u64 { mock_build_pe_bytes(0x014Cu16) }
+            else {
+                let bad: Vec<u8> = Vec.with_capacity(128u64)
+                for _ in 0u64..128u64 { bad.push(0x41u8) }
+                move bad
+            }
+        let end = if offset + len <= img.len() { offset + len } else { img.len() }
+        if offset >= img.len() { return .Ok(Vec.new()) }
+        .Ok(img.slice(offset, end))
+    }
+    fn guest_file_size(_win_path: str) -> HostFileSizeResult {
+        if t_ctrl_rd(ctrl, CTRL_PE_MODE) == 0u64 {
+            .Err(hresult_from_win32(ERROR_FILE_NOT_FOUND))
+        } else {
+            .Ok(128u64)
+        }
+    }
+    fn guest_file_exists(_win_path: str) -> bool { t_ctrl_rd(ctrl, CTRL_FILE_EXISTS) != 0u64 }
+    fn load_version_blob(_win_path: str) -> Option<Vec<u8>> {
+        let ms = t_ctrl_rd(ctrl, CTRL_VER_MS).to_u32()
+        let ls = t_ctrl_rd(ctrl, CTRL_VER_LS).to_u32()
+        if ms == 0u32 && ls == 0u32 { .None } else { .Some(mock_build_version_blob(ms, ls)) }
+    }
+    fn resolve_guest_path(win_path: str) -> Option<str> { .Some(win_path.clone()) }
+
+    fn get_clipboard_format_name(fmt: u16) -> Option<str> {
+        if fmt == 0xC123u16 { .Some("MyCustomFmt") } else { .None }
+    }
+    fn register_clipboard_format(name: str) -> u32 {
+        if name == "MyCustomFmt" { 0xC123u32 } else { 0u32 }
+    }
+    fn in_send_message_ex() -> u32 { t_ctrl_rd(ctrl, CTRL_IN_SEND_MSG).to_u32() }
+    fn is_window_alive_on_thread(_hwnd: u64, _tid: u32) -> bool { false }
+    fn is_child_window(_parent: u64, _child: u64) -> bool { false }
+    fn load_library_ex(_path: str, _flags: u32) -> u64 { 0u64 }
+    fn free_library(_hmod: u64) {}
+    fn get_proc_address(_hmod: u64, _name: str) -> u64 { 0u64 }
+    fn is_module_code_live(_hmod: u64, _fn_va: u64) -> bool { false }
+    fn etw_register_classic(_control_guid: Guid, callback_va: u64) -> Option<u64> {
+        t_ctrl_wr(ctrl, CTRL_WPP_CB, callback_va)
+        .Some(0x7777u64)
+    }
+    fn etw_unregister_classic(_reg_handle: u64) {}
+    fn etw_get_trace_logger_handle(_buffer_va: u64) -> u64 { 0x8888u64 }
+    fn etw_get_trace_enable_level(_logger: u64) -> u8 { 5u8 }
+    fn etw_get_trace_enable_flags(_logger: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn etw_trace_message(_logger: u64, _flags: u32, _msg_guid: Guid, _msg_id: u16, _payload: [u16]) {
+        t_ctrl_wr(ctrl, CTRL_WPP_TRACE_CNT, t_ctrl_rd(ctrl, CTRL_WPP_TRACE_CNT) + 1u64)
+    }
+    fn registered_message_filter(_apt_id: u64) -> Option<u64> {
+        let mf = t_ctrl_rd(ctrl, CTRL_CML_MF_VA)
+        if mf == 0u64 { .None } else { .Some(mf) }
+    }
+    fn modal_loop_enter(_apt_id: u64, _wake_mask: u32) -> HostI32U64Result { .Handled { hr: S_OK, token: 0x33u64 } }
+    fn modal_loop_leave(_token: u64) {}
+    fn modal_loop_set_in_filter(_token: u64, _active: bool) {}
+    fn modal_loop_set_retry_timer(_token: u64, _wait_ms: u32) {}
+    fn peek_message(_token: u64, _flags: u32) -> Option<WinMsg> { .None }
+    fn translate_dispatch_message(_msg: WinMsg) {}
+    fn post_quit_message(_exit_code: i32) {}
+    fn msg_wait_input(_timeout_ms: u32, _wake_mask: u32) -> u32 { WAIT_OBJECT_0 }
+    fn at_host_get_tid() -> u32 { t_ctrl_rd(ctrl, CTRL_AT_HOST_TID).to_u32() }
+    fn at_host_dispatch(
+        op: AtHostRequestKind, _pfn: u64, _obj_va: u64, _clsid: Guid, _iid: Guid, _f_lock: i32
+    ) -> AtHostDispatchResult {
+        if t_ctrl_rd(ctrl, CTRL_AT_MODE) == 0u64 { return .Unavailable }
+        match op {
+            .GetClassObject => .Hosted(0x0000_0000_CAFE_0001u64)
+            .QueryInterface => .Err(E_NOINTERFACE)
+            .CreateInstance => .Hosted(0x0000_0000_CAFE_0002u64)
+            .LockServer => {
+                t_ctrl_wr(ctrl, CTRL_AT_LOCK_CNT, t_ctrl_rd(ctrl, CTRL_AT_LOCK_CNT) + 1u64)
+                .Status(S_OK)
+            }
+            .Release => {
+                t_ctrl_wr(ctrl, CTRL_AT_REL_CNT, t_ctrl_rd(ctrl, CTRL_AT_REL_CNT) + 1u64)
+                .Status(S_OK)
+            }
+        }
+    }
+    fn resolve_external_symbol(_dll: str, _name: str) -> Option<u64> { .None }
+    fn call_external_symbol(_dll: str, _name: str, _args: [u64]) -> Option<u64> { .None }
+}
+
+test "exports count forwarders band disjointness and registration" {
+    assert(EXPORT_COUNT == 149u64)
+    assert(FORWARD_COUNT == 18u64)
+    assert(TOTAL_EXPORT_COUNT == 167u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(DISPATCH_BASE == 0xFFFF_4000_1600_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 149u64 * 16u64)
+    assert(DISPATCH_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_END <= NDR_TABLE_TOKEN_BASE)
+    assert(NDR_TABLE_TOKEN_END <= DISPATCH_BAND_END)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let stats = register_exports(mut reg)
+    assert(stats.fn_added == 149u64)
+    assert(stats.fwd_added == 18u64)
+    assert(stats.skipped_existing == 0u64)
+
+    let stats2 = register_exports(mut reg)
+    assert(stats2.fn_added == 0u64)
+    assert(stats2.fwd_added == 0u64)
+    assert(stats2.skipped_existing == 167u64)
+
+    assert((try register_exports_at(mut reg, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err())
+    assert((try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err())
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(name) = export_name_by_id(id) else {
+            assert(false)
+            break
+        }
+        assert(seen.insert(name.clone()))
+        assert(ordinal_for_id(id).is_none())
+        assert(export_id_by_name(name) == .Some(id))
+        let .Some(tok) = export_token(id) else {
+            assert(false)
+            break
+        }
+        assert(is_dispatch_va(tok))
+        assert(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id))
+        assert(reg.contains_direct(COMBASE_DLL, .Name(name)))
+    }
+    assert(export_name_by_id(149u32).is_none())
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    assert(is_dispatch_va(NDR_TABLE_TOKEN_BASE))
+    assert(!is_dispatch_va(NDR_TABLE_TOKEN_END))
+
+    for i in 0u64..FORWARD_COUNT {
+        let spec = FORWARD_EXPORTS[i]
+        assert(seen.insert(spec.name.clone()))
+        assert(export_id_by_name(spec.name).is_none())
+        assert(reg.contains_direct(COMBASE_DLL, .Name(spec.name)))
+    }
+
+    // Disjoint from win32-com-shell (30), 0x17 (46), 0x18 (100), failing (5), stub (7)
+    let excluded: [str; 12] = [
+        "CoInitializeEx", "WindowsCreateString", "WindowsGetStringRawBuffer",
+        "HBITMAP_UserSize", "CoMarshalInterface", "WdtpInterfacePointer_UserFree64",
+        "ObjectStublessClient3", "NdrProxyForwardingFunction3", "RoGetMatchingRestrictedErrorInfo",
+        "CoDecodeProxy", "CoRegisterSurrogateEx", "CleanupOleStateInAllTls"
+    ]
+    for i in 0u64..12u64 {
+        assert(!reg.contains_direct(COMBASE_DLL, .Name(excluded[i].clone())))
+    }
+}
+
+test "all 149 dispatch ids and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else {
+            assert(false)
+            return
+        }
+        assert(!st.is_destroyed())
+        assert(data_exports(st).is_empty())
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(out) = dispatch_by_id(mut st, id, Win64Args {}) else {
+                assert(false)
+                break
+            }
+            assert(!(out is .Unimplemented))
+        }
+        assert(dispatch_by_id(mut st, 149u32, Win64Args {}).is_none())
+        assert(dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_END, Win64Args {}).is_none())
+        assert(t_call_i32_unavail(mut st, "CoInitializeWOW") == CO_E_NOT_SUPPORTED)
+
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(st.is_destroyed())
+        assert(dispatch_by_id(mut st, 0u32, Win64Args {}).is_none())
+    }
+}
+
+priv fn t_call_i32_unavail(mut st: CombaseCoreState, name: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { CombaseCoreHost.Unavailable } {
+        t_call_i32(mut st, name, Win64Args {})
+    }
+}
+
+test "hstring preallocate promote substring trim replace and inspect" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            let src = t_hstr(mut st, "  hello world  ")
+            assert(owns_hstring(st, src))
+            assert(hstring_to_str_lossy(src) == "  hello world  ")
+
+            let trim_chars = t_hstr(mut st, " ")
+            let out_va = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "WindowsTrimStringStart", Win64Args.from_regs(src, trim_chars, out_va, 0u64, 0u64)) == S_OK)
+            let ts = guest_rd_u64(out_va) ?? 0u64
+            assert(hstring_to_str_lossy(ts) == "hello world  ")
+
+            assert(t_call_i32(mut st, "WindowsTrimStringEnd", Win64Args.from_regs(ts, trim_chars, out_va, 0u64, 0u64)) == S_OK)
+            let te = guest_rd_u64(out_va) ?? 0u64
+            assert(hstring_to_str_lossy(te) == "hello world")
+
+            assert(t_call_i32(mut st, "WindowsSubstring", Win64Args.from_regs(te, 6u64, out_va, 0u64, 0u64)) == S_OK)
+            assert(hstring_to_str_lossy(guest_rd_u64(out_va) ?? 0u64) == "world")
+
+            assert(t_call_i32(mut st, "WindowsSubstringWithSpecifiedLength", Win64Args.from_regs(te, 0u64, 5u64, out_va, 0u64)) == S_OK)
+            assert(hstring_to_str_lossy(guest_rd_u64(out_va) ?? 0u64) == "hello")
+            assert(t_call_i32(mut st, "WindowsSubstringWithSpecifiedLength", Win64Args.from_regs(te, 10u64, 5u64, out_va, 0u64)) == E_BOUNDS)
+
+            let needle = t_hstr(mut st, "world")
+            let repl = t_hstr(mut st, "blood")
+            assert(t_call_i32(mut st, "WindowsReplaceString", Win64Args.from_regs(te, needle, repl, out_va, 0u64)) == S_OK)
+            assert(hstring_to_str_lossy(guest_rd_u64(out_va) ?? 0u64) == "hello blood")
+
+            // Delete unused preallocated buffer
+            let mb = t_alloc(mut st, 8u64)
+            let bh = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "WindowsPreallocateStringBuffer", Win64Args.from_regs(4u64, mb, bh, 0u64, 0u64)) == S_OK)
+            let bh_val = guest_rd_u64(bh) ?? 0u64
+            assert(t_call_i32(mut st, "WindowsDeleteStringBuffer", Win64Args.from_regs(bh_val, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "WindowsDeleteStringBuffer", Win64Args.from_regs(bh_val, 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+
+            // WindowsInspectString / 2 (AMD64, I386, invalid machine)
+            let hdr64 = t_alloc(mut st, 24u64)
+            assert(guest_wr_u32(hdr64 + 4u64, 5u32))
+            assert(guest_wr_u64(hdr64 + 16u64, 0x1234_5678_9ABCu64))
+            t_ctrl_wr(ctrl, CTRL_INSPECT_HDR, hdr64)
+            let len_out = t_alloc(mut st, 4u64)
+            let addr_out = t_alloc(mut st, 8u64)
+            let stk = t_stack(mut st, [len_out, addr_out])
+            assert(t_call_i32(mut st, "WindowsInspectString", Win64Args.from_regs(0x99u64, 0x8664u64, MOCK_FN_INSPECT, 0u64, stk)) == S_OK)
+            assert(guest_rd_u32(len_out) == .Some(5u32))
+            assert(guest_rd_u64(addr_out) == .Some(0x1234_5678_9ABCu64))
+            assert(t_call_i32(mut st, "WindowsInspectString2", Win64Args.from_regs(0x99u64, 0x014Cu64, MOCK_FN_INSPECT, 0u64, stk)) == S_OK)
+            assert(guest_rd_u64(addr_out) == .Some(0x5678_9ABCu64))
+            assert(t_call_i32(mut st, "WindowsInspectString", Win64Args.from_regs(0x99u64, 0xBEEFu64, MOCK_FN_INSPECT, 0u64, stk)) == E_INVALIDARG)
+        }
+        st.destroy()
+    }
+}
+
+test "wire marshaling hwnd hstring clipformat hglobal and hresult" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            let flags = t_alloc(mut st, 4u64)
+            let wire = t_alloc(mut st, 256u64)
+
+            // HWND_User* inproc sign-extension + DIFFERENTMACHINE rejection
+            assert(guest_wr_u32(flags, MSHCTX_INPROC))
+            let hwnd_in = t_alloc(mut st, 8u64)
+            let hwnd_out = t_alloc(mut st, 8u64)
+            assert(guest_wr_u64(hwnd_in, 0xFFFF_FFFF_8000_1234u64))
+            assert(t_call_u32(mut st, "HWND_UserSize", Win64Args.from_regs(flags, 1u64, hwnd_in, 0u64, 0u64)) == 12u32)
+            let end_p = t_call_u64(mut st, "HWND_UserMarshal", Win64Args.from_regs(flags, wire, hwnd_in, 0u64, 0u64))
+            assert(end_p == wire + 8u64)
+            let end_u = t_call_u64(mut st, "HWND_UserUnmarshal", Win64Args.from_regs(flags, wire, hwnd_out, 0u64, 0u64))
+            assert(end_u == wire + 8u64)
+            assert(guest_rd_u64(hwnd_out) == .Some(0xFFFF_FFFF_8000_1234u64))
+            assert(guest_wr_u32(flags, MSHCTX_DIFFERENTMACHINE))
+            assert(t_call_exc(mut st, "HWND_UserSize", Win64Args.from_regs(flags, 0u64, hwnd_in, 0u64, 0u64)) == RPC_S_INVALID_TAG)
+
+            // HSTRING_User* inproc and local copy (64-bit variant)
+            let hs = t_hstr(mut st, "wire-str")
+            let hs_in = t_alloc(mut st, 8u64)
+            let hs_out = t_alloc(mut st, 8u64)
+            assert(guest_wr_u64(hs_in, hs))
+            assert(guest_wr_u32(flags, MSHCTX_LOCAL))
+            let sz_hs = t_call_u32(mut st, "HSTRING_UserSize64", Win64Args.from_regs(flags, 0u64, hs_in, 0u64, 0u64))
+            assert(sz_hs >= 24u32)
+            let _ = t_call_u64(mut st, "HSTRING_UserMarshal64", Win64Args.from_regs(flags, wire, hs_in, 0u64, 0u64))
+            let _ = t_call_u64(mut st, "HSTRING_UserUnmarshal64", Win64Args.from_regs(flags, wire, hs_out, 0u64, 0u64))
+            assert(hstring_to_str_lossy(guest_rd_u64(hs_out) ?? 0u64) == "wire-str")
+            let _ = t_call(mut st, "HSTRING_UserFree64", Win64Args.from_regs(flags, hs_out, 0u64, 0u64, 0u64))
+            assert(guest_wr_u32(flags, MSHCTX_INPROC))
+            assert(guest_wr_u64(hs_out, 0u64))
+            let _ = t_call_u64(mut st, "HSTRING_UserMarshal", Win64Args.from_regs(flags, wire, hs_in, 0u64, 0u64))
+            let _ = t_call_u64(mut st, "HSTRING_UserUnmarshal", Win64Args.from_regs(flags, wire, hs_out, 0u64, 0u64))
+            assert(hstring_to_str_lossy(guest_rd_u64(hs_out) ?? 0u64) == "wire-str")
+
+            // CLIPFORMAT_User* inproc + remote custom + unknown DV_E_CLIPFORMAT
+            let cf_in = t_alloc(mut st, 2u64)
+            let cf_out = t_alloc(mut st, 2u64)
+            assert(guest_wr_u16(cf_in, 13u16))
+            assert(guest_wr_u32(flags, MSHCTX_INPROC))
+            let _ = t_call_u64(mut st, "CLIPFORMAT_UserMarshal", Win64Args.from_regs(flags, wire, cf_in, 0u64, 0u64))
+            let _ = t_call_u64(mut st, "CLIPFORMAT_UserUnmarshal", Win64Args.from_regs(flags, wire, cf_out, 0u64, 0u64))
+            assert(guest_rd_u16(cf_out) == .Some(13u16))
+            assert(guest_wr_u32(flags, MSHCTX_DIFFERENTMACHINE))
+            assert(guest_wr_u16(cf_in, 0xC123u16))
+            let _ = t_call_u64(mut st, "CLIPFORMAT_UserMarshal", Win64Args.from_regs(flags, wire, cf_in, 0u64, 0u64))
+            let _ = t_call_u64(mut st, "CLIPFORMAT_UserUnmarshal", Win64Args.from_regs(flags, wire, cf_out, 0u64, 0u64))
+            assert(guest_rd_u16(cf_out) == .Some(0xC123u16))
+            assert(guest_wr_u16(cf_in, 0xC999u16))
+            assert(t_call_exc(mut st, "CLIPFORMAT_UserSize", Win64Args.from_regs(flags, 0u64, cf_in, 0u64, 0u64)) == DV_E_CLIPFORMAT_U32)
+
+            // HGLOBAL_User* remote payload + NULL
+            let hg = global_mem_alloc(mut st, 0u32, 4u64)
+            assert(hg != 0u64)
+            assert(guest_wr_u32(hg, 0xDEAD_BEEFu32))
+            let hg_in = t_alloc(mut st, 8u64)
+            let hg_out = t_alloc(mut st, 8u64)
+            assert(guest_wr_u64(hg_in, hg))
+            assert(guest_wr_u32(flags, MSHCTX_LOCAL))
+            let _ = t_call_u64(mut st, "HGLOBAL_UserMarshal", Win64Args.from_regs(flags, wire, hg_in, 0u64, 0u64))
+            let _ = t_call_u64(mut st, "HGLOBAL_UserUnmarshal", Win64Args.from_regs(flags, wire, hg_out, 0u64, 0u64))
+            let hg_copy = guest_rd_u64(hg_out) ?? 0u64
+            assert(hg_copy != 0u64 && guest_rd_u32(hg_copy) == .Some(0xDEAD_BEEFu32))
+            let _ = t_call(mut st, "HGLOBAL_UserFree", Win64Args.from_regs(flags, hg_out, 0u64, 0u64, 0u64))
+
+            // CoMarshalHresult / CoUnmarshalHresult via mock IStream
+            let sbuf = t_alloc(mut st, 16u64)
+            t_ctrl_wr(ctrl, CTRL_STREAM_BUF, sbuf)
+            let stm = t_make_com_obj(mut st, [MOCK_FN_QI_STD, MOCK_FN_ADDREF, MOCK_FN_RELEASE, MOCK_FN_STREAM_READ, MOCK_FN_STREAM_WRITE])
+            assert(t_call_i32(mut st, "CoMarshalHresult", Win64Args.from_regs(stm, E_ACCESSDENIED.cast_unsigned().to_u64(), 0u64, 0u64, 0u64)) == S_OK)
+            let hr_out = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "CoUnmarshalHresult", Win64Args.from_regs(stm, hr_out, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_rd_u32(hr_out) ?? 0u32).cast_signed() == E_ACCESSDENIED)
+        }
+        st.destroy()
+    }
+}
+
+test "apartments contexts activation factories and ps clsid" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            let apt = t_alloc(mut st, 4u64)
+            let qual = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == CO_E_NOTINITIALIZED)
+            assert(t_call_i32(mut st, "InternalIsProcessInitialized", Win64Args {}) == WIN32_FALSE)
+
+            // Implicit MTA via CoIncrementMTAUsage
+            let cookie_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "CoIncrementMTAUsage", Win64Args.from_regs(cookie_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let cookie = guest_rd_u64(cookie_out) ?? 0u64
+            assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_rd_u32(apt) ?? 0u32).cast_signed() == APTTYPE_MTA)
+            assert((guest_rd_u32(qual) ?? 0u32).cast_signed() == APTTYPEQUALIFIER_IMPLICIT_MTA)
+            assert(t_call_i32(mut st, "CoDecrementMTAUsage", Win64Args.from_regs(cookie, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == CO_E_NOTINITIALIZED)
+
+            // RoInitialize STA -> MAINSTA, reinit S_FALSE, mode mismatch RPC_E_CHANGED_MODE
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_FALSE)
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) == -0x7FFE_FEFAi32)
+            assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_rd_u32(apt) ?? 0u32).cast_signed() == APTTYPE_MAINSTA)
+            let apt_id = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "RoGetApartmentIdentifier", Win64Args.from_regs(apt_id, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_rd_u64(apt_id) ?? 0u64) != 0u64)
+
+            // Context token, IObjContext, IContextCallback::ContextCallback
+            let tok_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "CoGetContextToken", Win64Args.from_regs(tok_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let iid_cb = t_guid(mut st, IID_ICONTEXT_CALLBACK)
+            let cb_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "CoGetObjectContext", Win64Args.from_regs(iid_cb, cb_out, 0u64, 0u64, 0u64)) == S_OK)
+            let cb_obj = guest_rd_u64(cb_out) ?? 0u64
+            let cb_vtbl = guest_rd_u64(cb_obj) ?? 0u64
+            let cb_fn = guest_rd_u64(cb_vtbl + 24u64) ?? 0u64
+            let param = t_alloc(mut st, 24u64)
+            let iid_unk = t_guid(mut st, IID_IUNKNOWN)
+            let stk = t_stack(mut st, [1u64, 0u64])
+            let .Some(cb_res) = dispatch_token_with_host(mut st, cb_fn, Win64Args.from_regs(cb_obj, MOCK_FN_CTX_CB, param, iid_unk, stk)) else {
+                assert(false)
+                return
+            }
+            assert(cb_res == .Return(0u32))
+            assert(t_ctrl_rd(ctrl, CTRL_CTX_CB_CNT) == 1u64)
+
+            // Server refs, call cancellation, CoFileTimeNow, logical TID
+            assert(t_call_u32(mut st, "CoAddRefServerProcess", Win64Args {}) == 1u32)
+            assert(t_call_u32(mut st, "CoReleaseServerProcess", Win64Args {}) == 0u32)
+            assert(t_call_i32(mut st, "CoDisableCallCancellation", Win64Args {}) == CO_E_CANCEL_DISABLED)
+            assert(t_call_i32(mut st, "CoEnableCallCancellation", Win64Args {}) == S_OK)
+            assert(thread_cancel_depth(st, 1u32) == 1u32)
+            assert(t_call_i32(mut st, "CoDisableCallCancellation", Win64Args {}) == S_OK)
+            let ft = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "CoFileTimeNow", Win64Args.from_regs(ft, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u64(ft) == .Some(0x01DB_1234_5678_9ABCu64))
+            let ltid = t_alloc(mut st, 16u64)
+            assert(t_call_i32(mut st, "CoGetCurrentLogicalThreadId", Win64Args.from_regs(ltid, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_read_guid(ltid) != .Some(GUID_ZERO))
+
+            // PSClsid register/get
+            let clsid_p = t_guid(mut st, CLSID_TYPE_FACTORY)
+            let clsid_out = t_alloc(mut st, 16u64)
+            assert(t_call_i32(mut st, "CoRegisterPSClsid", Win64Args.from_regs(iid_cb, clsid_p, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "CoGetPSClsid", Win64Args.from_regs(iid_cb, clsid_out, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_read_guid(clsid_out) == .Some(CLSID_TYPE_FACTORY))
+
+            // RoRegisterActivationFactories / RoGetActivationFactory / RoActivateInstance / Revoke
+            let fac_obj = t_make_com_obj(mut st, [MOCK_FN_QI_STD, MOCK_FN_ADDREF, MOCK_FN_RELEASE, 0u64, 0u64, 0u64, MOCK_FN_ACTIVATE_INST])
+            let inst_obj = t_make_com_obj(mut st, [MOCK_FN_QI_STD, MOCK_FN_ADDREF, MOCK_FN_RELEASE])
+            t_ctrl_wr(ctrl, CTRL_FACTORY_OBJ, fac_obj)
+            t_ctrl_wr(ctrl, CTRL_INSTANCE_OBJ, inst_obj)
+            let cid = t_hstr(mut st, "Sample.Widget")
+            let cids = t_alloc(mut st, 8u64)
+            let cbs = t_alloc(mut st, 8u64)
+            let rcook = t_alloc(mut st, 8u64)
+            assert(guest_wr_u64(cids, cid))
+            assert(guest_wr_u64(cbs, MOCK_FN_RO_FACTORY_CB))
+            assert(t_call_i32(mut st, "RoRegisterActivationFactories", Win64Args.from_regs(cids, cbs, 1u64, rcook, 0u64)) == S_OK)
+            let iid_af = t_guid(mut st, IID_IACTIVATION_FACTORY)
+            let out_p = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "RoGetActivationFactory", Win64Args.from_regs(cid, iid_af, out_p, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u64(out_p) == .Some(fac_obj))
+            assert(t_call_i32(mut st, "RoActivateInstance", Win64Args.from_regs(cid, out_p, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u64(out_p) == .Some(inst_obj))
+            let _ = t_call(mut st, "RoRevokeActivationFactories", Win64Args.from_regs(guest_rd_u64(rcook) ?? 0u64, 0u64, 0u64, 0u64, 0u64))
+            assert(t_call_i32(mut st, "RoGetActivationFactory", Win64Args.from_regs(cid, iid_af, out_p, 0u64, 0u64)) == REGDB_E_CLASSNOTREG)
+
+            let _ = t_call(mut st, "RoUninitialize", Win64Args {})
+            let _ = t_call(mut st, "RoUninitialize", Win64Args {})
+            assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == CO_E_NOTINITIALIZED)
+            assert(t_call_i32(mut st, "CoGetPSClsid", Win64Args.from_regs(iid_cb, clsid_out, 0u64, 0u64, 0u64)) == CO_E_NOTINITIALIZED)
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "CoGetPSClsid", Win64Args.from_regs(iid_cb, clsid_out, 0u64, 0u64, 0u64)) == REGDB_E_IIDNOTREG)
+            let _ = t_call(mut st, "RoUninitialize", Win64Args {})
+        }
+        st.destroy()
+    }
+}
+
+test "ro error reporting restricted error info and agile reference" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            let flags_out = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "RoGetErrorReportingFlags", Win64Args.from_regs(flags_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u32(flags_out) == .Some(RO_ERROR_REPORTING_USESETERRORINFO))
+            assert(t_call_i32(mut st, "RoSetErrorReportingFlags", Win64Args.from_regs(0x3u64, 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+            assert(t_call_i32(mut st, "RoSetErrorReportingFlags", Win64Args.from_regs(0xCu64, 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+
+            let msg = t_hstr(mut st, "boom")
+            assert(t_call_i32(mut st, "RoOriginateError", Win64Args.from_regs(E_FAIL.cast_unsigned().to_u64(), msg, 0u64, 0u64, 0u64)) == WIN32_TRUE)
+            assert(t_call_i32(mut st, "RoOriginateError", Win64Args.from_regs(0u64, msg, 0u64, 0u64, 0u64)) == WIN32_FALSE)
+            let rei_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "GetRestrictedErrorInfo", Win64Args.from_regs(rei_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let rei = guest_rd_u64(rei_out) ?? 0u64
+            assert(is_live_restricted_error(st, rei))
+            assert(restricted_error_code(st, rei) == .Some(E_FAIL))
+            // Trace header signature "ROERR001" at +24
+            assert(guest_rd_u32(rei + 24u64) == .Some(0x5245_4F52u32))
+
+            assert(t_call_i32(mut st, "RoReportUnhandledError", Win64Args.from_regs(rei, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_ctrl_rd(ctrl, CTRL_UNHANDLED_CNT) == 1u64)
+            assert(t_ctrl_rd(ctrl, CTRL_UNHANDLED_HR).to_u32().cast_signed() == E_FAIL)
+
+            assert(t_call_i32(mut st, "SetRestrictedErrorInfo", Win64Args.from_regs(rei, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let _ = t_call(mut st, "RoClearError", Win64Args {})
+            assert(t_call_i32(mut st, "GetRestrictedErrorInfo", Win64Args.from_regs(rei_out, 0u64, 0u64, 0u64, 0u64)) == S_FALSE)
+
+            // Agile reference resolve + INoMarshal rejection
+            let iid_unk = t_guid(mut st, IID_IUNKNOWN)
+            let obj = t_make_com_obj(mut st, [MOCK_FN_QI_STD, MOCK_FN_ADDREF, MOCK_FN_RELEASE])
+            let ar_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "RoGetAgileReference", Win64Args.from_regs(0u64, iid_unk, obj, ar_out, 0u64)) == S_OK)
+            let ar = guest_rd_u64(ar_out) ?? 0u64
+            let ar_vtbl = guest_rd_u64(ar) ?? 0u64
+            let res_fn = guest_rd_u64(ar_vtbl + 24u64) ?? 0u64
+            let resolved = t_alloc(mut st, 8u64)
+            assert(dispatch_token_with_host(mut st, res_fn, Win64Args.from_regs(ar, iid_unk, resolved, 0u64, 0u64)) == .Some(.Return(0u32)))
+            assert(guest_rd_u64(resolved) == .Some(obj))
+
+            let nm = t_make_com_obj(mut st, [MOCK_FN_QI_STD, MOCK_FN_ADDREF, MOCK_FN_RELEASE])
+            t_ctrl_wr(ctrl, CTRL_NOMARSHAL_OBJ, nm)
+            assert(t_call_i32(mut st, "RoGetAgileReference", Win64Args.from_regs(0u64, iid_unk, nm, ar_out, 0u64)) == CO_E_NOT_SUPPORTED)
+        }
+        st.destroy()
+    }
+}
+
+test "runtime call context security descriptors ole98 and exceptions" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            assert(t_call_i32(mut st, "CoImpersonateClient", Win64Args {}) == RPC_E_CALL_COMPLETE)
+            assert(t_call_i32(mut st, "CoRevertToSelf", Win64Args {}) == RPC_E_CALL_COMPLETE)
+            assert(t_call_i32(mut st, "CoQueryClientBlanket", Win64Args {}) == RPC_E_CALL_COMPLETE)
+
+            let cid = t_guid(mut st, CLSID_TYPE_FACTORY)
+            assert(t_call_i32(mut st, "CoAllowUnmarshalerCLSID", Win64Args.from_regs(cid, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(is_unmarshaler_allowed(st, CLSID_TYPE_FACTORY))
+
+            let sd_out = t_alloc(mut st, 8u64)
+            for k in 0u64..4u64 {
+                assert(t_call_i32(mut st, "CoGetSystemSecurityPermissions", Win64Args.from_regs(k, sd_out, 0u64, 0u64, 0u64)) == S_OK)
+                let sd = guest_rd_u64(sd_out) ?? 0u64
+                assert(sd != 0u64)
+                assert(guest_rd_u8(sd) == .Some(1u8))
+                assert(guest_rd_u16(sd + 2u64) == .Some(0x8004u16))
+            }
+            assert(t_call_i32(mut st, "CoGetSystemSecurityPermissions", Win64Args.from_regs(4u64, sd_out, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+
+            // CoIsOle1Class incl. gap 0x0003_0024
+            let ole1_ok = t_guid(mut st, Guid { d1: 0x0003_0003u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] })
+            let ole1_gap = t_guid(mut st, Guid { d1: 0x0003_0024u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] })
+            assert(t_call_i32(mut st, "CoIsOle1Class", Win64Args.from_regs(ole1_ok, 0u64, 0u64, 0u64, 0u64)) == WIN32_TRUE)
+            assert(t_call_i32(mut st, "CoIsOle1Class", Win64Args.from_regs(ole1_gap, 0u64, 0u64, 0u64, 0u64)) == WIN32_FALSE)
+
+            // CoInvalidateRemoteMachineBindings admin vs non-admin
+            let mach = t_wide(mut st, "REMOTE")
+            assert(t_call_i32(mut st, "CoInvalidateRemoteMachineBindings", Win64Args.from_regs(mach, 0u64, 0u64, 0u64, 0u64)) == E_ACCESSDENIED)
+            t_ctrl_wr(ctrl, CTRL_IS_ADMIN, 1u64)
+            assert(t_call_i32(mut st, "CoInvalidateRemoteMachineBindings", Win64Args.from_regs(mach, 0u64, 0u64, 0u64, 0u64)) == CO_S_MACHINENAMENOTFOUND)
+
+            // RoFailFastWithErrorContext*
+            let ff = t_call(mut st, "RoFailFastWithErrorContext", Win64Args.from_regs(E_FAIL.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64))
+            assert(ff == .FailFast { code: E_FAIL.cast_unsigned(), exception_count: 0u32, info_va: 0u64 })
+
+            // InternalCallFrameExceptionFilter (E_FAIL param, 0xCBADF00D, fatal AV)
+            let ep = t_alloc(mut st, 16u64)
+            let rec = t_alloc(mut st, 64u64)
+            assert(guest_wr_u64(ep, rec))
+            let phr = t_alloc(mut st, 4u64)
+            assert(guest_wr_u32(rec, E_FAIL.cast_unsigned()))
+            assert(guest_wr_u32(rec + 24u64, 1u32))
+            assert(guest_wr_u64(rec + 32u64, E_ACCESSDENIED.cast_unsigned().to_u64()))
+            assert(t_call_i32(mut st, "InternalCallFrameExceptionFilter", Win64Args.from_regs(ep, phr, 0u64, 0u64, 0u64)) == 1i32)
+            assert((guest_rd_u32(phr) ?? 0u32).cast_signed() == E_ACCESSDENIED)
+            assert(guest_wr_u32(rec, 0xCBAD_F00Du32))
+            assert(t_call_i32(mut st, "InternalCallFrameExceptionFilter", Win64Args.from_regs(ep, phr, 0u64, 0u64, 0u64)) == 0i32)
+            assert(guest_wr_u32(rec, 0xC000_0005u32))
+            assert(t_call_i32(mut st, "InternalCallFrameExceptionFilter", Win64Args.from_regs(ep, phr, 0u64, 0u64, 0u64)) == 0i32)
+
+            // InternalCanMakeOutCall (ISMEX_SEND=1 vs ISMEX_SEND|ISMEX_REPLIED=9)
+            t_ctrl_wr(ctrl, CTRL_IN_SEND_MSG, 1u64)
+            assert(t_call_i32(mut st, "InternalCanMakeOutCall", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) == RPC_E_CANTCALLOUT_ININPUTSYNCCALL)
+            t_ctrl_wr(ctrl, CTRL_IN_SEND_MSG, 9u64)
+            assert(t_call_i32(mut st, "InternalCanMakeOutCall", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+        }
+        st.destroy()
+    }
+}
+
+test "class info irot surrogate and process tracing" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            let path = t_wide(mut st, "C:\\bin\\mod.dll")
+            let mtype = t_alloc(mut st, 4u64)
+            t_ctrl_wr(ctrl, CTRL_PE_MODE, 1u64)
+            assert(t_call_i32(mut st, "CoGetModuleType", Win64Args.from_regs(path, mtype, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u32(mtype) == .Some(2u32))
+            t_ctrl_wr(ctrl, CTRL_PE_MODE, 2u64)
+            assert(t_call_i32(mut st, "CoGetModuleType", Win64Args.from_regs(path, mtype, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u32(mtype) == .Some(1u32))
+            t_ctrl_wr(ctrl, CTRL_PE_MODE, 3u64)
+            assert(t_call_i32(mut st, "CoGetModuleType", Win64Args.from_regs(path, mtype, 0u64, 0u64, 0u64)) == hresult_from_win32(ERROR_BAD_EXE_FORMAT))
+
+            // CoGetClassVersion TYSPEC_FILENAME=3
+            t_ctrl_wr(ctrl, CTRL_PE_MODE, 1u64)
+            t_ctrl_wr(ctrl, CTRL_VER_MS, 0x0001_0002u64)
+            t_ctrl_wr(ctrl, CTRL_VER_LS, 0x0003_0004u64)
+            let spec = t_alloc(mut st, 40u64)
+            assert(guest_wr_u32(spec, 3u32))
+            assert(guest_wr_u64(spec + 8u64, path))
+            let ms = t_alloc(mut st, 4u64)
+            let ls = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "CoGetClassVersion", Win64Args.from_regs(spec, ms, ls, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u32(ms) == .Some(0x0001_0002u32))
+            assert(guest_rd_u32(ls) == .Some(0x0003_0004u32))
+
+            // CLSIDFromOle1Class builtin WordDocument + unknown
+            let wd = t_wide(mut st, "WordDocument")
+            let gout = t_alloc(mut st, 16u64)
+            assert(t_call_i32(mut st, "CLSIDFromOle1Class", Win64Args.from_regs(wd, gout, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_read_guid(gout) ?? GUID_ZERO).d1 == 0x0003_0003u32)
+            let bad = t_wide(mut st, "NoSuchOle1")
+            assert(t_call_i32(mut st, "CLSIDFromOle1Class", Win64Args.from_regs(bad, gout, 0u64, 0u64, 0u64)) == CO_E_CLASSSTRING)
+
+            // InternalIrot* full round-trip
+            let rec_k = t_alloc(mut st, 8u64)
+            assert(guest_wr_u32(rec_k, 4u32))
+            assert(guest_wr_u32(rec_k + 4u64, 0x1122_3344u32))
+            let rec_o = t_alloc(mut st, 8u64)
+            assert(guest_wr_u32(rec_o, 4u32))
+            assert(guest_wr_u32(rec_o + 4u64, 0x5566_7788u32))
+            let ft = t_alloc(mut st, 8u64)
+            assert(guest_wr_u64(ft, 1000u64))
+            let ck1 = t_alloc(mut st, 4u64)
+            let ctx1 = t_alloc(mut st, 8u64)
+            let stk1 = t_stack(mut st, [0u64, ck1, ctx1])
+            assert(t_call_i32(mut st, "InternalIrotRegister", Win64Args.from_regs(rec_k, rec_o, rec_k, ft, stk1)) == S_OK)
+            let ck2 = t_alloc(mut st, 4u64)
+            let ctx2 = t_alloc(mut st, 8u64)
+            let stk2 = t_stack(mut st, [0u64, ck2, ctx2])
+            assert(t_call_i32(mut st, "InternalIrotRegister", Win64Args.from_regs(rec_k, rec_o, rec_k, ft, stk2)) == MK_S_MONIKERALREADYREGISTERED)
+            assert(t_call_i32(mut st, "InternalIrotIsRunning", Win64Args.from_regs(rec_k, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let got_obj = t_alloc(mut st, 8u64)
+            let got_ck = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "InternalIrotGetObject", Win64Args.from_regs(rec_k, got_obj, got_ck, 0u64, 0u64)) == S_OK)
+            let c1 = guest_rd_u32(ck1) ?? 0u32
+            assert(guest_wr_u64(ft, 2000u64))
+            assert(t_call_i32(mut st, "InternalIrotNoteChangeTime", Win64Args.from_regs(c1.to_u64(), ft, 0u64, 0u64, 0u64)) == S_OK)
+            let ft_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "InternalIrotGetTimeOfLastChange", Win64Args.from_regs(rec_k, ft_out, 0u64, 0u64, 0u64)) == S_OK)
+            let list_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "InternalIrotEnumRunning", Win64Args.from_regs(list_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u64(guest_rd_u64(list_out) ?? 0u64) == .Some(2u64))
+            let rev_o = t_alloc(mut st, 8u64)
+            let rev_m = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "InternalIrotRevoke", Win64Args.from_regs(c1.to_u64(), ctx1, rev_o, rev_m, 0u64)) == S_OK)
+            assert(guest_rd_u64(ctx1) == .Some(0u64))
+
+            // InternalCoRegisterSurrogatedObject + UpdateProcessTracing + WPP
+            let no_itf = t_make_com_obj(mut st, [MOCK_FN_QI_NO_ITF, MOCK_FN_ADDREF, MOCK_FN_RELEASE])
+            assert(t_call_i32(mut st, "InternalCoRegisterSurrogatedObject", Win64Args.from_regs(no_itf, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let act_obj = t_make_com_obj(mut st, [MOCK_FN_QI_ACTIVE, MOCK_FN_ADDREF, MOCK_FN_RELEASE, MOCK_FN_ADDREF, 0u64, MOCK_FN_ADDREF])
+            assert(t_call_i32(mut st, "InternalCoRegisterSurrogatedObject", Win64Args.from_regs(act_obj, 0u64, 0u64, 0u64, 0u64)) == CO_E_NOTINITIALIZED)
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "InternalCoRegisterSurrogatedObject", Win64Args.from_regs(act_obj, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            surrogate_clear_thread(mut st, 1u32)
+
+            assert(t_call_i32(mut st, "UpdateProcessTracing", Win64Args.from_regs(0u64, 1u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+            assert(t_call_i32(mut st, "UpdateProcessTracing", Win64Args.from_regs(99u64, 1u64, 0u64, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call_i32(mut st, "UpdateProcessTracing", Win64Args.from_regs(42u64, 1u64, 0u64, 0u64, 0u64)) == S_OK)
+            let wpp_cb = t_ctrl_rd(ctrl, CTRL_WPP_CB)
+            assert(wpp_cb == COM_VTABLE_BASE + VT_WPP_CALLBACK_SLOT * DISPATCH_STRIDE)
+            let _ = dispatch_token_with_host(mut st, wpp_cb, Win64Args.from_regs(4u64, 0u64, 0u64, 0x100u64, 0u64))
+            trace_coinitialize_reinit(mut st, 2u32, 0u32, S_FALSE)
+            assert(t_ctrl_rd(ctrl, CTRL_WPP_TRACE_CNT) == 1u64)
+            let msg_u = format_coinit_reinit_message(2u32, 0u32, S_FALSE)
+            assert(utf16_to_str_lossy(msg_u.slice(0u64, msg_u.len() - 1u64)).ends_with("0x1"))
+        }
+        st.destroy()
+    }
+}
+
+test "retail ndrp find interface and instance validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            assert(t_call_i32(mut st, "InternalIsApartmentInitialized", Win64Args {}) == WIN32_FALSE)
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "InternalIsApartmentInitialized", Win64Args {}) == WIN32_TRUE)
+            let pid_g = t_alloc(mut st, 16u64)
+            assert(t_call_i32(mut st, "CoGetProcessIdentifier", Win64Args.from_regs(pid_g, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(guest_read_guid(pid_g) != .Some(GUID_ZERO))
+
+            // NdrpFindInterface custom lookup callback
+            let pfi = t_alloc(mut st, 64u64)
+            assert(guest_wr_u64(pfi + 0x20u64, MOCK_FN_PFI_LOOKUP))
+            assert(guest_wr_u16(pfi + 0x28u64, 1u16))
+            assert(guest_wr_u16(pfi + 0x2Au64, 1u16))
+            let list = t_alloc(mut st, 16u64)
+            assert(guest_wr_u64(list, pfi))
+            let iid = t_guid(mut st, IID_IDISPATCH)
+            let out_pfi = t_alloc(mut st, 8u64)
+            let out_idx = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "NdrpFindInterface", Win64Args.from_regs(list, iid, out_pfi, out_idx, 0u64)) == WIN32_TRUE)
+            assert(guest_rd_u64(out_pfi) == .Some(pfi))
+            assert(guest_rd_u32(out_idx) == .Some(7u32))
+
+            // CoGetInstanceFromFile rejects DOS device names and fills MULTI_QI
+            let mqi = t_alloc(mut st, 24u64)
+            assert(guest_wr_u64(mqi, iid))
+            let bad_file = t_wide(mut st, "C:\\tmp\\NUL.txt")
+            let stk = t_stack(mut st, [0u64, bad_file, 1u64, mqi])
+            assert(t_call_i32(mut st, "CoGetInstanceFromFile", Win64Args.from_regs(0u64, 0u64, 0u64, 1u64, stk)) == MK_E_CANTOPENFILE)
+        }
+        st.destroy()
+    }
+}
+
+test "objref124 roundtrip tablestrong disconnect and custom rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let obj = t_make_com_obj(mut st, [MOCK_FN_QI_AGILE, MOCK_FN_ADDREF, MOCK_FN_RELEASE])
+            let iid = t_guid(mut st, IID_IUNKNOWN)
+            let objref = t_alloc(mut st, 0x58u64)
+            let oxid = t_alloc(mut st, 0x40u64)
+            let pf_local = t_alloc(mut st, 4u64)
+            let ppv = t_alloc(mut st, 8u64)
+
+            // NORMAL consumes once: (objref, riid, pv, mshlflags, dest_ctx, pv_dest)
+            let stk_ok = t_stack(mut st, [MSHCTX_INPROC.to_u64(), 0u64])
+            assert(t_call_i32(mut st, "InternalMarshalObjRef", Win64Args.from_regs(objref, iid, obj, MSHLFLAGS_NORMAL.to_u64(), stk_ok)) == S_OK)
+            let handle = guest_rd_u64(objref + 0x40u64) ?? 0u64
+            assert(handle != 0u64 && (handle >> 56u64) == 0u64)
+
+            assert(t_call_i32(mut st, "InternalFillLocalOXIDInfo", Win64Args.from_regs(objref, oxid, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_rd_u64(oxid + 0x28u64) ?? 0u64) != 0u64)
+            assert(t_call_i32(mut st, "InternalCompleteObjRef", Win64Args.from_regs(objref, oxid, iid, pf_local, 0u64)) == S_OK)
+            assert((guest_rd_u32(pf_local) ?? 0u32).cast_signed() == WIN32_TRUE)
+
+            assert(t_call_i32(mut st, "InternalUnmarshalObjRef", Win64Args.from_regs(objref, ppv, 1u64, 0u64, 0u64)) == S_OK)
+            assert(guest_rd_u64(ppv) == .Some(obj))
+            assert(t_call_i32(mut st, "InternalUnmarshalObjRef", Win64Args.from_regs(objref, ppv, 1u64, 0u64, 0u64)) == CO_E_OBJNOTCONNECTED)
+            assert(t_call_i32(mut st, "InternalReleaseMarshalObjRef", Win64Args.from_regs(objref, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let _ = t_call(mut st, "InternalFreeObjRef", Win64Args.from_regs(objref, 0u64, 0u64, 0u64, 0u64))
+            assert(guest_rd_u64(objref + 0x40u64) == .Some(0u64))
+
+            // TABLESTRONG reusable until objref_notify_disconnect
+            assert(t_call_i32(mut st, "InternalMarshalObjRef", Win64Args.from_regs(objref, iid, obj, MSHLFLAGS_TABLESTRONG.to_u64(), stk_ok)) == S_OK)
+            assert(t_call_i32(mut st, "InternalUnmarshalObjRef", Win64Args.from_regs(objref, ppv, 1u64, 0u64, 0u64)) == S_OK)
+            assert(t_call_i32(mut st, "InternalUnmarshalObjRef", Win64Args.from_regs(objref, ppv, 1u64, 0u64, 0u64)) == S_OK)
+            let .Some(apt) = current_apartment_id_for(st, 1u32) else {
+                assert(false)
+                return
+            }
+            objref_notify_disconnect(mut st, apt, obj)
+            assert(t_call_i32(mut st, "InternalUnmarshalObjRef", Win64Args.from_regs(objref, ppv, 1u64, 0u64, 0u64)) == CO_E_OBJNOTCONNECTED)
+            objref_uninitialize(mut st, apt)
+
+            // OBJREF_CUSTOM rejection
+            assert(guest_wr_u32(objref, 0x574F_454Du32))
+            assert(guest_wr_u32(objref + 4u64, 4u32))
+            assert(t_call_i32(mut st, "InternalFillLocalOXIDInfo", Win64Args.from_regs(objref, oxid, 0u64, 0u64, 0u64)) == RPC_E_INVALID_OBJREF)
+        }
+        st.destroy()
+    }
+}
+
+test "ext485 ndr tables modal loop appcontainer and at class create" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert(false)
+            return
+        }
+        let ctrl = t_alloc(mut st, CTRL_SIZE)
+        provide { MockCombaseHost(ctrl) } {
+            let p_ext = t_alloc(mut st, 8u64)
+            let p_fwd = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "NdrOleInitializeExtension", Win64Args.from_regs(p_ext, p_fwd, 0u64, 0u64, 0u64)) == S_OK)
+            let ext_tbl = guest_rd_u64(p_ext) ?? 0u64
+            let fwd_tbl = guest_rd_u64(p_fwd) ?? 0u64
+            assert(ext_tbl != 0u64 && fwd_tbl != 0u64)
+            assert(guest_rd_u64(ext_tbl) == .Some(NDR_TABLE_TOKEN_BASE))
+            assert(guest_rd_u64(fwd_tbl) == .Some(NDR_TABLE_TOKEN_BASE + 31u64 * DISPATCH_STRIDE))
+            assert(ndr_table_external_target(2u64).is_some())
+            assert(t_call_i32(mut st, "NdrOleInitializeExtension", Win64Args.from_regs(p_ext, p_ext, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+
+            // CTypeFactory via rpc_dll_get_class_object
+            let clsid_tf = t_guid(mut st, CLSID_TYPE_FACTORY)
+            let iid_cf = t_guid(mut st, IID_ICLASS_FACTORY)
+            let cf_out = t_alloc(mut st, 8u64)
+            assert(rpc_dll_get_class_object(mut st, clsid_tf, iid_cf, cf_out) == S_OK)
+            let cf = guest_rd_u64(cf_out) ?? 0u64
+            let cf_vtbl = guest_rd_u64(cf) ?? 0u64
+            let ci_fn = guest_rd_u64(cf_vtbl + 24u64) ?? 0u64
+            let ls_fn = guest_rd_u64(cf_vtbl + 32u64) ?? 0u64
+            let dummy = t_alloc(mut st, 8u64)
+            assert(dispatch_token_with_host(mut st, ci_fn, Win64Args.from_regs(cf, 0x1u64, iid_cf, dummy, 0u64)) == .Some(.Return(CLASS_E_NOAGGREGATION.cast_unsigned())))
+            assert(dispatch_token_with_host(mut st, ls_fn, Win64Args.from_regs(cf, 1u64, 0u64, 0u64, 0u64)) == .Some(.Return(0u32)))
+
+            // InternalCallerIsAppContainer outside vs inside local server call frame
+            let ac_out = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "InternalCallerIsAppContainer", Win64Args.from_regs(ac_out, 0u64, 0u64, 0u64, 0u64)) == RPC_E_CALL_COMPLETE)
+            assert(t_call_i32(mut st, "RoInitialize", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            let .Some(apt) = current_apartment_id_for(st, 1u32) else {
+                assert(false)
+                return
+            }
+            set_local_server_call(mut st, 1u32, .Some(apt))
+            t_ctrl_wr(ctrl, CTRL_APP_CONTAINER, 2u64)
+            assert(t_call_i32(mut st, "InternalCallerIsAppContainer", Win64Args.from_regs(ac_out, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert((guest_rd_u32(ac_out) ?? 0u32).cast_signed() == WIN32_TRUE)
+
+            // InternalCMLSendReceive retry loop via mock IMessageFilter
+            let mf = t_make_com_obj(mut st, [MOCK_FN_QI_STD, MOCK_FN_ADDREF, MOCK_FN_RELEASE, 0u64, MOCK_FN_MF_RETRY])
+            t_ctrl_wr(ctrl, CTRL_CML_MF_VA, mf)
+            let ch_slots: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, MOCK_FN_CML_SR2]
+            let ch = t_make_com_obj(mut st, ch_slots)
+            let msg = t_alloc(mut st, 0x60u64)
+            let status = t_alloc(mut st, 4u64)
+            assert(t_call_i32(mut st, "InternalCMLSendReceive", Win64Args.from_regs(0x04FFu64, msg, status, ch, 0u64)) == S_OK)
+            assert(t_ctrl_rd(ctrl, CTRL_CML_ATTEMPTS) == 2u64)
+            assert(t_ctrl_rd(ctrl, CTRL_CML_MF_CALLS) == 1u64)
+            assert(guest_rd_u32(status) == .Some(0x55u32))
+
+            // InternalDoATClassCreate: Unavailable -> CO_E_NOT_SUPPORTED, Hosted -> AtProxy
+            let at_out = t_alloc(mut st, 8u64)
+            assert(t_call_i32(mut st, "InternalDoATClassCreate", Win64Args.from_regs(MOCK_FN_AT_GCO, clsid_tf, iid_cf, at_out, 0u64)) == CO_E_NOT_SUPPORTED)
+            t_ctrl_wr(ctrl, CTRL_AT_MODE, 1u64)
+            assert(t_call_i32(mut st, "InternalDoATClassCreate", Win64Args.from_regs(MOCK_FN_AT_GCO, clsid_tf, iid_cf, at_out, 0u64)) == S_OK)
+            let proxy = guest_rd_u64(at_out) ?? 0u64
+            let p_vtbl = guest_rd_u64(proxy) ?? 0u64
+            let p_lock = guest_rd_u64(p_vtbl + 32u64) ?? 0u64
+            let p_rel = guest_rd_u64(p_vtbl + 16u64) ?? 0u64
+            assert(dispatch_token_with_host(mut st, p_lock, Win64Args.from_regs(proxy, 1u64, 0u64, 0u64, 0u64)) == .Some(.Return(0u32)))
+            assert(t_ctrl_rd(ctrl, CTRL_AT_LOCK_CNT) == 1u64)
+            assert(dispatch_token_with_host(mut st, p_rel, Win64Args.from_regs(proxy, 0u64, 0u64, 0u64, 0u64)) == .Some(.Return(0u32)))
+            assert(t_ctrl_rd(ctrl, CTRL_AT_REL_CNT) == 1u64)
+        }
+        st.destroy()
+    }
+}

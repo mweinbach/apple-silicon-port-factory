@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase.rs (Wine 11.23
+// dlls/combase/string.c) and crates/win32-rt/src/misc/combase/runtime.rs.
+// Copyright 2014 Martin Storsjo, 2016 Michael Mueller, and the Wine project authors.
+
+/// WinRT `HSTRING` helpers compatible with `win32_com_shell` (`hstring.blood`:
+/// 24-byte `HSTRING_HEADER`, `refcount` at `+24`, inline UTF-16LE at `+28`)
+/// and the `10` extended `Windows*String*` exports owned by `win32_combase_core`.
+namespace win32_combase_core
+
+priv const IMAGE_FILE_MACHINE_I386: u16 = 0x014Cu16
+priv const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01C4u16
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64u16
+priv const MAX_HSTRING_UNITS: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct HstringHeader {
+    pub flags: u32 = 0u32
+    pub length: u32 = 0u32
+    pub padding1: u32 = 0u32
+    pub padding2: u32 = 0u32
+    pub str_ptr: u64 = 0u64
+}
+
+priv fn read_hstring_header(h: u64) -> HstringHeader needs { port_guest_mem.GuestMemSys } {
+    HstringHeader {
+        flags: port_guest_mem.GuestMemSys.rd_u32(h + HSTRING_OFF_FLAGS)
+        length: port_guest_mem.GuestMemSys.rd_u32(h + HSTRING_OFF_LENGTH)
+        padding1: port_guest_mem.GuestMemSys.rd_u32(h + HSTRING_OFF_PADDING1)
+        padding2: port_guest_mem.GuestMemSys.rd_u32(h + 12u64)
+        str_ptr: port_guest_mem.GuestMemSys.rd_u64(h + HSTRING_OFF_BUFFER)
+    }
+}
+
+priv fn hstring_len(h: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || !is_valid_guest_span(h, HSTRING_HEADER_SIZE) { return 0u32 }
+    port_guest_mem.GuestMemSys.rd_u32(h + HSTRING_OFF_LENGTH)
+}
+
+priv fn read_hstring_units(h: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    if h == 0u64 || !is_valid_guest_span(h, HSTRING_HEADER_SIZE) { return move out }
+    let hdr = read_hstring_header(h)
+    let len = hdr.length.to_u64()
+    if len == 0u64 || hdr.str_ptr == 0u64 || len > MAX_HSTRING_UNITS { return move out }
+    let .Some(bytes) = checked_mul64(len, 2u64) else { return move out }
+    if !is_valid_guest_span(hdr.str_ptr, bytes) { return move out }
+    for i in 0u64..len {
+        out.push(port_guest_mem.GuestMemSys.rd_u16(hdr.str_ptr + i * 2u64))
+    }
+    move out
+}
+
+priv fn hstring_to_str_lossy(h: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units = read_hstring_units(h)
+    if units.is_empty() { return "" }
+    utf16_to_str_lossy(units.view_of())
+}
+
+/// Validate a guest `HSTRING` header and NUL-terminated UTF-16LE buffer.
+/// Accepts both `win32_com_shell` (`padding1 == 0`) and `HSTRING_MAGIC`
+/// (`0x48535452`) headers, verifying heap ownership for non-reference handles.
+priv fn checked_hstring_header(
+    state: CombaseCoreState, handle: u64
+) -> Result<Option<HstringHeader>, i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if handle == 0u64 { return .Ok(.None) }
+    if !is_accessible(handle, HSTRING_HEADER_SIZE, false) { return .Err(E_POINTER) }
+    let h = read_hstring_header(handle)
+    if h.padding1 != 0u32 && h.padding1 != HSTRING_MAGIC { return .Err(E_INVALIDARG) }
+    if (h.flags & (0xFFFF_FFFFu32 ^ HSTRING_REFERENCE_FLAG)) != 0u32 { return .Err(E_INVALIDARG) }
+    let .Some(bytes) = checked_mul64(h.length.to_u64() + 1u64, 2u64) else { return .Err(E_INVALIDARG) }
+    if h.flags == 0u32 {
+        let local_tracked = state.hstring_ptrs.contains(handle)
+        let host_tracked = match CombaseCoreHost.hstring_is_tracked(handle) {
+            .Handled(b) => b
+            .Unavailable => false
+        }
+        let inline_28 = checked_add64(handle, HSTRING_OFF_INLINE_DATA) == .Some(h.str_ptr)
+        let inline_32 = checked_add64(handle, 32u64) == .Some(h.str_ptr)
+        if !inline_28 && !inline_32 { return .Err(E_INVALIDARG) }
+        if !local_tracked && !host_tracked {
+            if h.padding1 != HSTRING_MAGIC { return .Err(E_INVALIDARG) }
+            let .Some(need) = checked_add64(h.str_ptr - handle, bytes) else { return .Err(E_INVALIDARG) }
+            if proc_heap_size(state, handle) is .Some(sz) {
+                if sz < need { return .Err(E_INVALIDARG) }
+            } else {
+                return .Err(E_INVALIDARG)
+            }
+        }
+    }
+    if h.str_ptr == 0u64 || !is_accessible(h.str_ptr, bytes, false) { return .Err(E_POINTER) }
+    if port_guest_mem.GuestMemSys.rd_u16(h.str_ptr + h.length.to_u64() * 2u64) != 0u16 {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(.Some(h))
+}
+
+/// Validate a WinRT runtime class/server name `HSTRING` (non-empty, no embedded NUL).
+priv fn read_runtime_name(name: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if name == 0u64 || !is_accessible(name, HSTRING_HEADER_SIZE, false) { return .Err(E_INVALIDARG) }
+    let h = read_hstring_header(name)
+    let len = h.length.to_u64()
+    if len == 0u64 || len > MAX_HSTRING_UNITS { return .Err(E_INVALIDARG) }
+    let .Some(bytes) = checked_mul64(len, 2u64) else { return .Err(E_INVALIDARG) }
+    if h.str_ptr == 0u64 || !is_accessible(h.str_ptr, bytes, false) { return .Err(E_INVALIDARG) }
+    let units: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(h.str_ptr + i * 2u64)
+        if ch == 0u16 { return .Err(E_INVALIDARG) }
+        units.push(ch)
+    }
+    let .Some(s) = utf16_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG) }
+    .Ok(s)
+}
+
+priv fn alloc_local_hstring(
+    mut state: CombaseCoreState, len: u32, flags: u32
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    let len64 = len.to_u64()
+    if len64 > MAX_HSTRING_UNITS { return .None }
+    let .Some(wchar_bytes) = checked_mul64(len64 + 1u64, 2u64) else { return .None }
+    let .Some(total) = checked_add64(HSTRING_OFF_INLINE_DATA, wchar_bytes) else { return .None }
+    let .Ok(va) = (try state.heap.alloc(0u32, total)) else { return .None }
+    let _ = guest_zero(va, total)
+    let buf = va + HSTRING_OFF_INLINE_DATA
+    let _ = guest_wr_u32(va + HSTRING_OFF_FLAGS, flags)
+    let _ = guest_wr_u32(va + HSTRING_OFF_LENGTH, len)
+    let _ = guest_wr_u32(va + HSTRING_OFF_PADDING1, HSTRING_MAGIC)
+    let _ = guest_wr_u64(va + HSTRING_OFF_BUFFER, buf)
+    let _ = guest_wr_u32(va + HSTRING_OFF_REFCOUNT, 1u32)
+    .Some((va, buf))
+}
+
+/// Create an `HSTRING` from guest UTF-16LE buffer (delegates to host when wired).
+pub fn hstring_create_from_guest(
+    mut state: CombaseCoreState, src_va: u64, len: u32
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if len == 0u32 { return .Ok(0u64) }
+    if src_va == 0u64 { return .Err(E_POINTER) }
+    if CombaseCoreHost.hstring_create(src_va, len) is .Handled { hr, ptr } {
+        return if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
+    }
+    let .Some((va, buf)) = alloc_local_hstring(mut state, len, 0u32) else { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_copy(buf, src_va, len.to_u64() * 2u64)
+    let _ = guest_wr_u16(buf + len.to_u64() * 2u64, 0u16)
+    let _ = state.hstring_ptrs.insert(va)
+    .Ok(va)
+}
+
+priv fn hstring_create_from_units(
+    mut state: CombaseCoreState, units: [u16]
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if units.is_empty() { return .Ok(0u64) }
+    if units.len() > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
+    let scratch = alloc_wide_z_scratch(mut state, units)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let res = hstring_create_from_guest(mut state, scratch, units.len().to_u32())
+    free_scratch(mut state, scratch)
+    res
+}
+
+/// Duplicate an `HSTRING` (refcounts local heap handles, copies references).
+pub fn hstring_duplicate(
+    mut state: CombaseCoreState, h: u64
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if h == 0u64 { return .Ok(0u64) }
+    if !state.hstring_ptrs.contains(h) {
+        if CombaseCoreHost.hstring_duplicate(h) is .Handled { hr, ptr } {
+            return if hr < 0i32 { .Err(hr) } else { .Ok(ptr) }
+        }
+    }
+    if !is_valid_guest_span(h, HSTRING_HEADER_SIZE) { return .Err(E_INVALIDARG) }
+    let hdr = read_hstring_header(h)
+    if hdr.length == 0u32 { return .Ok(0u64) }
+    if (hdr.flags & HSTRING_REFERENCE_FLAG) == 0u32 && state.hstring_ptrs.contains(h) {
+        let rc = port_guest_mem.GuestMemSys.rd_u32(h + HSTRING_OFF_REFCOUNT)
+        if rc == 0u32 || rc == std.u32.MAX { return .Err(E_OUTOFMEMORY) }
+        let _ = guest_wr_u32(h + HSTRING_OFF_REFCOUNT, rc + 1u32)
+        return .Ok(h)
+    }
+    hstring_create_from_guest(mut state, hdr.str_ptr, hdr.length)
+}
+
+/// Delete a local `HSTRING` (or delegate to host if not owned locally).
+pub fn hstring_delete(
+    mut state: CombaseCoreState, h: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if h == 0u64 || state.destroyed { return S_OK }
+    if state.hstring_ptrs.contains(h) {
+        let rc = port_guest_mem.GuestMemSys.rd_u32(h + HSTRING_OFF_REFCOUNT)
+        if rc > 1u32 {
+            let _ = guest_wr_u32(h + HSTRING_OFF_REFCOUNT, rc - 1u32)
+            return S_OK
+        }
+        let _ = state.hstring_ptrs.remove(h)
+        let _ = guest_zero(h, HSTRING_OFF_INLINE_DATA)
+        free_scratch(mut state, h)
+        return S_OK
+    }
+    if CombaseCoreHost.hstring_delete(h) is .Handled(hr) { return hr }
+    S_OK
+}
+
+/// Returns true iff `h` is a locally owned heap `HSTRING` (e.g. promoted buffer).
+pub fn owns_hstring(state: CombaseCoreState, h: u64) -> bool {
+    state.hstring_ptrs.contains(h)
+}
+
+// ---------------------------------------------------------------------------
+// 10 exported `Windows*String*` routines
+// ---------------------------------------------------------------------------
+
+priv fn windows_substring(
+    mut state: CombaseCoreState, string: u64, start_index: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let len = hstring_len(string)
+    if start_index > len { return E_BOUNDS }
+    if start_index == len {
+        let _ = guest_wr_u64(out_va, 0u64)
+        return S_OK
+    }
+    let hdr = read_hstring_header(string)
+    match hstring_create_from_guest(mut state, hdr.str_ptr + start_index.to_u64() * 2u64, len - start_index) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn windows_substring_with_len(
+    mut state: CombaseCoreState, string: u64, start_index: u32, length: u32, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let total = hstring_len(string)
+    let .Some(end) = checked_add32(start_index, length) else { return E_BOUNDS }
+    if end > total { return E_BOUNDS }
+    if length == 0u32 {
+        let _ = guest_wr_u64(out_va, 0u64)
+        return S_OK
+    }
+    let hdr = read_hstring_header(string)
+    match hstring_create_from_guest(mut state, hdr.str_ptr + start_index.to_u64() * 2u64, length) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn units_contains(units: [u16], ch: u16) -> bool {
+    for u in units {
+        if u == ch { return true }
+    }
+    false
+}
+
+priv fn windows_trim_string_start(
+    mut state: CombaseCoreState, string: u64, trim_string: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || trim_string == 0u64 { return E_INVALIDARG }
+    let trim_units = read_hstring_units(trim_string)
+    if trim_units.is_empty() { return E_INVALIDARG }
+    if string == 0u64 {
+        let _ = guest_wr_u64(out_va, 0u64)
+        return S_OK
+    }
+    let hdr = read_hstring_header(string)
+    let total = hdr.length.to_u64()
+    let start: u64 = 0u64
+    while start < total {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(hdr.str_ptr + start * 2u64)
+        if !units_contains(trim_units.view_of(), ch) { break }
+        start += 1u64
+    }
+    let res = if start > 0u64 {
+        hstring_create_from_guest(mut state, hdr.str_ptr + start * 2u64, (total - start).to_u32())
+    } else {
+        hstring_duplicate(mut state, string)
+    }
+    match res {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn windows_trim_string_end(
+    mut state: CombaseCoreState, string: u64, trim_string: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 || trim_string == 0u64 { return E_INVALIDARG }
+    let trim_units = read_hstring_units(trim_string)
+    if trim_units.is_empty() { return E_INVALIDARG }
+    if string == 0u64 {
+        let _ = guest_wr_u64(out_va, 0u64)
+        return S_OK
+    }
+    let hdr = read_hstring_header(string)
+    let total = hdr.length.to_u64()
+    let end = total
+    while end > 0u64 {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(hdr.str_ptr + (end - 1u64) * 2u64)
+        if !units_contains(trim_units.view_of(), ch) { break }
+        end -= 1u64
+    }
+    let res = if end < total {
+        hstring_create_from_guest(mut state, hdr.str_ptr, end.to_u32())
+    } else {
+        hstring_duplicate(mut state, string)
+    }
+    match res {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn windows_replace_string(
+    mut state: CombaseCoreState, string: u64, replaced: u64, replace_with: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let needle = read_hstring_units(replaced)
+    if needle.is_empty() { return E_INVALIDARG }
+    let haystack = read_hstring_units(string)
+    if haystack.is_empty() {
+        let _ = guest_wr_u64(out_va, 0u64)
+        return S_OK
+    }
+    let repl = read_hstring_units(replace_with)
+    let result: Vec<u16> = Vec.with_capacity(haystack.len())
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    let i: u64 = 0u64
+    while i < hlen {
+        let matched = false
+        if i + nlen <= hlen {
+            matched = true
+            for j in 0u64..nlen {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+            }
+        }
+        if matched {
+            for r in 0u64..repl.len() {
+                result.push(repl[r])
+            }
+            i += nlen
+        } else {
+            result.push(haystack[i])
+            i += 1u64
+        }
+    }
+    match hstring_create_from_units(mut state, result.view_of()) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn windows_preallocate_string_buffer(
+    mut state: CombaseCoreState, length: u32, mut_buf_va: u64, buf_handle_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if mut_buf_va == 0u64 || buf_handle_va == 0u64 { return E_POINTER }
+    if length == 0u32 {
+        let empty = ensure_empty_wide(mut state)
+        let _ = guest_wr_u64(mut_buf_va, empty)
+        let _ = guest_wr_u64(buf_handle_va, 0u64)
+        return S_OK
+    }
+    let .Some((va, buf)) = alloc_local_hstring(mut state, length, HSTRING_PREALLOC_FLAG) else {
+        let _ = guest_wr_u64(mut_buf_va, 0u64)
+        let _ = guest_wr_u64(buf_handle_va, 0u64)
+        return E_OUTOFMEMORY
+    }
+    state.prealloc_bufs.insert(buf, va)
+    let _ = guest_wr_u64(mut_buf_va, buf)
+    let _ = guest_wr_u64(buf_handle_va, buf)
+    S_OK
+}
+
+priv fn windows_promote_string_buffer(
+    mut state: CombaseCoreState, buf_handle: u64, out_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if buf_handle == 0u64 { return S_OK }
+    let .Some(hdr_va) = state.prealloc_bufs.lookup(buf_handle) else { return E_INVALIDARG }
+    let hdr = read_hstring_header(hdr_va)
+    let rc = port_guest_mem.GuestMemSys.rd_u32(hdr_va + HSTRING_OFF_REFCOUNT)
+    if hdr.padding1 != HSTRING_MAGIC
+        || (hdr.flags & HSTRING_REFERENCE_FLAG) != 0u32
+        || (hdr.flags & HSTRING_PREALLOC_FLAG) == 0u32
+        || hdr.str_ptr != buf_handle
+        || rc != 1u32
+    {
+        return E_INVALIDARG
+    }
+    if port_guest_mem.GuestMemSys.rd_u16(buf_handle + hdr.length.to_u64() * 2u64) != 0u16 {
+        return E_INVALIDARG
+    }
+    let _ = state.prealloc_bufs.remove(buf_handle)
+    let _ = guest_wr_u32(hdr_va + HSTRING_OFF_FLAGS, 0u32)
+    let _ = state.hstring_ptrs.insert(hdr_va)
+    let _ = guest_wr_u64(out_va, hdr_va)
+    S_OK
+}
+
+priv fn windows_delete_string_buffer(
+    mut state: CombaseCoreState, buf_handle: u64
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf_handle == 0u64 { return S_OK }
+    let .Some(hdr_va) = state.prealloc_bufs.lookup(buf_handle) else { return E_INVALIDARG }
+    let hdr = read_hstring_header(hdr_va)
+    if hdr.padding1 != HSTRING_MAGIC
+        || (hdr.flags & HSTRING_REFERENCE_FLAG) != 0u32
+        || (hdr.flags & HSTRING_PREALLOC_FLAG) == 0u32
+        || hdr.str_ptr != buf_handle
+    {
+        return E_INVALIDARG
+    }
+    let _ = state.prealloc_bufs.remove(buf_handle)
+    let _ = guest_zero(hdr_va, HSTRING_OFF_INLINE_DATA)
+    free_scratch(mut state, hdr_va)
+    S_OK
+}
+
+priv fn windows_inspect_string(
+    mut state: CombaseCoreState,
+    target_hstring: u64,
+    machine: u16,
+    callback: u64,
+    context: u64,
+    length_va: u64,
+    target_addr_va: u64,
+    _is_64bit_out: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if length_va == 0u64 || target_addr_va == 0u64 { return E_POINTER }
+    if callback == 0u64 { return E_INVALIDARG }
+    let hdr_size: u64 = match machine {
+        IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64 => 24u64
+        IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_ARMNT => 20u64
+        _ => return E_INVALIDARG
+    }
+    if target_hstring == 0u64 {
+        let _ = guest_wr_u32(length_va, 0u32)
+        let _ = guest_wr_u64(target_addr_va, 0u64)
+        return S_OK
+    }
+    let buf = alloc_scratch(mut state, 24u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    let res = invoke_fn(mut state, callback, [context, target_hstring, hdr_size, buf])
+    let str_len = guest_rd_u32(buf + 4u64) ?? 0u32
+    let str_addr: u64 = if hdr_size == 24u64 {
+        guest_rd_u64(buf + 16u64) ?? 0u64
+    } else {
+        (guest_rd_u32(buf + 16u64) ?? 0u32).to_u64()
+    }
+    free_scratch(mut state, buf)
+    let .Some(raw) = res else { return E_NOTIMPL }
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return hr }
+    let _ = guest_wr_u32(length_va, str_len)
+    let _ = guest_wr_u64(target_addr_va, str_addr)
+    S_OK
+}

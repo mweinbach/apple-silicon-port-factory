@@ -1,0 +1,1079 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase.rs and
+// crates/win32-rt/src/misc/combase/{call_context,class_info,ext485,
+// hstring_wire,instance,irot,objref124,retail,runtime,surrogate500,
+// tracing522}.rs (adapted from Wine 11.23 / 12.0-rc2 dlls/combase/ and
+// dlls/ole32/).
+// Copyright 2002-2007 Robert Shearman for CodeWeavers, 2005 Juan Lang,
+// 2009 Huw D M Davies, 2014 Martin Storsjo, 2016 Michael Mueller, and
+// the Wine project authors.
+
+/// Core state (`CombaseCoreState`), dispatch band constants (`0x16`),
+/// `CombaseCoreHost` fail-closed host hook (default `.Unavailable`),
+/// Win64 GPR argument frame, outcome enum, HRESULTs, and GUID constants.
+namespace win32_combase_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const COMBASE_DLL: str = "combase.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_1600_0000, 0xFFFF_4000_1700_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1600_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the 16 MiB reserved band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_1700_0000u64
+/// Number of primary `combase.dll` local `.FnPtr` exports (`0..149`).
+pub const EXPORT_COUNT: u64 = 149u64
+/// Number of `combase.dll` `.Forward` exports (`12` `ole32.dll` + `6` `oleaut32.dll`).
+pub const FORWARD_COUNT: u64 = 18u64
+/// Total `combase.dll` entries registered (`149 + 18 = 167`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports (`combase.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and WPP callback dispatch tokens.
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable / callback dispatch token slots (`49`).
+pub const COM_VTABLE_COUNT: u64 = 49u64
+/// Exclusive upper bound of internal COM vtable / callback tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of `_NDROLE_EXTENSION_ROUTINES_TABLE` (`0..31`) and
+/// `_NDR_FWD_ROUTINES` (`31..71`) synthetic dispatch tokens.
+pub const NDR_TABLE_TOKEN_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
+/// Number of `_NDROLE_EXTENSION_ROUTINES_TABLE` entries (`31`, `0xF8` bytes).
+pub const NDR_EXT_TABLE_COUNT: u64 = 31u64
+/// Number of `_NDR_FWD_ROUTINES` entries (`40`, `0x140` bytes).
+pub const NDR_FWD_TABLE_COUNT: u64 = 40u64
+/// Total NDR extension/forward routine dispatch tokens (`71`).
+pub const NDR_TABLE_TOKEN_COUNT: u64 = NDR_EXT_TABLE_COUNT + NDR_FWD_TABLE_COUNT
+/// Exclusive upper bound of NDR extension/forward routine dispatch tokens.
+pub const NDR_TABLE_TOKEN_END: u64 = NDR_TABLE_TOKEN_BASE + (NDR_TABLE_TOKEN_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// Internal COM vtable / callback token slot offsets (relative to COM_VTABLE_BASE / 16).
+pub const VT_OBJ_CTX_BASE: u64 = 0u64    // 14 slots: IObjContext / IContext
+pub const VT_CTX_CB_BASE: u64 = 14u64    // 4 slots: IContextCallback
+pub const VT_REI_BASE: u64 = 18u64       // 5 slots: IRestrictedErrorInfo
+pub const VT_LEI_BASE: u64 = 23u64       // 4 slots: ILanguageExceptionErrorInfo
+pub const VT_AGILE_BASE: u64 = 27u64     // 4 slots: IAgileReference
+pub const VT_TF_BASE: u64 = 31u64        // 4 slots: ITypeFactory
+pub const VT_TFCF_BASE: u64 = 35u64      // 5 slots: CTypeFactory::IClassFactory
+pub const VT_ATPROXY_UNK_BASE: u64 = 40u64 // 3 slots: AtProxy::IUnknown
+pub const VT_ATPROXY_CF_BASE: u64 = 43u64  // 5 slots: AtProxy::IClassFactory
+pub const VT_WPP_CALLBACK_SLOT: u64 = 48u64 // 1 slot: WppControlCallback
+
+// ---------------------------------------------------------------------------
+// Standard HRESULT, Win32, RPC, and COM constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+
+pub const E_BOUNDS: i32 = -0x7FFF_FFF5                // 0x8000_000B
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFB          // 0x8007_0005
+pub const CO_E_CANT_REMOTE: i32 = -0x7FFF_BFED        // 0x8000_4013
+pub const CO_E_BAD_SERVER_NAME: i32 = -0x7FFF_BFEC    // 0x8000_4014
+pub const CO_E_NOT_SUPPORTED: i32 = -0x7FFF_BFDF      // 0x8000_4021
+pub const RPC_E_CALL_REJECTED: i32 = -0x7FFE_FFFF     // 0x8001_0001
+pub const RPC_E_SERVERCALL_RETRYLATER: i32 = -0x7FFE_FEF6 // 0x8001_010A
+pub const RPC_E_CANTCALLOUT_ININPUTSYNCCALL: i32 = -0x7FFE_FEF3 // 0x8001_010D
+pub const RPC_E_WRONG_THREAD: i32 = -0x7FFE_FEF2      // 0x8001_010E
+pub const RPC_E_CALL_COMPLETE: i32 = -0x7FFE_FEE9     // 0x8001_0117
+pub const RPC_E_INVALID_OBJREF: i32 = -0x7FFE_FEE3    // 0x8001_011D
+pub const CO_E_CANCEL_DISABLED: i32 = -0x7FFE_FEC0    // 0x8001_0140
+pub const RPC_E_RETRY_ALT: i32 = -0x7FFE_0003         // 0x8001_FFFD
+pub const RPC_E_UNEXPECTED: i32 = -0x7FFE_0001        // 0x8001_FFFF
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8       // 0x8002_0008
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9  // 0x8003_0057
+pub const REGDB_E_WRITEREGDB: i32 = -0x7FFB_FEAF      // 0x8004_0151
+pub const REGDB_E_IIDNOTREG: i32 = -0x7FFB_FEAB       // 0x8004_0155
+pub const MK_E_UNAVAILABLE: i32 = -0x7FFB_FE1D        // 0x8004_01E3
+pub const MK_E_INVALIDEXTENSION: i32 = -0x7FFB_FE1A   // 0x8004_01E6
+pub const MK_E_CANTOPENFILE: i32 = -0x7FFB_FE16       // 0x8004_01EA
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0D        // 0x8004_01F3
+pub const CO_E_IIDSTRING: i32 = -0x7FFB_FE0C          // 0x8004_01F4
+pub const CO_E_DLLNOTFOUND: i32 = -0x7FFB_FE08        // 0x8004_01F8
+pub const CO_E_OBJNOTCONNECTED: i32 = -0x7FFB_FE03    // 0x8004_01FD
+pub const MK_S_MONIKERALREADYREGISTERED: i32 = 0x0004_01E7
+pub const CO_S_NOTALLINTERFACES: i32 = 0x0008_0012
+pub const CO_S_MACHINENAMENOTFOUND: i32 = 0x0008_0013
+
+pub const RPC_S_OUT_OF_MEMORY: u32 = 14u32
+pub const RPC_S_INVALID_TAG: u32 = 1733u32
+pub const RPC_S_INVALID_BOUND: u32 = 1734u32
+pub const RPC_S_CANNOT_SUPPORT: u32 = 1764u32
+pub const RPC_X_BAD_STUB_DATA: u32 = 1783u32
+pub const DV_E_CLIPFORMAT_U32: u32 = 0x8004_006Au32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193u32
+
+pub const HKEY_CLASSES_ROOT_ID: u32 = 0u32
+pub const HKEY_LOCAL_MACHINE_ID: u32 = 2u32
+
+pub const COINIT_MULTITHREADED: u32 = 0u32
+pub const COINIT_APARTMENTTHREADED: u32 = 2u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 4u32
+
+pub const APTTYPE_CURRENT: i32 = -1
+pub const APTTYPE_STA: i32 = 0
+pub const APTTYPE_MTA: i32 = 1
+pub const APTTYPE_NA: i32 = 2
+pub const APTTYPE_MAINSTA: i32 = 3
+
+pub const APTTYPEQUALIFIER_NONE: i32 = 0
+pub const APTTYPEQUALIFIER_IMPLICIT_MTA: i32 = 1
+
+pub const RO_ERROR_REPORTING_SUPPRESSEXCEPTIONS: u32 = 0x1u32
+pub const RO_ERROR_REPORTING_FORCEEXCEPTIONS: u32 = 0x2u32
+pub const RO_ERROR_REPORTING_USESETERRORINFO: u32 = 0x4u32
+pub const RO_ERROR_REPORTING_SUPPRESSSETERRORINFO: u32 = 0x8u32
+pub const RO_ERROR_REPORTING_VALID_MASK: u32 = 0xFu32
+
+pub const MSHCTX_LOCAL: u32 = 0u32
+pub const MSHCTX_NOSHAREDMEM: u32 = 1u32
+pub const MSHCTX_DIFFERENTMACHINE: u32 = 2u32
+pub const MSHCTX_INPROC: u32 = 3u32
+pub const MSHCTX_CROSSCTX: u32 = 4u32
+
+pub const MSHLFLAGS_NORMAL: u32 = 0u32
+pub const MSHLFLAGS_TABLESTRONG: u32 = 1u32
+pub const MSHLFLAGS_TABLEWEAK: u32 = 2u32
+pub const MSHLFLAGS_NOPING: u32 = 4u32
+
+pub const HSTRING_HEADER_SIZE: u64 = 24u64
+pub const HSTRING_OFF_FLAGS: u64 = 0u64
+pub const HSTRING_OFF_LENGTH: u64 = 4u64
+pub const HSTRING_OFF_PADDING1: u64 = 8u64
+pub const HSTRING_OFF_BUFFER: u64 = 16u64
+pub const HSTRING_OFF_REFCOUNT: u64 = 24u64
+/// Matches `win32_com_shell` (`hstring.blood`) inline UTF-16LE payload offset.
+pub const HSTRING_OFF_INLINE_DATA: u64 = 28u64
+pub const HSTRING_REFERENCE_FLAG: u32 = 1u32
+pub const HSTRING_PREALLOC_FLAG: u32 = 2u32
+pub const HSTRING_MAGIC: u32 = 0x4853_5452u32
+
+pub const DEFAULT_MAX_STR_LEN: u64 = 32_768u64
+pub const NDR_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_EXTERNAL_OXIDS: u64 = 65_536u64
+pub const WAIT_OBJECT_0: u32 = win32_abi_core.WAIT_OBJECT_0
+
+// ---------------------------------------------------------------------------
+// GUID / IID / CLSID
+// ---------------------------------------------------------------------------
+
+/// Standard Win32/COM 128-bit `GUID` (`Data1`/`Data2`/`Data3` LE, `Data4` raw).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub const GUID_ZERO: Guid = Guid {}
+pub const IID_IUNKNOWN: Guid = Guid {
+    d1: 0x0000_0000u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASS_FACTORY: Guid = Guid {
+    d1: 0x0000_0001u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IMARSHAL: Guid = Guid {
+    d1: 0x0000_0003u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ITYPE_MARSHAL: Guid = Guid {
+    d1: 0x0000_002Du32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ITYPE_FACTORY: Guid = Guid {
+    d1: 0x0000_002Eu32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IACTIVATION_FACTORY: Guid = Guid {
+    d1: 0x0000_0035u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST_STORAGE: Guid = Guid {
+    d1: 0x0000_010Au32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST_FILE: Guid = Guid {
+    d1: 0x0000_010Bu32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOLE_INPLACE_ACTIVE_OBJECT: Guid = Guid {
+    d1: 0x0000_0117u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLIENT_SECURITY: Guid = Guid {
+    d1: 0x0000_013Du32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ISERVER_SECURITY: Guid = Guid {
+    d1: 0x0000_013Eu32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICONTEXT: Guid = Guid {
+    d1: 0x0000_01C0u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IOBJ_CONTEXT: Guid = Guid {
+    d1: 0x0000_01C6u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICONTEXT_CALLBACK: Guid = Guid {
+    d1: 0x0000_01DAu32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDISPATCH: Guid = Guid {
+    d1: 0x0002_0400u32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IAGILE_OBJECT: Guid = Guid {
+    d1: 0x94EA_2B94u32, d2: 0xE9CCu16, d3: 0x49E0u16,
+    d4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8]
+}
+pub const IID_IRESTRICTED_ERROR_INFO: Guid = Guid {
+    d1: 0x82BA_7092u32, d2: 0x4C88u16, d3: 0x427Du16,
+    d4: [0xA7u8, 0xBCu8, 0x16u8, 0xDDu8, 0x93u8, 0xFEu8, 0xB6u8, 0x7Eu8]
+}
+pub const IID_ILANGUAGE_EXCEPTION_ERROR_INFO: Guid = Guid {
+    d1: 0x04A2_DBF3u32, d2: 0xDF83u16, d3: 0x116Cu16,
+    d4: [0x09u8, 0x46u8, 0x08u8, 0x12u8, 0xABu8, 0xF6u8, 0xE0u8, 0x7Du8]
+}
+pub const IID_IAGILE_REFERENCE: Guid = Guid {
+    d1: 0xC03F_6A43u32, d2: 0x65A4u16, d3: 0x9818u16,
+    d4: [0x98u8, 0x7Eu8, 0xE0u8, 0xB8u8, 0x10u8, 0xD2u8, 0xA6u8, 0xF2u8]
+}
+pub const IID_INO_MARSHAL: Guid = Guid {
+    d1: 0xECC8_691Bu32, d2: 0xC1DBu16, d3: 0x4DC0u16,
+    d4: [0x85u8, 0x5Eu8, 0x65u8, 0xF6u8, 0xC5u8, 0x51u8, 0xAFu8, 0x49u8]
+}
+pub const IID_IRPC_CHANNEL_BUFFER2: Guid = Guid {
+    d1: 0x594F_31D0u32, d2: 0x7F19u16, d3: 0x11D0u16,
+    d4: [0xB1u8, 0x94u8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Du8, 0xC8u8, 0xBFu8]
+}
+pub const IID_ICHANNEL_PROTOCOL_BEHAVIOR: Guid = Guid {
+    d1: 0x3165_ED86u32, d2: 0x3609u16, d3: 0x40EEu16,
+    d4: [0xA2u8, 0x12u8, 0xA3u8, 0xF5u8, 0x2Fu8, 0xF1u8, 0xB5u8, 0x41u8]
+}
+pub const IID_IPRIV_STUB_BUFFER: Guid = Guid {
+    d1: 0x3E0A_C23Fu32, d2: 0xEFF6u16, d3: 0x41F3u16,
+    d4: [0xB4u8, 0x4Bu8, 0xFBu8, 0xFAu8, 0x45u8, 0x44u8, 0x26u8, 0x5Fu8]
+}
+pub const CLSID_TYPE_FACTORY: Guid = Guid {
+    d1: 0xB586_6878u32, d2: 0xBD99u16, d3: 0x11D0u16,
+    d4: [0xB0u8, 0x4Bu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x15u8, 0x50u8]
+}
+pub const CLSID_INPROC_FREE_MARSHALER: Guid = Guid {
+    d1: 0x0000_033Au32, d2: 0x0000u16, d3: 0x0000u16,
+    d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const WPP_CONTROL_GUID: Guid = Guid {
+    d1: 0xBDA9_2AE8u32, d2: 0x9F11u16, d3: 0x4D49u16,
+    d4: [0xBAu8, 0x1Du8, 0xA4u8, 0xC2u8, 0xABu8, 0xCAu8, 0x69u8, 0x2Eu8]
+}
+pub const WPP_MESSAGE_GUID: Guid = Guid {
+    d1: 0x84F1_3803u32, d2: 0x10EAu16, d3: 0x3D01u16,
+    d4: [0x54u8, 0x12u8, 0xC7u8, 0x8Au8, 0x33u8, 0xC6u8, 0x77u8, 0x7Bu8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, ABI args, outcomes, and data export descriptors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CombaseCoreError {
+    OutOfMemory
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct CombaseCoreDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+/// Outcome returned by `dispatch_va` / `dispatch_va_with_host`.
+@derive(Copy, Eq, Show)
+pub enum CombaseCoreOutcome {
+    /// 32-bit return value (`HRESULT`, `BOOL`, `ULONG`, `LONG`, or `void` -> `0`).
+    Return(u32)
+    /// Full 64-bit return value (pointer).
+    Return64(u64)
+    /// RPC/MIDL user-marshal or NDR extension helper raised a structured exception.
+    RaiseException { pub code: u32, pub fallback_rax: u64 }
+    /// `RoFailFastWithErrorContext*` terminated the process via fail-fast.
+    FailFast { pub code: u32, pub exception_count: u32, pub info_va: u64 }
+    /// VA is unrecognized or export is unimplemented.
+    Unimplemented
+}
+
+pub fn CombaseCoreOutcome.to_rax(outcome: CombaseCoreOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host service types & contract (`CombaseCoreHost`, default `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult { Handled(u64), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult { Handled(bool), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32Result { Handled(i32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostOptU64 { Handled(u64), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32PtrResult { Handled { pub hr: i32, pub ptr: u64 }, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32BoolResult { Handled { pub hr: i32, pub value: bool }, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostI32U64Result { Handled { pub hr: i32, pub token: u64 }, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostGuidResult { Handled { pub hr: i32, pub guid: Guid }, Unavailable }
+
+@derive(Eq, Show)
+pub enum HostFileReadResult { Ok(Vec<u8>), Err(i32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum HostFileSizeResult { Ok(u64), Err(i32), Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum NdrWindowResult {
+    Window { pub base: u64, pub len: u64 }
+    None
+    RpcError(u32)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WinMsg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt_x: i32 = 0i32
+    pub pt_y: i32 = 0i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum AtHostRequestKind {
+    GetClassObject
+    QueryInterface
+    CreateInstance
+    LockServer
+    Release
+}
+
+@derive(Copy, Eq, Show)
+pub enum AtHostDispatchResult {
+    /// Host executed the op on the dedicated AT STA thread and returned an
+    /// inter-thread marshaled stream (for agile/FTM or arbitrary interfaces).
+    Stream(u64)
+    /// Host executed the op on the dedicated AT STA thread and retained a
+    /// non-agile STA interface pointer to be exposed behind `AtProxy`.
+    Hosted(u64)
+    /// Host executed a status-only op (`LockServer` / `Release`).
+    Status(i32)
+    /// Host executed the op and it failed with `hr`.
+    Err(i32)
+    /// No dedicated STA host worker is wired (fail-closed -> `CO_E_NOT_SUPPORTED`).
+    Unavailable
+}
+
+/// Decoupled fail-closed host service for `win32_combase_core`.
+pub service CombaseCoreHost default CombaseCoreHost.Unavailable {
+    // Memory, callbacks, and allocators
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn local_alloc(bytes: u64) -> HostPtrResult
+    fn local_free(ptr: u64) -> bool
+    fn global_alloc(flags: u32, bytes: u64) -> HostPtrResult
+    fn global_free(hmem: u64) -> bool
+    fn global_size(hmem: u64) -> HostOptU64
+    fn global_lock(hmem: u64) -> HostPtrResult
+    fn global_unlock(hmem: u64) -> HostBoolResult
+    fn rpc_alloc(bytes: u32) -> HostPtrResult
+    fn rpc_free(ptr: u64) -> bool
+    fn bstr_alloc_units(units: [u16]) -> HostPtrResult
+    fn hstring_create(src_va: u64, len: u32) -> HostI32PtrResult
+    fn hstring_duplicate(hstr: u64) -> HostI32PtrResult
+    fn hstring_delete(hstr: u64) -> HostI32Result
+    fn hstring_is_tracked(hstr: u64) -> HostBoolResult
+    fn ndr_user_marshal_window(flags_va: u64) -> NdrWindowResult
+
+    // Thread, process, clock, RNG, and security
+    fn current_thread_id() -> u32
+    fn current_process_id() -> u32
+    fn thread_state_closing() -> bool
+    fn now_filetime() -> Option<u64>
+    fn monotonic_ms() -> u64
+    fn new_guid() -> Option<Guid>
+    fn is_user_an_admin() -> HostBoolResult
+    fn get_computer_name() -> Option<str>
+    fn current_exe_path() -> Option<str>
+    fn is_app_container_token() -> HostI32BoolResult
+    fn convert_sddl_to_sd(sddl: str) -> HostPtrResult
+
+    // COM / OLE32 / sibling combase coordination
+    fn co_initialize_ex(coinit: u32) -> HostI32Result
+    fn co_uninitialize() -> bool
+    fn co_free_unused_libraries_ex(delay_ms: u32, reserved: u32)
+    fn suspend_class_objects(suspend: bool)
+    fn prop_variant_clear(pv_va: u64) -> HostI32Result
+    fn create_builtin_activation_factory(class_name: str, iid: Guid) -> HostI32PtrResult
+    fn ole32_ro_get_activation_factory(hstr: u64, iid_va: u64, out_va: u64) -> HostI32Result
+    fn report_unhandled_error(info_va: u64, hr: i32) -> HostI32Result
+    fn report_error_capture(hr: i32)
+    fn ole_tls_refresh()
+    fn ole_tls_alloc() -> HostI32Result
+    fn ole_tls_set_surrogates(head_va: u64) -> HostBoolResult
+    fn ctx_current_service_token() -> Option<u64>
+    fn ctx_query_active_service(iid_va: u64, out_va: u64) -> Option<i32>
+    fn on_apartment_retired(apt_id: u64, is_mta: bool)
+    fn registered_proxy_connected(obj_va: u64) -> Option<bool>
+    fn rpc_exception_filter(code: u32) -> Option<i32>
+    fn resolve_activation_filter(is_storage: bool, clsid: Guid) -> HostGuidResult
+    fn get_class_file(path: str) -> HostGuidResult
+    fn read_class_stg(stg_va: u64) -> HostGuidResult
+    fn create_resolved_instance(clsid: Guid, outer_va: u64, clsctx: u32, iid: Guid) -> HostI32PtrResult
+    fn marshal_inter_thread_in_stream(iid: Guid, obj_va: u64) -> HostI32PtrResult
+    fn get_interface_and_release_stream(stm_va: u64, iid: Guid) -> HostI32PtrResult
+    fn release_marshal_data(stm_va: u64) -> i32
+
+    // Registry and bounded guest VFS
+    fn reg_query_string(hkey: u32, subkey: str, value_name: str, is_default: bool, expand: bool) -> Option<str>
+    fn reg_query_multi_string(hkey: u32, subkey: str, value_name: str) -> Option<Vec<u16>>
+    fn reg_set_default_string(hkey: u32, subkey: str, value: str) -> HostI32Result
+    fn reg_delete_key(hkey: u32, subkey: str) -> HostI32Result
+    fn reg_key_exists(hkey: u32, subkey: str) -> HostBoolResult
+    fn read_guest_file_at(win_path: str, offset: u64, len: u64) -> HostFileReadResult
+    fn guest_file_size(win_path: str) -> HostFileSizeResult
+    fn guest_file_exists(win_path: str) -> bool
+    fn load_version_blob(win_path: str) -> Option<Vec<u8>>
+    fn resolve_guest_path(win_path: str) -> Option<str>
+
+    // Clipboard, windowing, loader, ETW, modal loop, AT host, NDR symbol dispatch
+    fn get_clipboard_format_name(fmt: u16) -> Option<str>
+    fn register_clipboard_format(name: str) -> u32
+    fn in_send_message_ex() -> u32
+    fn is_window_alive_on_thread(hwnd: u64, tid: u32) -> bool
+    fn is_child_window(parent: u64, child: u64) -> bool
+    fn load_library_ex(path: str, flags: u32) -> u64
+    fn free_library(hmod: u64)
+    fn get_proc_address(hmod: u64, name: str) -> u64
+    fn is_module_code_live(hmod: u64, fn_va: u64) -> bool
+    fn etw_register_classic(control_guid: Guid, callback_va: u64) -> Option<u64>
+    fn etw_unregister_classic(reg_handle: u64)
+    fn etw_get_trace_logger_handle(buffer_va: u64) -> u64
+    fn etw_get_trace_enable_level(logger: u64) -> u8
+    fn etw_get_trace_enable_flags(logger: u64) -> u32
+    fn etw_trace_message(logger: u64, flags: u32, msg_guid: Guid, msg_id: u16, payload: [u16])
+    fn registered_message_filter(apt_id: u64) -> Option<u64>
+    fn modal_loop_enter(apt_id: u64, wake_mask: u32) -> HostI32U64Result
+    fn modal_loop_leave(token: u64)
+    fn modal_loop_set_in_filter(token: u64, active: bool)
+    fn modal_loop_set_retry_timer(token: u64, wait_ms: u32)
+    fn peek_message(token: u64, flags: u32) -> Option<WinMsg>
+    fn translate_dispatch_message(msg: WinMsg)
+    fn post_quit_message(exit_code: i32)
+    fn msg_wait_input(timeout_ms: u32, wake_mask: u32) -> u32
+    fn at_host_get_tid() -> u32
+    fn at_host_dispatch(op: AtHostRequestKind, pfn: u64, obj_va: u64, clsid: Guid, iid: Guid, f_lock: i32) -> AtHostDispatchResult
+    fn resolve_external_symbol(dll: str, name: str) -> Option<u64>
+    fn call_external_symbol(dll: str, name: str, args: [u64]) -> Option<u64>
+}
+
+pub layer CombaseCoreHost.Unavailable: CombaseCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn local_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> bool { false }
+    fn global_size(_hmem: u64) -> HostOptU64 { .Unavailable }
+    fn global_lock(_hmem: u64) -> HostPtrResult { .Unavailable }
+    fn global_unlock(_hmem: u64) -> HostBoolResult { .Unavailable }
+    fn rpc_alloc(_bytes: u32) -> HostPtrResult { .Unavailable }
+    fn rpc_free(_ptr: u64) -> bool { false }
+    fn bstr_alloc_units(_units: [u16]) -> HostPtrResult { .Unavailable }
+    fn hstring_create(_src_va: u64, _len: u32) -> HostI32PtrResult { .Unavailable }
+    fn hstring_duplicate(_hstr: u64) -> HostI32PtrResult { .Unavailable }
+    fn hstring_delete(_hstr: u64) -> HostI32Result { .Unavailable }
+    fn hstring_is_tracked(_hstr: u64) -> HostBoolResult { .Unavailable }
+    fn ndr_user_marshal_window(_flags_va: u64) -> NdrWindowResult { .None }
+
+    fn current_thread_id() -> u32 { 1u32 }
+    fn current_process_id() -> u32 { 1u32 }
+    fn thread_state_closing() -> bool { false }
+    fn now_filetime() -> Option<u64> { .None }
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn new_guid() -> Option<Guid> { .None }
+    fn is_user_an_admin() -> HostBoolResult { .Unavailable }
+    fn get_computer_name() -> Option<str> { .None }
+    fn current_exe_path() -> Option<str> { .None }
+    fn is_app_container_token() -> HostI32BoolResult { .Unavailable }
+    fn convert_sddl_to_sd(_sddl: str) -> HostPtrResult { .Unavailable }
+
+    fn co_initialize_ex(_coinit: u32) -> HostI32Result { .Unavailable }
+    fn co_uninitialize() -> bool { false }
+    fn co_free_unused_libraries_ex(_delay_ms: u32, _reserved: u32) {}
+    fn suspend_class_objects(_suspend: bool) {}
+    fn prop_variant_clear(_pv_va: u64) -> HostI32Result { .Unavailable }
+    fn create_builtin_activation_factory(_class_name: str, _iid: Guid) -> HostI32PtrResult { .Unavailable }
+    fn ole32_ro_get_activation_factory(_hstr: u64, _iid_va: u64, _out_va: u64) -> HostI32Result { .Unavailable }
+    fn report_unhandled_error(_info_va: u64, _hr: i32) -> HostI32Result { .Unavailable }
+    fn report_error_capture(_hr: i32) {}
+    fn ole_tls_refresh() {}
+    fn ole_tls_alloc() -> HostI32Result { .Unavailable }
+    fn ole_tls_set_surrogates(_head_va: u64) -> HostBoolResult { .Unavailable }
+    fn ctx_current_service_token() -> Option<u64> { .None }
+    fn ctx_query_active_service(_iid_va: u64, _out_va: u64) -> Option<i32> { .None }
+    fn on_apartment_retired(_apt_id: u64, _is_mta: bool) {}
+    fn registered_proxy_connected(_obj_va: u64) -> Option<bool> { .None }
+    fn rpc_exception_filter(_code: u32) -> Option<i32> { .None }
+    fn resolve_activation_filter(_is_storage: bool, _clsid: Guid) -> HostGuidResult { .Unavailable }
+    fn get_class_file(_path: str) -> HostGuidResult { .Unavailable }
+    fn read_class_stg(_stg_va: u64) -> HostGuidResult { .Unavailable }
+    fn create_resolved_instance(_clsid: Guid, _outer_va: u64, _clsctx: u32, _iid: Guid) -> HostI32PtrResult { .Unavailable }
+    fn marshal_inter_thread_in_stream(_iid: Guid, _obj_va: u64) -> HostI32PtrResult { .Unavailable }
+    fn get_interface_and_release_stream(_stm_va: u64, _iid: Guid) -> HostI32PtrResult { .Unavailable }
+    fn release_marshal_data(_stm_va: u64) -> i32 { E_NOTIMPL }
+
+    fn reg_query_string(_hkey: u32, _subkey: str, _value_name: str, _is_default: bool, _expand: bool) -> Option<str> { .None }
+    fn reg_query_multi_string(_hkey: u32, _subkey: str, _value_name: str) -> Option<Vec<u16>> { .None }
+    fn reg_set_default_string(_hkey: u32, _subkey: str, _value: str) -> HostI32Result { .Unavailable }
+    fn reg_delete_key(_hkey: u32, _subkey: str) -> HostI32Result { .Unavailable }
+    fn reg_key_exists(_hkey: u32, _subkey: str) -> HostBoolResult { .Unavailable }
+    fn read_guest_file_at(_win_path: str, _offset: u64, _len: u64) -> HostFileReadResult { .Unavailable }
+    fn guest_file_size(_win_path: str) -> HostFileSizeResult { .Unavailable }
+    fn guest_file_exists(_win_path: str) -> bool { false }
+    fn load_version_blob(_win_path: str) -> Option<Vec<u8>> { .None }
+    fn resolve_guest_path(_win_path: str) -> Option<str> { .None }
+
+    fn get_clipboard_format_name(_fmt: u16) -> Option<str> { .None }
+    fn register_clipboard_format(_name: str) -> u32 { 0u32 }
+    fn in_send_message_ex() -> u32 { 0u32 }
+    fn is_window_alive_on_thread(_hwnd: u64, _tid: u32) -> bool { false }
+    fn is_child_window(_parent: u64, _child: u64) -> bool { false }
+    fn load_library_ex(_path: str, _flags: u32) -> u64 { 0u64 }
+    fn free_library(_hmod: u64) {}
+    fn get_proc_address(_hmod: u64, _name: str) -> u64 { 0u64 }
+    fn is_module_code_live(_hmod: u64, _fn_va: u64) -> bool { false }
+    fn etw_register_classic(_control_guid: Guid, _callback_va: u64) -> Option<u64> { .None }
+    fn etw_unregister_classic(_reg_handle: u64) {}
+    fn etw_get_trace_logger_handle(_buffer_va: u64) -> u64 { std.u64.MAX }
+    fn etw_get_trace_enable_level(_logger: u64) -> u8 { 0u8 }
+    fn etw_get_trace_enable_flags(_logger: u64) -> u32 { 0u32 }
+    fn etw_trace_message(_logger: u64, _flags: u32, _msg_guid: Guid, _msg_id: u16, _payload: [u16]) {}
+    fn registered_message_filter(_apt_id: u64) -> Option<u64> { .None }
+    fn modal_loop_enter(_apt_id: u64, _wake_mask: u32) -> HostI32U64Result { .Unavailable }
+    fn modal_loop_leave(_token: u64) {}
+    fn modal_loop_set_in_filter(_token: u64, _active: bool) {}
+    fn modal_loop_set_retry_timer(_token: u64, _wait_ms: u32) {}
+    fn peek_message(_token: u64, _flags: u32) -> Option<WinMsg> { .None }
+    fn translate_dispatch_message(_msg: WinMsg) {}
+    fn post_quit_message(_exit_code: i32) {}
+    fn msg_wait_input(_timeout_ms: u32, _wake_mask: u32) -> u32 { 0x102u32 }
+    fn at_host_get_tid() -> u32 { 0u32 }
+    fn at_host_dispatch(_op: AtHostRequestKind, _pfn: u64, _obj_va: u64, _clsid: Guid, _iid: Guid, _f_lock: i32) -> AtHostDispatchResult { .Unavailable }
+    fn resolve_external_symbol(_dll: str, _name: str) -> Option<u64> { .None }
+    fn call_external_symbol(_dll: str, _name: str, _args: [u64]) -> Option<u64> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state records (all owned inside `CombaseCoreState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ApartmentId {
+    pub id: u64 = 0u64
+    pub is_mta: bool = false
+}
+
+@derive(Copy, Default)
+priv struct ThreadAptEntry {
+    apt: ApartmentId
+    is_main_sta: bool
+    com_refs: u32
+}
+
+@derive(Copy, Default)
+priv struct ThreadState {
+    call_context: u64 = 0u64
+    cancel_depth: u32 = 0u32
+    restricted_error: u64 = 0u64
+    logical_tid: Option<Guid> = .None
+    sta_context_token: u64 = 0u64
+    cml_depth: u32 = 0u32
+    at_depth: u32 = 0u32
+    local_server_call: Option<ApartmentId> = .None
+    surrogate_querying: bool = false
+}
+
+priv struct RoFactoryEntry {
+    name: str
+    callback: u64
+}
+
+priv struct RoFactoryGroup {
+    cookie: u64
+    entries: Vec<RoFactoryEntry>
+}
+
+@derive(Copy)
+priv struct ContextObjEntry {
+    refs: u32
+}
+
+priv struct RestrictedErrorEntry {
+    refs: u32
+    error: i32
+    description: Vec<u16>
+    restricted_description: Vec<u16>
+    capability_sid: Vec<u16>
+    reference: Vec<u16>
+    lang_exception: u64
+}
+
+@derive(Copy)
+priv struct AgileRefEntry {
+    refs: u32
+    obj_va: u64
+}
+
+@derive(Copy)
+priv struct TypeFactoryEntry {
+    refs: u32
+}
+
+@derive(Copy)
+priv struct AtProxyEntry {
+    refs: u32
+    has_cf: bool
+    connected: bool
+    primary_va: u64
+    extra_cf_va: u64
+}
+
+@derive(Copy)
+priv struct HookDllState {
+    hmod: u64
+    pfn_init: u64
+    pfn_uninit: u64
+    pfn_enable: u64
+    pfn_get_hook: u64
+    pfn_register: u64
+}
+
+priv struct IrotEntry {
+    key: Vec<u8>
+    object: Vec<u8>
+    moniker: Vec<u8>
+    changed: u64
+    cookie: u32
+    context: u64
+}
+
+@derive(Copy)
+priv struct SurrogateEntry {
+    object_va: u64
+    node_va: u64
+    hwnd: Option<u64>
+    retired: bool
+    release_fn: u64
+    get_window_fn: u64
+    translate_fn: u64
+}
+
+@derive(Copy, Default, Eq, Hash, Show)
+priv struct StdObjRef {
+    flags: u32 = 0u32
+    c_public_refs: u32 = 0u32
+    oxid: u64 = 0u64
+    oid: u64 = 0u64
+    ipid: Guid = GUID_ZERO
+}
+
+@derive(Copy, Default)
+priv struct OxidRecord {
+    oxid: u64 = 0u64
+    apartment: Option<ApartmentId> = .None
+    local_process: bool = false
+    ref_count: u32 = 0u32
+    dw_tid: u32 = 0u32
+    dw_pid: u32 = 0u32
+    dw_authn_hint: u32 = 0u32
+    version_major: u16 = 0u16
+    version_minor: u16 = 0u16
+    ipid_rem_unknown: Guid = GUID_ZERO
+    dw_flags: u32 = 0u32
+    guid_process_id: Guid = GUID_ZERO
+}
+
+@derive(Copy, Default, Eq)
+priv struct ObjRefPacket {
+    oxid_handle: u64 = 0u64
+    std_ref: StdObjRef = StdObjRef {}
+}
+
+@derive(Copy, Default)
+priv struct ObjectIdEntry {
+    oid: u64 = 0u64
+    packets: u64 = 0u64
+}
+
+@derive(Copy, Default)
+priv struct MarshalEntry {
+    owner: ApartmentId = ApartmentId {}
+    canonical: u64 = 0u64
+    agile: bool = false
+    iid: Guid = GUID_ZERO
+    std_ref: StdObjRef = StdObjRef {}
+    identity_va: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Hash)
+priv struct OxidKey {
+    oxid: u64 = 0u64
+    dw_pid: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Hash)
+priv struct ObjKey {
+    owner: ApartmentId = ApartmentId {}
+    canonical: u64 = 0u64
+}
+
+priv struct ComVtables {
+    initialized: bool = false
+    obj_ctx: u64 = 0u64
+    ctx_cb: u64 = 0u64
+    rei: u64 = 0u64
+    lei: u64 = 0u64
+    agile: u64 = 0u64
+    tf: u64 = 0u64
+    tf_cf: u64 = 0u64
+    at_unk: u64 = 0u64
+    at_cf: u64 = 0u64
+    ndr_ext_table: u64 = 0u64
+    ndr_fwd_table: u64 = 0u64
+}
+
+/// Owned, global-free state for `win32_combase_core`. Zero TLS or global slots.
+pub struct CombaseCoreState {
+    pub heap: win32_rt_base.GuestHeap
+    priv hstring_ptrs: Set<u64>
+    priv prealloc_bufs: Map<u64, u64>
+    priv empty_wide_va: u64
+    priv task_ptrs: Map<u64, u64>
+    priv heap_ptrs: Map<u64, u64>
+    priv local_ptrs: Map<u64, u64>
+    priv global_ptrs: Map<u64, u64>
+    priv rpc_ptrs: Map<u64, u64>
+    priv bstr_ptrs: Set<u64>
+
+    priv vtables: ComVtables
+    priv threads: Map<u32, ThreadState>
+    priv thread_apts: Map<u32, ThreadAptEntry>
+    priv apt_users: u64
+    priv mta_users: u64
+    priv mta_id: u64
+    priv next_apt_id: u64
+    priv mta_context_token: u64
+    priv main_sta_token: u64
+    priv mta_cookies: Set<u64>
+    priv next_mta_cookie: u64
+    priv ps_clsids: Map<Guid, Guid>
+    priv server_refs: u32
+
+    priv ro_factories: Vec<RoFactoryGroup>
+    priv next_ro_cookie: u64
+    priv ro_error_flags: u32
+    priv next_ro_ref_id: u64
+    priv process_guid: Option<Guid>
+    priv allowed_unmarshalers: Set<Guid>
+
+    priv ctx_objs: Map<u64, ContextObjEntry>
+    priv rei_objs: Map<u64, RestrictedErrorEntry>
+    priv agile_objs: Map<u64, AgileRefEntry>
+    priv tf_objs: Map<u64, TypeFactoryEntry>
+    priv at_proxies: Map<u64, AtProxyEntry>
+
+    priv hook_users: u64
+    priv hook_epoch: u64
+    priv hook_loading: bool
+    priv hook_dll: Option<HookDllState>
+
+    priv irot_entries: Vec<IrotEntry>
+    priv irot_seq: u64
+    priv surrogates: Map<u32, Vec<SurrogateEntry>>
+
+    priv tracing_state: u8
+    priv wpp_reg_handle: u64
+    priv wpp_logger: u64
+    priv wpp_flags: u32
+    priv wpp_level: u8
+
+    priv next_oxid_seq: u64
+    priv next_oid: u64
+    priv oxids_by_handle: Map<u64, OxidRecord>
+    priv objref_packets: Map<u64, ObjRefPacket>
+    priv local_oxid_by_apt: Map<ApartmentId, u64>
+    priv oxid_by_key: Map<OxidKey, u64>
+    priv external_oxid_count: u64
+    priv marshal_entries: Map<Guid, MarshalEntry>
+    priv marshal_objects: Map<ObjKey, ObjectIdEntry>
+
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `CombaseCoreState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn CombaseCoreState.new() -> CombaseCoreState needs { port_guest_mem.GuestMemSys } fails { CombaseCoreError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    CombaseCoreState {
+        heap: move heap
+        hstring_ptrs: Set.new()
+        prealloc_bufs: Map.new()
+        empty_wide_va: 0u64
+        task_ptrs: Map.new()
+        heap_ptrs: Map.new()
+        local_ptrs: Map.new()
+        global_ptrs: Map.new()
+        rpc_ptrs: Map.new()
+        bstr_ptrs: Set.new()
+        vtables: ComVtables {}
+        threads: Map.new()
+        thread_apts: Map.new()
+        apt_users: 0u64
+        mta_users: 0u64
+        mta_id: 0u64
+        next_apt_id: 1u64
+        mta_context_token: 0u64
+        main_sta_token: 0u64
+        mta_cookies: Set.new()
+        next_mta_cookie: 0x1000u64
+        ps_clsids: Map.new()
+        server_refs: 0u32
+        ro_factories: Vec.new()
+        next_ro_cookie: 0x2000u64
+        ro_error_flags: RO_ERROR_REPORTING_USESETERRORINFO
+        next_ro_ref_id: 1u64
+        process_guid: .None
+        allowed_unmarshalers: Set.new()
+        ctx_objs: Map.new()
+        rei_objs: Map.new()
+        agile_objs: Map.new()
+        tf_objs: Map.new()
+        at_proxies: Map.new()
+        hook_users: 0u64
+        hook_epoch: 0u64
+        hook_loading: false
+        hook_dll: .None
+        irot_entries: Vec.new()
+        irot_seq: 1u64
+        surrogates: Map.new()
+        tracing_state: 0u8
+        wpp_reg_handle: 0u64
+        wpp_logger: 0u64
+        wpp_flags: 0u32
+        wpp_level: 0u8
+        next_oxid_seq: 1u64
+        next_oid: 1u64
+        oxids_by_handle: Map.new()
+        objref_packets: Map.new()
+        local_oxid_by_apt: Map.new()
+        oxid_by_key: Map.new()
+        external_oxid_count: 0u64
+        marshal_entries: Map.new()
+        marshal_objects: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform W2 contract.
+pub fn new() -> CombaseCoreState needs { port_guest_mem.GuestMemSys } fails { CombaseCoreError } {
+    CombaseCoreState.new()?
+}
+
+pub fn CombaseCoreState.is_destroyed(state: CombaseCoreState) -> bool {
+    state.destroyed
+}
+
+/// Unmap the owned `GuestHeap` and clear all tables. Safe to call repeatedly.
+pub fn CombaseCoreState.destroy(mut state: CombaseCoreState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.hstring_ptrs.clear()
+    state.prealloc_bufs.clear()
+    state.empty_wide_va = 0u64
+    state.task_ptrs.clear()
+    state.heap_ptrs.clear()
+    state.local_ptrs.clear()
+    state.global_ptrs.clear()
+    state.rpc_ptrs.clear()
+    state.bstr_ptrs.clear()
+    state.vtables = ComVtables {}
+    state.threads.clear()
+    state.thread_apts.clear()
+    state.apt_users = 0u64
+    state.mta_users = 0u64
+    state.mta_id = 0u64
+    state.mta_context_token = 0u64
+    state.main_sta_token = 0u64
+    state.mta_cookies.clear()
+    state.ps_clsids.clear()
+    state.server_refs = 0u32
+    state.ro_factories.clear()
+    state.allowed_unmarshalers.clear()
+    state.ctx_objs.clear()
+    state.rei_objs.clear()
+    state.agile_objs.clear()
+    state.tf_objs.clear()
+    state.at_proxies.clear()
+    state.hook_dll = .None
+    state.irot_entries.clear()
+    state.surrogates.clear()
+    state.wpp_reg_handle = 0u64
+    state.wpp_logger = 0u64
+    state.wpp_flags = 0u32
+    state.wpp_level = 0u8
+    state.oxids_by_handle.clear()
+    state.objref_packets.clear()
+    state.local_oxid_by_apt.clear()
+    state.oxid_by_key.clear()
+    state.external_oxid_count = 0u64
+    state.marshal_entries.clear()
+    state.marshal_objects.clear()
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// Return global `DataPtr` exports (`combase.dll` has none in this slice).
+pub fn data_exports(_state: CombaseCoreState) -> Vec<CombaseCoreDataExport> {
+    Vec.new()
+}

@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/objref124.rs
+// (guest-local retail Windows 10 x64 combase.dll 10.0.10240.16384 in-memory
+// 88-byte tagOBJREF and 64-byte tagOXID_INFO marshaling helpers; replacing
+// Wine 12 stub entries in db/wine12_exports.tsv).
+// Copyright 2026 Apple Silicon Port Factory contributors (LGPL-2.1-or-later).
+
+/// In-memory `tagOBJREF` (`0x58` bytes) and `tagOXID_INFO` (`0x40` bytes)
+/// process-local marshaling (`6` exports: `InternalMarshalObjRef`,
+/// `InternalFillLocalOXIDInfo`, `InternalCompleteObjRef`,
+/// `InternalUnmarshalObjRef`, `InternalReleaseMarshalObjRef`,
+/// `InternalFreeObjRef`).
+///
+/// Opaque `OXIDEntry` handles use `0x00` top byte (`OXID_HANDLE_PREFIX`) with
+/// zero `*_TAG: u64` top-byte constants.
+namespace win32_combase_core
+
+priv const OBJREF_SIZE: u64 = 0x58u64
+priv const OXID_INFO_SIZE: u64 = 0x40u64
+priv const OBJREF_SIGNATURE: u32 = 0x574F_454Du32 // 'MEOW'
+priv const OBJREF_STANDARD: u32 = 1u32
+priv const OBJREF_HANDLER: u32 = 2u32
+priv const OBJREF_CUSTOM: u32 = 4u32
+priv const OBJREF_EXTENDED: u32 = 8u32
+priv const SORF_NOPING: u32 = 0x1000u32
+priv const NORMAL_EXT_REFS: u32 = 5u32
+priv const RPC_C_AUTHN_LEVEL_NONE: u32 = 1u32
+priv const COM_VERSION_MAJOR: u16 = 5u16
+priv const COM_VERSION_MINOR: u16 = 7u16
+priv const OXID_FLAGS_MASK: u32 = 0x1F00_0000u32
+priv const OXIDF_MTASERVER: u32 = 0x0100_0000u32
+priv const OXIDF_STASERVER: u32 = 0x0200_0000u32
+/// `0x00`-top-byte prefix for opaque `OXIDEntry` handles stored in `tagOBJREF`.
+priv const OXID_HANDLE_PREFIX: u64 = 0x0000_4F58_0000_0000u64
+
+@derive(Copy, Default)
+priv struct ObjRefWire {
+    signature: u32 = 0u32
+    flags: u32 = 0u32
+    iid: Guid = GUID_ZERO
+    std_ref: StdObjRef = StdObjRef {}
+    oxid_entry: u64 = 0u64
+}
+
+@derive(Copy, Default)
+priv struct OxidInfoWire {
+    dw_tid: u32 = 0u32
+    dw_pid: u32 = 0u32
+    dw_authn_hint: u32 = 0u32
+    version_major: u16 = 0u16
+    version_minor: u16 = 0u16
+    ipid_rem_unknown: Guid = GUID_ZERO
+    dw_flags: u32 = 0u32
+    psa: u64 = 0u64
+    guid_process_id: Guid = GUID_ZERO
+}
+
+priv fn read_objref_wire(va: u64) -> Option<ObjRefWire> needs { port_guest_mem.GuestMemSys } {
+    let .Some(iid) = guest_read_guid(va + 0x08u64) else { return .None }
+    let .Some(ipid) = guest_read_guid(va + 0x30u64) else { return .None }
+    .Some(ObjRefWire {
+        signature: port_guest_mem.GuestMemSys.rd_u32(va)
+        flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x04u64)
+        iid
+        std_ref: StdObjRef {
+            flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x18u64)
+            c_public_refs: port_guest_mem.GuestMemSys.rd_u32(va + 0x1Cu64)
+            oxid: port_guest_mem.GuestMemSys.rd_u64(va + 0x20u64)
+            oid: port_guest_mem.GuestMemSys.rd_u64(va + 0x28u64)
+            ipid
+        }
+        oxid_entry: port_guest_mem.GuestMemSys.rd_u64(va + 0x40u64)
+    })
+}
+
+priv fn write_objref_wire(va: u64, w: ObjRefWire) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(va, OBJREF_SIZE)
+    let _ = guest_wr_u32(va, w.signature)
+    let _ = guest_wr_u32(va + 0x04u64, w.flags)
+    let _ = guest_write_guid(va + 0x08u64, w.iid)
+    let _ = guest_wr_u32(va + 0x18u64, w.std_ref.flags)
+    let _ = guest_wr_u32(va + 0x1Cu64, w.std_ref.c_public_refs)
+    let _ = guest_wr_u64(va + 0x20u64, w.std_ref.oxid)
+    let _ = guest_wr_u64(va + 0x28u64, w.std_ref.oid)
+    let _ = guest_write_guid(va + 0x30u64, w.std_ref.ipid)
+    let _ = guest_wr_u64(va + 0x40u64, w.oxid_entry)
+}
+
+priv fn read_oxid_info_wire(va: u64) -> Option<OxidInfoWire> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ipid) = guest_read_guid(va + 0x10u64) else { return .None }
+    let .Some(gpid) = guest_read_guid(va + 0x30u64) else { return .None }
+    .Some(OxidInfoWire {
+        dw_tid: port_guest_mem.GuestMemSys.rd_u32(va)
+        dw_pid: port_guest_mem.GuestMemSys.rd_u32(va + 0x04u64)
+        dw_authn_hint: port_guest_mem.GuestMemSys.rd_u32(va + 0x08u64)
+        version_major: port_guest_mem.GuestMemSys.rd_u16(va + 0x0Cu64)
+        version_minor: port_guest_mem.GuestMemSys.rd_u16(va + 0x0Eu64)
+        ipid_rem_unknown: ipid
+        dw_flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x20u64)
+        psa: port_guest_mem.GuestMemSys.rd_u64(va + 0x28u64)
+        guid_process_id: gpid
+    })
+}
+
+priv fn write_oxid_info_wire(va: u64, info: OxidInfoWire) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(va, OXID_INFO_SIZE)
+    let _ = guest_wr_u32(va, info.dw_tid)
+    let _ = guest_wr_u32(va + 0x04u64, info.dw_pid)
+    let _ = guest_wr_u32(va + 0x08u64, info.dw_authn_hint)
+    let _ = guest_wr_u16(va + 0x0Cu64, info.version_major)
+    let _ = guest_wr_u16(va + 0x0Eu64, info.version_minor)
+    let _ = guest_write_guid(va + 0x10u64, info.ipid_rem_unknown)
+    let _ = guest_wr_u32(va + 0x20u64, info.dw_flags)
+    let _ = guest_wr_u64(va + 0x28u64, info.psa)
+    let _ = guest_write_guid(va + 0x30u64, info.guid_process_id)
+}
+
+priv fn alloc_oxid_ids(mut state: CombaseCoreState) -> (u64, u64) {
+    let seq = state.next_oxid_seq
+    let next = wrap_add64(seq, 1u64) & 0xFFFF_FFFFu64
+    state.next_oxid_seq = if next == 0u64 { 1u64 } else { next }
+    (seq, OXID_HANDLE_PREFIX | seq)
+}
+
+priv fn ensure_local_oxid(
+    mut state: CombaseCoreState, apt: ApartmentId, dw_tid: u32, dw_pid: u32, gpid: Guid
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if state.local_oxid_by_apt.lookup(apt) is .Some(h) {
+        if state.oxids_by_handle.lookup(h) is .Some(rec) {
+            return (rec.oxid, h)
+        }
+        let _ = state.local_oxid_by_apt.remove(apt)
+    }
+    let (oxid, handle) = alloc_oxid_ids(mut state)
+    let ipid_rem = generate_guid()
+    let dw_flags = if apt.is_mta { OXIDF_MTASERVER } else { OXIDF_STASERVER }
+    let rec = OxidRecord {
+        oxid
+        apartment: .Some(apt)
+        local_process: true
+        ref_count: 1u32
+        dw_tid
+        dw_pid
+        dw_authn_hint: RPC_C_AUTHN_LEVEL_NONE
+        version_major: COM_VERSION_MAJOR
+        version_minor: COM_VERSION_MINOR
+        ipid_rem_unknown: ipid_rem
+        dw_flags
+        guid_process_id: gpid
+    }
+    state.oxids_by_handle.insert(handle, rec)
+    state.local_oxid_by_apt.insert(apt, handle)
+    state.oxid_by_key.insert(OxidKey { oxid, dw_pid }, handle)
+    (oxid, handle)
+}
+
+priv fn add_oxid_ref(mut state: CombaseCoreState, handle: u64) -> Result<(), i32> {
+    let .Some(rec) = state.oxids_by_handle.remove(handle) else { return .Err(RPC_E_INVALID_OBJREF) }
+    let .Some(nr) = checked_add32(rec.ref_count, 1u32) else {
+        state.oxids_by_handle.insert(handle, rec)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let updated = rec
+    updated.ref_count = nr
+    state.oxids_by_handle.insert(handle, updated)
+    .Ok(())
+}
+
+priv fn dec_oxid_ref(mut state: CombaseCoreState, handle: u64) {
+    let .Some(rec) = state.oxids_by_handle.remove(handle) else { return }
+    if rec.ref_count > 1u32 {
+        let updated = rec
+        updated.ref_count -= 1u32
+        state.oxids_by_handle.insert(handle, updated)
+        return
+    }
+    let key = OxidKey { oxid: rec.oxid, dw_pid: rec.dw_pid }
+    if state.oxid_by_key.lookup(key) == .Some(handle) {
+        let _ = state.oxid_by_key.remove(key)
+    }
+    if rec.apartment is .Some(apt) {
+        if state.local_oxid_by_apt.lookup(apt) == .Some(handle) {
+            let _ = state.local_oxid_by_apt.remove(apt)
+        }
+    }
+    if !rec.local_process && state.external_oxid_count > 0u64 {
+        state.external_oxid_count -= 1u64
+    }
+}
+
+priv fn find_or_create_oxid(
+    mut state: CombaseCoreState, oxid: u64, info: OxidInfoWire
+) -> Result<u64, i32> needs { CombaseCoreHost } {
+    let key = OxidKey { oxid, dw_pid: info.dw_pid }
+    if state.oxid_by_key.lookup(key) is .Some(h) {
+        if state.oxids_by_handle.lookup(h) is .Some(rec) {
+            if rec.dw_tid != info.dw_tid
+                || rec.ipid_rem_unknown != info.ipid_rem_unknown
+                || rec.guid_process_id != info.guid_process_id
+                || rec.dw_flags != (info.dw_flags & OXID_FLAGS_MASK)
+                || rec.version_major != info.version_major
+                || rec.version_minor != info.version_minor
+                || rec.dw_authn_hint != info.dw_authn_hint
+            {
+                return .Err(RPC_E_INVALID_OBJREF)
+            }
+            add_oxid_ref(mut state, h)?
+            return .Ok(h)
+        }
+        let _ = state.oxid_by_key.remove(key)
+    }
+    if oxid == 0u64 || info.dw_pid == CombaseCoreHost.current_process_id() {
+        return .Err(RPC_E_INVALID_OBJREF)
+    }
+    if state.external_oxid_count >= MAX_EXTERNAL_OXIDS { return .Err(E_OUTOFMEMORY) }
+    let (_, handle) = alloc_oxid_ids(mut state)
+    state.oxids_by_handle.insert(handle, OxidRecord {
+        oxid
+        apartment: .None
+        local_process: false
+        ref_count: 1u32
+        dw_tid: info.dw_tid
+        dw_pid: info.dw_pid
+        dw_authn_hint: info.dw_authn_hint
+        version_major: info.version_major
+        version_minor: info.version_minor
+        ipid_rem_unknown: info.ipid_rem_unknown
+        dw_flags: info.dw_flags & OXID_FLAGS_MASK
+        guid_process_id: info.guid_process_id
+    })
+    state.oxid_by_key.insert(key, handle)
+    state.external_oxid_count += 1u64
+    .Ok(handle)
+}
+
+priv fn owns_objref_packet(state: CombaseCoreState, addr: u64, w: ObjRefWire) -> bool {
+    state.objref_packets.lookup(addr) == .Some(ObjRefPacket { oxid_handle: w.oxid_entry, std_ref: w.std_ref })
+}
+
+priv fn publish_objref(mut state: CombaseCoreState, dst: u64, w: ObjRefWire) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if !state.objref_packets.contains(dst) && state.objref_packets.len() >= MAX_EXTERNAL_OXIDS {
+        return .Err(E_OUTOFMEMORY)
+    }
+    if !is_accessible(dst, OBJREF_SIZE, true) { return .Err(E_POINTER) }
+    if state.objref_packets.remove(dst) is .Some(old) {
+        dec_oxid_ref(mut state, old.oxid_handle)
+    }
+    state.objref_packets.insert(dst, ObjRefPacket { oxid_handle: w.oxid_entry, std_ref: w.std_ref })
+    write_objref_wire(dst, w)
+    .Ok(())
+}
+
+priv fn reserve_oid(mut state: CombaseCoreState, owner: ApartmentId, canonical: u64) -> Result<u64, i32> {
+    if state.marshal_entries.len() >= MAX_EXTERNAL_OXIDS { return .Err(E_OUTOFMEMORY) }
+    let key = ObjKey { owner, canonical }
+    if state.marshal_objects.remove(key) is .Some(existing) {
+        let updated = existing
+        updated.packets += 1u64
+        state.marshal_objects.insert(key, updated)
+        return .Ok(updated.oid)
+    }
+    let oid = state.next_oid
+    let next = wrap_add64(oid, 1u64)
+    state.next_oid = if next == 0u64 { 1u64 } else { next }
+    state.marshal_objects.insert(key, ObjectIdEntry { oid, packets: 1u64 })
+    .Ok(oid)
+}
+
+priv fn retire_oid(mut state: CombaseCoreState, owner: ApartmentId, canonical: u64) {
+    let key = ObjKey { owner, canonical }
+    if state.marshal_objects.remove(key) is .Some(e) {
+        if e.packets > 1u64 {
+            let updated = e
+            updated.packets -= 1u64
+            state.marshal_objects.insert(key, updated)
+        }
+    }
+}
+
+priv fn remove_marshal_entry(mut state: CombaseCoreState, ipid: Guid) -> Option<MarshalEntry> {
+    let .Some(e) = state.marshal_entries.remove(ipid) else { return .None }
+    retire_oid(mut state, e.owner, e.canonical)
+    .Some(e)
+}
+
+priv fn validate_marshal_options(mshlflags: u32, dest_ctx: u32, pv_dest: u64) -> Result<(), i32> {
+    let allowed = MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK | MSHLFLAGS_NOPING
+    if pv_dest != 0u64 || dest_ctx > MSHCTX_CROSSCTX
+        || (mshlflags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32
+        || (mshlflags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)) == (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)
+    {
+        return .Err(E_INVALIDARG)
+    }
+    if dest_ctx == MSHCTX_DIFFERENTMACHINE || (mshlflags & MSHLFLAGS_TABLEWEAK) != 0u32 {
+        return .Err(CO_E_NOT_SUPPORTED)
+    }
+    .Ok(())
+}
+
+priv fn validate_dual_string_array(psa: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if !is_accessible(psa, 4u64, false) { return .Err(E_POINTER) }
+    let num = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let sec = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    if sec > num { return .Err(E_INVALIDARG) }
+    let .Some(bytes) = checked_add64(4u64, num.to_u64() * 2u64) else { return .Err(E_INVALIDARG) }
+    if !is_accessible(psa, bytes, false) { return .Err(E_POINTER) }
+    .Ok(())
+}
+
+priv fn alloc_local_dual_string_array(mut state: CombaseCoreState, dw_pid: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    let ep = "OLE"
+    push_hex_upper(mut ep, dw_pid.to_u64(), 8u64)
+    let entries: Vec<u16> = Vec.with_capacity(18u64)
+    entries.push(0x0010u16) // NCALRPC
+    let ep_u = str_to_utf16(ep)
+    for i in 0u64..ep_u.len() { entries.push(ep_u[i]) }
+    entries.push(0u16)
+    entries.push(0u16)
+    let sec_off = entries.len().to_u16()
+    entries.push(0x000Au16) // RPC_C_AUTHN_WINNT
+    entries.push(0xFFFFu16) // RPC_C_AUTHZ_DEFAULT
+    entries.push(0u16)
+    entries.push(0u16)
+    let num = entries.len().to_u16()
+    let byte_len = 4u64 + entries.len() * 2u64
+    let raw = proc_heap_alloc(mut state, byte_len, false)
+    if raw == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u16(raw, num)
+    let _ = guest_wr_u16(raw + 2u64, sec_off)
+    for i in 0u64..entries.len() {
+        let _ = guest_wr_u16(raw + 4u64 + i * 2u64, entries[i])
+    }
+    .Ok(raw)
+}
+
+priv fn is_valid_standard_objref(w: ObjRefWire) -> bool {
+    w.signature == OBJREF_SIGNATURE && w.flags == OBJREF_STANDARD
+}
+
+/// Lifecycle hook called when `CoDisconnectObject` runs on `(apt, canonical)`.
+pub fn objref_notify_disconnect(
+    mut state: CombaseCoreState, apt: ApartmentId, canonical: u64
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let keys: Vec<Guid> = Vec.new()
+    let kv = state.marshal_entries.keys_view()
+    for i in 0u64..kv.len() {
+        let k = kv[i]
+        if state.marshal_entries.lookup(k) is .Some(e) {
+            if e.canonical == canonical && (e.owner == apt || e.agile) {
+                keys.push(k)
+            }
+        }
+    }
+    let refs: Vec<u64> = Vec.new()
+    for i in 0u64..keys.len() {
+        if remove_marshal_entry(mut state, keys[i]) is .Some(e) {
+            refs.push(e.identity_va)
+        }
+    }
+    for i in 0u64..refs.len() {
+        let _ = com_call_release(mut state, refs[i])
+    }
+}
+
+/// Lifecycle hook called during apartment teardown.
+pub fn objref_uninitialize(
+    mut state: CombaseCoreState, apt: ApartmentId
+) needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let keys: Vec<Guid> = Vec.new()
+    let kv = state.marshal_entries.keys_view()
+    for i in 0u64..kv.len() {
+        let k = kv[i]
+        if state.marshal_entries.lookup(k) is .Some(e) {
+            if e.owner == apt { keys.push(k) }
+        }
+    }
+    let refs: Vec<u64> = Vec.new()
+    for i in 0u64..keys.len() {
+        if remove_marshal_entry(mut state, keys[i]) is .Some(e) {
+            refs.push(e.identity_va)
+        }
+    }
+    for i in 0u64..refs.len() {
+        let _ = com_call_release(mut state, refs[i])
+    }
+    if state.local_oxid_by_apt.remove(apt) is .Some(h) {
+        if state.oxids_by_handle.remove(h) is .Some(rec) {
+            let updated = rec
+            updated.apartment = .None
+            let okey = OxidKey { oxid: updated.oxid, dw_pid: updated.dw_pid }
+            if state.oxid_by_key.lookup(okey) == .Some(h) {
+                let _ = state.oxid_by_key.remove(okey)
+            }
+            state.oxids_by_handle.insert(h, updated)
+        }
+        dec_oxid_ref(mut state, h)
+    }
+}
+
+priv fn internal_marshal_objref(
+    mut state: CombaseCoreState,
+    objref_va: u64, riid_va: u64, pv_va: u64,
+    mshlflags: u32, dest_ctx: u32, pv_dest: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, true) { return E_POINTER }
+    let .Some(iid) = guest_read_guid_checked(riid_va) else { return E_POINTER }
+    if pv_va == 0u64 { return E_INVALIDARG }
+    if validate_marshal_options(mshlflags, dest_ctx, pv_dest) is .Err(hr) { return hr }
+    if CombaseCoreHost.thread_state_closing() { return CO_E_NOTINITIALIZED }
+    let .Some(apt) = current_apartment_id(state) else { return CO_E_NOTINITIALIZED }
+    match com_call_qi(mut state, pv_va, IID_INO_MARSHAL) {
+        .Ok(nm) => {
+            let _ = com_call_release(mut state, nm)
+            return CO_E_NOT_SUPPORTED
+        }
+        .Err(hr) => {
+            if hr != E_NOINTERFACE { return hr }
+        }
+    }
+    let identity_va = match com_call_qi(mut state, pv_va, IID_IUNKNOWN) {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    if com_read_slot(identity_va, 2u64).is_err() { return E_POINTER }
+    if iid != IID_IUNKNOWN {
+        match com_call_qi(mut state, identity_va, iid) {
+            .Ok(tmp) => { let _ = com_call_release(mut state, tmp) }
+            .Err(hr) => {
+                let _ = com_call_release(mut state, identity_va)
+                return hr
+            }
+        }
+    }
+    let agile = match com_call_qi(mut state, pv_va, IID_IAGILE_OBJECT) {
+        .Ok(a) => {
+            let _ = com_call_release(mut state, a)
+            true
+        }
+        .Err(hr) => {
+            if hr != E_NOINTERFACE {
+                let _ = com_call_release(mut state, identity_va)
+                return hr
+            }
+            false
+        }
+    }
+    if CombaseCoreHost.thread_state_closing() || current_apartment_id(state) != .Some(apt) {
+        let _ = com_call_release(mut state, identity_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    if !is_accessible(objref_va, OBJREF_SIZE, true) {
+        let _ = com_call_release(mut state, identity_va)
+        return E_POINTER
+    }
+    let dw_tid = if apt.is_mta { 0u32 } else { CombaseCoreHost.current_thread_id() }
+    let dw_pid = CombaseCoreHost.current_process_id()
+    let gpid = ensure_process_guid(mut state)
+    let (oxid, oxid_handle) = ensure_local_oxid(mut state, apt, dw_tid, dw_pid, gpid)
+    if add_oxid_ref(mut state, oxid_handle) is .Err(hr) {
+        let _ = com_call_release(mut state, identity_va)
+        return hr
+    }
+    let oid = match reserve_oid(mut state, apt, identity_va) {
+        .Ok(o) => o
+        .Err(hr) => {
+            dec_oxid_ref(mut state, oxid_handle)
+            let _ = com_call_release(mut state, identity_va)
+            return hr
+        }
+    }
+    let ipid: Guid = GUID_ZERO
+    loop {
+        let cand = generate_guid()
+        if cand != GUID_ZERO && !state.marshal_entries.contains(cand) {
+            ipid = cand
+            break
+        }
+    }
+    let std_ref = StdObjRef {
+        flags: if (mshlflags & MSHLFLAGS_NOPING) != 0u32 { SORF_NOPING } else { 0u32 }
+        c_public_refs: if (mshlflags & MSHLFLAGS_TABLESTRONG) != 0u32 { 0u32 } else { NORMAL_EXT_REFS }
+        oxid
+        oid
+        ipid
+    }
+    let wire = ObjRefWire {
+        signature: OBJREF_SIGNATURE, flags: OBJREF_STANDARD, iid, std_ref, oxid_entry: oxid_handle
+    }
+    state.marshal_entries.insert(ipid, MarshalEntry {
+        owner: apt, canonical: identity_va, agile, iid, std_ref, identity_va
+    })
+    if publish_objref(mut state, objref_va, wire) is .Err(hr) {
+        dec_oxid_ref(mut state, oxid_handle)
+        if remove_marshal_entry(mut state, ipid) is .Some(rb) {
+            let _ = com_call_release(mut state, rb.identity_va)
+        }
+        return hr
+    }
+    S_OK
+}
+
+priv fn internal_fill_local_oxid_info(
+    mut state: CombaseCoreState, objref_va: u64, info_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if objref_va == 0u64 || info_va == 0u64
+        || !is_accessible(objref_va, OBJREF_SIZE, false) || !is_accessible(info_va, OXID_INFO_SIZE, true)
+    {
+        return E_POINTER
+    }
+    let .Some(wire) = read_objref_wire(objref_va) else { return RPC_E_INVALID_OBJREF }
+    if !is_valid_standard_objref(wire) || wire.oxid_entry == 0u64 { return RPC_E_INVALID_OBJREF }
+    if spans_overlap(objref_va, OBJREF_SIZE, info_va, OXID_INFO_SIZE) { return E_INVALIDARG }
+    if !owns_objref_packet(state, objref_va, wire) { return RPC_E_INVALID_OBJREF }
+    let .Some(rec) = state.oxids_by_handle.lookup(wire.oxid_entry) else { return RPC_E_INVALID_OBJREF }
+    if rec.apartment.is_none() || !rec.local_process || rec.oxid != wire.std_ref.oxid {
+        return RPC_E_INVALID_OBJREF
+    }
+    let psa = match alloc_local_dual_string_array(mut state, rec.dw_pid) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if is_accessible(info_va, OXID_INFO_SIZE, true) { let _ = guest_wr_u64(info_va + 0x28u64, 0u64) }
+            return hr
+        }
+    }
+    if !is_accessible(info_va, OXID_INFO_SIZE, true) {
+        proc_heap_free(mut state, psa)
+        return E_POINTER
+    }
+    write_oxid_info_wire(info_va, OxidInfoWire {
+        dw_tid: rec.dw_tid, dw_pid: rec.dw_pid, dw_authn_hint: rec.dw_authn_hint,
+        version_major: rec.version_major, version_minor: rec.version_minor,
+        ipid_rem_unknown: rec.ipid_rem_unknown, dw_flags: rec.dw_flags & OXID_FLAGS_MASK,
+        psa, guid_process_id: rec.guid_process_id
+    })
+    S_OK
+}
+
+priv fn internal_complete_objref(
+    mut state: CombaseCoreState, objref_va: u64, info_va: u64, riid_va: u64, pf_local_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if objref_va == 0u64 || info_va == 0u64 || riid_va == 0u64 || pf_local_va == 0u64
+        || !is_accessible(objref_va, OBJREF_SIZE, true)
+        || !is_accessible(info_va, OXID_INFO_SIZE, false)
+        || !is_accessible(riid_va, 16u64, false)
+        || !is_accessible(pf_local_va, 4u64, true)
+    {
+        return E_POINTER
+    }
+    if CombaseCoreHost.thread_state_closing() { return CO_E_NOTINITIALIZED }
+    let .Some(apt) = current_apartment_id(state) else { return CO_E_NOTINITIALIZED }
+    if spans_overlap(objref_va, OBJREF_SIZE, pf_local_va, 4u64) { return E_INVALIDARG }
+    let .Some(info) = read_oxid_info_wire(info_va) else { return E_POINTER }
+    if info.psa != 0u64 {
+        if validate_dual_string_array(info.psa) is .Err(hr) { return hr }
+    }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let .Some(wire) = read_objref_wire(objref_va) else { return E_POINTER }
+    let dw_tid = if apt.is_mta { 0u32 } else { CombaseCoreHost.current_thread_id() }
+    let dw_pid = CombaseCoreHost.current_process_id()
+    let gpid = ensure_process_guid(mut state)
+    let (_, local_handle) = ensure_local_oxid(mut state, apt, dw_tid, dw_pid, gpid)
+    let resolved = match find_or_create_oxid(mut state, wire.std_ref.oxid, info) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let out_wire = ObjRefWire {
+        signature: OBJREF_SIGNATURE, flags: OBJREF_STANDARD, iid, std_ref: wire.std_ref, oxid_entry: resolved
+    }
+    if publish_objref(mut state, objref_va, out_wire) is .Err(hr) {
+        dec_oxid_ref(mut state, resolved)
+        return hr
+    }
+    let _ = guest_wr_i32(pf_local_va, if resolved == local_handle { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn internal_unmarshal_objref(
+    mut state: CombaseCoreState, objref_va: u64, ppv_va: u64, _bypass: i32
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
+    if spans_overlap(objref_va, OBJREF_SIZE, ppv_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return E_POINTER }
+    if CombaseCoreHost.thread_state_closing() { return CO_E_NOTINITIALIZED }
+    let .Some(apt) = current_apartment_id(state) else { return CO_E_NOTINITIALIZED }
+    let .Some(wire) = read_objref_wire(objref_va) else { return RPC_E_INVALID_OBJREF }
+    if !is_valid_standard_objref(wire) || wire.oxid_entry == 0u64 { return RPC_E_INVALID_OBJREF }
+    if !owns_objref_packet(state, objref_va, wire) { return RPC_E_INVALID_OBJREF }
+    let .Some(orec) = state.oxids_by_handle.lookup(wire.oxid_entry) else { return RPC_E_INVALID_OBJREF }
+    if orec.oxid != wire.std_ref.oxid { return RPC_E_INVALID_OBJREF }
+    if !orec.local_process { return CO_E_OBJNOTCONNECTED }
+    let .Some(entry) = state.marshal_entries.lookup(wire.std_ref.ipid) else { return CO_E_OBJNOTCONNECTED }
+    if entry.std_ref != wire.std_ref { return RPC_E_INVALID_OBJREF }
+    if entry.owner != apt && !entry.agile { return RPC_E_WRONG_THREAD }
+    let req_iid = if wire.iid == GUID_ZERO { entry.iid } else { wire.iid }
+    let identity_va = entry.identity_va
+    let consumed = entry.std_ref.c_public_refs != 0u32
+    if consumed {
+        let _ = remove_marshal_entry(mut state, wire.std_ref.ipid)
+    } else {
+        let _ = com_call_add_ref(mut state, identity_va)
+    }
+    let qres = com_call_qi(mut state, identity_va, req_iid)
+    let _ = com_call_release(mut state, identity_va)
+    let result_va = match qres { .Ok(p) => p, .Err(hr) => return hr }
+    if CombaseCoreHost.thread_state_closing() || current_apartment_id(state) != .Some(apt) {
+        let _ = com_call_release(mut state, result_va)
+        return CO_E_OBJNOTCONNECTED
+    }
+    if !is_accessible(ppv_va, 8u64, true) {
+        let _ = com_call_release(mut state, result_va)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(ppv_va, result_va)
+    S_OK
+}
+
+priv fn internal_release_marshal_objref(mut state: CombaseCoreState, objref_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return E_POINTER }
+    let .Some(wire) = read_objref_wire(objref_va) else { return RPC_E_INVALID_OBJREF }
+    if (wire.flags & OBJREF_CUSTOM) != 0u32 || !is_valid_standard_objref(wire) || wire.oxid_entry == 0u64 {
+        return RPC_E_INVALID_OBJREF
+    }
+    if CombaseCoreHost.thread_state_closing() { return CO_E_NOTINITIALIZED }
+    let .Some(apt) = current_apartment_id(state) else { return CO_E_NOTINITIALIZED }
+    if !owns_objref_packet(state, objref_va, wire) { return RPC_E_INVALID_OBJREF }
+    let .Some(orec) = state.oxids_by_handle.lookup(wire.oxid_entry) else { return RPC_E_INVALID_OBJREF }
+    if orec.oxid != wire.std_ref.oxid { return RPC_E_INVALID_OBJREF }
+    if !orec.local_process { return CO_E_NOT_SUPPORTED }
+    let .Some(entry) = state.marshal_entries.lookup(wire.std_ref.ipid) else { return S_OK }
+    if entry.std_ref != wire.std_ref { return RPC_E_INVALID_OBJREF }
+    if entry.owner != apt && !entry.agile { return RPC_E_WRONG_THREAD }
+    if remove_marshal_entry(mut state, wire.std_ref.ipid) is .Some(rem) {
+        let _ = com_call_release(mut state, rem.identity_va)
+    }
+    S_OK
+}
+
+priv fn internal_free_objref(mut state: CombaseCoreState, objref_va: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return }
+    let .Some(wire) = read_objref_wire(objref_va) else { return }
+    if wire.signature != OBJREF_SIGNATURE { return }
+    let slot_off: u64 = match wire.flags {
+        OBJREF_STANDARD => 0x40u64
+        OBJREF_EXTENDED => 0x48u64
+        OBJREF_HANDLER => 0x50u64
+        _ => return
+    }
+    let handle = port_guest_mem.GuestMemSys.rd_u64(objref_va + slot_off)
+    if handle == 0u64 || wire.flags != OBJREF_STANDARD { return }
+    if !owns_objref_packet(state, objref_va, wire) { return }
+    let _ = state.objref_packets.remove(objref_va)
+    dec_oxid_ref(mut state, handle)
+    if is_accessible(objref_va + slot_off, 8u64, true) {
+        let _ = guest_wr_u64(objref_va + slot_off, 0u64)
+    }
+}
