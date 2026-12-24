@@ -1,0 +1,796 @@
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,80,90,100,110,120,140,msvcp_win}
+// Win64 export specifications and dlls/msvcp90/ios.c.
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
+namespace win32_msvcp_streams
+
+// ---------------------------------------------------------------------------
+// Export lookup, bounds validation, and `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn ensure_specs(mut state: MsvcpStreamsState) {
+    if state.specs_cache.is_empty() && !state.destroyed {
+        state.specs_cache = build_stream_specs()
+    }
+}
+
+/// Return a freshly built catalog of all `EXPORT_COUNT` function export specs.
+pub fn export_specs() -> Vec<StreamExportSpec> {
+    build_stream_specs()
+}
+
+/// Return the total count of function exports (`EXPORT_COUNT`).
+pub fn export_count() -> u64 {
+    EXPORT_COUNT
+}
+
+/// Return the exact symbol name for dense function slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let specs = build_stream_specs()
+    .Some(specs[idx].name.clone())
+}
+
+/// Look up the first dense slot `id` (`0..EXPORT_COUNT`) matching exact `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let specs = build_stream_specs()
+    for i in 0u64..specs.len() {
+        if specs[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Look up the dense slot `id` matching both lowercase `dll` and exact `name`.
+pub fn export_id_by_dll_and_name(dll: str, name: str) -> Option<u32> {
+    let specs = build_stream_specs()
+    for i in 0u64..specs.len() {
+        if specs[i].name == name && dll_name_for_id(specs[i].dll_id) == dll {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode an export VA relative to `(base, stride)` back into its dense ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0 || stride == 0 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid default export token or synthetic thunk token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || thunk_id_from_va(va).is_some()
+}
+
+/// True iff `va` is a valid export, synthetic thunk, or `state` `META_THUNK` token.
+pub fn is_dispatch_va_for_state(state: MsvcpStreamsState, va: u64) -> bool {
+    is_dispatch_va(va) || meta_thunk_id_from_va(state.slab, va).is_some()
+}
+
+priv fn validate_range(base: u64, stride: u64) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    if EXPORT_COUNT > 0 {
+        let .Some(span) = checked_mul64(EXPORT_COUNT - 1, stride) else {
+            fail .AddressOverflow
+        }
+        if checked_add64(base, span).is_none() {
+            fail .AddressOverflow
+        }
+    }
+}
+
+/// Register all `EXPORT_COUNT` function exports across all 8 MSVCP DLLs at `(base, stride)`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_range(base, stride)?
+    let specs = build_stream_specs()
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        reg.register_export(dll_name_for_id(s.dll_id), .Name(s.name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+/// Register function exports for a single `dll_id` (`0..DLL_COUNT`) at `(base, stride)`,
+/// preserving each entry's canonical dense slot VA so `win32-msvcp-legacy` can compose cleanly.
+pub fn register_exports_for_dll(
+    mut reg: win32_abi_core.DllRegistry,
+    dll_id: u8,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    validate_range(base, stride)?
+    let specs = build_stream_specs()
+    let count: u64 = 0
+    let dll = dll_name_for_id(dll_id)
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        if s.dll_id == dll_id {
+            reg.register_export(dll, .Name(s.name.clone()), .FnPtr(base + i * stride))
+            count += 1
+        }
+    }
+    count
+}
+
+/// Register all `EXPORT_COUNT` function exports across all 8 MSVCP DLLs at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all `DATA_EXPORT_COUNT` slab-backed `DataPtr` exports for `state` across all 8 DLLs.
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: MsvcpStreamsState,
+) -> u64 {
+    let n = state.data_cache.len()
+    for i in 0u64..n {
+        let d = state.data_cache[i]
+        reg.register_export(d.dll, .Name(d.name.clone()), .DataPtr(d.va))
+    }
+    n
+}
+
+/// One-line helper registering all function (`FnPtr`) and data (`DataPtr`) exports for all 8 DLLs.
+pub fn register_all_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    mut state: MsvcpStreamsState,
+) -> u64 {
+    ensure_specs(mut state)
+    let nf = state.specs_cache.len()
+    for i in 0u64..nf {
+        let s = state.specs_cache[i]
+        reg.register_export(dll_name_for_id(s.dll_id), .Name(s.name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+    let nd = register_data_exports(mut reg, state)
+    nf + nd
+}
+
+// ---------------------------------------------------------------------------
+// Operation sub-dispatchers (`<= 75` arms each)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_op_a(
+    mut state: MsvcpStreamsState,
+    op: u16,
+    aux: u8,
+    ver: u8,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let k = aux_kind(aux)
+    let wide = aux_wide(aux)
+    let cls = aux_cls(aux)
+    let sub = aux_sub(aux)
+    let r0 = a.rcx
+    let r1 = a.rdx
+    let r2 = a.r8
+    match op {
+        OP_BIOS_ASSIGN60 => ios_basic_assign60(mut state, r0, r1, wide)
+        OP_BIOS_CLEAR => { ios_basic_clear(mut state, ver, r0, a.i32(1), 0); 0 }
+        OP_BIOS_CLEAR_RERAISE => { ios_basic_clear(mut state, ver, r0, a.i32(1), a.u8(2)); 0 }
+        OP_BIOS_CLEAR_SHORT => { ios_basic_clear(mut state, ver, r0, a.i16(1).to_i32(), 0); 0 }
+        OP_BIOS_COPYFMT => ios_basic_copyfmt(mut state, ver, r0, r1, wide)
+        OP_BIOS_COPY_CTOR60 => ios_basic_copy_ctor60(mut state, r0, r1, wide)
+        OP_BIOS_IMBUE => ios_basic_imbue(mut state, ver, r0, r1, r2)
+        OP_BIOS_MOVE => { ios_basic_move(ver, r0, r1, wide); 0 }
+        OP_BIOS_NARROW => ios_narrow(a.u16(1), a.u8(2), wide)
+        OP_BIOS_RDBUF_SET => ios_rdbuf_set(mut state, ver, r0, r1)
+        OP_BIOS_SETSTATE => { ios_basic_setstate(mut state, ver, r0, a.i32(1), 0); 0 }
+        OP_BIOS_SETSTATE_RERAISE => { ios_basic_setstate(mut state, ver, r0, a.i32(1), a.u8(2)); 0 }
+        OP_BIOS_SETSTATE_SHORT => { ios_basic_setstate(mut state, ver, r0, a.i16(1).to_i32(), 0); 0 }
+        OP_BIOS_SET_RDBUF => { ios_set_rdbuf(r0, r1); 0 }
+        OP_BIOS_SWAP => { ios_basic_swap(ver, r0, r1, wide); 0 }
+        OP_BIOS_TIE_GET => ios_tie_get(r0)
+        OP_BIOS_TIE_SET => ios_tie_set(r0, r1)
+        OP_BIOS_WIDEN => ios_widen(a.u8(1), wide)
+        OP_EXC_DTOR => { exc_dtor(mut state, ver, r0); 0 }
+        OP_EXC_RT_DTOR => { exc_rt_dtor(mut state, ver, r0); 0 }
+        OP_EXC_RT_WHAT => exc_rt_what(state, ver, r0)
+        OP_EXT_ARRAY => ext_array(mut state, ver, r0, wide, r1)
+        OP_EXT_CHAR => ext_char(mut state, ver, r0, wide, r1)
+        OP_EXT_CPX => ext_cpx(mut state, ver, r0, wide, sub != 0, r1)
+        OP_EXT_LINE => ext_line(mut state, ver, r0, wide, r1, if sub != 0 { a.u16(2) } else { 0x0A })
+        OP_EXT_WORD => ext_word(mut state, ver, r0, wide, r1)
+        OP_EXT_WS => ext_ws(mut state, ver, r0, wide)
+        OP_FB_ASSIGN60 => fb_assign60(mut state, r0, r1, k)
+        OP_FB_CLOSE => fb_close(mut state, ver, r0, k)
+        OP_FB_COPY60 => fb_copy60(mut state, r0, r1, k)
+        OP_FB_CTOR => fb_ctor_file(mut state, ver, r0, k, 0)
+        OP_FB_CTOR_FILE => fb_ctor_file(mut state, ver, r0, k, r1)
+        OP_FB_DTOR => { fb_dtor(mut state, ver, r0, k); 0 }
+        OP_FB_ENDWRITE => if fb_endwrite(mut state, ver, r0, k) { 1 } else { 0 }
+        OP_FB_IMBUE => {
+            if r0 != 0 && r1 != 0 { let _ = wr_u64(r0 + fb_off_cvt(ver), 0) }
+            0
+        }
+        OP_FB_INIT => { fb_init(mut state, ver, r0, k, r1, a.i32(2)); 0 }
+        OP_FB_INITCVT => {
+            if r0 != 0 { let _ = wr_u64(r0 + fb_off_cvt(60), 0) }
+            0
+        }
+        OP_FB_IS_OPEN => if fb_file_get(ver, r0) != 0 { 1 } else { 0 }
+        OP_FB_OPEN => {
+            let mode = if sub == 2 { a.i16(2).to_i32() } else { a.i32(2) }
+            let share = if sub == 0 { a.i32(3) } else { DENY_NONE }
+            fb_open(mut state, ver, r0, k, r1, mode, share, false)
+        }
+        OP_FB_OPEN_WIDE => {
+            let share = if sub == 0 { a.i32(3) } else { DENY_NONE }
+            fb_open(mut state, ver, r0, k, r1, a.i32(2), share, true)
+        }
+        OP_FB_OVERFLOW => fb_overflow(mut state, ver, r0, k, r1)
+        OP_FB_PBACKFAIL => fb_pbackfail(mut state, ver, r0, k, r1)
+        OP_FB_SEEKOFF => fb_seekoff(mut state, ver, r0, k, r1, r2.cast_signed(), a.i32(3))
+        OP_FB_SEEKPOS => fb_seekpos(mut state, ver, r0, k, r1, r2)
+        OP_FB_SETBUF => fb_setbuf(mut state, ver, r0, k, r1, r2.cast_signed())
+        OP_FB_SYNC => fb_sync(mut state, ver, r0)
+        OP_FB_UFLOW => fb_uflow(mut state, ver, r0, k)
+        OP_FB_UNDERFLOW => fb_underflow(mut state, ver, r0, k)
+        OP_FB_UNINIT => fb_construct(mut state, ver, r0, k, true)
+        OP_FIOPEN_NARROW => fiopen_open(mut state, r0, a.i32(1), a.i32(2), false)
+        OP_FIOPEN_VC6 => fiopen_open(mut state, r0, a.i32(1), DENY_NONE, false)
+        OP_FIOPEN_WIDE => fiopen_open(mut state, r0, a.i32(1), a.i32(2), true)
+        OP_FSTR_ASSIGN60 => fstr_assign60(mut state, r0, r1, k, cls)
+        OP_FSTR_CLOSE => { fstr_close(mut state, ver, r0, k, cls); 0 }
+        OP_FSTR_COPY60 => fstr_copy60(mut state, r0, r1, k, cls, a.i32(2))
+        OP_FSTR_CTOR => fstr_ctor_file(mut state, ver, r0, k, cls, 0, a.i32(1))
+        OP_FSTR_CTOR_FILE => fstr_ctor_file(mut state, ver, r0, k, cls, r1, a.i32(2))
+        OP_FSTR_CTOR_NAME => {
+            let share = if sub == 0 { a.i32(3) } else { DENY_NONE }
+            let most = if sub == 0 { a.i32(4) } else { a.i32(3) }
+            let obj = fstr_ctor_file(mut state, ver, r0, k, cls, 0, most)
+            if obj != 0 { fstr_open(mut state, ver, obj, k, cls, r1, a.i32(2), share, false) }
+            obj
+        }
+        OP_FSTR_CTOR_WIDE => {
+            let obj = fstr_ctor_file(mut state, ver, r0, k, cls, 0, a.i32(4))
+            if obj != 0 { fstr_open(mut state, ver, obj, k, cls, r1, a.i32(2), a.i32(3), true) }
+            obj
+        }
+        OP_FSTR_DTOR => { fstr_dtor_from_base(mut state, ver, k, cls, r0); 0 }
+        OP_FSTR_IS_OPEN => if r0 != 0 && fb_file_get(ver, r0 + derived_buf_off(cls)) != 0 { 1 } else { 0 }
+        OP_FSTR_OPEN => {
+            let mode = if sub == 2 { a.i16(2).to_i32() } else { a.i32(2) }
+            let share = if sub == 0 { a.i32(3) } else { DENY_NONE }
+            fstr_open(mut state, ver, r0, k, cls, r1, mode, share, false)
+            0
+        }
+        OP_FSTR_OPEN_WIDE => {
+            let share = if sub == 0 { a.i32(3) } else { DENY_NONE }
+            fstr_open(mut state, ver, r0, k, cls, r1, a.i32(2), share, true)
+            0
+        }
+        OP_FSTR_RDBUF => if r0 == 0 { 0 } else { r0 + derived_buf_off(cls) }
+        OP_FSTR_VBASE_DTOR => { fstr_vbase_dtor(mut state, ver, k, cls, r0); 0 }
+        OP_IOSTREAM_CAT100 => state.slab.errcat100_va
+        OP_IOS_ASSIGN => ios_base_assign(mut state, ver, r0, r1)
+        OP_IOS_BOOL => if r0 != 0 && !ios_fail(ver, r0) { 1 } else { 0 }
+        OP_IOS_CLEAR_SHORT => { ios_base_clear(mut state, ver, r0, a.i16(1).to_i32(), 0); 0 }
+        OP_IOS_COPYFMT => ios_base_copyfmt(mut state, ver, r0, r1)
+        OP_IOS_COPY_CTOR => ios_base_copy_ctor(mut state, ver, r0, r1)
+        OP_IOS_DTOR => { ios_dtor(mut state, ver, r0); 0 }
+        _ => 0
+    }
+}
+
+priv fn dispatch_op_b(
+    mut state: MsvcpStreamsState,
+    op: u16,
+    aux: u8,
+    ver: u8,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let k = aux_kind(aux)
+    let wide = aux_wide(aux)
+    let sub = aux_sub(aux)
+    let r0 = a.rcx
+    let r1 = a.rdx
+    let r2 = a.r8
+    let _ = a.r9
+    match op {
+        OP_IOS_EXCEPT_SET => ios_except_set(mut state, ver, r0, if sub != 0 { a.i16(1).to_i32() } else { a.i32(1) }).to_i64().cast_unsigned() & 0xFFFF_FFFFu64
+        OP_IOS_FAIL => if ios_fail(ver, r0) { 1 } else { 0 }
+        OP_IOS_FINDARR => ios_findarr(mut state, ver, r0, a.i32(1))
+        OP_IOS_INDEX_PTR => state.slab.glob_index[ver_idx(ver)]
+        OP_IOS_INIT_ACQUIRE => { ios_init_acquire(state, ver, 0); 0 }
+        OP_IOS_INIT_ASSIGN => r0
+        OP_IOS_INIT_CTOR => { ios_init_acquire(state, ver, sub); r0 }
+        OP_IOS_INIT_DTOR => { ios_init_dtor(mut state, ver, sub); 0 }
+        OP_IOS_INIT_PTR => state.slab.glob_init[ver_idx(ver)]
+        OP_IOS_IWORD => ios_iword(mut state, ver, r0, a.i32(1))
+        OP_IOS_PREC_SET => ios_prec_set(ver, r0, r1.cast_signed()).cast_unsigned()
+        OP_IOS_PTR_CONV => if r0 != 0 && !ios_fail(ver, r0) { r0 } else { 0 }
+        OP_IOS_PWORD => ios_pword(mut state, ver, r0, a.i32(1))
+        OP_IOS_SETSTATE_SHORT => { ios_base_setstate(mut state, ver, r0, a.i16(1).to_i32(), 0); 0 }
+        OP_IOS_SWAP => { ios_base_swap(ver, r0, r1); 0 }
+        OP_IOS_SYNC_PTR => state.slab.glob_sync[ver_idx(ver)]
+        OP_IOS_SYNC_STDIO => ios_sync_with_stdio(state, ver, a.u8(0))
+        OP_IOS_XALLOC => ios_xalloc(state, ver)
+        OP_IO_ASSIGN => is_assign(ver, r0, r1, wide)
+        OP_IO_ASSIGN60 => is_assign60(mut state, r0, r1, wide)
+        OP_IO_COPY60 => is_copy60(mut state, r0, r1, wide, true, a.i32(2))
+        OP_IO_CTOR => io_ctor_sb(mut state, ver, r0, k, r1, a.i32(2))
+        OP_IO_DTOR => 0
+        OP_IO_MOVE => is_move(mut state, ver, r0, r1, k, true, a.i32(2))
+        OP_IO_SWAP => { is_swap(ver, r0, r1, wide); 0 }
+        OP_IO_VBASE_DTOR => { io_vbase_dtor(mut state, ver, r0); 0 }
+        OP_IS_ASSIGN => is_assign(ver, r0, r1, wide)
+        OP_IS_ASSIGN60 => is_assign60(mut state, r0, r1, wide)
+        OP_IS_COPY60 => is_copy60(mut state, r0, r1, wide, false, a.i32(2))
+        OP_IS_EXT_BOOL => is_ext_bool(mut state, ver, r0, wide, r1)
+        OP_IS_EXT_DOUBLE => is_ext_float(mut state, ver, r0, wide, true, r1)
+        OP_IS_EXT_FLOAT => is_ext_float(mut state, ver, r0, wide, false, r1)
+        OP_IS_EXT_LONG => is_ext_long(mut state, ver, r0, wide, r1)
+        OP_IS_EXT_PTR => is_ext_ptr(mut state, ver, r0, wide, r1)
+        OP_IS_EXT_SHORT => is_ext_short(mut state, ver, r0, wide, r1)
+        OP_IS_EXT_ULONG => is_ext_ulong(mut state, ver, r0, wide, r1)
+        OP_IS_GET_SB => {
+            let delim: i32 = if sub != 0 { a.u16(2).to_i32() } else { 0x0A }
+            is_get_sb(mut state, ver, r0, wide, r1, delim, true)
+        }
+        OP_IS_GET_STR => {
+            let has_delim = (sub & 1u8) != 0
+            let consume = (sub & 2u8) != 0
+            let delim: u16 = if has_delim { a.u16(3) } else { 0x0A }
+            is_get_str(mut state, ver, r0, wide, r1, r2.cast_signed(), delim, consume)
+        }
+        OP_IS_IGNORE => is_ignore(mut state, ver, r0, wide, r1.cast_signed(), a.i32(2))
+        OP_IS_IPFX => is_ipfx(mut state, ver, r0, wide, a.u8(1)).to_u64()
+        OP_IS_ISFX => 0
+        OP_IS_MANIP_IOS => is_manip_ios(mut state, r0, r1)
+        OP_IS_MANIP_IS => is_manip_is(mut state, r0, r1)
+        OP_IS_MOVE => is_move(mut state, ver, r0, r1, k, false, a.i32(2))
+        OP_IS_PUTBACK => is_push_back(mut state, ver, r0, wide, true, a.u16(1))
+        OP_IS_READSOME_S => is_readsome_s(mut state, ver, r0, wide, r1, r2, a.arg(3).cast_signed()).cast_unsigned()
+        OP_IS_READ_S => is_read_s(mut state, ver, r0, wide, r1, r2, a.arg(3).cast_signed())
+        OP_IS_READ_SB => is_get_sb(mut state, ver, r0, wide, r1, 0, false)
+        OP_IS_SEEKG_OFF => is_seekg_off(mut state, ver, r0, wide, r1.cast_signed(), a.i32(2))
+        OP_IS_SEEKG_POS => is_seekg_pos(mut state, ver, r0, wide, r1)
+        OP_IS_SWAP => { is_swap(ver, r0, r1, wide); 0 }
+        OP_IS_TELLG => is_tellg(mut state, ver, r0, wide, r1)
+        OP_IS_UNGET => is_push_back(mut state, ver, r0, wide, false, 0)
+        OP_IS_UNINIT => is_uninit(state, ver, r0, k, a.i32(2))
+        OP_NOOP_VOID => 0
+        OP_OS_ASSIGN => os_assign(ver, r0, r1, wide)
+        OP_OS_ASSIGN60 => os_assign60(mut state, r0, r1, wide)
+        OP_OS_COPY60 => os_copy60(mut state, r0, r1, wide, a.i32(2))
+        OP_OS_ENDL => os_endl(mut state, ver, r0, wide)
+        OP_OS_ENDS => os_ends(mut state, ver, r0, wide)
+        OP_OS_FLUSH_STREAM => os_flush(mut state, ver, r0)
+        OP_OS_INS_LONG => os_ins_long(mut state, ver, r0, wide, a.i32(1))
+        OP_OS_INS_PTR => os_ins_ptr(mut state, ver, r0, wide, r1)
+        OP_OS_INS_ULONG => os_ins_ulong(mut state, ver, r0, wide, a.u32(1))
+        OP_OS_MANIP_IOS => os_manip_ios(mut state, r0, r1)
+        OP_OS_MOVE => os_move(mut state, ver, r0, r1, k, a.i32(2))
+        OP_OS_OSFX => { os_osfx(mut state, ver, r0); 0 }
+        OP_OS_PRINT_CHAR => os_print_units(mut state, ver, r0, wide, 0, 1, true, a.u16(1))
+        OP_OS_PRINT_STR => os_print_str(mut state, ver, r0, wide, r1)
+        OP_OS_PRINT_STRING => os_print_string(mut state, ver, r0, wide, r1)
+        OP_OS_SEEKP_OFF => os_seekp_off(mut state, ver, r0, r1.cast_signed(), a.i32(2))
+        OP_OS_SEEKP_POS => os_seekp_pos(mut state, ver, r0, r1)
+        _ => 0
+    }
+}
+
+priv fn dispatch_op_c(
+    mut state: MsvcpStreamsState,
+    op: u16,
+    aux: u8,
+    ver: u8,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let k = aux_kind(aux)
+    let wide = aux_wide(aux)
+    let cls = aux_cls(aux)
+    let sub = aux_sub(aux)
+    let r0 = a.rcx
+    let r1 = a.rdx
+    let r2 = a.r8
+    let r3 = a.r9
+    match op {
+        OP_OS_SWAP => { os_swap(ver, r0, r1, wide); 0 }
+        OP_OS_TELLP => os_tellp(mut state, ver, r0, r1)
+        OP_OS_UNINIT => {
+            if sub != 0 {
+                os_uninit(mut state, ver, r0, k, 0, a.i32(2))
+            } else {
+                os_uninit(mut state, ver, r0, k, a.u8(2), a.i32(3))
+            }
+        }
+        OP_SBUF_ASSIGN60 => sbuf_assign60(mut state, r0, r1, wide)
+        OP_SBUF_COPY60 => if sbuf_copy60(mut state, r0, r1, wide) { r0 } else { 0 }
+        OP_SBUF_CTOR => sbuf_construct(mut state, ver, r0, k, 0, a.i32(1))
+        OP_SBUF_CTOR_DEF => sbuf_construct(mut state, ver, r0, k, 0, MODE_IN | MODE_OUT)
+        OP_SBUF_CTOR_STR => sbuf_construct(mut state, ver, r0, k, r1, a.i32(2))
+        OP_SBUF_DTOR => { sbuf_dtor(mut state, ver, r0); 0 }
+        OP_SBUF_INIT => { let _ = sbuf_init(mut state, ver, r0, wide, r1, r2, a.i32(3)); 0 }
+        OP_SBUF_MODE => sbuf_mode_from_open(a.i32(1)).to_i64().cast_unsigned() & 0xFFFF_FFFFu64
+        OP_SBUF_OVERFLOW => sbuf_overflow(mut state, ver, r0, wide, r1)
+        OP_SBUF_PBACKFAIL => sbuf_pbackfail(ver, r0, wide, r1)
+        OP_SBUF_SEEKOFF => sbuf_seekoff(ver, r0, wide, r1, r2.cast_signed(), a.i32(3), a.i32(4))
+        OP_SBUF_SEEKPOS => sbuf_seekoff(ver, r0, wide, r1, rd_i64(r2) ?? -1, 0, a.i32(3))
+        OP_SBUF_STR_GET => sbuf_str_get(mut state, ver, r0, wide, r1)
+        OP_SBUF_STR_SET => { sbuf_str_set(mut state, ver, r0, wide, r1); 0 }
+        OP_SBUF_TIDY => { sbuf_tidy(mut state, ver, r0); 0 }
+        OP_SBUF_UNDERFLOW => sbuf_underflow(ver, r0, wide)
+        OP_SB_COPY_ASSIGN => sb_copy_assign(mut state, ver, r0, r1)
+        OP_SB_COPY_CTOR => sb_copy_ctor(mut state, ver, r0, r1, k)
+        OP_SB_GETLOC => sb_getloc(ver, r0, r1)
+        OP_SB_GNAVAIL => sb_gnavail(ver, r0).cast_unsigned()
+        OP_SB_GNDEC => sb_gndec(ver, r0, wide)
+        OP_SB_GNINC => sb_gninc(ver, r0, wide)
+        OP_SB_GNPREINC => sb_gnpreinc(ver, r0, wide)
+        OP_SB_IMBUE_V => 0
+        OP_SB_INIT_EMPTY => { sb_init_empty(ver, r0); 0 }
+        OP_SB_INIT_PTRS => { sb_init_ptrs(ver, r0, r1, r2, r3, a.arg(4), a.arg(5), a.arg(6)); 0 }
+        OP_SB_MTX_LOCK => { sb_mtx_lock(mut state, r0); 0 }
+        OP_SB_MTX_UNLOCK => { sb_mtx_unlock(mut state, r0); 0 }
+        OP_SB_OVERFLOW_V => if wide { 0xFFFF } else { 0xFFFF_FFFF }
+        OP_SB_PBACKFAIL_V => if wide { 0xFFFF } else { 0xFFFF_FFFF }
+        OP_SB_PNAVAIL => sb_pnavail(ver, r0).cast_unsigned()
+        OP_SB_PNINC => sb_pninc(ver, r0, wide)
+        OP_SB_PUBIMBUE => sb_pubimbue(mut state, ver, r0, r1, r2)
+        OP_SB_PUBSEEKOFF_SHORT => sb_pubseekoff(mut state, ver, r0, r1, r2.cast_signed(), a.i16(3).to_i32(), a.i16(4).to_i32())
+        OP_SB_PUBSEEKPOS_SHORT => sb_pubseekpos(mut state, ver, r0, r1, r2, a.i16(3).to_i32())
+        OP_SB_PUBSETBUF => sb_pubsetbuf(mut state, ver, r0, r1, r2.cast_signed())
+        OP_SB_SEEKOFF_V => { wr_fpos_invalid(r1); r1 }
+        OP_SB_SEEKPOS_V => { wr_fpos_invalid(r1); r1 }
+        OP_SB_SETBUF_V => r0
+        OP_SB_SGETN_S => sb_sgetn_s(mut state, ver, r0, r1, r2, r3.cast_signed()).cast_unsigned()
+        OP_SB_SHOWMANYC_V => 0
+        OP_SB_STOSSC => { sb_stossc(mut state, ver, r0, wide); 0 }
+        OP_SB_SUNGETC => sb_sungetc(mut state, ver, r0, wide).to_i64().cast_unsigned()
+        OP_SB_SWAP => { sb_swap(mut state, ver, r0, r1); 0 }
+        OP_SB_SYNC_V => 0
+        OP_SB_UFLOW_V => sb_uflow_v(mut state, ver, r0, wide).to_i64().cast_unsigned()
+        OP_SB_UNDERFLOW_V => if wide { 0xFFFF } else { 0xFFFF_FFFF }
+        OP_SB_UNINIT => sb_uninit(state, ver, r0, k)
+        OP_SB_XSGETN_S_V => sb_xsgetn_impl(mut state, ver, r0, wide, r1, r2, r3.cast_signed()).cast_unsigned()
+        OP_SB_XSGETN_V => sb_xsgetn_impl(mut state, ver, r0, wide, r1, SB_LIMIT, r2.cast_signed()).cast_unsigned()
+        OP_SB_XSPUTN_V => sb_xsputn_impl(mut state, ver, r0, wide, r1, r2.cast_signed()).cast_unsigned()
+        OP_SMANIP => ios_smanip(r0, sub, r1)
+        OP_SSTR_ASSIGN60 => sstr_assign60(mut state, r0, r1, wide, cls)
+        OP_SSTR_COPY60 => sstr_copy60(mut state, r0, r1, wide, cls, a.i32(2))
+        OP_SSTR_CTOR => sstr_construct(mut state, ver, r0, k, cls, 0, a.i32(1), a.i32(2))
+        OP_SSTR_CTOR_DEF => sstr_construct(mut state, ver, r0, k, cls, 0, if cls == CLS_IO { 3 } else { 0 }, 1)
+        OP_SSTR_CTOR_STR => sstr_construct(mut state, ver, r0, k, cls, r1, a.i32(2), a.i32(3))
+        OP_SSTR_DTOR => { sstr_dtor_from_base(mut state, ver, cls, r0); 0 }
+        OP_SSTR_RDBUF => if r0 == 0 { 0 } else { r0 + derived_buf_off(cls) }
+        OP_SSTR_STR_GET => if r0 == 0 { r1 } else { sbuf_str_get(mut state, ver, r0 + derived_buf_off(cls), wide, r1) }
+        OP_SSTR_STR_SET => {
+            if r0 != 0 { sbuf_str_set(mut state, ver, r0 + derived_buf_off(cls), wide, r1) }
+            0
+        }
+        OP_SSTR_VBASE_DTOR => { sstr_vbase_dtor(mut state, ver, cls, r0); 0 }
+        OP_STD_STREAM_PTR => standard_get_obj(mut state, ver, k, sub)
+        OP_STRSB_INIT => {
+            let len = if sub != 0 { a.i32(1).to_i64() } else { r1.cast_signed() }
+            strsb_init(ver, r0, len, r2, r3, a.i32(4))
+            0
+        }
+        OP_STRSB_SEEKOFF => strsb_seekoff60(r0, r1, r2.cast_signed(), a.i32(3), a.i32(4))
+        OP_STRSTREAM_DTOR => { strstream_dtor60(mut state, cls, r0); 0 }
+        _ => 0
+    }
+}
+
+priv fn dispatch_op(
+    mut state: MsvcpStreamsState,
+    op: u16,
+    aux: u8,
+    ver: u8,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if op < OP_IOS_EXCEPT_SET {
+        return dispatch_op_a(mut state, op, aux, ver, a)
+    }
+    if op < OP_OS_SWAP {
+        return dispatch_op_b(mut state, op, aux, ver, a)
+    }
+    dispatch_op_c(mut state, op, aux, ver, a)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic vtable / `_Smanip` / `META_THUNK` dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_meta_thunk(
+    mut state: MsvcpStreamsState,
+    slot: u32,
+    a0: u64,
+    _a1: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if slot >= 1 && slot <= 7 {
+        exc_dtor(mut state, idx_ver((slot - 1).to_u64()), a0)
+    } else if slot >= 16 && slot <= 22 {
+        exc_rt_dtor(mut state, idx_ver((slot - 16).to_u64()), a0)
+    }
+    0
+}
+
+priv fn dispatch_thunk(
+    mut state: MsvcpStreamsState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if tid < 10 {
+        ios_apply_smanip(tid, a0, a1)
+        return 0
+    }
+    if tid < 32 {
+        match tid {
+            10 => {
+                if a0 != 0 {
+                    let cached = rd_u64(a0 + 8) ?? 0
+                    if cached != 0 {
+                        let _ = wr_u64(a0 + 8, 0)
+                        mem_free(mut state, cached)
+                    }
+                    if (a1 & 1) != 0 { mem_free(mut state, a0) }
+                }
+                return a0
+            }
+            14 => return if a0 == 0 { 0 } else { rd_u64(a0 + 8) ?? 0 }
+            15 => return errcat100_message(mut state, a1, (a2 & 0xFFFF_FFFFu64).to_u32().cast_signed())
+            16 => {
+                if a1 != 0 {
+                    let _ = wr_i32(a1, (a2 & 0xFFFF_FFFFu64).to_u32().cast_signed())
+                    let _ = wr_u64(a1 + 8, a0)
+                }
+                return a1
+            }
+            17 => return if a1 != 0 && a0 == (rd_u64(a1 + 8) ?? 0) && (rd_i32(a1) ?? -1) == (a2 & 0xFFFF_FFFFu64).to_u32().cast_signed() { 1 } else { 0 }
+            18 => return if a1 != 0 && a0 == (rd_u64(a1 + 8) ?? 0) && (rd_i32(a1) ?? -1) == (a2 & 0xFFFF_FFFFu64).to_u32().cast_signed() { 1 } else { 0 }
+            20 => {
+                record_ios_failure(mut state, 60, IOS_BAD)
+                return 0
+            }
+            _ => return 0
+        }
+    }
+    if tid < 64 {
+        let vi = (tid & 7u32).to_u64()
+        let ver = idx_ver(if vi < 7 { vi } else { 0 })
+        let grp = tid >> 3
+        match grp {
+            4 => {
+                exc_dtor(mut state, ver, a0)
+                if (a1 & 1) != 0 { mem_free(mut state, a0) }
+                return a0
+            }
+            5 => return exc_what(state, a0)
+            6 => {
+                exc_rt_dtor(mut state, ver, a0)
+                if (a1 & 1) != 0 { mem_free(mut state, a0) }
+                return a0
+            }
+            _ => return exc_rt_what(state, ver, a0)
+        }
+    }
+    if tid < 96 {
+        let rel = tid - TK_IOS_DEL_BASE
+        let ver = idx_ver((rel / 4).to_u64())
+        let is_base = (rel % 4) == 3
+        return ios_deleting_dtor(mut state, ver, a0, (a1 & 0xFFFF_FFFFu64).to_u32(), is_base)
+    }
+    if tid < 160 {
+        let rel = tid - TK_STRM_DEL_BASE
+        let ver = idx_ver((rel / 9).to_u64())
+        let cls = ((rel % 9) / 3 + 1).to_u8()
+        return strm_deleting_dtor(mut state, ver, cls, a0, (a1 & 0xFFFF_FFFFu64).to_u32())
+    }
+    if tid < 256 {
+        let rel = tid - TK_DER_DEL_BASE
+        let ver = idx_ver((rel / 18).to_u64())
+        let rem = rel % 18
+        let is_file = rem >= 9
+        let rem2 = if is_file { rem - 9 } else { rem }
+        let cls = (rem2 / 3 + 1).to_u8()
+        let k = (rem2 % 3).to_u8()
+        return derived_deleting_dtor(mut state, ver, is_file, cls, k, a0, (a1 & 0xFFFF_FFFFu64).to_u32())
+    }
+    if tid < TK_SBUF_BASE {
+        let rel = tid - TK_SB_BASE
+        let ver = idx_ver((rel / 48).to_u64())
+        let rem = rel % 48
+        let wide = rem >= 16
+        let slot = if wide { rem - 16 } else { rem }
+        let vsl = sb_vslot_from_idx(ver, slot)
+        return sb_dispatch_vslot(mut state, ver, wide, vsl, a0, a1, a2, a3)
+    }
+    if tid < TK_FB_BASE {
+        let rel = tid - TK_SBUF_BASE
+        let ver = idx_ver((rel / 32).to_u64())
+        let rem = rel % 32
+        let wide = rem >= 16
+        let slot = if wide { rem - 16 } else { rem }
+        let vsl = sb_vslot_from_idx(ver, slot)
+        return sbuf_dispatch_vslot(mut state, ver, wide, vsl, a0, a1, a2, a3, a4)
+    }
+    let rel = tid - TK_FB_BASE
+    let ver = idx_ver((rel / 48).to_u64())
+    let rem = rel % 48
+    let k = (rem / 16).to_u8()
+    let slot = rem % 16
+    let vsl = sb_vslot_from_idx(ver, slot)
+    fb_dispatch_vslot(mut state, ver, k, vsl, a0, a1, a2, a3)
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points (matching `win32_d3d10` + `win32_msvcp` conventions)
+// ---------------------------------------------------------------------------
+
+priv fn finish_outcome(state: MsvcpStreamsState, rax: u64, mut frame: port_guest_mem.CallFrame) -> StreamsOutcome {
+    if state.pending_exception is .Some(pe) {
+        return .Throw { kind: pe.kind.clone(), msg: pe.msg.clone() }
+    }
+    frame.gpr[0] = rax
+    .Return(rax)
+}
+
+/// Dispatch an export by dense slot `id` (`0..EXPORT_COUNT`) against a full `CallFrame`
+/// with active `MsvcpStreamHost`.
+pub fn dispatch_by_id_frame(
+    mut state: MsvcpStreamsState,
+    id: u32,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> Option<StreamsOutcome> needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if state.destroyed { return .None }
+    ensure_specs(mut state)
+    let idx = id.to_u64()
+    if idx >= state.specs_cache.len() { return .None }
+    let spec = state.specs_cache[idx]
+    let args = Win64Args.from_regs(frame.gpr[0], frame.gpr[1], frame.gpr[2], frame.gpr[3], stack_args_va)
+    let rax = dispatch_op(mut state, spec.op, spec.aux, spec.ver, args)
+    .Some(finish_outcome(state, rax, mut frame))
+}
+
+/// Dispatch any `win32_msvcp_streams` token (export, thunk, or `META_THUNK`)
+/// against a full `CallFrame` with active `MsvcpStreamHost`.
+pub fn dispatch_va_frame(
+    mut state: MsvcpStreamsState,
+    va: u64,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> Option<StreamsOutcome> needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if state.destroyed { return .None }
+    if meta_thunk_id_from_va(state.slab, va) is .Some(slot) {
+        let r = dispatch_meta_thunk(mut state, slot, frame.gpr[0], frame.gpr[1])
+        return .Some(finish_outcome(state, r, mut frame))
+    }
+    if thunk_id_from_va(va) is .Some(tid) {
+        let s0 = if stack_args_va != 0 { rd_u64(stack_args_va) ?? 0 } else { 0 }
+        let r = dispatch_thunk(mut state, tid, frame.gpr[0], frame.gpr[1], frame.gpr[2], frame.gpr[3], s0)
+        return .Some(finish_outcome(state, r, mut frame))
+    }
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return dispatch_by_id_frame(mut state, id, mut frame, stack_args_va)
+    }
+    .None
+}
+
+/// Dispatch any `win32_msvcp_streams` token by `Win64Args` with default `MsvcpStreamHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: MsvcpStreamsState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = a.rcx
+    frame.gpr[1] = a.rdx
+    frame.gpr[2] = a.r8
+    frame.gpr[3] = a.r9
+    let out = provide { MsvcpStreamHost.Unavailable } {
+        dispatch_va_frame(mut state, va, mut frame, a.stack_args_va)
+    }
+    if move out is .Some(o) { return o.to_rax() }
+    .None
+}
+
+/// Dispatch any `win32_msvcp_streams` token by `Win64Args` with an explicit `MsvcpStreamHost`.
+pub fn dispatch_va_with_host(
+    mut state: MsvcpStreamsState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = a.rcx
+    frame.gpr[1] = a.rdx
+    frame.gpr[2] = a.r8
+    frame.gpr[3] = a.r9
+    let out = dispatch_va_frame(mut state, va, mut frame, a.stack_args_va)
+    if move out is .Some(o) { return o.to_rax() }
+    .None
+}
+
+/// Dispatch an export by dense `id` and `Win64Args` with default `MsvcpStreamHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: MsvcpStreamsState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = export_token(id) else { return .None }
+    dispatch_va(mut state, va, a)
+}
+
+/// Stateless re-entrant fast path for pure guest-memory queries/mutators when
+/// `port-runner`'s `MsvcpStreamsState` `LazyCell` is `.Busy` during a guest callback.
+pub fn try_dispatch_stateless(
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        if thunk_id_from_va(va) is .Some(tid) {
+            if tid < 10 {
+                ios_apply_smanip(tid, rcx, rdx)
+                return .Some(0)
+            }
+            if tid == TK_ADD_VTORDISP1 || tid == TK_ADD_VTORDISP2 {
+                return .Some(0)
+            }
+        }
+        return .None
+    }
+    let specs = build_stream_specs()
+    let s = specs[id.to_u64()]
+    let wide = aux_wide(s.aux)
+    let cls = aux_cls(s.aux)
+    let ver = s.ver
+    match s.op {
+        OP_IOS_BOOL => .Some(if rcx != 0 && !ios_fail(ver, rcx) { 1 } else { 0 })
+        OP_IOS_PTR_CONV => .Some(if rcx != 0 && !ios_fail(ver, rcx) { rcx } else { 0 })
+        OP_IOS_FAIL => .Some(if ios_fail(ver, rcx) { 1 } else { 0 })
+        OP_IOS_PREC_SET => .Some(ios_prec_set(ver, rcx, rdx.cast_signed()).cast_unsigned())
+        OP_IOS_SWAP => { ios_base_swap(ver, rcx, rdx); .Some(0) }
+        OP_IOS_INIT_ASSIGN => .Some(rcx)
+        OP_BIOS_TIE_GET => .Some(ios_tie_get(rcx))
+        OP_BIOS_TIE_SET => .Some(ios_tie_set(rcx, rdx))
+        OP_BIOS_SET_RDBUF => { ios_set_rdbuf(rcx, rdx); .Some(0) }
+        OP_BIOS_SWAP => { ios_basic_swap(ver, rcx, rdx, wide); .Some(0) }
+        OP_BIOS_MOVE => { ios_basic_move(ver, rcx, rdx, wide); .Some(0) }
+        OP_BIOS_WIDEN => .Some(ios_widen((rdx & 0xFFu64).to_u8(), wide))
+        OP_BIOS_NARROW => .Some(ios_narrow((rdx & 0xFFFFu64).to_u16(), (r8 & 0xFFu64).to_u8(), wide))
+        OP_SB_GNAVAIL => .Some(sb_gnavail(ver, rcx).cast_unsigned())
+        OP_SB_PNAVAIL => .Some(sb_pnavail(ver, rcx).cast_unsigned())
+        OP_SB_GNDEC => .Some(sb_gndec(ver, rcx, wide))
+        OP_SB_GNINC => .Some(sb_gninc(ver, rcx, wide))
+        OP_SB_GNPREINC => .Some(sb_gnpreinc(ver, rcx, wide))
+        OP_SB_PNINC => .Some(sb_pninc(ver, rcx, wide))
+        OP_SB_GETLOC => .Some(sb_getloc(ver, rcx, rdx))
+        OP_SB_INIT_EMPTY => { sb_init_empty(ver, rcx); .Some(0) }
+        OP_SBUF_MODE => .Some(sbuf_mode_from_open((rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()).to_i64().cast_unsigned() & 0xFFFF_FFFFu64)
+        OP_SBUF_PBACKFAIL => .Some(sbuf_pbackfail(ver, rcx, wide, rdx))
+        OP_SBUF_UNDERFLOW => .Some(sbuf_underflow(ver, rcx, wide))
+        OP_SSTR_RDBUF => .Some(if rcx == 0 { 0 } else { rcx + derived_buf_off(cls) })
+        OP_FSTR_RDBUF => .Some(if rcx == 0 { 0 } else { rcx + derived_buf_off(cls) })
+        OP_FB_IS_OPEN => .Some(if fb_file_get(ver, rcx) != 0 { 1 } else { 0 })
+        OP_FSTR_IS_OPEN => .Some(if rcx != 0 && fb_file_get(ver, rcx + derived_buf_off(cls)) != 0 { 1 } else { 0 })
+        OP_SMANIP => .Some(ios_smanip(rcx, aux_sub(s.aux), rdx))
+        OP_IO_DTOR => .Some(0)
+        OP_IS_ISFX => .Some(0)
+        OP_NOOP_VOID => .Some(0)
+        _ => .None
+    }
+}

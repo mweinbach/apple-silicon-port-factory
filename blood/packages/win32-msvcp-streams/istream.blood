@@ -1,0 +1,851 @@
+// Adapted from Wine 12.0-rc2 dlls/msvcp60/ios.c and dlls/msvcp90/{ios.c,msvcp90.h}.
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
+namespace win32_msvcp_streams
+
+priv fn is_ios_off(ver: u8) -> u64 { if ver >= 110 { 24 } else { 16 } }
+priv fn io_ios_off(ver: u8) -> u64 { if ver >= 110 { 32 } else { 24 } }
+
+priv fn is_gcount_set(this: u64, n: i64) needs { port_guest_mem.GuestMemSys } {
+    if this != 0 { let _ = wr_i64(this + 8, n) }
+}
+
+priv fn is_gcount_get(this: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if this == 0 { 0 } else { rd_i64(this + 8) ?? 0 }
+}
+
+priv fn is_construct(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    k: u8,
+    duplex: bool,
+    most: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this == 0 { return 0 }
+    let vi = ver_idx(ver)
+    let vbi = vi * 12 + k.to_u64() * 4
+    if most != 0 {
+        let _ = wr_u64(this, state.slab.vb_strm[vbi + (if duplex { 2 } else { 0 })])
+        if duplex {
+            let _ = wr_u64(this + 16, state.slab.vb_strm[vbi + 3])
+        }
+        let base = this + (if duplex { io_ios_off(ver) } else { is_ios_off(ver) })
+        if ver >= 110 { let _ = wr_i32(base - 4, 0) }
+        if !ios_basic_init(mut state, ver, base, k, 0, false) { return 0 }
+    }
+    let base = ios_stream_base_of(this)
+    if base != 0 {
+        let slot: u64 = if duplex { 6 } else { 0 }
+        let _ = wr_u64(base, state.slab.vt_strm[vi * 9 + slot + k.to_u64()])
+    }
+    base
+}
+
+priv fn is_ctor_sb(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    k: u8,
+    sb: u64,
+    is_std: bool,
+    most: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = is_construct(mut state, ver, this, k, false, most)
+    if base == 0 { return 0 }
+    let _ = ios_basic_init(mut state, ver, base, k, sb, is_std)
+    let _ = wr_u64(base, state.slab.vt_strm[ver_idx(ver) * 9 + k.to_u64()])
+    is_gcount_set(this, 0)
+    this
+}
+
+priv fn io_ctor_sb(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    k: u8,
+    sb: u64,
+    most: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = is_construct(mut state, ver, this, k, true, most)
+    if base == 0 { return 0 }
+    let _ = ios_basic_init(mut state, ver, base, k, sb, false)
+    let _ = wr_u64(base, state.slab.vt_strm[ver_idx(ver) * 9 + 6 + k.to_u64()])
+    is_gcount_set(this, 0)
+    this
+}
+
+priv fn is_uninit(state: MsvcpStreamsState, ver: u8, this: u64, k: u8, most: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this == 0 { return 0 }
+    let vi = ver_idx(ver)
+    if most != 0 {
+        let _ = wr_u64(this, state.slab.vb_strm[vi * 12 + k.to_u64() * 4])
+        let base = this + is_ios_off(ver)
+        if ver >= 110 { let _ = wr_i32(base - 4, 0) }
+        let _ = wr_u64(base, state.slab.vt_bios[vi * 3 + k.to_u64()])
+    }
+    let base = ios_stream_base_of(this)
+    if base != 0 {
+        let _ = wr_u64(base, state.slab.vt_strm[vi * 9 + k.to_u64()])
+    }
+    this
+}
+
+priv fn is_move(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    rhs: u64,
+    k: u8,
+    duplex: bool,
+    most: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this == 0 || this == rhs { return this }
+    let dst = is_construct(mut state, ver, this, k, duplex, most)
+    let src = ios_stream_base_of(rhs)
+    if dst != 0 && src != 0 {
+        ios_basic_move(ver, dst, src, kind_wide(k))
+    }
+    is_gcount_set(this, is_gcount_get(rhs))
+    is_gcount_set(rhs, 0)
+    this
+}
+
+priv fn is_swap(ver: u8, this: u64, rhs: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if this != 0 && rhs != 0 && this != rhs {
+        ios_basic_swap(ver, ios_stream_base_of(this), ios_stream_base_of(rhs), wide)
+        let a = is_gcount_get(this)
+        is_gcount_set(this, is_gcount_get(rhs))
+        is_gcount_set(rhs, a)
+    }
+}
+
+priv fn is_assign(ver: u8, this: u64, rhs: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this != 0 && rhs != 0 && this != rhs {
+        is_swap(ver, this, rhs, wide)
+    }
+    this
+}
+
+priv fn is_copy60(
+    mut state: MsvcpStreamsState,
+    this: u64,
+    rhs: u64,
+    is_short: bool,
+    duplex: bool,
+    most: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this == 0 || rhs == 0 { return 0 }
+    let k: u8 = if is_short { KIND_SHORT } else { KIND_CHAR }
+    let vbi = k.to_u64() * 4
+    let src = ios_stream_base_of(rhs)
+    if most != 0 {
+        let _ = wr_u64(this, state.slab.vb_strm[vbi + (if duplex { 2 } else { 0 })])
+        if duplex { let _ = wr_u64(this + 16, state.slab.vb_strm[vbi + 3]) }
+        let dst = this + (if duplex { io_ios_off(60) } else { is_ios_off(60) })
+        if ios_basic_copy_ctor60(mut state, dst, src, is_short) == 0 { return 0 }
+    }
+    let dst = ios_stream_base_of(this)
+    if dst != 0 {
+        let slot: u64 = if duplex { 6 } else { 0 }
+        let _ = wr_u64(dst, state.slab.vt_strm[slot + k.to_u64()])
+    }
+    is_gcount_set(this, is_gcount_get(rhs))
+    this
+}
+
+priv fn is_assign60(
+    mut state: MsvcpStreamsState,
+    this: u64,
+    rhs: u64,
+    is_short: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this != 0 && rhs != 0 && this != rhs {
+        let _ = ios_basic_assign60(mut state, ios_stream_base_of(this), ios_stream_base_of(rhs), is_short)
+        is_gcount_set(this, is_gcount_get(rhs))
+    }
+    this
+}
+
+priv fn io_vbase_dtor(mut state: MsvcpStreamsState, ver: u8, this: u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this == 0 { return }
+    ios_dtor(mut state, ver, this + io_ios_off(ver))
+}
+
+priv fn is_vbase_dtor(mut state: MsvcpStreamsState, ver: u8, this: u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this == 0 { return }
+    ios_dtor(mut state, ver, this + is_ios_off(ver))
+}
+
+// ---------------------------------------------------------------------------
+// Input sentry (`_Ipfx` / `isfx`) and unformatted input
+// ---------------------------------------------------------------------------
+
+priv fn is_ipfx(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, noskip: u8) -> u8 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = ios_stream_base_of(this)
+    if base == 0 { return 0 }
+    if ios_rdstate(ver, base) != IOS_GOOD {
+        ios_basic_setstate(mut state, ver, base, IOS_FAIL, 0)
+        return 0
+    }
+    let tie = ios_tie_get(base)
+    if tie != 0 && tie != this {
+        let _ = os_flush(mut state, ver, tie)
+    }
+    let sb = ios_rdbuf_get(base)
+    if sb == 0 {
+        ios_basic_setstate(mut state, ver, base, IOS_FAIL | IOS_BAD, 0)
+        return 0
+    }
+    if noskip == 0 && (ios_flags_get(ver, base) & FMT_SKIPWS) != 0 {
+        loop {
+            let c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                ios_basic_setstate(mut state, ver, base, IOS_EOF | IOS_FAIL, 0)
+                return 0
+            }
+            if !is_c_space(c.to_u16()) { break }
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+        }
+    }
+    if ios_rdstate(ver, base) == IOS_GOOD { 1 } else { 0 }
+}
+
+priv fn is_sentry_begin(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    wide: bool,
+    noskip: bool,
+) -> (bool, u64, u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = ios_stream_base_of(this)
+    if base == 0 { return (false, 0, 0) }
+    let sb = ios_rdbuf_get(base)
+    if sb != 0 { sb_lock(mut state, ver, sb) }
+    let ok = is_ipfx(mut state, ver, this, wide, if noskip { 1 } else { 0 }) != 0
+    (ok, base, sb)
+}
+
+priv fn is_sentry_end(mut state: MsvcpStreamsState, ver: u8, base: u64, sb: u64, err: i32) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if err != 0 && base != 0 {
+        ios_basic_setstate(mut state, ver, base, err, 0)
+    }
+    if sb != 0 { sb_unlock(mut state, ver, sb) }
+}
+
+priv fn is_get_str(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    wide: bool,
+    dst: u64,
+    n: i64,
+    delim: u16,
+    consume_delim: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    is_gcount_set(this, 0)
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    let w = wide_width(wide)
+    if ok && n > 0 && dst != 0 {
+        let stored: i64 = 0
+        let count: i64 = 0
+        let saw_delim = false
+        while stored + 1 < n {
+            let c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = err | IOS_EOF
+                break
+            }
+            if c.to_u16() == delim {
+                saw_delim = true
+                if consume_delim {
+                    let _ = sb_bump_i32(mut state, ver, sb, wide)
+                    count += 1
+                }
+                break
+            }
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            wr_unit(dst + stored.cast_unsigned() * w, wide, c.to_u16())
+            stored += 1
+            count += 1
+        }
+        wr_unit(dst + stored.cast_unsigned() * w, wide, 0)
+        is_gcount_set(this, count)
+        if consume_delim && !saw_delim && (err & IOS_EOF) == 0 && stored + 1 >= n {
+            err = err | IOS_FAIL
+        } else if count == 0 {
+            err = err | IOS_FAIL
+        }
+    } else if dst != 0 && n > 0 {
+        wr_unit(dst, wide, 0)
+    }
+    if n <= 0 && ok {
+        err = err | IOS_FAIL
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_get_sb(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    wide: bool,
+    out_sb: u64,
+    delim: i32,
+    use_delim: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if use_delim { is_gcount_set(this, 0) }
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    if ok && out_sb != 0 {
+        let count: i64 = 0
+        loop {
+            let c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = err | IOS_EOF
+                break
+            }
+            if use_delim && c == delim { break }
+            if !os_put_unit(mut state, ver, out_sb, wide, c.to_u16()) { break }
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            count += 1
+        }
+        if use_delim { is_gcount_set(this, count) }
+        if count == 0 { err = err | IOS_FAIL }
+    } else if ok {
+        err = err | IOS_FAIL
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_ignore(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, n: i64, delim: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    is_gcount_set(this, 0)
+    if n <= 0 { return this }
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    let eof_d = if wide { 0xFFFF } else { CHAR_EOF }
+    if ok {
+        let count: i64 = 0
+        let unlimited = n == std.i64.MAX
+        while unlimited || count < n {
+            let c = sb_bump_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = err | IOS_EOF
+                break
+            }
+            count += 1
+            if delim != eof_d && c == delim { break }
+        }
+        is_gcount_set(this, count)
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_read_s(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64, cap: u64, n: i64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    is_gcount_set(this, 0)
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    if ok && n > 0 {
+        let got = sb_sgetn_s(mut state, ver, sb, dst, cap, n)
+        is_gcount_set(this, got)
+        if got < n { err = err | IOS_EOF | IOS_FAIL }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_readsome_s(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64, cap: u64, n: i64) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    is_gcount_set(this, 0)
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    let got: i64 = 0
+    if ok && n > 0 {
+        let avail = sb_in_avail(mut state, ver, sb)
+        if avail < 0 {
+            err = err | IOS_EOF
+        } else if avail > 0 {
+            let take = if avail < n { avail } else { n }
+            got = sb_sgetn_s(mut state, ver, sb, dst, cap, take)
+            is_gcount_set(this, got)
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    got
+}
+
+priv fn is_clear_eof(mut state: MsvcpStreamsState, ver: u8, this: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = ios_stream_base_of(this)
+    if base == 0 { return IOS_BAD }
+    let old = ios_rdstate(ver, base)
+    ios_basic_clear(mut state, ver, base, old & (IOS_EOF ^ 0xFFFF_FFFFu32.cast_signed()), 0)
+    old
+}
+
+priv fn is_push_back(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    wide: bool,
+    has_ch: bool,
+    ch: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    is_gcount_set(this, 0)
+    let old = if ver < 140 { 0 } else { is_clear_eof(mut state, ver, this) }
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    let eof_i = if wide { 0xFFFF } else { CHAR_EOF }
+    if ok {
+        let r = if has_ch {
+            sb_sputbackc(mut state, ver, sb, wide, ch)
+        } else {
+            sb_sungetc(mut state, ver, sb, wide)
+        }
+        if r == eof_i { err = IOS_BAD | old }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_seekg_off(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, off: i64, way: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if ver < 110 {
+        let base = ios_stream_base_of(this)
+        if base != 0 && !ios_fail(ver, base) {
+            let tmp = mem_alloc(mut state, 24, false)
+            if tmp != 0 {
+                let _ = sb_pubseekoff(mut state, ver, ios_rdbuf_get(base), tmp, off, way, MODE_IN)
+                if fpos_is_invalid(tmp) { ios_basic_setstate(mut state, ver, base, IOS_FAIL, 0) }
+                mem_free(mut state, tmp)
+            }
+        }
+        return this
+    }
+    let _ = is_clear_eof(mut state, ver, this)
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    if ok {
+        let tmp = mem_alloc(mut state, 24, false)
+        if tmp != 0 {
+            let _ = sb_pubseekoff(mut state, ver, sb, tmp, off, way, MODE_IN)
+            if fpos_is_invalid(tmp) { err = IOS_FAIL }
+            mem_free(mut state, tmp)
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_seekg_pos(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if ver < 110 {
+        let base = ios_stream_base_of(this)
+        if base != 0 && !ios_fail(ver, base) {
+            let tmp = mem_alloc(mut state, 24, false)
+            if tmp != 0 {
+                let _ = sb_pubseekpos(mut state, ver, ios_rdbuf_get(base), tmp, pos, MODE_IN)
+                if fpos_is_invalid(tmp) { ios_basic_setstate(mut state, ver, base, IOS_FAIL, 0) }
+                mem_free(mut state, tmp)
+            }
+        }
+        return this
+    }
+    let _ = is_clear_eof(mut state, ver, this)
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    if ok {
+        let tmp = mem_alloc(mut state, 24, false)
+        if tmp != 0 {
+            let _ = sb_pubseekpos(mut state, ver, sb, tmp, pos, MODE_IN)
+            if fpos_is_invalid(tmp) { err = IOS_FAIL }
+            mem_free(mut state, tmp)
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_tellg(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if out == 0 { return 0 }
+    wr_fpos_invalid(out)
+    if ver < 110 {
+        let base = ios_stream_base_of(this)
+        if base != 0 && !ios_fail(ver, base) {
+            let _ = sb_pubseekoff(mut state, ver, ios_rdbuf_get(base), out, 0, 1, MODE_IN)
+        }
+        return out
+    }
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    if ok {
+        let _ = sb_pubseekoff(mut state, ver, sb, out, 0, 1, MODE_IN)
+    }
+    is_sentry_end(mut state, ver, base, sb, 0)
+    out
+}
+
+priv fn is_manip_is(mut state: MsvcpStreamsState, this: u64, func: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if this != 0 && func != 0 {
+        return call_guest_va(mut state, func, this, 0, 0, 0, 0, 0, 0, 0) ?? this
+    }
+    this
+}
+
+priv fn is_manip_ios(mut state: MsvcpStreamsState, this: u64, func: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = ios_stream_base_of(this)
+    if base != 0 && func != 0 {
+        let _ = call_guest_va(mut state, func, base, 0, 0, 0, 0, 0, 0, 0)
+    }
+    this
+}
+
+// ---------------------------------------------------------------------------
+// Formatted numeric & nonmember extractors
+// ---------------------------------------------------------------------------
+
+priv fn is_ext_bool(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        let (st, v) = parse_bool_from_sb(mut state, ver, sb, wide, ios_flags_get(ver, base))
+        err = st
+        if dst != 0 && (ver >= 140 || (st & (IOS_FAIL | IOS_BAD)) == 0) {
+            let _ = wr_u8(dst, if v { 1 } else { 0 })
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_ext_i32_inner(mut state: MsvcpStreamsState, ver: u8, sb: u64, wide: bool, flags: i32) -> (i32, i32) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (st, neg, mag, ovf) = parse_int_from_sb(mut state, ver, sb, wide, flags)
+    if (st & IOS_FAIL) != 0 { return (st, 0) }
+    if neg {
+        if ovf || mag > 0x8000_0000u64 { return (st | IOS_FAIL, std.i32.MIN) }
+        if mag == 0x8000_0000u64 { return (st, std.i32.MIN) }
+        return (st, -(mag.to_i32()))
+    }
+    if ovf || mag > 0x7FFF_FFFFu64 { return (st | IOS_FAIL, std.i32.MAX) }
+    (st, mag.to_i32())
+}
+
+priv fn is_ext_short(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        if dst == 0 {
+            err = IOS_FAIL
+        } else {
+            let (st, val) = is_ext_i32_inner(mut state, ver, sb, wide, ios_flags_get(ver, base))
+            let s = st
+            if ver >= 140 && (s & IOS_BAD) == 0 {
+                let narrowed: i32 = if val < -32768 { -32768 } else if val > 32767 { 32767 } else { val }
+                let _ = wr_u16(dst, (narrowed.cast_unsigned() & 0xFFFFu32).to_u16())
+                if narrowed != val { s = s | IOS_FAIL }
+            } else if (s & (IOS_FAIL | IOS_BAD)) == 0 {
+                if val >= -32768 && val <= 32767 {
+                    let _ = wr_u16(dst, (val.cast_unsigned() & 0xFFFFu32).to_u16())
+                } else {
+                    s = s | IOS_FAIL
+                }
+            }
+            err = s
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_ext_long(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        let (st, val) = is_ext_i32_inner(mut state, ver, sb, wide, ios_flags_get(ver, base))
+        err = st
+        if dst != 0 && (ver >= 140 || (st & (IOS_FAIL | IOS_BAD)) == 0) {
+            let _ = wr_i32(dst, val)
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_ext_ulong(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        let (st, neg, mag, ovf) = parse_int_from_sb(mut state, ver, sb, wide, ios_flags_get(ver, base))
+        let s = st
+        let u: u32 = if (s & IOS_FAIL) != 0 {
+            0
+        } else if ovf || mag > 0xFFFF_FFFFu64 {
+            s = s | IOS_FAIL
+            0xFFFF_FFFFu32
+        } else if neg {
+            wrap_sub64(0, mag).to_u32()
+        } else {
+            mag.to_u32()
+        }
+        err = s
+        if dst != 0 && (ver >= 140 || (s & (IOS_FAIL | IOS_BAD)) == 0) {
+            let _ = wr_u32(dst, u)
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_ext_float(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, is_f64: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        let (st, val) = parse_float_from_sb(mut state, ver, sb, wide)
+        err = st
+        if dst != 0 && (ver >= 140 || (st & (IOS_FAIL | IOS_BAD)) == 0) {
+            if is_f64 { let _ = wr_f64(dst, val) } else { let _ = wr_f32(dst, val.to_f32()) }
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn is_ext_ptr(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        let (st, _, mag, ovf) = parse_int_from_sb(mut state, ver, sb, wide, FMT_HEX)
+        let s = if ovf { st | IOS_FAIL } else { st }
+        err = s
+        if dst != 0 && (s & (IOS_FAIL | IOS_BAD)) == 0 {
+            let _ = wr_u64(dst, mag)
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn ext_ws(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let base = ios_stream_base_of(this)
+    if base == 0 { return this }
+    let sb = ios_rdbuf_get(base)
+    if sb == 0 { return this }
+    sb_lock(mut state, ver, sb)
+    let err: i32 = 0
+    if ios_rdstate(ver, base) == IOS_GOOD {
+        loop {
+            let c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = IOS_EOF
+                break
+            }
+            if !is_c_space(c.to_u16()) { break }
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+        }
+    }
+    if err != 0 { ios_basic_setstate(mut state, ver, base, err, 0) }
+    sb_unlock(mut state, ver, sb)
+    this
+}
+
+priv fn ext_char(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok {
+        let c = sb_bump_i32(mut state, ver, sb, wide)
+        if c == CHAR_EOF {
+            err = IOS_EOF | IOS_FAIL
+        } else if dst != 0 {
+            wr_unit(dst, wide, c.to_u16())
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn ext_array(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    let w = wide_width(wide)
+    if ok && dst != 0 {
+        let raw_w = ios_width_get(ver, base)
+        let lim: i64 = if raw_w > 0 { raw_w - 1 } else { SB_LIMIT.cast_signed() }
+        let stored: i64 = 0
+        while stored < lim {
+            let c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = err | IOS_EOF
+                break
+            }
+            if is_c_space(c.to_u16()) { break }
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            wr_unit(dst + stored.cast_unsigned() * w, wide, c.to_u16())
+            stored += 1
+        }
+        wr_unit(dst + stored.cast_unsigned() * w, wide, 0)
+        if stored == 0 { err = err | IOS_FAIL }
+    }
+    if base != 0 { let _ = ios_width_set(ver, base, 0) }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn ext_word(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, dst_str: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    if ok && dst_str != 0 {
+        let raw_w = ios_width_get(ver, base)
+        let lim: i64 = if raw_w > 0 { raw_w } else { SB_LIMIT.cast_signed() }
+        let units: Vec<u16> = Vec.new()
+        let count: i64 = 0
+        while count < lim {
+            let c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = err | IOS_EOF
+                break
+            }
+            if is_c_space(c.to_u16()) { break }
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            units.push(c.to_u16())
+            count += 1
+        }
+        let _ = lstr_assign_vec(mut state, ver, dst_str, units, wide)
+        if count == 0 { err = err | IOS_FAIL }
+    }
+    if base != 0 { let _ = ios_width_set(ver, base, 0) }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn ext_line(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    this: u64,
+    wide: bool,
+    dst_str: u64,
+    delim: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, true)
+    let err: i32 = 0
+    if ok && dst_str != 0 {
+        let units: Vec<u16> = Vec.new()
+        let count: u64 = 0
+        loop {
+            let c = sb_bump_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+                err = err | IOS_EOF
+                break
+            }
+            count += 1
+            if c.to_u16() == delim { break }
+            units.push(c.to_u16())
+        }
+        let _ = lstr_assign_vec(mut state, ver, dst_str, units, wide)
+        if count == 0 { err = err | IOS_FAIL }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn ext_cpx(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool, is_f64: bool, dst: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let (ok, base, sb) = is_sentry_begin(mut state, ver, this, wide, false)
+    let err: i32 = 0
+    let re = 0.0
+    let im = 0.0
+    if ok {
+        let c = sb_peek_i32(mut state, ver, sb, wide)
+        if c == 0x28 {
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            loop {
+                let s = sb_peek_i32(mut state, ver, sb, wide)
+                if s == CHAR_EOF || !is_c_space(s.to_u16()) { break }
+                let _ = sb_bump_i32(mut state, ver, sb, wide)
+            }
+            let (st1, v1) = parse_float_from_sb(mut state, ver, sb, wide)
+            err = err | st1
+            re = v1
+            if (err & IOS_FAIL) == 0 {
+                loop {
+                    let s = sb_peek_i32(mut state, ver, sb, wide)
+                    if s == CHAR_EOF || !is_c_space(s.to_u16()) { break }
+                    let _ = sb_bump_i32(mut state, ver, sb, wide)
+                }
+                let sep = sb_peek_i32(mut state, ver, sb, wide)
+                if sep == 0x2C {
+                    let _ = sb_bump_i32(mut state, ver, sb, wide)
+                    loop {
+                        let s = sb_peek_i32(mut state, ver, sb, wide)
+                        if s == CHAR_EOF || !is_c_space(s.to_u16()) { break }
+                        let _ = sb_bump_i32(mut state, ver, sb, wide)
+                    }
+                    let (st2, v2) = parse_float_from_sb(mut state, ver, sb, wide)
+                    err = err | st2
+                    im = v2
+                    loop {
+                        let s = sb_peek_i32(mut state, ver, sb, wide)
+                        if s == CHAR_EOF || !is_c_space(s.to_u16()) { break }
+                        let _ = sb_bump_i32(mut state, ver, sb, wide)
+                    }
+                    let close = sb_peek_i32(mut state, ver, sb, wide)
+                    if close == 0x29 {
+                        let _ = sb_bump_i32(mut state, ver, sb, wide)
+                    } else {
+                        err = err | IOS_FAIL
+                    }
+                } else if sep == 0x29 {
+                    let _ = sb_bump_i32(mut state, ver, sb, wide)
+                } else {
+                    err = err | IOS_FAIL
+                }
+            }
+        } else {
+            let (st1, v1) = parse_float_from_sb(mut state, ver, sb, wide)
+            err = err | st1
+            re = v1
+        }
+        if dst != 0 && (err & (IOS_FAIL | IOS_BAD)) == 0 {
+            if is_f64 {
+                let _ = wr_f64(dst, re)
+                let _ = wr_f64(dst + 8, im)
+            } else {
+                let _ = wr_f32(dst, re.to_f32())
+                let _ = wr_f32(dst + 4, im.to_f32())
+            }
+        }
+    }
+    is_sentry_end(mut state, ver, base, sb, err)
+    this
+}
+
+priv fn strm_deleting_dtor(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    cls: u8,
+    base: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if base == 0 { return 0 }
+    let off = match cls {
+        1 => is_ios_off(ver)
+        2 => os_ios_off(ver)
+        _ => io_ios_off(ver)
+    }
+    let this = wrap_sub64(base, off)
+    let elem_sz = off + BASIC_IOS_SIZE
+    if (flags & 2) != 0 {
+        let cookie = wrap_sub64(this, 8)
+        let bytes = mem_size(state, cookie)
+        if bytes < 8 { return 0 }
+        let count = rd_u64(cookie) ?? 0
+        if count > (bytes - 8) / elem_sz { return 0 }
+        let i = count
+        while i > 0 {
+            i -= 1
+            ios_dtor(mut state, ver, this + i * elem_sz + off)
+        }
+        mem_free(mut state, cookie)
+        return this
+    }
+    ios_dtor(mut state, ver, base)
+    if (flags & 1) != 0 { mem_free(mut state, this) }
+    this
+}

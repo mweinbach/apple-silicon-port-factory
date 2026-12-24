@@ -1269,3 +1269,151 @@ test "legacy basic_stringbuf preserves VC60 136B and VC80/90 128B layout canarie
         }
     }
 }
+
+/// Host hooks simulating `port-runner`'s `.Busy` re-entrancy path: while
+/// `strstreambuf::overflow` invokes guest `allocate` or `release`, `str()` is
+/// dispatched via `try_dispatch_msvcp_stateless` without borrowing `MsvcpState`.
+/// Control block layout (guest page `ctrl`):
+/// `[0] = pool_base (3 * 50 B)`, `[8] = take_token`, `[16] = stream_va`,
+/// `[24] = owner`, `[32] = allocated`, `[40] = freed`, `[48] = transfer`,
+/// `[56..88) = released[4]`.
+priv const MOCK_FN_XFER_ALLOC: u64 = 0x0000_0000_0000_2010
+priv const MOCK_FN_XFER_FREE: u64 = 0x0000_0000_0000_2020
+
+priv layer StrTransferHooks(ctrl: u64): MsvcpHostHooks needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_exception_record() -> u64 { 0u64 }
+    fn uncaught_exceptions() -> u32 { 0u32 }
+    fn resolve_image_base(_va: u64) -> u64 { 0u64 }
+    fn call_guest(fn_va: u64, rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { CallbackError } {
+        if fn_va == MOCK_FN_XFER_ALLOC {
+            let alloc_cnt = port_guest_mem.GuestMemSys.rd_u64(ctrl + 32)
+            let expected: u64 = if alloc_cnt != 0 { 48u64 } else { 32u64 }
+            if alloc_cnt >= 3u64 || rcx != expected {
+                return 0u64
+            }
+            if port_guest_mem.GuestMemSys.rd_u64(ctrl + 48) == 1u64 {
+                let tok = port_guest_mem.GuestMemSys.rd_u64(ctrl + 8)
+                let stream = port_guest_mem.GuestMemSys.rd_u64(ctrl + 16)
+                if try_dispatch_msvcp_stateless(tok, stream, 0, 0) is .Some(owned) {
+                    port_guest_mem.GuestMemSys.wr_u64(ctrl + 24, owned)
+                } else {
+                    fail .Fault { code: 125u64 }
+                }
+            }
+            let p = port_guest_mem.GuestMemSys.rd_u64(ctrl + 0) + (alloc_cnt * 50u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, alloc_cnt + 1u64)
+            for k in 0u64..50u64 {
+                port_guest_mem.GuestMemSys.wr_u8(p + k, 0xDEu8)
+            }
+            return p + 1u64
+        }
+        if fn_va == MOCK_FN_XFER_FREE {
+            if port_guest_mem.GuestMemSys.rd_u64(ctrl + 48) == 2u64 {
+                let tok = port_guest_mem.GuestMemSys.rd_u64(ctrl + 8)
+                let stream = port_guest_mem.GuestMemSys.rd_u64(ctrl + 16)
+                if try_dispatch_msvcp_stateless(tok, stream, 0, 0) is .Some(owned) {
+                    port_guest_mem.GuestMemSys.wr_u64(ctrl + 24, owned)
+                } else {
+                    fail .Fault { code: 125u64 }
+                }
+            }
+            let freed = port_guest_mem.GuestMemSys.rd_u64(ctrl + 40)
+            if freed < 4u64 {
+                port_guest_mem.GuestMemSys.wr_u64(ctrl + 56u64 + freed * 8u64, rcx)
+                port_guest_mem.GuestMemSys.wr_u64(ctrl + 40, freed + 1u64)
+            }
+            return 0u64
+        }
+        fail .Unavailable
+    }
+}
+
+test "unaligned strstreambuf re-entrant str during allocate and release (msvcp80 and msvcp90)" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        MsvcpCallbackRunner.Unavailable,
+        ThreadSpawnHook.Unsupported,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        let ctrl = page + 0u64
+        let pool = page + 128u64
+        let raw = page + 512u64
+        let seq = page + 1024u64
+        for i in 0u64..32u64 {
+            port_guest_mem.GuestMemSys.wr_u8(seq + i, 0x80u8)
+        }
+
+        let sb = r#"?$basic_streambuf@DU?$char_traits@D@std@@@std@@"#
+        let dlls: [str; 2] = ["msvcp80.dll", "msvcp90.dll"]
+        for di in 0u64..2u64 {
+            let dll = dlls[di]
+            let .Ok(.FnPtr(take_tok)) = (try reg.resolve_name(dll, "?str@strstreambuf@std@@QEAAPEADXZ")) else {
+                assert false
+                return
+            }
+            let _ = guest_zero(ctrl, 96u64)
+            for k in 0u64..162u64 {
+                port_guest_mem.GuestMemSys.wr_u8(raw + k, 0x55u8)
+            }
+            let stream = raw + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 0, pool)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 8, take_tok)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 16, stream)
+
+            provide { StrTransferHooks(ctrl) } {
+                provide { TaskSpawnHook.Inline } {
+                assert call_reg_fn(mut st, reg, dll, "??0strstreambuf@std@@QEAA@P6APEAX_K@ZP6AXPEAX@Z@Z", stream, MOCK_FN_XFER_ALLOC, MOCK_FN_XFER_FREE, 0, 0, 0).0 == .Return(stream)
+                assert call_reg_fn(mut st, reg, dll, "?sputn@${sb}QEAA_JPEBD_J@Z", stream, seq, 32, 0, 0, 0).0 == .Return(32)
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 1u64
+
+                // Transfer 1: allocate() calls str() re-entrantly; discard pool[1]+1 and keep pool[0]+1 frozen.
+                port_guest_mem.GuestMemSys.wr_u64(ctrl + 48, 1u64)
+                assert call_reg_fn(mut st, reg, dll, "?sputc@${sb}QEAAHD@Z", stream, 0x21u64, 0, 0, 0, 0).0 == .Return(0xFFFF_FFFFu64)
+                assert call_reg_fn(mut st, reg, dll, "?pcount@strstreambuf@std@@QEBA_JXZ", stream, 0, 0, 0, 0, 0).0 == .Return(32)
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 2u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) == pool + 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 40) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 56) == pool + 51u64
+                for i in 0u64..32u64 {
+                    assert port_guest_mem.GuestMemSys.rd_u8(pool + 1u64 + i) == 0x80u8
+                }
+                assert port_guest_mem.GuestMemSys.rd_u8(pool + 33u64) == 0xDEu8
+
+                // Transfer 2: thaw, then release(pool[0]+1) calls str() re-entrantly; freeze pool[2]+1 without writing '?'.
+                let _ = call_reg_fn(mut st, reg, dll, "?freeze@strstreambuf@std@@QEAAX_N@Z", stream, 0, 0, 0, 0, 0)
+                port_guest_mem.GuestMemSys.wr_u64(ctrl + 48, 2u64)
+                assert call_reg_fn(mut st, reg, dll, "?sputc@${sb}QEAAHD@Z", stream, 0x3Fu64, 0, 0, 0, 0).0 == .Return(0xFFFF_FFFFu64)
+                assert call_reg_fn(mut st, reg, dll, "?pcount@strstreambuf@std@@QEBA_JXZ", stream, 0, 0, 0, 0, 0).0 == .Return(32)
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 3u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) == pool + 101u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 40) == 2u64
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 64) == pool + 1u64
+
+                // Destructor must not release the frozen pool[2]+1 allocation or overrun 160 B.
+                port_guest_mem.GuestMemSys.wr_u64(ctrl + 48, 0u64)
+                let _ = call_reg_fn(mut st, reg, dll, "??1strstreambuf@std@@UEAA@XZ", stream, 0, 0, 0, 0, 0)
+                assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 40) == 2u64
+                for i in 0u64..32u64 {
+                    assert port_guest_mem.GuestMemSys.rd_u8(pool + 101u64 + i) == 0x80u8
+                }
+                assert port_guest_mem.GuestMemSys.rd_u8(pool + 133u64) == 0xDEu8
+                assert port_guest_mem.GuestMemSys.rd_u8(raw + 0u64) == 0x55u8
+                assert port_guest_mem.GuestMemSys.rd_u8(raw + 161u64) == 0x55u8
+                }
+            }
+        }
+    }
+}

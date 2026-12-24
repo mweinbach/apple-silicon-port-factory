@@ -1,0 +1,823 @@
+// Adapted from Wine 12.0-rc2 dlls/msvcp60/ios.c and dlls/msvcp90/{ios.c,msvcp90.h,misc.c}.
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
+namespace win32_msvcp_streams
+
+// ---------------------------------------------------------------------------
+// `basic_streambuf` layout and versioned virtual slot table
+// ---------------------------------------------------------------------------
+
+priv const SB_GFIRST: u64 = 8
+priv const SB_PFIRST: u64 = 16
+priv const SB_IGFIRST: u64 = 24
+priv const SB_IPFIRST: u64 = 32
+priv const SB_GNEXT: u64 = 40
+priv const SB_PNEXT: u64 = 48
+priv const SB_IGNEXT: u64 = 56
+priv const SB_IPNEXT: u64 = 64
+priv const SB_GCOUNT: u64 = 72
+priv const SB_PCOUNT: u64 = 76
+priv const SB_IGCOUNT: u64 = 80
+priv const SB_IPCOUNT: u64 = 88
+priv const SB_PLOCALE: u64 = 96
+
+/// Logical virtual slot IDs for `basic_streambuf` (version-independent).
+priv const VSL_DTOR: u8 = 0
+priv const VSL_LOCK: u8 = 1
+priv const VSL_UNLOCK: u8 = 2
+priv const VSL_OVERFLOW: u8 = 3
+priv const VSL_PBACKFAIL: u8 = 4
+priv const VSL_SHOWMANYC: u8 = 5
+priv const VSL_UNDERFLOW: u8 = 6
+priv const VSL_UFLOW: u8 = 7
+priv const VSL_XSGETN: u8 = 8
+priv const VSL_XSGETN_S: u8 = 9
+priv const VSL_XSPUTN: u8 = 10
+priv const VSL_SEEKOFF: u8 = 11
+priv const VSL_SEEKPOS: u8 = 12
+priv const VSL_SETBUF: u8 = 13
+priv const VSL_SYNC: u8 = 14
+priv const VSL_IMBUE: u8 = 15
+
+priv fn sb_has_mutex(ver: u8) -> bool { ver >= 80 && ver <= 100 }
+priv fn sb_cells_off(ver: u8) -> u64 { if sb_has_mutex(ver) { 8 } else { 0 } }
+priv fn sb_size(ver: u8) -> u64 { if sb_has_mutex(ver) { 112 } else { 104 } }
+
+priv fn sb_vslot_index(ver: u8, vsl: u8) -> Option<u32> {
+    if ver == 60 {
+        match vsl {
+            0 => .Some(0)
+            3 => .Some(1)
+            4 => .Some(2)
+            5 => .Some(3)
+            6 => .Some(4)
+            7 => .Some(5)
+            8 => .Some(6)
+            10 => .Some(7)
+            11 => .Some(8)
+            12 => .Some(9)
+            13 => .Some(10)
+            14 => .Some(11)
+            15 => .Some(12)
+            _ => .None
+        }
+    } else if ver <= 90 {
+        match vsl {
+            0 => .Some(0)
+            3 => .Some(1)
+            4 => .Some(2)
+            5 => .Some(3)
+            6 => .Some(4)
+            7 => .Some(5)
+            8 => .Some(6)
+            9 => .Some(7)
+            10 => .Some(8)
+            11 => .Some(9)
+            12 => .Some(10)
+            13 => .Some(11)
+            14 => .Some(12)
+            15 => .Some(13)
+            _ => .None
+        }
+    } else {
+        match vsl {
+            0 => .Some(0)
+            1 => .Some(1)
+            2 => .Some(2)
+            3 => .Some(3)
+            4 => .Some(4)
+            5 => .Some(5)
+            6 => .Some(6)
+            7 => .Some(7)
+            8 => .Some(8)
+            10 => .Some(9)
+            11 => .Some(10)
+            12 => .Some(11)
+            13 => .Some(12)
+            14 => .Some(13)
+            15 => .Some(14)
+            _ => .None
+        }
+    }
+}
+
+priv fn sb_vslot_from_idx(ver: u8, idx: u32) -> u8 {
+    if ver == 60 {
+        match idx {
+            0 => VSL_DTOR
+            1 => VSL_OVERFLOW
+            2 => VSL_PBACKFAIL
+            3 => VSL_SHOWMANYC
+            4 => VSL_UNDERFLOW
+            5 => VSL_UFLOW
+            6 => VSL_XSGETN
+            7 => VSL_XSPUTN
+            8 => VSL_SEEKOFF
+            9 => VSL_SEEKPOS
+            10 => VSL_SETBUF
+            11 => VSL_SYNC
+            _ => VSL_IMBUE
+        }
+    } else if ver <= 90 {
+        match idx {
+            0 => VSL_DTOR
+            1 => VSL_OVERFLOW
+            2 => VSL_PBACKFAIL
+            3 => VSL_SHOWMANYC
+            4 => VSL_UNDERFLOW
+            5 => VSL_UFLOW
+            6 => VSL_XSGETN
+            7 => VSL_XSGETN_S
+            8 => VSL_XSPUTN
+            9 => VSL_SEEKOFF
+            10 => VSL_SEEKPOS
+            11 => VSL_SETBUF
+            12 => VSL_SYNC
+            _ => VSL_IMBUE
+        }
+    } else {
+        match idx {
+            0 => VSL_DTOR
+            1 => VSL_LOCK
+            2 => VSL_UNLOCK
+            3 => VSL_OVERFLOW
+            4 => VSL_PBACKFAIL
+            5 => VSL_SHOWMANYC
+            6 => VSL_UNDERFLOW
+            7 => VSL_UFLOW
+            8 => VSL_XSGETN
+            9 => VSL_XSPUTN
+            10 => VSL_SEEKOFF
+            11 => VSL_SEEKPOS
+            12 => VSL_SETBUF
+            13 => VSL_SYNC
+            _ => VSL_IMBUE
+        }
+    }
+}
+
+priv fn sb_vcall(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    vsl: u8,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return .None }
+    let .Some(slot) = sb_vslot_index(ver, vsl) else { return .None }
+    let vt = rd_u64(buf) ?? 0
+    if vt == 0 { return .None }
+    let fn_va = rd_u64(vt + slot.to_u64() * 8) ?? 0
+    if fn_va == 0 { return .None }
+    call_guest_va(mut state, fn_va, buf, a1, a2, a3, a4, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Direct pointer-cell accessors
+// ---------------------------------------------------------------------------
+
+priv fn sb_init_empty(ver: u8, buf: u64) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let c = buf + sb_cells_off(ver)
+    let _ = wr_u64(c + SB_GFIRST, 0)
+    let _ = wr_u64(c + SB_PFIRST, 0)
+    let _ = wr_u64(c + SB_IGFIRST, c + SB_GFIRST)
+    let _ = wr_u64(c + SB_IPFIRST, c + SB_PFIRST)
+    let _ = wr_u64(c + SB_GNEXT, 0)
+    let _ = wr_u64(c + SB_PNEXT, 0)
+    let _ = wr_u64(c + SB_IGNEXT, c + SB_GNEXT)
+    let _ = wr_u64(c + SB_IPNEXT, c + SB_PNEXT)
+    let _ = wr_i32(c + SB_GCOUNT, 0)
+    let _ = wr_i32(c + SB_PCOUNT, 0)
+    let _ = wr_u64(c + SB_IGCOUNT, c + SB_GCOUNT)
+    let _ = wr_u64(c + SB_IPCOUNT, c + SB_PCOUNT)
+}
+
+priv fn sb_init_ptrs(
+    ver: u8,
+    buf: u64,
+    gf: u64,
+    gn: u64,
+    gc: u64,
+    pf: u64,
+    pn: u64,
+    pc: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let c = buf + sb_cells_off(ver)
+    let _ = wr_u64(c + SB_IGFIRST, gf)
+    let _ = wr_u64(c + SB_IGNEXT, gn)
+    let _ = wr_u64(c + SB_IGCOUNT, gc)
+    let _ = wr_u64(c + SB_IPFIRST, pf)
+    let _ = wr_u64(c + SB_IPNEXT, pn)
+    let _ = wr_u64(c + SB_IPCOUNT, pc)
+}
+
+priv fn sb_eback(ver: u8, buf: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let p = rd_u64(buf + sb_cells_off(ver) + SB_IGFIRST) ?? 0
+    if p == 0 { 0 } else { rd_u64(p) ?? 0 }
+}
+
+priv fn sb_gptr(ver: u8, buf: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let p = rd_u64(buf + sb_cells_off(ver) + SB_IGNEXT) ?? 0
+    if p == 0 { 0 } else { rd_u64(p) ?? 0 }
+}
+
+priv fn sb_gcount(ver: u8, buf: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let p = rd_u64(buf + sb_cells_off(ver) + SB_IGCOUNT) ?? 0
+    if p == 0 { 0 } else { rd_i32(p) ?? 0 }
+}
+
+priv fn sb_egptr(ver: u8, buf: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let gp = sb_gptr(ver, buf)
+    let gc = sb_gcount(ver, buf)
+    let w = wide_width(wide)
+    wrap_add64(gp, (gc.to_i64() * w.cast_signed()).cast_unsigned())
+}
+
+priv fn sb_pbase(ver: u8, buf: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let p = rd_u64(buf + sb_cells_off(ver) + SB_IPFIRST) ?? 0
+    if p == 0 { 0 } else { rd_u64(p) ?? 0 }
+}
+
+priv fn sb_pptr(ver: u8, buf: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let p = rd_u64(buf + sb_cells_off(ver) + SB_IPNEXT) ?? 0
+    if p == 0 { 0 } else { rd_u64(p) ?? 0 }
+}
+
+priv fn sb_pcount(ver: u8, buf: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let p = rd_u64(buf + sb_cells_off(ver) + SB_IPCOUNT) ?? 0
+    if p == 0 { 0 } else { rd_i32(p) ?? 0 }
+}
+
+priv fn sb_epptr(ver: u8, buf: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let pp = sb_pptr(ver, buf)
+    let pc = sb_pcount(ver, buf)
+    let w = wide_width(wide)
+    wrap_add64(pp, (pc.to_i64() * w.cast_signed()).cast_unsigned())
+}
+
+priv fn sb_setg(ver: u8, buf: u64, wide: bool, first: u64, next: u64, last: u64) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let c = buf + sb_cells_off(ver)
+    let igf = rd_u64(c + SB_IGFIRST) ?? 0
+    let ign = rd_u64(c + SB_IGNEXT) ?? 0
+    let igc = rd_u64(c + SB_IGCOUNT) ?? 0
+    if igf != 0 { let _ = wr_u64(igf, first) }
+    if ign != 0 { let _ = wr_u64(ign, next) }
+    if igc != 0 {
+        let diff = wrap_sub64(last, next).cast_signed() / wide_width(wide).cast_signed()
+        let _ = wr_i32(igc, diff.to_i32())
+    }
+}
+
+priv fn sb_setp(ver: u8, buf: u64, wide: bool, first: u64, next: u64, last: u64) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let c = buf + sb_cells_off(ver)
+    let ipf = rd_u64(c + SB_IPFIRST) ?? 0
+    let ipn = rd_u64(c + SB_IPNEXT) ?? 0
+    let ipc = rd_u64(c + SB_IPCOUNT) ?? 0
+    if ipf != 0 { let _ = wr_u64(ipf, first) }
+    if ipn != 0 { let _ = wr_u64(ipn, next) }
+    if ipc != 0 {
+        let diff = wrap_sub64(last, next).cast_signed() / wide_width(wide).cast_signed()
+        let _ = wr_i32(ipc, diff.to_i32())
+    }
+}
+
+priv fn sb_gnavail(ver: u8, buf: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if sb_gptr(ver, buf) == 0 { return 0 }
+    let c = sb_gcount(ver, buf)
+    if c < 0 { 0 } else { c.to_i64() }
+}
+
+priv fn sb_pnavail(ver: u8, buf: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if sb_pptr(ver, buf) == 0 { return 0 }
+    let c = sb_pcount(ver, buf)
+    if c < 0 { 0 } else { c.to_i64() }
+}
+
+priv fn sb_gbump(ver: u8, buf: u64, wide: bool, off: i32) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let c = buf + sb_cells_off(ver)
+    let ign = rd_u64(c + SB_IGNEXT) ?? 0
+    let igc = rd_u64(c + SB_IGCOUNT) ?? 0
+    if ign != 0 {
+        let cur = rd_u64(ign) ?? 0
+        let _ = wr_u64(ign, wrap_add64(cur, (off.to_i64() * wide_width(wide).cast_signed()).cast_unsigned()))
+    }
+    if igc != 0 {
+        let cur = rd_i32(igc) ?? 0
+        let _ = wr_i32(igc, wrap_sub_i32(cur, off))
+    }
+}
+
+priv fn sb_pbump(ver: u8, buf: u64, wide: bool, off: i32) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let c = buf + sb_cells_off(ver)
+    let ipn = rd_u64(c + SB_IPNEXT) ?? 0
+    let ipc = rd_u64(c + SB_IPCOUNT) ?? 0
+    if ipn != 0 {
+        let cur = rd_u64(ipn) ?? 0
+        let _ = wr_u64(ipn, wrap_add64(cur, (off.to_i64() * wide_width(wide).cast_signed()).cast_unsigned()))
+    }
+    if ipc != 0 {
+        let cur = rd_i32(ipc) ?? 0
+        let _ = wr_i32(ipc, wrap_sub_i32(cur, off))
+    }
+}
+
+priv fn sb_gndec(ver: u8, buf: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sb_gbump(ver, buf, wide, -1)
+    sb_gptr(ver, buf)
+}
+
+priv fn sb_gninc(ver: u8, buf: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let old = sb_gptr(ver, buf)
+    sb_gbump(ver, buf, wide, 1)
+    old
+}
+
+priv fn sb_gnpreinc(ver: u8, buf: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sb_gbump(ver, buf, wide, 1)
+    sb_gptr(ver, buf)
+}
+
+priv fn sb_pninc(ver: u8, buf: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let old = sb_pptr(ver, buf)
+    sb_pbump(ver, buf, wide, 1)
+    old
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle, mutexes (VC80..100), locale, and virtual/public operations
+// ---------------------------------------------------------------------------
+
+priv fn sb_alloc_mutex(mut state: MsvcpStreamsState) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let va = mem_alloc(mut state, win32_rt_base.CRITSEC_SIZE, true)
+    if va == 0 { return 0 }
+    match (try win32_rt_base.CritSec.init(va, 0)) {
+        .Ok(cs) => {
+            let _ = state.sb_mutexes.insert(va, cs)
+            va
+        }
+        .Err(_) => {
+            mem_free(mut state, va)
+            0
+        }
+    }
+}
+
+priv fn sb_mtx_lock(mut state: MsvcpStreamsState, buf: u64) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let mva = rd_u64(buf + 8) ?? 0
+    if mva == 0 { return }
+    if state.sb_mutexes.lookup(mva) is .Some(cs) {
+        let _ = (try cs.enter()).is_ok()
+    }
+}
+
+priv fn sb_mtx_unlock(mut state: MsvcpStreamsState, buf: u64) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return }
+    let mva = rd_u64(buf + 8) ?? 0
+    if mva == 0 { return }
+    if state.sb_mutexes.lookup(mva) is .Some(cs) {
+        let _ = (try cs.leave()).is_ok()
+    }
+}
+
+priv fn sb_lock(mut state: MsvcpStreamsState, ver: u8, buf: u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if ver >= 100 {
+        let _ = sb_vcall(mut state, ver, buf, VSL_LOCK, 0, 0, 0, 0)
+    } else if ver >= 80 {
+        sb_mtx_lock(mut state, buf)
+    }
+}
+
+priv fn sb_unlock(mut state: MsvcpStreamsState, ver: u8, buf: u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if ver >= 100 {
+        let _ = sb_vcall(mut state, ver, buf, VSL_UNLOCK, 0, 0, 0, 0)
+    } else if ver >= 80 {
+        sb_mtx_unlock(mut state, buf)
+    }
+}
+
+priv fn sb_ctor(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    k: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return 0 }
+    let _ = wr_u64(buf, state.slab.vt_sb[ver_idx(ver) * 3 + k.to_u64()])
+    if sb_has_mutex(ver) {
+        let mva = sb_alloc_mutex(mut state)
+        let _ = wr_u64(buf + 8, mva)
+    }
+    sb_init_empty(ver, buf)
+    let lp = loc_alloc_cell(mut state, ver)
+    if ver != 60 && lp == 0 {
+        record_bad_alloc(mut state, ver)
+        return 0
+    }
+    let _ = wr_u64(buf + sb_cells_off(ver) + SB_PLOCALE, lp)
+    buf
+}
+
+priv fn sb_uninit(state: MsvcpStreamsState, ver: u8, buf: u64, k: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0 { return 0 }
+    let _ = wr_u64(buf, state.slab.vt_sb[ver_idx(ver) * 3 + k.to_u64()])
+    buf
+}
+
+priv fn sb_copy_cells(ver: u8, dst: u64, src: u64) needs { port_guest_mem.GuestMemSys } {
+    let sc = src + sb_cells_off(ver)
+    let dc = dst + sb_cells_off(ver)
+    let _ = wr_u64(dc + SB_GFIRST, rd_u64(sc + SB_GFIRST) ?? 0)
+    let _ = wr_u64(dc + SB_PFIRST, rd_u64(sc + SB_PFIRST) ?? 0)
+    let _ = wr_u64(dc + SB_GNEXT, rd_u64(sc + SB_GNEXT) ?? 0)
+    let _ = wr_u64(dc + SB_PNEXT, rd_u64(sc + SB_PNEXT) ?? 0)
+    let _ = wr_i32(dc + SB_GCOUNT, rd_i32(sc + SB_GCOUNT) ?? 0)
+    let _ = wr_i32(dc + SB_PCOUNT, rd_i32(sc + SB_PCOUNT) ?? 0)
+    let igf = rd_u64(sc + SB_IGFIRST) ?? 0
+    let ign = rd_u64(sc + SB_IGNEXT) ?? 0
+    let igc = rd_u64(sc + SB_IGCOUNT) ?? 0
+    let ipf = rd_u64(sc + SB_IPFIRST) ?? 0
+    let ipn = rd_u64(sc + SB_IPNEXT) ?? 0
+    let ipc = rd_u64(sc + SB_IPCOUNT) ?? 0
+    let _ = wr_u64(dc + SB_IGFIRST, if igf == sc + SB_GFIRST { dc + SB_GFIRST } else { igf })
+    let _ = wr_u64(dc + SB_IGNEXT, if ign == sc + SB_GNEXT { dc + SB_GNEXT } else { ign })
+    let _ = wr_u64(dc + SB_IGCOUNT, if igc == sc + SB_GCOUNT { dc + SB_GCOUNT } else { igc })
+    let _ = wr_u64(dc + SB_IPFIRST, if ipf == sc + SB_PFIRST { dc + SB_PFIRST } else { ipf })
+    let _ = wr_u64(dc + SB_IPNEXT, if ipn == sc + SB_PNEXT { dc + SB_PNEXT } else { ipn })
+    let _ = wr_u64(dc + SB_IPCOUNT, if ipc == sc + SB_PCOUNT { dc + SB_PCOUNT } else { ipc })
+}
+
+priv fn sb_copy_ctor(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    rhs: u64,
+    k: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if sb_ctor(mut state, ver, buf, k) == 0 { return 0 }
+    if rhs != 0 && rhs != buf {
+        sb_copy_cells(ver, buf, rhs)
+        let (la, lb) = loc_read_raw(ver, rhs + sb_cells_off(ver) + SB_PLOCALE)
+        let df = buf + sb_cells_off(ver) + SB_PLOCALE
+        if ver == 60 {
+            let _ = wr_u64(df, la)
+        } else {
+            let lp = rd_u64(df) ?? 0
+            if lp != 0 {
+                let _ = wr_u64(lp, la)
+                if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
+            }
+        }
+    }
+    buf
+}
+
+priv fn sb_copy_assign(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    rhs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 || rhs == 0 || buf == rhs { return buf }
+    sb_copy_cells(ver, buf, rhs)
+    let (la, lb) = loc_read_raw(ver, rhs + sb_cells_off(ver) + SB_PLOCALE)
+    let df = buf + sb_cells_off(ver) + SB_PLOCALE
+    if ver == 60 {
+        let _ = wr_u64(df, la)
+    } else {
+        let lp = rd_u64(df) ?? 0
+        if lp == 0 {
+            lp = loc_alloc_cell(mut state, ver)
+            let _ = wr_u64(df, lp)
+        }
+        if lp != 0 {
+            let _ = wr_u64(lp, la)
+            if ver >= 140 { let _ = wr_u64(lp + 8, lb) }
+        }
+    }
+    buf
+}
+
+priv fn sb_swap(mut state: MsvcpStreamsState, ver: u8, a: u64, b: u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if a == 0 || b == 0 || a == b { return }
+    let tmp = mem_alloc(mut state, sb_size(ver), true)
+    if tmp == 0 { return }
+    let _ = sb_copy_assign(mut state, ver, tmp, a)
+    let _ = sb_copy_assign(mut state, ver, a, b)
+    let _ = sb_copy_assign(mut state, ver, b, tmp)
+    loc_free_field(mut state, ver, tmp + sb_cells_off(ver) + SB_PLOCALE)
+    mem_free(mut state, tmp)
+}
+
+priv fn sb_dtor(mut state: MsvcpStreamsState, ver: u8, buf: u64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return }
+    loc_free_field(mut state, ver, buf + sb_cells_off(ver) + SB_PLOCALE)
+    if sb_has_mutex(ver) {
+        let mva = rd_u64(buf + 8) ?? 0
+        if mva != 0 {
+            let _ = wr_u64(buf + 8, 0)
+            if state.sb_mutexes.remove(mva) is .Some(cs) {
+                let _ = (try cs.delete()).is_ok()
+            }
+            mem_free(mut state, mva)
+        }
+    }
+}
+
+priv fn sb_getloc(ver: u8, buf: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out == 0 { return 0 }
+    if buf == 0 {
+        let _ = wr_u64(out, 0)
+        if ver >= 140 { let _ = wr_u64(out + 8, 0) }
+        return out
+    }
+    loc_copy_out(ver, buf + sb_cells_off(ver) + SB_PLOCALE, out)
+    out
+}
+
+priv fn sb_pubimbue(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    out: u64,
+    loc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if out == 0 { return 0 }
+    let _ = sb_getloc(ver, buf, out)
+    if buf != 0 && loc != 0 {
+        let _ = sb_vcall(mut state, ver, buf, VSL_IMBUE, loc, 0, 0, 0)
+        if !loc_assign_from_ptr(mut state, ver, buf + sb_cells_off(ver) + SB_PLOCALE, loc) {
+            record_bad_alloc(mut state, ver)
+        }
+    }
+    out
+}
+
+priv fn sb_pubsetbuf(mut state: MsvcpStreamsState, ver: u8, buf: u64, p: u64, n: i64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    sb_vcall(mut state, ver, buf, VSL_SETBUF, p, n.cast_unsigned(), 0, 0) ?? 0
+}
+
+priv fn sb_pubsync(mut state: MsvcpStreamsState, ver: u8, buf: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let r = sb_vcall(mut state, ver, buf, VSL_SYNC, 0, 0, 0, 0) ?? 0xFFFF_FFFFu64
+    (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn sb_pubseekoff(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    out: u64,
+    off: i64,
+    way: i32,
+    mode: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if out == 0 { return 0 }
+    wr_fpos_invalid(out)
+    sb_vcall(mut state, ver, buf, VSL_SEEKOFF, out, off.cast_unsigned(), way.to_i64().cast_unsigned(), mode.to_i64().cast_unsigned()) ?? out
+}
+
+priv fn sb_pubseekpos(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    out: u64,
+    pos: u64,
+    mode: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if out == 0 { return 0 }
+    wr_fpos_invalid(out)
+    sb_vcall(mut state, ver, buf, VSL_SEEKPOS, out, pos, mode.to_i64().cast_unsigned(), 0) ?? out
+}
+
+priv fn sb_sgetc(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return if wide { 0xFFFF } else { CHAR_EOF } }
+    if sb_gnavail(ver, buf) > 0 {
+        let gp = sb_gptr(ver, buf)
+        return rd_unit(gp, wide).to_i32()
+    }
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    let r = sb_vcall(mut state, ver, buf, VSL_UNDERFLOW, 0, 0, 0, 0) ?? eof
+    if wide { (r & 0xFFFFu64).to_i32() } else { (r & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+}
+
+priv fn sb_sbumpc(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return if wide { 0xFFFF } else { CHAR_EOF } }
+    if sb_gnavail(ver, buf) > 0 {
+        let p = sb_gninc(ver, buf, wide)
+        return rd_unit(p, wide).to_i32()
+    }
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    let r = sb_vcall(mut state, ver, buf, VSL_UFLOW, 0, 0, 0, 0) ?? eof
+    if wide { (r & 0xFFFFu64).to_i32() } else { (r & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+}
+
+priv fn sb_stossc(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if sb_gnavail(ver, buf) > 0 {
+        sb_gbump(ver, buf, wide, 1)
+    } else {
+        let _ = sb_vcall(mut state, ver, buf, VSL_UFLOW, 0, 0, 0, 0)
+    }
+}
+
+priv fn sb_sputbackc(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool, ch: u16) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return if wide { 0xFFFF } else { CHAR_EOF } }
+    let gp = sb_gptr(ver, buf)
+    let eb = sb_eback(ver, buf)
+    let w = wide_width(wide)
+    if gp != 0 && eb < gp && rd_unit(wrap_sub64(gp, w), wide) == ch {
+        let _ = sb_gndec(ver, buf, wide)
+        return ch.to_i32()
+    }
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    let r = sb_vcall(mut state, ver, buf, VSL_PBACKFAIL, ch.to_u64(), 0, 0, 0) ?? eof
+    if wide { (r & 0xFFFFu64).to_i32() } else { (r & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+}
+
+priv fn sb_sungetc(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return if wide { 0xFFFF } else { CHAR_EOF } }
+    let gp = sb_gptr(ver, buf)
+    let eb = sb_eback(ver, buf)
+    if gp != 0 && eb < gp {
+        let p = sb_gndec(ver, buf, wide)
+        return rd_unit(p, wide).to_i32()
+    }
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    let r = sb_vcall(mut state, ver, buf, VSL_PBACKFAIL, eof, 0, 0, 0) ?? eof
+    if wide { (r & 0xFFFFu64).to_i32() } else { (r & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+}
+
+priv fn sb_sputc(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool, ch: u16) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return if wide { 0xFFFF } else { CHAR_EOF } }
+    if sb_pnavail(ver, buf) > 0 {
+        let p = sb_pninc(ver, buf, wide)
+        wr_unit(p, wide, ch)
+        return ch.to_i32()
+    }
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    let r = sb_vcall(mut state, ver, buf, VSL_OVERFLOW, ch.to_u64(), 0, 0, 0) ?? eof
+    if wide { (r & 0xFFFFu64).to_i32() } else { (r & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+}
+
+priv fn sb_sputn(mut state: MsvcpStreamsState, ver: u8, buf: u64, src: u64, count: i64) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 || count <= 0 { return 0 }
+    (sb_vcall(mut state, ver, buf, VSL_XSPUTN, src, count.cast_unsigned(), 0, 0) ?? 0).cast_signed()
+}
+
+priv fn sb_sgetn_s(mut state: MsvcpStreamsState, ver: u8, buf: u64, dst: u64, cap: u64, count: i64) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 || count <= 0 { return 0 }
+    if ver == 80 || ver == 90 {
+        return (sb_vcall(mut state, ver, buf, VSL_XSGETN_S, dst, cap, count.cast_unsigned(), 0) ?? 0).cast_signed()
+    }
+    (sb_vcall(mut state, ver, buf, VSL_XSGETN, dst, count.cast_unsigned(), 0, 0) ?? 0).cast_signed()
+}
+
+priv fn sb_in_avail(mut state: MsvcpStreamsState, ver: u8, buf: u64) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let a = sb_gnavail(ver, buf)
+    if a > 0 { return a }
+    let r = sb_vcall(mut state, ver, buf, VSL_SHOWMANYC, 0, 0, 0, 0) ?? 0
+    if ver == 60 { (r & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64() } else { r.cast_signed() }
+}
+
+// ---------------------------------------------------------------------------
+// Default virtual methods on `basic_streambuf`
+// ---------------------------------------------------------------------------
+
+priv fn sb_uflow_v(mut state: MsvcpStreamsState, ver: u8, buf: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    let r = sb_vcall(mut state, ver, buf, VSL_UNDERFLOW, 0, 0, 0, 0) ?? eof
+    let v = if wide { (r & 0xFFFFu64).to_i32() } else { (r & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+    let eof_i = if wide { 0xFFFF } else { CHAR_EOF }
+    if v == eof_i { return eof_i }
+    if sb_gnavail(ver, buf) > 0 {
+        let _ = sb_gninc(ver, buf, wide)
+    }
+    v
+}
+
+priv fn sb_xsgetn_impl(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    wide: bool,
+    dst: u64,
+    cap: u64,
+    count: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 || dst == 0 || count <= 0 { return 0 }
+    let want: u64 = count.cast_unsigned()
+    let lim: u64 = if want < cap { want } else { cap }
+    let w = wide_width(wide)
+    let copied: u64 = 0
+    let eof_i = if wide { 0xFFFF } else { CHAR_EOF }
+    while copied < lim {
+        let rem = lim - copied
+        let avail = sb_gnavail(ver, buf).cast_unsigned()
+        if avail > 0 {
+            let take = if avail < rem { avail } else { rem }
+            mem_copy(dst + copied * w, sb_gptr(ver, buf), take * w)
+            sb_gbump(ver, buf, wide, take.to_i32())
+            copied += take
+        } else {
+            let ch = sb_sbumpc(mut state, ver, buf, wide)
+            if ch == eof_i { break }
+            wr_unit(dst + copied * w, wide, ch.to_u16())
+            copied += 1
+        }
+    }
+    copied.cast_signed()
+}
+
+priv fn sb_xsputn_impl(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    buf: u64,
+    wide: bool,
+    src: u64,
+    count: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 || src == 0 || count <= 0 { return 0 }
+    let want: u64 = count.cast_unsigned()
+    let w = wide_width(wide)
+    let written: u64 = 0
+    let eof_i = if wide { 0xFFFF } else { CHAR_EOF }
+    while written < want {
+        let rem = want - written
+        let avail = sb_pnavail(ver, buf).cast_unsigned()
+        if avail > 0 {
+            let take = if avail < rem { avail } else { rem }
+            mem_copy(sb_pptr(ver, buf), src + written * w, take * w)
+            sb_pbump(ver, buf, wide, take.to_i32())
+            written += take
+        } else {
+            let ch = rd_unit(src + written * w, wide)
+            if sb_sputc(mut state, ver, buf, wide, ch) == eof_i { break }
+            written += 1
+        }
+    }
+    written.cast_signed()
+}
+
+priv fn sb_deleting_dtor(mut state: MsvcpStreamsState, ver: u8, buf: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if buf == 0 { return 0 }
+    sb_dtor(mut state, ver, buf)
+    if (flags & 1) != 0 { mem_free(mut state, buf) }
+    buf
+}
+
+priv fn sb_dispatch_vslot(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    wide: bool,
+    vsl: u8,
+    buf: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let eof: u64 = if wide { 0xFFFF } else { 0xFFFF_FFFF }
+    match vsl {
+        0 => sb_deleting_dtor(mut state, ver, buf, (a1 & 0xFFFF_FFFFu64).to_u32())
+        1 => {
+            if ver == 100 { sb_mtx_lock(mut state, buf) }
+            0
+        }
+        2 => {
+            if ver == 100 { sb_mtx_unlock(mut state, buf) }
+            0
+        }
+        3 => eof
+        4 => eof
+        5 => 0
+        6 => eof
+        7 => sb_uflow_v(mut state, ver, buf, wide).to_i64().cast_unsigned()
+        8 => sb_xsgetn_impl(mut state, ver, buf, wide, a1, SB_LIMIT, a2.cast_signed()).cast_unsigned()
+        9 => sb_xsgetn_impl(mut state, ver, buf, wide, a1, a2, a3.cast_signed()).cast_unsigned()
+        10 => sb_xsputn_impl(mut state, ver, buf, wide, a1, a2.cast_signed()).cast_unsigned()
+        11 => {
+            wr_fpos_invalid(a1)
+            a1
+        }
+        12 => {
+            wr_fpos_invalid(a1)
+            a1
+        }
+        13 => buf
+        14 => 0
+        _ => 0
+    }
+}

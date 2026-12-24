@@ -176,6 +176,7 @@ priv struct MsvcpMeta {
     vt_sb_g: u64
     vt_sb_w: u64
     vt_strsb: u64
+    vt_strsb_vc60: u64
     vt_stringbuf: u64
     vt_stringbuf_vc60: u64
     vt_ios_base: u64
@@ -241,6 +242,7 @@ priv fn msvcp_meta_empty() -> MsvcpMeta {
         vt_sb_g: 0
         vt_sb_w: 0
         vt_strsb: 0
+        vt_strsb_vc60: 0
         vt_stringbuf: 0
         vt_stringbuf_vc60: 0
         vt_ios_base: 0
@@ -673,6 +675,7 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
     m.vt_sb_g = slab_vtable_range(mut b, TVT_SB_G_BASE, 15)?
     m.vt_sb_w = slab_vtable_range(mut b, TVT_SB_W_BASE, 15)?
     m.vt_strsb = slab_vtable_range(mut b, TVT_STRSB_BASE, 15)?
+    m.vt_strsb_vc60 = slab_vtable_range(mut b, TVT_STRSB_BASE, 15)?
     m.vt_stringbuf = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
     let vt_sb60 = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
     port_guest_mem.GuestMemSys.wr_u64(vt_sb60, thunk_vtable_token(TVT_STRINGBUF_VC60_DTOR))
@@ -828,15 +831,9 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
     }
 
     // `??_7strstreambuf@std@@6B@` (15 qwords = 120 B) on msvcp60/80/90.
-    let strsb_dlls = [MSVCP60_DLL, MSVCP80_DLL, MSVCP90_DLL]
-    for i in 0u64..strsb_dlls.len() {
-        de.push(MsvcpDataExport {
-            dll: strsb_dlls[i].clone()
-            name: "??_7strstreambuf@std@@6B@"
-            va: m.vt_strsb
-            size: 120
-        })
-    }
+    de.push(MsvcpDataExport { dll: MSVCP60_DLL, name: "??_7strstreambuf@std@@6B@", va: m.vt_strsb_vc60, size: 120 })
+    de.push(MsvcpDataExport { dll: MSVCP80_DLL, name: "??_7strstreambuf@std@@6B@", va: m.vt_strsb, size: 120 })
+    de.push(MsvcpDataExport { dll: MSVCP90_DLL, name: "??_7strstreambuf@std@@6B@", va: m.vt_strsb, size: 120 })
 
     // Key `??_7*` vtables on msvcp140 & msvcp_win.
     de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: "??_7ios_base@std@@6B@", va: m.vt_ios_base, size: 8 })
@@ -1195,7 +1192,8 @@ priv fn dispatch_fixed_vthunk(
     }
     if tid < TVT_STRINGBUF_BASE {
         let slot = tid - TVT_STRSB_BASE
-        return strsb_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0)
+        let ver: u8 = if rcx != 0 && (guest_read_u64(rcx) ?? 0u64) == state.meta.vt_strsb_vc60 { 60u8 } else { 80u8 }
+        return strsb_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0, ver)
     }
     if tid < TVT_ERRCAT_DTOR {
         let slot = tid - TVT_STRINGBUF_BASE

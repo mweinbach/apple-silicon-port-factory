@@ -1,0 +1,659 @@
+// Adapted from Wine 12.0-rc2 dlls/msvcp{60,80,90,100,110,120,140,msvcp_win}
+// tests and crates/win32-rt/src/misc/msvcp140 stream unit tests.
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
+namespace win32_msvcp_streams
+
+priv fn alloc_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0 { 4096 } else { ps }
+    let va = (try port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)).ok() ?? 0
+    assert va != 0
+    let _ = (try port_guest_mem.zero(va, len)).is_ok()
+    va
+}
+
+priv fn free_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0 {
+        let ps = port_guest_mem.page_size()
+        let len = if ps == 0 { 4096 } else { ps }
+        let _ = (try port_guest_mem.vm_free(va, len)).is_ok()
+    }
+}
+
+priv fn write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + s.len(), 0)
+}
+
+priv fn read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let buf: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 4096 {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0 { break }
+        buf.push(b)
+        i += 1
+    }
+    (try std.text.from_utf8(buf)).ok() ?? ""
+}
+
+priv fn call_sym(
+    mut st: MsvcpStreamsState,
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    sym: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    s0: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let .Ok(win32_abi_core.ExportTarget.FnPtr(va)) = (try reg.resolve_name(dll, sym)) else {
+        assert false
+        return 0
+    }
+    let sp = if s0 != 0 { alloc_page() } else { 0 }
+    if sp != 0 { port_guest_mem.GuestMemSys.wr_u64(sp, s0) }
+    let a = Win64Args.from_regs(rcx, rdx, r8, r9, sp)
+    let out = dispatch_va_with_host(mut st, va, a) ?? 0
+    free_page(sp)
+    out
+}
+
+priv fn resolve_data(reg: win32_abi_core.DllRegistry, dll: str, sym: str) -> u64 {
+    let .Ok(win32_abi_core.ExportTarget.DataPtr(va)) = (try reg.resolve_name(dll, sym)) else {
+        assert false
+        return 0
+    }
+    va
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration, zero overlap with win32_msvcp, bounds, and destroy
+// ---------------------------------------------------------------------------
+
+test "register_all_exports has zero overlap with win32_msvcp and exact counts" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(msvcp) = (try win32_msvcp.MsvcpState.default_new()) else { assert false; return }
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+
+        let specs = export_specs()
+        assert specs.len() == EXPORT_COUNT
+        assert EXPORT_COUNT == 3276
+        let seen: Set<str> = Set.new()
+        let per_dll_fn: [u64; 8] = [0; 8]
+        for i in 0u64..specs.len() {
+            let s = specs[i]
+            let dll = dll_name_for_id(s.dll_id)
+            let key = "${dll}!${s.name}"
+            assert seen.insert(move key)
+            // Must NOT already exist in win32_msvcp!
+            assert (try reg.resolve_name(dll, s.name)).is_err()
+            per_dll_fn[s.dll_id.to_u64()] += 1
+        }
+        assert per_dll_fn[0] == 184
+        assert per_dll_fn[1] == 309
+        assert per_dll_fn[2] == 481
+        assert per_dll_fn[3] == 671
+        assert per_dll_fn[4] == 668
+        assert per_dll_fn[5] == 320
+        assert per_dll_fn[6] == 332
+        assert per_dll_fn[7] == 311
+
+        let data = st.data_exports()
+        assert data.len() == DATA_EXPORT_COUNT
+        assert DATA_EXPORT_COUNT == 466
+        let per_dll_data: [u64; 8] = [0; 8]
+        for i in 0u64..data.len() {
+            let d = data[i]
+            assert d.va != 0
+            let key = "${d.dll}!${d.name}"
+            assert seen.insert(move key)
+            assert (try reg.resolve_name(d.dll, d.name)).is_err()
+            for did in 0u64..8 {
+                if dll_name_for_id(did.to_u8()) == d.dll {
+                    per_dll_data[did] += 1
+                }
+            }
+        }
+        assert per_dll_data[0] == 43
+        assert per_dll_data[1] == 44
+        assert per_dll_data[2] == 57
+        assert per_dll_data[3] == 95
+        assert per_dll_data[4] == 95
+        assert per_dll_data[5] == 44
+        assert per_dll_data[6] == 44
+        assert per_dll_data[7] == 44
+
+        let total = register_all_exports(mut reg, mut st)
+        assert total == 3742
+        assert (try reg.resolve_name("msvcp140.dll", "?_Sync@ios_base@std@@0_NA")).is_ok()
+        assert (try reg.resolve_name("msvcp60.dll", "?_Init@strstreambuf@std@@IEAAXHPEAD0H@Z")).is_ok()
+
+        // Bounds & token helpers
+        let reg2 = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg2, 0, 16)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg2, DISPATCH_BASE, 0)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg2, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+        assert (try register_exports_for_dll(mut reg2, DLL_ID_MSVCP140, DISPATCH_BASE, 16)) is .Ok(184)
+        assert export_id_from_va(DISPATCH_BASE, 16, DISPATCH_BASE + 16 * 5) is .Some(5)
+        assert export_id_from_va(DISPATCH_BASE, 16, DISPATCH_BASE + 1) is .None
+        assert export_id_from_va(DISPATCH_BASE, 16, DISPATCH_END) is .None
+        assert export_name_by_id(0).is_some()
+        assert export_name_by_id(EXPORT_COUNT.to_u32()).is_none()
+        assert is_dispatch_va(DISPATCH_BASE)
+        assert is_dispatch_va(THUNK_BASE)
+        assert !is_dispatch_va(DISPATCH_END)
+
+        // Idempotent destroy
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        msvcp.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ios_base VC60 vs VC140 layout, iword/pword, copyfmt, _Smanip, RTTI, cat100
+// ---------------------------------------------------------------------------
+
+test "ios_base VC60 vs VC140 layouts, iword/pword, _Smanip, and RTTI" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_all_exports(mut reg, mut st)
+        let page = alloc_page()
+        let ios60 = page + 1
+        let ios140 = page + 257
+        let manip = page + 513
+
+        provide { MsvcpStreamHost.Unavailable } {
+            assert ios_basic_init(mut st, 60, ios60, KIND_CHAR, 0, false)
+            // VC60 mystate is at +8 and initialized to BAD (4) when rdbuf == 0
+            assert (rd_i32(ios60 + 8) ?? 0) == IOS_BAD
+            assert ios_basic_init(mut st, 140, ios140, KIND_CHAR, 0x1234, false)
+            assert (rd_i32(ios140 + 16) ?? 99) == IOS_GOOD
+
+            // iword / pword independent on same index
+            let iw = call_sym(mut st, reg, "msvcp60.dll", "?iword@ios_base@std@@QEAAAEAJH@Z", ios60, 7, 0, 0, 0)
+            let pw = call_sym(mut st, reg, "msvcp60.dll", "?pword@ios_base@std@@QEAAAEAPEAXH@Z", ios60, 7, 0, 0, 0)
+            assert iw != 0 && pw == iw + 4
+            let _ = wr_i32(iw, 42)
+            let _ = wr_u64(pw, 0xCAFE_BABEu64)
+            assert (rd_i32(iw) ?? 0) == 42
+            assert (rd_u64(pw) ?? 0) == 0xCAFE_BABEu64
+
+            // _Smanip setw & setbase
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z", manip, 12, 0, 0, 0)
+            let fn60 = rd_u64(manip) ?? 0
+            let arg60 = rd_u64(manip + 8) ?? 0
+            assert is_dispatch_va(fn60) && arg60 == 12
+            let _ = dispatch_va(mut st, fn60, Win64Args.from_regs(ios60, arg60, 0, 0, 0))
+            assert (rd_i64(ios60 + 32) ?? 0) == 12
+
+            let _ = call_sym(mut st, reg, "msvcp140.dll", r"?setbase@std@@YA?AU?$_Smanip@H@1@H@Z", manip, 16, 0, 0, 0)
+            let fn140 = rd_u64(manip) ?? 0
+            let _ = try_dispatch_stateless(fn140, ios140, 16, 0)
+            assert (ios_flags_get(140, ios140) & FMT_BASEFIELD) == FMT_HEX
+
+            // copyfmt
+            let ios60_b = page + 769
+            assert ios_basic_init(mut st, 60, ios60_b, KIND_CHAR, 0x1000, false)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", "?copyfmt@ios_base@std@@QEAAAEAV12@AEBV12@@Z", ios60_b, ios60, 0, 0, 0)
+            assert ios_width_get(60, ios60_b) == 12
+            let iwb = call_sym(mut st, reg, "msvcp60.dll", "?iword@ios_base@std@@QEAAAEAJH@Z", ios60_b, 7, 0, 0, 0)
+            assert (rd_i32(iwb) ?? 0) == 42
+
+            // xalloc & sync_with_stdio
+            let x0 = call_sym(mut st, reg, "msvcp_win.dll", "?xalloc@ios_base@std@@SAHXZ", 0, 0, 0, 0, 0)
+            let x1 = call_sym(mut st, reg, "msvcp_win.dll", "?xalloc@ios_base@std@@SAHXZ", 0, 0, 0, 0, 0)
+            assert x0 == 0 && x1 == 1
+            let sync_va = resolve_data(reg, "msvcp140.dll", "?_Sync@ios_base@std@@0_NA")
+            assert (rd_u8(sync_va) ?? 1) == 0
+            let old_sync = call_sym(mut st, reg, "msvcp_win.dll", "?sync_with_stdio@ios_base@std@@SA_N_N@Z", 1, 0, 0, 0, 0)
+            assert old_sync == 0 && (rd_u8(sync_va) ?? 0) == 1
+
+            // VC100 iostream_category
+            let cat = call_sym(mut st, reg, "msvcp100.dll", "?iostream_category@std@@YAAEBVerror_category@1@XZ", 0, 0, 0, 0, 0)
+            assert cat != 0
+            let cat_vt = rd_u64(cat) ?? 0
+            let name_fn = rd_u64(cat_vt + 8) ?? 0
+            let name_va = dispatch_va(mut st, name_fn, Win64Args.from_regs(cat, 0, 0, 0, 0)) ?? 0
+            assert read_cstr(name_va) == "iostream"
+
+            // RTTI CompleteObjectLocator signature-1 check on msvcp140 basic_ostream
+            let os_vt = resolve_data(reg, "msvcp140.dll", r"??_7?$basic_ostream@DU?$char_traits@D@std@@@std@@6B@")
+            let col = rd_u64(os_vt - 8) ?? 0
+            assert (rd_u32(col) ?? 0) == 1
+            assert (rd_u32(col + 4) ?? 0) == 16
+            assert (rd_u32(col + 8) ?? 0) == 4
+
+            ios_dtor(mut st, 60, ios60)
+            ios_dtor(mut st, 60, ios60_b)
+            ios_dtor(mut st, 140, ios140)
+        }
+        free_page(page)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. basic_stringbuf, basic_stringstream, istream & ostream round-trip (odd aligned)
+// ---------------------------------------------------------------------------
+
+test "stringstream VC80 formatted output and input plus VC60 copy/strstream" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_all_exports(mut reg, mut st)
+        let page = alloc_page()
+        let ss = page + 1
+        let cstr = page + 513
+        let out_str = page + 601
+
+        provide { MsvcpStreamHost.Unavailable } {
+            // Construct VC80 stringstream(in|out) at odd address
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??0?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@H@Z", ss, 3, 1, 0, 0)
+            // Insert into basic_ostream base (+16 inside stringstream)
+            let os_sub = ss + 16
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z", os_sub, wrap_sub64(0, 42), 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??$?6U?$char_traits@D@std@@@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@0@AEAV10@D@Z", os_sub, 0x20, 0, 0, 0)
+            write_cstr(cstr, "hello")
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??$?6U?$char_traits@D@std@@@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@0@AEAV10@PEBD@Z", os_sub, cstr, 0, 0, 0)
+
+            // Read back via stringstream::str()
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"?str@?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", ss, out_str, 0, 0, 0)
+            let (sp, sn) = lstr_view(80, out_str, false)
+            assert sn == 9
+            assert read_cstr(sp) == "-42 hello"
+            lstr_drop(mut st, 80, out_str, false)
+
+            // Extract back via basic_istream (at ss)
+            let num_out = page + 701
+            let word_out = page + 721
+            let _ = lstr_init_from_units(mut st, 80, word_out, 0, 0, false)
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z", ss, num_out, 0, 0, 0)
+            assert (rd_i32(num_out) ?? 0) == -42
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??$?5DU?$char_traits@D@std@@V?$allocator@D@1@@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@0@AEAV10@AEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@0@@Z", ss, word_out, 0, 0, 0)
+            let (wp, wn) = lstr_view(80, word_out, false)
+            assert wn == 5 && read_cstr(wp) == "hello"
+            lstr_drop(mut st, 80, word_out, false)
+
+            // Destroy VC80 stringstream via vbase dtor
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??_D?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAXXZ", ss, 0, 0, 0, 0)
+
+            // VC60 strstreambuf::_Init + seekoff
+            let strsb = page + 1025
+            let ext_buf = page + 1281
+            write_cstr(ext_buf, "abcdef")
+            let _ = call_sym(mut st, reg, "msvcp60.dll", "?_Init@strstreambuf@std@@IEAAXHPEAD0H@Z", strsb, 0, ext_buf, 0, 0)
+            let fpos = page + 1321
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"?seekoff@strstreambuf@std@@MEAA?AV?$fpos@H@2@_JW4seekdir@ios_base@2@H@Z", strsb, fpos, 2, 0, 1)
+            assert (rd_i64(fpos) ?? -1) == 2
+            assert sb_gptr(60, strsb) == ext_buf + 2
+        }
+        free_page(page)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. basic_streambuf VC60/VC80/VC100/VC140 layouts & _Fiopen translation
+// ---------------------------------------------------------------------------
+
+test "streambuf versioned pointer helpers and fiopen_translate matrix" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_all_exports(mut reg, mut st)
+        let page = alloc_page()
+
+        provide { MsvcpStreamHost.Unavailable } {
+            // VC80 streambuf has +8 mutex offset and 14 vtable slots
+            let sb80 = page + 1
+            let data = page + 257
+            write_cstr(data, "XYZ")
+            assert sb_ctor(mut st, 80, sb80, KIND_CHAR) == sb80
+            assert (rd_u64(sb80 + 8) ?? 0) != 0
+            sb_setg(80, sb80, false, data, data, data + 3)
+            let avail = call_sym(mut st, reg, "msvcp80.dll", r"?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", sb80, 0, 0, 0, 0)
+            assert avail == 3
+            let p0 = call_sym(mut st, reg, "msvcp80.dll", r"?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", sb80, 0, 0, 0, 0)
+            assert p0 == data
+            assert sb_gnavail(80, sb80) == 2
+            let dst = page + 301
+            let got = call_sym(mut st, reg, "msvcp80.dll", r"?_Sgetn_s@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_K_J@Z", sb80, dst, 16, 2, 0)
+            assert got == 2
+            let _ = wr_u8(dst + 2, 0)
+            assert read_cstr(dst) == "YZ"
+            // Lock/unlock mutex on VC80
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAXXZ", sb80, 0, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAXXZ", sb80, 0, 0, 0, 0)
+            sb_dtor(mut st, 80, sb80)
+        }
+
+        // _Fiopen mode matrix matching fiopen.rs unit test
+        for mode in 0i32..32 {
+            let m = mode & (MODE_ATE ^ 0xFFFF_FFFFu32.cast_signed())
+            let expect = m == 1 || m == 2 || m == 3 || (m >= 8 && m <= 11) || m == 18 || m == 19
+            assert fiopen_translate(mode).is_some() == expect
+        }
+        assert fiopen_translate(0x100).is_none()
+        assert fiopen_translate(0xC2).is_none()
+        assert fiopen_translate(0x83).is_none()
+        assert fiopen_translate(-1).is_none()
+        let .Some((fl, ms)) = fiopen_translate(0x13 | MODE_BINARY | MODE_NOCREATE) else {
+            assert false
+            return
+        }
+        assert fl == (CRT_O_RDWR | CRT_O_TRUNC | CRT_O_BINARY)
+        assert ms == "w+b"
+
+        free_page(page)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. basic_filebuf with mock in-memory MsvcpStreamHost
+// ---------------------------------------------------------------------------
+
+priv layer MockStreamHost(file_ptr: u64): MsvcpStreamHost needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_b: u64, _z: bool) -> u64 { 0 }
+    fn heap_free(_p: u64) -> bool { false }
+    fn heap_size(_p: u64) -> u64 { 0 }
+    fn call_guest8(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 fails { StreamCallbackError } {
+        fail .Unavailable
+    }
+    fn uncaught_exceptions() -> u32 { 0 }
+    fn iob_func(_fd: u32) -> u64 { 0 }
+    fn sopen(_p: u64, _f: i32, _s: i32, _m: i32) -> i32 { 3 }
+    fn wsopen(_p: u64, _f: i32, _s: i32, _m: i32) -> i32 { 3 }
+    fn fdopen(fd: i32, _m: u64) -> u64 { if fd == 3 { file_ptr } else { 0 } }
+    fn close_fd(_fd: i32) -> i32 { 0 }
+    fn fclose(fp: u64) -> i32 {
+        if fp != file_ptr { return CHAR_EOF }
+        port_guest_mem.GuestMemSys.wr_u32(fp, 1)
+        0
+    }
+    fn fflush(fp: u64) -> i32 {
+        if fp != file_ptr { return CHAR_EOF }
+        let c = port_guest_mem.GuestMemSys.rd_u32(fp + 4)
+        port_guest_mem.GuestMemSys.wr_u32(fp + 4, c + 1)
+        0
+    }
+    fn fgetc(fp: u64) -> i32 {
+        if fp != file_ptr { return CHAR_EOF }
+        let pos = port_guest_mem.GuestMemSys.rd_u32(fp + 8).to_u64()
+        let len = port_guest_mem.GuestMemSys.rd_u32(fp + 12).to_u64()
+        if pos >= len { return CHAR_EOF }
+        let b = port_guest_mem.GuestMemSys.rd_u8(fp + 16 + pos)
+        port_guest_mem.GuestMemSys.wr_u32(fp + 8, (pos + 1).to_u32())
+        b.to_i32()
+    }
+    fn fputc(ch: i32, fp: u64) -> i32 {
+        if fp != file_ptr { return CHAR_EOF }
+        let pos = port_guest_mem.GuestMemSys.rd_u32(fp + 8).to_u64()
+        let len = port_guest_mem.GuestMemSys.rd_u32(fp + 12).to_u64()
+        port_guest_mem.GuestMemSys.wr_u8(fp + 16 + pos, (ch & 0xFF).to_u8())
+        let np = pos + 1
+        port_guest_mem.GuestMemSys.wr_u32(fp + 8, np.to_u32())
+        if np > len { port_guest_mem.GuestMemSys.wr_u32(fp + 12, np.to_u32()) }
+        ch & 0xFF
+    }
+    fn ungetc(ch: i32, fp: u64) -> i32 {
+        if fp != file_ptr || ch == CHAR_EOF { return CHAR_EOF }
+        let pos = port_guest_mem.GuestMemSys.rd_u32(fp + 8)
+        if pos == 0 { return CHAR_EOF }
+        let np = pos - 1
+        port_guest_mem.GuestMemSys.wr_u32(fp + 8, np)
+        port_guest_mem.GuestMemSys.wr_u8(fp + 16 + np.to_u64(), (ch & 0xFF).to_u8())
+        ch & 0xFF
+    }
+    fn fgetwc(_fp: u64) -> u16 { WIDE_EOF }
+    fn fputwc(_ch: u16, _fp: u64) -> u16 { WIDE_EOF }
+    fn ungetwc(_ch: u16, _fp: u64) -> u16 { WIDE_EOF }
+    fn fread(_d: u64, _s: u64, _c: u64, _fp: u64) -> u64 { 0 }
+    fn fwrite(_s: u64, _sz: u64, _c: u64, _fp: u64) -> u64 { 0 }
+    fn fseeki64(fp: u64, off: i64, origin: i32) -> i32 {
+        if fp != file_ptr { return -1 }
+        let len = port_guest_mem.GuestMemSys.rd_u32(fp + 12).to_i64()
+        let cur = port_guest_mem.GuestMemSys.rd_u32(fp + 8).to_i64()
+        let target = if origin == 0 { off } else if origin == 1 { cur + off } else { len + off }
+        if target < 0 || target > len { return -1 }
+        port_guest_mem.GuestMemSys.wr_u32(fp + 8, target.to_u32())
+        0
+    }
+    fn ftelli64(fp: u64) -> i64 {
+        if fp != file_ptr { return -1 }
+        port_guest_mem.GuestMemSys.rd_u32(fp + 8).to_i64()
+    }
+    fn fgetpos(_fp: u64, _p: u64) -> i32 { -1 }
+    fn setvbuf(_fp: u64, _b: u64, _m: i32, _sz: u64) -> i32 { 0 }
+    fn lock_file(_fp: u64) {}
+    fn unlock_file(_fp: u64) {}
+    fn get_stream_buffer_pointers(_fp: u64, _f: u64, _n: u64, _c: u64) -> i32 { -1 }
+    fn errno_get() -> i32 { 0 }
+    fn errno_set(_val: i32) {}
+}
+
+test "basic_filebuf and fstream open, write, seek, read, and close ownership" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_all_exports(mut reg, mut st)
+        let page = alloc_page()
+        let file_slot = page
+        let fb = page + 257
+        let fname = page + 513
+        write_cstr(fname, "test.bin")
+
+        provide { MockStreamHost(file_slot) } {
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"??0?$basic_filebuf@DU?$char_traits@D@std@@@std@@QEAA@W4_Uninitialized@1@@Z", fb, 1, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"??0?$basic_filebuf@DU?$char_traits@D@std@@@std@@QEAA@PEAU_iobuf@@@Z", fb, 0, 0, 0, 0)
+            assert call_sym(mut st, reg, "msvcp90.dll", r"?is_open@?$basic_filebuf@DU?$char_traits@D@std@@@std@@QEBA_NXZ", fb, 0, 0, 0, 0) == 0
+            let opened = call_sym(mut st, reg, "msvcp90.dll", r"?open@?$basic_filebuf@DU?$char_traits@D@std@@@std@@QEAAPEAV12@PEBDHH@Z", fb, fname, (0x13 | MODE_BINARY).to_u64(), DENY_NONE.to_u64(), 0)
+            assert opened == fb
+            assert call_sym(mut st, reg, "msvcp90.dll", r"?is_open@?$basic_filebuf@DU?$char_traits@D@std@@@std@@QEBA_NXZ", fb, 0, 0, 0, 0) == 1
+            assert sb_sputc(mut st, 90, fb, false, 0x41) == 0x41
+            assert sb_sputc(mut st, 90, fb, false, 0x42) == 0x42
+            let fpos = page + 601
+            let _ = sb_pubseekoff(mut st, 90, fb, fpos, 0, 0, MODE_IN)
+            assert (rd_i64(fpos) ?? -1) == 0
+            assert sb_sgetc(mut st, 90, fb, false) == 0x41
+            assert sb_sbumpc(mut st, 90, fb, false) == 0x41
+            assert sb_sbumpc(mut st, 90, fb, false) == 0x42
+            assert sb_sbumpc(mut st, 90, fb, false) == CHAR_EOF
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"??1?$basic_filebuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", fb, 0, 0, 0, 0)
+            assert (rd_u32(file_slot) ?? 0) == 1
+        }
+        free_page(page)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Versioned istream/ostream semantics, wide stringstream, VC60 copy/exc
+// ---------------------------------------------------------------------------
+
+test "istream VC14 vs VC12 short clamp, seekg EOF, complex, getline, and exceptions" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_all_exports(mut reg, mut st)
+        let page = alloc_page()
+
+        provide { MsvcpStreamHost.Unavailable } {
+            // VC14 short extraction clamps overflow (99999 -> 32767) and sets failbit;
+            // VC12 preserves caller's destination (0x1234) and sets failbit.
+            let txt = page + 1
+            write_cstr(txt, "99999")
+            let sb14 = page + 65
+            let is14 = page + 257
+            let dst14 = page + 513
+            assert sb_ctor(mut st, 140, sb14, KIND_CHAR) == sb14
+            sb_setg(140, sb14, false, txt, txt, txt + 5)
+            assert is_ctor_sb(mut st, 140, is14, KIND_CHAR, sb14, false, 1) == is14
+            let _ = wr_u16(dst14, 0x1234u16)
+            let _ = call_sym(mut st, reg, "msvcp_win.dll", r"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z", is14, dst14, 0, 0, 0)
+            assert (rd_u16(dst14) ?? 0) == 32767u16
+            assert (ios_rdstate(140, ios_stream_base_of(is14)) & IOS_FAIL) != 0
+
+            let sb12 = page + 641
+            let is12 = page + 833
+            let dst12 = page + 1089
+            assert sb_ctor(mut st, 120, sb12, KIND_CHAR) == sb12
+            sb_setg(120, sb12, false, txt, txt, txt + 5)
+            assert is_ctor_sb(mut st, 120, is12, KIND_CHAR, sb12, false, 1) == is12
+            let _ = wr_u16(dst12, 0x1234u16)
+            let _ = call_sym(mut st, reg, "msvcp120.dll", r"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z", is12, dst12, 0, 0, 0)
+            assert (rd_u16(dst12) ?? 0) == 0x1234u16
+            assert (ios_rdstate(120, ios_stream_base_of(is12)) & IOS_FAIL) != 0
+
+            // VC14 seekg clears EOF before sentry; VC10 leaves EOF set
+            let b14 = ios_stream_base_of(is14)
+            ios_basic_clear(mut st, 140, b14, IOS_EOF, 0)
+            let _ = call_sym(mut st, reg, "msvcp140.dll", r"?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", is14, 0, 0, 0, 0)
+            assert (ios_rdstate(140, b14) & IOS_EOF) == 0
+
+            let sb10 = page + 1201
+            let is10 = page + 1401
+            assert sb_ctor(mut st, 100, sb10, KIND_CHAR) == sb10
+            assert is_ctor_sb(mut st, 100, is10, KIND_CHAR, sb10, false, 1) == is10
+            let b10 = ios_stream_base_of(is10)
+            ios_basic_clear(mut st, 100, b10, IOS_EOF, 0)
+            let _ = call_sym(mut st, reg, "msvcp100.dll", r"?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", is10, 0, 0, 0, 0)
+            assert (ios_rdstate(100, b10) & IOS_EOF) != 0
+
+            // Complex extraction + getline + ignore + putback on VC90 stringstream
+            let ss = page + 1601
+            let src = page + 2001
+            let line = page + 2065
+            let cpx = page + 2129
+            assert lstr_init_cstr(mut st, 90, src, "  (3.5,-2.25) line1:rest")
+            let _ = lstr_init_from_units(mut st, 90, line, 0, 0, false)
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"??0?$basic_istringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@1@H@Z", ss, src, 1, 1, 0)
+            let _ = ext_cpx(mut st, 90, ss, false, true, cpx)
+            assert (rd_f64(cpx) ?? 0.0) == 3.5
+            assert (rd_f64(cpx + 8) ?? 0.0) == -2.25
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"?ws@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@1@AEAV21@@Z", ss, 0, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"??$getline@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@0@AEAV10@AEAV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@0@D@Z", ss, line, 0x3A, 0, 0)
+            let (lp, ln) = lstr_view(90, line, false)
+            assert ln == 5 && read_cstr(lp) == "line1"
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"?ignore@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", ss, 2, 0xFFFF_FFFFu64, 0, 0)
+            assert is_gcount_get(ss) == 2
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"?unget@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", ss, 0, 0, 0, 0)
+            let ch_out = page + 2201
+            let _ = ext_char(mut st, 90, ss, false, ch_out)
+            assert (rd_u8(ch_out) ?? 0) == 0x65u8
+            let _ = call_sym(mut st, reg, "msvcp90.dll", r"??_D?$basic_istringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAXXZ", ss, 0, 0, 0, 0)
+            lstr_drop(mut st, 90, src, false)
+            lstr_drop(mut st, 90, line, false)
+
+            // Exception recording when exceptions() mask matches setstate()
+            let _ = ios_except_set(mut st, 140, b14, IOS_FAIL)
+            let pe = st.take_pending_exception()
+            assert pe is .Some(_)
+            if move pe is .Some(e) {
+                assert e.code == STATUS_CPP_EH_EXCEPTION
+                assert e.kind == "ios_base::failure"
+                mem_free(mut st, e.object_va)
+            }
+
+            is_vbase_dtor(mut st, 140, is14)
+            is_vbase_dtor(mut st, 120, is12)
+            is_vbase_dtor(mut st, 100, is10)
+            sb_dtor(mut st, 140, sb14)
+            sb_dtor(mut st, 120, sb12)
+            sb_dtor(mut st, 100, sb10)
+        }
+        free_page(page)
+        st.destroy()
+    }
+}
+
+test "ostream formatting, wide stringstream, VC60 copy60/runtime_error, and Init/standard streams" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_all_exports(mut reg, mut st)
+        let page = alloc_page()
+
+        provide { MsvcpStreamHost.Unavailable } {
+            // VC60 stringstream + hex/showbase/uppercase/width/left + copy60 deep isolation
+            let ss1 = page + 1
+            let ss2 = page + 401
+            let s1 = page + 801
+            let s2 = page + 865
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"??0?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@H@Z", ss1, 3, 1, 0, 0)
+            let b1 = ios_stream_base_of(ss1)
+            let _ = ios_setf_mask(60, b1, FMT_HEX | FMT_SHOWBASE | FMT_UPPERCASE | FMT_LEFT, FMT_BASEFIELD | FMT_SHOWBASE | FMT_UPPERCASE | FMT_ADJUSTFIELD)
+            let _ = ios_width_set(60, b1, 6)
+            ios_fill_set(b1, false, 0x5Fu16)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", ss1 + 16, 0x1A, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"??0?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@AEBV01@@Z", ss2, ss1, 1, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"?endl@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@AEAV21@@Z", ss2 + 16, 0, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"?str@?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", ss1, s1, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"?str@?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", ss2, s2, 0, 0, 0)
+            let (p1, n1) = lstr_view(60, s1, false)
+            let (_, n2) = lstr_view(60, s2, false)
+            assert n1 == 6 && read_cstr(p1) == "0X1A__"
+            assert n2 == 7
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"??_D?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAXXZ", ss1, 0, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp60.dll", r"??_D?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAXXZ", ss2, 0, 0, 0, 0)
+            lstr_drop(mut st, 60, s1, false)
+            lstr_drop(mut st, 60, s2, false)
+
+            // Wide wchar_t basic_stringstream round-trip on VC80
+            let wss = page + 1001
+            let wout = page + 1401
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??0?$basic_ostringstream@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@std@@QEAA@H@Z", wss, 2, 1, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@J@Z", wss, 77, 0, 0, 0)
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"?str@?$basic_ostringstream@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@std@@QEBA?AV?$basic_string@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@2@XZ", wss, wout, 0, 0, 0)
+            let (wp, wn) = lstr_view(80, wout, true)
+            assert wn == 2 && (rd_u16(wp) ?? 0) == 0x37u16 && (rd_u16(wp + 2) ?? 0) == 0x37u16
+            lstr_drop(mut st, 80, wout, true)
+            let _ = call_sym(mut st, reg, "msvcp80.dll", r"??_D?$basic_ostringstream@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@std@@QEAAXXZ", wss, 0, 0, 0, 0)
+
+            // VC60 runtime_error what() and dtor()
+            let err_obj = page + 1601
+            let _ = wr_u64(err_obj, st.slab.vt_rt[0])
+            let _ = wr_u64(err_obj + 8, st.slab.str_empty)
+            let _ = wr_i32(err_obj + 16, 0)
+            assert lstr_init_cstr(mut st, 60, err_obj + 24, "boom60")
+            let what_va = call_sym(mut st, reg, "msvcp60.dll", "?what@logic_error@std@@UEBAPEBDXZ", err_obj, 0, 0, 0, 0)
+            assert read_cstr(what_va) == "boom60"
+            let _ = call_sym(mut st, reg, "msvcp60.dll", "??1logic_error@std@@UEAA@XZ", err_obj, 0, 0, 0, 0)
+
+            // Init / _Winit / _UShinit counters + VC80 standard stream pointer cells
+            let cnt_va = resolve_data(reg, "msvcp_win.dll", "?_Init_cnt@_UShinit@std@@0HA")
+            assert (rd_i32(cnt_va) ?? 0) == -1
+            let init_obj = page + 1801
+            let _ = call_sym(mut st, reg, "msvcp_win.dll", "??0_UShinit@std@@QEAA@XZ", init_obj, 0, 0, 0, 0)
+            assert (rd_i32(cnt_va) ?? 0) == 1
+            let _ = call_sym(mut st, reg, "msvcp_win.dll", "??1_UShinit@std@@QEAA@XZ", init_obj, 0, 0, 0, 0)
+            assert (rd_i32(cnt_va) ?? -1) == 0
+
+            let ptr_cout = resolve_data(reg, "msvcp80.dll", r"?_Ptr_cout@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA")
+            let cout_va = standard_get_obj(mut st, 80, KIND_CHAR, 1)
+            assert (rd_u64(ptr_cout) ?? 0) == cout_va
+            assert ios_tie_get(ios_stream_base_of(standard_get_obj(mut st, 80, KIND_CHAR, 0))) == cout_va
+
+            // Stateless fast path
+            let .Ok(win32_abi_core.ExportTarget.FnPtr(mode_va)) = (try reg.resolve_name("msvcp80.dll", r"?_Getstate@?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEAAHH@Z")) else {
+                assert false
+                return
+            }
+            assert try_dispatch_stateless(mode_va, 0, (MODE_IN | MODE_OUT | MODE_APP).to_u64(), 0) is .Some(8)
+        }
+        free_page(page)
+        st.destroy()
+    }
+}

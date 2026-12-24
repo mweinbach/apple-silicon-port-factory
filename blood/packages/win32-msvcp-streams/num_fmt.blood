@@ -1,0 +1,304 @@
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{ios.c,locale.c} (C-locale num_get / num_put).
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
+namespace win32_msvcp_streams
+
+priv fn is_c_space(ch: u16) -> bool {
+    ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0B || ch == 0x0C || ch == 0x0D
+}
+
+priv fn is_ascii_digit(ch: u16) -> bool {
+    ch >= 0x30 && ch <= 0x39
+}
+
+priv fn digit_val(ch: u16, base: u64) -> i32 {
+    let v: i32 = if ch >= 0x30 && ch <= 0x39 {
+        (ch - 0x30).to_i32()
+    } else if ch >= 0x41 && ch <= 0x46 {
+        (ch - 0x41 + 10).to_i32()
+    } else if ch >= 0x61 && ch <= 0x66 {
+        (ch - 0x61 + 10).to_i32()
+    } else {
+        -1
+    }
+    if v >= 0 && v.to_u64() < base { v } else { -1 }
+}
+
+priv fn fmt_radix_u64(val: u64, base: u64, upper: bool) -> str {
+    if val == 0 { return "0" }
+    let rev: Vec<u8> = Vec.new()
+    let x = val
+    while x > 0 {
+        let d = (x % base).to_u8()
+        let ch: u8 = if d < 10 { 48u8 + d } else if upper { 65u8 + (d - 10) } else { 97u8 + (d - 10) }
+        rev.push(ch)
+        x = x / base
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    (try std.text.from_utf8(out)).ok() ?? "0"
+}
+
+priv fn fmt_prefix_and_signed(val: i64, flags: i32) -> (str, str) {
+    let bf = flags & FMT_BASEFIELD
+    let upper = (flags & FMT_UPPERCASE) != 0
+    if bf == FMT_OCT || bf == FMT_HEX {
+        let u = (val & 0xFFFF_FFFFi64).cast_unsigned()
+        return fmt_prefix_and_unsigned(u, flags)
+    }
+    let sign = if val < 0 { "-" } else if (flags & FMT_SHOWPOS) != 0 { "+" } else { "" }
+    let mag: u64 = if val < 0 {
+        wrap_sub64(0, val.cast_unsigned())
+    } else {
+        val.cast_unsigned()
+    }
+    (sign, fmt_radix_u64(mag, 10, upper))
+}
+
+priv fn fmt_prefix_and_unsigned(val: u64, flags: i32) -> (str, str) {
+    let bf = flags & FMT_BASEFIELD
+    let upper = (flags & FMT_UPPERCASE) != 0
+    let showbase = (flags & FMT_SHOWBASE) != 0
+    if bf == FMT_HEX {
+        let pfx = if showbase && val != 0 { if upper { "0X" } else { "0x" } } else { "" }
+        return (pfx, fmt_radix_u64(val, 16, upper))
+    }
+    if bf == FMT_OCT {
+        let pfx = if showbase && val != 0 { "0" } else { "" }
+        return (pfx, fmt_radix_u64(val, 8, upper))
+    }
+    let pfx = if (flags & FMT_SHOWPOS) != 0 { "+" } else { "" }
+    (pfx, fmt_radix_u64(val, 10, upper))
+}
+
+priv fn fmt_ptr_str(ptr: u64) -> str {
+    let hex = fmt_radix_u64(ptr, 16, true)
+    let out = ""
+    let i = hex.len()
+    while i < 16 {
+        out.push("0")
+        i += 1
+    }
+    out.push(hex)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stream-buffer-driven C-locale number parsers (never over-consume)
+// ---------------------------------------------------------------------------
+
+priv fn sb_peek_i32(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    sb: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let v = sb_sgetc(mut state, ver, sb, wide)
+    if wide {
+        if (v & 0xFFFF) == 0xFFFF { CHAR_EOF } else { v & 0xFFFF }
+    } else {
+        if v == CHAR_EOF { CHAR_EOF } else { v & 0xFF }
+    }
+}
+
+priv fn sb_bump_i32(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    sb: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let v = sb_sbumpc(mut state, ver, sb, wide)
+    if wide {
+        if (v & 0xFFFF) == 0xFFFF { CHAR_EOF } else { v & 0xFFFF }
+    } else {
+        if v == CHAR_EOF { CHAR_EOF } else { v & 0xFF }
+    }
+}
+
+/// Parse an integer token from `sb` using C-locale rules. Returns `(st, neg, magnitude)`.
+priv fn parse_int_from_sb(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    sb: u64,
+    wide: bool,
+    flags: i32,
+) -> (i32, bool, u64, bool) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let c = sb_peek_i32(mut state, ver, sb, wide)
+    if c == CHAR_EOF { return (IOS_EOF | IOS_FAIL, false, 0, false) }
+    let neg = false
+    let any_sign = false
+    if c == 0x2B {
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        any_sign = true
+    } else if c == 0x2D {
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        neg = true
+        any_sign = true
+    }
+    let bf = flags & FMT_BASEFIELD
+    let base: u64 = if bf == FMT_DEC { 10 } else if bf == FMT_OCT { 8 } else if bf == FMT_HEX { 16 } else { 0 }
+    let got_digit = false
+    let val: u64 = 0
+    let overflow = false
+    c = sb_peek_i32(mut state, ver, sb, wide)
+    if c == 0x30 {
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        got_digit = true
+        c = sb_peek_i32(mut state, ver, sb, wide)
+        if (base == 0 || base == 16) && (c == 0x78 || c == 0x58) {
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            base = 16
+            got_digit = false
+        } else if base == 0 {
+            base = 8
+        }
+    } else if base == 0 {
+        base = 10
+    }
+    let st: i32 = IOS_GOOD
+    loop {
+        c = sb_peek_i32(mut state, ver, sb, wide)
+        if c == CHAR_EOF {
+            st = st | IOS_EOF
+            break
+        }
+        let d = digit_val(c.to_u16(), base)
+        if d < 0 { break }
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        got_digit = true
+        let du = d.to_u64()
+        let mul = checked_mul64(val, base)
+        let next: Option<u64> = if mul is .Some(m) { checked_add64(m, du) } else { Option.None }
+        if next is .Some(nv) {
+            val = nv
+        } else {
+            overflow = true
+            val = std.u64.MAX
+        }
+    }
+    let _ = any_sign
+    if !got_digit {
+        return (st | IOS_FAIL, neg, 0, false)
+    }
+    (st, neg, val, overflow)
+}
+
+priv fn parse_word_match(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    sb: u64,
+    wide: bool,
+    target: str,
+) -> (bool, i32) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    for i in 0u64..target.len() {
+        let c = sb_peek_i32(mut state, ver, sb, wide)
+        if c == CHAR_EOF { return (false, IOS_EOF | IOS_FAIL) }
+        if c != target.byte(i).to_i32() { return (false, IOS_FAIL) }
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+    }
+    (true, IOS_GOOD)
+}
+
+priv fn parse_bool_from_sb(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    sb: u64,
+    wide: bool,
+    flags: i32,
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if (flags & FMT_BOOLALPHA) != 0 {
+        let c = sb_peek_i32(mut state, ver, sb, wide)
+        if c == CHAR_EOF { return (IOS_EOF | IOS_FAIL, false) }
+        if c == 0x74 {
+            let (ok, st) = parse_word_match(mut state, ver, sb, wide, "true")
+            return (st, ok)
+        }
+        if c == 0x66 {
+            let (ok, st) = parse_word_match(mut state, ver, sb, wide, "false")
+            return (st, false && ok)
+        }
+        return (IOS_FAIL, false)
+    }
+    let (st, neg, val, ovf) = parse_int_from_sb(mut state, ver, sb, wide, flags)
+    if (st & IOS_FAIL) != 0 || ovf || neg || val > 1 {
+        return (st | IOS_FAIL, false)
+    }
+    (st, val == 1)
+}
+
+priv fn parse_float_from_sb(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    sb: u64,
+    wide: bool,
+) -> (i32, f64) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let buf: Vec<u8> = Vec.new()
+    let st: i32 = IOS_GOOD
+    let c = sb_peek_i32(mut state, ver, sb, wide)
+    if c == CHAR_EOF { return (IOS_EOF | IOS_FAIL, 0.0) }
+    if c == 0x2B || c == 0x2D {
+        buf.push(c.to_u8())
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+    }
+    let has_digits = false
+    loop {
+        c = sb_peek_i32(mut state, ver, sb, wide)
+        if c == CHAR_EOF {
+            st = st | IOS_EOF
+            break
+        }
+        if !is_ascii_digit(c.to_u16()) { break }
+        buf.push(c.to_u8())
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        has_digits = true
+    }
+    c = sb_peek_i32(mut state, ver, sb, wide)
+    if c == 0x2E {
+        buf.push(0x2Eu8)
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        loop {
+            c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+            st = st | IOS_EOF
+            break
+        }
+            if !is_ascii_digit(c.to_u16()) { break }
+            buf.push(c.to_u8())
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            has_digits = true
+        }
+    }
+    if !has_digits { return (st | IOS_FAIL, 0.0) }
+    c = sb_peek_i32(mut state, ver, sb, wide)
+    if c == 0x65 || c == 0x45 {
+        buf.push(c.to_u8())
+        let _ = sb_bump_i32(mut state, ver, sb, wide)
+        c = sb_peek_i32(mut state, ver, sb, wide)
+        if c == 0x2B || c == 0x2D {
+            buf.push(c.to_u8())
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+        }
+        let exp_digits = false
+        loop {
+            c = sb_peek_i32(mut state, ver, sb, wide)
+            if c == CHAR_EOF {
+            st = st | IOS_EOF
+            break
+        }
+            if !is_ascii_digit(c.to_u16()) { break }
+            buf.push(c.to_u8())
+            let _ = sb_bump_i32(mut state, ver, sb, wide)
+            exp_digits = true
+        }
+        if !exp_digits { return (st | IOS_FAIL, 0.0) }
+    }
+    let text = (try std.text.from_utf8(buf)).ok() ?? ""
+    match (try std.num.parse_f64(text)) {
+        .Ok(v) => (st, v)
+        .Err(_) => (st | IOS_FAIL, 0.0)
+    }
+}

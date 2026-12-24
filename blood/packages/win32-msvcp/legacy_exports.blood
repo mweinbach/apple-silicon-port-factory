@@ -757,28 +757,28 @@ priv fn dispatch_msvcp_op(
             .Return(0)
         }
         OP_SBUF_INIT => stringbuf_init(mut state, args.rcx, args.rdx, args.r8, args.i32(3), ver)
-        OP_STRSB_CTOR_ALLOC => .Return(strsb_init_common(state, args.rcx, 0, args.rdx, args.r8, STRSB_DYNAMIC))
-        OP_STRSB_CTOR_ALSIZE => .Return(strsb_init_common(state, args.rcx, args.rdx.cast_signed(), 0, 0, STRSB_DYNAMIC))
-        OP_STRSB_CTOR_DEF => .Return(strsb_init_common(state, args.rcx, 0, 0, 0, STRSB_DYNAMIC))
-        OP_STRSB_CTOR_CONST => .Return(strsb_ctor_buf(state, args.rcx, args.rdx, args.r8.cast_signed(), 0, true))
-        OP_STRSB_CTOR_EXT => .Return(strsb_ctor_buf(state, args.rcx, args.rdx, args.r8.cast_signed(), args.r9, false))
+        OP_STRSB_CTOR_ALLOC => .Return(strsb_init_common(state, args.rcx, 0, args.rdx, args.r8, STRSB_DYNAMIC, ver))
+        OP_STRSB_CTOR_ALSIZE => .Return(strsb_init_common(state, args.rcx, args.rdx.cast_signed(), 0, 0, STRSB_DYNAMIC, ver))
+        OP_STRSB_CTOR_DEF => .Return(strsb_init_common(state, args.rcx, 0, 0, 0, STRSB_DYNAMIC, ver))
+        OP_STRSB_CTOR_CONST => .Return(strsb_ctor_buf(state, args.rcx, args.rdx, args.r8.cast_signed(), 0, true, ver))
+        OP_STRSB_CTOR_EXT => .Return(strsb_ctor_buf(state, args.rcx, args.rdx, args.r8.cast_signed(), args.r9, false, ver))
         OP_STRSB_DTOR => {
-            strsb_dtor(mut state, args.rcx)
+            strsb_dtor(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_STRSB_FREEZE => {
-            strsb_freeze(args.rcx, args.u8(1) != 0u8)
+            strsb_freeze(args.rcx, args.u8(1) != 0u8, ver)
             .Return(0)
         }
-        OP_STRSB_STR => .Return(strsb_str(args.rcx))
+        OP_STRSB_STR => .Return(strsb_str(args.rcx, ver))
         OP_STRSB_PCOUNT => .Return(strsb_pcount(args.rcx).cast_unsigned())
-        OP_STRSB_PBACKFAIL => .Return(strsb_pbackfail(args.rcx, args.rdx))
-        OP_STRSB_OVERFLOW => .Return(strsb_overflow(mut state, args.rcx, args.rdx))
-        OP_STRSB_UNDERFLOW => .Return(strsb_underflow(args.rcx))
-        OP_STRSB_SEEKOFF => .Return(strsb_seekoff(args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.u32(4)))
-        OP_STRSB_SEEKPOS => .Return(strsb_seekpos(args.rcx, args.rdx, args.r8, args.u32(3)))
+        OP_STRSB_PBACKFAIL => .Return(strsb_pbackfail(args.rcx, args.rdx, ver))
+        OP_STRSB_OVERFLOW => .Return(strsb_overflow(mut state, args.rcx, args.rdx, ver))
+        OP_STRSB_UNDERFLOW => .Return(strsb_underflow(args.rcx, ver))
+        OP_STRSB_SEEKOFF => .Return(strsb_seekoff(args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.u32(4), ver))
+        OP_STRSB_SEEKPOS => .Return(strsb_seekpos(args.rcx, args.rdx, args.r8, args.u32(3), ver))
         OP_STRSB_TIDY => {
-            strsb_tidy(mut state, args.rcx)
+            strsb_tidy(mut state, args.rcx, ver)
             .Return(0)
         }
         OP_OSTRSTREAM_CTOR => .Return(strstream_ctor(state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), false))
@@ -1855,6 +1855,7 @@ pub fn dispatch_msvcp_any_token(
 priv fn try_dispatch_stateless_op(
     op: u16,
     aux: u8,
+    ver: u8,
     rcx: u64,
     rdx: u64,
     r8: u64,
@@ -1906,6 +1907,14 @@ priv fn try_dispatch_stateless_op(
         OP_SB_PPTR => .Some(sb_pptr(rcx))
         OP_SB_EPPTR => .Some(sb_epptr(rcx, es))
         OP_SB_PBASE => .Some(sb_pbase(rcx))
+        OP_STRSB_FREEZE => {
+            strsb_freeze(rcx, (rdx & 0xFFu64) != 0u64, ver)
+            .Some(0u64)
+        }
+        OP_STRSB_STR => .Some(strsb_str(rcx, ver))
+        OP_STRSB_PCOUNT => .Some(strsb_pcount(rcx).cast_unsigned())
+        OP_STRSB_PBACKFAIL => .Some(strsb_pbackfail(rcx, rdx, ver))
+        OP_STRSB_UNDERFLOW => .Some(strsb_underflow(rcx, ver))
         OP_IS_GCOUNT => .Some((guest_read_i64(rcx + 8u64) ?? 0).cast_unsigned())
         OP_EP_CREATE => {
             exception_ptr_create(rcx)
@@ -1937,7 +1946,7 @@ pub fn try_dispatch_msvcp_stateless(
     if export_id_from_token(token) is .Some(id) {
         if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
             let entry = CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()]
-            return try_dispatch_stateless_op(entry.op, entry.aux, rcx, rdx, r8)
+            return try_dispatch_stateless_op(entry.op, entry.aux, 140u8, rcx, rdx, r8)
         }
         return .None
     }
@@ -1945,7 +1954,7 @@ pub fn try_dispatch_msvcp_stateless(
         let specs = legacy_export_list()
         if idx < specs.len() {
             let spec = specs[idx]
-            return try_dispatch_stateless_op(spec.op, spec.aux, rcx, rdx, r8)
+            return try_dispatch_stateless_op(spec.op, spec.aux, spec.ver, rcx, rdx, r8)
         }
     }
     .None

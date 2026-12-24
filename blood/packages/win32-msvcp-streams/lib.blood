@@ -1,0 +1,960 @@
+// Adapted from Wine 12.0-rc2 dlls/msvcp90/{ios.c,msvcp90.h,exception.c,misc.c}
+// and dlls/msvcp60/{ios.c,msvcp.h}.
+// Copyright 2010-2011 Piotr Caban for CodeWeavers
+// SPDX-License-Identifier: LGPL-2.1-or-later
+namespace win32_msvcp_streams
+
+/// Package ABI contract version for `win32_msvcp_streams`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default synthetic `FnPtr` base for `win32_msvcp_streams` (ASCII `"MSS"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_5300_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+/// Exclusive upper bound of the default export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Synthetic thunk base for vtable slots, `_Smanip` callbacks, and `error_category`.
+pub const THUNK_BASE: u64 = 0xFFFF_4D53_5310_0000
+/// Byte stride between adjacent synthetic thunk tokens.
+pub const THUNK_STRIDE: u64 = 16
+/// Total synthetic thunk token slots.
+pub const THUNK_COUNT: u32 = 1152
+/// Exclusive upper bound of the synthetic thunk range.
+pub const THUNK_END: u64 = THUNK_BASE + (THUNK_COUNT.to_u64() * THUNK_STRIDE)
+
+/// Contiguous writable RTTI/vtable/vbtable/standard-stream slab byte size.
+pub const DATA_SLAB_BYTES: u64 = 512 * 1024
+/// Offset and stride of `META_THUNK` slots inside `data_slab_va` for 32-bit `ThrowInfo` RVAs.
+pub const META_THUNK_OFFSET: u64 = 0x0040
+pub const META_THUNK_STRIDE: u64 = 16
+pub const META_THUNK_COUNT: u64 = 64
+
+/// Offset from guest `RSP` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = win32_msvcp.WIN64_HOST_CALL_STACK_OFFSET
+
+/// MSVC C++ EH constants shared with `win32_msvcp`.
+pub const STATUS_CPP_EH_EXCEPTION: u32 = win32_msvcp.STATUS_CPP_EH_EXCEPTION
+pub const CXX_EH_MAGIC_NUMBER1: u64 = win32_msvcp.CXX_EH_MAGIC_NUMBER1
+
+/// Canonical DLL IDs (`0..8`) served by `win32_msvcp_streams`.
+pub const DLL_ID_MSVCP140: u8 = 0
+pub const DLL_ID_MSVCP_WIN: u8 = 1
+pub const DLL_ID_MSVCP60: u8 = 2
+pub const DLL_ID_MSVCP80: u8 = 3
+pub const DLL_ID_MSVCP90: u8 = 4
+pub const DLL_ID_MSVCP100: u8 = 5
+pub const DLL_ID_MSVCP110: u8 = 6
+pub const DLL_ID_MSVCP120: u8 = 7
+pub const DLL_COUNT: u8 = 8
+
+/// Map `DLL_ID_*` (`0..8`) to canonical lowercase DLL filename.
+pub fn dll_name_for_id(dll_id: u8) -> str {
+    match dll_id {
+        0 => win32_msvcp.MSVCP140_DLL
+        1 => win32_msvcp.MSVCP_WIN_DLL
+        2 => win32_msvcp.MSVCP60_DLL
+        3 => win32_msvcp.MSVCP80_DLL
+        4 => win32_msvcp.MSVCP90_DLL
+        5 => win32_msvcp.MSVCP100_DLL
+        6 => win32_msvcp.MSVCP110_DLL
+        7 => win32_msvcp.MSVCP120_DLL
+        _ => win32_msvcp.MSVCP140_DLL
+    }
+}
+
+/// Character specialization codes embedded in `aux` bits `0..=1`.
+priv const KIND_CHAR: u8 = 0
+priv const KIND_SHORT: u8 = 1
+priv const KIND_WIDE: u8 = 2
+
+/// Stream hierarchy class codes embedded in `aux` bits `2..=3`.
+priv const CLS_IN: u8 = 1
+priv const CLS_OUT: u8 = 2
+priv const CLS_IO: u8 = 3
+
+priv fn aux_kind(aux: u8) -> u8 { aux & 3u8 }
+priv fn aux_wide(aux: u8) -> bool { (aux & 3u8) != 0u8 }
+priv fn aux_cls(aux: u8) -> u8 { (aux >> 2) & 3u8 }
+priv fn aux_sub(aux: u8) -> u8 { (aux >> 4) & 15u8 }
+priv fn kind_wide(k: u8) -> bool { k != 0u8 }
+priv fn kind_width(k: u8) -> u64 { if k != 0u8 { 2 } else { 1 } }
+priv fn wide_width(wide: bool) -> u64 { if wide { 2 } else { 1 } }
+
+/// Map MSVC version (`60, 80, 90, 100, 110, 120, 140`) to dense index `0..7`.
+priv fn ver_idx(ver: u8) -> u64 {
+    match ver {
+        60 => 0
+        80 => 1
+        90 => 2
+        100 => 3
+        110 => 4
+        120 => 5
+        _ => 6
+    }
+}
+
+priv fn idx_ver(vi: u64) -> u8 {
+    match vi {
+        0 => 60
+        1 => 80
+        2 => 90
+        3 => 100
+        4 => 110
+        5 => 120
+        _ => 140
+    }
+}
+
+/// `ios_base::iostate` bits.
+priv const IOS_GOOD: i32 = 0
+priv const IOS_EOF: i32 = 1
+priv const IOS_FAIL: i32 = 2
+priv const IOS_BAD: i32 = 4
+priv const IOS_STATE_MASK: i32 = 7
+
+/// `ios_base::fmtflags` bits (MSVC STL ABI).
+priv const FMT_SKIPWS: i32 = 0x0001
+priv const FMT_UNITBUF: i32 = 0x0002
+priv const FMT_UPPERCASE: i32 = 0x0004
+priv const FMT_SHOWBASE: i32 = 0x0008
+priv const FMT_SHOWPOINT: i32 = 0x0010
+priv const FMT_SHOWPOS: i32 = 0x0020
+priv const FMT_LEFT: i32 = 0x0040
+priv const FMT_RIGHT: i32 = 0x0080
+priv const FMT_INTERNAL: i32 = 0x0100
+priv const FMT_DEC: i32 = 0x0200
+priv const FMT_OCT: i32 = 0x0400
+priv const FMT_HEX: i32 = 0x0800
+priv const FMT_SCIENTIFIC: i32 = 0x1000
+priv const FMT_FIXED: i32 = 0x2000
+priv const FMT_BOOLALPHA: i32 = 0x4000
+priv const FMT_ADJUSTFIELD: i32 = 0x01C0
+priv const FMT_BASEFIELD: i32 = 0x0E00
+priv const FMT_FLOATFIELD: i32 = 0x3000
+priv const FMT_MASK: i32 = 0xFFFF
+
+/// `ios_base::event` values.
+priv const EV_ERASE: i32 = 0
+priv const EV_IMBUE: i32 = 1
+priv const EV_COPYFMT: i32 = 2
+
+/// `ios_base::openmode` bits.
+priv const MODE_IN: i32 = 0x01
+priv const MODE_OUT: i32 = 0x02
+priv const MODE_ATE: i32 = 0x04
+priv const MODE_APP: i32 = 0x08
+priv const MODE_TRUNC: i32 = 0x10
+priv const MODE_BINARY: i32 = 0x20
+priv const MODE_NOCREATE: i32 = 0x40
+priv const MODE_NOREPLACE: i32 = 0x80
+priv const DENY_NONE: i32 = 0x40
+
+/// MSVC CRT `_sopen` flags (`crates/win32-rt/src/ucrt/stdio.rs`).
+pub const CRT_O_RDONLY: i32 = 0
+pub const CRT_O_WRONLY: i32 = 1
+pub const CRT_O_RDWR: i32 = 2
+pub const CRT_O_APPEND: i32 = 8
+pub const CRT_O_CREAT: i32 = 0x100
+pub const CRT_O_TRUNC: i32 = 0x200
+pub const CRT_O_EXCL: i32 = 0x400
+pub const CRT_O_BINARY: i32 = 0x8000
+
+/// EOF / WEOF sentinels reusing `win32_crt.EOF`.
+priv const CHAR_EOF: i32 = win32_crt.EOF
+priv const WIDE_EOF: u16 = 0xFFFFu16
+priv const INITIAL_HEAP_BYTES: u64 = 1024 * 1024
+priv const MAX_CSTR_SCAN: u64 = 1024 * 1024
+priv const MAX_CALL_DEPTH: u32 = 64
+priv const SB_LIMIT: u64 = 0x7FFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Public configuration, errors, host hook service, and outcomes
+// ---------------------------------------------------------------------------
+
+/// Configuration for `MsvcpStreamsState.new`.
+@derive(Copy, Eq, Show)
+pub struct MsvcpStreamsConfig {
+    /// Initial sync-with-stdio state per runtime DLL (`false` matches Rust default).
+    pub sync_with_stdio: bool
+}
+
+impl std.Default for MsvcpStreamsConfig {
+    fn default() -> MsvcpStreamsConfig {
+        MsvcpStreamsConfig { sync_with_stdio: false }
+    }
+}
+
+/// Errors returned when constructing `MsvcpStreamsState`.
+@derive(Copy, Eq, Show)
+pub enum MsvcpStreamsError {
+    OutOfMemory
+    HeapInitFailed { pub cause: win32_rt_base.HeapError }
+}
+
+/// Errors returned by `register_exports_at` and `register_exports_for_dll`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors returned by `MsvcpStreamHost.call_guest8`.
+@derive(Copy, Eq, Show)
+pub enum StreamCallbackError {
+    Unavailable
+    NullTarget
+    Fault { pub code: u64 }
+}
+
+/// Exported function specification record.
+@derive(Eq, Show)
+pub struct StreamExportSpec {
+    pub dll_id: u8
+    pub ver: u8
+    pub name: str
+    pub op: u16
+    pub aux: u8
+}
+
+/// Exported data symbol backed by `MsvcpStreamsState`'s contiguous slab.
+@derive(Eq, Show)
+pub struct StreamDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Pending MSVC C++ exception recorded when a stream throws (`ios_base::failure`, `bad_alloc`).
+@derive(Eq, Show)
+pub struct StreamsPendingException {
+    pub code: u32
+    pub flags: u32
+    pub address: u64
+    pub num_params: u32
+    pub param0: u64
+    pub object_va: u64
+    pub throw_info_va: u64
+    pub image_base: u64
+    pub owns_object: bool
+    pub kind: str
+    pub msg: str
+}
+
+/// Outcome returned by `win32_msvcp_streams` dispatchers.
+@derive(Eq, Show)
+pub enum StreamsOutcome {
+    Return(u64)
+    Throw { pub kind: str, pub msg: str }
+    Unsupported { pub symbol: str }
+}
+
+/// Extract `RAX` when `outcome` is `.Return(v)`.
+pub fn StreamsOutcome.to_rax(outcome: StreamsOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// Win64 integer/pointer arguments for an inbound call (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub stack_args_va: u64 = 0
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let .Some(off) = checked_mul64(index - 4, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            rd_u64(va) ?? 0
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let raw = (a.arg(index) & 0xFFFFu64).to_u32()
+    let sext = if (raw & 0x8000u32) != 0 { raw | 0xFFFF_0000u32 } else { raw }
+    sext.cast_signed().to_i16()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+/// Host bridge for guest heap allocation, 8-arg Win64 virtual/callback invocation,
+/// uncaught exception count, and CRT `FILE*` operations used by `_Fiopen` and
+/// `basic_filebuf`. Default `.Unavailable` fails closed for file I/O and guest
+/// callbacks while falling back to `MsvcpStreamsState`'s internal `GuestHeap`.
+pub service MsvcpStreamHost default MsvcpStreamHost.Unavailable {
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn heap_size(ptr: u64) -> u64
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> u64 fails { StreamCallbackError }
+    fn uncaught_exceptions() -> u32
+    fn iob_func(fd: u32) -> u64
+    fn sopen(path_va: u64, flags: i32, share: i32, pmode: i32) -> i32
+    fn wsopen(path_va: u64, flags: i32, share: i32, pmode: i32) -> i32
+    fn fdopen(fd: i32, mode_va: u64) -> u64
+    fn close_fd(fd: i32) -> i32
+    fn fclose(fp: u64) -> i32
+    fn fflush(fp: u64) -> i32
+    fn fgetc(fp: u64) -> i32
+    fn fputc(ch: i32, fp: u64) -> i32
+    fn ungetc(ch: i32, fp: u64) -> i32
+    fn fgetwc(fp: u64) -> u16
+    fn fputwc(ch: u16, fp: u64) -> u16
+    fn ungetwc(ch: u16, fp: u64) -> u16
+    fn fread(dst: u64, size: u64, count: u64, fp: u64) -> u64
+    fn fwrite(src: u64, size: u64, count: u64, fp: u64) -> u64
+    fn fseeki64(fp: u64, off: i64, origin: i32) -> i32
+    fn ftelli64(fp: u64) -> i64
+    fn fgetpos(fp: u64, pos_va: u64) -> i32
+    fn setvbuf(fp: u64, buf: u64, mode: i32, size: u64) -> i32
+    fn lock_file(fp: u64)
+    fn unlock_file(fp: u64)
+    fn get_stream_buffer_pointers(fp: u64, first_out: u64, next_out: u64, count_out: u64) -> i32
+    fn errno_get() -> i32
+    fn errno_set(val: i32)
+}
+
+/// Fail-closed default `MsvcpStreamHost` when no runner is attached.
+pub layer MsvcpStreamHost.Unavailable: MsvcpStreamHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> u64 { 0 }
+    fn call_guest8(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 fails { StreamCallbackError } {
+        fail .Unavailable
+    }
+    fn uncaught_exceptions() -> u32 { 0 }
+    fn iob_func(_fd: u32) -> u64 { 0 }
+    fn sopen(_p: u64, _f: i32, _s: i32, _m: i32) -> i32 { -1 }
+    fn wsopen(_p: u64, _f: i32, _s: i32, _m: i32) -> i32 { -1 }
+    fn fdopen(_fd: i32, _m: u64) -> u64 { 0 }
+    fn close_fd(_fd: i32) -> i32 { -1 }
+    fn fclose(_fp: u64) -> i32 { CHAR_EOF }
+    fn fflush(_fp: u64) -> i32 { CHAR_EOF }
+    fn fgetc(_fp: u64) -> i32 { CHAR_EOF }
+    fn fputc(_ch: i32, _fp: u64) -> i32 { CHAR_EOF }
+    fn ungetc(_ch: i32, _fp: u64) -> i32 { CHAR_EOF }
+    fn fgetwc(_fp: u64) -> u16 { WIDE_EOF }
+    fn fputwc(_ch: u16, _fp: u64) -> u16 { WIDE_EOF }
+    fn ungetwc(_ch: u16, _fp: u64) -> u16 { WIDE_EOF }
+    fn fread(_d: u64, _s: u64, _c: u64, _fp: u64) -> u64 { 0 }
+    fn fwrite(_s: u64, _sz: u64, _c: u64, _fp: u64) -> u64 { 0 }
+    fn fseeki64(_fp: u64, _o: i64, _org: i32) -> i32 { -1 }
+    fn ftelli64(_fp: u64) -> i64 { -1 }
+    fn fgetpos(_fp: u64, _p: u64) -> i32 { -1 }
+    fn setvbuf(_fp: u64, _b: u64, _m: i32, _sz: u64) -> i32 { -1 }
+    fn lock_file(_fp: u64) {}
+    fn unlock_file(_fp: u64) {}
+    fn get_stream_buffer_pointers(_fp: u64, _f: u64, _n: u64, _c: u64) -> i32 { -1 }
+    fn errno_get() -> i32 { 0 }
+    fn errno_set(_val: i32) {}
+}
+
+/// Owned, global-free runtime state for `win32_msvcp_streams`.
+/// Call `.destroy()` to release all backing guest memory (idempotent).
+pub struct MsvcpStreamsState {
+    pub config: MsvcpStreamsConfig
+    priv destroyed: bool
+    priv heap: win32_rt_base.GuestHeap
+    priv slab: SlabMeta
+    priv std_refs: Map<u64, u64>
+    priv next_std_id: u64
+    priv extra_owners: Map<u64, u32>
+    priv sb_mutexes: Map<u64, win32_rt_base.CritSec>
+    priv fb_peeks: Map<u64, i64>
+    priv host_ptrs: Set<u64>
+    priv pending_exception: Option<StreamsPendingException>
+    priv specs_cache: Vec<StreamExportSpec>
+    priv data_cache: Vec<StreamDataExport>
+    priv std_initialized: bool
+    priv call_depth: u32
+}
+
+/// Create a fresh `MsvcpStreamsState` with its own `GuestHeap` and RTTI/vtable slab.
+pub fn MsvcpStreamsState.new(
+    config: MsvcpStreamsConfig,
+) -> MsvcpStreamsState needs { port_guest_mem.GuestMemSys } fails { MsvcpStreamsError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0, INITIAL_HEAP_BYTES, 0)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    errdefer {
+        let _ = (try heap.destroy()).is_ok()
+    }
+    let slab_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, DATA_SLAB_BYTES)?
+    } catch {
+        e => fail .HeapInitFailed { cause: e }
+    }
+    let .Some(slab) = init_slab(slab_va, config.sync_with_stdio) else {
+        fail .OutOfMemory
+    }
+    let data_cache = build_stream_data_exports(slab)
+    MsvcpStreamsState {
+        config
+        destroyed: false
+        heap: move heap
+        slab: move slab
+        std_refs: Map.new()
+        next_std_id: 1
+        extra_owners: Map.new()
+        sb_mutexes: Map.new()
+        fb_peeks: Map.new()
+        host_ptrs: Set.new()
+        pending_exception: .None
+        specs_cache: Vec.new()
+        data_cache: move data_cache
+        std_initialized: false
+        call_depth: 0
+    }
+}
+
+/// Create a fresh `MsvcpStreamsState` with default configuration.
+pub fn MsvcpStreamsState.default_new() -> MsvcpStreamsState needs { port_guest_mem.GuestMemSys } fails { MsvcpStreamsError } {
+    MsvcpStreamsState.new(MsvcpStreamsConfig.default())?
+}
+
+/// Release all tables and unmap backing guest heap memory (idempotent).
+pub fn MsvcpStreamsState.destroy(mut state: MsvcpStreamsState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.std_refs.clear()
+    state.extra_owners.clear()
+    state.sb_mutexes.clear()
+    state.fb_peeks.clear()
+    state.host_ptrs.clear()
+    state.pending_exception = .None
+    state.specs_cache.clear()
+    state.data_cache.clear()
+    state.slab = slab_empty()
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// True after `MsvcpStreamsState.destroy()` has been called.
+pub fn MsvcpStreamsState.is_destroyed(state: MsvcpStreamsState) -> bool {
+    state.destroyed
+}
+
+/// Return `(base_va, byte_len)` of the contiguous RTTI/vtable/standard-stream slab.
+pub fn MsvcpStreamsState.data_slab_span(state: MsvcpStreamsState) -> (u64, u64) {
+    if state.slab.base == 0 { (0, 0) } else { (state.slab.base, DATA_SLAB_BYTES) }
+}
+
+/// Return a clone of all exported `DataPtr` records backed by `state`'s slab.
+pub fn MsvcpStreamsState.data_exports(state: MsvcpStreamsState) -> Vec<StreamDataExport> {
+    let out: Vec<StreamDataExport> = Vec.with_capacity(state.data_cache.len())
+    for i in 0u64..state.data_cache.len() {
+        let d = state.data_cache[i]
+        out.push(StreamDataExport { dll: d.dll.clone(), name: d.name.clone(), va: d.va, size: d.size })
+    }
+    out
+}
+
+/// Take and clear the pending MSVC C++ exception recorded by a `.Throw` outcome.
+pub fn MsvcpStreamsState.take_pending_exception(mut state: MsvcpStreamsState) -> Option<StreamsPendingException> {
+    std.mem.replace(mut state.pending_exception, .None)
+}
+
+/// Patch the `type_info` vftable stored in every slab `TypeDescriptor` once loaded.
+pub fn MsvcpStreamsState.set_type_info_vftable(
+    mut state: MsvcpStreamsState,
+    vftable_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || vftable_va == 0 { return }
+    state.slab.type_info_vftable = vftable_va
+    for i in 0u64..state.slab.type_desc_vas.len() {
+        let _ = wr_u64(state.slab.type_desc_vas[i], vftable_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory, checked arithmetic, and heap helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+priv fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(rd_u32(addr)?.cast_signed())
+}
+
+priv fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    .Some(rd_u64(addr)?.cast_signed())
+}
+
+priv fn rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_f32(addr))
+}
+
+priv fn rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_f64(addr))
+}
+
+priv fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u64(addr, v.cast_unsigned())
+}
+
+priv fn wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_f32(addr, v)
+    true
+}
+
+priv fn wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_f64(addr, v)
+    true
+}
+
+priv fn mem_zero(dst: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || len == 0 { return }
+    if checked_add64(dst, len).is_none() { return }
+    port_guest_mem.GuestMemSys.zero(dst, len)
+}
+
+priv fn mem_copy(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || len == 0 || dst == src { return }
+    port_guest_mem.GuestMemSys.copy(dst, src, len)
+}
+
+priv fn mem_move(dst: u64, src: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0 || src == 0 || len == 0 || dst == src { return }
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, len)
+}
+
+priv fn mem_swap(a: u64, b: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if a == 0 || b == 0 || a == b { return }
+    for i in 0u64..len {
+        let ba = rd_u8(a + i) ?? 0
+        let bb = rd_u8(b + i) ?? 0
+        let _ = wr_u8(a + i, bb)
+        let _ = wr_u8(b + i, ba)
+    }
+}
+
+priv fn rd_unit(addr: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if wide { rd_u16(addr) ?? 0 } else { (rd_u8(addr) ?? 0).to_u16() }
+}
+
+priv fn wr_unit(addr: u64, wide: bool, v: u16) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let _ = wr_u16(addr, v)
+    } else {
+        let _ = wr_u8(addr, (v & 0xFFu16).to_u8())
+    }
+}
+
+priv fn cstr_len_u8(ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 { return 0 }
+    let i: u64 = 0
+    while i < MAX_CSTR_SCAN {
+        if (rd_u8(ptr + i) ?? 0) == 0 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn cstr_len_u16(ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0 { return 0 }
+    let i: u64 = 0
+    while i < MAX_CSTR_SCAN {
+        if (rd_u16(ptr + i * 2) ?? 0) == 0 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn mem_alloc(
+    mut state: MsvcpStreamsState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if state.destroyed { return 0 }
+    let req = if bytes == 0 { 1 } else { bytes }
+    let host_va = MsvcpStreamHost.heap_alloc(req, zero)
+    if host_va != 0 {
+        let _ = state.host_ptrs.insert(host_va)
+        return host_va
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try state.heap.alloc(flags, req)).ok() ?? 0
+}
+
+priv fn mem_free(
+    mut state: MsvcpStreamsState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if state.destroyed || ptr == 0 { return }
+    if state.host_ptrs.remove(ptr) {
+        let _ = MsvcpStreamHost.heap_free(ptr)
+        return
+    }
+    if MsvcpStreamHost.heap_free(ptr) { return }
+    let _ = (try state.heap.free(ptr)).is_ok()
+}
+
+priv fn mem_size(
+    state: MsvcpStreamsState,
+    ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if state.destroyed || ptr == 0 { return 0 }
+    if state.host_ptrs.contains(ptr) {
+        return MsvcpStreamHost.heap_size(ptr)
+    }
+    let hs = MsvcpStreamHost.heap_size(ptr)
+    if hs != 0 { return hs }
+    (try state.heap.size(ptr)).ok() ?? 0
+}
+
+priv fn wr_fpos_invalid(out: u64) needs { port_guest_mem.GuestMemSys } {
+    if out == 0 { return }
+    let _ = wr_i64(out, -1)
+    let _ = wr_i64(out + 8, 0)
+    let _ = wr_i64(out + 16, 0)
+}
+
+priv fn wr_fpos(out: u64, off: i64, fpos: i64, st: i64) needs { port_guest_mem.GuestMemSys } {
+    if out == 0 { return }
+    let _ = wr_i64(out, off)
+    let _ = wr_i64(out + 8, fpos)
+    let _ = wr_i64(out + 16, st)
+}
+
+priv fn fpos_is_invalid(out: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let o = rd_i64(out) ?? -1
+    let f = rd_i64(out + 8) ?? 0
+    let s = rd_i32(out + 16) ?? 0
+    o == -1 && f == 0 && s == 0
+}
+
+priv fn call_guest_va(
+    mut state: MsvcpStreamsState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if fn_va == 0 || state.call_depth >= MAX_CALL_DEPTH { return .None }
+    if thunk_id_from_va(fn_va) is .Some(tid) {
+        state.call_depth += 1
+        let r = dispatch_thunk(mut state, tid, a0, a1, a2, a3, a4)
+        state.call_depth -= 1
+        return .Some(r)
+    }
+    if meta_thunk_id_from_va(state.slab, fn_va) is .Some(slot) {
+        state.call_depth += 1
+        let r = dispatch_meta_thunk(mut state, slot, a0, a1)
+        state.call_depth -= 1
+        return .Some(r)
+    }
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, fn_va) is .Some(eid) {
+        state.call_depth += 1
+        let args = Win64Args.from_regs(a0, a1, a2, a3, 0)
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0] = a0
+        frame.gpr[1] = a1
+        frame.gpr[2] = a2
+        frame.gpr[3] = a3
+        let out = dispatch_by_id_frame(mut state, eid, mut frame, args.stack_args_va)
+        state.call_depth -= 1
+        if move out is .Some(.Return(v)) { return .Some(v) }
+        return .None
+    }
+    state.call_depth += 1
+    let res = (try MsvcpStreamHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)).ok()
+    state.call_depth -= 1
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `basic_string<T>` helpers (VC60 COW, VC80..100 SSO, VC110+ SSO)
+// ---------------------------------------------------------------------------
+
+priv fn lstr_inline_cap(wide: bool) -> u64 {
+    if wide { 7 } else { 15 }
+}
+
+priv fn lstr_view(ver: u8, s_va: u64, wide: bool) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return (0, 0) }
+    if ver == 60 {
+        let p = rd_u64(s_va + 8) ?? 0
+        let n = rd_u64(s_va + 16) ?? 0
+        return (p, n)
+    }
+    if ver <= 100 {
+        let n = rd_u64(s_va + 24) ?? 0
+        let cap = rd_u64(s_va + 32) ?? 0
+        let p = if cap <= lstr_inline_cap(wide) { s_va + 8 } else { rd_u64(s_va + 8) ?? 0 }
+        return (p, n)
+    }
+    let n = rd_u64(s_va + 16) ?? 0
+    let cap = rd_u64(s_va + 24) ?? 0
+    let p = if cap <= lstr_inline_cap(wide) { s_va } else { rd_u64(s_va) ?? 0 }
+    (p, n)
+}
+
+priv fn lstr_cstr(state: MsvcpStreamsState, ver: u8, s_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (p, _) = lstr_view(ver, s_va, false)
+    if p == 0 { state.slab.str_empty } else { p }
+}
+
+priv fn lstr_drop(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    s_va: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if s_va == 0 { return }
+    let w = wide_width(wide)
+    if ver == 60 {
+        let p = rd_u64(s_va + 8) ?? 0
+        if p != 0 && p >= w {
+            let rc_va = p - w
+            let rc = rd_unit(rc_va, wide)
+            let frozen: u16 = if wide { 0xFFFEu16 } else { 0xFEu16 }
+            if rc == 0 || rc >= frozen {
+                mem_free(mut state, rc_va)
+            } else {
+                wr_unit(rc_va, wide, rc - 1)
+            }
+        }
+        let _ = wr_u64(s_va + 8, 0)
+        let _ = wr_u64(s_va + 16, 0)
+        let _ = wr_u64(s_va + 24, 0)
+        return
+    }
+    let icap = lstr_inline_cap(wide)
+    if ver <= 100 {
+        let cap = rd_u64(s_va + 32) ?? 0
+        if cap > icap {
+            let p = rd_u64(s_va + 8) ?? 0
+            mem_free(mut state, p)
+        }
+        let _ = wr_u64(s_va + 24, 0)
+        let _ = wr_u64(s_va + 32, icap)
+        wr_unit(s_va + 8, wide, 0)
+        return
+    }
+    let cap = rd_u64(s_va + 24) ?? 0
+    if cap > icap {
+        let p = rd_u64(s_va) ?? 0
+        mem_free(mut state, p)
+    }
+    let _ = wr_u64(s_va + 16, 0)
+    let _ = wr_u64(s_va + 24, icap)
+    wr_unit(s_va, wide, 0)
+}
+
+priv fn lstr_init_from_units(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    dst_va: u64,
+    src_va: u64,
+    len: u64,
+    wide: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if dst_va == 0 { return false }
+    let w = wide_width(wide)
+    if ver == 60 {
+        mem_zero(dst_va, 32)
+        if len == 0 {
+            return true
+        }
+        let cap = if len < 31 { 31u64 } else { len }
+        let raw = mem_alloc(mut state, (cap + 2) * w, false)
+        if raw == 0 { return false }
+        wr_unit(raw, wide, 0)
+        let data = raw + w
+        if src_va != 0 { mem_copy(data, src_va, len * w) }
+        wr_unit(data + len * w, wide, 0)
+        let _ = wr_u64(dst_va + 8, data)
+        let _ = wr_u64(dst_va + 16, len)
+        let _ = wr_u64(dst_va + 24, cap)
+        return true
+    }
+    let icap = lstr_inline_cap(wide)
+    let base_off: u64 = if ver <= 100 { 8 } else { 0 }
+    mem_zero(dst_va, base_off + 32)
+    if len <= icap {
+        if src_va != 0 && len > 0 { mem_copy(dst_va + base_off, src_va, len * w) }
+        wr_unit(dst_va + base_off + len * w, wide, 0)
+        let _ = wr_u64(dst_va + base_off + 16, len)
+        let _ = wr_u64(dst_va + base_off + 24, icap)
+        return true
+    }
+    let raw = mem_alloc(mut state, (len + 1) * w, false)
+    if raw == 0 { return false }
+    if src_va != 0 { mem_copy(raw, src_va, len * w) }
+    wr_unit(raw + len * w, wide, 0)
+    let _ = wr_u64(dst_va + base_off, raw)
+    let _ = wr_u64(dst_va + base_off + 16, len)
+    let _ = wr_u64(dst_va + base_off + 24, len)
+    true
+}
+
+priv fn lstr_assign_vec(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    dst_va: u64,
+    units: Vec<u16>,
+    wide: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if dst_va == 0 { return false }
+    let n = units.len()
+    let w = wide_width(wide)
+    lstr_drop(mut state, ver, dst_va, wide)
+    if !lstr_init_from_units(mut state, ver, dst_va, 0, n, wide) {
+        return false
+    }
+    let (p, _) = lstr_view(ver, dst_va, wide)
+    if p != 0 && n > 0 {
+        for i in 0u64..n {
+            wr_unit(p + i * w, wide, units[i])
+        }
+        wr_unit(p + n * w, wide, 0)
+    }
+    true
+}
+
+priv fn lstr_init_cstr(
+    mut state: MsvcpStreamsState,
+    ver: u8,
+    dst_va: u64,
+    text: str,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let n = text.len()
+    if !lstr_init_from_units(mut state, ver, dst_va, 0, n, false) { return false }
+    let (p, _) = lstr_view(ver, dst_va, false)
+    if p != 0 && n > 0 {
+        for i in 0u64..n {
+            let _ = wr_u8(p + i, text.byte(i))
+        }
+        let _ = wr_u8(p + n, 0)
+    }
+    true
+}
